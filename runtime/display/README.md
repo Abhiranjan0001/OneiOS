@@ -97,7 +97,12 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   orumanayurpanjayat-ux/OneiOS `84cb2ef`, CREDITS.md). The native mode is told by its id, not only its size
   (1440x3120 at 60 Hz is another mode than 1440x3120 at 120 Hz): when the active id or size differs (FHD+
   1080x2340 is One UI's default resolution setting) the helper waits up to a second (20 x 50 ms) for the mode to
-  become active; when it is already active it does not wait. Then the display's projection is set to the active
+  become active; when it is already active it does not wait. On Samsung Android 17, a projected takeover that
+  changes display size also brackets the request with `startChangeResolution(true/false)`, stages the target
+  `setDisplaySize` and projection, then reapplies the dimensions actually reported by SurfaceFlinger. Missing
+  methods fall back to the existing path. This is the transaction-only subset of emiliauh/OneiOS `13a4d2fa`;
+  it does not use a raw Binder fallback or change any device defaults. Host-tested only in this tree.
+  Then the display's projection is set to the active
   mode, unrotated, so the layer space is the panel's own pixels whatever rotation One UI left. If the mode is
   refused the panel stays as it was, and the frame is scaled only when its size differs. The return restarts
   surfaceflinger, which forgets both. The lines (`control/display.log`; `oneios-tool phone log --file display
