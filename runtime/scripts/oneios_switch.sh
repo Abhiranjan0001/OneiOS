@@ -1041,7 +1041,8 @@ case "$MODE" in
     --usb-watch)
         # The session's USB watcher, started once One UI's framework is stopped
         # (above, "USB AND ADB DURING A SESSION"); its lines go to control/usb.log.
-        # Every 3 s it reads the gadget and logs it when it changed. A cable that
+        # Every 3 s it checks the cable; the full gadget state is sampled when the cable
+        # changes and every tenth poll (nominally 30 s), and logged only when different. A cable that
         # is not online (usb/online not 1, unreadable included) puts it offline at
         # once: no repair at all while unplugged. Two cable=1 samples in a row bring
         # it online again (a one-sample VBUS bounce does not, and does not reset the
@@ -1072,12 +1073,20 @@ case "$MODE" in
         act() { [ "$REPAIR" = 1 ] || return 0; "$@"; }
         udc_put() { [ "$REPAIR" = 1 ] || return 0; echo "$1" 2>/dev/null > "$UDC_FILE"; }
         usay "watching every ${EVERY} s: keeps config $CFG, adbd and UDC ${CTRL:-?} (bound '${BOUND}' at the switch), repairs $([ "$REPAIR" = 1 ] && echo on || echo off)"
-        last=""; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0
+        last=""; was_cable=-; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0
         while [ ! -e "$CTL/usb-watch.off" ]; do
-            case "$(cat "$CTL/state" 2>/dev/null)" in returning|returned|failed) usay "the session is over: the watcher ends"; exit 0 ;; esac
-            now=$(usb_now)
-            [ "$now" = "$last" ] || { usay "$now"; last=$now; }
-            cable=$(usb_read "$T/sys/class/power_supply/usb/online")
+            # The shell's own read for the state and the cable (no process per sample, as --cpu-cap does). The
+            # gadget's whole line (usb_now: about 15 processes) only when the cable changed and every 10th sample (30 s):
+            # it is a log line only, the repairs below read what they need (2026-12-08, S25+ procs: watchers at 21 % of a core).
+            st=""; IFS= read -r st 2>/dev/null < "$CTL/state" || :
+            case "$st" in returning|returned|failed) usay "the session is over: the watcher ends"; exit 0 ;; esac
+            # A sysfs read may yield data without a newline; keep it even if read reports EOF.
+            cable=""; IFS= read -r cable 2>/dev/null < "$T/sys/class/power_supply/usb/online" || :
+            if [ "$cable" != "$was_cable" ] || [ $((n % 10)) = 0 ]; then
+                now=$(usb_now)
+                [ "$now" = "$last" ] || { usay "$now"; last=$now; }
+                was_cable=$cable
+            fi
             # Offline at once on anything but cable=1 (no adbd, config or UDC write while unplugged); online again
             # only after two cable=1 samples in a row, so a VBUS bounce never resets the re-arm budget
             # (SuperManzDev/oneios-s25u-bringup 109c3bce, thermalsafe4).
@@ -1381,8 +1390,10 @@ case "$MODE" in
                 if e=$(printf V 2>&1 > "$wd"); then now="$now $wd:written"; else now="$now $wd:refused($e)"; fi
             done
             for w in /sys/class/watchdog/watchdog*; do
-                [ "$(cat "$w/state" 2>/dev/null)" = active ] || continue
-                case "$(cat "$w/identity" 2>/dev/null)" in *[Ss]oft*) ;; *) continue ;; esac
+                ws=""; IFS= read -r ws 2>/dev/null < "$w/state" || : # no process per file
+                [ "$ws" = active ] || continue
+                wi=""; IFS= read -r wi 2>/dev/null < "$w/identity" || :
+                case "$wi" in *[Ss]oft*) ;; *) continue ;; esac
                 d=/dev/${w##*/}
                 [ -c "$d" ] || continue
                 if e=$(printf V 2>&1 > "$d"); then now="$now $d:kicked"; else now="$now $d:refused($e)"; fi
@@ -1553,7 +1564,7 @@ case "$MODE" in
         TMO=""
         command -v timeout >/dev/null 2>&1 && TMO="timeout 2"
         n=0 miss=0
-        while [ "$(cat "$KS/session" 2>/dev/null)" = "$tok" ]; do
+        while cur=""; IFS= read -r cur 2>/dev/null < "$KS/session" || :; [ "$cur" = "$tok" ]; do
             st=$(for kd in "$@"; do $TMO getevent -pl "$kd" 2>/dev/null; done)
             held=0
             case "$st" in *"KEY_VOLUMEUP*"*) case "$st" in *"KEY_VOLUMEDOWN*"*) held=1 ;; esac ;; esac
@@ -1621,7 +1632,8 @@ case "$MODE" in
             # A return someone else started (the app, adb, the key readers) is
             # theirs, with its own guard. Any other state, an unreadable one
             # included, is still this session.
-            case "$(cat "$CTL/state" 2>/dev/null)" in
+            st=""; IFS= read -r st 2>/dev/null < "$CTL/state" || : # no process each second
+            case "$st" in
                 returning|returned) echo "$(date '+%F %T') watcher: a return is under way or done; nothing to do"; exit 0 ;;
             esac
             [ -e "$SESSION/return.request" ] && SCREEN="A return to One UI was asked for" && go "return asked ($(head -c 200 "$SESSION/return.request" 2>/dev/null))"
