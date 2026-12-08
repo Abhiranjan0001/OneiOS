@@ -25,7 +25,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
-      
+       
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -35,10 +35,11 @@ jobs:
             python3 libdispatch-dev libblocksruntime-dev \
             libkqueue-dev libpthread-workqueue-dev \
             libssl-dev zlib1g-dev \
-            tcsh bc cpio
+            tcsh bc cpio bash
           
           # Install Rust
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           source $HOME/.cargo/env
           rustup target add aarch64-linux-android
           
@@ -48,26 +49,19 @@ jobs:
           wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
           unzip -q commandlinetools-linux-11076708_latest.zip -d cmdline-tools
           mv cmdline-tools/cmdline-tools cmdline-tools/latest
-          export PATH=$PATH:$HOME/android-sdk/cmdline-tools/latest/bin
+          echo "$HOME/android-sdk/cmdline-tools/latest/bin" >> $GITHUB_PATH
           yes | cmdline-tools/latest/bin/sdkmanager --licenses
           cmdline-tools/latest/bin/sdkmanager "ndk;28.2.13676358"
           
-          # Setup NDK standalone toolchain
-          export NDK=$HOME/android-sdk/ndk/28.2.13676358
-          export ANDROID_NDK_ROOT=$NDK
-          export ANDROID_NDK_HOME=$NDK
-          export PATH=$PATH:$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
-          
-          # Install bash for build scripts
-          sudo apt-get install -y bash
+          # Setup NDK paths
+          echo "NDK=$HOME/android-sdk/ndk/28.2.13676358" >> $GITHUB_ENV
+          echo "ANDROID_NDK_ROOT=$HOME/android-sdk/ndk/28.2.13676358" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=$HOME/android-sdk/ndk/28.2.13676358" >> $GITHUB_ENV
+          echo "$HOME/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
 
       - name: Build oneios-tool
         run: |
           source $HOME/.cargo/env
-          export NDK=$HOME/android-sdk/ndk/28.2.13676358
-          export ANDROID_NDK_ROOT=$NDK
-          export ANDROID_NDK_HOME=$NDK
-          export PATH=$PATH:$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
           cd tools/oneios-tool
           cargo build --release --bin oneios-tool
 
@@ -82,8 +76,13 @@ jobs:
           export ANDROID_NDK_HOME=$NDK
           export PATH=$PATH:$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
           
-          cd kernel
-          ./build-hosted.sh
+          # Use oneios-tool directly (what build-hosted.sh does internally)
+          ./tools/oneios-tool/target/release/oneios-tool kernel hosted-build \
+            --root . \
+            --name ${{ github.event.inputs.hosted_out || 's22plus' }} \
+            --profile ${{ github.event.inputs.profile || 'ios-27.2.1-24B156' }} \
+            --jobs $(nproc) \
+            --crypto source
 
       - name: Upload kernel artifact
         uses: actions/upload-artifact@v4
