@@ -312,3 +312,24 @@ haptic-min-intensity=0
   patches, and OneiOS's five Mesa patches in `build/mesa-patches.stamp`; when it differs (or is missing), `mesa-work`
   resets to the pin (`checkout -- . && clean -fd`) and re-applies the whole list instead of relying on per-patch
   `--reverse --check`.
+
+### Galaxy S24 Ultra: camera CPU-spin workaround (SM-S928B / iOS 27.2.1)
+
+On the tested 3D Takeover/DRM combination with guest build 24B156, xnuhost adds only
+`com.apple.cameracaptured` to the existing `oneios-disable-jobs-add` list. The hosted kernel
+(0125) disables that guest daemon before launchd, so it cannot repeatedly ask for missing
+Metal compute pipelines while Camera is closed. This is not a camera fix: guest camera
+capture and preview are unavailable with the workaround. No other job or phone default
+changes. Other guest builds and display modes receive no new boot argument.
+
+**Rollback on the same Data store:** Add
+`oneios-enable-jobs=com.apple.analyticsd,com.apple.cameracaptured` to the existing
+`boot-args-add=` line in `config/xnuhost.conf` (merge with your existing enable list if you have
+one). Keep any other boot arguments intact, and remove `com.apple.cameracaptured` from any
+explicit `oneios-disable-jobs` or `oneios-disable-jobs-add` list. Reboot the guest once to restore
+the persisted launchd entry. Simply removing the added disable label or downgrading the
+runtime does not re-enable it. The camera pipeline bug can still recur when capture is enabled.
+
+The [fork's single-daemon test](https://github.com/mirvora/OneiOS/commit/9db0982ae9f3752e0cfe92ffa90b96e47d0db32a)
+removed the CPU spin and cut GPU error lines from 42 to 2. Its later temperature/latency
+numbers were for a broader daemon batch and are not results for this change.

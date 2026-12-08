@@ -1361,9 +1361,74 @@ fn host_clear(mut c: Config) -> Config {
     c.host_props.clear();
     c.host_root.clear();
     c.host_line.clear();
+    c.s24_camera_spin_host = false;
     c.host = None;
     c.given.remove("host-device");
     c
+}
+
+#[test]
+fn s24_camera_workaround_matches_only_the_reported_path() {
+    let dir = testdir("s24-camera-spin");
+    let image = image_set(&dir, "host-image");
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: dir.to_str().unwrap().into() };
+    let props = host_props(&dir, "s24u", "SM-S928B", "SM8650");
+    let c = rig.finish(Some(&props), None, Some("display=drm")).unwrap();
+    let enabled = |mut c: Config, build, have_3d| {
+        let before = c.boot_args.clone();
+        let changed = c.apply_s24_camera_workaround(build, have_3d, BOOT_ARGS_SIZE);
+        assert_eq!(changed, c.boot_args != before);
+        if changed {
+            assert!(c.boot_args.contains("com.apple.intelligenceplatformd,com.apple.cameracaptured "));
+        }
+        changed
+    };
+    assert!(enabled(c.clone(), Some("24B156"), true));
+    assert!(!enabled(c.clone(), Some("24A446"), true));
+    assert!(!enabled(c.clone(), None, true));
+    assert!(!enabled(c.clone(), Some("24B156"), false));
+    let mut legacy = c.clone();
+    legacy.legacy_boot_args = true;
+    assert!(!enabled(legacy, Some("24B156"), true));
+    for extras in [&["display=drm", "session-mode=hosted"][..], &["display=shm"]] {
+        assert!(!enabled(rig.finish_sets(Some(&props), None, extras).unwrap(), Some("24B156"), true));
+    }
+    for (name, model, soc) in
+        [("s24u-other", "SM-S928U1", "SM8650"), ("s24-plus", "SM-S926B", "SM8650"), ("s25u", "SM-S938B", "SM8750")]
+    {
+        let other = host_props(&dir, name, model, soc);
+        assert!(!enabled(rig.finish(Some(&other), None, Some("display=drm")).unwrap(), Some("24B156"), true));
+    }
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn s24_camera_workaround_preserves_existing_labels_and_rollback() {
+    let patch = |s: &str, size| {
+        let mut args = s.to_owned();
+        let added = camera_workaround_boot_args(&mut args, size);
+        (args, added)
+    };
+    let label = "com.apple.cameracaptured";
+    let existing = "-v oneios-disable-jobs-add=one,two debug=0x8";
+    assert_eq!(
+        patch(existing, BOOT_ARGS_SIZE),
+        (format!("-v oneios-disable-jobs-add=one,two,{label} debug=0x8"), true)
+    );
+    assert_eq!(patch("-v", BOOT_ARGS_SIZE), (format!("-v oneios-disable-jobs-add={label}"), true));
+    for unchanged in [
+        format!("-v oneios-disable-jobs-add=one,{label}"),
+        format!("{existing} oneios-enable-jobs=com.apple.analyticsd,{label}"),
+        "-v oneios-disable-jobs-add=-".into(),
+        format!("-v oneios-disable-jobs-add={}", "x".repeat(500)),
+    ] {
+        assert_eq!(patch(&unchanged, BOOT_ARGS_SIZE), (unchanged, false));
+    }
+    let boundary = existing.len() + label.len() + 1;
+    assert_eq!(patch(existing, boundary), (existing.into(), false));
+    assert!(patch(existing, boundary + 1).1);
 }
 
 #[test]
