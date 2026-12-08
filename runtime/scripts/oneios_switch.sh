@@ -1255,8 +1255,15 @@ case "$MODE" in
         set -- "/data/runtime/$R_XNUHOST" --session-abi $ABI --mode takeover \
             --runtime /data/runtime --image /data/image --data /data/data --session /data/session
         # The Android takeover (session-mode=takeover, recorded by the switch in control/base/mode): the same command
-        # line and one setting more. The default session's command line is unchanged.
-        [ "$(cat /data/control/base/mode 2>/dev/null)" = takeover ] && set -- "$@" --set session-mode=takeover
+        # line and one setting more.
+        # A hosted switch says so too (2026-12-08, issue #134): a host row whose default is session-mode=takeover (the S24
+        # and S25 Ultra) made xnuhost take the display while SurfaceFlinger, which a hosted switch keeps, still held it
+        # ("display: not the DRM master", exit 2), so every switch with the app's takeover toggle off failed there.
+        if [ "$(cat /data/control/base/mode 2>/dev/null)" = takeover ]; then
+            set -- "$@" --set session-mode=takeover
+        else
+            set -- "$@" --set session-mode=hosted
+        fi
         # xnuhost runs as this shell's child, and this shell waits for it: however xnuhost ends, its exit code or
         # the signal that killed it goes to its log and to session/xnuhost.exit, which the watcher copies into
         # return.log. (Up to the app 0.5.80 this shell exec'd xnuhost and nothing waited for it: on the phone, 2026-11-23
@@ -1842,6 +1849,14 @@ awk '{ print $5 }' /proc/1/mountinfo | sort > "$B/mounts"
 for bl in "$T"/sys/class/backlight/*/brightness; do
     [ -f "$bl" ] && echo "${bl#"$T"} $(cat "$bl" 2>/dev/null)"
 done > "$B/backlight" 2>/dev/null
+# The flash LEDs as One UI has them (control/base/torch, 2026-12-08, issue #121): on a Qualcomm flash driver
+# led:torch_N/brightness holds the torch current One UI's camera HAL set (10 with the torch off on an SM-S938B) and
+# led:switch_N lights it. The return puts each node back to this value instead of zeroing it: a zeroed torch_N left One
+# UI's flashlight dead until a restart.
+for tn in "$T"/sys/class/leds/led:torch_*/brightness "$T"/sys/class/leds/torch-light*/brightness \
+          "$T"/sys/class/leds/led:switch_*/brightness "$T"/sys/class/camera/flash/rear_flash; do
+    [ -f "$tn" ] && echo "${tn#"$T"} $(cat "$tn" 2>/dev/null)"
+done > "$B/torch" 2>/dev/null
 clocks_save
 # The USB gadget and adbd as One UI has them (control/base/usb), for the
 # session's USB watcher and the return.

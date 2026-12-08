@@ -58,10 +58,13 @@ const LIB: Part = Part {
     option: "--lib",
     path: "bin/liboneios-display.so",
     // "\x7fELF", 64-bit, a shared object (e_type 3), AArch64 (e_machine 183), little-endian
-    is: |b| b.len() > 20 && b[..4] == *b"\x7fELF" && b[4] == 2 && b[16] == 3 && b[17] == 0 && b[18] == 0xb7 && b[19] == 0,
+    is: |b| {
+        b.len() > 20 && b[..4] == *b"\x7fELF" && b[4] == 2 && b[16] == 3 && b[17] == 0 && b[18] == 0xb7 && b[19] == 0
+    },
     kind: "an arm64 shared object",
 };
-const DEX: Part = Part { option: "--dex", path: "lib/oneios-display.dex", is: |b| b.starts_with(b"dex\n"), kind: "a dex" };
+const DEX: Part =
+    Part { option: "--dex", path: "lib/oneios-display.dex", is: |b| b.starts_with(b"dex\n"), kind: "a dex" };
 
 /// The session's state for a restart: `control/state` (the switch writes `starting`, then `running`; the return
 /// `returning`, `returned`) and whether a return was asked.
@@ -144,7 +147,8 @@ pub fn restart_script(kill_after: u64) -> String {
 /// The helper's start: `oneios_switch.sh`'s line (`"$BB" setsid "$DH" --session "$SESSION" --takeover --wait 60
 /// </dev/null >>"$CTL/display.log" 2>&1 &`) with this script's names for the session and control folders, and
 /// `$NS` in front (empty in init's mount namespace).
-const START_LINE: &str = "$NS \"$BB\" setsid \"$DH\" --session \"$S/session\" --takeover --wait 60 </dev/null >>\"$C/display.log\" 2>&1 &\n";
+const START_LINE: &str =
+    "$NS \"$BB\" setsid \"$DH\" --session \"$S/session\" --takeover --wait 60 </dev/null >>\"$C/display.log\" 2>&1 &\n";
 
 /// What `control/display.log` gained after byte `size`, and the command line of `pid` (one named /proc entry).
 pub fn progress_script(size: u64, pid: u64) -> String {
@@ -185,14 +189,26 @@ fn install(adb: &Adb, part: &Part, local: &str, bytes: &[u8]) -> Result<()> {
         if let Some(s) = staged.as_ref().and_then(|w| w.first()).filter(|s| **s != sha) {
             println!("{}: phone  {s}  runtime/{}.part (the copy in the stage, removed)", part.option, part.path);
         }
-        bail!("{} {local}: {why}. The staged runtime/{} is unchanged and the display helper was not touched", part.option, part.path);
+        bail!(
+            "{} {local}: {why}. The staged runtime/{} is unchanged and the display helper was not touched",
+            part.option,
+            part.path
+        );
     }
     match staged.as_deref() {
         Some([s, mode]) if r.ok() && *s == sha => {
-            println!("{}: phone  {s}  runtime/{} (mode {mode}; its lines in runtime.sha256 and runtime.ids are new)", part.option, part.path);
+            println!(
+                "{}: phone  {s}  runtime/{} (mode {mode}; its lines in runtime.sha256 and runtime.ids are new)",
+                part.option, part.path
+            );
             Ok(())
         }
-        _ => bail!("{} {local}: staging stopped on the phone (status {}): {}", part.option, r.status, last_lines(&format!("{}{}", r.out, r.err), 4)),
+        _ => bail!(
+            "{} {local}: staging stopped on the phone (status {}): {}",
+            part.option,
+            r.status,
+            last_lines(&format!("{}{}", r.out, r.err), 4)
+        ),
     }
 }
 
@@ -204,7 +220,12 @@ pub fn display_restart(adb: &Adb, o: &Restart) -> Result<()> {
         let Some(local) = local else { continue };
         let bytes = fs::read(local).with_context(|| format!("{} {local}", part.option))?;
         if !(part.is)(&bytes) {
-            bail!("{} {local} is not {} (runtime/{} is one): nothing was sent to the phone", part.option, part.kind, part.path);
+            bail!(
+                "{} {local} is not {} (runtime/{} is one): nothing was sent to the phone",
+                part.option,
+                part.kind,
+                part.path
+            );
         }
         parts.push((part, local, bytes));
     }
@@ -247,8 +268,13 @@ pub fn display_restart(adb: &Adb, o: &Restart) -> Result<()> {
     if !r.out.contains("@@OLD ") {
         println!("old helper: control/display.pid names none");
     }
-    let started = marked(&r.out, "@@STARTED ").ok_or_else(|| anyhow!("the restart gave no answer (status {}): {}", r.status, last_lines(&format!("{}{}", r.out, r.err), 4)))?;
-    let pid: u64 = started.first().and_then(|p| p.parse().ok()).ok_or_else(|| anyhow!("the restart's answer names no pid: {}", r.out.trim()))?;
+    let started = marked(&r.out, "@@STARTED ").ok_or_else(|| {
+        anyhow!("the restart gave no answer (status {}): {}", r.status, last_lines(&format!("{}{}", r.out, r.err), 4))
+    })?;
+    let pid: u64 = started
+        .first()
+        .and_then(|p| p.parse().ok())
+        .ok_or_else(|| anyhow!("the restart's answer names no pid: {}", r.out.trim()))?;
     let size: u64 = started.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
     println!(
         "new helper: pid {pid} (control/display.pid), started as the switch does{}: runtime/bin/oneios-display --session {STAGE}/session --takeover --wait 60 >> control/display.log",
@@ -262,7 +288,13 @@ pub fn display_restart(adb: &Adb, o: &Restart) -> Result<()> {
     loop {
         std::thread::sleep(Duration::from_millis(500));
         let r = adb.root(&progress_script(size, pid))?;
-        let at = r.out.rfind("@@HELPER ").ok_or_else(|| anyhow!("reading control/display.log failed (status {}): {}", r.status, last_lines(&format!("{}{}", r.out, r.err), 3)))?;
+        let at = r.out.rfind("@@HELPER ").ok_or_else(|| {
+            anyhow!(
+                "reading control/display.log failed (status {}): {}",
+                r.status,
+                last_lines(&format!("{}{}", r.out, r.err), 3)
+            )
+        })?;
         let (log, cmdline) = (&r.out[..at], r.out[at + 9..].trim());
         // a line that is still being written (no newline yet) waits for the next look
         let whole = &log[..log.rfind('\n').map_or(0, |i| i + 1)];
@@ -275,14 +307,28 @@ pub fn display_restart(adb: &Adb, o: &Restart) -> Result<()> {
             }
             tail.push(line.to_string());
             if line.contains("oneios-display: first frame posted") {
-                println!("display helper: pid {pid} runs, first frame posted {:.1} s after the start", start.elapsed().as_secs_f32());
-                println!("session: {}", if adb.session_open()? { "open (xnuhost was not touched; the return ends this helper by control/display.pid)" } else { "ended meanwhile" });
+                println!(
+                    "display helper: pid {pid} runs, first frame posted {:.1} s after the start",
+                    start.elapsed().as_secs_f32()
+                );
+                println!(
+                    "session: {}",
+                    if adb.session_open()? {
+                        "open (xnuhost was not touched; the return ends this helper by control/display.pid)"
+                    } else {
+                        "ended meanwhile"
+                    }
+                );
                 return Ok(());
             }
         }
         // twice in a row: the helper's last lines are in the log by then
         gone = if is_helper(cmdline) { 0 } else { gone + 1 };
-        let said = if tail.is_empty() { "control/display.log gained nothing".to_string() } else { format!("its last lines: {}", tail.join(" | ")) };
+        let said = if tail.is_empty() {
+            "control/display.log gained nothing".to_string()
+        } else {
+            format!("its last lines: {}", tail.join(" | "))
+        };
         if gone >= 2 {
             bail!("the new display helper (pid {pid}) ended before its first frame; {said}. The session goes on with the picture it had or a dark screen; the return is not affected");
         }
@@ -420,7 +466,10 @@ fn backlight_read(adb: &Adb) -> Result<Backlight> {
     let field = |key: &str| marked(&r.out, key).and_then(|w| w.first().and_then(|v| v.parse::<u32>().ok()));
     match (field("now "), field("max ")) {
         (Some(now), Some(max)) => Ok(Backlight { now, max, base: field("base ") }),
-        _ => bail!("{BACKLIGHT_DIR}/brightness or max_brightness gave no number: {}", last_lines(&format!("{}{}", r.out, r.err), 4)),
+        _ => bail!(
+            "{BACKLIGHT_DIR}/brightness or max_brightness gave no number: {}",
+            last_lines(&format!("{}{}", r.out, r.err), 4)
+        ),
     }
 }
 
@@ -459,16 +508,25 @@ pub fn backlight_set(adb: &Adb, level: u32) -> Result<()> {
     Ok(())
 }
 
-
 // ---------------------------------------------------------------- injected touches
 
 /// A touch to inject: points in percent of the screen (0 to 100; x across, y down).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Gesture {
-    Tap { x: f64, y: f64 },
+    Tap {
+        x: f64,
+        y: f64,
+    },
     /// `steps` moves spread over `ms` milliseconds: UIKit decides a page swipe (the Cover Sheet's camera page, the
     /// home pages) by the finger's speed at the lift, so a swipe must have a known duration.
-    Swipe { x1: f64, y1: f64, x2: f64, y2: f64, steps: u32, ms: u32 },
+    Swipe {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        steps: u32,
+        ms: u32,
+    },
 }
 
 /// A percent of an axis whose largest value is `max` (Samsung's touch screen: 4095).
@@ -516,7 +574,8 @@ pub fn inject_script(g: &Gesture, dev: &str, max_x: i32, max_y: i32) -> Result<S
             (pts, u64::from(ms.clamp(20, 10_000)) * 1000 / n as u64)
         }
     };
-    let id = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(1) % 60_000) as i32;
+    let id = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(1)
+        % 60_000) as i32;
     let mut s = format!("exec 3>{dev} || exit 2\n");
     for (i, &(x, y)) in points.iter().enumerate() {
         let mut f = String::new();
@@ -539,7 +598,10 @@ pub fn inject_script(g: &Gesture, dev: &str, max_x: i32, max_y: i32) -> Result<S
     event(&mut lift, 1, 330, 0);
     event(&mut lift, 1, 325, 0);
     event(&mut lift, 0, 0, 0);
-    s.push_str(&format!("print -nu3 \"{lift}\"\nexec 3>&-\necho \"injected {} frames on {dev} (range {max_x} x {max_y})\"\n", points.len() + 1));
+    s.push_str(&format!(
+        "print -nu3 \"{lift}\"\nexec 3>&-\necho \"injected {} frames on {dev} (range {max_x} x {max_y})\"\n",
+        points.len() + 1
+    ));
     Ok(s)
 }
 
@@ -549,7 +611,10 @@ pub fn inject(adb: &Adb, g: &Gesture) -> Result<()> {
     let probe = adb.root_ok(INJECT_PROBE, "finding the touch screen's evdev node")?;
     let f: Vec<&str> = probe.split_whitespace().collect();
     let [dev, mx, my] = f[..] else { bail!("the touch screen probe said {probe:?}, not NODE MAX_X MAX_Y") };
-    let (mx, my) = (mx.parse::<i32>().with_context(|| format!("max x {mx:?}"))?, my.parse::<i32>().with_context(|| format!("max y {my:?}"))?);
+    let (mx, my) = (
+        mx.parse::<i32>().with_context(|| format!("max x {mx:?}"))?,
+        my.parse::<i32>().with_context(|| format!("max y {my:?}"))?,
+    );
     let out = adb.root_ok(&inject_script(g, dev, mx, my)?, "writing the gesture to the touch screen")?;
     println!("inject: {g:?}: {}", out.trim());
     Ok(())
@@ -562,8 +627,14 @@ mod tests {
     /// screen"), with `$NS` in front and this script's names for the two folders.
     #[test]
     fn the_helper_starts_as_the_switch_starts_it() {
-        let switch = r#""$BB" setsid "$DH" --session "$SESSION" --takeover --wait 60 </dev/null >>"$CTL/display.log" 2>&1 &"#;
-        let ours = START_LINE.trim_end().strip_prefix("$NS ").expect("$NS first").replace("\"$S/session\"", "\"$SESSION\"").replace("\"$C/display.log\"", "\"$CTL/display.log\"");
+        let switch =
+            r#""$BB" setsid "$DH" --session "$SESSION" --takeover --wait 60 </dev/null >>"$CTL/display.log" 2>&1 &"#;
+        let ours = START_LINE
+            .trim_end()
+            .strip_prefix("$NS ")
+            .expect("$NS first")
+            .replace("\"$S/session\"", "\"$SESSION\"")
+            .replace("\"$C/display.log\"", "\"$CTL/display.log\"");
         assert_eq!(ours, switch);
         let script = restart_script(3);
         for line in [
@@ -577,8 +648,13 @@ mod tests {
             assert!(script.lines().any(|l| l == line), "no line: {line}");
         }
         // the script that acts looks at the session itself, before it stops or starts anything
-        let (guard, stop) = (script.find("@@REFUSED the session ended meanwhile").expect("the session guard"), script.find("kill -TERM").expect("the stop"));
-        assert!(guard < stop && script.find("@@REFUSED a return was asked meanwhile").expect("the return guard") < stop);
+        let (guard, stop) = (
+            script.find("@@REFUSED the session ended meanwhile").expect("the session guard"),
+            script.find("kill -TERM").expect("the stop"),
+        );
+        assert!(
+            guard < stop && script.find("@@REFUSED a return was asked meanwhile").expect("the return guard") < stop
+        );
         assert!(script.contains(&format!("s=$(\n{})\n[ \"$s\" = open ] ||", session_check_script())));
         // 3 s between SIGTERM and SIGKILL, looked at five times a second
         assert!(script.contains("while [ $n -lt 15 ] && helper \"$dp\"; do sleep 0.2;"));
@@ -621,9 +697,15 @@ mod tests {
 
     #[test]
     fn the_touch_and_backlight_commands_are_the_phones() {
-        assert_eq!(touch_wake_script(), "echo 2,0 > /sys/class/sec/tsp/enabled && echo 2,1 > /sys/class/sec/tsp/enabled\n");
+        assert_eq!(
+            touch_wake_script(),
+            "echo 2,0 > /sys/class/sec/tsp/enabled && echo 2,1 > /sys/class/sec/tsp/enabled\n"
+        );
         assert_eq!(touch_read_script(), "cat /sys/class/sec/tsp/enabled\n");
-        assert_eq!(pen_wake_script(), "echo 2,0 > /sys/class/sec/sec_epen/enabled && echo 2,1 > /sys/class/sec/sec_epen/enabled\n");
+        assert_eq!(
+            pen_wake_script(),
+            "echo 2,0 > /sys/class/sec/sec_epen/enabled && echo 2,1 > /sys/class/sec/sec_epen/enabled\n"
+        );
         assert_eq!(pen_read_script(), "cat /sys/class/sec/sec_epen/enabled\n");
         assert_eq!(
             backlight_write_script(5350),
@@ -655,7 +737,15 @@ mod inject_tests {
             .collect()
     }
     fn events(f: &[u8]) -> Vec<(u16, u16, i32)> {
-        f.chunks(24).map(|e| (u16::from_le_bytes([e[16], e[17]]), u16::from_le_bytes([e[18], e[19]]), i32::from_le_bytes([e[20], e[21], e[22], e[23]]))).collect()
+        f.chunks(24)
+            .map(|e| {
+                (
+                    u16::from_le_bytes([e[16], e[17]]),
+                    u16::from_le_bytes([e[18], e[19]]),
+                    i32::from_le_bytes([e[20], e[21], e[22], e[23]]),
+                )
+            })
+            .collect()
     }
 
     #[test]
@@ -670,7 +760,13 @@ mod inject_tests {
         assert_eq!(events(&f[1]), vec![(3, 57, -1), (1, 330, 0), (1, 325, 0), (0, 0, 0)]);
         assert!(tap.starts_with("exec 3>/dev/input/event7"));
 
-        let swipe = inject_script(&Gesture::Swipe { x1: 90.0, y1: 50.0, x2: 10.0, y2: 50.0, steps: 4, ms: 200 }, "/dev/input/event7", 4095, 4095).unwrap();
+        let swipe = inject_script(
+            &Gesture::Swipe { x1: 90.0, y1: 50.0, x2: 10.0, y2: 50.0, steps: 4, ms: 200 },
+            "/dev/input/event7",
+            4095,
+            4095,
+        )
+        .unwrap();
         let f = frames(&swipe);
         assert_eq!(f.len(), 6, "{swipe}"); // down, 4 moves, lift
         assert_eq!(events(&f[4]), vec![(3, 53, 410), (3, 54, 2048), (0, 0, 0)]);

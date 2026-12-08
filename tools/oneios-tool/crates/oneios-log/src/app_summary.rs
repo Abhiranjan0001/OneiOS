@@ -180,10 +180,8 @@ impl AppSummary {
                 }
             }
         }
-        let mut panic_line = format!(
-            "Kernel panic: {}",
-            self.panic.as_deref().map(|p| take_chars(p, 400)).unwrap_or("none")
-        );
+        let mut panic_line =
+            format!("Kernel panic: {}", self.panic.as_deref().map(|p| take_chars(p, 400)).unwrap_or("none"));
         if self.panics > 1 {
             panic_line.push_str(&format!(" ({} panic lines)", self.panics));
         }
@@ -191,10 +189,7 @@ impl AppSummary {
         let deaths_line = if self.deaths.is_empty() {
             "Processes that died: none reported".to_string()
         } else {
-            format!(
-                "Processes that died: {}",
-                self.deaths.iter().map(Death::text).collect::<Vec<_>>().join(", ")
-            )
+            format!("Processes that died: {}", self.deaths.iter().map(Death::text).collect::<Vec<_>>().join(", "))
         };
         out.push(deaths_line);
         out.push(format!("Ended: {}", self.end.text));
@@ -206,7 +201,9 @@ impl AppSummary {
             self.lines, self.errors, self.signal_lines
         ));
         if !self.complete {
-            out.push("Only the end of the log has been read: earlier stages, panics and deaths may be missing.".to_string());
+            out.push(
+                "Only the end of the log has been read: earlier stages, panics and deaths may be missing.".to_string(),
+            );
         }
         out
     }
@@ -407,7 +404,8 @@ fn parse_stopping(t: &str) -> Option<(&str, i32)> {
     let rest = rest.strip_suffix(')')?;
     let (why, tail) = rest.rsplit_once(" (reason ")?;
     let (reason_s, code_s) = tail.split_once(", code ")?;
-    if reason_s.is_empty() || code_s.is_empty()
+    if reason_s.is_empty()
+        || code_s.is_empty()
         || !reason_s.bytes().all(|b| b.is_ascii_digit())
         || !code_s.bytes().all(|b| b.is_ascii_digit())
     {
@@ -468,12 +466,7 @@ fn parse_inner_end(b: &str) -> Option<(Option<i32>, Option<i32>)> {
     if tail.len() == 2 && tail[0] == "exit" && !tail[1].is_empty() && tail[1].bytes().all(|c| c.is_ascii_digit()) {
         return Some((tail[1].parse().ok(), None));
     }
-    if tail.len() == 4
-        && tail[0] == "killed"
-        && tail[1] == "by"
-        && tail[2] == "signal"
-        && !tail[3].is_empty()
-    {
+    if tail.len() == 4 && tail[0] == "killed" && tail[1] == "by" && tail[2] == "signal" && !tail[3].is_empty() {
         return None;
     }
     if tail.len() == 5
@@ -513,10 +506,7 @@ struct Boot {
 
 impl Boot {
     fn new() -> Self {
-        Self {
-            stopping_reason: -1,
-            ..Default::default()
-        }
+        Self { stopping_reason: -1, ..Default::default() }
     }
 }
 
@@ -579,11 +569,7 @@ where
             } else if t.starts_with("Process[") {
                 if let Some((pid, name)) = parse_crashed(t) {
                     remember_proc(name);
-                    by_pid
-                        .entry(name.to_string())
-                        .or_default()
-                        .entry(format!("{boots}/{pid}"))
-                        .or_insert(None);
+                    by_pid.entry(name.to_string()).or_default().entry(format!("{boots}/{pid}")).or_insert(None);
                 }
             } else if t.starts_with('[') {
                 if let Some((name, sig)) = parse_killed(t) {
@@ -677,21 +663,13 @@ where
             }
             let pid_count = pids.map_or(0, HashMap::len);
             let total = (pid_count + extra - extra.min(unsignalled)).max(1);
-            Death {
-                name,
-                count: total,
-                signals,
-            }
+            Death { name, count: total, signals }
         })
         .collect();
     deaths.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
 
     let stage = all.iter().copied().max();
-    let last_boot_stage = if restarts > 0 {
-        boot.stages.iter().copied().max()
-    } else {
-        None
-    };
+    let last_boot_stage = if restarts > 0 { boot.stages.iter().copied().max() } else { None };
 
     AppSummary {
         stage,
@@ -711,19 +689,14 @@ where
 
 fn compute_end(b: &Boot) -> End {
     let why = b.stopping_why.as_deref();
-    let signal = why
-        .and_then(|w| w.strip_prefix("signal "))
-        .and_then(|s| s.parse::<i32>().ok());
+    let signal = why.and_then(|w| w.strip_prefix("signal ")).and_then(|s| s.parse::<i32>().ok());
     let kind;
     let mut text;
     let mut short;
 
     if let Some(fault) = b.fault {
         kind = EndKind::HostFault;
-        let name = b
-            .fault_signal
-            .map(host_signal_name)
-            .unwrap_or_else(|| "a signal".into());
+        let name = b.fault_signal.map(host_signal_name).unwrap_or_else(|| "a signal".into());
         text = format!("xnuhost crashed: {name}, a {fault} (its own code, not the guest's)");
         short = format!("xnuhost crashed ({name})");
     } else if let Some(last_words) = b.last_words {
@@ -782,10 +755,7 @@ fn compute_end(b: &Boot) -> End {
     {
         kind = EndKind::Setup;
         let err = b.last_error.as_deref().unwrap_or("");
-        text = format!(
-            "xnuhost did not get as far as the kernel. Its last error: {}",
-            take_chars(err, 300)
-        );
+        text = format!("xnuhost did not get as far as the kernel. Its last error: {}", take_chars(err, 300));
         short = "setup failed".into();
     } else {
         kind = EndKind::Unknown;
@@ -807,13 +777,7 @@ fn compute_end(b: &Boot) -> End {
         text.push_str("; no exit line after it (ended before it finished stopping)");
     }
 
-    End {
-        kind,
-        text,
-        short,
-        exit_code,
-        signal: signal.or(b.fault_signal).or(b.last_words).or(b.inner_signal),
-    }
+    End { kind, text, short, exit_code, signal: signal.or(b.fault_signal).or(b.last_words).or(b.inner_signal) }
 }
 
 #[cfg(test)]
@@ -884,10 +848,7 @@ mod tests {
         assert_eq!(killed.end.short, "killed by SIGKILL");
 
         let fatal = summarize(
-            [
-                "[    0.001] xnuhost I xnuhost: session ABI 1",
-                "xnuhost !! fatal signal 7 (SIGBUS) on thread 'vcpu0'",
-            ],
+            ["[    0.001] xnuhost I xnuhost: session ABI 1", "xnuhost !! fatal signal 7 (SIGBUS) on thread 'vcpu0'"],
             true,
         );
         assert_eq!(fatal.end.kind, EndKind::HostFault);

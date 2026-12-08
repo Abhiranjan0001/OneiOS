@@ -70,7 +70,8 @@ impl Options {
     pub fn preflight(&self) -> Result<(), String> {
         if let Some(hook) = &self.hook {
             use std::os::unix::fs::PermissionsExt;
-            let meta = std::fs::metadata(hook).map_err(|e| format!("the hook {} is not an executable file: {e}", hook.display()))?;
+            let meta = std::fs::metadata(hook)
+                .map_err(|e| format!("the hook {} is not an executable file: {e}", hook.display()))?;
             if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
                 return Err(format!("the hook {} is not an executable file", hook.display()));
             }
@@ -152,7 +153,10 @@ pub fn validate_kernel(kernel: &Path, backend: VmBackend, allow_hosted: bool) ->
     }
     if appended != xnu && Some(&appended) != sibling.as_ref() {
         if appended.is_file() {
-            if let Some(source) = record(&appended).as_ref().and_then(|r| string(r.get("inputs").and_then(|v| v.get("kernel")).and_then(|v| v.get("path")))) {
+            if let Some(source) = record(&appended)
+                .as_ref()
+                .and_then(|r| string(r.get("inputs").and_then(|v| v.get("kernel")).and_then(|v| v.get("path"))))
+            {
                 let source_record = PathBuf::from(format!("{source}.build.json"));
                 if source_record != appended && source_record != xnu && Some(&source_record) != sibling.as_ref() {
                     candidates.push(source_record);
@@ -175,9 +179,9 @@ pub fn validate_kernel(kernel: &Path, backend: VmBackend, allow_hosted: bool) ->
 
 fn backend_setting(line: &str) -> bool {
     let line = line.trim_start();
-    ["vm-backend", "hw-backend"].iter().any(|key| {
-        line.strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with('='))
-    })
+    ["vm-backend", "hw-backend"]
+        .iter()
+        .any(|key| line.strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with('=')))
 }
 
 /// Merge the native VM selection into a hook-written xnuhost.conf without losing unrelated settings or duplicate
@@ -197,7 +201,10 @@ pub fn write_backend_config(overlay: &Path, backend: VmBackend) -> Result<Option
     }
     text.push_str(&format!("vm-backend={}\nhw-backend=auto\n", backend.name()));
     std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
-    println!("vm-backend: {} (native VM kernel + Project Treble hw-backend=auto; no xnuhost required on unlocked devices)", backend.name());
+    println!(
+        "vm-backend: {} (native VM kernel + Project Treble hw-backend=auto; no xnuhost required on unlocked devices)",
+        backend.name()
+    );
     Ok(Some(path))
 }
 
@@ -234,7 +241,10 @@ impl Mounts {
         std::fs::create_dir_all(at).map_err(|e| format!("{}: {e}", at.display()))?;
         #[cfg(target_os = "linux")]
         {
-            let status = Command::new("apfs-fuse").arg(image).arg(at).status().map_err(|e| format!("apfs-fuse: {e}; install github.com/sgan81/apfs-fuse or pass the volume roots"))?;
+            let status =
+                Command::new("apfs-fuse").arg(image).arg(at).status().map_err(|e| {
+                    format!("apfs-fuse: {e}; install github.com/sgan81/apfs-fuse or pass the volume roots")
+                })?;
             if !status.success() {
                 return Err(format!("apfs-fuse cannot open {}", image.display()));
             }
@@ -244,14 +254,29 @@ impl Mounts {
         #[cfg(target_os = "macos")]
         {
             let output = Command::new("hdiutil")
-                .args(["attach", "-readonly", "-nobrowse", "-noverify", "-noautoopen", "-owners", "off", "-imagekey", "diskimage-class=CRawDiskImage", "-mountpoint"])
+                .args([
+                    "attach",
+                    "-readonly",
+                    "-nobrowse",
+                    "-noverify",
+                    "-noautoopen",
+                    "-owners",
+                    "off",
+                    "-imagekey",
+                    "diskimage-class=CRawDiskImage",
+                    "-mountpoint",
+                ])
                 .arg(at)
                 .arg(image)
                 .stderr(Stdio::piped())
                 .output()
                 .map_err(|e| format!("hdiutil: {e}"))?;
             if !output.status.success() {
-                return Err(format!("hdiutil cannot attach {}: {}", image.display(), String::from_utf8_lossy(&output.stderr).trim()));
+                return Err(format!(
+                    "hdiutil cannot attach {}: {}",
+                    image.display(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
             }
             if !at.join("System").is_dir() {
                 return Err(format!("hdiutil cannot attach {}: no System folder at {}", image.display(), at.display()));
@@ -272,16 +297,38 @@ impl Drop for Mounts {
         for at in self.entries.iter().rev() {
             #[cfg(target_os = "linux")]
             {
-                let ok = Command::new("fusermount3").args(["-u"]).arg(at).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+                let ok = Command::new("fusermount3")
+                    .args(["-u"])
+                    .arg(at)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
                 if !ok {
-                    let _ = Command::new("fusermount").args(["-u"]).arg(at).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                    let _ = Command::new("fusermount")
+                        .args(["-u"])
+                        .arg(at)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
                 }
             }
             #[cfg(target_os = "macos")]
             {
-                let ok = Command::new("hdiutil").args(["detach", "-quiet"]).arg(at).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+                let ok = Command::new("hdiutil")
+                    .args(["detach", "-quiet"])
+                    .arg(at)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
                 if !ok {
-                    let _ = Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(at).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                    let _ = Command::new("hdiutil")
+                        .args(["detach", "-quiet", "-force"])
+                        .arg(at)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
                 }
                 let _ = std::fs::remove_dir(at);
             }
@@ -308,7 +355,11 @@ pub fn make_apfs_seed(tar: &Path, out: &Path, uuid: &str, name: &str) -> Result<
         Err(_) => bytes.saturating_mul(3) / 2 / 1_048_576 + 1,
     }
     .max(256);
-    let file = std::fs::File::options().write(true).create_new(true).open(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let file = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(out)
+        .map_err(|e| format!("{}: {e}", out.display()))?;
     file.set_len(mib * 1_048_576).map_err(|e| format!("{}: {e}", out.display()))?;
     drop(file);
 
@@ -334,7 +385,11 @@ pub fn make_apfs_seed(tar: &Path, out: &Path, uuid: &str, name: &str) -> Result<
     let mut attached = Attached { device: None, mount: mount.clone(), mounted: false };
     let run = |program: &str, args: &[&str]| -> Result<(), String> {
         let status = Command::new(program).args(args).status().map_err(|e| format!("{program}: {e}"))?;
-        if status.success() { Ok(()) } else { Err(format!("{program} failed ({status})")) }
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("{program} failed ({status})"))
+        }
     };
     let output = Command::new("hdiutil")
         .args(["attach", "-nomount", "-imagekey", "diskimage-class=CRawDiskImage"])
@@ -344,7 +399,12 @@ pub fn make_apfs_seed(tar: &Path, out: &Path, uuid: &str, name: &str) -> Result<
     if !output.status.success() {
         return Err(format!("hdiutil did not attach {}", out.display()));
     }
-    let device = String::from_utf8_lossy(&output.stdout).lines().next().and_then(|line| line.split_whitespace().next()).unwrap_or("").to_string();
+    let device = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap_or("")
+        .to_string();
     if device.is_empty() {
         return Err(format!("hdiutil did not attach {}", out.display()));
     }
@@ -354,7 +414,13 @@ pub fn make_apfs_seed(tar: &Path, out: &Path, uuid: &str, name: &str) -> Result<
     if !listing.status.success() {
         return Err("diskutil list failed".into());
     }
-    let volume = String::from_utf8_lossy(&listing.stdout).lines().filter(|line| line.contains(name)).filter_map(|line| line.split_whitespace().last()).last().unwrap_or("").to_string();
+    let volume = String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter(|line| line.contains(name))
+        .filter_map(|line| line.split_whitespace().last())
+        .last()
+        .unwrap_or("")
+        .to_string();
     if volume.is_empty() {
         return Err(format!("no APFS volume on {device} after newfs_apfs"));
     }
@@ -444,7 +510,11 @@ mod tests {
         let source = source_dir.join("xnu.macho");
         std::fs::write(&source, b"XNU").unwrap();
         std::fs::write(source_dir.join("xnu.macho.build.json"), r#"{"config":"oneios_hosted_defconfig"}"#).unwrap();
-        std::fs::write(dir.join("custom.kc.build.json"), format!(r#"{{"inputs":{{"kernel":{{"path":"{}"}}}}}}"#, source.display())).unwrap();
+        std::fs::write(
+            dir.join("custom.kc.build.json"),
+            format!(r#"{{"inputs":{{"kernel":{{"path":"{}"}}}}}}"#, source.display()),
+        )
+        .unwrap();
         assert!(validate_kernel(&kernel, VmBackend::Auto, false).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }

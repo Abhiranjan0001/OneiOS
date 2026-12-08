@@ -26,9 +26,7 @@ pub struct Options {
 
 pub fn prepare(root: &Path, source: Option<&Path>, manifest: Option<&Path>) -> Result<PathBuf> {
     job::step("FairPlay local kit");
-    let explicit = source
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("COREFP_SRC").map(PathBuf::from));
+    let explicit = source.map(Path::to_path_buf).or_else(|| std::env::var_os("COREFP_SRC").map(PathBuf::from));
     let candidates: Vec<PathBuf> = match explicit {
         Some(path) => vec![path],
         None => vec![root.join("inputs/corefp"), root.join("out/corefp")],
@@ -48,10 +46,7 @@ pub fn prepare(root: &Path, source: Option<&Path>, manifest: Option<&Path>) -> R
                 .filter(|path| {
                     path.is_file()
                         && path.extension().is_some_and(|extension| {
-                            matches!(
-                                extension.to_string_lossy().as_ref(),
-                                "apk" | "apkm" | "xapk"
-                            )
+                            matches!(extension.to_string_lossy().as_ref(), "apk" | "apkm" | "xapk")
                         })
                 })
                 .collect();
@@ -98,9 +93,7 @@ pub fn prepare(root: &Path, source: Option<&Path>, manifest: Option<&Path>) -> R
         .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
     libraries.sort();
-    let manifest = manifest
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| root.join("out/fairplay-kit.json"));
+    let manifest = manifest.map(Path::to_path_buf).unwrap_or_else(|| root.join("out/fairplay-kit.json"));
     if let Some(parent) = manifest.parent() {
         fs::create_dir_all(parent)?;
     }

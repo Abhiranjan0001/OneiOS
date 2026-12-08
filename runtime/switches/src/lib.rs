@@ -337,6 +337,31 @@ pub const SWITCHES: &[Switch] = &[
          first encode.",
     ),
     Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        warning: Some("native runs full panel resolution (1440x3120 on S25 Ultra) and runs hotter than balanced."),
+        ..text(
+            conf("display-resolution", Kind::Choice(&["auto", "balanced", "native"]), "auto", None),
+            "Display",
+            "Display resolution",
+            "auto: this phone's default (1179x2556 @3x on S25 Ultra; native 1440x3120 @3x on S24 Ultra). \
+             balanced: 1179x2556 @3x (iPhone Pro @3x status bar, 33% fewer pixels than QHD+). \
+             native: full panel resolution at @3x (sharper, hotter). Explicit width/height still win.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        warning: Some("120 Hz draws twice as many frames per second and runs hotter on the S25 Ultra."),
+        ..text(
+            conf("display-hz", Kind::Choice(&["auto", "60", "120"]), "auto", None),
+            "Display",
+            "Refresh rate",
+            "auto: this phone's default (60 Hz on S25 Ultra; 120 Hz on S24 Ultra). 60: cooler 60 Hz cap. \
+             120: 120 Hz ProMotion (experimental on S25 Ultra). Explicit hz= still wins.",
+        )
+    },
+    Switch {
         part: "display",
         ..text(
             conf("display-post", Kind::Choice(&["apart", "serial"]), "apart", Some("serial")),
@@ -928,8 +953,8 @@ pub const KEYS: &[Key] = &[
     path("session"),
     path("kernel"),
     path("identity"),
-    key("boot-args", Kind::Text { max_len: 1024 }),
-    path("boot-args-add"),
+    key("boot-args", Kind::Text { max_len: 4096 }),
+    key("boot-args-add", Kind::Text { max_len: 4096 }),
     key("display", Kind::Text { max_len: 16 }),
     key("display-format", Kind::Choice(&["bgrx", "rgba16f"])),
     key("gpu", Kind::Choice(&["auto", "3d", "2d"])),
@@ -1331,6 +1356,22 @@ mod tests {
         assert!(!pf.line);
         assert!(check(&pf.rule(), "0").is_ok() && check(&pf.rule(), "1").is_ok() && check(&pf.rule(), "yes").is_ok());
         assert!(check(&pf.rule(), "2").is_err());
+        let dr = switch("display-resolution").unwrap();
+        assert_eq!(dr.place, Place::Conf);
+        assert_eq!(dr.default, "auto");
+        assert!(
+            check(&dr.rule(), "auto").is_ok()
+                && check(&dr.rule(), "balanced").is_ok()
+                && check(&dr.rule(), "native").is_ok()
+        );
+        assert!(check(&dr.rule(), "4k").is_err());
+        let dh = switch("display-hz").unwrap();
+        assert_eq!(dh.place, Place::Conf);
+        assert_eq!(dh.default, "auto");
+        assert!(
+            check(&dh.rule(), "auto").is_ok() && check(&dh.rule(), "60").is_ok() && check(&dh.rule(), "120").is_ok()
+        );
+        assert!(check(&dh.rule(), "90").is_err());
         let compat = switch("oneios-appleid-compat").unwrap();
         assert_eq!(compat.place, Place::BootArg);
         assert_eq!(compat.default, "1");

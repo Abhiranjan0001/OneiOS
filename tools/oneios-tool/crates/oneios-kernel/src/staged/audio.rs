@@ -816,8 +816,11 @@ mod tests {
         let start = text.find(name).unwrap_or_else(|| panic!("{name}"));
         let body = &text[start..];
         let body = &body[body.find("= {").unwrap() + 3..body.find("};").unwrap()];
-        body.lines().map(|l| l.split("//").next().unwrap()).flat_map(|l| l.split(','))
-            .filter_map(|n| n.trim().parse().ok()).collect()
+        body.lines()
+            .map(|l| l.split("//").next().unwrap())
+            .flat_map(|l| l.split(','))
+            .filter_map(|n| n.trim().parse().ok())
+            .collect()
     }
 
     /// fix-audio-curve: the staged tables are UniXNU-sheng's curve, -36 x (1 - v/128)^2 dB, step 0 silent.
@@ -842,11 +845,14 @@ mod tests {
     fn zero_step_defaults_to_zero_and_works_with_curve() {
         let synthetic = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kernelgen/golden/synthetic/audio.in"),
-        ).unwrap();
+        )
+        .unwrap();
         let staged = crate::build_oneios_audio::staged_text(synthetic).unwrap();
         assert!(staged.contains("uint32_t oneios_speaker_zero_step = 0;"), "S24 Ultra default must stay 0");
         assert!(staged.contains("PE_parse_boot_argn(\"oneios-audio-zero-step\", &oneios_speaker_zero_step, sizeof(oneios_speaker_zero_step));"));
-        assert!(staged.contains("if (oneios_speaker_zero_step >= OneiosVolumeSteps) oneios_speaker_zero_step = OneiosVolumeSteps - 1;"));
+        assert!(staged.contains(
+            "if (oneios_speaker_zero_step >= OneiosVolumeSteps) oneios_speaker_zero_step = OneiosVolumeSteps - 1;"
+        ));
         assert!(staged.contains("uint32_t oneiosGain(uint32_t v) { return v <= oneios_speaker_zero_step ? 0 : (oneios_audio_curve ? oneios_volume_gain_sheng[v] : oneios_volume_gain[v]); }"));
         assert!(staged.contains("oneios_speaker_gain == 0 ? \"silent, -\" : down ? \"-\" : \"\""));
     }
@@ -855,7 +861,8 @@ mod tests {
     fn mic_data_source_controls_and_selectors_are_staged() {
         let synthetic = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kernelgen/golden/synthetic/audio.in"),
-        ).unwrap();
+        )
+        .unwrap();
         let staged = crate::build_oneios_audio::staged_text(synthetic).unwrap();
         for needle in [
             "enum : uint32_t { OneiosMicSourceID = 2, OneiosMicSources = 4 };",
@@ -880,10 +887,14 @@ mod tests {
         ] {
             assert!(staged.contains(needle), "missing staged mic fragment: {needle}");
         }
-        assert!(staged.contains("if (OSObject *item = v->getObject(i)) list->setObject(item);"),
-                "oneiosMicAllControls must flatten volume control dictionary into the controls OSArray");
-        assert!(!staged.contains("if (list) list->setObject(v);"),
-                "oneiosMicAllControls must not nest OSArray inside OSArray");
+        assert!(
+            staged.contains("if (OSObject *item = v->getObject(i)) list->setObject(item);"),
+            "oneiosMicAllControls must flatten volume control dictionary into the controls OSArray"
+        );
+        assert!(
+            !staged.contains("if (list) list->setObject(v);"),
+            "oneiosMicAllControls must not nest OSArray inside OSArray"
+        );
         for needle in [
             "uint32_t oneios_mic_ring = 12000;",
             "uint32_t oneios_mic_safety = 480;",
@@ -903,7 +914,8 @@ mod tests {
     fn speaker_ring_safety_and_atomic_zero_stamp_are_staged() {
         let synthetic = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kernelgen/golden/synthetic/audio.in"),
-        ).unwrap();
+        )
+        .unwrap();
         let staged = crate::build_oneios_audio::staged_text(synthetic).unwrap();
         for needle in [
             "uint32_t oneios_speaker_ring = 12000;",
@@ -935,7 +947,8 @@ mod tests {
             let entry = format!("{sum}  {}  oneios-audio/DroidVMAudio.cpp", staged_real.len());
             let sha_file = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kernelgen/golden/staged.sha256"),
-            ).unwrap();
+            )
+            .unwrap();
             assert!(sha_file.lines().any(|l| l == entry), "update staged.sha256 line to: {entry}");
         }
     }

@@ -489,10 +489,7 @@ pub enum Shortcut {
 fn parsed_shortcuts() -> &'static [(Chord, Shortcut)] {
     static PARSED: OnceLock<Vec<(Chord, Shortcut)>> = OnceLock::new();
     PARSED.get_or_init(|| {
-        SHORTCUTS
-            .iter()
-            .filter_map(|(chord, action)| Chord::parse(chord).ok().map(|c| (c, *action)))
-            .collect()
+        SHORTCUTS.iter().filter_map(|(chord, action)| Chord::parse(chord).ok().map(|c| (c, *action))).collect()
     })
 }
 
@@ -723,7 +720,9 @@ impl Studio {
                     self.logs.live = None;
                     match error {
                         Some(e) => self.toast(e, true),
-                        None if !cancelled => self.toast(format!("Live log stream ended (exit {code:?})"), code != Some(0)),
+                        None if !cancelled => {
+                            self.toast(format!("Live log stream ended (exit {code:?})"), code != Some(0))
+                        }
                         None => {}
                     }
                 }
@@ -736,7 +735,9 @@ impl Studio {
         match ev {
             StreamEvent::Line { is_stderr, text } => {
                 let c = self.console_mut(id);
-                if id == ConsoleId::Build && let Some(progress) = BuildProgress::parse(&text) {
+                if id == ConsoleId::Build
+                    && let Some(progress) = BuildProgress::parse(&text)
+                {
                     let lane = progress
                         .phase()
                         .and_then(|phase| phase.split_once(": ").map(|(lane, _)| lane))

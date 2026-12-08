@@ -84,10 +84,8 @@ impl Service {
     /// `/healthz`.
     fn ensure_signer_warm(&self, wait_timeout: Duration) -> Result<(), SignError> {
         {
-            let guard = self
-                .state
-                .lock()
-                .map_err(|_| SignError::Unavailable(anyhow::anyhow!("signer lock poisoned")))?;
+            let guard =
+                self.state.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("signer lock poisoned")))?;
             if guard.signer.is_some() {
                 return Ok(());
             }
@@ -102,9 +100,7 @@ impl Service {
                 if timed_out.timed_out() || guard.warming {
                     return Err(SignError::Warming);
                 }
-                return Err(SignError::Unavailable(anyhow::anyhow!(
-                    "signer warm-up did not complete"
-                )));
+                return Err(SignError::Unavailable(anyhow::anyhow!("signer warm-up did not complete")));
             }
             // No other thread is warming; claim the warm slot and release the lock before
             // running Signer::new().
@@ -114,10 +110,8 @@ impl Service {
 
         let mut warm_guard = WarmingGuard::new(self);
         let built = Signer::new(&self.config, self.home_override.clone());
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| SignError::Unavailable(anyhow::anyhow!("signer lock poisoned")))?;
+        let mut guard =
+            self.state.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("signer lock poisoned")))?;
         guard.warming = false;
         warm_guard.disarm();
         match built {
@@ -153,10 +147,8 @@ impl Service {
     }
 
     fn sign_with_ready(&self, body: &[u8]) -> Result<Vec<u8>, SignError> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| SignError::Unavailable(anyhow::anyhow!("signer lock poisoned")))?;
+        let mut guard =
+            self.state.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("signer lock poisoned")))?;
         let Some(signer) = guard.signer.as_mut() else {
             return Err(SignError::Warming);
         };
@@ -199,9 +191,7 @@ impl Service {
                     }
                     Err(SignError::Unavailable(e)) | Err(SignError::Sign(e)) => {
                         if attempt == 1 || attempt % 10 == 0 {
-                            log(&format!(
-                                "warning: signer warm-up attempt {attempt} failed (will retry): {e:#}"
-                            ));
+                            log(&format!("warning: signer warm-up attempt {attempt} failed (will retry): {e:#}"));
                         }
                         std::thread::sleep(Duration::from_secs(3));
                     }
@@ -411,10 +401,7 @@ mod tests {
         assert!(!svc.is_ready());
 
         // While warming continues past the wait deadline, callers get Warming (HTTP 503).
-        assert!(matches!(
-            svc.ensure_signer_warm(Duration::from_millis(20)),
-            Err(SignError::Warming)
-        ));
+        assert!(matches!(svc.ensure_signer_warm(Duration::from_millis(20)), Err(SignError::Warming)));
 
         // When warming completes with failure, waiting callers wake and receive Unavailable.
         let svc_waker = Arc::clone(&svc);

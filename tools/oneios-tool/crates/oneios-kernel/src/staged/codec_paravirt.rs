@@ -17,16 +17,16 @@
 ///    both the service open's and the user client's), as it does for the GPU's. Every other process keeps the
 ///    sandbox's verdict. The name is `NativeSandboxGrantProcess` on the service, as the display's (`backboardd`),
 ///    the Wi-Fi interface's (`wifid,wifip2pd`) and the Droid-VM GPU carry.
-pub const CODEC_PARAVIRT: &[(&str, &str)] = &[
-    ("        setProperty(\"IOUserClientClass\", \"AppleVideoToolboxParavirtualizationUserClient\");\n",
-     r#"        setProperty("IOUserClientClass", "AppleVideoToolboxParavirtualizationUserClient");
+pub const CODEC_PARAVIRT: &[(&str, &str)] = &[(
+    "        setProperty(\"IOUserClientClass\", \"AppleVideoToolboxParavirtualizationUserClient\");\n",
+    r#"        setProperty("IOUserClientClass", "AppleVideoToolboxParavirtualizationUserClient");
         // OneiOS (kernel gen codec, edit 8): the sandbox grant (kernel/patches/oneios-hosted/0033-gpu-grant-decides.patch
         // reads NativeSandboxGrantProcess in place of the sandbox's verdict). Without it the WebKit GPU process's profile
         // refused this class (the 2026-12-04 boot's `IOUC AppleVideoToolboxParavirtualizationUserClient failed MACF in
         // process pid 810, com.apple.WebKit`), Safari decoded every video in software and the phone heated.
         setProperty("NativeSandboxGrantProcess", "com.apple.WebKit*,videocodecd");
-"#),
-];
+"#,
+)];
 
 #[cfg(test)]
 mod tests {
@@ -39,18 +39,9 @@ mod tests {
     fn grant_edit_shape() {
         let (anchor, replacement) = CODEC_PARAVIRT[0];
         assert_eq!(CODEC_PARAVIRT.len(), 1);
-        assert!(
-            replacement.contains(anchor),
-            "the replacement keeps the anchored line"
-        );
-        assert!(
-            replacement.contains("NativeSandboxGrantProcess"),
-            "the property the 0033 grant reads"
-        );
-        assert!(
-            replacement.contains("\"com.apple.WebKit*,videocodecd\""),
-            "the granted callers"
-        );
+        assert!(replacement.contains(anchor), "the replacement keeps the anchored line");
+        assert!(replacement.contains("NativeSandboxGrantProcess"), "the property the 0033 grant reads");
+        assert!(replacement.contains("\"com.apple.WebKit*,videocodecd\""), "the granted callers");
         assert!(
             anchor.matches("setProperty").count() == 1 && anchor.ends_with('\n'),
             "the anchor is upstream's one setProperty line, newline ended"

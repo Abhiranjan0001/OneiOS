@@ -159,7 +159,11 @@ pub fn repo() -> PathBuf {
         }
     }
     let up = |start: &Path| start.ancestors().find(|a| a.join("scripts/ios/env.sh").is_file()).map(Path::to_path_buf);
-    std::env::current_dir().ok().and_then(|d| up(&d)).or_else(|| std::env::current_exe().ok().and_then(|e| up(&e))).unwrap_or_else(|| PathBuf::from("."))
+    std::env::current_dir()
+        .ok()
+        .and_then(|d| up(&d))
+        .or_else(|| std::env::current_exe().ok().and_then(|e| up(&e)))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn is_executable(p: &Path) -> bool {
@@ -170,9 +174,13 @@ pub fn is_executable(p: &Path) -> bool {
 fn run(command: Command) -> anyhow::Result<i32> {
     let repo = repo();
     match command {
-        Command::Sign { identifier, entitlements, json, files } => sign::run(identifier.as_deref(), entitlements.as_deref(), json, &files).map(|()| 0),
+        Command::Sign { identifier, entitlements, json, files } => {
+            sign::run(identifier.as_deref(), entitlements.as_deref(), json, &files).map(|()| 0)
+        }
         Command::Codesign { args } => codesign::run(&args),
-        Command::MachoCheck { tbd, sdk, local, arch, files } => check::run(&repo, &check::Options { tbd, sdk, local, arch, files }),
+        Command::MachoCheck { tbd, sdk, local, arch, files } => {
+            check::run(&repo, &check::Options { tbd, sdk, local, arch, files })
+        }
         Command::Tbds { cache, image, out, names } => tbds::run(
             &repo,
             &tbds::Options {
@@ -183,13 +191,26 @@ fn run(command: Command) -> anyhow::Result<i32> {
             },
         ),
         Command::TbdDiff { a, b, a_listed, show } => diff::run(&a, &b, a_listed, show),
-        Command::MetalStageEdit { root, hooks, jobs, knows, rt } => metal::stage_edit(&root, &hooks, &jobs, knows == "1", rt).map(|()| 0),
-        Command::MetalRecord { root, bundle, record, hooks, target } => metal::record(&root, &bundle, &record, &hooks, &target).map(|()| 0),
-        Command::BundleRecord { root, bundle, record, target, sources } => metal::bundle_record(&root, &bundle, &record, &target, &sources).map(|()| 0),
-        Command::Gpuaddon { bundle, output, gl } => metal::gpuaddon(&bundle, &output, gl.as_deref()).map(|()| 0),
-        Command::Addon { output, metal, camera, gl, merge, replace, service_tree } => {
-            metal::addon_with(&output, metal.as_deref(), camera.as_deref(), gl.as_deref(), merge.as_deref(), replace, service_tree.as_deref()).map(|()| 0)
+        Command::MetalStageEdit { root, hooks, jobs, knows, rt } => {
+            metal::stage_edit(&root, &hooks, &jobs, knows == "1", rt).map(|()| 0)
         }
+        Command::MetalRecord { root, bundle, record, hooks, target } => {
+            metal::record(&root, &bundle, &record, &hooks, &target).map(|()| 0)
+        }
+        Command::BundleRecord { root, bundle, record, target, sources } => {
+            metal::bundle_record(&root, &bundle, &record, &target, &sources).map(|()| 0)
+        }
+        Command::Gpuaddon { bundle, output, gl } => metal::gpuaddon(&bundle, &output, gl.as_deref()).map(|()| 0),
+        Command::Addon { output, metal, camera, gl, merge, replace, service_tree } => metal::addon_with(
+            &output,
+            metal.as_deref(),
+            camera.as_deref(),
+            gl.as_deref(),
+            merge.as_deref(),
+            replace,
+            service_tree.as_deref(),
+        )
+        .map(|()| 0),
     }
 }
 
@@ -200,7 +221,11 @@ pub fn main(command: Command) -> i32 {
         Command::MachoCheck { .. } => "macho-check",
         Command::Tbds { .. } => "tbds",
         Command::TbdDiff { .. } => "tbd-diff",
-        Command::MetalStageEdit { .. } | Command::MetalRecord { .. } | Command::BundleRecord { .. } | Command::Gpuaddon { .. } | Command::Addon { .. } => "metal",
+        Command::MetalStageEdit { .. }
+        | Command::MetalRecord { .. }
+        | Command::BundleRecord { .. }
+        | Command::Gpuaddon { .. }
+        | Command::Addon { .. } => "metal",
     };
     match run(command) {
         Ok(n) => n,

@@ -54,10 +54,10 @@ fn s<'a>(v: &'a serde_json::Value, key: &str) -> Result<&'a str> {
 }
 
 /// The line of build-turnip-darwin.py that writes the meson cross file's compile and link arguments.
-const TURNIP_CROSS_ARGS: &str = r"''.join('%s = %r\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args',";
+const TURNIP_CROSS_ARGS: &str =
+    r"''.join('%s = %r\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args',";
 /// The same line with `-D_DARWIN_C_SOURCE` in the three compile arguments (not the link ones).
-const TURNIP_CROSS_ARGS_DARWIN: &str =
-    r"''.join('%s = %r\n' % (k, flags + ([] if 'link' in k else ['-D_DARWIN_C_SOURCE'])) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args',";
+const TURNIP_CROSS_ARGS_DARWIN: &str = r"''.join('%s = %r\n' % (k, flags + ([] if 'link' in k else ['-D_DARWIN_C_SOURCE'])) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args',";
 /// Why. flex 2.6.10 (Arch, 2026-11) writes `#define _POSIX_C_SOURCE 1` into every scanner it makes (for
 /// fileno()); flex 2.6.4 (macOS's /usr/bin/flex, and the laptop's until 2026-11) does not. With _POSIX_C_SOURCE and
 /// no _DARWIN_C_SOURCE, Darwin's sys/cdefs.h lowers __DARWIN_C_LEVEL, and dlfcn.h hides Dl_info and dladdr, which
@@ -70,7 +70,9 @@ const TURNIP_CROSS_ARGS_WHY: &str =
 /// plug-in script links the bridge on metal2vulkan-rt (userland/metal/rt/build.sh ios builds it into the place the script
 /// reads) instead of building the old one.
 pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) -> Result<()> {
-    let hooks: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(hooks).with_context(|| hooks.display().to_string())?).with_context(|| hooks.display().to_string())?;
+    let hooks: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(hooks).with_context(|| hooks.display().to_string())?)
+            .with_context(|| hooks.display().to_string())?;
     let pins = root.join("scripts/data/adreno-compiler-inputs.json");
     let mut source = oneios_json::read(&pins.to_string_lossy())?;
     match &mut source {
@@ -172,7 +174,8 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
     // frontend's goes, the script's is inserted.
     let frontend = root.join("drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm");
     let text = std::fs::read_to_string(&frontend).with_context(|| frontend.display().to_string())?;
-    let (begin, end) = ("static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);\n", "static void installAnswers(Class cls) {\n");
+    let (begin, end) =
+        ("static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);\n", "static void installAnswers(Class cls) {\n");
     if text.matches(begin).count() != 1 || text.matches(end).count() != 1 || text.find(begin) > text.find(end) {
         bail!("NativeBridgeMetalFrontend.mm: the supportsFamily: caller block is not where it was");
     }
@@ -222,17 +225,27 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
     let cut = |from: &str, to: &str, after: usize| -> Result<(usize, usize)> {
         let a = text.find(from).ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has no {from:?}"))?;
         let b = a.max(after);
-        let z = text[b..].find(to).map(|i| i + b).ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has no {to:?} after {from:?}"))?;
+        let z = text[b..]
+            .find(to)
+            .map(|i| i + b)
+            .ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has no {to:?} after {from:?}"))?;
         Ok((a, z))
     };
     let (a1, z1) = cut("setenv(\"CA_DISABLE_FRAMEBUFFER_COMPRESSION\"", "#endif", 0)?;
-    let a2 = text.find("static unsigned patchFramebufferBranch").ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has no patchFramebufferBranch"))?;
-    let z2 = text.find("static unsigned gReports").ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has no gReports"))?;
+    let a2 = text
+        .find("static unsigned patchFramebufferBranch")
+        .ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has no patchFramebufferBranch"))?;
+    let z2 =
+        text.find("static unsigned gReports").ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has no gReports"))?;
     let arm64e_only = format!("{}{}", &text[a1..z1], text.get(a2..z2).unwrap_or(""));
     let re = regex::Regex::new(r"0x1[0-9a-f]{8}\b").expect("the pattern");
-    let unknown: std::collections::BTreeSet<&str> = re.find_iter(&arm64e_only).map(|m| m.as_str()).filter(|a| !known.contains(*a)).collect();
+    let unknown: std::collections::BTreeSet<&str> =
+        re.find_iter(&arm64e_only).map(|m| m.as_str()).filter(|a| !known.contains(*a)).collect();
     if !unknown.is_empty() {
-        bail!("shared cache addresses in the arm64e code that the hooks file does not name: {}", unknown.into_iter().collect::<Vec<_>>().join(", "));
+        bail!(
+            "shared cache addresses in the arm64e code that the hooks file does not name: {}",
+            unknown.into_iter().collect::<Vec<_>>().join(", ")
+        );
     }
     // at the top, so that the plug-in's own code and the OneiOS files appended to it (DisplayWide.inc) both see them
     let defines = hook_defines(&hooks)?;
@@ -256,9 +269,14 @@ pub fn hook_options(text: &str, hooks: &serde_json::Value) -> Result<(String, Ve
     let Some(options) = hooks.get("options") else { return Ok((text.to_string(), Vec::new())) };
     let base = s(options, "base")?;
     let mut map: Vec<(u64, u64, String)> = Vec::new();
-    let list = options.get("bool").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("the hooks file: \"options\" has no list \"bool\""))?;
+    let list = options
+        .get("bool")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("the hooks file: \"options\" has no list \"bool\""))?;
     for o in list {
-        let n = |k: &str| o.get(k).and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("the hooks file: option {o} has no number {k:?}"));
+        let n = |k: &str| {
+            o.get(k).and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("the hooks file: option {o} has no number {k:?}"))
+        };
         map.push((n("upstream")?, n("value")?, s(o, "name")?.to_string()));
     }
     let lead = format!("{base} + ");
@@ -268,11 +286,12 @@ pub fn hook_options(text: &str, hooks: &serde_json::Value) -> Result<(String, Ve
         let after = &rest[i + lead.len()..];
         let digits = after.chars().take_while(char::is_ascii_digit).count();
         out.push_str(&rest[..i + lead.len()]);
-        let number: u64 = after[..digits].parse().map_err(|_| anyhow!("NativeAdrenoMetalPlugin.mm: {lead}is not followed by a number"))?;
-        let k = map
-            .iter()
-            .position(|(up, _, _)| *up == number)
-            .ok_or_else(|| anyhow!("NativeAdrenoMetalPlugin.mm has {lead}{number}, an option the hooks file does not name"))?;
+        let number: u64 = after[..digits]
+            .parse()
+            .map_err(|_| anyhow!("NativeAdrenoMetalPlugin.mm: {lead}is not followed by a number"))?;
+        let k = map.iter().position(|(up, _, _)| *up == number).ok_or_else(|| {
+            anyhow!("NativeAdrenoMetalPlugin.mm has {lead}{number}, an option the hooks file does not name")
+        })?;
         seen[k] += 1;
         out.push_str(&map[k].1.to_string());
         rest = &after[digits..];
@@ -316,14 +335,20 @@ pub fn hook_defines(hooks: &serde_json::Value) -> Result<String> {
             if name.is_empty() || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
                 bail!("the hooks file: option name {name:?} is not a C name");
             }
-            let value = o.get("value").and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("the hooks file: option {name} has no number \"value\""))?;
+            let value = o
+                .get("value")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| anyhow!("the hooks file: option {name} has no number \"value\""))?;
             out.push_str(&format!("#define ONEIOS_CA_OPTION_{name} {value}\n"));
         }
     }
     if let Some(scaler) = hooks.get("scaler") {
         let token = s(scaler, "token")?;
         let value = s(scaler, "value")?;
-        let checks = scaler.get("checks").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("the hooks file: \"scaler\" has no list \"checks\""))?;
+        let checks = scaler
+            .get("checks")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow!("the hooks file: \"scaler\" has no list \"checks\""))?;
         if checks.is_empty() {
             bail!("the hooks file: \"scaler\" \"checks\" is empty");
         }
@@ -1287,7 +1312,12 @@ fn prime_shaders_edits() -> Vec<(&'static str, String, &'static str)> {
 fn first_line(cmd: &[&str], stderr: bool) -> String {
     let Some((prog, args)) = cmd.split_first() else { return String::new() };
     match std::process::Command::new(prog).args(args).output() {
-        Ok(o) => String::from_utf8_lossy(if stderr { &o.stderr } else { &o.stdout }).lines().next().unwrap_or("").trim().to_string(),
+        Ok(o) => String::from_utf8_lossy(if stderr { &o.stderr } else { &o.stdout })
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
         Err(_) => String::new(),
     }
 }
@@ -1310,7 +1340,11 @@ pub fn record(root: &Path, bundle: &Path, record: &Path, hooks: &Path, target: &
     for name in ["NativeAdrenoMetal", "libvulkan_freedreno.dylib"] {
         let path = bundle.join(name);
         let data = std::fs::read(&path).with_context(|| path.display().to_string())?;
-        let info = oneios_tweaks::macho::describe(&data).map_err(|e| anyhow!("{}: {e}", path.display()))?.into_iter().next().ok_or_else(|| anyhow!("{}: no slice", path.display()))?;
+        let info = oneios_tweaks::macho::describe(&data)
+            .map_err(|e| anyhow!("{}: {e}", path.display()))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("{}: no slice", path.display()))?;
         let mut f = Map::new();
         f.insert("bytes".into(), Value::Number(data.len().into()));
         f.insert("cdhash".into(), Value::String(info.cdhash));
@@ -1320,7 +1354,10 @@ pub fn record(root: &Path, bundle: &Path, record: &Path, hooks: &Path, target: &
         f.insert("minos".into(), info.minos.map(Value::String).unwrap_or(Value::Null));
         files.insert(name.into(), Value::Object(f));
     }
-    let mut cdhashes: Vec<String> = files.values().filter_map(|f| if let Value::Object(m) = f { m.get("cdhash").map(Value::text) } else { None }).collect();
+    let mut cdhashes: Vec<String> = files
+        .values()
+        .filter_map(|f| if let Value::Object(m) = f { m.get("cdhash").map(Value::text) } else { None })
+        .collect();
     cdhashes.sort();
     let tbd_root = std::path::PathBuf::from(env("IOS_TBD")?);
     let tbd = tbd_root.join("tbd.json");
@@ -1347,7 +1384,8 @@ pub fn record(root: &Path, bundle: &Path, record: &Path, hooks: &Path, target: &
     r.insert("linker".into(), Value::String(first_line(&[&env("IOS_LD")?, "-v"], true)));
     r.insert("rustc".into(), Value::String(first_line(&["rustc", "+1.98.0", "--version"], false)));
     r.insert("sources".into(), Value::Object(sources));
-    let hooks_rel = hooks.strip_prefix(root).map(|p| p.display().to_string()).unwrap_or_else(|_| hooks.display().to_string());
+    let hooks_rel =
+        hooks.strip_prefix(root).map(|p| p.display().to_string()).unwrap_or_else(|_| hooks.display().to_string());
     r.insert("hooks".into(), Value::String(hooks_rel));
     let check = if checked_with_guest_stubs {
         "ios macho-check passed against the guest's shared-cache stubs"
@@ -1360,7 +1398,13 @@ pub fn record(root: &Path, bundle: &Path, record: &Path, hooks: &Path, target: &
     for (name, f) in &files {
         if let Value::Object(m) = f {
             let g = |k: &str| m.get(k).map(Value::text).unwrap_or_default();
-            println!("metal:   {name}: {} bytes, CDHash {} ({}, {}-byte pages)", g("bytes"), g("cdhash"), g("arch"), g("page_size"));
+            println!(
+                "metal:   {name}: {} bytes, CDHash {} ({}, {}-byte pages)",
+                g("bytes"),
+                g("cdhash"),
+                g("arch"),
+                g("page_size")
+            );
         }
     }
     println!("metal:   SDK {} {}", env("IOS_SDK_VERSION")?, env("IOS_SDK")?);
@@ -1375,7 +1419,11 @@ type AddonFile = crate::addon::AddonFile;
 
 fn file_mode(p: &Path) -> Result<u32> {
     use std::os::unix::fs::PermissionsExt;
-    Ok(if std::fs::metadata(p).with_context(|| p.display().to_string())?.permissions().mode() & 0o111 != 0 { 0o755 } else { 0o644 })
+    Ok(if std::fs::metadata(p).with_context(|| p.display().to_string())?.permissions().mode() & 0o111 != 0 {
+        0o755
+    } else {
+        0o644
+    })
 }
 
 /// The Galaxy A56's Metal plug-in (userland/metal-amd): a bundle folder of this name keeps it under addons/.
@@ -1417,7 +1465,8 @@ fn bundle_files(bundle: &Path, publish: bool) -> Result<Vec<AddonFile>> {
     let mut files: Vec<AddonFile> = Vec::new();
     let name = addon_bundle_name(bundle);
     fn walk(dir: &Path, rel: &str, bundle: &str, out: &mut Vec<AddonFile>) -> Result<()> {
-        let mut entries: Vec<_> = std::fs::read_dir(dir).with_context(|| dir.display().to_string())?.flatten().collect();
+        let mut entries: Vec<_> =
+            std::fs::read_dir(dir).with_context(|| dir.display().to_string())?.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         // os.walk's order: this folder's files (by name), then each folder (by name)
         let (mut dirs, mut names) = (Vec::new(), Vec::new());
@@ -1455,7 +1504,8 @@ fn camera_files(dir: &Path) -> Result<Vec<AddonFile>> {
     if file.file_name().and_then(|n| n.to_str()) != Some("H9ISP.mediacapture") {
         bail!("{}: not H9ISP.mediacapture (or a folder that holds it)", file.display());
     }
-    let data = std::fs::read(&file).with_context(|| format!("{}: run userland/camera/build.sh first", file.display()))?;
+    let data =
+        std::fs::read(&file).with_context(|| format!("{}: run userland/camera/build.sh first", file.display()))?;
     Ok(vec![("camera/MediaCapture/H9ISP.mediacapture".into(), file_mode(&file)?, data)])
 }
 
@@ -1542,7 +1592,6 @@ pub fn addon_with(
     Ok(())
 }
 
-
 /// The Galaxy A56's boot addon in memory: the Metal plug-in (`OneiOSRadeonMetal.bundle`) and, when given, its OpenGL ES
 /// (`OneiOSRadeonGL.bundle`) under addons/, as `ios gpuaddon BUNDLE OUT --gl GL` writes it, and the CDHash of every Mach-O
 /// in it (sorted, each once): what the image's owner-trust.json must list. The phone's Update the kernel and Make iOS image
@@ -1576,7 +1625,8 @@ pub fn bundle_record(root: &Path, bundle: &Path, record: &Path, target: &str, so
     let mut files = Map::new();
     let mut stack = vec![(bundle.to_path_buf(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
-        let mut entries: Vec<_> = std::fs::read_dir(&dir).with_context(|| dir.display().to_string())?.flatten().collect();
+        let mut entries: Vec<_> =
+            std::fs::read_dir(&dir).with_context(|| dir.display().to_string())?.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let p = e.path();
@@ -1590,7 +1640,11 @@ pub fn bundle_record(root: &Path, bundle: &Path, record: &Path, target: &str, so
             if data.get(..4) != Some(&[0xcf, 0xfa, 0xed, 0xfe]) {
                 continue;
             }
-            let info = oneios_tweaks::macho::describe(&data).map_err(|e| anyhow!("{}: {e}", p.display()))?.into_iter().next().ok_or_else(|| anyhow!("{}: no slice", p.display()))?;
+            let info = oneios_tweaks::macho::describe(&data)
+                .map_err(|e| anyhow!("{}: {e}", p.display()))?
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("{}: no slice", p.display()))?;
             let mut f = Map::new();
             f.insert("bytes".into(), Value::Number(data.len().into()));
             f.insert("cdhash".into(), Value::String(info.cdhash));
@@ -1604,7 +1658,10 @@ pub fn bundle_record(root: &Path, bundle: &Path, record: &Path, target: &str, so
     if files.is_empty() {
         bail!("{}: no Mach-O in the bundle", bundle.display());
     }
-    let mut cdhashes: Vec<String> = files.values().filter_map(|f| if let Value::Object(m) = f { m.get("cdhash").map(Value::text) } else { None }).collect();
+    let mut cdhashes: Vec<String> = files
+        .values()
+        .filter_map(|f| if let Value::Object(m) = f { m.get("cdhash").map(Value::text) } else { None })
+        .collect();
     cdhashes.sort();
     let mut pins = Map::new();
     for s in sources {
@@ -1633,7 +1690,9 @@ mod tests {
     use super::*;
 
     fn hooks_file(target: &str) -> serde_json::Value {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/metal/hooks").join(format!("{}.json", target.replace(' ', "-")));
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../userland/metal/hooks")
+            .join(format!("{}.json", target.replace(' ', "-")));
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
     }
 
@@ -1649,8 +1708,14 @@ mod tests {
         assert_eq!(said.len(), 2);
         assert!(said[0].contains("+ 128 -> 0x1e702116c + 129 (2 places): CA_FORCE_FP16_FRAMEBUFFER"), "{said:?}");
         // an option the file does not name, or a named one not in the text: refused
-        assert!(hook_options("x(0x1e702116c + 140)", &hooks_file("iPhone18,2 24B156")).unwrap_err().to_string().contains("+ 140, an option the hooks file does not name"));
-        assert!(hook_options("x(0x1e702116c + 128)", &hooks_file("iPhone18,2 24B156")).unwrap_err().to_string().contains("no 0x1e702116c + 156 (CA_ALLOW_EDR_MIRRORING)"));
+        assert!(hook_options("x(0x1e702116c + 140)", &hooks_file("iPhone18,2 24B156"))
+            .unwrap_err()
+            .to_string()
+            .contains("+ 140, an option the hooks file does not name"));
+        assert!(hook_options("x(0x1e702116c + 128)", &hooks_file("iPhone18,2 24B156"))
+            .unwrap_err()
+            .to_string()
+            .contains("no 0x1e702116c + 156 (CA_ALLOW_EDR_MIRRORING)"));
         // no "options": the text as it was
         assert_eq!(hook_options("0x1e702116c + 140", &serde_json::json!({})).unwrap().0, "0x1e702116c + 140");
     }
@@ -1685,17 +1750,38 @@ mod tests {
         // A hooks file without "scaler" defines 0ull so ScreenRecord.inc skips cleanly
         let minimal = serde_json::json!({"target": "test", "anchor": {"value": "0x180000000"}});
         let m = hook_defines(&minimal).unwrap();
-        assert!(m.contains("#define ONEIOS_CA_SCALER_TOKEN 0ull\n") && m.contains("#define ONEIOS_CA_SCALER_VALUE 0ull\n") && !m.contains("ONEIOS_CA_SCALER_CHECKS"), "{m}");
+        assert!(
+            m.contains("#define ONEIOS_CA_SCALER_TOKEN 0ull\n")
+                && m.contains("#define ONEIOS_CA_SCALER_VALUE 0ull\n")
+                && !m.contains("ONEIOS_CA_SCALER_CHECKS"),
+            "{m}"
+        );
         // DisplayWide.inc and ScreenRecord.inc use the defines, and no build's addresses of their own
         let addr_re = regex::Regex::new(r"0x1[0-9a-f]{8}").unwrap();
-        let inc = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/metal/DisplayWide.inc")).unwrap();
+        let inc = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/metal/DisplayWide.inc"),
+        )
+        .unwrap();
         let code: String = inc.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-        assert!(code.contains("ONEIOS_CA_DEBUG_OPTIONS + ONEIOS_CA_OPTION_CA_FORCE_FP16_FRAMEBUFFER + slide") && code.contains("- ONEIOS_CA_RENDER_SERVER_START;"));
+        assert!(
+            code.contains("ONEIOS_CA_DEBUG_OPTIONS + ONEIOS_CA_OPTION_CA_FORCE_FP16_FRAMEBUFFER + slide")
+                && code.contains("- ONEIOS_CA_RENDER_SERVER_START;")
+        );
         assert!(addr_re.find(&code).is_none(), "an address in DisplayWide.inc's code");
-        let sr = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/metal/ScreenRecord.inc")).unwrap();
+        let sr = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/metal/ScreenRecord.inc"),
+        )
+        .unwrap();
         let sr_code: String = sr.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-        assert!(sr_code.contains("ONEIOS_CA_SCALER_TOKEN") && sr_code.contains("ONEIOS_CA_SCALER_VALUE") && sr_code.contains("ONEIOS_CA_SCALER_CHECKS"));
-        assert!(sr_code.contains("(token & 3) != 2"), "ScreenRecord.inc must treat arm64 libdispatch generation tokens as done");
+        assert!(
+            sr_code.contains("ONEIOS_CA_SCALER_TOKEN")
+                && sr_code.contains("ONEIOS_CA_SCALER_VALUE")
+                && sr_code.contains("ONEIOS_CA_SCALER_CHECKS")
+        );
+        assert!(
+            sr_code.contains("(token & 3) != 2"),
+            "ScreenRecord.inc must treat arm64 libdispatch generation tokens as done"
+        );
         assert!(addr_re.find(&sr_code).is_none(), "an address in ScreenRecord.inc's code");
     }
 
@@ -1703,7 +1789,8 @@ mod tests {
     /// the arm64e code uses is named, and what stage_edit makes of it holds only the target's.
     #[test]
     fn both_hooks_files_fit_the_pinned_plugin() {
-        let upstream = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeAdrenoMetalPlugin.mm");
+        let upstream =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeAdrenoMetalPlugin.mm");
         let Ok(text) = std::fs::read_to_string(&upstream) else {
             eprintln!("skipped: no {} (scripts/setup/get-references.sh NativeMetal)", upstream.display());
             return;
@@ -1720,7 +1807,17 @@ mod tests {
             }
             assert!(t.contains(&format!("{} + slide", hooks["branch"]["address"].as_str().unwrap())), "{target}");
             if target.ends_with("24B156") {
-                for gone in ["0x1846dce88", "0x184461928", "0x184461838", "0x1e7021014", "0x1e7021104", "0x1e702116c", "0x1e701bdd9", "0x1e7020780", "0x1e9021680"] {
+                for gone in [
+                    "0x1846dce88",
+                    "0x184461928",
+                    "0x184461838",
+                    "0x1e7021014",
+                    "0x1e7021104",
+                    "0x1e702116c",
+                    "0x1e701bdd9",
+                    "0x1e7020780",
+                    "0x1e9021680",
+                ] {
                     assert!(!t.contains(gone), "{target}: {gone} is still there");
                 }
                 assert!(t.contains("0x1edf3e5cc + 159 + slide") && t.contains("0x1edf3e5cc + 129 + gSlide"));
@@ -1779,7 +1876,8 @@ mod tests {
         }
         let out = dir.join("a.gpuaddon");
         gpuaddon(&m, &out, Some(&g)).unwrap();
-        let names: Vec<String> = read_gpuaddon(&std::fs::read(&out).unwrap()).unwrap().into_iter().map(|f| f.0).collect();
+        let names: Vec<String> =
+            read_gpuaddon(&std::fs::read(&out).unwrap()).unwrap().into_iter().map(|f| f.0).collect();
         assert_eq!(
             names,
             vec![
@@ -1830,19 +1928,39 @@ mod tests {
     /// the bridge has none), an empty scope to none, any other scope and the resource form to the full one; the encode
     /// thread's fixed priority only with the debug file.
     fn check_barrier_and_priority(text: &str) {
-        assert_eq!(text.matches("extern \"C\" bool nmb_encoder_texture_barrier(NmbEncoder *) __attribute__((weak));").count(), 1);
-        assert!(text.contains("return nmb_encoder_texture_barrier?nmb_encoder_texture_barrier:nmb_encoder_memory_barrier;"));
+        assert_eq!(
+            text.matches("extern \"C\" bool nmb_encoder_texture_barrier(NmbEncoder *) __attribute__((weak));").count(),
+            1
+        );
+        assert!(
+            text.contains("return nmb_encoder_texture_barrier?nmb_encoder_texture_barrier:nmb_encoder_memory_barrier;")
+        );
         // the texture barrier is declared after the memory barrier it falls back to
-        assert!(text.find("extern \"C\" bool nmb_encoder_memory_barrier(").unwrap() < text.find("extern \"C\" bool nmb_encoder_texture_barrier(").unwrap());
+        assert!(
+            text.find("extern \"C\" bool nmb_encoder_memory_barrier(").unwrap()
+                < text.find("extern \"C\" bool nmb_encoder_texture_barrier(").unwrap()
+        );
         assert!(text.contains("- (void)textureBarrier {bool (*f)(NmbEncoder *)=nbRenderTargetBarrier();if(f)ENCODE([self check:f(self.handle) what:\"textureBarrier\"]);}"));
-        let scope = text.lines().find(|l| l.starts_with("- (void)memoryBarrierWithScope:(MTLBarrierScope)s afterStages:")).unwrap();
-        let (empty, rt, full) = (scope.find("if(!s)return;").unwrap(), scope.find("if((s&~(MTLBarrierScope)4)==0){").unwrap(), scope.find("nmb_encoder_memory_barrier(self.handle)").unwrap());
+        let scope = text
+            .lines()
+            .find(|l| l.starts_with("- (void)memoryBarrierWithScope:(MTLBarrierScope)s afterStages:"))
+            .unwrap();
+        let (empty, rt, full) = (
+            scope.find("if(!s)return;").unwrap(),
+            scope.find("if((s&~(MTLBarrierScope)4)==0){").unwrap(),
+            scope.find("nmb_encoder_memory_barrier(self.handle)").unwrap(),
+        );
         assert!(empty < rt && rt < full, "{scope}");
         assert!(scope[rt..full].contains("nbRenderTargetBarrier()") && scope[rt..full].contains("return;}"), "{scope}");
-        let resources = text.lines().find(|l| l.contains("memoryBarrierWithResources:") && l.contains("afterStages:")).unwrap();
-        assert!(resources.contains("nmb_encoder_memory_barrier(self.handle)") && !resources.contains("texture_barrier"));
+        let resources =
+            text.lines().find(|l| l.contains("memoryBarrierWithResources:") && l.contains("afterStages:")).unwrap();
+        assert!(
+            resources.contains("nmb_encoder_memory_barrier(self.handle)") && !resources.contains("texture_barrier")
+        );
         // the compute encoder's stay the full barrier
-        assert!(text.contains("- (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;if(nmb_encoder_memory_barrier)ENCODE("));
+        assert!(text.contains(
+            "- (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;if(nmb_encoder_memory_barrier)ENCODE("
+        ));
         assert!(!text.contains("|| isRenderServer();"));
         assert!(text.contains(" return access(\"/private/var/ngpu/debug/encode-priority\",F_OK)==0;\n}\n"));
         assert!(text.contains(" if(access(\"/private/var/ngpu/debug/no-encode-priority\",F_OK)==0)return false;\n"));
@@ -1864,12 +1982,14 @@ mod tests {
     /// stage_edit makes them: the supportsFamily: block out, then each anchor found exactly once, in order.
     #[test]
     fn the_frontend_edits_fit_the_pinned_frontend() {
-        let upstream = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeBridgeMetalFrontend.mm");
+        let upstream =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeBridgeMetalFrontend.mm");
         let Ok(text) = std::fs::read_to_string(&upstream) else {
             eprintln!("skipped: no {} (scripts/setup/get-references.sh NativeMetal)", upstream.display());
             return;
         };
-        let (begin, end) = ("static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);\n", "static void installAnswers(Class cls) {\n");
+        let (begin, end) =
+            ("static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);\n", "static void installAnswers(Class cls) {\n");
         let (b, e) = (text.find(begin).unwrap(), text.find(end).unwrap());
         let dir = std::env::temp_dir().join(format!("oneios-ios-frontend-pin-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("d")).unwrap();
@@ -1877,7 +1997,8 @@ mod tests {
         edit(&dir, "d/F.mm", &frontend_camera_edits()).unwrap();
         check_barrier_and_priority(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
         // Also verify client_cache_edits and pool_row_edits against the pinned NativeAdrenoMetalPlugin.mm.
-        let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeAdrenoMetalPlugin.mm");
+        let plugin =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeAdrenoMetalPlugin.mm");
         if let Ok(ptext) = std::fs::read_to_string(&plugin) {
             std::fs::write(dir.join("d/P.mm"), &ptext).unwrap();
             edit(&dir, "d/P.mm", &pool_row_edits()).unwrap();
@@ -1901,7 +2022,8 @@ mod tests {
         assert!(text.contains("(k, flags + ([] if 'link' in k else ['-D_DARWIN_C_SOURCE'])) for k in ('c_args',"));
         assert!(text.ends_with("'cpp_link_args',\n"));
         // a second stage of the same copy finds no upstream line: refused, as every other edit
-        assert!(edit(&dir, "s/t.py", &[(TURNIP_CROSS_ARGS, TURNIP_CROSS_ARGS_DARWIN.into(), TURNIP_CROSS_ARGS_WHY)]).is_err());
+        assert!(edit(&dir, "s/t.py", &[(TURNIP_CROSS_ARGS, TURNIP_CROSS_ARGS_DARWIN.into(), TURNIP_CROSS_ARGS_WHY)])
+            .is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1916,10 +2038,14 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("d/F.mm")).unwrap();
         assert_eq!(text.matches("static uint64_t nbKnownOptions(uint64_t raw,const char *what) {").count(), 1);
         assert_eq!(text.matches("nbKnownOptions(").count(), 8);
-        assert!(text.contains("pipelineLibrary:(id)library\n                                 error:(NSError **)error {"));
+        assert!(
+            text.contains("pipelineLibrary:(id)library\n                                 error:(NSError **)error {")
+        );
         assert!(text.contains("heap.options=(MTLResourceOptions)heapOptions;"));
         // NativeMetal 3c46b5e: the rebuilt function is declared before the retry's block, not inside it
-        assert!(text.contains(" NBFunction *rebuilt=nil;\n if(!handle) {\n  rebuilt=zeroRestFunction((NBFunction *)d.computeFunction);\n"));
+        assert!(text.contains(
+            " NBFunction *rebuilt=nil;\n if(!handle) {\n  rebuilt=zeroRestFunction((NBFunction *)d.computeFunction);\n"
+        ));
         assert!(!text.contains("  NBFunction *rebuilt=zeroRestFunction((NBFunction *)d.computeFunction);"));
         assert!(text.contains("static dispatch_source_t timer=dispatch_source_create("));
         assert!(text.contains("- (BOOL)isCompressed {"));
@@ -1978,17 +2104,25 @@ mod tests {
         let out = dir.join("c.gpuaddon");
         addon(&out, None, Some(&cam), None).unwrap();
         let files = read_gpuaddon(&std::fs::read(&out).unwrap()).unwrap();
-        assert_eq!(files.iter().map(|f| (f.0.as_str(), f.1)).collect::<Vec<_>>(), vec![("camera/MediaCapture/H9ISP.mediacapture", 0o644)]);
+        assert_eq!(
+            files.iter().map(|f| (f.0.as_str(), f.1)).collect::<Vec<_>>(),
+            vec![("camera/MediaCapture/H9ISP.mediacapture", 0o644)]
+        );
         assert_eq!(files[0].2, b"not a Mach-O");
         // no Mach-O in it: an empty CDHash list
         assert_eq!(std::fs::read_to_string(dir.join("c.gpuaddon.cdhashes")).unwrap(), "");
         // both: the Metal files first (as `ios gpuaddon` writes them), then the camera's; the file itself is taken too
         let both = dir.join("b.gpuaddon");
         addon(&both, Some(&b), Some(&cam.join("H9ISP.mediacapture")), None).unwrap();
-        let names: Vec<String> = read_gpuaddon(&std::fs::read(&both).unwrap()).unwrap().into_iter().map(|f| f.0).collect();
+        let names: Vec<String> =
+            read_gpuaddon(&std::fs::read(&both).unwrap()).unwrap().into_iter().map(|f| f.0).collect();
         assert_eq!(
             names,
-            ["addons/NativeAdrenoMetal.bundle/Info.plist", "addons/NativeAdrenoMetal.publish", "camera/MediaCapture/H9ISP.mediacapture"]
+            [
+                "addons/NativeAdrenoMetal.bundle/Info.plist",
+                "addons/NativeAdrenoMetal.publish",
+                "camera/MediaCapture/H9ISP.mediacapture"
+            ]
         );
         // the Metal part is byte for byte `ios gpuaddon`'s
         let metal = dir.join("m.gpuaddon");

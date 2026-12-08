@@ -15,11 +15,9 @@ use super::{build_jobs, checked, output_checked, IosEnv, Result};
 
 const UNICORN_SHA: &str = "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4";
 const UNICORN_HOST_SHA: &str = "ddb196ec82b52e502c18e4a34478bf7b9f61c83c2ebaa95c74d8ded45a95da9c";
-const UNICORN_HOST_WHEEL_SHA: &str =
-    "9d6e6dea140560de4ebd8446661f7ef84a357d428c14a3ef09dacd306ec8c239";
+const UNICORN_HOST_WHEEL_SHA: &str = "9d6e6dea140560de4ebd8446661f7ef84a357d428c14a3ef09dacd306ec8c239";
 const UNICORN_WHEEL_URL: &str = "https://files.pythonhosted.org/packages/e7/df/ded5e3684c2d7600b30cc8a7530277b8cb36644a1a9d34cade7ebb45604c/unicorn-2.1.4-cp37-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl";
-const UNICORN_TAR_URL: &str =
-    "https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz";
+const UNICORN_TAR_URL: &str = "https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, ValueEnum)]
 pub enum Component {
@@ -92,11 +90,7 @@ impl<'a> SapdBuild<'a> {
             }
             fs::create_dir_all(&extracted)?;
             checked(
-                Command::new("unzip")
-                    .arg("-q")
-                    .arg(&wheel)
-                    .arg("-d")
-                    .arg(&extracted),
+                Command::new("unzip").arg("-q").arg(&wheel).arg("-d").arg(&extracted),
                 "extract Unicorn host wheel",
             )?;
             fs::copy(extracted.join("unicorn/lib/libunicorn.so.2"), &library)?;
@@ -128,21 +122,13 @@ impl<'a> SapdBuild<'a> {
         }
         fs::create_dir_all(&self.unicorn_src)?;
         checked(
-            Command::new("tar")
-                .arg("-xzf")
-                .arg(&tarball)
-                .arg("-C")
-                .arg(&self.unicorn_src),
+            Command::new("tar").arg("-xzf").arg(&tarball).arg("-C").arg(&self.unicorn_src),
             "extract Unicorn source",
         )?;
         let source = self.unicorn_src.join("unicorn-2.1.4");
         let patch = fs::File::open(self.root.join("tools/sapd/patches/unicorn-ios.patch"))?;
         checked(
-            Command::new("patch")
-                .arg("-d")
-                .arg(&source)
-                .arg("-p1")
-                .stdin(Stdio::from(patch)),
+            Command::new("patch").arg("-d").arg(&source).arg("-p1").stdin(Stdio::from(patch)),
             "patch Unicorn for iOS",
         )?;
 
@@ -185,22 +171,12 @@ impl<'a> SapdBuild<'a> {
             ])
             .arg(format!("-DCMAKE_OSX_SYSROOT={}", ios.sdk.display()))
             .arg(format!("-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}"))
-            .arg(format!(
-                "-DCMAKE_C_COMPILER={}",
-                wrappers.join("clang").display()
-            ))
-            .arg(format!(
-                "-DCMAKE_CXX_COMPILER={}",
-                wrappers.join("clang++").display()
-            ));
+            .arg(format!("-DCMAKE_C_COMPILER={}", wrappers.join("clang").display()))
+            .arg(format!("-DCMAKE_CXX_COMPILER={}", wrappers.join("clang++").display()));
         ios.apply(&mut configure);
         checked(&mut configure, "configure Unicorn for iOS")?;
         checked(
-            Command::new("cmake")
-                .arg("--build")
-                .arg(&build)
-                .arg("--parallel")
-                .arg(jobs.to_string()),
+            Command::new("cmake").arg("--build").arg(&build).arg("--parallel").arg(jobs.to_string()),
             "compile Unicorn for iOS",
         )?;
         let library = build.join("libunicorn.a");
@@ -242,10 +218,7 @@ impl<'a> SapdBuild<'a> {
             Command::new("rustup").args(["target", "list", "--installed"]),
             "list installed Rust targets",
         )?;
-        if !String::from_utf8_lossy(&installed.stdout)
-            .lines()
-            .any(|line| line.trim() == "aarch64-apple-ios")
-        {
+        if !String::from_utf8_lossy(&installed.stdout).lines().any(|line| line.trim() == "aarch64-apple-ios") {
             checked(
                 Command::new("rustup").args(["target", "add", "aarch64-apple-ios"]),
                 "install aarch64-apple-ios Rust target",
@@ -256,40 +229,25 @@ impl<'a> SapdBuild<'a> {
         cargo
             .current_dir(self.root)
             .env("CC_aarch64_apple_ios", wrappers.join("clang"))
-            .env(
-                "CARGO_TARGET_AARCH64_APPLE_IOS_LINKER",
-                wrappers.join("clang"),
-            )
+            .env("CARGO_TARGET_AARCH64_APPLE_IOS_LINKER", wrappers.join("clang"))
             .env("SAPD_UNICORN_LIB", unicorn)
             .env("CARGO_BUILD_JOBS", jobs.to_string())
-            .args([
-                "build",
-                "--release",
-                "--target",
-                "aarch64-apple-ios",
-                "--manifest-path",
-            ])
+            .args(["build", "--release", "--target", "aarch64-apple-ios", "--manifest-path"])
             .arg(self.root.join("tools/sapd/Cargo.toml"))
             .arg("--jobs")
             .arg(jobs.to_string());
         ios.apply(&mut cargo);
         if ios.host != "Darwin" {
-            cargo.env("SDKROOT", &ios.sdk).env(
-                "IPHONEOS_DEPLOYMENT_TARGET",
-                std::env::var("UNICORN_IOS_MIN").unwrap_or_else(|_| "16.5".into()),
-            );
+            cargo
+                .env("SDKROOT", &ios.sdk)
+                .env("IPHONEOS_DEPLOYMENT_TARGET", std::env::var("UNICORN_IOS_MIN").unwrap_or_else(|_| "16.5".into()));
         }
         checked(&mut cargo, "build iOS sapd")?;
-        let built = self
-            .root
-            .join("tools/sapd/target/aarch64-apple-ios/release/sapd");
+        let built = self.root.join("tools/sapd/target/aarch64-apple-ios/release/sapd");
         if let Some(ldid) = find_ldid(&ios) {
             checked(
                 Command::new(ldid)
-                    .arg(format!(
-                        "-S{}",
-                        self.root.join("tools/sapd/sapd-ent.plist").display()
-                    ))
+                    .arg(format!("-S{}", self.root.join("tools/sapd/sapd-ent.plist").display()))
                     .arg(&built),
                 "sign iOS sapd",
             )?;
@@ -306,19 +264,11 @@ impl<'a> SapdBuild<'a> {
     fn assets(&self, binary: &Path) -> Result<PathBuf> {
         job::step("sapd verified assets");
         let home = self.out.join("sapd-home");
-        checked(
-            Command::new(binary).arg("assets").arg("fetch").arg(&home),
-            "fetch and verify sapd Apple assets",
-        )?;
+        checked(Command::new(binary).arg("assets").arg("fetch").arg(&home), "fetch and verify sapd Apple assets")?;
         let cache = home.join("Library/Caches/ipatool/sap/apple-assets-v2");
         for name in ["CoreFP", "CommerceKit", "CommerceCore", "CoreFP.icxs"] {
             if !cache.join(name).is_file() {
-                return Err(format!(
-                    "sapd-build: verified asset cache lacks {} ({})",
-                    name,
-                    cache.display()
-                )
-                .into());
+                return Err(format!("sapd-build: verified asset cache lacks {} ({})", name, cache.display()).into());
             }
         }
         println!("sapd-build: verified assets: {}", cache.display());
@@ -345,9 +295,9 @@ impl<'a> SapdBuild<'a> {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build()?;
         let required = ["inject_mescal.m", "inject_store.c"];
         pool.install(|| {
-            required.par_iter().try_for_each(|name| -> Result<()> {
-                download(&format!("{base}/{name}"), &work.join(name))
-            })
+            required
+                .par_iter()
+                .try_for_each(|name| -> Result<()> { download(&format!("{base}/{name}"), &work.join(name)) })
         })?;
         let optional = work.join("absinthe_bag.h");
         let _ = Command::new("curl")
@@ -472,21 +422,11 @@ impl<'a> SapdBuild<'a> {
         ];
         pool.install(|| {
             compile.par_iter().try_for_each(|spec| -> Result<()> {
-                let tool = if spec.cxx {
-                    "scripts/ios/ios-clang++"
-                } else {
-                    "scripts/ios/ios-clang"
-                };
+                let tool = if spec.cxx { "scripts/ios/ios-clang++" } else { "scripts/ios/ios-clang" };
                 let mut clang = Command::new(self.root.join(tool));
                 clang.arg("-dynamiclib");
                 if spec.cxx {
-                    clang.args([
-                        "-O2",
-                        "-Wall",
-                        "-Wextra",
-                        "-Werror",
-                        "-Wl,-not_for_dyld_shared_cache",
-                    ]);
+                    clang.args(["-O2", "-Wall", "-Wextra", "-Werror", "-Wl,-not_for_dyld_shared_cache"]);
                 }
                 if spec.objc_arc {
                     clang.arg("-fobjc-arc");
@@ -512,14 +452,8 @@ impl<'a> SapdBuild<'a> {
             })
         })?;
         for library in [&mescal, &store, &fairplay, &appleid, &activation, &location] {
-            checked(
-                Command::new(&ldid).arg("-S").arg(library),
-                "sign sapd injection dylib",
-            )?;
-            copy_artifact(
-                library,
-                &self.out.join("lib").join(library.file_name().unwrap()),
-            )?;
+            checked(Command::new(&ldid).arg("-S").arg(library), "sign sapd injection dylib")?;
+            copy_artifact(library, &self.out.join("lib").join(library.file_name().unwrap()))?;
         }
         println!(
             "sapd-build: inject dylibs (hakios {} + fairplay_serve.c + compat shims): {}",
@@ -920,35 +854,24 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
         "new_fp_initType(__attribute__((ns_consumed)) id self, SEL _cmd, NSInteger type, id logKey, NSError **error)",
     );
     text = text.replacen(fp_init_decl_old, fp_init_decl_new, 1);
-    let fp_init_cast_old =
-        "old_fp_initType = (id (*)(id, SEL, id, id, NSError **))method_getImplementation(im);";
+    let fp_init_cast_old = "old_fp_initType = (id (*)(id, SEL, id, id, NSError **))method_getImplementation(im);";
     if !text.contains(fp_init_cast_old) {
         return Err("sapd-build: inject_mescal.m missing expected old_fp_initType cast".into());
     }
-    text = text.replacen(
-        fp_init_cast_old,
-        "old_fp_initType = (oneios_fp_init_fn_t)method_getImplementation(im);",
-        1,
-    );
+    text = text.replacen(fp_init_cast_old, "old_fp_initType = (oneios_fp_init_fn_t)method_getImplementation(im);", 1);
     let pat_decl = "static void\npat_image_added(";
     if !text.contains(pat_decl) {
         return Err("sapd-build: inject_mescal.m missing pat_image_added".into());
     }
-    text = text.replacen(
-        pat_decl,
-        "static void hakios_mescal_init(void);\n\nstatic void\npat_image_added(",
-        1,
-    );
+    text = text.replacen(pat_decl, "static void hakios_mescal_init(void);\n\nstatic void\npat_image_added(", 1);
     let pat_guard = "\tif (pat_hooked || header == NULL || header->magic != MH_MAGIC_64) {";
     if !text.contains(pat_guard) {
         return Err("sapd-build: inject_mescal.m missing pat_image_added guard".into());
     }
-    text = text.replacen(
-        pat_guard,
-        "\tif ((pat_hooked && ours) || header == NULL || header->magic != MH_MAGIC_64) {",
-        1,
-    );
-    let pat_check = "\tif (base != NULL && strcmp(base + 1, \"NetworkServiceProxy\") == 0) {\n\t\thook_pat_fetcher();\n\t}";
+    text =
+        text.replacen(pat_guard, "\tif ((pat_hooked && ours) || header == NULL || header->magic != MH_MAGIC_64) {", 1);
+    let pat_check =
+        "\tif (base != NULL && strcmp(base + 1, \"NetworkServiceProxy\") == 0) {\n\t\thook_pat_fetcher();\n\t}";
     if !text.contains(pat_check) {
         return Err("sapd-build: inject_mescal.m missing NetworkServiceProxy check".into());
     }
@@ -984,12 +907,7 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
 pub fn full_kit(root: &Path, out: Option<PathBuf>) -> Result<()> {
     let options = Options {
         out,
-        component: vec![
-            Component::Host,
-            Component::Ios,
-            Component::Assets,
-            Component::Inject,
-        ],
+        component: vec![Component::Host, Component::Ios, Component::Assets, Component::Inject],
         host: false,
         no_host: false,
         ios: false,
@@ -997,8 +915,7 @@ pub fn full_kit(root: &Path, out: Option<PathBuf>) -> Result<()> {
         no_assets: false,
         unicorn_tarball: std::env::var_os("UNICORN_TARBALL").map(PathBuf::from),
         unicorn_src: std::env::var_os("UNICORN_SRC").map(PathBuf::from),
-        hakios_inject_commit: std::env::var("HAKIOS_INJECT_COMMIT")
-            .unwrap_or_else(|_| "507298ae".into()),
+        hakios_inject_commit: std::env::var("HAKIOS_INJECT_COMMIT").unwrap_or_else(|_| "507298ae".into()),
     };
     build(root, &options)
 }
@@ -1081,9 +998,7 @@ pub fn build(root: &Path, options: &Options) -> Result<()> {
         build.ios_binary(lane_jobs(usize::from(host_lane)))?;
         Ok(())
     };
-    let inject = || -> Result<()> {
-        build.inject(lane_jobs(usize::from(host_lane) + usize::from(ios_lane)))
-    };
+    let inject = || -> Result<()> { build.inject(lane_jobs(usize::from(host_lane) + usize::from(ios_lane))) };
 
     match (host_lane, ios_lane, inject_lane) {
         (true, false, false) => {
@@ -1120,18 +1035,12 @@ pub fn build(root: &Path, options: &Options) -> Result<()> {
         println!("  sapd-host      {}", build.out.join("sapd-host").display());
     }
     if selected.contains(&Component::Ios) {
-        println!(
-            "  sapd-ios       {} (stage with 'image sapd-patch')",
-            build.out.join("sapd-ios").display()
-        );
+        println!("  sapd-ios       {} (stage with 'image sapd-patch')", build.out.join("sapd-ios").display());
     }
     if selected.contains(&Component::Assets) {
         println!(
             "  assets         {}",
-            build
-                .out
-                .join("sapd-home/Library/Caches/ipatool/sap/apple-assets-v2")
-                .display()
+            build.out.join("sapd-home/Library/Caches/ipatool/sap/apple-assets-v2").display()
         );
     }
     if selected.contains(&Component::Inject) {
@@ -1181,22 +1090,15 @@ fn download(url: &str, output: &Path) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     job::step("sapd download");
-    checked(
-        Command::new("curl")
-            .args(["-fL", "--retry", "3", url, "-o"])
-            .arg(output),
-        "download pinned sapd input",
-    )
+    checked(Command::new("curl").args(["-fL", "--retry", "3", url, "-o"]).arg(output), "download pinned sapd input")
 }
 
 fn verify_sha(path: &Path, expected: &str) -> Result<()> {
     let actual = oneios_common::sha256_hex(&fs::read(path)?);
     if actual != expected {
-        return Err(format!(
-            "sapd-build: {} failed its SHA-256: expected {expected}, got {actual}",
-            path.display()
-        )
-        .into());
+        return Err(
+            format!("sapd-build: {} failed its SHA-256: expected {expected}, got {actual}", path.display()).into()
+        );
     }
     Ok(())
 }

@@ -86,22 +86,12 @@ impl LogEntry {
     pub fn parse(line_no: usize, text: impl Into<String>) -> Self {
         let text: String = text.into();
         let (severity, flags) = classify_log_line(&text);
-        Self {
-            line_no,
-            text: Arc::from(text),
-            severity,
-            flags,
-        }
+        Self { line_no, text: Arc::from(text), severity, flags }
     }
 
     pub fn from_str(line_no: usize, text: &str) -> Self {
         let (severity, flags) = classify_log_line(text);
-        Self {
-            line_no,
-            text: Arc::from(text),
-            severity,
-            flags,
-        }
+        Self { line_no, text: Arc::from(text), severity, flags }
     }
 
     /// `search_lower` must already be ASCII-lowercased. Allocates nothing.
@@ -127,10 +117,7 @@ pub fn contains_ignore_ascii_case(hay: &str, needle_lower: &str) -> bool {
     let mut i = 0;
     while i <= last_start {
         if h[i].to_ascii_lowercase() == first
-            && h[i + 1..i + n.len()]
-                .iter()
-                .zip(&n[1..])
-                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+            && h[i + 1..i + n.len()].iter().zip(&n[1..]).all(|(a, b)| a.to_ascii_lowercase() == *b)
         {
             return true;
         }
@@ -182,9 +169,7 @@ impl LogView {
 
     /// True when `filter` and `query` (raw, any case) are what the view was built for.
     pub fn is_for(&self, filter: LogFilter, query: &str) -> bool {
-        self.filter == filter
-            && self.query_lower.len() == query.len()
-            && self.query_lower.eq_ignore_ascii_case(query)
+        self.filter == filter && self.query_lower.len() == query.len() && self.query_lower.eq_ignore_ascii_case(query)
     }
 
     /// Map a visible row index into the current position inside the entry buffer.
@@ -201,15 +186,7 @@ impl LogView {
 
     fn count(&mut self, e: &LogEntry, add: bool) {
         let f = &e.flags;
-        let hits = [
-            true,
-            f.error_fault,
-            f.gpu_metal,
-            f.display_kms,
-            f.cpu_perf,
-            f.non_pac,
-            f.touch_input,
-        ];
+        let hits = [true, f.error_fault, f.gpu_metal, f.display_kms, f.cpu_perf, f.non_pac, f.touch_input];
         for (c, hit) in self.counts.iter_mut().zip(hits) {
             if hit {
                 if add {
@@ -303,9 +280,7 @@ pub fn load_log_file(path: PathBuf, max_lines: usize) -> Result<LoadedLog, Strin
     let mut file_pos = 0u64;
 
     loop {
-        let n = file
-            .read(&mut chunk)
-            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        let n = file.read(&mut chunk).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
         if n == 0 {
             break;
         }
@@ -331,27 +306,21 @@ pub fn load_log_file(path: PathBuf, max_lines: usize) -> Result<LoadedLog, Strin
     }
 
     if total_lines == 0 || max_lines == 0 {
-        return Ok(LoadedLog {
-            path,
-            entries: Vec::new(),
-            total_lines,
-        });
+        return Ok(LoadedLog { path, entries: Vec::new(), total_lines });
     }
 
     let start = total_lines.saturating_sub(max_lines);
     let keep = total_lines - start;
     let tail_offset = ring[start % max_lines];
-    file.seek(SeekFrom::Start(tail_offset))
-        .map_err(|e| format!("Could not seek {}: {e}", path.display()))?;
+    file.seek(SeekFrom::Start(tail_offset)).map_err(|e| format!("Could not seek {}: {e}", path.display()))?;
 
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut line_buf = Vec::with_capacity(512);
     let mut entries = Vec::with_capacity(keep);
     for i in 0..keep {
         line_buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut line_buf)
-            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        let n =
+            reader.read_until(b'\n', &mut line_buf).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
         if n == 0 {
             break;
         }
@@ -365,11 +334,7 @@ pub fn load_log_file(path: PathBuf, max_lines: usize) -> Result<LoadedLog, Strin
         entries.push(LogEntry::from_str(start + i + 1, &text));
     }
 
-    Ok(LoadedLog {
-        path,
-        entries,
-        total_lines,
-    })
+    Ok(LoadedLog { path, entries, total_lines })
 }
 
 const BIT_ERROR: u8 = 1 << 0;
@@ -528,12 +493,7 @@ fn classifier_dfa() -> &'static ClassifierDfa {
         for row in trie {
             trans.extend_from_slice(&row);
         }
-        ClassifierDfa {
-            class,
-            stride,
-            trans,
-            output,
-        }
+        ClassifierDfa { class, stride, trans, output }
     })
 }
 
@@ -589,10 +549,8 @@ impl SessionLogFile {
 /// Discover saved session logs under `out/session-logs/` and `out/logs/`.
 pub fn discover_session_logs(repo_root: &Path) -> Vec<SessionLogFile> {
     let mut results = Vec::new();
-    let roots = [
-        ("session-logs", repo_root.join("out").join("session-logs")),
-        ("logs", repo_root.join("out").join("logs")),
-    ];
+    let roots =
+        [("session-logs", repo_root.join("out").join("session-logs")), ("logs", repo_root.join("out").join("logs"))];
 
     for (root_label, dir) in roots {
         if dir.is_dir() {
@@ -600,11 +558,7 @@ pub fn discover_session_logs(repo_root: &Path) -> Vec<SessionLogFile> {
         }
     }
 
-    results.sort_by(|a, b| {
-        b.modified_secs
-            .cmp(&a.modified_secs)
-            .then_with(|| a.rel_path.cmp(&b.rel_path))
-    });
+    results.sort_by(|a, b| b.modified_secs.cmp(&a.modified_secs).then_with(|| a.rel_path.cmp(&b.rel_path)));
     results
 }
 
@@ -629,43 +583,22 @@ fn collect_logs_recursive(
         if meta.is_dir() {
             collect_logs_recursive(repo_root, default_group, &path, depth + 1, out);
         } else if meta.is_file() && is_log_like_file(&path) {
-            let name = path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
+            let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             let group = path
                 .parent()
                 .and_then(|p| p.file_name())
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| default_group.to_string());
-            let rel_path = path
-                .strip_prefix(repo_root)
-                .unwrap_or(&path)
-                .display()
-                .to_string();
-            let modified_secs = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            out.push(SessionLogFile {
-                name,
-                group,
-                rel_path,
-                full_path: path,
-                size_bytes: meta.len(),
-                modified_secs,
-            });
+            let rel_path = path.strip_prefix(repo_root).unwrap_or(&path).display().to_string();
+            let modified_secs =
+                meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            out.push(SessionLogFile { name, group, rel_path, full_path: path, size_bytes: meta.len(), modified_secs });
         }
     }
 }
 
 fn is_log_like_file(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase());
+    let ext = path.extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase());
     matches!(ext.as_deref(), Some("log" | "txt"))
 }
 
@@ -677,27 +610,16 @@ pub fn pull_remote_log_to_session(
     remote_path: &str,
 ) -> Result<PathBuf, String> {
     let now = chrono::Local::now();
-    let date_dir = repo_root
-        .join("out")
-        .join("session-logs")
-        .join(now.format("%Y-%m-%d").to_string());
-    fs::create_dir_all(&date_dir)
-        .map_err(|e| format!("Failed to create {}: {e}", date_dir.display()))?;
+    let date_dir = repo_root.join("out").join("session-logs").join(now.format("%Y-%m-%d").to_string());
+    fs::create_dir_all(&date_dir).map_err(|e| format!("Failed to create {}: {e}", date_dir.display()))?;
 
-    let base = remote_path
-        .rsplit('/')
-        .next()
-        .unwrap_or("xnuhost.log")
-        .trim_end_matches(".log");
+    let base = remote_path.rsplit('/').next().unwrap_or("xnuhost.log").trim_end_matches(".log");
     let filename = format!("{base}-{}.log", now.format("%H%M%S"));
     let dest = date_dir.join(filename);
 
     let quoted = format!("'{}'", remote_path.replace('\'', "'\\''"));
     let inner = format!("cat {quoted}");
-    let shell_cmd = format!(
-        "if [ \"$(id -u)\" = 0 ]; then {inner}; else su -c '{}'; fi",
-        inner.replace('\'', "'\\''")
-    );
+    let shell_cmd = format!("if [ \"$(id -u)\" = 0 ]; then {inner}; else su -c '{}'; fi", inner.replace('\'', "'\\''"));
 
     let mut cmd = Command::new("adb");
     if let Some(ser) = serial.filter(|s| !s.trim().is_empty()) {
@@ -716,38 +638,21 @@ pub fn pull_remote_log_to_session(
         return Err(format!("Remote log {remote_path} was empty or unreadable."));
     }
 
-    fs::write(&dest, &out.stdout)
-        .map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
+    fs::write(&dest, &out.stdout).map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
     Ok(dest)
 }
 
 /// Save the currently buffered log lines to `out/session-logs/<date>/` so analyzers can run on them.
-pub fn save_entries_snapshot(
-    repo_root: &Path,
-    stem: &str,
-    entries: &[LogEntry],
-) -> Result<PathBuf, String> {
+pub fn save_entries_snapshot(repo_root: &Path, stem: &str, entries: &[LogEntry]) -> Result<PathBuf, String> {
     if entries.is_empty() {
         return Err("No log lines in buffer to save.".to_string());
     }
     let now = chrono::Local::now();
-    let date_dir = repo_root
-        .join("out")
-        .join("session-logs")
-        .join(now.format("%Y-%m-%d").to_string());
-    fs::create_dir_all(&date_dir)
-        .map_err(|e| format!("Failed to create {}: {e}", date_dir.display()))?;
+    let date_dir = repo_root.join("out").join("session-logs").join(now.format("%Y-%m-%d").to_string());
+    fs::create_dir_all(&date_dir).map_err(|e| format!("Failed to create {}: {e}", date_dir.display()))?;
 
-    let safe_stem: String = stem
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
+    let safe_stem: String =
+        stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
     let dest = date_dir.join(format!("{safe_stem}-{}.log", now.format("%H%M%S")));
     let mut body = String::with_capacity(entries.len() * 80);
     for e in entries {
@@ -790,27 +695,15 @@ pub fn format_bug_report(ctx: &BugReportContext<'_>) -> String {
             "- **A/B Slot:** `{}` | **Root:** {} | **xnuhost:** {}\n",
             dev.active_slot,
             dev.root_status,
-            if dev.xnuhost_running {
-                format!("running ({})", dev.xnuhost_pids)
-            } else {
-                "idle".to_string()
-            }
+            if dev.xnuhost_running { format!("running ({})", dev.xnuhost_pids) } else { "idle".to_string() }
         ));
     } else {
         out.push_str("- **Device:** No active device selected\n");
     }
 
     let total = ctx.entries.len();
-    let errors = ctx
-        .entries
-        .iter()
-        .filter(|e| e.severity == LogSeverity::Error)
-        .count();
-    let warns = ctx
-        .entries
-        .iter()
-        .filter(|e| e.severity == LogSeverity::Warning)
-        .count();
+    let errors = ctx.entries.iter().filter(|e| e.severity == LogSeverity::Error).count();
+    let warns = ctx.entries.iter().filter(|e| e.severity == LogSeverity::Warning).count();
     let gpu = ctx.entries.iter().filter(|e| e.flags.gpu_metal).count();
     let display = ctx.entries.iter().filter(|e| e.flags.display_kms).count();
     let non_pac = ctx.entries.iter().filter(|e| e.flags.non_pac).count();
@@ -833,11 +726,7 @@ pub fn format_bug_report(ctx: &BugReportContext<'_>) -> String {
         out.push_str("\n```\n");
     }
 
-    let mut highlight: Vec<&LogEntry> = ctx
-        .entries
-        .iter()
-        .filter(|e| e.severity == LogSeverity::Error)
-        .collect();
+    let mut highlight: Vec<&LogEntry> = ctx.entries.iter().filter(|e| e.severity == LogSeverity::Error).collect();
     let section_title = if !highlight.is_empty() {
         if highlight.len() > 40 {
             highlight = highlight.split_off(highlight.len() - 40);
@@ -845,11 +734,7 @@ pub fn format_bug_report(ctx: &BugReportContext<'_>) -> String {
         "Key Errors & Faults (up to last 40)"
     } else {
         let search_lower = ctx.search_query.to_ascii_lowercase();
-        highlight = ctx
-            .entries
-            .iter()
-            .filter(|e| e.matches(ctx.active_filter, &search_lower))
-            .collect();
+        highlight = ctx.entries.iter().filter(|e| e.matches(ctx.active_filter, &search_lower)).collect();
         if highlight.len() > 40 {
             highlight = highlight.split_off(highlight.len() - 40);
         }
@@ -906,10 +791,7 @@ mod tests {
     #[test]
     fn saves_snapshot_to_session_logs() {
         let tmp = tempfile::tempdir().unwrap();
-        let entries = vec![
-            LogEntry::parse(1, "[1.0] xnuhost boot"),
-            LogEntry::parse(2, "[2.0] frame: 1"),
-        ];
+        let entries = vec![LogEntry::parse(1, "[1.0] xnuhost boot"), LogEntry::parse(2, "[2.0] frame: 1")];
         let path = save_entries_snapshot(tmp.path(), "live-xnuhost", &entries).unwrap();
         assert!(path.is_file());
         let saved = fs::read_to_string(&path).unwrap();
@@ -943,11 +825,7 @@ mod view_tests {
     use super::*;
 
     fn buf(lines: &[&str]) -> Vec<LogEntry> {
-        lines
-            .iter()
-            .enumerate()
-            .map(|(i, l)| LogEntry::parse(i + 1, *l))
-            .collect()
+        lines.iter().enumerate().map(|(i, l)| LogEntry::parse(i + 1, *l)).collect()
     }
 
     #[test]
@@ -1101,7 +979,9 @@ mod view_tests {
 
         // 2. classify_log_line over 30,000 realistic mixed lines x 5 = 150,000 classifications.
         let sample_lines: Vec<String> = (0..30_000)
-            .map(|i| format!("[{:8.3}] {}", 10.0 + i as f64 * 0.01, mixed_templates[i % mixed_templates.len()].trim_end()))
+            .map(|i| {
+                format!("[{:8.3}] {}", 10.0 + i as f64 * 0.01, mixed_templates[i % mixed_templates.len()].trim_end())
+            })
             .collect();
         const CLASSIFY_REPS: usize = 5;
         let t1 = Instant::now();
@@ -1130,9 +1010,8 @@ mod view_tests {
         const DROP_BLOCK: usize = 2_000;
         const TOTAL_LIVE: usize = 80_000;
         const BATCH_SIZE: usize = 200;
-        let prebuilt: Vec<LogEntry> = (0..TOTAL_LIVE)
-            .map(|i| LogEntry::parse(i + 1, sample_lines[i % sample_lines.len()].as_str()))
-            .collect();
+        let prebuilt: Vec<LogEntry> =
+            (0..TOTAL_LIVE).map(|i| LogEntry::parse(i + 1, sample_lines[i % sample_lines.len()].as_str())).collect();
 
         let t2 = Instant::now();
         let mut entries: Vec<LogEntry> = Vec::with_capacity(MAX_LIVE + BATCH_SIZE);
@@ -1142,10 +1021,7 @@ mod view_tests {
             let incoming = chunk.len();
             if entries.len() + incoming > MAX_LIVE {
                 let excess = entries.len() + incoming - MAX_LIVE;
-                let drop_n = excess
-                    .div_ceil(DROP_BLOCK)
-                    .saturating_mul(DROP_BLOCK)
-                    .min(entries.len());
+                let drop_n = excess.div_ceil(DROP_BLOCK).saturating_mul(DROP_BLOCK).min(entries.len());
                 view.drop_front(&entries[..drop_n]);
                 entries.drain(..drop_n);
             }

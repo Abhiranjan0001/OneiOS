@@ -161,8 +161,9 @@ SELinux stays as One UI had it, usually Enforcing), detached, in a **new mount n
     --runtime /data/runtime --image /data/image --data /data/data --session /data/session
 ```
 
-  In the opt-in Android takeover (section 4a) the switch adds `--set session-mode=takeover` at the end; the default
-  session's command line is the one above.
+  The switch adds the session mode at the end: `--set session-mode=takeover` in the Android takeover (section 4a),
+  `--set session-mode=hosted` otherwise (since 2026-12-08: a host row whose default is `takeover` made a hosted
+  switch's xnuhost take the display SurfaceFlinger still held, issue #134).
   The same values are in the environment: `ONEIOS_SESSION_ABI`, `ONEIOS_MODE`, `ONEIOS_RUNTIME`,
   `ONEIOS_IMAGE`, `ONEIOS_DATA`, `ONEIOS_SESSION`, and `TMPDIR=/data/session/tmp`.
   The binary named by `runtime.json`'s `xnuhost` is what runs (the path above is the usual one).

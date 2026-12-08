@@ -44,12 +44,7 @@ impl State {
                 false
             }
             None => {
-                self.lanes.push(Lane {
-                    name: lane.to_owned(),
-                    record,
-                    started: Instant::now(),
-                    finished: false,
-                });
+                self.lanes.push(Lane { name: lane.to_owned(), record, started: Instant::now(), finished: false });
                 true
             }
         }
@@ -60,10 +55,7 @@ impl State {
             Some(entry) => entry.finished = true,
             None => self.lanes.push(Lane {
                 name: lane.to_owned(),
-                record: ProgressRecord {
-                    phase: "finished".to_owned(),
-                    ..ProgressRecord::default()
-                },
+                record: ProgressRecord { phase: "finished".to_owned(), ..ProgressRecord::default() },
                 started: Instant::now(),
                 finished: true,
             }),
@@ -77,11 +69,7 @@ impl Bars {
     pub fn new() -> Self {
         Self {
             active: io::stderr().is_terminal(),
-            state: Mutex::new(State {
-                lanes: Vec::new(),
-                drawn: 0,
-                last_draw: None,
-            }),
+            state: Mutex::new(State { lanes: Vec::new(), drawn: 0, last_draw: None }),
         }
     }
 
@@ -90,23 +78,14 @@ impl Bars {
         let record = ProgressRecord::parse(lane, value);
         let mut state = lock(&self.state);
         let new_lane = state.update(lane, record);
-        let entry = state
-            .lanes
-            .iter()
-            .find(|entry| entry.name == lane)
-            .expect("the updated lane exists");
+        let entry = state.lanes.iter().find(|entry| entry.name == lane).expect("the updated lane exists");
         if !self.active {
-            let elapsed = entry
-                .record
-                .elapsed_secs
-                .unwrap_or_else(|| entry.started.elapsed().as_secs());
+            let elapsed = entry.record.elapsed_secs.unwrap_or_else(|| entry.started.elapsed().as_secs());
             write_plain(lane, true, &format_text(&entry.record, elapsed));
             return;
         }
 
-        let due = state
-            .last_draw
-            .is_none_or(|last| last.elapsed() >= REDRAW_INTERVAL);
+        let due = state.last_draw.is_none_or(|last| last.elapsed() >= REDRAW_INTERVAL);
         if new_lane || due {
             draw(&mut state);
         }
@@ -195,18 +174,12 @@ fn draw(state: &mut State) {
 }
 
 fn format_lane(lane: &Lane) -> String {
-    let elapsed = lane
-        .record
-        .elapsed_secs
-        .unwrap_or_else(|| lane.started.elapsed().as_secs());
+    let elapsed = lane.record.elapsed_secs.unwrap_or_else(|| lane.started.elapsed().as_secs());
     let (bar, percentage) = progress_bar(lane.record.done, lane.record.total, lane.finished);
     let percentage = if lane.finished {
         "  done".to_owned()
     } else {
-        percentage.map_or_else(
-            || "   --%".to_owned(),
-            |percentage| format!("{percentage:>5.1}%"),
-        )
+        percentage.map_or_else(|| "   --%".to_owned(), |percentage| format!("{percentage:>5.1}%"))
     };
     let mut line = format!("{:<10} [{bar}] {percentage}", lane.name);
     if let Some(done) = lane.record.done {
@@ -229,11 +202,7 @@ fn format_lane(lane: &Lane) -> String {
         }
     }
     line.push(' ');
-    line.push_str(if lane.finished {
-        "finished"
-    } else {
-        &lane.record.phase
-    });
+    line.push_str(if lane.finished { "finished" } else { &lane.record.phase });
     line.push(' ');
     line.push_str(&format_duration(elapsed));
     line
@@ -248,10 +217,7 @@ fn format_text(record: &ProgressRecord, elapsed: u64) -> String {
         if let Some(total) = record.total {
             line.push_str(" / ");
             line.push_str(&format_amount(total, unit));
-            line.push_str(&format!(
-                " ({:.1}%)",
-                percentage(done, total).unwrap_or(0.0)
-            ));
+            line.push_str(&format!(" ({:.1}%)", percentage(done, total).unwrap_or(0.0)));
         }
     }
     if let Some(rate) = record.rate {
@@ -371,12 +337,7 @@ mod tests {
             let record = ProgressRecord::parse("fetch", &value);
             assert_eq!(record.total, None);
             assert_eq!(record.eta(), None);
-            let lane = Lane {
-                name: "fetch".to_owned(),
-                record,
-                started: Instant::now(),
-                finished: false,
-            };
+            let lane = Lane { name: "fetch".to_owned(), record, started: Instant::now(), finished: false };
             let line = format_lane(&lane);
             assert!(line.contains("--%"), "{line}");
             assert!(line.contains("12 files"), "{line}");
@@ -396,12 +357,7 @@ mod tests {
 
         let (bar, _) = progress_bar(record.done, record.total, true);
         assert_eq!(bar, "=".repeat(BAR_WIDTH));
-        let lane = Lane {
-            name: "helpers".to_owned(),
-            record,
-            started: Instant::now(),
-            finished: true,
-        };
+        let lane = Lane { name: "helpers".to_owned(), record, started: Instant::now(), finished: true };
         let line = format_lane(&lane);
         assert!(line.contains("done"), "{line}");
         assert!(line.contains("finished"), "{line}");
@@ -410,18 +366,10 @@ mod tests {
 
     #[test]
     fn derives_eta_only_from_a_finite_positive_measured_rate() {
-        let record = ProgressRecord::parse(
-            "guest",
-            &json!({"done":2, "total":10, "unit":"files", "rate":2.0}),
-        );
+        let record = ProgressRecord::parse("guest", &json!({"done":2, "total":10, "unit":"files", "rate":2.0}));
         assert_eq!(record.eta(), Some(4));
-        let unknown = ProgressRecord::parse(
-            "guest",
-            &json!({"done":2, "total":0, "unit":"files", "rate":2.0}),
-        );
+        let unknown = ProgressRecord::parse("guest", &json!({"done":2, "total":0, "unit":"files", "rate":2.0}));
         assert_eq!(unknown.eta(), None);
-        assert!(ProgressRecord::parse("guest", &json!({"rate":null}))
-            .rate
-            .is_none());
+        assert!(ProgressRecord::parse("guest", &json!({"rate":null})).rate.is_none());
     }
 }

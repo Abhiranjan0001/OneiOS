@@ -20,13 +20,7 @@ pub struct CommandSpec {
 
 impl CommandSpec {
     pub fn new(program: impl Into<String>, args: Vec<String>, display_label: impl Into<String>) -> Self {
-        Self {
-            program: program.into(),
-            args,
-            cwd: None,
-            env: Vec::new(),
-            display_label: display_label.into(),
-        }
+        Self { program: program.into(), args, cwd: None, env: Vec::new(), display_label: display_label.into() }
     }
 
     pub fn with_cwd(mut self, cwd: PathBuf) -> Self {
@@ -189,15 +183,11 @@ impl CancelHandle {
             #[cfg(unix)]
             {
                 // Send SIGTERM first so scripts/tools can clean up gracefully.
-                let _ = Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .status();
+                let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
             }
             #[cfg(windows)]
             {
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .status();
+                let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).status();
             }
         });
     }
@@ -215,13 +205,7 @@ fn pump_stream(pipe: impl Read, is_stderr: bool, label: &'static str, tx: Sender
                     buf.pop();
                 }
                 let line = String::from_utf8_lossy(&buf).into_owned();
-                if tx
-                    .send_blocking(StreamEvent::Line {
-                        is_stderr,
-                        text: line,
-                    })
-                    .is_err()
-                {
+                if tx.send_blocking(StreamEvent::Line { is_stderr, text: line }).is_err() {
                     break;
                 }
             }
@@ -237,20 +221,13 @@ fn pump_stream(pipe: impl Read, is_stderr: bool, label: &'static str, tx: Sender
 /// Uses blocking pipe reads on dedicated OS threads (no sleep, no polling loops).
 pub fn spawn_streaming(spec: CommandSpec) -> Result<(CancelHandle, Receiver<StreamEvent>), String> {
     let mut cmd = spec.to_std_command();
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start `{}`: {e}", spec.program))?;
+    let mut child = cmd.spawn().map_err(|e| format!("Failed to start `{}`: {e}", spec.program))?;
 
     let pid = child.id();
     let cancelled = Arc::new(AtomicBool::new(false));
-    let handle = CancelHandle {
-        pid,
-        cancelled: Arc::clone(&cancelled),
-    };
+    let handle = CancelHandle { pid, cancelled: Arc::clone(&cancelled) };
 
     let (tx, rx) = bounded(4096);
 
@@ -312,10 +289,7 @@ mod tests {
     fn streams_stdout_and_stderr_lines_to_completion() {
         let spec = CommandSpec::new(
             "sh",
-            vec![
-                "-c".to_string(),
-                "echo hello-out; echo hello-err >&2; exit 0".to_string(),
-            ],
+            vec!["-c".to_string(), "echo hello-out; echo hello-err >&2; exit 0".to_string()],
             "test echo",
         );
         let (_handle, rx) = spawn_streaming(spec).unwrap();
@@ -325,14 +299,8 @@ mod tests {
 
         while let Ok(ev) = rx.recv_blocking() {
             match ev {
-                StreamEvent::Line {
-                    is_stderr: false,
-                    text,
-                } if text == "hello-out" => saw_out = true,
-                StreamEvent::Line {
-                    is_stderr: true,
-                    text,
-                } if text == "hello-err" => saw_err = true,
+                StreamEvent::Line { is_stderr: false, text } if text == "hello-out" => saw_out = true,
+                StreamEvent::Line { is_stderr: true, text } if text == "hello-err" => saw_err = true,
                 StreamEvent::Exited { code, cancelled } => {
                     assert!(!cancelled);
                     exit_code = code;
@@ -348,26 +316,16 @@ mod tests {
 
     #[test]
     fn preview_command_formats_env_and_quotes() {
-        let spec = CommandSpec::new(
-            "sh",
-            vec!["script.sh".into(), "path with space".into()],
-            "demo",
-        )
-        .with_env("HOSTED_OUT", "gui-test");
-        assert_eq!(
-            spec.preview_command(),
-            "HOSTED_OUT=gui-test sh script.sh \"path with space\""
-        );
+        let spec = CommandSpec::new("sh", vec!["script.sh".into(), "path with space".into()], "demo")
+            .with_env("HOSTED_OUT", "gui-test");
+        assert_eq!(spec.preview_command(), "HOSTED_OUT=gui-test sh script.sh \"path with space\"");
     }
 
     #[test]
     fn streams_invalid_utf8_bytes_lossily_without_error() {
         let spec = CommandSpec::new(
             "sh",
-            vec![
-                "-c".to_string(),
-                r#"printf 'before\n\377\376bad\nafter\n'"#.to_string(),
-            ],
+            vec!["-c".to_string(), r#"printf 'before\n\377\376bad\nafter\n'"#.to_string()],
             "test non-utf8",
         );
         let (_handle, rx) = spawn_streaming(spec).unwrap();
@@ -396,10 +354,7 @@ mod tests {
             r#"@@BUILD_PROGRESS {"phase":"download","done":536870912,"total":1073741824,"unit":"bytes","rate":33554432,"eta_secs":16,"elapsed_secs":12}"#,
         )
         .unwrap();
-        assert_eq!(
-            progress.label(),
-            "download · 512.0 MiB / 1.0 GiB (50%) · 32.0 MiB/s · ETA 16s"
-        );
+        assert_eq!(progress.label(), "download · 512.0 MiB / 1.0 GiB (50%) · 32.0 MiB/s · ETA 16s");
         let compiling = BuildProgress::parse(
             r#"@@BUILD_PROGRESS {"phase":"camera compile","done":null,"total":null,"unit":null,"rate":null,"eta_secs":null,"elapsed_secs":3}"#,
         )

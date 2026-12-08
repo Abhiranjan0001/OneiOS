@@ -35,37 +35,21 @@ pub struct Args {
 
 fn profile(name: &str) -> Result<(&'static str, &'static str, &'static str), String> {
     match name {
-        "24A446" | "ios-27.0.1-24A446" => {
-            Ok(("24A446", "ios-27.0.1-24A446", "ios-27.0.1-iPhone18,2.toml"))
-        }
-        "24B156" | "ios-27.2.1-24B156" => {
-            Ok(("24B156", "ios-27.2.1-24B156", "ios-27.2.1-iPhone18,2.toml"))
-        }
-        _ => Err(format!(
-            "unsupported hosted profile {name:?}; choose 24A446 or 24B156"
-        )),
+        "24A446" | "ios-27.0.1-24A446" => Ok(("24A446", "ios-27.0.1-24A446", "ios-27.0.1-iPhone18,2.toml")),
+        "24B156" | "ios-27.2.1-24B156" => Ok(("24B156", "ios-27.2.1-24B156", "ios-27.2.1-iPhone18,2.toml")),
+        _ => Err(format!("unsupported hosted profile {name:?}; choose 24A446 or 24B156")),
     }
 }
 
 fn text(path: &Path) -> Result<&str, String> {
-    path.to_str()
-        .ok_or_else(|| format!("path is not UTF-8: {}", path.display()))
+    path.to_str().ok_or_else(|| format!("path is not UTF-8: {}", path.display()))
 }
 
-fn prepare_inputs(
-    root: &Path,
-    build: &str,
-    profile: &str,
-    pin: &str,
-    jobs: usize,
-) -> Result<PathBuf, String> {
+fn prepare_inputs(root: &Path, build: &str, profile: &str, pin: &str, jobs: usize) -> Result<PathBuf, String> {
     let out = root.join("out/kernel-inputs").join(build);
     let cache = out.join("kernelcache.macho");
     let tree = out.join("devicetree.bin");
-    if cache.is_file()
-        && tree.is_file()
-        && oneios_image::sha256_of(text(&cache)?).map_err(|e| e.to_string())? == pin
-    {
+    if cache.is_file() && tree.is_file() && oneios_image::sha256_of(text(&cache)?).map_err(|e| e.to_string())? == pin {
         println!("build kernel: using decoded inputs in {}", out.display());
         return Ok(cache);
     }
@@ -85,29 +69,14 @@ fn prepare_inputs(
     };
     let cache_member = member("kernelcache")?;
     let tree_member = member("devicetree")?;
-    let have_members =
-        |dir: &Path| dir.join(cache_member).is_file() && dir.join(tree_member).is_file();
+    let have_members = |dir: &Path| dir.join(cache_member).is_file() && dir.join(tree_member).is_file();
     let user_inputs = std::env::var_os("INPUTS").map(PathBuf::from);
-    let full = user_inputs
-        .as_ref()
-        .map(|dir| root.join(dir))
-        .unwrap_or_else(|| root.join("inputs").join(build));
-    let inputs = if have_members(&full) || user_inputs.is_some() {
-        full
-    } else {
-        out.join("ipsw")
-    };
+    let full = user_inputs.as_ref().map(|dir| root.join(dir)).unwrap_or_else(|| root.join("inputs").join(build));
+    let inputs = if have_members(&full) || user_inputs.is_some() { full } else { out.join("ipsw") };
     if !have_members(&inputs) {
         println!("build kernel: fetching the {build} kernel and device tree inputs");
-        oneios_image::fetch(
-            profile,
-            text(&inputs)?,
-            jobs,
-            Some("kernelcache,devicetree,buildmanifest"),
-            None,
-            true,
-        )
-        .map_err(|e| e.to_string())?;
+        oneios_image::fetch(profile, text(&inputs)?, jobs, Some("kernelcache,devicetree,buildmanifest"), None, true)
+            .map_err(|e| e.to_string())?;
     }
 
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -115,24 +84,18 @@ fn prepare_inputs(
         let mut tmp = output.as_os_str().to_os_string();
         tmp.push(".partial");
         let tmp = job::temp(PathBuf::from(tmp));
-        let note = oneios_image::im4p::cmd(text(&inputs.join(input))?, text(tmp.path())?)
-            .map_err(|e| e.to_string())?;
+        let note = oneios_image::im4p::cmd(text(&inputs.join(input))?, text(tmp.path())?).map_err(|e| e.to_string())?;
         let sha = oneios_image::sha256_of(text(tmp.path())?).map_err(|e| e.to_string())?;
         Ok((tmp, sha, note))
     };
     let cache_task = || decode(cache_member, &cache);
     let tree_task = || decode(tree_member, &tree);
-    let (cache_result, tree_result) = if jobs > 1 {
-        rayon::join(cache_task, tree_task)
-    } else {
-        (cache_task(), tree_task())
-    };
+    let (cache_result, tree_result) =
+        if jobs > 1 { rayon::join(cache_task, tree_task) } else { (cache_task(), tree_task()) };
     let (decoded_cache, cache_hash, cache_note) = cache_result?;
     let (decoded_tree, tree_hash, tree_note) = tree_result?;
     if cache_hash != pin {
-        return Err(format!(
-            "{build} kernelcache has sha256 {cache_hash}, expected {pin}"
-        ));
+        return Err(format!("{build} kernelcache has sha256 {cache_hash}, expected {pin}"));
     }
     println!("{cache_note}\n{tree_note}");
     for (tmp, output) in [(decoded_cache, &cache), (decoded_tree, &tree)] {
@@ -141,10 +104,8 @@ fn prepare_inputs(
     }
     let sums = format!("{cache_hash}  kernelcache.macho\n{tree_hash}  devicetree.bin\n");
     let sums_temp = job::temp(out.join("SHA256SUMS.partial"));
-    fs::write(sums_temp.path(), sums)
-        .map_err(|e| format!("{}: {e}", sums_temp.path().display()))?;
-    fs::rename(sums_temp.path(), out.join("SHA256SUMS"))
-        .map_err(|e| format!("{}: {e}", out.display()))?;
+    fs::write(sums_temp.path(), sums).map_err(|e| format!("{}: {e}", sums_temp.path().display()))?;
+    fs::rename(sums_temp.path(), out.join("SHA256SUMS")).map_err(|e| format!("{}: {e}", out.display()))?;
     Ok(cache)
 }
 
@@ -170,20 +131,10 @@ pub fn run(args: Args, root: &Path) -> Result<(), String> {
 }
 
 fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
-    let root = root
-        .canonicalize()
-        .map_err(|e| format!("{}: {e}", root.display()))?;
+    let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
     let (build, os, ipsw) = profile(&args.profile)?;
-    if args.out.is_empty()
-        || !args
-            .out
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
-    {
-        return Err(
-            "--out must be a name containing only ASCII letters, digits, hyphens, or underscores"
-                .into(),
-        );
+    if args.out.is_empty() || !args.out.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)) {
+        return Err("--out must be a name containing only ASCII letters, digits, hyphens, or underscores".into());
     }
     if std::env::var_os("X18").is_some_and(|value| !value.is_empty()) && !args.no_prelink {
         return Err("X18 rewriting is only supported by kernel/prelink/build.sh".into());
@@ -201,31 +152,19 @@ fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| format!("{}: {e}", lock_path.display()))?;
-    lock.try_lock()
-        .map_err(|e| format!("could not lock {}: {e}", lock_path.display()))?;
+    lock.try_lock().map_err(|e| format!("could not lock {}: {e}", lock_path.display()))?;
     let cache = if args.no_prelink {
         None
     } else {
         oneios_common::job::step("kernel inputs");
-        let pin_path = root
-            .join("kernel/unixnu/profiles/os")
-            .join(os)
-            .join("profile.toml");
+        let pin_path = root.join("kernel/unixnu/profiles/os").join(os).join("profile.toml");
         let pin = oneios_prelink::build::pinned(text(&pin_path)?).map_err(|e| format!("{e:#}"))?;
-        Some(prepare_inputs(
-            &root,
-            build,
-            text(&root.join("profiles").join(ipsw))?,
-            &pin,
-            jobs,
-        )?)
+        Some(prepare_inputs(&root, build, text(&root.join("profiles").join(ipsw))?, &pin, jobs)?)
     };
 
     let kernel = if let Some(kernel) = args.kernel {
         // Explicit CLI paths are relative to the caller's working directory.
-        let kernel = kernel
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", kernel.display()))?;
+        let kernel = kernel.canonicalize().map_err(|e| format!("{}: {e}", kernel.display()))?;
         let mut record = kernel.as_os_str().to_os_string();
         record.push(".build.json");
         let record = PathBuf::from(record);
@@ -237,8 +176,7 @@ fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
         }
         kernel
     } else {
-        let tool =
-            std::env::current_exe().map_err(|e| format!("find oneios-tool executable: {e}"))?;
+        let tool = std::env::current_exe().map_err(|e| format!("find oneios-tool executable: {e}"))?;
         let (crypto, hosted_crypto) = match args.crypto {
             Crypto::Original => ("original", oneios_kernel::hosted_build::Crypto::Original),
             Crypto::Source => ("source", oneios_kernel::hosted_build::Crypto::Source),
@@ -264,9 +202,7 @@ fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
         Some(path) => text(&root.join(path))?.to_owned(),
         None => inputs.xnuprelink,
     };
-    let reference = args
-        .reference
-        .then(|| kernel.with_file_name("reference.macho"));
+    let reference = args.reference.then(|| kernel.with_file_name("reference.macho"));
     oneios_prelink::build::run(oneios_prelink::build::Args {
         kernel: inputs.xnu,
         kernelcache: text(&cache)?.to_owned(),
@@ -276,11 +212,7 @@ fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
         pairs: inputs.pairs,
         stubs: inputs.stubs,
         xnuprelink,
-        reference: reference
-            .as_deref()
-            .map(text)
-            .transpose()?
-            .map(str::to_owned),
+        reference: reference.as_deref().map(text).transpose()?.map(str::to_owned),
         out: text(&output.join(format!("{build}-{}", args.out)))?.to_owned(),
         repo: Some(repo.to_owned()),
         no_git: false,

@@ -11,14 +11,30 @@ use std::time::{Duration, Instant};
 
 /// The stage's named log files (oneos/interface.md section 3, the boot-screen renderer, plus Treble standalone logs/).
 pub const FILES: [(&str, &str, &str); 10] = [
-    ("xnuhost", "session/xnuhost.log", "this session's log, or the last one's (OneOS: session/xnuhost.log; Treble: logs/xnuhost.log)"),
-    ("ioslog", "session/ioslog.log", "live iOS os_log stream from oneios-oslog (OneOS: session/ioslog.log; Treble: logs/ioslog.log)"),
+    (
+        "xnuhost",
+        "session/xnuhost.log",
+        "this session's log, or the last one's (OneOS: session/xnuhost.log; Treble: logs/xnuhost.log)",
+    ),
+    (
+        "ioslog",
+        "session/ioslog.log",
+        "live iOS os_log stream from oneios-oslog (OneOS: session/ioslog.log; Treble: logs/ioslog.log)",
+    ),
     ("treble-init", "logs/treble-init.log", "standalone Project Treble GSI init script log"),
     ("switch", "switch.log", "the switch"),
     ("return", "return.log", "the return, with the watcher and the key readers"),
     ("outcome", "return.outcome", "how the last return ended"),
-    ("display", "control/display.log", "the display helper's output (OneOS: control/display.log; Treble: logs/display.log)"),
-    ("bootui", "control/bootui/renderer.log", "the OneOS SurfaceControl boot-screen renderer (diagnostic for display=drm takeover)"),
+    (
+        "display",
+        "control/display.log",
+        "the display helper's output (OneOS: control/display.log; Treble: logs/display.log)",
+    ),
+    (
+        "bootui",
+        "control/bootui/renderer.log",
+        "the OneOS SurfaceControl boot-screen renderer (diagnostic for display=drm takeover)",
+    ),
     ("watchdog", "control/watchdog_feeder.log", "the watchdog feeder"),
     ("usb", "control/usb.log", "the session's USB watcher: the gadget and adbd, its repairs"),
 ];
@@ -58,7 +74,10 @@ pub fn rel_path_of(name: &str) -> Result<String> {
     if EXTRA_TREBLE_LOGS.contains(&name) {
         return Ok(name.to_string());
     }
-    let earlier = name.strip_prefix("logs/xnuhost-").and_then(|r| r.strip_suffix(".log")).is_some_and(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit()));
+    let earlier = name
+        .strip_prefix("logs/xnuhost-")
+        .and_then(|r| r.strip_suffix(".log"))
+        .is_some_and(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit()));
     if earlier {
         return Ok(name.to_string());
     }
@@ -87,11 +106,7 @@ pub fn resolve_path(adb: &Adb, name: &str) -> Result<String> {
          printf 'A %s\\n' \"$(stat -c '%Y' {STAGE}/{alt} 2>/dev/null || echo missing)\"\n"
     );
     let out = adb.root_ok(&script, "locating the log file")?;
-    let parse_mt = |tag: &str| {
-        out.lines()
-            .find_map(|l| l.strip_prefix(tag))
-            .and_then(|v| v.trim().parse::<u64>().ok())
-    };
+    let parse_mt = |tag: &str| out.lines().find_map(|l| l.strip_prefix(tag)).and_then(|v| v.trim().parse::<u64>().ok());
     let chosen = pick_newer_rel(&primary, parse_mt("P "), alt, parse_mt("A "));
     Ok(format!("{STAGE}/{chosen}"))
 }
@@ -143,12 +158,21 @@ pub fn sleep_or_stop(time: Duration) -> bool {
 
 /// The named filters: the prefixes of docs/booter.md, docs/hardware.md, docs/gpu.md and the hosted patches' README.
 pub const NAMED: [(&str, &str); 7] = [
-    ("panic", r"panic\(|\] guest +(anic|nic|ic|c)?\(cpu [0-9]+ caller 0x|guest panic: |xnuhost !!|xnuhost E |kernel fault|sheng-exc|sheng-exit|crashed: |killed\] exiting|stopping: |xnuhost I exit "),
+    (
+        "panic",
+        r"panic\(|\] guest +(anic|nic|ic|c)?\(cpu [0-9]+ caller 0x|guest panic: |xnuhost !!|xnuhost E |kernel fault|sheng-exc|sheng-exit|crashed: |killed\] exiting|stopping: |xnuhost I exit ",
+    ),
     ("display", r"oneios-display|sheng-vsync|ONEIOS BACKLIGHT|oneios-swap|ONEIOS ALS|displayctl|brightctl"),
     ("gpu", r"oneios-gpu|sheng-gpu|oneios-adreno|kgsl"),
     ("wifi", r"ONEIOS WIFI|oneios-wifi|sheng-wifi|oneios-net|wifictl"),
-    ("hid", r"oneios-hid|ONEIOS HAPTIC|oneios-haptic|ONEIOS VIBRATOR|oneios-actuator|xnuhost . haptics: |DroidVMAudio: "),
-    ("mem", r"oneios-swap|oneios-fault-around|oneios-gpu-memory|memorystatus|jetsam|vm_pageout|low swap|Too many corpses"),
+    (
+        "hid",
+        r"oneios-hid|ONEIOS HAPTIC|oneios-haptic|ONEIOS VIBRATOR|oneios-actuator|xnuhost . haptics: |DroidVMAudio: ",
+    ),
+    (
+        "mem",
+        r"oneios-swap|oneios-fault-around|oneios-gpu-memory|memorystatus|jetsam|vm_pageout|low swap|Too many corpses",
+    ),
     // The S Pen (docs/hardware.md 7f): xnuhost's `pen:` lines, the guest's pen device and HID service, the virtio-input count.
     ("pen", r"xnuhost . pen: |oneios-hid: pen: |droidvm input /arm-io/input-1|oneios-hid: virtio-input: "),
 ];
@@ -187,10 +211,17 @@ impl Markers {
     pub fn line(&mut self, line: &str) -> Option<Mark> {
         let mark = if line.contains("panic(cpu") || guest_panic(line) {
             Some(Mark::Panic)
-        } else if line.contains("xnuhost I stopping: ") || line.contains("xnuhost I exit ") || line.contains("the guest asked for a restart") || line.contains("xnuhost !! ") || line.contains("without getting ready") {
+        } else if line.contains("xnuhost I stopping: ")
+            || line.contains("xnuhost I exit ")
+            || line.contains("the guest asked for a restart")
+            || line.contains("xnuhost !! ")
+            || line.contains("without getting ready")
+        {
             Some(Mark::End)
         } else {
-            let at = STAGES.iter().position(|(_, text)| line.contains(text) || (*text == "SpringBoard[" && line.contains("crashed: SpringBoard.")))?;
+            let at = STAGES.iter().position(|(_, text)| {
+                line.contains(text) || (*text == "SpringBoard[" && line.contains("crashed: SpringBoard."))
+            })?;
             if at == 0 {
                 // a new boot (also after a restart in place): every stage counts again
                 self.seen = [false; 9];
@@ -355,9 +386,8 @@ pub fn list(adb: &Adb) -> Result<()> {
             println!("{path:23} {size:>10} bytes  changed {time}  previous Treble/standalone log");
         }
     }
-    let r = adb.root(&format!(
-        "if [ -f {STAGE}/bin/oneios_root.sh ]; then sh {STAGE}/bin/oneios_root.sh logs; fi\n"
-    ))?;
+    let r =
+        adb.root(&format!("if [ -f {STAGE}/bin/oneios_root.sh ]; then sh {STAGE}/bin/oneios_root.sh logs; fi\n"))?;
     for line in r.out.lines().filter(|l| l.starts_with("@@RESULT log ")) {
         println!("{line}");
     }
@@ -468,7 +498,9 @@ fn parse_look(out: &str) -> (Option<Seen>, Option<u64>) {
 /// once both have one, and not fewer lines than were read. A session's log is replaced, not truncated: another
 /// inode is another file even when its first line reads the same (a new log's first line often does).
 fn same_file(was: &Seen, now: &Seen, read: u64) -> bool {
-    was.inode == now.inode && (was.first.is_empty() || now.first.is_empty() || was.first == now.first) && now.lines >= read
+    was.inode == now.inode
+        && (was.first.is_empty() || now.first.is_empty() || was.first == now.first)
+        && now.lines >= read
 }
 
 /// After a switch only a log changed at or after it counts: the switch replaces session/xnuhost.log only about
@@ -537,7 +569,9 @@ fn follow(adb: &Adb, name: &str, path: &str, tail: Option<u64>, sink: &mut Sink)
                 }
                 read = match current {
                     Some(_) => {
-                        eprintln!("phone log: {path} is a new file (another inode or first line); reading it from its start");
+                        eprintln!(
+                            "phone log: {path} is a new file (another inode or first line); reading it from its start"
+                        );
                         0
                     }
                     None => tail.map(|n| now.lines.saturating_sub(n)).unwrap_or(0),
@@ -565,7 +599,11 @@ fn follow(adb: &Adb, name: &str, path: &str, tail: Option<u64>, sink: &mut Sink)
             continue;
         }
         drops = if sink.lines > before { 1 } else { drops + 1 };
-        eprintln!("phone log: adb {} after {} lines; connecting again", if clean { "ended" } else { "dropped" }, sink.lines);
+        eprintln!(
+            "phone log: adb {} after {} lines; connecting again",
+            if clean { "ended" } else { "dropped" },
+            sink.lines
+        );
         if sleep_or_stop(Duration::from_secs(drops.min(5))) {
             break;
         }
@@ -642,14 +680,23 @@ pub fn log(adb: &Adb, o: &Options, filter: Filter) -> Result<()> {
 pub fn analyze(saved: &str) -> Result<()> {
     println!("--- oneios-tool log timeline {saved}");
     let status = oneios_log::run(&["timeline".to_string(), saved.to_string()]);
-    let index = std::env::var("ONEIOS_DSC_INDEX").ok().filter(|d| !d.is_empty()).map(std::path::PathBuf::from).or_else(|| {
-        let root = crate::cycle::repo_root().ok()?;
-        [root.join("out/dsc-index/latest"), crate::cycle::main_checkout(&root).join("out/dsc-index/latest")].into_iter().find(|p| p.exists())
-    });
+    let index =
+        std::env::var("ONEIOS_DSC_INDEX").ok().filter(|d| !d.is_empty()).map(std::path::PathBuf::from).or_else(|| {
+            let root = crate::cycle::repo_root().ok()?;
+            [root.join("out/dsc-index/latest"), crate::cycle::main_checkout(&root).join("out/dsc-index/latest")]
+                .into_iter()
+                .find(|p| p.exists())
+        });
     match index.filter(|p| p.exists()) {
         Some(dir) => {
             println!("--- oneios-tool log stacks {saved} --summary (the sym index: {})", dir.display());
-            oneios_log::run(&["stacks".to_string(), saved.to_string(), "--summary".to_string(), "--index".to_string(), dir.display().to_string()]);
+            oneios_log::run(&[
+                "stacks".to_string(),
+                saved.to_string(),
+                "--summary".to_string(),
+                "--index".to_string(),
+                dir.display().to_string(),
+            ]);
         }
         None => println!("--- no sym index (oneios-tool sym index builds one): the stacks are not named"),
     }
@@ -733,7 +780,10 @@ mod tests {
         // Treble fallback resolution: missing session/ chooses logs/, newer logs/ chooses logs/, tie keeps session/.
         assert_eq!(pick_newer_rel("session/xnuhost.log", None, "logs/xnuhost.log", Some(100)), "logs/xnuhost.log");
         assert_eq!(pick_newer_rel("session/xnuhost.log", Some(90), "logs/xnuhost.log", Some(100)), "logs/xnuhost.log");
-        assert_eq!(pick_newer_rel("session/xnuhost.log", Some(100), "logs/xnuhost.log", Some(100)), "session/xnuhost.log");
+        assert_eq!(
+            pick_newer_rel("session/xnuhost.log", Some(100), "logs/xnuhost.log", Some(100)),
+            "session/xnuhost.log"
+        );
         assert_eq!(pick_newer_rel("session/xnuhost.log", Some(100), "logs/xnuhost.log", None), "session/xnuhost.log");
         assert_eq!(pick_newer_rel("session/xnuhost.log", None, "logs/xnuhost.log", None), "session/xnuhost.log");
     }

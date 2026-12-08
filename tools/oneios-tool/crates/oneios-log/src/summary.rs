@@ -26,15 +26,11 @@ impl Window {
             Some(rest) => (true, rest),
             None => (false, text),
         };
-        number
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .map(|v| Window {
-                since: Some(v),
-                from_boot,
-                last: None,
-            })
+        number.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(|v| Window {
+            since: Some(v),
+            from_boot,
+            last: None,
+        })
     }
 
     /// The window's bounds in log seconds for a boot that starts at `start` and ends at `end`.
@@ -69,120 +65,27 @@ pub struct Part {
 pub const PARTS: &[Part] = &[
     Part {
         name: "start",
-        host: &[
-            "xnuhost:",
-            "host:",
-            "hw:",
-            "placed:",
-            "kernel:",
-            "trust caches:",
-            "text fixups:",
-        ],
+        host: &["xnuhost:", "host:", "hw:", "placed:", "kernel:", "trust caches:", "text fixups:"],
         guest: &[],
         raw: &["oneios inner:"],
     },
-    Part {
-        name: "memory",
-        host: &["memory:"],
-        guest: &[],
-        raw: &[],
-    },
-    Part {
-        name: "disks",
-        host: &["disk "],
-        guest: &[],
-        raw: &[],
-    },
-    Part {
-        name: "virtio",
-        host: &["virtio"],
-        guest: &[],
-        raw: &[],
-    },
-    Part {
-        name: "tasks",
-        host: &["tasks:", "thread "],
-        guest: &[],
-        raw: &[],
-    },
-    Part {
-        name: "cpu",
-        host: &["cpu"],
-        guest: &[],
-        raw: &[],
-    },
-    Part {
-        name: "perf",
-        host: &["perf:", "emulated:"],
-        guest: &[],
-        raw: &[],
-    },
-    Part {
-        name: "thermal",
-        host: &["thermal:"],
-        guest: &[],
-        raw: &[],
-    },
-    Part {
-        name: "display",
-        host: &["display:", "guest ready"],
-        guest: &[],
-        raw: &[],
-    },
-    Part {
-        name: "gpu",
-        host: &["gpu:", "drm2kgsl:"],
-        guest: &[],
-        raw: &[],
-    },
-    Part {
-        name: "input",
-        host: &["input:"],
-        guest: &[],
-        raw: &[],
-    },
-    Part {
-        name: "brightness",
-        host: &["brightness:"],
-        guest: &[],
-        raw: &[],
-    },
-    Part {
-        name: "haptics",
-        host: &["haptics:"],
-        guest: &[],
-        raw: &[],
-    },
-    Part {
-        name: "battery",
-        host: &["battery:"],
-        guest: &[],
-        raw: &[],
-    },
-    Part {
-        name: "bluetooth",
-        host: &["bluetooth:"],
-        guest: &[],
-        raw: &[],
-    },
-    Part {
-        name: "wifi",
-        host: &["wifi:"],
-        guest: &[],
-        raw: &[],
-    },
-    Part {
-        name: "audio",
-        host: &["audio:"],
-        guest: &[],
-        raw: &["oneios-audio:"],
-    },
-    Part {
-        name: "camera",
-        host: &["camera:"],
-        guest: &[],
-        raw: &["oneios-camera:"],
-    },
+    Part { name: "memory", host: &["memory:"], guest: &[], raw: &[] },
+    Part { name: "disks", host: &["disk "], guest: &[], raw: &[] },
+    Part { name: "virtio", host: &["virtio"], guest: &[], raw: &[] },
+    Part { name: "tasks", host: &["tasks:", "thread "], guest: &[], raw: &[] },
+    Part { name: "cpu", host: &["cpu"], guest: &[], raw: &[] },
+    Part { name: "perf", host: &["perf:", "emulated:"], guest: &[], raw: &[] },
+    Part { name: "thermal", host: &["thermal:"], guest: &[], raw: &[] },
+    Part { name: "display", host: &["display:", "guest ready"], guest: &[], raw: &[] },
+    Part { name: "gpu", host: &["gpu:", "drm2kgsl:"], guest: &[], raw: &[] },
+    Part { name: "input", host: &["input:"], guest: &[], raw: &[] },
+    Part { name: "brightness", host: &["brightness:"], guest: &[], raw: &[] },
+    Part { name: "haptics", host: &["haptics:"], guest: &[], raw: &[] },
+    Part { name: "battery", host: &["battery:"], guest: &[], raw: &[] },
+    Part { name: "bluetooth", host: &["bluetooth:"], guest: &[], raw: &[] },
+    Part { name: "wifi", host: &["wifi:"], guest: &[], raw: &[] },
+    Part { name: "audio", host: &["audio:"], guest: &[], raw: &["oneios-audio:"] },
+    Part { name: "camera", host: &["camera:"], guest: &[], raw: &["oneios-camera:"] },
     // the media device's: the encoder's lines, the decoder's (2026-11-24) and its worker's wake-ups (`media: 30 s`, 2026-11-25)
     Part {
         name: "encoder",
@@ -190,72 +93,21 @@ pub const PARTS: &[Part] = &[
         guest: &["ONEIOS CODEC:"],
         raw: &["oneios-encoder:"],
     },
-    Part {
-        name: "usb",
-        host: &["usb:"],
-        guest: &[],
-        raw: &[],
-    },
+    Part { name: "usb", host: &["usb:"], guest: &[], raw: &[] },
     Part {
         name: "return",
-        host: &[
-            "stopping:",
-            "return:",
-            "exit ",
-            "the guest asked for a restart",
-            "the guest restarted",
-        ],
+        host: &["stopping:", "return:", "exit ", "the guest asked for a restart", "the guest restarted"],
         guest: &[],
         raw: &[],
     },
-    Part {
-        name: "ios launchd",
-        host: &[],
-        guest: &["com.apple.xpc.launchd|"],
-        raw: &[],
-    },
-    Part {
-        name: "ios memory",
-        host: &[],
-        guest: &["oneios-mem:", "memorystatus:"],
-        raw: &[],
-    },
-    Part {
-        name: "ios cpu",
-        host: &[],
-        guest: &["oneios-cpu", "oneios-top:", "oneios-perf:"],
-        raw: &[],
-    },
-    Part {
-        name: "ios gpu",
-        host: &[],
-        guest: &["oneios-gpu"],
-        raw: &[],
-    },
-    Part {
-        name: "ios display",
-        host: &[],
-        guest: &["oneios-display"],
-        raw: &[],
-    },
-    Part {
-        name: "ios hid",
-        host: &[],
-        guest: &["oneios-hid:"],
-        raw: &[],
-    },
-    Part {
-        name: "ios wifi",
-        host: &[],
-        guest: &["ONEIOS WIFI:"],
-        raw: &[],
-    },
-    Part {
-        name: "ios iokit",
-        host: &[],
-        guest: &["oneios-iobusy:", "oneios-iokit:", "oneios-keystore:"],
-        raw: &[],
-    },
+    Part { name: "ios launchd", host: &[], guest: &["com.apple.xpc.launchd|"], raw: &[] },
+    Part { name: "ios memory", host: &[], guest: &["oneios-mem:", "memorystatus:"], raw: &[] },
+    Part { name: "ios cpu", host: &[], guest: &["oneios-cpu", "oneios-top:", "oneios-perf:"], raw: &[] },
+    Part { name: "ios gpu", host: &[], guest: &["oneios-gpu"], raw: &[] },
+    Part { name: "ios display", host: &[], guest: &["oneios-display"], raw: &[] },
+    Part { name: "ios hid", host: &[], guest: &["oneios-hid:"], raw: &[] },
+    Part { name: "ios wifi", host: &[], guest: &["ONEIOS WIFI:"], raw: &[] },
+    Part { name: "ios iokit", host: &[], guest: &["oneios-iobusy:", "oneios-iokit:", "oneios-keystore:"], raw: &[] },
 ];
 
 /// The part a record belongs to (an index into PARTS), None for the guest's other lines (Apple's own).
@@ -292,9 +144,7 @@ pub fn part_of(r: &Rec) -> Option<usize> {
                     Some(4)
                 } else if t.starts_with("thermal:") {
                     Some(7)
-                } else if t.starts_with("the guest asked for a restart")
-                    || t.starts_with("the guest restarted")
-                {
+                } else if t.starts_with("the guest asked for a restart") || t.starts_with("the guest restarted") {
                     Some(20)
                 } else {
                     None
@@ -472,10 +322,8 @@ fn problem_word_mask(text: &str) -> u32 {
     let end = bytes.len() - 3;
     let mut i = 0;
     while i < end {
-        let mut cand = m0[bytes[i] as usize]
-            & m1[bytes[i + 1] as usize]
-            & m2[bytes[i + 2] as usize]
-            & m3[bytes[i + 3] as usize];
+        let mut cand =
+            m0[bytes[i] as usize] & m1[bytes[i + 1] as usize] & m2[bytes[i + 2] as usize] & m3[bytes[i + 3] as usize];
         while cand != 0 {
             let k = cand.trailing_zeros() as usize;
             cand &= cand - 1;
@@ -490,10 +338,7 @@ fn problem_word_mask(text: &str) -> u32 {
 
 #[inline]
 fn is_zero_word(w: Option<&str>) -> bool {
-    matches!(
-        w.map(|w| w.trim_end_matches([':', '.'])),
-        Some("0") | Some("+0") | Some("0.0")
-    )
+    matches!(w.map(|w| w.trim_end_matches([':', '.'])), Some("0") | Some("+0") | Some("0.0"))
 }
 
 /// Whether a line names a problem: one of PROBLEM_WORDS in a clause (split at `,;()`) that is not a zero count
@@ -567,45 +412,25 @@ pub fn stages(recs: &[Rec]) -> Vec<Stage<'_>> {
     type Test = fn(&Rec) -> bool;
     let list: [(&'static str, Test); 14] = [
         ("xnuhost starts", |r| host(r, "xnuhost: session ABI")),
-        ("RAM held and locked", |r| {
-            host(r, "memory: the guest's RAM is held:")
-        }),
-        ("the kernel starts", |r| {
-            host(r, "cpu0: entering the kernel") || guest(r, "Darwin Kernel Version")
-        }),
+        ("RAM held and locked", |r| host(r, "memory: the guest's RAM is held:")),
+        ("the kernel starts", |r| host(r, "cpu0: entering the kernel") || guest(r, "Darwin Kernel Version")),
         ("BSD root mounted", |r| guest(r, "BSD root: ")),
-        ("launchd loaded", |r| {
-            guest(r, "load_init_program: attempting to load /sbin/launchd")
-        }),
-        ("launchd's first line", |r| {
-            guest(r, "com.apple.xpc.launchd|")
-        }),
-        ("the guest's drivers: first up", |r| {
-            host(r, "virtio ") && r.text.contains(": the guest's driver is up")
-        }),
+        ("launchd loaded", |r| guest(r, "load_init_program: attempting to load /sbin/launchd")),
+        ("launchd's first line", |r| guest(r, "com.apple.xpc.launchd|")),
+        ("the guest's drivers: first up", |r| host(r, "virtio ") && r.text.contains(": the guest's driver is up")),
         ("SpringBoard first seen", |r| {
-            r.src == Src::Guest
-                && (r.text.contains("SpringBoard[") || r.text.contains("crashed: SpringBoard."))
+            r.src == Src::Guest && (r.text.contains("SpringBoard[") || r.text.contains("crashed: SpringBoard."))
         }),
-        ("backboardd first seen", |r| {
-            r.src == Src::Guest && r.text.contains("backboardd[")
-        }),
-        ("backboardd opens the framebuffer", |r| {
-            guest(r, "oneios-display: framebuffer opened by backboardd")
-        }),
-        ("the guest's first swap", |r| {
-            guest(r, "oneios-display: swap ")
-        }),
+        ("backboardd first seen", |r| r.src == Src::Guest && r.text.contains("backboardd[")),
+        ("backboardd opens the framebuffer", |r| guest(r, "oneios-display: framebuffer opened by backboardd")),
+        ("the guest's first swap", |r| guest(r, "oneios-display: swap ")),
         ("the guest's first frame", |r| {
             host(r, "display: the guest's first frame") || host(r, "guest ready: first frame")
         }),
         ("guest ready", |r| host(r, "guest ready")),
         ("the first gesture", |r| host(r, "input: touch: ")),
     ];
-    let mut out: Vec<Stage> = list
-        .iter()
-        .map(|(name, _)| Stage { name, rec: None })
-        .collect();
+    let mut out: Vec<Stage> = list.iter().map(|(name, _)| Stage { name, rec: None }).collect();
     let mut remaining = out.len();
     for r in recs {
         match r.src {
@@ -649,10 +474,7 @@ fn inner_end(recs: &[Rec]) -> Option<(&Rec, &str)> {
 /// short of memory: ...` line when no `memory: the host's shortage is over` came after it; the record and its words.
 fn pressure_at_end(recs: &[Rec]) -> Option<(&Rec, &str)> {
     const SHORT: &str = "memory: the host is short of memory: ";
-    let r = recs
-        .iter()
-        .rev()
-        .find(|r| host(r, SHORT) || host(r, "memory: the host's shortage is over"))?;
+    let r = recs.iter().rev().find(|r| host(r, SHORT) || host(r, "memory: the host's shortage is over"))?;
     r.text.strip_prefix(SHORT).map(|why| (r, why))
 }
 
@@ -663,9 +485,7 @@ fn ending(recs: &[Rec]) -> Option<(&Rec, String)> {
         let t = r.text.as_str();
         match r.src {
             Src::Host(_) => {
-                t.starts_with("exit ")
-                    || t.starts_with("stopping: ")
-                    || t.starts_with("the guest asked for a restart")
+                t.starts_with("exit ") || t.starts_with("stopping: ") || t.starts_with("the guest asked for a restart")
             }
             Src::Guest => t.starts_with("panic(") || oneios_common::panic_head(t).is_some(),
             Src::Raw => signal(r),
@@ -741,27 +561,14 @@ impl<'a> BootTally<'a> {
                 acc.first_error.get_or_insert(r);
             }
             match r.src {
-                Src::Guest if t.starts_with("panic(") || oneios_common::panic_head(t).is_some() => {
-                    acc.panics += 1
-                }
-                Src::Guest if t.starts_with("sheng-exc: ") && t.contains("] exception ") => {
-                    acc.exceptions += 1
-                }
-                Src::Guest
-                    if t.starts_with("memorystatus: ")
-                        && (t.contains("SIGKILL") || t.contains("killing")) =>
-                {
+                Src::Guest if t.starts_with("panic(") || oneios_common::panic_head(t).is_some() => acc.panics += 1,
+                Src::Guest if t.starts_with("sheng-exc: ") && t.contains("] exception ") => acc.exceptions += 1,
+                Src::Guest if t.starts_with("memorystatus: ") && (t.contains("SIGKILL") || t.contains("killing")) => {
                     acc.jetsam += 1
                 }
-                Src::Host(_) if t.starts_with("tasks: pid ") && t.contains(" trap kind ") => {
-                    acc.traps += 1
-                }
-                Src::Host(_) if t.starts_with("tasks: pid ") && t.contains(" died on its own") => {
-                    acc.died += 1
-                }
-                Src::Host(_) if t.starts_with("virtio ") && t.contains(" none returned in ") => {
-                    acc.held += 1
-                }
+                Src::Host(_) if t.starts_with("tasks: pid ") && t.contains(" trap kind ") => acc.traps += 1,
+                Src::Host(_) if t.starts_with("tasks: pid ") && t.contains(" died on its own") => acc.died += 1,
+                Src::Host(_) if t.starts_with("virtio ") && t.contains(" none returned in ") => acc.held += 1,
                 Src::Host(_) if t.starts_with("input: touch: ") => {
                     acc.gestures += 1;
                     if t.contains("no guest frame after the touch-down") {
@@ -817,13 +624,7 @@ impl<'a> BootTally<'a> {
 pub fn report(log: &Log, window: Window, all: bool) -> String {
     let mut out = String::new();
     let all_boots = boots(log);
-    let _ = writeln!(
-        out,
-        "{}: {} lines, {} boot(s)",
-        log.path,
-        log.lines,
-        all_boots.len()
-    );
+    let _ = writeln!(out, "{}: {} lines, {} boot(s)", log.path, log.lines, all_boots.len());
     // Which runtime, kernel, image and app made the log (xnuhost's `versions:` line, docs/booter.md 2.9b): the last one,
     // which a tail of the log has too (xnuhost logs it again at the stop); a log of several says how many differ.
     let versions: Vec<&Rec> = log.recs.iter().filter(|r| host(r, "versions: ")).collect();
@@ -831,26 +632,16 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
         let mut texts: Vec<&str> = versions.iter().map(|r| r.text.as_str()).collect();
         texts.sort_unstable();
         texts.dedup();
-        let others = if texts.len() > 1 {
-            format!("; {} different ones in the log", texts.len())
-        } else {
-            String::new()
-        };
+        let others =
+            if texts.len() > 1 { format!("; {} different ones in the log", texts.len()) } else { String::new() };
         let _ = writeln!(out, "{} (line {}{})", last.text, last.line, others);
     } else {
-        let _ = writeln!(
-            out,
-            "versions: no line (an xnuhost before v0.1.19, or a part of the log without one)"
-        );
+        let _ = writeln!(out, "versions: no line (an xnuhost before v0.1.19, or a part of the log without one)");
     }
     if all_boots.is_empty() {
         return out;
     }
-    let shown: Vec<usize> = if all {
-        (0..all_boots.len()).collect()
-    } else {
-        vec![all_boots.len() - 1]
-    };
+    let shown: Vec<usize> = if all { (0..all_boots.len()).collect() } else { vec![all_boots.len() - 1] };
     for b in shown {
         let boot = &all_boots[b];
         let recs = &log.recs[boot.first..boot.end];
@@ -867,11 +658,7 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
             boot.last_line,
             end - start,
             if window.is_set() {
-                format!(
-                    "; rows from +{:.1} s ({:.3} in the log's clock)",
-                    (from - start).max(0.0),
-                    from.max(start)
-                )
+                format!("; rows from +{:.1} s ({:.3} in the log's clock)", (from - start).max(0.0), from.max(start))
             } else {
                 String::new()
             }
@@ -883,13 +670,7 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
         for s in &stages {
             match s.rec {
                 Some(r) => {
-                    let _ = writeln!(
-                        out,
-                        "  {:<34} {:>10}  line {:>6}",
-                        s.name,
-                        at(r.time),
-                        r.line
-                    );
+                    let _ = writeln!(out, "  {:<34} {:>10}  line {:>6}", s.name, at(r.time), r.line);
                 }
                 None => {
                     let _ = writeln!(out, "  {:<34} {:>10}  (no line)", s.name, "-");
@@ -898,14 +679,8 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
         }
         match ending(recs) {
             Some((r, what)) => {
-                let _ = writeln!(
-                    out,
-                    "  {:<34} {:>10}  line {:>6}  {}",
-                    "the end",
-                    at(r.time),
-                    r.line,
-                    short(&what, 70)
-                );
+                let _ =
+                    writeln!(out, "  {:<34} {:>10}  line {:>6}  {}", "the end", at(r.time), r.line, short(&what, 70));
             }
             None => {
                 let _ = writeln!(
@@ -936,17 +711,8 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
                 short(why, 70)
             );
         }
-        let stage_time = |name: &str| {
-            stages
-                .iter()
-                .find(|s| s.name == name)
-                .and_then(|s| s.rec)
-                .and_then(|r| r.time)
-        };
-        if let (Some(first), Some(ready)) = (
-            stage_time("the guest's first frame"),
-            stage_time("guest ready"),
-        ) {
+        let stage_time = |name: &str| stages.iter().find(|s| s.name == name).and_then(|s| s.rec).and_then(|r| r.time);
+        if let (Some(first), Some(ready)) = (stage_time("the guest's first frame"), stage_time("guest ready")) {
             if ready - first >= 10.0 {
                 let _ = writeln!(out, "  NOTE: ready came {:.1} s after the guest's first frame (ready-content-wait: the frames read as black)", ready - first);
             }
@@ -964,19 +730,10 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
         let stats = &tally.stats;
         let errors = tally.errors;
         let first_error = tally.first_error;
-        let (panics, exceptions, traps, died, jetsam, held) = (
-            tally.panics,
-            tally.exceptions,
-            tally.traps,
-            tally.died,
-            tally.jetsam,
-            tally.held,
-        );
+        let (panics, exceptions, traps, died, jetsam, held) =
+            (tally.panics, tally.exceptions, tally.traps, tally.died, tally.jetsam, tally.held);
         let (gestures, no_frame) = (tally.gestures, tally.no_frame);
-        let _ = writeln!(
-            out,
-            "parts (lines, problems, the last line, the first problem):"
-        );
+        let _ = writeln!(out, "parts (lines, problems, the last line, the first problem):");
         for (p, s) in stats.iter().enumerate() {
             let name = PARTS[p].name;
             let Some(last) = s.last else {
@@ -1015,7 +772,10 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
             "crashes and kills: {panics} panic(s), {exceptions} exception(s) (sheng-exc), {traps} fatal trap line(s) of tasks, {died} task(s) died on their own, {jetsam} jetsam kill(s); {held} virtio queue(s) held chains"
         );
         if gestures > 0 {
-            let _ = writeln!(out, "gestures: {gestures}, {no_frame} with no guest frame after the touch-down (xnuhost's word)");
+            let _ = writeln!(
+                out,
+                "gestures: {gestures}, {no_frame} with no guest frame after the touch-down (xnuhost's word)"
+            );
         }
         match first_error {
             Some(r) => {
@@ -1056,15 +816,39 @@ mod tests {
     fn fast_part_of_matches_parts_table() {
         for (idx, part) in PARTS.iter().enumerate() {
             for &prefix in part.host {
-                let r = Rec { line: 1, time: None, src: Src::Host('I'), text: format!("{prefix} test"), appended: false, head_cut: false, tail_cut: false };
+                let r = Rec {
+                    line: 1,
+                    time: None,
+                    src: Src::Host('I'),
+                    text: format!("{prefix} test"),
+                    appended: false,
+                    head_cut: false,
+                    tail_cut: false,
+                };
                 assert_eq!(part_of(&r), Some(idx), "host prefix {prefix:?}");
             }
             for &prefix in part.guest {
-                let r = Rec { line: 1, time: None, src: Src::Guest, text: format!("{prefix} test"), appended: false, head_cut: false, tail_cut: false };
+                let r = Rec {
+                    line: 1,
+                    time: None,
+                    src: Src::Guest,
+                    text: format!("{prefix} test"),
+                    appended: false,
+                    head_cut: false,
+                    tail_cut: false,
+                };
                 assert_eq!(part_of(&r), Some(idx), "guest prefix {prefix:?}");
             }
             for &prefix in part.raw {
-                let r = Rec { line: 1, time: None, src: Src::Raw, text: format!("{prefix} test"), appended: false, head_cut: false, tail_cut: false };
+                let r = Rec {
+                    line: 1,
+                    time: None,
+                    src: Src::Raw,
+                    text: format!("{prefix} test"),
+                    appended: false,
+                    head_cut: false,
+                    tail_cut: false,
+                };
                 assert_eq!(part_of(&r), Some(idx), "raw prefix {prefix:?}");
             }
         }

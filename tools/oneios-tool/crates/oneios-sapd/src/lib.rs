@@ -70,8 +70,7 @@ pub const DEFAULT_PROCS: [&str; 8] = [
 const DEFAULT_SET: &str = "out/image/24A446";
 const DEFAULT_SAPD_DIR: &str = "out/sapd";
 const DEFAULT_SERVICE_MANAGER: &str = "out/userland/helpers/oneios-init";
-const SAPD_SERVICE_CONF: &[u8] =
-    b"# sapd: the App Store / Weather action-signature service (docs/sapd.md)\n\
+const SAPD_SERVICE_CONF: &[u8] = b"# sapd: the App Store / Weather action-signature service (docs/sapd.md)\n\
 arg=/private/var/oneios/sapd/sapd-ios\n\
 keepalive=1\n\
 throttle=5\n\
@@ -129,24 +128,63 @@ fn parse(args: &[String]) -> Option<Opts> {
     while i < args.len() {
         match args[i].as_str() {
             "--help" | "-h" => return None,
-            "--set" => { o.set = PathBuf::from(args.get(i + 1)?); i += 2; }
-            "--sapd-dir" => { o.sapd_dir = PathBuf::from(args.get(i + 1)?); i += 2; }
-            "--seed-tree" => { o.seed_tree = Some(PathBuf::from(args.get(i + 1)?)); i += 2; }
-            "--overlay" => { o.overlay = Some(PathBuf::from(args.get(i + 1)?)); i += 2; }
-            "--os-root" => { o.os_root = Some(PathBuf::from(args.get(i + 1)?)); i += 2; }
+            "--set" => {
+                o.set = PathBuf::from(args.get(i + 1)?);
+                i += 2;
+            }
+            "--sapd-dir" => {
+                o.sapd_dir = PathBuf::from(args.get(i + 1)?);
+                i += 2;
+            }
+            "--seed-tree" => {
+                o.seed_tree = Some(PathBuf::from(args.get(i + 1)?));
+                i += 2;
+            }
+            "--overlay" => {
+                o.overlay = Some(PathBuf::from(args.get(i + 1)?));
+                i += 2;
+            }
+            "--os-root" => {
+                o.os_root = Some(PathBuf::from(args.get(i + 1)?));
+                i += 2;
+            }
             "--procs" => {
                 o.procs = args.get(i + 1)?.split_whitespace().map(|s| s.to_string()).collect();
                 i += 2;
             }
-            "--store-conf" => { o.store_conf = Some(args.get(i + 1)?.to_string()); i += 2; }
-            "--no-launchd" => { o.no_launchd = true; i += 1; }
-            "--addon" => { o.addon = Some(PathBuf::from(args.get(i + 1)?)); i += 2; }
-            "--merge" => { o.merge = Some(PathBuf::from(args.get(i + 1)?)); i += 2; }
-            "--service-manager" => { o.service_manager = Some(PathBuf::from(args.get(i + 1)?)); i += 2; }
-            "--no-service-manager" => { o.service_manager = None; i += 1; }
-            "--disable-sapd" => { o.disable_sapd = true; i += 1; }
+            "--store-conf" => {
+                o.store_conf = Some(args.get(i + 1)?.to_string());
+                i += 2;
+            }
+            "--no-launchd" => {
+                o.no_launchd = true;
+                i += 1;
+            }
+            "--addon" => {
+                o.addon = Some(PathBuf::from(args.get(i + 1)?));
+                i += 2;
+            }
+            "--merge" => {
+                o.merge = Some(PathBuf::from(args.get(i + 1)?));
+                i += 2;
+            }
+            "--service-manager" => {
+                o.service_manager = Some(PathBuf::from(args.get(i + 1)?));
+                i += 2;
+            }
+            "--no-service-manager" => {
+                o.service_manager = None;
+                i += 1;
+            }
+            "--disable-sapd" => {
+                o.disable_sapd = true;
+                i += 1;
+            }
             a if a.starts_with('-') => return None,
-            _ => { o.set = PathBuf::from(args[i].clone()); i += 1; }
+            _ => {
+                o.set = PathBuf::from(args[i].clone());
+                i += 1;
+            }
         }
     }
     Some(o)
@@ -179,27 +217,26 @@ fn verify_materials(sapd_dir: &Path) -> Result<()> {
     } else if bin_host.is_file() {
         "sapd-host" // a host test staged the port; the phone wants sapd-ios
     } else {
-        bail!("no {} (or sapd-host) at {} — run scripts/sapd/build.sh first (docs/sapd.md)", SAPD_DAEMON, sapd_dir.display());
+        bail!(
+            "no {} (or sapd-host) at {} — run scripts/sapd/build.sh first (docs/sapd.md)",
+            SAPD_DAEMON,
+            sapd_dir.display()
+        );
     };
     let assets = sapd_dir.join(SAPD_ASSETS_DIR);
     for name in ASSET_NAMES {
         let f = assets.join(name);
-        let meta = std::fs::metadata(&f)
-            .with_context(|| format!("missing Apple asset {} at {}", name, f.display()))?;
+        let meta = std::fs::metadata(&f).with_context(|| format!("missing Apple asset {} at {}", name, f.display()))?;
         if meta.len() == 0 {
             bail!("empty Apple asset {}", f.display());
         }
     }
-    for dylib in [
-        MESCAL_DYLIB,
-        STORE_DYLIB,
-        FAIRPLAY_DYLIB,
-        APPLEID_DYLIB,
-        ACTIVATION_DYLIB,
-        LOCATION_DYLIB,
-    ] {
+    for dylib in [MESCAL_DYLIB, STORE_DYLIB, FAIRPLAY_DYLIB, APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB] {
         if !sapd_dir.join(dylib).is_file() {
-            eprintln!("oneios-tool sapd-patch: warning: no {} (the inject library) — the daemons will not be hooked", dylib);
+            eprintln!(
+                "oneios-tool sapd-patch: warning: no {} (the inject library) — the daemons will not be hooked",
+                dylib
+            );
         }
     }
     eprintln!("oneios-tool sapd-patch: materials OK (daemon = {daemon})");
@@ -209,11 +246,8 @@ fn verify_materials(sapd_dir: &Path) -> Result<()> {
 /// Stage the sapd files into a Data seed tree (the guest's /private/var/oneios).
 fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>, enabled: bool) -> Result<()> {
     // binary (sapd-ios, or sapd-host for a host test) + cache
-    let daemon_src = if sapd_dir.join(SAPD_DAEMON).is_file() {
-        sapd_dir.join(SAPD_DAEMON)
-    } else {
-        sapd_dir.join("sapd-host")
-    };
+    let daemon_src =
+        if sapd_dir.join(SAPD_DAEMON).is_file() { sapd_dir.join(SAPD_DAEMON) } else { sapd_dir.join("sapd-host") };
     copy_file(&daemon_src, &tree.join("oneios/sapd/sapd-ios"))?;
     for name in ASSET_NAMES {
         copy_file(
@@ -266,12 +300,7 @@ fn service_files(
     store_conf: Option<&str>,
     enabled: bool,
 ) -> Result<Vec<boot_addon::AddonFile>> {
-    fn push(
-        files: &mut Vec<boot_addon::AddonFile>,
-        source: &Path,
-        name: String,
-        mode: u32,
-    ) -> Result<()> {
+    fn push(files: &mut Vec<boot_addon::AddonFile>, source: &Path, name: String, mode: u32) -> Result<()> {
         let data = std::fs::read(source).with_context(|| source.display().to_string())?;
         boot_addon::validate_service_data(&name, mode, &data)?;
         files.push((name, mode, data));
@@ -291,19 +320,12 @@ fn service_files(
         if oslog_bin.is_file() {
             push(&mut files, &oslog_bin, boot_addon::SERVICE_OSLOG.into(), 0o755)
                 .with_context(|| format!("live oslog helper {}", oslog_bin.display()))?;
-            files.push((
-                "oneios/services.d/oslog.conf".into(),
-                0o644,
-                OSLOG_SERVICE_CONF.to_vec(),
-            ));
+            files.push(("oneios/services.d/oslog.conf".into(), 0o644, OSLOG_SERVICE_CONF.to_vec()));
             files.push(("oneios/enabled/oslog".into(), 0o644, Vec::new()));
         }
     }
-    let daemon = if sapd_dir.join(SAPD_DAEMON).is_file() {
-        sapd_dir.join(SAPD_DAEMON)
-    } else {
-        sapd_dir.join("sapd-host")
-    };
+    let daemon =
+        if sapd_dir.join(SAPD_DAEMON).is_file() { sapd_dir.join(SAPD_DAEMON) } else { sapd_dir.join("sapd-host") };
     push(&mut files, &daemon, "oneios/sapd/sapd-ios".into(), 0o755)?;
     for name in ASSET_NAMES {
         push(
@@ -314,30 +336,12 @@ fn service_files(
         )?;
     }
     for (source, dest) in [
-        (
-            sapd_dir.join(MESCAL_DYLIB),
-            "oneios/sapd/lib/libhakios-mescal.dylib",
-        ),
-        (
-            sapd_dir.join(STORE_DYLIB),
-            "oneios/sapd/lib/libhakios-store.dylib",
-        ),
-        (
-            sapd_dir.join(FAIRPLAY_DYLIB),
-            "oneios/sapd/lib/liboneios-fairplay.dylib",
-        ),
-        (
-            sapd_dir.join(APPLEID_DYLIB),
-            "oneios/sapd/lib/liboneios-appleid.dylib",
-        ),
-        (
-            sapd_dir.join(ACTIVATION_DYLIB),
-            "oneios/sapd/lib/liboneios-activation.dylib",
-        ),
-        (
-            sapd_dir.join(LOCATION_DYLIB),
-            "oneios/sapd/lib/liboneios-location.dylib",
-        ),
+        (sapd_dir.join(MESCAL_DYLIB), "oneios/sapd/lib/libhakios-mescal.dylib"),
+        (sapd_dir.join(STORE_DYLIB), "oneios/sapd/lib/libhakios-store.dylib"),
+        (sapd_dir.join(FAIRPLAY_DYLIB), "oneios/sapd/lib/liboneios-fairplay.dylib"),
+        (sapd_dir.join(APPLEID_DYLIB), "oneios/sapd/lib/liboneios-appleid.dylib"),
+        (sapd_dir.join(ACTIVATION_DYLIB), "oneios/sapd/lib/liboneios-activation.dylib"),
+        (sapd_dir.join(LOCATION_DYLIB), "oneios/sapd/lib/liboneios-location.dylib"),
     ] {
         if source.is_file() {
             push(&mut files, &source, dest.into(), 0o755)?;
@@ -358,11 +362,7 @@ fn service_files(
             files.push((dest.into(), 0o755, data));
         }
     }
-    files.push((
-        "oneios/services.d/sapd.conf".into(),
-        0o644,
-        SAPD_SERVICE_CONF.to_vec(),
-    ));
+    files.push(("oneios/services.d/sapd.conf".into(), 0o644, SAPD_SERVICE_CONF.to_vec()));
     if enabled {
         files.push(("oneios/enabled/sapd".into(), 0o644, Vec::new()));
     }
@@ -414,9 +414,7 @@ pub fn service_addon_files(
                     && !(replace_oslog
                         && matches!(
                             name.as_str(),
-                            boot_addon::SERVICE_OSLOG
-                                | "oneios/services.d/oslog.conf"
-                                | "oneios/enabled/oslog"
+                            boot_addon::SERVICE_OSLOG | "oneios/services.d/oslog.conf" | "oneios/enabled/oslog"
                         ))
             })
             .collect()
@@ -451,7 +449,10 @@ fn edit_launchd_cache(os_root: &Path, procs: &[String]) -> Result<()> {
     };
 
     if job_paths.is_empty() {
-        eprintln!("oneios-tool sapd-patch: launchd cache has none of --procs ({}) — env injection skipped", procs.join(" "));
+        eprintln!(
+            "oneios-tool sapd-patch: launchd cache has none of --procs ({}) — env injection skipped",
+            procs.join(" ")
+        );
         return Ok(());
     }
 
@@ -503,11 +504,8 @@ fn run(o: &Opts) -> Result<()> {
         bail!("the existing-Data addon path never edits Apple's launchd cache; pass --no-launchd (not --os-root)");
     }
     if let Some(output) = &o.addon {
-        let existing = o
-            .merge
-            .as_ref()
-            .map(|path| std::fs::read(path).with_context(|| path.display().to_string()))
-            .transpose()?;
+        let existing =
+            o.merge.as_ref().map(|path| std::fs::read(path).with_context(|| path.display().to_string())).transpose()?;
         let files = service_addon_files(
             &o.sapd_dir,
             o.service_manager.as_deref(),
@@ -526,10 +524,7 @@ fn run(o: &Opts) -> Result<()> {
             o.service_manager.is_some(),
             o.merge.is_some()
         );
-        println!(
-            "sapd addon: stage it and its trust with: oneios-tool phone addon {}",
-            output.display()
-        );
+        println!("sapd addon: stage it and its trust with: oneios-tool phone addon {}", output.display());
     }
 
     if let Some(tree) = &o.seed_tree {

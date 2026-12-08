@@ -110,7 +110,8 @@ pub fn render(out: &str) -> String {
     for line in out.lines() {
         if let Some(c) = parse_cpu(line) {
             let cap = c.get("smax");
-            let capped = !cap.is_empty() && cap != c.get("max") && cap.parse::<u64>().ok() < c.get("max").parse::<u64>().ok();
+            let capped =
+                !cap.is_empty() && cap != c.get("max") && cap.parse::<u64>().ok() < c.get("max").parse::<u64>().ok();
             text += &format!(
                 "cpu{} {:<12} capacity {:>4}  domain cpus {:<6} governor {:<10} top {} (cpuinfo_max_freq; table top {}){}{}  now {}\n",
                 c.n,
@@ -140,8 +141,15 @@ pub fn render(out: &str) -> String {
         } else if let Some(v) = line.strip_prefix("thread ") {
             let w: Vec<&str> = v.split_whitespace().collect();
             if w.len() >= 4 {
-                text += &format!("  thread {:<7} on cpu{:<2} nice {:>3}  {:<16} cpuset {:<20} uclamp min/max {}\n", w[0], w[1], w[2], w[3],
-                                 w.get(4).unwrap_or(&"?"), w.get(5).unwrap_or(&"?"));
+                text += &format!(
+                    "  thread {:<7} on cpu{:<2} nice {:>3}  {:<16} cpuset {:<20} uclamp min/max {}\n",
+                    w[0],
+                    w[1],
+                    w[2],
+                    w[3],
+                    w.get(4).unwrap_or(&"?"),
+                    w.get(5).unwrap_or(&"?")
+                );
             }
         } else if let Some(v) = line.strip_prefix("ios ") {
             let (psr, min) = v.split_once(' ').unwrap_or((v, ""));
@@ -168,7 +176,10 @@ pub fn cpu(adb: &Adb, trace: Option<u64>, out: Option<&str>) -> Result<()> {
     if let Some(seconds) = trace {
         let local = out.unwrap_or("oneios-cpu.pftrace");
         println!("trace: {seconds} s of sched, freq and idle (perfetto) ...");
-        adb.root_ok(&format!("perfetto -o {TRACE_FILE} -t {seconds}s sched freq idle >/dev/null 2>&1; ls -l {TRACE_FILE}\n"), "perfetto")?;
+        adb.root_ok(
+            &format!("perfetto -o {TRACE_FILE} -t {seconds}s sched freq idle >/dev/null 2>&1; ls -l {TRACE_FILE}\n"),
+            "perfetto",
+        )?;
         let mut child = adb.exec_out(&adb.root_cmd(&format!("cat {TRACE_FILE}")))?;
         let mut file = File::create(local).with_context(|| format!("cannot write {local}"))?;
         let n = copy(child.stdout.as_mut().context("no output from adb")?, &mut file)?;
@@ -201,7 +212,11 @@ mod tests {
         assert_eq!(c.get("boostf"), "3398400");
         assert_eq!(core_name(c.get("midr")), "Cortex-X4");
         let text = render(&format!("{line}\nboost 1\ncpuset top-app 0-7\ncpuset background 0-1\nxnuhost 1234 cpuset /top-app allowed 0-7\nthread 1240 7 0 xnu-cpu7 /top-app 1024/1024/\nios 7 1024\nios 7 1024\nios 0 0\n"));
-        assert!(text.contains("cpu7 Cortex-X4") && text.contains("CAPPED: scaling_max_freq 2400.0 MHz") && text.contains("boost 3398400"));
+        assert!(
+            text.contains("cpu7 Cortex-X4")
+                && text.contains("CAPPED: scaling_max_freq 2400.0 MHz")
+                && text.contains("boost 3398400")
+        );
         assert!(text.contains("cpuset top-app") && text.contains("thread 1240") && text.contains("xnu-cpu7"));
         assert!(text.contains("cpu7  uclamp.min 1024: 2 threads") && text.contains("cpu0  uclamp.min    0: 1 threads"));
         // an empty value is kept as empty, not as the next key
@@ -209,6 +224,9 @@ mod tests {
         assert_eq!(c.get("cluster"), "");
         assert_eq!(c.get("online"), "1");
         assert_eq!(c.get("boostf"), "");
-        assert!(!render("cpu 0 midr 0x410fd801 cap 325 related 0,1 max 2265600 smax 2265600 gov schedutil top 2265600").contains("CAPPED"));
+        assert!(!render(
+            "cpu 0 midr 0x410fd801 cap 325 related 0,1 max 2265600 smax 2265600 gov schedutil top 2265600"
+        )
+        .contains("CAPPED"));
     }
 }

@@ -117,7 +117,10 @@ impl Index {
         }
         let version = u32_at(&meta, 8).ok_or_else(cut)?;
         if version != VERSION {
-            bail!("{}: index format {version}, this tool reads {VERSION}: run `oneios-tool sym index --force`", dir.display());
+            bail!(
+                "{}: index format {version}, this tool reads {VERSION}: run `oneios-tool sym index --force`",
+                dir.display()
+            );
         }
         let mut uuid = [0u8; 16];
         uuid.copy_from_slice(meta.get(16..32).ok_or_else(cut)?);
@@ -181,7 +184,12 @@ impl Index {
     /// Mapping `i`: (address, size, the most protection it may get, the protection it starts with).
     pub fn mapping(&self, i: usize) -> (u64, u64, u32, u32) {
         let at = HEADER + 24 * i;
-        (self.meta_u64(at), self.meta_u64(at + 8), u32_at(&self.meta, at + 16).unwrap_or(0), u32_at(&self.meta, at + 20).unwrap_or(0))
+        (
+            self.meta_u64(at),
+            self.meta_u64(at + 8),
+            u32_at(&self.meta, at + 16).unwrap_or(0),
+            u32_at(&self.meta, at + 20).unwrap_or(0),
+        )
     }
 
     /// The lowest address of the cache that a process may write to: the start of its data.
@@ -389,7 +397,9 @@ fn build_calls(cache: &Cache) -> Result<(u64, u64, usize, Vec<AtomicU64>)> {
             std::fs::File::open(&path).map(Some).with_context(|| format!("{}", path.display()))
         })
         .collect::<Result<_>>()?;
-    let scan = |(buf, local): &mut (Vec<u8>, Vec<u64>), &(m, from, to, column): &(crate::cache::Mapping, u64, u64, usize)| -> Result<()> {
+    let scan = |(buf, local): &mut (Vec<u8>, Vec<u64>),
+                &(m, from, to, column): &(crate::cache::Mapping, u64, u64, usize)|
+     -> Result<()> {
         // The piece's bytes and three more, for a last word that ends after it.
         let want = (to - from) as usize + 3;
         buf.resize(want, 0);

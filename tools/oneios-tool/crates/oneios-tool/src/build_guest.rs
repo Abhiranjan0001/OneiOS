@@ -138,9 +138,7 @@ enum Action {
 }
 
 pub fn run(root: &Path, args: &[String]) -> i32 {
-    let cli = match Cli::try_parse_from(
-        std::iter::once("guest").chain(args.iter().map(String::as_str)),
-    ) {
+    let cli = match Cli::try_parse_from(std::iter::once("guest").chain(args.iter().map(String::as_str))) {
         Ok(cli) => cli,
         Err(error) => {
             let status = error.exit_code();
@@ -159,19 +157,13 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
 
 fn execute(root: &Path, action: Action) -> Result<()> {
     if let Action::MetalRt(options) = &action {
-        return metal_build::run_rt(
-            root,
-            options.action,
-            options.work.clone(),
-            options.out.clone(),
-        );
+        return metal_build::run_rt(root, options.action, options.work.clone(), options.out.clone());
     }
     if let Action::Sapd(options) = &action {
         return sapd_build::build(root, options);
     }
     if let Action::Fairplay(options) = &action {
-        return fairplay_build::prepare(root, options.source.as_deref(), options.out.as_deref())
-            .map(|_| ());
+        return fairplay_build::prepare(root, options.source.as_deref(), options.out.as_deref()).map(|_| ());
     }
 
     let settings = match &action {
@@ -182,22 +174,12 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         Action::MetalRt(_) | Action::Sapd(_) | Action::Fairplay(_) => unreachable!(),
     };
     let build = settings.build;
-    let (runtime, suffix) = if settings.no_metal_rt {
-        ("624bab3", "-legacy")
-    } else {
-        ("rt", "")
-    };
-    let out = settings.out.clone().unwrap_or_else(|| {
-        root.join("out")
-            .join(format!("guest-{}{suffix}", build.id()))
-    });
+    let (runtime, suffix) = if settings.no_metal_rt { ("624bab3", "-legacy") } else { ("rt", "") };
+    let out = settings.out.clone().unwrap_or_else(|| root.join("out").join(format!("guest-{}{suffix}", build.id())));
     fs::create_dir_all(&out)?;
     let out = out.canonicalize()?;
     let camera = match &action {
-        Action::Camera(options) => options
-            .camera_out
-            .clone()
-            .unwrap_or_else(|| out.join("camera")),
+        Action::Camera(options) => options.camera_out.clone().unwrap_or_else(|| out.join("camera")),
         _ => out.join("camera"),
     };
     let bundle = out.join("NativeAdrenoMetal.bundle");
@@ -209,11 +191,7 @@ fn execute(root: &Path, action: Action) -> Result<()> {
             );
         }
         let (components, work, external) = match &action {
-            Action::Metal(options) => (
-                options.component.clone(),
-                options.work.clone(),
-                options.external.clone(),
-            ),
+            Action::Metal(options) => (options.component.clone(), options.work.clone(), options.external.clone()),
             _ => (Vec::new(), None, None),
         };
         metal_build::build(
@@ -247,57 +225,34 @@ fn execute(root: &Path, action: Action) -> Result<()> {
             sapd_build::full_kit(root, options.sapd_out.clone())?;
         }
         if !options.no_fairplay {
-            fairplay_build::prepare(
-                root,
-                options.fairplay_source.as_deref(),
-                Some(&out.join("fairplay-kit.json")),
-            )?;
+            fairplay_build::prepare(root, options.fairplay_source.as_deref(), Some(&out.join("fairplay-kit.json")))?;
         }
     }
     if matches!(action, Action::All(_) | Action::Addon(_)) {
         job::step("guest addon");
         check_metal_target(&bundle, build, runtime)?;
-        metal::addon(
-            &out.join("kernel.kc.gpuaddon"),
-            Some(&bundle),
-            with_camera.then_some(&camera),
-            None,
-        )?;
+        metal::addon(&out.join("kernel.kc.gpuaddon"), Some(&bundle), with_camera.then_some(&camera), None)?;
     }
     Ok(())
 }
 
 fn check_metal_target(bundle: &Path, build: Build, runtime: &str) -> Result<()> {
     let marker = bundle.join("oneios-target");
-    let actual =
-        fs::read_to_string(&marker).map_err(|err| format!("read {}: {err}", marker.display()))?;
+    let actual = fs::read_to_string(&marker).map_err(|err| format!("read {}: {err}", marker.display()))?;
     let expected = build.target();
     if actual.trim() != expected {
-        return Err(format!(
-            "{} targets {}, expected {expected}",
-            bundle.display(),
-            actual.trim()
-        )
-        .into());
+        return Err(format!("{} targets {}, expected {expected}", bundle.display(), actual.trim()).into());
     }
     let marker = bundle.with_extension("runtime");
-    let actual =
-        fs::read_to_string(&marker).map_err(|err| format!("read {}: {err}", marker.display()))?;
+    let actual = fs::read_to_string(&marker).map_err(|err| format!("read {}: {err}", marker.display()))?;
     if actual.trim() != runtime {
-        return Err(format!(
-            "{} uses Metal runtime {}, expected {runtime}",
-            bundle.display(),
-            actual.trim()
-        )
-        .into());
+        return Err(format!("{} uses Metal runtime {}, expected {runtime}", bundle.display(), actual.trim()).into());
     }
     Ok(())
 }
 
 fn checked(command: &mut Command, step: &str) -> Result<()> {
-    let status = command
-        .status()
-        .map_err(|error| format!("{step}: {error}"))?;
+    let status = command.status().map_err(|error| format!("{step}: {error}"))?;
     if !status.success() {
         return Err(format!("{step}: {status}").into());
     }
@@ -305,9 +260,7 @@ fn checked(command: &mut Command, step: &str) -> Result<()> {
 }
 
 fn output_checked(command: &mut Command, step: &str) -> Result<Output> {
-    let output = command
-        .output()
-        .map_err(|error| format!("{step}: {error}"))?;
+    let output = command.output().map_err(|error| format!("{step}: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "{step}: {}\n{}{}",
@@ -321,11 +274,7 @@ fn output_checked(command: &mut Command, step: &str) -> Result<Output> {
 }
 
 fn output_text(command: &mut Command, step: &str) -> Result<String> {
-    Ok(
-        String::from_utf8_lossy(&output_checked(command, step)?.stdout)
-            .trim()
-            .to_string(),
-    )
+    Ok(String::from_utf8_lossy(&output_checked(command, step)?.stdout).trim().to_string())
 }
 
 fn build_jobs() -> usize {
@@ -360,11 +309,7 @@ pub(super) struct IosEnv {
 
 impl IosEnv {
     pub fn load(root: &Path) -> Result<Self> {
-        let env = |name: &str| {
-            std::env::var_os(name)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        };
+        let env = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
         let host = std::env::var("IOS_HOST").unwrap_or_else(|_| {
             if cfg!(target_os = "macos") {
                 "Darwin".into()
@@ -390,16 +335,11 @@ impl IosEnv {
                     .map_err(|error| format!("list iPhoneOS SDKs in {}: {error}", base.display()))?
                     .filter_map(|entry| entry.ok().map(|entry| entry.path()))
                     .filter(|path| {
-                        path.file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| {
-                                name.starts_with("iPhoneOS")
-                                    && name.ends_with(".sdk")
-                                    && name["iPhoneOS".len()..]
-                                        .chars()
-                                        .next()
-                                        .is_some_and(|c| c.is_ascii_digit())
-                            })
+                        path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                            name.starts_with("iPhoneOS")
+                                && name.ends_with(".sdk")
+                                && name["iPhoneOS".len()..].chars().next().is_some_and(|c| c.is_ascii_digit())
+                        })
                     })
                     .collect();
                 sdks.sort_by_key(|path| {
@@ -453,8 +393,7 @@ impl IosEnv {
             )
             .into());
         }
-        let cctools = env("IOS_CCTOOLS")
-            .unwrap_or_else(|| ld.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
+        let cctools = env("IOS_CCTOOLS").unwrap_or_else(|| ld.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
         let ld_version = match std::env::var("IOS_LD_VERSION") {
             Ok(value) => value,
             Err(_) => Command::new(&ld)
@@ -468,17 +407,14 @@ impl IosEnv {
                         String::from_utf8_lossy(&output.stderr)
                     );
                     text.split("PROJECT:ld64-").nth(1).and_then(|rest| {
-                        rest.split(|c: char| !(c.is_ascii_digit() || c == '.'))
-                            .next()
-                            .map(str::to_owned)
+                        rest.split(|c: char| !(c.is_ascii_digit() || c == '.')).next().map(str::to_owned)
                     })
                 })
                 .unwrap_or_default(),
         };
         let tbd = env("IOS_TBD").unwrap_or_else(|| repo.join("out/ios27-tbd"));
         let min = std::env::var("IOS_MIN").unwrap_or_else(|_| "27.0".into());
-        let target =
-            std::env::var("IOS_TARGET").unwrap_or_else(|_| format!("arm64e-apple-ios{min}"));
+        let target = std::env::var("IOS_TARGET").unwrap_or_else(|_| format!("arm64e-apple-ios{min}"));
         let clang = match env("IOS_CLANG") {
             Some(path) => path,
             None if darwin => PathBuf::from(output_text(
@@ -487,20 +423,7 @@ impl IosEnv {
             )?),
             None => PathBuf::from("clang"),
         };
-        Ok(Self {
-            host,
-            sdk,
-            sdk_version,
-            ld,
-            ld_version,
-            cctools,
-            tbd,
-            min,
-            target,
-            clang,
-            dir,
-            repo,
-        })
+        Ok(Self { host, sdk, sdk_version, ld, ld_version, cctools, tbd, min, target, clang, dir, repo })
     }
 
     pub fn apply<'a>(&self, command: &'a mut Command) -> &'a mut Command {
@@ -563,9 +486,7 @@ fn build_camera(root: &Path, out: &Path) -> Result<()> {
     ];
     job::step("camera compile");
     let progress = job::Progress::new("camera compile", "objects", files.len() as u64);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(build_jobs())
-        .build()?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(build_jobs()).build()?;
     let compiled: std::result::Result<Vec<_>, String> = pool.install(|| {
         files
             .par_iter()
@@ -573,13 +494,7 @@ fn build_camera(root: &Path, out: &Path) -> Result<()> {
                 let object = objects.join(format!("{file}.o"));
                 checked(
                     clang()
-                        .args([
-                            "-O2",
-                            "-Wall",
-                            "-Wextra",
-                            "-Werror",
-                            "-DONEIOS_CAMERA_IOKIT",
-                        ])
+                        .args(["-O2", "-Wall", "-Wextra", "-Werror", "-DONEIOS_CAMERA_IOKIT"])
                         .arg("-I")
                         .arg(&source)
                         .arg("-I")
@@ -600,20 +515,8 @@ fn build_camera(root: &Path, out: &Path) -> Result<()> {
     progress.finish();
     job::step("camera link and sign");
     let mut clang = clang();
-    clang
-        .args([
-            "-dynamiclib",
-            "-install_name",
-            "/System/Library/MediaCapture/H9ISP.mediacapture",
-        ])
-        .args(compiled);
-    for framework in [
-        "CoreFoundation",
-        "CoreMedia",
-        "CoreVideo",
-        "IOSurface",
-        "IOKit",
-    ] {
+    clang.args(["-dynamiclib", "-install_name", "/System/Library/MediaCapture/H9ISP.mediacapture"]).args(compiled);
+    for framework in ["CoreFoundation", "CoreMedia", "CoreVideo", "IOSurface", "IOKit"] {
         clang.args(["-framework", framework]);
     }
     checked(clang.arg("-o").arg(&plugin), "camera compiler")?;
@@ -623,9 +526,11 @@ fn build_camera(root: &Path, out: &Path) -> Result<()> {
     if macho.arch() != expected_arch {
         return Err(format!("camera compiler did not produce an {expected_arch} plugin").into());
     }
-    if !macho.symbols()?.iter().any(|symbol| {
-        symbol.name == "_H9ISPCaptureDeviceCreate" && symbol.is_external() && !symbol.is_undefined()
-    }) {
+    if !macho
+        .symbols()?
+        .iter()
+        .any(|symbol| symbol.name == "_H9ISPCaptureDeviceCreate" && symbol.is_external() && !symbol.is_undefined())
+    {
         return Err("camera plugin lacks its exported H9ISPCaptureDeviceCreate entry point".into());
     }
 
@@ -637,27 +542,18 @@ fn build_camera(root: &Path, out: &Path) -> Result<()> {
             }
         }
         if cfg!(target_os = "macos") {
-            let result = Command::new("xcrun")
-                .args(["--sdk", "iphoneos", "--find", "codesign_allocate"])
-                .output()?;
+            let result = Command::new("xcrun").args(["--sdk", "iphoneos", "--find", "codesign_allocate"]).output()?;
             if result.status.success() {
-                return Ok(PathBuf::from(
-                    String::from_utf8_lossy(&result.stdout).trim(),
-                ));
+                return Ok(PathBuf::from(String::from_utf8_lossy(&result.stdout).trim()));
             }
         }
         Err(error)
     })?;
-    let path = plugin
-        .to_str()
-        .ok_or("camera output path is not valid UTF-8")?;
+    let path = plugin.to_str().ok_or("camera output path is not valid UTF-8")?;
     let signed = sign::sign(path, "com.oneios.H9ISP", None, &allocator)?;
     let line = signed.line();
     if !line.contains(&format!("{expected_arch} pages=4096")) {
-        return Err(format!(
-            "camera plugin is not {expected_arch} with 4 KiB signature pages: {line}"
-        )
-        .into());
+        return Err(format!("camera plugin is not {expected_arch} with 4 KiB signature pages: {line}").into());
     }
     fs::write(out.join("cdhashes.txt"), format!("{line}\n"))?;
     println!("{line}");

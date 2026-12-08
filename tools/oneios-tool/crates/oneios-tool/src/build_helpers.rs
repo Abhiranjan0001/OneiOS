@@ -12,20 +12,8 @@ use oneios_common::job;
 use oneios_ios::sign;
 
 const USAGE: &str = "usage: oneios-tool build helpers [core|all|zsh|dropbear|host] [OUT_DIR]\n       oneios-tool build helpers --host [OUT_DIR]";
-const CORE: &[&str] = &[
-    "oneios-init",
-    "oneios-bootstat",
-    "oneios-seed",
-    "oneios-mg",
-    "oneios-thermal",
-    "oneios-oslog",
-];
-const HOST: &[&str] = &[
-    "oneios-init",
-    "oneios-bootstat",
-    "oneios-seed",
-    "oneios-thermal",
-];
+const CORE: &[&str] = &["oneios-init", "oneios-bootstat", "oneios-seed", "oneios-mg", "oneios-thermal", "oneios-oslog"];
+const HOST: &[&str] = &["oneios-init", "oneios-bootstat", "oneios-seed", "oneios-thermal"];
 const ENTITLEMENTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>com.apple.private.security.no-container</key><true/></dict></plist>
@@ -51,12 +39,9 @@ fn workers() -> usize {
 }
 
 fn checked(command: &mut Command, what: &str) -> Result<()> {
-    let status = command.status().map_err(|error| {
-        format!(
-            "{what}: could not start {}: {error}",
-            command.get_program().to_string_lossy()
-        )
-    })?;
+    let status = command
+        .status()
+        .map_err(|error| format!("{what}: could not start {}: {error}", command.get_program().to_string_lossy()))?;
     if status.success() {
         Ok(())
     } else {
@@ -67,19 +52,12 @@ fn checked(command: &mut Command, what: &str) -> Result<()> {
 fn compile_host(root: &Path, out: &Path, jobs: usize) -> Result<()> {
     job::step("host helpers");
     fs::create_dir_all(out).map_err(|error| format!("{}: {error}", out.display()))?;
-    let compiler = env::var_os("CC")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "cc".into());
+    let compiler = env::var_os("CC").filter(|value| !value.is_empty()).unwrap_or_else(|| "cc".into());
     let progress = job::Progress::new("host helper compile", "helpers", HOST.len() as u64);
     let build = || -> Result<()> {
         let compile = |name: &str| -> Result<()> {
             let mut command = Command::new(&compiler);
-            command.args([
-                "-std=c99",
-                "-D_DEFAULT_SOURCE",
-                "-D_POSIX_C_SOURCE=200809L",
-                "-DONEIOS_HOST_TEST",
-            ]);
+            command.args(["-std=c99", "-D_DEFAULT_SOURCE", "-D_POSIX_C_SOURCE=200809L", "-DONEIOS_HOST_TEST"]);
             if cfg!(target_os = "macos") {
                 command.arg("-D_DARWIN_C_SOURCE");
             }
@@ -106,9 +84,7 @@ fn compile_host(root: &Path, out: &Path, jobs: usize) -> Result<()> {
                 match task.join() {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) if result.is_ok() => result = Err(error),
-                    Err(_) if result.is_ok() => {
-                        result = Err("host compiler worker panicked".to_owned())
-                    }
+                    Err(_) if result.is_ok() => result = Err("host compiler worker panicked".to_owned()),
                     _ => {}
                 }
             }
@@ -137,9 +113,7 @@ fn allocator(root: &Path) -> Result<PathBuf> {
                 .output()
                 .map_err(|e| e.to_string())?;
             if output.status.success() {
-                return Ok(PathBuf::from(
-                    String::from_utf8_lossy(&output.stdout).trim(),
-                ));
+                return Ok(PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()));
             }
         }
         Err(error.to_string())
@@ -158,14 +132,11 @@ fn compile_core(root: &Path, out: &Path, jobs: usize) -> Result<()> {
     job::step("guest helper compile");
     fs::create_dir_all(out).map_err(|error| format!("{}: {error}", out.display()))?;
     let clang = root.join("scripts/ios/ios-clang");
-    let target =
-        env::var("ONEIOS_IOS_TARGET").unwrap_or_else(|_| "arm64e-apple-ios27.0".to_owned());
+    let target = env::var("ONEIOS_IOS_TARGET").unwrap_or_else(|_| "arm64e-apple-ios27.0".to_owned());
     let progress = job::Progress::new("guest helper compile", "helpers", CORE.len() as u64);
     let compile_one = |name: &str| -> Result<()> {
         let mut command = Command::new(&clang);
-        command
-            .current_dir(root)
-            .args(["-target", &target, "-O2", "-Wall", "-Wextra", "-Werror"]);
+        command.current_dir(root).args(["-target", &target, "-O2", "-Wall", "-Wextra", "-Werror"]);
         let source = if name == "oneios-oslog" {
             root.join("userland/helpers").join(format!("{name}.m"))
         } else {
@@ -202,9 +173,7 @@ fn compile_core(root: &Path, out: &Path, jobs: usize) -> Result<()> {
                 match task.join() {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) if result.is_ok() => result = Err(error),
-                    Err(_) if result.is_ok() => {
-                        result = Err("guest compiler worker panicked".to_owned())
-                    }
+                    Err(_) if result.is_ok() => result = Err("guest compiler worker panicked".to_owned()),
                     _ => {}
                 }
             }
@@ -218,40 +187,25 @@ fn compile_core(root: &Path, out: &Path, jobs: usize) -> Result<()> {
 
     job::step("guest helper sign");
     let entitlements = out.join("entitlements.plist");
-    fs::write(&entitlements, ENTITLEMENTS)
-        .map_err(|error| format!("{}: {error}", entitlements.display()))?;
+    fs::write(&entitlements, ENTITLEMENTS).map_err(|error| format!("{}: {error}", entitlements.display()))?;
     let _remove = RemoveFile(entitlements.clone());
     let allocate = allocator(root)?;
     let mut lines = Vec::new();
     for name in CORE {
         let path = out.join(name);
-        let text = path
-            .to_str()
-            .ok_or_else(|| format!("{}: path is not UTF-8", path.display()))?;
+        let text = path.to_str().ok_or_else(|| format!("{}: path is not UTF-8", path.display()))?;
         let custom_entitlements = if *name == "oneios-oslog" {
             let ent_path = root.join("userland/helpers/oneios-oslog.entitlements");
-            Some(
-                fs::read(&ent_path)
-                    .map_err(|error| format!("{}: {error}", ent_path.display()))?,
-            )
+            Some(fs::read(&ent_path).map_err(|error| format!("{}: {error}", ent_path.display()))?)
         } else {
             None
         };
-        let ent_bytes = custom_entitlements
-            .as_deref()
-            .unwrap_or(ENTITLEMENTS.as_bytes());
-        let signed = sign::sign(
-            text,
-            &format!("com.oneios.{name}"),
-            Some(ent_bytes),
-            &allocate,
-        )
-        .map_err(|error| format!("{text}: {error:#}"))?;
+        let ent_bytes = custom_entitlements.as_deref().unwrap_or(ENTITLEMENTS.as_bytes());
+        let signed = sign::sign(text, &format!("com.oneios.{name}"), Some(ent_bytes), &allocate)
+            .map_err(|error| format!("{text}: {error:#}"))?;
         let line = signed.line();
         if !line.contains("arm64e pages=4096") {
-            return Err(format!(
-                "{name} is not arm64e with 4 KiB signature pages: {line}"
-            ));
+            return Err(format!("{name} is not arm64e with 4 KiB signature pages: {line}"));
         }
         println!("{line}");
         lines.push(line);
@@ -296,17 +250,14 @@ fn execute(root: &Path, component: Component, out: &Path) -> Result<()> {
             let core_jobs = (jobs - 2 * optional_jobs).max(1);
             std::thread::scope(|scope| {
                 let zsh = scope.spawn(|| pinned(root, out, Component::Zsh, optional_jobs));
-                let dropbear =
-                    scope.spawn(|| pinned(root, out, Component::Dropbear, optional_jobs));
+                let dropbear = scope.spawn(|| pinned(root, out, Component::Dropbear, optional_jobs));
                 let core = compile_core(root, out, core_jobs);
                 let mut result = core;
                 for (label, task) in [("zsh", zsh), ("dropbear", dropbear)] {
                     match task.join() {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) if result.is_ok() => result = Err(error),
-                        Err(_) if result.is_ok() => {
-                            result = Err(format!("{label} worker panicked"))
-                        }
+                        Err(_) if result.is_ok() => result = Err(format!("{label} worker panicked")),
                         _ => {}
                     }
                 }

@@ -11,9 +11,9 @@ pub mod checks;
 pub mod cpu;
 pub mod cycle;
 pub mod devices;
+pub mod host;
 pub mod hw;
 pub mod identity;
-pub mod host;
 pub mod kb;
 pub mod local;
 pub mod log;
@@ -538,10 +538,16 @@ fn phone_ioslog(serial: Option<&str>, a: IoslogArgs) -> anyhow::Result<()> {
     let filter = log::Filter::new(&a.grep, &[], false, since_secs)?.with_since_utc(since_utc)?;
     let save = match (a.save, a.save_auto) {
         (Some(path), _) => Some(path),
-        (None, true) => Some(log::auto_save_path(&cycle::repo_root().unwrap_or_else(|_| std::path::PathBuf::from(".")))),
+        (None, true) => {
+            Some(log::auto_save_path(&cycle::repo_root().unwrap_or_else(|_| std::path::PathBuf::from("."))))
+        }
         (None, false) => None,
     };
-    log::log(&adb, &log::Options { file: "ioslog".to_string(), tail: a.tail, follow: a.follow, save, analyze: false }, filter)
+    log::log(
+        &adb,
+        &log::Options { file: "ioslog".to_string(), tail: a.tail, follow: a.follow, save, analyze: false },
+        filter,
+    )
 }
 
 fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
@@ -549,11 +555,25 @@ fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
     if a.list {
         return log::list(&adb);
     }
-    let named: Vec<&str> = [("panic", a.panic), ("display", a.display), ("gpu", a.gpu), ("wifi", a.wifi), ("hid", a.hid), ("mem", a.mem), ("pen", a.pen)].iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect();
+    let named: Vec<&str> = [
+        ("panic", a.panic),
+        ("display", a.display),
+        ("gpu", a.gpu),
+        ("wifi", a.wifi),
+        ("hid", a.hid),
+        ("mem", a.mem),
+        ("pen", a.pen),
+    ]
+    .iter()
+    .filter(|(_, on)| *on)
+    .map(|(name, _)| *name)
+    .collect();
     let filter = log::Filter::new(&a.grep, &named, a.markers, a.since)?;
     let save = match (a.save, a.save_auto || a.analyze) {
         (Some(path), _) => Some(path),
-        (None, true) => Some(log::auto_save_path(&cycle::repo_root().unwrap_or_else(|_| std::path::PathBuf::from(".")))),
+        (None, true) => {
+            Some(log::auto_save_path(&cycle::repo_root().unwrap_or_else(|_| std::path::PathBuf::from("."))))
+        }
         (None, false) => None,
     };
     log::log(&adb, &log::Options { file: a.file, tail: a.tail, follow: a.follow, save, analyze: a.analyze }, filter)
@@ -581,18 +601,29 @@ pub fn main(cli: Cli) -> i32 {
         }),
         Command::Log(args) => phone_log(serial, args),
         Command::Ioslog(args) => phone_ioslog(serial, args),
-        Command::Switch { version_code } => Adb::connect(serial).and_then(|adb| phone::switch(&adb, version_code).map(|_| ())),
-        Command::Return { timeout, note } => Adb::connect(serial).and_then(|adb| phone::do_return(&adb, &note, timeout)),
-        Command::DisplayRestart { lib, dex, timeout, kill_after } => {
-            Adb::connect(serial).and_then(|adb| session::display_restart(&adb, &session::Restart { lib, dex, timeout, kill_after }))
+        Command::Switch { version_code } => {
+            Adb::connect(serial).and_then(|adb| phone::switch(&adb, version_code).map(|_| ()))
         }
-        Command::Touch { command: TouchCommand::Status } => Adb::connect(serial).and_then(|adb| session::touch_status(&adb)),
-        Command::Touch { command: TouchCommand::Wake } => Adb::connect(serial).and_then(|adb| session::touch_wake(&adb)),
-        Command::Pen { command: TouchCommand::Status } => Adb::connect(serial).and_then(|adb| session::pen_status(&adb)),
+        Command::Return { timeout, note } => {
+            Adb::connect(serial).and_then(|adb| phone::do_return(&adb, &note, timeout))
+        }
+        Command::DisplayRestart { lib, dex, timeout, kill_after } => Adb::connect(serial)
+            .and_then(|adb| session::display_restart(&adb, &session::Restart { lib, dex, timeout, kill_after })),
+        Command::Touch { command: TouchCommand::Status } => {
+            Adb::connect(serial).and_then(|adb| session::touch_status(&adb))
+        }
+        Command::Touch { command: TouchCommand::Wake } => {
+            Adb::connect(serial).and_then(|adb| session::touch_wake(&adb))
+        }
+        Command::Pen { command: TouchCommand::Status } => {
+            Adb::connect(serial).and_then(|adb| session::pen_status(&adb))
+        }
         Command::Pen { command: TouchCommand::Wake } => Adb::connect(serial).and_then(|adb| session::pen_wake(&adb)),
         Command::Cpu { trace, out } => Adb::connect(serial).and_then(|adb| cpu::cpu(&adb, trace, out.as_deref())),
         Command::Hw { out } => Adb::connect(serial).and_then(|adb| hw::hw(&adb, &out)),
-        Command::Wifi { command: WifiCommand::P2p { station, save } } => Adb::connect(serial).and_then(|adb| wifi::p2p(&adb, &station, &save)),
+        Command::Wifi { command: WifiCommand::P2p { station, save } } => {
+            Adb::connect(serial).and_then(|adb| wifi::p2p(&adb, &station, &save))
+        }
         Command::Wifi { command: WifiCommand::Wonder { seconds, freq, country, save } } => {
             Adb::connect(serial).and_then(|adb| wifi::wonder(&adb, &wifi::Wonder { seconds, freq, country, save }))
         }
@@ -604,7 +635,9 @@ pub fn main(cli: Cli) -> i32 {
                 sim::probe(&adb, slot, binary.as_deref(), live, timeout_ms, &save)
             }
         }),
-        Command::Qrtr { sensors, binary, save } => Adb::connect(serial).and_then(|adb| qrtr::qrtr(&adb, sensors, binary.as_deref(), &save)),
+        Command::Qrtr { sensors, binary, save } => {
+            Adb::connect(serial).and_then(|adb| qrtr::qrtr(&adb, sensors, binary.as_deref(), &save))
+        }
         Command::Procs { seconds, sort, top, kernel, raw, from } => {
             let o = procs::Options { seconds, sort, top, kernel, raw, from };
             if o.from.is_some() {
@@ -616,12 +649,18 @@ pub fn main(cli: Cli) -> i32 {
         Command::Inject { command } => {
             let g = match command {
                 InjectCommand::Tap { x, y } => session::Gesture::Tap { x, y },
-                InjectCommand::Swipe { x1, y1, x2, y2, steps, ms } => session::Gesture::Swipe { x1, y1, x2, y2, steps, ms },
+                InjectCommand::Swipe { x1, y1, x2, y2, steps, ms } => {
+                    session::Gesture::Swipe { x1, y1, x2, y2, steps, ms }
+                }
             };
             Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
         }
-        Command::Backlight { command: BacklightCommand::Status } => Adb::connect(serial).and_then(|adb| session::backlight_status(&adb)),
-        Command::Backlight { command: BacklightCommand::Set { level } } => Adb::connect(serial).and_then(|adb| session::backlight_set(&adb, level)),
+        Command::Backlight { command: BacklightCommand::Status } => {
+            Adb::connect(serial).and_then(|adb| session::backlight_status(&adb))
+        }
+        Command::Backlight { command: BacklightCommand::Set { level } } => {
+            Adb::connect(serial).and_then(|adb| session::backlight_set(&adb, level))
+        }
         Command::Stage { kind, dir } => Adb::connect(serial).and_then(|adb| phone::stage(&adb, &kind, &dir)),
         Command::Sums => Adb::connect(serial).and_then(|adb| phone::sums_text(&adb).map(|text| print!("{text}"))),
         Command::PullKernel { dir } => Adb::connect(serial).and_then(|adb| phone::pull_kernel(&adb, &dir)),
@@ -629,7 +668,9 @@ pub fn main(cli: Cli) -> i32 {
             adb.need_root()?;
             phone::image_check(&adb).map(|n| println!("image: manifest.json and the {n} files it lists agree"))
         }),
-        Command::Manifest { dir, out, stage } => Adb::connect(serial).and_then(|adb| phone::manifest_cmd(&adb, &dir, out.as_deref(), stage)),
+        Command::Manifest { dir, out, stage } => {
+            Adb::connect(serial).and_then(|adb| phone::manifest_cmd(&adb, &dir, out.as_deref(), stage))
+        }
         Command::Conf { command } => Adb::connect(serial).and_then(|adb| match command {
             ConfCommand::Show => phone::conf_show(&adb),
             ConfCommand::Push { file, force } => phone::conf_push(&adb, &file, force),
@@ -656,18 +697,23 @@ pub fn main(cli: Cli) -> i32 {
             IdentityCommand::Clear => identity::clear(&adb),
         }),
         Command::SystemApps { command } => Adb::connect(serial).and_then(|adb| phone::system_apps(&adb, command)),
-        Command::Addon { file, cdhashes, remove, backup } => Adb::connect(serial).and_then(|adb| match (remove, backup, file) {
-            (true, _, _) => phone::addon_remove(&adb),
-            (false, Some(dir), _) => phone::addon_backup(&adb, &dir),
-            (false, None, Some(f)) => phone::addon_cmd(&adb, &f, cdhashes.as_deref()),
-            (false, None, None) => Err(anyhow::anyhow!("phone addon FILE, --backup DIR or --remove")),
-        }),
-        Command::PullLog { out_dir, boot, keep, live } => Adb::connect(serial).and_then(|adb| pulllog::pull_log(&adb, &out_dir, &boot, keep, live)),
-        Command::PullData { out, chunk, retries, backoff, stall, verify, restart, ioslog } => Adb::connect(serial).and_then(|adb| {
-            // Ctrl-C ends the chunk that is being copied and says how to go on; the chunks done stay
-            log::catch_stop();
-            pull::pull_data(&adb, &out, &pull::Options { chunk, retries, backoff, stall, verify, restart, ioslog })
-        }),
+        Command::Addon { file, cdhashes, remove, backup } => {
+            Adb::connect(serial).and_then(|adb| match (remove, backup, file) {
+                (true, _, _) => phone::addon_remove(&adb),
+                (false, Some(dir), _) => phone::addon_backup(&adb, &dir),
+                (false, None, Some(f)) => phone::addon_cmd(&adb, &f, cdhashes.as_deref()),
+                (false, None, None) => Err(anyhow::anyhow!("phone addon FILE, --backup DIR or --remove")),
+            })
+        }
+        Command::PullLog { out_dir, boot, keep, live } => {
+            Adb::connect(serial).and_then(|adb| pulllog::pull_log(&adb, &out_dir, &boot, keep, live))
+        }
+        Command::PullData { out, chunk, retries, backoff, stall, verify, restart, ioslog } => Adb::connect(serial)
+            .and_then(|adb| {
+                // Ctrl-C ends the chunk that is being copied and says how to go on; the chunks done stay
+                log::catch_stop();
+                pull::pull_data(&adb, &out, &pull::Options { chunk, retries, backoff, stall, verify, restart, ioslog })
+            }),
     };
     match result {
         Ok(()) => 0,
@@ -749,11 +795,15 @@ pub fn app_main(cli: AppCli) -> i32 {
         AppCommand::Install { apk, release, repo, dir } => {
             // the checkout is needed only for its build output
             let f = if apk.is_none() && release.is_none() { fork().map(Some) } else { Ok(None) };
-            f.and_then(|f| app::install(f.as_ref(), serial, apk.as_deref(), release.as_deref(), &repo, std::path::Path::new(&dir)))
+            f.and_then(|f| {
+                app::install(f.as_ref(), serial, apk.as_deref(), release.as_deref(), &repo, std::path::Path::new(&dir))
+            })
         }
         AppCommand::StageScripts => fork().and_then(|f| app::stage_scripts(&f, serial)),
         AppCommand::Dir => fork().map(|f| println!("{}", f.dir.display())),
-        AppCommand::Kb { build, check, repo } => fork().and_then(|f| kb::run(std::path::Path::new(&repo), &f.dir, &build, check)),
+        AppCommand::Kb { build, check, repo } => {
+            fork().and_then(|f| kb::run(std::path::Path::new(&repo), &f.dir, &build, check))
+        }
     };
     match result {
         Ok(()) => 0,
@@ -821,7 +871,8 @@ mod cli_tests {
         let bare = TestPhoneCli::try_parse_from(["phone", "sim"]).unwrap();
         assert!(matches!(bare.cli.command, Command::Sim { command: None }));
 
-        let st = TestPhoneCli::try_parse_from(["phone", "sim", "status", "--detail", "--save", "/tmp/sim.txt"]).unwrap();
+        let st =
+            TestPhoneCli::try_parse_from(["phone", "sim", "status", "--detail", "--save", "/tmp/sim.txt"]).unwrap();
         match st.cli.command {
             Command::Sim { command: Some(SimCommand::Status { detail, save }) } => {
                 assert!(detail);
@@ -833,7 +884,9 @@ mod cli_tests {
         let esim = TestPhoneCli::try_parse_from(["phone", "sim", "esim"]).unwrap();
         assert!(matches!(esim.cli.command, Command::Sim { command: Some(SimCommand::Esim) }));
 
-        let probe = TestPhoneCli::try_parse_from(["phone", "sim", "probe", "--slot", "1", "--live", "--timeout-ms", "1500"]).unwrap();
+        let probe =
+            TestPhoneCli::try_parse_from(["phone", "sim", "probe", "--slot", "1", "--live", "--timeout-ms", "1500"])
+                .unwrap();
         match probe.cli.command {
             Command::Sim { command: Some(SimCommand::Probe { slot, binary, live, timeout_ms, save }) } => {
                 assert_eq!(slot, Some(1));

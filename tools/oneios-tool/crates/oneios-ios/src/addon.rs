@@ -28,17 +28,13 @@ fn service_leaf(name: &str) -> bool {
     !name.is_empty()
         && name.len() < 48
         && !name.starts_with('.')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn payload_part(part: &str) -> bool {
     !part.is_empty()
         && !part.starts_with('.')
-        && part
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// Validate a file in the OneiOS service namespace. This mirrors hosted 0121's pre-write kernel check.
@@ -86,8 +82,8 @@ pub fn validate_service_file(name: &str, mode: u32, size: u64) -> Result<()> {
 pub fn validate_service_data(name: &str, mode: u32, data: &[u8]) -> Result<()> {
     validate_service_file(name, mode, data.len() as u64)?;
     if name == SERVICE_MANAGER || name == SERVICE_OSLOG {
-        let slices = oneios_tweaks::macho::describe(data)
-            .map_err(|e| anyhow!("{name}: not a signed arm64e Mach-O: {e}"))?;
+        let slices =
+            oneios_tweaks::macho::describe(data).map_err(|e| anyhow!("{name}: not a signed arm64e Mach-O: {e}"))?;
         if slices.is_empty() || slices.iter().any(|slice| slice.arch != "arm64e") {
             bail!("{name}: every Mach-O slice must be arm64e");
         }
@@ -98,11 +94,7 @@ pub fn validate_service_data(name: &str, mode: u32, data: &[u8]) -> Result<()> {
 /// The checks made before a sidecar is packed or accepted, including the service namespace's stricter rules.
 pub fn validate_file(name: &str, mode: u32, size: u64) -> Result<()> {
     let bytes = name.as_bytes();
-    if bytes.len() < 2
-        || bytes.len() >= NAME_MAX
-        || name.starts_with('/')
-        || name.contains("..")
-        || bytes.contains(&0)
+    if bytes.len() < 2 || bytes.len() >= NAME_MAX || name.starts_with('/') || name.contains("..") || bytes.contains(&0)
     {
         bail!("{name:?}: invalid addon path");
     }
@@ -155,9 +147,7 @@ pub fn pack(files: &[AddonFile]) -> Result<Vec<u8>> {
         body.extend(encoded);
         body.extend(packed);
     }
-    let total = 24usize
-        .checked_add(body.len())
-        .ok_or_else(|| anyhow!("addon size overflow"))?;
+    let total = 24usize.checked_add(body.len()).ok_or_else(|| anyhow!("addon size overflow"))?;
     if total > ADDON_MAX {
         bail!("{total} bytes: over xnuhost's 64 MiB limit for the sidecar");
     }
@@ -170,9 +160,7 @@ pub fn pack(files: &[AddonFile]) -> Result<Vec<u8>> {
 }
 
 fn up8(n: usize) -> Result<usize> {
-    n.checked_add(7)
-        .map(|v| v & !7)
-        .ok_or_else(|| anyhow!("addon offset overflow"))
+    n.checked_add(7).map(|v| v & !7).ok_or_else(|| anyhow!("addon offset overflow"))
 }
 
 /// Read and fully validate an NGPUADD2 sidecar. Unlike a staging-only magic check, this rejects truncated metadata,
@@ -183,21 +171,13 @@ pub fn read(blob: &[u8]) -> Result<Vec<AddonFile>> {
     }
     let word = |at: usize| -> Result<u32> {
         let bytes = blob
-            .get(
-                at..at
-                    .checked_add(4)
-                    .ok_or_else(|| anyhow!("addon offset overflow"))?,
-            )
+            .get(at..at.checked_add(4).ok_or_else(|| anyhow!("addon offset overflow"))?)
             .ok_or_else(|| anyhow!("cut at {at}"))?;
         Ok(u32::from_le_bytes(bytes.try_into().expect("four bytes")))
     };
     let quad = |at: usize| -> Result<u64> {
         let bytes = blob
-            .get(
-                at..at
-                    .checked_add(8)
-                    .ok_or_else(|| anyhow!("addon offset overflow"))?,
-            )
+            .get(at..at.checked_add(8).ok_or_else(|| anyhow!("addon offset overflow"))?)
             .ok_or_else(|| anyhow!("cut at {at}"))?;
         Ok(u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
     };
@@ -210,34 +190,19 @@ pub fn read(blob: &[u8]) -> Result<Vec<AddonFile>> {
     let mut names = BTreeSet::new();
     for index in 0..count {
         let nlen = word(at)? as usize;
-        let mode = word(
-            at.checked_add(4)
-                .ok_or_else(|| anyhow!("addon offset overflow"))?,
-        )?;
-        let size = quad(
-            at.checked_add(8)
-                .ok_or_else(|| anyhow!("addon offset overflow"))?,
-        )?;
-        let packed = quad(
-            at.checked_add(16)
-                .ok_or_else(|| anyhow!("addon offset overflow"))?,
-        )?;
-        at = at
-            .checked_add(24)
-            .ok_or_else(|| anyhow!("addon offset overflow"))?;
+        let mode = word(at.checked_add(4).ok_or_else(|| anyhow!("addon offset overflow"))?)?;
+        let size = quad(at.checked_add(8).ok_or_else(|| anyhow!("addon offset overflow"))?)?;
+        let packed = quad(at.checked_add(16).ok_or_else(|| anyhow!("addon offset overflow"))?)?;
+        at = at.checked_add(24).ok_or_else(|| anyhow!("addon offset overflow"))?;
         if !(2..=NAME_MAX).contains(&nlen) || packed == 0 || packed > FILE_MAX {
             bail!("file {index}: invalid name or compressed size");
         }
         let name_padded = up8(nlen)?;
-        let packed_len = usize::try_from(packed)
-            .map_err(|_| anyhow!("file {index}: compressed size does not fit the host"))?;
+        let packed_len =
+            usize::try_from(packed).map_err(|_| anyhow!("file {index}: compressed size does not fit the host"))?;
         let packed_padded = up8(packed_len)?;
         let name_bytes = blob
-            .get(
-                at..at
-                    .checked_add(nlen)
-                    .ok_or_else(|| anyhow!("addon offset overflow"))?,
-            )
+            .get(at..at.checked_add(nlen).ok_or_else(|| anyhow!("addon offset overflow"))?)
             .ok_or_else(|| anyhow!("file {index}: cut name"))?;
         if name_bytes[nlen - 1] != 0 || name_bytes[..nlen - 1].contains(&0) {
             bail!("file {index}: name is not one NUL-terminated string");
@@ -249,15 +214,9 @@ pub fn read(blob: &[u8]) -> Result<Vec<AddonFile>> {
         if !names.insert(name.clone()) {
             bail!("{name}: duplicate addon path");
         }
-        at = at
-            .checked_add(name_padded)
-            .ok_or_else(|| anyhow!("addon offset overflow"))?;
+        at = at.checked_add(name_padded).ok_or_else(|| anyhow!("addon offset overflow"))?;
         let compressed = blob
-            .get(
-                at..at
-                    .checked_add(packed_len)
-                    .ok_or_else(|| anyhow!("addon offset overflow"))?,
-            )
+            .get(at..at.checked_add(packed_len).ok_or_else(|| anyhow!("addon offset overflow"))?)
             .ok_or_else(|| anyhow!("{name}: cut zlib stream"))?;
         let mut decoder = flate2::read::ZlibDecoder::new(compressed);
         let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0).min(16 << 20));
@@ -273,9 +232,7 @@ pub fn read(blob: &[u8]) -> Result<Vec<AddonFile>> {
             validate_service_data(&name, mode, &data)?;
         }
         out.push((name, mode, data));
-        at = at
-            .checked_add(packed_padded)
-            .ok_or_else(|| anyhow!("addon offset overflow"))?;
+        at = at.checked_add(packed_padded).ok_or_else(|| anyhow!("addon offset overflow"))?;
         if at > blob.len() {
             bail!("file {index}: cut padded record");
         }
@@ -305,8 +262,7 @@ pub fn write(output: &Path, files: &[AddonFile]) -> Result<(Vec<u8>, String)> {
     let hashes = cdhashes(files);
     oneios_common::atomic_write(output, &blob).with_context(|| output.display().to_string())?;
     let list = Path::new(&format!("{}.cdhashes", output.display())).to_path_buf();
-    oneios_common::atomic_write(&list, hashes.as_bytes())
-        .with_context(|| list.display().to_string())?;
+    oneios_common::atomic_write(&list, hashes.as_bytes()).with_context(|| list.display().to_string())?;
     Ok((blob, hashes))
 }
 
@@ -345,20 +301,14 @@ pub fn replace(existing: &mut Vec<AddonFile>, added: &[AddonFile], whole_camera:
 /// path outside the service namespaces (including any `bin` file other than `oneios-init`) are refused.
 pub fn service_tree_files(tree: &Path) -> Result<Vec<AddonFile>> {
     fn walk(dir: &Path, relative: &str, out: &mut Vec<AddonFile>) -> Result<()> {
-        let mut entries: Vec<_> = std::fs::read_dir(dir)
-            .with_context(|| dir.display().to_string())?
-            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut entries: Vec<_> =
+            std::fs::read_dir(dir).with_context(|| dir.display().to_string())?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let rel = if relative.is_empty() {
-                name
-            } else {
-                format!("{relative}/{name}")
-            };
+            let rel = if relative.is_empty() { name } else { format!("{relative}/{name}") };
             let path = entry.path();
-            let meta =
-                std::fs::symlink_metadata(&path).with_context(|| path.display().to_string())?;
+            let meta = std::fs::symlink_metadata(&path).with_context(|| path.display().to_string())?;
             if meta.file_type().is_symlink() {
                 bail!("{}: symlinks are not service addon files", path.display());
             }
@@ -366,11 +316,7 @@ pub fn service_tree_files(tree: &Path) -> Result<Vec<AddonFile>> {
                 walk(&path, &rel, out)?;
             } else if meta.is_file() {
                 use std::os::unix::fs::PermissionsExt;
-                let mode = if meta.permissions().mode() & 0o111 != 0 {
-                    0o755
-                } else {
-                    0o644
-                };
+                let mode = if meta.permissions().mode() & 0o111 != 0 { 0o755 } else { 0o644 };
                 let data = std::fs::read(&path).with_context(|| path.display().to_string())?;
                 validate_service_data(&rel, mode, &data)?;
                 out.push((rel, mode, data));
@@ -424,8 +370,7 @@ mod tests {
             signature.extend_from_slice(&value.to_be_bytes());
         }
         signature.extend_from_slice(&directory);
-        let build: Vec<u8> = [0x32u32, 24, 2, 27 << 16, 27 << 16, 0]
-            .into_iter().flat_map(u32::to_le_bytes).collect();
+        let build: Vec<u8> = [0x32u32, 24, 2, 27 << 16, 27 << 16, 0].into_iter().flat_map(u32::to_le_bytes).collect();
         let commands_size = build.len() as u32 + 16;
         let signature_offset = 32 + commands_size + payload.len() as u32;
         let subtype = if arm64e { 0x8000_0002u32 } else { 0 };
@@ -466,10 +411,7 @@ mod tests {
             "oneios/bin/oneios-init/extra",
             "System/Library/xpc/launchd.plist",
         ] {
-            assert!(
-                validate_service_file(bad, 0o644, 1).is_err(),
-                "accepted {bad}"
-            );
+            assert!(validate_service_file(bad, 0o644, 1).is_err(), "accepted {bad}");
         }
         assert!(validate_service_file("oneios/enabled/sapd", 0o644, 1).is_err());
         assert!(validate_service_file("oneios/services.d/sapd.conf", 0o666, 1).is_err());

@@ -5,8 +5,8 @@
 //! pinned Unicorn 2.1.4 with ipatool's iOS patch where applicable. The guest
 //! build prepares it; the exported C API is the same as the reference's.
 
-use std::os::raw::{c_char, c_int, c_void};
 use anyhow::bail;
+use std::os::raw::{c_char, c_int, c_void};
 
 // Unicorn API version we require (2.1).
 const UC_API_MAJOR: u32 = 2;
@@ -43,13 +43,7 @@ extern "C" {
     fn uc_mem_write(uc: *mut c_void, address: u64, bytes: *const u8, size: u64) -> c_int;
     fn uc_reg_read(uc: *mut c_void, regid: c_int, value: *mut u64) -> c_int;
     fn uc_reg_write(uc: *mut c_void, regid: c_int, value: *const u64) -> c_int;
-    fn uc_emu_start(
-        uc: *mut c_void,
-        begin: u64,
-        until: u64,
-        timeout: u64,
-        count: u64,
-    ) -> c_int;
+    fn uc_emu_start(uc: *mut c_void, begin: u64, until: u64, timeout: u64, count: u64) -> c_int;
     fn uc_emu_stop(uc: *mut c_void) -> c_int;
     fn uc_hook_add(
         uc: *mut c_void,
@@ -112,10 +106,7 @@ impl Engine {
         if dst.is_empty() {
             return Ok(());
         }
-        check(
-            unsafe { uc_mem_read(self.handle, address, dst.as_mut_ptr(), dst.len() as u64) },
-            "mem_read",
-        )
+        check(unsafe { uc_mem_read(self.handle, address, dst.as_mut_ptr(), dst.len() as u64) }, "mem_read")
     }
 
     pub fn mem_read(&self, address: u64, size: u64) -> crate::Result<Vec<u8>> {
@@ -186,15 +177,7 @@ impl Engine {
     ) -> crate::Result<()> {
         let mut hook_handle = 0u64;
         let code = unsafe {
-            uc_hook_add(
-                self.handle,
-                &mut hook_handle,
-                UC_HOOK_CODE,
-                callback as *mut c_void,
-                user_data,
-                begin,
-                end,
-            )
+            uc_hook_add(self.handle, &mut hook_handle, UC_HOOK_CODE, callback as *mut c_void, user_data, begin, end)
         };
         if code != 0 {
             return Err(anyhow::anyhow!("unicorn hook_add: {code}: {}", err_string(code)));
