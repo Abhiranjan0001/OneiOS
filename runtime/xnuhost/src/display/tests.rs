@@ -735,7 +735,7 @@ fn kms_treble_connector_power_fix() {
 /// Pipelined 2-deep `Present::Atomic` (`MAX_INFLIGHT = 2`, Qualcomm `RETIRE_FENCE` + `posted_start`) with 4 buffers:
 /// - Commit 1 (buf 1) and Commit 2 (buf 2) are both submitted ahead of TE (`inflight_len == 2`);
 /// - Frame 3 copies into free buffer 3 with zero waits and parks as `ready`;
-/// - When Commit 1's `RETIRE_FENCE` signals (`retire_up_to_seq(s1)`), `front` advances to 1, `inflight_len` drops to
+/// - When Commit 1's `RETIRE_FENCE` signals (`retire_up_to_seq(s1, &[s1])`), `front` advances to 1, `inflight_len` drops to
 ///   1, and `begin_submit()` immediately pops Frame 3 (buf 3) so Commit 3 pipelines ahead of the next TE;
 /// - `EBUSY` backoff (`4 ms`) preserves any newer `ready` frame and retries when `inflight[0]` retires or overdue.
 #[test]
@@ -774,7 +774,7 @@ fn kms_chain_pipelined_atomic_retire_fence_four_buffers() {
     assert_eq!(c.replaced, 0);
 
     // Commit 1's RETIRE_FENCE signals -> front advances to 1, inflight_len drops to 1, Frame 3 submits immediately!
-    let done1 = c.retire_up_to_seq(s1).expect("commit 1 retired");
+    let done1 = c.retire_up_to_seq(s1, &[s1]).expect("commit 1 retired");
     assert_eq!(done1.buf, 1);
     assert_eq!(c.front, 1);
     assert_eq!(c.inflight_len, 1);
@@ -786,7 +786,7 @@ fn kms_chain_pipelined_atomic_retire_fence_four_buffers() {
     assert_eq!(c.inflight_len, 1);
     assert!(c.pending_busy);
     assert_eq!(c.ready, Some(3));
-    let done2 = c.retire_up_to_seq(s2).expect("commit 2 retired");
+    let done2 = c.retire_up_to_seq(s2, &[s2]).expect("commit 2 retired");
     assert_eq!(done2.buf, 2);
     assert!(!c.pending_busy);
     assert_eq!(c.begin_submit(), Some(3));
@@ -841,7 +841,7 @@ fn kms_chain_atomic_four_buffers_single_inflight_mailbox() {
 
     // Commit 1's `DRM_EVENT_FLIP_COMPLETE` arrives -> front advances to 1, freshest frame (3) is submitted immediately.
     assert!(c.accept_flip_event(s1));
-    let done1 = c.retire_up_to_seq(s1).expect("commit 1 retired");
+    let done1 = c.retire_up_to_seq(s1, &[s1]).expect("commit 1 retired");
     assert_eq!(done1.buf, 1);
     assert_eq!(c.front, 1);
     assert_eq!(c.inflight_len, 0);
@@ -950,7 +950,7 @@ fn kms_chain_async_submitting_reservation_and_newer_ready_wins() {
     assert!(!c.can_submit());
 
     // Commit 1 retires -> front advances to 1, Frame 2 begins submitting immediately.
-    let done1 = c.retire_up_to_seq(s1).unwrap();
+    let done1 = c.retire_up_to_seq(s1, &[s1]).unwrap();
     assert_eq!(done1.buf, 1);
     assert_eq!(c.front, 1);
     assert!(c.can_submit());
@@ -1402,4 +1402,59 @@ fn kms_pick_bounce_mode_and_vrr_bounce_trigger() {
     std::fs::write(dir.join("vrr"), "120 1\n").unwrap();
     assert_eq!(panel_vrr::read_vrr_hz_at(&dir), Some(120));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Queued frames are not presentation evidence (SM8850 qualification). A session that queues 600 buffers but gets no
+/// driver completion has 600 queued and 0 completed; only a signalled fence or the flip event retires a completion,
+/// and an overdue retirement is not one.
+#[test]
+fn queued_frames_do_not_become_completed_frames() {
+    let full = (0, 0, 64, 64);
+    let mut c = Chain::new(3, 64, 64);
+    for _ in 0..600 {
+        c.damage(full);
+        let (b, _) = c.begin().expect("a free buffer");
+        assert_eq!(c.written(b), Some(b));
+        c.queue_ready(b);
+    }
+    assert_eq!(c.queued, 600);
+    assert_eq!(c.committed, 0);
+    assert_eq!(c.completed, 0);
+
+    // One successful commit is counted as committed, not completed until the driver confirms it.
+    c.damage(full);
+    let (b, _) = c.begin().expect("a free buffer");
+    assert_eq!(c.written(b), Some(b));
+    c.queue_ready(b);
+    let b = c.begin_submit().expect("the mailbox is submittable");
+    let seq = c.next_flip_seq();
+    c.finish_submit_ok(b, seq, 0, None);
+    assert_eq!(c.committed, 1);
+    assert_eq!(c.completed, 0);
+    assert!(c.retire_oldest_confirmed().is_some());
+    assert_eq!(c.completed, 1);
+
+    // An overdue retirement frees the buffer but is not a completion.
+    c.damage(full);
+    let b = c.begin().expect("a free buffer").0;
+    let _ = c.written(b);
+    let seq = c.next_flip_seq();
+    c.flipped_commit(b, seq, 0, None);
+    assert!(c.retire_oldest().is_some());
+    assert_eq!(c.completed, 1);
+
+    // A completion event older than the oldest in-flight commit is stale and must not retire it.
+    c.flipped_commit(0, 10, 0, None);
+    assert!(!c.accept_flip_event(9));
+}
+
+#[test]
+fn an_error_or_hangup_releases_a_fence_without_confirming_presentation() {
+    let mut c = Chain::new(3, 64, 64);
+    c.flipped_commit(1, 1, 0, None);
+    assert!(c.retire_up_to_seq(1, &[]).is_some());
+    assert_eq!(c.completed, 0);
+    c.flipped_commit(2, 2, 0, None);
+    assert!(c.retire_up_to_seq(2, &[2]).is_some());
+    assert_eq!(c.completed, 1);
 }

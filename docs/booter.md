@@ -2049,11 +2049,13 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   flip nor copy thread issues KMS ioctls after master hand-back. Only a flip
   the driver refuses for good steps down, once and logged: to a `SETCRTC` a frame (a whole commit, which a
   command-mode panel needs [I]), then to one buffer with `DIRTYFB`. `display: KMS WxH@HZ on connector C, crtc K (N
-  buffers: ...)` at the start, and `display: 10 s: KMS N frames by atomic|page flip|mode set|DIRTYFB, A flipped by the
-  flip thread at a later vblank, R replaced before their flip, W copies waited for a buffer, M flips later than 50 ms;
-  commit p50/p95/max ... ms; flip p50/p95/max ... ms (E events)[, interval p50/p95 ... ms]` every 10 s while frames
-  come (`commit` reports time inside the unlocked KMS commit ioctl; `interval p50/p95` reports consecutive
-  retirement-to-retirement intervals on glass for all presenting modes). Also note that
+  buffers: ...)` at the start. The periodic KMS line lists queued copies, successful commit calls, driver
+  completions, replaced frames, stale/unsolicited flip events, wait counts and the actual window in seconds.
+  Estimate DRM presentation FPS from completions divided by that window, not from queued copies or successful
+  commits. Only matching flip events or signalled out-fences are counted; timeout retirements, fence poll errors,
+  SETCRTC and DIRTYFB provide no confirmed count. A fence/event is a driver signal, not an optical measurement.
+  The commit p50/p95/max is the time in the unlocked KMS ioctl; flip/interval timing helps detect pacing stalls
+  (interval p50/p95/p99). Also note that
   `gpu3d_kgsl/policy.rs` only widens the frame budget above `8333 us` (120 Hz) when the render interval exceeds
   `SLOW_INTERVAL_US` (`35 ms`, ~28 fps idle/still screens) so active 44-63 fps swipes stay at TOP clock instead of
   dropping to Governor mid-swipe.
