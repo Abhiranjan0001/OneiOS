@@ -1011,7 +1011,11 @@ fn helper_disconnect_and_close_quiesce_headless() {
         crate::cpu::GPU_VCPU_BOOST.store(1024, Ordering::Relaxed);
         drop(fd1);
         assert!(wait_for(is_headless), "disconnect must mark display headless");
-        assert_eq!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 0, "disconnect must clear GPU_VCPU_BOOST");
+        // The reader publishes headless before it answers pending frames and clears the boost.
+        assert!(
+            wait_for(|| crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed) == 0),
+            "disconnect must clear GPU_VCPU_BOOST"
+        );
 
         // 2. Replacement helper reconnects -> headless clears; display::close() must immediately EOF peer & retire frames.
         let fd2 = dsys::seqpacket_connect(&path).expect("helper 2 connect");
