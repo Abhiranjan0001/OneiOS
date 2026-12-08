@@ -1,0 +1,105 @@
+name: Build OneiOS Kernel (S22+)
+
+on:
+  push:
+    branches: [main, kernel-build]
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'iOS profile to build'
+        required: true
+        default: 'ios-27.2.1-24B156'
+      hosted_out:
+        description: 'HOSTED_OUT name'
+        required: true
+        default: 's22plus'
+
+jobs:
+  build-kernel:
+    name: Build Kernel (${{ github.event.inputs.hosted_out || 's22plus' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git cmake make clang-11 lld-11 \
+            flex bison autoconf automake libtool pkg-config \
+            python3 libdispatch-dev libblocksruntime-dev \
+            libkqueue-dev libpthread-workqueue-dev \
+            libssl-dev zlib1g-dev \
+            tcsh bc cpio
+          
+          # Install Rust
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          source $HOME/.cargo/env
+          rustup target add aarch64-linux-android
+          
+          # Install Android NDK
+          mkdir -p $HOME/android-sdk
+          cd $HOME/android-sdk
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q commandlinetools-linux-11076708_latest.zip -d cmdline-tools
+          mv cmdline-tools/cmdline-tools cmdline-tools/latest
+          export PATH=$PATH:$HOME/android-sdk/cmdline-tools/latest/bin
+          yes | cmdline-tools/latest/bin/sdkmanager --licenses
+          cmdline-tools/latest/bin/sdkmanager "ndk;28.2.13676358"
+          
+          # Setup NDK standalone toolchain
+          export NDK=$HOME/android-sdk/ndk/28.2.13676358
+          export ANDROID_NDK_ROOT=$NDK
+          export ANDROID_NDK_HOME=$NDK
+          export PATH=$PATH:$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
+          
+          # Install bash for build scripts
+          sudo apt-get install -y bash
+
+      - name: Build oneios-tool
+        run: |
+          source $HOME/.cargo/env
+          export NDK=$HOME/android-sdk/ndk/28.2.13676358
+          export ANDROID_NDK_ROOT=$NDK
+          export ANDROID_NDK_HOME=$NDK
+          export PATH=$PATH:$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
+          cd tools/oneios-tool
+          cargo build --release --bin oneios-tool
+
+      - name: Build Kernel
+        env:
+          ONEIOS_OS_PROFILE: ${{ github.event.inputs.profile || 'ios-27.2.1-24B156' }}
+          HOSTED_OUT: ${{ github.event.inputs.hosted_out || 's22plus' }}
+        run: |
+          source $HOME/.cargo/env
+          export NDK=$HOME/android-sdk/ndk/28.2.13676358
+          export ANDROID_NDK_ROOT=$NDK
+          export ANDROID_NDK_HOME=$NDK
+          export PATH=$PATH:$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
+          
+          cd kernel
+          ./build-hosted.sh
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-${{ github.event.inputs.hosted_out || 's22plus' }}
+          path: |
+            out/kernel-hosted-${{ github.event.inputs.hosted_out || 's22plus' }}/kernel.kc
+            out/kernel-hosted-${{ github.event.inputs.hosted_out || 's22plus' }}/xnu.macho
+            out/kernel-hosted-${{ github.event.inputs.hosted_out || 's22plus' }}/xnu.macho.build.json
+          retention-days: 30
+
+      - name: Create release (on tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v1
+        with:
+          files: |
+            out/kernel-hosted-${{ github.event.inputs.hosted_out || 's22plus' }}/kernel.kc
+            out/kernel-hosted-${{ github.event.inputs.hosted_out || 's22plus' }}/xnu.macho
+          generate_release_notes: true
