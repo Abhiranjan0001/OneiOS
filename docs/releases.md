@@ -268,10 +268,15 @@ The runtime job does not build or download the optional guest plug-ins.
   and compile with `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_RELEASE_DEBUG=0`, and `-p oneios-tool` in
   `.github/scripts/setup-build.sh`. **host-tests** (`SETUP_QEMU=1`) runs `runtime/package/elf-check-test.sh`,
   `kernel/tests/host.sh`, and every executable `*/tests/host.sh` (`runtime/tests/host.sh`, `drivers/*/tests/host.sh`,
-  `userland/*/tests/host.sh`). **runtime** (`SETUP_QEMU=0`) runs `runtime/package/test.sh`, fetches the pinned kernel
-  from `kernel/release-kernel.txt`, builds the archive via `oneios-tool build package <version>`, verifies `drm2kgsl`,
+  `userland/*/tests/host.sh`). **runtime** (`SETUP_QEMU=0`) runs `runtime/package/test.sh`, fetches the kernel
+  archives from every pin in `kernel/release-kernel.txt` plus the SHA-256-pinned guest plug-ins defined in
+  `.github/release-guest-pin.txt`, builds the archive via `oneios-tool build package <version>`, verifies `drm2kgsl`,
   `runtime/package/elf-check.sh`, archive members, and `.github/scripts/check-phone-tool.sh <version>`, and uploads the
   `oneios-runtime` artifact (`.tar.zst`, `.sha256`, `.runtime.json`, `oneios-tool-<version>-android-arm64`).
+  Both the runtime job and publish job reject missing kernels, Adreno/camera bundles, GPU addons, and A56 Metal/GL.
+  A new release is uploaded as a draft, then published after remote asset digests have been checked.
+  Dispatch with `publish=false` to verify a versioned build without creating a tag or release.
+  If `docs/changelogs/v<VERSION>.md` exists, its contents are used in the release notes.
 - **apk** and **apk-macos**: run only when `app/` (or APK CI scripts) change or on a release. Both cache Android SDK
   platform 37 / build-tools 37.0.0 and pass `--parallel --build-cache` plus `maxParallelForks` (via
   `.github/scripts/gradle-test-events.gradle`) so JUnit test classes run across all runner cores. `git submodule update --init
@@ -779,7 +784,11 @@ Options:
   them, and the notes say that an image made on the phone with it composites on the CPU. The Metal build needs the
   iOS cross toolchain and the guest's stubs ([building.md](building.md) section 9: `scripts/setup/ios-toolchain.sh`
   says "ok"); on the build laptop it took 7 minutes on 2026-11-24 with `out/metal` from an earlier build. A runtime
-  that CI builds (`release.yml`) has no `METAL_DIR`, so no Metal plug-in: publish runtimes from the build machine.
+  that CI builds (`release.yml`) carries only the guest files and GPU sidecars from the maintainer-built,
+  checksum-pinned source release. It preserves their build records and notices and records the seed tag and commit
+  in release notes. It does not rebuild guest binaries: after building guest changes on the build machine, point
+  `.github/release-guest-pin.txt` to that release's tag, runtime archive SHA-256, and manifest commit in that order.
+  Until then, do not list source-only guest changes as shipped in the Actions build.
 - The Galaxy A56's GPU plug-ins (since 2026-11-25; [a56-gpu.md](a56-gpu.md) 6) go beside the Adreno one: built from HEAD
   in the runtime lane (`userland/metal-amd/build.sh all` and `air/build.sh plugin` with `METAL_AMD_OUT=OUT/guest-a56`: Mesa
   radeonsi, the Metal and the OpenGL ES layers; about 10 minutes and 1.5 GB the first time; it needs `out/ios16-tbd`,

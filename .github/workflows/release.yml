@@ -11,7 +11,7 @@
 # Triggers: a pull request or a push to main path-filters runtime/host-tests vs apk/apk-macos (docs-only runs checks
 # only; runtime-only skips apk/apk-macos; app/-only skips runtime/host-tests). A tag vN.N.N[-suffix] on main builds
 # both and releases both (skipped if release.sh already published that tag). A dispatch (Actions, "build and release",
-# Run workflow) on main takes a version and "both", "runtime only" or "apk only".
+# Run workflow) on main takes a version and "both", "runtime only" or "apk only"; uncheck publish for a dry run.
 # The runtime and host-tests jobs never check out app/: the fork's tree cannot reach the package. Nothing of Apple's,
 # Samsung's, Google's or OPPO's is downloaded or uploaded here: oneios-tool build package refuses Apple files
 # (`oneios-tool package`), and .github/scripts/check-apk.sh refuses an APK that carries a package set, an image or firmware.
@@ -33,6 +33,11 @@ on:
         type: choice
         options: [both, runtime only, apk only]
         default: both
+      publish:
+        description: Publish the tested artifacts (uncheck to build without creating a release)
+        required: true
+        type: boolean
+        default: true
 permissions:
   contents: read
 concurrency:
@@ -45,6 +50,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       release: ${{ steps.plan.outputs.release }}
+      publish: ${{ steps.plan.outputs.publish }}
       version: ${{ steps.plan.outputs.version }}
       runtime: ${{ steps.plan.outputs.runtime }}
       apk: ${{ steps.plan.outputs.apk }}
@@ -61,15 +67,18 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           IN_VERSION: ${{ inputs.version }}
           IN_BUILD: ${{ inputs.build }}
+          IN_PUBLISH: ${{ inputs.publish }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          release=false version=0.0.0-ci runtime=true apk=true
+          release=false publish=false version=0.0.0-ci runtime=true apk=true
           if [ "$EVENT" = push ] && [[ $REF == refs/tags/* ]]; then
-            release=true version=${REF_NAME#v}
+            release=true publish=true version=${REF_NAME#v}
           elif [ "$EVENT" = workflow_dispatch ]; then
             release=true version=${IN_VERSION#v}
+            case "$IN_PUBLISH" in true|false) publish=$IN_PUBLISH ;;
+              *) echo "::error::invalid publish input"; exit 1 ;; esac
             case "$IN_BUILD" in both) ;; "runtime only") apk=false ;; "apk only") runtime=false ;;
               *) echo "::error::build '$IN_BUILD' is not both, runtime only or apk only"; exit 1 ;; esac
           fi
@@ -81,7 +90,7 @@ jobs:
           # commit (and the push to main triggers CI on the same commit); skip the redundant duplicate tag run.
           if [ "$release" = true ] && [ "$EVENT" = push ] && gh release view "$REF_NAME" --repo "$REPO" > /dev/null 2>&1; then
             echo "release $REF_NAME exists already (published from a machine): skipping duplicate tag build"
-            release=false runtime=false apk=false
+            release=false publish=false runtime=false apk=false
           fi
           # Path-filter PRs and branch pushes (never tags, never dispatches):
           # - docs/ and top-level *.md alone skip both runtime and apk (fast checks still run);
@@ -119,9 +128,10 @@ jobs:
             fi
           fi
           refs_key=$(awk '$1=="virglrenderer" || $1=="XnuPrelink" {print $1 "-" substr($3,1,12)}' scripts/setup/get-references.sh | paste -sd- -)
-          echo "release=$release version=$version runtime=$runtime apk=$apk refs_key=$refs_key"
+          echo "release=$release publish=$publish version=$version runtime=$runtime apk=$apk refs_key=$refs_key"
           {
             echo "release=$release"
+            echo "publish=$publish"
             echo "version=$version"
             echo "runtime=$runtime"
             echo "apk=$apk"
@@ -257,23 +267,8 @@ jobs:
           test -d external/XnuPrelink/fixtures || { echo "XnuPrelink checkout has no fixtures"; exit 1; }
       - name: Package tests (Apple-file refusals, reproducibility, manifest and kb staging)
         run: runtime/package/test.sh
-      - name: Kernel from the kernel release, when one is pinned
-        # kernel/release-kernel.txt (optional): "KERNEL_TAG SHA256" of an xnu-<build id>.tar.zst that
-        # kernel/publish.sh uploaded from a build machine. The package step checks its build record again.
-        # From this repository's release of that tag; a fork that has no such release takes it from akshaynexus/OneiOS.
-        run: |
-          set -euo pipefail
-          [ -s kernel/release-kernel.txt ] || { echo "no kernel pinned: runtime only"; exit 0; }
-          read -r ktag ksha < kernel/release-kernel.txt
-          mkdir -p out/kernel/current out/kernel/dl
-          krepo=$GITHUB_REPOSITORY
-          if [ "$krepo" != akshaynexus/OneiOS ] && ! gh release view "$ktag" --repo "$krepo" >/dev/null 2>&1; then
-            echo "no release $ktag in $krepo: the kernel from akshaynexus/OneiOS"
-            krepo=akshaynexus/OneiOS
-          fi
-          gh release download "$ktag" --repo "$krepo" --pattern 'xnu-*.tar.zst' --dir out/kernel/dl
-          echo "$ksha  $(ls out/kernel/dl/xnu-*.tar.zst)" | sha256sum -c -
-          zstd -dc out/kernel/dl/xnu-*.tar.zst | tar -x -C out/kernel/current
+      - name: Stage both pinned kernels and the verified guest plug-ins
+        run: .github/scripts/stage-release-runtime.sh out/ci-release-inputs
       - name: Package (refuses Apple files and what Android cannot load)
         run: tools/oneios-tool/target/release/oneios-tool build package "$VERSION"
       - name: The package's xnuhost and gpuctl have drm2kgsl
@@ -288,14 +283,12 @@ jobs:
           set -euo pipefail
           d=$(mktemp -d); zstd -dc out/release/oneios-runtime-$VERSION-arm64.tar.zst | tar -x -C "$d"
           runtime/package/elf-check.sh "$d"
-      - name: The package holds the runtime's own folders only
+      - name: Verify the full runtime package and checksum
         run: |
           set -euo pipefail
-          a=out/release/oneios-runtime-$VERSION-arm64.tar.zst
-          ( cd out/release && sha256sum -c "$(basename "$a").sha256" )
-          zstd -dc "$a" | tar -t | tee members.txt | grep -Ev '^(runtime\.json|NOTICE|LICENSE|(bin|lib|scripts)/[^/].*|kernel/([0-9A-Z]+/)?xnu\.macho(\.build\.json)?)$' && { echo "::error::the package has members outside the runtime's folders (above)"; exit 1; }
-          [ "$(head -n 1 members.txt)" = runtime.json ] || { echo "::error::runtime.json is not the first member"; exit 1; }
-          echo "$(wc -l < members.txt) members, runtime.json first"
+          pkg="oneios-runtime-$VERSION-arm64.tar.zst"
+          (cd out/release && sha256sum -c "$pkg.sha256")
+          .github/scripts/check-release-runtime.sh "out/release/$pkg" "$VERSION" "$GITHUB_SHA"
       - name: The phone's oneios-tool is the package's bin/oneios-tool, stripped, with its .sha256
         run: .github/scripts/check-phone-tool.sh "$VERSION"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -514,7 +507,7 @@ jobs:
   release:
     needs: [plan, checks, host-tests, runtime, apk]
     if: >-
-      always() && !cancelled() && needs.plan.outputs.release == 'true' &&
+      always() && !cancelled() && needs.plan.outputs.publish == 'true' &&
       needs.checks.result == 'success' &&
       (needs.host-tests.result == 'success' || needs.host-tests.result == 'skipped' && needs.plan.outputs.runtime == 'false') &&
       (needs.runtime.result == 'success' || needs.runtime.result == 'skipped' && needs.plan.outputs.runtime == 'false') &&
@@ -579,13 +572,23 @@ jobs:
           fi
           printf '%s\n' "${files[@]}" > ../release-files.txt
           ls -l "${files[@]}"
+      - name: Refuse to publish an incomplete runtime
+        if: needs.plan.outputs.runtime == 'true'
+        run: .github/scripts/check-release-runtime.sh "out/release/oneios-runtime-$VERSION-arm64.tar.zst" "$VERSION" "$GITHUB_SHA"
       - name: Notes
         run: |
           set -euo pipefail
           {
             echo "Built by [run $GITHUB_RUN_ID](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) from OneiOS commit \`$GITHUB_SHA\`."
             echo
+            changelog="docs/changelogs/v$VERSION.md"
+            if [ -f "$changelog" ]; then
+              cat "$changelog"
+              echo
+            fi
             if [ "$HAS_RUNTIME" = true ]; then
+              read -r seed _ seed_commit < .github/release-guest-pin.txt
+              echo "- **Guest plug-ins**: verified binaries carried forward from [$seed](https://github.com/akshaynexus/OneiOS/releases/tag/$seed), source commit \`$seed_commit\`."
               echo "- **Runtime** \`oneios-runtime-$VERSION-arm64.tar.zst\` (+ \`.sha256\`): the runtime package for the OneOS fork (branch \`oneios\`). OneiOS's own code only: no Apple firmware; the iOS image set is built locally. See [docs/releases.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/releases.md)."
               echo "- **oneios-tool for the phone** \`oneios-tool-$VERSION-android-arm64\` (+ \`.sha256\`): the package's \`bin/oneios-tool\` by itself (OneiOS's Rust tools for Android arm64, stripped), which the OneOS app runs as root from the staged runtime."
             else
@@ -608,7 +611,11 @@ jobs:
           if [ "$HAS_RUNTIME" = true ]; then title="OneiOS runtime $VERSION"; else title="OneiOS $VERSION"; fi
           [ "$HAS_APK" = true ] && title="$title, OneOS $APK_NAME"
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$title" "${flags[@]}" --notes-file notes.md
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$title" "${flags[@]}" --notes-file notes.md --draft
+          elif [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ]; then
+            target=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)
+            [ "$target" = "$GITHUB_SHA" ] || { echo "::error::Existing draft targets $target, not $GITHUB_SHA"; exit 1; }
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
           else
             echo "release $TAG exists: its notes get this run's part"
             { gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body; echo; echo "---"; echo; cat notes.md; } > notes-all.md
@@ -624,4 +631,12 @@ jobs:
             else echo "::error::$f is on $TAG with other bytes ($on): an asset is never replaced (docs/releases.md)"; exit 1; fi
           done
           [ ${#up[@]} = 0 ] || gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "${up[@]}"
+          have=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.digest)"')
+          for f in "${files[@]}"; do
+            want="sha256:$(sha256sum "out/release/$f" | cut -d' ' -f1)"
+            grep -Fxq "$f $want" <<< "$have" || { echo "::error::Wrong remote digest for $f; not publishing"; exit 1; }
+          done
+          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false "${flags[@]}"
+          fi
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,assets --jq '.url, (.assets[] | "  \(.name) \(.size)")'
