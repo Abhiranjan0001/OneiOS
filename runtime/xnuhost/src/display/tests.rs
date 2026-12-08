@@ -7,6 +7,7 @@
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::mpsc;
 use std::time::Instant;
 
 use oneios_display::sys as dsys;
@@ -142,10 +143,18 @@ static ANSWERED_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The helper: direct, copies the frame from guest RAM, compares it with the guest's pages 3, 1, 2 (4 KiB each, in that
 /// order), answers (answer 1: done, 2: done with DONE_FAILED, 0: never). (copied and right, its seq)
-fn direct_helper(path: PathBuf, answer: u32, ram: &'static [u8]) -> Option<(bool, u64)> {
+fn direct_helper(
+    path: PathBuf,
+    answer: u32,
+    ram: &'static [u8],
+    allow_drain: Option<mpsc::Receiver<()>>,
+) -> Option<(bool, u64)> {
     let fd = xhd::connect(&path, 3000, &xhd::no_stop).ok()?;
     xhd::send_panel(fd.as_fd(), DW, DH, 120, xhd::PANEL_DIRECT).ok()?;
     let frame = xhd::recv_hello(fd.as_fd(), 3000).ok()?;
+    if let Some(gate) = allow_drain {
+        gate.recv_timeout(std::time::Duration::from_secs(3)).expect("test producer must release helper");
+    }
     let mut d = Direct::new();
     let mut damage = Rect::EMPTY;
     for _ in 0..300 {
@@ -198,7 +207,7 @@ fn direct_case(case: &str, answer: u32) {
         let map: &'static Map = Box::leak(Box::new(map));
         init(&c).expect("display init");
         let path = dir.join("display.sock");
-        let helper = std::thread::spawn(move || direct_helper(path, answer, map.bytes()));
+        let helper = std::thread::spawn(move || direct_helper(path, answer, map.bytes(), None));
         set_ram(ram_fd.as_raw_fd(), RAM_PA, RAM_BYTES as u64);
         assert!(wait_for(direct), "the helper is direct");
         let segs = [Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]; // pages 3, then 1 and 2
@@ -244,7 +253,7 @@ fn the_send_answer() {
         let map: &'static Map = Box::leak(Box::new(map));
         init(&c).expect("display init");
         let path = dir.join("display.sock");
-        let helper = std::thread::spawn(move || direct_helper(path, 1, map.bytes()));
+        let helper = std::thread::spawn(move || direct_helper(path, 1, map.bytes(), None));
         set_ram(ram_fd.as_raw_fd(), RAM_PA, RAM_BYTES as u64);
         assert!(wait_for(direct), "the helper is direct");
         let segs = [Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]; // pages 3, then 1 and 2
@@ -269,7 +278,8 @@ fn the_send_answer() {
         let map: &'static Map = Box::leak(Box::new(Map::new(ram_fd.as_fd(), RAM_BYTES, true).unwrap()));
         init(&c).expect("display init");
         let path = dir.join("display.sock");
-        let helper = std::thread::spawn(move || direct_helper(path, 0, map.bytes())); // never answers
+        let (release_drain, allow_drain) = mpsc::channel();
+        let helper = std::thread::spawn(move || direct_helper(path, 0, map.bytes(), Some(allow_drain))); // never answers
         set_ram(ram_fd.as_raw_fd(), RAM_PA, RAM_BYTES as u64);
         assert!(wait_for(direct));
         let segs = [Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]; // pages 3, then 1 and 2
@@ -286,9 +296,13 @@ fn the_send_answer() {
         // frame: it is answered the old way, by the reader's timeout
         assert!(post(&segs, 0, DSTRIDE, DW, DH, [0, 0, DW, DH], 5, &done));
         assert_eq!(ANSWERED.load(Ordering::SeqCst), DIRECT_SLOTS - 1, "not answered at the send");
+        // A helper drains all ready packets and picks the newest; don't let it finish an earlier batch
+        // while the producer is still posting the frames meant to demonstrate this backlog.
+        release_drain.send(()).unwrap();
         assert!(wait_for(|| ANSWERED.load(Ordering::SeqCst) == DIRECT_SLOTS), "answered by the timeout");
         let (ok, seq) = helper.join().unwrap().expect("the helper copied a frame");
-        assert!(ok && seq == 5);
+        assert_eq!(seq, 5, "the helper must pick the newest queued frame");
+        assert!(ok, "the helper must copy the expected pixels");
     });
 }
 
@@ -301,7 +315,7 @@ fn a_posted_frame_ends_the_touch_wait() {
         let map: &'static Map = Box::leak(Box::new(Map::new(ram_fd.as_fd(), RAM_BYTES, true).unwrap()));
         init(&c).expect("display init");
         let path = dir.join("display.sock");
-        let helper = std::thread::spawn(move || direct_helper(path, 1, map.bytes()));
+        let helper = std::thread::spawn(move || direct_helper(path, 1, map.bytes(), None));
         set_ram(ram_fd.as_raw_fd(), RAM_PA, RAM_BYTES as u64);
         assert!(wait_for(direct));
         let done: Done = std::sync::Arc::new(|_| {});
