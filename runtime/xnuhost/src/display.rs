@@ -1147,7 +1147,15 @@ const HELPER_CONNECT_MS: i32 = 10000;
 const HELPER_REPORT_MS: i32 = 8000; // under the 10 s a helper waits for the hello
 
 /// The helper's report: the panel's mode and flags, and its connection (kept even without a report).
-fn helper_report(listen: Option<&OwnedFd>, first: &mut Option<OwnedFd>) -> Option<(PanelMode, u32)> {
+/// A well-formed hello keeps its capabilities even when the helper does not know the panel size.
+fn helper_panel_packet(packet: &[u8]) -> Option<(Option<PanelMode>, u32)> {
+    if packet.len() != config::PANEL_REPORT_SIZE || !packet.starts_with(b"XHDP") {
+        return None;
+    }
+    Some((config::panel_report(packet), le::u32(packet, 16)))
+}
+
+fn helper_report(listen: Option<&OwnedFd>, first: &mut Option<OwnedFd>) -> Option<(Option<PanelMode>, u32)> {
     let listen = listen?;
     if wait_readable(listen.as_fd(), HELPER_CONNECT_MS) == 0 {
         logi!("display: no helper connected within {} s", HELPER_CONNECT_MS / 1000);
@@ -1162,9 +1170,9 @@ fn helper_report(listen: Option<&OwnedFd>, first: &mut Option<OwnedFd>) -> Optio
     let mut packet = [0u8; Message::BYTES];
     let report = dsys::recv_packet(client.as_fd(), &mut packet, libc::MSG_DONTWAIT)
         .ok()
-        .and_then(|r| config::panel_report(&packet[..r.length.min(Message::BYTES)]).map(|p| (p, r.length)));
+        .and_then(|r| helper_panel_packet(packet.get(..r.length)?));
     match report {
-        Some((panel, _)) => Some((panel, le::u32(&packet, 16))),
+        Some((panel, flags)) => Some((panel, flags)),
         None => {
             logi!("display: the helper's report of the panel's mode was not usable");
             None
@@ -4098,11 +4106,15 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         let report =
             if backend == DisplayBackend::Shm { helper_report(listen.as_ref(), &mut first_client) } else { None };
         match report {
-            Some((p, flags)) => {
+            Some((Some(p), flags)) => {
                 first_flags = flags;
                 (Some(p), true, true)
             }
-            None => {
+            unknown => {
+                if let Some((None, flags)) = unknown {
+                    first_flags = flags;
+                    logi!("display: helper did not know the panel dimensions; checking DRM");
+                }
                 let treble = c.hw.backend(onebridges::hw::Bridge::Display, onebridges::hw::Backend::Unset)
                     == onebridges::hw::Backend::Treble;
                 let native = panel_native(treble);

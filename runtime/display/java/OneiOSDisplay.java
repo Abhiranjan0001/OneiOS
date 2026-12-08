@@ -112,9 +112,12 @@ public final class OneiOSDisplay {
         // Then the panel, then the frame: in a session xnuhost sizes the guest's frame from this report.
         Object transaction = TX.getConstructor().newInstance();
         int[] panel = panel(transaction, takeover && projection, takeover, logical);
-        log("reporting the panel to xnuhost: " + panel[0] + "x" + panel[1] + " at " + panel[2] + " Hz");
+        boolean known = panel[0] > 0 && panel[1] > 0;
+        if (known) log("reporting the panel to xnuhost: " + panel[0] + "x" + panel[1] + " at " + panel[2] + " Hz");
+        else log("reporting unknown panel dimensions; xnuhost will try DRM and the host profile");
         if (!nHello(handle, panel[0], panel[1], panel[2], direct)) { nClose(handle); return 3; }
         int[] guest = nInfo(handle);
+        if (!known) panel = new int[]{guest[0], guest[1], panel[2]};
         int[] own = nBuffer(guest[3]);
         format = bufferFormat(guest[3], format);
         if (dataspace == -1) dataspace = own[1];
@@ -229,7 +232,6 @@ public final class OneiOSDisplay {
     private static int[] panel(Object transaction, boolean project, boolean takeover, int[] logical) {
         Object token = null;
         int[] mode = null;                 // pick(): active width, height, hz; native width, height, hz, id; active id
-        boolean stagedSize = false;
         try {
             Object[] display = display();
             token = display[1];
@@ -240,8 +242,11 @@ public final class OneiOSDisplay {
                 // Asked in every takeover, not only when the size differs: One UI can leave the panel at its native
                 // resolution with the refresh ranges capped at 60 Hz (Motion smoothness: Standard), which neither the
                 // size nor the mode id shows (the port of orumanayurpanjayat-ux/OneiOS 84cb2ef).
-                boolean was = isNative(mode);
+                int[] requested = mode;
+                boolean was = isRequestedMode(mode, requested);
                 long displayId = (Long) display[0];
+                Object displayToken = token;
+                ModeReader reader = () -> mode(displayId, displayToken);
                 // Samsung Android 17 needs a paired resolution-change transaction when moving between sizes,
                 // even after it accepts the desired mode specs. Do not alter a hosted or refresh-only session.
                 Class<?> binder = Class.forName("android.os.IBinder");
@@ -251,7 +256,6 @@ public final class OneiOSDisplay {
                 try {
                     asked = nativeMode(token, mode[6], mode[5]);
                     if (asked && signal) {
-                        stagedSize = true;
                         try {
                             projectMode(transaction, token, mode[3], mode[4], true);
                         } catch (Exception refused) {
@@ -259,16 +263,16 @@ public final class OneiOSDisplay {
                         }
                     }
                     if (asked && !was) {
-                        mode = waitForNative(displayId, token, mode, signal ? 10 : 20);
+                        mode = awaitMode(reader, mode, requested, signal ? 10 : 20, () -> Thread.sleep(50));
                     }
                 } finally {
                     if (signal) signalResolutionChange(TX, binder, transaction, token, false);
                 }
-                if (asked && signal && !isNative(mode)) {
+                if (asked && signal && !isRequestedMode(mode, requested)) {
                     // Some versions publish the mode only after the resolution-change flag is cleared.
-                    mode = waitForNative(displayId, token, mode, 10);
+                    mode = awaitMode(reader, mode, requested, 10, () -> Thread.sleep(50));
                 }
-                log(takeoverLine(mode, asked, was));
+                log(takeoverLine(mode, requested, asked, was));
             }
         } catch (Throwable unavailable) {
             log("the display's modes are not readable (" + unavailable + ")");
@@ -278,7 +282,10 @@ public final class OneiOSDisplay {
             try {
                 // The active dimensions are authoritative; if the native mode was refused, restore
                 // the previous size as well as the projection before placing the guest layer.
-                projectMode(transaction, token, mode[0], mode[1], stagedSize);
+                // The physical mode can already be native while the old logical grid is still HD+.
+                // Synchronize size even when the optional vendor handshake didn't run. If the mode
+                // switch was refused, this also rolls back any speculative size to the observed one.
+                projectMode(transaction, token, mode[0], mode[1], true);
                 log("display projection set to the active mode " + mode[0] + "x" + mode[1]);
                 return new int[]{mode[0], mode[1], hz};
             } catch (Throwable refused) {
@@ -295,16 +302,34 @@ public final class OneiOSDisplay {
         }
         if (logical != null) return new int[]{logical[0], logical[1], hz};
         if (mode != null) return new int[]{mode[0], mode[1], hz};
-        log("panel size unknown: assuming 1440x3120");
-        return new int[]{1440, 3120, hz};
+        return new int[]{0, 0, hz};
     }
 
-    private static int[] waitForNative(long id, Object token, int[] mode, int tries) throws Exception {
-        for (int i = 0; i < tries && !isNative(mode); i++) {
-            Thread.sleep(50);
-            mode = mode(id, token);
+    @FunctionalInterface interface ModeReader { int[] read() throws Exception; }
+    @FunctionalInterface interface WaitStep { void waitOnce() throws InterruptedException; }
+
+    /** The requested mode is pinned to the original enumeration, not the largest in a transient smaller list. */
+    static boolean isRequestedMode(int[] active, int[] wanted) {
+        return active[0] == wanted[3] && active[1] == wanted[4] && active[7] == wanted[6];
+    }
+
+    /** Use the last valid active geometry when a mode switch is delayed or refused. */
+    static int[] awaitMode(ModeReader reader, int[] active, int[] wanted, int tries, WaitStep wait)
+            throws InterruptedException {
+        for (int i = 0; i < tries && !isRequestedMode(active, wanted); i++) {
+            wait.waitOnce();
+            try {
+                int[] next = reader.read();
+                if (next != null) active = next;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw interrupted;
+            } catch (Exception transientModeList) {
+                // The active ID can disappear while SurfaceFlinger republishes the mode list.
+                // Keep polling within the original bound instead of advertising an unconfirmed size.
+            }
         }
-        return mode;
+        return active;
     }
 
     static boolean signalResolutionChange(Class<?> tx, Class<?> binder, Object transaction, Object token, boolean start) {
@@ -622,17 +647,21 @@ public final class OneiOSDisplay {
 
     /** pick()'s answer: the active mode is the native one, by id (the same size at a lower rate is another mode). */
     static boolean isNative(int[] mode) {
-        return mode[0] == mode[3] && mode[1] == mode[4] && mode[7] == mode[6];
+        return isRequestedMode(mode, mode);
     }
 
-    /** The takeover's line after the request: pick()'s answer, whether surfaceflinger took the specs, was it native before. */
+    /** Report the original requested target even if the mode list changed during the handoff. */
     static String takeoverLine(int[] mode, boolean asked, boolean was) {
+        return takeoverLine(mode, mode, asked, was);
+    }
+
+    static String takeoverLine(int[] mode, int[] requested, boolean asked, boolean was) {
         String active = mode[0] + "x" + mode[1] + " (mode id " + mode[7] + ")";
-        boolean sameSize = mode[0] == mode[3] && mode[1] == mode[4];
+        boolean sameSize = mode[0] == requested[3] && mode[1] == requested[4];
         String frame = sameSize ? "the frame is shown 1:1" : "the guest's frame is scaled to it";
         if (!asked) return "the native mode was not asked for: the panel stays at " + active + "; " + frame;
-        if (isNative(mode)) return "the panel is in its native mode " + active + ", refresh ranges open to " + mode[5] + " Hz"
+        if (isRequestedMode(mode, requested)) return "the panel is in its native mode " + active + ", refresh ranges open to " + requested[5] + " Hz"
             + (was ? " (it was already in that mode: only the ranges were asked for)" : "");
-        return "the native mode (id " + mode[6] + ") is not active after 1 s: the panel stays at " + active + "; " + frame;
+        return "the native mode (id " + requested[6] + ") is not active after 1 s: the panel stays at " + active + "; " + frame;
     }
 }

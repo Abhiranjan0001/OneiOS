@@ -79,6 +79,45 @@ public final class TestModes {
         check(samsung.calls.equals(java.util.List.of("projection:1080x2340", "apply")), "normal projection does not change display size");
     }
 
+    private static void checkModeHandoff() throws Exception {
+        // An S24-like HD+ start; a republished list briefly shows only HD+, then recovers its full native mode.
+        int[] target = OneiOSDisplay.pick(new int[]{6, 2}, new int[]{720, 1440}, new int[]{1560, 3120},
+            new int[]{120, 120}, 6);
+        int[] restricted = OneiOSDisplay.pick(new int[]{6}, new int[]{720}, new int[]{1560}, new int[]{120}, 6);
+        int[] selected = OneiOSDisplay.pick(new int[]{6, 2}, new int[]{720, 1440}, new int[]{1560, 3120},
+            new int[]{120, 120}, 2);
+        int[] calls = {0};
+        int[] finalMode = OneiOSDisplay.awaitMode(() -> {
+            switch (++calls[0]) {
+                case 1: return restricted;
+                case 2: throw new IllegalStateException("active ID missing during mode publication");
+                default: return selected;
+            }
+        }, target, target, 4, () -> {});
+        check(finalMode == selected && calls[0] == 3, "HD+ is not a false success; retry a transient read and confirm QHD+");
+        check(OneiOSDisplay.takeoverLine(restricted, target, true, false).contains("id 2) is not active"),
+            "fallback logs the originally requested mode, not the reduced list's largest mode");
+
+        // A different panel: confirm its advertised native mode, never substitute Samsung dimensions.
+        int[] mid = OneiOSDisplay.pick(new int[]{10, 11}, new int[]{1080, 1260}, new int[]{2400, 2800},
+            new int[]{90, 90}, 10);
+        int[] nativeOther = OneiOSDisplay.pick(new int[]{10, 11}, new int[]{1080, 1260}, new int[]{2400, 2800},
+            new int[]{90, 90}, 11);
+        check(OneiOSDisplay.awaitMode(() -> nativeOther, mid, mid, 2, () -> {}) == nativeOther,
+            "1260x2800 is honored on a different phone");
+        calls[0] = 0;
+        check(OneiOSDisplay.awaitMode(() -> { calls[0]++; return restricted; }, target, target, 2, () -> {}) == restricted
+                && calls[0] == 2, "refused transition is bounded and reports the valid active geometry");
+
+        // An already-native physical mode can still have an HD+ logical grid. Synchronize both from
+        // the confirmed physical size, regardless of whether the optional vendor signal ran.
+        Samsung17Transaction tx = new Samsung17Transaction();
+        OneiOSDisplay.applyProjection(Samsung17Transaction.class, Object.class, FakeRect.class,
+            tx, new Object(), finalMode[0], finalMode[1], true);
+        check(tx.calls.equals(java.util.List.of("size:1440x3120", "projection:1440x3120", "apply")),
+            "always synchronize size and projection to the confirmed panel dimensions");
+    }
+
     public static void main(String[] args) {
         // the S24 Ultra's kind of list: three sizes, several rates each; One UI at FHD+ (id 5)
         int[] ids = {1, 2, 3, 4, 5, 6, 7}, w = {1440, 1440, 1440, 1080, 1080, 720, 1080}, h = {3120, 3120, 3120, 2340, 2340, 1560, 2340},
@@ -135,7 +174,7 @@ public final class TestModes {
             via[0] = null;
             set = OneiOSDisplay.setModeSpecsFallback(new Class<?>[]{String.class}, Object.class, token, new FakeSpecs(), via);
             check(via[0] == null && set == null, "no overload: nothing called");
-            checkResolutionTransactions();
+            checkResolutionTransactions(); checkModeHandoff();
         } catch (Exception e) {
             check(false, "display transaction test threw " + e);
         }
