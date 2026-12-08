@@ -99,6 +99,7 @@ fn device_note(name: &str) -> Option<&'static str> {
         "galaxy-s25-plus" => Some("On the Galaxy S25+ this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s25-plus host row (1440x3120@120 fallback); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S25+ here. A return that fails restarts the phone into One UI."),
         "galaxy-s25" => Some("On the Galaxy S25 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s25 host row (1080x2340@120 fallback); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S25 here. A return that fails restarts the phone into One UI."),
         "galaxy-s23" => Some("On the Galaxy S23 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s23 host row (1080x2340@120 fallback; the SM-S911 base, dm1q, SM8550 — the S23+ and S23 Ultra have no OneiOS host row yet); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S23 here. A return that fails restarts the phone into One UI."),
+        "galaxy-s22-plus" => Some("On the Galaxy S22+ this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s22-plus host row (1080x2340@120 fallback); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S22+ here. A return that fails restarts the phone into One UI."),
         "galaxy-s26" | "galaxy-s26-exynos" => Some("On the Galaxy S26 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s26 / galaxy-s26-exynos host row (1080x2340@120 fallback); another fork reports a session and a return in place on the SC-51G, but this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S26 here. A return that fails restarts the phone into One UI."),
         "galaxy-a56" => Some("On the Galaxy A56 this app makes and starts iOS 16.5 (20F66), not iOS 27. iOS 16.5 reached the lock screen there only in another fork (Musicalista/OneiOS-A56), and touch did not work there; this app's A56 path has not run on an A56 yet. A return that fails restarts the phone into One UI."),
         _ => None,
@@ -156,12 +157,15 @@ mod tests {
     fn the_manifest_lists_every_host_row() {
         let v = manifest_json();
         let name = |i: usize| v["devices"][i]["name"].as_str().unwrap();
-        // The home device first, and the S23 (issue #111) present as the last host row, matching host.rs's TABLE.
+        // The home device first, and the S23 (issue #111) present among the host rows, matching host.rs's TABLE.
         assert_eq!(name(0), "galaxy-s24-ultra");
         assert_eq!(v["devices"][0]["tested"], true);
         assert_eq!(crate::host::TABLE.len(), v["devices"].as_array().unwrap().len());
-        assert!(v["devices"].as_array().unwrap().iter().any(|d| d["name"] == "galaxy-s23"));
-        let s23 = &v["devices"].as_array().unwrap()[crate::host::TABLE.len() - 1];
+        let devices = v["devices"].as_array().unwrap();
+        let s23 = devices
+            .iter()
+            .find(|d| d["name"] == "galaxy-s23")
+            .expect("the galaxy-s23 host row is in the manifest");
         assert_eq!(s23["models"][0], "SM-S911");
         assert_eq!(s23["socs"][0], "SM8550");
         assert_eq!(s23["takeover"], true);
