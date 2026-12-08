@@ -279,6 +279,14 @@ struct Chain {
     stale: [Rect; DRM_BUFFERS],
     /// ready frames written over before they were flipped, for the 10 s line
     replaced: u64,
+    /// Frames handed to the mailbox, successful KMS commits, and confirmed completions (the fence or
+    /// `DRM_EVENT_FLIP_COMPLETE` retired them). Queued is never reported as completed.
+    queued: u64,
+    committed: u64,
+    completed: u64,
+    /// Flip events for a different sequence (stale) or received with no tracked commit (unexpected).
+    stale_events: u64,
+    unexpected_events: u64,
 }
 
 impl Chain {
@@ -297,6 +305,11 @@ impl Chain {
             ready: None,
             stale: [(0, 0, w, h); DRM_BUFFERS],
             replaced: 0,
+            queued: 0,
+            committed: 0,
+            completed: 0,
+            stale_events: 0,
+            unexpected_events: 0,
         }
     }
 
@@ -347,6 +360,7 @@ impl Chain {
             self.replaced += 1;
         }
         self.ready = Some(b);
+        self.queued += 1;
         self.can_submit()
     }
 
@@ -370,6 +384,7 @@ impl Chain {
     fn finish_submit_ok(&mut self, b: usize, seq: u64, since_us: i64, fence: Option<Arc<OwnedFd>>) {
         debug_assert_eq!(self.submitting, Some(b));
         self.submitting = None;
+        self.committed += 1;
         self.flipped_commit(b, seq, since_us, fence);
     }
 
@@ -378,6 +393,7 @@ impl Chain {
     fn finish_submit_sync(&mut self, b: usize) {
         debug_assert_eq!(self.submitting, Some(b));
         self.submitting = None;
+        self.committed += 1;
         self.front = b;
         self.pending_busy = false;
         self.busy_since_us = 0;
@@ -480,7 +496,7 @@ impl Chain {
             self.inflight[i - 1] = self.inflight[i].take();
         }
         self.inflight_len -= 1;
-        if let Some(ref d) = done {
+        if let Some(d) = &done {
             self.front = d.buf;
         }
         self.pending_busy = false;
@@ -488,13 +504,27 @@ impl Chain {
         done
     }
 
+    /// Retires the oldest commit only when the driver confirmed it (a signalled fence or its flip event), not when
+    /// `FLIP_WAIT_MS` gave up on it. `completed` is the only counter a presentation FPS may use.
+    fn retire_oldest_confirmed(&mut self) -> Option<InFlight> {
+        let done = self.retire_oldest();
+        if done.is_some() {
+            self.completed += 1;
+        }
+        done
+    }
+
     /// Retires the oldest in-flight commit if its sequence is `<= seq` (FIFO order on a single CRTC).
-    fn retire_up_to_seq(&mut self, seq: u64) -> Option<InFlight> {
+    /// Poll errors/HUP can release the buffers as before but cannot confirm a presentation.
+    fn retire_up_to_seq(&mut self, seq: u64, signalled_seqs: &[u64]) -> Option<InFlight> {
         let oldest_seq = self.inflight[0].as_ref()?.seq;
-        if oldest_seq <= seq {
-            self.retire_oldest()
+        if oldest_seq > seq {
+            return None;
+        }
+        if signalled_seqs.contains(&oldest_seq) {
+            self.retire_oldest_confirmed()
         } else {
-            None
+            self.retire_oldest()
         }
     }
 
@@ -592,9 +622,8 @@ struct Drm {
     panel_vrr: Option<panel_vrr::PanelVrr>,
     /// Set by `close()` before `DROP_MASTER` so background flip/copy threads never issue KMS ioctls after hand-back.
     closed: bool,
-    /// Frames put on the panel, flips that were not done within FLIP_WAIT_MS, frames flipped by the flip thread at
+    /// Flips that were not done within FLIP_WAIT_MS, frames flipped by the flip thread at
     /// the vblank after their copy, and the frames whose copy waited for a buffer (all for the 10 s line).
-    shown: u64,
     late: u64,
     flipped_later: u64,
     waited: u64,
@@ -3189,7 +3218,6 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             stride: pitch,
             panel_vrr,
             closed: false,
-            shown: 0,
             late: 0,
             flipped_later: 0,
             waited: 0,
@@ -3509,9 +3537,8 @@ fn drm_sync_frame(d: &Display, m: &Mutex<Drm>, damage: Rect, write: &mut dyn FnM
     ok
 }
 
-/// A frame shown; the 10 s line.
+/// A frame submitted to the display path; report the telemetry window when due.
 fn drm_note(drm: &mut Drm) {
-    drm.shown += 1;
     let t = now_us();
     if t - drm.last_note_us >= 10_000_000 {
         let commit_ms = if drm.commit_hist.n > 0 {
@@ -3527,9 +3554,10 @@ fn drm_note(drm: &mut Drm) {
         let flip_ms = if drm.flip_hist.n > 0 {
             let interval_ms = if drm.interval_hist.n > 0 {
                 format!(
-                    ", interval p50/p95 {:.1}/{:.1} ms",
+                    ", interval p50/p95/p99 {:.1}/{:.1}/{:.1} ms",
                     drm.interval_hist.quantile(0.5) as f64 / 1e6,
                     drm.interval_hist.quantile(0.95) as f64 / 1e6,
+                    drm.interval_hist.quantile(0.99) as f64 / 1e6,
                 )
             } else {
                 String::new()
@@ -3545,25 +3573,43 @@ fn drm_note(drm: &mut Drm) {
         } else {
             String::new()
         };
+        let window_s = ((t - drm.last_note_us).max(1) as f64) / 1e6;
         logi!(
-            "display: 10 s: KMS {} frames by {}, {} flipped by the flip thread at a later vblank, {} replaced before \
-             their flip, {} copies waited for a buffer, {} flips later than {} ms{}{}",
-            drm.shown,
+            "display: 10 s: KMS {} queued, {} committed, {} completed, {} replaced before completion, {} stale, {} \
+             unexpected events, {} copies waited for a buffer, {} late (> {} ms), {} flipped later over {:.1} s; by \
+             {}{}{}",
+            drm.chain.queued,
+            drm.chain.committed,
+            drm.chain.completed,
+            drm.chain.replaced,
+            drm.chain.stale_events,
+            drm.chain.unexpected_events,
+            drm.waited,
+            drm.late,
+            FLIP_WAIT_MS,
+            drm.flipped_later,
+            window_s,
             match drm.present {
                 Present::Atomic => "atomic",
                 Present::Flip => "page flip",
                 Present::SetCrtc => "mode set",
                 Present::Dirty => "DIRTYFB",
             },
-            drm.flipped_later,
-            drm.chain.replaced,
-            drm.waited,
-            drm.late,
-            FLIP_WAIT_MS,
             commit_ms,
             flip_ms
         );
-        (drm.shown, drm.late, drm.flipped_later, drm.waited, drm.chain.replaced, drm.last_note_us) = (0, 0, 0, 0, 0, t);
+        (
+            drm.late,
+            drm.flipped_later,
+            drm.waited,
+            drm.chain.replaced,
+            drm.chain.queued,
+            drm.chain.committed,
+            drm.chain.completed,
+            drm.chain.stale_events,
+            drm.chain.unexpected_events,
+            drm.last_note_us,
+        ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, t);
         drm.commit_hist = crate::perf::Hist::default();
         drm.flip_hist = crate::perf::Hist::default();
         drm.interval_hist = crate::perf::Hist::default();
@@ -3671,11 +3717,16 @@ fn drm_events_main() {
             }
         }
         let mut fence_seq: Option<u64> = None;
+        let mut signalled_seqs = [0; MAX_INFLIGHT];
         if uses_fences {
             for (i, entry) in polled_fences.iter().enumerate() {
                 if let Some((seq, _)) = entry {
-                    if p[2 + i].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+                    let revents = p[2 + i].revents;
+                    if revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
                         fence_seq = Some(fence_seq.map_or(*seq, |prev| prev.max(*seq)));
+                        if revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == libc::POLLIN {
+                            signalled_seqs[i] = *seq;
+                        }
                     }
                 }
             }
@@ -3693,8 +3744,10 @@ fn drm_events_main() {
             let still_events = drm.present == Present::Flip || (drm.present == Present::Atomic && !still_fences);
             if still_fences {
                 if let Some(seq) = fence_seq {
-                    while let Some(inf) = drm.chain.retire_up_to_seq(seq) {
-                        drm_record_retire(&mut drm, inf.since_us, now);
+                    while let Some(inf) = drm.chain.retire_up_to_seq(seq, &signalled_seqs) {
+                        if signalled_seqs.contains(&inf.seq) {
+                            drm_record_retire(&mut drm, inf.since_us, now);
+                        }
                         retired = true;
                     }
                     if !retired && drm.chain.pending_busy {
@@ -3714,14 +3767,31 @@ fn drm_events_main() {
                     retired = true;
                 }
             } else if still_events {
-                let done = event_seq.is_some_and(|seq| drm.chain.accept_flip_event(seq));
-                if done {
-                    if let Some(inf) = drm.chain.retire_oldest() {
-                        drm_record_retire(&mut drm, inf.since_us, now);
-                    } else {
+                let mut done = false;
+                if let Some(seq) = event_seq {
+                    done = drm.chain.accept_flip_event(seq);
+                    let tracked = drm.chain.inflight[0].as_ref().map(|f| f.seq);
+                    if let Some(oldest) = tracked {
+                        if seq == oldest {
+                            if let Some(inf) = drm.chain.retire_oldest_confirmed() {
+                                drm_record_retire(&mut drm, inf.since_us, now);
+                            }
+                        } else {
+                            drm.chain.stale_events += 1;
+                            // Preserve the existing retirement behavior for a later event, without treating it
+                            // as confirmation for a different sequence.
+                            if done {
+                                drm.chain.retire_oldest();
+                            }
+                        }
+                    } else if done {
                         drm.chain.pending_busy = false;
                         drm.chain.busy_since_us = 0;
+                    } else {
+                        drm.chain.unexpected_events += 1;
                     }
+                }
+                if done {
                     retired = true;
                 } else if drm.chain.oldest_inflight_overdue(now) {
                     drm.late += 1;
