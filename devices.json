@@ -246,7 +246,7 @@
         "SM-S906"
       ],
       "name": "galaxy-s22-plus",
-      "note": "On the Galaxy S22+ this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s22-plus host row (1080x2340@120 fallback); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S22+ here. A return that fails restarts the phone into One UI.",
+      "note": "Galaxy S22+ is an experimental hosted profile (1080x2340@120 fallback). An iOS boot and in-place return to One UI are not verified. Takeover is not enabled.",
       "platforms": [
         "taro"
       ],

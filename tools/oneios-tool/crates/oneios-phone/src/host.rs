@@ -168,6 +168,8 @@ pub const TABLE: &[HostDevice] = &[
             "ram-session-reserve=2048M",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
+            "hz=60",
+            "clocks-top=oneui",
             "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
         ],
         env: &[
@@ -508,6 +510,8 @@ mod tests {
         // The Galaxy S23 (issue #111): SM-S911, dm1q, SM8550, kalama — by model, codename, SoC and platform.
         assert_eq!(name(&facts("SM-S911B", "dm1q", "kalama", "SM8550")), "galaxy-s23");
         assert_eq!(name(&facts("", "dm1q", "", "")), "galaxy-s23");
+        assert_eq!(name(&facts("SM-S906U1", "g0q", "taro", "SM8450")), "galaxy-s22-plus");
+        assert_eq!(name(&facts("", "g0q", "", "")), "galaxy-s22-plus");
         assert_eq!(name(&facts("SM-S911U", "", "", "SM8550")), "galaxy-s23");
         assert_eq!(name(&facts("", "", "kalama", "")), "galaxy-s23");
         // Xiaomi Mi A3 (laurel_sprout, SM6125 / trinket): model, codename with empty ro.soc.model, SoC, and platform.

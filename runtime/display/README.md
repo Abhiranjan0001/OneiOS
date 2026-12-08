@@ -87,7 +87,11 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   one, and the native one, which is the largest the panel has at its highest refresh rate. With `--takeover` (a
   session: system_server is gone) the panel is asked for the native mode in **every** takeover: the display's
   desired mode specs are read, their default mode replaced and their refresh ranges opened to that mode's rate,
-  and written back (`SurfaceControl.setDesiredDisplayModeSpecs`). Asked even when the panel is already in that
+  and written back (`SurfaceControl.setDesiredDisplayModeSpecs`; where that signature is gone, Android 17 / One UI 9,
+  a static overload on `SurfaceControl` or `DisplayControl` taking the specs, the specs and `false`, or an array of
+  specs with their `displayToken` set: the SM-S938U's One UI 9.0, emiliauh/OneiOS `df01af70`, ported 2026-12-08; the
+  line then says `via CLASS.setDesiredDisplayModeSpecs(2 args, array)`; `tests/TestModes.java` host-tests the three,
+  not booted). Asked even when the panel is already in that
   mode, because One UI can leave it at its native resolution with the refresh ranges capped at 60 Hz (Motion
   smoothness: Standard), which neither the size nor the mode id shows (ported 2026-11-25 from
   orumanayurpanjayat-ux/OneiOS `84cb2ef`, CREDITS.md). The native mode is told by its id, not only its size

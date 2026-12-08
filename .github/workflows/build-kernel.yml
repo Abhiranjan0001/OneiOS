@@ -6,105 +6,82 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: 'iOS profile to build'
+        description: iOS profile to build
         required: true
-        default: 'ios-27.2.1-24B156'
+        default: ios-27.2.1-24B156
       hosted_out:
-        description: 'HOSTED_OUT name'
+        description: Hosted build output name
         required: true
-        default: 's22plus'
+        default: s22plus
 
 jobs:
   build-kernel:
-    name: Build Kernel (${{ github.event.inputs.hosted_out || 's22plus' }})
-    runs-on: ubuntu-22.04
+    name: Build Kernel (${{ inputs.hosted_out || 's22plus' }})
+    runs-on: ubuntu-latest
     timeout-minutes: 120
-    
+    env:
+      ONEIOS_OS_PROFILE: ${{ inputs.profile || 'ios-27.2.1-24B156' }}
+      HOSTED_OUT: ${{ inputs.hosted_out || 's22plus' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
-       
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-       
-      - name: Install dependencies
+
+      - name: Validate build inputs
+        run: |
+          [[ "$HOSTED_OUT" =~ ^[0-9A-Za-z_-]+$ ]] || { echo "Invalid build output name"; exit 2; }
+          case "$ONEIOS_OS_PROFILE" in
+            ios-27.0.1-24A446|ios-27.2.1-24B156) ;;
+            *) echo "Unsupported iOS profile"; exit 2 ;;
+          esac
+
+      - name: Install Linux XNU build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            git cmake make clang lld \
-            flex bison autoconf automake libtool pkg-config \
-            python3 libdispatch-dev libblocksruntime-dev \
-            libkqueue-dev libpthread-workqueue-dev \
-            libssl-dev zlib1g-dev \
-            tcsh bc cpio bash
-          
-          # Install Rust
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-          source $HOME/.cargo/env
-          rustup target add aarch64-linux-android
-          
-          # Install Android NDK
-          mkdir -p $HOME/android-sdk
-          cd $HOME/android-sdk
-          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
-          unzip -q commandlinetools-linux-11076708_latest.zip -d cmdline-tools
-          mv cmdline-tools/cmdline-tools cmdline-tools/latest
-          echo "$HOME/android-sdk/cmdline-tools/latest/bin" >> $GITHUB_PATH
-          yes | cmdline-tools/latest/bin/sdkmanager --licenses
-          cmdline-tools/latest/bin/sdkmanager "ndk;28.2.13676358"
-          
-          # Setup NDK paths
-          echo "NDK=$HOME/android-sdk/ndk/28.2.13676358" >> $GITHUB_ENV
-          echo "ANDROID_NDK_ROOT=$HOME/android-sdk/ndk/28.2.13676358" >> $GITHUB_ENV
-          echo "ANDROID_NDK_HOME=$HOME/android-sdk/ndk/28.2.13676358" >> $GITHUB_ENV
-          echo "$HOME/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
+          # The legacy libdispatch-dev lacks DISPATCH_APPLY_AUTO used by the pinned ld64.
+          # The repository's toolchain bootstrap finds Ubuntu's Swift libdispatch.
+          sudo apt-get install -y --no-install-recommends \
+            clang-22 lld-22 llvm-22 git make cmake ninja-build python3 \
+            flex bison m4 autoconf automake libtool pkg-config bubblewrap \
+            libncurses-dev libbsd-dev uuid-dev swiftlang libblocksruntime-dev \
+            libssl-dev zlib1g-dev tcsh bc cpio
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+          rustup toolchain install 1.95.0 --profile minimal
+
+      - name: Check Swift dispatch and arm64e compiler support
+        run: |
+          swift_headers=/usr/libexec/swift/lib/swift
+          printf '%s\n' '#include <dispatch/dispatch.h>' 'void check(void) { dispatch_apply(1, DISPATCH_APPLY_AUTO, ^(size_t i) { (void)i; }); }' |
+            clang -I "$swift_headers" -fblocks -fsyntax-only -x c -
+          printf '%s\n' 'int oneios_pac_check;' |
+            clang -target arm64e-apple-ios27.0 -fptrauth-intrinsics -fptrauth-calls -fptrauth-returns -fsyntax-only -x c -
 
       - name: Build oneios-tool
-        run: |
-          source $HOME/.cargo/env
-          cd tools/oneios-tool
-          cargo build --release --bin oneios-tool
+        run: cargo +1.95.0 build --locked --release --manifest-path tools/oneios-tool/Cargo.toml --bin oneios-tool
 
-      - name: Build Kernel
+      - name: Build hosted kernel (without prelink)
         env:
-          ONEIOS_OS_PROFILE: ${{ github.event.inputs.profile || 'ios-27.2.1-24B156' }}
-          HOSTED_OUT: ${{ github.event.inputs.hosted_out || 's22plus' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          source $HOME/.cargo/env
-          export NDK=$HOME/android-sdk/ndk/28.2.13676358
-          export ANDROID_NDK_ROOT=$NDK
-          export ANDROID_NDK_HOME=$NDK
-          export PATH=$PATH:$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
-          
-          # Use oneios-tool directly
           ./tools/oneios-tool/target/release/oneios-tool kernel hosted-build \
             --root . \
-            --name ${{ github.event.inputs.hosted_out || 's22plus' }} \
-            --profile ${{ github.event.inputs.profile || 'ios-27.2.1-24B156' }} \
-            --jobs $(nproc) \
+            --name "$HOSTED_OUT" \
+            --profile "$ONEIOS_OS_PROFILE" \
+            --jobs "$(nproc)" \
             --crypto source
 
-      - name: Upload kernel artifact
+      - name: Upload hosted kernel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-${{ github.event.inputs.hosted_out || 's22plus' }}
+          name: kernel-${{ env.HOSTED_OUT }}
           path: |
-            out/kernel-hosted-${{ github.event.inputs.hosted_out || 's22plus' }}/kernel.kc
-            out/kernel-hosted-${{ github.event.inputs.hosted_out || 's22plus' }}/xnu.macho
-            out/kernel-hosted-${{ github.event.inputs.hosted_out || 's22plus' }}/xnu.macho.build.json
+            out/kernel-hosted-${{ env.HOSTED_OUT }}/xnu.macho
+            out/kernel-hosted-${{ env.HOSTED_OUT }}/xnu.macho.build.json
+          if-no-files-found: error
           retention-days: 30
 
       - name: Create release (on tag)
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v1
         with:
-          files: |
-            out/kernel-hosted-${{ github.event.inputs.hosted_out || 's22plus' }}/kernel.kc
-            out/kernel-hosted-${{ github.event.inputs.hosted_out || 's22plus' }}/xnu.macho
+          files: out/kernel-hosted-${{ env.HOSTED_OUT }}/xnu.macho
           generate_release_notes: true

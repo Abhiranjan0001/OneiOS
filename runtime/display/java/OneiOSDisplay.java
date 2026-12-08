@@ -6,6 +6,7 @@
 // release renamed is a fallback here, not a build error. The socket, the mapped frame and the copy
 // into the layer's buffers are native (src/jni.rs).
 
+import java.lang.reflect.Array;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 
@@ -323,32 +324,56 @@ public final class OneiOSDisplay {
 
     /**
      * Calls SurfaceControl.setDesiredDisplayModeSpecs(IBinder, specs) first (Android 14-16 / S24 Ultra unchanged).
-     * On NoSuchMethodException (Android 17 / One UI 9), falls back to declared (including non-public) 2-arg and
-     * 3-arg (trailing boolean=false) static overloads on SurfaceControl and DisplayControl (services.jar).
+     * On NoSuchMethodException (Android 17 / One UI 9), falls back to declared (including non-public) static
+     * overloads on SurfaceControl and DisplayControl (services.jar): (IBinder, specs), (IBinder, specs, boolean=false),
+     * then (IBinder, specs[]) with the specs' displayToken set to the display's token (the SM-S938U's One UI 9.0, SDK
+     * 37: emiliauh/OneiOS df01af70).
      */
     private static Object invokeSetDesiredDisplayModeSpecs(Class<?> binder, Object token, Object specs, String[] via) throws Exception {
         try {
             return SC.getMethod("setDesiredDisplayModeSpecs", binder, specs.getClass()).invoke(null, token, specs);
         } catch (NoSuchMethodException missing) {
             Class<?>[] targets = new Class<?>[]{SC, displayControl()};
-            Method m = findDesiredModeSpecsSetter(targets, binder, token, specs, 2);
-            if (m != null) {
-                via[0] = m.getDeclaringClass().getSimpleName() + "." + m.getName() + "(2 args)";
-                m.setAccessible(true);
-                return m.invoke(null, token, specs);
-            }
-            m = findDesiredModeSpecsSetter(targets, binder, token, specs, 3);
-            if (m != null) {
-                via[0] = m.getDeclaringClass().getSimpleName() + "." + m.getName() + "(3 args)";
-                m.setAccessible(true);
-                return m.invoke(null, token, specs, Boolean.FALSE);
-            }
+            Object set = setModeSpecsFallback(targets, binder, token, specs, via);
+            if (via[0] != null) return set;
             throw new NoSuchMethodException(missing.getMessage()
                 + "; discovered setDesiredDisplayModeSpecs: " + describeDesiredModeSpecsSetters(targets));
         }
     }
 
-    private static Method findDesiredModeSpecsSetter(Class<?>[] targets, Class<?> binder, Object token, Object specs, int arity) {
+    /**
+     * The fallback overloads of setDesiredDisplayModeSpecs on `targets`, in order: (token, specs), (token, specs,
+     * false), (token, {specs}) with specs.displayToken = token when the specs have that field. via[0] says which ran
+     * (null: none was found, nothing called). Package-private for tests/TestModes.java.
+     */
+    static Object setModeSpecsFallback(Class<?>[] targets, Class<?> binder, Object token, Object specs, String[] via) throws Exception {
+        Method m = findDesiredModeSpecsSetter(targets, binder, token, specs, 2, false);
+        if (m != null) {
+            via[0] = m.getDeclaringClass().getSimpleName() + "." + m.getName() + "(2 args)";
+            m.setAccessible(true);
+            return m.invoke(null, token, specs);
+        }
+        m = findDesiredModeSpecsSetter(targets, binder, token, specs, 3, false);
+        if (m != null) {
+            via[0] = m.getDeclaringClass().getSimpleName() + "." + m.getName() + "(3 args)";
+            m.setAccessible(true);
+            return m.invoke(null, token, specs, Boolean.FALSE);
+        }
+        m = findDesiredModeSpecsSetter(targets, binder, token, specs, 2, true);
+        if (m != null) {
+            via[0] = m.getDeclaringClass().getSimpleName() + "." + m.getName() + "(2 args, array)";
+            try {
+                specs.getClass().getField("displayToken").set(specs, token);
+            } catch (NoSuchFieldException older) { /* specs before Android 17 have no displayToken */ }
+            Object one = Array.newInstance(specs.getClass(), 1);
+            Array.set(one, 0, specs);
+            m.setAccessible(true);
+            return m.invoke(null, token, one);
+        }
+        return null;
+    }
+
+    private static Method findDesiredModeSpecsSetter(Class<?>[] targets, Class<?> binder, Object token, Object specs, int arity, boolean array) {
         for (Class<?> cls : targets) {
             if (cls == null) continue;
             for (Method m : cls.getDeclaredMethods()) {
@@ -357,7 +382,8 @@ public final class OneiOSDisplay {
                 Class<?>[] p = m.getParameterTypes();
                 if (p.length != arity) continue;
                 boolean ok0 = token != null ? p[0].isInstance(token) : p[0].isAssignableFrom(binder);
-                if (!ok0 || !p[1].isInstance(specs)) continue;
+                boolean ok1 = array ? p[1].isArray() && p[1].getComponentType().isInstance(specs) : p[1].isInstance(specs);
+                if (!ok0 || !ok1) continue;
                 if (arity == 3 && p[2] != boolean.class && p[2] != Boolean.class) continue;
                 return m;
             }

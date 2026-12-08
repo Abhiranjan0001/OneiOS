@@ -1,4 +1,4 @@
-# Devices and forks (2026-12-07)
+# Devices and forks (2026-12-08)
 
 One project, many phones. This file maps every known OneiOS device fork: what runs where,
 what already flowed back into `main`, and what is still fork-only. Status as of 2026-12-07;
@@ -7,6 +7,17 @@ fork contents move fast and this file will go stale — the dates say when it wa
 Our own target stays the rooted Galaxy S24 Ultra (the owner's SM-S928B, SM8650; every SM-S928 model, the Canadian
 SM-S928W too, takes the same path: `docs/hardware.md` 7h, "The S24 Ultra's models"); everything below is
 judged by what it teaches `main` or what runs on more phones without breaking the S24 Ultra.
+
+## S25 Ultra / S26 Ultra fork review (2026-12-08, `port/s25u-s26u-fork-review`)
+
+Host-tested only, not booted; no S24 Ultra default changed. Details: [s25.md](s25.md) "Fork review of 2026-12-08",
+[s26.md](s26.md) "S26 Ultra row: hz=60 and One UI's CPU ceilings".
+
+| Repository | Head | What it adds since 2026-12-07 | This pass |
+|---|---|---|---|
+| [`emiliauh/OneiOS`](https://github.com/emiliauh/OneiOS) `feat/s25u-gaps-and-bridges` | `01b5b4ea` | `7eb03446` (cell, IPv6, `XHDB`, keystore passcode), `285f0cde` (clang-21 build), `df01af70` (SM-S938U Boot 1 fixes), `01b5b4ea` (hunk counts) | **Taken:** Android 17 array overload of `setDesiredDisplayModeSpecs` (`df01af70`). **Deferred:** `biomed`/`modelcatalogd` disables with `0125`'s `.` shorthand (kernel rebuild; the S25 Ultra's command line is ~1000/1023 bytes, now guarded by `host_rows_leave_boot_args_room`). **Not taken:** idle `uclamp` hold, lock-free map releases, `virtio_gpu` lock split (all phones: owner A/B), `TorchWorker`/`setCallback`, `corner-radius=19`, cell/`XHDB`/passcode, build fixes |
+| [`YMGPwcca/OneiOS`](https://github.com/YMGPwcca/OneiOS) `integration/sm8850-upstream` | `769c2d8d` | physical SM-S948B sessions of upstream's runtime (2026-12-07): guest ready, Metal, in-place return; 91.1 C CPU with stock ceilings | **Taken:** `galaxy-s26-ultra` row `hz=60`, `clocks-top=oneui`. **Not taken:** 80 % CPU ceiling (no key), 180 s deadline + thermal guard, `display.rs` KMS completion counting, `perf/sm8850-stable60` and `r7/candidate-readiness` (C-runtime and qualification tooling) |
+| `DriftCore647/OneiOS-S25-Ultra`, `denis0001-dev/OneiOS-S25-Ultra` | `30364869`, `2214cf14` | nothing new | already ported |
 
 ## Fork census & S25 Ultra backport pass (2026-12-07)
 
