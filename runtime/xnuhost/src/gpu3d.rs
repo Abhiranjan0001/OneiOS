@@ -75,6 +75,25 @@ pub trait Gpu3d: Send + Sync {
         size: u64,
         entries: &[Entry],
     ) -> Result<(), Errno>;
+    /// Only the KGSL renderer supports preparing dma-bufs outside the command lane.
+    /// Preparation must not touch resource tables, context state, or the renderer.
+    fn prepare_guest_blob(&self, _entries: &[Entry]) -> Option<Vec<Chunk>> {
+        None
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn commit_guest_blob(
+        &self,
+        _ctx: u32,
+        _res: u32,
+        _mem: u32,
+        _flags: u32,
+        _blob_id: u64,
+        _size: u64,
+        _entries: &[Entry],
+        _chunks: Vec<Chunk>,
+    ) -> Result<(), Errno> {
+        Err(Errno(libc::EOPNOTSUPP))
+    }
     /// Where a host blob is in the pool the guest knows (/arm-io/virtio-gpu drm-host-pool), and how to cache it.
     fn map_blob(&self, res: u32) -> Result<(u64, u32), Errno>;
     fn attach(&self, ctx: u32, res: u32, attach: bool) -> Result<(), Errno>;

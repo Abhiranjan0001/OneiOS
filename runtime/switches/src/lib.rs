@@ -1040,6 +1040,8 @@ pub const KEYS: &[Key] = &[
     int("thermal-cap-dwell-ms", 0, 600000),
     int("thermal-cap-uclamp-max", 0, 1023),
     int("gpu-anim-hold-ms", 0, 10000),
+    flag("s26-gpu-refresh-budget"),
+    flag("s26-gpu-blob-prep"),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
     key("host-device", Kind::Text { max_len: 32 }),

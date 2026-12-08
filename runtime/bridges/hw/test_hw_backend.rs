@@ -81,6 +81,8 @@ fn host_device() {
                     | "session-mode"
                     | "wifi"
                     | "gpu-level"
+                    | "s26-gpu-refresh-budget"
+                    | "s26-gpu-blob-prep"
                     | "ram-gpu-reserve"
                     | "ram-tasks"
                     | "ram-tasks-awake"
@@ -111,6 +113,11 @@ fn host_device() {
                 "{v}"
             );
         }
+    }
+    for e in t {
+        let is_ultra = e.name == "galaxy-s26-ultra";
+        assert_eq!(e.config.contains(&"s26-gpu-refresh-budget=1"), is_ultra, "{}", e.name);
+        assert_eq!(e.config.contains(&"s26-gpu-blob-prep=1"), is_ultra, "{}", e.name);
     }
     // The home device (S24 Ultra): Boot 15k/15l stable defaults + Boot11-proved fast-first / core_ctl pins.
     assert!(

@@ -510,6 +510,16 @@ impl Policy {
         }
     }
 
+    /// Use the guest's refresh when no explicit work-interval deadline is available.
+    pub fn set_refresh_budget(&mut self, hz: u32) -> bool {
+        if !(24..=240).contains(&hz) {
+            return false;
+        }
+        self.budget_us = (1_000_000 + hz / 2) / hz;
+        self.slow_budget_us = self.budget_us.max(16_667);
+        true
+    }
+
     /// Enables the 3-tier `Governor <-> Mid <-> Top` ladder using hardware ratio `mid_hw_x16` (`top_hz / mid_hz * 16`).
     /// Disabled automatically when `down_at_bottom` (`gpu-down=bottom`) is active.
     pub fn configure_mid(&mut self, mid_hw_x16: u32) {
