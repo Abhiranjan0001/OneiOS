@@ -8,6 +8,29 @@ public final class TestModes {
         if (!ok) { failures++; System.out.println("FAIL " + what); }
     }
 
+    // Stand-ins for DesiredDisplayModeSpecs and the SurfaceControl / DisplayControl of two Android releases.
+    public static final class FakeSpecs {
+        public Object displayToken;
+    }
+
+    static final class Android16 {
+        static int calls;
+
+        static boolean setDesiredDisplayModeSpecs(Object token, FakeSpecs specs) {
+            calls++;
+            return true;
+        }
+    }
+
+    static final class Android17 {
+        static FakeSpecs[] got;
+
+        static boolean setDesiredDisplayModeSpecs(Object token, FakeSpecs[] specs) {
+            got = specs;
+            return true;
+        }
+    }
+
     public static void main(String[] args) {
         // the S24 Ultra's kind of list: three sizes, several rates each; One UI at FHD+ (id 5)
         int[] ids = {1, 2, 3, 4, 5, 6, 7}, w = {1440, 1440, 1440, 1080, 1080, 720, 1080}, h = {3120, 3120, 3120, 2340, 2340, 1560, 2340},
@@ -47,6 +70,26 @@ public final class TestModes {
               && OneiOSDisplay.dataspace("scrgb-linear") == 406913024 && OneiOSDisplay.dataspace("rec709") == -2, "dataspace names");
         check(OneiOSDisplay.colourModeName(9).equals("DISPLAY_P3") && OneiOSDisplay.colourModeName(0).equals("NATIVE")
               && OneiOSDisplay.colourModeName(42).equals("42"), "colour mode names");
+        // setDesiredDisplayModeSpecs' fallbacks (Android 17 / One UI 9: an array of specs with displayToken set)
+        try {
+            Object token = new Object();
+            FakeSpecs specs = new FakeSpecs();
+            String[] via = new String[1];
+            Object set = OneiOSDisplay.setModeSpecsFallback(new Class<?>[]{Android17.class}, Object.class, token, specs, via);
+            check("Android17.setDesiredDisplayModeSpecs(2 args, array)".equals(via[0]) && Boolean.TRUE.equals(set)
+                  && Android17.got != null && Android17.got.length == 1 && Android17.got[0] == specs && specs.displayToken == token,
+                  "Android 17: the array overload, displayToken set");
+            FakeSpecs older = new FakeSpecs();
+            via[0] = null;
+            set = OneiOSDisplay.setModeSpecsFallback(new Class<?>[]{null, Android16.class, Android17.class}, Object.class, token, older, via);
+            check("Android16.setDesiredDisplayModeSpecs(2 args)".equals(via[0]) && Boolean.TRUE.equals(set) && Android16.calls == 1
+                  && older.displayToken == null, "a (token, specs) overload first, displayToken untouched");
+            via[0] = null;
+            set = OneiOSDisplay.setModeSpecsFallback(new Class<?>[]{String.class}, Object.class, token, new FakeSpecs(), via);
+            check(via[0] == null && set == null, "no overload: nothing called");
+        } catch (Exception e) {
+            check(false, "setModeSpecsFallback threw " + e);
+        }
         System.out.println("display mode tests: " + checks + " checks, " + failures + " failed");
         System.exit(failures == 0 ? 0 : 1);
     }

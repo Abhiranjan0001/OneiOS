@@ -1594,8 +1594,10 @@ fn host_device() {
     assert_eq!(c.session_mode, SessionMode::Takeover);
     assert!(c.touch_exclusive);
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms, c.sensors_hz), (Some(448), 120_000, 20));
+    // hz=60 and One UI's CPU ceilings (YMGPwcca/OneiOS integration/sm8850-upstream, the SM-S948B sessions of 2026-12-07).
+    assert!(c.hz == 60 && c.clocks_top_oneui);
     assert!(
-        c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000")
+        c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, hz=60, clocks-top=oneui")
             && c.host_line.contains("ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"),
         "{}",
         c.host_line
@@ -1611,6 +1613,8 @@ fn host_device() {
     c.sensors_hz = 50;
     c.ram_session_reserve = off.ram_session_reserve;
     c.ram_fit = off.ram_fit;
+    c.hz = off.hz;
+    c.clocks_top_oneui = false;
     c.thermal_cap_uclamp_max = None;
     c.thermal_cap_dwell_ms = 0;
     c.boot_args = off.boot_args.clone();
@@ -1828,6 +1832,45 @@ fn host_info_line(rig: &HostRig, props: &str, device: Option<&str>) -> String {
         Ok(Some(Ok(line))) => line,
         _ => "refused".to_owned(),
     }
+}
+
+/// Every host row leaves room in the current kernel command line for the session's arguments and one diagnostic
+/// switch. The tail mirrors the 2026-12-07 SM-S938B v0.1.64 session (issue #121). That session nearly filled the legacy
+/// 1024-byte buffer; the current hosted kernel supports 4096 bytes and legacy trimming has its own tests.
+#[test]
+fn host_rows_leave_boot_args_room() {
+    const SWITCH_ROOM: usize = 40;
+    let dir = testdir("host-room");
+    let image = image_set(&dir, "host-image");
+    let root = dir.join("host-root");
+    fs::create_dir_all(&root).unwrap();
+    let meminfo = dir.join("host-meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: root.to_str().unwrap().into() };
+    for entry in bhw::host_table() {
+        let c = rig.finish(None, Some(entry.name), None).unwrap();
+        let mut args = c.boot_args.clone();
+        timebase_boot_arg(&mut args, BOOT_ARGS_SIZE, 19_200_000).unwrap();
+        let mode = c.display_mode(None);
+        display_boot_args(&mut args, BOOT_ARGS_SIZE, c.scale, mode.hz, c.display_format, c.display_ack_send).unwrap();
+        add_boot_args(
+            &mut args,
+            BOOT_ARGS_SIZE,
+            "oneios-pen=1 oneios-motion=15 oneios-als-spu=1 oneios-audio-latency=682 droidvm-vt-paravirt=1",
+        )
+        .unwrap();
+        for daemon in ["wifip2pd", "airplayd", "cameracaptured"] {
+            boot_args_hide_vmm_add(&mut args, BOOT_ARGS_SIZE, daemon).unwrap();
+        }
+        assert!(
+            args.len() + 1 + SWITCH_ROOM < BOOT_ARGS_SIZE,
+            "{}: {} of {} bytes with the session's words, under {SWITCH_ROOM} left for a test boot's switch: {args}",
+            entry.name,
+            args.len(),
+            BOOT_ARGS_SIZE - 1
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2055,7 +2098,7 @@ fn session_mode() {
     );
     assert_eq!(
         host_info_line(&rig, &s26, None),
-        "host-info: device=galaxy-s26-ultra takeover=yes (matched by ro.product.model=SM-S948B)"
+        "host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S948B)"
     );
     assert_eq!(
         host_info_line(&rig, &s25u, None),
@@ -2083,7 +2126,7 @@ fn session_mode() {
         .starts_with("host-info: device=none takeover=no (host-device=none: detection off; read: "));
     assert_eq!(
         host_info_line(&rig, &pixel, Some("galaxy-s26-ultra")),
-        "host-info: device=galaxy-s26-ultra takeover=yes (host-device=galaxy-s26-ultra (forced))"
+        "host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui (host-device=galaxy-s26-ultra (forced))"
     );
     assert_eq!(host_info_line(&rig, &s24, Some("pixel-11")), "refused");
     let missing = dir.join("no-such.props");
