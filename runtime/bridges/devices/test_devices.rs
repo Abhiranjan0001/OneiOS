@@ -14,7 +14,7 @@ use crate::proto::actuator::{oa_period, OaState, OA_IMPACT, OA_NONE, OA_STOP, OA
 use crate::proto::*;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use xh_core::bytes::le;
 use xh_core::mmio::MmioDevice;
@@ -89,6 +89,15 @@ impl Guest {
     }
 }
 
+/// A bridge registers itself as the sole active bridge for host-to-guest requests.
+/// Keep the guard alive with its guest so concurrent tests cannot replace that registration.
+fn bridge_guest(spi: u32, config: BridgeConfig) -> (MutexGuard<'static, ()>, Guest) {
+    static ACTIVE_TEST_BRIDGE: Mutex<()> = Mutex::new(());
+    let active = ACTIVE_TEST_BRIDGE.lock().unwrap_or_else(PoisonError::into_inner);
+    let dev = bridge_dev::create(0, spi, config).expect("the bridge is created");
+    (active, Guest::up(dev, 2, 0))
+}
+
 // ---- a fake radio --------------------------------------------------------------------------------
 #[derive(Default)]
 struct Radio {
@@ -145,8 +154,7 @@ fn bridge_device() {
         bt_address_path: Some(address),
         ..BridgeConfig::default()
     };
-    let dev = bridge_dev::create(0, 40, config).unwrap();
-    let mut g = Guest::up(dev.clone(), 2, 0);
+    let (_active, mut g) = bridge_guest(40, config);
     assert!(g.drv.read(0x008) == OB_VIRTIO_DEVICE_ID && g.drv.read(0x100) == OB_PROTO_VERSION);
     let r = || radio.lock().unwrap();
     let hci = || made.lock().unwrap().clone().unwrap();
@@ -283,8 +291,8 @@ fn bridge_native_impacts() {
     let m = || motor.lock().unwrap();
     let haptic = Arc::new(Haptic::open_backend(backend).unwrap());
     assert!(haptic.impacts_available());
-    let dev = bridge_dev::create(0, 41, BridgeConfig { haptic: Some(Arc::clone(&haptic)), ..BridgeConfig::default() });
-    let mut g = Guest::up(dev.unwrap(), 2, 0);
+    let (_active, mut g) =
+        bridge_guest(41, BridgeConfig { haptic: Some(Arc::clone(&haptic)), ..BridgeConfig::default() });
     g.post1(OB_QUEUE_RX, 1, OB_MAX_MESSAGE, true);
     g.send_message(OB_CH_CONTROL, OB_CTL_HELLO, &ObCtlHello { version: OB_PROTO_VERSION, channels: 0 }.to_bytes());
     assert_eq!(g.reap(OB_QUEUE_RX), Some((ObHeader::SIZE + ObCtlHelloExt::SIZE) as u32));
@@ -379,9 +387,8 @@ fn bridge_battery() {
         ..crate::battery::Options::default()
     };
     let battery = Arc::new(crate::battery::Battery::open(&options).unwrap());
-    let dev =
-        bridge_dev::create(0, 42, BridgeConfig { battery: Some(Arc::clone(&battery)), ..BridgeConfig::default() });
-    let mut g = Guest::up(dev.unwrap(), 2, 0);
+    let (_active, mut g) =
+        bridge_guest(42, BridgeConfig { battery: Some(Arc::clone(&battery)), ..BridgeConfig::default() });
     for i in 1..5 {
         g.post1(OB_QUEUE_RX, i, OB_MAX_MESSAGE, true);
     }
@@ -435,9 +442,8 @@ fn bridge_brightness() {
         ..crate::brightness::Options::default()
     };
     let bright = Arc::new(crate::brightness::Bright::open(&options).unwrap());
-    let dev =
-        bridge_dev::create(0, 41, BridgeConfig { brightness: Some(Arc::clone(&bright)), ..BridgeConfig::default() });
-    let mut g = Guest::up(dev.unwrap(), 2, 0);
+    let (_active, mut g) =
+        bridge_guest(41, BridgeConfig { brightness: Some(Arc::clone(&bright)), ..BridgeConfig::default() });
     for i in 1..3 {
         g.post1(OB_QUEUE_RX, i, OB_MAX_MESSAGE, true);
     }
@@ -771,9 +777,8 @@ fn bridge_advertises_only_a_ready_keystore_and_returns_framing_errors() {
     let (host, helper) = fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
     fd::send_with_fds(helper.as_fd(), &[IoSlice::new(KEYSTORE_READY)], &[], libc::MSG_NOSIGNAL).unwrap();
     let link = Link::connect(host, Duration::from_secs(1)).unwrap();
-    let dev =
-        bridge_dev::create(0, 40, BridgeConfig { keystore: Some(link.endpoint()), ..BridgeConfig::default() }).unwrap();
-    let mut guest = Guest::up(dev, 2, 0);
+    let (_active, mut guest) =
+        bridge_guest(40, BridgeConfig { keystore: Some(link.endpoint()), ..BridgeConfig::default() });
     let hello = ObCtlHello { version: OB_PROTO_VERSION, channels: 0 }.to_bytes();
 
     guest.post1(OB_QUEUE_RX, 1, OB_MAX_MESSAGE, true);
@@ -818,9 +823,7 @@ fn bridge_oslog_streams_and_rotates() {
     let sink = Arc::new(OsLogSink::open(&log_path, 32).unwrap());
     assert_eq!(std::fs::read_to_string(&prev_path).unwrap(), "previous boot line\n");
 
-    let dev =
-        bridge_dev::create(0, 43, BridgeConfig { oslog: Some(Arc::clone(&sink)), ..BridgeConfig::default() }).unwrap();
-    let mut g = Guest::up(dev, 2, 0);
+    let (_active, mut g) = bridge_guest(43, BridgeConfig { oslog: Some(Arc::clone(&sink)), ..BridgeConfig::default() });
     g.post1(OB_QUEUE_RX, 1, OB_MAX_MESSAGE, true);
     g.send_message(OB_CH_CONTROL, OB_CTL_HELLO, &ObCtlHello { version: OB_PROTO_VERSION, channels: 0 }.to_bytes());
     assert_eq!(g.reap(OB_QUEUE_RX), Some(16));
