@@ -45,6 +45,13 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > without an A/B phone boot comparing `frame:`, `touch:`, and `thermal:` lines. Passing host tests does not justify
 > flipping a hardware default unbooted.
 
+> **Performance and reliability improvements ship enabled on update (2026-12-08).** Put improvements and fixes
+> in the applicable shipping device/backend defaults rather than leaving them opt-in indefinitely. Existing installs
+> should pick up the new behavior with the runtime update, without a new setting or image rebuild unless the change
+> actually requires one. Preserve explicit user settings; keep an off switch or documented rollback for higher-risk
+> changes, and report the devices and validation level. Scope device-specific changes to the appropriate profile.
+> Keep the S24 Ultra phone-validation rule above and do not relax thermal or recovery safeguards.
+
 > **Owner approval before disabling capabilities or downgrading backends (2026-11-29).** Never disable a working
 > capability flag (`supportsExtendedXR10Formats`, etc.) or revert a release backend (`metal2vulkan-rt` -> legacy
 > `624bab3`) as a stopgap without asking the owner first. `scripts/release/release.sh` defaults to `metal2vulkan-rt` and

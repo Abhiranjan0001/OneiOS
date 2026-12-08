@@ -658,7 +658,7 @@ impl Session {
             // The GPU's level and priorities (gpu3d_kgsl, drm2kgsl patch 0008; docs/gpu.md 2.2b) read these.
             std::env::set_var("ONEIOS_GPU_LEVEL", config.gpu_level.as_str());
             let ultra = config.host.is_some_and(|h| h.0.name == "galaxy-s26-ultra");
-            // Explicit opt-ins: preserve every profile's default, including the S26 Ultra's.
+            // Device defaults and user overrides affect only the S26 Ultra profile.
             let hz = if ultra && config.s26_gpu_refresh_budget { self.fb.2 } else { 0 };
             crate::gpu3d_kgsl::set_refresh_budget(hz);
             std::env::set_var("ONEIOS_GPU_KGSL_UI_RB", if config.gpu_kgsl_ui_rb { "1" } else { "0" });

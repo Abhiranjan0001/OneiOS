@@ -1988,6 +1988,12 @@ impl Config {
         take!(self, image, "gpu-anim-hold-ms", gpu_anim_hold_ms);
         take!(self, image, "s26-gpu-refresh-budget", s26_gpu_refresh_budget);
         take!(self, image, "s26-gpu-blob-prep", s26_gpu_blob_prep);
+        if !self.given("s26-gpu-refresh-budget") && !image.given("s26-gpu-refresh-budget") {
+            self.s26_gpu_refresh_budget = device.s26_gpu_refresh_budget;
+        }
+        if !self.given("s26-gpu-blob-prep") && !image.given("s26-gpu-blob-prep") {
+            self.s26_gpu_blob_prep = device.s26_gpu_blob_prep;
+        }
         if !self.given("gpu-anim-hold-ms") && !image.given("gpu-anim-hold-ms") && device.given("gpu-anim-hold-ms") {
             self.gpu_anim_hold_ms = device.gpu_anim_hold_ms;
         }
@@ -2669,6 +2675,8 @@ impl Config {
             | "thermal-cap-uclamp-max"
             | "display-ack"
             | "gpu-anim-hold-ms"
+            | "s26-gpu-refresh-budget"
+            | "s26-gpu-blob-prep"
             | "cpu-ui-hold-ms"
             | "pen"
             | "encoder"
@@ -2798,6 +2806,8 @@ fn device_key(key: &str) -> bool {
             | "thermal-cap-uclamp-max"
             | "display-ack"
             | "gpu-anim-hold-ms"
+            | "s26-gpu-refresh-budget"
+            | "s26-gpu-blob-prep"
             | "cpu-ui-hold-ms"
             | "hz"
             | "width"

@@ -1596,6 +1596,13 @@ fn host_device() {
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms, c.sensors_hz), (Some(448), 120_000, 20));
     // hz=60 and One UI's CPU ceilings (YMGPwcca/OneiOS integration/sm8850-upstream, the SM-S948B sessions of 2026-12-07).
     assert!(c.hz == 60 && c.clocks_top_oneui);
+    assert_eq!(c.gpu_level, GpuLevel::Deadline);
+    assert!(c.s26_gpu_refresh_budget && c.s26_gpu_blob_prep);
+    let fallback = rig
+        .finish_sets(Some(&props), None, &["gpu-level=hold", "s26-gpu-refresh-budget=0", "s26-gpu-blob-prep=0"])
+        .unwrap();
+    assert_eq!(fallback.gpu_level, GpuLevel::Hold);
+    assert!(!fallback.s26_gpu_refresh_budget && !fallback.s26_gpu_blob_prep);
     assert!(
         c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, hz=60, clocks-top=oneui")
             && c.host_line.contains("ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"),
@@ -1608,6 +1615,8 @@ fn host_device() {
     c.touch_exclusive = false;
     c.display_ack_send = false;
     c.gpu_level = GpuLevel::Deadline;
+    c.s26_gpu_refresh_budget = false;
+    c.s26_gpu_blob_prep = false;
     c.gpu_anim_hold_ms = 0;
     c.cpu_ui_hold_ms = 0;
     c.sensors_hz = 50;
@@ -1623,6 +1632,7 @@ fn host_device() {
     let props = host_props(&dir, "s26", "SC-51G", "SM8850");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s26") && c.panel_fallback == Some(PanelMode { width: 1080, height: 2340, hz: 120 }));
+    assert!(!c.s26_gpu_refresh_budget && !c.s26_gpu_blob_prep);
     assert_eq!((c.width, c.height, c.scale, c.hz), (1179, 2556, 3, 120));
     assert_eq!((c.artwork_subtype, c.corner_radius), (2556, 39));
     assert_eq!(c.session_mode, SessionMode::Takeover);
