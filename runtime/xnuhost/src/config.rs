@@ -967,6 +967,8 @@ pub struct Config {
     pub host_root: String,
     pub host: Option<Host>,
     pub host_line: String,
+    // The camera CPU-spin workaround is not safe to infer from an SM8650/board fallback.
+    s24_camera_spin_host: bool,
     /// Non-fatal warnings collected while reading `xnuhost.conf` files (unknown keys, malformed lines): logged at start
     /// instead of refusing to boot the image.
     pub conf_warnings: Vec<String>,
@@ -1335,6 +1337,7 @@ impl Config {
             host_root: String::new(),
             host: None,
             host_line: String::new(),
+            s24_camera_spin_host: false,
             conf_warnings: Vec::new(),
         }
     }
@@ -2504,6 +2507,7 @@ impl Config {
             self.host_root = image.host_root.clone();
         }
         self.host = None;
+        self.s24_camera_spin_host = false;
         let (entry, facts, why) =
             bhw::host_choose(&self.host_device, &self.host_props, &self.host_root).map_err(|why| {
                 ConfigError::new(format!("{why} (host-device: auto, none or one of {})", bhw::host_names()))
@@ -2539,6 +2543,7 @@ impl Config {
             return Ok((device, auto_backend));
         };
         self.host = Some(Host(entry));
+        self.s24_camera_spin_host = entry.name == "galaxy-s24-ultra" && facts.model.eq_ignore_ascii_case("SM-S928B");
         let mut taken = Vec::new();
         for pair in entry.config.iter() {
             let bad = |what: &str| ConfigError::new(format!("host table: {}: {pair} is {what}", entry.name));
@@ -2598,6 +2603,21 @@ impl Config {
             }
             None => format!("host-info: device=none takeover=no ({why}; read: {})", bhw::host_describe(&facts)),
         })
+    }
+
+    /// Work around the camera daemon retrying missing Metal pipelines, only on the tested SM-S928B / 24B156
+    /// 3D Takeover/DRM path. Reuse the kernel's pre-launchd list. Never truncate a label or make boot fail.
+    pub fn apply_s24_camera_workaround(&mut self, build: Option<&str>, have_3d: bool, size: usize) -> bool {
+        if !self.s24_camera_spin_host
+            || build != Some("24B156")
+            || !have_3d
+            || self.session_mode != SessionMode::Takeover
+            || self.display != DisplayBackend::Drm
+            || self.legacy_boot_args
+        {
+            return false;
+        }
+        camera_workaround_boot_args(&mut self.boot_args, size)
     }
 
     /// Whether the session reads the side keys: every session does; only the bench preview's grab (touch-exclusive=1
@@ -2928,6 +2948,39 @@ pub fn add_boot_args(args: &mut String, size: usize, add: &str) -> Result<(), No
         }
     }
     Ok(())
+}
+
+/// Append one label to the effective hosted-0125 list, without replacing a user's other labels.
+fn camera_workaround_boot_args(args: &mut String, size: usize) -> bool {
+    const CAMERA: &str = "com.apple.cameracaptured";
+    const ADD: &str = "oneios-disable-jobs-add";
+    let has_camera = |list: &str| list.split(',').any(|label| label == CAMERA);
+    if args.split_ascii_whitespace().find_map(|w| w.strip_prefix("oneios-enable-jobs=")).is_some_and(has_camera) {
+        // 0044 re-enables the persisted launchd entry. Do not auto-disable it again in 0125.
+        return false;
+    }
+    if let Some((start, word)) = args.match_indices(ADD).find_map(|(start, _)| {
+        if start != 0 && !args.as_bytes()[start - 1].is_ascii_whitespace() {
+            return None;
+        }
+        let word = args[start..].split_ascii_whitespace().next()?;
+        boot_arg_named(word, ADD).then_some((start, word))
+    }) {
+        let Some((_, list)) = word.split_once('=') else { return false };
+        if list == "-" || has_camera(list) {
+            return false;
+        }
+        let sep = if list.is_empty() || list.ends_with(',') { "" } else { "," };
+        // hosted 0125 reads the added labels into a 512-byte C buffer (including the NUL).
+        if list.len() + sep.len() + CAMERA.len() >= 512 || args.len() + sep.len() + CAMERA.len() >= size {
+            return false;
+        }
+        let end = start + word.len();
+        args.insert_str(end, &format!("{sep}{CAMERA}"));
+        true
+    } else {
+        append_arg(args, size, &format!("{ADD}={CAMERA}")).is_ok()
+    }
 }
 
 /// Whether `args` has `name=` as a word's start (at the start of the text or after a space).
