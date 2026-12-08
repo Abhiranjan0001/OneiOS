@@ -17,7 +17,7 @@ on:
 jobs:
   build-kernel:
     name: Build Kernel (${{ github.event.inputs.hosted_out || 's22plus' }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 120
     
     steps:
@@ -30,7 +30,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            git cmake make clang-11 lld-11 \
+            git cmake make clang lld \
             flex bison autoconf automake libtool pkg-config \
             python3 libdispatch-dev libblocksruntime-dev \
             libkqueue-dev libpthread-workqueue-dev \
@@ -76,7 +76,7 @@ jobs:
           export ANDROID_NDK_HOME=$NDK
           export PATH=$PATH:$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
           
-          # Use oneios-tool directly (what build-hosted.sh does internally)
+          # Use oneios-tool directly
           ./tools/oneios-tool/target/release/oneios-tool kernel hosted-build \
             --root . \
             --name ${{ github.event.inputs.hosted_out || 's22plus' }} \
