@@ -306,6 +306,32 @@ pub const TABLE: &[HostDevice] = &[
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: true,
     },
+    HostDevice {
+        name: "galaxy-s22-plus",
+        label: "Galaxy S22+ (SM-S906, SM8450)",
+        models: &["SM-S906"],
+        devices: &["g0q"],
+        socs: &["SM8450"],
+        platforms: &["taro"],
+        config: &[
+            "panel-fallback=1080x2340@120",
+            "corner-radius=101",
+            "gpu=auto",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "session-mode=hosted",
+            "display-ack=send",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
+            "cpu-ui-hold-ms=250",
+            "sensors-hz=20",
+            "thermal-cap-uclamp-max=448",
+            "thermal-cap-dwell-ms=120000",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+        takeover: false,
+    },
 ];
 
 /// What was read (an empty string: not there).

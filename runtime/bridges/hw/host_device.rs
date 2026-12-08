@@ -542,6 +542,37 @@ static TABLE: [HostDevice; 10] = [
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: true,
     },
+    // Galaxy S22+ (Snapdragon 8 Gen 1 / SM8450; live device extraction 2026-12-06). [F] SM-S906*, g0q, SM8450, platform taro.
+    // Kernel 5.10 non-GKI (no /dev/udmabuf), Adreno 730v2 (gen7-0-1), 1080x2340@120 panel.
+    // CPU: 1x X2 + 3x A710 + 4x A510, all Arm 0x41 -> topology rule makes A510 cluster E, rest P.
+    // Root: temporal (GhostLock/DFRoot + KernelSU samsung-v2.2 LKM), SELinux Enforcing.
+    // Risk: kernel.panic_on_rcu_stall=1, softdog.soft_panic=1 -> must leave a little core free for RCU.
+    HostDevice {
+        name: "galaxy-s22-plus",
+        label: "Galaxy S22+ (SM-S906, SM8450)",
+        models: &["SM-S906"],
+        devices: &["g0q"],
+        socs: &["SM8450"],
+        platforms: &["taro"],
+        config: &[
+            "panel-fallback=1080x2340@120",
+            "corner-radius=101",
+            "gpu=auto",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "session-mode=hosted",
+            "display-ack=send",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
+            "cpu-ui-hold-ms=250",
+            "sensors-hz=20",
+            "thermal-cap-uclamp-max=448",
+            "thermal-cap-dwell-ms=120000",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+        takeover: false,
+    },
 ];
 
 /// The table, in match order (the home device first).
