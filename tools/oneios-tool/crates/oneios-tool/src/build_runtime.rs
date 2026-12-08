@@ -159,7 +159,20 @@ impl Build {
                 .map_err(io::Error::other)?;
             d8.env("JAVA_HOME", jdk).env("PATH", path);
         }
-        checked(d8.args(["--release", "--min-api", "30", "--output"]).arg(dex).arg(classes.join("OneiOSDisplay.class")))
+        // Keep the whole output of javac: nested helper types belong in the
+        // same D8 invocation for nestmate and lambda desugaring.
+        let mut inputs = Vec::new();
+        for entry in fs::read_dir(&classes)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() && entry.path().extension() == Some(std::ffi::OsStr::new("class")) {
+                inputs.push(entry.path());
+            }
+        }
+        inputs.sort();
+        if !inputs.iter().any(|path| path == &classes.join("OneiOSDisplay.class")) {
+            return Err(io::Error::other("javac produced no OneiOSDisplay.class"));
+        }
+        checked(d8.args(["--release", "--min-api", "30", "--output"]).arg(dex).args(inputs))
     }
 
     fn strip(&self, src: &Path, dest: &Path) -> io::Result<()> {
