@@ -86,7 +86,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
-static TABLE: [HostDevice; 10] = [
+static TABLE: [HostDevice; 11] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -512,6 +512,35 @@ static TABLE: [HostDevice; 10] = [
             "sensors-hz=25",
         ],
         env: &["ONEIOS_BRIGHT_MAX=2047"],
+        takeover: false,
+    },
+    // Galaxy Z Flip6, docs/flip6.md, profiles/host-galaxy-flip6-sm8650.toml. [F] SM-F741*, b6q, SM8650,
+    // platform pineapple (probe on the owner's SM-F741B, 2026-12-08: F741BXXU4EZJC, Android 17 One UI 9,
+    // kernel 6.1.162-android14-11 — the same kernel build as the S24 Ultra's record; root KernelSU).
+    // panel-fallback=1080x2640@120 [F]: the main panel (DRM DSI-1) is 1080x2640 command mode at
+    // 120/96/60/48/30/24/10 Hz; the cover panel (DSI-2, 720x748@60) is not a target. GPU: Adreno 750 v2
+    // (/dev/kgsl-3d0, /dev/udmabuf present, CONFIG_UDMABUF=y), the same drm2kgsl path as the S24 Ultra.
+    // CPU: Cortex-X4 x1 / A720 x5 / A520 x2 (the SM8650 topology), hardware PAC, so `non-pac-emu` stays off.
+    // Input [F]: sec_touchscreen (main), sec_touchscreen2 (cover), a "flip" lid switch; the touch bridge
+    // must take the main panel's device — which one it picks is [U] until a phone run.
+    // Not set (all [U]): session-mode=takeover (first port: hosted only, takeover: false), encoder,
+    // a backlight cap (panel0-backlight max 12750 [F], no cap assumed), the thermal trips.
+    // This row sits before galaxy-s23 on purpose: the S23 must stay the last row
+    // (tools/oneios-tool devices.rs, the_manifest_lists_every_host_row).
+    HostDevice {
+        name: "galaxy-flip6",
+        label: "Galaxy Z Flip6 (SM-F741, SM8650)",
+        models: &["SM-F741"],
+        devices: &["b6q"],
+        socs: &["SM8650"],
+        platforms: &["pineapple"],
+        config: &[
+            "panel-fallback=1080x2640@120",
+            "hw-backend-fallback=1",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
     // Galaxy S23 (base), docs/s23.md, profiles/host-galaxy-s23-sm8550.toml. [F] SM-S911*, dm1q, SM8550, platform
