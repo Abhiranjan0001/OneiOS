@@ -3476,3 +3476,15 @@ fn old_kernel_line() {
     assert_eq!(dropped, ["com.apple.PerfPowerServices", "com.apple.biomed"]);
     assert_eq!(s25u, "y".repeat(990));
 }
+
+#[test]
+fn s26_gpu_experiments_are_explicit() {
+    let mut c = Config::new();
+    assert!(!c.s26_gpu_refresh_budget && !c.s26_gpu_blob_prep);
+    c.set("s26-gpu-refresh-budget", "1").unwrap();
+    assert!(c.s26_gpu_refresh_budget && !c.s26_gpu_blob_prep);
+    c.set("s26-gpu-blob-prep", "1").unwrap();
+    assert!(c.s26_gpu_refresh_budget && c.s26_gpu_blob_prep);
+    c.set("s26-gpu-refresh-budget", "0").unwrap();
+    assert!(!c.s26_gpu_refresh_budget && c.s26_gpu_blob_prep);
+}

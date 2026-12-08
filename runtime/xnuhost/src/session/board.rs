@@ -657,6 +657,10 @@ impl Session {
         if pool_bytes != 0 {
             // The GPU's level and priorities (gpu3d_kgsl, drm2kgsl patch 0008; docs/gpu.md 2.2b) read these.
             std::env::set_var("ONEIOS_GPU_LEVEL", config.gpu_level.as_str());
+            let ultra = config.host.is_some_and(|h| h.0.name == "galaxy-s26-ultra");
+            // Explicit opt-ins: preserve every profile's default, including the S26 Ultra's.
+            let hz = if ultra && config.s26_gpu_refresh_budget { self.fb.2 } else { 0 };
+            crate::gpu3d_kgsl::set_refresh_budget(hz);
             std::env::set_var("ONEIOS_GPU_KGSL_UI_RB", if config.gpu_kgsl_ui_rb { "1" } else { "0" });
             if !config.gpu_priority {
                 std::env::set_var("ONEIOS_GPU_PRIORITY", "off");
@@ -783,7 +787,13 @@ impl Session {
         }
         let (base, spi) = slots.next();
         let Some(input_dev) = input_dev else { return Err(BootFailed) };
-        let gpu_dev = virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu).ok_or(BootFailed)?;
+        let prepare_blobs = config.s26_gpu_blob_prep && config.host.is_some_and(|h| h.0.name == "galaxy-s26-ultra");
+        let gpu_dev = if prepare_blobs {
+            virtio_gpu::create_3d_preparing_blobs(base, spi, fb_width, fb_height, gpu)
+        } else {
+            virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu)
+        }
+        .ok_or(BootFailed)?;
         self.gpu = Some(gpu_dev);
         slots.add(DeviceKind::Gpu);
         // The hardware backend of each bridge (hw-backend, onebridges::hw): set before any of them opens.

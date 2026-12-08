@@ -409,6 +409,8 @@ static BLOB_HELD: AtomicI32 = AtomicI32::new(0);
 /// The blob held in the fake now (0: none).
 static BLOB_IN: AtomicU64 = AtomicU64::new(0);
 
+type PreparationSync = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
 #[derive(Default)]
 struct Fake {
     st: Mutex<FakeGpu>,
@@ -416,6 +418,8 @@ struct Fake {
     /// Per-instance blob hold bitmask (for `blob_id == 0x5205 | 0x5206`), isolated across parallel tests.
     hold: AtomicI32,
     in_blob: AtomicU64,
+    preparation_sync: Mutex<Option<PreparationSync>>,
+    prepared_commits: AtomicU64,
 }
 
 impl Fake {
@@ -523,6 +527,26 @@ impl Gpu3d for Arc<Fake> {
             s.host_blob.push(res);
         }
         Ok(())
+    }
+    fn prepare_guest_blob(&self, _entries: &[Entry]) -> Option<Vec<Chunk>> {
+        let (started, resume) = self.preparation_sync.lock().unwrap().take()?;
+        started.send(()).ok()?;
+        resume.recv_timeout(std::time::Duration::from_secs(2)).ok()?;
+        Some(Vec::new())
+    }
+    fn commit_guest_blob(
+        &self,
+        ctx: u32,
+        res: u32,
+        mem: u32,
+        flags: u32,
+        blob_id: u64,
+        size: u64,
+        entries: &[Entry],
+        _chunks: Vec<Chunk>,
+    ) -> Result<(), Errno> {
+        self.prepared_commits.fetch_add(1, Ordering::Relaxed);
+        self.create_blob(ctx, res, mem, flags, blob_id, size, entries)
     }
     fn map_blob(&self, res: u32) -> Result<(u64, u32), Errno> {
         let s = self.st();
@@ -1987,4 +2011,101 @@ fn fast_lane_wakes_on_target_resource_without_waiting_for_unrelated_slow_blobs()
     assert_eq!(g.ram.u32(bad_resp), RESP_ERR_INVALID_RESOURCE_ID);
     assert_eq!(g.returned(), 2);
     shutdown(&dev);
+}
+
+#[test]
+fn blob_preflight_accepts_only_complete_guest_backed_requests() {
+    let mut request = vec![0; HDR + 32 + 16];
+    request[..4].copy_from_slice(&CMD_RESOURCE_CREATE_BLOB.to_le_bytes());
+    request[HDR..HDR + 4].copy_from_slice(&7u32.to_le_bytes());
+    request[HDR + 4..HDR + 8].copy_from_slice(&gpu3d::BLOB_HOST3D_GUEST.to_le_bytes());
+    request[HDR + 12..HDR + 16].copy_from_slice(&1u32.to_le_bytes());
+    request[HDR + 24..HDR + 32].copy_from_slice(&4096u64.to_le_bytes());
+    request[HDR + 32..HDR + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+    request[HDR + 40..HDR + 44].copy_from_slice(&4096u32.to_le_bytes());
+    let original = request.clone();
+    let bound = |e: Entry| e.addr == 0x1000 && e.length == 4096;
+    assert_eq!(preflight_blob_request_with(&original, bound).unwrap(), [Entry::new(0x1000, 4096)]);
+    assert!(preflight_blob_request_with(&original, |_| false).is_none());
+    assert!(preflight_blob_request_with(&original[..original.len() - 1], bound).is_none());
+    request[HDR + 24..HDR + 32].copy_from_slice(&8192u64.to_le_bytes());
+    assert!(preflight_blob_request_with(&request, bound).is_none());
+    request[HDR + 24..HDR + 32].copy_from_slice(&4096u64.to_le_bytes());
+    request[HDR + 32..HDR + 40].copy_from_slice(&0x1001u64.to_le_bytes());
+    assert!(preflight_blob_request_with(&request, |_| true).is_none());
+    assert_eq!(preflight_blob_request_with(&original, bound).unwrap()[0].addr, 0x1000);
+}
+
+#[test]
+fn prepared_blob_commits_the_snapshot_without_blocking_fast_commands() {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let board = Arc::new(FakeBoard::default());
+    let fake = Arc::new(Fake::default());
+    let registry = virtio::Registry::new();
+    let dev = create_in_mode(&registry, 0, 45, 8, 4, Some(Box::new(fake.clone())), board.clone(), true).unwrap();
+    let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+    let mut g = Guest { ram, d, board, dev: dev.clone() };
+
+    g.clear();
+    for (i, v) in [(0, CMD_CTX_CREATE), (4, 1), (6, 4), (7, gpu3d::CAPSET_DRM)] {
+        g.cmd(i, v);
+    }
+    g.cmd_bytes(8, b"test");
+    assert_eq!(g.g(24, 0, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+
+    let (started_tx, started) = channel();
+    let (resume, resume_rx) = channel();
+    *fake.preparation_sync.lock().unwrap() = Some((started_tx, resume_rx));
+    let (req, resp, f_req, f_resp) = (0x30000, 0x31000, 0x30400, 0x31200);
+    g.ram.fill(resp, 0xee, 24);
+    g.ram.fill(f_resp, 0xee, 408);
+    g.ram.fill(req, 0, 128);
+    for (i, v) in [
+        (0, CMD_RESOURCE_CREATE_BLOB),
+        (4, 1),
+        (6, 50),
+        (7, gpu3d::BLOB_HOST3D_GUEST),
+        (8, 1),
+        (9, 1),
+        (10, 0x5205),
+        (12, 4096),
+        (14, g.pa(0x80000) as u32),
+        (15, (g.pa(0x80000) >> 32) as u32),
+        (16, 4096),
+    ] {
+        g.ram.set_u32(req + i * 4, v);
+    }
+    g.d.send_at(0, 0, &[(g.pa(req), 72, false), (g.pa(resp), 24, true)], false);
+    g.d.kick(0);
+    started.recv_timeout(Duration::from_secs(2)).expect("slow preparation did not start");
+    // Simulate mutated readable bytes after preparation took its owned snapshot.
+    g.ram.set_u32(req + 6 * 4, 51);
+    g.ram.set_u32(req + 10 * 4, 0x5206);
+
+    // An unrelated fast query can complete while the slow import is blocked.
+    g.ram.fill(f_req, 0, 24);
+    g.ram.set_u32(f_req, CMD_GET_DISPLAY_INFO);
+    g.d.send_at(0, 2, &[(g.pa(f_req), 24, false), (g.pa(f_resp), 408, true)], false);
+    g.d.kick(0);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while g.ram.u32(f_resp) != RESP_OK_DISPLAY_INFO && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let fast_replied = g.ram.u32(f_resp);
+    resume.send(()).unwrap();
+    assert_eq!(fast_replied, RESP_OK_DISPLAY_INFO);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while g.ram.u32(resp) != RESP_OK_NODATA && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(g.ram.u32(resp), RESP_OK_NODATA);
+    assert_eq!(fake.prepared_commits.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.st().blob_id, 0x5205);
+    let c = lock(&dev.device().core);
+    assert!(c.blob(50).is_some() && c.blob(51).is_none());
 }

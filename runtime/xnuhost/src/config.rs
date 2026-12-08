@@ -593,6 +593,8 @@ const GIVEN_KEYS: &[&str] = &[
     "gpu-kgsl-ui-rb",
     "gpu-off-level",
     "gpu-anim-hold-ms",
+    "s26-gpu-refresh-budget",
+    "s26-gpu-blob-prep",
     "cpu-ui-hold-ms",
     "frame-gap-probe",
     "stop-loop",
@@ -908,6 +910,8 @@ pub struct Config {
     /// foreground app launches (`Class::Front`) so app open/close animations do not step down `Top -> Mid -> Governor`
     /// after a launch-fault stall (2026-12-03 FPS-reality audit: `addon24446` logged `up +87/down +85`, `over budget +257`).
     pub gpu_anim_hold_ms: u32,
+    pub s26_gpu_refresh_budget: bool,
+    pub s26_gpu_blob_prep: bool,
     /// cpu-ui-hold-ms (0, off): keeps the clamp of the last interactive turn for this many milliseconds
     /// at idle entry under uclamp-rule=work.
     pub cpu_ui_hold_ms: u32,
@@ -1304,6 +1308,8 @@ impl Config {
             gpu_kgsl_ui_rb: false,
             gpu_off_level: true,
             gpu_anim_hold_ms: 0,
+            s26_gpu_refresh_budget: false,
+            s26_gpu_blob_prep: false,
             cpu_ui_hold_ms: 0,
             frame_gap_probe: false,
             stop_loop: StopLoop::Wait,
@@ -1598,6 +1604,8 @@ impl Config {
             "gpu-kgsl-ui-rb" => self.gpu_kgsl_ui_rb = flag(value)?,
             "gpu-off-level" => self.gpu_off_level = flag(value)?,
             "gpu-anim-hold-ms" => self.gpu_anim_hold_ms = number(value, 0, 10_000)?,
+            "s26-gpu-refresh-budget" => self.s26_gpu_refresh_budget = flag(value)?,
+            "s26-gpu-blob-prep" => self.s26_gpu_blob_prep = flag(value)?,
             "cpu-ui-hold-ms" => self.cpu_ui_hold_ms = number(value, 0, 10_000)?,
             "frame-gap-probe" => self.frame_gap_probe = flag(value)?,
             "stop-loop" => self.stop_loop = named(StopLoop::parse(value))?,
@@ -1978,6 +1986,8 @@ impl Config {
         take!(self, image, "gpu-kgsl-ui-rb", gpu_kgsl_ui_rb);
         take!(self, image, "gpu-off-level", gpu_off_level);
         take!(self, image, "gpu-anim-hold-ms", gpu_anim_hold_ms);
+        take!(self, image, "s26-gpu-refresh-budget", s26_gpu_refresh_budget);
+        take!(self, image, "s26-gpu-blob-prep", s26_gpu_blob_prep);
         if !self.given("gpu-anim-hold-ms") && !image.given("gpu-anim-hold-ms") && device.given("gpu-anim-hold-ms") {
             self.gpu_anim_hold_ms = device.gpu_anim_hold_ms;
         }
@@ -3412,6 +3422,8 @@ impl Config {
             "ram-ondemand" => on(self.ram_ondemand),
             "uclamp-rule" => self.uclamp_rule.as_str().to_string(),
             "gpu-down" => self.gpu_down.as_str().to_string(),
+            "s26-gpu-refresh-budget" => on(self.s26_gpu_refresh_budget),
+            "s26-gpu-blob-prep" => on(self.s26_gpu_blob_prep),
             "gpu-kgsl-ui-rb" => on(self.gpu_kgsl_ui_rb),
             "gpu-off-level" => on(self.gpu_off_level),
             "gpu-blob-entries" => self.gpu_blob_entries.to_string(),
