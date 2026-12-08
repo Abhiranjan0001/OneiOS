@@ -1476,3 +1476,19 @@ fn an_error_or_hangup_releases_a_fence_without_confirming_presentation() {
     assert!(c.retire_up_to_seq(2, &[2]).is_some());
     assert_eq!(c.completed, 1);
 }
+
+#[test]
+fn unknown_helper_geometry_defers_to_the_host_without_losing_direct_frames() {
+    let mut report = [0u8; config::PANEL_REPORT_SIZE];
+    report[..4].copy_from_slice(b"XHDP");
+    report[16..20].copy_from_slice(&PANEL_DIRECT.to_le_bytes());
+    assert_eq!(helper_panel_packet(&report), Some((None, PANEL_DIRECT)));
+    report[4..8].copy_from_slice(&1260u32.to_le_bytes());
+    report[8..12].copy_from_slice(&2800u32.to_le_bytes());
+    report[12..16].copy_from_slice(&90u32.to_le_bytes());
+    let (panel, flags) = helper_panel_packet(&report).unwrap();
+    let p = panel.unwrap();
+    assert_eq!((p.width, p.height, p.hz, flags), (1260, 2800, 90, PANEL_DIRECT));
+    report[0] = b'B';
+    assert!(helper_panel_packet(&report).is_none());
+}

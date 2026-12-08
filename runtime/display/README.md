@@ -102,9 +102,12 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   `setDisplaySize` and projection, then reapplies the dimensions actually reported by SurfaceFlinger. Missing
   methods fall back to the existing path. This is the transaction-only subset of emiliauh/OneiOS `13a4d2fa`;
   it does not use a raw Binder fallback or change any device defaults. Host-tested only in this tree.
-  Then the display's projection is set to the active
-  mode, unrotated, so the layer space is the panel's own pixels whatever rotation One UI left. If the mode is
-  refused the panel stays as it was, and the frame is scaled only when its size differs. The return restarts
+  The helper waits for the original target, not whichever mode happens to be largest in a transient list. It retries
+  temporary missing active IDs, then synchronizes both display size (where available) and projection to the actual
+  active mode. This also fixes a stale low-resolution layer grid if the panel was already in its native mode. If it
+  cannot read the panel dimensions, xnuhost probes DRM before using its per-device fallback, rather than accepting a
+  hard-coded QHD+ report. If a mode switch is refused, use the last valid active geometry. Explicit guest resolution
+  overrides still win. Direct DRM sessions still select the largest advertised built-in connector mode themselves. The return restarts
   surfaceflinger, which forgets both. The lines (`control/display.log`; `oneios-tool phone log --file display
   --grep 'panel modes|native mode'`): `panel modes: active WxH (mode id A, up to R Hz), native WxH at R Hz (mode
   id N)`, then one of `the panel is in its native mode WxH (mode id N), refresh ranges open to R Hz` (with `(it
