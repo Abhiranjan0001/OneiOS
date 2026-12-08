@@ -229,6 +229,7 @@ public final class OneiOSDisplay {
     private static int[] panel(Object transaction, boolean project, boolean takeover, int[] logical) {
         Object token = null;
         int[] mode = null;                 // pick(): active width, height, hz; native width, height, hz, id; active id
+        boolean stagedSize = false;
         try {
             Object[] display = display();
             token = display[1];
@@ -240,13 +241,32 @@ public final class OneiOSDisplay {
                 // resolution with the refresh ranges capped at 60 Hz (Motion smoothness: Standard), which neither the
                 // size nor the mode id shows (the port of orumanayurpanjayat-ux/OneiOS 84cb2ef).
                 boolean was = isNative(mode);
-                boolean asked = nativeMode(token, mode[6], mode[5]);
-                if (asked && !was) {
-                    // the switch happens at a vsync of surfaceflinger's: wait for it to be the active mode
-                    for (int tries = 0; tries < 20 && !isNative(mode); tries++) {
-                        Thread.sleep(50);
-                        mode = mode((Long) display[0], token);
+                long displayId = (Long) display[0];
+                // Samsung Android 17 needs a paired resolution-change transaction when moving between sizes,
+                // even after it accepts the desired mode specs. Do not alter a hosted or refresh-only session.
+                Class<?> binder = Class.forName("android.os.IBinder");
+                boolean signal = project && (mode[0] != mode[3] || mode[1] != mode[4])
+                    && signalResolutionChange(TX, binder, transaction, token, true);
+                boolean asked;
+                try {
+                    asked = nativeMode(token, mode[6], mode[5]);
+                    if (asked && signal) {
+                        stagedSize = true;
+                        try {
+                            projectMode(transaction, token, mode[3], mode[4], true);
+                        } catch (Exception refused) {
+                            log("the native display projection could not be staged (" + refused + ")");
+                        }
                     }
+                    if (asked && !was) {
+                        mode = waitForNative(displayId, token, mode, signal ? 10 : 20);
+                    }
+                } finally {
+                    if (signal) signalResolutionChange(TX, binder, transaction, token, false);
+                }
+                if (asked && signal && !isNative(mode)) {
+                    // Some versions publish the mode only after the resolution-change flag is cleared.
+                    mode = waitForNative(displayId, token, mode, 10);
                 }
                 log(takeoverLine(mode, asked, was));
             }
@@ -256,11 +276,9 @@ public final class OneiOSDisplay {
         int hz = mode != null && mode[2] > 0 ? mode[2] : 120;
         if (project && token != null && mode != null) {
             try {
-                Class<?> rect = Class.forName("android.graphics.Rect");
-                Object full = rect.getConstructor(int.class, int.class, int.class, int.class).newInstance(0, 0, mode[0], mode[1]);
-                TX.getMethod("setDisplayProjection", Class.forName("android.os.IBinder"), int.class, rect, rect)
-                    .invoke(transaction, token, 0, full, full);
-                TX.getMethod("apply").invoke(transaction);
+                // The active dimensions are authoritative; if the native mode was refused, restore
+                // the previous size as well as the projection before placing the guest layer.
+                projectMode(transaction, token, mode[0], mode[1], stagedSize);
                 log("display projection set to the active mode " + mode[0] + "x" + mode[1]);
                 return new int[]{mode[0], mode[1], hz};
             } catch (Throwable refused) {
@@ -279,6 +297,60 @@ public final class OneiOSDisplay {
         if (mode != null) return new int[]{mode[0], mode[1], hz};
         log("panel size unknown: assuming 1440x3120");
         return new int[]{1440, 3120, hz};
+    }
+
+    private static int[] waitForNative(long id, Object token, int[] mode, int tries) throws Exception {
+        for (int i = 0; i < tries && !isNative(mode); i++) {
+            Thread.sleep(50);
+            mode = mode(id, token);
+        }
+        return mode;
+    }
+
+    static boolean signalResolutionChange(Class<?> tx, Class<?> binder, Object transaction, Object token, boolean start) {
+        try {
+            Method apply = tx.getMethod("apply");
+            Method change = tx.getMethod("startChangeResolution", binder, boolean.class);
+            change.invoke(transaction, token, start);
+            try {
+                apply.invoke(transaction);
+            } catch (Exception refused) {
+                if (start) { // An unsuccessful apply can still leave the flag staged on the transaction.
+                    change.invoke(transaction, token, false);
+                    apply.invoke(transaction);
+                }
+                throw refused;
+            }
+            return true;
+        } catch (NoSuchMethodException older) {
+            return false;
+        } catch (Exception refused) {
+            log("startChangeResolution(" + start + ") failed (" + refused + ")");
+            return false;
+        }
+    }
+
+    private static void projectMode(Object transaction, Object token, int width, int height, boolean setSize) throws Exception {
+        applyProjection(TX, Class.forName("android.os.IBinder"), Class.forName("android.graphics.Rect"),
+            transaction, token, width, height, setSize);
+    }
+
+    static void applyProjection(Class<?> tx, Class<?> binder, Class<?> rect,
+            Object transaction, Object token, int width, int height, boolean setSize) throws Exception {
+        Object full = rect.getConstructor(int.class, int.class, int.class, int.class).newInstance(0, 0, width, height);
+        Method apply = tx.getMethod("apply");
+        Method projection = tx.getMethod("setDisplayProjection", binder, int.class, rect, rect);
+        if (setSize) {
+            try {
+                tx.getMethod("setDisplaySize", binder, int.class, int.class).invoke(transaction, token, width, height);
+            } catch (NoSuchMethodException older) {
+                // Only present on some Samsung releases. Projection can still work without it.
+            } catch (Exception refused) {
+                log("setDisplaySize failed (" + refused + ")");
+            }
+        }
+        projection.invoke(transaction, token, 0, full, full);
+        apply.invoke(transaction);
     }
 
     /**

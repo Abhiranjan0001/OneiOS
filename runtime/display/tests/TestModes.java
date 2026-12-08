@@ -31,6 +31,54 @@ public final class TestModes {
         }
     }
 
+    public static final class FakeRect {
+        final int width, height;
+        public FakeRect(int left, int top, int right, int bottom) {
+            width = right - left;
+            height = bottom - top;
+        }
+    }
+
+    public static class Android16Transaction {
+        final java.util.List<String> calls = new java.util.ArrayList<>();
+        public void setDisplayProjection(Object token, int rotation, FakeRect source, FakeRect destination) {
+            calls.add("projection:" + source.width + "x" + source.height);
+        }
+        public void apply() {
+            calls.add("apply");
+        }
+    }
+
+    public static final class Samsung17Transaction extends Android16Transaction {
+        public void startChangeResolution(Object token, boolean start) {
+            calls.add("change:" + start);
+        }
+        public void setDisplaySize(Object token, int width, int height) {
+            calls.add("size:" + width + "x" + height);
+        }
+    }
+
+    private static void checkResolutionTransactions() throws Exception {
+        Object token = new Object();
+        Samsung17Transaction samsung = new Samsung17Transaction();
+        Class<?> tx = Samsung17Transaction.class;
+        check(OneiOSDisplay.signalResolutionChange(tx, Object.class, samsung, token, true), "Samsung resolution signal");
+        OneiOSDisplay.applyProjection(tx, Object.class, FakeRect.class, samsung, token, 1440, 3120, true);
+        check(OneiOSDisplay.signalResolutionChange(tx, Object.class, samsung, token, false), "Samsung resolution clear");
+        OneiOSDisplay.applyProjection(tx, Object.class, FakeRect.class, samsung, token, 1080, 2340, true);
+        check(samsung.calls.equals(java.util.List.of("change:true", "apply", "size:1440x3120", "projection:1440x3120", "apply",
+            "change:false", "apply", "size:1080x2340", "projection:1080x2340", "apply")),
+            "Samsung native-size staging and fallback restore both size and projection");
+        Android16Transaction older = new Android16Transaction();
+        check(!OneiOSDisplay.signalResolutionChange(Android16Transaction.class, Object.class, older, token, true),
+            "no Samsung method: preserve the existing display path");
+        OneiOSDisplay.applyProjection(Android16Transaction.class, Object.class, FakeRect.class, older, token, 1080, 2340, true);
+        check(older.calls.equals(java.util.List.of("projection:1080x2340", "apply")), "projection still works without a size setter");
+        samsung.calls.clear();
+        OneiOSDisplay.applyProjection(tx, Object.class, FakeRect.class, samsung, token, 1080, 2340, false);
+        check(samsung.calls.equals(java.util.List.of("projection:1080x2340", "apply")), "normal projection does not change display size");
+    }
+
     public static void main(String[] args) {
         // the S24 Ultra's kind of list: three sizes, several rates each; One UI at FHD+ (id 5)
         int[] ids = {1, 2, 3, 4, 5, 6, 7}, w = {1440, 1440, 1440, 1080, 1080, 720, 1080}, h = {3120, 3120, 3120, 2340, 2340, 1560, 2340},
@@ -87,8 +135,9 @@ public final class TestModes {
             via[0] = null;
             set = OneiOSDisplay.setModeSpecsFallback(new Class<?>[]{String.class}, Object.class, token, new FakeSpecs(), via);
             check(via[0] == null && set == null, "no overload: nothing called");
+            checkResolutionTransactions();
         } catch (Exception e) {
-            check(false, "setModeSpecsFallback threw " + e);
+            check(false, "display transaction test threw " + e);
         }
         System.out.println("display mode tests: " + checks + " checks, " + failures + " failed");
         System.exit(failures == 0 ? 0 : 1);
