@@ -2256,3 +2256,86 @@ fn blocked_post(reset: bool) {
     assert!(lock(&dev.device().lanes).fences.is_empty());
     shutdown(&dev);
 }
+
+fn fence(head: u16, ctx: u32, ring: u32, fence: u64) -> Pending {
+    Pending { head, written: 24, ctx, ring, fence, gen: 1 }
+}
+
+fn retired_heads(fences: &mut PendingFences, ctx: u32, ring: Option<u32>, id: u64) -> Vec<u16> {
+    fences.take_completed(ctx, ring, id).into_pending().map(|p| p.head).collect()
+}
+
+#[test]
+fn fence_index_preserves_ring_isolation_and_submission_order() {
+    let mut fences = PendingFences::default();
+    for p in [
+        fence(1, 4, 2, 90),
+        fence(2, 4, 3, 1),
+        fence(3, 5, 2, 1),
+        fence(4, 4, 2, 12),
+        fence(5, 4, 2, 11),
+        fence(6, 4, 2, 12),
+    ] {
+        fences.push(p);
+    }
+    assert_eq!(retired_heads(&mut fences, 4, Some(2), 12), [4, 5, 6]);
+    assert!(retired_heads(&mut fences, 4, Some(2), 12).is_empty());
+    assert_eq!(retired_heads(&mut fences, 5, Some(2), 12), [3]);
+    assert_eq!(retired_heads(&mut fences, 4, None, 0), [1, 2]);
+    assert!(!fences.contexts.contains_key(&4));
+    assert!(retired_heads(&mut fences, 4, None, 0).is_empty());
+}
+
+#[test]
+fn fence_index_reset_and_context_reuse_leave_no_stale_commands() {
+    let mut fences = PendingFences::default();
+    fences.push(fence(1, 0, 0, 1)); // display-helper completion
+    fences.push(fence(2, 4, 1, 1));
+    assert_eq!(retired_heads(&mut fences, 4, None, 0), [2]);
+    fences.push(fence(3, 4, 1, 1));
+    assert_eq!(retired_heads(&mut fences, 4, Some(1), 1), [3]);
+    fences.clear();
+    assert!(retired_heads(&mut fences, 0, Some(0), 1).is_empty());
+    assert!(fences.is_empty());
+    assert!(fences.contexts.is_empty());
+}
+
+#[test]
+fn fence_index_matches_flat_list_across_interleaved_completions() {
+    let mut fences = PendingFences::default();
+    let mut reference = Vec::<Pending>::new();
+    // Fixed LCG for reproducible mixed holds, retirements, context destroys, and resets.
+    let mut state = 1u32;
+    for head in 0..4096 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let (ctx, ring, id) = ((state >> 8) % 37, (state >> 16) % 11, u64::from((state >> 24) % 17));
+        match state % 32 {
+            0 => {
+                fences.clear();
+                reference.clear();
+            }
+            1..=12 => {
+                let ring = (state & 3 != 0).then_some(ring);
+                let mut expected = Vec::new();
+                reference.retain(|p| {
+                    if p.ctx == ctx && ring.is_none_or(|r| p.ring == r && p.fence <= id) {
+                        expected.push(p.head);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                assert_eq!(retired_heads(&mut fences, ctx, ring, id), expected);
+            }
+            _ => {
+                let p = fence(head, ctx, ring, id);
+                fences.push(p);
+                reference.push(p);
+            }
+        }
+    }
+    for ctx in 0..37 {
+        let expected = reference.iter().filter(|p| p.ctx == ctx).map(|p| p.head).collect::<Vec<_>>();
+        assert_eq!(retired_heads(&mut fences, ctx, None, 0), expected);
+    }
+}
