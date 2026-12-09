@@ -1042,6 +1042,7 @@ pub const KEYS: &[Key] = &[
     int("gpu-anim-hold-ms", 0, 10000),
     flag("s26-gpu-refresh-budget"),
     flag("s26-gpu-blob-prep"),
+    flag("s24-motion-coalesce"),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
     key("host-device", Kind::Text { max_len: 32 }),

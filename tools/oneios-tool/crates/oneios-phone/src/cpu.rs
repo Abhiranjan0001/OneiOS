@@ -168,7 +168,12 @@ pub fn render(out: &str) -> String {
 
 /// Perfetto's failure must not be hidden by a successful ls/wc on a stale file.
 fn trace_script(path: &str, seconds: u64) -> String {
-    format!("set -e\nperfetto -o {path} -t {seconds}s sched freq idle >&2\nwc -c < {path}\n")
+    // Perfetto's lightweight CLI accepts named ftrace events as well as presets, so existing scheduler
+    // metadata stays available without relying on the less-stable --txt option.
+    format!(
+        "set -e\nperfetto -o {path} -t {seconds}s -b 32mb sched freq idle \
+         sched/sched_waking sched/sched_wakeup sched/sched_migrate_task >&2\nwc -c < {path}\n"
+    )
 }
 
 fn trace_bytes(out: &str) -> Result<u64> {
@@ -232,13 +237,13 @@ pub fn cpu(adb: &Adb, trace: Option<u64>, out: Option<&str>) -> Result<()> {
     }
     print!("{}", render(&r.out));
     if let Some(seconds) = trace {
-        if seconds == 0 {
-            bail!("CPU trace duration must be positive");
+        if seconds == 0 || seconds > u64::from(u32::MAX) / 1000 {
+            bail!("CPU trace duration is outside Perfetto's positive millisecond range");
         }
         let local = out.unwrap_or("oneios-cpu.pftrace");
         let tag = format!("{}.{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos());
         let remote = format!("{TRACE_FILE}.{tag}");
-        println!("trace: {seconds} s of sched, freq and idle (perfetto) ...");
+        println!("trace: {seconds} s of scheduling, wakeups, migrations, frequency and idle (Perfetto; events depend on kernel support) ...");
         let result = (|| -> Result<u64> {
             let expected = trace_bytes(&adb.root_ok(&trace_script(&remote, seconds), "perfetto")?)?;
             pull_trace(adb, &remote, local, &tag, expected)
@@ -269,7 +274,11 @@ mod tests {
     fn trace_capture_and_copy_fail_closed() {
         let s = trace_script("/data/misc/perfetto-traces/test.pftrace", 5);
         assert!(s.starts_with("set -e\n"));
-        assert!(s.contains(" -t 5s sched freq idle >&2\nwc -c < "));
+        assert!(s.contains(" -t 5s -b 32mb sched freq idle "));
+        for event in ["sched/sched_waking", "sched/sched_wakeup", "sched/sched_migrate_task"] {
+            assert!(s.contains(event), "missing trace event {event}");
+        }
+        assert!(s.contains(">&2\nwc -c < "));
         assert!(!s.contains("; ls"));
         assert_eq!(trace_bytes(" 123\n").unwrap(), 123);
         assert!(trace_bytes("0").is_err());

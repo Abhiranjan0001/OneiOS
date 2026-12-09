@@ -27,6 +27,25 @@ not use the motion sensors"; `oneios-tool ioslog health`'s `sensors` line says w
 
 Marks: [F] read in a file or a source named here, [I] inference, [U] unknown until the phone runs it.
 
+## Continuous motion rate and guest backpressure
+
+The bridge logs the rate requested after matching the hub's advertised rates, and the
+physical sample rate reported by SSC (when present) beside observed sample counts.
+A physical rate is not the guest delivery rate. The physical-config event is shared
+with SUID discovery but is interpreted only on the streaming sensor socket. See
+[Android's CHRE SEE decoder](https://android.googlesource.com/platform/system/chre/+/d020c8b148343e39140397e5a38e1431307fadd2/platform/slpi/see/see_helper.cc)
+for the physical-rate status behavior.
+
+With coalescing selected by the host, one latest motion frame is kept for the guest.
+The first frame after display wake is offered without an extra cadence delay; later
+attempts are spaced by the configured `sensors-hz` period, including attempts that
+find a full ring. Superseded samples do not touch the guest. The pending frame
+expires after two periods and is cleared on display-off; SSC event timestamps are
+used to reject older accelerometer observations, not as the host's clock. ALS,
+barometer and proximity callbacks stay event-driven. This changes guest delivery
+pressure, not the hub's actual interrupt/wakeup rate: the existing SSC wake-up
+mode and wire requests are preserved until on-device batching is validated.
+
 ## Files
 
 | File | What |

@@ -3995,6 +3995,8 @@ fn drm_copy_main() {
     let Some(m) = d.drm.as_ref() else { return };
     crate::virtio_gpu::drm_copy_init();
     let mut note = crate::virtio_gpu::FlushNote::default();
+    let mut damage_note_at = now_us();
+    let (mut jobs, mut superseded, mut queued_bytes, mut copied_bytes, mut prepared) = (0u64, 0u64, 0u64, 0u64, 0u64);
     loop {
         let (gen, job) = {
             let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
@@ -4009,12 +4011,26 @@ fn drm_copy_main() {
             }
         };
         let t0 = now_us();
+        if t0.saturating_sub(damage_note_at) >= 10_000_000 {
+            if jobs != 0 {
+                logi!(
+                    "display: drm damage: {jobs} copy jobs ({superseded} superseded after dequeue), \
+                     queued damage {queued_bytes} bytes, copied {copied_bytes} bytes, {prepared} frames prepared"
+                );
+            }
+            damage_note_at = t0;
+            (jobs, superseded, queued_bytes, copied_bytes, prepared) = (0, 0, 0, 0, 0);
+        }
+        jobs += 1;
+        let (_, _, w, h) = clip_to(&d.frame, job.rect);
+        queued_bytes += u64::from(w) * u64::from(h) * 4;
         let writer = d.drm_write.lock().unwrap_or_else(|e| e.into_inner());
         let current = d.drm_job.lock().unwrap_or_else(|e| e.into_inner()).is_current(gen);
         if !current {
             // A newer frame superseded this popped job before we acquired drm_write: keep its damage for subsequent
             // buffers, never draw stale pixels over the newer frame, and retire its flush cleanly.
             lock_drm(m).chain.damage(job.rect);
+            superseded += 1;
             drop(writer);
             if !job.acked {
                 crate::frame_path::answered((now_us() - job.posted_us).max(0) as u64);
@@ -4023,10 +4039,16 @@ fn drm_copy_main() {
             continue;
         }
         let mut bytes = 0u64;
-        drm_frame_locked(d, m, &writer, job.rect, &mut |view, (x, y, w, h)| {
-            bytes = w as u64 * h as u64 * 4;
-            crate::virtio_gpu::blob_rows_bgrx(&job.entries, job.offset, job.stride, job.size, [x, y, w, h], view)
+        let ok = drm_frame_locked(d, m, &writer, job.rect, &mut |view, (x, y, w, h)| {
+            let ok =
+                crate::virtio_gpu::blob_rows_bgrx(&job.entries, job.offset, job.stride, job.size, [x, y, w, h], view);
+            if ok {
+                bytes = u64::from(w) * u64::from(h) * 4;
+            }
+            ok
         });
+        copied_bytes += bytes;
+        prepared += u64::from(ok);
         drop(writer);
         let done_us = now_us();
         note.note((done_us - t0).max(0) as u64, bytes);

@@ -564,6 +564,7 @@ impl Session {
             } else {
                 let o = sensors::Options {
                     hz: config.sensors_hz,
+                    coalesce_motion: config.s24_motion_coalesce(),
                     light_index: config.sensors_light.map(|v| v as usize),
                     ..sensors::Options::default()
                 };
