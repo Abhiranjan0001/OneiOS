@@ -285,6 +285,120 @@ named!(
     NonPacEmu { Auto = "auto", Off = "0", On = "1" }
 );
 
+/// identity-production-fuses=: auto (default: enable production fuses only when the loaded boot addon carries
+/// `addons/liboneios-activation.dylib`, the kernel supports hosted 0124 `oneios-appleid-compat`, and neither
+/// `sheng-gpu-addon=0` nor `oneios-appleid-compat=0` disables it; otherwise stay dev-fused so `mobileactivationd`
+/// hactivates natively without trapping Setup.app, issue #109) | 0 (always dev-fused) | 1 (force production fuses
+/// even without the shim). Legacy boolean spellings (`no`/`false`/`off`, `yes`/`true`/`on`) are also accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProductionFusesMode {
+    Auto,
+    Off,
+    On,
+}
+
+impl ProductionFusesMode {
+    pub const ALL: &'static [ProductionFusesMode] = &[Self::Auto, Self::Off, Self::On];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "0",
+            Self::On => "1",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(Self::Auto),
+            "0" | "no" | "false" | "off" => Some(Self::Off),
+            "1" | "yes" | "true" | "on" => Some(Self::On),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ProductionFusesMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Outcome of resolving `identity-production-fuses` against the loaded boot addon, kernel image, and guest boot-args.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProductionFusesDecision {
+    pub enabled: bool,
+    pub reason: &'static str,
+    pub missing_shim_warning: bool,
+}
+
+/// Whether the last whitespace-delimited `<key>=<value>` token in `boot_args` sets `<key>` to `0`.
+fn boot_arg_is_zero(boot_args: &str, key: &str) -> bool {
+    boot_args
+        .split_whitespace()
+        .filter_map(|tok| tok.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')))
+        .next_back()
+        == Some("0")
+}
+
+/// Resolve whether the device tree should advertise production fuses (`/chosen` production/security-mode keys +
+/// root `region-info` and `regulatory-model-number`).
+///
+/// Under [`ProductionFusesMode::Auto`], production fuses activate only when all four safety gates hold:
+/// 1. `sheng-gpu-addon=0` is not set (so hosted 0031 mounts the boot addon into `/System/Library/Extensions/`),
+/// 2. `oneios-appleid-compat=0` is not set (so hosted 0124 injects `liboneios-activation.dylib` into `mobileactivationd`),
+/// 3. the kernel collection supports hosted 0124 (`oneios-appleid-compat` present), and
+/// 4. the loaded boot addon carries a non-empty `addons/liboneios-activation.dylib`.
+///
+/// Otherwise `Auto` stays dev-fused (`enabled = false`) so `mobileactivationd` hactivates natively without trapping
+/// `Setup.app` in "Unable to Activate" (issue #109).
+pub fn resolve_production_fuses(
+    mode: ProductionFusesMode,
+    addon_has_activation: bool,
+    kernel_supports_compat: bool,
+    boot_args: &str,
+) -> ProductionFusesDecision {
+    if mode == ProductionFusesMode::Off {
+        return ProductionFusesDecision {
+            enabled: false,
+            reason: "identity-production-fuses=0 (dev fuses)",
+            missing_shim_warning: false,
+        };
+    }
+    let sheng_off = boot_arg_is_zero(boot_args, "sheng-gpu-addon");
+    let compat_off = boot_arg_is_zero(boot_args, "oneios-appleid-compat");
+    let missing_reason = if sheng_off {
+        Some("sheng-gpu-addon=0 disables boot addon mount")
+    } else if compat_off {
+        Some("oneios-appleid-compat=0 disables liboneios-activation.dylib injection")
+    } else if !kernel_supports_compat {
+        Some("kernel predates 0124 oneios-appleid-compat injection")
+    } else if !addon_has_activation {
+        Some("addons/liboneios-activation.dylib absent from boot addon")
+    } else {
+        None
+    };
+    match mode {
+        ProductionFusesMode::Off => unreachable!(),
+        ProductionFusesMode::Auto => match missing_reason {
+            Some(reason) => ProductionFusesDecision { enabled: false, reason, missing_shim_warning: false },
+            None => ProductionFusesDecision {
+                enabled: true,
+                reason: "addons/liboneios-activation.dylib present in boot addon and kernel supports oneios-appleid-compat",
+                missing_shim_warning: false,
+            },
+        },
+        ProductionFusesMode::On => match missing_reason {
+            Some(reason) => ProductionFusesDecision { enabled: true, reason, missing_shim_warning: true },
+            None => ProductionFusesDecision {
+                enabled: true,
+                reason: "identity-production-fuses=1 (addons/liboneios-activation.dylib present and kernel supports oneios-appleid-compat)",
+                missing_shim_warning: false,
+            },
+        },
+    }
+}
+
 impl DisplayFormat {
     /// include/xnuhost/pixels.h's XH_PIXELS_*.
     pub fn pixels(self) -> u32 {
@@ -865,11 +979,11 @@ pub struct Config {
     pub identity_model: Option<String>,
     /// identity-udid-version: /product udid-version (2: UniqueDeviceID is CHIPID-ECID, as on the iPhone18,2)
     pub identity_udid_version: Option<u32>,
-    /// identity-production-fuses=0|1 (default 0): opt-in production-fused DT properties in `/chosen` and
-    /// root `region-info`/`regulatory-model-number` (requires `liboneios-activation.dylib` staged in the guest addon
-    /// alongside `oneios-appleid-compat=1`; without that dylib, production fuses break native hactivation and trap
-    /// Setup.app in "Unable to Activate", issue #109).
-    pub identity_production_fuses: bool,
+    /// identity-production-fuses=auto|0|1 (default auto): production-fused DT properties in `/chosen` and
+    /// root `region-info`/`regulatory-model-number`. `auto` enables them only when `addons/liboneios-activation.dylib`
+    /// is present in the loaded boot addon, the kernel supports `oneios-appleid-compat`, and neither
+    /// `sheng-gpu-addon=0` nor `oneios-appleid-compat=0` disables it (issue #109).
+    pub identity_production_fuses: ProductionFusesMode,
     /// astc (1): the device tree's GPU feature sets keep APPLE2 and MTL2,2, so MobileGestalt answers DeviceSupportsASTC
     /// and CoreUI and Core Animation hand ASTC images to the GPU (NativeMetal's frontend lays them out, DVMLinearTextureLayout)
     /// instead of decoding them on the CPU; 0: both dropped, as before 2026-11-25 (runtime/loader machine.rs set_featuresets)
@@ -1055,9 +1169,9 @@ impl Config {
             (None, _) => "unset (MobileGestalt's own)".to_owned(),
         };
         let model = self.identity_model.as_deref().unwrap_or("unset");
-        let fuses = if self.identity_production_fuses { ", production-fuses 1" } else { "" };
+        let fuses = self.identity_production_fuses.as_str();
         format!(
-            "identity: profile serial {}, mlb {}, imei {}, model {model}, ecid {ecid}, udid-version {udid}{fuses}",
+            "identity: profile serial {}, mlb {}, imei {}, model {model}, ecid {ecid}, udid-version {udid}, production-fuses {fuses}",
             text(&self.identity_serial),
             text(&self.identity_mlb),
             text(&self.identity_imei)
@@ -1297,7 +1411,7 @@ impl Config {
             identity_ecid: None,
             identity_model: None,
             identity_udid_version: None,
-            identity_production_fuses: false,
+            identity_production_fuses: ProductionFusesMode::Auto,
             astc: true,
             display_resolution: DisplayResolution::Auto,
             display_hz: DisplayHz::Auto,
@@ -1577,7 +1691,9 @@ impl Config {
                 self.identity_udid_version =
                     if value == "off" { None } else { Some(named(identity::parse_udid_version(value))?) };
             }
-            "identity-production-fuses" => self.identity_production_fuses = flag(value)?,
+            "identity-production-fuses" => {
+                self.identity_production_fuses = named(ProductionFusesMode::parse(value))?;
+            }
             "astc" => self.astc = flag(value)?,
             "display-resolution" => self.display_resolution = named(DisplayResolution::parse(value))?,
             "display-hz" => self.display_hz = named(DisplayHz::parse(value))?,
@@ -3535,7 +3651,7 @@ impl Config {
             "gunyah-vcpus" => self.gunyah_vcpus.to_string(),
             "gunyah-crosvm" => self.gunyah_crosvm.clone(),
             "gunyah-force" => on(self.gunyah_force),
-            "identity-production-fuses" => on(self.identity_production_fuses),
+            "identity-production-fuses" => self.identity_production_fuses.as_str().to_string(),
             _ => return None,
         })
     }

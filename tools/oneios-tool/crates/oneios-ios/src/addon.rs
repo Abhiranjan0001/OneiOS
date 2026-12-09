@@ -24,6 +24,10 @@ pub type AddonFile = (String, u32, Vec<u8>);
 pub const SERVICE_MANAGER: &str = "oneios/bin/oneios-init";
 pub const SERVICE_OSLOG: &str = "oneios/bin/oneios-oslog";
 
+/// The 3 in-tree OneiOS compatibility shim dylibs packed under `addons/` (hosted 0031).
+pub const COMPAT_DYLIBS: [&str; 3] =
+    ["liboneios-appleid.dylib", "liboneios-activation.dylib", "liboneios-location.dylib"];
+
 fn service_leaf(name: &str) -> bool {
     !name.is_empty()
         && name.len() < 48
@@ -339,6 +343,26 @@ pub fn service_tree_files(tree: &Path) -> Result<Vec<AddonFile>> {
     Ok(files)
 }
 
+/// Read the 3 OneiOS compatibility shim dylibs (`liboneios-{appleid,activation,location}.dylib`) from `dir`
+/// for packing under `addons/` (hosted 0031). Every expected dylib must be present and carry a valid Mach-O
+/// code signature (verified via `oneios_tweaks::macho::describe`) so a partial or unsigned build fails loudly.
+pub fn compat_files(dir: &Path) -> Result<Vec<AddonFile>> {
+    let mut files = Vec::with_capacity(COMPAT_DYLIBS.len());
+    for name in COMPAT_DYLIBS {
+        let path = dir.join(name);
+        let data = std::fs::read(&path).with_context(|| {
+            format!("{}: missing compat dylib (run `oneios-tool build guest compat` first)", path.display())
+        })?;
+        let slices = oneios_tweaks::macho::describe(&data)
+            .map_err(|e| anyhow!("{}: not a signed Mach-O: {e}", path.display()))?;
+        if slices.is_empty() || slices.iter().any(|slice| slice.cdhash.is_empty()) {
+            bail!("{}: Mach-O has no signed slices", path.display());
+        }
+        files.push((format!("addons/{name}"), 0o755, data));
+    }
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +557,42 @@ mod tests {
         let service = 24 + 24 + "oneios/".len();
         bad[service..service + 5].copy_from_slice(b"bin/x");
         assert!(read(&bad).is_err(), "accepted mutated namespace: {:?}", read(&bad));
+    }
+
+    #[test]
+    fn compat_files_pack_signed_dylibs_and_refuse_missing_or_unsigned() {
+        let dir = std::env::temp_dir().join(format!("oneios-compat-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dylib = signed_macho(true);
+        let expected_cdhash = oneios_tweaks::macho::describe(&dylib).unwrap()[0].cdhash.clone();
+        for name in COMPAT_DYLIBS {
+            std::fs::write(dir.join(name), &dylib).unwrap();
+        }
+        let files = compat_files(&dir).unwrap();
+        assert_eq!(
+            files.iter().map(|(n, m, _)| (n.as_str(), *m)).collect::<Vec<_>>(),
+            vec![
+                ("addons/liboneios-appleid.dylib", 0o755),
+                ("addons/liboneios-activation.dylib", 0o755),
+                ("addons/liboneios-location.dylib", 0o755),
+            ]
+        );
+        let hashes = cdhashes(&files);
+        assert_eq!(
+            hashes,
+            format!(
+                "{expected_cdhash} addons/liboneios-appleid.dylib\n\
+                 {expected_cdhash} addons/liboneios-activation.dylib\n\
+                 {expected_cdhash} addons/liboneios-location.dylib\n"
+            )
+        );
+        // Unsigned file is refused
+        std::fs::write(dir.join("liboneios-location.dylib"), b"not a signed Mach-O").unwrap();
+        assert!(compat_files(&dir).is_err());
+        // Missing file is refused
+        std::fs::remove_file(dir.join("liboneios-location.dylib")).unwrap();
+        assert!(compat_files(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

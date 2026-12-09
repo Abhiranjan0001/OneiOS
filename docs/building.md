@@ -28,16 +28,20 @@ The package version defaults to the local-only `0.0.0-dev`. Useful standalone st
 $T build kernel --profile 24B156 --out cli
 $T build runtime out/stage-24B156
 $T build guest all --build 24B156
+$T build guest compat [--out DIR]                     # 3 signed BSD-2-Clause-Patent compat shims (default: out/compat)
 $T build helpers core
 $T build package 0.0.0-dev
 $T build image --help
 $T build all --no-fetch --no-package --no-pack        # standalone runtime instead of a package; no image archive
 $T build all --no-camera --no-sapd --no-fairplay     # explicitly omit those default components
+$T build guest all --no-compat                        # explicitly omit the 3 compat shims from build guest all
 $T build guest metal --no-metal-rt                   # legacy bridge (missing some current frontend ABI exports)
 ```
 
 Run the runtime host suite explicitly with `$T build runtime --test`. The kernel command prints the path to pass as
-`--kernel-kc`. The guest command produces the Metal and camera bundles and a combined boot addon.
+`--kernel-kc`. The guest command produces the Metal bundle, camera plugin, and the 3 signed compatibility shims
+(`liboneios-appleid.dylib`, `liboneios-activation.dylib`, `liboneios-location.dylib`, reusing the sapd build when
+sapd is enabled), and packs them into the combined boot addon (`kernel.kc.gpuaddon` + `.cdhashes`).
 
 The CLI prints build phases, completed work, speed, and the estimated time left for phases with a measurable
 total. Interactive `build all` defaults to `--progress bars`: one live bar per lane with phase, amount, speed,
@@ -1002,8 +1006,8 @@ restore the baseline (`phone-baseline.txt` next to that script) before you relea
    `oneios-tool phone manifest DIR --stage` makes it from the phone's and stages both; `phone image-check` checks. Never stage `data.seed` from the Mac's
    `out/image/24A446`: it differs from the phone's, and a new seed makes the Data store start over.
    `runtime-asis DIR` puts back a backed-up stage whose files were replaced by hand.
-   A rebuilt capture or Metal plug-in reaches the phone's Data store without a new seed as the boot addon (hosted 0090):
-   `oneios-tool ios addon OUT --camera out/userland/camera [--metal out/userland/NativeAdrenoMetal.bundle]`, then
+   A rebuilt capture, Metal plug-in, or compat shim set reaches the phone's Data store without a new seed as the boot addon (hosted 0090):
+   `oneios-tool ios addon OUT --camera out/userland/camera [--metal out/userland/NativeAdrenoMetal.bundle] [--compat out/compat]`, then
    `oneios-tool phone addon OUT` (the sidecar `image/kernel.kc.gpuaddon`, its CDHashes into `owner-trust.json`, a
    manifest); the kernel writes it into the Data store at the next boot. `phone addon --remove` takes it away.
 2. **Start** (the app's own path, the same preflight and the tick):

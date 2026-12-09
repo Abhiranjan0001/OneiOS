@@ -2412,9 +2412,9 @@ fn make_image_takes_the_apps_request_with_the_released_runtimes_profiles() {
     );
     std::fs::remove_dir_all(b.stage("runtime/lib/kb")).unwrap();
     nothing_left(&b, "the 27.2.1 runtime-kb request");
-    // and without "profile", 27.0.1 (the staged kernel's)
+    // and without "profile", DEFAULT_BUILD's (f4103ee8: a runtime carrying 27.0.1's and 27.2.1's kernels picks 24B156)
     let last = s.ask(app.clone());
-    assert!(last["text"].as_str().unwrap().contains(&b.stage("kb/profile.toml")), "{last}");
+    assert!(last["text"].as_str().unwrap().contains(&b.stage("kb-24B156/profile.toml")), "{last}");
     // a runtime whose kernel is of no profile there: two 27.0.1 24A446 profiles are left, and iPhone18,2's is taken
     b.put(
         "stage/runtime/runtime.json",

@@ -99,12 +99,31 @@ struct RtOutput {
 }
 
 #[derive(Args)]
+struct CompatOutput {
+    /// Directory for the signed compatibility shim dylibs (default: out/compat).
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct AddonOutput {
+    #[command(flatten)]
+    guest: GuestOutput,
+    /// Compatibility shim dylibs directory (default: OUT/compat or out/compat if present).
+    #[arg(long)]
+    compat: Option<PathBuf>,
+}
+
+#[derive(Args)]
 struct AllOutput {
     #[command(flatten)]
     guest: GuestOutput,
     /// Omit the camera plugin explicitly (it is built by default).
     #[arg(long)]
     no_camera: bool,
+    /// Omit the 3 compatibility shim dylibs explicitly (built by default).
+    #[arg(long)]
+    no_compat: bool,
     /// Omit the complete sapd host/iOS/assets/injection kit explicitly.
     #[arg(long)]
     no_sapd: bool,
@@ -121,14 +140,16 @@ struct AllOutput {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Build the default kit: Metal RT, camera, sapd, FairPlay materials and addon.
+    /// Build the default kit: Metal RT, camera, compat shims, sapd, FairPlay materials and addon.
     All(AllOutput),
     /// Build the Metal bundle with the metal2vulkan-rt bridge (default).
     Metal(MetalOutput),
     /// Build the camera plugin and camera-only GPU addon.
     Camera(CameraOutput),
+    /// Build and sign the 3 OneiOS compatibility shim dylibs (AppleID, Activation, Location).
+    Compat(CompatOutput),
     /// Assemble the existing components into a combined GPU addon.
-    Addon(GuestOutput),
+    Addon(AddonOutput),
     /// Prepare the metal2vulkan-rt source, host checks/tests, or iOS bridge.
     MetalRt(RtOutput),
     /// Build sapd and fetch its verified assets; injection is explicit here.
@@ -159,8 +180,13 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     if let Action::MetalRt(options) = &action {
         return metal_build::run_rt(root, options.action, options.work.clone(), options.out.clone());
     }
+    if let Action::Compat(options) = &action {
+        sapd_build::build_compat(root, options.out.clone())?;
+        return Ok(());
+    }
     if let Action::Sapd(options) = &action {
-        return sapd_build::build(root, options);
+        sapd_build::build(root, options)?;
+        return Ok(());
     }
     if let Action::Fairplay(options) = &action {
         return fairplay_build::prepare(root, options.source.as_deref(), options.out.as_deref()).map(|_| ());
@@ -169,9 +195,11 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     let settings = match &action {
         Action::All(settings) => &settings.guest,
         Action::Camera(settings) => &settings.guest,
-        Action::Addon(settings) => settings,
+        Action::Addon(settings) => &settings.guest,
         Action::Metal(settings) => &settings.guest,
-        Action::MetalRt(_) | Action::Sapd(_) | Action::Fairplay(_) => unreachable!(),
+        Action::Compat(_) | Action::MetalRt(_) | Action::Sapd(_) | Action::Fairplay(_) => {
+            unreachable!()
+        }
     };
     let build = settings.build;
     let (runtime, suffix) = if settings.no_metal_rt { ("624bab3", "-legacy") } else { ("rt", "") };
@@ -220,18 +248,54 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     if with_camera {
         build_camera(root, &camera)?;
     }
+    let mut compat_dir: Option<PathBuf> = None;
     if let Action::All(options) = &action {
-        if !options.no_sapd {
-            sapd_build::full_kit(root, options.sapd_out.clone())?;
+        let sapd_dir =
+            if !options.no_sapd { Some(sapd_build::full_kit(root, options.sapd_out.clone())?) } else { None };
+        if !options.no_compat {
+            let dest = out.join("compat");
+            if let Some(sapd_dir) = sapd_dir {
+                fs::create_dir_all(&dest)?;
+                for name in oneios_ios::addon::COMPAT_DYLIBS {
+                    let src = sapd_dir.join("lib").join(name);
+                    let dst = dest.join(name);
+                    fs::copy(&src, &dst)?;
+                    fs::set_permissions(&dst, fs::metadata(&src)?.permissions())?;
+                }
+            } else {
+                sapd_build::build_compat(root, Some(dest.clone()))?;
+            }
+            compat_dir = Some(dest);
         }
         if !options.no_fairplay {
             fairplay_build::prepare(root, options.fairplay_source.as_deref(), Some(&out.join("fairplay-kit.json")))?;
         }
+    } else if let Action::Addon(options) = &action {
+        compat_dir = options
+            .compat
+            .clone()
+            .or_else(|| {
+                let candidate = out.join("compat");
+                candidate.is_dir().then_some(candidate)
+            })
+            .or_else(|| {
+                let candidate = root.join("out/compat");
+                candidate.is_dir().then_some(candidate)
+            });
     }
     if matches!(action, Action::All(_) | Action::Addon(_)) {
         job::step("guest addon");
         check_metal_target(&bundle, build, runtime)?;
-        metal::addon(&out.join("kernel.kc.gpuaddon"), Some(&bundle), with_camera.then_some(&camera), None)?;
+        metal::addon_with(
+            &out.join("kernel.kc.gpuaddon"),
+            Some(&bundle),
+            with_camera.then_some(&camera),
+            None,
+            compat_dir.as_deref(),
+            None,
+            false,
+            None,
+        )?;
     }
     Ok(())
 }

@@ -2716,6 +2716,7 @@ fn the_catalog() {
         ("encoder", Encoder::ALL.iter().map(|v| v.as_str()).collect()),
         ("camera-vm", CameraVm::ALL.iter().map(|v| v.as_str()).collect()),
         ("non-pac-emu", NonPacEmu::ALL.iter().map(|v| v.as_str()).collect()),
+        ("identity-production-fuses", ProductionFusesMode::ALL.iter().map(|v| v.as_str()).collect()),
     ] {
         let rule = oneios_switches::switch(name)
             .map(|s| s.rule())
@@ -3484,19 +3485,119 @@ fn identity_profile_from_the_session_config() {
     assert!(line.contains("serial ******2345") && line.contains("ecid identity-ecid"), "{line}");
     assert!(line.contains("model MXYZ3HN/A"), "{line}");
     assert!(line.contains("udid-version 2 (UDID *********************1A2B)"), "{line}");
-    assert!(!line.contains("production-fuses"), "{line}");
-    assert!(!c.identity_production_fuses);
+    assert!(line.contains("production-fuses auto"), "{line}");
+    assert!(!line.contains("production-fuses 1"), "{line}");
+    assert_eq!(c.identity_production_fuses, ProductionFusesMode::Auto);
 
-    // Opt-in identity-production-fuses=1 from session config, overridden by CLI --set identity-production-fuses=0.
+    // Explicit identity-production-fuses=1 from session config, overridden by CLI --set identity-production-fuses=0.
     write(dir.join("config/xnuhost.conf"), "identity-serial=BCDFGH2345\nidentity-production-fuses=1\n");
     let c = run(&base).unwrap();
-    assert!(c.identity_production_fuses);
+    assert_eq!(c.identity_production_fuses, ProductionFusesMode::On);
     let line = c.identity_line(None);
     assert!(line.contains("production-fuses 1"), "{line}");
     let c = run(&[&base[..], &["--set", "identity-production-fuses=0"]].concat()).unwrap();
-    assert!(!c.identity_production_fuses);
+    assert_eq!(c.identity_production_fuses, ProductionFusesMode::Off);
+    let line = c.identity_line(None);
+    assert!(line.contains("production-fuses 0"), "{line}");
+
+    // Legacy boolean spellings remain accepted alongside auto/0/1.
+    for (raw, want) in [
+        ("auto", ProductionFusesMode::Auto),
+        ("0", ProductionFusesMode::Off),
+        ("no", ProductionFusesMode::Off),
+        ("false", ProductionFusesMode::Off),
+        ("off", ProductionFusesMode::Off),
+        ("1", ProductionFusesMode::On),
+        ("yes", ProductionFusesMode::On),
+        ("true", ProductionFusesMode::On),
+        ("on", ProductionFusesMode::On),
+    ] {
+        let mut cfg = Config::default();
+        assert!(cfg.set("identity-production-fuses", raw).is_ok(), "{raw}");
+        assert_eq!(cfg.identity_production_fuses, want, "{raw}");
+    }
     assert!(Config::default().set("identity-production-fuses", "maybe").is_err());
+    assert!(Config::default().set("identity-production-fuses", "2").is_err());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_production_fuses_guards_activation() {
+    let default_args = "-v debug=0x8";
+
+    // Off: always dev-fused, no warning regardless of addon/kernel/boot-args.
+    for (has_shim, has_kern, args) in
+        [(true, true, default_args), (false, false, "sheng-gpu-addon=0 oneios-appleid-compat=0")]
+    {
+        let d = resolve_production_fuses(ProductionFusesMode::Off, has_shim, has_kern, args);
+        assert!(!d.enabled && !d.missing_shim_warning, "{d:?}");
+        assert!(d.reason.contains("identity-production-fuses=0"), "{d:?}");
+    }
+
+    // Auto: enabled only when all 4 safety gates pass.
+    let d = resolve_production_fuses(ProductionFusesMode::Auto, true, true, default_args);
+    assert!(d.enabled && !d.missing_shim_warning, "{d:?}");
+    assert!(d.reason.contains("liboneios-activation.dylib"), "{d:?}");
+
+    // Auto: sheng-gpu-addon=0 disables boot addon mount -> stay dev-fused.
+    let d = resolve_production_fuses(ProductionFusesMode::Auto, true, true, "-v sheng-gpu-addon=0 debug=0x8");
+    assert!(!d.enabled && !d.missing_shim_warning, "{d:?}");
+    assert!(d.reason.contains("sheng-gpu-addon=0"), "{d:?}");
+
+    // Auto: oneios-appleid-compat=0 disables injection -> stay dev-fused.
+    let d = resolve_production_fuses(ProductionFusesMode::Auto, true, true, "-v oneios-appleid-compat=0");
+    assert!(!d.enabled && !d.missing_shim_warning, "{d:?}");
+    assert!(d.reason.contains("oneios-appleid-compat=0"), "{d:?}");
+
+    // Repeated boot-args: last occurrence wins; non-matching prefixes do not trigger.
+    let d = resolve_production_fuses(
+        ProductionFusesMode::Auto,
+        true,
+        true,
+        "oneios-appleid-compat=0 oneios-appleid-compat=1",
+    );
+    assert!(d.enabled && !d.missing_shim_warning, "{d:?}");
+    let d = resolve_production_fuses(
+        ProductionFusesMode::Auto,
+        true,
+        true,
+        "oneios-appleid-compat=1\toneios-appleid-compat=0",
+    );
+    assert!(!d.enabled && !d.missing_shim_warning, "{d:?}");
+    let d = resolve_production_fuses(ProductionFusesMode::Auto, true, true, "sheng-gpu-addon=0 sheng-gpu-addon=1");
+    assert!(d.enabled && !d.missing_shim_warning, "{d:?}");
+    let d = resolve_production_fuses(ProductionFusesMode::Auto, true, true, "sheng-gpu-addon=1 sheng-gpu-addon=0");
+    assert!(!d.enabled && !d.missing_shim_warning, "{d:?}");
+    let d = resolve_production_fuses(
+        ProductionFusesMode::Auto,
+        true,
+        true,
+        "not-sheng-gpu-addon=0 not-oneios-appleid-compat=0",
+    );
+    assert!(d.enabled && !d.missing_shim_warning, "{d:?}");
+
+    // Auto: old kernel without hosted 0124 -> stay dev-fused.
+    let d = resolve_production_fuses(ProductionFusesMode::Auto, true, false, default_args);
+    assert!(!d.enabled && !d.missing_shim_warning, "{d:?}");
+    assert!(d.reason.contains("0124"), "{d:?}");
+
+    // Auto: boot addon missing addons/liboneios-activation.dylib -> stay dev-fused (issue #109 guard).
+    let d = resolve_production_fuses(ProductionFusesMode::Auto, false, true, default_args);
+    assert!(!d.enabled && !d.missing_shim_warning, "{d:?}");
+    assert!(d.reason.contains("liboneios-activation.dylib"), "{d:?}");
+
+    // On: forced production fuses; warns iff any of the 4 prerequisites is missing.
+    let d = resolve_production_fuses(ProductionFusesMode::On, true, true, default_args);
+    assert!(d.enabled && !d.missing_shim_warning, "{d:?}");
+    for (has_shim, has_kern, args) in [
+        (false, true, default_args),
+        (true, false, default_args),
+        (true, true, "sheng-gpu-addon=0"),
+        (true, true, "oneios-appleid-compat=0"),
+    ] {
+        let d = resolve_production_fuses(ProductionFusesMode::On, has_shim, has_kern, args);
+        assert!(d.enabled && d.missing_shim_warning, "{has_shim} {has_kern} {args:?}: {d:?}");
+    }
 }
 
 #[test]

@@ -310,150 +310,52 @@ impl<'a> SapdBuild<'a> {
         let mescal_src = work.join("inject_mescal.m");
         stage_mescal_source(&mescal_src)?;
         let fairplay_src = self.root.join("tools/sapd/fairplay_serve.c");
-        let compat_dir = self.root.join("tools/sapd/compat");
-        let appleid_src = compat_dir.join("OneiOSAppleID.mm");
-        let activation_src = compat_dir.join("OneiOSActivation.mm");
-        let location_src = compat_dir.join("OneiOSLocation.mm");
-        for src in [&fairplay_src, &appleid_src, &activation_src, &location_src] {
-            if !src.is_file() {
-                return Err(format!("sapd-build: missing {}", src.display()).into());
-            }
+        if !fairplay_src.is_file() {
+            return Err(format!("sapd-build: missing {}", fairplay_src.display()).into());
         }
-
-        // If neither out/ios27-tbd nor the SDK carries libMobileGestalt.tbd, emit a minimal TBD v4
-        // stub for /usr/lib/libMobileGestalt.dylib so OneiOSActivation.mm links with a proper
-        // two-level namespace binding (never -undefined dynamic_lookup).
-        let mg_stub_dir = if ios.tbd.join("usr/lib/libMobileGestalt.tbd").is_file()
-            || ios.sdk.join("usr/lib/libMobileGestalt.tbd").is_file()
-        {
-            None
-        } else {
-            let stub_dir = work.join("tbd-stubs");
-            fs::create_dir_all(&stub_dir)?;
-            fs::write(stub_dir.join("libMobileGestalt.tbd"), MOBILE_GESTALT_TBD)?;
-            Some(stub_dir)
-        };
 
         let mescal = work.join("libhakios-mescal.dylib");
         let store = work.join("libhakios-store.dylib");
         let fairplay = work.join("liboneios-fairplay.dylib");
-        let appleid = work.join("liboneios-appleid.dylib");
-        let activation = work.join("liboneios-activation.dylib");
-        let location = work.join("liboneios-location.dylib");
 
         struct DylibSpec<'b> {
             source: PathBuf,
             output: &'b Path,
-            cxx: bool,
             objc_arc: bool,
-            install_name: Option<&'b str>,
-            include_dir: Option<&'b Path>,
             frameworks: &'b [&'b str],
-            lib_dir: Option<&'b Path>,
-            libs: &'b [&'b str],
         }
         let compile = [
-            DylibSpec {
-                source: mescal_src,
-                output: &mescal,
-                cxx: false,
-                objc_arc: true,
-                install_name: None,
-                include_dir: None,
-                frameworks: &["Foundation"],
-                lib_dir: None,
-                libs: &[],
-            },
+            DylibSpec { source: mescal_src, output: &mescal, objc_arc: true, frameworks: &["Foundation"] },
             DylibSpec {
                 source: work.join("inject_store.c"),
                 output: &store,
-                cxx: false,
                 objc_arc: false,
-                install_name: None,
-                include_dir: None,
                 frameworks: &["Foundation", "CoreFoundation"],
-                lib_dir: None,
-                libs: &[],
             },
-            DylibSpec {
-                source: fairplay_src,
-                output: &fairplay,
-                cxx: false,
-                objc_arc: false,
-                install_name: None,
-                include_dir: None,
-                frameworks: &[],
-                lib_dir: None,
-                libs: &[],
-            },
-            DylibSpec {
-                source: appleid_src,
-                output: &appleid,
-                cxx: true,
-                objc_arc: true,
-                install_name: Some("/System/Library/Extensions/liboneios-appleid.dylib"),
-                include_dir: Some(&compat_dir),
-                frameworks: &["CoreFoundation", "Foundation", "Security"],
-                lib_dir: None,
-                libs: &[],
-            },
-            DylibSpec {
-                source: activation_src,
-                output: &activation,
-                cxx: true,
-                objc_arc: true,
-                install_name: Some("/System/Library/Extensions/liboneios-activation.dylib"),
-                include_dir: Some(&compat_dir),
-                frameworks: &["CoreFoundation", "Foundation"],
-                lib_dir: mg_stub_dir.as_deref(),
-                libs: &["MobileGestalt"],
-            },
-            DylibSpec {
-                source: location_src,
-                output: &location,
-                cxx: true,
-                objc_arc: true,
-                install_name: Some("/System/Library/Extensions/liboneios-location.dylib"),
-                include_dir: Some(&compat_dir),
-                frameworks: &["Foundation"],
-                lib_dir: None,
-                libs: &[],
-            },
+            DylibSpec { source: fairplay_src, output: &fairplay, objc_arc: false, frameworks: &[] },
         ];
         pool.install(|| {
             compile.par_iter().try_for_each(|spec| -> Result<()> {
-                let tool = if spec.cxx { "scripts/ios/ios-clang++" } else { "scripts/ios/ios-clang" };
-                let mut clang = Command::new(self.root.join(tool));
+                let mut clang = Command::new(self.root.join("scripts/ios/ios-clang"));
                 clang.arg("-dynamiclib");
-                if spec.cxx {
-                    clang.args(["-O2", "-Wall", "-Wextra", "-Werror", "-Wl,-not_for_dyld_shared_cache"]);
-                }
                 if spec.objc_arc {
                     clang.arg("-fobjc-arc");
                 }
-                if let Some(install_name) = spec.install_name {
-                    clang.arg("-install_name").arg(install_name);
-                }
-                if let Some(dir) = spec.include_dir {
-                    clang.arg("-I").arg(dir);
-                }
                 for fw in spec.frameworks {
                     clang.arg("-framework").arg(fw);
-                }
-                if let Some(lib_dir) = spec.lib_dir {
-                    clang.arg("-L").arg(lib_dir);
-                }
-                for lib in spec.libs {
-                    clang.arg(format!("-l{lib}"));
                 }
                 clang.arg(&spec.source).arg("-o").arg(spec.output);
                 ios.apply(&mut clang);
                 checked(&mut clang, "compile sapd injection dylib")
             })
         })?;
-        for library in [&mescal, &store, &fairplay, &appleid, &activation, &location] {
+        for library in [&mescal, &store, &fairplay] {
             checked(Command::new(&ldid).arg("-S").arg(library), "sign sapd injection dylib")?;
             copy_artifact(library, &self.out.join("lib").join(library.file_name().unwrap()))?;
+        }
+        let compat_dir = build_compat_with_jobs(self.root, Some(work.join("compat")), jobs)?;
+        for name in oneios_ios::addon::COMPAT_DYLIBS {
+            copy_artifact(&compat_dir.join(name), &self.out.join("lib").join(name))?;
         }
         println!(
             "sapd-build: inject dylibs (hakios {} + fairplay_serve.c + compat shims): {}",
@@ -462,6 +364,210 @@ impl<'a> SapdBuild<'a> {
         );
         Ok(())
     }
+}
+
+struct CompatSpec {
+    source: &'static str,
+    dylib: &'static str,
+    identifier: &'static str,
+    frameworks: &'static [&'static str],
+    needs_mobile_gestalt: bool,
+}
+
+const COMPAT_SPECS: [CompatSpec; 3] = [
+    CompatSpec {
+        source: "OneiOSAppleID.mm",
+        dylib: "liboneios-appleid.dylib",
+        identifier: "org.oneios.compat.appleid",
+        frameworks: &["CoreFoundation", "Foundation", "Security"],
+        needs_mobile_gestalt: false,
+    },
+    CompatSpec {
+        source: "OneiOSActivation.mm",
+        dylib: "liboneios-activation.dylib",
+        identifier: "org.oneios.compat.activation",
+        frameworks: &["CoreFoundation", "Foundation"],
+        needs_mobile_gestalt: true,
+    },
+    CompatSpec {
+        source: "OneiOSLocation.mm",
+        dylib: "liboneios-location.dylib",
+        identifier: "org.oneios.compat.location",
+        frameworks: &["Foundation"],
+        needs_mobile_gestalt: false,
+    },
+];
+
+/// Compile and sign the 3 pure in-tree `BSD-2-Clause-Patent` compatibility shims
+/// (`liboneios-{appleid,activation,location}.dylib` from `tools/sapd/compat/*.mm`) into `out`
+/// (default: `out/compat`). Uses OneiOS's built-in Rust signer (`oneios_ios::sign::sign`,
+/// falling back to `ldid -S` only if `codesign_allocate` is absent) and verifies every output
+/// via `oneios_tweaks::macho::describe`.
+pub fn build_compat(root: &Path, out: Option<PathBuf>) -> Result<PathBuf> {
+    build_compat_with_jobs(root, out, build_jobs())
+}
+
+fn build_compat_with_jobs(root: &Path, out: Option<PathBuf>, jobs: usize) -> Result<PathBuf> {
+    job::step("compat compile and sign");
+    let ios = IosEnv::load(root)?;
+    let expected_arch = if ios.target.starts_with("arm64e-") {
+        "arm64e"
+    } else if ios.target.starts_with("arm64-") {
+        "arm64"
+    } else {
+        return Err(format!("compat: {}: not an arm64 or arm64e iOS target", ios.target).into());
+    };
+    let out = out.unwrap_or_else(|| root.join("out/compat"));
+    fs::create_dir_all(&out)?;
+    let out = out.canonicalize()?;
+
+    let compat_dir = root.join("tools/sapd/compat");
+    for spec in COMPAT_SPECS {
+        let src = compat_dir.join(spec.source);
+        if !src.is_file() {
+            return Err(format!("compat: missing {}", src.display()).into());
+        }
+    }
+
+    // If neither out/ios27-tbd nor the SDK carries libMobileGestalt.tbd, emit a minimal TBD v4
+    // stub for /usr/lib/libMobileGestalt.dylib so OneiOSActivation.mm links with a proper
+    // two-level namespace binding (never -undefined dynamic_lookup).
+    let mg_stub_dir = if ios.tbd.join("usr/lib/libMobileGestalt.tbd").is_file()
+        || ios.sdk.join("usr/lib/libMobileGestalt.tbd").is_file()
+    {
+        None
+    } else {
+        let stub_dir = out.join(format!(".tbd-stubs-{}", std::process::id()));
+        fs::create_dir_all(&stub_dir)?;
+        fs::write(stub_dir.join("libMobileGestalt.tbd"), MOBILE_GESTALT_TBD)?;
+        Some(stub_dir)
+    };
+    let _cleanup = mg_stub_dir.as_ref().map(|d| job::temp(d.clone()));
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs.max(1)).build()?;
+    pool.install(|| {
+        COMPAT_SPECS.par_iter().try_for_each(|spec| -> Result<()> {
+            let output = out.join(spec.dylib);
+            let mut clang = Command::new(root.join("scripts/ios/ios-clang++"));
+            clang
+                .args([
+                    "-dynamiclib",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-Wl,-not_for_dyld_shared_cache",
+                    "-fobjc-arc",
+                    "-install_name",
+                ])
+                .arg(format!("/System/Library/Extensions/{}", spec.dylib))
+                .arg("-I")
+                .arg(&compat_dir);
+            for fw in spec.frameworks {
+                clang.arg("-framework").arg(fw);
+            }
+            if spec.needs_mobile_gestalt {
+                if let Some(lib_dir) = mg_stub_dir.as_deref() {
+                    clang.arg("-L").arg(lib_dir);
+                }
+                clang.arg("-lMobileGestalt");
+            }
+            clang.arg(compat_dir.join(spec.source)).arg("-o").arg(&output);
+            ios.apply(&mut clang);
+            checked(&mut clang, &format!("compile {}", spec.dylib))
+        })
+    })?;
+
+    let allocator = find_codesign_allocate(root, &ios);
+    let mut cdhash_lines = Vec::with_capacity(COMPAT_SPECS.len());
+    for spec in COMPAT_SPECS {
+        let output = out.join(spec.dylib);
+        let data = fs::read(&output)?;
+        let macho = oneios_ios::macho::MachO::parse(&data)?;
+        if macho.arch() != expected_arch {
+            return Err(format!(
+                "compat: {} did not produce an {expected_arch} dylib (got {})",
+                spec.dylib,
+                macho.arch()
+            )
+            .into());
+        }
+        if let Some(alloc) = allocator.as_deref() {
+            let path_str = output
+                .to_str()
+                .ok_or_else(|| format!("compat: output path is not valid UTF-8: {}", output.display()))?;
+            let signed = oneios_ios::sign::sign(path_str, spec.identifier, None, alloc)?;
+            let line = signed.line();
+            if !line.contains(&format!("{expected_arch} pages=4096")) {
+                return Err(format!(
+                    "compat: {} is not {expected_arch} with 4 KiB signature pages: {line}",
+                    spec.dylib
+                )
+                .into());
+            }
+            println!("{line}");
+            cdhash_lines.push(line);
+        } else if let Some(ldid) = find_ldid(&ios) {
+            checked(Command::new(&ldid).arg("-S").arg(&output), &format!("sign {} with ldid", spec.dylib))?;
+        } else {
+            return Err(
+                "compat: neither codesign_allocate nor ldid found (run scripts/setup/ios-toolchain.sh --ld)".into()
+            );
+        }
+
+        let signed_bytes = fs::read(&output)?;
+        let slices = oneios_tweaks::macho::describe(&signed_bytes)
+            .map_err(|e| format!("compat: {} failed Mach-O signature verification: {e}", output.display()))?;
+        if slices.is_empty()
+            || slices.iter().any(|slice| {
+                slice.arch != expected_arch
+                    || slice.cdhash.len() != 40
+                    || (allocator.is_some() && slice.page_size != 4096)
+            })
+        {
+            return Err(format!(
+                "compat: {} must be a signed {expected_arch} Mach-O with a valid CDHash",
+                output.display()
+            )
+            .into());
+        }
+        if allocator.is_none() {
+            let s = &slices[0];
+            let line = format!("{} {} pages={} {} {}", s.cdhash, s.arch, s.page_size, s.identifier, output.display());
+            println!("{line}");
+            cdhash_lines.push(line);
+        }
+    }
+    fs::write(out.join("cdhashes.txt"), format!("{}\n", cdhash_lines.join("\n")))?;
+    println!("compat: built 3 shims in {}", out.display());
+    Ok(out)
+}
+
+fn find_codesign_allocate(root: &Path, ios: &IosEnv) -> Option<PathBuf> {
+    if let Ok(path) = oneios_ios::sign::allocator(root) {
+        return Some(path);
+    }
+    let from_cctools = ios.cctools.join("codesign_allocate");
+    if oneios_ios::is_executable(&from_cctools) {
+        return Some(from_cctools);
+    }
+    if let Some(ld) = std::env::var_os("IOS_LD").filter(|value| !value.is_empty()) {
+        let from_ld = PathBuf::from(ld).with_file_name("codesign_allocate");
+        if oneios_ios::is_executable(&from_ld) {
+            return Some(from_ld);
+        }
+    }
+    if cfg!(target_os = "macos") {
+        if let Ok(result) = Command::new("xcrun").args(["--sdk", "iphoneos", "--find", "codesign_allocate"]).output() {
+            if result.status.success() {
+                let candidate = PathBuf::from(String::from_utf8_lossy(&result.stdout).trim());
+                if oneios_ios::is_executable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Minimal TBD v4 stub for `/usr/lib/libMobileGestalt.dylib` used only when neither `out/ios27-tbd`
@@ -903,8 +1009,8 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
 }
 
 /// The complete kit required by `build guest all`: host test/fetch binary, the
-/// phone signer, verified assets, and both injection dylibs. Tests are not run.
-pub fn full_kit(root: &Path, out: Option<PathBuf>) -> Result<()> {
+/// phone signer, verified assets, and injection + compat dylibs. Tests are not run.
+pub fn full_kit(root: &Path, out: Option<PathBuf>) -> Result<PathBuf> {
     let options = Options {
         out,
         component: vec![Component::Host, Component::Ios, Component::Assets, Component::Inject],
@@ -920,7 +1026,7 @@ pub fn full_kit(root: &Path, out: Option<PathBuf>) -> Result<()> {
     build(root, &options)
 }
 
-pub fn build(root: &Path, options: &Options) -> Result<()> {
+pub fn build(root: &Path, options: &Options) -> Result<PathBuf> {
     let mut selected: BTreeSet<Component> = options.component.iter().copied().collect();
     if options.component.is_empty() {
         if !options.no_host {
@@ -1047,7 +1153,7 @@ pub fn build(root: &Path, options: &Options) -> Result<()> {
         println!("  inject         {}", build.out.join("lib").display());
     }
     println!("  FairPlay note: sapd signs storefront actions; it does not replace the FairPlayIOKit bridge.");
-    Ok(())
+    Ok(build.out)
 }
 
 fn run_lanes<A, B>(a: A, b: B) -> Result<()>

@@ -926,7 +926,6 @@ impl Session {
         machine.imei = config.identity_imei.clone();
         machine.model_number = config.identity_model.clone();
         machine.udid_version = config.identity_udid_version;
-        machine.production_fuses = config.identity_production_fuses;
         logi!("{identity}");
         machine.display_width = fb_width;
         machine.display_height = fb_height;
@@ -1004,6 +1003,31 @@ impl Session {
                     crate::addon::runtime_addon(&config.runtime, self.image_set.as_ref().map(|s| s.build.as_str()))
                 }),
         };
+        let addon_has_activation =
+            crate::addon::addon_has_file(addon.as_ref().map(|a| a.blob.as_slice()), crate::addon::ACTIVATION_DYLIB);
+        let kernel_supports_compat = image
+            .windows(crate::addon::APPLEID_COMPAT_BOOT_ARG.len())
+            .any(|w| w == crate::addon::APPLEID_COMPAT_BOOT_ARG);
+        let fuses_decision = config::resolve_production_fuses(
+            config.identity_production_fuses,
+            addon_has_activation,
+            kernel_supports_compat,
+            &config.boot_args,
+        );
+        machine.production_fuses = fuses_decision.enabled;
+        logi!(
+            "identity: production-fuses={} -> {} ({})",
+            config.identity_production_fuses.as_str(),
+            u8::from(fuses_decision.enabled),
+            fuses_decision.reason
+        );
+        if fuses_decision.missing_shim_warning {
+            loge!(
+                "identity: WARNING: identity-production-fuses=1 forced without active liboneios-activation.dylib ({}); \
+                 Setup.app may loop on Unable to Activate",
+                fuses_decision.reason
+            );
+        }
         let policies = sidecar(&config.kernel, "vroot", 128 << 20);
         // Apple's trust caches of the set (IM4P) and the owner module, as the sidecar the kernel takes, unless one is
         // shipped.

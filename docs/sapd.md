@@ -195,10 +195,14 @@ Each shim is injected automatically when its dylib is present in `/System/Librar
   `mobileactivationd`: interposes `MGCopyAnswer` strictly inside `mobileactivationd` to answer dev-fuse values
   (`CertificateProductionStatus=0`, `EffectiveProductionStatusAp=0`, `CertificateSecurityMode=1`,
   `EffectiveSecurityModeSEP=1`) and hooks `-[DeviceType should_hactivate]` -> `YES` (leaving
-  `-[MobileActivationDaemon getActivationStateWithCompletionBlock:]` untouched). Opt-in pair with
-  `identity-production-fuses=1` in `xnuhost.conf` (default `0`, docs/userland.md section 4c) only when
-  `liboneios-activation.dylib` is actually staged in the guest addon (without it, `identity-production-fuses=1`
-  causes `Setup.app` to loop on "Unable to Activate", issue #109).
+  `-[MobileActivationDaemon getActivationStateWithCompletionBlock:]` untouched). Automatically paired with
+  `identity-production-fuses=auto` (default, docs/userland.md section 4c): `xnuhost` enables production fuses in
+  the device tree **only** when all four safety gates hold — `addons/liboneios-activation.dylib` is non-empty in
+  the loaded `gpuaddon`, the kernel carries hosted 0124's `oneios-appleid-compat` injection, and neither
+  `sheng-gpu-addon=0` nor `oneios-appleid-compat=0` is set in boot-args — otherwise staying dev-fused (`0`) so
+  `Setup.app` can never loop on `"Unable to Activate"` (issue #109; `identity-production-fuses=0` forces dev fuses,
+  `=1` forces production fuses with a warning if any gate is unmet; proof in `xnuhost.log`:
+  `identity: production-fuses=<auto|0|1> -> <0|1> (<reason>)`).
 - `/System/Library/Extensions/liboneios-location.dylib` (`tools/sapd/compat/OneiOSLocation.mm`) -> `locationd`:
   hooks `-[CLMescalSigner initInSilo:]` -> `nil` so `locationd` takes its own SAP-init failure path instead of
   blocking its silo on `fairplayd`.

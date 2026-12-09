@@ -1522,27 +1522,31 @@ pub fn gpuaddon(bundle: &Path, output: &Path, gl: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// `ios addon OUTPUT [--metal BUNDLE] [--camera DIR]`: the boot addon (the kernel.kc.gpuaddon sidecar) with the Metal
-/// plug-in under addons/ (hosted 0031's union), the capture plug-in under camera/ (hosted 0090's), or both; and
-/// OUTPUT.cdhashes, one `CDHASH NAME` line for each Mach-O file in it: the CDHashes the image's owner-trust.json must
-/// list (`oneios-tool phone addon OUTPUT` adds them).
+/// `ios addon OUTPUT [--metal BUNDLE] [--camera DIR] [--compat DIR]`: the boot addon (the kernel.kc.gpuaddon sidecar)
+/// with the Metal plug-in under addons/ (hosted 0031's union), the capture plug-in under camera/ (hosted 0090's),
+/// the 3 compat shims under addons/ (hosted 0031), or any combination; and OUTPUT.cdhashes, one `CDHASH NAME` line
+/// for each Mach-O file in it: the CDHashes the image's owner-trust.json must list (`oneios-tool phone addon OUTPUT`
+/// adds them).
 pub fn addon(output: &Path, metal: Option<&Path>, camera: Option<&Path>, gl: Option<&Path>) -> Result<()> {
-    addon_with(output, metal, camera, gl, None, false, None)
+    addon_with(output, metal, camera, gl, None, None, false, None)
 }
 
-/// The composable form of [`addon`]. `merge` keeps an existing sidecar's Metal/camera (or other) files;
-/// `service_tree` adds the OneiOS service namespace from a TREE/oneios layout (hosted 0121).
+/// The composable form of [`addon`]. `compat` adds the 3 signed compatibility shim dylibs under `addons/`;
+/// `merge` keeps an existing sidecar's Metal/camera (or other) files; `service_tree` adds the OneiOS service
+/// namespace from a TREE/oneios layout (hosted 0121).
+#[allow(clippy::too_many_arguments)]
 pub fn addon_with(
     output: &Path,
     metal: Option<&Path>,
     camera: Option<&Path>,
     gl: Option<&Path>,
+    compat: Option<&Path>,
     merge: Option<&Path>,
     replace: bool,
     service_tree: Option<&Path>,
 ) -> Result<()> {
-    if metal.is_none() && camera.is_none() && merge.is_none() && service_tree.is_none() {
-        bail!("ios addon OUTPUT --metal BUNDLE and/or --camera DIR, --service-tree DIR or --merge ADDON: nothing to put in it");
+    if metal.is_none() && camera.is_none() && compat.is_none() && merge.is_none() && service_tree.is_none() {
+        bail!("ios addon OUTPUT --metal BUNDLE and/or --camera DIR, --compat DIR, --service-tree DIR or --merge ADDON: nothing to put in it");
     }
     let mut files = if let Some(path) = merge {
         let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
@@ -1559,6 +1563,9 @@ pub fn addon_with(
     }
     if let Some(dir) = camera {
         added.extend(camera_files(dir)?);
+    }
+    if let Some(dir) = compat {
+        added.extend(boot_addon::compat_files(dir)?);
     }
     if let Some(tree) = service_tree {
         added.extend(boot_addon::service_tree_files(tree)?);
@@ -2133,6 +2140,89 @@ mod tests {
         assert!(addon(&dir.join("x"), None, None, None).is_err());
         std::fs::write(dir.join("other.dylib"), b"x").unwrap();
         assert!(addon(&dir.join("x"), None, Some(&dir.join("other.dylib")), None).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn addon_with_compat_packs_dylibs_and_writes_cdhashes() {
+        use sha2::Digest;
+        let dir = std::env::temp_dir().join(format!("oneios-ios-addon-compat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let compat = dir.join("compat");
+        std::fs::create_dir_all(&compat).unwrap();
+
+        let make_signed = |ident: &str| -> Vec<u8> {
+            let payload = ident.as_bytes();
+            let mut ident_z = ident.as_bytes().to_vec();
+            ident_z.push(0);
+            let hash_offset = 44 + ident_z.len() as u32;
+            let code_hash = sha2::Sha256::digest(payload).to_vec();
+            let mut fields = Vec::new();
+            for value in [0x20400u32, 0x2, hash_offset, 44, 0, 1, payload.len() as u32] {
+                fields.extend_from_slice(&value.to_be_bytes());
+            }
+            fields.extend_from_slice(&[32, 2, 0, 12]);
+            fields.extend_from_slice(&0u32.to_be_bytes());
+            let mut directory = vec![0xFADE0C02u32.to_be_bytes().as_slice()].concat();
+            directory.extend_from_slice(&((8 + fields.len() + ident_z.len() + code_hash.len()) as u32).to_be_bytes());
+            directory.extend_from_slice(&fields);
+            directory.extend_from_slice(&ident_z);
+            directory.extend_from_slice(&code_hash);
+            let mut signature = Vec::new();
+            for value in [0xFADE0CC0u32, 20 + directory.len() as u32, 1, 0, 20] {
+                signature.extend_from_slice(&value.to_be_bytes());
+            }
+            signature.extend_from_slice(&directory);
+            let build: Vec<u8> =
+                [0x32u32, 24, 2, 27 << 16, 27 << 16, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+            let commands_size = build.len() as u32 + 16;
+            let signature_offset = 32 + commands_size + payload.len() as u32;
+            let mut data = Vec::new();
+            for value in [0xFEEDFACFu32, 0x0100000C, 0x8000_0002u32, 6, 2, commands_size, 0, 0] {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            data.extend_from_slice(&build);
+            for value in [0x1Du32, 16, signature_offset, signature.len() as u32] {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            data.extend_from_slice(payload);
+            data.extend_from_slice(&signature);
+            data
+        };
+
+        let mut expected_hashes = String::new();
+        for (name, id) in [
+            ("liboneios-appleid.dylib", "org.oneios.compat.appleid"),
+            ("liboneios-activation.dylib", "org.oneios.compat.activation"),
+            ("liboneios-location.dylib", "org.oneios.compat.location"),
+        ] {
+            let bytes = make_signed(id);
+            let cd = oneios_tweaks::macho::describe(&bytes).unwrap()[0].cdhash.clone();
+            expected_hashes.push_str(&format!("{cd} addons/{name}\n"));
+            std::fs::write(compat.join(name), bytes).unwrap();
+        }
+
+        let out = dir.join("compat.gpuaddon");
+        addon_with(&out, None, None, None, Some(&compat), None, false, None).unwrap();
+        let files = read_gpuaddon(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(
+            files.iter().map(|(n, m, _)| (n.as_str(), *m)).collect::<Vec<_>>(),
+            vec![
+                ("addons/liboneios-appleid.dylib", 0o755),
+                ("addons/liboneios-activation.dylib", 0o755),
+                ("addons/liboneios-location.dylib", 0o755),
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("compat.gpuaddon.cdhashes")).unwrap(), expected_hashes);
+
+        // Unsigned compat dylib is refused
+        std::fs::write(compat.join("liboneios-activation.dylib"), b"unsigned").unwrap();
+        assert!(addon_with(&dir.join("bad1.gpuaddon"), None, None, None, Some(&compat), None, false, None).is_err());
+
+        // Missing compat dylib is refused
+        std::fs::remove_file(compat.join("liboneios-activation.dylib")).unwrap();
+        assert!(addon_with(&dir.join("bad2.gpuaddon"), None, None, None, Some(&compat), None, false, None).is_err());
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
