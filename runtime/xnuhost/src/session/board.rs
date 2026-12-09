@@ -789,7 +789,10 @@ impl Session {
         let (base, spi) = slots.next();
         let Some(input_dev) = input_dev else { return Err(BootFailed) };
         let prepare_blobs = config.s26_gpu_blob_prep && config.host.is_some_and(|h| h.0.name == "galaxy-s26-ultra");
-        let gpu_dev = if prepare_blobs {
+        let gpu_dev = if config.gpu_frame_offload && have_3d && kgsl {
+            logi!("gpu: S25 Ultra frame transfers run outside the virtio core lock");
+            virtio_gpu::create_3d_offloading_frames(base, spi, fb_width, fb_height, gpu, prepare_blobs)
+        } else if prepare_blobs {
             virtio_gpu::create_3d_preparing_blobs(base, spi, fb_width, fb_height, gpu)
         } else {
             virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu)

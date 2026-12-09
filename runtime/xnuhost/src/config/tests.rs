@@ -1364,6 +1364,8 @@ fn host_clear(mut c: Config) -> Config {
     c.s24_camera_spin_host = false;
     c.s24_motion_coalesce_host = false;
     c.s25_plus_gpsd_loop_host = false;
+    c.gpu_frame_offload = false;
+    c.task_trim_pacing = false;
     c.host = None;
     c.given.remove("host-device");
     c
@@ -3716,4 +3718,32 @@ fn s26_gpu_experiments_are_explicit() {
     assert!(c.s26_gpu_refresh_budget && c.s26_gpu_blob_prep);
     c.set("s26-gpu-refresh-budget", "0").unwrap();
     assert!(!c.s26_gpu_refresh_budget && c.s26_gpu_blob_prep);
+}
+
+#[test]
+fn s25_ultra_perf_defaults_are_scoped_and_reversible() {
+    let dir = testdir("s25u-performance");
+    let image = image_set(&dir, "host-image");
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: dir.to_str().unwrap().into() };
+    let s25u = host_props(&dir, "s25u", "SM-S938U", "SM8750");
+    let cfg = rig.finish(Some(&s25u), None, None).unwrap();
+    assert!(cfg.gpu_frame_offload && cfg.task_trim_pacing);
+    let cfg = rig.finish_sets(Some(&s25u), None, &["gpu-frame-offload=0", "task-trim-pacing=0"]).unwrap();
+    assert!(!cfg.gpu_frame_offload && !cfg.task_trim_pacing);
+    for (name, model, soc) in [
+        ("s24u", "SM-S928B", "SM8650"),
+        ("s25", "SM-S931B", "SM8750"),
+        ("s25p", "SM-S936B", "SM8750"),
+        ("s26u", "SM-S948B", "SM8850"),
+        ("soc-only", "", "SM8750"),
+    ] {
+        let other = host_props(&dir, name, model, soc);
+        let cfg = rig
+            .finish_sets(Some(&other), Some("galaxy-s25-ultra"), &["gpu-frame-offload=1", "task-trim-pacing=1"])
+            .unwrap();
+        assert!(!cfg.gpu_frame_offload && !cfg.task_trim_pacing);
+    }
+    fs::remove_dir_all(dir).ok();
 }
