@@ -379,6 +379,17 @@ if command -v "${CC:-cc}" > /dev/null; then
 else
   echo "skipped: 0103's rewrite (no ${CC:-cc})"
 fi
+# The S24 orientation candidate is the same C routine included in the staged motion transport.
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/tests/test_motion_orientation.c \
+    -o "$t/test" || fail "motion orientation: build"
+  "$t/test" || fail "motion orientation: confidence and dwell trajectories"
+  rm -rf "$t"
+  ok "motion orientation: true rotations, transient motion, sparse samples and stalls"
+else
+  echo "skipped: motion orientation (no ${CC:-cc})"
+fi
 # The GPU archive's choice of accelerator (a56-gpu, 2026-11-24; kernel/patches/oneios-hosted/gpu/OneiOSGpuChoice.h, as
 # OneiOSAdreno.cpp includes it): an MSM capset (or none read) without oneios-gpu-amd keeps the rule of every boot before
 # (the S24 Ultra), an AMDGPU capset never gets the Adreno accelerator, oneios-gpu-amd=1 on it gets the A56's whatever
