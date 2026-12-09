@@ -7,6 +7,7 @@
 
 pub mod adb;
 pub mod app;
+mod benchmark;
 pub mod checks;
 pub mod cpu;
 pub mod cycle;
@@ -43,6 +44,11 @@ pub struct Cli {
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Run or report a native-display benchmark (logs stay local)
+    Benchmark {
+        #[command(subcommand)]
+        command: benchmark::Command,
+    },
     /// Root, the host phone (the table entry xnuhost will pick), the installed app, the session, and what
     /// `oneios_root.sh status` says (read only)
     Status {
@@ -585,6 +591,7 @@ fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
 pub fn main(cli: Cli) -> i32 {
     let serial = cli.serial.as_deref();
     let result = match cli.command {
+        Command::Benchmark { command } => benchmark::execute(serial, command),
         Command::SparseWrite { out, gunzip, expect_size } => phone::sparse_write(&out, gunzip, expect_size),
         Command::Status { watch: None } => Adb::connect(serial).and_then(|adb| phone::status(&adb)),
         Command::Status { watch: Some(seconds) } => Adb::connect(serial).and_then(|adb| {

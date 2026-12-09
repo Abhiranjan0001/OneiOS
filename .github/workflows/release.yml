@@ -153,10 +153,6 @@ jobs:
         run: .github/scripts/check-tracked-files.sh
       - name: Key runtime, kernel, Metal and release invariants
         run: .github/scripts/check-invariants.sh
-      - name: Test phone benchmark tooling
-        run: |
-          scripts/phone/tests/benchmark-report.sh
-          scripts/phone/tests/benchmark-cycle.sh
       - name: Script syntax
         run: |
           set -euo pipefail
@@ -216,6 +212,8 @@ jobs:
           scripts/setup/get-references.sh virglrenderer XnuPrelink
           test -f external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c || { echo "virglrenderer checkout has no drm2kgsl"; exit 1; }
           test -d external/XnuPrelink/fixtures || { echo "XnuPrelink checkout has no fixtures"; exit 1; }
+      - name: Test native phone benchmark tooling
+        run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib benchmark::tests
       - name: Host tests (ELF check, kernel, runtime, drivers, userland)
         run: |
           set -euo pipefail
