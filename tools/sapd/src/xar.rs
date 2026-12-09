@@ -90,6 +90,17 @@ impl<S: Source> Xar<S> {
         self.source.seek(SeekFrom::Start(abs))?;
         Ok(self.source.by_ref().take(file.length))
     }
+
+    /// A reader positioned `skip` bytes into `file`'s data in the heap. The
+    /// payload's bzip2 stream starts mid-entry, and one seek is one ranged
+    /// request where read-and-discard would pull every skipped byte through
+    /// the reader. Ported from DenialOfGravity/ios-redfin
+    /// (`phone/store/sapd/patch-seek.py`), MIT, (c) 2026 dipa-studio.
+    pub fn open_file_at(&mut self, file: &XarFile, skip: u64) -> io::Result<impl Read + '_> {
+        let abs = self.heap_start + file.offset + skip;
+        self.source.seek(SeekFrom::Start(abs))?;
+        Ok(self.source.by_ref().take(file.length.saturating_sub(skip)))
+    }
 }
 
 /// Parse the TOC XML for `<file><name>…</name><data><offset>…</offset><length>…</length></data>`.
@@ -213,5 +224,21 @@ mod tests {
     #[test]
     fn rejects_non_xar() {
         assert!(Xar::open(Cursor::new(b"not a xar".to_vec())).is_err());
+    }
+
+    #[test]
+    fn opens_file_mid_heap() {
+        let payload = b"BZh9-payload-continues-here";
+        let data = build_xar(payload);
+        let mut xar = Xar::open(Cursor::new(data)).unwrap();
+        let file = xar.find("Payload").expect("Payload in TOC").clone();
+        // skipping the 4-byte magic reads what follows it, and only that
+        let mut body = Vec::new();
+        xar.open_file_at(&file, 4).unwrap().read_to_end(&mut body).unwrap();
+        assert_eq!(body, &payload[4..]);
+        // skipping the whole entry reads nothing
+        let mut empty = Vec::new();
+        xar.open_file_at(&file, file.length).unwrap().read_to_end(&mut empty).unwrap();
+        assert!(empty.is_empty());
     }
 }

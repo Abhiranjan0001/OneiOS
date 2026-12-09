@@ -53,6 +53,12 @@ API FFI), `machine` + `shims` (the SAP guest: memory regions, scratch, SysV call
 the shim services the Apple binaries import), `protocol` (the SAP setup certificate GET + exchange POST),
 `signer`, `service` (the HTTP `/sign` + `/healthz` surface on the loopback).
 
+One port from [DenialOfGravity/ios-redfin](https://github.com/DenialOfGravity/ios-redfin) (MIT, (c) 2026
+dipa-studio), which builds its own store chain on this crate: `Xar::open_file_at` opens the payload's
+bzip2 stream with a direct mid-payload seek (one ranged request) where read-and-discard would pull every
+skipped byte through the reader. Their hardware-ID override patch is **not** taken: OneiOS's compiled-in
+`SAP_HARDWARE_ID` marker is the identity the working auth chain is bound to.
+
 ## The build
 
 The Rust guest builder owns the orchestration (no Python, no Go module in the tree, no Apple file in the
