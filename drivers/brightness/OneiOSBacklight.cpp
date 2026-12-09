@@ -627,15 +627,16 @@ OneiOSBacklight::setProperties(OSObject *properties)
 extern "C" void
 oneios_display_power_request(uint64_t state, int pid, int result)
 {
-	static volatile uint32_t last = 2;
+	static volatile uint64_t last_state = ~(uint64_t)0;
 	char name[32] = "?";
 	proc_name(pid, name, sizeof(name));
 	struct ob_bright_power power = { state != 0 ? 1u : 0u, OB_POWER_FRAMEBUFFER };
-	if (power.on != last) {
+	// Log raw requests separately from the legacy on/off protocol so a doze transition
+	// between two nonzero states cannot disappear from the trace.
+	if (__atomic_exchange_n(&last_state, state, __ATOMIC_RELAXED) != state) {
 		IOLog("ONEIOS BACKLIGHT: display %s: %s[%d] asked its framebuffer (power change %llu, answered 0x%x)\n",
 		    power.on ? "on" : "off", name, pid, state, (unsigned)result);
 	}
-	last = power.on;
 	__atomic_store_n(&obl_sent_stale, 1u, __ATOMIC_RELEASE);   /* the host moves the panel itself now: the next level goes on */
 	(void)oneios_bridge_send(OB_CH_BRIGHTNESS, OB_BRIGHT_POWER, &power, sizeof(power));
 }
