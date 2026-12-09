@@ -53,6 +53,14 @@ API FFI), `machine` + `shims` (the SAP guest: memory regions, scratch, SysV call
 the shim services the Apple binaries import), `protocol` (the SAP setup certificate GET + exchange POST),
 `signer`, `service` (the HTTP `/sign` + `/healthz` surface on the loopback).
 
+The SAP hardware ID (the machine identity the setup handshake carries) defaults to OneiOS's compiled-in
+marker and can be overridden at runtime with `SAP_HARDWARE_ID_FILE` (a file of hex text) or
+`SAP_HARDWARE_ID_HEX` (hex inline) — `Config::oneios()` (`signer.rs`) reads them, and any invalid input
+(odd length, non-hex, over 20 bytes) silently keeps the default. Ported from
+[DenialOfGravity/ios-redfin](https://github.com/DenialOfGravity/ios-redfin) `phone/store/sapd/patch-hwid.py`
+(MIT, (c) 2026 dipa-studio; the same repo also contributed `Xar::open_file_at`, the direct mid-payload seek
+that replaces read-and-discard over the ranged reader).
+
 ## The build
 
 The Rust guest builder owns the orchestration (no Python, no Go module in the tree, no Apple file in the
