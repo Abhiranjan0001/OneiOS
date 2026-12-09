@@ -1,9 +1,10 @@
 //! Shared helpers of oneios-tool: read-only file maps, the JSON of the records and reports (`json`: serde_json
-//! with an object that keeps its key order), a request's limits (`job`).
+//! with an object that keeps its key order), a request's limits (`job`), the stage's named logs (`logs`).
 
 pub mod bytes;
 pub mod job;
 pub mod json;
+pub mod logs;
 pub mod pyrepr;
 
 use anyhow::{Context, Result};

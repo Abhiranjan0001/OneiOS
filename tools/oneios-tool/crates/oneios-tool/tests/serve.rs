@@ -2054,6 +2054,65 @@ fn the_logs_and_the_cpu_check_from_named_files() {
 }
 
 #[test]
+fn the_log_bundle_collects_redacts_and_packs() {
+    let b = Box::new("log-bundle");
+    b.put(
+        "stage/session/xnuhost.log",
+        b"[    1.000] identity: serial=F2LX9K7QWGTH\n[    2.000] baseband: IMEI 490154203237518\n[    3.000] dns 8.8.8.8 up\n",
+    );
+    b.put("stage/switch.log", b"=== switch ===\nSerialNumber: F2LX9K7QWGTH\n");
+    b.put("stage/logs/xnuhost-1794000000.log", b"an earlier session\n");
+    let mut s = Serve::start(&b, &[]);
+
+    s.send(json!({"id": "b", "cmd": "log-bundle"}));
+    let events = s.request("b");
+    // the zip as `b64` rows: numbered from 0, each at most about 64 KiB of base64
+    let rows: Vec<&Value> = events.iter().filter(|v| v["ev"] == "row" && v["kind"] == "b64").collect();
+    assert!(!rows.is_empty());
+    use base64::Engine as _;
+    let mut zip = Vec::new();
+    for (n, row) in rows.iter().enumerate() {
+        assert_eq!(row["n"].as_u64(), Some(n as u64));
+        let text = row["text"].as_str().unwrap();
+        assert!(text.len() <= 64 * 1024 + 8, "a {}-character b64 row", text.len());
+        zip.extend(base64::engine::general_purpose::STANDARD.decode(text).unwrap());
+    }
+    let ok = events.last().unwrap();
+    assert_eq!(ok["bytes"].as_u64(), Some(zip.len() as u64));
+    assert!(zip.starts_with(b"PK\x03\x04"), "a zip");
+    assert_eq!(ok["sha256"].as_str().map(|h| h.len()), Some(64));
+    // the sha256 matches the bytes that came
+    use sha2::Digest as _;
+    let mut hash = sha2::Sha256::new();
+    hash.update(&zip);
+    let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(ok["sha256"].as_str(), Some(got.as_str()));
+    // the members: the three logs plus the manifest and the summary in the zip itself
+    let files: Vec<&str> = ok["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(files, ["xnuhost-session.log", "xnuhost-1794000000.log", "switch.log"]);
+    assert_eq!(zip.windows(4).filter(|w| w == b"PK\x01\x02").count(), files.len() + 2);
+    assert_eq!(ok["missing"], json!(["ioslog", "return", "display", "watchdog", "usb"]));
+    assert_eq!(
+        (ok["redactions"]["serial"].as_u64(), ok["redactions"]["imei"].as_u64(), ok["redactions"]["ip"].as_u64()),
+        (Some(2), Some(1), Some(1))
+    );
+    assert!(ok["summary"].as_str().is_some_and(|t| t.contains("stages") || t.contains("boot")), "{}", ok["summary"]);
+    // redact off: the identifiers stay and nothing was redacted
+    let ok = s.ask(json!({"id": "raw", "cmd": "log-bundle", "redact": false}));
+    assert_eq!(ok["redactions"], json!({}));
+    // over the cap is refused, never truncated
+    let ok = s.ask(json!({"id": "big", "cmd": "log-bundle", "max_bytes": 10}));
+    assert_eq!((ok["ev"].as_str(), ok["code"].as_str()), (Some("refused"), Some("too-big")), "{ok}");
+    assert!(ok["text"].as_str().unwrap().contains("max_bytes"), "{ok}");
+    // a report draft goes into report.md and the summary is offered
+    let ok = s
+        .ask(json!({"id": "r", "cmd": "log-bundle", "report": "it crashed on the lock screen", "include": ["switch"]}));
+    let files: Vec<&str> = ok["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(files, ["switch.log"]);
+    s.end(true);
+}
+
+#[test]
 fn the_runtime_check_refuses_a_file_of_apples() {
     let b = Box::new("package");
     b.put("stage/runtime/bin/xnuhost", b"\x7fELF not really");

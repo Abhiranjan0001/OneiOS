@@ -572,6 +572,7 @@ stage.
 | `ioslog-show` | H | `source`, `out` (a file; without it the entries come as `line`s), `format` (`text`, `csv`, `jsonl`), `boot`, `since`, `until`, `proc` (a list), `pid`, `subsystem`, `category`, `type`, `grep`, `sort`, `volume` | `read` | `ioslog show`. `row` `shown`: `entries` (written), `of` (read). `ok`: `entries`, and with a file `out`, `bytes` |
 | `log-list` | | | | the stage's logs by name (`phone log --list` on the phone itself): `row` `log`: `name`, `path`, `bytes`, `changed`; a log that is not there: `"missing":true`. `ok`: `logs` |
 | `log` | | `file` (`xnuhost` (default), `switch`, `return`, `outcome`, `display`, `bootui`, `watchdog`, `usb`, or `logs/xnuhost-EPOCH.log`), `tail`, `grep` (a list), `filters` (a list of `panic`, `display`, `gpu`, `wifi`, `hid`, `mem`), `markers`, `since`, `out` (a file, optional) | | `phone log` on the phone itself: the named file of the stage, read once (no follow), filtered; the lines as `line`s or into `out`. `ok`: `lines`, `matched`, `bytes` |
+| `log-bundle` | | `report` (a text, optional), `include` (a list of `log-list`'s ids, or `session`/`feeder`; default: the session's log, the five newest earlier sessions', the update logs, ioslog, switch, return, display, the feeder, usb), `redact` (default true), `max_bytes` (default 64 MiB) | | the stage's logs collected, redacted (`log redact`'s engine, one engine over the bundle; the check runs before anything is packed) and packed into one zip — what the OneOS app calls for a bug report. The zip is streamed as `row` `b64`: `n` (from 0), `text` (about 64 KiB of base64 per row, 48 KiB raw). `ok`: `bytes`, `raw_bytes`, `sha256`, `files` (`name`, `bytes` per log), `redactions` (the counts), `missing`, and `summary` (the session log's `log summary` text) when it could be computed |
 | `cpu` | | | | `phone cpu` on the phone itself, from named files only (the CPUs 0 to 7 by name, Android's four cpusets, in a session xnuhost's own `cmdline`, `status`, `cpuset` and `stat`; the per-thread list stays with the adb form, which asks `ps`). `row` `cpu`: `n`, `core`, `capacity`, `related`, `governor`, `max_khz`, `scaling_max_khz`, `cur_khz`, `capped`; the report as `line`s. `ok`: `cpus` |
 
 Not in `serve`: `phone` (the adb forms), `app`, `cycle` (they start `adb` or gradle), `--apfs fuse` (it starts
@@ -2299,6 +2300,34 @@ are, ECID only with a key, `--check` clean on redacted output and hitting unreda
 manifest counts, the directory walk with relative paths and the binary kept verbatim, no token re-redacted); a
 synthetic bundle smoke run (`--check` clean, exit 0; and an identifier planted in a kept-as-is `.json` failing the
 check with its file:line). Not run on a real pulled bundle yet.
+
+**`log bundle` (2026-12-09; `crates/oneios-log/src/bundle.rs`): one step from a stage to a bug-report zip.**
+
+```sh
+oneios-tool log bundle --stage /data/local/tmp/oneios --out oneios-logs.zip   # on the phone (or a pulled copy)
+oneios-tool log bundle --include switch,xnuhost --report draft.md             # fewer logs, a report draft inside
+```
+
+The engine serve's `log-bundle` request runs (above, "The commands"): what the OneOS app calls instead of reading
+every stage log through the root script one chunk at a time. It collects the stage's logs — default: the session's
+log, the five newest `logs/xnuhost-<epoch>.log`, the `logs/update-*.log`, ioslog, switch, return, display, the
+watchdog feeder, usb; `--include` takes `log-list`'s ids (and `feeder` for the watchdog feeder, `session` for the
+session's log) — redacts them with one engine (`log redact`'s, so the same original is the same token across the
+whole bundle), runs the redact `--check` over every member before it is packed (a survivor fails the bundle), and
+writes one zip: one file per log under its usual name (`xnuhost-session.log`, `xnuhost-<epoch>.log`, `switch.log`,
+`return.outcome`, ...), `report.md` when a report draft was given (cut at 32 KiB on a character boundary),
+`redaction-manifest.txt` (counts per log and in total, never values) and `summary.txt` (the per-log byte counts
+and the session log's `log summary` health, computed from the redacted text). `--max-bytes` (default 64 MiB)
+refuses instead of truncating; logs that are not there are named, not an error. The zip is the crate's own writer
+(deflate members through `flate2`, UTF-8 names, unix 0644) — GitHub and the app open it without help. The name
+table of the stage's logs moved to `oneios-common::logs` for this (2026-12-09): one list for `phone log`,
+`log-list`, `log-summary`, `log redact` and `log bundle`. Tested: the 8 unit tests of `bundle.rs` (the zip
+round-tripped member by member with CRC checks, the default id set and the missing ones, `session`/`feeder`
+aliases, redact off keeps the identifiers and the check is clean with it on, the report cut at 32 KiB, the
+over-cap refusal, the name-collision refusal, the DOS-time clamp) and serve's
+`the_log_bundle_collects_redacts_and_packs` (the `b64` rows reassemble to the zip, the SHA-256 matches, the
+redaction counts, a refusal at `max_bytes: 10`); a CLI smoke run on a synthetic stage opened with the system
+`unzip`, identifiers gone, manifest and summary in place. The zip has not been through the app's reader yet.
 
 ```sh
 ONEIOS_LOG_DIR=<folder with *.log> tools/oneios-tool/tests/log/run.sh

@@ -37,3 +37,5 @@ sha2.workspace = true
 [dev-dependencies]
 # tests/serve.rs: the lines of `serve`, and SIGTERM to it
 libc.workspace = true
+# the log-bundle test un-base64s the streamed zip
+base64 = "0.22"

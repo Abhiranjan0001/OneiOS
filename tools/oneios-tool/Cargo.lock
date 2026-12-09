@@ -1415,6 +1415,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "flate2",
  "memmap2",
  "oneios-common",
  "oneios-ksym",
@@ -1422,6 +1423,7 @@ dependencies = [
  "oneios-sym",
  "rayon",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1491,6 +1493,7 @@ dependencies = [
 name = "oneios-serve"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "libc",
  "oneios-common",
@@ -1545,6 +1548,7 @@ dependencies = [
 name = "oneios-tool"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "libc",
  "oneios-a64",

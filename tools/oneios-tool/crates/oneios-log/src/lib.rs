@@ -2,6 +2,7 @@
 //! `runtime/core/src/log.rs` (xh-core) and of the hosted kernel's report lines).
 
 pub mod app_summary;
+pub mod bundle;
 pub mod diff;
 pub mod parse;
 pub mod redact;
@@ -31,6 +32,7 @@ usage: oneios-tool log stacks LOG [--proc NAME] [--thread 0xT] [--slide HEX] [--
        oneios-tool log thermal LOG [--json | --csv]
        oneios-tool log pen LOG [--json | --csv]
        oneios-tool log redact IN... [--out DIR] [--check]
+       oneios-tool log bundle [--stage DIR] [--include ID] [--report FILE] [--no-redact] [--max-bytes B] [--out FILE]
 
 LOG is an xnuhost session log (xnuhost.log). A line cut by another writer is split into its records; a cut
 record gives the fields it still has.
@@ -64,7 +66,14 @@ record gives the fields it still has.
             extensionless files are redacted, anything else is copied verbatim and named in the folder's
             redaction-manifest.txt (counts only, never values). --check rescans the output and exits non-zero with
             file:line for anything that survived. Redaction is pattern- and context-based: it is not a
-            cryptographic guarantee";
+            cryptographic guarantee
+  bundle    collect a stage's logs (default: the session's log, the five newest earlier sessions', the update
+            logs, ioslog, switch, return, display, the watchdog feeder, usb), redact them with one engine (the
+            same original is the same token across the whole bundle), run the redact --check over every member
+            before it is packed, and write one zip: one file per log under its usual name, report.md when
+            --report gave a draft (cut at 32 KiB), redaction-manifest.txt and summary.txt (the per-log bytes and
+            the session log's log summary). --max-bytes (default 64 MiB) refuses instead of truncating. This is
+            also serve's log-bundle request, which the OneOS app calls";
 
 /// `oneios-tool log`'s subcommands (clap). Every subcommand takes the same options, as before clap: one that a
 /// subcommand has no use for is read and ignored.
@@ -94,6 +103,8 @@ pub enum Command {
     Pen(Opts),
     /// A log bundle rewritten for a public issue: identifiers become stable placeholders (--check rescans)
     Redact(RedactArgs),
+    /// A stage's logs collected, redacted and packed into one zip for a report
+    Bundle(bundle::Args),
 }
 
 #[derive(clap::Args, Debug)]
@@ -296,6 +307,7 @@ fn kernel_panics(path: &Path, loc: &oneios_ksym::Locate, err: &mut dyn Write) ->
 fn run_command(command: Command, mut loc: Locate, err: &mut dyn Write) -> Result<String> {
     let (command, opts) = match command {
         Command::Redact(a) => return redact::run(&a.inputs, &a.out, a.check, err),
+        Command::Bundle(a) => return bundle::cli(&a),
         Command::Stacks(o) => ("stacks", o),
         Command::Panic(o) => ("panic", o),
         Command::Timeline(o) => ("timeline", o),

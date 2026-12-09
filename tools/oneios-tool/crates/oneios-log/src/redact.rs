@@ -117,7 +117,7 @@ const STOP_WORDS: &[&str] = &[
 ];
 
 /// The counts per token label, as the manifest and the summary print them (counts only, never values).
-type Counts = BTreeMap<&'static str, usize>;
+pub type Counts = BTreeMap<&'static str, usize>;
 
 /// One redaction candidate: the byte span on a line, the kind, and the normalised value its token maps from.
 struct Cand {
@@ -555,8 +555,44 @@ fn scan_hits(text: &str, ids: &mut Ids) -> Vec<(usize, &'static str)> {
     hits
 }
 
-/// The kind label's count as the manifest prints it: `imei 2, serial 1`.
-fn fmt_counts(counts: &Counts) -> String {
+/// The redaction engine of one run: the stable ids it hands out are shared by every text it redacts (the same
+/// original always the same token across a whole bundle), and it keeps the totals.
+#[derive(Default)]
+pub struct Engine {
+    ids: Ids,
+    total: Counts,
+}
+
+impl Engine {
+    pub fn new() -> Engine {
+        Engine::default()
+    }
+
+    /// One text redacted: the text, its counts per token label, and its changed lines.
+    pub fn redact(&mut self, text: &str) -> (String, Counts, usize) {
+        let mut counts = Counts::new();
+        let mut lines = 0;
+        let out = redact_text(text, &mut self.ids, &mut counts, &mut lines);
+        for (k, v) in &counts {
+            *self.total.entry(*k).or_default() += v;
+        }
+        (out, counts, lines)
+    }
+
+    /// The `--check` rescan of a text: the lines (1-based) and kinds that still carry an identifier. A text this
+    /// engine redacted finds nothing (its tokens are never re-redacted).
+    pub fn scan(&mut self, text: &str) -> Vec<(usize, &'static str)> {
+        scan_hits(text, &mut self.ids)
+    }
+
+    /// The totals over every text so far.
+    pub fn totals(&self) -> &Counts {
+        &self.total
+    }
+}
+
+/// The counts per token label as the manifest and the summary print them: `imei 2, serial 1`.
+pub fn fmt_counts(counts: &Counts) -> String {
     counts.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")
 }
 
