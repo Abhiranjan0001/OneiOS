@@ -7,6 +7,7 @@
 
 pub mod adb;
 pub mod app;
+mod benchmark;
 pub mod checks;
 pub mod cpu;
 pub mod cycle;
@@ -43,6 +44,11 @@ pub struct Cli {
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Run or report a native-display benchmark (logs stay local)
+    Benchmark {
+        #[command(subcommand)]
+        command: benchmark::Command,
+    },
     /// Root, the host phone (the table entry xnuhost will pick), the installed app, the session, and what
     /// `oneios_root.sh status` says (read only)
     Status {
@@ -430,6 +436,8 @@ pub enum SimCommand {
 
 #[derive(clap::Subcommand)]
 pub enum InjectCommand {
+    /// Press and release the guest's power key once (takeover only).
+    Power,
     /// One tap at X Y (percent of the screen)
     Tap { x: f64, y: f64 },
     /// A swipe from X1 Y1 to X2 Y2 (percent) in STEPS moves over MS milliseconds (defaults 12 and 200: a quick
@@ -583,6 +591,7 @@ fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
 pub fn main(cli: Cli) -> i32 {
     let serial = cli.serial.as_deref();
     let result = match cli.command {
+        Command::Benchmark { command } => benchmark::execute(serial, command),
         Command::SparseWrite { out, gunzip, expect_size } => phone::sparse_write(&out, gunzip, expect_size),
         Command::Status { watch: None } => Adb::connect(serial).and_then(|adb| phone::status(&adb)),
         Command::Status { watch: Some(seconds) } => Adb::connect(serial).and_then(|adb| {
@@ -646,8 +655,12 @@ pub fn main(cli: Cli) -> i32 {
                 Adb::connect(serial).and_then(|adb| procs::procs(Some(&adb), &o))
             }
         }
+        Command::Inject { command: InjectCommand::Power } => {
+            Adb::connect(serial).and_then(|adb| session::inject_power(&adb))
+        }
         Command::Inject { command } => {
             let g = match command {
+                InjectCommand::Power => unreachable!("power is handled above"),
                 InjectCommand::Tap { x, y } => session::Gesture::Tap { x, y },
                 InjectCommand::Swipe { x1, y1, x2, y2, steps, ms } => {
                     session::Gesture::Swipe { x1, y1, x2, y2, steps, ms }

@@ -619,6 +619,37 @@ pub fn inject(adb: &Adb, g: &Gesture) -> Result<()> {
     println!("inject: {g:?}: {}", out.trim());
     Ok(())
 }
+/// Inject only KEY_POWER on the S24 Ultra PMIC power-key node, never volume keys or an Android key.
+fn power_script() -> String {
+    format!(
+        "OPEN=$( {} );\n{}",
+        session_check_script(),
+        r#"
+[ "$OPEN" = open ] || { echo 'guest session closed'; exit 2; }
+grep -q 'session: Android takeover' /data/local/tmp/oneios/session/xnuhost.log ||
+    { echo 'power injection requires Android takeover'; exit 2; }
+D=
+for n in /sys/class/input/event*; do
+    [ "$(cat "$n/device/name" 2>/dev/null)" = pmic_pwrkey ] || continue
+    dev=/dev/input/${n##*/}
+    getevent -lp "$dev" 2>/dev/null | grep -qw KEY_POWER || continue
+    [ -z "$D" ] || { echo 'ambiguous power key'; exit 2; }
+    D=$dev
+done
+[ -n "$D" ] || { echo 'no pmic_pwrkey KEY_POWER node'; exit 2; }
+sendevent "$D" 1 116 1 && sendevent "$D" 0 0 0 || { sendevent "$D" 1 116 0; sendevent "$D" 0 0 0; exit 2; }
+sendevent "$D" 1 116 0 && sendevent "$D" 0 0 0
+"#
+    )
+}
+
+pub fn inject_power(adb: &Adb) -> Result<()> {
+    need_session(adb, "the guest's power key")?;
+    adb.root_ok(&power_script(), "sending a press and release of the guest power key")?;
+    println!("inject: guest power key pressed and released");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
