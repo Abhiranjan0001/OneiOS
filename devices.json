@@ -212,6 +212,29 @@
     },
     {
       "devices": [
+        "b6q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy Z Flip6 (SM-F741, SM8650)",
+      "models": [
+        "SM-F741"
+      ],
+      "name": "galaxy-flip6",
+      "note": "Galaxy Z Flip6 is an experimental hosted profile (1080x2640@120 main-panel fallback). An iOS boot, main-panel touch and in-place return to One UI are not verified. The cover screen and takeover are not supported.",
+      "platforms": [
+        "pineapple"
+      ],
+      "socs": [
+        "SM8650"
+      ],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
         "dm1q"
       ],
       "images": [

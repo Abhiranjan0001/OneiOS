@@ -289,6 +289,22 @@ pub const TABLE: &[HostDevice] = &[
         takeover: false,
     },
     HostDevice {
+        name: "galaxy-flip6",
+        label: "Galaxy Z Flip6 (SM-F741, SM8650)",
+        models: &["SM-F741"],
+        devices: &["b6q"],
+        socs: &["SM8650"],
+        platforms: &["pineapple"],
+        config: &[
+            "panel-fallback=1080x2640@120",
+            "hw-backend-fallback=1",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+        takeover: false,
+    },
+    HostDevice {
         name: "galaxy-s23",
         label: "Galaxy S23 (SM-S911, SM8550)",
         models: &["SM-S911"],
@@ -485,6 +501,9 @@ mod tests {
         assert_eq!(name(&facts("SM-S942B", "m1s", "s5e9965", "s5e9965")), "galaxy-s26-exynos");
         assert_eq!(name(&facts("", "m1s", "", "")), "galaxy-s26-exynos");
         assert_eq!(name(&facts("SM-A566E", "a56x", "s5e8855", "s5e8855")), "galaxy-a56");
+        // The Galaxy Z Flip6 (docs/flip6.md): SM-F741, b6q, SM8650, pineapple — by model, codename, SoC and platform.
+        assert_eq!(name(&facts("SM-F741B", "b6q", "pineapple", "SM8650")), "galaxy-flip6");
+        assert_eq!(name(&facts("", "b6q", "", "")), "galaxy-flip6");
         // The Galaxy S23 (issue #111): SM-S911, dm1q, SM8550, kalama — by model, codename, SoC and platform.
         assert_eq!(name(&facts("SM-S911B", "dm1q", "kalama", "SM8550")), "galaxy-s23");
         assert_eq!(name(&facts("", "dm1q", "", "")), "galaxy-s23");
