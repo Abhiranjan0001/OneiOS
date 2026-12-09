@@ -710,6 +710,8 @@ const GIVEN_KEYS: &[&str] = &[
     "gpu-anim-hold-ms",
     "s26-gpu-refresh-budget",
     "s26-gpu-blob-prep",
+    "gpu-frame-offload",
+    "task-trim-pacing",
     "cpu-ui-hold-ms",
     "frame-gap-probe",
     "stop-loop",
@@ -1029,6 +1031,10 @@ pub struct Config {
     pub gpu_anim_hold_ms: u32,
     pub s26_gpu_refresh_budget: bool,
     pub s26_gpu_blob_prep: bool,
+    /// Frame transfers outside the virtio-GPU core lock, scoped to a confirmed S25 Ultra model.
+    pub gpu_frame_offload: bool,
+    /// Paced task trimming under ordinary pressure, scoped to a confirmed S25 Ultra model.
+    pub task_trim_pacing: bool,
     /// cpu-ui-hold-ms (0, off): keeps the clamp of the last interactive turn for this many milliseconds
     /// at idle entry under uclamp-rule=work.
     pub cpu_ui_hold_ms: u32,
@@ -1431,6 +1437,8 @@ impl Config {
             gpu_anim_hold_ms: 0,
             s26_gpu_refresh_budget: false,
             s26_gpu_blob_prep: false,
+            gpu_frame_offload: false,
+            task_trim_pacing: false,
             cpu_ui_hold_ms: 0,
             frame_gap_probe: false,
             stop_loop: StopLoop::Wait,
@@ -1734,6 +1742,8 @@ impl Config {
             "gpu-anim-hold-ms" => self.gpu_anim_hold_ms = number(value, 0, 10_000)?,
             "s26-gpu-refresh-budget" => self.s26_gpu_refresh_budget = flag(value)?,
             "s26-gpu-blob-prep" => self.s26_gpu_blob_prep = flag(value)?,
+            "gpu-frame-offload" => self.gpu_frame_offload = flag(value)?,
+            "task-trim-pacing" => self.task_trim_pacing = flag(value)?,
             "cpu-ui-hold-ms" => self.cpu_ui_hold_ms = number(value, 0, 10_000)?,
             "frame-gap-probe" => self.frame_gap_probe = flag(value)?,
             "stop-loop" => self.stop_loop = named(StopLoop::parse(value))?,
@@ -2117,6 +2127,14 @@ impl Config {
         take!(self, image, "gpu-anim-hold-ms", gpu_anim_hold_ms);
         take!(self, image, "s26-gpu-refresh-budget", s26_gpu_refresh_budget);
         take!(self, image, "s26-gpu-blob-prep", s26_gpu_blob_prep);
+        take!(self, image, "gpu-frame-offload", gpu_frame_offload);
+        take!(self, image, "task-trim-pacing", task_trim_pacing);
+        // These experiments are S25 Ultra only. A SoC/platform match (or a forced row with a different model)
+        // cannot opt in another phone. Explicit zero wins, including from an existing configuration.
+        self.gpu_frame_offload = device.gpu_frame_offload
+            && ((!self.given("gpu-frame-offload") && !image.given("gpu-frame-offload")) || self.gpu_frame_offload);
+        self.task_trim_pacing = device.task_trim_pacing
+            && ((!self.given("task-trim-pacing") && !image.given("task-trim-pacing")) || self.task_trim_pacing);
         if !self.given("s26-gpu-refresh-budget") && !image.given("s26-gpu-refresh-budget") {
             self.s26_gpu_refresh_budget = device.s26_gpu_refresh_budget;
         }
@@ -2671,6 +2689,12 @@ impl Config {
             return Ok((device, auto_backend));
         };
         self.host = Some(Host(entry));
+        if entry.name == "galaxy-s25-ultra"
+            && facts.model.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SM-S938"))
+        {
+            device.gpu_frame_offload = true;
+            device.task_trim_pacing = true;
+        }
         self.s24_camera_spin_host = entry.name == "galaxy-s24-ultra" && facts.model.eq_ignore_ascii_case("SM-S928B");
         self.s24_motion_coalesce_host = entry.name == "galaxy-s24-ultra"
             && ["SM-S928B", "SM-S928U"].iter().any(|model| facts.model.eq_ignore_ascii_case(model));
@@ -3629,6 +3653,8 @@ impl Config {
             "gpu-down" => self.gpu_down.as_str().to_string(),
             "s26-gpu-refresh-budget" => on(self.s26_gpu_refresh_budget),
             "s26-gpu-blob-prep" => on(self.s26_gpu_blob_prep),
+            "gpu-frame-offload" => on(self.gpu_frame_offload),
+            "task-trim-pacing" => on(self.task_trim_pacing),
             "gpu-kgsl-ui-rb" => on(self.gpu_kgsl_ui_rb),
             "gpu-off-level" => on(self.gpu_off_level),
             "gpu-blob-entries" => self.gpu_blob_entries.to_string(),

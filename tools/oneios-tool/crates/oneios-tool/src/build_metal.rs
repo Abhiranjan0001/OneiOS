@@ -17,36 +17,6 @@ use rayon::prelude::*;
 use super::{build_jobs, checked, output_checked, output_text, IosEnv, Result};
 
 const RT_PIN: &str = "89fb4207967f7a354d3ae96b9d5f09d3ba852ad4";
-const MESA_PATCHES: &[&str] = &[
-    "trace-turnip-init",
-    "turnip-idle-bo-cache",
-    "turnip-submit-split",
-    "turnip-clear-unused-sp-xs-bases",
-    "turnip-a8xx-no-fs-tex-prefetch",
-    "turnip-a8xx-bindless-invalidate",
-    "turnip-a830-double-pvtmem",
-    "turnip-gmem-mutable-swap",
-    "turnip-darwin-lazy-mappable-and-ro",
-    "turnip-descriptor-set-align",
-    "turnip-dynamic-feedback-gmem",
-    "turnip-a750-sysmem-clear-coherency",
-    "turnip-a750-sysmem-prim-mode",
-];
-const EXTRA_MESA_PATCHES: &[&str] = &[
-    "trace-turnip-init.patch",
-    "turnip-idle-bo-cache.patch",
-    "turnip-submit-split.patch",
-    "turnip-clear-unused-sp-xs-bases.patch",
-    "turnip-a8xx-no-fs-tex-prefetch.patch",
-    "turnip-a8xx-bindless-invalidate.patch",
-    "turnip-a830-double-pvtmem.patch",
-    "turnip-gmem-mutable-swap.patch",
-    "turnip-darwin-lazy-mappable-and-ro.patch",
-    "turnip-descriptor-set-align.patch",
-    "turnip-dynamic-feedback-gmem.patch",
-    "turnip-a750-sysmem-clear-coherency.patch",
-    "turnip-a750-sysmem-prim-mode.patch",
-];
 const PLUGIN_INCLUDES: &[(&str, &str)] = &[
     ("drivers/brightness/BacklightMode.inc", "backboardd brightness control"),
     ("userland/metal/DisplayWide.inc", "optional FP16 framebuffer"),
@@ -223,9 +193,6 @@ impl<'a> MetalBuild<'a> {
             }
             say(&format!("copied {} OneiOS metal2vulkan patches", own_m2v.len()));
         }
-        for name in EXTRA_MESA_PATCHES {
-            copy_file(&self.here.join(name), &self.staged.join("patches/mesa").join(name))?;
-        }
         for name in [
             "trace-metal-vulkan-init.patch",
             "m2v-spare-command-pools.patch",
@@ -258,18 +225,7 @@ impl<'a> MetalBuild<'a> {
         }
 
         let pins = self.staged.join("scripts/data/adreno-compiler-inputs.json");
-        let pin_data: serde_json::Value = serde_json::from_slice(&fs::read(&pins)?)?;
-        let mut patches = Vec::new();
-        for patch in pin_data
-            .get("patches")
-            .and_then(serde_json::Value::as_array)
-            .ok_or("metal: adreno-compiler-inputs.json has no patches list")?
-        {
-            patches.push(self.staged.join(patch.as_str().ok_or("metal: non-string Mesa patch")?));
-        }
-        for name in MESA_PATCHES {
-            patches.push(self.staged.join("patches/mesa").join(format!("{name}.patch")));
-        }
+        let patches = stage_mesa_patches(&self.here, &self.staged)?;
         let mut hash_input = fs::read(&pins)?;
         for patch in &patches {
             hash_input.extend(fs::read(patch)?);
@@ -619,6 +575,76 @@ fn patch_files(directory: &Path) -> Result<Vec<PathBuf>> {
     }
     files.sort();
     Ok(files)
+}
+
+/// Set up the public-source patch inputs used by the guest stage and by the host regression test.
+fn stage_mesa_patches(here: &Path, staged: &Path) -> Result<Vec<PathBuf>> {
+    let pins = staged.join("scripts/data/adreno-compiler-inputs.json");
+    let pin_data: serde_json::Value = serde_json::from_slice(&fs::read(pins)?)?;
+    let mut patches = Vec::new();
+    for patch in pin_data
+        .get("patches")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("metal: adreno-compiler-inputs.json has no patches list")?
+    {
+        let path = staged.join(patch.as_str().ok_or("metal: non-string Mesa patch")?);
+        if !patches.contains(&path) {
+            patches.push(path);
+        }
+    }
+    for name in metal::MESA_PATCHES {
+        let path = staged.join("patches/mesa").join(name);
+        copy_file(&here.join(name), &path)?;
+        if !patches.contains(&path) {
+            patches.push(path);
+        }
+    }
+    Ok(patches)
+}
+
+#[cfg(test)]
+mod mesa_tests {
+    use super::*;
+
+    /// Applies the production patch order to a private copy at the declared commit. Requires
+    /// ONLY the public source checkouts, not an iOS SDK, the front end, or a release payload.
+    #[test]
+    #[ignore = "requires ONEIOS_TEST_UNIXNU and ONEIOS_TEST_MESA pinned public checkouts"]
+    fn turnip_patch_stack_at_pin() {
+        let base = PathBuf::from(std::env::var_os("ONEIOS_TEST_UNIXNU").expect("set ONEIOS_TEST_UNIXNU"));
+        let mesa = PathBuf::from(std::env::var_os("ONEIOS_TEST_MESA").expect("set ONEIOS_TEST_MESA"));
+        let stage = std::env::temp_dir().join(format!("oneios-mesa-patches-{}", std::process::id()));
+        fs::create_dir_all(stage.join("scripts/data")).unwrap();
+        let pins = "scripts/data/adreno-compiler-inputs.json";
+        fs::copy(base.join(pins), stage.join(pins)).unwrap();
+        copy_tree(&base.join("patches/mesa"), &stage.join("patches/mesa"), false).unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&fs::read(stage.join(pins)).unwrap()).unwrap();
+        let expected = data["mesa"]["commit"].as_str().unwrap();
+        let tree = stage.join("mesa");
+        checked(
+            Command::new("git").arg("clone").args(["--quiet", "--shared", "--no-checkout"]).arg(&mesa).arg(&tree),
+            "clone Mesa test tree",
+        )
+        .unwrap();
+        checked(
+            Command::new("git").arg("-C").arg(&tree).args(["checkout", "--quiet", "--detach", expected]),
+            "checkout Mesa test pin",
+        )
+        .unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        for patch in stage_mesa_patches(&root.join("userland/metal"), &stage).unwrap() {
+            checked(
+                Command::new("git").arg("-C").arg(&tree).arg("apply").arg(&patch),
+                &format!("apply {}", patch.display()),
+            )
+            .unwrap();
+        }
+        let darwin = fs::read_to_string(tree.join("src/freedreno/vulkan/tu_knl_darwin.cc")).unwrap();
+        assert!(darwin.contains("darwin_va_add(va, dev->va_start, dev->va_size);"));
+        assert!(darwin.contains("dev->va_start = dw.info.va_start;"));
+        assert!(darwin.contains("(unsigned long long)used, (unsigned long long)dev->va_size,"));
+        fs::remove_dir_all(stage).unwrap();
+    }
 }
 
 fn hash_files(files: &[PathBuf]) -> Result<String> {

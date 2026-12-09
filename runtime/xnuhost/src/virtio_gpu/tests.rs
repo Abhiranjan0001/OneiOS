@@ -39,6 +39,8 @@ struct FakeState {
     post_rect: [u32; 4],
     post_seq: u64,
     post_done: Option<Done>,
+    post_inline: bool,
+    post_sync: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     /// the DRM back end's next buffer (16 pixels a row), when the display has one: scanout_write writes it
     kms: Option<Box<[u8]>>,
     kms_damage: [u32; 4],
@@ -115,6 +117,15 @@ impl Board for FakeBoard {
             (offset, stride, (width, height), r, seq);
         s.post_done = Some(done.clone());
         s.posts += 1;
+        let (sync, inline) = (s.post_sync.take(), s.post_inline);
+        drop(s);
+        if let Some((started, resume)) = sync {
+            started.send(()).unwrap();
+            resume.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        }
+        if inline {
+            done(seq);
+        }
         true
     }
     fn guest_frame(&self, lit: bool) -> bool {
@@ -2110,4 +2121,138 @@ fn prepared_blob_commits_the_snapshot_without_blocking_fast_commands() {
     assert_eq!(fake.st().blob_id, 0x5205);
     let c = lock(&dev.device().core);
     assert!(c.blob(50).is_some() && c.blob(51).is_none());
+}
+
+#[test]
+fn a_slow_offloaded_post_does_not_block_the_fast_queue() {
+    blocked_post(false);
+}
+
+#[test]
+fn reset_drops_the_inflight_offloaded_post_ack() {
+    blocked_post(true);
+}
+
+fn blocked_post(reset: bool) {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let fake = Arc::new(Fake::default());
+    let board = Arc::new(FakeBoard::default());
+    board.display(8, 4, 32, 0);
+    board.st().direct = true;
+    board.st().post_inline = true;
+    let registry = virtio::Registry::new();
+    let dev = create_in_modes(&registry, 0, 43, 8, 4, Some(Box::new(fake.clone())), board.clone(), true, true).unwrap();
+    let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+    let mut g = Guest { ram, d, board: board.clone(), dev: dev.clone() };
+    g.clear();
+    for (i, v) in [(0, CMD_CTX_CREATE), (4, 1), (6, 4), (7, gpu3d::CAPSET_DRM)] {
+        g.cmd(i, v);
+    }
+    g.cmd_bytes(8, b"test");
+    assert_eq!(g.g(24, 0, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+    g.clear();
+    for (i, v) in [(0, CMD_RESOURCE_CREATE_BLOB), (6, 20), (7, 1), (8, 8), (9, 1), (12, 4096)] {
+        g.cmd(i, v);
+    }
+    g.extra_u64s(&[g.pa(0x40000), 4096]);
+    assert_eq!(g.g(14, 16, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+    g.clear();
+    for (i, v) in [(0, CMD_SET_SCANOUT_BLOB), (8, 8), (9, 4), (11, 20), (12, 8), (13, 4), (14, FMT_BGRX), (16, 32)] {
+        g.cmd(i, v);
+    }
+    assert_eq!(g.g(24, 0, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+
+    g.ram.fill(0x40000, 0x37, 128);
+    let flush = |g: &mut Guest| {
+        g.clear();
+        for (i, v) in [(0, CMD_RESOURCE_FLUSH), (8, 8), (9, 4), (10, 20)] {
+            g.cmd(i, v);
+        }
+        assert_eq!(g.g(12, 0, 24), 1);
+        assert_eq!(g.resp(0), RESP_OK_NODATA);
+    };
+    if !reset {
+        // DRM's next buffer and shadow are written by different paths, never as two copies of one flush.
+        {
+            let mut b = board.st();
+            b.direct = false;
+            b.kms = Some(vec![0; 64 * 4].into_boxed_slice());
+        }
+        flush(&mut g);
+        assert!(board.st().kms.as_ref().unwrap()[..32].iter().all(|&b| b == 0x37));
+        assert_eq!(board.st().kms_writes, 1);
+        assert_eq!(board.st().flushes, 0);
+        assert!(board.pixels().iter().all(|&b| b == 0));
+        {
+            let mut b = board.st();
+            b.kms = None;
+            b.direct = true;
+            b.refuse = true;
+        }
+        flush(&mut g); // a refused post retires using the shadow fallback
+        assert!(board.pixels().iter().all(|&b| b == 0x37));
+        assert_eq!(board.st().flushes, 1);
+        board.st().refuse = false;
+    }
+
+    let (started_tx, started) = channel();
+    let (resume, resume_rx) = channel();
+    board.st().post_sync = Some((started_tx, resume_rx));
+    g.clear();
+    for (i, v) in [(0, CMD_RESOURCE_FLUSH), (4, 1), (8, 8), (9, 4), (10, 20)] {
+        g.cmd(i, v);
+    }
+    g.d.send_at(0, 0, &[(g.pa(0x30000), 48, false), (g.pa(0x31000), 24, true)], false);
+    g.d.kick(0);
+    started.recv_timeout(Duration::from_secs(2)).expect("offloaded post did not start");
+    assert_eq!(g.returned(), 0); // response is visible before the board sees the frame, not the used descriptor
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+
+    if reset {
+        dev.mmio_write(0x70, 4, 0);
+        g.ram.fill(0x31000, 0xa5, HDR);
+        resume.send(()).unwrap();
+        idle(&dev);
+        assert_eq!(g.returned(), 0); // old generation callback did not advance the ring
+        assert_eq!(g.resp(0), 0xa5a5a5a5);
+        assert!(lock(&dev.device().lanes).fences.is_empty());
+        assert!(lock(&dev.device().core).blob(20).is_none());
+        shutdown(&dev);
+        return;
+    }
+
+    let (q_req, q_resp, unref_req, unref_resp) = (0x30400, 0x31200, 0x30600, 0x31400);
+    g.ram.fill(q_resp, 0xee, 408);
+    g.ram.fill(unref_resp, 0xee, HDR);
+    g.ram.set_u32(q_req, CMD_GET_DISPLAY_INFO);
+    g.ram.set_u32(unref_req, CMD_RESOURCE_UNREF);
+    g.ram.set_u32(unref_req + HDR, 20);
+    g.d.send_at(0, 2, &[(g.pa(q_req), HDR as u32, false), (g.pa(q_resp), 408, true)], false);
+    g.d.send_at(0, 4, &[(g.pa(unref_req), (HDR + 4) as u32, false), (g.pa(unref_resp), HDR as u32, true)], false);
+    g.d.kick(0);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut early_used = 0;
+    while early_used == 0 && Instant::now() < deadline {
+        early_used += g.returned();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let early_query = g.ram.u32(q_resp);
+    let early_unref = g.ram.u32(unref_resp);
+    resume.send(()).unwrap();
+    idle(&dev);
+    assert_eq!(early_query, RESP_OK_DISPLAY_INFO);
+    assert_eq!(early_unref, 0xeeeeeeee);
+    assert_eq!(early_used, 1); // copied response is visible but frame completion still awaits the post
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+    assert_eq!(g.ram.u32(unref_resp), RESP_OK_NODATA);
+    assert_eq!(g.returned(), 2); // both inline display ack and unref, once each
+    assert!(lock(&dev.device().lanes).fences.is_empty());
+    shutdown(&dev);
 }
