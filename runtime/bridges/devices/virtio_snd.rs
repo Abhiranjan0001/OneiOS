@@ -484,8 +484,9 @@ mod tests {
         header_and_pcm.push(0xff); // not part of a full stereo frame
         let mut large_bytes = large.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>();
         let mut status = [0xff; 8];
-        // SAFETY: each slice outlives the synchronous transfer, and only status is device-writable.
         fn part(buf: &mut [u8], writable: bool) -> Viov {
+            // SAFETY: the caller keeps each slice live and unaliased for the synchronous transfer.
+            // Only the separate status buffer is device-writable.
             unsafe { Viov::from_raw(buf.as_mut_ptr(), buf.len() as u32, writable) }
         }
 
