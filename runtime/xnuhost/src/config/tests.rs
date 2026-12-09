@@ -1362,6 +1362,7 @@ fn host_clear(mut c: Config) -> Config {
     c.host_root.clear();
     c.host_line.clear();
     c.s24_camera_spin_host = false;
+    c.s25_plus_gpsd_loop_host = false;
     c.host = None;
     c.given.remove("host-device");
     c
@@ -1408,7 +1409,7 @@ fn s24_camera_workaround_matches_only_the_reported_path() {
 fn s24_camera_workaround_preserves_existing_labels_and_rollback() {
     let patch = |s: &str, size| {
         let mut args = s.to_owned();
-        let added = camera_workaround_boot_args(&mut args, size);
+        let added = disable_job_boot_arg(&mut args, size, "com.apple.cameracaptured");
         (args, added)
     };
     let label = "com.apple.cameracaptured";
@@ -1429,6 +1430,37 @@ fn s24_camera_workaround_preserves_existing_labels_and_rollback() {
     let boundary = existing.len() + label.len() + 1;
     assert_eq!(patch(existing, boundary), (existing.into(), false));
     assert!(patch(existing, boundary + 1).1);
+}
+
+#[test]
+fn s25_plus_gpsd_workaround_is_scoped_and_reversible() {
+    let dir = testdir("s25-plus-gpsd");
+    let image = image_set(&dir, "host-image");
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: dir.to_str().unwrap().into() };
+    let props = host_props(&dir, "s25p", "SM-S936B", "SM8750");
+    let mut cfg = rig.finish(Some(&props), None, None).unwrap();
+    let before = cfg.boot_args.clone();
+    assert!(!cfg.apply_s25_plus_gpsd_workaround(Some("24A446"), BOOT_ARGS_SIZE));
+    assert!(!cfg.apply_s25_plus_gpsd_workaround(None, BOOT_ARGS_SIZE));
+    assert_eq!(cfg.boot_args, before);
+    assert!(cfg.apply_s25_plus_gpsd_workaround(Some("24B156"), BOOT_ARGS_SIZE));
+    assert!(cfg.boot_args.contains("com.apple.intelligenceplatformd,com.apple.gpsd "));
+    assert!(!cfg.apply_s25_plus_gpsd_workaround(Some("24B156"), BOOT_ARGS_SIZE));
+
+    let rollback = "boot-args-add=oneios-enable-jobs=com.apple.analyticsd,com.apple.gpsd";
+    let mut cfg = rig.finish(Some(&props), None, Some(rollback)).unwrap();
+    let before = cfg.boot_args.clone();
+    assert!(!cfg.apply_s25_plus_gpsd_workaround(Some("24B156"), BOOT_ARGS_SIZE));
+    assert_eq!(cfg.boot_args, before);
+
+    for (name, model) in [("s25", "SM-S931B"), ("s25u", "SM-S938B"), ("soc-only", "")] {
+        let other = host_props(&dir, name, model, "SM8750");
+        let mut cfg = rig.finish(Some(&other), Some("galaxy-s25-plus"), None).unwrap();
+        assert!(!cfg.apply_s25_plus_gpsd_workaround(Some("24B156"), BOOT_ARGS_SIZE));
+    }
+    fs::remove_dir_all(dir).ok();
 }
 
 #[test]
