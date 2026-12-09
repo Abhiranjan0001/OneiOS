@@ -371,6 +371,8 @@ struct CompatSpec {
     dylib: &'static str,
     identifier: &'static str,
     frameworks: &'static [&'static str],
+    /// Extra `-l` libraries (e.g. `z` for the libmescal-ported download path's raw-deflate inflate).
+    libraries: &'static [&'static str],
     needs_mobile_gestalt: bool,
 }
 
@@ -380,6 +382,7 @@ const COMPAT_SPECS: [CompatSpec; 3] = [
         dylib: "liboneios-appleid.dylib",
         identifier: "org.oneios.compat.appleid",
         frameworks: &["CoreFoundation", "Foundation", "Security"],
+        libraries: &["z"],
         needs_mobile_gestalt: false,
     },
     CompatSpec {
@@ -387,6 +390,7 @@ const COMPAT_SPECS: [CompatSpec; 3] = [
         dylib: "liboneios-activation.dylib",
         identifier: "org.oneios.compat.activation",
         frameworks: &["CoreFoundation", "Foundation"],
+        libraries: &[],
         needs_mobile_gestalt: true,
     },
     CompatSpec {
@@ -394,6 +398,7 @@ const COMPAT_SPECS: [CompatSpec; 3] = [
         dylib: "liboneios-location.dylib",
         identifier: "org.oneios.compat.location",
         frameworks: &["Foundation"],
+        libraries: &[],
         needs_mobile_gestalt: false,
     },
 ];
@@ -465,6 +470,9 @@ fn build_compat_with_jobs(root: &Path, out: Option<PathBuf>, jobs: usize) -> Res
                 .arg(&compat_dir);
             for fw in spec.frameworks {
                 clang.arg("-framework").arg(fw);
+            }
+            for lib in spec.libraries {
+                clang.arg("-l").arg(lib);
             }
             if spec.needs_mobile_gestalt {
                 if let Some(lib_dir) = mg_stub_dir.as_deref() {
