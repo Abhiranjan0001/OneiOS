@@ -407,14 +407,15 @@ fn the_motion_edits_fit_the_pinned_sources() {
         .contains("e->code >= 0x10 && e->code <= 0x12) {\n        oneios_motion_mag_raw[e->code - 0x10] = e->value;"));
     let publish = transport.find("static void motion_publish(").unwrap();
     let body = &transport[publish..publish + transport[publish..].find("\n}\n").unwrap()];
-    let (copied, closed, kicked) = (
+    let (orientation, copied, closed, kicked) = (
+        body.find("droidvm_motion.orientation = candidate;").unwrap(),
         body.find("oneios_motion_mag[i] = oneios_motion_mag_raw[i]").unwrap(),
         body.rfind("droidvm_motion.seq = droidvm_motion.seq + 1;").unwrap(),
         body.find("oneios_motion_kick();").unwrap(),
     );
     assert!(
-        copied < closed && closed < kicked,
-        "the magnetometer is published inside the seqlock, the devices woken after it"
+        orientation < copied && copied < closed && closed < kicked,
+        "the orientation and magnetometer are published inside the seqlock, the devices woken after it"
     );
     assert!(build_oneios_hid::staged_motion_transport(transport).is_err()); // applied twice: the anchors are gone
                                                                             // The motion devices: a unit of its own, the compass, ticks driven by the frames (a 1 s guard), the reports counted.
