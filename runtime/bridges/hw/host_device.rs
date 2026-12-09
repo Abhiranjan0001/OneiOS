@@ -223,6 +223,9 @@ static TABLE: [HostDevice; 10] = [
     // Bluetooth HAL (HIDL or AIDL) and bridge node names are [U], as for the S25 Ultra. The SoC rule as the S25 Ultra's
     // [I] (same SM8750): the thresholds come from this phone's own trips, read at the bridge's start and logged
     // ("thermal: the SoC rule: ... the kernel's trips: ..."), never under 95/105 C.
+    // Issue #149 / initialfox PR #151: on SM-S931B, the deadline/shorter hold and unchanged One UI CPU ceilings
+    // lowered heat at the same workload. Apply the early skin/CPU clamp to this row only; keep resolution,
+    // vendor protections and the switch/return policy unchanged. GPU startup and the reset are not verified fixed.
     HostDevice {
         name: "galaxy-s25",
         label: "Galaxy S25 (SM-S931, SM8750)",
@@ -242,17 +245,19 @@ static TABLE: [HostDevice; 10] = [
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
-            "gpu-level=hold",
-            "gpu-anim-hold-ms=1200",
-            "cpu-ui-hold-ms=250",
+            "clocks-top=oneui",
+            "gpu-level=deadline",
+            "gpu-anim-hold-ms=400",
+            "cpu-ui-hold-ms=100",
             "sensors-hz=20",
             "ram-session-reserve=2048M",
-            "thermal-cap-uclamp-max=448",
-            "thermal-cap-dwell-ms=120000",
+            "thermal-cap-uclamp-max=320",
+            "thermal-cap-dwell-ms=60000",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
             "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_THERMAL_SKIN=39,42,44,46,47",
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
         ],
