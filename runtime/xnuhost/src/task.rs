@@ -1298,7 +1298,7 @@ mod machine {
             }
             if budgeted {
                 // Current VmPTE is a yield estimate, not an RSS claim. Prefer large page tables, then longer idle.
-                candidates.sort_unstable_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+                candidates.sort_unstable_by_key(|candidate| std::cmp::Reverse((candidate.0, candidate.1)));
                 let start = Instant::now();
                 let (mut orders, mut freed) = (0, 0u64);
                 for (pte, idle_s, t, pid, last, streak) in candidates {
