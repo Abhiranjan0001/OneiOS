@@ -53,13 +53,11 @@ API FFI), `machine` + `shims` (the SAP guest: memory regions, scratch, SysV call
 the shim services the Apple binaries import), `protocol` (the SAP setup certificate GET + exchange POST),
 `signer`, `service` (the HTTP `/sign` + `/healthz` surface on the loopback).
 
-The SAP hardware ID (the machine identity the setup handshake carries) defaults to OneiOS's compiled-in
-marker and can be overridden at runtime with `SAP_HARDWARE_ID_FILE` (a file of hex text) or
-`SAP_HARDWARE_ID_HEX` (hex inline) — `Config::oneios()` (`signer.rs`) reads them, and any invalid input
-(odd length, non-hex, over 20 bytes) silently keeps the default. Ported from
-[DenialOfGravity/ios-redfin](https://github.com/DenialOfGravity/ios-redfin) `phone/store/sapd/patch-hwid.py`
-(MIT, (c) 2026 dipa-studio; the same repo also contributed `Xar::open_file_at`, the direct mid-payload seek
-that replaces read-and-discard over the ranged reader).
+One port from [DenialOfGravity/ios-redfin](https://github.com/DenialOfGravity/ios-redfin) (MIT, (c) 2026
+dipa-studio), which builds its own store chain on this crate: `Xar::open_file_at` opens the payload's
+bzip2 stream with a direct mid-payload seek (one ranged request) where read-and-discard would pull every
+skipped byte through the reader. Their hardware-ID override patch is **not** taken: OneiOS's compiled-in
+`SAP_HARDWARE_ID` marker is the identity the working auth chain is bound to.
 
 ## The build
 
