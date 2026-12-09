@@ -164,7 +164,12 @@ impl Default for Flights {
     fn default() -> Self {
         // SAFETY: eventfd has no pointer arguments; a nonnegative result is a new owned descriptor.
         let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        let fence_wake = if fd < 0 { None } else { Some(unsafe { OwnedFd::from_raw_fd(fd) }) };
+        let fence_wake = if fd < 0 {
+            None
+        } else {
+            // SAFETY: eventfd returned a fresh owned descriptor; only this OwnedFd closes it.
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        };
         Self { state: Mutex::new(Flight::default()), changed: Condvar::new(), fence_wake }
     }
 }
