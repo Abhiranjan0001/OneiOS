@@ -1501,3 +1501,35 @@ fn unknown_helper_geometry_defers_to_the_host_without_losing_direct_frames() {
     report[0] = b'B';
     assert!(helper_panel_packet(&report).is_none());
 }
+
+#[test]
+fn drm_copy_stage_timings_separate_queue_wait_from_pixel_work() {
+    let mut stages = super::DrmCopyStages::default();
+    stages.dequeued(10, 30); // superseded after dequeue: mailbox timing only
+    stages.dequeued(40, 50);
+    stages.prepared(40, 50, 95, 175, 185);
+    assert_eq!((stages.mailbox.n, stages.mailbox.max_ns), (2, 20_000));
+    assert_eq!((stages.before_copy.n, stages.before_copy.max_ns), (1, 45_000));
+    assert_eq!((stages.pixel_copy.n, stages.pixel_copy.max_ns), (1, 80_000));
+    assert_eq!((stages.post_to_prepare.n, stages.post_to_prepare.max_ns), (1, 145_000));
+}
+
+#[test]
+fn drm_copy_packed_bgrx_spans_only_the_clipped_rows() {
+    const STRIDE: usize = 16;
+    let mut src = [0u8; 4 * STRIDE];
+    for (i, b) in src.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let mut dst = [0xff; 4 * STRIDE];
+    // SAFETY: backing arrays live until after the copy and do not alias.
+    let (s, d) = unsafe {
+        (
+            Frame::new(NonNull::new(src.as_mut_ptr()).unwrap(), src.len(), 4, 4, 16, pixels::BGRX8),
+            Frame::new(NonNull::new(dst.as_mut_ptr()).unwrap(), dst.len(), 4, 4, 16, pixels::BGRX8),
+        )
+    };
+    assert!(copy_frame(&s, &d, (0, 2, 8, 5))); // both width and height clamp to the native view
+    assert_eq!(&dst[..2 * STRIDE], &[0xff; 2 * STRIDE]);
+    assert_eq!(&dst[2 * STRIDE..], &src[2 * STRIDE..]);
+}

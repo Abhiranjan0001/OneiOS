@@ -580,9 +580,6 @@ mod machine {
     static SPIN_TASK: AtomicU64 = AtomicU64::new(0);
     static ADAPTIVE_SPIN_TICKS: AtomicU64 = AtomicU64::new(0);
     static ADAPTIVE_HOT_TICKS: AtomicU64 = AtomicU64::new(0);
-    const SPIN_SLOTS: usize = 16;
-    static LAST_USER_TICKS: [AtomicU64; SPIN_SLOTS] = [const { AtomicU64::new(0) }; SPIN_SLOTS];
-    static LAST_KERNEL_TICKS: [AtomicU64; SPIN_SLOTS] = [const { AtomicU64::new(0) }; SPIN_SLOTS];
     /// counter ticks: a kick not answered in this long is sent again (200 ms)
     static KICK_AGAIN: AtomicU64 = AtomicU64::new(0);
     static KICK_FAILED_SAID: AtomicBool = AtomicBool::new(false);
@@ -2226,14 +2223,12 @@ mod machine {
         let p = &v.perf;
         let mut entered = cpu::counter();
         let index = v.index();
-        let spin_slot = index % SPIN_SLOTS;
         // The kernel's work since the last trap this vCPU handed it (its idle time taken out).
         let ret_at = p.ret_at.get();
-        if ret_at != 0 {
+        let kernel_ticks = if ret_at != 0 {
             let gap = entered - ret_at;
             let idle = p.get(Count::TicksIdle) - p.ret_idle.get();
             let kticks = gap.saturating_sub(idle);
-            LAST_KERNEL_TICKS[spin_slot].store(kticks, Relaxed);
             let k = match p.ret_kind.get() as u32 {
                 XH_TRAP_SYSCALL => Step::KSyscall,
                 XH_TRAP_FAULT => Step::KFault,
@@ -2242,9 +2237,10 @@ mod machine {
             };
             p.step(k, perf::ticks_ns(kticks));
             p.ret_at.set(0);
+            kticks
         } else {
-            LAST_KERNEL_TICKS[spin_slot].store(0, Relaxed);
-        }
+            0
+        };
         *trap = XhTrap::default();
         if t.dead() {
             trap.kind = XH_TRAP_EXITED;
@@ -2345,13 +2341,7 @@ mod machine {
             // SAFETY: the thread is stopped in its handler (to_host was set): the state is ours to write until to_task.
             unsafe { ptr::write(addr_of_mut!((*tp).state), *state) };
             word!(tp, command).store(XS_RUN, Relaxed);
-            let spin_task = effective_spin_ticks(
-                spin_task_cfg,
-                multi_core,
-                LAST_KERNEL_TICKS[spin_slot].load(Relaxed),
-                hot_ticks,
-                adaptive_spin,
-            );
+            let spin_task = effective_spin_ticks(spin_task_cfg, multi_core, kernel_ticks, hot_ticks, adaptive_spin);
             word64!(tp, spin_ticks).store(spin_task, Relaxed);
             word!(tp, to_host).store(XS_HOST_PENDING, Release);
             // From here a raise of this vCPU's line may kick the thread itself (kick): before the release, so that a raise
@@ -2380,13 +2370,8 @@ mod machine {
             let (mut kicked, mut sleeping) = (false, false);
             let (mut kicked_at, mut kicked_last) = (0, 0);
             let kick_again = KICK_AGAIN.load(Relaxed);
-            let spin_host = effective_spin_ticks(
-                spin_host_cfg,
-                multi_core,
-                LAST_USER_TICKS[spin_slot].load(Relaxed),
-                hot_ticks,
-                adaptive_spin,
-            );
+            let spin_host =
+                effective_spin_ticks(spin_host_cfg, multi_core, p.last_user_turn_ticks.get(), hot_ticks, adaptive_spin);
             let step = libc::timespec { tv_sec: 0, tv_nsec: 200_000_000 };
             let to_host = word!(tp, to_host);
             loop {
@@ -2499,7 +2484,7 @@ mod machine {
             }
             t.running.fetch_sub(1, SeqCst);
             let user_ticks = seen - released;
-            LAST_USER_TICKS[spin_slot].store(user_ticks, Relaxed);
+            p.last_user_turn_ticks.set(user_ticks);
             p.count(Count::TicksUser, user_ticks);
             p.count(CLASS_TICKS[class], user_ticks);
             // SAFETY: the thread trapped (to_host seen with acquire): its state and trap are written and stay until the

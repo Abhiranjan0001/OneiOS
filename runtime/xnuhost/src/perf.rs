@@ -249,6 +249,8 @@ pub struct Perf {
     pub ret_at: Counter,
     pub ret_idle: Counter,
     pub ret_kind: Counter,
+    /// Used only by this vCPU’s task::run adaptive spin policy, not by perf readers.
+    pub last_user_turn_ticks: Counter,
 }
 
 impl Default for Perf {
@@ -266,6 +268,7 @@ impl Perf {
             ret_at: Counter::new(),
             ret_idle: Counter::new(),
             ret_kind: Counter::new(),
+            last_user_turn_ticks: Counter::new(),
         }
     }
 

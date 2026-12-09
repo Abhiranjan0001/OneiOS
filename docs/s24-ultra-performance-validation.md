@@ -74,3 +74,39 @@ The DRM copy worker shares the blob's immutable segment metadata with the produc
 the entire list for each frame. This does not change who owns pixel memory, the frame-copy bandwidth, fence timing,
 the worker count, or the guest's rendering workload. Verify queue overflow, completion, resource unref, and return
 to One UI alongside frame pacing. Both changes reduce host work per operation, not clock limits or peak panel rate.
+
+## Medium-use acceptance target: SoC, not case
+
+Target 30–40 °C on the **SoC** sensor during medium use, at native 1440x3120 on the 120 Hz DRM
+path, with at least 100 presented frames per second during active scrolling after warm-up. This is
+a validation goal, not a throttle point, a forecast, or a reason to change the thermal safeguards.
+The earlier SM-S928B capture reached a sampled 97.3 °C SoC and 53.2 °C case, and peaked at 101.8
+presented FPS in a roughly 10-second window. It does not establish sustained FPS. The owner's 33 °C
+spot reading is a reference, not a matched medium-use baseline.
+
+- Start with the same phone unplugged, same ambient and brightness, and a comparable starting SoC
+  temperature. In One UI and in the guest, run a matched sequence (continuous YouTube Music
+  playback and repeatable scrolling on the same page). Record the thermal-zone names and values
+  in both sessions; compare the same SoC zones, not a One UI battery reading against a guest
+  hottest-CPU-zone reading. Record case and battery separately.
+- Use the steady portion of a 15-minute run if the phone stays comfortable; otherwise return to
+  One UI and record the run as stopped, not a pass. Record median, p95, and sampled maximum SoC
+  temperatures, and state the sampling interval; the 30-second load log can miss brief spikes.
+- For active scrolling, report actual completed KMS presentations with 10-second rolling windows
+  and p99 inter-present gaps (goal no more than 16.7 ms). Do not count idle, static playback, a
+  guest flush, or the selected panel refresh as a new frame. Report the worst fully active window
+  as well as the best. A peak over 100 FPS is not a pass.
+- To locate the next fix, compare CPU time, GPU/fence wait, queue time and copy time, alongside
+  case and SoC trends. Keep resolution, refresh, CPU topology and thermal controls unchanged while
+  testing a work-reduction change. If One UI itself exceeds 40 °C on the same sensor and workload,
+  record that rather than re-labeling the result or trying to force the guest below it with caps.
+
+Compare the new `display: DRM stages` line with the KMS retire report. It separates mailbox
+age, waiting for the writer and a reusable buffer, the pixel copy itself, and post-to-prepared
+time. Preparation is not presentation. Packed full-width 8-bit fallback rows use one bulk copy;
+cropped, padded and HDR frames retain their existing paths. This does not claim zero-copy or
+fewer bytes on the main asynchronous blob path. Virtio-net TX skips the unused guest header
+and uses MTU-sized scratch for normal traffic; the jumbo control-frame filter remains in place.
+The adaptive spin calculation also keeps its kernel-turn timing local and stores the previous
+user-turn timing with its owning vCPU instead of using adjacent shared slots. This does not
+change spin thresholds, wakeups, or CPU placement.
