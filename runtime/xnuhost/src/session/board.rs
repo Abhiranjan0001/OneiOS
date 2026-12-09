@@ -828,7 +828,17 @@ impl Session {
             });
             // The bench preview leaves the side keys to the Android that runs under it; every session reads them.
             let read_keys = config.reads_side_keys();
-            if input::start(&input_dev, ipen, fb_width, fb_height, config.touch_exclusive, read_keys).is_err() {
+            if input::start(
+                &input_dev,
+                ipen,
+                fb_width,
+                fb_height,
+                config.touch_exclusive,
+                read_keys,
+                config.s24_wake_gesture(),
+            )
+            .is_err()
+            {
                 if config.touch_exclusive {
                     loge!(
                         "input: exclusive touchscreen unavailable; refusing to boot guest, Android input stays usable"
