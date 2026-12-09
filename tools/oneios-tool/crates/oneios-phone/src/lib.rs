@@ -430,6 +430,8 @@ pub enum SimCommand {
 
 #[derive(clap::Subcommand)]
 pub enum InjectCommand {
+    /// Press and release the guest's power key once (takeover only).
+    Power,
     /// One tap at X Y (percent of the screen)
     Tap { x: f64, y: f64 },
     /// A swipe from X1 Y1 to X2 Y2 (percent) in STEPS moves over MS milliseconds (defaults 12 and 200: a quick
@@ -646,8 +648,12 @@ pub fn main(cli: Cli) -> i32 {
                 Adb::connect(serial).and_then(|adb| procs::procs(Some(&adb), &o))
             }
         }
+        Command::Inject { command: InjectCommand::Power } => {
+            Adb::connect(serial).and_then(|adb| session::inject_power(&adb))
+        }
         Command::Inject { command } => {
             let g = match command {
+                InjectCommand::Power => unreachable!("power is handled above"),
                 InjectCommand::Tap { x, y } => session::Gesture::Tap { x, y },
                 InjectCommand::Swipe { x1, y1, x2, y2, steps, ms } => {
                     session::Gesture::Swipe { x1, y1, x2, y2, steps, ms }

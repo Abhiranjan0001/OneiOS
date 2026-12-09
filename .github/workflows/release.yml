@@ -153,6 +153,10 @@ jobs:
         run: .github/scripts/check-tracked-files.sh
       - name: Key runtime, kernel, Metal and release invariants
         run: .github/scripts/check-invariants.sh
+      - name: Test phone benchmark tooling
+        run: |
+          scripts/phone/tests/benchmark-report.sh
+          scripts/phone/tests/benchmark-cycle.sh
       - name: Script syntax
         run: |
           set -euo pipefail
