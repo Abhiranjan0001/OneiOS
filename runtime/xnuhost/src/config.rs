@@ -969,6 +969,7 @@ pub struct Config {
     pub host_line: String,
     // The camera CPU-spin workaround is not safe to infer from an SM8650/board fallback.
     s24_camera_spin_host: bool,
+    s25_plus_gpsd_loop_host: bool,
     /// Non-fatal warnings collected while reading `xnuhost.conf` files (unknown keys, malformed lines): logged at start
     /// instead of refusing to boot the image.
     pub conf_warnings: Vec<String>,
@@ -1338,6 +1339,7 @@ impl Config {
             host: None,
             host_line: String::new(),
             s24_camera_spin_host: false,
+            s25_plus_gpsd_loop_host: false,
             conf_warnings: Vec::new(),
         }
     }
@@ -2508,6 +2510,7 @@ impl Config {
         }
         self.host = None;
         self.s24_camera_spin_host = false;
+        self.s25_plus_gpsd_loop_host = false;
         let (entry, facts, why) =
             bhw::host_choose(&self.host_device, &self.host_props, &self.host_root).map_err(|why| {
                 ConfigError::new(format!("{why} (host-device: auto, none or one of {})", bhw::host_names()))
@@ -2544,6 +2547,7 @@ impl Config {
         };
         self.host = Some(Host(entry));
         self.s24_camera_spin_host = entry.name == "galaxy-s24-ultra" && facts.model.eq_ignore_ascii_case("SM-S928B");
+        self.s25_plus_gpsd_loop_host = entry.name == "galaxy-s25-plus" && facts.model.eq_ignore_ascii_case("SM-S936B");
         let mut taken = Vec::new();
         for pair in entry.config.iter() {
             let bad = |what: &str| ConfigError::new(format!("host table: {}: {pair} is {what}", entry.name));
@@ -2617,7 +2621,15 @@ impl Config {
         {
             return false;
         }
-        camera_workaround_boot_args(&mut self.boot_args, size)
+        disable_job_boot_arg(&mut self.boot_args, size, "com.apple.cameracaptured")
+    }
+
+    /// Suppress the GNSS daemon that repeatedly aborts without a guest GNSS SPI service on this S25+.
+    pub fn apply_s25_plus_gpsd_workaround(&mut self, build: Option<&str>, size: usize) -> bool {
+        self.s25_plus_gpsd_loop_host
+            && build == Some("24B156")
+            && !self.legacy_boot_args
+            && disable_job_boot_arg(&mut self.boot_args, size, "com.apple.gpsd")
     }
 
     /// Whether the session reads the side keys: every session does; only the bench preview's grab (touch-exclusive=1
@@ -2951,11 +2963,10 @@ pub fn add_boot_args(args: &mut String, size: usize, add: &str) -> Result<(), No
 }
 
 /// Append one label to the effective hosted-0125 list, without replacing a user's other labels.
-fn camera_workaround_boot_args(args: &mut String, size: usize) -> bool {
-    const CAMERA: &str = "com.apple.cameracaptured";
+fn disable_job_boot_arg(args: &mut String, size: usize, label: &str) -> bool {
     const ADD: &str = "oneios-disable-jobs-add";
-    let has_camera = |list: &str| list.split(',').any(|label| label == CAMERA);
-    if args.split_ascii_whitespace().find_map(|w| w.strip_prefix("oneios-enable-jobs=")).is_some_and(has_camera) {
+    let has_label = |list: &str| list.split(',').any(|entry| entry == label);
+    if args.split_ascii_whitespace().find_map(|w| w.strip_prefix("oneios-enable-jobs=")).is_some_and(has_label) {
         // 0044 re-enables the persisted launchd entry. Do not auto-disable it again in 0125.
         return false;
     }
@@ -2967,19 +2978,19 @@ fn camera_workaround_boot_args(args: &mut String, size: usize) -> bool {
         boot_arg_named(word, ADD).then_some((start, word))
     }) {
         let Some((_, list)) = word.split_once('=') else { return false };
-        if list == "-" || has_camera(list) {
+        if list == "-" || has_label(list) {
             return false;
         }
         let sep = if list.is_empty() || list.ends_with(',') { "" } else { "," };
         // hosted 0125 reads the added labels into a 512-byte C buffer (including the NUL).
-        if list.len() + sep.len() + CAMERA.len() >= 512 || args.len() + sep.len() + CAMERA.len() >= size {
+        if list.len() + sep.len() + label.len() >= 512 || args.len() + sep.len() + label.len() >= size {
             return false;
         }
         let end = start + word.len();
-        args.insert_str(end, &format!("{sep}{CAMERA}"));
+        args.insert_str(end, &format!("{sep}{label}"));
         true
     } else {
-        append_arg(args, size, &format!("{ADD}={CAMERA}")).is_ok()
+        append_arg(args, size, &format!("{ADD}={label}")).is_ok()
     }
 }
 
