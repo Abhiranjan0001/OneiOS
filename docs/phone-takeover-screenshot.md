@@ -5,7 +5,7 @@ Android's standard ADB screenshot does not see the guest's direct DRM scanout. T
 Run it while the supported Samsung phone is in takeover, unlocked, and displaying the intended guest screen:
 
 ```sh
-ANDROID_SERIAL=SERIAL scripts/phone/takeover-screenshot.sh /tmp/oneios-screen.png
+oneios-tool phone --serial SERIAL screenshot --out /tmp/oneios-screen.png
 ```
 
 Use SDR screenshots with thumbnail previews, which iOS saves automatically. In Settings → General → Screen Capture, Full-Screen Previews require an explicit save action; the script intentionally does not tap or dismiss another view. See [Apple's screenshot guide](https://support.apple.com/guide/iphone/take-a-screenshot-iphc872c0115/27/ios/27). The helper currently accepts only one newly persisted DCIM PNG. If no unique PNG is committed within the bounded wait, it returns an error rather than downloading a previously saved image. The screenshot remains in guest Photos.

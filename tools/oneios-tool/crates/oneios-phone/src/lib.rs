@@ -22,6 +22,7 @@ pub mod procs;
 pub mod pull;
 pub mod pulllog;
 pub mod qrtr;
+pub mod screenshot;
 pub mod session;
 pub mod sim;
 pub mod sparse;
@@ -170,6 +171,12 @@ pub enum Command {
     Inject {
         #[command(subcommand)]
         command: InjectCommand,
+    },
+    /// Take the guest's standard iOS screenshot in native takeover and save the new PNG.
+    Screenshot {
+        /// A new PNG output path on this computer.
+        #[arg(long)]
+        out: std::path::PathBuf,
     },
     /// Only during a session: the panel's level (/sys/class/backlight/panel0-backlight/brightness)
     Backlight {
@@ -655,6 +662,7 @@ pub fn main(cli: Cli) -> i32 {
             };
             Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
         }
+        Command::Screenshot { out } => Adb::connect(serial).and_then(|adb| screenshot::run(&adb, &out)),
         Command::Backlight { command: BacklightCommand::Status } => {
             Adb::connect(serial).and_then(|adb| session::backlight_status(&adb))
         }
