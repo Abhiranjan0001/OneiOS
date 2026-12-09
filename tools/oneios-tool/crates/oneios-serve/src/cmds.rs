@@ -140,6 +140,7 @@ pub static ALL: &[Spec] = &[
     Spec { name: "log-list", heavy: false, pausable: false, steps: &[], run: log_list },
     Spec { name: "log", heavy: false, pausable: false, steps: &[], run: log },
     Spec { name: "log-summary", heavy: false, pausable: false, steps: &[], run: log_summary },
+    Spec { name: "log-bundle", heavy: false, pausable: false, steps: &[], run: log_bundle },
     Spec { name: "cpu", heavy: false, pausable: false, steps: &[], run: cpu },
 ];
 
@@ -1447,6 +1448,63 @@ fn log_summary(rq: &Rq) -> Result<Done, Fail> {
     let mut done = Done::new(summary.end.short.clone()).f("summary", summary.to_json());
     if let Some(p) = text_path {
         done = done.f("path", p);
+    }
+    Ok(done)
+}
+
+/// `log-bundle`: the stage's logs collected, redacted and packed into one zip (oneios-log's `log bundle`, the
+/// engine the OneOS app calls instead of reading every stage log through the root script). The zip is streamed as
+/// `b64` rows of about 64 KiB of base64 each (chunks of 48 KiB raw, numbered from 0), so no reply line is long;
+/// the `ok` event carries only the metadata: `bytes`, `raw_bytes`, `sha256`, `files` (name and bytes), the
+/// `redactions` counts, the `missing` ids and, when the session log could be summarized, its `summary` text.
+fn log_bundle(rq: &Rq) -> Result<Done, Fail> {
+    use base64::Engine as _;
+    use serde_json::Value;
+    let report = rq.req.opt_str("report")?;
+    let include = rq.req.list("include")?;
+    let redact = rq.req.opt_flag("redact")?.unwrap_or(true);
+    let max_bytes = rq.req.opt_u64("max_bytes")?.unwrap_or(oneios_log::bundle::DEFAULT_MAX_BYTES);
+    rq.req.done()?;
+    let (inputs, missing) = oneios_log::bundle::stage_inputs(&rq.cx.stage, &include)
+        .map_err(|e| Fail::usage(format!("log-bundle: {e:#}")))?;
+    if inputs.is_empty() {
+        return Err(Fail::refused("not-found", "no log of the stage is there (log-list names which are)".to_owned()));
+    }
+    oneios_log::bundle::checked_total(&inputs, max_bytes).map_err(|why| Fail::refused("too-big", why))?;
+    // The zip is assembled under the stage's work/ and removed after it is streamed (a cancel removes it too).
+    let temp = job::temp(format!("{}/work/log-bundle-{}.zip", rq.cx.stage.trim_end_matches('/'), std::process::id()));
+    std::fs::create_dir_all(Path::new(&temp.path()).parent().expect("under work/"))
+        .map_err(|e| io(&temp.path().display().to_string(), e))?;
+    let file = std::fs::File::create(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
+    let options = oneios_log::bundle::Options { report: report.as_deref(), redact, max_bytes };
+    let bundle = oneios_log::bundle::build(&inputs, &options, &mut std::io::BufWriter::new(file))
+        .map_err(|e| Fail::failed(format!("{e:#}")))?;
+    let bytes = std::fs::read(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
+    drop(temp); // the zip is in memory now: the temp file goes
+    for (n, chunk) in bytes.chunks(48 << 10).enumerate() {
+        let text = base64::engine::general_purpose::STANDARD.encode(chunk);
+        rq.row("b64", &[("n", json!(n as u64)), ("text", json!(text))]);
+    }
+    let files: Vec<Value> = bundle.files.iter().map(|(name, bytes)| json!({"name": name, "bytes": bytes})).collect();
+    let redactions: Value = Value::Object(
+        bundle.redactions.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<String, Value>>(),
+    );
+    let mut done = Done::new(format!(
+        "{} log(s), {} in the zip, SHA-256 {}",
+        bundle.files.len(),
+        crate::size_text(bundle.zip_bytes),
+        bundle.sha256
+    ))
+    .f("bytes", bundle.zip_bytes)
+    .f("raw_bytes", bundle.raw_bytes)
+    .f("sha256", bundle.sha256.clone())
+    .f("files", files)
+    .f("redactions", redactions);
+    if !missing.is_empty() {
+        done = done.f("missing", json!(missing));
+    }
+    if let Some(summary) = bundle.summary {
+        done = done.f("summary", summary);
     }
     Ok(done)
 }

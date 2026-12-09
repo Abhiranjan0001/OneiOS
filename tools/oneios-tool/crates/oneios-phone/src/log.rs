@@ -4,84 +4,15 @@
 
 use crate::adb::{Adb, STAGE};
 use anyhow::{anyhow, bail, Context, Result};
+pub use oneios_common::logs::{rel_path_of, treble_alt_rel, EXTRA_TREBLE_LOGS, FILES};
 use regex::Regex;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-/// The stage's named log files (oneos/interface.md section 3, the boot-screen renderer, plus Treble standalone logs/).
-pub const FILES: [(&str, &str, &str); 10] = [
-    (
-        "xnuhost",
-        "session/xnuhost.log",
-        "this session's log, or the last one's (OneOS: session/xnuhost.log; Treble: logs/xnuhost.log)",
-    ),
-    (
-        "ioslog",
-        "session/ioslog.log",
-        "live iOS os_log stream from oneios-oslog (OneOS: session/ioslog.log; Treble: logs/ioslog.log)",
-    ),
-    ("treble-init", "logs/treble-init.log", "standalone Project Treble GSI init script log"),
-    ("switch", "switch.log", "the switch"),
-    ("return", "return.log", "the return, with the watcher and the key readers"),
-    ("outcome", "return.outcome", "how the last return ended"),
-    (
-        "display",
-        "control/display.log",
-        "the display helper's output (OneOS: control/display.log; Treble: logs/display.log)",
-    ),
-    (
-        "bootui",
-        "control/bootui/renderer.log",
-        "the OneOS SurfaceControl boot-screen renderer (diagnostic for display=drm takeover)",
-    ),
-    ("watchdog", "control/watchdog_feeder.log", "the watchdog feeder"),
-    ("usb", "control/usb.log", "the session's USB watcher: the gadget and adbd, its repairs"),
-];
-
-/// Alternate Treble/standalone paths checked when the primary OneOS path is missing or older.
-fn treble_alt_rel(name: &str) -> Option<&'static str> {
-    match name {
-        "xnuhost" => Some("logs/xnuhost.log"),
-        "ioslog" => Some("logs/ioslog.log"),
-        "display" => Some("logs/display.log"),
-        _ => None,
-    }
-}
-
-/// Named previous-boot / Treble logs accepted explicitly under `logs/`.
-const EXTRA_TREBLE_LOGS: [&str; 8] = [
-    "logs/xnuhost.log",
-    "logs/xnuhost.prev.log",
-    "logs/xnuhost-prev.log",
-    "logs/ioslog.log",
-    "logs/ioslog.prev.log",
-    "logs/display.log",
-    "logs/display-prev.log",
-    "logs/treble-init.log",
-];
-
 /// The file on the phone for `--file NAME`: one of FILES, a named Treble `logs/*.log`, or `logs/xnuhost-<epoch>.log`.
 pub fn path_of(name: &str) -> Result<String> {
     Ok(format!("{STAGE}/{}", rel_path_of(name)?))
-}
-
-/// The same, as the path below the stage (the local form reads it under the stage it was given: `local.rs`).
-pub fn rel_path_of(name: &str) -> Result<String> {
-    if let Some((_, path, _)) = FILES.iter().find(|(n, _, _)| *n == name) {
-        return Ok(path.to_string());
-    }
-    if EXTRA_TREBLE_LOGS.contains(&name) {
-        return Ok(name.to_string());
-    }
-    let earlier = name
-        .strip_prefix("logs/xnuhost-")
-        .and_then(|r| r.strip_suffix(".log"))
-        .is_some_and(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit()));
-    if earlier {
-        return Ok(name.to_string());
-    }
-    bail!("--file {name}: one of {} or logs/xnuhost-<epoch>.log (phone log --list)", FILES.map(|f| f.0).join(", "))
 }
 
 /// Pick between a primary OneOS path and a Treble fallback path given their `(exists, mtime)` pairs.

@@ -2,8 +2,10 @@
 //! `runtime/core/src/log.rs` (xh-core) and of the hosted kernel's report lines).
 
 pub mod app_summary;
+pub mod bundle;
 pub mod diff;
 pub mod parse;
+pub mod redact;
 pub mod reports;
 pub mod stacks;
 pub mod summary;
@@ -29,6 +31,8 @@ usage: oneios-tool log stacks LOG [--proc NAME] [--thread 0xT] [--slide HEX] [--
        oneios-tool log perf LOG [--json | --csv]
        oneios-tool log thermal LOG [--json | --csv]
        oneios-tool log pen LOG [--json | --csv]
+       oneios-tool log redact IN... [--out DIR] [--check]
+       oneios-tool log bundle [--stage DIR] [--include ID] [--report FILE] [--no-redact] [--max-bytes B] [--out FILE]
 
 LOG is an xnuhost session log (xnuhost.log). A line cut by another writer is split into its records; a cut
 record gives the fields it still has.
@@ -54,7 +58,22 @@ record gives the fields it still has.
             charging current), the clocks line per policy, and a summary of the levels' spans with the bounce count
             (A -> B -> A under 150 s: a level riding its threshold, a cap toggle each at the case's SLEEPING edge)
   pen       the S Pen's path stage by stage (host device, guest device, transport, HID service, backboardd, events),
-            the lines that end it early, each time in range and the guest's pen counts (docs/hardware.md 7f)";
+            the lines that end it early, each time in range and the guest's pen counts (docs/hardware.md 7f)
+  redact    rewrite one or more logs or whole pulled bundles for a public issue: every known identifier (IMEI,
+            ICCID, MAC, UDID, ECID, serial, MLB, MEID, IMSI, email, public IPv4, E.164 phone number, and any value
+            a known identity key such as SerialNumber introduces) becomes a stable placeholder ([imei:1]; the same
+            original always the same token, so a redacted bundle stays cross-referenceable). .log, .txt and
+            extensionless files are redacted, anything else is copied verbatim and named in the folder's
+            redaction-manifest.txt (counts only, never values). --check rescans the output and exits non-zero with
+            file:line for anything that survived. Redaction is pattern- and context-based: it is not a
+            cryptographic guarantee
+  bundle    collect a stage's logs (default: the session's log, the five newest earlier sessions', the update
+            logs, ioslog, switch, return, display, the watchdog feeder, usb), redact them with one engine (the
+            same original is the same token across the whole bundle), run the redact --check over every member
+            before it is packed, and write one zip: one file per log under its usual name, report.md when
+            --report gave a draft (cut at 32 KiB), redaction-manifest.txt and summary.txt (the per-log bytes and
+            the session log's log summary). --max-bytes (default 64 MiB) refuses instead of truncating. This is
+            also serve's log-bundle request, which the OneOS app calls";
 
 /// `oneios-tool log`'s subcommands (clap). Every subcommand takes the same options, as before clap: one that a
 /// subcommand has no use for is read and ignored.
@@ -82,6 +101,10 @@ pub enum Command {
     Thermal(Opts),
     /// The S Pen's path stage by stage, its times in range and the guest's counts
     Pen(Opts),
+    /// A log bundle rewritten for a public issue: identifiers become stable placeholders (--check rescans)
+    Redact(RedactArgs),
+    /// A stage's logs collected, redacted and packed into one zip for a report
+    Bundle(bundle::Args),
 }
 
 #[derive(clap::Args, Debug)]
@@ -134,6 +157,19 @@ pub struct Opts {
     /// The tables as CSV
     #[arg(long, overrides_with = "json")]
     csv: bool,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct RedactArgs {
+    /// The logs or bundle folders to redact (walked recursively)
+    #[arg(value_name = "IN")]
+    inputs: Vec<PathBuf>,
+    /// The folder the redacted tree and its manifest are written to
+    #[arg(long, value_name = "DIR", default_value = "redacted")]
+    out: PathBuf,
+    /// Rescan the output and exit non-zero with file:line when a known identifier survived
+    #[arg(long)]
+    check: bool,
 }
 
 #[derive(clap::Parser)]
@@ -270,6 +306,8 @@ fn kernel_panics(path: &Path, loc: &oneios_ksym::Locate, err: &mut dyn Write) ->
 /// The command's whole output.
 fn run_command(command: Command, mut loc: Locate, err: &mut dyn Write) -> Result<String> {
     let (command, opts) = match command {
+        Command::Redact(a) => return redact::run(&a.inputs, &a.out, a.check, err),
+        Command::Bundle(a) => return bundle::cli(&a),
         Command::Stacks(o) => ("stacks", o),
         Command::Panic(o) => ("panic", o),
         Command::Timeline(o) => ("timeline", o),
