@@ -222,6 +222,58 @@ pub fn trim_backoff_cooldown_s(base_idle: u32, streak: u32, pressed: bool) -> u3
     base.saturating_mul(1u32 << shift).min(cap)
 }
 
+// S25 Ultra: cap only the background work. The emergency threshold is not a RAM sizing or swap policy.
+#[cfg(any(xh_machine, test))]
+const TRIM_EMERGENCY_BYTES: u64 = 1536 << 20;
+#[cfg(any(xh_machine, test))]
+const TRIM_TOUCH_HOLD_MS: u64 = 500;
+
+#[cfg(any(xh_machine, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrimPacing {
+    Ordinary,
+    Pressed,
+    Immediate,
+}
+
+#[cfg(any(xh_machine, test))]
+impl TrimPacing {
+    fn from_sample(available: Option<u64>, emergency_at: u64, pressed: bool) -> Self {
+        match available {
+            Some(bytes) if bytes > emergency_at && pressed => Self::Pressed,
+            Some(bytes) if bytes > emergency_at => Self::Ordinary,
+            _ => Self::Immediate, // Unknown pressure: never delay reclaim.
+        }
+    }
+
+    fn budget(self) -> Option<(u32, u64, u64)> {
+        // (unmaps per sweep, work budget in ms, pause between unmaps in ms)
+        match self {
+            Self::Ordinary => Some((4, 32, 8)),
+            Self::Pressed => Some((16, 100, 4)),
+            Self::Immediate => None,
+        }
+    }
+
+    fn budget_spent(self, unmaps: u32, elapsed_ms: u128) -> bool {
+        self.budget()
+            .is_some_and(|(limit, budget_ms, _)| unmaps >= limit || (unmaps > 0 && elapsed_ms >= u128::from(budget_ms)))
+    }
+
+    fn poll_cap(self) -> u32 {
+        match self {
+            Self::Ordinary => 5,
+            Self::Pressed => 2,
+            Self::Immediate => 1,
+        }
+    }
+}
+
+#[cfg(any(xh_machine, test))]
+fn trim_ui_wait_ms(now_ms: u64, touch_until_ms: u64, sweep_until_ms: u64) -> u64 {
+    touch_until_ms.min(sweep_until_ms).saturating_sub(now_ms)
+}
+
 /// What the trim did, summed from the session's start (the trim's 60 s line).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TrimCounts {
@@ -1112,12 +1164,23 @@ mod machine {
             task_spin_desc,
             if c.map_defer { "carried by the next release (map-defer=1)" } else { "ordered one by one (map-defer=0)" }
         );
+        let pace_trim = c.task_trim_pacing;
+        cpu::IDLE_UCLAMP_NO_BOOST.store(pace_trim, Relaxed);
         if c.task_trim {
             TRIM_IDLE_S.store(c.task_trim_idle.max(1), Relaxed);
             TRIM_SAMPLE.store(trim_pacing_enabled(c), Relaxed);
             TRIM_ON.store(true, Relaxed);
-            if std::thread::Builder::new().name("xnuhost-trim".into()).spawn(trim_main).is_err() {
+            TRIM_PACE.store(pace_trim, Relaxed);
+            let meminfo = c.ram_meminfo.clone();
+            let emergency_at =
+                TRIM_EMERGENCY_BYTES.max(if c.ram_lock || c.ram_ondemand { c.ram_unlock_below } else { 0 });
+            if std::thread::Builder::new()
+                .name("xnuhost-trim".into())
+                .spawn(move || if pace_trim { trim_main_s25(&meminfo, emergency_at) } else { trim_main() })
+                .is_err()
+            {
                 TRIM_ON.store(false, Relaxed);
+                TRIM_PACE.store(false, Relaxed);
                 loge!("tasks: trim: no thread: idle tasks keep their host mappings");
             } else {
                 logi!(
@@ -1221,6 +1284,17 @@ mod machine {
         static REFAULT_NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
+    static TRIM_PACE: AtomicBool = AtomicBool::new(false);
+    static TRIM_TOUCH_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+    /// An accepted touch frame: only the paced S25 Ultra trim path observes it.
+    pub fn trim_touch_activity() {
+        if TRIM_PACE.load(Relaxed) {
+            let until = xh_core::time::monotonic_ms().saturating_add(TRIM_TOUCH_HOLD_MS);
+            TRIM_TOUCH_UNTIL_MS.fetch_max(until, Relaxed);
+        }
+    }
+
     struct TrimState {
         counts: TrimCounts,
         /// the counts at the last line
@@ -1247,6 +1321,116 @@ mod machine {
     /// The main loop's pressure look (session/memory.rs): the host is under its headroom, or no longer.
     pub fn trim_control(pressed: bool, budgeted: bool) {
         TRIM_MODE.store((u32::from(pressed) * TRIM_PRESSED) | (u32::from(budgeted) * TRIM_BUDGETED), Relaxed);
+    }
+
+    /// The separate S25 Ultra pacing policy. Other devices use trim_main, including S24 Ultra PSI budgeting.
+    fn trim_main_s25(meminfo: &str, emergency_at: u64) {
+        // SAFETY: gettid and setpriority of this thread.
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10) };
+        let hz = cpu::counter_hz().max(1);
+        let sample = |path, pressed| {
+            TrimPacing::from_sample(crate::config::meminfo(path).map(|(_, avail)| avail), emergency_at, pressed)
+        };
+        let mut cursor = 0;
+        let mut pacing = TrimPacing::Ordinary;
+        loop {
+            let pressed = TRIM_MODE.load(Relaxed) & TRIM_PRESSED != 0;
+            let cap = if pressed && pacing != TrimPacing::Immediate { 2 } else { pacing.poll_cap() };
+            let sleep_s = trim_idle_s(TRIM_IDLE_S.load(Relaxed), pressed).min(cap);
+            std::thread::sleep(Duration::from_secs(u64::from(sleep_s)));
+            if SOCK.load(Acquire) < 0 {
+                return; // the stop
+            }
+            let pressed = TRIM_MODE.load(Relaxed) & TRIM_PRESSED != 0;
+            pacing = sample(meminfo, pressed);
+            // Unknown readings fall back to upstream eligibility (not a fabricated pressure signal).
+            let base_idle_s = TRIM_IDLE_S.load(Relaxed);
+            let idle = u64::from(trim_idle_s(base_idle_s, pressed)) * hz;
+            let awake_for = u64::from(base_idle_s) * hz;
+            let mut look = TrimLook::default();
+            let mut unmaps = 0;
+            let sweep_until = xh_core::time::monotonic_ms().saturating_add(TRIM_TOUCH_HOLD_MS);
+            let mut budget_began = Instant::now();
+            let mut waited_for_touch = false;
+            let mut resume_from = None;
+            for step in 0..TASKS.len() {
+                let index = (cursor + step) % TASKS.len();
+                let t = &TASKS[index];
+                if !t.used.load(Acquire) || t.dead() || t.killing.load(Relaxed) || t.pid() <= 0 {
+                    continue;
+                }
+                look.live += 1;
+                let now = cpu::counter();
+                let last = t.last_release.load(Relaxed);
+                if now.saturating_sub(last) < awake_for {
+                    look.awake += 1;
+                }
+                let last_trim = t.last_trim.load(Relaxed);
+                let streak = trim_next_streak(t.trim_streak.load(Relaxed), last_trim, last, awake_for);
+                let cooldown = u64::from(trim_backoff_cooldown_s(base_idle_s, streak, pressed)) * hz;
+                if resume_from.is_none()
+                    && trim_due(now, last, last_trim, t.running.load(SeqCst), t.trimmed.load(Relaxed), idle, cooldown)
+                {
+                    if let Some((_, _, pause_ms)) = pacing.budget() {
+                        let wait_ms = if waited_for_touch {
+                            0
+                        } else {
+                            trim_ui_wait_ms(
+                                xh_core::time::monotonic_ms(),
+                                TRIM_TOUCH_UNTIL_MS.load(Relaxed),
+                                sweep_until,
+                            )
+                        };
+                        if wait_ms > 0 {
+                            // Sleep off the UI thread, bounded once per sweep even during a sustained gesture.
+                            // Recheck outside the input path, and don't charge a touch wait to the first work budget.
+                            let until = Instant::now() + Duration::from_millis(wait_ms);
+                            while pacing != TrimPacing::Immediate {
+                                let left = until.saturating_duration_since(Instant::now());
+                                if left.is_zero() {
+                                    break;
+                                }
+                                std::thread::sleep(left.min(Duration::from_millis(25)));
+                                if SOCK.load(Acquire) < 0 {
+                                    return;
+                                }
+                                pacing = sample(meminfo, pressed);
+                            }
+                            waited_for_touch = true;
+                            if unmaps == 0 {
+                                budget_began = Instant::now();
+                            }
+                        } else if unmaps > 0 && !pacing.budget_spent(unmaps, budget_began.elapsed().as_millis()) {
+                            std::thread::sleep(Duration::from_millis(pause_ms));
+                        }
+                        if SOCK.load(Acquire) < 0 {
+                            return;
+                        }
+                        // Fresh reading after any wait and before throttling the sweep. If the host is in an
+                        // emergency, immediately continue with the unchanged reclaim path.
+                        pacing = sample(meminfo, pressed);
+                    }
+                    if pacing.budget_spent(unmaps, budget_began.elapsed().as_millis()) {
+                        // Still look at all the tasks for counters; first skipped candidate gets first turn next time.
+                        resume_from = Some(index);
+                    } else if !t.dead()
+                        && !t.killing.load(Relaxed)
+                        && t.running.load(SeqCst) == 0
+                        && t.last_release.load(Relaxed) == last
+                    {
+                        let pid = t.pid();
+                        let before = read_pte(&format!("/proc/{pid}/status"));
+                        unmaps +=
+                            u32::from(trim_one(t, pid, last, (now - last) / hz, pressed, streak, before).is_some());
+                    }
+                }
+                look.trimmed += t.trimmed.load(Relaxed) as u32;
+            }
+            cursor = resume_from.unwrap_or(0);
+            let mut s = trim_state();
+            s.look = look;
+            s.most_awake = s.most_awake.max(look.awake);
+        }
     }
 
     /// The trim's thread, `xnuhost-trim`: nice 10 (below the vCPUs, never realtime), a look every 5 s (every second
@@ -2623,6 +2807,7 @@ mod machine {
     pub fn shutdown() {}
     pub fn tick() {}
     pub fn trim_control(_pressed: bool, _budgeted: bool) {}
+    pub fn trim_touch_activity() {}
     pub fn live() -> u32 {
         0
     }
@@ -2785,6 +2970,37 @@ mod tests {
         assert_eq!(trim_backoff_cooldown_s(30, 3, false), 240);
         assert_eq!(trim_backoff_cooldown_s(30, 3, true), 120); // pressure cap
         assert_eq!(trim_backoff_cooldown_s(1, 3, false), 8); // test kernel task-trim-idle=1 stays fast
+    }
+
+    #[test]
+    fn trim_pacing_preserves_emergency_and_caps_background_work() {
+        let emergency = TRIM_EMERGENCY_BYTES;
+        assert_eq!(TrimPacing::from_sample(Some(emergency + 1), emergency, false).budget(), Some((4, 32, 8)));
+        assert_eq!(TrimPacing::from_sample(Some(emergency + 1), emergency, true).budget(), Some((16, 100, 4)));
+        for pressed in [false, true] {
+            assert_eq!(TrimPacing::from_sample(Some(emergency), emergency, pressed).budget(), None);
+            assert_eq!(TrimPacing::from_sample(Some(0), emergency, pressed).budget(), None);
+            assert_eq!(TrimPacing::from_sample(None, emergency, pressed).budget(), None);
+        }
+        assert!(!TrimPacing::Ordinary.budget_spent(0, 100)); // always make progress
+        assert!(!TrimPacing::Ordinary.budget_spent(3, 31));
+        assert!(TrimPacing::Ordinary.budget_spent(4, 0));
+        assert!(TrimPacing::Ordinary.budget_spent(1, 32));
+        assert!(!TrimPacing::Pressed.budget_spent(15, 99));
+        assert!(TrimPacing::Pressed.budget_spent(16, 0));
+        assert!(TrimPacing::Pressed.budget_spent(1, 100));
+        assert!(!TrimPacing::Immediate.budget_spent(u32::MAX, u128::MAX));
+        assert_eq!(TrimPacing::Ordinary.poll_cap(), 5);
+        assert_eq!(TrimPacing::Pressed.poll_cap(), 2);
+        assert_eq!(TrimPacing::Immediate.poll_cap(), 1);
+    }
+
+    #[test]
+    fn trim_touch_wait_cannot_starve_reclaim() {
+        assert_eq!(trim_ui_wait_ms(100, 150, 100 + TRIM_TOUCH_HOLD_MS), 50);
+        assert_eq!(trim_ui_wait_ms(100, 80, 100 + TRIM_TOUCH_HOLD_MS), 0);
+        assert_eq!(trim_ui_wait_ms(490, 900, 500), 10);
+        assert_eq!(trim_ui_wait_ms(500, 900, 500), 0);
     }
 
     #[test]
