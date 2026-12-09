@@ -59,6 +59,10 @@ pub struct RxCounts {
 }
 
 impl RxCounts {
+    pub(super) fn take_waits(&self) -> (u64, u64) {
+        (self.waited.swap(0, Ordering::Relaxed), self.take_longest())
+    }
+
     pub fn take_longest(&self) -> u64 {
         self.longest_us.swap(0, Ordering::Relaxed)
     }
@@ -242,7 +246,7 @@ pub fn create(base: u64, spi: u32, config: &NetConfig, open: Option<NetOpen>) ->
 /// longest wait that got a buffer (microseconds), both since the last call (the Wi-Fi bridge's 60 s line).
 pub fn take_ring_waits() -> (u64, u64) {
     let counts = LAST.lock().unwrap_or_else(PoisonError::into_inner).upgrade();
-    counts.map_or((0, 0), |c| (c.waited.swap(0, Ordering::Relaxed), c.take_longest()))
+    counts.map_or((0, 0), |c| c.take_waits())
 }
 
 static LAST: Mutex<Weak<RxCounts>> = Mutex::new(Weak::new());
