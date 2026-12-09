@@ -15,6 +15,15 @@ pub const TILES: u32 = 4;
 const WIDE_TILES: u32 = 24;
 const WIDE_WIDTH: u32 = 256;
 
+/// Per-frame byte accounting for actual direct reads, not just the rectangle a producer supplied.
+#[derive(Default)]
+pub(super) struct ScanStats {
+    pub reported_bytes: u64,
+    pub scanned_bytes: u64,
+    pub snapshot_bytes: u64,
+    pub equal_rows: u64,
+}
+
 pub struct Snapshot {
     pixels: Vec<u8>,
     row: Vec<u8>,
@@ -65,13 +74,24 @@ impl Snapshot {
     /// row scratch. Returns the bounding rectangle of changed tiles (empty: the snapshot already holds the frame) and
     /// an error of Direct::copy_direct's kind. Rows completed before a fault are in the snapshot; the incomplete row
     /// is ignored.
-    pub fn update(&mut self, d: &Direct) -> (Rect, Result<()>) {
+    #[cfg(test)]
+    pub(super) fn update(&mut self, d: &Direct) -> (Rect, Result<()>) {
+        let (r, result, _) = self.scan(d);
+        (r, result)
+    }
+
+    pub(super) fn scan(&mut self, d: &Direct) -> (Rect, Result<()>, ScanStats) {
+        let mut stats = ScanStats::default();
         let mut k = match d.walk() {
             Ok(k) => k,
-            Err(e) => return (Rect::EMPTY, Err(e)),
+            Err(e) => return (Rect::EMPTY, Err(e), stats),
         };
         let width = k.s.width.min(self.width);
         let height = k.s.height.min(self.height);
+        let mut reported = k.s.changed();
+        if reported.clip(width, height) {
+            stats.reported_bytes = u64::from(reported.w) * u64::from(reported.h) * 4;
+        }
         let (mut x0, mut x1, mut y0, mut y1) = (u32::MAX, 0, u32::MAX, 0);
         let mut result = Ok(());
         'rows: for row in 0..height {
@@ -94,6 +114,16 @@ impl Snapshot {
                     break 'rows;
                 }
             };
+            stats.scanned_bytes += row_bytes as u64;
+            let row_start = row as usize * self.stride;
+            // A producer's damage is not a reliable bound: newer direct slots can supersede unseen ones.
+            // A byte-for-byte match against a complete snapshot is an exact no-op independent of the
+            // reported rectangle, and avoids hashing every tile of a static row. A different X byte only
+            // makes us take the original path, whose hashes deliberately ignore X.
+            if self.full && read == &self.pixels[row_start..row_start + row_bytes] {
+                stats.equal_rows += 1;
+                continue;
+            }
             for t in 0..self.tiles_x {
                 let x = t * self.tile;
                 let w = if x >= width { 0 } else { (width - x).min(self.tile) };
@@ -107,9 +137,10 @@ impl Snapshot {
                 if *slot == h {
                     continue;
                 }
-                let to = row as usize * self.stride + at;
+                let to = row_start + at;
                 let dst = &mut self.pixels[to..to + tile_bytes.len()];
                 dst.copy_from_slice(tile_bytes);
+                stats.snapshot_bytes += tile_bytes.len() as u64;
                 // When reading directly from shared guest RAM, re-hash the copied bytes so the stored hash always
                 // matches `self.pixels` even if the guest mutated the tile concurrently.
                 *slot = if zero_copy { hash_tile(dst, w) } else { h };
@@ -124,7 +155,7 @@ impl Snapshot {
         if result.is_ok() && !self.full {
             self.full = width == self.width && height == self.height;
         }
-        (changed, result)
+        (changed, result, stats)
     }
 
     /// xnuhost's own pixels (the memfd, B,G,R,X) over rectangle r of the snapshot; those tiles' hashes are dropped, so
@@ -264,9 +295,24 @@ mod tests {
         let mut expected = vec![0u8; H as usize * STRIDE];
         direct.copy_direct(&mut expected, STRIDE, W, H, false, None).unwrap();
         assert_eq!(snap.pixels(), &expected);
-        // Second unchanged update must report empty rect.
-        let (r2, res2) = snap.update(&direct);
+        // Both contiguous and non-contiguous equal rows avoid tile hashing, not source validation.
+        let (r2, res2, stats) = snap.scan(&direct);
         assert!(res2.is_ok() && r2.is_empty());
+        assert_eq!((stats.equal_rows, stats.scanned_bytes, stats.snapshot_bytes), (4, 256, 0));
+
+        // A lying/stale tiny producer hint cannot hide a disjoint real mutation in the later segment.
+        let tiny = Slot { w: 1, h: 1, ..slot };
+        tab_map.bytes_mut()[..Slot::BYTES].copy_from_slice(&tiny.encode());
+        ram_map.bytes_mut()[544 + 4 * 12] ^= 0xfe;
+        let (r3, res3, stats) = snap.scan(&direct);
+        assert!(res3.is_ok());
+        assert_eq!(r3, Rect::new(12, 2, 4, 1));
+        assert_eq!(
+            (stats.equal_rows, stats.reported_bytes, stats.scanned_bytes, stats.snapshot_bytes),
+            (3, 4, 256, 16)
+        );
+        direct.copy_direct(&mut expected, STRIDE, W, H, false, Some(Rect::whole(W, H))).unwrap();
+        assert_eq!(snap.pixels(), &expected);
     }
 
     #[test]

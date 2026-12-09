@@ -1359,7 +1359,7 @@ perf:   up (trap->vCPU)    n ... mean ... p50 ... p90 ... p99 ... max ... us    
 perf:   down (vCPU->task)  ...                                                     the release to the handler's wake
 perf:   kernel: syscall    ...      the kernel's work after a trap of that kind, to this vCPU's next thread_run, idle out
 perf:   kernel: fault / interrupt / other, order: map / unmap / protect / clone, maps by release, kick
-perf: cpuN: C% of a core; of its wall time K% kernel, U% an iOS thread's turn, I% idle; T traps/s; last on host CPU H; waited for a host CPU W% (runnable, not running)
+perf: cpuN: C% of a core; of its wall time K% kernel, U% an iOS thread's turn, I% idle; T traps/s; last on host CPU H; waited for a host CPU W% (runnable, not running); trap counts: syscall S, fault F, interrupt Q, other O
 ```
 
 "An iOS thread's turn" is the time `thread_run` waited (the thread's own code plus both hand-offs); "kernel" is the rest
@@ -1558,8 +1558,13 @@ and the PC cannot show more than its 4 cores; the phone's run (below) is the mea
    - `thermal: 30 s: host CPU ...% of 800 (sys ...%, user ...%) ... xnuhost ...%`: the same work with less `sys`;
    - `oneios-cpu: 10 s: ... (all N%)`: N never above 800;
    - `display: ... flushes` and the frame times of `oneios-gpu-report` while scrolling and typing.
-4. The trace (`ui.perfetto.dev`): the CPU each `xnu-cpuN` and iOS thread ran on, the clocks of cpu7 (up to 3.39 GHz with
-   boost on) and of the A720s while scrolling.
+4. The trace (`ui.perfetto.dev`): `oneios-tool phone cpu --trace 30 --out scroll.pftrace` captures, on demand,
+   host switches, wake sources, actual task migrations, clocks and idle residency in a bounded 32 MiB ring where the
+   host kernel exposes the events. Compare wake-to-run delay for vCPU and guest threads across identical scroll
+   actions. A migration event indicates movement on the host; a runtime affinity request is not proof of movement.
+   The per-vCPU syscall/fault/interrupt/other numbers are interval totals from existing counters, not IPC by sender.
+   Logs from the trace can contain process names; keep them private unless you review them for sharing.
+
 
 ### 2.6d A Mach RPC round trip, and the interrupt path (fix-mach-rpc, 2026-11-15)
 
@@ -1692,7 +1697,7 @@ carry it (as they carry `scaling_max_freq`).
 - `perf: qos: the iOS threads' turns, % of each vCPU's wall time (realtime/UI/default/background): cpu0 E 0/2/10/40,
   ...`: the time `thread_run` waited, by the kernel's class of the released thread (`perf_hint`; one add per release);
 - `perf:   queue: ... uclamp: U given to iOS threads, V to vCPU threads (their own: 0 at each guest idle)`;
-- `perf:   release: N iOS threads put with another vCPU's core (sched_setaffinity), M of them across E and P` (a
+- `perf:   release: N affinity requests (sched_setaffinity hook), M targeting a different E/P core class` (a
   hand-off that crossed clusters);
 - `thermal: 30 s clocks: policy0 (cpu0-1) busy 40%, mean 1478 of 2265 MHz, at the top 33%, under half 33%; ...`: each
   cpufreq policy's busy share (its CPUs' ticks in `/proc/stat`) and frequency residency over the period

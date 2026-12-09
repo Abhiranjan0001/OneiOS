@@ -59,6 +59,10 @@ pub struct RxCounts {
 }
 
 impl RxCounts {
+    pub(super) fn take_waits(&self) -> (u64, u64) {
+        (self.waited.swap(0, Ordering::Relaxed), self.take_longest())
+    }
+
     pub fn take_longest(&self) -> u64 {
         self.longest_us.swap(0, Ordering::Relaxed)
     }
@@ -92,23 +96,21 @@ impl Device for NetDevice {
             return Some(0);
         }
         let size = virtio::readable_len(iov);
-        if size > NET_HDR + CONTROL_FRAME_MAX {
-            return Some(0); // larger than even a jumbo AWDL control frame: dropped
+        if !(NET_HDR + 1..=NET_HDR + CONTROL_FRAME_MAX).contains(&size) {
+            return Some(0); // empty, or larger than even a jumbo AWDL control frame
         }
-        let mut buf = [0u8; NET_HDR + CONTROL_FRAME_MAX];
-        let packet = &mut buf[..size];
-        virtio::read_chain(iov, 0, packet);
-        if size > NET_HDR {
-            let frame = &packet[NET_HDR..size];
-            if frame.len() > FRAME_MAX && !is_control(frame) {
-                return Some(0); // non-control Ethernet frame larger than MTU: dropped
+        let backend = self.backend.borrow();
+        let Some(backend) = backend.as_deref() else { return Some(0) };
+        let len = size - NET_HDR;
+        if len <= FRAME_MAX {
+            let mut frame = [0; FRAME_MAX];
+            let frame = &mut frame[..len];
+            // The 12-byte VirtIO header is unused here; read_chain skips it even when it spans descriptors.
+            if virtio::read_chain(iov, NET_HDR, frame) == len {
+                self.send_frame(backend, frame);
             }
-            if let Some(b) = self.backend.borrow().as_ref() {
-                self.tx_frames.fetch_add(1, Ordering::Relaxed);
-                IN_SEND.with(|s| s.set(true));
-                let _ = b.send(frame);
-                IN_SEND.with(|s| s.set(false));
-            }
+        } else {
+            self.send_control_frame(backend, iov, len);
         }
         Some(0)
     }
@@ -127,6 +129,24 @@ impl Device for NetDevice {
     /// Queue 0 honors the guest's `VIRTQ_AVAIL_F_NO_INTERRUPT` flag so active guest RX polling avoids redundant SPIs.
     fn quiet_queues(&self) -> u32 {
         1
+    }
+}
+
+impl NetDevice {
+    #[cold]
+    fn send_control_frame(&self, backend: &dyn NetBackend, iov: &[Viov], len: usize) {
+        let mut frame = [0; CONTROL_FRAME_MAX];
+        let frame = &mut frame[..len];
+        if virtio::read_chain(iov, NET_HDR, frame) == len && is_control(frame) {
+            self.send_frame(backend, frame);
+        }
+    }
+
+    fn send_frame(&self, backend: &dyn NetBackend, frame: &[u8]) {
+        self.tx_frames.fetch_add(1, Ordering::Relaxed);
+        IN_SEND.with(|s| s.set(true));
+        let _ = backend.send(frame);
+        IN_SEND.with(|s| s.set(false));
     }
 }
 
@@ -226,7 +246,7 @@ pub fn create(base: u64, spi: u32, config: &NetConfig, open: Option<NetOpen>) ->
 /// longest wait that got a buffer (microseconds), both since the last call (the Wi-Fi bridge's 60 s line).
 pub fn take_ring_waits() -> (u64, u64) {
     let counts = LAST.lock().unwrap_or_else(PoisonError::into_inner).upgrade();
-    counts.map_or((0, 0), |c| (c.waited.swap(0, Ordering::Relaxed), c.take_longest()))
+    counts.map_or((0, 0), |c| c.take_waits())
 }
 
 static LAST: Mutex<Weak<RxCounts>> = Mutex::new(Weak::new());
@@ -245,6 +265,53 @@ mod tests {
             black_box(frame[0]);
             Ok(())
         }
+    }
+
+    #[test]
+    fn transmits_split_header_without_changing_frame_or_jumbo_filter() {
+        struct Sink(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl NetBackend for Sink {
+            fn send(&self, frame: &[u8]) -> Result<(), i32> {
+                assert!(IN_SEND.with(Cell::get));
+                self.0.lock().unwrap().push(frame.to_vec());
+                Ok(())
+            }
+        }
+        install();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_by_backend = Arc::clone(&seen);
+        let opener: NetOpen = Box::new(move |_, _| Some(Box::new(Sink(seen_by_backend))));
+        let dev = create(0, 46, &NetConfig::default(), Some(opener)).unwrap();
+        let ram = GuestRam::new(0x30000);
+        let mut drv = Driver::up(dev.clone(), NET_F_MAC, 2, 16, ram.pa(0)).unwrap();
+        let submit = |drv: &mut Driver, frame: &[u8]| {
+            let start = 0x10000;
+            let mut input = vec![0x99; NET_HDR];
+            input.extend_from_slice(frame);
+            ram.write(start, &input);
+            // Header continues across parts 1 and 2, and frame continues across 2 and 3.
+            drv.post(
+                1,
+                &[
+                    (ram.pa(start), 7, false),
+                    (ram.pa(start + 7), 8, false),
+                    (ram.pa(start + 15), (input.len() - 15) as u32, false),
+                ],
+            );
+            assert_eq!(drv.reap(1).map(|(_, used)| used), Some(0));
+        };
+        let ordinary = (0..FRAME_MAX).map(|i| (i * 17) as u8).collect::<Vec<_>>();
+        submit(&mut drv, &ordinary);
+        let mut jumbo = vec![0xaa; CONTROL_FRAME_MAX];
+        submit(&mut drv, &jumbo); // jumbo without the reserved control EtherType: dropped
+        jumbo[12..14].copy_from_slice(&CONTROL_TYPE.to_be_bytes());
+        submit(&mut drv, &jumbo);
+        let mut oversize = jumbo.clone();
+        oversize.push(0xbb);
+        submit(&mut drv, &oversize); // even a control packet has a hard limit
+        assert!(!IN_SEND.with(Cell::get));
+        assert_eq!(*seen.lock().unwrap(), [ordinary, jumbo]);
+        assert_eq!(dev.lock().tx_frames.load(Ordering::Relaxed), 2);
     }
 
     #[test]

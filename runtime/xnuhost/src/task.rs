@@ -164,6 +164,22 @@ pub fn trim_idle_s(idle: u32, pressed: bool) -> u32 {
     if pressed { idle.min(crate::config::TASK_TRIM_IDLE_PRESSED) } else { idle }.max(1)
 }
 
+/// During a healthy PSI window, reclaim in short, measured sweeps instead of evicting every idle task.
+pub(crate) const TRIM_SWEEP_ORDERS: usize = 12;
+pub(crate) const TRIM_SWEEP_BYTES: u64 = 32 << 20;
+pub(crate) const TRIM_SWEEP_NS: u64 = 150_000_000;
+
+#[allow(dead_code)] // the host test builds without xh_machine
+fn trim_sweep_can_continue(orders: usize, freed: u64, ns: u64) -> bool {
+    orders < TRIM_SWEEP_ORDERS && freed < TRIM_SWEEP_BYTES && ns < TRIM_SWEEP_NS
+}
+
+/// Scope pacing to the family with measured reclaim spikes. Explicit rollback keeps legacy reclaim active.
+pub fn trim_pacing_enabled(c: &crate::config::Config) -> bool {
+    c.host.is_some_and(|host| host.0.name == "galaxy-s24-ultra")
+        && !std::env::var("ONEIOS_TRIM_PACING").is_ok_and(|s| s == "0")
+}
+
 /// Minimum host page-table size (`VmPTE`, bytes) before a task is worth an `XS_OP_UNMAP` order: an already-empty or
 /// stub-only task holds ~12-14 KiB of host PTEs, so skipping tasks at or below 64 KiB avoids needless `mmap_lock`
 /// contention and service-thread wakeups.
@@ -456,6 +472,8 @@ mod machine {
         /// whether its host mappings were dropped since its last release.
         last_release: AtomicU64,
         last_trim: AtomicU64,
+        /// Timestamp of a completed, successful trim, only when post-trim sampling is enabled.
+        trim_completed: AtomicU64,
         trim_streak: AtomicU32,
         trimmed: AtomicBool,
     }
@@ -477,6 +495,7 @@ mod machine {
                 unmaps_out: AtomicBool::new(false),
                 last_release: AtomicU64::new(0),
                 last_trim: AtomicU64::new(0),
+                trim_completed: AtomicU64::new(0),
                 trim_streak: AtomicU32::new(0),
                 trimmed: AtomicBool::new(false),
             }
@@ -561,9 +580,6 @@ mod machine {
     static SPIN_TASK: AtomicU64 = AtomicU64::new(0);
     static ADAPTIVE_SPIN_TICKS: AtomicU64 = AtomicU64::new(0);
     static ADAPTIVE_HOT_TICKS: AtomicU64 = AtomicU64::new(0);
-    const SPIN_SLOTS: usize = 16;
-    static LAST_USER_TICKS: [AtomicU64; SPIN_SLOTS] = [const { AtomicU64::new(0) }; SPIN_SLOTS];
-    static LAST_KERNEL_TICKS: [AtomicU64; SPIN_SLOTS] = [const { AtomicU64::new(0) }; SPIN_SLOTS];
     /// counter ticks: a kick not answered in this long is sent again (200 ms)
     static KICK_AGAIN: AtomicU64 = AtomicU64::new(0);
     static KICK_FAILED_SAID: AtomicBool = AtomicBool::new(false);
@@ -1098,6 +1114,7 @@ mod machine {
         );
         if c.task_trim {
             TRIM_IDLE_S.store(c.task_trim_idle.max(1), Relaxed);
+            TRIM_SAMPLE.store(trim_pacing_enabled(c), Relaxed);
             TRIM_ON.store(true, Relaxed);
             if std::thread::Builder::new().name("xnuhost-trim".into()).spawn(trim_main).is_err() {
                 TRIM_ON.store(false, Relaxed);
@@ -1159,6 +1176,19 @@ mod machine {
             if let Some(line) = trim_line(&s.counts, &s.said, elapsed, &s.look, s.most_awake, s.most_ns, idle_s) {
                 logi!("{}", line);
             }
+            if TRIM_SAMPLE.load(Relaxed) {
+                let first = REFAULT_FIRST_10.swap(0, Relaxed);
+                let next = REFAULT_NEXT_20.swap(0, Relaxed);
+                if first != 0 || next != 0 {
+                    logi!(
+                        "tasks: trim: {} s: sampled guest address faults after successful task unmap: {} at 0-10 s, {} at 10-30 s (one in {} observed; temporal, not causal)",
+                        elapsed,
+                        first,
+                        next,
+                        REFAULT_SAMPLE_EVERY
+                    );
+                }
+            }
             s.said = s.counts;
             s.most_awake = s.look.awake;
             s.most_ns = 0;
@@ -1180,7 +1210,16 @@ mod machine {
     /// task-trim; its idle time (seconds); the host under its headroom (memory.rs's pressure look: then TASK_TRIM_IDLE_PRESSED s).
     static TRIM_ON: AtomicBool = AtomicBool::new(false);
     static TRIM_IDLE_S: AtomicU32 = AtomicU32::new(crate::config::TASK_TRIM_IDLE);
-    static TRIM_PRESSED: AtomicBool = AtomicBool::new(false);
+    const TRIM_PRESSED: u32 = 1;
+    const TRIM_BUDGETED: u32 = 2;
+    static TRIM_MODE: AtomicU32 = AtomicU32::new(0);
+    static TRIM_SAMPLE: AtomicBool = AtomicBool::new(false);
+    const REFAULT_SAMPLE_EVERY: u64 = 32;
+    static REFAULT_FIRST_10: AtomicU64 = AtomicU64::new(0);
+    static REFAULT_NEXT_20: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static REFAULT_NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
 
     struct TrimState {
         counts: TrimCounts,
@@ -1206,8 +1245,8 @@ mod machine {
     }
 
     /// The main loop's pressure look (session/memory.rs): the host is under its headroom, or no longer.
-    pub fn trim_pressure(pressed: bool) {
-        TRIM_PRESSED.store(pressed, Relaxed);
+    pub fn trim_control(pressed: bool, budgeted: bool) {
+        TRIM_MODE.store((u32::from(pressed) * TRIM_PRESSED) | (u32::from(budgeted) * TRIM_BUDGETED), Relaxed);
     }
 
     /// The trim's thread, `xnuhost-trim`: nice 10 (below the vCPUs, never realtime), a look every 5 s (every second
@@ -1218,17 +1257,20 @@ mod machine {
         unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10) };
         let hz = cpu::counter_hz().max(1);
         loop {
-            let sleep_s = trim_idle_s(TRIM_IDLE_S.load(Relaxed), TRIM_PRESSED.load(Relaxed)).min(5);
+            let sleep_s = trim_idle_s(TRIM_IDLE_S.load(Relaxed), TRIM_MODE.load(Relaxed) & TRIM_PRESSED != 0).min(5);
             std::thread::sleep(Duration::from_secs(u64::from(sleep_s)));
             if SOCK.load(Acquire) < 0 {
                 return; // the stop
             }
-            let pressed = TRIM_PRESSED.load(Relaxed);
+            let mode = TRIM_MODE.load(Relaxed);
+            let pressed = mode & TRIM_PRESSED != 0;
+            let budgeted = mode & TRIM_BUDGETED != 0;
             let base_idle_s = TRIM_IDLE_S.load(Relaxed);
             let idle_s = trim_idle_s(base_idle_s, pressed);
             let idle = u64::from(idle_s) * hz;
             let awake_for = u64::from(base_idle_s) * hz;
             let mut look = TrimLook::default();
+            let mut candidates = Vec::new();
             for t in TASKS.iter() {
                 if !t.used.load(Acquire) || t.dead() || t.killing.load(Relaxed) || t.pid() <= 0 {
                     continue;
@@ -1243,10 +1285,35 @@ mod machine {
                 let streak = trim_next_streak(t.trim_streak.load(Relaxed), last_trim, last, awake_for);
                 let cooldown = u64::from(trim_backoff_cooldown_s(base_idle_s, streak, pressed)) * hz;
                 if trim_due(now, last, last_trim, t.running.load(SeqCst), t.trimmed.load(Relaxed), idle, cooldown) {
-                    t.trim_streak.store(streak, Relaxed);
-                    trim_one(t, last, (now - last) / hz, pressed);
+                    let pid = t.pid();
+                    let idle_s = (now - last) / hz;
+                    let before = read_pte(&format!("/proc/{pid}/status"));
+                    if budgeted && before > TRIM_MIN_PTE_BYTES {
+                        candidates.push((before, idle_s, t, pid, last, streak));
+                    } else {
+                        trim_one(t, pid, last, idle_s, pressed, streak, before);
+                    }
                 }
                 look.trimmed += t.trimmed.load(Relaxed) as u32;
+            }
+            if budgeted {
+                // Current VmPTE is a yield estimate, not an RSS claim. Prefer large page tables, then longer idle.
+                candidates.sort_unstable_by_key(|candidate| std::cmp::Reverse((candidate.0, candidate.1)));
+                let start = Instant::now();
+                let (mut orders, mut freed) = (0, 0u64);
+                for (pte, idle_s, t, pid, last, streak) in candidates {
+                    // A bad/slower PSI sample or deep deficit arriving mid-sweep removes the budget immediately.
+                    if TRIM_MODE.load(Relaxed) & TRIM_BUDGETED != 0
+                        && !trim_sweep_can_continue(orders, freed, start.elapsed().as_nanos() as u64)
+                    {
+                        break;
+                    }
+                    if let Some(bytes) = trim_one(t, pid, last, idle_s, pressed, streak, pte) {
+                        orders += 1;
+                        freed = freed.saturating_add(bytes);
+                        look.trimmed += u32::from(t.trimmed.load(Relaxed));
+                    }
+                }
             }
             let mut s = trim_state();
             s.look = look;
@@ -1258,25 +1325,34 @@ mod machine {
     /// first, then this one undoes them too). Re-checks idle state after reading `/proc/{pid}/status` so a task woken
     /// during that read is not unmapped out from under it; a release that arrives once the order begins runs into
     /// faults and fills, as after any flush, and clears `trimmed` while `last_trim` enforces the re-trim cooldown.
-    fn trim_one(t: &Task, last: u64, idle_s: u64, pressed: bool) {
-        let pid = t.pid();
-        let status = format!("/proc/{pid}/status");
-        let pte = || xh_core::fs::proc_values(&status, &["VmPTE"])[0].unwrap_or(0);
-        let before = pte();
-        if t.running.load(SeqCst) != 0 || t.last_release.load(Relaxed) != last {
-            return;
+    fn read_pte(status: &str) -> u64 {
+        xh_core::fs::proc_values(status, &["VmPTE"])[0].unwrap_or(0)
+    }
+
+    // Some means an order was attempted; count failed attempts against the soft sweep too.
+    fn trim_one(t: &Task, pid: i32, last: u64, idle_s: u64, pressed: bool, streak: u32, before: u64) -> Option<u64> {
+        if pid <= 0
+            || t.pid() != pid
+            || !t.used.load(Acquire)
+            || t.dead()
+            || t.killing.load(Relaxed)
+            || t.running.load(SeqCst) != 0
+            || t.last_release.load(Relaxed) != last
+        {
+            return None;
         }
+        t.trim_streak.store(streak, Relaxed);
         if before <= TRIM_MIN_PTE_BYTES {
             t.trimmed.store(true, SeqCst);
             if t.running.load(SeqCst) != 0 || t.last_release.load(Relaxed) != last {
                 t.trimmed.store(false, Relaxed);
             }
-            return;
+            return None;
         }
         t.trimmed.store(true, SeqCst);
         if t.running.load(SeqCst) != 0 || t.last_release.load(Relaxed) != last {
             t.trimmed.store(false, Relaxed);
-            return;
+            return None;
         }
         t.last_trim.store(cpu::counter().max(1), Relaxed);
         let began = Instant::now();
@@ -1291,10 +1367,13 @@ mod machine {
                     loge!("tasks: trim: pid {}: the unmap of its iOS range failed: {}", pid, rc);
                 }
             }
-            return;
+            return Some(0);
         }
         drop(s);
-        let after = pte();
+        if TRIM_SAMPLE.load(Relaxed) && t.pid() == pid {
+            t.trim_completed.store(cpu::counter().max(1), Relaxed);
+        }
+        let after = read_pte(&format!("/proc/{pid}/status"));
         let mut s = trim_state();
         s.counts.trims += 1;
         s.counts.pressed += pressed as u64;
@@ -1312,6 +1391,35 @@ mod machine {
                 after >> 10,
                 ns / 1000
             );
+        }
+        Some(before.saturating_sub(after))
+    }
+
+    // Count a bounded sample of faults on this thread's task after a real trim. A later release can
+    // contain unrelated guest VM faults, and faults before completion don't count; this is not causal.
+    #[inline]
+    fn note_post_trim_fault(t: &Task, now: u64) {
+        let trim = t.trim_completed.load(Relaxed);
+        if trim == 0 {
+            return;
+        }
+        let hz = cpu::counter_hz().max(1);
+        let age = now.saturating_sub(trim);
+        if age >= hz * 30 {
+            let _ = t.trim_completed.compare_exchange(trim, 0, Relaxed, Relaxed);
+            return;
+        }
+        if now < trim {
+            return;
+        }
+        let sample = REFAULT_NEXT.with(|c| {
+            let n = c.get().wrapping_add(1);
+            c.set(n);
+            n % REFAULT_SAMPLE_EVERY == 0
+        });
+        if sample {
+            let counter = if age < hz * 10 { &REFAULT_FIRST_10 } else { &REFAULT_NEXT_20 };
+            counter.fetch_add(1, Relaxed);
         }
     }
 
@@ -1591,6 +1699,7 @@ mod machine {
         t.unmaps_out.store(false, Relaxed);
         t.last_release.store(cpu::counter(), Relaxed);
         t.last_trim.store(0, Relaxed);
+        t.trim_completed.store(0, Relaxed);
         t.trim_streak.store(0, Relaxed);
         t.trimmed.store(false, Relaxed);
         tb.areas[ti] = [0; AREA_BYTES];
@@ -2114,14 +2223,12 @@ mod machine {
         let p = &v.perf;
         let mut entered = cpu::counter();
         let index = v.index();
-        let spin_slot = index % SPIN_SLOTS;
         // The kernel's work since the last trap this vCPU handed it (its idle time taken out).
         let ret_at = p.ret_at.get();
-        if ret_at != 0 {
+        let kernel_ticks = if ret_at != 0 {
             let gap = entered - ret_at;
             let idle = p.get(Count::TicksIdle) - p.ret_idle.get();
             let kticks = gap.saturating_sub(idle);
-            LAST_KERNEL_TICKS[spin_slot].store(kticks, Relaxed);
             let k = match p.ret_kind.get() as u32 {
                 XH_TRAP_SYSCALL => Step::KSyscall,
                 XH_TRAP_FAULT => Step::KFault,
@@ -2130,9 +2237,10 @@ mod machine {
             };
             p.step(k, perf::ticks_ns(kticks));
             p.ret_at.set(0);
+            kticks
         } else {
-            LAST_KERNEL_TICKS[spin_slot].store(0, Relaxed);
-        }
+            0
+        };
         *trap = XhTrap::default();
         if t.dead() {
             trap.kind = XH_TRAP_EXITED;
@@ -2233,13 +2341,7 @@ mod machine {
             // SAFETY: the thread is stopped in its handler (to_host was set): the state is ours to write until to_task.
             unsafe { ptr::write(addr_of_mut!((*tp).state), *state) };
             word!(tp, command).store(XS_RUN, Relaxed);
-            let spin_task = effective_spin_ticks(
-                spin_task_cfg,
-                multi_core,
-                LAST_KERNEL_TICKS[spin_slot].load(Relaxed),
-                hot_ticks,
-                adaptive_spin,
-            );
+            let spin_task = effective_spin_ticks(spin_task_cfg, multi_core, kernel_ticks, hot_ticks, adaptive_spin);
             word64!(tp, spin_ticks).store(spin_task, Relaxed);
             word!(tp, to_host).store(XS_HOST_PENDING, Release);
             // From here a raise of this vCPU's line may kick the thread itself (kick): before the release, so that a raise
@@ -2268,13 +2370,8 @@ mod machine {
             let (mut kicked, mut sleeping) = (false, false);
             let (mut kicked_at, mut kicked_last) = (0, 0);
             let kick_again = KICK_AGAIN.load(Relaxed);
-            let spin_host = effective_spin_ticks(
-                spin_host_cfg,
-                multi_core,
-                LAST_USER_TICKS[spin_slot].load(Relaxed),
-                hot_ticks,
-                adaptive_spin,
-            );
+            let spin_host =
+                effective_spin_ticks(spin_host_cfg, multi_core, p.last_user_turn_ticks.get(), hot_ticks, adaptive_spin);
             let step = libc::timespec { tv_sec: 0, tv_nsec: 200_000_000 };
             let to_host = word!(tp, to_host);
             loop {
@@ -2387,7 +2484,7 @@ mod machine {
             }
             t.running.fetch_sub(1, SeqCst);
             let user_ticks = seen - released;
-            LAST_USER_TICKS[spin_slot].store(user_ticks, Relaxed);
+            p.last_user_turn_ticks.set(user_ticks);
             p.count(Count::TicksUser, user_ticks);
             p.count(CLASS_TICKS[class], user_ticks);
             // SAFETY: the thread trapped (to_host seen with acquire): its state and trap are written and stay until the
@@ -2472,6 +2569,9 @@ mod machine {
         // the kernel does not log that process's exceptions (the first 64 of a run).
         static TOLD: AtomicU32 = AtomicU32::new(0);
         let outside = trap.kind == XH_TRAP_FAULT && (trap.far < 0x1_0000_0000 || trap.far >= BASE.load(Relaxed));
+        if trap.kind == XH_TRAP_FAULT && !outside && TRIM_SAMPLE.load(Relaxed) {
+            note_post_trim_fault(t, v.perf.ret_at.get());
+        }
         if outside || trap.kind == XH_TRAP_ILLEGAL || trap.kind == XH_TRAP_BRK {
             FATAL.fetch_add(1, Relaxed);
             if TOLD.fetch_add(1, Relaxed) < 64 {
@@ -2522,7 +2622,7 @@ mod machine {
     }
     pub fn shutdown() {}
     pub fn tick() {}
-    pub fn trim_pressure(_pressed: bool) {}
+    pub fn trim_control(_pressed: bool, _budgeted: bool) {}
     pub fn live() -> u32 {
         0
     }
@@ -2625,8 +2725,19 @@ mod tests {
         now.most = 8;
         assert_eq!(
             health_line(&now, &before, 60).as_deref(),
-            Some("tasks: 60 s: +3 made, +2 ended by the kernel, +1 died on their own, +0 fatal traps, +0 refused; live 7 (most 8)")
+            Some(
+                "tasks: 60 s: +3 made, +2 ended by the kernel, +1 died on their own, +0 fatal traps, +0 refused; live 7 (most 8)"
+            )
         );
+    }
+
+    #[test]
+    fn reclaim_budget_limits_orders_bytes_and_time_independently() {
+        assert!(trim_sweep_can_continue(0, 0, 0));
+        assert!(trim_sweep_can_continue(TRIM_SWEEP_ORDERS - 1, TRIM_SWEEP_BYTES - 1, TRIM_SWEEP_NS - 1));
+        assert!(!trim_sweep_can_continue(TRIM_SWEEP_ORDERS, 0, 0));
+        assert!(!trim_sweep_can_continue(0, TRIM_SWEEP_BYTES, 0));
+        assert!(!trim_sweep_can_continue(0, 0, TRIM_SWEEP_NS));
     }
 
     #[test]

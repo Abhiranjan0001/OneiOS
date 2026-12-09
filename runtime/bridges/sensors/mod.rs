@@ -10,13 +10,13 @@
 //!
 //! Each sensor is one QMI client (its own QRTR socket), as in redfin's sensd and the Android HAL. [`Hub::open`] finds
 //! the SNS service (400) and each sensor's SUID (and the light sensors' attributes, to take the front one); nothing is
-//! streamed yet. [`Hub::start`] streams them on one thread that blocks in poll() on the sockets and an eventfd: no
-//! timer, no polling loop. Streams stop while iOS's display is off ([`display`], from the bridge device's power
+//! streamed yet. [`Hub::start`] streams them on one thread that blocks in poll() on the sockets and an eventfd.
+//! A pending coalesced frame can also set a one-shot timeout. Streams stop while iOS's display is off ([`display`], from the bridge device's power
 //! message) and when the hub is closed; a killed process ends them too (its sockets close: the kernel tells the hub).
 //!
 //! Rate: the accelerometer and the gyroscope at `hz` (default 50), the magnetometer at min(hz, 25), the light on
-//! change. One motion frame to the guest per accelerometer sample. So about 125 wake-ups a second of this thread and 50
-//! frames a second to the guest while iOS's display is on; with it off one wake-up a minute (the stats line).
+//! change. The legacy path offers one guest motion frame per accelerometer sample. The coalesced path bounds
+//! attempts at the configured cadence even if the hub delivers more samples.
 
 pub mod pb;
 pub mod qrtr;
@@ -83,6 +83,8 @@ pub struct Options {
     /// Which ambient_light SUID (the lookup's order); None: the first whose name and vendor do not say "rear"
     pub light_index: Option<usize>,
     pub motion: bool,
+    /// Bound delivery to hz, keeping the latest accelerometer sample while guest buffers are busy.
+    pub coalesce_motion: bool,
     pub light: bool,
     pub pressure: bool,
     pub proximity: bool,
@@ -96,6 +98,7 @@ impl Default for Options {
             hz: 50,
             light_index: None,
             motion: true,
+            coalesce_motion: false,
             light: true,
             pressure: true,
             proximity: true,
@@ -113,6 +116,59 @@ pub struct Motion {
     pub mag: [f32; 3],
     pub have_gyro: bool,
     pub have_mag: bool,
+}
+
+/// Keep one pending frame instead of posting every SSC event when the hub oversamples. The
+/// transport timestamp is only used for ordering; it is not assumed to share the host clock.
+struct MotionCadence {
+    period: Duration,
+    next: Option<Instant>,
+    pending: Option<(Motion, Instant)>,
+    last_timestamp: Option<(u64, Instant)>,
+}
+
+impl MotionCadence {
+    fn new(hz: u32) -> Self {
+        let period = Duration::from_nanos(1_000_000_000 / u64::from(hz.clamp(5, 200)));
+        Self { period, next: None, pending: None, last_timestamp: None }
+    }
+
+    // True means an earlier pending frame was superseded, or this report was older than the latest one.
+    fn offer(&mut self, m: Motion, timestamp: u64, now: Instant) -> bool {
+        if timestamp != 0 {
+            if let Some((last, seen)) = self.last_timestamp {
+                // A sensor-hub restart can reset the clock without toggling the display.
+                if timestamp < last && now.saturating_duration_since(seen) < Duration::from_secs(1) {
+                    return true;
+                }
+            }
+            self.last_timestamp = Some((timestamp, now));
+        }
+        self.pending.replace((m, now)).is_some()
+    }
+
+    fn deadline(&self, now: Instant) -> Option<Instant> {
+        self.pending.map(|_| self.next.unwrap_or(now))
+    }
+
+    fn attempt(&mut self, now: Instant, put: impl FnOnce(&Motion) -> bool) -> Option<bool> {
+        let (_, arrived) = self.pending?;
+        if now < self.deadline(now)? {
+            return None;
+        }
+        // A stuck or paused consumer must not later receive an obsolete rotation.
+        if now.saturating_duration_since(arrived) > self.period.saturating_mul(2) {
+            self.pending = None;
+            return None;
+        }
+        let m = self.pending.as_ref()?.0;
+        let ok = put(&m);
+        self.next = Some(now + self.period);
+        if ok {
+            self.pending = None;
+        }
+        Some(ok)
+    }
 }
 
 /// The guest's motion device units (UniXNU-droidvm's virtio motion device, DroidVMMotionHid.inc): the gravity vector
@@ -354,6 +410,9 @@ struct Counts {
     last_prox_near: AtomicBool,
     last_prox_raw: AtomicU64,
     refused: AtomicU64,
+    coalesced: AtomicU64,
+    requested_rate: [AtomicU64; 6],
+    physical_rate: [AtomicU64; 6],
 }
 
 /// What the open found, for the log and for xnuhost.
@@ -371,6 +430,7 @@ pub struct Hub {
     found: Found,
     sensors: Mutex<Vec<Sensor>>,
     hz: u32,
+    coalesce_motion: bool,
     wake: OwnedFd,
     active: AtomicBool,
     stop: AtomicBool,
@@ -566,6 +626,7 @@ impl Hub {
             found,
             sensors: Mutex::new(sensors),
             hz: o.hz.clamp(5, 200),
+            coalesce_motion: o.coalesce_motion,
             wake,
             active: AtomicBool::new(true),
             stop: AtomicBool::new(false),
@@ -644,6 +705,9 @@ impl Hub {
         for s in sensors.iter_mut().filter(|s| !s.dead) {
             if on && !s.active {
                 let hz = self.rate(s);
+                self.counts.requested_rate[s.kind.index()]
+                    .store(if s.on_change { 0 } else { u64::from(hz.to_bits()) }, Relaxed);
+                self.counts.physical_rate[s.kind.index()].store(0, Relaxed);
                 if let Err(e) = s.start(&service, hz) {
                     br_error!(
                         "sensors: {}: the stream could not be asked for: {}",
@@ -668,22 +732,28 @@ impl Hub {
         let mut on = self.active.load(Relaxed);
         self.set_streams(&mut sensors, on);
         let mut m = Motion::default();
+        let mut cadence = (self.coalesce_motion && listeners.motion.is_some()).then(|| MotionCadence::new(self.hz));
         let mut buf = vec![0u8; qrtr::MAX_PACKET];
         let period = Duration::from_secs(60);
         let mut next_stats = Instant::now() + period;
         let (mut paused_since, mut paused_ms) = (if on { None } else { Some(Instant::now()) }, 0u128);
-        let mut shown = [0u64; 9];
+        let mut shown = [0u64; 10];
+        let mut live = Vec::with_capacity(sensors.len());
+        let mut fds = Vec::with_capacity(sensors.len() + 1);
         while !self.stop.load(Relaxed) {
-            // the eventfd, then each live sensor (live: their indices, in the same order)
-            let live: Vec<usize> = (0..sensors.len()).filter(|&i| !sensors[i].dead).collect();
-            let mut fds: Vec<libc::pollfd> =
-                vec![libc::pollfd { fd: self.wake.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+            // Reuse the poll arrays: a fast SSC stream can wake this loop hundreds of times per second.
+            live.clear();
+            live.extend((0..sensors.len()).filter(|&i| !sensors[i].dead));
+            fds.clear();
+            fds.push(libc::pollfd { fd: self.wake.as_raw_fd(), events: libc::POLLIN, revents: 0 });
             fds.extend(live.iter().map(|&i| libc::pollfd {
                 fd: sensors[i].socket.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             }));
-            let left = next_stats.saturating_duration_since(Instant::now()).as_millis().min(60_000) as i32;
+            let now = Instant::now();
+            let until = cadence.as_ref().and_then(|c| c.deadline(now)).map_or(next_stats, |at| at.min(next_stats));
+            let left = until.saturating_duration_since(now).as_nanos().div_ceil(1_000_000).min(60_000) as i32;
             // SAFETY: fds is ours for the call.
             let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, left) };
             if n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
@@ -701,6 +771,10 @@ impl Hub {
                 if want != on && !self.stop.load(Relaxed) {
                     on = want;
                     self.set_streams(&mut sensors, on);
+                    if let Some(c) = &mut cadence {
+                        *c = MotionCadence::new(self.hz);
+                        m = Motion::default();
+                    }
                     if on {
                         paused_ms += paused_since.take().map_or(0, |t| t.elapsed().as_millis());
                         br_info!("sensors: resumed: iOS's display is on, every stream asked for again");
@@ -729,16 +803,15 @@ impl Hub {
                     }
                 }
             }
-            let ready: Vec<usize> = live
-                .iter()
-                .zip(&fds[1..])
-                .filter(|(_, p)| p.revents != 0)
-                .map(|(&i, _)| i)
-                .filter(|&i| !sensors[i].dead)
-                .collect();
-            for i in ready {
-                // everything that is there, then back to poll
-                loop {
+            for (&i, p) in live.iter().zip(&fds[1..]) {
+                if p.revents == 0 || sensors[i].dead || self.stop.load(Relaxed) {
+                    continue;
+                }
+                // Bound each turn with coalescing enabled: a hot motion socket must not starve
+                // the delivery deadline, ALS, proximity or the shutdown eventfd.
+                let mut remaining = if cadence.is_some() { 32 } else { usize::MAX };
+                while remaining != 0 {
+                    remaining -= 1;
                     let s = &mut sensors[i];
                     let p = match s.socket.recv_now(&mut buf) {
                         Ok(p) => p,
@@ -758,7 +831,12 @@ impl Hub {
                     }
                     let kind = s.kind;
                     let range = s.attrs.as_ref().and_then(|a| a.range);
-                    self.take(kind, range, &buf[..p.len], &mut m, &listeners);
+                    self.take(kind, range, &buf[..p.len], &mut m, &listeners, &mut cadence, on);
+                }
+            }
+            if let (Some(c), Some(f)) = (&mut cadence, &listeners.motion) {
+                if let Some(ok) = c.attempt(Instant::now(), |m| f(m)) {
+                    self.motion_sent(ok);
                 }
             }
             if Instant::now() >= next_stats {
@@ -781,8 +859,26 @@ impl Hub {
         *lock(&self.sensors) = sensors;
     }
 
+    fn motion_sent(&self, ok: bool) {
+        if ok {
+            self.counts.frames.fetch_add(1, Relaxed);
+        } else {
+            self.counts.dropped.fetch_add(1, Relaxed);
+        }
+    }
+
     /// One datagram of a sensor's socket.
-    fn take(&self, kind: Kind, range: Option<(f32, f32)>, d: &[u8], m: &mut Motion, listeners: &Listeners) {
+    #[allow(clippy::too_many_arguments)]
+    fn take(
+        &self,
+        kind: Kind,
+        range: Option<(f32, f32)>,
+        d: &[u8],
+        m: &mut Motion,
+        listeners: &Listeners,
+        cadence: &mut Option<MotionCadence>,
+        on: bool,
+    ) {
         match sns::parse(d) {
             Some(Sns::Response { result, error, .. }) if result != 0 => {
                 if self.counts.refused.fetch_add(1, Relaxed) < 8 {
@@ -813,8 +909,14 @@ impl Hub {
                         }
                         continue;
                     }
+                    if e.msg_id == sns::MSG_PHYS_CONFIG_EVENT {
+                        if let Some(hz) = sns::physical_sample_rate(e.payload) {
+                            self.counts.physical_rate[kind.index()].store(u64::from(hz.to_bits()), Relaxed);
+                        }
+                        continue;
+                    }
                     if e.msg_id < 1024 {
-                        continue; // attributes, flushes, the physical config
+                        continue;
                     }
                     let Some((v, _status)) = sns::sensor_event(e.payload) else { continue };
                     if v.is_empty() {
@@ -826,10 +928,12 @@ impl Hub {
                         Kind::Accel => {
                             m.accel = three(&v);
                             if let Some(f) = &listeners.motion {
-                                if f(m) {
-                                    self.counts.frames.fetch_add(1, Relaxed);
+                                if let Some(c) = cadence {
+                                    if on && c.offer(*m, e.timestamp, Instant::now()) {
+                                        self.counts.coalesced.fetch_add(1, Relaxed);
+                                    }
                                 } else {
-                                    self.counts.dropped.fetch_add(1, Relaxed);
+                                    self.motion_sent(f(m));
                                 }
                             }
                         }
@@ -872,7 +976,7 @@ impl Hub {
     }
 
     /// The 60 s line: what came in the last minute (nothing when nothing came and nothing changed).
-    fn stats_line(&self, shown: &mut [u64; 9], paused_ms: u128) {
+    fn stats_line(&self, shown: &mut [u64; 10], paused_ms: u128) {
         let c = &self.counts;
         let now = [
             c.samples[0].load(Relaxed),
@@ -884,6 +988,7 @@ impl Hub {
             c.last_millilux.load(Relaxed),
             c.samples[Kind::Pressure.index()].load(Relaxed),
             c.samples[Kind::Proximity.index()].load(Relaxed),
+            c.coalesced.load(Relaxed),
         ];
         let d: Vec<u64> = now.iter().zip(shown.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
         *shown = now;
@@ -899,6 +1004,18 @@ impl Hub {
         if self.has(Kind::Proximity) || d[8] != 0 {
             let near = if c.last_prox_near.load(Relaxed) { "near" } else { "far" };
             extra.push_str(&format!("; proximity {} events ({near})", d[8]));
+        }
+        if self.coalesce_motion {
+            extra.push_str(&format!("; {} coalesced motion frames", d[9]));
+        }
+        // Distinguish configured request, hub's advertised physical sampling, and observed events.
+        for kind in [Kind::Accel, Kind::Gyro, Kind::Mag] {
+            let requested = f32::from_bits(c.requested_rate[kind.index()].load(Relaxed) as u32);
+            let physical = f32::from_bits(c.physical_rate[kind.index()].load(Relaxed) as u32);
+            if requested > 0.0 {
+                let physical = if physical > 0.0 { format!("{physical:.1} Hz") } else { "unknown".into() };
+                extra.push_str(&format!("; {} {:.1} Hz requested / {physical} physical", kind.name(), requested));
+            }
         }
         br_info!(
             "sensors: 60 s: accelerometer {}, gyroscope {}, magnetometer {} samples; {} motion frames to the guest, {} \

@@ -5427,6 +5427,8 @@ S24 Ultra it must say `galaxy-s24-ultra ... defaults: none (today's)`.
 
 ## 7i. Sensors: motion, front light, barometer, and proximity from the sensor hub (fix/sensors-als, 2026-11-25; extended 2026-12-06)
 
+For the Galaxy S24 Ultra cadence and cross-device acceptance checks, see [the performance validation plan](s24-ultra-performance-validation.md).
+
 Details: `runtime/bridges/sensors/README.md` (the host, the route, the HAL fallback), `kernel/patches/oneios-hosted/hid/README.md`
 ("Motion sensors", "The SPU light sensor", "SPU Barometer, Proximity, and fast SPU wrap watch"), `drivers/brightness/README.md`.
 The research behind it: `docs/ports-2026-11-25-hw.md` sections 1 and 2.

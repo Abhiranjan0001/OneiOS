@@ -285,13 +285,9 @@ impl SndDevice {
     }
 
     fn transmit(&self, iov: &[Viov]) -> Option<u32> {
-        const TX_STACK_BYTES: usize = 2048;
-        const TX_STACK_SAMPLES: usize = TX_STACK_BYTES / 2;
-        // header { stream_id } then PCM (readable), then the status (writable).
-        let mut stream = u32::MAX;
-        let mut skip = 4usize;
-        let mut stack_buf = [0u8; TX_STACK_BYTES];
-        let mut stack_pcm = [0i16; TX_STACK_SAMPLES];
+        // Header { stream_id } then PCM (readable), then the status (writable).
+        let mut stream = None;
+        let mut stack_pcm = [0i16; 1024];
         for part in iov {
             if part.writable() {
                 if part.len() >= 8 {
@@ -302,49 +298,48 @@ impl SndDevice {
                 }
                 continue;
             }
-            let len = part.len() as usize;
-            let mut heap_buf;
-            let mut data: &[u8] = if len <= stack_buf.len() {
-                part.read_at(0, &mut stack_buf[..len]);
-                &stack_buf[..len]
-            } else {
-                heap_buf = vec![0u8; len];
-                part.read_at(0, &mut heap_buf);
-                &heap_buf[..]
-            };
-            if skip != 0 {
-                if data.len() < skip {
+            let offset = if stream.is_none() {
+                let mut header = [0; 4];
+                if part.read_at(0, &mut header) != header.len() {
                     return Some(0);
                 }
-                stream = le::u32(data, 0);
-                data = &data[skip..];
-                skip = 0;
-            }
-            if stream == 0 && self.running[D_OUTPUT].load(Ordering::Acquire) && data.len() >= 4 {
-                let sample_count = (data.len() / 4) * 2;
-                if sample_count <= stack_pcm.len() {
-                    #[cfg(target_endian = "little")]
-                    // SAFETY: `data` has at least `sample_count * 2` bytes and `stack_pcm` does not overlap it.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            data.as_ptr(),
-                            stack_pcm.as_mut_ptr().cast::<u8>(),
-                            sample_count * 2,
-                        );
-                    }
-                    #[cfg(not(target_endian = "little"))]
-                    for (dst, src) in stack_pcm[..sample_count].iter_mut().zip(data.chunks_exact(2)) {
-                        *dst = i16::from_le_bytes([src[0], src[1]]);
-                    }
-                    let _ = self.backend.write(&stack_pcm[..sample_count]);
-                } else {
-                    let pcm: Vec<i16> = crate::audio::proto::samples(&data[..sample_count * 2]).collect();
-                    let _ = self.backend.write(&pcm);
+                stream = Some(u32::from_le_bytes(header));
+                header.len()
+            } else {
+                0
+            };
+            if stream == Some(0) && self.running[D_OUTPUT].load(Ordering::Acquire) {
+                let sample_count = ((part.len() as usize - offset) / 4) * 2;
+                if sample_count == 0 {
+                    continue;
                 }
+                let mut heap_pcm;
+                let pcm = if sample_count <= stack_pcm.len() {
+                    &mut stack_pcm[..sample_count]
+                } else {
+                    heap_pcm = vec![0i16; sample_count];
+                    &mut heap_pcm[..]
+                };
+                read_output_pcm(part, offset, pcm);
+                let _ = self.backend.write(pcm);
                 self.tx_periods.fetch_add(1, Ordering::Relaxed);
             }
         }
         Some(0)
+    }
+}
+
+// Copy into host-owned aligned storage directly, never borrow guest memory as i16. Each call receives
+// complete stereo frames within one descriptor, just as before; a short tail is deliberately ignored.
+fn read_output_pcm(part: &Viov, offset: usize, pcm: &mut [i16]) {
+    // SAFETY: all bit patterns are valid i16s; the byte view covers only this initialized, exclusive
+    // host slice and ends before the samples are read. Viov::read_at bounds the guest read.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(pcm.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(pcm)) };
+    let copied = part.read_at(offset, bytes);
+    debug_assert_eq!(copied, bytes.len());
+    #[cfg(not(target_endian = "little"))]
+    for sample in pcm {
+        *sample = i16::from_le(*sample);
     }
 }
 
@@ -457,6 +452,56 @@ mod tests {
 
     fn u32s(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn transmit_preserves_stereo_frames_and_completion() {
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<Vec<i16>>>);
+        impl AudioBackend for Sink {
+            fn start(&self, _: bool, _: u32, _: u32) -> Result<(), i32> {
+                Ok(())
+            }
+            fn stop(&self, _: bool) -> Result<(), i32> {
+                Ok(())
+            }
+            fn read(&self, _: &mut [i16]) -> i32 {
+                0
+            }
+            fn write(&self, pcm: &[i16]) -> usize {
+                self.0.lock().unwrap().push(pcm.to_vec());
+                pcm.len() / 2
+            }
+        }
+        install();
+        let sink = Arc::new(Sink::default());
+        let dev = create(0, 45, Arc::clone(&sink) as Arc<dyn AudioBackend>).unwrap();
+        let snd = dev.lock();
+        let mut pcm = vec![i16::MIN, -1234, i16::MAX, 257];
+        let large = (0..1280).map(|n| (n as i16).wrapping_mul(97)).collect::<Vec<_>>();
+        let mut header_and_pcm = 0u32.to_le_bytes().to_vec();
+        header_and_pcm.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
+        header_and_pcm.push(0xff); // not part of a full stereo frame
+        let mut large_bytes = large.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>();
+        let mut status = [0xff; 8];
+        fn part(buf: &mut [u8], writable: bool) -> Viov {
+            // SAFETY: the caller keeps each slice live and unaliased for the synchronous transfer.
+            // Only the separate status buffer is device-writable.
+            unsafe { Viov::from_raw(buf.as_mut_ptr(), buf.len() as u32, writable) }
+        }
+
+        assert_eq!(snd.transmit(&[part(&mut header_and_pcm[..3], false), part(&mut status, true)]), Some(0));
+        assert_eq!(status, [0xff; 8]);
+        assert_eq!(snd.transmit(&[part(&mut header_and_pcm, false), part(&mut status, true)]), Some(8));
+        assert!(sink.0.lock().unwrap().is_empty());
+        snd.running[D_OUTPUT].store(true, Ordering::Release);
+        assert_eq!(
+            snd.transmit(&[part(&mut header_and_pcm, false), part(&mut large_bytes, false), part(&mut status, true)]),
+            Some(8)
+        );
+        assert_eq!(status, [0, 0x80, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(*sink.0.lock().unwrap(), [std::mem::take(&mut pcm), large]);
+        assert_eq!(snd.tx_periods.load(Ordering::Relaxed), 2);
     }
 
     #[test]

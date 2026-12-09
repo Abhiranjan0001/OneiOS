@@ -45,7 +45,7 @@ pub const MSG_SUID_REQ: u32 = 512;
 pub const MSG_SENSOR_CONFIG: u32 = 513;
 pub const MSG_ONCHANGE_CONFIG: u32 = 514;
 pub const MSG_SUID_EVENT: u32 = 768;
-/// The same number from a sensor's own SUID: sns_std_sensor_physical_config_event (ignored).
+/// The same number from a sensor's own SUID: sns_std_sensor_physical_config_event.
 pub const MSG_PHYS_CONFIG_EVENT: u32 = 768;
 /// SNS_PROXIMITY_MSGID_SNS_PROXIMITY_EVENT (sns_proximity.proto): { 1 enum type (0 FAR, 1 NEAR); 2 uint32 raw_adc; 3 status }.
 pub const MSG_PROXIMITY_EVENT: u32 = 769;
@@ -385,6 +385,25 @@ pub fn attr_event(p: &[u8]) -> Option<Attrs> {
         }
     }
     Some(a)
+}
+
+/// 768 by a sensor SUID: optional little-endian float sample_rate (tag 1).
+/// Absence, malformed reports, and non-positive/non-finite rates do not claim a negotiation.
+pub fn physical_sample_rate(p: &[u8]) -> Option<f32> {
+    let mut rate = None;
+    for f in pb::fields(p)? {
+        if f.num == 1 {
+            if rate.is_some() || f.wire != pb::FIXED32 {
+                return None;
+            }
+            let hz = f32::from_bits(f.v as u32);
+            if !hz.is_finite() || hz <= 0.0 {
+                return None;
+            }
+            rate = Some(hz);
+        }
+    }
+    rate
 }
 
 /// 1025: the floats and the status (accuracy 0-3); None when it is not a sns_std_sensor_event.

@@ -210,8 +210,8 @@ fn direct_case(case: &str, answer: u32) {
         let helper = std::thread::spawn(move || direct_helper(path, answer, map.bytes(), None));
         set_ram(ram_fd.as_raw_fd(), RAM_PA, RAM_BYTES as u64);
         assert!(wait_for(direct), "the helper is direct");
-        let segs = [Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]; // pages 3, then 1 and 2
-        let outside = [Entry::new(RAM_PA + RAM_BYTES as u64, 0x1000)];
+        let segs = Arc::new(vec![Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]); // pages 3, then 1 and 2
+        let outside = Arc::new(vec![Entry::new(RAM_PA + RAM_BYTES as u64, 0x1000)]);
         let done: Done = std::sync::Arc::new(|seq| {
             ANSWERED_SEQ.store(seq, Ordering::SeqCst);
             ANSWERED.fetch_add(1, Ordering::SeqCst);
@@ -256,7 +256,7 @@ fn the_send_answer() {
         let helper = std::thread::spawn(move || direct_helper(path, 1, map.bytes(), None));
         set_ram(ram_fd.as_raw_fd(), RAM_PA, RAM_BYTES as u64);
         assert!(wait_for(direct), "the helper is direct");
-        let segs = [Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]; // pages 3, then 1 and 2
+        let segs = Arc::new(vec![Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]); // pages 3, then 1 and 2
         let done: Done = std::sync::Arc::new(|seq| {
             ANSWERED_SEQ.store(seq, Ordering::SeqCst);
             ANSWERED.fetch_add(1, Ordering::SeqCst);
@@ -282,7 +282,7 @@ fn the_send_answer() {
         let helper = std::thread::spawn(move || direct_helper(path, 0, map.bytes(), Some(allow_drain))); // never answers
         set_ram(ram_fd.as_raw_fd(), RAM_PA, RAM_BYTES as u64);
         assert!(wait_for(direct));
-        let segs = [Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]; // pages 3, then 1 and 2
+        let segs = Arc::new(vec![Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]); // pages 3, then 1 and 2
         let done: Done = std::sync::Arc::new(|seq| {
             ANSWERED_SEQ.store(seq, Ordering::SeqCst);
             ANSWERED.fetch_add(1, Ordering::SeqCst);
@@ -320,9 +320,18 @@ fn a_posted_frame_ends_the_touch_wait() {
         assert!(wait_for(direct));
         let done: Done = std::sync::Arc::new(|_| {});
         let before = crate::input::last_shown_ns();
-        assert!(!post(&[Entry::new(RAM_PA + RAM_BYTES as u64, 0x1000)], 0, DSTRIDE, DW, DH, [0, 0, DW, DH], 1, &done));
+        assert!(!post(
+            &Arc::new(vec![Entry::new(RAM_PA + RAM_BYTES as u64, 0x1000)]),
+            0,
+            DSTRIDE,
+            DW,
+            DH,
+            [0, 0, DW, DH],
+            1,
+            &done
+        ));
         assert_eq!(crate::input::last_shown_ns(), before); // not posted: no frame shown
-        assert!(post(&[Entry::new(RAM_PA, 0x3000)], 0, DSTRIDE, DW, DH, [0, 0, DW, DH], 2, &done));
+        assert!(post(&Arc::new(vec![Entry::new(RAM_PA, 0x3000)]), 0, DSTRIDE, DW, DH, [0, 0, DW, DH], 2, &done));
         assert_ne!(crate::input::last_shown_ns(), before);
         let _ = helper.join();
     });
@@ -550,7 +559,7 @@ fn kms_flip_event_seq_ignores_stale_completion() {
 fn drm_queue_supersedes_stale_bgra_job_on_sync_frame() {
     let dummy_done: Done = std::sync::Arc::new(|_| {});
     let make_job = |seq: u64, rect: super::Rect| DrmJob {
-        entries: Vec::new(),
+        entries: Arc::default(),
         offset: 0,
         stride: 1440 * 4,
         size: (1440, 3120),
@@ -1041,7 +1050,7 @@ fn helper_disconnect_and_close_quiesce_headless() {
             ANSWERED_SEQ.store(seq, Ordering::SeqCst);
             ANSWERED.fetch_add(1, Ordering::SeqCst);
         });
-        let segs = [Entry::new(RAM_PA, 0x3000)];
+        let segs = Arc::new(vec![Entry::new(RAM_PA, 0x3000)]);
         assert!(post(&segs, 0, DSTRIDE, DW, DH, [0, 0, DW, DH], 42, &done));
         close();
         assert!(is_headless(), "display::close() marks headless");
@@ -1491,4 +1500,36 @@ fn unknown_helper_geometry_defers_to_the_host_without_losing_direct_frames() {
     assert_eq!((p.width, p.height, p.hz, flags), (1260, 2800, 90, PANEL_DIRECT));
     report[0] = b'B';
     assert!(helper_panel_packet(&report).is_none());
+}
+
+#[test]
+fn drm_copy_stage_timings_separate_queue_wait_from_pixel_work() {
+    let mut stages = super::DrmCopyStages::default();
+    stages.dequeued(10, 30); // superseded after dequeue: mailbox timing only
+    stages.dequeued(40, 50);
+    stages.prepared(40, 50, 95, 175, 185);
+    assert_eq!((stages.mailbox.n, stages.mailbox.max_ns), (2, 20_000));
+    assert_eq!((stages.before_copy.n, stages.before_copy.max_ns), (1, 45_000));
+    assert_eq!((stages.pixel_copy.n, stages.pixel_copy.max_ns), (1, 80_000));
+    assert_eq!((stages.post_to_prepare.n, stages.post_to_prepare.max_ns), (1, 145_000));
+}
+
+#[test]
+fn drm_copy_packed_bgrx_spans_only_the_clipped_rows() {
+    const STRIDE: usize = 16;
+    let mut src = [0u8; 4 * STRIDE];
+    for (i, b) in src.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let mut dst = [0xff; 4 * STRIDE];
+    // SAFETY: backing arrays live until after the copy and do not alias.
+    let (s, d) = unsafe {
+        (
+            Frame::new(NonNull::new(src.as_mut_ptr()).unwrap(), src.len(), 4, 4, 16, pixels::BGRX8),
+            Frame::new(NonNull::new(dst.as_mut_ptr()).unwrap(), dst.len(), 4, 4, 16, pixels::BGRX8),
+        )
+    };
+    assert!(copy_frame(&s, &d, (0, 2, 8, 5))); // both width and height clamp to the native view
+    assert_eq!(&dst[..2 * STRIDE], &[0xff; 2 * STRIDE]);
+    assert_eq!(&dst[2 * STRIDE..], &src[2 * STRIDE..]);
 }

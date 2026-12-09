@@ -541,7 +541,8 @@ fn net_device() {
     let t0 = Instant::now();
     assert!(!guest_rx(&seen[..60]), "no buffer: dropped after the wait");
     assert!(t0.elapsed() >= Duration::from_millis(virtio_net::DATA_WAIT_MS - 2));
-    let (waited, longest_us) = virtio_net::take_ring_waits();
+    // Other parallel fixtures create en0 too. Read statistics from the ring this test exercised.
+    let (waited, longest_us) = dev.lock().rx.take_waits();
     assert!(waited >= 2 && longest_us >= 3000, "{waited} {longest_us}");
     // A frame of the Wi-Fi station's own type (0x88b5) is not dropped at once: it waits for a buffer. One posted 10 ms
     // later takes it; with none, it is dropped after the wait (50 ms).

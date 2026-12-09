@@ -111,6 +111,10 @@ struct Stats {
     rows_filled: i64,
     read_us: i64,
     read_max: i64,
+    reported_bytes: u64,
+    scanned_bytes: u64,
+    snapshot_bytes: u64,
+    equal_rows: u64,
     delay_us: i64,
     delay_max: i64,
     /// from a read's answer to the post that showed it (the buffer wait, the fill), per post
@@ -167,6 +171,13 @@ impl Stats {
             forgotten,
             (cpu - self.cpu) as f64 * 100.0 / (now - self.since) as f64
         );
+        if self.reads != 0 {
+            eprintln!(
+                "oneios-display: direct damage: {} reads, producer {} bytes, scanned {} bytes, \
+                 snapshot copied {} bytes, {} equal rows skipped hashing",
+                self.reads, self.reported_bytes, self.scanned_bytes, self.snapshot_bytes, self.equal_rows
+            );
+        }
         *self = Stats::new(now, cpu);
     }
 }
@@ -419,10 +430,14 @@ fn read_loop(
                     sh.stats.delay_max = sh.stats.delay_max.max(delay as i64);
                 }
             }
-            let (got, error) = match sh.snapshot.as_mut() {
-                Some(snap) => snap.update(direct),
-                None => (Rect::EMPTY, Err(Errno(libc::ENOMEM))),
+            let (got, error, scan) = match sh.snapshot.as_mut() {
+                Some(snap) => snap.scan(direct),
+                None => (Rect::EMPTY, Err(Errno(libc::ENOMEM)), Default::default()),
             };
+            sh.stats.reported_bytes += scan.reported_bytes;
+            sh.stats.scanned_bytes += scan.scanned_bytes;
+            sh.stats.snapshot_bytes += scan.snapshot_bytes;
+            sh.stats.equal_rows += scan.equal_rows;
             let read = sys::now_us() - t0;
             sh.stats.reads += 1;
             sh.stats.read_us += read;

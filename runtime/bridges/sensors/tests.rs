@@ -208,6 +208,7 @@ fn hub() -> Hub {
         found: Found::default(),
         sensors: Mutex::new(Vec::new()),
         hz: 50,
+        coalesce_motion: false,
         wake: eventfd().unwrap(),
         active: AtomicBool::new(true),
         stop: AtomicBool::new(false),
@@ -233,24 +234,24 @@ fn samples_reach_the_listeners_and_are_counted() {
     // a gyro sample first (kept, no frame), then two accel samples (two frames)
     let gyro =
         sns_report(&ACC, &[(1025, Writer::new().float(1, 0.5).float(1, 0.0).float(1, -0.5).varint(2, 3).done())]);
-    h.take(Kind::Gyro, None, &gyro, &mut m, &listeners);
-    h.take(Kind::Accel, None, &hx(DATA_ACCEL), &mut m, &listeners);
+    h.take(Kind::Gyro, None, &gyro, &mut m, &listeners, &mut None, true);
+    h.take(Kind::Accel, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut None, true);
     let got = frames.lock().unwrap().clone();
     assert_eq!(got.len(), 2);
     assert!(got[0].have_gyro && got[0].gyro == [0.5, 0.0, -0.5] && (got[0].accel[1] - 9.80665).abs() < 1e-4);
     let light_msg = sns_report(&ACC, &[(1025, Writer::new().float(1, 312.5).done())]);
-    h.take(Kind::Light, None, &light_msg, &mut m, &listeners);
+    h.take(Kind::Light, None, &light_msg, &mut m, &listeners, &mut None, true);
     assert_eq!(*lux.lock().unwrap(), [312_500]);
     let c = &h.counts;
     assert_eq!((c.samples[0].load(Relaxed), c.samples[1].load(Relaxed), c.samples[3].load(Relaxed)), (2, 1, 1));
     assert_eq!((c.frames.load(Relaxed), c.dropped.load(Relaxed), c.last_millilux.load(Relaxed)), (1, 1, 312_500));
     // an attribute event or an empty sample is no sample
     let empty = Listeners::default();
-    h.take(Kind::Light, None, &sns_report(&ACC, &[(128, vec![]), (1025, vec![])]), &mut m, &empty);
+    h.take(Kind::Light, None, &sns_report(&ACC, &[(128, vec![]), (1025, vec![])]), &mut m, &empty, &mut None, true);
     assert_eq!(c.samples[3].load(Relaxed), 1);
     // the stats line says the minute's counts
     let log = crate::log::Capture::start();
-    let mut shown = [0u64; 9];
+    let mut shown = [0u64; 10];
     h.stats_line(&mut shown, 0);
     let lines = log.texts();
     assert!(
@@ -320,20 +321,30 @@ fn barometer_and_proximity_decode_units_and_rates() {
     };
     let mut m = Motion::default();
     let p_msg = sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, Writer::new().float(1, 1013.25).varint(2, 3).done())]);
-    h.take(Kind::Pressure, None, &p_msg, &mut m, &listeners);
-    h.take(Kind::Proximity, None, &sns_report(&ACC, &[(sns::MSG_PROXIMITY_EVENT, near_pb)]), &mut m, &listeners);
+    h.take(Kind::Pressure, None, &p_msg, &mut m, &listeners, &mut None, true);
+    h.take(
+        Kind::Proximity,
+        None,
+        &sns_report(&ACC, &[(sns::MSG_PROXIMITY_EVENT, near_pb)]),
+        &mut m,
+        &listeners,
+        &mut None,
+        true,
+    );
     h.take(
         Kind::Proximity,
         Some((0.0, 5.0)),
         &sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, Writer::new().float(1, 5.0).float(1, 18.0).done())]),
         &mut m,
         &listeners,
+        &mut None,
+        true,
     );
     assert_eq!(*baro_got.lock().unwrap(), [101_325]);
     assert_eq!(*prox_got.lock().unwrap(), [(true, 412), (false, 18)]);
 
     let log = crate::log::Capture::start();
-    let mut shown = [0u64; 9];
+    let mut shown = [0u64; 10];
     h.stats_line(&mut shown, 0);
     let lines = log.texts();
     assert!(
@@ -356,4 +367,70 @@ fn sns_report(suid: &Suid, events: &[(u32, Vec<u8>)]) -> Vec<u8> {
     tlv.extend_from_slice(&msg);
     sns::qmi_message(sns::QMI_INDICATION, 0, sns::REPORT_IND, &[(0x01, &0xc0ffee_u64.to_le_bytes()), (0x02, &tlv)])
         .unwrap()
+}
+
+#[test]
+fn physical_sensor_config_is_not_a_sample() {
+    let payload = Writer::new().float(1, 225.0).done();
+    assert_eq!(sns::physical_sample_rate(&payload), Some(225.0));
+    assert_eq!(sns::physical_sample_rate(&[]), None);
+    assert_eq!(sns::physical_sample_rate(&Writer::new().float(1, f32::NAN).done()), None);
+    assert_eq!(sns::physical_sample_rate(&Writer::new().varint(1, 20).done()), None);
+    let h = hub();
+    let packet = sns_report(&ACC, &[(sns::MSG_PHYS_CONFIG_EVENT, payload)]);
+    h.take(Kind::Accel, None, &packet, &mut Motion::default(), &Listeners::default(), &mut None, true);
+    assert_eq!(h.counts.samples[0].load(Relaxed), 0);
+    assert_eq!(f32::from_bits(h.counts.physical_rate[0].load(Relaxed) as u32), 225.0);
+}
+
+#[test]
+fn motion_cadence_is_immediate_then_bounded_and_keeps_only_the_newest() {
+    let mut c = MotionCadence::new(20);
+    let t = Instant::now();
+    let time = |ms| t + Duration::from_millis(ms);
+    let sample = |x| Motion { accel: [x, 0.0, 0.0], ..Motion::default() };
+    assert!(!c.offer(sample(1.0), 10, t));
+    // First rotation is available immediately; a full guest ring retries at the target cadence.
+    assert_eq!(
+        c.attempt(t, |m| {
+            assert_eq!(*m, sample(1.0));
+            false
+        }),
+        Some(false)
+    );
+    assert!(c.offer(sample(2.0), 12, time(15)));
+    assert!(c.offer(sample(9.0), 11, time(20)));
+    assert_eq!(c.attempt(time(49), |_| panic!("flooded the guest")), None);
+    assert_eq!(
+        c.attempt(time(50), |m| {
+            assert_eq!(*m, sample(2.0));
+            true
+        }),
+        Some(true)
+    );
+    assert_eq!(c.attempt(time(100), |_| panic!("replayed a delivered frame")), None);
+    assert!(!c.offer(sample(3.0), 0, time(101)));
+    assert_eq!(c.attempt(time(220), |_| panic!("replayed stale orientation")), None);
+    assert!(c.deadline(time(220)).is_none());
+    // Display off/on reconstructs the cadence, so a restarted hub clock is accepted.
+    let mut resumed = MotionCadence::new(20);
+    assert!(!resumed.offer(sample(4.0), 1, time(221)));
+    assert_eq!(resumed.attempt(time(221), |m| *m == sample(4.0)), Some(true));
+}
+
+#[test]
+fn encoded_motion_burst_does_not_reach_a_full_guest_on_each_sample() {
+    let h = hub();
+    let mut m = Motion::default();
+    let mut cadence = Some(MotionCadence::new(20));
+    let listeners = Listeners {
+        motion: Some(Arc::new(|_| panic!("direct callback bypassed the cadence"))),
+        ..Listeners::default()
+    };
+    h.take(Kind::Accel, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut cadence, true);
+    assert_eq!(h.counts.samples[Kind::Accel.index()].load(Relaxed), 2);
+    assert_eq!(h.counts.coalesced.load(Relaxed), 1);
+    let cadence = cadence.as_mut().unwrap();
+    assert_eq!(cadence.attempt(Instant::now(), |m| m.accel[1] > 9.0), Some(true));
+    assert!(cadence.deadline(Instant::now()).is_none());
 }
