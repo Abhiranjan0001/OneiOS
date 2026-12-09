@@ -894,6 +894,12 @@ struct Pending {
     gen: u64,
 }
 
+/// The exact command used to prepare these owned dma-buf FDs, not a second guest-memory read.
+struct PreparedBlob {
+    request: Vec<u8>,
+    chunks: Vec<gpu3d::Chunk>,
+}
+
 struct SlowJob {
     head: u16,
     gen: u64,
@@ -926,6 +932,7 @@ pub struct Gpu {
     height: u32,
     b: Option<Box<dyn Gpu3d>>,
     board: Arc<dyn Board>,
+    prepare_blobs: bool,
     core: Mutex<Core>,
     lanes: Mutex<Lanes>,
     idle: Condvar,
@@ -1386,7 +1393,7 @@ impl Gpu {
                     RESP_OK_NODATA
                 }
             }
-            CMD_RESOURCE_CREATE_BLOB => return Some(self.create_blob(c, h, body)),
+            CMD_RESOURCE_CREATE_BLOB => return Some(self.create_blob(c, h, body, None)),
             CMD_RESOURCE_MAP_BLOB => {
                 if left < 16 || resp_max < HDR + 8 {
                     return Some(RESP_ERR_INVALID_PARAMETER);
@@ -1506,7 +1513,35 @@ impl Gpu {
         })
     }
 
-    fn create_blob(&self, c: &mut Core, h: &Hdr, body: &[u8]) -> u32 {
+    fn prepare_blob(&self, iov: &[Viov]) -> Option<PreparedBlob> {
+        if !self.prepare_blobs {
+            return None;
+        }
+        let b = self.b.as_deref()?;
+        let len = virtio::readable_len(iov);
+        if !(HDR + 32..=1 << 20).contains(&len) || virtio::writable_len(iov) < HDR {
+            return None;
+        }
+        let mut header = [0; HDR];
+        if virtio::read_chain(iov, 0, &mut header) != HDR || Hdr::decode(&header).kind != CMD_RESOURCE_CREATE_BLOB {
+            return None;
+        }
+        let mut request = vec![0; len];
+        if virtio::read_chain(iov, 0, &mut request) != len {
+            return None;
+        }
+        let entries = preflight_blob_request(&request)?;
+        let start = std::time::Instant::now();
+        let chunks = b.prepare_guest_blob(&entries)?;
+        let elapsed = start.elapsed().as_micros();
+        let n = PREPARED_BLOBS.fetch_add(1, Ordering::Relaxed);
+        if n == 0 || n % 1024 == 0 {
+            logi!("virtio-gpu: prepared blob #{} outside the command lane ({} us)", n + 1, elapsed);
+        }
+        Some(PreparedBlob { request, chunks })
+    }
+
+    fn create_blob(&self, c: &mut Core, h: &Hdr, body: &[u8], prepared: Option<Vec<gpu3d::Chunk>>) -> u32 {
         let b = self.b.as_deref();
         let left = body.len();
         if left < 32 {
@@ -1582,7 +1617,11 @@ impl Gpu {
         // The renderer makes every blob of a context, and a display blob it may be asked to attach to one later.
         let made = match b {
             Some(b) if host || flags & gpu3d::BLOB_FLAG_GUEST_HANDLE != 0 => {
-                b.create_blob(if host { h.ctx } else { 0 }, res, mem, flags, blob_id, size, &entries)
+                if let Some(chunks) = prepared {
+                    b.commit_guest_blob(h.ctx, res, mem, flags, blob_id, size, &entries, chunks)
+                } else {
+                    b.create_blob(if host { h.ctx } else { 0 }, res, mem, flags, blob_id, size, &entries)
+                }
             }
             _ => Ok(()),
         };
@@ -1772,7 +1811,7 @@ impl Gpu {
 
     /// Runs the command of a chain on queue 0 and writes its response. Returns the response's length (0: a chain that
     /// is no command), the command's header and the status. With `core` held (C: `cmd`).
-    fn serve(&self, c: &mut Core, iov: &[Viov]) -> (u32, Hdr, u32) {
+    fn serve(&self, c: &mut Core, iov: &[Viov], prepared: Option<PreparedBlob>) -> (u32, Hdr, u32) {
         // Gather the readable parts (the command), find the writable ones (the response).
         let (req_size, resp_max) = (virtio::readable_len(iov), virtio::writable_len(iov));
         if !(HDR..=1 << 20).contains(&req_size) || resp_max < HDR {
@@ -1780,15 +1819,29 @@ impl Gpu {
         }
         let mut req = std::mem::take(&mut c.req);
         let mut resp = std::mem::take(&mut c.resp);
-        req.clear();
-        req.resize(req_size.div_ceil(4), 0);
-        let req_bytes = &mut words_as_bytes(&mut req)[..req_size];
-        virtio::read_chain(iov, 0, req_bytes);
+        let mut prepared_chunks = None;
+        let prepared_request;
+        let req_bytes: &[u8] = if let Some(PreparedBlob { request, chunks }) = prepared {
+            prepared_request = request;
+            prepared_chunks = Some(chunks);
+            &prepared_request
+        } else {
+            req.clear();
+            req.resize(req_size.div_ceil(4), 0);
+            let bytes = &mut words_as_bytes(&mut req)[..req_size];
+            virtio::read_chain(iov, 0, bytes);
+            bytes
+        };
         resp.clear();
         resp.resize(resp_max.max(4096), 0);
         let input = Hdr::decode(req_bytes);
         let mut resp_size = HDR;
-        let status = self.command(c, req_bytes, &mut resp[..resp_max], &mut resp_size);
+        let status = if let Some(chunks) = prepared_chunks {
+            c.blob_note();
+            self.create_blob(c, &input, &req_bytes[HDR..], Some(chunks))
+        } else {
+            self.command(c, req_bytes, &mut resp[..resp_max], &mut resp_size)
+        };
         let out = self.answer(&input, status);
         out.encode(&mut resp);
         let resp_size = resp_size.min(resp_max);
@@ -1868,9 +1921,12 @@ impl Gpu {
 
     /// Serves a chain and answers it (now, or when its fence retires). With `may_wait`, a command that names a
     /// resource the slow lane may still be making is not answered: None, and the caller runs it again later.
-    fn work(&self, head: u16, iov: &[Viov], gen: u64, may_wait: bool) -> Option<u32> {
+    fn work(&self, head: u16, iov: &[Viov], gen: u64, may_wait: bool, prepared: Option<PreparedBlob>) -> Option<u32> {
         let mut c = lock(&self.core);
-        let (written, input, status) = self.serve(&mut c, iov);
+        if prepared.is_some() && (gen != self.gen.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire)) {
+            return Some(RESP_ERR_UNSPEC);
+        }
+        let (written, input, status) = self.serve(&mut c, iov, prepared);
         // A command of the fast lane that names a resource the slow lane has not made yet (an app's IOSurface the render
         // server attaches, the unref of an app's blob) waits for the slow lane's commands that came before it, and runs
         // again.
@@ -2034,6 +2090,36 @@ fn created_resource_id(iov: &[Viov]) -> Option<u32> {
     }
 }
 
+static PREPARED_BLOBS: AtomicU64 = AtomicU64::new(0);
+
+fn preflight_blob_request(request: &[u8]) -> Option<Vec<Entry>> {
+    preflight_blob_request_with(request, |e| xh_core::hooks::ram(e.addr, u64::from(e.length)).is_some())
+}
+
+fn preflight_blob_request_with(request: &[u8], ram_contains: impl Fn(Entry) -> bool) -> Option<Vec<Entry>> {
+    if !(HDR + 32..=1 << 20).contains(&request.len()) || Hdr::decode(request).kind != CMD_RESOURCE_CREATE_BLOB {
+        return None;
+    }
+    let body = &request[HDR..];
+    let (res, mem, n) = (le::u32(body, 0), le::u32(body, 4), le::u32(body, 12));
+    let size = le::u64(body, 24);
+    if res == 0 || mem != gpu3d::BLOB_HOST3D_GUEST || n == 0 || n > BLOB_ENTRIES.load(Ordering::Relaxed) || size == 0 {
+        return None;
+    }
+    let bytes = body.get(32..32 + n as usize * 16)?;
+    let mut entries = Vec::with_capacity(n as usize);
+    let mut total = 0;
+    for bytes in bytes.chunks_exact(16) {
+        let e = Entry::decode(bytes);
+        if e.length == 0 || (e.addr | u64::from(e.length)) & 0xfff != 0 || !ram_contains(e) {
+            return None;
+        }
+        total += u64::from(e.length);
+        entries.push(e);
+    }
+    (total >= size).then_some(entries)
+}
+
 fn slow_worker(dev: Arc<Virtio<Gpu>>) {
     let g = dev.device();
     loop {
@@ -2058,6 +2144,9 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
         };
         let mut created_res = None;
         if current {
+            // The ioctl allocation may block; do it before waiting for the serialized renderer/core.
+            let prepared = g.prepare_blob(&job.iov);
+            let prepared_res = prepared.as_ref().map(|p| le::u32(&p.request, HDR));
             {
                 let mut l = lock(&g.lanes);
                 while l.fast_waiting != 0 {
@@ -2070,8 +2159,12 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
             if g.stopping.load(Ordering::Acquire) {
                 return;
             }
-            g.work(job.head, &job.iov, job.gen, false);
-            created_res = created_resource_id(&job.iov);
+            let status = g.work(job.head, &job.iov, job.gen, false, prepared);
+            created_res = match prepared_res {
+                Some(id) if status == Some(RESP_OK_NODATA) => Some(id),
+                Some(_) => None,
+                None => created_resource_id(&job.iov),
+            };
         }
         let mut l = lock(&g.lanes);
         l.slow_done += 1;
@@ -2131,7 +2224,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
                 g.slow_cv.notify_all();
                 continue;
             }
-            if g.work(head, chain, gen, true).is_none() {
+            if g.work(head, chain, gen, true, None).is_none() {
                 let wanted_res = missing_resource_id(chain);
                 let mut handed_back = false;
                 {
@@ -2173,7 +2266,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
                 if g.stopping.load(Ordering::Acquire) {
                     break;
                 }
-                g.work(head, chain, gen, false);
+                g.work(head, chain, gen, false, None);
             }
         }
         g.fast_want(false);
@@ -2192,7 +2285,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
 
 impl virtio::Device for Gpu {
     fn handle(&self, _dev: &Virtio<Self>, queue: u32, _head: u16, iov: &[Viov]) -> Option<u32> {
-        Some(if queue == 0 { self.serve(&mut lock(&self.core), iov).0 } else { self.serve_cursor(iov) })
+        Some(if queue == 0 { self.serve(&mut lock(&self.core), iov, None).0 } else { self.serve_cursor(iov) })
     }
 
     fn config_read(&self, _dev: &Virtio<Self>, offset: u32, _size: u32) -> u32 {
@@ -2234,6 +2327,17 @@ pub fn create_3d(base: u64, spi: u32, width: u32, height: u32, b: Option<Box<dyn
     create_with(base, spi, width, height, b, Arc::new(Machine))
 }
 
+/// Opt in to preparing KGSL DMA-BUF resources in the slow worker outside the serialized renderer.
+pub fn create_3d_preparing_blobs(
+    base: u64,
+    spi: u32,
+    width: u32,
+    height: u32,
+    b: Option<Box<dyn Gpu3d>>,
+) -> Option<GpuDev> {
+    create_in_mode(virtio::Registry::global(), base, spi, width, height, b, Arc::new(Machine), true)
+}
+
 /// [`create_3d`] on a given board (a test's).
 pub fn create_with(
     base: u64,
@@ -2255,6 +2359,20 @@ pub fn create_in(
     height: u32,
     b: Option<Box<dyn Gpu3d>>,
     board: Arc<dyn Board>,
+) -> Option<GpuDev> {
+    create_in_mode(registry, base, spi, width, height, b, board, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_in_mode(
+    registry: &virtio::Registry,
+    base: u64,
+    spi: u32,
+    width: u32,
+    height: u32,
+    b: Option<Box<dyn Gpu3d>>,
+    board: Arc<dyn Board>,
+    prepare_blobs: bool,
 ) -> Option<GpuDev> {
     let three_d = b.is_some();
     let wake = if three_d {
@@ -2293,6 +2411,7 @@ pub fn create_in(
         height,
         b,
         board,
+        prepare_blobs,
         core: Mutex::new(core),
         lanes: Mutex::new(Lanes::default()),
         idle: Condvar::new(),

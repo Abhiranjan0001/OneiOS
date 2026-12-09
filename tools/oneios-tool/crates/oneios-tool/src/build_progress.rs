@@ -23,32 +23,16 @@ pub struct Record {
 
 impl Record {
     pub fn parse(lane: &str, value: &Value) -> Self {
-        let full_phase = value
-            .get("phase")
-            .and_then(Value::as_str)
-            .filter(|phase| !phase.is_empty())
-            .unwrap_or("working");
-        let phase = full_phase
-            .strip_prefix(lane)
-            .and_then(|phase| phase.strip_prefix(": "))
-            .unwrap_or(full_phase)
-            .to_owned();
+        let full_phase =
+            value.get("phase").and_then(Value::as_str).filter(|phase| !phase.is_empty()).unwrap_or("working");
+        let phase =
+            full_phase.strip_prefix(lane).and_then(|phase| phase.strip_prefix(": ")).unwrap_or(full_phase).to_owned();
         Self {
             phase,
             done: value.get("done").and_then(Value::as_u64),
-            total: value
-                .get("total")
-                .and_then(Value::as_u64)
-                .filter(|total| *total > 0),
-            unit: value
-                .get("unit")
-                .and_then(Value::as_str)
-                .filter(|unit| !unit.is_empty())
-                .map(str::to_owned),
-            rate: value
-                .get("rate")
-                .and_then(Value::as_f64)
-                .filter(|rate| rate.is_finite() && *rate >= 0.0),
+            total: value.get("total").and_then(Value::as_u64).filter(|total| *total > 0),
+            unit: value.get("unit").and_then(Value::as_str).filter(|unit| !unit.is_empty()).map(str::to_owned),
+            rate: value.get("rate").and_then(Value::as_f64).filter(|rate| rate.is_finite() && *rate >= 0.0),
             eta_secs: value.get("eta_secs").and_then(Value::as_u64),
             elapsed_secs: value.get("elapsed_secs").and_then(Value::as_u64),
         }
@@ -92,12 +76,7 @@ pub fn format_duration(seconds: u64) -> String {
     } else if seconds < 3600 {
         format!("{}m{:02}s", seconds / 60, seconds % 60)
     } else {
-        format!(
-            "{}h{:02}m{:02}s",
-            seconds / 3600,
-            seconds % 3600 / 60,
-            seconds % 60
-        )
+        format!("{}h{:02}m{:02}s", seconds / 3600, seconds % 3600 / 60, seconds % 60)
     }
 }
 
@@ -140,11 +119,7 @@ pub fn install(mode: Mode) {
             args.get(2).cloned()
         }
         .unwrap_or_else(|| "build".to_owned());
-        job::set_sink(Some(Arc::new(Reporter {
-            mode,
-            started: Instant::now(),
-            lane,
-        })));
+        job::set_sink(Some(Arc::new(Reporter { mode, started: Instant::now(), lane })));
     }
 }
 
@@ -196,11 +171,7 @@ impl Sink for Reporter {
                     }
                 };
                 let total = if p.total > 0 {
-                    format!(
-                        " / {} ({:.0}%)",
-                        amount(p.total),
-                        100.0 * p.done as f64 / p.total as f64
-                    )
+                    format!(" / {} ({:.0}%)", amount(p.total), 100.0 * p.done as f64 / p.total as f64)
                 } else {
                     String::new()
                 };
@@ -214,10 +185,7 @@ impl Sink for Reporter {
                         }
                     })
                     .unwrap_or_default();
-                let eta = p
-                    .eta
-                    .map(|eta| format!("  ETA {}", format_duration(eta)))
-                    .unwrap_or_default();
+                let eta = p.eta.map(|eta| format!("  ETA {}", format_duration(eta))).unwrap_or_default();
                 eprintln!(
                     "[{:>4}s] {}  {}{total}{rate}{eta}",
                     self.started.elapsed().as_secs(),

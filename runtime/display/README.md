@@ -87,15 +87,27 @@ NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the
   one, and the native one, which is the largest the panel has at its highest refresh rate. With `--takeover` (a
   session: system_server is gone) the panel is asked for the native mode in **every** takeover: the display's
   desired mode specs are read, their default mode replaced and their refresh ranges opened to that mode's rate,
-  and written back (`SurfaceControl.setDesiredDisplayModeSpecs`). Asked even when the panel is already in that
+  and written back (`SurfaceControl.setDesiredDisplayModeSpecs`; where that signature is gone, Android 17 / One UI 9,
+  a static overload on `SurfaceControl` or `DisplayControl` taking the specs, the specs and `false`, or an array of
+  specs with their `displayToken` set: the SM-S938U's One UI 9.0, emiliauh/OneiOS `df01af70`, ported 2026-12-08; the
+  line then says `via CLASS.setDesiredDisplayModeSpecs(2 args, array)`; `tests/TestModes.java` host-tests the three,
+  not booted). Asked even when the panel is already in that
   mode, because One UI can leave it at its native resolution with the refresh ranges capped at 60 Hz (Motion
   smoothness: Standard), which neither the size nor the mode id shows (ported 2026-11-25 from
   orumanayurpanjayat-ux/OneiOS `84cb2ef`, CREDITS.md). The native mode is told by its id, not only its size
   (1440x3120 at 60 Hz is another mode than 1440x3120 at 120 Hz): when the active id or size differs (FHD+
   1080x2340 is One UI's default resolution setting) the helper waits up to a second (20 x 50 ms) for the mode to
-  become active; when it is already active it does not wait. Then the display's projection is set to the active
-  mode, unrotated, so the layer space is the panel's own pixels whatever rotation One UI left. If the mode is
-  refused the panel stays as it was, and the frame is scaled only when its size differs. The return restarts
+  become active; when it is already active it does not wait. On Samsung Android 17, a projected takeover that
+  changes display size also brackets the request with `startChangeResolution(true/false)`, stages the target
+  `setDisplaySize` and projection, then reapplies the dimensions actually reported by SurfaceFlinger. Missing
+  methods fall back to the existing path. This is the transaction-only subset of emiliauh/OneiOS `13a4d2fa`;
+  it does not use a raw Binder fallback or change any device defaults. Host-tested only in this tree.
+  The helper waits for the original target, not whichever mode happens to be largest in a transient list. It retries
+  temporary missing active IDs, then synchronizes both display size (where available) and projection to the actual
+  active mode. This also fixes a stale low-resolution layer grid if the panel was already in its native mode. If it
+  cannot read the panel dimensions, xnuhost probes DRM before using its per-device fallback, rather than accepting a
+  hard-coded QHD+ report. If a mode switch is refused, use the last valid active geometry. Explicit guest resolution
+  overrides still win. Direct DRM sessions still select the largest advertised built-in connector mode themselves. The return restarts
   surfaceflinger, which forgets both. The lines (`control/display.log`; `oneios-tool phone log --file display
   --grep 'panel modes|native mode'`): `panel modes: active WxH (mode id A, up to R Hz), native WxH at R Hz (mode
   id N)`, then one of `the panel is in its native mode WxH (mode id N), refresh ranges open to R Hz` (with `(it

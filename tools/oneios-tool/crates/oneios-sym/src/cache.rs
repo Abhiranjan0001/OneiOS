@@ -161,7 +161,8 @@ pub fn index_name(dir: &Path) -> Result<String> {
     let main_name = main_name(dir);
     let path = dir.join(main_name);
     let main = Map::open(&path)?;
-    let missing: Vec<String> = subcache_names(&main, main_name, &path)?.into_iter().filter(|n| !dir.join(n).exists()).collect();
+    let missing: Vec<String> =
+        subcache_names(&main, main_name, &path)?.into_iter().filter(|n| !dir.join(n).exists()).collect();
     Ok(index_name_of(&uuid, &missing))
 }
 
@@ -227,7 +228,21 @@ impl Cache {
         let symbols_path = dir.join(format!("{main_name}.symbols"));
         let symbols_file = if symbols_path.exists() { Some(Map::open(&symbols_path)?) } else { None };
         let local_symbols = symbols_file.as_deref().and_then(index_local_symbols);
-        Ok(Cache { dir: dir.to_path_buf(), main_name, files, file_names: names, uuid, base, size, max_slide, maps, images, symbols_file, local_symbols, missing })
+        Ok(Cache {
+            dir: dir.to_path_buf(),
+            main_name,
+            files,
+            file_names: names,
+            uuid,
+            base,
+            size,
+            max_slide,
+            maps,
+            images,
+            symbols_file,
+            local_symbols,
+            missing,
+        })
     }
 
     /// The name of this cache's index folder ([`index_name`]).
@@ -447,10 +462,10 @@ pub fn mov_imm(word: u32) -> Option<(u32, bool, u64)> {
     }
     let imm = u64::from((word >> 5) & 0xffff) << (16 * hw);
     let value = match (word >> 29) & 3 {
-        2 => imm,                                // movz
-        0 if wide => !imm,                       // movn, 64-bit
-        0 => u64::from(!(imm as u32)),           // movn, 32-bit
-        _ => return None,                        // movk, or unallocated
+        2 => imm,                      // movz
+        0 if wide => !imm,             // movn, 64-bit
+        0 => u64::from(!(imm as u32)), // movn, 32-bit
+        _ => return None,              // movk, or unallocated
     };
     Some((word & 31, wide, value))
 }
@@ -476,7 +491,11 @@ impl Cache {
     /// to the same register in the MOVK_WINDOW words after it (a FourCC, a 32-bit error code), reported at the
     /// `movz`/`movn` (a 32-bit register matches a value's low 32 bits): (site, register, 64-bit?, value), sorted by site. `only` keeps the images whose index
     /// it holds (all when None). `sym imm`: an assert's line number, an error code, a property's tag.
-    pub fn imms(&self, values: &[u64], only: Option<&std::collections::HashSet<u32>>) -> Result<Vec<(u64, u32, bool, u64)>> {
+    pub fn imms(
+        &self,
+        values: &[u64],
+        only: Option<&std::collections::HashSet<u32>>,
+    ) -> Result<Vec<(u64, u32, bool, u64)>> {
         use rayon::prelude::*;
         let want: std::collections::HashSet<u64> = values.iter().copied().collect();
         let want32: std::collections::HashSet<u64> = values.iter().map(|&v| v & 0xffff_ffff).collect();
@@ -492,7 +511,8 @@ impl Cache {
                     if bytes.len() < 4 {
                         break;
                     }
-                    let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+                    let words: Vec<u32> =
+                        bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
                     let last = va + 4 * words.len() as u64 >= r.end;
                     // the next read starts MOVK_WINDOW words back, so a movz at a chunk's end still sees its movks
                     let scan = if last { words.len() } else { words.len().saturating_sub(MOVK_WINDOW) };
@@ -663,10 +683,13 @@ impl Cache {
             .flat_map_iter(|&(start, end)| {
                 let mut found = Vec::new();
                 // Two words past the chunk so a stub that starts at its end is read whole.
-                let bytes = self.read(start, (end - start + 8) as usize).or_else(|| self.read(start, (end - start) as usize));
+                let bytes =
+                    self.read(start, (end - start + 8) as usize).or_else(|| self.read(start, (end - start) as usize));
                 if let Some(bytes) = bytes {
                     let n = bytes.len() / 4;
-                    let word = |i: usize| u32::from_le_bytes([bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]]);
+                    let word = |i: usize| {
+                        u32::from_le_bytes([bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]])
+                    };
                     for i in 0..n.saturating_sub(2) {
                         let va = start + 4 * i as u64;
                         if va >= end {

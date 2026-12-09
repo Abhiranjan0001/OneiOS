@@ -28,17 +28,10 @@ const MAX_OUTPUT_SIZE: u64 = 16 << 20;
 /// Bound one guest call by wall time (crypto instruction counts vary by input).
 const GUEST_TIMEOUT_US: u64 = 60 * 1_000_000;
 
-const CORE_EXPORT_NAMES: [&str; 6] = [
-    "_WIn9UJ86JKdV4dM",
-    "_X46O5IeS",
-    "_YlCJ3lg",
-    "_dku592fbFAj",
-    "_fdjkDSAFjklaf2s",
-    "_lxpgvVMLd0S7uRl",
-];
+const CORE_EXPORT_NAMES: [&str; 6] =
+    ["_WIn9UJ86JKdV4dM", "_X46O5IeS", "_YlCJ3lg", "_dku592fbFAj", "_fdjkDSAFjklaf2s", "_lxpgvVMLd0S7uRl"];
 
-const KIT_EXPORT_NAMES: [&str; 5] =
-    ["_cp2g1b9ro", "_Mib5yocT", "_Fc3vhtJDvr", "_IPaI1oem5iL", "_jEHf8Xzsv8K"];
+const KIT_EXPORT_NAMES: [&str; 5] = ["_cp2g1b9ro", "_Mib5yocT", "_Fc3vhtJDvr", "_IPaI1oem5iL", "_jEHf8Xzsv8K"];
 
 #[derive(Default)]
 struct EntryPoints {
@@ -113,11 +106,7 @@ impl Machine {
         }
         engine.mem_write(RETURN_ADDRESS, &[0xF4])?; // HLT at the return address
 
-        let mut services = Box::new(Shims::new(
-            &mut *engine as *mut Engine,
-            core_exports,
-            icxs,
-        )?);
+        let mut services = Box::new(Shims::new(&mut *engine as *mut Engine, core_exports, icxs)?);
         services.install_hook()?;
 
         // All the imports the Apple binaries have that are not the exports above
@@ -130,11 +119,9 @@ impl Machine {
             unsafe { (*services_ptr).resolve(name) }
         };
 
-        for (image, base) in [
-            (&mut core, COREFP_BASE),
-            (&mut commerce_core, COMMERCE_BASE),
-            (&mut commerce_kit, KIT_BASE),
-        ] {
+        for (image, base) in
+            [(&mut core, COREFP_BASE), (&mut commerce_core, COMMERCE_BASE), (&mut commerce_kit, KIT_BASE)]
+        {
             image.relocate(base, &mut resolver)?;
             image.load(&mut *engine)?;
         }
@@ -213,10 +200,8 @@ impl Machine {
         let input_address = self.scratch(input, input.len() as u64)?;
         let output_field = self.scratch(&[], 8)?;
         let length_field = self.scratch(&[], 8)?;
-        let status = self.invoke(
-            self.entry.sign,
-            &[context_value, input_address, input.len() as u64, output_field, length_field],
-        )?;
+        let status = self
+            .invoke(self.entry.sign, &[context_value, input_address, input.len() as u64, output_field, length_field])?;
         if status as i32 != 0 {
             self.clear_scratch();
             bail!("SAP signing returned {}", status as i32);
@@ -270,11 +255,10 @@ impl Machine {
         self.engine.reg_write(unicorn::REG_RSP, stack_pointer)?;
         self.services.reset_fault();
 
-        self.engine.start_bounded(function, RETURN_ADDRESS, GUEST_TIMEOUT_US)
-            .map_err(|e| {
-                let rip = self.engine.reg_read(unicorn::REG_RIP).unwrap_or(0);
-                anyhow::anyhow!("{e:#} (RIP={rip:#x})")
-            })?;
+        self.engine.start_bounded(function, RETURN_ADDRESS, GUEST_TIMEOUT_US).map_err(|e| {
+            let rip = self.engine.reg_read(unicorn::REG_RIP).unwrap_or(0);
+            anyhow::anyhow!("{e:#} (RIP={rip:#x})")
+        })?;
         if let Some(fault) = self.services.take_fault() {
             return Err(fault);
         }

@@ -3174,3 +3174,24 @@ Ported from `emiliauh/OneiOS@10fc36d8d9` (originally `0127` there, renumbered an
 - Adds a lasting bounded `ENOTSUP` logger (`oneios_log_mac_syscall_enotsup` in `security/mac_base.c`, gated on `error == ENOTSUP` before evaluating caller args, capped at 32 lines per boot, zero output when no `ENOTSUP` occurs, opt-out `oneios-mac-enotsup=0`) reporting `oneios-mac-syscall: <proc>[<pid>] __mac_syscall("<policy>", <call>) -> ENOTSUP (<stage>)`.
 
 **Tested:** `kernel/tests/host.sh` (`tests/test_container_fix.c` + invariants), `.github/scripts/check-invariants.sh`, and zero-offset `git apply --check` against XNU `12377.121.6` + `0001..0128`. **Host-tested only, not phone-booted.**
+
+## 0130-boot-line-4096.patch (a 4096-byte boot-args line, 2026-12-08)
+
+**Why.** Apple's arm64 `boot_args` carries a 1024-byte command line. The S25 Ultra's host row already used about 1000
+bytes, so its job list had no room for `com.apple.biomed` (86-99% of one CPU for a whole session in emiliauh's SM-S938
+logs) and `com.apple.modelcatalogd`. The owner asked for at least four times the room.
+
+**What it changes.** Under `XNU_HOSTED`, `BOOT_LINE_LENGTH` in `pexpert/pexpert/arm64/boot.h` is 4096. `struct
+boot_args` grows to 0x1080 bytes, with `bootFlags` at 0x1070 and `memSizeActual` at 0x1078. genassym's
+`BA_BOOT_FLAGS`/`BA_MEM_SIZE` (`start.s`), `PE_boot_args()`, `kern.bootargs` (a 4 KiB buffer on the sysctl's stack),
+stackshot's copy and IONVRAM's size check all take the new size from the header. `static_if_init` and
+`PE_parse_boot_argn` read the line up to its NUL. `pexpert/arm/pe_bootargs.c` exports `const uint32_t
+oneios_boot_line_length = BOOT_LINE_LENGTH`, which nothing in the kernel reads. xnuhost (`runtime/xnuhost/src/session/board.rs`)
+looks the symbol up in the collection and asks the loader for the 4096-byte layout (`BootRequest::long_boot_args`).
+Without the symbol (an older kernel) it keeps the 1024-byte layout and `config::fit_old_kernel` drops labels from the
+end of the last `oneios-disable-jobs-add=` list until the line fits (docs/booter.md 1). 0125's `more[512]` and 0093's
+`labels[1024]` still bound that list: the S25 Ultra's list is 185 bytes, and the default list plus it is about 0.8 KiB.
+
+**Tested:** `git apply --check` against xnu-12377.121.6's `boot.h` and `pe_bootargs.c`, which no earlier patch in
+the UniXNU or hosted series touches; host tests (`runtime/host-tests.sh`: loader layouts at 608, 1024 and 4096,
+`config::tests::old_kernel_line`; `kernel/tests/host.sh`). **Not built into a kernel yet, not booted.**

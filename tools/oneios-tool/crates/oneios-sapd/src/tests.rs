@@ -23,8 +23,7 @@ fn signed_manager() -> Vec<u8> {
         signature.extend_from_slice(&value.to_be_bytes());
     }
     signature.extend_from_slice(&directory);
-    let build: Vec<u8> = [0x32u32, 24, 2, 27 << 16, 27 << 16, 0]
-        .into_iter().flat_map(u32::to_le_bytes).collect();
+    let build: Vec<u8> = [0x32u32, 24, 2, 27 << 16, 27 << 16, 0].into_iter().flat_map(u32::to_le_bytes).collect();
     let commands_size = build.len() as u32 + 16;
     let signature_offset = 32 + commands_size + payload.len() as u32;
     let mut data = Vec::new();
@@ -64,24 +63,14 @@ fn addon_is_enabled_by_default_and_disable_leaves_payload() {
     let blob = boot_addon::pack(&files).unwrap();
     let read = boot_addon::read(&blob).unwrap();
     assert!(read.iter().any(|(n, _, _)| n == "oneios/enabled/sapd"));
-    assert!(read
-        .iter()
-        .any(|(n, _, d)| n == "oneios/sapd/store.conf" && d == b"A=1\nB=two\n"));
-    assert!(read
-        .iter()
-        .any(|(n, m, _)| n == "oneios/sapd/sapd-ios" && *m == 0o755));
-    assert!(read
-        .iter()
-        .any(|(n, m, _)| n == boot_addon::SERVICE_MANAGER && *m == 0o755));
-    assert!(read
-        .iter()
-        .all(|(n, _, _)| !n.starts_with("System/") && !n.contains("launchd.plist")));
+    assert!(read.iter().any(|(n, _, d)| n == "oneios/sapd/store.conf" && d == b"A=1\nB=two\n"));
+    assert!(read.iter().any(|(n, m, _)| n == "oneios/sapd/sapd-ios" && *m == 0o755));
+    assert!(read.iter().any(|(n, m, _)| n == boot_addon::SERVICE_MANAGER && *m == 0o755));
+    assert!(read.iter().all(|(n, _, _)| !n.starts_with("System/") && !n.contains("launchd.plist")));
 
     let disabled = service_addon_files(&dir, Some(&manager), None, false, Some(&blob)).unwrap();
     assert!(!disabled.iter().any(|(n, _, _)| n == "oneios/enabled/sapd"));
-    assert!(disabled
-        .iter()
-        .any(|(n, _, _)| n == "oneios/services.d/sapd.conf"));
+    assert!(disabled.iter().any(|(n, _, _)| n == "oneios/services.d/sapd.conf"));
     assert!(disabled.iter().any(|(n, _, _)| n == "oneios/sapd/sapd-ios"));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -90,21 +79,9 @@ fn addon_is_enabled_by_default_and_disable_leaves_payload() {
 fn merging_replaces_only_sapd_and_keeps_gpu_camera_and_other_services() {
     let dir = materials("merge");
     let old = boot_addon::pack(&[
-        (
-            "addons/NativeAdrenoMetal.publish".into(),
-            0o644,
-            b"1\n".to_vec(),
-        ),
-        (
-            "camera/MediaCapture/H9ISP.mediacapture".into(),
-            0o644,
-            b"camera".to_vec(),
-        ),
-        (
-            "oneios/services.d/other.conf".into(),
-            0o644,
-            b"arg=/private/var/oneios/bin/other\n".to_vec(),
-        ),
+        ("addons/NativeAdrenoMetal.publish".into(), 0o644, b"1\n".to_vec()),
+        ("camera/MediaCapture/H9ISP.mediacapture".into(), 0o644, b"camera".to_vec()),
+        ("oneios/services.d/other.conf".into(), 0o644, b"arg=/private/var/oneios/bin/other\n".to_vec()),
         ("oneios/enabled/other".into(), 0o644, Vec::new()),
         (boot_addon::SERVICE_MANAGER.into(), 0o755, signed_manager()),
         ("oneios/enabled/sapd".into(), 0o644, Vec::new()),
@@ -140,7 +117,10 @@ fn manager_less_store_gets_manager_sapd_and_manager_trust() {
     let manager = signed_manager();
     let hash = oneios_tweaks::macho::describe(&manager).unwrap()[0].cdhash.clone();
     assert!(hashes.contains(&format!("{hash} {}\n", boot_addon::SERVICE_MANAGER)), "{hashes}");
-    assert!(std::fs::read(format!("{}.cdhashes", output.display())).unwrap().windows(hash.len()).any(|w| w == hash.as_bytes()));
+    assert!(std::fs::read(format!("{}.cdhashes", output.display()))
+        .unwrap()
+        .windows(hash.len())
+        .any(|w| w == hash.as_bytes()));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -151,7 +131,8 @@ fn existing_addon_manager_is_preserved_without_a_replacement() {
     let old = boot_addon::pack(&[
         (boot_addon::SERVICE_MANAGER.into(), 0o755, manager.clone()),
         ("addons/NativeAdrenoMetal.publish".into(), 0o644, b"1\n".to_vec()),
-    ]).unwrap();
+    ])
+    .unwrap();
     let files = service_addon_files(&dir, None, None, true, Some(&old)).unwrap();
     let managers: Vec<_> = files.iter().filter(|(n, _, _)| n == boot_addon::SERVICE_MANAGER).collect();
     assert_eq!(managers.len(), 1);
@@ -166,10 +147,13 @@ fn missing_manager_fails_clearly_and_default_is_discovered() {
     let output = dir.join("sapd.gpuaddon");
     let missing = dir.join("missing/oneios-init");
     let args = vec![
-        "--sapd-dir".to_string(), dir.to_string_lossy().into_owned(),
+        "--sapd-dir".to_string(),
+        dir.to_string_lossy().into_owned(),
         "--no-launchd".to_string(),
-        "--addon".to_string(), output.to_string_lossy().into_owned(),
-        "--service-manager".to_string(), missing.to_string_lossy().into_owned(),
+        "--addon".to_string(),
+        output.to_string_lossy().into_owned(),
+        "--service-manager".to_string(),
+        missing.to_string_lossy().into_owned(),
     ];
     let opts = parse(&args).unwrap();
     let error = run(&opts).unwrap_err().to_string();
@@ -237,10 +221,7 @@ fn kernel_dyld_inject_patch_covers_every_default_proc() {
         );
     }
     for leaf in ["AppStore", "Weather", "WeatherWidget", "Music", "fairplayd.H2"] {
-        assert!(
-            text.contains(&format!("\"{leaf}\"")),
-            "patch 0124 is missing {leaf:?}"
-        );
+        assert!(text.contains(&format!("\"{leaf}\"")), "patch 0124 is missing {leaf:?}");
     }
     assert!(
         text.contains(&format!("DYLD_INSERT_LIBRARIES={MESCAL_GUEST_PATH}")),
@@ -273,7 +254,9 @@ fn service_addon_stages_dylibs_in_extensions_namespace_and_replaces_on_merge() {
     assert!(merged.iter().any(|(n, _, d)| n == MESCAL_ADDON_PATH && d == b"mescal-v2"));
     assert!(merged.iter().any(|(n, _, d)| n == FAIRPLAY_ADDON_PATH && d == b"fairplay-v2"));
     assert!(
-        merged.iter().any(|(n, _, d)| n == "oneios/services.d/sapd.conf" && String::from_utf8_lossy(d).contains("bootstrap=1")),
+        merged
+            .iter()
+            .any(|(n, _, d)| n == "oneios/services.d/sapd.conf" && String::from_utf8_lossy(d).contains("bootstrap=1")),
         "sapd.conf must wait for TASK_BOOTSTRAP_PORT so DNS works reliably"
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -396,14 +379,8 @@ fn absinthe_bag_header_has_all_eleven_valid_json_rules() {
         let oneios_common::json::Value::Dict(map) = rule else {
             panic!("rule {idx} must be a JSON object");
         };
-        assert!(
-            map.iter().any(|(k, _)| k == "criteria"),
-            "rule {idx} missing criteria"
-        );
-        assert!(
-            map.iter().any(|(k, _)| k == "body"),
-            "rule {idx} missing body"
-        );
+        assert!(map.iter().any(|(k, _)| k == "criteria"), "rule {idx} missing criteria");
+        assert!(map.iter().any(|(k, _)| k == "body"), "rule {idx} missing body");
     }
     assert!(json_text.contains("/buyProduct"));
     assert!(json_text.contains("X-Apple-I-Client-Time"));
@@ -420,11 +397,9 @@ fn compat_sources_and_patch_0124_invariants() {
     let appleid = std::fs::read_to_string(root.join("tools/sapd/compat/OneiOSAppleID.mm")).unwrap();
     let activation = std::fs::read_to_string(root.join("tools/sapd/compat/OneiOSActivation.mm")).unwrap();
     let location = std::fs::read_to_string(root.join("tools/sapd/compat/OneiOSLocation.mm")).unwrap();
-    for (name, src) in [
-        ("OneiOSAppleID.mm", &appleid),
-        ("OneiOSActivation.mm", &activation),
-        ("OneiOSLocation.mm", &location),
-    ] {
+    for (name, src) in
+        [("OneiOSAppleID.mm", &appleid), ("OneiOSActivation.mm", &activation), ("OneiOSLocation.mm", &location)]
+    {
         assert!(
             src.contains("SPDX-License-Identifier: BSD-2-Clause-Patent"),
             "{name} must preserve BSD-2-Clause-Patent"
@@ -444,7 +419,9 @@ fn compat_sources_and_patch_0124_invariants() {
     assert!(patch.contains(&format!("DYLD_INSERT_LIBRARIES={MESCAL_GUEST_PATH}:{APPLEID_GUEST_PATH}")));
     assert!(patch.contains(&format!("DYLD_INSERT_LIBRARIES={ACTIVATION_GUEST_PATH}")));
     assert!(patch.contains(&format!("DYLD_INSERT_LIBRARIES={LOCATION_GUEST_PATH}")));
-    for leaf in ["akd", "accountsd", "appstored", "itunesstored", "amsaccountsd", "AppStore", "mobileactivationd", "locationd"] {
+    for leaf in
+        ["akd", "accountsd", "appstored", "itunesstored", "amsaccountsd", "AppStore", "mobileactivationd", "locationd"]
+    {
         assert!(patch.contains(&format!("\"{leaf}\"")), "patch 0124 missing compat target {leaf:?}");
     }
 }

@@ -45,11 +45,7 @@ impl Profile {
 }
 
 fn positive_jobs(value: &str) -> Result<usize, String> {
-    value
-        .parse::<usize>()
-        .ok()
-        .filter(|jobs| *jobs > 0)
-        .ok_or_else(|| "jobs must be a positive integer".to_owned())
+    value.parse::<usize>().ok().filter(|jobs| *jobs > 0).ok_or_else(|| "jobs must be a positive integer".to_owned())
 }
 
 #[derive(Debug, Parser)]
@@ -116,21 +112,13 @@ impl Plan {
     fn new(root: &Path, options: Options) -> Self {
         let build = options.profile.build();
         let suffix = if options.no_metal_rt { "-legacy" } else { "" };
-        let image_out = options
-            .image_out
-            .clone()
-            .unwrap_or_else(|| root.join("out/image").join(build));
+        let image_out = options.image_out.clone().unwrap_or_else(|| root.join("out/image").join(build));
         let runtime_stage = root.join("out/runtime").join(&options.package_version);
         Self {
             profile: root.join("profiles").join(options.profile.file()),
             inputs: root.join("inputs").join(build),
-            hosted_kernel: root
-                .join("out/kernel")
-                .join(format!("current-hosted-{}-{build}", options.kernel_out)),
-            kernel_kc: root
-                .join("out/kernel")
-                .join(format!("{build}-{}", options.kernel_out))
-                .join("kernel.kc"),
+            hosted_kernel: root.join("out/kernel").join(format!("current-hosted-{}-{build}", options.kernel_out)),
+            kernel_kc: root.join("out/kernel").join(format!("{build}-{}", options.kernel_out)).join("kernel.kc"),
             guest: root.join("out").join(format!("guest-{build}{suffix}")),
             helpers: root.join("out/userland/helpers"),
             image_out,
@@ -163,30 +151,9 @@ impl Plan {
         } else {
             args.extend(["--camera-plugin".into(), text(&self.guest.join("camera"))]);
         }
-        args.push(
-            if self.options.no_sapd {
-                "--no-sapd"
-            } else {
-                "--patch-sapd"
-            }
-            .into(),
-        );
-        args.push(
-            if self.options.no_fairplay {
-                "--no-fairplay"
-            } else {
-                "--patch-fairplay"
-            }
-            .into(),
-        );
-        args.push(
-            if self.options.no_pack {
-                "--no-pack"
-            } else {
-                "--pack"
-            }
-            .into(),
-        );
+        args.push(if self.options.no_sapd { "--no-sapd" } else { "--patch-sapd" }.into());
+        args.push(if self.options.no_fairplay { "--no-fairplay" } else { "--patch-fairplay" }.into());
+        args.push(if self.options.no_pack { "--no-pack" } else { "--pack" }.into());
         args
     }
 }
@@ -202,13 +169,7 @@ struct Lane {
 
 impl Lane {
     fn new(name: &'static str, jobs: usize, args: Vec<String>) -> Self {
-        Self {
-            name,
-            jobs,
-            args,
-            env: Vec::new(),
-            remove_env: Vec::new(),
-        }
+        Self { name, jobs, args, env: Vec::new(), remove_env: Vec::new() }
     }
 
     fn env(mut self, name: &'static str, value: impl Into<String>) -> Self {
@@ -222,16 +183,7 @@ fn text(path: &Path) -> String {
 }
 
 fn fetch_lane(plan: &Plan, jobs: usize) -> Lane {
-    Lane::new(
-        "fetch",
-        jobs,
-        vec![
-            "fetch".into(),
-            text(&plan.profile),
-            "--indir".into(),
-            text(&plan.inputs),
-        ],
-    )
+    Lane::new("fetch", jobs, vec!["fetch".into(), text(&plan.profile), "--indir".into(), text(&plan.inputs)])
 }
 
 fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
@@ -239,23 +191,11 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
     let kernel = Lane::new(
         "kernel",
         jobs,
-        vec![
-            "kernel".into(),
-            "--profile".into(),
-            build.into(),
-            "--out".into(),
-            plan.options.kernel_out.clone(),
-        ],
+        vec!["kernel".into(), "--profile".into(), build.into(), "--out".into(), plan.options.kernel_out.clone()],
     );
 
-    let mut guest_args = vec![
-        "guest".into(),
-        "all".into(),
-        "--build".into(),
-        build.into(),
-        "--out".into(),
-        text(&plan.guest),
-    ];
+    let mut guest_args =
+        vec!["guest".into(), "all".into(), "--build".into(), build.into(), "--out".into(), text(&plan.guest)];
     if plan.options.no_camera {
         guest_args.push("--no-camera".into());
     }
@@ -269,36 +209,18 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
         guest_args.push("--no-metal-rt".into());
     }
     let guest = Lane::new("guest", jobs, guest_args);
-    let helpers = Lane::new(
-        "helpers",
-        jobs,
-        vec!["helpers".into(), "core".into(), text(&plan.helpers)],
-    );
+    let helpers = Lane::new("helpers", jobs, vec!["helpers".into(), "core".into(), text(&plan.helpers)]);
 
     let runtime_or_package = if plan.options.no_package {
-        Lane::new(
-            "runtime",
-            jobs,
-            vec!["runtime".into(), text(&plan.runtime_stage)],
-        )
+        Lane::new("runtime", jobs, vec!["runtime".into(), text(&plan.runtime_stage)])
     } else {
-        let mut package = Lane::new(
-            "package",
-            jobs,
-            vec![
-                "package".into(),
-                "all".into(),
-                plan.options.package_version.clone(),
-            ],
-        )
-        .env("KERNEL_DIR", text(&plan.hosted_kernel))
-        .env("METAL_DIR", text(&plan.guest))
-        .env(
-            "ONEIOS_GPUADDON",
-            text(&plan.guest.join("kernel.kc.gpuaddon")),
-        )
-        .env("REQUIRE_KERNEL", "1")
-        .env("REQUIRE_METAL", "1");
+        let mut package =
+            Lane::new("package", jobs, vec!["package".into(), "all".into(), plan.options.package_version.clone()])
+                .env("KERNEL_DIR", text(&plan.hosted_kernel))
+                .env("METAL_DIR", text(&plan.guest))
+                .env("ONEIOS_GPUADDON", text(&plan.guest.join("kernel.kc.gpuaddon")))
+                .env("REQUIRE_KERNEL", "1")
+                .env("REQUIRE_METAL", "1");
         if plan.options.no_camera {
             // An inherited CAMERA_DIR must not undo an explicit opt-out.
             package.remove_env.push("CAMERA_DIR");
@@ -319,9 +241,7 @@ fn resolve_jobs(
     available: usize,
 ) -> Result<usize, String> {
     if let Some(jobs) = local.or(top_level) {
-        return (jobs > 0)
-            .then_some(jobs)
-            .ok_or_else(|| "--jobs must be a positive integer".to_owned());
+        return (jobs > 0).then_some(jobs).ok_or_else(|| "--jobs must be a positive integer".to_owned());
     }
     if let Some(value) = environment {
         return value
@@ -334,10 +254,7 @@ fn resolve_jobs(
 }
 
 fn status_text(status: ExitStatus) -> String {
-    status.code().map_or_else(
-        || "terminated by signal".to_owned(),
-        |code| format!("exit status {code}"),
-    )
+    status.code().map_or_else(|| "terminated by signal".to_owned(), |code| format!("exit status {code}"))
 }
 
 fn child_progress(mode: Mode) -> &'static str {
@@ -365,11 +282,7 @@ fn command(tool: &Path, root: &Path, inputs: &Path, lane: &Lane, mode: Mode) -> 
     if lane.jobs <= job::JOBS_MAX {
         command.arg("--jobs").arg(lane.jobs.to_string());
     }
-    command
-        .arg("build")
-        .arg("--progress")
-        .arg(child_progress(mode))
-        .args(&lane.args);
+    command.arg("build").arg("--progress").arg(child_progress(mode)).args(&lane.args);
     for name in &lane.remove_env {
         command.env_remove(name);
     }
@@ -383,11 +296,7 @@ fn command(tool: &Path, root: &Path, inputs: &Path, lane: &Lane, mode: Mode) -> 
 fn transformed_progress(lane: &str, line: &str) -> Option<Value> {
     let mut value: Value = serde_json::from_str(line.strip_prefix(PROGRESS)?).ok()?;
     let object = value.as_object_mut()?;
-    let phase = object
-        .get("phase")
-        .and_then(Value::as_str)
-        .filter(|phase| !phase.is_empty())
-        .unwrap_or("working");
+    let phase = object.get("phase").and_then(Value::as_str).filter(|phase| !phase.is_empty()).unwrap_or("working");
     object.insert("phase".into(), Value::String(format!("{lane}: {phase}")));
     Some(value)
 }
@@ -434,11 +343,7 @@ fn emit_line(lane: &str, mode: Mode, stderr: bool, line: &str) {
     } else {
         let _ = writeln!(io::stdout().lock(), "[{lane}] {line}");
     }
-    let _ = if stderr {
-        io::stderr().lock().flush()
-    } else {
-        io::stdout().lock().flush()
-    };
+    let _ = if stderr { io::stderr().lock().flush() } else { io::stdout().lock().flush() };
 }
 
 fn stream_output<R: Read>(reader: R, lane: &'static str, mode: Mode, stderr: bool) {
@@ -455,10 +360,7 @@ fn stream_output<R: Read>(reader: R, lane: &'static str, mode: Mode, stderr: boo
                 emit_line(lane, mode, stderr, &String::from_utf8_lossy(&bytes));
             }
             Err(error) => {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "[{lane}] could not read child output: {error}"
-                );
+                let _ = writeln!(io::stderr().lock(), "[{lane}] could not read child output: {error}");
                 break;
             }
         }
@@ -467,9 +369,8 @@ fn stream_output<R: Read>(reader: R, lane: &'static str, mode: Mode, stderr: boo
 
 fn run_lane(tool: &Path, root: &Path, inputs: &Path, lane: Lane, mode: Mode) -> Result<(), String> {
     println!("build all: starting {} ({} jobs)", lane.name, lane.jobs);
-    let mut child = command(tool, root, inputs, &lane, mode)
-        .spawn()
-        .map_err(|error| format!("could not start: {error}"))?;
+    let mut child =
+        command(tool, root, inputs, &lane, mode).spawn().map_err(|error| format!("could not start: {error}"))?;
     let stdout = child.stdout.take().expect("piped child stdout");
     let stderr = child.stderr.take().expect("piped child stderr");
     let name = lane.name;
@@ -495,11 +396,7 @@ fn report_failures(failures: &[(&'static str, String)]) {
     }
     eprintln!(
         "build all: {} failed; the image was not built",
-        if failures.len() == 1 {
-            "one lane".to_owned()
-        } else {
-            format!("{} lanes", failures.len())
-        }
+        if failures.len() == 1 { "one lane".to_owned() } else { format!("{} lanes", failures.len()) }
     );
 }
 
@@ -514,10 +411,7 @@ fn wait_for_lanes(
         let mut tasks = Vec::new();
         for lane in lanes {
             let name = lane.name;
-            tasks.push((
-                name,
-                scope.spawn(move || run_lane(tool, root, inputs, lane, mode)),
-            ));
+            tasks.push((name, scope.spawn(move || run_lane(tool, root, inputs, lane, mode))));
         }
         let mut failures = Vec::new();
         for (name, task) in tasks {
@@ -536,11 +430,7 @@ fn run_build_lanes(tool: &Path, root: &Path, inputs: &Path, lanes: Vec<Lane>, mo
     // such dependency and remains parallel with all three other lanes.
     let package_after_inputs = lanes.last().is_some_and(|lane| lane.name == "package");
     let mut lanes = lanes;
-    let package = if package_after_inputs {
-        lanes.pop()
-    } else {
-        None
-    };
+    let package = if package_after_inputs { lanes.pop() } else { None };
     let mut failures = wait_for_lanes(tool, root, inputs, lanes, mode);
     if !failures.is_empty() {
         if package.is_some() {
@@ -565,20 +455,14 @@ fn archive_filename(profile: &Path) -> Result<String, String> {
     shell
         .lines()
         .find_map(|line| line.strip_prefix("P_ARCHIVE="))
-        .filter(|name| {
-            !name.is_empty() && Path::new(name).file_name().and_then(|n| n.to_str()) == Some(name)
-        })
+        .filter(|name| !name.is_empty() && Path::new(name).file_name().and_then(|n| n.to_str()) == Some(name))
         .map(str::to_owned)
         .ok_or_else(|| format!("{} has no valid image archive name", profile.display()))
 }
 
 fn input_stamp(plan: &Plan) -> PathBuf {
     let parent = plan.image_out.parent().unwrap_or_else(|| Path::new("."));
-    let name = plan
-        .image_out
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("image");
+    let name = plan.image_out.file_name().and_then(|name| name.to_str()).unwrap_or("image");
     parent.join(format!(".{name}.oneios-inputs"))
 }
 
@@ -600,12 +484,10 @@ fn input_fingerprint(plan: &Plan, root: &Path) -> Result<String, String> {
     for path in files {
         let path = if path.is_absolute() { path } else { root.join(path) };
         hash.update(path.to_string_lossy().as_bytes());
-        let mut file = fs::File::open(&path)
-            .map_err(|error| format!("fingerprint input {}: {error}", path.display()))?;
+        let mut file =
+            fs::File::open(&path).map_err(|error| format!("fingerprint input {}: {error}", path.display()))?;
         loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|error| format!("fingerprint input {}: {error}", path.display()))?;
+            let n = file.read(&mut buf).map_err(|error| format!("fingerprint input {}: {error}", path.display()))?;
             if n == 0 {
                 break;
             }
@@ -616,11 +498,7 @@ fn input_fingerprint(plan: &Plan, root: &Path) -> Result<String, String> {
 }
 
 fn pack_existing(plan: &Plan) -> Result<(), String> {
-    let archive = plan
-        .image_out
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(archive_filename(&plan.profile)?);
+    let archive = plan.image_out.parent().unwrap_or_else(|| Path::new(".")).join(archive_filename(&plan.profile)?);
     let archive_text = text(&archive);
     if archive.is_file() {
         match oneios_image::check_archive(&archive_text) {
@@ -628,15 +506,13 @@ fn pack_existing(plan: &Plan) -> Result<(), String> {
                 println!("build all: using verified archive {}", archive.display());
                 return Ok(());
             }
-            Err(error) => eprintln!(
-                "build all: refreshing archive {} after verification failed: {error}",
-                archive.display()
-            ),
+            Err(error) => {
+                eprintln!("build all: refreshing archive {} after verification failed: {error}", archive.display())
+            }
         }
     }
     job::step("pack");
-    oneios_image::pack_archive(&text(&plan.image_out), &archive_text)
-        .map_err(|error| error.to_string())?;
+    oneios_image::pack_archive(&text(&plan.image_out), &archive_text).map_err(|error| error.to_string())?;
     job::step("verify-archive");
     oneios_image::check_archive(&archive_text).map_err(|error| error.to_string())?;
     println!("archive: {archive_text} (+ .sha256)");
@@ -654,23 +530,16 @@ fn reuse_image(plan: &Plan, root: &Path) -> Result<bool, String> {
     if !manifest.is_file() {
         return Ok(false);
     }
-    let recorded: Value = serde_json::from_slice(
-        &fs::read(&manifest).map_err(|error| format!("{}: {error}", manifest.display()))?,
-    )
-    .map_err(|error| format!("{}: {error}", manifest.display()))?;
+    let recorded: Value =
+        serde_json::from_slice(&fs::read(&manifest).map_err(|error| format!("{}: {error}", manifest.display()))?)
+            .map_err(|error| format!("{}: {error}", manifest.display()))?;
     let expected = plan.options.profile.build();
     if recorded.get("build").and_then(Value::as_str) != Some(expected) {
-        return Err(format!(
-            "{} is not an image of {expected}; choose another --image-out",
-            plan.image_out.display()
-        ));
+        return Err(format!("{} is not an image of {expected}; choose another --image-out", plan.image_out.display()));
     }
     let verified = oneios_image::verify_set(&text(&plan.image_out), false)
         .map_err(|error| format!("existing image is not reusable: {error}"))?;
-    println!(
-        "build all: using verified image {}: {verified}",
-        plan.image_out.display()
-    );
+    println!("build all: using verified image {}: {verified}", plan.image_out.display());
     if !plan.options.no_pack {
         pack_existing(plan)?;
     }
@@ -683,22 +552,16 @@ fn image(plan: &Plan, root: &Path, tool: &Path) -> i32 {
             return Ok(0);
         }
         let parent = plan.image_out.parent().unwrap_or_else(|| Path::new("."));
-        let name = plan
-            .image_out
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or("image output needs a named folder")?;
+        let name =
+            plan.image_out.file_name().and_then(|name| name.to_str()).ok_or("image output needs a named folder")?;
         let candidate = parent.join(format!(".{name}.candidate"));
         let target = if plan.image_out.exists() { candidate } else { plan.image_out.clone() };
         if target.exists() {
             fs::remove_dir_all(&target).map_err(|error| format!("{}: {error}", target.display()))?;
         }
         let mut args = plan.image_args(root);
-        let out_index = args
-            .iter()
-            .position(|arg| arg == "--out")
-            .ok_or("internal image output argument is missing")?
-            + 1;
+        let out_index =
+            args.iter().position(|arg| arg == "--out").ok_or("internal image output argument is missing")? + 1;
         args[out_index] = text(&target);
         let mode = crate::build_progress::mode();
         let lane_args = std::iter::once("image".to_owned()).chain(args).collect();
@@ -706,12 +569,10 @@ fn image(plan: &Plan, root: &Path, tool: &Path) -> i32 {
         run_lane(tool, root, &plan.inputs, lane, mode)?;
         if target != plan.image_out {
             let previous = parent.join(format!(".{name}.previous-{}", std::process::id()));
-            fs::rename(&plan.image_out, &previous).map_err(|error| {
-                format!("preserve previous image {}: {error}", previous.display())
-            })?;
-            fs::rename(&target, &plan.image_out).map_err(|error| {
-                format!("publish image {}: {error}", plan.image_out.display())
-            })?;
+            fs::rename(&plan.image_out, &previous)
+                .map_err(|error| format!("preserve previous image {}: {error}", previous.display()))?;
+            fs::rename(&target, &plan.image_out)
+                .map_err(|error| format!("publish image {}: {error}", plan.image_out.display()))?;
             println!("build all: previous image retained at {}", previous.display());
         }
         oneios_common::atomic_write(input_stamp(plan), input_fingerprint(plan, root)?.as_bytes())
@@ -747,9 +608,7 @@ fn stable_tool(root: &Path) -> Result<StableTool, String> {
 }
 
 pub fn run(root: &Path, args: &[String]) -> i32 {
-    let options = match Options::try_parse_from(
-        std::iter::once("all").chain(args.iter().map(String::as_str)),
-    ) {
+    let options = match Options::try_parse_from(std::iter::once("all").chain(args.iter().map(String::as_str))) {
         Ok(options) => options,
         Err(error) => {
             let code = error.exit_code();
@@ -758,14 +617,9 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         }
     };
     if options.kernel_out.is_empty()
-        || !options
-            .kernel_out
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+        || !options.kernel_out.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
     {
-        eprintln!(
-            "build all: --kernel-out must contain only ASCII letters, digits, hyphens, or underscores"
-        );
+        eprintln!("build all: --kernel-out must contain only ASCII letters, digits, hyphens, or underscores");
         return 2;
     }
     if options.package_version.is_empty() {
@@ -906,10 +760,7 @@ mod tests {
             assert_eq!(lanes.len(), 4);
             assert!(lanes.iter().all(|lane| lane.jobs == jobs));
             assert_eq!(lanes[2].name, "helpers");
-            assert_eq!(
-                lanes[2].args,
-                ["helpers", "core", "/repo/out/userland/helpers"]
-            );
+            assert_eq!(lanes[2].args, ["helpers", "core", "/repo/out/userland/helpers"]);
             assert_eq!(lanes[3].name, "package");
             assert!(!lanes.iter().any(|lane| lane.name == "runtime"));
             assert_eq!(fetch_lane(&plan, jobs).jobs, jobs);
@@ -920,13 +771,8 @@ mod tests {
     fn child_commands_carry_the_full_allowance_and_progress_mode() {
         for jobs in [1, 8, 20] {
             let lane = Lane::new("kernel", jobs, vec!["kernel".into()]);
-            let command = command(
-                Path::new("/tool"),
-                Path::new("/repo"),
-                Path::new("/repo/inputs/24B156"),
-                &lane,
-                Mode::Json,
-            );
+            let command =
+                command(Path::new("/tool"), Path::new("/repo"), Path::new("/repo/inputs/24B156"), &lane, Mode::Json);
             let args = command.get_args().collect::<Vec<_>>();
             if jobs <= job::JOBS_MAX {
                 assert_eq!(args[0], "--jobs");
@@ -934,19 +780,13 @@ mod tests {
             } else {
                 assert!(!args.iter().any(|arg| *arg == "--jobs"));
             }
-            assert!(args
-                .windows(3)
-                .any(|args| args == ["build", "--progress", "json"]));
-            assert!(
-                command
-                    .get_envs()
-                    .any(|(name, value)| name == "JOBS"
-                        && value.unwrap() == jobs.to_string().as_str())
-            );
+            assert!(args.windows(3).any(|args| args == ["build", "--progress", "json"]));
             assert!(command
                 .get_envs()
-                .any(|(name, value)| name == "CARGO_BUILD_JOBS"
-                    && value.unwrap() == jobs.to_string().as_str()));
+                .any(|(name, value)| name == "JOBS" && value.unwrap() == jobs.to_string().as_str()));
+            assert!(command
+                .get_envs()
+                .any(|(name, value)| name == "CARGO_BUILD_JOBS" && value.unwrap() == jobs.to_string().as_str()));
         }
     }
 
@@ -955,14 +795,8 @@ mod tests {
         let options = parse(&["--no-package"]).unwrap();
         let plan = Plan::new(Path::new("/repo"), options);
         let lanes = build_lanes(&plan, 12);
-        assert_eq!(
-            lanes.iter().map(|lane| lane.name).collect::<Vec<_>>(),
-            ["kernel", "guest", "helpers", "runtime"]
-        );
-        assert_eq!(
-            lanes.iter().filter(|lane| lane.name == "runtime").count(),
-            1
-        );
+        assert_eq!(lanes.iter().map(|lane| lane.name).collect::<Vec<_>>(), ["kernel", "guest", "helpers", "runtime"]);
+        assert_eq!(lanes.iter().filter(|lane| lane.name == "runtime").count(), 1);
         assert!(!lanes.iter().any(|lane| lane.name == "package"));
         assert_eq!(lanes[3].args, ["runtime", "/repo/out/runtime/0.0.0-dev"]);
     }
@@ -971,41 +805,20 @@ mod tests {
     fn package_and_image_use_the_kernel_and_guest_outputs() {
         let options = parse(&["--profile", "24A446"]).unwrap();
         let plan = Plan::new(Path::new("/repo"), options);
-        assert_eq!(
-            plan.hosted_kernel,
-            Path::new("/repo/out/kernel/current-hosted-cli-24A446")
-        );
-        assert_eq!(
-            plan.kernel_kc,
-            Path::new("/repo/out/kernel/24A446-cli/kernel.kc")
-        );
+        assert_eq!(plan.hosted_kernel, Path::new("/repo/out/kernel/current-hosted-cli-24A446"));
+        assert_eq!(plan.kernel_kc, Path::new("/repo/out/kernel/24A446-cli/kernel.kc"));
         let lanes = build_lanes(&plan, 4);
         let package = &lanes[3];
-        assert!(package.env.contains(&(
-            "KERNEL_DIR",
-            "/repo/out/kernel/current-hosted-cli-24A446".into()
-        )));
-        assert!(package
-            .env
-            .contains(&("METAL_DIR", "/repo/out/guest-24A446".into())));
-        assert!(package
-            .env
-            .contains(&("CAMERA_DIR", "/repo/out/guest-24A446/camera".into())));
+        assert!(package.env.contains(&("KERNEL_DIR", "/repo/out/kernel/current-hosted-cli-24A446".into())));
+        assert!(package.env.contains(&("METAL_DIR", "/repo/out/guest-24A446".into())));
+        assert!(package.env.contains(&("CAMERA_DIR", "/repo/out/guest-24A446/camera".into())));
         let image = plan.image_args(Path::new("/repo"));
+        assert!(image.windows(2).any(|args| args == ["--kernel-kc", "/repo/out/kernel/24A446-cli/kernel.kc"]));
         assert!(image
             .windows(2)
-            .any(|args| args == ["--kernel-kc", "/repo/out/kernel/24A446-cli/kernel.kc"]));
-        assert!(image.windows(2).any(|args| args
-            == [
-                "--metal-plugin",
-                "/repo/out/guest-24A446/NativeAdrenoMetal.bundle"
-            ]));
-        assert!(image
-            .windows(2)
-            .any(|args| args == ["--camera-plugin", "/repo/out/guest-24A446/camera"]));
-        assert!(image
-            .windows(2)
-            .any(|args| args == ["--helpers", "/repo/out/userland/helpers"]));
+            .any(|args| args == ["--metal-plugin", "/repo/out/guest-24A446/NativeAdrenoMetal.bundle"]));
+        assert!(image.windows(2).any(|args| args == ["--camera-plugin", "/repo/out/guest-24A446/camera"]));
+        assert!(image.windows(2).any(|args| args == ["--helpers", "/repo/out/userland/helpers"]));
         assert!(image.contains(&"--patch-sapd".into()));
         assert!(image.contains(&"--patch-fairplay".into()));
         assert!(image.contains(&"--pack".into()));
@@ -1014,14 +827,7 @@ mod tests {
 
     #[test]
     fn component_opt_outs_reach_guest_package_and_image() {
-        let options = parse(&[
-            "--no-camera",
-            "--no-sapd",
-            "--no-fairplay",
-            "--no-metal-rt",
-            "--no-pack",
-        ])
-        .unwrap();
+        let options = parse(&["--no-camera", "--no-sapd", "--no-fairplay", "--no-metal-rt", "--no-pack"]).unwrap();
         let plan = Plan::new(Path::new("/repo"), options);
         assert_eq!(plan.guest, Path::new("/repo/out/guest-24B156-legacy"));
         let lanes = build_lanes(&plan, 4);
@@ -1033,11 +839,9 @@ mod tests {
         for flag in ["--no-camera", "--no-sapd", "--no-fairplay", "--no-pack"] {
             assert!(image.contains(&flag.into()));
         }
-        assert!(image.windows(2).any(|args| args
-            == [
-                "--metal-plugin",
-                "/repo/out/guest-24B156-legacy/NativeAdrenoMetal.bundle"
-            ]));
+        assert!(image
+            .windows(2)
+            .any(|args| args == ["--metal-plugin", "/repo/out/guest-24B156-legacy/NativeAdrenoMetal.bundle"]));
         assert!(!image.iter().any(|arg| arg == "--camera-plugin"));
     }
 
@@ -1086,21 +890,12 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&tool, permissions).unwrap();
         let lane = |name| Lane::new(name, 2, vec![name.into()]).env("ONEIOS_TEST_LOG", text(log));
-        (
-            tool,
-            vec![
-                lane("kernel"),
-                lane("guest"),
-                lane("helpers"),
-                lane("package"),
-            ],
-        )
+        (tool, vec![lane("kernel"), lane("guest"), lane("helpers"), lane("package")])
     }
 
     #[test]
     fn package_waits_for_all_of_its_input_lanes() {
-        let root =
-            std::env::temp_dir().join(format!("oneios-build-all-order-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oneios-build-all-order-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let log = root.join("calls");
@@ -1111,17 +906,14 @@ mod tests {
         assert_eq!(lines.len(), 4);
         assert!(lines.last().unwrap().ends_with(" package"));
         for name in ["kernel", "guest", "helpers"] {
-            assert!(lines[..3]
-                .iter()
-                .any(|line| line.ends_with(&format!(" {name}"))));
+            assert!(lines[..3].iter().any(|line| line.ends_with(&format!(" {name}"))));
         }
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn failed_inputs_all_run_and_package_is_not_started() {
-        let root =
-            std::env::temp_dir().join(format!("oneios-build-all-failure-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oneios-build-all-failure-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let log = root.join("calls");
@@ -1129,9 +921,7 @@ mod tests {
         assert_eq!(run_build_lanes(&tool, &root, &root, lanes, Mode::Off), 1);
         let calls = fs::read_to_string(&log).unwrap();
         for name in ["kernel", "guest", "helpers"] {
-            assert!(calls
-                .lines()
-                .any(|line| line.ends_with(&format!(" {name}"))));
+            assert!(calls.lines().any(|line| line.ends_with(&format!(" {name}"))));
         }
         assert!(!calls.lines().any(|line| line.ends_with(" package")));
         let _ = fs::remove_dir_all(root);
@@ -1152,10 +942,7 @@ mod tests {
         assert_eq!(value["rate"], 1.5);
         assert_eq!(value["eta_secs"], 4);
         assert_eq!(value["elapsed_secs"], 9);
-        assert_eq!(
-            text_progress(&value),
-            "kernel: hosted kernel compile  2 / 8 files  ETA 4s"
-        );
+        assert_eq!(text_progress(&value), "kernel: hosted kernel compile  2 / 8 files  ETA 4s");
         assert!(transformed_progress("guest", "ordinary output").is_none());
         assert!(transformed_progress("guest", "@@BUILD_PROGRESS not-json").is_none());
     }
@@ -1170,10 +957,7 @@ mod tests {
     #[test]
     fn archive_name_comes_from_the_profile_shell_form() {
         let shell = "P_BUILD=24B156\nP_ARCHIVE=OneiOS_test.tar.zst\n";
-        let name = shell
-            .lines()
-            .find_map(|line| line.strip_prefix("P_ARCHIVE="))
-            .unwrap();
+        let name = shell.lines().find_map(|line| line.strip_prefix("P_ARCHIVE=")).unwrap();
         assert_eq!(name, "OneiOS_test.tar.zst");
     }
 }

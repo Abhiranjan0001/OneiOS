@@ -78,11 +78,15 @@ fn unpack_gz_from_phone(adb: &Adb, tmp_gz: &str, text: &Path, keep: bool, rm_als
 fn run_reports(text: &Path, out_dir: &Path) -> Result<()> {
     let source = text.display().to_string();
     ioslog_health(&source, out_dir)?;
-    for (name, table, file) in [("keyboard", oneios_ioslog::keyboard::KEYBOARD, KEYBOARD_FILE), ("haptics", oneios_ioslog::haptics::HAPTICS, HAPTICS_FILE)] {
-        let report =
-            oneios_ioslog::health::read_with(table, &source, &Default::default(), "last", 3).map_err(|e| anyhow::anyhow!("ioslog {name}: {e:#}"))?;
+    for (name, table, file) in [
+        ("keyboard", oneios_ioslog::keyboard::KEYBOARD, KEYBOARD_FILE),
+        ("haptics", oneios_ioslog::haptics::HAPTICS, HAPTICS_FILE),
+    ] {
+        let report = oneios_ioslog::health::read_with(table, &source, &Default::default(), "last", 3)
+            .map_err(|e| anyhow::anyhow!("ioslog {name}: {e:#}"))?;
         let path = out_dir.join(file);
-        std::fs::write(&path, report.text(oneios_ioslog::health::TOP, true)).with_context(|| path.display().to_string())?;
+        std::fs::write(&path, report.text(oneios_ioslog::health::TOP, true))
+            .with_context(|| path.display().to_string())?;
         println!("--- ioslog {name} {source}");
         print!("{}", report.text(oneios_ioslog::health::TOP, false));
         println!("{}: these lines, and under each kind its texts, every process and example lines", path.display());
@@ -95,7 +99,10 @@ fn pull_live_stream(adb: &Adb, text: &Path, tmp_gz: &str, keep: bool) -> Result<
     let started = Instant::now();
     let said = adb.root_ok(&live_phone_script(&live_path, tmp_gz), "gzipping live ioslog on the phone")?;
     let gz: u64 = said.lines().last().unwrap_or_default().trim().parse().unwrap_or(0);
-    println!("pull-log: gzipped live os_log stream ({live_path}): {gz} bytes ({:.1} s)", started.elapsed().as_secs_f64());
+    println!(
+        "pull-log: gzipped live os_log stream ({live_path}): {gz} bytes ({:.1} s)",
+        started.elapsed().as_secs_f64()
+    );
     let pulled = Instant::now();
     let bytes = unpack_gz_from_phone(adb, tmp_gz, text, keep, None)?;
     if bytes > 0 {
@@ -147,7 +154,10 @@ pub fn pull_log(adb: &Adb, out_dir: &str, boot: &str, keep: bool, live: bool) ->
         }
     };
     let gz: u64 = said.lines().last().unwrap_or_default().trim().parse().unwrap_or(0);
-    println!("pull-log: the phone wrote the boot's log as text and gzipped it: {gz} bytes ({:.1} s)", started.elapsed().as_secs_f64());
+    println!(
+        "pull-log: the phone wrote the boot's log as text and gzipped it: {gz} bytes ({:.1} s)",
+        started.elapsed().as_secs_f64()
+    );
 
     // Only the gzip stream crosses adb; it is unpacked as it comes.
     let pulled = Instant::now();
@@ -183,7 +193,11 @@ pub fn empty_text_help(said: &str, boot: &str, open: bool) -> String {
     };
     format!(
         "pull-log: boot {boot}: no entries in the store as read{}\n{}\n{}",
-        if open { " (a session is open: logd's newest file may not be in a checkpoint the reader takes yet)" } else { "" },
+        if open {
+            " (a session is open: logd's newest file may not be in a checkpoint the reader takes yet)"
+        } else {
+            ""
+        },
         if table.is_empty() { "(the phone listed no boots)".to_owned() } else { table },
         "try again after the return (`phone return`), or name a listed boot with --boot UUID-START"
     )
@@ -198,8 +212,12 @@ mod tests {
         let said = format!("{EMPTY_SAID}\ndata.img: 4 tracev3 files\nboot  start\nABCD  2026-11-23\n20\n");
         let help = empty_text_help(&said, "last", true);
         assert!(help.starts_with("pull-log: boot last: no entries in the store as read (a session is open:"), "{help}");
-        assert!(help.contains("data.img: 4 tracev3 files\nboot  start\nABCD  2026-11-23\n") && !help.contains("\n20\n"), "{help}");
-        assert!(empty_text_help("20\n", "9A6A", false).contains("boot 9A6A: no entries in the store as read\n(the phone listed no boots)"));
+        assert!(
+            help.contains("data.img: 4 tracev3 files\nboot  start\nABCD  2026-11-23\n") && !help.contains("\n20\n"),
+            "{help}"
+        );
+        assert!(empty_text_help("20\n", "9A6A", false)
+            .contains("boot 9A6A: no entries in the store as read\n(the phone listed no boots)"));
     }
 
     #[test]
@@ -209,7 +227,9 @@ mod tests {
         assert!(s.contains("[ -x /s/runtime/bin/oneios-tool ] ||"));
         assert!(s.contains("[ -f /s/data/data.img ] ||"));
         assert!(s.contains("mkdir -p /s/logs\n"));
-        assert!(s.contains("/s/runtime/bin/oneios-tool ioslog show /s/data/data.img --boot last -o /s/logs/pull-log.txt\n"));
+        assert!(
+            s.contains("/s/runtime/bin/oneios-tool ioslog show /s/data/data.img --boot last -o /s/logs/pull-log.txt\n")
+        );
         assert!(s.contains(&format!("[ -s /s/logs/pull-log.txt ] || {{ echo '{EMPTY_SAID}'; /s/runtime/bin/oneios-tool ioslog boots /s/data/data.img || true; }}\n")));
         assert!(s.contains(&format!("{BUSYBOX} gzip -1 /s/logs/pull-log.txt\n")));
         assert!(s.ends_with(&format!("{BUSYBOX} stat -c %s /s/logs/pull-log.txt.gz\n")));

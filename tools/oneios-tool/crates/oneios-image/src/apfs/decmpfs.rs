@@ -46,10 +46,7 @@ pub fn in_resource_fork(kind: u32) -> bool {
 }
 
 fn zlib_into(src: &[u8], want: usize, out: &mut Vec<u8>) -> Result<(), String> {
-    flate2::read::ZlibDecoder::new(src)
-        .take(want as u64 + 1)
-        .read_to_end(out)
-        .map_err(|e| format!("zlib: {e}"))?;
+    flate2::read::ZlibDecoder::new(src).take(want as u64 + 1).read_to_end(out).map_err(|e| format!("zlib: {e}"))?;
     Ok(())
 }
 
@@ -151,7 +148,8 @@ pub fn decode(attr: &[u8], fork: impl FnOnce() -> Result<Vec<u8>, String>) -> Re
     let mut out = Vec::with_capacity(size);
     for k in 0..chunks {
         let want = (size - k * CHUNK).min(CHUNK);
-        let (start, len) = chunk_place(kind, &fork, k).ok_or_else(|| format!("the resource fork has no chunk {k} of {chunks}"))?;
+        let (start, len) =
+            chunk_place(kind, &fork, k).ok_or_else(|| format!("the resource fork has no chunk {k} of {chunks}"))?;
         let src = fork.get(start..start + len).ok_or_else(|| format!("chunk {k} is outside the resource fork"))?;
         piece_into(kind, src, want, &mut out, &mut dec, &mut lzvn_buf).map_err(|e| format!("chunk {k}: {e}"))?;
     }
@@ -175,7 +173,8 @@ pub fn verify(attr: &[u8], fork: Option<&[u8]>) -> Result<(), String> {
     let chunks = size.div_ceil(CHUNK);
     for k in 0..chunks {
         let want = (size - k * CHUNK).min(CHUNK);
-        let (start, len) = chunk_place(kind, fork, k).ok_or_else(|| format!("the resource fork has no chunk {k} of {chunks}"))?;
+        let (start, len) =
+            chunk_place(kind, fork, k).ok_or_else(|| format!("the resource fork has no chunk {k} of {chunks}"))?;
         let src = fork.get(start..start + len).ok_or_else(|| format!("chunk {k} is outside the resource fork"))?;
         scratch.clear();
         piece_into(kind, src, want, &mut scratch, &mut dec, &mut lzvn_buf).map_err(|e| format!("chunk {k}: {e}"))?;
@@ -208,7 +207,9 @@ pub fn check_layout(attr: &[u8], fork: Option<&[u8]>) -> Result<(), String> {
     let n = fork.len();
     if kind == 4 {
         let bad = |what: String| Err(format!("invalid resource map: {what} (fork of {n} bytes)"));
-        let (Some(data_off), Some(map_off), Some(data_len), Some(map_len)) = (u32_be(fork, 0), u32_be(fork, 4), u32_be(fork, 8), u32_be(fork, 12)) else {
+        let (Some(data_off), Some(map_off), Some(data_len), Some(map_len)) =
+            (u32_be(fork, 0), u32_be(fork, 4), u32_be(fork, 8), u32_be(fork, 12))
+        else {
             return bad("no 16-byte header".into());
         };
         if data_off < 16 || data_off.checked_add(data_len).is_none_or(|end| end > n) {
@@ -228,7 +229,8 @@ pub fn check_layout(attr: &[u8], fork: Option<&[u8]>) -> Result<(), String> {
         // resource map" (OneiOS issue 73); that iOS compares the whole map is inferred from that, not read in its code.
         let map = &fork[map_off..map_off + map_len];
         if map != APPLE_MAP {
-            let differ: Vec<usize> = (0..map.len().max(APPLE_MAP.len())).filter(|&i| map.get(i) != APPLE_MAP.get(i)).collect();
+            let differ: Vec<usize> =
+                (0..map.len().max(APPLE_MAP.len())).filter(|&i| map.get(i) != APPLE_MAP.get(i)).collect();
             let shown: String = map.iter().take(16).map(|b| format!("{b:02x}")).collect();
             return bad(format!(
                 "the map ({map_len} bytes) is not Apple's: {} bytes differ, from byte {} (its first 16 bytes {shown}; Apple's are zeros)",
@@ -265,7 +267,8 @@ pub fn check_layout(attr: &[u8], fork: Option<&[u8]>) -> Result<(), String> {
         return Err(format!("the chunk table's first offset is {:?}, {last} for {chunks} chunks", u32_le(fork, 0)));
     }
     for k in 1..=chunks {
-        let off = u32_le(fork, 4 * k).ok_or_else(|| format!("the chunk table ends before entry {k} of {}", chunks + 1))?;
+        let off =
+            u32_le(fork, 4 * k).ok_or_else(|| format!("the chunk table ends before entry {k} of {}", chunks + 1))?;
         if off < last || off > n {
             return Err(format!("chunk {} ends at {off}: before its start {last} or past the fork's {n} bytes", k - 1));
         }
@@ -273,7 +276,6 @@ pub fn check_layout(attr: &[u8], fork: Option<&[u8]>) -> Result<(), String> {
     }
     Ok(())
 }
-
 
 /// A compressed file's layout in one line, for `image apfs-check --verbose`: the kind, the plain size, the
 /// attribute's and the fork's sizes; for kind 4 the fork's header and the map's type list; for the other fork
@@ -304,7 +306,11 @@ pub fn describe(attr: &[u8], fork: Option<&[u8]>) -> String {
         }
     } else {
         let chunks = usize::try_from(size).unwrap_or(0).div_ceil(CHUNK);
-        text.push_str(&format!(", chunk table {:?} .. {:?} ({chunks} chunks)", u32_le(fork, 0), u32_le(fork, 4 * chunks)));
+        text.push_str(&format!(
+            ", chunk table {:?} .. {:?} ({chunks} chunks)",
+            u32_le(fork, 0),
+            u32_le(fork, 4 * chunks)
+        ));
         if let Some(start) = u32_le(fork, 0) {
             if let Some(first) = fork.get(start..) {
                 text.push_str(&format!(", first chunk {}", hex(first)));
@@ -358,7 +364,10 @@ mod tests {
         vn.extend_from_slice(&[0x06, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(decode(&attr(7, 5, &vn), none).unwrap(), b"abcde");
         // LZBITMAP: "hello" as one stored chunk and the end chunk (the zbitmap crate's own example), and stored whole
-        assert_eq!(decode(&attr(13, 5, b"ZBM\x09\x0b\x00\x00\x05\x00\x00hello\x06\x00\x00\x00\x00\x00"), none).unwrap(), b"hello");
+        assert_eq!(
+            decode(&attr(13, 5, b"ZBM\x09\x0b\x00\x00\x05\x00\x00hello\x06\x00\x00\x00\x00\x00"), none).unwrap(),
+            b"hello"
+        );
         assert_eq!(decode(&attr(13, 5, b"\xffhello"), none).unwrap(), b"hello");
         assert!(decode(&attr(13, 5, &[1, 2]), none).unwrap_err().contains("LZBITMAP"));
         assert!(decode(&attr(99, 5, &[1, 2]), none).unwrap_err().contains("not known"));
@@ -372,7 +381,11 @@ mod tests {
         let plain: Vec<u8> = (0..CHUNK + 100).map(|i| (i % 251) as u8).collect();
         let (a, b) = plain.split_at(CHUNK);
         // kind 4: a resource fork header, then a length, the count, (offset, length) pairs from the count's place
-        let (za, zb) = (deflate(a), { let mut s = vec![0x0f]; s.extend_from_slice(b); s });
+        let (za, zb) = (deflate(a), {
+            let mut s = vec![0x0f];
+            s.extend_from_slice(b);
+            s
+        });
         let mut fork = Vec::new();
         fork.extend_from_slice(&0x100u32.to_be_bytes());
         fork.resize(0x100, 0);
@@ -408,7 +421,9 @@ mod tests {
         fork.extend_from_slice(b);
         assert!(decode(&attr(8, plain.len(), &[]), || Ok(fork.clone())).unwrap() == plain);
         fork.truncate(40);
-        assert!(decode(&attr(8, plain.len(), &[]), || Ok(fork.clone())).unwrap_err().contains("outside the resource fork"));
+        assert!(decode(&attr(8, plain.len(), &[]), || Ok(fork.clone()))
+            .unwrap_err()
+            .contains("outside the resource fork"));
     }
 
     /// A kind 4 fork as Apple's writer lays it out: the header, the data (its length, then cmpf: the count and an
@@ -458,7 +473,9 @@ mod tests {
         cut.truncate(cut.len() - 1);
         assert!(check_layout(&attr4, Some(&cut)).unwrap_err().contains("map at 0x"));
         assert!(check_layout(&attr4, None).unwrap_err().contains("has none"));
-        assert!(check_layout(&attr(4, CHUNK, &[]), Some(&fork)).unwrap_err().contains("cmpf lists 2 chunks, the plain size 65536 needs 1"));
+        assert!(check_layout(&attr(4, CHUNK, &[]), Some(&fork))
+            .unwrap_err()
+            .contains("cmpf lists 2 chunks, the plain size 65536 needs 1"));
         let mut long = fork.clone();
         long[0x100 + 4 + 4 + 4..0x100 + 4 + 4 + 8].copy_from_slice(&0x7fff_0000u32.to_le_bytes());
         assert!(check_layout(&attr4, Some(&long)).unwrap_err().contains("chunk 0"));

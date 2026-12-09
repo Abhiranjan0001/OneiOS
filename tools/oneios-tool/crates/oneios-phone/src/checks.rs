@@ -192,11 +192,21 @@ fn parse_cameras(line: &str) -> Option<u64> {
     count_s.parse().ok()
 }
 
-pub fn classify(check: &CheckSpec, exit: Option<i32>, missing: Option<&str>, timeout: Option<u64>, raw_output: &str) -> Verdict {
+pub fn classify(
+    check: &CheckSpec,
+    exit: Option<i32>,
+    missing: Option<&str>,
+    timeout: Option<u64>,
+    raw_output: &str,
+) -> Verdict {
     let out: Vec<&str> = raw_output.lines().map(|l| l.trim_end()).filter(|l| !l.trim().is_empty()).collect();
     let last = out.last().copied().unwrap_or("");
     let pass = |line: String| Verdict { outcome: "pass", line: truncate(&line, 300), hint: None };
-    let fail = |line: String, hint: Option<&str>| Verdict { outcome: "fail", line: truncate(&line, 300), hint: hint.map(str::to_string) };
+    let fail = |line: String, hint: Option<&str>| Verdict {
+        outcome: "fail",
+        line: truncate(&line, 300),
+        hint: hint.map(str::to_string),
+    };
     let first = |prefix: &str| out.iter().copied().find(|l| l.starts_with(prefix));
 
     if let Some(tool) = missing {
@@ -235,7 +245,11 @@ pub fn classify(check: &CheckSpec, exit: Option<i32>, missing: Option<&str>, tim
                 let line = match check.id {
                     "cpu" => {
                         let parts: Vec<&str> = [first("host: "), first("plan: ")].into_iter().flatten().collect();
-                        if parts.is_empty() { "ok".into() } else { parts.join("; ") }
+                        if parts.is_empty() {
+                            "ok".into()
+                        } else {
+                            parts.join("; ")
+                        }
                     }
                     "bt" => {
                         let n = out.iter().filter(|l| l.trim_start().starts_with("<- type")).count();
@@ -256,7 +270,9 @@ pub fn classify(check: &CheckSpec, exit: Option<i32>, missing: Option<&str>, tim
                 } else {
                     last.into()
                 };
-                let hint = (check.id == "bt").then_some("Is Bluetooth off in One UI's settings? The check cannot take a controller One UI holds.");
+                let hint = (check.id == "bt").then_some(
+                    "Is Bluetooth off in One UI's settings? The check cannot take a controller One UI holds.",
+                );
                 fail(line, hint)
             }
         }
@@ -311,7 +327,9 @@ pub fn classify(check: &CheckSpec, exit: Option<i32>, missing: Option<&str>, tim
                 "brightness" => match first("panel: ") {
                     Some(panel) if ok && panel != "panel: no backlight device" => pass(panel.into()),
                     Some(panel) if ok => fail(panel.into(), Some("The tool found no backlight device it can write.")),
-                    None if ok => fail("no panel line".into(), Some("The tool found no backlight device it can write.")),
+                    None if ok => {
+                        fail("no panel line".into(), Some("The tool found no backlight device it can write."))
+                    }
                     _ => fail(failure_s, None),
                 },
                 "levels" => {
@@ -452,19 +470,43 @@ mod tests {
         assert_eq!(gpu_fail.outcome, "fail");
         assert_eq!(gpu_fail.line, "FAILED at: submit: EIO");
 
-        let disp = classify(by_id("display").unwrap(), Some(0), None, None, "displayctl: 300 frames in 5.0 s\ndisplayctl: ok\n");
+        let disp = classify(
+            by_id("display").unwrap(),
+            Some(0),
+            None,
+            None,
+            "displayctl: 300 frames in 5.0 s\ndisplayctl: ok\n",
+        );
         assert_eq!(disp.outcome, "pass");
         assert_eq!(disp.line, "ok: 300 frames in 5.0 s");
 
-        let levels = classify(by_id("levels").unwrap(), Some(0), None, None, "slider 10\nslider 20\nrestored 128\nbrightctl: ok\n");
+        let levels = classify(
+            by_id("levels").unwrap(),
+            Some(0),
+            None,
+            None,
+            "slider 10\nslider 20\nrestored 128\nbrightctl: ok\n",
+        );
         assert_eq!(levels.outcome, "pass");
         assert_eq!(levels.line, "ok: 2 steps, restored 128");
 
-        let cam_black = classify(by_id("camera").unwrap(), Some(0), None, None, "frames: 90 read, 0 missed\npicture: 4000x3000 (black)\nwrote /tmp/camera.png\n");
+        let cam_black = classify(
+            by_id("camera").unwrap(),
+            Some(0),
+            None,
+            None,
+            "frames: 90 read, 0 missed\npicture: 4000x3000 (black)\nwrote /tmp/camera.png\n",
+        );
         assert_eq!(cam_black.outcome, "fail");
         assert!(cam_black.hint.unwrap().contains("lens is covered"));
 
-        let cam_ok = classify(by_id("camera").unwrap(), Some(0), None, None, "frames: 90 read, 0 missed\nfps: 30.0, steady\npicture: 4000x3000 ok\nwrote /tmp/camera.png\n");
+        let cam_ok = classify(
+            by_id("camera").unwrap(),
+            Some(0),
+            None,
+            None,
+            "frames: 90 read, 0 missed\nfps: 30.0, steady\npicture: 4000x3000 ok\nwrote /tmp/camera.png\n",
+        );
         assert_eq!(cam_ok.outcome, "pass");
         assert_eq!(cam_ok.line, "frames: 90 read, 0 missed; fps: 30.0; 4000x3000 ok");
 

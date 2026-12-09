@@ -337,3 +337,10 @@ are at the top of this file.
     `HalBackend::drop`), `NdkBackend::drop`, `Core::drop`, `helper.rs` exit, `virtio_camera::reset`, and
     `runtime/scripts/oneios_return.sh` (`torch_off`) all turn torch OFF so returning to One UI never leaves the
     flashlight stuck on.
+    Since 2026-12-08 (issue #121) both leave `led:torch_N/brightness` alone where a `led:switch_N` node exists: on a
+    Qualcomm flash driver the switch lights the LED and `torch_N` holds the torch current One UI's camera HAL set (10
+    with the torch off on an SM-S938B), and zeroing it left One UI's flashlight dead until a restart. The switch saves
+    every flash node in `control/base/torch` and the return writes One UI's values back (`torch: ... -> 10 (One UI's
+    value)` in `return.log`); a lit switch node or `rear_flash` is still zeroed, and `torch_N` only on a phone without
+    switch nodes. Host-tested (`force_sysfs_torch_off_at_keeps_torch_current_beside_a_switch`, the return's
+    `torch_off` on a fake sysfs); not booted.

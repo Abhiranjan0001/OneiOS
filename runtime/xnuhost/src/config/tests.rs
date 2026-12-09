@@ -380,9 +380,9 @@ fn image_set_settings() {
     let c = run(&["--image", &image]).unwrap();
     assert!(c.boot_args.contains("vgpu-3d=1 ") && c.boot_args.ends_with(" oneios-disable-jobs=a,b")); // after the default
     assert!(c.boot_args.starts_with(DEFAULT_BOOT_ARGS));
-    let long = format!("boot-args=-{}", "a".repeat(999));
-    let e = run(&["--image", &image, "--set", &long]).unwrap_err(); // 1000 + 24 do not fit
-    assert_eq!(e.lines, ["boot-args-add does not fit beside the guest boot args (1023 bytes at most)"]);
+    let long = format!("boot-args=-{}", "a".repeat(4071));
+    let e = run(&["--image", &image, "--set", &long]).unwrap_err(); // 4072 + 24 do not fit
+    assert_eq!(e.lines, ["boot-args-add does not fit beside the guest boot args (4095 bytes at most)"]);
     // display=, display-present=, touch-exclusive= in image/xnuhost.conf and overlay/userland/xnuhost.conf apply when
     // the command line has none (until 2026-11-27 display= and display-present= were dropped and touch-exclusive=0 was
     // overwritten in takeover).
@@ -1332,6 +1332,11 @@ struct HostRig {
 impl HostRig {
     /// The command line of the OneOS fork's session plus the host settings, finished.
     fn finish(&self, props: Option<&str>, device: Option<&str>, extra: Option<&str>) -> Result<Config, ConfigError> {
+        let extras: Vec<&str> = extra.into_iter().collect();
+        self.finish_sets(props, device, &extras)
+    }
+
+    fn finish_sets(&self, props: Option<&str>, device: Option<&str>, extras: &[&str]) -> Result<Config, ConfigError> {
         let ram_meminfo = format!("ram-meminfo={}", self.meminfo);
         let host_root = format!("host-root={}", self.root);
         let mut a: Vec<String> = ["--image", &self.image, "--ram", "4G", "--set", &ram_meminfo, "--set", &host_root]
@@ -1343,8 +1348,8 @@ impl HostRig {
         if let Some(d) = device {
             a.extend(["--set".into(), format!("host-device={d}")]);
         }
-        if let Some(e) = extra {
-            a.extend(["--set".into(), e.to_owned()]);
+        for e in extras {
+            a.extend(["--set".into(), (*e).to_owned()]);
         }
         run(&a.iter().map(String::as_str).collect::<Vec<_>>())
     }
@@ -1356,9 +1361,106 @@ fn host_clear(mut c: Config) -> Config {
     c.host_props.clear();
     c.host_root.clear();
     c.host_line.clear();
+    c.s24_camera_spin_host = false;
+    c.s25_plus_gpsd_loop_host = false;
     c.host = None;
     c.given.remove("host-device");
     c
+}
+
+#[test]
+fn s24_camera_workaround_matches_only_the_reported_path() {
+    let dir = testdir("s24-camera-spin");
+    let image = image_set(&dir, "host-image");
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: dir.to_str().unwrap().into() };
+    let props = host_props(&dir, "s24u", "SM-S928B", "SM8650");
+    let c = rig.finish(Some(&props), None, Some("display=drm")).unwrap();
+    let enabled = |mut c: Config, build, have_3d| {
+        let before = c.boot_args.clone();
+        let changed = c.apply_s24_camera_workaround(build, have_3d, BOOT_ARGS_SIZE);
+        assert_eq!(changed, c.boot_args != before);
+        if changed {
+            assert!(c.boot_args.contains("com.apple.intelligenceplatformd,com.apple.cameracaptured "));
+        }
+        changed
+    };
+    assert!(enabled(c.clone(), Some("24B156"), true));
+    assert!(!enabled(c.clone(), Some("24A446"), true));
+    assert!(!enabled(c.clone(), None, true));
+    assert!(!enabled(c.clone(), Some("24B156"), false));
+    let mut legacy = c.clone();
+    legacy.legacy_boot_args = true;
+    assert!(!enabled(legacy, Some("24B156"), true));
+    for extras in [&["display=drm", "session-mode=hosted"][..], &["display=shm"]] {
+        assert!(!enabled(rig.finish_sets(Some(&props), None, extras).unwrap(), Some("24B156"), true));
+    }
+    for (name, model, soc) in
+        [("s24u-other", "SM-S928U1", "SM8650"), ("s24-plus", "SM-S926B", "SM8650"), ("s25u", "SM-S938B", "SM8750")]
+    {
+        let other = host_props(&dir, name, model, soc);
+        assert!(!enabled(rig.finish(Some(&other), None, Some("display=drm")).unwrap(), Some("24B156"), true));
+    }
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn s24_camera_workaround_preserves_existing_labels_and_rollback() {
+    let patch = |s: &str, size| {
+        let mut args = s.to_owned();
+        let added = disable_job_boot_arg(&mut args, size, "com.apple.cameracaptured");
+        (args, added)
+    };
+    let label = "com.apple.cameracaptured";
+    let existing = "-v oneios-disable-jobs-add=one,two debug=0x8";
+    assert_eq!(
+        patch(existing, BOOT_ARGS_SIZE),
+        (format!("-v oneios-disable-jobs-add=one,two,{label} debug=0x8"), true)
+    );
+    assert_eq!(patch("-v", BOOT_ARGS_SIZE), (format!("-v oneios-disable-jobs-add={label}"), true));
+    for unchanged in [
+        format!("-v oneios-disable-jobs-add=one,{label}"),
+        format!("{existing} oneios-enable-jobs=com.apple.analyticsd,{label}"),
+        "-v oneios-disable-jobs-add=-".into(),
+        format!("-v oneios-disable-jobs-add={}", "x".repeat(500)),
+    ] {
+        assert_eq!(patch(&unchanged, BOOT_ARGS_SIZE), (unchanged, false));
+    }
+    let boundary = existing.len() + label.len() + 1;
+    assert_eq!(patch(existing, boundary), (existing.into(), false));
+    assert!(patch(existing, boundary + 1).1);
+}
+
+#[test]
+fn s25_plus_gpsd_workaround_is_scoped_and_reversible() {
+    let dir = testdir("s25-plus-gpsd");
+    let image = image_set(&dir, "host-image");
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: dir.to_str().unwrap().into() };
+    let props = host_props(&dir, "s25p", "SM-S936B", "SM8750");
+    let mut cfg = rig.finish(Some(&props), None, None).unwrap();
+    let before = cfg.boot_args.clone();
+    assert!(!cfg.apply_s25_plus_gpsd_workaround(Some("24A446"), BOOT_ARGS_SIZE));
+    assert!(!cfg.apply_s25_plus_gpsd_workaround(None, BOOT_ARGS_SIZE));
+    assert_eq!(cfg.boot_args, before);
+    assert!(cfg.apply_s25_plus_gpsd_workaround(Some("24B156"), BOOT_ARGS_SIZE));
+    assert!(cfg.boot_args.contains("com.apple.intelligenceplatformd,com.apple.gpsd "));
+    assert!(!cfg.apply_s25_plus_gpsd_workaround(Some("24B156"), BOOT_ARGS_SIZE));
+
+    let rollback = "boot-args-add=oneios-enable-jobs=com.apple.analyticsd,com.apple.gpsd";
+    let mut cfg = rig.finish(Some(&props), None, Some(rollback)).unwrap();
+    let before = cfg.boot_args.clone();
+    assert!(!cfg.apply_s25_plus_gpsd_workaround(Some("24B156"), BOOT_ARGS_SIZE));
+    assert_eq!(cfg.boot_args, before);
+
+    for (name, model) in [("s25", "SM-S931B"), ("s25u", "SM-S938B"), ("soc-only", "")] {
+        let other = host_props(&dir, name, model, "SM8750");
+        let mut cfg = rig.finish(Some(&other), Some("galaxy-s25-plus"), None).unwrap();
+        assert!(!cfg.apply_s25_plus_gpsd_workaround(Some("24B156"), BOOT_ARGS_SIZE));
+    }
+    fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -1472,21 +1574,24 @@ fn host_device() {
         assert!(c.host.is_none() && c.host_line.contains("unknown phone (read: no property area)"));
         assert_eq!(host_clear(c), off);
     }
-    // The S25 Ultra: 1440x3120@120 panel fallback, built-in side keys, deferred libmalloc reclaim, background job
+    // The S25 Ultra: 1440x3120@120 panel fallback, a 1179x2556 @3x frame (subtype 2556, corner-radius 19) at 60 Hz, built-in side keys, deferred libmalloc reclaim, background job
     // disables, S Pen, hardware encoder, and SoC thermal + Oryon CPU placement environment defaults (set by the
     // session, not here).
     let props = host_props(&dir, "s25u", "SM-S938B", "SM8750");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s25-ultra"));
     assert_eq!(c.panel_fallback, Some(PanelMode { width: 1440, height: 3120, hz: 120 }));
+    assert_eq!((c.width, c.height, c.scale, c.hz), (1179, 2556, 3, 60));
+    assert_eq!((c.artwork_subtype, c.corner_radius), (2556, 19));
     assert_eq!(c.pen, Pen::Auto);
     assert_eq!(c.encoder, Encoder::Auto);
     assert_eq!(c.session_mode, SessionMode::Takeover);
     assert!(c.touch_exclusive);
-    assert!(c.display_ack_send && c.gpu_level == GpuLevel::Hold);
-    assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (1200, 250, 20));
+    assert!(c.display_ack_send && c.gpu_level == GpuLevel::Deadline);
+    assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (0, 250, 20));
     assert_eq!(c.ram_session_reserve, 2048 << 20);
-    assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(448), 120_000));
+    assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(320), 120_000));
+    assert!(c.clocks_top_oneui);
     assert!(
         c.boot_args.contains("oneios-hid-buttons-builtin=1")
             && c.boot_args.contains("oneios-button-haptics=1")
@@ -1495,15 +1600,30 @@ fn host_device() {
     );
     assert!(
         c.host_line.contains(
-            "; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"
-        ) && c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, ONEIOS_THERMAL_SOC_TRIPS=1"),
+            "; defaults: panel-fallback=1440x3120@120, width=1179, height=2556, scale=3, artwork-subtype=2556, corner-radius=19, hz=60, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"
+        ) && c.host_line.contains("thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,47"),
         "{}",
         c.host_line
+    );
+    // Switches UI presets on S25 Ultra: display-resolution=native + display-hz=120 opt into full panel resolution & 120 Hz while keeping corner-radius=19.
+    let native120 = rig.finish_sets(Some(&props), None, &["display-resolution=native", "display-hz=120"]).unwrap();
+    assert_eq!((native120.width, native120.height, native120.scale, native120.hz), (0, 0, 3, 120));
+    assert_eq!((native120.artwork_subtype, native120.corner_radius), (0, 19));
+    // Explicit hz= still overrides display-hz=, and display-resolution=balanced works on any phone (e.g. S24 Ultra).
+    let explicit_hz = rig.finish_sets(Some(&props), None, &["display-hz=120", "hz=90"]).unwrap();
+    assert_eq!(explicit_hz.hz, 90);
+    let s24_props = host_props(&dir, "s24u-bal", "SM-S928B", "SM8650");
+    let s24_bal = rig.finish_sets(Some(&s24_props), None, &["display-resolution=balanced", "display-hz=60"]).unwrap();
+    assert_eq!(
+        (s24_bal.width, s24_bal.height, s24_bal.scale, s24_bal.artwork_subtype, s24_bal.hz),
+        (1179, 2556, 3, 2556, 60)
     );
     assert!(std::env::var_os("ONEIOS_THERMAL_SOC_TRIPS").is_none());
     assert!(std::env::var_os("ONEIOS_CPU_FAST_FIRST").is_none());
     let mut c = host_clear(c);
     c.panel_fallback = None;
+    (c.width, c.height, c.scale, c.hz) = (off.width, off.height, off.scale, off.hz);
+    (c.artwork_subtype, c.corner_radius) = (off.artwork_subtype, off.corner_radius);
     c.pen = Pen::Off;
     c.encoder = Encoder::Off;
     c.session_mode = SessionMode::Hosted;
@@ -1516,6 +1636,7 @@ fn host_device() {
     c.ram_session_reserve = off.ram_session_reserve;
     c.ram_fit = off.ram_fit;
     c.thermal_cap_uclamp_max = None;
+    c.clocks_top_oneui = false;
     c.thermal_cap_dwell_ms = 0;
     c.boot_args = off.boot_args.clone();
     assert_eq!(c, off);
@@ -1570,8 +1691,17 @@ fn host_device() {
     assert_eq!(c.session_mode, SessionMode::Takeover);
     assert!(c.touch_exclusive);
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms, c.sensors_hz), (Some(448), 120_000, 20));
+    // hz=60 and One UI's CPU ceilings (YMGPwcca/OneiOS integration/sm8850-upstream, the SM-S948B sessions of 2026-12-07).
+    assert!(c.hz == 60 && c.clocks_top_oneui);
+    assert_eq!(c.gpu_level, GpuLevel::Deadline);
+    assert!(c.s26_gpu_refresh_budget && c.s26_gpu_blob_prep);
+    let fallback = rig
+        .finish_sets(Some(&props), None, &["gpu-level=hold", "s26-gpu-refresh-budget=0", "s26-gpu-blob-prep=0"])
+        .unwrap();
+    assert_eq!(fallback.gpu_level, GpuLevel::Hold);
+    assert!(!fallback.s26_gpu_refresh_budget && !fallback.s26_gpu_blob_prep);
     assert!(
-        c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000")
+        c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, hz=60, clocks-top=oneui")
             && c.host_line.contains("ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"),
         "{}",
         c.host_line
@@ -1582,11 +1712,15 @@ fn host_device() {
     c.touch_exclusive = false;
     c.display_ack_send = false;
     c.gpu_level = GpuLevel::Deadline;
+    c.s26_gpu_refresh_budget = false;
+    c.s26_gpu_blob_prep = false;
     c.gpu_anim_hold_ms = 0;
     c.cpu_ui_hold_ms = 0;
     c.sensors_hz = 50;
     c.ram_session_reserve = off.ram_session_reserve;
     c.ram_fit = off.ram_fit;
+    c.hz = off.hz;
+    c.clocks_top_oneui = false;
     c.thermal_cap_uclamp_max = None;
     c.thermal_cap_dwell_ms = 0;
     c.boot_args = off.boot_args.clone();
@@ -1595,6 +1729,7 @@ fn host_device() {
     let props = host_props(&dir, "s26", "SC-51G", "SM8850");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s26") && c.panel_fallback == Some(PanelMode { width: 1080, height: 2340, hz: 120 }));
+    assert!(!c.s26_gpu_refresh_budget && !c.s26_gpu_blob_prep);
     assert_eq!((c.width, c.height, c.scale, c.hz), (1179, 2556, 3, 120));
     assert_eq!((c.artwork_subtype, c.corner_radius), (2556, 39));
     assert_eq!(c.session_mode, SessionMode::Takeover);
@@ -1606,10 +1741,18 @@ fn host_device() {
     assert_eq!(c.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Treble);
     assert!(!c.hw.fallback_allowed());
     assert_eq!((c.wifi_cell_if_no_wifi, c.cell_iradio), (Some(true), Some(true)));
-    assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms, c.sensors_hz), (Some(448), 120_000, 20));
+    assert_eq!(c.gpu_level, GpuLevel::Deadline);
+    assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (400, 100, 20));
+    assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(320), 60_000));
+    assert!(!c.clocks_top_oneui);
+    assert!(
+        c.boot_args.contains("com.apple.biomed,com.apple.modelcatalogd,com.apple.analyticsd,")
+            && c.boot_args.contains("com.apple.spotlightknowledged.updater,com.apple.tipsd,")
+            && c.boot_args.contains("oneios-fault-around=8")
+    );
     assert!(
         c.host_line.contains("; defaults: panel-fallback=1080x2340@120, width=1179, height=2556, scale=3, hz=120, artwork-subtype=2556, corner-radius=39, encoder=auto, session-mode=takeover")
-            && c.host_line.contains("hw-backend-haptics=treble, wifi-cell-if-no-wifi=1, cell-iradio=1")
+            && c.host_line.contains("hw-backend-haptics=treble, wifi-cell-if-no-wifi=1, cell-iradio=1, gpu-level=deadline, gpu-anim-hold-ms=400, cpu-ui-hold-ms=100, sensors-hz=20, thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=60000")
             && c.host_line.contains("ONEIOS_BRIGHT_MAX=2300, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"),
         "{}",
         c.host_line
@@ -1796,6 +1939,45 @@ fn host_info_line(rig: &HostRig, props: &str, device: Option<&str>) -> String {
         Ok(Some(Ok(line))) => line,
         _ => "refused".to_owned(),
     }
+}
+
+/// Every host row leaves room in the current kernel command line for the session's arguments and one diagnostic
+/// switch. The tail mirrors the 2026-12-07 SM-S938B v0.1.64 session (issue #121). That session nearly filled the legacy
+/// 1024-byte buffer; the current hosted kernel supports 4096 bytes and legacy trimming has its own tests.
+#[test]
+fn host_rows_leave_boot_args_room() {
+    const SWITCH_ROOM: usize = 40;
+    let dir = testdir("host-room");
+    let image = image_set(&dir, "host-image");
+    let root = dir.join("host-root");
+    fs::create_dir_all(&root).unwrap();
+    let meminfo = dir.join("host-meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: root.to_str().unwrap().into() };
+    for entry in bhw::host_table() {
+        let c = rig.finish(None, Some(entry.name), None).unwrap();
+        let mut args = c.boot_args.clone();
+        timebase_boot_arg(&mut args, BOOT_ARGS_SIZE, 19_200_000).unwrap();
+        let mode = c.display_mode(None);
+        display_boot_args(&mut args, BOOT_ARGS_SIZE, c.scale, mode.hz, c.display_format, c.display_ack_send).unwrap();
+        add_boot_args(
+            &mut args,
+            BOOT_ARGS_SIZE,
+            "oneios-pen=1 oneios-motion=15 oneios-als-spu=1 oneios-audio-latency=682 droidvm-vt-paravirt=1",
+        )
+        .unwrap();
+        for daemon in ["wifip2pd", "airplayd", "cameracaptured"] {
+            boot_args_hide_vmm_add(&mut args, BOOT_ARGS_SIZE, daemon).unwrap();
+        }
+        assert!(
+            args.len() + 1 + SWITCH_ROOM < BOOT_ARGS_SIZE,
+            "{}: {} of {} bytes with the session's words, under {SWITCH_ROOM} left for a test boot's switch: {args}",
+            entry.name,
+            args.len(),
+            BOOT_ARGS_SIZE - 1
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2023,11 +2205,11 @@ fn session_mode() {
     );
     assert_eq!(
         host_info_line(&rig, &s26, None),
-        "host-info: device=galaxy-s26-ultra takeover=yes (matched by ro.product.model=SM-S948B)"
+        "host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S948B)"
     );
     assert_eq!(
         host_info_line(&rig, &s25u, None),
-        "host-info: device=galaxy-s25-ultra takeover=yes (matched by ro.product.model=SM-S938B)"
+        "host-info: device=galaxy-s25-ultra takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S938B)"
     );
     assert_eq!(
         host_info_line(&rig, &s25, None),
@@ -2051,7 +2233,7 @@ fn session_mode() {
         .starts_with("host-info: device=none takeover=no (host-device=none: detection off; read: "));
     assert_eq!(
         host_info_line(&rig, &pixel, Some("galaxy-s26-ultra")),
-        "host-info: device=galaxy-s26-ultra takeover=yes (host-device=galaxy-s26-ultra (forced))"
+        "host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui (host-device=galaxy-s26-ultra (forced))"
     );
     assert_eq!(host_info_line(&rig, &s24, Some("pixel-11")), "refused");
     let missing = dir.join("no-such.props");
@@ -2125,6 +2307,7 @@ fn the_switches() {
         ("memory-class", ""),
         ("memory-class", " 6"),
         ("brightness-hold-off", "on"),
+        ("clocks-top", "top"),
         ("haptic-min-intensity", "1001"),
         ("haptic-min-intensity", "-1"),
     ] {
@@ -2147,7 +2330,10 @@ fn the_switches() {
         ),
         "{line}"
     );
-    assert!(line.contains(" memory-class=auto brightness-hold-off=1 haptic-min-intensity=150 "), "{line}");
+    assert!(
+        line.contains(" memory-class=auto brightness-hold-off=1 clocks-top=hardware haptic-min-intensity=150 "),
+        "{line}"
+    );
     // Each kernel switch by its key (orumanayurpanjayat-ux/OneiOS 0f57b388): a new switch placed between two others
     // in the summary does not break this check; their order is still checked by the "not at the default" list below.
     for (key, value) in [
@@ -2208,13 +2394,13 @@ fn the_switches() {
     // sensors-als (2026-11-25): the hub's switches after decoder-codecs, then the opt-in conf switches, then the guest's two before oneios-wifi-rssi
     let mut s = Config::default();
     assert!(s.switches_line().contains(
-        " decoder-codecs=h264,hevc,vp9,av1 astc=1 sensors=auto sensors-hz=50 sensors-light=auto product-id=auto memory-class=off brightness-hold-off=0 haptic-min-intensity=0 oneios-motion=0 oneios-als-spu=0 oneios-wifi-rssi=1 "
+        " decoder-codecs=h264,hevc,vp9,av1 astc=1 sensors=auto sensors-hz=50 sensors-light=auto product-id=auto memory-class=off brightness-hold-off=0 clocks-top=hardware haptic-min-intensity=0 oneios-motion=0 oneios-als-spu=0 oneios-wifi-rssi=1 "
     ));
     assert!(s.set("sensors", "ssc").is_ok() && s.set("sensors-light", "1").is_ok());
     s.boot_args = "oneios-motion=15 oneios-als-spu=1".into();
     let line = s.switches_line();
     assert!(
-        line.contains(" sensors=ssc sensors-hz=50 sensors-light=1 product-id=auto memory-class=off brightness-hold-off=0 haptic-min-intensity=0 oneios-motion=15 oneios-als-spu=1 "),
+        line.contains(" sensors=ssc sensors-hz=50 sensors-light=1 product-id=auto memory-class=off brightness-hold-off=0 clocks-top=hardware haptic-min-intensity=0 oneios-motion=15 oneios-als-spu=1 "),
         "{line}"
     );
     assert!(line.ends_with("not at the default: sensors sensors-light oneios-motion oneios-als-spu"), "{line}");
@@ -3471,4 +3657,42 @@ fn wifi_and_gpu_level_device_defaults() {
     let s24_deadline = rig.finish(Some(&props), None, Some("gpu-level=deadline")).unwrap();
     assert_eq!(s24_deadline.gpu_level, GpuLevel::Deadline);
     let _ = fs::remove_dir_all(&dir);
+}
+
+// Kernel patch 0130 (2026-12-08): a kernel without it takes 1023 bytes; labels go from the end of the last
+// oneios-disable-jobs-add= list until the line fits, then the word; a line that still does not fit is refused.
+#[test]
+fn old_kernel_line() {
+    assert_eq!(BOOT_ARGS_SIZE, 4 * BOOT_ARGS_SIZE_OLD_KERNEL);
+    let mut short = "-v oneios-disable-jobs-add=a,b".to_string();
+    assert_eq!(fit_old_kernel(&mut short, 1024), Ok(vec![]));
+    assert_eq!(short, "-v oneios-disable-jobs-add=a,b");
+    // 34 bytes: "-v oneios-disable-jobs-add=aa,bb x"
+    let mut args = "-v oneios-disable-jobs-add=aa,bb x".to_string();
+    assert_eq!(fit_old_kernel(&mut args, 34), Ok(vec!["bb".to_string()]));
+    assert_eq!(args, "-v oneios-disable-jobs-add=aa x");
+    let mut args = "-v oneios-disable-jobs-add=aa,bb x".to_string();
+    assert_eq!(fit_old_kernel(&mut args, 30), Ok(vec!["aa".to_string(), "bb".to_string()]));
+    assert_eq!(args, "-v x");
+    let mut args = "-v oneios-disable-jobs-add=aa,bb x".to_string();
+    assert_eq!(fit_old_kernel(&mut args, 4), Err(NoRoom));
+    let mut none = "x".repeat(1024);
+    assert_eq!(fit_old_kernel(&mut none, 1024), Err(NoRoom));
+    // the S25 Ultra's row on an older kernel: its added jobs go first, never another switch
+    let mut s25u = format!("{} oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.biomed", "y".repeat(990));
+    let dropped = fit_old_kernel(&mut s25u, 1024).unwrap();
+    assert_eq!(dropped, ["com.apple.PerfPowerServices", "com.apple.biomed"]);
+    assert_eq!(s25u, "y".repeat(990));
+}
+
+#[test]
+fn s26_gpu_experiments_are_explicit() {
+    let mut c = Config::new();
+    assert!(!c.s26_gpu_refresh_budget && !c.s26_gpu_blob_prep);
+    c.set("s26-gpu-refresh-budget", "1").unwrap();
+    assert!(c.s26_gpu_refresh_budget && !c.s26_gpu_blob_prep);
+    c.set("s26-gpu-blob-prep", "1").unwrap();
+    assert!(c.s26_gpu_refresh_budget && c.s26_gpu_blob_prep);
+    c.set("s26-gpu-refresh-budget", "0").unwrap();
+    assert!(!c.s26_gpu_refresh_budget && c.s26_gpu_blob_prep);
 }

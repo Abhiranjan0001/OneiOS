@@ -26,7 +26,10 @@ fn the_table() {
     // every text and name compiles, and the names are one word each and differ
     Counter::new(0).unwrap();
     let names: Vec<&str> = KINDS.iter().map(|k| k.name).collect();
-    assert_eq!(names, ["hangs", "watchdog", "xpc-timeouts", "jetsam", "crashes", "stuck-idle", "encode-fail", "audio", "sensors"]);
+    assert_eq!(
+        names,
+        ["hangs", "watchdog", "xpc-timeouts", "jetsam", "crashes", "stuck-idle", "encode-fail", "audio", "sensors"]
+    );
     for kind in KINDS {
         assert!(!kind.texts.is_empty() && !kind.what.is_empty() && !kind.name.contains(' '), "{}", kind.name);
         // a kind filed by the name in its lines needs a way to find it; one filed by the logger that also names
@@ -88,7 +91,10 @@ fn the_fixture() {
     assert_eq!(counts(&encode.names), [("kCMBaseObjectError_UnsupportedOperation [-12782]", 2), ("-16993", 1)]);
 
     // the first and last line of a kind, and its examples (two were asked for)
-    assert_eq!((time_text(hangs.first), time_text(hangs.last)), ("2026-11-15 09:00:10.000000Z".to_string(), "2026-11-15 09:01:26.000000Z".to_string()));
+    assert_eq!(
+        (time_text(hangs.first), time_text(hangs.last)),
+        ("2026-11-15 09:00:10.000000Z".to_string(), "2026-11-15 09:01:26.000000Z".to_string())
+    );
     assert_eq!(hangs.examples.len(), 2);
     assert_eq!(hangs.examples[0], "2026-11-15 09:00:10.000000Z Preferences[512] Default [com.apple.hangtracer:] Hang detected: 0.52s (always-on hang reporting)");
 }
@@ -167,7 +173,10 @@ fn the_text_form() {
             ("launchd", ""),
         ]
     );
-    assert!(!head.is_match("its second line: Hang detected: 1.25s") && !head.is_match("2026-11-15 09:02:13 launchd[1] Default no Z"));
+    assert!(
+        !head.is_match("its second line: Hang detected: 1.25s")
+            && !head.is_match("2026-11-15 09:02:13 launchd[1] Default no Z")
+    );
     // the subsystem of an entry is not taken for the name in its line
     let r = report("2026-11-15 09:03:12.000000Z Preferences[512] Error [com.apple.example:client] XPC timeout\n");
     assert!(kind(&r, "xpc-timeouts").all.count == 1 && kind(&r, "xpc-timeouts").names.is_empty());
@@ -187,7 +196,10 @@ fn the_sources() {
     assert_eq!((r.entries, kind(&r, "hangs").all.count), (42, 8));
     assert!(read(text, &How::default(), "all", 0).is_ok());
     let e = read(text, &How::default(), "9A6A", 0).err().unwrap().to_string();
-    assert!(e.ends_with("a text file names no boots; choose the boot when the file is written (ioslog show --boot 9A6A)"), "{e}");
+    assert!(
+        e.ends_with("a text file names no boots; choose the boot when the file is written (ioslog show --boot 9A6A)"),
+        "{e}"
+    );
     // a file that is neither is the image reader's to refuse
     let other = dir.join("other.img");
     std::fs::write(&other, b"first block").unwrap();
@@ -196,10 +208,15 @@ fn the_sources() {
     let out = dir.join("ioslog-health.txt");
     let lines = write(text, &out).unwrap();
     assert_eq!(lines.len(), 1 + KINDS.len());
-    assert!(lines[0].ends_with("42 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)") && lines[1].starts_with("hangs              8  109.7 s in all"));
+    assert!(
+        lines[0].ends_with("42 entries, from 2026-11-15 09:00:00.000000Z to 2026-11-15 09:10:00.000000Z (600 s)")
+            && lines[1].starts_with("hangs              8  109.7 s in all")
+    );
     let saved = std::fs::read_to_string(&out).unwrap();
     assert_eq!(summary_of(&saved), lines[1..]);
-    assert!(saved.contains("\n    texts: initial call 2 (SpringBoard 2), default 1 (SpringBoard 1), timeout 1 (Preferences 1)\n"));
+    assert!(saved.contains(
+        "\n    texts: initial call 2 (SpringBoard 2), default 1 (SpringBoard 1), timeout 1 (Preferences 1)\n"
+    ));
     // without SOURCE: the stage's own store
     let stage = dir.join("stage");
     let e = staged(stage.to_str().unwrap()).err().unwrap().to_string();
@@ -219,9 +236,40 @@ fn command_line() {
     }
     let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("health").chain(args.iter().copied()));
     let plain = parse(&[]).unwrap().args;
-    assert!(plain.source.is_none() && plain.boot == "last" && plain.top == TOP && plain.examples == EXAMPLES && !plain.detail && plain.stage == "/data/local/tmp/oneios");
-    let all = parse(&["data.img", "--boot", "all", "--top", "10", "--detail", "--examples", "0", "-o", "h.txt", "--volume", "Data", "--stage", "/tmp/s"]).unwrap().args;
-    assert!(all.source.as_deref() == Some("data.img") && all.boot == "all" && all.top == 10 && all.detail && all.examples == 0 && all.output.is_some());
+    assert!(
+        plain.source.is_none()
+            && plain.boot == "last"
+            && plain.top == TOP
+            && plain.examples == EXAMPLES
+            && !plain.detail
+            && plain.stage == "/data/local/tmp/oneios"
+    );
+    let all = parse(&[
+        "data.img",
+        "--boot",
+        "all",
+        "--top",
+        "10",
+        "--detail",
+        "--examples",
+        "0",
+        "-o",
+        "h.txt",
+        "--volume",
+        "Data",
+        "--stage",
+        "/tmp/s",
+    ])
+    .unwrap()
+    .args;
+    assert!(
+        all.source.as_deref() == Some("data.img")
+            && all.boot == "all"
+            && all.top == 10
+            && all.detail
+            && all.examples == 0
+            && all.output.is_some()
+    );
     assert!(parse(&["a", "b"]).is_err() && parse(&["--top", "x"]).is_err());
 }
 
@@ -242,14 +290,23 @@ fn audio_start() {
     let audio = kind(&r, "audio");
     assert_eq!(audio.texts, [0, 1, 1, 1, 1, 2]);
     assert_eq!(counts(&audio.loggers), [("audiomxd", 6)]);
-    assert_eq!(counts(&audio.names), [("RoutingSettings_N71.cpp:1196", 1), ("webcamRecordingDSPList && \"Need valid DSPConfig for webcam recording\"", 1)]);
+    assert_eq!(
+        counts(&audio.names),
+        [
+            ("RoutingSettings_N71.cpp:1196", 1),
+            ("webcamRecordingDSPList && \"Need valid DSPConfig for webcam recording\"", 1)
+        ]
+    );
     // a good start (s9b, 2026-11-22): `started` 1, and `VA Init Status: 0` is not a failure
     let r = report(concat!(
         "2026-11-22 17:54:43.249503Z audiomxd[103] Default [com.apple.coreaudio:va_vaplug]    VirtualAudio_PlugIn.mm:2021  ***** Beginning Deferred Initialization *****\n",
         "2026-11-22 17:54:43.274267Z audiomxd[103] Default [com.apple.coreaudio:va_vaplug]    VirtualAudio_PlugIn.mm:2197  ***** Ending Deferred Initialization *****\n",
         "2026-11-22 17:54:43.274282Z audiomxd[103] Default [com.apple.coreaudio:va_vaplug]    VirtualAudio_PlugIn.mm:2220  VA Init Status: 0\n",
     ));
-    assert_eq!(r.line(kind(&r, "audio"), TOP), "audio              1  started 1, webcam 0, failed at 0, failed 0, status 0, not ready 0; audiomxd 1");
+    assert_eq!(
+        r.line(kind(&r, "audio"), TOP),
+        "audio              1  started 1, webcam 0, failed at 0, failed 0, status 0, not ready 0; audiomxd 1"
+    );
 }
 
 #[test]

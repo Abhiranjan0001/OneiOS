@@ -745,3 +745,7 @@
 # and container dir seeding, plus bounded __mac_syscall ENOTSUP (45) diagnostics (oneios-mac-enotsup=0 opt-out).
 # README.md, "0129".
 0129-container-map-and-dataprotect.patch
+# 0130 (2026-12-08): a 4096-byte boot-args line (BOOT_LINE_LENGTH under XNU_HOSTED, 4x 1024) and the exported
+# oneios_boot_line_length xnuhost checks before it writes boot_args; an older kernel keeps the 1024-byte layout. Room for
+# the S25 Ultra's longer job list. README.md, "0130".
+0130-boot-line-4096.patch

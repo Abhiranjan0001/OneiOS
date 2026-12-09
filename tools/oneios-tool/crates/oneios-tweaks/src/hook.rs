@@ -83,8 +83,14 @@ impl Hook {
         let (data, overlay) = (need("ONEIOS_DATA")?, need("ONEIOS_OVERLAY")?);
         // (ONEIOS_OS_IMAGE: this tool's own addition, the image instead of a mount)
         let os_image = env("ONEIOS_OS_IMAGE").filter(|s| !s.is_empty()).map(PathBuf::from);
-        let os_root = if os_image.is_some() { env("ONEIOS_OS_ROOT").map(PathBuf::from).unwrap_or_default() } else { need("ONEIOS_OS_ROOT")? };
-        let given = |k: &str, default: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| repo.map(|r| r.join(default)));
+        let os_root = if os_image.is_some() {
+            env("ONEIOS_OS_ROOT").map(PathBuf::from).unwrap_or_default()
+        } else {
+            need("ONEIOS_OS_ROOT")?
+        };
+        let given = |k: &str, default: &str| {
+            env(k).filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| repo.map(|r| r.join(default)))
+        };
         let args = match env("ONEIOS_ROOTTWEAK_ARGS") {
             Some(text) => crate::shlex::split(&text).map_err(|e| Refused(format!("ONEIOS_ROOTTWEAK_ARGS: {e}")))?,
             None => Vec::new(),
@@ -162,7 +168,9 @@ fn check_metal_target(h: &Hook) -> Result<()> {
     };
     let (Some(device), Some(build)) = (h.device.as_deref(), h.build.as_deref()) else {
         if required {
-            bail!(Refused("image-hook: cannot verify the S24 Ultra Metal target without ONEIOS_DEVICE and ONEIOS_BUILD".into()));
+            bail!(Refused(
+                "image-hook: cannot verify the S24 Ultra Metal target without ONEIOS_DEVICE and ONEIOS_BUILD".into()
+            ));
         }
         return Ok(());
     };
@@ -234,13 +242,16 @@ pub fn run_hook(h: &Hook) -> Result<HookDone> {
     let mut first_start = None;
     if let Some(seed_tool) = h.helpers.as_ref().map(|d| d.join("oneios-seed")).filter(|p| is_file(p)) {
         let binary = std::fs::read(&seed_tool).with_context(|| seed_tool.display().to_string())?;
-        let slices = macho::describe(&binary).map_err(|e| Refused(format!("image-hook: {}: {e}; the guest runs only signed code", seed_tool.display())))?;
+        let slices = macho::describe(&binary).map_err(|e| {
+            Refused(format!("image-hook: {}: {e}; the guest runs only signed code", seed_tool.display()))
+        })?;
         std::fs::create_dir_all(out.join("bin"))?;
         let dest = out.join("bin").join("oneios-seed");
         write_file(&dest, &binary)?;
         std::fs::set_permissions(&dest, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
         let mut trust = json::load(&trust_path)?;
-        let mut files: Vec<Value> = trust.get("files").and_then(Value::as_list).map(<[Value]>::to_vec).unwrap_or_default();
+        let mut files: Vec<Value> =
+            trust.get("files").and_then(Value::as_list).map(<[Value]>::to_vec).unwrap_or_default();
         for s in &slices {
             files.push(crate::trust_entry("overlay/userland/bin/oneios-seed", s, &[]));
         }
@@ -267,10 +278,20 @@ pub fn run_hook(h: &Hook) -> Result<HookDone> {
                 let trust = json::load(&trust_path)?;
                 let contract = json::load(out.join("boot-contract.json"))?;
                 let placed = contract.get("metal").is_some();
-                let built_hashes = built.get("cdhashes").cloned().ok_or_else(|| Refused(format!("{}: no \"cdhashes\"", record.display())))?;
+                let built_hashes = built
+                    .get("cdhashes")
+                    .cloned()
+                    .ok_or_else(|| Refused(format!("{}: no \"cdhashes\"", record.display())))?;
                 if placed {
-                    let have: std::collections::BTreeSet<String> = trust.get("cdhashes").and_then(Value::as_list).unwrap_or(&[]).iter().map(str_value).collect();
-                    let mut missing: Vec<String> = built_hashes.as_list().unwrap_or(&[]).iter().map(str_value).filter(|c| !have.contains(c)).collect();
+                    let have: std::collections::BTreeSet<String> =
+                        trust.get("cdhashes").and_then(Value::as_list).unwrap_or(&[]).iter().map(str_value).collect();
+                    let mut missing: Vec<String> = built_hashes
+                        .as_list()
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(str_value)
+                        .filter(|c| !have.contains(c))
+                        .collect();
                     missing.sort();
                     missing.dedup();
                     if !missing.is_empty() {
@@ -282,7 +303,9 @@ pub fn run_hook(h: &Hook) -> Result<HookDone> {
                     }
                 }
                 let sdk = match built.get("sdk") {
-                    Some(s) if oneios_common::pyrepr::truthy(Some(s)) => s.get("version").cloned().unwrap_or(Value::Null),
+                    Some(s) if oneios_common::pyrepr::truthy(Some(s)) => {
+                        s.get("version").cloned().unwrap_or(Value::Null)
+                    }
                     _ => Value::Null,
                 };
                 let mut m = Value::dict();
@@ -313,9 +336,18 @@ pub fn run_hook(h: &Hook) -> Result<HookDone> {
     let trust = json::load(&trust_path)?;
     let results = report_json.get("results").and_then(Value::as_list).unwrap_or(&[]).to_vec();
     let field = |r: &Value, k: &str| r.get(k).map(str_value).unwrap_or_default();
-    let off: Vec<String> = results.iter().filter(|r| field(r, "state") == "off").map(|r| format!("{}: {}", field(r, "item"), field(r, "note"))).collect();
-    let not_found: Vec<String> = results.iter().filter(|r| field(r, "state") == "not-found").map(|r| field(r, "item")).collect();
-    let disabled_jobs = contract.get("launch_policy").and_then(|l| l.get("disable_jobs")).and_then(Value::as_list).map_or(0, <[Value]>::len);
+    let off: Vec<String> = results
+        .iter()
+        .filter(|r| field(r, "state") == "off")
+        .map(|r| format!("{}: {}", field(r, "item"), field(r, "note")))
+        .collect();
+    let not_found: Vec<String> =
+        results.iter().filter(|r| field(r, "state") == "not-found").map(|r| field(r, "item")).collect();
+    let disabled_jobs = contract
+        .get("launch_policy")
+        .and_then(|l| l.get("disable_jobs"))
+        .and_then(Value::as_list)
+        .map_or(0, <[Value]>::len);
     let owner_cdhashes = trust.get("cdhashes").and_then(Value::as_list).map_or(0, <[Value]>::len);
     let mut info = Value::dict();
     info.set("tool", "oneios-tool image tweaks");
@@ -333,5 +365,15 @@ pub fn run_hook(h: &Hook) -> Result<HookDone> {
     if let Some(path) = &h.info {
         write_file(path, json::dumps(&info, Some(2), false).as_bytes())?;
     }
-    Ok(HookDone { build, report, out, disabled_jobs, owner_cdhashes, first_start_unpacker: first_start, off, not_found, info })
+    Ok(HookDone {
+        build,
+        report,
+        out,
+        disabled_jobs,
+        owner_cdhashes,
+        first_start_unpacker: first_start,
+        off,
+        not_found,
+        info,
+    })
 }

@@ -7,8 +7,8 @@
 //! `internal/sap/assets` uses.
 
 use flate2::read::ZlibDecoder;
-use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
+use quick_xml::Reader as XmlReader;
 use std::io::{self, Read, Seek, SeekFrom};
 
 const XAR_MAGIC: &[u8; 4] = b"xar!";
@@ -133,13 +133,15 @@ fn parse_toc(xml: &[u8]) -> io::Result<Vec<XarFile>> {
                 if in_name {
                     name.push_str(&text);
                 } else if in_offset {
-                    offset = text.trim().parse().map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "XAR TOC offset not a number")
-                    })?;
+                    offset = text
+                        .trim()
+                        .parse()
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "XAR TOC offset not a number"))?;
                 } else if in_length {
-                    length = text.trim().parse().map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "XAR TOC length not a number")
-                    })?;
+                    length = text
+                        .trim()
+                        .parse()
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "XAR TOC length not a number"))?;
                 }
             }
             Ok(Event::End(e)) => {

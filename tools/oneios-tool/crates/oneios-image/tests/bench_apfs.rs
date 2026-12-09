@@ -28,15 +28,8 @@ const UF_COMPRESSED: u32 = 0x20;
 
 /// Apple's canonical kind-4 resource map (matching `apfs/decmpfs.rs`).
 const APPLE_MAP: [u8; 50] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0,
-    0x00, 0x1c, 0x00, 0x32,
-    0x00, 0x00,
-    b'c', b'm', b'p', b'f', 0x00, 0x00,
-    0x00, 0x0a,
-    0x00, 0x01, 0xff, 0xff,
-    0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x1c, 0x00, 0x32, 0x00, 0x00, b'c',
+    b'm', b'p', b'f', 0x00, 0x00, 0x00, 0x0a, 0x00, 0x01, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
 fn put(d: &mut [u8], at: usize, bytes: &[u8]) {
@@ -223,7 +216,15 @@ fn inode(parent: u64, oid: u64, mode: u16, bsd_flags: u32, name: &str, size: Opt
         values.resize(values.len() + (8 - d.len() % 8) % 8, 0);
     }
     let mut out = Vec::new();
-    for v in [parent, oid, 1_700_000_000_000_000_000u64, 1_700_000_000_000_000_000, 1_700_000_000_000_000_000, 1_700_000_000_000_000_000, 0x8000] {
+    for v in [
+        parent,
+        oid,
+        1_700_000_000_000_000_000u64,
+        1_700_000_000_000_000_000,
+        1_700_000_000_000_000_000,
+        1_700_000_000_000_000_000,
+        0x8000,
+    ] {
         out.extend_from_slice(&v.to_le_bytes());
     }
     let is_dir = mode & 0o170000 == 0o040000;
@@ -328,7 +329,12 @@ fn build_apple_fork_128k(seed: u8) -> Vec<u8> {
     fork
 }
 
-fn build_bench_apfs_image(out: &Path, dirs: usize, files_per_dir: usize, compressed_every: usize) -> (usize, usize, u64) {
+fn build_bench_apfs_image(
+    out: &Path,
+    dirs: usize,
+    files_per_dir: usize,
+    compressed_every: usize,
+) -> (usize, usize, u64) {
     let mut image = Image { data: Vec::new(), objects: Vec::new() };
     image.alloc(1); // block 0
     let desc = image.alloc(4);
@@ -360,7 +366,13 @@ fn build_bench_apfs_image(out: &Path, dirs: usize, files_per_dir: usize, compres
         ids += 1;
         let dir_name = format!("dir_{d:02}");
         records.push(drec(2, &dir_name, dir_oid, 4));
-        records.push((dir_oid, 3, Vec::new(), Vec::new(), inode(2, dir_oid, 0o40755, 0, &dir_name, None, files_per_dir as i32)));
+        records.push((
+            dir_oid,
+            3,
+            Vec::new(),
+            Vec::new(),
+            inode(2, dir_oid, 0o40755, 0, &dir_name, None, files_per_dir as i32),
+        ));
 
         for f in 0..files_per_dir {
             let file_oid = ids;
@@ -380,7 +392,13 @@ fn build_bench_apfs_image(out: &Path, dirs: usize, files_per_dir: usize, compres
                 let nblocks = fork.len().div_ceil(BLOCK);
                 let phys = image.alloc(nblocks);
                 put(&mut image.data, phys * BLOCK, fork);
-                records.push((file_oid, 3, Vec::new(), Vec::new(), inode(dir_oid, file_oid, 0o100644, UF_COMPRESSED, &fname, None, 0)));
+                records.push((
+                    file_oid,
+                    3,
+                    Vec::new(),
+                    Vec::new(),
+                    inode(dir_oid, file_oid, 0o100644, UF_COMPRESSED, &fname, None, 0),
+                ));
                 records.push(xattr_inline(file_oid, "com.apple.decmpfs", &decmpfs_attr));
                 records.push(xattr_dstream(file_oid, "com.apple.ResourceFork", stream_oid, fork.len() as u64));
                 records.push(extent(stream_oid, 0, phys, nblocks));
@@ -388,7 +406,13 @@ fn build_bench_apfs_image(out: &Path, dirs: usize, files_per_dir: usize, compres
                 uncompressed_bytes += plain_payload.len() as u64;
                 let phys = image.alloc(1);
                 put(&mut image.data, phys * BLOCK, &plain_payload);
-                records.push((file_oid, 3, Vec::new(), Vec::new(), inode(dir_oid, file_oid, 0o100644, 0, &fname, Some(plain_payload.len() as u64), 0)));
+                records.push((
+                    file_oid,
+                    3,
+                    Vec::new(),
+                    Vec::new(),
+                    inode(dir_oid, file_oid, 0o100644, 0, &fname, Some(plain_payload.len() as u64), 0),
+                ));
                 records.push(extent(file_oid, 0, phys, 1));
             }
         }

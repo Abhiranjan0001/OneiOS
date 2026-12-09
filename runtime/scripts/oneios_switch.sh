@@ -556,6 +556,19 @@ check_list() {
 # zones, trips and cooling devices are never written: they, LMh and xnuhost's own
 # thermal step (OneiOS runtime/bridges/thermal) cap the session. Nothing under
 # /sys/power.
+# clocks-top= (OneiOS runtime/xnuhost: xnuhost.conf, else the phone's host row, else hardware), read from
+# xnuhost --host-info:
+#   hardware: One UI's CPU caps are lifted to the hardware's top for the session (every phone before 2026-12-08);
+#   oneui: each policy's scaling_max_freq and Samsung's cpufreq_max_limit stay at One UI's values at the switch (the
+#   S25 Ultra's row: issue 121's v0.1.64 sessions ran its prime pair at 4.47 GHz where One UI held 3.28, the case to
+#   55.7 C). The floors (scaling_min_freq, cpufreq_min_limit) and the GPU are lifted in both. The Android takeover's
+#   cell cap scales from what is written here (its top: the third column of control/base/clocks).
+CLOCKS_TOP=hardware
+clocks_top_pick() { # <xnuhost to ask>
+    ci=$("$1" --host-info $(for f in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do [ -f "$f" ] && echo "--config $f"; done) 2>/dev/null </dev/null | grep -m1 '^host-info: ')
+    case "$ci" in *" clocks-top=oneui "*) CLOCKS_TOP=oneui ;; *) CLOCKS_TOP=hardware ;; esac
+    echo "CPU clock ceiling: clocks-top=$CLOCKS_TOP (${ci:-no answer from xnuhost --host-info: hardware})"
+}
 clock_top() { # <list of numbers>: the largest
     awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/ && $i + 0 > m) m = $i + 0 } END { if (m) print m }'
 }
@@ -568,7 +581,14 @@ clocks_save() {
     # put back last.
     for n in cpufreq_max_limit cpufreq_min_limit; do
         v=$(cat "$T/sys/devices/system/cpu/cpufreq_limit/$n" 2>/dev/null)
-        case "${v#-}" in ''|*[!0-9]*) ;; *) echo "/sys/devices/system/cpu/cpufreq_limit/$n $v -1" >> "$out" ;; esac
+        # oneui keeps Samsung's one ceiling for every cluster too (released, -1, as the policies' are lifted, when it
+        # is under 60 % of the fastest cluster's top: see the policies below).
+        nv=-1
+        if [ "$CLOCKS_TOP:$n" = oneui:cpufreq_max_limit ] && [ "${v#-}" = "$v" ]; then
+            ftop=$(cat "$T"/sys/devices/system/cpu/cpufreq/policy*/cpuinfo_max_freq 2>/dev/null | clock_top)
+            [ -z "$ftop" ] || [ "$v" -lt $((ftop / 100 * 60)) ] || nv=$v
+        fi
+        case "${v#-}" in ''|*[!0-9]*) ;; *) echo "/sys/devices/system/cpu/cpufreq_limit/$n $v $nv" >> "$out" ;; esac
     done
     for pol in "$T"/sys/devices/system/cpu/cpufreq/policy*; do
         [ -d "$pol" ] || continue
@@ -576,7 +596,12 @@ clocks_save() {
         mn=$(cat "$pol/scaling_min_freq" 2>/dev/null); mx=$(cat "$pol/scaling_max_freq" 2>/dev/null)
         case "$lo$hi$mn$mx" in ''|*[!0-9]*) continue ;; esac
         echo "${pol#"$T"}/scaling_min_freq $mn $lo" >> "$out"
-        echo "${pol#"$T"}/scaling_max_freq $mx $hi" >> "$out"
+        top=$hi
+        # oneui: One UI's ceiling, never above the hardware's or under 60 % of it (a warm One UI's 1.7-2.0 GHz caps,
+        # docs/hardware.md 7d, would otherwise hold the whole session there).
+        [ "$CLOCKS_TOP" != oneui ] || [ "$mx" -ge "$hi" ] || top=$mx
+        [ "$top" -ge $((hi / 100 * 60)) ] || top=$((hi / 100 * 60))
+        echo "${pol#"$T"}/scaling_max_freq $mx $top" >> "$out"
     done
     # 2>/dev/null before the <: the shell opens the redirections in order, and a node the phone does not have
     # (no KGSL on the Galaxy A56, issue 73) printed "can't open ..." into switch.log on every switch.
@@ -902,6 +927,7 @@ case "$MODE" in
     --clocks-save|--clocks-tops)
         # The tests' way in (OneiosScriptTest, against a fake sysfs): the same two steps the session takes.
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        CLOCKS_TOP=${ONEIOS_TEST_CLOCKS_TOP:-hardware}
         mkdir -p "$CTL/base"
         if [ "$MODE" = --clocks-save ]; then clocks_save; else clocks_tops; fi
         exit 0 ;;
@@ -1015,7 +1041,8 @@ case "$MODE" in
     --usb-watch)
         # The session's USB watcher, started once One UI's framework is stopped
         # (above, "USB AND ADB DURING A SESSION"); its lines go to control/usb.log.
-        # Every 3 s it reads the gadget and logs it when it changed. A cable that
+        # Every 3 s it checks the cable; the full gadget state is sampled when the cable
+        # changes and every tenth poll (nominally 30 s), and logged only when different. A cable that
         # is not online (usb/online not 1, unreadable included) puts it offline at
         # once: no repair at all while unplugged. Two cable=1 samples in a row bring
         # it online again (a one-sample VBUS bounce does not, and does not reset the
@@ -1046,12 +1073,20 @@ case "$MODE" in
         act() { [ "$REPAIR" = 1 ] || return 0; "$@"; }
         udc_put() { [ "$REPAIR" = 1 ] || return 0; echo "$1" 2>/dev/null > "$UDC_FILE"; }
         usay "watching every ${EVERY} s: keeps config $CFG, adbd and UDC ${CTRL:-?} (bound '${BOUND}' at the switch), repairs $([ "$REPAIR" = 1 ] && echo on || echo off)"
-        last=""; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0
+        last=""; was_cable=-; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0
         while [ ! -e "$CTL/usb-watch.off" ]; do
-            case "$(cat "$CTL/state" 2>/dev/null)" in returning|returned|failed) usay "the session is over: the watcher ends"; exit 0 ;; esac
-            now=$(usb_now)
-            [ "$now" = "$last" ] || { usay "$now"; last=$now; }
-            cable=$(usb_read "$T/sys/class/power_supply/usb/online")
+            # The shell's own read for the state and the cable (no process per sample, as --cpu-cap does). The
+            # gadget's whole line (usb_now: about 15 processes) only when the cable changed and every 10th sample (30 s):
+            # it is a log line only, the repairs below read what they need (2026-12-08, S25+ procs: watchers at 21 % of a core).
+            st=""; IFS= read -r st 2>/dev/null < "$CTL/state" || :
+            case "$st" in returning|returned|failed) usay "the session is over: the watcher ends"; exit 0 ;; esac
+            # A sysfs read may yield data without a newline; keep it even if read reports EOF.
+            cable=""; IFS= read -r cable 2>/dev/null < "$T/sys/class/power_supply/usb/online" || :
+            if [ "$cable" != "$was_cable" ] || [ $((n % 10)) = 0 ]; then
+                now=$(usb_now)
+                [ "$now" = "$last" ] || { usay "$now"; last=$now; }
+                was_cable=$cable
+            fi
             # Offline at once on anything but cable=1 (no adbd, config or UDC write while unplugged); online again
             # only after two cable=1 samples in a row, so a VBUS bounce never resets the re-arm budget
             # (SuperManzDev/oneios-s25u-bringup 109c3bce, thermalsafe4).
@@ -1229,8 +1264,15 @@ case "$MODE" in
         set -- "/data/runtime/$R_XNUHOST" --session-abi $ABI --mode takeover \
             --runtime /data/runtime --image /data/image --data /data/data --session /data/session
         # The Android takeover (session-mode=takeover, recorded by the switch in control/base/mode): the same command
-        # line and one setting more. The default session's command line is unchanged.
-        [ "$(cat /data/control/base/mode 2>/dev/null)" = takeover ] && set -- "$@" --set session-mode=takeover
+        # line and one setting more.
+        # A hosted switch says so too (2026-12-08, issue #134): a host row whose default is session-mode=takeover (the S24
+        # and S25 Ultra) made xnuhost take the display while SurfaceFlinger, which a hosted switch keeps, still held it
+        # ("display: not the DRM master", exit 2), so every switch with the app's takeover toggle off failed there.
+        if [ "$(cat /data/control/base/mode 2>/dev/null)" = takeover ]; then
+            set -- "$@" --set session-mode=takeover
+        else
+            set -- "$@" --set session-mode=hosted
+        fi
         # xnuhost runs as this shell's child, and this shell waits for it: however xnuhost ends, its exit code or
         # the signal that killed it goes to its log and to session/xnuhost.exit, which the watcher copies into
         # return.log. (Up to the app 0.5.80 this shell exec'd xnuhost and nothing waited for it: on the phone, 2026-11-23
@@ -1348,8 +1390,10 @@ case "$MODE" in
                 if e=$(printf V 2>&1 > "$wd"); then now="$now $wd:written"; else now="$now $wd:refused($e)"; fi
             done
             for w in /sys/class/watchdog/watchdog*; do
-                [ "$(cat "$w/state" 2>/dev/null)" = active ] || continue
-                case "$(cat "$w/identity" 2>/dev/null)" in *[Ss]oft*) ;; *) continue ;; esac
+                ws=""; IFS= read -r ws 2>/dev/null < "$w/state" || : # no process per file
+                [ "$ws" = active ] || continue
+                wi=""; IFS= read -r wi 2>/dev/null < "$w/identity" || :
+                case "$wi" in *[Ss]oft*) ;; *) continue ;; esac
                 d=/dev/${w##*/}
                 [ -c "$d" ] || continue
                 if e=$(printf V 2>&1 > "$d"); then now="$now $d:kicked"; else now="$now $d:refused($e)"; fi
@@ -1520,7 +1564,7 @@ case "$MODE" in
         TMO=""
         command -v timeout >/dev/null 2>&1 && TMO="timeout 2"
         n=0 miss=0
-        while [ "$(cat "$KS/session" 2>/dev/null)" = "$tok" ]; do
+        while cur=""; IFS= read -r cur 2>/dev/null < "$KS/session" || :; [ "$cur" = "$tok" ]; do
             st=$(for kd in "$@"; do $TMO getevent -pl "$kd" 2>/dev/null; done)
             held=0
             case "$st" in *"KEY_VOLUMEUP*"*) case "$st" in *"KEY_VOLUMEDOWN*"*) held=1 ;; esac ;; esac
@@ -1588,7 +1632,8 @@ case "$MODE" in
             # A return someone else started (the app, adb, the key readers) is
             # theirs, with its own guard. Any other state, an unreadable one
             # included, is still this session.
-            case "$(cat "$CTL/state" 2>/dev/null)" in
+            st=""; IFS= read -r st 2>/dev/null < "$CTL/state" || : # no process each second
+            case "$st" in
                 returning|returned) echo "$(date '+%F %T') watcher: a return is under way or done; nothing to do"; exit 0 ;;
             esac
             [ -e "$SESSION/return.request" ] && SCREEN="A return to One UI was asked for" && go "return asked ($(head -c 200 "$SESSION/return.request" 2>/dev/null))"
@@ -1769,6 +1814,8 @@ set -- $(stat -f -c '%a %S' /data 2>/dev/null)
 # The session mode ("THE SESSION MODE" above): hosted adds nothing here; takeover asks the staged xnuhost.
 session_mode_pick
 [ "$SMODE" = hosted ] || takeover_checks "$X"
+# The CPU clock ceiling (clocks-top=, "ONE UI'S CLOCK CAPS" above): the staged xnuhost's answer, in both modes.
+clocks_top_pick "$X"
 
 echo "Preflight passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image iOS $I_VERSION $I_BUILD format $I_FORMAT, busybox $BB, SELinux $(getenforce 2>/dev/null))"
 if [ "$MODE" = --check ]; then
@@ -1814,6 +1861,14 @@ awk '{ print $5 }' /proc/1/mountinfo | sort > "$B/mounts"
 for bl in "$T"/sys/class/backlight/*/brightness; do
     [ -f "$bl" ] && echo "${bl#"$T"} $(cat "$bl" 2>/dev/null)"
 done > "$B/backlight" 2>/dev/null
+# The flash LEDs as One UI has them (control/base/torch, 2026-12-08, issue #121): on a Qualcomm flash driver
+# led:torch_N/brightness holds the torch current One UI's camera HAL set (10 with the torch off on an SM-S938B) and
+# led:switch_N lights it. The return puts each node back to this value instead of zeroing it: a zeroed torch_N left One
+# UI's flashlight dead until a restart.
+for tn in "$T"/sys/class/leds/led:torch_*/brightness "$T"/sys/class/leds/torch-light*/brightness \
+          "$T"/sys/class/leds/led:switch_*/brightness "$T"/sys/class/camera/flash/rear_flash; do
+    [ -f "$tn" ] && echo "${tn#"$T"} $(cat "$tn" 2>/dev/null)"
+done > "$B/torch" 2>/dev/null
 clocks_save
 # The USB gadget and adbd as One UI has them (control/base/usb), for the
 # session's USB watcher and the return.

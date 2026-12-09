@@ -657,6 +657,10 @@ impl Session {
         if pool_bytes != 0 {
             // The GPU's level and priorities (gpu3d_kgsl, drm2kgsl patch 0008; docs/gpu.md 2.2b) read these.
             std::env::set_var("ONEIOS_GPU_LEVEL", config.gpu_level.as_str());
+            let ultra = config.host.is_some_and(|h| h.0.name == "galaxy-s26-ultra");
+            // Device defaults and user overrides affect only the S26 Ultra profile.
+            let hz = if ultra && config.s26_gpu_refresh_budget { self.fb.2 } else { 0 };
+            crate::gpu3d_kgsl::set_refresh_budget(hz);
             std::env::set_var("ONEIOS_GPU_KGSL_UI_RB", if config.gpu_kgsl_ui_rb { "1" } else { "0" });
             if !config.gpu_priority {
                 std::env::set_var("ONEIOS_GPU_PRIORITY", "off");
@@ -783,7 +787,13 @@ impl Session {
         }
         let (base, spi) = slots.next();
         let Some(input_dev) = input_dev else { return Err(BootFailed) };
-        let gpu_dev = virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu).ok_or(BootFailed)?;
+        let prepare_blobs = config.s26_gpu_blob_prep && config.host.is_some_and(|h| h.0.name == "galaxy-s26-ultra");
+        let gpu_dev = if prepare_blobs {
+            virtio_gpu::create_3d_preparing_blobs(base, spi, fb_width, fb_height, gpu)
+        } else {
+            virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu)
+        }
+        .ok_or(BootFailed)?;
         self.gpu = Some(gpu_dev);
         slots.add(DeviceKind::Gpu);
         // The hardware backend of each bridge (hw-backend, onebridges::hw): set before any of them opens.
@@ -1110,6 +1120,44 @@ impl Session {
 
         let m = mem::state();
         let video = [self.boot_fb_pa, 1, fb_width as u64 * 4, fb_width as u64, fb_height as u64, 32];
+        // Kernel patch 0130 (2026-12-08): a 4096-byte command line when the collection exports its length; an older
+        // kernel keeps the 1024-byte boot_args, and the line is made to fit it (config::fit_old_kernel).
+        let long_boot_args = !config.legacy_boot_args
+            && xnuloader::macho::symbol(&image, kernel.kernel_header, xnuloader::boot::BOOT_LINE_LENGTH_SYMBOL)
+                .is_some();
+        if long_boot_args {
+            logi!(
+                "boot-args: {} bytes; the kernel takes {} (hosted 0130)",
+                config.boot_args.len(),
+                xnuloader::boot::BOOT_LINE_LENGTH_HOSTED - 1
+            );
+        } else if !config.legacy_boot_args {
+            match config::fit_old_kernel(&mut config.boot_args, config::BOOT_ARGS_SIZE_OLD_KERNEL) {
+                Ok(dropped) if dropped.is_empty() => {}
+                Ok(dropped) => logi!(
+                    "boot-args: this kernel takes {} bytes (no hosted 0130; Update the kernel for 4095): these jobs \
+                     stay on: {}",
+                    config::BOOT_ARGS_SIZE_OLD_KERNEL - 1,
+                    dropped.join(",")
+                ),
+                Err(_) => {
+                    loge!(
+                        "boot-args: {} bytes, this kernel takes {} (no hosted 0130): Update the kernel, or shorten \
+                         boot-args",
+                        config.boot_args.len(),
+                        config::BOOT_ARGS_SIZE_OLD_KERNEL - 1
+                    );
+                    return Err(BootFailed);
+                }
+            }
+        }
+        let boot_arg_size = if long_boot_args { config::BOOT_ARGS_SIZE } else { config::BOOT_ARGS_SIZE_OLD_KERNEL };
+        if config.apply_s24_camera_workaround(build, have_3d, boot_arg_size) {
+            logi!("camera: suppressing cameracaptured on SM-S928B / 24B156 Takeover/DRM (Metal pipeline retry loop)");
+        }
+        if config.apply_s25_plus_gpsd_workaround(build, boot_arg_size) {
+            logi!("location: suppressing gpsd on SM-S936B / 24B156 (guest GNSS service unavailable)");
+        }
         let request = BootRequest {
             image: &image,
             kernel: &kernel,
@@ -1120,6 +1168,7 @@ impl Session {
             boot_flags: 0,
             mem_size_actual: view,
             legacy_boot_args: config.legacy_boot_args,
+            long_boot_args,
             ramdisk: ramdisk.as_deref(),
             trustcache: trust.as_deref(),
             gpu_addon: addon.as_ref().map(|a| a.blob.as_slice()),

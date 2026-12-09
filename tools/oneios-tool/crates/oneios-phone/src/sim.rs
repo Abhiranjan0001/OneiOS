@@ -210,7 +210,8 @@ pub fn format_esim_report(sec: &RawSections, session_open: bool) -> String {
 
     let mut lines = Vec::new();
     lines.push(snap.summary());
-    let euicc_state = snap.subs.euicc_enabled.or(ec.enabled).map_or("unknown", |b| if b { "enabled" } else { "disabled" });
+    let euicc_state =
+        snap.subs.euicc_enabled.or(ec.enabled).map_or("unknown", |b| if b { "enabled" } else { "disabled" });
     lines.push(format!(
         "esim: eUICC {euicc_state}; slot-switch={}; {}",
         snap.props.esim_slotswitch.as_deref().unwrap_or("unknown"),
@@ -401,19 +402,15 @@ mod tests {
         assert!(status_rep.contains("wifi=cell: over mobile data (rmnet_data2, SIM1 NR)"), "{status_rep}");
         assert!(status_rep.contains("One UI global mobile_data setting: on (1)"), "{status_rep}");
         assert!(status_rep.contains("android.hardware.radio.sim.IRadioSim/slot1"), "{status_rep}");
-        assert!(esim_rep.contains("eUICC enabled; slot-switch=tsds2; active=1 eSIM (1 total active); stored=2 eSIM"), "{esim_rep}");
+        assert!(
+            esim_rep.contains("eUICC enabled; slot-switch=tsds2; active=1 eSIM (1 total active); stored=2 eSIM"),
+            "{esim_rep}"
+        );
         assert!(esim_rep.contains("com.google.android.euicc"), "{esim_rep}");
         assert!(esim_rep.contains("com.samsung.euicc.service.EuiccServiceImpl"), "{esim_rep}");
 
         // Strict privacy assertion: zero identifiers may leak.
-        for secret in [
-            "8901260000",
-            "8904903200",
-            "+1555",
-            "310260000111222",
-            "iccId",
-            "imsi",
-        ] {
+        for secret in ["8901260000", "8904903200", "+1555", "310260000111222", "iccId", "imsi"] {
             assert!(!combined.contains(secret), "leaked {secret} in:\n{combined}");
         }
     }

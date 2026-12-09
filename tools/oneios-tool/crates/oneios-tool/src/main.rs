@@ -170,7 +170,11 @@ fn own_options(args: &mut Vec<String>) -> Result<(), String> {
         let value = args.get(2).cloned().ok_or(format!("{option} needs a number"))?;
         match option.as_str() {
             "--jobs" => {
-                let n: usize = value.parse().ok().filter(|n| (1..=oneios_common::job::JOBS_MAX).contains(n)).ok_or(format!("--jobs {value}: 1 to {}", oneios_common::job::JOBS_MAX))?;
+                let n: usize = value
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=oneios_common::job::JOBS_MAX).contains(n))
+                    .ok_or(format!("--jobs {value}: 1 to {}", oneios_common::job::JOBS_MAX))?;
                 oneios_common::job::set_jobs(n);
             }
             _ => nice = Some(value.parse().map_err(|_| format!("--nice {value}: 10 to 19"))?),
@@ -186,7 +190,10 @@ fn own_options(args: &mut Vec<String>) -> Result<(), String> {
         oneios_common::job::set_nice(n).map_err(|e| format!("--nice {n}: {e}"))?;
     }
     if oneios_common::job::jobs_given() {
-        rayon::ThreadPoolBuilder::new().num_threads(oneios_common::job::jobs()).build_global().map_err(|e| format!("--jobs: {e}"))?;
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(oneios_common::job::jobs())
+            .build_global()
+            .map_err(|e| format!("--jobs: {e}"))?;
     }
     Ok(())
 }
@@ -220,21 +227,33 @@ fn main() {
         match args.get(2).map(String::as_str) {
             Some("all") => std::process::exit(match build_root() {
                 Ok(root) => build_all::run(&root, &args[3..]),
-                Err(error) => { eprintln!("build all: {error}"); 2 }
+                Err(error) => {
+                    eprintln!("build all: {error}");
+                    2
+                }
             }),
             Some("image") => std::process::exit(oneios_imagebuild::main(&args[3..])),
             Some("runtime") => std::process::exit(build_runtime::run(&args[3..])),
             Some("guest") => std::process::exit(match build_root() {
                 Ok(root) => build_guest::run(&root, &args[3..]),
-                Err(error) => { eprintln!("build guest: {error}"); 2 }
+                Err(error) => {
+                    eprintln!("build guest: {error}");
+                    2
+                }
             }),
             Some("package") => std::process::exit(match build_root() {
                 Ok(root) => build_package::run(&root, &args[3..]),
-                Err(error) => { eprintln!("build package: {error}"); 2 }
+                Err(error) => {
+                    eprintln!("build package: {error}");
+                    2
+                }
             }),
             Some("helpers") => std::process::exit(match build_root() {
                 Ok(root) => build_helpers::run(&root, &args[3..]),
-                Err(error) => { eprintln!("build helpers: {error}"); 2 }
+                Err(error) => {
+                    eprintln!("build helpers: {error}");
+                    2
+                }
             }),
             _ => {}
         }
@@ -273,12 +292,18 @@ fn main() {
             Tool::Build { command: BuildCommand::Fetch(args), .. } => {
                 match oneios_image::build_fetch::run(args, build_root().ok().as_deref()) {
                     Ok(()) => 0,
-                    Err(error) => { eprintln!("build fetch: {error}"); 1 }
+                    Err(error) => {
+                        eprintln!("build fetch: {error}");
+                        1
+                    }
                 }
             }
             Tool::Build { command: BuildCommand::Kernel(args), .. } => match build_root() {
                 Ok(root) => build_kernel::main(args, &root),
-                Err(error) => { eprintln!("build kernel: {error}"); 2 }
+                Err(error) => {
+                    eprintln!("build kernel: {error}");
+                    2
+                }
             },
             Tool::Build { .. } => unreachable!("build commands were dispatched before parsing"),
             Tool::Sym(cli) => oneios_sym::main(cli),

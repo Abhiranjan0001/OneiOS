@@ -86,6 +86,14 @@ BKNoWatchdogs = true
 FBLaunchWatchdogExceptions = { "com.apple.WallpaperKit.CollectionsPoster" = 100.0, "com.apple.MercuryPoster" = 100.0, "com.apple.NanoUniverse.AegirProxyApp.AegirPoster" = 100.0, "com.apple.Posters.WeatherPosterApp.WeatherPoster" = 100.0 }
 FBLaunchWatchdogScale = 4.0
 
+[[pref]]
+group = "watchdogs"
+user = "mobile"
+domain = ".GlobalPreferences"
+source = "24B156 FrontBoard: -[FBProcess _shouldWatchdogWithDeclineReason:] asks CFPreferencesGetAppBooleanValue(BKNoWatchdogs, kCFPreferencesCurrentApplication), whose search ends in the global domain. The com.apple.PosterBoard file alone did not reach it: issue #121's two S25 Ultra v0.1.64 first boots logged 65-76 0x8BADF00D scene-create kills of the poster extensions, CollectionsPoster (named in the exceptions) 7 times, with ReportCrashService after each (2026-12-08)"
+[pref.values]
+BKNoWatchdogs = true
+
 # ---- awake: the screen stays on while there may be no working input ---------------------------------------
 [[pref]]
 group = "awake"

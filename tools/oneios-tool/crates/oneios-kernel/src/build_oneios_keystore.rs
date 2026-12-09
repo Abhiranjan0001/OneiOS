@@ -22,9 +22,16 @@ use crate::gen::{self, Compile, Ctx};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-const REQUIRED: [&str; 8] = ["_oneios_keystore_start", "_oneios_keystore_wrap", "_oneios_keystore_migration", "_oneios_keystore_selector",
-                             "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp", "_native_keyevents_allocate", "_native_aks_encode_state",
-                             "__ZN13AppleKeyStore10gMetaClassE"];
+const REQUIRED: [&str; 8] = [
+    "_oneios_keystore_start",
+    "_oneios_keystore_wrap",
+    "_oneios_keystore_migration",
+    "_oneios_keystore_selector",
+    "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp",
+    "_native_keyevents_allocate",
+    "_native_aks_encode_state",
+    "__ZN13AppleKeyStore10gMetaClassE",
+];
 pub const EDITS: [(&str, &str); 5] = [
     ("namespace {\n",
      "extern \"C\" IOReturn oneios_keystore_wrap(uint32_t selector, IOExternalMethodArguments *args);\nextern \"C\" IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args);\nextern \"C\" IOReturn oneios_keystore_selector(uint32_t selector, IOExternalMethodArguments *args);\nnamespace {\n"),
@@ -42,10 +49,18 @@ pub fn main() -> Result<()> {
     let ctx = Ctx::new("build-oneios-keystore", "run through the kernel build")?;
     let here = ctx.repo.join("kernel/patches/oneios-hosted/keystore");
     let component = ctx.repo.join("external/Droid-VM-UniXNU/drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp");
-    gen::need_files(&[ctx.repo.join("drivers/sources.txt"), component.clone(), ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"),
-                      here.join("OneiOSKeyStore.cpp")],
-                    |path| format!("build-oneios-keystore: {} missing (external/Droid-VM-UniXNU: git submodule update --init drivers/AppleKeyStoreState)",
-                                   path.display()))?;
+    gen::need_files(
+        &[
+            ctx.repo.join("drivers/sources.txt"),
+            component.clone(),
+            ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"),
+            here.join("OneiOSKeyStore.cpp"),
+        ],
+        |path| {
+            format!("build-oneios-keystore: {} missing (external/Droid-VM-UniXNU: git submodule update --init drivers/AppleKeyStoreState)",
+                                   path.display())
+        },
+    )?;
     let out = ctx.tree.join("build/oneios-keystore");
     gen::mkdirs(&out)?;
     let record = ctx.record("iokit")?;
@@ -57,8 +72,13 @@ pub fn main() -> Result<()> {
     // The component's static initializer registers its two classes: it must run inside the board's module load, not
     // with the kernel's own initializers. Out of __mod_init_func, and global so OneiOSKeyStore.cpp can call it.
     let late = out.join("NativeKeyStoreEvents.late.o");
-    gen::late_object(&gen::which("llvm-objcopy", "objcopy"), &out.join("NativeKeyStoreEvents.o"), &late, &["__DATA,__mod_init_func"],
-                     "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp")?;
+    gen::late_object(
+        &gen::which("llvm-objcopy", "objcopy"),
+        &out.join("NativeKeyStoreEvents.o"),
+        &late,
+        &["__DATA,__mod_init_func"],
+        "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp",
+    )?;
     objects[1] = late;
     let archive = out.join("liboneioskeystore.a");
     gen::archive(&archive, &objects)?;
@@ -70,7 +90,9 @@ pub fn main() -> Result<()> {
 
 /// NativeKeyStoreEvents.cpp with the hosted dispatch and logging edits.
 pub fn staged_text(text: String) -> Result<String> {
-    gen::replace_once(text, &EDITS, |anchor| format!("build-oneios-keystore: NativeKeyStoreEvents.cpp no longer has exactly one {}", anchor.trim()))
+    gen::replace_once(text, &EDITS, |anchor| {
+        format!("build-oneios-keystore: NativeKeyStoreEvents.cpp no longer has exactly one {}", anchor.trim())
+    })
 }
 
 fn staged_component(component: &Path, out: &Path) -> Result<PathBuf> {

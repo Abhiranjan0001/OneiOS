@@ -62,7 +62,9 @@ pub fn defconfig(config: &str) -> Result<String> {
             bail!("build-hosted: the hosted defconfig has no CONFIG_XNU_EXTRA_LD_ARCHIVES");
         }
         text = re
-            .replacen(&text, 1, |m: &Captures| format!("{} -Wl,-force_load,{{tree}}/build/oneios-{name}/liboneios{name}.a\"", &m[1]))
+            .replacen(&text, 1, |m: &Captures| {
+                format!("{} -Wl,-force_load,{{tree}}/build/oneios-{name}/liboneios{name}.a\"", &m[1])
+            })
             .into_owned();
     }
     if text.contains("CONFIG_XNU_NATIVE_LEGACY_DISPLAY") {
@@ -131,35 +133,59 @@ mod tests {
             "[board]\nname = \"x\"\n\n[kernel]\npatch_series = [\n  \"patches/xnu-12377/series\", \"/r/kernel/patches/oneios-hosted/series\"]\narchives = [\n  \"build-corecrypto-14.py\",\n  \"oneios-tool kernel gen board\",\n]\n"
         );
         // one line, no trailing comma; only the first list
-        assert_eq!(add_series("patch_series = [\"a\"]\npatch_series = []\n", "s").unwrap(), "patch_series = [\"a\", \"s\"]\npatch_series = []\n");
+        assert_eq!(
+            add_series("patch_series = [\"a\"]\npatch_series = []\n", "s").unwrap(),
+            "patch_series = [\"a\", \"s\"]\npatch_series = []\n"
+        );
         assert_eq!(add_series("patch_series=[]", "s").unwrap(), "patch_series=[, \"s\"]");
-        assert_eq!(add_series("archives = []\n", "s").unwrap_err().to_string(), "build-hosted: board.toml has no [kernel] patch_series");
+        assert_eq!(
+            add_series("archives = []\n", "s").unwrap_err().to_string(),
+            "build-hosted: board.toml has no [kernel] patch_series"
+        );
     }
 
     #[test]
     fn archives_take_the_board_entry_s_place() {
-        let entries: Vec<String> = ["storage", "board", "display"].iter().map(|n| format!("oneios-tool kernel gen {n}")).collect();
+        let entries: Vec<String> =
+            ["storage", "board", "display"].iter().map(|n| format!("oneios-tool kernel gen {n}")).collect();
         let out = replace_archives(BOARD, &entries).unwrap();
         assert!(out.ends_with(
             "archives = [\n  \"build-corecrypto-14.py\",\n  \"oneios-tool kernel gen storage\",\n  \"oneios-tool kernel gen board\",\n  \"oneios-tool kernel gen display\",\n]\n"
         ), "{out}");
         // without the trailing comma, and with a blank line before the ] (the match takes it, as Python's did)
-        let out = replace_archives("archives = [\n    \"oneios-tool kernel gen board\"\n\n  ]\n", &entries[..1]).unwrap();
+        let out =
+            replace_archives("archives = [\n    \"oneios-tool kernel gen board\"\n\n  ]\n", &entries[..1]).unwrap();
         assert_eq!(out, "archives = [\n    \"oneios-tool kernel gen storage\",\n  ]\n");
         let refused = "build-hosted: board.toml archives do not end with the board's own entry";
-        assert_eq!(replace_archives("archives = [\n  \"oneios-tool kernel gen board\", \"x\",\n]\n", &entries).unwrap_err().to_string(), refused);
+        assert_eq!(
+            replace_archives("archives = [\n  \"oneios-tool kernel gen board\", \"x\",\n]\n", &entries)
+                .unwrap_err()
+                .to_string(),
+            refused
+        );
         assert_eq!(replace_archives("archives = []\n", &entries).unwrap_err().to_string(), refused);
     }
 
     #[test]
     fn defconfig_gets_the_force_loads_and_the_display() {
-        let out = defconfig("CONFIG_A=y\nCONFIG_XNU_EXTRA_LD_ARCHIVES=\"-Wl,-force_load,{tree}/build/x.a\"\nCONFIG_B=y\n\n\n").unwrap();
-        let loads: String = FORCE_LOADED.iter().map(|n| format!(" -Wl,-force_load,{{tree}}/build/oneios-{n}/liboneios{n}.a")).collect();
+        let out = defconfig(
+            "CONFIG_A=y\nCONFIG_XNU_EXTRA_LD_ARCHIVES=\"-Wl,-force_load,{tree}/build/x.a\"\nCONFIG_B=y\n\n\n",
+        )
+        .unwrap();
+        let loads: String =
+            FORCE_LOADED.iter().map(|n| format!(" -Wl,-force_load,{{tree}}/build/oneios-{n}/liboneios{n}.a")).collect();
         assert_eq!(out, format!("CONFIG_A=y\nCONFIG_XNU_EXTRA_LD_ARCHIVES=\"-Wl,-force_load,{{tree}}/build/x.a{loads}\"\nCONFIG_B=y\nCONFIG_XNU_NATIVE_LEGACY_DISPLAY=y\n"));
-        assert!(loads.starts_with(" -Wl,-force_load,{tree}/build/oneios-gpu/liboneiosgpu.a -Wl,-force_load,{tree}/build/oneios-aes/"));
-        assert_eq!(defconfig("CONFIG_A=y\n").unwrap_err().to_string(), "build-hosted: the hosted defconfig has no CONFIG_XNU_EXTRA_LD_ARCHIVES");
+        assert!(loads.starts_with(
+            " -Wl,-force_load,{tree}/build/oneios-gpu/liboneiosgpu.a -Wl,-force_load,{tree}/build/oneios-aes/"
+        ));
         assert_eq!(
-            defconfig("CONFIG_XNU_EXTRA_LD_ARCHIVES=\"\"\n# CONFIG_XNU_NATIVE_LEGACY_DISPLAY is not set\n").unwrap_err().to_string(),
+            defconfig("CONFIG_A=y\n").unwrap_err().to_string(),
+            "build-hosted: the hosted defconfig has no CONFIG_XNU_EXTRA_LD_ARCHIVES"
+        );
+        assert_eq!(
+            defconfig("CONFIG_XNU_EXTRA_LD_ARCHIVES=\"\"\n# CONFIG_XNU_NATIVE_LEGACY_DISPLAY is not set\n")
+                .unwrap_err()
+                .to_string(),
             "build-hosted: the hosted defconfig already sets CONFIG_XNU_NATIVE_LEGACY_DISPLAY"
         );
     }

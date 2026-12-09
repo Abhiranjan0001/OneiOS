@@ -45,6 +45,13 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > without an A/B phone boot comparing `frame:`, `touch:`, and `thermal:` lines. Passing host tests does not justify
 > flipping a hardware default unbooted.
 
+> **Performance and reliability improvements ship enabled on update (2026-12-08).** Put improvements and fixes
+> in the applicable shipping device/backend defaults rather than leaving them opt-in indefinitely. Existing installs
+> should pick up the new behavior with the runtime update, without a new setting or image rebuild unless the change
+> actually requires one. Preserve explicit user settings; keep an off switch or documented rollback for higher-risk
+> changes, and report the devices and validation level. Scope device-specific changes to the appropriate profile.
+> Keep the S24 Ultra phone-validation rule above and do not relax thermal or recovery safeguards.
+
 > **Owner approval before disabling capabilities or downgrading backends (2026-11-29).** Never disable a working
 > capability flag (`supportsExtendedXR10Formats`, etc.) or revert a release backend (`metal2vulkan-rt` -> legacy
 > `624bab3`) as a stopgap without asking the owner first. `scripts/release/release.sh` defaults to `metal2vulkan-rt` and
@@ -54,6 +61,15 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > tracker update, and user-facing update summary must include a clear categorized changelog of what changed, with
 > clickable links to the corresponding commits and PRs whenever possible (and an explicit note on what was phone-booted
 > vs host-tested only).
+
+> **Run `cargo fmt` after every Rust edit (2026-12-08).** Immediately after modifying any Rust code, run
+> `cargo fmt --all` on each touched workspace (`runtime`, `tools/oneios-tool`, `tools/oneios-gui`, `tools/sapd`) using
+> the repo's `rustfmt.toml` (`max_width = 120`, `use_small_heuristics = "Max"`), and verify `cargo fmt --all --check`
+> passes before committing so `runtime/host-tests.sh` (`lint`) and CI never fail on formatting drift.
+
+> **No emojis in `README.md` or docs (2026-12-08).** Never put emojis in `README.md`, `scripts/tracker/sync-readme.sh`,
+> or project documentation. Keep status tables concise, professional, and plain text (`Works`, `In progress`,
+> `Not working`, etc.).
 
 - **Guard XNU diagnostic hooks before any dereference (2026-11-29).** In `kernel/patches/oneios-hosted/`, every
   diagnostic or optional hook must check its boot-arg/enabled gate *before* evaluating caller arguments or casting or

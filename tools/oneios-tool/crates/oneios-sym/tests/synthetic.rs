@@ -114,7 +114,11 @@ fn build_cache(dir: &Path) {
     macho(
         &mut main,
         0x1000,
-        &[segment("__TEXT", A, 0x1000, 0x1000), segment("__LINKEDIT", LINKEDIT, 0x2000, 0x3000), symtab(0x3000, 8, 0x3400)],
+        &[
+            segment("__TEXT", A, 0x1000, 0x1000),
+            segment("__LINKEDIT", LINKEDIT, 0x2000, 0x3000),
+            symtab(0x3000, 8, 0x3400),
+        ],
     );
     put32(&mut main, 0x1104, BL);
     put32(&mut main, 0x1204, BL);
@@ -147,7 +151,11 @@ fn build_cache(dir: &Path) {
     macho(
         &mut sub,
         0x1000,
-        &[segment("__TEXT", B, 0x1000, 0x1000), segment("__LINKEDIT", LINKEDIT, 0x2000, 0x3000), symtab(0x3800, 2, 0x3c00)],
+        &[
+            segment("__TEXT", B, 0x1000, 0x1000),
+            segment("__LINKEDIT", LINKEDIT, 0x2000, 0x3000),
+            symtab(0x3800, 2, 0x3c00),
+        ],
     );
     put32(&mut sub, 0x1804, BLRAAZ);
     // Image A's own symbols: file offsets of the file that maps its __LINKEDIT (this one).
@@ -378,7 +386,8 @@ fn the_index_is_built_once_and_found_again() {
     assert_eq!(err, "");
     // Without the cache: the index built last.
     let no_cache = Locate { dsc: None, index_parent: Some(f.index.clone()) };
-    let (status, out, _) = f.run_in(no_cache.clone(), &["--slide", "0", "--stdin", &hex(A + 0x108)], "0x180001208 0x180001408\n0x10\n");
+    let (status, out, _) =
+        f.run_in(no_cache.clone(), &["--slide", "0", "--stdin", &hex(A + 0x108)], "0x180001208 0x180001408\n0x10\n");
     assert_eq!(status, 0);
     assert_eq!(
         out,
@@ -401,7 +410,7 @@ fn the_index_is_built_once_and_found_again() {
     let index = Index::open(&f.index.join(&uuid)).unwrap();
     assert_eq!(index.image_count(), 2);
     assert_eq!(index.symbol_count(), 5 + 1); // A: 0x100 0x200 0x400 0x500 0x600; B: 0x800 (0x2000 is past its __TEXT)
-    // Errors: a bad address, no cache and no index.
+                                             // Errors: a bad address, no cache and no index.
     let (status, _, err) = f.run(&["0x12z"]);
     assert!(status == 1 && err.contains("invalid hex address"), "{err}");
     let nothing = Locate { dsc: None, index_parent: Some(f.index.join("none")) };
@@ -409,7 +418,10 @@ fn the_index_is_built_once_and_found_again() {
     assert!(status == 1 && err.contains("ONEIOS_DSC_DIR"), "{err}");
     // The cache as dsc.py's class reads it.
     let cache = Cache::open(&f.dsc).unwrap();
-    assert_eq!((cache.base, cache.size, cache.max_slide, cache.images.len(), cache.maps.len()), (BASE, 0x14000, 0x10000, 2, 2));
+    assert_eq!(
+        (cache.base, cache.size, cache.max_slide, cache.images.len(), cache.maps.len()),
+        (BASE, 0x14000, 0x10000, 2, 2)
+    );
     let syms = cache.symbols(0).unwrap();
     let names: Vec<&str> = syms.iter().filter(|s| s.0 == A + 0x200).map(|s| s.1.as_ref()).collect();
     assert_eq!(names, ["_a_same", "_b_same", "_z_local_same"]);
@@ -428,7 +440,10 @@ fn find_names_and_callers() {
     // a name nothing holds: said, status 1
     let (status, out, _) = f.run(&["find", "_alpha", "_nothing_here"]);
     assert_eq!(status, 1);
-    assert_eq!(out, "0x180001100  libalpha.dylib  _alpha_start\n_nothing_here: no symbol of the cache's images holds it\n");
+    assert_eq!(
+        out,
+        "0x180001100  libalpha.dylib  _alpha_start\n_nothing_here: no symbol of the cache's images holds it\n"
+    );
     let (status, _, err) = f.run(&["find"]);
     assert!(status == 1 && err.contains("give the name"), "{err}");
     // callers: the bl at A + 0x104 (imm26 0x10: A + 0x144), named; a target nothing reaches is said. The bl at
@@ -654,7 +669,10 @@ fn immediates_and_objc_stubs() {
     // --image keeps one image's text; a name no image has is refused
     // movz then a movk to the same register a word later: reported at the movz with the whole value
     let (status, out, _) = f.run(&["imm", "0x62786338"]);
-    assert_eq!((status, out.as_str()), (0, "0x180001308  libalpha.dylib  _z_local_same + 0x108  mov w3, #0x62786338 (1652056888)\n"));
+    assert_eq!(
+        (status, out.as_str()),
+        (0, "0x180001308  libalpha.dylib  _z_local_same + 0x108  mov w3, #0x62786338 (1652056888)\n")
+    );
     use oneios_sym::cache::movk;
     assert_eq!(movk(0x72ac_4f03), Some((3, false, 16, 0x6278)));
     assert_eq!(movk(0x528c_6703), None);

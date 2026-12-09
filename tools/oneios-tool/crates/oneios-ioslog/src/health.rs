@@ -293,7 +293,12 @@ fn add_tally(map: &mut HashMap<String, Tally>, key: &str, seconds: Option<f64>, 
 
 fn sorted(map: HashMap<String, Tally>) -> Vec<(String, Tally)> {
     let mut list: Vec<(String, Tally)> = map.into_iter().collect();
-    list.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(b.1.seconds.partial_cmp(&a.1.seconds).unwrap_or(std::cmp::Ordering::Equal)).then(a.0.cmp(&b.0)));
+    list.sort_by(|a, b| {
+        b.1.count
+            .cmp(&a.1.count)
+            .then(b.1.seconds.partial_cmp(&a.1.seconds).unwrap_or(std::cmp::Ordering::Equal))
+            .then(a.0.cmp(&b.0))
+    });
     list
 }
 
@@ -315,7 +320,12 @@ impl Counter {
                 flat.push(*text);
                 texts.push((k, t, groups.then_some(re)));
             }
-            who.push(kind.who.iter().map(|w| Regex::new(w).with_context(|| format!("health: {}'s name {w}", kind.name))).collect::<Result<Vec<_>>>()?);
+            who.push(
+                kind.who
+                    .iter()
+                    .map(|w| Regex::new(w).with_context(|| format!("health: {}'s name {w}", kind.name)))
+                    .collect::<Result<Vec<_>>>()?,
+            );
         }
         let building = table
             .iter()
@@ -331,7 +341,17 @@ impl Counter {
                 examples: Vec::new(),
             })
             .collect();
-        Ok(Counter { table, any: RegexSet::new(flat)?, texts, who, building, examples, entries: 0, first: f64::MAX, last: f64::MIN })
+        Ok(Counter {
+            table,
+            any: RegexSet::new(flat)?,
+            texts,
+            who,
+            building,
+            examples,
+            entries: 0,
+            first: f64::MAX,
+            last: f64::MIN,
+        })
     }
 
     /// One entry: its time (nanoseconds since 1970), the process that logged it (the last part of its path) and
@@ -414,15 +434,24 @@ fn tally_text(tally: &Tally, count: &Count) -> String {
     if !count.timed() {
         return tally.count.to_string();
     }
-    let over = if count.kind.over > 0.0 { format!(", {} over {} s", tally.over, plain(count.kind.over)) } else { String::new() };
+    let over = if count.kind.over > 0.0 {
+        format!(", {} over {} s", tally.over, plain(count.kind.over))
+    } else {
+        String::new()
+    };
     format!("{} ({:.1} s, longest {:.2} s{over})", tally.count, tally.seconds, tally.longest)
 }
 
 /// `Preferences 38 (...), SpringBoard 25 (...), and 3 more with 9`.
 fn list_text(list: &[(String, Tally)], count: &Count, top: usize) -> String {
-    let mut parts: Vec<String> = list.iter().take(top).map(|(name, tally)| format!("{name} {}", tally_text(tally, count))).collect();
+    let mut parts: Vec<String> =
+        list.iter().take(top).map(|(name, tally)| format!("{name} {}", tally_text(tally, count))).collect();
     if list.len() > top {
-        parts.push(format!("and {} more with {}", list.len() - top, list[top..].iter().map(|(_, t)| t.count).sum::<u64>()));
+        parts.push(format!(
+            "and {} more with {}",
+            list.len() - top,
+            list[top..].iter().map(|(_, t)| t.count).sum::<u64>()
+        ));
     }
     parts.join(", ")
 }
@@ -448,12 +477,28 @@ impl Report {
     pub fn line(&self, count: &Count, top: usize) -> String {
         let mut parts = Vec::new();
         if count.kind.texts_in_line {
-            parts.push(count.kind.texts.iter().zip(&count.texts).map(|((name, _), n)| format!("{name} {n}")).collect::<Vec<_>>().join(", "));
+            parts.push(
+                count
+                    .kind
+                    .texts
+                    .iter()
+                    .zip(&count.texts)
+                    .map(|((name, _), n)| format!("{name} {n}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
         }
         if count.all.count > 0 {
             if count.timed() {
-                let over = if count.kind.over > 0.0 { format!(", {} over {} s", count.all.over, plain(count.kind.over)) } else { String::new() };
-                parts.push(format!("{:.1} s in all, longest {:.2} s ({}){over}", count.all.seconds, count.all.longest, count.longest_by));
+                let over = if count.kind.over > 0.0 {
+                    format!(", {} over {} s", count.all.over, plain(count.kind.over))
+                } else {
+                    String::new()
+                };
+                parts.push(format!(
+                    "{:.1} s in all, longest {:.2} s ({}){over}",
+                    count.all.seconds, count.all.longest, count.longest_by
+                ));
             }
             parts.push(list_text(count.top(), count, top));
             if count.kind.by == By::Logger && !count.names.is_empty() {
@@ -492,7 +537,8 @@ impl Report {
                 .iter()
                 .zip(count.texts.iter().zip(&count.text_loggers))
                 .map(|((name, _), (n, loggers))| {
-                    let by: Vec<String> = loggers.iter().map(|(logger, tally)| format!("{logger} {}", tally.count)).collect();
+                    let by: Vec<String> =
+                        loggers.iter().map(|(logger, tally)| format!("{logger} {}", tally.count)).collect();
                     if who && *n > 0 {
                         format!("{name} {n} ({})", by.join(", "))
                     } else {
@@ -572,7 +618,10 @@ fn strip_text_scope(rest: &str) -> &str {
 
 /// Direct parser for `ioslog show`'s first line (`YYYY-MM-DD HH:MM:SS(.f)?Z PROCESS[PID] TYPE( REST)?`),
 /// avoiding regex and `NaiveDateTime::parse_from_str` overhead while matching `TEXT_HEAD` + `TEXT_SCOPE`.
-fn parse_text_head<'a>(line: &'a str, day_cache: &mut Option<((i32, u32, u32), i64)>) -> Option<(f64, &'a str, &'a str)> {
+fn parse_text_head<'a>(
+    line: &'a str,
+    day_cache: &mut Option<((i32, u32, u32), i64)>,
+) -> Option<(f64, &'a str, &'a str)> {
     let b = line.as_bytes();
     // Minimum: "YYYY-MM-DD HH:MM:SSZ [0] A" (26 bytes)
     if b.len() < 26 || b[4] != b'-' || b[7] != b'-' || b[10] != b' ' || b[13] != b':' || b[16] != b':' {
@@ -806,7 +855,8 @@ pub(crate) fn staged(stage: &str) -> Result<String> {
     let pid = std::fs::read_to_string(format!("{stage}/session/xnuhost.pid")).unwrap_or_default();
     let pid = pid.trim();
     if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
-        let running = std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| String::from_utf8_lossy(&c).contains("xnuhost"));
+        let running = std::fs::read(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|c| String::from_utf8_lossy(&c).contains("xnuhost"));
         if running {
             eprintln!("ioslog: a session is open (xnuhost, pid {pid}): the store is being written. The counts are those of the checkpoint that is read; what iOS logged last may not be in it yet");
         }

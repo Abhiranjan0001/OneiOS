@@ -684,11 +684,16 @@ while read -r bl lv; do
     if echo "$lv" > "$T$bl" 2>/dev/null; then say "backlight: $bl back to $lv"; else say "backlight: $bl could not be written back (logged only)"; fi
 done < "$CTL/base/backlight" 2>/dev/null
 
-# Best-effort flashlight/torch-off sweep: xnuhost and oneios-camera are gone by
-# here. If AIDL setTorchMode(off) failed or the helper was SIGKILLed while the
-# torch was on, zero any non-zero LED/switch/flash sysfs node so One UI never
-# comes back with the flashlight stuck on. Logged only; never stops the return.
+# Flashlight/torch: xnuhost and oneios-camera are gone by here. What lights a flash LED is its switch node
+# (led:switch_N on a Qualcomm flash driver) or rear_flash; led:torch_N/brightness only holds the torch current One UI's
+# camera HAL set (10 with the torch off on an SM-S938B). Until 2026-12-08 every non-zero node was zeroed, and a zeroed
+# torch_N left One UI's flashlight dead until a restart (issue #121, v0.1.65). Now: a node the switch saved
+# (control/base/torch) goes back to One UI's value; a switch node or rear_flash with no saved value is zeroed when lit;
+# a torch_N with no saved value is zeroed only where the phone has no switch node (there it lights the LED itself).
+# Logged only; never stops the return.
 torch_off() {
+    has_switch=0
+    for sw in "$T"/sys/class/leds/led:switch_*/brightness; do [ -f "$sw" ] && has_switch=1; done
     for tn in "$T"/sys/class/leds/led:torch_*/brightness \
               "$T"/sys/class/leds/torch-light*/brightness \
               "$T"/sys/class/leds/led:switch_*/brightness \
@@ -696,11 +701,21 @@ torch_off() {
         [ -f "$tn" ] || continue
         tv=$(cat "$tn" 2>/dev/null)
         case "$tv" in ''|*[!0-9]*) continue ;; esac
-        [ "$tv" -gt 0 ] 2>/dev/null || continue
-        if echo 0 > "$tn" 2>/dev/null; then
-            say "torch: ${tn#"$T"} $tv -> 0"
+        base=$(awk -v p="${tn#"$T"}" '$1 == p { print $2; exit }' "$CTL/base/torch" 2>/dev/null)
+        case "$base" in ''|*[!0-9]*) base="" ;; esac
+        if [ -n "$base" ]; then
+            want=$base
         else
-            say "torch: ${tn#"$T"} could not be zeroed (was $tv; logged only)"
+            case "$tn" in
+                */led:torch_*|*/torch-light*) [ "$has_switch" = 0 ] || continue ;;
+            esac
+            want=0
+        fi
+        [ "$tv" != "$want" ] || continue
+        if echo "$want" > "$tn" 2>/dev/null; then
+            say "torch: ${tn#"$T"} $tv -> $want$( [ -n "$base" ] && echo " (One UI's value)")"
+        else
+            say "torch: ${tn#"$T"} could not be written (was $tv, wanted $want; logged only)"
         fi
     done
     return 0

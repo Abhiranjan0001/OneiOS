@@ -67,7 +67,8 @@ pub fn parcel_string(reply: &str) -> Option<String> {
     if status != 0 || len == u32::MAX || len as usize > chars.len() * 2 {
         return None;
     }
-    let units: Vec<u16> = chars.iter().flat_map(|w| [(*w & 0xffff) as u16, (*w >> 16) as u16]).take(len as usize).collect();
+    let units: Vec<u16> =
+        chars.iter().flat_map(|w| [(*w & 0xffff) as u16, (*w >> 16) as u16]).take(len as usize).collect();
     String::from_utf16(&units).ok()
 }
 
@@ -126,7 +127,10 @@ pub fn show(adb: &Adb, reveal: bool) -> Result<()> {
     let kept = kept_ecid(adb)?;
     match (given, kept) {
         (Some(e), _) => println!("ecid: identity-ecid {}", shown(&format!("{e:016X}"), reveal)),
-        (None, Some(e)) => println!("ecid: kept with the Data store ({STAGE}/data/unique-chip-id) {}", shown(&format!("{e:016X}"), reveal)),
+        (None, Some(e)) => println!(
+            "ecid: kept with the Data store ({STAGE}/data/unique-chip-id) {}",
+            shown(&format!("{e:016X}"), reveal)
+        ),
         (None, None) => println!("ecid: none yet (xnuhost makes one at the first boot with a Data store)"),
     }
     if let Some(e) = given.or(kept) {
@@ -135,7 +139,11 @@ pub fn show(adb: &Adb, reveal: bool) -> Result<()> {
         println!(
             "udid: {} {}",
             shown(&udid, reveal),
-            if v2 { "(udid-version 2: MobileGestalt's UniqueDeviceID)" } else { "(what udid-version 2 would give; unset now)" }
+            if v2 {
+                "(udid-version 2: MobileGestalt's UniqueDeviceID)"
+            } else {
+                "(what udid-version 2 would give; unset now)"
+            }
         );
     }
     match phone_imei(adb) {
@@ -147,9 +155,7 @@ pub fn show(adb: &Adb, reveal: bool) -> Result<()> {
 
 fn random_bytes(n: usize) -> Result<Vec<u8>> {
     let mut b = vec![0u8; n];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut b))
-        .context("reading /dev/urandom")?;
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).context("reading /dev/urandom")?;
     Ok(b)
 }
 
@@ -192,7 +198,10 @@ pub fn imei(adb: &Adb, value: Option<&str>, from_phone: bool) -> Result<()> {
         bail!("{} is not an IMEI: 15 digits whose last is the Luhn check digit", identity::masked(&imei));
     }
     phone::conf_edit(adb, &[("identity-imei".to_owned(), Some(imei.clone()))])?;
-    println!("identity: imei {} written to the session config (/baseband device-imei at the next switch)", identity::masked(&imei));
+    println!(
+        "identity: imei {} written to the session config (/baseband device-imei at the next switch)",
+        identity::masked(&imei)
+    );
     Ok(())
 }
 
@@ -216,7 +225,10 @@ mod tests {
     fn profile_lines() {
         let conf = "scale=3\n# identity-serial=NOPE\nidentity-imei=352099001761481\nidentity-serial=AAAA\n identity-serial = BCDFGH2345\n";
         let p = profile(conf);
-        assert_eq!(p, vec![("identity-serial", "BCDFGH2345".to_owned()), ("identity-imei", "352099001761481".to_owned())]);
+        assert_eq!(
+            p,
+            vec![("identity-serial", "BCDFGH2345".to_owned()), ("identity-imei", "352099001761481".to_owned())]
+        );
     }
 
     #[test]

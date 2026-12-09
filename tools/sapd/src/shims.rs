@@ -67,12 +67,7 @@ const KEY_BOARD: &str = "board-id";
 const KEYED_MESSAGE: &str = "objectForKey:";
 
 /// The C ABI trampoline Unicorn calls for every instruction in the shim area.
-pub unsafe extern "C" fn dispatch_trampoline(
-    _uc: *mut c_void,
-    address: u64,
-    _size: u32,
-    user_data: *mut c_void,
-) {
+pub unsafe extern "C" fn dispatch_trampoline(_uc: *mut c_void, address: u64, _size: u32, user_data: *mut c_void) {
     let shims = &mut *(user_data as *mut Shims);
     if let Err(e) = shims.dispatch(address) {
         shims.fail(e);
@@ -83,7 +78,11 @@ impl Shims {
     /// Create the shim area and register the memory + platform services. The
     /// caller must install the dispatch hook against the *stable* (Boxed)
     /// address of the Shims — see `Machine::open`.
-    pub fn new(engine: *mut Engine, core_exports: std::collections::HashMap<String, u64>, icxs: Vec<u8>) -> crate::Result<Shims> {
+    pub fn new(
+        engine: *mut Engine,
+        core_exports: std::collections::HashMap<String, u64>,
+        icxs: Vec<u8>,
+    ) -> crate::Result<Shims> {
         unsafe {
             (*engine).mem_map(SHIM_BASE, SHIM_SIZE)?;
         }
@@ -117,7 +116,12 @@ impl Shims {
     pub fn install_hook(&mut self) -> crate::Result<()> {
         let ptr = self as *mut Shims;
         unsafe {
-            (*self.engine).add_code_hook(SHIM_BASE, SHIM_BASE + SHIM_CODE_SIZE - 1, dispatch_trampoline, ptr as *mut c_void)?;
+            (*self.engine).add_code_hook(
+                SHIM_BASE,
+                SHIM_BASE + SHIM_CODE_SIZE - 1,
+                dispatch_trampoline,
+                ptr as *mut c_void,
+            )?;
         }
         Ok(())
     }
@@ -232,24 +236,43 @@ impl Shims {
     fn register_platform_services(&mut self) -> crate::Result<()> {
         self.add_aliases(
             &[
-                "_CFBundleGetMainBundle", "_CFDataGetBytePtr", "_CFDataGetLength", "_CFStringGetLength",
-                "_CFStringGetMaximumSizeForEncoding", "_CFUUIDCreateString", "_IORegistryEntryFromPath",
-                "_IORegistryEntrySearchCFProperty", "_IOServiceMatching", "_getenv", "_pthread_self",
+                "_CFBundleGetMainBundle",
+                "_CFDataGetBytePtr",
+                "_CFDataGetLength",
+                "_CFStringGetLength",
+                "_CFStringGetMaximumSizeForEncoding",
+                "_CFUUIDCreateString",
+                "_IORegistryEntryFromPath",
+                "_IORegistryEntrySearchCFProperty",
+                "_IOServiceMatching",
+                "_getenv",
+                "_pthread_self",
             ],
             return_zero,
         )?;
         self.add_aliases(
             &[
-                "_CFDictionaryGetValue", "_DADiskCopyDescription", "_DADiskCreateFromBSDName",
-                "_DASessionCreate", "_IORegistryEntryCreateCFProperty",
+                "_CFDictionaryGetValue",
+                "_DADiskCopyDescription",
+                "_DADiskCreateFromBSDName",
+                "_DASessionCreate",
+                "_IORegistryEntryCreateCFProperty",
             ],
             return_fake_handle,
         )?;
         self.add_aliases(
             &[
-                "_CFRelease", "_IOObjectRelease", "_close", "_close$UNIX2003", "_pthread_mutex_lock",
-                "_pthread_mutex_unlock", "_pthread_rwlock_init", "_pthread_rwlock_init$UNIX2003",
-                "_pthread_rwlock_unlock", "_pthread_rwlock_unlock$UNIX2003", "_pthread_rwlock_wrlock",
+                "_CFRelease",
+                "_IOObjectRelease",
+                "_close",
+                "_close$UNIX2003",
+                "_pthread_mutex_lock",
+                "_pthread_mutex_unlock",
+                "_pthread_rwlock_init",
+                "_pthread_rwlock_init$UNIX2003",
+                "_pthread_rwlock_unlock",
+                "_pthread_rwlock_unlock$UNIX2003",
+                "_pthread_rwlock_wrlock",
                 "_pthread_rwlock_wrlock$UNIX2003",
             ],
             return_zero,
@@ -267,7 +290,10 @@ impl Shims {
         self.add_aliases(&["_arc4random"], arc4random)?;
         self.add_aliases(&["_dlopen"], dlopen)?;
         self.add_aliases(&["_dlsym"], dlsym)?;
-        self.add_aliases(&["_fcntl", "_fcntl$UNIX2003", "_lstat$INODE64", "_statfs", "_statfs$INODE64"], return_minus_one)?;
+        self.add_aliases(
+            &["_fcntl", "_fcntl$UNIX2003", "_lstat$INODE64", "_statfs", "_statfs$INODE64"],
+            return_minus_one,
+        )?;
         self.add_aliases(&["_gettimeofday"], gettimeofday)?;
         self.add_aliases(&["_objc_msgSend"], objc_msg_send)?;
         self.add_aliases(&["_open", "_open$UNIX2003"], open)?;
@@ -278,12 +304,9 @@ impl Shims {
 
         self.errno = self.add_data("guest.errno", &[0u8; 8])?;
         self.add_data("___stack_chk_guard", &[0xA5, 0x71, 0x3C, 0xD9, 0x86, 0x42, 0xEF, 0x10])?;
-        for name in [
-            "_kCFAllocatorDefault",
-            "_kCFAllocatorNull",
-            "_kDADiskDescriptionVolumeUUIDKey",
-            "_kIOMasterPortDefault",
-        ] {
+        for name in
+            ["_kCFAllocatorDefault", "_kCFAllocatorNull", "_kDADiskDescriptionVolumeUUIDKey", "_kIOMasterPortDefault"]
+        {
             self.add_data(name, &[0u8; 8])?;
         }
         Ok(())
@@ -292,7 +315,8 @@ impl Shims {
     // ---- guest-facing helpers -------------------------------------------------
 
     pub fn argument(&self, index: usize) -> crate::Result<u64> {
-        const REGS: [c_int; 6] = [unicorn::REG_RDI, unicorn::REG_RSI, unicorn::REG_RDX, unicorn::REG_RCX, unicorn::REG_R8, unicorn::REG_R9];
+        const REGS: [c_int; 6] =
+            [unicorn::REG_RDI, unicorn::REG_RSI, unicorn::REG_RDX, unicorn::REG_RCX, unicorn::REG_R8, unicorn::REG_R9];
         if index < REGS.len() {
             return unsafe { (*self.engine).reg_read(REGS[index]) };
         }
@@ -404,23 +428,14 @@ impl Shims {
     }
 
     fn refill_entropy(&mut self) {
-        let rc = unsafe {
-            libc::getentropy(
-                self.entropy_buf.as_mut_ptr() as *mut c_void,
-                self.entropy_buf.len(),
-            )
-        };
+        let rc = unsafe { libc::getentropy(self.entropy_buf.as_mut_ptr() as *mut c_void, self.entropy_buf.len()) };
         if rc == 0 {
             self.entropy_pos = 0;
             return;
         }
         if self.urandom_fd < 0 {
-            self.urandom_fd = unsafe {
-                libc::open(
-                    b"/dev/urandom\0".as_ptr() as *const _,
-                    libc::O_RDONLY | libc::O_CLOEXEC,
-                )
-            };
+            self.urandom_fd =
+                unsafe { libc::open(b"/dev/urandom\0".as_ptr() as *const _, libc::O_RDONLY | libc::O_CLOEXEC) };
         }
         if self.urandom_fd >= 0 {
             let mut filled = 0usize;
@@ -479,10 +494,8 @@ impl Shims {
     }
 
     fn release(&mut self, address: u64) -> crate::Result<()> {
-        let allocation = self
-            .allocations
-            .remove(&address)
-            .ok_or_else(|| anyhow::anyhow!("free unknown pointer {address:#x}"))?;
+        let allocation =
+            self.allocations.remove(&address).ok_or_else(|| anyhow::anyhow!("free unknown pointer {address:#x}"))?;
         unsafe {
             (*self.engine).mem_zero(address, allocation.reserved)?;
         }
@@ -562,9 +575,7 @@ fn shim_malloc_size(shims: &mut Shims) -> crate::Result<()> {
 fn shim_calloc(shims: &mut Shims) -> crate::Result<()> {
     let count = shims.argument(0)?;
     let size = shims.argument(1)?;
-    let total = count
-        .checked_mul(size)
-        .ok_or_else(|| anyhow::anyhow!("allocation size overflows"))?;
+    let total = count.checked_mul(size).ok_or_else(|| anyhow::anyhow!("allocation size overflows"))?;
     let address = shims.allocate(total)?;
     if total != 0 {
         unsafe {
@@ -844,9 +855,7 @@ fn dlsym(shims: &mut Shims) -> crate::Result<()> {
 fn gettimeofday(shims: &mut Shims) -> crate::Result<()> {
     let time_address = shims.argument(0)?;
     let zone_address = shims.argument(1)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     if time_address != 0 {
         let mut value = [0u8; 16];
         value[0..8].copy_from_slice(&(now.as_secs()).to_le_bytes());
@@ -954,19 +963,11 @@ mod tests {
         use std::time::Instant;
 
         let mut engine = Box::new(Engine::new().expect("unicorn engine"));
-        engine
-            .mem_map(Machine::heap_base(), Machine::heap_size())
-            .expect("map heap");
-        engine
-            .mem_map(crate::machine::SCRATCH_BASE, 0x1000)
-            .expect("map scratch");
+        engine.mem_map(Machine::heap_base(), Machine::heap_size()).expect("map heap");
+        engine.mem_map(crate::machine::SCRATCH_BASE, 0x1000).expect("map scratch");
 
-        let mut shims = Shims::new(
-            &mut *engine as *mut Engine,
-            std::collections::HashMap::new(),
-            Vec::new(),
-        )
-        .expect("shims");
+        let mut shims =
+            Shims::new(&mut *engine as *mut Engine, std::collections::HashMap::new(), Vec::new()).expect("shims");
 
         // (a) 20,000 arc4random shim calls via Shims::dispatch
         let arc4_addr = shims.resolve("_arc4random").expect("resolve _arc4random");
@@ -1033,9 +1034,7 @@ mod tests {
             assert_ne!(ptr, 0);
 
             engine.reg_write(unicorn::REG_RDI, ptr).expect("rdi ptr");
-            engine
-                .reg_write(unicorn::REG_RSI, (i & 0xff) as u64)
-                .expect("rsi val");
+            engine.reg_write(unicorn::REG_RSI, (i & 0xff) as u64).expect("rsi val");
             engine.reg_write(unicorn::REG_RDX, 256).expect("rdx len");
             shims.dispatch(memset_addr).expect("memset dispatch");
 

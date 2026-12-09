@@ -274,11 +274,7 @@ impl ApfsTree {
                 if max_offset.is_some_and(|cap| offset >= cap) {
                     return Ok(());
                 }
-                out.push((
-                    offset,
-                    u64_at(val, 0).ok_or_else(bad)? & LENGTH_MASK,
-                    u64_at(val, 8).ok_or_else(bad)?,
-                ));
+                out.push((offset, u64_at(val, 0).ok_or_else(bad)? & LENGTH_MASK, u64_at(val, 8).ok_or_else(bad)?));
             }
             Ok(())
         })?;
@@ -301,16 +297,31 @@ impl ApfsTree {
         let bad = || self.bad();
         // (a child was checked when its parent named it, below)
         let n = if depth == 0 {
-            self.node_at(paddr, check::Want { what: check::What::ExtentNode, from: check::NOWHERE, oid: Some(paddr), root: true, level: None })?
+            self.node_at(
+                paddr,
+                check::Want {
+                    what: check::What::ExtentNode,
+                    from: check::NOWHERE,
+                    oid: Some(paddr),
+                    root: true,
+                    level: None,
+                },
+            )?
         } else {
             self.node(paddr)?
         };
         let fixed = n.flags & 4 != 0;
         let toc_kv = |i: usize| -> Result<(usize, usize), Fail> {
             if fixed {
-                Ok((u16_at(n.data, n.toc + 4 * i).ok_or_else(bad)? as usize, u16_at(n.data, n.toc + 4 * i + 2).ok_or_else(bad)? as usize))
+                Ok((
+                    u16_at(n.data, n.toc + 4 * i).ok_or_else(bad)? as usize,
+                    u16_at(n.data, n.toc + 4 * i + 2).ok_or_else(bad)? as usize,
+                ))
             } else {
-                Ok((u16_at(n.data, n.toc + 8 * i).ok_or_else(bad)? as usize, u16_at(n.data, n.toc + 8 * i + 4).ok_or_else(bad)? as usize))
+                Ok((
+                    u16_at(n.data, n.toc + 8 * i).ok_or_else(bad)? as usize,
+                    u16_at(n.data, n.toc + 8 * i + 4).ok_or_else(bad)? as usize,
+                ))
             }
         };
         // Binary search for the first entry with stream >= id directly over the node's TOC bytes.
@@ -360,7 +371,16 @@ impl ApfsTree {
             let value = n.vals.checked_sub(v).ok_or_else(bad)?;
             let child = u64_at(n.data, value).ok_or_else(bad)?;
             if self.strict {
-                self.node_at(child, check::Want { what: check::What::ExtentNode, from: paddr, oid: Some(child), root: false, level: Some(n.level.wrapping_sub(1)) })?;
+                self.node_at(
+                    child,
+                    check::Want {
+                        what: check::What::ExtentNode,
+                        from: paddr,
+                        oid: Some(child),
+                        root: false,
+                        level: Some(n.level.wrapping_sub(1)),
+                    },
+                )?;
             }
             self.fext(id, child, depth + 1, max_offset, out)?;
         }
@@ -371,7 +391,9 @@ impl ApfsTree {
     pub fn read_file(&self, oid: u64) -> Result<Vec<u8>, Fail> {
         let info = self.stat_and_decmpfs(oid)?;
         if info.stat.bsd_flags & UF_COMPRESSED != 0 {
-            let attr = info.decmpfs.ok_or_else(|| err!("{}: object {oid} is marked compressed and has no com.apple.decmpfs attribute", self.path))?;
+            let attr = info.decmpfs.ok_or_else(|| {
+                err!("{}: object {oid} is marked compressed and has no com.apple.decmpfs attribute", self.path)
+            })?;
             let fork = info.resource_fork;
             return decmpfs::decode(&attr, move || fork.ok_or_else(|| "no resource fork".to_string()))
                 .map_err(|e| err!("{}: object {oid}, a compressed file (decmpfs): {e}", self.path));
@@ -392,7 +414,9 @@ impl ApfsTree {
     pub fn read_file_head(&self, oid: u64, max_bytes: usize) -> Result<Vec<u8>, Fail> {
         let info = self.stat_and_decmpfs(oid)?;
         if info.stat.bsd_flags & UF_COMPRESSED != 0 {
-            let attr = info.decmpfs.ok_or_else(|| err!("{}: object {oid} is marked compressed and has no com.apple.decmpfs attribute", self.path))?;
+            let attr = info.decmpfs.ok_or_else(|| {
+                err!("{}: object {oid} is marked compressed and has no com.apple.decmpfs attribute", self.path)
+            })?;
             let fork = info.resource_fork;
             let mut data = decmpfs::decode(&attr, move || fork.ok_or_else(|| "no resource fork".to_string()))
                 .map_err(|e| err!("{}: object {oid}, a compressed file (decmpfs): {e}", self.path))?;

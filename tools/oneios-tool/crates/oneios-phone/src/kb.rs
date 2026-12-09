@@ -45,7 +45,11 @@ pub fn sources(repo: &Path, build: &str) -> Result<Vec<(String, PathBuf)>> {
         .with_context(|| os.display().to_string())?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("ios-") && n.ends_with(&format!("-{build}"))))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("ios-") && n.ends_with(&format!("-{build}")))
+        })
         .collect();
     profiles.sort();
     let [profile] = profiles.as_slice() else {
@@ -85,14 +89,20 @@ pub fn sources(repo: &Path, build: &str) -> Result<Vec<(String, PathBuf)>> {
         }
     }
     if found.is_empty() {
-        bail!("kb: no fileset-*-symbols.json in {}", dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "));
+        bail!(
+            "kb: no fileset-*-symbols.json in {}",
+            dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+        );
     }
     for (name, f) in found {
         out.push((format!("match/fixtures/{name}"), f));
     }
     for (_, path) in &out {
         if !path.is_file() {
-            bail!("kb: {} is missing: the records of build {build} (kernel/prelink/README.md, \"Another build\")", path.display());
+            bail!(
+                "kb: {} is missing: the records of build {build} (kernel/prelink/README.md, \"Another build\")",
+                path.display()
+            );
         }
     }
     out.sort();
@@ -186,9 +196,18 @@ pub fn run(repo: &Path, fork: &Path, build: &str, check: bool) -> Result<()> {
         bail!("kb: {} holds files that are not build {build}'s pairing files: {}", dir.display(), extra.join(", "));
     }
     if check && !differ.is_empty() {
-        bail!("kb: {} differs from this checkout's records of {build}: {} (oneios-tool app kb {build})", dir.display(), differ.join(", "));
+        bail!(
+            "kb: {} differs from this checkout's records of {build}: {} (oneios-tool app kb {build})",
+            dir.display(),
+            differ.join(", ")
+        );
     }
-    println!("kb: {} is build {build}'s ({} files{})", dir.display(), files.len(), if differ.is_empty() { ", none changed" } else { "" });
+    println!(
+        "kb: {} is build {build}'s ({} files{})",
+        dir.display(),
+        files.len(),
+        if differ.is_empty() { ", none changed" } else { "" }
+    );
     Ok(())
 }
 
@@ -201,7 +220,12 @@ mod tests {
         let profile = b"[ipsw]\nproduct = \"iPhone18,2\"\nbuild = \"24B156\"\n[kernel.prelink]\nkernelcache_sha256 = \"f6f3\" # pinned\n".to_vec();
         let files = vec![("pairs.json".to_string(), b"{}".to_vec()), ("profile.toml".to_string(), profile)];
         let text = manifest("24B156", &files).unwrap();
-        assert!(text.starts_with("{\n \"build\": \"24B156\",\n \"device\": \"iPhone18,2\",\n \"files\": {\n  \"pairs.json\": \"44136fa3"), "{text}");
+        assert!(
+            text.starts_with(
+                "{\n \"build\": \"24B156\",\n \"device\": \"iPhone18,2\",\n \"files\": {\n  \"pairs.json\": \"44136fa3"
+            ),
+            "{text}"
+        );
         assert!(text.ends_with("\"kernelcache_sha256\": \"f6f3\",\n \"profile\": \"profile.toml\"\n}"), "{text}");
         assert!(manifest("24A446", &files).unwrap_err().to_string().contains("build is 24B156"));
         assert_eq!(folder("24A446"), "app-android/app/src/full/assets/kb");

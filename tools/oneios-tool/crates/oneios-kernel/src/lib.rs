@@ -44,8 +44,8 @@ pub mod gen;
 pub mod hid_layout;
 pub mod host_cc;
 pub mod hosted_build;
-pub mod hosted_fixup;
 pub mod hosted_device;
+pub mod hosted_fixup;
 pub mod iig_fix;
 pub mod kdk_headers;
 pub mod layout;
@@ -205,12 +205,15 @@ pub fn main(command: Command) -> i32 {
             Archive::Codec => build_oneios_codec::main(),
             Archive::Gpu => build_oneios_gpu::main(),
             Archive::Display => build_oneios_display::main(),
-        }.map(|()| 0),
+        }
+        .map(|()| 0),
         Command::BuildRecord(args) => build_record::main(args),
         Command::Layout { which: Family::Hid, args } => hid_layout::main(args).map(|()| 0),
         Command::Layout { which: Family::Net, args } => net_layout::main(args).map(|()| 0),
         Command::PortLegacyDisplay(args) => port_legacy_display::main(args).map(|()| 0),
-        Command::CompileCommand { record, source, object, repo } => compile_command(record, source, object, repo).map(|()| 0),
+        Command::CompileCommand { record, source, object, repo } => {
+            compile_command(record, source, object, repo).map(|()| 0)
+        }
         Command::Drivers(args) => drivers_build::main(args).map(|()| 0),
         Command::HostedBuild(args) => hosted_build::main(&args),
         Command::HostedFixup { kernel } => hosted_fixup::main(&kernel).map(|()| 0),
@@ -221,7 +224,9 @@ pub fn main(command: Command) -> i32 {
         Command::HostedSeries { board, series, append_patch } => {
             hosted_device::series_main(&board, &series, append_patch.as_deref()).map(|()| 0)
         }
-        Command::HostedArchives { board, defconfig, entries } => hosted_device::archives_main(&board, &defconfig, &entries).map(|()| 0),
+        Command::HostedArchives { board, defconfig, entries } => {
+            hosted_device::archives_main(&board, &defconfig, &entries).map(|()| 0)
+        }
         Command::HostCc { setup_toolchain, clt, clang } => host_cc::main(&setup_toolchain, &clt, &clang).map(|()| 0),
         Command::DisplayCapture(args) => display_capture::main(args).map(|()| 0),
         Command::SeriesCheck { repo } => series_check::main(repo.as_deref()),

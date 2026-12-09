@@ -48,39 +48,15 @@ const EXTRA_MESA_PATCHES: &[&str] = &[
     "turnip-a750-sysmem-prim-mode.patch",
 ];
 const PLUGIN_INCLUDES: &[(&str, &str)] = &[
-    (
-        "drivers/brightness/BacklightMode.inc",
-        "backboardd brightness control",
-    ),
-    (
-        "userland/metal/DisplayWide.inc",
-        "optional FP16 framebuffer",
-    ),
-    (
-        "userland/metal/ScreenRecord.inc",
-        "optional screen-record scaler",
-    ),
-    (
-        "userland/metal/PrewarmSwitches.inc",
-        "pipeline prewarm switches",
-    ),
-    (
-        "userland/metal/DisplayLinks.inc",
-        "panel-rate display links",
-    ),
+    ("drivers/brightness/BacklightMode.inc", "backboardd brightness control"),
+    ("userland/metal/DisplayWide.inc", "optional FP16 framebuffer"),
+    ("userland/metal/ScreenRecord.inc", "optional screen-record scaler"),
+    ("userland/metal/PrewarmSwitches.inc", "pipeline prewarm switches"),
+    ("userland/metal/DisplayLinks.inc", "panel-rate display links"),
     ("userland/metal/KeepRoom.inc", "command-pool headroom"),
-    (
-        "userland/metal/CompileDeadline.inc",
-        "per-client compile deadline",
-    ),
-    (
-        "userland/metal/SnapshotFormat.inc",
-        "JPEG/PNG SpringBoard snapshots",
-    ),
-    (
-        "userland/metal/CommandPoolRow.inc",
-        "command-pool diagnostics",
-    ),
+    ("userland/metal/CompileDeadline.inc", "per-client compile deadline"),
+    ("userland/metal/SnapshotFormat.inc", "JPEG/PNG SpringBoard snapshots"),
+    ("userland/metal/CommandPoolRow.inc", "command-pool diagnostics"),
     ("userland/metal/ShaderFix.inc", "shader-fix switch"),
 ];
 
@@ -132,28 +108,20 @@ impl<'a> MetalBuild<'a> {
         }
         let here = root.join("userland/metal");
         let hooks = here.join(format!("hooks/{}.json", options.target.replace(' ', "-")));
-        let work = options.work.clone().unwrap_or_else(|| {
-            root.join(if options.runtime == "rt" {
-                "out/metal-rt"
-            } else {
-                "out/metal"
-            })
-        });
+        let work = options
+            .work
+            .clone()
+            .unwrap_or_else(|| root.join(if options.runtime == "rt" { "out/metal-rt" } else { "out/metal" }));
         fs::create_dir_all(&work)?;
         let work = work.canonicalize()?;
         let staged = work.join("root");
         let ios = IosEnv::load(root)?;
         let mut paths = vec![here.join("shim")];
-        paths.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
         let path = std::env::join_paths(paths)?;
         let ar = if ios.host == "Darwin" {
-            let brew = output_text(
-                &mut Command::new("brew").args(["--prefix", "llvm"]),
-                "brew llvm",
-            )
-            .unwrap_or_else(|_| "/opt/homebrew/opt/llvm".into());
+            let brew = output_text(&mut Command::new("brew").args(["--prefix", "llvm"]), "brew llvm")
+                .unwrap_or_else(|_| "/opt/homebrew/opt/llvm".into());
             let candidate = PathBuf::from(brew).join("bin/llvm-ar");
             if oneios_ios::is_executable(&candidate) {
                 candidate
@@ -199,10 +167,7 @@ impl<'a> MetalBuild<'a> {
             .env("CC_arm64e_apple_ios", self.ios.dir.join("ios-clang"))
             .env("CXX_arm64e_apple_ios", self.ios.dir.join("ios-clang++"))
             .env("AR_arm64e_apple_ios", &self.ar)
-            .env(
-                "CARGO_TARGET_ARM64E_APPLE_IOS_LINKER",
-                self.ios.dir.join("ios-clang"),
-            );
+            .env("CARGO_TARGET_ARM64E_APPLE_IOS_LINKER", self.ios.dir.join("ios-clang"));
         self.ios.apply(&mut command);
         if self.ios.host != "Darwin" {
             command.env("SDKROOT", &self.ios.sdk);
@@ -236,20 +201,12 @@ impl<'a> MetalBuild<'a> {
             "mesa-droidvm",
         ] {
             if !self.external.join(name).is_dir() {
-                return Err(format!(
-                    "metal: no external/{name} (scripts/setup/get-references.sh {name})"
-                )
-                .into());
+                return Err(format!("metal: no external/{name} (scripts/setup/get-references.sh {name})").into());
             }
         }
-        for directory in [
-            "drivers",
-            "kits",
-            ".cache/gpu-reference",
-            ".cache/mesa-venv/bin",
-            ".cache/mesa-tools/bin",
-            "build",
-        ] {
+        for directory in
+            ["drivers", "kits", ".cache/gpu-reference", ".cache/mesa-venv/bin", ".cache/mesa-tools/bin", "build"]
+        {
             fs::create_dir_all(self.staged.join(directory))?;
         }
         let base = self.external.join("Droid-VM-UniXNU");
@@ -264,16 +221,10 @@ impl<'a> MetalBuild<'a> {
                 let name = patch.file_name().unwrap().to_string_lossy();
                 fs::copy(patch, destination.join(format!("9{name}")))?;
             }
-            say(&format!(
-                "copied {} OneiOS metal2vulkan patches",
-                own_m2v.len()
-            ));
+            say(&format!("copied {} OneiOS metal2vulkan patches", own_m2v.len()));
         }
         for name in EXTRA_MESA_PATCHES {
-            copy_file(
-                &self.here.join(name),
-                &self.staged.join("patches/mesa").join(name),
-            )?;
+            copy_file(&self.here.join(name), &self.staged.join("patches/mesa").join(name))?;
         }
         for name in [
             "trace-metal-vulkan-init.patch",
@@ -281,10 +232,7 @@ impl<'a> MetalBuild<'a> {
             "m2v-idle-memory.patch",
             "m2v-compile-deadline.patch",
         ] {
-            copy_file(
-                &self.here.join(name),
-                &self.staged.join("patches/metal2vulkan").join(name),
-            )?;
+            copy_file(&self.here.join(name), &self.staged.join("patches/metal2vulkan").join(name))?;
         }
         copy_file(
             &self.here.join("trace-metal-surfaces.patch"),
@@ -296,19 +244,12 @@ impl<'a> MetalBuild<'a> {
             ("NativeMobileDisplay", "drivers/GopFramebuffer"),
             ("AdrenoPM4", "kits/AdrenoPM4"),
         ] {
-            sync_tree(
-                &self.external.join(source),
-                &self.staged.join(destination),
-                true,
-            )?;
+            sync_tree(&self.external.join(source), &self.staged.join(destination), true)?;
         }
         let meson = find_tool("meson").ok_or("metal: no meson in PATH")?;
         symlink(&meson, &self.staged.join(".cache/mesa-venv/bin/meson"))?;
         if self.ios.host == "Darwin" {
-            if let Ok(prefix) = output_text(
-                &mut Command::new("brew").args(["--prefix", "bison"]),
-                "brew bison",
-            ) {
+            if let Ok(prefix) = output_text(&mut Command::new("brew").args(["--prefix", "bison"]), "brew bison") {
                 let bison = PathBuf::from(prefix).join("bin/bison");
                 if oneios_ios::is_executable(&bison) {
                     symlink(&bison, &self.staged.join(".cache/mesa-tools/bin/bison"))?;
@@ -324,17 +265,10 @@ impl<'a> MetalBuild<'a> {
             .and_then(serde_json::Value::as_array)
             .ok_or("metal: adreno-compiler-inputs.json has no patches list")?
         {
-            patches.push(
-                self.staged
-                    .join(patch.as_str().ok_or("metal: non-string Mesa patch")?),
-            );
+            patches.push(self.staged.join(patch.as_str().ok_or("metal: non-string Mesa patch")?));
         }
         for name in MESA_PATCHES {
-            patches.push(
-                self.staged
-                    .join("patches/mesa")
-                    .join(format!("{name}.patch")),
-            );
+            patches.push(self.staged.join("patches/mesa").join(format!("{name}.patch")));
         }
         let mut hash_input = fs::read(&pins)?;
         for patch in &patches {
@@ -345,19 +279,12 @@ impl<'a> MetalBuild<'a> {
         let stamp = self.staged.join("build/mesa-patches.stamp");
         if !mesa.join(".git").exists() {
             checked(
-                Command::new("git")
-                    .arg("clone")
-                    .arg("-q")
-                    .arg(self.external.join("mesa-droidvm"))
-                    .arg(&mesa),
+                Command::new("git").arg("clone").arg("-q").arg(self.external.join("mesa-droidvm")).arg(&mesa),
                 "clone Mesa work tree",
             )?;
             let _ = fs::remove_file(&stamp);
         } else if fs::read_to_string(&stamp).ok().as_deref().map(str::trim) != Some(&wanted) {
-            checked(
-                self.git(&mesa).args(["checkout", "-q", "--", "."]),
-                "reset Mesa",
-            )?;
+            checked(self.git(&mesa).args(["checkout", "-q", "--", "."]), "reset Mesa")?;
             checked(self.git(&mesa).args(["clean", "-qfd"]), "clean Mesa")?;
             let _ = fs::remove_file(&stamp);
             say("Mesa patch inputs changed: returned to the pin for a clean apply");
@@ -367,15 +294,8 @@ impl<'a> MetalBuild<'a> {
                 checked(self.git(&mesa).arg("apply").arg(patch), "apply Mesa patch")?;
             }
             fs::write(&stamp, format!("{wanted}\n"))?;
-            let revision = output_text(
-                self.git(&mesa).args(["rev-parse", "--short", "HEAD"]),
-                "Mesa revision",
-            )?;
-            say(&format!(
-                "Mesa {revision} with {} patches in {}",
-                patches.len(),
-                mesa.display()
-            ));
+            let revision = output_text(self.git(&mesa).args(["rev-parse", "--short", "HEAD"]), "Mesa revision")?;
+            say(&format!("Mesa {revision} with {} patches in {}", patches.len(), mesa.display()));
         }
 
         let m2v = self.staged.join(".cache/gpu-reference/metal2vulkan");
@@ -384,50 +304,28 @@ impl<'a> MetalBuild<'a> {
                 fs::create_dir_all(parent)?;
             }
             checked(
-                Command::new("git")
-                    .arg("clone")
-                    .arg("-q")
-                    .arg(self.external.join("metal2vulkan"))
-                    .arg(&m2v),
+                Command::new("git").arg("clone").arg("-q").arg(self.external.join("metal2vulkan")).arg(&m2v),
                 "clone metal2vulkan work tree",
             )?;
         }
         let knows = self.compiler_knows_unused_global()?;
-        metal::stage_edit(
-            &self.staged,
-            &self.hooks,
-            &self.jobs.to_string(),
-            knows,
-            self.runtime == "rt",
-        )?;
+        metal::stage_edit(&self.staged, &self.hooks, &self.jobs.to_string(), knows, self.runtime == "rt")?;
 
         let mut m2v_inputs = vec![self.staged.join("scripts/build-adreno-metal-bridge.py")];
-        m2v_inputs.extend(patch_files(
-            &self.staged.join("drivers/AdrenoMetal/bridge/patches"),
-        )?);
+        m2v_inputs.extend(patch_files(&self.staged.join("drivers/AdrenoMetal/bridge/patches"))?);
         m2v_inputs.extend(patch_files(&self.staged.join("patches/metal2vulkan"))?);
         let wanted = hash_files(&m2v_inputs)?;
         let stamp = self.staged.join("build/m2v-patches.stamp");
         let old = fs::read_to_string(&stamp).ok();
-        let dirty = output_text(
-            self.git(&m2v).args(["status", "--porcelain"]),
-            "metal2vulkan status",
-        )?;
-        if (old.is_some() && old.as_deref().map(str::trim) != Some(&wanted))
-            || (old.is_none() && !dirty.is_empty())
-        {
-            checked(
-                self.git(&m2v).args(["checkout", "-q", "--", "."]),
-                "reset metal2vulkan",
-            )?;
+        let dirty = output_text(self.git(&m2v).args(["status", "--porcelain"]), "metal2vulkan status")?;
+        if (old.is_some() && old.as_deref().map(str::trim) != Some(&wanted)) || (old.is_none() && !dirty.is_empty()) {
+            checked(self.git(&m2v).args(["checkout", "-q", "--", "."]), "reset metal2vulkan")?;
             checked(self.git(&m2v).args(["clean", "-qfd"]), "clean metal2vulkan")?;
             say("metal2vulkan patch inputs changed: returned to the pin");
         }
         fs::write(stamp, format!("{wanted}\n"))?;
 
-        let plugin = self
-            .staged
-            .join("drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm");
+        let plugin = self.staged.join("drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm");
         for (include, description) in PLUGIN_INCLUDES {
             append_file(&self.root.join(include), &plugin)?;
             say(&format!("staged {include}: {description}"));
@@ -442,16 +340,7 @@ impl<'a> MetalBuild<'a> {
     fn compiler_knows_unused_global(&self) -> Result<bool> {
         let mut child = self
             .command(self.ios.dir.join("ios-clang"), self.jobs)
-            .args([
-                "-Werror",
-                "-Wno-error=unused-but-set-global",
-                "-x",
-                "c",
-                "-c",
-                "-",
-                "-o",
-                "/dev/null",
-            ])
+            .args(["-Werror", "-Wno-error=unused-but-set-global", "-x", "c", "-c", "-", "-o", "/dev/null"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -462,20 +351,16 @@ impl<'a> MetalBuild<'a> {
 
     fn turnip_cross_inputs(&self) -> Result<String> {
         let mut lines = vec![output_text(
-            self.command("xcrun", self.jobs)
-                .args(["--sdk", "iphoneos", "--show-sdk-path"]),
+            self.command("xcrun", self.jobs).args(["--sdk", "iphoneos", "--show-sdk-path"]),
             "Turnip SDK path",
         )?];
         for tool in ["clang", "clang++", "ar", "strip"] {
             lines.push(output_text(
-                self.command("xcrun", self.jobs)
-                    .args(["--sdk", "iphoneos", "--find", tool]),
+                self.command("xcrun", self.jobs).args(["--sdk", "iphoneos", "--find", tool]),
                 "Turnip tool path",
             )?);
         }
-        lines.push(oneios_common::sha256_hex(&fs::read(
-            self.staged.join("scripts/build-turnip-darwin.py"),
-        )?));
+        lines.push(oneios_common::sha256_hex(&fs::read(self.staged.join("scripts/build-turnip-darwin.py"))?));
         Ok(lines.join("\n") + "\n")
     }
 
@@ -503,9 +388,11 @@ impl<'a> MetalBuild<'a> {
             fs::write(&script, narrowed)?;
         }
         let result = checked(
-            self.command("python3", jobs)
-                .current_dir(&self.staged)
-                .args(["scripts/build-turnip-darwin.py", "--target", "ios27"]),
+            self.command("python3", jobs).current_dir(&self.staged).args([
+                "scripts/build-turnip-darwin.py",
+                "--target",
+                "ios27",
+            ]),
             "build Turnip",
         );
         fs::write(&script, original)?;
@@ -516,9 +403,7 @@ impl<'a> MetalBuild<'a> {
 
     fn plugin(&self, jobs: usize) -> Result<()> {
         job::step("Metal plugin");
-        let id_file = self
-            .staged
-            .join("build/mesa-tu-ios27/oneios-tu-build-id.txt");
+        let id_file = self.staged.join("build/mesa-tu-ios27/oneios-tu-build-id.txt");
         if id_file.is_file() {
             let id = fs::read_to_string(&id_file)?.trim().to_string();
             if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -531,9 +416,11 @@ impl<'a> MetalBuild<'a> {
             say(&format!("Turnip pipeline cache id {id}"));
         }
         checked(
-            self.command("python3", jobs)
-                .current_dir(&self.staged)
-                .args(["scripts/build-adreno-metal-plugin.py", "--target", "ios27"]),
+            self.command("python3", jobs).current_dir(&self.staged).args([
+                "scripts/build-adreno-metal-plugin.py",
+                "--target",
+                "ios27",
+            ]),
             "build Metal plugin",
         )?;
         Ok(())
@@ -541,13 +428,9 @@ impl<'a> MetalBuild<'a> {
 
     fn finish(&self) -> Result<()> {
         job::step("Metal bundle checks");
-        let built = self
-            .staged
-            .join("build/adreno-metal-plugin27/NativeAdrenoMetal.bundle");
+        let built = self.staged.join("build/adreno-metal-plugin27/NativeAdrenoMetal.bundle");
         let bundle = self.out.join("NativeAdrenoMetal.bundle");
-        if !built.join("NativeAdrenoMetal").is_file()
-            || !built.join("libvulkan_freedreno.dylib").is_file()
-        {
+        if !built.join("NativeAdrenoMetal").is_file() || !built.join("libvulkan_freedreno.dylib").is_file() {
             return Err(format!("metal: no built bundle in {}", built.display()).into());
         }
         fs::create_dir_all(self.out)?;
@@ -569,11 +452,7 @@ impl<'a> MetalBuild<'a> {
             check.arg("--sdk");
             say("guest shared-cache stubs unavailable; checking SDK stubs");
         }
-        check
-            .arg("--local")
-            .arg(&turnip)
-            .arg(&frontend)
-            .arg(&turnip);
+        check.arg("--local").arg(&turnip).arg(&frontend).arg(&turnip);
         self.ios.apply(&mut check);
         let output = output_checked(&mut check, "check Metal Mach-O files")?;
         fs::write(self.out.join("NativeAdrenoMetal.check.txt"), &output.stdout)?;
@@ -590,10 +469,7 @@ impl<'a> MetalBuild<'a> {
             .arg(self.target);
         self.ios.apply(&mut record);
         checked(&mut record, "record Metal build")?;
-        fs::write(
-            self.out.join("NativeAdrenoMetal.runtime"),
-            format!("{}\n", self.runtime),
-        )?;
+        fs::write(self.out.join("NativeAdrenoMetal.runtime"), format!("{}\n", self.runtime))?;
         say(&format!("bundle {}", bundle.display()));
         Ok(())
     }
@@ -601,59 +477,32 @@ impl<'a> MetalBuild<'a> {
     fn addon(&self) -> Result<()> {
         job::step("Metal addon");
         let bundle = self.out.join("NativeAdrenoMetal.bundle");
-        for name in [
-            "NativeAdrenoMetal",
-            "libvulkan_freedreno.dylib",
-            "oneios-target",
-        ] {
+        for name in ["NativeAdrenoMetal", "libvulkan_freedreno.dylib", "oneios-target"] {
             if !bundle.join(name).is_file() {
-                return Err(format!(
-                    "metal: incomplete bundle in {}: run the build first",
-                    self.out.display()
-                )
-                .into());
+                return Err(format!("metal: incomplete bundle in {}: run the build first", self.out.display()).into());
             }
         }
         let actual = fs::read_to_string(bundle.join("oneios-target"))?;
         if actual.trim() != self.target {
-            return Err(format!(
-                "metal: bundle target {} does not match {}",
-                actual.trim(),
-                self.target
-            )
-            .into());
+            return Err(format!("metal: bundle target {} does not match {}", actual.trim(), self.target).into());
         }
-        metal::addon(
-            &self.out.join("NativeAdrenoMetal.gpuaddon"),
-            Some(&bundle),
-            None,
-            None,
-        )?;
+        metal::addon(&self.out.join("NativeAdrenoMetal.gpuaddon"), Some(&bundle), None, None)?;
         Ok(())
     }
 }
 
 pub fn build(root: &Path, options: &BuildOptions<'_>) -> Result<()> {
     let build = MetalBuild::new(root, options)?;
-    let wants =
-        |component| options.components.is_empty() || options.components.contains(&component);
+    let wants = |component| options.components.is_empty() || options.components.contains(&component);
     if wants(Component::Stage) {
         build.stage()?;
     }
-    let rt_bridge = build
-        .staged
-        .join("build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a");
-    let rt_work = std::env::var_os("M2V_RT_WORK")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("out/m2v-rt"));
+    let rt_bridge = build.staged.join("build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a");
+    let rt_work = std::env::var_os("M2V_RT_WORK").map(PathBuf::from).unwrap_or_else(|| root.join("out/m2v-rt"));
     if wants(Component::Turnip) && wants(Component::Plugin) && build.runtime == "rt" {
         let first = (build.jobs / 2).max(1);
         let second = (build.jobs - first).max(1);
-        run_pair(
-            || build.turnip(first),
-            || rt_ios_at(root, &rt_work, &rt_bridge, second),
-            build.jobs,
-        )?;
+        run_pair(|| build.turnip(first), || rt_ios_at(root, &rt_work, &rt_bridge, second), build.jobs)?;
     } else {
         if wants(Component::Turnip) {
             build.turnip(build.jobs)?;
@@ -800,10 +649,7 @@ fn rt_source_tree(root: &Path, work: &Path, source: &Path) -> Result<()> {
     job::step("Metal RT source");
     let external = root.join("external/metal2vulkan");
     if !external.join(".git").exists() {
-        return Err(
-            "metal-rt: no external/metal2vulkan (scripts/setup/get-references.sh metal2vulkan)"
-                .into(),
-        );
+        return Err("metal-rt: no external/metal2vulkan (scripts/setup/get-references.sh metal2vulkan)".into());
     }
     let present = Command::new("git")
         .arg("-C")
@@ -815,12 +661,7 @@ fn rt_source_tree(root: &Path, work: &Path, source: &Path) -> Result<()> {
         .success();
     if !present {
         checked(
-            Command::new("git").arg("-C").arg(&external).args([
-                "fetch",
-                "-q",
-                "origin",
-                "development",
-            ]),
+            Command::new("git").arg("-C").arg(&external).args(["fetch", "-q", "origin", "development"]),
             "fetch metal2vulkan development",
         )?;
     }
@@ -836,48 +677,20 @@ fn rt_source_tree(root: &Path, work: &Path, source: &Path) -> Result<()> {
             "create metal2vulkan-rt worktree",
         )?;
     } else if output_text(
-        Command::new("git")
-            .arg("-C")
-            .arg(source)
-            .args(["rev-parse", "HEAD"]),
+        Command::new("git").arg("-C").arg(source).args(["rev-parse", "HEAD"]),
         "metal2vulkan-rt revision",
     )? != RT_PIN
     {
         checked(
-            Command::new("git")
-                .arg("-C")
-                .arg(source)
-                .args(["checkout", "-q", "-f", "--detach", RT_PIN]),
+            Command::new("git").arg("-C").arg(source).args(["checkout", "-q", "-f", "--detach", RT_PIN]),
             "check out metal2vulkan-rt pin",
         )?;
     }
-    checked(
-        Command::new("git")
-            .arg("-C")
-            .arg(source)
-            .args(["checkout", "-q", "--", "."]),
-        "reset metal2vulkan-rt",
-    )?;
-    checked(
-        Command::new("git")
-            .arg("-C")
-            .arg(source)
-            .args(["clean", "-qfd"]),
-        "clean metal2vulkan-rt",
-    )?;
+    checked(Command::new("git").arg("-C").arg(source).args(["checkout", "-q", "--", "."]), "reset metal2vulkan-rt")?;
+    checked(Command::new("git").arg("-C").arg(source).args(["clean", "-qfd"]), "clean metal2vulkan-rt")?;
     for patch in patch_files(&root.join("userland/metal/rt/patches"))? {
-        checked(
-            Command::new("git")
-                .arg("-C")
-                .arg(source)
-                .arg("apply")
-                .arg(&patch),
-            "apply metal2vulkan-rt patch",
-        )?;
-        println!(
-            "metal-rt: applied {}",
-            patch.file_name().unwrap().to_string_lossy()
-        );
+        checked(Command::new("git").arg("-C").arg(source).arg("apply").arg(&patch), "apply metal2vulkan-rt patch")?;
+        println!("metal-rt: applied {}", patch.file_name().unwrap().to_string_lossy());
     }
     fs::write(source.join(".oneios-rt-id"), format!("{}\n", rt_id(root)?))?;
     Ok(())
@@ -886,14 +699,9 @@ fn rt_source_tree(root: &Path, work: &Path, source: &Path) -> Result<()> {
 fn rt_ensure_source(root: &Path, work: &Path, source: &Path) -> Result<()> {
     let wanted = rt_id(root)?;
     let actual_id = fs::read_to_string(source.join(".oneios-rt-id")).ok();
-    let actual_head = output_text(
-        Command::new("git")
-            .arg("-C")
-            .arg(source)
-            .args(["rev-parse", "HEAD"]),
-        "metal2vulkan-rt revision",
-    )
-    .ok();
+    let actual_head =
+        output_text(Command::new("git").arg("-C").arg(source).args(["rev-parse", "HEAD"]), "metal2vulkan-rt revision")
+            .ok();
     if !source.join(".git").exists()
         || actual_head.as_deref() != Some(RT_PIN)
         || actual_id.as_deref().map(str::trim) != Some(&wanted)
@@ -916,31 +724,20 @@ fn rt_manifest(root: &Path, work: &Path, source: &Path, jobs: usize) -> Result<(
             source.join("crates/metal2vulkan-validation/fixtures/public/kernel_function_constant_gate_fold.ll"),
             bridge.join("function_constant.air"),
         ),
-        (
-            root.join("external/NativeMetal/shaders/scanout_convert.ll"),
-            bridge.join("scanout_convert.air"),
-        ),
+        (root.join("external/NativeMetal/shaders/scanout_convert.ll"), bridge.join("scanout_convert.air")),
     ];
     let progress = job::Progress::new("Metal RT fixtures", "fixtures", fixtures.len() as u64);
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(jobs)
-        .build()?
-        .install(|| {
-            fixtures
-                .par_iter()
-                .try_for_each(|(input, output)| -> Result<()> {
-                    let mut command = Command::new("llvm-as");
-                    command.arg("-o").arg(output).arg(input);
-                    checked(&mut command, "assemble Metal RT fixture")?;
-                    progress.add(1);
-                    Ok(())
-                })
-        })?;
+    rayon::ThreadPoolBuilder::new().num_threads(jobs).build()?.install(|| {
+        fixtures.par_iter().try_for_each(|(input, output)| -> Result<()> {
+            let mut command = Command::new("llvm-as");
+            command.arg("-o").arg(output).arg(input);
+            checked(&mut command, "assemble Metal RT fixture")?;
+            progress.add(1);
+            Ok(())
+        })
+    })?;
     progress.finish();
-    fs::copy(
-        source.join("rust-toolchain.toml"),
-        bridge.join("rust-toolchain.toml"),
-    )?;
+    fs::copy(source.join("rust-toolchain.toml"), bridge.join("rust-toolchain.toml"))?;
     let here = root.join("userland/metal/rt");
     let manifest = format!(
         "[package]\nname = \"adreno-metal-bridge-rt\"\nversion = \"0.2.0\"\nedition = \"2021\"\n[workspace]\n[lib]\nname = \"adreno_metal_bridge_rt\"\npath = \"{}\"\ncrate-type = [\"rlib\", \"staticlib\"]\n[[bin]]\nname = \"m2v-rt-check\"\npath = \"{}\"\n[dependencies]\nmetal2vulkan-runtime = {{ path = \"{}\" }}\nmetal2vulkan = {{ path = \"{}\", features = [\"ash\"] }}\nash = {{ version = \"0.38\", default-features = false, features = [\"std\"] }}\nlibc = \"0.2\"\n[profile.release]\npanic = \"unwind\"\ndebug = 1\nlto = \"fat\"\ncodegen-units = 1\n",
@@ -1018,10 +815,7 @@ fn rt_ios_at(root: &Path, work: &Path, out: &Path, jobs: usize) -> Result<()> {
         .env("CC_arm64e_apple_ios", ios.dir.join("ios-clang"))
         .env("CXX_arm64e_apple_ios", ios.dir.join("ios-clang++"))
         .env("AR_arm64e_apple_ios", ar)
-        .env(
-            "CARGO_TARGET_ARM64E_APPLE_IOS_LINKER",
-            ios.dir.join("ios-clang"),
-        )
+        .env("CARGO_TARGET_ARM64E_APPLE_IOS_LINKER", ios.dir.join("ios-clang"))
         .env("IPHONEOS_DEPLOYMENT_TARGET", "27.0")
         .env("RUSTC_BOOTSTRAP", "1")
         .args([
@@ -1046,21 +840,11 @@ fn rt_ios_at(root: &Path, work: &Path, out: &Path, jobs: usize) -> Result<()> {
     }
     let built = work.join("target/arm64e-apple-ios/release/libadreno_metal_bridge_rt.a");
     fs::copy(&built, out)?;
-    println!(
-        "metal-rt: {} ({} bytes; runtime id {})",
-        out.display(),
-        fs::metadata(out)?.len(),
-        rt_id(root)?
-    );
+    println!("metal-rt: {} ({} bytes; runtime id {})", out.display(), fs::metadata(out)?.len(), rt_id(root)?);
     Ok(())
 }
 
-pub fn run_rt(
-    root: &Path,
-    action: RtAction,
-    work: Option<PathBuf>,
-    out: Option<PathBuf>,
-) -> Result<()> {
+pub fn run_rt(root: &Path, action: RtAction, work: Option<PathBuf>, out: Option<PathBuf>) -> Result<()> {
     let (work, _) = rt_paths(root, work);
     fs::create_dir_all(&work)?;
     let work = work.canonicalize()?;

@@ -41,8 +41,8 @@ impl Config {
 }
 
 fn validate_endpoint(label: &str, value: &str) -> crate::Result<()> {
-    let parsed = url::Url::parse(value)
-        .map_err(|_| anyhow::anyhow!("SAP {label} URL must be an absolute HTTPS URL"))?;
+    let parsed =
+        url::Url::parse(value).map_err(|_| anyhow::anyhow!("SAP {label} URL must be an absolute HTTPS URL"))?;
     if parsed.scheme() != "https" || parsed.host_str().is_none() || !parsed.username().is_empty() {
         bail!("SAP {label} URL must be an absolute HTTPS URL");
     }
@@ -82,12 +82,7 @@ impl Signer {
             bail!("SAP setup completed in unexpected state {state}");
         }
 
-        Ok(Signer {
-            machine: Some(machine),
-            context,
-            hardware: config.hardware_id.clone(),
-            closed: false,
-        })
+        Ok(Signer { machine: Some(machine), context, hardware: config.hardware_id.clone(), closed: false })
     }
 
     /// Sign `input` with the SAP session; the signature Apple's software would
@@ -96,10 +91,7 @@ impl Signer {
         if self.closed {
             bail!("SAP signer is closed");
         }
-        let machine = self
-            .machine
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("SAP signer has no machine"))?;
+        let machine = self.machine.as_mut().ok_or_else(|| anyhow::anyhow!("SAP signer has no machine"))?;
         let signature = machine.sign(self.context, input)?;
         if signature.is_empty() {
             bail!("sign Apple request: signature is empty");

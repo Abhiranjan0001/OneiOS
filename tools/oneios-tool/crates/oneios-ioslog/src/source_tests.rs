@@ -1,9 +1,9 @@
 //! Tests of `source.rs` on folders made here (no Apple file): the order of the log files, the string files' index,
 //! the two layouts, and the saved archive.
 
+use super::*;
 use oneios_image::apfs::fuse::Backend;
 use oneios_image::apfs::Pick;
-use super::*;
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("oneios-ioslog-{name}-{}", std::process::id()));
@@ -65,7 +65,16 @@ fn a_mounted_volume_and_its_saved_archive() {
 
     let source = Source::open(vol.to_str().unwrap(), None, Pick::Newest, Backend::Auto).unwrap();
     assert!(!source.archive);
-    assert_eq!(names(&source), ["Special/2.tracev3", "Persist/b.tracev3", "Persist/a.tracev3", "HighVolume/h.tracev3", "Persist/short.tracev3"]);
+    assert_eq!(
+        names(&source),
+        [
+            "Special/2.tracev3",
+            "Persist/b.tracev3",
+            "Persist/a.tracev3",
+            "HighVolume/h.tracev3",
+            "Persist/short.tracev3"
+        ]
+    );
     assert!(source.tracev3[0].label.ends_with("/db/diagnostics/Special/2.tracev3"), "{}", source.tracev3[0].label);
     let timesync: Vec<&str> = source.timesync.iter().map(|i| i.label.rsplit('/').next().unwrap()).collect();
     assert_eq!(timesync, ["0001.timesync", "0002.timesync"]);
@@ -100,7 +109,11 @@ fn a_mounted_volume_and_its_saved_archive() {
 #[test]
 fn extensions() {
     assert!(has_extension("a.tracev3", "tracev3") && has_extension("._a.tracev3", "tracev3"));
-    assert!(!has_extension(".tracev3", "tracev3") && !has_extension("tracev3", "tracev3") && !has_extension("a.tracev3.x", "tracev3"));
+    assert!(
+        !has_extension(".tracev3", "tracev3")
+            && !has_extension("tracev3", "tracev3")
+            && !has_extension("a.tracev3.x", "tracev3")
+    );
 }
 
 #[path = "../../../tests/support/apfs_store.rs"]

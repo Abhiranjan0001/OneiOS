@@ -192,7 +192,13 @@ impl Tweak {
     /// `.../camera` where they are there, and the checkout's `userland/config`.
     pub fn from_repo(repo: &str) -> Tweak {
         let at = |rel: &str| Some(format!("{}/{rel}", repo.trim_end_matches('/'))).filter(|p| Path::new(p).is_dir());
-        Tweak { helpers: at("out/userland/helpers"), metal_plugin: at("out/userland/NativeAdrenoMetal.bundle"), camera_plugin: at("out/userland/camera"), config: at("userland/config"), ..Tweak::default() }
+        Tweak {
+            helpers: at("out/userland/helpers"),
+            metal_plugin: at("out/userland/NativeAdrenoMetal.bundle"),
+            camera_plugin: at("out/userland/camera"),
+            config: at("userland/config"),
+            ..Tweak::default()
+        }
     }
 
     /// The inputs for an image of `device` `build`, and where its Metal plug-in comes from (`Built::metal`). A given
@@ -211,14 +217,17 @@ impl Tweak {
             return (t.clone(), format!("{given} (given)"));
         }
         // the default target's first, then the others (runtime.json "metals"): the first built for this image
-        let mut offered: Vec<(String, Option<String>)> = t.runtime_metal.clone().map(|b| (b, t.runtime_camera.clone())).into_iter().collect();
+        let mut offered: Vec<(String, Option<String>)> =
+            t.runtime_metal.clone().map(|b| (b, t.runtime_camera.clone())).into_iter().collect();
         offered.extend(t.runtime_more.iter().cloned());
         if offered.is_empty() {
             return (t, "none: none given, and the staged runtime carries none (CPU composition)".to_string());
         }
         let mut seen = Vec::new();
         for (bundle, camera) in offered {
-            let target = std::fs::read_to_string(Path::new(&bundle).join("oneios-target")).map(|s| s.trim().to_string()).unwrap_or_default();
+            let target = std::fs::read_to_string(Path::new(&bundle).join("oneios-target"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
             if target != image {
                 let target = if target.is_empty() { "no image (no oneios-target)".to_string() } else { target };
                 seen.push(format!("({bundle}) is for {target}"));
@@ -365,12 +374,8 @@ struct Profile {
 impl Profile {
     fn load(path: &str) -> R<Profile> {
         let text = |form: &str| -> R<String> {
-            oneios_image::profile_text(path, form).map_err(|e| {
-                refused(
-                    "usage",
-                    format!("{path}: not a profile this tool reads: {e}"),
-                )
-            })
+            oneios_image::profile_text(path, form)
+                .map_err(|e| refused("usage", format!("{path}: not a profile this tool reads: {e}")))
         };
         let mut vars = std::collections::HashMap::new();
         for line in text("shell")?.lines() {
@@ -426,7 +431,10 @@ fn inputs_record(indir: &str) -> Option<oneios_common::json::Value> {
 fn plain_recorded(m: &Member, indir: &str, record: Option<&oneios_common::json::Value>) -> bool {
     let Some(size) = size_of(&format!("{indir}/{}", m.name)) else { return false };
     let rec = record.and_then(|r| r.get("members")).and_then(|ms| ms.get(&m.role));
-    rec.is_some_and(|r| r.get("member").and_then(|v| v.as_str()) == Some(m.path.as_str()) && r.get("plain_size").and_then(oneios_common::json::Value::as_int) == Some(size as i128))
+    rec.is_some_and(|r| {
+        r.get("member").and_then(|v| v.as_str()) == Some(m.path.as_str())
+            && r.get("plain_size").and_then(oneios_common::json::Value::as_int) == Some(size as i128)
+    })
 }
 
 /// The AEA decryption (since 2026-11-21: `oneios_image::aea_decrypt`, README "aea-decrypt"): PROFILE, the encrypted
@@ -520,9 +528,12 @@ struct ImageKits {
 impl ImageKits {
     fn stage(&self, set: &Path, tree: &Path, overlay: &Path) -> R<()> {
         let paths = [
-            "--set".to_owned(), set.to_string_lossy().into_owned(),
-            "--seed-tree".to_owned(), tree.to_string_lossy().into_owned(),
-            "--overlay".to_owned(), overlay.to_string_lossy().into_owned(),
+            "--set".to_owned(),
+            set.to_string_lossy().into_owned(),
+            "--seed-tree".to_owned(),
+            tree.to_string_lossy().into_owned(),
+            "--overlay".to_owned(),
+            overlay.to_string_lossy().into_owned(),
         ];
         if let Some(source) = &self.corefp {
             let mut args = paths.to_vec();
@@ -548,7 +559,11 @@ fn git_output(repo: &str, args: &[&str]) -> Option<std::process::Output> {
 }
 
 /// The Hook API 1 provenance record. Git is queried only for a repository build; `serve make-image` starts nothing.
-fn hook_record(host: &host::Options, custom: Option<&Path>, info: Option<oneios_common::json::Value>) -> R<oneios_common::json::Value> {
+fn hook_record(
+    host: &host::Options,
+    custom: Option<&Path>,
+    info: Option<oneios_common::json::Value>,
+) -> R<oneios_common::json::Value> {
     let exe;
     let (name, file, paths): (String, PathBuf, &[&str]) = match custom {
         Some(hook) => {
@@ -594,11 +609,19 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
     host.preflight().map_err(|e| refused("usage", format!("step check: {e}")))?;
     let (build_id, version) = (p.var("P_BUILD").to_string(), p.var("P_VERSION").to_string());
     // the Metal plug-in: the one given, else the staged runtime's when it is for this image (Tweak::for_image)
-    let (tweak, metal) = if args.tweaks { args.tweak.for_image(p.var("P_DEVICE"), &build_id) } else { (args.tweak.clone(), "none (no root tweaks)".to_string()) };
+    let (tweak, metal) = if args.tweaks {
+        args.tweak.for_image(p.var("P_DEVICE"), &build_id)
+    } else {
+        (args.tweak.clone(), "none (no root tweaks)".to_string())
+    };
     println!("Metal plug-in: {metal}");
     if args.tweaks && host.hook.is_none() {
         let device = p.var("P_DEVICE");
-        if host.repo.is_some() && device == "iPhone18,2" && !tweak.allow_no_metal && tweak.metal_plugin.as_deref().is_none_or(|path| !Path::new(path).is_dir()) {
+        if host.repo.is_some()
+            && device == "iPhone18,2"
+            && !tweak.allow_no_metal
+            && tweak.metal_plugin.as_deref().is_none_or(|path| !Path::new(path).is_dir())
+        {
             return Err(refused("metal", format!("step check: S24 Ultra image requires out/userland/NativeAdrenoMetal.bundle (or --metal-plugin); build it with userland/metal/build.sh, or set ONEIOS_ALLOW_NO_METAL=1")));
         }
         oneios_tweaks::preflight_metal(
@@ -614,13 +637,27 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
     if !args.fetch {
         // build.sh: one line that names every missing input (an AEA member: its plain image, or the encrypted member,
         // which the decrypt step makes the plain image of)
-        let encrypted_there = |m: &Member| (m.aea || m.udif) && size_of(&format!("{indir}/{}", m.path.rsplit('/').next().unwrap_or(&m.path))).is_some();
-        let absent: Vec<&str> = p.members.iter().filter(|m| m.out.is_some() && size_of(&format!("{indir}/{}", m.name)).is_none() && !encrypted_there(m)).map(|m| m.name.as_str()).collect();
+        let encrypted_there = |m: &Member| {
+            (m.aea || m.udif) && size_of(&format!("{indir}/{}", m.path.rsplit('/').next().unwrap_or(&m.path))).is_some()
+        };
+        let absent: Vec<&str> = p
+            .members
+            .iter()
+            .filter(|m| m.out.is_some() && size_of(&format!("{indir}/{}", m.name)).is_none() && !encrypted_there(m))
+            .map(|m| m.name.as_str())
+            .collect();
         if !absent.is_empty() {
-            return Err(refused("not-found", format!("missing inputs in {indir}: {} (fetch them first)", absent.join(" "))));
+            return Err(refused(
+                "not-found",
+                format!("missing inputs in {indir}: {} (fetch them first)", absent.join(" ")),
+            ));
         }
     }
-    let to_decrypt: Vec<&Member> = p.members.iter().filter(|m| (m.aea || m.udif) && m.out.is_some() && !plain_recorded(m, &indir, record.as_ref())).collect();
+    let to_decrypt: Vec<&Member> = p
+        .members
+        .iter()
+        .filter(|m| (m.aea || m.udif) && m.out.is_some() && !plain_recorded(m, &indir, record.as_ref()))
+        .collect();
     if to_decrypt.iter().any(|m| m.aea) && aea_decryptor().is_none() {
         return Err(refused(
             "not-ported",
@@ -632,17 +669,24 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
     }
     let kernel_cache_member = p.member("kernelcache").cloned();
     match &args.kernel {
-        Kernel::Kc(kc) if size_of(kc).is_none() => return Err(refused("not-found", format!("missing kernel collection {kc}"))),
-        Kernel::Kc(kc) => host::validate_kernel(Path::new(kc), host.vm_backend, host.allow_hosted_kernel).map_err(|e| refused("mismatch", format!("step check: {e}")))?,
+        Kernel::Kc(kc) if size_of(kc).is_none() => {
+            return Err(refused("not-found", format!("missing kernel collection {kc}")))
+        }
+        Kernel::Kc(kc) => host::validate_kernel(Path::new(kc), host.vm_backend, host.allow_hosted_kernel)
+            .map_err(|e| refused("mismatch", format!("step check: {e}")))?,
         Kernel::Prelink(_) if host.vm_backend != host::VmBackend::Xnuhost && !host.allow_hosted_kernel => {
             return Err(refused("mismatch", "step check: --xnu prelinks the hosted kernel; native VM mode needs a native VM --kernel-kc built with kernel/build-native-vm.sh (or --allow-hosted-kernel for testing)"));
         }
         Kernel::Prelink(pl) => {
-            let mut wanted = vec![pl.xnu.clone(), pl.profile.clone(), pl.reviewed.clone(), pl.pairs.clone(), pl.stubs.clone()];
+            let mut wanted =
+                vec![pl.xnu.clone(), pl.profile.clone(), pl.reviewed.clone(), pl.pairs.clone(), pl.stubs.clone()];
             wanted.extend(pl.more_reviewed.iter().cloned());
             match &pl.kernelcache {
                 Some(cache) => wanted.push(cache.clone()),
-                None if !args.fetch => wanted.push(format!("{indir}/{}", kernel_cache_member.as_ref().map(|m| m.name.as_str()).unwrap_or("kernelcache"))),
+                None if !args.fetch => wanted.push(format!(
+                    "{indir}/{}",
+                    kernel_cache_member.as_ref().map(|m| m.name.as_str()).unwrap_or("kernelcache")
+                )),
                 None => {}
             }
             let mut absent: Vec<String> = wanted.into_iter().filter(|f| !Path::new(f).is_file()).collect();
@@ -653,7 +697,10 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
                 return Err(refused("not-found", format!("the kernel's inputs are missing: {}", absent.join(", "))));
             }
             if pl.kernelcache.is_none() && kernel_cache_member.is_none() {
-                return Err(refused("usage", format!("{}: no kernelcache member to decode, and no kernelcache given", p.path)));
+                return Err(refused(
+                    "usage",
+                    format!("{}: no kernelcache member to decode, and no kernelcache given", p.path),
+                ));
             }
         }
         _ => {}
@@ -687,24 +734,57 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
     // links when INDIR and the set's folder are one volume), the seed's tree and tar, the kernel's work, the
     // hash lists. Asked once, here.
     let need = {
-        let member_there = |m: &Member| if m.aea || m.udif { plain_recorded(m, &indir, record.as_ref()) } else { size_of(&format!("{indir}/{}", m.name)) == Some(m.size) };
-        let fetch: u64 = if args.fetch { p.members.iter().filter(|m| !member_there(m)).map(|m| m.size).sum() } else { 0 };
+        let member_there = |m: &Member| {
+            if m.aea || m.udif {
+                plain_recorded(m, &indir, record.as_ref())
+            } else {
+                size_of(&format!("{indir}/{}", m.name)) == Some(m.size)
+            }
+        };
+        let fetch: u64 =
+            if args.fetch { p.members.iter().filter(|m| !member_there(m)).map(|m| m.size).sum() } else { 0 };
         // the profile's need_gib is the inputs' whole room: the members and the decrypted images beside them
         let members: u64 = p.members.iter().map(|m| m.size).sum();
-        let plains = if to_decrypt.is_empty() { 0 } else { (p.var("P_NEED_GIB").parse::<u64>().unwrap_or(30) * GIB).saturating_sub(members) };
+        let plains = if to_decrypt.is_empty() {
+            0
+        } else {
+            (p.var("P_NEED_GIB").parse::<u64>().unwrap_or(30) * GIB).saturating_sub(members)
+        };
         let os_image = p.member("os").map(|m| format!("{indir}/{}", m.name)).unwrap_or_default();
         let data_source = p.var("P_DATA_SOURCE").to_string();
         // (an image our reader cannot read yet is said by the place step; here the guess for 24A446-like sets)
-        let (data, entries) = Some(&os_image).filter(|p| size_of(p).is_some()).and_then(|p| data::tree_size(p, &data_source).ok()).unwrap_or((2 * GIB, 30_000));
+        let (data, entries) = Some(&os_image)
+            .filter(|p| size_of(p).is_some())
+            .and_then(|p| data::tree_size(p, &data_source).ok())
+            .unwrap_or((2 * GIB, 30_000));
         // the copied tree, the tar beside it (a 1.5 KiB header per entry), the meta file
         // and what the tweaks place in the tree (the plug-ins, the helpers: about 36 MB for the Metal bundle), twice too
-        let placed: u64 = if args.tweaks { [&tweak.helpers, &tweak.metal_plugin, &tweak.camera_plugin].iter().filter_map(|p| p.as_deref()).map(|p| tree_bytes(Path::new(p))).sum() } else { 0 };
-        let seed = 2 * (data + placed) + entries * 2048 + if host.seed == host::SeedFormat::Apfs {
-            // The packed tar remains until the raw APFS volume (its size plus a half, at least 256 MiB) is detached.
-            ((data + placed) * 3 / 2).max(256 << 20)
-        } else { 0 };
-        let images: u64 = p.members.iter().filter(|m| m.out.is_some()).map(|m| size_of(&format!("{indir}/{}", m.name)).unwrap_or(m.size)).sum();
-        let linked = device_of(&indir).is_some() && device_of(&indir) == device_of(&args.out) && device_of(&args.out) == device_of(&args.work);
+        let placed: u64 = if args.tweaks {
+            [&tweak.helpers, &tweak.metal_plugin, &tweak.camera_plugin]
+                .iter()
+                .filter_map(|p| p.as_deref())
+                .map(|p| tree_bytes(Path::new(p)))
+                .sum()
+        } else {
+            0
+        };
+        let seed = 2 * (data + placed)
+            + entries * 2048
+            + if host.seed == host::SeedFormat::Apfs {
+                // The packed tar remains until the raw APFS volume (its size plus a half, at least 256 MiB) is detached.
+                ((data + placed) * 3 / 2).max(256 << 20)
+            } else {
+                0
+            };
+        let images: u64 = p
+            .members
+            .iter()
+            .filter(|m| m.out.is_some())
+            .map(|m| size_of(&format!("{indir}/{}", m.name)).unwrap_or(m.size))
+            .sum();
+        let linked = device_of(&indir).is_some()
+            && device_of(&indir) == device_of(&args.out)
+            && device_of(&args.out) == device_of(&args.work);
         let copies = if linked { 0 } else { images + if to_decrypt.is_empty() { 0 } else { plains } };
         let kernel = match &args.kernel {
             Kernel::None => 0,
@@ -727,7 +807,11 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
         out_made,
         out: out.clone(),
         placed: Vec::new(),
-        lists: [&args.sums_list, &args.ids_list].into_iter().flatten().map(|l| (PathBuf::from(l), std::fs::metadata(l).ok().map(|m| m.len()))).collect(),
+        lists: [&args.sums_list, &args.ids_list]
+            .into_iter()
+            .flatten()
+            .map(|l| (PathBuf::from(l), std::fs::metadata(l).ok().map(|m| m.len())))
+            .collect(),
         armed: true,
     };
     let work_guard = (!args.keep_work).then(|| job::temp(&work));
@@ -738,8 +822,8 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
         let dir = Path::new(&indir);
         std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
         let path = dir.join(".oneios-fetch.lock");
-        let lock = std::fs::File::options().write(true).create(true).truncate(false)
-            .open(&path).map_err(|e| io(&path, e))?;
+        let lock =
+            std::fs::File::options().write(true).create(true).truncate(false).open(&path).map_err(|e| io(&path, e))?;
         lock.try_lock().map_err(|e| failed(format!("{}: input workspace is locked: {e}", dir.display())))?;
         Some(lock)
     } else {
@@ -750,14 +834,17 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
     if args.fetch {
         between()?;
         job::step("directory");
-        oneios_image::fetch(&args.profile, &indir, args.connections.max(1), None, args.source.as_deref(), args.resume).map_err(|e| {
-            let text = e.to_string();
-            match job::stop_reason() {
-                Some(stop) => Stop::Stopped(stop),
-                None if text.contains("the profile pins") || text.contains("the profile does not match") => refused("mismatch", text),
-                None => Stop::Fetch(text),
-            }
-        })?;
+        oneios_image::fetch(&args.profile, &indir, args.connections.max(1), None, args.source.as_deref(), args.resume)
+            .map_err(|e| {
+                let text = e.to_string();
+                match job::stop_reason() {
+                    Some(stop) => Stop::Stopped(stop),
+                    None if text.contains("the profile pins") || text.contains("the profile does not match") => {
+                        refused("mismatch", text)
+                    }
+                    None => Stop::Fetch(text),
+                }
+            })?;
         job::end();
     }
     let record = inputs_record(&indir);
@@ -773,19 +860,29 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
         if m.udif {
             // iOS 16's OS image: its Apple_APFS partition as raw APFS, the table's CRC-32 and the profile's plain_sha256
             // checked (oneios_image::udif), then recorded as an AEA's plain image is; the .dmg goes
-            let (dmg, raw) = (format!("{indir}/{}", m.path.rsplit('/').next().unwrap_or(&m.path)), format!("{indir}/{}", m.name));
+            let (dmg, raw) =
+                (format!("{indir}/{}", m.path.rsplit('/').next().unwrap_or(&m.path)), format!("{indir}/{}", m.name));
             let pin = oneios_image::aea_decrypt::profile_pin(&p.path, &dmg).map_err(|e| failed(e.to_string()))?;
-            let done = oneios_image::udif::to_raw(&dmg, &raw, pin.as_deref()).map_err(|e| match job::stop_reason() {
-                Some(stop) => Stop::Stopped(stop),
-                None if e.to_string().contains("the profile pins") => refused("mismatch", e.to_string()),
-                None => failed(e.to_string()),
-            })?;
-            println!("{raw}: {} bytes, SHA-256 {} (the {} partition of {})", done.bytes, done.sha256, done.partition, m.path);
+            let done =
+                oneios_image::udif::to_raw(&dmg, &raw, pin.as_deref()).map_err(|e| match job::stop_reason() {
+                    Some(stop) => Stop::Stopped(stop),
+                    None if e.to_string().contains("the profile pins") => refused("mismatch", e.to_string()),
+                    None => failed(e.to_string()),
+                })?;
+            println!(
+                "{raw}: {} bytes, SHA-256 {} (the {} partition of {})",
+                done.bytes, done.sha256, done.partition, m.path
+            );
             oneios_image::record_plain_input(&indir, &m.role, &raw).map_err(image)?;
             let _ = std::fs::remove_file(&dmg);
             continue;
         }
-        let decrypt = aea_decryptor().ok_or_else(|| refused("not-ported", format!("step decrypt: {} must be decrypted; the AEA decryption is not in this tool yet", m.path)))?;
+        let decrypt = aea_decryptor().ok_or_else(|| {
+            refused(
+                "not-ported",
+                format!("step decrypt: {} must be decrypted; the AEA decryption is not in this tool yet", m.path),
+            )
+        })?;
         let enc = format!("{indir}/{}", m.path.rsplit('/').next().unwrap_or(&m.path));
         let plain = format!("{indir}/{}", m.name);
         decrypt(&p.path, &enc, &plain).map_err(|e| match job::stop_reason() {
@@ -803,7 +900,8 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
     between()?;
     job::step("place");
     let present: Vec<&Member> = p.members.iter().filter(|m| m.out.is_some()).collect();
-    let absent: Vec<&str> = present.iter().filter(|m| size_of(&format!("{indir}/{}", m.name)).is_none()).map(|m| m.name.as_str()).collect();
+    let absent: Vec<&str> =
+        present.iter().filter(|m| size_of(&format!("{indir}/{}", m.name)).is_none()).map(|m| m.name.as_str()).collect();
     if !absent.is_empty() {
         return Err(refused("not-found", format!("missing inputs in {indir}: {}", absent.join(" "))));
     }
@@ -814,7 +912,8 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
         let to = set.join(rel);
         put(Path::new(&from), &to)?;
         if matches!(m.role.as_str(), "os" | "systemos" | "app") {
-            oneios_image::apfs::apfs_info(&to.to_string_lossy()).map_err(|e| failed(format!("{} is not a raw APFS image ({e})", m.name)))?;
+            oneios_image::apfs::apfs_info(&to.to_string_lossy())
+                .map_err(|e| failed(format!("{} is not a raw APFS image ({e})", m.name)))?;
         }
         Ok(())
     };
@@ -829,7 +928,9 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
     between()?;
     job::step("data");
     let source = p.var("P_DATA_SOURCE").to_string();
-    let os = set.join(p.member("os").and_then(|m| m.out.clone()).ok_or_else(|| failed("the profile has no os member in the set"))?);
+    let os = set.join(
+        p.member("os").and_then(|m| m.out.clone()).ok_or_else(|| failed("the profile has no os member in the set"))?,
+    );
     let tree = work.join("data");
     let meta = work.join("data.meta.json");
     println!("reading {source} of the OS volume");
@@ -847,14 +948,26 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
         }
         // hdiutil is attached with owners off: recover the owners from the raw image's APFS records.
         let owners_from = (os_mounted && cfg!(target_os = "macos")).then(|| os.to_string_lossy().into_owned());
-        let said = oneios_image::tree_copy_line(&src.to_string_lossy(), &tree.to_string_lossy(), &meta.to_string_lossy(), owners_from.as_deref(), &source).map_err(image)?;
+        let said = oneios_image::tree_copy_line(
+            &src.to_string_lossy(),
+            &tree.to_string_lossy(),
+            &meta.to_string_lossy(),
+            owners_from.as_deref(),
+            &source,
+        )
+        .map_err(image)?;
         println!("{said}");
     } else {
-        let copied = data::copy(&os.to_string_lossy(), &source, &tree.to_string_lossy(), &meta.to_string_lossy()).map_err(|e| match job::stop_reason() {
-            Some(stop) => Stop::Stopped(stop),
-            None => failed(e),
-        })?;
-        println!("copied {} entries{}", copied.entries, if copied.skipped == 0 { String::new() } else { format!(", skipped {} special files", copied.skipped) });
+        let copied = data::copy(&os.to_string_lossy(), &source, &tree.to_string_lossy(), &meta.to_string_lossy())
+            .map_err(|e| match job::stop_reason() {
+                Some(stop) => Stop::Stopped(stop),
+                None => failed(e),
+            })?;
+        println!(
+            "copied {} entries{}",
+            copied.entries,
+            if copied.skipped == 0 { String::new() } else { format!(", skipped {} special files", copied.skipped) }
+        );
     }
     let overlay = work.join("overlay");
     std::fs::create_dir_all(&overlay).map_err(|e| io(&overlay, e))?;
@@ -872,8 +985,16 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
             let mut roots = [host.systemos_root.clone(), host.app_root.clone()];
             for (slot, role) in roots.iter_mut().zip(["systemos", "app"]) {
                 if slot.is_none() {
-                    let image = set.join(p.member(role).and_then(|m| m.out.clone()).ok_or_else(|| failed(format!("the profile has no {role} member in the set")))?);
-                    *slot = Some(mounts.mount(&image, &work.join(format!("mnt/{role}"))).map_err(|e| failed(format!("step tweaks: {e}")))?);
+                    let image = set.join(
+                        p.member(role)
+                            .and_then(|m| m.out.clone())
+                            .ok_or_else(|| failed(format!("the profile has no {role} member in the set")))?,
+                    );
+                    *slot = Some(
+                        mounts
+                            .mount(&image, &work.join(format!("mnt/{role}")))
+                            .map_err(|e| failed(format!("step tweaks: {e}")))?,
+                    );
                 }
             }
             let profile = std::fs::canonicalize(&args.profile).unwrap_or_else(|_| PathBuf::from(&args.profile));
@@ -898,11 +1019,17 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
             ];
             let info_path = work.join("hook-info.json");
             std::fs::write(&info_path, b"").map_err(|e| io(&info_path, e))?;
-            host::run_hook(custom, &envs).map_err(|e| failed(format!("step tweaks: {e}; nothing was written to {}", args.out)))?;
+            host::run_hook(custom, &envs)
+                .map_err(|e| failed(format!("step tweaks: {e}; nothing was written to {}", args.out)))?;
             let info_text = std::fs::read_to_string(&info_path).map_err(|e| io(&info_path, e))?;
-            let info = (!info_text.trim().is_empty()).then(|| oneios_common::json::parse(&info_text).map_err(|e| failed(format!("{}: {e}", info_path.display())))).transpose()?;
+            let info = (!info_text.trim().is_empty())
+                .then(|| {
+                    oneios_common::json::parse(&info_text).map_err(|e| failed(format!("{}: {e}", info_path.display())))
+                })
+                .transpose()?;
             let record = hook_record(host, Some(custom), info)?;
-            std::fs::write(&tweaks_json, oneios_common::json::dumps(&record, None, false) + "\n").map_err(|e| io(&tweaks_json, e))?;
+            std::fs::write(&tweaks_json, oneios_common::json::dumps(&record, None, false) + "\n")
+                .map_err(|e| io(&tweaks_json, e))?;
         } else {
             // Hook API 1 as a direct Rust call: no process and no mount unless a custom OS root was requested.
             println!("running the root tweaks (oneios-tweaks)");
@@ -924,14 +1051,22 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
                 owners: Some(owners.clone()),
                 info: Some(work.join("hook-info.json")),
             };
-            let done = oneios_tweaks::run_hook(&hook).map_err(|e| match (job::stop_reason(), e.downcast_ref::<oneios_tweaks::Refused>()) {
-                (Some(stop), _) => Stop::Stopped(stop),
-                (None, Some(why)) => refused("input", format!("step tweaks: {why}")),
-                (None, None) => failed(format!("step tweaks: {e:#}")),
+            let done = oneios_tweaks::run_hook(&hook).map_err(|e| {
+                match (job::stop_reason(), e.downcast_ref::<oneios_tweaks::Refused>()) {
+                    (Some(stop), _) => Stop::Stopped(stop),
+                    (None, Some(why)) => refused("input", format!("step tweaks: {why}")),
+                    (None, None) => failed(format!("step tweaks: {e:#}")),
+                }
             })?;
             let record = hook_record(host, None, Some(done.info.clone()))?;
-            std::fs::write(&tweaks_json, oneios_common::json::dumps(&record, None, false) + "\n").map_err(|e| io(&tweaks_json, e))?;
-            println!("root tweaks: {} launchd jobs off, {} owner cdhashes; off: {}", done.disabled_jobs, done.owner_cdhashes, done.off.len());
+            std::fs::write(&tweaks_json, oneios_common::json::dumps(&record, None, false) + "\n")
+                .map_err(|e| io(&tweaks_json, e))?;
+            println!(
+                "root tweaks: {} launchd jobs off, {} owner cdhashes; off: {}",
+                done.disabled_jobs,
+                done.owner_cdhashes,
+                done.off.len()
+            );
         }
     } else {
         println!("no root tweaks: the seed is the OS volume's own /{source}");
@@ -942,24 +1077,33 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
     kits.stage(&set, &tree, &overlay)?;
     between()?;
     job::step("seed");
-    let epoch: i128 = p.var("P_EPOCH").parse().map_err(|_| failed(format!("{}: [data] epoch is not a whole number", p.path)))?;
+    let epoch: i128 =
+        p.var("P_EPOCH").parse().map_err(|_| failed(format!("{}: [data] epoch is not a whole number", p.path)))?;
     let seed_name = p.var("P_SEED").to_string();
     let seed_path = match host.seed {
         host::SeedFormat::Tar => set.join(&seed_name),
         host::SeedFormat::Apfs => work.join("data.seed.tar"),
     };
-    let seed_info = oneios_image::seed_pack_line(&tree.to_string_lossy(), &meta.to_string_lossy(),
-        &seed_path.to_string_lossy(), epoch, Some(&owners.to_string_lossy())).map_err(image)?;
+    let seed_info = oneios_image::seed_pack_line(
+        &tree.to_string_lossy(),
+        &meta.to_string_lossy(),
+        &seed_path.to_string_lossy(),
+        epoch,
+        Some(&owners.to_string_lossy()),
+    )
+    .map_err(image)?;
     let seed_json = work.join("seed.json");
     std::fs::write(&seed_json, format!("{seed_info}\n")).map_err(|e| io(&seed_json, e))?;
     println!("{seed_info}");
     if host.seed == host::SeedFormat::Apfs {
         let out = set.join(&seed_name);
         let name = oneios_image::profile_data_volume_name(&args.profile).map_err(image)?;
-        host::make_apfs_seed(&seed_path, &out, p.var("P_DATA_UUID"), &name).map_err(|e| failed(format!("step seed: {e}")))?;
+        host::make_apfs_seed(&seed_path, &out, p.var("P_DATA_UUID"), &name)
+            .map_err(|e| failed(format!("step seed: {e}")))?;
         let mut info = oneios_common::json::parse(&seed_info).map_err(|e| failed(format!("seed info: {e}")))?;
         info.set("format", "apfs-raw");
-        std::fs::write(&seed_json, oneios_common::json::dumps(&info, None, false) + "\n").map_err(|e| io(&seed_json, e))?;
+        std::fs::write(&seed_json, oneios_common::json::dumps(&info, None, false) + "\n")
+            .map_err(|e| io(&seed_json, e))?;
         let _ = std::fs::remove_file(&seed_path);
     }
     host::write_backend_config(&overlay, host.vm_backend).map_err(|e| failed(format!("step seed: {e}")))?;
@@ -985,7 +1129,8 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
                 None => {
                     let m = kernel_cache_member.as_ref().expect("checked");
                     let decoded = work.join("kernelcache.macho");
-                    let said = oneios_image::im4p::cmd(&format!("{indir}/{}", m.name), &decoded.to_string_lossy()).map_err(image)?;
+                    let said = oneios_image::im4p::cmd(&format!("{indir}/{}", m.name), &decoded.to_string_lossy())
+                        .map_err(image)?;
                     println!("{said}");
                     decoded.to_string_lossy().into_owned()
                 }
@@ -1037,8 +1182,9 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
     let inputs_json = format!("{indir}/inputs.json");
     let inputs_json = Path::new(&inputs_json).is_file().then_some(inputs_json);
     let (seed_j, tweaks_j) = (seed_json.to_string_lossy().into_owned(), tweaks_json.to_string_lossy().into_owned());
-    let said = oneios_image::manifest_line(&args.profile, &set_s, inputs_json.as_deref(), Some(&seed_j), Some(&tweaks_j))
-        .map_err(image)?;
+    let said =
+        oneios_image::manifest_line(&args.profile, &set_s, inputs_json.as_deref(), Some(&seed_j), Some(&tweaks_j))
+            .map_err(image)?;
     println!("{said}");
     // The Galaxy A56's GPU plug-ins of the staged runtime (a56gpu.rs): an iOS 16.5 set they are for gets their
     // CDHashes in owner-trust.json (and that entry of manifest.json) before the verify reads the manifest, and its
@@ -1076,10 +1222,13 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
     // ---- 11. the lists, the set in place
     between()?;
     job::step("lists");
-    let manifest = oneios_common::json::load(&format!("{set_s}/manifest.json")).map_err(|e| failed(format!("{set_s}/manifest.json: {e:#}")))?;
+    let manifest = oneios_common::json::load(&format!("{set_s}/manifest.json"))
+        .map_err(|e| failed(format!("{set_s}/manifest.json: {e:#}")))?;
     let mut sums: Vec<(String, String)> = Vec::new();
     for f in manifest.get("files").and_then(|f| f.as_list()).unwrap_or(&[]) {
-        let (Some(path), Some(sha)) = (f.get("path").and_then(|v| v.as_str()), f.get("sha256").and_then(|v| v.as_str())) else {
+        let (Some(path), Some(sha)) =
+            (f.get("path").and_then(|v| v.as_str()), f.get("sha256").and_then(|v| v.as_str()))
+        else {
             return Err(failed("manifest.json: a file without path or sha256"));
         };
         sums.push((path.to_string(), sha.to_string()));
@@ -1101,7 +1250,11 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
     }
     sums.sort();
     if on_disk.len() != sums.len() {
-        return Err(failed(format!("the set holds {} files, its manifest lists {} (and itself)", on_disk.len(), sums.len() - 1)));
+        return Err(failed(format!(
+            "the set holds {} files, its manifest lists {} (and itself)",
+            on_disk.len(),
+            sums.len() - 1
+        )));
     }
     let seed_sha256 = sums.iter().find(|(p, _)| *p == seed_name).map(|(_, s)| s.clone()).unwrap_or_default();
     let kernel_sha256 = kc.as_ref().and_then(|_| sums.iter().find(|(p, _)| *p == kernel_name).map(|(_, s)| s.clone()));
@@ -1138,8 +1291,25 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
         Some(guard) => drop(guard),
         None => println!("work folder kept: {}", work.display()),
     }
-    println!("image set: {} ({} files, {bytes} bytes, {:.1} s, peak memory {} MiB)", out.display(), sums.len(), started.elapsed().as_secs_f64(), peak_rss() >> 20);
-    Ok(Built { files: sums.len(), format: 1, version, build: build_id, out: args.out.clone(), bytes, manifest_sha256, kernel_sha256, seed_sha256, metal })
+    println!(
+        "image set: {} ({} files, {bytes} bytes, {:.1} s, peak memory {} MiB)",
+        out.display(),
+        sums.len(),
+        started.elapsed().as_secs_f64(),
+        peak_rss() >> 20
+    );
+    Ok(Built {
+        files: sums.len(),
+        format: 1,
+        version,
+        build: build_id,
+        out: args.out.clone(),
+        bytes,
+        manifest_sha256,
+        kernel_sha256,
+        seed_sha256,
+        metal,
+    })
 }
 
 /// build.sh's `put`: a hard link when the folder allows it, else a copy.
@@ -1197,7 +1367,12 @@ fn write_list(list: &str, text: &str) -> R<()> {
     let part = format!("{list}.part");
     let guard = job::temp(&part);
     let _ = std::fs::remove_file(&part);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part).map_err(|e| io(Path::new(&part), e))?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&part)
+        .map_err(|e| io(Path::new(&part), e))?;
     std::io::Write::write_all(&mut f, text.as_bytes()).map_err(|e| io(Path::new(&part), e))?;
     drop(f);
     std::fs::rename(&part, list).map_err(|e| io(Path::new(list), e))?;
@@ -1273,7 +1448,10 @@ pub fn main(args: &[String]) -> i32 {
         let Some((at, free)) = free_bytes(path) else { return Ok(()) };
         eprintln!("space: {} needs {need} bytes and {RESERVE} must stay free; {free} are free", at.display());
         if free < need.saturating_add(RESERVE) {
-            return Err(format!("not enough free space in {}: {need} bytes are needed and {RESERVE} must stay free, {free} are free", at.display()));
+            return Err(format!(
+                "not enough free space in {}: {need} bytes are needed and {RESERVE} must stay free, {free} are free",
+                at.display()
+            ));
         }
         Ok(())
     };
@@ -1340,16 +1518,28 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
     let mut pack = false;
     let mut profile = None;
     let mut host = host::Options::default();
-    let (mut indir, mut out, mut work, mut source, mut kc, mut xnu, mut kb, mut repo, mut cache) = (None, None, None, None, None, None, None, None, None);
-    let (mut pprofile, mut reviewed, mut pairs, mut stubs, mut xnuprelink, mut sums, mut ids) = (None, None, None, None, None, None, None);
+    let (mut indir, mut out, mut work, mut source, mut kc, mut xnu, mut kb, mut repo, mut cache) =
+        (None, None, None, None, None, None, None, None, None);
+    let (mut pprofile, mut reviewed, mut pairs, mut stubs, mut xnuprelink, mut sums, mut ids) =
+        (None, None, None, None, None, None, None);
     let mut more: Vec<String> = Vec::new();
-    let (mut t_helpers, mut t_metal, mut t_camera, mut t_scale, mut t_config, mut t_args): (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Vec<String>) = (None, None, None, None, None, Vec::new());
+    let (mut t_helpers, mut t_metal, mut t_camera, mut t_scale, mut t_config, mut t_args): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Vec<String>,
+    ) = (None, None, None, None, None, Vec::new());
     let (mut fetch, mut resume, mut tweaks, mut no_kernel, mut keep_work) = (true, false, true, false, false);
-    let mut connections = if job::jobs_given() { job::jobs() } else { std::thread::available_parallelism().map_or(1, usize::from) };
+    let mut connections =
+        if job::jobs_given() { job::jobs() } else { std::thread::available_parallelism().map_or(1, usize::from) };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         macro_rules! value {
-            ($name:expr) => { it.next().cloned().ok_or_else(|| format!("{} needs a value", $name)) };
+            ($name:expr) => {
+                it.next().cloned().ok_or_else(|| format!("{} needs a value", $name))
+            };
         }
         match a.as_str() {
             "-h" | "--help" => return Ok(None),
@@ -1388,7 +1578,8 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
                 patch_fairplay = true;
                 fairplay_opt_out = false;
                 let mut lookahead = it.clone();
-                let take_dir = lookahead.next().is_some_and(|next| !next.starts_with('-')) && (profile.is_some() || lookahead.len() >= 1);
+                let take_dir = lookahead.next().is_some_and(|next| !next.starts_with('-'))
+                    && (profile.is_some() || lookahead.len() >= 1);
                 if take_dir {
                     kits.corefp = Some(value!(a)?);
                 }
@@ -1397,7 +1588,8 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
                 patch_sapd = true;
                 sapd_opt_out = false;
                 let mut lookahead = it.clone();
-                let take_dir = lookahead.next().is_some_and(|next| !next.starts_with('-')) && (profile.is_some() || lookahead.len() >= 1);
+                let take_dir = lookahead.next().is_some_and(|next| !next.starts_with('-'))
+                    && (profile.is_some() || lookahead.len() >= 1);
                 if take_dir {
                     kits.sapd = Some(value!(a)?);
                 }
@@ -1426,7 +1618,9 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
             "--tweaks-config" => t_config = Some(value!(a)?),
             "--tweak-arg" => t_args.push(value!(a)?),
             "-j" | "--jobs" => connections = value!(a)?.parse().map_err(|_| "-j needs a number".to_string())?,
-            s if s.starts_with("--vm-backend=") => host.vm_backend = host::VmBackend::parse(&s["--vm-backend=".len()..])?,
+            s if s.starts_with("--vm-backend=") => {
+                host.vm_backend = host::VmBackend::parse(&s["--vm-backend=".len()..])?
+            }
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             s if profile.is_none() => profile = Some(s.to_string()),
             _ => return Err("one profile at a time".into()),
@@ -1435,16 +1629,27 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
     let profile = profile.ok_or("no PROFILE")?;
     let patch_fairplay = patch_fairplay || (repo.is_some() && !fairplay_opt_out);
     let patch_sapd = patch_sapd || (repo.is_some() && !sapd_opt_out);
-    let host_profile = if repo.is_some() || pack {
-        Some(Profile::load(&profile).map_err(|e| e.to_string())?)
-    } else {
-        None
+    let host_profile =
+        if repo.is_some() || pack { Some(Profile::load(&profile).map_err(|e| e.to_string())?) } else { None };
+    let repo_default = |dir: &str| {
+        repo.as_ref()
+            .zip(host_profile.as_ref())
+            .map(|(repo, p)| Path::new(repo).join(dir).join(p.var("P_BUILD")).to_string_lossy().into_owned())
     };
-    let repo_default = |dir: &str| repo.as_ref().zip(host_profile.as_ref()).map(|(repo, p)| {
-        Path::new(repo).join(dir).join(p.var("P_BUILD")).to_string_lossy().into_owned()
-    });
-    let indir = indir.or_else(|| std::env::var("INPUTS").ok().filter(|p| !p.is_empty())).or_else(|| repo_default("inputs")).ok_or("--indir DIR is needed without --repo")?;
-    let out = out.or_else(|| std::env::var("OUT").ok().filter(|p| !p.is_empty()).zip(host_profile.as_ref()).map(|(out, p)| Path::new(&out).join(p.var("P_BUILD")).to_string_lossy().into_owned())).or_else(|| repo_default("out/image")).ok_or("--out SET is needed without --repo")?;
+    let indir = indir
+        .or_else(|| std::env::var("INPUTS").ok().filter(|p| !p.is_empty()))
+        .or_else(|| repo_default("inputs"))
+        .ok_or("--indir DIR is needed without --repo")?;
+    let out = out
+        .or_else(|| {
+            std::env::var("OUT")
+                .ok()
+                .filter(|p| !p.is_empty())
+                .zip(host_profile.as_ref())
+                .map(|(out, p)| Path::new(&out).join(p.var("P_BUILD")).to_string_lossy().into_owned())
+        })
+        .or_else(|| repo_default("out/image"))
+        .ok_or("--out SET is needed without --repo")?;
     host.repo = repo.clone();
     if !tweaks {
         host.hook = None;
@@ -1464,7 +1669,10 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
         let repo = repo.as_deref().ok_or("--patch-sapd without DIR needs --repo")?;
         let source = Path::new(repo).join("out/sapd");
         if !source.is_dir() {
-            return Err(format!("--patch-sapd: no {}; build it first with oneios-tool build guest sapd, or use --no-sapd", source.display()));
+            return Err(format!(
+                "--patch-sapd: no {}; build it first with oneios-tool build guest sapd, or use --no-sapd",
+                source.display()
+            ));
         }
         kits.sapd = Some(source.to_string_lossy().into_owned());
     }
@@ -1484,7 +1692,14 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
     let repo_for_tweaks = repo.clone();
     if kc.is_none() && !no_kernel && xnu.is_none() {
         if let Some((repo, p)) = repo.as_deref().zip(host_profile.as_ref()) {
-            kc = Some(Path::new(repo).join("out/kernel").join(p.var("P_BUILD")).join("kernel.kc").to_string_lossy().into_owned());
+            kc = Some(
+                Path::new(repo)
+                    .join("out/kernel")
+                    .join(p.var("P_BUILD"))
+                    .join("kernel.kc")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
     }
     let kernel = match (kc, no_kernel, xnu) {
@@ -1495,7 +1710,16 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
             let mut pl = match (kb, repo) {
                 (Some(kb), None) => Prelink::from_kb(&xnu, &kb),
                 (None, Some(repo)) => Prelink::from_repo(&xnu, &repo, &build),
-                (None, None) => Prelink { xnu: xnu.clone(), kernelcache: None, profile: String::new(), reviewed: String::new(), more_reviewed: Vec::new(), pairs: String::new(), stubs: String::new(), xnuprelink: String::new() },
+                (None, None) => Prelink {
+                    xnu: xnu.clone(),
+                    kernelcache: None,
+                    profile: String::new(),
+                    reviewed: String::new(),
+                    more_reviewed: Vec::new(),
+                    pairs: String::new(),
+                    stubs: String::new(),
+                    xnuprelink: String::new(),
+                },
                 _ => return Err("--kb or --repo, not both".into()),
             };
             match cache.as_deref() {
@@ -1507,7 +1731,13 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
             if !more.is_empty() {
                 pl.more_reviewed = more;
             }
-            for (slot, given) in [(&mut pl.profile, pprofile), (&mut pl.reviewed, reviewed), (&mut pl.pairs, pairs), (&mut pl.stubs, stubs), (&mut pl.xnuprelink, xnuprelink)] {
+            for (slot, given) in [
+                (&mut pl.profile, pprofile),
+                (&mut pl.reviewed, reviewed),
+                (&mut pl.pairs, pairs),
+                (&mut pl.stubs, stubs),
+                (&mut pl.xnuprelink, xnuprelink),
+            ] {
                 if let Some(given) = given {
                     *slot = given;
                 }
@@ -1540,18 +1770,47 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
     tweak.allow_no_metal = std::env::var("ONEIOS_ALLOW_NO_METAL").map_or(false, |value| value == "1");
     t_metal = t_metal.or_else(|| std::env::var("ONEIOS_METAL_PLUGIN").ok().filter(|p| !p.is_empty()));
     t_camera = t_camera.or_else(|| std::env::var("ONEIOS_CAMERA_PLUGIN").ok().filter(|p| !p.is_empty()));
-    for (slot, given) in [(&mut tweak.helpers, t_helpers), (&mut tweak.metal_plugin, t_metal), (&mut tweak.camera_plugin, t_camera), (&mut tweak.scale, t_scale), (&mut tweak.config, t_config)] {
+    for (slot, given) in [
+        (&mut tweak.helpers, t_helpers),
+        (&mut tweak.metal_plugin, t_metal),
+        (&mut tweak.camera_plugin, t_camera),
+        (&mut tweak.scale, t_scale),
+        (&mut tweak.config, t_config),
+    ] {
         if given.is_some() {
             *slot = given;
         }
     }
     if !camera {
         tweak.camera_plugin = None;
-    } else if tweaks && tweak.camera_plugin.is_none() && host_profile.as_ref().is_some_and(|p| p.var("P_DEVICE") == "iPhone18,2") {
+    } else if tweaks
+        && tweak.camera_plugin.is_none()
+        && host_profile.as_ref().is_some_and(|p| p.var("P_DEVICE") == "iPhone18,2")
+    {
         return Err("camera is on by default: build it with oneios-tool build guest camera, give --camera-plugin DIR, or use --no-camera".into());
     }
     tweak.args.extend(t_args);
-    Ok(Some((Args { profile, indir, out, work, fetch, source, connections, resume, tweaks, tweak, kernel, sums_list: sums, ids_list: ids, keep_work }, kits, archive, host)))
+    Ok(Some((
+        Args {
+            profile,
+            indir,
+            out,
+            work,
+            fetch,
+            source,
+            connections,
+            resume,
+            tweaks,
+            tweak,
+            kernel,
+            sums_list: sums,
+            ids_list: ids,
+            keep_work,
+        },
+        kits,
+        archive,
+        host,
+    )))
 }
 
 #[cfg(test)]
@@ -1572,11 +1831,34 @@ mod tests {
         let parsed = parse(&args(&["--repo", &repo_text, "--no-kernel", &profile])).unwrap().unwrap();
         assert_eq!(parsed.1.corefp, Some(repo.join("inputs/corefp").to_string_lossy().into_owned()));
         assert_eq!(parsed.1.sapd, Some(repo.join("out/sapd").to_string_lossy().into_owned()));
-        assert_eq!(parsed.0.tweak.camera_plugin, Some(repo.join("out/guest-24A446/camera/H9ISP.mediacapture").to_string_lossy().into_owned()));
+        assert_eq!(
+            parsed.0.tweak.camera_plugin,
+            Some(repo.join("out/guest-24A446/camera/H9ISP.mediacapture").to_string_lossy().into_owned())
+        );
         assert!(matches!(parsed.0.kernel, Kernel::None));
 
         let custom = repo.join("custom-corefp");
-        let parsed = parse(&args(&[&profile, "--repo", &repo_text, "--no-fetch", "--no-hook", "--patch-fairplay", custom.to_str().unwrap(), "--vm-backend=kvm", "--allow-hosted-kernel", "--seed", "tar", "--os-root", "/os", "--systemos-root", "/sys", "--app-root", "/app"])).unwrap().unwrap();
+        let parsed = parse(&args(&[
+            &profile,
+            "--repo",
+            &repo_text,
+            "--no-fetch",
+            "--no-hook",
+            "--patch-fairplay",
+            custom.to_str().unwrap(),
+            "--vm-backend=kvm",
+            "--allow-hosted-kernel",
+            "--seed",
+            "tar",
+            "--os-root",
+            "/os",
+            "--systemos-root",
+            "/sys",
+            "--app-root",
+            "/app",
+        ]))
+        .unwrap()
+        .unwrap();
         assert_eq!(parsed.1.corefp, Some(custom.to_string_lossy().into_owned()));
         assert!(!parsed.0.fetch && !parsed.0.tweaks);
         assert_eq!(parsed.3.vm_backend, host::VmBackend::Kvm);
@@ -1584,7 +1866,10 @@ mod tests {
         assert_eq!(parsed.3.os_root.as_deref(), Some(Path::new("/os")));
         assert_eq!(parsed.3.systemos_root.as_deref(), Some(Path::new("/sys")));
         assert_eq!(parsed.3.app_root.as_deref(), Some(Path::new("/app")));
-        let parsed = parse(&args(&[&profile, "--repo", &repo_text, "--no-kernel", "--no-fairplay", "--no-sapd", "--no-camera"])).unwrap().unwrap();
+        let parsed =
+            parse(&args(&[&profile, "--repo", &repo_text, "--no-kernel", "--no-fairplay", "--no-sapd", "--no-camera"]))
+                .unwrap()
+                .unwrap();
         assert_eq!((parsed.1.corefp, parsed.1.sapd), (None, None));
         assert_eq!(parsed.0.tweak.camera_plugin, None);
         let _ = std::fs::remove_dir_all(repo);
@@ -1611,10 +1896,17 @@ mod tests {
         let bundle = dir.join("NativeAdrenoMetal.bundle");
         std::fs::create_dir_all(&bundle).unwrap();
         std::fs::write(bundle.join("oneios-target"), "iPhone18,2 24A446\n").unwrap();
-        let runtime = Tweak { runtime_metal: Some(bundle.display().to_string()), runtime_camera: Some("CAMERA".into()), ..Tweak::default() };
+        let runtime = Tweak {
+            runtime_metal: Some(bundle.display().to_string()),
+            runtime_camera: Some("CAMERA".into()),
+            ..Tweak::default()
+        };
         // its own image: the bundle, and the runtime's capture plug-in with it
         let (t, said) = runtime.for_image("iPhone18,2", "24A446");
-        assert_eq!((t.metal_plugin.as_deref(), t.camera_plugin.as_deref()), (Some(bundle.to_str().unwrap()), Some("CAMERA")));
+        assert_eq!(
+            (t.metal_plugin.as_deref(), t.camera_plugin.as_deref()),
+            (Some(bundle.to_str().unwrap()), Some("CAMERA"))
+        );
         assert!(said.ends_with("(the staged runtime's, for iPhone18,2 24A446)"), "{said}");
         // a camera plug-in given is kept
         let given = Tweak { camera_plugin: Some("MINE".into()), ..runtime.clone() };
@@ -1627,15 +1919,26 @@ mod tests {
         let other = dir.join("24B156/NativeAdrenoMetal.bundle");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("oneios-target"), "iPhone18,2 24B156\n").unwrap();
-        let both = Tweak { runtime_more: vec![(other.display().to_string(), Some("CAMERA-B".into()))], ..runtime.clone() };
+        let both =
+            Tweak { runtime_more: vec![(other.display().to_string(), Some("CAMERA-B".into()))], ..runtime.clone() };
         let (t, said) = both.for_image("iPhone18,2", "24B156");
-        assert_eq!((t.metal_plugin.as_deref(), t.camera_plugin.as_deref()), (Some(other.to_str().unwrap()), Some("CAMERA-B")));
+        assert_eq!(
+            (t.metal_plugin.as_deref(), t.camera_plugin.as_deref()),
+            (Some(other.to_str().unwrap()), Some("CAMERA-B"))
+        );
         assert!(said.ends_with("(the staged runtime's, for iPhone18,2 24B156)"), "{said}");
         let (t, _) = both.for_image("iPhone18,2", "24A446");
-        assert_eq!((t.metal_plugin.as_deref(), t.camera_plugin.as_deref()), (Some(bundle.to_str().unwrap()), Some("CAMERA")));
+        assert_eq!(
+            (t.metal_plugin.as_deref(), t.camera_plugin.as_deref()),
+            (Some(bundle.to_str().unwrap()), Some("CAMERA"))
+        );
         let (t, said) = both.for_image("iPhone18,2", "24C1");
         assert_eq!(t.metal_plugin, None);
-        assert!(said.contains(") is for iPhone18,2 24A446; (") && said.contains(") is for iPhone18,2 24B156, this image is iPhone18,2 24C1"), "{said}");
+        assert!(
+            said.contains(") is for iPhone18,2 24A446; (")
+                && said.contains(") is for iPhone18,2 24B156, this image is iPhone18,2 24C1"),
+            "{said}"
+        );
         // ONEIOS_ALLOW_NO_METAL=1 on the S24 Ultra's image: none, as the tweaks' preflight takes it
         let (t, said) = Tweak { allow_no_metal: true, ..runtime.clone() }.for_image("iPhone18,2", "24A446");
         assert_eq!((t.metal_plugin, said.as_str()), (None, "none (ONEIOS_ALLOW_NO_METAL=1)"));

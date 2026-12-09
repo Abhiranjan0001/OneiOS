@@ -26,7 +26,9 @@ pub fn installed_app(adb: &Adb, id: &str) -> Result<Option<(u64, String)>> {
     plain(id, "the application id")?;
     let r = adb.shell(&format!("dumpsys package {id}"))?;
     let field = |key: &str| -> Option<String> {
-        r.out.lines().find_map(|line| line.split_whitespace().find_map(|word| word.strip_prefix(key).map(str::to_string)))
+        r.out
+            .lines()
+            .find_map(|line| line.split_whitespace().find_map(|word| word.strip_prefix(key).map(str::to_string)))
     };
     Ok(match (field("versionCode=").and_then(|v| v.parse().ok()), field("versionName=")) {
         (Some(code), name) => Some((code, name.unwrap_or_default())),
@@ -148,7 +150,9 @@ pub fn bootui_line(out: &str) -> String {
             f * 100.0,
             if next.is_empty() { String::new() } else { format!(", next: {next}") }
         ),
-        None if progress.is_empty() => "boot screen: no progress file (no session start, or the return removed it)".to_string(),
+        None if progress.is_empty() => {
+            "boot screen: no progress file (no session start, or the return removed it)".to_string()
+        }
         None => format!("boot screen: control/bootui/progress is not `<step> <steps> <fraction>`: \"{progress}\""),
     }
 }
@@ -167,7 +171,10 @@ mod bootui_tests {
 
     #[test]
     fn the_last_step_has_no_next() {
-        assert_eq!(bootui_line("@@P 12 12 1.000\n@@N \n"), "boot screen: step 12 of 12, 100% (control/bootui/progress)");
+        assert_eq!(
+            bootui_line("@@P 12 12 1.000\n@@N \n"),
+            "boot screen: step 12 of 12, 100% (control/bootui/progress)"
+        );
     }
 
     #[test]
@@ -212,7 +219,9 @@ pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
     let r = adb.shell(&adb.root_cmd(&format!("{BUSYBOX} setsid sh {ROOT_SH} switch {code} 1")))?;
     let said = format!("{}{}", r.out, r.err);
     print!("{}", r.out);
-    if let Some(why) = said.lines().find(|l| l.starts_with("@@REFUSED") || l.starts_with("@@ERROR") || l.starts_with("@@USAGE")) {
+    if let Some(why) =
+        said.lines().find(|l| l.starts_with("@@REFUSED") || l.starts_with("@@ERROR") || l.starts_with("@@USAGE"))
+    {
         bail!("the switch did not start: {why}");
     }
     if !said.lines().any(|l| l.trim() == "@@OK switch") {
@@ -220,7 +229,8 @@ pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let log = adb.root(&format!("grep epoch {STAGE}/switch.log | tail -n 1\n"))?;
-            let epoch = log.out.split_whitespace().skip_while(|w| *w != "epoch").nth(1).and_then(|e| e.parse::<u64>().ok());
+            let epoch =
+                log.out.split_whitespace().skip_while(|w| *w != "epoch").nth(1).and_then(|e| e.parse::<u64>().ok());
             if epoch.is_some_and(|e| e >= before) {
                 break;
             }
@@ -251,7 +261,8 @@ pub fn return_to_one_ui(adb: &Adb, note: &str, timeout: u64) -> Result<Returned>
     }
     let note: String = note.chars().filter(|c| c.is_ascii_alphanumeric() || " .:_-".contains(*c)).collect();
     // the log's length first: only what the return writes after it counts
-    let size = adb.root_ok(&format!("stat -c %s {STAGE}/return.log 2>/dev/null || echo 0\n"), "reading return.log's size")?;
+    let size =
+        adb.root_ok(&format!("stat -c %s {STAGE}/return.log 2>/dev/null || echo 0\n"), "reading return.log's size")?;
     let size: u64 = size.trim().parse().map_err(|_| anyhow!("return.log's size is \"{}\"", size.trim()))?;
     adb.root_ok(&format!("echo '{note}' > {STAGE}/session/return.request\n"), "writing session/return.request")?;
     eprintln!("return asked; waiting for One UI (about 45 s, at most {timeout} s)");
@@ -261,16 +272,25 @@ pub fn return_to_one_ui(adb: &Adb, note: &str, timeout: u64) -> Result<Returned>
         std::thread::sleep(Duration::from_secs(2));
         let waited = start.elapsed().as_secs();
         match adb.root(&format!("tail -c +{} {STAGE}/return.log | grep 'One UI restored' | tail -n 1\n", size + 1)) {
-            Ok(r) if r.ok() && !r.out.trim().is_empty() => return Ok(Returned::Restored(waited, r.out.trim().to_string())),
+            Ok(r) if r.ok() && !r.out.trim().is_empty() => {
+                return Ok(Returned::Restored(waited, r.out.trim().to_string()))
+            }
             Ok(r) if r.ok() || r.status == 1 => dropped = 0,
             // adb drops for a moment when the framework starts; a phone that restarted (the failsafe) stays away longer
             _ => dropped += 1,
         }
         if waited >= timeout {
-            let tail = adb.root(&format!("tail -n 5 {STAGE}/return.log; cat {STAGE}/return.outcome\n")).map(|r| r.out).unwrap_or_default();
+            let tail = adb
+                .root(&format!("tail -n 5 {STAGE}/return.log; cat {STAGE}/return.outcome\n"))
+                .map(|r| r.out)
+                .unwrap_or_default();
             bail!(
                 "no restore line after {waited} s{}. return.log and return.outcome: {}",
-                if dropped > 3 { " and the phone does not answer on adb (a restart is the return's failsafe: wait for it, root it again)" } else { "" },
+                if dropped > 3 {
+                    " and the phone does not answer on adb (a restart is the return's failsafe: wait for it, root it again)"
+                } else {
+                    ""
+                },
                 last_lines(&tail, 6)
             );
         }
@@ -337,7 +357,9 @@ pub fn runtime_script(dir: &str, asis: bool) -> Result<String> {
     // The kernel's three facts (runtime.json's `kernel`: build id, SHA-256, xnu), or `none` for a runtime without
     // one: the fork's `finish runtime` takes them since 53abb04 (ten fields) and records them in runtime.conf.
     let (krb, ksha, kxnu) = match j.get("kernel") {
-        Some(k @ serde_json::Value::Object(_)) => (json_word(k, "build_id")?, json_word(k, "sha256")?, json_word(k, "xnu")?),
+        Some(k @ serde_json::Value::Object(_)) => {
+            (json_word(k, "build_id")?, json_word(k, "sha256")?, json_word(k, "xnu")?)
+        }
         _ => ("none".to_string(), "none".to_string(), "none".to_string()),
     };
     let mut script = format!("set -e; R=\"sh {STAGE}/bin/oneios_root.sh\"\n$R begin runtime\n");
@@ -391,7 +413,8 @@ pub fn image_script(dir: &str) -> Result<String> {
     let import = match image_import_script(dir) {
         Ok(s) => s,
         Err(e) => {
-            let why: String = format!("{e:#}").chars().filter(|c| c.is_ascii_alphanumeric() || " ._:/,-".contains(*c)).collect();
+            let why: String =
+                format!("{e:#}").chars().filter(|c| c.is_ascii_alphanumeric() || " ._:/,-".contains(*c)).collect();
             format!("echo 'no image is staged, and this folder is not a whole image set to import: {why}'\nexit 1\n")
         }
     };
@@ -552,9 +575,10 @@ pub fn pull_kernel(adb: &Adb, dir: &str) -> Result<()> {
     let (manifest, sums) = phone_image_record(adb)?;
     let entries = manifest_entries(&manifest)?;
     let files = ["kernel.kc", "kernel.kc.hashes"].map(|name| {
-        entries.iter().find(|(path, hash, size)| {
-            path == name && *size > 0 && sums.get(name) == Some(hash)
-        }).ok_or_else(|| anyhow!("the staged manifest and image.sha256 disagree or omit {name}"))
+        entries
+            .iter()
+            .find(|(path, hash, size)| path == name && *size > 0 && sums.get(name) == Some(hash))
+            .ok_or_else(|| anyhow!("the staged manifest and image.sha256 disagree or omit {name}"))
     });
     let [kernel, chunks] = files;
     let files = [kernel?, chunks?];
@@ -580,7 +604,8 @@ fn copy_staged_file(adb: &Adb, dir: &std::path::Path, name: &str, size: u64, has
     let path = dir.join(name);
     let mut output = fs::File::create_new(&path)?;
     let mut child = adb.exec_out(&adb.root_cmd(&format!("cat {STAGE}/image/{name}")))?;
-    let copied = std::io::copy(&mut child.stdout.take().expect("piped stdout").take(size.saturating_add(1)), &mut output);
+    let copied =
+        std::io::copy(&mut child.stdout.take().expect("piped stdout").take(size.saturating_add(1)), &mut output);
     if !child.wait()?.success() || copied? != size || hash_file(&path.to_string_lossy())?.1 != hash {
         bail!("the copied {name} does not match the staged size and SHA-256");
     }
@@ -589,12 +614,19 @@ fn copy_staged_file(adb: &Adb, dir: &std::path::Path, name: &str, size: u64, has
 
 /// manifest.json's `files`: (path, sha256, size) of each entry.
 pub fn manifest_entries(manifest: &json::Value) -> Result<Vec<(String, String, u64)>> {
-    let files = manifest.get("files").and_then(|f| f.as_list()).ok_or_else(|| anyhow!("manifest.json has no \"files\" list"))?;
+    let files = manifest
+        .get("files")
+        .and_then(|f| f.as_list())
+        .ok_or_else(|| anyhow!("manifest.json has no \"files\" list"))?;
     files
         .iter()
         .map(|f| {
-            let path = f.get("path").and_then(|p| p.as_str()).ok_or_else(|| anyhow!("a manifest.json entry has no path"))?;
-            let sha = f.get("sha256").and_then(|s| s.as_str()).ok_or_else(|| anyhow!("manifest.json's {path} has no sha256"))?;
+            let path =
+                f.get("path").and_then(|p| p.as_str()).ok_or_else(|| anyhow!("a manifest.json entry has no path"))?;
+            let sha = f
+                .get("sha256")
+                .and_then(|s| s.as_str())
+                .ok_or_else(|| anyhow!("manifest.json's {path} has no sha256"))?;
             Ok((path.to_string(), sha.to_string(), f.get("size").and_then(|s| s.as_u64()).unwrap_or(0)))
         })
         .collect()
@@ -631,17 +663,25 @@ pub const USER_CONF_MAX: usize = 65536;
 /// the image set is not the one manifest.json lists", phone 2026-11-12 23:04: a manifest of another set was staged,
 /// and the session ended 2 s after One UI was stopped). Session config files (`xnuhost.conf`) are always skipped so
 /// editing them never blocks a boot even on legacy manifests that still list `overlay/userland/xnuhost.conf`.
-pub fn manifest_problems(manifest: &json::Value, sums: &BTreeMap<String, String>, skip: &[String]) -> Result<Vec<String>> {
+pub fn manifest_problems(
+    manifest: &json::Value,
+    sums: &BTreeMap<String, String>,
+    skip: &[String],
+) -> Result<Vec<String>> {
     let mut problems = Vec::new();
     for (path, sha, _) in manifest_entries(manifest)? {
         if skip.contains(&path) || is_session_config(&path) {
             continue;
         }
         match sums.get(&path) {
-            None => problems.push(format!("{path}: manifest.json lists it, image.sha256 has no staged file of that name")),
-            Some(staged) if *staged != sha => {
-                problems.push(format!("{path}: manifest.json lists {}, the staged file is {}", &sha[..16.min(sha.len())], &staged[..16.min(staged.len())]))
+            None => {
+                problems.push(format!("{path}: manifest.json lists it, image.sha256 has no staged file of that name"))
             }
+            Some(staged) if *staged != sha => problems.push(format!(
+                "{path}: manifest.json lists {}, the staged file is {}",
+                &sha[..16.min(sha.len())],
+                &staged[..16.min(staged.len())]
+            )),
             Some(_) => {}
         }
     }
@@ -678,15 +718,21 @@ pub fn apply_manifest_updates(manifest: &mut json::Value, updates: &[(&str, u64,
             if path == "xnuhost.conf" {
                 continue;
             }
-            if f.get("sha256").and_then(|s| s.as_str()) != Some(*sha) || f.get("size").and_then(|s| s.as_u64()) != Some(*size) {
+            if f.get("sha256").and_then(|s| s.as_str()) != Some(*sha)
+                || f.get("size").and_then(|s| s.as_u64()) != Some(*size)
+            {
                 changed.push(format!("{path} {} ({size} bytes)", &sha[..16.min(sha.len())]));
             }
             f.set("sha256", json::Value::str(*sha));
             f.set("size", json::Value::Int(*size as i128));
         }
-        let existing: std::collections::BTreeSet<String> = files.iter().filter_map(|f| f.get("path").and_then(|p| p.as_str()).map(str::to_string)).collect();
+        let existing: std::collections::BTreeSet<String> =
+            files.iter().filter_map(|f| f.get("path").and_then(|p| p.as_str()).map(str::to_string)).collect();
         for (path, size, sha) in updates {
-            if existing.contains(*path) || *path == "xnuhost.conf" || (*path != "overlay/userland/xnuhost.conf" && !is_overlay_maybe_new(path)) {
+            if existing.contains(*path)
+                || *path == "xnuhost.conf"
+                || (*path != "overlay/userland/xnuhost.conf" && !is_overlay_maybe_new(path))
+            {
                 continue;
             }
             let mut entry = json::Value::dict();
@@ -697,7 +743,9 @@ pub fn apply_manifest_updates(manifest: &mut json::Value, updates: &[(&str, u64,
             files.push(entry);
             changed.push(format!("{path} {} ({size} bytes)", &sha[..16.min(sha.len())]));
         }
-        files.sort_by(|a, b| a.get("path").and_then(json::Value::as_str).cmp(&b.get("path").and_then(json::Value::as_str)));
+        files.sort_by(|a, b| {
+            a.get("path").and_then(json::Value::as_str).cmp(&b.get("path").and_then(json::Value::as_str))
+        });
     }
     changed
 }
@@ -711,12 +759,17 @@ pub fn manifest_for(adb: &Adb, dir: &str) -> Result<(String, Vec<String>)> {
         bail!("{dir} has no file of the image set (kernel.kc, kernel.kc.hashes, ... at their paths)");
     }
     let listed: Vec<String> = manifest_entries(&manifest)?.into_iter().map(|e| e.0).collect();
-    if let Some(p) = local.iter().find(|p| !listed.contains(p) && !SIDECARS.contains(&p.as_str()) && !is_session_config(p) && !is_overlay_maybe_new(p)) {
+    if let Some(p) = local.iter().find(|p| {
+        !listed.contains(p) && !SIDECARS.contains(&p.as_str()) && !is_session_config(p) && !is_overlay_maybe_new(p)
+    }) {
         bail!("{p} is not a file of the phone's image set (its manifest.json does not list it)");
     }
     let problems = manifest_problems(&manifest, &sums, &local)?;
     if !problems.is_empty() {
-        bail!("the phone's image set is not consistent apart from DIR's files; a new manifest would not fix it:\n  {}", problems.join("\n  "));
+        bail!(
+            "the phone's image set is not consistent apart from DIR's files; a new manifest would not fix it:\n  {}",
+            problems.join("\n  ")
+        );
     }
     let mut loaded: Vec<(String, u64, String)> = Vec::new();
     for path in &local {
@@ -750,13 +803,15 @@ fn adopt_entries(manifest: &mut json::Value, own: &json::Value, staged: &[(&str,
     let Some(json::Value::List(entries)) = manifest.get_mut("files") else {
         return;
     };
-    let listed: Vec<json::Value> = own.get("files").and_then(json::Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
+    let listed: Vec<json::Value> =
+        own.get("files").and_then(json::Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
     for entry in entries.iter_mut() {
         let Some(path) = entry.get("path").and_then(json::Value::as_str) else {
             continue;
         };
         if staged.iter().any(|(p, _, _)| *p == path) {
-            if let Some(replacement) = listed.iter().find(|e| e.get("path").and_then(json::Value::as_str) == Some(path)) {
+            if let Some(replacement) = listed.iter().find(|e| e.get("path").and_then(json::Value::as_str) == Some(path))
+            {
                 *entry = replacement.clone();
             }
         }
@@ -799,7 +854,14 @@ pub fn manifest_cmd(adb: &Adb, dir: &str, out: Option<&str>, stage_too: bool) ->
     adb.refuse_in_session()?;
     let dir = dir.trim_end_matches('/');
     let (text, changed) = manifest_for(adb, dir)?;
-    eprintln!("manifest.json: the phone's, {}", if changed.is_empty() { "no entry changed".to_string() } else { format!("new entries: {}", changed.join(", ")) });
+    eprintln!(
+        "manifest.json: the phone's, {}",
+        if changed.is_empty() {
+            "no entry changed".to_string()
+        } else {
+            format!("new entries: {}", changed.join(", "))
+        }
+    );
     if let Some(path) = out {
         fs::write(path, &text).with_context(|| path.to_string())?;
         eprintln!("written: {path}");
@@ -843,12 +905,19 @@ pub fn addon_backup(adb: &Adb, dir: &str) -> Result<()> {
     adb.refuse_in_session()?;
     let (manifest, sums) = phone_image_record(adb)?;
     let entries = manifest_entries(&manifest)?;
-    let (_, trust_hash, trust_size) = entries.iter().find(|(path, hash, size)| {
-        path == TRUST && *size > 0 && sums.get(path) == Some(hash)
-    }).ok_or_else(|| anyhow!("the staged manifest and image.sha256 disagree or omit {TRUST}"))?;
-    let metadata = adb.root_ok(&format!("set -e\ncd {STAGE}/image\nstat -c %s {ADDON}\nsha256sum {ADDON}\n"), "reading the staged addon size and hash")?;
+    let (_, trust_hash, trust_size) = entries
+        .iter()
+        .find(|(path, hash, size)| path == TRUST && *size > 0 && sums.get(path) == Some(hash))
+        .ok_or_else(|| anyhow!("the staged manifest and image.sha256 disagree or omit {TRUST}"))?;
+    let metadata = adb.root_ok(
+        &format!("set -e\ncd {STAGE}/image\nstat -c %s {ADDON}\nsha256sum {ADDON}\n"),
+        "reading the staged addon size and hash",
+    )?;
     let mut fields = metadata.split_whitespace();
-    let size = fields.next().and_then(|value| value.parse::<u64>().ok()).filter(|size| (8..=(64 << 20)).contains(size))
+    let size = fields
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|size| (8..=(64 << 20)).contains(size))
         .ok_or_else(|| anyhow!("the staged addon is empty or exceeds the sidecar size limit"))?;
     let hash = fields.next().ok_or_else(|| anyhow!("the staged addon SHA-256 is missing"))?;
     if entries.iter().any(|(path, expected, len)| path == ADDON && (expected != hash || *len != size))
@@ -895,7 +964,11 @@ pub fn owner_trust_with(text: &str, add: &[String]) -> Result<(String, usize)> {
         .and_then(|c| c.as_list())
         .ok_or_else(|| anyhow!("owner-trust.json has no \"cdhashes\" list"))?
         .iter()
-        .map(|v| v.as_str().map(str::to_ascii_lowercase).ok_or_else(|| anyhow!("owner-trust.json: a CDHash that is not a string")))
+        .map(|v| {
+            v.as_str()
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(|| anyhow!("owner-trust.json: a CDHash that is not a string"))
+        })
         .collect::<Result<_>>()?;
     let before = all.len();
     all.extend(add.iter().cloned());
@@ -920,7 +993,9 @@ pub fn addon_cmd(adb: &Adb, file: &str, cdhashes: Option<&str>) -> Result<()> {
         bail!("{file}: {} bytes, over xnuhost's 64 MiB limit for the sidecar", blob.len());
     }
     let list = cdhashes.map(str::to_string).unwrap_or_else(|| format!("{file}.cdhashes"));
-    let add = cdhash_list(&fs::read_to_string(&list).with_context(|| format!("{list} (the addon's CDHashes: ios addon writes it)"))?)?;
+    let add = cdhash_list(
+        &fs::read_to_string(&list).with_context(|| format!("{list} (the addon's CDHashes: ios addon writes it)"))?,
+    )?;
     let trust_path = "overlay/userland/owner-trust.json";
     let (manifest, _) = phone_image_record(adb)?;
     if !manifest_entries(&manifest)?.iter().any(|e| e.0 == trust_path) {
@@ -933,7 +1008,11 @@ pub fn addon_cmd(adb: &Adb, file: &str, cdhashes: Option<&str>) -> Result<()> {
     fs::create_dir_all(part.join("overlay/userland"))?;
     fs::write(part.join("kernel.kc.gpuaddon"), &blob)?;
     fs::write(part.join(trust_path), &trust)?;
-    println!("addon: {file} ({} bytes) as image/kernel.kc.gpuaddon; owner-trust.json: {} CDHashes of the addon, {new} new", blob.len(), add.len());
+    println!(
+        "addon: {file} ({} bytes) as image/kernel.kc.gpuaddon; owner-trust.json: {} CDHashes of the addon, {new} new",
+        blob.len(),
+        add.len()
+    );
     let r = manifest_cmd(adb, &part.display().to_string(), None, true);
     let _ = fs::remove_dir_all(&part);
     r
@@ -946,8 +1025,12 @@ pub fn addon_remove(adb: &Adb) -> Result<()> {
     adb.refuse_in_session()?;
     let mut script = format!("set -e; cd {STAGE}\n");
     for p in SIDECARS {
-        script += &format!("if [ -f image/{p} ]; then rm -f image/{p}; echo \"removed image/{p}\"; else echo \"no image/{p}\"; fi\n");
-        script += &format!("awk -v p='{p}' '$2 != p' image.sha256 > image.sha256.new && mv -f image.sha256.new image.sha256\n");
+        script += &format!(
+            "if [ -f image/{p} ]; then rm -f image/{p}; echo \"removed image/{p}\"; else echo \"no image/{p}\"; fi\n"
+        );
+        script += &format!(
+            "awk -v p='{p}' '$2 != p' image.sha256 > image.sha256.new && mv -f image.sha256.new image.sha256\n"
+        );
         script += &format!("awk -v p='{p}' '$2 != p' image.ids > image.ids.new && mv -f image.ids.new image.ids\n");
     }
     script += "chmod 0600 image.sha256 image.ids; sync\n";
@@ -1110,16 +1193,15 @@ pub fn system_apps(adb: &Adb, command: crate::SystemAppsCommand) -> Result<()> {
     }
 
     let manifest = checked_image_manifest(adb)?;
-    let (_, hash, _) = manifest_entries(&manifest)?.into_iter().find(|(p, _, _)| p == "os.img")
+    let (_, hash, _) = manifest_entries(&manifest)?
+        .into_iter()
+        .find(|(p, _, _)| p == "os.img")
         .ok_or_else(|| anyhow!("the staged image has no os.img entry"))?;
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("the staged OS has an invalid SHA-256");
     }
-    let (mode, action) = if matches!(command, PrepareUpgrade) {
-        ("1", "Upgrade preparation")
-    } else {
-        ("2", "Registration rebuild")
-    };
+    let (mode, action) =
+        if matches!(command, PrepareUpgrade) { ("1", "Upgrade preparation") } else { ("2", "Registration rebuild") };
     conf_edit(adb, &[(STAGE.to_owned(), Some(mode.to_owned()))])?;
     println!("{action} queued for OS {}. Requires hosted patch 0123. Switch to iOS to apply, then clear the request in One UI.", &hash[..12]);
     Ok(())
@@ -1144,7 +1226,11 @@ pub fn sparse_write(out: &str, gunzip: bool, expect: Option<u64>) -> Result<()> 
     let stdin = std::io::stdin().lock();
     let (start, mut last) = (Instant::now(), Instant::now());
     let show = |size, data| progress_line(start, &mut last, size, data, expect);
-    let w = if gunzip { sparse::copy(flate2::read::MultiGzDecoder::new(stdin), &file, show)? } else { sparse::copy(stdin, &file, show)? };
+    let w = if gunzip {
+        sparse::copy(flate2::read::MultiGzDecoder::new(stdin), &file, show)?
+    } else {
+        sparse::copy(stdin, &file, show)?
+    };
     println!("{out}: {} bytes, {} of them written ({} s)", w.size, w.data, start.elapsed().as_secs());
     if let Some(expect) = expect.filter(|e| *e != w.size) {
         bail!("{out}: {} bytes came, {expect} were expected", w.size);
@@ -1160,11 +1246,22 @@ mod addon_tests {
     fn cdhash_lines_and_the_trust_file() {
         let a = "3927e183aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let b = "0000000000000000000000000000000000000001";
-        assert_eq!(cdhash_list(&format!("{a} camera/MediaCapture/H9ISP.mediacapture\n\n# x\n{} y\n", b.to_uppercase())).unwrap(), [a, b]);
+        assert_eq!(
+            cdhash_list(&format!("{a} camera/MediaCapture/H9ISP.mediacapture\n\n# x\n{} y\n", b.to_uppercase()))
+                .unwrap(),
+            [a, b]
+        );
         assert!(cdhash_list("nothex camera\n").is_err());
-        let (text, new) = owner_trust_with(&format!("{{\"cdhashes\": [\"{b}\"], \"files\": [], \"schema\": 1}}"), &[a.into(), b.into()]).unwrap();
+        let (text, new) = owner_trust_with(
+            &format!("{{\"cdhashes\": [\"{b}\"], \"files\": [], \"schema\": 1}}"),
+            &[a.into(), b.into()],
+        )
+        .unwrap();
         assert_eq!(new, 1);
-        assert_eq!(text, format!("{{\n  \"cdhashes\": [\n    \"{b}\",\n    \"{a}\"\n  ],\n  \"files\": [],\n  \"schema\": 1\n}}\n"));
+        assert_eq!(
+            text,
+            format!("{{\n  \"cdhashes\": [\n    \"{b}\",\n    \"{a}\"\n  ],\n  \"files\": [],\n  \"schema\": 1\n}}\n")
+        );
         assert_eq!(owner_trust_with(&text, &[a.into()]).unwrap().1, 0);
         assert!(owner_trust_with("{\"files\": []}", &[]).is_err());
     }
@@ -1180,7 +1277,9 @@ mod addon_tests {
         assert!(!s.contains("not staged: $f\"; exit 1; }\ncp /data/local/tmp/oneios-stage-tmp/kernel.kc.gpuaddon"));
         assert!(s.contains("f=image/kernel.kc.gpuaddon\n"));
         assert!(s.contains("END { if (!d) print s \"  \" p }"));
-        assert!(s.contains("f=image/overlay/userland/owner-trust.json; [ -f \"$f\" ] || { echo \"not staged: $f\"; exit 1; }"));
+        assert!(s.contains(
+            "f=image/overlay/userland/owner-trust.json; [ -f \"$f\" ] || { echo \"not staged: $f\"; exit 1; }"
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1221,20 +1320,38 @@ mod addon_tests {
         let tmp = "/data/local/tmp/oneios-stage-tmp";
         assert!(s.starts_with("set -e; R=\"sh /data/local/tmp/oneios/bin/oneios_root.sh\"\n$R begin image\n"), "{s}");
         // manifest.json's SHA-256 for the files it lists, the file's own for the manifest and the rest
-        assert!(s.contains(&format!("$R receive image kernel.kc 2 {listed} 0644 < {tmp}/kernel.kc; rm -f {tmp}/kernel.kc\n")), "{s}");
+        assert!(
+            s.contains(&format!(
+                "$R receive image kernel.kc 2 {listed} 0644 < {tmp}/kernel.kc; rm -f {tmp}/kernel.kc\n"
+            )),
+            "{s}"
+        );
         let own = |b: &[u8]| oneios_common::hex(&Sha256::digest(b));
-        assert!(s.contains(&format!("$R receive image manifest.json {} {} 0644 <", manifest.len(), own(manifest.as_bytes()))), "{s}");
+        assert!(
+            s.contains(&format!(
+                "$R receive image manifest.json {} {} 0644 <",
+                manifest.len(),
+                own(manifest.as_bytes())
+            )),
+            "{s}"
+        );
         assert!(s.contains(&format!("$R receive image overlay/userland/extra.txt 5 {} 0644 <", own(b"hello"))), "{s}");
         assert!(s.contains("$R finish image 3 3 27.0.1 24A446\n"), "{s}");
         assert!(s.ends_with(&format!("cat /data/local/tmp/oneios/image.conf; rm -rf {tmp}\n")), "{s}");
         // the whole script: the replace path when a set is staged, the import when none is; the replace unchanged
         let whole = image_script(&d).unwrap();
         let replace = image_replace_script(&d).unwrap();
-        assert!(whole.starts_with("cd /data/local/tmp/oneios || exit 1\nif [ -d image ] && [ -f image.conf ]; then\n(\n"));
+        assert!(
+            whole.starts_with("cd /data/local/tmp/oneios || exit 1\nif [ -d image ] && [ -f image.conf ]; then\n(\n")
+        );
         assert!(whole.contains(&format!("(\n{replace})\nelse\n(\n{s})\nfi\n")), "{whole}");
         assert!(replace.contains("f=image/kernel.kc; [ -f \"$f\" ] || { echo \"not staged: $f\"; exit 1; }"));
         // refusals: no manifest, a format that is not a number, a name with a space
-        std::fs::write(dir.join("manifest.json"), "{\"format\": \"x\", \"version\": \"1\", \"build\": \"b\", \"files\": []}").unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            "{\"format\": \"x\", \"version\": \"1\", \"build\": \"b\", \"files\": []}",
+        )
+        .unwrap();
         assert!(image_import_script(&d).is_err());
         std::fs::write(dir.join("manifest.json"), &manifest).unwrap();
         std::fs::write(dir.join("a b"), b"").unwrap();
@@ -1343,8 +1460,8 @@ mod addon_tests {
     /// that are on disk as the set's manifest records them.
     #[test]
     fn the_staged_set_names_the_os_only_when_its_images_match() {
-        use oneios_common::json;
         use super::os_of_dir;
+        use oneios_common::json;
         let dir = std::env::temp_dir().join(format!("oneios-os-of-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1353,7 +1470,11 @@ mod addon_tests {
             std::fs::write(dir.join(name), data).unwrap();
         }
         let entry = |path: &str, role: &str, data: &[u8]| {
-            format!(r#"{{"path": "{path}", "size": {}, "sha256": "{}", "role": "{role}"}}"#, data.len(), super::sha256_of(data))
+            format!(
+                r#"{{"path": "{path}", "size": {}, "sha256": "{}", "role": "{role}"}}"#,
+                data.len(),
+                super::sha256_of(data)
+            )
         };
         let own = format!(
             r#"{{"format": 1, "name": "oneios-image", "os": "iOS", "version": "27.2.1", "build": "24B156", "device": "iPhone18,2", "files": [{}, {}, {}]}}"#,
@@ -1406,9 +1527,16 @@ mod addon_tests {
         use oneios_common::json::{self, Value};
         let entry = |path: &str, uuid: &str| {
             let sha = "a".repeat(64);
-            format!(r#"{{"path": "{path}", "size": 10, "sha256": "{sha}", "role": "os", "apfs": {{"volumes": [{{"uuid": "{uuid}"}}]}}}}"#)
+            format!(
+                r#"{{"path": "{path}", "size": 10, "sha256": "{sha}", "role": "os", "apfs": {{"volumes": [{{"uuid": "{uuid}"}}]}}}}"#
+            )
         };
-        let mut phone = json::parse(&format!(r#"{{"files": [{}, {{"path": "data.seed", "sha256": "{}"}}]}}"#, entry("os.img", "OLD-UUID"), "b".repeat(64))).unwrap();
+        let mut phone = json::parse(&format!(
+            r#"{{"files": [{}, {{"path": "data.seed", "sha256": "{}"}}]}}"#,
+            entry("os.img", "OLD-UUID"),
+            "b".repeat(64)
+        ))
+        .unwrap();
         let own = json::parse(&format!(r#"{{"files": [{}]}}"#, entry("os.img", "NEW-UUID"))).unwrap();
 
         adopt_entries(&mut phone, &own, &[("os.img", 10, &"a".repeat(64))]);
@@ -1421,6 +1549,9 @@ mod addon_tests {
         // a file the set does not list is left as it is
         adopt_entries(&mut phone, &own, &[("data.seed", 2, "bbbb")]);
         assert_eq!(phone.get("files").unwrap().as_list().unwrap().len(), 2);
-        assert_eq!(phone.get("files").unwrap().as_list().unwrap()[1].get("sha256").and_then(Value::as_str), Some("b".repeat(64).as_str()));
+        assert_eq!(
+            phone.get("files").unwrap().as_list().unwrap()[1].get("sha256").and_then(Value::as_str),
+            Some("b".repeat(64).as_str())
+        );
     }
 }

@@ -134,8 +134,7 @@ mod tests {
     /// without a refreshed commit fails here, with the one command that refreshes it.
     #[test]
     fn the_committed_devices_json_matches_the_table() {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../devices.json");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../devices.json");
         let committed = std::fs::read_to_string(&path).unwrap_or_else(|e| {
             panic!(
                 "cannot read the repo's devices.json ({}): {e}; regenerate it with \
