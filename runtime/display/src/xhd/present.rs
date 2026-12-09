@@ -27,7 +27,7 @@
 use super::run::{Layer, Locked};
 use super::{Rect, BUFFER_BGRA_8888, BUFFER_RGBX_8888, FORMAT_BGRX, OPTION_PRESENT_AHB};
 use crate::sys;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -98,6 +98,8 @@ struct Flight {
     release: [Option<Arc<OwnedFd>>; SLOTS],
     /// Completions that came (the end's log).
     completed: u64,
+    /// True only while the poster polls release fences instead of sleeping on the completion condvar.
+    fence_waiting: bool,
 }
 
 impl Flight {
@@ -151,15 +153,82 @@ impl Flight {
     }
 }
 
-#[derive(Default)]
 struct Flights {
     state: Mutex<Flight>,
     changed: Condvar,
+    /// Makes a SurfaceFlinger completion visible to a poster blocked on any of several release fences.
+    fence_wake: Option<OwnedFd>,
+}
+
+impl Default for Flights {
+    fn default() -> Self {
+        // SAFETY: eventfd has no pointer arguments; a nonnegative result is a new owned descriptor.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        let fence_wake = if fd < 0 { None } else { Some(unsafe { OwnedFd::from_raw_fd(fd) }) };
+        Self { state: Mutex::new(Flight::default()), changed: Condvar::new(), fence_wake }
+    }
 }
 
 impl Flights {
     fn lock(&self) -> MutexGuard<'_, Flight> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn signal_fence_waiter(&self) {
+        let Some(wake) = &self.fence_wake else { return };
+        let one = 1u64;
+        loop {
+            // SAFETY: the descriptor is owned by Flights and the u64 lives through the write.
+            let n = unsafe { libc::write(wake.as_raw_fd(), (&one as *const u64).cast(), size_of::<u64>()) };
+            if n >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                // EAGAIN means a wake is already pending.
+                break;
+            }
+        }
+    }
+
+    fn wait_for_fence<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, Flight>,
+        fences: &[Option<Arc<OwnedFd>>; SLOTS],
+        deadline: Instant,
+    ) -> MutexGuard<'a, Flight> {
+        let Some(wake) = &self.fence_wake else {
+            // Extremely rare: no eventfd. Retain the old bounded recheck, so an unrelated descriptor limit
+            // doesn't turn a healthy release fence into a window-path fallback.
+            let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(4));
+            return self.changed.wait_timeout(state, wait).unwrap_or_else(|e| e.into_inner()).0;
+        };
+
+        // Drain any old wake while holding the state lock; no completion can change the predicate between the
+        // caller's slot scan and arming this waiter. A completion after unlock either interrupts poll or is already
+        // readable when poll starts.
+        let mut value = 0u64;
+        loop {
+            // SAFETY: the nonblocking eventfd is live; the u64 is valid writable memory.
+            let n = unsafe { libc::read(wake.as_raw_fd(), (&mut value as *mut u64).cast(), size_of::<u64>()) };
+            if n >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+        state.fence_waiting = true;
+        drop(state);
+
+        let mut poll = [libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 }; SLOTS + 1];
+        poll[0].fd = wake.as_raw_fd();
+        for (pfd, fd) in poll[1..].iter_mut().zip(fences) {
+            if let Some(fd) = fd {
+                pfd.fd = fd.as_raw_fd();
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let ms = remaining.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+        // SAFETY: each live descriptor is held by wake or fences, and poll is a valid writable array.
+        // A signal or an error also returns to the caller, which checks the real slot state under the lock.
+        unsafe { libc::poll(poll.as_mut_ptr(), poll.len() as libc::nfds_t, ms) };
+        let mut state = self.lock();
+        state.fence_waiting = false;
+        state
     }
 }
 
@@ -231,6 +300,11 @@ impl<W: Layer, B: Backend> Present<W, B> {
     #[cfg(test)]
     pub(crate) fn set_in_flight_wait(&self, wait: Duration) {
         self.inner().in_flight_wait = wait;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_for_fence(&self) -> bool {
+        self.flights.lock().fence_waiting
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner<B>> {
@@ -342,6 +416,7 @@ impl<W: Layer, B: Backend> Present<W, B> {
         let mut counted_flight_wait = false;
         let slot = loop {
             let mut fenced = false;
+            let mut release_fds: [Option<Arc<OwnedFd>>; SLOTS] = std::array::from_fn(|_| None);
             if f.inflight() < IN_FLIGHT {
                 let mut ready = None;
                 for slot in (0..SLOTS).map(|k| (start + k) % SLOTS) {
@@ -350,10 +425,17 @@ impl<W: Layer, B: Backend> Present<W, B> {
                     }
                     if let Some(fence) = &f.release[slot] {
                         // An fd that timed out, returned an error or reports only HUP is not a release.
-                        if !matches!(sys::poll_one(fence.as_fd(), libc::POLLIN, 0, false), Ok(r) if r & libc::POLLIN != 0)
-                        {
-                            fenced = true;
-                            continue;
+                        match sys::poll_one(fence.as_fd(), libc::POLLIN, 0, true) {
+                            Ok(r) if r & libc::POLLIN != 0 => {}
+                            result => {
+                                fenced = true;
+                                // A broken/hung-up fence still owns its slot. Don't include that descriptor in
+                                // the blocking set: doing so would make every poll return immediately.
+                                if matches!(result, Ok(0)) {
+                                    release_fds[slot] = Some(Arc::clone(fence));
+                                }
+                                continue;
+                            }
                         }
                     }
                     ready = Some(slot);
@@ -365,7 +447,7 @@ impl<W: Layer, B: Backend> Present<W, B> {
                 }
             }
             let now = Instant::now();
-            let until = if fenced {
+            if fenced {
                 let release = *release_deadline.get_or_insert_with(|| {
                     i.fence_waits += 1;
                     now + Duration::from_millis(RELEASE_WAIT_MS as u64)
@@ -375,9 +457,7 @@ impl<W: Layer, B: Backend> Present<W, B> {
                     // separate window buffers rather than writing a compositor-owned slot.
                     return Err(-libc::ETIMEDOUT);
                 }
-                // A fence signals independently of transaction callbacks. Recheck it on a short, bounded wait;
-                // a callback can wake us sooner if it makes a different slot available.
-                release.min(now + Duration::from_millis(4))
+                f = self.flights.wait_for_fence(f, &release_fds, release);
             } else {
                 if !counted_flight_wait {
                     i.flight_waits += 1;
@@ -387,9 +467,8 @@ impl<W: Layer, B: Backend> Present<W, B> {
                     i.late += 1;
                     return Err(-libc::ETIMEDOUT);
                 }
-                deadline
-            };
-            f = self.flights.changed.wait_timeout(f, until - now).unwrap_or_else(|e| e.into_inner()).0;
+                f = self.flights.changed.wait_timeout(f, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+            }
         };
         drop(f);
         let bits = i.backend.lock(slot)?;
@@ -426,8 +505,12 @@ impl<W: Layer, B: Backend> Present<W, B> {
         let done: Done = Box::new(move |fence| {
             let mut f = flights.lock();
             f.complete(tx_id, slot, fence);
+            let poller = f.fence_waiting;
             drop(f);
             flights.changed.notify_all();
+            if poller {
+                flights.signal_fence_waiter();
+            }
         });
         if let Err(e) = i.backend.post(slot, acquire, damage, first.then_some(i.dataspace), done) {
             let mut f = self.flights.lock();

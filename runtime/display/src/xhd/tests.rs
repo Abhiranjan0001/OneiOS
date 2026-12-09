@@ -1503,6 +1503,46 @@ fn test_present_chooses_another_slot_before_release_fence_signals() {
     assert!(p.is_ahb() && window.posted().is_empty());
 }
 
+/// A callback can free a different slot while the poster is asleep on an unrelated fence.
+#[test]
+fn test_present_callback_wakes_blocking_release_poll() {
+    let window = FakeLayer::new(3, 0, usize::MAX, PW, PH);
+    let ahb = FakeAhb::working();
+    ahb.st().hold = true;
+    let p = present::Present::new(&window, ahb.clone(), FORMAT_BGRX, None);
+    run::Layer::set_geometry(&p, PW, PH, BUFFER_BGRA_8888);
+
+    present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 0);
+    ahb.st().held.remove(0)(None);
+    present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 1);
+    let (f0, _writer0) = FakeAhb::fence(false);
+    ahb.st().held.remove(0)(Some(f0)); // slot 0 is fenced; slot 1 is on screen.
+    present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 2);
+    let done2 = ahb.st().held.remove(0); // slot 2 is in flight.
+
+    std::thread::scope(|scope| {
+        let lock = scope.spawn(|| {
+            present_frame(&p, OPTION_PRESENT_AHB, Rect::whole(PW, PH), 3);
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let mut saw_wait = false;
+        while std::time::Instant::now() < until {
+            if p.waiting_for_fence() {
+                saw_wait = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        done2(None); // slot 1 is now reusable; the fence on slot 0 has not fired.
+        lock.join().unwrap();
+        assert!(saw_wait, "the fourth frame armed the release-fence poll");
+    });
+
+    assert_eq!(ahb.st().posts.iter().map(|post| post.slot).collect::<Vec<_>>(), vec![0, 1, 2, 1]);
+    ahb.st().held.remove(0)(None);
+    assert!(p.is_ahb() && window.posted().is_empty());
+}
+
 /// Release wait times out while both otherwise free slots still have fences: preserve both AHB buffers and
 /// use the independent window path rather than writing either slot (including for a hung-up fence).
 #[test]
