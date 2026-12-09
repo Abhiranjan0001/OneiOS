@@ -909,10 +909,86 @@ struct SlowJob {
     iov: Vec<Viov>,
 }
 
+/// Pending submissions grouped by context and ring. Common fence completion visits only the signalled ring;
+/// context teardown is rarer and preserves the original submission order across that context's rings.
+#[derive(Default)]
+struct PendingFences {
+    contexts: HashMap<u32, ContextFences>,
+}
+
+#[derive(Default)]
+struct ContextFences {
+    next_order: u64,
+    rings: HashMap<u32, Vec<(u64, Pending)>>,
+}
+
+/// One completion is common. Keep it inline; only a completion that retires several commands needs a Vec.
+#[derive(Default)]
+struct RetiredFences {
+    first: Option<Pending>,
+    rest: Vec<Pending>,
+}
+
+impl RetiredFences {
+    fn push(&mut self, p: Pending) {
+        if self.first.is_none() {
+            self.first = Some(p);
+        } else {
+            self.rest.push(p);
+        }
+    }
+
+    fn into_pending(self) -> impl Iterator<Item = Pending> {
+        self.first.into_iter().chain(self.rest)
+    }
+}
+
+impl PendingFences {
+    fn push(&mut self, p: Pending) {
+        let context = self.contexts.entry(p.ctx).or_default();
+        context.rings.entry(p.ring).or_default().push((context.next_order, p));
+        context.next_order = context.next_order.wrapping_add(1);
+    }
+
+    fn take_completed(&mut self, ctx: u32, ring: Option<u32>, fence: u64) -> RetiredFences {
+        let mut done = RetiredFences::default();
+        if let Some(ring_id) = ring {
+            if let Some(queue) = self.contexts.get_mut(&ctx).and_then(|c| c.rings.get_mut(&ring_id)) {
+                // Fence IDs need not arrive in numerical order. Retain preserves submission order and capacity
+                // without rebuilding the queue; empty rings are reused until context teardown or reset.
+                queue.retain(|&(_, p)| {
+                    if p.fence > fence {
+                        true
+                    } else {
+                        done.push(p);
+                        false
+                    }
+                });
+            }
+        } else if let Some(context) = self.contexts.remove(&ctx) {
+            let mut pending: Vec<_> = context.rings.into_values().flatten().collect();
+            pending.sort_unstable_by_key(|(order, _)| *order);
+            for (_, p) in pending {
+                done.push(p);
+            }
+        }
+        done
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.contexts.values().all(|c| c.rings.values().all(Vec::is_empty))
+    }
+
+    fn clear(&mut self) {
+        self.contexts.clear();
+    }
+}
+
 /// The pending fences and the lanes' bookkeeping (C: `pl`).
 #[derive(Default)]
 struct Lanes {
-    fences: Vec<Pending>,
+    fences: PendingFences,
     kicks: u64,
     served: u64,
     reset_requested: bool,
@@ -1291,18 +1367,12 @@ impl Gpu {
         }
     }
 
-    /// Takes the pending fences that match off the list and returns their commands. `ring` None: every ring of the
-    /// context.
+    /// Remove matching commands under the lanes lock, then notify the guest without it.
+    /// A missing ring drains the whole context on teardown.
     fn retire(&self, ctx: u32, ring: Option<u32>, fence: u64) {
-        let done: Vec<Pending> = {
-            let mut l = lock(&self.lanes);
-            let (done, kept): (Vec<Pending>, Vec<Pending>) =
-                l.fences.iter().partition(|p| p.ctx == ctx && ring.is_none_or(|r| p.ring == r && p.fence <= fence));
-            l.fences = kept;
-            done
-        };
-        for p in &done {
-            self.push_pending(p);
+        let done = lock(&self.lanes).fences.take_completed(ctx, ring, fence);
+        for p in done.into_pending() {
+            self.push_pending(&p);
         }
     }
 
