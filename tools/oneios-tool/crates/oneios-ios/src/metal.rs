@@ -2173,7 +2173,8 @@ mod tests {
                 signature.extend_from_slice(&value.to_be_bytes());
             }
             signature.extend_from_slice(&directory);
-            let build: Vec<u8> = [0x32u32, 24, 2, 27 << 16, 27 << 16, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+            let build: Vec<u8> =
+                [0x32u32, 24, 2, 27 << 16, 27 << 16, 0].into_iter().flat_map(u32::to_le_bytes).collect();
             let commands_size = build.len() as u32 + 16;
             let signature_offset = 32 + commands_size + payload.len() as u32;
             let mut data = Vec::new();

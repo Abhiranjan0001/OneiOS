@@ -25,11 +25,8 @@ pub const SERVICE_MANAGER: &str = "oneios/bin/oneios-init";
 pub const SERVICE_OSLOG: &str = "oneios/bin/oneios-oslog";
 
 /// The 3 in-tree OneiOS compatibility shim dylibs packed under `addons/` (hosted 0031).
-pub const COMPAT_DYLIBS: [&str; 3] = [
-    "liboneios-appleid.dylib",
-    "liboneios-activation.dylib",
-    "liboneios-location.dylib",
-];
+pub const COMPAT_DYLIBS: [&str; 3] =
+    ["liboneios-appleid.dylib", "liboneios-activation.dylib", "liboneios-location.dylib"];
 
 fn service_leaf(name: &str) -> bool {
     !name.is_empty()
@@ -354,10 +351,7 @@ pub fn compat_files(dir: &Path) -> Result<Vec<AddonFile>> {
     for name in COMPAT_DYLIBS {
         let path = dir.join(name);
         let data = std::fs::read(&path).with_context(|| {
-            format!(
-                "{}: missing compat dylib (run `oneios-tool build guest compat` first)",
-                path.display()
-            )
+            format!("{}: missing compat dylib (run `oneios-tool build guest compat` first)", path.display())
         })?;
         let slices = oneios_tweaks::macho::describe(&data)
             .map_err(|e| anyhow!("{}: not a signed Mach-O: {e}", path.display()))?;
