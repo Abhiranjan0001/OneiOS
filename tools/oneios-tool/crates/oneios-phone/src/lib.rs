@@ -25,6 +25,7 @@ pub mod qrtr;
 pub mod session;
 pub mod sim;
 pub mod sparse;
+pub mod standby;
 pub mod wifi;
 
 pub use checks::{checks_main, ChecksCli};
@@ -49,6 +50,15 @@ pub enum Command {
         /// Again every SECONDS (default 5) until Ctrl-C
         #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "5")]
         watch: Option<u64>,
+    },
+    /// Read-only screen-off case, battery, CPU and suspend metrics as TSV (five seconds between samples)
+    Standby {
+        /// Short label attached to every row (ASCII letters, digits, hyphens or underscores)
+        #[arg(value_parser = standby::parse_label)]
+        label: String,
+        /// Number of samples (2–120)
+        #[arg(value_parser = clap::value_parser!(u32).range(2..=120))]
+        count: u32,
     },
     /// The session's logs by name: print, filter, follow live, save (runs beside a session: read only)
     Log(LogArgs),
@@ -584,6 +594,7 @@ pub fn main(cli: Cli) -> i32 {
     let serial = cli.serial.as_deref();
     let result = match cli.command {
         Command::SparseWrite { out, gunzip, expect_size } => phone::sparse_write(&out, gunzip, expect_size),
+        Command::Standby { label, count } => Adb::connect(serial).and_then(|adb| standby::run(&adb, &label, count)),
         Command::Status { watch: None } => Adb::connect(serial).and_then(|adb| phone::status(&adb)),
         Command::Status { watch: Some(seconds) } => Adb::connect(serial).and_then(|adb| {
             log::catch_stop();
@@ -823,6 +834,23 @@ mod cli_tests {
     struct TestPhoneCli {
         #[command(flatten)]
         cli: Cli,
+    }
+
+    #[test]
+    fn phone_standby_requires_a_safe_label_and_bounded_count() {
+        let parsed =
+            TestPhoneCli::try_parse_from(["phone", "--serial", "TEST", "standby", "ios-locked", "60"]).unwrap();
+        assert_eq!(parsed.cli.serial.as_deref(), Some("TEST"));
+        match parsed.cli.command {
+            Command::Standby { label, count } => {
+                assert_eq!(label, "ios-locked");
+                assert_eq!(count, 60);
+            }
+            _ => panic!("expected standby"),
+        }
+        for (label, count) in [("a b", "5"), ("ios", "1"), ("ios", "121")] {
+            assert!(TestPhoneCli::try_parse_from(["phone", "standby", label, count]).is_err());
+        }
     }
 
     #[test]
