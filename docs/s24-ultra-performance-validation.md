@@ -62,3 +62,15 @@ when no slot can be acquired within the bounded wait, the existing separate wind
 There is no Samsung zero-copy or new scanout claim in this candidate. Direct-import and producer-damage
 experiments must prove lifetime, both split-plane formats, and final image equivalence before replacing the
 known-good copy. SSC batching and a same-vCPU IPC policy also remain separate phone-validated candidates.
+
+## Playback and DRM handoff follow-up
+
+PCM playback copies complete stereo frames directly into host-owned aligned storage. It no longer stages the
+same payload in a second byte buffer, and doesn't copy inactive playback payloads. The software format, partial-frame
+handling, and guest completion contract stay unchanged. Compare the audio period count, late periods and underruns
+during the same track; less copying is not a claim of improved sound or cooler playback.
+
+The DRM copy worker shares the blob's immutable segment metadata with the producer instead of allocating and copying
+the entire list for each frame. This does not change who owns pixel memory, the frame-copy bandwidth, fence timing,
+the worker count, or the guest's rendering workload. Verify queue overflow, completion, resource unref, and return
+to One UI alongside frame pacing. Both changes reduce host work per operation, not clock limits or peak panel rate.

@@ -278,7 +278,7 @@ pub trait Board: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn post(
         &self,
-        entries: &[Entry],
+        entries: &BlobEntries,
         offset: u64,
         stride: u32,
         width: u32,
@@ -313,7 +313,7 @@ impl Board for Machine {
     }
     fn post(
         &self,
-        e: &[Entry],
+        e: &BlobEntries,
         offset: u64,
         stride: u32,
         width: u32,
@@ -345,12 +345,15 @@ struct Resource {
     backing: Vec<Entry>,
 }
 
+/// An immutable guest segment table shared by the blob and queued display frames.
+pub(crate) type BlobEntries = Arc<Vec<Entry>>;
+
 /// A blob resource. Guest blobs (GUEST: the display's surfaces; HOST3D_GUEST: a context's BOs) keep the guest's
 /// segments, so a blob can be a scanout; HOST3D blobs (a context's shmem) are the renderer's alone.
 struct Blob {
     mem: u32,
     size: u64,
-    entries: Vec<Entry>,
+    entries: BlobEntries,
     /// True when created by or attached to a non-fast (slow-lane) context, so RESOURCE_UNREF (ctx=0) must wait behind
     /// pending slow-lane commands instead of unbinding/freeing the BO out from under a queued SUBMIT_3D.
     slow_used: bool,
@@ -1132,10 +1135,8 @@ impl Gpu {
         if w == 0 || hgt == 0 {
             return RESP_OK_NODATA;
         }
-        let entries = std::mem::take(&mut c.blobs.as_mut().unwrap().get_mut(&id).unwrap().entries);
-        let status = self.flush_blob_rows(c, &d, &entries, id, rect, w, hgt);
-        c.blobs.as_mut().unwrap().get_mut(&id).unwrap().entries = entries;
-        status
+        let entries = c.blobs.as_ref().unwrap().get(&id).unwrap().entries.clone();
+        self.flush_blob_rows(c, &d, &entries, id, rect, w, hgt)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1630,7 +1631,7 @@ impl Gpu {
         }
         let slow_used = host && c.ctx_find(h.ctx).is_some_and(|i| !c.ctx[i].fast);
         if let Some(t) = c.blobs.as_mut() {
-            t.insert(res, Blob { mem, size, entries, slow_used });
+            t.insert(res, Blob { mem, size, entries: Arc::new(entries), slow_used });
         }
         c.blob_bytes += size;
         c.blobs_made += 1;
@@ -1947,12 +1948,12 @@ impl Gpu {
             // now.
             (p.ctx, p.ring, p.fence) = (0, 0, post.seq);
             self.hold(p);
-            let entries = std::mem::take(&mut c.blobs.as_mut().unwrap().get_mut(&post.blob).unwrap().entries);
+            let entries = &c.blobs.as_ref().unwrap().get(&post.blob).unwrap().entries;
             let r = post.rect;
             let done = self.done.get().expect("the device's done");
             let s = c.scan;
             let posted = self.board.post(
-                &entries,
+                entries,
                 s.offset as u64,
                 s.stride,
                 s.width,
@@ -1962,10 +1963,8 @@ impl Gpu {
                 done,
             );
             if !posted {
+                let entries = entries.clone();
                 self.flush_copy(&mut c, &entries, &r);
-            }
-            c.blobs.as_mut().unwrap().get_mut(&post.blob).unwrap().entries = entries;
-            if !posted {
                 self.retire(0, Some(0), post.seq);
             }
             return Some(status);

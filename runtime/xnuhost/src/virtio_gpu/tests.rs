@@ -32,7 +32,7 @@ struct FakeState {
     direct: bool,
     refuse: bool,
     posts: u32,
-    post_entries: Vec<Entry>,
+    post_entries: BlobEntries,
     post_offset: u64,
     post_stride: u32,
     post_size: (u32, u32),
@@ -97,7 +97,7 @@ impl Board for FakeBoard {
     }
     fn post(
         &self,
-        e: &[Entry],
+        e: &BlobEntries,
         offset: u64,
         stride: u32,
         width: u32,
@@ -110,7 +110,7 @@ impl Board for FakeBoard {
         if s.refuse {
             return false;
         }
-        s.post_entries = e.iter().take(4).copied().collect();
+        s.post_entries = e.clone();
         (s.post_offset, s.post_stride, s.post_size, s.post_rect, s.post_seq) =
             (offset, stride, (width, height), r, seq);
         s.post_done = Some(done.clone());
@@ -893,11 +893,13 @@ fn three_d() {
         assert!(s.post_size == (8, 4) && s.post_rect == [0, 1, 8, 3]);
     }
     let first_seq = board.st().post_seq;
+    let first_entries = board.st().post_entries.clone();
     g.clear();
     for (i, v) in [(0, 0x104), (8, 8), (9, 4), (10, 20)] {
         g.cmd(i, v);
     }
     assert!(g.g(12, 0, 24) == 0 && board.st().posts == 2 && board.st().post_seq == first_seq + 1); // a second, held too
+    assert!(Arc::ptr_eq(&board.st().post_entries, &first_entries));
     assert!(board.st().ready_count == 3 && board.st().last_lit); // lit in the guest's pages
     board.st().frame_answer = true;
     let done = board.st().post_done.clone().unwrap();

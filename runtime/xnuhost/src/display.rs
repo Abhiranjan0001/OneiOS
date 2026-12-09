@@ -831,7 +831,7 @@ pub fn direct() -> bool {
 /// (or it was given up on). false: not posted (no direct helper, a segment not RAM): the caller copies it.
 #[allow(clippy::too_many_arguments)]
 pub fn post(
-    entries: &[Entry],
+    entries: &crate::virtio_gpu::BlobEntries,
     offset: u64,
     stride: u32,
     width: u32,
@@ -3874,7 +3874,8 @@ pub fn scanout_write(damage: Rect, write: &mut dyn FnMut(&Frame, Rect) -> bool) 
 /// A blob scanout's frame for the DRM copy thread: the guest's segments (rows of `stride` bytes from byte `offset`, the
 /// scanout `size`), the changed rectangle, and the answer that releases the guest's flush.
 struct DrmJob {
-    entries: Vec<Entry>,
+    // Keep the validated segment metadata alive across the asynchronous handoff without copying it each frame.
+    entries: crate::virtio_gpu::BlobEntries,
     offset: u64,
     stride: u32,
     size: (u32, u32),
@@ -3945,7 +3946,7 @@ impl DrmQueue {
 #[allow(clippy::too_many_arguments)]
 fn drm_post(
     d: &Display,
-    entries: &[Entry],
+    entries: &crate::virtio_gpu::BlobEntries,
     offset: u64,
     stride: u32,
     size: (u32, u32),
@@ -3961,7 +3962,7 @@ fn drm_post(
         let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
         let Some((_, acked)) = q.post(
             DrmJob {
-                entries: entries.to_vec(),
+                entries: entries.clone(),
                 offset,
                 stride,
                 size,
