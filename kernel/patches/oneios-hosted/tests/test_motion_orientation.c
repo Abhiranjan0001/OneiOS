@@ -24,20 +24,19 @@ int main(void)
     assert(oneios_motion_observe(&state, PORTRAIT, RIGHT, near_freefall, MS(60)) == PORTRAIT);
     assert(!state.armed);
 
-    // True left promptly follows confirmation; switching direction restarts the dwell.
+    // 150 ms reversal cannot trigger a queued animation. Switching direction restarts the dwell.
     assert(oneios_motion_observe(&state, PORTRAIT, LEFT, left, MS(80)) == PORTRAIT);
-    assert(oneios_motion_observe(&state, PORTRAIT, LEFT, left, MS(100)) == PORTRAIT);
-    assert(oneios_motion_observe(&state, PORTRAIT, RIGHT, right, MS(120)) == PORTRAIT);
     assert(oneios_motion_observe(&state, PORTRAIT, LEFT, left, MS(140)) == PORTRAIT);
-    assert(oneios_motion_observe(&state, PORTRAIT, LEFT, left, MS(160)) == PORTRAIT);
-    assert(oneios_motion_observe(&state, PORTRAIT, LEFT, left, MS(180)) == PORTRAIT);
-    assert(oneios_motion_observe(&state, PORTRAIT, LEFT, left, MS(200)) == LEFT);
+    assert(oneios_motion_observe(&state, PORTRAIT, LEFT, left, MS(230)) == PORTRAIT);
+    assert(oneios_motion_observe(&state, PORTRAIT, RIGHT, right, MS(240)) == PORTRAIT);
+    assert(oneios_motion_observe(&state, PORTRAIT, RIGHT, right, MS(370)) == PORTRAIT);
+    assert(oneios_motion_observe(&state, PORTRAIT, RIGHT, right, MS(400)) == RIGHT);
 
     // No stale commit after a stall. A legitimate 5 Hz stream can still confirm a transition.
-    assert(oneios_motion_observe(&state, LEFT, PORTRAIT, normal, MS(220)) == LEFT);
-    assert(oneios_motion_observe(&state, LEFT, PORTRAIT, normal, MS(1000)) == LEFT);
-    assert(oneios_motion_observe(&state, LEFT, PORTRAIT, normal, MS(1200)) == PORTRAIT);
-    assert(oneios_motion_observe(&state, PORTRAIT, RIGHT, right, MS(1210)) == PORTRAIT);
-    assert(oneios_motion_observe(&state, PORTRAIT, RIGHT, right, MS(1205)) == PORTRAIT);
-    assert(oneios_motion_observe(&state, PORTRAIT, RIGHT, right, MS(1265)) == RIGHT);
+    assert(oneios_motion_observe(&state, RIGHT, PORTRAIT, normal, MS(420)) == RIGHT);
+    assert(oneios_motion_observe(&state, RIGHT, PORTRAIT, normal, MS(1000)) == RIGHT);
+    assert(oneios_motion_observe(&state, RIGHT, PORTRAIT, normal, MS(1200)) == PORTRAIT);
+    assert(oneios_motion_observe(&state, PORTRAIT, LEFT, left, MS(1210)) == PORTRAIT);
+    assert(oneios_motion_observe(&state, PORTRAIT, LEFT, left, MS(1205)) == PORTRAIT);
+    assert(oneios_motion_observe(&state, PORTRAIT, LEFT, left, MS(1365)) == LEFT);
 }

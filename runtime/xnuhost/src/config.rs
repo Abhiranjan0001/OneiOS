@@ -1091,7 +1091,7 @@ pub struct Config {
     pub host: Option<Host>,
     pub host_line: String,
     // The camera CPU-spin workaround is not safe to infer from an SM8650/board fallback.
-    s24_camera_spin_host: bool,
+    confirmed_s24_ultra_b: bool,
     s24_motion_coalesce_host: bool,
     s25_plus_gpsd_loop_host: bool,
     /// Non-fatal warnings collected while reading `xnuhost.conf` files (unknown keys, malformed lines): logged at start
@@ -1464,7 +1464,7 @@ impl Config {
             host_root: String::new(),
             host: None,
             host_line: String::new(),
-            s24_camera_spin_host: false,
+            confirmed_s24_ultra_b: false,
             s24_motion_coalesce_host: false,
             s24_motion_coalesce: true,
             s25_plus_gpsd_loop_host: false,
@@ -2651,7 +2651,7 @@ impl Config {
             self.host_root = image.host_root.clone();
         }
         self.host = None;
-        self.s24_camera_spin_host = false;
+        self.confirmed_s24_ultra_b = false;
         self.s24_motion_coalesce_host = false;
         self.s25_plus_gpsd_loop_host = false;
         let (entry, facts, why) =
@@ -2695,7 +2695,7 @@ impl Config {
             device.gpu_frame_offload = true;
             device.task_trim_pacing = true;
         }
-        self.s24_camera_spin_host = entry.name == "galaxy-s24-ultra" && facts.model.eq_ignore_ascii_case("SM-S928B");
+        self.confirmed_s24_ultra_b = entry.name == "galaxy-s24-ultra" && facts.model.eq_ignore_ascii_case("SM-S928B");
         self.s24_motion_coalesce_host = entry.name == "galaxy-s24-ultra"
             && ["SM-S928B", "SM-S928U"].iter().any(|model| facts.model.eq_ignore_ascii_case(model));
         self.s25_plus_gpsd_loop_host = entry.name == "galaxy-s25-plus" && facts.model.eq_ignore_ascii_case("SM-S936B");
@@ -2760,6 +2760,11 @@ impl Config {
         })
     }
 
+    /// Automatic candidate applies only to the SM-S928B where the orientation churn was captured.
+    pub(crate) fn s24_motion_stability(&self) -> bool {
+        self.confirmed_s24_ultra_b
+    }
+
     pub(crate) fn s24_motion_coalesce(&self) -> bool {
         self.s24_motion_coalesce_host && self.s24_motion_coalesce
     }
@@ -2767,7 +2772,7 @@ impl Config {
     /// Work around the camera daemon retrying missing Metal pipelines, only on the tested SM-S928B / 24B156
     /// 3D Takeover/DRM path. Reuse the kernel's pre-launchd list. Never truncate a label or make boot fail.
     pub fn apply_s24_camera_workaround(&mut self, build: Option<&str>, have_3d: bool, size: usize) -> bool {
-        if !self.s24_camera_spin_host
+        if !self.confirmed_s24_ultra_b
             || build != Some("24B156")
             || !have_3d
             || self.session_mode != SessionMode::Takeover

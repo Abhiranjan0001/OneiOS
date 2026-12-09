@@ -1361,7 +1361,7 @@ fn host_clear(mut c: Config) -> Config {
     c.host_props.clear();
     c.host_root.clear();
     c.host_line.clear();
-    c.s24_camera_spin_host = false;
+    c.confirmed_s24_ultra_b = false;
     c.s24_motion_coalesce_host = false;
     c.s25_plus_gpsd_loop_host = false;
     c.gpu_frame_offload = false;
@@ -1380,11 +1380,15 @@ fn s24_motion_coalesce_is_scoped_and_can_be_disabled() {
     let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: dir.to_str().unwrap().into() };
     for model in ["SM-S928B", "SM-S928U"] {
         let props = host_props(&dir, model, model, "SM8650");
-        assert!(rig.finish(Some(&props), None, None).unwrap().s24_motion_coalesce());
+        let detected = rig.finish(Some(&props), None, None).unwrap();
+        assert!(detected.s24_motion_coalesce());
+        assert_eq!(detected.s24_motion_stability(), model == "SM-S928B");
         assert!(!rig.finish(Some(&props), None, Some("s24-motion-coalesce=0")).unwrap().s24_motion_coalesce());
     }
+    assert!(!rig.finish(None, Some("galaxy-s24-ultra"), None).unwrap().s24_motion_stability());
     // Neither a related variant nor forcing the same host profile is sufficient.
     let props = host_props(&dir, "u1", "SM-S928U1", "SM8650");
+    assert!(!rig.finish(Some(&props), Some("galaxy-s24-ultra"), None).unwrap().s24_motion_stability());
     assert!(!rig
         .finish(Some(&props), Some("galaxy-s24-ultra"), Some("s24-motion-coalesce=1"))
         .unwrap()

@@ -23,7 +23,7 @@ oneios_motion_observe(struct oneios_motion_candidate *state, int32_t current, in
         return current;
     }
 
-    // Two or more consecutive confident samples over 60 ms. A stopped stream or a long gap never confirms
+    // Two or more consecutive confident samples over 160 ms. A stopped stream or a long gap never confirms
     // a pre-suspend candidate from a single sample; 250 ms still allows the supported 5 Hz setting.
     if (!state->armed || candidate != state->value || now_ns < state->last_ns ||
         now_ns - state->last_ns > 250000000ULL) {
@@ -31,7 +31,7 @@ oneios_motion_observe(struct oneios_motion_candidate *state, int32_t current, in
         return current;
     }
     state->last_ns = now_ns;
-    if (now_ns - state->since_ns < 60000000ULL) return current;
+    if (now_ns - state->since_ns < 160000000ULL) return current;
     state->armed = false;
     return candidate;
 }
