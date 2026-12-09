@@ -2760,6 +2760,11 @@ impl Config {
         })
     }
 
+    /// Route the native touch firmware's wake event on the physically identified S24 Ultra (SM-S928B) only.
+    pub(crate) fn s24_wake_gesture(&self) -> bool {
+        self.confirmed_s24_ultra_b && self.session_mode == SessionMode::Takeover && self.touch_exclusive
+    }
+
     /// Automatic candidate applies only to the SM-S928B where the orientation churn was captured.
     pub(crate) fn s24_motion_stability(&self) -> bool {
         self.confirmed_s24_ultra_b
