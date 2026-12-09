@@ -1568,7 +1568,8 @@ UniXNU's user client. `kernel/tests/host.sh` checks both replies and the optiona
 See [the 24B156 migration note](migration-24b156-2026-12-04.md) for the session boot argument and proof lines.
 
 `tools/oneios-tool` is one binary with the project's host tools in Rust: `sym` (the backtrace symbolizer; it replaced
-`scripts/debug/dsc.py`, deleted 2026-11-12), `log` (reads an xnuhost session log), `image` (`scripts/image/imagetool.py`), `ioslog` (iOS's
+`scripts/debug/dsc.py`, deleted 2026-11-12), `log` (reads an xnuhost session log, and since 2026-12-09 `log redact`
+rewrites a pulled log bundle for a public issue), `image` (`scripts/image/imagetool.py`), `ioslog` (iOS's
 own unified log out of a copy of the phone's Data store, without a mount) and `prelink` (all twelve steps of
 `kernel/prelink/build.sh`, behind `PRELINK_IMPL=rust`), and `kernel` (the kernel build's own steps: the
 board archive generators `kernel gen NAME`, the build record, the records made from the kernelcache, and since 2026-11-13
@@ -1723,6 +1724,23 @@ oneios-tool log summary xnuhost.log --last 60       # the rows of the boot's las
 oneios-tool log timeline xnuhost.log                # the same stages among every milestone, in the log's order
 oneios-tool log perf xnuhost.log                    # the perf tables; host vCPUs with host_wait% (schedstat, 2026-11-23)
 oneios-tool log cpu xnuhost.log                     # iOS's CPU by process, the host's vCPUs by QoS and each policy's clocks
+```
+
+A pulled log bundle made safe for a public GitHub issue (2026-12-09): `oneios-tool log redact IN... [--out DIR]
+[--check]` (details, rules and what was tested: [tools/oneios-tool/README.md](../tools/oneios-tool/README.md)
+"log redact") rewrites every known identifier — IMEI/IMEISV and ICCID (Luhn-checked), MAC (any common separator or
+none), UDID (40 hex, and the `8hex-16hex` form of udid-version 2), ECID, serial, MLB, MEID, IMSI, email, public
+IPv4 (private, loopback and link-local kept), E.164 phone number, and any value a known identity key introduces
+(`SerialNumber:`, `identity-mlb=`, `WiFiAddress:`, ...) — into a stable placeholder (`[imei:1]`; the same original
+always the same token, so a redacted bundle stays cross-referenceable). Folders are walked in place; `.log`, `.txt`
+and extensionless files are redacted, anything else is copied verbatim and named in `redaction-manifest.txt`
+(counts only, never values). `--check` rescans the output and exits non-zero with `file:line` for anything that
+survived. The redaction is pattern- and context-based; it covers the standard identifiers but is not a
+cryptographic guarantee.
+
+```sh
+oneios-tool log redact out/session-logs/2026-12-08/kbd-debug          # the redacted tree in ./redacted
+oneios-tool log redact xnuhost.log ioslog.txt --out redacted --check  # files or folders; --check rescans
 ```
 
 A user crash's neighbourhood in the dyld shared cache (`sym find` from the index, `sym callers` reading the cache;

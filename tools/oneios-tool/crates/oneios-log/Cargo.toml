@@ -12,4 +12,6 @@ rayon.workspace = true
 oneios-common.workspace = true
 oneios-sym.workspace = true
 oneios-ksym.workspace = true
+# the IMEI/ICCID Luhn check digit of redact
+oneios-switches.workspace = true
 serde_json.workspace = true

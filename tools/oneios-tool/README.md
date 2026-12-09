@@ -2268,6 +2268,38 @@ formats, a session without the pen, a host that found none) and the malformed-li
 ("sym kernel" above), and `log stacks` ends with the same part when the log has a panic (`--no-sym` leaves it
 out). Without a collection (none given, none under `out/kernel`) the addresses are listed unnamed, with the reason.
 
+**`log redact` (2026-12-09; `crates/oneios-log/src/redact.rs`): a log bundle made safe for a public GitHub issue.**
+
+```sh
+oneios-tool log redact out/session-logs/2026-12-08/kbd-debug          # the redacted tree in ./redacted
+oneios-tool log redact xnuhost.log ioslog.txt --out redacted --check  # files or folders; --check rescans
+```
+
+Every known identifier becomes a stable placeholder — the first IMEI seen `[imei:1]`, a different one `[imei:2]`,
+the same value always the same token, so a redacted bundle stays cross-referenceable: IMEI and IMEISV (15/16 digits,
+Luhn-checked through `runtime/switches`' `luhn_digit`), ICCID (19 or 20 digits, Luhn-checked), MAC (`:` or `-`
+separated, or bare 12 hex; the same address in two shapes is one token), UDID (40 hex word-bounded, and the
+`8hex-16hex` form udid-version 2 gives), ECID, email, public IPv4 (private 10/8, 172.16/12, 192.168/16, loopback
+127/8, link-local 169.254/16, 0.0.0.0 and 255.255.255.255 are kept — they help debugging), E.164 phone numbers
+(`+` and 7-15 digits), and any value a known identity key introduces on the same line (`SerialNumber:`,
+`IOPlatformSerialNumber`, `serial`/`serial-number`/`identity-serial`, `MLB`/`MainLogicBoard`/`identity-mlb`, `IMEI`,
+`IMEISV`, `MEID`, `IMSI`, `ICCID`, `PhoneNumber`/`MyNumber`, `ecid`/`UniqueChipID`/`identity-ecid`,
+`UDID`/`UniqueDeviceID`, `WiFiAddress`/`BluetoothAddress`; `:`/`=`/space separated, quotes tolerated; ordinary words
+such as `unknown` or `n/a` after a key are kept). A standalone 16-hex token is NOT redacted unless a key introduces
+it (an ECID with no key is any hex word). Folders are walked in place; `.log`, `.txt` and extensionless files are
+redacted, anything else (binary — NUL in the first 8 KiB —, other extensions, not UTF-8) is copied verbatim and
+named in the folder's `redaction-manifest.txt`, which holds counts per file and in total, never values. `--check`
+rescans everything it wrote (the kept text files too: a `.json` with a serial fails the check) and exits non-zero
+with `file:line` for anything that survived. Nothing is redacted inside a token an earlier pass wrote. The
+redaction is pattern- and context-based: it covers the standard identifiers above but is not a cryptographic
+guarantee — read the manifest and grep the output before attaching it anywhere public. Tested: the 12 unit tests of
+`redact.rs` (Luhn right and wrong, IMEISV mapped to its IMEI's token, the context serial stable across files and
+kinds, both MAC shapes, private IPs kept and public redacted, email, E.164, 40-hex UDIDs redacted whatever they
+are, ECID only with a key, `--check` clean on redacted output and hitting unredacted lines with line numbers,
+manifest counts, the directory walk with relative paths and the binary kept verbatim, no token re-redacted); a
+synthetic bundle smoke run (`--check` clean, exit 0; and an identifier planted in a kept-as-is `.json` failing the
+check with its file:line). Not run on a real pulled bundle yet.
+
 ```sh
 ONEIOS_LOG_DIR=<folder with *.log> tools/oneios-tool/tests/log/run.sh
 ```

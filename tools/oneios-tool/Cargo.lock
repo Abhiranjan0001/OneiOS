@@ -1418,6 +1418,7 @@ dependencies = [
  "memmap2",
  "oneios-common",
  "oneios-ksym",
+ "oneios-switches",
  "oneios-sym",
  "rayon",
  "serde_json",
