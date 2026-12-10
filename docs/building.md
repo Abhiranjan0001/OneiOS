@@ -173,6 +173,19 @@ with the archive and pass it as `--kernel-kc`). What it is and its honest limits
 [userland.md](userland.md) 4a. On an **already-built** set the same patch runs in place:
 `oneios-tool image fairplay-patch out/image/24A446 --kernel /path/kernel.kc` (section 10 "corefp").
 
+**On the phone, from the installed Apple Music (2026-12-10).** A set already staged on the phone takes the same
+kit from the phone's own Apple Music, no PC and no download, through `oneios-tool image corefp-place --stage
+STAGE --out DIR` (`--apk FILE`... for the package's APKs, or `--libs DIR` for an extracted set; `--stage` is the
+stage holding `image/`, `--out` an empty folder the tool writes into). Its inputs are the installed package (the
+app reads its base APK) and the staged set's `manifest.json`; its output is `DIR/overlay/userland/corefp/...`
+(the `.so` set, `corefp.json`, `STAGED.txt`) and `DIR/manifest.json` (the set's manifest with one entry per new
+file). It prints one `@@COREFP file: PATH SHA256 BYTES` per file and `@@COREFP placed: N files; manifest.json SHA
+BYTES; CoreFP SHA`; a readable package with no `libCoreFP.so` is `@@COREFP none:` (status 0), a broken one is
+`@@COREFP error:` (status 1). The OneOS app's iOS 27 menu → *Put Apple Music's FairPlay kit into the image* runs
+root's `corefp-place APK`, which checks every line and moves the files into `image/`, rewriting `image.sha256`,
+`image.ids` and `manifest.json` atomically. [corefp.md](corefp.md) has it, and what the boot must show. Host-tested
+(not phone-booted).
+
 For `auto`, `kvm`, or `gunyah`, the builder inspects the sibling kernel build record (`xnu.macho.build.json` /
 `${kernel%.kc}.build.json`) and refuses a hosted `oneios_hosted_defconfig` (`CONFIG_XNU_HOSTED=y`) kernel unless
 `--allow-hosted-kernel` is passed, and writes `vm-backend=<val>` and `hw-backend=auto` into

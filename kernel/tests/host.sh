@@ -156,6 +156,14 @@ grep -q 'kSelProvisioning   = 100' "$fairplay" || fail "0118: selector 100 (adid
 grep -q 'case kSelProvisioning:        rc = fairplayProvision(args);' "$fairplay" || fail "0118: selector 100 must dispatch to fairplayProvision"
 grep -q 'kProvisioningFrame = 144' "$fairplay" || fail "0118: selector 100's frame is the reported 144 bytes"
 grep -q 'OneiOSFairPlayProvisioningSelector' "$fairplay" || fail "0118: the service must publish the provisioning selector"
+# The provisioning frame has the SAME header selector 21 stages: THREE leading words (12) + 20 header = 32, then
+# the 104-byte 'OFP1' certificate, then payloadLen + status. The header offset must be 12+20 (not 4+20, which
+# Greptile caught: it overwrote 8 header bytes and put the certificate 8 bytes early). The static_assert pins
+# the arithmetic; this pins the offset the code writes at.
+grep -q 'kProvisioningHead  = 12 + 20' "$fairplay" || fail "0118: the provisioning header is three leading words (12) + 20 (as selector 21)"
+grep -q 'static_assert(kProvisioningPayload == kIdentitySize' "$fairplay" || fail "0118: the provisioning payload must be exactly the 104-byte certificate"
+grep -q 'memcpy(frame + kProvisioningHead, &blob, wrote);' "$fairplay" || fail "0118: the certificate goes at the header offset (32), not 24"
+! grep -q 'memcpy(frame + 4 + 20, &blob' "$fairplay" || fail "0118: the provisioning write must not use the 4+20 offset"
 # The mirrored Rust table agrees with the kernel (the recovered numbers and the kept ones; the names are the
 # same six, so the tuple greps also pin the pairing).
 grep -q 'pub const SCOPED_SIGN: u32 = 21' "$sel" && grep -q 'pub const DEVICE_IDENTITY: u32 = 22' "$sel" \

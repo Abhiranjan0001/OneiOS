@@ -182,15 +182,18 @@ constexpr uint32_t kScopedWireFrame  = 552;    // 0x228: the in-place staging fr
                                                // sites spill (ABI-fairplayd.md §4); the workhorse input cap
 constexpr uint32_t kScopedMaxInput   = kScopedWireFrame; // mode + len + scope + request, bounded by the frame
 
-// The 144-byte provisioning frame of selector 100 (adid): [u32 handler/sub-op][u8 hdr[20]][u8 payload N][u32
-// payloadLen][i32 status] = 148 with a 144-byte payload, i.e. the in-place buffer is 144 and the payload is
-// 144 - (4 + 20 + 4 + 4) = 112 bytes, enough for the 104-byte 'OFP1' certificate. The payload and the two
-// trailing words share the caller's 144-byte buffer. Anything smaller than the 4 + 20 + 8 tail gets the
-// 4-byte status word (a query), and anything smaller than 4 gets kIOReturnNoSpace, as the other selectors.
+// The 144-byte provisioning frame of selector 100 (adid): the SAME header the 552-byte selector-21 workhorse
+// stages — THREE leading words (12 bytes: arg0..arg2, the multiplexer), then 20 header bytes, then the payload,
+// then payloadLen and status — so the payload is 144 - (12 + 20 + 4 + 4) = 104 bytes, exactly the 'OFP1'
+// certificate. (It is not one word: reading it as 4 shifts the certificate 8 bytes early and overwrites the
+// last 8 header bytes.) The payload and the two trailing words share the caller's 144-byte buffer; the 32-byte
+// header is left untouched. Anything too small for a payload but >= 4 bytes gets the 4-byte status word (a
+// query), and anything under 4 gets kIOReturnNoSpace, as the other selectors.
 constexpr uint32_t kProvisioningFrame = 144;
-constexpr uint32_t kProvisioningHdr   = 4 + 20 + 4 + 4;
-constexpr uint32_t kProvisioningPayload = kProvisioningFrame - kProvisioningHdr;   // 112
-static_assert(kProvisioningPayload >= kIdentitySize, "the provisioning payload must hold the identity blob");
+constexpr uint32_t kProvisioningHead  = 12 + 20;                          // arg0..arg2 + the 20 header bytes
+constexpr uint32_t kProvisioningHdr   = kProvisioningHead + 4 + 4;         // + payloadLen + status
+constexpr uint32_t kProvisioningPayload = kProvisioningFrame - kProvisioningHdr;   // 104, the 'OFP1' size
+static_assert(kProvisioningPayload == kIdentitySize, "the provisioning payload holds exactly the 'OFP1' certificate");
 
 // The hardware-info record (selector 23; the operation ABI-applemediaservices.md evidences: a 24-byte
 // kind-tagged struct, `AMSFairPlayGetHardwareInfo` validating kind ∈ 1..20 and refusing to initialize the
@@ -819,13 +822,13 @@ IOReturn fairplayHwInfo(IOExternalMethodArguments *args)
 
 // Selector 100 (adid's Anisette provisioning call; the S24 Ultra's first `in=144 out=144` high selector,
 // reported at the caller's `0x10000fd80`). Its 144-byte buffer is the same multiplexed FairPlay kernel RPC
-// frame the 552-byte selector 21 stages — [u32 handler/sub-op][u8 hdr[20]][u8 payload N][u32 payloadLen][i32
-// status] — so it is a provisioning shape, not a content key. In place: the payload gets the self-signed
-// 'OFP1' device-identity certificate (the software device identity adid provisioning needs), then the consumed
-// payload length and a success status go in the two tail words. A frame too small for any payload but >= 4
-// bytes gets the 4-byte version/status word (the same query answer selectors 22/23 give). The 20 header bytes
-// are the caller's own and are left untouched. 144 bytes exactly is the reported shape; any size >= 4 is
-// accepted so a version of iOS asking a different size still completes instead of failing provisioning.
+// frame the 552-byte selector 21 stages — [u32 arg0][u32 arg1][u32 arg2][u8 hdr[20]][u8 payload N][u32
+// payloadLen][i32 status] — so it is a provisioning shape, not a content key. In place: the payload (offset 32)
+// gets the self-signed 'OFP1' device-identity certificate (the software device identity adid provisioning
+// needs), then the consumed payload length and a success status go in the two tail words. A frame too small for
+// any payload but >= 4 bytes gets the 4-byte version/status word (the same query answer selectors 22/23 give).
+// The 32-byte header is the caller's own and is left untouched. 144 bytes exactly is the reported shape; any
+// size >= 4 is accepted so a version of iOS asking a different size still completes instead of failing.
 IOReturn fairplayProvision(IOExternalMethodArguments *args)
 {
     if (oneios_fairplay_stage != 3) return kFairPlayUnsupported;
@@ -842,7 +845,7 @@ IOReturn fairplayProvision(IOExternalMethodArguments *args)
         return writeOutput(args, (const uint8_t *)&word, sizeof word);
     }
     if (len > outCap) { memset(in, 0, sizeof in); return kIOReturnNoSpace; }   // in-place: output is the input buffer
-    // The payload begins after the 4-byte handler and the 20 header bytes; nothing may overwrite the header.
+    // The payload begins after the three leading words and the 20 header bytes; nothing may overwrite them.
     IdentityBlob blob;
     memset(&blob, 0, sizeof blob);
     signBlob(&blob);
@@ -850,7 +853,7 @@ IOReturn fairplayProvision(IOExternalMethodArguments *args)
     memcpy(frame, in, len);
     const size_t room = (len >= (size_t)kProvisioningHdr) ? (len - kProvisioningHdr) : 0;
     const size_t wrote = room < sizeof blob ? room : sizeof blob;
-    memcpy(frame + 4 + 20, &blob, wrote);
+    memcpy(frame + kProvisioningHead, &blob, wrote);
     const uint32_t payloadLen = (uint32_t)wrote;
     const int32_t status = (int32_t)kIOReturnSuccess;
     memcpy(frame + len - 8, &payloadLen, 4);
