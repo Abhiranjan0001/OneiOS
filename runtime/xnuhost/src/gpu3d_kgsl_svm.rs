@@ -1273,6 +1273,16 @@ const GUARD_BYTES: u64 = 1 << 20;
 /// Guards at most (each is real KGSL memory).
 const GUARDS_MAX: usize = 16;
 
+/// The chip id of the Adreno 740 (Galaxy S23, SM8550). A GPU page fault there is survived without a reset, so the
+/// faulting contexts are kept alive; on every other GPU they are cut off (on SM6125 a fault has been followed by a
+/// TrustZone reset).
+const ADRENO_740_CHIP_ID: u64 = 0x4305_0a00;
+const ADRENO_740_GUARD_VA_END: u64 = 0x80_0000_0000; // exclusive
+
+fn cut_off_after_gpu_fault(probe: &ProbeInfo) -> bool {
+    probe.chip_id != ADRENO_740_CHIP_ID
+}
+
 /// Makes guard mappings: zero-filled KGSL SVM buffers at GPU addresses the GPU reads although no BO is there, so the
 /// read returns zeros instead of a translation fault (on SM6125 a fault has been followed by a TrustZone reset).
 #[derive(Clone)]
@@ -1283,12 +1293,14 @@ struct Guards {
     use_iocoherent: bool,
     va_start: u64,
     va_size: u64,
+    /// Guards may reach up to here when that is above the window's end (0: the window's end).
+    va_limit: u64,
 }
 
 impl Guards {
     /// Maps a guard around `addr` in a window no other mapping overlaps (1 MiB, 64 KiB, or the page); returns its range.
     fn map(&self, st: &mut State, addr: u64) -> Option<(u64, u64)> {
-        let va_end = self.va_start.checked_add(self.va_size)?;
+        let va_end = self.va_start.checked_add(self.va_size)?.max(self.va_limit);
         if addr < self.va_start || addr >= va_end || st.guards.len() >= GUARDS_MAX {
             return None;
         }
@@ -1343,7 +1355,7 @@ fn parse_gpu_fault(line: &str, pid: u32) -> Option<u64> {
 
 /// Marks every context with work on the GPU (and the owner of `addr`'s slice) as having taken a GPU page fault at
 /// `addr`, so their submits are refused; returns a description for the log line.
-fn note_gpu_fault(st: &mut State, addr: u64, va_start: u64, slice_size: u64) -> String {
+fn note_gpu_fault(st: &mut State, addr: u64, va_start: u64, slice_size: u64, cut_off: bool) -> String {
     let slice = addr.checked_sub(va_start).map(|o| o / slice_size);
     let mut owner = String::from("no context");
     let mut cut = Vec::new();
@@ -1353,14 +1365,17 @@ fn note_gpu_fault(st: &mut State, addr: u64, va_start: u64, slice_size: u64) -> 
             owner = format!("context {id} ({})", c.name);
         }
         if (c.has_busy_work() || owns) && c.gpu_fault.is_none() {
-            c.gpu_fault = Some(addr);
+            if cut_off {
+                c.gpu_fault = Some(addr);
+            }
             cut.push(format!("{id} ({})", c.name));
         }
     }
     cut.sort();
     format!(
-        "slice {} ({owner}); submits refused from now on for {}",
+        "slice {} ({owner}); {} {}",
         slice.map_or_else(|| "-".to_owned(), |s| s.to_string()),
+        if cut_off { "submits refused from now on for" } else { "contexts kept alive:" },
         if cut.is_empty() { "none new".to_owned() } else { cut.join(", ") }
     )
 }
@@ -1370,7 +1385,7 @@ fn note_gpu_fault(st: &mut State, addr: u64, va_start: u64, slice_size: u64) -> 
 /// after such faults (`docs/gpu.md` 2.4e). Each fault gets one xnuhost line naming the slice's context, and the
 /// contexts with GPU work at that moment lose their device (their submits are refused), so a shader that read an
 /// unmapped address does not run again. A lasting tool as well: the faults land in `xnuhost.log` beside the GPU lines.
-fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size: u64, guards: Guards) {
+fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size: u64, cut_off: bool, guards: Guards) {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut kmsg) = std::fs::File::open("/dev/kmsg") else { return };
     let _ = kmsg.seek(SeekFrom::End(0));
@@ -1391,7 +1406,7 @@ fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size
             let Some(addr) = parse_gpu_fault(&line, pid) else { continue };
             let (what, guard) = {
                 let mut g = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                (note_gpu_fault(&mut g, addr, va_start, slice_size), guards.map(&mut g, addr))
+                (note_gpu_fault(&mut g, addr, va_start, slice_size, cut_off), guards.map(&mut g, addr))
             };
             let guard =
                 guard.map_or_else(|| "no guard".to_owned(), |(b, l)| format!("guard [0x{b:x}, +{} KiB)", l >> 10));
@@ -1427,7 +1442,8 @@ pub fn open(
             .collect();
         log(1, &format!("gpu: kgsl-svm: guards at GPU addresses read with no BO there: {}", made.join(", ")));
     }
-    watch_gpu_faults(renderer.st.clone(), log, renderer.probe.va_start, renderer.slice_size, guards);
+    let cut_off = cut_off_after_gpu_fault(&renderer.probe);
+    watch_gpu_faults(renderer.st.clone(), log, renderer.probe.va_start, renderer.slice_size, cut_off, guards);
     Ok(Box::new(renderer))
 }
 
@@ -1489,6 +1505,7 @@ pub fn open_with_dev(
         use_iocoherent,
         va_start: probe.va_start,
         va_size: probe.va_size,
+        va_limit: if probe.chip_id == ADRENO_740_CHIP_ID { ADRENO_740_GUARD_VA_END } else { 0 },
     };
     Ok(KgslSvm {
         dev,
@@ -3296,6 +3313,16 @@ mod tests {
             })
         }
 
+        fn adreno_740(gate: Option<Arc<(Mutex<bool>, Condvar)>>) -> Arc<Self> {
+            let mut dev = Self::with_gate(gate);
+            let probe = &mut Arc::get_mut(&mut dev).expect("new mock is not shared").probe;
+            // Use the device's actual IDs rather than the fault policy's own constant.
+            probe.chip_id = 0x4305_0a00;
+            probe.raw_chip_id = 0x4305_0a00;
+            probe.gpu_id = 740;
+            dev
+        }
+
         fn default_probe() -> ProbeInfo {
             ProbeInfo {
                 chip_id: 0x0601_0000,
@@ -4792,18 +4819,70 @@ mod tests {
         // Context 1 has a submit on the GPU when the fault (outside every client's slice) is logged.
         h.gem_submit(1, 4, q, 7, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
         h.gpu.submit_fence(1, 1, 70).expect("submit_fence");
-        let what = note_gpu_fault(&mut h.gpu.st(), 0x7_7a5a_6000, TEST_VA_START, 256 << 20);
-        assert!(what.starts_with("slice 7 (no context)"), "{what}");
-        assert!(what.contains("1 (test)") && !what.contains("idle"), "{what}");
+        let what = inject_gpu_fault(&h, 0x7_7a5a_6000);
         *gate.0.lock().unwrap() = true;
         gate.1.notify_all();
         h.gpu.waiter.flush_all();
+        assert!(what.starts_with("slice 7 (no context)"), "{what}");
+        assert!(what.contains("1 (test)") && !what.contains("idle"), "{what}");
 
         // Its next submit never reaches KGSL; context 2 (no work then) is untouched.
         let before = dev.inner.lock().unwrap().submits.len();
         h.gem_submit(1, 5, q, 8, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
         assert_eq!(dev.inner.lock().unwrap().submits.len(), before);
         assert!(h.gpu.st().ctx[&2].gpu_fault.is_none());
+    }
+
+    #[test]
+    fn a_gpu_page_fault_keeps_the_contexts_alive_when_the_chip_survives_it() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let dev = MockKgsl::adreno_740(Some(gate.clone()));
+        let mut h = Harness::new(dev.clone());
+        let (_sh, _va, q) = ctx_with_cmd_bo(&mut h);
+
+        h.gem_submit(1, 4, q, 7, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        h.gpu.submit_fence(1, 1, 70).expect("submit_fence");
+        let what = inject_gpu_fault(&h, 0x4a_0000_1000);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        h.gpu.waiter.flush_all();
+        assert!(what.contains("contexts kept alive: 1 (test)"), "{what}");
+        assert!(h.gpu.st().ctx[&1].gpu_fault.is_none());
+
+        // Its next submit still reaches KGSL.
+        let before = dev.inner.lock().unwrap().submits.len();
+        h.gem_submit(1, 5, q, 8, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        assert!(dev.inner.lock().unwrap().submits.len() > before);
+    }
+
+    fn inject_gpu_fault(h: &Harness, addr: u64) -> String {
+        note_gpu_fault(
+            &mut h.gpu.st(),
+            addr,
+            h.gpu.probe.va_start,
+            h.gpu.slice_size,
+            cut_off_after_gpu_fault(&h.gpu.probe),
+        )
+    }
+
+    #[test]
+    fn only_adreno_740_guards_above_the_svm_window_up_to_the_exclusive_limit() {
+        const ABOVE_WINDOW: u64 = 0x4a_0000_1000;
+        const LIMIT: u64 = 0x80_0000_0000;
+        let other = Harness::new(MockKgsl::new());
+        assert!(other.gpu.guards.map(&mut other.gpu.st(), ABOVE_WINDOW).is_none());
+        let old_end = other.gpu.probe.va_start + other.gpu.probe.va_size;
+        assert!(other.gpu.guards.map(&mut other.gpu.st(), old_end - 1).is_some());
+        assert!(other.gpu.guards.map(&mut other.gpu.st(), old_end).is_none());
+
+        let a740 = Harness::new(MockKgsl::adreno_740(None));
+        let map = |addr| a740.gpu.guards.map(&mut a740.gpu.st(), addr);
+        let (base, size) = map(ABOVE_WINDOW).expect("S23 fault address above the normal window");
+        assert!(base <= ABOVE_WINDOW && ABOVE_WINDOW < base + size);
+        let (base, size) = map(LIMIT - 1).expect("last byte below the expanded limit");
+        assert_eq!(base + size, LIMIT);
+        assert!(map(LIMIT).is_none());
+        assert!(map(a740.gpu.probe.va_start - 1).is_none());
     }
 
     #[test]

@@ -756,14 +756,22 @@ or loaded from descriptor data, not from a host mapping that went away. Not yet 
 The reset in that console (`reboot,tz-xpu-uio`) came about 400 s after the last fault, in a later xnuhost session,
 with no kernel line before it. So the faults may not be what TrustZone reacts to directly.
 
-What runs now: a thread (`kgsl-svm-faults`) blocks reading `/dev/kmsg`, a read per record with no polling. For each
-of this process's `GPU PAGE FAULT` lines it logs `gpu: kgsl-svm: GPU page fault at 0x..: slice S (context N (name) |
-no context); submits refused from now on for ...`. Every context with GPU work at that moment, plus the slice's
-owner, loses its device: its submits are refused, the fault counter goes up, and its fences retire. The same shader
-then cannot fault again and again.
+The `kgsl-svm-faults` thread reads this process's GPU page-fault records from `/dev/kmsg`. By default it
+cuts off contexts with work in flight and the faulting slice's owner: future submits are refused and pending
+fences retire. This remains the behavior on the Mi A3 (SM6125) and all other chip IDs except `0x43050a00`.
 
-Host tests: `kgsl_page_fault_lines_are_parsed_for_this_process_only`,
-`a_gpu_page_fault_cuts_off_the_contexts_with_work_on_the_gpu`.
+**Galaxy S23 exception ([#195](https://github.com/akshaynexus/OneiOS/pull/195)).** On the Adreno 740 variant
+with chip ID `0x43050a00`, the SVM renderer logs `contexts kept alive` and still forwards subsequent submits.
+It can map guards above the normal SVM window, up to but not including `0x80_0000_0000` (512 GiB).
+The lower bound, overlap checks and 16-guard cap are unchanged; other chips still use their normal SVM window.
+
+The contributor reported a short boot to the UI on a Galaxy S23 `SM-S911B` with iOS 27.2.1 (`24B156`),
+the PR runtime and v0.1.71 kernel and Metal components. That session showed no submit cutoff, GPU reset,
+or backboardd respring after the reported faults. Long sessions, screen-off/on, and slice exhaustion
+were not tested. This is containment, not a fix for the underlying GPU page faults.
+
+Host regression tests cover the chip-specific submit policy, guards above the ordinary window, and both
+exclusive upper bounds. They use simulated KGSL devices, not an additional phone run.
 
 Read-only checks on the phone (2026-12-01): `ft_pagefault_policy=0x0` (no GPU halt on a fault), `ft_policy=0xC2`, and
 `snapshot/snapshot_crashdumper=1`. Not changed. A guess still to test: KGSL's recovery snapshot (the crash dumper) may
@@ -778,7 +786,7 @@ single fault, again at `0x77A5A6000` (the nearest mapping `[0x744CE6000, 0x744CE
 - A BO that needs the range takes it: the guard is dropped (`gpu: kgsl-svm: guard [..] given to a BO at 0x..`).
 - Before each `GPU_COMMAND`, a known address that neither a guard nor a BO covers gets its guard back (`... mapped
   again for 0x..`).
-- Every new fault the `/dev/kmsg` watcher sees also gets a guard, in the largest window free of other mappings:
+- The watcher attempts to guard new faults within the allowed range, in the largest window free of other mappings:
   1 MiB, 64 KiB, or the page. At most 16 guards.
 
 At start the log line is `gpu: kgsl-svm: guards at GPU addresses read with no BO there: [0x715000000, +1024 KiB),
