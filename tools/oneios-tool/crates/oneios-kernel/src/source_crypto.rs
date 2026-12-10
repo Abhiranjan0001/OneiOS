@@ -169,7 +169,11 @@ fn seal_data(data: &mut [u8], kernel_args: &str, arch: &str) -> Result<Value> {
                     let segment_name = fixed_name(bytes(data, section + 16, 16)?);
                     let address = u64_at(data, section + 32)?;
                     let size = u64_at(data, section + 40)?;
-                    let position = u32_at(data, section + 56)?;
+                    // struct section_64: the file offset is at 48; reloff follows at 56 and nreloc at 60.
+                    // Reading 56 took the relocation offset as the file position, so a real archive's __text
+                    // and __fips_hmacs positions were wrong and the seal failed with "Runtime header-relative
+                    // text mapping differs from the POST file-offset contract" (an S25 Ultra build, 2026-12-10).
+                    let position = u32_at(data, section + 48)?;
                     sections.insert((segment_name.clone(), section_name.clone()), (address, size, position));
                     if section_name == b"__text"
                         && matches!(segment_name.as_slice(), b"__TEXT" | b"__TEXT_EXEC")
@@ -331,7 +335,9 @@ mod tests {
         name(data, section + 16, segment_name);
         put64(data, section + 32, address);
         put64(data, section + 40, size);
-        put(data, section + 56, position);
+        put(data, section + 48, position); // section_64.offset (reloff is at 56)
+        put(data, section + 56, 0xdead_beef); // reloff: a reader that takes 56 for the offset gets this
+        put(data, section + 60, 1); // nreloc
     }
 
     fn fixture() -> Vec<u8> {
@@ -366,7 +372,9 @@ mod tests {
         name(&mut data, section + 16, b"__DATA_CONST");
         put64(&mut data, section + 32, 0x3000);
         put64(&mut data, section + 40, 32);
-        put(&mut data, section + 56, 608);
+        put(&mut data, section + 48, 608); // section_64.offset (reloff is at 56)
+        put(&mut data, section + 56, 0xdead_beef); // reloff, as above
+        put(&mut data, section + 60, 1); // nreloc
 
         // One branch becomes NOP; one NOP becomes a branch. Their links select the two test keys.
         put(&mut data, 608, (0x1204i32 - 0x3000) as u32);

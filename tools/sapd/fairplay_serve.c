@@ -21,6 +21,8 @@
  * No DRM bypass, no fake licenses, no private framework imports, no hardcoded shared-cache offsets.
  * Set ONEIOS_FP_WATCH_ONLY=1 to opt out completely (pure passthrough, no exit fallback).
  */
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -430,6 +432,99 @@ ONEIOS_INTERPOSE(oneios_bootstrap_check_in, bootstrap_check_in)
 ONEIOS_INTERPOSE(oneios_exit, exit)
 ONEIOS_INTERPOSE(oneios__exit, _exit)
 
+// ---- The kernel relay (owner, 2026-12-10) -------------------------------------------------------------------
+// The FairPlay bridge hands every call it does not implement in software to this process and returns what this
+// process answers: "next" (selector 1) gives [u32 id][u32 selector][u32 len][bytes], "answer" (selector 2) takes
+// [u32 id][u32 status][u32 len][bytes]. Nothing is invented in the kernel; what a request means and what answers
+// it is decided here, where sapd's signer (127.0.0.1:8099), CoreADI and the rest of user space are at hand.
+#define ONEIOS_FP_RELAY_TYPE 0x4f4e45u   // the type the kernel's relay user client is opened with ("ONE")
+#define ONEIOS_FP_RELAY_MAX  552u         // the bridge's largest frame (kScopedMaxInput)
+#define ONEIOS_FP_RELAY_HEAD 12u
+
+static io_connect_t g_relay = IO_OBJECT_NULL;
+static pthread_t g_relay_thread;
+
+// What the companion does with a relayed call. The frame semantics of Apple's multiplexed RPC are not mapped
+// (ABI-fairplayd.md marks them [U]), so this logs the request and answers that it has no handler for the shape
+// yet; the kernel then returns kIOReturnNotReady to the caller. The real work goes here: a handler fills `out`
+// and `*outLen` and sets `*status` to kIOReturnSuccess.
+static void
+oneios_fairplay_handle_request(uint32_t selector, const uint8_t *in, size_t len, uint8_t *out, uint32_t *outLen,
+                               uint32_t *status)
+{
+	(void)out;
+	*outLen = 0;
+	*status = kIOReturnNotReady;
+	say("oneios-fairplay-relay: selector %u (%zu bytes, head %02x %02x %02x %02x): no handler for this shape yet\n",
+	    selector, len, len > 0 ? in[0] : 0, len > 1 ? in[1] : 0, len > 2 ? in[2] : 0, len > 3 ? in[3] : 0);
+}
+
+static void *
+oneios_fairplay_relay_loop(void *arg)
+{
+	(void)arg;
+	uint8_t request[ONEIOS_FP_RELAY_HEAD + ONEIOS_FP_RELAY_MAX];
+	uint8_t answer[ONEIOS_FP_RELAY_HEAD + ONEIOS_FP_RELAY_MAX];
+	for (;;) {
+		size_t outSize = sizeof request;
+		kern_return_t kr = IOConnectCallStructMethod(g_relay, 1, NULL, 0, request, &outSize);
+		if (kr == kIOReturnTimeout) {
+			continue;                                  // nothing queued: the kernel's "next" waits a second
+		}
+		if (kr != KERN_SUCCESS) {
+			break;
+		}
+		if (outSize < ONEIOS_FP_RELAY_HEAD) {
+			continue;
+		}
+		uint32_t id = 0, selector = 0, len = 0;
+		memcpy(&id, request, 4);
+		memcpy(&selector, request + 4, 4);
+		memcpy(&len, request + 8, 4);
+		if (len > ONEIOS_FP_RELAY_MAX || ONEIOS_FP_RELAY_HEAD + (size_t)len > outSize) {
+			continue;
+		}
+		uint32_t outLen = 0, status = kIOReturnNotReady;
+		oneios_fairplay_handle_request(selector, request + ONEIOS_FP_RELAY_HEAD, len,
+		                               answer + ONEIOS_FP_RELAY_HEAD, &outLen, &status);
+		if (outLen > ONEIOS_FP_RELAY_MAX) {
+			outLen = ONEIOS_FP_RELAY_MAX;
+		}
+		memcpy(answer, &id, 4);
+		memcpy(answer + 4, &status, 4);
+		memcpy(answer + 8, &outLen, 4);
+		IOConnectCallStructMethod(g_relay, 2, answer, ONEIOS_FP_RELAY_HEAD + outLen, NULL, NULL);
+	}
+	return NULL;
+}
+
+static void
+oneios_fairplay_relay_start(void)
+{
+	CFMutableDictionaryRef match = IOServiceMatching("FairPlayIOKit");
+	if (match == NULL) {
+		return;
+	}
+	io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, match);   // consumes `match`
+	if (service == IO_OBJECT_NULL) {
+		return;
+	}
+	kern_return_t kr = IOServiceOpen(service, mach_task_self(), ONEIOS_FP_RELAY_TYPE, &g_relay);
+	IOObjectRelease(service);
+	if (kr != KERN_SUCCESS) {
+		g_relay = IO_OBJECT_NULL;
+		return;
+	}
+	kr = IOConnectCallMethod(g_relay, 0, NULL, 0, NULL, 0, NULL, NULL, NULL, NULL);   // register
+	if (kr != KERN_SUCCESS || pthread_create(&g_relay_thread, NULL, oneios_fairplay_relay_loop, NULL) != 0) {
+		IOServiceClose(g_relay);
+		g_relay = IO_OBJECT_NULL;
+		return;
+	}
+	pthread_detach(g_relay_thread);
+	say("oneios-fairplay-relay: registered with the kernel bridge; every call it does not implement comes here\n");
+}
+
 __attribute__((constructor))
 static void
 oneios_fairplay_stub_init(void)
@@ -459,6 +554,7 @@ oneios_fairplay_stub_init(void)
 		    (has_main && has_avp) ? " + " : "",
 		    has_avp ? "AvpFairPlayDriver" : "",
 		    name, rc);
+		oneios_fairplay_relay_start();
 		return;
 	}
 	say("oneios-fairplay-stub: neither com_apple_driver_FairPlayIOKit nor AvpFairPlayDriver present "
