@@ -465,6 +465,7 @@ pub struct Bridges {
     pub wifi_up: bool,
     /// opt-in AIDL IRadio* v2 client when wifi=cell runs with ONEIOS_CELL_IRADIO=1 (detached at stop)
     pub cell: Option<onecell::client::RadioClient>,
+    cellular: Option<Arc<onebridges::baseband::backend::Backend>>,
     runtime: String,
     /// the haptics line's counters at its last line, and when
     haptic_shown: Mutex<Option<(u64, onebridges::haptics::HapticStats)>>,
@@ -793,6 +794,27 @@ impl Bridges {
         sensors: Option<(Arc<Hub>, Option<crate::virtio_input::InputDev>)>,
     ) -> Result<(), BootFailed> {
         self.runtime.clone_from(&config.runtime);
+        if config.native_cellular {
+            let framework_running = std::process::Command::new("pidof").arg("system_server").status();
+            let android_17 = std::process::Command::new("getprop")
+                .arg("ro.build.version.release")
+                .output()
+                .is_ok_and(|r| r.status.success() && String::from_utf8_lossy(&r.stdout).trim() == "17");
+            if !cfg!(target_os = "android")
+                || !android_17
+                || !config.bridges
+                || !config.confirmed_s25_ultra
+                || config.session_mode != cfg::SessionMode::Takeover
+                || config.wifi == Wifi::Cell
+                || !matches!(framework_running, Ok(s) if s.code() == Some(1))
+            {
+                loge!(
+                    "cellular: native mode requires an S25 Ultra in Android takeover with no competing cellular client"
+                );
+                return Err(BootFailed);
+            }
+            config.wifi_cell_if_no_wifi = Some(false);
+        }
         // haptic-min-intensity=N (0..1000, default 0): pass to the haptics bridge before opening it (both session and
         // sim paths), without overriding an explicit ONEIOS_HAPTIC_MIN_INTENSITY in the environment.
         if config.haptic_min_intensity != 0
@@ -968,7 +990,23 @@ impl Bridges {
             keystore: self.keystore.as_ref().map(super::keystore::Keystore::endpoint),
             oslog,
         };
-        let have_bridge = bridge_device(slots, bridge);
+        let have_bridge = if config.native_cellular {
+            let (base, spi) = slots.next();
+            let device = bridge_dev::create(base, spi, bridge).ok_or(BootFailed)?;
+            if !native_cellular_args(config) {
+                return Err(BootFailed);
+            }
+            let cellular = bridge_dev::enable_cellular(&device, false).map_err(|e| {
+                loge!("cellular: could not start modem worker: {e}");
+                BootFailed
+            })?;
+            self.cellular = Some(cellular);
+            machine.native_cellular = true;
+            slots.add(DeviceKind::Bridge);
+            true
+        } else {
+            bridge_device(slots, bridge)
+        };
         // The hub's streams: motion frames to the guest's motion device (rate-limited to `sensors-hz`, default 50 Hz,
         // so a 236 Hz sensor hub does not flood the shared virtio-input IRQ/worker and lowering `sensors-hz` takes
         // effect even when the hub ignores the requested ODR), light readings to the brightness bridge.
@@ -1335,6 +1373,9 @@ impl Bridges {
 
     /// The stop: each bridge closed, the phone's state as it was.
     pub fn close(&mut self) {
+        if let Some(cellular) = self.cellular.take() {
+            cellular.close();
+        }
         self.keystore.take();
         // The bridge device holds Arcs of the bridges for the process's life and the exit runs no destructor: what
         // main.c's br_*_close did is done here, explicitly.
@@ -1525,4 +1566,47 @@ mod uplink_tests {
         assert_eq!(mobile_instead_of_wifi(&clat).as_deref(), Some("v4-rmnet_data1"));
         assert_eq!(mobile_instead_of_wifi(&[]), None);
     }
+}
+
+/// Keep existing job choices and expose hardware only to the guest telephony stack.
+/// Existing activation, signing and sandbox decisions are not involved.
+fn native_cellular_args(config: &mut Config) -> bool {
+    const JOBS: &[&str] =
+        &["com.apple.imagent", "com.apple.StatusKitAgent", "com.apple.cmfsyncagent", "com.apple.carkitd"];
+    let mut args = config.boot_args.clone();
+    let mut labels = Vec::new();
+    let mut keep = Vec::new();
+    for word in args.split_ascii_whitespace() {
+        if let Some(list) = word.strip_prefix("oneios-enable-jobs=") {
+            for job in list.split(',').filter(|s| !s.is_empty()) {
+                if !labels.contains(&job) {
+                    labels.push(job);
+                }
+            }
+        } else if !word.starts_with("oneios-native-cellular=") {
+            keep.push(word);
+        }
+    }
+    if labels.is_empty() {
+        labels.push("com.apple.analyticsd");
+    }
+    for job in JOBS {
+        if !labels.contains(job) {
+            labels.push(job);
+        }
+    }
+    let jobs = format!("oneios-enable-jobs={}", labels.join(","));
+    args = keep.join(" ");
+    let needed = ["CommCenter", "CommCenterMobile", "CommCenterRootHe", "abm-helper"];
+    let result = needed
+        .iter()
+        .try_for_each(|name| cfg::boot_args_hide_vmm_add(&mut args, cfg::BOOT_ARGS_SIZE, name).map(|_| ()))
+        .and_then(|()| add_boot_arg(&mut args, &jobs))
+        .and_then(|()| add_boot_arg(&mut args, "oneios-native-cellular=1"));
+    if result.is_err() {
+        loge!("cellular: not enough boot argument room to enable native telephony");
+        return false;
+    }
+    config.boot_args = args;
+    true
 }

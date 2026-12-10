@@ -680,6 +680,7 @@ const GIVEN_KEYS: &[&str] = &[
     "cpu-pin-core-ctl",
     "wifi-cell-if-no-wifi",
     "cell-iradio",
+    "native-cellular",
     "map-defer",
     "wifi-ring-wait",
     "wifi-send-wait",
@@ -957,6 +958,7 @@ pub struct Config {
     pub wifi_cell_if_no_wifi: Option<bool>,
     /// cell-iradio=0|1: in wifi=cell, xnuhost becomes rild's IRadio client for the SIM's slot (None: ONEIOS_CELL_IRADIO).
     pub cell_iradio: Option<bool>,
+    pub native_cellular: bool,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
@@ -1092,6 +1094,7 @@ pub struct Config {
     pub host_line: String,
     // The camera CPU-spin workaround is not safe to infer from an SM8650/board fallback.
     confirmed_s24_ultra_b: bool,
+    pub confirmed_s25_ultra: bool,
     s24_motion_coalesce_host: bool,
     s25_plus_gpsd_loop_host: bool,
     /// Non-fatal warnings collected while reading `xnuhost.conf` files (unknown keys, malformed lines): logged at start
@@ -1407,6 +1410,7 @@ impl Config {
             cpu_pin_core_ctl: None,
             wifi_cell_if_no_wifi: None,
             cell_iradio: None,
+            native_cellular: false,
             map_defer: true,
             wifi_ring_wait: true,
             wifi_send_wait: true,
@@ -1465,6 +1469,7 @@ impl Config {
             host: None,
             host_line: String::new(),
             confirmed_s24_ultra_b: false,
+            confirmed_s25_ultra: false,
             s24_motion_coalesce_host: false,
             s24_motion_coalesce: true,
             s25_plus_gpsd_loop_host: false,
@@ -1680,6 +1685,7 @@ impl Config {
             "cpu-pin-core-ctl" => self.cpu_pin_core_ctl = Some(flag(value)?),
             "wifi-cell-if-no-wifi" => self.wifi_cell_if_no_wifi = Some(flag(value)?),
             "cell-iradio" => self.cell_iradio = Some(flag(value)?),
+            "native-cellular" => self.native_cellular = flag(value)?,
             "map-defer" => self.map_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
             "wifi-send-wait" => self.wifi_send_wait = flag(value)?,
@@ -2203,6 +2209,7 @@ impl Config {
             self.wifi_cell_if_no_wifi = device.wifi_cell_if_no_wifi;
         }
         take!(self, image, "cell-iradio", cell_iradio);
+        take!(self, image, "native-cellular", native_cellular);
         if !self.given("cell-iradio") && !image.given("cell-iradio") && device.given("cell-iradio") {
             self.cell_iradio = device.cell_iradio;
         }
@@ -2652,6 +2659,7 @@ impl Config {
         }
         self.host = None;
         self.confirmed_s24_ultra_b = false;
+        self.confirmed_s25_ultra = false;
         self.s24_motion_coalesce_host = false;
         self.s25_plus_gpsd_loop_host = false;
         let (entry, facts, why) =
@@ -2693,6 +2701,7 @@ impl Config {
             && facts.model.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SM-S938"))
         {
             device.gpu_frame_offload = true;
+            self.confirmed_s25_ultra = facts.device == "pa3q" && facts.soc_model.eq_ignore_ascii_case("SM8750");
             device.task_trim_pacing = true;
         }
         self.confirmed_s24_ultra_b = entry.name == "galaxy-s24-ultra" && facts.model.eq_ignore_ascii_case("SM-S928B");

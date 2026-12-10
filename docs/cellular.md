@@ -244,3 +244,13 @@ Phone proof commands (when ready for a cellular session on SM-S928B):
   print counts and states only; no such dump goes into the repo or a log.
 - **Doc to correct:** [hardware.md](hardware.md) 3 "Mobile data (rmnet) as the uplink: not with this design (no NAT);
   not planned" predates `wifi=cell` (which does exactly that through NAT); it should point here.
+
+## Experimental native radio: Galaxy S25 Ultra (24A446 only)
+
+The ASoftware backport is separate from the existing IRadio and `wifi=cell` paths. It adds a guest IOKit baseband driver, a host QMUX-to-QRTR adapter for CommCenter, raw IP for the corresponding Android rmnet data interfaces, SMS handling and Android call-audio routing. The native backend has bounded input, discards callbacks from retired sessions, and explicitly clears the call route on return. It does not change Android rmnet link flags, offloads, or sysctls. If the vendor stack has not already brought up the assigned link, the native data connection is not available. Other devices and default network behavior are unchanged.
+
+This is a hardware-validation candidate, not a supported phone replacement. The runtime refuses the setting without a physically matched Galaxy S25 Ultra on Android 17, an exclusive takeover session, and an iOS 27.0.1 (24A446) image with a freshly rebuilt matching baseband kernel. Do not combine it with `wifi=cell`. Use the runtime switch `native-cellular=1` for a test session only; unset it to return to existing OneiOS networking. Use a separate test Data store so the guest's temporary enabled Messages jobs and migration preference do not change a daily-use profile. Do not use it for emergency or otherwise critical calls. There is no support for in-guest eSIM management, SIM PIN changes, modem firmware operations, carrier profile edits, or diagnostics.
+
+Validate with a known working ordinary SIM: compare registration and data after disabling Wi-Fi, send and receive a text (including the incoming banner), then use a consenting test handset for incoming and outgoing calls and check audio in both directions. Hang up, return to One UI, and repeat a data request and ordinary call there. Test a session restart and an early exit as separate cases. Record device and build, not SIM or phone identifiers. A green host test proves neither carrier compatibility nor voice/audio on a phone.
+
+Reference: [ASoftware v0.1.8](https://github.com/alpersamur3/asoft-ios-android/releases/tag/v0.1.8) reports calls, SMS and mobile data on one rooted S25 Ultra; its report describes sound only as partial. The source brought over is the [asoft-hosted snapshot](https://github.com/alpersamur3/asoft-hosted/tree/f3af69576aff59c8b54058586c95236e7c290244). The private binary from their release is not used.

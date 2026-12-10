@@ -441,6 +441,16 @@ impl Session {
         gic::map();
         uart::init(xm::BOARD_UART);
         self.image_set_open(config)?;
+        if config.native_cellular {
+            let same_build = self.image_set.as_ref().is_some_and(|s| s.build == "24A446");
+            let marker = b"oneios-baseband-abi-v1";
+            let conflicting_kext =
+                kernel.entries.iter().any(|entry| entry.name.starts_with("com.apple.driver.AppleBaseband"));
+            if !same_build || conflicting_kext || !image.windows(marker.len()).any(|w| w == marker) {
+                loge!("cellular: requires an iOS 24A446 image and a matching rebuilt native baseband kernel");
+                return Err(BootFailed);
+            }
+        }
         // iOS 16.5 (20F66, the Galaxy A56's userland): the kernel's 16.5 switches the image set's xnuhost.conf may not
         // name yet (kernel 0103-0105, config::IOS16_BOOT_ARGS), so an image made before them needs no remake.
         if self.image_set.as_ref().is_some_and(|s| s.build == "20F66") {

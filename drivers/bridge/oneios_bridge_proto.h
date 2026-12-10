@@ -24,7 +24,7 @@ struct ob_header {
   uint32_t length;                       // payload bytes after the header
 };
 
-enum { OB_CH_CONTROL = 0, OB_CH_HAPTIC = 1, OB_CH_HCI = 2, OB_CH_CAMERA = 3, OB_CH_BRIGHTNESS = 4, OB_CH_BATTERY = 5, OB_CH_THERMAL = 6, OB_CH_KEYSTORE = 7, OB_CH_OSLOG = 8, OB_CH_COUNT = 9 };
+enum { OB_CH_CONTROL = 0, OB_CH_HAPTIC = 1, OB_CH_HCI = 2, OB_CH_CAMERA = 3, OB_CH_BRIGHTNESS = 4, OB_CH_BATTERY = 5, OB_CH_THERMAL = 6, OB_CH_KEYSTORE = 7, OB_CH_OSLOG = 8, OB_CH_BASEBAND = 9, OB_CH_COUNT = 10 };
 
 // ---- Android KeyMint keystore ---------------------------------------------------------------
 // The payload is the helper's complete seqpacket. Channel availability comes from HELLO.
@@ -152,4 +152,33 @@ struct ob_thermal_state {
 // them to its live oslog sink. Each frame stays safely under OB_MAX_PAYLOAD (4088 bytes).
 enum { OB_OSLOG_DATA = 1 };
 enum { OB_OSLOG_MAX_CHUNK = 3840 };
+// ---- baseband (drivers/baseband, runtime/bridges/baseband) ------------------------------------
+// The guest's AppleBaseband* services carry CommCenter's baseband interfaces over this channel. Every message names an
+// interface by libPCITransport's PCITransportInterface number (OB_BB_IF_*); the bytes of qmux1 and qmux2 are whole QMUX
+// frames (0x01 | u16 length | flags | service | client id | QMI SDU), one frame per message; any other interface is
+// opened and closed but carries nothing yet. The guest checks bit OB_CH_BASEBAND of the hello's channels before it
+// publishes anything: the host must not set it until the matching backend is active.
+enum {
+  OB_BB_OPEN = 1,                        // guest -> host: struct ob_bb_if; the host answers OB_BB_STATE (link up)
+  OB_BB_CLOSE = 2,                       // guest -> host: struct ob_bb_if
+  OB_BB_DATA = 3,                        // both ways: struct ob_bb_if, then the bytes of one frame
+  OB_BB_STATE = 4,                       // host -> guest: struct ob_bb_state, after an OPEN and when the modem changes
+  OB_BB_QUERY = 5,                       // guest -> host: no payload; the host answers OB_BB_STATE
+  OB_BB_PACKET = 6,                      // both ways: struct ob_bb_packet, then one IP packet of the data interface pdp_ip<unit>
+};
+enum {                                   // PCITransportInterface (libPCITransport's table, 24A446)
+  OB_BB_IF_PBL = 0, OB_BB_IF_SAHARA = 1, OB_BB_IF_DIAG = 2, OB_BB_IF_REFS = 3, OB_BB_IF_QMUX1 = 4, OB_BB_IF_QMUX2 = 5,
+  OB_BB_IF_ROM = 6, OB_BB_IF_BOOT = 7, OB_BB_IF_ARI = 8, OB_BB_IF_TRACE = 9, OB_BB_IF_AT = 10, OB_BB_IF_DPL = 11,
+  OB_BB_IF_MEDIACTL = 12, OB_BB_IF_VCOM = 13, OB_BB_IF_GNSS = 14, OB_BB_IF_QDSS = 15, OB_BB_IF_TIMESYNC = 17,
+  OB_BB_IF_BOOT_LOGGER = 22,
+};
+enum { OB_BB_LINK_DOWN = 0, OB_BB_LINK_UP = 1 };
+enum { OB_BB_STAGE_DOWN = 0, OB_BB_STAGE_AMSS = 3 };     // ob_bb_state.stage: what the control service's `bootstage` says
+struct ob_bb_if { uint32_t iface; };
+struct ob_bb_state { uint32_t link, stage; };
+#define OB_BB_MAX_FRAME (OB_MAX_PAYLOAD - sizeof(struct ob_bb_if))
+// The data interfaces: CommCenter's packet context N sends and receives on pdp_ipN (raw IPv4 / IPv6 packets, no link header).
+struct ob_bb_packet { uint32_t unit; };
+#define OB_BB_DATA_UNITS 10u
+#define OB_BB_MAX_PACKET (OB_MAX_PAYLOAD - sizeof(struct ob_bb_packet))
 #endif

@@ -3195,3 +3195,7 @@ end of the last `oneios-disable-jobs-add=` list until the line fits (docs/booter
 **Tested:** `git apply --check` against xnu-12377.121.6's `boot.h` and `pe_bootargs.c`, which no earlier patch in
 the UniXNU or hosted series touches; host tests (`runtime/host-tests.sh`: loader layouts at 608, 1024 and 4096,
 `config::tests::old_kernel_line`; `kernel/tests/host.sh`). **Not built into a kernel yet, not booted.**
+
+### 0131: Messages notifications for native cellular
+
+On the experimental 24A446 native-cellular boot only, port the [ASoftware migration metadata repair](https://github.com/alpersamur3/asoft-hosted/blob/f3af69576aff59c8b54058586c95236e7c290244/kernel/asoft-patches/0084-messages-migrated.patch) so Messages can notify when the seed skipped the normal migrator. Existing non-empty binary preferences are not replaced. The adjacent [baseband archive](baseband/README.md) adds the guest-facing driver. No configuration authorizes modem firmware operations.

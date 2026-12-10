@@ -647,7 +647,8 @@ if command -v "${CC:-cc}" > /dev/null; then
 
 int main(void) {
     assert(OB_CH_OSLOG == 8);
-    assert(OB_CH_COUNT == 9);
+    assert(OB_CH_BASEBAND == 9);
+    assert(OB_CH_COUNT == 10);
     assert(OB_OSLOG_DATA == 1);
     assert(OB_OSLOG_MAX_CHUNK == 3840);
     assert(OB_OSLOG_MAX_CHUNK + sizeof(struct ob_header) <= OB_MAX_MESSAGE);
