@@ -145,6 +145,7 @@ jobs:
           zstd -dc "out/release/oneios-runtime-$VERSION-arm64.tar.zst" | tar -x -C "$d"
           runtime/package/elf-check.sh "$d"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
         with:
           name: oneios-runtime-${{ inputs.ipados_build || '24A446' }}
           path: |
@@ -171,7 +172,16 @@ jobs:
           sudo apt-get install -y -qq \
             clang lld llvm git make cmake ninja-build python3 flex bison m4 \
             autoconf automake pkg-config bubblewrap libncurses-dev \
-            libdispatch-dev libblocksruntime-dev libbsd-dev uuid-dev zstd
+            libblocksruntime-dev libbsd-dev uuid-dev zstd
+          if [ ! -e /usr/include/dispatch/dispatch.h ]; then
+            if [ -e /usr/share/swift/usr/lib/swift/dispatch/dispatch.h ] && [ ! -e /usr/lib/swift ]; then
+              sudo ln -s /usr/share/swift/usr/lib/swift /usr/lib/swift
+            elif apt-cache show swiftlang >/dev/null 2>&1; then
+              sudo apt-get install -y -qq swiftlang
+            else
+              echo "No libdispatch headers found" >&2; exit 1
+            fi
+          fi
       - name: Cache Rust toolchain
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -223,6 +233,7 @@ jobs:
           set -euo pipefail
           ./tools/oneios-tool/target/release/oneios-tool build kernel --profile "$OS_PROF" --out tab-s9 --no-prelink
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
         with:
           name: ipados-${{ inputs.ipados_build || '24A446' }}-pins-and-xnu
           path: |
