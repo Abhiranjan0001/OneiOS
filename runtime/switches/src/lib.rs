@@ -471,6 +471,16 @@ pub const SWITCHES: &[Switch] = &[
          2026-12-08). oneui: One UI's scaling_max_freq and cpufreq_max_limit stay as they were at the switch (the \
          S25 Ultra's default: its prime cores 3.28 instead of 4.47 GHz).",
     ),
+    Switch {
+        line: false, // The input reader logs activation only after checking the touchscreen capability.
+        ..text(
+            conf("touch-wake-gesture", BOOL, "1", Some("0")),
+            "Input",
+            "Hardware double-tap to wake",
+            "Forward a firmware wake event from the native touchscreen on supported OLED Takeover phones. \
+             This does not change touch power or firmware settings. 0: do not forward wake events.",
+        )
+    },
     text(
         conf("haptic-min-intensity", Kind::Int { min: 0, max: 1000 }, "0", None),
         "Input",
