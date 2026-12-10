@@ -99,7 +99,7 @@ Check the **model number and chipset**, not just the phone name. A device profil
 
 </details>
 
-> **Porting another phone?** Run `tools/probe/s25-probe.sh` on device, add a host profile, and open a PR — see [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/forks.md](docs/forks.md).
+> **Porting another phone?** Start with the [device porting guide](docs/porting.md): collect a hardware baseline, add a hosted profile, and verify it before opening a PR.
 >
 > *Device photos: official Samsung product images ([samsung.com](https://www.samsung.com/us/smartphones/galaxy-s25-ultra/), Samsung Newsroom), © Samsung Electronics, used for identification. Galaxy A56 photo: [Captainmorlypogi1959 via Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Samsung_Galaxy_A56_5G_2025_(cropped).jpg) (CC BY-SA 4.0).*
 
