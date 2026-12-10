@@ -87,10 +87,25 @@ pub enum Mac {
 pub const CAMERA_REAR: u32 = 1;
 /// the front camera
 pub const CAMERA_FRONT: u32 = 2;
-/// The default /product unique-model with the cameras (`XL_CAMERA_MODEL`): in neither AVGestalt's nor
-/// CMCaptureGestalt's table of 41 iPhone models (so AVGestalt answers false, as with no name), and CMCapture's folder
-/// "OneiOS" is the hosted kernel's link to V54 (0088).
-pub const CAMERA_MODEL: &str = "OneiOSAP";
+/// The default /product unique-model with the cameras (`XL_CAMERA_MODEL`). Two readers go by it, and they want
+/// opposite things:
+///
+/// - CMCapture's folder and AVFCapture's AVGestalt look the name up in their tables of 41 iPhone models (the
+///   upper-cased value less a trailing "AP"). A name in neither table makes AVGestalt answer as with no name, so
+///   VirtualAudio builds no webcam subport and audio starts; the iPhone18,2's own "V54AP" is in both and stops
+///   all audio (2026-11-23).
+/// - CommCenter parses the same string with `TelephonyUtilParseHardwareModel` (24B156's
+///   libTelephonyUtilDynamic), which reads it **from the end**: everything before the last
+///   `<one letter><digits>` run is dropped, at least one digit is required, and the trailing letters decide the
+///   release type (`AP` = 2). "OneiOSAP" has no digit at all, so on 24B156 CommCenter aborted
+///   (`stripLongPrefix: received string parameter with no suffix (non-numeric) characters` ->
+///   `unrecognized machine/model` -> `NoBBRadioModule`) and the native radio never came up (2026-12-10).
+///
+/// "ONEIOSV54AP" satisfies both: CommCenter parses it to exactly what the working `V54AP` boot gave (prefix `V`,
+/// number 54, suffix `AP`, release type 2), while the name the two tables look up is `ONEIOSV54`, which is in
+/// neither. All upper case, so `FigCaptureGetModelSpecificName`'s `uppercaseString` is a no-op and the folder
+/// hosted 0088 links (`CMCapture.framework/ONEIOSV54`) is the folder CMCapture opens.
+pub const CAMERA_MODEL: &str = "ONEIOSV54AP";
 
 // The board xnuhost emulates: where its windows are (physical addresses inside /arm-io).
 pub const BOARD_ARMIO_BASE: u64 = 0x1000;
@@ -1129,10 +1144,10 @@ impl Machine {
         // its table of 41 iPhone models and answers its webcam key true, VirtualAudio's RoutingSettings_N71 then builds
         // a webcam subport whose DSP list exists only with input processing on (here it is off), its precondition
         // fails, and VirtualAudio never starts: no speaker, no volume, no haptics (iOS's log, v0.1.16, 2026-11-23: "Need
-        // valid DSPConfig for webcam recording", VA Init Status: 1). CAMERA_MODEL ("OneiOSAP") is in no such table, so
-        // AVGestalt answers as with no name, and the hosted kernel (0088) shows CMCapture.framework/OneiOS as a link to
-        // the sealed V54 folder. self.unique_model (xnuhost's camera-model=) wins; without it an identity tree's
-        // /product keeps its own.
+        // valid DSPConfig for webcam recording", VA Init Status: 1). CAMERA_MODEL ("ONEIOSV54AP") is in no such table,
+        // so AVGestalt answers as with no name, and the hosted kernel (0088) shows CMCapture.framework/ONEIOSV54 as a
+        // link to the sealed V54 folder. self.unique_model (xnuhost's camera-model=) wins; without it an identity
+        // tree's /product keeps its own.
         if cameras != 0 {
             let cam = product.add("camera");
             if cameras & CAMERA_REAR != 0 {

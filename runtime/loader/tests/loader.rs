@@ -362,8 +362,9 @@ fn machine_cameras_and_identity() {
     use DeviceKind::*;
     let t = machine_default().tree().unwrap();
     // the cameras: none without the camera device, whatever m.cameras says; with it /arm-io/isp camera-rear and
-    // camera-front (u32 1, no compatible), an empty /product/camera and /product unique-model CAMERA_MODEL ("OneiOSAP":
-    // in no AVGestalt table, so VirtualAudio builds no webcam subport); camera-model= gives another (V54AP: the iPhone's)
+    // camera-front (u32 1, no compatible), an empty /product/camera and /product unique-model CAMERA_MODEL
+    // ("ONEIOSV54AP": in no AVGestalt table, so VirtualAudio builds no webcam subport, and CommCenter parses it as
+    // V54AP does); camera-model= gives another (V54AP: the iPhone's)
     assert!(t.find("arm-io/isp").is_none() && t.find("product/camera").is_none());
     assert!(t.find("product").unwrap().get("unique-model").is_none());
     let mut c = machine_default();
@@ -377,7 +378,9 @@ fn machine_cameras_and_identity() {
     assert!(isp.get("compatible").is_none() && isp.get("device_type").is_none());
     let cam = ct.find("product/camera").unwrap();
     assert!(u32_of(cam, "flash") == Some(1) && cam.props.len() == 2 && cam.children.is_empty()); // name + flash (CAMERA_REAR)
-    assert!(str_of(ct.find("product").unwrap(), "unique-model") == Some("OneiOSAP") && CAMERA_MODEL == "OneiOSAP");
+    assert!(
+        str_of(ct.find("product").unwrap(), "unique-model") == Some("ONEIOSV54AP") && CAMERA_MODEL == "ONEIOSV54AP"
+    );
     // the identity: another number with the cameras; set in /chosen; the same whatever changes per boot
     let with = machine::identity(&mut ct);
     let stored = ct.find("chosen").unwrap().get("oneios-identity").unwrap().u64();
@@ -515,7 +518,7 @@ fn machine_identity_tree() {
         assert!(isp.get("camera-front").is_some() && isp.get("camera-rear").is_none());
         c.unique_model = Some(CAMERA_MODEL.into());
         let t = c.tree().unwrap();
-        assert_eq!(str_of(t.find("product").unwrap(), "unique-model"), Some("OneiOSAP"));
+        assert_eq!(str_of(t.find("product").unwrap(), "unique-model"), Some("ONEIOSV54AP"));
     }
     donor.remove("product");
     m.identity = Some(donor);
