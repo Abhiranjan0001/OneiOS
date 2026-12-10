@@ -14,6 +14,7 @@ mod build_bars;
 mod build_guest;
 mod build_helpers;
 mod build_kernel;
+mod build_kit;
 mod build_package;
 mod build_progress;
 mod build_runtime;
@@ -36,6 +37,8 @@ enum BuildCommand {
     Package,
     /// Build optional guest service and debug helpers
     Helpers,
+    /// Build, check and pack the SAPD kit release archive (sapd-kit-<VERSION>.tar.zst)
+    Kit,
 }
 
 fn build_root() -> Result<std::path::PathBuf, String> {
@@ -252,6 +255,13 @@ fn main() {
                 Ok(root) => build_helpers::run(&root, &args[3..]),
                 Err(error) => {
                     eprintln!("build helpers: {error}");
+                    2
+                }
+            }),
+            Some("kit") => std::process::exit(match build_root() {
+                Ok(root) => build_kit::run(&root, &args[3..]),
+                Err(error) => {
+                    eprintln!("build kit: {error}");
                     2
                 }
             }),

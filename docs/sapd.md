@@ -151,7 +151,12 @@ On the phone the same add-on is assembled by `oneios-tool image sapd-place --sta
 (`oneios-imagebuild/src/sapdplace.rs`): `KITDIR` is an `out/sapd`-shaped folder plus the signed arm64e
 `oneios-init` (and `oneios-oslog` beside it when there is one), verified by `verify_materials`, and packed by the
 same `service_addon_files` the PC path uses, so an existing sidecar keeps its Metal, camera and unrelated service
-members. It writes only `DIR/kernel.kc.gpuaddon`, `DIR/owner-trust.json` (the set's, with the add-on's CDHashes)
+members. A set that has no sidecar of its own starts from the staged runtime's add-on
+(`runtime/kernel/<build>/gpuaddon`, else `runtime/kernel/gpuaddon`, with xnuhost's `oneios-target` rule), so the
+placed sidecar does not hide the runtime's Metal plug-in, capture plug-in and compatibility dylibs once it wins at
+boot; an add-on whose plug-ins name another build is left out, as xnuhost leaves it out, and one that cannot be
+read is refused.
+It writes only `DIR/kernel.kc.gpuaddon`, `DIR/owner-trust.json` (the set's, with the add-on's CDHashes)
 and `DIR/manifest.json`, which the app's root script moves into `image/`. One difference from `sapd-patch
 --addon`: `addons/libhakios-store.dylib` is packed as well, so hosted 0031 mounts the store library at
 `/System/Library/Extensions/` beside the Mescal library and the four `liboneios-*` dylibs (an older add-on's copy

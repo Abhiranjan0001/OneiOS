@@ -91,6 +91,9 @@ struct Options {
     /// Omit the sapd kit and image service.
     #[arg(long)]
     no_sapd: bool,
+    /// Do not assemble the SAPD kit release archive (sapd-kit-<version>.tar.zst).
+    #[arg(long)]
+    no_kit: bool,
     /// Omit the local FairPlay/CoreFP kit and image patch.
     #[arg(long)]
     no_fairplay: bool,
@@ -107,6 +110,8 @@ struct Plan {
     kernel_kc: PathBuf,
     guest: PathBuf,
     helpers: PathBuf,
+    sapd: PathBuf,
+    kit: PathBuf,
     radeon: PathBuf,
     image_out: PathBuf,
     runtime_stage: PathBuf,
@@ -125,6 +130,9 @@ impl Plan {
             kernel_kc: root.join("out/kernel").join(format!("{build}-{}", options.kernel_out)).join("kernel.kc"),
             guest: root.join("out").join(format!("guest-{build}{suffix}")),
             helpers: root.join("out/userland/helpers"),
+            // `build guest all` builds the sapd kit here (its default, no --sapd-out is passed).
+            sapd: root.join("out/sapd"),
+            kit: root.join("out/kit").join(&options.package_version),
             radeon: root.join("out/metal-amd"),
             image_out,
             runtime_stage,
@@ -246,6 +254,25 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
         ));
     }
     lanes.push(runtime_or_package);
+    if !plan.options.no_kit && !plan.options.no_sapd {
+        // The SAPD kit release archive (docs/releases.md, "The SAPD kit"): the guest lane already built the sapd
+        // kit into out/sapd and the helpers lane the service manager, so this lane packs what they made and
+        // builds nothing again. --no-sapd leaves out the kit too: there is nothing to pack.
+        lanes.push(Lane::new(
+            "kit",
+            jobs,
+            vec![
+                "kit".into(),
+                plan.options.package_version.clone(),
+                "--out".into(),
+                text(&plan.kit),
+                "--sapd".into(),
+                text(&plan.sapd),
+                "--helpers".into(),
+                text(&plan.helpers),
+            ],
+        ));
+    }
     lanes
 }
 
@@ -274,7 +301,9 @@ fn status_text(status: ExitStatus) -> String {
     status.code().map_or_else(|| "terminated by signal".to_owned(), |code| format!("exit status {code}"))
 }
 
-fn child_progress(mode: Mode) -> &'static str {
+/// The progress mode a child lane is given: the parent renders the bars, so a child of a `bars` parent emits
+/// the records and a child of a `text` parent keeps its own lines.
+pub(crate) fn child_progress(mode: Mode) -> &'static str {
     match mode {
         Mode::Text => "text",
         Mode::Json | Mode::Bars => "json",
@@ -443,21 +472,24 @@ fn wait_for_lanes(
 }
 
 fn run_build_lanes(tool: &Path, root: &Path, inputs: &Path, lanes: Vec<Lane>, mode: Mode) -> i32 {
-    // Package reads the kernel and guest outputs. A standalone runtime has no
-    // such dependency and remains parallel with all three other lanes.
-    let package_after_inputs = lanes.last().is_some_and(|lane| lane.name == "package");
-    let mut lanes = lanes;
-    let package = if package_after_inputs { lanes.pop() } else { None };
-    let mut failures = wait_for_lanes(tool, root, inputs, lanes, mode);
+    // Package and the SAPD kit read the kernel, guest and helper outputs. They start once the input lanes are
+    // done, and run beside each other.
+    let mut input_lanes = lanes;
+    let mut dependents = Vec::new();
+    while input_lanes.last().is_some_and(|lane| matches!(lane.name, "package" | "kit")) {
+        dependents.insert(0, input_lanes.pop().expect("the last lane was just there"));
+    }
+    let mut failures = wait_for_lanes(tool, root, inputs, input_lanes, mode);
     if !failures.is_empty() {
-        if package.is_some() {
-            eprintln!("build all: package was not started because its input lanes failed");
+        if !dependents.is_empty() {
+            let names = dependents.iter().map(|lane| lane.name).collect::<Vec<_>>().join(", ");
+            eprintln!("build all: {names} not started because an input lane failed");
         }
         report_failures(&failures);
         return 1;
     }
-    if let Some(package) = package {
-        failures = wait_for_lanes(tool, root, inputs, vec![package], mode);
+    if !dependents.is_empty() {
+        failures = wait_for_lanes(tool, root, inputs, dependents, mode);
     }
     if failures.is_empty() {
         0
@@ -715,6 +747,7 @@ mod tests {
         assert!(!options.no_pack);
         assert!(!options.no_camera);
         assert!(!options.no_sapd);
+        assert!(!options.no_kit);
         assert!(!options.no_fairplay);
         assert!(!options.no_metal_rt);
     }
@@ -739,6 +772,7 @@ mod tests {
                 "--no-pack",
                 "--no-camera",
                 "--no-sapd",
+                "--no-kit",
                 "--no-fairplay",
                 "--no-metal-rt",
             ])
@@ -750,7 +784,7 @@ mod tests {
             assert_eq!(options.jobs, Some(3));
             assert!(options.no_fetch && options.no_package && options.no_image);
             assert!(options.no_pack && options.no_camera && options.no_sapd);
-            assert!(options.no_fairplay && options.no_metal_rt);
+            assert!(options.no_kit && options.no_fairplay && options.no_metal_rt);
         }
         assert!(parse(&["--profile", "24C999"]).is_err());
         assert!(parse(&["--jobs", "0"]).is_err());
@@ -774,14 +808,53 @@ mod tests {
             let options = parse(&[]).unwrap();
             let plan = Plan::new(Path::new("/repo"), options);
             let lanes = build_lanes(&plan, jobs);
-            assert_eq!(lanes.len(), 4);
+            assert_eq!(lanes.len(), 5);
             assert!(lanes.iter().all(|lane| lane.jobs == jobs));
             assert_eq!(lanes[2].name, "helpers");
             assert_eq!(lanes[2].args, ["helpers", "core", "/repo/out/userland/helpers"]);
             assert_eq!(lanes[3].name, "package");
+            assert_eq!(lanes[4].name, "kit");
             assert!(!lanes.iter().any(|lane| lane.name == "runtime"));
             assert_eq!(fetch_lane(&plan, jobs).jobs, jobs);
         }
+    }
+
+    #[test]
+    fn the_kit_lane_packs_the_guest_and_helpers_builds_without_building_them_again() {
+        let plan = Plan::new(Path::new("/repo"), parse(&["--package-version", "1.2.3"]).unwrap());
+        let lanes = build_lanes(&plan, 4);
+        let kit = lanes.last().unwrap();
+        assert_eq!(kit.name, "kit");
+        assert_eq!(
+            kit.args,
+            [
+                "kit",
+                "1.2.3",
+                "--out",
+                "/repo/out/kit/1.2.3",
+                "--sapd",
+                "/repo/out/sapd",
+                "--helpers",
+                "/repo/out/userland/helpers"
+            ]
+        );
+        assert_eq!(plan.sapd, Path::new("/repo/out/sapd"));
+        assert_eq!(plan.kit, Path::new("/repo/out/kit/1.2.3"));
+    }
+
+    #[test]
+    fn no_kit_and_no_sapd_leave_the_kit_lane_out() {
+        for args in [vec!["--no-kit"], vec!["--no-sapd"], vec!["--no-kit", "--no-sapd"]] {
+            let plan = Plan::new(Path::new("/repo"), parse(&args).unwrap());
+            let lanes = build_lanes(&plan, 4);
+            assert!(!lanes.iter().any(|lane| lane.name == "kit"), "{args:?} still has a kit lane");
+            assert_eq!(lanes.len(), 4);
+        }
+        // The other lanes are untouched by the opt-out.
+        let plan = Plan::new(Path::new("/repo"), parse(&["--no-kit"]).unwrap());
+        let lanes = build_lanes(&plan, 4);
+        assert!(lanes[1].args.contains(&"all".to_owned()));
+        assert_eq!(lanes[3].name, "package");
     }
 
     #[test]
@@ -812,7 +885,10 @@ mod tests {
         let options = parse(&["--no-package"]).unwrap();
         let plan = Plan::new(Path::new("/repo"), options);
         let lanes = build_lanes(&plan, 12);
-        assert_eq!(lanes.iter().map(|lane| lane.name).collect::<Vec<_>>(), ["kernel", "guest", "helpers", "runtime"]);
+        assert_eq!(
+            lanes.iter().map(|lane| lane.name).collect::<Vec<_>>(),
+            ["kernel", "guest", "helpers", "runtime", "kit"]
+        );
         assert_eq!(lanes.iter().filter(|lane| lane.name == "runtime").count(), 1);
         assert!(!lanes.iter().any(|lane| lane.name == "package"));
         assert_eq!(lanes[3].args, ["runtime", "/repo/out/runtime/0.0.0-dev"]);
@@ -852,6 +928,8 @@ mod tests {
             assert!(lanes[1].args.contains(&flag.into()));
         }
         assert!(lanes[3].remove_env.contains(&"CAMERA_DIR"));
+        // --no-sapd leaves out the kit as well: there is nothing to pack.
+        assert!(!lanes.iter().any(|lane| lane.name == "kit"));
         let image = plan.image_args(Path::new("/repo"));
         for flag in ["--no-camera", "--no-sapd", "--no-fairplay", "--no-pack"] {
             assert!(image.contains(&flag.into()));
@@ -907,11 +985,11 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&tool, permissions).unwrap();
         let lane = |name| Lane::new(name, 2, vec![name.into()]).env("ONEIOS_TEST_LOG", text(log));
-        (tool, vec![lane("kernel"), lane("guest"), lane("helpers"), lane("package")])
+        (tool, vec![lane("kernel"), lane("guest"), lane("helpers"), lane("package"), lane("kit")])
     }
 
     #[test]
-    fn package_waits_for_all_of_its_input_lanes() {
+    fn package_and_kit_wait_for_all_of_their_input_lanes() {
         let root = std::env::temp_dir().join(format!("oneios-build-all-order-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
@@ -920,16 +998,19 @@ mod tests {
         assert_eq!(run_build_lanes(&tool, &root, &root, lanes, Mode::Off), 0);
         let calls = fs::read_to_string(&log).unwrap();
         let lines = calls.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), 4);
-        assert!(lines.last().unwrap().ends_with(" package"));
+        assert_eq!(lines.len(), 5);
+        // The input lanes are done before the two that read them start; those two run beside each other.
         for name in ["kernel", "guest", "helpers"] {
             assert!(lines[..3].iter().any(|line| line.ends_with(&format!(" {name}"))));
+        }
+        for name in ["package", "kit"] {
+            assert!(lines[3..].iter().any(|line| line.ends_with(&format!(" {name}"))));
         }
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn failed_inputs_all_run_and_package_is_not_started() {
+    fn failed_inputs_all_run_and_no_dependent_lane_is_started() {
         let root = std::env::temp_dir().join(format!("oneios-build-all-failure-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
@@ -940,7 +1021,9 @@ mod tests {
         for name in ["kernel", "guest", "helpers"] {
             assert!(calls.lines().any(|line| line.ends_with(&format!(" {name}"))));
         }
-        assert!(!calls.lines().any(|line| line.ends_with(" package")));
+        for name in ["package", "kit"] {
+            assert!(!calls.lines().any(|line| line.ends_with(&format!(" {name}"))));
+        }
         let _ = fs::remove_dir_all(root);
     }
 

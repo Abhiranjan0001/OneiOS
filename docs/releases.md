@@ -151,10 +151,12 @@ Why it is separate:
 - **The existing rule.** Standalone SAPD is not a public runtime release content (the top of this file); the kit is
   how a phone gets it, on request, instead of every runtime user carrying it.
 
-What the archive holds. `scripts/release/release.sh`'s kit lane builds it with `oneios-tool build guest sapd
---component ios,inject` (the phone signer and the inject and compatibility dylibs; no host binary and no asset
-component) and `oneios-tool build helpers core` (the signed arm64e service manager), stages it, and packs it with
-`oneios-tool package archive` and `zstd -19`:
+What the archive holds. `scripts/release/release.sh`'s kit lane calls `oneios-tool build kit VERSION`, which runs
+the existing builders (`oneios-tool build guest sapd --component ios,inject` for the phone signer and the inject
+and compatibility dylibs; no host binary and no asset component; then `oneios-tool build helpers core` for the
+signed arm64e service manager), stages the members, checks them, packs the stage with the Rust archive helper and
+`zstd -19`, and verifies the archive with the phone's own `kit-fetch` reader. The same command is a lane of
+`oneios-tool build all` (`--no-kit`, or `--no-sapd`, leaves it out):
 
 | In the archive | What |
 |---|---|
@@ -180,7 +182,9 @@ sources are MIT for hakios's own work and APSL-2.0 where they extend XNU; the co
 `tools/sapd/compat` are BSD-2-Clause-Patent; `oneios-init` and `oneios-oslog` are OneiOS's `userland/helpers` (MIT).
 
 The kit release is a pre-release, so it never becomes `releases/latest`, which the app reads for the runtime
-package. The kit lane fails the release when the kit cannot be built or uploaded; `--no-kit` leaves it out, and the
+package. Its notes carry the same linked changelog block as the main release (`## Changelog since <previous tag>`,
+one linked line per commit, and the full-diff link), the kit description, and a line saying the kit is host-tested
+only. The kit lane fails the release when the kit cannot be built or uploaded; `--no-kit` leaves it out, and the
 release notes then say so.
 
 ## What a release must be able to load

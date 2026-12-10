@@ -1050,6 +1050,68 @@ does not include standalone `sapd-ios`, the separate FairPlay userspace bridge, 
    fails, record the exact error, app/runtime/kernel and guest build versions, and the relevant log lines.
    Redact credentials, verification codes, account identifiers, device identifiers, and tokens before sharing.
 
+### The FairPlay, Apple ID and SAPD pieces on the phone (the app's root verbs)
+
+Four commands of the staged runtime's `bin/oneios-tool` run as root on the phone, without a PC: the status report
+the app shows, the two placings that write an image set's boot add-on, and the kit fetch between them
+([tools/oneios-tool/README.md](../tools/oneios-tool/README.md), "ios" and "sapd kit-fetch";
+[releases.md](releases.md), "The SAPD kit"; [sapd.md](sapd.md)).
+
+```sh
+S=/data/local/tmp/oneios
+$S/runtime/bin/oneios-tool image patches [--stage DIR]                        # read only: nothing is written, no network
+$S/runtime/bin/oneios-tool image addon-merge --stage $S --out DIR              # DIR absent or empty
+$S/runtime/bin/oneios-tool sapd kit-fetch --out DIR [--release TAG]            # DIR absent or empty
+$S/runtime/bin/oneios-tool image sapd-place --stage $S --out DIR --kit KITDIR  # DIR absent or empty; KITDIR from kit-fetch
+```
+
+- **`image patches`** (default stage `/data/local/tmp/oneios`): whether the FairPlay / Apple ID / SAPD pieces are
+  applied to the staged set. It scans the staged kernel collection in 1 MiB chunks, unpacks the add-on in play, and
+  reads the set's manifest and owner trust, the three config files xnuhost reads (`image/xnuhost.conf`,
+  `image/overlay/userland/xnuhost.conf`, `config/xnuhost.conf`, in that order, lowest first) and the newest session
+  log; it starts nothing and writes nothing anywhere. It prints one `@@PATCH <id> <applied|missing|unknown> <detail>`
+  line per item (`kernel`,
+  `kernel-fairplay`, `kernel-service-addon`, `kernel-sapd-inject`, `kernel-appleid-compat`, `addon`,
+  `shim-appleid`, `shim-activation`, `shim-location`, `shim-fairplay`, `sapd-service`, `sapd-mescal`, `sapd-assets`,
+  `corefp-kit`, `conf`, `boot`) and then `@@PATCHES done: N items, A applied, M missing, U unknown`, which is what
+  proves it ran; `@@PATCHES error: WHY` (exit 1) for an unreadable stage, exit 3 for a wrong command line. The `conf`
+  item names the file each kill-switch came from, with xnuhost's precedence (the last file's line wins, `boot-args`
+  beats `boot-args-add`).
+- **`image addon-merge --stage STAGE --out DIR`**: the staged runtime's boot add-on (`runtime/kernel/<build>/gpuaddon`,
+  else `runtime/kernel/gpuaddon`) reaches an image set that already has its own `kernel.kc.gpuaddon`. A member the
+  sidecar lacks is added, the sidecar's own members are kept in their order, and a member both hold differently is
+  refused by name. It writes nothing outside `DIR`: `DIR/kernel.kc.gpuaddon`, `DIR/owner-trust.json` (the set's, with
+  the merged add-on's CDHashes) and `DIR/manifest.json` (the set's, with that file's entry updated). The last line is
+  `@@ADDON placed: kernel.kc.gpuaddon SHA BYTES; owner-trust.json SHA; manifest.json SHA`, which is what proves it
+  worked; `@@ADDON none: WHY` (exit 0, `DIR` left empty); `@@ADDON error: WHY` (exit 1); exit 3 for a wrong command
+  line. The app's root script moves the three files into `image/`, as it does for `a56_gpu_place`.
+- **`sapd kit-fetch --out DIR [--release TAG]`**: the SAPD kit without a PC. It downloads
+  `sapd-kit-<VERSION>.tar.zst` and its `.sha256` from the release `sapd-kit-<VERSION>` of `akshaynexus/OneiOS` (the
+  newest `sapd-kit-*` release without `--release`), checks the digest before it unpacks anything, unpacks only the
+  kit's own files (`sapd-ios`, `lib/*.dylib`, `oneios-init`, `oneios-oslog`, `NOTICE`; the zstd stream is read with
+  `ruzstd`, so the phone needs no `zstd` program), then fetches Apple's four pinned SAP files from Apple's OS X 10.9
+  update package into `DIR/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/` and checks each one's size and
+  SHA-256. `DIR` must be absent or empty, nothing outside it is written, and a failure leaves nothing in it. It
+  prints one `@@KIT file: PATH SHA256 BYTES` line per file written and then `@@KIT placed: N files`, which is what
+  proves it worked; `@@KIT none: WHY` (exit 0, nothing written) when no kit release is published; `@@KIT error: WHY`
+  (exit 1); exit 3 for a wrong command line. The result is the `--kit KITDIR` of `image sapd-place`.
+- **`image sapd-place --stage STAGE --out DIR --kit KITDIR`**: the SAPD service add-on assembled on the phone from
+  an `out/sapd`-shaped kit folder (`sapd-ios`, the four Apple asset files, the six dylibs, the signed arm64e
+  `oneios-init`), verified by `oneios_sapd`'s own `verify_materials` and built by its add-on builder, with
+  `addons/libhakios-store.dylib` added beside the other `addons/` dylibs; Apple's four asset files stay in the
+  service tree and are never copied under `addons/`. A set that has no `kernel.kc.gpuaddon` of its own starts from
+  the staged runtime's add-on (`runtime/kernel/<build>/gpuaddon`, else `runtime/kernel/gpuaddon`, with xnuhost's
+  `oneios-target` rule), so the runtime's Metal plug-in, capture plug-in and compatibility dylibs keep reaching the
+  guest once the placed sidecar wins at boot; a set with its own sidecar keeps it as the base and takes only SAPD's
+  files. It writes nothing outside `DIR`: `DIR/kernel.kc.gpuaddon`,
+  `DIR/owner-trust.json` and `DIR/manifest.json`. The last line is
+  `@@SAPD placed: kernel.kc.gpuaddon SHA BYTES; owner-trust.json SHA; manifest.json SHA`, which is what proves it
+  worked; `@@SAPD none: WHY` (exit 0, `DIR` left empty); `@@SAPD error: WHY` (exit 1, for a kit file that is missing,
+  unsigned or not an iOS Mach-O, a set without `manifest.json` or without a listed `owner-trust.json`, a staged
+  runtime add-on that cannot be read, or an add-on
+  over xnuhost's 64 MiB limit); exit 3 for a wrong command line. The app's root script moves the three files into
+  `image/`.
+
 ### The same by hand (when the CLI fails or lacks a command)
 
 What the area agents followed to try a build in a real session (bringup, 2026-11-12; every command was run). The
@@ -1374,6 +1436,25 @@ out), and the Galaxy A56's GPU plug-ins (`userland/metal-amd`, or `--metal-amd-d
 `oneios-tool build package VERSION` builds the phone's `bin/oneios-tool` with `ONEIOS_VERSION=VERSION`: its `serve` hello's
 `tool` is the release's version (up to v0.1.16 every release said the crate's `0.1.0`; issue 75).
 The first release is [`v0.1.0`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.0) (2026-11-10).
+
+**The SAPD kit lane.** `scripts/release/release.sh VERSION` also builds and publishes the SAPD kit the phone fetches
+without a PC, as a lane of its own with its log in `out/release-local/VERSION/logs/kit.log`. The lane calls
+`oneios-tool build kit VERSION --out out/release-local/VERSION/files --work out/release-local/VERSION/kit`, which
+runs the existing builders (`build guest sapd --component ios,inject` for the phone signer and the inject and
+compatibility dylibs: no host binary, and no Apple file, since the asset component is not selected; then
+`build helpers core` for the signed arm64e `oneios-init`, and `oneios-oslog` when that build makes one), stages
+`sapd-ios`, `lib/*.dylib`, `oneios-init`, `oneios-oslog` and `NOTICE`, checks that every program is a signed arm64
+or arm64e Mach-O for iOS and that no Apple file is among the members, packs the stage with the Rust archive helper
+and `zstd -19` as `sapd-kit-<VERSION>.tar.zst` with its `.sha256`, and verifies the archive with the phone's own
+`kit-fetch` reader. The same command is a lane of `oneios-tool build all` (`--no-kit`, or `--no-sapd`, leaves it
+out), which packs what the guest and helpers lanes already built. The lane needs the iOS cross
+toolchain of section 9 (`scripts/setup/ios-toolchain.sh`), `ldid`, `codesign_allocate`, and network access to the
+pinned hakios inject sources and to Unicorn's 2.1.4 release tarball; `--no-kit` leaves the lane out, and the release
+notes then say that the phone cannot fetch the SAPD kit of this version. A kit that cannot be built or uploaded fails
+the release. It is published after the main release as a pre-release of its own, `sapd-kit-<VERSION>`, so that it
+never becomes `releases/latest`, which the app reads for the runtime package, with the same linked changelog block
+as the main release and a line saying it is host-tested only: [releases.md](releases.md), "The SAPD
+kit", and [sapd.md](sapd.md).
 
 ## 9. iOS user-space code (executables, dylibs, bundles): Xcode on macOS, a cross toolchain on Linux
 

@@ -126,6 +126,53 @@ fn run(stage: &Path, out: &Path, kit: &Path) -> i32 {
     place_cmd(&args)
 }
 
+/// The paths SAPD's own files own in an add-on: a file a base add-on carries under one of them is replaced by the
+/// kit's file of that path (oneios_sapd's `is_sapd_entry`, the manager, the os_log streamer, the store library).
+fn sapd_owned(name: &str) -> bool {
+    matches!(
+        name,
+        "oneios/services.d/sapd.conf"
+            | "oneios/enabled/sapd"
+            | "oneios/services.d/oslog.conf"
+            | "oneios/enabled/oslog"
+            | addon::SERVICE_MANAGER
+            | addon::SERVICE_OSLOG
+            | STORE_ADDON_PATH
+            | oneios_sapd::MESCAL_ADDON_PATH
+            | oneios_sapd::FAIRPLAY_ADDON_PATH
+            | oneios_sapd::APPLEID_ADDON_PATH
+            | oneios_sapd::ACTIVATION_ADDON_PATH
+            | oneios_sapd::LOCATION_ADDON_PATH
+    ) || name.starts_with("oneios/sapd/")
+}
+
+/// A staged runtime's boot add-on, the way a release carries it: the Metal plug-in with its `oneios-target` (naming
+/// `target`), the capture plug-in, an unrelated OneiOS service, the runtime's own manager and its own store library.
+/// Written as `runtime/kernel/<build>/gpuaddon` (or `runtime/kernel/gpuaddon` when `build` is None) beside its
+/// `.cdhashes` list; the members are returned.
+fn runtime_addon(root: &Path, build: Option<&str>, target: &str) -> Vec<addon::AddonFile> {
+    let (metal, _) = signed_macho("NativeAdrenoMetal", MH_DYLIB, true, format!("metal for {target}").as_bytes());
+    let (capture, _) = signed_macho("H9ISP", MH_DYLIB, true, b"the runtime's capture plug-in");
+    let (manager, _) = signed_macho("org.oneios.runtime.oneios-init", MH_EXECUTE, true, b"the runtime's manager");
+    let (store, _) = signed_macho("libhakios-store", MH_DYLIB, true, b"the runtime's store library");
+    let files = vec![
+        file("addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal", 0o755, &metal),
+        file("addons/NativeAdrenoMetal.bundle/oneios-target", 0o644, format!("{target}\n").as_bytes()),
+        file("camera/MediaCapture/H9ISP.mediacapture", 0o644, &capture),
+        file("oneios/services.d/other.conf", 0o644, b"arg=/private/var/oneios/bin/other\n"),
+        file(addon::SERVICE_MANAGER, 0o755, &manager),
+        file(STORE_ADDON_PATH, 0o755, &store),
+    ];
+    let dir = match build {
+        Some(build) => root.join("runtime/kernel").join(build),
+        None => root.join("runtime/kernel"),
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("gpuaddon"), addon::pack(&files).unwrap()).unwrap();
+    std::fs::write(dir.join("gpuaddon.cdhashes"), addon::cdhashes(&files)).unwrap();
+    files
+}
+
 /// A whole kit: the service add-on in DIR, the trust file and manifest beside it, and nothing written anywhere else.
 #[test]
 fn a_whole_kit_places_the_service_addon() {
@@ -201,7 +248,7 @@ fn a_whole_kit_places_the_service_addon() {
     assert_eq!(entry.get("sha256").and_then(Value::as_str), Some(oneios_common::sha256_hex(&text).as_str()));
     assert_eq!(entry.get("size").and_then(Value::as_u64), Some(text.len() as u64));
     // the last line names exactly the three files written
-    let placed = for_set(&s, &k).unwrap().unwrap();
+    let placed = for_set(&s, &root.join("runtime"), &k).unwrap().unwrap();
     assert_eq!(
         addonmerge::line("SAPD", &placed),
         format!(
@@ -224,7 +271,7 @@ fn a_kit_without_the_oslog_helper_is_whole() {
     let root = tmp("no-oslog");
     let (k, _) = kit(&root, false);
     let s = set(&root, "iPhone18,2", "24A446", &[]);
-    let placed = for_set(&s, &k).unwrap().unwrap();
+    let placed = for_set(&s, &root.join("runtime"), &k).unwrap().unwrap();
     let names = names_of(&placed.addon);
     assert!(names.contains(&"oneios/bin/oneios-init".to_string()));
     assert!(!names.iter().any(|n| n.contains("oslog")), "{names:?}");
@@ -262,6 +309,161 @@ fn an_existing_sidecar_is_kept_and_the_store_dylib_replaced() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// No sidecar of its own: the placed add-on starts from the staged runtime's add-on for the set's build, so the
+/// runtime's Metal plug-in, capture plug-in and unrelated service keep reaching the guest (a SAPD-only sidecar wins
+/// at boot over the runtime's add-on and would hide them), the SAPD service files are there as well, and every
+/// CDHash of the placed add-on is in the trust file.
+#[test]
+fn no_sidecar_of_its_own_starts_from_the_runtimes_addon() {
+    let root = tmp("runtime-base");
+    let (k, _) = kit(&root, true);
+    let s = set(&root, "iPhone18,2", "24A446", &["1".repeat(40)]);
+    // the runtime's default add-on is for another build; the one for this set's build is the one taken
+    let other = runtime_addon(&root, None, "iPhone18,2 24B156");
+    let files = runtime_addon(&root, Some("24A446"), "iPhone18,2 24A446");
+    let out = root.join("out");
+    assert_eq!(run(&root, &out, &k), 0);
+    let placed = addon::read(&std::fs::read(out.join(addonmerge::ADDON)).unwrap()).unwrap();
+    let names: Vec<String> = placed.iter().map(|f| f.0.clone()).collect();
+    // every CDHash of the placed add-on, as the trust file must list them
+    let mut expected = addonmerge::hash_list(&placed).unwrap();
+    // every member of the runtime's add-on that SAPD does not own is there, mode and bytes, and trusted
+    for (name, mode, data) in &files {
+        if sapd_owned(name) {
+            continue;
+        }
+        let member =
+            placed.iter().find(|(n, _, _)| n == name).unwrap_or_else(|| panic!("{name} is missing from {names:?}"));
+        assert_eq!((member.1, &member.2), (*mode, data), "{name}");
+        for line in addon::cdhashes(std::slice::from_ref(member)).lines() {
+            let hash = line.split_ascii_whitespace().next().unwrap_or("");
+            assert!(expected.iter().any(|h| h == hash), "the runtime's {name} ({hash}) is not trusted");
+        }
+    }
+    // the add-on for the other build was not the one taken
+    let metal = placed.iter().find(|(n, _, _)| n == "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal").unwrap();
+    assert_ne!(metal.2, other[0].2, "the add-on for the other build was taken");
+    // the SAPD service files are there as well
+    for wanted in [
+        addon::SERVICE_MANAGER,
+        addon::SERVICE_OSLOG,
+        "oneios/services.d/sapd.conf",
+        "oneios/services.d/oslog.conf",
+        "oneios/enabled/sapd",
+        "oneios/enabled/oslog",
+        "oneios/sapd/sapd-ios",
+    ] {
+        assert!(names.iter().any(|n| n == wanted), "{wanted} is missing from {names:?}");
+    }
+    // the paths both hold are SAPD's, once each: the kit's manager and the kit's store library
+    let managers: Vec<&addon::AddonFile> = placed.iter().filter(|(n, _, _)| n == addon::SERVICE_MANAGER).collect();
+    assert_eq!(managers.len(), 1, "{names:?}");
+    assert_eq!(managers[0].2, std::fs::read(k.join(SERVICE_MANAGER)).unwrap());
+    let stores: Vec<&addon::AddonFile> = placed.iter().filter(|(n, _, _)| n == STORE_ADDON_PATH).collect();
+    assert_eq!(stores.len(), 1, "{names:?}");
+    assert_eq!(stores[0].2, std::fs::read(k.join(oneios_sapd::STORE_DYLIB)).unwrap());
+    // the trust file lists every CDHash of the placed add-on, the runtime's own included, and the set's own
+    expected.push("1".repeat(40));
+    expected.sort();
+    expected.dedup();
+    assert_eq!(listed(&out.join(addonmerge::OUT_TRUST)), expected);
+    // every member is new in the set's sidecar: it has none
+    let again = for_set(&s, &root.join("runtime"), &k).unwrap().unwrap();
+    assert_eq!((again.members, again.added), (placed.len(), placed.len()));
+    // the set has no sidecar yet, and the runtime is as it was
+    assert!(!s.join(addonmerge::ADDON).exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A set with a sidecar of its own is unchanged: the runtime's add-on is not read, the sidecar's own members are
+/// kept and the SAPD files are merged into it.
+#[test]
+fn a_sidecar_of_its_own_is_unchanged_by_the_runtimes_addon() {
+    let root = tmp("sidecar-first");
+    let (k, _) = kit(&root, false);
+    let s = set(&root, "iPhone18,2", "24A446", &["1".repeat(40)]);
+    let runtime_files = runtime_addon(&root, Some("24A446"), "iPhone18,2 24A446");
+    let (own, _) = signed_macho("OwnPlugIn", MH_DYLIB, true, b"the set's own plug-in");
+    let side = addon::pack(&[file("addons/Own.bundle/OwnPlugIn", 0o755, &own)]).unwrap();
+    std::fs::write(s.join(addonmerge::ADDON), &side).unwrap();
+    let out = root.join("out");
+    assert_eq!(run(&root, &out, &k), 0);
+    let placed = addon::read(&std::fs::read(out.join(addonmerge::ADDON)).unwrap()).unwrap();
+    let names: Vec<String> = placed.iter().map(|f| f.0.clone()).collect();
+    assert!(names.iter().any(|n| n == "addons/Own.bundle/OwnPlugIn"), "{names:?}");
+    // nothing of the runtime's add-on came in
+    for (name, _, data) in &runtime_files {
+        assert!(!placed.iter().any(|(n, _, d)| n == name && d == data), "{name} came from the runtime's add-on");
+    }
+    // the set's own sidecar is not touched
+    assert_eq!(std::fs::read(s.join(addonmerge::ADDON)).unwrap(), side);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A runtime add-on whose plug-in is linked against another build than the set's is left out, as xnuhost leaves it
+/// out: the placing is the SAPD files alone, exactly as before.
+#[test]
+fn a_runtime_addon_for_another_build_is_left_out() {
+    let root = tmp("other-build");
+    let (k, _) = kit(&root, false);
+    let s = set(&root, "iPhone18,2", "24A446", &["1".repeat(40)]);
+    let files = runtime_addon(&root, None, "iPhone18,2 24B156");
+    let placed = for_set(&s, &root.join("runtime"), &k).unwrap().unwrap();
+    let names = names_of(&placed.addon);
+    for (name, _, _) in &files {
+        if sapd_owned(name) {
+            continue;
+        }
+        assert!(!names.contains(name), "{name} came from an add-on for another build");
+    }
+    assert!(names.contains(&"oneios/sapd/sapd-ios".to_string()), "{names:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A set whose manifest names no build: xnuhost takes the runtime's default add-on and checks no plug-in's build, so
+/// that one is the base.
+#[test]
+fn a_set_that_names_no_build_starts_from_the_runtimes_default_addon() {
+    let root = tmp("no-build");
+    let (k, _) = kit(&root, false);
+    let s = set(&root, "iPhone18,2", "24A446", &[]);
+    let trust = std::fs::read_to_string(s.join(TRUST)).unwrap();
+    let manifest = format!(
+        "{{\"format\": 1, \"device\": \"iPhone18,2\", \"files\": [{{\"path\": \"{TRUST}\", \"size\": {}, \"sha256\": \"{}\", \"role\": \"overlay\"}}]}}\n",
+        trust.len(),
+        oneios_common::sha256_hex(trust.as_bytes())
+    );
+    std::fs::write(s.join(addonmerge::MANIFEST), manifest).unwrap();
+    let files = runtime_addon(&root, None, "iPhone18,2 24B156");
+    let placed = for_set(&s, &root.join("runtime"), &k).unwrap().unwrap();
+    let names = names_of(&placed.addon);
+    for (name, _, _) in &files {
+        if sapd_owned(name) {
+            continue;
+        }
+        assert!(names.contains(name), "{name} is missing from {names:?}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A staged runtime add-on that is not a boot add-on is a fault: nothing is written, and the file is named.
+#[test]
+fn a_runtime_addon_that_is_not_one_is_a_fault() {
+    let root = tmp("bad-runtime");
+    let (k, _) = kit(&root, false);
+    let s = set(&root, "iPhone18,2", "24A446", &["1".repeat(40)]);
+    let dir = root.join("runtime/kernel/24A446");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("gpuaddon"), b"not a boot addon at all").unwrap();
+    let out = root.join("out");
+    std::fs::create_dir(&out).unwrap();
+    assert_eq!(run(&root, &out, &k), 1);
+    assert!(out_files(&out).is_empty(), "nothing is written for a refused runtime add-on");
+    let why = for_set(&s, &root.join("runtime"), &k).unwrap_err();
+    assert!(why.contains("gpuaddon"), "{why}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A kit that is missing a file, or holds one that is not a signed iOS Mach-O, is refused and the file is named.
 #[test]
 fn an_incomplete_or_unsigned_kit_is_refused() {
@@ -274,41 +476,41 @@ fn an_incomplete_or_unsigned_kit_is_refused() {
     let location = k.join(oneios_sapd::LOCATION_DYLIB);
     let held = std::fs::read(&location).unwrap();
     std::fs::remove_file(&location).unwrap();
-    let why = for_set(&s, &k).unwrap_err();
+    let why = for_set(&s, &root.join("runtime"), &k).unwrap_err();
     assert!(why.contains("liboneios-location.dylib") && why.contains("missing"), "{why}");
     assert_eq!(run(&root, &out, &k), 1);
     assert!(out_files(&out).is_empty(), "nothing is written for a refused kit");
     // a file that is not a signed Mach-O
     std::fs::write(&location, b"not a Mach-O at all").unwrap();
-    let why = for_set(&s, &k).unwrap_err();
+    let why = for_set(&s, &root.join("runtime"), &k).unwrap_err();
     assert!(why.contains("liboneios-location.dylib") && why.contains("signed Mach-O"), "{why}");
     // a file that is not for iOS: the build version command's platform (the first load command, at 32) is macOS
     std::fs::write(&location, &held).unwrap();
     let mut macos = held.clone();
     macos[40..44].copy_from_slice(&1u32.to_le_bytes());
     std::fs::write(&location, &macos).unwrap();
-    let why = for_set(&s, &k).unwrap_err();
+    let why = for_set(&s, &root.join("runtime"), &k).unwrap_err();
     assert!(why.contains("liboneios-location.dylib") && why.contains("iOS"), "{why}");
     std::fs::write(&location, &held).unwrap();
     // a missing Apple asset
     let asset = k.join(oneios_sapd::SAPD_ASSETS_DIR).join("CoreFP.icxs");
     std::fs::remove_file(&asset).unwrap();
-    let why = for_set(&s, &k).unwrap_err();
+    let why = for_set(&s, &root.join("runtime"), &k).unwrap_err();
     assert!(why.contains("CoreFP.icxs"), "{why}");
     std::fs::write(&asset, b"the CoreFP.icxs asset cache").unwrap();
     // a missing service manager
     let manager = k.join(SERVICE_MANAGER);
     let held_manager = std::fs::read(&manager).unwrap();
     std::fs::remove_file(&manager).unwrap();
-    let why = for_set(&s, &k).unwrap_err();
+    let why = for_set(&s, &root.join("runtime"), &k).unwrap_err();
     assert!(why.contains("oneios-init"), "{why}");
     // a manager that is not signed arm64e
     std::fs::write(&manager, b"not a Mach-O at all").unwrap();
-    let why = for_set(&s, &k).unwrap_err();
+    let why = for_set(&s, &root.join("runtime"), &k).unwrap_err();
     assert!(why.contains("oneios-init"), "{why}");
     std::fs::write(&manager, &held_manager).unwrap();
     // the whole kit again: placed
-    assert!(for_set(&s, &k).unwrap().is_ok());
+    assert!(for_set(&s, &root.join("runtime"), &k).unwrap().is_ok());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -327,7 +529,7 @@ fn a_set_that_already_holds_the_addon_is_a_none() {
     let second = root.join("out2");
     assert_eq!(run(&root, &second, &k), 0);
     assert!(!second.exists() || out_files(&second).is_empty(), "a none leaves DIR empty");
-    let why = for_set(&s, &k).unwrap().unwrap_err();
+    let why = for_set(&s, &root.join("runtime"), &k).unwrap().unwrap_err();
     assert!(why.contains("already holds"), "{why}");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -349,7 +551,7 @@ fn a_wrong_command_line_is_three_and_a_fault_is_one() {
     std::fs::remove_file(out.join("x")).unwrap();
     // a set without manifest.json
     std::fs::remove_file(s.join(addonmerge::MANIFEST)).unwrap();
-    let why = for_set(&s, &k).unwrap_err();
+    let why = for_set(&s, &root.join("runtime"), &k).unwrap_err();
     assert!(why.contains("manifest.json"), "{why}");
     assert_eq!(run(&root, &out, &k), 1);
     assert!(out_files(&out).is_empty());

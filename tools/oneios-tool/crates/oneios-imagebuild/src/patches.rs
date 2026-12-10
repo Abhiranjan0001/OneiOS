@@ -24,9 +24,11 @@
 //! - `sapd-assets`: the four Apple asset files under the add-on's sapd-home path (`oneios_sapd::ASSET_NAMES`).
 //! - `corefp-kit`: `image/manifest.json` lists entries under `overlay/userland/corefp/` and those files are there.
 //! - `conf`: no kill-switch (`oneios-fairplay=0`, `oneios-service-addon=0`, `oneios-sapd-inject=0`,
-//!   `oneios-appleid-compat=0`) in the session config (`config/xnuhost.conf`, and the image set's legacy
-//!   `image/overlay/userland/xnuhost.conf`), read as xnuhost reads it: a boot-arg switch is a word of `boot-args=` or
-//!   `boot-args-add=`, never a key of its own (oneios-conf conf.rs).
+//!   `oneios-appleid-compat=0`) in the session config, read as xnuhost reads it: every `xnuhost.conf` xnuhost reads
+//!   for a staged set, in its own order (`image/xnuhost.conf`, the legacy `image/overlay/userland/xnuhost.conf`,
+//!   then `config/xnuhost.conf`, each key a later file gives replacing the earlier file's; config.rs
+//!   `finish_with`), a boot-arg switch being a word of `boot-args=` or `boot-args-add=`, never a key of its own
+//!   (oneios-conf conf.rs). The file a kill-switch comes from is named.
 //! - `boot`: the newest session log under `STAGE/session/` holds `oneios-fairplay:`, `oneios-service-addon:` or
 //!   `OneiOS sapd-inject:`.
 //!
@@ -486,37 +488,37 @@ fn conf_args(path: &Path) -> Result<(Option<String>, Option<String>), String> {
     Ok((args, add))
 }
 
-/// The kill-switches in force for the staged set: the image set's legacy conf first, then the session config, which
-/// wins (config.rs `finish_with`). A boot-arg word is only read from `boot-args=` or `boot-args-add=`; `boot-args=`
-/// wins over `boot-args-add=` (`add_boot_args`), and of a word given twice in `boot-args=` the last one counts.
+/// The `xnuhost.conf` files xnuhost reads for a staged set, lowest precedence first (config.rs `finish_with`): the
+/// image set's own, its legacy userland one, then the stage's separate mutable session config. A key a later file
+/// gives replaces the earlier file's whole value, so the last file naming `boot-args=` (or `boot-args-add=`) is the
+/// one in force.
+const CONF_FILES: [&str; 3] = ["image/xnuhost.conf", "image/overlay/userland/xnuhost.conf", "config/xnuhost.conf"];
+
+/// The kill-switches in force for the staged set, each with the file it comes from: every conf file xnuhost reads, in
+/// xnuhost's order (the image set's own, its legacy one, then the session config, which wins). A boot-arg word is
+/// only read from `boot-args=` or `boot-args-add=`; `boot-args=` wins over `boot-args-add=` (`add_boot_args`), and of
+/// a word given twice in `boot-args=` the last one counts, of one given twice in `boot-args-add=` the first.
 fn kill_switches(stage: &Path) -> Result<Vec<(String, String)>, String> {
-    let legacy = stage.join("image/overlay/userland/xnuhost.conf");
-    let session = stage.join("config/xnuhost.conf");
-    let (mut args, mut add) = (None, None);
-    let mut from = String::new();
-    for path in [&legacy, &session] {
+    let (mut args, mut add) = (None::<(String, String)>, None::<(String, String)>);
+    for name in CONF_FILES {
+        let path = stage.join(name);
         if !path.is_file() {
             continue;
         }
-        let (a, b) = conf_args(path)?;
-        if a.is_some() || b.is_some() {
-            from = path.strip_prefix(stage).unwrap_or(path).to_string_lossy().into_owned();
+        let (a, b) = conf_args(&path)?;
+        if let Some(a) = a {
+            args = Some((a, name.to_string()));
         }
-        if a.is_some() {
-            args = a;
-        }
-        if b.is_some() {
-            add = b;
+        if let Some(b) = b {
+            add = Some((b, name.to_string()));
         }
     }
     let mut out = Vec::new();
     for name in KILL_SWITCHES {
-        let value = args
-            .as_deref()
-            .and_then(|a| boot_arg_value(a, name, true))
-            .or_else(|| add.as_deref().and_then(|a| boot_arg_value(a, name, false)));
-        if value == Some("0") {
-            out.push((name.to_string(), from.clone()));
+        let in_args = args.as_ref().and_then(|(text, file)| boot_arg_value(text, name, true).map(|v| (v, file)));
+        let in_add = add.as_ref().and_then(|(text, file)| boot_arg_value(text, name, false).map(|v| (v, file)));
+        if let Some(("0", file)) = in_args.or(in_add) {
+            out.push((name.to_string(), file.clone()));
         }
     }
     Ok(out)
@@ -534,10 +536,7 @@ fn boot_arg_value<'a>(text: &'a str, name: &str, last: bool) -> Option<&'a str> 
 
 /// The session config's item.
 fn conf_item(stage: &Path) -> Item {
-    let files = [stage.join("image/overlay/userland/xnuhost.conf"), stage.join("config/xnuhost.conf")]
-        .iter()
-        .filter(|p| p.is_file())
-        .count();
+    let files = CONF_FILES.iter().filter(|name| stage.join(name).is_file()).count();
     match kill_switches(stage) {
         Err(why) => Item::new("conf", State::Unknown, why),
         Ok(off) if off.is_empty() => Item::new(

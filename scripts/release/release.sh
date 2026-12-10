@@ -25,13 +25,16 @@
 #            ./gradlew test assembleFullDebug signed with secrets/oneios-debug.keystore, .github/scripts/check-apk.sh,
 #            and the APK's signer must be that key;
 #   tests    .github/scripts/check-tracked-files.sh, .github/scripts/check-invariants.sh and the host tests CI runs (each in its own temporary folder).
-#   kit      the SAPD kit the phone fetches without a PC (docs/releases.md, "The SAPD kit"): `oneios-tool build guest sapd
-#            --component ios,inject` (the phone signer and the inject + compatibility dylibs; no host binary, no Apple
-#            file) and `oneios-tool build helpers core` (the signed arm64e oneios-init and oneios-oslog), staged as
-#            sapd-ios, lib/*.dylib, oneios-init, oneios-oslog and NOTICE, packed with `oneios-tool package archive` and
-#            zstd as sapd-kit-VERSION.tar.zst with its .sha256. It is a release of its own, sapd-kit-VERSION, uploaded
-#            after the main release; a kit that cannot be built or uploaded fails the release. --no-kit leaves it out
-#            (for a machine without the iOS toolchain and ldid).
+#   kit      the SAPD kit the phone fetches without a PC (docs/releases.md, "The SAPD kit"): `oneios-tool build kit
+#            VERSION --out FILES --work KIT`, which runs the builders the lane always ran (`build guest sapd
+#            --component ios,inject`: the phone signer and the inject + compatibility dylibs; no host binary, no
+#            Apple file; and `build helpers core`: the signed arm64e oneios-init and oneios-oslog), stages
+#            sapd-ios, lib/*.dylib, oneios-init, oneios-oslog and NOTICE, refuses an Apple file and any file that
+#            is not a signed arm64 or arm64e Mach-O for iOS, packs with `oneios-tool package archive` and zstd as
+#            sapd-kit-VERSION.tar.zst with its .sha256, and checks the archive against the stage. It is a release
+#            of its own, sapd-kit-VERSION, uploaded after the main release with the same linked changelog and a
+#            line saying the kit is host-tested only; a kit that cannot be built or uploaded fails the release.
+#            --no-kit leaves it out (for a machine without the iOS toolchain and ldid).
 # Then every .sha256 is checked, the notes are written and the release is published: a draft with every asset first,
 # then made public, which creates the tag. The tag's own CI run builds and tests again, and its release job leaves a
 # release that exists alone (the plan job's "published from a machine" check), so nothing is uploaded twice.
@@ -409,80 +412,13 @@ lane_tests() {
 }
 
 lane_kit() {
-  local k=$OUT/kit stage=$OUT/kit/stage name=sapd-kit-$VERSION
-  rm -rf "$k"; mkdir -p "$stage/lib"
+  local k=$OUT/kit
+  rm -rf "$k"
   . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
-  # The phone signer and the inject + compatibility dylibs: no host binary and, above all, no Apple file (the
-  # assets component is not selected, so nothing of Apple's is fetched or staged).
-  "$ONEIOS_TOOL" build guest sapd --component ios,inject --out "$k/sapd"
-  # The signed arm64e service manager, and the os_log helper beside it when it was built.
-  "$ONEIOS_TOOL" build helpers core "$k/helpers"
-  cp "$k/sapd/sapd-ios" "$stage/sapd-ios"
-  local d
-  for d in libhakios-mescal libhakios-store liboneios-fairplay liboneios-appleid liboneios-activation liboneios-location; do
-    [ -s "$k/sapd/lib/$d.dylib" ] || { echo "the sapd build has no lib/$d.dylib"; return 1; }
-    cp "$k/sapd/lib/$d.dylib" "$stage/lib/$d.dylib"
-  done
-  [ -s "$k/helpers/oneios-init" ] || { echo "the helpers build has no oneios-init"; return 1; }
-  cp "$k/helpers/oneios-init" "$stage/oneios-init"
-  if [ -s "$k/helpers/oneios-oslog" ]; then cp "$k/helpers/oneios-oslog" "$stage/oneios-oslog"; fi
-  cat > "$stage/NOTICE" <<EOF
-OneiOS SAPD kit $VERSION
-
-The files the OneiOS app needs to build the storefront-signing (SAPD) service add-on on the phone, without a PC.
-Nothing of Apple's is in this archive: the four files the SAP engine loads (CoreFP, CommerceKit, CommerceCore,
-CoreFP.icxs) are fetched by the phone from Apple's own update package and verified against their pinned sizes
-and SHA-256 (oneios-tool sapd kit-fetch).
-
-sapd-ios                 OneiOS's tools/sapd (MIT), a Rust port of ipatool v2.7.0's SAP engine. It links
-                         Unicorn 2.1.4 statically (GPL-2.0 for Unicorn's own code), so this binary is
-                         distributed under GPL-2.0; that is why the kit is not part of the MIT runtime package.
-lib/libhakios-mescal.dylib, lib/libhakios-store.dylib
-                         built from oosexgang/hakios-xnu-kernel components/apple-id/src (MIT for hakios's own
-                         work; APSL-2.0 where it extends XNU) with OneiOS's compile-time fixes.
-lib/liboneios-fairplay.dylib
-                         OneiOS's tools/sapd/fairplay_serve.c (MIT).
-lib/liboneios-appleid.dylib, lib/liboneios-activation.dylib, lib/liboneios-location.dylib
-                         OneiOS's tools/sapd/compat (BSD-2-Clause-Patent), ported from
-                         brunostjohn/ios-on-switch-lmao 9f681c3358.
-oneios-init, oneios-oslog
-                         OneiOS's userland/helpers (MIT).
-NOTICE                   this file.
-
-Sources: https://github.com/akshaynexus/OneiOS (tools/sapd, userland/helpers) and the pinned references in
-docs/references.md.
-EOF
-  chmod 0755 "$stage/sapd-ios" "$stage"/lib/*.dylib "$stage/oneios-init"
-  [ ! -f "$stage/oneios-oslog" ] || chmod 0755 "$stage/oneios-oslog"
-  chmod 0644 "$stage/NOTICE"
-  # Every file is a signed arm64 or arm64e Mach-O for iOS, which is what the phone's `image sapd-patch` requires.
-  local files=("$stage/sapd-ios" "$stage"/lib/*.dylib "$stage/oneios-init")
-  [ ! -f "$stage/oneios-oslog" ] || files+=("$stage/oneios-oslog")
-  "$ONEIOS_TOOL" image tweaks cdhash "${files[@]}" > "$k/cdhashes.txt" \
-    || { echo "a kit file is not a signed Mach-O"; return 1; }
-  if grep -Ev ' (arm64|arm64e) .* platform=ios ' "$k/cdhashes.txt"; then
-    echo "a kit file is not an arm64 or arm64e Mach-O for iOS (the lines above)"; return 1
-  fi
-  # The members, in a fixed order; nothing of Apple's may be among them.
-  ( cd "$stage" && find . -type f | sed 's|^\./||' | LC_ALL=C sort > "$k/members" )
-  local m
-  while read -r m; do
-    case $m in
-    sapd-home/* | CommerceKit | CommerceCore | CoreFP | CoreFP.icxs)
-      echo "the kit must not carry Apple's file $m"; return 1 ;;
-    esac
-  done < "$k/members"
-  local epoch
-  epoch=$(git -C "$ROOT" log -1 --format=%ct)
-  "$ONEIOS_TOOL" package archive "$stage" "$k/members" "$epoch" "$k/kit.tar"
-  zstd -q -19 -f -o "$OUT/files/$name.tar.zst" "$k/kit.tar"
-  ( cd "$OUT/files" && sha256sum "$name.tar.zst" > "$name.tar.zst.sha256" && sha256sum -c "$name.tar.zst.sha256" )
-  # The archive holds the stage's files and nothing else.
-  zstd -dc "$OUT/files/$name.tar.zst" | tar -t | LC_ALL=C sort > "$k/members-archive"
-  if ! diff -u "$k/members" "$k/members-archive"; then
-    echo "the kit archive's members differ from the stage (above)"; return 1
-  fi
-  echo "kit: $name.tar.zst, $(wc -l < "$k/members") files, SHA-256 $(cut -d' ' -f1 "$OUT/files/$name.tar.zst.sha256")"
+  # The whole kit build is `oneios-tool build kit`: the two builders it runs, the stage, the checks, the archive
+  # and its .sha256, and the check that the archive holds the stage's files. It ends with
+  # "kit: sapd-kit-VERSION.tar.zst, N files, SHA-256 ...". Publishing stays in this script.
+  "$ONEIOS_TOOL" build kit "$VERSION" --out "$OUT/files" --work "$k"
 }
 
 declare -A PIDS=()
@@ -536,14 +472,18 @@ for t in $(git tag --list 'v[0-9]*' --sort=-v:refname | grep -vx "v$VERSION"); d
   if git ls-remote --exit-code --tags origin "refs/tags/$t" >/dev/null 2>&1; then PREV_TAG=$t; break; fi
 done
 [ -n "$PREV_TAG" ] || echo "release: no v* tag on origin yet: notes only" >&2
+# The linked changelog every note of this release carries (AGENTS.md, "Always include a changelog with commit/PR
+# links on updates"): the header, the full-diff link and one linked line per commit since the last release tag.
+changelog() {
+  [ -n "$PREV_TAG" ] || return 0
+  echo "## Changelog since $PREV_TAG"
+  echo
+  echo "Full diff: [$PREV_TAG...v$VERSION](https://github.com/$REPO/compare/$PREV_TAG...$SHA)."
+  echo
+  git log --no-merges --format="- %s ([%h](https://github.com/$REPO/commit/%H))" "$PREV_TAG..$SHA"
+}
 {
-  if [ -n "$PREV_TAG" ]; then
-    echo "## Changelog since $PREV_TAG"
-    echo
-    echo "Full diff: [$PREV_TAG...v$VERSION](https://github.com/$REPO/compare/$PREV_TAG...$SHA)."
-    echo
-    git log --no-merges --format="- %s ([%h](https://github.com/$REPO/commit/%H))" "$PREV_TAG..$SHA"
-  fi
+  changelog
   [ "$RUNTIME" = 1 ] || echo "- **No runtime** in this release (built as \"apk only\"): it is not marked latest."
   [ "$RUNTIME" = 0 ] || [ "${METAL_RUNTIME_KIND:-}" != 624bab3 ] || echo "- **Legacy Metal runtime \`624bab3\`** in this runtime, not \`metal2vulkan-rt\` (owner-approved: \`ONEIOS_ALLOW_LEGACY_METAL=1\`)."
   [ "$RUNTIME" = 0 ] || [ -s "$OUT/metal.txt" ] || echo "- **No Metal plug-in** in this runtime (built with \`--no-metal\`): an image made with it composites on the CPU."
@@ -581,12 +521,20 @@ gh release view "$TAG" --repo "$REPO" --json url,assets --jq '.url, (.assets[] |
 echo "release: $TAG published; its CI run builds and tests again and uploads nothing"
 
 # --- The SAPD kit: a release of its own, after the main one (docs/releases.md, "The SAPD kit"). It is a
-# pre-release so that it never becomes `releases/latest`, which the app reads for the runtime package. A kit that
+# pre-release so that it never becomes `releases/latest`, which the app reads for the runtime package. Its notes
+# carry the same linked changelog as the main release, what the kit is, and that it is host-tested only. A kit that
 # cannot be uploaded fails the release, as one that could not be built did.
 if [ "$KIT" = 1 ]; then
   kit=sapd-kit-$VERSION
+  {
+    changelog
+    [ -z "$PREV_TAG" ] || echo
+    echo "The files the OneiOS app needs to build the storefront-signing (SAPD) service add-on on the phone, without a PC: sapd-ios, the inject and compatibility dylibs under lib/, the signed arm64e oneios-init and oneios-oslog, and NOTICE. It holds nothing of Apple's: the phone fetches Apple's four SAP files itself and verifies their sizes and SHA-256 (oneios-tool sapd kit-fetch). It is not part of the runtime package."
+    echo
+    echo "**Host-tested only**: this kit was built and checked on the build host (every file a signed arm64 or arm64e Mach-O for iOS, the archive checked against its stage); it was not booted on a phone for this release."
+  } > "$OUT/kit-notes.md"
   gh release create "$kit" --repo "$REPO" --prerelease --target "$SHA" --title "OneiOS SAPD kit $VERSION" \
-    --notes "The files the OneiOS app needs to build the storefront-signing (SAPD) service add-on on the phone, without a PC: sapd-ios, the inject and compatibility dylibs under lib/, the signed arm64e oneios-init and oneios-oslog, and NOTICE. It holds nothing of Apple's: the phone fetches Apple's four SAP files itself and verifies their sizes and SHA-256 (oneios-tool sapd kit-fetch). It is not part of the runtime package." \
+    --notes-file "$OUT/kit-notes.md" \
     "$OUT/files/$kit.tar.zst" "$OUT/files/$kit.tar.zst.sha256"
   have=$(gh release view "$kit" --repo "$REPO" --json assets --jq '.assets[] | "\(.name) \(.digest)"')
   for f in "$kit.tar.zst" "$kit.tar.zst.sha256"; do

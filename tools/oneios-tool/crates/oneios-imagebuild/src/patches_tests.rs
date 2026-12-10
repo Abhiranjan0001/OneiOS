@@ -88,6 +88,13 @@ fn detail_of(items: &[Item], id: &str) -> String {
     items.iter().find(|i| i.id == id).unwrap_or_else(|| panic!("no item {id}")).detail.clone()
 }
 
+/// One `xnuhost.conf` of a staged set, by its path under the stage.
+fn conf(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
 /// A stage with nothing in it: the kernel and the add-on are missing, everything that needs one of them is unknown,
 /// and nothing disables a piece.
 #[test]
@@ -265,6 +272,65 @@ fn a_kill_switch_in_the_config() {
     std::fs::write(root.join("config/xnuhost.conf"), "boot-args=oneios-appleid-compat=1\n").unwrap();
     let items = scan(&root).unwrap();
     assert_eq!(state_of(&items, "conf"), State::Applied);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A kill-switch in the image set's own `image/xnuhost.conf`, which xnuhost reads as well, is reported with its file.
+#[test]
+fn a_kill_switch_in_the_image_sets_own_conf() {
+    let root = tmp("image-conf");
+    conf(&root, "image/xnuhost.conf", "# the image set's own\nboot-args-add=oneios-fairplay=0\n");
+    let items = scan(&root).unwrap();
+    assert_eq!(state_of(&items, "conf"), State::Missing);
+    assert_eq!(detail_of(&items, "conf"), "kill-switch: oneios-fairplay=0 in image/xnuhost.conf");
+    // the other three are not named
+    for other in ["oneios-service-addon", "oneios-sapd-inject", "oneios-appleid-compat"] {
+        assert!(!detail_of(&items, "conf").contains(other), "{}", detail_of(&items, "conf"));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Kill-switches in two files at once: xnuhost's order (`image/xnuhost.conf`, the legacy overlay conf, then the
+/// session config, a later file's line replacing an earlier one's), its boot-args over boot-args-add rule, and the
+/// file each kill-switch comes from.
+#[test]
+fn kill_switches_of_two_files_follow_xnuhosts_order() {
+    let root = tmp("two-confs");
+    // two files, two switches: each named with the file it comes from
+    conf(&root, "image/xnuhost.conf", "boot-args=oneios-fairplay=0\n");
+    conf(&root, "config/xnuhost.conf", "boot-args-add=oneios-service-addon=0\n");
+    let items = scan(&root).unwrap();
+    assert_eq!(state_of(&items, "conf"), State::Missing);
+    assert_eq!(
+        detail_of(&items, "conf"),
+        "kill-switch: oneios-fairplay=0 in image/xnuhost.conf, oneios-service-addon=0 in config/xnuhost.conf"
+    );
+    // the same switch in both: the session config's boot-args line replaces the set's own
+    conf(&root, "config/xnuhost.conf", "boot-args=oneios-fairplay=1\n");
+    let items = scan(&root).unwrap();
+    assert_eq!(state_of(&items, "conf"), State::Applied);
+    assert!(detail_of(&items, "conf").contains("2 xnuhost.conf file(s)"), "{}", detail_of(&items, "conf"));
+    // boot-args wins over boot-args-add, whichever file each is in
+    conf(&root, "image/xnuhost.conf", "boot-args-add=oneios-fairplay=0\n");
+    conf(&root, "config/xnuhost.conf", "boot-args=oneios-fairplay=1\n");
+    assert_eq!(state_of(&scan(&root).unwrap(), "conf"), State::Applied);
+    // of a word given twice, the last one of boot-args counts and the first one of boot-args-add
+    conf(&root, "image/xnuhost.conf", "boot-args-add=oneios-sapd-inject=0 oneios-sapd-inject=1\n");
+    conf(&root, "config/xnuhost.conf", "boot-args=oneios-appleid-compat=0 oneios-appleid-compat=1\n");
+    let items = scan(&root).unwrap();
+    assert_eq!(state_of(&items, "conf"), State::Missing);
+    assert_eq!(detail_of(&items, "conf"), "kill-switch: oneios-sapd-inject=0 in image/xnuhost.conf");
+    // the legacy conf is read between them: its boot-args line replaces the set's own
+    conf(&root, "image/xnuhost.conf", "boot-args=oneios-fairplay=0\n");
+    conf(&root, "image/overlay/userland/xnuhost.conf", "boot-args=oneios-service-addon=0\n");
+    conf(&root, "config/xnuhost.conf", "boot-args-add=oneios-sapd-inject=0\n");
+    let items = scan(&root).unwrap();
+    assert_eq!(state_of(&items, "conf"), State::Missing);
+    assert_eq!(
+        detail_of(&items, "conf"),
+        "kill-switch: oneios-service-addon=0 in image/overlay/userland/xnuhost.conf, oneios-sapd-inject=0 in \
+         config/xnuhost.conf"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
