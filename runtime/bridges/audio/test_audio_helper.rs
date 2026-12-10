@@ -60,8 +60,6 @@ enum Hal {
 
 /// The fake's knobs and what it saw (C: its statics).
 struct Knobs {
-    /// the server's rate against the producer's clock
-    dac_ppm: f64,
     /// a new track takes nothing for this long after it is filled
     dac_stall_s: f64,
     dac_pull: i32,
@@ -103,7 +101,6 @@ struct Knobs {
 impl Knobs {
     fn base() -> Self {
         Self {
-            dac_ppm: 0.0,
             dac_stall_s: 0.0,
             dac_pull: 1600,
             dac_burst: 1600,
@@ -216,11 +213,9 @@ impl FakeStream {
     /// The server: once filled to the buffer size and after the stall, a pull every pull period on its own clock. An
     /// MMAP stream's reader instead runs from the start: a burst every burst period.
     fn server(self: Arc<FakeStream>) {
-        let (ppm, stall) = {
-            let k = self.fake.k();
-            (k.dac_ppm, k.dac_stall_s)
-        };
-        let period = f64::from(self.pull) / f64::from(self.rate) / (1.0 + ppm / 1e6);
+        let stall = self.fake.k().dac_stall_s;
+        // The DAC is the nominal-rate clock. Player applies the full relative drift to the guest alone.
+        let period = f64::from(self.pull) / f64::from(self.rate);
         if !self.mmap {
             // AudioFlinger's start threshold: the buffer filled once
             loop {
@@ -759,7 +754,7 @@ fn latency_case(p: &mut Player, name: &str, pull: i32, burst: i32) -> Stages {
     eprintln!("-- latency: server pulls {pull} frames, burst {burst}");
     {
         let mut k = fake.k();
-        (k.dac_pull, k.dac_burst, k.dac_ppm, k.dac_stall_s) = (pull, burst, 0.0, 0.0);
+        (k.dac_pull, k.dac_burst, k.dac_stall_s) = (pull, burst, 0.0);
     }
     let run = Run::up(&fake, "60");
     fake.reset_late();
@@ -869,7 +864,6 @@ fn audio_helper() {
     // allowed gets AAudio's own fallback, a mixer track, which is kept (one open).
     let run = Run::up(&fake, "0");
     let opens_before = k().out_opens;
-    k().dac_ppm = 0.0;
     speaker_case(&mut p, &run, 0.0);
     // The host's media index on the speaker went to its maximum at the first open (and stays there for the run).
     assert!(k().media_index == 15 && k().media_sets == 1 && k().media_bad == 0);
@@ -879,9 +873,7 @@ fn audio_helper() {
         let r = run.helper.ring();
         assert!(r.out_path == OutPath::Legacy && !r.continuous && r.target_ms == 20);
     }
-    k().dac_ppm = 2000.0;
-    speaker_case(&mut p, &run, -2000.0); // the server 2000 ppm fast: the guest is slow against it
-    k().dac_ppm = -2000.0;
+    speaker_case(&mut p, &run, -2000.0);
     speaker_case(&mut p, &run, 2000.0);
     // The microphone: about a second of 240-frame periods comes back, in order.
     run.header(AU_START, false, 1, 48000);
@@ -925,7 +917,7 @@ fn audio_helper() {
     // 2. Linger: a START soon after a STOP takes the open stream (no new open, no stall); the stream closes after the
     // silence.
     eprintln!("-- linger 1 s; the new track stalls 200 ms");
-    (k().dac_ppm, k().dac_stall_s) = (0.0, 0.2);
+    k().dac_stall_s = 0.2;
     let run = Run::up(&fake, "1");
     fake.reset_late();
     run.header(AU_START, true, 2, 48000);
@@ -1082,7 +1074,6 @@ fn audio_helper() {
     k().hal = Hal::MmapExclusive;
     let run = Run::up(&fake, "0");
     let opens = k().out_opens;
-    k().dac_ppm = 0.0;
     speaker_case(&mut p, &run, 0.0);
     let last = fake.last_out();
     assert!(
@@ -1095,11 +1086,8 @@ fn audio_helper() {
         let r = run.helper.ring();
         assert!(r.out_path == OutPath::MmapExclusive && r.continuous && r.target_ms == 5);
     }
-    k().dac_ppm = 2000.0;
     speaker_case(&mut p, &run, -2000.0);
-    k().dac_ppm = -2000.0;
     speaker_case(&mut p, &run, 2000.0);
-    k().dac_ppm = 0.0;
     run.down();
     let mmap_x = latency_case(&mut p, "MMAP exclusive, burst 192", 1600, 1600);
     if fake.host_on_time("the MMAP latency bounds") {
