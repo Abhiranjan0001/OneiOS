@@ -986,6 +986,31 @@ A cycle takes one phone lock (`out/phone.lock` of the main checkout, also from a
 another cycle holds it. That lock is this tool's own: **the coordinator's `phone-lock.sh` is still the lock between
 agents** until the two are one.
 
+### Apple ID sign-in: check the runtime, kernel, and boot add-on
+
+A normal local runtime build packages the Apple ID compatibility shim in the boot add-on. The shim
+is enabled by default **when the add-on is loaded, the selected guest kernel includes hosted patch 0124,
+and the shim is present**. This is not proof that an Apple account can sign in. The standard runtime
+does not include standalone `sapd-ios`, the separate FairPlay userspace bridge, or Apple's assets.
+[Guest build and troubleshooting details](sapd.md).
+
+1. **Check the artifact, not just the build output.** In the runtime archive's boot add-on CDHash list,
+   look for `addons/liboneios-appleid.dylib`. Use `kernel/gpuaddon.cdhashes` for 24A446 or
+   `kernel/24B156/gpuaddon.cdhashes` for 24B156. A prebuilt Metal directory may not contain the same shims.
+2. **Check what the phone actually booted.** Install the intended OneiOS runtime and use **Update the kernel**
+   for that image's exact iOS build, then start a fresh guest session. `oneios-tool phone status` and
+   `oneios-tool phone image-check` can check the staged versions and files. An image-specific
+   `kernel.kc.gpuaddon` takes precedence over the runtime fallback; if present, verify that it came from
+   the intended build before changing it. Do not replace the Data seed to troubleshoot sign-in.
+3. **Check the switches.** In OneOS Switches or `oneios-tool phone conf show`, check for saved overrides
+   `oneios-appleid-compat=0` or `sheng-gpu-addon=0`. If you intended to test the release defaults, remove
+   just those overrides and restart the guest. Do not change the device identity or disable security checks.
+4. **Separate loading from sign-in.** In the fresh session log, check the guest build and the boot add-on
+   load result first. Then test ordinary sign-in with your own account and its normal Apple verification.
+   If Apple's web sign-in fails too, address the account or network problem there first. If only OneiOS
+   fails, record the exact error, app/runtime/kernel and guest build versions, and the relevant log lines.
+   Redact credentials, verification codes, account identifiers, device identifiers, and tokens before sharing.
+
 ### The same by hand (when the CLI fails or lacks a command)
 
 What the area agents followed to try a build in a real session (bringup, 2026-11-12; every command was run). The
