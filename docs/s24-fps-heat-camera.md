@@ -94,14 +94,16 @@ the DPU scanning out the render server's own surfaces. Ours, in three steps:
    allocate its framebuffer surfaces from that pool (IOSurface backing in the virtio GPU path) and the helper to hold a
    buffer until the guest's next swap retires it. Larger; only after 2 is measured.
 
-For native-resolution **DRM Takeover**, start xnuhost with `ONEIOS_DRM_IMPORT_CHECK=1` to test a different route
-(one check on the first eligible scanout). The runtime creates a temporary DMA-BUF over that scanout's guest pages,
-imports it as linear XRGB8888, and runs KMS `ATOMIC_TEST_ONLY` with the actual plane configuration, including both
-SSPPs on split panels. It then removes the temporary framebuffer and closes the GEM handle and DMA-BUF.
-Look for `display: DRM PRIME import check:` in xnuhost's log. A pass validates that layout and plane combination,
-not buffer lifetime, producer fences, or phone performance. It does not present the imported buffer; guest pages may
-be reused after the current flush ACK. The current copy, resolution, display pacing, and return path stay unchanged.
-Leave the variable unset for normal runs (including FPS benchmarks). No phone result yet.
+An experimental **DRM Takeover GPU copy** is separate from the Android layer path above. Set
+`display-drm-gpu-blit=1` in `xnuhost.conf` to try it on atomic KMS at native resolution. It imports the linear guest scanout and the
+existing KMS dumb buffer through DMA-BUF, transfers only dirty regions on a Qualcomm Vulkan queue, and waits for the
+GPU before allowing either the guest to reuse the source or KMS to display the destination. It doesn't change the
+panel mode, refresh rate, pixel layout, or dual-SSPP geometry. The transfer requires Vulkan DMA-BUF buffer import and
+KMS PRIME export. Unsupported drivers, buffers, and geometries use the old CPU copy; non-atomic modes and sessions
+which hit a flip watchdog retirement do not use the GPU path. While enabled, the DRM worker does not acknowledge a
+guest flush at mailbox enqueue, even when it falls back to a CPU copy. Set it back to `0` to restore existing
+behavior, including any configured early ACK. A device run must show nonzero `GPU copied` bytes in
+`display: drm damage` before claiming acceleration. No phone result yet.
 
 Steps 2 and 3 get a switch of their own (`display-zero-copy=0|1`) when they are code; step 1's is `display-present`.
 Measure step 1 first (a boot with `ahb` against one with `window`): if the helper's share of a core and its copy time

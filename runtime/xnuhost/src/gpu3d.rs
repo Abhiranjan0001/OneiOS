@@ -433,9 +433,9 @@ pub fn udmabuf(ram_fd: RawFd, ram_phys: u64, ram_size: u64, entries: &[Entry]) -
     Ok(chunks.pop().unwrap().fd)
 }
 
-/// One bounded attempt for KMS validation. Unlike the renderer's general importer this must not reduce the
+/// Attempt one DMA-BUF for the DRM GPU copy. Unlike the renderer's general importer this must not reduce the
 /// process-wide chunk limit on ENOMEM; its failure has no bearing on the existing GPU or CPU copy paths.
-pub(crate) fn udmabuf_for_scanout_check(
+pub(crate) fn udmabuf_for_scanout(
     ram_fd: RawFd,
     ram_phys: u64,
     ram_size: u64,

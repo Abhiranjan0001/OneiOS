@@ -17,6 +17,7 @@ build = "build.rs"
 path = "src/lib.rs"
 
 [dependencies]
+ash = "0.38"
 libc.workspace = true
 xh-core.workspace = true
 xnuhost-abi.workspace = true
