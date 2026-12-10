@@ -15,6 +15,7 @@ pub mod devices;
 pub mod host;
 pub mod hw;
 pub mod identity;
+mod idroid;
 mod install_ipa;
 pub mod kb;
 pub mod local;
@@ -47,6 +48,8 @@ pub struct Cli {
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Open an already installed iDroid app through Android (not a OneiOS session)
+    Idroid,
     /// Install a signed IPA on an explicitly selected, already paired iOS device, using ideviceinstaller
     InstallIpa {
         /// Path to a local .ipa archive
@@ -623,6 +626,7 @@ fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
 pub fn main(cli: Cli) -> i32 {
     let serial = cli.serial.as_deref();
     let result = match cli.command {
+        Command::Idroid => Adb::connect(serial).and_then(|adb| idroid::launch(&adb)),
         Command::InstallIpa { ipa, ios_udid } => {
             if serial.is_some() {
                 Err(anyhow::anyhow!("install-ipa does not use --serial; choose the paired iOS target with --ios-udid"))
@@ -878,6 +882,13 @@ mod cli_tests {
     struct TestPhoneCli {
         #[command(flatten)]
         cli: Cli,
+    }
+
+    #[test]
+    fn phone_idroid_uses_the_standard_phone_serial() {
+        let parsed = TestPhoneCli::try_parse_from(["phone", "idroid", "--serial", "TEST"]).unwrap();
+        assert_eq!(parsed.cli.serial.as_deref(), Some("TEST"));
+        assert!(matches!(parsed.cli.command, Command::Idroid));
     }
 
     #[test]

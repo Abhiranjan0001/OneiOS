@@ -2358,6 +2358,12 @@ release's asset), `stage image`, `sums`, `image-check`, `switch`, `log --follow 
 gzip stream and broke twice (below, "The copy that goes on"); the copy in chunks that replaced it **has not run
 on the phone**. `scripts/phone/stage.sh` stays until they have.
 
+`oneios-tool phone idroid` opens a separately installed [iDroid](https://github.com/tiann/iDroid)
+through the normal Android launcher for the current Android user, on the same adb target selected by
+the rest of `phone`. It does not install anything, change Android settings, grant permissions, or start
+a OneiOS Takeover session. Finish setup and use iDroid's own guest controls in its app. OneiOS's runtime,
+staged images, and session commands are not shared with iDroid. No hardware test yet.
+
 ```sh
 oneios-tool phone install-ipa FILE.ipa --ios-udid UDID  # host ideviceinstaller from PATH; installs a signed, provisioned app on an already paired USB iOS device, not via ADB (docs/building.md)
 oneios-tool phone status                      # root, the host phone, the installed app, Treble standalone mode/slot/live xnuhost pid, the session, the boot screen's step, `oneios_root.sh status` (when staged; Treble log summary otherwise); a retained PID file alone is not live (read only)

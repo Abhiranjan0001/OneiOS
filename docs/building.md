@@ -915,6 +915,11 @@ upgrade preparation with a pre-upgrade Data store are separate checks.
 
 ### Test cycle on the phone
 
+When Android is active, `oneios-tool phone --serial SERIAL idroid` can open a separately installed
+[iDroid](https://github.com/tiann/iDroid) app. This requires ordinary authorized adb access, not root.
+Installation and first-run setup are handled separately in Android/iDroid; this command does not stage
+a OneiOS guest or select iDroid as an xnuhost backend.
+
 **Phone and app work goes through `oneios-tool`** (`phone`, `app`, `cycle`; `tools/oneios-tool/README.md` has every
 option). Use adb, the shell scripts or other tools directly only when the CLI fails or lacks the command, then say
 so and fix or extend the CLI. **The CLI has not run on the real phone yet** (written and tested against a stand-in
