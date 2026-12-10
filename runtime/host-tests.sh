@@ -88,6 +88,10 @@ summary() {
 }
 
 suite() {
+  # The Mac wrapper already ran this fixture outside its capability-limited root container.
+  if [ "${PREBUILT:-0}:${RETURN_CHORD_ON_HOST:-0}" != 1:1 ]; then
+    part return-chord sh runtime/tests/return-chord.sh
+  fi
   part workspace sh -c 'cd runtime && cargo test --workspace --locked'
   part lint sh -c 'cd runtime && cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings'
   if ndk_ok; then part lint-android sh -c 'cd runtime && cargo clippy --workspace --all-targets --locked --target aarch64-linux-android -- -D warnings'; fi
@@ -186,6 +190,10 @@ if [ ! -f "$KERNEL" ] || [ "${1:-}" = --kernel ]; then
 fi
 ndk_ok || { echo "host-tests: no NDK (NDK=...)" >&2; exit 1; }
 
+# Exercise the fixture as the Mac user; the Linux container only gets CAP_SETFCAP.
+part return-chord sh runtime/tests/return-chord.sh
+case "${results[*]}" in *FAIL*) summary; exit 1 ;; esac
+
 # The Android parts the Linux tests use (check-arm64 boots the static xnuhost; the test kernel and the task stub are
 # bare-metal Rust, objcopied with the NDK's llvm-objcopy): built here, so the container needs no NDK. The container's
 # own cargo builds the host tests into a target dir of its own (a Linux one, never the Mac's).
@@ -199,14 +207,13 @@ part android-build sh -c '
   cargo run --quiet --locked -p xnuloader --bin mkkernel -- "$2/testkernel.elf" "$2/kernel.kc" "$2/os.img"' \
   sh "$PREBUILT_XNUHOST" "$PREBUILT_IMAGE"
 case "${results[*]}" in *FAIL*) summary; exit 1 ;; esac
-results=()
 
 container run --rm --progress none --cap-drop ALL --cap-add SETFCAP --kernel "$KERNEL" --cpus "$JOBS" --memory "$MEMORY" -e JOBS="$JOBS" -e STRICT=1 -e PREBUILT=1 \
-  -e CARGO_TARGET_DIR="$ROOT/runtime/target/host-tests-linux" -v "$ROOT:$ROOT" -w "$ROOT" "$IMAGE" runtime/host-tests.sh --suite
+  -e RETURN_CHORD_ON_HOST=1 -e CARGO_TARGET_DIR="$ROOT/runtime/target/host-tests-linux" -v "$ROOT:$ROOT" -w "$ROOT" "$IMAGE" runtime/host-tests.sh --suite
 inside=$?
 part links runtime/package/elf-check-test.sh
 part package runtime/package/test.sh
-echo "==== host tests (macOS: runtime/package/elf-check-test.sh, runtime/package/test.sh)"
+echo "==== host tests (macOS: return-chord, runtime/package/elf-check-test.sh, runtime/package/test.sh)"
 for r in "${results[@]}"; do echo "  $r"; done
 case "${results[*]}" in *FAIL*) exit 1 ;; esac
 exit $inside
