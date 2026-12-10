@@ -2,10 +2,10 @@
 # Build, check and publish a OneiOS release from this machine, without waiting for GitHub Actions: the runtime
 # package, the phone's oneios-tool and the OneOS APK, the same files and checks as .github/workflows/release.yml.
 #   scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal]
-#            [--metal-amd-dir DIR | --no-metal-amd]
+#            [--metal-amd-dir DIR | --no-metal-amd] [--no-kit]
 #   scripts/bg.sh release scripts/release/release.sh 0.1.14     (it takes 10-20 minutes: run it in tmux)
 # VERSION is N.N.N or N.N.N-suffix; the release is the tag vVERSION, made at HEAD (which must be on origin/main).
-# Three lanes run at the same time, each with its log in out/release-local/VERSION/logs/:
+# Four lanes run at the same time, each with its log in out/release-local/VERSION/logs/:
 #   runtime  the Metal plug-in, the capture plug-in, and the four compatibility dylibs built from HEAD (`oneios-tool build guest
 #            metal|camera|compat` with output in OUT/guest, its work in out/metal, about 7 minutes after the first),
 #            and again for each other iOS build of METAL_TARGETS (iPhone18,2 24B156: OUT/guest-24B156, the same capture
@@ -25,6 +25,16 @@
 #            ./gradlew test assembleFullDebug signed with secrets/oneios-debug.keystore, .github/scripts/check-apk.sh,
 #            and the APK's signer must be that key;
 #   tests    .github/scripts/check-tracked-files.sh, .github/scripts/check-invariants.sh and the host tests CI runs (each in its own temporary folder).
+#   kit      the SAPD kit the phone fetches without a PC (docs/releases.md, "The SAPD kit"): `oneios-tool build kit
+#            VERSION --out FILES --work KIT`, which runs the builders the lane always ran (`build guest sapd
+#            --component ios,inject`: the phone signer and the inject + compatibility dylibs; no host binary, no
+#            Apple file; and `build helpers core`: the signed arm64e oneios-init and oneios-oslog), stages
+#            sapd-ios, lib/*.dylib, oneios-init, oneios-oslog and NOTICE, refuses an Apple file and any file that
+#            is not a signed arm64 or arm64e Mach-O for iOS, packs with `oneios-tool package archive` and zstd as
+#            sapd-kit-VERSION.tar.zst with its .sha256, and checks the archive against the stage. It is a release
+#            of its own, sapd-kit-VERSION, uploaded after the main release with the same linked changelog and a
+#            line saying the kit is host-tested only; a kit that cannot be built or uploaded fails the release.
+#            --no-kit leaves it out (for a machine without the iOS toolchain and ldid).
 # Then every .sha256 is checked, the notes are written and the release is published: a draft with every asset first,
 # then made public, which creates the tag. The tag's own CI run builds and tests again, and its release job leaves a
 # release that exists alone (the plan job's "published from a machine" check), so nothing is uploaded twice.
@@ -48,7 +58,8 @@
 # so an APK from here and one from CI install over each other (docs/releases.md, "The debug key").
 # Needs: gh (logged in), git, zstd, keytool, the Android SDK's build-tools 37.0.0 (ANDROID_HOME, or ~/Android/Sdk),
 # the NDK runtime/package.sh pins, Rust with aarch64-linux-android, JDK 21, external/virglrenderer
-# (scripts/setup/get-references.sh virglrenderer).
+# (scripts/setup/get-references.sh virglrenderer); the kit lane also needs the iOS cross toolchain, ldid and
+# codesign_allocate (scripts/setup/ios-toolchain.sh), or --no-kit.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$ROOT"
@@ -57,7 +68,7 @@ FORK_REPO=akshaynexus/OneOS
 KEYSTORE=$ROOT/secrets/oneios-debug.keystore
 die() { echo "release: $*" >&2; exit 1; }
 
-VERSION= PUBLISH=1 RUNTIME=1 APK=1 TESTS=1 METAL=build METAL_RT=rt METAL_FROM= METAL_MORE_FROM= METAL_AMD=build METAL_AMD_FROM=
+VERSION= PUBLISH=1 RUNTIME=1 APK=1 TESTS=1 KIT=1 METAL=build METAL_RT=rt METAL_FROM= METAL_MORE_FROM= METAL_AMD=build METAL_AMD_FROM=
 # The iOS builds the Metal plug-in is built for: the default first (lib/guest/), then each other (lib/guest/<build>/;
 # userland/metal/hooks/<device>-<build>.json).
 METAL_TARGETS=("iPhone18,2 24A446" "iPhone18,2 24B156")
@@ -78,6 +89,7 @@ for a in "$@"; do
   --runtime-only) APK=0 ;;
   --apk-only) RUNTIME=0 ;;
   --skip-tests) TESTS=0 ;;
+  --no-kit) KIT=0 ;;
   -*) die "unknown option $a" ;;
   *) [ -z "$VERSION" ] || die "one VERSION only"; VERSION=${a#v} ;;
   esac
@@ -102,7 +114,7 @@ if [ "$METAL" = dir ]; then
   [ -f "$METAL_FROM/NativeAdrenoMetal.bundle/NativeAdrenoMetal" ] || die "--metal-dir $METAL_FROM holds no NativeAdrenoMetal.bundle"
 fi
 [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.]*)?$ ]] \
-  || die "usage: scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal] [--metal-amd-dir DIR | --no-metal-amd]"
+  || die "usage: scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal] [--metal-amd-dir DIR | --no-metal-amd] [--no-kit]"
 [ "$RUNTIME$APK" != 00 ] || die "--runtime-only and --apk-only together build nothing"
 [ "$RUNTIME" != 0 ] || echo "auth add-on: SKIPPED runtime shims and kernel patches (--apk-only explicitly selected)"
 # Refuse silent downgrades from metal2vulkan-rt back to legacy 624bab3 (default since v0.1.38; v0.1.37 downgraded by mistake).
@@ -142,6 +154,10 @@ if [ "$PUBLISH" = 1 ]; then
   gh auth status > /dev/null 2>&1 || die "gh is not logged in"
   ! gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1 || die "release $TAG exists already"
   ! git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null || die "tag $TAG exists on origin already"
+  if [ "$KIT" = 1 ]; then
+    ! gh release view "sapd-kit-$VERSION" --repo "$REPO" > /dev/null 2>&1 \
+      || die "release sapd-kit-$VERSION exists already (--no-kit leaves the kit out)"
+  fi
 fi
 SDK=
 for d in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Android/Sdk" "$HOME/Library/Android/sdk"; do
@@ -395,6 +411,16 @@ lane_tests() {
   for t in $(git ls-files '*/tests/host.sh' | grep -v '^kernel/'); do echo "== $t"; "$t"; done
 }
 
+lane_kit() {
+  local k=$OUT/kit
+  rm -rf "$k"
+  . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
+  # The whole kit build is `oneios-tool build kit`: the two builders it runs, the stage, the checks, the archive
+  # and its .sha256, and the check that the archive holds the stage's files. It ends with
+  # "kit: sapd-kit-VERSION.tar.zst, N files, SHA-256 ...". Publishing stays in this script.
+  "$ONEIOS_TOOL" build kit "$VERSION" --out "$OUT/files" --work "$k"
+}
+
 declare -A PIDS=()
 # Each lane with job control on (set -m): without it bash starts a background command with SIGINT and SIGQUIT
 # ignored, every process of the lane inherits that, and the fork's OneiosScriptTest (xnuhost's stand-in must not ignore
@@ -413,6 +439,7 @@ start() {
 [ "$RUNTIME" = 0 ] || start runtime
 [ "$APK" = 0 ] || start apk
 [ "$TESTS" = 0 ] || start tests
+[ "$KIT" = 0 ] || start kit
 trap 'kill "${PIDS[@]}" 2>/dev/null || true' INT TERM
 failed=()
 for n in "${!PIDS[@]}"; do
@@ -445,18 +472,32 @@ for t in $(git tag --list 'v[0-9]*' --sort=-v:refname | grep -vx "v$VERSION"); d
   if git ls-remote --exit-code --tags origin "refs/tags/$t" >/dev/null 2>&1; then PREV_TAG=$t; break; fi
 done
 [ -n "$PREV_TAG" ] || echo "release: no v* tag on origin yet: notes only" >&2
+# The linked changelog every note of this release carries (AGENTS.md, "Always include a changelog with commit/PR
+# links on updates"): the header, the full-diff link and one linked line per commit since the last release tag.
+changelog() {
+  [ -n "$PREV_TAG" ] || return 0
+  echo "## Changelog since $PREV_TAG"
+  echo
+  echo "Full diff: [$PREV_TAG...v$VERSION](https://github.com/$REPO/compare/$PREV_TAG...$SHA)."
+  echo
+  # One line per commit, linked to the commit, and to the pull request when the subject names one ("(#NNN)").
+  # The fields are separated by the unit separator so a subject may hold any printable character.
+  git log --no-merges --format="%s%x1f%H%x1f%h" "$PREV_TAG..$SHA" |
+    while IFS=$'\x1f' read -r subject full short; do
+      pr=""
+      case $subject in
+        *"(#"*) pr=${subject##*"(#"}; pr=${pr%%")"*}; pr=" ([#$pr](https://github.com/$REPO/pull/$pr))" ;;
+      esac
+      echo "- $subject ([$short](https://github.com/$REPO/commit/$full))$pr"
+    done
+}
 {
-  if [ -n "$PREV_TAG" ]; then
-    echo "## Changelog since $PREV_TAG"
-    echo
-    echo "Full diff: [$PREV_TAG...v$VERSION](https://github.com/$REPO/compare/$PREV_TAG...$SHA)."
-    echo
-    git log --no-merges --format="- %s ([%h](https://github.com/$REPO/commit/%H))" "$PREV_TAG..$SHA"
-  fi
+  changelog
   [ "$RUNTIME" = 1 ] || echo "- **No runtime** in this release (built as \"apk only\"): it is not marked latest."
   [ "$RUNTIME" = 0 ] || [ "${METAL_RUNTIME_KIND:-}" != 624bab3 ] || echo "- **Legacy Metal runtime \`624bab3\`** in this runtime, not \`metal2vulkan-rt\` (owner-approved: \`ONEIOS_ALLOW_LEGACY_METAL=1\`)."
   [ "$RUNTIME" = 0 ] || [ -s "$OUT/metal.txt" ] || echo "- **No Metal plug-in** in this runtime (built with \`--no-metal\`): an image made with it composites on the CPU."
   [ "$APK" = 1 ] || echo "- **No APK** in this release (built as \"runtime only\")."
+  [ "$KIT" = 1 ] || echo "- **No SAPD kit** for this version (built with \`--no-kit\`): the phone cannot fetch the SAPD kit of $VERSION."
   if [ "$APK" = 1 ]; then
     printf '\nOneOS APK: versionName **%s**, versionCode **%s**.\n' "$APK_NAME" "$APK_CODE"
   fi
@@ -487,3 +528,30 @@ git fetch -q origin "refs/tags/$TAG:refs/tags/$TAG"
 [ "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$SHA" ] || die "tag $TAG is not at $SHA"
 gh release view "$TAG" --repo "$REPO" --json url,assets --jq '.url, (.assets[] | "  \(.name) \(.size)")'
 echo "release: $TAG published; its CI run builds and tests again and uploads nothing"
+
+# --- The SAPD kit: a release of its own, after the main one (docs/releases.md, "The SAPD kit"). It is a
+# pre-release so that it never becomes `releases/latest`, which the app reads for the runtime package. Its notes
+# carry the same linked changelog as the main release, what the kit is, and that it is host-tested only. A kit that
+# cannot be uploaded fails the release, as one that could not be built did.
+if [ "$KIT" = 1 ]; then
+  kit=sapd-kit-$VERSION
+  {
+    changelog
+    [ -z "$PREV_TAG" ] || echo
+    echo "The files the OneiOS app needs to build the storefront-signing (SAPD) service add-on on the phone, without a PC: sapd-ios, the inject and compatibility dylibs under lib/, the signed arm64e oneios-init and oneios-oslog, and NOTICE. It holds nothing of Apple's: the phone fetches Apple's four SAP files itself and verifies their sizes and SHA-256 (oneios-tool sapd kit-fetch). It is not part of the runtime package."
+    echo
+    echo "**Host-tested only**: this kit was built and checked on the build host (every file a signed arm64 or arm64e Mach-O for iOS, the archive checked against its stage); it was not booted on a phone for this release."
+    echo
+    echo "The categorised changelog of the release this kit belongs to, with what was phone-booted and what was not, is in the notes of [v$VERSION](https://github.com/$REPO/releases/tag/v$VERSION)."
+  } > "$OUT/kit-notes.md"
+  gh release create "$kit" --repo "$REPO" --prerelease --target "$SHA" --title "OneiOS SAPD kit $VERSION" \
+    --notes-file "$OUT/kit-notes.md" \
+    "$OUT/files/$kit.tar.zst" "$OUT/files/$kit.tar.zst.sha256"
+  have=$(gh release view "$kit" --repo "$REPO" --json assets --jq '.assets[] | "\(.name) \(.digest)"')
+  for f in "$kit.tar.zst" "$kit.tar.zst.sha256"; do
+    want="sha256:$(sha256sum "$OUT/files/$f" | cut -d' ' -f1)"
+    [ "$(awk -v n="$f" '$1 == n { print $2 }' <<< "$have")" = "$want" ] || die "$f on $kit is not the file built here"
+  done
+  gh release view "$kit" --repo "$REPO" --json url,assets --jq '.url, (.assets[] | "  \(.name) \(.size)")'
+  echo "release: $kit published; SHA-256 $(cut -d' ' -f1 "$OUT/files/$kit.tar.zst.sha256")"
+fi

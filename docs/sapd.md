@@ -147,6 +147,22 @@ other seed services remain visible and Apple's launchd cache is untouched. Servi
 (`oneios-service-addon=0` disables them), and `--disable-sapd` stages sapd without its enabled marker. The phone
 boot must prove the mounts, signatures, and listener; this migration was host-tested only.
 
+On the phone the same add-on is assembled by `oneios-tool image sapd-place --stage STAGE --out DIR --kit KITDIR`
+(`oneios-imagebuild/src/sapdplace.rs`): `KITDIR` is an `out/sapd`-shaped folder plus the signed arm64e
+`oneios-init` (and `oneios-oslog` beside it when there is one), verified by `verify_materials`, and packed by the
+same `service_addon_files` the PC path uses, so an existing sidecar keeps its Metal, camera and unrelated service
+members. A set that has no sidecar of its own starts from the staged runtime's add-on
+(`runtime/kernel/<build>/gpuaddon`, else `runtime/kernel/gpuaddon`, with xnuhost's `oneios-target` rule), so the
+placed sidecar does not hide the runtime's Metal plug-in, capture plug-in and compatibility dylibs once it wins at
+boot; an add-on whose plug-ins name another build is left out, as xnuhost leaves it out, and one that cannot be
+read is refused.
+It writes only `DIR/kernel.kc.gpuaddon`, `DIR/owner-trust.json` (the set's, with the add-on's CDHashes)
+and `DIR/manifest.json`, which the app's root script moves into `image/`. One difference from `sapd-patch
+--addon`: `addons/libhakios-store.dylib` is packed as well, so hosted 0031 mounts the store library at
+`/System/Library/Extensions/` beside the Mescal library and the four `liboneios-*` dylibs (an older add-on's copy
+of that path is replaced, never doubled). Apple's four asset files stay in the service tree only and are never
+copied under `addons/`.
+
 **Loading the Mescal hook and FairPlay fast-fail stub on the addon path (hosted patch 0124).** The addon path
 never edits Apple's launchd cache, so hosted patch **0124** adds `DYLD_INSERT_LIBRARIES` at exec time in the
 kernel instead and marks the gated image `CS_GET_TASK_ALLOW` (clearing `CS_RESTRICT`) so dyld honours the
@@ -275,6 +291,12 @@ The direct Cargo fallback (no `SAPD_UNICORN_LIB`) passed the same 20 unit tests.
 boot (the Mac drives the phone).
 
 ### What a staged boot on the phone must show
+
+Before a boot, `oneios-tool image patches --stage /data/local/tmp/oneios` says what is staged: `sapd-service`
+(the add-on's `oneios/services.d/sapd.conf`, `oneios/enabled/sapd`, `oneios/bin/oneios-init` and
+`oneios/sapd/sapd-ios`), `sapd-mescal` (`addons/libhakios-mescal.dylib` and `addons/libhakios-store.dylib`),
+`sapd-assets` (the four Apple files under the add-on's `sapd-home` path; `unknown` while the service itself is
+absent) and `conf` (a `oneios-sapd-inject=0` or `oneios-service-addon=0` kill-switch in `config/xnuhost.conf`).
 
 From `phone log --save FILE` (xnuhost.log; the `guest …` lines) and `phone pull-log` (iOS os_log) once the
 kit is staged — on the addon path via the `--addon` step, or in a seed via `--patch-sapd`:

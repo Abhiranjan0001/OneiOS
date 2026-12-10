@@ -59,6 +59,12 @@ so the boot check is the existing one, from a session's log (`oneios-tool corefp
 report free of `fairplayd`'s `error = 3` and the lockdownd/accountsd hang. The kit's own files are only read by
 a tool that asks for them.
 
+`oneios-tool image patches --stage /data/local/tmp/oneios` reports the same three facts without a boot:
+`kernel-fairplay` (the staged `image/kernel.kc` names `oneios-fairplay`), `shim-fairplay`
+(`addons/liboneios-fairplay.dylib` is in the add-on in play and, for the image set's own sidecar, its CDHash is
+in `overlay/userland/owner-trust.json`) and `corefp-kit` (`image/manifest.json` lists entries under
+`overlay/userland/corefp/` and those files are staged).
+
 ## Tested, and not
 
 Host-tested (`cargo test -p oneios-corefp`, and the app's

@@ -1,8 +1,8 @@
 # oneios-tool: OneiOS's host tools in Rust
 
-`oneios-tool build all --profile 24B156` runs the complete fetch, kernel, guest, helper, runtime-package and image
-flow with shared caches and full available-CPU parallelism. `oneios-tool build --help` also lists every standalone
-fetch, kernel, runtime, guest, image, package, and helper builder.
+`oneios-tool build all --profile 24B156` runs the complete fetch, kernel, guest, helper, runtime-package, SAPD-kit
+and image flow with shared caches and full available-CPU parallelism. `oneios-tool build --help` also lists every
+standalone fetch, kernel, runtime, guest, image, package, helper and kit builder.
 `build --progress json` emits `@@BUILD_PROGRESS ` records on stderr for the desktop GUI and other clients.
 Builds emit phase changes, completed units, measured units per second, and a phase ETA when available.
 The guest builder uses
@@ -153,6 +153,59 @@ The help text is clap's now (`--help`); `image`'s old usage text is still what a
 The code is `oneios-common/src/job.rs`: the thread count, the nice value, and what a request of `serve` adds (its
 stop, its progress, its temporary files, the heat and battery limits). A command that runs alone sees none of the
 latter: every check is one atomic load.
+
+## build kit: the SAPD kit release archive (2026-12-10)
+
+`oneios-tool build kit VERSION [--out DIR] [--work DIR] [--sapd DIR] [--helpers DIR] [--jobs N]` builds, checks and
+packs the SAPD kit the phone fetches without a PC (docs/releases.md, "The SAPD kit"): `sapd-kit-<VERSION>.tar.zst`
+and its `.sha256` in `--out` (default `out/kit/<VERSION>`), with the builders' output, the stage, the members list
+and the tar in `--work` (default `<out>/work`).
+
+```sh
+oneios-tool build kit 0.1.14 --out out/release-local/0.1.14/files --work out/release-local/0.1.14/kit
+# [   0s] kit sapd
+# [   0s] kit helpers
+# [   0s] kit stage
+# [   0s] kit check
+# [   0s] kit pack
+# [   0s] kit verify
+# kit: sapd-kit-0.1.14.tar.zst, 10 files, SHA-256 <hex>
+```
+
+What it does, in order:
+
+1. **The two builders, as they always ran.** `build guest sapd --component ios,inject` (the phone signer and the
+   inject and compatibility dylibs; no host binary and, above all, no Apple asset) into `WORK/sapd`, then
+   `build helpers core` (the signed arm64e `oneios-init` and `oneios-oslog`) into `WORK/helpers`. Both are this
+   executable, with the same `--jobs` and progress mode `build all` gives its lanes, so their phase, speed and ETA
+   records reach whoever watches this command. `--sapd DIR` and `--helpers DIR` take the output of an earlier build
+   of those two instead of building them again.
+2. **The stage** (`WORK/stage`): the kit's own members, in the order `sapd kit-fetch` lists them (`sapd-ios`,
+   `lib/libhakios-mescal.dylib`, `lib/libhakios-store.dylib`, `lib/liboneios-fairplay.dylib`,
+   `lib/liboneios-appleid.dylib`, `lib/liboneios-activation.dylib`, `lib/liboneios-location.dylib`, `oneios-init`,
+   `oneios-oslog` when the helpers build made one, `NOTICE`), the programs mode 0755 and the notice 0644. A member
+   the build has not made is an error (`the sapd build has no lib/...`, `the helpers build has no oneios-init`),
+   except `oneios-oslog`.
+3. **The checks.** Nothing of Apple's may be in the stage (`sapd-home/...`, `CommerceKit`, `CommerceCore`,
+   `CoreFP`, `CoreFP.icxs`), no file that is not one of the kit's members, and every file but the notice is a
+   signed arm64 or arm64e Mach-O for iOS (what the phone's `image sapd-patch` requires). The `image tweaks cdhash`
+   line of each file is printed and kept in `WORK/cdhashes.txt`; the members are kept in `WORK/members`, in byte
+   order.
+4. **The pack.** `oneios-tool package archive STAGE MEMBERS <git log -1 --format=%ct> WORK/kit.tar` and
+   `zstd -q -19` into `sapd-kit-<VERSION>.tar.zst`, then its `.sha256` (`<hex>  <name>`, checked against the file).
+5. **The verification.** The archive is read again with the phone's own reader (`sapd kit-fetch`): its members must
+   be the stage's files, and each must hold the staged bytes.
+
+Exit status: 0; 1 for anything that stopped it (`build kit: WHY` on standard error); 2 for a wrong command line.
+`VERSION` is `N.N.N`, `vN.N.N` or `sapd-kit-N.N.N` (what `sapd kit-fetch --release` takes).
+
+**In `build all`.** The kit is a lane of `oneios-tool build all` (after the kernel, guest and helpers lanes,
+beside the package lane) and takes `--package-version` as its version: it packs what the guest lane built into
+`out/sapd` and what the helpers lane built into `out/userland/helpers`, and builds nothing again. The archive goes
+to `out/kit/<version>/`. `--no-kit` leaves the lane out (a machine without the iOS cross toolchain, ldid and
+codesign_allocate); `--no-sapd` leaves it out too, since there is nothing to pack. `scripts/release/release.sh`'s
+kit lane is this command (`--out` its files folder, `--work` its kit folder) plus the upload: the kit release is
+published with the same linked changelog as the main release and a line saying the kit is host-tested only.
 
 ## serve: one process for the app (the protocol)
 
@@ -896,6 +949,40 @@ oneios-tool ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt]   # userland/metal
 oneios-tool ios metal-record ROOT BUNDLE RECORD HOOKS TARGET   # build.sh finish: NativeAdrenoMetal.build.json
 oneios-tool ios bundle-record ROOT BUNDLE RECORD TARGET [NAME[=COMMIT]...]   # package.sh 3c: an A56 bundle's build record (CDHashes, pins)
 oneios-tool image a56-gpu-place --stage STAGE --out DIR   # the app at Update the kernel: an iOS 16.5 set's kernel.kc.gpuaddon, owner-trust.json, manifest.json
+oneios-tool image patches [--stage DIR]   # the app's status screen: whether the FairPlay / Apple ID / SAPD pieces are
+                                            #  applied to the staged set (default stage /data/local/tmp/oneios): one
+                                            #  `@@PATCH <id> <applied|missing|unknown> <detail>` line per item (kernel,
+                                            #  kernel-fairplay, kernel-service-addon, kernel-sapd-inject,
+                                            #  kernel-appleid-compat, addon, shim-appleid, shim-activation, shim-location,
+                                            #  shim-fairplay, sapd-service, sapd-mescal, sapd-assets, corefp-kit, conf,
+                                            #  boot), then `@@PATCHES done: N items, A applied, M missing, U unknown`;
+                                            #  `@@PATCHES error: WHY` (exit 1) for an unreadable stage, exit 3 for a wrong
+                                            #  command line. Reads only: the kernel image in 1 MiB chunks, the add-on in
+                                            #  play (image/kernel.kc.gpuaddon, else the runtime's), the set's manifest and
+                                            #  owner trust, the three config files xnuhost reads (image/xnuhost.conf,
+                                            #  image/overlay/userland/xnuhost.conf, config/xnuhost.conf, in that order;
+                                            #  the `conf` item names the file a kill-switch came from) and the newest
+                                            #  session log
+oneios-tool image addon-merge --stage STAGE --out DIR   # the app, on the phone: the staged runtime's boot add-on
+                                            #  (runtime/kernel/<build>/gpuaddon, else runtime/kernel/gpuaddon) reaches an
+                                            #  image set that already has its own kernel.kc.gpuaddon: every member the
+                                            #  sidecar lacks is added, a member both hold differently is refused by name;
+                                            #  DIR/kernel.kc.gpuaddon, DIR/owner-trust.json, DIR/manifest.json, then
+                                            #  `@@ADDON placed: kernel.kc.gpuaddon SHA BYTES; owner-trust.json SHA;
+                                            #  manifest.json SHA`; `@@ADDON none: WHY` (exit 0, DIR empty);
+                                            #  `@@ADDON error: WHY` (exit 1); usage exit 3
+oneios-tool image sapd-place --stage STAGE --out DIR --kit KITDIR
+                                            #  the app, on the phone: the SAPD service add-on from an out/sapd-shaped
+                                            #  KITDIR (sapd-ios, the four Apple asset files, the six dylibs, the signed
+                                            #  arm64e oneios-init), built by oneios-sapd's own verification and add-on
+                                            #  builder, with addons/libhakios-store.dylib added to its addons/. A set
+                                            #  with its own kernel.kc.gpuaddon keeps it as the base; a set without one
+                                            #  starts from the staged runtime's add-on (runtime/kernel/<build>/gpuaddon,
+                                            #  else runtime/kernel/gpuaddon, xnuhost's oneios-target rule), so the
+                                            #  runtime's plug-ins keep reaching the guest; the same
+                                            #  three files in DIR and `@@SAPD placed: ...` / `@@SAPD none: WHY` (exit 0) /
+                                            #  `@@SAPD error: WHY` (exit 1, also for a staged runtime add-on that cannot
+                                            #  be read); usage exit 3
 oneios-tool ios gpuaddon BUNDLE OUTPUT [--gl GLBUNDLE]   # build.sh addon: the kernel.kc.gpuaddon sidecar (NGPUADD2); addons/NativeAdrenoMetal.bundle, or addons/OneiOSRadeonMetal.bundle for a folder of that name (the A56, userland/metal-amd); --gl: the A56's OneiOSRadeonGL.bundle beside it (userland/metal-amd/gl)
 oneios-tool ios addon OUTPUT [--metal BUNDLE] [--camera DIR] [--gl GLBUNDLE] [--compat DIR]   # the boot addon with the Metal and/or the capture plug-in, the A56's OpenGL ES, and/or the signed compatibility companions (`build guest compat`), plus OUTPUT.cdhashes (hosted 0031, 0090)
 oneios-tool ios addon OUTPUT --merge STAGED.gpuaddon --camera DIR --replace   # rebuild one component of a staged addon: the files given replace the same paths (--camera: all of camera/), the rest (Metal, compat shims, sapd, inject dylibs, services) is kept; without --replace a duplicate path is refused (2026-12-06)
@@ -4193,6 +4280,25 @@ oneios-tool image corefp-place --stage STAGE --out DIR [--apk FILE]... | [--libs
                                             #  `@@COREFP placed: N files; manifest.json SHA BYTES; CoreFP SHA`;
                                             #  `@@COREFP none:` for a package without libCoreFP.so (exit 0);
                                             #  the app's root verb `oneios_root.sh corefp-place APK` moves it in
+oneios-tool image patches | addon-merge | sapd-place   # the app's other root verbs (`oneios_root.sh patches`,
+                                            #  `addon-merge`, `sapd-place KITDIR`, `sapd-kit DIR`): the status lines, the
+                                            #  runtime's boot add-on merged into a set that has its own, and the SAPD
+                                            #  service add-on from a fetched kit; each is described in the command list above
+oneios-tool sapd kit-fetch --out DIR [--release TAG]
+                                            #  the app, on the phone: the SAPD kit without a PC. Downloads
+                                            #  sapd-kit-<VERSION>.tar.zst and its .sha256 from the release
+                                            #  sapd-kit-<VERSION> of akshaynexus/OneiOS (or the newest sapd-kit-* release
+                                            #  without --release), checks the digest before it unpacks anything, unpacks
+                                            #  only the kit's own files (sapd-ios, lib/*.dylib, oneios-init, oneios-oslog,
+                                            #  NOTICE; the zstd stream is read with ruzstd, so the phone needs no zstd
+                                            #  program), then fetches Apple's four pinned SAP files from Apple's OS X 10.9
+                                            #  update package into DIR/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/
+                                            #  and checks each one's size and SHA-256. DIR must be absent or empty and
+                                            #  nothing outside it is written. One `@@KIT file: PATH SHA256 BYTES` line per
+                                            #  file, then `@@KIT placed: N files`; `@@KIT none: WHY` (exit 0, nothing
+                                            #  written) when no kit release is published; `@@KIT error: WHY` (exit 1); exit 3
+                                            #  for a wrong command line. The result is the `--kit DIR` of `image sapd-place`
+                                            #  (docs/releases.md, "The SAPD kit"; docs/sapd.md)
 oneios-tool kernel gen fairplay             # the kernel-side archive (liboneiosfairplay.a): the FairPlayIOKit
                                             #  IOService + user client of series 0118; built by kernel/build-hosted.sh
 ```

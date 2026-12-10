@@ -393,6 +393,29 @@ hands it to the kernel when the set has no `kernel.kc.gpuaddon` of its own and t
 set's build, with its CDHashes in that boot's trust cache; the set's files are not changed ([gpu.md](gpu.md), "A
 runtime update brings its plug-in"). A set's own add-on (`oneios-tool phone addon`) still wins.
 
+`kernel.kc.gpuaddon` is the set's own boot add-on and is not listed in `manifest.json` (oneios-phone `SIDECARS`):
+xnuhost reads it beside the kernel and it wins over the runtime's `kernel/gpuaddon`. A set that has one never
+receives the runtime's add-on at boot, so `oneios-tool image addon-merge --stage STAGE --out DIR` (on the phone)
+merges the runtime's add-on into it: every member the sidecar lacks is added, the sidecar's own members keep
+their order, and a member both hold differently is refused by name. The merged add-on's CDHashes go into
+`overlay/userland/owner-trust.json` (sorted, each once, every other key kept) and that file's `manifest.json`
+entry gets its new size and SHA-256.
+
+### Is it applied? (`image patches`)
+
+`oneios-tool image patches [--stage DIR]` reads a staged set and says, one line per item, whether each FairPlay /
+Apple ID / SAPD piece is `applied`, `missing` or `unknown`: the kernel image's boot-arg literals
+(`oneios-fairplay`, `oneios-service-addon`, `oneios-sapd-inject`, `oneios-appleid-compat`), the boot add-on in
+play (the set's own `kernel.kc.gpuaddon`, else the staged runtime's `kernel/<build>/gpuaddon` or
+`kernel/gpuaddon`, which xnuhost refuses without its `.cdhashes` list or when a plug-in's `oneios-target` names
+another build), the four compatibility shims and their CDHashes in `overlay/userland/owner-trust.json`, the sapd
+service files, the Mescal/store libraries, the four Apple asset files, the `overlay/userland/corefp/` entries of
+`manifest.json`, any kill-switch in `config/xnuhost.conf` (or the legacy `image/overlay/userland/xnuhost.conf`)
+and the newest session log's `oneios-fairplay:` / `oneios-service-addon:` / `OneiOS sapd-inject:` lines. It
+writes nothing and uses no network; the lines are `@@PATCH <id> <state> <detail>` and
+`@@PATCHES done: N items, A applied, M missing, U unknown` (exit 1 with `@@PATCHES error: WHY` for an unreadable
+stage, exit 3 for a wrong command line).
+
 `oneios-tool image tweaks hook` also reads `ONEIOS_OS_IMAGE`: the OS volume's raw image, read with the tool's own
 APFS reader instead of the mounted `ONEIOS_OS_ROOT` (the phone mounts nothing; the same seed). The hooks read only
 the OS volume.
