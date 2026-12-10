@@ -4180,6 +4180,14 @@ oneios-tool image fairplay-patch SET        # patch an ALREADY-BUILT image set i
                                             #  inject into SET/overlay/userland/corefp (+ the seed tree's
                                             #  /private/var/oneios/corefp), stage the fairplay kernel beside the
                                             #  set, verify offline (deps --check, record SHA-256, the kernel hashes)
+oneios-tool image corefp-place --stage STAGE --out DIR [--apk FILE]... | [--libs DIR]
+                                            #  the same kit of an ALREADY-STAGED set on the PHONE, from the
+                                            #  installed Apple Music package (docs/corefp.md): the .so set under
+                                            #  overlay/userland/corefp/ and the set's manifest, into DIR only;
+                                            #  one `@@COREFP file: PATH SHA256 BYTES` line per file, then
+                                            #  `@@COREFP placed: N files; manifest.json SHA BYTES; CoreFP SHA`;
+                                            #  `@@COREFP none:` for a package without libCoreFP.so (exit 0);
+                                            #  the app's root verb `oneios_root.sh corefp-place APK` moves it in
 oneios-tool kernel gen fairplay             # the kernel-side archive (liboneiosfairplay.a): the FairPlayIOKit
                                             #  IOService + user client of series 0118; built by kernel/build-hosted.sh
 ```

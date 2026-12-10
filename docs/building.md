@@ -28,20 +28,24 @@ The package version defaults to the local-only `0.0.0-dev`. Useful standalone st
 $T build kernel --profile 24B156 --out cli
 $T build runtime out/stage-24B156
 $T build guest all --build 24B156
-$T build guest compat [--out DIR]                     # 4 signed compatibility companions (including the FairPlay fallback) (default: out/compat)
+$T build guest compat [--out DIR]                     # 4 signed compatibility dylibs, incl. the FairPlay companion (default: out/compat)
 $T build helpers core
 $T build package 0.0.0-dev
 $T build image --help
 $T build all --no-fetch --no-package --no-pack        # standalone runtime instead of a package; no image archive
 $T build all --no-camera --no-sapd --no-fairplay     # explicitly omit those default components
-$T build guest all --no-compat                        # explicitly omit the 3 compat shims from build guest all
+$T build guest all --no-compat                        # explicitly omit the 4 compatibility dylibs from build guest all
 $T build guest metal --no-metal-rt                   # legacy bridge (missing some current frontend ABI exports)
 ```
 
 Run the runtime host suite explicitly with `$T build runtime --test`. The kernel command prints the path to pass as
-`--kernel-kc`. The guest command produces the Metal bundle, camera plugin, and the 3 signed compatibility shims
-(`liboneios-appleid.dylib`, `liboneios-activation.dylib`, `liboneios-location.dylib`, reusing the sapd build when
-sapd is enabled), and packs them into the combined boot addon (`kernel.kc.gpuaddon` + `.cdhashes`).
+`--kernel-kc`. The guest command produces the Metal bundle, camera plugin, and the 4 signed compatibility dylibs
+(`liboneios-appleid.dylib`, `liboneios-activation.dylib`, `liboneios-location.dylib`, and the FairPlay companion
+`liboneios-fairplay.dylib` from `tools/sapd/fairplay_serve.c`, reusing the sapd build when sapd is enabled), and packs
+them into the combined boot addon (`kernel.kc.gpuaddon` + `.cdhashes`). `build compat` compiles and signs all four;
+a hand-made addon may still omit the FairPlay companion, but a normal release must carry all four — the release gate
+(`oneios-tool ios check-release-addons`; [`docs/releases.md`](releases.md)) recomputes each one's CDHash from the
+addon's bytes.
 
 The CLI prints build phases, completed work, speed, and the estimated time left for phases with a measurable
 total. Interactive `build all` defaults to `--progress bars`: one live bar per lane with phase, amount, speed,

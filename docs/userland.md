@@ -313,6 +313,12 @@ The host build and tests passed. App Store browsing and Apple Music remain unver
   `--kernel /path/kernel.kc` verify + stage the fairplay kernel beside the set and print the phone
   swap commands (the repo's documented kernel-swap step; the old kernel's sha256 is kept in
   `phone sums`). Not a release payload; no S24 Ultra default changes.
+- **On the phone, from the installed Apple Music** ([corefp.md](corefp.md)): the app's iOS 27 menu →
+  *Put Apple Music's FairPlay kit into the image*, or `oneios_root.sh corefp-place APK`. The staged
+  runtime's `oneios-tool image corefp-place` extracts the .so set from the phone's own Apple Music
+  package and root moves it into the staged `image/overlay/userland/corefp/` with the set's manifest,
+  `image.sha256` and `image.ids` rewritten atomically. No PC, no network, no download; a package with
+  no `libCoreFP.so` says `none` and leaves the set as it was.
 - `oneios-tool corefp boot LOG` is the acceptance proxy between boots: from a text log of a staged
   boot (`phone log --save FILE`, a pulled ioslog.txt) it counts the chain — fairplayd spawn lines,
   fairplayd `error = 3`, `Hang detected` on lockdownd/accountsd, `AMSErrorDomain` (Code=205: no

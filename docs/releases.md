@@ -11,6 +11,17 @@ guest seed. Local `--no-metal --build-only` and `--apk-only` runs log that the r
 A boot add-on does not prove a successful sign-in. Standalone SAPD, Apple's daemon and firmware or
 asset caches are not public runtime release contents. See [the guest build guide](sapd.md#the-build).
 
+The gate is one implementation, `oneios-tool ios check-release-addons DIR --source REPO`
+(`tools/oneios-tool/crates/oneios-ios/src/addon.rs`), called by both `check-release-runtime.sh` in CI
+and `scripts/release/release.sh` locally, so its result is the same on both paths. For each kernel
+(24A446, 24B156) it reads the build record and requires hosted `0118-fairplayiokit.patch` and
+`0124-sapd-dyld-inject.patch` at the exact SHA-256 of the patch in the checkout (a record built before
+a patch changed is stale), and it unpacks the boot addon to confirm it really carries
+`addons/liboneios-{appleid,activation,location,fairplay}.dylib` and that `gpuaddon.cdhashes` names
+each one's CDHash recomputed from the addon's own bytes. A name in the list is not enough: a mismatched
+addon/list pair is refused. `cargo test -p oneios-ios addon::tests::release_` covers a complete archive,
+a missing dylib, a stale list and a stale patch record.
+
 To build a local release with fresh hosted kernels before the public kernel pins are updated, set
 both `ONEIOS_RELEASE_KERNEL_24A446` and `ONEIOS_RELEASE_KERNEL_24B156` to the source-built output
 directories. Supply the original `xnu.macho` and its build record, not a prelinked kernelcache.
