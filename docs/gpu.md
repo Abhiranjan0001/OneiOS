@@ -1144,6 +1144,21 @@ including configuration precedence and counter deltas. Phone validation is pendi
 
 
 
+### Native DRM Takeover: experimental Vulkan damage copy
+
+`display-drm-gpu-blit=1` asks the Android build's dynamic `bin/oneios-drm-blit` worker to copy the
+damaged part of the scanout, without downscaling. The main `xnuhost` stays static. A private socket
+passes the guest DMA-BUF and KMS PRIME buffer once per import, then only slot IDs and geometry;
+pixels never traverse the socket. This only applies to native-size 32-bit atomic DRM Takeover
+on a Qualcomm Vulkan driver with DMA-BUF import support for both buffers.
+
+xnuhost waits for transfer completion before queuing the buffer to KMS and answering the guest
+flush. If startup, import, or a safely completed copy fails, it uses the existing CPU path. If
+a transfer might still be writing, the session stops rather than letting the CPU or KMS reuse
+the buffer. The switch is off by default. On a phone, verify a nonzero `GPU copied` count in the
+DRM damage log and measure presented frame gaps as well as copy time. Host tests cover copy
+geometry and the wire format; actual phone support, FPS and temperature gains are unverified.
+
 ## 3. Tests on the PC
 
 `cd runtime && cargo test -p xnuhost -p drm2kgsl-sys` (also part of `runtime/host-tests.sh` and `runtime/build.sh

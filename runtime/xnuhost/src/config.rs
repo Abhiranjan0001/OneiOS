@@ -705,6 +705,7 @@ const GIVEN_KEYS: &[&str] = &[
     "display-post",
     "display-present",
     "display-ack",
+    "display-drm-gpu-blit",
     "decoder",
     "decoder-codecs",
     "astc",
@@ -1030,6 +1031,8 @@ pub struct Config {
     /// late fire instead of restarting its cadence from the late time). The A/B switch for the phone's 120 fps boot
     /// (out/session-logs/2026-12-03: interval p50 16.8 ms = two 8.33 ms beats while all pipe stages fit in one).
     pub display_ack_send: bool,
+    /// Experimental Vulkan copy for compatible native atomic DRM Takeover sessions.
+    pub display_drm_gpu_blit: bool,
     /// display-present (ahb, 2026-11-25): the helper posts its frames in write-only AHardwareBuffers on a child of the
     /// layer (oneios-display xhd::present, ported from YumikoHayamato/OneiOS cdb297bbf: no CPU cache maintenance of the
     /// whole buffer at each lock and post); window: through the layer's window, as before
@@ -1461,6 +1464,7 @@ impl Config {
             display_post_serial: false,
             display_present_ahb: true,
             display_ack_send: false,
+            display_drm_gpu_blit: false,
             decoder: Decoder::Auto,
             decoder_codecs: oneencoder::switches::ALL_CODECS,
             gpu_blob_entries: GPU_BLOB_ENTRIES,
@@ -1768,6 +1772,7 @@ impl Config {
                     _ => None,
                 })?
             }
+            "display-drm-gpu-blit" => self.display_drm_gpu_blit = flag(value)?,
             "display-ack" => {
                 self.display_ack_send = named(match value {
                     "send" => Some(true),
@@ -2158,6 +2163,7 @@ impl Config {
         take!(self, image, "display-post", display_post_serial);
         take!(self, image, "display-present", display_present_ahb);
         take!(self, image, "display-ack", display_ack_send);
+        take!(self, image, "display-drm-gpu-blit", display_drm_gpu_blit);
         if !self.given("display-ack") && !image.given("display-ack") && device.given("display-ack") {
             self.display_ack_send = device.display_ack_send;
         }
@@ -3770,6 +3776,7 @@ impl Config {
             "display-resolution" => self.display_resolution.as_str().to_string(),
             "display-hz" => self.display_hz.as_str().to_string(),
             "display-post" => (if self.display_post_serial { "serial" } else { "apart" }).to_string(),
+            "display-drm-gpu-blit" => on(self.display_drm_gpu_blit),
             "display-ack" => (if self.display_ack_send { "send" } else { "done" }).to_string(),
             "display-present" => (if self.display_present_ahb { "ahb" } else { "window" }).to_string(),
             "decoder" => self.decoder.as_str().to_string(),

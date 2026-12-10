@@ -48,7 +48,7 @@ manifest_check() {
     [ "$mode" = "$want" ] || { echo "mode $mode, not $want: $path"; return 1; }
   done < <("${J[@]}" lines "$M" files path size sha256 mode)
   # the phone checks the OneOS fork's Hardware checks screen runs (oneios-tool build runtime stages them)
-  for tool in xnuhost gpuctl bridgectl wifictl brightctl displayctl camctl oneios-camera oneios-audio oneios-display oneios-encoder encctl; do
+  for tool in xnuhost gpuctl bridgectl wifictl brightctl displayctl camctl oneios-camera oneios-audio oneios-display oneios-encoder encctl oneios-drm-blit; do
     [ "$("${J[@]}" get "$M" "files[path=bin/$tool].mode")" = 0755 ] || { echo "bin/$tool is not 0755"; return 1; }
   done
 }

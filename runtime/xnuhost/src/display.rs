@@ -49,6 +49,9 @@ use crate::gpu3d::Entry;
 use crate::input::Failed;
 use crate::virtio_gpu::Done;
 
+mod blit_wire;
+mod blit_worker;
+
 // ---- the frame ---------------------------------------------------------------------------------------------------------
 /// xnuhost's shadow of the visible frame: `width` x `height` pixels, rows of `stride` bytes, in `format`
 /// (pixels::BGRX8, 4 bytes a pixel, or pixels::RGBA16F, 8).
@@ -183,6 +186,16 @@ struct Client {
 struct DrmBuf {
     fb: u32,
     map: *mut u8,
+    handle: u32,
+    len: u64,
+}
+
+#[derive(Clone, Copy)]
+struct BlitTarget {
+    drm_fd: RawFd,
+    fb: u32,
+    handle: u32,
+    len: u64,
 }
 
 /// How the DRM back end puts a written buffer on the panel. Each step down is taken once, when the one above it is
@@ -760,6 +773,8 @@ struct Display {
     present_ahb: bool,
     /// display-ack=send: direct frames are answered at the send (docs/switches.md; config.rs "display-ack")
     ack_send: bool,
+    drm_gpu_blit: bool,
+    runtime: String,
     /// True once a connected SHM display helper disconnected (EOF/EPIPE/ECONNRESET) or `close()` ran, until another
     /// helper connects (`helper_attach`): tells `gpu3d_kgsl` not to keep boosting the GPU/vCPUs while headless.
     headless: AtomicBool,
@@ -877,6 +892,12 @@ impl Client {
 /// Direct frames: guest RAM is the memfd `fd`, guest physical `phys` at offset 0, `size` bytes.
 pub fn set_ram(fd: RawFd, phys: u64, size: u64) {
     let Some(d) = DISPLAY.get() else { return };
+    if d.drm.is_some() && d.drm_gpu_blit {
+        // The DRM GPU worker needs the same process-lifetime RAM fd as the renderer, not the helper's slot table.
+        let mut c = client(d);
+        (c.ram_fd, c.ram_phys, c.ram_size) = (fd, phys, size);
+        return;
+    }
     if d.backend != DisplayBackend::Shm || !d.direct_enabled {
         return;
     }
@@ -1276,6 +1297,7 @@ mod kms {
         xh_core::ioctl::iowr(b'd', nr, size)
     }
     pub const SET_CLIENT_CAP: u32 = iow(0x0d, std::mem::size_of::<SetClientCap>());
+    const PRIME_HANDLE_TO_FD: u32 = iowr(0x2d, std::mem::size_of::<PrimeHandle>());
     pub const SET_MASTER: u32 = io(b'd', 0x1e);
     pub const DROP_MASTER: u32 = io(b'd', 0x1f);
     pub const GETRESOURCES: u32 = iowr(0xa0, std::mem::size_of::<CardRes>());
@@ -2527,6 +2549,25 @@ mod kms {
         Ok(())
     }
 
+    #[repr(C)]
+    struct PrimeHandle {
+        handle: u32,
+        flags: u32,
+        fd: i32,
+    }
+
+    pub(super) fn export_buffer(raw: RawFd, handle: u32) -> std::io::Result<OwnedFd> {
+        let mut prime = PrimeHandle { handle, flags: (libc::O_CLOEXEC | libc::O_RDWR) as u32, fd: -1 };
+        if !call(raw, PRIME_HANDLE_TO_FD, &mut prime) {
+            return Err(std::io::Error::last_os_error());
+        }
+        if prime.fd < 0 {
+            return Err(std::io::Error::other("DRM returned no DMA-BUF fd"));
+        }
+        // SAFETY: PRIME_HANDLE_TO_FD returned a new DMA-BUF descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(prime.fd) })
+    }
+
     /// Enables `UNIVERSAL_PLANES` + `ATOMIC`, locates the active primary plane and completion fence after a legacy
     /// `SETCRTC`, and verifies a no-op `ATOMIC_TEST_ONLY` commit succeeds.
     pub fn probe_atomic(
@@ -3218,7 +3259,7 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             // SAFETY: the mapping just made, dumb.size bytes.
             unsafe { std::ptr::write_bytes(p as *mut u8, 0, dumb.size as usize) };
             pitch = dumb.pitch;
-            bufs.push(DrmBuf { fb: fb.fb_id, map: p as *mut u8 });
+            bufs.push(DrmBuf { fb: fb.fb_id, map: p as *mut u8, handle: dumb.handle, len: dumb.size });
         }
         let pre_power = if treble { kms::ensure_connector_on(raw, *connector, false) } else { Vec::new() };
         let avail_modes = &modes[..conn.count_modes as usize];
@@ -3723,7 +3764,7 @@ fn drm_frame_locked(
     _writer: &MutexGuard<'_, ()>,
     damage: Damage,
     split_damage: bool,
-    write: &mut dyn FnMut(&Frame, Rect) -> bool,
+    write: &mut dyn FnMut(&Frame, Rect, Option<BlitTarget>) -> bool,
 ) -> bool {
     let mut drm = lock_drm(m);
     if drm.closed {
@@ -3734,7 +3775,7 @@ fn drm_frame_locked(
         let front = drm.chain.front;
         let r = clip_to(&d.frame, std::mem::take(&mut drm.chain.stale[front]).bounds());
         let Some(view) = drm.view(&d.frame, front) else { return false };
-        let ok = write(&view, r);
+        let ok = write(&view, r, None);
         if ok {
             drm_dirty(d, &drm, front, r);
             drm_note(&mut drm);
@@ -3783,9 +3824,14 @@ fn drm_frame_locked(
     };
     drm.waited += waited as u64;
     let Some(view) = drm.view(&d.frame, b) else { return false };
+    let slot = &drm.bufs[b];
+    // A watchdog retirement is not proof that the panel has stopped reading an old slot.
+    let blit_target =
+        (drm.present == Present::Atomic && drm.late == 0 && d.frame.width == drm.w && d.frame.height == drm.h)
+            .then_some(BlitTarget { drm_fd: drm.fd.as_raw_fd(), fb: slot.fb, handle: slot.handle, len: slot.len });
     drop(drm);
     // The 4-strip copy runs without Mutex<Drm> (drm_write stays held): `xh-drm-flip` commits/retires in parallel.
-    let ok = copy_damage(&d.frame, r, split_damage, |rect| write(&view, rect));
+    let ok = copy_damage(&d.frame, r, split_damage, |rect| write(&view, rect, blit_target));
     let mut drm = lock_drm(m);
     if drm.closed {
         return false;
@@ -3819,7 +3865,7 @@ fn drm_sync_frame(d: &Display, m: &Mutex<Drm>, damage: Rect, write: &mut dyn FnM
     if let Some(old) = superseded.as_ref() {
         damage.merge(old.damage);
     }
-    let ok = drm_frame_locked(d, m, &writer, damage, false, write);
+    let ok = drm_frame_locked(d, m, &writer, damage, false, &mut |view, rect, _| write(view, rect));
     drop(writer);
     if let Some(old) = superseded {
         if !old.acked {
@@ -4271,7 +4317,7 @@ fn drm_post(
                 acked: false,
                 done: done.clone(),
             },
-            d.ack_send,
+            d.ack_send && !d.drm_gpu_blit,
         ) else {
             return false;
         };
@@ -4338,6 +4384,112 @@ impl DrmCopyStages {
     }
 }
 
+#[derive(Default)]
+enum DrmGpuBlit {
+    #[default]
+    Unopened,
+    Ready(Box<DrmGpuImports>),
+    Disabled,
+}
+
+struct DrmGpuImports {
+    worker: blit_worker::Worker,
+    destinations: Vec<u32>,
+    sources: Vec<(crate::virtio_gpu::BlobEntries, usize)>,
+}
+
+impl DrmGpuBlit {
+    fn copy(&mut self, d: &Display, job: &DrmJob, view: &Frame, rect: Rect, target: BlitTarget) -> bool {
+        if matches!(self, Self::Disabled) || job.size != (view.width, view.height) {
+            return false;
+        }
+        let (ram_fd, phys, size) = {
+            let c = client(d);
+            (c.ram_fd, c.ram_phys, c.ram_size)
+        };
+        let Some(offset) =
+            drm_blit_layout(job.size, job.size, job.offset, job.stride, job.entries.iter().map(|e| e.length))
+        else {
+            return false;
+        };
+        if ram_fd < 0 {
+            return false;
+        }
+        let src_len: u64 = job.entries.iter().map(|e| u64::from(e.length)).sum();
+        if matches!(self, Self::Unopened) {
+            match blit_worker::Worker::open(&d.runtime) {
+                Ok(worker) => {
+                    *self =
+                        Self::Ready(Box::new(DrmGpuImports { worker, destinations: Vec::new(), sources: Vec::new() }));
+                }
+                Err(why) => {
+                    logi!("display: DRM GPU blit unavailable ({why}); using CPU copy");
+                    *self = Self::Disabled;
+                    return false;
+                }
+            }
+        }
+        let Self::Ready(dev) = self else { return false };
+        let result = (|| {
+            let dst = if let Some(i) = dev.destinations.iter().position(|fb| *fb == target.fb) {
+                i
+            } else {
+                let i = dev.destinations.len();
+                if i == blit_wire::SLOTS {
+                    return Err("too many KMS buffers for Vulkan worker".into());
+                }
+                let fd =
+                    kms::export_buffer(target.drm_fd, target.handle).map_err(|e| format!("KMS PRIME export: {e}"))?;
+                dev.worker.import(fd, target.len, i, false)?;
+                dev.destinations.push(target.fb);
+                i
+            };
+            let src = if let Some(i) = dev.sources.iter().position(|(entries, _)| Arc::ptr_eq(entries, &job.entries)) {
+                dev.sources.remove(i).1
+            } else {
+                let i = if dev.sources.len() == blit_wire::SOURCE_SLOTS {
+                    dev.sources.remove(0).1
+                } else {
+                    dev.sources.len()
+                };
+                let fd = crate::gpu3d::udmabuf_for_scanout(ram_fd, phys, size, &job.entries)
+                    .map_err(|e| format!("guest DMA-BUF: {e}"))?;
+                dev.worker.import(fd, src_len, i, true)?;
+                i
+            };
+            dev.worker.copy(src, dst, rect, offset, job.stride, view.stride)?;
+            dev.sources.push((job.entries.clone(), src));
+            Ok::<(), String>(())
+        })();
+        if let Err(why) = result {
+            logi!("display: DRM GPU blit failed ({why}); using CPU copy");
+            *self = Self::Disabled;
+            return false;
+        }
+        true
+    }
+}
+
+/// Admit only a native-resolution 32-bit scanout that fits in a single bounded buffer. The DRM mailbox accepts
+/// only the byte layout shared by BGRX8 and BGRA8; the KMS XRGB framebuffer ignores the alpha byte.
+fn drm_blit_layout(
+    panel: (u32, u32),
+    size: (u32, u32),
+    offset: u64,
+    stride: u32,
+    lengths: impl IntoIterator<Item = u32>,
+) -> Option<u32> {
+    let (width, height) = size;
+    let row = width.checked_mul(4)?;
+    let offset = u32::try_from(offset).ok()?;
+    if size != panel || row == 0 || height == 0 || stride < row || (offset | stride) & 3 != 0 {
+        return None;
+    }
+    let end = u64::from(offset) + u64::from(height - 1) * u64::from(stride) + u64::from(row);
+    let len = lengths.into_iter().try_fold(0u64, |sum, n| sum.checked_add(u64::from(n)))?;
+    (end <= len && len <= 64 * 1024 * 1024).then_some(offset)
+}
+
 /// The DRM copy thread: takes the posted frame (asleep on drm_job_posted while there is none), copies it into the
 /// panel's next buffer (fanning large rectangles across a persistent 4-strip copy pool: `xh-drm-copy` + `xh-drm-cp1..3`,
 /// all non-realtime `SCHED_OTHER` with UI `uclamp.min`) and puts that on the panel (drm_frame_locked), then answers
@@ -4348,6 +4500,8 @@ fn drm_copy_main() {
     let Some(m) = d.drm.as_ref() else { return };
     crate::virtio_gpu::drm_copy_init();
     let mut note = crate::virtio_gpu::FlushNote::default();
+    let mut gpu = if d.drm_gpu_blit { DrmGpuBlit::default() } else { DrmGpuBlit::Disabled };
+    let (mut gpu_bytes, mut gpu_us) = (0u64, 0u64);
     let mut damage_note_at = now_us();
     let mut stages = DrmCopyStages::default();
     let (mut jobs, mut superseded, mut queued_bytes, mut copied_bytes, mut prepared) = (0u64, 0u64, 0u64, 0u64, 0u64);
@@ -4369,13 +4523,13 @@ fn drm_copy_main() {
             if jobs != 0 {
                 logi!(
                     "display: drm damage: {jobs} copy jobs ({superseded} superseded after dequeue), \
-                     queued damage {queued_bytes} bytes, copied {copied_bytes} bytes, {prepared} frames prepared"
+                     queued damage {queued_bytes} bytes, CPU copied {copied_bytes} bytes, GPU copied {gpu_bytes} bytes in {gpu_us} us,                      {prepared} frames prepared"
                 );
                 stages.note();
             }
             stages = DrmCopyStages::default();
             damage_note_at = t0;
-            (jobs, superseded, queued_bytes, copied_bytes, prepared) = (0, 0, 0, 0, 0);
+            (jobs, superseded, queued_bytes, copied_bytes, prepared, gpu_bytes, gpu_us) = (0, 0, 0, 0, 0, 0, 0);
         }
         jobs += 1;
         stages.dequeued(job.posted_us, t0);
@@ -4404,8 +4558,15 @@ fn drm_copy_main() {
         }
         let mut bytes = 0u64;
         let mut copy_time = None;
-        let ok = drm_frame_locked(d, m, &writer, job.damage, true, &mut |view, (x, y, w, h)| {
+        let ok = drm_frame_locked(d, m, &writer, job.damage, true, &mut |view, (x, y, w, h), target| {
             let begin = now_us();
+            if let Some(target) = target {
+                if gpu.copy(d, &job, view, (x, y, w, h), target) {
+                    gpu_bytes += u64::from(w) * u64::from(h) * 4;
+                    gpu_us += (now_us() - begin).max(0) as u64;
+                    return true;
+                }
+            }
             let ok =
                 crate::virtio_gpu::blob_rows_bgrx(&job.entries, job.offset, job.stride, job.size, [x, y, w, h], view);
             let first = copy_time.map_or(begin, |(first, _)| first);
@@ -4548,6 +4709,8 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         serial_post: c.display_post_serial,
         present_ahb: c.display_present_ahb,
         ack_send: c.display_ack_send,
+        drm_gpu_blit: c.display_drm_gpu_blit && c.session_mode == config::SessionMode::Takeover,
+        runtime: c.runtime.clone(),
         headless: AtomicBool::new(false),
         drm_wake: drm.as_ref().and_then(|_| {
             // SAFETY: a new eventfd of ours, owned from here on.
