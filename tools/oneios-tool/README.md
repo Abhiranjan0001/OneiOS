@@ -2413,6 +2413,9 @@ oneios-tool phone sim [status [--detail] [--save FILE] | esim | probe [--slot 1|
                                               #   (never prints ICCID, IMSI, EID, phone numbers, or cell identities; skips
                                               #   dumpsys gracefully during an open iOS session; `probe --live` queries live
                                               #   rild callbacks via cellctl inside a session)
+oneios-tool phone sim profiles --slot 1        # or --slot 2; a supported S24/S25 Ultra must already be in exclusive Takeover
+                                              # reports enabled/disabled/unknown profile counts, never identifiers; no profile changes
+                                              # host-tested only; not validated on Samsung firmware
 oneios-tool phone qrtr [--sensors] [--binary FILE] [--save FILE]
                                               # read only: can a root process beside One UI reach the sensor hub (SSC) over
                                               #   QRTR: sensorctl qrtr lists the QRTR nodes and services, says whether the SNS
