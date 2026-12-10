@@ -143,7 +143,7 @@ into `fairplayd.H2`), which opens the service with the type `0x4f4e45` and gets 
 
 | Selector | What |
 |---|---|
-| 0 register | no arguments; only a process whose name starts with `fairplayd` (where the companion runs) may register, and a second connection is refused with `kIOReturnBusy` while one is registered |
+| 0 register | no arguments; the registering task must hold `com.apple.private.FairPlayIOKitUserClient.access`, fairplayd.H2's own entitlement (ABI-fairplayd.md section 2, `[F]`). The identity is the entitlement, never the process name: any process can call itself `fairplayd`. The service also sets it as the client's `kIOUserClientEntitlementsKey`, so IOKit refuses the open itself for a task without it; a second connection is refused with `kIOReturnBusy` while one is registered, and a task without the entitlement gets `kIOReturnNotPermitted` with a log line naming it |
 | 1 next | writes `[u32 id][u32 selector][u32 len][bytes]`; `kIOReturnTimeout` when nothing is queued (it sleeps on the relay lock up to a second), `kIOReturnNoSpace` when the caller's output is too small for the request, which is then left queued for a larger buffer |
 | 2 answer | reads `[u32 id][u32 status][u32 len][bytes]`; `kIOReturnNotFound` for an answer that came after its caller gave up |
 

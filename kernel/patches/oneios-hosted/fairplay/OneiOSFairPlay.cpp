@@ -91,6 +91,7 @@
 // The kit is built by `oneios-tool kernel gen fairplay` (the archive of this folder,
 // force-loaded like keystore) and staged by `oneios-tool image fairplay-patch` / build image --patch-fairplay;
 // the boot-log evidence it produces is the `oneios-fairplay: ...` lines and the per-selector accounting.
+#include <IOKit/IOBSD.h>           // IOTaskHasEntitlement (the relay's identity check)
 #include <IOKit/IODeviceTreeSupport.h>
 #include <kern/clock.h>          // clock_interval_to_deadline (the relay's waits)
 #include <kern/kern_types.h>     // THREAD_UNINT, THREAD_TIMED_OUT
@@ -896,6 +897,8 @@ constexpr uint32_t kRelayType   = 0x4f4e45;      // the type the companion opens
 constexpr uint32_t kRelayWaitMs = 5000;          // a caller's wait for the handler's answer
 constexpr uint32_t kRelayNextMs = 1000;          // the handler's wait in "next"
 constexpr uint32_t kRelayLogs   = 16;
+// The entitlement a registering task must hold: fairplayd.H2's own (ABI-fairplayd.md section 2).
+constexpr const char *kRelayEntitlement = "com.apple.private.FairPlayIOKitUserClient.access";
 constexpr uint32_t kRelayHead   = 12;            // id + selector/status + length
 
 struct RelayRequest {
@@ -1240,6 +1243,7 @@ void logFairPlayUCOpen(uint32_t index)
 // It is OneiOS's own class, not one of the entitled Apple spellings: Apple's clients never see it.
 class OneiOSFairPlayRelayUserClient : public IOUserClient {
     OSDeclareDefaultStructors(OneiOSFairPlayRelayUserClient)
+    task_t fRelayTask = nullptr;   // the connecting task, kept for the entitlement check at registration
     // Only the connection that registered may read requests, answer them or unregister (a review finding: any
     // connection could otherwise dequeue and answer). Registration itself is limited to the FairPlay daemons,
     // which is where the companion runs.
@@ -1259,6 +1263,11 @@ class OneiOSFairPlayRelayUserClient : public IOUserClient {
         IOLockUnlock(gRelayLock);
     }
 public:
+    bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override {
+        const bool ok = IOUserClient::initWithTask(owningTask, securityID, type, properties);
+        fRelayTask = ok ? owningTask : nullptr;
+        return ok;
+    }
     IOReturn clientClose() override {
         unregister();
         terminate();
@@ -1273,9 +1282,15 @@ public:
         if (!args || gRelayLock == nullptr) return kIOReturnError;
         switch (selector) {
         case 0: {
-            char name[32] = "";
-            proc_selfname(name, sizeof name);
-            if (strncmp(name, "fairplayd", 9) != 0) return kIOReturnNotPermitted;
+            // The handler's identity is the task's entitlement, not its name: any process can call itself
+            // "fairplayd", while com.apple.private.FairPlayIOKitUserClient.access is embedded in fairplayd.H2's
+            // own entitlements (ABI-fairplayd.md section 2, [F]). A boot that cannot register says why.
+            if (fRelayTask == nullptr || !IOTaskHasEntitlement(fRelayTask, kRelayEntitlement)) {
+                char name[32] = "";
+                proc_selfname(name, sizeof name);
+                IOLog("oneios-fairplay: relay registration refused: %s has no %s entitlement\n", name, kRelayEntitlement);
+                return kIOReturnNotPermitted;
+            }
             IOLockLock(gRelayLock);
             if (gRelayClient != nullptr && gRelayClient != this) {
                 IOLockUnlock(gRelayLock);
@@ -1316,6 +1331,11 @@ protected:
                 relay->release();
                 return kIOReturnError;
             }
+            // IOKit itself refuses the open for a task without this entitlement (IOUserClient.cpp reads
+            // kIOUserClientEntitlementsKey), so a connection that is not fairplayd never reaches the relay.
+            // IOKit reads this property by name (IOUserClient.cpp: gIOUserClientEntitlementsKey), so the
+            // C-string key is the same one; the value is stored as an OSString, which is what it casts for.
+            relay->setProperty("IOUserClientEntitlements", kRelayEntitlement);
             if (!relay->start(this)) {
                 relay->detach(this);
                 relay->release();
