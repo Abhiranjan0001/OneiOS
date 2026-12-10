@@ -46,3 +46,8 @@ path = "tools/gpuctl.rs"
 [[example]]
 name = "machine-smoke"
 path = "examples/machine_smoke.rs"
+
+# Android's shared Vulkan loader requires a dynamic executable. Production stages this separately.
+[[bin]]
+name = "oneios-drm-blit"
+path = "src/display/oneios_drm_blit.rs"

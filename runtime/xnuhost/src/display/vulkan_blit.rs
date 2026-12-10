@@ -5,8 +5,6 @@ use std::ffi::CStr;
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::sync::Arc;
 
-use crate::virtio_gpu::BlobEntries;
-
 type Result<T> = std::result::Result<T, String>;
 
 pub(super) struct Buffer {
@@ -36,8 +34,6 @@ pub(super) struct Blit {
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     done: vk::Fence,
-    pub(super) destinations: Vec<(u32, Buffer)>,
-    pub(super) sources: Vec<(BlobEntries, Buffer)>,
 }
 
 impl Blit {
@@ -142,20 +138,7 @@ impl Blit {
                 }
             };
             let mem = ash::khr::external_memory_fd::Device::new(&instance, &dev);
-            Ok(Self {
-                _entry: entry,
-                instance,
-                dev: Arc::new(dev),
-                phys,
-                mem,
-                queue,
-                family,
-                pool,
-                cmd,
-                done,
-                destinations: Vec::new(),
-                sources: Vec::new(),
-            })
+            Ok(Self { _entry: entry, instance, dev: Arc::new(dev), phys, mem, queue, family, pool, cmd, done })
         }
     }
 
@@ -294,8 +277,6 @@ impl Blit {
 
 impl Drop for Blit {
     fn drop(&mut self) {
-        self.destinations.clear();
-        self.sources.clear();
         // SAFETY: synchronous worker submissions are already complete; imports were destroyed above.
         unsafe {
             self.dev.destroy_fence(self.done, None);

@@ -52,7 +52,7 @@ cd runtime
 cargo test --workspace                 # every crate's tests
 cargo test -p onebridges thermal       # one crate, tests whose names contain "thermal"
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-cargo build --release --target aarch64-linux-android -p xnuhost \
+cargo build --release --target aarch64-linux-android -p xnuhost --bin xnuhost \
   --config 'target.aarch64-linux-android.rustflags=["-C","target-feature=+crt-static"]'  # a static phone program
 xnuhost/check-arm64.sh smoke check     # the static xnuhost under qemu-aarch64: the machinery, the test kernel's boots
 xnuhost/check-arm64.sh bench | rpc | parallel | ab   # the trap path's costs (docs/building.md section 4)
@@ -60,7 +60,7 @@ xnuhost/check-arm64.sh bench | rpc | parallel | ab   # the trap path's costs (do
 
 - Static programs (xnuhost, gpuctl, the phone checks) build with `crt-static` in a target dir of their own
   (`runtime/target/android-static` in `build.sh`); the dynamic ones (`oneios-audio`, `oneios-camera`, `camctl`,
-  `oneios-encoder`, `encctl`, `liboneios-display.so`) without (`runtime/target/android`). Static arm64 programs run on
+  `oneios-encoder`, `encctl`, `oneios-drm-blit`, `liboneios-display.so`) without (`runtime/target/android`). Static arm64 programs run on
   an x86_64 PC under `qemu-aarch64`.
 - Several builds at once: give each its own `CARGO_TARGET_DIR` (e.g. `runtime/target/NAME`), so cargo's lock never
   makes one wait.

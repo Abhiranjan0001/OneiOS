@@ -147,9 +147,12 @@ ok "oneios-tool build runtime STAGE without external/virglrenderer: refused (exi
 [ -f "$ROOT/external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c" ] || export XNUHOST_2D_ONLY=1
 # 6. A complete Rust-built stage: it runs elf-check.sh itself; then the same stage with the faulty library in it.
 ONEIOS_ROOT=$ROOT "$ONEIOS_TOOL" build runtime "$T/stage" > "$T/build.log" 2>&1 || { cat "$T/build.log"; fail "oneios-tool build runtime"; }
-for elf in liboneios-display.so oneios-audio oneios-camera camctl oneios-encoder encctl; do
+for elf in liboneios-display.so oneios-audio oneios-camera camctl oneios-encoder encctl oneios-drm-blit; do
   grep -q "^elf-check: bin/$elf: NEEDED " "$T/build.log" || { cat "$T/build.log"; fail "the Rust runtime build did not check bin/$elf"; }
 done
+# The display worker must run under Android's dynamic linker; static xnuhost cannot dlopen Vulkan.
+"$READELF" -l "$T/stage/bin/oneios-drm-blit" | grep -q 'program interpreter: /system/bin/linker64' ||
+  fail "bin/oneios-drm-blit is not an Android dynamic executable"
 grep -q '^elf-check: bin/liboneios-display.so: NEEDED .*libnativewindow.so' "$T/build.log" || fail "bin/liboneios-display.so does not need libnativewindow.so"
 grep -q '^elf-check: .* 0 failures$' "$T/build.log" || { cat "$T/build.log"; fail "the Rust runtime build: no summary of elf-check.sh"; }
 ok "oneios-tool build runtime STAGE: $(grep '^elf-check: .* 0 failures$' "$T/build.log" | sed 's/^elf-check: //')"

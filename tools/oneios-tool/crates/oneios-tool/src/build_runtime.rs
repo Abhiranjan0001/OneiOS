@@ -12,7 +12,7 @@ const TARGET: &str = "aarch64-linux-android";
 const NDK_REVISION: &str = "28.2.13676358";
 const STATIC: &[&str] =
     &["xnuhost", "gpuctl", "bridgectl", "wifictl", "brightctl", "batteryctl", "thermalctl", "sensorctl"];
-const DYNAMIC: &[&str] = &["oneios-audio", "oneios-camera", "camctl", "oneios-encoder", "encctl"];
+const DYNAMIC: &[&str] = &["oneios-audio", "oneios-camera", "camctl", "oneios-encoder", "encctl", "oneios-drm-blit"];
 const USAGE: &str = "usage: oneios-tool build runtime [--with-gunyah] STAGE | display OUT | gunyah [OUT] | --test";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -261,7 +261,7 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Resu
     let display = (component != Component::Gunyah).then(|| Scratch::new(&dynamic_dir)).transpose()?;
     let compile_static = |jobs| {
         if component == Component::All {
-            build.cargo(&static_dir, jobs, true, &["-p", "xnuhost", "--bins"])?;
+            build.cargo(&static_dir, jobs, true, &["-p", "xnuhost", "--bin", "xnuhost", "--bin", "gpuctl"])?;
             let mut args = vec!["-p", "onebridges"];
             for name in &STATIC[2..] {
                 args.extend(["--bin", name]);
@@ -281,6 +281,7 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Resu
             build.cargo(&dynamic_dir, jobs, false, &["-p", "onebridges", "--bin", "oneios-audio"])?;
             build.cargo(&dynamic_dir, jobs, false, &["-p", "onecamera", "--bins"])?;
             build.cargo(&dynamic_dir, jobs, false, &["-p", "oneencoder", "--bins"])?;
+            build.cargo(&dynamic_dir, jobs, false, &["-p", "xnuhost", "--bin", "oneios-drm-blit"])?;
         }
         build.display_library(&dynamic_dir, jobs)
     };

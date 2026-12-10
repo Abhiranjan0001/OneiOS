@@ -49,7 +49,8 @@ use crate::gpu3d::Entry;
 use crate::input::Failed;
 use crate::virtio_gpu::Done;
 
-mod vulkan_blit;
+mod blit_wire;
+mod blit_worker;
 
 // ---- the frame ---------------------------------------------------------------------------------------------------------
 /// xnuhost's shadow of the visible frame: `width` x `height` pixels, rows of `stride` bytes, in `format`
@@ -773,6 +774,7 @@ struct Display {
     /// display-ack=send: direct frames are answered at the send (docs/switches.md; config.rs "display-ack")
     ack_send: bool,
     drm_gpu_blit: bool,
+    runtime: String,
     /// True once a connected SHM display helper disconnected (EOF/EPIPE/ECONNRESET) or `close()` ran, until another
     /// helper connects (`helper_attach`): tells `gpu3d_kgsl` not to keep boosting the GPU/vCPUs while headless.
     headless: AtomicBool,
@@ -4386,8 +4388,14 @@ impl DrmCopyStages {
 enum DrmGpuBlit {
     #[default]
     Unopened,
-    Ready(Box<vulkan_blit::Blit>),
+    Ready(Box<DrmGpuImports>),
     Disabled,
+}
+
+struct DrmGpuImports {
+    worker: blit_worker::Worker,
+    destinations: Vec<u32>,
+    sources: Vec<(crate::virtio_gpu::BlobEntries, usize)>,
 }
 
 impl DrmGpuBlit {
@@ -4399,21 +4407,21 @@ impl DrmGpuBlit {
             let c = client(d);
             (c.ram_fd, c.ram_phys, c.ram_size)
         };
-        if ram_fd < 0
-            || drm_blit_layout(job.size, job.size, job.offset, job.stride, job.entries.iter().map(|e| e.length))
-                .is_none()
-        {
+        let Some(offset) =
+            drm_blit_layout(job.size, job.size, job.offset, job.stride, job.entries.iter().map(|e| e.length))
+        else {
+            return false;
+        };
+        if ram_fd < 0 {
             return false;
         }
-        let Some(src_len) = job.entries.iter().try_fold(0u64, |sum, e| sum.checked_add(u64::from(e.length))) else {
-            return false;
-        };
-        let Some(regions) = vulkan_blit::regions(rect, job.offset, job.stride, view.stride, src_len, target.len) else {
-            return false;
-        };
+        let src_len: u64 = job.entries.iter().map(|e| u64::from(e.length)).sum();
         if matches!(self, Self::Unopened) {
-            match vulkan_blit::Blit::open() {
-                Ok(dev) => *self = Self::Ready(Box::new(dev)),
+            match blit_worker::Worker::open(&d.runtime) {
+                Ok(worker) => {
+                    *self =
+                        Self::Ready(Box::new(DrmGpuImports { worker, destinations: Vec::new(), sources: Vec::new() }));
+                }
                 Err(why) => {
                     logi!("display: DRM GPU blit unavailable ({why}); using CPU copy");
                     *self = Self::Disabled;
@@ -4422,52 +4430,42 @@ impl DrmGpuBlit {
             }
         }
         let Self::Ready(dev) = self else { return false };
-        let dst = match dev.destinations.iter().position(|(fb, _)| *fb == target.fb) {
-            Some(i) => i,
-            None => {
-                let import = kms::export_buffer(target.drm_fd, target.handle)
-                    .map_err(|e| format!("KMS PRIME export: {e}"))
-                    .and_then(|fd| dev.import(fd, target.len, false));
-                match import {
-                    Ok(buffer) => {
-                        dev.destinations.push((target.fb, buffer));
-                        dev.destinations.len() - 1
-                    }
-                    Err(why) => {
-                        logi!("display: DRM GPU blit destination unavailable ({why}); using CPU copy");
-                        *self = Self::Disabled;
-                        return false;
-                    }
+        let result = (|| {
+            let dst = if let Some(i) = dev.destinations.iter().position(|fb| *fb == target.fb) {
+                i
+            } else {
+                let i = dev.destinations.len();
+                if i == blit_wire::SLOTS {
+                    return Err("too many KMS buffers for Vulkan worker".into());
                 }
-            }
-        };
-        let src = if let Some(i) = dev.sources.iter().position(|(entries, _)| Arc::ptr_eq(entries, &job.entries)) {
-            dev.sources.remove(i).1
-        } else {
-            let imported = crate::gpu3d::udmabuf_for_scanout(ram_fd, phys, size, &job.entries)
-                .map_err(|e| format!("guest DMA-BUF: {e}"))
-                .and_then(|fd| dev.import(fd, src_len, true));
-            match imported {
-                Ok(src) => src,
-                Err(why) => {
-                    logi!("display: DRM GPU blit source unavailable ({why}); using CPU copy");
-                    *self = Self::Disabled;
-                    return false;
-                }
-            }
-        };
-        let result = dev.copy(&src, &dev.destinations[dst].1, &regions);
+                let fd =
+                    kms::export_buffer(target.drm_fd, target.handle).map_err(|e| format!("KMS PRIME export: {e}"))?;
+                dev.worker.import(fd, target.len, i, false)?;
+                dev.destinations.push(target.fb);
+                i
+            };
+            let src = if let Some(i) = dev.sources.iter().position(|(entries, _)| Arc::ptr_eq(entries, &job.entries)) {
+                dev.sources.remove(i).1
+            } else {
+                let i = if dev.sources.len() == blit_wire::SOURCE_SLOTS {
+                    dev.sources.remove(0).1
+                } else {
+                    dev.sources.len()
+                };
+                let fd = crate::gpu3d::udmabuf_for_scanout(ram_fd, phys, size, &job.entries)
+                    .map_err(|e| format!("guest DMA-BUF: {e}"))?;
+                dev.worker.import(fd, src_len, i, true)?;
+                i
+            };
+            dev.worker.copy(src, dst, rect, offset, job.stride, view.stride)?;
+            dev.sources.push((job.entries.clone(), src));
+            Ok::<(), String>(())
+        })();
         if let Err(why) = result {
             logi!("display: DRM GPU blit failed ({why}); using CPU copy");
-            drop(src);
             *self = Self::Disabled;
             return false;
         }
-        // Keep at most three compositor surfaces imported; the immutable entry allocation is the identity.
-        if dev.sources.len() == 3 {
-            dev.sources.remove(0);
-        }
-        dev.sources.push((job.entries.clone(), src));
         true
     }
 }
@@ -4712,6 +4710,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         present_ahb: c.display_present_ahb,
         ack_send: c.display_ack_send,
         drm_gpu_blit: c.display_drm_gpu_blit && c.session_mode == config::SessionMode::Takeover,
+        runtime: c.runtime.clone(),
         headless: AtomicBool::new(false),
         drm_wake: drm.as_ref().and_then(|_| {
             // SAFETY: a new eventfd of ours, owned from here on.
