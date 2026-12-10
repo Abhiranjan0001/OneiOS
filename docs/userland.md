@@ -239,7 +239,8 @@ below):
   - selectors **7** keyseed and **8** verify identity: the OneiOS numbers are kept [U] — their shapes (a
     32-byte per-device per-label key out; a whole presented blob in for verification) fit none of the
     recovered frames and no recovered immediate contradicts the small numbers;
-  - every other selector `0xe00002c7` "not answered by this service", logged once per selector and
+  - every other selector: the 4-byte OneiOS version/status word and no key material, logged once per selector and
+    process (since 2026-12-10; `0xe00002c7` "not answered by this service" before that),
     process (`oneios-fairplay: selector N from NAME: 0x...`) so the channel completes instead of
     hanging and the boot log maps what remains (the first table's provisional 6/9/10 are retired there —
     the bridge never booted, so no client ever used them). **Never `0xE00002BD`** on any path: a
@@ -266,7 +267,8 @@ below):
   instead of hanging or restart-looping. **No content decryption, no playback-license emulation, no App Store
   purchase bypass**: the DRM key/attestation operations (content keys, playback licenses, the SEP/attestation)
   need Apple's server-issued keys for a recognized device — per-device key material sealed in a Secure Enclave
-  this phone has no path to — so they are not claimed and answer `0xe00002c7`, logged. The device certificate
+  this phone has no path to — so they are not claimed and answer the 4-byte version/status word with no key material,
+  logged (`0xe00002c7` until 2026-12-10). The device certificate
   is self-signed, not Apple-issued, and there is no RSA keypair (kernel `rsa.h` is pub-only).
 
 **Chain state on the store of 2026-12-04 (the owner's live Data store, image 27.2.1 24B156).** What runs
@@ -413,7 +415,8 @@ value. Two more things of ours are in the same log and are **not** fixed by this
   `Error A14: 2` (right after its own `container_system_path_for_identifier`), `Error A9: 0`,
   `Error A4`/`A5`/`A25: 4294922244` (`-45052`), then `A26`, `A27 - 1`, `A28`, `A30`, `A30 - 0`, `A33` between the
   start and the end. `akd` still ended `ADIProvisioningEnd failed. Error: -43004` with `AKAnisetteError Code=-8004`
-  and `AKUnderlyingADIErrors Code=-43004`. `fairplayd.H2` still got `selector 21 -> 0xe00002c7` and exited after
+  and `AKUnderlyingADIErrors Code=-43004`. `fairplayd.H2` still got `selector 21 -> 0xe00002c7` in that boot (the
+  bridge refused it until 2026-12-10; since then such a frame is answered in place) and exited after
   about 257 ms, which is shorter than any exit recorded with the bridge present (2.7 to 5.5 s); the fast-fail stub
   of `tools/sapd/fairplay_serve.c` then serves `com.apple.fairplayd*` with `KERN_FAILURE`. The kernel line
   `Failed to handle the new encryption key. Error 0xe00002d8` is Apple's stock XNU (`bsd/kern/sys_generic.c`, the

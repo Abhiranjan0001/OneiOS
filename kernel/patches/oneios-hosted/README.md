@@ -2837,9 +2837,11 @@ Data store's identity, bound to a caller scope label and optional request, mode 
 AppleMediaServices evidence demands: a 24-byte kind-tagged record, kind in 1..20, `OHW1`, OneiOS's own kind
 allocation); selector 26 device type (the OneiOS code first-word, model prefix in the 16-byte frame); selectors
 7 keyseed and 8 verify identity keep their OneiOS numbers (shapes fitting no recovered frame) — and logs every
-other selector once per selector and process (`oneios-fairplay: selector N from NAME: 0x...`), returning
-`0xe00002c7` "not answered by this service" (**never** `0xE00002BD`/`kIOReturnUnsupported` on any path: a
-lockdownd-style wrapper treats it as reopen). The three entitled user-client spellings
+other selector once per selector and process (`oneios-fairplay: selector N from NAME: 0x...`). Until 2026-12-10 an
+unimplemented selector returned `0xe00002c7` "not answered by this service"; since then (owner: no refusal by
+design) it is answered with the 4-byte OneiOS version/status word and no key material, and a selector-21 frame
+that is not OneiOS's `[mode][scope]` shape is answered in place like selector 100's frame. **Never**
+`0xE00002BD`/`kIOReturnUnsupported` on any path: a lockdownd-style wrapper treats it as reopen. The three entitled user-client spellings
 (`com_apple_driver_FairPlayIOKitUserClient` served by default, `AvpFairPlayUserClient`,
 `com_apple_driver_TestIOKitUserClient`) register as classes sharing the table, per identityd's entitlement list
 (`ABI-identityd-lockdownd.md` §1.1-1.2), and each spelling's open is logged once.
@@ -2857,8 +2859,8 @@ the registry (`OneiOSFairPlayDeviceId`, `OneiOSFairPlayDeviceType(Model)` etc.).
 - Not a security boundary and **not the real FairPlay**: its purpose is a **working FairPlay channel** (the
   service is present, opens, and answers the software device-identity surface), not content decryption — the
   DRM key/attestation operations (content keys, playback licenses, SE attestation, any purchase bypass) need
-  Apple's server-issued keys for a recognized device (no SEP here), so they are not claimed and answer
-  `0xe00002c7`, logged; the device certificate is self-signed, not
+  Apple's server-issued keys for a recognized device (no SEP here), so they are not claimed and answer the 4-byte
+  version/status word with no key material, logged (refused with `0xe00002c7` until 2026-12-10); the device certificate is self-signed, not
   Apple-issued, and there is no RSA keypair (kernel `rsa.h` is pub-only); the extracted `libCoreFP.so` /
   `libAMSKit.so` / `libFPDIFor3P.so` (Apple Music Android) are the staged audit artifacts of the mapping, not
   the crypto (they name the client-side device-identity interface, not the kernel ABI).

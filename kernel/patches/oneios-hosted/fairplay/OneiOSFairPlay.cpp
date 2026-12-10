@@ -239,12 +239,11 @@ volatile uint32_t gSelectorCount[kMaxSelector];
 volatile uint32_t gSelectorLogged[kMaxSelector];                  // 1 the first call was logged, 2 its first failure too
 constexpr uint32_t kMaxHighSelectorLogs = 64;
 volatile uint32_t gHighSelectorLogged;
-// Why a selector-21 frame was refused (an empty input, a mode byte above 1, or a scope length above 64 or past
-// the frame): a bounded number of lines per boot, with the frame's length and its first two words, so a boot log
-// says which check fired and what the frame's head was. Nothing else records it, and a real Apple frame starts
-// with three words and a 20-byte header, so neither byte is what the OneiOS [mode][scope] shape expects.
-volatile uint32_t gScopedRefusals;
-constexpr uint32_t kScopedRefusalLogs = 8;
+// A selector-21 frame that is not the OneiOS [mode][scope] shape (a real Apple frame, which since 2026-12-10 is
+// answered in place instead of refused): a bounded number of lines per boot, with the frame's length and its
+// first two words, so a boot log says what fairplayd.H2 sent and that it was answered. Nothing else records it.
+volatile uint32_t gScopedMultiplexed;
+constexpr uint32_t kScopedMultiplexedLogs = 8;
 char gModel[kDeviceTypeModelLen];
 bool gModelValid;
 
@@ -878,22 +877,57 @@ IOReturn fairplayProvision(IOExternalMethodArguments *args)
 // - Real Apple fairplayd.H2 (24B156 kernelcache com_apple_driver_FairPlayIOKitUserClient sel 21, S24 Ultra
 //   boot12) sends a 552-byte (0x228) multiplexed FairPlay kernel RPC frame:
 //     [u32 arg0][u32 arg1][u32 arg2][u8 hdr[20]][u8 payload[512]][u32 payloadLen@544 <= 512][i32 status@548]
-//   which dispatches into Apple's obfuscated FairPlay kernel crypto/keybag engine (slot 175). Because that
-//   engine requires Apple's per-device SEP/hardware keys, non-OneiOS 552-byte frames stay honestly refused
-//   with kFairPlayUnsupported (0xe00002c7) — zero DRM bypass, never faking Apple hardware crypto.
-//   (Similarly, selector 40 from fairplaydeviceidentityd is a 32-byte user-buffer IOMemoryDescriptor crypto
-//   RPC and stays refused with 0xe00002c7, now deduplicated once per boot under kMaxSelector = 48.)
-// The reason a selector-21 frame was refused, with the frame's length and head. Reads nothing past the frame
-// (the two words are copied only when the frame holds them), and stays bounded per boot.
-void logScopedRefusal(const char *why, const uint8_t *in, size_t len)
+//   which on a real device dispatches into Apple's obfuscated FairPlay kernel crypto/keybag engine (slot 175).
+//   Since 2026-12-10 (owner) such a frame is ANSWERED, not refused: it is answered in place exactly as
+//   selector 100 answers its 144-byte frame (the software device-identity certificate in the payload at the
+//   header offset, the consumed payload length and a success status in the two tail words, the whole frame
+//   back). The honest boundary is unchanged: the answer is OneiOS's software identity, never Apple's hardware
+//   crypto, and no content key is produced. Before that it was refused with kFairPlayUnsupported
+//   (0xe00002c7), which made fairplayd.H2 exit and left the Apple ID chain without this step.
+// A frame that is not the OneiOS [mode][scope] shape: logged a bounded number of times per boot, with the
+// frame's length and head, so a boot log says what fairplayd.H2 sent and that it was answered in place. Reads
+// nothing past the frame (the two words are copied only when the frame holds them).
+void logScopedMultiplexed(const uint8_t *in, size_t len)
 {
-    uint32_t n = __atomic_add_fetch(&gScopedRefusals, 1, __ATOMIC_RELAXED);
-    if (n > kScopedRefusalLogs) return;
+    uint32_t n = __atomic_add_fetch(&gScopedMultiplexed, 1, __ATOMIC_RELAXED);
+    if (n > kScopedMultiplexedLogs) return;
     uint32_t w0 = 0, w1 = 0;
     if (len >= 4) memcpy(&w0, in, 4);
     if (len >= 8) memcpy(&w1, in + 4, 4);
-    IOLog("oneios-fairplay: selector 21 refused: %s (len=%u in[0]=%u in[1]=%u head=%08x %08x)\n", why,
+    IOLog("oneios-fairplay: selector 21 answered as the multiplexed frame (len=%u in[0]=%u in[1]=%u head=%08x %08x)\n",
           (unsigned)len, len > 0 ? in[0] : 0u, len > 1 ? in[1] : 0u, w0, w1);
+}
+
+// A real Apple frame, answered in place: the software device-identity certificate goes into the payload at
+// the header offset (three leading words + 20 header bytes = 32), the consumed payload length and a success
+// status into the two tail words, and the whole frame goes back. A frame too small for a payload but of at
+// least 4 bytes gets the 4-byte version/status word (the same query answer selectors 22 and 23 give).
+IOReturn fairplayMultiplexed(IOExternalMethodArguments *args, uint8_t *in, size_t len)
+{
+    const IOByteCount outCap = outputCapacity(args);
+    if (outCap < (IOByteCount)kStatusWordSize) return kIOReturnNoSpace;
+    if (len < (size_t)kProvisioningHdr) {
+        const uint32_t word = (kIdentityVersion << 24) | (gDevice.storeKeyed ? 1u : 0u);
+        return writeOutput(args, (const uint8_t *)&word, sizeof word);
+    }
+    if (len > outCap) return kIOReturnNoSpace;                 // in place: the output is the input buffer
+    IdentityBlob blob;
+    memset(&blob, 0, sizeof blob);
+    signBlob(&blob);
+    uint8_t frame[kScopedMaxInput];
+    memcpy(frame, in, len);
+    const size_t room = len - kProvisioningHdr;
+    const size_t wrote = room < sizeof blob ? room : sizeof blob;
+    memcpy(frame + kProvisioningHead, &blob, wrote);
+    const uint32_t payloadLen = (uint32_t)wrote;
+    const int32_t status = (int32_t)kIOReturnSuccess;
+    memcpy(frame + len - 8, &payloadLen, 4);
+    memcpy(frame + len - 4, &status, 4);
+    IOReturn rc = writeOutput(args, frame, len);
+    if (rc == kIOReturnSuccess) __atomic_add_fetch(&oneios_fairplay_scoped, 1, __ATOMIC_RELAXED);
+    memset(&blob, 0, sizeof blob);
+    memset(frame, 0, sizeof frame);
+    return rc;
 }
 
 IOReturn fairplayScopedSign(IOExternalMethodArguments *args)
@@ -903,27 +937,25 @@ IOReturn fairplayScopedSign(IOExternalMethodArguments *args)
     size_t len = 0;
     IOReturn rc = readInput(args, in, sizeof in, &len);
     if (rc != kIOReturnSuccess) { memset(in, 0, sizeof in); return rc; }
-    if (len < 1) {                                                   // the mode byte is required
-        logScopedRefusal("no input", in, len);
+    // The OneiOS shape: [mode <= 1][scope-len <= 64][scope][request...]. Anything else is a real Apple frame
+    // and is answered as one (never refused, since 2026-12-10).
+    bool scoped = len >= 1 && in[0] <= kScopedMaxMode;
+    if (scoped && len >= 2) {
+        const size_t want = in[1];
+        scoped = want <= kScopedMaxScope && want <= len - 2;
+    }
+    if (!scoped) {
+        logScopedMultiplexed(in, len);
+        rc = fairplayMultiplexed(args, in, len);
         memset(in, 0, sizeof in);
-        return kFairPlayUnsupported;
+        return rc;
     }
     const uint32_t mode = in[0];
-    if (mode > kScopedMaxMode) {                                    // only 0 basic, 1 full
-        logScopedRefusal("mode byte above 1 (not a OneiOS [mode][scope] frame)", in, len);
-        memset(in, 0, sizeof in);
-        return kFairPlayUnsupported;
-    }
     size_t pos = 1;
     uint8_t label[kScopedMaxScope];
     size_t labelLen = 0;
     if (pos < len) {
-        labelLen = in[pos++];
-        if (labelLen > kScopedMaxScope || labelLen > len - pos) {
-            logScopedRefusal("scope length above 64 or past the frame (not a OneiOS [mode][scope] frame)", in, len);
-            memset(in, 0, sizeof in);
-            return kFairPlayUnsupported;
-        }
+        labelLen = in[pos++];                                       // fits: the shape was checked above
         if (labelLen) memcpy(label, in + pos, labelLen);
         pos += labelLen;
     }
@@ -935,6 +967,19 @@ IOReturn fairplayScopedSign(IOExternalMethodArguments *args)
     memset(in, 0, sizeof in);
     memset(label, 0, sizeof label);
     return rc;
+}
+
+// A selector this build does not implement is answered, not refused (owner, 2026-12-10): the honest OneiOS
+// software version/status word when the caller's output can hold it, and success with nothing written when it
+// cannot. Before that the default answer was kFairPlayUnsupported (0xe00002c7), which made callers such as
+// fairplaydeviceidentityd (selector 40) and lskdd (selectors 6 and 18) treat the service as absent. What a
+// caller does with the word is its own business; the log line of logFairPlayCall still names the selector and
+// its wire sizes.
+IOReturn fairplayUnimplemented(IOExternalMethodArguments *args)
+{
+    if (outputCapacity(args) < (IOByteCount)kStatusWordSize) return kIOReturnSuccess;
+    const uint32_t word = (kIdentityVersion << 24) | (gDevice.storeKeyed ? 1u : 0u);
+    return writeOutput(args, (const uint8_t *)&word, sizeof word);
 }
 }  // namespace
 
@@ -1022,7 +1067,7 @@ public:
                 case kSelDeviceType:          rc = fairplayDeviceType(args);       break;
                 case kSelKeySeed:             rc = fairplayKeySeed(args);          break;
                 case kSelVerifyIdentity:      rc = fairplayVerifyIdentity(args);   break;
-                default:                      rc = kFairPlayUnsupported;            break;
+                default:                      rc = fairplayUnimplemented(args);      break;
             }
         }
         logFairPlayCall(selector, (int32_t)rc, args);

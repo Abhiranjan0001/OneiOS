@@ -659,7 +659,8 @@
 # identity-provisioning surface is answered in software — 21 scoped identity sign, 22 device identity, 23
 # hardware info (the AMS-evidenced 24-byte kind-tagged record, kinds 1..20 our allocation), 26 device type;
 # 7 keyseed and 8 verify identity keep the OneiOS numbers — the semantic assignment is ours [U] until a staged
-# boot logs the real per-operation numbers; the DRM operations are honest refusals, and no path returns
+# boot logs the real per-operation numbers; the DRM operations answer the 4-byte version/status word with no key
+# material (honest refusals until 2026-12-10, when the owner asked for no refusal by design), and no path returns
 # 0xE00002BD (the lockdownd reopen trigger); the three entitled user-client spellings register as classes
 # sharing the table; the stager is oneios-tool image fairplay-patch / build.sh --patch-fairplay, the evidence
 # oneios-tool corefp boot LOG. Not a security boundary, not the real FairPlay. README.md, "0118"; the

@@ -19,9 +19,9 @@ answer.
 device-identity surface (device identity, keyseed, verify, device type, hardware info, scoped identity sign)
 — so the channel works instead of
 hanging or restart-looping on a missing service. It is **explicitly not** about content: **no content
-decryption of any kind, no playback-license emulation, no App Store purchase bypass.** Those operations stay
-refused (`0xe00002c7`, logged) because they need **Apple's server-issued keys for a recognized device** — key
-material this phone (no SEP) and this bridge do not have and do not fake.
+decryption of any kind, no playback-license emulation, no App Store purchase bypass.** Those operations are answered with the 4-byte OneiOS version/status word and **no key material** (since
+2026-12-10; before that they were refused with `0xe00002c7`, logged): they need **Apple's server-issued keys for a
+recognized device** — key material this phone (no SEP) and this bridge do not have and do not fake.
 
 ## Why
 
@@ -62,18 +62,21 @@ shapes:**
     with `outSize = 4`) AND keep the full 104-byte `'OFP1'` / 24-byte `'OHW1'` forms when `out >= 104` / `out >= 24`.
   - **Selector 21 `(in=552 out=552)`**: Apple's multiplexed FairPlay kernel RPC frame
     `[u32 arg0][u32 arg1][u32 arg2][u8 hdr[20]][u8 payload[512]][u32 payloadLen@544 <= 512][i32 status@548]`
-    dispatched into Apple's obfuscated FairPlay kernel engine (requiring Apple SEP/hardware keys). Non-OneiOS
-    552-byte frames stay honestly refused with `0xe00002c7` (zero DRM bypass), while OneiOS's `[mode <= 1]`
-    scoped-identity sign stays intact. Since 2026-12-10 each refusal also prints why, a bounded number of times
-    per boot: `oneios-fairplay: selector 21 refused: <reason> (len=<n> in[0]=<b0> in[1]=<b1> head=<w0> <w1>)`
-    (`logScopedRefusal`; at most `kScopedRefusalLogs = 8` lines), so a boot log says which of the three checks
-    (no input, a mode byte above 1, a scope length above 64 or past the frame) saw the frame and what its head
-    was. Nothing else records that, and a real Apple frame's first two bytes are neither a mode nor a scope
-    length.
+    dispatched into Apple's obfuscated FairPlay kernel engine (requiring Apple SEP/hardware keys). Since
+    2026-12-10 (owner) such a frame is **answered, not refused**: it is answered in place exactly as selector 100
+    answers its 144-byte frame (the software device-identity certificate in the payload at the header offset, the
+    consumed payload length and a success status in the two tail words, the whole frame back), while OneiOS's
+    `[mode <= 1]` scoped-identity sign stays intact. The honest boundary is unchanged: the answer is OneiOS's
+    software identity, never Apple's hardware crypto, and no content key is produced. Before that it was refused
+    with `0xe00002c7`, which made `fairplayd.H2` exit and left the Apple ID chain without this step. A bounded
+    number of lines per boot says what was answered: `oneios-fairplay: selector 21 answered as the multiplexed
+    frame (len=<n> in[0]=<b0> in[1]=<b1> head=<w0> <w1>)` (`logScopedMultiplexed`; at most
+    `kScopedMultiplexedLogs = 8` lines).
   - **Selector 40 `(in=32 out=32)`**: user-buffer `IOMemoryDescriptor` crypto RPC (`userAddr@8`, `bufSize@16`,
-    `dataLen@20`, returning FairPlay error `-42028` on failure). Stays honestly refused with `0xe00002c7` (zero DRM
-    bypass); raising `kMaxSelector` from 32 to 48 deduplicates its log line to once per boot instead of flooding
-    35+ identical lines.
+    `dataLen@20`, returning FairPlay error `-42028` on failure). Refused with `0xe00002c7` until 2026-12-10; since
+    then, like every selector this build does not implement, it is answered with the 4-byte OneiOS version/status
+    word and no key material (`fairplayUnimplemented`). Raising `kMaxSelector` from 32 to 48 keeps its log line to
+    once per boot instead of flooding 35+ identical lines.
 - `tools/sapd/fairplay_serve.c` lets Apple's real `fairplayd.H2` run natively when either kernel class is present,
   and now arms **`atexit()` + `__attribute__((destructor))`** in addition to `__DATA,__interpose` on `exit`/`_exit`
   (because `fairplayd.H2`'s `main()` returns via `retab` into dyld -> `libSystem`'s `exit()`, which bypassed
@@ -119,7 +122,7 @@ the `CFBundleIdentifier` property `com.apple.driver.FairPlayIOKit` and `OneiOSSo
 | Selector 7 — **keyseed** (OneiOS number kept) | a 32-byte key derived from the device root for a caller-supplied label (a label is optional; the default is `keyseed`): a stable per-device, per-label key a client can use as an opaque key. The number is kept because the shape (a key out for a label in) fits none of the recovered frames and no recovered immediate contradicts it [U]. |
 | Selector 8 — **verify identity** (OneiOS number kept) | check a presented blob's self-signature; a well-formed blob this service did not sign (or any wrong size) answers `0xe00002c7` "not answered by this service". Verifies the `OFP1` identity blob and the `OFS1` scoped-identity blob. |
 | Selector **100** — **provisioning** (adid's Anisette call, 2026-12-10) | adid opens FairPlayIOKit and calls selector 100 `(in=144 out=144)`; in the S24 Ultra boot the bridge answered `0xe00002c7`, and `ADIProvisioningEnd` then failed `-43004`. The 144-byte buffer is the same multiplexed FairPlay kernel RPC frame the 552-byte selector 21 stages (`[u32 arg0][u32 arg1][u32 arg2][u8 hdr[20]][u8 payload 104][u32 payloadLen][i32 status]`, 12 + 20 + 104 + 4 + 4 = 144), so it is a **provisioning** shape, not a content key. In place: the payload at offset 32 gets the 104-byte self-signed `OFP1` certificate, then the consumed payload length and a success status go in the two tail words; the caller's 32-byte header (the three leading words and the 20 header bytes) is left untouched. A buffer smaller than the frame but at least 4 bytes gets the 4-byte version/status word; under 4 bytes `kIOReturnNoSpace`. It is answered, not refused, because it is serviceable with the software identity (the honest boundary — content keys — is untouched). The selector and frame are published in the registry (`OneiOSFairPlayProvisioningSelector`, `…Frame`). |
-| Every other selector | `0xe00002c7` "not answered by this service", logged once per selector and process so the boot log names what fairplayd asks that this service does not answer. The first table's provisional numbers 6, 9 and 10 are retired into this refusal (the bridge has never booted, so no client ever used them). |
+| Every other selector | answered, since 2026-12-10 (owner): the 4-byte OneiOS version/status word when the caller's output can hold it, success with nothing written when it cannot (`fairplayUnimplemented`), logged once per selector and process so the boot log names what fairplayd asks. Before that the answer was `0xe00002c7` "not answered by this service". The first table's provisional numbers 6, 9 and 10 are retired into this answer (the bridge has never booted, so no client ever used them). |
 
 **Recovered shapes; assignments ours `[U]`; the boot log finalizes.** The shapes above are facts from the
 shipped binaries (ABI-fairplayd.md: fairplayd.H2 speaks `IOConnectCallStructMethod` only, 209 call sites; wire
@@ -133,7 +136,7 @@ that is the same-commit change of the kernel constants and this mirrored table
 (`tools/oneios-tool/crates/oneios-corefp/src/selectors.rs`; `kernel/tests/host.sh` checks the two agree). The
 doctrine the boot must confirm on the refusal side: nothing the open/init happy path needs ever returns
 `0xE00002BD` (a lockdownd-style wrapper treats it as reopen — ABI-identityd-lockdownd.md §2.1); this bridge
-returns `0xe00002c7` (logged) for the not-answered surface and defined codes for shape mismatches.
+answers the not-implemented surface with the 4-byte version/status word (logged) and defined codes for shape mismatches.
 
 ## What Apple Music does on Android (the client-side map, 7.1.0-beta)
 
@@ -256,7 +259,7 @@ RFC 2104 HMAC as the identity blob, over the same cross-checked SHA-256/HMAC pri
   decryption, playback-license emulation, any App Store purchase bypass, the SEP/attestation — are **not
   answered**, for one reason: they need **Apple's server-issued keys for a recognized device**, per-device key
   material (sealed in a Secure Enclave on a real iPhone) this phone has no path to. Claiming them would be
-  faking acceptance, so they come back `0xe00002c7` and are logged with the calling process.
+  faking acceptance, so they come back as the 4-byte OneiOS version/status word with no key material, and are logged with the calling process.
 - No RSA keypair (kernel `rsa.h` is pub-only), no Apple-signed certificate. A caller that demands an Apple
   certificate will not get one from this service, and the README says so.
 - The **device-type answer (26) is OneiOS's own enum** — `1` = "OneiOS hosted software FairPlay device" as the
@@ -294,7 +297,7 @@ trigger) and the doctrine comment is in the source; the three entitled user-clie
 the mirrored Rust table (`selectors.rs`) matches the kernel's numbers and names. `cargo test` in the tool runs
 the selector-map and `corefp boot` selector-report unit tests; `tools/oneios-tool/tests/corefp/run.sh` runs a
 synthetic boot with `oneios-fairplay: selector N …`
-lines (21, 22, 23, 26; the handshake 0; a retired number refused) through the report.
+lines (21, 22, 23, 26; the handshake 0; a retired number answered with the status word) through the report.
 
 **Compile proof.** `oneios-tool kernel gen fairplay` compiles `OneiOSFairPlay.cpp` with the `iokit`
 compile record's flags (arm64e, `-fapple-kext`, `-std=gnu++2b`) against the kernel headers — the same compile
@@ -333,8 +336,8 @@ question the owner asked: the fairplay stage (0118) + `--patch-fairplay` and the
 `--patch-sapd` are default-on stages of the same make-image run in this branch (`--no-fairplay` / `--no-sapd` opt out). — the identity fairplayd and the Store-chain daemons behind it (itunesstored,
 appstored, itunescloudd, amsaccountsd, …) would carry into their request signing. That is the whole surface
 this archive promises: the channel carries the identity, and the DRM-seeded operations (content keys, playback
-licenses, SE attestation) are refused with `0xe00002c7` because they need Apple's server-issued keys for a
-recognized device.
+licenses, SE attestation) are answered with the 4-byte version/status word and no key material, because they need
+Apple's server-issued keys for a recognized device.
 
 **The staged-boot evidence lines that the channel works** (in order, all in `phone log --save FILE` or a
 pulled `ioslog.txt`, read with `oneios-tool corefp boot`):
@@ -351,8 +354,9 @@ pulled `ioslog.txt`, read with `oneios-tool corefp boot`):
 5. `oneios-jobs:` keeps `com.apple.fairplayd.H2` enabled — the policy still wants it, and now it has its
    service.
 Any selector the real fairplayd uses that is not on the recovered surface appears as `selector N (unimplemented) from fairplayd:
-0xe00002c7 (not answered by this service)`; a DRM-seeded op appears the same way *by design* (no decryption,
-no playback licenses, no purchase bypass — the one-line reason is above and in "Honest limits").
+0x0` with the 4-byte version/status word (since 2026-12-10; `0xe00002c7 (not answered by this service)` before
+that); a DRM-seeded op appears the same way *by design* (no key material, so no decryption, no playback
+licenses, no purchase bypass — the one-line reason is above and in "Honest limits").
 
 ## What fairplayd.H2's own binary told us (2026-12-03, static)
 

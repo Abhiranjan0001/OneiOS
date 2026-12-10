@@ -323,11 +323,15 @@ addon).** Verified live on the phone:
   1. `fairplayd.H2` called selectors 22 and 23 with `(in=0 out=4)` and hit `0xe00002db` (`kIOReturnNoSpace`) because
      `OneiOSFairPlay.cpp` demanded `out >= 104` / `out >= 24`, while `fairplaydeviceidentityd` flooded selector 40
      `(in=32 out=32)` (~35x `0xe00002c7`). `OneiOSFairPlay.cpp` now answers 4-byte wire queries on selectors 22/23
-     alongside the full 104/24-byte structs (verified `0x0` in boot 13), keeps hardware-keyed selectors 21 (`in=552`)
-     and 40 (`in=32`) honestly refused (`0xe00002c7`, zero DRM bypass), and raises `kMaxSelector` to 48 to deduplicate
-     selector 40 logs. Since 2026-12-10 a refused selector-21 frame also prints why, a bounded number of times per
-     boot: `oneios-fairplay: selector 21 refused: <reason> (len=<n> in[0]=<b0> in[1]=<b1> head=<w0> <w1>)`, so a boot
-     log says which check saw the frame and what its head was (kernel/patches/oneios-hosted/fairplay/README.md).
+     alongside the full 104/24-byte structs (verified `0x0` in boot 13), and raises `kMaxSelector` to 48 to deduplicate
+     selector 40 logs. Selector 21 (`in=552`) and selector 40 (`in=32`) were honestly refused (`0xe00002c7`) until
+     2026-12-10; since then (owner) nothing is refused by design: a selector-21 frame that is not OneiOS's
+     `[mode][scope]` shape is answered in place like selector 100's frame (the software identity in the payload,
+     the consumed length and a success status in the tail words), and every selector this build does not implement
+     is answered with the 4-byte OneiOS version/status word and no key material. A bounded number of lines per boot
+     says what was answered: `oneios-fairplay: selector 21 answered as the multiplexed frame (len=<n> in[0]=<b0>
+     in[1]=<b1> head=<w0> <w1>)` (kernel/patches/oneios-hosted/fairplay/README.md). The honest boundary is unchanged:
+     no content key, no SEP, no decryption.
   2. When real `fairplayd.H2` returned from `main()` (~2–5 s after startup), dyld's `libSystemHelpers->exit()` bypassed
      `__DATA,__interpose` on `exit`/`_exit` and caused a 10.5 s respawn loop that left `com.apple.fairplayd.versioned`
      unserviced and stalled Apple Music's Radio tab. `fairplay_serve.c` now arms `atexit()` + `__attribute__((destructor))`
