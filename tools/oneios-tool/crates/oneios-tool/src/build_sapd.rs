@@ -399,7 +399,7 @@ const COMPAT_SPECS: [CompatSpec; 4] = [
         source: "../fairplay_serve.c",
         dylib: oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB,
         identifier: "org.oneios.compat.fairplay",
-        frameworks: &[],
+        frameworks: &["CoreFoundation", "IOKit"],
         libraries: &[],
         needs_mobile_gestalt: false,
     },

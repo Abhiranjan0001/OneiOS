@@ -182,6 +182,11 @@ union-mounts them at `/System/Library/Extensions/` (where Apple's Sandbox and Sy
     complex 1 OOL -> complex OOL reply) are multiplexed FairPlay-obfuscated OOL RPCs; when stub fallback is
     active, they stay honestly refused with `KERN_FAILURE`.
 
+The companion is also the kernel relay's handler (2026-12-10): it opens the FairPlay service with the type
+`0x4f4e45` and services `OneiOSFairPlayRelayUserClient` (0 register, 1 next, 2 answer), so every call the
+bridge does not implement in software is decided in user space
+(kernel/patches/oneios-hosted/fairplay/README.md, "The user-space relay").
+
 The gate is `oneios-sapd-inject` (default on; `oneios-sapd-inject=0` is the opt-out) plus 0121's
 `/private/var/oneios/enabled/sapd` marker. On a store without sapd the marker is absent and the patch is
 inert — no S24 Ultra default changes for a non-sapd boot. Each gated exec logs
