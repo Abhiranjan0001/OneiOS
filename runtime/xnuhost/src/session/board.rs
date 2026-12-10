@@ -441,14 +441,43 @@ impl Session {
         gic::map();
         uart::init(xm::BOARD_UART);
         self.image_set_open(config)?;
-        if config.native_cellular {
-            let supported_build = self.image_set.as_ref().is_some_and(|s| native_cellular_guest_build(&s.build));
-            let marker = b"oneios-baseband-abi-v1";
-            let conflicting_kext =
-                kernel.entries.iter().any(|entry| entry.name.starts_with("com.apple.driver.AppleBaseband"));
-            if !supported_build || conflicting_kext || !image.windows(marker.len()).any(|w| w == marker) {
-                loge!("cellular: requires an iOS 24A446 or 24B156 image and a matching rebuilt native baseband kernel");
-                return Err(BootFailed);
+        if config.boot_args.split_ascii_whitespace().any(|word| word.starts_with("oneios-native-cellular=")) {
+            // Only advertise the guest service after the host worker is ready. A direct boot argument
+            // cannot override native-cellular=0 or enable an unqualified session.
+            config.boot_args = config
+                .boot_args
+                .split_ascii_whitespace()
+                .filter(|word| !word.starts_with("oneios-native-cellular="))
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        if config.native_cellular != Some(false) {
+            let eligibility = super::bridges::native_cellular_host_status(config).and_then(|()| {
+                let supported_build = self.image_set.as_ref().is_some_and(|s| native_cellular_guest_build(&s.build));
+                let marker = b"oneios-baseband-abi-v1";
+                let conflicting_kext =
+                    kernel.entries.iter().any(|entry| entry.name.starts_with("com.apple.driver.AppleBaseband"));
+                if !supported_build || conflicting_kext || !image.windows(marker.len()).any(|w| w == marker) {
+                    return Err("requires iOS 24A446 or 24B156 and a matching rebuilt baseband kernel without a conflicting kext");
+                }
+                Ok(())
+            });
+            self.bridges.native_cellular_candidate = match native_cellular_choice(config.native_cellular, eligibility) {
+                Ok(enabled) => enabled,
+                Err(why) => {
+                    loge!("cellular: {why}");
+                    return Err(BootFailed);
+                }
+            };
+            if !self.bridges.native_cellular_candidate
+                && config
+                    .host
+                    .as_ref()
+                    .is_some_and(|host| matches!(host.0.name, "galaxy-s24-ultra" | "galaxy-s25-ultra"))
+            {
+                if let Err(why) = eligibility {
+                    logi!("cellular: keeping existing network path ({why})");
+                }
             }
         }
         // iOS 16.5 (20F66, the Galaxy A56's userland): the kernel's 16.5 switches the image set's xnuhost.conf may not
@@ -1486,6 +1515,15 @@ mod tests {
     }
 }
 
+/// Auto is enabled on eligible sessions but falls back without failing a boot. Explicit on is strict.
+fn native_cellular_choice(request: Option<bool>, eligible: Result<(), &'static str>) -> Result<bool, &'static str> {
+    match request {
+        Some(false) => Ok(false),
+        Some(true) => eligible.map(|()| true),
+        None => Ok(eligible.is_ok()),
+    }
+}
+
 /// Keep the experimental bridge to the two explicit iPhone18,2 guest profiles.
 /// A new OS build needs its userland-to-baseband ABI checked before widening this.
 fn native_cellular_guest_build(build: &str) -> bool {
@@ -1494,7 +1532,15 @@ fn native_cellular_guest_build(build: &str) -> bool {
 
 #[cfg(test)]
 mod native_cellular_tests {
-    use super::native_cellular_guest_build;
+    use super::{native_cellular_choice, native_cellular_guest_build};
+
+    #[test]
+    fn native_cellular_auto_falls_back_and_off_always_wins() {
+        assert_eq!(native_cellular_choice(None, Ok(())), Ok(true));
+        assert_eq!(native_cellular_choice(None, Err("unsupported")), Ok(false));
+        assert_eq!(native_cellular_choice(Some(false), Ok(())), Ok(false));
+        assert_eq!(native_cellular_choice(Some(true), Err("unsupported")), Err("unsupported"));
+    }
 
     #[test]
     fn native_cellular_allows_pinned_ios_builds_only() {
