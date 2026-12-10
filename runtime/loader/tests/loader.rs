@@ -466,8 +466,9 @@ fn machine_artwork_subtype() {
     let pr = pt.find("product").unwrap();
     assert_eq!(str_of(pr, "artwork-device-idiom"), Some("pad"));
     assert_eq!(u32_of(pr, "artwork-device-subtype"), Some(2752));
-    assert_eq!(str_of(pr, "regulatory-model-number"), Some("A3360"));
     assert!(pr.get("island-notch-location").is_none());
+    ipad.production_fuses = true;
+    assert_eq!(str_of(&ipad.tree().unwrap(), "regulatory-model-number"), Some("A3360"));
 }
 
 #[test]
