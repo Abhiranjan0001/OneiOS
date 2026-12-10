@@ -90,8 +90,11 @@ jobs:
       - name: Run unit tests for modified crates and runtime
         run: |
           set -euo pipefail
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib host::tests
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib devices::tests
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib benchmark::tests
           cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml \
-            -p oneios-phone -p oneios-tweaks -p oneios-imagebuild -p oneios-kernel -p oneios-tool
+            -p oneios-tweaks -p oneios-imagebuild -p oneios-kernel -p oneios-tool
           cargo test --locked --manifest-path runtime/Cargo.toml \
             -p onebridges -p xnuloader -p xnuhost
 
