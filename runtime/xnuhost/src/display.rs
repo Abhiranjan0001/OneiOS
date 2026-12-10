@@ -1226,6 +1226,8 @@ mod kms {
     pub const ATOMIC_NONBLOCK: u32 = 0x0200;
     pub const ATOMIC_ALLOW_MODESET: u32 = 0x0400;
     pub const PROP_RANGE: u32 = 1 << 1;
+    const PROP_IMMUTABLE: u32 = 1 << 2;
+    const PROP_ENUM: u32 = 1 << 3;
     /// `DRM_MODE_PROP_BITMASK` (`1 << 5 = 0x20`; `1 << 4 = 0x10` is `DRM_MODE_PROP_BLOB`).
     pub const PROP_BITMASK: u32 = 1 << 5;
     pub const MODE_TYPE_PREFERRED: u32 = 1 << 3;
@@ -2493,6 +2495,90 @@ mod kms {
         std::str::from_utf8(&raw[..len]).unwrap_or("")
     }
 
+    /// `struct drm_mode_property_enum` from the DRM UAPI.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct PropertyEnum {
+        pub value: u64,
+        pub name: [u8; 32],
+    }
+
+    /// A connector `lp` enum with distinct, driver-advertised ON and LP1 choices. Merely finding it does
+    /// not establish OLED hardware, the guest's doze ABI, or that the panel can present frames in LP1.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct SdePanelPower {
+        property: u32,
+        on: u64,
+        lp1: u64,
+    }
+
+    impl SdePanelPower {
+        pub fn discover(property: u32, flags: u32, values: &[PropertyEnum]) -> Option<Self> {
+            if property == 0 || flags & PROP_ENUM == 0 || flags & PROP_IMMUTABLE != 0 {
+                return None;
+            }
+            let named = |name| {
+                let mut matches = values.iter().filter(|entry| prop_name(&entry.name) == name);
+                let first = matches.next()?;
+                (matches.next().is_none() && values.iter().filter(|entry| entry.value == first.value).count() == 1)
+                    .then_some(first.value)
+            };
+            Some(Self { property, on: named("ON")?, lp1: named("LP1")? })
+        }
+
+        pub fn on(self) -> u64 {
+            self.on
+        }
+
+        pub fn lp1(self) -> u64 {
+            self.lp1
+        }
+
+        /// Check without committing first. No commit is made after an unsupported test, and a failed
+        /// real commit is reported, not treated as a completed power transition.
+        pub fn transition(self, current: u64, target: u64, mut atomic: impl FnMut(u32, u64, u32) -> bool) -> bool {
+            if target != self.on && target != self.lp1 {
+                return false;
+            }
+            current == target
+                || (atomic(self.property, target, ATOMIC_ALLOW_MODESET | ATOMIC_TEST_ONLY)
+                    && atomic(self.property, target, ATOMIC_ALLOW_MODESET))
+        }
+    }
+
+    fn sde_panel_power(raw: RawFd, prop_id: u32, flags: u32, count: u32) -> Option<SdePanelPower> {
+        // Reject bad counts and an unexpectedly different enum between the count and fill ioctls.
+        if !(2..=16).contains(&count) || flags & PROP_ENUM == 0 || flags & PROP_IMMUTABLE != 0 {
+            return None;
+        }
+        let mut enums = [PropertyEnum::default(); 16];
+        let mut p = GetProperty {
+            prop_id,
+            enum_blob_ptr: enums.as_mut_ptr() as u64,
+            count_enum_blobs: count,
+            ..Default::default()
+        };
+        if !call(raw, GETPROPERTY, &mut p) || p.count_enum_blobs != count || prop_name(&p.name) != "lp" {
+            return None;
+        }
+        SdePanelPower::discover(prop_id, p.flags, &enums[..count as usize])
+    }
+
+    fn atomic_connector_power(raw: RawFd, connector_id: u32, property: u32, value: u64, flags: u32) -> bool {
+        let count = 1u32;
+        let mut req = Atomic {
+            flags,
+            count_objs: 1,
+            objs_ptr: &connector_id as *const u32 as u64,
+            count_props_ptr: &count as *const u32 as u64,
+            props_ptr: &property as *const u32 as u64,
+            prop_values_ptr: &value as *const u64 as u64,
+            reserved: 0,
+            user_data: 0,
+        };
+        call(raw, ATOMIC, &mut req)
+    }
+
     /// Desired value to ensure a Treble DRM connector is powered on and unblanked, or `None` if already ok/unrelated:
     /// - `"DPMS"`: `0` (`DRM_MODE_DPMS_ON`) whenever non-zero (`STANDBY`/`SUSPEND`/`OFF`)
     /// - `"lp"`: `0` (`SDE_MODE_DPMS_ON`) on Qualcomm SDE (`msm-4.14`+) whenever non-zero (`LP1`/`LP2`/`OFF`)
@@ -2551,12 +2637,29 @@ mod kms {
             }
             let cur = prop_vals[i];
             let range_max = (gp.flags & PROP_RANGE != 0 && gp.count_values == 2).then_some(values[1]);
-            let want = if !include_dpms && name == "DPMS" {
+            let sde = (name == "lp").then(|| sde_panel_power(raw, gp.prop_id, gp.flags, gp.count_enum_blobs)).flatten();
+            let want = if let Some(sde) = sde {
+                notes.push(format!("lp enum ON={} LP1={}", sde.on(), sde.lp1()));
+                (cur != sde.on()).then_some(sde.on())
+            } else if !include_dpms && name == "DPMS" {
                 None
             } else {
                 connector_power_fix(name, cur, gp.flags, range_max)
             };
             if let Some(target) = want {
+                // Wake an explicitly identified LP1 state on a bound connector. Before SETCRTC,
+                // for other states, or if atomic is rejected, retain the legacy ON recovery.
+                if include_dpms
+                    && sde.is_some_and(|mode| {
+                        cur == mode.lp1()
+                            && mode.transition(cur, target, |property, value, flags| {
+                                atomic_connector_power(raw, connector_id, property, value, flags)
+                            })
+                    })
+                {
+                    notes.push(format!("{name} {cur}->{target} (atomic ok)"));
+                    continue;
+                }
                 let mut set = ConnectorSetProperty { value: target, prop_id: prop_ids[i], connector_id };
                 if call(raw, SETPROPERTY, &mut set) {
                     notes.push(format!("{name} {cur}->{target} (ok)"));
