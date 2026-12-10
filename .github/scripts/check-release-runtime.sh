@@ -4,6 +4,8 @@ set -euo pipefail
 archive=${1:?usage: check-release-runtime.sh ARCHIVE VERSION COMMIT}
 version=${2:?missing version}
 commit=${3:?missing commit}
+auth_mode=${4:-report}
+[[ "$auth_mode" == report || "$auth_mode" == require-auth ]] || { echo "invalid auth-check mode" >&2; exit 2; }
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 tar --zstd -tf "$archive" > "$dir/list"
@@ -26,4 +28,12 @@ for f in kernel/{,24B156/}{xnu.macho,xnu.macho.build.json,gpuaddon,gpuaddon.cdha
   jq -e --arg f "$f" 'any(.files[]; .path == $f and .size > 0)' "$dir/runtime.json" >/dev/null ||
     { echo "$f missing or empty in manifest" >&2; exit 1; }
 done
-echo "Verified full runtime: both kernels, both Adreno/camera sets and boot addons, plus A56 Metal/GL"
+tar --zstd -xf "$archive" -C "$dir" -- kernel/{,24B156/}{xnu.macho.build.json,gpuaddon,gpuaddon.cdhashes}
+if ! bash "$(dirname "${BASH_SOURCE[0]}")/check-auth-addons.sh" "$dir"; then
+  if [[ "$auth_mode" == require-auth ]]; then
+    echo "Release refused: refresh the verified guest seed with the Apple ID and FairPlay companions." >&2
+    exit 1
+  fi
+  echo "::warning::Auth add-on incomplete: this CI artifact is not publishable as a complete release."
+fi
+echo "Verified runtime structure: both kernels, both Adreno/camera sets and boot addons, plus A56 Metal/GL"

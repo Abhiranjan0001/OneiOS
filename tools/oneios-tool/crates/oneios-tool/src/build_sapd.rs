@@ -309,14 +309,9 @@ impl<'a> SapdBuild<'a> {
 
         let mescal_src = work.join("inject_mescal.m");
         stage_mescal_source(&mescal_src)?;
-        let fairplay_src = self.root.join("tools/sapd/fairplay_serve.c");
-        if !fairplay_src.is_file() {
-            return Err(format!("sapd-build: missing {}", fairplay_src.display()).into());
-        }
 
         let mescal = work.join("libhakios-mescal.dylib");
         let store = work.join("libhakios-store.dylib");
-        let fairplay = work.join("liboneios-fairplay.dylib");
 
         struct DylibSpec<'b> {
             source: PathBuf,
@@ -332,7 +327,6 @@ impl<'a> SapdBuild<'a> {
                 objc_arc: false,
                 frameworks: &["Foundation", "CoreFoundation"],
             },
-            DylibSpec { source: fairplay_src, output: &fairplay, objc_arc: false, frameworks: &[] },
         ];
         pool.install(|| {
             compile.par_iter().try_for_each(|spec| -> Result<()> {
@@ -349,12 +343,12 @@ impl<'a> SapdBuild<'a> {
                 checked(&mut clang, "compile sapd injection dylib")
             })
         })?;
-        for library in [&mescal, &store, &fairplay] {
+        for library in [&mescal, &store] {
             checked(Command::new(&ldid).arg("-S").arg(library), "sign sapd injection dylib")?;
             copy_artifact(library, &self.out.join("lib").join(library.file_name().unwrap()))?;
         }
         let compat_dir = build_compat_with_jobs(self.root, Some(work.join("compat")), jobs)?;
-        for name in oneios_ios::addon::COMPAT_DYLIBS {
+        for name in oneios_ios::addon::COMPAT_DYLIBS.into_iter().chain([oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB]) {
             copy_artifact(&compat_dir.join(name), &self.out.join("lib").join(name))?;
         }
         println!(
@@ -376,7 +370,7 @@ struct CompatSpec {
     needs_mobile_gestalt: bool,
 }
 
-const COMPAT_SPECS: [CompatSpec; 3] = [
+const COMPAT_SPECS: [CompatSpec; 4] = [
     CompatSpec {
         source: "OneiOSAppleID.mm",
         dylib: "liboneios-appleid.dylib",
@@ -401,10 +395,17 @@ const COMPAT_SPECS: [CompatSpec; 3] = [
         libraries: &[],
         needs_mobile_gestalt: false,
     },
+    CompatSpec {
+        source: "../fairplay_serve.c",
+        dylib: oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB,
+        identifier: "org.oneios.compat.fairplay",
+        frameworks: &[],
+        libraries: &[],
+        needs_mobile_gestalt: false,
+    },
 ];
 
-/// Compile and sign the 3 pure in-tree `BSD-2-Clause-Patent` compatibility shims
-/// (`liboneios-{appleid,activation,location}.dylib` from `tools/sapd/compat/*.mm`) into `out`
+/// Compile and sign the three in-tree compatibility shims and FairPlay companion into `out`
 /// (default: `out/compat`). Uses OneiOS's built-in Rust signer (`oneios_ios::sign::sign`,
 /// falling back to `ldid -S` only if `codesign_allocate` is absent) and verifies every output
 /// via `oneios_tweaks::macho::describe`.
@@ -453,18 +454,14 @@ fn build_compat_with_jobs(root: &Path, out: Option<PathBuf>, jobs: usize) -> Res
     pool.install(|| {
         COMPAT_SPECS.par_iter().try_for_each(|spec| -> Result<()> {
             let output = out.join(spec.dylib);
-            let mut clang = Command::new(root.join("scripts/ios/ios-clang++"));
+            let objc = spec.source.ends_with(".mm");
+            let mut clang = Command::new(root.join(if objc { "scripts/ios/ios-clang++" } else { "scripts/ios/ios-clang" }));
+            clang.args(["-dynamiclib", "-O2", "-Wl,-not_for_dyld_shared_cache"]);
+            if objc {
+                clang.args(["-Wall", "-Wextra", "-Werror", "-fobjc-arc"]);
+            }
             clang
-                .args([
-                    "-dynamiclib",
-                    "-O2",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-Wl,-not_for_dyld_shared_cache",
-                    "-fobjc-arc",
-                    "-install_name",
-                ])
+                .arg("-install_name")
                 .arg(format!("/System/Library/Extensions/{}", spec.dylib))
                 .arg("-I")
                 .arg(&compat_dir);
@@ -547,7 +544,7 @@ fn build_compat_with_jobs(root: &Path, out: Option<PathBuf>, jobs: usize) -> Res
         }
     }
     fs::write(out.join("cdhashes.txt"), format!("{}\n", cdhash_lines.join("\n")))?;
-    println!("compat: built 3 shims in {}", out.display());
+    println!("compat: built {} signed shims and companions in {}", COMPAT_SPECS.len(), out.display());
     Ok(out)
 }
 

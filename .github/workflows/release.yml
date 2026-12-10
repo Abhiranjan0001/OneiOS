@@ -576,7 +576,7 @@ jobs:
           ls -l "${files[@]}"
       - name: Refuse to publish an incomplete runtime
         if: needs.plan.outputs.runtime == 'true'
-        run: .github/scripts/check-release-runtime.sh "out/release/oneios-runtime-$VERSION-arm64.tar.zst" "$VERSION" "$GITHUB_SHA"
+        run: .github/scripts/check-release-runtime.sh "out/release/oneios-runtime-$VERSION-arm64.tar.zst" "$VERSION" "$GITHUB_SHA" require-auth
       - name: Notes
         run: |
           set -euo pipefail

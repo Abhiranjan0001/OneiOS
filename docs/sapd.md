@@ -61,6 +61,11 @@ skipped byte through the reader. Their hardware-ID override patch is **not** tak
 
 ## The build
 
+`oneios-tool build guest compat` builds the in-tree Apple ID, activation, and location shims plus the
+FairPlay companion for the default release add-on. It does not build standalone SAPD or fetch Apple assets.
+The release checks the two hosted kernel patches and logs inclusion per guest build. The separate SAPD kit
+below remains opt-in.
+
 The Rust guest builder owns the orchestration (no Python, no Go module in the tree, no Apple file in the
 repo — everything it downloads or builds lands in git-ignored `out/`):
 

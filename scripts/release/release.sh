@@ -104,6 +104,7 @@ fi
 [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.]*)?$ ]] \
   || die "usage: scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal] [--metal-amd-dir DIR | --no-metal-amd]"
 [ "$RUNTIME$APK" != 00 ] || die "--runtime-only and --apk-only together build nothing"
+[ "$RUNTIME" != 0 ] || echo "auth add-on: SKIPPED runtime shims and kernel patches (--apk-only explicitly selected)"
 # Refuse silent downgrades from metal2vulkan-rt back to legacy 624bab3 (default since v0.1.38; v0.1.37 downgraded by mistake).
 METAL_RUNTIME_KIND=none
 if [ "$RUNTIME" = 1 ]; then
@@ -132,7 +133,7 @@ fi
 TAG=v$VERSION
 
 # --- What is released: HEAD of main as origin has it, the fork's commit as its origin has it.
-for t in gh git zstd keytool sha256sum; do command -v "$t" > /dev/null || die "missing $t"; done
+for t in gh git zstd keytool sha256sum jq; do command -v "$t" > /dev/null || die "missing $t"; done
 SHA=$(git rev-parse HEAD)
 git diff --quiet HEAD -- . ':!app' || die "the checkout has uncommitted changes to tracked files: commit or stash them"
 git fetch -q origin main
@@ -267,7 +268,7 @@ lane_runtime() {
       cached_build "metal-${METAL_RT:-default}-24A446" "$(plugin_key "${METAL_TARGETS[0]}" "$METAL_RT" "${metal_in[@]}")" "$g" \
         "$ONEIOS_TOOL" build guest metal --build 24A446 --out "$g" "${rt_args[@]}"
       cached_build camera "$(plugin_key camera userland/camera "${tools[@]}")" "$g/camera" "$ONEIOS_TOOL" build guest camera --build 24A446 --out "$g"
-      cached_build compat "$(plugin_key compat tools/sapd/compat tools/oneios-tool/crates/oneios-tool/src/build_sapd.rs "${tools[@]}")" "$g/compat" \
+      cached_build compat "$(plugin_key compat tools/sapd/compat tools/sapd/fairplay_serve.c tools/oneios-tool/crates/oneios-tool/src/build_sapd.rs "${tools[@]}")" "$g/compat" \
         "$ONEIOS_TOOL" build guest compat --out "$g/compat"
       "$ONEIOS_TOOL" ios addon "$g/NativeAdrenoMetal.gpuaddon" --metal "$g/NativeAdrenoMetal.bundle" --camera "$g/camera/H9ISP.mediacapture" --compat "$g/compat"
       for target in "${METAL_TARGETS[@]:1}"; do
@@ -284,7 +285,9 @@ lane_runtime() {
       [ ! -f "$METAL_FROM/camera/H9ISP.mediacapture" ] || guest+=(CAMERA_DIR="$METAL_FROM/camera")
       [ ! -f "$METAL_FROM/NativeAdrenoMetal.gpuaddon" ] || guest+=(METAL_BOOT_ADDON=1)
       more_metal=${METAL_MORE_FROM:-} ;;
-    none) echo "--no-metal: no Metal plug-in in this runtime" ;;
+    none)
+      echo "auth add-on: SKIPPED Apple ID shim and FairPlay companion (--no-metal explicitly selected)"
+      [ "$PUBLISH" = 0 ] || { echo "release: use --build-only for a runtime without auth add-ons"; return 1; } ;;
   esac
   # the Galaxy A56's GPU plug-ins beside the Adreno one (docs/a56-gpu.md 6): built from HEAD, or --metal-amd-dir's
   local ga=$OUT/guest-a56
@@ -308,6 +311,10 @@ lane_runtime() {
     echo "the package has members outside the runtime's folders (above)"; return 1
   fi
   [ "$(head -n 1 "$OUT/members.txt")" = runtime.json ] || { echo "runtime.json is not the first member"; return 1; }
+  if [ "$METAL" != none ]; then
+    bash .github/scripts/check-auth-addons.sh "$d" ||
+      { echo "release: auth add-on incomplete; do not publish (rebuild the guest add-ons and kernels)"; return 1; }
+  fi
   # the Metal bundle as runtime.json names it (`package manifest` checked its files against its record): for the notes
   if [ "$METAL" != none ]; then
     . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"

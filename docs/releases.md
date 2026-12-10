@@ -3,6 +3,14 @@
 Owner: release-kernel. Builder: `oneios-tool build package` (`build_package.rs`). Support: `runtime/package/`, `.github/workflows/release.yml`,
 `.github/scripts/`, `kernel/publish.sh`.
 
+Default local builds include the in-tree Apple ID compatibility shim and FairPlay companion in both
+iOS 27 boot add-ons. Release checks name each included dylib and required hosted kernel patch
+(0118 and 0124) in the logs. A normal release fails if either iOS build is missing one. CI's
+development artifacts report incomplete shims; the public release job requires a refreshed, verified
+guest seed. Local `--no-metal --build-only` and `--apk-only` runs log that the runtime check was skipped.
+A boot add-on does not prove a successful sign-in. Standalone SAPD, Apple's daemon and firmware or
+asset caches are not public runtime release contents. See [the guest build guide](sapd.md#the-build).
+
 ## What a release is
 
 Up to two assets and their checksums on a GitHub release of `akshaynexus/OneiOS`, from one run of
