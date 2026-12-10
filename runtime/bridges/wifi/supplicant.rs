@@ -116,7 +116,7 @@ pub struct Security {
 fn suites(p: &[u8], wpa1: bool, out: &mut Security, akm: bool) {
     const RSN_OUI: [u8; 3] = [0x00, 0x0f, 0xac];
     const WPA_OUI: [u8; 3] = [0x00, 0x50, 0xf2];
-    for s in p.chunks_exact(4) {
+    for s in p.as_chunks::<4>().0 {
         if s[..3] != if wpa1 { WPA_OUI } else { RSN_OUI } {
             continue;
         }

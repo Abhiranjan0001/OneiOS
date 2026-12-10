@@ -884,7 +884,7 @@ impl Policy {
                     && fast_for_hw
                     && (self.misses == 0
                         || (self.fast_at_top >= MID_DECAY_DELAY
-                            && (self.fast_at_top - MID_DECAY_DELAY) % MID_DECAY_STEP == 0))
+                            && (self.fast_at_top - MID_DECAY_DELAY).is_multiple_of(MID_DECAY_STEP)))
                 {
                     self.mid_x16 = (self.mid_x16 - 1).max(hw_ratio);
                 }
@@ -914,7 +914,7 @@ impl Policy {
                     true
                 } else {
                     self.fast_at_top >= POST_MISS_DECAY_DELAY
-                        && (self.fast_at_top - POST_MISS_DECAY_DELAY) % POST_MISS_DECAY_STEP == 0
+                        && (self.fast_at_top - POST_MISS_DECAY_DELAY).is_multiple_of(POST_MISS_DECAY_STEP)
                 };
                 if decay {
                     // A spike at the governor's clock (e.g. during boot) must not lock the GPU at TOP forever:

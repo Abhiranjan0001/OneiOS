@@ -83,7 +83,7 @@ impl Mapping {
     }
 
     fn u32_at(&self, offset: usize) -> &AtomicU32 {
-        debug_assert!(offset + 4 <= self.size && offset % 4 == 0);
+        debug_assert!(offset + 4 <= self.size && offset.is_multiple_of(4));
         // SAFETY: inside the mapping, 4-aligned (page-relative offsets of the layout above).
         unsafe { &*self.at.as_ptr().add(offset).cast::<AtomicU32>() }
     }

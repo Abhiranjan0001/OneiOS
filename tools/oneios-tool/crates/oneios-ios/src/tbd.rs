@@ -314,6 +314,7 @@ pub struct Exports {
     pub install_name: String,
     pub symbols: BTreeSet<String>,
     pub reexports: Vec<String>,
+    pub has_target_entries: bool,
 }
 
 pub fn exports(text: &str, target: &str) -> Result<Vec<Exports>> {
@@ -349,7 +350,10 @@ pub fn exports(text: &str, target: &str) -> Result<Vec<Exports>> {
             .and_then(Y::as_str)
             .ok_or_else(|| anyhow!("a document has no install-name"))?
             .to_string();
-        out.push(Exports { install_name, symbols, reexports });
+        let has_target_entries = ["reexported-libraries", "exports", "reexports"]
+            .into_iter()
+            .any(|key| d.get(key).map(Y::items).unwrap_or_default().iter().any(mine));
+        out.push(Exports { install_name, symbols, reexports, has_target_entries });
     }
     Ok(out)
 }

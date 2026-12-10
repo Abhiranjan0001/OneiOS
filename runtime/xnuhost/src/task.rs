@@ -44,10 +44,18 @@ enum To {
 }
 
 /// Every system call traps (SIGSYS), except the stub's own: those whose instruction pointer is inside the stub's text
-/// and whose number the stub uses. mmap from the stub must name one of the two memfds or no file. iOS code issues
-/// `svc #0x80` with XNU's number in x16; Linux would read x8 and run something else, so nothing issued from outside
-/// the stub may reach Linux. Returns the instruction count, 0 when the text crosses a 4 GiB line.
-pub fn filter(f: &mut [XsFilterInsn; XS_FILTER_MAX], text_lo: u64, text_hi: u64, ram_fd: i32, trap_fd: i32) -> u32 {
+/// and whose number the stub uses. mmap from the stub must name the RAM (its one memfd, or one of the dma-buf chunk
+/// descriptors of `ram-heap`), the trap memfd, or no file. iOS code issues `svc #0x80` with XNU's number in x16; Linux
+/// would read x8 and run something else, so nothing issued from outside the stub may reach Linux. Returns the
+/// instruction count, 0 when the text crosses a 4 GiB line.
+pub fn filter(
+    f: &mut [XsFilterInsn; XS_FILTER_MAX],
+    text_lo: u64,
+    text_hi: u64,
+    ram_fd: i32,
+    ram_chunks: (i32, i32),
+    trap_fd: i32,
+) -> u32 {
     const ALLOWED: [u32; 11] = [
         98,  // futex
         93,  // exit
@@ -76,9 +84,14 @@ pub fn filter(f: &mut [XsFilterInsn; XS_FILTER_MAX], text_lo: u64, text_hi: u64,
     insn(BPF_LD_W_ABS, To::Next, To::Next, 0); // system call number
     insn(BPF_JEQ_K, To::Next, To::List, 222); // mmap: its file descriptor is argument 4
     insn(BPF_LD_W_ABS, To::Next, To::Next, 16 + 4 * 8);
+    // mmap from the stub: the RAM (the one memfd, or one of the ram-heap dma-buf chunk descriptors: they are one run,
+    // admitted in two instructions, as a test per chunk does not fit XS_FILTER_MAX), the trap memfd, or anonymous
+    // memory. A chunk left out of the run traps from the stub itself, and launchd's first maps cannot be made.
     insn(BPF_JEQ_K, To::Allow, To::Next, ram_fd as u32);
     insn(BPF_JEQ_K, To::Allow, To::Next, trap_fd as u32);
-    insn(BPF_JEQ_K, To::Allow, To::Trap, 0xffff_ffff); // or anonymous memory
+    insn(BPF_JEQ_K, To::Allow, To::Next, 0xffff_ffff);
+    insn(BPF_JGE_K, To::Next, To::Trap, ram_chunks.0 as u32); // < the run: trap
+    insn(BPF_JGE_K, To::Trap, To::Allow, ram_chunks.1 as u32 + 1); // > the run: trap, else allow
     let list = prog.len();
     prog.push((BPF_LD_W_ABS, To::Next, To::Next, 0));
     for nr in ALLOWED {
@@ -455,6 +468,8 @@ mod machine {
     use std::time::{Duration, Instant};
     use xh_core::sys::{errno, strerror};
     use xh_core::{loge, logi};
+    // the chunk descriptors' offset (XS_RAM_FDS_OFF) is this module's alone: the stub machine below has no RAM chunks
+    use xnuhost_abi::XS_RAM_FDS_OFF;
     use xnuhost_abi::*;
 
     const MAX_TASKS: usize = 1024;
@@ -1032,6 +1047,7 @@ mod machine {
         let rw = libc::PROT_READ | libc::PROT_WRITE;
         if !mprotect(b, XS_TEXT_MAX, rw)
             || !mprotect(b + XS_CONFIG_OFF as usize, 0x1000, rw)
+            || !mprotect(b + XS_RAM_FDS_OFF as usize, 0x1000, rw)
             || !mprotect(b + XS_BOOTSTACK_OFF as usize, XS_BOOTSTACK_SIZE, rw)
         {
             loge!("tasks: stub region: {}", strerror(errno()));
@@ -1051,6 +1067,17 @@ mod machine {
         let cfg = unsafe { &mut *config };
         cfg.base = base;
         cfg.ram_fd = m.fd;
+        cfg.ram_chunk_shift = if m.chunks != 0 { crate::mem::RAM_CHUNK_SHIFT } else { 0 };
+        cfg.ram_chunks = m.chunks;
+        // The chunk descriptors, in the page after the config (the stub reads them from its own region's base).
+        // SAFETY: the page is inside the stub's region, which this process mapped and made writable above; the chunks
+        // were allocated before the factory forked.
+        let fds = unsafe { (b as *mut u8).add(XS_RAM_FDS_OFF as usize) } as *mut i32;
+        for i in 0..m.chunks {
+            // SAFETY: the i32 slot fds[i] is inside the descriptor page, made writable above; chunk_fd(i) is one of
+            // the descriptors the RAM allocated before the factory forked.
+            unsafe { *fds.add(i as usize) = crate::mem::chunk_fd(i) };
+        }
         cfg.trap_fd = trap_fd;
         cfg.kick_signal = kick_signal() as u32;
         cfg.uid = c.task_uid.map_or(-1, |u| u as i32);
@@ -1096,7 +1123,9 @@ mod machine {
         if probe > 0 && unsafe { libc::waitpid(probe, &mut status, 0) } == probe {
             seccomp = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
         }
-        cfg.filter_length = if seccomp { filter(&mut cfg.filter, base, base + text as u64, m.fd, trap_fd) } else { 0 };
+        let chunks = crate::mem::chunk_fd_range();
+        cfg.filter_length =
+            if seccomp { filter(&mut cfg.filter, base, base + text as u64, m.fd, chunks, trap_fd) } else { 0 };
         if seccomp && cfg.filter_length == 0 {
             loge!("tasks: filter construction failed");
             return Err(crate::mem::SetupFailed);
@@ -2867,7 +2896,8 @@ mod tests {
         let mut f = [XsFilterInsn { code: 0, jt: 0, jf: 0, k: 0 }; XS_FILTER_MAX];
         let (lo, none) = (0x7e_0000_0000u64, [0u64; 6]);
         let hi = lo + 3000;
-        let n = filter(&mut f, lo, hi, 5, 6) as usize;
+        // the RAM: one memfd 5, and (ram-heap) the chunk descriptors 7..9
+        let n = filter(&mut f, lo, hi, 5, (7, 9), 6) as usize;
         assert!(n > 0 && n <= XS_FILTER_MAX);
         let f = &f[..n];
         let (trap, allow, kill, arm) =
@@ -2887,14 +2917,22 @@ mod tests {
         assert_eq!(bpf_run(f, 221, lo + 0x100, &none, arm), trap); // execve
         assert_eq!(bpf_run(f, 56, lo + 0x100, &none, arm), trap); // openat
         assert_eq!(bpf_run(f, 129, lo + 0x100, &none, arm), trap); // kill
-                                                                   // mmap from the stub: only the two memfds or anonymous memory
+
+        // mmap from the stub: the RAM (one memfd, or a dma-buf chunk), the trap memfd, or anonymous memory
         assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, 5, 0], arm), allow);
         assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, 6, 0], arm), allow);
         assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, u64::MAX, 0], arm), allow);
-        assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, 7, 0], arm), trap);
+        assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, 7, 0], arm), allow); // first chunk
+        assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, 9, 0], arm), allow); // last chunk
+        assert_eq!(bpf_run(f, 222, lo + 0x100, &[0, 0, 0, 0, 10, 0], arm), trap); // past them
         assert_eq!(bpf_run(f, 98, lo + 0x100, &none, 0xc000_003e), kill); // another architecture's call
         let mut g = [XsFilterInsn { code: 0, jt: 0, jf: 0, k: 0 }; XS_FILTER_MAX];
-        assert_eq!(filter(&mut g, 0xffff_f000, 0x1_0000_1000, 5, 6), 0); // text across a 4 GiB line
+        assert_eq!(filter(&mut g, 0xffff_f000, 0x1_0000_1000, 5, (7, 9), 6), 0); // text across a 4 GiB line
+
+        // one memfd: no chunk run, so a descriptor of a file is still a trap
+        let mut m = [XsFilterInsn { code: 0, jt: 0, jf: 0, k: 0 }; XS_FILTER_MAX];
+        let n = filter(&mut m, lo, hi, 5, (1, 0), 6) as usize;
+        assert_eq!(bpf_run(&m[..n], 222, lo + 0x100, &[0, 0, 0, 0, 7, 0], arm), trap);
     }
 
     #[test]

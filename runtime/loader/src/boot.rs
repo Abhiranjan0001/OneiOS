@@ -88,7 +88,7 @@ pub fn trustcaches_valid(data: &[u8]) -> bool {
         if entries > (end - start - 24) / 24 || end - start != 24 + entries * 24 {
             return false;
         }
-        let hashes: Vec<&[u8]> = data[start + 24..end].chunks_exact(24).collect();
+        let hashes: Vec<&[u8]> = data[start + 24..end].as_chunks::<24>().0.iter().map(|h| h.as_slice()).collect();
         hashes.iter().all(|h| (1..=4).contains(&h[20])) && hashes.windows(2).all(|w| w[0][..20] < w[1][..20])
     })
 }

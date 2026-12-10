@@ -592,8 +592,10 @@ What xnuhost gives a 20F66 image set now (the runtime alone, no image remake; `r
 `/product product-id` = the iPhone X's (`fd079b298144a7deb4d7c87fef3eb474d8f0e7eb`, from `DeviceTree.d22ap` of the
 same restore file, `oneios-tool remotezip get` + `image im4p` + `xnuloader-inspect adt`; entry 36 of the table),
 `/product product-description` = `product-name` = "OneiOS guest" (ours), and the root's `serial-number` for the
-made-up serial `ONEIOS16A56` (never an Apple serial; since 2026-12-05 the plain text NUL-padded to 32 bytes, as ARM
-XNU's `IOPlatformExpertDevice::configureDefaults` reads it: the Mac layout written before showed `A56`, section 4c). The root's `model` (iPhone18,2) and `target-type` (V54) stay as they are, so the jetsam
+made-up serial `ONEIOS16A56` (never an Apple serial; the default, and what the A56 shows; the Galaxy A55's host row
+sets `ios16-serial=ONEIOS16A55`, so its About shows that; 8 to 20 characters of A-Z and 0-9, the plain text NUL-padded to
+32 bytes as ARM XNU's `IOPlatformExpertDevice::configureDefaults` reads it: the Mac layout written before showed
+`A56`, section 4c). The root's `model` (iPhone18,2) and `target-type` (V54) stay as they are, so the jetsam
 properties and every per-board table follow what they followed before; whether 16.5 wants D22's there too is open.
 The tree changes, so `/chosen oneios-identity` changes and MobileGestalt's cache is made again once (hosted 0084).
 iOS 27 (any other build) without an identity tree: since 2026-12-06 the iPhone18,2's `product-id`

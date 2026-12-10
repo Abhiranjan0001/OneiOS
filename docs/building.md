@@ -9,7 +9,11 @@ inside the command (`scripts/bg.sh x env VAR=1 cmd`).
 Nothing of Apple's is ever committed or released: the IPSW parts, the image set and `kernel.kc` stay in `inputs/`
 and `out/`.
 
-### Build from one CLI
+#Experimental iOS 16.5 Xclipse plug-ins build with `oneios-tool build guest radeon`.
+Use `oneios-tool build all --with-radeon` to include the validated Radeon artifacts in a local
+runtime package; this does not change standard release defaults.
+
+## Build from one CLI
 
 Build the host tool once, then run the complete flow from a OneiOS checkout:
 
@@ -207,10 +211,11 @@ image build attaches the three images with `hdiutil` (read-only, owners ignored)
 the fetch took 62 minutes (10.6 GiB at about 3 MB/s, then both decryptions), the image build 2 minutes with the
 archive (11.15 GB). The three images and the trust files are byte for byte the Linux PC's (the phone's manifest).
 
-### The iOS 16.5 (20F66) image set for the Galaxy A56 (2026-11-23)
+### The iOS 16.5 (20F66) image set for the Galaxy A56 and A55 (2026-11-23)
 
-The A56's set is iOS 16.5's own (docs/a56.md): every file from Apple's iPhone X restore file, except `kernel.kc`,
-which is the 24A446 one (section 3; `HOSTED_OUT=a56` below is the same series as the release kernel). The commands as
+The set is iOS 16.5's own (docs/a56.md, docs/a55.md): every file from Apple's iPhone X restore file, except `kernel.kc`,
+which is the 24A446 one (section 3; `HOSTED_OUT=a56` below is the same series as the release kernel). One profile and
+one built set serve both phones (the host phone does not enter the set). The commands as
 run on the Linux PC (20 cores; the OS image is a UDIF disk image, which `image build` converts: docs/image-format.md):
 
 ```sh
@@ -227,7 +232,7 @@ Result: 22 files, 8,979,698,218 bytes, `manifest.json` `9ef3423d...`; `os.img` `
 165,519 of its 179,361 files kept compressed and all readable (`image apfs-check`). On a phone the OneOS app's Make
 iOS image runs the same build with the runtime's `lib/profiles/ios-16.5-a56.toml` and its own prelink of the
 24A446 kernel (the app fetches Apple's 24A446 kernelcache first, as Update the kernel does). **Not booted**: there is
-no A56 here.
+no A56 or A55 here. The Galaxy A55 takes the same set with its `galaxy-a55` host row (2D first; docs/a55.md).
 
 ## 2. The kernel
 
@@ -1217,7 +1222,7 @@ and looks further; with nothing found it ends with status 1 and lists the places
 which checkout and how it was found; `$T app dir` prints the path alone. `cycle` (section 6) uses the same lookup.
 By hand, and what the tool runs:
 
-Repo `akshaynexus/OneOS`, branch `oneios`. Every OneiOS pull request, push to `main` and release builds the APK
+Repo `akshaynexus/OneOS`, branch `oneios`. Every OneiOS pull request and release builds the APK
 from the head of that branch (`./gradlew test assembleFullDebug`, and `./gradlew test` on macOS; the job `apk` of
 `.github/workflows/release.yml`, [releases.md](releases.md)). A push to `oneios` itself runs the fork's own
 `.github/workflows/oneios-apk.yml`: it builds the full debug APK (the workflow's own `GITHUB_TOKEN` reads the SESL
@@ -1393,7 +1398,8 @@ oneios-tool ios tbd-diff A B                                               # two
   entitlements; signed once and again), and the five helpers of `userland/helpers/build.sh` byte for byte. No bundle seal
   (`_CodeSignature/CodeResources`): the kernel checks a mapped library by its CDHash alone.
 - `ios macho-check`: arm64e, platform iOS, signed with 4 KiB pages, every library has a stub, every undefined symbol
-  is exported by the library it is bound to (re-exports followed). `--local FILE` names a dylib that travels with
+  is exported by the library it is bound to (re-exports followed; a stub that lists a library only under the sibling
+  ABI, as Apple's SDK stubs do under `arm64e-ios`, counts for `arm64-ios` too). `--local FILE` names a dylib that travels with
   the file; `--sdk` checks against the SDK's stubs instead. It reads the load commands, the symbol table and the
   stubs itself (the script needed `llvm-nm`, `llvm-objdump` and PyYAML); its reports are the script's, line for line,
   on 11 of 11 cases (with both sets of stubs and the Metal bundle).

@@ -17,7 +17,7 @@ ROOT='sh /data/local/tmp/oneios/bin/oneios_root.sh' # the phone's root script ($
 
 ```sh
 mkdir -p $D && cd $D
-gh release download v$V --repo akshaynexus/OneiOS \
+gh release download v$V --repo minhmc2007/OneiOS \
     -p "oneios-runtime-$V-arm64.tar.zst" -p "oneios-runtime-$V-arm64.tar.zst.sha256"
 shasum -a 256 -c oneios-runtime-$V-arm64.tar.zst.sha256     # must say OK
 mkdir runtime && zstd -dc oneios-runtime-$V-arm64.tar.zst | tar -xf - -C runtime

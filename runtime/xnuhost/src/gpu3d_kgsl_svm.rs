@@ -271,7 +271,7 @@ unsafe fn copy_and_hash(src: *const u8, dst: *mut u8, len: usize) -> u64 {
 #[inline]
 fn page_slot(svm: &SvmMapping, abs: u64, step: usize) -> Option<usize> {
     let whole = step as u64 == PAGE_SIZE || abs + step as u64 == svm.size;
-    (abs % PAGE_SIZE == 0 && whole).then_some((abs / PAGE_SIZE) as usize).filter(|&i| i < svm.hashes.len())
+    (abs.is_multiple_of(PAGE_SIZE) && whole).then_some((abs / PAGE_SIZE) as usize).filter(|&i| i < svm.hashes.len())
 }
 
 /// Compares `a[..len]` and `b[..len]` in 64-byte (8 x `u64`) unrolled chunks, returning the byte offset of the first
@@ -2705,7 +2705,7 @@ impl Gpu3d for KgslSvm {
         let name = String::from_utf8_lossy(name).into_owned();
         st.context_lines += 1;
         let k = st.context_lines;
-        if k <= 400 || k % 100 == 0 {
+        if k <= 400 || k.is_multiple_of(100) {
             (self.log)(
                 1,
                 &format!(
@@ -2779,7 +2779,7 @@ impl Gpu3d for KgslSvm {
             let len = le::u32(h, 4) as usize;
             let rsp_off = le::u32(h, 12);
             // MSM native-context wire protocol requires 4-byte alignment (drm2kgsl_renderer.c: ccmd_alignment = 4).
-            if len > size - at || len < HDR || len % 4 != 0 || rsp_off % 4 != 0 {
+            if len > size - at || len < HDR || !len.is_multiple_of(4) || !rsp_off.is_multiple_of(4) {
                 err!(
                     self,
                     "gpu: kgsl-svm: context {ctx_id}: invalid ccmd len {len} (rsp_off {rsp_off}) in {} left",

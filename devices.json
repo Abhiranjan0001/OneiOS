@@ -189,6 +189,23 @@
     },
     {
       "devices": [
+        "a55x"
+      ],
+      "label": "Galaxy A55 (SM-A556, Exynos 1480)",
+      "models": [
+        "SM-A556"
+      ],
+      "name": "galaxy-a55",
+      "platforms": [
+        "s5e8845"
+      ],
+      "socs": [
+        "s5e8845"
+      ],
+      "takeover": false
+    },
+    {
+      "devices": [
         "laurel_sprout"
       ],
       "images": [

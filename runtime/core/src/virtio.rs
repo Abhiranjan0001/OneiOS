@@ -530,7 +530,7 @@ fn translate(pa: u64, len: u64) -> Option<NonNull<u8>> {
 /// # Safety
 /// `p` must point at a mapped u16 of guest RAM.
 unsafe fn ring_index(p: *mut u16) -> Option<&'static AtomicU16> {
-    if (p as usize) % 2 != 0 {
+    if !(p as usize).is_multiple_of(2) {
         return None; // a misaligned ring: not usable
     }
     // SAFETY: an aligned, mapped u16 of guest RAM (the caller's contract), shared with the guest as an atomic.
@@ -651,7 +651,7 @@ impl<D: Device> Virtio<D> {
             // SAFETY: `table` maps `count` descriptors of 16 bytes (translated with that length) and i < count.
             let e: Desc = unsafe { table.as_ptr().cast::<Desc>().add(usize::from(i)).read_unaligned() };
             if e.flags & DESC_INDIRECT != 0 {
-                if indirect || e.len % 16 != 0 || e.len == 0 {
+                if indirect || !e.len.is_multiple_of(16) || e.len == 0 {
                     return 0; // one level only
                 }
                 indirect = true;

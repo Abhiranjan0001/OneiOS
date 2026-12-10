@@ -17,8 +17,8 @@
 #            each, the first the default; each after it another build's, kernel/<build>/: KERNEL_MORE_DIRS; downloaded and
 #            checked as CI does), then the package's checks: drm2kgsl in xnuhost and gpuctl, elf-check.sh, the members, the Metal
 #            bundle in runtime.json, and .github/scripts/check-phone-tool.sh;
-#            With them, the Galaxy A56's GPU plug-ins (docs/a56-gpu.md 6): userland/metal-amd/build.sh all and
-#            air/build.sh plugin with METAL_AMD_OUT OUT/guest-a56 (Mesa radeonsi, the Metal layer, the OpenGL ES layer; about
+#            With them, the Galaxy A56's GPU plug-ins (docs/a56-gpu.md 6): oneios-tool build guest radeon
+#            with output in OUT/guest-a56 (Mesa radeonsi, the Metal layer, the OpenGL ES layer; about
 #            10 minutes the first time, 1.5 GB), as lib/guest/OneiOSRadeonMetal.bundle and OneiOSRadeonGL.bundle beside the
 #            Adreno plug-in (METAL_AMD_DIR, REQUIRE_METAL_AMD=1), runtime.json "metal_a56";
 #   apk      app/ as it is checked out (its commit must be on the fork's origin/oneios): the guest app, then
@@ -218,8 +218,8 @@ cached_build() { # NAME KEY OUT COMMAND...
   echo "$name: built; kept as out/release-cache/$name/$key"
 }
 a56_build() { # OUT
-  METAL_AMD_OUT=$1 userland/metal-amd/build.sh all
-  METAL_AMD_OUT=$1 userland/metal-amd/air/build.sh plugin "$1/build-ios"
+  . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
+  "$ONEIOS_TOOL" build guest radeon --out "$1"
 }
 
 lane_runtime() {
@@ -290,7 +290,7 @@ lane_runtime() {
   local ga=$OUT/guest-a56
   case $METAL_AMD in
     build)
-      cached_build metal-a56 "$(plugin_key a56 userland/metal-amd "${tools[@]}" ext:mesa-droidvm)" "$ga" a56_build "$ga"
+      cached_build metal-a56 "$(plugin_key a56 userland/metal-amd tools/oneios-tool/crates/oneios-tool/src/build_guest.rs "${tools[@]}" ext:mesa-droidvm)" "$ga" a56_build "$ga"
       guest+=(METAL_AMD_DIR="$ga" REQUIRE_METAL_AMD=1) ;;
     dir) guest+=(METAL_AMD_DIR="$METAL_AMD_FROM" REQUIRE_METAL_AMD=1) ;;
     none) echo "--no-metal-amd: no A56 GPU plug-ins in this runtime" ;;

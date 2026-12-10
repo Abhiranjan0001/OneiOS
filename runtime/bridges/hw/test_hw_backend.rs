@@ -45,12 +45,13 @@ fn host_device() {
 
     // The table: the home device first; names unique; every entry matches by a model; its xnuhost settings are only the
     // keys the config merges as device defaults (gpu, panel-fallback, hz, width, height, scale, return-graceful-ms, astc,
-    // pen, encoder, ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve, hw-backend*), its
+    // ios16-serial, pen, encoder, ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve,
+    // ram-heap, hw-backend*), its
     // environment ones only
     // variables a bridge (or the audio helper, which inherits them) reads. The S24 Ultra's entry holds no environment
     // default: its bridges behave as today.
     let t = host_table();
-    assert!(t.len() == 11 && t[0].name == "galaxy-s24-ultra");
+    assert!(t.len() == 12 && t[0].name == "galaxy-s24-ultra");
     for (i, e) in t.iter().enumerate() {
         assert!(!e.name.is_empty() && !e.label.is_empty() && !e.models.is_empty());
         assert!(std::ptr::eq(host_find(e.name).unwrap(), e));
@@ -76,6 +77,7 @@ fn host_device() {
                     | "scale"
                     | "return-graceful-ms"
                     | "astc"
+                    | "ios16-serial"
                     | "pen"
                     | "encoder"
                     | "session-mode"
@@ -88,6 +90,7 @@ fn host_device() {
                     | "ram-tasks-awake"
                     | "ram-task-cost"
                     | "ram-session-reserve"
+                    | "ram-heap"
                     | "sensors-hz"
                     | "memory-class"
                     | "brightness-hold-off"
@@ -157,12 +160,13 @@ fn host_device() {
             && s25u.takeover
     );
     assert!(std::ptr::eq(host_find("GALAXY-A56").unwrap(), &t[7]) && host_find("pixel").is_none());
-    assert!(std::ptr::eq(host_find("XIAOMI-MI-A3").unwrap(), &t[8]));
-    assert!(std::ptr::eq(host_find("GALAXY-FLIP6").unwrap(), &t[9]));
-    assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[10]) && host_find("pixel").is_none());
+    assert!(std::ptr::eq(host_find("GALAXY-A55").unwrap(), &t[8]));
+    assert!(std::ptr::eq(host_find("XIAOMI-MI-A3").unwrap(), &t[9]));
+    assert!(std::ptr::eq(host_find("GALAXY-FLIP6").unwrap(), &t[10]));
+    assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[11]) && host_find("pixel").is_none());
     assert_eq!(
         host_names(),
-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, xiaomi-mi-a3, galaxy-flip6, galaxy-s23"
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23"
     );
 
     // Each known phone by its model (the phone gates' properties).
@@ -198,6 +202,8 @@ fn host_device() {
         ("s26-snap", "SM-S942B", "m1q", "canoe", "SM8850", "QTI", "galaxy-s26"),
         ("s26-exynos", "SM-S942B", "m1s", "s5e9965", "s5e9965", "Samsung", "galaxy-s26-exynos"),
         ("a56", "SM-A566E", "a56x", "s5e8855", "s5e8855", "Samsung", "galaxy-a56"),
+        ("a55", "SM-A556B", "a55x", "s5e8845", "s5e8845", "Samsung", "galaxy-a55"),
+        ("a55-225", "SM-A556E", "a55x", "s5e8845", "s5e8845", "Samsung", "galaxy-a55"),
         ("mia3", "Mi A3", "laurel_sprout", "trinket", "SM6125", "QTI", "xiaomi-mi-a3"),
         ("flip6", "SM-F741B", "b6q", "pineapple", "SM8650", "QTI", "galaxy-flip6"),
         ("s23", "SM-S911B", "dm1q", "kalama", "SM8550", "QTI", "galaxy-s23"),
@@ -207,6 +213,23 @@ fn host_device() {
         let (got, why) = detect(&p, &empty);
         assert!(got == want && why.contains(model), "{name}: {got} {why}");
     }
+    // The Galaxy A55: the A56's frame and fallback, 2D first (the Xclipse 530's 3D is untested), evdev haptics
+    // (sec_vibrator_inputff is a force-feedback device, so no treble haptics as on the A56).
+    let a55 = host_find("galaxy-a55").unwrap();
+    assert!(a55.config.contains(&"gpu=2d") && a55.config.contains(&"panel-fallback=1080x2340@120"));
+    assert!(
+        a55.config.contains(&"width=720") && a55.config.contains(&"height=1560") && a55.config.contains(&"scale=2")
+    );
+    assert!(
+        a55.config.contains(&"hz=60")
+            && a55.config.contains(&"return-graceful-ms=4000")
+            && a55.config.contains(&"astc=0")
+    );
+    // iOS 16.5's About says this phone's serial, not the A56's default ONEIOS16A56
+    assert!(a55.config.contains(&"ios16-serial=ONEIOS16A55"));
+    assert!(a55.config.contains(&"ram-heap=1"), "its sgpu cannot import a udmabuf");
+    assert!(!host_find("galaxy-a56").unwrap().config.iter().any(|c| c.starts_with("ios16-serial")));
+    assert!(!a55.config.iter().any(|c| c.starts_with("hw-backend")) && a55.env.is_empty() && !a55.takeover);
     // Xiaomi Mi A3 (laurel_sprout) on 4.14 / LineageOS where ro.soc.model is often empty: matched by model, codename, or platform.
     let p = phone(&tmp, "mia3-nosoc", "", "laurel_sprout", "trinket", "", "");
     assert_eq!(detect(&p, &empty), ("xiaomi-mi-a3", "matched by ro.product.device=laurel_sprout".to_owned()));

@@ -1886,7 +1886,7 @@ impl Helper {
             let header =
                 AuHeader { kind: AU_PCM, output: 0, channels: 1, value: IN_PERIOD as u32, ..Default::default() };
             pkt[..AU_HEADER].copy_from_slice(&header.to_bytes());
-            for (dst, &s) in pkt[AU_HEADER..].chunks_exact_mut(2).zip(&mono) {
+            for (dst, &s) in pkt[AU_HEADER..].as_chunks_mut::<2>().0.iter_mut().zip(&mono) {
                 dst.copy_from_slice(&s.to_le_bytes());
             }
             have = 0;

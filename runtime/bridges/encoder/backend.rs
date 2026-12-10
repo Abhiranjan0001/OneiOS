@@ -182,7 +182,7 @@ pub fn input_format(input: u32) -> bool {
 /// The high byte of each 16-bit little-endian sample of `p010` (a tightly packed P010 picture) into `nv12`, the
 /// 8-bit picture of the same size: the 10-bit value's top 8 bits. `nv12` takes `p010.len() / 2` bytes.
 pub fn p010_to_nv12(p010: &[u8], nv12: &mut [u8]) {
-    for (to, sample) in nv12.iter_mut().zip(p010.chunks_exact(2)) {
+    for (to, sample) in nv12.iter_mut().zip(p010.as_chunks::<2>().0) {
         *to = sample[1];
     }
 }

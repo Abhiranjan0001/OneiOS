@@ -189,7 +189,7 @@ pub fn selftest(config: &Config) -> i32 {
     logi!("selftest: executable shared memfd mapping: {}", error);
     mem::map_limit();
     ok = ok && mapped.is_ok();
-    if mem::create(64 << 20).is_ok() && task::init(config).is_ok() {
+    if mem::create(64 << 20, false).is_ok() && task::init(config).is_ok() {
         logi!(
             "selftest: task factory: started; system-call trapping (seccomp): {}",
             if task::seccomp() { "yes" } else { "NO" }

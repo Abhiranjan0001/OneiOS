@@ -112,7 +112,7 @@ pub fn device_error_errno(error: i32) -> i32 {
 /// Whether the n-th callback of a kind is printed: all with -vv, the first three and every 30th with -v.
 pub fn shown(n: u32) -> bool {
     let v = verbose();
-    v >= 2 || (v == 1 && (n <= 3 || n % 30 == 0))
+    v >= 2 || (v == 1 && (n <= 3 || n.is_multiple_of(30)))
 }
 
 /// What came back since the start (printed at the stop and by the callbacks).

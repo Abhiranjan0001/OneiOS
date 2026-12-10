@@ -1109,7 +1109,7 @@ fn three_d() {
     for i in 0..4000 {
         for w in 0..40 {
             let r = rnd.next();
-            g.cmd(w, if r % 7 != 0 { rnd.next() % 24 } else { r << 8 });
+            g.cmd(w, if !r.is_multiple_of(7) { rnd.next() % 24 } else { r << 8 });
         }
         for w in 0..64 {
             let (r, q) = (rnd.next(), rnd.next());
@@ -1130,7 +1130,7 @@ fn three_d() {
         g.cmd(1, flags);
         g.cmd(4, ctx);
         g.cmd(5, ring);
-        if kind == 0x200 && rnd.next() % 2 != 0 {
+        if kind == 0x200 && !rnd.next().is_multiple_of(2) {
             g.cmd(6, 4);
             g.cmd(7, 6);
             g.cmd_bytes(8, b"test");
@@ -1151,8 +1151,8 @@ fn three_d() {
             g.cmd(6, rnd.next() % 80);
         }
         let words = 6 + rnd.next() % 30;
-        let more = if rnd.next() % 3 != 0 { 0 } else { (rnd.next() % 64) * 4 };
-        let room = if rnd.next() % 9 != 0 { 24 + rnd.next() % 200 } else { rnd.next() % 24 };
+        let more = if !rnd.next().is_multiple_of(3) { 0 } else { (rnd.next() % 64) * 4 };
+        let room = if !rnd.next().is_multiple_of(9) { 24 + rnd.next() % 200 } else { rnd.next() % 24 };
         g.ram.fill(0x31000, 0xee, 24);
         let mut n = g.g(words, more, room);
         let fenced = flags & 3 == 3 && ring != 0;

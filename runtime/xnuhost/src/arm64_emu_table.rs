@@ -532,8 +532,8 @@ const SHA256_K: [u32; 64] = [
 #[inline]
 fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for (slot, chunk) in w[..16].iter_mut().zip(block.chunks_exact(4)) {
-        *slot = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (slot, chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+        *slot = u32::from_be_bytes(*chunk);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -571,11 +571,10 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut state: [u32; 8] =
         [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19];
-    let mut chunks = data.chunks_exact(64);
-    for chunk in &mut chunks {
-        sha256_compress(&mut state, chunk.try_into().unwrap());
+    let (chunks, rem) = data.as_chunks::<64>();
+    for chunk in chunks {
+        sha256_compress(&mut state, chunk);
     }
-    let rem = chunks.remainder();
     let mut pad = [0u8; 64];
     pad[..rem.len()].copy_from_slice(rem);
     pad[rem.len()] = 0x80;

@@ -622,6 +622,7 @@ const GIVEN_KEYS: &[&str] = &[
     "ram-session-reserve",
     "ram-fit",
     "ram-huge",
+    "ram-heap",
     "ram-gpu-reserve",
     "ram-pagetable-percent",
     "ram-hold-percent",
@@ -639,6 +640,7 @@ const GIVEN_KEYS: &[&str] = &[
     "corner-radius",
     "artwork-subtype",
     "ios16-fixup",
+    "ios16-serial",
     "display-direct",
     "touch-exclusive",
     "touch-wake-gesture",
@@ -795,6 +797,10 @@ pub struct Config {
     pub ram_fit_on: bool,
     /// ram-huge=0|1 (1): 2 MiB host pages for the RAM where the host allows them (fix-ram-hugepages)
     pub ram_huge: bool,
+    /// ram-heap=0|1 (0): the RAM is 4 MiB dma-bufs from /dev/dma_heap/system (the Galaxy A55: its amdgpu calls the
+    /// dma-buf ops' get_flags on an import, which a udmabuf has not). Their pages are allocated, not prefaulted, locked
+    /// or given back, and their size is fixed at the start.
+    pub ram_heap: bool,
     /// ram-gpu-reserve=SIZE (256 MiB): KGSL's own memory and the GPU's host buffers
     pub ram_gpu_reserve: u64,
     /// ram-pagetable-percent=N (0): page tables, % of the guest's RAM, on top of ram-task-cost
@@ -857,6 +863,10 @@ pub struct Config {
     pub artwork_subtype: u32,
     /// the iOS 16.5 (20F66) text fixups (ios16_fixups: CoreImage's OpenGL ES fallback answers no context): on by default
     pub ios16_fixup: bool,
+    /// ios16-serial=: the serial number an iOS 16.5 guest shows (Settings > General > About), 8 to 20 characters of
+    /// A-Z and 0-9; ONEIOS16A56 (IOS16_SERIAL) unless a host row or the configuration names another (the Galaxy A55's
+    /// row: ONEIOS16A55).
+    pub ios16_serial: String,
     pub text_fixups: TextFixups,
     /// read /dev/input
     pub input: bool,
@@ -1201,6 +1211,12 @@ fn named<T>(parsed: Option<T>) -> Result<T, BadSetting> {
     parsed.ok_or(BadSetting)
 }
 
+/// ios16-serial=: 8 to 20 characters of A-Z and 0-9, the loader's serial_number_property rule (the plain text,
+/// NUL-padded to 32 bytes).
+fn ios16_serial_ok(value: &str) -> bool {
+    xnuloader::machine::serial_number_property(value).is_some()
+}
+
 /// memory-class=: exact match against the catalog's choice list (off, auto, or a CoreUI class ID).
 fn parse_memory_class(value: &str) -> Option<MemoryClass> {
     match value {
@@ -1339,6 +1355,7 @@ impl Config {
             ram_unlock_below: RAM_UNLOCK_BELOW,
             ram_fit_on: true,
             ram_huge: true,
+            ram_heap: false,
             ram_gpu_reserve: RAM_GPU_RESERVE,
             ram_pagetable_percent: RAM_PAGETABLE_PERCENT,
             ram_hold_percent: RAM_HOLD_PERCENT,
@@ -1370,6 +1387,7 @@ impl Config {
             corner_radius: 0,
             artwork_subtype: 0,
             ios16_fixup: true,
+            ios16_serial: IOS16_SERIAL.to_owned(),
             text_fixups: TextFixups::default(),
             input: true,
             display_direct: true,
@@ -1574,6 +1592,7 @@ impl Config {
             "ram-session-reserve" => self.ram_session_reserve = headroom_size(value)?,
             "ram-fit" => self.ram_fit_on = flag(value)?,
             "ram-huge" => self.ram_huge = flag(value)?,
+            "ram-heap" => self.ram_heap = flag(value)?,
             "ram-gpu-reserve" => self.ram_gpu_reserve = headroom_size(value)?,
             "ram-pagetable-percent" => self.ram_pagetable_percent = number(value, 0, 50)?,
             "ram-hold-percent" => self.ram_hold_percent = number(value, 0, 50)?,
@@ -1615,6 +1634,10 @@ impl Config {
                 self.artwork_subtype = subtype;
             }
             "ios16-fixup" => self.ios16_fixup = flag(value)?,
+            "ios16-serial" => {
+                fmt_ok(ios16_serial_ok(value))?;
+                self.ios16_serial = value.to_owned();
+            }
             "text-fixup" => {
                 // FILE,OFFSET,ORIGINAL,REPLACEMENT in hex, as UniXNU's [payload] text_fixups (the kernel checks them again)
                 let commas = value.bytes().filter(|&b| b == b',').count();
@@ -2264,16 +2287,16 @@ impl Config {
         take!(self, image, "scale", scale);
         // The host phone's guest frame (width, height and its UI scale, taken as one): only where neither the command line
         // nor the image set gives a width or a height. Its scale then wins over the image set's, which is the scale of the
-        // panel-sized frame roottweak made the image for, but not over the command line's. The galaxy-a56 row: 720x1560 @2x,
+        // panel-sized frame roottweak made the image for, but not over the command line's. The galaxy-a56/a55 rows: 720x1560 @2x,
         // the fork's A56 frame since 2026-11-22 (Musicalista/OneiOS-A56 c83b9ca: the same 360x780 points as 1080x2340 @3x,
         // 2.25x fewer pixels for the CPU compositor; the display helper scales it to the panel).
-        // return-graceful-ms: the command line's, else the image set's (finish_ram), else the host phone's (galaxy-a56: 4000,
+        // return-graceful-ms: the command line's, else the image set's (finish_ram), else the host phone's (galaxy-a56/a55: 4000,
         // in which kernel 0106 sends logd SIGTERM so iOS's log reaches the Data store).
         if !self.given("return-graceful-ms") && !image.given("return-graceful-ms") && device.given("return-graceful-ms")
         {
             self.return_graceful_ms = device.return_graceful_ms;
         }
-        // astc: the command line's, else the image set's (the take below), else the host phone's (galaxy-a56: 0, its GPU
+        // astc: the command line's, else the image set's (the take below), else the host phone's (galaxy-a56/a55: 0, its GPU
         // is not the Adreno this was measured on).
         if !self.given("astc") && !image.given("astc") && device.given("astc") {
             self.astc = device.astc;
@@ -2342,6 +2365,10 @@ impl Config {
             }
         }
         take!(self, image, "ios16-fixup", ios16_fixup);
+        take!(self, image, "ios16-serial", ios16_serial);
+        if !self.given("ios16-serial") && !image.given("ios16-serial") && device.given("ios16-serial") {
+            self.ios16_serial.clone_from(&device.ios16_serial);
+        }
         if self.text_fixups.is_empty() {
             self.text_fixups = image.text_fixups.clone();
         }
@@ -2487,6 +2514,13 @@ impl Config {
         // Option C (2026-11-23, off unless asked): faulted in as used, each page locked as it comes in, free pages given
         // back: ram-giveback=1's way with a lock on fault (session/memory.rs ram_fix_start). Never prefaulted.
         take!(self, image, "ram-ondemand", ram_ondemand);
+        // ram-heap: 4 MiB dma-bufs from the system dma-heap, their pages allocated at once (the Galaxy A55's amdgpu
+        // cannot import a udmabuf; mem.rs says why several, not one). Nothing to prefault, lock or give back; mlock
+        // cannot pin a PFNMAP mapping.
+        take!(self, image, "ram-heap", ram_heap);
+        if !self.given("ram-heap") && !image.given("ram-heap") && device.given("ram-heap") {
+            self.ram_heap = device.ram_heap;
+        }
         if self.ram_ondemand {
             self.ram_giveback = true;
         }
@@ -2503,6 +2537,15 @@ impl Config {
         }
         if !self.ram_prefault {
             self.ram_lock = false;
+        }
+        // ram-heap overrides the four above: the heap allocates its pages at once, so there is nothing to prefault,
+        // lock, lock on fault or give back (mlock cannot pin a PFNMAP mapping).
+        if self.ram_heap {
+            self.ram_ondemand = false;
+            self.ram_giveback = false;
+            self.ram_prefault = false;
+            self.ram_lock = false;
+            self.ram_huge = false;
         }
         take!(self, image, "ram-unlock-below", ram_unlock_below);
         // A locked RAM always has its valve: under it the host may swap the guest again rather than reclaim every other
@@ -2542,6 +2585,9 @@ impl Config {
         }
         take!(self, image, "ram-fit", ram_fit_on);
         take!(self, image, "ram-huge", ram_huge);
+        if self.ram_heap {
+            self.ram_huge = false;
+        }
         take!(self, image, "ram-gpu-reserve", ram_gpu_reserve);
         if !self.given("ram-gpu-reserve") && !image.given("ram-gpu-reserve") && device.given("ram-gpu-reserve") {
             self.ram_gpu_reserve = device.ram_gpu_reserve;
@@ -2889,6 +2935,8 @@ impl Config {
             | "ram-tasks-awake"
             | "ram-task-cost"
             | "ram-session-reserve"
+            | "ram-heap"
+            | "ios16-serial"
             | "sensors-hz"
             | "memory-class"
             | "brightness-hold-off"
@@ -3016,6 +3064,7 @@ fn device_key(key: &str) -> bool {
             | "scale"
             | "return-graceful-ms"
             | "astc"
+            | "ios16-serial"
             | "pen"
             | "encoder"
             | "session-mode"
@@ -3026,6 +3075,7 @@ fn device_key(key: &str) -> bool {
             | "ram-tasks-awake"
             | "ram-task-cost"
             | "ram-session-reserve"
+            | "ram-heap"
             | "sensors-hz"
             | "memory-class"
             | "brightness-hold-off"
@@ -3538,7 +3588,7 @@ pub const IOS27_PRODUCT_ID: [u8; 20] = [
 ];
 
 /// The serial number an iOS 16.5 guest shows (Settings > General > About): OneiOS's own, made up, the same on every
-/// phone; never an Apple serial. 11 characters, the most XNU's IODTPlatformExpert gives from serial-number.
+/// phone; never an Apple serial.
 pub const IOS16_SERIAL: &str = "ONEIOS16A56";
 
 /// xh_panel_native: the panel's native mode among the modes of its connector: the largest, at its highest refresh

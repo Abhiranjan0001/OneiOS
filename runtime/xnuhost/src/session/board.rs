@@ -277,7 +277,7 @@ impl Session {
         crate::arm64_emu::set_active(emu_active);
         xh_core::insn::TEXT_FIXUP_NON_PAC.store(emu_active, std::sync::atomic::Ordering::Relaxed);
         if is_arm64e && !has_hw_pac {
-            if config.non_pac_emu == config::NonPacEmu::On {
+            if emu_active {
                 logi!("non-pac-emu: allowing arm64e kernel on non-PAC host via software SIGILL emulation + 1:1 ARMv8.0 patching");
             } else {
                 loge!(
@@ -381,7 +381,16 @@ impl Session {
                                                         // A direct display helper copies frames from the memfd: it maps the file from offset 0, which is m.head bytes
                                                         // below the window (mem.rs, fix-ram-hugepages), so the address of offset 0 is fd_phys, not phys. With phys,
                                                         // every page of a frame was read 16 KiB too low, from another guest page: the screen showed stripes.
-        display::set_ram(m.fd, m.fd_phys, m.head + m.size);
+        if m.chunks != 0 {
+            // ram-heap: the RAM is several dma-bufs, and the helper takes one file from its offset 0 (the first chunk
+            // only); xnuhost copies the frames itself (the helper never answers on the A55 anyway, docs/a55.md).
+            logi!(
+                "display: direct frames off: the guest's RAM is {} dma-bufs (ram-heap=1); xnuhost copies the frames",
+                m.chunks
+            );
+        } else {
+            display::set_ram(m.fd, m.fd_phys, m.head + m.size);
+        }
         self.boot_fb_pa = phys + window + pool_bytes + media_bytes;
         if mem::kva().is_ok() {
             let m = mem::state();
@@ -749,7 +758,7 @@ impl Session {
                     addon_read = Some(addon);
                     found
                 },
-                || gpu3d_amdgpu::selftest::run(sys.clone(), node, gpu_log),
+                || gpu3d_amdgpu::selftest::run(sys.clone(), node, m.heap, gpu_log),
             );
             let fail = |why: String| {
                 if config.gpu == Gpu::ThreeD {
@@ -777,9 +786,12 @@ impl Session {
                         m.fd,
                         m.fd_phys,
                         m.head + m.size,
+                        &mem::chunk_fds(),
+                        crate::mem::RAM_CHUNK_SHIFT,
                         pool,
                         phys + window,
                         pool_bytes,
+                        m.heap,
                         gpu_log,
                     );
                     match opened {
@@ -964,11 +976,11 @@ impl Session {
         let build = self.image_set.as_ref().map(|s| s.build.as_str());
         if build == Some("20F66") {
             machine.product_id = Some(config::IOS16_PRODUCT_ID);
-            machine.serial_number = Some(config::IOS16_SERIAL.into());
+            machine.serial_number = Some(config.ios16_serial.clone());
             logi!(
                 "ios16: /product product-id {} (the iPhone X's, MobileGestalt's product), serial-number {}",
                 config::IOS16_PRODUCT_ID.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-                config::IOS16_SERIAL
+                config.ios16_serial
             );
         } else if config.identity.is_empty() {
             let motion_on = has_motion_dev || motion_boot_arg_on(&config.boot_args);

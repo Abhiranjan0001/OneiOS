@@ -144,6 +144,11 @@ enum Action {
     All(AllOutput),
     /// Build the Metal bundle with the metal2vulkan-rt bridge (default).
     Metal(MetalOutput),
+    /// Build and verify the experimental Xclipse Radeon Metal and GL kit for iOS 16.5 (20F66).
+    Radeon {
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Build the camera plugin and camera-only GPU addon.
     Camera(CameraOutput),
     /// Build and sign the 3 OneiOS compatibility shim dylibs (AppleID, Activation, Location).
@@ -177,6 +182,9 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
 }
 
 fn execute(root: &Path, action: Action) -> Result<()> {
+    if let Action::Radeon { out } = &action {
+        return build_radeon(root, out.as_deref());
+    }
     if let Action::MetalRt(options) = &action {
         return metal_build::run_rt(root, options.action, options.work.clone(), options.out.clone());
     }
@@ -197,7 +205,7 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         Action::Camera(settings) => &settings.guest,
         Action::Addon(settings) => &settings.guest,
         Action::Metal(settings) => &settings.guest,
-        Action::Compat(_) | Action::MetalRt(_) | Action::Sapd(_) | Action::Fairplay(_) => {
+        Action::Compat(_) | Action::MetalRt(_) | Action::Sapd(_) | Action::Fairplay(_) | Action::Radeon { .. } => {
             unreachable!()
         }
     };
@@ -311,6 +319,46 @@ fn check_metal_target(bundle: &Path, build: Build, runtime: &str) -> Result<()> 
     let actual = fs::read_to_string(&marker).map_err(|err| format!("read {}: {err}", marker.display()))?;
     if actual.trim() != runtime {
         return Err(format!("{} uses Metal runtime {}, expected {runtime}", bundle.display(), actual.trim()).into());
+    }
+    Ok(())
+}
+
+fn build_radeon(root: &Path, out: Option<&Path>) -> Result<()> {
+    let out = out.map_or_else(|| root.join("out/metal-amd"), |p| root.join(p));
+    let tool = std::env::current_exe()?;
+    for (script, step, build) in [
+        ("userland/metal-amd/build.sh", "all", None),
+        ("userland/metal-amd/air/build.sh", "plugin", Some(out.join("build-ios"))),
+    ] {
+        let mut command = Command::new(root.join(script));
+        command.current_dir(root).env("METAL_AMD_OUT", &out).env("ONEIOS_TOOL", &tool).arg(step);
+        if let Some(build) = build {
+            command.arg(build);
+        }
+        checked(&mut command, script)?;
+    }
+    for (bundle, files) in [
+        ("OneiOSRadeonMetal.bundle", &["OneiOSRadeonMetal", "libOneiOSRadeonAir.dylib"][..]),
+        ("gl/OneiOSRadeonGL.bundle", &["OneiOSRadeonGL"][..]),
+    ] {
+        let bundle = out.join(bundle);
+        if fs::read_to_string(bundle.join("oneios-target"))?.trim() != "iPhone10,3 20F66" {
+            return Err(format!("{} targets the wrong iOS build", bundle.display()).into());
+        }
+        for file in files {
+            require_radeon_member(&bundle.join(file))?;
+        }
+    }
+    for member in ["OneiOSRadeonMetal.gpuaddon", "ios/liboneios_radeonsi.dylib"] {
+        require_radeon_member(&out.join(member))?;
+    }
+    Ok(())
+}
+
+fn require_radeon_member(path: &Path) -> Result<()> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(format!("missing or empty {}", path.display()).into());
     }
     Ok(())
 }

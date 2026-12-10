@@ -4577,7 +4577,7 @@ pub fn flush(x: u32, y: u32, w: u32, h: u32) {
             }
             Err(e) => {
                 let n = DROPPED.fetch_add(1, Ordering::Relaxed);
-                if n % 1000 == 0 {
+                if n.is_multiple_of(1000) {
                     logi!("display: a flush to the helper failed ({}): dropped, the socket kept ({} so far)", e, n + 1);
                 }
             }

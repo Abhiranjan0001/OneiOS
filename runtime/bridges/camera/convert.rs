@@ -78,7 +78,7 @@ pub fn yuv_to_nv12(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize) {
             continue;
         }
         let (cb, cr) = (&src.cb[at..], &src.cr[at..]);
-        for (x, pair) in line.chunks_exact_mut(2).enumerate() {
+        for (x, pair) in line.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             pair[0] = cb[x * src.c_step];
             pair[1] = cr[x * src.c_step];
         }

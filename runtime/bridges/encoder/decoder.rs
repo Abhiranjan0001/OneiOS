@@ -199,7 +199,7 @@ impl OutLayout {
             if self.sample == 1 {
                 to[..w].copy_from_slice(&from[..w]);
             } else {
-                for (t, s) in to[..w].iter_mut().zip(from.chunks_exact(2)) {
+                for (t, s) in to[..w].iter_mut().zip(from.as_chunks::<2>().0) {
                     *t = s[1]; // the 10-bit sample's top 8 bits
                 }
             }
@@ -775,7 +775,12 @@ impl DecodeBackend for StubDecodeBackend {
     }
 
     fn open_decoder(&self, codec: u32, width: u32, height: u32, sink: DecodeSink) -> Option<Box<dyn Decoder>> {
-        if decoder_index(codec).is_none() || width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        if decoder_index(codec).is_none()
+            || width == 0
+            || height == 0
+            || !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
+        {
             return None;
         }
         Some(Box::new(StubDecoder::new(codec, width, height, self.pool, sink)))

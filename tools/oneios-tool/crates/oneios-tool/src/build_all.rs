@@ -82,6 +82,9 @@ struct Options {
     /// Do not pack the image archive.
     #[arg(long)]
     no_pack: bool,
+    /// Build the experimental iOS 16.5 Radeon kit as an additional guest lane.
+    #[arg(long)]
+    with_radeon: bool,
     /// Omit the camera plugin from the guest kit and image.
     #[arg(long)]
     no_camera: bool,
@@ -104,6 +107,7 @@ struct Plan {
     kernel_kc: PathBuf,
     guest: PathBuf,
     helpers: PathBuf,
+    radeon: PathBuf,
     image_out: PathBuf,
     runtime_stage: PathBuf,
 }
@@ -121,6 +125,7 @@ impl Plan {
             kernel_kc: root.join("out/kernel").join(format!("{build}-{}", options.kernel_out)).join("kernel.kc"),
             guest: root.join("out").join(format!("guest-{build}{suffix}")),
             helpers: root.join("out/userland/helpers"),
+            radeon: root.join("out/metal-amd"),
             image_out,
             runtime_stage,
             options,
@@ -227,9 +232,21 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
         } else {
             package = package.env("CAMERA_DIR", text(&plan.guest.join("camera")));
         }
+        if plan.options.with_radeon {
+            package = package.env("METAL_AMD_DIR", text(&plan.radeon)).env("REQUIRE_METAL_AMD", "1");
+        }
         package
     };
-    vec![kernel, guest, helpers, runtime_or_package]
+    let mut lanes = vec![kernel, guest, helpers];
+    if plan.options.with_radeon {
+        lanes.push(Lane::new(
+            "radeon",
+            jobs,
+            vec!["guest".into(), "radeon".into(), "--out".into(), text(&plan.radeon)],
+        ));
+    }
+    lanes.push(runtime_or_package);
+    lanes
 }
 
 /// Resolve the command's job allowance. The top-level `--jobs` has already
