@@ -1720,3 +1720,18 @@ fn drm_src_leaves_default_and_mismatched_geometry_alone() {
     assert_eq!(drm_src(true, (1440, 3120), panel), panel);
     assert_eq!(drm_src(true, (0, 0), panel), panel);
 }
+
+#[test]
+fn drm_import_check_requires_a_complete_native_linear_frame() {
+    let native = (1440, 3120);
+    let pitch = 5888;
+    let offset = 4096;
+    let end = offset + (native.1 - 1) * pitch + native.0 * 4;
+    assert_eq!(drm_import_layout(native, native, offset.into(), pitch, [4096, end - 4096]), Some(offset));
+    assert_eq!(drm_import_layout(native, native, offset.into(), pitch, [end - 1]), None);
+    assert_eq!(drm_import_layout(native, (1080, 2340), 0, pitch, [end]), None);
+    assert_eq!(drm_import_layout(native, native, 1, pitch, [end]), None);
+    assert_eq!(drm_import_layout(native, native, 0, 5756, [end]), None);
+    assert_eq!(drm_import_layout(native, native, 1u64 << 32, pitch, [end]), None);
+    assert_eq!(drm_import_layout(native, native, 0, pitch, [65 << 20]), None);
+}

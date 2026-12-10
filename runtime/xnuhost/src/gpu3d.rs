@@ -433,6 +433,33 @@ pub fn udmabuf(ram_fd: RawFd, ram_phys: u64, ram_size: u64, entries: &[Entry]) -
     Ok(chunks.pop().unwrap().fd)
 }
 
+/// One bounded attempt for KMS validation. Unlike the renderer's general importer this must not reduce the
+/// process-wide chunk limit on ENOMEM; its failure has no bearing on the existing GPU or CPU copy paths.
+pub(crate) fn udmabuf_for_scanout_check(
+    ram_fd: RawFd,
+    ram_phys: u64,
+    ram_size: u64,
+    entries: &[Entry],
+) -> Result<OwnedFd, Errno> {
+    let (bytes, runs) = udmabuf_limits();
+    let (mut size, mut count, mut end) = (0u64, 0u32, None);
+    for e in entries {
+        size = size.checked_add(u64::from(e.length)).ok_or(Errno(libc::E2BIG))?;
+        if end != Some(e.addr) {
+            count = count.checked_add(1).ok_or(Errno(libc::E2BIG))?;
+        }
+        end = Some(e.addr.checked_add(u64::from(e.length)).ok_or(Errno(libc::EINVAL))?);
+        if size > bytes || count > runs {
+            return Err(Errno(libc::E2BIG));
+        }
+    }
+    let mut chunks = udmabufs_at(ram_fd, ram_phys, ram_size, entries, bytes, runs)?;
+    if chunks.len() != 1 {
+        return Err(Errno(libc::E2BIG));
+    }
+    Ok(chunks.pop().unwrap().fd)
+}
+
 /// The guest pages of a blob inside the RAM's dma-bufs (ram-heap): each segment's offset there (`addr - ram_phys`),
 /// with adjacent segments joined, then each run split at a chunk boundary (`chunk_shift`; mem.rs's RAM chunks): the
 /// renderer imports each chunk once per context and a run never names two.

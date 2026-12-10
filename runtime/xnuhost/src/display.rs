@@ -877,6 +877,12 @@ impl Client {
 /// Direct frames: guest RAM is the memfd `fd`, guest physical `phys` at offset 0, `size` bytes.
 pub fn set_ram(fd: RawFd, phys: u64, size: u64) {
     let Some(d) = DISPLAY.get() else { return };
+    if d.drm.is_some() && drm_import_check_enabled() {
+        // The DRM import check needs the same process-lifetime RAM fd as the GPU, not the helper's slot table.
+        let mut c = client(d);
+        (c.ram_fd, c.ram_phys, c.ram_size) = (fd, phys, size);
+        return;
+    }
     if d.backend != DisplayBackend::Shm || !d.direct_enabled {
         return;
     }
@@ -1276,6 +1282,10 @@ mod kms {
         xh_core::ioctl::iowr(b'd', nr, size)
     }
     pub const SET_CLIENT_CAP: u32 = iow(0x0d, std::mem::size_of::<SetClientCap>());
+    const GEM_CLOSE: u32 = iow(0x09, std::mem::size_of::<GemClose>());
+    const PRIME_FD_TO_HANDLE: u32 = iowr(0x2e, std::mem::size_of::<PrimeHandle>());
+    const RMFB: u32 = iowr(0xaf, std::mem::size_of::<u32>());
+    const ADDFB2: u32 = iowr(0xb8, std::mem::size_of::<FbCmd2>());
     pub const SET_MASTER: u32 = io(b'd', 0x1e);
     pub const DROP_MASTER: u32 = io(b'd', 0x1f);
     pub const GETRESOURCES: u32 = iowr(0xa0, std::mem::size_of::<CardRes>());
@@ -2525,6 +2535,76 @@ mod kms {
             return Err(format!("ATOMIC(TEST_ONLY) plane {}: {}", target.plane, std::io::Error::last_os_error()));
         }
         Ok(())
+    }
+
+    #[repr(C)]
+    struct GemClose {
+        handle: u32,
+        pad: u32,
+    }
+
+    #[repr(C)]
+    struct PrimeHandle {
+        handle: u32,
+        flags: u32,
+        fd: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FbCmd2 {
+        fb_id: u32,
+        width: u32,
+        height: u32,
+        pixel_format: u32,
+        flags: u32,
+        handles: [u32; 4],
+        pitches: [u32; 4],
+        offsets: [u32; 4],
+        modifier: [u64; 4],
+    }
+
+    /// Validate the actual atomic plane configuration with a temporary, linear XRGB8888 DMA-BUF framebuffer.
+    /// Never commits the framebuffer. The fd must describe a new DMA-BUF, not a previously imported GEM object.
+    pub(super) fn test_prime_frame(
+        raw: RawFd,
+        target: AtomicTarget,
+        dmabuf: std::os::fd::BorrowedFd<'_>,
+        size: (u32, u32),
+        stride: u32,
+        offset: u32,
+    ) -> Result<(), String> {
+        let mut prime = PrimeHandle { handle: 0, flags: 0, fd: dmabuf.as_raw_fd() };
+        if !call(raw, PRIME_FD_TO_HANDLE, &mut prime) {
+            return Err(format!("PRIME_FD_TO_HANDLE: {}", std::io::Error::last_os_error()));
+        }
+        let mut fb = FbCmd2 {
+            width: size.0,
+            height: size.1,
+            pixel_format: DRM_FORMAT_XRGB8888,
+            handles: [prime.handle, 0, 0, 0],
+            pitches: [stride, 0, 0, 0],
+            offsets: [offset, 0, 0, 0],
+            ..Default::default()
+        };
+        let (checked, removed) = if call(raw, ADDFB2, &mut fb) {
+            let checked = test_atomic_flip(raw, target, fb.fb_id);
+            let removed = if call(raw, RMFB, &mut fb.fb_id) {
+                Ok(())
+            } else {
+                Err(format!("RMFB: {}", std::io::Error::last_os_error()))
+            };
+            (checked, removed)
+        } else {
+            (Err(format!("ADDFB2: {}", std::io::Error::last_os_error())), Ok(()))
+        };
+        let mut close = GemClose { handle: prime.handle, pad: 0 };
+        let closed = if call(raw, GEM_CLOSE, &mut close) {
+            Ok(())
+        } else {
+            Err(format!("GEM_CLOSE: {}", std::io::Error::last_os_error()))
+        };
+        checked.and(removed).and(closed)
     }
 
     /// Enables `UNIVERSAL_PLANES` + `ATOMIC`, locates the active primary plane and completion fence after a legacy
@@ -4338,6 +4418,70 @@ impl DrmCopyStages {
     }
 }
 
+fn drm_import_check_enabled() -> bool {
+    std::env::var_os("ONEIOS_DRM_IMPORT_CHECK").is_some_and(|v| v == "1")
+}
+
+/// Admit only a native-resolution 32-bit scanout that fits in a single bounded buffer. The DRM mailbox accepts
+/// only the byte layout shared by BGRX8 and BGRA8; the XRGB test intentionally ignores the alpha byte.
+fn drm_import_layout(
+    panel: (u32, u32),
+    size: (u32, u32),
+    offset: u64,
+    stride: u32,
+    lengths: impl IntoIterator<Item = u32>,
+) -> Option<u32> {
+    let (width, height) = size;
+    let row = width.checked_mul(4)?;
+    let offset = u32::try_from(offset).ok()?;
+    if size != panel || row == 0 || height == 0 || stride < row || (offset | stride) & 3 != 0 {
+        return None;
+    }
+    let end = u64::from(offset) + u64::from(height - 1) * u64::from(stride) + u64::from(row);
+    let len = lengths.into_iter().try_fold(0u64, |sum, n| sum.checked_add(u64::from(n)))?;
+    (end <= len && len <= 64 * 1024 * 1024).then_some(offset)
+}
+
+/// Once per opted-in boot, qualify the actual guest backing against the active native-resolution KMS planes.
+// Importing a buffer proves format/stride/plane compatibility, not producer ownership. Never present it.
+fn drm_check_import(d: &Display, m: &Mutex<Drm>, job: &DrmJob, pending: &mut bool) {
+    if !*pending {
+        return;
+    }
+    let (ram_fd, phys, size) = {
+        let c = client(d);
+        (c.ram_fd, c.ram_phys, c.ram_size)
+    };
+    if ram_fd < 0 {
+        return;
+    }
+    let drm = lock_drm(m);
+    let Some(target) = drm.atomic.filter(|_| !drm.closed) else {
+        *pending = false;
+        logi!("display: DRM PRIME import check skipped: no active atomic target");
+        return;
+    };
+    let Some(offset) =
+        drm_import_layout((drm.w, drm.h), job.size, job.offset, job.stride, job.entries.iter().map(|e| e.length))
+    else {
+        return;
+    };
+    *pending = false;
+    let result = crate::gpu3d::udmabuf_for_scanout_check(ram_fd, phys, size, &job.entries)
+        .map_err(|e| format!("single guest DMA-BUF: {e}"))
+        .and_then(|dma| kms::test_prime_frame(drm.fd.as_raw_fd(), target, dma.as_fd(), job.size, job.stride, offset));
+    match result {
+        Ok(()) => logi!(
+            "display: DRM PRIME import check: TEST_ONLY passed at {}x{} pitch {} offset {}; CPU copy unchanged",
+            job.size.0,
+            job.size.1,
+            job.stride,
+            offset
+        ),
+        Err(why) => logi!("display: DRM PRIME import check unavailable ({why}); CPU copy unchanged"),
+    }
+}
+
 /// The DRM copy thread: takes the posted frame (asleep on drm_job_posted while there is none), copies it into the
 /// panel's next buffer (fanning large rectangles across a persistent 4-strip copy pool: `xh-drm-copy` + `xh-drm-cp1..3`,
 /// all non-realtime `SCHED_OTHER` with UI `uclamp.min`) and puts that on the panel (drm_frame_locked), then answers
@@ -4348,6 +4492,7 @@ fn drm_copy_main() {
     let Some(m) = d.drm.as_ref() else { return };
     crate::virtio_gpu::drm_copy_init();
     let mut note = crate::virtio_gpu::FlushNote::default();
+    let mut import_check = drm_import_check_enabled();
     let mut damage_note_at = now_us();
     let mut stages = DrmCopyStages::default();
     let (mut jobs, mut superseded, mut queued_bytes, mut copied_bytes, mut prepared) = (0u64, 0u64, 0u64, 0u64, 0u64);
@@ -4402,6 +4547,7 @@ fn drm_copy_main() {
             }
             continue;
         }
+        drm_check_import(d, m, &job, &mut import_check);
         let mut bytes = 0u64;
         let mut copy_time = None;
         let ok = drm_frame_locked(d, m, &writer, job.damage, true, &mut |view, (x, y, w, h)| {
