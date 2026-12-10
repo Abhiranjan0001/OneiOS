@@ -313,23 +313,14 @@ haptic-min-intensity=0
   resets to the pin (`checkout -- . && clean -fd`) and re-applies the whole list instead of relying on per-patch
   `--reverse --check`.
 
-### Galaxy S24 Ultra: camera CPU-spin workaround (SM-S928B / iOS 27.2.1)
+### Camera daemon and flashlight
 
-On the tested 3D Takeover/DRM combination with guest build 24B156, xnuhost adds only
-`com.apple.cameracaptured` to the existing `oneios-disable-jobs-add` list. The hosted kernel
-(0125) disables that guest daemon before launchd, so it cannot repeatedly ask for missing
-Metal compute pipelines while Camera is closed. This is not a camera fix: guest camera
-capture and preview are unavailable with the workaround. No other job or phone default
-changes. Other guest builds and display modes receive no new boot argument.
+OneiOS no longer disables `com.apple.cameracaptured` as a device default. The old workaround
+only applied to SM-S928B on iOS 27.2.1 (24B156) in 3D DRM Takeover; it reduced CPU retries
+on missing Metal compute pipelines but could also stop the flashlight from working.
 
-**Rollback on the same Data store:** Add
-`oneios-enable-jobs=com.apple.analyticsd,com.apple.cameracaptured` to the existing
-`boot-args-add=` line in `config/xnuhost.conf` (merge with your existing enable list if you have
-one). Keep any other boot arguments intact, and remove `com.apple.cameracaptured` from any
-explicit `oneios-disable-jobs` or `oneios-disable-jobs-add` list. Reboot the guest once to restore
-the persisted launchd entry. Simply removing the added disable label or downgrading the
-runtime does not re-enable it. The camera pipeline bug can still recur when capture is enabled.
-
-The [fork's single-daemon test](https://github.com/mirvora/OneiOS/commit/9db0982ae9f3752e0cfe92ffa90b96e47d0db32a)
-removed the CPU spin and cut GPU error lines from 42 to 2. Its later temperature/latency
-numbers were for a broader daemon batch and are not results for this change.
+A rebuilt hosted kernel restores a saved disabled entry before launchd starts. Explicit job
+disables still take precedence. When using an older kernel with a Data store affected by
+the old workaround, merge `com.apple.cameracaptured` into your existing
+`oneios-enable-jobs=` list and remove it from any explicit disable list. Reboot the guest
+once. This policy change doesn't fix the Metal pipeline or prove camera preview support.

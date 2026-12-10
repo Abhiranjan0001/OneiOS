@@ -268,8 +268,12 @@ fn the_last_line_is_the_apps_wording() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+// These synthetic APK fixtures share the process-scoped scratch directory.
+static APK_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn an_apk_with_no_library_is_none_but_a_corrupt_apk_is_an_error() {
+    let _fixture = APK_FIXTURE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // The distinction the app needs: a readable package that is not the one -> `none` (0); a package that
     // cannot be read (a corrupt zip) -> `error` (1), so the user is told to retry, not "no library here".
     let root = tmp("apk-kinds");
@@ -295,6 +299,7 @@ fn an_apk_with_no_library_is_none_but_a_corrupt_apk_is_an_error() {
 
 #[test]
 fn the_scratch_set_is_removed_after_a_successful_apk_import() {
+    let _fixture = APK_FIXTURE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // A successful --apk import must not leave the extracted Apple library set in /tmp: only the DIR output.
     let root = tmp("scratch");
     let _ = staged_set(&root);
