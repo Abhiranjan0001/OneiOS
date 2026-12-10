@@ -67,13 +67,13 @@ Check the **model number and chipset**, not just the phone name. A device profil
 |---|---|---|
 | [Galaxy S24 Ultra](docs/hardware.md) (`SM-S928B`, Snapdragon) | 27.0.1, 27.2.1 | **Primary test device.** Home Screen, GPU acceleration, and return to One UI tested. |
 | [Galaxy S25 Ultra](docs/s25.md) (`SM-S938B`, `SM-S938U`) | 27.0.1, 27.2.1 | Community reports confirm Home Screen and return to One UI on those variants. |
-| [Galaxy S26 Snapdragon](docs/s26.md) (`SM-S942U1`, `SC-51G`) | 27.2.1 | Home Screen reported on both; return to One UI reported on `SC-51G`. These results don't cover Exynos. |
+| [Galaxy S26 Snapdragon](docs/s26.md) (`SM-S942U1`, `SC-51G`) | 27.0.1, 27.2.1 | Home Screen on `SM-S942U1` with 27.2.1; Home Screen and return to One UI reported on `SC-51G` with 27.0.1. These results don't cover Exynos. |
 | [Galaxy S25](docs/s25.md) (`SM-S931B`) | 27.0.1 | Experimental. Fork boot reported; stability on current main is unverified. |
 | [Galaxy S25+](docs/s25.md) (`SM-S936B`) | 27.2.1 | Experimental. On-device sessions are documented; heat and graphics have been reported as problems. |
 | [Galaxy S26 Ultra](docs/s26.md) (`SM-S948B`) | 27 | Experimental. A fork reached the first frame with 3D acceleration; return to One UI is unverified. |
 | [Galaxy A56](docs/a56.md) (`SM-A566E`, Exynos 1580) | 16.5 | Experimental. Reached past the Lock Screen with touch on v0.1.24; stability is still limited. |
 | [Galaxy A55](docs/a55.md) (`SM-A556E`, Exynos 1480) | 16.5 | Experimental. A fork reached SpringBoard. The merged build defaults to 2D and still needs an on-device retest. |
-| [Xiaomi Mi A3](docs/laurel-sprout.md) (`laurel_sprout`) | 27.0.1 | Experimental standalone Treble port. First frames shown; no confirmed Lock Screen or 3D acceleration. |
+| [Xiaomi Mi A3](docs/laurel-sprout.md) (`laurel_sprout`) | 27.0.1, 27.2.1 | Experimental standalone Treble port. First frames on both versions; Metal acceleration verified on 27.2.1. Lock Screen and a responsive UI remain unverified. |
 | [Galaxy S26 Exynos](profiles/host-galaxy-s26-exynos-s5e9965.toml) (`m1s`, Exynos 2600) | 27 target | Profile only. Defaults to 2D; no hardware boot confirmed. |
 | [Galaxy S23](docs/s23.md) (`SM-S911B`) | 27 target | Profile only. No hardware boot confirmed. This is the base S23, not the S23+ or Ultra. |
 | [Galaxy Z Flip6](docs/flip6.md) (`SM-F741B`) | 27 target | Profile only. Main screen targeted; no confirmed boot or cover-screen support. |
