@@ -103,6 +103,19 @@ fetched by reference); 26 is a **small control op** (16 bytes). One fairplayd
 "operation" flows through a freshly-cleared 0x400-byte and 0x228-byte staging
 buffers elsewhere — treat those as IPC staging, not selector payloads [I].
 
+### Selector 100 — adid's provisioning call [F: a live boot, 2026-12-10]
+
+A S24 Ultra boot whose App Store and Weather worked but whose Apple ID sign-in did
+not (`Verification Failed. An unknown error occurred.`) logs `/usr/libexec/adid`
+calling FairPlayIOKit selector **100** `(in=144 out=144)` at its `0x10000fd80`; the
+bridge's `0xe00002c7` then made `ADIProvisioningEnd` fail `-43004`. 144 bytes is the
+552-byte workhorse frame (§4, selector 21) with a 12+20+104+4+4 layout — the same
+`IOConnectCallStructMethod` handler/sub-op + 20 header bytes + payload + payloadLen
++ status shape, at the size adid stages it — which is why the bridge answers it as a
+provisioning op (the software identity in the payload), not a content key. From the
+live boot, not from this static pass; the semantic assignment is ours [U] until the
+boot log names it (`oneios-fairplay: selector 100 (provisioning (adid))`).
+
 ### Selectors that are runtime-computed [F: not statically readable]
 
 The remaining ~199 struct-method sites compute `w1` from the module-state

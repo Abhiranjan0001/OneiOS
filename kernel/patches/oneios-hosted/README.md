@@ -3147,6 +3147,22 @@ cloning unsigned user-client vtables. S24 Ultra defaults stay unchanged (`oneios
 phone boot compares `frame:`, `touch:`, and `thermal:` lines. Proof line when enabled:
 `oneios-display: relbuf_info enabled (oneios-display-relbuf=1, SupportRelbufInfoCb=1)`.
 
+**FairPlay selector 100 — adid's Anisette provisioning (2026-12-10, from a live S24 Ultra issue report).** A boot
+where App Store and Weather browsed but Apple ID sign-in failed (`Verification Failed. An unknown error occurred.`)
+logged `adid` calling FairPlayIOKit selector **100** `(in=144 out=144)`; the bridge's `0xe00002c7` made
+`ADIProvisioningEnd` fail `-43004`. On boot 24A446 that bridge log line was never in the pulled ioslog (fairplayd
+never reached a selector there), so this is the first client-side evidence of a high selector, and it fixes the
+claim in `docs/userland.md` 4c that "adid does not use this service". The 144-byte buffer is the multiplexed FairPlay
+RPC frame selector 21 stages (`[u32 handler/sub-op][u8 hdr[20]][u8 payload N][u32 payloadLen][i32 status]`), so
+`OneiOSFairPlay.cpp` now answers it in place: the self-signed `OFP1` identity certificate into the payload, then the
+consumed length and a success status at the tail; a smaller query (>= 4 bytes) gets the 4-byte version/status word.
+Serviceable with the software identity, so it is answered rather than refused; content keys stay refused. `fetchplay`
+selector 100 is published in the registry (`OneiOSFairPlayProvisioningSelector`). Host-tested (`kernel/tests/host.sh`
+pins the number, the dispatch, the frame and the registry property; `cargo test -p oneios-corefp` pins the mirrored
+table). **Not phone-booted**: the proof line is `oneios-fairplay: selector 100 (provisioning (adid)) from adid: 0x0`
+then `ADIProvisioningEnd` without `failed`. The static ABI pass (`fairplay/ABI-fairplayd.md`) could not read it
+because selectors above the four spilled immediates are obfuscator-computed.
+
 **AppleKeyStore (`keystore/OneiOSKeyStoreSelectors.inc`, `OneiOSKeyStore.cpp`, `build_oneios_keystore.rs`).** Ported
 from `brunostjohn/ios-on-switch-lmao` (`AKSSelectors.h`, `NativeKeyStoreEvents.cpp`, `BSD-2-Clause-Patent`, commit
 `9f681c3358`): adds iOS 27 selectors `8` (`aks_lock_device`), `23` (`aks_get_bag_uuid`, stable per-device RFC 9562
@@ -3195,26 +3211,3 @@ end of the last `oneios-disable-jobs-add=` list until the line fits (docs/booter
 **Tested:** `git apply --check` against xnu-12377.121.6's `boot.h` and `pe_bootargs.c`, which no earlier patch in
 the UniXNU or hosted series touches; host tests (`runtime/host-tests.sh`: loader layouts at 608, 1024 and 4096,
 `config::tests::old_kernel_line`; `kernel/tests/host.sh`). **Not built into a kernel yet, not booted.**
-
-### 0131: Messages notifications for native cellular
-
-On experimental 24A446 and 24B156 native-cellular boots only, port the [ASoftware migration metadata repair](https://github.com/alpersamur3/asoft-hosted/blob/f3af69576aff59c8b54058586c95236e7c290244/kernel/asoft-patches/0084-messages-migrated.patch) so Messages can notify when the seed skipped the normal migrator. Existing non-empty binary preferences are not replaced. The adjacent [baseband archive](baseband/README.md) adds the guest-facing driver. No configuration authorizes modem firmware operations.
-
-### 0132 — retain the verified read-only root at hosted power-off
-
-[#109](https://github.com/akshaynexus/OneiOS/issues/109) archived 0.1.68
-logs put the vnode reference underflow in forced reclaim of the root APFS
-volume during the final shutdown sweep, after Data and the cryptexes
-unmounted. The matching kernel resolves the call to the old-parent release
-in `vnode_update_identity`. This is a shutdown mitigation, not a fix for
-the original lifetime imbalance.
-
-Only a plain `RB_HALT` in the second sweep of hosted `reboot_kernel` can
-retain a mount, and only if both `MNT_ROOTFS` and `MNT_RDONLY` are set and
-its backing block device is a verified, non-writable OneiOSHostedDisk.
-Normal reboots (including update restarts), manual unmounts, the first
-sweep, unverified devices and all writable mounts are unchanged. The host
-releases the immutable root mapping at guest exit. The old report did not
-log the reboot flags; retest the physical shutdown slider, confirm the
-`oneios-poweroff` breadcrumb and clean return, and verify a normal reboot
-and a writable Data mount still follow the standard path.

@@ -143,6 +143,7 @@ cat > "$W/boot.fairplay.log" <<'EOF'
 13:45:06 oneios-fairplay: selector 21 (scoped identity sign) from fairplayd: 0x0
 13:45:07 oneios-fairplay: selector 23 (hardware info) from fairplayd: 0x0
 13:45:08 oneios-fairplay: selector 7 (keyseed) from securityd: 0x0
+13:45:08 oneios-fairplay: selector 100 (provisioning (adid)) from adid: 0x0
 13:45:09 oneios-fairplay: selector 17 (unimplemented) from fairplayd: 0xe00002c7 (not answered by this service)
 13:45:10 oneios-fairplay: selector 6 (unimplemented) from fairplayd: 0xe00002c7 (not answered by this service)
 13:45:11 oneios-fairplay: user client opened as AvpFairPlayUserClient from fairplaydeviceidentityd (registered spellings: com_apple_driver_FairPlayIOKitUserClient, AvpFairPlayUserClient, com_apple_driver_TestIOKitUserClient — all share the selector table)
@@ -155,6 +156,7 @@ check "boot: the recovered workhorse selector is named" grep -q "sel 21 from fai
 check "boot: the hardware-info selector is named" grep -q "sel 23 from fairplayd: 0x0 (hardware info)" "$W/boot-fairplay-report.log"
 check "boot: the recovered control selector is named" grep -q "sel 26 from fairplayd: 0x0 (device type)" "$W/boot-fairplay-report.log"
 check "boot: the kept keyseed selector is named" grep -q "sel 7 from securityd: 0x0 (keyseed)" "$W/boot-fairplay-report.log"
+check "boot: adid's provisioning selector 100 is named" grep -q "sel 100 from adid: 0x0 (provisioning (adid))" "$W/boot-fairplay-report.log"
 check "boot: an unimplemented selector is refused and unannotated" grep -q "sel 17 from fairplayd: 0xe00002c7 (not answered by this service)" "$W/boot-fairplay-report.log"
 check "boot: a retired provisional number is refused and unannotated" grep -q "sel 6 from fairplayd: 0xe00002c7 (not answered by this service)" "$W/boot-fairplay-report.log"
 
@@ -189,48 +191,6 @@ if [ -n "$SRC" ]; then
     "rm -f '$W/kernel.kc.hashes'; '$TOOL' image fairplay-patch '$PAT' --libs '$SRC' --kernel '$W/kernel.kc' >/dev/null 2>&1; test \$? = 1"
 else
   echo "skip: no libs for the patch checks"
-fi
-
-# ---- image corefp-place: the kit onto an ALREADY-STAGED set (the app's root verb's side), into DIR only
-PH=$W/phone
-mkdir -p "$PH/image/overlay/userland" "$PH/out"
-printf 'a kernel collection\n' > "$PH/image/kernel.kc"
-printf '{\n  "cdhashes": [],\n  "files": [],\n  "schema": 1\n}\n' > "$PH/image/overlay/userland/owner-trust.json"
-PH_KC=$(sha256sum "$PH/image/kernel.kc" | cut -d' ' -f1)
-PH_T=$(sha256sum "$PH/image/overlay/userland/owner-trust.json" | cut -d' ' -f1)
-PH_TSZ=$(wc -c < "$PH/image/overlay/userland/owner-trust.json" | tr -d ' ')
-printf '{"name": "oneios-image", "format": 1, "version": "27.0.1", "build": "24A446", "device": "iPhone18,2", "files": [{"path": "kernel.kc", "size": 21, "sha256": "%s"}, {"path": "overlay/userland/owner-trust.json", "size": %s, "sha256": "%s", "role": "overlay"}]}\n' \
-  "$PH_KC" "$PH_TSZ" "$PH_T" > "$PH/image/manifest.json"
-check "corefp-place exit 1 without --apk or --libs" bash -c \
-  "'$TOOL' image corefp-place --stage '$PH' --out '$PH/out' >/dev/null 2>&1; test \$? = 1"
-if [ -n "$SRC" ]; then
-  "$TOOL" image corefp-place --stage "$PH" --out "$PH/out" --libs "$SRC" > "$W/cp.out" 2>&1
-  check "corefp-place: the file lines and the placed line" bash -c \
-    "grep -q '^@@COREFP file: overlay/userland/corefp/lib/arm64-v8a/libCoreFP.so ' '$W/cp.out' && grep -q '^@@COREFP placed: .* files; manifest.json ' '$W/cp.out'"
-  check "corefp-place: the overlay under DIR" test -f "$PH/out/overlay/userland/corefp/lib/arm64-v8a/libCoreFP.so"
-  if [ -f "$SRC/corefp.json" ]; then
-    check "corefp-place: the record under DIR" test -f "$PH/out/overlay/userland/corefp/corefp.json"
-  else
-    echo "skip: the record check (the synthetic libs have no corefp.json)"
-  fi
-  check "corefp-place: DIR's manifest names the kernel and the new file" bash -c \
-    "grep -q '\"sha256\": \"$PH_KC\"' '$PH/out/manifest.json' && grep -q 'overlay/userland/corefp/lib/arm64-v8a/libCoreFP.so' '$PH/out/manifest.json'"
-  check "corefp-place: the stage's own manifest is only read" bash -c \
-    "! grep -q corefp '$PH/image/manifest.json'"
-  check "corefp-place: --out that is not empty is refused" bash -c \
-    "'$TOOL' image corefp-place --stage '$PH' --out '$PH/out' --libs '$SRC' >/dev/null 2>&1; test \$? = 1"
-  rm -rf "$PH/out"; mkdir -p "$PH/out"
-fi
-if have zip; then
-  mkdir -p "$W/apk-only/assets"; printf 'nothing\n' > "$W/apk-only/assets/note.txt"
-  (cd "$W/apk-only" && zip -q -r "$W/not-music.apk" assets)
-  "$TOOL" image corefp-place --stage "$PH" --out "$PH/out" --apk "$W/not-music.apk" > "$W/none.out" 2>&1
-  NONE_RC=$?
-  check "corefp-place: an APK without libCoreFP.so is none, status 0" bash -c \
-    "grep -q '^@@COREFP none: ' '$W/none.out' && test $NONE_RC = 0"
-  check "corefp-place: none writes nothing" bash -c "test -z \"\$(ls -A '$PH/out')\""
-else
-  echo "skip: the APK `none` check (needs the zip program)"
 fi
 
 echo

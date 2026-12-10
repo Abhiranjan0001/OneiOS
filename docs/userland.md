@@ -313,12 +313,6 @@ The host build and tests passed. App Store browsing and Apple Music remain unver
   `--kernel /path/kernel.kc` verify + stage the fairplay kernel beside the set and print the phone
   swap commands (the repo's documented kernel-swap step; the old kernel's sha256 is kept in
   `phone sums`). Not a release payload; no S24 Ultra default changes.
-- **On the phone, from the installed Apple Music** ([corefp.md](corefp.md)): the app's iOS 27 menu →
-  *Put Apple Music's FairPlay kit into the image*, or `oneios_root.sh corefp-place APK`. The staged
-  runtime's `oneios-tool image corefp-place` extracts the .so set from the phone's own Apple Music
-  package and root moves it into the staged `image/overlay/userland/corefp/` with the set's manifest,
-  `image.sha256` and `image.ids` rewritten atomically. No PC, no network, no download; a package with
-  no `libCoreFP.so` says `none` and leaves the set as it was.
 - `oneios-tool corefp boot LOG` is the acceptance proxy between boots: from a text log of a staged
   boot (`phone log --save FILE`, a pulled ioslog.txt) it counts the chain — fairplayd spawn lines,
   fairplayd `error = 3`, `Hang detected` on lockdownd/accountsd, `AMSErrorDomain` (Code=205: no
@@ -406,7 +400,13 @@ value. Two more things of ours are in the same log and are **not** fixed by this
   `Sandbox: no system container path found for ID "com.apple.akd"` after akd starts [U].
 - **FairPlay's device root was the constant fallback** (`oneios-fairplay: FairPlayIOKit started in software (device
   root constant fallback (the Data store's node was not in the registry))`): fixed in hosted 0118's archive
-  (kernel/patches/oneios-hosted/fairplay/README.md, "The per-device identity"). adid does not use this service.
+  (kernel/patches/oneios-hosted/fairplay/README.md, "The per-device identity"). adid **does** use this service:
+  it opens FairPlayIOKit and calls selector **100** (`in=144 out=144`), and in a boot where the bridge answered
+  `0xe00002c7` the Anisette provisioning ended `-43004`. Since 2026-12-10 the bridge answers selector 100 with
+  the software device-identity certificate in the frame's payload (the same multiplexed RPC shape selector 21
+  stages), so provisioning can complete; the honest boundary (no content key, no SEP) is unchanged. What a
+  staged boot must show: `oneios-fairplay: selector 100 (provisioning (adid))` from `adid`, a `0x0` result, then
+  `ADIProvisioningEnd` without `failed`. Not yet phone-booted.
 
 **The profile.** Like a Hackintosh's SMBIOS: keys of the session config (`STAGE/config/xnuhost.conf`, docs/booter.md),
 each unset by default (then the tree is byte for byte the one of before, and so is MobileGestalt's cache identity),

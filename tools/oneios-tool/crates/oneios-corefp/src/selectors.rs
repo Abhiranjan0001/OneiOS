@@ -43,6 +43,14 @@ pub const DEVICE_IDENTITY: u32 = 22;
 /// context). The kind VALUES are OneiOS's own allocation; the kernel's start
 /// self-test sweeps all twenty.
 pub const HW_INFO: u32 = 23;
+/// Selector 100: adid's Anisette provisioning call into FairPlayIOKit (the S24 Ultra's
+/// `in=144 out=144` at `0x10000fd80`). The 144-byte buffer is the same multiplexed FairPlay
+/// kernel RPC frame the 552-byte selector 21 stages; the frame's payload gets the self-signed
+/// `OFP1` device-identity certificate in place, then the consumed length and a success status at
+/// the tail. A small query gets the 4-byte version/status word. It is a provisioning shape, not a
+/// content key, so it is answered instead of refused.
+pub const PROVISIONING: u32 = 100;
+
 /// Selector 26 (recovered 16-byte in-place control op): the device-type answer
 /// — word 0 = the OneiOS device-type code (first-word compatible with the
 /// bare-uint32 `AMSFairPlayGetDeviceType` consumer), model prefix when a full
@@ -58,6 +66,7 @@ pub const IMPLEMENTED: &[(u32, &str)] = &[
     (DEVICE_IDENTITY, "device identity"),
     (HW_INFO, "hardware info"),
     (DEVICE_TYPE, "device type"),
+    (PROVISIONING, "provisioning (adid)"),
 ];
 
 /// The name of a selector this software bridge knows, for annotating a boot log.
