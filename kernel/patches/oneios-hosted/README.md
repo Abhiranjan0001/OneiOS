@@ -3195,3 +3195,22 @@ end of the last `oneios-disable-jobs-add=` list until the line fits (docs/booter
 **Tested:** `git apply --check` against xnu-12377.121.6's `boot.h` and `pe_bootargs.c`, which no earlier patch in
 the UniXNU or hosted series touches; host tests (`runtime/host-tests.sh`: loader layouts at 608, 1024 and 4096,
 `config::tests::old_kernel_line`; `kernel/tests/host.sh`). **Not built into a kernel yet, not booted.**
+
+### 0132 — retain the verified read-only root at hosted power-off
+
+[#109](https://github.com/akshaynexus/OneiOS/issues/109) archived 0.1.68
+logs put the vnode reference underflow in forced reclaim of the root APFS
+volume during the final shutdown sweep, after Data and the cryptexes
+unmounted. The matching kernel resolves the call to the old-parent release
+in `vnode_update_identity`. This is a shutdown mitigation, not a fix for
+the original lifetime imbalance.
+
+Only a plain `RB_HALT` in the second sweep of hosted `reboot_kernel` can
+retain a mount, and only if both `MNT_ROOTFS` and `MNT_RDONLY` are set and
+its backing block device is a verified, non-writable OneiOSHostedDisk.
+Normal reboots (including update restarts), manual unmounts, the first
+sweep, unverified devices and all writable mounts are unchanged. The host
+releases the immutable root mapping at guest exit. The old report did not
+log the reboot flags; retest the physical shutdown slider, confirm the
+`oneios-poweroff` breadcrumb and clean return, and verify a normal reboot
+and a writable Data mount still follow the standard path.
