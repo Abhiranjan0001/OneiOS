@@ -206,7 +206,8 @@ pub fn main() -> i32 {
             _ => {}
         }
     }
-    let _ = core.set_torch(0, 0); // never leave the flashlight on when returning to One UI
-    core.stop(); // closes the camera: the HAL keeps nothing of ours
+    if let Err(e) = core.shutdown() {
+        cam_log!("torch off after stopping capture: {}", strerror(e));
+    }
     0
 }
