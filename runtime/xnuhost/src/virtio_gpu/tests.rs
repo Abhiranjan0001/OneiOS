@@ -1705,6 +1705,109 @@ fn full_width_contiguous_rows_into() {
     assert_eq!(&f16_dst_buf[3 * 72 + 64..4 * 72], &[0xaau8; 8], "last row trailing padding untouched");
 }
 
+/// Damage tile hashes (`blob_tile_hashes`): the same frame hashes the same however the guest's segments split it
+/// (one- and three-byte lengths and mid-pixel boundaries included), one changed pixel marks exactly its tile, row
+/// padding is not hashed, and a short blob, a stride too narrow for the rows, a too-small output or a segment that is
+/// not RAM is refused.
+#[test]
+fn blob_tile_hashes_track_changed_tiles_across_segment_splits() {
+    testing::install();
+    let (w, h) = (200u32, 100u32);
+    let stride = w * 4 + 128;
+    let bytes = (stride * h) as usize;
+    let mut frame = vec![0u8; bytes];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let o = y * stride as usize + x * 4;
+            frame[o] = (x * 3 + y) as u8;
+            frame[o + 1] = (y * 7) as u8;
+            frame[o + 2] = (x ^ y) as u8;
+            frame[o + 3] = 0xff;
+        }
+    }
+    // One-byte segments with a 64-byte gap after each need 65 bytes of RAM per frame byte.
+    let ram = GuestRam::new(bytes * 65);
+    let n = (w.div_ceil(64) * h.div_ceil(64)) as usize;
+    let whole = vec![Entry::new(ram.pa(0), bytes as u32)];
+    let mut one = vec![0u64; n];
+    ram.write(0, &frame);
+    assert!(blob_tile_hashes(&whole, 0, stride, (w, h), 64, &mut one), "the whole frame in one segment");
+
+    // The same bytes in segments of 1, 3, 7, 9 and 4093 bytes (not word- or pixel-aligned), each followed by a gap
+    // of bytes that are not the frame: the hashes must not change.
+    for chunk in [1usize, 3, 7, 9, 4093] {
+        let mut entries = Vec::new();
+        let (mut pos, mut at) = (0usize, 0usize);
+        while pos < bytes {
+            let len = chunk.min(bytes - pos);
+            ram.write(at, &frame[pos..pos + len]);
+            if at + len < ram.len() {
+                ram.write(at + len, &[0xEE; 64]);
+            }
+            entries.push(Entry::new(ram.pa(at), len as u32));
+            pos += len;
+            at += len + 64;
+        }
+        let mut split = vec![0u64; n];
+        assert!(blob_tile_hashes(&entries, 0, stride, (w, h), 64, &mut split), "segments of {chunk} bytes");
+        assert_eq!(one, split, "a segment split must not change the hashes ({chunk})");
+    }
+
+    // One pixel of tile (2, 1) changes: only that tile's hash.
+    let (cx, cy) = (129usize, 70usize);
+    frame[cy * stride as usize + cx * 4] ^= 0x5a;
+    ram.write(0, &frame);
+    let mut changed = vec![0u64; n];
+    assert!(blob_tile_hashes(&whole, 0, stride, (w, h), 64, &mut changed));
+    let expect = (cy as u32 / 64 * w.div_ceil(64) + cx as u32 / 64) as usize;
+    let diff: Vec<usize> = (0..n).filter(|&i| one[i] != changed[i]).collect();
+    assert_eq!(diff, vec![expect], "one pixel marks only its tile");
+
+    // Row padding is not part of the frame.
+    frame[w as usize * 4] ^= 0xff;
+    ram.write(0, &frame);
+    let mut padded = vec![0u64; n];
+    assert!(blob_tile_hashes(&whole, 0, stride, (w, h), 64, &mut padded));
+    assert_eq!(changed, padded, "padding between rows is not hashed");
+
+    // Refusals.
+    let mut out = vec![0u64; n];
+    assert!(!blob_tile_hashes(&whole, 0, w * 4 - 4, (w, h), 64, &mut out), "a stride narrower than the rows");
+    let short = vec![Entry::new(ram.pa(0), (bytes - stride as usize) as u32)];
+    assert!(!blob_tile_hashes(&short, 0, stride, (w, h), 64, &mut out), "a blob shorter than the frame");
+    assert!(!blob_tile_hashes(&whole, 0, stride, (w, h), 64, &mut out[..n - 1]), "a too-small output");
+    let elsewhere = vec![Entry::new(0x1000, 16)];
+    assert!(!blob_tile_hashes(&elsewhere, 0, stride, (w, h), 64, &mut out), "a segment that is not RAM");
+}
+
+/// Solid tiles (`blob_tile_hashes`): a 64x64 tile is 64 identical rows, which a rotate-and-xor row fold cancels to
+/// one value whatever the colour. Two solid colours must hash differently, and a solid-colour change must show up as
+/// damage: the regression was that every solid tile hashed to 0.
+#[test]
+fn blob_tile_hashes_distinguish_solid_colours() {
+    testing::install();
+    let (w, h) = (64u32, 64u32);
+    let stride = w * 4;
+    let bytes = (stride * h) as usize;
+    let ram = GuestRam::new(bytes);
+    let entries = vec![Entry::new(ram.pa(0), bytes as u32)];
+    let mut hashes = Vec::new();
+    for colour in [[0x00u8, 0x00, 0x00, 0xff], [0x11, 0x22, 0x33, 0xff], [0xff, 0xff, 0xff, 0xff]] {
+        let mut frame = vec![0u8; bytes];
+        for pixel in frame.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&colour);
+        }
+        ram.write(0, &frame);
+        let mut out = vec![0u64; 1];
+        assert!(blob_tile_hashes(&entries, 0, stride, (w, h), 64, &mut out), "one solid tile");
+        hashes.push(out[0]);
+    }
+    assert_ne!(hashes[0], hashes[1], "black and a dark grey must hash differently");
+    assert_ne!(hashes[1], hashes[2], "a dark grey and white must hash differently");
+    assert_ne!(hashes[0], hashes[2], "black and white must hash differently");
+    assert!(hashes.iter().all(|&h| h != 0), "no solid tile folds to zero: {hashes:?}");
+}
+
 /// Parallel 4-strip `blob_rows_bgrx` (`xh-drm-copy` + `xh-drm-cp1..3`) matches single-threaded `Gpu::rows_into`
 /// byte-for-byte across S24 Ultra dimensions/mismatched strides (`1440x3120`, `scan.stride 5888 != d.stride 5760`),
 /// multi-segment guest backings including mid-pixel segment splits, partial dirty rects, matching strides with

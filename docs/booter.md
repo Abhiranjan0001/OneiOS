@@ -2044,7 +2044,17 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   (`scanout_write` and `display::flush`) serialize on `drm_write` and bump a monotonic queue generation in `DrmQueue`,
   superseding any untaken or in-flight-popped older `DrmJob` (keeping its damage rect and retiring its flush) so an
   older BGRA UI frame can never flash over a newer half-float (Camera/HDR) or 2D frame. One copy a frame either way,
-  and the flush never waits for a vblank. On the guest side (`OneiOSDisplay.cpp`), `droidvm_virtio_complete_on_post`
+  and the flush never waits for a vblank. Since 2026-12-10 the copy thread also hashes the guest's scanout in 64x64
+  tiles (`virtio_gpu::blob_tile_hashes`: one pass over the blob, the row padding left out of the hash) and compares
+  them with the frame it last put on the panel: the guest's flush rectangle is only a hint (SurfaceFlinger flushes the
+  whole scanout for a moving clock). A frame that changes nothing is neither copied nor flipped (its flush is still
+  answered, and the 10 s line counts it as skipped), a local change copies only its tiles (`display/damage.rs`
+  `DamageSet`: at most 8 rectangles, touching ones merged, beyond that the box of them all), and each buffer still
+  takes the union of the damage since it was last written, so a buffer that missed frames is brought up to date. A
+  synchronous `drm_sync_frame` (console, 2D, Camera) bumps `Drm::damage_epoch` and costs the next copied frame one
+  whole-frame copy; so does the last step down to `DIRTYFB`, because the frame that step drops was never shown. The
+  same 10 s line ends with `damage: N% copied, M frames skipped`, and `DIRTYFB` copies the stale set rectangle by
+  rectangle instead of as one bounding box (only `scanout_write`/`flush` keep one rectangle). On the guest side (`OneiOSDisplay.cpp`), `droidvm_virtio_complete_on_post`
   now defaults to `0` (`oneios-complete-on-post=1` opts back in) because live S24 Ultra logs showed `backboardd`
   rotates 2 framebuffer surfaces (not 3), so retiring on post let the GPU overwrite Surface 0 while `xh-drm-copy` was
   mid-copy; `droidvm_virtio_present_pipeline` stays on, so Surface 1 still renders in parallel at 120 Hz, and
