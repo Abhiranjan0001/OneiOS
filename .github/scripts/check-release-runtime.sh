@@ -29,7 +29,10 @@ for f in kernel/{,24B156/}{xnu.macho,xnu.macho.build.json,gpuaddon,gpuaddon.cdha
     { echo "$f missing or empty in manifest" >&2; exit 1; }
 done
 tar --zstd -xf "$archive" -C "$dir" -- kernel/{,24B156/}{xnu.macho.build.json,gpuaddon,gpuaddon.cdhashes}
-if ! bash "$(dirname "${BASH_SOURCE[0]}")/check-auth-addons.sh" "$dir"; then
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+. "$root/scripts/lib/oneios-tool.sh"
+oneios_tool "$root"
+if ! "$ONEIOS_TOOL" ios check-release-addons "$dir" --source "$root"; then
   if [[ "$auth_mode" == require-auth ]]; then
     echo "Release refused: refresh the verified guest seed with the Apple ID and FairPlay companions." >&2
     exit 1

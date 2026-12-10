@@ -28,7 +28,7 @@ The package version defaults to the local-only `0.0.0-dev`. Useful standalone st
 $T build kernel --profile 24B156 --out cli
 $T build runtime out/stage-24B156
 $T build guest all --build 24B156
-$T build guest compat [--out DIR]                     # 3 signed BSD-2-Clause-Patent compat shims (default: out/compat)
+$T build guest compat [--out DIR]                     # 4 signed compatibility companions (including the FairPlay fallback) (default: out/compat)
 $T build helpers core
 $T build package 0.0.0-dev
 $T build image --help
@@ -1290,6 +1290,14 @@ Since 2026-11-25 a release takes each plug-in build (the Metal plug-in of 27.0.1
 A56's) from `out/release-cache/NAME/KEY/` when its inputs (the git trees it reads, the reference checkouts' commits, the
 toolchain) are those of an earlier build, and builds only what changed: a runtime-only release no longer rebuilds them
 (10-20 minutes before).
+
+The local release and GitHub Actions use the same read-only boot add-on verifier. It checks the
+archived companions against their CDHash lists and the kernel records against this checkout.
+Local kernel overrides must be supplied as a pair: `ONEIOS_RELEASE_KERNEL_24A446` and
+`ONEIOS_RELEASE_KERNEL_24B156` point to the two verified kernel output directories. Overrides do
+not skip the package checks. The stricter local SAPD preflight rejects incomplete kits; see
+[the SAPD build notes](sapd.md) for which files are checked.
+
 `scripts/release/release.sh VERSION [--build-only]` (run under `scripts/bg.sh`) builds the same files on the build
 machine, runs CI's checks and the host tests in parallel, and publishes the release without waiting for the
 runners. Its runtime carries the Metal plug-in and the capture plug-in, built from HEAD in the runtime lane

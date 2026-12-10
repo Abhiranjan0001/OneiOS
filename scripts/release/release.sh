@@ -325,7 +325,7 @@ lane_runtime() {
   fi
   [ "$(head -n 1 "$OUT/members.txt")" = runtime.json ] || { echo "runtime.json is not the first member"; return 1; }
   if [ "$METAL" != none ]; then
-    bash .github/scripts/check-auth-addons.sh "$d" ||
+    "$ONEIOS_TOOL" ios check-release-addons "$d" --source "$ROOT" ||
       { echo "release: auth add-on incomplete; do not publish (rebuild the guest add-ons and kernels)"; return 1; }
   fi
   # the Metal bundle as runtime.json names it (`package manifest` checked its files against its record): for the notes
