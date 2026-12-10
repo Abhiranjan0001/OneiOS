@@ -877,6 +877,23 @@ With One UI running, `oneios-tool phone pull-kernel NEW_DIR` saves the current `
 `kernel.kc.hashes` before a test boot. It verifies the bytes against the phone's image manifest.
 Use `oneios-tool phone manifest NEW_DIR --stage` to restore those verified files.
 
+### Installing a signed IPA
+
+Install [ideviceinstaller](https://github.com/libimobiledevice/ideviceinstaller) on the computer running
+`oneios-tool`; use a version that supports its `install` subcommand and is available on `PATH`. With an
+iOS target already visible to libimobiledevice over USB and paired with this computer, choose its UDID
+with `idevice_id -l` and run:
+
+```sh
+oneios-tool phone install-ipa ./MyApp.ipa --ios-udid YOUR_IOS_UDID
+```
+
+The IPA must be signed and provisioned for that target; development-signed installs also need Developer
+Mode. This uses the normal iOS installer. It does not create an iOS USB connection, pair the device,
+change signing or install system apps. If only `adb devices` can see the phone, the iOS guest is not an
+install target for this command yet. Verify the requested UDID: another paired device is a valid
+destination if explicitly selected.
+
 ### System apps after an iOS upgrade
 
 With One UI running, stage the new image and a kernel built with hosted patch 0123. Before the first
