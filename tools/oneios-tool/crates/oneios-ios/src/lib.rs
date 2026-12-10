@@ -122,6 +122,12 @@ pub enum Command {
         #[arg(long)]
         gl: Option<PathBuf>,
     },
+    /// Check boot add-on archives, CDHash lists, and kernel provenance on an unpacked release
+    CheckReleaseAddons {
+        stage: PathBuf,
+        #[arg(long)]
+        source: PathBuf,
+    },
     /// The boot addon (the kernel.kc.gpuaddon sidecar, NGPUADD2) with the Metal plug-in (addons/, hosted 0031), the
     /// capture plug-in (camera/, hosted 0090), OneiOS services (oneios/, hosted 0121), or a composition of them, and
     /// OUTPUT.cdhashes (its Mach-O files' CDHashes, for the image's owner-trust.json; `phone addon OUTPUT` stages both)
@@ -204,6 +210,7 @@ fn run(command: Command) -> anyhow::Result<i32> {
             metal::bundle_record(&root, &bundle, &record, &target, &sources).map(|()| 0)
         }
         Command::Gpuaddon { bundle, output, gl } => metal::gpuaddon(&bundle, &output, gl.as_deref()).map(|()| 0),
+        Command::CheckReleaseAddons { stage, source } => addon::check_release(&stage, &source).map(|()| 0),
         Command::Addon { output, metal, camera, gl, compat, merge, replace, service_tree } => metal::addon_with(
             &output,
             metal.as_deref(),
@@ -225,6 +232,7 @@ pub fn main(command: Command) -> i32 {
         Command::MachoCheck { .. } => "macho-check",
         Command::Tbds { .. } => "tbds",
         Command::TbdDiff { .. } => "tbd-diff",
+        Command::CheckReleaseAddons { .. } => "check-release-addons",
         Command::MetalStageEdit { .. }
         | Command::MetalRecord { .. }
         | Command::BundleRecord { .. }

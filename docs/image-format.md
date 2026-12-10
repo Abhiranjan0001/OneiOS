@@ -364,6 +364,15 @@ test-boot step). Offline verification afterwards: `corefp deps --check` on the s
 the audit artifact of the selector mapping, no FairPlay DRM key operations are claimed (no Apple
 device key/SE), and the acceptance proxy after a staged boot is `oneios-tool corefp boot LOG`.
 
+**On the phone, onto an already-staged set (2026-12-10).** The same kit reaches a set that is already on the
+phone, from the **installed Apple Music package** itself, no PC or download: `oneios-tool image corefp-place
+--stage STAGE --out DIR [--apk FILE]... | [--libs DIR]` writes the .so set, the record and the set's manifest
+into an empty `DIR` only, and the app's root verb (`oneios_root.sh corefp-place APK`, the iOS 27 menu's "Put
+Apple Music's FairPlay kit into the image") checks every file line and moves it into `image/overlay/userland/corefp/`,
+rewriting `image.sha256`, `image.ids` and `manifest.json` atomically. The `@@COREFP file:` / `@@COREFP placed:`
+lines are root's interface; a package with no `libCoreFP.so` says `none` and leaves the set as it was.
+[corefp.md](corefp.md) has it, and what the boot must show.
+
 CDHashes in `overlay/userland/owner-trust.json`. The build says where its plug-in came from in one line, `Metal
 plug-in: ...`, and in its `ok` event's `metal` field:
 

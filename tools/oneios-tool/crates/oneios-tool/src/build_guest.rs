@@ -264,7 +264,9 @@ fn execute(root: &Path, action: Action) -> Result<()> {
             let dest = out.join("compat");
             if let Some(sapd_dir) = sapd_dir {
                 fs::create_dir_all(&dest)?;
-                for name in oneios_ios::addon::COMPAT_DYLIBS {
+                for name in
+                    oneios_ios::addon::COMPAT_DYLIBS.into_iter().chain([oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB])
+                {
                     let src = sapd_dir.join("lib").join(name);
                     let dst = dest.join(name);
                     fs::copy(&src, &dst)?;

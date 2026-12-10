@@ -143,6 +143,7 @@ cat > "$W/boot.fairplay.log" <<'EOF'
 13:45:06 oneios-fairplay: selector 21 (scoped identity sign) from fairplayd: 0x0
 13:45:07 oneios-fairplay: selector 23 (hardware info) from fairplayd: 0x0
 13:45:08 oneios-fairplay: selector 7 (keyseed) from securityd: 0x0
+13:45:08 oneios-fairplay: selector 100 (provisioning (adid)) from adid: 0x0
 13:45:09 oneios-fairplay: selector 17 (unimplemented) from fairplayd: 0xe00002c7 (not answered by this service)
 13:45:10 oneios-fairplay: selector 6 (unimplemented) from fairplayd: 0xe00002c7 (not answered by this service)
 13:45:11 oneios-fairplay: user client opened as AvpFairPlayUserClient from fairplaydeviceidentityd (registered spellings: com_apple_driver_FairPlayIOKitUserClient, AvpFairPlayUserClient, com_apple_driver_TestIOKitUserClient — all share the selector table)
@@ -155,6 +156,7 @@ check "boot: the recovered workhorse selector is named" grep -q "sel 21 from fai
 check "boot: the hardware-info selector is named" grep -q "sel 23 from fairplayd: 0x0 (hardware info)" "$W/boot-fairplay-report.log"
 check "boot: the recovered control selector is named" grep -q "sel 26 from fairplayd: 0x0 (device type)" "$W/boot-fairplay-report.log"
 check "boot: the kept keyseed selector is named" grep -q "sel 7 from securityd: 0x0 (keyseed)" "$W/boot-fairplay-report.log"
+check "boot: adid's provisioning selector 100 is named" grep -q "sel 100 from adid: 0x0 (provisioning (adid))" "$W/boot-fairplay-report.log"
 check "boot: an unimplemented selector is refused and unannotated" grep -q "sel 17 from fairplayd: 0xe00002c7 (not answered by this service)" "$W/boot-fairplay-report.log"
 check "boot: a retired provisional number is refused and unannotated" grep -q "sel 6 from fairplayd: 0xe00002c7 (not answered by this service)" "$W/boot-fairplay-report.log"
 

@@ -33,7 +33,10 @@ static inline unsigned oneios_appleid_roles_for_process_c(const char *progname)
 {
     if (!progname)
         return kOneiOSAppleIDRoleNone;
-    if (!strcmp(progname, "akd"))
+    // adid runs ADI/Anisette provisioning (a device-local keychain item, ADIProvisioning) after akd; without
+    // the keychain downgrade it hits the same passcode-bound (akpu / kSecAttrAccessControl) write that made
+    // akd fail. It carries only the keychain role (it is not a store daemon).
+    if (!strcmp(progname, "akd") || !strcmp(progname, "adid"))
         return kOneiOSAppleIDRoleKeychain;
     // redfin's libmescal also injects into accountsd: the SSV signing and storefront
     // normalization run there alongside the keychain downgrade.

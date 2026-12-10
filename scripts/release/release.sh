@@ -6,12 +6,12 @@
 #   scripts/bg.sh release scripts/release/release.sh 0.1.14     (it takes 10-20 minutes: run it in tmux)
 # VERSION is N.N.N or N.N.N-suffix; the release is the tag vVERSION, made at HEAD (which must be on origin/main).
 # Three lanes run at the same time, each with its log in out/release-local/VERSION/logs/:
-#   runtime  the Metal plug-in, the capture plug-in, and the 3 compatibility shims built from HEAD (`oneios-tool build guest
+#   runtime  the Metal plug-in, the capture plug-in, and the four compatibility dylibs built from HEAD (`oneios-tool build guest
 #            metal|camera|compat` with output in OUT/guest, its work in out/metal, about 7 minutes after the first),
 #            and again for each other iOS build of METAL_TARGETS (iPhone18,2 24B156: OUT/guest-24B156, the same capture
 #            plug-in and compat shims; each plug-in build is taken from out/release-cache when its inputs are those of an earlier one:
 #            plugin_key, cached_build), then runtime/package.sh VERSION with them as lib/guest/ and lib/guest/<build>/ (METAL_DIR,
-#            CAMERA_DIR, REQUIRE_METAL=1, METAL_MORE_DIRS; METAL_BOOT_ADDON=1: each plug-in plus camera and compat shims also as the boot addon kernel/gpuaddon,
+#            CAMERA_DIR, REQUIRE_METAL=1, METAL_MORE_DIRS; METAL_BOOT_ADDON=1: each plug-in plus camera and the compatibility dylibs also as the boot addon kernel/gpuaddon,
 #            kernel/<build>/gpuaddon, which xnuhost gives an image made by an older runtime, issue #86) and the kernels
 #            pinned in kernel/release-kernel.txt (one line
 #            each, the first the default; each after it another build's, kernel/<build>/: KERNEL_MORE_DIRS; downloaded and
@@ -104,6 +104,7 @@ fi
 [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.]*)?$ ]] \
   || die "usage: scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal] [--metal-amd-dir DIR | --no-metal-amd]"
 [ "$RUNTIME$APK" != 00 ] || die "--runtime-only and --apk-only together build nothing"
+[ "$RUNTIME" != 0 ] || echo "auth add-on: SKIPPED runtime shims and kernel patches (--apk-only explicitly selected)"
 # Refuse silent downgrades from metal2vulkan-rt back to legacy 624bab3 (default since v0.1.38; v0.1.37 downgraded by mistake).
 METAL_RUNTIME_KIND=none
 if [ "$RUNTIME" = 1 ]; then
@@ -132,7 +133,7 @@ fi
 TAG=v$VERSION
 
 # --- What is released: HEAD of main as origin has it, the fork's commit as its origin has it.
-for t in gh git zstd keytool sha256sum; do command -v "$t" > /dev/null || die "missing $t"; done
+for t in gh git zstd keytool sha256sum jq; do command -v "$t" > /dev/null || die "missing $t"; done
 SHA=$(git rev-parse HEAD)
 git diff --quiet HEAD -- . ':!app' || die "the checkout has uncommitted changes to tracked files: commit or stash them"
 git fetch -q origin main
@@ -228,7 +229,20 @@ lane_runtime() {
   # kernel/release-kernel.txt: one "TAG SHA256" line per kernel; the first is the default (24A446's, kernel/), each
   # line after it another iOS build's (iOS 27.2.1's 24B156: kernel/24B156/, runtime/package.sh KERNEL_MORE_DIRS)
   local more_kernels=""
-  if [ -s kernel/release-kernel.txt ]; then
+  if [ -n "${ONEIOS_RELEASE_KERNEL_24A446:-}${ONEIOS_RELEASE_KERNEL_24B156:-}" ]; then
+    [ -n "${ONEIOS_RELEASE_KERNEL_24A446:-}" ] && [ -n "${ONEIOS_RELEASE_KERNEL_24B156:-}" ] ||
+      { echo "release: set both local kernel directories"; return 1; }
+    KERNEL_DIR=$(cd "$ONEIOS_RELEASE_KERNEL_24A446" && pwd) || return 1
+    more_kernels=$(cd "$ONEIOS_RELEASE_KERNEL_24B156" && pwd) || return 1
+    [[ $more_kernels != *[[:space:]]* && $KERNEL_DIR != "$more_kernels" ]] ||
+      { echo "release: expected two distinct local kernel directories; 24B156 path cannot contain whitespace"; return 1; }
+    local dir
+    for dir in "$KERNEL_DIR" "$more_kernels"; do
+      [ -s "$dir/xnu.macho" ] && [ -s "$dir/xnu.macho.build.json" ] ||
+        { echo "release: local kernel or build record missing in $dir"; return 1; }
+    done
+    echo "release: using local source-built kernel inputs; package and auth checks still apply"
+  elif [ -s kernel/release-kernel.txt ]; then
     local ktag ksha f n=0 dir
     while read -r ktag ksha; do
       [ -n "$ktag" ] || continue
@@ -267,7 +281,7 @@ lane_runtime() {
       cached_build "metal-${METAL_RT:-default}-24A446" "$(plugin_key "${METAL_TARGETS[0]}" "$METAL_RT" "${metal_in[@]}")" "$g" \
         "$ONEIOS_TOOL" build guest metal --build 24A446 --out "$g" "${rt_args[@]}"
       cached_build camera "$(plugin_key camera userland/camera "${tools[@]}")" "$g/camera" "$ONEIOS_TOOL" build guest camera --build 24A446 --out "$g"
-      cached_build compat "$(plugin_key compat tools/sapd/compat tools/oneios-tool/crates/oneios-tool/src/build_sapd.rs "${tools[@]}")" "$g/compat" \
+      cached_build compat "$(plugin_key compat tools/sapd/compat tools/sapd/fairplay_serve.c tools/oneios-tool/crates/oneios-tool/src/build_sapd.rs "${tools[@]}")" "$g/compat" \
         "$ONEIOS_TOOL" build guest compat --out "$g/compat"
       "$ONEIOS_TOOL" ios addon "$g/NativeAdrenoMetal.gpuaddon" --metal "$g/NativeAdrenoMetal.bundle" --camera "$g/camera/H9ISP.mediacapture" --compat "$g/compat"
       for target in "${METAL_TARGETS[@]:1}"; do
@@ -284,7 +298,9 @@ lane_runtime() {
       [ ! -f "$METAL_FROM/camera/H9ISP.mediacapture" ] || guest+=(CAMERA_DIR="$METAL_FROM/camera")
       [ ! -f "$METAL_FROM/NativeAdrenoMetal.gpuaddon" ] || guest+=(METAL_BOOT_ADDON=1)
       more_metal=${METAL_MORE_FROM:-} ;;
-    none) echo "--no-metal: no Metal plug-in in this runtime" ;;
+    none)
+      echo "auth add-on: SKIPPED Apple ID shim and FairPlay companion (--no-metal explicitly selected)"
+      [ "$PUBLISH" = 0 ] || { echo "release: use --build-only for a runtime without auth add-ons"; return 1; } ;;
   esac
   # the Galaxy A56's GPU plug-ins beside the Adreno one (docs/a56-gpu.md 6): built from HEAD, or --metal-amd-dir's
   local ga=$OUT/guest-a56
@@ -308,6 +324,10 @@ lane_runtime() {
     echo "the package has members outside the runtime's folders (above)"; return 1
   fi
   [ "$(head -n 1 "$OUT/members.txt")" = runtime.json ] || { echo "runtime.json is not the first member"; return 1; }
+  if [ "$METAL" != none ]; then
+    "$ONEIOS_TOOL" ios check-release-addons "$d" --source "$ROOT" ||
+      { echo "release: auth add-on incomplete; do not publish (rebuild the guest add-ons and kernels)"; return 1; }
+  fi
   # the Metal bundle as runtime.json names it (`package manifest` checked its files against its record): for the notes
   if [ "$METAL" != none ]; then
     . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
@@ -437,6 +457,9 @@ done
   [ "$RUNTIME" = 0 ] || [ "${METAL_RUNTIME_KIND:-}" != 624bab3 ] || echo "- **Legacy Metal runtime \`624bab3\`** in this runtime, not \`metal2vulkan-rt\` (owner-approved: \`ONEIOS_ALLOW_LEGACY_METAL=1\`)."
   [ "$RUNTIME" = 0 ] || [ -s "$OUT/metal.txt" ] || echo "- **No Metal plug-in** in this runtime (built with \`--no-metal\`): an image made with it composites on the CPU."
   [ "$APK" = 1 ] || echo "- **No APK** in this release (built as \"runtime only\")."
+  if [ "$APK" = 1 ]; then
+    printf '\nOneOS APK: versionName **%s**, versionCode **%s**.\n' "$APK_NAME" "$APK_CODE"
+  fi
 } > "$OUT/notes.md"
 cat "$OUT/notes.md"
 

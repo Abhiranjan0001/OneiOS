@@ -3,6 +3,30 @@
 Owner: release-kernel. Builder: `oneios-tool build package` (`build_package.rs`). Support: `runtime/package/`, `.github/workflows/release.yml`,
 `.github/scripts/`, `kernel/publish.sh`.
 
+Default local builds include the in-tree Apple ID compatibility shim and FairPlay companion in both
+iOS 27 boot add-ons. Release checks name each included dylib and required hosted kernel patch
+(0118 and 0124) in the logs. A normal release fails if either iOS build is missing one. CI's
+development artifacts report incomplete shims; the public release job requires a refreshed, verified
+guest seed. Local `--no-metal --build-only` and `--apk-only` runs log that the runtime check was skipped.
+A boot add-on does not prove a successful sign-in. Standalone SAPD, Apple's daemon and firmware or
+asset caches are not public runtime release contents. See [the guest build guide](sapd.md#the-build).
+
+The gate is one implementation, `oneios-tool ios check-release-addons DIR --source REPO`
+(`tools/oneios-tool/crates/oneios-ios/src/addon.rs`), called by both `check-release-runtime.sh` in CI
+and `scripts/release/release.sh` locally, so its result is the same on both paths. For each kernel
+(24A446, 24B156) it reads the build record and requires hosted `0118-fairplayiokit.patch` and
+`0124-sapd-dyld-inject.patch` at the exact SHA-256 of the patch in the checkout (a record built before
+a patch changed is stale), and it unpacks the boot addon to confirm it really carries
+`addons/liboneios-{appleid,activation,location,fairplay}.dylib` and that `gpuaddon.cdhashes` names
+each one's CDHash recomputed from the addon's own bytes. A name in the list is not enough: a mismatched
+addon/list pair is refused. `cargo test -p oneios-ios addon::tests::release_` covers a complete archive,
+a missing dylib, a stale list and a stale patch record.
+
+To build a local release with fresh hosted kernels before the public kernel pins are updated, set
+both `ONEIOS_RELEASE_KERNEL_24A446` and `ONEIOS_RELEASE_KERNEL_24B156` to the source-built output
+directories. Supply the original `xnu.macho` and its build record, not a prelinked kernelcache.
+Both kernels still pass the normal package checks and the exact auth patch checks.
+
 ## What a release is
 
 Up to two assets and their checksums on a GitHub release of `akshaynexus/OneiOS`, from one run of

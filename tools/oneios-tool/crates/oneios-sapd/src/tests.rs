@@ -45,14 +45,34 @@ fn materials(name: &str) -> PathBuf {
     let assets = dir.join(SAPD_ASSETS_DIR);
     std::fs::create_dir_all(&assets).unwrap();
     std::fs::create_dir_all(dir.join("lib")).unwrap();
-    std::fs::write(dir.join("sapd-host"), b"host stand-in").unwrap();
+    std::fs::write(dir.join(SAPD_DAEMON), signed_manager()).unwrap();
     std::fs::write(dir.join("oneios-init"), signed_manager()).unwrap();
     for asset in ASSET_NAMES {
         std::fs::write(assets.join(asset), format!("asset {asset}")).unwrap();
     }
-    std::fs::write(dir.join(MESCAL_DYLIB), b"mescal").unwrap();
-    std::fs::write(dir.join(STORE_DYLIB), b"store").unwrap();
+    for dylib in [MESCAL_DYLIB, STORE_DYLIB, FAIRPLAY_DYLIB, APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB] {
+        std::fs::write(dir.join(dylib), signed_manager()).unwrap();
+    }
     dir
+}
+
+#[test]
+fn phone_kit_preflight_rejects_missing_host_only_and_unsigned_components() {
+    let dir = materials("preflight");
+    for dylib in [MESCAL_DYLIB, STORE_DYLIB, FAIRPLAY_DYLIB, APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB] {
+        std::fs::write(dir.join(dylib), signed_manager()).unwrap();
+    }
+    verify_materials(&dir).unwrap();
+    std::fs::remove_file(dir.join(SAPD_DAEMON)).unwrap();
+    std::fs::write(dir.join("sapd-host"), b"host executable").unwrap();
+    assert!(verify_materials(&dir).unwrap_err().to_string().contains(SAPD_DAEMON));
+    std::fs::write(dir.join(SAPD_DAEMON), signed_manager()).unwrap();
+    std::fs::write(dir.join(FAIRPLAY_DYLIB), b"unsigned file").unwrap();
+    assert!(verify_materials(&dir).unwrap_err().to_string().contains(FAIRPLAY_DYLIB));
+    std::fs::write(dir.join(FAIRPLAY_DYLIB), signed_manager()).unwrap();
+    std::fs::remove_file(dir.join(SAPD_ASSETS_DIR).join(ASSET_NAMES[0])).unwrap();
+    assert!(verify_materials(&dir).unwrap_err().to_string().contains(ASSET_NAMES[0]));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

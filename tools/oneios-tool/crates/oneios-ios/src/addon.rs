@@ -28,6 +28,9 @@ pub const SERVICE_OSLOG: &str = "oneios/bin/oneios-oslog";
 pub const COMPAT_DYLIBS: [&str; 3] =
     ["liboneios-appleid.dylib", "liboneios-activation.dylib", "liboneios-location.dylib"];
 
+/// The in-tree FairPlay daemon companion, not Apple's FairPlay executable.
+pub const FAIRPLAY_COMPAT_DYLIB: &str = "liboneios-fairplay.dylib";
+
 fn service_leaf(name: &str) -> bool {
     !name.is_empty()
         && name.len() < 48
@@ -260,6 +263,87 @@ pub fn cdhashes(files: &[AddonFile]) -> String {
     out
 }
 
+fn require_cdhash(files: &[AddonFile], ledger: &str, path: &str) -> Result<()> {
+    let (_, _, data) = files.iter().find(|(name, _, _)| name == path).context("missing archive member")?;
+    let slices = oneios_tweaks::macho::describe(data).map_err(|e| anyhow!("invalid signed Mach-O: {e}"))?;
+    let [slice] = slices.as_slice() else {
+        bail!("expected exactly one signed Mach-O slice");
+    };
+    let mut rows = ledger.lines().filter_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let hash = fields.next()?;
+        (fields.next()? == path).then_some((hash, fields.next()))
+    });
+    if rows.next() != Some((slice.cdhash.as_str(), None)) || rows.next().is_some() {
+        bail!("CDHash is missing, duplicated, or differs from the archive member");
+    }
+    Ok(())
+}
+
+fn check_patch(ledger: &serde_json::Value, path: &str, digest: &str) -> Result<()> {
+    let mut patches = ledger["patches"]
+        .as_array()
+        .context("kernel record has no patch list")?
+        .iter()
+        .filter(|item| item["path"].as_str() == Some(path));
+    if patches.next().and_then(|item| item["sha256"].as_str()) != Some(digest) || patches.next().is_some() {
+        bail!("patch record missing, duplicated, or stale");
+    }
+    Ok(())
+}
+
+/// Read-only release validation; this neither installs add-ons nor changes guest policy.
+pub fn check_release(stage: &Path, source: &Path) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    let mut failed = false;
+    let kernel = stage.join("kernel");
+    for (build, dir) in [("24A446", kernel.clone()), ("24B156", kernel.join("24B156"))] {
+        let mut report = |name: &str, result: Result<()>| match result {
+            Ok(()) => println!("auth add-on {build}: INCLUDED {name}"),
+            Err(e) => {
+                failed = true;
+                eprintln!("auth add-on {build}: SKIPPED {name} ({e:#})");
+            }
+        };
+        let record = (|| -> Result<serde_json::Value> {
+            Ok(serde_json::from_slice(&fs::read(dir.join("xnu.macho.build.json"))?)?)
+        })();
+        for patch in ["0118-fairplayiokit.patch", "0124-sapd-dyld-inject.patch"] {
+            let path = format!("kernel/patches/oneios-hosted/{patch}");
+            let result = (|| -> Result<()> {
+                let ledger = record.as_ref().map_err(|e| anyhow!("invalid kernel record: {e:#}"))?;
+                let digest = format!("{:x}", Sha256::digest(fs::read(source.join(&path))?));
+                check_patch(ledger, &path, &digest)
+            })();
+            report(&format!("kernel patch {patch}"), result);
+        }
+        let bundle = (|| -> Result<_> {
+            let archive = fs::File::open(dir.join("gpuaddon"))?;
+            let mut bytes = Vec::new();
+            archive.take(ADDON_MAX as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > ADDON_MAX {
+                bail!("boot add-on exceeds the runtime size limit");
+            }
+            Ok((read(&bytes)?, fs::read_to_string(dir.join("gpuaddon.cdhashes"))?))
+        })();
+        for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB]) {
+            let result = bundle
+                .as_ref()
+                .map_err(|e| anyhow!("invalid add-on pair: {e:#}"))
+                .and_then(|(files, ledger)| require_cdhash(files, ledger, &format!("addons/{name}")));
+            report(name, result);
+        }
+    }
+    println!(
+        "auth add-on: standalone SAPD, Apple binaries, and Apple asset caches are not part of this public package"
+    );
+    if failed {
+        bail!("incomplete or mismatched release add-ons");
+    }
+    Ok(())
+}
+
 /// Write a sidecar and its `.cdhashes` companion, both through an atomic rename.
 pub fn write(output: &Path, files: &[AddonFile]) -> Result<(Vec<u8>, String)> {
     let blob = pack(files)?;
@@ -346,13 +430,17 @@ pub fn service_tree_files(tree: &Path) -> Result<Vec<AddonFile>> {
 /// Read the 3 OneiOS compatibility shim dylibs (`liboneios-{appleid,activation,location}.dylib`) from `dir`
 /// for packing under `addons/` (hosted 0031). Every expected dylib must be present and carry a valid Mach-O
 /// code signature (verified via `oneios_tweaks::macho::describe`) so a partial or unsigned build fails loudly.
+/// The FairPlay companion is optional for older manual add-ons, but required for a normal release.
 pub fn compat_files(dir: &Path) -> Result<Vec<AddonFile>> {
-    let mut files = Vec::with_capacity(COMPAT_DYLIBS.len());
-    for name in COMPAT_DYLIBS {
+    let mut files = Vec::with_capacity(COMPAT_DYLIBS.len() + 1);
+    for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB]) {
         let path = dir.join(name);
-        let data = std::fs::read(&path).with_context(|| {
-            format!("{}: missing compat dylib (run `oneios-tool build guest compat` first)", path.display())
-        })?;
+        let data = match std::fs::read(&path) {
+            Err(e) if name == FAIRPLAY_COMPAT_DYLIB && e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result.with_context(|| {
+                format!("{}: cannot read compat dylib (run `oneios-tool build guest compat` first)", path.display())
+            })?,
+        };
         let slices = oneios_tweaks::macho::describe(&data)
             .map_err(|e| anyhow!("{}: not a signed Mach-O: {e}", path.display()))?;
         if slices.is_empty() || slices.iter().any(|slice| slice.cdhash.is_empty()) {
@@ -409,6 +497,85 @@ mod tests {
         data.extend_from_slice(payload);
         data.extend_from_slice(&signature);
         data
+    }
+
+    #[test]
+    fn release_cdhash_checks_real_archive_members() {
+        let path = "addons/test.dylib";
+        let files = read(&pack(&[file(path, &signed_macho(true))]).unwrap()).unwrap();
+        let ledger = cdhashes(&files);
+        assert!(!ledger.is_empty());
+        assert!(require_cdhash(&files, &ledger, path).is_ok());
+        assert!(require_cdhash(&[], &ledger, path).is_err());
+        assert!(require_cdhash(&[file(path, b"not Mach-O")], &ledger, path).is_err());
+        assert!(require_cdhash(&files, "", path).is_err());
+        assert!(require_cdhash(&files, &format!("{} {path}", "0".repeat(40)), path).is_err());
+        assert!(require_cdhash(&files, &ledger.repeat(2), path).is_err());
+        assert!(read(b"mock archive with a plausible hash list").is_err());
+    }
+
+    #[test]
+    fn release_checks_both_archives_against_their_own_lists() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("oneios-release-addon-{}", std::process::id()));
+        let source = root.join("source");
+        let stage = root.join("runtime");
+        let kernel = stage.join("kernel");
+        let secondary = kernel.join("24B156");
+        let patches = source.join("kernel/patches/oneios-hosted");
+        fs::create_dir_all(&patches).unwrap();
+        fs::create_dir_all(&secondary).unwrap();
+        let records: Vec<_> = ["0118-fairplayiokit.patch", "0124-sapd-dyld-inject.patch"]
+            .into_iter()
+            .map(|name| {
+                fs::write(patches.join(name), name).unwrap();
+                serde_json::json!({
+                    "path": format!("kernel/patches/oneios-hosted/{name}"),
+                    "sha256": format!("{:x}", sha2::Sha256::digest(name.as_bytes())),
+                })
+            })
+            .collect();
+        let files: Vec<_> = COMPAT_DYLIBS
+            .into_iter()
+            .chain([FAIRPLAY_COMPAT_DYLIB])
+            .map(|name| file(&format!("addons/{name}"), &signed_macho(true)))
+            .collect();
+        let bytes = pack(&files).unwrap();
+        let ledger = cdhashes(&files);
+        for dir in [&kernel, &secondary] {
+            fs::write(dir.join("xnu.macho.build.json"), serde_json::json!({"patches":records}).to_string()).unwrap();
+            fs::write(dir.join("gpuaddon"), &bytes).unwrap();
+            fs::write(dir.join("gpuaddon.cdhashes"), &ledger).unwrap();
+        }
+        assert!(check_release(&stage, &source).is_ok());
+        // A genuine archive and an intact list from another build are not interchangeable.
+        let mut other = files.clone();
+        let signature_id = b"org.oneios.test.oneios-init";
+        let at = other[0].2.windows(signature_id.len()).position(|s| s == signature_id).unwrap();
+        other[0].2[at] = b'x';
+        assert_ne!(cdhashes(&other), ledger);
+        fs::write(secondary.join("gpuaddon"), pack(&other).unwrap()).unwrap();
+        assert!(check_release(&stage, &source).is_err());
+        fs::write(secondary.join("gpuaddon"), pack(&files[..files.len() - 1]).unwrap()).unwrap();
+        assert!(check_release(&stage, &source).is_err());
+        fs::write(secondary.join("gpuaddon"), b"mock").unwrap();
+        assert!(check_release(&stage, &source).is_err());
+        fs::write(secondary.join("gpuaddon"), &bytes).unwrap();
+        fs::write(secondary.join("xnu.macho.build.json"), "{}").unwrap();
+        assert!(check_release(&stage, &source).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn release_patch_requires_one_current_record() {
+        let current = serde_json::json!({"patches":[{"path":"patch","sha256":"current"}]});
+        let duplicate = serde_json::json!({"patches":[
+            {"path":"patch","sha256":"current"}, {"path":"patch","sha256":"current"}
+        ]});
+        assert!(check_patch(&current, "patch", "current").is_ok());
+        assert!(check_patch(&current, "patch", "stale").is_err());
+        assert!(check_patch(&current, "different", "current").is_err());
+        assert!(check_patch(&duplicate, "patch", "current").is_err());
     }
 
     #[test]
@@ -587,6 +754,15 @@ mod tests {
                  {expected_cdhash} addons/liboneios-location.dylib\n"
             )
         );
+        let fairplay = dir.join(FAIRPLAY_COMPAT_DYLIB);
+        std::fs::write(&fairplay, &dylib).unwrap();
+        let files = compat_files(&dir).unwrap();
+        let companion = format!("addons/{FAIRPLAY_COMPAT_DYLIB}");
+        assert!(files.iter().any(|(name, mode, _)| name == &companion && *mode == 0o755));
+        assert!(cdhashes(&files).contains(&format!("{expected_cdhash} {companion}\n")));
+        std::fs::write(&fairplay, b"not a signed Mach-O").unwrap();
+        assert!(compat_files(&dir).is_err());
+        std::fs::remove_file(&fairplay).unwrap();
         // Unsigned file is refused
         std::fs::write(dir.join("liboneios-location.dylib"), b"not a signed Mach-O").unwrap();
         assert!(compat_files(&dir).is_err());

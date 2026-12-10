@@ -206,48 +206,41 @@ fn write_bytes(dest: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Verify the out/sapd materials exist and are sane (sizes, and the four pinned
-/// assets present + non-empty). The full SHA-256 verification happens at build
-/// time in the sapd binary; this is a presence/plausibility check at stage time.
-fn verify_materials(sapd_dir: &Path) -> Result<()> {
-    let bin_ios = sapd_dir.join(SAPD_DAEMON);
-    let bin_host = sapd_dir.join("sapd-host");
-    let daemon = if bin_ios.is_file() {
-        SAPD_DAEMON
-    } else if bin_host.is_file() {
-        "sapd-host" // a host test staged the port; the phone wants sapd-ios
-    } else {
-        bail!(
-            "no {} (or sapd-host) at {} — run scripts/sapd/build.sh first (docs/sapd.md)",
-            SAPD_DAEMON,
-            sapd_dir.display()
-        );
-    };
+/// Reject a partial phone kit before modifying the guest image. The asset builder verifies the
+/// pinned hashes; this preflight checks that each cache file is present and nonempty.
+pub fn verify_materials(sapd_dir: &Path) -> Result<()> {
+    for name in
+        [SAPD_DAEMON, MESCAL_DYLIB, STORE_DYLIB, FAIRPLAY_DYLIB, APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB]
+    {
+        let path = sapd_dir.join(name);
+        let bytes = std::fs::read(&path).with_context(|| format!("SAPD required file missing: {}", path.display()))?;
+        let slices = oneios_tweaks::macho::describe(&bytes)
+            .map_err(|e| anyhow::anyhow!("SAPD file is not a signed Mach-O: {}: {e}", path.display()))?;
+        if slices.is_empty()
+            || slices
+                .iter()
+                .any(|s| !matches!(s.arch.as_str(), "arm64" | "arm64e") || s.platform.as_deref() != Some("ios"))
+        {
+            bail!("SAPD file must be signed for arm64 or arm64e iOS: {}", path.display());
+        }
+    }
+
     let assets = sapd_dir.join(SAPD_ASSETS_DIR);
     for name in ASSET_NAMES {
         let f = assets.join(name);
         let meta = std::fs::metadata(&f).with_context(|| format!("missing Apple asset {} at {}", name, f.display()))?;
-        if meta.len() == 0 {
-            bail!("empty Apple asset {}", f.display());
+        if !meta.is_file() || meta.len() == 0 {
+            bail!("SAPD asset is empty or is not a file: {}", f.display());
         }
     }
-    for dylib in [MESCAL_DYLIB, STORE_DYLIB, FAIRPLAY_DYLIB, APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB] {
-        if !sapd_dir.join(dylib).is_file() {
-            eprintln!(
-                "oneios-tool sapd-patch: warning: no {} (the inject library) — the daemons will not be hooked",
-                dylib
-            );
-        }
-    }
-    eprintln!("oneios-tool sapd-patch: materials OK (daemon = {daemon})");
+    eprintln!("oneios-tool sapd-patch: verified required iOS kit files are present");
     Ok(())
 }
 
 /// Stage the sapd files into a Data seed tree (the guest's /private/var/oneios).
 fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>, enabled: bool) -> Result<()> {
-    // binary (sapd-ios, or sapd-host for a host test) + cache
-    let daemon_src =
-        if sapd_dir.join(SAPD_DAEMON).is_file() { sapd_dir.join(SAPD_DAEMON) } else { sapd_dir.join("sapd-host") };
+    // Phone binary (never the host executable) and cache.
+    let daemon_src = sapd_dir.join(SAPD_DAEMON);
     copy_file(&daemon_src, &tree.join("oneios/sapd/sapd-ios"))?;
     for name in ASSET_NAMES {
         copy_file(
@@ -324,8 +317,7 @@ fn service_files(
             files.push(("oneios/enabled/oslog".into(), 0o644, Vec::new()));
         }
     }
-    let daemon =
-        if sapd_dir.join(SAPD_DAEMON).is_file() { sapd_dir.join(SAPD_DAEMON) } else { sapd_dir.join("sapd-host") };
+    let daemon = sapd_dir.join(SAPD_DAEMON);
     push(&mut files, &daemon, "oneios/sapd/sapd-ios".into(), 0o755)?;
     for name in ASSET_NAMES {
         push(

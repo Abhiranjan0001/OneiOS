@@ -400,7 +400,13 @@ value. Two more things of ours are in the same log and are **not** fixed by this
   `Sandbox: no system container path found for ID "com.apple.akd"` after akd starts [U].
 - **FairPlay's device root was the constant fallback** (`oneios-fairplay: FairPlayIOKit started in software (device
   root constant fallback (the Data store's node was not in the registry))`): fixed in hosted 0118's archive
-  (kernel/patches/oneios-hosted/fairplay/README.md, "The per-device identity"). adid does not use this service.
+  (kernel/patches/oneios-hosted/fairplay/README.md, "The per-device identity"). adid **does** use this service:
+  it opens FairPlayIOKit and calls selector **100** (`in=144 out=144`), and in a boot where the bridge answered
+  `0xe00002c7` the Anisette provisioning ended `-43004`. Since 2026-12-10 the bridge answers selector 100 with
+  the software device-identity certificate in the frame's payload (the same multiplexed RPC shape selector 21
+  stages), so provisioning can complete; the honest boundary (no content key, no SEP) is unchanged. What a
+  staged boot must show: `oneios-fairplay: selector 100 (provisioning (adid))` from `adid`, a `0x0` result, then
+  `ADIProvisioningEnd` without `failed`. Not yet phone-booted.
 
 **The profile.** Like a Hackintosh's SMBIOS: keys of the session config (`STAGE/config/xnuhost.conf`, docs/booter.md),
 each unset by default (then the tree is byte for byte the one of before, and so is MobileGestalt's cache identity),

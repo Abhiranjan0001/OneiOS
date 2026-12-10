@@ -272,6 +272,11 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("fairplay-patch") {
         std::process::exit(oneios_corefp::patch::main(&args[3..]));
     }
+    // `image corefp-place` (oneios-corefp): the same FairPlay kit onto an ALREADY-STAGED set on the phone,
+    // from the installed Apple Music package (the OneOS app's root script; docs/corefp.md)
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("corefp-place") {
+        std::process::exit(oneios_corefp::place::main(&args[3..]));
+    }
     // `image sapd-patch` (oneios-sapd): stage the opt-in storefront-signing service (sapd) and the
     // hakios Mescal inject library into an already-built set (docs/sapd.md)
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("sapd-patch") {

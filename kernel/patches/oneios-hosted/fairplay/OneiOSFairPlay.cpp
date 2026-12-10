@@ -121,7 +121,10 @@ namespace {
 // answer kIOReturnBadArgument, undersized outputs kIOReturnNoSpace, and the logged 0xe00002c7 is reserved for
 // selectors outside the map or a service that lost its identity after opens began.
 constexpr IOReturn kFairPlayUnsupported = (IOReturn)0xe00002c7;   // "not answered by this service"
-constexpr uint32_t kMaxSelector = 48;                             // real FairPlayIOKitUserClient spans 1..40; above 47: high-selector log cap
+// The low selectors the bridge knows are 0..48 (the real FairPlayIOKitUserClient spans 1..40), and the
+// provisioning selector 100 below. A selector outside that set is still answered (never refused) and logged
+// once, so a boot names what else Apple asks; the cap is only on the log.
+constexpr uint32_t kMaxSelector = 48;
 
 // The software device-identity surface under the recovered wire shapes. Each recovered number's shape is a
 // binary fact (ABI-fairplayd.md); the operation assigned to it is ours [U] until the staged boot's
@@ -133,6 +136,15 @@ constexpr uint32_t kSelScopedSign     = 21;  // recovered 552-byte in-place work
 constexpr uint32_t kSelDeviceIdentity = 22;  // recovered NULL-input/byref-out query: the device-identity certificate
 constexpr uint32_t kSelHwInfo         = 23;  // recovered NULL-input/byref-out query: hardware info (the NEW AMS-evidenced op)
 constexpr uint32_t kSelDeviceType     = 26;  // recovered 16-byte in-place control op: the device-type answer
+// Selector 100: adid's Anisette provisioning call into FairPlayIOKit (the S24 Ultra's first reported
+// high selector, `in=144 out=144` at `0x10000fd80`). It is the SAME multiplexed FairPlay kernel RPC frame the
+// 552-byte selector 21 carries (handler+sub-op 4 bytes, then 20 header bytes, a payload the self-signed
+// 'OFP1' identity fills when the caller asks, a payload length at the tail), only in the 144-byte size this
+// client stages — so it is a serviceable provisioning shape, not a content key: the frame's payload gets the
+// device-identity certificate, in place, with the consumed length and a success status at the tail. The
+// smaller calls adid also makes (prod requests that ride this selector) get the 4-byte version/status word.
+// Never a faked Apple field is invented: the 20 header bytes are left as the caller staged them.
+constexpr uint32_t kSelProvisioning   = 100;
 
 // The identity blob this service returns and verifies (4 magic, 4 version, 32 device id, 32 public half,
 // 32 self-signature = 104 bytes, fixed). Selector 22 returns it when the caller offers >= 104 bytes; when
@@ -169,6 +181,19 @@ constexpr uint32_t kScopedMaxScope   = 64;     // the longest scope label taken
 constexpr uint32_t kScopedWireFrame  = 552;    // 0x228: the in-place staging frame fairplayd's six selector-21
                                                // sites spill (ABI-fairplayd.md §4); the workhorse input cap
 constexpr uint32_t kScopedMaxInput   = kScopedWireFrame; // mode + len + scope + request, bounded by the frame
+
+// The 144-byte provisioning frame of selector 100 (adid): the SAME header the 552-byte selector-21 workhorse
+// stages — THREE leading words (12 bytes: arg0..arg2, the multiplexer), then 20 header bytes, then the payload,
+// then payloadLen and status — so the payload is 144 - (12 + 20 + 4 + 4) = 104 bytes, exactly the 'OFP1'
+// certificate. (It is not one word: reading it as 4 shifts the certificate 8 bytes early and overwrites the
+// last 8 header bytes.) The payload and the two trailing words share the caller's 144-byte buffer; the 32-byte
+// header is left untouched. Anything too small for a payload but >= 4 bytes gets the 4-byte status word (a
+// query), and anything under 4 gets kIOReturnNoSpace, as the other selectors.
+constexpr uint32_t kProvisioningFrame = 144;
+constexpr uint32_t kProvisioningHead  = 12 + 20;                          // arg0..arg2 + the 20 header bytes
+constexpr uint32_t kProvisioningHdr   = kProvisioningHead + 4 + 4;         // + payloadLen + status
+constexpr uint32_t kProvisioningPayload = kProvisioningFrame - kProvisioningHdr;   // 104, the 'OFP1' size
+static_assert(kProvisioningPayload == kIdentitySize, "the provisioning payload holds exactly the 'OFP1' certificate");
 
 // The hardware-info record (selector 23; the operation ABI-applemediaservices.md evidences: a 24-byte
 // kind-tagged struct, `AMSFairPlayGetHardwareInfo` validating kind ∈ 1..20 and refusing to initialize the
@@ -277,6 +302,8 @@ volatile uint32_t oneios_fairplay_stage;
 volatile uint32_t oneios_fairplay_opens, oneios_fairplay_calls, oneios_fairplay_refused_opens;
 volatile uint32_t oneios_fairplay_identity, oneios_fairplay_keys, oneios_fairplay_verifies;
 volatile uint32_t oneios_fairplay_types, oneios_fairplay_scoped, oneios_fairplay_hwinfo;
+// adid's provisioning selector 100 answered (a counter for the hardware-info kind 21 row below)
+volatile uint32_t oneios_fairplay_provisions;
 void oneios_fairplay_start(void);
 IOService *native_fairplay_allocate(void);
 // OneiOSFairPlay.cpp's hooks (the classes' counterpart of NativeKeyStoreEvents.cpp's).
@@ -536,6 +563,7 @@ const char *fairplaySelectorName(uint32_t selector)
         case kSelVerifyIdentity:      return "verify identity";
         case kSelScopedSign:          return "scoped identity sign";
         case kSelDeviceIdentity:      return "device identity";
+        case kSelProvisioning:        return "provisioning (adid)";
         case kSelHwInfo:              return "hardware info";
         case kSelDeviceType:          return "device type";
         default:                      return "";
@@ -792,6 +820,52 @@ IOReturn fairplayHwInfo(IOExternalMethodArguments *args)
     return rc;
 }
 
+// Selector 100 (adid's Anisette provisioning call; the S24 Ultra's first `in=144 out=144` high selector,
+// reported at the caller's `0x10000fd80`). Its 144-byte buffer is the same multiplexed FairPlay kernel RPC
+// frame the 552-byte selector 21 stages — [u32 arg0][u32 arg1][u32 arg2][u8 hdr[20]][u8 payload N][u32
+// payloadLen][i32 status] — so it is a provisioning shape, not a content key. In place: the payload (offset 32)
+// gets the self-signed 'OFP1' device-identity certificate (the software device identity adid provisioning
+// needs), then the consumed payload length and a success status go in the two tail words. A frame too small for
+// any payload but >= 4 bytes gets the 4-byte version/status word (the same query answer selectors 22/23 give).
+// The 32-byte header is the caller's own and is left untouched. 144 bytes exactly is the reported shape; any
+// size >= 4 is accepted so a version of iOS asking a different size still completes instead of failing.
+IOReturn fairplayProvision(IOExternalMethodArguments *args)
+{
+    if (oneios_fairplay_stage != 3) return kFairPlayUnsupported;
+    uint8_t in[kProvisioningFrame];
+    size_t len = 0;
+    IOReturn rc = readInput(args, in, sizeof in, &len);
+    if (rc != kIOReturnSuccess) { memset(in, 0, sizeof in); return rc; }
+    const IOByteCount outCap = outputCapacity(args);
+    if (outCap < (IOByteCount)kStatusWordSize) { memset(in, 0, sizeof in); return kIOReturnNoSpace; }
+    if (len < (size_t)kProvisioningHdr) {
+        // A small query: the honest OneiOS software version/status word (as selectors 22 and 23 answer).
+        const uint32_t word = (kIdentityVersion << 24) | (gDevice.storeKeyed ? 1u : 0u);
+        memset(in, 0, sizeof in);
+        return writeOutput(args, (const uint8_t *)&word, sizeof word);
+    }
+    if (len > outCap) { memset(in, 0, sizeof in); return kIOReturnNoSpace; }   // in-place: output is the input buffer
+    // The payload begins after the three leading words and the 20 header bytes; nothing may overwrite them.
+    IdentityBlob blob;
+    memset(&blob, 0, sizeof blob);
+    signBlob(&blob);
+    uint8_t frame[kProvisioningFrame];
+    memcpy(frame, in, len);
+    const size_t room = (len >= (size_t)kProvisioningHdr) ? (len - kProvisioningHdr) : 0;
+    const size_t wrote = room < sizeof blob ? room : sizeof blob;
+    memcpy(frame + kProvisioningHead, &blob, wrote);
+    const uint32_t payloadLen = (uint32_t)wrote;
+    const int32_t status = (int32_t)kIOReturnSuccess;
+    memcpy(frame + len - 8, &payloadLen, 4);
+    memcpy(frame + len - 4, &status, 4);
+    rc = writeOutput(args, frame, len);
+    if (rc == kIOReturnSuccess) __atomic_add_fetch(&oneios_fairplay_provisions, 1, __ATOMIC_RELAXED);
+    memset(&blob, 0, sizeof blob);
+    memset(frame, 0, sizeof frame);
+    memset(in, 0, sizeof in);
+    return rc;
+}
+
 // Selector 21 (the recovered 552-byte in-place workhorse shape), scoped identity sign:
 // - OneiOS software callers send [mode <= 1][scope-len <= 64][scope][request...] and receive the 140-byte
 //   self-signed 'OFS1' ScopedBlob (verified by selector 8).
@@ -912,6 +986,7 @@ public:
             switch (selector) {
                 case kSelScopedSign:          rc = fairplayScopedSign(args);       break;
                 case kSelDeviceIdentity:      rc = fairplayDeviceIdentity(args);   break;
+                case kSelProvisioning:        rc = fairplayProvision(args);        break;
                 case kSelHwInfo:              rc = fairplayHwInfo(args);           break;
                 case kSelDeviceType:          rc = fairplayDeviceType(args);       break;
                 case kSelKeySeed:             rc = fairplayKeySeed(args);          break;
@@ -1053,6 +1128,8 @@ static void publishFairPlayProperties(IOService *service, const char *idHex)
     service->setProperty("OneiOSFairPlayRootStoreKeyed", gDevice.storeKeyed);
     service->setProperty("OneiOSFairPlayDeviceTypeModel", gModelValid ? gModel : "oneios-xnuhost");
     service->setProperty("OneiOSFairPlayDeviceType", kOneiOSDeviceType);
+    service->setProperty("OneiOSFairPlayProvisioningSelector", kSelProvisioning);
+    service->setProperty("OneiOSFairPlayProvisioningFrame", kProvisioningFrame);
     OSArray *ucs = OSArray::withCapacity(3);
     bool ucsOk = ucs != nullptr;
     for (unsigned i = 0; ucsOk && i < 3; ++i) {
@@ -1148,7 +1225,8 @@ void oneios_fairplay_start(void)
 
     IOLog("oneios-fairplay: FairPlayIOKit started in software (classes com_apple_driver_FairPlayIOKit%s, "
           "device root %s): selector 21 scoped identity sign (552-byte in-place frame), 22 device identity, "
-          "23 hardware info (24-byte kind-tagged, kinds 1..20 ours), 26 device type (16-byte frame) — "
+          "23 hardware info (24-byte kind-tagged, kinds 1..20 ours), 26 device type (16-byte frame), "
+          "100 provisioning (adid's 144-byte frame, the identity in its payload) — "
           "recovered wire shapes, semantic assignment ours [U]; 7 keyseed, 8 verify identity (OneiOS numbers "
           "kept, uncontradicted); every other selector is a logged refusal. Not a security boundary.\n",
           avpStarted ? " + AvpFairPlayDriver" : "",

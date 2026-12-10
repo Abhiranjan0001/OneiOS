@@ -897,9 +897,11 @@ oneios-tool ios metal-record ROOT BUNDLE RECORD HOOKS TARGET   # build.sh finish
 oneios-tool ios bundle-record ROOT BUNDLE RECORD TARGET [NAME[=COMMIT]...]   # package.sh 3c: an A56 bundle's build record (CDHashes, pins)
 oneios-tool image a56-gpu-place --stage STAGE --out DIR   # the app at Update the kernel: an iOS 16.5 set's kernel.kc.gpuaddon, owner-trust.json, manifest.json
 oneios-tool ios gpuaddon BUNDLE OUTPUT [--gl GLBUNDLE]   # build.sh addon: the kernel.kc.gpuaddon sidecar (NGPUADD2); addons/NativeAdrenoMetal.bundle, or addons/OneiOSRadeonMetal.bundle for a folder of that name (the A56, userland/metal-amd); --gl: the A56's OneiOSRadeonGL.bundle beside it (userland/metal-amd/gl)
-oneios-tool ios addon OUTPUT [--metal BUNDLE] [--camera DIR] [--gl GLBUNDLE] [--compat DIR]   # the boot addon with the Metal and/or the capture plug-in, the A56's OpenGL ES, and/or the 3 signed compat shims (`build guest compat`), plus OUTPUT.cdhashes (hosted 0031, 0090)
+oneios-tool ios addon OUTPUT [--metal BUNDLE] [--camera DIR] [--gl GLBUNDLE] [--compat DIR]   # the boot addon with the Metal and/or the capture plug-in, the A56's OpenGL ES, and/or the signed compatibility companions (`build guest compat`), plus OUTPUT.cdhashes (hosted 0031, 0090)
 oneios-tool ios addon OUTPUT --merge STAGED.gpuaddon --camera DIR --replace   # rebuild one component of a staged addon: the files given replace the same paths (--camera: all of camera/), the rest (Metal, compat shims, sapd, inject dylibs, services) is kept; without --replace a duplicate path is refused (2026-12-06)
-oneios-tool build guest compat [--out DIR]   # compile and sign the 3 in-tree compat shims (`tools/sapd/compat/*.mm` -> `liboneios-{appleid,activation,location}.dylib`) into DIR (default: `out/compat`) with `ios sign` (fallback `ldid -S`) and verify each arm64e Mach-O + CDHash
+# Local SAPD preflight rejects incomplete kits; public release validation does not install SAPD.
+oneios-tool ios check-release-addons STAGE --source REPO  # read-only archive, CDHash and kernel provenance verification
+oneios-tool build guest compat [--out DIR]   # compile and sign the four in-tree compatibility companions (Apple ID, activation, location, and the FairPlay fallback) into DIR (default: `out/compat`) with `ios sign` (fallback `ldid -S`) and verify each arm64e Mach-O + CDHash
 ```
 
 | Command | Was | Needs | Compared with the script (Linux PC, 2026-11-21) |
@@ -911,7 +913,7 @@ oneios-tool build guest compat [--out DIR]   # compile and sign the 3 in-tree co
 | `metal-stage-edit` | build.sh `stage`'s inline Python | nothing | on copies of the pinned Droid-VM-UniXNU and NativeMetal trees, with and without the clang-23 warning: the same staged tree (`diff -r`) and the same lines; a hooks file of another revision is refused with the same message |
 | `metal-record` | build.sh `finish`'s inline Python | scripts/ios/env.sh's variables | the same record and lines on the bundle in `out/userland`, but for its `check` text (`ios macho-check`) |
 | `gpuaddon` | build.sh `addon`'s inline Python | nothing | the same sidecar byte for byte (12,286,344 bytes, 5 files: flate2's zlib-rs writes zlib's level 9 stream). Since 2026-11-24 a bundle folder named `OneiOSRadeonMetal.bundle` (the Galaxy A56's plug-in, `userland/metal-amd`) keeps its name: `addons/OneiOSRadeonMetal.bundle/...` and `addons/OneiOSRadeonMetal.publish`; any other folder is `NativeAdrenoMetal` as before (unit test `the_a56_bundle_keeps_its_name_in_the_sidecar`). Since 2026-11-25 `--gl OneiOSRadeonGL.bundle` (also `ios addon --gl`) adds the A56's OpenGL ES after it: `addons/OneiOSRadeonGL.bundle/...`, no marker; a GL bundle given as the Metal one, or another folder as `--gl`, is refused (unit test `the_a56_gl_bundle_goes_beside_the_metal_plugin`) |
-| `addon` | nothing (new, 2026-11-23) | `image tweaks cdhash`'s Mach-O reader (oneios-tweaks) | new: its Metal part is `gpuaddon`'s byte for byte (unit test); the capture plug-in goes to `camera/MediaCapture/H9ISP.mediacapture`, which hosted 0090 mounts; `--compat DIR` (since 2026-12-07) packs the 3 signed compat shims from `build guest compat` (`addons/liboneios-{appleid,activation,location}.dylib`, mode `0755`, each verified signed via `oneios-tweaks::macho::describe`, refusing missing or unsigned files); `OUTPUT.cdhashes` has one `CDHASH NAME` line for each Mach-O file in it, for `phone addon` and release `kernel/gpuaddon.cdhashes`. `userland/camera/build.sh` makes `H9ISP.gpuaddon` with it |
+| `addon` | nothing (new, 2026-11-23) | `image tweaks cdhash`'s Mach-O reader (oneios-tweaks) | new: its Metal part is `gpuaddon`'s byte for byte (unit test); the capture plug-in goes to `camera/MediaCapture/H9ISP.mediacapture`, which hosted 0090 mounts; `--compat DIR` (since 2026-12-07) packs the required three signed compatibility companions and the FairPlay fallback when available from `build guest compat` (`addons/liboneios-{appleid,activation,location}.dylib`, mode `0755`, each verified signed via `oneios-tweaks::macho::describe`, refusing missing or unsigned files); `OUTPUT.cdhashes` has one `CDHASH NAME` line for each Mach-O file in it, for `phone addon` and release `kernel/gpuaddon.cdhashes`. `userland/camera/build.sh` makes `H9ISP.gpuaddon` with it |
 
 `tbds` writes TBD v4 as the 24A446 stubs were laid out (one item per line); weak definitions and thread-local
 variables in their own lists (the `ipsw` stubs had them in `symbols`), an Objective-C class in `objc-classes` when
@@ -4182,6 +4184,14 @@ oneios-tool image fairplay-patch SET        # patch an ALREADY-BUILT image set i
                                             #  inject into SET/overlay/userland/corefp (+ the seed tree's
                                             #  /private/var/oneios/corefp), stage the fairplay kernel beside the
                                             #  set, verify offline (deps --check, record SHA-256, the kernel hashes)
+oneios-tool image corefp-place --stage STAGE --out DIR [--apk FILE]... | [--libs DIR]
+                                            #  the same kit of an ALREADY-STAGED set on the PHONE, from the
+                                            #  installed Apple Music package (docs/corefp.md): the .so set under
+                                            #  overlay/userland/corefp/ and the set's manifest, into DIR only;
+                                            #  one `@@COREFP file: PATH SHA256 BYTES` line per file, then
+                                            #  `@@COREFP placed: N files; manifest.json SHA BYTES; CoreFP SHA`;
+                                            #  `@@COREFP none:` for a package without libCoreFP.so (exit 0);
+                                            #  the app's root verb `oneios_root.sh corefp-place APK` moves it in
 oneios-tool kernel gen fairplay             # the kernel-side archive (liboneiosfairplay.a): the FairPlayIOKit
                                             #  IOService + user client of series 0118; built by kernel/build-hosted.sh
 ```

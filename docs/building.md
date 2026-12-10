@@ -32,20 +32,24 @@ The package version defaults to the local-only `0.0.0-dev`. Useful standalone st
 $T build kernel --profile 24B156 --out cli
 $T build runtime out/stage-24B156
 $T build guest all --build 24B156
-$T build guest compat [--out DIR]                     # 3 signed BSD-2-Clause-Patent compat shims (default: out/compat)
+$T build guest compat [--out DIR]                     # 4 signed compatibility dylibs, incl. the FairPlay companion (default: out/compat)
 $T build helpers core
 $T build package 0.0.0-dev
 $T build image --help
 $T build all --no-fetch --no-package --no-pack        # standalone runtime instead of a package; no image archive
 $T build all --no-camera --no-sapd --no-fairplay     # explicitly omit those default components
-$T build guest all --no-compat                        # explicitly omit the 3 compat shims from build guest all
+$T build guest all --no-compat                        # explicitly omit the 4 compatibility dylibs from build guest all
 $T build guest metal --no-metal-rt                   # legacy bridge (missing some current frontend ABI exports)
 ```
 
 Run the runtime host suite explicitly with `$T build runtime --test`. The kernel command prints the path to pass as
-`--kernel-kc`. The guest command produces the Metal bundle, camera plugin, and the 3 signed compatibility shims
-(`liboneios-appleid.dylib`, `liboneios-activation.dylib`, `liboneios-location.dylib`, reusing the sapd build when
-sapd is enabled), and packs them into the combined boot addon (`kernel.kc.gpuaddon` + `.cdhashes`).
+`--kernel-kc`. The guest command produces the Metal bundle, camera plugin, and the 4 signed compatibility dylibs
+(`liboneios-appleid.dylib`, `liboneios-activation.dylib`, `liboneios-location.dylib`, and the FairPlay companion
+`liboneios-fairplay.dylib` from `tools/sapd/fairplay_serve.c`, reusing the sapd build when sapd is enabled), and packs
+them into the combined boot addon (`kernel.kc.gpuaddon` + `.cdhashes`). `build compat` compiles and signs all four;
+a hand-made addon may still omit the FairPlay companion, but a normal release must carry all four — the release gate
+(`oneios-tool ios check-release-addons`; [`docs/releases.md`](releases.md)) recomputes each one's CDHash from the
+addon's bytes.
 
 The CLI prints build phases, completed work, speed, and the estimated time left for phases with a measurable
 total. Interactive `build all` defaults to `--progress bars`: one live bar per lane with phase, amount, speed,
@@ -168,6 +172,19 @@ series 0118, `oneios-tool kernel gen fairplay`, on by default in this branch —
 with the archive and pass it as `--kernel-kc`). What it is and its honest limits:
 [userland.md](userland.md) 4a. On an **already-built** set the same patch runs in place:
 `oneios-tool image fairplay-patch out/image/24A446 --kernel /path/kernel.kc` (section 10 "corefp").
+
+**On the phone, from the installed Apple Music (2026-12-10).** A set already staged on the phone takes the same
+kit from the phone's own Apple Music, no PC and no download, through `oneios-tool image corefp-place --stage
+STAGE --out DIR` (`--apk FILE`... for the package's APKs, or `--libs DIR` for an extracted set; `--stage` is the
+stage holding `image/`, `--out` an empty folder the tool writes into). Its inputs are the installed package (the
+app reads its base APK) and the staged set's `manifest.json`; its output is `DIR/overlay/userland/corefp/...`
+(the `.so` set, `corefp.json`, `STAGED.txt`) and `DIR/manifest.json` (the set's manifest with one entry per new
+file). It prints one `@@COREFP file: PATH SHA256 BYTES` per file and `@@COREFP placed: N files; manifest.json SHA
+BYTES; CoreFP SHA`; a readable package with no `libCoreFP.so` is `@@COREFP none:` (status 0), a broken one is
+`@@COREFP error:` (status 1). The OneOS app's iOS 27 menu → *Put Apple Music's FairPlay kit into the image* runs
+root's `corefp-place APK`, which checks every line and moves the files into `image/`, rewriting `image.sha256`,
+`image.ids` and `manifest.json` atomically. [corefp.md](corefp.md) has it, and what the boot must show. Host-tested
+(not phone-booted).
 
 For `auto`, `kvm`, or `gunyah`, the builder inspects the sibling kernel build record (`xnu.macho.build.json` /
 `${kernel%.kc}.build.json`) and refuses a hosted `oneios_hosted_defconfig` (`CONFIG_XNU_HOSTED=y`) kernel unless
@@ -1320,6 +1337,14 @@ Since 2026-11-25 a release takes each plug-in build (the Metal plug-in of 27.0.1
 A56's) from `out/release-cache/NAME/KEY/` when its inputs (the git trees it reads, the reference checkouts' commits, the
 toolchain) are those of an earlier build, and builds only what changed: a runtime-only release no longer rebuilds them
 (10-20 minutes before).
+
+The local release and GitHub Actions use the same read-only boot add-on verifier. It checks the
+archived companions against their CDHash lists and the kernel records against this checkout.
+Local kernel overrides must be supplied as a pair: `ONEIOS_RELEASE_KERNEL_24A446` and
+`ONEIOS_RELEASE_KERNEL_24B156` point to the two verified kernel output directories. Overrides do
+not skip the package checks. The stricter local SAPD preflight rejects incomplete kits; see
+[the SAPD build notes](sapd.md) for which files are checked.
+
 `scripts/release/release.sh VERSION [--build-only]` (run under `scripts/bg.sh`) builds the same files on the build
 machine, runs CI's checks and the host tests in parallel, and publishes the release without waiting for the
 runners. Its runtime carries the Metal plug-in and the capture plug-in, built from HEAD in the runtime lane

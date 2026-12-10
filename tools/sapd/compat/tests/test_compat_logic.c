@@ -15,6 +15,8 @@ static void test_appleid_roles(void)
     assert(oneios_appleid_roles_for_process_c("locationd") == kOneiOSAppleIDRoleNone);
 
     assert(oneios_appleid_roles_for_process_c("akd") == kOneiOSAppleIDRoleKeychain);
+    // adid provisions ADI/Anisette after akd: the same passcode-bound keychain write, so the same downgrade.
+    assert(oneios_appleid_roles_for_process_c("adid") == kOneiOSAppleIDRoleKeychain);
     // accountsd also carries the store role (redfin injects its libmescal there too:
     // SSV signing and storefront normalization happen alongside the keychain downgrade).
     assert(oneios_appleid_roles_for_process_c("accountsd") ==

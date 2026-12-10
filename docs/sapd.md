@@ -61,6 +61,11 @@ skipped byte through the reader. Their hardware-ID override patch is **not** tak
 
 ## The build
 
+`oneios-tool build guest compat` builds the in-tree Apple ID, activation, and location shims plus the
+FairPlay companion for the default release add-on. It does not build standalone SAPD or fetch Apple assets.
+The release checks the two hosted kernel patches and logs inclusion per guest build. The separate SAPD kit
+below is separate from the runtime package.
+
 The Rust guest builder owns the orchestration (no Python, no Go module in the tree, no Apple file in the
 repo — everything it downloads or builds lands in git-ignored `out/`):
 
@@ -101,7 +106,11 @@ host/assets. The iOS component additionally needs the repo's ld64 SDK toolchain 
 needs ldid (found in `PATH` or the iOS cctools directory). Missing tools for an explicitly selected
 component are errors. A phone boot remains a separate Mac-driven test.
 
-## Staging into the image (opt-in)
+## Staging into the image
+
+A local repository-backed image build requires the complete phone kit by default and rejects a
+missing or unsigned component before staging. Use `--no-sapd` to opt out explicitly. The app's
+phone-only image builder does not install this local kit or acquire its Apple assets by default.
 
 `sapd` is too big for the RAM disk, so it goes in the flash image like the reference. On OneiOS the
 mapping is:
@@ -331,5 +340,5 @@ Weather showing a forecast are the acceptance proxies.
 
 ## Not one-boot probe
 
-This is a real service (a signer + a boot job + an opt-in image stage), not a probe. The only "probe"
+This is a real service (a signer + a boot job + a local image stage), not a probe. The only "probe"
 surface is a cheap lasting `sign(N bytes) -> …` log line that a staged boot needs to prove the chain.

@@ -164,6 +164,7 @@ fn fairplay_selector_map_is_documented() {
     assert_eq!(selectors::DEVICE_IDENTITY, 22);
     assert_eq!(selectors::HW_INFO, 23);
     assert_eq!(selectors::DEVICE_TYPE, 26);
+    assert_eq!(selectors::PROVISIONING, 100); /* adid's provisioning frame (2026-12-10) */
     assert_eq!(
         selectors::IMPLEMENTED,
         &[
@@ -173,6 +174,7 @@ fn fairplay_selector_map_is_documented() {
             (22, "device identity"),
             (23, "hardware info"),
             (26, "device type"),
+            (100, "provisioning (adid)"),
         ]
     );
     assert_eq!(selectors::name(0), Some("open/init handshake"));
@@ -186,6 +188,7 @@ fn fairplay_selector_map_is_documented() {
     assert_eq!(selectors::name(22), Some("device identity"));
     assert_eq!(selectors::name(23), Some("hardware info"));
     assert_eq!(selectors::name(26), Some("device type"));
+    assert_eq!(selectors::name(100), Some("provisioning (adid)"));
     assert_eq!(selectors::name(24), None);
     let mut sorted = selectors::IMPLEMENTED.to_vec();
     sorted.sort_by_key(|(s, _)| *s);

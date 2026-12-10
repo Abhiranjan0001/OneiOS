@@ -44,7 +44,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +/*
 + * OneiOS hosted (0124): load the storefront-signing (sapd) Mescal hook into the store/AMS/Weather/media
 + * daemons and apps, the FairPlay companion into fairplayd.H2, and (by default, unless
-+ * oneios-appleid-compat=0 is set) the Apple ID / activation / location compat shims into akd, accountsd, appstored, itunesstored,
++ * oneios-appleid-compat=0 is set) the Apple ID / activation / location compat shims into akd, adid, accountsd, appstored, itunesstored,
 + * amsaccountsd, AppStore, mobileactivationd, and locationd without rewriting Apple's OS image or launchd
 + * cache (docs/sapd.md). All dylibs are staged into the addon's addons/ directory so hosted 0031
 + * union-mounts them at /System/Library/Extensions/, where Apple's Sandbox and System Policy permit
@@ -128,7 +128,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		}
 +	}
 +	if (compat_on) {
-+		if (strcmp(leaf, "akd") == 0 || strcmp(leaf, "accountsd") == 0 ||
++		if (strcmp(leaf, "akd") == 0 || strcmp(leaf, "adid") == 0 || strcmp(leaf, "accountsd") == 0 ||
 +		    strcmp(leaf, "appstored") == 0 || strcmp(leaf, "itunesstored") == 0 ||
 +		    strcmp(leaf, "amsaccountsd") == 0 || strcmp(leaf, "AppStore") == 0) {
 +			mask |= ONEIOS_INJECT_APPLEID;

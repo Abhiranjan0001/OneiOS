@@ -605,6 +605,15 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
     let started = std::time::Instant::now();
     // ---- 1. check
     job::step("check");
+    if let Some(source) = &kits.sapd {
+        oneios_sapd::verify_materials(Path::new(source)).map_err(|e| {
+            refused(
+                "sapd-kit",
+                format!("SAPD is required for this image: {e:#}; supply a complete local kit or use --no-sapd"),
+            )
+        })?;
+        println!("SAPD: complete local kit found; the service will be enabled in the Data seed");
+    }
     let p = Profile::load(&args.profile)?;
     host.preflight().map_err(|e| refused("usage", format!("step check: {e}")))?;
     let (build_id, version) = (p.var("P_BUILD").to_string(), p.var("P_VERSION").to_string());
@@ -1675,6 +1684,11 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
             ));
         }
         kits.sapd = Some(source.to_string_lossy().into_owned());
+    }
+    if sapd_opt_out {
+        println!("SAPD: SKIPPED (--no-sapd explicitly selected)");
+    } else if kits.sapd.is_none() {
+        println!("SAPD: SKIPPED (no local repository or --patch-sapd kit was supplied)");
     }
     let out_path = Path::new(&out);
     let out_parent = out_path.parent().unwrap_or_else(|| Path::new("."));
