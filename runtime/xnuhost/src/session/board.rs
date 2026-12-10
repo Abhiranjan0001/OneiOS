@@ -1189,9 +1189,6 @@ impl Session {
             }
         }
         let boot_arg_size = if long_boot_args { config::BOOT_ARGS_SIZE } else { config::BOOT_ARGS_SIZE_OLD_KERNEL };
-        if config.apply_s24_camera_workaround(build, have_3d, boot_arg_size) {
-            logi!("camera: suppressing cameracaptured on SM-S928B / 24B156 Takeover/DRM (Metal pipeline retry loop)");
-        }
         if config.apply_s25_plus_gpsd_workaround(build, boot_arg_size) {
             logi!("location: suppressing gpsd on SM-S936B / 24B156 (guest GNSS service unavailable)");
         }

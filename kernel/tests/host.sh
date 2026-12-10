@@ -698,6 +698,20 @@ else
   echo "skipped: 0125's list (no ${CC:-cc})"
 fi
 
+# Hosted 0133: repair the previous camera daemon disable without replacing enable/disable lists.
+grep -q '^0133-restore-camera-daemon\.patch$' kernel/patches/oneios-hosted/series ||
+  fail "0133 must stand in the series"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '/^\+\/\* The older S24 runtime/ { on = 1 } on && /^ static void/ { exit } on && /^\+/ { print substr($0, 2) }' \
+    kernel/patches/oneios-hosted/0133-restore-camera-daemon.patch > "$t/restore_camera.c"
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$t" kernel/patches/oneios-hosted/tests/test_camera_job.c -o "$t/test" ||
+    fail "0133: build"
+  "$t/test" || fail "0133: restore"
+  rm -rf "$t"
+  ok "0133: camera migration preserves explicit choices, exact labels and bounded appends"
+fi
+
 # OSMetaClass::preModLoad() takes the global class-loading lock until OSMetaClass::postModLoad() releases it.
 # Short-circuiting postModLoad behind `||` or `&&` leaves the global lock held forever on a link mismatch.
 postmodload_short_circuit() {

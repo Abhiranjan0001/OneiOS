@@ -2774,21 +2774,6 @@ impl Config {
         self.s24_motion_coalesce_host && self.s24_motion_coalesce
     }
 
-    /// Work around the camera daemon retrying missing Metal pipelines, only on the tested SM-S928B / 24B156
-    /// 3D Takeover/DRM path. Reuse the kernel's pre-launchd list. Never truncate a label or make boot fail.
-    pub fn apply_s24_camera_workaround(&mut self, build: Option<&str>, have_3d: bool, size: usize) -> bool {
-        if !self.confirmed_s24_ultra_b
-            || build != Some("24B156")
-            || !have_3d
-            || self.session_mode != SessionMode::Takeover
-            || self.display != DisplayBackend::Drm
-            || self.legacy_boot_args
-        {
-            return false;
-        }
-        disable_job_boot_arg(&mut self.boot_args, size, "com.apple.cameracaptured")
-    }
-
     /// Suppress the GNSS daemon that repeatedly aborts without a guest GNSS SPI service on this S25+.
     pub fn apply_s25_plus_gpsd_workaround(&mut self, build: Option<&str>, size: usize) -> bool {
         self.s25_plus_gpsd_loop_host
