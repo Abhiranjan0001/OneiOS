@@ -138,7 +138,7 @@ pub enum Command {
         #[command(subcommand)]
         command: WifiCommand,
     },
-    /// Read-only SIM, eSIM, mobile data uplink (`wifi=cell` verdict), and Samsung `rild` AIDL `IRadio*` v2 inspection
+    /// Inspect SIM, eSIM, and mobile data; open Android’s SIM settings or probe Samsung’s radio HAL
     /// (docs/cellular.md): never prints ICCID, IMSI, EID, phone numbers, or cell identities
     Sim {
         #[command(subcommand)]
@@ -431,6 +431,12 @@ pub enum SimCommand {
     },
     /// Pre-switch eSIM & eUICC readiness check (eUICC state, slot-switch mode, active/stored counts, LPA services)
     Esim,
+    /// Open Android SIM/eSIM settings for an on-device change
+    Manage {
+        /// End the current iOS session before opening Android settings
+        #[arg(long)]
+        return_to_android: bool,
+    },
     /// Probe Samsung `rild` AIDL `IRadio*` v2 HALs over `/dev/binder` using `cellctl` (read-only by default; `--live` in a session)
     Probe {
         /// Restrict to slot 1 or 2 (default: both slots)
@@ -658,6 +664,7 @@ pub fn main(cli: Cli) -> i32 {
             None => sim::status(&adb, true, &None),
             Some(SimCommand::Status { detail, save }) => sim::status(&adb, detail, &save),
             Some(SimCommand::Esim) => sim::esim(&adb),
+            Some(SimCommand::Manage { return_to_android }) => sim::manage(&adb, return_to_android),
             Some(SimCommand::Probe { slot, binary, live, timeout_ms, save }) => {
                 sim::probe(&adb, slot, binary.as_deref(), live, timeout_ms, &save)
             }
@@ -932,6 +939,18 @@ mod cli_tests {
 
         let esim = TestPhoneCli::try_parse_from(["phone", "sim", "esim"]).unwrap();
         assert!(matches!(esim.cli.command, Command::Sim { command: Some(SimCommand::Esim) }));
+
+        for return_to_android in [false, true] {
+            let mut args = vec!["phone", "sim", "manage"];
+            if return_to_android {
+                args.push("--return-to-android");
+            }
+            let manage = TestPhoneCli::try_parse_from(args).unwrap();
+            assert!(matches!(
+                manage.cli.command,
+                Command::Sim { command: Some(SimCommand::Manage { return_to_android: parsed }) } if parsed == return_to_android
+            ));
+        }
 
         let probe =
             TestPhoneCli::try_parse_from(["phone", "sim", "probe", "--slot", "1", "--live", "--timeout-ms", "1500"])

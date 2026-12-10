@@ -244,3 +244,10 @@ Phone proof commands (when ready for a cellular session on SM-S928B):
   print counts and states only; no such dump goes into the repo or a log.
 - **Doc to correct:** [hardware.md](hardware.md) 3 "Mobile data (rmnet) as the uplink: not with this design (no NAT);
   not planned" predates `wifi=cell` (which does exactly that through NAT); it should point here.
+
+
+## SIM and eSIM management handoff
+
+`oneios-tool phone sim manage` opens Android’s SIM settings using the system Settings app while One UI is active. If iOS is running, `oneios-tool phone sim manage --return-to-android` ends that session through the existing return watcher first and waits for Android to come back. This can interrupt a call or other work in iOS. The owner selects or changes the line on the phone, and then starts a fresh iOS session to read the new state. The command does not change a profile by itself, collect a QR code or carrier token, or write subscriber data.
+
+This is the Android-side handoff, not an iOS Settings panel or an in-guest LPA. Takeover stops Android’s framework, so the next integration is an explicit guest Settings action that requests a return and opens the same Android screen once restored. Profile download, switching, and deletion stay with the carrier-approved Android LPA and the platform’s confirmation UI. Do not forward raw eUICC APDUs or synthesize a successful settings change in the guest.

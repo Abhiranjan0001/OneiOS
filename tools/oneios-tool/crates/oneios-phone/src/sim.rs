@@ -1,4 +1,4 @@
-//! `oneios-tool phone sim`: read-only SIM, eSIM, mobile data uplink, and Samsung `rild` AIDL `IRadio*` v2
+//! `oneios-tool phone sim`: SIM, eSIM, mobile data uplink, and Samsung `rild` AIDL `IRadio*` v2
 //! inspection over adb (`docs/cellular.md`).
 //!
 //! - `phone sim` / `phone sim status`: reads `getprop`, `dumpsys telephony.registry`, `dumpsys isub`,
@@ -8,6 +8,7 @@
 //!   Works both beside One UI and during an open iOS session (gracefully skipping `dumpsys` when zygote is stopped).
 //! - `phone sim esim`: pre-switch eSIM/eUICC readiness report (eUICC state, slot-switch mode, active vs stored
 //!   eSIM counts, LPA packages, and pre-switch checklist for One UI before switching to iOS).
+//! - `phone sim manage`: opens Android’s SIM settings; provisioning and confirmation remain in Android.
 //! - `phone sim probe`: runs the staged runtime's `cellctl` (or `--binary FILE`, pushed and removed afterwards)
 //!   to verify Samsung `rild`'s AIDL `IRadio*` v2 services directly over `/dev/binder` (`probe` is 100% read-only
 //!   and safe beside One UI; `--live` queries live SIM/reg/signal/data state inside a session).
@@ -299,6 +300,46 @@ pub fn esim(adb: &Adb) -> Result<()> {
 }
 
 /// `oneios-tool phone sim probe`
+/// Open the system SIM screen. Do not send credentials, identifiers, or profile operations over adb.
+pub fn manage(adb: &Adb, return_to_android: bool) -> Result<()> {
+    if adb.session_open()? {
+        if !return_to_android {
+            bail!("iOS is running; use --return-to-android to end the session before opening SIM settings");
+        }
+        crate::phone::return_to_one_ui(adb, "SIM settings requested", 120)?;
+    }
+    adb.refuse_in_session()?;
+    let ready = adb.shell("service check activity")?;
+    if !ready.ok() || ready.out.trim() != "Service activity: found" {
+        bail!("Android's activity service is not ready; wait for One UI and retry");
+    }
+    // Pin the launch to the trusted Settings package. No root, external intents, or supplied arguments.
+    let screen = open_sim_screen(|action| adb.shell(&format!("am start -W -a {action} -p com.android.settings")))?;
+    println!("Opened {screen} on Android. Make and confirm any SIM changes on the phone, then switch back to iOS.");
+    Ok(())
+}
+
+const SIM_SETTINGS: [(&str, &str); 3] = [
+    ("android.settings.MANAGE_ALL_SIM_PROFILES_SETTINGS", "SIM settings"),
+    ("android.telephony.euicc.action.MANAGE_EMBEDDED_SUBSCRIPTIONS", "eSIM settings"),
+    ("android.settings.WIRELESS_SETTINGS", "Connections (open SIM manager there)"),
+];
+
+fn open_sim_screen(mut launch: impl FnMut(&str) -> Result<crate::adb::Ran>) -> Result<&'static str> {
+    for (action, screen) in SIM_SETTINGS {
+        let result = launch(action)?;
+        let no_handler = [&result.out, &result.err].into_iter().any(|s| s.contains("unable to resolve Intent"));
+        if no_handler {
+            continue;
+        }
+        if result.ok() && result.out.lines().any(|l| l.trim() == "Status: ok") {
+            return Ok(screen);
+        }
+        bail!("Android didn't open {screen}; unlock the phone and open One UI Settings > Connections > SIM manager");
+    }
+    bail!("No supported SIM settings screen found; open One UI Settings > Connections > SIM manager")
+}
+
 pub fn probe(
     adb: &Adb,
     slot: Option<u8>,
@@ -351,6 +392,37 @@ pub fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manage_falls_back_only_when_settings_has_no_handler() {
+        use crate::adb::Ran;
+        let mut attempts = Vec::new();
+        let screen = open_sim_screen(|action| {
+            attempts.push(action.to_owned());
+            if action == SIM_SETTINGS[2].0 {
+                Ok(Ran { status: 0, out: "Status: ok\n".into(), err: String::new() })
+            } else {
+                Ok(Ran { status: 1, out: String::new(), err: "Error: unable to resolve Intent".into() })
+            }
+        })
+        .unwrap();
+        assert_eq!(screen, SIM_SETTINGS[2].1);
+        assert_eq!(attempts, SIM_SETTINGS.map(|(action, _)| action));
+    }
+
+    #[test]
+    fn manage_does_not_retry_denials_or_assume_success_from_exit_status() {
+        use crate::adb::Ran;
+        for output in ["Permission Denial", "Status: timeout", "Starting: Intent {}"] {
+            let mut calls = 0;
+            assert!(open_sim_screen(|_| {
+                calls += 1;
+                Ok(Ran { status: 0, out: output.into(), err: String::new() })
+            })
+            .is_err());
+            assert_eq!(calls, 1);
+        }
+    }
 
     #[test]
     fn parses_sections_and_strips_all_private_identifiers() {
