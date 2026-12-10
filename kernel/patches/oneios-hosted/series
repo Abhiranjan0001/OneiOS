@@ -749,3 +749,5 @@
 # oneios_boot_line_length xnuhost checks before it writes boot_args; an older kernel keeps the 1024-byte layout. Room for
 # the S25 Ultra's longer job list. README.md, "0130".
 0130-boot-line-4096.patch
+# Exact RB_HALT in the final hosted VFS sweep may retain its verified read-only root until the host exits.
+0132-verified-root-poweroff.patch
