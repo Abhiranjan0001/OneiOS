@@ -942,10 +942,15 @@ the pageout and the unmap storm on every core) and UniXNU-zizhan's measured chan
 
 - **The animation rate.** The in-process animation manager (AnimationKit's in iOS 27, `oneios-tool sym cstr`) asks its
   CADisplayLink for 20..120 a second, 30 preferred, and the guest's display offered 24..120 Hz: light animations ran
-  at 24-40 Hz on a panel that refreshes at 120 whatever is drawn. Two fixes: `userland/metal/DisplayLinks.inc` (in
-  every process that loads the Metal plug-in but backboardd) gives that manager's links the display's own rate, ported
-  from zizhan 42629e5 (their moving fps 56.7-58.4 -> 95.3), switch `oneios-dl-full=0`; and the kernel's display
-  reports a 60..120 Hz range (`sheng-vsync-min`, default 60, `kernel/patches/oneios-hosted/display/README.md`).
+  at 24-40 Hz on a panel that refreshes at 120 whatever is drawn. `userland/metal/DisplayLinks.inc` gives that
+  manager's links the display's own rate and has a SpringBoard-only fallback for links without a recorded target class:
+  valid interactive ranges (`min >= 20`, `30 <= preferred < 120`, `min < max`, `preferred <= max`), including ranges
+  capped below 120 Hz, and legacy numeric requests from 40 through 119 fps. Idle clock ranges, fixed low-rate ranges,
+  and known non-manager targets keep their requested rate. It is ported from zizhan 42629e5 (their moving fps 56.7-58.4
+  -> 95.3), switch
+  `oneios-dl-full=0`.
+  The S24 Ultra's guest requests a fixed 120 Hz range by default (`sheng-vsync-fixed=1`); a variable range applies only
+  when explicitly opting out with `sheng-vsync-fixed=0` (`kernel/patches/oneios-hosted/display/README.md`).
 - **ASTC.** xnuhost's `astc=1` (default) keeps APPLE2 and MTL2,2 in `/product graphics-featureset-fallbacks`, so
   MobileGestalt answers DeviceSupportsASTC and CoreUI and Core Animation give ASTC images to the GPU instead of
   decoding them with ImageIO on the CPU (zizhan 46.9 -> 88.6 moving fps). NativeMetal's frontend lays the blocks out
@@ -999,8 +1004,7 @@ scanout flush is answered only after the display helper confirmed the frame in i
 paid in every beat - and the guest's vsync tick (the work-loop timer standing in for the panel's vblank) restarted
 its cadence from the late time after every late fire, moving the phase CoreAnimation smooths deadlines over.
 
-Two switches, one boot (both opt-in; the S24 Ultra defaults stay until an A/B boot proves them, the owner's rule of
-2026-11-29):
+Two pacing controls. The generic default is `done`; the S24 Ultra host row selects `display-ack=send` from its Boot 15k/15l configuration. The vsync grid is added when `send` is active:
 
 - `display-ack=send` (xnuhost conf; default `done` = the old behaviour): the guest's direct-path flush is answered as
   soon as the frame is queued to the display helper (`DisplayBackend::Shm`, while at most `DIRECT_SLOTS - 1` frames are
@@ -2154,10 +2158,14 @@ waits, answer `iosurfaceReadOnlyTextureAlignmentBytes` as 16 (`iosurfaceTextureA
 `cameracaptured`'s `NBComputeEncoder globalTraceObjectID` / `NBFunction returnType`/`arguments` / `NBTexture
 isCompressed`, honor `tQuietProblems` in `NBLOG`, skip `MH_MAGIC_64` Apple-GPU binary archives and `tile_*` kernels in
 `PrimeShaders.h`, and key `PrimeShaders.h::buildId()` by Turnip's `-Dtu-build-id` (`OneiOSTurnipBuild.h`) rather than
-the dylib's per-link `LC_UUID`. `DisplayLinks.inc` restricts unmarked pre-existing ProMotion display-link promotion to
-`SpringBoard`'s interactive animation ranges (`min >= 20`, `max >= 120`, `30 <= preferred < 120`) so idle `10..120/10`
-and `15..120/15` links and other processes' pre-existing 30/60 Hz links stay at their asked rate instead of redrawing a
-still home screen at 98 fps. Host-tested 2026-11-29 (`rt` lib
+the dylib's per-link `LC_UUID`.
+`DisplayLinks.inc` matches AnimationKit's animation manager through its class hierarchy. For unclassified SpringBoard
+display links it promotes valid interactive ranges (`min >= 20`, `30 <= preferred < 120`, `min < max`, `preferred <= max`) even when
+the requested maximum is capped below 120 Hz, and legacy numeric requests from 40 through 119 fps. Idle 10..120/10
+and 15..120/15 links, fixed low-rate ranges, and known non-manager targets keep their asked rates; other processes are untouched. This source
+change needs a built plug-in and phone boot before it is considered verified.
+
+Host-tested 2026-11-29 (`rt` lib
 tests 225/225, bridge unit tests 4/4, `abi_smoke` 56/56 on Intel Vulkan with 80 MiB default -> 12 MiB client footprint,
 `--cfg m2v_gpu` 50/50 pool/places/staging + 85/85 barrier/swizzle/over tests on Intel Iris Xe, `oneios-ios` 24 unit +
 3 integration tests including pinned `NativeBridgeMetalFrontend.mm` verification); not yet booted on the phone.

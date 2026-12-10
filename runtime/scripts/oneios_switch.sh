@@ -24,9 +24,9 @@
 # xnuhost.conf) is the opt-in Android takeover: xnuhost takes the phone's touchscreen for iOS alone (never a key
 # device), the switch stops the services of zygote's restart list that no bridge uses (takeover-stops=, recorded in
 # control/base/stopped; the stop loop keeps them stopped, the return starts them again), and a CPU cap of the
-# switch's own lowers each CPU policy's scaling_max_freq when the cell gets hot (50 C up; the case is logged, never a
-# level); the return writes One UI's values back, as for every session. The way back is the same: the chord and the
-# return in place first, a restart into One UI only when the in-place return cannot put One UI back.
+# switch's own combines reversible case-temperature and battery-temperature caps; only a battery limit asks for a
+# return to One UI. The return writes One UI's values back, as for every session. The way back is the same: the chord
+# and the return in place first, a restart into One UI only when the in-place return cannot put One UI back.
 #
 # What a session never touches: One UI's /data beyond $STAGE (xnuhost's mount
 # namespace has the stage bound over /data), vold, keystore2, gatekeeper,
@@ -848,37 +848,43 @@ takeover_checks() { # <xnuhost to ask>
     done
     [ $n -gt 0 ] || refuse "session-mode=takeover (from $SMODE_FROM): no CPU policy for its CPU cap (/sys/devices/system/cpu/cpufreq/policy*)"
     [ -r "$T/sys/class/power_supply/battery/temp" ] ||
-        refuse "session-mode=takeover (from $SMODE_FROM): the cell's temperature, its CPU cap's input, is not readable"
-    echo "Session mode: Android takeover (session-mode=takeover, from $SMODE_FROM; ${info#host-info: }): iOS gets the touchscreen alone; Android's services stopped for the session: ${TSTOPS:-none} (from $TSTOPS_FROM); a CPU cap from the cell's temperature (50 C up); the way back as in every session"
+        refuse "session-mode=takeover (from $SMODE_FROM): the battery-cell temperature, the CPU cap's battery-safety input, is not readable"
+    echo "Session mode: Android takeover (session-mode=takeover, from $SMODE_FROM; ${info#host-info: }): iOS gets the touchscreen alone; Android's services stopped for the session: ${TSTOPS:-none} (from $TSTOPS_FROM); reversible case CPU cap at 45/47/50 C plus battery cap at 50/52/55 C (only battery level 3 asks for return); the way back as in every session"
 }
 
-# The Android takeover's CPU cap (--cpu-cap): levels from the cell (power_supply/battery/temp, in tenths of a degree
-# C) only; the case (Samsung's lrp; the board thermistor where there is none) is read and logged, never a level.
-# Re-judged 2026-11-23 from the hosted sessions of that day (OneiOS out/session-logs/2026-11-23-mac-*): a hosted
-# session has no cap of ours either (One UI's SSRM goes with system_server in both modes) and runs on the kernel's own
-# trips (the SoC at 92-95 C), with the case at 44-50.1 C and the cell up to 43.6 C. The first cap (case 46/48/50 C,
-# cell 46/47/48 C) would have cut the clocks at once in such a session and ended it at the case's 50 C. The case is
-# the skin, not the hardware, and the kernel's junction trips already protect the SoC; what nothing in a session
-# guards is the cell while the SoC heats it (the kernel's battery driver stops charging and, far higher, shuts the
-# phone down, but caps no CPU). So the cap acts only on the cell, above anything a hosted session reached:
-#   level 1: the cell at 50 C: each policy's scaling_max_freq at 80 % of its top
-#   level 2: the cell at 52 C: 60 %
-#   level 3: the cell at 55 C: still 60 %, and a return to One UI is asked (in place, as every return:
-#            session/return.request)
-# A level is left one step at a time when the cell is 2 C under it for 3 readings in a row. 50-55 C sits under the
-# usual 60 C discharge limit of a Li-ion cell [a guess: Samsung's own battery limits were not read on the phone].
+# The Android takeover's CPU cap (--cpu-cap) uses two independent readings in tenths of a degree C. The case sensor
+# (Samsung's lrp; the board thermistor where there is none) applies the reversible cap already used by the app's
+# takeover path: 45/47/50 C, with 2 C hysteresis, at 80/65/50 % of each policy's top. The cell
+# (power_supply/battery/temp) retains its own safety thresholds: 50 C -> 80 %, 52 C -> 60 %, and 55 C -> 60 % plus
+# a return to One UI (session/return.request). A case-only level 3 never asks for a return. The stricter of the two
+# requested percentages is applied. A case level falls one step only after it is 2 C below that level for 3
+# consecutive readings; battery levels 1-2 keep that recovery rule, while battery level 3 holds until its return.
+# The earlier decision not to use case temperature for the takeover CPU cap was based on hosted-session temperatures;
+# the explicit case cap here is reversible and independent from the cell-triggered safety return.
 # Only scaling_max_freq of the policies clocks_save saved is written, never above the top clocks_tops wrote, never
 # under cpuinfo_min_freq; never scaling_min_freq, a thermal node, a GPU node or /sys/power.
 CAP_EVERY=2
 CAP_CELL_LIMIT=550
-cap_level() { # <case> <cell> <margin>, tenths of a degree: LV, the level those readings ask for (the case is not one)
-    cl_b=$(($2 + $3))
+cap_battery_level() { # <cell> <margin>, tenths of a degree: LV
+    cl_b=$(($1 + $2))
     if [ $cl_b -ge $CAP_CELL_LIMIT ]; then LV=3
     elif [ $cl_b -ge 520 ]; then LV=2
     elif [ $cl_b -ge 500 ]; then LV=1
     else LV=0; fi
 }
-cap_pct() { case "$1" in 0) PCT=100 ;; 1) PCT=80 ;; *) PCT=60 ;; esac; }
+cap_case_level() { # <case> <margin>, tenths of a degree: LV; matches app/switcher/assets/oneos_switch.sh
+    cl_b=$(($1 + $2))
+    if [ $cl_b -ge 500 ]; then LV=3
+    elif [ $cl_b -ge 470 ]; then LV=2
+    elif [ $cl_b -ge 450 ]; then LV=1
+    else LV=0; fi
+}
+cap_pct() { # choose the stricter percentage, battery wins ties
+    case "$BATTERY_LEVEL" in 0) BPCT=100 ;; 1) BPCT=80 ;; *) BPCT=60 ;; esac
+    case "$CASE_LEVEL" in 0) CPCT=100 ;; 1) CPCT=80 ;; 2) CPCT=65 ;; *) CPCT=50 ;; esac
+    PCT=$BPCT LEVEL=$BATTERY_LEVEL CAP_SOURCE=battery
+    if [ "$CPCT" -lt "$PCT" ]; then PCT=$CPCT LEVEL=$CASE_LEVEL CAP_SOURCE=case; fi
+}
 deg() { echo "$(($1 / 10)).$(($1 % 10)) C"; }
 tdeg() { case "${1#-}" in ''|*[!0-9]*) echo "?" ;; *) deg "$1" ;; esac; } # a reading that may be missing
 pol_name() { pn=${1#/sys/devices/system/cpu/cpufreq/}; echo "${pn%/scaling_max_freq}"; }
@@ -957,7 +963,7 @@ case "$MODE" in
         # gone and the hardware's range is written (clocks_tops), in init's mount namespace, outside xnuhost's
         # cgroup; not the way back, so not out_of_the_way: no OOM score of its own, no renice. Every CAP_EVERY
         # seconds it reads two named files with the shell's own read (no process per reading), and writes only
-        # when its level changes. It ends with the session (a state that is not starting or running), on
+        # when either sensor's level changes. It ends with the session (a state that is not starting or running), on
         # control/cpu-cap.off, and when the return kills it; the return writes One UI's values back after it is
         # gone. Its lines go to control/cpu-cap.log; its level, for the return, to control/cpu-cap.level.
         [ "$(cat "$CTL/base/mode" 2>/dev/null)" = takeover ] || { echo "$(date '+%F %T') cpu-cap: not an Android takeover session: nothing to do"; exit 0; }
@@ -968,6 +974,32 @@ case "$MODE" in
         CASE_F="$T/sys/class/power_supply/battery/lrp" CASE_N=lrp
         [ -r "$CASE_F" ] || CASE_F="$T/sys/class/sec/sec-ap-thermistor/temperature" CASE_N=sec-ap-thermistor
         CELL_F="$T/sys/class/power_supply/battery/temp"
+        cap_case_step() {
+            cap_case_level "$CASE" 0
+            if [ "$LV" -gt "$CASE_LEVEL" ]; then
+                CASE_LEVEL=$LV CASE_LOW=0
+            elif [ "$LV" -lt "$CASE_LEVEL" ]; then
+                # Leave a case level one step at a time, 2 C below its threshold for 3 consecutive readings.
+                cap_case_level "$CASE" 20
+                if [ "$LV" -lt "$CASE_LEVEL" ]; then CASE_LOW=$((CASE_LOW + 1)); else CASE_LOW=0; fi
+                if [ "$CASE_LOW" -ge 3 ]; then CASE_LEVEL=$((CASE_LEVEL - 1)) CASE_LOW=0; fi
+            else
+                CASE_LOW=0
+            fi
+        }
+        cap_battery_step() {
+            cap_battery_level "$CELL" 0
+            if [ "$LV" -gt "$BATTERY_LEVEL" ]; then
+                BATTERY_LEVEL=$LV CELL_LOW=0
+            elif [ "$LV" -lt "$BATTERY_LEVEL" ] && [ "$BATTERY_LEVEL" -lt 3 ]; then
+                # Preserve the battery cap's existing 2 C / 3-sample cool-down hysteresis.
+                cap_battery_level "$CELL" 20
+                if [ "$LV" -lt "$BATTERY_LEVEL" ]; then CELL_LOW=$((CELL_LOW + 1)); else CELL_LOW=0; fi
+                if [ "$CELL_LOW" -ge 3 ]; then BATTERY_LEVEL=$((BATTERY_LEVEL - 1)) CELL_LOW=0; fi
+            else
+                CELL_LOW=0
+            fi
+        }
         NODES=$(cap_policies "$CTL/base/clocks")
         [ -n "$NODES" ] || { csay "no CPU policy in $CTL/base/clocks: nothing to cap"; exit 0; }
         TOPS="" LOS=""
@@ -977,9 +1009,9 @@ case "$MODE" in
             case "$lo" in ''|*[!0-9]*) lo=0 ;; esac
             TOPS="$TOPS $top" LOS="$LOS $lo"
         done
-        # Writes each policy's cap for level $1, unless the session is over. Its line says what each reads after.
+        # Writes the stricter of the case and battery caps, unless the session is over.
         cap_write() {
-            cap_pct "$1"
+            cap_pct
             out="" i=0
             for node in $NODES; do
                 i=$((i + 1))
@@ -999,50 +1031,49 @@ case "$MODE" in
                 fi
             done
             echo "$LEVEL" 2>/dev/null > "$CTL/cpu-cap.level"
-            csay "level $LEVEL ($PCT % of each policy's top): case $(tdeg "$CASE") ($CASE_N), cell $(deg "$CELL"):$out"
+            csay "level $LEVEL ($PCT % of each policy's top; stricter cap from $CAP_SOURCE, battery level $BATTERY_LEVEL, case level $CASE_LEVEL): case $(tdeg "$CASE") ($CASE_N), cell $(tdeg "$CELL"):$out"
             return 0
         }
-        LEVEL=0 CASE=0 CELL=0 low=0 bad="" asked=0 t=0
+        LEVEL=0 PCT=100 CAP_SOURCE=none BATTERY_LEVEL=0 CASE_LEVEL=0
+        CASE= CELL= CASE_LOW=0 CELL_LOW=0 bad="" asked=0 t=0
         echo 0 > "$CTL/cpu-cap.level"
-        csay "watching every $CAP_EVERY s: case $CASE_F, cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; level 0: the hardware's top (clocks_tops)"
+        csay "watching every $CAP_EVERY s: case $CASE_F, cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; independent case and battery caps; only battery level 3 asks for return"
         while :; do
             read -r st < "$CTL/state" 2>/dev/null || st=""
             case "$st" in starting|running) ;; *) csay "the session is over (state '$st'): the cap ends at level $LEVEL"; exit 0 ;; esac
             [ ! -e "$CTL/cpu-cap.off" ] || { csay "control/cpu-cap.off: the cap ends at level $LEVEL"; exit 0; }
             c="" b=""
-            read -r c < "$CASE_F" 2>/dev/null
-            read -r b < "$CELL_F" 2>/dev/null
-            # The cell decides; the case is only logged (a case that cannot be read is "?").
+            OLD_BATTERY_LEVEL=$BATTERY_LEVEL OLD_CASE_LEVEL=$CASE_LEVEL
+            { read -r c < "$CASE_F"; } 2>/dev/null || c=""
+            { read -r b < "$CELL_F"; } 2>/dev/null || b=""
             case "${c#-}" in ''|*[!0-9]*) c="" ;; esac
+            if [ -n "$c" ]; then
+                CASE=$c
+                cap_case_step
+            else
+                CASE="" CASE_LOW=0
+            fi
             case "${b#-}" in
                 ''|*[!0-9]*)
-                    [ -n "$bad" ] || csay "the cell's reading is not a number (cell '$b', case '$c'): the level stays $LEVEL"
-                    bad=1 ;;
+                    [ -n "$bad" ] || csay "the cell's reading is not a number (cell '$b', case '$c'): its level stays $BATTERY_LEVEL"
+                    bad=1 CELL="" CELL_LOW=0 ;;
                 *)
-                    bad="" CASE=$c CELL=$b
-                    cap_level "$CASE" "$CELL" 0
-                    if [ "$LV" -gt "$LEVEL" ]; then
-                        # Up at once (level 3 caps as level 2 and asks for the return).
-                        LEVEL=$LV low=0
-                        cap_write "$LEVEL" || exit 0
-                    elif [ "$LV" -lt "$LEVEL" ] && [ "$LEVEL" -lt 3 ]; then
-                        # Down one step only when the cell is 2 C under this level for 3 readings in a row.
-                        cap_level "$CASE" "$CELL" 20
-                        if [ "$LV" -lt "$LEVEL" ]; then low=$((low + 1)); else low=0; fi
-                        if [ $low -ge 3 ]; then LEVEL=$((LEVEL - 1)) low=0; cap_write "$LEVEL" || exit 0; fi
-                    else
-                        low=0
-                    fi
-                    if [ "$LEVEL" = 3 ] && [ $asked = 0 ]; then
-                        asked=1
-                        [ -e "$SESSION/return.request" ] ||
-                            echo "thermal: the Android takeover's limit: cell $(deg "$CELL") (limit $(deg "$CAP_CELL_LIMIT")), case $(tdeg "$CASE") ($CASE_N, not a limit) at $(date '+%F %T')" > "$SESSION/return.request"
-                        csay "level 3: a return to One UI is asked (session/return.request); the cap stays at 60 % until it ends"
-                    fi ;;
+                    bad="" CELL=$b
+                    cap_battery_step ;;
             esac
+            if [ "$BATTERY_LEVEL" != "$OLD_BATTERY_LEVEL" ] || [ "$CASE_LEVEL" != "$OLD_CASE_LEVEL" ]; then
+                cap_write || exit 0
+            fi
+            if [ "$BATTERY_LEVEL" = 3 ] && [ $asked = 0 ]; then
+                asked=1
+                [ -e "$SESSION/return.request" ] ||
+                    echo "thermal: the Android takeover's battery limit: cell $(deg "$CELL") (limit $(deg "$CAP_CELL_LIMIT")), case $(tdeg "$CASE") ($CASE_N) at $(date '+%F %T')" > "$SESSION/return.request"
+                csay "battery level 3: a return to One UI is asked (session/return.request); its cap stays at 60 % until it ends"
+            fi
             # One line a minute while capped, so the log shows the readings the level rests on.
             t=$((t + CAP_EVERY))
-            [ "$LEVEL" = 0 ] || [ $((t % 60)) -ne 0 ] || csay "level $LEVEL: case $(tdeg "$CASE"), cell $(deg "$CELL")"
+            cap_pct
+            [ "$PCT" = 100 ] || [ $((t % 60)) -ne 0 ] || csay "level $LEVEL: case $(tdeg "$CASE"), cell $(tdeg "$CELL")"
             sleep $CAP_EVERY
         done ;;
     --usb-watch)
@@ -2039,7 +2070,7 @@ kill -9 $(pidof zygote64) $(pidof zygote) 2>/dev/null
 rmdir "$CTL/stop.lock" 2>/dev/null
 # system_server is gone, so nothing of One UI writes the clock caps any more.
 clocks_tops
-# The Android takeover's CPU cap: from the hardware's top just written, lower only when the cell is hot (50 C up).
+# The Android takeover's CPU cap: case 45/47/50 C, battery 50/52/55 C; only battery level 3 asks for return.
 # Not a condition of the session: without it the session runs as a hosted one does (the kernel's trips, xnuhost's
 # thermal step); the return writes One UI's clocks back either way.
 if [ "$SMODE" = takeover ]; then

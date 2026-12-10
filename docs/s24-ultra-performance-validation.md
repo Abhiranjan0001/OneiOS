@@ -15,6 +15,48 @@ GPU clock settings, locked RAM, or thermal/return safeguards. Host tests are not
   requested and actual sensor rate and guest delivery rather than assuming the received rate matches the configured rate.
   Set `s24-motion-coalesce=0` in the session configuration to restore per-event delivery without turning sensors off.
 
+## Latest SM-S928U log and current main (2026-12-09)
+
+The [SM-S928U issue #172 bundle](https://github.com/akshaynexus/OneiOS/issues/172) was captured on OneOS 0.5.146 and
+runtime 0.1.68, before the current main fixes:
+
+- The helper read the panel as 1080x2340 at 120 Hz. Its native-mode request failed because Android 17 exposes the
+  `setDesiredDisplayModeSpecs` array overload; the display stayed at 1080x2340. Main commit
+  [`b28a3080`](https://github.com/akshaynexus/OneiOS/commit/b28a3080664382dfda7ef4e4cced0f7cea7a06a0) adds that
+  overload and synchronizes the layer geometry. Confirm the new runtime's `control/display.log` says the native mode
+  is active before comparing native-resolution performance.
+- Two active windows reported 42.9 and 46.1 guest frames/s even though the panel reported 120 Hz. A 120 Hz panel mode
+  is not proof of 120 rendered or presented frames/s. The same capture reported 716% of 8 host CPU cores busy,
+  `xnuhost` at 326%, SoC 94.6 C, case 50.9 C, battery 43.0 C, while charging. GPU policy was `hold` and every
+  counted render frame ran at the top level, so this capture does not support raising Adreno clocks further.
+- Current main includes the runtime work from [PR #173](https://github.com/akshaynexus/OneiOS/pull/173): less repeated
+  display, audio and DRM handoff work; bounded mild-pressure reclaim; and coalesced continuous motion delivery on
+  SM-S928B/U. The PR's host checks and synthetic display comparison passed, but there is no post-change phone
+  temperature or frame-rate measurement yet. Treat the fixes as built-source changes until the updated runtime is
+  booted and measured on the phone.
+- The display-link hook matches AnimationKit targets through their class hierarchy. Its SpringBoard fallback is limited
+  to unclassified links and now covers interactive range asks capped below 120 Hz plus legacy numeric requests from
+  40 through 119 fps. Idle `10..120/10` and `15..120/15` links, fixed low-rate ranges, and known non-manager targets
+  keep their requested rates. This closes a source-level gap in the 40 fps transition path; it still needs a phone boot
+  showing the `interactive fallback` line and actual presented frames before the behavior is confirmed.
+
+For a practical per-session choice in **OneOS → Switches → Display**:
+
+- `display-resolution=balanced` with `display-hz=120` keeps 120 Hz while rendering at a lower resolution than native
+  1440x3120. Compare it for heat while keeping refresh rate constant; record the actual guest resolution in each run.
+- `display-resolution=balanced` with `display-hz=60` reduces both pixel rate and panel refresh for a cooler session.
+- `display-resolution=native` with `display-hz=120` keeps the full sharpness and refresh, with the highest display
+  workload of these choices.
+
+These settings apply to the next session and do not change the device defaults. Keep the same resolution and refresh
+in paired performance measurements; record actual presentations, CPU/GPU time, and thermal zones rather than the
+selected panel rate alone.
+
+The S24 Ultra's `gpu-level=hold` default comes from the separate Boot 15k/15l phone run. The #172 log already had all
+counted render frames at the top GPU level. `gpu-level=deadline` is available as a reversible Switches setting for a
+matched power/performance A/B, but this report does not establish that it is cooler or keeps the same frame rate on
+the S24 Ultra.
+
 ## Run the comparison
 
 1. Stage the candidate runtime against the same known image and guest plug-ins as the baseline. Record the device model,
@@ -49,6 +91,16 @@ already in flight is not interrupted. The prior unpaced policy stays available f
 stalls, and missing/stale samples. `ONEIOS_TRIM_PACING=0` restores the prior reclaim policy without disabling trim
 or changing reserved or locked guest RAM. The sampled faults after a successful trim are temporal correlations,
 not proof that the trim caused each fault.
+
+Metal's current S24 Ultra cache bounds are already per-process: backboardd has a 96 MiB idle pool ceiling and a 48/12
+MiB Turnip freed-buffer cache; SpringBoard has a 32 MiB idle ceiling; wallpaper/poster processes have a 4 MiB idle
+ceiling and an 8/4 MiB freed-buffer cache; WebKit.GPU has a 48 MiB idle ceiling and a 32/8 MiB freed-buffer cache.
+Poster buffers trim sooner because the wallpaper gallery previously caused a multi-process memory spike. These bounds
+cap reusable cache memory; they cannot shrink live IOSurfaces still in use. The new surplus-idle cap is host-tested and
+packaged in the RT source, but its own change notes mark it as not yet phone-booted. Confirm `OneiOS rt switches` and
+the `GM` memory census after a sustained swipe / app-switch run before treating the cap as a measured S24 Ultra result.
+Tightening it without a matched memory-pressure and frame-time run risks replacing retained memory with allocation
+churn.
 
 ## Display scope
 

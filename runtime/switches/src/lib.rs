@@ -401,7 +401,8 @@ pub const SWITCHES: &[Switch] = &[
              it (1.3-5.7 ms of the 8.33 ms 120 Hz beat). send: while the helper has under 3 frames out unconfirmed or \
              the drm copy mailbox is empty, it is answered at enqueue so the copy runs beside the guest's next frame \
              (falling behind takes the done way back); the guest's vsync tick also stays on its absolute 1/hz grid \
-             (sheng-vsync-grid=1). The 120 fps A/B switch.",
+             (sheng-vsync-grid=1). The S24 Ultra uses send by default from its tested host profile; other hosts default \
+             to done. Override this setting for a matched pacing comparison.",
         )
     },
     text(

@@ -705,7 +705,7 @@ impl Drm {
         if f.width > self.w || f.height > self.h || b >= self.bufs.len() {
             return None;
         }
-        let (ox, oy) = ((self.w - f.width) / 2, (self.h - f.height) / 2);
+        let (ox, oy) = drm_center_offset(self.w, self.h, f.width, f.height);
         let off = oy as usize * self.stride as usize + ox as usize * 4;
         let len = self.stride as usize * self.h as usize - off;
         // SAFETY: the dumb buffer is mapped for the process's life (stride * h bytes); off lies inside it.
@@ -717,6 +717,28 @@ impl Drm {
     /// The whole guest frame, as a rectangle.
     fn full(&self, f: &Frame) -> Rect {
         (0, 0, f.width.min(self.w), f.height.min(self.h))
+    }
+}
+
+/// Offset a guest frame within the panel-sized DRM buffer. The guest frame is copied at native size, centered when
+/// the panel is larger; this is shared with DIRTYFB so its damage coordinates describe the same pixels.
+fn drm_center_offset(panel_w: u32, panel_h: u32, frame_w: u32, frame_h: u32) -> (u32, u32) {
+    (panel_w.saturating_sub(frame_w) / 2, panel_h.saturating_sub(frame_h) / 2)
+}
+
+fn drm_dirty_clip(
+    panel_w: u32,
+    panel_h: u32,
+    frame_w: u32,
+    frame_h: u32,
+    (x, y, w, h): (u32, u32, u32, u32),
+) -> kms::ClipRect {
+    let (ox, oy) = drm_center_offset(panel_w, panel_h, frame_w, frame_h);
+    kms::ClipRect {
+        x1: (x + ox).min(panel_w) as u16,
+        y1: (y + oy).min(panel_h) as u16,
+        x2: (x + ox + w).min(panel_w) as u16,
+        y2: (y + oy + h).min(panel_h) as u16,
     }
 }
 
@@ -4327,14 +4349,7 @@ fn drm_copy_main() {
 /// DIRTYFB of the rectangle of buffer `target` (the frame's coordinates, centred as Drm::view places them).
 fn drm_dirty(d: &Display, drm: &Drm, target: usize, (x, y, w, h): (u32, u32, u32, u32)) {
     let f = &d.frame;
-    let ox = if drm.w > f.width { (drm.w - f.width) / 2 } else { 0 };
-    let oy = if drm.h > f.height { (drm.h - f.height) / 2 } else { 0 };
-    let mut clip = kms::ClipRect {
-        x1: (x + ox).min(drm.w) as u16,
-        y1: (y + oy).min(drm.h) as u16,
-        x2: (x + ox + w).min(drm.w) as u16,
-        y2: (y + oy + h).min(drm.h) as u16,
-    };
+    let mut clip = drm_dirty_clip(drm.w, drm.h, f.width, f.height, (x, y, w, h));
     let mut dirty = kms::FbDirty {
         fb_id: drm.bufs[target].fb,
         clips_ptr: &mut clip as *mut _ as u64,

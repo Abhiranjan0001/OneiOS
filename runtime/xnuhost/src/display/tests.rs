@@ -1636,3 +1636,73 @@ fn drm_copy_packed_bgrx_spans_only_the_clipped_rows() {
     assert_eq!(&dst[..2 * STRIDE], &[0xff; 2 * STRIDE]);
     assert_eq!(&dst[2 * STRIDE..], &src[2 * STRIDE..]);
 }
+
+#[test]
+fn drm_copy_centers_1080x2340_guest_on_1440x3120_panel() {
+    const PANEL_W: u32 = 1440;
+    const PANEL_H: u32 = 3120;
+    const GUEST_W: u32 = 1080;
+    const GUEST_H: u32 = 2340;
+    const PANEL_STRIDE: u32 = PANEL_W * 4;
+    const PANEL_FILL: u8 = 0xa5;
+    const GUEST_FILL: u8 = 0x3c;
+
+    let mut panel = vec![PANEL_FILL; (PANEL_STRIDE * PANEL_H) as usize];
+    let mut guest_pixels = vec![GUEST_FILL; (GUEST_W * GUEST_H * 4) as usize];
+    // SAFETY: the guest backing buffer remains allocated for the lifetime of its non-owning Frame view.
+    let guest = unsafe {
+        Frame::new(
+            NonNull::new(guest_pixels.as_mut_ptr()).unwrap(),
+            guest_pixels.len(),
+            GUEST_W,
+            GUEST_H,
+            GUEST_W * 4,
+            pixels::BGRX8,
+        )
+    };
+    let drm = Drm {
+        fd: dsys::memfd("test-drm-view", 1).unwrap(),
+        crtc: 0,
+        connector: 0,
+        mode: kms::ModeInfo { hdisplay: PANEL_W as u16, vdisplay: PANEL_H as u16, ..Default::default() },
+        bufs: vec![DrmBuf { fb: 1, map: panel.as_mut_ptr() }],
+        chain: Chain::new(1, PANEL_W, PANEL_H),
+        // Model the legacy fallback specifically: SETCRTC scans out a panel-sized buffer, while the guest copy stays
+        // at 1080x2340 and must be centered inside that buffer.
+        present: Present::SetCrtc,
+        atomic: None,
+        w: PANEL_W,
+        h: PANEL_H,
+        stride: PANEL_STRIDE,
+        panel_vrr: None,
+        closed: false,
+        late: 0,
+        flipped_later: 0,
+        waited: 0,
+        commit_hist: crate::perf::Hist::default(),
+        flip_hist: crate::perf::Hist::default(),
+        interval_hist: crate::perf::Hist::default(),
+        last_retire_us: 0,
+        last_note_us: 0,
+    };
+    let panel_view = drm.view(&guest, 0).expect("the guest frame fits the panel");
+
+    let (offset_x, offset_y) = drm_center_offset(PANEL_W, PANEL_H, GUEST_W, GUEST_H);
+    assert_eq!((offset_x, offset_y), (180, 390));
+    let clip = drm_dirty_clip(PANEL_W, PANEL_H, GUEST_W, GUEST_H, (0, 0, GUEST_W, GUEST_H));
+    assert_eq!((clip.x1, clip.y1, clip.x2, clip.y2), (180, 390, 1260, 2730));
+    assert!(copy_frame(&guest, &panel_view, (0, 0, GUEST_W, GUEST_H)));
+
+    let pixel = |x: u32, y: u32| {
+        let start = (y as usize * PANEL_STRIDE as usize) + x as usize * 4;
+        &panel[start..start + 4]
+    };
+    assert_eq!(pixel(0, 0), &[PANEL_FILL; 4], "copy must not start at the panel's top-left corner");
+    assert_eq!(pixel(offset_x, offset_y), &[GUEST_FILL; 4], "guest's top-left pixel must be centered");
+    assert_eq!(
+        pixel(offset_x + GUEST_W - 1, offset_y + GUEST_H - 1),
+        &[GUEST_FILL; 4],
+        "guest's bottom-right pixel must reach the opposite centered edge"
+    );
+    assert_eq!(pixel(PANEL_W - 1, PANEL_H - 1), &[PANEL_FILL; 4], "unused panel border remains untouched");
+}

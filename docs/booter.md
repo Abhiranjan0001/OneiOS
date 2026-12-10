@@ -2337,11 +2337,21 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   starts after the input began (the boot's, the first vCPU's), which the C left to the exit. A grab that the kernel
   refuses ends the start (`input: touch-exclusive: EVIOCGRAB ... refused`), which is a return like any exit.
 - Nothing else of xnuhost changes: the bridges, the CPU placement, the RAM, the display are the session's. The mode's
-  other parts are the fork's (its stops of Android's services, the CPU cap from the cell at 50 C, the chord and the
-  in-place return, the restart only where that cannot work: [oneos/interface.md](../oneos/interface.md) 4a); xnuhost
+  other parts are the fork's (its stops of Android's services, the independent case and battery CPU caps, the chord
+  and the in-place return, the restart only where that cannot work: [oneos/interface.md](../oneos/interface.md) 4a); xnuhost
   has nothing of them to put back. The RAM the stops free is in `MemAvailable` when xnuhost starts (the switch waits
   for each to end first), so `ram=auto` (2.2) gives the guest its share of it with no setting of its own; the
   headroom (`ram-session-reserve`) stays the measured one (below, "The RAM").
+
+  The runtime switch applies the stricter of these two `scaling_max_freq` caps. The reversible case cap uses the
+  Samsung `lrp` case sensor (or the board thermistor fallback): 45/47/50 C selects 80/65/50 % of each saved CPU
+  policy's top. The case level cools down one step after 3 consecutive readings at least 2 C below that level's
+  threshold. An unreadable or invalid sample resets the recovery streak without relaxing the cap. The independent battery cap retains 50/52/55 C at 80/60/60 % and its existing 2 C / 3-sample recovery
+  for levels 1-2; **battery level 3 alone** requests `session/return.request` and holds its 60 % cap until return.
+  A case-only level 3 is reversible and never requests return; if both caps are active,
+  the lower percentage applies (for example, case level 3 caps at 50 % while battery level 3 still requests return
+  with its own 60 % cap). The switch writes only CPU `scaling_max_freq`, bounded by the saved top and hardware
+  minimum; it does not write thermal, GPU, or power nodes.
 
 `xnuhost --host-info [--host-device ...] [--host-props FILE] [--config FILE]` prints one line and exits 0 (2 for a
 `host-device=` that names no row), without an image: `host-info: device=galaxy-s24-ultra takeover=yes (matched by
