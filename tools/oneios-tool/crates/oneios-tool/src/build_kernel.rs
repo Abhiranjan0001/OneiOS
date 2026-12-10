@@ -152,8 +152,11 @@ fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
         return Err("X18 rewriting is only supported by kernel/prelink/build.sh".into());
     }
 
-    let name =
-        if os.starts_with("ipados-") { format!("{}-ipados-{build}", args.out) } else { format!("{}-{build}", args.out) };
+    let name = if os.starts_with("ipados-") {
+        format!("{}-ipados-{build}", args.out)
+    } else {
+        format!("{}-{build}", args.out)
+    };
     let output = root.join("out/kernel");
     fs::create_dir_all(&output).map_err(|e| format!("{}: {e}", output.display()))?;
     // Bootstrap stages profiles and patches in a shared pinned source checkout.

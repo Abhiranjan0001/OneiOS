@@ -53,7 +53,11 @@ pub fn os_target(board: &str) -> &'static str {
     };
     let Some((_, rhs)) = line.split_once('=') else { return "v54" };
     let profile = rhs.trim().trim_matches('"');
-    if profile.starts_with("ipados-") { "j820" } else { "v54" }
+    if profile.starts_with("ipados-") {
+        "j820"
+    } else {
+        "v54"
+    }
 }
 
 impl Ctx {
@@ -78,8 +82,9 @@ impl Ctx {
         let board_path = device.join("board.toml");
         let board =
             std::fs::read_to_string(&board_path).with_context(|| format!("{name}: {}", board_path.display()))?;
-        let build = os_build(&board)
-            .ok_or_else(|| anyhow!("{name}: {} has no os_profile = \"<os>-<version>-<build>\"", board_path.display()))?;
+        let build = os_build(&board).ok_or_else(|| {
+            anyhow!("{name}: {} has no os_profile = \"<os>-<version>-<build>\"", board_path.display())
+        })?;
         let target = os_target(&board);
         Ok(Ctx { name, tree, repo, repo_from_env: from_env.is_some(), records, build, target })
     }
