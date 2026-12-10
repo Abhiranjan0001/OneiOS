@@ -232,6 +232,7 @@ pub struct Machine {
     /// device-imei in /baseband; libMobileGestalt names both `IODeviceTree:/baseband` and `device-imei`). The node
     /// holds only this property (no compatible: nothing matches it). None: no /baseband, as before.
     pub imei: Option<String>,
+    pub native_cellular: bool,
     /// /product udid-version (24A446 V54's is 2: MobileGestalt's UniqueDeviceID is then CHIPID-ECID; without it adid
     /// and MobileGestaltHelper log `missing value for property udid-version`). None: no property, as before.
     pub udid_version: Option<u32>,
@@ -333,6 +334,7 @@ impl Default for Machine {
             serial_number: None,
             mlb_serial_number: None,
             imei: None,
+            native_cellular: false,
             udid_version: None,
             model_number: None,
             production_fuses: false,
@@ -866,6 +868,13 @@ impl Machine {
         };
         self.product(root.add("product"), id_product, cameras);
         // xnuhost's identity-imei=: /baseband device-imei only (the node an iPhone keeps its IMEI in).
+        if self.native_cellular {
+            let bb = root.add("baseband");
+            bb.put_str("compatible", "baseband,n41");
+            bb.put_str("device_type", "baseband");
+            bb.put_u32("class", 3);
+            bb.put_u32("imeisv", 13);
+        }
         if let Some(p) = self.imei.as_deref().and_then(imei_property) {
             root.add("baseband").put("device-imei", p);
         }

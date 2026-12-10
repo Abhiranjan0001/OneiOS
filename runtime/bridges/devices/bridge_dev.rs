@@ -3,6 +3,7 @@
 //! Messages from the guest are dispatched to the haptic, Bluetooth, brightness, battery and thermal bridges; messages
 //! for the guest wait in a backlog until it has posted a buffer.
 
+use crate::baseband::backend::Backend as Cellular;
 use crate::battery::{self, Battery};
 use crate::brightness::{AlsSample, Bright};
 use crate::bt::hci::{self, Hci, HciState, RxFn, StateFn};
@@ -152,6 +153,7 @@ pub struct BridgeDevice {
     config: BridgeConfig,
     hci: RefCell<Option<Arc<Hci>>>,
     backlog: RefCell<VecDeque<Vec<u8>>>,
+    cellular: RefCell<Option<Arc<Cellular>>>,
     dropped: Cell<u64>,
     generation: Cell<u64>,
     me: RefCell<Weak<Virtio<BridgeDevice>>>,
@@ -179,7 +181,10 @@ impl BridgeDevice {
 
 /// A message for the guest: into the backlog, then as many as there are buffers.
 fn to_guest(dev: &Virtio<BridgeDevice>, channel: u16, kind: u16, payload: &[u8]) {
-    let s = dev.lock();
+    enqueue(&dev.lock(), dev, channel, kind, payload);
+}
+
+fn enqueue(s: &BridgeDevice, dev: &Virtio<BridgeDevice>, channel: u16, kind: u16, payload: &[u8]) {
     if payload.len() > OB_MAX_PAYLOAD as usize {
         s.dropped.set(s.dropped.get() + 1);
         return;
@@ -285,7 +290,8 @@ impl BridgeDevice {
             | bit(c.battery.is_some(), OB_CH_BATTERY)
             | bit(c.thermal.is_some(), OB_CH_THERMAL)
             | bit(c.keystore.as_ref().is_some_and(Endpoint::ready), OB_CH_KEYSTORE)
-            | bit(c.oslog.is_some(), OB_CH_OSLOG);
+            | bit(c.oslog.is_some(), OB_CH_OSLOG)
+            | bit(self.cellular.borrow().is_some(), OB_CH_BASEBAND);
         let reply = if c.haptic.as_ref().is_some_and(|h| h.impacts_available()) {
             ObCtlHelloExt { version: OB_PROTO_VERSION, channels, features: OB_FEAT_HAPTIC_IMPACT }.to_bytes()
         } else {
@@ -435,6 +441,11 @@ impl BridgeDevice {
     fn dispatch(&self, dev: &Virtio<BridgeDevice>, h: &ObHeader, payload: &[u8]) {
         match h.channel {
             OB_CH_CONTROL if h.kind == OB_CTL_HELLO => self.hello(dev),
+            OB_CH_BASEBAND => {
+                if let Some(c) = self.cellular.borrow().as_ref() {
+                    c.push(h.kind, payload);
+                }
+            }
             OB_CH_HAPTIC => self.haptic(h, payload),
             OB_CH_HCI => self.hci(dev, h, payload),
             OB_CH_BRIGHTNESS => self.brightness(dev, h, payload),
@@ -504,6 +515,9 @@ impl Device for BridgeDevice {
     }
 
     fn reset(&self, _dev: &Virtio<Self>) {
+        if let Some(c) = self.cellular.borrow().as_ref() {
+            c.reset();
+        }
         self.backlog.borrow_mut().clear();
         self.generation.set(self.generation.get().wrapping_add(1));
         if let Some(h) = &self.config.haptic {
@@ -536,6 +550,7 @@ pub fn create(base: u64, spi: u32, config: BridgeConfig) -> Option<Arc<Virtio<Br
         config,
         hci: RefCell::new(None),
         backlog: RefCell::new(VecDeque::new()),
+        cellular: RefCell::new(None),
         dropped: Cell::new(0),
         generation: Cell::new(0),
         me: RefCell::new(Weak::new()),
@@ -573,4 +588,22 @@ impl BridgeDevice {
     pub fn dropped(&self) -> u64 {
         self.dropped.get()
     }
+}
+
+/// Register before the guest receives its hello. The session owns shutdown, outside the device lock.
+pub fn enable_cellular(dev: &Arc<Virtio<BridgeDevice>>, simulated: bool) -> std::io::Result<Arc<Cellular>> {
+    let weak = Arc::downgrade(dev);
+    let cellular = Arc::new(Cellular::start(
+        simulated,
+        Box::new(move |generation, kind, bytes| {
+            if let Some(dev) = weak.upgrade() {
+                let guard = dev.lock();
+                if guard.cellular.borrow().as_ref().is_some_and(|cellular| cellular.current(generation)) {
+                    enqueue(&guard, &dev, OB_CH_BASEBAND, kind, bytes);
+                }
+            }
+        }),
+    )?);
+    dev.lock().cellular.replace(Some(cellular.clone()));
+    Ok(cellular)
 }

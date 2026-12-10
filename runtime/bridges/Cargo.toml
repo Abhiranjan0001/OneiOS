@@ -67,3 +67,6 @@ path = "tools/wifictl.rs"
 [[bin]]
 name = "sensorctl"
 path = "tools/sensorctl.rs"
+
+[build-dependencies]
+cc = "1"

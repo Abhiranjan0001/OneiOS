@@ -3,6 +3,8 @@
 
 /// Sound.
 pub mod audio;
+/// Native cellular bridge components.
+pub mod baseband;
 /// The battery.
 pub mod battery;
 /// The backlight and the light sensor.
