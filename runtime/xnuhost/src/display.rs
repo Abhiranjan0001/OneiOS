@@ -4441,6 +4441,15 @@ impl DamageTrack {
         changed_tiles(&self.baseline, &self.scratch, self.tiles_x, self.tiles_y, DAMAGE_TILE, self.w, self.h)
     }
 
+    /// A fallback can invalidate even a matching tile baseline while the copy worker hashes.
+    fn damage_at_epoch(&self, epoch: u64, candidate: DamageSet, full: DamageSet) -> DamageSet {
+        if self.valid && self.epoch == epoch {
+            candidate
+        } else {
+            full
+        }
+    }
+
     /// This frame is on the panel now (or is the one its buffer will show next): it becomes the baseline.
     fn commit(&mut self, epoch: u64) {
         self.baseline.copy_from_slice(&self.scratch);
@@ -4637,14 +4646,9 @@ fn drm_copy_main() {
             }
             continue;
         }
-        // What of the frame actually changed since the one on the panel. The guest's rectangle is the fallback: a
-        // frame of another size, one whose tiles cannot be read, or one that follows a sync (2D/Camera) frame.
-        let mut damage = DamageSet::full(d.frame.width, d.frame.height);
-        let mut skip = false;
+        let full = DamageSet::full(d.frame.width, d.frame.height);
+        let mut candidate = full;
         let mut hashed = false;
-        // Writers that bypass the tile baseline (`drm_sync_frame`) bump this; the epoch is read under drm_write so a
-        // sync frame cannot slip between the comparison and the copy.
-        let epoch = lock_drm(m).damage_epoch;
         let trackable =
             job.size == (d.frame.width, d.frame.height) && u64::from(job.stride) >= u64::from(job.size.0) * 4;
         if trackable {
@@ -4658,16 +4662,21 @@ fn drm_copy_main() {
                 DAMAGE_TILE,
                 &mut track.scratch,
             );
-            if same_geometry && track.valid && track.epoch == epoch && hashed {
-                damage = track.diff();
-                skip = damage.is_empty();
+            if same_geometry && track.valid && hashed {
+                candidate = track.diff();
             }
         } else {
             // Not the frame the tile grid describes (another resolution, a stride that cannot hold it): copy it all
             // and start the baseline over with the next frame of this size.
             track.invalidate();
         }
-        if skip {
+        // Read the epoch after hashing: the flip thread can switch to DIRTYFB and mark the front buffer stale
+        // without taking drm_write. A stale baseline must force a full repair, even for identical pixels.
+        let (epoch, damage) = {
+            let drm = lock_drm(m);
+            (drm.damage_epoch, track.damage_at_epoch(drm.damage_epoch, candidate, full))
+        };
+        if damage.is_empty() {
             // Nothing on the panel changes: no copy, no KMS commit, no dma-buf framebuffer made. The guest's flush is
             // still answered, and the flush is still counted (with no bytes copied).
             skipped += 1;

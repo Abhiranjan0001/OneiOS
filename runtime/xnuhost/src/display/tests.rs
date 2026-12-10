@@ -468,6 +468,22 @@ fn damage_track_skips_unchanged_and_marks_changed_tiles() {
     assert!(!t.prepare(720, 1560, 720 * 4 - 4));
 }
 
+#[test]
+fn damage_track_rejects_tiles_after_fallback_during_hash() {
+    let mut track = DamageTrack::new();
+    assert!(!track.prepare(128, 64, 512));
+    track.commit(4);
+    let full = DamageSet::full(128, 64);
+    let identical = track.diff();
+    assert!(track.damage_at_epoch(4, identical, full).is_empty());
+    assert_eq!(track.damage_at_epoch(5, identical, full).rects(), full.rects());
+
+    track.scratch[1] = 1;
+    let partial = track.diff();
+    assert_eq!(track.damage_at_epoch(4, partial, full).rects(), &[(64, 0, 64, 64)]);
+    assert_eq!(track.damage_at_epoch(5, partial, full).rects(), full.rects());
+}
+
 /// The KMS buffers (2026-11-28): a frame is written into a buffer neither on the panel nor the target of the flip in
 /// flight, flipped at once when no flip is in flight, else kept as ready for the flip thread, and a newer frame
 /// written while one is ready replaces it; the first copy into each buffer is the whole frame, then each copies its
