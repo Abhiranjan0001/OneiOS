@@ -2876,8 +2876,9 @@ the registry (`OneiOSFairPlayDeviceId`, `OneiOSFairPlayDeviceType(Model)` etc.).
   because the `/arm-io` nubs are not registered yet then [U]), so every phone had the same root. It now reads `oneios,volume-uuid` and `oneios,sha256` from the
   device-tree plane's `/arm-io/data-store` (`IORegistryEntry::fromPath(..., gIODTPlane)`, there from `InitIOKit`)
   first, the service lookup second. `kernel/tests/host.sh` checks the order. Not booted: the proof is the start line
-  `device root derived from the Data store's identity`. (adid's Anisette does not use this service:
-  docs/userland.md 4c.)
+  `device root derived from the Data store's identity`. (adid's Anisette **does** use this service: it opens
+  FairPlayIOKit and calls selector 100, `docs/userland.md` 4c and the 2026-12-10 entry below; the earlier claim
+  here that it does not was corrected on 2026-12-10.)
 
 ## 0119-gpu-open-answer-as.patch (2026-12-03, the backboardd crash-loop hotfix)
 

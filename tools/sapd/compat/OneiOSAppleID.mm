@@ -265,32 +265,22 @@ static BOOL oneios_is_own_method(Class cls, Method method, SEL selector)
     return !superclass || method != class_getInstanceMethod(superclass, selector);
 }
 
-static BOOL oneios_type_is_bool(const char *type)
-{
-    return type && (!strcmp(type, "B") || !strcmp(type, "c"));
-}
-
-static BOOL oneios_type_is_integer(const char *type)
-{
-    return type && (!strcmp(type, "q") || !strcmp(type, "Q") || !strcmp(type, "l") || !strcmp(type, "L"));
-}
-
+/* The ABI check of every hook below: the decisions are OneiOSCompatLogic.h's, which the host tests cover
+ * (tools/sapd/compat/tests/test_compat_logic.c), so the phone and the host agree on what "BOOL", "INT" and
+ * "@" accept. An object argument may be a block (`@?`, a completion handler) and an integer may be any
+ * width: iOS 27.2.1 (24B156) declares AMSURLSession's signpostID `I` where earlier builds declare `Q`, and
+ * a completion handler `@?` where the shim was written against `@`. */
 static BOOL oneios_matches_signature(Method method, const char *expectedRet, const char *const *expectedArgs,
                                      unsigned argCount)
 {
     if (method_getNumberOfArguments(method) != argCount)
         return NO;
     char *ret = method_copyReturnType(method);
-    BOOL ok = ret && !strcmp(ret, expectedRet);
+    BOOL ok = oneios_type_matches_c(expectedRet, ret) ? YES : NO;
     free(ret);
     for (unsigned i = 0; ok && i < argCount; ++i) {
         char *arg = method_copyArgumentType(method, i);
-        if (!strcmp(expectedArgs[i], "BOOL"))
-            ok = oneios_type_is_bool(arg);
-        else if (!strcmp(expectedArgs[i], "INT"))
-            ok = oneios_type_is_integer(arg);
-        else
-            ok = arg && !strcmp(arg, expectedArgs[i]);
+        ok = oneios_type_matches_c(expectedArgs[i], arg) ? YES : NO;
         free(arg);
     }
     return ok;
@@ -1516,6 +1506,11 @@ static void oneios_store_attach_context(id task, id request)
         objc_setAssociatedObject(task, &oneios_store_context_key, context, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+/* The signpostID is passed through unchanged. The method's own width varies by build (`I` on iOS 27.2.1,
+ * `Q` on earlier ones), and this replacement reads it as the widest one: on arm64 an integer argument
+ * arrives in a register whose low 32 bits are the value a 32-bit parameter carries, and the original reads
+ * those same low bits back, so a narrower declared width does not change what the caller sees. The hook
+ * never uses the value itself. */
 static id oneios_ams_data_task_signpost(id self, SEL selector, id request, unsigned long long signpostID,
                                         id completionHandler)
 {
@@ -1785,6 +1780,25 @@ static id oneios_store_protocol_decode(id self, SEL selector, id mutableData, id
     return decoded;
 }
 
+// One hook of an activator, tried whatever the others did. A selector whose ABI this build does not have must
+// not keep the remaining hooks of the same activator from being installed: iOS 27.2.1 (24B156) changed three of
+// them, and the old chain (the next hook only when the previous one succeeded) left the rest unhooked after the
+// first refusal. The activator reports the first refusal; every hook that fits is installed.
+static BOOL oneios_try_hook(BOOL *allOk, NSError **first, Class target, const char *selectorName,
+                            const char *expectedRet, const char *const *expectedArgs, unsigned argCount,
+                            IMP replacement, IMP *originalOut, BOOL *hookedFlag, NSString *label)
+{
+    NSError *one = nil;
+    BOOL hooked = oneios_replace_method(target, selectorName, expectedRet, expectedArgs, argCount, replacement,
+                                        originalOut, hookedFlag, label, &one);
+    if (!hooked) {
+        *allOk = NO;
+        if (*first == nil)
+            *first = one;
+    }
+    return hooked;
+}
+
 BOOL oneios_appleid_activate_store_signing(Class ssvFairPlaySAPSession, NSError **error)
 {
     if (!ssvFairPlaySAPSession)
@@ -1792,19 +1806,19 @@ BOOL oneios_appleid_activate_store_signing(Class ssvFairPlaySAPSession, NSError 
     static const char *const kSignatureArgs[] = {"@", ":", "@", "^@"};
     static const char *const kCompletionArgs[] = {"@", ":", "@", "@"};
     os_unfair_lock_lock(&oneios_appleid_lock);
-    BOOL ok = oneios_replace_method(
-        ssvFairPlaySAPSession, "signatureWithData:error:", "@", kSignatureArgs,
-        sizeof(kSignatureArgs) / sizeof(kSignatureArgs[0]), reinterpret_cast<IMP>(oneios_ssv_signature_with_data),
-        &oneios_original_ssv_signature_with_data, &oneios_ssv_signature_with_data_hooked,
-        @"-[SSVFairPlaySAPSession signatureWithData:error:]", error);
-    if (ok) {
-        ok = oneios_replace_method(
-            ssvFairPlaySAPSession, "signData:completionBlock:", "v", kCompletionArgs,
-            sizeof(kCompletionArgs) / sizeof(kCompletionArgs[0]),
-            reinterpret_cast<IMP>(oneios_ssv_sign_data_completion), &oneios_original_ssv_sign_data_completion,
-            &oneios_ssv_sign_data_completion_hooked, @"-[SSVFairPlaySAPSession signData:completionBlock:]", error);
-    }
+    BOOL ok = YES;
+    NSError *first = nil;
+    oneios_try_hook(&ok, &first, ssvFairPlaySAPSession, "signatureWithData:error:", "@", kSignatureArgs,
+                    sizeof(kSignatureArgs) / sizeof(kSignatureArgs[0]),
+                    reinterpret_cast<IMP>(oneios_ssv_signature_with_data), &oneios_original_ssv_signature_with_data,
+                    &oneios_ssv_signature_with_data_hooked, @"-[SSVFairPlaySAPSession signatureWithData:error:]");
+    oneios_try_hook(&ok, &first, ssvFairPlaySAPSession, "signData:completionBlock:", "v", kCompletionArgs,
+                    sizeof(kCompletionArgs) / sizeof(kCompletionArgs[0]),
+                    reinterpret_cast<IMP>(oneios_ssv_sign_data_completion), &oneios_original_ssv_sign_data_completion,
+                    &oneios_ssv_sign_data_completion_hooked, @"-[SSVFairPlaySAPSession signData:completionBlock:]");
     os_unfair_lock_unlock(&oneios_appleid_lock);
+    if (!ok && error)
+        *error = first;
     return ok;
 }
 
@@ -1816,27 +1830,25 @@ BOOL oneios_appleid_activate_store_user_agent(Class amsURLSession, NSError **err
     static const char *const kDataTaskCompletionArgs[] = {"@", ":", "@", "@"};
     static const char *const kDataTaskSignpostArgs[] = {"@", ":", "@", "INT", "@"};
     os_unfair_lock_lock(&oneios_appleid_lock);
-    BOOL ok = oneios_replace_method(
-        amsURLSession, "dataTaskWithRequest:signpostID:completionHandler:", "@", kDataTaskSignpostArgs,
-        sizeof(kDataTaskSignpostArgs) / sizeof(kDataTaskSignpostArgs[0]),
-        reinterpret_cast<IMP>(oneios_ams_data_task_signpost), &oneios_original_ams_data_task_signpost,
-        &oneios_ams_data_task_signpost_hooked, @"-[AMSURLSession dataTaskWithRequest:signpostID:completionHandler:]",
-        error);
-    if (ok) {
-        ok = oneios_replace_method(
-            amsURLSession, "dataTaskWithRequest:completionHandler:", "@", kDataTaskCompletionArgs,
-            sizeof(kDataTaskCompletionArgs) / sizeof(kDataTaskCompletionArgs[0]),
-            reinterpret_cast<IMP>(oneios_ams_data_task_completion), &oneios_original_ams_data_task_completion,
-            &oneios_ams_data_task_completion_hooked, @"-[AMSURLSession dataTaskWithRequest:completionHandler:]",
-            error);
-    }
-    if (ok) {
-        ok = oneios_replace_method(amsURLSession, "dataTaskWithRequest:", "@", kDataTaskArgs,
-                                   sizeof(kDataTaskArgs) / sizeof(kDataTaskArgs[0]),
-                                   reinterpret_cast<IMP>(oneios_ams_data_task), &oneios_original_ams_data_task,
-                                   &oneios_ams_data_task_hooked, @"-[AMSURLSession dataTaskWithRequest:]", error);
-    }
+    BOOL ok = YES;
+    NSError *first = nil;
+    oneios_try_hook(&ok, &first, amsURLSession, "dataTaskWithRequest:signpostID:completionHandler:", "@",
+                    kDataTaskSignpostArgs, sizeof(kDataTaskSignpostArgs) / sizeof(kDataTaskSignpostArgs[0]),
+                    reinterpret_cast<IMP>(oneios_ams_data_task_signpost), &oneios_original_ams_data_task_signpost,
+                    &oneios_ams_data_task_signpost_hooked,
+                    @"-[AMSURLSession dataTaskWithRequest:signpostID:completionHandler:]");
+    oneios_try_hook(&ok, &first, amsURLSession, "dataTaskWithRequest:completionHandler:", "@",
+                    kDataTaskCompletionArgs, sizeof(kDataTaskCompletionArgs) / sizeof(kDataTaskCompletionArgs[0]),
+                    reinterpret_cast<IMP>(oneios_ams_data_task_completion), &oneios_original_ams_data_task_completion,
+                    &oneios_ams_data_task_completion_hooked,
+                    @"-[AMSURLSession dataTaskWithRequest:completionHandler:]");
+    oneios_try_hook(&ok, &first, amsURLSession, "dataTaskWithRequest:", "@", kDataTaskArgs,
+                    sizeof(kDataTaskArgs) / sizeof(kDataTaskArgs[0]), reinterpret_cast<IMP>(oneios_ams_data_task),
+                    &oneios_original_ams_data_task, &oneios_ams_data_task_hooked,
+                    @"-[AMSURLSession dataTaskWithRequest:]");
     os_unfair_lock_unlock(&oneios_appleid_lock);
+    if (!ok && error)
+        *error = first;
     return ok;
 }
 
@@ -1889,32 +1901,37 @@ BOOL oneios_appleid_activate_reverse_push(Class purchaseProtocolHandler, Class u
     if (!purchaseProtocolHandler && !urlRequestProperties)
         return YES;
     static const char *const kGetterArgs[] = {"@", ":"};
+    /* +[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:] is a class method with the task
+     * argument: (Class self, SEL _cmd, id task). The 2-argument getter table made it "Unexpected ABI" on
+     * iOS 27.2.1 (24B156), where the method really carries three arguments. */
+    static const char *const kTaskArgs[] = {"@", ":", "@"};
     static const char *const kSetterTypeArgs[] = {"@", ":", "INT"};
     os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = YES;
+    NSError *first = nil;
     if (purchaseProtocolHandler) {
-        ok = oneios_replace_method(
-            object_getClass(purchaseProtocolHandler), "reversePushSamplingPercentageForTask:", "d", kGetterArgs,
-            sizeof(kGetterArgs) / sizeof(kGetterArgs[0]),
-            reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage),
-            &oneios_original_reverse_push_sampling_percentage, &oneios_reverse_push_sampling_percentage_hooked,
-            @"+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]", error);
+        oneios_try_hook(&ok, &first, object_getClass(purchaseProtocolHandler),
+                        "reversePushSamplingPercentageForTask:", "d", kTaskArgs,
+                        sizeof(kTaskArgs) / sizeof(kTaskArgs[0]),
+                        reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage),
+                        &oneios_original_reverse_push_sampling_percentage,
+                        &oneios_reverse_push_sampling_percentage_hooked,
+                        @"+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]");
     }
-    if (ok && urlRequestProperties) {
-        ok = oneios_replace_method(urlRequestProperties, "setReversePushType:", "v", kSetterTypeArgs,
-                                   sizeof(kSetterTypeArgs) / sizeof(kSetterTypeArgs[0]),
-                                   reinterpret_cast<IMP>(oneios_set_reverse_push_type),
-                                   &oneios_original_set_reverse_push_type, &oneios_set_reverse_push_type_hooked,
-                                   @"-[AMSURLRequestProperties setReversePushType:]", error);
-        if (ok) {
-            ok = oneios_replace_method(urlRequestProperties, "reversePushType", "q", kGetterArgs,
-                                       sizeof(kGetterArgs) / sizeof(kGetterArgs[0]),
-                                       reinterpret_cast<IMP>(oneios_reverse_push_type),
-                                       &oneios_original_reverse_push_type, &oneios_reverse_push_type_hooked,
-                                       @"-[AMSURLRequestProperties reversePushType]", error);
-        }
+    if (urlRequestProperties) {
+        oneios_try_hook(&ok, &first, urlRequestProperties, "setReversePushType:", "v", kSetterTypeArgs,
+                        sizeof(kSetterTypeArgs) / sizeof(kSetterTypeArgs[0]),
+                        reinterpret_cast<IMP>(oneios_set_reverse_push_type),
+                        &oneios_original_set_reverse_push_type, &oneios_set_reverse_push_type_hooked,
+                        @"-[AMSURLRequestProperties setReversePushType:]");
+        oneios_try_hook(&ok, &first, urlRequestProperties, "reversePushType", "q", kGetterArgs,
+                        sizeof(kGetterArgs) / sizeof(kGetterArgs[0]),
+                        reinterpret_cast<IMP>(oneios_reverse_push_type), &oneios_original_reverse_push_type,
+                        &oneios_reverse_push_type_hooked, @"-[AMSURLRequestProperties reversePushType]");
     }
     os_unfair_lock_unlock(&oneios_appleid_lock);
+    if (!ok && error)
+        *error = first;
     return ok;
 }
 

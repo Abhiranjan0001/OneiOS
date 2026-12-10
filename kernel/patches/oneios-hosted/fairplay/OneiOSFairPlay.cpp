@@ -239,6 +239,12 @@ volatile uint32_t gSelectorCount[kMaxSelector];
 volatile uint32_t gSelectorLogged[kMaxSelector];                  // 1 the first call was logged, 2 its first failure too
 constexpr uint32_t kMaxHighSelectorLogs = 64;
 volatile uint32_t gHighSelectorLogged;
+// Why a selector-21 frame was refused (an empty input, a mode byte above 1, or a scope length above 64 or past
+// the frame): a bounded number of lines per boot, with the frame's length and its first two words, so a boot log
+// says which check fired and what the frame's head was. Nothing else records it, and a real Apple frame starts
+// with three words and a 20-byte header, so neither byte is what the OneiOS [mode][scope] shape expects.
+volatile uint32_t gScopedRefusals;
+constexpr uint32_t kScopedRefusalLogs = 8;
 char gModel[kDeviceTypeModelLen];
 bool gModelValid;
 
@@ -877,6 +883,19 @@ IOReturn fairplayProvision(IOExternalMethodArguments *args)
 //   with kFairPlayUnsupported (0xe00002c7) — zero DRM bypass, never faking Apple hardware crypto.
 //   (Similarly, selector 40 from fairplaydeviceidentityd is a 32-byte user-buffer IOMemoryDescriptor crypto
 //   RPC and stays refused with 0xe00002c7, now deduplicated once per boot under kMaxSelector = 48.)
+// The reason a selector-21 frame was refused, with the frame's length and head. Reads nothing past the frame
+// (the two words are copied only when the frame holds them), and stays bounded per boot.
+void logScopedRefusal(const char *why, const uint8_t *in, size_t len)
+{
+    uint32_t n = __atomic_add_fetch(&gScopedRefusals, 1, __ATOMIC_RELAXED);
+    if (n > kScopedRefusalLogs) return;
+    uint32_t w0 = 0, w1 = 0;
+    if (len >= 4) memcpy(&w0, in, 4);
+    if (len >= 8) memcpy(&w1, in + 4, 4);
+    IOLog("oneios-fairplay: selector 21 refused: %s (len=%u in[0]=%u in[1]=%u head=%08x %08x)\n", why,
+          (unsigned)len, len > 0 ? in[0] : 0u, len > 1 ? in[1] : 0u, w0, w1);
+}
+
 IOReturn fairplayScopedSign(IOExternalMethodArguments *args)
 {
     if (oneios_fairplay_stage != 3) return kFairPlayUnsupported;
@@ -884,15 +903,27 @@ IOReturn fairplayScopedSign(IOExternalMethodArguments *args)
     size_t len = 0;
     IOReturn rc = readInput(args, in, sizeof in, &len);
     if (rc != kIOReturnSuccess) { memset(in, 0, sizeof in); return rc; }
-    if (len < 1) { memset(in, 0, sizeof in); return kFairPlayUnsupported; }   // the mode byte is required
+    if (len < 1) {                                                   // the mode byte is required
+        logScopedRefusal("no input", in, len);
+        memset(in, 0, sizeof in);
+        return kFairPlayUnsupported;
+    }
     const uint32_t mode = in[0];
-    if (mode > kScopedMaxMode) { memset(in, 0, sizeof in); return kFairPlayUnsupported; }  // only 0 basic, 1 full
+    if (mode > kScopedMaxMode) {                                    // only 0 basic, 1 full
+        logScopedRefusal("mode byte above 1 (not a OneiOS [mode][scope] frame)", in, len);
+        memset(in, 0, sizeof in);
+        return kFairPlayUnsupported;
+    }
     size_t pos = 1;
     uint8_t label[kScopedMaxScope];
     size_t labelLen = 0;
     if (pos < len) {
         labelLen = in[pos++];
-        if (labelLen > kScopedMaxScope || labelLen > len - pos) { memset(in, 0, sizeof in); return kFairPlayUnsupported; }
+        if (labelLen > kScopedMaxScope || labelLen > len - pos) {
+            logScopedRefusal("scope length above 64 or past the frame (not a OneiOS [mode][scope] frame)", in, len);
+            memset(in, 0, sizeof in);
+            return kFairPlayUnsupported;
+        }
         if (labelLen) memcpy(label, in + pos, labelLen);
         pos += labelLen;
     }

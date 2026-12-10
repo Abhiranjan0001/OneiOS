@@ -194,6 +194,18 @@ and staged into the same NGPUADD2 addon under `addons/` (union-mounted at `/Syst
 Each shim is injected automatically when its dylib is present in `/System/Library/Extensions/` unless disabled via
 `boot-args-add=oneios-appleid-compat=0`:
 
+Every hook checks the method's real type encoding before it replaces anything and refuses with
+`Unexpected <hook> ABI` rather than hooking a method it does not understand (`oneios_matches_signature`, whose
+decisions are the host-tested `oneios_type_matches_c` in `OneiOSCompatLogic.h`): `BOOL` accepts `B` and `c`,
+`INT` accepts every integer width (`c C s S i I l L q Q`), an expected object accepts `@` and a block `@?`, and
+everything else must match byte for byte. An iOS 27.2.1 (24B156) boot showed three shapes the earlier, narrower
+check refused: `-[AMSURLSession dataTaskWithRequest:signpostID:completionHandler:]` declares its signpostID `I`
+and its completion handler `@?`, `-[SSVFairPlaySAPSession signData:completionBlock:]` declares its block `@?`,
+and `+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]` carries three arguments (class,
+selector, task). Fixed on 2026-12-10; the hooks are still not phone-proven on 24B156. Every hook of an activator
+is tried whatever the others did (`oneios_try_hook`): a selector whose ABI a build does not have no longer keeps
+the remaining hooks of the same activator from being installed, and the activator reports the first refusal.
+
 - `/System/Library/Extensions/liboneios-appleid.dylib` (`tools/sapd/compat/OneiOSAppleID.mm`) -> `akd`, `accountsd`,
   `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore` (colon-joined as
   `libhakios-mescal.dylib:/System/Library/Extensions/liboneios-appleid.dylib` when `sapd` is also active):
@@ -313,7 +325,9 @@ addon).** Verified live on the phone:
      `(in=32 out=32)` (~35x `0xe00002c7`). `OneiOSFairPlay.cpp` now answers 4-byte wire queries on selectors 22/23
      alongside the full 104/24-byte structs (verified `0x0` in boot 13), keeps hardware-keyed selectors 21 (`in=552`)
      and 40 (`in=32`) honestly refused (`0xe00002c7`, zero DRM bypass), and raises `kMaxSelector` to 48 to deduplicate
-     selector 40 logs.
+     selector 40 logs. Since 2026-12-10 a refused selector-21 frame also prints why, a bounded number of times per
+     boot: `oneios-fairplay: selector 21 refused: <reason> (len=<n> in[0]=<b0> in[1]=<b1> head=<w0> <w1>)`, so a boot
+     log says which check saw the frame and what its head was (kernel/patches/oneios-hosted/fairplay/README.md).
   2. When real `fairplayd.H2` returned from `main()` (~2–5 s after startup), dyld's `libSystemHelpers->exit()` bypassed
      `__DATA,__interpose` on `exit`/`_exit` and caused a 10.5 s respawn loop that left `com.apple.fairplayd.versioned`
      unserviced and stalled Apple Music's Radio tab. `fairplay_serve.c` now arms `atexit()` + `__attribute__((destructor))`

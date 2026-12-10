@@ -407,6 +407,32 @@ value. Two more things of ours are in the same log and are **not** fixed by this
   stages), so provisioning can complete; the honest boundary (no content key, no SEP) is unchanged. What a
   staged boot must show: `oneios-fairplay: selector 100 (provisioning (adid))` from `adid`, a `0x0` result, then
   `ADIProvisioningEnd` without `failed`. Not yet phone-booted.
+- **What the 2026-12-10 S25 Ultra boot (v0.1.72, 24B156, with the Apple ID shim's ABI fix) showed.** The shim's
+  hooks now install on 24B156 (no `Unexpected ABI` line), and `akd` reached `ADIProvisioningStart succeeded!`
+  with Apple's `Start provisioning response code: 200`. `adid` logged the same lines as the 2026-12-06 boots:
+  `Error A14: 2` (right after its own `container_system_path_for_identifier`), `Error A9: 0`,
+  `Error A4`/`A5`/`A25: 4294922244` (`-45052`), then `A26`, `A27 - 1`, `A28`, `A30`, `A30 - 0`, `A33` between the
+  start and the end. `akd` still ended `ADIProvisioningEnd failed. Error: -43004` with `AKAnisetteError Code=-8004`
+  and `AKUnderlyingADIErrors Code=-43004`. `fairplayd.H2` still got `selector 21 -> 0xe00002c7` and exited after
+  about 257 ms, which is shorter than any exit recorded with the bridge present (2.7 to 5.5 s); the fast-fail stub
+  of `tools/sapd/fairplay_serve.c` then serves `com.apple.fairplayd*` with `KERN_FAILURE`. The kernel line
+  `Failed to handle the new encryption key. Error 0xe00002d8` is Apple's stock XNU (`bsd/kern/sys_generic.c`, the
+  `kern.coredump_encryption_key` sysctl answering `kIOReturnNotReady` because no polled corefile is open): it is in
+  every earlier boot log of this tree, nothing of OneiOS is on that path, and it has nothing to do with FairPlay or
+  ADI. Three things follow for the next boot: **no log in this repository contains a selector-100 line**, so the
+  pulled ioslog must be searched for `oneios-fairplay: selector 100 (provisioning (adid)) from adid (in=144
+  out=144): 0x0` before the v0.1.72 answer can be called exercised; the repo's own next steps if `-43004` stays are
+  the system-container mapping (hosted 0129, opt-in `oneios-container-fix=1`, default `0`, host-tested only) and
+  `oneios-sysfail=containermanagerd_system,akd,adid`; and `AKAnisetteError Code=-8007` is not explained anywhere in
+  this repository (it appears only in boot logs, after an `-8004`/`-43004` pair). `A5`, `A9`, `A25`, `A28`, `A30` and
+  `A33` are likewise undocumented; only `A4`, `A6`, `A7`, `A14` and `A26`/`A27` are.
+  The pulled logs of that boot (`xnuhost-24B156-v0.1.72.log`, `oneios-v0.1.72-24B156-errors-bundle.txt`, S25 Ultra
+  SM-S938B, `boot-args-add: oneios-audio-curve=0 oneios-container-fix=1`, `identity-udid-version=2`) add three
+  facts. **adid never opened the FairPlay user client**: the bridge logged `user client opened ... from
+  fairplayd.H2`, from `fairplaydeviceidentityd` and from `lskdd` only, and no selector-100 line exists, so the
+  v0.1.72 answer was not exercised in that boot at all. **The system-container mapping was already on**
+  (`oneios-container-fix=1`), so `-43004` is not explained by it. **The shim's hooks installed**: no
+  `Unexpected ABI` line in the xnuhost log, and `akd` got as far as Apple's 200.
 
 **The profile.** Like a Hackintosh's SMBIOS: keys of the session config (`STAGE/config/xnuhost.conf`, docs/booter.md),
 each unset by default (then the tree is byte for byte the one of before, and so is MobileGestalt's cache identity),

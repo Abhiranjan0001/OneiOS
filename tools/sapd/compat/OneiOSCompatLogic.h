@@ -221,6 +221,44 @@ static inline int oneios_store_should_auto_download_stdq_c(int is_iap, int statu
     return pricing_parameters == NULL || pricing_parameters[0] == '\0' || strcmp(pricing_parameters, "STDQ") == 0;
 }
 
+/* --- Objective-C method type encodings: "is this the ABI the hook was written for?" --- */
+
+/* BOOL: `B` (the modern bool) or `c` (char, what older frameworks declare). */
+static inline int oneios_type_is_bool_c(const char *type)
+{
+    return type != NULL && (!strcmp(type, "B") || !strcmp(type, "c"));
+}
+
+/* Every integer encoding Apple's frameworks use for a count, an index, an id or a flag: char, short, int,
+ * long and long long, signed and unsigned (`c C s S i I l L q Q`). A hook that expects "INT" has to accept
+ * the width the framework really declares: AMSURLSession's signpostID is `I` on iOS 27.2.1 (24B156) where
+ * it is `Q` on the builds the shim was written against, and matching the width alone made the whole
+ * AMSURLSession hook fail with "Unexpected ABI" on a 24B156 boot. */
+static inline int oneios_type_is_integer_c(const char *type)
+{
+    return type != NULL && type[0] != '\0' && type[1] == '\0' && strchr("cCsSiIlLqQ", type[0]) != NULL;
+}
+
+/* Does a method's argument or return type `actual` satisfy what a hook expects (`expected`)?
+ *   "BOOL"  any bool encoding (above);
+ *   "INT"   any integer encoding (above);
+ *   "@"     an object: `@`, or a block `@?`. A completion handler is declared `@?`, and a hook that takes
+ *           an `id` parameter passes the block through unchanged, so both are the same hook;
+ *   else    the encoding itself, byte for byte (`:` for a selector, `^@` for an `NSError **`, `v`, `d`, `q`).
+ * A NULL `actual` (the runtime gave no type) never matches. */
+static inline int oneios_type_matches_c(const char *expected, const char *actual)
+{
+    if (expected == NULL || actual == NULL)
+        return 0;
+    if (!strcmp(expected, "BOOL"))
+        return oneios_type_is_bool_c(actual);
+    if (!strcmp(expected, "INT"))
+        return oneios_type_is_integer_c(actual);
+    if (!strcmp(expected, "@"))
+        return !strcmp(actual, "@") || !strcmp(actual, "@?");
+    return !strcmp(expected, actual);
+}
+
 #ifdef __cplusplus
 }
 #endif

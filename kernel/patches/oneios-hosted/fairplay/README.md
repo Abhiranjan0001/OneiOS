@@ -64,7 +64,12 @@ shapes:**
     `[u32 arg0][u32 arg1][u32 arg2][u8 hdr[20]][u8 payload[512]][u32 payloadLen@544 <= 512][i32 status@548]`
     dispatched into Apple's obfuscated FairPlay kernel engine (requiring Apple SEP/hardware keys). Non-OneiOS
     552-byte frames stay honestly refused with `0xe00002c7` (zero DRM bypass), while OneiOS's `[mode <= 1]`
-    scoped-identity sign stays intact.
+    scoped-identity sign stays intact. Since 2026-12-10 each refusal also prints why, a bounded number of times
+    per boot: `oneios-fairplay: selector 21 refused: <reason> (len=<n> in[0]=<b0> in[1]=<b1> head=<w0> <w1>)`
+    (`logScopedRefusal`; at most `kScopedRefusalLogs = 8` lines), so a boot log says which of the three checks
+    (no input, a mode byte above 1, a scope length above 64 or past the frame) saw the frame and what its head
+    was. Nothing else records that, and a real Apple frame's first two bytes are neither a mode nor a scope
+    length.
   - **Selector 40 `(in=32 out=32)`**: user-buffer `IOMemoryDescriptor` crypto RPC (`userAddr@8`, `bufSize@16`,
     `dataLen@20`, returning FairPlay error `-42028` on failure). Stays honestly refused with `0xe00002c7` (zero DRM
     bypass); raising `kMaxSelector` from 32 to 48 deduplicates its log line to once per boot instead of flooding
