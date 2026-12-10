@@ -897,7 +897,7 @@ impl Session {
                 fb_height,
                 config.touch_exclusive,
                 read_keys,
-                config.s24_wake_gesture(),
+                config.wants_native_touch_wake(),
             )
             .is_err()
             {
