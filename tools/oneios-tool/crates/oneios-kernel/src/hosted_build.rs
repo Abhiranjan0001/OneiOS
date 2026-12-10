@@ -267,7 +267,8 @@ fn archive_device(root: &Path, device: &Path) -> Result<()> {
 
 fn set_os_profile(board: &str, profile: &str) -> Result<String> {
     let replacement = format!("os_profile = \"{profile}\"");
-    let config_fragment = if profile.starts_with("ipados-") { "os:configs/ipados.config" } else { "os:configs/ios.config" };
+    let config_fragment =
+        if profile.starts_with("ipados-") { "os:configs/ipados.config" } else { "os:configs/ios.config" };
     let mut found = false;
     let mut lines = Vec::new();
     for line in board.lines() {
@@ -275,8 +276,9 @@ fn set_os_profile(board: &str, profile: &str) -> Result<String> {
             lines.push(replacement.clone());
             found = true;
         } else if line.trim_start().starts_with("config_fragments = ") {
-            let updated =
-                line.replace("os:configs/ios.config", config_fragment).replace("os:configs/ipados.config", config_fragment);
+            let updated = line
+                .replace("os:configs/ios.config", config_fragment)
+                .replace("os:configs/ipados.config", config_fragment);
             lines.push(updated);
         } else {
             lines.push(line.to_owned());

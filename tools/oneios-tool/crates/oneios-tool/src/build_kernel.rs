@@ -49,7 +49,14 @@ fn text(path: &Path) -> Result<&str, String> {
     path.to_str().ok_or_else(|| format!("path is not UTF-8: {}", path.display()))
 }
 
-fn prepare_inputs(root: &Path, build: &str, os: &str, profile: &str, pin: &str, jobs: usize) -> Result<PathBuf, String> {
+fn prepare_inputs(
+    root: &Path,
+    build: &str,
+    os: &str,
+    profile: &str,
+    pin: &str,
+    jobs: usize,
+) -> Result<PathBuf, String> {
     let inputs_dir = if os.starts_with("ipados-") { format!("ipados-{build}") } else { build.to_string() };
     let out = root.join("out/kernel-inputs").join(&inputs_dir);
     let cache = out.join("kernelcache.macho");
@@ -145,7 +152,8 @@ fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
         return Err("X18 rewriting is only supported by kernel/prelink/build.sh".into());
     }
 
-    let name = if os.starts_with("ipados-") { format!("{}-ipados-{build}", args.out) } else { format!("{}-{build}", args.out) };
+    let name =
+        if os.starts_with("ipados-") { format!("{}-ipados-{build}", args.out) } else { format!("{}-{build}", args.out) };
     let output = root.join("out/kernel");
     fs::create_dir_all(&output).map_err(|e| format!("{}: {e}", output.display()))?;
     // Bootstrap stages profiles and patches in a shared pinned source checkout.

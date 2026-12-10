@@ -987,8 +987,8 @@ impl Session {
             machine.model = Some("iPhone18,2".into());
             machine.target_type = Some("V54".into()); // its board: iOS finds com.apple.jetsamproperties.V54.plist by it
         }
-                                                  // The cameras iOS is told about (the loader's /arm-io/isp and /product/camera): the roles the helper lists;
-                                                  // with them cameracaptured's owner-hide-vmm and /product unique-model (camera-vm=, camera-model=).
+        // The cameras iOS is told about (the loader's /arm-io/isp and /product/camera): the roles the helper lists;
+        // with them cameracaptured's owner-hide-vmm and /product unique-model (camera-vm=, camera-model=).
         self.bridges.describe_cameras(config, &mut machine);
         // iOS 16.5 (20F66) finds its product by /product product-id (the iPhone X's) and shows the root's serial-number:
         // without them bluetoothd had no chip and crashed every 10 s, and About had no model name and no serial
