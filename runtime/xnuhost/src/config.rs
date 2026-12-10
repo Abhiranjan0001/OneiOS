@@ -641,6 +641,7 @@ const GIVEN_KEYS: &[&str] = &[
     "ios16-fixup",
     "display-direct",
     "touch-exclusive",
+    "touch-wake-gesture",
     "session-mode",
     "takeover-stops",
     "takeover-reclaim",

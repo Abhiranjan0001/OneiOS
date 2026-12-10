@@ -2907,7 +2907,7 @@ fn separate_user_config_precedence_and_fallback() {
     assert_eq!(separate_config_path("/tmp/xh-standalone-dir", ""), None);
 
     // Fallback: without `<stage>/config/xnuhost.conf`, legacy `overlay/userland/xnuhost.conf` overrides `image/xnuhost.conf`.
-    write(&image_conf, "scale=2\npen=off\nencoder=off\n");
+    write(&image_conf, "scale=2\npen=off\nencoder=off\ntouch-wake-gesture=1\n");
     write(&overlay_conf, "scale=3\npen=auto\n");
     let c = run(&["--image", &image, "--data", data.to_str().unwrap(), "--ram", "4G"]).unwrap();
     assert_eq!(c.scale, 3);
@@ -2921,7 +2921,7 @@ fn separate_user_config_precedence_and_fallback() {
     // while keeping untouched keys (like `scale=3`) from image defaults.
     write(
         &user_conf,
-        "pen=off\nencoder=auto\ngpu-down=bottom\ncpu-ui-hold-ms=250\nframe-gap-probe=1\nthermal-cap-dwell-ms=120000\nthermal-cap-uclamp-max=448\n",
+        "pen=off\nencoder=auto\ngpu-down=bottom\ncpu-ui-hold-ms=250\nframe-gap-probe=1\ntouch-wake-gesture=0\nthermal-cap-dwell-ms=120000\nthermal-cap-uclamp-max=448\n",
     );
     let c = run(&["--image", &image, "--data", data.to_str().unwrap(), "--ram", "4G"]).unwrap();
     assert_eq!(c.scale, 3);
@@ -2930,6 +2930,7 @@ fn separate_user_config_precedence_and_fallback() {
     assert_eq!(c.gpu_down, GpuDown::Bottom);
     assert_eq!(c.cpu_ui_hold_ms, 250);
     assert!(c.frame_gap_probe);
+    assert!(!c.touch_wake_gesture);
     assert_eq!(c.thermal_cap_dwell_ms, 120_000);
     assert_eq!(c.thermal_cap_uclamp_max, Some(448));
     let switches = c.switches_line();
@@ -2952,6 +2953,8 @@ fn separate_user_config_precedence_and_fallback() {
         "--set",
         "frame-gap-probe=0",
         "--set",
+        "touch-wake-gesture=1",
+        "--set",
         "thermal-cap-dwell-ms=0",
         "--set",
         "thermal-cap-uclamp-max=0",
@@ -2962,6 +2965,7 @@ fn separate_user_config_precedence_and_fallback() {
     assert_eq!(c.gpu_down, GpuDown::Governor);
     assert_eq!(c.cpu_ui_hold_ms, 0);
     assert!(!c.frame_gap_probe);
+    assert!(c.touch_wake_gesture);
     assert_eq!(c.thermal_cap_dwell_ms, 0);
     assert_eq!(c.thermal_cap_uclamp_max, Some(0));
 
