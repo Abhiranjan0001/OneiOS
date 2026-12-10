@@ -125,13 +125,16 @@ fn image_set() {
     assert!(set.files.len() == 8 && set.build == "24A446" && set.store_gib == 16 && set.data_name == "Data");
     assert!(!set.is_ipad());
     assert_eq!(set.data_uuid, "1B7DB2B7-5ECA-4FDA-98AF-55DF8632E355");
-    let ipad_manifest = concat!(
-        "{\n",
-        "  \"format\": 1, \"name\": \"oneios-image\", \"os\": \"iPadOS\", \"build\": \"24A446\", ",
-        "\"device\": \"iPad17,3\", \"board\": \"j820ap\", \"chip_id\": 33090, \"board_id\": 12,\n",
-        "  \"data\": {\"seed\": \"data.seed\", \"volume_uuid\": \"1B7DB2B7-5ECA-4FDA-98AF-55DF8632E355\", ",
-        "\"volume_name\": \"Data\", \"case_sensitive\": true, \"store_gib\": 16},\n",
-        "  \"files\": []\n}\n"
+    let ipad_manifest = format!(
+        concat!(
+            "{{\n",
+            "  \"format\": 1, \"name\": \"oneios-image\", \"os\": \"iPadOS\", \"build\": \"24A446\", ",
+            "\"device\": \"iPad17,3\", \"board\": \"j820ap\", \"chip_id\": 33090, \"board_id\": 12,\n",
+            "  \"data\": {{\"seed\": \"data.seed\", \"volume_uuid\": \"1B7DB2B7-5ECA-4FDA-98AF-55DF8632E355\", ",
+            "\"volume_name\": \"Data\", \"case_sensitive\": true, \"store_gib\": 16}},\n",
+            "  \"files\": [{}\n  ]\n}}\n"
+        ),
+        rig.entries[0]
     );
     let ipad_dir = format!("{dirs}-ipad");
     std::fs::create_dir_all(&ipad_dir).unwrap();
