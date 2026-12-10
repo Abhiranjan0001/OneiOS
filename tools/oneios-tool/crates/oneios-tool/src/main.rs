@@ -282,10 +282,30 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("sapd-patch") {
         std::process::exit(oneios_sapd::main(&args[3..]));
     }
+    // `sapd kit-fetch` (oneios-sapd kit): the SAPD kit and Apple's four pinned SAP files into an empty directory
+    // on the phone (docs/releases.md, "The SAPD kit")
+    if args.get(1).map(String::as_str) == Some("sapd") && args.get(2).map(String::as_str) == Some("kit-fetch") {
+        std::process::exit(oneios_sapd::kit_transfer::main(&args[3..]));
+    }
     // `image a56-gpu-place` (oneios-imagebuild a56gpu): the Galaxy A56's GPU plug-ins for a staged iOS 16.5 set, for the
     // app's root script at Update the kernel (docs/a56-gpu.md 6)
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("a56-gpu-place") {
         std::process::exit(oneios_imagebuild::a56gpu::place_cmd(&args[3..]));
+    }
+    // `image patches` (oneios-imagebuild patches): whether the FairPlay / Apple ID / SAPD pieces are applied to the
+    // staged set (the app's status screen; docs/sapd.md, docs/corefp.md, docs/image-format.md)
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("patches") {
+        std::process::exit(oneios_imagebuild::patches::patches_cmd(&args[3..]));
+    }
+    // `image addon-merge` (oneios-imagebuild addonmerge): the staged runtime's boot add-on merged into the staged
+    // image set's own kernel.kc.gpuaddon (or placed as the set's sidecar), for the app's root script
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("addon-merge") {
+        std::process::exit(oneios_imagebuild::addonmerge::place_cmd(&args[3..]));
+    }
+    // `image sapd-place` (oneios-imagebuild sapdplace): the SAPD service add-on assembled on the phone from a kit
+    // folder, for the app's root script (docs/sapd.md)
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("sapd-place") {
+        std::process::exit(oneios_imagebuild::sapdplace::place_cmd(&args[3..]));
     }
     // `image build` (oneios-imagebuild: build.sh's steps in one process) is not one of imagetool.py's commands,
     // whose command line `image` keeps as it was.

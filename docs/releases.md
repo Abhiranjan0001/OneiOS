@@ -139,6 +139,50 @@ real APK (fork 0.5.14, versionCode 143, 2026-11-15): the first run (43705081715)
 false refusals above; with the fix, run 43710905603 passes it: 3310 entries, every content-addressed file named
 by the APK's `scripts.sha256` (the largest `guest_manager.apk`, 45,548,812 bytes), no set file among them.
 
+## The SAPD kit
+
+The SAPD kit is a release asset of its own, `sapd-kit-<VERSION>.tar.zst` with its `.sha256`, on the release
+`sapd-kit-<VERSION>` of `akshaynexus/OneiOS`. It is not part of the runtime package and not part of the APK.
+
+Why it is separate:
+
+- **Licence.** `sapd-ios` is OneiOS's `tools/sapd` (MIT), but it links Unicorn 2.1.4 statically, and Unicorn's own
+  code is GPL-2.0. A binary that links it is distributed under GPL-2.0, which the MIT runtime package does not carry.
+- **The existing rule.** Standalone SAPD is not a public runtime release content (the top of this file); the kit is
+  how a phone gets it, on request, instead of every runtime user carrying it.
+
+What the archive holds. `scripts/release/release.sh`'s kit lane builds it with `oneios-tool build guest sapd
+--component ios,inject` (the phone signer and the inject and compatibility dylibs; no host binary and no asset
+component) and `oneios-tool build helpers core` (the signed arm64e service manager), stages it, and packs it with
+`oneios-tool package archive` and `zstd -19`:
+
+| In the archive | What |
+|---|---|
+| `sapd-ios` | the phone's storefront-signing service, a signed arm64 Mach-O for iOS |
+| `lib/libhakios-mescal.dylib`, `lib/libhakios-store.dylib` | the inject libraries, built from hakios's pinned sources with OneiOS's compile-time fixes |
+| `lib/liboneios-fairplay.dylib`, `lib/liboneios-appleid.dylib`, `lib/liboneios-activation.dylib`, `lib/liboneios-location.dylib` | OneiOS's FairPlay companion and the three compatibility shims |
+| `oneios-init` | the signed arm64e service manager |
+| `oneios-oslog` | the live os_log helper, only when the helpers build made one |
+| `NOTICE` | the licences below |
+
+Apple's four SAP files (`CoreFP`, `CommerceKit`, `CommerceCore`, `CoreFP.icxs`) are not in the archive and are
+never in a release: the phone fetches them itself from Apple's OS X 10.9 update package and checks each one's size
+and SHA-256 against the pins of `tools/sapd/src/assets.rs`. `oneios-tool sapd kit-fetch --out DIR [--release TAG]`
+does both halves: it downloads the kit and its `.sha256` from the release, checks the digest before it unpacks
+anything, unpacks only the kit's own files, then fetches and verifies Apple's four files into
+`DIR/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/`. It writes nothing outside `DIR`, which must be absent
+or empty, and prints one `@@KIT file: PATH SHA256 BYTES` line per file written and then `@@KIT placed: N files`;
+`@@KIT none: WHY` (exit 0, nothing written) when no `sapd-kit-*` release is published; `@@KIT error: WHY` (exit 1)
+when something is refused; exit 3 for a wrong command line.
+
+The notice the archive carries: `tools/sapd` is MIT and links Unicorn 2.1.4 (GPL-2.0) statically; the hakios inject
+sources are MIT for hakios's own work and APSL-2.0 where they extend XNU; the compatibility shims under
+`tools/sapd/compat` are BSD-2-Clause-Patent; `oneios-init` and `oneios-oslog` are OneiOS's `userland/helpers` (MIT).
+
+The kit release is a pre-release, so it never becomes `releases/latest`, which the app reads for the runtime
+package. The kit lane fails the release when the kit cannot be built or uploaded; `--no-kit` leaves it out, and the
+release notes then say so.
+
 ## What a release must be able to load
 
 A package with a library or a dynamic helper that Android's linker would refuse is refused too (exit code 3, no

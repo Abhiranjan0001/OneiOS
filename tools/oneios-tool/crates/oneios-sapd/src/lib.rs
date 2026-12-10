@@ -544,3 +544,11 @@ fn run(o: &Opts) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+/// `oneios-tool sapd kit-fetch`: the SAPD kit and Apple's four pinned SAP files into an empty folder on the phone
+/// (docs/releases.md, "The SAPD kit").
+pub mod kit;
+#[cfg(test)]
+mod kit_tests;
+/// The phone's network and zstd for `kit`: oneios-image's transfer and the `ruzstd` decoder.
+pub mod kit_transfer;

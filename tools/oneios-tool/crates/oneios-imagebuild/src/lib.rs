@@ -31,8 +31,11 @@
 //! APFS tools, and archive packing uses `zstd` through `oneios-image` as before.
 
 pub mod a56gpu;
+pub mod addonmerge;
 pub mod data;
 mod host;
+pub mod patches;
+pub mod sapdplace;
 
 use oneios_common::job;
 use rayon::prelude::*;
