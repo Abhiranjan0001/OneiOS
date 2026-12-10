@@ -44,12 +44,11 @@ jobs:
       SETUP_QEMU: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Restore executable bits
-        run: git grep -zIl -e '^#!' | xargs -0 -r chmod +x
       - name: Repo invariant and script checks
         run: |
           set -euo pipefail
           .github/scripts/check-tracked-files.sh
+          git ls-files -z '*.sh' | xargs -0 -r chmod +x
           .github/scripts/check-invariants.sh
           git ls-files -z '*.sh' | xargs -0 -n1 bash -n
           sh scripts/port/test-verify-host.sh
@@ -110,7 +109,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Restore executable bits
-        run: git grep -zIl -e '^#!' | xargs -0 -r chmod +x
+        run: git ls-files -z '*.sh' | xargs -0 -r chmod +x
       - name: Cache the pinned NDK
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -161,7 +160,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Restore executable bits
-        run: git grep -zIl -e '^#!' | xargs -0 -r chmod +x
+        run: git ls-files -z '*.sh' | xargs -0 -r chmod +x
       - name: Install Linux XNU build packages
         run: |
           set -euo pipefail
