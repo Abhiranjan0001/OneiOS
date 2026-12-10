@@ -1120,6 +1120,15 @@ impl Machine {
             v[4..].copy_from_slice(&1u32.to_le_bytes());
             product.put("display-corner-radius", v);
         }
+
+        // /product island-notch-location (24A446 V54's is the u32 144): a non-zero value tells the userland's
+        // s25u-ui addon (`liboneios-s25u-ui.dylib`, its `dt_has_island`: a CFData of 4 bytes, the first u32
+        // read little-endian and compared to zero) that the guest has a Dynamic Island, so it hooks
+        // SpringBoard's SBSystemAperture instead of drawing its static fallback pill. An identity tree's own
+        // value stays.
+        if product.get("island-notch-location").is_none() {
+            product.put_u32("island-notch-location", 144);
+        }
         // CoreUI's memory class (ONEIOS_MEMORY_CLASS, off by default: an identity tree's own value stays, a tree without
         // one has none). CoreUI sizes its caches by it; Apple's 12 is the 12 GB iPhone's, not a VM's. Written in the
         // width the identity's property has (4 bytes without one).
