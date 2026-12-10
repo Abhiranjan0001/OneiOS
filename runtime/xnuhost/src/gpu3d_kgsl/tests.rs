@@ -205,7 +205,7 @@ impl Renderer {
         req.0[4..8].copy_from_slice(&len.to_le_bytes());
         req.0[8..12].copy_from_slice(&c.seqno.get().to_le_bytes());
         // the stream as whole words, aligned
-        let words: Vec<u32> = req.0.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let words: Vec<u32> = req.0.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
         // SAFETY: the words' bytes.
         let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
         self.gpu.submit(c.id, bytes).map_err(|e| -e.0)?;
@@ -967,7 +967,7 @@ fn lowest_clears_vcpu_boost_and_queue_reuse() {
             let len = req.0.len() as u32;
             req.0[4..8].copy_from_slice(&len.to_le_bytes());
             req.0[8..12].copy_from_slice(&c.seqno.get().to_le_bytes());
-            let words: Vec<u32> = req.0.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            let words: Vec<u32> = req.0.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
             drm2kgsl_sys::submit(c.id, &words).map_err(|e| -e.0)?;
             if c.shmem_u32(0) != c.seqno.get() {
                 return Err(-libc::EIO);
@@ -1030,7 +1030,7 @@ fn idle_releases_vcpu_boost() {
             let len = req.0.len() as u32;
             req.0[4..8].copy_from_slice(&len.to_le_bytes());
             req.0[8..12].copy_from_slice(&c.seqno.get().to_le_bytes());
-            let words: Vec<u32> = req.0.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            let words: Vec<u32> = req.0.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
             drm2kgsl_sys::submit(c.id, &words).map_err(|e| -e.0)?;
             if c.shmem_u32(0) != c.seqno.get() {
                 return Err(-libc::EIO);
@@ -1090,7 +1090,7 @@ fn tiered_uclamp_and_l3_constraint() {
             let len = req.0.len() as u32;
             req.0[4..8].copy_from_slice(&len.to_le_bytes());
             req.0[8..12].copy_from_slice(&c.seqno.get().to_le_bytes());
-            let words: Vec<u32> = req.0.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            let words: Vec<u32> = req.0.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
             drm2kgsl_sys::submit(c.id, &words).map_err(|e| -e.0)?;
             if c.shmem_u32(0) != c.seqno.get() {
                 return Err(-libc::EIO);
@@ -1182,7 +1182,7 @@ fn l3_constraint_enodev_disables_once() {
             let len = req.0.len() as u32;
             req.0[4..8].copy_from_slice(&len.to_le_bytes());
             req.0[8..12].copy_from_slice(&c.seqno.get().to_le_bytes());
-            let words: Vec<u32> = req.0.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            let words: Vec<u32> = req.0.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
             drm2kgsl_sys::submit(c.id, &words).map_err(|e| -e.0)?;
             if c.shmem_u32(0) != c.seqno.get() {
                 return Err(-libc::EIO);

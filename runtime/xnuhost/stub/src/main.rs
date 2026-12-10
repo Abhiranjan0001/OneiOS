@@ -892,6 +892,15 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
     unsafe { asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
     let tp = (sp & !(XS_AREA_SIZE as usize - 1)) as *mut XsTrapPage;
     let config = config();
+    // The service thread's stack (XS_BOOTSTACK_OFF) is below the thread areas: rounding it gives the stub's own base,
+    // and the trap page's fields would be written over the stub's first code page. It has no trap page (it waits on
+    // the service page, never runs iOS code), so a signal on it means a system call the seccomp filter should have
+    // allowed: end the task, with a code of its own, instead of running a region this handler has just overwritten.
+    // SAFETY: the config page is at a fixed offset of the stub's own region, filled in by xnuhost before the fork.
+    let base = unsafe { (*config).base };
+    if (tp as u64) < base + XS_THREADS_OFF || (tp as u64) >= base + XS_REGION_SIZE {
+        sys!(NR_EXIT_GROUP, 74);
+    }
     // SAFETY: tp is the thread's trap page (its area's first page, shared with xnuhost), uc the kernel's frame.
     unsafe {
         let mc = addr_of_mut!((*uc).mc);
@@ -1032,15 +1041,7 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
             for i in 0..nops.min(XS_THREAD_OPS) as usize {
                 let op = ops.add(i);
                 let r = match (*op).op {
-                    XS_OP_MAP => sys!(
-                        NR_MMAP,
-                        (*op).va,
-                        (*op).size,
-                        (*op).prot & 7,
-                        MAP_SHARED | MAP_FIXED | XS_MAP_POPULATE as usize,
-                        (*config).ram_fd,
-                        (*op).offset
-                    ),
+                    XS_OP_MAP => ram_mmap(config, (*op).va, (*op).size, ((*op).prot & 7) as usize, (*op).offset),
                     XS_OP_UNMAP => sys!(NR_MUNMAP, (*op).va, (*op).size),
                     _ => ENOSYS,
                 };
@@ -1161,6 +1162,43 @@ fn new_thread(config: *mut XsConfig, index: u64, offset: u64) -> i64 {
 }
 
 // ---- the service thread -------------------------------------------------------------------------
+/// One map of the RAM, split at the dma-buf chunks' boundaries where the RAM is several (`ram-heap=1`, mem.rs): a
+/// system-heap dma-buf's mmap walks its scatter-gather list from the buffer's start, and one 2.3 GiB buffer's pages are
+/// 4 KiB on a phone that has run Android, so a page 1 GiB in cost 1.1 ms there against 4 us at the start; 4 MiB chunks
+/// bound every map to one chunk's list. One memfd (or one dma-buf) is the single call. 0 or -errno.
+fn ram_mmap(config: *mut XsConfig, va: u64, size: u64, prot: usize, offset: u64) -> i64 {
+    // SAFETY: the config page is the stub's own, written before its first thread runs.
+    let (shift, n, one) = unsafe { ((*config).ram_chunk_shift, (*config).ram_chunks, (*config).ram_fd) };
+    if shift == 0 || n == 0 {
+        let r = sys!(NR_MMAP, va, size, prot, MAP_SHARED | MAP_FIXED | XS_MAP_POPULATE as usize, one, offset);
+        return if r < 0 { r } else { 0 };
+    }
+    let mask = (1u64 << shift) - 1;
+    let (start, mut at, mut left, mut off) = (va, va, size, offset);
+    while left != 0 {
+        let chunk = (off >> shift) as usize;
+        if chunk >= n as usize {
+            return EINVAL;
+        }
+        // SAFETY: the descriptors' page (XS_RAM_FDS_OFF) is the stub's own, written before its first thread runs.
+        let fd = unsafe { *(((*config).base + XS_RAM_FDS_OFF) as *const i32).add(chunk) };
+        let take = left.min((1u64 << shift) - (off & mask));
+        let r = sys!(NR_MMAP, at, take, prot, MAP_SHARED | MAP_FIXED | XS_MAP_POPULATE as usize, fd, off & mask);
+        if r < 0 {
+            if at != start {
+                // The earlier chunks were mapped by this call alone (MAP_FIXED at the operation's address): take them
+                // out again, as the one mmap would never have made them.
+                let _ = sys!(NR_MUNMAP, start, at - start);
+            }
+            return r;
+        }
+        at += take;
+        left -= take;
+        off += take;
+    }
+    0
+}
+
 fn service(config: *mut XsConfig, sp: *mut XsServicePage) -> ! {
     // SAFETY: sp is the task's service page (mapped by xs_main), config the stub's own page.
     unsafe {
@@ -1172,18 +1210,8 @@ fn service(config: *mut XsConfig, sp: *mut XsServicePage) -> ! {
                 let op = ops.add(i);
                 match (*op).op {
                     XS_OP_MAP => {
-                        (*op).result = sys!(
-                            NR_MMAP,
-                            (*op).va,
-                            (*op).size,
-                            (*op).prot & 7,
-                            MAP_SHARED | MAP_FIXED | XS_MAP_POPULATE as usize,
-                            (*config).ram_fd,
-                            (*op).offset
-                        );
-                        if (*op).result > 0 {
-                            (*op).result = 0;
-                        }
+                        (*op).result =
+                            ram_mmap(config, (*op).va, (*op).size, ((*op).prot & 7) as usize, (*op).offset);
                     }
                     XS_OP_UNMAP => (*op).result = sys!(NR_MUNMAP, (*op).va, (*op).size),
                     XS_OP_PROTECT => (*op).result = sys!(NR_MPROTECT, (*op).va, (*op).size, (*op).prot & 7),

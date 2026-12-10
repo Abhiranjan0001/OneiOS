@@ -26,7 +26,10 @@ phone() {
   echo 1024 > "$T/root/sys/module/udmabuf/parameters/list_limit"
   case "$5" in
     kgsl) mkdir -p "$T/root/sys/class/kgsl/kgsl-3d0/device"; echo 0x44050000 > "$T/root/sys/class/kgsl/kgsl-3d0/device/chipid" ;;
-    amdgpu) mkdir -p "$T/root/dev/dri"; : > "$T/root/dev/dri/renderD128" ;;
+    amdgpu)
+      mkdir -p "$T/root/dev/dri" "$T/root/sys/class/drm/renderD128/device"
+      : > "$T/root/dev/dri/renderD128"
+      echo DRIVER=sgpu > "$T/root/sys/class/drm/renderD128/device/uevent" ;;
   esac
   FAKE_MODEL=$1 FAKE_DEVICE=$2 FAKE_SOC=$3 FAKE_BOARD=$4
   export FAKE_MODEL FAKE_DEVICE FAKE_SOC FAKE_BOARD
@@ -68,6 +71,15 @@ phone SM-S948B m1q SM8850 canoe kgsl;      expect 2 "device=m1q (expected m3q)" 
 phone SM-A566E a56x s5e8855 s5e8855 amdgpu; expect 0 "amdgpu render node: /dev/dri/renderD128" "the A56 passes, with its render node"
 grep -qF "profile ok (a56)" "$T/out" || fail "A56 profile line"
 phone SM-A566E a56x s5e8855 s5e8855 none;  expect 0 "amdgpu render node: none" "an A56 without the render node says so"
+# The Galaxy A55 (docs/a55.md): SM-A556, a55x, s5e8845; its kernel reports sgpu on the amdgpu UAPI.
+phone SM-A556B a55x s5e8845 s5e8845 amdgpu; expect 0 "profile ok (a55)" "the A55 (SM-A556B) passes"
+grep -qF "drm driver: sgpu" "$T/out" || fail "the A55's DRM driver line"
+for m in SM-A556E SM-A5560; do
+  phone "$m" a55x s5e8845 s5e8845 amdgpu; expect 0 "profile ok (a55)" "the A55 $m passes"
+done
+phone SM-A556B a55x s5e8845 s5e8845 none;   expect 0 "amdgpu render node: none" "an A55 without the render node says so"
+phone SM-A556B a56x s5e8845 s5e8845 amdgpu; expect 2 "device=a56x (expected a55x)" "an A55 model with the A56's codename is refused"
+phone SM-A556B a55x s5e8855 s5e8855 amdgpu; expect 2 "soc=s5e8855 (expected s5e8845)" "an A55 model on the A56's SoC is refused"
 phone "Mi A3" laurel_sprout SM6125 trinket kgsl; expect 0 "profile ok (xiaomi-mi-a3)" "the Xiaomi Mi A3 (SM6125) passes"
 phone "Mi A3" laurel_sprout "" trinket kgsl;     expect 0 "profile ok (xiaomi-mi-a3)" "the Xiaomi Mi A3 with empty ro.soc.model and board=trinket passes"
 phone "Mi A3" laurel_sprout Trinket trinket kgsl; expect 0 "profile ok (xiaomi-mi-a3)" "the Xiaomi Mi A3 (Trinket) passes"

@@ -219,7 +219,7 @@ impl Panel {
                 // failed panel write was silent, so a dark or stuck panel had no line saying why (the S25+ fork,
                 // Clysmic590/OneIOS-s25plus ddb13693). `written` stays, so the next write of the value tries again.
                 result => {
-                    if self.failures.fetch_add(1, Ordering::Relaxed) % 64 == 0 {
+                    if self.failures.fetch_add(1, Ordering::Relaxed).is_multiple_of(64) {
                         let why = match result {
                             Err(e) => xh_core::sys::error_text(&e),
                             Ok(n) => format!("{n} of {} bytes written", text.len()),

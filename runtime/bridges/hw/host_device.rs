@@ -86,7 +86,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
-static TABLE: [HostDevice; 11] = [
+static TABLE: [HostDevice; 12] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -469,6 +469,50 @@ static TABLE: [HostDevice; 11] = [
             "astc=0",
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
+        ],
+        env: NONE,
+        takeover: false,
+    },
+    // Galaxy A55 5G (SM-A556, a55x, Exynos 1480), docs/a55.md, profiles/host-galaxy-a55-s5e8845.toml. [F] the phone's
+    // own kernel (6.1.162-android14-11, read in a chroot on 2026-12-05): /sys/devices/soc0/machine "Samsung A55X MEA
+    // OPEN board based on S5E8845", the device tree's compatible samsung,s5e8845; the OneOS profile's probe of
+    // 2026-11-08 (SM-A556B, a55x, s5e8845, one 1080x2340 panel on port 131, density 450, backlight panel max 761,
+    // sec_touchscreen, composer3). [F] the DRM facts: /dev/dri/renderD128 reports the amdgpu UAPI, version 3.42.0,
+    // device 0x73a0, family 147 (AMDGPU_FAMILY_XCLIPSE), 2 CUs, 1 shader engine; /dev/udmabuf 64 MiB / 1024 runs.
+    // The panel: the DRM connector's modes 1080x2340@120/60 [F]. No KGSL (Xclipse 530 on sgpu/amdgpu).
+    // gpu=2d [I] (2026-12-05, the first path): the 3D renderer is the A56's Xclipse 540 (GFX11) plug-in, untested on
+    // this older GFX10.3 part, so the first A55 boot composites on the CPU. gpu=auto (or the image's xnuhost.conf)
+    // can try the renderer later, once a phone has run its self-test.
+    // The guest frame 720x1560 @2x at 60 Hz [I]: the A56's (the same 360x780 points as 1080x2340 @3x, 2.25x fewer
+    // pixels for the CPU compositor; the display helper scales it to the panel). return-graceful-ms=4000 [I] (the
+    // same hosted kernel 0106 window as the A56's); astc=0 (as the A56: ASTC was measured on an Adreno phone only).
+    // ios16-serial=ONEIOS16A55: iOS 16.5's About shows this phone's serial, not the A56's ONEIOS16A56 (the default;
+    // made up either way, never an Apple serial).
+    // ram-heap=1 [F] (2026-12-06): the phone's sgpu calls dma_buf->ops->get_flags on every PRIME import
+    // (amdgpu_dma_buf.c:361), which a udmabuf lacks (oops at NULL-4, docs/a55.md); the guest's RAM is 4 MiB dma-bufs of
+    // /dev/dma_heap/system instead, which have the op (4 MiB: measured 2026-12-08, a late chunk's page map 5.2 us
+    // against 11.4 us at 16 MiB).
+    // Haptics: sec_vibrator_inputff is an evdev force-feedback device [F], so the default evdev search stays and the
+    // A56's treble haptics is not set. Touch, battery and thermal node names [U]: samsung stays. ARMv8.2 with no PAC
+    // [F] (cpuinfo has no paca/pacg), so non-pac-emu=auto turns on.
+    HostDevice {
+        name: "galaxy-a55",
+        label: "Galaxy A55 (SM-A556, Exynos 1480)",
+        models: &["SM-A556"],
+        devices: &["a55x"],
+        socs: &["s5e8845"],
+        platforms: &["s5e8845"],
+        config: &[
+            "gpu=2d",
+            "panel-fallback=1080x2340@120",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+            "return-graceful-ms=4000",
+            "astc=0",
+            "ios16-serial=ONEIOS16A55",
+            "ram-heap=1",
         ],
         env: NONE,
         takeover: false,

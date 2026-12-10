@@ -93,7 +93,9 @@ suite() {
     part return-chord sh runtime/tests/return-chord.sh
   fi
   part workspace sh -c 'cd runtime && cargo test --workspace --locked'
-  part lint sh -c 'cd runtime && cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings'
+  # Both linters run and both report: a format diff must not hide the clippy errors of every crate, and --keep-going
+  # carries clippy past the first crate that fails (a failed base crate still stops its dependents).
+  part lint sh -c 'cd runtime && f=0; c=0; cargo fmt --all --check || f=1; cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings || c=1; [ $f = 0 ] && [ $c = 0 ]'
   if ndk_ok; then part lint-android sh -c 'cd runtime && cargo clippy --workspace --all-targets --locked --target aarch64-linux-android -- -D warnings'; fi
   # PREBUILT=1 (the Mac's container): the Mac built the static xnuhost and the test image with its NDK just before, and
   # the container has no NDK: check-arm64.sh boots those as they are and builds nothing.

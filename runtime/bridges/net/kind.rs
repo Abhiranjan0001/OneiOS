@@ -121,11 +121,11 @@ fn ipv4_header(frame: &[u8]) -> Option<(&[u8], usize)> {
 
 /// The ones' complement sum of `data` (RFC 1071), folded, not inverted.
 fn sum16(mut sum: u32, data: &[u8]) -> u32 {
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
+    let (chunks, rest) = data.as_chunks::<2>();
+    for c in chunks {
         sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
     }
-    if let [last] = chunks.remainder() {
+    if let [last] = rest {
         sum += u32::from(*last) << 8;
     }
     while sum > 0xffff {

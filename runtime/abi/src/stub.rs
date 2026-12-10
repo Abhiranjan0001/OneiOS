@@ -12,6 +12,11 @@ pub const XS_REGION_SIZE: u64 = 0x4000_0000;
 pub const XS_TEXT_MAX: u64 = 0x10000;
 /// struct xs_config, private
 pub const XS_CONFIG_OFF: u64 = 0x10000;
+/// ram-heap: the RAM's dma-buf chunk descriptors, `XS_RAM_CHUNKS_MAX` i32s (one page), private
+pub const XS_RAM_FDS_OFF: u64 = 0x11000;
+/// The most dma-buf chunks a RAM file has (`ram-heap`): 1024 x 4 MiB = 4 GiB. A page of descriptors in the
+/// stub's region (mem.rs, `RAM_CHUNK_SHIFT`).
+pub const XS_RAM_CHUNKS_MAX: usize = 1024;
 /// the service thread's stack
 pub const XS_BOOTSTACK_OFF: u64 = 0x20000;
 pub const XS_BOOTSTACK_SIZE: u64 = 0x10000;
@@ -64,6 +69,12 @@ pub struct XsConfig {
     /// in-stub `SIGILL` fast path inside `xs_handler` (0 on hardware-PAC hosts such as Galaxy S24 Ultra).
     pub non_pac_emu: u32,
     pub _pad_emu: u32,
+    /// ram-heap=1: byte `off` of the RAM file is in dma-buf `off >> ram_chunk_shift`, at descriptor
+    /// `((b + XS_RAM_FDS_OFF) as *const i32)[off >> ram_chunk_shift]`, offset `off & ((1 << shift) - 1)`. 0: the one
+    /// memfd `ram_fd` (or the one dma-buf a test gives the renderer).
+    pub ram_chunk_shift: u32,
+    /// ram-heap=1: how many of the descriptors at XS_RAM_FDS_OFF are the RAM's (0 with a memfd).
+    pub ram_chunks: u32,
     pub filter: [XsFilterInsn; XS_FILTER_MAX],
 }
 
@@ -373,6 +384,11 @@ const _: () = assert!(
 );
 const _: () = assert!(core::mem::size_of::<XsServicePage>() as u64 <= XS_SLOT_SIZE, "the service page fits a slot");
 const _: () = assert!(core::mem::size_of::<XsConfig>() <= 0x1000, "the config fits a page");
+const _: () = assert!(
+    core::mem::size_of::<XsConfig>() as u64 <= XS_RAM_FDS_OFF - XS_CONFIG_OFF
+        && XS_RAM_FDS_OFF + XS_RAM_CHUNKS_MAX as u64 * core::mem::size_of::<i32>() as u64 <= XS_BOOTSTACK_OFF,
+    "the config and the RAM's chunk descriptors are each one page before the boot stack"
+);
 
 #[cfg(test)]
 mod tests {

@@ -20,7 +20,7 @@ fn str_of<'a>(n: &'a Node, name: &str) -> Option<&'a str> {
 }
 
 fn words(value: &[u8]) -> Vec<u64> {
-    value.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+    value.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect()
 }
 
 #[test]
@@ -678,7 +678,7 @@ fn place() {
             let pair = words(&map.get("TrustCache").unwrap().value);
             let tc_at = (pair[0] - r.phys_base) as usize;
             assert!(pair[0] == l.trustcache_pa && pair[1] == tc.len() as u64 && ram[tc_at..tc_at + tc.len()] == tc[..]);
-            assert!(l.used % 0x4000 == 0 && l.used <= WINDOW as u64 - 0x20_0000);
+            assert!(l.used.is_multiple_of(0x4000) && l.used <= WINDOW as u64 - 0x20_0000);
         }
     }
 

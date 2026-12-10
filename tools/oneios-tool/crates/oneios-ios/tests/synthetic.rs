@@ -154,6 +154,53 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// The signature of a made-up executable, without and with entitlements: the bytes scripts/ios/ios-sign.py's
+#[test]
+fn an_sdk_stub_listed_under_the_sibling_abi_binds_arm64_symbols() {
+    let d = tmp("sibling-abi");
+    let stubs = d.join("tbd");
+    let lib = tbd::Stub {
+        install_name: "/usr/lib/libSystem.B.dylib".into(),
+        symbols: vec!["_mach_init_routine".into()],
+        ..Default::default()
+    };
+    let p = stubs.join("usr/lib/libSystem.B.tbd");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, tbd::write_file(&[&lib], "arm64e-ios")).unwrap();
+    let mut f =
+        macho(MH_EXECUTE, None, &["/usr/lib/libSystem.B.dylib"], &[sym("_mach_init_routine", 1, false)], 100, 4096);
+    signed(&mut f, "sibling");
+    let path = d.join("file");
+    std::fs::write(&path, &f).unwrap();
+    let mut out = Vec::new();
+    let ok = check::check(
+        &mut out,
+        &path.display().to_string(),
+        &stubs.display().to_string(),
+        "arm64-ios",
+        "arm64",
+        &HashMap::new(),
+    )
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(!ok && text.contains("FAIL arm64e, not arm64"), "{text}");
+    assert!(text.contains("1 undefined symbols: 1 bound to a library whose stub exports them (arm64-ios)"), "{text}");
+    let yaml = tbd::write_file(&[&lib], "arm64e-ios");
+    let yaml = yaml.replace("exports:\n", "exports:\n  - targets: [ arm64-ios ]\n    symbols: [ _other_abi_symbol ]\n");
+    std::fs::write(&p, yaml).unwrap();
+    let mut out = Vec::new();
+    let _ = check::check(
+        &mut out,
+        &path.display().to_string(),
+        &stubs.display().to_string(),
+        "arm64-ios",
+        "arm64",
+        &HashMap::new(),
+    )
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("1 undefined symbols: 1 bound"), "{text}");
+}
+
 /// `signature()` gave for the same files (2026-11-21, before it was retired).
 #[test]
 fn the_signature_is_the_retired_scripts() {

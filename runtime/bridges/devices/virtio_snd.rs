@@ -136,7 +136,7 @@ fn capture_loop(
                     }
                 } else if channels == 2 {
                     let mut out = [0u8; PERIOD_FRAMES * 4];
-                    for (dst, &s) in out[..bytes].chunks_exact_mut(4).zip(&pcm[..frames]) {
+                    for (dst, &s) in out[..bytes].as_chunks_mut::<4>().0.iter_mut().zip(&pcm[..frames]) {
                         let le = s.to_le_bytes();
                         dst[0] = le[0];
                         dst[1] = le[1];
@@ -707,7 +707,7 @@ mod tests {
         assert_eq!(got.map(|(_, n)| n), Some(488));
         assert_eq!(ram.u32(slot_off(4)), S_OK);
         let bytes = ram.read(slot_off(3), 480);
-        let samples: Vec<i16> = bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        let samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().copied().map(i16::from_le_bytes).collect();
         let expected: Vec<i16> = (1..=240i16).collect();
         assert_eq!(samples, expected, "short capture reads must accumulate cleanly without zero-padding");
         assert_eq!(dev.lock().rx_periods.load(Ordering::Relaxed), 1);

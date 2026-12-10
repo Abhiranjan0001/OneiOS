@@ -274,8 +274,10 @@ the ABI names no BOs in a submission.
 **amdgpu winsys and screen (0004, 0005, 0007).** The amdgpu winsys on Darwin compares two GPU descriptors as equal only when
 they are the same descriptor (Darwin cannot compare file descriptions; it logged a warning for each screen).
 `oneios_radeonsi_screen_create` opens the GPU descriptor, parses Gallium's and radeonsi's option tables (as the pipe
-loader merges them), captures Mesa's `stderr` during `radeonsi_screen_create` (via a non-blocking pipe under the screen
-lock, re-emitting it to `stderr`, forwarding every non-vdrm line to `os_log`/`mesa_log`, and populating `why` with the
+loader merges them), captures Mesa's `stderr` during `radeonsi_screen_create` (a non-blocking pipe under the screen
+lock whose write end is swapped in as the `stderr` `FILE*` for the call and `fclose`d after it — never `dup2`, which
+backboardd's sandbox profile's `syscall-unix` mask denies and kills the process for, syscall 90, A55 2026-12-08 —
+re-emitting the text to `stderr`, forwarding every non-vdrm line to `os_log`/`mesa_log`, and populating `why` with the
 most specific `amdgpu:`/`radeonsi:` line if creation fails), and closes its descriptor (the winsys keeps a duplicate);
 NULL with the reason in `why`, from `vdrm_darwin_last_error()` or the captured Mesa `stderr`. Patch `0007` adds Samsung
 Xclipse 540 (`FAMILY_XCLIPSE = 0x93`, DRM 3.49 over virtio, custom GFX 11.x/10.x minors, addrlib, non-fatal FW queries,
@@ -1051,9 +1053,12 @@ exposed why guest `radeonsi` screen creation failed:
    `gpu3d_amdgpu.rs` to report `Samsung Xclipse 540 (73a0)` for `FAMILY_XCLIPSE` and log `ext_rev` and `gfx M.N` on
    probe.
 4. **Lasting `stderr` diagnostic capture (`0005-oneios-radeonsi-screen.patch`, `air_metal.c`, `gl_core.c`):**
-   `oneios_radeonsi_screen_create` now captures Mesa's `stderr` during `radeonsi_screen_create` via a non-blocking pipe,
-   re-emits it to `stderr`, forwards every non-vdrm line to `os_log`/`mesa_log`, and returns the most specific
-   `amdgpu:`/`radeonsi:` line in `why` (and therefore in `oneios-gpu-text` in `xnuhost.log`).
+   `oneios_radeonsi_screen_create` now captures Mesa's `stderr` during `radeonsi_screen_create` via a non-blocking
+   pipe whose write end is swapped in as the `stderr` `FILE*` for the call (`fdopen`, `setvbuf` unbuffered, then
+   `fclose`), not by `dup2`ing it onto fd 2: backboardd's profile's `syscall-unix` mask denies `dup2` (90) and a
+   violation is a SIGKILL (`OS_REASON_SANDBOX` 25 code 0xdd), which is what the A55's 2026-12-08 boot died of 4 ms
+   after the GATE line; it re-emits the text to `stderr`, forwards every non-vdrm line to `os_log`/`mesa_log`, and
+   returns the most specific `amdgpu:`/`radeonsi:` line in `why` (and therefore in `oneios-gpu-text` in `xnuhost.log`).
 5. **Clean `nil` return on screen failure (`plugin/redwoodmetal.m`):** `OneiOSRadeonMetalDevice -initWithAcceleratorPort:`
    now releases itself and returns `nil` when `libOneiOSRadeonAir.dylib` or the `radeonsi` screen cannot be opened, so
    processes like `chronod` gracefully take their no-Metal path instead of crashing on a `(noGPUscreen)` stub.

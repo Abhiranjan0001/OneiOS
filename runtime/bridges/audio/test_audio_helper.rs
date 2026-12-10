@@ -1393,7 +1393,7 @@ fn recv_mic_pcm(fd: RawFd, need_periods: usize) -> Vec<(u32, Vec<i16>)> {
         }
         let bytes = (got as usize).saturating_sub(AU_HEADER);
         let samples: Vec<i16> =
-            buf[AU_HEADER..AU_HEADER + bytes].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+            buf[AU_HEADER..AU_HEADER + bytes].as_chunks::<2>().0.iter().copied().map(i16::from_le_bytes).collect();
         out.push((h.value, samples));
     }
     out

@@ -1305,7 +1305,7 @@ fn display_mode() {
                 p.len() == 4
                     && p[0] == "dyld_shared_cache_arm64e.01"
                     && p[2].len() == p[3].len()
-                    && p[2].len() % 8 == 0,
+                    && p[2].len().is_multiple_of(8),
                 "{build}: {f}"
             );
         }
@@ -1527,6 +1527,21 @@ fn s25_plus_gpsd_workaround_is_scoped_and_reversible() {
         let mut cfg = rig.finish(Some(&other), Some("galaxy-s25-plus"), None).unwrap();
         assert!(!cfg.apply_s25_plus_gpsd_workaround(Some("24B156"), BOOT_ARGS_SIZE));
     }
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a55_serial_follows_host_image_and_cli_precedence() {
+    let dir = testdir("a55-serial");
+    let image = image_set(&dir, "image");
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal: 11746000 kB\nMemAvailable: 9000000 kB\n");
+    let rig = HostRig { image: image.clone(), meminfo: meminfo.display().to_string(), root: dir.display().to_string() };
+    let props = host_props(&dir, "a55", "SM-A556E", "s5e8845");
+    assert_eq!(rig.finish(Some(&props), None, None).unwrap().ios16_serial, "ONEIOS16A55");
+    write(PathBuf::from(&image).join("xnuhost.conf"), "ios16-serial=IMAGETEST16\n");
+    assert_eq!(rig.finish(Some(&props), None, None).unwrap().ios16_serial, "IMAGETEST16");
+    assert_eq!(rig.finish(Some(&props), None, Some("ios16-serial=CLITEST16")).unwrap().ios16_serial, "CLITEST16");
     fs::remove_dir_all(dir).ok();
 }
 
@@ -1992,6 +2007,7 @@ fn host_device() {
                     let min = if c.ram_lock || c.ram_ondemand { c.ram_unlock_below + RAM_VALVE_MARGIN } else { 0 };
                     assert_eq!(c.ram_session_reserve, want.ram_session_reserve.max(min));
                 }
+                "ram-heap" => assert!(c.ram_heap == want.ram_heap && !c.ram_lock && !c.ram_prefault),
                 _ => assert_eq!(c.hw, hw.hw),
             }
         }
@@ -2626,6 +2642,15 @@ fn ios16_fixups_only_for_20f66_once_and_switchable() {
     // the identity: 20 bytes (MobileGestalt's product-id length), a serial the loader's layout takes
     assert_eq!(IOS16_PRODUCT_ID.len(), 20);
     assert!(xnuloader::machine::serial_number_property(IOS16_SERIAL).is_some());
+    // ios16-serial=: the default, the A55's, and the loader's rule (8 to 20 characters of A-Z and 0-9)
+    assert_eq!(c.ios16_serial, IOS16_SERIAL);
+    c.set("ios16-serial", "ONEIOS16A55").unwrap();
+    assert_eq!(c.ios16_serial, "ONEIOS16A55");
+    c.set("ios16-serial", "ONEIOS16A5").unwrap();
+    assert_eq!(c.ios16_serial, "ONEIOS16A5");
+    for bad in ["ONEIO16", "ONEIOS16A5560123456789", "oneios16a55", "ONEIOS-6A55", "ONEIOS 6A55"] {
+        assert!(Config::default().set("ios16-serial", bad).is_err(), "{bad}");
+    }
 }
 
 #[test]
@@ -2755,7 +2780,7 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 15] = [
+    const LOOSE: [&str; 16] = [
         "host-device",
         "panel-fallback",
         "text-fixup",
@@ -2764,6 +2789,7 @@ fn the_catalog() {
         "disk",
         "disk-rw",
         "data-store",
+        "ios16-serial",
         "keystore-tee-alias",
         // the device-identity profile: its own rules (oneios_switches::identity), not only a length
         "identity-serial",

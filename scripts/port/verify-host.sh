@@ -9,7 +9,8 @@
 #   SM-S948* m3q  SM8850   Galaxy S26 Ultra (docs/s26.md)            Adreno 840, KGSL
 #   SM-F741* b6q SM8650   Galaxy Z Flip6 (docs/flip6.md)                Adreno 750, KGSL
 #   SM-S911* dm1q SM8550   Galaxy S23 (docs/s23.md, issue #111)    Adreno 740, KGSL
-#   SM-A566* a56x s5e8855  Galaxy A56 (docs/a56.md)                      Xclipse 540, amdgpu (no 3D host backend here)
+#   SM-A566* a56x s5e8855  Galaxy A56 (docs/a56.md)                      Xclipse 540, amdgpu
+#   SM-A556* a55x s5e8845  Galaxy A55 (docs/a55.md)                      Xclipse 530, sgpu/amdgpu (2D)
 #   Mi A3    laurel_sprout SM6125/trinket Xiaomi Mi A3 (docs/laurel-sprout.md) Adreno 610, KGSL (4.14 often lacks udmabuf -> 2D)
 # Stand-in (host tests, scripts/port/test-verify-host.sh): VERIFY_HOST_GETPROP names the getprop to run,
 # VERIFY_HOST_ROOT is prefixed to every /sys and /dev path.
@@ -41,8 +42,9 @@ case "$MODEL" in
     ;;
   SC-51G*|SCG36*) HOST=s26 WANT_DEVICE=m1q WANT_SOC=SM8850 ;;
   SM-A566*) HOST=a56 WANT_DEVICE=a56x WANT_SOC=s5e8855 ;;
+  SM-A556*) HOST=a55 WANT_DEVICE=a55x WANT_SOC=s5e8845 ;;
   "Mi A3"*) HOST=xiaomi-mi-a3 WANT_DEVICE=laurel_sprout WANT_SOC=SM6125 ;;
-  *) echo "verify-host: unsupported model (need SM-S928, SM-S938, SM-S931, SM-S936, SM-S948, SM-F741, SM-S911, SM-S942/SM-S941/SC-51G/SCG36, SM-A566 or Mi A3)" >&2; exit 2 ;;
+  *) echo "verify-host: unsupported model (need SM-S928, SM-S938, SM-S931, SM-S936, SM-S948, SM-F741, SM-S911, SM-S942/SM-S941/SC-51G/SCG36, SM-A566, SM-A556 or Mi A3)" >&2; exit 2 ;;
 esac
 if [ "$HOST" = xiaomi-mi-a3 ]; then
   case "$SOC:$BOARD" in
@@ -59,10 +61,13 @@ echo "verify-host: profile ok ($HOST)"
 if [ -r "$R/sys/class/kgsl/kgsl-3d0/device/chipid" ]; then
   printf 'kgsl chipid: '
   cat "$R/sys/class/kgsl/kgsl-3d0/device/chipid" 2>/dev/null || true
-elif [ "$HOST" = a56 ]; then
-  # Xclipse (amdgpu): the render node the fork's tools/test_a56_gpu.c opens. This tree's xnuhost has no amdgpu 3D
-  # backend, so gpu=auto gives the guest 2D here (docs/a56.md).
-  if [ -e "$R/dev/dri/renderD128" ]; then echo "amdgpu render node: /dev/dri/renderD128 (3D host backend: none in this tree, 2D)"
+elif [ "$HOST" = a56 ] || [ "$HOST" = a55 ]; then
+  # Xclipse (sgpu, the amdgpu UAPI): the render node the A56's fork opened and xnuhost's gpu3d_amdgpu serves when
+  # the session asks for 3D. On the A55 the host row keeps gpu=2d (docs/a55.md).
+  if [ -e "$R/dev/dri/renderD128" ]; then
+    echo "amdgpu render node: /dev/dri/renderD128"
+    drv=$(sed -n 's/^DRIVER=//p' "$R/sys/class/drm/renderD128/device/uevent" 2>/dev/null)
+    if [ -n "$drv" ]; then echo "drm driver: $drv"; fi
   else echo "amdgpu render node: none at /dev/dri/renderD128"; fi
 else
   echo "kgsl chipid: none ($R/sys/class/kgsl/kgsl-3d0 missing: xnuhost will run 2D)"

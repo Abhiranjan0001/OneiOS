@@ -52,9 +52,9 @@ fn fold(mut sum: u32) -> u16 {
 
 fn add(mut sum: u32, data: &[u8]) -> u32 {
     let mut acc = 0u64;
-    let mut chunks = data.chunks_exact(8);
-    for c in &mut chunks {
-        let w = u64::from_ne_bytes(c.try_into().expect("8 bytes"));
+    let (chunks, rest) = data.as_chunks::<8>();
+    for c in chunks {
+        let w = u64::from_ne_bytes(*c);
         let (s, carry) = acc.overflowing_add(w);
         acc = s + u64::from(carry);
     }
@@ -65,11 +65,11 @@ fn add(mut sum: u32, data: &[u8]) -> u32 {
     #[cfg(target_endian = "little")]
     let folded = u32::from((folded as u16).swap_bytes());
     sum += folded;
-    let mut pairs = chunks.remainder().chunks_exact(2);
-    for w in &mut pairs {
+    let (pairs, rest) = rest.as_chunks::<2>();
+    for w in pairs {
         sum += u32::from(w[0]) << 8 | u32::from(w[1]);
     }
-    if let [last] = pairs.remainder() {
+    if let [last] = rest {
         sum += u32::from(*last) << 8;
     }
     sum
@@ -1147,11 +1147,11 @@ pub(crate) mod tests {
     #[test]
     fn checksum_64bit_matches_16bit_reference() {
         fn add_ref(mut sum: u32, data: &[u8]) -> u32 {
-            let mut pairs = data.chunks_exact(2);
-            for w in &mut pairs {
+            let (pairs, rest) = data.as_chunks::<2>();
+            for w in pairs {
                 sum += u32::from(w[0]) << 8 | u32::from(w[1]);
             }
-            if let [last] = pairs.remainder() {
+            if let [last] = rest {
                 sum += u32::from(*last) << 8;
             }
             sum

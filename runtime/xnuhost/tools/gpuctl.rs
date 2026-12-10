@@ -13,11 +13,14 @@
 //!                     (two udmabufs, by size) and 1100 separate pages (two, by count); commands at the end of each are
 //!                     run by the GPU, so the last udmabuf is bound where it belongs
 //!   gpuctl            all of them, in this order; `routes` only reports there (its failures are not the run's)
-//!   gpuctl amdgpu [NODE]  the Galaxy A56's path (an amdgpu render node, default /dev/dri/renderD128; not in the run of
+//!   gpuctl amdgpu [NODE] [--heap]
+//!                     the Galaxy A56's path (an amdgpu render node, default /dev/dri/renderD128; not in the run of
 //!                     all): xnuhost's start-time self-test (gpu3d_amdgpu/selftest.rs), the fork's raw steps (a udmabuf
 //!                     imported, mapped, a GFX NOP IB run, its fence waited for), then the same through the amdgpu
 //!                     renderer's own calls (capset, context, shmem, GEM_NEW and a blob of 3 udmabufs, BO_VA_OP,
-//!                     CS_SUBMIT, the virtio fence retired); "gpu: self-test: PASS ..." lines, then "ok" or the FAIL line
+//!                     CS_SUBMIT, the virtio fence retired); "gpu: self-test: PASS ..." lines, then "ok" or the FAIL line.
+//!                     --heap: the self-test's RAM is a /dev/dma_heap/system dma-buf instead of a udmabuf of a sealed
+//!                     memfd (ram-heap=1, the Galaxy A55's route B: its sgpu calls dma_buf->ops->get_flags unguarded)
 //! It stands where virtio_gpu.rs stands in xnuhost: the same renderer (gpu3d_kgsl.rs), a memfd of its own as the guest's
 //! RAM. Each step prints what it found; the last line is "ok" or the step that failed and why. Nothing is left behind:
 //! the KGSL contexts and the memory go with the process.
@@ -899,7 +902,7 @@ impl Gpu {
             // SAFETY: rsp_bounds_ok checked r.len() >= 4 and rsp_at + r.len() <= SHMEM_BYTES.
             unsafe { (rsp_mem as *mut u32).write_unaligned(r.len() as u32) };
         }
-        let words: Vec<u32> = req.0.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let words: Vec<u32> = req.0.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
         // SAFETY: the words' bytes.
         let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
         self.gpu.submit(ctx, bytes).map_err(|e| -e.0)?;
@@ -917,7 +920,7 @@ impl Gpu {
         let mut req = Req::new(CCMD_IOCTL_SIMPLE);
         req.u32(nr);
         req.0.extend_from_slice(payload);
-        while req.0.len() % 4 != 0 {
+        while !req.0.len().is_multiple_of(4) {
             req.0.push(0);
         }
         let mut rsp = vec![0u8; 8 + payload.len()];
@@ -950,7 +953,7 @@ fn pkt7(opcode: u32, count: u32) -> u32 {
 }
 
 fn format_va_size(bytes: u64) -> String {
-    if bytes >= 1 << 30 && bytes % (1 << 30) == 0 {
+    if bytes >= 1 << 30 && bytes.is_multiple_of(1 << 30) {
         format!("{} GiB", bytes >> 30)
     } else if bytes >= 1 << 20 {
         format!("{} MiB", bytes >> 20)
@@ -1265,11 +1268,12 @@ fn large(g: &mut Gpu) -> Result<(), Failed> {
     Ok(())
 }
 
-/// `gpuctl amdgpu [NODE] [-v]`: the amdgpu self-test xnuhost runs at the start; the exit status.
+/// `gpuctl amdgpu [NODE] [--heap] [-v]`: the amdgpu self-test xnuhost runs at the start; the exit status.
 fn amdgpu(args: &[String]) -> i32 {
     use xnuhost::gpu3d_amdgpu as amd;
     VERBOSE.store(args.iter().any(|a| a == "-v"), Ordering::Relaxed);
-    let node = args.iter().find(|a| *a != "-v").map_or(amd::DEFAULT_NODE, String::as_str);
+    let heap = args.iter().any(|a| a == "--heap");
+    let node = args.iter().find(|a| *a != "-v" && *a != "--heap").map_or(amd::DEFAULT_NODE, String::as_str);
     let sys: Arc<dyn amd::Dev> = Arc::new(amd::System);
     match amd::node_check(&*sys, node) {
         Ok(driver) => println!("{node}: {driver}"),
@@ -1278,7 +1282,11 @@ fn amdgpu(args: &[String]) -> i32 {
             return 1;
         }
     }
-    match amd::selftest::run(sys, node, log_line) {
+    println!(
+        "RAM: {}",
+        if heap { "a dma-buf of /dev/dma_heap/system (ram-heap)" } else { "a udmabuf of a sealed memfd" }
+    );
+    match amd::selftest::run(sys, node, heap, log_line) {
         Ok(()) => {
             println!("ok");
             0
@@ -1335,7 +1343,7 @@ fn main() {
     }
     let all = what == "all";
     if !all && !["nodes", "routes", "probe", "submit", "large"].contains(&what) {
-        eprintln!("usage: gpuctl [nodes|routes|probe|submit|large] [-v]\n       gpuctl amdgpu [NODE] [-v]\n       gpuctl addon FILE [BUILD]");
+        eprintln!("usage: gpuctl [nodes|routes|probe|submit|large] [-v]\n       gpuctl amdgpu [NODE] [--heap] [-v]\n       gpuctl addon FILE [BUILD]");
         std::process::exit(2);
     }
     if all || what == "nodes" {

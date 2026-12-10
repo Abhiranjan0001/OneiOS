@@ -9,7 +9,9 @@
 //!    from the guest's own shared cache); --sdk checks against the SDK of scripts/ios/env.sh instead. A library
 //!    that travels with the file (the plug-in's Turnip) is named with --local and its symbol table read.
 //! 3. Every undefined symbol is bound to one of those libraries (two-level namespace) and that library, or one it
-//!    re-exports, exports it for arm64e-ios. A strong symbol with no library (-undefined dynamic_lookup) fails:
+//!    re-exports, exports it for the file's ABI (`arm64-ios` or `arm64e-ios`; a stub that lists the library
+//!    only under the sibling ABI, as Apple's SDK stubs do, is read as the same library). A strong symbol with
+//!    no library (-undefined dynamic_lookup) fails:
 //!    dyld refuses the file at load. Weak ones are counted (NULL when absent).
 //! 4. It is signed, with 4 KiB signature pages (`ios sign`).
 
@@ -51,6 +53,16 @@ fn local_exports(path: &str) -> Result<BTreeSet<String>> {
         .collect())
 }
 
+/// The other pointer-auth ABI of the same target (`arm64-ios` <-> `arm64e-ios`): a stub may list a
+/// library's exports under only one of them.
+fn sibling(target: &str) -> Option<&'static str> {
+    match target {
+        "arm64-ios" => Some("arm64e-ios"),
+        "arm64e-ios" => Some("arm64-ios"),
+        _ => None,
+    }
+}
+
 struct Libraries<'a> {
     root: &'a str,
     target: &'a str,
@@ -72,8 +84,22 @@ impl Libraries<'_> {
         }
         if let Some(stub) = stub_for(self.root, name) {
             let text = std::fs::read_to_string(&stub).with_context(|| stub.clone())?;
-            for d in tbd::exports(&text, self.target).with_context(|| stub.clone())? {
-                self.exports.insert(d.install_name, (d.symbols, d.reexports));
+            let native = tbd::exports(&text, self.target).with_context(|| stub.clone())?;
+            let present =
+                native.iter().filter(|d| d.has_target_entries).map(|d| d.install_name.clone()).collect::<BTreeSet<_>>();
+            let other = sibling(self.target)
+                .map(|target| tbd::exports(&text, target))
+                .transpose()
+                .with_context(|| stub.clone())?
+                .unwrap_or_default();
+            // The sibling ABI is a fallback only for install names not listed for the requested ABI.
+            for d in native
+                .into_iter()
+                .chain(other.into_iter().filter(|d| d.has_target_entries && !present.contains(&d.install_name)))
+            {
+                let e = self.exports.entry(d.install_name).or_default();
+                e.0.extend(d.symbols);
+                e.1.extend(d.reexports);
             }
         }
         Ok(())

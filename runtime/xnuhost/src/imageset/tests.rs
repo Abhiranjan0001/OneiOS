@@ -30,12 +30,12 @@ fn sha256_vectors() {
         let mut h = Sha256::new();
         h.update(&data);
         let mut portable = Sha256::new();
-        let mut blocks = data.chunks_exact(64);
-        for b in &mut blocks {
-            block_portable(&mut portable.h, b.try_into().unwrap());
+        let (blocks, rem) = data.as_chunks::<64>();
+        for b in blocks {
+            block_portable(&mut portable.h, b);
         }
-        portable.bytes = n as u64 - blocks.remainder().len() as u64;
-        portable.update(blocks.remainder());
+        portable.bytes = n as u64 - rem.len() as u64;
+        portable.update(rem);
         assert_eq!(h.finalize(), portable.finalize(), "{n} bytes");
     }
 }
