@@ -1,5 +1,7 @@
 # The booter: xnuhost and the loader
 
+See [frame handoff](idroid-frame-handoff.md) for how xnuhost wakes the DRM copy worker only on new mailbox work, keeps separate damage regions, and publishes grouped fence completions.
+
 Owner: booter. Code: `runtime/loader/` (the loader, crate `xnuloader`), `runtime/xnuhost/` (the program, crate
 `xnuhost`), `runtime/build.sh` (what `runtime/package.sh` calls). Date: 2026-11-10.
 
