@@ -21,6 +21,7 @@ fn main() {
             "qmi/qmi_core.c",
             "qmi/qmi_msgs.c",
             "qmi/qmi_sim.c",
+            "qmi/euicc_read.c",
             "qmi/qmux_proxy.c",
             "qmi/voice_state.c",
             "baseband/sim.c",
