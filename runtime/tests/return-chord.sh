@@ -1,7 +1,15 @@
 #!/bin/sh
 # Exercise the real switch-side polling watcher without signalling a phone/process.
 set -eu
-[ "$(id -u)" -ne 0 ] || { echo "return-chord: skipped (the switch test root refuses root)"; exit 0; }
+if [ "$(id -u)" -eq 0 ]; then
+    # The real switch script must continue to reject fixture mode as root.
+    # Rootful Linux runners may run this fixture with privileges dropped.
+    if [ "$(uname -s)" = Linux ] && command -v setpriv >/dev/null 2>&1; then
+        exec setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs -- sh "$0" "$@"
+    fi
+    echo "return-chord: run as a non-root user (or install setpriv on Linux)" >&2
+    exit 1
+fi
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 SW="$ROOT/runtime/scripts/oneios_switch.sh"
 T=$(mktemp -d)
