@@ -244,3 +244,30 @@ Phone proof commands (when ready for a cellular session on SM-S928B):
   print counts and states only; no such dump goes into the repo or a log.
 - **Doc to correct:** [hardware.md](hardware.md) 3 "Mobile data (rmnet) as the uplink: not with this design (no NAT);
   not planned" predates `wifi=cell` (which does exactly that through NAT); it should point here.
+
+## Experimental native radio: Galaxy S24 Ultra and S25 Ultra (24A446 and 24B156)
+
+The ASoftware backport is separate from the existing IRadio and `wifi=cell` paths. It adds a guest IOKit baseband driver, a host QMUX-to-QRTR adapter for CommCenter, raw IP for the corresponding Android rmnet data interfaces, SMS handling and Android call-audio routing. The native backend has bounded input, discards callbacks from retired sessions, and explicitly clears the call route on return. It does not change Android rmnet link flags, offloads, or sysctls. If the vendor stack has not already brought up the assigned link, the native data connection is not available. Other devices and default network behavior are unchanged.
+
+This is a hardware-validation candidate, not a supported phone replacement. Takeover enables native cellular by default on a physically matched Galaxy S24 Ultra (SM-S928B / e3q / SM8650) or Galaxy S25 Ultra (SM-S938 / pa3q / SM8750) on Android 17, an exclusive takeover session, and an iPhone18,2 iOS 27.0.1 (24A446) or 27.2.1 (24B156) image with a freshly rebuilt matching baseband kernel. Older kernels, other devices, Hosted mode, and an explicit `wifi=cell` keep existing networking. Set `native-cellular=0` to disable the automatic path; `native-cellular=1` is a strict request that reports unmet prerequisites instead of falling back. Use a separate test Data store so the guest's temporary enabled Messages jobs and migration preference do not change a daily-use profile. Do not use it for emergency or otherwise critical calls. There is no support for in-guest eSIM management, SIM PIN changes, modem firmware operations, carrier profile edits, or diagnostics.
+
+The S24 Ultra candidate shares the Qualcomm bridge; its rmnet data link mapping, Samsung call-audio route and live SMS/calls are not validated. 24B156 is a test candidate using the same hosted kernel archive and bridge. The Messages migration helper reads the build from SystemVersion.plist rather than hard-coding 24A446. The guest baseband ABI was traced on 24A446; the 24B156 CoreTelephony status-bar symbol audit above does not verify its baseband selectors, CommCenter registration or Messages banners. Test 24B156 on a fresh test Data store and report those separately from 24A446.
+
+Validate with a known working ordinary SIM: compare registration and data after disabling Wi-Fi, send and receive a text (including the incoming banner), then use a consenting test handset for incoming and outgoing calls and check audio in both directions. Hang up, return to One UI, and repeat a data request and ordinary call there. Test a session restart and an early exit as separate cases. Record device and build, not SIM or phone identifiers. A green host test proves neither carrier compatibility nor voice/audio on a phone.
+
+Reference: [ASoftware v0.1.8](https://github.com/alpersamur3/asoft-ios-android/releases/tag/v0.1.8) reports calls, SMS and mobile data on one rooted S25 Ultra; its report describes sound only as partial. The source brought over is the [asoft-hosted snapshot](https://github.com/alpersamur3/asoft-hosted/tree/f3af69576aff59c8b54058586c95236e7c290244). The private binary from their release is not used.
+
+
+### Read-only native eUICC discovery (Takeover)
+
+With this runtime staged and iOS already running in exclusive Takeover on a supported S24/S25 Ultra, run
+`oneios-tool phone sim profiles --slot 1` (or `--slot 2` to query that physical modem slot).
+This sends only GSMA ES10c GetProfilesInfo through a private QMI UIM logical channel over QRTR and closes the channel
+on success or error. It does not use Android Settings, show identifiers, select a line, provision, enable, or delete
+anything. The runtime helper prints enabled/disabled/unknown counts only. An empty list is distinct from failure.
+The query is deliberately not exposed to guest applications as raw SIM/APDU access. Native settings UI and profile
+mutations are separate work. Host tests are not proof that the Samsung firmware accepts this query in Takeover.
+
+References: [GSMA SGP.22](https://www.gsma.com/solutions-and-impact/technologies/esim/esim-specification/),
+[libqmi UIM wire schema](https://github.com/linux-mobile-broadband/libqmi/blob/main/data/qmi-service-uim.json),
+[lpac ES10c interoperability reference](https://github.com/estkme-group/lpac/blob/main/euicc/es10c.c).

@@ -99,6 +99,10 @@ The Galaxy S25 Ultra fork (branch `s25-ultra-sm8750`). Author: **YumikoHayamato*
 | [UniXNU/ShengHidInput](https://github.com/UniXNU/ShengHidInput) 24f1f3f `NativeHidInput.cpp` | UniXNU, BSD-2-Clause-Patent | the event driver's vtable copy (dispatch wrapped, every slot's discriminator checked) | `kernel/patches/oneios-hosted/hid/OneiOSALSEvents.cpp` |
 | [jesvi-eulah/Jesvi-iOS](https://github.com/jesvi-eulah/Jesvi-iOS) a13e406 `userland/src/inject_sensors.c` | Jesvi-iOS (HakiOS), MIT (`userland/`) | what CoreBrightness checks on an ALS service: Built-In, VendorID 0x5ac, `ALSCurveInfo`, the illuminance field 0xC000B | `drivers/brightness/OneiOSALSDevice.cpp` |
 
+### Experimental native cellular
+
+The rooted S25 Ultra's native-cellular transport and Messages migration work were adapted from [ASoftware's asoft-hosted](https://github.com/alpersamur3/asoft-hosted/tree/f3af69576aff59c8b54058586c95236e7c290244). The original credits also name [libqmi](https://gitlab.freedesktop.org/mobile-broadband/libqmi) as the source of QMI message and TLV descriptions. The copied MIT sources keep both projects' notices.
+
 ## iDroid: display handoff design
 
 The [iDroid project by tiann and contributors](https://github.com/tiann/iDroid) inspired OneiOS's

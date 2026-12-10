@@ -153,6 +153,18 @@ pub fn force_sysfs_torch_off_at(root: &str, active_path: Option<&str>) -> bool {
     wrote
 }
 
+/// Clear the fallback node we actually enabled. A successful write to some other node, or an
+/// AIDL success, cannot close this independent path. Keep the path after an error so a later
+/// OFF or teardown can try again.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn clear_tracked_torch_at(root: &str, active_path: &mut Option<String>) -> std::io::Result<()> {
+    if let Some(path) = active_path {
+        std::fs::write(sysfs_path(root, path), "0\n")?;
+        *active_path = None;
+    }
+    Ok(())
+}
+
 /// Emergency sysfs torch-off sweep on the live filesystem (used when AIDL `setTorchMode(off)` fails or on cleanup).
 pub fn force_sysfs_torch_off(active_path: Option<&str>) -> bool {
     force_sysfs_torch_off_at("", active_path)
@@ -1129,6 +1141,26 @@ pub(crate) mod tests {
 
         let meta = Builder::new().bytes(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, b"2\x005\x0052\x0058\x00").finish();
         assert_eq!(CamInfo::physical_ids(&meta[..]), vec!["2", "5", "52", "58"]);
+    }
+
+    #[test]
+    fn a_failed_tracked_torch_off_keeps_the_path_for_retry() {
+        let dir = std::env::temp_dir().join(format!("oneios-cam-tracked-torch-{}", std::process::id()));
+        let path = "/sys/class/leds/custom/brightness";
+        let write_path = dir.join(path.trim_start_matches('/'));
+        let root = dir.to_str().unwrap();
+        let mut active = Some(path.to_owned());
+
+        // An unavailable control is not a successful OFF.
+        assert!(clear_tracked_torch_at(root, &mut active).is_err());
+        assert_eq!(active.as_deref(), Some(path));
+
+        std::fs::create_dir_all(write_path.parent().unwrap()).unwrap();
+        std::fs::write(&write_path, "18\n").unwrap();
+        assert!(clear_tracked_torch_at(root, &mut active).is_ok());
+        assert_eq!(std::fs::read_to_string(&write_path).unwrap(), "0\n");
+        assert!(active.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

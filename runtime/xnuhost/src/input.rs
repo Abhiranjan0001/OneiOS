@@ -219,6 +219,11 @@ pub fn accept_touch(name: Option<&str>, direct: bool, have_touch: bool, native_p
     direct && !have_touch && (!native_present || name == Some("sec_touchscreen"))
 }
 
+/// Do not reinterpret ordinary touches or events from a peripheral as a screen wake.
+fn native_wake_source(policy: bool, touch: bool, exclusive: bool, read_keys: bool, name: &str, keys: &[u8]) -> bool {
+    policy && touch && exclusive && read_keys && name == "sec_touchscreen" && evdev::bit(keys, KEY_WAKEUP as usize)
+}
+
 /// The exclusive grab (a bench+SHM preview, session-mode=takeover) admits only the native sec_touchscreen: it never
 /// falls back to a wearable or a secondary pointer.
 pub fn exclusive_touch_allowed(name: Option<&str>, direct: bool, have_touch: bool) -> bool {
@@ -808,12 +813,7 @@ pub fn start(
             if keys { " keys" } else { "" }
         );
         let mut s = Source::new(dev.clone(), if touch { "touch" } else { &name }, touch);
-        s.wake_gesture = wake_gesture
-            && touch
-            && touch_exclusive
-            && read_keys
-            && name == "sec_touchscreen"
-            && evdev::bit(&key, KEY_WAKEUP as usize);
+        s.wake_gesture = native_wake_source(wake_gesture, touch, touch_exclusive, read_keys, &name, &key);
         if s.wake_gesture {
             logi!("input: native touchscreen supports hardware wake (guest display off only)");
         }

@@ -641,6 +641,7 @@ const GIVEN_KEYS: &[&str] = &[
     "ios16-fixup",
     "display-direct",
     "touch-exclusive",
+    "touch-wake-gesture",
     "session-mode",
     "takeover-stops",
     "takeover-reclaim",
@@ -680,6 +681,7 @@ const GIVEN_KEYS: &[&str] = &[
     "cpu-pin-core-ctl",
     "wifi-cell-if-no-wifi",
     "cell-iradio",
+    "native-cellular",
     "map-defer",
     "wifi-ring-wait",
     "wifi-send-wait",
@@ -865,6 +867,8 @@ pub struct Config {
     /// it on (the side keys still read, never grabbed). Whether it was given: given("touch-exclusive") (session-mode=
     /// takeover then keeps that value)
     pub touch_exclusive: bool,
+    /// Forward a supported native touchscreen wake event in Takeover (default on).
+    pub touch_wake_gesture: bool,
     /// session-mode=hosted (default: the session as before, byte for byte) or takeover (the opt-in Android takeover,
     /// docs/booter.md 2.9d: the host table must allow it, mode=takeover); given("session-mode"): the command line wins
     /// over the image set's
@@ -957,6 +961,8 @@ pub struct Config {
     pub wifi_cell_if_no_wifi: Option<bool>,
     /// cell-iradio=0|1: in wifi=cell, xnuhost becomes rild's IRadio client for the SIM's slot (None: ONEIOS_CELL_IRADIO).
     pub cell_iradio: Option<bool>,
+    /// None selects native radio automatically on supported Takeover sessions; false keeps the legacy path.
+    pub native_cellular: Option<bool>,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
@@ -1092,6 +1098,7 @@ pub struct Config {
     pub host_line: String,
     // The camera CPU-spin workaround is not safe to infer from an SM8650/board fallback.
     confirmed_s24_ultra_b: bool,
+    native_touch_wake_host: bool,
     s24_motion_coalesce_host: bool,
     s25_plus_gpsd_loop_host: bool,
     /// Non-fatal warnings collected while reading `xnuhost.conf` files (unknown keys, malformed lines): logged at start
@@ -1367,6 +1374,7 @@ impl Config {
             input: true,
             display_direct: true,
             touch_exclusive: false, // the touchscreen grab: a bench preview, or session-mode=takeover (which turns it on)
+            touch_wake_gesture: true,
             session_mode: SessionMode::Hosted, // the default session, byte for byte as before session-mode existed
             takeover_stops: String::new(),
             takeover_reclaim: true,
@@ -1407,6 +1415,7 @@ impl Config {
             cpu_pin_core_ctl: None,
             wifi_cell_if_no_wifi: None,
             cell_iradio: None,
+            native_cellular: None,
             map_defer: true,
             wifi_ring_wait: true,
             wifi_send_wait: true,
@@ -1465,6 +1474,7 @@ impl Config {
             host: None,
             host_line: String::new(),
             confirmed_s24_ultra_b: false,
+            native_touch_wake_host: false,
             s24_motion_coalesce_host: false,
             s24_motion_coalesce: true,
             s25_plus_gpsd_loop_host: false,
@@ -1614,6 +1624,7 @@ impl Config {
             "input" => self.input = flag(value)?,
             "display-direct" => self.display_direct = flag(value)?,
             "touch-exclusive" => self.touch_exclusive = flag(value)?,
+            "touch-wake-gesture" => self.touch_wake_gesture = flag(value)?,
             // hosted (the default) or takeover (docs/booter.md 2.9d): the finish checks the host table and the mode
             "session-mode" => self.session_mode = named(SessionMode::parse(value))?,
             // the switch's stop list in session-mode=takeover: checked here, done by the switch
@@ -1680,6 +1691,7 @@ impl Config {
             "cpu-pin-core-ctl" => self.cpu_pin_core_ctl = Some(flag(value)?),
             "wifi-cell-if-no-wifi" => self.wifi_cell_if_no_wifi = Some(flag(value)?),
             "cell-iradio" => self.cell_iradio = Some(flag(value)?),
+            "native-cellular" => self.native_cellular = Some(flag(value)?),
             "map-defer" => self.map_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
             "wifi-send-wait" => self.wifi_send_wait = flag(value)?,
@@ -2021,6 +2033,7 @@ impl Config {
             self.display = image.display;
         }
         take!(self, image, "touch-exclusive", touch_exclusive);
+        take!(self, image, "touch-wake-gesture", touch_wake_gesture);
         // session-mode= of the image set / session config when the command line has none.
         take!(self, image, "session-mode", session_mode);
         if self.selftest {
@@ -2203,6 +2216,7 @@ impl Config {
             self.wifi_cell_if_no_wifi = device.wifi_cell_if_no_wifi;
         }
         take!(self, image, "cell-iradio", cell_iradio);
+        take!(self, image, "native-cellular", native_cellular);
         if !self.given("cell-iradio") && !image.given("cell-iradio") && device.given("cell-iradio") {
             self.cell_iradio = device.cell_iradio;
         }
@@ -2652,6 +2666,7 @@ impl Config {
         }
         self.host = None;
         self.confirmed_s24_ultra_b = false;
+        self.native_touch_wake_host = false;
         self.s24_motion_coalesce_host = false;
         self.s25_plus_gpsd_loop_host = false;
         let (entry, facts, why) =
@@ -2696,6 +2711,7 @@ impl Config {
             device.task_trim_pacing = true;
         }
         self.confirmed_s24_ultra_b = entry.name == "galaxy-s24-ultra" && facts.model.eq_ignore_ascii_case("SM-S928B");
+        self.native_touch_wake_host = native_touch_wake_host(entry, &facts);
         self.s24_motion_coalesce_host = entry.name == "galaxy-s24-ultra"
             && ["SM-S928B", "SM-S928U"].iter().any(|model| facts.model.eq_ignore_ascii_case(model));
         self.s25_plus_gpsd_loop_host = entry.name == "galaxy-s25-plus" && facts.model.eq_ignore_ascii_case("SM-S936B");
@@ -2760,9 +2776,12 @@ impl Config {
         })
     }
 
-    /// Route the native touch firmware's wake event on the physically identified S24 Ultra (SM-S928B) only.
-    pub(crate) fn s24_wake_gesture(&self) -> bool {
-        self.confirmed_s24_ultra_b && self.session_mode == SessionMode::Takeover && self.touch_exclusive
+    /// Host/session policy only; input::start must also find the native evdev KEY_WAKEUP capability.
+    pub(crate) fn wants_native_touch_wake(&self) -> bool {
+        self.native_touch_wake_host
+            && self.touch_wake_gesture
+            && self.session_mode == SessionMode::Takeover
+            && self.touch_exclusive
     }
 
     /// Automatic candidate applies only to the SM-S928B where the orientation churn was captured.
@@ -2772,21 +2791,6 @@ impl Config {
 
     pub(crate) fn s24_motion_coalesce(&self) -> bool {
         self.s24_motion_coalesce_host && self.s24_motion_coalesce
-    }
-
-    /// Work around the camera daemon retrying missing Metal pipelines, only on the tested SM-S928B / 24B156
-    /// 3D Takeover/DRM path. Reuse the kernel's pre-launchd list. Never truncate a label or make boot fail.
-    pub fn apply_s24_camera_workaround(&mut self, build: Option<&str>, have_3d: bool, size: usize) -> bool {
-        if !self.confirmed_s24_ultra_b
-            || build != Some("24B156")
-            || !have_3d
-            || self.session_mode != SessionMode::Takeover
-            || self.display != DisplayBackend::Drm
-            || self.legacy_boot_args
-        {
-            return false;
-        }
-        disable_job_boot_arg(&mut self.boot_args, size, "com.apple.cameracaptured")
     }
 
     /// Suppress the GNSS daemon that repeatedly aborts without a guest GNSS SPI service on this S25+.
@@ -3642,6 +3646,35 @@ impl FitTerms {
     }
 }
 
+/// On these OLED Samsung Takeover devices, the native Samsung touchscreen can
+/// advertise a firmware wake event. A forced host row or a related SoC alone
+/// is not sufficient. Preserve the established SM-S928B path when optional
+/// hardware properties are absent, but never when they contradict its model.
+fn native_touch_wake_host(host: &HostDevice, facts: &bhw::HostFacts) -> bool {
+    if !host.takeover
+        || !matches!(
+            host.name,
+            "galaxy-s23"
+                | "galaxy-s24-ultra"
+                | "galaxy-s25"
+                | "galaxy-s25-plus"
+                | "galaxy-s25-ultra"
+                | "galaxy-s26"
+                | "galaxy-s26-ultra"
+        )
+    {
+        return false;
+    }
+    let established = host.name == "galaxy-s24-ultra" && facts.model.eq_ignore_ascii_case("SM-S928B");
+    let soc = if facts.soc_model.is_empty() { &facts.machine } else { &facts.soc_model };
+    host.models
+        .iter()
+        .any(|prefix| facts.model.get(..prefix.len()).is_some_and(|part| part.eq_ignore_ascii_case(prefix)))
+        && (host.devices.iter().any(|name| facts.device.eq_ignore_ascii_case(name))
+            || established && facts.device.is_empty())
+        && (host.socs.iter().any(|name| soc.eq_ignore_ascii_case(name)) || established && soc.is_empty())
+}
+
 impl Config {
     /// The value of a switch of xnuhost.conf (a catalog row with Place::Conf) as the switches line writes it; None for
     /// a name that is not one (`config::tests::the_catalog` checks every row has one).
@@ -3649,6 +3682,7 @@ impl Config {
         let on = |b: bool| if b { "1" } else { "0" }.to_string();
         Some(match name {
             "session-mode" => self.session_mode.as_str().to_string(),
+            "touch-wake-gesture" => on(self.touch_wake_gesture),
             "takeover-stops" if self.takeover_stops.is_empty() => "default".to_string(),
             "takeover-stops" => self.takeover_stops.clone(),
             "stop-loop" => self.stop_loop.as_str().to_string(),

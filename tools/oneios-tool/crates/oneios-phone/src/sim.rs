@@ -299,6 +299,39 @@ pub fn esim(adb: &Adb) -> Result<()> {
 }
 
 /// `oneios-tool phone sim probe`
+/// Query the runtime's native transport during Takeover, not Android's subscription database.
+pub fn profiles(adb: &Adb, slot: u8) -> Result<()> {
+    if !(1..=2).contains(&slot) {
+        bail!("eSIM profile probe requires a physical modem slot (1 or 2)");
+    }
+    adb.need_root()?;
+    if !adb.session_open()? {
+        bail!("eSIM profile probe requires an already running iOS Takeover session");
+    }
+    // Use a fixed runtime path and command. The helper also checks the physical host and
+    // that system_server is stopped before opening a modem channel.
+    let r = adb.root(&format!("timeout 35 {STAGE}/runtime/bin/bridgectl euicc-profiles {slot}",))?;
+    if !r.ok() {
+        let hint = match r.status {
+            124 => "timed out while waiting for the eUICC",
+            126 | 127 => "stage a runtime built with eSIM profile probe support",
+            _ => "the eUICC query failed or the phone is not in exclusive Takeover",
+        };
+        bail!("eSIM profile probe: {hint}");
+    }
+    // Only print the bounded numerical result, never forward arbitrary adb text.
+    let counts = parse_profile_counts(&r.out, slot).context("eSIM profile probe returned an invalid summary")?;
+    println!("eUICC slot {slot}: {} enabled, {} disabled, {} unknown", counts[0], counts[1], counts[2]);
+    Ok(())
+}
+
+fn parse_profile_counts(output: &str, slot: u8) -> Option<[u16; 3]> {
+    let tail = output.trim().strip_prefix(&format!("euicc slot {slot}: "))?;
+    let (enabled, rest) = tail.split_once(" enabled, ")?;
+    let (disabled, unknown) = rest.split_once(" disabled, ")?;
+    Some([enabled.parse().ok()?, disabled.parse().ok()?, unknown.strip_suffix(" unknown")?.parse().ok()?])
+}
+
 pub fn probe(
     adb: &Adb,
     slot: Option<u8>,
@@ -351,6 +384,13 @@ pub fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_probe_accepts_counts_only() {
+        assert_eq!(parse_profile_counts("euicc slot 2: 1 enabled, 5 disabled, 0 unknown\n", 2), Some([1, 5, 0]));
+        assert_eq!(parse_profile_counts("euicc slot 1: 1 enabled, 5 disabled, 0 unknown", 2), None);
+        assert_eq!(parse_profile_counts("serial=secret\neuicc slot 2: 1 enabled, 5 disabled, 0 unknown", 2), None);
+    }
 
     #[test]
     fn parses_sections_and_strips_all_private_identifiers() {

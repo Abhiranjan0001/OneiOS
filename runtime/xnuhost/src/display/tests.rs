@@ -808,6 +808,56 @@ fn kms_treble_connector_power_fix() {
     assert_eq!(kms::connector_power_fix("CRTC_ID", 89, 0, None), None);
 }
 
+#[test]
+fn kms_sde_panel_power_requires_distinct_mutable_enum_choices() {
+    fn entry(value: u64, name: &str) -> kms::PropertyEnum {
+        let mut name_bytes = [0; 32];
+        name_bytes[..name.len()].copy_from_slice(name.as_bytes());
+        kms::PropertyEnum { value, name: name_bytes }
+    }
+    const ENUM: u32 = 1 << 3;
+    const IMMUTABLE: u32 = 1 << 2;
+    let modes = [entry(7, "ON"), entry(4, "LP2"), entry(2, "LP1")];
+    let prop = kms::SdePanelPower::discover(33, ENUM, &modes).unwrap();
+    assert_eq!((prop.on(), prop.lp1()), (7, 2));
+    assert!(kms::SdePanelPower::discover(0, ENUM, &modes).is_none());
+    assert!(kms::SdePanelPower::discover(33, 0, &modes).is_none());
+    assert!(kms::SdePanelPower::discover(33, ENUM | IMMUTABLE, &modes).is_none());
+    assert!(kms::SdePanelPower::discover(33, ENUM, &modes[..2]).is_none());
+    assert!(kms::SdePanelPower::discover(33, ENUM, &[entry(7, "ON"), entry(7, "LP1")]).is_none());
+    assert!(kms::SdePanelPower::discover(33, ENUM, &[entry(7, "ON"), entry(2, "ON"), entry(1, "LP1")]).is_none());
+
+    let mut calls = Vec::new();
+    assert!(prop.transition(7, 2, |property, value, flags| {
+        calls.push((property, value, flags));
+        true
+    }));
+    assert_eq!(calls, [(33, 2, kms::ATOMIC_ALLOW_MODESET | kms::ATOMIC_TEST_ONLY), (33, 2, kms::ATOMIC_ALLOW_MODESET)]);
+    assert!(prop.transition(2, 7, |property, value, flags| {
+        calls.push((property, value, flags));
+        true
+    }));
+    assert_eq!(
+        calls[2..],
+        [(33, 7, kms::ATOMIC_ALLOW_MODESET | kms::ATOMIC_TEST_ONLY), (33, 7, kms::ATOMIC_ALLOW_MODESET)]
+    );
+    assert!(!prop.transition(7, 4, |_, _, _| panic!("unknown transition")));
+    assert!(prop.transition(7, 7, |_, _, _| panic!("unnecessary transition")));
+
+    let mut n = 0;
+    assert!(!prop.transition(7, 2, |_, _, _| {
+        n += 1;
+        false
+    }));
+    assert_eq!(n, 1);
+    n = 0;
+    assert!(!prop.transition(7, 2, |_, _, flags| {
+        n += 1;
+        flags & kms::ATOMIC_TEST_ONLY != 0
+    }));
+    assert_eq!(n, 2);
+}
+
 /// Pipelined 2-deep `Present::Atomic` (`MAX_INFLIGHT = 2`, Qualcomm `RETIRE_FENCE` + `posted_start`) with 4 buffers:
 /// - Commit 1 (buf 1) and Commit 2 (buf 2) are both submitted ahead of TE (`inflight_len == 2`);
 /// - Frame 3 copies into free buffer 3 with zero waits and parks as `ready`;

@@ -4469,6 +4469,16 @@ Volume Up + Volume Down chord that ends the session.
 - No trackpad, no motion sensors (the transport's code for them is compiled and finds no such device). The S Pen: section 7f
   (off by default, `pen=auto`).
 
+### Firmware double-tap to wake
+
+During exclusive Takeover, hardware wake is forwarded by default on matching OLED Galaxy S23, S24 Ultra,
+S25/S25+/S25 Ultra, and Snapdragon S26/S26 Ultra profiles. The host checks the reported model, board, and SoC
+(with the existing missing-property fallback for SM-S928B). Only the selected `sec_touchscreen` advertising
+`KEY_WAKEUP` can wake the guest while the screen is off. This does not change firmware power settings, unlock
+the guest, or enable always-on display. Set `touch-wake-gesture=0` in the saved `xnuhost.conf` to disable it.
+The broader device support is host-tested only; a real double tap from a locked, dark screen is still required
+on each newly eligible hardware family.
+
 ## 7c. Battery (battery bridge, 2026-11-11)
 
 Details and the phone test: `runtime/bridges/battery/README.md`, `drivers/battery/README.md`.

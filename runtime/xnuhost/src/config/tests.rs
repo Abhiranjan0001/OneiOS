@@ -1362,6 +1362,7 @@ fn host_clear(mut c: Config) -> Config {
     c.host_root.clear();
     c.host_line.clear();
     c.confirmed_s24_ultra_b = false;
+    c.native_touch_wake_host = false;
     c.s24_motion_coalesce_host = false;
     c.s25_plus_gpsd_loop_host = false;
     c.gpu_frame_offload = false;
@@ -1369,6 +1370,69 @@ fn host_clear(mut c: Config) -> Config {
     c.host = None;
     c.given.remove("host-device");
     c
+}
+
+#[test]
+fn native_touch_wake_host_requires_matching_known_oled_hardware() {
+    for (row, model, device, soc) in [
+        ("galaxy-s23", "SM-S911B", "dm1q", "SM8550"),
+        ("galaxy-s24-ultra", "SM-S928U1", "e3q", "SM8650"),
+        ("galaxy-s25", "SM-S931B", "pa1q", "SM8750"),
+        ("galaxy-s25-plus", "SM-S936B", "pa2q", "SM8750"),
+        ("galaxy-s25-ultra", "SM-S938B", "pa3q", "SM8750"),
+        ("galaxy-s26", "SC-51G", "m1q", "SM8850"),
+        ("galaxy-s26-ultra", "SM-S948B", "m3q", "SM8850"),
+    ] {
+        let host = bhw::host_find(row).unwrap();
+        let mut facts =
+            bhw::HostFacts { model: model.into(), device: device.into(), soc_model: soc.into(), ..Default::default() };
+        assert!(native_touch_wake_host(host, &facts), "{row}");
+        facts.soc_model = "unknown".into();
+        assert!(!native_touch_wake_host(host, &facts), "{row}: mismatched SoC");
+        facts.soc_model = soc.into();
+        facts.device = "unknown".into();
+        assert!(!native_touch_wake_host(host, &facts), "{row}: mismatched device");
+        facts.device = device.into();
+        facts.model = "unknown".into();
+        assert!(!native_touch_wake_host(host, &facts), "{row}: forced profile only");
+    }
+    let host = bhw::host_find("galaxy-s24-ultra").unwrap();
+    let mut previous = bhw::HostFacts { model: "SM-S928B".into(), ..Default::default() };
+    assert!(native_touch_wake_host(host, &previous));
+    previous.device = "unknown".into();
+    assert!(!native_touch_wake_host(host, &previous));
+
+    let not_takeover = bhw::host_find("galaxy-a56").unwrap();
+    let facts = bhw::HostFacts {
+        model: "SM-A566E".into(),
+        device: "a56x".into(),
+        soc_model: "s5e8855".into(),
+        ..Default::default()
+    };
+    assert!(!native_touch_wake_host(not_takeover, &facts));
+}
+
+#[test]
+fn native_touch_wake_defaults_only_in_exclusive_takeover_and_can_be_disabled() {
+    let dir = testdir("native-touch-wake");
+    let image = image_set(&dir, "host-image");
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let props = dir.join("s25u.props");
+    write(&props, "[ro.product.model]: [SM-S938B]\n[ro.product.device]: [pa3q]\n[ro.soc.model]: [SM8750]\n");
+    let props = props.to_str().unwrap();
+    let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: dir.to_str().unwrap().into() };
+    let start = rig.finish(Some(props), None, None).unwrap();
+    assert!(start.wants_native_touch_wake());
+    assert!(start.touch_sleep);
+    assert!(!rig.finish(Some(props), None, Some("touch-wake-gesture=0")).unwrap().wants_native_touch_wake());
+    assert!(!rig.finish(Some(props), None, Some("touch-exclusive=0")).unwrap().wants_native_touch_wake());
+    assert!(!rig.finish(Some(props), None, Some("session-mode=hosted")).unwrap().wants_native_touch_wake());
+    assert!(!rig
+        .finish(None, Some("galaxy-s25-ultra"), Some("touch-wake-gesture=1"))
+        .unwrap()
+        .wants_native_touch_wake());
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1396,50 +1460,26 @@ fn s24_motion_coalesce_is_scoped_and_can_be_disabled() {
 }
 
 #[test]
-fn s24_camera_workaround_matches_only_the_reported_path() {
-    let dir = testdir("s24-camera-spin");
+fn s24_takeover_defaults_do_not_disable_the_camera_daemon() {
+    let dir = testdir("s24-torch-default");
     let image = image_set(&dir, "host-image");
     let meminfo = dir.join("meminfo");
     write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
     let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: dir.to_str().unwrap().into() };
     let props = host_props(&dir, "s24u", "SM-S928B", "SM8650");
-    let c = rig.finish(Some(&props), None, Some("display=drm")).unwrap();
-    let enabled = |mut c: Config, build, have_3d| {
-        let before = c.boot_args.clone();
-        let changed = c.apply_s24_camera_workaround(build, have_3d, BOOT_ARGS_SIZE);
-        assert_eq!(changed, c.boot_args != before);
-        if changed {
-            assert!(c.boot_args.contains("com.apple.intelligenceplatformd,com.apple.cameracaptured "));
-        }
-        changed
-    };
-    assert!(enabled(c.clone(), Some("24B156"), true));
-    assert!(!enabled(c.clone(), Some("24A446"), true));
-    assert!(!enabled(c.clone(), None, true));
-    assert!(!enabled(c.clone(), Some("24B156"), false));
-    let mut legacy = c.clone();
-    legacy.legacy_boot_args = true;
-    assert!(!enabled(legacy, Some("24B156"), true));
-    for extras in [&["display=drm", "session-mode=hosted"][..], &["display=shm"]] {
-        assert!(!enabled(rig.finish_sets(Some(&props), None, extras).unwrap(), Some("24B156"), true));
-    }
-    for (name, model, soc) in
-        [("s24u-other", "SM-S928U1", "SM8650"), ("s24-plus", "SM-S926B", "SM8650"), ("s25u", "SM-S938B", "SM8750")]
-    {
-        let other = host_props(&dir, name, model, soc);
-        assert!(!enabled(rig.finish(Some(&other), None, Some("display=drm")).unwrap(), Some("24B156"), true));
-    }
+    let cfg = rig.finish(Some(&props), None, Some("display=drm")).unwrap();
+    assert!(!cfg.boot_args.contains("com.apple.cameracaptured"));
     fs::remove_dir_all(dir).ok();
 }
 
 #[test]
-fn s24_camera_workaround_preserves_existing_labels_and_rollback() {
+fn additive_job_disable_preserves_existing_labels_and_explicit_enable() {
     let patch = |s: &str, size| {
         let mut args = s.to_owned();
-        let added = disable_job_boot_arg(&mut args, size, "com.apple.cameracaptured");
+        let added = disable_job_boot_arg(&mut args, size, "com.apple.gpsd");
         (args, added)
     };
-    let label = "com.apple.cameracaptured";
+    let label = "com.apple.gpsd";
     let existing = "-v oneios-disable-jobs-add=one,two debug=0x8";
     assert_eq!(
         patch(existing, BOOT_ARGS_SIZE),
@@ -2872,7 +2912,7 @@ fn separate_user_config_precedence_and_fallback() {
     assert_eq!(separate_config_path("/tmp/xh-standalone-dir", ""), None);
 
     // Fallback: without `<stage>/config/xnuhost.conf`, legacy `overlay/userland/xnuhost.conf` overrides `image/xnuhost.conf`.
-    write(&image_conf, "scale=2\npen=off\nencoder=off\n");
+    write(&image_conf, "scale=2\npen=off\nencoder=off\ntouch-wake-gesture=1\n");
     write(&overlay_conf, "scale=3\npen=auto\n");
     let c = run(&["--image", &image, "--data", data.to_str().unwrap(), "--ram", "4G"]).unwrap();
     assert_eq!(c.scale, 3);
@@ -2886,7 +2926,7 @@ fn separate_user_config_precedence_and_fallback() {
     // while keeping untouched keys (like `scale=3`) from image defaults.
     write(
         &user_conf,
-        "pen=off\nencoder=auto\ngpu-down=bottom\ncpu-ui-hold-ms=250\nframe-gap-probe=1\nthermal-cap-dwell-ms=120000\nthermal-cap-uclamp-max=448\n",
+        "pen=off\nencoder=auto\ngpu-down=bottom\ncpu-ui-hold-ms=250\nframe-gap-probe=1\ntouch-wake-gesture=0\nthermal-cap-dwell-ms=120000\nthermal-cap-uclamp-max=448\n",
     );
     let c = run(&["--image", &image, "--data", data.to_str().unwrap(), "--ram", "4G"]).unwrap();
     assert_eq!(c.scale, 3);
@@ -2895,6 +2935,7 @@ fn separate_user_config_precedence_and_fallback() {
     assert_eq!(c.gpu_down, GpuDown::Bottom);
     assert_eq!(c.cpu_ui_hold_ms, 250);
     assert!(c.frame_gap_probe);
+    assert!(!c.touch_wake_gesture);
     assert_eq!(c.thermal_cap_dwell_ms, 120_000);
     assert_eq!(c.thermal_cap_uclamp_max, Some(448));
     let switches = c.switches_line();
@@ -2917,6 +2958,8 @@ fn separate_user_config_precedence_and_fallback() {
         "--set",
         "frame-gap-probe=0",
         "--set",
+        "touch-wake-gesture=1",
+        "--set",
         "thermal-cap-dwell-ms=0",
         "--set",
         "thermal-cap-uclamp-max=0",
@@ -2927,6 +2970,7 @@ fn separate_user_config_precedence_and_fallback() {
     assert_eq!(c.gpu_down, GpuDown::Governor);
     assert_eq!(c.cpu_ui_hold_ms, 0);
     assert!(!c.frame_gap_probe);
+    assert!(c.touch_wake_gesture);
     assert_eq!(c.thermal_cap_dwell_ms, 0);
     assert_eq!(c.thermal_cap_uclamp_max, Some(0));
 

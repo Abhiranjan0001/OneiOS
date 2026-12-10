@@ -1015,6 +1015,13 @@ impl Backend for HalBackend {
         self.init()?;
         let level = level_milli.min(1000);
         let torch_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
+        // Capture metadata cannot turn off a separate sysfs path we used as a fallback.
+        let had_sysfs = self.torch_sysfs.is_some();
+        let tracked_off = if level == 0 {
+            clear_tracked_torch_at("", &mut self.torch_sysfs).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
+        } else {
+            Ok(())
+        };
         // If this camera (or its parent logical camera) is currently streaming, patch CAM_TAG_FLASH_MODE in the
         // capture request settings (ICameraDevice::setTorchMode returns CAMERA_IN_USE while a capture session is open).
         {
@@ -1028,7 +1035,7 @@ impl Backend for HalBackend {
                         st.settings = patched;
                         WAKE.notify_all();
                         cam_log!("hal: camera {torch_id} torch {level}/1000 via capture request");
-                        return Ok(());
+                        return tracked_off;
                     }
                 }
             }
@@ -1038,13 +1045,13 @@ impl Backend for HalBackend {
             let aidl_ok = device.is_some_and(|dev| {
                 call(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(off)", |p| write_torch_mode(p, false)).is_some()
             });
-            self.torch_device_id = None;
-            let prev_sysfs = self.torch_sysfs.take();
-            // Failsafe: if AIDL setTorchMode(off) failed (or sysfs was used), sweep all LED/switch/rear_flash
-            // sysfs nodes so the physical flashlight is never left permanently stuck ON.
-            let sysfs_ok =
-                if !aidl_ok || prev_sysfs.is_some() { force_sysfs_torch_off(prev_sysfs.as_deref()) } else { false };
-            if aidl_ok || prev_sysfs.is_some() || sysfs_ok {
+            if aidl_ok {
+                self.torch_device_id = None;
+            }
+            // If HAL OFF failed, keep its device ID for another direct attempt at teardown.
+            let sysfs_ok = (!aidl_ok || had_sysfs) && force_sysfs_torch_off(None);
+            tracked_off?;
+            if aidl_ok || (had_sysfs && self.torch_device_id.is_none()) || sysfs_ok {
                 cam_log!(
                     "hal: camera {torch_id} torch off{}",
                     if !aidl_ok && sysfs_ok { " (sysfs failsafe)" } else { "" }

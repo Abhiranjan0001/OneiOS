@@ -2126,6 +2126,15 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   brightness of 0 no longer sleeps it (since 2026-11-14). `touch-sleep=0` (`--set touch-sleep=0`, or the
   image's `xnuhost.conf`) keeps the IC awake at a display off (it sets `ONEIOS_TSP_OFF=0` for the bridge). After a SIGKILL of xnuhost
   the IC is woken by One UI's own input HAL when the return brings the framework back.
+- **Hardware double-tap to wake**: supported OLED Samsung Takeover profiles (S23, S24 Ultra, S25/S25+/S25 Ultra,
+  and Snapdragon S26/S26 Ultra) forward the selected native `sec_touchscreen`'s `KEY_WAKEUP` press only when that
+  evdev node advertises it and the guest display is off. The physical model, board and SoC must match the profile;
+  the established SM-S928B path tolerates missing board/SoC details. The bridge does not look for taps in normal
+  touch events or turn on firmware gestures. It sends one power-key press/release to wake, not unlock, the guest.
+  None of the touch controller's existing sleep/wake operations change. Use `touch-wake-gesture=0` to disable the
+  bridge; forcing the switch on cannot add a missing hardware capability. For other profiles or Hosted sessions it
+  stays off. The log's native touchscreen wake-support line proves the bridge armed, not that the controller
+  emitted a wake event; that requires locking and tapping on the phone.
 - **`--input-script FILE`** (`input-script=FILE`; `src/input_script.rs`, whose head has the format): touches and
   key presses from a text file, on the same virtio-input device, for a host with no touchscreen (the PC under
   qemu) and for repeatable checks. `abs` lines give the device its axes before the guest starts (a device
