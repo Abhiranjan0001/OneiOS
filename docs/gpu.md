@@ -32,6 +32,8 @@ drm2kgsl (external/virglrenderer src/drm/drm2kgsl, linked in) -> ioctl on /dev/k
 
 ## 2. Host side (`runtime/xnuhost`)
 
+The [frame handoff changes](idroid-frame-handoff.md) retain disjoint DRM damage and publish simultaneous virtio-GPU fence completions with one queue notification. They do not change render resolution.
+
 The host side is Rust since 2026-11-23 (branch `rust-runtime`; until then the same files in C: `src/virtio_gpu.c`,
 `src/gpu3d.h`/`.c`, `src/gpu3d_kgsl.c`, `tools/gpuctl.c`, built by `runtime/xnuhost/Makefile`). Every behaviour, log
 line and test case was kept ([runtime/RUST.md](../runtime/RUST.md)); the Rust GPU path first ran on the phone on

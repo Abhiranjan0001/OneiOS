@@ -225,8 +225,68 @@ fn rect_union(a: Rect, b: Rect) -> Rect {
         return a;
     }
     let (x, y) = (a.0.min(b.0), a.1.min(b.1));
-    let (x2, y2) = ((a.0 + a.2).max(b.0 + b.2), (a.1 + a.3).max(b.1 + b.3));
+    let x2 = a.0.saturating_add(a.2).max(b.0.saturating_add(b.2));
+    let y2 = a.1.saturating_add(a.3).max(b.1.saturating_add(b.3));
     (x, y, x2 - x, y2 - y)
+}
+
+/// Keep a few disjoint changes separate, rather than copying the space between them. Four rectangles bound the
+/// storage and copy overhead; highly fragmented damage falls back to the previous bounding rectangle.
+#[derive(Clone, Copy, Debug, Default)]
+struct Damage {
+    rects: [Rect; 4],
+    len: usize,
+}
+
+impl From<Rect> for Damage {
+    fn from(rect: Rect) -> Self {
+        let mut damage = Self::default();
+        damage.add(rect);
+        damage
+    }
+}
+
+impl Damage {
+    fn rects(&self) -> &[Rect] {
+        &self.rects[..self.len]
+    }
+
+    fn bounds(&self) -> Rect {
+        self.rects().iter().copied().fold(Rect::default(), rect_union)
+    }
+
+    fn merge(&mut self, other: Self) {
+        for &rect in other.rects() {
+            self.add(rect);
+        }
+    }
+
+    fn add(&mut self, mut rect: Rect) {
+        if rect.2 == 0 || rect.3 == 0 {
+            return;
+        }
+        let area = |r: Rect| u64::from(r.2) * u64::from(r.3);
+        let mut i = 0;
+        while i < self.len {
+            let old = self.rects[i];
+            let bounds = rect_union(old, rect);
+            // Containment, or nearby rectangles whose merged copy writes no more pixels than separate copies.
+            if area(bounds) <= area(old).saturating_add(area(rect)) {
+                rect = bounds;
+                self.len -= 1;
+                self.rects[i] = self.rects[self.len];
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        if self.len == self.rects.len() {
+            rect = rect_union(self.bounds(), rect);
+            self.len = 0;
+        }
+        self.rects[self.len] = rect;
+        self.len += 1;
+    }
 }
 
 /// Dumb buffers the DRM back end makes: with 4 buffers, one is on the panel (`front`), up to two are pipelined in
@@ -257,7 +317,7 @@ struct InFlight {
 /// and the flip thread submits the freshest buffer as soon as the in-flight commit completes (or `BUSY_RETRY_MS`
 /// elapses).
 ///
-/// `stale[b]`: what of buffer b is older than the frame (the union of the damage since b was last written), so a
+/// `stale[b]`: what of buffer b is older than the frame (the damage since b was last written), so a
 /// frame copies its damage plus whatever the buffer missed while the others were written.
 #[derive(Debug)]
 struct Chain {
@@ -276,7 +336,7 @@ struct Chain {
     /// monotonic sequence counter for `PageFlip.user_data` and atomic fence tracking (starts at 1 on first flip).
     flip_seq: u64,
     ready: Option<usize>,
-    stale: [Rect; DRM_BUFFERS],
+    stale: [Damage; DRM_BUFFERS],
     /// ready frames written over before they were flipped, for the 10 s line
     replaced: u64,
     /// Frames handed to the mailbox, successful KMS commits, and confirmed completions (the fence or
@@ -303,7 +363,7 @@ impl Chain {
             busy_since_us: 0,
             flip_seq: 0,
             ready: None,
-            stale: [(0, 0, w, h); DRM_BUFFERS],
+            stale: [Damage::from((0, 0, w, h)); DRM_BUFFERS],
             replaced: 0,
             queued: 0,
             committed: 0,
@@ -326,15 +386,16 @@ impl Chain {
     }
 
     /// A frame changed `r`: every buffer misses it until it is written.
-    fn damage(&mut self, r: Rect) {
+    fn damage(&mut self, damage: impl Into<Damage>) {
+        let damage = damage.into();
         for s in self.stale.iter_mut().take(self.n) {
-            *s = rect_union(*s, r);
+            s.merge(damage);
         }
     }
 
-    /// The buffer to write the frame into and the rectangle to copy into it (then counted as written); None: every
+    /// The buffer to write the frame into and the regions to copy into it (then counted as written); None: every
     /// buffer is on the panel, being submitted, or in flight, so the flip thread's next completion frees one.
-    fn begin(&mut self) -> Option<(usize, Rect)> {
+    fn begin(&mut self) -> Option<(usize, Damage)> {
         let b = (0..self.n)
             .filter(|&b| !self.is_busy(b))
             .find(|&b| Some(b) != self.ready)
@@ -349,7 +410,7 @@ impl Chain {
 
     /// The copy into b failed: it holds nothing of the frame.
     fn failed(&mut self, b: usize, full: Rect) {
-        self.stale[b] = full;
+        self.stale[b] = full.into();
     }
 
     /// Marks buffer `b` as `ready` for `drm_events_main` to submit (mailbox: replaces any older unsubmitted `ready`
@@ -3536,14 +3597,26 @@ fn clip_to(f: &Frame, (x, y, w, h): Rect) -> Rect {
     (x, y, w.min(f.width - x), h.min(f.height - y))
 }
 
-/// Copies a frame into a free dumb buffer with `write(view, rect)` and wakes `drm_events_main` to commit it. Never
-/// issues `ATOMIC` / `PAGE_FLIP` / `SETCRTC` ioctls on `xh-drm-copy` and never holds `Mutex<Drm>` across a copy or
+fn copy_damage(f: &Frame, damage: Damage, split: bool, mut write: impl FnMut(Rect) -> bool) -> bool {
+    if !split || damage.len <= 1 {
+        return write(clip_to(f, damage.bounds()));
+    }
+    damage.rects().iter().all(|&rect| {
+        let rect = clip_to(f, rect);
+        rect.2 == 0 || rect.3 == 0 || write(rect)
+    })
+}
+
+/// Copies a frame into a free dumb buffer with `write(view, rect)` and wakes `drm_events_main` to commit it once.
+/// Only the async BGRX path splits the copy; synchronous writers and DIRTYFB keep a single bounding rectangle.
+/// Never issues `ATOMIC` / `PAGE_FLIP` / `SETCRTC` ioctls on `xh-drm-copy` or holds `Mutex<Drm>` across a copy or
 /// commit, so `xh-drm-copy` returns as soon as the 4-strip copy finishes (~2 ms). Caller holds `d.drm_write`.
 fn drm_frame_locked(
     d: &Display,
     m: &Mutex<Drm>,
     _writer: &MutexGuard<'_, ()>,
-    damage: Rect,
+    damage: Damage,
+    split_damage: bool,
     write: &mut dyn FnMut(&Frame, Rect) -> bool,
 ) -> bool {
     let mut drm = lock_drm(m);
@@ -3553,7 +3626,7 @@ fn drm_frame_locked(
     drm.chain.damage(damage);
     if drm.present == Present::Dirty {
         let front = drm.chain.front;
-        let r = clip_to(&d.frame, std::mem::take(&mut drm.chain.stale[front]));
+        let r = clip_to(&d.frame, std::mem::take(&mut drm.chain.stale[front]).bounds());
         let Some(view) = drm.view(&d.frame, front) else { return false };
         let ok = write(&view, r);
         if ok {
@@ -3606,7 +3679,7 @@ fn drm_frame_locked(
     let Some(view) = drm.view(&d.frame, b) else { return false };
     drop(drm);
     // The 4-strip copy runs without Mutex<Drm> (drm_write stays held): `xh-drm-flip` commits/retires in parallel.
-    let ok = write(&view, clip_to(&d.frame, r));
+    let ok = copy_damage(&d.frame, r, split_damage, |rect| write(&view, rect));
     let mut drm = lock_drm(m);
     if drm.closed {
         return false;
@@ -3636,8 +3709,11 @@ fn drm_frame_locked(
 fn drm_sync_frame(d: &Display, m: &Mutex<Drm>, damage: Rect, write: &mut dyn FnMut(&Frame, Rect) -> bool) -> bool {
     let writer = d.drm_write.lock().unwrap_or_else(|e| e.into_inner());
     let superseded = d.drm_job.lock().unwrap_or_else(|e| e.into_inner()).supersede();
-    let damage = superseded.as_ref().map_or(damage, |old| rect_union(old.rect, damage));
-    let ok = drm_frame_locked(d, m, &writer, damage, write);
+    let mut damage = Damage::from(damage);
+    if let Some(old) = superseded.as_ref() {
+        damage.merge(old.damage);
+    }
+    let ok = drm_frame_locked(d, m, &writer, damage, false, write);
     drop(writer);
     if let Some(old) = superseded {
         if !old.acked {
@@ -3996,7 +4072,7 @@ struct DrmJob {
     offset: u64,
     stride: u32,
     size: (u32, u32),
-    rect: Rect,
+    damage: Damage,
     seq: u64,
     posted_us: i64,
     /// `display-ack=send`: the guest's flush was already answered when queued (`drm_post` ran `done(seq)`);
@@ -4017,22 +4093,22 @@ struct DrmQueue {
 }
 
 impl DrmQueue {
-    /// Queues `job` and returns `(generation, acked_at_send)`. Under `ack_send`, answers at enqueue only while the
-    /// mailbox was empty (backpressure: if an unpopped frame is still waiting, the copy thread fell behind so this
-    /// frame falls back to `done` completion).
-    fn post(&mut self, mut job: DrmJob, ack_send: bool) -> Option<(u64, bool)> {
+    /// Queues `job` and returns `(generation, acked_at_send, wake_copy_thread)`. Under `ack_send`, an empty mailbox
+    /// answers at enqueue. If an unpopped frame is still waiting, fall back to `done` completion for backpressure.
+    fn post(&mut self, mut job: DrmJob, ack_send: bool) -> Option<(u64, bool, bool)> {
         if self.closed {
             return None;
         }
         self.next_gen = self.next_gen.wrapping_add(1);
-        let can_ack = ack_send && self.job.is_none();
+        let was_empty = self.job.is_none();
+        let can_ack = ack_send && was_empty;
         if let Some((_, old)) = self.job.as_ref() {
-            job.rect = rect_union(old.rect, job.rect);
+            job.damage.merge(old.damage);
         }
         job.acked = can_ack;
         let gen = self.next_gen;
         self.job = Some((gen, job));
-        Some((gen, can_ack))
+        Some((gen, can_ack, was_empty))
     }
 
     fn take(&mut self) -> Option<(u64, DrmJob)> {
@@ -4075,15 +4151,15 @@ fn drm_post(
         return false;
     }
     let sent = now_us();
-    let acked = {
+    let (acked, wake) = {
         let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((_, acked)) = q.post(
+        let Some((_, acked, wake)) = q.post(
             DrmJob {
                 entries: entries.clone(),
                 offset,
                 stride,
                 size,
-                rect: (x, y, w, h),
+                damage: (x, y, w, h).into(),
                 seq,
                 posted_us: sent,
                 acked: false,
@@ -4093,9 +4169,12 @@ fn drm_post(
         ) else {
             return false;
         };
-        acked
+        (acked, wake)
     };
-    d.drm_job_posted.notify_one();
+    // The consumer only waits with an empty mailbox. Replacing an untaken job cannot make new work available.
+    if wake {
+        d.drm_job_posted.notify_one();
+    }
     if acked {
         crate::frame_path::answered((now_us() - sent).max(0) as u64);
         done(seq);
@@ -4194,14 +4273,21 @@ fn drm_copy_main() {
         }
         jobs += 1;
         stages.dequeued(job.posted_us, t0);
-        let (_, _, w, h) = clip_to(&d.frame, job.rect);
-        queued_bytes += u64::from(w) * u64::from(h) * 4;
+        queued_bytes += job
+            .damage
+            .rects()
+            .iter()
+            .map(|&rect| {
+                let (_, _, w, h) = clip_to(&d.frame, rect);
+                u64::from(w) * u64::from(h) * 4
+            })
+            .sum::<u64>();
         let writer = d.drm_write.lock().unwrap_or_else(|e| e.into_inner());
         let current = d.drm_job.lock().unwrap_or_else(|e| e.into_inner()).is_current(gen);
         if !current {
             // A newer frame superseded this popped job before we acquired drm_write: keep its damage for subsequent
             // buffers, never draw stale pixels over the newer frame, and retire its flush cleanly.
-            lock_drm(m).chain.damage(job.rect);
+            lock_drm(m).chain.damage(job.damage);
             superseded += 1;
             drop(writer);
             if !job.acked {
@@ -4212,13 +4298,14 @@ fn drm_copy_main() {
         }
         let mut bytes = 0u64;
         let mut copy_time = None;
-        let ok = drm_frame_locked(d, m, &writer, job.rect, &mut |view, (x, y, w, h)| {
+        let ok = drm_frame_locked(d, m, &writer, job.damage, true, &mut |view, (x, y, w, h)| {
             let begin = now_us();
             let ok =
                 crate::virtio_gpu::blob_rows_bgrx(&job.entries, job.offset, job.stride, job.size, [x, y, w, h], view);
-            copy_time = Some((begin, now_us()));
+            let first = copy_time.map_or(begin, |(first, _)| first);
+            copy_time = Some((first, now_us()));
             if ok {
-                bytes = u64::from(w) * u64::from(h) * 4;
+                bytes += u64::from(w) * u64::from(h) * 4;
             }
             ok
         });

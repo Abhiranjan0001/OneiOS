@@ -1381,9 +1381,18 @@ impl Gpu {
     /// A missing ring drains the whole context on teardown.
     fn retire(&self, ctx: u32, ring: Option<u32>, fence: u64) {
         let done = lock(&self.lanes).fences.take_completed(ctx, ring, fence);
-        for p in done.into_pending() {
-            self.push_pending(&p);
+        let Some(first) = done.first else { return };
+        if done.rest.is_empty() {
+            self.push_pending(&first);
+            return;
         }
+
+        // These fences are already complete. Return them in submission order under one device lock,
+        // then notify once. The generation check remains serialized with queue reset.
+        let Some(dev) = self.dev() else { return };
+        let guard = dev.lock();
+        let generation = self.gen.load(Ordering::Acquire);
+        guard.push_batch(0, done.into_pending().filter(|p| p.gen == generation).map(|p| (p.head, p.written)));
     }
 
     fn hold(&self, p: Pending) {

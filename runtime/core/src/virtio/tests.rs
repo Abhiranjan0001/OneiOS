@@ -587,3 +587,42 @@ fn push_quiet_and_signal_queue_batch_interrupt() {
     assert_eq!(testing::spi_raised(73), raised + 1);
     assert_eq!(dev.mmio_read(0x60, 4), ISR_QUEUE as u64);
 }
+
+#[test]
+fn push_batch_returns_chains_in_order_and_respects_interrupt_suppression() {
+    testing::install();
+    let reg = Registry::new();
+    let info = Info { device_id: 96, nqueues: 2, ..Info::default() };
+    let dev = Virtio::create_in(&reg, 0, 78, info, Quiet, "virtio-quiet").unwrap();
+    let ram = GuestRam::new(0x20000);
+    let mut d = Driver::up(dev.clone(), 0, 2, 8, ram.pa(0)).unwrap();
+    let raised = testing::spi_raised(78);
+
+    let collect = |d: &mut Driver, q| {
+        let mut chains = Vec::new();
+        let mut iov = [Viov::EMPTY; 4];
+        for i in 0..3 {
+            d.send(q, &[(ram.pa(0x10000 + i * 16), 16, true)], false);
+        }
+        for len in [4, 8, 12] {
+            let (head, _) = dev.pop(q, &mut iov).unwrap();
+            chains.push((head, len));
+        }
+        chains
+    };
+
+    dev.lock().push_batch(0, []);
+    assert_eq!(testing::spi_raised(78), raised);
+    ram.set_u16(0x1000, 1);
+    let chains = collect(&mut d, 0);
+    dev.lock().push_batch(0, chains);
+    assert_eq!([d.reap(0), d.reap(0), d.reap(0)].map(|item| item.map(|(_, len)| len)), [Some(4), Some(8), Some(12)]);
+    assert_eq!(testing::spi_raised(78), raised);
+
+    ram.set_u16(0x1000, 0);
+    let chains = collect(&mut d, 0);
+    dev.lock().push_batch(0, chains);
+    assert_eq!(d.used_idx(0), 6);
+    assert_eq!([d.reap(0), d.reap(0), d.reap(0)].map(|item| item.map(|(_, len)| len)), [Some(4), Some(8), Some(12)]);
+    assert_eq!(testing::spi_raised(78), raised + 1);
+}

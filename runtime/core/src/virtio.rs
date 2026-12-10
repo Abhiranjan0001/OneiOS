@@ -415,6 +415,25 @@ impl<D> std::ops::Deref for Guard<'_, D> {
     }
 }
 
+impl<D: Device> Guard<'_, D> {
+    /// Returns a batch that completed together, publishing every used entry before one queue interrupt.
+    /// Submitters must not hold back an already completed chain waiting for a future batch.
+    pub fn push_batch(&self, queue: u32, chains: impl IntoIterator<Item = (u16, u32)>) {
+        let qi = queue as usize;
+        if qi >= QUEUES {
+            return;
+        }
+        let mut st = self.virtio.st();
+        let mut signal = false;
+        for (head, written) in chains {
+            signal |= self.virtio.put_ring(&mut st, qi, head, written);
+        }
+        if signal {
+            self.virtio.raise(&mut st, ISR_QUEUE);
+        }
+    }
+}
+
 impl<D> Drop for Guard<'_, D> {
     fn drop(&mut self) {
         self.virtio.holder.release(&self.virtio.label); // before the unlock (`_raw` drops after this)
