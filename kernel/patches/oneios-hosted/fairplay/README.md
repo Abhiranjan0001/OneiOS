@@ -143,14 +143,19 @@ into `fairplayd.H2`), which opens the service with the type `0x4f4e45` and gets 
 
 | Selector | What |
 |---|---|
-| 0 register | no arguments; this client becomes the handler |
-| 1 next | writes `[u32 id][u32 selector][u32 len][bytes]`; `kIOReturnTimeout` when nothing is queued (it waits up to a second) |
+| 0 register | no arguments; only a process whose name starts with `fairplayd` (where the companion runs) may register, and a second connection is refused with `kIOReturnBusy` while one is registered |
+| 1 next | writes `[u32 id][u32 selector][u32 len][bytes]`; `kIOReturnTimeout` when nothing is queued (it sleeps on the relay lock up to a second), `kIOReturnNoSpace` when the caller's output is too small for the request, which is then left queued for a larger buffer |
 | 2 answer | reads `[u32 id][u32 status][u32 len][bytes]`; `kIOReturnNotFound` for an answer that came after its caller gave up |
 
-The caller's side (`fairplayRelay`): it queues the frame, waits up to 5 s for the answer and writes it back; with no
-handler registered it answers `kIOReturnNotReady`, and a handler that does not answer in time answers
-`kIOReturnTimeout`. Four requests are in flight at most (`kIOReturnNoResources` beyond that), and every buffer is
-copied under the relay lock, so a slot is free as soon as its caller has read the answer. Nothing is invented in the
+Only the connection that registered may call `next` or `answer`, and only it can unregister (`clientClose` and
+`stop`); every other connection gets `kIOReturnNotAttached`. A connection that never registered can therefore
+neither read a queued request nor answer one.
+
+The caller's side (`fairplayRelay`): it queues the frame, wakes a waiting `next`, sleeps on the request itself with
+a 5 s deadline (`IOLockSleepDeadline`, no polling) and writes the answer back; with no handler registered it answers
+`kIOReturnNotReady`, and a handler that does not answer in time answers `kIOReturnTimeout`. Four requests are in
+flight at most (`kIOReturnNoResources` beyond that), and every buffer is copied under the relay lock, so a slot is
+free as soon as its caller has read the answer. Nothing is invented in the
 kernel: what a request means, and what answers it, is decided in user space, where sapd's signer
 (`127.0.0.1:8099`), CoreADI and the rest of the system are at hand. The companion's handler today logs the request
 and answers `kIOReturnNotReady` for the shapes it does not implement yet; the frame semantics of Apple's

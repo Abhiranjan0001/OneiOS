@@ -92,6 +92,8 @@
 // force-loaded like keystore) and staged by `oneios-tool image fairplay-patch` / build image --patch-fairplay;
 // the boot-log evidence it produces is the `oneios-fairplay: ...` lines and the per-selector accounting.
 #include <IOKit/IODeviceTreeSupport.h>
+#include <kern/clock.h>          // clock_interval_to_deadline (the relay's waits)
+#include <kern/kern_types.h>     // THREAD_UNINT, THREAD_TIMED_OUT
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
@@ -111,6 +113,8 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void proc_selfname(char *buf, int size);
+// The relay's handler connection (defined with the other user clients below; the relay state points at it).
+class OneiOSFairPlayRelayUserClient;
 extern "C" void oneios_late_init_fairplay(void) __asm__("__GLOBAL__sub_I_OneiOSFairPlay.cpp");
 
 namespace {
@@ -908,7 +912,10 @@ static IOLock *gRelayLock;
 static RelayRequest gRelay[kRelaySlots];
 static uint32_t gRelayNextId = 1;
 static bool gRelayHandler;
+static uint32_t gRelayQueuedEvent;             // the event a "next" waits on (its address is the key)
 static volatile uint32_t gRelayLogged;
+static OneiOSFairPlayRelayUserClient *gRelayClient;   // the connection that registered: the only one that may
+                                                     // read requests, answer them or unregister
 
 void logRelay(const char *what, uint32_t selector, uint32_t id, size_t len)
 {
@@ -929,7 +936,7 @@ IOReturn fairplayRelay(IOExternalMethodArguments *args, uint32_t selector)
     if (rc != kIOReturnSuccess) { memset(in, 0, sizeof in); return rc; }
     if (gRelayLock == nullptr) { memset(in, 0, sizeof in); return kIOReturnNotReady; }
     IOLockLock(gRelayLock);
-    if (!gRelayHandler) {
+    if (!gRelayHandler || gRelayClient == nullptr) {
         IOLockUnlock(gRelayLock);
         memset(in, 0, sizeof in);
         return kIOReturnNotReady;                    // nothing to bridge to
@@ -953,67 +960,70 @@ IOReturn fairplayRelay(IOExternalMethodArguments *args, uint32_t selector)
     req->rc = kIOReturnNotReady;
     req->outLen = 0;
     const uint32_t id = req->id;
-    IOLockUnlock(gRelayLock);
-    memset(in, 0, sizeof in);
-    logRelay("queued", selector, id, len);
-
+    IOLockWakeup(gRelayLock, &gRelayQueuedEvent, true);   // a "next" is waiting for work
+    // Wait on the request itself, with a deadline: no polling, and a handler that never answers cannot hang us.
+    AbsoluteTime deadline;
+    clock_interval_to_deadline(kRelayWaitMs, kMillisecondScale, &deadline);
+    while (!req->answered) {
+        if (IOLockSleepDeadline(gRelayLock, &req->answered, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+    }
     uint8_t out[kScopedMaxInput];
     size_t outLen = 0;
     IOReturn answer = kIOReturnTimeout;
-    for (uint32_t waited = 0; waited < kRelayWaitMs; waited += 5) {
-        IOLockLock(gRelayLock);
-        const bool done = req->answered;
-        if (done) {
-            answer = req->rc;
-            outLen = req->outLen;
-            if (outLen > sizeof out) outLen = sizeof out;
-            memcpy(out, req->out, outLen);
-        }
-        IOLockUnlock(gRelayLock);
-        if (done) break;
-        IOSleep(5);
+    if (req->answered) {
+        answer = req->rc;
+        outLen = req->outLen;
+        if (outLen > sizeof out) outLen = sizeof out;
+        memcpy(out, req->out, outLen);
     }
     // The slot is free again whatever happened: the handler's answer carries the id, and one that arrives late
     // finds no request and is dropped.
-    IOLockLock(gRelayLock);
     req->used = false;
     IOLockUnlock(gRelayLock);
-    if (answer != kIOReturnSuccess) {
-        logRelay(answer == kIOReturnTimeout ? "no answer" : "not answered by the handler", selector, id, len);
-        return answer;
-    }
-    logRelay("answered", selector, id, outLen);
+    memset(in, 0, sizeof in);
+    logRelay(answer == kIOReturnSuccess ? "answered" : (answer == kIOReturnTimeout ? "no answer" : "not answered by the handler"),
+             selector, id, answer == kIOReturnSuccess ? outLen : len);
+    if (answer != kIOReturnSuccess) return answer;
     return writeOutput(args, out, outLen);
 }
 
-// The handler's "next": the oldest request nobody has taken, or kIOReturnTimeout.
+// The handler's "next": the oldest request nobody has taken, or kIOReturnTimeout. The whole frame must fit the
+// caller's output, or the request is left queued for a larger buffer (it is never taken and lost).
 IOReturn fairplayRelayNext(IOExternalMethodArguments *args)
 {
     const IOByteCount cap = outputCapacity(args);
     if (gRelayLock == nullptr || cap < kRelayHead) return kIOReturnBadArgument;
     uint8_t buf[kRelayHead + kScopedMaxInput];
     size_t total = 0;
-    for (uint32_t waited = 0; waited < kRelayNextMs; waited += 5) {
-        IOLockLock(gRelayLock);
+    IOLockLock(gRelayLock);
+    AbsoluteTime deadline;
+    clock_interval_to_deadline(kRelayNextMs, kMillisecondScale, &deadline);
+    for (;;) {
         RelayRequest *req = nullptr;
         for (uint32_t i = 0; i < kRelaySlots; ++i) {
             if (gRelay[i].used && !gRelay[i].taken && !gRelay[i].answered) { req = &gRelay[i]; break; }
         }
         if (req != nullptr) {
+            const size_t need = kRelayHead + req->len;
+            if (need > cap) {                            // too small for this request: leave it for a larger buffer
+                IOLockUnlock(gRelayLock);
+                return kIOReturnNoSpace;
+            }
             req->taken = true;
             const uint32_t len32 = (uint32_t)req->len;
             memcpy(buf, &req->id, 4);
             memcpy(buf + 4, &req->selector, 4);
             memcpy(buf + 8, &len32, 4);
             memcpy(buf + kRelayHead, req->in, req->len);
-            total = kRelayHead + req->len;
+            total = need;
             IOLockUnlock(gRelayLock);
             break;
         }
-        IOLockUnlock(gRelayLock);
-        IOSleep(5);
+        if (IOLockSleepDeadline(gRelayLock, &gRelayQueuedEvent, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+            IOLockUnlock(gRelayLock);
+            return kIOReturnTimeout;
+        }
     }
-    if (total == 0) return kIOReturnTimeout;
     return writeOutput(args, buf, total);
 }
 
@@ -1040,6 +1050,7 @@ IOReturn fairplayRelayAnswer(IOExternalMethodArguments *args)
         req->outLen = outLen;
         memcpy(req->out, in + kRelayHead, outLen);
         req->answered = true;
+        IOLockWakeup(gRelayLock, &req->answered, true);   // the caller waits on this request
     }
     IOLockUnlock(gRelayLock);
     memset(in, 0, sizeof in);
@@ -1229,28 +1240,54 @@ void logFairPlayUCOpen(uint32_t index)
 // It is OneiOS's own class, not one of the entitled Apple spellings: Apple's clients never see it.
 class OneiOSFairPlayRelayUserClient : public IOUserClient {
     OSDeclareDefaultStructors(OneiOSFairPlayRelayUserClient)
+    // Only the connection that registered may read requests, answer them or unregister (a review finding: any
+    // connection could otherwise dequeue and answer). Registration itself is limited to the FairPlay daemons,
+    // which is where the companion runs.
+    bool ownsRelay() {
+        IOLockLock(gRelayLock);
+        const bool mine = (gRelayClient == this);
+        IOLockUnlock(gRelayLock);
+        return mine;
+    }
+    void unregister() {
+        if (gRelayLock == nullptr) return;
+        IOLockLock(gRelayLock);
+        if (gRelayClient == this) {
+            gRelayClient = nullptr;
+            gRelayHandler = false;
+        }
+        IOLockUnlock(gRelayLock);
+    }
 public:
     IOReturn clientClose() override {
-        if (gRelayLock != nullptr) {
-            IOLockLock(gRelayLock);
-            gRelayHandler = false;
-            IOLockUnlock(gRelayLock);
-        }
+        unregister();
         terminate();
         return kIOReturnSuccess;
     }
+    void stop(IOService *provider) override {
+        unregister();
+        IOUserClient::stop(provider);
+    }
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                             OSObject *, void *) override {
-        if (!args) return kIOReturnError;
+        if (!args || gRelayLock == nullptr) return kIOReturnError;
         switch (selector) {
-        case 0:
-            if (gRelayLock == nullptr) return kIOReturnNotReady;
+        case 0: {
+            char name[32] = "";
+            proc_selfname(name, sizeof name);
+            if (strncmp(name, "fairplayd", 9) != 0) return kIOReturnNotPermitted;
             IOLockLock(gRelayLock);
+            if (gRelayClient != nullptr && gRelayClient != this) {
+                IOLockUnlock(gRelayLock);
+                return kIOReturnBusy;                     // another connection already serves the relay
+            }
+            gRelayClient = this;
             gRelayHandler = true;
             IOLockUnlock(gRelayLock);
             return kIOReturnSuccess;
-        case 1: return fairplayRelayNext(args);
-        case 2: return fairplayRelayAnswer(args);
+        }
+        case 1: return ownsRelay() ? fairplayRelayNext(args) : kIOReturnNotAttached;
+        case 2: return ownsRelay() ? fairplayRelayAnswer(args) : kIOReturnNotAttached;
         default: return kIOReturnBadArgument;
         }
     }
