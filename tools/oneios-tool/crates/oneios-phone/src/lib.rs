@@ -15,6 +15,7 @@ pub mod devices;
 pub mod host;
 pub mod hw;
 pub mod identity;
+mod install_ipa;
 pub mod kb;
 pub mod local;
 pub mod log;
@@ -46,6 +47,14 @@ pub struct Cli {
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Install a signed IPA on an explicitly selected, already paired iOS device, using ideviceinstaller
+    InstallIpa {
+        /// Path to a local .ipa archive
+        ipa: std::path::PathBuf,
+        /// The iOS device UDID shown by libimobiledevice, not the Android ADB serial
+        #[arg(long)]
+        ios_udid: String,
+    },
     /// Run or report a native-display benchmark (logs stay local)
     Benchmark {
         #[command(subcommand)]
@@ -614,6 +623,13 @@ fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
 pub fn main(cli: Cli) -> i32 {
     let serial = cli.serial.as_deref();
     let result = match cli.command {
+        Command::InstallIpa { ipa, ios_udid } => {
+            if serial.is_some() {
+                Err(anyhow::anyhow!("install-ipa does not use --serial; choose the paired iOS target with --ios-udid"))
+            } else {
+                install_ipa::run(&ipa, &ios_udid)
+            }
+        }
         Command::Benchmark { command } => benchmark::execute(serial, command),
         Command::SparseWrite { out, gunzip, expect_size } => phone::sparse_write(&out, gunzip, expect_size),
         Command::Standby { label, count } => Adb::connect(serial).and_then(|adb| standby::run(&adb, &label, count)),
@@ -862,6 +878,17 @@ mod cli_tests {
     struct TestPhoneCli {
         #[command(flatten)]
         cli: Cli,
+    }
+
+    #[test]
+    fn phone_install_ipa_requires_explicit_ios_target_and_has_no_system_mode() {
+        let udid = "00008030-001A2B3C4D5E6F78";
+        assert!(TestPhoneCli::try_parse_from(["phone", "install-ipa", "App.ipa"]).is_err());
+        assert!(
+            TestPhoneCli::try_parse_from(["phone", "install-ipa", "App.ipa", "--ios-udid", udid, "--system",]).is_err()
+        );
+        let parsed = TestPhoneCli::try_parse_from(["phone", "install-ipa", "App.ipa", "--ios-udid", udid]).unwrap();
+        assert!(matches!(parsed.cli.command, Command::InstallIpa { ios_udid, .. } if ios_udid == udid));
     }
 
     #[test]

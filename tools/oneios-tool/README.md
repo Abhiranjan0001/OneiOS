@@ -2359,6 +2359,7 @@ gzip stream and broke twice (below, "The copy that goes on"); the copy in chunks
 on the phone**. `scripts/phone/stage.sh` stays until they have.
 
 ```sh
+oneios-tool phone install-ipa FILE.ipa --ios-udid UDID  # host ideviceinstaller from PATH; installs a signed, provisioned app on an already paired USB iOS device, not via ADB (docs/building.md)
 oneios-tool phone status                      # root, the host phone, the installed app, Treble standalone mode/slot/live xnuhost pid, the session, the boot screen's step, `oneios_root.sh status` (when staged; Treble log summary otherwise); a retained PID file alone is not live (read only)
 oneios-tool phone stage runtime DIR           # an unpacked runtime package, through oneios_root.sh begin/receive/finish
                                               #   (finish's ten fields: runtime.json's kernel build_id, sha256, xnu last,
