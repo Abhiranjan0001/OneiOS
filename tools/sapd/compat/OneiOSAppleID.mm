@@ -297,6 +297,19 @@ static BOOL oneios_replace_method(Class target, const char *selectorName, const 
     if (!method || !oneios_is_own_method(target, method, selector))
         return YES;
     if (!oneios_matches_signature(method, expectedRet, expectedArgs, argCount)) {
+        // The real type encoding, so a boot log says what the method is and not only that it did not fit. On
+        // iOS 27.2.1 (24B156) +[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:] still did not
+        // fit the three-argument table this build expects (an S25 Ultra boot of 2026-12-10): this line names its
+        // encoding, and the table follows from it.
+        const char *encoding = method_getTypeEncoding(method);
+        char expected[96];
+        size_t used = (size_t)snprintf(expected, sizeof expected, "%s (", expectedRet);
+        for (unsigned i = 0; i < argCount && used + 4 < sizeof expected; ++i) {
+            used += (size_t)snprintf(expected + used, sizeof expected - used, "%s%s", i ? "," : "", expectedArgs[i]);
+        }
+        snprintf(expected + used, sizeof expected - used, ")");
+        os_log(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@: unexpected ABI: the method is \"%s\" (%u args), this build expects %s",
+               label, encoding ? encoding : "(none)", method_getNumberOfArguments(method), expected);
         if (error)
             *error = oneios_appleid_error([NSString stringWithFormat:@"Unexpected %@ ABI", label]);
         return NO;
