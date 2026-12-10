@@ -7,6 +7,8 @@ pub mod backend;
 #[path = "unsupported.rs"]
 pub mod backend;
 pub mod call_audio;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub mod euicc;
 
 use crate::proto::*;
 

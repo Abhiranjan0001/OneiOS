@@ -15,6 +15,11 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # The NDK for every part (runtime/ndk-cc, the build scripts, the tests that probe the NDK's headers): CI sets ANDROID_NDK_ROOT
 export NDK=${NDK:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-$HOME/Android/Sdk/ndk/28.2.13676358}}}
 sh tests/return-chord.sh
+# Exercise the native eUICC command framing and cleanup without a modem.
+tmp_euicc=$(mktemp -d)
+trap 'rm -rf "$tmp_euicc"' EXIT
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror bridges/baseband/vendor/tests/euicc_read_fixture.c -o "$tmp_euicc/euicc"
+"$tmp_euicc/euicc"
 cargo test --workspace --locked
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings

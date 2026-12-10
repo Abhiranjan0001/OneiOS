@@ -256,3 +256,18 @@ The S24 Ultra candidate shares the Qualcomm bridge; its rmnet data link mapping,
 Validate with a known working ordinary SIM: compare registration and data after disabling Wi-Fi, send and receive a text (including the incoming banner), then use a consenting test handset for incoming and outgoing calls and check audio in both directions. Hang up, return to One UI, and repeat a data request and ordinary call there. Test a session restart and an early exit as separate cases. Record device and build, not SIM or phone identifiers. A green host test proves neither carrier compatibility nor voice/audio on a phone.
 
 Reference: [ASoftware v0.1.8](https://github.com/alpersamur3/asoft-ios-android/releases/tag/v0.1.8) reports calls, SMS and mobile data on one rooted S25 Ultra; its report describes sound only as partial. The source brought over is the [asoft-hosted snapshot](https://github.com/alpersamur3/asoft-hosted/tree/f3af69576aff59c8b54058586c95236e7c290244). The private binary from their release is not used.
+
+
+### Read-only native eUICC discovery (Takeover)
+
+With this runtime staged and iOS already running in exclusive Takeover on a supported S24/S25 Ultra, run
+`oneios-tool phone sim profiles --slot 1` (or `--slot 2` to query that physical modem slot).
+This sends only GSMA ES10c GetProfilesInfo through a private QMI UIM logical channel over QRTR and closes the channel
+on success or error. It does not use Android Settings, show identifiers, select a line, provision, enable, or delete
+anything. The runtime helper prints enabled/disabled/unknown counts only. An empty list is distinct from failure.
+The query is deliberately not exposed to guest applications as raw SIM/APDU access. Native settings UI and profile
+mutations are separate work. Host tests are not proof that the Samsung firmware accepts this query in Takeover.
+
+References: [GSMA SGP.22](https://www.gsma.com/solutions-and-impact/technologies/esim/esim-specification/),
+[libqmi UIM wire schema](https://github.com/linux-mobile-broadband/libqmi/blob/main/data/qmi-service-uim.json),
+[lpac ES10c interoperability reference](https://github.com/estkme-group/lpac/blob/main/euicc/es10c.c).

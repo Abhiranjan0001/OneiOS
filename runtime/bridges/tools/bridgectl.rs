@@ -819,11 +819,58 @@ fn audio_loop(args: &[String]) -> i32 {
     i32::from(heard.len() * 2 < clicks)
 }
 
+/// Internal Android runtime entry point used by oneios-tool phone sim profiles.
+#[cfg(target_os = "android")]
+fn euicc_profiles(args: &[String]) -> i32 {
+    let [slot] = args else {
+        eprintln!("euicc: specify one modem slot (1 or 2)");
+        return 2;
+    };
+    let Ok(slot @ (1 | 2)) = slot.parse::<u8>() else {
+        eprintln!("euicc: invalid modem slot; choose 1 or 2");
+        return 2;
+    };
+    let eligible = hw::host_read("", "").is_ok_and(|h| {
+        (h.model == "SM-S928B" && h.device == "e3q" && h.soc_model.eq_ignore_ascii_case("SM8650"))
+            || (h.model.starts_with("SM-S938") && h.device == "pa3q" && h.soc_model.eq_ignore_ascii_case("SM8750"))
+    });
+    let exclusive = std::process::Command::new("/system/bin/pidof")
+        .arg("system_server")
+        .status()
+        .is_ok_and(|status| status.code() == Some(1));
+    if !eligible || !exclusive {
+        eprintln!("euicc: requires a matched S24/S25 Ultra in exclusive Takeover");
+        return 1;
+    }
+    match onebridges::baseband::euicc::probe_profiles(slot) {
+        Ok(counts) => {
+            println!(
+                "euicc slot {slot}: {} enabled, {} disabled, {} unknown",
+                counts.enabled, counts.disabled, counts.unknown
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("euicc slot {slot}: profile enumeration failed ({e})");
+            1
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn euicc_profiles(_: &[String]) -> i32 {
+    eprintln!("euicc: runs only on a supported Android device in Takeover");
+    2
+}
+
 fn main() {
     // As the C tool: output into a closed pipe (`bridgectl cpu | head`) ends it quietly, not with a panic.
     // SAFETY: setting a signal's disposition to its default, before any thread starts.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "euicc-profiles") {
+        std::process::exit(euicc_profiles(&args[2..]));
+    }
     // The bridges' own lines (why a HAL was not found, the HAL's state), as xnuhost logs them.
     onebridges::log::set_sink(onebridges::log::Sink::Custom(Arc::new(|level, line: &str| {
         println!("  {}{line}", if level == onebridges::log::Level::Error { "error: " } else { "" });

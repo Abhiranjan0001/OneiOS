@@ -431,6 +431,12 @@ pub enum SimCommand {
     },
     /// Pre-switch eSIM & eUICC readiness check (eUICC state, slot-switch mode, active/stored counts, LPA services)
     Esim,
+    /// Read eSIM profile counts in a running iOS Takeover session (no changes)
+    Profiles {
+        /// Physical modem slot to query; this does not select or change the active SIM
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
+        slot: u8,
+    },
     /// Probe Samsung `rild` AIDL `IRadio*` v2 HALs over `/dev/binder` using `cellctl` (read-only by default; `--live` in a session)
     Probe {
         /// Restrict to slot 1 or 2 (default: both slots)
@@ -658,6 +664,7 @@ pub fn main(cli: Cli) -> i32 {
             None => sim::status(&adb, true, &None),
             Some(SimCommand::Status { detail, save }) => sim::status(&adb, detail, &save),
             Some(SimCommand::Esim) => sim::esim(&adb),
+            Some(SimCommand::Profiles { slot }) => sim::profiles(&adb, slot),
             Some(SimCommand::Probe { slot, binary, live, timeout_ms, save }) => {
                 sim::probe(&adb, slot, binary.as_deref(), live, timeout_ms, &save)
             }
@@ -932,6 +939,10 @@ mod cli_tests {
 
         let esim = TestPhoneCli::try_parse_from(["phone", "sim", "esim"]).unwrap();
         assert!(matches!(esim.cli.command, Command::Sim { command: Some(SimCommand::Esim) }));
+        let profiles = TestPhoneCli::try_parse_from(["phone", "sim", "profiles", "--slot", "2"]).unwrap();
+        assert!(matches!(profiles.cli.command, Command::Sim { command: Some(SimCommand::Profiles { slot: 2 }) }));
+        assert!(TestPhoneCli::try_parse_from(["phone", "sim", "profiles"]).is_err());
+        assert!(TestPhoneCli::try_parse_from(["phone", "sim", "profiles", "--slot", "3"]).is_err());
 
         let probe =
             TestPhoneCli::try_parse_from(["phone", "sim", "probe", "--slot", "1", "--live", "--timeout-ms", "1500"])

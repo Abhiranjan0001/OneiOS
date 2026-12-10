@@ -298,6 +298,19 @@ fn touch_log_reports_merged_counter() {
 }
 
 #[test]
+fn native_wake_requires_the_selected_exclusive_touchscreen_and_real_evdev_capability() {
+    let mut keys = [0; 96];
+    keys[usize::from(KEY_WAKEUP) / 8] = 1 << (KEY_WAKEUP % 8);
+    assert!(native_wake_source(true, true, true, true, "sec_touchscreen", &keys));
+    assert!(!native_wake_source(false, true, true, true, "sec_touchscreen", &keys));
+    assert!(!native_wake_source(true, false, true, true, "sec_touchscreen", &keys));
+    assert!(!native_wake_source(true, true, false, true, "sec_touchscreen", &keys));
+    assert!(!native_wake_source(true, true, true, false, "sec_touchscreen", &keys));
+    assert!(!native_wake_source(true, true, true, true, "external-touch", &keys));
+    assert!(!native_wake_source(true, true, true, true, "sec_touchscreen", &[0; 96]));
+}
+
+#[test]
 fn native_wake_maps_one_power_pair_only_with_panel_off() {
     let mut g = Guest::new(54);
     let mut s = Source::new(g.dev.clone(), "touch", true);
