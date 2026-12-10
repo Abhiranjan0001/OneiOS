@@ -982,7 +982,6 @@ public:
         } else {
             switch (selector) {
                 case kSelScopedSign:          rc = fairplayScopedSign(args);       break;
-                case kSelScopedSign:          rc = fairplayScopedSign(args);       break;
                 case kSelDeviceIdentity:      rc = fairplayDeviceIdentity(args);   break;
                 case kSelProvisioning:        rc = fairplayProvision(args);        break;
                 case kSelHwInfo:              rc = fairplayHwInfo(args);           break;
