@@ -27,6 +27,7 @@
 
 pub mod build_oneios_aes;
 pub mod build_oneios_audio;
+pub mod build_oneios_baseband;
 pub mod build_oneios_board;
 pub mod build_oneios_codec;
 pub mod build_oneios_display;
@@ -80,6 +81,8 @@ pub enum Archive {
     Audio,
     /// The video encoder and decoder: VideoToolbox's paravirtualization driver (liboneioscodec.a)
     Codec,
+    /// The guest cellular transport and IOKit services.
+    Baseband,
     /// virtio-gpu 3D and Metal's kernel side (liboneiosgpu.a)
     Gpu,
     /// The display (libNativeLegacyDisplay.late.a)
@@ -203,6 +206,7 @@ pub fn main(command: Command) -> i32 {
             Archive::Hid => build_oneios_hid::main(),
             Archive::Audio => build_oneios_audio::main(),
             Archive::Codec => build_oneios_codec::main(),
+            Archive::Baseband => build_oneios_baseband::main(),
             Archive::Gpu => build_oneios_gpu::main(),
             Archive::Display => build_oneios_display::main(),
         }

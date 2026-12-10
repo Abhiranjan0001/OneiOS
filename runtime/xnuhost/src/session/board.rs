@@ -441,6 +441,45 @@ impl Session {
         gic::map();
         uart::init(xm::BOARD_UART);
         self.image_set_open(config)?;
+        if config.boot_args.split_ascii_whitespace().any(|word| word.starts_with("oneios-native-cellular=")) {
+            // Only advertise the guest service after the host worker is ready. A direct boot argument
+            // cannot override native-cellular=0 or enable an unqualified session.
+            config.boot_args = config
+                .boot_args
+                .split_ascii_whitespace()
+                .filter(|word| !word.starts_with("oneios-native-cellular="))
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        if config.native_cellular != Some(false) {
+            let eligibility = super::bridges::native_cellular_host_status(config).and_then(|()| {
+                let supported_build = self.image_set.as_ref().is_some_and(|s| native_cellular_guest_build(&s.build));
+                let marker = b"oneios-baseband-abi-v1";
+                let conflicting_kext =
+                    kernel.entries.iter().any(|entry| entry.name.starts_with("com.apple.driver.AppleBaseband"));
+                if !supported_build || conflicting_kext || !image.windows(marker.len()).any(|w| w == marker) {
+                    return Err("requires iOS 24A446 or 24B156 and a matching rebuilt baseband kernel without a conflicting kext");
+                }
+                Ok(())
+            });
+            self.bridges.native_cellular_candidate = match native_cellular_choice(config.native_cellular, eligibility) {
+                Ok(enabled) => enabled,
+                Err(why) => {
+                    loge!("cellular: {why}");
+                    return Err(BootFailed);
+                }
+            };
+            if !self.bridges.native_cellular_candidate
+                && config
+                    .host
+                    .as_ref()
+                    .is_some_and(|host| matches!(host.0.name, "galaxy-s24-ultra" | "galaxy-s25-ultra"))
+            {
+                if let Err(why) = eligibility {
+                    logi!("cellular: keeping existing network path ({why})");
+                }
+            }
+        }
         // iOS 16.5 (20F66, the Galaxy A56's userland): the kernel's 16.5 switches the image set's xnuhost.conf may not
         // name yet (kernel 0103-0105, config::IOS16_BOOT_ARGS), so an image made before them needs no remake.
         if self.image_set.as_ref().is_some_and(|s| s.build == "20F66") {
@@ -1189,9 +1228,6 @@ impl Session {
             }
         }
         let boot_arg_size = if long_boot_args { config::BOOT_ARGS_SIZE } else { config::BOOT_ARGS_SIZE_OLD_KERNEL };
-        if config.apply_s24_camera_workaround(build, have_3d, boot_arg_size) {
-            logi!("camera: suppressing cameracaptured on SM-S928B / 24B156 Takeover/DRM (Metal pipeline retry loop)");
-        }
         if config.apply_s25_plus_gpsd_workaround(build, boot_arg_size) {
             logi!("location: suppressing gpsd on SM-S936B / 24B156 (guest GNSS service unavailable)");
         }
@@ -1473,5 +1509,42 @@ mod tests {
         assert_eq!(discover_a64_table("", &img_s, ""), Some((cfg_tbl.to_string_lossy().into_owned(), false)));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// Auto is enabled on eligible sessions but falls back without failing a boot. Explicit on is strict.
+fn native_cellular_choice(request: Option<bool>, eligible: Result<(), &'static str>) -> Result<bool, &'static str> {
+    match request {
+        Some(false) => Ok(false),
+        Some(true) => eligible.map(|()| true),
+        None => Ok(eligible.is_ok()),
+    }
+}
+
+/// Keep the experimental bridge to the two explicit iPhone18,2 guest profiles.
+/// A new OS build needs its userland-to-baseband ABI checked before widening this.
+fn native_cellular_guest_build(build: &str) -> bool {
+    matches!(build, "24A446" | "24B156")
+}
+
+#[cfg(test)]
+mod native_cellular_tests {
+    use super::{native_cellular_choice, native_cellular_guest_build};
+
+    #[test]
+    fn native_cellular_auto_falls_back_and_off_always_wins() {
+        assert_eq!(native_cellular_choice(None, Ok(())), Ok(true));
+        assert_eq!(native_cellular_choice(None, Err("unsupported")), Ok(false));
+        assert_eq!(native_cellular_choice(Some(false), Ok(())), Ok(false));
+        assert_eq!(native_cellular_choice(Some(true), Err("unsupported")), Err("unsupported"));
+    }
+
+    #[test]
+    fn native_cellular_allows_pinned_ios_builds_only() {
+        assert!(native_cellular_guest_build("24A446"));
+        assert!(native_cellular_guest_build("24B156"));
+        for other in ["", "20F66", "24B157", "24A445"] {
+            assert!(!native_cellular_guest_build(other));
+        }
     }
 }

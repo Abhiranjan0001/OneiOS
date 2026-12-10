@@ -1396,50 +1396,26 @@ fn s24_motion_coalesce_is_scoped_and_can_be_disabled() {
 }
 
 #[test]
-fn s24_camera_workaround_matches_only_the_reported_path() {
-    let dir = testdir("s24-camera-spin");
+fn s24_takeover_defaults_do_not_disable_the_camera_daemon() {
+    let dir = testdir("s24-torch-default");
     let image = image_set(&dir, "host-image");
     let meminfo = dir.join("meminfo");
     write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
     let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: dir.to_str().unwrap().into() };
     let props = host_props(&dir, "s24u", "SM-S928B", "SM8650");
-    let c = rig.finish(Some(&props), None, Some("display=drm")).unwrap();
-    let enabled = |mut c: Config, build, have_3d| {
-        let before = c.boot_args.clone();
-        let changed = c.apply_s24_camera_workaround(build, have_3d, BOOT_ARGS_SIZE);
-        assert_eq!(changed, c.boot_args != before);
-        if changed {
-            assert!(c.boot_args.contains("com.apple.intelligenceplatformd,com.apple.cameracaptured "));
-        }
-        changed
-    };
-    assert!(enabled(c.clone(), Some("24B156"), true));
-    assert!(!enabled(c.clone(), Some("24A446"), true));
-    assert!(!enabled(c.clone(), None, true));
-    assert!(!enabled(c.clone(), Some("24B156"), false));
-    let mut legacy = c.clone();
-    legacy.legacy_boot_args = true;
-    assert!(!enabled(legacy, Some("24B156"), true));
-    for extras in [&["display=drm", "session-mode=hosted"][..], &["display=shm"]] {
-        assert!(!enabled(rig.finish_sets(Some(&props), None, extras).unwrap(), Some("24B156"), true));
-    }
-    for (name, model, soc) in
-        [("s24u-other", "SM-S928U1", "SM8650"), ("s24-plus", "SM-S926B", "SM8650"), ("s25u", "SM-S938B", "SM8750")]
-    {
-        let other = host_props(&dir, name, model, soc);
-        assert!(!enabled(rig.finish(Some(&other), None, Some("display=drm")).unwrap(), Some("24B156"), true));
-    }
+    let cfg = rig.finish(Some(&props), None, Some("display=drm")).unwrap();
+    assert!(!cfg.boot_args.contains("com.apple.cameracaptured"));
     fs::remove_dir_all(dir).ok();
 }
 
 #[test]
-fn s24_camera_workaround_preserves_existing_labels_and_rollback() {
+fn additive_job_disable_preserves_existing_labels_and_explicit_enable() {
     let patch = |s: &str, size| {
         let mut args = s.to_owned();
-        let added = disable_job_boot_arg(&mut args, size, "com.apple.cameracaptured");
+        let added = disable_job_boot_arg(&mut args, size, "com.apple.gpsd");
         (args, added)
     };
-    let label = "com.apple.cameracaptured";
+    let label = "com.apple.gpsd";
     let existing = "-v oneios-disable-jobs-add=one,two debug=0x8";
     assert_eq!(
         patch(existing, BOOT_ARGS_SIZE),

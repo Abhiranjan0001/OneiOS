@@ -15,7 +15,7 @@ use onebridges::bt::{hci, hci_hidl, hci_sim};
 use onebridges::cpu::{self as bcpu, CpuPlan, Cpufreq, Topology};
 use onebridges::devices::{self, bridge_dev, virtio_net, virtio_snd, BridgeConfig};
 use onebridges::haptics::{self, Haptic};
-use onebridges::hw::{Backend, Bridge};
+use onebridges::hw::{self, Backend, Bridge, HostFacts};
 use onebridges::net::{Net, NetConfig};
 use onebridges::sensors::{Hub, Kind as SensorKind, LightFn, Listeners, Motion, MotionFn, PressureFn, ProximityFn};
 use onebridges::thermal::{self, Thermal};
@@ -465,6 +465,8 @@ pub struct Bridges {
     pub wifi_up: bool,
     /// opt-in AIDL IRadio* v2 client when wifi=cell runs with ONEIOS_CELL_IRADIO=1 (detached at stop)
     pub cell: Option<onecell::client::RadioClient>,
+    pub(super) native_cellular_candidate: bool,
+    cellular: Option<Arc<onebridges::baseband::backend::Backend>>,
     runtime: String,
     /// the haptics line's counters at its last line, and when
     haptic_shown: Mutex<Option<(u64, onebridges::haptics::HapticStats)>>,
@@ -781,6 +783,52 @@ fn net_device(slots: &mut Slots, net: &NetConfig, open: onebridges::net::NetOpen
     ok
 }
 
+/// Match a physical model, board and chip together. A forced host profile or a
+/// saved property dump must not opt a different phone in to native radio.
+fn native_cellular_host(host: &str, facts: &HostFacts) -> bool {
+    match host {
+        "galaxy-s24-ultra" => {
+            facts.model.eq_ignore_ascii_case("SM-S928B")
+                && facts.device == "e3q"
+                && facts.soc_model.eq_ignore_ascii_case("SM8650")
+        }
+        "galaxy-s25-ultra" => {
+            facts.model.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SM-S938"))
+                && facts.device == "pa3q"
+                && facts.soc_model.eq_ignore_ascii_case("SM8750")
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn native_cellular_host_status(config: &Config) -> Result<(), &'static str> {
+    if !cfg!(target_os = "android") || !config.bridges || config.session_mode != cfg::SessionMode::Takeover {
+        return Err("requires Android Takeover with host bridges");
+    }
+    if config.wifi == Wifi::Cell {
+        return Err("wifi=cell explicitly selects the existing cellular path");
+    }
+    let supported_host = config
+        .host
+        .as_ref()
+        .is_some_and(|host| hw::host_read("", "").is_ok_and(|facts| native_cellular_host(host.0.name, &facts)));
+    if !supported_host {
+        return Err("requires a matched SM-S928B or S25 Ultra");
+    }
+    let android_17 = std::process::Command::new("getprop")
+        .arg("ro.build.version.release")
+        .output()
+        .is_ok_and(|r| r.status.success() && String::from_utf8_lossy(&r.stdout).trim() == "17");
+    if !android_17 {
+        return Err("requires Android 17");
+    }
+    let framework_running = std::process::Command::new("pidof").arg("system_server").status();
+    if !matches!(framework_running, Ok(s) if s.code() == Some(1)) {
+        return Err("requires exclusive Takeover with system_server stopped");
+    }
+    Ok(())
+}
+
 impl Bridges {
     /// main.c's bridge part of boot(): every bridge the config asks for, its device in the next slot.
     pub fn start(
@@ -968,7 +1016,43 @@ impl Bridges {
             keystore: self.keystore.as_ref().map(super::keystore::Keystore::endpoint),
             oslog,
         };
-        let have_bridge = bridge_device(slots, bridge);
+        let native_args = if self.native_cellular_candidate {
+            match native_cellular_args(&config.boot_args) {
+                Some(args) => Some(args),
+                None if config.native_cellular == Some(true) => return Err(BootFailed),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let have_bridge = if let Some(args) = native_args {
+            let (base, spi) = slots.next();
+            if let Some(device) = bridge_dev::create(base, spi, bridge) {
+                match bridge_dev::enable_cellular(&device, false) {
+                    Ok(cellular) => {
+                        self.cellular = Some(cellular);
+                        machine.native_cellular = true;
+                        config.boot_args = args;
+                        config.wifi_cell_if_no_wifi = Some(false);
+                        logi!("cellular: native modem bridge enabled");
+                    }
+                    Err(e) => {
+                        loge!("cellular: could not start modem worker: {e}");
+                        if config.native_cellular == Some(true) {
+                            return Err(BootFailed);
+                        }
+                    }
+                }
+                slots.add(DeviceKind::Bridge);
+                true
+            } else if config.native_cellular == Some(true) {
+                return Err(BootFailed);
+            } else {
+                false
+            }
+        } else {
+            bridge_device(slots, bridge)
+        };
         // The hub's streams: motion frames to the guest's motion device (rate-limited to `sensors-hz`, default 50 Hz,
         // so a 236 Hz sensor hub does not flood the shared virtio-input IRQ/worker and lowering `sensors-hz` takes
         // effect even when the hub ignores the requested ODR), light readings to the brightness bridge.
@@ -1069,7 +1153,9 @@ impl Bridges {
         // alone left iOS with no network and no line saying why (docs/cellular.md 4).
         if wifi == Wifi::Auto {
             if let Some(mobile) = mobile_instead_of_wifi(&ipv4) {
-                if env_or_conf(config.wifi_cell_if_no_wifi, "ONEIOS_WIFI_CELL_IF_NO_WIFI") {
+                if machine.native_cellular {
+                    logi!("wifi: One UI had no Wi-Fi connection; cellular data is handled by the native modem bridge");
+                } else if env_or_conf(config.wifi_cell_if_no_wifi, "ONEIOS_WIFI_CELL_IF_NO_WIFI") {
                     logi!(
                         "wifi: One UI had no Wi-Fi connection and mobile data on {mobile}: iOS gets the made-up network \
                          over it (wifi=cell; wifi-cell-if-no-wifi=1); with Wi-Fi connected before the switch, the Wi-Fi chip"
@@ -1335,6 +1421,9 @@ impl Bridges {
 
     /// The stop: each bridge closed, the phone's state as it was.
     pub fn close(&mut self) {
+        if let Some(cellular) = self.cellular.take() {
+            cellular.close();
+        }
         self.keystore.take();
         // The bridge device holds Arcs of the bridges for the process's life and the exit runs no destructor: what
         // main.c's br_*_close did is done here, explicitly.
@@ -1392,6 +1481,46 @@ mod tests {
     };
     use crate::cpu;
     use std::path::PathBuf;
+
+    #[test]
+    fn native_cellular_boot_args_keep_user_jobs_or_leave_input_unchanged() {
+        let prior = "foo=1 oneios-enable-jobs=com.example.demo oneios-native-cellular=0";
+        let args = super::native_cellular_args(prior).unwrap();
+        assert!(args.contains("foo=1"));
+        assert!(args.contains("oneios-enable-jobs=com.example.demo,"));
+        assert!(!args.contains("oneios-native-cellular=0"));
+        assert_eq!(args.matches("oneios-native-cellular=1").count(), 1);
+        let full = "x".repeat(super::cfg::BOOT_ARGS_SIZE);
+        assert!(super::native_cellular_args(&full).is_none());
+    }
+
+    #[test]
+    fn native_cellular_requires_matching_physical_model_board_and_soc() {
+        use super::{native_cellular_host, HostFacts};
+
+        let mut facts = HostFacts {
+            model: "SM-S928B".into(),
+            device: "e3q".into(),
+            soc_model: "SM8650".into(),
+            ..HostFacts::default()
+        };
+        assert!(native_cellular_host("galaxy-s24-ultra", &facts));
+        assert!(!native_cellular_host("galaxy-s25-ultra", &facts));
+        facts.device.clear();
+        assert!(!native_cellular_host("galaxy-s24-ultra", &facts));
+        facts.device = "e3q".into();
+        facts.soc_model = "SM8750".into();
+        assert!(!native_cellular_host("galaxy-s24-ultra", &facts));
+        facts.soc_model = "SM8650".into();
+        facts.model = "SM-S928U".into();
+        assert!(!native_cellular_host("galaxy-s24-ultra", &facts));
+        facts.model = "SM-S938B".into();
+        facts.device = "pa3q".into();
+        facts.soc_model = "SM8750".into();
+        assert!(native_cellular_host("galaxy-s25-ultra", &facts));
+        assert!(!native_cellular_host("galaxy-s24-ultra", &facts));
+        assert!(!native_cellular_host("", &facts));
+    }
 
     #[test]
     fn thermal_ceiling_uclamp_helpers() {
@@ -1525,4 +1654,45 @@ mod uplink_tests {
         assert_eq!(mobile_instead_of_wifi(&clat).as_deref(), Some("v4-rmnet_data1"));
         assert_eq!(mobile_instead_of_wifi(&[]), None);
     }
+}
+
+/// Keep existing job choices and expose hardware only to the guest telephony stack.
+/// Existing activation, signing and sandbox decisions are not involved.
+fn native_cellular_args(boot_args: &str) -> Option<String> {
+    const JOBS: &[&str] =
+        &["com.apple.imagent", "com.apple.StatusKitAgent", "com.apple.cmfsyncagent", "com.apple.carkitd"];
+    let mut labels = Vec::new();
+    let mut keep = Vec::new();
+    for word in boot_args.split_ascii_whitespace() {
+        if let Some(list) = word.strip_prefix("oneios-enable-jobs=") {
+            for job in list.split(',').filter(|s| !s.is_empty()) {
+                if !labels.contains(&job) {
+                    labels.push(job);
+                }
+            }
+        } else if !word.starts_with("oneios-native-cellular=") {
+            keep.push(word);
+        }
+    }
+    if labels.is_empty() {
+        labels.push("com.apple.analyticsd");
+    }
+    for job in JOBS {
+        if !labels.contains(job) {
+            labels.push(job);
+        }
+    }
+    let jobs = format!("oneios-enable-jobs={}", labels.join(","));
+    let mut args = keep.join(" ");
+    let needed = ["CommCenter", "CommCenterMobile", "CommCenterRootHe", "abm-helper"];
+    let result = needed
+        .iter()
+        .try_for_each(|name| cfg::boot_args_hide_vmm_add(&mut args, cfg::BOOT_ARGS_SIZE, name).map(|_| ()))
+        .and_then(|()| add_boot_arg(&mut args, &jobs))
+        .and_then(|()| add_boot_arg(&mut args, "oneios-native-cellular=1"));
+    if result.is_err() {
+        loge!("cellular: not enough boot argument room to enable native telephony");
+        return None;
+    }
+    Some(args)
 }

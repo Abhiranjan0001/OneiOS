@@ -9,6 +9,8 @@ Run **iOS 27** side by side with One UI on a rooted **Samsung Galaxy S24 Ultra**
 [![Tracker](https://img.shields.io/badge/Status-iOSOnAnd%20Tracker-2EA44F?style=flat-square)](https://hackios.appaiproxy.com/device/s24-ultra)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
+**Community:** [Official OneiOS Discord](https://discord.gg/wpWrNSDP7v)
+
 [What works](#what-works) · [Devices](#devices) · [Install and build](#install-and-build) · [Desktop GUI](#desktop-gui-optional) · [Known issues](#known-issues) · [Repository layout](#repository-layout) · [Credits](#credits) · [License](#license)
 
 ---

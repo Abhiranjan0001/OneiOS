@@ -320,6 +320,13 @@ impl Core {
         self.running = false;
     }
 
+    /// End capture before clearing the torch: an OFF via capture metadata only queues a change
+    /// for the next request, which cannot reach the HAL when we stop capture immediately afterwards.
+    pub fn shutdown(&mut self) -> Result<(), i32> {
+        self.stop();
+        self.set_torch(0, 0)
+    }
+
     /// Sets the rear camera torch / flashlight level (`0` = off, `1..=1000` = brightness in milli-units).
     /// `role == 0` selects the default rear camera with flash (wide first, else any back camera).
     pub fn set_torch(&mut self, role: u32, level_milli: u32) -> Result<(), i32> {
@@ -562,6 +569,43 @@ mod tests {
 
     fn nap(ms: u64) {
         std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+
+    #[test]
+    fn shutdown_closes_capture_before_turning_the_torch_off() {
+        struct CaptureTorch {
+            running: bool,
+        }
+        impl Backend for CaptureTorch {
+            fn name(&self) -> &'static str {
+                "capture-torch"
+            }
+            fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+                TestBackend::default().list(max)
+            }
+            fn start(&mut self, _: &CamInfo, _: i32, _: i32, _: i32, _: i32, _: Arc<dyn FrameSink>) -> Result<(), i32> {
+                self.running = true;
+                Ok(())
+            }
+            fn stop(&mut self) {
+                self.running = false;
+            }
+            fn set_torch(&mut self, _: &CamInfo, level: u32) -> Result<(), i32> {
+                if self.running && level == 0 {
+                    // The capture request path cannot guarantee an OFF before shutdown.
+                    return Err(libc::EBUSY);
+                }
+                Ok(())
+            }
+        }
+
+        let mut core = Core::with_backend(Box::new(CaptureTorch { running: false }), None, None).unwrap();
+        core.list().unwrap();
+        core.start(core.find("wide").unwrap(), 640, 480, 30).unwrap();
+        core.set_torch(0, 1000).unwrap();
+        assert_eq!(core.set_torch(0, 0), Err(libc::EBUSY));
+        assert_eq!(core.shutdown(), Ok(()));
+        assert_eq!(core.torch_level, 0);
     }
 
     #[test]

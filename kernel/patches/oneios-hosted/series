@@ -722,6 +722,8 @@
 # of replacing it: the default is 0.6 KiB, too long to repeat in a boot-arg beside the others. Default off (absent or
 # empty: nothing added). README.md, "0125". Not booted.
 0125-disable-jobs-add.patch
+# Re-enable cameracaptured in Data stores saved by the old SM-S928B workaround, unless explicitly disabled.
+0133-restore-camera-daemon.patch
 # Opt-in oneios-reusable-keep=1 preserves mappings when pages first become reusable. Keeps reusable accounting
 # and reports dirty on disconnect so reclaim saves later writes. MADV_FREE still uses 0116. README.md, "0126".
 0126-reusable-keep-mapped.patch
@@ -749,3 +751,7 @@
 # oneios_boot_line_length xnuhost checks before it writes boot_args; an older kernel keeps the 1024-byte layout. Room for
 # the S25 Ultra's longer job list. README.md, "0130".
 0130-boot-line-4096.patch
+# 0131: native cellular experiment only; repair the Messages migration record so incoming SMS can alert.
+0131-cellular-messages-migration.patch
+# Exact RB_HALT in the final hosted VFS sweep may retain its verified read-only root until the host exits.
+0132-verified-root-poweroff.patch

@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use crate::{build_record, gen, hosted_device, hosted_fixup, source_crypto};
 
 const CONFIG_NAME: &str = "oneios_hosted_defconfig";
-const ARCHIVES: [&str; 11] =
-    ["storage", "board", "aes", "keystore", "fairplay", "net", "hid", "audio", "codec", "gpu", "display"];
+const ARCHIVES: [&str; 12] =
+    ["storage", "board", "aes", "keystore", "fairplay", "net", "hid", "audio", "codec", "baseband", "gpu", "display"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Crypto {
@@ -574,6 +574,6 @@ mod tests {
         assert_eq!(ARCHIVES.first(), Some(&"storage"));
         assert_eq!(ARCHIVES.last(), Some(&"display"));
         assert!(ARCHIVES.contains(&"fairplay"));
-        assert_eq!(ARCHIVES.len(), 11);
+        assert_eq!(ARCHIVES.len(), 12);
     }
 }
