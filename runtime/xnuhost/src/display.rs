@@ -226,81 +226,10 @@ enum Present {
     Dirty,
 }
 
-/// A rectangle (x, y, w, h); w or h 0: none.
-type Rect = (u32, u32, u32, u32);
+/// Rectangles and their unions for the copy path (damage.rs); `Rect` is a rectangle (x, y, w, h), w or h 0: none.
+use self::damage::{changed_tiles, DamageSet, Rect};
 
-/// The smallest rectangle holding both.
-fn rect_union(a: Rect, b: Rect) -> Rect {
-    if a.2 == 0 || a.3 == 0 {
-        return b;
-    }
-    if b.2 == 0 || b.3 == 0 {
-        return a;
-    }
-    let (x, y) = (a.0.min(b.0), a.1.min(b.1));
-    let x2 = a.0.saturating_add(a.2).max(b.0.saturating_add(b.2));
-    let y2 = a.1.saturating_add(a.3).max(b.1.saturating_add(b.3));
-    (x, y, x2 - x, y2 - y)
-}
-
-/// Keep a few disjoint changes separate, rather than copying the space between them. Four rectangles bound the
-/// storage and copy overhead; highly fragmented damage falls back to the previous bounding rectangle.
-#[derive(Clone, Copy, Debug, Default)]
-struct Damage {
-    rects: [Rect; 4],
-    len: usize,
-}
-
-impl From<Rect> for Damage {
-    fn from(rect: Rect) -> Self {
-        let mut damage = Self::default();
-        damage.add(rect);
-        damage
-    }
-}
-
-impl Damage {
-    fn rects(&self) -> &[Rect] {
-        &self.rects[..self.len]
-    }
-
-    fn bounds(&self) -> Rect {
-        self.rects().iter().copied().fold(Rect::default(), rect_union)
-    }
-
-    fn merge(&mut self, other: Self) {
-        for &rect in other.rects() {
-            self.add(rect);
-        }
-    }
-
-    fn add(&mut self, mut rect: Rect) {
-        if rect.2 == 0 || rect.3 == 0 {
-            return;
-        }
-        let area = |r: Rect| u64::from(r.2) * u64::from(r.3);
-        let mut i = 0;
-        while i < self.len {
-            let old = self.rects[i];
-            let bounds = rect_union(old, rect);
-            // Containment, or nearby rectangles whose merged copy writes no more pixels than separate copies.
-            if area(bounds) <= area(old).saturating_add(area(rect)) {
-                rect = bounds;
-                self.len -= 1;
-                self.rects[i] = self.rects[self.len];
-                i = 0;
-            } else {
-                i += 1;
-            }
-        }
-        if self.len == self.rects.len() {
-            rect = rect_union(self.bounds(), rect);
-            self.len = 0;
-        }
-        self.rects[self.len] = rect;
-        self.len += 1;
-    }
-}
+mod damage;
 
 /// Dumb buffers the DRM back end makes: with 4 buffers, one is on the panel (`front`), up to two are pipelined in
 /// flight (`MAX_INFLIGHT = 2` for Qualcomm `output_fence` / `RETIRE_FENCE`, or 1 for legacy `PAGE_FLIP`), and the
@@ -349,7 +278,9 @@ struct Chain {
     /// monotonic sequence counter for `PageFlip.user_data` and atomic fence tracking (starts at 1 on first flip).
     flip_seq: u64,
     ready: Option<usize>,
-    stale: [Damage; DRM_BUFFERS],
+    /// Per buffer: the rectangles that must be copied into it before it can show a frame (the damage since it was
+    /// last written; see damage.rs).
+    stale: [DamageSet; DRM_BUFFERS],
     /// ready frames written over before they were flipped, for the 10 s line
     replaced: u64,
     /// Frames handed to the mailbox, successful KMS commits, and confirmed completions (the fence or
@@ -376,7 +307,7 @@ impl Chain {
             busy_since_us: 0,
             flip_seq: 0,
             ready: None,
-            stale: [Damage::from((0, 0, w, h)); DRM_BUFFERS],
+            stale: std::array::from_fn(|_| DamageSet::full(w, h)),
             replaced: 0,
             queued: 0,
             committed: 0,
@@ -398,17 +329,23 @@ impl Chain {
             || self.inflight[..self.inflight_len].iter().any(|slot| slot.as_ref().is_some_and(|f| f.buf == b))
     }
 
-    /// A frame changed `r`: every buffer misses it until it is written.
-    fn damage(&mut self, damage: impl Into<Damage>) {
-        let damage = damage.into();
+    /// A frame changed `r`: every buffer misses it until it is written (the copy thread's frames come as
+    /// [`DamageSet`]s: `damage_many`; the tests use this one).
+    #[cfg(test)]
+    fn damage(&mut self, r: Rect) {
+        self.damage_many(&[r]);
+    }
+
+    /// A frame changed these rectangles: every buffer misses them until it is written.
+    fn damage_many(&mut self, rects: &[Rect]) {
         for s in self.stale.iter_mut().take(self.n) {
-            s.merge(damage);
+            s.add_all(rects);
         }
     }
 
     /// The buffer to write the frame into and the regions to copy into it (then counted as written); None: every
     /// buffer is on the panel, being submitted, or in flight, so the flip thread's next completion frees one.
-    fn begin(&mut self) -> Option<(usize, Damage)> {
+    fn begin(&mut self) -> Option<(usize, DamageSet)> {
         let b = (0..self.n)
             .filter(|&b| !self.is_busy(b))
             .find(|&b| Some(b) != self.ready)
@@ -423,7 +360,7 @@ impl Chain {
 
     /// The copy into b failed: it holds nothing of the frame.
     fn failed(&mut self, b: usize, full: Rect) {
-        self.stale[b] = full.into();
+        self.stale[b] = DamageSet::from_rect(full);
     }
 
     /// Marks buffer `b` as `ready` for `drm_events_main` to submit (mailbox: replaces any older unsubmitted `ready`
@@ -709,6 +646,10 @@ struct Drm {
     interval_hist: crate::perf::Hist,
     last_retire_us: i64,
     last_note_us: i64,
+    /// Bumped whenever a writer that the copy thread's tile comparison does not follow (`drm_sync_frame`: the console,
+    /// 2D, Camera) has put its own frame on the panel. The copy thread then compares nothing and copies the whole
+    /// frame once: what is on the panel is no longer the frame its hashes describe.
+    damage_epoch: u64,
 }
 
 impl Drm {
@@ -3545,6 +3486,7 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             interval_hist: crate::perf::Hist::default(),
             last_retire_us: 0,
             last_note_us: now_us(),
+            damage_epoch: 0,
         });
     }
     loge!("display: no connected KMS connector");
@@ -3700,6 +3642,11 @@ fn drm_apply_commit(d: &Display, drm: &mut Drm, c: PendingCommit, result: Commit
                 drm.present = Present::Dirty;
                 let (front, full) = (drm.chain.front, drm.full(&d.frame));
                 drm.chain.failed(front, full);
+                // The copied frame was never shown: the panel still holds the frame before it, so the copy thread's
+                // tile baseline (committed when its copy finished) no longer describes the panel. Invalidate it, or
+                // the next flush of the same pixels would take the skip branch and the full repair copy of `front`,
+                // which `failed` just marked stale, would never run.
+                drm.damage_epoch = drm.damage_epoch.wrapping_add(1);
             }
             Present::Dirty => {
                 drm.chain.submitting = None;
@@ -3744,9 +3691,37 @@ fn clip_to(f: &Frame, (x, y, w, h): Rect) -> Rect {
     (x, y, w.min(f.width - x), h.min(f.height - y))
 }
 
-fn copy_damage(f: &Frame, damage: Damage, split: bool, mut write: impl FnMut(Rect) -> bool) -> bool {
-    if !split || damage.len <= 1 {
-        return write(clip_to(f, damage.bounds()));
+/// Every rectangle of the set clipped to the frame (clipping can make neighbours merge).
+fn clip_set(f: &Frame, set: DamageSet) -> DamageSet {
+    let mut out = DamageSet::EMPTY;
+    for &r in set.rects() {
+        out.add(clip_to(f, r));
+    }
+    out
+}
+
+/// Copies every rectangle of `set` into `view` with `write(view, rect)`; false as soon as one fails. An empty set
+/// still calls `write` once with an empty rectangle, as a writer that copies nothing has always been told.
+fn write_set(view: &Frame, set: DamageSet, write: &mut dyn FnMut(&Frame, Rect) -> bool) -> bool {
+    if set.is_empty() {
+        return write(view, (0, 0, 0, 0));
+    }
+    for &r in set.rects() {
+        if !write(view, r) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Copies `damage` with `write(f, rect)`: rectangle by rectangle when the writer splits (`split`), else as one
+/// clipped box; an empty set is one empty rectangle, as a writer that copies nothing has always been told.
+fn copy_damage(f: &Frame, damage: DamageSet, split: bool, mut write: impl FnMut(Rect) -> bool) -> bool {
+    if damage.is_empty() {
+        return write((0, 0, 0, 0));
+    }
+    if !split || damage.rects().len() == 1 {
+        return write(clip_to(f, damage.bbox()));
     }
     damage.rects().iter().all(|&rect| {
         let rect = clip_to(f, rect);
@@ -3755,14 +3730,14 @@ fn copy_damage(f: &Frame, damage: Damage, split: bool, mut write: impl FnMut(Rec
 }
 
 /// Copies a frame into a free dumb buffer with `write(view, rect)` and wakes `drm_events_main` to commit it once.
-/// Only the async BGRX path splits the copy; synchronous writers and DIRTYFB keep a single bounding rectangle.
-/// Never issues `ATOMIC` / `PAGE_FLIP` / `SETCRTC` ioctls on `xh-drm-copy` or holds `Mutex<Drm>` across a copy or
+/// Only the async BGRX path and DIRTYFB split the copy; synchronous writers keep a single bounding rectangle.
+/// Never issues `ATOMIC` / `PAGE_FLIP` / `SETCRTC` ioctls on `xh-drm-copy` and never holds `Mutex<Drm>` across a copy or
 /// commit, so `xh-drm-copy` returns as soon as the 4-strip copy finishes (~2 ms). Caller holds `d.drm_write`.
 fn drm_frame_locked(
     d: &Display,
     m: &Mutex<Drm>,
     _writer: &MutexGuard<'_, ()>,
-    damage: Damage,
+    damage: DamageSet,
     split_damage: bool,
     write: &mut dyn FnMut(&Frame, Rect, Option<BlitTarget>) -> bool,
 ) -> bool {
@@ -3770,14 +3745,16 @@ fn drm_frame_locked(
     if drm.closed {
         return false;
     }
-    drm.chain.damage(damage);
+    drm.chain.damage_many(damage.rects());
     if drm.present == Present::Dirty {
         let front = drm.chain.front;
-        let r = clip_to(&d.frame, std::mem::take(&mut drm.chain.stale[front]).bounds());
+        let r = clip_set(&d.frame, std::mem::take(&mut drm.chain.stale[front]));
         let Some(view) = drm.view(&d.frame, front) else { return false };
-        let ok = write(&view, r, None);
+        let ok = write_set(&view, r, &mut |view, rect| write(view, rect, None));
         if ok {
-            drm_dirty(d, &drm, front, r);
+            for &rect in r.rects() {
+                drm_dirty(d, &drm, front, rect);
+            }
             drm_note(&mut drm);
         } else {
             let full = drm.full(&d.frame);
@@ -3829,6 +3806,7 @@ fn drm_frame_locked(
     let blit_target =
         (drm.present == Present::Atomic && drm.late == 0 && d.frame.width == drm.w && d.frame.height == drm.h)
             .then_some(BlitTarget { drm_fd: drm.fd.as_raw_fd(), fb: slot.fb, handle: slot.handle, len: slot.len });
+
     drop(drm);
     // The 4-strip copy runs without Mutex<Drm> (drm_write stays held): `xh-drm-flip` commits/retires in parallel.
     let ok = copy_damage(&d.frame, r, split_damage, |rect| write(&view, rect, blit_target));
@@ -3861,11 +3839,19 @@ fn drm_frame_locked(
 fn drm_sync_frame(d: &Display, m: &Mutex<Drm>, damage: Rect, write: &mut dyn FnMut(&Frame, Rect) -> bool) -> bool {
     let writer = d.drm_write.lock().unwrap_or_else(|e| e.into_inner());
     let superseded = d.drm_job.lock().unwrap_or_else(|e| e.into_inner()).supersede();
-    let mut damage = Damage::from(damage);
+    let mut damage = DamageSet::from_rect(damage);
     if let Some(old) = superseded.as_ref() {
-        damage.merge(old.damage);
+        damage.add_all(old.damage.rects());
     }
     let ok = drm_frame_locked(d, m, &writer, damage, false, &mut |view, rect, _| write(view, rect));
+    if ok {
+        // The frame came from xnuhost's shadow (`Frame`), not from the guest's blob the copy thread hashes: what is on
+        // the panel is no longer the frame its baseline describes. Bumped before `drm_write` is let go, so the copy
+        // thread (which reads the epoch under it) cannot compare against the baseline this frame has replaced.
+        let mut drm = lock_drm(m);
+        drm.damage_epoch = drm.damage_epoch.wrapping_add(1);
+    }
+
     drop(writer);
     if let Some(old) = superseded {
         if !old.acked {
@@ -4224,7 +4210,7 @@ struct DrmJob {
     offset: u64,
     stride: u32,
     size: (u32, u32),
-    damage: Damage,
+    damage: DamageSet,
     seq: u64,
     posted_us: i64,
     /// `display-ack=send`: the guest's flush was already answered when queued (`drm_post` ran `done(seq)`);
@@ -4255,7 +4241,7 @@ impl DrmQueue {
         let was_empty = self.job.is_none();
         let can_ack = ack_send && was_empty;
         if let Some((_, old)) = self.job.as_ref() {
-            job.damage.merge(old.damage);
+            job.damage.add_all(old.damage.rects());
         }
         job.acked = can_ack;
         let gen = self.next_gen;
@@ -4311,7 +4297,7 @@ fn drm_post(
                 offset,
                 stride,
                 size,
-                damage: (x, y, w, h).into(),
+                damage: DamageSet::from_rect((x, y, w, h)),
                 seq,
                 posted_us: sent,
                 acked: false,
@@ -4381,6 +4367,89 @@ impl DrmCopyStages {
             fmt(&self.pixel_copy),
             fmt(&self.post_to_prepare)
         );
+    }
+}
+
+/// One damage tile's side, in source pixels: 64 x 64 (16 KiB of B,G,R,X). A cursor or a clock covers a tile or two;
+/// at the 1440 x 3120 panel that is 23 x 49 = 1127 hashes (9 KiB), at the 720 x 1560 upscale source 12 x 25 = 300
+/// (2.4 KiB). A larger tile would copy 4x more per small change; a smaller one would produce more rectangles before
+/// the 8-rectangle cap folds them into the whole frame.
+const DAMAGE_TILE: u32 = 64;
+
+/// The copy thread's tile baseline: the hashes of the frame last put on the panel, and the geometry they belong to.
+/// The guest's flush rectangle is only a hint (SurfaceFlinger flushes the whole scanout for a moving clock), so the
+/// frame is compared tile by tile against this baseline instead. Memory: one u64 per tile (9 KiB at the S24 Ultra's
+/// panel, 2.4 KiB at the 720x1560 upscale source), never a copy of the previous frame.
+struct DamageTrack {
+    w: u32,
+    h: u32,
+    stride: u32,
+    tiles_x: u32,
+    tiles_y: u32,
+    /// Tile hashes of the frame now on the panel; `valid` says whether they describe it.
+    baseline: Vec<u64>,
+    /// This frame's tile hashes (`blob_tile_hashes` accumulates into it; zeroed before every frame).
+    scratch: Vec<u64>,
+    /// The `Drm::damage_epoch` the baseline belongs to.
+    epoch: u64,
+    /// False: the frame on the panel is not the one `baseline` describes (a first frame, a resolution change, a sync
+    /// frame, a failed hash or copy): the next frame is copied whole.
+    valid: bool,
+}
+
+impl DamageTrack {
+    fn new() -> DamageTrack {
+        DamageTrack {
+            w: 0,
+            h: 0,
+            stride: 0,
+            tiles_x: 0,
+            tiles_y: 0,
+            baseline: Vec::new(),
+            scratch: Vec::new(),
+            epoch: 0,
+            valid: false,
+        }
+    }
+
+    /// Sizes the tile grid for a `w` x `h` frame of `stride` bytes. True when that is the same geometry as the
+    /// baseline (which `valid` then says whether it can be compared with); any other geometry starts over, and the
+    /// caller copies the whole frame.
+    fn prepare(&mut self, w: u32, h: u32, stride: u32) -> bool {
+        if w == 0 || h == 0 || u64::from(stride) < u64::from(w) * 4 {
+            return false;
+        }
+        if (w, h, stride) == (self.w, self.h, self.stride) {
+            return true;
+        }
+        self.w = w;
+        self.h = h;
+        self.stride = stride;
+        self.tiles_x = w.div_ceil(DAMAGE_TILE);
+        self.tiles_y = h.div_ceil(DAMAGE_TILE);
+        let n = (self.tiles_x * self.tiles_y) as usize;
+        self.baseline.clear();
+        self.baseline.resize(n, 0);
+        self.scratch.clear();
+        self.scratch.resize(n, 0);
+        self.valid = false;
+        false
+    }
+
+    /// The tiles that differ from the baseline, as rectangles (empty: the frame is unchanged and can be skipped).
+    fn diff(&self) -> DamageSet {
+        changed_tiles(&self.baseline, &self.scratch, self.tiles_x, self.tiles_y, DAMAGE_TILE, self.w, self.h)
+    }
+
+    /// This frame is on the panel now (or is the one its buffer will show next): it becomes the baseline.
+    fn commit(&mut self, epoch: u64) {
+        self.baseline.copy_from_slice(&self.scratch);
+        self.epoch = epoch;
+        self.valid = true;
+    }
+
+    fn invalidate(&mut self) {
+        self.valid = false;
     }
 }
 
@@ -4495,6 +4564,12 @@ fn drm_blit_layout(
 /// all non-realtime `SCHED_OTHER` with UI `uclamp.min`) and puts that on the panel (drm_frame_locked), then answers
 /// the guest's flush. The copy's 10 s line is the GPU device's own
 /// (`display: 10 s: flushes N, copy mean X us max Y us (Z MiB)`).
+///
+/// Damage tracking (`DamageTrack`, `DAMAGE_TILE`): each frame's tiles are hashed from the guest's pages and compared
+/// with the frame on the panel, so a frame that changes nothing is not copied and not flipped, and one that changes a
+/// clock copies the tiles of the clock, not the guest's whole-frame flush rectangle. The dirty buffers still take the
+/// union of the damage since each was last written (Chain::stale), so a buffer that missed earlier frames is brought
+/// up to date.
 fn drm_copy_main() {
     let Some(d) = DISPLAY.get() else { return };
     let Some(m) = d.drm.as_ref() else { return };
@@ -4504,7 +4579,9 @@ fn drm_copy_main() {
     let (mut gpu_bytes, mut gpu_us) = (0u64, 0u64);
     let mut damage_note_at = now_us();
     let mut stages = DrmCopyStages::default();
-    let (mut jobs, mut superseded, mut queued_bytes, mut copied_bytes, mut prepared) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut track = DamageTrack::new();
+    let (mut jobs, mut superseded, mut queued_bytes, mut copied_bytes, mut prepared, mut skipped, mut frame_bytes) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     loop {
         let (gen, job) = {
             let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
@@ -4521,15 +4598,19 @@ fn drm_copy_main() {
         let t0 = now_us();
         if t0.saturating_sub(damage_note_at) >= 10_000_000 {
             if jobs != 0 {
+                let pct =
+                    if frame_bytes == 0 { 0.0 } else { (copied_bytes + gpu_bytes) as f64 * 100.0 / frame_bytes as f64 };
                 logi!(
                     "display: drm damage: {jobs} copy jobs ({superseded} superseded after dequeue), \
-                     queued damage {queued_bytes} bytes, CPU copied {copied_bytes} bytes, GPU copied {gpu_bytes} bytes in {gpu_us} us,                      {prepared} frames prepared"
+                     queued damage {queued_bytes} bytes, CPU copied {copied_bytes} bytes, GPU copied {gpu_bytes} bytes \
+                     in {gpu_us} us, {prepared} frames prepared, damage: {pct:.1}% copied, {skipped} frames skipped"
                 );
                 stages.note();
             }
             stages = DrmCopyStages::default();
             damage_note_at = t0;
-            (jobs, superseded, queued_bytes, copied_bytes, prepared, gpu_bytes, gpu_us) = (0, 0, 0, 0, 0, 0, 0);
+            (jobs, superseded, queued_bytes, copied_bytes, prepared, skipped, frame_bytes, gpu_bytes, gpu_us) =
+                (0, 0, 0, 0, 0, 0, 0, 0, 0);
         }
         jobs += 1;
         stages.dequeued(job.posted_us, t0);
@@ -4547,7 +4628,7 @@ fn drm_copy_main() {
         if !current {
             // A newer frame superseded this popped job before we acquired drm_write: keep its damage for subsequent
             // buffers, never draw stale pixels over the newer frame, and retire its flush cleanly.
-            lock_drm(m).chain.damage(job.damage);
+            lock_drm(m).chain.damage_many(job.damage.rects());
             superseded += 1;
             drop(writer);
             if !job.acked {
@@ -4556,21 +4637,72 @@ fn drm_copy_main() {
             }
             continue;
         }
+        // What of the frame actually changed since the one on the panel. The guest's rectangle is the fallback: a
+        // frame of another size, one whose tiles cannot be read, or one that follows a sync (2D/Camera) frame.
+        let mut damage = DamageSet::full(d.frame.width, d.frame.height);
+        let mut skip = false;
+        let mut hashed = false;
+        // Writers that bypass the tile baseline (`drm_sync_frame`) bump this; the epoch is read under drm_write so a
+        // sync frame cannot slip between the comparison and the copy.
+        let epoch = lock_drm(m).damage_epoch;
+        let trackable =
+            job.size == (d.frame.width, d.frame.height) && u64::from(job.stride) >= u64::from(job.size.0) * 4;
+        if trackable {
+            let same_geometry = track.prepare(job.size.0, job.size.1, job.stride);
+            track.scratch.fill(0);
+            hashed = crate::virtio_gpu::blob_tile_hashes(
+                &job.entries,
+                job.offset,
+                job.stride,
+                job.size,
+                DAMAGE_TILE,
+                &mut track.scratch,
+            );
+            if same_geometry && track.valid && track.epoch == epoch && hashed {
+                damage = track.diff();
+                skip = damage.is_empty();
+            }
+        } else {
+            // Not the frame the tile grid describes (another resolution, a stride that cannot hold it): copy it all
+            // and start the baseline over with the next frame of this size.
+            track.invalidate();
+        }
+        if skip {
+            // Nothing on the panel changes: no copy, no KMS commit, no dma-buf framebuffer made. The guest's flush is
+            // still answered, and the flush is still counted (with no bytes copied).
+            skipped += 1;
+            drop(writer);
+            let done_us = now_us();
+            note.note((done_us - t0).max(0) as u64, 0);
+            if !job.acked {
+                crate::frame_path::answered((done_us - job.posted_us).max(0) as u64);
+                (job.done)(job.seq);
+            }
+            continue;
+        }
+        // The window's percentage is of the frames presented (a skipped one copied nothing and has no share).
+        frame_bytes += u64::from(d.frame.width) * u64::from(d.frame.height) * 4;
+        let gpu_bytes_before = gpu_bytes;
         let mut bytes = 0u64;
-        let mut copy_time = None;
-        let ok = drm_frame_locked(d, m, &writer, job.damage, true, &mut |view, (x, y, w, h), target| {
+        let mut copy_time: Option<(i64, i64)> = None;
+        let ok = drm_frame_locked(d, m, &writer, damage, true, &mut |view, (x, y, w, h), target| {
             let begin = now_us();
             if let Some(target) = target {
                 if gpu.copy(d, &job, view, (x, y, w, h), target) {
+                    let end = now_us();
+                    copy_time = Some((copy_time.map_or(begin, |(first, _)| first), end));
                     gpu_bytes += u64::from(w) * u64::from(h) * 4;
-                    gpu_us += (now_us() - begin).max(0) as u64;
+                    gpu_us += (end - begin).max(0) as u64;
                     return true;
                 }
             }
             let ok =
                 crate::virtio_gpu::blob_rows_bgrx(&job.entries, job.offset, job.stride, job.size, [x, y, w, h], view);
-            let first = copy_time.map_or(begin, |(first, _)| first);
-            copy_time = Some((first, now_us()));
+            let end = now_us();
+            copy_time = Some(match copy_time {
+                Some((first, _)) => (first, end),
+                None => (begin, end),
+            });
             if ok {
                 bytes += u64::from(w) * u64::from(h) * 4;
             }
@@ -4578,12 +4710,21 @@ fn drm_copy_main() {
         });
         copied_bytes += bytes;
         prepared += u64::from(ok);
+        if ok {
+            if hashed {
+                track.commit(epoch);
+            } else {
+                track.invalidate();
+            }
+        } else {
+            track.invalidate();
+        }
         drop(writer);
         let done_us = now_us();
         if let (true, Some((copy_begin, copy_end))) = (ok, copy_time) {
             stages.prepared(job.posted_us, t0, copy_begin, copy_end, done_us);
         }
-        note.note((done_us - t0).max(0) as u64, bytes);
+        note.note((done_us - t0).max(0) as u64, bytes + (gpu_bytes - gpu_bytes_before));
         if !job.acked {
             crate::frame_path::answered((done_us - job.posted_us).max(0) as u64);
             (job.done)(job.seq);

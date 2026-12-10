@@ -550,7 +550,13 @@ booted on a phone). xnuhost logs the copy every 10 s while frames
 come: `display: 10 s: flushes N, copy mean X us max Y us (Z MiB)`, together with `display-damage: mono_ms=M window_ms=W
 blob_full=F blob_partial=P blob_invalid_or_empty=I` reusing the copy's monotonic start/end timestamps (ported 2026-11-29
 from `YMGPwcca/OneiOS` `45e51953`; host-tested in `virtio_gpu::tests::flush_note_reuses_timestamps_and_logs_display_damage`,
-not yet booted). The fast lane's thread does the copy, so the render server's
+not yet booted). Since 2026-12-10 the DRM copy thread hashes the scanout in 64x64 tiles against the frame on the panel
+(`virtio_gpu::blob_tile_hashes`, one pass over the blob, row padding not hashed): an unchanged frame is neither copied
+nor flipped, a local change copies only its tiles (`display/damage.rs`; the guest's flush rectangle is only a hint),
+and each buffer still takes the union of the damage since it was last written. A sync (console/2D/Camera) frame, or
+the fallback to `DIRTYFB`, invalidates the tile baseline so the repair is a whole frame; `DIRTYFB` copies the disjoint
+tiles, only synchronous writers keep one rectangle. The same line ends with `damage: N% copied, M frames skipped`.
+The fast lane's thread does the copy, so the render server's
 next commands wait behind it. The guest's `oneios-display-report` `done=` of a swap (128-211 ms on the phone,
 2026-11-12) runs from the swap's validation to its transfer: the frame's GPU work, then this flush, each behind
 whatever the device thread is doing (blob creations: 0.8 ms each, up to 45 ms in a storm).
@@ -1156,7 +1162,8 @@ xnuhost waits for transfer completion before queuing the buffer to KMS and answe
 flush. If startup, import, or a safely completed copy fails, it uses the existing CPU path. If
 a transfer might still be writing, the session stops rather than letting the CPU or KMS reuse
 the buffer. The switch is off by default. On a phone, verify a nonzero `GPU copied` count in the
-DRM damage log and measure presented frame gaps as well as copy time. Host tests cover copy
+DRM damage log and measure presented frame gaps as well as copy time. The log separates CPU and GPU bytes;
+its damage percentage includes both. Host tests cover copy
 geometry and the wire format; actual phone support, FPS and temperature gains are unverified.
 
 ## 3. Tests on the PC

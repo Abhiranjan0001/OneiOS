@@ -831,6 +831,151 @@ fn blob_rows_bgrx_parallel(scan: &Scan, entries: &[Entry], rect: &Rect, dst: &Fr
     Some(my_ok && workers_ok)
 }
 
+/// Hashes a BGRX blob scanout's tiles: `out` gets one u64 per `tile` x `tile` tile of the `width` x `height` frame
+/// (row-major, `width.div_ceil(tile)` a row), accumulated over the tile's rows as they are read from the guest's
+/// pages. The caller zeroes `out` first; the same frame gives the same hashes however the segments split it (words are
+/// assembled relative to the tile's start, across segment boundaries). One pass over the frame, row by row: each guest
+/// segment is taken as one slice and split between the tiles at the tile boundaries, not one `guest` walk a tile row.
+/// False: a segment is not guest RAM, the blob is shorter than the frame, the stride cannot hold a row, or `out` is too
+/// small. Per-row hashes are folded with the row index and an odd multiplier, so the 64 rows of a solid tile never
+/// cancel (a plain rotate-and-xor would give every solid tile the same hash). Not cryptographic: a change that keeps
+/// a tile's word sum and rotated-xor is missed, which screen content (unlike an adversary) does not arrange.
+pub(crate) fn blob_tile_hashes(
+    entries: &[Entry],
+    offset: u64,
+    stride: u32,
+    (width, height): (u32, u32),
+    tile: u32,
+    out: &mut [u64],
+) -> bool {
+    if width == 0 || height == 0 || tile == 0 || u64::from(stride) < u64::from(width) * 4 {
+        return false;
+    }
+    let tiles_x = width.div_ceil(tile);
+    let tiles_y = height.div_ceil(tile);
+    if out.len() < (tiles_x * tiles_y) as usize {
+        return false;
+    }
+    let row_bytes = u64::from(width) * 4;
+    // The segment cursor is carried across rows: rows only move forward.
+    let mut seg = 0usize;
+    let mut seg_start = 0u64; // the blob byte at which entries[seg] begins
+    for y in 0..height {
+        let row_start = offset + u64::from(y) * u64::from(stride);
+        while seg < entries.len() && row_start >= seg_start + entries[seg].length as u64 {
+            seg_start += entries[seg].length as u64;
+            seg += 1;
+        }
+        if seg >= entries.len() {
+            return false;
+        }
+        let row_end = row_start + row_bytes;
+        let mut at = row_start;
+        let mut x = 0u32;
+        let mut tw = tile.min(width);
+        let mut tile_end = row_start + u64::from(tw) * 4;
+        let (mut sum, mut xr, mut words) = (0u64, 0u64, 0u32);
+        let mut word = [0u8; 8];
+        let mut have = 0usize;
+        // Local to the row, so a segment search does not start over at every row.
+        let (mut si, mut ss) = (seg, seg_start);
+        while at < row_end {
+            while si < entries.len() && at >= ss + entries[si].length as u64 {
+                ss += entries[si].length as u64;
+                si += 1;
+            }
+            if si >= entries.len() {
+                return false;
+            }
+            let inside = at - ss;
+            let take = ((ss + entries[si].length as u64).min(row_end) - at) as usize;
+            let Some(from) = guest(entries[si].addr + inside, take as u64) else { return false };
+            let mut off = 0usize;
+            while off < take {
+                let n = ((tile_end - at) as usize).min(take - off);
+                feed_tile(&from[off..off + n], &mut sum, &mut xr, &mut words, &mut word, &mut have);
+                off += n;
+                at += n as u64;
+                if at == tile_end {
+                    if have > 0 {
+                        word[have..].fill(0);
+                        let v = u64::from_ne_bytes(word);
+                        sum = sum.wrapping_add(v);
+                        xr ^= v.rotate_left(words & 63);
+                        words += 1;
+                    }
+                    let i = (y / tile) as usize * tiles_x as usize + (x / tile) as usize;
+                    out[i] = fold_tile_row(out[i], mix_tile(sum, xr, words), y);
+                    x += tw;
+                    if x >= width {
+                        break;
+                    }
+                    tw = tile.min(width - x);
+                    tile_end = row_start + u64::from(x + tw) * 4;
+                    (sum, xr, words, have) = (0, 0, 0, 0);
+                    word = [0u8; 8];
+                }
+            }
+        }
+        seg = si;
+        seg_start = ss;
+    }
+    true
+}
+
+/// Folds one tile row's hash into the tile's. Multiplication by an odd constant (invertible) with the row index mixed
+/// in: 64 identical rows (a solid tile has exactly that many) cannot cancel the way a plain rotate-and-xor does, where
+/// the 64 rotations of one value xor back to zero and every solid tile then hashed to the same number.
+#[inline]
+fn fold_tile_row(acc: u64, row: u64, y: u32) -> u64 {
+    acc.wrapping_mul(0xFF51_AFD7_ED55_8CCD).wrapping_add(row ^ u64::from(y).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+/// The mixed per-row hash of one tile row: the sum of its u64 words, their rotated xor, and the word count.
+#[inline]
+fn mix_tile(sum: u64, xr: u64, words: u32) -> u64 {
+    let mut h = sum ^ xr.rotate_left(31) ^ u64::from(words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 29;
+    h
+}
+
+/// Feeds one contiguous piece of a tile row into that tile's word accumulators, assembling u64 words from the
+/// tile's start (a byte carry survives the piece, so a segment split does not change the hash).
+#[inline]
+fn feed_tile(from: &[u8], sum: &mut u64, xr: &mut u64, words: &mut u32, word: &mut [u8; 8], have: &mut usize) {
+    let mut off = 0usize;
+    if *have > 0 {
+        let n = (8 - *have).min(from.len());
+        word[*have..*have + n].copy_from_slice(&from[..n]);
+        *have += n;
+        off = n;
+        if *have == 8 {
+            let v = u64::from_ne_bytes(*word);
+            *sum = sum.wrapping_add(v);
+            *xr ^= v.rotate_left(*words & 63);
+            *words += 1;
+            *have = 0;
+        }
+    }
+    let rest = from.len() - off;
+    let whole = rest / 8;
+    for j in 0..whole {
+        let start = off + j * 8;
+        let v = u64::from_ne_bytes(from[start..start + 8].try_into().unwrap_or_default());
+        *sum = sum.wrapping_add(v);
+        *xr ^= v.rotate_left(*words & 63);
+        *words += 1;
+    }
+    let rem = rest - whole * 8;
+    if rem != 0 {
+        let start = off + whole * 8;
+        word[*have..*have + rem].copy_from_slice(&from[start..start + rem]);
+        *have += rem;
+    }
+}
+
 /// A B,G,R,X/A blob scanout's rectangle `r` (x, y, w, h) from the guest's pages (`entries`; rows of `stride` bytes
 /// from byte `offset`; the scanout `width` x `height`) into `dst` (B,G,R,X 8-bit) at the same coordinates, clipped to
 /// both. For display.rs's DRM copy thread: fans out large rectangles across the persistent 4-strip copy pool

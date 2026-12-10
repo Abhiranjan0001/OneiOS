@@ -10,7 +10,12 @@ thermal policy, or replace the GPU backend. The optional blur experiment require
   waiting. Notification remains immediate on the first post; no wait is introduced to batch frames.
 - Keep small disjoint damage separate as pending frames are replaced or scanout buffers become
   stale. Copy each retained region before one flip. If damage exceeds the bounded region set, use its
-  bounding rectangle. The legacy synchronous and DIRTYFB paths continue to use one bounding region.
+  bounding rectangle. The asynchronous DRM copy path takes its damage from 64x64 tile hashes of the
+  guest's scanout against the frame on the panel, not from the guest's flush rectangle: an unchanged
+  frame is neither copied nor flipped, and only changed tiles are copied. A sync (2D/Camera) frame and
+  a fallback to `DIRTYFB` invalidate that baseline so the next frame is copied whole. The `DIRTYFB`
+  path copies the disjoint rectangles; only the synchronous `scanout_write`/`flush` writers keep one
+  bounding region.
 - Virtio-GPU publishes fences that retired together under one device-lock acquisition and signals
   the used queue once after returning the batch. Single completions are not delayed; the existing
   queue-reset generation check still runs under the device lock.
@@ -42,6 +47,7 @@ same case and SoC sensor IDs. Test fast handback and repeat with the camera/disp
 | --- | --- |
 | Coalesced mailbox wakes | At most one notification per nonempty interval rather than one per post. Only replaced pending frames benefit. |
 | Disjoint damage | In an illustrative diagonal pair of 64x64 updates, paint 8,192 pixels instead of a 4,492,800-pixel bounding box. This is a work bound, not a workload forecast. No pixel saving for full-screen damage. |
+| Tile-hash damage (`display=drm`) | Skips a frame that changes no tile (no copy, no KMS commit) and copies only changed 64x64 tiles for a local change. Hashing costs one pass over the scanout (about 0.4 ms at 720x1560 and 1.5 ms at 1440x3120 on an M4, release, one core). The hash is not cryptographic; a sync frame or a `DIRTYFB` fallback costs one whole-frame copy. |
 | Completion batching | For N chains that retire together: one used-queue notification attempt instead of N; the existing level-triggered IRQ could already suppress repeated electrical assertions. No change in GPU execution throughput. |
 | Hosted AHB fences | Removes the 0–4 ms polling delay when an existing release fence becomes ready between retries, not the time needed for the compositor to release it. |
 | Render-pass blur (opt-in) | May reduce GPU time for blur-heavy frames; no expected change for work without those effects. |
