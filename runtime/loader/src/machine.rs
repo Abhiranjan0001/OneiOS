@@ -272,7 +272,7 @@ pub struct Machine {
     /// /product unique-model with the cameras (xnuhost's camera-model=): None gives an identity tree's own, else
     /// [`CAMERA_MODEL`]. A name that AVFCapture's AVGestalt knows ("V54AP") makes VirtualAudio build a webcam subport
     /// it has no DSP chain for, and audio never starts (2026-11-23); [`CAMERA_MODEL`] is in no such table, and the
-    /// hosted kernel (0088) shows CMCapture.framework/OneiOS as a link to V54.
+    /// hosted kernel (0088) shows CMCapture.framework/ONEIOSV54 (the name less AP) as a link to V54.
     pub unique_model: Option<String>,
     /// NUL-separated list for /chosen text-fixups (None or empty: no property)
     pub text_fixups: Option<Vec<u8>>,

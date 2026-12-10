@@ -1631,8 +1631,8 @@ then). Stage 4 proves the sealed `V54/AVCaptureSession.plist` is still seen thro
 - No `unique-model` (no camera listed): `no /product unique-model (no camera): nothing to do`.
 - `oneios-cmcapture-model=0`: off; `=NAME`: the link points at `CMCapture.framework/NAME` instead of `V54`.
 - One line: `oneios-cmcapture-model: /private/var/oneios/addons/CMCapture over
-  /System/Library/PrivateFrameworks/CMCapture.framework: OneiOS -> V54 (link made 0), stage 5, status 0 (stage 5 status
-  0: mounted, V54's tables visible as OneiOS's)`.
+  /System/Library/PrivateFrameworks/CMCapture.framework: ONEIOSV54 -> V54 (link made 0), stage 5, status 0 (stage 5 status
+  0: mounted, V54's tables visible as ONEIOSV54's; "OneiOS -> V54" with the default before 2026-12-10)`.
 
 Numbered 0088: 0087 was the last number on main and on every open branch (`git branch -r`, 2026-11-23).
 Tested (the build laptop, 2026-11-23): `HOSTED_OUT=cammodel ONEIOS_CRYPTO=original HOSTED_SERIES=<this series>

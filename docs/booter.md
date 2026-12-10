@@ -290,7 +290,7 @@ A port of DarwinBoot with no firmware under it (C until 2026-11-23, now the crat
   `front-facing-camera` = isp `camera-front`, `still-camera` (Camera.app's `SBAppTags`; SpringBoard shows the app
   only with it) = either, `video-camera` = `/product/camera` is there, and `HWModelDescriptionForCamera` (also
   `...ForAnalytics`, `...ForAudio`, `...ForPowerPerf`, `...ForAutomatedTesting`: the same answer) = `unique-model`,
-  which CMCapture takes less "AP" as the folder of its per-model tables (`CMCapture.framework/OneiOS/`: hosted
+  which CMCapture takes less "AP" as the folder of its per-model tables (`CMCapture.framework/ONEIOSV54/` with the default since 2026-12-10, `CMCapture.framework/OneiOS/` before it: hosted
   0088's link to the sealed `V54/`). xnuhost waits
   for the helper's list before it builds the tree, asleep on the bridge's condition variable, at most 3 s (the phone:
   170 ms after the helper's start); `camera: iOS is told of a rear camera and a front camera (3 cameras from the
