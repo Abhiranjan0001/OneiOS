@@ -231,6 +231,10 @@ jobs:
       - name: Compile hosted XNU (--no-prelink)
         run: |
           set -euo pipefail
+          ./kernel/fetch.sh
+          ./kernel/linux/setup-toolchain.sh
+          ./kernel/linux/unixnu-layout.sh
+          sudo install -m755 out/toolchain/unixnu/usrbin/* /usr/bin/
           ./tools/oneios-tool/target/release/oneios-tool build kernel --profile "$OS_PROF" --out tab-s9 --no-prelink
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
