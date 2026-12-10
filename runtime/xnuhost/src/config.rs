@@ -3162,9 +3162,22 @@ com.apple.followupd,com.apple.tailspind";
 /// The words of [`IOS16_BOOT_ARGS`] that `args` does not name already, added (the command line's and the image set's
 /// win); the names of those added, space-separated (empty: all were named). Err when they do not fit `size` bytes.
 pub fn ios16_boot_args(args: &mut String, size: usize) -> Result<String, NoRoom> {
+    add_missing_boot_args(args, size, IOS16_BOOT_ARGS)
+}
+
+/// Boot arguments an iPadOS J820 guest needs when an image set's `xnuhost.conf` omits them: point kernel
+/// 0078/0088 at the J820 audio tunings and CMCapture model folder.
+pub const IPADOS_J820_BOOT_ARGS: &str = "oneios-audio-tunings=J820 oneios-cmcapture-model=J820";
+
+/// The words of [`IPADOS_J820_BOOT_ARGS`] that `args` does not name already, added (an explicit setting wins).
+pub fn ipados_j820_boot_args(args: &mut String, size: usize) -> Result<String, NoRoom> {
+    add_missing_boot_args(args, size, IPADOS_J820_BOOT_ARGS)
+}
+
+fn add_missing_boot_args(args: &mut String, size: usize, defaults: &str) -> Result<String, NoRoom> {
     let mut next = args.clone();
     let mut added = Vec::new();
-    for w in words(IOS16_BOOT_ARGS) {
+    for w in words(defaults) {
         let name = w.split('=').next().unwrap_or(w);
         if !boot_arg_named(&next, name) {
             append_arg(&mut next, size, w)?;

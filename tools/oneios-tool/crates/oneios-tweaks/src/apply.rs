@@ -31,6 +31,8 @@ pub struct Apply {
     pub config: Option<PathBuf>,
     /// the UI scale, 2 or 3 (None: the profile's)
     pub scale: Option<i64>,
+    /// the guest device profile (None: iPhone18,2; or iPad17,3)
+    pub device: Option<String>,
     pub options: Options,
 }
 
@@ -94,7 +96,7 @@ pub fn apply(a: &Apply) -> Result<Applied> {
             }
         }
     }
-    let device = config::device(a.config.as_deref(), a.scale)?;
+    let device = config::device_for(a.device.as_deref(), a.config.as_deref(), a.scale)?;
     let daemons = config::daemons(a.config.as_deref())?;
     let prefs = config::prefs(a.config.as_deref())?;
     let mut cx = Context::new(root, data, a.rw, device, daemons, prefs, a.options.clone(), m);
@@ -163,6 +165,20 @@ pub fn apply(a: &Apply) -> Result<Applied> {
     // the A56's 16.5 image, whose port never claimed the pen.
     if cx.build != "20F66" {
         conf.push_str("pen=auto\n");
+    }
+    if cx.dev("device", "device_class").as_str() == Some("iPad") {
+        if let Some(subtype) = cx
+            .device
+            .get("adt")
+            .and_then(|a| a.get("product"))
+            .and_then(|p| p.get("artwork-device-subtype"))
+            .and_then(Value::as_int)
+        {
+            conf.push_str(&format!("artwork-subtype={subtype}\n"));
+        }
+        if cx.dev("device", "target_type").as_str() == Some("J820") {
+            conf.push_str("boot-args-add=oneios-audio-tunings=J820 oneios-cmcapture-model=J820\n");
+        }
     }
     if cx.build == "20F66" {
         // iOS 16.5 (port-a56, docs/a56.md): the 16.5 userland on the 24A446 collection (cli.py has the reasons).

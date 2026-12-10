@@ -455,6 +455,19 @@ fn machine_artwork_subtype() {
     m.artwork_subtype = 2340;
     let t = m.tree().unwrap();
     assert_eq!(u32_of(t.find("product").unwrap(), "artwork-device-subtype"), Some(2340));
+    // iPadOS (iPad17,3 / J820): pad idiom, subtype 2752, no island-notch-location, A3360 regulatory model
+    let mut ipad = machine_default();
+    ipad.model = Some("iPad17,3".into());
+    ipad.target_type = Some("J820".into());
+    ipad.idiom = Some("pad".into());
+    ipad.island_notch = None;
+    (ipad.display_width, ipad.display_height, ipad.display_scale) = (2560, 1600, 2);
+    let pt = ipad.tree().unwrap();
+    let pr = pt.find("product").unwrap();
+    assert_eq!(str_of(pr, "artwork-device-idiom"), Some("pad"));
+    assert_eq!(u32_of(pr, "artwork-device-subtype"), Some(2752));
+    assert_eq!(str_of(pr, "regulatory-model-number"), Some("A3360"));
+    assert!(pr.get("island-notch-location").is_none());
 }
 
 #[test]

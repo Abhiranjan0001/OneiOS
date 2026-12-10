@@ -68,8 +68,10 @@ patched tree with one commit per patch, for writing patches), `kernel/tests/host
    `ONEIOS_OS_PROFILE=ios-27.0.1-24A446 kernel/build-hosted.sh` builds the kernel for iOS 27.0.1 instead. That is a
    second kernel, not the same one: the board archives bind each build's original classes at their addresses
    (`<Class>-<build>-v54.json`, picked by the device copy's `board.toml` `os_profile`; kernel/prelink/README.md
-   "Another build"). The committed `kernel/device/board.toml` (the native VM kernel's board, `kernel/lib/stage.sh`)
-   stays at `ios-27.0.1-24A446` with its kernelgen goldens.
+   "Another build"). `ipados-27.0.1-24A446` and `ipados-27.2.1-24B156` provide matching iPadOS 27 (`iPad17,3` / `J820`) OS
+   profiles (`configs/ipados.config`; `oneios-tool build kernel --profile ipados-27.0.1-24A446 --no-prelink` until the
+   `j820` prelink records are generated). The committed `kernel/device/board.toml` (the native VM kernel's board,
+   `kernel/lib/stage.sh`) stays at `ios-27.0.1-24A446` with its kernelgen goldens.
 3. `kernel/device/`: OneiOS as a UniXNU device repository: `board.toml`, `configs/oneios_defconfig`,
    `socs/linuxhost`, and the board series `patches/xnu-12377/series`: 18 of Droid-VM's iPadOS 27 patches, one of
    xnu-linux-toolchain, three of ours.

@@ -299,6 +299,29 @@
       ],
       "takeover": false,
       "tested": false
+    },
+    {
+      "devices": [
+        "gts9wifi"
+      ],
+      "images": [
+        "ipados-24B156",
+        "ipados-24A446"
+      ],
+      "label": "Galaxy Tab S9 Wi-Fi (SM-X710, SM8550)",
+      "models": [
+        "SM-X710"
+      ],
+      "name": "galaxy-tab-s9-wifi",
+      "note": "The Galaxy Tab S9 Wi-Fi (SM-X710 / gts9wifi / SM8550) has an experimental hosted-only profile targeting iPadOS 27 (iPad17,3 / j820ap) with S Pen support and KGSL-SVM/2D fallback (no /dev/udmabuf). Boot, display, and return to One UI are unverified on hardware; takeover is not supported.",
+      "platforms": [
+        "kalama"
+      ],
+      "socs": [
+        "SM8550"
+      ],
+      "takeover": false,
+      "tested": false
     }
   ],
   "images": [
@@ -328,6 +351,26 @@
       "profile": "runtime/lib/profiles/ios-16.5-a56.toml",
       "room_bytes": 25769803776,
       "version": "16.5"
+    },
+    {
+      "build": "ipados-24B156",
+      "download_bytes": 10848660040,
+      "kernel_build": "ipados-24B156",
+      "not_booted": true,
+      "os": "iPadOS",
+      "profile": "runtime/lib/profiles/ipados-27.2.1-iPad17-3.toml",
+      "room_bytes": 36507222016,
+      "version": "27.2.1"
+    },
+    {
+      "build": "ipados-24A446",
+      "download_bytes": 10647176989,
+      "kernel_build": "ipados-24A446",
+      "not_booted": true,
+      "os": "iPadOS",
+      "profile": "runtime/lib/profiles/ipados-27.0.1-iPad17-3.toml",
+      "room_bytes": 34359738368,
+      "version": "27.0.1"
     }
   ]
 }

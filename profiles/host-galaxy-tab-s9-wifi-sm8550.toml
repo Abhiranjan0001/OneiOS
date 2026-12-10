@@ -1,0 +1,83 @@
+# Host profile for OneiOS on the Galaxy Tab S9 Wi-Fi (SM-X710, gts9wifi, Qualcomm SM8550 / Snapdragon 8 Gen 2).
+# Not Apple's IPSW profile. A record for the port docs; no code reads it. What xnuhost does differently on this tablet
+# comes from its row in runtime/bridges/hw/host_device.rs (galaxy-tab-s9-wifi).
+#
+# Marks: [F] read from live SM-X710 hardware dump (2026-12-11), [I] inferred, [U] unknown until a guest boot runs.
+
+[host]
+name = "galaxy-tab-s9-wifi"
+label = "Galaxy Tab S9 Wi-Fi (SM-X710, SM8550)"
+models = ["SM-X710"]                 # [F] ro.product.model=SM-X710
+devices = ["gts9wifi"]               # [F] ro.product.device=gts9wifi
+socs = ["SM8550"]                    # [F] ro.soc.model=SM8550 (soc0.machine=KALAMA, soc_id=519)
+platforms = ["kalama"]               # [F] ro.board.platform=kalama, dt=qcom,kalama-mtp,qcom,kalama,qcom,mtp
+takeover = false                     # Hosted-only until verified on hardware
+form = "tablet"
+guest_target = "iPadOS 27 (iPad17,3 / j820ap)"
+android_os = "Android 17 (samsung/gts9wifixx/gts9wifi:17/CP2A.260605.016/X710XXU6FZK2:user/release-keys)" # [F]
+kernel = "5.15.197-android13-8-34491669-abX710XXU6FZK2" # [F] 5.15 GKI, /dev/udmabuf absent
+
+[cpu]
+# [F] live dump MIDR/capacity:
+#   3x Cortex-A510 (cpu0..2, MIDR 0x411fd461, cap 266)
+#   2x Cortex-A715 (cpu3..4, MIDR 0x411fd4d0, cap 811)
+#   2x Cortex-A710 (cpu5..6, MIDR 0x412fd470, cap 811)
+#   1x Cortex-X3   (cpu7,    MIDR 0x411fd4e0, cap 1024)
+# All Arm implementer 0x41 (not Oryon): topology rule makes A510 E and the rest P; ARMv9 hardware PAC/LSE/RCpc.
+topology = "x3-1 + a715-2 + a710-2 + a510-3"
+nvcpu_default = 8
+isa = "armv9.0"
+pac = true
+lse = true
+rcpc = true
+
+[memory]
+# [F] MemTotal: 7386724 kB (~7.04 GiB usable of 8 GB RAM).
+mem_total_gb = 8
+usable_gb = 7.04
+
+[gpu]
+# [F] /dev/kgsl-3d0 and /dev/dri/card0+renderD128 present; /dev/udmabuf absent; /dev/gunyah present; /dev/kvm absent.
+# Without /dev/udmabuf, gpu=auto selects KGSL-SVM (with ram-gpu-reserve=1024M) or 2D fallback.
+chip_name = "Adreno 740"
+kgsl_device = "/dev/kgsl-3d0"
+dri_device = "/dev/dri/card0+renderD128"
+backend = "auto"
+udmabuf = "[F] absent (/dev/udmabuf: No such file or directory); KGSL-SVM or 2D fallback"
+
+[panel]
+# [F] DRM card0-DSI-1 (GTS9_ANA38407_AMSA10FA01) modes: 2560x1600@120/60/30 Hz.
+# [F] SurfaceFlinger wm size reports Physical size 1600x2560 (Physical density 340, Override density 300).
+# [F] /sys/class/backlight/panel0-backlight/max_brightness = 456.
+native_resolution = "2560x1600"
+refresh_hz = 120
+fallback = "2560x1600@120"
+modes_hz = "120/60/30"
+backlight_node = "/sys/class/backlight/panel0-backlight"
+backlight_max = 456
+
+[input]
+# [F] /proc/bus/input/devices:
+touch = "sec_touchscreen (event9)"
+pen = "sec_e-pen (event8)"
+touchpad = "sec_touchpad (event10)"
+side_keys = "gpio-keys (event0), pmic_pwrkey (event2), pmic_resin (event3) — never grabbed"
+
+[peripherals]
+# [U] SM-X710 is Wi-Fi only (no cellular modem). Hardware bridges unverified until booted.
+wifi_bt = "[U] Qualcomm (unverified)"
+audio = "[U] (unverified)"
+charger = "[U] (unverified)"
+vibrator = "[U] hw-backend-haptics=treble + fallback=1 (unverified)"
+camera = "[U] (unverified)"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1
+
+[risk]
+# [F] /proc/cmdline carries kernel.panic_on_rcu_stall=1 and softdog.soft_panic=1.
+panic_on_rcu_stall = true
+softdog_soft_panic = true
+watchdog_stop_on_reboot = false
+note = "Keep hosted-only and do not pin or saturate all cores until validated on hardware so RCU/softdog watchdogs are not tripped."

@@ -122,8 +122,13 @@ impl Prelink {
         }
     }
 
-    /// The inputs as kernel/prelink/build.sh takes them from a OneiOS checkout, for the build `build` of a profile.
+    /// The inputs as kernel/prelink/build.sh takes them from a OneiOS checkout, for `build` (`ios-*` default).
     pub fn from_repo(xnu: &str, repo: &str, build: &str) -> Prelink {
+        Self::from_repo_for(xnu, repo, None, build)
+    }
+
+    /// `os_profile`: e.g. `"ipados-27.0.1-24A446"`, or `None` for the `ios-*` default.
+    pub fn from_repo_for(xnu: &str, repo: &str, os_profile: Option<&str>, build: &str) -> Prelink {
         let at = |rel: &str| format!("{}/{rel}", repo.trim_end_matches('/'));
         let glob = |dir: &str| -> Vec<String> {
             let mut found: Vec<String> = std::fs::read_dir(at(dir))
@@ -144,19 +149,37 @@ impl Prelink {
         let base = at("external/Droid-VM-UniXNU/kits/XnuPrelink");
         let matcher = |dir: &str| oneios_prelink::build::is_matcher_dir(Path::new(dir));
         let xnuprelink = if matcher(&own) || !matcher(&base) { own } else { base };
-        let version_dir = std::fs::read_dir(at("kernel/unixnu/profiles/os"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .find(|n| n.ends_with(&format!("-{build}")))
-            .unwrap_or_else(|| format!("ios-{build}"));
-        let cache = at(&format!("out/kernel-inputs/{build}/kernelcache.macho"));
+        let prefix = if os_profile.is_some_and(|p| p.starts_with("ipados-")) { "ipados-" } else { "ios-" };
+        let version_dir = os_profile
+            .filter(|p| Path::new(&at(&format!("kernel/unixnu/profiles/os/{p}/profile.toml"))).is_file())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let mut candidates: Vec<String> = std::fs::read_dir(at("kernel/unixnu/profiles/os"))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with(prefix) && n.ends_with(&format!("-{build}")))
+                    .collect();
+                candidates.sort();
+                candidates.into_iter().next().unwrap_or_else(|| format!("{prefix}{build}"))
+            });
+        let target_tag = if version_dir.starts_with("ipados-") { "j820" } else { "v54" };
+        let cache = if target_tag == "j820" {
+            let ipad_cache = at(&format!("out/kernel-inputs/ipados-{build}/kernelcache.macho"));
+            if Path::new(&ipad_cache).is_file() {
+                ipad_cache
+            } else {
+                at(&format!("out/kernel-inputs/{build}/kernelcache.macho"))
+            }
+        } else {
+            at(&format!("out/kernel-inputs/{build}/kernelcache.macho"))
+        };
         Prelink {
             xnu: xnu.to_string(),
             kernelcache: Path::new(&cache).is_file().then_some(cache),
             profile: at(&format!("kernel/unixnu/profiles/os/{version_dir}/profile.toml")),
-            reviewed: at(&format!("kernel/prelink/reviewed-{build}-v54.json")),
+            reviewed: at(&format!("kernel/prelink/reviewed-{build}-{target_tag}.json")),
             more_reviewed: more,
             pairs: at(&format!("kernel/prelink/pairs-{build}.json")),
             stubs: at(&format!("kernel/prelink/stubs-{build}.json")),
@@ -1723,10 +1746,21 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
         (Some(kc), false, None) => Kernel::Kc(kc),
         (None, true, None) => Kernel::None,
         (None, false, Some(xnu)) => {
-            let build = Profile::load(&profile).map(|p| p.var("P_BUILD").to_string()).unwrap_or_default();
+            let (build, os_profile) = Profile::load(&profile)
+                .map(|p| {
+                    let b = p.var("P_BUILD").to_string();
+                    let v = p.var("P_VERSION").to_string();
+                    let os_prof = if p.var("P_DEVICE").starts_with("iPad") {
+                        Some(format!("ipados-{v}-{b}"))
+                    } else {
+                        Some(format!("ios-{v}-{b}"))
+                    };
+                    (b, os_prof)
+                })
+                .unwrap_or_default();
             let mut pl = match (kb, repo) {
                 (Some(kb), None) => Prelink::from_kb(&xnu, &kb),
-                (None, Some(repo)) => Prelink::from_repo(&xnu, &repo, &build),
+                (None, Some(repo)) => Prelink::from_repo_for(&xnu, &repo, os_profile.as_deref(), &build),
                 (None, None) => Prelink {
                     xnu: xnu.clone(),
                     kernelcache: None,

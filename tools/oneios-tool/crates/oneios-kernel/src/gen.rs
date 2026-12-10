@@ -34,14 +34,26 @@ pub struct Ctx {
     /// `os_profile`, the profile UniXNU's driver builds with (kernel/build-hosted.sh writes ONEIOS_OS_PROFILE there).
     /// It picks the original classes' records, `<Class>-<build>-v54.json` (`Ctx::layout`).
     pub build: String,
+    /// Target board family suffix for class layout records (`"v54"` for iOS, `"j820"` for iPadOS).
+    pub target: &'static str,
 }
 
-/// The build of `os_profile = "ios-27.2.1-24B156"` in a board.toml's text.
+/// The build of `os_profile = "ios-27.2.1-24B156"` or `"ipados-27.0.1-24A446"` in a board.toml's text.
 pub fn os_build(board: &str) -> Option<String> {
     let line = board.lines().find(|l| l.trim_start().starts_with("os_profile"))?;
     let profile = line.split_once('=')?.1.trim().trim_matches('"');
     let build = profile.rsplit('-').next()?;
     (build.len() >= 5 && build.chars().all(|c| c.is_ascii_alphanumeric())).then(|| build.to_string())
+}
+
+/// Target class layout suffix from `board.toml`'s `os_profile` (`"j820"` for iPadOS, `"v54"` for iOS).
+pub fn os_target(board: &str) -> &'static str {
+    let Some(line) = board.lines().find(|l| l.trim_start().starts_with("os_profile")) else {
+        return "v54";
+    };
+    let Some((_, rhs)) = line.split_once('=') else { return "v54" };
+    let profile = rhs.trim().trim_matches('"');
+    if profile.starts_with("ipados-") { "j820" } else { "v54" }
 }
 
 impl Ctx {
@@ -67,17 +79,17 @@ impl Ctx {
         let board =
             std::fs::read_to_string(&board_path).with_context(|| format!("{name}: {}", board_path.display()))?;
         let build = os_build(&board)
-            .ok_or_else(|| anyhow!("{name}: {} has no os_profile = \"ios-<version>-<build>\"", board_path.display()))?;
-        Ok(Ctx { name, tree, repo, repo_from_env: from_env.is_some(), records, build })
+            .ok_or_else(|| anyhow!("{name}: {} has no os_profile = \"<os>-<version>-<build>\"", board_path.display()))?;
+        let target = os_target(&board);
+        Ok(Ctx { name, tree, repo, repo_from_env: from_env.is_some(), records, build, target })
     }
 
-    /// The record of the original class(es) `stem` in `dir` for this build: `<stem>-<build>-v54.json`. A build with
-    /// none (no kernelcache read for it) fails here, by name, instead of binding another build's addresses.
+    /// The record of the original class(es) `stem` in `dir` for this build: `<stem>-<build>-<target>.json`.
     pub fn layout(&self, dir: &Path, stem: &str) -> Result<PathBuf> {
-        let path = dir.join(format!("{stem}-{}-v54.json", self.build));
+        let path = dir.join(format!("{stem}-{}-{}.json", self.build, self.target));
         if !path.is_file() {
             bail!(
-                "{}: {} is missing: the records of the original classes for iOS build {} (kernel/prelink/README.md, \
+                "{}: {} is missing: the records of the original classes for build {} (kernel/prelink/README.md, \
                    \"Another build\")",
                 self.name,
                 path.display(),

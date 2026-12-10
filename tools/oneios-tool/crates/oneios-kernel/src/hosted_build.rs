@@ -267,12 +267,17 @@ fn archive_device(root: &Path, device: &Path) -> Result<()> {
 
 fn set_os_profile(board: &str, profile: &str) -> Result<String> {
     let replacement = format!("os_profile = \"{profile}\"");
+    let config_fragment = if profile.starts_with("ipados-") { "os:configs/ipados.config" } else { "os:configs/ios.config" };
     let mut found = false;
     let mut lines = Vec::new();
     for line in board.lines() {
         if line.starts_with("os_profile = \"") {
             lines.push(replacement.clone());
             found = true;
+        } else if line.trim_start().starts_with("config_fragments = ") {
+            let updated =
+                line.replace("os:configs/ios.config", config_fragment).replace("os:configs/ipados.config", config_fragment);
+            lines.push(updated);
         } else {
             lines.push(line.to_owned());
         }
@@ -567,6 +572,11 @@ mod tests {
         let board = "# board\nos_profile = \"old\"\nname = \"oneios\"\n";
         assert_eq!(set_os_profile(board, "new").unwrap(), "# board\nos_profile = \"new\"\nname = \"oneios\"\n");
         assert!(set_os_profile("name = \"oneios\"\n", "new").is_err());
+        let ipad_board = "os_profile = \"ios-27.0.1-24A446\"\nconfig_fragments = [\"arch:configs/common.config\", \"os:configs/ios.config\"]\n";
+        assert_eq!(
+            set_os_profile(ipad_board, "ipados-27.0.1-24A446").unwrap(),
+            "os_profile = \"ipados-27.0.1-24A446\"\nconfig_fragments = [\"arch:configs/common.config\", \"os:configs/ipados.config\"]\n"
+        );
     }
 
     #[test]

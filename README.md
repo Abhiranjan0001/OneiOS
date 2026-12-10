@@ -78,6 +78,7 @@ Check the **model number and chipset**, not just the phone name. A device profil
 | [Galaxy S23](docs/s23.md) (`SM-S911B`) | 27 target | Profile only. No hardware boot confirmed. This is the base S23, not the S23+ or Ultra. |
 | [Galaxy S22+ (Snapdragon)](docs/s22.md) (`SM-S906*` / `g0q` / `SM8450`) | 27 target | Experimental hosted-only profile. No hardware boot confirmed; Exynos not covered. |
 | [Galaxy Z Flip6](docs/flip6.md) (`SM-F741B`) | 27 target | Profile only. Main screen targeted; no confirmed boot or cover-screen support. |
+| [Galaxy Tab S9 Wi-Fi](docs/tab-s9.md) (`SM-X710`) | 27.0.1, 27.2.1 (iPadOS) | Experimental hosted-only source port targeting iPadOS 27 (`iPad17,3` / `j820ap`). No hardware boot confirmed yet. |
 
 <details>
 <summary>Detailed tracker results and port credits</summary>

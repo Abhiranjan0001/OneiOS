@@ -164,9 +164,10 @@ fn host_device() {
     assert!(std::ptr::eq(host_find("XIAOMI-MI-A3").unwrap(), &t[9]));
     assert!(std::ptr::eq(host_find("GALAXY-FLIP6").unwrap(), &t[10]));
     assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[11]) && host_find("pixel").is_none());
+    assert!(std::ptr::eq(host_find("GALAXY-TAB-S9-WIFI").unwrap(), &t[13]));
     assert_eq!(
         host_names(),
-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus"
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-tab-s9-wifi"
     );
 
     // Each known phone by its model (the phone gates' properties).
@@ -212,6 +213,7 @@ fn host_device() {
         ("s22-only-platform", "", "", "taro", "", "", "unknown"),
         ("s23", "SM-S911B", "dm1q", "kalama", "SM8550", "QTI", "galaxy-s23"),
         ("s23-plat", "", "", "kalama", "", "", "galaxy-s23"),
+        ("tab-s9-wifi", "SM-X710", "gts9wifi", "kalama", "SM8550", "QTI", "galaxy-tab-s9-wifi"),
     ] {
         let p = phone(&tmp, name, model, device, platform, soc, maker);
         let (got, why) = detect(&p, &empty);

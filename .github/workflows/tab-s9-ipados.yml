@@ -1,0 +1,230 @@
+# Galaxy Tab S9 Wi-Fi (SM-X710) iPadOS 27 verification and build workflow.
+# Runs static checks, Rust unit tests, host shell tests, optional Android runtime packaging,
+# and optional iPadOS kernelcache pin extraction + hosted kernel compile (--no-prelink) on ubuntu-24.04.
+# No Apple binaries are committed or uploaded as artifacts.
+name: tab-s9-ipados
+
+on:
+  push:
+    branches:
+      - tab-s9-ipados
+  workflow_dispatch:
+    inputs:
+      ipados_build:
+        description: 'Target iPadOS build (iPad17,3)'
+        required: true
+        type: choice
+        options:
+          - '24A446'
+          - '24B156'
+        default: '24A446'
+      build_runtime:
+        description: 'Cross-compile Android arm64 runtime package artifact'
+        required: true
+        type: boolean
+        default: true
+      build_kernel:
+        description: 'Fetch iPadOS kernel/devicetree inputs (~23 MB), extract j820 class layout, and compile hosted XNU'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks-and-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      SETUP_QEMU: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore executable bits
+        run: git grep -zIl -e '^#!' | xargs -0 -r chmod +x
+      - name: Repo invariant and script checks
+        run: |
+          set -euo pipefail
+          .github/scripts/check-tracked-files.sh
+          .github/scripts/check-invariants.sh
+          git ls-files -z '*.sh' | xargs -0 -n1 bash -n
+          sh scripts/port/test-verify-host.sh
+      - name: Cache the pinned NDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: ci-ndk-28.2.13676358
+      - name: Cache Rust toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup
+          key: ci-rustup-tab-s9-stable-v1
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            tools/oneios-tool
+            runtime
+          shared-key: tab-s9-tests
+      - name: Setup NDK, Rust targets, and oneios-tool
+        run: .github/scripts/setup-build.sh
+      - name: Pinned references (virglrenderer, XnuPrelink)
+        run: scripts/setup/get-references.sh virglrenderer XnuPrelink
+      - name: Check Rust formatting
+        run: |
+          set -euo pipefail
+          command -v rustfmt > /dev/null || rustup component add rustfmt
+          cargo fmt --manifest-path runtime/Cargo.toml --all --check
+          cargo fmt --manifest-path tools/oneios-tool/Cargo.toml --all --check
+      - name: Verify IPSW profiles with oneios-tool
+        run: |
+          set -euo pipefail
+          TOOL=tools/oneios-tool/target/release/oneios-tool
+          "$TOOL" image profile profiles/ipados-27.0.1-iPad17,3.toml > /tmp/p24A446.json
+          "$TOOL" image profile profiles/ipados-27.2.1-iPad17,3.toml > /tmp/p24B156.json
+          jq -e '.os.device == "iPad17,3" and .os.build == "24A446"' /tmp/p24A446.json
+          jq -e '.os.device == "iPad17,3" and .os.build == "24B156"' /tmp/p24B156.json
+      - name: Run unit tests for modified crates and runtime
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml \
+            -p oneios-phone -p oneios-tweaks -p oneios-imagebuild -p oneios-kernel -p oneios-tool
+          cargo test --locked --manifest-path runtime/Cargo.toml \
+            -p onebridges -p xnuloader -p xnuhost
+
+  runtime-package:
+    needs: checks-and-tests
+    if: ${{ github.event_name == 'push' || inputs.build_runtime }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: '0.0.0-tabs9'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      SETUP_QEMU: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore executable bits
+        run: git grep -zIl -e '^#!' | xargs -0 -r chmod +x
+      - name: Cache the pinned NDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: ci-ndk-28.2.13676358
+      - name: Cache Rust toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup
+          key: ci-rustup-tab-s9-stable-v1
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            tools/oneios-tool
+            runtime
+          shared-key: tab-s9-runtime
+      - name: Setup NDK, Rust targets, and oneios-tool
+        run: .github/scripts/setup-build.sh
+      - name: Pinned references (virglrenderer, XnuPrelink)
+        run: scripts/setup/get-references.sh virglrenderer XnuPrelink
+      - name: Stage upstream pinned kernels and guest plug-ins
+        run: .github/scripts/stage-release-runtime.sh out/ci-release-inputs
+      - name: Build Android arm64 runtime package
+        run: tools/oneios-tool/target/release/oneios-tool build package "$VERSION"
+      - name: Check Android ELF compatibility
+        run: |
+          set -euo pipefail
+          d=$(mktemp -d)
+          zstd -dc "out/release/oneios-runtime-$VERSION-arm64.tar.zst" | tar -x -C "$d"
+          runtime/package/elf-check.sh "$d"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oneios-runtime-${{ inputs.ipados_build || '24A446' }}
+          path: |
+            out/release/oneios-runtime-*-arm64.tar.zst
+            out/release/oneios-runtime-*-arm64.tar.zst.sha256
+
+  ipados-pins-and-kernel:
+    needs: checks-and-tests
+    if: ${{ github.event_name == 'push' || inputs.build_kernel }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore executable bits
+        run: git grep -zIl -e '^#!' | xargs -0 -r chmod +x
+      - name: Install Linux XNU build packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang lld llvm git make cmake ninja-build python3 flex bison m4 \
+            autoconf automake pkg-config bubblewrap libncurses-dev \
+            libdispatch-dev libblocksruntime-dev libbsd-dev uuid-dev zstd
+      - name: Cache Rust toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup
+          key: ci-rustup-tab-s9-stable-v1
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/oneios-tool
+          shared-key: tab-s9-kernel-tool
+      - name: Build oneios-tool and fetch XnuPrelink
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          scripts/setup/get-references.sh XnuPrelink
+      - name: Fetch and decode iPadOS kernelcache + extract j820 class layouts
+        run: |
+          set -euo pipefail
+          TOOL=$(pwd)/tools/oneios-tool/target/release/oneios-tool
+          BUILD=${{ inputs.ipados_build || '24A446' }}
+          if [ "$BUILD" = "24A446" ]; then
+            PROF=profiles/ipados-27.0.1-iPad17,3.toml
+            OS_PROF=ipados-27.0.1-24A446
+          else
+            PROF=profiles/ipados-27.2.1-iPad17,3.toml
+            OS_PROF=ipados-27.2.1-24B156
+          fi
+          mkdir -p "out/kernel-inputs/ipados-$BUILD/ipsw" out/j820-pins
+          "$TOOL" build fetch --list "$PROF"
+          "$TOOL" build fetch --only kernelcache,devicetree,buildmanifest --indir "out/kernel-inputs/ipados-$BUILD/ipsw" "$PROF"
+          KC_IM4P=$("$TOOL" image profile --members "$PROF" | awk -F'\t' '$1=="kernelcache"{print $3}')
+          DT_IM4P=$("$TOOL" image profile --members "$PROF" | awk -F'\t' '$1=="devicetree"{print $3}')
+          "$TOOL" image im4p "out/kernel-inputs/ipados-$BUILD/ipsw/$KC_IM4P" "out/kernel-inputs/ipados-$BUILD/kernelcache.macho"
+          "$TOOL" image im4p "out/kernel-inputs/ipados-$BUILD/ipsw/$DT_IM4P" "out/kernel-inputs/ipados-$BUILD/devicetree.bin"
+          sha256sum "out/kernel-inputs/ipados-$BUILD/kernelcache.macho" "out/kernel-inputs/ipados-$BUILD/devicetree.bin" | tee out/j820-pins/SHA256SUMS.txt
+          "$TOOL" prelink classes \
+            --xnuprelink external/XnuPrelink \
+            --kernelcache "out/kernel-inputs/ipados-$BUILD/kernelcache.macho" \
+            --out "out/j820-pins/classes-$BUILD-j820.json" \
+            IOAESAccelerator IOMobileFramebufferLegacy IOHIDDevice IOAcceleratorES IOEthernetController IOEthernetInterface
+          echo "OS_PROF=$OS_PROF" >> "$GITHUB_ENV"
+      - name: Cache xnu-linux-toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out/toolchain
+          key: ci-xnu-linux-toolchain-v1
+      - name: Compile hosted XNU (--no-prelink)
+        run: |
+          set -euo pipefail
+          ./tools/oneios-tool/target/release/oneios-tool build kernel --profile "$OS_PROF" --out tab-s9 --no-prelink
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ipados-${{ inputs.ipados_build || '24A446' }}-pins-and-xnu
+          path: |
+            out/j820-pins/SHA256SUMS.txt
+            out/j820-pins/classes-*-j820.json
+            out/kernel/current-hosted-tab-s9-ipados-*/xnu.macho
+            out/kernel/current-hosted-tab-s9-ipados-*/xnu.macho.build.json

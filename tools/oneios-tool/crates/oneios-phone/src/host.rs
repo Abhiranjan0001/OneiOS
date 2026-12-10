@@ -366,6 +366,28 @@ pub const TABLE: &[HostDevice] = &[
         env: &[],
         takeover: false,
     },
+    HostDevice {
+        name: "galaxy-tab-s9-wifi",
+        label: "Galaxy Tab S9 Wi-Fi (SM-X710, SM8550)",
+        models: &["SM-X710"],
+        devices: &["gts9wifi"],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
+        config: &[
+            "panel-fallback=2560x1600@120",
+            "gpu=auto",
+            "pen=auto",
+            "encoder=auto",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "ram-gpu-reserve=1024M",
+            "ram-session-reserve=1536M",
+            "sensors-hz=20",
+            "session-mode=hosted",
+        ],
+        env: &[],
+        takeover: false,
+    },
 ];
 
 /// What was read (an empty string: not there).
@@ -560,6 +582,9 @@ mod tests {
         assert_eq!(name(&facts("", "dm1q", "", "")), "galaxy-s23");
         assert_eq!(name(&facts("SM-S911U", "", "", "SM8550")), "galaxy-s23");
         assert_eq!(name(&facts("", "", "kalama", "")), "galaxy-s23");
+        // The Galaxy Tab S9 Wi-Fi: SM-X710, gts9wifi, SM8550, kalama — without displacing galaxy-s23 on bare kalama/SM8550.
+        assert_eq!(name(&facts("SM-X710", "gts9wifi", "kalama", "SM8550")), "galaxy-tab-s9-wifi");
+        assert_eq!(name(&facts("", "gts9wifi", "", "")), "galaxy-tab-s9-wifi");
         // Xiaomi Mi A3 (laurel_sprout, SM6125 / trinket): model, codename with empty ro.soc.model, SoC, and platform.
         assert_eq!(name(&facts("Mi A3", "laurel_sprout", "trinket", "SM6125")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "laurel_sprout", "trinket", "")), "xiaomi-mi-a3");

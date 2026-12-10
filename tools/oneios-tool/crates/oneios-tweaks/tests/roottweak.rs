@@ -1666,3 +1666,37 @@ fn the_metal_preflight_refuses_only_a_mismatched_bundle() {
     assert!(oneios_tweaks::preflight_metal("iPhone18,2", "24B5070a", Some(&bundle), true).is_ok());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn policy_and_sealed_ipad17_3_for_tab_s9() {
+    let d = config::device_for(Some("iPad17,3"), None, None).unwrap();
+    let dev = d.get("device").unwrap();
+    assert_eq!(
+        (str_of(dev, "product"), str_of(dev, "board"), str_of(dev, "target_type"), str_of(dev, "device_class")),
+        ("iPad17,3".into(), "j820ap".into(), "J820".into(), "iPad".into())
+    );
+    let disp = d.get("display").unwrap();
+    assert_eq!((int_of(disp, "width"), int_of(disp, "height"), int_of(disp, "scale")), (2560, 1600, 2));
+    assert_eq!(disp.get("points").cloned().unwrap(), Value::List(vec![Value::Int(1280), Value::Int(800)]));
+    let expect = d.get("mobilegestalt").unwrap().get("expect").unwrap();
+    assert_eq!(
+        (str_of(expect, "DeviceClass"), str_of(expect, "DeviceClassNumber"), str_of(expect, "main-screen-scale")),
+        ("iPad".into(), "3".into(), "2".into())
+    );
+    assert!(config::device_for(Some("Unknown1,1"), None, None).is_err());
+
+    let mut c = Case::new("ipad17-3");
+    c.apply(&["--device", "iPad17,3"]);
+    let k = c.contract();
+    let root = k.get("adt").unwrap().get("root").unwrap();
+    assert_eq!(
+        (str_of(root, "model"), str_of(root, "target-type"), strs(root.get("compatible").unwrap())),
+        ("iPad17,3".into(), "J820".into(), vec!["J820AP".to_string(), "iPad17,3".into(), "AppleARM".into()])
+    );
+    assert_eq!(str_of(k.get("adt").unwrap().get("product").unwrap(), "artwork-device-idiom"), "pad");
+    let conf = fs::read_to_string(c.out.join("xnuhost.conf")).unwrap();
+    assert!(conf.contains("scale=2\n"), "{conf}");
+    assert!(conf.contains("pen=auto\n"), "{conf}");
+    assert!(conf.contains("artwork-subtype=2752\n"), "{conf}");
+    assert!(conf.contains("boot-args-add=oneios-audio-tunings=J820 oneios-cmcapture-model=J820\n"), "{conf}");
+}

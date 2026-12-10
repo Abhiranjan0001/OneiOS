@@ -55,8 +55,8 @@ Output in `OUT` (the hook puts it in the image set's `overlay/userland/`):
 
 The build is not root, so owners are recorded, not set; the hook writes them to `$ONEIOS_OWNERS`.
 A second run over the same trees changes nothing. A preference file that is not a property list stops the
-run instead of being written over. A root of a build the device profile lists in `[builds]` (`userland/config/device-iphone18,2.toml`:
-`"24A446" = "27.0.1"`, `"24B156" = "27.2.1"`, 2026-11-25) with that ProductVersion is taken as the profile's ("kept",
+run instead of being written over. A root of a build the device profile lists in `[builds]` (`userland/config/device-iphone18,2.toml`, or
+`userland/config/device-ipad17,3.toml` selected via `--device iPad17,3`: `"24A446" = "27.0.1"`, `"24B156" = "27.2.1"`) with that ProductVersion is taken as the profile's ("kept",
 a line that says which); [device] version stays the first one's. Its IPSW device tree for v54ap differs from 24A446's
 in four values none of which this profile states [F: `xnuloader-inspect adt` of both]; no 24B156 root has been read
 here (its OS volume was not fetched) [U]. Any other root that is not iOS 27.0.1 is refused (`--any-version`), except iOS 16.5

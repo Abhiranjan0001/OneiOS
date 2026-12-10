@@ -59,9 +59,12 @@ pub struct ApplyArgs {
     /// disable this job, even one the policy keeps
     #[arg(long, value_name = "LABEL")]
     pub disable: Vec<String>,
-    /// the UI scale: 3 (default, 480x1040 points) or 2 (720x1560 points), at the panel's full resolution either way
+    /// the UI scale: 3 or 2, at the panel's full resolution either way
     #[arg(long, value_parser = clap::value_parser!(i64).range(2..=3))]
     pub scale: Option<i64>,
+    /// the guest device profile: iPhone18,2 (default) or iPad17,3
+    #[arg(long)]
+    pub device: Option<String>,
     /// the build number, where SystemVersion.plist has none
     #[arg(long)]
     pub build: Option<String>,
@@ -134,6 +137,7 @@ impl ApplyArgs {
             rw: self.layout == "rw",
             config: self.policy.config.clone(),
             scale: self.scale,
+            device: self.device.clone(),
             options: Options {
                 build: self.build.clone(),
                 any_version: self.any_version,

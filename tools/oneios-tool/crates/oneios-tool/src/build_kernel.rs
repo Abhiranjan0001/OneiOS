@@ -37,7 +37,11 @@ fn profile(name: &str) -> Result<(&'static str, &'static str, &'static str), Str
     match name {
         "24A446" | "ios-27.0.1-24A446" => Ok(("24A446", "ios-27.0.1-24A446", "ios-27.0.1-iPhone18,2.toml")),
         "24B156" | "ios-27.2.1-24B156" => Ok(("24B156", "ios-27.2.1-24B156", "ios-27.2.1-iPhone18,2.toml")),
-        _ => Err(format!("unsupported hosted profile {name:?}; choose 24A446 or 24B156")),
+        "ipados-27.0.1-24A446" => Ok(("24A446", "ipados-27.0.1-24A446", "ipados-27.0.1-iPad17,3.toml")),
+        "ipados-27.2.1-24B156" => Ok(("24B156", "ipados-27.2.1-24B156", "ipados-27.2.1-iPad17,3.toml")),
+        _ => Err(format!(
+            "unsupported hosted profile {name:?}; choose 24A446, 24B156, ipados-27.0.1-24A446, or ipados-27.2.1-24B156"
+        )),
     }
 }
 
@@ -45,8 +49,9 @@ fn text(path: &Path) -> Result<&str, String> {
     path.to_str().ok_or_else(|| format!("path is not UTF-8: {}", path.display()))
 }
 
-fn prepare_inputs(root: &Path, build: &str, profile: &str, pin: &str, jobs: usize) -> Result<PathBuf, String> {
-    let out = root.join("out/kernel-inputs").join(build);
+fn prepare_inputs(root: &Path, build: &str, os: &str, profile: &str, pin: &str, jobs: usize) -> Result<PathBuf, String> {
+    let inputs_dir = if os.starts_with("ipados-") { format!("ipados-{build}") } else { build.to_string() };
+    let out = root.join("out/kernel-inputs").join(&inputs_dir);
     let cache = out.join("kernelcache.macho");
     let tree = out.join("devicetree.bin");
     if cache.is_file() && tree.is_file() && oneios_image::sha256_of(text(&cache)?).map_err(|e| e.to_string())? == pin {
@@ -140,7 +145,7 @@ fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
         return Err("X18 rewriting is only supported by kernel/prelink/build.sh".into());
     }
 
-    let name = format!("{}-{build}", args.out);
+    let name = if os.starts_with("ipados-") { format!("{}-ipados-{build}", args.out) } else { format!("{}-{build}", args.out) };
     let output = root.join("out/kernel");
     fs::create_dir_all(&output).map_err(|e| format!("{}: {e}", output.display()))?;
     // Bootstrap stages profiles and patches in a shared pinned source checkout.
@@ -159,7 +164,7 @@ fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
         oneios_common::job::step("kernel inputs");
         let pin_path = root.join("kernel/unixnu/profiles/os").join(os).join("profile.toml");
         let pin = oneios_prelink::build::pinned(text(&pin_path)?).map_err(|e| format!("{e:#}"))?;
-        Some(prepare_inputs(&root, build, text(&root.join("profiles").join(ipsw))?, &pin, jobs)?)
+        Some(prepare_inputs(&root, build, os, text(&root.join("profiles").join(ipsw))?, &pin, jobs)?)
     };
 
     let kernel = if let Some(kernel) = args.kernel {
@@ -197,7 +202,7 @@ fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
 
     let Some(cache) = cache else { return Ok(()) };
     let repo = text(&root)?;
-    let inputs = oneios_imagebuild::Prelink::from_repo(text(&kernel)?, repo, build);
+    let inputs = oneios_imagebuild::Prelink::from_repo_for(text(&kernel)?, repo, Some(os), build);
     let xnuprelink = match std::env::var_os("XNUPRELINK") {
         Some(path) => text(&root.join(path))?.to_owned(),
         None => inputs.xnuprelink,

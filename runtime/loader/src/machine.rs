@@ -106,6 +106,7 @@ pub const CAMERA_FRONT: u32 = 2;
 /// neither. All upper case, so `FigCaptureGetModelSpecificName`'s `uppercaseString` is a no-op and the folder
 /// hosted 0088 links (`CMCapture.framework/ONEIOSV54`) is the folder CMCapture opens.
 pub const CAMERA_MODEL: &str = "ONEIOSV54AP";
+pub const CAMERA_MODEL_J820: &str = "ONEIOSJ820AP";
 
 // The board xnuhost emulates: where its windows are (physical addresses inside /arm-io).
 pub const BOARD_ARMIO_BASE: u64 = 0x1000;
@@ -200,6 +201,10 @@ pub struct Machine {
     pub model: Option<String>,
     /// the root's target-type without an identity tree ("V54"; None: none)
     pub target_type: Option<String>,
+    /// /product artwork-device-idiom without an identity tree (None -> "phone", or "pad")
+    pub idiom: Option<String>,
+    /// /product island-notch-location (Some(144) on Dynamic Island phones; None omits it on iPads)
+    pub island_notch: Option<u32>,
     /// /product artwork-display-gamut, default "P3" (with an identity) or "sRGB"
     pub display_gamut: Option<String>,
     /// /product graphics-featureset-fallbacks keeps APPLE2 and MTL2,2 (false: both dropped, set_featuresets): MobileGestalt
@@ -335,6 +340,8 @@ impl Default for Machine {
             identity: None,
             model: None,
             target_type: None,
+            idiom: None,
+            island_notch: Some(144),
             display_gamut: None,
             astc: false,
             display_width: 0,
@@ -621,6 +628,7 @@ pub fn regulatory_model_property(reg: &str) -> Option<[u8; 32]> {
 pub fn default_regulatory_model(model: &str) -> &'static str {
     match model {
         "iPhone18,2" => "A3257",
+        "iPad17,3" => "A3360",
         "iPhone10,6" => "A1865",
         _ => "A3257",
     }
@@ -1083,12 +1091,14 @@ impl Machine {
             // 2026-11-22). The values are 24A446's V54 device tree's /product, with this host's choices: the gamut is
             // the display's (sRGB unless display_gamut says so: the helper tags the frames sRGB), and the GPU
             // fallbacks lose APPLE2 and MTL2,2 as with an identity unless astc (set_featuresets).
-            product.put_str("artwork-device-idiom", "phone");
-            // The subtype names the artwork and the layout metrics: the panel's own (2340 for a 1080x2340 panel, the
-            // iPhone 12/13 mini's grid) unless the host says otherwise; 2868 (the iPhone18,2's Pro Max) for every
-            // other panel, as before.
+            let idiom = self.idiom.as_deref().unwrap_or("phone");
+            product.put_str("artwork-device-idiom", idiom);
+            // The subtype names the artwork and the layout metrics: 2752 for an iPad unless overridden, 2340 for a
+            // 1080x2340 phone panel, and 2868 (the iPhone18,2's Pro Max) for every other phone panel.
             let subtype = if self.artwork_subtype != 0 {
                 self.artwork_subtype
+            } else if idiom == "pad" {
+                2752
             } else if (self.display_width, self.display_height) == (1080, 2340) {
                 2340
             } else {
@@ -1126,8 +1136,10 @@ impl Machine {
         // read little-endian and compared to zero) that the guest has a Dynamic Island, so it hooks
         // SpringBoard's SBSystemAperture instead of drawing its static fallback pill. An identity tree's own
         // value stays.
-        if product.get("island-notch-location").is_none() {
-            product.put_u32("island-notch-location", 144);
+        if let Some(notch) = self.island_notch {
+            if product.get("island-notch-location").is_none() {
+                product.put_u32("island-notch-location", notch);
+            }
         }
         // CoreUI's memory class (ONEIOS_MEMORY_CLASS, off by default: an identity tree's own value stays, a tree without
         // one has none). CoreUI sizes its caches by it; Apple's 12 is the 12 GB iPhone's, not a VM's. Written in the

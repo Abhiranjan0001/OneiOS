@@ -105,7 +105,7 @@ pub fn add_boot_arg(args: &mut String, word: &str) -> Result<(), config::NoRoom>
 
 /// The guest's unique chip ID: made once, kept with the guest's data, so its MAC addresses and everything keyed on the
 /// ID stay the same across sessions.
-fn chip_id(data: &str) -> Option<ChipId> {
+fn chip_id(data: &str, chip: u32) -> Option<ChipId> {
     if data.is_empty() {
         return None;
     }
@@ -123,7 +123,7 @@ fn chip_id(data: &str) -> Option<ChipId> {
             unique
         }
     };
-    (unique != 0).then_some(ChipId { unique, chip: 0x8150 })
+    (unique != 0).then_some(ChipId { unique, chip })
 }
 
 /// A file only this user reads, replaced whole.
@@ -486,6 +486,16 @@ impl Session {
             {
                 if let Err(why) = eligibility {
                     logi!("cellular: keeping existing network path ({why})");
+                }
+            }
+        }
+        if self.image_set.as_ref().is_some_and(ImageSet::is_ipad) {
+            match config::ipados_j820_boot_args(&mut config.boot_args, config::BOOT_ARGS_SIZE) {
+                Ok(added) if added.is_empty() => {}
+                Ok(added) => logi!("ipados: added J820 boot arguments: {}", added),
+                Err(_) => {
+                    loge!("ipados: no room in the boot arguments for the J820 switches");
+                    return Err(BootFailed);
                 }
             }
         }
@@ -936,9 +946,11 @@ impl Session {
             machine.gpu_pool_size = pool_bytes;
         }
         // identity-ecid= (the device-identity profile) instead of the ID kept with the Data store; the file is left as is.
+        let ipad = self.image_set.as_ref().is_some_and(ImageSet::is_ipad);
+        let chip = self.image_set.as_ref().and_then(|s| s.chip_id).unwrap_or(if ipad { 0x8142 } else { 0x8150 });
         machine.chip_id = match config.identity_ecid {
-            Some(unique) => Some(ChipId { unique, chip: 0x8150 }),
-            None => chip_id(&config.data),
+            Some(unique) => Some(ChipId { unique, chip }),
+            None => chip_id(&config.data, chip),
         };
 
         // The bridges. Each one whose Linux side is missing says so and is left out; nothing else changes.
@@ -964,8 +976,17 @@ impl Session {
         machine.dram_base = phys;
         machine.dram_size = window;
         machine.view_size = view;
-        machine.model = Some("iPhone18,2".into());
-        machine.target_type = Some("V54".into()); // its board: iOS finds com.apple.jetsamproperties.V54.plist by it
+        if ipad {
+            let device =
+                self.image_set.as_ref().map(|s| s.device.as_str()).filter(|d| !d.is_empty()).unwrap_or("iPad17,3");
+            machine.model = Some(device.into());
+            machine.target_type = Some("J820".into()); // iPad17,3's board: com.apple.jetsamproperties.J820.plist
+            machine.idiom = Some("pad".into());
+            machine.island_notch = None;
+        } else {
+            machine.model = Some("iPhone18,2".into());
+            machine.target_type = Some("V54".into()); // its board: iOS finds com.apple.jetsamproperties.V54.plist by it
+        }
                                                   // The cameras iOS is told about (the loader's /arm-io/isp and /product/camera): the roles the helper lists;
                                                   // with them cameracaptured's owner-hide-vmm and /product unique-model (camera-vm=, camera-model=).
         self.bridges.describe_cameras(config, &mut machine);
@@ -982,7 +1003,7 @@ impl Session {
                 config::IOS16_PRODUCT_ID.iter().map(|b| format!("{b:02x}")).collect::<String>(),
                 config.ios16_serial
             );
-        } else if config.identity.is_empty() {
+        } else if config.identity.is_empty() && !ipad {
             let motion_on = has_motion_dev || motion_boot_arg_on(&config.boot_args);
             let legacy_wake_gesture = config.product_id && motion_on && kernel_has_legacy_wake_gesture(&image);
             let set_product_id = config.product_id && !legacy_wake_gesture;
@@ -1015,9 +1036,10 @@ impl Session {
         machine.model_number = config.identity_model.clone();
         machine.udid_version = config.identity_udid_version;
         logi!("{identity}");
+        let display_scale = if ipad && !config.given("scale") { 2 } else { config.scale };
         machine.display_width = fb_width;
         machine.display_height = fb_height;
-        machine.display_scale = config.scale;
+        machine.display_scale = display_scale;
         machine.display_hz = self.fb.2;
         machine.corner_radius = config.corner_radius;
         machine.artwork_subtype = config.artwork_subtype;
@@ -1038,7 +1060,7 @@ impl Session {
         if config.scale_fixup {
             config::scale_fixups(
                 self.image_set.as_ref().map(|s| s.build.as_str()),
-                config.scale,
+                display_scale,
                 &mut config.text_fixups,
             );
         }

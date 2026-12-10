@@ -123,7 +123,27 @@ fn image_set() {
 
     let set = ImageSet::load(&dirs).unwrap().unwrap();
     assert!(set.files.len() == 8 && set.build == "24A446" && set.store_gib == 16 && set.data_name == "Data");
+    assert!(!set.is_ipad());
     assert_eq!(set.data_uuid, "1B7DB2B7-5ECA-4FDA-98AF-55DF8632E355");
+    let ipad_manifest = concat!(
+        "{\n",
+        "  \"format\": 1, \"name\": \"oneios-image\", \"os\": \"iPadOS\", \"build\": \"24A446\", ",
+        "\"device\": \"iPad17,3\", \"board\": \"j820ap\", \"chip_id\": 33090, \"board_id\": 12,\n",
+        "  \"data\": {\"seed\": \"data.seed\", \"volume_uuid\": \"1B7DB2B7-5ECA-4FDA-98AF-55DF8632E355\", ",
+        "\"volume_name\": \"Data\", \"case_sensitive\": true, \"store_gib\": 16},\n",
+        "  \"files\": []\n}\n"
+    );
+    let ipad_dir = format!("{dirs}-ipad");
+    std::fs::create_dir_all(&ipad_dir).unwrap();
+    std::fs::write(format!("{ipad_dir}/manifest.json"), ipad_manifest.as_bytes()).unwrap();
+    let ipad_set = ImageSet::load(&ipad_dir).unwrap().unwrap();
+    assert!(ipad_set.is_ipad());
+    assert_eq!(
+        (ipad_set.os.as_str(), ipad_set.device.as_str(), ipad_set.board.as_str()),
+        ("iPadOS", "iPad17,3", "j820ap")
+    );
+    assert_eq!((ipad_set.chip_id, ipad_set.board_id), (Some(0x8142), Some(0x0C)));
+    let _ = std::fs::remove_dir_all(&ipad_dir);
     let path = format!("{dirs}/os.img");
     let os = set.find(&path).unwrap();
     assert!(std::ptr::eq(os, set.role("os").unwrap()) && os.size == IMAGE as u64);

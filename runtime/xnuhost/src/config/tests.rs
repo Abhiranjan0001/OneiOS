@@ -2611,6 +2611,21 @@ oneios-legacy-registered-ports=1 oneios-mac-exec-skip=mediaserverd,TVRemoteConne
 }
 
 #[test]
+fn ipados_j820_boot_args_respect_existing_values() {
+    let mut args = "debug=0x14e".to_owned();
+    assert_eq!(
+        ipados_j820_boot_args(&mut args, BOOT_ARGS_SIZE).unwrap(),
+        "oneios-audio-tunings oneios-cmcapture-model"
+    );
+    assert!(args.contains("oneios-audio-tunings=J820"));
+    assert!(args.contains("oneios-cmcapture-model=J820"));
+    assert_eq!(ipados_j820_boot_args(&mut args, BOOT_ARGS_SIZE).unwrap(), "");
+    let mut custom = "oneios-cmcapture-model=CUSTOM".to_owned();
+    assert_eq!(ipados_j820_boot_args(&mut custom, BOOT_ARGS_SIZE).unwrap(), "oneios-audio-tunings");
+    assert!(custom.contains("oneios-cmcapture-model=CUSTOM"));
+}
+
+#[test]
 fn ios16_boot_args_are_roottweaks_20f66_words() {
     // roottweak writes the same words into a new 20F66 image's boot-args (oneios-tweaks apply.rs): the two lists agree
     let apply = include_str!("../../../../tools/oneios-tool/crates/oneios-tweaks/src/apply.rs");

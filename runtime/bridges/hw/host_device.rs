@@ -86,7 +86,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
-static TABLE: [HostDevice; 13] = [
+static TABLE: [HostDevice; 14] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -646,6 +646,39 @@ static TABLE: [HostDevice; 13] = [
             "panel-fallback=1080x2340@120",
             "corner-radius=34",
             "gpu=auto",
+            "session-mode=hosted",
+        ],
+        env: NONE,
+        takeover: false,
+    },
+    // Galaxy Tab S9 Wi-Fi (SM-X710, gts9wifi, Qualcomm SM8550 / kalama; docs/tab-s9.md,
+    // profiles/host-galaxy-tab-s9-wifi-sm8550.toml). [F] live root dump (2026-12-11, Android 17
+    // X710XXU6FZK2, kernel 5.15.197-android13): SM-X710, gts9wifi, kalama, SM8550 (soc0.machine=KALAMA,
+    // soc_id=519), 1x Cortex-X3 + 2x A715 + 2x A710 + 3x A510 (Arm 0x41, ARMv9 PAC/LSE/RCpc),
+    // MemTotal 7386724 kB (~7.04 GiB), /dev/kgsl-3d0 + /dev/dri/card0+renderD128 present, /dev/udmabuf
+    // absent (so gpu=auto selects KGSL-SVM or 2D), panel0-backlight max 456, DRM card0-DSI-1 native
+    // 2560x1600@120 (SurfaceFlinger wm size reports 1600x2560), sec_e-pen (event8) + sec_touchscreen
+    // (event9) + sec_touchpad (event10). cmdline carries kernel.panic_on_rcu_stall=1 and
+    // softdog.soft_panic=1, so takeover stays false and env stays empty until validated on hardware.
+    // Placed after galaxy-s23 so generic SM8550/kalama devices without SM-X710/gts9wifi keep
+    // matching galaxy-s23.
+    HostDevice {
+        name: "galaxy-tab-s9-wifi",
+        label: "Galaxy Tab S9 Wi-Fi (SM-X710, SM8550)",
+        models: &["SM-X710"],
+        devices: &["gts9wifi"],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
+        config: &[
+            "panel-fallback=2560x1600@120",
+            "gpu=auto",
+            "pen=auto",
+            "encoder=auto",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "ram-gpu-reserve=1024M",
+            "ram-session-reserve=1536M",
+            "sensors-hz=20",
             "session-mode=hosted",
         ],
         env: NONE,
