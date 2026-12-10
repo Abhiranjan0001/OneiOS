@@ -50,8 +50,9 @@ fn materials(name: &str) -> PathBuf {
     for asset in ASSET_NAMES {
         std::fs::write(assets.join(asset), format!("asset {asset}")).unwrap();
     }
-    std::fs::write(dir.join(MESCAL_DYLIB), b"mescal").unwrap();
-    std::fs::write(dir.join(STORE_DYLIB), b"store").unwrap();
+    for dylib in [MESCAL_DYLIB, STORE_DYLIB, FAIRPLAY_DYLIB, APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB] {
+        std::fs::write(dir.join(dylib), signed_manager()).unwrap();
+    }
     dir
 }
 

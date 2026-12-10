@@ -607,7 +607,10 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
     job::step("check");
     if let Some(source) = &kits.sapd {
         oneios_sapd::verify_materials(Path::new(source)).map_err(|e| {
-            refused("sapd-kit", format!("SAPD is required for this image: {e:#}; supply a complete local kit or use --no-sapd"))
+            refused(
+                "sapd-kit",
+                format!("SAPD is required for this image: {e:#}; supply a complete local kit or use --no-sapd"),
+            )
         })?;
         println!("SAPD: complete local kit found; the service will be enabled in the Data seed");
     }

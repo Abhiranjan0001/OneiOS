@@ -209,23 +209,17 @@ fn write_bytes(dest: &Path, data: &[u8]) -> Result<()> {
 /// Reject a partial phone kit before modifying the guest image. The asset builder verifies the
 /// pinned hashes; this preflight checks that each cache file is present and nonempty.
 pub fn verify_materials(sapd_dir: &Path) -> Result<()> {
-    for name in [
-        SAPD_DAEMON,
-        MESCAL_DYLIB,
-        STORE_DYLIB,
-        FAIRPLAY_DYLIB,
-        APPLEID_DYLIB,
-        ACTIVATION_DYLIB,
-        LOCATION_DYLIB,
-    ] {
+    for name in
+        [SAPD_DAEMON, MESCAL_DYLIB, STORE_DYLIB, FAIRPLAY_DYLIB, APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB]
+    {
         let path = sapd_dir.join(name);
         let bytes = std::fs::read(&path).with_context(|| format!("SAPD required file missing: {}", path.display()))?;
         let slices = oneios_tweaks::macho::describe(&bytes)
             .map_err(|e| anyhow::anyhow!("SAPD file is not a signed Mach-O: {}: {e}", path.display()))?;
         if slices.is_empty()
-            || slices.iter().any(|s| {
-                !matches!(s.arch.as_str(), "arm64" | "arm64e") || s.platform.as_deref() != Some("ios")
-            })
+            || slices
+                .iter()
+                .any(|s| !matches!(s.arch.as_str(), "arm64" | "arm64e") || s.platform.as_deref() != Some("ios"))
         {
             bail!("SAPD file must be signed for arm64 or arm64e iOS: {}", path.display());
         }
