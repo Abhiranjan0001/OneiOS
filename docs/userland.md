@@ -426,6 +426,13 @@ value. Two more things of ours are in the same log and are **not** fixed by this
   `oneios-sysfail=containermanagerd_system,akd,adid`; and `AKAnisetteError Code=-8007` is not explained anywhere in
   this repository (it appears only in boot logs, after an `-8004`/`-43004` pair). `A5`, `A9`, `A25`, `A28`, `A30` and
   `A33` are likewise undocumented; only `A4`, `A6`, `A7`, `A14` and `A26`/`A27` are.
+  The pulled logs of that boot (`xnuhost-24B156-v0.1.72.log`, `oneios-v0.1.72-24B156-errors-bundle.txt`, S25 Ultra
+  SM-S938B, `boot-args-add: oneios-audio-curve=0 oneios-container-fix=1`, `identity-udid-version=2`) add three
+  facts. **adid never opened the FairPlay user client**: the bridge logged `user client opened ... from
+  fairplayd.H2`, from `fairplaydeviceidentityd` and from `lskdd` only, and no selector-100 line exists, so the
+  v0.1.72 answer was not exercised in that boot at all. **The system-container mapping was already on**
+  (`oneios-container-fix=1`), so `-43004` is not explained by it. **The shim's hooks installed**: no
+  `Unexpected ABI` line in the xnuhost log, and `akd` got as far as Apple's 200.
 
 **The profile.** Like a Hackintosh's SMBIOS: keys of the session config (`STAGE/config/xnuhost.conf`, docs/booter.md),
 each unset by default (then the tree is byte for byte the one of before, and so is MobileGestalt's cache identity),

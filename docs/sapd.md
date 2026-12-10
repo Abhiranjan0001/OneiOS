@@ -202,7 +202,9 @@ everything else must match byte for byte. An iOS 27.2.1 (24B156) boot showed thr
 check refused: `-[AMSURLSession dataTaskWithRequest:signpostID:completionHandler:]` declares its signpostID `I`
 and its completion handler `@?`, `-[SSVFairPlaySAPSession signData:completionBlock:]` declares its block `@?`,
 and `+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]` carries three arguments (class,
-selector, task). Fixed on 2026-12-10; the hooks are still not phone-proven on 24B156.
+selector, task). Fixed on 2026-12-10; the hooks are still not phone-proven on 24B156. Every hook of an activator
+is tried whatever the others did (`oneios_try_hook`): a selector whose ABI a build does not have no longer keeps
+the remaining hooks of the same activator from being installed, and the activator reports the first refusal.
 
 - `/System/Library/Extensions/liboneios-appleid.dylib` (`tools/sapd/compat/OneiOSAppleID.mm`) -> `akd`, `accountsd`,
   `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore` (colon-joined as
