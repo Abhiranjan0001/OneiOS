@@ -455,7 +455,8 @@ fn build_compat_with_jobs(root: &Path, out: Option<PathBuf>, jobs: usize) -> Res
         COMPAT_SPECS.par_iter().try_for_each(|spec| -> Result<()> {
             let output = out.join(spec.dylib);
             let objc = spec.source.ends_with(".mm");
-            let mut clang = Command::new(root.join(if objc { "scripts/ios/ios-clang++" } else { "scripts/ios/ios-clang" }));
+            let mut clang =
+                Command::new(root.join(if objc { "scripts/ios/ios-clang++" } else { "scripts/ios/ios-clang" }));
             clang.args(["-dynamiclib", "-O2", "-Wl,-not_for_dyld_shared_cache"]);
             if objc {
                 clang.args(["-Wall", "-Wextra", "-Werror", "-fobjc-arc"]);

@@ -2,6 +2,7 @@
 # Check the OneiOS-produced auth companions and kernel records after unpacking.
 set -euo pipefail
 dir=${1:?usage: check-auth-addons.sh UNPACKED_RUNTIME}
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 failed=0
 for build in 24A446 24B156; do
   k="$dir/kernel"
@@ -9,11 +10,13 @@ for build in 24A446 24B156; do
   ledger="$k/xnu.macho.build.json"
   hashes="$k/gpuaddon.cdhashes"
   for patch in 0118-fairplayiokit.patch 0124-sapd-dyld-inject.patch; do
-    if [[ -s "$ledger" ]] && jq -e --arg p "kernel/patches/oneios-hosted/$patch" \
-        'any(.patches[]?; .path == $p and ((.sha256 // "") | test("^[0-9a-f]{64}$")))' "$ledger" >/dev/null; then
+    path="kernel/patches/oneios-hosted/$patch"
+    sum=$(sha256sum "$root/$path" | cut -d' ' -f1)
+    if [[ -s "$ledger" ]] && jq -e --arg p "$path" --arg sum "$sum" \
+        'any(.patches[]?; .path == $p and .sha256 == $sum)' "$ledger" >/dev/null; then
       echo "auth add-on $build: INCLUDED kernel patch $patch"
     else
-      echo "auth add-on $build: SKIPPED kernel patch $patch (missing from build record)" >&2
+      echo "auth add-on $build: SKIPPED kernel patch $patch (missing or stale in build record)" >&2
       failed=1
     fi
   done
