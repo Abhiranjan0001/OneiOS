@@ -323,7 +323,9 @@ addon).** Verified live on the phone:
      `(in=32 out=32)` (~35x `0xe00002c7`). `OneiOSFairPlay.cpp` now answers 4-byte wire queries on selectors 22/23
      alongside the full 104/24-byte structs (verified `0x0` in boot 13), keeps hardware-keyed selectors 21 (`in=552`)
      and 40 (`in=32`) honestly refused (`0xe00002c7`, zero DRM bypass), and raises `kMaxSelector` to 48 to deduplicate
-     selector 40 logs.
+     selector 40 logs. Since 2026-12-10 a refused selector-21 frame also prints why, a bounded number of times per
+     boot: `oneios-fairplay: selector 21 refused: <reason> (len=<n> in[0]=<b0> in[1]=<b1> head=<w0> <w1>)`, so a boot
+     log says which check saw the frame and what its head was (kernel/patches/oneios-hosted/fairplay/README.md).
   2. When real `fairplayd.H2` returned from `main()` (~2–5 s after startup), dyld's `libSystemHelpers->exit()` bypassed
      `__DATA,__interpose` on `exit`/`_exit` and caused a 10.5 s respawn loop that left `com.apple.fairplayd.versioned`
      unserviced and stalled Apple Music's Radio tab. `fairplay_serve.c` now arms `atexit()` + `__attribute__((destructor))`
