@@ -228,7 +228,7 @@ not listed. "New" means not in this file before today.
   sysfs/binderfs, the harness every new phone reuses.
 - **Native haptics impact path** (YMGPwcca, merged 2026-11-21 — guest→HAL delivery NOT physically
   verified upstream): discrete taps instead of chopped VIB segments, negotiated (`features=0` keeps old hosts working).
-- **Phone probe tooling** (`tools/probe/s25-probe.sh`): read-only fact-gatherer; the first step of any new port.
+- **S25 probe tooling** (`tools/probe/s25-probe.sh`): supplemental S25-family diagnostics; see the [current porting workflow](porting.md#1-record-the-exact-device-and-collect-a-baseline).
 - **Adreno 830 fence default** (denis S25 Ultra): `WAITTIMESTAMP_CTXTID` everywhere until the FENCE path is
   proven on SM8750 (`NCTX_NO_WAITTS` for A/B); plus the missing `virgl_fence_table_init` and a `--forward`
   patch-loop re-run. S24 behavior unchanged (FENCE path was already unused there by default... on non-A830
@@ -244,6 +244,8 @@ not listed. "New" means not in this file before today.
   All default-off or size-triggered; the 27 path is unchanged.
 
 ## How one tree supports many phones (the pattern)
+
+Start with the [device porting guide](porting.md) for the current workflow and validation checklist.
 
 - **Host device table** (2026-11-21, `host-device-detect`): xnuhost detects the host phone at start (`ro.product.model`, `ro.product.device`, `ro.board.platform`, `ro.soc.model`, `ro.soc.manufacturer`; soc0 and the device tree as fallbacks) and takes its defaults from one table, `runtime/bridges/hw/host_device.rs`: S24 Ultra (none, today's), S25 Ultra (`ONEIOS_THERMAL_SOC_TRIPS=1`, `ONEIOS_THERMAL_SOC_SAMPLES=3` since 2026-11-22), S25 (`panel-fallback=1080x2340@120`, `corner-radius=34`, built-in side keys, `hw-backend-thermal=treble` + fallback, and the same thermal rule), S26 Ultra (`ONEIOS_BRIGHT_MAX=2300`), S26 Snapdragon (`panel-fallback=1080x2340@120`, `ONEIOS_BRIGHT_MAX=2300`, SM8850 thermal rule), S26 Exynos (`gpu=2d`, `panel-fallback=1080x2340@120`), A56 (`gpu=auto` since 2026-11-24, `gpu=2d` before; `panel-fallback=1080x2340@120`). The command line and the image set win over it; `host-device=none` turns it off, `host-device=NAME` forces a row. A port adds a table row (existing options only) plus its record, instead of a fork. `docs/hardware.md` 7h.
 - **Backends, not forks**: `runtime/bridges/hw` (`hw-backend=samsung|treble`, per-bridge overrides) plus the

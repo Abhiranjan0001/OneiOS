@@ -2834,7 +2834,7 @@ that node); the stand-in phone (`tests/phone`) has no `sec_epen` node, and the c
 
 **`phone hw [--out DIR]`** (2026-11-28, from YumikoHayamato/OneiOS `9ff6bbd9`; `crates/oneios-phone/src/hw.rs`). Read
 only, refused during a session: the phone's hardware as its running kernel was given it, the first facts of a new port
-(beside `tools/probe/s25-probe.sh`; [docs/forks.md](../../docs/forks.md) "What a new port still needs"). Into DIR
+(beside `tools/probe/s25-probe.sh`; [device porting guide](../../docs/porting.md)). Into DIR
 (default `phone-hw`): `fdt.dtb` (`/sys/firmware/fdt`, the flattened tree the bootloader handed Linux; checked for its
 magic; `dtc -I dtb -O dts` decompiles it), `cmdline.txt`, `version.txt`, `cpuinfo.txt`, `meminfo.txt`, `iomem.txt`
 (root: real addresses), `partitions.txt`, `interrupts.txt`, `cpuregs.txt` (MIDR and REVIDR of cpu0-7 by name),
