@@ -1379,9 +1379,11 @@ impl Bridges {
             ),
             Ok(_) => logi!("camera: camera-vm=show: cameracaptured sees the VM, and CMCapture drops the back cameras"),
         }
-        // /product unique-model (camera-model=): MobileGestalt's HWModelDescriptionForCamera, which both CMCapture's
-        // folder and AVGestalt's table go by. The default is in no AVGestalt table (VirtualAudio starts; the kernel,
-        // hosted 0088, shows CMCapture.framework/<name less AP> as a link to V54); V54AP stops all audio
+        // /product unique-model (camera-model=): MobileGestalt's HWModelDescriptionForCamera, which CMCapture's
+        // folder and AVGestalt's table go by, and CommCenter's TelephonyUtilParseHardwareModel parses (it reads the
+        // string from the end: a letter, digits, then the suffix; the default ONEIOSV54AP parses as V54AP does,
+        // which OneiOSAP did not). The default is in no AVGestalt table (VirtualAudio starts; the kernel, hosted
+        // 0088, shows CMCapture.framework/<name less AP> as a link to V54); V54AP stops all audio
         // (docs/hardware.md 7).
         machine.unique_model = Some(config.camera_model.clone());
         let v54 = config.camera_model == "V54AP";
