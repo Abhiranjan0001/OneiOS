@@ -96,28 +96,41 @@ fn write_zip(path: &std::path::Path, name: &str, data: &[u8]) {
     use std::io::Write;
     let mut file = std::fs::File::create(path).unwrap();
     let crc = 0u32;
-    file.write_all(&0x04034b50u32.to_le_bytes()).unwrap(); // local file header
-    file.write_all(&[20, 0, 0, 0, 0, 0, 0, 0]).unwrap(); // version, flags, stored
-    file.write_all(&0u32.to_le_bytes()).unwrap(); // time, date
-    file.write_all(&crc.to_le_bytes()).unwrap();
-    file.write_all(&(data.len() as u32).to_le_bytes()).unwrap();
     let stored = data.to_vec();
-    file.write_all(&(stored.len() as u32).to_le_bytes()).unwrap();
-    file.write_all(&(name.len() as u16).to_le_bytes()).unwrap();
-    file.write_all(&0u16.to_le_bytes()).unwrap(); // extra
-    file.write_all(name.as_bytes()).unwrap();
-    file.write_all(&stored).unwrap();
-    let cd_at = 30 + name.len() + stored.len();
-    file.write_all(&0x02014b50u32.to_le_bytes()).unwrap(); // central directory
-    file.write_all(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-    file.write_all(&0u32.to_le_bytes()).unwrap();
+    let n = name.as_bytes();
+    // Local file header (30 bytes): version(2) flags(2) method(2) time(2) date(2) crc(4) sizes(8) names(4).
+    file.write_all(&0x04034b50u32.to_le_bytes()).unwrap();
+    file.write_all(&20u16.to_le_bytes()).unwrap(); // version
+    file.write_all(&0u16.to_le_bytes()).unwrap(); // flags
+    file.write_all(&0u16.to_le_bytes()).unwrap(); // stored
+    file.write_all(&0u16.to_le_bytes()).unwrap(); // time
+    file.write_all(&0u16.to_le_bytes()).unwrap(); // date
     file.write_all(&crc.to_le_bytes()).unwrap();
-    file.write_all(&(data.len() as u32).to_le_bytes()).unwrap();
     file.write_all(&(stored.len() as u32).to_le_bytes()).unwrap();
-    file.write_all(&(name.len() as u16).to_le_bytes()).unwrap();
-    file.write_all(&[0u8; 12]).unwrap(); // extra, comment, disk, internal, external
+    file.write_all(&(stored.len() as u32).to_le_bytes()).unwrap();
+    file.write_all(&(n.len() as u16).to_le_bytes()).unwrap();
+    file.write_all(&0u16.to_le_bytes()).unwrap(); // extra
+    file.write_all(n).unwrap();
+    file.write_all(&stored).unwrap();
+    let cd_at = 30 + n.len() + stored.len();
+    // Central directory (46 bytes): version made(2) needed(2) flags(2) method(2) time(2) date(2) crc(4)
+    // sizes(8) names(4) extra(2) comment(2) disk(2) internal(2) external(4) offset(4).
+    file.write_all(&0x02014b50u32.to_le_bytes()).unwrap();
+    file.write_all(&20u16.to_le_bytes()).unwrap(); // version made by
+    file.write_all(&20u16.to_le_bytes()).unwrap(); // version needed
+    for field in [0u16; 4] {
+        file.write_all(&field.to_le_bytes()).unwrap(); // flags, method, time, date
+    }
+    file.write_all(&crc.to_le_bytes()).unwrap();
+    file.write_all(&(stored.len() as u32).to_le_bytes()).unwrap();
+    file.write_all(&(stored.len() as u32).to_le_bytes()).unwrap();
+    file.write_all(&(n.len() as u16).to_le_bytes()).unwrap();
+    for field in [0u16; 4] {
+        file.write_all(&field.to_le_bytes()).unwrap(); // extra, comment, disk, internal
+    }
+    file.write_all(&0u32.to_le_bytes()).unwrap(); // external attributes
     file.write_all(&0u32.to_le_bytes()).unwrap(); // local header offset
-    file.write_all(name.as_bytes()).unwrap();
+    file.write_all(n).unwrap();
     let cd_len = 46 + name.len();
     file.write_all(&0x06054b50u32.to_le_bytes()).unwrap(); // end of central directory
     file.write_all(&[0u8; 4]).unwrap();
@@ -252,6 +265,50 @@ fn the_last_line_is_the_apps_wording() {
         assert!(w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit()), "{w} of {text}");
     }
     assert!(words[4].trim_end_matches(';').bytes().all(|b| b.is_ascii_digit()), "{} of {text}", words[4]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_apk_with_no_library_is_none_but_a_corrupt_apk_is_an_error() {
+    // The distinction the app needs: a readable package that is not the one -> `none` (0); a package that
+    // cannot be read (a corrupt zip) -> `error` (1), so the user is told to retry, not "no library here".
+    let root = tmp("apk-kinds");
+    let _ = staged_set(&root);
+    let out = root.join("out");
+    std::fs::create_dir(&out).unwrap();
+    // (a) a readable APK with no lib/ member: none.
+    let plain = root.join("plain.apk");
+    write_zip(&plain, "assets/note.txt", b"not the libs");
+    let o = Opts { stage: root.clone(), out: out.clone(), apks: vec![plain], libs: None };
+    assert_eq!(main(&args(&o)), 0, "a readable APK without the library is `none`, status 0");
+    assert!(std::fs::read_dir(&out).unwrap().next().is_none(), "a `none` writes nothing");
+    // (b) a corrupt file (not a zip): error, status 1.
+    let broken = root.join("broken.apk");
+    std::fs::write(&broken, b"this is not a zip at all").unwrap();
+    let o = Opts { stage: root.clone(), out: out.clone(), apks: vec![broken], libs: None };
+    assert_eq!(main(&args(&o)), 1, "a corrupt APK is an `error`, status 1");
+    assert!(std::fs::read_dir(&out).unwrap().next().is_none(), "a broken import writes nothing");
+    // (c) a good APK whose extraction fails on a write: a broken import too (a `--libs`-less run with an
+    //     APK it can open but whose member is cut: the reader reports a read error).
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_scratch_set_is_removed_after_a_successful_apk_import() {
+    // A successful --apk import must not leave the extracted Apple library set in /tmp: only the DIR output.
+    let root = tmp("scratch");
+    let _ = staged_set(&root);
+    let out = root.join("out");
+    std::fs::create_dir(&out).unwrap();
+    let so = shared_object("libCoreFP.so", "libc.so");
+    let apk = root.join("music.apk");
+    write_zip(&apk, "lib/arm64-v8a/libCoreFP.so", &so);
+    let scratch = std::env::temp_dir().join(format!("oneios-corefp-place-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let o = Opts { stage: root.clone(), out: out.clone(), apks: vec![apk], libs: None };
+    assert_eq!(main(&args(&o)), 0, "the run places the kit");
+    assert!(out.join("overlay/userland/corefp/lib/arm64-v8a/libCoreFP.so").is_file());
+    assert!(!scratch.exists(), "the scratch set is removed after the run: {}", scratch.display());
     let _ = std::fs::remove_dir_all(&root);
 }
 

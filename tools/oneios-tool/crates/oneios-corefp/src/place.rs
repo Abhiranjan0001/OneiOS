@@ -13,8 +13,8 @@
 //! ```text
 //! @@COREFP file: <path> <sha256> <bytes>        one per file under overlay/
 //! @@COREFP placed: <count> files; manifest.json <sha256> <bytes>; CoreFP <sha256>
-//! @@COREFP none: WHY                            (DIR left empty, exit 0)
-//! @@COREFP error: WHY                           (exit 1)
+//! @@COREFP none: WHY                            (a readable package without the library; DIR left empty, exit 0)
+//! @@COREFP error: WHY                           (a corrupt APK, a read/write fault; exit 1)
 //! ```
 //!
 //! What the kit is, honestly ([docs/userland.md](../../../../../docs/userland.md) "App Store and
@@ -38,6 +38,22 @@ use crate::unpack;
 
 const CORE_FP: &str = "lib/arm64-v8a/libCoreFP.so";
 const SET_NAME: &str = "oneios-image";
+
+/// The one APK failure that means "this package is simply not the one": the library is absent. Anything
+/// else (a corrupt zip, a member that will not open, a write that fails) is a broken import, not a `none`.
+fn absent(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(&format!("no member holds {CORE_FP}"))
+}
+
+/// A scratch folder that removes itself, on success and on every error after it is made (only ever one of
+/// ours: a user's `--libs` directory is never wrapped).
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 struct Opts {
     stage: PathBuf,
@@ -83,8 +99,10 @@ fn sha256_file(path: &Path) -> Result<String> {
 
 /// The extracted set: `--libs` when it already is one, else the APKs unpacked into one scratch folder —
 /// the phone's install is split, so the libs may be in any of them (the base normally). Nothing is
-/// downloaded, and nothing of Apple's is written outside the scratch folder.
-fn materials(o: &Opts) -> Result<(PathBuf, Option<PathBuf>, Vec<PathBuf>)> {
+/// downloaded, and nothing of Apple's is written outside the scratch folder, which the returned
+/// [`Scratch`] removes when the run ends. `None` means every APK was readable and none carried the
+/// library; an error is a broken APK or write (not a `none`).
+fn materials(o: &Opts) -> Result<(PathBuf, Option<PathBuf>, Option<Scratch>)> {
     let have = |d: &Path| d.join(CORE_FP).is_file();
     if let Some(libs) = o.libs.as_deref() {
         if !have(libs) {
@@ -94,7 +112,7 @@ fn materials(o: &Opts) -> Result<(PathBuf, Option<PathBuf>, Vec<PathBuf>)> {
                 CORE_FP
             );
         }
-        return Ok((libs.to_path_buf(), None, Vec::new()));
+        return Ok((libs.to_path_buf(), None, None));
     }
     if o.apks.is_empty() {
         bail!("--apk APK... or --libs DIR is needed (the installed package's APKs, or the extracted set)");
@@ -104,25 +122,29 @@ fn materials(o: &Opts) -> Result<(PathBuf, Option<PathBuf>, Vec<PathBuf>)> {
             bail!("{} is not a file (one of the installed Apple Music package's APKs)", apk.display());
         }
     }
-    let scratch = std::env::temp_dir().join(format!("oneios-corefp-place-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).with_context(|| format!("make {}", scratch.display()))?;
-    let mut found = None;
+    let path = std::env::temp_dir().join(format!("oneios-corefp-place-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).with_context(|| format!("make {}", path.display()))?;
+    let scratch = Scratch(path);
+    let mut absent_everywhere = true;
     let mut reasons = Vec::new();
     for apk in &o.apks {
-        match unpack::main_impl(apk, &scratch) {
-            Ok(()) => {
-                found = Some(apk.clone());
-                break;
+        match unpack::main_impl(apk, &scratch.0) {
+            Ok(()) => return Ok((scratch.0.clone(), Some(apk.clone()), Some(scratch))),
+            Err(e) if absent(&e) => reasons.push(format!("{}: {e:#}", apk.display())),
+            Err(e) => {
+                // A corrupt APK, a member that will not open, a write that fails: the import is broken, not
+                // "this phone has no libCoreFP.so" — the app must say so and let the user retry.
+                absent_everywhere = false;
+                reasons.push(format!("{}: {e:#}", apk.display()));
             }
-            Err(e) => reasons.push(format!("{}: {e:#}", apk.display())),
         }
     }
-    let Some(apk) = found else {
-        let _ = std::fs::remove_dir_all(&scratch);
-        bail!("none of the {} APKs holds {CORE_FP} ({})", o.apks.len(), reasons.join("; "));
-    };
-    Ok((scratch, Some(apk), o.apks.clone()))
+    if absent_everywhere {
+        Ok((scratch.0.clone(), None, Some(scratch)))
+    } else {
+        bail!("the Apple Music package could not be read ({})", reasons.join("; "))
+    }
 }
 
 /// One staged image set's manifest (docs/image-format.md section 3): its path entries, in the file's
@@ -195,7 +217,12 @@ fn run(o: &Opts) -> Result<String> {
         bail!("{}: not an empty folder", o.out.display());
     }
     let (set, manifest_path) = set_manifest(&o.stage)?;
-    let (src, apk, _tried) = materials(o)?;
+    // `_scratch` holds the extracted set for the length of the run, then removes it.
+    let (src, apk, _scratch) = materials(o)?;
+    if apk.is_none() && o.libs.is_none() {
+        // A readable package that simply holds no libCoreFP.so: a `none`, not a fault.
+        return Ok(format!("@@COREFP none: none of the {} APKs holds {CORE_FP}", o.apks.len()));
+    }
     let libdir = src.join("lib/arm64-v8a");
     let mut sos: Vec<PathBuf> = std::fs::read_dir(&libdir)
         .with_context(|| format!("read {}", libdir.display()))?
@@ -284,14 +311,10 @@ pub fn main(args: &[String]) -> i32 {
             0
         }
         Err(why) => {
-            // A package whose APKs hold no libCoreFP.so is not a fault of ours: it is not Apple Music (or
-            // a split set without the native libs), and the app says so as `none`.
-            let text = format!("{why:#}");
-            if text.contains(&format!("holds {CORE_FP}")) {
-                println!("@@COREFP none: {text}");
-                return 0;
-            }
-            println!("@@COREFP error: {text}");
+            // A corrupt APK, a member that will not open, a write that fails: the import is broken, and the
+            // app says so (`error`, status 1) so the user can retry. Only a readable package without the
+            // library is a `none` (it never reaches here: `run` returns it).
+            println!("@@COREFP error: {why:#}");
             1
         }
     }

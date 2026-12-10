@@ -38,7 +38,10 @@ the `corefp.json` record, a `STAGED.txt` note, and `manifest.json` — the stage
 `{"path","size","sha256","role":"overlay"}` entry per new file. It prints one `@@COREFP file: PATH SHA256 BYTES`
 line per file and the last line `@@COREFP placed: N files; manifest.json SHA BYTES; CoreFP SHA`; a package with
 no `libCoreFP.so` is `@@COREFP none: WHY` (status 0, `DIR` left empty) and a fault is `@@COREFP error: WHY`
-(status 1). Root checks every file line against the file on disk, refuses anything it did not name, moves the
+(status 1). A **readable** package that simply holds no `libCoreFP.so` is the `none`; a corrupt APK, a member
+that will not open, or a failed write is the `error` (status 1), so the app can say "retry" rather than "no
+library here". The extraction folder in `/tmp` is removed when the run ends, success or failure. Root checks
+every file line against the file on disk, refuses anything it did not name, moves the
 files into `image/overlay/userland/corefp/`, and rewrites `image.sha256`, `image.ids` and `manifest.json`
 **atomically** — so a state between the moves fails the switch's own preflight rather than booting half-placed.
 It never touches the kernel, `kernel.prev/`, or the runtime.
