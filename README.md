@@ -76,6 +76,7 @@ Check the **model number and chipset**, not just the phone name. A device profil
 | [Xiaomi Mi A3](docs/laurel-sprout.md) (`laurel_sprout`) | 27.0.1, 27.2.1 | Experimental standalone Treble port. First frames on both versions; Metal acceleration verified on 27.2.1. Lock Screen and a responsive UI remain unverified. |
 | [Galaxy S26 Exynos](profiles/host-galaxy-s26-exynos-s5e9965.toml) (`m1s`, Exynos 2600) | 27 target | Profile only. Defaults to 2D; no hardware boot confirmed. |
 | [Galaxy S23](docs/s23.md) (`SM-S911B`) | 27 target | Profile only. No hardware boot confirmed. This is the base S23, not the S23+ or Ultra. |
+| [Galaxy S22+ (Snapdragon)](docs/s22.md) (`SM-S906*` / `g0q` / `SM8450`) | 27 target | Experimental hosted-only profile. No hardware boot confirmed; Exynos not covered. |
 | [Galaxy Z Flip6](docs/flip6.md) (`SM-F741B`) | 27 target | Profile only. Main screen targeted; no confirmed boot or cover-screen support. |
 
 <details>

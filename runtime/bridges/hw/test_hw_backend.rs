@@ -51,7 +51,7 @@ fn host_device() {
     // variables a bridge (or the audio helper, which inherits them) reads. The S24 Ultra's entry holds no environment
     // default: its bridges behave as today.
     let t = host_table();
-    assert!(t.len() == 12 && t[0].name == "galaxy-s24-ultra");
+    assert!(t.len() == 13 && t[0].name == "galaxy-s24-ultra");
     for (i, e) in t.iter().enumerate() {
         assert!(!e.name.is_empty() && !e.label.is_empty() && !e.models.is_empty());
         assert!(std::ptr::eq(host_find(e.name).unwrap(), e));
@@ -166,7 +166,7 @@ fn host_device() {
     assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[11]) && host_find("pixel").is_none());
     assert_eq!(
         host_names(),
-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23"
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus"
     );
 
     // Each known phone by its model (the phone gates' properties).
@@ -206,12 +206,16 @@ fn host_device() {
         ("a55-225", "SM-A556E", "a55x", "s5e8845", "s5e8845", "Samsung", "galaxy-a55"),
         ("mia3", "Mi A3", "laurel_sprout", "trinket", "SM6125", "QTI", "xiaomi-mi-a3"),
         ("flip6", "SM-F741B", "b6q", "pineapple", "SM8650", "QTI", "galaxy-flip6"),
+        ("s22-plus", "SM-S906U1", "g0q", "taro", "SM8450", "QTI", "galaxy-s22-plus"),
+        ("s22-plus-exynos", "SM-S906B", "g0s", "s5e9925", "s5e9925", "Samsung", "unknown"),
+        ("s22-other-device", "SM-S908U", "b0q", "taro", "SM8450", "QTI", "unknown"),
+        ("s22-only-platform", "", "", "taro", "", "", "unknown"),
         ("s23", "SM-S911B", "dm1q", "kalama", "SM8550", "QTI", "galaxy-s23"),
         ("s23-plat", "", "", "kalama", "", "", "galaxy-s23"),
     ] {
         let p = phone(&tmp, name, model, device, platform, soc, maker);
         let (got, why) = detect(&p, &empty);
-        assert!(got == want && why.contains(model), "{name}: {got} {why}");
+        assert!(got == want && (want == "unknown" || why.contains(model)), "{name}: {got} {why}");
     }
     // The Galaxy A55: the A56's frame and fallback, 2D first (the Xclipse 530's 3D is untested), evdev haptics
     // (sec_vibrator_inputff is a force-feedback device, so no treble haptics as on the A56).

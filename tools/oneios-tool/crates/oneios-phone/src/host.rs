@@ -350,6 +350,22 @@ pub const TABLE: &[HostDevice] = &[
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: true,
     },
+    HostDevice {
+        name: "galaxy-s22-plus",
+        label: "Galaxy S22+ (SM-S906, SM8450)",
+        models: &["SM-S906"],
+        devices: &["g0q"],
+        socs: &["SM8450"],
+        platforms: &["taro"],
+        config: &[
+            "panel-fallback=1080x2340@120",
+            "corner-radius=34",
+            "gpu=auto",
+            "session-mode=hosted",
+        ],
+        env: &[],
+        takeover: false,
+    },
 ];
 
 /// What was read (an empty string: not there).
@@ -411,6 +427,16 @@ fn compatible_has(list: &str, name: &str) -> bool {
 /// The entry the facts match, in host_device.rs's order, and the fact that matched it.
 pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
     let any_case = |list: &[&str], value: &str| !value.is_empty() && list.iter().any(|s| s.eq_ignore_ascii_case(value));
+    // Do not apply this unverified port to other SM8450 phones or the Exynos S22+.
+    if let Some(e) = TABLE.iter().find(|e| {
+        e.name == "galaxy-s22-plus"
+            && e.models.iter().any(|m| f.model.starts_with(m))
+            && any_case(e.devices, &f.device)
+            && any_case(e.socs, &f.soc_model)
+    }) {
+        return Some((e, format!("ro.product.model={}", f.model)));
+    }
+    let candidates = || TABLE.iter().filter(|e| e.name != "galaxy-s22-plus");
     if !f.model.is_empty() {
         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
         let hw_agrees = |e: &&HostDevice| {
@@ -421,17 +447,17 @@ pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
                 || (!f.compatible.is_empty()
                     && e.socs.iter().chain(e.platforms).any(|n| compatible_has(&f.compatible, n)))
         };
-        if let Some(e) = TABLE.iter().filter(model_matches).find(hw_agrees).or_else(|| TABLE.iter().find(model_matches))
+        if let Some(e) = candidates().filter(model_matches).find(hw_agrees).or_else(|| candidates().find(model_matches))
         {
             return Some((e, format!("ro.product.model={}", f.model)));
         }
     }
     if !f.device.is_empty() {
-        if let Some(e) = TABLE.iter().find(|e| e.devices.iter().any(|d| d.eq_ignore_ascii_case(&f.device))) {
+        if let Some(e) = candidates().find(|e| e.devices.iter().any(|d| d.eq_ignore_ascii_case(&f.device))) {
             return Some((e, format!("ro.product.device={}", f.device)));
         }
     }
-    for e in TABLE {
+    for e in candidates() {
         for s in e.socs {
             if !f.soc_model.is_empty() && s.eq_ignore_ascii_case(&f.soc_model) {
                 return Some((e, format!("ro.soc.model={} (the SoC's entry)", f.soc_model)));
@@ -442,13 +468,13 @@ pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
         }
     }
     if !f.platform.is_empty() {
-        if let Some(e) = TABLE.iter().find(|e| e.platforms.iter().any(|p| p.eq_ignore_ascii_case(&f.platform))) {
+        if let Some(e) = candidates().find(|e| e.platforms.iter().any(|p| p.eq_ignore_ascii_case(&f.platform))) {
             return Some((e, format!("ro.board.platform={} (the SoC's entry)", f.platform)));
         }
     }
     if !f.compatible.is_empty() {
         if let Some(e) =
-            TABLE.iter().find(|e| e.socs.iter().chain(e.platforms).any(|n| compatible_has(&f.compatible, n)))
+            candidates().find(|e| e.socs.iter().chain(e.platforms).any(|n| compatible_has(&f.compatible, n)))
         {
             return Some((e, format!("the device tree's compatible {} (the SoC's entry)", f.compatible)));
         }
@@ -597,6 +623,32 @@ mod tests {
             "host: unknown phone (ro.product.model=Pixel 11 Pro ro.product.device=(none) ro.board.platform=(none) ro.soc.model=Tensor G5 \
              ro.soc.manufacturer=(none) soc0.soc_id=519 dt=google,zuma): xnuhost keeps today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1 (host-device=NAME forces one)"
         );
+    }
+
+    #[test]
+    fn s22_plus_requires_snapdragon_model_codename_and_soc() {
+        for (model, device, soc, expected) in [
+            ("SM-S906U1", "g0q", "SM8450", true),
+            ("SM-S906B", "g0s", "s5e9925", false),
+            ("SM-S901U", "r0q", "SM8450", false),
+            ("SM-S908U", "b0q", "SM8450", false),
+            ("unknown", "g0q", "SM8450", false),
+            ("SM-S906U1", "g0q", "", false),
+            ("SM-S906U1", "", "SM8450", false),
+        ] {
+            let f = parse(&format!(
+                "ro.product.model={model}\nro.product.device={device}\nro.soc.model={soc}\nro.board.platform=taro\n"
+            ));
+            let found = matched(&f).map(|(row, _)| row);
+            if expected {
+                let row = found.expect("S22+ host row");
+                assert_eq!(row.name, "galaxy-s22-plus");
+                assert!(!row.takeover);
+                assert!(row.config.contains(&"session-mode=hosted"));
+            } else {
+                assert!(found.is_none(), "unexpected host row for {model}/{device}/{soc}");
+            }
+        }
     }
 
     /// The strings of `field: &["a", "b"],` (or `field: NONE,`) in one entry of the bridges' Rust table.

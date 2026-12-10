@@ -2107,6 +2107,9 @@ fn session_mode() {
     let s25 = host_props(&dir, "mode-s25", "SM-S931B", "SM8750");
     let s25p = host_props(&dir, "mode-s25p", "SM-S936B", "SM8750");
     let s23 = host_props(&dir, "mode-s23", "SM-S911B", "SM8550");
+    let s22 = dir.join("mode-s22-plus.props");
+    write(&s22, "[ro.product.model]: [SM-S906U1]\n[ro.product.device]: [g0q]\n[ro.soc.model]: [SM8450]\n");
+    let s22 = s22.to_str().unwrap();
     let a56 = host_props(&dir, "mode-a56", "SM-A566E", "s5e8855");
     let mia3 = host_props(&dir, "mode-mia3", "Mi A3", "SM6125");
     let pixel = host_props(&dir, "mode-pixel", "Pixel 11 Pro", "Tensor G5");
@@ -2144,6 +2147,11 @@ fn session_mode() {
         let c = mode_finish(&rig, non_takeover, &[]).unwrap();
         assert!(c.session_mode == SessionMode::Hosted && !c.touch_exclusive && c.takeover_line().is_none());
     }
+    let c = mode_finish(&rig, s22, &[]).unwrap();
+    assert_eq!(c.host, find("galaxy-s22-plus"));
+    assert_eq!((c.scale, c.corner_radius), (3, 34));
+    assert!(c.session_mode == SessionMode::Hosted && !c.touch_exclusive);
+    assert!(mode_finish(&rig, s22, &["--set", "session-mode=takeover"]).is_err());
     let mut c = Config::new();
     assert!(c.set("session-mode", "android").is_err() && c.set("session-mode", "").is_err());
     assert!(c.session_mode == SessionMode::Hosted && !c.given("session-mode"));

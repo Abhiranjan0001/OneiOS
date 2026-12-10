@@ -191,6 +191,9 @@
       "devices": [
         "a55x"
       ],
+      "images": [
+        "20F66"
+      ],
       "label": "Galaxy A55 (SM-A556, Exynos 1480)",
       "models": [
         "SM-A556"
@@ -202,7 +205,8 @@
       "socs": [
         "s5e8845"
       ],
-      "takeover": false
+      "takeover": false,
+      "tested": false
     },
     {
       "devices": [
@@ -271,6 +275,29 @@
         "SM8550"
       ],
       "takeover": true,
+      "tested": false
+    },
+    {
+      "devices": [
+        "g0q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy S22+ (SM-S906, SM8450)",
+      "models": [
+        "SM-S906"
+      ],
+      "name": "galaxy-s22-plus",
+      "note": "The Snapdragon Galaxy S22+ (SM-S906 / g0q / SM8450) has an experimental hosted-only profile. Boot and graphics are unverified on hardware; takeover is not supported.",
+      "platforms": [
+        "taro"
+      ],
+      "socs": [
+        "SM8450"
+      ],
+      "takeover": false,
       "tested": false
     }
   ],
