@@ -265,32 +265,22 @@ static BOOL oneios_is_own_method(Class cls, Method method, SEL selector)
     return !superclass || method != class_getInstanceMethod(superclass, selector);
 }
 
-static BOOL oneios_type_is_bool(const char *type)
-{
-    return type && (!strcmp(type, "B") || !strcmp(type, "c"));
-}
-
-static BOOL oneios_type_is_integer(const char *type)
-{
-    return type && (!strcmp(type, "q") || !strcmp(type, "Q") || !strcmp(type, "l") || !strcmp(type, "L"));
-}
-
+/* The ABI check of every hook below: the decisions are OneiOSCompatLogic.h's, which the host tests cover
+ * (tools/sapd/compat/tests/test_compat_logic.c), so the phone and the host agree on what "BOOL", "INT" and
+ * "@" accept. An object argument may be a block (`@?`, a completion handler) and an integer may be any
+ * width: iOS 27.2.1 (24B156) declares AMSURLSession's signpostID `I` where earlier builds declare `Q`, and
+ * a completion handler `@?` where the shim was written against `@`. */
 static BOOL oneios_matches_signature(Method method, const char *expectedRet, const char *const *expectedArgs,
                                      unsigned argCount)
 {
     if (method_getNumberOfArguments(method) != argCount)
         return NO;
     char *ret = method_copyReturnType(method);
-    BOOL ok = ret && !strcmp(ret, expectedRet);
+    BOOL ok = oneios_type_matches_c(expectedRet, ret) ? YES : NO;
     free(ret);
     for (unsigned i = 0; ok && i < argCount; ++i) {
         char *arg = method_copyArgumentType(method, i);
-        if (!strcmp(expectedArgs[i], "BOOL"))
-            ok = oneios_type_is_bool(arg);
-        else if (!strcmp(expectedArgs[i], "INT"))
-            ok = oneios_type_is_integer(arg);
-        else
-            ok = arg && !strcmp(arg, expectedArgs[i]);
+        ok = oneios_type_matches_c(expectedArgs[i], arg) ? YES : NO;
         free(arg);
     }
     return ok;
@@ -1516,6 +1506,11 @@ static void oneios_store_attach_context(id task, id request)
         objc_setAssociatedObject(task, &oneios_store_context_key, context, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+/* The signpostID is passed through unchanged. The method's own width varies by build (`I` on iOS 27.2.1,
+ * `Q` on earlier ones), and this replacement reads it as the widest one: on arm64 an integer argument
+ * arrives in a register whose low 32 bits are the value a 32-bit parameter carries, and the original reads
+ * those same low bits back, so a narrower declared width does not change what the caller sees. The hook
+ * never uses the value itself. */
 static id oneios_ams_data_task_signpost(id self, SEL selector, id request, unsigned long long signpostID,
                                         id completionHandler)
 {
@@ -1889,13 +1884,17 @@ BOOL oneios_appleid_activate_reverse_push(Class purchaseProtocolHandler, Class u
     if (!purchaseProtocolHandler && !urlRequestProperties)
         return YES;
     static const char *const kGetterArgs[] = {"@", ":"};
+    /* +[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:] is a class method with the task
+     * argument: (Class self, SEL _cmd, id task). The 2-argument getter table made it "Unexpected ABI" on
+     * iOS 27.2.1 (24B156), where the method really carries three arguments. */
+    static const char *const kTaskArgs[] = {"@", ":", "@"};
     static const char *const kSetterTypeArgs[] = {"@", ":", "INT"};
     os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = YES;
     if (purchaseProtocolHandler) {
         ok = oneios_replace_method(
-            object_getClass(purchaseProtocolHandler), "reversePushSamplingPercentageForTask:", "d", kGetterArgs,
-            sizeof(kGetterArgs) / sizeof(kGetterArgs[0]),
+            object_getClass(purchaseProtocolHandler), "reversePushSamplingPercentageForTask:", "d", kTaskArgs,
+            sizeof(kTaskArgs) / sizeof(kTaskArgs[0]),
             reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage),
             &oneios_original_reverse_push_sampling_percentage, &oneios_reverse_push_sampling_percentage_hooked,
             @"+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]", error);

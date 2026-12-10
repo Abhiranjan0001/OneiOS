@@ -194,6 +194,16 @@ and staged into the same NGPUADD2 addon under `addons/` (union-mounted at `/Syst
 Each shim is injected automatically when its dylib is present in `/System/Library/Extensions/` unless disabled via
 `boot-args-add=oneios-appleid-compat=0`:
 
+Every hook checks the method's real type encoding before it replaces anything and refuses with
+`Unexpected <hook> ABI` rather than hooking a method it does not understand (`oneios_matches_signature`, whose
+decisions are the host-tested `oneios_type_matches_c` in `OneiOSCompatLogic.h`): `BOOL` accepts `B` and `c`,
+`INT` accepts every integer width (`c C s S i I l L q Q`), an expected object accepts `@` and a block `@?`, and
+everything else must match byte for byte. An iOS 27.2.1 (24B156) boot showed three shapes the earlier, narrower
+check refused: `-[AMSURLSession dataTaskWithRequest:signpostID:completionHandler:]` declares its signpostID `I`
+and its completion handler `@?`, `-[SSVFairPlaySAPSession signData:completionBlock:]` declares its block `@?`,
+and `+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]` carries three arguments (class,
+selector, task). Fixed on 2026-12-10; the hooks are still not phone-proven on 24B156.
+
 - `/System/Library/Extensions/liboneios-appleid.dylib` (`tools/sapd/compat/OneiOSAppleID.mm`) -> `akd`, `accountsd`,
   `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore` (colon-joined as
   `libhakios-mescal.dylib:/System/Library/Extensions/liboneios-appleid.dylib` when `sapd` is also active):

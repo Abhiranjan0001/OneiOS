@@ -214,11 +214,62 @@ static void test_absinthe_bag_json(void)
     assert(strstr(json, "xp_app_install") != NULL);
 }
 
+static void test_type_matching(void)
+{
+    /* BOOL: both encodings Apple's frameworks use. */
+    assert(oneios_type_is_bool_c("B") == 1);
+    assert(oneios_type_is_bool_c("c") == 1);
+    assert(oneios_type_is_bool_c("C") == 0);
+    assert(oneios_type_is_bool_c("i") == 0);
+    assert(oneios_type_is_bool_c("") == 0);
+    assert(oneios_type_is_bool_c(NULL) == 0);
+
+    /* INT: every integer width, signed and unsigned. iOS 27.2.1 (24B156) declares AMSURLSession's signpostID
+     * `I` where earlier builds declare `Q`; the check this replaced accepted only q Q l L and made the whole
+     * AMSURLSession hook fail with "Unexpected ABI". */
+    const char *integers[] = {"c", "C", "s", "S", "i", "I", "l", "L", "q", "Q"};
+    for (size_t i = 0; i < sizeof(integers) / sizeof(integers[0]); ++i)
+        assert(oneios_type_is_integer_c(integers[i]) == 1);
+    assert(oneios_type_is_integer_c("d") == 0);
+    assert(oneios_type_is_integer_c("f") == 0);
+    assert(oneios_type_is_integer_c("@") == 0);
+    assert(oneios_type_is_integer_c("^@") == 0);
+    assert(oneios_type_is_integer_c("qq") == 0);
+    assert(oneios_type_is_integer_c("") == 0);
+    assert(oneios_type_is_integer_c(NULL) == 0);
+
+    /* An object argument: `@`, or a block `@?` (a completion handler, which the hooks pass through). */
+    assert(oneios_type_matches_c("@", "@") == 1);
+    assert(oneios_type_matches_c("@", "@?") == 1);
+    assert(oneios_type_matches_c("@", "^@") == 0);
+    assert(oneios_type_matches_c("@", "v") == 0);
+    assert(oneios_type_matches_c("@", NULL) == 0);
+
+    /* The two keywords. */
+    assert(oneios_type_matches_c("BOOL", "B") == 1);
+    assert(oneios_type_matches_c("BOOL", "c") == 1);
+    assert(oneios_type_matches_c("BOOL", "i") == 0);
+    assert(oneios_type_matches_c("INT", "I") == 1);
+    assert(oneios_type_matches_c("INT", "i") == 1);
+    assert(oneios_type_matches_c("INT", "Q") == 1);
+    assert(oneios_type_matches_c("INT", "@") == 0);
+
+    /* Everything else is the encoding itself, byte for byte. */
+    assert(oneios_type_matches_c(":", ":") == 1);
+    assert(oneios_type_matches_c("^@", "^@") == 1);
+    assert(oneios_type_matches_c("d", "d") == 1);
+    assert(oneios_type_matches_c("q", "i") == 0);
+    assert(oneios_type_matches_c("d", "f") == 0);
+    assert(oneios_type_matches_c(NULL, "@") == 0);
+    assert(oneios_type_matches_c("@", NULL) == 0);
+}
+
 int main(void)
 {
     test_appleid_roles();
     test_fairplay_agent_guard();
     test_keychain_downgrade_actions();
+    test_type_matching();
     test_activation_mg_filter();
     test_location_target();
     test_store_host_and_headers();
