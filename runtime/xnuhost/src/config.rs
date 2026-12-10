@@ -1094,7 +1094,6 @@ pub struct Config {
     pub host_line: String,
     // The camera CPU-spin workaround is not safe to infer from an SM8650/board fallback.
     confirmed_s24_ultra_b: bool,
-    pub confirmed_s25_ultra: bool,
     s24_motion_coalesce_host: bool,
     s25_plus_gpsd_loop_host: bool,
     /// Non-fatal warnings collected while reading `xnuhost.conf` files (unknown keys, malformed lines): logged at start
@@ -1469,7 +1468,6 @@ impl Config {
             host: None,
             host_line: String::new(),
             confirmed_s24_ultra_b: false,
-            confirmed_s25_ultra: false,
             s24_motion_coalesce_host: false,
             s24_motion_coalesce: true,
             s25_plus_gpsd_loop_host: false,
@@ -2659,7 +2657,6 @@ impl Config {
         }
         self.host = None;
         self.confirmed_s24_ultra_b = false;
-        self.confirmed_s25_ultra = false;
         self.s24_motion_coalesce_host = false;
         self.s25_plus_gpsd_loop_host = false;
         let (entry, facts, why) =
@@ -2701,7 +2698,6 @@ impl Config {
             && facts.model.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SM-S938"))
         {
             device.gpu_frame_offload = true;
-            self.confirmed_s25_ultra = facts.device == "pa3q" && facts.soc_model.eq_ignore_ascii_case("SM8750");
             device.task_trim_pacing = true;
         }
         self.confirmed_s24_ultra_b = entry.name == "galaxy-s24-ultra" && facts.model.eq_ignore_ascii_case("SM-S928B");

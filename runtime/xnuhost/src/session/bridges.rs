@@ -15,7 +15,7 @@ use onebridges::bt::{hci, hci_hidl, hci_sim};
 use onebridges::cpu::{self as bcpu, CpuPlan, Cpufreq, Topology};
 use onebridges::devices::{self, bridge_dev, virtio_net, virtio_snd, BridgeConfig};
 use onebridges::haptics::{self, Haptic};
-use onebridges::hw::{Backend, Bridge};
+use onebridges::hw::{self, Backend, Bridge, HostFacts};
 use onebridges::net::{Net, NetConfig};
 use onebridges::sensors::{Hub, Kind as SensorKind, LightFn, Listeners, Motion, MotionFn, PressureFn, ProximityFn};
 use onebridges::thermal::{self, Thermal};
@@ -782,6 +782,24 @@ fn net_device(slots: &mut Slots, net: &NetConfig, open: onebridges::net::NetOpen
     ok
 }
 
+/// Match a physical model, board and chip together. A forced host profile or a
+/// saved property dump must not opt a different phone in to native radio.
+fn native_cellular_host(host: &str, facts: &HostFacts) -> bool {
+    match host {
+        "galaxy-s24-ultra" => {
+            facts.model.eq_ignore_ascii_case("SM-S928B")
+                && facts.device == "e3q"
+                && facts.soc_model.eq_ignore_ascii_case("SM8650")
+        }
+        "galaxy-s25-ultra" => {
+            facts.model.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SM-S938"))
+                && facts.device == "pa3q"
+                && facts.soc_model.eq_ignore_ascii_case("SM8750")
+        }
+        _ => false,
+    }
+}
+
 impl Bridges {
     /// main.c's bridge part of boot(): every bridge the config asks for, its device in the next slot.
     pub fn start(
@@ -800,16 +818,20 @@ impl Bridges {
                 .arg("ro.build.version.release")
                 .output()
                 .is_ok_and(|r| r.status.success() && String::from_utf8_lossy(&r.stdout).trim() == "17");
+            let supported_host = config
+                .host
+                .as_ref()
+                .is_some_and(|host| hw::host_read("", "").is_ok_and(|facts| native_cellular_host(host.0.name, &facts)));
             if !cfg!(target_os = "android")
                 || !android_17
                 || !config.bridges
-                || !config.confirmed_s25_ultra
+                || !supported_host
                 || config.session_mode != cfg::SessionMode::Takeover
                 || config.wifi == Wifi::Cell
                 || !matches!(framework_running, Ok(s) if s.code() == Some(1))
             {
                 loge!(
-                    "cellular: native mode requires an S25 Ultra in Android takeover with no competing cellular client"
+                    "cellular: native mode requires a matched SM-S928B or S25 Ultra on Android 17 in exclusive takeover (no wifi=cell)"
                 );
                 return Err(BootFailed);
             }
@@ -1433,6 +1455,34 @@ mod tests {
     };
     use crate::cpu;
     use std::path::PathBuf;
+
+    #[test]
+    fn native_cellular_requires_matching_physical_model_board_and_soc() {
+        use super::{native_cellular_host, HostFacts};
+
+        let mut facts = HostFacts {
+            model: "SM-S928B".into(),
+            device: "e3q".into(),
+            soc_model: "SM8650".into(),
+            ..HostFacts::default()
+        };
+        assert!(native_cellular_host("galaxy-s24-ultra", &facts));
+        assert!(!native_cellular_host("galaxy-s25-ultra", &facts));
+        facts.device.clear();
+        assert!(!native_cellular_host("galaxy-s24-ultra", &facts));
+        facts.device = "e3q".into();
+        facts.soc_model = "SM8750".into();
+        assert!(!native_cellular_host("galaxy-s24-ultra", &facts));
+        facts.soc_model = "SM8650".into();
+        facts.model = "SM-S928U".into();
+        assert!(!native_cellular_host("galaxy-s24-ultra", &facts));
+        facts.model = "SM-S938B".into();
+        facts.device = "pa3q".into();
+        facts.soc_model = "SM8750".into();
+        assert!(native_cellular_host("galaxy-s25-ultra", &facts));
+        assert!(!native_cellular_host("galaxy-s24-ultra", &facts));
+        assert!(!native_cellular_host("", &facts));
+    }
 
     #[test]
     fn thermal_ceiling_uclamp_helpers() {

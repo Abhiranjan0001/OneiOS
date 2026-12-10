@@ -442,12 +442,12 @@ impl Session {
         uart::init(xm::BOARD_UART);
         self.image_set_open(config)?;
         if config.native_cellular {
-            let same_build = self.image_set.as_ref().is_some_and(|s| s.build == "24A446");
+            let supported_build = self.image_set.as_ref().is_some_and(|s| native_cellular_guest_build(&s.build));
             let marker = b"oneios-baseband-abi-v1";
             let conflicting_kext =
                 kernel.entries.iter().any(|entry| entry.name.starts_with("com.apple.driver.AppleBaseband"));
-            if !same_build || conflicting_kext || !image.windows(marker.len()).any(|w| w == marker) {
-                loge!("cellular: requires an iOS 24A446 image and a matching rebuilt native baseband kernel");
+            if !supported_build || conflicting_kext || !image.windows(marker.len()).any(|w| w == marker) {
+                loge!("cellular: requires an iOS 24A446 or 24B156 image and a matching rebuilt native baseband kernel");
                 return Err(BootFailed);
             }
         }
@@ -1483,5 +1483,25 @@ mod tests {
         assert_eq!(discover_a64_table("", &img_s, ""), Some((cfg_tbl.to_string_lossy().into_owned(), false)));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// Keep the experimental bridge to the two explicit iPhone18,2 guest profiles.
+/// A new OS build needs its userland-to-baseband ABI checked before widening this.
+fn native_cellular_guest_build(build: &str) -> bool {
+    matches!(build, "24A446" | "24B156")
+}
+
+#[cfg(test)]
+mod native_cellular_tests {
+    use super::native_cellular_guest_build;
+
+    #[test]
+    fn native_cellular_allows_pinned_ios_builds_only() {
+        assert!(native_cellular_guest_build("24A446"));
+        assert!(native_cellular_guest_build("24B156"));
+        for other in ["", "20F66", "24B157", "24A445"] {
+            assert!(!native_cellular_guest_build(other));
+        }
     }
 }
