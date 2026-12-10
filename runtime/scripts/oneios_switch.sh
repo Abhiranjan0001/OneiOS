@@ -141,6 +141,13 @@ ask_return() { # <why>
     esac
     return 0
 }
+# getevent -pl's capability listing: every evdev node advertising either volume key.
+# One key may be on a different node, for example after an input device reconnects.
+volume_devices() {
+    awk '/^add device/ {
+        dev = ($NF ~ /^\/dev\/input\/event[0-9]+$/) ? $NF : ""
+    } /KEY_VOLUME(UP|DOWN)/ && dev != "" { print dev }' | sort -u
+}
 # A key reader is started in a session of its own (setsid), so it leads a
 # process group that holds only itself, its getevent and its timers: the
 # return, and a reader that finds it is no longer this session's, end the
@@ -1563,15 +1570,49 @@ case "$MODE" in
         reader_start
         TMO=""
         command -v timeout >/dev/null 2>&1 && TMO="timeout 2"
-        n=0 miss=0
+        n=0 miss=0 refresh=0
         while cur=""; IFS= read -r cur 2>/dev/null < "$KS/session" || :; [ "$cur" = "$tok" ]; do
-            st=$(for kd in "$@"; do $TMO getevent -pl "$kd" 2>/dev/null; done)
+            st=$(for kd in "$@"; do
+                if keys=$($TMO getevent -pl "$kd" 2>/dev/null); then
+                    printf '%s\n' "$keys"
+                else
+                    echo ONEIOS_KEY_READ_FAILED
+                fi
+            done)
+            # Compare entire tokens: getevent prints idle capabilities without the
+            # literal asterisk that means EVIOCGKEY has the key down.
             held=0
-            case "$st" in *"KEY_VOLUMEUP*"*) case "$st" in *"KEY_VOLUMEDOWN*"*) held=1 ;; esac ;; esac
-            if [ $held = 1 ]; then n=$((n + 1)); miss=0
-            elif [ $n -gt 0 ]; then miss=$((miss + 1)); [ $miss -lt 2 ] || { n=0; miss=0; }
+            if printf '%s\n' "$st" | awk '{
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "KEY_VOLUMEUP*") up = 1
+                    if ($i == "KEY_VOLUMEDOWN*") down = 1
+                }
+            } END { exit !(up && down) }'; then held=1
+            fi
+            # A failed read contributes no held keys. Rediscover evdev nodes if
+            # one went away or was reused for a device with no volume capability.
+            # Rate-limit the full scan while the input device is unavailable.
+            have_devices=0
+            case "$st" in
+                *ONEIOS_KEY_READ_FAILED*) ;;
+                *KEY_VOLUMEUP*) case "$st" in *KEY_VOLUMEDOWN*) have_devices=1 ;; esac ;;
+            esac
+            if [ "$refresh" -gt 0 ]; then refresh=$((refresh - 1)); fi
+            if [ "$have_devices" -eq 0 ] && [ "$refresh" -eq 0 ]; then
+                refresh=4
+                if all=$($TMO getevent -pl 2>/dev/null); then
+                    devices=$(printf '%s\n' "$all" | volume_devices)
+                    # Intentional split: volume_devices emits only /dev/input/eventN lines.
+                    # shellcheck disable=SC2086
+                    [ -z "$devices" ] || set -- $devices
+                fi
+            fi
+            if [ "$held" -eq 1 ]; then n=$((n + 1)); miss=0
+            elif [ "$n" -gt 0 ]; then miss=$((miss + 1)); [ "$miss" -lt 2 ] || { n=0; miss=0; }
             fi
             if [ $n -ge 7 ]; then
+                # The final ioctl, especially on a removed device, can outlive its session.
+                [ "$(cat "$KS/session" 2>/dev/null)" = "$tok" ] || break
                 n=0 miss=0
                 ask_return "keys: Volume Up + Volume Down down for 3 s (polled)"
             fi
@@ -1795,7 +1836,8 @@ command -v ps >/dev/null 2>&1 || refuse "no ps: the key readers could not be tol
 KEYS=$(getevent -pl 2>/dev/null)
 case "$KEYS" in *KEY_VOLUMEUP*) ;; *) refuse "no Volume Up key found (getevent)" ;; esac
 case "$KEYS" in *KEY_VOLUMEDOWN*) ;; *) refuse "no Volume Down key found (getevent)" ;; esac
-KDEVS=$(printf '%s\n' "$KEYS" | awk '/^add device/ { dev = $NF } /KEY_VOLUME(UP|DOWN)/ { print dev }' | sort -u)
+KDEVS=$(printf '%s\n' "$KEYS" | volume_devices)
+[ -n "$KDEVS" ] || refuse "no evdev nodes for the volume keys (getevent)"
 BAT=/sys/class/power_supply/battery
 CAP=$(cat $BAT/capacity 2>/dev/null)
 BST=$(cat $BAT/status 2>/dev/null)

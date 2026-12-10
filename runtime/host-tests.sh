@@ -88,6 +88,7 @@ summary() {
 }
 
 suite() {
+  part return-chord sh runtime/tests/return-chord.sh
   part workspace sh -c 'cd runtime && cargo test --workspace --locked'
   part lint sh -c 'cd runtime && cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings'
   if ndk_ok; then part lint-android sh -c 'cd runtime && cargo clippy --workspace --all-targets --locked --target aarch64-linux-android -- -D warnings'; fi
