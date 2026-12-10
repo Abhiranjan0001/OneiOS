@@ -157,7 +157,7 @@ impl Context {
         }
     }
 
-    fn dev(&self, table: &str, key: &str) -> Value {
+    pub(crate) fn dev(&self, table: &str, key: &str) -> Value {
         self.device.get(table).and_then(|t| t.get(key)).cloned().unwrap_or(Value::Null)
     }
 }
