@@ -3198,4 +3198,23 @@ the UniXNU or hosted series touches; host tests (`runtime/host-tests.sh`: loader
 
 ### 0131: Messages notifications for native cellular
 
-On the experimental 24A446 native-cellular boot only, port the [ASoftware migration metadata repair](https://github.com/alpersamur3/asoft-hosted/blob/f3af69576aff59c8b54058586c95236e7c290244/kernel/asoft-patches/0084-messages-migrated.patch) so Messages can notify when the seed skipped the normal migrator. Existing non-empty binary preferences are not replaced. The adjacent [baseband archive](baseband/README.md) adds the guest-facing driver. No configuration authorizes modem firmware operations.
+On experimental 24A446 and 24B156 native-cellular boots only, port the [ASoftware migration metadata repair](https://github.com/alpersamur3/asoft-hosted/blob/f3af69576aff59c8b54058586c95236e7c290244/kernel/asoft-patches/0084-messages-migrated.patch) so Messages can notify when the seed skipped the normal migrator. Existing non-empty binary preferences are not replaced. The adjacent [baseband archive](baseband/README.md) adds the guest-facing driver. No configuration authorizes modem firmware operations.
+
+### 0132 — retain the verified read-only root at hosted power-off
+
+[#109](https://github.com/akshaynexus/OneiOS/issues/109) archived 0.1.68
+logs put the vnode reference underflow in forced reclaim of the root APFS
+volume during the final shutdown sweep, after Data and the cryptexes
+unmounted. The matching kernel resolves the call to the old-parent release
+in `vnode_update_identity`. This is a shutdown mitigation, not a fix for
+the original lifetime imbalance.
+
+Only a plain `RB_HALT` in the second sweep of hosted `reboot_kernel` can
+retain a mount, and only if both `MNT_ROOTFS` and `MNT_RDONLY` are set and
+its backing block device is a verified, non-writable OneiOSHostedDisk.
+Normal reboots (including update restarts), manual unmounts, the first
+sweep, unverified devices and all writable mounts are unchanged. The host
+releases the immutable root mapping at guest exit. The old report did not
+log the reboot flags; retest the physical shutdown slider, confirm the
+`oneios-poweroff` breadcrumb and clean return, and verify a normal reboot
+and a writable Data mount still follow the standard path.
