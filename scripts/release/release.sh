@@ -457,6 +457,9 @@ done
   [ "$RUNTIME" = 0 ] || [ "${METAL_RUNTIME_KIND:-}" != 624bab3 ] || echo "- **Legacy Metal runtime \`624bab3\`** in this runtime, not \`metal2vulkan-rt\` (owner-approved: \`ONEIOS_ALLOW_LEGACY_METAL=1\`)."
   [ "$RUNTIME" = 0 ] || [ -s "$OUT/metal.txt" ] || echo "- **No Metal plug-in** in this runtime (built with \`--no-metal\`): an image made with it composites on the CPU."
   [ "$APK" = 1 ] || echo "- **No APK** in this release (built as \"runtime only\")."
+  if [ "$APK" = 1 ]; then
+    printf '\nOneOS APK: versionName **%s**, versionCode **%s**.\n' "$APK_NAME" "$APK_CODE"
+  fi
 } > "$OUT/notes.md"
 cat "$OUT/notes.md"
 

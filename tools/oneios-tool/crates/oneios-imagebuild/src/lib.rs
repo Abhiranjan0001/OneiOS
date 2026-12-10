@@ -1676,6 +1676,15 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
         }
         kits.sapd = Some(source.to_string_lossy().into_owned());
     }
+    if let Some(source) = &kits.sapd {
+        oneios_sapd::verify_materials(Path::new(source))
+            .map_err(|e| format!("SAPD is required for this image: {e:#}; supply a complete local kit or use --no-sapd"))?;
+        println!("SAPD: complete local kit required; the service will be enabled in the Data seed");
+    } else if sapd_opt_out {
+        println!("SAPD: SKIPPED (--no-sapd explicitly selected)");
+    } else {
+        println!("SAPD: SKIPPED (no local repository or --patch-sapd kit was supplied)");
+    }
     let out_path = Path::new(&out);
     let out_parent = out_path.parent().unwrap_or_else(|| Path::new("."));
     let name = out_path.file_name().and_then(|n| n.to_str()).ok_or("--out needs a named set folder")?;
