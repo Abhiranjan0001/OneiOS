@@ -480,7 +480,16 @@ changelog() {
   echo
   echo "Full diff: [$PREV_TAG...v$VERSION](https://github.com/$REPO/compare/$PREV_TAG...$SHA)."
   echo
-  git log --no-merges --format="- %s ([%h](https://github.com/$REPO/commit/%H))" "$PREV_TAG..$SHA"
+  # One line per commit, linked to the commit, and to the pull request when the subject names one ("(#NNN)").
+  # The fields are separated by the unit separator so a subject may hold any printable character.
+  git log --no-merges --format="%s%x1f%H%x1f%h" "$PREV_TAG..$SHA" |
+    while IFS=$'\x1f' read -r subject full short; do
+      pr=""
+      case $subject in
+        *"(#"*) pr=${subject##*"(#"}; pr=${pr%%")"*}; pr=" ([#$pr](https://github.com/$REPO/pull/$pr))" ;;
+      esac
+      echo "- $subject ([$short](https://github.com/$REPO/commit/$full))$pr"
+    done
 }
 {
   changelog
@@ -532,6 +541,8 @@ if [ "$KIT" = 1 ]; then
     echo "The files the OneiOS app needs to build the storefront-signing (SAPD) service add-on on the phone, without a PC: sapd-ios, the inject and compatibility dylibs under lib/, the signed arm64e oneios-init and oneios-oslog, and NOTICE. It holds nothing of Apple's: the phone fetches Apple's four SAP files itself and verifies their sizes and SHA-256 (oneios-tool sapd kit-fetch). It is not part of the runtime package."
     echo
     echo "**Host-tested only**: this kit was built and checked on the build host (every file a signed arm64 or arm64e Mach-O for iOS, the archive checked against its stage); it was not booted on a phone for this release."
+    echo
+    echo "The categorised changelog of the release this kit belongs to, with what was phone-booted and what was not, is in the notes of [v$VERSION](https://github.com/$REPO/releases/tag/v$VERSION)."
   } > "$OUT/kit-notes.md"
   gh release create "$kit" --repo "$REPO" --prerelease --target "$SHA" --title "OneiOS SAPD kit $VERSION" \
     --notes-file "$OUT/kit-notes.md" \
