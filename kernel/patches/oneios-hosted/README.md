@@ -1618,8 +1618,8 @@ AVFCapture's AVGestalt finds V54 in its table of 41 iPhone models and answers it
 VirtualAudio's RoutingSettings_N71 then builds a webcam subport with no DSP list (input processing is off here).
 `docs/hardware.md` 7, "The model name stopped all audio", has the code read in the shared cache.
 
-The loader now gives "OneiOSAP" (xnuhost's `camera-model=`, `docs/booter.md`), in no AVGestalt table; CMCapture's
-folder for it is `OneiOS` (the name less "AP"). The patch (`bsd/kern/kern_exec.c`, `oneios_cmcapture_model`, in
+The loader now gives "ONEIOSV54AP" (xnuhost's `camera-model=`, `docs/booter.md`; "OneiOSAP" until 2026-12-10), in no AVGestalt table; CMCapture's
+folder for it is `ONEIOSV54` (the name less "AP"). The patch (`bsd/kern/kern_exec.c`, `oneios_cmcapture_model`, in
 `native_gpu_addon_prepare` after 0078's `oneios_audio_tunings`): it reads `/product unique-model` from the device tree,
 takes the name less "AP" (letters and digits only), and when `CMCapture.framework/NAME/AVCaptureSession.plist` is not
 there it makes `/private/var/oneios/addons/CMCapture` (and its parents) with one link `NAME -> V54` (made when missing;

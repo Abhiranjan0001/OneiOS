@@ -3454,7 +3454,7 @@ source has the three new anchors; the staged source's hash in `golden/staged.sha
 The camera's model name of 2026-11-22 (`/product unique-model` "V54AP") made AVFCapture's AVGestalt answer V54's
 webcam key in audiomxd; VirtualAudio then built a webcam subport with no DSP list, its precondition failed and it
 never started: no Speaker, no volume, no haptics (the Actuator is a VirtualAudio device too). Cause, fix (the name
-"OneiOSAP" and hosted 0088's link `CMCapture.framework/OneiOS -> V54`; `camera-model=V54AP` the old name) and the
+"OneiOSAP" (now "ONEIOSV54AP") and hosted 0088's link `CMCapture.framework/<name> -> V54`; `camera-model=V54AP` the old name) and the
 phone lines: section 7, "The model name stopped all audio". `oneios-tool ioslog health` says in its `audio` line
 whether VirtualAudio started (`started 1`) and which precondition failed.
 
@@ -3713,7 +3713,7 @@ writes `unique-model` "V54AP" and the camera nodes (below, "The camera nodes"), 
 MobileGestalt's cache once when the tree changes (until 0084 the kernel removed it at every boot; `docs/userland.md`,
 "MobileGestalt's cache follows the tree"). The same answer is MobileGestalt's `HWModelDescriptionForAnalytics`,
 `...ForAudio`, `...ForPowerPerf` and `...ForAutomatedTesting` (one table entry each, all reading `unique-model`):
-those were NULL before and are "V54AP" from 2026-11-22, "OneiOSAP" from 2026-11-23 (below), with the cameras only. [U] who reads them (a search of the shared cache
+those were NULL before and are "V54AP" from 2026-11-22, "OneiOSAP" from 2026-11-23, "ONEIOSV54AP" from 2026-12-10 (below), with the cameras only. [U] who reads them (a search of the shared cache
 for their importers stopped at its 10 minute limit); audio's tunings are found by HWModelStr (`oneios,xnuhost`, 0078).
 
 **The 2026-11-23 session (runtime 0.1.16, hosted to 0087; `out/session-logs/2026-11-23/boot-0.1.16`): the Camera
@@ -3825,22 +3825,24 @@ key is 1 in every entry. That name is MobileGestalt's `HWModelDescriptionForCame
 entry: false); 9ae1f0c's `unique-model` "V54AP" gave "V54", found in `V53-V54`.
 
 **Fix (built and host-tested on the laptop, not run on the phone):**
-- The loader's `/product unique-model` with the cameras is `CAMERA_MODEL` "OneiOSAP" (`runtime/loader/src/machine.rs`,
+- The loader's `/product unique-model` with the cameras is `CAMERA_MODEL` "ONEIOSV54AP" since 2026-12-10
+  (`runtime/loader/src/machine.rs`,
   `Machine::unique_model` for `camera-model=`; the C's `XL_CAMERA_MODEL` in `machine.c`), in no entry of either table, so AVGestalt answers every key as with no name and
-  VirtualAudio builds no webcam subport. xnuhost's **`camera-model=NAME`** (`xnuhost.conf` or `--set`; 3-15 letters and
+  VirtualAudio builds no webcam subport. Before 2026-12-10 it was "OneiOSAP", which has no digit and made
+  `CommCenter` abort on 24B156 ("The model name and CommCenter" below). xnuhost's **`camera-model=NAME`** (`xnuhost.conf` or `--set`; 3-15 letters and
   digits ending in "AP"; `docs/booter.md`) chooses another: `camera-model=V54AP` is the name of 9ae1f0c, for an A/B
   boot. The name is part of the identity of hosted 0084, so a change of the setting makes MobileGestalt's cache again
-  once in an existing Data store. One xnuhost line: `camera: unique-model OneiOSAP (camera-model=): CMCapture's tables
+  once in an existing Data store. One xnuhost line: `camera: unique-model ONEIOSV54AP (camera-model=): CMCapture's tables
   through the kernel's link to V54, AVGestalt has no entry (VirtualAudio builds no webcam subport)`.
-- CMCapture still reads V54's tables: its folder for "OneiOSAP" is `CMCapture.framework/OneiOS`
+- CMCapture still reads V54's tables: its folder for "ONEIOSV54AP" is `CMCapture.framework/ONEIOSV54`
   (`fcmss_createPropertyListForModelAndBundleIdentifier`: the bundle `com.apple.CMCapture`, the model's folder, then
   the plist; there is no `Default` folder on the image, `image apfs-ls` of `os.img`). Hosted 0088 makes
-  `/private/var/oneios/addons/CMCapture/OneiOS -> V54` before launchd and shows that folder over
+  `/private/var/oneios/addons/CMCapture/ONEIOSV54 -> V54` before launchd and shows that folder over
   `/System/Library/PrivateFrameworks/CMCapture.framework` read-only (0031's union mount, as 0056 and 0078). The name
   comes from the tree's `/product unique-model`, so the kernel follows `camera-model=`; a name whose folder is sealed
   (`V54AP`) or no `unique-model` (no camera): nothing is made or mounted. `oneios-cmcapture-model=0` turns it off,
   `=NAME` links another folder. Kernel line: `oneios-cmcapture-model: /private/var/oneios/addons/CMCapture over
-  /System/Library/PrivateFrameworks/CMCapture.framework: OneiOS -> V54 (link made 0), stage 5, status 0`.
+  /System/Library/PrivateFrameworks/CMCapture.framework: ONEIOSV54 -> V54 (link made 0), stage 5, status 0`.
 - `oneios-tool ioslog health` has an `audio` line: `started` (`Ending Deferred Initialization`), `webcam`, `failed
   at` and `failed` (the precondition's file:line and text, as names), `status` (`VA Init Status` not 0), `not ready`.
 - Tested on the build laptop (2026-11-23, the C runtime on main): the loader's tests (196 checks), `runtime/host-tests.sh` (all nine parts;
@@ -3850,13 +3852,46 @@ entry: false); 9ae1f0c's `unique-model` "V54AP" gave "V54", found in `V53-V54`.
   `dc4f7e17e2ce6b4f...`), the kernel with 0088 (`kernel.kc` sha256 `71d7db1449994d58...`, audit 0 failures, stubs 666
   good; `kernel/patches/oneios-hosted/README.md`, "0088"). Not run on the phone.
 - The Rust port (branch rust-runtime, 2026-11-23): `cargo test -p xnuloader --test loader` (`machine_cameras_and_identity`:
-  "OneiOSAP" by default, `camera-model=V54AP` with its 6 bytes and another identity, back to the default identity;
+  "ONEIOSV54AP" by default (it was "OneiOSAP" until 2026-12-10), `camera-model=V54AP` with its 6 bytes and another identity, back to the default identity;
   `machine_identity_tree`: an identity's own name kept, `camera-model=` over it). xnuhost's `camera-model=` setting
   feeds `Machine::unique_model` (`runtime/xnuhost/src/session/bridges.rs` `camera_identity`, with the camera-vm=
   part: `config::boot_args_hide_vmm_add`; the C's `config.c` and `main.c`); `cargo test -p xnuhost config::` (`image_set_settings`:
   `camera-model=` and `camera-vm=` from the image set's `xnuhost.conf`, the command line winning;
   `boot_argument_helpers`: every case of the C's owner-hide-vmm add and the camera-model names refused). Not run
   on the phone.
+
+### The model name and CommCenter: `ONEIOSV54AP` (2026-12-10, host-read; not yet A/B booted)
+
+**The fault (S25 Ultra, 24B156, v0.1.72, the default `OneiOSAP`, native cellular):** `CommCenter` logged `Node
+baseband found`, then `stripLongPrefix: received string parameter with no suffix (non-numeric) characters`,
+`TelephonyUtilParseHardwareModel: aborting because stripLongPrefix failed`, `Failed to set hardware model info
+based on hardware model string '<private>'` and `Treating device as unknown Telephony product due error determining
+hardware model info from MobileGestalt query`; then `No CommandDriver dylib was loaded!`, `unrecognized
+machine/model` and `Initializing NoBBRadioModule`. The native radio never came up ([cellular.md](cellular.md)).
+
+**Cause [F, read in 24B156's `libTelephonyUtilDynamic`]:** `TelephonyUtilParseHardwareModel` (with `stripLongPrefix`
+inlined) reads the string **from the end**: every trailing non-digit goes into the suffix, then the digit run, then
+exactly one more character, which must be a letter (`toupper`, stored as the prefix); everything before that letter
+is dropped. It needs at least one digit (the "no suffix (non-numeric) characters" message means exactly that: no
+numeric part), the digit run must not start the string, the value must be ASCII and at most 31 characters, and the
+suffix decides the release type (`AP` = 2, `DEV` = 1, `SIM` = 3, `FPGA` = 4, `Mac` or anything else = 5). The
+caller is `___TelephonyCapabilitiesGetHardwareModel_block_invoke`, which takes the string from a **MobileGestalt
+query** (`CFStringGetCString(..., 32, kCFStringEncodingASCII)`), so on this guest the parsed value is
+`/product unique-model`, the same answer the two camera tables look up. `OneiOSAP` has no digit; `V54AP` parses
+(`V`, 54, `AP`, 2) but is in both camera tables and stops all audio.
+
+**Fix:** the default is `ONEIOSV54AP`. CommCenter parses it to exactly what the working `V54AP` boot gave (`V`,
+54, `AP`, 2), while the name the two tables look up is the upper-cased value less `AP`, `ONEIOSV54`, which is in
+neither of their 41 rows; all upper case, so `FigCaptureGetModelSpecificName`'s `uppercaseString` is a no-op and
+the folder hosted 0088 links (`CMCapture.framework/ONEIOSV54`) is the one CMCapture opens. It satisfies xnuhost's
+rule (3 to 15 letters and digits ending in `AP`) and 0088's size and alphabet rules. **Not yet A/B booted:** a
+tagged release must not carry this default before a phone boot compares `frame:`, `touch:` and `thermal:` lines
+and the camera and audio behaviour. What a boot must show: the four `stripLongPrefix` /
+`TelephonyUtilParseHardwareModel` / `Failed to set hardware model info` / `Treating device as unknown Telephony
+product` lines gone, `Successfully set the hardware model info` in their place, xnuhost's `camera: unique-model
+ONEIOSV54AP (camera-model=): CMCapture's tables through the kernel's link to V54, AVGestalt has no entry
+(VirtualAudio builds no webcam subport)`, and the kernel's `oneios-cmcapture-model: ... ONEIOSV54 -> V54 (link
+made 0), stage 5, status 0` without "is there already".
 
 **What the camera loses with a name in no table, as far as the code shows [F, the same reading]:**
 - AVFCapture's AVGestalt (the app side: `avgestalt_buildDataBase`) has no entry: every one of its per-model answers
@@ -3978,7 +4013,7 @@ Values are the iPhone18,2's (`out/kernel-inputs/24A446/devicetree.bin`, `xnuload
 | `/arm-io/isp` `camera-rear` | u32 1 | a back camera is listed (wide, ultra-wide or a telephoto) | `rear-facing-camera`; `still-camera` (Camera.app's `SBAppTags`) |
 | `/arm-io/isp` `camera-front` | u32 1 | the front camera is listed | `front-facing-camera`; `still-camera` |
 | `/product/camera` | empty node | either | `video-camera` (presence) |
-| `/product` `unique-model` | "OneiOSAP" (`camera-model=`; "V54AP" from 2026-11-22 to 2026-11-23) | either; `camera-model=` wins over an identity tree's own | `HWModelDescriptionForCamera`: CMCapture's model folder `OneiOS`, hosted 0088's link to `V54` (the model name stopped all audio, above) |
+| `/product` `unique-model` | "ONEIOSV54AP" since 2026-12-10 (`camera-model=`; "V54AP" 2026-11-22 to 2026-11-23, "OneiOSAP" 2026-11-23 to 2026-12-10) | either; `camera-model=` wins over an identity tree's own | `HWModelDescriptionForCamera`: CMCapture's model folder `ONEIOSV54`, hosted 0088's link to `V54` (the model name stopped all audio, above; the 24B156 CommCenter parse, "The model name and CommCenter") |
 
 Left out on purpose: `/arm-io/isp`'s other properties (`compatible "isp,isp-generic-ex|isp,s5l8960x"`, `reg`, the
 exclave services: no driver may match the node); `/product/camera`'s feature flags (the iPhone's has about 80: `flash`,

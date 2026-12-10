@@ -1052,10 +1052,10 @@ fn boot_argument_helpers() {
     assert!(
         c.set("camera-vm", "show").is_ok() && c.camera_vm == CameraVm::Show && c.set("camera-vm", "maybe").is_err()
     );
-    // camera-model= (/product unique-model with the cameras): OneiOSAP by default (in no AVGestalt table: VirtualAudio
-    // starts); V54AP the iPhone's; letters and digits ending in AP only, at most 15
+    // camera-model= (/product unique-model with the cameras): ONEIOSV54AP by default (in no AVGestalt table: VirtualAudio
+    // starts; CommCenter parses it as V54AP does); V54AP the iPhone's; letters and digits ending in AP only, at most 15
     let mut c = Config::new();
-    assert!(c.camera_model == "OneiOSAP" && !c.given("camera-model"));
+    assert!(c.camera_model == "ONEIOSV54AP" && !c.given("camera-model"));
     assert!(c.set("camera-model", "V54AP").is_ok() && c.given("camera-model") && c.camera_model == "V54AP");
     assert!(c.set("camera-model", "OneiOSAP").is_ok() && c.camera_model == "OneiOSAP");
     assert!(c.set("camera-model", "V54").is_err() && c.set("camera-model", "AP").is_err());

@@ -942,10 +942,12 @@ pub struct Config {
     pub encoder: Encoder,
     pub camera_vm: CameraVm,
     /// camera-model=NAME: /product unique-model with the cameras (MobileGestalt's HWModelDescriptionForCamera;
-    /// CMCapture's per-model folder is NAME less "AP"). Default xnuloader's CAMERA_MODEL "OneiOSAP" (in no AVGestalt
-    /// table: VirtualAudio starts; the kernel, hosted 0088, links CMCapture.framework/OneiOS to V54); V54AP: the
-    /// iPhone's name, as from 2026-11-23 to the fix (AVGestalt answers V54's features, and VirtualAudio's webcam
-    /// subport stops all audio). 3-15 letters and digits ending in "AP"
+    /// CMCapture's per-model folder is NAME less "AP"). Default xnuloader's CAMERA_MODEL "ONEIOSV54AP": in no
+    /// AVGestalt table (VirtualAudio starts; the kernel, hosted 0088, links CMCapture.framework/ONEIOSV54 to V54)
+    /// and parsed by CommCenter's TelephonyUtilParseHardwareModel as the working "V54AP" is (it reads the string
+    /// from the end and needs a letter, digits and then the suffix; "OneiOSAP" has no digit and aborted the
+    /// native radio on 24B156). V54AP: the iPhone's name, as from 2026-11-23 to the fix (AVGestalt answers V54's
+    /// features, and VirtualAudio's webcam subport stops all audio). 3-15 letters and digits ending in "AP"
     pub camera_model: String,
     /// start the task factory
     pub tasks: bool,
