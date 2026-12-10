@@ -11,6 +11,11 @@ guest seed. Local `--no-metal --build-only` and `--apk-only` runs log that the r
 A boot add-on does not prove a successful sign-in. Standalone SAPD, Apple's daemon and firmware or
 asset caches are not public runtime release contents. See [the guest build guide](sapd.md#the-build).
 
+To build a local release with fresh hosted kernels before the public kernel pins are updated, set
+both `ONEIOS_RELEASE_KERNEL_24A446` and `ONEIOS_RELEASE_KERNEL_24B156` to the source-built output
+directories. Supply the original `xnu.macho` and its build record, not a prelinked kernelcache.
+Both kernels still pass the normal package checks and the exact auth patch checks.
+
 ## What a release is
 
 Up to two assets and their checksums on a GitHub release of `akshaynexus/OneiOS`, from one run of

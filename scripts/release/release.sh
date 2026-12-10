@@ -229,7 +229,20 @@ lane_runtime() {
   # kernel/release-kernel.txt: one "TAG SHA256" line per kernel; the first is the default (24A446's, kernel/), each
   # line after it another iOS build's (iOS 27.2.1's 24B156: kernel/24B156/, runtime/package.sh KERNEL_MORE_DIRS)
   local more_kernels=""
-  if [ -s kernel/release-kernel.txt ]; then
+  if [ -n "${ONEIOS_RELEASE_KERNEL_24A446:-}${ONEIOS_RELEASE_KERNEL_24B156:-}" ]; then
+    [ -n "${ONEIOS_RELEASE_KERNEL_24A446:-}" ] && [ -n "${ONEIOS_RELEASE_KERNEL_24B156:-}" ] ||
+      { echo "release: set both local kernel directories"; return 1; }
+    KERNEL_DIR=$(cd "$ONEIOS_RELEASE_KERNEL_24A446" && pwd) || return 1
+    more_kernels=$(cd "$ONEIOS_RELEASE_KERNEL_24B156" && pwd) || return 1
+    [[ $more_kernels != *[[:space:]]* && $KERNEL_DIR != "$more_kernels" ]] ||
+      { echo "release: expected two distinct local kernel directories; 24B156 path cannot contain whitespace"; return 1; }
+    local dir
+    for dir in "$KERNEL_DIR" "$more_kernels"; do
+      [ -s "$dir/xnu.macho" ] && [ -s "$dir/xnu.macho.build.json" ] ||
+        { echo "release: local kernel or build record missing in $dir"; return 1; }
+    done
+    echo "release: using local source-built kernel inputs; package and auth checks still apply"
+  elif [ -s kernel/release-kernel.txt ]; then
     local ktag ksha f n=0 dir
     while read -r ktag ksha; do
       [ -n "$ktag" ] || continue
