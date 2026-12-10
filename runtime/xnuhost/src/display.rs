@@ -1797,13 +1797,15 @@ mod kms {
         pub values: Vec<u64>,
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_plane_modeset_props(
         props: &mut Vec<u32>,
         values: &mut Vec<u64>,
         p: &PlaneProps,
         crtc: u32,
         fb: u32,
-        (x, w, h): (u32, u32, u32),
+        (sx, sy, sw, sh): (u32, u32, u32, u32),
+        (dx, dw, dh): (u32, u32, u32),
         zpos_and_normalize: Option<u64>,
     ) -> u32 {
         let start = props.len();
@@ -1813,14 +1815,14 @@ mod kms {
         values.extend_from_slice(&[
             fb as u64,
             crtc as u64,
-            (x as u64) << 16,
+            (sx as u64) << 16,
+            (sy as u64) << 16,
+            (sw as u64) << 16,
+            (sh as u64) << 16,
+            dx as u64,
             0,
-            (w as u64) << 16,
-            (h as u64) << 16,
-            x as u64,
-            0,
-            w as u64,
-            h as u64,
+            dw as u64,
+            dh as u64,
         ]);
         if let Some(z) = zpos_and_normalize {
             if let Some(id) = p.zpos {
@@ -1852,6 +1854,7 @@ mod kms {
     /// - single-plane (`p.right.is_none()`): `p.left` scanning out `fb` across `0..w x 0..h`, or
     /// - dual-SSPP `LM_SPLIT` (`p.right.is_some()`): `p.left` across `0..w/2` and `p.right` across `w/2..w`, both
     ///   pointing at `fb` with normalized `zpos`/`alpha`/`blend_op`/`multirect_mode`/`rotation`.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_modeset_arrays(
         connector: u32,
         crtc: u32,
@@ -1860,6 +1863,7 @@ mod kms {
         fb: u32,
         w: u32,
         h: u32,
+        src: (u32, u32),
     ) -> ModesetArrays {
         let mut objs = Vec::with_capacity(4);
         let mut count_props = Vec::with_capacity(4);
@@ -1882,18 +1886,47 @@ mod kms {
         values.extend_from_slice(&[1, mode_blob_id as u64]);
         count_props.push(2);
 
+        let (sx, sy) = ((w - src.0) / 2, (h - src.1) / 2);
         if let Some(right) = p.right.as_ref() {
             let half = w / 2;
+            let shalf = src.0 / 2;
             let (lz, rz) = p.split_zpos.unwrap_or((0, 0));
             objs.push(p.left.plane);
-            let lc = push_plane_modeset_props(&mut props, &mut values, &p.left, crtc, fb, (0, half, h), Some(lz));
+            let lc = push_plane_modeset_props(
+                &mut props,
+                &mut values,
+                &p.left,
+                crtc,
+                fb,
+                (sx, sy, shalf, src.1),
+                (0, half, h),
+                Some(lz),
+            );
             count_props.push(lc);
             objs.push(right.plane);
-            let rc = push_plane_modeset_props(&mut props, &mut values, right, crtc, fb, (half, w - half, h), Some(rz));
+            let rc = push_plane_modeset_props(
+                &mut props,
+                &mut values,
+                right,
+                crtc,
+                fb,
+                (sx + shalf, sy, src.0 - shalf, src.1),
+                (half, w - half, h),
+                Some(rz),
+            );
             count_props.push(rc);
         } else {
             objs.push(p.left.plane);
-            let lc = push_plane_modeset_props(&mut props, &mut values, &p.left, crtc, fb, (0, w, h), None);
+            let lc = push_plane_modeset_props(
+                &mut props,
+                &mut values,
+                &p.left,
+                crtc,
+                fb,
+                (sx, sy, src.0, src.1),
+                (0, w, h),
+                None,
+            );
             count_props.push(lc);
         }
 
@@ -2324,6 +2357,7 @@ mod kms {
         crtc_idx: usize,
         mode: &ModeInfo,
         initial_fb: u32,
+        src: (u32, u32),
     ) -> Result<(AtomicModesetProps, PlaneProps, Option<String>), String> {
         enable_atomic_caps(raw)?;
         let conn_label = format!("connector {connector}");
@@ -2402,7 +2436,7 @@ mod kms {
                             cand.target.fb_prop = left_p.fb_id;
                             cand.target.split_plane = Some((right_p.plane, right_p.fb_id));
                             let mut arrays =
-                                build_modeset_arrays(connector, crtc, &cand, blob.blob_id, initial_fb, w, h);
+                                build_modeset_arrays(connector, crtc, &cand, blob.blob_id, initial_fb, w, h, src);
                             if test_modeset_arrays(raw, &mut arrays) {
                                 base = cand;
                                 break 'search;
@@ -2436,6 +2470,7 @@ mod kms {
         p: &AtomicModesetProps,
         mode: &ModeInfo,
         fb: u32,
+        src: (u32, u32),
     ) -> Result<(), String> {
         let mut blob = CreateBlob {
             data: mode as *const ModeInfo as u64,
@@ -2446,7 +2481,7 @@ mod kms {
             return Err(format!("CREATEPROPBLOB('{}'): {}", mode_name(mode), std::io::Error::last_os_error()));
         }
         let mut arrays =
-            build_modeset_arrays(connector, crtc, p, blob.blob_id, fb, mode.hdisplay as u32, mode.vdisplay as u32);
+            build_modeset_arrays(connector, crtc, p, blob.blob_id, fb, mode.hdisplay as u32, mode.vdisplay as u32, src);
         let mut req = Atomic {
             flags: ATOMIC_ALLOW_MODESET,
             count_objs: arrays.objs.len() as u32,
@@ -3046,6 +3081,16 @@ mod panel_vrr {
     }
 }
 
+/// The optional SDE crop is centered on the same pixels as the normal copy path, so a
+/// fallback to SETCRTC always shows a centered frame without changing buffer contents.
+fn drm_src(wanted: bool, (fw, fh): (u32, u32), (w, h): (u32, u32)) -> (u32, u32) {
+    if wanted && fw > 0 && fh > 0 && fw <= w && fh <= h && fw as u64 * h as u64 == fh as u64 * w as u64 {
+        (fw, fh)
+    } else {
+        (w, h)
+    }
+}
+
 fn drm_init(c: &Config) -> Result<Drm, ()> {
     let treble = c.hw.backend(onebridges::hw::Bridge::Display, onebridges::hw::Backend::Unset)
         == onebridges::hw::Backend::Treble;
@@ -3178,6 +3223,23 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         let pre_power = if treble { kms::ensure_connector_on(raw, *connector, false) } else { Vec::new() };
         let avail_modes = &modes[..conn.count_modes as usize];
         let target_hz = kms::mode_hz(&mode);
+        let (w, h) = (mode.hdisplay as u32, mode.vdisplay as u32);
+        let guest = c.display_mode(Some(&PanelMode { width: w, height: h, hz: target_hz }));
+        let mut src = drm_src(
+            std::env::var_os("ONEIOS_DISPLAY_SCALE").is_some_and(|v| v == "1"),
+            (guest.width, guest.height),
+            (w, h),
+        );
+        let requested_src = src;
+        if src != (w, h) {
+            logi!(
+                "display: trying to scale the guest's {}x{} frame to the {}x{} panel (ONEIOS_DISPLAY_SCALE=1)",
+                src.0,
+                src.1,
+                mode.hdisplay,
+                mode.vdisplay
+            );
+        }
         let mut used_atomic_modeset = false;
         let mut atomic_target: Option<kms::AtomicTarget> = None;
         let mut atomic_err: Option<String> = None;
@@ -3187,12 +3249,12 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         // `SETCRTC` can leave the DDIC stuck at idle One UI's 30 Hz/60 Hz VRR rate instead of switching to 120 Hz.
         // On Qualcomm 2-LM panels (`has_src_split=1`), `probe_atomic_modeset` also pairs two independent physical
         // SSPP planes (`0..w/2` + `w/2..w`) so single-SSPP 514 MHz fetch does not exceed the 8.32 ms 120 Hz TE.
-        match kms::probe_atomic_modeset(raw, *connector, crtc, crtc_idx, &mode, bufs[0].fb) {
+        match kms::probe_atomic_modeset(raw, *connector, crtc, crtc_idx, &mode, bufs[0].fb, src) {
             Ok((mut ms_props, primary_plane, split_note)) => {
                 if let Some(ref note) = split_note {
                     logi!("display: KMS dual-SSPP split skipped ({note}); using single plane {}", primary_plane.plane);
                 }
-                let mut modeset_res = kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb);
+                let mut modeset_res = kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
                 if let Err(ref why) = modeset_res {
                     if ms_props.right.is_some() {
                         logi!(
@@ -3200,12 +3262,29 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                             primary_plane.plane
                         );
                         ms_props = ms_props.without_split(primary_plane);
-                        modeset_res = kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb);
+                        modeset_res = kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
                     }
+                }
+                // The SDE may refuse to scale a smaller frame up (or a driver without the scaler): the panel keeps its
+                // mode and the frame is centred in the buffer, exactly as before.
+                if modeset_res.is_err() && src != (mode.hdisplay as u32, mode.vdisplay as u32) {
+                    let why = modeset_res.as_ref().err().cloned().unwrap_or_default();
+                    loge!(
+                        "display: the SDE refused to scale {}x{} to {}x{} ({why}); the frame is centred instead",
+                        src.0,
+                        src.1,
+                        mode.hdisplay,
+                        mode.vdisplay
+                    );
+                    src = (w, h);
+                    modeset_res = kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
                 }
                 match modeset_res {
                     Ok(()) => {
                         used_atomic_modeset = true;
+                        if src != (w, h) {
+                            logi!("display: SDE scaler active: {}x{} guest to {w}x{h} panel", src.0, src.1);
+                        }
                         if let Some((ft_prop, old_val, new_val)) = ms_props.conn_frame_trigger {
                             logi!(
                                 "display: KMS connector {} frame_trigger_mode (prop {}): {} -> default ({})",
@@ -3260,9 +3339,11 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                             let before_hz = vrr_after.unwrap_or(0);
                             if let Some(bounce) = kms::pick_bounce_mode(avail_modes, &mode, vrr_after) {
                                 let bounce_res =
-                                    kms::atomic_modeset(raw, *connector, crtc, &ms_props, &bounce, bufs[0].fb)
+                                    kms::atomic_modeset(raw, *connector, crtc, &ms_props, &bounce, bufs[0].fb, src)
                                         .and_then(|()| {
-                                            kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb)
+                                            kms::atomic_modeset(
+                                                raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src,
+                                            )
                                         });
                                 match bounce_res {
                                     Ok(()) => {
@@ -3307,6 +3388,9 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         }
 
         if !used_atomic_modeset {
+            if requested_src != (w, h) {
+                logi!("display: atomic modeset unavailable; using a centered guest frame");
+            }
             let mut set = kms::Crtc {
                 crtc_id: crtc,
                 fb_id: bufs[0].fb,

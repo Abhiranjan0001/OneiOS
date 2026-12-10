@@ -121,3 +121,63 @@ grep -F "battery limit: cell 55.0 C" "$FIXTURE/data/local/tmp/oneios/session/ret
     fail "battery level 3 did not record the return reason"
 cleanup
 echo "thermal-cap test: pass (battery level 3 requests return with a cool case)"
+
+s25_fixture() {
+    cat > "$FIXTURE/bin/getprop" <<'GETPROP'
+#!/bin/sh
+case "$1" in
+    ro.product.model) echo SM-S931B ;;
+    ro.product.device) echo pa1q ;;
+    ro.soc.model) echo SM8750 ;;
+esac
+GETPROP
+    chmod 700 "$FIXTURE/bin/getprop"
+    mkdir -p "$stage/config"
+}
+
+new_fixture 510 300
+s25_fixture
+: > "$FIXTURE/thermal-next"
+run_cap
+contains 'policy=off'
+equals_file "$stage/control/cpu-cap.level" 0
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+cleanup
+echo 'thermal-cap test: pass (S25 case cap off by default)'
+
+new_fixture 450 300
+s25_fixture
+printf 's25-case-cpu-cap=1\n' > "$stage/config/xnuhost.conf"
+printf '470 300\n510 300\n' > "$FIXTURE/thermal-next"
+run_cap
+contains 'policy=s25-lrp'
+contains 'level 1 (80 % of each policy'
+contains 'level 2 (60 % of each policy'
+equals_file "$stage/control/cpu-cap.level" 2
+[ ! -e "$stage/session/return.request" ] || fail 'S25 case heat alone requested return'
+cleanup
+echo 'thermal-cap test: pass (S25 opt-in selects the 80/60% cap)'
+
+new_fixture 510 550
+s25_fixture
+printf 's25-case-cpu-cap=0\n' > "$stage/config/xnuhost.conf"
+: > "$FIXTURE/thermal-next"
+run_cap
+contains 'policy=off'
+contains 'battery level 3: a return to One UI is asked'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1800000
+cleanup
+echo 'thermal-cap test: pass (S25 opt-out still caps battery heat and requests return)'
+
+new_fixture 510 300
+s25_fixture
+rm "$FIXTURE/sys/class/power_supply/battery/lrp"
+mkdir -p "$FIXTURE/sys/class/sec/sec-ap-thermistor"
+printf '510\n' > "$FIXTURE/sys/class/sec/sec-ap-thermistor/temperature"
+printf 's25-case-cpu-cap=1\n' > "$stage/config/xnuhost.conf"
+: > "$FIXTURE/thermal-next"
+run_cap
+contains 'policy=off'
+equals_file "$stage/control/cpu-cap.level" 0
+cleanup
+echo 'thermal-cap test: pass (S25 opt-in does not act on an unverified fallback sensor)'

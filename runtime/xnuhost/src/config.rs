@@ -646,6 +646,7 @@ const GIVEN_KEYS: &[&str] = &[
     "touch-wake-gesture",
     "session-mode",
     "takeover-stops",
+    "s25-case-cpu-cap",
     "takeover-reclaim",
     "takeover-swappiness",
     "pen",
@@ -888,6 +889,8 @@ pub struct Config {
     /// names it in the takeover line; the switch reads it from the image's xnuhost.conf and does the stops. "" = not
     /// given (the switch's default list)
     pub takeover_stops: String,
+    /// Opt in to the SM-S931B case-based CPU cap in the runtime switch; battery safety stays on.
+    pub s25_case_cpu_cap: bool,
     /// takeover-reclaim=0|1 (1) and takeover-swappiness=N|keep (keep; N 0-200): the OneOS switch's memory steps in
     /// session-mode=takeover, after its stops and before xnuhost (docs/booter.md 2.9d, "More RAM in the takeover";
     /// oneos/interface.md 4a): the caches dropped and zram compacted; vm.swappiness for the session, put back by the
@@ -1395,6 +1398,7 @@ impl Config {
             touch_wake_gesture: true,
             session_mode: SessionMode::Hosted, // the default session, byte for byte as before session-mode existed
             takeover_stops: String::new(),
+            s25_case_cpu_cap: false,
             takeover_reclaim: true,
             takeover_swappiness: None,
             host_info: false,
@@ -1653,6 +1657,7 @@ impl Config {
             // the switch's stop list in session-mode=takeover: checked here, done by the switch
             "takeover-stops" if takeover_stops_ok(value) => self.takeover_stops = value.to_owned(),
             "takeover-stops" => return Err(SetError::BadValue),
+            "s25-case-cpu-cap" => self.s25_case_cpu_cap = flag(value)?,
             "takeover-reclaim" => self.takeover_reclaim = flag(value)?,
             "takeover-swappiness" if value == "keep" => self.takeover_swappiness = None,
             "takeover-swappiness" => self.takeover_swappiness = Some(number(value, 0, 200)?),
@@ -2044,6 +2049,7 @@ impl Config {
         take!(self, image, "identity-udid-version", identity_udid_version);
         take!(self, image, "identity-production-fuses", identity_production_fuses);
         take!(self, image, "takeover-stops", takeover_stops);
+        take!(self, image, "s25-case-cpu-cap", s25_case_cpu_cap);
         take!(self, image, "takeover-reclaim", takeover_reclaim);
         take!(self, image, "takeover-swappiness", takeover_swappiness);
         // display= of the image set (image/xnuhost.conf or overlay/userland/xnuhost.conf): until 2026-11-27 it was
@@ -3735,6 +3741,7 @@ impl Config {
             "touch-wake-gesture" => on(self.touch_wake_gesture),
             "takeover-stops" if self.takeover_stops.is_empty() => "default".to_string(),
             "takeover-stops" => self.takeover_stops.clone(),
+            "s25-case-cpu-cap" => on(self.s25_case_cpu_cap),
             "stop-loop" => self.stop_loop.as_str().to_string(),
             "takeover-reclaim" => on(self.takeover_reclaim),
             "takeover-swappiness" => self.takeover_swappiness.map_or("keep".to_string(), |n| n.to_string()),

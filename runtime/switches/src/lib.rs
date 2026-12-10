@@ -169,6 +169,16 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     Switch {
+        part: "fork",
+        line: false,
+        ..text(
+            conf("s25-case-cpu-cap", BOOL, "0", None),
+            "Session",
+            "Galaxy S25: case temperature cap",
+            "Experimental, Takeover only on SM-S931B (pa1q / SM8750): opt in to the case-based CPU cap. Battery safeguards stay on.",
+        )
+    },
+    Switch {
         phone: Phone::Tested,
         part: "fork",
         ..text(

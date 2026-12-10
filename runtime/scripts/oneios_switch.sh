@@ -849,7 +849,7 @@ takeover_checks() { # <xnuhost to ask>
     [ $n -gt 0 ] || refuse "session-mode=takeover (from $SMODE_FROM): no CPU policy for its CPU cap (/sys/devices/system/cpu/cpufreq/policy*)"
     [ -r "$T/sys/class/power_supply/battery/temp" ] ||
         refuse "session-mode=takeover (from $SMODE_FROM): the battery-cell temperature, the CPU cap's battery-safety input, is not readable"
-    echo "Session mode: Android takeover (session-mode=takeover, from $SMODE_FROM; ${info#host-info: }): iOS gets the touchscreen alone; Android's services stopped for the session: ${TSTOPS:-none} (from $TSTOPS_FROM); reversible case CPU cap at 45/47/50 C plus battery cap at 50/52/55 C (only battery level 3 asks for return); the way back as in every session"
+    echo "Session mode: Android takeover (session-mode=takeover, from $SMODE_FROM; ${info#host-info: }): iOS gets the touchscreen alone; Android's services stopped for the session: ${TSTOPS:-none} (from $TSTOPS_FROM); battery CPU cap at 50/52/55 C with case policy logged by the watcher (only battery level 3 asks for return); the way back as in every session"
 }
 
 # The Android takeover's CPU cap (--cpu-cap) uses two independent readings in tenths of a degree C. The case sensor
@@ -861,6 +861,7 @@ takeover_checks() { # <xnuhost to ask>
 # consecutive readings; battery levels 1-2 keep that recovery rule, while battery level 3 holds until its return.
 # The earlier decision not to use case temperature for the takeover CPU cap was based on hosted-session temperatures;
 # the explicit case cap here is reversible and independent from the cell-triggered safety return.
+# The measured base S25 uses its own opt-in lrp policy (45/47 C, 80/60 %); other phones keep the existing policy.
 # Only scaling_max_freq of the policies clocks_save saved is written, never above the top clocks_tops wrote, never
 # under cpuinfo_min_freq; never scaling_min_freq, a thermal node, a GPU node or /sys/power.
 CAP_EVERY=2
@@ -874,14 +875,14 @@ cap_battery_level() { # <cell> <margin>, tenths of a degree: LV
 }
 cap_case_level() { # <case> <margin>, tenths of a degree: LV; matches app/switcher/assets/oneos_switch.sh
     cl_b=$(($1 + $2))
-    if [ $cl_b -ge 500 ]; then LV=3
+    if [ "$CASE_POLICY" != s25-lrp ] && [ "$cl_b" -ge 500 ]; then LV=3
     elif [ $cl_b -ge 470 ]; then LV=2
     elif [ $cl_b -ge 450 ]; then LV=1
     else LV=0; fi
 }
 cap_pct() { # choose the stricter percentage, battery wins ties
     case "$BATTERY_LEVEL" in 0) BPCT=100 ;; 1) BPCT=80 ;; *) BPCT=60 ;; esac
-    case "$CASE_LEVEL" in 0) CPCT=100 ;; 1) CPCT=80 ;; 2) CPCT=65 ;; *) CPCT=50 ;; esac
+    case "$CASE_LEVEL:$CASE_POLICY" in 0:*) CPCT=100 ;; 1:*) CPCT=80 ;; 2:s25-lrp) CPCT=60 ;; 2:*) CPCT=65 ;; *) CPCT=50 ;; esac
     PCT=$BPCT LEVEL=$BATTERY_LEVEL CAP_SOURCE=battery
     if [ "$CPCT" -lt "$PCT" ]; then PCT=$CPCT LEVEL=$CASE_LEVEL CAP_SOURCE=case; fi
 }
@@ -973,6 +974,13 @@ case "$MODE" in
         csay() { echo "$(date '+%F %T') cpu-cap: $*"; }
         CASE_F="$T/sys/class/power_supply/battery/lrp" CASE_N=lrp
         [ -r "$CASE_F" ] || CASE_F="$T/sys/class/sec/sec-ap-thermistor/temperature" CASE_N=sec-ap-thermistor
+        CASE_POLICY=standard
+        if [ "$(getprop ro.product.model)" = SM-S931B ]; then
+            CASE_POLICY=off
+            case "$(takeover_conf s25-case-cpu-cap):$(getprop ro.product.device):$(getprop ro.soc.model):$CASE_N" in
+                1:pa1q:SM8750:lrp|yes:pa1q:SM8750:lrp|true:pa1q:SM8750:lrp) CASE_POLICY=s25-lrp ;;
+            esac
+        fi
         CELL_F="$T/sys/class/power_supply/battery/temp"
         cap_case_step() {
             cap_case_level "$CASE" 0
@@ -1037,14 +1045,14 @@ case "$MODE" in
         LEVEL=0 PCT=100 CAP_SOURCE=none BATTERY_LEVEL=0 CASE_LEVEL=0
         CASE= CELL= CASE_LOW=0 CELL_LOW=0 bad="" asked=0 t=0
         echo 0 > "$CTL/cpu-cap.level"
-        csay "watching every $CAP_EVERY s: case $CASE_F, cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; independent case and battery caps; only battery level 3 asks for return"
+        csay "watching every $CAP_EVERY s: case $CASE_F (policy=$CASE_POLICY), cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; independent case and battery caps; only battery level 3 asks for return"
         while :; do
             read -r st < "$CTL/state" 2>/dev/null || st=""
             case "$st" in starting|running) ;; *) csay "the session is over (state '$st'): the cap ends at level $LEVEL"; exit 0 ;; esac
             [ ! -e "$CTL/cpu-cap.off" ] || { csay "control/cpu-cap.off: the cap ends at level $LEVEL"; exit 0; }
             c="" b=""
             OLD_BATTERY_LEVEL=$BATTERY_LEVEL OLD_CASE_LEVEL=$CASE_LEVEL
-            { read -r c < "$CASE_F"; } 2>/dev/null || c=""
+            if [ "$CASE_POLICY" != off ]; then { read -r c < "$CASE_F"; } 2>/dev/null || c=""; fi
             { read -r b < "$CELL_F"; } 2>/dev/null || b=""
             case "${c#-}" in ''|*[!0-9]*) c="" ;; esac
             if [ -n "$c" ]; then

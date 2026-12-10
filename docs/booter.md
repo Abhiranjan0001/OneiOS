@@ -2070,6 +2070,12 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   Estimate DRM presentation FPS from completions divided by that window, not from queued copies or successful
   commits. Only matching flip events or signalled out-fences are counted; timeout retirements, fence poll errors,
   SETCRTC and DIRTYFB provide no confirmed count. A fence/event is a driver signal, not an optical measurement.
+  For experiments on Qualcomm DRM, set `ONEIOS_DISPLAY_SCALE=1` in the xnuhost environment to let the atomic
+  primary plane scale an independently configured, smaller guest frame of the panel's exact aspect ratio
+  (for example, 720×1560 to 1080×2340). This does not select a smaller guest resolution or change the refresh
+  rate. With the flag unset or when the driver refuses the atomic setup, the normal centered frame is retained.
+  This option still copies pixels; experimental DMA-BUF scanout from guest pages is not included. The PR's
+  Samsung S25 test kernel rejected that import, and guest buffer ownership through KMS retirement was unverified.
   The commit p50/p95/max is the time in the unlocked KMS ioctl; flip/interval timing helps detect pacing stalls
   (interval p50/p95/p99). Also note that
   `gpu3d_kgsl/policy.rs` only widens the frame budget above `8333 us` (120 Hz) when the render interval exceeds
@@ -2342,11 +2348,16 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
   has nothing of them to put back. The RAM the stops free is in `MemAvailable` when xnuhost starts (the switch waits
   for each to end first), so `ram=auto` (2.2) gives the guest its share of it with no setting of its own; the
   headroom (`ram-session-reserve`) stays the measured one (below, "The RAM").
-
   The runtime switch applies the stricter of these two `scaling_max_freq` caps. The reversible case cap uses the
   Samsung `lrp` case sensor (or the board thermistor fallback): 45/47/50 C selects 80/65/50 % of each saved CPU
-  policy's top. The case level cools down one step after 3 consecutive readings at least 2 C below that level's
-  threshold. An unreadable or invalid sample resets the recovery streak without relaxing the cap. The independent battery cap retains 50/52/55 C at 80/60/60 % and its existing 2 C / 3-sample recovery
+  policy's top on other phones. On the Galaxy S25 SM-S931B (pa1q / SM8750), the runtime watcher uses battery only
+  by default. Set `s25-case-cpu-cap=1` in the session config (for example, `oneios-tool phone conf set s25-case-cpu-cap=1`
+  before switching) to opt in to `lrp` at 45/47 C (80/60 %). With no readable `lrp`, it stays battery-only.
+  Set it back to `0` to return to battery-only for the next session. This does not affect the battery cap or
+  change other models. Check `control/cpu-cap.log` for the active policy and clock readback. The case level cools
+  down one step after 3 consecutive readings more than 2 C below that level's threshold. An unreadable or invalid
+  sample resets the recovery streak without relaxing the cap. The independent battery cap retains 50/52/55 C
+  at 80/60/60 % and its existing 2 C / 3-sample recovery
   for levels 1-2; **battery level 3 alone** requests `session/return.request` and holds its 60 % cap until return.
   A case-only level 3 is reversible and never requests return; if both caps are active,
   the lower percentage applies (for example, case level 3 caps at 50 % while battery level 3 still requests return
