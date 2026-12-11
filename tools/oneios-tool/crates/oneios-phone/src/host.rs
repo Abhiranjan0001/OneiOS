@@ -384,7 +384,6 @@ pub const TABLE: &[HostDevice] = &[
             "hw-backend-fallback=1",
             "ram-fit-terms=old",
             "ram-gpu-reserve=256M",
-            "ram-session-reserve=768M",
             "sensors-hz=20",
             "session-mode=hosted",
         ],

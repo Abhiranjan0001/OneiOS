@@ -1995,6 +1995,8 @@ fn host_device() {
                 "encoder" => assert_eq!(c.encoder, want.encoder),
                 "session-mode" => assert_eq!(c.session_mode, want.session_mode),
                 "display-ack" => assert_eq!(c.display_ack_send, want.display_ack_send),
+                "display-present" => assert_eq!(c.display_present_ahb, want.display_present_ahb),
+                "display-format" => assert_eq!(c.display_format, want.display_format),
                 "cpu-pin" => assert_eq!(c.cpu_pin, want.cpu_pin),
                 "brightness-hold-off" => assert_eq!(c.brightness_hold_off, want.brightness_hold_off),
                 "memory-class" => assert_eq!(c.memory_class, want.memory_class),
@@ -2009,6 +2011,7 @@ fn host_device() {
                 "thermal-cap-dwell-ms" => assert_eq!(c.thermal_cap_dwell_ms, want.thermal_cap_dwell_ms),
                 "boot-args-add" => {}
                 "ram-gpu-reserve" => assert_eq!(c.ram_gpu_reserve, want.ram_gpu_reserve),
+                "ram-fit-terms" => assert_eq!(c.ram_fit_terms_old, want.ram_fit_terms_old),
                 "ram-tasks" => assert_eq!(c.ram_tasks, want.ram_tasks),
                 "ram-tasks-awake" => assert_eq!(c.ram_tasks_awake, want.ram_tasks_awake),
                 "ram-task-cost" => assert_eq!(c.ram_task_cost, want.ram_task_cost),
