@@ -1789,6 +1789,14 @@ fn host_device() {
     c.boot_args = off.boot_args.clone();
     c.hw = HwSettings::default();
     assert_eq!(c, off);
+    // Galaxy Tab S9 Wi-Fi: window present, half-float frames for iPad17,3 RGhA swaps, and old fit terms with 256M GPU reserve.
+    let tabs9_props = host_props(&dir, "tabs9", "SM-X710", "SM8550");
+    let tabs9 = rig.finish(Some(&tabs9_props), None, None).unwrap();
+    assert!(tabs9.host == find("galaxy-tab-s9-wifi"));
+    assert!(!tabs9.display_present_ahb && tabs9.display_format == DisplayFormat::Rgba16f);
+    assert!(tabs9.ram_fit_terms_old && tabs9.ram_gpu_reserve == 256 << 20);
+    let tabs9_over = rig.finish_sets(Some(&tabs9_props), None, &["display-present=ahb", "display-format=bgrx"]).unwrap();
+    assert!(tabs9_over.display_present_ahb && tabs9_over.display_format == DisplayFormat::Bgrx8);
     // The S26 Ultra: takeover session + flagship thermal/efficiency defaults + brightness cap, audio probe prefill, CPU env.
     let props = host_props(&dir, "s26u", "SM-S948B", "SM8850");
     let c = rig.finish(Some(&props), None, None).unwrap();

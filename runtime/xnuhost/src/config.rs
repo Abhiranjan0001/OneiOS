@@ -2162,6 +2162,9 @@ impl Config {
         take!(self, image, "keystore-tee-alias", keystore_tee_alias);
         take!(self, image, "display-post", display_post_serial);
         take!(self, image, "display-present", display_present_ahb);
+        if !self.given("display-present") && !image.given("display-present") && device.given("display-present") {
+            self.display_present_ahb = device.display_present_ahb;
+        }
         take!(self, image, "display-ack", display_ack_send);
         take!(self, image, "display-drm-gpu-blit", display_drm_gpu_blit);
         if !self.given("display-ack") && !image.given("display-ack") && device.given("display-ack") {
@@ -2294,6 +2297,9 @@ impl Config {
         self.panel_fallback = self.panel_fallback.or(image.panel_fallback).or(device.panel_fallback);
         take!(self, image, "display-direct", display_direct);
         take!(self, image, "display-format", display_format);
+        if !self.given("display-format") && !image.given("display-format") && device.given("display-format") {
+            self.display_format = device.display_format;
+        }
         // The KMS back end scans out 32-bit pixels: half floats only go to a display helper (shm) or nowhere.
         if self.display_format == DisplayFormat::Rgba16f && self.display == DisplayBackend::Drm {
             return Err(ConfigError::new("display-format=rgba16f needs --display shm"));
@@ -2576,6 +2582,9 @@ impl Config {
         // The headroom: smaller with a lock that can work (no zram pool or working set for the guest's pages), which is
         // asked here, before the size is known (ramfix::can_lock: CAP_IPC_LOCK, or no RLIMIT_MEMLOCK).
         take!(self, image, "ram-fit-terms", ram_fit_terms_old);
+        if !self.given("ram-fit-terms") && !image.given("ram-fit-terms") && device.given("ram-fit-terms") {
+            self.ram_fit_terms_old = device.ram_fit_terms_old;
+        }
         // ram-ondemand locks each page as it comes in: the same headroom as a whole lock.
         self.ram_lock_expected = (self.ram_lock || self.ram_ondemand) && can_lock();
         if !self.given("ram-session-reserve") {
@@ -2935,6 +2944,8 @@ impl Config {
             | "thermal-cap-dwell-ms"
             | "thermal-cap-uclamp-max"
             | "display-ack"
+            | "display-present"
+            | "display-format"
             | "gpu-anim-hold-ms"
             | "s26-gpu-refresh-budget"
             | "s26-gpu-blob-prep"
@@ -2945,6 +2956,7 @@ impl Config {
             | "wifi"
             | "gpu-level"
             | "ram-gpu-reserve"
+            | "ram-fit-terms"
             | "ram-tasks"
             | "ram-tasks-awake"
             | "ram-task-cost"
@@ -3068,6 +3080,8 @@ fn device_key(key: &str) -> bool {
             | "thermal-cap-dwell-ms"
             | "thermal-cap-uclamp-max"
             | "display-ack"
+            | "display-present"
+            | "display-format"
             | "gpu-anim-hold-ms"
             | "s26-gpu-refresh-budget"
             | "s26-gpu-blob-prep"
@@ -3085,6 +3099,7 @@ fn device_key(key: &str) -> bool {
             | "wifi"
             | "gpu-level"
             | "ram-gpu-reserve"
+            | "ram-fit-terms"
             | "ram-tasks"
             | "ram-tasks-awake"
             | "ram-task-cost"

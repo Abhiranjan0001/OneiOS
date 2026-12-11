@@ -653,15 +653,13 @@ static TABLE: [HostDevice; 14] = [
     },
     // Galaxy Tab S9 Wi-Fi (SM-X710, gts9wifi, Qualcomm SM8550 / kalama; docs/tab-s9.md,
     // profiles/host-galaxy-tab-s9-wifi-sm8550.toml). [F] live root dump (2026-12-11, Android 17
-    // X710XXU6FZK2, kernel 5.15.197-android13): SM-X710, gts9wifi, kalama, SM8550 (soc0.machine=KALAMA,
-    // soc_id=519), 1x Cortex-X3 + 2x A715 + 2x A710 + 3x A510 (Arm 0x41, ARMv9 PAC/LSE/RCpc),
-    // MemTotal 7386724 kB (~7.04 GiB), /dev/kgsl-3d0 + /dev/dri/card0+renderD128 present, /dev/udmabuf
-    // absent (so gpu=auto selects KGSL-SVM or 2D), panel0-backlight max 456, DRM card0-DSI-1 native
-    // 2560x1600@120 (SurfaceFlinger wm size reports 1600x2560), sec_e-pen (event8) + sec_touchscreen
-    // (event9) + sec_touchpad (event10). cmdline carries kernel.panic_on_rcu_stall=1 and
-    // softdog.soft_panic=1, so takeover stays false and env stays empty until validated on hardware.
-    // Placed after galaxy-s23 so generic SM8550/kalama devices without SM-X710/gts9wifi keep
-    // matching galaxy-s23.
+    // X710XXU6FZK2, kernel 5.15.197-android13) and live boot logs (2026-12-12):
+    // - display-present=window: SurfaceFlinger AHB child layer shows a black screen on Tab S9 Android 17 whereas window
+    //   buffer mode renders (validated via displayctl).
+    // - display-format=rgba16f: iPad17,3 backboardd swaps half-float RGhA surfaces; without oneios-display-wide=1,
+    //   OneiOSDisplay narrows them into boot_framebuffer, which never triggers session/ready and starves display.sock.
+    // - ram-fit-terms=old, ram-gpu-reserve=256M, ram-session-reserve=768M: on 8 GiB RAM (MemTotal 7213 MiB,
+    //   MemAvailable ~5534 MiB at start), the tasks/1024M/1536M defaults leave < 1 GiB; old terms fit 3328 MiB cleanly.
     HostDevice {
         name: "galaxy-tab-s9-wifi",
         label: "Galaxy Tab S9 Wi-Fi (SM-X710, SM8550)",
@@ -671,13 +669,16 @@ static TABLE: [HostDevice; 14] = [
         platforms: &["kalama"],
         config: &[
             "panel-fallback=2560x1600@120",
+            "display-present=window",
+            "display-format=rgba16f",
             "gpu=auto",
             "pen=auto",
             "encoder=auto",
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
-            "ram-gpu-reserve=1024M",
-            "ram-session-reserve=1536M",
+            "ram-fit-terms=old",
+            "ram-gpu-reserve=256M",
+            "ram-session-reserve=768M",
             "sensors-hz=20",
             "session-mode=hosted",
         ],
