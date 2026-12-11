@@ -235,7 +235,15 @@ jobs:
           ./kernel/linux/setup-toolchain.sh
           ./kernel/linux/unixnu-layout.sh
           sudo install -m755 out/toolchain/unixnu/usrbin/* /usr/bin/
-          ./tools/oneios-tool/target/release/oneios-tool build kernel --profile "$OS_PROF" --out tab-s9 --no-prelink
+          if ! ./tools/oneios-tool/target/release/oneios-tool build kernel --profile "$OS_PROF" --out tab-s9 --no-prelink; then
+            for f in out/kernel-hosted-tab-s9-ipados-*/unixnu/oneios/*/oneios_hosted/logs/kernel*.log; do
+              [ -f "$f" ] || continue
+              echo "=== $f (errors / tail) ==="
+              grep -n -C 3 -E "error:|fatal error:|Traceback|No such file|not found|permission denied" "$f" | tail -n 60 || true
+              tail -n 80 "$f"
+            done
+            exit 1
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
