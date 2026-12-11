@@ -549,6 +549,20 @@ fn name_matches(name: &str, pattern: &str) -> bool {
     rest.ends_with(last)
 }
 
+/// Map an OS build profile string (e.g. `"ipados-27.0.1-24A446"` or `"ios-27.2.1-24B156"`) to its runtime
+/// package key (`"24A446J820"`, `"24B156"`), matching `lib/kb/<key>/` and `kernel/<key>/`.
+pub fn kernel_build_key(profile: &str) -> String {
+    let build = profile.rsplit('-').next().unwrap_or_default();
+    if build.is_empty() || !build.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return String::new();
+    }
+    if profile.starts_with("ipados-") {
+        format!("{build}J820")
+    } else {
+        build.to_owned()
+    }
+}
+
 /// The build record of the kernel in the stage, with "path" set to the kernel's (None without one); a refusal
 /// for anything else of Apple's.
 pub fn check(stage: &Path) -> Result<Option<Value>> {
@@ -661,7 +675,7 @@ fn checked(stage: &Path) -> Result<Checked> {
                     .filter(|b| !b.contains('/'))
                 {
                     let profile = record.get("profile").and_then(Value::as_str).unwrap_or_default().to_string();
-                    if profile.rsplit('-').next() != Some(build) {
+                    if kernel_build_key(&profile) != build {
                         return refused(format!(
                             "{relative}: its record's profile is {}, its folder names build {build}",
                             repr_str(&profile)
@@ -770,7 +784,7 @@ pub fn manifest(
         let mut entry = kernel_entry(record);
         entry.set(
             "build",
-            record.get("profile").and_then(Value::as_str).and_then(|p| p.rsplit('-').next()).unwrap_or_default(),
+            kernel_build_key(record.get("profile").and_then(Value::as_str).unwrap_or_default()),
         );
         all.push(entry);
     }

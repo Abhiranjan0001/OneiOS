@@ -28,6 +28,11 @@ on:
         required: true
         type: boolean
         default: true
+      build_apk:
+        description: 'Build OneOS debug APK and run Android unit tests'
+        required: true
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -92,15 +97,16 @@ jobs:
           set -euo pipefail
           cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib host::tests
           cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib devices::tests
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib kb::tests
           cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib benchmark::tests
           cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml \
-            -p oneios-tweaks -p oneios-imagebuild -p oneios-kernel -p oneios-tool
+            -p oneios-package -p oneios-tweaks -p oneios-imagebuild -p oneios-kernel -p oneios-tool
           cargo test --locked --manifest-path runtime/Cargo.toml -p xnuloader -p xnuhost
           cargo test --locked --manifest-path runtime/Cargo.toml -p onebridges -- --skip audio::test_audio_helper::audio_helper
 
   runtime-package:
-    needs: checks-and-tests
-    if: ${{ github.event_name == 'push' || inputs.build_runtime }}
+    needs: [checks-and-tests, ipados-pins-and-kernel]
+    if: ${{ !cancelled() && (github.event_name == 'push' || inputs.build_runtime) && (needs.ipados-pins-and-kernel.result == 'success' || needs.ipados-pins-and-kernel.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -136,6 +142,21 @@ jobs:
         run: scripts/setup/get-references.sh virglrenderer XnuPrelink
       - name: Stage upstream pinned kernels and guest plug-ins
         run: .github/scripts/stage-release-runtime.sh out/ci-release-inputs
+      - name: Download compiled iPadOS XNU kernel artifact
+        if: ${{ needs.ipados-pins-and-kernel.result == 'success' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ipados-${{ inputs.ipados_build || '24A446' }}-pins-and-xnu
+          path: out/ipados-xnu-dl
+      - name: Stage compiled iPadOS XNU kernel into KERNEL_MORE_DIRS
+        if: ${{ needs.ipados-pins-and-kernel.result == 'success' }}
+        run: |
+          set -euo pipefail
+          dest="$PWD/out/ci-release-inputs/kernel-ipados"
+          mkdir -p "$dest"
+          cp out/ipados-xnu-dl/xnu.macho out/ipados-xnu-dl/xnu.macho.build.json "$dest/"
+          jq -e '.releasable == true' "$dest/xnu.macho.build.json" >/dev/null
+          echo "KERNEL_MORE_DIRS=${KERNEL_MORE_DIRS:+$KERNEL_MORE_DIRS }$dest" >> "$GITHUB_ENV"
       - name: Build Android arm64 runtime package
         run: tools/oneios-tool/target/release/oneios-tool build package "$VERSION"
       - name: Check Android ELF compatibility
@@ -144,6 +165,7 @@ jobs:
           d=$(mktemp -d)
           zstd -dc "out/release/oneios-runtime-$VERSION-arm64.tar.zst" | tar -x -C "$d"
           runtime/package/elf-check.sh "$d"
+          jq -e '.kbs["24A446J820"].device == "iPad17,3" and any(.kernels[]; .build == "24A446J820" and .path == "kernel/24A446J820/xnu.macho")' "$d/runtime.json" >/dev/null
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
@@ -151,6 +173,87 @@ jobs:
           path: |
             out/release/oneios-runtime-*-arm64.tar.zst
             out/release/oneios-runtime-*-arm64.tar.zst.sha256
+
+  apk:
+    needs: checks-and-tests
+    if: ${{ github.event_name == 'push' || inputs.build_apk }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout OneOS fork submodule (app/)
+        run: |
+          set -euo pipefail
+          git submodule sync app
+          git submodule update --init --remote app
+          echo "app/: $(git config -f .gitmodules submodule.app.url) branch $(git config -f .gitmodules submodule.app.branch) at $(git -C app rev-parse HEAD)"
+      - name: Which token reads tribalfs' packages
+        env:
+          RUN_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SECRET_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+          SECRET_USER: ${{ secrets.GH_PACKAGES_USER }}
+        run: .github/scripts/packages-token.sh
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+      - name: Cache Android SDK platform 37 and build-tools 37.0.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /usr/local/lib/android/sdk/platforms/android-37.0
+            /usr/local/lib/android/sdk/build-tools/37.0.0
+          key: ci-android-sdk-37.0-v1
+      - name: Android SDK platform 37
+        run: |
+          if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] || [ ! -d "$ANDROID_HOME/build-tools/37.0.0" ]; then
+            sdkmanager=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -n 1)
+            yes | "$sdkmanager" --licenses > /dev/null || true
+            "$sdkmanager" "platforms;android-37.0" "build-tools;37.0.0"
+          fi
+      - name: Debug key
+        env:
+          KEYSTORE_B64: ${{ secrets.ONEIOS_DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+          fi
+      - name: Guest app
+        run: app/scripts/build-guest-manager.sh --debug
+      - name: mksh for the script tests
+        run: sudo apt-get install -y --no-install-recommends mksh || echo "::warning::mksh could not be installed; the script tests run under dash only"
+      - name: Unit tests and the debug APK (full edition, no packed sets)
+        timeout-minutes: 40
+        working-directory: app/app-android
+        run: timeout --signal=TERM --kill-after=30s 35m ./gradlew --parallel --build-cache --max-workers=4 --console=plain --init-script "$GITHUB_WORKSPACE/.github/scripts/gradle-test-events.gradle" test assembleFullDebug
+      - name: Package debug APK and verify contents
+        run: |
+          set -euo pipefail
+          src=app/app-android/app/build/outputs/apk/full/debug/app-full-debug.apk
+          [ -s "$src" ] || { echo "::error::no $src"; exit 1; }
+          badging=$("$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$src" | sed -n 1p)
+          echo "$badging"
+          vname=$(sed -n "s/.* versionName='\([^']*\)'.*/\1/p" <<< "$badging")
+          [ -n "$vname" ] || { echo "::error::no versionName in APK"; exit 1; }
+          mkdir -p out/apk
+          out="OneOS-oneios-$vname-tabs9-debug.apk"
+          cp "$src" "out/apk/$out"
+          ( cd out/apk && sha256sum "$out" > "$out.sha256" && cat "$out.sha256" )
+          .github/scripts/check-apk.sh "out/apk/$out" app/app-android/packages
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: oneos-apk
+          path: |
+            out/apk/*.apk
+            out/apk/*.apk.sha256
 
   ipados-pins-and-kernel:
     needs: checks-and-tests

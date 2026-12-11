@@ -19,7 +19,16 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_BUILD: &str = "24A446";
 
 /// Every Apple build whose prelink pairing files are packed into `lib/kb/<BUILD>/` of the OneiOS runtime package.
-pub const BUILDS: &[&str] = &["24A446", "24B156"];
+pub const BUILDS: &[&str] = &["24A446", "24A446J820", "24B156"];
+
+/// Maps a runtime `kb` folder key (`24A446`, `24A446J820`, `24B156`) to its `(os_prefix, apple_build, prelink_suffix)`.
+fn source_spec(build: &str) -> (&'static str, &str, &'static str) {
+    if let Some(apple) = build.strip_suffix("J820") {
+        ("ipados-", apple, "j820")
+    } else {
+        ("ios-", build, "v54")
+    }
+}
 
 /// The folder of `build` in the fork, relative to the fork's checkout.
 pub fn folder(build: &str) -> String {
@@ -40,6 +49,7 @@ fn toml_string(text: &str, key: &str) -> Option<String> {
 
 /// The files of `build`'s folder: (the name in the folder, the source in the checkout), sorted by name.
 pub fn sources(repo: &Path, build: &str) -> Result<Vec<(String, PathBuf)>> {
+    let (os_prefix, apple_build, suffix) = source_spec(build);
     let os = repo.join("kernel/unixnu/profiles/os");
     let mut profiles: Vec<PathBuf> = fs::read_dir(&os)
         .with_context(|| os.display().to_string())?
@@ -48,7 +58,7 @@ pub fn sources(repo: &Path, build: &str) -> Result<Vec<(String, PathBuf)>> {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("ios-") && n.ends_with(&format!("-{build}")))
+                .is_some_and(|n| n.starts_with(os_prefix) && n.ends_with(&format!("-{apple_build}")))
         })
         .collect();
     profiles.sort();
@@ -56,13 +66,18 @@ pub fn sources(repo: &Path, build: &str) -> Result<Vec<(String, PathBuf)>> {
         bail!("kb: {} OS profiles for {build} in {} (one wanted)", profiles.len(), os.display());
     };
     let prelink = repo.join("kernel/prelink");
+    let (pairs_name, stubs_name) = if suffix == "v54" {
+        (format!("pairs-{apple_build}.json"), format!("stubs-{apple_build}.json"))
+    } else {
+        (format!("pairs-{apple_build}-{suffix}.json"), format!("stubs-{apple_build}-{suffix}.json"))
+    };
     let mut out = vec![
         ("profile.toml".to_string(), profile.join("profile.toml")),
-        ("reviewed.json".to_string(), prelink.join(format!("reviewed-{build}-v54.json"))),
-        ("lead.json".to_string(), prelink.join(format!("lead/reviewed-lead-{build}-v54.json"))),
-        ("user.json".to_string(), prelink.join(format!("user/reviewed-user-{build}-v54.json"))),
-        ("pairs.json".to_string(), prelink.join(format!("pairs-{build}.json"))),
-        ("stubs.json".to_string(), prelink.join(format!("stubs-{build}.json"))),
+        ("reviewed.json".to_string(), prelink.join(format!("reviewed-{apple_build}-{suffix}.json"))),
+        ("lead.json".to_string(), prelink.join(format!("lead/reviewed-lead-{apple_build}-{suffix}.json"))),
+        ("user.json".to_string(), prelink.join(format!("user/reviewed-user-{apple_build}-{suffix}.json"))),
+        ("pairs.json".to_string(), prelink.join(pairs_name)),
+        ("stubs.json".to_string(), prelink.join(stubs_name)),
     ];
     // kernel/prelink/build.sh's matcher folder: external/XnuPrelink when there is one, else the kernel base's kit
     // submodule. A file the first folder does not have is taken from the next (the base's submodule at b74ed7c knows
@@ -111,10 +126,11 @@ pub fn sources(repo: &Path, build: &str) -> Result<Vec<(String, PathBuf)>> {
 
 /// `kb.json` for those files: the build, the device and kernelcache the profile pins, each file's SHA-256.
 pub fn manifest(build: &str, files: &[(String, Vec<u8>)]) -> Result<String> {
+    let (_, apple_build, _) = source_spec(build);
     let profile = files.iter().find(|(n, _)| n == "profile.toml").ok_or_else(|| anyhow!("kb: no profile.toml"))?;
     let text = String::from_utf8_lossy(&profile.1);
     let get = |key: &str| toml_string(&text, key).ok_or_else(|| anyhow!("kb: the OS profile has no {key}"));
-    if get("build")? != build {
+    if get("build")? != apple_build {
         bail!("kb: the OS profile's build is {}, not {build}", get("build")?);
     }
     let mut sums = BTreeMap::new();
@@ -236,7 +252,7 @@ mod tests {
     #[test]
     fn every_build_has_its_records() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-        for build in ["24A446", "24B156"] {
+        for build in BUILDS {
             let files = sources(&repo, build).unwrap();
             assert!(files.iter().any(|(n, _)| n == "match/fixtures/fileset-24A446-symbols.json"), "{build}");
             assert_eq!(files.len(), 9, "{build}: {files:?}");
