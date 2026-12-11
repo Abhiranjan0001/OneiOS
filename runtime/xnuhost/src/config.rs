@@ -265,6 +265,10 @@ named!(
     PenRotate { Auto = "auto", R0 = "0", R90 = "90", R180 = "180", R270 = "270" }
 );
 named!(
+    /// touch-rotate=: the touchscreen's coordinates turned clockwise onto the guest frame.
+    TouchRotate { R0 = "0", R90 = "90", R180 = "180", R270 = "270" }
+);
+named!(
     /// encoder=: off (the default until a phone session proves it) | auto: the video encoder bridge
     /// (runtime/bridges/encoder), /arm-io/virtio-media-0 with a media-host-pool: the phone's MediaCodec through the
     /// oneios-encoder helper in a session (the bridges on), the stand-in encoder inside xnuhost with the bridges off (a
@@ -418,6 +422,18 @@ impl PenRotate {
             PenRotate::R90 => Some(90),
             PenRotate::R180 => Some(180),
             PenRotate::R270 => Some(270),
+        }
+    }
+}
+
+impl TouchRotate {
+    /// The clockwise turn in degrees.
+    pub fn degrees(self) -> u32 {
+        match self {
+            TouchRotate::R0 => 0,
+            TouchRotate::R90 => 90,
+            TouchRotate::R180 => 180,
+            TouchRotate::R270 => 270,
         }
     }
 }
@@ -652,6 +668,7 @@ const GIVEN_KEYS: &[&str] = &[
     "pen",
     "pen-rotate",
     "pen-mirror",
+    "touch-rotate",
     "sensors",
     "sensors-hz",
     "s24-motion-coalesce",
@@ -908,6 +925,7 @@ pub struct Config {
     pub pen_rotate: PenRotate,
     /// pen-mirror=1: then mirrored left to right
     pub pen_mirror: bool,
+    pub touch_rotate: TouchRotate,
     pub sensors: Sensors,
     /// sensors-hz=N (5..200, default 50): the accelerometer's and gyroscope's rate (the magnetometer's at most 25)
     pub sensors_hz: u32,
@@ -1412,6 +1430,7 @@ impl Config {
             pen: Pen::Off,
             pen_rotate: PenRotate::Auto,
             pen_mirror: false,
+            touch_rotate: TouchRotate::R0,
             sensors: Sensors::Auto, // on by default since 2026-11-25 (the owner: every new fix on); off: no socket opened
             sensors_hz: 50,
             sensors_light: None,
@@ -1674,6 +1693,7 @@ impl Config {
             "pen" => self.pen = named(Pen::parse(value))?,
             "pen-rotate" => self.pen_rotate = named(PenRotate::parse(value))?,
             "pen-mirror" => self.pen_mirror = flag(value)?,
+            "touch-rotate" => self.touch_rotate = named(TouchRotate::parse(value))?,
             "sensors" => self.sensors = named(Sensors::parse(value))?,
             "sensors-hz" => self.sensors_hz = number(value, 5, 200)?,
             "s24-motion-coalesce" => self.s24_motion_coalesce = flag(value)?,
@@ -2027,6 +2047,13 @@ impl Config {
         take!(self, image, "pen", pen);
         take!(self, image, "pen-rotate", pen_rotate);
         take!(self, image, "pen-mirror", pen_mirror);
+        take!(self, image, "touch-rotate", touch_rotate);
+        if !self.given("touch-rotate") && !image.given("touch-rotate") && device.given("touch-rotate") {
+            self.touch_rotate = device.touch_rotate;
+        }
+        if !self.given("pen-rotate") && !image.given("pen-rotate") && device.given("pen-rotate") {
+            self.pen_rotate = device.pen_rotate;
+        }
         // sensors=, sensors-hz=, sensors-light= of the image set: how a phone session turns the sensor hub off (sensors=off) or to ssc.
         take!(self, image, "sensors", sensors);
         take!(self, image, "sensors-hz", sensors_hz);
@@ -2951,6 +2978,8 @@ impl Config {
             | "s26-gpu-blob-prep"
             | "cpu-ui-hold-ms"
             | "pen"
+            | "pen-rotate"
+            | "touch-rotate"
             | "encoder"
             | "session-mode"
             | "wifi"
@@ -3094,6 +3123,8 @@ fn device_key(key: &str) -> bool {
             | "astc"
             | "ios16-serial"
             | "pen"
+            | "pen-rotate"
+            | "touch-rotate"
             | "encoder"
             | "session-mode"
             | "wifi"

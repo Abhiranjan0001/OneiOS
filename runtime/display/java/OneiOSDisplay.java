@@ -55,10 +55,38 @@ public final class OneiOSDisplay {
         System.exit(code);
     }
 
-    private static int usage() {
+    private static String usage() {
         log("usage: oneios-display (--session DIR | --socket PATH) [--takeover] [--wait SECONDS] [--logical WxH]"
-            + " [--hz N] [--format bgra|rgbx] [--dataspace auto|unknown|srgb|p3|scrgb|scrgb-linear] [--no-projection] [--no-direct]");
+            + " [--hz N] [--format bgra|rgbx] [--dataspace auto|unknown|srgb|p3|scrgb|scrgb-linear] [--rotate auto|0|90|180|270] [--no-projection] [--no-direct]");
         return 2;
+    }
+
+    static int parseRotate(String name) {
+        if (name.equals("auto")) return -1;
+        if (name.equals("0")) return 0;
+        if (name.equals("90")) return 90;
+        if (name.equals("180")) return 180;
+        if (name.equals("270")) return 270;
+        return -2;
+    }
+
+    static int resolveRotate(int asked, int gw, int gh, int pw, int ph) {
+        if (asked >= 0) return asked;
+        if (gw > 0 && gh > 0 && pw > 0 && ph > 0 && (gw > gh) != (pw > ph)) return 90;
+        return 0;
+    }
+
+    static int[] rotatedSize(int gw, int gh, int rotate) {
+        return (rotate == 90 || rotate == 270) ? new int[]{gh, gw} : new int[]{gw, gh};
+    }
+
+    /** Affine {dsdx, dtdx, dtdy, dsdy, px, py} mapping gw x gh onto panel rectangle fit[] with clockwise rotate. */
+    static float[] layerTransform(int gw, int gh, int[] fit, int rotate) {
+        float fx = fit[0], fy = fit[1], fw = fit[2], fh = fit[3];
+        if (rotate == 90) return new float[]{0f, fh / (float) gw, -fw / (float) gh, 0f, fx + fw, fy};
+        if (rotate == 180) return new float[]{-fw / (float) gw, 0f, 0f, -fh / (float) gh, fx + fw, fy + fh};
+        if (rotate == 270) return new float[]{0f, -fh / (float) gw, fw / (float) gh, 0f, fx, fy + fh};
+        return new float[]{fw / (float) gw, 0f, 0f, fh / (float) gh, fx, fy};
     }
 
     /** The value of a --dataspace name; -2 for a name that is not one. */
@@ -80,7 +108,7 @@ public final class OneiOSDisplay {
 
     private static int run(String[] args) throws Exception {
         String socket = null, lib = null, ready = null;
-        int wait = 30, hz = 0, format = BGRA_8888, dataspace = -1;
+        int wait = 30, hz = 0, format = BGRA_8888, dataspace = -1, askedRotate = -1;
         boolean takeover = false, projection = true, direct = true;
         int[] logical = null;
         for (int i = 0; i < args.length; i++) {
@@ -98,6 +126,7 @@ public final class OneiOSDisplay {
             else if (a.equals("--logical")) { String[] p = v.split("x"); logical = new int[]{Integer.parseInt(p[0]), Integer.parseInt(p[1])}; }
             else if (a.equals("--format")) format = v.equals("rgbx") ? RGBX_8888 : BGRA_8888;
             else if (a.equals("--dataspace")) { dataspace = dataspace(v); if (dataspace == -2) return usage(); }
+            else if (a.equals("--rotate")) { askedRotate = parseRotate(v); if (askedRotate == -2) return usage(); }
             else return usage();
         }
         if (socket == null || lib == null) return usage();
@@ -125,8 +154,11 @@ public final class OneiOSDisplay {
             + (guest[3] == FRAME_RGBA16F ? " (R,G,B,A half float, linear extended sRGB)" : " (B,G,R,X 8-bit sRGB)")
             + "; layer buffers in format " + format + ", dataspace " + Integer.toHexString(dataspace));
         if (hz <= 0) hz = panel[2];
-        int[] fit = nFit(guest[0], guest[1], panel[0], panel[1]);
-        log("panel " + panel[0] + "x" + panel[1] + " at " + hz + " Hz; the frame at " + fit[0] + "," + fit[1] + " " + fit[2] + "x" + fit[3]);
+        int rotate = resolveRotate(askedRotate, guest[0], guest[1], panel[0], panel[1]);
+        int[] eff = rotatedSize(guest[0], guest[1], rotate);
+        int[] fit = nFit(eff[0], eff[1], panel[0], panel[1]);
+        log("panel " + panel[0] + "x" + panel[1] + " at " + hz + " Hz; the frame at " + fit[0] + "," + fit[1] + " " + fit[2] + "x" + fit[3]
+            + (rotate != 0 ? " (rotated " + rotate + " deg)" : ""));
 
         Object back = null, backQueue = null, backSurface = null, layer = null, queue = null, surface = null;
         int result;
@@ -150,14 +182,15 @@ public final class OneiOSDisplay {
             layer = layer("OneiOS display");
             queue = queue("OneiOS display", layer, guest[0], guest[1], format);
             surface = queue.getClass().getMethod("createSurface").invoke(queue);
-            boolean exact = fit[2] == guest[0] && fit[3] == guest[1];
-            float sx = fit[2] / (float) guest[0], sy = fit[3] / (float) guest[1];
+            boolean exact = rotate == 0 && fit[2] == guest[0] && fit[3] == guest[1];
+            float[] t = layerTransform(guest[0], guest[1], fit, rotate);
             Class<?>[] f4 = {SC, float.class, float.class, float.class, float.class};
             if (exact) log("the frame is the panel's size: shown 1:1, not scaled");
-            else if (!tx(transaction, "setMatrix", f4, layer, sx, 0f, 0f, sy)
-                && !tx(transaction, "setScale", new Class<?>[]{SC, float.class, float.class}, layer, sx, sy))
-                log("the layer could not be scaled: the frame shows at its own size");
-            if (!tx(transaction, "setPosition", new Class<?>[]{SC, float.class, float.class}, layer, (float) fit[0], (float) fit[1]))
+            else if (!applyMatrix(transaction, layer, t)
+                && !tx(transaction, "setMatrix", f4, layer, t[0], t[1], t[2], t[3])
+                && !(rotate == 0 && tx(transaction, "setScale", new Class<?>[]{SC, float.class, float.class}, layer, t[0], t[3])))
+                log("the layer could not be transformed: the frame shows at its own size");
+            if (!tx(transaction, "setPosition", new Class<?>[]{SC, float.class, float.class}, layer, t[4], t[5]))
                 log("the layer could not be placed");
             tx(transaction, "setOpaque", new Class<?>[]{SC, boolean.class}, layer, true);   // the guest's X byte is not alpha
             if (!tx(transaction, "setFrameRate", new Class<?>[]{SC, float.class, int.class}, layer, (float) hz, 0))
@@ -208,6 +241,19 @@ public final class OneiOSDisplay {
         if (!tx(transaction, "show", new Class<?>[]{SC}, layer)
             && !tx(transaction, "setVisibility", new Class<?>[]{SC, boolean.class}, layer, true))
             throw new IllegalStateException("the layer cannot be shown");
+    }
+
+    private static boolean applyMatrix(Object transaction, Object layer, float[] t) {
+        try {
+            Class<?> matrixCls = Class.forName("android.graphics.Matrix");
+            Object m = matrixCls.getConstructor().newInstance();
+            matrixCls.getMethod("setValues", float[].class).invoke(m,
+                (Object) new float[]{t[0], t[2], 0f, t[1], t[3], 0f, 0f, 0f, 1f});
+            TX.getMethod("setMatrix", SC, matrixCls, float[].class).invoke(transaction, layer, m, new float[9]);
+            return true;
+        } catch (Throwable missing) {
+            return false;
+        }
     }
 
     private static boolean tx(Object transaction, String name, Class<?>[] types, Object... args) {

@@ -133,6 +133,38 @@ pub struct Timing {
 /// A device's state read again after SYN_DROPPED (None: it could not be).
 pub type ReadState<S> = fn(&Source<S>) -> Option<State>;
 
+/// Coordinate rotation from raw evdev ranges into the guest touch space.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TouchTransform {
+    pub rotate: u32,
+    pub x_min: i32,
+    pub x_max: i32,
+    pub y_min: i32,
+    pub y_max: i32,
+}
+
+impl TouchTransform {
+    pub const fn new(rotate: u32, x_min: i32, x_max: i32, y_min: i32, y_max: i32) -> TouchTransform {
+        TouchTransform { rotate, x_min, x_max, y_min, y_max }
+    }
+
+    pub fn map(self, rx: i32, ry: i32) -> (i32, i32) {
+        if self.rotate == 0 {
+            return (rx, ry);
+        }
+        let sx = (self.x_max - self.x_min).max(0);
+        let sy = (self.y_max - self.y_min).max(0);
+        let nx = (rx - self.x_min).clamp(0, sx);
+        let ny = (ry - self.y_min).clamp(0, sy);
+        match self.rotate {
+            90 => (sy - ny, nx),
+            180 => (sx - nx, sy - ny),
+            270 => (ny, sx - nx),
+            _ => (rx, ry),
+        }
+    }
+}
+
 /// One reader's filter: a device's events to the guest.
 pub struct Source<S> {
     pub sink: S,
@@ -151,6 +183,10 @@ pub struct Source<S> {
     pub drops: u32,
     /// the tracking id the guest was last sent per slot
     pub sent_id: [i32; SLOTS],
+    pub transform: TouchTransform,
+    raw_x: [i32; SLOTS],
+    raw_y: [i32; SLOTS],
+    dirty_pos: [bool; SLOTS],
     merged_at: u64,
     pub timing: Timing,
 }
@@ -273,6 +309,10 @@ impl<S: EventSink> Source<S> {
             frame_began: 0,
             drops: 0,
             sent_id: [-1; SLOTS],
+            transform: TouchTransform::default(),
+            raw_x: [0; SLOTS],
+            raw_y: [0; SLOTS],
+            dirty_pos: [false; SLOTS],
             merged_at: 0,
             timing: Timing::default(),
         }
@@ -391,8 +431,19 @@ impl<S: EventSink> Source<S> {
         }
     }
 
+    fn flush_slot_pos(&mut self, slot: usize) {
+        if self.transform.rotate == 0 || slot >= SLOTS || !self.dirty_pos[slot] {
+            return;
+        }
+        self.dirty_pos[slot] = false;
+        let (gx, gy) = self.transform.map(self.raw_x[slot], self.raw_y[slot]);
+        self.send(EV_ABS, ABS_MT_POSITION_X, gx);
+        self.send(EV_ABS, ABS_MT_POSITION_Y, gy);
+    }
+
     fn end_frame(&mut self, scan_ns: i64, now_ns: i64, now_counter: u64, hz: u64) {
         if self.touch {
+            self.flush_slot_pos(self.slot as usize);
             self.send(EV_MSC, MSC_TIMESTAMP, scan_ticks(scan_ns, now_ns, now_counter, hz) as i32);
         }
         self.send(EV_SYN, SYN_REPORT, 0);
@@ -428,15 +479,19 @@ impl<S: EventSink> Source<S> {
                 self.end_frame(now_ns, now_ns, now_counter, hz);
             }
             for i in 0..SLOTS {
+                self.dirty_pos[i] = false;
                 if st.id[i] < 0 {
                     continue;
                 }
+                self.raw_x[i] = st.x[i];
+                self.raw_y[i] = st.y[i];
+                let (gx, gy) = self.transform.map(st.x[i], st.y[i]);
                 self.send(EV_ABS, ABS_MT_SLOT, i as i32);
                 if self.sent_id[i] != st.id[i] {
                     self.send(EV_ABS, ABS_MT_TRACKING_ID, st.id[i]);
                 }
-                self.send(EV_ABS, ABS_MT_POSITION_X, st.x[i]);
-                self.send(EV_ABS, ABS_MT_POSITION_Y, st.y[i]);
+                self.send(EV_ABS, ABS_MT_POSITION_X, gx);
+                self.send(EV_ABS, ABS_MT_POSITION_Y, gy);
             }
             self.send(EV_ABS, ABS_MT_SLOT, st.slot as i32); // the device's current slot: its next events may not name it
             let down = (self.contacts() > 0) as i32;
@@ -513,6 +568,27 @@ impl<S: EventSink> Source<S> {
                     }
                 }
                 EV_ABS if self.touch => {
+                    if self.transform.rotate != 0 {
+                        let s = self.slot as usize;
+                        match v.code {
+                            ABS_MT_SLOT => {
+                                self.flush_slot_pos(s);
+                                self.send(EV_ABS, v.code, v.value);
+                                continue;
+                            }
+                            ABS_MT_POSITION_X if s < SLOTS => {
+                                self.raw_x[s] = v.value;
+                                self.dirty_pos[s] = true;
+                                continue;
+                            }
+                            ABS_MT_POSITION_Y if s < SLOTS => {
+                                self.raw_y[s] = v.value;
+                                self.dirty_pos[s] = true;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     if matches!(
                         v.code,
                         ABS_MT_SLOT
@@ -710,6 +786,7 @@ pub fn start(
     touch_exclusive: bool,
     read_keys: bool,
     wake_gesture: bool,
+    touch_rotate: u32,
 ) -> Result<(), Failed> {
     let mut devices = Devices { sources: Vec::new(), pen: None };
     let mut have_touch = false;
@@ -758,6 +835,7 @@ pub fn start(
         // the device): the scan times the guest gets are taken from them.
         let monotonic = evdev::clock_monotonic(raw);
         let mut ranges = String::new();
+        let mut touch_transform = TouchTransform::default();
         if touch {
             if touch_exclusive {
                 if !evdev::grab(raw, true) {
@@ -773,7 +851,7 @@ pub fn start(
                 logi!("{}", grabbed_line(read_keys));
             }
             have_touch = true;
-            // The guest gets the panel's own coordinate ranges and scales them to its frame.
+            // The guest gets the panel's own coordinate ranges (rotated when touch-rotate!=0) and scales them to its frame.
             let axes = [
                 ABS_MT_SLOT,
                 ABS_MT_TRACKING_ID,
@@ -788,19 +866,41 @@ pub fn start(
                     continue;
                 }
                 let Some(info) = evdev::abs(raw, axis) else { continue };
-                virtio_input::set_abs(dev, axis as u32, info.minimum, info.maximum, info.resolution);
                 got[a] = info;
+                if axis != ABS_MT_POSITION_X && axis != ABS_MT_POSITION_Y {
+                    virtio_input::set_abs(dev, axis as u32, info.minimum, info.maximum, info.resolution);
+                }
             }
             let [slots, _, x, y, pressure, major] = got;
+            touch_transform = TouchTransform::new(touch_rotate, x.minimum, x.maximum, y.minimum, y.maximum);
+            let shifted = |a: evdev::AbsInfo| evdev::AbsInfo {
+                value: 0,
+                minimum: 0,
+                maximum: (a.maximum - a.minimum).max(0),
+                ..a
+            };
+            let (gx, gy) = match touch_rotate {
+                90 | 270 => (shifted(y), shifted(x)),
+                180 => (shifted(x), shifted(y)),
+                _ => (x, y),
+            };
+            if evdev::bit(&abs, ABS_MT_POSITION_X as usize) {
+                virtio_input::set_abs(dev, ABS_MT_POSITION_X as u32, gx.minimum, gx.maximum, gx.resolution);
+            }
+            if evdev::bit(&abs, ABS_MT_POSITION_Y as usize) {
+                virtio_input::set_abs(dev, ABS_MT_POSITION_Y as u32, gy.minimum, gy.maximum, gy.resolution);
+            }
+            let rot = if touch_rotate != 0 { format!(", touch-rotate={touch_rotate}") } else { String::new() };
             ranges = format!(
-                " (x {}..{}, y {}..{}, {} slots, major 0..{}, pressure 0..{}{})",
-                x.minimum,
-                x.maximum,
-                y.minimum,
-                y.maximum,
+                " (x {}..{}, y {}..{}, {} slots, major 0..{}, pressure 0..{}{}{})",
+                gx.minimum,
+                gx.maximum,
+                gy.minimum,
+                gy.maximum,
                 slots.maximum + 1,
                 major.maximum,
                 pressure.maximum,
+                rot,
                 if monotonic { "" } else { "; event times not on CLOCK_MONOTONIC" }
             );
         }
@@ -813,6 +913,7 @@ pub fn start(
             if keys { " keys" } else { "" }
         );
         let mut s = Source::new(dev.clone(), if touch { "touch" } else { &name }, touch);
+        s.transform = touch_transform;
         s.wake_gesture = native_wake_source(wake_gesture, touch, touch_exclusive, read_keys, &name, &key);
         if s.wake_gesture {
             logi!("input: native touchscreen supports hardware wake (guest display off only)");

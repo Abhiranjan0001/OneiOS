@@ -1051,6 +1051,7 @@ pub const KEYS: &[Key] = &[
     key("pen", Kind::Choice(&["off", "auto"])),
     key("pen-rotate", Kind::Choice(&["auto", "0", "90", "180", "270"])),
     flag("pen-mirror"),
+    key("touch-rotate", Kind::Choice(&["0", "90", "180", "270"])),
     key("encoder", Kind::Choice(&["off", "auto", "sim"])),
     key("camera-vm", Kind::Choice(&["hide", "show"])),
     key("camera-model", Kind::Text { max_len: 16 }),

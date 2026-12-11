@@ -658,8 +658,11 @@ static TABLE: [HostDevice; 14] = [
     //   buffer mode renders (validated via displayctl).
     // - display-format=rgba16f: iPad17,3 backboardd swaps half-float RGhA surfaces; without oneios-display-wide=1,
     //   OneiOSDisplay narrows them into boot_framebuffer, which never triggers session/ready and starves display.sock.
-    // - ram-fit-terms=old, ram-gpu-reserve=256M, ram-session-reserve=768M: on 8 GiB RAM (MemTotal 7213 MiB,
-    //   MemAvailable ~5534 MiB at start), the tasks/1024M/1536M defaults leave < 1 GiB; old terms fit 3328 MiB cleanly.
+    // - ram-fit-terms=old, ram-gpu-reserve=1024M, ram-session-reserve=768M: on 8 GiB RAM (MemTotal 7213 MiB,
+    //   MemAvailable ~5532 MiB after display connect), 256M locked 4096 MiB and triggered 46 MB/s zram thrashing + OOM
+    //   SIGKILL at Lock Screen; 1024M fits 3328 MiB cleanly with headroom for KGSL-SVM + page tables + One UI.
+    // - Landscape 2560x1600@120 @2x (1280x800 pt): sec_touchscreen (0..1599 x 0..2559) and sec_e-pen rotate 270 deg CW
+    //   onto the landscape frame while OneiOSDisplay rotates the layer 90 deg CW onto the 1600x2560 portrait panel.
     HostDevice {
         name: "galaxy-tab-s9-wifi",
         label: "Galaxy Tab S9 Wi-Fi (SM-X710, SM8550)",
@@ -669,6 +672,12 @@ static TABLE: [HostDevice; 14] = [
         platforms: &["kalama"],
         config: &[
             "panel-fallback=2560x1600@120",
+            "width=2560",
+            "height=1600",
+            "scale=2",
+            "hz=120",
+            "touch-rotate=270",
+            "pen-rotate=270",
             "display-present=window",
             "display-format=rgba16f",
             "gpu=auto",
@@ -677,9 +686,10 @@ static TABLE: [HostDevice; 14] = [
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
             "ram-fit-terms=old",
-            "ram-gpu-reserve=256M",
+            "ram-gpu-reserve=1024M",
             "sensors-hz=20",
             "session-mode=hosted",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices,com.apple.biomed,com.apple.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
         ],
         env: NONE,
         takeover: false,

@@ -81,6 +81,8 @@ fn host_device() {
                     | "astc"
                     | "ios16-serial"
                     | "pen"
+                    | "pen-rotate"
+                    | "touch-rotate"
                     | "encoder"
                     | "session-mode"
                     | "wifi"

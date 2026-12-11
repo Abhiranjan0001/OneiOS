@@ -1789,15 +1789,24 @@ fn host_device() {
     c.boot_args = off.boot_args.clone();
     c.hw = HwSettings::default();
     assert_eq!(c, off);
-    // Galaxy Tab S9 Wi-Fi: window present, half-float frames for iPad17,3 RGhA swaps, and old fit terms with 256M GPU reserve.
+    // Galaxy Tab S9 Wi-Fi: landscape 2560x1600@120 @2x with 270 deg touch/pen rotation, window present,
+    // half-float frames for iPad17,3 RGhA swaps, and old fit terms with 1024M GPU reserve.
     let tabs9_props = host_props(&dir, "tabs9", "SM-X710", "SM8550");
     let tabs9 = rig.finish(Some(&tabs9_props), None, None).unwrap();
     assert!(tabs9.host == find("galaxy-tab-s9-wifi"));
     assert!(!tabs9.display_present_ahb && tabs9.display_format == DisplayFormat::Rgba16f);
-    assert!(tabs9.ram_fit_terms_old && tabs9.ram_gpu_reserve == 256 << 20);
-    let tabs9_over =
-        rig.finish_sets(Some(&tabs9_props), None, &["display-present=ahb", "display-format=bgrx"]).unwrap();
+    assert!(tabs9.ram_fit_terms_old && tabs9.ram_gpu_reserve == 1024 << 20);
+    assert_eq!((tabs9.width, tabs9.height, tabs9.scale, tabs9.hz), (2560, 1600, 2, 120));
+    assert_eq!((tabs9.touch_rotate, tabs9.pen_rotate), (TouchRotate::R270, PenRotate::R270));
+    let tabs9_over = rig
+        .finish_sets(
+            Some(&tabs9_props),
+            None,
+            &["display-present=ahb", "display-format=bgrx", "touch-rotate=0", "pen-rotate=0"],
+        )
+        .unwrap();
     assert!(tabs9_over.display_present_ahb && tabs9_over.display_format == DisplayFormat::Bgrx8);
+    assert_eq!((tabs9_over.touch_rotate, tabs9_over.pen_rotate), (TouchRotate::R0, PenRotate::R0));
     // The S26 Ultra: takeover session + flagship thermal/efficiency defaults + brightness cap, audio probe prefill, CPU env.
     let props = host_props(&dir, "s26u", "SM-S948B", "SM8850");
     let c = rig.finish(Some(&props), None, None).unwrap();
@@ -1992,6 +2001,8 @@ fn host_device() {
                 "return-graceful-ms" => assert_eq!(c.return_graceful_ms, want.return_graceful_ms),
                 "astc" => assert_eq!(c.astc, want.astc),
                 "pen" => assert_eq!(c.pen, want.pen),
+                "pen-rotate" => assert_eq!(c.pen_rotate, want.pen_rotate),
+                "touch-rotate" => assert_eq!(c.touch_rotate, want.touch_rotate),
                 "encoder" => assert_eq!(c.encoder, want.encoder),
                 "session-mode" => assert_eq!(c.session_mode, want.session_mode),
                 "display-ack" => assert_eq!(c.display_ack_send, want.display_ack_send),
@@ -2874,6 +2885,7 @@ fn the_catalog() {
         ("wifi", Wifi::ALL.iter().map(|v| v.as_str()).collect()),
         ("pen", Pen::ALL.iter().map(|v| v.as_str()).collect()),
         ("pen-rotate", PenRotate::ALL.iter().map(|v| v.as_str()).collect()),
+        ("touch-rotate", TouchRotate::ALL.iter().map(|v| v.as_str()).collect()),
         ("encoder", Encoder::ALL.iter().map(|v| v.as_str()).collect()),
         ("camera-vm", CameraVm::ALL.iter().map(|v| v.as_str()).collect()),
         ("non-pac-emu", NonPacEmu::ALL.iter().map(|v| v.as_str()).collect()),
