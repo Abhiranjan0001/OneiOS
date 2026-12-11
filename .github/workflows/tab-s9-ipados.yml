@@ -251,11 +251,179 @@ jobs:
           "$TOOL" image im4p "out/kernel-inputs/ipados-$BUILD/ipsw/$KC_IM4P" "out/kernel-inputs/ipados-$BUILD/kernelcache.macho"
           "$TOOL" image im4p "out/kernel-inputs/ipados-$BUILD/ipsw/$DT_IM4P" "out/kernel-inputs/ipados-$BUILD/devicetree.bin"
           sha256sum "out/kernel-inputs/ipados-$BUILD/kernelcache.macho" "out/kernel-inputs/ipados-$BUILD/devicetree.bin" | tee out/j820-pins/SHA256SUMS.txt
+          KC="out/kernel-inputs/ipados-$BUILD/kernelcache.macho"
+          python3 - "$KC" "out/j820-pins/slide-$BUILD.json" <<'PY'
+          import json, struct, sys
+          kc_path, out_path = sys.argv[1], sys.argv[2]
+          with open(kc_path, "rb") as f:
+              data = f.read(65536)
+          magic, _, _, _, ncmds = struct.unpack_from("<5I", data, 0)
+          assert magic == 0xfeedfacf, hex(magic)
+          pos = 32
+          vas = []
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<2I", data, pos)
+              if cmd == 0x19:
+                  name = data[pos + 8:pos + 24].split(b"\0", 1)[0].decode()
+                  vmaddr, vmsize = struct.unpack_from("<2Q", data, pos + 24)
+                  if vmsize > 0 and name != "__PAGEZERO":
+                      vas.append(vmaddr)
+              pos += cmdsize
+          slide = 0xfffffff007004000 - min(vas)
+          with open(out_path, "w") as f:
+              json.dump({"collection_slide": hex(slide)}, f)
+          print(f"Computed collection_slide = {hex(slide)} (kc_base = {hex(min(vas))})")
+          PY
+          SLIDE="out/j820-pins/slide-$BUILD.json"
           "$TOOL" prelink classes \
+            --prelink-report "$SLIDE" \
             --xnuprelink external/XnuPrelink \
-            --kernelcache "out/kernel-inputs/ipados-$BUILD/kernelcache.macho" \
-            --out "out/j820-pins/classes-$BUILD-j820.json" \
+            --kernelcache "$KC" \
+            --out "kernel/prelink/classes-$BUILD-j820.json" \
             IOAESAccelerator IOMobileFramebufferLegacy IOHIDDevice IOAcceleratorES IOEthernetController IOEthernetInterface
+          "$TOOL" prelink classes \
+            --prelink-report "$SLIDE" \
+            --xnuprelink external/XnuPrelink \
+            --kernelcache "$KC" \
+            --out "kernel/patches/oneios-hosted/aes/IOAESAccelerator-$BUILD-j820.json" \
+            IOAESAccelerator
+          "$TOOL" prelink classes \
+            --prelink-report "$SLIDE" \
+            --xnuprelink external/XnuPrelink \
+            --kernelcache "$KC" \
+            --out "kernel/patches/oneios-hosted/gpu/IOAcceleratorES-$BUILD-j820.json" \
+            IOAcceleratorES
+          "$TOOL" kernel layout hid \
+            --kernelcache "$KC" \
+            --prelink-report "$SLIDE" \
+            --out "kernel/patches/oneios-hosted/hid/IOHIDDevice-$BUILD-j820.json"
+          "$TOOL" kernel layout net \
+            --kernelcache "$KC" \
+            --prelink-report "$SLIDE" \
+            --out "kernel/patches/oneios-hosted/net/IONetworking-$BUILD-j820.json"
+          if [ ! -f "kernel/patches/oneios-hosted/display/legacy-display-$BUILD-j820.json" ]; then
+            if [ "$BUILD" != "24A446" ]; then
+              echo "Generating legacy-display-$BUILD-j820.json requires 24A446 base fixture" >&2
+              exit 1
+            fi
+            python3 - "$KC" "$SLIDE" \
+              "kernel/prelink/classes-$BUILD-j820.json" \
+              "kernel/patches/oneios-hosted/display/legacy-display-$BUILD-v54.json" \
+              "kernel/patches/oneios-hosted/display/legacy-display-$BUILD-j820.json" <<'PY'
+          import hashlib, json, struct, sys
+          kc_path, slide_path, cls_path, v54_path, out_path = sys.argv[1:6]
+          with open(kc_path, "rb") as f:
+              data = f.read()
+          magic, _, _, _, ncmds = struct.unpack_from("<5I", data, 0)
+          assert magic == 0xfeedfacf
+          pos = 32
+          segs = []
+          family_off = None
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<2I", data, pos)
+              if cmd == 0x19:
+                  name = data[pos + 8:pos + 24].split(b"\0", 1)[0].decode()
+                  vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<4Q", data, pos + 24)
+                  segs.append((name, vmaddr, vmsize, fileoff, filesize))
+              elif cmd == 0x80000035:
+                  vmaddr, fileoff, eid_off, _ = struct.unpack_from("<2Q2I", data, pos + 8)
+                  eid = data[pos + eid_off:pos + cmdsize].split(b"\0", 1)[0].decode()
+                  if eid == "com.apple.iokit.IOMobileGraphicsFamily":
+                      family_off = fileoff
+              pos += cmdsize
+          assert family_off is not None
+          _, _, _, _, f_ncmds = struct.unpack_from("<5I", data, family_off)
+          f_pos = family_off + 32
+          family_text = None
+          for _ in range(f_ncmds):
+              f_cmd, f_size = struct.unpack_from("<2I", data, f_pos)
+              if f_cmd == 0x19:
+                  f_name = data[f_pos + 8:f_pos + 24].split(b"\0", 1)[0].decode()
+                  f_va, f_vsz, _, _ = struct.unpack_from("<4Q", data, f_pos + 24)
+                  if f_name == "__TEXT_EXEC":
+                      family_text = [hex(f_va), hex(f_va + f_vsz)]
+              f_pos += f_size
+          assert family_text is not None
+
+          def read_va(va, n):
+              for _, sva, svsz, sfo, sfsz in segs:
+                  if sva <= va and va + n <= sva + sfsz:
+                      off = sfo + (va - sva)
+                      return data[off:off + n]
+              raise RuntimeError(f"VA {hex(va)} not mapped")
+
+          slide = json.load(open(slide_path))["collection_slide"]
+          classes = json.load(open(cls_path))
+          cls = classes["classes"]["IOMobileFramebufferLegacy"]
+          v54 = json.load(open(v54_path))
+          family_move = int(v54["ported_from"]["family_move"], 16)
+          surface_move = int(v54["ported_from"]["surface_move"], 16)
+          caller_div = v54.get("caller_diversity", {})
+          slots = []
+          for entry in cls["slot_table"]:
+              idx = str(entry["slot"])
+              div = caller_div[idx]["diversity"] if idx in caller_div else entry["diversity"]
+              slots.append([entry["original"], div])
+
+          surface_names = {
+              "_native_legacy_surface_descriptor", "_native_legacy_surface_width",
+              "_native_legacy_surface_height", "_native_legacy_surface_stride",
+              "_native_legacy_surface_format", "_native_legacy_surface_planes",
+              "_native_legacy_surface_create", "_native_legacy_surface_allocate",
+          }
+          bindings = {}
+          surface_v54 = set()
+          for k, v in v54["bindings"].items():
+              if k == "__ZN25IOMobileFramebufferLegacy10gMetaClassE":
+                  bindings[k] = cls["meta_class"]
+              elif k == "__ZTV25IOMobileFramebufferLegacy":
+                  bindings[k] = hex(int(cls["vtable"], 16) - 16)
+              elif k in surface_names:
+                  surface_v54.add(int(v, 16))
+                  bindings[k] = hex(int(v, 16) - surface_move)
+              else:
+                  bindings[k] = hex(int(v, 16) - family_move)
+          assert bindings["__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass"] == cls["stores_vtable"][0]["original"]
+
+          checks = []
+          for addr_s, length, expected_sha in v54["checks"]:
+              v54_addr = int(addr_s, 16)
+              j820_addr = v54_addr - (surface_move if v54_addr in surface_v54 else family_move)
+              got_sha = hashlib.sha256(read_va(j820_addr, length)).hexdigest()
+              assert got_sha == expected_sha, f"{hex(j820_addr)}: {got_sha} != {expected_sha}"
+              checks.append([hex(j820_addr), length, expected_sha])
+
+          out = {
+              "about": "The original IOMobileFramebufferLegacy of iPad17,3 (J820AP) 24A446, derived from classes-24A446-j820.json and verified byte-for-byte against the upstream checks.",
+              "kernelcache_sha256": classes["kernelcache_sha256"],
+              "collection_slide": slide,
+              "family_text": family_text,
+              "vtable": cls["vtable"],
+              "instance_size": cls["size"],
+              "slots": slots,
+              "methods": v54["methods"],
+              "leaves": v54["leaves"],
+              "bindings": bindings,
+              "checks": checks,
+              "display": v54["display"],
+              "request": v54["request"],
+              "names": v54["names"],
+              "caller_diversity": v54["caller_diversity"],
+          }
+          with open(out_path, "w") as f:
+              json.dump(out, f, indent=1)
+              f.write("\n")
+          print(f"Wrote {out_path} ({len(slots)} slots, {len(checks)} byte checks verified)")
+          PY
+          fi
+          cp \
+            "kernel/prelink/classes-$BUILD-j820.json" \
+            "kernel/patches/oneios-hosted/aes/IOAESAccelerator-$BUILD-j820.json" \
+            "kernel/patches/oneios-hosted/gpu/IOAcceleratorES-$BUILD-j820.json" \
+            "kernel/patches/oneios-hosted/hid/IOHIDDevice-$BUILD-j820.json" \
+            "kernel/patches/oneios-hosted/net/IONetworking-$BUILD-j820.json" \
+            "kernel/patches/oneios-hosted/display/legacy-display-$BUILD-j820.json" \
+            out/j820-pins/
           echo "OS_PROF=$OS_PROF" >> "$GITHUB_ENV"
       - name: Cache xnu-linux-toolchain
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -270,11 +438,12 @@ jobs:
           ./kernel/linux/unixnu-layout.sh
           sudo install -m755 out/toolchain/unixnu/usrbin/* /usr/bin/
           if ! ./tools/oneios-tool/target/release/oneios-tool build kernel --profile "$OS_PROF" --out tab-s9 --no-prelink; then
-            for f in out/kernel-hosted-tab-s9-ipados-*/unixnu/oneios/*/oneios_hosted/logs/kernel*.log; do
+            for f in out/kernel-hosted-tab-s9-ipados-*/unixnu/oneios/*/oneios_hosted/logs/archive*.log \
+                     out/kernel-hosted-tab-s9-ipados-*/unixnu/oneios/*/oneios_hosted/logs/kernel*.log; do
               [ -f "$f" ] || continue
               echo "=== $f (errors / tail) ==="
-              grep -n -C 3 -E "error:|fatal error:|Traceback|No such file|not found|permission denied" "$f" | tail -n 60 || true
-              tail -n 80 "$f"
+              grep -n -C 3 -E "error:|fatal error:|Traceback|No such file|not found|permission denied|missing" "$f" | tail -n 60 || true
+              tail -n 60 "$f"
             done
             exit 1
           fi
@@ -284,6 +453,6 @@ jobs:
           name: ipados-${{ inputs.ipados_build || '24A446' }}-pins-and-xnu
           path: |
             out/j820-pins/SHA256SUMS.txt
-            out/j820-pins/classes-*-j820.json
+            out/j820-pins/*.json
             out/kernel/current-hosted-tab-s9-ipados-*/xnu.macho
             out/kernel/current-hosted-tab-s9-ipados-*/xnu.macho.build.json
