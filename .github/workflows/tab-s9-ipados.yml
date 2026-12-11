@@ -165,14 +165,48 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Restore executable bits
         run: git ls-files -z '*.sh' | xargs -0 -r chmod +x
-      - name: Install Linux XNU build packages
+      - name: Install Linux XNU build packages (Clang 21+)
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            clang lld llvm git make cmake ninja-build python3 flex bison m4 \
+            gnupg wget ca-certificates lsb-release \
+            git make cmake ninja-build python3 flex bison m4 \
             autoconf automake pkg-config bubblewrap libncurses-dev \
             libblocksruntime-dev libbsd-dev uuid-dev zstd
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          LLVM_VER=""
+          for v in 23 22 21; do
+            if wget -q --spider "https://apt.llvm.org/noble/dists/llvm-toolchain-noble-${v}/Release"; then
+              LLVM_VER="$v"
+              break
+            fi
+          done
+          [ -n "$LLVM_VER" ] || { echo "No supported LLVM toolchain found on apt.llvm.org" >&2; exit 1; }
+          echo "Using upstream LLVM/Clang ${LLVM_VER}"
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_VER} main" | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "clang-${LLVM_VER}" "lld-${LLVM_VER}" "llvm-${LLVM_VER}"
+          for tool in clang clang++ lld ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-ranlib llvm-strip llvm-readelf llvm-size; do
+            if [ -x "/usr/bin/${tool}-${LLVM_VER}" ]; then
+              sudo ln -sf "/usr/bin/${tool}-${LLVM_VER}" "/usr/bin/${tool}"
+            fi
+          done
+          if [ -x "/usr/bin/dsymutil-${LLVM_VER}" ]; then
+            sudo ln -sf "/usr/bin/dsymutil-${LLVM_VER}" /usr/bin/dsymutil
+            sudo ln -sf "/usr/bin/dsymutil-${LLVM_VER}" /usr/bin/llvm-dsymutil
+          elif [ -x "/usr/bin/llvm-dsymutil-${LLVM_VER}" ]; then
+            sudo ln -sf "/usr/bin/llvm-dsymutil-${LLVM_VER}" /usr/bin/llvm-dsymutil
+            sudo ln -sf "/usr/bin/llvm-dsymutil-${LLVM_VER}" /usr/bin/dsymutil
+          fi
+          clang --version
+          echo 'int f(void) { return 0; }' | clang -x c -c - -o /tmp/ptrauth-test.o \
+            -target arm64e-apple-ios27.0 \
+            -Wa,-march=armv8.5-a \
+            -fptrauth-intrinsics -fptrauth-calls -fptrauth-returns \
+            -fptrauth-function-pointer-type-discrimination \
+            -mllvm -disable-atexit-based-global-dtor-lowering
+          rm -f /tmp/ptrauth-test.o
           if [ ! -e /usr/include/dispatch/dispatch.h ]; then
             if [ -e /usr/share/swift/usr/lib/swift/dispatch/dispatch.h ] && [ ! -e /usr/lib/swift ]; then
               sudo ln -s /usr/share/swift/usr/lib/swift /usr/lib/swift
@@ -227,7 +261,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: out/toolchain
-          key: ci-xnu-linux-toolchain-v1
+          key: ci-xnu-linux-toolchain-v2
       - name: Compile hosted XNU (--no-prelink)
         run: |
           set -euo pipefail
