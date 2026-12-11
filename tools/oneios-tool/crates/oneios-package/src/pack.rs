@@ -782,10 +782,7 @@ pub fn manifest(
     let mut all = Value::list();
     for record in kernel.iter().chain(kernels.iter()) {
         let mut entry = kernel_entry(record);
-        entry.set(
-            "build",
-            kernel_build_key(record.get("profile").and_then(Value::as_str).unwrap_or_default()),
-        );
+        entry.set("build", kernel_build_key(record.get("profile").and_then(Value::as_str).unwrap_or_default()));
         all.push(entry);
     }
     document.set("kernel", kernel.map(|record| kernel_entry(&record)));
