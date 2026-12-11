@@ -1795,7 +1795,8 @@ fn host_device() {
     assert!(tabs9.host == find("galaxy-tab-s9-wifi"));
     assert!(!tabs9.display_present_ahb && tabs9.display_format == DisplayFormat::Rgba16f);
     assert!(tabs9.ram_fit_terms_old && tabs9.ram_gpu_reserve == 256 << 20);
-    let tabs9_over = rig.finish_sets(Some(&tabs9_props), None, &["display-present=ahb", "display-format=bgrx"]).unwrap();
+    let tabs9_over =
+        rig.finish_sets(Some(&tabs9_props), None, &["display-present=ahb", "display-format=bgrx"]).unwrap();
     assert!(tabs9_over.display_present_ahb && tabs9_over.display_format == DisplayFormat::Bgrx8);
     // The S26 Ultra: takeover session + flagship thermal/efficiency defaults + brightness cap, audio probe prefill, CPU env.
     let props = host_props(&dir, "s26u", "SM-S948B", "SM8850");
