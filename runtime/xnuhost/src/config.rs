@@ -2048,12 +2048,6 @@ impl Config {
         take!(self, image, "pen-rotate", pen_rotate);
         take!(self, image, "pen-mirror", pen_mirror);
         take!(self, image, "touch-rotate", touch_rotate);
-        if !self.given("touch-rotate") && !image.given("touch-rotate") && device.given("touch-rotate") {
-            self.touch_rotate = device.touch_rotate;
-        }
-        if !self.given("pen-rotate") && !image.given("pen-rotate") && device.given("pen-rotate") {
-            self.pen_rotate = device.pen_rotate;
-        }
         // sensors=, sensors-hz=, sensors-light= of the image set: how a phone session turns the sensor hub off (sensors=off) or to ssc.
         take!(self, image, "sensors", sensors);
         take!(self, image, "sensors-hz", sensors_hz);
@@ -2354,6 +2348,12 @@ impl Config {
         // video decoder (`ONEIOS CODEC: 0 virtio-media device(s)`): Safari's video was decoded in software on the CPU.
         if !self.given("pen") && !image.given("pen") && device.given("pen") {
             self.pen = device.pen;
+        }
+        if !self.given("pen-rotate") && !image.given("pen-rotate") && device.given("pen-rotate") {
+            self.pen_rotate = device.pen_rotate;
+        }
+        if !self.given("touch-rotate") && !image.given("touch-rotate") && device.given("touch-rotate") {
+            self.touch_rotate = device.touch_rotate;
         }
         if !self.given("encoder") && !image.given("encoder") && device.given("encoder") {
             self.encoder = device.encoder;
