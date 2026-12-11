@@ -510,7 +510,7 @@ fn kernel(root: &Path, stage: &Path) -> Result<bool> {
         if build.is_empty() {
             return fail(format!("KERNEL_MORE_DIRS: {}'s record names profile '{profile}'", dir.display()));
         }
-        let dest = stage.join("kernel").join(build);
+        let dest = stage.join("kernel").join(&build);
         if dest.exists() {
             return fail(format!("KERNEL_MORE_DIRS: a second kernel for build {build} ({})", dir.display()));
         }

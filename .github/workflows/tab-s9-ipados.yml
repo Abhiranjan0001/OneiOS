@@ -106,7 +106,7 @@ jobs:
 
   runtime-package:
     needs: [checks-and-tests, ipados-pins-and-kernel]
-    if: ${{ !cancelled() && (github.event_name == 'push' || inputs.build_runtime) && (needs.ipados-pins-and-kernel.result == 'success' || needs.ipados-pins-and-kernel.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.checks-and-tests.result == 'success' && (github.event_name == 'push' || inputs.build_runtime) && (needs.ipados-pins-and-kernel.result == 'success' || needs.ipados-pins-and-kernel.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
