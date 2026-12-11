@@ -154,7 +154,9 @@ jobs:
           set -euo pipefail
           dest="$PWD/out/ci-release-inputs/kernel-ipados"
           mkdir -p "$dest"
-          cp out/ipados-xnu-dl/xnu.macho out/ipados-xnu-dl/xnu.macho.build.json "$dest/"
+          xnu=$(find out/ipados-xnu-dl -type f -name 'xnu.macho' | head -n 1)
+          [ -n "$xnu" ] && [ -f "$xnu.build.json" ] || { find out/ipados-xnu-dl; exit 1; }
+          cp "$xnu" "$xnu.build.json" "$dest/"
           jq -e '.releasable == true' "$dest/xnu.macho.build.json" >/dev/null
           echo "KERNEL_MORE_DIRS=${KERNEL_MORE_DIRS:+$KERNEL_MORE_DIRS }$dest" >> "$GITHUB_ENV"
       - name: Build Android arm64 runtime package
