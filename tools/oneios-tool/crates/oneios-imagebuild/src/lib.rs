@@ -130,20 +130,18 @@ impl Prelink {
     /// `os_profile`: e.g. `"ipados-27.0.1-24A446"`, or `None` for the `ios-*` default.
     pub fn from_repo_for(xnu: &str, repo: &str, os_profile: Option<&str>, build: &str) -> Prelink {
         let at = |rel: &str| format!("{}/{rel}", repo.trim_end_matches('/'));
-        let glob = |dir: &str| -> Vec<String> {
+        let glob = |dir: &str, suffix: &str| -> Vec<String> {
             let mut found: Vec<String> = std::fs::read_dir(at(dir))
                 .into_iter()
                 .flatten()
                 .flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n.starts_with("reviewed-") && n.contains(&format!("-{build}-")) && n.ends_with(".json"))
+                .filter(|n| n.starts_with("reviewed-") && n.ends_with(suffix))
                 .map(|n| at(&format!("{dir}/{n}")))
                 .collect();
             found.sort();
             found
         };
-        let mut more = glob("kernel/prelink/lead");
-        more.extend(glob("kernel/prelink/user"));
         // build.sh: external/XnuPrelink, else the kernel base's submodule
         let own = at("external/XnuPrelink");
         let base = at("external/Droid-VM-UniXNU/kits/XnuPrelink");
@@ -165,6 +163,9 @@ impl Prelink {
                 candidates.into_iter().next().unwrap_or_else(|| format!("{prefix}{build}"))
             });
         let target_tag = if version_dir.starts_with("ipados-") { "j820" } else { "v54" };
+        let suffix = format!("-{build}-{target_tag}.json");
+        let mut more = glob("kernel/prelink/lead", &suffix);
+        more.extend(glob("kernel/prelink/user", &suffix));
         let cache = if target_tag == "j820" {
             let ipad_cache = at(&format!("out/kernel-inputs/ipados-{build}/kernelcache.macho"));
             if Path::new(&ipad_cache).is_file() {
@@ -175,14 +176,21 @@ impl Prelink {
         } else {
             at(&format!("out/kernel-inputs/{build}/kernelcache.macho"))
         };
+        let prelink_file = |stem: &str| {
+            if target_tag == "j820" {
+                at(&format!("kernel/prelink/{stem}-{build}-{target_tag}.json"))
+            } else {
+                at(&format!("kernel/prelink/{stem}-{build}.json"))
+            }
+        };
         Prelink {
             xnu: xnu.to_string(),
             kernelcache: Path::new(&cache).is_file().then_some(cache),
             profile: at(&format!("kernel/unixnu/profiles/os/{version_dir}/profile.toml")),
             reviewed: at(&format!("kernel/prelink/reviewed-{build}-{target_tag}.json")),
             more_reviewed: more,
-            pairs: at(&format!("kernel/prelink/pairs-{build}.json")),
-            stubs: at(&format!("kernel/prelink/stubs-{build}.json")),
+            pairs: prelink_file("pairs"),
+            stubs: prelink_file("stubs"),
             xnuprelink,
         }
     }
@@ -1997,6 +2005,24 @@ mod tests {
         std::fs::remove_file(bundle.join("oneios-target")).unwrap();
         assert!(runtime.for_image("iPhone18,2", "24A446").1.contains("is for no image (no oneios-target)"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipados_prelink_resolves_j820_pins() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let root_text = root.to_string_lossy().into_owned();
+        let ipad = Prelink::from_repo_for("xnu.macho", &root_text, Some("ipados-27.0.1-24A446"), "24A446");
+        assert!(ipad.reviewed.ends_with("kernel/prelink/reviewed-24A446-j820.json"), "{}", ipad.reviewed);
+        assert!(ipad.pairs.ends_with("kernel/prelink/pairs-24A446-j820.json"), "{}", ipad.pairs);
+        assert!(ipad.stubs.ends_with("kernel/prelink/stubs-24A446-j820.json"), "{}", ipad.stubs);
+        assert!(ipad.more_reviewed.iter().all(|p| p.ends_with("-24A446-j820.json")));
+
+        let ios = Prelink::from_repo_for("xnu.macho", &root_text, Some("ios-27.0.1-24A446"), "24A446");
+        assert!(ios.reviewed.ends_with("kernel/prelink/reviewed-24A446-v54.json"), "{}", ios.reviewed);
+        assert!(ios.pairs.ends_with("kernel/prelink/pairs-24A446.json"), "{}", ios.pairs);
+        assert!(ios.stubs.ends_with("kernel/prelink/stubs-24A446.json"), "{}", ios.stubs);
+        assert!(!ios.more_reviewed.is_empty());
+        assert!(ios.more_reviewed.iter().all(|p| p.ends_with("-24A446-v54.json")));
     }
 }
 

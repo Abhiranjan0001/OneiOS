@@ -425,20 +425,46 @@ jobs:
             "kernel/patches/oneios-hosted/net/IONetworking-$BUILD-j820.json" \
             "kernel/patches/oneios-hosted/display/legacy-display-$BUILD-j820.json" \
             out/j820-pins/
+          if [ "$BUILD" = "24A446" ]; then
+            IOS_PROF=profiles/ios-27.0.1-iPhone18,2.toml
+          else
+            IOS_PROF=profiles/ios-27.2.1-iPhone18,2.toml
+          fi
+          mkdir -p "out/kernel-inputs/$BUILD/ipsw" out/j820-pins/prelink
+          "$TOOL" build fetch --only kernelcache,buildmanifest --indir "out/kernel-inputs/$BUILD/ipsw" "$IOS_PROF"
+          IOS_KC_IM4P=$("$TOOL" image profile --members "$IOS_PROF" | awk -F'\t' '$1=="kernelcache"{print $3}')
+          "$TOOL" image im4p "out/kernel-inputs/$BUILD/ipsw/$IOS_KC_IM4P" "out/kernel-inputs/$BUILD/kernelcache.macho"
+          "$TOOL" prelink port \
+            --from "out/kernel-inputs/$BUILD/kernelcache.macho" \
+            --to "$KC" \
+            --report "out/j820-pins/port-report-$BUILD-j820.json" \
+            --record "kernel/prelink/reviewed-$BUILD-v54.json=kernel/prelink/reviewed-$BUILD-j820.json" \
+            --record "kernel/prelink/lead/reviewed-lead-$BUILD-v54.json=kernel/prelink/lead/reviewed-lead-$BUILD-j820.json" \
+            --record "kernel/prelink/user/reviewed-user-$BUILD-v54.json=kernel/prelink/user/reviewed-user-$BUILD-j820.json" \
+            --record "kernel/prelink/pairs-$BUILD.json=kernel/prelink/pairs-$BUILD-j820.json" \
+            --record "kernel/prelink/stubs-$BUILD.json=kernel/prelink/stubs-$BUILD-j820.json"
+          cp \
+            "kernel/prelink/reviewed-$BUILD-j820.json" \
+            "kernel/prelink/lead/reviewed-lead-$BUILD-j820.json" \
+            "kernel/prelink/user/reviewed-user-$BUILD-j820.json" \
+            "kernel/prelink/pairs-$BUILD-j820.json" \
+            "kernel/prelink/stubs-$BUILD-j820.json" \
+            out/j820-pins/prelink/
+          echo "BUILD=$BUILD" >> "$GITHUB_ENV"
           echo "OS_PROF=$OS_PROF" >> "$GITHUB_ENV"
       - name: Cache xnu-linux-toolchain
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: out/toolchain
           key: ci-xnu-linux-toolchain-v2
-      - name: Compile hosted XNU (--no-prelink)
+      - name: Compile hosted XNU and verify kernel.kc prelink
         run: |
           set -euo pipefail
           ./kernel/fetch.sh
           ./kernel/linux/setup-toolchain.sh
           ./kernel/linux/unixnu-layout.sh
           sudo install -m755 out/toolchain/unixnu/usrbin/* /usr/bin/
-          if ! ./tools/oneios-tool/target/release/oneios-tool build kernel --profile "$OS_PROF" --out tab-s9 --no-prelink; then
+          if ! ./tools/oneios-tool/target/release/oneios-tool build kernel --profile "$OS_PROF" --out tab-s9; then
             for f in out/kernel-hosted-tab-s9-ipados-*/unixnu/oneios/*/oneios_hosted/logs/archive*.log \
                      out/kernel-hosted-tab-s9-ipados-*/unixnu/oneios/*/oneios_hosted/logs/kernel*.log; do
               [ -f "$f" ] || continue
@@ -446,8 +472,12 @@ jobs:
               grep -n -C 3 -E "error:|fatal error:|Traceback|No such file|not found|permission denied|missing" "$f" | tail -n 60 || true
               tail -n 60 "$f"
             done
+            for r in "out/kernel/$BUILD-tab-s9/work/kernel.kc.prelink.json" "out/kernel/$BUILD-tab-s9/work/kernel.kc.binds.json"; do
+              [ -f "$r" ] && cp "$r" out/j820-pins/
+            done
             exit 1
           fi
+          cp "out/kernel/$BUILD-tab-s9/kernel.kc.build.json" "out/kernel/$BUILD-tab-s9/kernel.kc.prelink.json" out/j820-pins/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
@@ -455,5 +485,6 @@ jobs:
           path: |
             out/j820-pins/SHA256SUMS.txt
             out/j820-pins/*.json
+            out/j820-pins/prelink/*.json
             out/kernel/current-hosted-tab-s9-ipados-*/xnu.macho
             out/kernel/current-hosted-tab-s9-ipados-*/xnu.macho.build.json
