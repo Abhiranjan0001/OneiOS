@@ -226,11 +226,12 @@ jobs:
         with:
           workspaces: tools/oneios-tool
           shared-key: tab-s9-kernel-tool
-      - name: Build oneios-tool and fetch XnuPrelink
+      - name: Build oneios-tool and fetch kernel driver references
         run: |
           set -euo pipefail
           cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
-          scripts/setup/get-references.sh XnuPrelink
+          scripts/setup/get-references.sh \
+            XnuPrelink NativeHidInput NativeMobileDisplay NativeAdreno NativeMetal ArmSmmu4K AdrenoPM4
       - name: Fetch and decode iPadOS kernelcache + extract j820 class layouts
         run: |
           set -euo pipefail
