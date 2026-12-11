@@ -276,29 +276,29 @@ jobs:
           print(f"Computed collection_slide = {hex(slide)} (kc_base = {hex(min(vas))})")
           PY
           SLIDE="out/j820-pins/slide-$BUILD.json"
-          "$TOOL" prelink classes \
+          [ -f "kernel/prelink/classes-$BUILD-j820.json" ] || "$TOOL" prelink classes \
             --prelink-report "$SLIDE" \
             --xnuprelink external/XnuPrelink \
             --kernelcache "$KC" \
             --out "kernel/prelink/classes-$BUILD-j820.json" \
             IOAESAccelerator IOMobileFramebufferLegacy IOHIDDevice IOAcceleratorES IOEthernetController IOEthernetInterface
-          "$TOOL" prelink classes \
+          [ -f "kernel/patches/oneios-hosted/aes/IOAESAccelerator-$BUILD-j820.json" ] || "$TOOL" prelink classes \
             --prelink-report "$SLIDE" \
             --xnuprelink external/XnuPrelink \
             --kernelcache "$KC" \
             --out "kernel/patches/oneios-hosted/aes/IOAESAccelerator-$BUILD-j820.json" \
             IOAESAccelerator
-          "$TOOL" prelink classes \
+          [ -f "kernel/patches/oneios-hosted/gpu/IOAcceleratorES-$BUILD-j820.json" ] || "$TOOL" prelink classes \
             --prelink-report "$SLIDE" \
             --xnuprelink external/XnuPrelink \
             --kernelcache "$KC" \
             --out "kernel/patches/oneios-hosted/gpu/IOAcceleratorES-$BUILD-j820.json" \
             IOAcceleratorES
-          "$TOOL" kernel layout hid \
+          [ -f "kernel/patches/oneios-hosted/hid/IOHIDDevice-$BUILD-j820.json" ] || "$TOOL" kernel layout hid \
             --kernelcache "$KC" \
             --prelink-report "$SLIDE" \
             --out "kernel/patches/oneios-hosted/hid/IOHIDDevice-$BUILD-j820.json"
-          "$TOOL" kernel layout net \
+          [ -f "kernel/patches/oneios-hosted/net/IONetworking-$BUILD-j820.json" ] || "$TOOL" kernel layout net \
             --kernelcache "$KC" \
             --prelink-report "$SLIDE" \
             --out "kernel/patches/oneios-hosted/net/IONetworking-$BUILD-j820.json"
@@ -425,24 +425,31 @@ jobs:
             "kernel/patches/oneios-hosted/net/IONetworking-$BUILD-j820.json" \
             "kernel/patches/oneios-hosted/display/legacy-display-$BUILD-j820.json" \
             out/j820-pins/
-          if [ "$BUILD" = "24A446" ]; then
-            IOS_PROF=profiles/ios-27.0.1-iPhone18,2.toml
-          else
-            IOS_PROF=profiles/ios-27.2.1-iPhone18,2.toml
+          mkdir -p out/j820-pins/prelink
+          if [ ! -f "kernel/prelink/reviewed-$BUILD-j820.json" ] || \
+             [ ! -f "kernel/prelink/lead/reviewed-lead-$BUILD-j820.json" ] || \
+             [ ! -f "kernel/prelink/user/reviewed-user-$BUILD-j820.json" ] || \
+             [ ! -f "kernel/prelink/pairs-$BUILD-j820.json" ] || \
+             [ ! -f "kernel/prelink/stubs-$BUILD-j820.json" ]; then
+            if [ "$BUILD" = "24A446" ]; then
+              IOS_PROF=profiles/ios-27.0.1-iPhone18,2.toml
+            else
+              IOS_PROF=profiles/ios-27.2.1-iPhone18,2.toml
+            fi
+            mkdir -p "out/kernel-inputs/$BUILD/ipsw"
+            "$TOOL" build fetch --only kernelcache,buildmanifest --indir "out/kernel-inputs/$BUILD/ipsw" "$IOS_PROF"
+            IOS_KC_IM4P=$("$TOOL" image profile --members "$IOS_PROF" | awk -F'\t' '$1=="kernelcache"{print $3}')
+            "$TOOL" image im4p "out/kernel-inputs/$BUILD/ipsw/$IOS_KC_IM4P" "out/kernel-inputs/$BUILD/kernelcache.macho"
+            "$TOOL" prelink port \
+              --from "out/kernel-inputs/$BUILD/kernelcache.macho" \
+              --to "$KC" \
+              --report "out/j820-pins/port-report-$BUILD-j820.json" \
+              --record "kernel/prelink/reviewed-$BUILD-v54.json=kernel/prelink/reviewed-$BUILD-j820.json" \
+              --record "kernel/prelink/lead/reviewed-lead-$BUILD-v54.json=kernel/prelink/lead/reviewed-lead-$BUILD-j820.json" \
+              --record "kernel/prelink/user/reviewed-user-$BUILD-v54.json=kernel/prelink/user/reviewed-user-$BUILD-j820.json" \
+              --record "kernel/prelink/pairs-$BUILD.json=kernel/prelink/pairs-$BUILD-j820.json" \
+              --record "kernel/prelink/stubs-$BUILD.json=kernel/prelink/stubs-$BUILD-j820.json"
           fi
-          mkdir -p "out/kernel-inputs/$BUILD/ipsw" out/j820-pins/prelink
-          "$TOOL" build fetch --only kernelcache,buildmanifest --indir "out/kernel-inputs/$BUILD/ipsw" "$IOS_PROF"
-          IOS_KC_IM4P=$("$TOOL" image profile --members "$IOS_PROF" | awk -F'\t' '$1=="kernelcache"{print $3}')
-          "$TOOL" image im4p "out/kernel-inputs/$BUILD/ipsw/$IOS_KC_IM4P" "out/kernel-inputs/$BUILD/kernelcache.macho"
-          "$TOOL" prelink port \
-            --from "out/kernel-inputs/$BUILD/kernelcache.macho" \
-            --to "$KC" \
-            --report "out/j820-pins/port-report-$BUILD-j820.json" \
-            --record "kernel/prelink/reviewed-$BUILD-v54.json=kernel/prelink/reviewed-$BUILD-j820.json" \
-            --record "kernel/prelink/lead/reviewed-lead-$BUILD-v54.json=kernel/prelink/lead/reviewed-lead-$BUILD-j820.json" \
-            --record "kernel/prelink/user/reviewed-user-$BUILD-v54.json=kernel/prelink/user/reviewed-user-$BUILD-j820.json" \
-            --record "kernel/prelink/pairs-$BUILD.json=kernel/prelink/pairs-$BUILD-j820.json" \
-            --record "kernel/prelink/stubs-$BUILD.json=kernel/prelink/stubs-$BUILD-j820.json"
           cp \
             "kernel/prelink/reviewed-$BUILD-j820.json" \
             "kernel/prelink/lead/reviewed-lead-$BUILD-j820.json" \
