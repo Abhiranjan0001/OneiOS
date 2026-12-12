@@ -11,12 +11,11 @@ on:
   workflow_dispatch:
     inputs:
       ipados_build:
-        description: 'Target iPadOS build (iPad17,3)'
+        description: 'Target iPadOS build (iPad17,3); only 24A446 currently has complete J820 pins'
         required: true
         type: choice
         options:
           - '24A446'
-          - '24B156'
         default: '24A446'
       build_runtime:
         description: 'Cross-compile Android arm64 runtime package artifact'
@@ -102,6 +101,7 @@ jobs:
           cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml \
             -p oneios-package -p oneios-tweaks -p oneios-imagebuild -p oneios-kernel -p oneios-tool
           cargo test --locked --manifest-path runtime/Cargo.toml -p xnuloader -p xnuhost
+          cargo test --locked --manifest-path runtime/Cargo.toml -p oneios-display
           cargo test --locked --manifest-path runtime/Cargo.toml -p onebridges -- --skip audio::test_audio_helper::audio_helper
 
   runtime-package:
