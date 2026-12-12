@@ -695,7 +695,9 @@ scale (3.27 would give 440 points) is not something UIKit has. So 3 stays the de
   loader keeps both at `astc=1` (2026-11-25), with SpringBoard's snapshot format held to JPEG or PNG instead
   (`userland/metal/SnapshotFormat.inc`, `oneios-snapshot-astc`).
 - `adt.required`: properties that need a value or the guest stalls: `unique-chip-id`, the three MAC
-  addresses (MobileGestalt waits 5 s per answer without them), `manifest-properties` (cryptexd), a `wlan`
+  addresses (MobileGestalt waits 5 s per answer without them), `manifest-properties` (cryptexd),
+  `manifest-object-properties` (present, may be empty), `board-id` and `chip-id` (the profile's `device.board_id` and
+  `device.chip_id`; the loader writes `board-id` for the iPad17,3 path only), a `wlan`
   node, `/bluetooth` transport-encoding 10, `/defaults/vmm-present`.
 - `adt.absent`: `baseband`, and `filesystems/fstab` (section 10: with Apple's node the boot stops in
   mount-phase-2).

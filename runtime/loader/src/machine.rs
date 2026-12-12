@@ -182,6 +182,10 @@ pub struct Machine {
     /// xnu-12377 takes 4 x 64 seed bytes
     pub random_seed: [u8; 256],
     pub chip_id: Option<ChipId>,
+    /// /chosen board-id when the image set names the board (the iPad17,3's 0x0C, from its device profile's
+    /// board_id): a device profile's [adt.required] lists it. None: no property, the iPhone18,2 tree as before (the
+    /// loader has never written its 0x0E).
+    pub board_id: Option<u32>,
     /// /chosen root-matching by APFS volume UUID
     pub root_volume_uuid: Option<String>,
     // memory-map placeholders the loader fills (BootRequest::place)
@@ -330,6 +334,7 @@ impl Default for Machine {
             panic_size: 0,
             random_seed: [0; 256],
             chip_id: None,
+            board_id: None,
             root_volume_uuid: None,
             ramdisk: false,
             packed_ramdisk: false,
@@ -911,6 +916,9 @@ impl Machine {
             chosen.put_u64("unique-chip-id", c.unique);
             chosen.put_u32("chip-id", c.chip);
         }
+        if let Some(b) = self.board_id {
+            chosen.put_u32("board-id", b);
+        }
         chosen.put_str("osenvironment", "main");
         // Default (production_fuses == false): dev-fused (0) so mobileactivationd hactivates natively without shims.
         // Opt-in (identity-production-fuses=1): report production-fused globally (all 5 keys = 1); requires
@@ -974,7 +982,11 @@ impl Machine {
                 map.put(name, [0u8; 16]);
             }
         }
+        // cryptexd panics in libimage4 without manifest-properties; manifest-object-properties is in both device
+        // profiles' [adt.required] (userland/config/device-*.toml) as present, empty allowed. An empty child does not
+        // enter identity_hash (it hashes /chosen's own properties only), so an existing S24 Ultra tree keeps its number.
         chosen.add("manifest-properties");
+        chosen.add("manifest-object-properties");
         if self.display_scale != 0 {
             // The UI scale: MobileGestalt's main-screen-scale. The display driver publishes the same two words and
             // refuses to start its scale policy on a value that differs (LegacyDisplayProbe.cpp publishOrMatchWord).

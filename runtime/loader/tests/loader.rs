@@ -5,7 +5,7 @@
 use xh_core::bytes::le;
 use xnuloader::boot::{self, BootRequest};
 use xnuloader::fixture::{self, BASE};
-use xnuloader::machine::{self, Cluster, DeviceKind, Mac, Machine, CAMERA_FRONT, CAMERA_MODEL, CAMERA_REAR};
+use xnuloader::machine::{self, ChipId, Cluster, DeviceKind, Mac, Machine, CAMERA_FRONT, CAMERA_MODEL, CAMERA_REAR};
 use xnuloader::machine::{
     BOARD_CPUFREQ, BOARD_GIC_DIST, BOARD_GIC_REDIST, BOARD_VIRTIO, BOARD_VIRTIO_SIZE, BOARD_VIRTIO_SPI,
 };
@@ -262,6 +262,90 @@ fn machine_tree() {
     );
     // it flattens and parses back
     assert_eq!(Node::parse(&t.flatten()).unwrap(), t);
+}
+
+fn machine_ipad() -> Machine {
+    let mut m = machine_default();
+    m.model = Some("iPad17,3".into());
+    m.target_type = Some("J820".into());
+    m.idiom = Some("pad".into());
+    m.island_notch = None;
+    m.chip_id = Some(ChipId { unique: 0x0123_4567_89ab_cdef, chip: 0x8142 });
+    m.board_id = Some(0x0C);
+    m.display_scale = 2;
+    m
+}
+
+/// The iPad17,3 device profile's [adt.required] keys (userland/config/device-ipad17,3.toml) as the file has them:
+/// the loader's tree must not drift from the boot contract the image is built for.
+fn ipad_required_keys() -> Vec<String> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../userland/config/device-ipad17,3.toml");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut inside = false;
+    let mut keys = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            inside = line == "[adt.required]";
+            continue;
+        }
+        if !inside || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // "key" = "value"
+        if let Some(rest) = line.strip_prefix('"') {
+            if let Some(end) = rest.find('"') {
+                keys.push(rest[..end].to_string());
+            }
+        }
+    }
+    keys
+}
+
+/// A required key is a property of `parent/name` (defaults/vmm-present, chosen/board-id) or a node
+/// (arm-io/wlan, bluetooth).
+fn required_present(t: &Node, key: &str) -> bool {
+    if t.find(key).is_some() {
+        return true;
+    }
+    match key.rsplit_once('/') {
+        Some((node, prop)) => t.find(node).is_some_and(|n| n.get(prop).is_some()),
+        None => t.get(key).is_some(),
+    }
+}
+
+#[test]
+fn machine_ipad_identity_matches_the_device_profile() {
+    let keys = ipad_required_keys();
+    for key in ["chosen/board-id", "chosen/chip-id", "chosen/manifest-object-properties"] {
+        assert!(keys.iter().any(|k| k == key), "device-ipad17,3.toml [adt.required] lost {key}");
+    }
+    let t = machine_ipad().tree().unwrap_or_else(|e| panic!("iPad machine: {e}"));
+    for key in &keys {
+        assert!(required_present(&t, key), "{key} is missing (device-ipad17,3.toml [adt.required])");
+    }
+    // The values the profile names (device.board_id, device.chip_id) and the iPad's other identity answers.
+    let chosen = t.find("chosen").unwrap();
+    assert_eq!(u32_of(chosen, "board-id"), Some(0x0C));
+    assert_eq!(u32_of(chosen, "chip-id"), Some(0x8142));
+    assert_eq!(chosen.get("unique-chip-id").and_then(|p| p.u64()), Some(0x0123_4567_89ab_cdef));
+    assert_eq!(u32_of(chosen, "display-scale"), Some(2));
+    // Present and empty: a node always carries its "name" property, and this one has nothing else.
+    let object = chosen.child("manifest-object-properties").expect("manifest-object-properties");
+    assert!(object.props.iter().all(|p| p.name == b"name") && object.children.is_empty());
+    assert_eq!(str_of(&t, "model"), Some("iPad17,3"));
+    assert_eq!(str_of(&t, "target-type"), Some("J820"));
+    assert_eq!(str_of(t.find("product").unwrap(), "artwork-device-idiom"), Some("pad"));
+    assert!(t.find("baseband").is_none());
+
+    // The S24 Ultra's tree is as it was: no board-id, and the new empty child of /chosen does not enter
+    // identity_hash (it hashes /chosen's own properties), so an existing install keeps its oneios-identity.
+    let plain = machine_default().tree().unwrap();
+    assert!(plain.find("chosen").unwrap().get("board-id").is_none());
+    assert!(plain.find("chosen/manifest-object-properties").is_some());
+    let mut extra = plain.clone();
+    extra.find_mut("chosen").unwrap().add("another-empty-node");
+    assert_eq!(machine::identity_hash(&extra), machine::identity_hash(&plain));
 }
 
 #[test]

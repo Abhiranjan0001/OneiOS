@@ -984,6 +984,9 @@ impl Session {
             machine.target_type = Some("J820".into()); // iPad17,3's board: com.apple.jetsamproperties.J820.plist
             machine.idiom = Some("pad".into());
             machine.island_notch = None;
+            // /chosen board-id: the image's device profile (12, 0x0C, for iPad17,3 / j820ap), which [adt.required]
+            // lists; an image set without one (a bench folder) gets the iPad's.
+            machine.board_id = Some(self.image_set.as_ref().and_then(|s| s.board_id).unwrap_or(0x0C));
         } else {
             machine.model = Some("iPhone18,2".into());
             machine.target_type = Some("V54".into()); // its board: iOS finds com.apple.jetsamproperties.V54.plist by it
