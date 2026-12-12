@@ -23,11 +23,9 @@ proven. A review of the `v0.1.96..v0.1.97` changes in `runtime/ikernel`, the iKe
 
 ### Galaxy S23 heat limits from PR [#402](https://github.com/akshaynexus/OneiOS/pull/402)
 
-- [ ] Add `43aa1630`: `thermal-cap-uclamp-max` 448 to 640 and `thermal-cap-dwell-ms` 120000 to 30000 on the `galaxy-s23`
-  row only. Asked on 2026-12-19, the owner said to queue it here for a later release. It was left out because it
-  relaxes thermal limits: keep the 55 C battery return and its 60% cap, boot it on an S23 and compare `thermal:` and
-  `frame:` lines before the release. Change `runtime/bridges/hw/host_device.rs`, its mirror in `oneios-phone`'s
-  `host.rs` and the [hardware.md](hardware.md) row. Hosted XNU only.
+- [ ] Boot the new limits on an S23 before the next release and compare the `thermal:` and `frame:` lines with 448 /
+  120000. The `galaxy-s23` row now has `thermal-cap-uclamp-max=640` and `thermal-cap-dwell-ms=30000`, the S24 Ultra's
+  values (2026-12-19, host-tested only). The 55 C battery return and its 60% cap are unchanged. Hosted XNU only.
 
 ### Galaxy S24 Ultra ([#415](https://github.com/akshaynexus/OneiOS/issues/415))
 
