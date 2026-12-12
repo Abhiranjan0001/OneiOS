@@ -273,6 +273,7 @@ jobs:
       - name: Install Linux XNU build packages (Clang 21+)
         run: |
           set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             gnupg wget ca-certificates lsb-release \
