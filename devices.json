@@ -313,7 +313,7 @@
         "SM-X710"
       ],
       "name": "galaxy-tab-s9-wifi",
-      "note": "The Galaxy Tab S9 Wi-Fi (SM-X710 / gts9wifi / SM8550) has an experimental hosted-only profile targeting iPadOS 27 (iPad17,3 / j820ap) with S Pen support and KGSL-SVM/2D fallback (no /dev/udmabuf). Boot, display, and return to One UI are unverified on hardware; takeover is not supported.",
+      "note": "The Galaxy Tab S9 Wi-Fi (SM-X710 / gts9wifi / SM8550) has an experimental hosted-only iPadOS 27 profile (iPad17,3 / j820ap). Early bring-up reached the Lock Screen; current packages composite on the CPU. Stable Home Screen use, peripheral support, and return to One UI remain unverified; takeover is not supported.",
       "platforms": [
         "kalama"
       ],

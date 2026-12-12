@@ -1,6 +1,8 @@
 # Galaxy Tab S9 Wi-Fi (SM-X710) — iPadOS 27 experimental port
 
-> **Experimental / host-tested source port only.** Nothing in this profile has been compiled or booted on an `SM-X710` yet.
+> **Experimental.** CI has compiled the hosted iPadOS kernel, Android runtime, and OneOS APK. The branch's 2026-12-12
+> bring-up notes record an early boot to the Lock Screen on an SM-X710. This is not yet a stable port: current runtime
+> packages composite on the CPU, while a stable Home Screen, peripheral support, and return to One UI remain unverified.
 
 This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9wifi`, `SM8550` / `kalama`) with **iPadOS 27** (`iPad17,3` / `j820ap`, builds `24A446` 27.0.1 and `24B156` 27.2.1) instead of iOS.
 
@@ -23,15 +25,25 @@ This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9
   - `profiles/ipados-27.2.1-iPad17,3.toml` (`24B156`)
   - `userland/config/device-ipad17,3.toml`
   - `kernel/unixnu/profiles/os/ipados-27.0.1-24A446/` and `kernel/unixnu/profiles/os/ipados-27.2.1-24B156/`
+- **J820 kernel support:** the `24A446` class layouts, reviewed prelink pairs, stubs, and hosted-driver fixtures are committed under `kernel/prelink/` and `kernel/patches/oneios-hosted/`. The CI workflow verifies a complete `kernel.kc` prelink; [run 48881408087](https://github.com/Abhiranjan0001/OneiOS/actions/runs/48881408087) built the kernel, runtime, and APK successfully.
 
-## Remaining steps to boot on device
+## Current Tab S9 defaults and known limits
+
+- `panel-fallback=2560x1600@120`, `scale=2`, `display-present=window`, and `display-format=rgba16f`. The display helper rotates the landscape guest onto Android's portrait layer space; `touch-rotate=270` and `pen-rotate=270` apply the inverse input mapping.
+- `ram-fit-terms=old` and `ram-gpu-reserve=1024M`, with session headroom selected from the locked/unlocked fit terms. These replace the earlier fit that locked 4096 MiB and was OOM-killed at the Lock Screen.
+- The Tab S9 remains hosted-only. Side keys are never grabbed, and the volume chord remains the way back to One UI.
+- **No iPadOS Metal bundle is packaged yet.** The runtime CI log explicitly reports `no METAL_DIR: no Metal plug-in`, so the current guest composites on the CPU even though the kernel and host GPU transport are present.
+- The early Lock Screen result is not evidence of a stable Home Screen, working touch/S Pen after the latest rotation changes, working audio/Wi-Fi/Bluetooth, or a clean return. Those tests still have to run with the newest package.
+
+## Build and remaining hardware validation
 
 1. On a Linux x86_64 or macOS build host with Rust, NDK, and `xnu-linux-toolchain`:
    - Run host tests (`cargo test` in `tools/oneios-tool`, `runtime/bridges/hw`, `runtime/loader`, and `runtime/xnuhost`, plus `sh scripts/port/test-verify-host.sh`).
-   - Fetch the iPadOS IPSW (`oneios-tool build fetch profiles/ipados-27.0.1-iPad17,3.toml` or `27.2.1`).
-   - Extract `kernelcache.release.ipad17` (`oneios-tool image im4p`) and generate/verify the `j820` kernelcache pins (`kernelcache_sha256` and `early_security_init` for `24B156`, plus `kernel/prelink/*-24A446-j820.json` / `kernel/prelink/pairs-*.json` / `stubs-*.json` / `classes-*.json`; `24A446` `kernelcache_sha256` and `early_security_init` are already pinned from `UniXNU`).
-   - Build the hosted kernel (`oneios-tool build kernel --profile ipados-27.0.1-24A446 --no-prelink` to compile `xnu.macho`, then remove `--no-prelink` once `j820` prelink pins are staged), `xnuhost` runtime, and image set (`oneios-tool build image`), then run `sh scripts/port/verify-host.sh` on the Tab S9 and test a `session-mode=hosted` boot (`gpu=2d` first, then `gpu=auto`).
-2. Verify on hardware (`[U]`):
-   - SurfaceFlinger `1600x2560` vs DRM `2560x1600` orientation alignment and touch/S Pen (`sec_e-pen`) coordinate mapping in landscape and portrait.
-   - KGSL-SVM stability with `ram-gpu-reserve=1024M`, `ram-session-reserve=1536M`, and RCU/softdog headroom.
-   - Audio, Wi-Fi, Bluetooth, backlight (`456` max), and clean in-place return to One UI.
+   - Fetch the small iPadOS kernel inputs with `oneios-tool build fetch --only kernelcache,devicetree,buildmanifest profiles/ipados-27.0.1-iPad17,3.toml`.
+   - Build the fully prelinked hosted kernel with `oneios-tool build kernel --profile ipados-27.0.1-24A446 --out tab-s9`, then build the runtime and iPadOS image set. The `tab-s9-ipados` GitHub Actions workflow performs these checks and produces the runtime/APK artifacts without distributing Apple firmware.
+2. Install the newest artifacts on the rooted SM-X710 and retest the current fixes:
+   - Reach the Lock Screen and Home Screen without the earlier zram/OOM failure.
+   - Verify `2560x1600` landscape output, `window` presentation, half-float frames, and touch/S Pen coordinates in both orientations.
+   - Hold Volume Up + Volume Down and confirm an in-place return to One UI, including after a forced xnuhost stop.
+3. Verify KGSL-SVM stability with `ram-gpu-reserve=1024M` and the automatic session reserve, then test audio, Wi-Fi, Bluetooth, backlight (`456` maximum), sensors, and clean restoration of every Android service.
+4. Build and package an `iPad17,3 24A446` Metal bundle before claiming accelerated composition. Do not reuse an `iPhone18,2` bundle: its `oneios-target` and shared-cache addresses are different.

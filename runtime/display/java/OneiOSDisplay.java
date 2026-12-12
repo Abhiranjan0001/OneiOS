@@ -55,7 +55,7 @@ public final class OneiOSDisplay {
         System.exit(code);
     }
 
-    private static String usage() {
+    private static int usage() {
         log("usage: oneios-display (--session DIR | --socket PATH) [--takeover] [--wait SECONDS] [--logical WxH]"
             + " [--hz N] [--format bgra|rgbx] [--dataspace auto|unknown|srgb|p3|scrgb|scrgb-linear] [--rotate auto|0|90|180|270] [--no-projection] [--no-direct]");
         return 2;
