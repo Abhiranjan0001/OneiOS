@@ -305,7 +305,6 @@
         "gts9wifi"
       ],
       "images": [
-        "ipados-24B156",
         "ipados-24A446"
       ],
       "label": "Galaxy Tab S9 Wi-Fi (SM-X710, SM8550)",
@@ -313,7 +312,7 @@
         "SM-X710"
       ],
       "name": "galaxy-tab-s9-wifi",
-      "note": "The Galaxy Tab S9 Wi-Fi (SM-X710 / gts9wifi / SM8550) has an experimental hosted-only iPadOS 27 profile (iPad17,3 / j820ap). Early bring-up reached the Lock Screen; current packages composite on the CPU. Stable Home Screen use, peripheral support, and return to One UI remain unverified; takeover is not supported.",
+      "note": "The Galaxy Tab S9 Wi-Fi (SM-X710 / gts9wifi / SM8550) has an experimental hosted-only iPadOS 27.0.1 profile (iPad17,3 / j820ap). Early bring-up reached the Lock Screen; current packages composite on the CPU. Stable Home Screen use, peripheral support, and return to One UI remain unverified; takeover is not supported.",
       "platforms": [
         "kalama"
       ],

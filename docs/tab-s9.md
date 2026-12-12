@@ -4,7 +4,7 @@
 > bring-up notes record an early boot to the Lock Screen on an SM-X710. This is not yet a stable port: current runtime
 > packages composite on the CPU, while a stable Home Screen, peripheral support, and return to One UI remain unverified.
 
-This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9wifi`, `SM8550` / `kalama`) with **iPadOS 27** (`iPad17,3` / `j820ap`, builds `24A446` 27.0.1 and `24B156` 27.2.1) instead of iOS.
+This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9wifi`, `SM8550` / `kalama`) with **iPadOS 27.0.1** (`iPad17,3` / `j820ap`, build `24A446`) instead of iOS. A 27.2.1 (`24B156`) profile exists as unfinished groundwork, but it is not currently buildable end-to-end or offered by the app/CI.
 
 ## Host hardware facts (`[F]`, from live SM-X710 root dump, 2026-12-11)
 
@@ -21,8 +21,8 @@ This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9
 
 - **Guest identity:** `iPad17,3` (`J820` / `J820AP`, `chip_id=0x8142`, `board_id=0x0C`), `artwork-device-idiom="pad"`, no Dynamic Island (`island-notch-location` omitted), `@2x` UI scale (`1280x800` points at `2560x1600`, or `800x1280` points if portrait).
 - **Profiles:**
-  - `profiles/ipados-27.0.1-iPad17,3.toml` (`24A446`)
-  - `profiles/ipados-27.2.1-iPad17,3.toml` (`24B156`)
+  - `profiles/ipados-27.0.1-iPad17,3.toml` (`24A446`, the supported target)
+  - `profiles/ipados-27.2.1-iPad17,3.toml` (`24B156`, incomplete: its J820 security pins, class/prelink records, runtime kb key, and app choice are not finished)
   - `userland/config/device-ipad17,3.toml`
   - `kernel/unixnu/profiles/os/ipados-27.0.1-24A446/` and `kernel/unixnu/profiles/os/ipados-27.2.1-24B156/`
 - **J820 kernel support:** the `24A446` class layouts, reviewed prelink pairs, stubs, and hosted-driver fixtures are committed under `kernel/prelink/` and `kernel/patches/oneios-hosted/`. The CI workflow verifies a complete `kernel.kc` prelink; [run 48881408087](https://github.com/Abhiranjan0001/OneiOS/actions/runs/48881408087) built the kernel, runtime, and APK successfully.
