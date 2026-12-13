@@ -312,7 +312,7 @@
         "SM-X710"
       ],
       "name": "galaxy-tab-s9-wifi",
-      "note": "The Galaxy Tab S9 Wi-Fi (SM-X710 / gts9wifi / SM8550) has an experimental hosted-only iPadOS 27.0.1 profile (iPad17,3 / j820ap). Early bring-up reached the Lock Screen; current packages composite on the CPU. Stable Home Screen use, peripheral support, and return to One UI remain unverified; takeover is not supported.",
+      "note": "The Galaxy Tab S9 Wi-Fi (SM-X710 / gts9wifi / SM8550) has an experimental hosted-only iPadOS 27.0.1 profile (iPad17,3 / j820ap). Session 7 loaded the Metal add-on and KGSL-SVM renderer, but Home Screen pacing still fell below 1 frame/s with multi-second touch delays. Stable use, peripheral support, and return to One UI need further validation; takeover is not supported.",
       "platforms": [
         "kalama"
       ],
