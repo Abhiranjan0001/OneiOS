@@ -117,7 +117,7 @@ jobs:
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: '0.99.3-tabs9-metal'
+      VERSION: '0.99.3-tabs9metal'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       SETUP_QEMU: '0'
