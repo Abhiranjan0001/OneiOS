@@ -55,8 +55,8 @@ To rebuild from source or validate the rest of the port, follow the steps below.
    - Verify `2560x1600` landscape output, `window` presentation, half-float frames, and touch/S Pen coordinates in both orientations.
    - Hold Volume Up + Volume Down and confirm an in-place return to One UI, including after a forced xnuhost stop.
 3. Verify KGSL-SVM stability with `ram-gpu-reserve=1024M` and the automatic session reserve, then test audio, Wi-Fi, Bluetooth, backlight (`456` maximum), sensors, and clean restoration of every Android service.
-4. Build the Metal add-on with `oneios-tool build guest metal --device iPad17,3 --build 24A446` on macOS. If
-   `metal-plugin` is registered in Actions and has an `xcode-27` runner, it can build the same target `iPad17,3 24A446`.
+4. Build the Metal add-on with `oneios-tool build guest metal --device iPad17,3 --build 24A446` on macOS. The
+   `tab-s9-metal` branch workflow invokes `metal-plugin` with the same target on an `xcode-27` runner.
    The iPad target builds the Metal bundle and its add-on. The workflow builds the capture plug-in for the iPhone target only. On a rooted test tablet in One UI,
    stage the matching `NativeAdrenoMetal.gpuaddon` with `oneios-tool phone addon FILE`. Keep its `.cdhashes` beside it.
    Confirm the guest loads the iPad bundle and compare `frame:` timing with the CPU-composited run. Use

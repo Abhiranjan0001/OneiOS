@@ -1,0 +1,15 @@
+name: tab-s9-metal
+
+on:
+  push:
+    branches:
+      - tab-s9-metal
+
+permissions:
+  contents: read
+
+jobs:
+  ipad-metal:
+    uses: ./.github/workflows/metal-plugin.yml
+    with:
+      target: 'iPad17,3 24A446'
