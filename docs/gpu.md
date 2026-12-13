@@ -906,6 +906,15 @@ At start the log line is `gpu: kgsl-svm: guards at GPU addresses read with no BO
 [0x77a500000, +1024 KiB)`. What reads these addresses (and what then uses the zeros) is still not known.
 Host tests: `guards_cover_known_fault_addresses_yield_to_bos_and_come_back`, `a_fault_gets_a_guard_in_a_window_free_of_bos`.
 
+**Reused GPU addresses on KGSL SVM (S23, `0x43050a00`).**
+- The guest can give the address of a BO it has not released yet to a new BO. KGSL still held the range, so the
+  new BO could be left without GPU memory and the context's submits refused. The renderer now flushes the context,
+  writes the old BO back and unmaps it: `gpu: kgsl-svm: va-reuse N: context C: res R unmapped, ...`.
+- Lasting diagnostics: `va-diag` names the holders of an address a BO could not get (first 100 failures);
+  `sync-diag` (10 s) gives the sync pool's lock waits, busy time and CPU time.
+- Tested: host tests. On an S23 `SM-S911U1`, iOS `24B156`, `va-reuse` fired twice in a session of about 380 s with
+  no `has no GPU memory` line and no backboardd exit. Sessions of 15 minutes or more are not tested.
+
 ### 2.5 One frame end to end, and the way to 120 fps (fix-fps-scheduler-migration, 2026-11-23)
 
 At 120 Hz a frame has 8.3 ms. The numbers below are from the phone's boot of 2026-11-23 03:28 (main `b99dcfe` with
