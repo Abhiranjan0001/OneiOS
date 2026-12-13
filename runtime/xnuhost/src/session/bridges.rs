@@ -75,7 +75,19 @@ fn place(tid: i32, vcpu: usize) {
     let Some(p) = PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()) else { return };
     let mask = place_mask(p, vcpu);
     if let Err(e) = bcpu::set_affinity(tid, mask) {
-        if tid == 0 {
+        // The single core can be isolated by Qualcomm core_ctl (EINVAL): fall back to the plan's whole mask.
+        let wide = p.plan.v[vcpu].affinity();
+        if wide != 0 && wide != mask && bcpu::set_affinity(tid, wide).is_ok() {
+            if tid == 0 {
+                logi!(
+                    "cpu: vCPU {} on host CPUs {:#x}: {} -> placed on the cluster mask {:#x} instead",
+                    vcpu,
+                    mask,
+                    xh_core::sys::error_text(&e),
+                    wide
+                );
+            }
+        } else if tid == 0 {
             loge!("cpu: vCPU {} on host CPUs {:#x}: {}", vcpu, mask, xh_core::sys::error_text(&e));
         }
     }
