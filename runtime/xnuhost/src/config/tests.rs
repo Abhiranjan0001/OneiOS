@@ -1790,12 +1790,12 @@ fn host_device() {
     c.hw = HwSettings::default();
     assert_eq!(c, off);
     // Galaxy Tab S9 Wi-Fi: landscape 2560x1600@60 @2x with 270 deg touch/pen rotation, window present,
-    // half-float frames for iPad17,3 RGhA swaps, and old fit terms with 1024M GPU reserve.
+    // half-float frames for iPad17,3 RGhA swaps, and task-aware fit terms with 1024M GPU reserve.
     let tabs9_props = host_props(&dir, "tabs9", "SM-X710", "SM8550");
     let tabs9 = rig.finish(Some(&tabs9_props), None, None).unwrap();
     assert!(tabs9.host == find("galaxy-tab-s9-wifi"));
     assert!(!tabs9.display_present_ahb && tabs9.display_format == DisplayFormat::Rgba16f);
-    assert!(tabs9.ram_fit_terms_old && tabs9.ram_gpu_reserve == 1024 << 20);
+    assert!(!tabs9.ram_fit_terms_old && tabs9.ram_gpu_reserve == 1024 << 20);
     assert_eq!((tabs9.width, tabs9.height, tabs9.scale, tabs9.hz), (2560, 1600, 2, 60));
     assert_eq!((tabs9.touch_rotate, tabs9.pen_rotate), (TouchRotate::R270, PenRotate::R270));
     let tabs9_over = rig

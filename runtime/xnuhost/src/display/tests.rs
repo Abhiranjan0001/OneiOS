@@ -131,8 +131,6 @@ fn half_float_uses_the_frame_memfd() {
         xhd::send_panel(fd.as_fd(), DW, DH, 60, PANEL_DIRECT).unwrap();
         let frame = xhd::recv_hello(fd.as_fd(), 3000).unwrap();
         assert_eq!(frame.format, pixels::RGBA16F);
-        let display = get().unwrap();
-        assert!(!display.direct_enabled);
         assert!(!direct());
     });
 }

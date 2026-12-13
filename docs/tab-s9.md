@@ -30,7 +30,7 @@ This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9
 ## Current Tab S9 defaults and known limits
 
 - `panel-fallback=2560x1600@60`, `scale=2`, `display-present=window`, and `display-format=rgba16f`. The 60 Hz guest default reduces display work during bring-up. Set `hz=120` in the session configuration to restore 120 Hz. The display helper rotates the landscape guest onto Android's portrait layer space; `touch-rotate=270` and `pen-rotate=270` apply the inverse input mapping.
-- `ram-fit-terms=old` and `ram-gpu-reserve=1024M`, with session headroom selected from the locked/unlocked fit terms. These replace the earlier fit that locked 4096 MiB and was OOM-killed at the Lock Screen.
+- Task-aware `ram=auto` fitting with `ram-gpu-reserve=1024M`. The Dec 13 log showed the previous fit locking 3328 MiB while host MemAvailable fell to 573 MiB, with ~1 GiB KGSL usage and heavy task trimming. The new fit reserves for guest processes' host page tables and kernel memory; confirm its selected RAM and responsiveness on hardware.
 - The Tab S9 remains hosted-only. Hold both volume buttons for three seconds to request an in-place return to One UI.
   The switch script arms the host-side key readers before the guest starts.
 - **Metal is built into the Tab S9 runtime archive starting with `0.99.3-tabs9-metal`.** The workflow builds the verified `iPad17,3 24A446` sidecar and checks that the runtime contains it. Import the runtime through OneOS to update the existing image. The runtime checks both product and build when selecting its packaged add-on.

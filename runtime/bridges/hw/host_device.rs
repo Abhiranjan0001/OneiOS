@@ -658,9 +658,9 @@ static TABLE: [HostDevice; 14] = [
     //   buffer mode renders (validated via displayctl).
     // - display-format=rgba16f: iPad17,3 backboardd swaps half-float RGhA surfaces; without oneios-display-wide=1,
     //   OneiOSDisplay narrows them into boot_framebuffer, which never triggers session/ready and starves display.sock.
-    // - ram-fit-terms=old, ram-gpu-reserve=1024M, ram-session-reserve=768M: on 8 GiB RAM (MemTotal 7213 MiB,
-    //   MemAvailable ~5532 MiB after display connect), 256M locked 4096 MiB and triggered 46 MB/s zram thrashing + OOM
-    //   SIGKILL at Lock Screen; 1024M fits 3328 MiB cleanly with headroom for KGSL-SVM + page tables + One UI.
+    // - ram-fit-terms=tasks, ram-gpu-reserve=1024M: keep allowance for the many guest processes' page tables and
+    //   kernel memory. The 2026-12-13 session hit 573 MiB MemAvailable with 3328 MiB locked, ~1 GiB KGSL usage, and
+    //   heavy task trimming; old terms fit more guest RAM but undercount this host-side task cost.
     // - Landscape 2560x1600@60 @2x (1280x800 pt): cap guest refresh during bring-up to reduce compositor work.
     //   The hardware supports 120 Hz, and an explicit hz=120 can restore it. Touch and pen rotate 270 deg CW
     //   onto the landscape frame while OneiOSDisplay rotates the layer 90 deg CW onto the 1600x2560 portrait panel.
@@ -686,7 +686,6 @@ static TABLE: [HostDevice; 14] = [
             "encoder=auto",
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
-            "ram-fit-terms=old",
             "ram-gpu-reserve=1024M",
             "sensors-hz=20",
             "session-mode=hosted",
