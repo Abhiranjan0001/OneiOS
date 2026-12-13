@@ -658,9 +658,10 @@ static TABLE: [HostDevice; 14] = [
     //   buffer mode renders (validated via displayctl).
     // - display-format=rgba16f: iPad17,3 backboardd swaps half-float RGhA surfaces; without oneios-display-wide=1,
     //   OneiOSDisplay narrows them into boot_framebuffer, which never triggers session/ready and starves display.sock.
-    // - ram-fit-terms=tasks, ram-gpu-reserve=1024M: keep allowance for the many guest processes' page tables and
-    //   kernel memory. The 2026-12-13 session hit 573 MiB MemAvailable with 3328 MiB locked, ~1 GiB KGSL usage, and
-    //   heavy task trimming; old terms fit more guest RAM but undercount this host-side task cost.
+    // - ram-fit-terms=tasks, ram-gpu-reserve=896M: reserve for task tables plus the observed KGSL-SVM working set.
+    //   Session 7 peaked at 815 MiB KGSL; with 1024M reserved, refreshed ram=auto chose 1792 MiB and iPadOS ended
+    //   with 109 MiB available and 99 jetsam kills. 896M targets the next 256 MiB RAM step while the same session's
+    //   host MemAvailable stayed above 2.2 GiB. Recheck both margins on the next boot.
     // - Landscape 2560x1600@60 @2x (1280x800 pt): cap guest refresh during bring-up to reduce compositor work.
     //   The hardware supports 120 Hz, and an explicit hz=120 can restore it. Touch and pen rotate 270 deg CW
     //   onto the landscape frame while OneiOSDisplay rotates the layer 90 deg CW onto the 1600x2560 portrait panel.
@@ -686,7 +687,7 @@ static TABLE: [HostDevice; 14] = [
             "encoder=auto",
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
-            "ram-gpu-reserve=1024M",
+            "ram-gpu-reserve=896M",
             "sensors-hz=20",
             "session-mode=hosted",
             "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices,com.apple.biomed,com.apple.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",

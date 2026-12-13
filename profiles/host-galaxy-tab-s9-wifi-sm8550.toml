@@ -38,7 +38,7 @@ usable_gb = 7.04
 
 [gpu]
 # [F] /dev/kgsl-3d0 and /dev/dri/card0+renderD128 present; /dev/udmabuf absent; /dev/gunyah present; /dev/kvm absent.
-# Without /dev/udmabuf, gpu=auto selects KGSL-SVM (with ram-gpu-reserve=1024M) or 2D fallback.
+# Without /dev/udmabuf, gpu=auto selects KGSL-SVM (with ram-gpu-reserve=896M) or 2D fallback.
 chip_name = "Adreno 740"
 kgsl_device = "/dev/kgsl-3d0"
 dri_device = "/dev/dri/card0+renderD128"
