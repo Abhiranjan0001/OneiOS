@@ -78,7 +78,7 @@ Check the **model number and chipset**, not just the phone name. A device profil
 | [Galaxy S23](docs/s23.md) (`SM-S911B`) | 27 target | Profile only. No hardware boot confirmed. This is the base S23, not the S23+ or Ultra. |
 | [Galaxy S22+ (Snapdragon)](docs/s22.md) (`SM-S906*` / `g0q` / `SM8450`) | 27 target | Experimental hosted-only profile. No hardware boot confirmed; Exynos not covered. |
 | [Galaxy Z Flip6](docs/flip6.md) (`SM-F741B`) | 27 target | Profile only. Main screen targeted; no confirmed boot or cover-screen support. |
-| [Galaxy Tab S9 Wi-Fi](docs/tab-s9.md) (`SM-X710`) | 27.0.1 (iPadOS) | Experimental hosted-only iPadOS 27 port (`iPad17,3` / `j820ap`). Early bring-up reached the Lock Screen; current packages composite on the CPU. Stable Home Screen use and return to One UI remain unverified. The 27.2.1 profile is incomplete and is not offered. |
+| [Galaxy Tab S9 Wi-Fi](docs/tab-s9.md) (`SM-X710`) | 27.0.1 (iPadOS) | Experimental hosted-only iPadOS port (`iPad17,3` / `j820ap`). The owner reached a very slow Home Screen. The in-place return still needs hardware verification. |
 
 <details>
 <summary>Detailed tracker results and port credits</summary>

@@ -1,8 +1,8 @@
 # Galaxy Tab S9 Wi-Fi (SM-X710) — iPadOS 27 experimental port
 
-> **Experimental.** CI has compiled the hosted iPadOS kernel, Android runtime, and OneOS APK. The branch's 2026-12-12
-> bring-up notes record an early boot to the Lock Screen on an SM-X710. This is not yet a stable port: current runtime
-> packages composite on the CPU, while a stable Home Screen, peripheral support, and return to One UI remain unverified.
+> **Experimental.** The SM-X710 owner reported reaching the iPadOS Home Screen on 2026-12-13 with the artifacts from
+> [run 49022416449](https://github.com/Abhiranjan0001/OneiOS/actions/runs/49022416449). The session was very slow. The
+> tablet drained its battery and booted One UI after charging. An in-place return is still unverified.
 
 This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9wifi`, `SM8550` / `kalama`) with **iPadOS 27.0.1** (`iPad17,3` / `j820ap`, build `24A446`) instead of iOS. A 27.2.1 (`24B156`) profile exists as unfinished groundwork, but it is not currently buildable end-to-end or offered by the app/CI.
 
@@ -31,19 +31,43 @@ This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9
 
 - `panel-fallback=2560x1600@120`, `scale=2`, `display-present=window`, and `display-format=rgba16f`. The display helper rotates the landscape guest onto Android's portrait layer space; `touch-rotate=270` and `pen-rotate=270` apply the inverse input mapping.
 - `ram-fit-terms=old` and `ram-gpu-reserve=1024M`, with session headroom selected from the locked/unlocked fit terms. These replace the earlier fit that locked 4096 MiB and was OOM-killed at the Lock Screen.
-- The Tab S9 remains hosted-only. Side keys are never grabbed, and the volume chord remains the way back to One UI.
-- **No iPadOS Metal bundle is packaged yet.** The runtime CI log explicitly reports `no METAL_DIR: no Metal plug-in`, so the current guest composites on the CPU even though the kernel and host GPU transport are present.
-- The early Lock Screen result is not evidence of a stable Home Screen, working touch/S Pen after the latest rotation changes, working audio/Wi-Fi/Bluetooth, or a clean return. Those tests still have to run with the newest package.
+- The Tab S9 remains hosted-only. Hold both volume buttons for three seconds to request an in-place return to One UI.
+  The switch script arms the host-side key readers before the guest starts.
+- **No iPadOS Metal bundle is packaged yet.** The session log shows that the release seed supplied an `iPhone18,2 24A446` boot add-on. The previous runtime matched only `24A446` and loaded that bundle on the iPad guest. KGSL-SVM submitted GPU work, while frame samples often showed zero GPU fences and roughly 4–10 guest frames per second. The display helper also fell back to xnuhost's half-float frame copies. The new runtime checks both the product and build before using a packaged add-on.
+- Stable Home Screen use, touch and S Pen after the latest rotation changes, audio, Wi-Fi, Bluetooth, and a clean return still need hardware verification.
 
 ## Build and remaining hardware validation
+
+For a first retest, use the APK and runtime from the same successful `tab-s9-ipados` run. [Run 49106124553](https://github.com/Abhiranjan0001/OneiOS/actions/runs/49106124553) includes the J820 device-tree fixes and passed the host tests, kernel prelink, runtime packaging, and APK build.
+
+1. Extract the two Actions artifacts named `oneos-apk` and `oneios-runtime-24A446`. Install the `*-tabs9-debug.apk` on the rooted SM-X710 and copy `oneios-runtime-*-tabs9-arm64.tar.zst` to the tablet as an archive.
+2. Open the OneiOS setup page in OneOS. Choose **Use a runtime file I have** and select the Tab S9 archive. The app's upstream runtime download is for the upstream releases. The Tab S9 runtime supplies the `24A446J820` kernel and `iPad17,3` profile.
+3. Choose the on-device image build and select **iPadOS 27.0.1 (24A446)**. OneOS downloads the Apple files and builds the image locally. After the setup checks pass, start the hosted session and verify the Lock Screen, Home Screen, and volume-chord return to One UI.
+
+To rebuild from source or validate the rest of the port, follow the steps below.
 
 1. On a Linux x86_64 or macOS build host with Rust, NDK, and `xnu-linux-toolchain`:
    - Run host tests (`cargo test` in `tools/oneios-tool`, `runtime/bridges/hw`, `runtime/loader`, and `runtime/xnuhost`, plus `sh scripts/port/test-verify-host.sh`).
    - Fetch the small iPadOS kernel inputs with `oneios-tool build fetch --only kernelcache,devicetree,buildmanifest profiles/ipados-27.0.1-iPad17,3.toml`.
-   - Build the fully prelinked hosted kernel with `oneios-tool build kernel --profile ipados-27.0.1-24A446 --out tab-s9`, then build the runtime and iPadOS image set. The `tab-s9-ipados` GitHub Actions workflow performs these checks and produces the runtime/APK artifacts without distributing Apple firmware.
+   - Build the fully prelinked hosted kernel with `oneios-tool build kernel --profile ipados-27.0.1-24A446 --out tab-s9`, then build the runtime and iPadOS image set. The `tab-s9-ipados` GitHub Actions workflow builds and checks the kernel and produces the runtime/APK artifacts without distributing Apple firmware. Enable both `build_kernel` and `build_runtime` when requesting a runtime artifact manually. The APK job uses the OneOS commit pinned by the branch.
 2. Install the newest artifacts on the rooted SM-X710 and retest the current fixes:
    - Reach the Lock Screen and Home Screen without the earlier zram/OOM failure.
    - Verify `2560x1600` landscape output, `window` presentation, half-float frames, and touch/S Pen coordinates in both orientations.
    - Hold Volume Up + Volume Down and confirm an in-place return to One UI, including after a forced xnuhost stop.
 3. Verify KGSL-SVM stability with `ram-gpu-reserve=1024M` and the automatic session reserve, then test audio, Wi-Fi, Bluetooth, backlight (`456` maximum), sensors, and clean restoration of every Android service.
-4. Build and package an `iPad17,3 24A446` Metal bundle before claiming accelerated composition. Do not reuse an `iPhone18,2` bundle: its `oneios-target` and shared-cache addresses are different.
+4. Build the Metal add-on with `oneios-tool build guest metal --device iPad17,3 --build 24A446` on macOS. If
+   `metal-plugin` is registered in Actions and has an `xcode-27` runner, it can build the same target `iPad17,3 24A446`.
+   The iPad target builds the Metal bundle and its add-on. The workflow builds the capture plug-in for the iPhone target only. On a rooted test tablet in One UI,
+   stage the matching `NativeAdrenoMetal.gpuaddon` with `oneios-tool phone addon FILE`. Keep its `.cdhashes` beside it.
+   Confirm the guest loads the iPad bundle and compare `frame:` timing with the CPU-composited run. Use
+   `oneios-tool phone addon --remove` to remove the staged add-on for the next boot.
+
+If the iPadOS UI is unresponsive and USB ADB still works, `oneios-tool phone return` requests an in-place return from the host. Save the previous run's logs before starting another session.
+
+```sh
+oneios-tool phone log --file return --tail 120
+oneios-tool phone log --file outcome
+oneios-tool phone log --file display --tail 60
+```
+
+The return log shows whether the watcher saw the request, stopped xnuhost, and reached the One UI restoration checks.

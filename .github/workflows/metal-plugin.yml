@@ -3,7 +3,7 @@
 # stubs; the plug-in's shared-cache addresses come from userland/metal/hooks/<product>-<build>.json, which
 # is committed). This is reusable by the runtime workflow; it can also be run manually for a stageable artifact.
 #
-#   Actions -> metal-plugin -> Run workflow, target "iPhone18,2 24A446"
+#   Actions -> metal-plugin -> Run workflow, target "iPhone18,2 24A446" or "iPad17,3 24A446"
 #
 # What it builds, and why the flags: docs/gpu.md section 7, userland/metal/build.sh. The bundle's
 # oneios-target must be the guest's (the image set's build id), or `oneios-tool image tweaks` will not
@@ -129,6 +129,7 @@ jobs:
           cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
           tools/oneios-tool/target/release/oneios-tool build guest metal --device "${ONEIOS_METAL_TARGET%% *}" --build "${ONEIOS_METAL_TARGET##* }" --out out/userland 2>&1 | tee metal-build.log
       - name: Build the capture plug-in for the same guest runtime
+        if: startsWith(inputs.target, 'iPhone18,2 ')
         timeout-minutes: 10
         env:
           ONEIOS_METAL_TARGET: ${{ inputs.target }}
@@ -145,7 +146,9 @@ jobs:
           check=out/userland/NativeAdrenoMetal.check.txt
           runtime=out/userland/NativeAdrenoMetal.runtime
           camera=out/userland/camera/H9ISP.mediacapture
-          for file in "$bundle/NativeAdrenoMetal" "$bundle/libvulkan_freedreno.dylib" "$bundle/oneios-target" "$addon" "$cdhashes" "$record" "$check" "$runtime" "$camera"; do
+          outputs=("$addon" "$cdhashes" "$record" "$check" "$runtime")
+          case "$ONEIOS_METAL_TARGET" in 'iPhone18,2 '*) outputs+=("$camera") ;; esac
+          for file in "$bundle/NativeAdrenoMetal" "$bundle/libvulkan_freedreno.dylib" "$bundle/oneios-target" "${outputs[@]}"; do
             [ -s "$file" ] || { echo "::error::Required Metal build output is missing or empty: $file"; exit 1; }
           done
           [ "$(cat "$bundle/oneios-target")" = "$ONEIOS_METAL_TARGET" ] || { echo "::error::Bundle target does not match $ONEIOS_METAL_TARGET"; exit 1; }
@@ -155,13 +158,14 @@ jobs:
           grep -Fq 'ios macho-check passed' "$record" || { echo "::error::Build record does not confirm the Mach-O check"; exit 1; }
           manifest=out/userland/NativeAdrenoMetal.sha256
           find "$bundle" -type f -print0 | xargs -0 shasum -a 256 > "$manifest"
-          shasum -a 256 "$addon" "$cdhashes" "$record" "$check" "$runtime" "$camera" >> "$manifest"
+          shasum -a 256 "${outputs[@]}" >> "$manifest"
           cat "$manifest"
           {
             echo "### Metal plug-in outputs verified"
             echo "- Target: \`$ONEIOS_METAL_TARGET\`"
-            echo "- Bridge runtime: \`$(cat "$runtime")\` (required S24 Ultra runtime)"
-            echo "- Bundle, arm64e binaries, Mach-O check, build record, capture plug-in, NGPUADD2 sidecar, and its phone-staging CDHashes are present."
+            echo "- Bridge runtime: \`$(cat "$runtime")\`"
+            echo "- Bundle, arm64e binaries, Mach-O check, build record, NGPUADD2 sidecar, and its phone-staging CDHashes are present."
+            case "$ONEIOS_METAL_TARGET" in 'iPhone18,2 '*) echo "- Capture plug-in is present." ;; esac
             echo "- SHA-256 manifest: \`out/userland/NativeAdrenoMetal.sha256\`"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: What was built
