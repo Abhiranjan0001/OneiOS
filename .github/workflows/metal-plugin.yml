@@ -127,7 +127,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
-          tools/oneios-tool/target/release/oneios-tool build guest metal --build "${ONEIOS_METAL_TARGET##* }" --out out/userland 2>&1 | tee metal-build.log
+          tools/oneios-tool/target/release/oneios-tool build guest metal --device "${ONEIOS_METAL_TARGET%% *}" --build "${ONEIOS_METAL_TARGET##* }" --out out/userland 2>&1 | tee metal-build.log
       - name: Build the capture plug-in for the same guest runtime
         timeout-minutes: 10
         env:

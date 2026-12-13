@@ -43,16 +43,39 @@ impl Build {
         }
     }
 
-    fn target(self) -> String {
-        format!("iPhone18,2 {}", self.id())
+    fn target(self, device: Device) -> String {
+        format!("{} {}", device.name(), self.id())
+    }
+}
+
+/// The guest product a kit is built for: its `oneios-target` names it, and `stage` reads
+/// `userland/metal/hooks/<product>-<build>.json` for its shared cache. iPhone18,2 is the S24 Ultra's (and the
+/// default every existing caller gets); iPad17,3 is the Tab S9's iPadOS guest.
+#[derive(Clone, Copy, ValueEnum)]
+enum Device {
+    #[value(name = "iPhone18,2")]
+    IPhone182,
+    #[value(name = "iPad17,3")]
+    IPad173,
+}
+
+impl Device {
+    fn name(self) -> &'static str {
+        match self {
+            Self::IPhone182 => "iPhone18,2",
+            Self::IPad173 => "iPad17,3",
+        }
     }
 }
 
 #[derive(Args)]
 struct GuestOutput {
-    /// Target iPhone18,2 firmware build.
+    /// Target firmware build.
     #[arg(long, value_enum, default_value = "24B156")]
     build: Build,
+    /// Guest product the kit is for: its oneios-target (default: the S24 Ultra's iPhone18,2).
+    #[arg(long, value_enum, default_value = "iPhone18,2")]
+    device: Device,
     /// Directory for generated guest components.
     #[arg(long)]
     out: Option<PathBuf>,
@@ -210,8 +233,12 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         }
     };
     let build = settings.build;
-    let (runtime, suffix) = if settings.no_metal_rt { ("624bab3", "-legacy") } else { ("rt", "") };
-    let out = settings.out.clone().unwrap_or_else(|| root.join("out").join(format!("guest-{}{suffix}", build.id())));
+    let device = settings.device;
+    let (runtime, legacy) = if settings.no_metal_rt { ("624bab3", true) } else { ("rt", false) };
+    let out = settings
+        .out
+        .clone()
+        .unwrap_or_else(|| root.join("out").join(oneios_common::guest_kit_dir(device.name(), build.id(), legacy)));
     fs::create_dir_all(&out)?;
     let out = out.canonicalize()?;
     let camera = match &action {
@@ -234,7 +261,7 @@ fn execute(root: &Path, action: Action) -> Result<()> {
             root,
             &metal_build::BuildOptions {
                 out: &out,
-                target: &build.target(),
+                target: &build.target(device),
                 runtime,
                 components: &components,
                 work,
@@ -245,7 +272,7 @@ fn execute(root: &Path, action: Action) -> Result<()> {
             || components.is_empty()
             || components.contains(&metal_build::Component::Finish)
         {
-            check_metal_target(&bundle, build, runtime)?;
+            check_metal_target(&bundle, build, device, runtime)?;
         }
     }
     let with_camera = match &action {
@@ -295,7 +322,7 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     }
     if matches!(action, Action::All(_) | Action::Addon(_)) {
         job::step("guest addon");
-        check_metal_target(&bundle, build, runtime)?;
+        check_metal_target(&bundle, build, device, runtime)?;
         metal::addon_with(
             &out.join("kernel.kc.gpuaddon"),
             Some(&bundle),
@@ -310,10 +337,10 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     Ok(())
 }
 
-fn check_metal_target(bundle: &Path, build: Build, runtime: &str) -> Result<()> {
+fn check_metal_target(bundle: &Path, build: Build, device: Device, runtime: &str) -> Result<()> {
     let marker = bundle.join("oneios-target");
     let actual = fs::read_to_string(&marker).map_err(|err| format!("read {}: {err}", marker.display()))?;
-    let expected = build.target();
+    let expected = build.target(device);
     if actual.trim() != expected {
         return Err(format!("{} targets {}, expected {expected}", bundle.display(), actual.trim()).into());
     }

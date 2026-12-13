@@ -1812,18 +1812,19 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
     let mut tweak = repo_for_tweaks.as_deref().map(Tweak::from_repo).unwrap_or_default();
     if let Some((repo, p)) = repo_for_tweaks.as_deref().zip(host_profile.as_ref()) {
         let build = p.var("P_BUILD");
-        if p.var("P_DEVICE") == "iPhone18,2" {
-            // This is the default output of `oneios-tool build guest all`. Keep the older
-            // checkout layout as a fallback for callers with a previously built bundle.
-            let guest = Path::new(repo).join("out").join(format!("guest-{build}"));
-            let metal = guest.join("NativeAdrenoMetal.bundle");
-            let camera = guest.join("camera/H9ISP.mediacapture");
-            if metal.is_dir() {
-                tweak.metal_plugin = Some(metal.to_string_lossy().into_owned());
-            }
-            if camera.is_dir() {
-                tweak.camera_plugin = Some(camera.to_string_lossy().into_owned());
-            }
+        // This is the default output of `oneios-tool build guest all`: `out/guest-<build>` for the S24 Ultra's
+        // iPhone18,2, `out/guest-<device>-<build>` for another guest product (the Tab S9's iPad17,3), so one
+        // build's two kits never overwrite each other. A bundle is placed only when its `oneios-target` names
+        // this image's guest (roottweak checks that).
+        let guest = Path::new(repo).join("out").join(oneios_common::guest_kit_dir(p.var("P_DEVICE"), build, false));
+        let metal = guest.join("NativeAdrenoMetal.bundle");
+        if metal.is_dir() {
+            tweak.metal_plugin = Some(metal.to_string_lossy().into_owned());
+        }
+        // The capture plug-in is the iPhone18,2 guest's only: an iPadOS image takes it from --camera-plugin.
+        let camera = guest.join("camera/H9ISP.mediacapture");
+        if p.var("P_DEVICE") == "iPhone18,2" && camera.is_dir() {
+            tweak.camera_plugin = Some(camera.to_string_lossy().into_owned());
         }
     }
     tweak.allow_no_metal = std::env::var("ONEIOS_ALLOW_NO_METAL").map_or(false, |value| value == "1");
@@ -1895,6 +1896,18 @@ mod tests {
             Some(repo.join("out/guest-24A446/camera/H9ISP.mediacapture").to_string_lossy().into_owned())
         );
         assert!(matches!(parsed.0.kernel, Kernel::None));
+
+        // The iPad17,3 guest kit is its own folder (`out/guest-ipad17,3-<build>`), and the capture plug-in is the
+        // iPhone18,2 guest's only: an iPadOS image must not pick one up from a kit by accident.
+        std::fs::create_dir_all(repo.join("out/guest-ipad17,3-24A446/NativeAdrenoMetal.bundle")).unwrap();
+        std::fs::create_dir_all(repo.join("out/guest-ipad17,3-24A446/camera/H9ISP.mediacapture")).unwrap();
+        let ipad = root.join("profiles/ipados-27.0.1-iPad17,3.toml").to_string_lossy().into_owned();
+        let parsed = parse(&args(&["--repo", &repo_text, "--no-kernel", &ipad])).unwrap().unwrap();
+        assert_eq!(
+            parsed.0.tweak.metal_plugin,
+            Some(repo.join("out/guest-ipad17,3-24A446/NativeAdrenoMetal.bundle").to_string_lossy().into_owned())
+        );
+        assert_eq!(parsed.0.tweak.camera_plugin, None);
 
         let custom = repo.join("custom-corefp");
         let parsed = parse(&args(&[

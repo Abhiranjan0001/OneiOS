@@ -120,7 +120,7 @@ struct Plan {
 impl Plan {
     fn new(root: &Path, options: Options) -> Self {
         let build = options.profile.build();
-        let suffix = if options.no_metal_rt { "-legacy" } else { "" };
+        let guest = root.join("out").join(oneios_common::guest_kit_dir("iPhone18,2", build, options.no_metal_rt));
         let image_out = options.image_out.clone().unwrap_or_else(|| root.join("out/image").join(build));
         let runtime_stage = root.join("out/runtime").join(&options.package_version);
         Self {
@@ -128,7 +128,7 @@ impl Plan {
             inputs: root.join("inputs").join(build),
             hosted_kernel: root.join("out/kernel").join(format!("current-hosted-{}-{build}", options.kernel_out)),
             kernel_kc: root.join("out/kernel").join(format!("{build}-{}", options.kernel_out)).join("kernel.kc"),
-            guest: root.join("out").join(format!("guest-{build}{suffix}")),
+            guest,
             helpers: root.join("out/userland/helpers"),
             // `build guest all` builds the sapd kit here (its default, no --sapd-out is passed).
             sapd: root.join("out/sapd"),
