@@ -1045,7 +1045,7 @@ fn reader_main(fd: OwnedFd, gen: u64) {
                         }
                     } else if let Some(_m) = m.filter(|m| m.is(Kind::Panel) && m.d & PANEL_DIRECT != 0) {
                         let mut c = client(d);
-                        if gen == c.gen && !c.direct {
+                        if d.direct_enabled && gen == c.gen && !c.direct {
                             c.direct = true;
                             c.send_memory(fd.as_fd(), d.direct_enabled);
                         }
@@ -4855,7 +4855,8 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         _heap: heap,
         listen,
         socket_path,
-        direct_enabled: c.display_direct,
+        // The helper's direct snapshot accepts only BGRX. A half-float output uses the frame memfd from the start.
+        direct_enabled: c.display_direct && format == pixels::BGRX8,
         serial_post: c.display_post_serial,
         present_ahb: c.display_present_ahb,
         ack_send: c.display_ack_send,

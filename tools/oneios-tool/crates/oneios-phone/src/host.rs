@@ -374,11 +374,11 @@ pub const TABLE: &[HostDevice] = &[
         socs: &["SM8550"],
         platforms: &["kalama"],
         config: &[
-            "panel-fallback=2560x1600@120",
+            "panel-fallback=2560x1600@60",
             "width=2560",
             "height=1600",
             "scale=2",
-            "hz=120",
+            "hz=60",
             "touch-rotate=270",
             "pen-rotate=270",
             "display-present=window",

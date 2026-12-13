@@ -661,7 +661,8 @@ static TABLE: [HostDevice; 14] = [
     // - ram-fit-terms=old, ram-gpu-reserve=1024M, ram-session-reserve=768M: on 8 GiB RAM (MemTotal 7213 MiB,
     //   MemAvailable ~5532 MiB after display connect), 256M locked 4096 MiB and triggered 46 MB/s zram thrashing + OOM
     //   SIGKILL at Lock Screen; 1024M fits 3328 MiB cleanly with headroom for KGSL-SVM + page tables + One UI.
-    // - Landscape 2560x1600@120 @2x (1280x800 pt): sec_touchscreen (0..1599 x 0..2559) and sec_e-pen rotate 270 deg CW
+    // - Landscape 2560x1600@60 @2x (1280x800 pt): cap guest refresh during bring-up to reduce compositor work.
+    //   The hardware supports 120 Hz, and an explicit hz=120 can restore it. Touch and pen rotate 270 deg CW
     //   onto the landscape frame while OneiOSDisplay rotates the layer 90 deg CW onto the 1600x2560 portrait panel.
     HostDevice {
         name: "galaxy-tab-s9-wifi",
@@ -671,11 +672,11 @@ static TABLE: [HostDevice; 14] = [
         socs: &["SM8550"],
         platforms: &["kalama"],
         config: &[
-            "panel-fallback=2560x1600@120",
+            "panel-fallback=2560x1600@60",
             "width=2560",
             "height=1600",
             "scale=2",
-            "hz=120",
+            "hz=60",
             "touch-rotate=270",
             "pen-rotate=270",
             "display-present=window",

@@ -119,6 +119,25 @@ fn a_configured_mode_wins() {
 }
 
 #[test]
+fn half_float_uses_the_frame_memfd() {
+    in_child("half_float_uses_the_frame_memfd", "rgba16f", |dir| {
+        let mut c = config(dir, Mode::Bench, (DW, DH, 60), None);
+        c.set("display-format", "rgba16f").unwrap();
+        assert!(c.display_direct, "the default permits direct copies for supported formats");
+        init(&c).unwrap();
+        let ram = dsys::memfd("test-ram", RAM_BYTES).unwrap();
+        set_ram(ram.as_raw_fd(), RAM_PA, RAM_BYTES as u64);
+        let fd = xhd::connect(&dir.join("display.sock"), 3000, &xhd::no_stop).unwrap();
+        xhd::send_panel(fd.as_fd(), DW, DH, 60, PANEL_DIRECT).unwrap();
+        let frame = xhd::recv_hello(fd.as_fd(), 3000).unwrap();
+        assert_eq!(frame.format, pixels::RGBA16F);
+        let display = get().unwrap();
+        assert!(!display.direct_enabled);
+        assert!(!direct());
+    });
+}
+
+#[test]
 fn a_bench_run_assumes() {
     let name = "a_bench_run_assumes";
     // the S24 Ultra's, without waiting

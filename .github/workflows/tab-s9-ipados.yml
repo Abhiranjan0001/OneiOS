@@ -104,14 +104,20 @@ jobs:
           cargo test --locked --manifest-path runtime/Cargo.toml -p oneios-display
           cargo test --locked --manifest-path runtime/Cargo.toml -p onebridges -- --skip audio::test_audio_helper::audio_helper
 
+  ipad-metal:
+    if: ${{ github.event_name == 'push' || (inputs.build_runtime && inputs.build_kernel) }}
+    uses: ./.github/workflows/metal-plugin.yml
+    with:
+      target: 'iPad17,3 24A446'
+
   runtime-package:
-    needs: [checks-and-tests, ipados-pins-and-kernel]
-    if: ${{ !cancelled() && needs.checks-and-tests.result == 'success' && needs.ipados-pins-and-kernel.result == 'success' && (github.event_name == 'push' || inputs.build_runtime) }}
+    needs: [checks-and-tests, ipados-pins-and-kernel, ipad-metal]
+    if: ${{ github.event_name == 'push' || inputs.build_runtime }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: '0.99.2-tabs9'
+      VERSION: '0.99.3-tabs9-metal'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       SETUP_QEMU: '0'
@@ -142,6 +148,19 @@ jobs:
         run: scripts/setup/get-references.sh virglrenderer XnuPrelink
       - name: Stage upstream pinned kernels and guest plug-ins
         run: .github/scripts/stage-release-runtime.sh out/ci-release-inputs
+      - name: Download the verified iPadOS Metal add-on
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: NativeAdrenoMetal
+          path: out/userland
+      - name: Stage the iPadOS boot add-on
+        run: |
+          set -euo pipefail
+          [ "$(cat out/userland/NativeAdrenoMetal.bundle/oneios-target)" = 'iPad17,3 24A446' ]
+          sha256sum -c out/userland/NativeAdrenoMetal.sha256
+          addon=out/userland/NativeAdrenoMetal.gpuaddon
+          install -m 0644 "$addon" "$PACKAGE_EXTRA_DIR/kernel/gpuaddon"
+          install -m 0644 "$addon.cdhashes" "$PACKAGE_EXTRA_DIR/kernel/gpuaddon.cdhashes"
       - name: Download compiled iPadOS XNU kernel artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -166,6 +185,8 @@ jobs:
           zstd -dc "out/release/oneios-runtime-$VERSION-arm64.tar.zst" | tar -x -C "$d"
           runtime/package/elf-check.sh "$d"
           jq -e '.kbs["24A446J820"].device == "iPad17,3" and any(.kernels[]; .build == "24A446J820" and .path == "kernel/24A446J820/xnu.macho")' "$d/runtime.json" >/dev/null
+          cmp out/userland/NativeAdrenoMetal.gpuaddon "$d/kernel/gpuaddon"
+          cmp out/userland/NativeAdrenoMetal.gpuaddon.cdhashes "$d/kernel/gpuaddon.cdhashes"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

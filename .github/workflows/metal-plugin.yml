@@ -81,7 +81,12 @@ jobs:
           echo "IOS_TARGET=arm64e-apple-ios$min" >> "$GITHUB_ENV"
       - name: Homebrew's build tools
         timeout-minutes: 20
-        run: brew install ninja glslang shaderc spirv-tools bison llvm uv
+        run: |
+          set -euo pipefail
+          brew install ninja glslang shaderc spirv-tools bison llvm uv
+          llvm_bin="$(brew --prefix llvm)/bin"
+          "$llvm_bin/llvm-as" --version
+          echo "$llvm_bin" >> "$GITHUB_PATH"
       - name: Build dependencies for the pinned sources
         timeout-minutes: 15
         run: |
@@ -127,7 +132,11 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
-          tools/oneios-tool/target/release/oneios-tool build guest metal --device "${ONEIOS_METAL_TARGET%% *}" --build "${ONEIOS_METAL_TARGET##* }" --out out/userland 2>&1 | tee metal-build.log
+          tool=tools/oneios-tool/target/release/oneios-tool
+          "$tool" build guest metal-rt source
+          # The RT worktree selects the pinned nightly via its rust-toolchain.toml.
+          (cd out/m2v-rt/src && rustup component add rust-src)
+          "$tool" build guest metal --device "${ONEIOS_METAL_TARGET%% *}" --build "${ONEIOS_METAL_TARGET##* }" --out out/userland 2>&1 | tee metal-build.log
       - name: Build the capture plug-in for the same guest runtime
         if: startsWith(inputs.target, 'iPhone18,2 ')
         timeout-minutes: 10
@@ -177,7 +186,6 @@ jobs:
           if [ -f metal-build.log ]; then cp metal-build.log out/userland/metal-build.log; else : > out/userland/metal-build.log; fi
           { ls -l out/userland 2>/dev/null || true; cat out/userland/NativeAdrenoMetal.build.json 2>/dev/null || true; } | tee -a out/userland/metal-build.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
         timeout-minutes: 10
         with:
           name: NativeAdrenoMetal
