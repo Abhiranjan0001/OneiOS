@@ -1432,7 +1432,8 @@ fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size
             };
             let guard =
                 guard.map_or_else(|| "no guard".to_owned(), |(b, l)| format!("guard [0x{b:x}, +{} KiB)", l >> 10));
-            log(0, &format!("gpu: kgsl-svm: GPU page fault at 0x{addr:x}: {what}; {guard}"));
+            let window = if addr.wrapping_sub(va_start) < guards.va_size { "inside" } else { "outside" };
+            log(0, &format!("gpu: kgsl-svm: GPU page fault at 0x{addr:x}: {what}; {guard}; {window} SVM window"));
         }
     });
     if spawned.is_err() {
@@ -1815,9 +1816,16 @@ impl KgslSvm {
         })?;
         let mmapsize = alloc.mmapsize.max(alloc_size);
 
-        // If KGSL padded `mmapsize` beyond `alloc_size` (e.g. guard page), clear any overlap for the full mmap span.
+        // The caller checked the BO. Check KGSL's actual span before touching any neighboring addresses.
         if mmapsize > alloc_size {
+            let in_slice = self.st().ctx.get(&ctx_id).is_some_and(|c| c.iova_in_slice(iova, mmapsize));
+            if !in_slice {
+                self.dev.free_id(alloc.id);
+                err!(self, "gpu: kgsl-svm: context {ctx_id} rounded span 0x{iova:x} + {mmapsize} outside slice");
+                return Err(Errno(libc::ERANGE));
+            }
             self.clear_overlapping_va(ctx_id, iova, mmapsize);
+            self.evict_guards(iova, mmapsize);
         }
 
         let map_error = |e: &Errno| {
@@ -1853,7 +1861,8 @@ impl KgslSvm {
         self.live_bytes.fetch_add(mmapsize, Ordering::Relaxed);
         // The guest has put a new BO over any range it once believed backed: that BO is gone.
         if let Some(c) = self.st().ctx.get_mut(&ctx_id) {
-            c.unbacked.retain(|&(a, l)| !ranges_overlap(a, l, iova, mmapsize));
+            // KGSL padding cannot back a neighboring guest BO.
+            c.unbacked.retain(|&(a, l)| !ranges_overlap(a, l, iova, alloc_size));
         }
         Ok(Arc::new(SvmMapping {
             id: alloc.id,
@@ -3336,6 +3345,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockInner {
+        mmap_padding: u64,
         allocs: HashMap<u32, MockAlloc>,
         mapped_vas: Vec<(u32, u64, u64)>, // (id, iova, mmapsize)
         drawctxts: HashSet<u32>,
@@ -3414,7 +3424,8 @@ mod tests {
 
         fn alloc_svm(&self, size: u64, _flags: u32) -> Result<AllocResult, Errno> {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let mmapsize = align_up_page(size).ok_or(Errno(libc::EINVAL))?;
+            let padding = self.inner.lock().unwrap().mmap_padding;
+            let mmapsize = align_up_page(size).ok_or(Errno(libc::EINVAL))? + padding;
             let data = vec![0u8; mmapsize as usize].into_boxed_slice();
             self.inner.lock().unwrap().allocs.insert(id, MockAlloc { data, iova: None, mmapsize });
             Ok(AllocResult { id, mmapsize })
@@ -3898,6 +3909,25 @@ mod tests {
 
         assert!(h.gpu.st().ctx[&1].retired_mappings.is_empty());
         assert_eq!(h.gpu.st().ctx[&1].objects[&12].iova, reuse_va);
+    }
+
+    #[test]
+    fn driver_padding_stays_in_slice_and_does_not_back_the_next_bo() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::new(dev.clone());
+        let sh = h.open_ctx(1, 10);
+        let base = h.get_param(1, sh, 1, MSM_PARAM_VA_START);
+        let end = base + h.gpu.st().ctx[&1].va_slice_size;
+        let last = end - PAGE_SIZE;
+        let before = dev.inner.lock().unwrap().allocs.len();
+        dev.inner.lock().unwrap().mmap_padding = PAGE_SIZE;
+        let result = h.gpu.alloc_and_map_svm(1, PAGE_SIZE, last, false);
+        assert!(matches!(result, Err(Errno(libc::ERANGE))));
+        assert_eq!(dev.inner.lock().unwrap().allocs.len(), before);
+
+        h.gpu.st().ctx.get_mut(&1).unwrap().unbacked.push((last, PAGE_SIZE));
+        let _bo = h.gpu.alloc_and_map_svm(1, PAGE_SIZE, last - PAGE_SIZE, false).unwrap();
+        assert!(h.gpu.st().ctx[&1].unbacked.contains(&(last, PAGE_SIZE)));
     }
 
     #[test]
