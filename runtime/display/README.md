@@ -124,8 +124,11 @@ The hosted AHardwareBuffer path waits for a release fence or completion notifica
   shown 1:1 or scaled. Not booted with this change yet: the proof on the phone is the first line's `mode id` and
   the second line, with the panel at 120 Hz under Motion smoothness Standard (`dumpsys SurfaceFlinger` beside the
   session, or the guest's frame rate). Without `--takeover` nothing of the display is
-  changed and the logical size comes from the display manager. The layer votes for the mode's highest refresh
-  rate (`setFrameRate`, 120 Hz on this panel), which is the rate the guest's vsync tick runs at.
+  changed and the logical size comes from the display manager. By default the layer votes for the mode's highest refresh
+  rate (`setFrameRate`, 120 Hz on this panel). The Galaxy Tab S9 Wi-Fi (SM-X710) launch path passes `--hz 60` to
+  match its guest profile; its latest session log showed that SurfaceFlinger chose 30 Hz after the helper requested
+  120 Hz while the guest itself was configured for 60 Hz. This change aligns the helper vote and present cadence;
+  it does not establish that the refresh vote alone caused the observed flicker or slow response.
   Whether One UI's resolution setting is a panel mode or only a logical size on this phone is not known; the
   helper's `panel modes: active ..., native ...` line of the first run says.
 - **Frames.** One copy per frame, of the damaged rectangle only: the window copies back what the last buffer had
