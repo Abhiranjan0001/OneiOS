@@ -1288,6 +1288,8 @@ fn cut_off_after_gpu_fault(probe: &ProbeInfo) -> bool {
 #[derive(Clone)]
 struct Guards {
     dev: Arc<dyn KgslDev>,
+    log: LogFn,
+    failures: Arc<AtomicU64>,
     live: Arc<AtomicU64>,
     use_writeback: bool,
     use_iocoherent: bool,
@@ -1298,6 +1300,13 @@ struct Guards {
 }
 
 impl Guards {
+    fn failure(&self, op: &str, base: u64, len: u64, e: &Errno) {
+        let n = self.failures.fetch_add(1, Ordering::Relaxed);
+        if n < 4 || n.is_power_of_two() {
+            (self.log)(0, &format!("gpu: kgsl-svm: guard {op} failed at 0x{base:x}, {len} bytes: {e}"));
+        }
+    }
+
     /// Maps a guard around `addr` in a window no other mapping overlaps (1 MiB, 64 KiB, or the page); returns its range.
     fn map(&self, st: &mut State, addr: u64) -> Option<(u64, u64)> {
         let va_end = self.va_start.checked_add(self.va_size)?.max(self.va_limit);
@@ -1320,11 +1329,15 @@ impl Guards {
         let flags = KGSL_MEMFLAGS_USE_CPU_MAP
             | if self.use_writeback { KGSL_CACHEMODE_WRITEBACK } else { KGSL_CACHEMODE_WRITECOMBINE }
             | if self.use_iocoherent { KGSL_MEMFLAGS_IOCOHERENT as u32 } else { 0 };
-        let alloc = self.dev.alloc_svm(len, flags).ok()?;
+        let alloc = self.dev.alloc_svm(len, flags).inspect_err(|e| self.failure("alloc", base, len, e)).ok()?;
         let mmapsize = alloc.mmapsize.max(len);
-        let Ok(ptr) = self.dev.mmap_svm(alloc.id, base, mmapsize) else {
-            self.dev.free_id(alloc.id);
-            return None;
+        let ptr = match self.dev.mmap_svm(alloc.id, base, mmapsize) {
+            Ok(ptr) => ptr,
+            Err(e) => {
+                self.dev.free_id(alloc.id);
+                self.failure("mmap", base, mmapsize, &e);
+                return None;
+            }
         };
         self.live.fetch_add(mmapsize, Ordering::Relaxed);
         st.guards.push(Arc::new(SvmMapping {
@@ -1500,6 +1513,8 @@ pub fn open_with_dev(
     let live_bytes = Arc::new(AtomicU64::new(0));
     let guards = Guards {
         dev: dev.clone(),
+        log,
+        failures: Arc::new(AtomicU64::new(0)),
         live: live_bytes.clone(),
         use_writeback,
         use_iocoherent,
@@ -1799,13 +1814,20 @@ impl KgslSvm {
         let map_error = |e: &Errno| {
             err!(self, "gpu: kgsl-svm: context {ctx_id} mmap_svm failed at 0x{iova:x}, {mmapsize} bytes: {e}");
         };
+        let retry_oom = self.probe.chip_id == ADRENO_740_CHIP_ID;
         let ptr = match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
             Ok(p) => p,
-            Err(Errno(libc::EEXIST)) => {
-                // Flush any remaining in-flight submits / retired mappings on this context and retry once.
+            Err(Errno(code)) if code == libc::EEXIST || (code == libc::ENOMEM && retry_oom) => {
+                // X710 session 9: KGSL allocated a 4 KiB BO but mmap returned ENOMEM. Let pending
+                // work retire before one retry at the same address. Do not retry allocation or bypass check_room.
                 self.flush_ctx(ctx_id);
                 match self.dev.mmap_svm(alloc.id, iova, mmapsize).inspect_err(map_error) {
-                    Ok(p) => p,
+                    Ok(p) => {
+                        if code == libc::ENOMEM {
+                            (self.log)(1, &format!("gpu: kgsl-svm: context {ctx_id} recovered mmap at 0x{iova:x}"));
+                        }
+                        p
+                    }
                     Err(e) => {
                         self.dev.free_id(alloc.id);
                         return Err(e);

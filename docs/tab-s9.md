@@ -32,7 +32,7 @@ This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9
 - `panel-fallback=2560x1600@60`, `scale=2`, `display-present=window`, and `display-format=rgba16f`. The 60 Hz guest default reduces display work during bring-up. Set `hz=120` in the session configuration to restore 120 Hz. The display helper rotates the landscape guest onto Android's portrait layer space; `touch-rotate=270` and `pen-rotate=270` apply the inverse input mapping.
 - Session 8 (d34b477a) reached 2048 MiB guest RAM with 896 MiB reserved for GPU sizing. This estimate is not a cap.
   KGSL reported 1058 MiB held and host MemAvailable reached a low of 1753 MiB. Keep automatic sizing and host headroom.
-- The next build renders 2048x1280 at 60 Hz and scales to the panel, reducing each full RGBA16F frame from 31.25 to
+- Since session 9 the guest renders 2048x1280 at 60 Hz and scales to the panel, reducing each full RGBA16F frame from 31.25 to
   20 MiB. It sets memory-class=auto and caps retained Metal prewarm pipelines at 256 instead of 1024. To compare
   with session 8, set width=2560, height=1600 and memory-class=off in xnuhost.conf and restore oneios-prewarm-max=1024
   in the boot arguments. Check edge taps, widget layout, GPU faults and app launch time after the change.
@@ -42,6 +42,13 @@ This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9
 - Session 8 logged 136 GPU page faults and a 240 KiB KGSL buffer failure just before backboardd exited.
   The log does not establish causality. Touch-to-flush reached 24.9 seconds and 164 of 298 jetsam kills were due to
   page shortage. The volume chord worked and One UI was restored in place. Daily use and peripherals remain unverified.
+
+- Session 9 (c26b05c3) confirmed 2048 MiB locked, memory class 15 and the smaller frame. In 373 seconds it logged
+  39 jetsam kills (37 idle exits and two process limits), 96 GPU faults without guards and a 4 KiB mmap_svm ENOMEM
+  in backboardd. The service exited 10 ms later and SpringBoard restarted. One UI restored in place.
+  On Adreno 740 the renderer now drains that context and retries a failed ENOMEM mapping once. Look for
+  `recovered mmap` or `mmap_svm failed`, guard allocation/mapping errors and any repeat service exits.
+  This does not address the source of the out-of-window GPU reads.
 
 ## Build and remaining hardware validation
 
