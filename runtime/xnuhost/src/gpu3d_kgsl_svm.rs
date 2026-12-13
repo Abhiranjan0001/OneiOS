@@ -46,6 +46,8 @@ const SYNC_CHUNK: usize = 4096;
 const SYNC_WORKERS: usize = 4;
 const CHUNK_BYTES: u64 = 1 << 20;
 const COALESCE_GAP: u64 = 64 << 10;
+/// Pauses before each repeat of an SVM `mmap` that answered `ENOMEM` (31 ms in all).
+const ENOMEM_RETRY_MS: [u64; 5] = [1, 2, 4, 8, 16];
 const MSM_PREP_NOSYNC: u32 = 0x04;
 /// Host `MemAvailable` kept free of SVM buffers: an allocation that would leave less is refused (`ENOMEM`) so the
 /// guest's client loses its GPU device instead of the host running out of memory (`docs/gpu.md` 2.4e).
@@ -724,7 +726,7 @@ fn run_batch_chunks(batch: &SyncBatch) {
     }
 }
 
-fn sync_worker_run(shared: &SyncPoolShared) {
+fn sync_worker_run(shared: &SyncPoolShared, diag: &SyncDiag) {
     let mut last_gen = 0u64;
     loop {
         let batch = {
@@ -744,7 +746,9 @@ fn sync_worker_run(shared: &SyncPoolShared) {
             }
         };
 
+        let timer = SyncTimer::start(diag);
         run_batch_chunks(&batch);
+        drop(timer);
         // Drop `Arc<SyncBatch>` before signalling completion so BO mappings are never held past batch return.
         drop(batch);
 
@@ -759,8 +763,50 @@ fn sync_worker_run(shared: &SyncPoolShared) {
     }
 }
 
+/// Diagnostics for the 10 s `sync-diag` line: where the time of a page-diff sync goes. All in microseconds.
+#[derive(Default)]
+struct SyncDiag {
+    /// Uploads (submit path) and write-backs (waiter) waiting for the pool's `call_lock`, i.e. for each other.
+    up_wait_us: AtomicU64,
+    dl_wait_us: AtomicU64,
+    /// Summed over the threads that sync: time spent in the copy loops, and the CPU time they got there.
+    busy_us: AtomicU64,
+    cpu_us: AtomicU64,
+}
+
+/// CPU time of the calling thread.
+fn thread_cpu_us() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid, writable timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 {
+        return 0;
+    }
+    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+}
+
+/// Adds the wall and CPU time of its scope to [`SyncDiag`].
+struct SyncTimer<'a> {
+    diag: &'a SyncDiag,
+    wall: u64,
+    cpu: u64,
+}
+
+impl<'a> SyncTimer<'a> {
+    fn start(diag: &'a SyncDiag) -> Self {
+        Self { diag, wall: now_us(), cpu: thread_cpu_us() }
+    }
+}
+
+impl Drop for SyncTimer<'_> {
+    fn drop(&mut self) {
+        self.diag.busy_us.fetch_add(now_us().saturating_sub(self.wall), Ordering::Relaxed);
+        self.diag.cpu_us.fetch_add(thread_cpu_us().saturating_sub(self.cpu), Ordering::Relaxed);
+    }
+}
+
 /// Persistent 4-thread non-realtime sync worker pool (`kgsl-svm-sync-0..3`) for parallel 1 MiB page-diff upload/download.
 struct SyncPool {
+    diag: Arc<SyncDiag>,
     shared: Arc<SyncPoolShared>,
     call_lock: Mutex<()>,
     threads: Vec<JoinHandle<()>>,
@@ -773,11 +819,13 @@ impl SyncPool {
             work_cv: Condvar::new(),
             done_cv: Condvar::new(),
         });
-        let mut pool = Self { shared, call_lock: Mutex::new(()), threads: Vec::with_capacity(SYNC_WORKERS) };
+        let diag = Arc::new(SyncDiag::default());
+        let mut pool = Self { diag, shared, call_lock: Mutex::new(()), threads: Vec::with_capacity(SYNC_WORKERS) };
         for i in 0..SYNC_WORKERS {
             let s = pool.shared.clone();
+            let d = pool.diag.clone();
             let name = format!("kgsl-svm-sync-{i}");
-            let handle = xh_core::thread::spawn(&name, move || sync_worker_run(&s))
+            let handle = xh_core::thread::spawn(&name, move || sync_worker_run(&s, &d))
                 .map_err(|e| format!("{name} thread: {}", xh_core::sys::error_text(&e)))?;
             pool.threads.push(handle);
         }
@@ -785,7 +833,13 @@ impl SyncPool {
     }
 
     fn dispatch_batch(&self, batch: &Arc<SyncBatch>) {
+        let t_wait = now_us();
         let _guard = lock(&self.call_lock);
+        let wait = match batch.op {
+            SyncOp::Upload(_) => &self.diag.up_wait_us,
+            SyncOp::Download(_) => &self.diag.dl_wait_us,
+        };
+        wait.fetch_add(now_us().saturating_sub(t_wait), Ordering::Relaxed);
         {
             let mut g = lock(&self.shared.state);
             g.generation = g.generation.wrapping_add(1);
@@ -794,7 +848,9 @@ impl SyncPool {
         self.shared.work_cv.notify_all();
 
         // Calling thread pulls chunks immediately so chunk 0 incurs zero wakeup latency.
+        let timer = SyncTimer::start(&self.diag);
         run_batch_chunks(batch);
+        drop(timer);
 
         // Clear batch so late-waking workers skip it, then wait until every active worker has dropped `Arc<SyncBatch>`.
         let mut g = lock(&self.shared.state);
@@ -814,6 +870,7 @@ impl SyncPool {
         if total_bytes <= CHUNK_BYTES {
             let mut copied = 0u64;
             let mut scanned = 0u64;
+            let _timer = SyncTimer::start(&self.diag);
             for bo in &bos {
                 let slice = SyncSlice { svm_off: 0, len: bo.svm.size, entry_idx: 0, entry_pos: 0 };
                 let (c, s) = sync_guest_to_svm_range(&bo.entries, ram, &bo.svm, bo.force_full, slice);
@@ -840,6 +897,7 @@ impl SyncPool {
         if chunks.len() <= 1 {
             let mut copied = 0u64;
             let mut scanned = 0u64;
+            let _timer = SyncTimer::start(&self.diag);
             for ch in &chunks {
                 let bo = &bos[ch.bo_idx];
                 let (c, s) = sync_guest_to_svm_range(&bo.entries, ram, &bo.svm, bo.force_full, ch.slice);
@@ -914,6 +972,7 @@ impl SyncPool {
             let mut scanned = 0u64;
             let mut inv_us = 0u64;
             let mut dl_us = 0u64;
+            let _timer = SyncTimer::start(&self.diag);
             for bo in &bos {
                 let slice = SyncSlice { svm_off: 0, len: bo.svm.size, entry_idx: 0, entry_pos: 0 };
                 let (c, s, i_us, d_us) = sync_svm_to_guest_range(&bo.entries, ram, &bo.svm, slice);
@@ -944,6 +1003,7 @@ impl SyncPool {
             let mut scanned = 0u64;
             let mut inv_us = 0u64;
             let mut dl_us = 0u64;
+            let _timer = SyncTimer::start(&self.diag);
             for ch in &chunks {
                 let bo = &bos[ch.bo_idx];
                 let (c, s, i_us, d_us) = sync_svm_to_guest_range(&bo.entries, ram, &bo.svm, ch.slice);
@@ -1174,6 +1234,28 @@ impl State {
             }
         }
         (self.quarantine.len(), self.quarantine_bytes >> 20)
+    }
+
+    /// Diagnostics: every mapping the renderer holds that overlaps `[iova, iova + len)`, and who holds it.
+    fn holders(&self, iova: u64, len: u64) -> Vec<String> {
+        let hit = |m: &Arc<SvmMapping>| ranges_overlap(m.iova, m.mmapsize, iova, len);
+        let line = |who: String, m: &Arc<SvmMapping>| {
+            format!("{who}: id {} [0x{:x}, +{} KiB) refs {}", m.id, m.iova, m.mmapsize >> 10, Arc::strong_count(m))
+        };
+        let mut out = Vec::new();
+        for (cid, c) in &self.ctx {
+            for (res, bo) in &c.objects {
+                if let Some(m) = bo.svm.as_ref().filter(|m| hit(m)) {
+                    out.push(line(format!("context {cid} active res {res}"), m));
+                }
+            }
+            for m in c.retired_mappings.iter().filter(|m| hit(m)) {
+                out.push(line(format!("context {cid} retired"), m));
+            }
+        }
+        out.extend(self.guards.iter().filter(|m| hit(m)).map(|m| line("guard".into(), m)));
+        out.extend(self.quarantine.values().filter(|m| hit(m)).map(|m| line("quarantine".into(), m)));
+        out
     }
 }
 
@@ -1807,6 +1889,14 @@ impl KgslSvm {
                     }
                 }
             }
+            // KGSL answers ENOMEM for a GPU address it still holds, which the guest may have freed a moment ago.
+            Err(Errno(libc::ENOMEM)) => match self.retry_mmap_svm(ctx_id, alloc.id, iova, mmapsize) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.dev.free_id(alloc.id);
+                    return Err(e);
+                }
+            },
             Err(e) => {
                 self.dev.free_id(alloc.id);
                 return Err(e);
@@ -1830,6 +1920,34 @@ impl KgslSvm {
             live: self.live_bytes.clone(),
             hashes: (0..alloc_size.div_ceil(PAGE_SIZE)).map(|_| AtomicU64::new(0)).collect(),
         }))
+    }
+
+    /// Flushes `ctx_id` and repeats an `ENOMEM` `mmap` after each of [`ENOMEM_RETRY_MS`], logging how it ended.
+    fn retry_mmap_svm(&self, ctx_id: u32, id: u32, iova: u64, mmapsize: u64) -> Result<*mut u8, Errno> {
+        self.flush_ctx(ctx_id);
+        let mut waited = 0;
+        let mut tries = 0;
+        let mut result = Err(Errno(libc::ENOMEM));
+        for ms in ENOMEM_RETRY_MS {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            waited += ms;
+            tries += 1;
+            result = self.dev.mmap_svm(id, iova, mmapsize);
+            if !matches!(result, Err(Errno(libc::ENOMEM))) {
+                break;
+            }
+        }
+        let end = match &result {
+            Ok(_) => "succeeded".to_string(),
+            Err(e) => format!("failed ({e})"),
+        };
+        err!(
+            self,
+            "gpu: kgsl-svm: context {ctx_id}: mmap ENOMEM at 0x{iova:x} + {} KiB: retry {tries} {end} after {waited} ms, {} MiB of SVM buffers live",
+            mmapsize >> 10,
+            self.live_bytes.load(Ordering::Relaxed) >> 20
+        );
+        result
     }
 
     /// Maps a guard at each [`KNOWN_FAULT_VAS`] address that neither a guard nor a BO covers (real devices only: the
@@ -1884,22 +2002,65 @@ impl KgslSvm {
         }
     }
 
-    /// Ensures no retired (or idle) mapping in `ctx_id` overlaps `[iova, iova + len)`. Must be called WITHOUT holding `self.st`.
+    /// Ensures no mapping in `ctx_id` overlaps `[iova, iova + len)`: retired ones are drained, and a BO still active
+    /// there is unmapped, because the guest has given its address to a new BO. Must be called WITHOUT holding `self.st`.
     fn clear_overlapping_va(&self, ctx_id: u32, iova: u64, len: u64) {
-        let (need_flush, drop_now) = {
+        let hit = |m: &Arc<SvmMapping>| ranges_overlap(m.iova, m.mmapsize, iova, len);
+        let (need_flush, stale, drop_now) = {
             let mut st = self.st();
             let Some(c) = st.ctx.get_mut(&ctx_id) else { return };
             let mut drop_now = Vec::new();
             if !c.has_busy_work() {
                 drop_now.append(&mut c.retired_mappings);
             }
-            let overlaps_retired = c.retired_mappings.iter().any(|m| ranges_overlap(m.iova, m.mmapsize, iova, len));
-            (overlaps_retired, drop_now)
+            let stale: Vec<u32> =
+                c.objects.iter().filter(|(_, bo)| bo.svm.as_ref().is_some_and(hit)).map(|(&res, _)| res).collect();
+            let need_flush = !stale.is_empty() || c.retired_mappings.iter().any(hit);
+            (need_flush, stale, drop_now)
         };
         drop(drop_now);
+        // Before a stale BO loses its mapping: work already submitted finishes and is written back to its pages.
         if need_flush {
             self.flush_ctx(ctx_id);
         }
+        if stale.is_empty() {
+            return;
+        }
+        let (ended, old) = {
+            let mut st = self.st();
+            let Some(c) = st.ctx.get_mut(&ctx_id) else { return };
+            let busy = c.has_busy_work();
+            let mut ended = Vec::new();
+            let mut old = Vec::new();
+            for &res in &stale {
+                let Some(bo) = c.objects.get_mut(&res) else { continue };
+                let Some(m) = bo.svm.take() else { continue };
+                ended.push((res, std::mem::replace(&mut bo.life, BoLife::new())));
+                bo.iova = 0;
+                bo.uploaded_once = false;
+                if busy {
+                    c.retired_mappings.push(m);
+                } else {
+                    old.push(m);
+                }
+            }
+            (ended, old)
+        };
+        for (res, life) in ended {
+            life.end();
+            static REUSED: AtomicU64 = AtomicU64::new(0);
+            let n = REUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 50 || n.is_multiple_of(100) {
+                (self.log)(
+                    1,
+                    &format!(
+                        "gpu: kgsl-svm: va-reuse {n}: context {ctx_id}: res {res} unmapped, the guest gave [0x{iova:x}, +{} KiB) to a new BO",
+                        len >> 10
+                    ),
+                );
+            }
+        }
+        drop(old);
     }
 
     /// Refuses (`ENOMEM`) an SVM allocation of `size` bytes that would leave the host under [`HOST_FLOOR`] of
@@ -1939,6 +2100,17 @@ impl KgslSvm {
     fn note_unbacked(&self, ctx_id: u32, iova: u64, len: u64, what: &str, e: Errno) {
         let mut st = self.st();
         st.unbacked_total += 1;
+        // KGSL answers ENOMEM for a GPU address that is taken, too: say who has it (the first 100 failures).
+        if iova != 0 && st.unbacked_total <= 100 {
+            let holders = st.holders(iova, len);
+            err!(
+                self,
+                "gpu: kgsl-svm: va-diag: context {ctx_id} wants [0x{iova:x}, +{} KiB): {} holder(s) in the renderer; {}",
+                len >> 10,
+                holders.len(),
+                holders.join("; ")
+            );
+        }
         let Some(c) = st.ctx.get_mut(&ctx_id) else { return };
         if iova != 0 && !c.unbacked.contains(&(iova, len)) {
             c.unbacked.push((iova, len));
@@ -2665,6 +2837,18 @@ impl KgslSvm {
         );
         drop(st);
 
+        let d = &self.sync_pool.diag;
+        let [up_wait, dl_wait, busy, cpu] =
+            [&d.up_wait_us, &d.dl_wait_us, &d.busy_us, &d.cpu_us].map(|a| a.swap(0, Ordering::Relaxed) / 1000);
+        if fences_n != 0 || submits != 0 {
+            (self.log)(
+                1,
+                &format!(
+                    "gpu: kgsl-svm: sync-diag: {secs} s: lock wait up {up_wait} ms, down {dl_wait} ms; \
+                     sync threads busy {busy} ms, on a CPU {cpu} ms, scan {scan_kib} KiB"
+                ),
+            );
+        }
         if fences_n != 0 || submits != 0 {
             // Pages read and found unchanged (by fingerprint or byte compare), so neither copied up nor back.
             let same_kib = scan_kib.saturating_sub(up_kib + dl_kib);
@@ -3292,6 +3476,8 @@ mod tests {
         submits: Vec<(u32, u32, Vec<CmdIb>)>,
         /// Optional hook executed during `gpu_command`: receives `(cmds, &mut allocs)` to simulate GPU shader writes.
         on_submit: Option<SubmitHook>,
+        /// The next this many `mmap_svm` calls answer `ENOMEM`.
+        mmap_enomem: u32,
     }
 
     impl MockKgsl {
@@ -3371,6 +3557,10 @@ mod tests {
 
         fn mmap_svm(&self, id: u32, iova: u64, mmapsize: u64) -> Result<*mut u8, Errno> {
             let mut g = self.inner.lock().unwrap();
+            if g.mmap_enomem > 0 {
+                g.mmap_enomem -= 1;
+                return Err(Errno(libc::ENOMEM));
+            }
             if g.mapped_vas.iter().any(|&(_, a, l)| ranges_overlap(a, l, iova, mmapsize)) {
                 return Err(Errno(libc::EEXIST));
             }
@@ -3850,6 +4040,58 @@ mod tests {
     }
 
     #[test]
+    fn va_diag_names_the_bo_that_holds_an_address() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::new(dev);
+        let sh = h.open_ctx(1, 10);
+        let va = h.get_param(1, sh, 1, MSM_PARAM_VA_START) + 0x10000;
+        h.gem_new(1, 3, va, 4096, MSM_BO_CACHED_COHERENT, 1);
+        h.gpu
+            .create_blob(
+                1,
+                11,
+                gpu3d::BLOB_HOST3D_GUEST,
+                gpu3d::BLOB_FLAG_MAPPABLE,
+                1,
+                4096,
+                &[Entry::new(TEST_RAM_PHYS + 0x10000, 4096)],
+            )
+            .expect("create BO");
+        let holders = h.gpu.st().holders(va, 4096);
+        assert_eq!(holders.len(), 1, "{holders:?}");
+        assert!(holders[0].starts_with("context 1 active res 11:"), "{holders:?}");
+        assert!(h.gpu.st().holders(va + 0x10000, 4096).is_empty());
+    }
+
+    #[test]
+    fn a_new_bo_takes_the_address_of_one_the_guest_has_not_released() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::new(dev.clone());
+        let sh = h.open_ctx(1, 10);
+        let va = h.get_param(1, sh, 1, MSM_PARAM_VA_START) + 0x10000;
+        for (seq, res, blob, off) in [(3, 11, 1, 0x10000u64), (4, 12, 2, 0x20000u64)] {
+            h.gem_new(1, seq, va, 4096, MSM_BO_CACHED_COHERENT, blob);
+            h.gpu
+                .create_blob(
+                    1,
+                    res,
+                    gpu3d::BLOB_HOST3D_GUEST,
+                    gpu3d::BLOB_FLAG_MAPPABLE,
+                    blob.into(),
+                    4096,
+                    &[Entry::new(TEST_RAM_PHYS + off, 4096)],
+                )
+                .expect("create BO at the reused address");
+        }
+        let holders = h.gpu.st().holders(va, 4096);
+        assert_eq!(holders.len(), 1, "{holders:?}");
+        assert!(holders[0].starts_with("context 1 active res 12:"), "{holders:?}");
+        h.gpu.unref(11);
+        h.gpu.unref(12);
+        assert!(dev.inner.lock().unwrap().allocs.is_empty());
+    }
+
+    #[test]
     fn ctx_destroy_releases_slice_and_mappings_for_reuse() {
         let dev = MockKgsl::new();
         let mut h = Harness::new(dev.clone());
@@ -4220,6 +4462,10 @@ mod tests {
                 "download marker {i} at 0x{off:x} must match"
             );
         }
+        // The sync-diag counters saw the work.
+        assert!(h.gpu.sync_pool.diag.busy_us.load(Ordering::Relaxed) > 0);
+        assert!(h.gpu.sync_pool.diag.cpu_us.load(Ordering::Relaxed) > 0);
+
         // Verify all 6 MiB were scanned on both upload and download (12 MiB total).
         assert_eq!(h.gpu.telemetry.scan_bytes.load(Ordering::Relaxed), 2 * bo_size);
         // Verify FROM_GPU cache invalidations were split into 6 x 1 MiB chunk calls.
@@ -4469,6 +4715,37 @@ mod tests {
         let r = retired.clone();
         h.gpu.set_retire(Arc::new(move |_, _, fence| r.lock().unwrap().push(fence)));
         retired
+    }
+
+    #[test]
+    fn an_enomem_mmap_is_repeated_and_given_up_without_leaking() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::new(dev.clone());
+        let (_sh, va, _q) = ctx_with_cmd_bo(&mut h);
+        let blob = |res: u32, blob_id: u32, off: u64| {
+            h.gem_new(1, 3 + blob_id, va + off, 4096, MSM_BO_CACHED_COHERENT, blob_id);
+            h.gpu.create_blob(
+                1,
+                res,
+                gpu3d::BLOB_HOST3D_GUEST,
+                gpu3d::BLOB_FLAG_MAPPABLE,
+                u64::from(blob_id),
+                4096,
+                &[Entry::new(TEST_RAM_PHYS + off, 4096)],
+            )
+        };
+
+        // The address is free again by the third try.
+        dev.inner.lock().unwrap().mmap_enomem = 2;
+        assert_eq!(blob(12, 2, 0x20000), Ok(()));
+        assert_eq!(dev.inner.lock().unwrap().allocs.len(), 2);
+
+        // It never frees up: the same refusal as before, and the KGSL object is released.
+        dev.inner.lock().unwrap().mmap_enomem = u32::MAX;
+        assert_eq!(blob(13, 3, 0x30000), Err(Errno(libc::ENOMEM)));
+        let g = dev.inner.lock().unwrap();
+        assert_eq!(g.allocs.len(), 2);
+        assert_eq!(u32::MAX - g.mmap_enomem, 1 + ENOMEM_RETRY_MS.len() as u32);
     }
 
     #[test]
