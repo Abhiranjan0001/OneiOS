@@ -50,6 +50,11 @@ This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9
   `recovered mmap` or `mmap_svm failed`, guard allocation/mapping errors and any repeat service exits.
   This does not address the source of the out-of-window GPU reads.
 
+- KGSL-SVM frame timing now tracks successful `xnu:backboardd` submissions through fence completion and
+  guest readback. This interval includes time waiting for the fence worker. It excludes the initial upload.
+  The Tab S9 skips per-submit buffer scans for legacy guard addresses below its SVM window. Dynamic fault
+  guards remain enabled and reject driver-rounded mappings that would overlap another buffer or exceed the limit.
+
 ## Build and remaining hardware validation
 
 For a first retest, use the APK and runtime from the same successful `tab-s9-ipados` run. An existing installation can import the new runtime on its own.

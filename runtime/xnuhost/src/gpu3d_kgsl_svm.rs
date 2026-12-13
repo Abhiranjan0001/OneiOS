@@ -1076,6 +1076,7 @@ struct CtxBo {
 struct PendingSubmit {
     drawctxt_id: u32,
     kgsl_ts: u32,
+    render_at: Option<u64>,
     write_bos: Vec<DownloadBo>,
     keep_alive: Vec<Arc<SvmMapping>>,
 }
@@ -1331,6 +1332,14 @@ impl Guards {
             | if self.use_iocoherent { KGSL_MEMFLAGS_IOCOHERENT as u32 } else { 0 };
         let alloc = self.dev.alloc_svm(len, flags).inspect_err(|e| self.failure("alloc", base, len, e)).ok()?;
         let mmapsize = alloc.mmapsize.max(len);
+        // KGSL can round the mapping up beyond the free range checked above.
+        if mmapsize > len
+            && (mmapsize > va_end - base || used.iter().any(|&(a, l)| ranges_overlap(a, l, base, mmapsize)))
+        {
+            self.dev.free_id(alloc.id);
+            self.failure("range", base, mmapsize, &Errno(libc::ERANGE));
+            return None;
+        }
         let ptr = match self.dev.mmap_svm(alloc.id, base, mmapsize) {
             Ok(ptr) => ptr,
             Err(e) => {
@@ -1863,6 +1872,11 @@ impl KgslSvm {
     /// Maps a guard at each [`KNOWN_FAULT_VAS`] address that neither a guard nor a BO covers (real devices only: the
     /// guards are made by `open`, so a renderer without them never starts any).
     fn reguard_known(&self) {
+        // On the Tab S9 both legacy addresses are below the SVM window. Avoid locking and walking every BO
+        // on each submission. The fault watcher still handles addresses observed on this device.
+        if KNOWN_FAULT_VAS.iter().all(|&a| a < self.guards.va_start) {
+            return;
+        }
         let mut st = self.st();
         if !st.guards_on {
             return;
@@ -2584,7 +2598,12 @@ impl KgslSvm {
         let mut st = self.st();
         st.submits_period += 1;
         if let Some(c) = st.ctx.get_mut(&ctx_id) {
-            c.pending_ring.insert(ring_idx, PendingSubmit { drawctxt_id: queue_id, kgsl_ts, write_bos, keep_alive });
+            let render_at = (c.name == "xnu:backboardd").then(now_us);
+            if let Some(at) = render_at {
+                crate::frame_path::render_submit(at);
+            }
+            let pending = PendingSubmit { drawctxt_id: queue_id, kgsl_ts, render_at, write_bos, keep_alive };
+            c.pending_ring.insert(ring_idx, pending);
         }
         Ok(None)
     }
@@ -2905,7 +2924,7 @@ impl Gpu3d for KgslSvm {
                 let sync_pool = self.sync_pool.clone();
                 let telemetry = self.telemetry.clone();
                 let ram = self.guest_ram();
-                let PendingSubmit { drawctxt_id, kgsl_ts, write_bos, keep_alive } = pending;
+                let PendingSubmit { drawctxt_id, kgsl_ts, render_at, write_bos, keep_alive } = pending;
 
                 let log = self.log;
                 let on_done = Box::new(move |retired: bool| {
@@ -2929,6 +2948,10 @@ impl Gpu3d for KgslSvm {
                         return;
                     }
                     let stats = sync_pool.download(write_bos, ram);
+                    if let Some(at) = render_at {
+                        let now = now_us();
+                        crate::frame_path::render_retired(now, now.saturating_sub(at));
+                    }
                     if stats.copied_bytes > 0 {
                         telemetry.download_bytes.fetch_add(stats.copied_bytes, Ordering::Relaxed);
                     }
