@@ -1786,7 +1786,9 @@ impl KgslSvm {
             flags |= KGSL_MEMFLAGS_GPUREADONLY;
         }
         self.check_room(alloc_size)?;
-        let alloc = self.dev.alloc_svm(alloc_size, flags)?;
+        let alloc = self.dev.alloc_svm(alloc_size, flags).inspect_err(|e| {
+            err!(self, "gpu: kgsl-svm: context {ctx_id} alloc_svm failed at 0x{iova:x}, {alloc_size} bytes: {e}");
+        })?;
         let mmapsize = alloc.mmapsize.max(alloc_size);
 
         // If KGSL padded `mmapsize` beyond `alloc_size` (e.g. guard page), clear any overlap for the full mmap span.
@@ -1794,12 +1796,15 @@ impl KgslSvm {
             self.clear_overlapping_va(ctx_id, iova, mmapsize);
         }
 
+        let map_error = |e: &Errno| {
+            err!(self, "gpu: kgsl-svm: context {ctx_id} mmap_svm failed at 0x{iova:x}, {mmapsize} bytes: {e}");
+        };
         let ptr = match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
             Ok(p) => p,
             Err(Errno(libc::EEXIST)) => {
                 // Flush any remaining in-flight submits / retired mappings on this context and retry once.
                 self.flush_ctx(ctx_id);
-                match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
+                match self.dev.mmap_svm(alloc.id, iova, mmapsize).inspect_err(map_error) {
                     Ok(p) => p,
                     Err(e) => {
                         self.dev.free_id(alloc.id);
@@ -1808,6 +1813,7 @@ impl KgslSvm {
                 }
             }
             Err(e) => {
+                map_error(&e);
                 self.dev.free_id(alloc.id);
                 return Err(e);
             }

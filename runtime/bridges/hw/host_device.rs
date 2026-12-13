@@ -665,7 +665,8 @@ static TABLE: [HostDevice; 14] = [
     // - GPU launch/input latency: session 7 had 8.6-11 s touch-to-flush delays and up to 73 ms KGSL fences, with the
     //   animation GPU hold and interactive CPU clamp both off. Keep deadline scheduling, then hold the GPU top level
     //   across app-launch/gesture stalls and the CPU clamp briefly (the S24/S26 use the same controls).
-    // - Landscape 2560x1600@60 @2x (1280x800 pt): cap guest refresh during bring-up to reduce compositor work.
+    // - Session 8: backboardd lost a KGSL buffer. Render 2048x1280@60 (20 MiB vs 31.25 MiB per RGBA16F frame),
+    //   size CoreUI caches to guest RAM and limit retained prewarm pipelines under guest page pressure.
     //   The hardware supports 120 Hz, and an explicit hz=120 can restore it. Touch and pen rotate 270 deg CW
     //   onto the landscape frame while OneiOSDisplay rotates the layer 90 deg CW onto the 1600x2560 portrait panel.
     HostDevice {
@@ -677,8 +678,8 @@ static TABLE: [HostDevice; 14] = [
         platforms: &["kalama"],
         config: &[
             "panel-fallback=2560x1600@60",
-            "width=2560",
-            "height=1600",
+            "width=2048",
+            "height=1280",
             "scale=2",
             "hz=60",
             "touch-rotate=270",
@@ -694,9 +695,10 @@ static TABLE: [HostDevice; 14] = [
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
             "ram-gpu-reserve=896M",
+            "memory-class=auto",
             "sensors-hz=20",
             "session-mode=hosted",
-            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices,com.apple.biomed,com.apple.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices,com.apple.biomed,com.apple.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-max=256 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
         ],
         env: NONE,
         takeover: false,

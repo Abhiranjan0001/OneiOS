@@ -50,6 +50,7 @@ udmabuf = "[F] absent (/dev/udmabuf: No such file or directory); KGSL-SVM or 2D 
 # [F] DRM card0-DSI-1 (GTS9_ANA38407_AMSA10FA01) modes: 2560x1600@120/60/30 Hz.
 # [F] SurfaceFlinger wm size reports Physical size 1600x2560 (Physical density 340, Override density 300).
 # [F] /sys/class/backlight/panel0-backlight/max_brightness = 456.
+# Guest frame 2048x1280 at 60 Hz, scaled to the physical panel by Android.
 native_resolution = "2560x1600"
 refresh_hz = 120
 fallback = "2560x1600@60"

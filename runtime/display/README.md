@@ -88,7 +88,7 @@ The hosted AHardwareBuffer path waits for a release fence or completion notifica
   to the largest rectangle of its aspect, centred, over a black layer that fills the bars (1320x2868 on
   1440x3120: 1436x3120 at x = 2). When the guest's and panel's orientations differ, the helper rotates the
   layer 90 degrees clockwise by default before fitting it. `--rotate 0|90|180|270` selects another clockwise
-  rotation and `--rotate auto` restores the aspect-based choice. On the Tab S9, the 2560x1600 guest is rotated
+  rotation and `--rotate auto` restores the aspect-based choice. On the Tab S9, the 2048x1280 guest is rotated and scaled
   onto the 1600x2560 Android panel; the host profile applies the inverse 270-degree mapping to touch and S Pen.
   Both layers are at the top of the built-in display's stack.
 - **The panel.** The modes come from surfaceflinger (`DisplayControl`, the way scrcpy reads them): the active

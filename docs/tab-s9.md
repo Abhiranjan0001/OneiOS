@@ -2,7 +2,7 @@
 
 > **Experimental.** The SM-X710 owner reported reaching the iPadOS Home Screen on 2026-12-13 with the artifacts from
 > [run 49022416449](https://github.com/Abhiranjan0001/OneiOS/actions/runs/49022416449). The session was very slow. The
-> tablet drained its battery and booted One UI after charging. An in-place return is still unverified.
+> tablet drained its battery and booted One UI after charging. Later sessions confirmed in-place return using the volume keys.
 
 This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9wifi`, `SM8550` / `kalama`) with **iPadOS 27.0.1** (`iPad17,3` / `j820ap`, build `24A446`) instead of iOS. A 27.2.1 (`24B156`) profile exists as unfinished groundwork, but it is not currently buildable end-to-end or offered by the app/CI.
 
@@ -19,7 +19,7 @@ This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9
 
 ## iPadOS guest target (`iPad17,3` / `j820ap`)
 
-- **Guest identity:** `iPad17,3` (`J820` / `J820AP`, `chip_id=0x8142`, `board_id=0x0C`), `artwork-device-idiom="pad"`, no Dynamic Island (`island-notch-location` omitted), `@2x` UI scale (`1280x800` points at `2560x1600`, or `800x1280` points if portrait).
+- **Guest identity:** `iPad17,3` (`J820` / `J820AP`, `chip_id=0x8142`, `board_id=0x0C`), `artwork-device-idiom="pad"`, no Dynamic Island (`island-notch-location` omitted), `@2x` UI scale (`1024x640` points at `2048x1280`).
 - **Profiles:**
   - `profiles/ipados-27.0.1-iPad17,3.toml` (`24A446`, the supported target)
   - `profiles/ipados-27.2.1-iPad17,3.toml` (`24B156`, incomplete: its J820 security pins, class/prelink records, runtime kb key, and app choice are not finished)
@@ -30,13 +30,18 @@ This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9
 ## Current Tab S9 defaults and known limits
 
 - `panel-fallback=2560x1600@60`, `scale=2`, `display-present=window`, and `display-format=rgba16f`. The 60 Hz guest default reduces display work during bring-up. Set `hz=120` in the session configuration to restore 120 Hz. The display helper rotates the landscape guest onto Android's portrait layer space; `touch-rotate=270` and `pen-rotate=270` apply the inverse input mapping.
-- Task-aware `ram=auto` fitting with `ram-gpu-reserve=896M`. Session 7 peaked at 815 MiB KGSL-SVM and 2,220 MiB host MemAvailable, but the guest allocation was 1,792 MiB; iPadOS fell to 109 MiB available and logged 99 jetsam kills. The reduced reserve targets a 2,048 MiB guest allocation while retaining margin over the observed KGSL peak; confirm both values and stability on hardware.
+- Session 8 (d34b477a) reached 2048 MiB guest RAM with 896 MiB reserved for GPU sizing. This estimate is not a cap.
+  KGSL reported 1058 MiB held and host MemAvailable reached a low of 1753 MiB. Keep automatic sizing and host headroom.
+- The next build renders 2048x1280 at 60 Hz and scales to the panel, reducing each full RGBA16F frame from 31.25 to
+  20 MiB. It sets memory-class=auto and caps retained Metal prewarm pipelines at 256 instead of 1024. To compare
+  with session 8, set width=2560, height=1600 and memory-class=off in xnuhost.conf and restore oneios-prewarm-max=1024
+  in the boot arguments. Check edge taps, widget layout, GPU faults and app launch time after the change.
 - The Tab S9 remains hosted-only. Hold both volume buttons for three seconds to request an in-place return to One UI.
   The switch script arms the host-side key readers before the guest starts.
 - **Metal is built into the Tab S9 runtime archive starting with `0.99.3-tabs9metal`.** The workflow builds the verified `iPad17,3 24A446` sidecar and checks that the runtime contains it. Import the runtime through OneOS to update the existing image. The runtime checks both product and build when selecting its packaged add-on.
-- The owner booted the iPad-targeted Metal add-on on SM-X710. Session 7 confirms the add-on signature checks pass and the Adreno 740 KGSL-SVM 3D renderer starts with successful fences. That did not make the UI usable: Home frames fell from about 7/s to below 1/s, touch-to-frame delay reached 11 s, iPadOS reported 109 MiB available and 99 jetsam kills, while the host retained 2,228 MiB MemAvailable. KGSL peaked at 815 MiB and helper copy/post took only a few milliseconds. The host profile now pairs the 896 MiB GPU reserve with a 1.5 s GPU animation hold and 250 ms interactive CPU clamp; the phone manifest mirrors these settings. Verify the effective settings, guest RAM, KGSL peak, frame rate, jetsam, temperature, and return to One UI on hardware. The session's volume-key return reached One UI in place. The half-float memfd path avoids unsupported direct-copy attempts and their timeouts.
-- That session ended after xnuhost received signal 15 and entered shutdown. Whether the Android services and display were restored must be checked in `return.log` and `return.outcome`.
-- Stable Home Screen use, touch and S Pen after the latest rotation changes, audio, Wi-Fi, Bluetooth, and a clean return still need hardware verification.
+- Session 8 logged 136 GPU page faults and a 240 KiB KGSL buffer failure just before backboardd exited.
+  The log does not establish causality. Touch-to-flush reached 24.9 seconds and 164 of 298 jetsam kills were due to
+  page shortage. The volume chord worked and One UI was restored in place. Daily use and peripherals remain unverified.
 
 ## Build and remaining hardware validation
 
@@ -54,7 +59,7 @@ To rebuild from source or validate the rest of the port, follow the steps below.
    - Build the fully prelinked hosted kernel with `oneios-tool build kernel --profile ipados-27.0.1-24A446 --out tab-s9`, then build the runtime and iPadOS image set. The `tab-s9-ipados` GitHub Actions workflow builds and checks the kernel and produces the runtime/APK artifacts without distributing Apple firmware. Enable both `build_kernel` and `build_runtime` when requesting a runtime artifact manually. The APK job uses the OneOS commit pinned by the branch.
 2. Install the newest artifacts on the rooted SM-X710 and retest the current fixes:
    - Reach the Lock Screen and Home Screen without the earlier zram/OOM failure.
-   - Verify `2560x1600@60` landscape output, `window` presentation, half-float frames, and touch/S Pen coordinates in both orientations. Compare `frame:` and `input: touch:` in `xnuhost.log` while opening Settings and returning to the Home Screen.
+   - Verify `2048x1280@60` landscape output, `window` presentation, half-float frames, and touch/S Pen coordinates in both orientations. Compare `frame:` and `input: touch:` in `xnuhost.log` while opening Settings and returning to the Home Screen.
    - Hold Volume Up + Volume Down and confirm an in-place return to One UI, including after a forced xnuhost stop.
 3. Verify KGSL-SVM stability with `ram-gpu-reserve=896M` and the automatic session reserve, then test audio, Wi-Fi, Bluetooth, backlight (`456` maximum), sensors, and clean restoration of every Android service.
 4. Build the Metal add-on with `oneios-tool build guest metal --device iPad17,3 --build 24A446` on macOS. If
