@@ -662,6 +662,9 @@ static TABLE: [HostDevice; 14] = [
     //   Session 7 peaked at 815 MiB KGSL; with 1024M reserved, refreshed ram=auto chose 1792 MiB and iPadOS ended
     //   with 109 MiB available and 99 jetsam kills. 896M targets the next 256 MiB RAM step while the same session's
     //   host MemAvailable stayed above 2.2 GiB. Recheck both margins on the next boot.
+    // - GPU launch/input latency: session 7 had 8.6-11 s touch-to-flush delays and up to 73 ms KGSL fences, with the
+    //   animation GPU hold and interactive CPU clamp both off. Keep deadline scheduling, then hold the GPU top level
+    //   across app-launch/gesture stalls and the CPU clamp briefly (the S24/S26 use the same controls).
     // - Landscape 2560x1600@60 @2x (1280x800 pt): cap guest refresh during bring-up to reduce compositor work.
     //   The hardware supports 120 Hz, and an explicit hz=120 can restore it. Touch and pen rotate 270 deg CW
     //   onto the landscape frame while OneiOSDisplay rotates the layer 90 deg CW onto the 1600x2560 portrait panel.
@@ -683,6 +686,9 @@ static TABLE: [HostDevice; 14] = [
             "display-present=window",
             "display-format=rgba16f",
             "gpu=auto",
+            "gpu-level=deadline",
+            "gpu-anim-hold-ms=1500",
+            "cpu-ui-hold-ms=250",
             "pen=auto",
             "encoder=auto",
             "hw-backend-haptics=treble",
