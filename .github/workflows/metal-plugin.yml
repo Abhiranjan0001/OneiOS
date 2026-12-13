@@ -132,7 +132,11 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
-          tools/oneios-tool/target/release/oneios-tool build guest metal --device "${ONEIOS_METAL_TARGET%% *}" --build "${ONEIOS_METAL_TARGET##* }" --out out/userland 2>&1 | tee metal-build.log
+          tool=tools/oneios-tool/target/release/oneios-tool
+          "$tool" build guest metal-rt source
+          # The RT worktree selects the pinned nightly via its rust-toolchain.toml.
+          (cd out/m2v-rt/src && rustup component add rust-src)
+          "$tool" build guest metal --device "${ONEIOS_METAL_TARGET%% *}" --build "${ONEIOS_METAL_TARGET##* }" --out out/userland 2>&1 | tee metal-build.log
       - name: Build the capture plug-in for the same guest runtime
         if: startsWith(inputs.target, 'iPhone18,2 ')
         timeout-minutes: 10
