@@ -152,8 +152,42 @@ jobs:
     with:
       target: 'iPad17,3 24A446'
 
+  native-input:
+    if: ${{ github.event_name == 'push' || (inputs.build_runtime && inputs.build_kernel) }}
+    runs-on: ubuntu-24.04
+    outputs:
+      reused: ${{ steps.pin.outputs.reused }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - id: pin
+        name: Verify the matching signed native guest bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base=e02ede6a20a2d599499953023e718d7f335e1eaa
+          [ "$GITHUB_REPOSITORY" = Abhiranjan0001/OneiOS ] || exit 0
+          git fetch --depth=1 origin "$base" || exit 0
+          git diff --quiet "$base" HEAD -- tools/oneios-tool scripts/ios runtime/ikernel-gpuhost/patches/reims-vgpu userland/metal/ikernel-patches/reims-vgpu || exit 0
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16774039758/zip" > "$RUNNER_TEMP/guest.zip" || exit 0
+          echo "1e08fe444e7de5eb92d8c7f4f34fbef101cad90149d68cfd0c1ec8bd362241b3  $RUNNER_TEMP/guest.zip" | sha256sum -c -
+          mkdir -p out/native
+          unzip -q "$RUNNER_TEMP/guest.zip" -d out/native
+          (cd out/native && sha256sum --strict -c reims.sha256)
+          test -s out/native/TabS9Services.bundle/idroid-dns
+          test -s out/native/TabS9Services.bundle/iDroidAudio.driver/iDroidAudio
+          echo 'reused=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.pin.outputs.reused == 'true'
+        with:
+          name: ikernel-reims
+          path: out/native/
+          if-no-files-found: error
+          retention-days: 1
+
   reims:
-    if: ${{ github.event_name == 'push' || inputs.build_runtime }}
+    needs: native-input
+    if: needs.native-input.outputs.reused != 'true'
     uses: ./.github/workflows/metal-plugin.yml
     with:
       reims_only: true
@@ -161,10 +195,11 @@ jobs:
       mac_image: ${{ inputs.mac_image || 'macos-26-intel' }}
 
   runtime-package:
-    needs: [checks-and-tests, ipados-pins-and-kernel, hosted-input, ipad-metal, reims]
+    needs: [checks-and-tests, ipados-pins-and-kernel, hosted-input, ipad-metal, native-input, reims]
     if: >-
       ${{ !cancelled() && needs.checks-and-tests.result == 'success' &&
-      needs.ipados-pins-and-kernel.result == 'success' && needs.reims.result == 'success' &&
+      needs.ipados-pins-and-kernel.result == 'success' && needs.native-input.result == 'success' &&
+      (needs.native-input.outputs.reused == 'true' || needs.reims.result == 'success') &&
       needs.hosted-input.result == 'success' &&
       (needs.hosted-input.outputs.reused == 'true' || needs.ipad-metal.result == 'success') }}
     runs-on: ubuntu-24.04
