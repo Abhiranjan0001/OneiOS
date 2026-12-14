@@ -174,8 +174,26 @@ pub fn attr_req(register_updates: bool) -> Vec<u8> {
 
 /// sns_client_request_msg around `payload` (may be empty: the request field is sent even then).
 pub fn client_request(suid: &Suid, msg_id: u32, payload: &[u8], delivery: u64) -> Vec<u8> {
+    client_request_batched(suid, msg_id, payload, delivery, None)
+}
+
+/// sns_client_request_msg with sns_std_request.batching = batch_spec { 1 batch_period (us) } when `batch_us` is given:
+/// the hub then holds a stream's samples and sends them in one report a period (as the Android HAL's
+/// maxReportLatency), not one report a sample. The batch_spec's wire type is from libssc's sns_std.proto as the HAL
+/// fills it (uint32, varint) [I: not in a file here]; a hub that reads it otherwise refuses the request, and the
+/// caller then asks again without it.
+pub fn client_request_batched(
+    suid: &Suid,
+    msg_id: u32,
+    payload: &[u8],
+    delivery: u64,
+    batch_us: Option<u32>,
+) -> Vec<u8> {
     let suspend = Writer::new().varint(1, PROC_APSS).varint(2, delivery).done();
     let mut request = Writer::new();
+    if let Some(us) = batch_us {
+        request.bytes(1, &Writer::new().varint(1, u64::from(us)).done());
+    }
     if !payload.is_empty() {
         request.bytes(2, payload);
     }
@@ -249,7 +267,8 @@ pub fn parse(d: &[u8]) -> Option<Sns<'_>> {
 
 fn suid_of(p: &[u8]) -> Option<Suid> {
     let (mut s, mut got) = (Suid::default(), 0);
-    for f in pb::fields(p)? {
+    for field in pb::Reader::new(p) {
+        let f = field.ok()?;
         match (f.num, f.wire) {
             (1, pb::FIXED64) => {
                 s.low = f.v;
@@ -275,17 +294,20 @@ pub struct Event<'a> {
 
 /// A sns_client_event_msg: its SUID and its events; None when malformed.
 pub fn events(p: &[u8]) -> Option<(Suid, Vec<Event<'_>>)> {
-    let fields = pb::fields(p)?;
+    // Validate the entire report before returning any events, including when the SUID follows them.
     let mut suid = Suid::default();
-    for f in &fields {
+    let mut out = Vec::new();
+    for field in pb::Reader::new(p) {
+        let f = field.ok()?;
         if f.num == 1 && f.wire == pb::LEN {
             suid = suid_of(f.data)?;
         }
-    }
-    let mut out = Vec::new();
-    for f in fields.iter().filter(|f| f.num == 2 && f.wire == pb::LEN) {
+        if f.num != 2 || f.wire != pb::LEN {
+            continue;
+        }
         let mut e = Event { msg_id: 0, timestamp: 0, payload: &[] };
-        for g in pb::fields(f.data)? {
+        for field in pb::Reader::new(f.data) {
+            let g = field.ok()?;
             match (g.num, g.wire) {
                 (1, pb::FIXED32) => e.msg_id = g.v as u32,
                 (2, pb::FIXED64) => e.timestamp = g.v,
@@ -417,7 +439,8 @@ pub fn physical_sample_rate(p: &[u8]) -> Option<f32> {
 /// 1025: the floats and the status (accuracy 0-3); None when it is not a sns_std_sensor_event.
 pub fn sensor_event(p: &[u8]) -> Option<(Vec<f32>, u32)> {
     let (mut data, mut status) = (Vec::new(), 0u32);
-    for f in pb::fields(p)? {
+    for field in pb::Reader::new(p) {
+        let f = field.ok()?;
         match (f.num, f.wire) {
             (1, pb::FIXED32 | pb::LEN) => pb::floats(&f, &mut data, 16),
             (1, _) => return None,

@@ -278,3 +278,16 @@ pin changed; the commits are those read. Taken since (fix/s24-fps-heat-camera, 2
   source for the GMU's HFI protocol, not a blob, and is not needed here.
 - A pin moves by a new commit in `scripts/setup/get-references.sh` (or `kernel/pins.sh` for the kernel's four), with
   the reason in the commit message.
+
+
+## Native runtime reference pin
+
+The GPL-3.0-or-later iDroid source (`https://github.com/tiann/iDroid`) is pinned at commit
+`3bf37771725bf09e4e95c1e4a2e5e5575ac6e889` in `tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs`
+(`IDROID_COMMIT`, replacing the earlier `external/ikernel-oneios` submodule gitlink). `oneios-tool build ikernel`
+extracts that commit via `git archive` from `IDROID_REF`, `out/ref/idroid`, or a one-commit shallow bare fetch into
+`out/ikernel-cache/idroid.git` for the C++ reference (`ref`), the iOS guest helpers and tests (`guest`), the Go
+firmware-prep fallback (`fwprep --fwprep-ref`), and the GPU stack (`gpu`, which fetches the upstream pins declared in
+iDroid's `gpu/sources.lock`: `reims-vgpu`, `metal2vulkan`, `libadrenotools`, and `mesa`, and applies iDroid's
+`gpu/patches`). See [Native iOS runtime](native-runtime.md) for licensing and driver boundaries; this pin is not an
+input to standard hosted XNU builds.

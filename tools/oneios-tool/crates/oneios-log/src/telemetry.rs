@@ -1,5 +1,5 @@
 //! Structured session telemetry extracted from a redacted `xnuhost-session.log` for app reports:
-//! FPS history (`display: N s: flushes M`), temperature and battery discharge history
+//! FPS history (native scanout flips or hosted display flushes), temperature and battery discharge history
 //! (`thermal: N s: host CPU ...; battery T C, Discharging -X mA, case C C, SoC S C`), thermal
 //! level transitions (`thermal: <level> (was ...)`), and kernel/host fault counts via
 //! [`crate::app_summary::summarize_text`]. Output is compact, capped (at most 300 samples per
@@ -36,6 +36,7 @@ pub struct BatteryPoint {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Telemetry {
+    pub runtime_engine: Option<RuntimeEngine>,
     pub duration_s: u64,
     pub fps_samples: Vec<FpsPoint>,
     pub temp_samples: Vec<TempPoint>,
@@ -61,6 +62,14 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+fn native_scanout(line: &str) -> Option<f64> {
+    let (frames, tail) = line.strip_prefix("ikernel: scanout: ")?.split_once(" frames flipped (")?;
+    let (_, window) = tail.rsplit_once(") in ")?;
+    let frames = frames.parse::<u64>().ok()?;
+    let secs = window.strip_suffix(" s")?.parse::<f64>().ok()?;
+    (secs.is_finite() && secs > 0.0).then(|| round1(frames as f64 / secs))
+}
+
 fn downsample<T: Clone>(items: &[T], max: usize) -> Vec<T> {
     if items.len() <= max || max == 0 {
         return items.to_vec();
@@ -82,7 +91,7 @@ fn parse_number_after(text: &str, needle: &str) -> Option<f64> {
 fn thermal_rank(level: &str) -> u8 {
     match level {
         "nominal" => 0,
-        "fair" => 1,
+        "fair" | "moderate" => 1,
         "serious" | "heavy" => 2,
         "critical" | "trapping" | "sleeping" => 3,
         _ => 0,
@@ -189,6 +198,7 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
     let duration_s = (end_t - start_t).max(0.0).round() as u64;
 
     let mut fps_samples = Vec::new();
+    let mut scanout_fps = Vec::new();
     let mut temp_samples = Vec::new();
     let mut battery_samples = Vec::new();
     let mut peak_level: Option<String> = None;
@@ -222,7 +232,9 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
         }
         match r.src {
             Src::Host(_) => {
-                if let Some(rest) = line.strip_prefix("display: ") {
+                if let Some(fps) = native_scanout(line) {
+                    scanout_fps.push(FpsPoint { t: rel_t, fps });
+                } else if let Some(rest) = line.strip_prefix("display: ") {
                     if let (Some(secs), Some(flushes)) = (
                         rest.split(" s:").next().and_then(|s| s.trim().parse::<f64>().ok()),
                         parse_number_after(rest, ": flushes "),
@@ -231,13 +243,18 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
                             fps_samples.push(FpsPoint { t: rel_t, fps: round1(flushes / secs) });
                         }
                     }
-                } else if let Some(rest) = line.strip_prefix("thermal: ") {
-                    if let Some(end) = rest.find(" (was ") {
-                        let lvl = rest[..end].trim();
-                        if !lvl.contains(' ') {
-                            if peak_level.as_deref().map_or(true, |cur| thermal_rank(lvl) > thermal_rank(cur)) {
-                                peak_level = Some(lvl.to_string());
-                            }
+                } else if let Some(rest) =
+                    line.strip_prefix("ikernel: thermal: ").or_else(|| line.strip_prefix("thermal: "))
+                {
+                    let level = rest.split_once(" (was ").map(|(level, _)| level).or_else(|| {
+                        let (_, transition) = rest.strip_prefix("pressure ")?.split_once(" -> ")?;
+                        transition.split_once(" (").map(|(level, _)| level)
+                    });
+                    if let Some(level) = level {
+                        if !level.contains(' ')
+                            && peak_level.as_deref().map_or(true, |cur| thermal_rank(level) > thermal_rank(cur))
+                        {
+                            peak_level = Some(level.to_string());
                         }
                         let soc_c = parse_number_after(rest, "SoC ");
                         let case_c = parse_number_after(rest, "case ");
@@ -310,8 +327,9 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
     }
 
     Telemetry {
+        runtime_engine: runtime_engine(records),
         duration_s,
-        fps_samples,
+        fps_samples: if scanout_fps.is_empty() { fps_samples } else { scanout_fps },
         temp_samples,
         battery_samples,
         peak_level,
@@ -329,32 +347,100 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeEngine {
+    Xnu,
+    Gunyah,
+    Ikernel,
+}
+
+impl RuntimeEngine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Xnu => "xnu",
+            Self::Gunyah => "gunyah",
+            Self::Ikernel => "ikernel",
+        }
+    }
+}
+
+/// Only runtime-owned boot records identify an engine. Mode and platform-switch settings
+/// can select a different value from the engine that really ran this boot.
+fn runtime_engine(records: &[parse::Rec]) -> Option<RuntimeEngine> {
+    let mut engine = None;
+    for r in records.iter().filter(|r| r.src == Src::Host('I')) {
+        let line = r.text.as_str();
+        let observed = if let Some((_, engine)) =
+            line.strip_prefix("versions: runtime ").and_then(|s| s.rsplit_once(", engine "))
+        {
+            match engine {
+                "xnu" => Some(RuntimeEngine::Xnu),
+                "gunyah" => Some(RuntimeEngine::Gunyah),
+                "ikernel" => Some(RuntimeEngine::Ikernel),
+                _ => return None,
+            }
+        } else if line
+            .strip_prefix("cpu0: entering the kernel at 0x")
+            .is_some_and(|s| u64::from_str_radix(s, 16).is_ok())
+        {
+            Some(RuntimeEngine::Xnu)
+        } else if line
+            .strip_prefix("ikernel: cpus=")
+            .and_then(|s| s.split_once(" ram="))
+            .is_some_and(|(cpus, _)| cpus.parse::<u32>().is_ok())
+            || line.strip_prefix("ikernel: started, pid ").is_some_and(|pid| pid.parse::<u32>().is_ok())
+            || native_scanout(line).is_some()
+        {
+            Some(RuntimeEngine::Ikernel)
+        } else {
+            None
+        };
+        if let Some(observed) = observed {
+            if engine.is_some_and(|engine| engine != observed) {
+                return None;
+            }
+            engine = Some(observed);
+        }
+    }
+    engine
+}
+
 /// Match only the runtime version from the host's versions record, never the rest of the line.
-/// Versions are short numeric triples with an optional `v` prefix or `-dev` suffix.
-fn runtime_version(log: &parse::Log) -> Option<&str> {
-    let boot = boots(log).pop()?;
-    let record = log.recs[boot.first..boot.end]
+/// Versions are short numeric triples with an optional `v` prefix and one bounded alphanumeric suffix.
+fn runtime_version(records: &[parse::Rec]) -> Option<&str> {
+    let record = records
         .iter()
         .rev()
         .find_map(|r| matches!(r.src, Src::Host(_)).then(|| r.text.strip_prefix("versions: runtime ")).flatten())?;
     let version = record.split_whitespace().next()?;
     let numeric = version.strip_prefix('v').unwrap_or(version);
-    let numeric = numeric.strip_suffix("-dev").unwrap_or(numeric);
+    let numeric = if let Some((numeric, tag)) = numeric.split_once('-') {
+        if tag.is_empty() || tag.len() > 24 || !tag.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        numeric
+    } else {
+        numeric
+    };
     let fields: Vec<_> = numeric.split('.').collect();
     (fields.len() == 3 && fields.iter().all(|s| !s.is_empty() && s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit())))
         .then_some(version)
 }
 
-/// Read the version from a bounded snapshot for the session picker.
-pub fn session_version(text: &str) -> Option<String> {
-    runtime_version(&parse::parse("xnuhost-session.log", text.as_bytes())).map(str::to_owned)
+/// Read the version and engine seen in the last boot of a bounded snapshot for the picker.
+pub fn session_metadata(text: &str) -> (Option<String>, Option<RuntimeEngine>) {
+    let log = parse::parse("xnuhost-session.log", text.as_bytes());
+    let Some(boot) = boots(&log).pop() else { return (None, None) };
+    let records = &log.recs[boot.first..boot.end];
+    (runtime_version(records).map(str::to_owned), runtime_engine(records))
 }
 
-/// Serialize only explicit numeric fields and the version from the same boot. No free text,
+/// Serialize only explicit numeric fields, the version and the engine from the same boot. No free text,
 /// configuration, failure detail, or hardware identifiers are allowed in performance submissions.
 pub fn performance_only(text: &str) -> Option<Value> {
     let log = parse::parse("xnuhost-session.log", text.as_bytes());
-    let version = runtime_version(&log)?;
+    let boot = boots(&log).pop()?;
+    let version = runtime_version(&log.recs[boot.first..boot.end])?;
     let mut t = extract_log(text, &log);
     t.fps_samples.retain(|p| (0.0..=1000.0).contains(&p.fps));
     let valid_temp = |val: Option<f64>| val.filter(|v| (-50.0..=180.0).contains(v));
@@ -471,6 +557,9 @@ impl Telemetry {
                 "crashes": self.crashes,
             },
         });
+        if let Some(engine) = self.runtime_engine {
+            metrics["runtime_engine"] = json!(engine.as_str());
+        }
         if let Some(version) = performance_version {
             metrics["runtime_version"] = json!(version);
         } else {
@@ -510,6 +599,50 @@ impl Telemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_report_uses_panel_flips_and_keeps_thermal_pressure_peaks() {
+        let log = "\
+[0.000] xnuhost I versions: runtime 0.1.83
+[10.000] xnuhost I ikernel: scanout: 1102 frames flipped (0 skipped, 0 dropped, 0 ebusy) in 10 s
+[10.000] xnuhost I display: 10 s: flushes 1200
+[11.000] xnuhost I ikernel: thermal: pressure nominal -> heavy (case 39.5 C, SoC 95.3 C)
+[30.000] xnuhost I thermal: 30 s: host CPU 516% of 800 (sys 233%, user 239%, irq 45%), swap in 2 out 0 KiB/s, xnuhost 6%; battery 36.2 C, Full -592 mA; case 45.4 C, SoC 86.5 C (cpu-2-1-1)
+[31.000] xnuhost I ikernel: thermal: pressure heavy -> moderate (case 45.1 C, SoC 84.0 C)
+";
+        let report = performance_only(log).unwrap();
+        assert_eq!(report["runtime_engine"], "ikernel");
+        assert_eq!(report["fps"]["avg"], 110.2);
+        assert_eq!(report["fps"]["samples"].as_array().unwrap().len(), 1);
+        assert!(report["temp"].get("peak_level").is_none());
+        assert_eq!(extract(log).to_json()["temp"]["peak_level"], "heavy");
+        assert_eq!(report["temp"]["soc_max_c"], 95.3);
+        assert_eq!(report["temp"]["samples"].as_array().unwrap().len(), 3);
+        assert_eq!(report["battery"]["samples"][0]["ma"], -592);
+    }
+
+    #[test]
+    fn engine_is_taken_from_runtime_evidence_of_the_last_boot() {
+        let earlier = "[0] xnuhost I xnuhost: session ABI 1, mode takeover, pid 1\n\
+                       [1] xnuhost I cpu0: entering the kernel at 0xfffffe0007004000\n";
+        assert_eq!(session_metadata(earlier).1, Some(RuntimeEngine::Xnu));
+        let later = "[2] xnuhost I oneios-gunyah: session ABI 1, mode gunyah, pid 2\n\
+                     [3] xnuhost I versions: runtime 1.2.4 (git unknown), engine gunyah\n\
+                     [4] xnuhost I display: 1 s: flushes 60\n";
+        let log = format!("{earlier}{later}");
+        assert_eq!(session_metadata(&log), (Some("1.2.4".into()), Some(RuntimeEngine::Gunyah)));
+        assert_eq!(performance_only(&log).unwrap()["runtime_engine"], "gunyah");
+        for unknown in [
+            later.replace(", engine gunyah", ""),
+            later.replace("engine gunyah", "engine kvm"),
+            later.replace("[3] xnuhost I", "[3] guest"),
+            format!("{later}[5] xnuhost I ikernel: started, pid 37\n"),
+        ] {
+            assert_eq!(session_metadata(&format!("{earlier}{unknown}")).1, None);
+        }
+        let fake = "engine=ikernel\n[0] guest ikernel: started, pid 42\n[1] xnuhost I gpu-host: ikernel is active\n";
+        assert_eq!(session_metadata(fake).1, None);
+    }
 
     #[test]
     fn extracts_fps_temp_battery_and_faults() {
@@ -594,5 +727,26 @@ xnuhost !! fault on a host thread: signal, address 0x0
             assert!(!metrics.to_string().contains(forbidden), "{metrics}");
         }
         assert!(performance_only(&log.replace("1.2.4-dev", "unknown")).is_none());
+    }
+
+    #[test]
+    fn performance_versions_allow_one_bounded_build_suffix() {
+        let log = |version| {
+            format!("[0] xnuhost I versions: runtime {version} (git unknown)\n[1] xnuhost I display: 1 s: flushes 60\n")
+        };
+        for v in ["0.1.83", "0.1.83-dev", "0.1.83-boot24fixes", "v0.1.83-RC1"] {
+            assert_eq!(performance_only(&log(v)).unwrap()["runtime_version"], v);
+        }
+        for v in [
+            "unknown",
+            "0.1.83-",
+            "0.1.83-boot24-fixes",
+            "0.1.83-user@example",
+            "0.1.83-abcdefghijklmnopqrstuvwxyz",
+            "0.1.83/boot24",
+            "0.1.83123",
+        ] {
+            assert!(performance_only(&log(v)).is_none(), "{v}");
+        }
     }
 }

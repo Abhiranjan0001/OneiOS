@@ -189,6 +189,13 @@ named!(
     Mode { Takeover = "takeover", Bench = "bench" }
 );
 named!(
+    /// engine=: what runs iOS. xnu (the default: Apple's XNU hosted in this process, vCPUs and virtio) or ikernel
+    /// (`--mode ikernel`: the ikernel executable runs iOS's processes as Linux processes and xnuhost is its driver bridge
+    /// and supervisor, ikernel_host/; docs/booter.md "ikernel mode"). `runtime=` is the runtime folder, so the switch is
+    /// named `engine=`; `mode=ikernel` sets it too.
+    Engine { Xnu = "xnu", Ikernel = "ikernel" }
+);
+named!(
     /// session-mode=: hosted (built-in default for unknown/other phones: iOS runs beside One UI) or takeover (Android
     /// takeover, docs/booter.md 2.9d: default on S23/S24/S25/S26 Snapdragon Galaxy flagships when mode=takeover and
     /// input=1; turns the native touchscreen's grab on unless touch-exclusive= was given; explicit session-mode=hosted
@@ -333,7 +340,7 @@ pub struct ProductionFusesDecision {
 }
 
 /// Whether the last whitespace-delimited `<key>=<value>` token in `boot_args` sets `<key>` to `0`.
-fn boot_arg_is_zero(boot_args: &str, key: &str) -> bool {
+pub(crate) fn boot_arg_is_zero(boot_args: &str, key: &str) -> bool {
     boot_args
         .split_whitespace()
         .filter_map(|tok| tok.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')))
@@ -606,6 +613,7 @@ macro_rules! take {
 
 /// The keys whose being given decides a merge or a default ([`Config::given`]).
 const GIVEN_KEYS: &[&str] = &[
+    "engine",
     "gpu",
     "gpu-level",
     "gpu-priority",
@@ -635,6 +643,7 @@ const GIVEN_KEYS: &[&str] = &[
     "display",
     "display-format",
     "panel-fallback",
+    "ipsw-profile",
     "scale",
     "scale-fixup",
     "corner-radius",
@@ -746,6 +755,10 @@ pub struct Config {
 
     pub session_abi: i32,
     pub mode: Mode,
+    /// engine= (xnu): what runs iOS; ikernel_host/ for `ikernel`
+    pub engine: Engine,
+    /// ikernel-* keys (ikernel_host::options): read in every mode, used with engine=ikernel only
+    pub ikernel: crate::ikernel_host::options::Settings,
     pub runtime: String,
     pub image: String,
     pub data: String,
@@ -857,6 +870,8 @@ pub struct Config {
     /// bench run) instead of PANEL_*, for a phone whose panel is not the S24 Ultra's (the Galaxy S25 and A56:
     /// 1080x2340@120). None: unset; hz 0: not given.
     pub panel_fallback: Option<PanelMode>,
+    /// Advisory IPSW build identifier only. Never changes the staged image.
+    pub ipsw_profile: Option<String>,
     /// UI scale, pixels per point: 3 (480x1040 points, the default) or 2 (720x1560)
     pub scale: u32,
     /// the QuartzCore text fixups a scale of 3 needs (scale_fixups): on by default
@@ -1344,6 +1359,8 @@ impl Config {
             unsupported_display: None,
             session_abi: 1,
             mode: Mode::Takeover,
+            engine: Engine::Xnu,
+            ikernel: crate::ikernel_host::options::Settings::default(),
             runtime: String::new(),
             image: String::new(),
             data: String::new(),
@@ -1397,6 +1414,7 @@ impl Config {
             height: 0,
             hz: 0,
             panel_fallback: None,
+            ipsw_profile: None,
             scale: 3,
             scale_fixup: true,
             corner_radius: 0,
@@ -1545,6 +1563,17 @@ impl Config {
         let fmt_ok = |ok: bool| if ok { Ok(()) } else { Err(SetError::BadValue) };
         match key {
             "session-abi" => self.session_abi = parse::atoi(value),
+            // `--mode ikernel`: the session is still the OneOS one (mode=takeover); what runs iOS changes.
+            "mode" if value == "ikernel" => {
+                self.engine = Engine::Ikernel;
+                self.given.insert("engine");
+            }
+            "engine" => self.engine = named(Engine::parse(value))?,
+            _ if key.starts_with("ikernel-") => match self.ikernel.set(key, value) {
+                Ok(()) => {}
+                Err(crate::ikernel_host::options::KeyError::Unknown) => return Err(SetError::UnknownKey),
+                Err(crate::ikernel_host::options::KeyError::Bad) => return Err(SetError::BadValue),
+            },
             "mode" => {
                 text(value, 16)?;
                 match Mode::parse(value) {
@@ -1637,6 +1666,7 @@ impl Config {
             }
             // WxH or WxH@HZ: the mode a session assumes when the panel cannot be read (panel_fallback)
             "panel-fallback" => self.panel_fallback = Some(panel_fallback(value).ok_or(BadSetting)?),
+            "ipsw-profile" => self.ipsw_profile = Some(text(value, 32)?),
             "scale" => {
                 let scale = parse::atoi(value) as u32;
                 fmt_ok(scale == 2 || scale == 3)?;
@@ -2072,6 +2102,7 @@ impl Config {
         take!(self, image, "s25-case-cpu-cap", s25_case_cpu_cap);
         take!(self, image, "takeover-reclaim", takeover_reclaim);
         take!(self, image, "takeover-swappiness", takeover_swappiness);
+        take!(self, image, "engine", engine);
         // display= of the image set (image/xnuhost.conf or overlay/userland/xnuhost.conf): until 2026-11-27 it was
         // parsed into `image` and dropped, so display=drm in takeover left xnuhost on shm while the switch stopped
         // surfaceflinger and skipped oneios-display (black panel). The command line still wins.
@@ -2323,6 +2354,7 @@ impl Config {
         }
         // panel-fallback: the command line's, else the image set's, else the host phone's
         self.panel_fallback = self.panel_fallback.or(image.panel_fallback).or(device.panel_fallback);
+        self.ipsw_profile = self.ipsw_profile.take().or(image.ipsw_profile.clone()).or(device.ipsw_profile.clone());
         take!(self, image, "display-direct", display_direct);
         take!(self, image, "display-format", display_format);
         // The KMS back end scans out 32-bit pixels: half floats only go to a display helper (shm) or nowhere.
@@ -2488,6 +2520,10 @@ impl Config {
         if self.disks.is_empty() {
             self.disks = image.disks.clone();
         }
+        // engine=ikernel: no kernel, no disks, no guest RAM (finish_ikernel).
+        if self.engine == Engine::Ikernel {
+            return self.finish_ikernel(&image);
+        }
         if self.kernel.is_empty() {
             match exists(&self.image, "kernel.kc").or_else(|| exists(&self.image, "kernel.macho")) {
                 Some(path) => self.kernel = path,
@@ -2501,6 +2537,30 @@ impl Config {
             self.image_disks()?;
         }
         self.finish_ram(&image, &device, can_lock)
+    }
+
+    /// engine=ikernel's finish (ikernel_host/): the ikernel-* keys of the image set and the session config under the
+    /// command line's, the paths filled, the panel driven by DRM takeover at its own mode. Nothing of the hosted
+    /// machine: no kernel, no disks and no guest RAM block (finish_ram does not run: ram=, ram-percent=, the fit, the
+    /// lock and the prefault size a block this mode does not have; iOS's processes allocate like any Linux process).
+    fn finish_ikernel(&mut self, image: &Config) -> Result<(), ConfigError> {
+        self.ikernel.merge_under(&image.ikernel);
+        let (runtime, image_dir, data) = (self.runtime.clone(), self.image.clone(), self.data.clone());
+        self.ikernel.resolve(&runtime, &image_dir, &data, &|p| Path::new(p).is_file());
+        if !self.given("display") && !image.given("display") {
+            self.display = DisplayBackend::Drm;
+        }
+        if self.display != DisplayBackend::Drm {
+            return Err(ConfigError::new("engine=ikernel shows iOS by DRM takeover: it needs display=drm"));
+        }
+        // iOS draws at the panel's own size: the frame is the panel's mode (display::init reads it from KMS).
+        self.width = 0;
+        self.height = 0;
+        self.ram_bytes = 0;
+        self.ram_lock_expected = false;
+        self.ram_lock_fit = 0;
+        self.ram_fit = 0;
+        Ok(())
     }
 
     /// The image set's volumes (oneios-tool build image): read-only APFS containers, in this order; the Data store; the
@@ -2881,6 +2941,15 @@ impl Config {
                 // Older switch scripts ignore this token and keep their old
                 // backend. Only the matching new wrapper can opt into DRM here:
                 // it must arrange SurfaceFlinger/composer handoff before launch.
+                let profile = self
+                    .ipsw_profile
+                    .as_deref()
+                    .or_else(|| e.config.iter().find_map(|pair| pair.strip_prefix("ipsw-profile=")))
+                    .filter(|id| {
+                        !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b','))
+                    })
+                    .map(|id| format!(" ipsw-profile={id}"))
+                    .unwrap_or_default();
                 let takeover_display = if s24_ultra_performance_host(e, &facts)
                     && !self.given("display")
                     && self.display_format != DisplayFormat::Rgba16f
@@ -2890,7 +2959,7 @@ impl Config {
                     ""
                 };
                 format!(
-                    "host-info: device={} takeover={}{}{takeover_display} ({why})",
+                    "host-info: device={} takeover={}{}{takeover_display}{profile} ({why})",
                     e.name,
                     if e.takeover { "yes" } else { "no" },
                     if oneui { " clocks-top=oneui" } else { "" }
@@ -2970,6 +3039,7 @@ impl Config {
         match key {
             "gpu" => self.given("gpu") || image.given("gpu"),
             "panel-fallback" => self.panel_fallback.is_some() || image.panel_fallback.is_some(),
+            "ipsw-profile" => self.ipsw_profile.is_some() || image.ipsw_profile.is_some(),
             "hz" => {
                 self.hz != 0
                     || image.hz != 0
@@ -3145,6 +3215,7 @@ fn device_key(key: &str) -> bool {
         key,
         "gpu"
             | "panel-fallback"
+            | "ipsw-profile"
             | "corner-radius"
             | "artwork-subtype"
             | "boot-args-add"
@@ -4209,6 +4280,23 @@ pub fn fit_old_kernel(args: &mut String, size: usize) -> Result<Vec<String>, NoR
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn tests_fold_ipsw_profile() {
+    for row in bhw::host_table() {
+        let mut config = Config::new();
+        config.set("host-device", row.name).unwrap();
+        let fold = matches!(row.name, "galaxy-fold5" | "galaxy-fold6" | "galaxy-fold7");
+        assert_eq!(config.host_info_line().unwrap().contains(" ipsw-profile=24B91034"), fold);
+        if fold {
+            assert!(!row.takeover);
+            config.set("ipsw-profile", "24B156").unwrap();
+            assert!(config.host_info_line().unwrap().contains(" ipsw-profile=24B156"));
+            config.set("ipsw-profile", "bad value").unwrap();
+            assert!(!config.host_info_line().unwrap().contains(" ipsw-profile="));
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests_xiaomi_mi_a3 {
