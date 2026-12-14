@@ -2022,7 +2022,11 @@ mod tests {
         assert!(rel1_fd.is_some());
 
         {
+            // RELEASED transfers the fence before try_commit_pending retires the
+            // forgotten buffer. Wait for destroy_buffer's notification too.
             let s = state.0.lock().unwrap();
+            let (s, _) =
+                state.1.wait_timeout_while(s, Duration::from_secs(2), |st| !st.destroyed.contains(&100)).unwrap();
             assert_eq!(s.imported.len(), 2);
             assert_eq!(s.imported[0].4, 0x0500_0000_0000_0001);
             assert_eq!(s.flipped, [(100, true), (101, false)]);
