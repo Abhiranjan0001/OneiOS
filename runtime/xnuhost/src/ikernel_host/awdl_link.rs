@@ -144,6 +144,7 @@ impl StationLoad {
 
 struct Radio {
     wonder: AwdlSession<PhoneWonder>,
+    shared_phy: bool,
     load: StationLoad,
     tap: AwdlTap,
     mac: [u8; 6],
@@ -183,6 +184,12 @@ unsafe extern "C" fn native_awdl_radio_stop(ctx: *mut Radio) {
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn native_awdl_shared_phy(ctx: *mut Radio) -> i32 {
+    // SAFETY: called during core creation with the worker's live boxed radio.
+    i32::from(unsafe { (*ctx).shared_phy })
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn native_awdl_station_busy(ctx: *mut Radio, now_us: u64) -> i32 {
     // SAFETY: The timer calls synchronously on the worker with its live radio exclusively borrowed.
     let radio = unsafe { &mut *ctx };
@@ -210,12 +217,8 @@ unsafe extern "C" fn native_awdl_transmit(
     let frame = unsafe { std::slice::from_raw_parts(frame, len) };
     let freq = if freq_ok(u32::from(freq)) { freq } else { radio.wonder.active_freq() };
     let hdr = OwAwdlTx { freq_mhz: freq, flags: u16::from(no_ack != 0), stay_us: dwell.min(u32::MAX as u64) as u32 };
-    // The shared TX helper attempts transmission even if retuning fails. Keep native frames in their intended slot.
-    let result = if freq == radio.wonder.active_freq() {
-        radio.wonder.tx(&hdr, frame)
-    } else {
-        radio.wonder.set_channel_with_dwell(freq, hdr.stay_us).and_then(|()| radio.wonder.tx(&hdr, frame))
-    };
+    // The shared sender retunes with the slot's remaining dwell and propagates failure.
+    let result = radio.wonder.tx(&hdr, frame);
     if let Some(token) = awdl_data_token(frame) {
         // The core marks the frame in flight after returning from this callback.
         radio.completions.push((token, tx_outcome(result)));
@@ -456,7 +459,10 @@ impl Worker {
             if !link_local_frame(&frame[..n]) {
                 continue;
             }
-            if let Some(core) = self.core.filter(|_| self.radio.wonder.is_running()) {
+            // A real TAP packet must be able to wake a suspended passive search.
+            // The adapter checks the guest's enabled state before transmission.
+            if let Some(core) = self.core {
+                // SAFETY: The live core may rewrite the n initialized TAP bytes during this call only.
                 unsafe { oneios_native_awdl_output(core.as_ptr(), frame.as_mut_ptr(), n, self.now()) };
             }
         }
@@ -529,6 +535,7 @@ impl AwdlLink {
         country: [u8; 2],
         state: impl Fn() -> (bool, u16) + Send + 'static,
         coex: Arc<RadioCoex>,
+        s24_ultra: bool,
     ) -> io::Result<Option<Self>> {
         let Some(ops) = PhoneWonder::open() else { return Ok(None) };
         let mut wonder = AwdlSession::new(ops, station, mac);
@@ -547,6 +554,7 @@ impl AwdlLink {
         let listener = listen_seqpacket(&path)?;
         let radio = Box::new(Radio {
             wonder,
+            shared_phy: s24_ultra,
             load: StationLoad {
                 directory: PathBuf::from(format!("/sys/class/net/{station}/statistics")),
                 counters: None,

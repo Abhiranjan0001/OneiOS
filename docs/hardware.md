@@ -237,7 +237,10 @@ For native iKernel, see [known-network discovery](port-handoff/wifi-autojoin.md)
 conversion and scan cache aging. [Native access point selection](port-handoff/boot41-bssid.md)
 keeps a specific guest choice and favors a strong 5 GHz radio on eligible automatic joins.
 The [native AWDL scheduler](port-handoff/boot42-awdl.md) also spaces out wildcard
-visits while a transfer is using that radio. Explicit services keep their normal cadence.
+visits while a transfer is using that radio. The [S24 Ultra transfer test](port-handoff/boot43-awdl.md)
+compares the same local download across takeovers and One UI. The
+[Wonder bridge](port-handoff/boot44-wonder.md) distinguishes advertised
+hopping support from successful setup. Explicit services keep their normal cadence.
 Boot 42 joined at 5220 MHz and released the selection before DHCP. The [Bonjour and AirPlay checks](airdrop.md) cover interface indices
 and multicast after DHCP. [VideoToolbox streaming](port-handoff/airplay-codec.md) covers the separate
 encoder path. Boot 36 reached the 96×96 encoder warm-up. A receiver session is still needed.

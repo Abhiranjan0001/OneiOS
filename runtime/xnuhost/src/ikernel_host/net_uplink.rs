@@ -222,12 +222,12 @@ pub struct NetUplink {
 impl NetUplink {
     /// Starts the takeover uplink manager using default interface `wlan0`, writing `<scratch>/resolv.conf` and
     /// `<scratch>/uplink.state` (and `<root_parent>/network-v4` when `root_parent` is given).
-    pub fn start(scratch: &str, root_parent: Option<&str>) -> Option<Self> {
-        Self::start_with_iface("wlan0", scratch, root_parent)
+    pub fn start(scratch: &str, root_parent: Option<&str>, s24_ultra: bool) -> Option<Self> {
+        Self::start_with_iface("wlan0", scratch, root_parent, s24_ultra)
     }
 
     /// Starts the takeover uplink manager for a specific Wi-Fi interface name (normally `"wlan0"`).
-    pub fn start_with_iface(ifname: &str, scratch: &str, root_parent: Option<&str>) -> Option<Self> {
+    pub fn start_with_iface(ifname: &str, scratch: &str, root_parent: Option<&str>, s24_ultra: bool) -> Option<Self> {
         if scratch.is_empty() {
             return None;
         }
@@ -340,7 +340,15 @@ impl NetUplink {
                 let live = ctl.live.lock().unwrap_or_else(PoisonError::into_inner);
                 (live.powered, awdl_infra(&live))
             };
-            match AwdlLink::start(ifname, scratch_trimmed, mac, host_country(), state, control.ctl.coex.clone()) {
+            match AwdlLink::start(
+                ifname,
+                scratch_trimmed,
+                mac,
+                host_country(),
+                state,
+                control.ctl.coex.clone(),
+                s24_ultra,
+            ) {
                 Ok(link) => {
                     if let Some(link) = &link {
                         let _ = control.ctl.awdl_wake.set(link.wake.clone());

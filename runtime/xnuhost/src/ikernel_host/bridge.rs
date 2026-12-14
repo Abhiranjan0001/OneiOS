@@ -58,8 +58,8 @@ pub struct Paths {
     pub root_parent: String,
     pub battery_socket: String,
     pub torch_socket: String,
-    /// The SM-S928 rear flash has multiple current channels behind the Qualcomm switch.
-    pub torch_s24_ultra: bool,
+    /// Select the SM-S928 camera torch and station/Wonder coexistence policies.
+    pub s24_ultra: bool,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
     /// Host-served camera stream socket (`<parent of ikernel-root>/camera.sock`, empty to disable in tests)
@@ -119,7 +119,7 @@ impl Default for Paths {
             root_parent: String::new(),
             battery_socket: String::new(),
             torch_socket: String::new(),
-            torch_s24_ultra: false,
+            s24_ultra: false,
             haptic_socket: String::new(),
             camera_socket: String::new(),
             bt_socket: String::new(),
@@ -306,7 +306,7 @@ impl Bridge {
         if !self.paths.scratch.is_empty() {
             let root_parent = (!self.paths.root_parent.is_empty()).then_some(self.paths.root_parent.as_str());
             *self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()) =
-                NetUplink::start(&self.paths.scratch, root_parent);
+                NetUplink::start(&self.paths.scratch, root_parent, self.paths.s24_ultra);
         }
         if self.paths.cell_iradio {
             *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = CellLink::start();
@@ -550,7 +550,7 @@ impl Bridge {
                     if let Some(mut prev) = torch.lock().unwrap_or_else(|e| e.into_inner()).take() {
                         prev.stop();
                     }
-                    let handle = TorchHandle::start(sock, camera.clone(), paths.torch_s24_ultra);
+                    let handle = TorchHandle::start(sock, camera.clone(), paths.s24_ultra);
                     if stopped.load(Ordering::Acquire) {
                         if let Some(mut h) = handle {
                             h.stop();

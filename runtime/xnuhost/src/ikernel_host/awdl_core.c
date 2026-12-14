@@ -14,11 +14,16 @@ struct native_awdl {
     struct oneios_awdl_tsf_map tsf;
     void *ctx;
     uint8_t mac[6], air[6];
-    uint64_t now;
+    uint64_t now, survey_until, resume_at;
+    int shared_phy;
 };
+
+// A full three-channel passive search covers every phase in 24 sequences.
+#define NATIVE_SURVEY_US (24ull * AWDL_SEQ_US)
 
 extern int native_awdl_radio_start(void *, uint8_t [6]);
 extern void native_awdl_radio_stop(void *);
+extern int native_awdl_shared_phy(void *);
 extern int native_awdl_station_busy(void *, uint64_t);
 extern void native_awdl_tune(void *, uint16_t, uint32_t);
 extern void native_awdl_peer(void *, const uint8_t [6], int, int8_t);
@@ -39,6 +44,8 @@ static int start(void *opaque)
     if (error)
         return error;
     oneios_awdl_tsf_map_reset(&a->tsf);
+    a->resume_at = 0;
+    a->survey_until = a->now + NATIVE_SURVEY_US;
     awdl_core_set_addr(&a->core, a->air);
     switch_awdl_core_radio_ready(&a->core, 1);
     return 0;
@@ -47,8 +54,51 @@ static int start(void *opaque)
 static void stop(void *opaque)
 {
     struct native_awdl *a = opaque;
+    a->resume_at = 0;
+    a->survey_until = 0;
     switch_awdl_core_radio_ready(&a->core, 0);
     native_awdl_radio_stop(a->ctx);
+}
+
+static int resume_survey(struct native_awdl *a)
+{
+    if (!a->resume_at)
+        return 0;
+    int e = switch_a80211_awdl_resume(&a->control, a->now);
+    if (e)
+        a->resume_at = a->now + NATIVE_SURVEY_US;
+    return e;
+}
+
+static int passive_only(const struct native_awdl *a)
+{
+    const struct awdl_core *c = &a->core;
+    if (!a->shared_phy || !c->switch_wildcard_only || !c->switch_search_part ||
+        c->switch_timed_peer || c->switch_data_active || c->switch_traffic_active ||
+        c->switch_discovery_active || c->switch_service_bytes || c->txq_count || c->seq_fixed)
+        return 0;
+    for (unsigned i = 0; i < AWDL_MAX_PEERS; ++i)
+        if (c->peers[i].used)
+            return 0;
+    return 1;
+}
+
+// Acquire Wonder before the shared control accepts new peer or service work.
+// Explicit power requests already call start/stop, even during standby.
+static int needs_radio(int32_t type, const uint8_t *data, uint32_t len)
+{
+    if (type == A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION &&
+        len == sizeof(struct a80211_awdl_peer_traffic_registration)) {
+        struct a80211_awdl_peer_traffic_registration t;
+        memcpy(&t, data, sizeof t);
+        return t.version == 1 && t.active == 1 && memcmp(t.address, (uint8_t[6]){0}, 6);
+    }
+    if (type == A80211_IOC_AWDL_PEER_SERVICE_REQUEST && len >= sizeof(struct a80211_peer_service_request)) {
+        struct a80211_peer_service_request s;
+        memcpy(&s, data, sizeof s);
+        return s.version == 1 && !s.delete_request && s.data_len && s.data_len == len - sizeof s;
+    }
+    return 0;
 }
 
 static int tx(void *opaque, const uint8_t *frame, size_t len, uint16_t freq, uint64_t stay, int no_ack)
@@ -93,6 +143,7 @@ struct native_awdl *oneios_native_awdl_new(void *ctx, const uint8_t mac[6], uint
     if (!a)
         return NULL;
     a->ctx = ctx;
+    a->shared_phy = native_awdl_shared_phy(ctx);
     a->now = now;
     memcpy(a->mac, mac, 6);
     struct awdl_config config;
@@ -130,6 +181,11 @@ int oneios_native_awdl_request(struct native_awdl *a, int parent, int set, int32
     a->now = now;
     if (parent && type == A80211_IOC_VIRTUAL_IF_STATE && set)
         return switch_a80211_awdl_parent_state(&a->control, data, *len);
+    if (a->resume_at && set && data && len && *len <= capacity && needs_radio(type, data, *len)) {
+        const int e = resume_survey(a);
+        if (e)
+            return e;
+    }
     int error = a80211_awdl_request(&a->control, set, type, val, data, len, capacity, now);
     if (!error && set) {
         const struct a80211_awdl *f = &a->control;
@@ -143,16 +199,30 @@ int oneios_native_awdl_request(struct native_awdl *a, int parent, int set, int32
 void oneios_native_awdl_infra(struct native_awdl *a, uint16_t freq, uint64_t now)
 {
     a->now = now;
+    if (freq != a->core.infra_mhz && a->resume_at)
+        a->resume_at = now ? now : 1;
     awdl_core_set_infra(&a->core, freq, now);
 }
 
 uint64_t oneios_native_awdl_timer(struct native_awdl *a, uint64_t now)
 {
     a->now = now;
+    if (a->resume_at && (now < a->resume_at || resume_survey(a)))
+        return a->resume_at;
     // A split wildcard search already wakes at each sequence boundary. Sample
     // only then, before the shared scheduler builds and advertises the next part.
-    if (a->core.switch_search_part && now >= awdl_sched_next(&a->core))
+    if (a->core.switch_search_part && now >= awdl_sched_next(&a->core)) {
         a->core.switch_station_busy = native_awdl_station_busy(a->ctx, now) != 0;
+        if ((a->core.switch_station_busy || now >= a->survey_until) && passive_only(a)) {
+            // Retain the subscription but relinquish the shared radio. The
+            // poll deadline starts the next survey, and a user request or
+            // TAP traffic can wake it immediately.
+            switch_a80211_awdl_suspend(&a->control);
+            stop(a);
+            a->resume_at = now + 4 * NATIVE_SURVEY_US;
+            return a->resume_at;
+        }
+    }
     // A pass boundary or peer timeout can change the current slot. TX already
     // tunes synchronously. For listening, follow the newly installed sequence.
     uint64_t deadline = awdl_core_timer(&a->core, now);
@@ -167,6 +237,8 @@ uint64_t oneios_native_awdl_timer(struct native_awdl *a, uint64_t now)
 void oneios_native_awdl_output(struct native_awdl *a, uint8_t *eth, size_t len, uint64_t now)
 {
     a->now = now;
+    if (resume_survey(a) || !switch_awdl_core_ready(&a->core))
+        return;
     oneios_awdl_nat_tx(eth, len, a->mac, a->air);
     awdl_core_output(&a->core, eth, len, now);
 }

@@ -10,6 +10,8 @@ struct radio {
     int peers;
     unsigned retunes, mifs, away, visits[3];
     int busy;
+    unsigned starts, stops;
+    int shared, fail_start;
     unsigned samples;
     uint64_t last_sample, left_home, away_us;
 };
@@ -17,13 +19,21 @@ struct radio {
 int native_awdl_radio_start(void *ctx, uint8_t air[6])
 {
     struct radio *r = ctx;
+    ++r->starts;
+    if (r->fail_start)
+        return EBUSY;
     memcpy(air, r->link->mac, 6);
     return 0;
 }
 
 void native_awdl_radio_stop(void *ctx)
 {
-    (void)ctx;
+    ++((struct radio *)ctx)->stops;
+}
+
+int native_awdl_shared_phy(void *ctx)
+{
+    return ((struct radio *)ctx)->shared;
 }
 
 int native_awdl_station_busy(void *ctx, uint64_t now)
@@ -312,8 +322,106 @@ static void takeover(int untimed_first, int busy)
     oneios_native_awdl_free(r.link);
 }
 
+static void shared_passive_lifetime(void)
+{
+    struct radio r = {.shared = 1};
+    open_radio(&r, 7, 5220, 1, 0);
+    const uint64_t sweep = 24 * AWDL_SEQ_US;
+    advance(&r, 0, sweep - 1000);
+    assert(r.starts == 1 && !r.stops && r.mifs == 384);
+    for (unsigned i = 0; i < 3; ++i)
+        assert(r.visits[i] == 0xffffu);
+    const uint64_t next = oneios_native_awdl_timer(r.link, sweep);
+    assert(r.stops == 1 && !switch_a80211_awdl_active(&r.link->control));
+    assert(next > sweep && next < sweep + 120000000);
+    assert(oneios_native_awdl_timer(r.link, next - 1) == next);
+    assert(r.starts == 1 && r.mifs == 384);
+    r.fail_start = 1;
+    const uint64_t retry = oneios_native_awdl_timer(r.link, next);
+    assert(retry > next && retry != UINT64_MAX && r.starts == 2);
+    assert(!switch_a80211_awdl_active(&r.link->control));
+    r.fail_start = 0;
+    oneios_native_awdl_timer(r.link, retry);
+    assert(r.starts == 3 && switch_a80211_awdl_active(&r.link->control));
+    oneios_native_awdl_free(r.link);
+}
+
+enum shared_request { WAKE_SYNC, WAKE_PEER, WAKE_BROWSE, WAKE_PACKET, WAKE_ROAM, CANCEL, UNREGISTER, FAIL_PEER };
+
+static void shared_request(enum shared_request which)
+{
+    struct radio r = {.busy = 1, .shared = 1};
+    open_radio(&r, 7, 5220, 1, 0);
+    const uint64_t now = AWDL_SEQ_US;
+    oneios_native_awdl_timer(r.link, 0);
+    const uint64_t due = oneios_native_awdl_timer(r.link, now);
+    assert(r.starts == 1 && r.stops == 1 && !switch_a80211_awdl_active(&r.link->control));
+    assert(due > now && due < now + 120000000);
+    struct a80211_awdl_sync_enabled sync = {.version = 1, .enabled = which == WAKE_SYNC};
+    struct a80211_awdl_peer_traffic_registration reg = {.version = 1};
+    const uint8_t browse[] = {1, 18, 0, 0, 0, 0, 0, 8, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 0xc0, 0x0c, 0, 12, 1};
+    struct a80211_peer_service_request service = {.version = 1, .data_len = sizeof browse};
+    uint8_t data[sizeof service + sizeof browse];
+    uint8_t eth[54] = {0x33, 0x33, 0, 0, 0, 0xfb, [12] = 0x86, 0xdd, 0x60};
+    switch (which) {
+    case WAKE_SYNC:
+    case CANCEL:
+        control(&r, A80211_IOC_AWDL_SYNC_ENABLED, &sync, sizeof sync);
+        break;
+    case WAKE_PEER:
+    case UNREGISTER:
+        if (which == WAKE_PEER) {
+            reg.active = 1;
+            reg.address[0] = 2;
+        }
+        control(&r, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &reg, sizeof reg);
+        break;
+    case FAIL_PEER: {
+        reg.active = 1;
+        reg.address[0] = 2;
+        r.fail_start = 1;
+        int32_t val = 0;
+        uint32_t len = sizeof reg;
+        assert(oneios_native_awdl_request(r.link, 0, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val,
+                                          (uint8_t *)&reg, &len, len, now) == EBUSY);
+        assert(!r.link->control.peer_traffic_registrations && !switch_a80211_awdl_active(&r.link->control));
+        oneios_native_awdl_free(r.link);
+        return;
+    }
+    case WAKE_BROWSE:
+        memcpy(data, &service, sizeof service);
+        memcpy(data + sizeof service, browse, sizeof browse);
+        control(&r, A80211_IOC_AWDL_PEER_SERVICE_REQUEST, data, sizeof data);
+        assert(r.link->core.switch_service_bytes);
+        break;
+    case WAKE_PACKET:
+        memcpy(eth + 6, r.link->mac, 6);
+        oneios_native_awdl_output(r.link, eth, sizeof eth, now);
+        assert(r.link->core.txq_count == 1);
+        break;
+    case WAKE_ROAM:
+        oneios_native_awdl_infra(r.link, 2437, now);
+        break;
+    }
+    if (which == CANCEL || which == UNREGISTER) {
+        oneios_native_awdl_output(r.link, eth, sizeof eth, now);
+        assert(oneios_native_awdl_timer(r.link, due) == UINT64_MAX);
+        assert(r.starts == 1 && !r.link->control.enabled && !r.link->core.txq_count);
+    } else {
+        oneios_native_awdl_timer(r.link, now);
+        assert(r.starts == 2 && switch_a80211_awdl_active(&r.link->control));
+        if (which != WAKE_PACKET)
+            advance(&r, now, now + 5 * AWDL_SEQ_US);
+        assert(switch_a80211_awdl_active(&r.link->control));
+    }
+    oneios_native_awdl_free(r.link);
+}
+
 void test_native_main(void)
 {
+    shared_passive_lifetime();
+    for (int which = WAKE_SYNC; which <= FAIL_PEER; ++which)
+        shared_request((enum shared_request)which);
     for (uint16_t mask = 1; mask <= 7; ++mask) {
         if (mask & 2u) {
             sweep(mask, 5220, 0, 0);
