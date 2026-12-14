@@ -2695,17 +2695,14 @@ mod tests {
 
     #[test]
     fn first_successful_flip_signals_ready_exactly_once() {
-        use std::sync::atomic::AtomicUsize;
-
         let sock = format!("@oneios-scanout-test-ready-once-{}", std::process::id());
         let (backend, state) = FakeBackend::new(120_000);
-        let ready_hits = Arc::new(AtomicUsize::new(0));
-        let ready_hits_cb = ready_hits.clone();
+        let (signal, ready_rx) = std::sync::mpsc::channel();
         let mut rx = ScanoutReceiver::start_with_backend_and_ready(
             &sock,
             backend,
             Box::new(move || {
-                ready_hits_cb.fetch_add(1, Ordering::SeqCst);
+                signal.send(()).unwrap();
             }),
         )
         .unwrap();
@@ -2720,7 +2717,7 @@ mod tests {
         .unwrap();
         let (ready, _) = recv_blocking(client.as_raw_fd());
         assert_eq!(ready.magic, MAGIC_READY);
-        assert_eq!(ready_hits.load(Ordering::SeqCst), 0);
+        assert!(ready_rx.try_recv().is_err());
 
         let d1 = dummy_fd();
         send_packet(
@@ -2747,7 +2744,7 @@ mod tests {
             // Force the first flip to fail (EINVAL) and verify ready does NOT fire.
             s.fail_flips_left = 1;
         }
-        assert_eq!(ready_hits.load(Ordering::SeqCst), 0);
+        assert!(ready_rx.try_recv().is_err());
 
         send_packet(
             client.as_raw_fd(),
@@ -2758,7 +2755,7 @@ mod tests {
         let (rel_fail, _) = recv_blocking(client.as_raw_fd());
         assert_eq!((rel_fail.magic, rel_fail.buffer, rel_fail.seq, rel_fail.time_ns), (MAGIC_RELEASED, 1, 1, 0));
         assert_eq!(state.0.lock().unwrap().failed_flip_count, 1);
-        assert_eq!(ready_hits.load(Ordering::SeqCst), 0, "failed flip must never signal guest ready");
+        assert!(ready_rx.try_recv().is_err(), "failed flip must never signal guest ready");
 
         // Frame on unknown buffer must NOT signal ready either.
         send_packet(
@@ -2769,7 +2766,7 @@ mod tests {
         .unwrap();
         let (rel_missing, _) = recv_blocking(client.as_raw_fd());
         assert_eq!((rel_missing.magic, rel_missing.buffer, rel_missing.seq), (MAGIC_RELEASED, 999, 2));
-        assert_eq!(ready_hits.load(Ordering::SeqCst), 0);
+        assert!(ready_rx.try_recv().is_err());
 
         // First successful flip signals guest ready once.
         send_packet(
@@ -2778,12 +2775,9 @@ mod tests {
             None,
         )
         .unwrap();
-        {
-            let s = state.0.lock().unwrap();
-            let (guard, _) = state.1.wait_timeout_while(s, Duration::from_secs(2), |st| st.flipped.is_empty()).unwrap();
-            assert_eq!(guard.flipped.len(), 1);
-        }
-        assert_eq!(ready_hits.load(Ordering::SeqCst), 1, "first successful flip must signal guest ready");
+        // The backend records the flip before it returns to the worker that signals readiness.
+        ready_rx.recv_timeout(Duration::from_secs(2)).expect("first successful flip must signal guest ready");
+        assert_eq!(state.0.lock().unwrap().flipped.len(), 1);
 
         // Second and third successful flips must NOT signal ready again.
         for seq in [4u32, 5u32] {
@@ -2797,9 +2791,8 @@ mod tests {
             assert_eq!(rel.magic, MAGIC_RELEASED);
         }
         assert_eq!(state.0.lock().unwrap().flipped.len(), 3);
-        assert_eq!(ready_hits.load(Ordering::SeqCst), 1, "ready signal must fire at most once");
-
         rx.stop();
+        assert!(ready_rx.try_recv().is_err(), "ready signal must fire at most once");
     }
 
     #[test]

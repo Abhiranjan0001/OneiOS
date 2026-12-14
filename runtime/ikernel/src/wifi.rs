@@ -2066,8 +2066,12 @@ mod tests {
             let Answer::Out(record) = get(ty, &st) else { panic!("missing scan record") };
             let after = crate::commpage::absolute_time() * 125 / 3;
             let seen = u64::from_ne_bytes(record[0x8d0..0x8d8].try_into().unwrap());
-            let observed = seen + age * 1_000_000;
-            assert!((before..=after).contains(&observed), "req {ty}: {observed} outside {before}..={after}");
+            // The scan can predate this test process. CoreWiFi timestamps
+            // saturate at boot, so bound the timestamp in that same domain.
+            let age_ns = age * 1_000_000;
+            let earliest = before.saturating_sub(age_ns);
+            let latest = after.saturating_sub(age_ns);
+            assert!((earliest..=latest).contains(&seen), "req {ty}: {seen} outside {earliest}..={latest}");
         }
         assert_eq!(get(IOC_SCAN_RESULT, &st), Answer::Err(d::EIO_));
         assert_eq!(set(IOC_POWER, &u32s(&[1, 1, 0, 0, 0, 0]), 24), Ok(()));

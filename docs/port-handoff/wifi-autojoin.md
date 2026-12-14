@@ -34,6 +34,12 @@ to iOS.
 
 ## Validation
 
+The scan timestamp may legitimately be zero if the cached observation
+predates guest startup. The socket regression now subtracts its 125 ms
+fixture age from both guest-clock bounds, saturating each at boot. A
+standalone run starting after just 59 ms exposed the old test's assumption.
+The production clock and the scan age are unchanged.
+
 Both socket regressions failed before the fix. The guest test brackets SCAN_RESULT and
 CURRENT_NETWORK with guest clock reads. The host test requires age to advance through the
 reuse completion delay with one radio scan. Fixed-time tests cover paging, repeated reads,

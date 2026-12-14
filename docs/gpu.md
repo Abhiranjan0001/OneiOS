@@ -2720,6 +2720,12 @@ lock/wake for stale frames.
 
 ### Native scanout fence ownership after Boot 35
 
+The first-flip host test waits on the actual readiness callback. The fake
+display records the flip before returning to the worker, so its flip count
+alone cannot establish that the callback has run. The test also joins the
+worker before checking for a second signal. This fixes an intermittent
+parallel-test failure without changing live display scheduling.
+
 On the S24 Ultra, the first flip at 319894.204 reported `acquire_fence=yes`,
 `out_fence=yes` and `release_fence=prev(sde_output_fence)`. The ten seconds
 ending at 319924.390 had 1,105 flips with no skips, drops or busy retries.
