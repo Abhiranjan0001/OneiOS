@@ -1441,6 +1441,7 @@ fn audio_helper() {
 #[test]
 fn native_passthrough() {
     let _env = env_lock();
+    std::env::remove_var("ONEIOS_AUDIO_HOST_VOLUME");
     std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
     for (hal, dead, stall) in [
         (Hal::MmapExclusive, false, false),
@@ -1453,6 +1454,7 @@ fn native_passthrough() {
             hal,
             dead_mmap: dead,
             stall_on_pcm: stall,
+            media_index: if dead { 0 } else { 10 },
             mmap_burst: 96,
             // Even a sound shorter than a chunk must play with less than 32 ms of MMAP capacity.
             mmap_capacity: if dead || stall { 3072 } else { 960 },
@@ -1514,6 +1516,10 @@ fn native_passthrough() {
         };
         play(&expected, 8 * 1024);
         assert_eq!(run.stats().underruns, 1);
+        {
+            let k = fake.k();
+            assert_eq!((k.media_index, k.media_sets, k.media_inits), (if dead { 0 } else { 10 }, 0, 0));
+        }
         // A 170 ms burst after priming exceeds the hosted drift controller's soft backlog limit.
         play(&expected[..8192 * 2], 8192 * 2);
         play(&[i16::MAX, i16::MIN], 2);
@@ -1530,7 +1536,10 @@ fn native_passthrough() {
         assert_eq!(stats.played, stats.r#in);
         assert_eq!(fake.last_out().mmap, hal == Hal::MmapExclusive && !dead && !stall);
         assert_eq!(fake.k().out_opens, if dead || stall { 2 } else { 1 });
+        fake.k().media_index = 4; // A later user change must survive helper shutdown.
         run.down();
+        let k = fake.k();
+        assert_eq!((k.media_index, k.media_sets, k.media_bad), (4, 0, 0));
     }
     std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
     std::env::remove_var("ONEIOS_AUDIO_LINGER_S");

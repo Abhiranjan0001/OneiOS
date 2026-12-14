@@ -42,7 +42,8 @@
 //! fix-mic-open-thread), then reads it in periods of 240 frames (blocking AAudioStream_read) and sends each one to
 //! xnuhost. A STOP during the open closes the stream when the open returns.
 //!
-//! Volume (2026-11-22): iOS's volume is applied in the guest (the Speaker's hardware volume control); the helper sets
+//! Native stereo keeps One UI's media volume, including mute. xnuhost already applies IDVL before passthrough.
+//! Hosted virtio-snd: iOS's volume is applied in the guest (the Speaker's hardware volume control); the helper sets
 //! One UI's media index on the speaker to its maximum for its run and back at its end (host_volume_full below).
 //! The way back (fix-audio-volume-restore, 2026-12-12): the index is put back on normal and handled-signal exits (the
 //! handler sets a flag; the receive loop leaves through the tail that restores it), and a pin the audio policy did not
@@ -240,6 +241,46 @@ pub fn pcm_signal(frames: u64, peak: u32) -> String {
     }
 }
 
+/// Per-report counts at the helper input, after guest gain. Silence says nothing about stereo separation.
+/// A sample at an S16 endpoint is evidence of full scale, not necessarily clipping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StereoSignal {
+    frames: u64,
+    active: u64,
+    unequal: u64,
+    rails: u64,
+    left: u16,
+    right: u16,
+    delta: u16,
+}
+
+impl StereoSignal {
+    fn observe(&mut self, samples: &[i16]) {
+        let (frames, tail) = samples.as_chunks::<2>();
+        debug_assert!(tail.is_empty());
+        self.frames += frames.len() as u64;
+        for &[l, r] in frames {
+            self.left = self.left.max(l.unsigned_abs());
+            self.right = self.right.max(r.unsigned_abs());
+            self.delta = self.delta.max(l.abs_diff(r));
+            self.active += u64::from(l | r != 0);
+            self.unequal += u64::from(l != r);
+            self.rails += u64::from(matches!(l, i16::MIN | i16::MAX)) + u64::from(matches!(r, i16::MIN | i16::MAX));
+        }
+    }
+
+    fn report(self) -> String {
+        let peak = pcm_signal(self.frames, u32::from(self.left.max(self.right)));
+        if self.frames == 0 {
+            return peak;
+        }
+        format!(
+            "{peak}, L/R peaks {}/{}, unequal {}/{} active frames, max |L-R| {}, {} full-scale samples",
+            self.left, self.right, self.unequal, self.active, self.delta, self.rails
+        )
+    }
+}
+
 pub const fn ms_frames(ms: u32) -> u32 {
     ms * (RATE / 1000)
 }
@@ -363,11 +404,8 @@ pub struct OutStats {
     pub target_peak: u32,
     /// AAudio's own underruns (AAudioStream_getXRunCount) seen by the writer
     pub xruns: u64,
-    /// The guest's PCM since the last report: its frames put in the ring, and their largest magnitude (of 32768): a
-    /// silent guest (0) from a silent host (AAudio playing frames that are not silent) in one line
-    /// (Clysmic590/OneIOS-s25plus 224aba7d).
-    pub pcm_frames: u64,
-    pub pcm_peak: u32,
+    /// Only aggregate levels and counts since the previous report.
+    signal: StereoSignal,
     /// End to end, per guest period that arrived while AAudio had a timestamp: iOS's sample time to the speaker, and
     /// the guest's lateness in it (s).
     pub e2e_sum: f64,
@@ -1089,7 +1127,22 @@ impl Helper {
         let _ = self.send(&header.to_bytes());
     }
 
-    // ---- One UI's media volume on the speaker (fix-audio-volume, 2026-11-22) --------------------------------------
+    /// IDAU carries already gain-adjusted PCM. Leave Android's independent speaker ceiling and mute alone,
+    /// even on a route reopen. A read failure must never turn into a write or a guessed level on return.
+    fn native_host_volume(&self) {
+        let calls = self.aaudio.volume_calls();
+        if calls.get && calls.max {
+            if let ((0, index), (0, max)) = (self.aaudio.volume_index(), self.aaudio.volume_max()) {
+                if max > 0 && (0..=max).contains(&index) {
+                    eprintln!("oneios-audio: host volume: kept speaker index {index} of {max} (native PCM)");
+                    return;
+                }
+            }
+        }
+        eprintln!("oneios-audio: host volume: kept (native PCM, speaker index unavailable)");
+    }
+
+    // ---- Hosted virtio-snd only (fix-audio-volume, 2026-11-22) ----------------------------------------------------
     // The speaker stream is usage MEDIA, so AudioFlinger plays it at One UI's media volume of the speaker: the index the
     // audio policy had when system_server stopped (nothing changes it in a session). That was the "low volume" of the
     // 2026-11-22 report, and iOS's own volume could not change anything. iOS's volume is now applied in the guest, so
@@ -1463,8 +1516,7 @@ impl Helper {
             r.stats.e2e_max = 0.0;
             r.stats.late_sum = 0.0;
             r.stats.e2e_n = 0;
-            r.stats.pcm_frames = 0; // the guest's signal is per report too
-            r.stats.pcm_peak = 0;
+            r.stats.signal = StereoSignal::default();
             (s, r.count, r.target, r.pulls.size, r.pulls.period, r.continuous, r.out_path)
         };
         let dir = self.dir(true);
@@ -1496,7 +1548,7 @@ impl Helper {
         } else {
             format!("end-to-end not measured (no guest period with a timestamp; iOS is told {told})")
         };
-        let signal = pcm_signal(s.pcm_frames, s.pcm_peak);
+        let signal = s.signal.report();
         let started = dir.as_ref().map_or(time::monotonic_s(), |d| d.started());
         let ms_of = |q: Option<i64>| q.map_or(-1, |q| frames_ms(q as u32) as i64);
         eprintln!(
@@ -2245,9 +2297,12 @@ impl Helper {
             return libc::EIO;
         };
         if output {
-            self.host_volume_full(); // One UI's media volume to full scale, once a run
-                                     // the path's floor (open_stream). On MMAP a new stream starts 5 ms above its floor: it comes down once a
-                                     // quiet while shows the guest's periods on time (the writer's decay), not on the guest's first sound.
+            if passthrough {
+                self.native_host_volume();
+            } else {
+                self.host_volume_full();
+            }
+            // On hosted MMAP a new stream starts 5 ms above its floor until the writer sees on-time periods.
             let mut r = self.ring();
             let up = if r.continuous && !passthrough && self.settings.target_env_ms == 0 { 5 } else { 0 };
             r.target = ms_frames(r.target_ms + up);
@@ -2390,8 +2445,7 @@ impl Helper {
         let first = samples.len().min(r.ring.len() - at);
         r.ring[at..at + first].copy_from_slice(&samples[..first]);
         r.ring[..samples.len() - first].copy_from_slice(&samples[first..]);
-        r.stats.pcm_peak = pcm_peak(samples, r.stats.pcm_peak);
-        r.stats.pcm_frames += u64::from(frames);
+        r.stats.signal.observe(samples);
         r.count += frames;
         if r.count > r.stats.fill_max {
             r.stats.fill_max = r.count;
@@ -2575,7 +2629,7 @@ impl Helper {
             // fix-audio-volume-restore (2026-12-12): a SIGTERM leaves here, through the tail that puts One UI's media
             // index back (catch_termination). Read first, so a signal that arrived while the loop was busy is not lost.
             if terminated() {
-                eprintln!("oneios-audio: termination requested: leaving; One UI's media volume is put back");
+                eprintln!("oneios-audio: termination requested: closing audio streams");
                 break;
             }
             let reopen = self.ring().reopen;
@@ -2863,6 +2917,16 @@ mod prefill_tests {
 #[cfg(test)]
 mod pcm_signal_tests {
     use super::*;
+
+    #[test]
+    fn stereo_signal_excludes_silence_and_counts_both_s16_endpoints() {
+        let mut signal = StereoSignal::default();
+        assert_eq!(signal.report(), "no guest PCM this interval");
+        signal.observe(&[0, 0, -2, -2, 0, 0]);
+        assert_eq!((signal.frames, signal.active, signal.unequal, signal.delta), (3, 1, 0, 0));
+        signal.observe(&[1, 0, 0, -1, i16::MIN, i16::MAX, i16::MAX, i16::MAX]);
+        assert_eq!(signal.report(), "guest PCM peak 32768/32768 in 7 frames, L/R peaks 32768/32767, unequal 3/5 active frames, max |L-R| 65535, 4 full-scale samples");
+    }
 
     /// The speaker report's guest PCM peak (Clysmic590/OneIOS-s25plus 224aba7d): the largest magnitude of both
     /// channels, -32768 as 32768, kept across periods until the report, and "no guest PCM" when none came.
