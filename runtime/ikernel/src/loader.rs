@@ -1066,10 +1066,11 @@ pub fn map_shared_cache(guest_dir: &CStr) {
     // SAFETY: closes DIR* owned by this function.
     unsafe { libc::closedir(d) };
     if gpu::present() {
-        // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
-        // looks before it writes). macOS has no CPU-only QuartzCore patches to undo.
+        // J820 has no phone CPU renderer substitutions to undo.
         if identity::ios() {
-            restore_metal_compositor();
+            if identity::get().machine().to_bytes() != b"iPad17,3" {
+                restore_metal_compositor();
+            }
         } else if !identity::mac() {
             restore_replaced_words(cbuf(&host));
         }

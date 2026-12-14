@@ -8,20 +8,42 @@ bundle=System/Library/Extensions/reims-graphics.bundle
 fail() { echo "$*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || fail "Run as root in One UI"
 [ "$(getprop ro.product.model)" = SM-X710 ] || fail "Expected SM-X710"
-[ "$#" = 1 ] && [ -f "$1" ] || fail "Pass the local iPad17,3 24A446 IPSW path"
+[ "$#" = 1 ] || fail "Pass --from-app or a local iPad17,3 24A446 IPSW path"
 [ ! -e "$dest" ] && [ ! -L "$dest" ] || fail "An ikernel-root already exists"
 [ -x "$R/bin/fwprep" ] && [ -x "$R/bin/ikernel" ] && [ -x "$R/lib/guest/reims-graphics.bundle/reims-graphics" ] || fail "Incomplete iKernel runtime"
 for proc in ikernel xnuhost; do
     if pidof "$proc" >/dev/null 2>&1; then fail "Stop $proc before setup"; fi
 done
-echo "Checking iPadOS 27.0.1 IPSW..."
-exec 3< "$1"
-sum=$(sha256sum < /proc/self/fd/3)
-[ "${sum%% *}" = fa93b653cc03c80ee5009302545479cb3b0f7bbaaa43f43a25e70cc328575b7a ] || fail "Wrong or incomplete IPSW"
+if [ "$1" = --from-app ]; then
+    inputs=$S/make/inputs
+    [ -s "$inputs/DeviceTree.j820ap.im4p" ] || fail "Missing J820 device tree"
+    verify_image() {
+        [ -f "$inputs/$1" ] || fail "Missing $1"
+        echo "Checking $1..."
+        digest=$(sha256sum "$inputs/$1")
+        [ "${digest%% *}" = "$2" ] || fail "Unexpected iPadOS 24A446 image: $1"
+    }
+    verify_image 043-68950-668.dmg 8a12cdad43f8f0d33dadcf01a800a560222baf40c05f71374c460ba57ba3a739
+    verify_image 043-69086-713.dmg d5b4873d35c85f96eaafaa31c59602b485afe33b5067eff1af67ba31204cdb4a
+else
+    [ -f "$1" ] || fail "IPSW not found"
+    echo "Checking iPadOS 27.0.1 IPSW..."
+    exec 3< "$1"
+    sum=$(sha256sum < /proc/self/fd/3)
+    [ "${sum%% *}" = fa93b653cc03c80ee5009302545479cb3b0f7bbaaa43f43a25e70cc328575b7a ] || fail "Wrong or incomplete IPSW"
+fi
 work=$(mktemp -d "$S/ikernel-setup.XXXXXX")
 echo "Preparing in $work"
 mkdir "$work/root" "$work/firmware"
-"$R/bin/fwprep" install -device iPad17,3 -firmware "$work/firmware" -root "$work/root" -ikernel "$R/bin/ikernel" -local-ipsw <&3
+if [ "$1" = --from-app ]; then
+    # Isolate the verified plain files from any stale encrypted download.
+    for part in 043-68950-668.dmg 043-69086-713.dmg DeviceTree.j820ap.im4p; do
+        ln -s "$inputs/$part" "$work/firmware/$part"
+    done
+    "$R/bin/fwprep" install -device iPad17,3 -firmware "$work/firmware" -root "$work/root" -ikernel "$R/bin/ikernel" -keep
+else
+    "$R/bin/fwprep" install -device iPad17,3 -firmware "$work/firmware" -root "$work/root" -ikernel "$R/bin/ikernel" -local-ipsw <&3
+fi
 mkdir -p "$work/root/System/Library/Extensions"
 [ ! -e "$work/root/$bundle" ] || fail "Unexpected graphics bundle"
 cp -R "$R/lib/guest/reims-graphics.bundle" "$work/root/$bundle"

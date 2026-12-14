@@ -219,6 +219,26 @@ impl Drop for RemoveOnDrop {
     }
 }
 
+// install_options already rebased and prepared each mapping during extraction.
+// The separate QuartzCore CPU fallback targets phone addresses. J820 24A446
+// uses Reims and must keep its own renderer and CAMetalContextCreate intact.
+fn finish_cache(device: &str, dir: &Path) -> Result<()> {
+    if device != "iPad17,3" {
+        return patch_cache(dir);
+    }
+    use std::io::Read;
+    for name in ["dyld_shared_cache_arm64e", "dyld_shared_cache_arm64e.01"] {
+        let mut header = [0u8; 512];
+        let mut file = File::open(dir.join(name)).map_err(|e| errorf!("{name}: {e}"))?;
+        file.read_exact(&mut header).map_err(|e| errorf!("{name}: {e}"))?;
+        if !header.starts_with(b"dyld_v1") || !header[..16].windows(6).any(|w| w == b"arm64e") {
+            return Err(errorf!("{name}: expected J820 arm64e shared cache"));
+        }
+    }
+    eprintln!("fwprep: J820 native GPU cache prepared without phone QuartzCore fallback");
+    Ok(())
+}
+
 /// Make a root ikernel boots out of the downloaded members (or a local IPSW), in `root`.
 pub fn install(args: &[String]) -> Result<()> {
     let mut flags = FlagSet::new("install");
@@ -340,7 +360,7 @@ pub fn install(args: &[String]) -> Result<()> {
     }
 
     step("cache");
-    patch_cache(&cache_dir).map_err(|err| err.wrap("shared cache"))?;
+    finish_cache(&device, &cache_dir).map_err(|err| err.wrap("shared cache"))?;
 
     step("registry");
     let tree_path = if local {
@@ -382,6 +402,31 @@ pub fn progress_bytes(files: i64, bytes: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn j820_preserves_native_renderer_and_requires_both_caches() {
+        let tmp = crate::util::testutil::TempDir::new();
+        let dir = tmp.path();
+        let mut main = vec![0u8; 512];
+        main[..15].copy_from_slice(b"dyld_v1  arm64e");
+        fs::write(dir.join("dyld_shared_cache_arm64e"), &main).unwrap();
+        assert!(finish_cache("iPad17,3", dir).is_err());
+        let path = dir.join("dyld_shared_cache_arm64e.01");
+        fs::write(&path, [0u8; 512]).unwrap();
+        assert!(finish_cache("iPad17,3", dir).is_err());
+        let mut sub = main;
+        sub.resize(0x2000, 0);
+        for (off, val) in [(0x10, 0x238u32), (0x14, 1), (0x254, 5), (0x1bb4, 0x290b5d)] {
+            sub[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        for (off, val) in [(0x238, 0x184301000u64), (0x240, 0x1000), (0x248, 0x1000)] {
+            sub[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        }
+        fs::write(&path, &sub).unwrap();
+        finish_cache("iPad17,3", dir).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), sub);
+        assert!(finish_cache(PHONE_DEVICE, dir).unwrap_err().to_string().contains("0x290b5d"));
+    }
 
     #[test]
     fn test_firmware_table_and_members() {
