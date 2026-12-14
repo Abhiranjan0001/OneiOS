@@ -695,6 +695,8 @@ static TABLE: [HostDevice; 14] = [
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
             "ram-gpu-reserve=896M",
+            // X710: 275 live tasks at peak sampling, 2081 MiB minimum host available. Keep both reserves.
+            "ram-task-cost=3M",
             "memory-class=auto",
             "sensors-hz=20",
             "session-mode=hosted",

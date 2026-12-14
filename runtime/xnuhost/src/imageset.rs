@@ -785,17 +785,31 @@ impl Verify {
     /// outside any lock, in a buffer of the calling thread; the verified bitmap is lock-free (`AtomicU8`). Two threads
     /// that meet on one unchecked chunk both check it.
     pub fn range(&self, file: &File, offset: u64, length: u64) -> Result<(), IoFailed> {
+        self.range_with_copy(file, offset, length, |_| Ok(())).map(|_| ())
+    }
+
+    /// On a cold single-chunk read, supply exactly the requested bytes from the verified buffer.
+    /// False means the caller must read the range normally. Do not expose a partial multi-chunk request.
+    pub(crate) fn range_with_copy(
+        &self,
+        file: &File,
+        offset: u64,
+        length: u64,
+        copy: impl FnOnce(&[u8]) -> Result<(), IoFailed>,
+    ) -> Result<bool, IoFailed> {
         thread_local! {
             static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
         if length == 0 {
-            return Ok(());
+            return Ok(false);
         }
         if offset >= self.size || length > self.size - offset {
             return Err(IoFailed);
         }
         let chunk = self.chunk as u64;
-        for c in offset / chunk..=(offset + length - 1) / chunk {
+        let first = offset / chunk;
+        let last = (offset + length - 1) / chunk;
+        for c in first..=last {
             if self.is_done(c) {
                 continue;
             }
@@ -813,8 +827,13 @@ impl Verify {
                 return Err(IoFailed);
             }
             self.done[c as usize / 8].fetch_or(1 << (c % 8), Ordering::Release);
+            if first == last {
+                let start = (offset - at) as usize;
+                BUFFER.with(|b| copy(&b.borrow()[start..start + length as usize]))?;
+                return Ok(true);
+            }
         }
-        Ok(())
+        Ok(false)
     }
 
     #[inline]

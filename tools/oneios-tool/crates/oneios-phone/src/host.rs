@@ -392,6 +392,7 @@ pub const TABLE: &[HostDevice] = &[
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
             "ram-gpu-reserve=896M",
+            "ram-task-cost=3M",
             "memory-class=auto",
             "sensors-hz=20",
             "session-mode=hosted",

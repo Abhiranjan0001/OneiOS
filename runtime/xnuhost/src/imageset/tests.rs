@@ -159,15 +159,28 @@ fn image_set() {
     assert_eq!(v.chunks(), 3);
     let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
     let (c, i) = (CHUNK as u64, IMAGE as u64);
-    assert!(v.range(&file, 0, 512).is_ok());
-    assert!(v.range(&file, c - 512, 1024).is_ok()); // across two chunks
+    let mut copied = Vec::new();
+    assert!(v
+        .range_with_copy(&file, 512, 512, |bytes| {
+            copied.extend_from_slice(bytes);
+            Ok(())
+        })
+        .unwrap());
+    assert_eq!(copied, &image[512..1024]);
+    assert!(!v.range_with_copy(&file, 0, 512, |_| panic!("already verified")).unwrap());
+    assert!(!v.range_with_copy(&file, c - 512, 1024, |_| panic!("partial copy")).unwrap());
     assert!(v.range(&file, i - 512, 1024).is_err()); // past the end
     assert!(v.range(&file, i, 0).is_ok());
     file.write_all_at(&[!image[IMAGE - 1]], i - 1).unwrap();
-    assert!(v.range(&file, 2 * c, 512).is_err()); // the changed chunk is refused
+    assert!(v.range_with_copy(&file, 2 * c, 512, |_| panic!("corrupt chunk")).is_err());
     assert!(v.range(&file, 0, 2 * c).is_ok()); // the others still pass
     file.write_all_at(&[image[IMAGE - 1]], i - 1).unwrap();
-    assert!(v.range(&file, 2 * c, c / 2).is_ok());
+    assert!(v
+        .range_with_copy(&file, i - 512, 512, |bytes| {
+            assert_eq!(bytes, &image[IMAGE - 512..]);
+            Ok(())
+        })
+        .unwrap());
     assert_eq!(v.digest(), &set.find("os.img.hashes").unwrap().sha256);
     // several threads on one image at once: each chunk checked, the bits under the lock
     let v = Verify::open(&set, os).unwrap();

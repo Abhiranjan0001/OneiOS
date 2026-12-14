@@ -60,6 +60,41 @@ This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9
   full zero page before reusing its fingerprint, and sorts readback locks in place. Compare `up` and `dl` times
   at similar scan sizes per submit. These optimizations still check buffers omitted from the guest command list.
 
+- When another GPU context is busy, the renderer checks shared command buffers even if they were previously
+  marked idle. A pending writer must finish before the next context uploads those pixels. When all other
+  contexts are idle, the renderer skips the shared-buffer search. This ordering change needs a tablet test.
+  The `inv` and `dl` averages use completed readbacks, including work flushed before a guest fence arrives.
+  Failed waits on that path now count toward `not retired` and do not count as completed frames.
+
+- Direct GPU uploads wait for prior work that can write the same buffer. A failed wait leaves the affected
+  mappings unavailable for uploads and new submissions. Memory checks refresh a low estimate that includes
+  previously charged allocations before refusing another buffer. The 128 MiB host reserve stays in place.
+  A refusal before allocation no longer evicts a guard at the requested address.
+
+- Session 9 recorded 2,028,798 reads of `systemos.img` over the session. A first virtio read contained in
+  one newly verified chunk now copies from the verification buffer. Previously verified chunks and requests
+  spanning several chunks use the ordinary file read. Compare `oneios-disk` device and gate times during boot.
+  Only first reads can save a file read, so the total request count does not predict the speedup.
+
+- Session 9 reported `chip 0x43050a00 (gpu id 6760)`. The older decimal model formula gives 6760 for this
+  chip. When the driver omits the model or supplies that derived value, the guest capset and MSM query now
+  return 740. Check the startup line for `gpu id 740` and compare page faults and resets independently.
+  Full-size command requests reuse the host's request buffer. Short layouts retain zero padding.
+
+- The return log recorded a failed write to `panel/brightness` followed by a successful restore to
+  `panel0-backlight/brightness` at 121. The return script now skips disabled nodes reporting
+  `max_brightness=0`, matching the brightness bridge. A missing maximum still permits restoration.
+  The inactive node's maximum was not logged on the tablet.
+
+- The 09:06 session ran e65ff1cc for about 26 minutes. iPadOS locked 1792 MiB, recorded 1122 jetsam kills
+  (522 page shortages), and returned to One UI. The host's minimum MemAvailable was 2081 MiB. The X710 now
+  estimates 3 MiB per awake task, leaving the GPU and session reserves intact. Replaying the 5412 MiB
+  post-display reading yields 2048 MiB. Verify actual locked RAM and both memory margins on the next boot.
+  All 180 logged GPU faults were outside the SVM window. Requests there now cover only the faulting page and
+  suppress immediate retries of the same rejected page for one second. An 8 KiB backboardd mapping failed
+  despite the previous retry. On Adreno 740 an ENOMEM retry now uses a new allocation at the same address
+  after another host memory check. Neither change establishes why the GPU accessed those addresses.
+
 ## Build and remaining hardware validation
 
 For a first retest, use the APK and runtime from the same successful `tab-s9-ipados` run. An existing installation can import the new runtime on its own.

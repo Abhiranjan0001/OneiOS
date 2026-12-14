@@ -1796,6 +1796,11 @@ fn host_device() {
     assert!(tabs9.host == find("galaxy-tab-s9-wifi"));
     assert!(!tabs9.display_present_ahb && tabs9.display_format == DisplayFormat::Rgba16f);
     assert!(!tabs9.ram_fit_terms_old && tabs9.ram_gpu_reserve == 896 << 20);
+    assert_eq!(tabs9.ram_task_cost, 3 << 20);
+    // Replay the X710's 5412 MiB after display connect with the recorded locked-session settings.
+    let terms = FitTerms { reserve: 1536 << 20, awake: 150, ..tabs9.fit_terms() };
+    let fit = ram_fit(5412 << 20, &terms);
+    assert_eq!(ram_fit_auto(7213 << 20, 90, 1536 << 20, Some(fit)).0, 2048 << 20);
     assert_eq!((tabs9.width, tabs9.height, tabs9.scale, tabs9.hz), (2048, 1280, 2, 60));
     assert_eq!((tabs9.touch_rotate, tabs9.pen_rotate), (TouchRotate::R270, PenRotate::R270));
     let tabs9_over = rig

@@ -574,12 +574,7 @@ impl KgslDev for RealKgsl {
 
         let raw_chip_id = devinfo.chip_id as u64;
         let chip_id = raw_chip_id & !0xff;
-        let mut gpu_id = devinfo.gpu_id;
-        if gpu_id == 0 {
-            gpu_id = ((devinfo.chip_id >> 24) & 0xff) * 100
-                + ((devinfo.chip_id >> 16) & 0xff) * 10
-                + ((devinfo.chip_id >> 8) & 0xff);
-        }
+        let gpu_id = super::model_id(devinfo.chip_id, devinfo.gpu_id);
         let gmem_size = devinfo.gmem_sizebytes as u32;
 
         let mut gmem_base: u64 = 0;
