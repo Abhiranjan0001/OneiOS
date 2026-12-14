@@ -31,8 +31,8 @@ static CFDictionaryRef dictionary(const void** keys, const void** values, CFInde
 #define OTHER "abcdef22-1234-5678-9012-1234567890ab"
 #define WIFI_IP CFSTR(STATE_PREFIX WIFI "/IPv4")
 #define WIFI_DNS CFSTR(STATE_PREFIX WIFI "/DNS")
-#define CELL_IP CFSTR(SERVICE_KEY "IPv4")
-#define CELL_DNS CFSTR(SERVICE_KEY "DNS")
+#define PRIVATE_IP CFSTR(SERVICE_KEY "IPv4")
+#define PRIVATE_DNS CFSTR(SERVICE_KEY "DNS")
 #define IP_SETUP CFSTR(SETUP_PREFIX WIFI "/IPv4")
 #define IF_SETUP CFSTR(SETUP_PREFIX WIFI "/Interface")
 #define DNS_SETUP CFSTR(SETUP_PREFIX WIFI "/DNS")
@@ -83,53 +83,71 @@ int main(void) {
                         .router.s_addr = htonl(0xc0000201)};
   run(snapshot, NULL, 0, 0);
   run(snapshot, &lease, 2, 0); // early start, before Setup exists
-  assert(VALUE(CELL_IP) && VALUE(CELL_DNS));
+  assert(VALUE(PRIVATE_IP) && VALUE(PRIVATE_DNS));
   put(snapshot, CFSTR(SETUP_PREFIX OTHER "/Interface"), CFSTR("DeviceName"), CFSTR("pdp_ip0"));
   put(snapshot, IF_SETUP, CFSTR("DeviceName"), CFSTR("en0"));
   put(snapshot, IP_SETUP, CFSTR("ConfigMethod"), CFSTR("DHCP"));
-  run(snapshot, &lease, 2, 2);
-  assert(!VALUE(CELL_IP) && !VALUE(CELL_DNS));
+  run(snapshot, &lease, 2, 0); // keep the private service across Setup publication
   assert(CFEqual(property(VALUE(WIFI_IP), CFSTR("InterfaceName")), CFSTR("en0")));
   assert(CFEqual(property(VALUE(WIFI_IP), CFSTR("Router")), CFSTR("192.0.2.1")));
   assert(CFEqual(CFArrayGetValueAtIndex(property(VALUE(WIFI_IP), CFSTR("Addresses")), 0), CFSTR("192.0.2.5")));
   assert(CFEqual(CFArrayGetValueAtIndex(property(VALUE(WIFI_DNS), CFSTR("ServerAddresses")), 0), CFSTR("127.0.0.1")));
+  // Boot 47: configd's own DHCP timeout clears the configured service.
+  // Check the gap *before* our next callback, not just eventual recovery.
+  CFDictionaryRemoveValue(snapshot, WIFI_IP);
+  CFDictionaryRemoveValue(snapshot, WIFI_DNS);
+  assert(VALUE(PRIVATE_IP) && VALUE(PRIVATE_DNS));
+  assert(CFEqual(property(VALUE(PRIVATE_IP), CFSTR("Router")), CFSTR("192.0.2.1")));
+  assert(CFEqual(property(VALUE(PRIVATE_IP), CFSTR("InterfaceName")), CFSTR("en0")));
+  run(snapshot, &lease, 2, 0);
+  assert(CFEqual(VALUE(WIFI_IP), VALUE(PRIVATE_IP)) && CFEqual(VALUE(WIFI_DNS), VALUE(PRIVATE_DNS)));
   run(snapshot, &lease, 0, 0);
   lease.addr.s_addr = htonl(0xc0000207);
-  run(snapshot, &lease, 1, 0); // roam with a different address
+  run(snapshot, &lease, 2, 0); // roam with a different address
+  assert(CFEqual(VALUE(WIFI_IP), VALUE(PRIVATE_IP)));
   lease.router.s_addr = 0;
-  run(snapshot, &lease, 2, 0);
+  run(snapshot, &lease, 2, 2);
+  assert(!VALUE(PRIVATE_IP) && !VALUE(PRIVATE_DNS));
   assert(!property(VALUE(WIFI_IP), CFSTR("Router")));
   assert(property(VALUE(WIFI_DNS), CFSTR("SupplementalMatchDomains")));
   lease.router.s_addr = htonl(0xc0000202);
-  run(snapshot, &lease, 2, 0);
+  run(snapshot, &lease, 4, 0);
   assert(CFEqual(property(VALUE(WIFI_IP), CFSTR("Router")), CFSTR("192.0.2.2")));
 
   CFDictionaryRemoveValue(snapshot, WIFI_IP);
+  assert(CFEqual(property(VALUE(PRIVATE_IP), CFSTR("Router")), CFSTR("192.0.2.2")));
   run(snapshot, &lease, 1, 0); // missing state after configd recovery
-  run(snapshot, NULL, 0, 2);
-  run(snapshot, &lease, 2, 0); // same address reused
+  run(snapshot, NULL, 0, 4);
+  run(snapshot, &lease, 4, 0); // same address reused
   lease.cellular = 1;
-  run(snapshot, &lease, 2, 2);
-  assert(CFEqual(property(VALUE(CELL_IP), CFSTR("InterfaceName")), CFSTR("pdp_ip0")));
+  run(snapshot, &lease, 1, 2);
+  assert(CFEqual(property(VALUE(PRIVATE_IP), CFSTR("InterfaceName")), CFSTR("pdp_ip0")));
   lease.cellular = 0;
-  run(snapshot, &lease, 2, 2);
+  run(snapshot, &lease, 3, 0);
 
   CFArrayRef custom = one_address((struct in_addr){htonl(0xc0000235)});
   put(snapshot, DNS_SETUP, CFSTR("ServerAddresses"), custom);
-  run(snapshot, &lease, 0, 1); // user supplied servers
-  assert(!VALUE(WIFI_DNS));
+  run(snapshot, &lease, 0, 3); // user supplied servers
+  assert(!VALUE(WIFI_DNS) && !VALUE(PRIVATE_IP) && !VALUE(PRIVATE_DNS));
   CFDictionaryRemoveValue(snapshot, DNS_SETUP);
+  run(snapshot, &lease, 3, 0);
   put(snapshot, WIFI_DNS, CFSTR("ServerAddresses"), custom);
-  run(snapshot, &lease, 0, 0); // foreign state
+  run(snapshot, &lease, 0, 2); // foreign DNS replaces ours
+  assert(!VALUE(PRIVATE_IP) && !VALUE(PRIVATE_DNS));
+  assert(CFEqual(property(VALUE(WIFI_DNS), CFSTR("ServerAddresses")), custom));
+  CFDictionaryRemoveValue(snapshot, WIFI_DNS);
+  run(snapshot, &lease, 3, 0);
   put(snapshot, WIFI_IP, CFSTR("InterfaceName"), CFSTR("en0"));
-  run(snapshot, &lease, 0, 0);
+  run(snapshot, &lease, 0, 3); // foreign IPv4 replaces ours
+  put(snapshot, WIFI_DNS, CFSTR("ServerAddresses"), custom);
   run(snapshot, NULL, 0, 0);
   assert(VALUE(WIFI_IP) && VALUE(WIFI_DNS));
   CFRelease(custom);
   CFDictionaryRemoveValue(snapshot, WIFI_IP);
   CFDictionaryRemoveValue(snapshot, WIFI_DNS);
+  run(snapshot, &lease, 4, 0);
   put(snapshot, IP_SETUP, CFSTR("ConfigMethod"), CFSTR("Manual"));
-  run(snapshot, &lease, 0, 0);
+  run(snapshot, &lease, 0, 4);
   put(snapshot, IP_SETUP, CFSTR("ConfigMethod"), CFSTR("DHCP"));
   put(snapshot, CFSTR(SETUP_PREFIX OTHER "/Interface"), CFSTR("DeviceName"), CFSTR("en0"));
   run(snapshot, &lease, 0, 0); // ambiguous en0
