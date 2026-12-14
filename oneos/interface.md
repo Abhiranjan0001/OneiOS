@@ -713,3 +713,22 @@ the phone": why there and not in the APK). The fork runs it for one flow at a ti
   `next`, `text`; an `error` with the id and a code), only when `hello`'s `cmds` lists `pause` and `resume`. These follow
   the tool's README of branch `tool-download-resume` ("Downloads on a mobile network"). A flow the
   app was ended in is started again with the same requests; the tool goes on from what `resume` kept.
+
+### iKernel firmware repair
+
+The companion app may run `oneios-tool phone ikernel prepare-v54 --local STAGE --repair`
+as root while One UI is running. A missing or empty root needs normal first-time
+preparation. For an existing standard 24B156 root with a missing or
+invalid dyld cache, it verifies the original staged OS image, restores only
+the firmware cryptex, and checks the result. It leaves `private/var` and
+`disks` alone, keeps replaced firmware in `.ikernel-cryptex-repair/OS`,
+and restores the old layout if the check fails. Allow 10 GiB of free space
+for the cryptex repair.
+
+A custom path, different installed build, unrelated failing check, or previous
+repair backup is not overwritten. Show the exact refusal and keep Hosted XNU
+available; do not clear data automatically. After the command exits, run
+`prepare-v54 --local STAGE --check` and claim readiness only on
+`iKernel root ready`. Repair never starts iOS.
+Preparation releases the stage lock on every return, so a follow-up check
+does not need a delay. Concurrent operations still fail with a busy message.

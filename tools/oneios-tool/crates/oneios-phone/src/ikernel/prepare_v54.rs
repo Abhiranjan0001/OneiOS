@@ -2,6 +2,8 @@
 //! deliberately independent of the standalone developer root (ikernel/root).
 
 mod guest;
+mod repair;
+use repair::{refuse_live_repair, repair_cryptex};
 
 use super::{enrich_identity_file, load_sync_identity_profile, sync_native_cellular, Adb};
 use crate::adb::STAGE;
@@ -26,9 +28,15 @@ const VOLUMES: [(&str, u64, &str); 2] = [
     ("systemos.img", 6_322_913_280, "351e055403cbdbc44f8908b8bb98d5104f3297a0054df21a875cdc4b48145bbb"),
 ];
 
-pub(super) fn remote(adb: &Adb, check: bool) -> Result<()> {
+pub(super) fn remote(adb: &Adb, check: bool, repair: bool) -> Result<()> {
     adb.refuse_in_session()?;
-    let option = if check { " --check" } else { "" };
+    let option = if check {
+        " --check"
+    } else if repair {
+        " --repair"
+    } else {
+        ""
+    };
     let text = adb.root_ok(
         &format!("{STAGE}/runtime/bin/oneios-tool phone ikernel prepare-v54 --local {STAGE}{option}"),
         "preparing the native iKernel root",
@@ -187,13 +195,30 @@ fn publish(work: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn local(stage: &Path, check: bool) -> Result<()> {
+// A concurrent fork can inherit the locked file description until its exec.
+// Closing our descriptor alone would then leave the next check falsely busy.
+struct StageLock(File);
+
+impl Drop for StageLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Result<()> {
     let stage = &stage.canonicalize().context("opening OneiOS stage")?;
+    if repair {
+        refuse_live_repair(stage)?;
+    }
     let kernel = stage.join("runtime/bin/ikernel");
     regular(&kernel)?;
     let stage_fd = File::open(stage)?;
     stage_fd.try_lock().context("another iKernel preparation is running")?;
+    let lock = StageLock(stage_fd);
     let (root, config) = configured_root(stage)?;
+    if repair {
+        ensure!(root == stage.join("ikernel-root"), "automatic repair does not change a custom iKernel root");
+    }
     if let Some(m) = optional(&root)? {
         ensure!(
             m.is_dir() && root.canonicalize()? == root,
@@ -201,7 +226,12 @@ pub(super) fn local(stage: &Path, check: bool) -> Result<()> {
             root.display()
         );
         if fs::read_dir(&root)?.next().is_some() {
-            verify_root(&kernel, &root)?;
+            if let Err(problem) = verify_root(&kernel, &root) {
+                if !repair {
+                    return Err(problem);
+                }
+                repair_cryptex(stage, &lock.0, &kernel, &root, &problem)?;
+            }
             if root == stage.join("ikernel-root") && guest::v54(&root)? {
                 let payload = guest::Payload::load(stage)?;
                 if !payload.current(&root)? {
@@ -217,6 +247,7 @@ pub(super) fn local(stage: &Path, check: bool) -> Result<()> {
             return Ok(());
         }
     }
+    ensure!(!repair, "iKernel root is missing or empty; use normal first-time preparation instead of repair");
     ensure!(
         root == stage.join("ikernel-root"),
         "custom ikernel-root {} is missing or empty. Prepare it or clear the override",
@@ -245,7 +276,7 @@ pub(super) fn local(stage: &Path, check: bool) -> Result<()> {
     }
     let payload = guest::Payload::load(stage)?;
     let tree = tree_source(stage)?;
-    disk_space(&stage_fd, 24)?;
+    disk_space(&lock.0, 24)?;
     if check {
         println!(
             "iKernel root needs preparation before takeover ({})",
@@ -276,7 +307,7 @@ pub(super) fn local(stage: &Path, check: bool) -> Result<()> {
     configure(&tmp, &config)?;
     payload.install(stage, &tmp, &config)?;
     verify_root(&kernel, &tmp)?;
-    disk_space(&stage_fd, 2)?;
+    disk_space(&lock.0, 2)?;
     publish(&work, &root)?;
     println!("iKernel root prepared");
     Ok(())
@@ -308,6 +339,24 @@ mod tests {
         .unwrap();
         fs::set_permissions(&kernel, fs::Permissions::from_mode(0o700)).unwrap();
         (path, cleanup)
+    }
+
+    fn local(stage: &Path, check: bool) -> Result<()> {
+        local_with_repair(stage, check, false)
+    }
+
+    #[test]
+    fn stage_unlocks_even_when_a_child_keeps_a_duplicate_descriptor() {
+        let (stage, _cleanup) = fixture();
+        let file = File::open(&stage).unwrap();
+        file.try_lock().unwrap();
+        let lock = StageLock(file);
+        let inherited = lock.0.try_clone().unwrap();
+        let next = File::open(&stage).unwrap();
+        assert!(matches!(next.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(lock);
+        next.try_lock().unwrap();
+        drop(inherited);
     }
 
     #[test]
