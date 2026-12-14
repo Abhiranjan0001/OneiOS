@@ -738,7 +738,8 @@ pub fn default_camera_encoding(root: &Path) -> Result<()> {
     write_file_atomic(&path, &out)
 }
 
-fn publish_camera_services(path: &Path) -> Result<()> {
+/// Refresh only the camera services of an existing native registry.
+pub fn publish_camera_services(path: &Path) -> Result<()> {
     let mut tree = read_registry(path)?;
     let next_id = max_registry_id(&tree) + 1;
     let RegValue::Dict(root_dict) = &mut tree else {

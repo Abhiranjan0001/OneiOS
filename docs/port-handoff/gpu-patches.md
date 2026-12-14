@@ -9,6 +9,11 @@ The pins and series below are from iDroid commit [3bf37771](https://github.com/t
 | libadrenotools | https://github.com/bylaws/libadrenotools | `8fae8ce254dfc1344527e05301e43f37dea2df80` |
 | mesa | https://gitlab.freedesktop.org/mesa/mesa.git | `fe24cbaefe403aad62f8f4705612a68cbf68cc9a` |
 
+The local [S26 Ultra memory changes](s26-compile.md) follow the pinned iDroid
+series. Reims overlay 0016 selects Android Turnip Adreno 840 and enables
+background allocator reclamation. The upstream counts below exclude these
+OneiOS overlays.
+
 ## reims-vgpu
 
 | Patch file | Purpose | Files touched | Lines (+/−) |

@@ -2738,6 +2738,16 @@ that names them, and `oneios-tool ioslog` reads the job states from the Data sto
 
 ### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`)
 
+The OneOS switch checks the effective `ikernel-root` before stopping Android.
+In the mount namespace `/data/ikernel-root` means `/data/local/tmp/oneios/ikernel-root`
+outside it. A read-only check runs `bin/ikernel --root DIR --check-root` for existing
+installations. An empty or absent default root can be [prepared from a staged V54
+image](building.md#first-ikernel-switch-on-iphone182-24b156). Only the actual switch
+does this. It then restarts preflight to check current power, temperature, space,
+image and session state. A matching existing V54 installation gets its bundled guest
+update through the same path before takeover. The normal return path and hosted
+switches are unchanged.
+
 The native iPhone runtime serves positional file I/O for the MediaToolbox disk cache.
 Each participating process starts one file worker on first use. It parks when there
 is no work. Overlapping Mach receive watches keep distinct registrations, so deleting

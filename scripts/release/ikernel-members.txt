@@ -1,4 +1,7 @@
 bin/ikernel
+bin/oneios-tool
+scripts/oneios_switch.sh
+lib/profiles/ios-27.2.1-iPhone18-2.toml
 bin/ikernel-gpuhost
 LICENSE.ikernel
 bin/reims-vgpu-compile
@@ -14,3 +17,9 @@ lib/guest/reims-graphics.build.json
 lib/guest/reims-graphics.bundle/reims-graphics
 lib/guest/reims-graphics.bundle/Info.plist
 lib/guest/reims-graphics.bundle/wire-version-3
+bin/camctl
+lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio
+lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist
+lib/guest/ikernel/24B156/System/Library/MediaCapture/ISP.mediacapture
+lib/guest/ikernel/24B156/usr/libexec/idroid-dns
+lib/guest/ikernel/24B156/usr/libexec/ikernel-gpsd

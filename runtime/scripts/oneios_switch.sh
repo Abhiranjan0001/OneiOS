@@ -8,6 +8,8 @@
 #
 #   oneios_switch.sh            the session (preflight, stop, start xnuhost)
 #   oneios_switch.sh --check    the preflight only; changes nothing
+# The first iKernel switch prepares an absent V54 root while One UI still runs.
+# --check only validates an installed root or the inputs for that preparation.
 #   oneios_switch.sh --inner    (internal) inside the session's mount namespace
 #   oneios_switch.sh --watch    (internal) the watcher that returns to One UI
 #   oneios_switch.sh --keys D TOK        (internal) Volume Up + Volume Down, from device D's events
@@ -670,6 +672,57 @@ engine_pick() {
             refuse "engine=ikernel (from $ENGINE_FROM): the staged runtime ${R_VERSION:-?} lacks bin/ikernel"
     fi
 }
+# OneOS consumes one PREFLIGHT REFUSED line, at most 400 characters. Preserve
+# the tool's reason and nested loader error, even if advice follows on a new
+# line. An empty refusal would be mistaken for a missing preflight answer.
+native_root_failure() { # <exit status> <step>
+    native_reason=$(printf '%s\n' "$native_result" | awk '
+        /^WARNING: linker: / { next }
+        /^oneios-tool phone ikernel: / { reason = "" }
+        { gsub(/[[:cntrl:]]/, " ") }
+        NF && length(reason) < 400 { reason = reason (reason == "" ? "" : " ") $0 }
+        END { print substr(reason, 1, 400) }')
+    refuse "${native_reason:-iKernel $2 failed (oneios-tool exit $1). Check the staged runtime.}"
+}
+# An image set that passes the hosted checks is not an extracted iKernel
+# filesystem. Check the same guest links/cache the loader will use. Keep the
+# app's status and switch --check paths read-only, including on first install.
+native_root_check() {
+    [ "$ENGINE" = ikernel ] || return 0
+    checking "Checking the iKernel guest filesystem…"
+    native_tool="$STAGE/runtime/bin/oneios-tool"
+    [ -f "$native_tool" ] && [ -x "$native_tool" ] && root_only "$native_tool" ||
+        refuse "iKernel needs the matching runtime's bin/oneios-tool"
+    native_result=$("$native_tool" phone ikernel prepare-v54 --local "$STAGE" --check </dev/null 2>&1) ||
+        native_root_failure "$?" "root check"
+    # Android's dynamic linker may warn on stderr even on success. Still
+    # require exactly one status line before allowing preparation or takeover.
+    native_result=$(printf '%s\n' "$native_result" | awk '
+        !/^WARNING: linker: / { count++; result = $0 }
+        END { if (count == 1) print result }')
+    case "$native_result" in
+        'iKernel root ready') ;;
+        'iKernel root needs preparation '*)
+            [ "${ONEIOS_NATIVE_PREPARED:-0}" != 1 ] || refuse "iKernel root is still missing after preparation"
+            checking "$native_result"
+            [ "$MODE" = session ] || return 0
+            checking "Preparing iKernel and guest services. Keep One UI running…"
+            # Stream preparation progress to switch.log. Collect stderr for
+            # the same single-line refusal as --check and retain it in full.
+            {
+                native_result=$("$native_tool" phone ikernel prepare-v54 --local "$STAGE" </dev/null 2>&1 >&3)
+                native_status=$?
+            } 3>&1
+            [ -z "$native_result" ] || printf '%s\n' "$native_result" >&2
+            [ "$native_status" = 0 ] || native_root_failure "$native_status" "preparation"
+            # Extraction can take minutes. Recheck the live session, image IDs,
+            # power, temperature and available space before taking over.
+            export ONEIOS_NATIVE_PREPARED=1
+            exec "$SH" "$SELF"
+            ;;
+        *) refuse "iKernel root check returned an unexpected result. Update the runtime" ;;
+    esac
+}
 SMODE=hosted SMODE_FROM=default
 session_mode_pick() {
     engine_pick
@@ -1111,6 +1164,7 @@ case "$MODE" in
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
         session_mode_pick
         [ "$SMODE" = hosted ] || takeover_checks "${ONEIOS_TEST_XNUHOST:-$T/none}"
+        native_root_check
         echo "MODE OK $SMODE"
         exit 0 ;;
     --cpu-cap)
@@ -2017,6 +2071,8 @@ esac
 # switch leaves One UI exactly as it was.
 if [ -n "$T" ]; then
     stage_checks
+    engine_pick
+    [ "$MODE" != --check ] || native_root_check
     echo "TEST ROOT: stage checks passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image $I_VERSION $I_BUILD format $I_FORMAT); nothing was started"
     exit 0
 fi
@@ -2170,6 +2226,7 @@ session_mode_pick
 [ "$SMODE" = hosted ] || takeover_checks "$X"
 # The CPU clock ceiling (clocks-top=, "ONE UI'S CLOCK CAPS" above): the staged xnuhost's answer, in both modes.
 clocks_top_pick "$X"
+native_root_check
 
 echo "Preflight passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image iOS $I_VERSION $I_BUILD format $I_FORMAT, busybox $BB, SELinux $(getenforce 2>/dev/null))"
 if [ "$MODE" = --check ]; then

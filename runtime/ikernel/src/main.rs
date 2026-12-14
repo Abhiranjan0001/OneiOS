@@ -3,6 +3,7 @@
 //! kernel/main.cpp. ikernel: runs one iOS program from the firmware root with this process as its kernel.
 //!
 //!   ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... /guest/path [args...]
+//!   ikernel --root DIR --check-root
 //!
 //! Rust port of iDroid's kernel/ (tiann/iDroid 2340844). See PORTING.md. One module per kernel/ file.
 //! Every module is ported and main() is built by default.
@@ -85,7 +86,7 @@ mod main_cpp {
         let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... \
 [--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... \
 [--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] \
-/guest/program [args...]\n";
+/guest/program [args...]\n       ikernel --root DIR --check-root\n";
         // SAFETY: plain system calls.
         unsafe {
             libc::write(2, msg.as_ptr().cast(), msg.len());
@@ -153,17 +154,31 @@ mod main_cpp {
     /// `static char beat[40];` of the --refresh branch.
     static beat: Global<[u8; 40]> = Global::new([0; 40]);
 
+    /// # Safety
+    /// The C runtime supplies argc valid, NUL-terminated strings in argv for the life of the process.
     #[no_mangle]
-    pub extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
+    pub unsafe extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
         // SAFETY: start-up, one thread: the C++ main's plain system calls and argv reads.
         unsafe {
+            let arg = |k: c_int| -> *const c_char { *argv.add(k as usize) };
+            // A separate invocation, before any session setup (including clearing .ikernel-shm).
+            if argc == 4 && eq(arg(1), c"--root") && eq(arg(3), c"--check-root") {
+                let root = cstr(arg(2));
+                if let Err(error) = crate::loader::preflight::check_root(root) {
+                    eprintln!(
+                        "ikernel: unusable root {}: {error}. Prepare the iKernel root with matching firmware.",
+                        root.to_string_lossy()
+                    );
+                    return 1;
+                }
+                return 0;
+            }
             {
                 let mut sa: libc::sigaction = core::mem::zeroed();
                 sa.sa_sigaction = host_rejects_syscall as *const () as usize;
                 sa.sa_flags = libc::SA_SIGINFO;
                 libc::sigaction(libc::SIGSYS, &sa, core::ptr::null_mut());
             }
-            let arg = |k: c_int| -> *const c_char { *argv.add(k as usize) };
             let mut root: *const c_char = null();
             let mut display: *const c_char = null();
             let mut gpu_record: *const c_char = null();

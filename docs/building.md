@@ -567,6 +567,9 @@ the matching Reims host and shader compiler, Turnip, the Vulkan shim and all fou
 `reims-graphics.bundle` and notices. It builds the GPU parts `lib,driver,bundle` when `IKERNEL_DIR` is unset.
 An `IKERNEL_DIR` override must contain a complete GPU build or a complete prebuilt runtime. Staging checks the
 ARM64 ELF headers and guest bundle wire version before treating the result as a usable iKernel runtime.
+The native runtime also carries the signed V54 DNS, audio, camera and GPS components
+in `lib/guest/ikernel/24B156/`. If a prebuilt has none, packaging builds all four
+from source. A partial set or invalid identity stops packaging.
 The shared AWDL core is linked into `xnuhost` through `runtime/ndk-cc` and the same pinned NDK archive tool.
 
 The Reims guest build checks the selected iPhoneOS SDK's Metal declarations before compilation. It adds
@@ -574,8 +577,8 @@ compatibility declarations only for types or properties that its headers lack. T
 Mach-O. On macOS, run `codesign --verify` on a copy of `reims-graphics` outside the bundle so the verifier
 checks the embedded signature without expecting a bundle resource seal.
 
-For a split build, run `oneios-tool build ikernel gpu --gpu-parts bundle` on the Xcode host. Transfer only
-`out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/` to the same relative path on Linux,
+For a split build, run `oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd`
+on the Xcode host. Transfer the resulting `out/ikernel/guest/` files to the same relative paths on Linux,
 including the empty `wire-version-3` file. Use the same checkout revision on both hosts. Install the Android
 target for Reims with `rustup toolchain install nightly-2026-11-03 --profile minimal --target aarch64-linux-android`
 in addition to the stable targets. On Linux run
@@ -984,6 +987,34 @@ sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" 
   phone's GPU, panel, HALs, SELinux and KernelSU.
 
 ## 6. On the phone
+
+### First iKernel switch on iPhone18,2 24B156
+
+Install the matching runtime and the original 27.2.1 image in OneOS. Allow **24 GiB free**
+in addition to the installed image. Select iKernel and switch once. Leave One UI running
+while preparation finishes. The first switch verifies and extracts the System and OS
+cryptex volumes. It reuses a verified V54 device tree from the phone's image build or
+fetches that member and IPSW metadata from Apple. Later switches reuse the prepared root.
+
+For a manual preflight or first install with iOS stopped, run the following from the host.
+The CLI requires an explicit serial. For the Galaxy S25 Ultra set
+`ONEIOS_IKERNEL_MODELS=SM-S938` in the host environment. The app does not require this variable.
+
+```sh
+oneios-tool phone --serial SERIAL ikernel prepare-v54 --check
+oneios-tool phone --serial SERIAL ikernel prepare-v54
+```
+
+The check reads an existing root or checks first-install prerequisites without downloading
+or extracting. The install verifies both volume hashes before running the guest formatter.
+Do not erase a partial root, an existing `disks/` directory or interrupted `.ikernel-prepare/`
+to make a check pass. Preserve them and repair the installation or select hosted XNU.
+See [native startup](native-runtime.md#first-switch-and-loader-check) for the proof lines.
+**Normal updates need no host tool.** Install the new runtime in OneOS and switch to
+iKernel. Before stopping Android, the switch updates the default 24B156 root with
+the matching Reims bundle, DNS, audio, camera, GPS and AirPlay settings. It checks
+the V54 tree and avoids custom roots. Island controls and SAPD remain opt-in.
+Use the manual procedure below for development, custom files or rollback.
 
 ### Update a stopped native V54 root
 

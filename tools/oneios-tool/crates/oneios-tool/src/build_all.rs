@@ -89,7 +89,7 @@ struct Options {
     /// Build the experimental iOS 16.5 Radeon kit as an additional guest lane.
     #[arg(long)]
     with_radeon: bool,
-    /// Build and stage both Rust iKernel ports and the matching GPU stack.
+    /// Build and stage both Rust iKernel ports, the GPU stack and 24B156 native guest services.
     #[arg(long)]
     with_ikernel: bool,
     /// Omit the camera plugin from the guest kit and image.
@@ -285,7 +285,11 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
                 "gpu".into(),
                 "guest".into(),
                 "--guest-parts".into(),
-                "netbench".into(),
+                crate::build_ikernel::runtime_guest_parts()
+                    .iter()
+                    .map(|part| part.to_possible_value().unwrap().get_name().to_owned())
+                    .collect::<Vec<_>>()
+                    .join(","),
                 "--gpu-parts".into(),
                 "lib,driver,bundle".into(),
                 "--out".into(),
@@ -893,7 +897,7 @@ mod tests {
                 "gpu",
                 "guest",
                 "--guest-parts",
-                "netbench",
+                "audio,camera,dns,gpsd,netbench",
                 "--gpu-parts",
                 "lib,driver,bundle",
                 "--out",

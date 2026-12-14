@@ -100,6 +100,18 @@ phone) or host-tested only (CLAUDE.md). A release made by CI still writes the ol
 OneOS checks the OneiOS releases for app and runtime updates and shows release notes in What's New.
 In OneOS, open the iOS screen and choose Hardware options for supported switches and device defaults.
 The iKernel selection verifies both the kernel and GPU host against the staged artifact hashes.
+Starting in 0.1.85 the [first native switch](building.md#first-ikernel-switch-on-iphone182-24b156)
+can prepare a missing default iPhone18,2 24B156 root from the installed image.
+[OneOS 0.5.180](https://github.com/akshaynexus/OneOS/pull/25) adds **Repair iKernel** to
+the incomplete-installation warning. Tap it to review the cause and confirm repair in One UI.
+**What root said** shows the copyable reason. Install the [matching runtime](https://github.com/akshaynexus/OneiOS/pull/305)
+for in-place cache repair without replacing iOS user data. Host-tested only.
+Release checks require the switch script, Android tool, V54 profile and five core guest
+files alongside the native binaries and Reims bundle. OneOS installs the matching helpers
+before native takeover on new and existing default V54 roots. No separate download is
+needed for DNS, AirPlay policy, audio, camera or GPS. SAPD remains a separate opt-in kit.
+The [S25 Ultra failure](https://github.com/akshaynexus/OneiOS/issues/299)
+was reproduced at the filesystem boundary. The repair is host-tested only.
 Users who opt in can choose to share eligible retained performance sessions as well as future
 sessions. Each retained run uses its recorded engine and version when available.
 
@@ -146,14 +158,18 @@ enforces this on every package, and `runtime/package/test.sh` tests it:
   (`<name>.build.json`) written by `oneios-tool kernel build-record`: `builder` is `oneios-kernel`, `sha256` is the file's,
   `prelinked` and `kernelcache_kexts_added` are false, `apple_binary_inputs` is empty. A kernel collection
   (`MH_FILESET`) is refused with or without a record.
-- the other Mach-Os allowed are under `lib/guest/` only: our iOS plug-ins. Each must be a thin arm64 `MH_DYLIB` or
-  `MH_BUNDLE` (an executable, a kext, a kernel collection or a fat file is refused), signed ad hoc for iOS (Apple's
-  own code is never ad hoc signed) with an identifier that is not `com.apple.*`; a file of `NAME.bundle` must have the
+- our iOS plug-ins under `lib/guest/` must be thin arm64 `MH_DYLIB` or `MH_BUNDLE` files signed ad hoc for iOS
+  with an identifier outside `com.apple.*`. A file of `NAME.bundle` must have the
   CDHash that `NAME.build.json` beside the bundle lists for it. The Metal bundle goes whole (its `oneios-target`
   and a record of the same target), the capture plug-in only with it. On the bundle the laptop built on
   2026-11-24 (main c62f974) and on the capture plug-in the check passes; `oneios-package`'s tests and
   `runtime/package/test.sh` part 5 refuse a `com.apple.*` library that is not ad hoc, an executable, an unsigned
   library, a bundle file whose CDHash is not its record's, and a bundle without its record or target.
+- the V54 kit also permits exactly two signed arm64e executables under `lib/guest/ikernel/24B156/usr/libexec/`.
+  The packager checks the path, Mach-O type, signing identity and implementation marker of `idroid-dns`
+  and `ikernel-gpsd`. Only the OneiOS GPS bridge uses the stock service identity `com.apple.gpsd`, with
+  the `com.apple.gpsd.ikernel` dispatch marker. The audio bundle, its plist and the camera library also
+  have fixed paths. An incomplete kit fails packaging.
 
 A refusal ends with exit code 3 and no package. CI also refuses firmware-like names, Mach-O files and files over
 5 MiB in git (`.github/scripts/check-tracked-files.sh`), and a package with a member outside `runtime.json`,
@@ -399,7 +415,10 @@ plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files,
   `codesign --verify` on a standalone copy because the guest uses an embedded executable signature without a
   macOS bundle resource seal. It then uploads only the original executable, plist, wire marker and
   SHA-256 list as `ikernel-reims` for one day. The SDK stays on macOS. Ubuntu verifies those hashes after download
-  and again in the unpacked runtime. The pinned hosted seed excludes Reims so it cannot overwrite this build.
+  and again in the unpacked runtime. The same job publishes the audio driver and plist, ISP provider,
+  DNS and GPS executables as `ikernel-guest`. Their SHA-256 list is checked at both points too.
+  The native packager restricts the five guest paths and verifies the Mach-O types,
+  ad hoc signing identities and service markers. The pinned hosted seed excludes Reims.
 - **metal-plugin** on manual dispatch uses `xcode-27`. It fetches the pinned public sources, builds
   `NativeAdrenoMetal.bundle` and its `.gpuaddon` sidecar for the selected target, and uploads the bundle, build record,
   check report and build log as a separate artifact. It has no guest image-set input, so it accepts the absence of the

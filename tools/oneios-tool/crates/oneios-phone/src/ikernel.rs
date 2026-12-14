@@ -10,6 +10,7 @@
 //! - `prepare-root`: iDroid's firmware (iPhone14,7, iOS 27.2.1 24B156) made into a root ON THE PHONE: the three
 //!   IPSW members are downloaded there by the staged runtime's own `oneios-tool remotezip get` (no copy on this
 //!   computer), then `fwprep install` (iDroid's, Go) makes `ikernel/root`. Detached; its log is `prepare`.
+//! - `prepare-v54`: verify the takeover root, or create it once from the verified 24B156 image while One UI runs.
 //! - `run PROGRAM [ARGS]`: one guest program (iDroid's scripts/run.sh), its output printed and kept as a log.
 //! - `boot`: `/sbin/launchd` in the background (iDroid's scripts/boot.sh), log `ikernel`. Headless: One UI's display
 //!   is not touched (taking the screen over is the existing `phone switch` path's alone).
@@ -37,6 +38,7 @@ mod backup;
 mod clockcheck;
 mod home;
 mod netbench;
+mod prepare_v54;
 
 /// Where ikernel lives on the phone.
 pub const IK_DIR: &str = "/data/local/tmp/oneios/ikernel";
@@ -125,7 +127,19 @@ pub enum Command {
         #[arg(default_value = "out/ikernel")]
         dir: PathBuf,
     },
-    /// Make the iOS root on the phone: download iDroid's IPSW members there and run fwprep install (detached; follow
+    /// Prepare the native takeover root from an installed iPhone18,2 24B156 image, without switching
+    PrepareV54 {
+        /// Only check the existing root or prerequisites. No writes, downloads or guest execution.
+        #[arg(long)]
+        check: bool,
+        /// Restore the default root's 24B156 OS cryptex without touching guest data.
+        #[arg(long, conflicts_with = "check")]
+        repair: bool,
+        /// Work on this machine's OneiOS stage directly instead of using adb (used by the phone switch)
+        #[arg(long, value_name = "STAGE")]
+        local: Option<PathBuf>,
+    },
+    /// Make the standalone iPhone14,7 root: download iDroid's IPSW members there and run fwprep install (detached; follow
     /// it with `phone ikernel log --file prepare --follow`)
     PrepareRoot {
         /// An https URL of the IPSW (default: iPhone14,7 iOS 27.2.1 24B156, iDroid's), or the path of a whole IPSW
@@ -1749,6 +1763,12 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
 // ---------------------------------------------------------------- the command
 
 pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
+    if let Command::PrepareV54 { local: Some(stage), check, repair } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        return prepare_v54::local_with_repair(stage, *check, *repair).map(|_| 0);
+    }
     if let Command::Stage { dir } = &command {
         // the files are read before the phone is asked anything
         stage_files(dir)?;
@@ -1772,6 +1792,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::Clockcheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Clock).map(|_| 0),
         Command::Aiocheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Aio).map(|_| 0),
         Command::Netbench { from } => netbench::run(&adb, &from).map(|_| 0),
+        Command::PrepareV54 { check, repair, .. } => prepare_v54::remote(&adb, check, repair).map(|_| 0),
         Command::Backup { out } => backup::run(&adb, &out).map(|_| 0),
         Command::Home { bundles } => home::run(&adb, &bundles).map(|_| 0),
         Command::PrepareRoot { ipsw, rust, min_free_gb, force } => {

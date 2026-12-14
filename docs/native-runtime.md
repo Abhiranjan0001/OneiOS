@@ -105,6 +105,31 @@ hosted XNU continues to use its virtio input adapter.
 driver bridge for the separate GPL `ikernel` and `ikernel-gpuhost` executables. Hosted XNU (`engine=xnu`) remains the
 shipping default until phone validation passes.
 
+### First switch and loader check
+
+In [issue #299](https://github.com/akshaynexus/OneiOS/issues/299) the SM-S938B
+passed the 0.1.84 image checks and started the GPU host. The first exec failed
+on the missing `System/Cryptexes/OS/System/Library/Caches/com.apple.dyld`
+directory under the native root. The launcher exited 134, the supervisor returned
+4 and One UI recovered. The raw hosted volumes alone could pass preflight.
+
+The [first switch](building.md#first-ikernel-switch-on-iphone182-24b156) now builds
+the missing default root and its sibling disk in private staging. The loader's
+`--check-root` follows guest paths for launchd, dyld and the shared cache. It checks
+the arm64 Mach-O headers, cache mappings, and the presence and UUID of each
+declared subcache without mapping the cache or starting launchd. A failed check
+leaves any existing root intact. A successful install publishes the root last.
+
+**Host validation only.** A Linux replay extracted the original 24B156 volumes,
+checked the resulting root, rejected a missing `.01` subcache and accepted it
+again after restoration. An upgrade replay installed all five bundled service files,
+kept AirPlay preferences, the stock job backup and service overrides byte-identical,
+and skipped reinstallation on the next check. The test substituted the disk signature for the
+Android-only guest formatter. No S25 Ultra boot was performed. On the phone,
+verify `iKernel root prepared` followed by a new `Preflight passed`, launchd
+survival, first scanout and a successful return to One UI. The next switch
+must reuse the root without extracting the image again.
+
 ### Full resources and bounded realtime
 
 - **Full hardware resources (owner decision 2026-12-12):** before spawning any thread or child, `xnuhost` widens its
@@ -131,6 +156,9 @@ shipping default until phone validation passes.
   `ikernel`. An early exit, broken pipe, or 15-second deadline fails setup and runs session cleanup. Each
   child gets `PR_SET_PDEATHSIG(SIGKILL)` and a dedicated log reader thread (`childlog.rs`) that forwards output to
   `xnuhost.log` and connects host links on demand as `ikernel` announces them (no retry timer loops).
+- If the OS cannot start a worker for a new GPU client, gpu-host closes just that client socket and keeps accepting
+  other clients. It logs the first failure in a streak. Existing render and display connections are not closed by
+  this path. This handles thread-creation failure, not a driver allocation failure or a kernel OOM kill.
 - On a stop signal (graceful `SIGTERM` to `launchd` for `return-graceful-ms`, or immediate on a second signal) or
   `launchd` exit, `xnuhost` stops all bridges and the scanout receiver, kills and reaps every descendant from `/proc`,
   and closes DRM (`DROP_MASTER`).

@@ -895,6 +895,12 @@ fn notices(
     notice.push_str(include_str!("../../../../../drivers/net/awdl/LICENSE"));
     if with_ikernel {
         notice.push_str("\nbin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later ports of tiann/iDroid.\nTheir source is in runtime/ikernel and runtime/ikernel-gpuhost in the OneiOS repository.\nSee LICENSE.ikernel for the license text.\n");
+        notice.push_str(&format!(
+            "\n{}/ contains the iDroid audio driver, camera provider and DNS bridge (GPL-3.0-or-later, LICENSE.ikernel).\n\
+             The sources are at {}/tree/{}/guest with OneiOS adaptations in tools/oneios-tool/crates/oneios-tool/src/build_ikernel_guest.rs.\n\
+             The OneiOS GPS bridge is built from userland/ikernel-gpsd (LICENSE).\n",
+            pack::IKERNEL_GUEST, crate::build_ikernel::IDROID_URL, crate::build_ikernel::IDROID_COMMIT,
+        ));
         copy_file(&root.join("runtime/ikernel/LICENSE"), &stage.join("LICENSE.ikernel"))?;
         let gpu_items = ikernel_gpu_staged_items(stage);
         if !gpu_items.is_empty() || stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
@@ -970,7 +976,8 @@ fn validate_ikernel(stage: &Path, with_ikernel: bool) -> Result<()> {
     if !stage.join("LICENSE.ikernel").is_file() {
         return fail("--with-ikernel requires LICENSE.ikernel to be staged");
     }
-    crate::build_ikernel::validate_gpu_stack(stage).map_err(Failure::new)
+    crate::build_ikernel::validate_gpu_stack(stage).map_err(Failure::new)?;
+    pack::check_ikernel_guest(&stage.join(pack::IKERNEL_GUEST)).map_err(pack_error)
 }
 
 fn elf_check(root: &Path, stage: &Path, ndk: &Ndk) -> Result<()> {
@@ -1219,6 +1226,47 @@ mod tests {
     }
 
     #[test]
+    fn ikernel_guest_requires_the_complete_matching_signed_services() {
+        use oneios_testkit::fixture::signed_macho;
+
+        let stage = std::env::temp_dir().join(format!("oneios-pkg-v54-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&stage);
+        let stage = job::temp(stage);
+        let guest = stage.path().join(pack::IKERNEL_GUEST);
+        crate::build_ikernel::write_test_guest(&guest);
+        pack::check(stage.path()).unwrap();
+        let rejected = |expected: &str| {
+            let err = pack::check(stage.path()).unwrap_err();
+            assert!(matches!(&err, pack::Stop::Refused(s) if s.contains(expected)), "{err:?}");
+        };
+        let extra = guest.join("usr/libexec/test-only");
+        fs::write(&extra, b"test").unwrap();
+        rejected("unexpected iKernel guest file");
+        fs::remove_file(&extra).unwrap();
+        let gpsd = guest.join("usr/libexec/ikernel-gpsd");
+        let original = fs::read(&gpsd).unwrap();
+        let marker = b"com.apple.gpsd.ikernel";
+        fs::write(&gpsd, signed_macho("com.apple.gpsd", 2, false, marker).0).unwrap();
+        rejected("not signed ad hoc");
+        fs::write(&gpsd, signed_macho("com.apple.gpsd", 2, true, b"other daemon").0).unwrap();
+        rejected("service marker");
+        fs::write(&gpsd, signed_macho("com.apple.gpsd", 6, true, marker).0).unwrap();
+        rejected("filetype");
+        fs::write(&gpsd, signed_macho("com.apple.other", 2, true, marker).0).unwrap();
+        rejected("signed as 'com.apple.gpsd'");
+        let mut arm64 = original.clone();
+        arm64[8..12].fill(0);
+        fs::write(&gpsd, arm64).unwrap();
+        rejected("arm64e");
+        fs::write(&gpsd, original).unwrap();
+        let dns = guest.join("usr/libexec/idroid-dns");
+        fs::write(&dns, signed_macho("idroid-dns", 2, true, b"old DNS listener").0).unwrap();
+        rejected("service marker");
+        fs::remove_file(dns).unwrap();
+        rejected("missing or invalid");
+    }
+
+    #[test]
     fn ikernel_gpu_stack_stages_and_passes_manifest_and_archive() {
         let dir = std::env::temp_dir().join(format!("oneios-pkg-ikernel-gpu-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1267,6 +1315,7 @@ mod tests {
         fs::write(bundle.join("Info.plist"), b"<plist/>").unwrap();
         fs::write(bundle.join("wire-version-3"), b"").unwrap();
 
+        crate::build_ikernel::write_test_guest(&ikernel_out.join("guest"));
         crate::build_ikernel::stage_runtime_from_dir(&root, &ikernel_out, &stage).unwrap();
         validate_binaries(&stage).unwrap();
         notices(&root, &stage, "0.0.0-dev", false, false, true).unwrap();
@@ -1294,6 +1343,12 @@ mod tests {
         assert!(has("lib/guest/reims-graphics.bundle/reims-graphics", "0755"));
         assert!(has("lib/guest/reims-graphics.bundle/Info.plist", "0644"));
         assert!(has("lib/guest/reims-graphics.bundle/wire-version-3", "0644"));
+        let required = include_str!("../../../../../scripts/release/ikernel-members.txt");
+        for (name, mode) in pack::ikernel_guest_files() {
+            let path = format!("{}/{name}", pack::IKERNEL_GUEST);
+            assert!(path.len() <= 100 && required.lines().any(|member| member == path), "{path}");
+            assert!(has(&path, &format!("{mode:04o}")), "{path}");
+        }
         assert!(has("lib/LICENSES.ikernel-gpu.txt", "0644"));
         assert!(has("LICENSE.ikernel", "0644"));
         assert!(has("NOTICE", "0644"));
@@ -1305,6 +1360,7 @@ mod tests {
         assert!(notice.contains("bin/libidroid_vulkan.so"));
         assert!(notice.contains("lib/libvulkan_freedreno.so"));
         assert!(notice.contains("lib/guest/reims-graphics.bundle"));
+        assert!(notice.contains(pack::IKERNEL_GUEST));
         assert!(notice.contains("lib/LICENSES.ikernel-gpu.txt"));
 
         let mut members = vec!["runtime.json".to_owned()];

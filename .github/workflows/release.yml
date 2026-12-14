@@ -331,6 +331,13 @@ jobs:
       - name: Verify the same-run Reims guest
         working-directory: out/ikernel/guest/System/Library/Extensions
         run: sha256sum --strict -c reims.sha256
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ikernel-guest
+          path: out/ikernel/guest
+      - name: Verify the same-run native V54 guest helpers
+        working-directory: out/ikernel/guest
+        run: sha256sum --strict -c guest.sha256
       - name: Stage both pinned kernels and the verified guest plug-ins
         run: .github/scripts/stage-release-runtime.sh out/ci-release-inputs
       - name: Package with native ikernel runtime (refuses Apple files and what Android cannot load)
@@ -345,6 +352,7 @@ jobs:
             if strings "$d/$b" | grep -q 'this build has no drm2kgsl'; then echo "$b was built without drm2kgsl"; exit 1; fi
           done
           (cd "$d/lib/guest" && sha256sum --strict -c "$GITHUB_WORKSPACE/out/ikernel/guest/System/Library/Extensions/reims.sha256")
+          (cd "$d/lib/guest/ikernel/24B156" && sha256sum --strict -c "$GITHUB_WORKSPACE/out/ikernel/guest/guest.sha256")
       - name: Android can load the package's libraries and dynamic helpers
         run: |
           set -euo pipefail
