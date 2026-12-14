@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Native AWDL uses a Linux Ethernet TAP and the same Wonder and protocol engines as hosted XNU.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr};
 use std::fs::File;
 use std::io;
@@ -28,6 +28,7 @@ const OP: u16 = 17;
 const SUBSCRIBE: u16 = 18;
 const SYNC_STATE_CHANGED: u32 = 46;
 const PEER_PRESENCE: u32 = 47;
+const ACTION_FRAME_RX: u32 = 48;
 const EVENTS_LIMIT: usize = 64;
 const LIMIT: usize = 4096;
 const MAX_CLIENTS: usize = 16;
@@ -650,18 +651,99 @@ fn peer_event(mac: [u8; 6], handle: u16, present: bool, rssi: i8) -> [u8; 72] {
     event
 }
 
-fn send_packet(fd: RawFd, packet: &[u8]) -> bool {
-    // SAFETY: send reads at most the supplied slice length and does not retain the pointer.
-    let sent = unsafe { libc::send(fd, packet.as_ptr().cast(), packet.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
-    sent == packet.len() as isize
+fn send_packet(fd: RawFd, packet: &[u8]) -> io::Result<()> {
+    let sent = xh_core::fd::retry(|| {
+        // SAFETY: send reads at most the supplied slice length and does not retain the pointer.
+        unsafe { libc::send(fd, packet.as_ptr().cast(), packet.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) }
+    })?;
+    if sent != packet.len() as isize {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    Ok(())
 }
 
-fn send_events(subscribers: &mut Vec<OwnedFd>, worker: &mut Worker) {
+// The guest opens this stream once per AirLink monitor. Closing it on EAGAIN
+// silently loses all subsequent peer and service events until the next open.
+struct Subscriber {
+    fd: OwnedFd,
+    pending: VecDeque<Box<[u8]>>,
+}
+
+impl Subscriber {
+    fn pollfd(&self) -> libc::pollfd {
+        let mut poll = pollfd(self.fd.as_raw_fd());
+        if !self.pending.is_empty() {
+            poll.events |= libc::POLLOUT;
+        }
+        poll
+    }
+
+    fn ready(&mut self, revents: i16) -> bool {
+        // After the handshake the stream is unidirectional.
+        if revents & !libc::POLLOUT != 0 {
+            return false;
+        }
+        if revents & libc::POLLOUT != 0 {
+            while let Some(packet) = self.pending.front() {
+                if let Err(error) = send_packet(self.fd.as_raw_fd(), packet) {
+                    return error.kind() == io::ErrorKind::WouldBlock;
+                }
+                self.pending.pop_front();
+            }
+        }
+        true
+    }
+
+    fn event(&mut self, packet: &[u8]) -> bool {
+        if self.pending.is_empty() {
+            match send_packet(self.fd.as_raw_fd(), packet) {
+                Ok(()) => return true,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return false,
+            }
+        }
+        // A sync notification tells the reader to query the current state.
+        if packet == SYNC_STATE_CHANGED.to_le_bytes() && self.pending.iter().any(|p| p.as_ref() == packet) {
+            return true;
+        }
+        if packet.starts_with(&PEER_PRESENCE.to_le_bytes()) && packet[12] == 1 {
+            // A departed peer cannot supply queued services. If its arrival
+            // never reached this reader, cancel that pair of transitions.
+            let mut unseen = false;
+            self.pending.retain(|p| {
+                if p.get(4..10) != Some(&packet[4..10]) {
+                    return true;
+                }
+                if p.starts_with(&PEER_PRESENCE.to_le_bytes()) && p[12] == 0 {
+                    unseen = true;
+                    return false;
+                }
+                !p.starts_with(&ACTION_FRAME_RX.to_le_bytes())
+            });
+            if unseen {
+                return true;
+            }
+        }
+        // Preserve the control state (at most 32 previous peers, 32 current,
+        // one sync). Prefer fresh service frames over stale retransmissions.
+        if self.pending.len() >= EVENTS_LIMIT {
+            if let Some(i) = self.pending.iter().position(|p| p.starts_with(&ACTION_FRAME_RX.to_le_bytes())) {
+                self.pending.remove(i);
+            } else if packet.starts_with(&ACTION_FRAME_RX.to_le_bytes()) {
+                return true;
+            }
+        }
+        self.pending.push_back(packet.into());
+        true
+    }
+}
+
+fn send_events(subscribers: &mut Vec<Subscriber>, worker: &mut Worker) {
     for event in worker.update_peers() {
-        subscribers.retain(|fd| send_packet(fd.as_raw_fd(), &event));
+        subscribers.retain_mut(|s| s.event(&event));
     }
     for event in worker.radio.events.drain(..) {
-        subscribers.retain(|fd| send_packet(fd.as_raw_fd(), &event));
+        subscribers.retain_mut(|s| s.event(&event));
     }
 }
 
@@ -673,7 +755,7 @@ fn serve(
     state: impl Fn() -> (bool, u16),
 ) {
     let mut clients = Vec::<(OwnedFd, Instant)>::with_capacity(MAX_CLIENTS);
-    let mut subscribers = Vec::<OwnedFd>::new();
+    let mut subscribers = Vec::<Subscriber>::new();
     let mut fds = Vec::with_capacity(4 + MAX_CLIENTS);
     while !stop.load(Ordering::Acquire) {
         let (powered, freq) = state();
@@ -703,7 +785,7 @@ fn serve(
             pollfd(worker.radio.wonder.rx_handle().unwrap_or(-1)),
         ]);
         fds.extend(clients.iter().map(|(fd, _)| pollfd(fd.as_raw_fd())));
-        fds.extend(subscribers.iter().map(|fd| pollfd(fd.as_raw_fd())));
+        fds.extend(subscribers.iter().map(Subscriber::pollfd));
         if let Err(error) = xh_core::fd::poll_slice(&mut fds, timeout, false) {
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -734,13 +816,13 @@ fn serve(
         let now = Instant::now();
         let (ready, subscriptions) = fds[4..].split_at(clients.len());
         let mut subscriptions = subscriptions.iter();
-        subscribers.retain(|_| subscriptions.next().is_some_and(|p| p.revents == 0));
+        subscribers.retain_mut(|s| subscriptions.next().is_some_and(|p| s.ready(p.revents)));
         send_events(&mut subscribers, worker);
         for (index, poll) in ready.iter().enumerate().rev() {
             if poll.revents & libc::POLLIN != 0 {
                 let (fd, _) = clients.swap_remove(index);
-                if respond(fd.as_raw_fd(), worker) {
-                    subscribers.push(fd);
+                if let Some(subscriber) = respond(fd, worker) {
+                    subscribers.push(subscriber);
                 }
                 send_events(&mut subscribers, worker);
             } else if poll.revents != 0 || clients[index].1 <= now {
@@ -771,19 +853,21 @@ fn serve(
     }
 }
 
-fn respond(fd: RawFd, worker: &mut Worker) -> bool {
+fn respond(fd: OwnedFd, worker: &mut Worker) -> Option<Subscriber> {
     let mut data = [0u8; 8 + 12 + LIMIT];
     // SAFETY: data is writable for its full length. Check the MSG_TRUNC result before slicing.
-    let n = unsafe { libc::recv(fd, data.as_mut_ptr().cast(), data.len(), libc::MSG_TRUNC | libc::MSG_DONTWAIT) };
+    let n = unsafe {
+        libc::recv(fd.as_raw_fd(), data.as_mut_ptr().cast(), data.len(), libc::MSG_TRUNC | libc::MSG_DONTWAIT)
+    };
     if n < 8 || n as usize > data.len() {
-        return false;
+        return None;
     }
     let op = u16::from_le_bytes(data[..2].try_into().unwrap());
     if op == SUBSCRIBE && n == 8 {
         return subscribe(fd, &data[4..8], &worker.routes.published);
     }
     if op != OP {
-        return false;
+        return None;
     }
     let request = Request::parse(&data[8..n as usize]);
     let result = request.ok_or(libc::EINVAL).and_then(|req| worker.request(req));
@@ -799,17 +883,19 @@ fn respond(fd: RawFd, worker: &mut Worker) -> bool {
         }
         Err(error) => reply.extend_from_slice(&(-error).to_le_bytes()),
     }
-    send_packet(fd, &reply);
-    false
+    let _ = send_packet(fd.as_raw_fd(), &reply);
+    None
 }
 
-fn subscribe(fd: RawFd, seq: &[u8], peers: &BTreeMap<[u8; 6], (u16, i8)>) -> bool {
+fn subscribe(fd: OwnedFd, seq: &[u8], peers: &BTreeMap<[u8; 6], (u16, i8)>) -> Option<Subscriber> {
     let mut ack = [0; 12];
     ack[..2].copy_from_slice(&(SUBSCRIBE | CTL_REPLY).to_le_bytes());
     ack[4..8].copy_from_slice(seq);
-    send_packet(fd, &ack)
-        && send_packet(fd, &SYNC_STATE_CHANGED.to_le_bytes())
-        && peers.iter().all(|(&mac, &(handle, rssi))| send_packet(fd, &peer_event(mac, handle, true, rssi)))
+    send_packet(fd.as_raw_fd(), &ack).ok()?;
+    let mut sub = Subscriber { fd, pending: VecDeque::new() };
+    let live = sub.event(&SYNC_STATE_CHANGED.to_le_bytes())
+        && peers.iter().all(|(&mac, &(handle, rssi))| sub.event(&peer_event(mac, handle, true, rssi)));
+    live.then_some(sub)
 }
 
 #[cfg(test)]
@@ -904,6 +990,84 @@ mod tests {
         assert!(Request::parse(&request[..12]).is_none());
     }
 
+    fn send_buffer(send: &OwnedFd, bytes: i32) {
+        // SAFETY: setsockopt reads the live integer for the size of that integer.
+        let rc = unsafe {
+            libc::setsockopt(
+                send.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const bytes).cast(),
+                size_of_val(&bytes) as _,
+            )
+        };
+        assert_eq!(rc, 0);
+    }
+
+    #[test]
+    fn event_subscription_survives_pressure_while_replaying_peer_table() {
+        use std::os::fd::AsFd;
+
+        let (send, recv) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        send_buffer(&send, 1024);
+        let peers = (1..=32u8).map(|n| ([2, 0, 0, 0, 0, n], (u16::from(n), -42))).collect();
+        let mut sub = subscribe(send, &3u32.to_le_bytes(), &peers).unwrap();
+        assert!(!sub.pending.is_empty());
+        assert_ne!(sub.pollfd().events & libc::POLLOUT, 0);
+        let delivered = 2 + peers.len() - sub.pending.len();
+        let mut data = [0; 72];
+        let mut receive = || {
+            let packet = xh_core::fd::recv_with_fds(recv.as_fd(), &mut data, 0, libc::MSG_DONTWAIT).unwrap();
+            assert!(!packet.truncated);
+            data[..packet.length].to_vec()
+        };
+        let mut packets: Vec<_> = (0..delivered).map(|_| receive()).collect();
+        send_buffer(&sub.fd, 65536);
+        let ready = xh_core::fd::poll_one(sub.fd.as_fd(), sub.pollfd().events, 0, true).unwrap();
+        assert_ne!(ready & libc::POLLOUT, 0);
+        assert!(sub.ready(ready));
+        assert_eq!(sub.pollfd().events, libc::POLLIN);
+        let loss = peer_event([2, 0, 0, 0, 0, 32], 33, false, -50);
+        assert!(sub.event(&loss));
+        packets.extend((delivered..3 + peers.len()).map(|_| receive()));
+        assert_eq!(packets[0], [18, 128, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(packets[1], SYNC_STATE_CHANGED.to_le_bytes());
+        for ((&mac, &(handle, rssi)), packet) in peers.iter().zip(&packets[2..]) {
+            assert_eq!(packet.as_slice(), peer_event(mac, handle, true, rssi));
+        }
+        assert_eq!(packets.last().unwrap().as_slice(), loss);
+        drop(recv);
+        assert!(!sub.event(&loss));
+    }
+
+    #[test]
+    fn deferred_actions_keep_control_and_drop_departed_peer() {
+        let (fd, _recv) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let sync = SYNC_STATE_CHANGED.to_le_bytes();
+        let mut sub = Subscriber { fd, pending: VecDeque::from([Box::<[u8]>::from(sync)]) };
+        let mac = [2, 0, 0, 0, 0, 4];
+        let admitted = peer_event(mac, 4, true, -40);
+        let retired = peer_event(mac, 5, false, -40);
+        let mut service = [0u8; 12];
+        service[..4].copy_from_slice(&ACTION_FRAME_RX.to_le_bytes());
+        service[4..10].copy_from_slice(&mac);
+        assert!(sub.event(&admitted));
+        for n in 0..(EVENTS_LIMIT * 2) {
+            service[10..12].copy_from_slice(&(n as u16).to_le_bytes());
+            assert!(sub.event(&service));
+            assert!(sub.event(&sync));
+        }
+        assert_eq!(sub.pending.len(), EVENTS_LIMIT);
+        assert_eq!(sub.pending[0].as_ref(), sync);
+        assert_eq!(sub.pending[1].as_ref(), admitted);
+        assert_eq!(sub.pending.back().unwrap().as_ref(), service);
+        assert!(sub.event(&retired));
+        assert_eq!(sub.pending.len(), 1);
+        assert!(sub.event(&retired)); // A loss already visible to this reader must be delivered.
+        assert_eq!(sub.pending[1].as_ref(), retired);
+        assert!(!sub.ready(libc::POLLHUP));
+    }
+
     #[test]
     fn event_subscription_acks_then_replays_route_ready_peers() {
         use std::os::fd::AsFd;
@@ -911,7 +1075,7 @@ mod tests {
         let (send, recv) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
         let addr = [2, 4, 6, 8, 10, 12];
         let peers = BTreeMap::from([(addr, (5, -42))]);
-        assert!(subscribe(send.as_raw_fd(), &3u32.to_le_bytes(), &peers));
+        let _sub = subscribe(send, &3u32.to_le_bytes(), &peers).unwrap();
         let mut data = [0; 72];
         let mut receive = || {
             let packet = xh_core::fd::recv_with_fds(recv.as_fd(), &mut data, 0, libc::MSG_DONTWAIT).unwrap();
