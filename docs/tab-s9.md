@@ -55,6 +55,11 @@ This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9
   The Tab S9 skips per-submit buffer scans for legacy guard addresses below its SVM window. Dynamic fault
   guards remain enabled and reject driver-rounded mappings that would overlap another buffer or exceed the limit.
 
+- At 44782.989 in session 9 the host scanned 57,752,724 KiB in 10 seconds for just 45,074 KiB of transfers.
+  KGSL-SVM now merges consecutive guest memory segments at creation, compares candidate zero pages against a
+  full zero page before reusing its fingerprint, and sorts readback locks in place. Compare `up` and `dl` times
+  at similar scan sizes per submit. These optimizations still check buffers omitted from the guest command list.
+
 ## Build and remaining hardware validation
 
 For a first retest, use the APK and runtime from the same successful `tab-s9-ipados` run. An existing installation can import the new runtime on its own.

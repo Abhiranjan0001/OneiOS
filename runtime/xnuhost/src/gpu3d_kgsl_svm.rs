@@ -182,14 +182,60 @@ fn validate_entries(ram_phys: u64, ram_size: u64, entries: &[Entry]) -> Result<u
     Ok(total)
 }
 
-/// A 64-bit fingerprint of `p[..len]` (never 0: 0 marks a page whose content is not known). Four independent lanes of
-/// xor-multiply-rotate over the `u64` words, then a finalizer; it reads the memory once, so a page compared by its
-/// fingerprint costs one read instead of the two of a byte compare against the SVM copy.
+/// Merge physically consecutive segments once, before the upload and readback workers walk them on every submit.
+/// Entries must already be validated. Preserve logical order, including aliases and gaps.
+fn compact_entries(entries: &[Entry]) -> Arc<[Entry]> {
+    if entries.len() <= 1 {
+        return Arc::from(entries);
+    }
+    let mut runs = Vec::new();
+    let mut last = entries[0];
+    for &entry in &entries[1..] {
+        if last.addr.checked_add(u64::from(last.length)) == Some(entry.addr) {
+            if let Some(length) = last.length.checked_add(entry.length) {
+                last.length = length;
+                continue;
+            }
+        }
+        runs.push(last);
+        last = entry;
+    }
+    runs.push(last);
+    runs.into()
+}
+
+/// A 64-bit fingerprint of `p[..len]` (never 0: 0 marks a page whose content is not known).
 ///
 /// # Safety
 /// `p` must be valid for reads of `len` bytes.
 #[inline]
 unsafe fn page_hash(p: *const u8, len: usize) -> u64 {
+    static ZERO: [u8; PAGE_SIZE as usize] = [0; PAGE_SIZE as usize];
+    static ZERO_HASH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if len == ZERO.len() {
+        // Screen out populated pages cheaply. Only a full comparison can establish that the page is zero.
+        // SAFETY: all probes and the comparison lie within the readable page.
+        let empty = unsafe {
+            p.cast::<u64>().read_unaligned() == 0
+                && p.add(len / 2).cast::<u64>().read_unaligned() == 0
+                && p.add(len - 8).cast::<u64>().read_unaligned() == 0
+                && libc::memcmp(p.cast(), ZERO.as_ptr().cast(), len) == 0
+        };
+        if empty {
+            // SAFETY: hash the immutable reference page using the same algorithm as copy_and_hash.
+            return *ZERO_HASH.get_or_init(|| unsafe { hash_bytes(ZERO.as_ptr(), ZERO.len()) });
+        }
+    }
+    // SAFETY: caller supplies the readable range.
+    unsafe { hash_bytes(p, len) }
+}
+
+/// Four independent lanes of xor-multiply-rotate over the `u64` words, then a finalizer.
+///
+/// # Safety
+/// `p` must be valid for reads of `len` bytes.
+#[inline]
+unsafe fn hash_bytes(p: *const u8, len: usize) -> u64 {
     const K: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut h = [K, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9, 0x27d4_eb2f_1656_67c5];
     let words = len / 8;
@@ -882,7 +928,7 @@ impl SyncPool {
     /// with another write-back) and held until every copy is done.
     fn download(&self, bos: Vec<DownloadBo>, ram: GuestRam) -> SyncStats {
         let mut lives: Vec<Arc<BoLife>> = bos.iter().map(|b| b.life.clone()).collect();
-        lives.sort_by_key(|l| Arc::as_ptr(l) as usize);
+        lives.sort_unstable_by_key(|l| Arc::as_ptr(l) as usize);
         lives.dedup_by(|a, b| Arc::ptr_eq(a, b));
         let guards: Vec<_> =
             lives.iter().map(|l| l.0.read().unwrap_or_else(std::sync::PoisonError::into_inner)).collect();
@@ -3114,13 +3160,13 @@ impl Gpu3d for KgslSvm {
                     None
                 };
 
+                let entries_arc = compact_entries(entries);
                 let mut st = self.st();
                 if st.res.contains_key(&res) || !st.ctx.contains_key(&ctx_id) {
                     drop(st);
                     drop(svm);
                     return Err(Errno(libc::EINVAL));
                 }
-                let entries_arc: Arc<[Entry]> = Arc::from(entries);
                 st.res.insert(
                     res,
                     Resource {
@@ -3155,6 +3201,7 @@ impl Gpu3d for KgslSvm {
                 if total_entry_bytes < size {
                     return Err(Errno(libc::EINVAL));
                 }
+                let entries = compact_entries(entries);
                 let mut st = self.st();
                 if st.res.contains_key(&res) {
                     return Err(Errno(libc::EINVAL));
@@ -3162,7 +3209,7 @@ impl Gpu3d for KgslSvm {
                 st.res.insert(
                     res,
                     Resource {
-                        kind: ResKind::Guest { entries: Arc::from(entries), mappable: true },
+                        kind: ResKind::Guest { entries, mappable: true },
                         size: alloc_size,
                         shared: true,
                         attach_count: 0,
@@ -4756,6 +4803,31 @@ mod tests {
         t.join().unwrap();
         assert!(ended.load(Ordering::SeqCst));
         assert!(!*life.0.read().unwrap());
+    }
+
+    #[test]
+    fn compact_entries_preserves_gaps_aliases_and_length_limits() {
+        let page = |addr| Entry::new(addr, 4096);
+        let entries = [page(0), page(4096), page(12288), page(12288), page(16384)];
+        let expected = [Entry::new(0, 8192), page(12288), Entry::new(12288, 8192)];
+        assert_eq!(&*compact_entries(&entries), &expected);
+        let large = [Entry::new(0, 0xffff_f000), page(0xffff_f000)];
+        assert_eq!(&*compact_entries(&large), &large);
+    }
+
+    #[test]
+    fn zero_page_fast_path_matches_copy_and_detects_sparse_writes() {
+        let mut page = [0u8; PAGE_SIZE as usize];
+        let mut dst = [1u8; PAGE_SIZE as usize];
+        // SAFETY: separate source and destination arrays of the same length.
+        let copied = unsafe { copy_and_hash(page.as_ptr(), dst.as_mut_ptr(), page.len()) };
+        // SAFETY: both hashes read the complete source array.
+        unsafe {
+            assert_eq!(page_hash(page.as_ptr(), page.len()), copied);
+            page[PAGE_SIZE as usize - 9] = 1;
+            assert_ne!(page_hash(page.as_ptr(), page.len()), copied);
+            assert_eq!(page_hash(page.as_ptr(), page.len()), hash_bytes(page.as_ptr(), page.len()));
+        }
     }
 
     #[test]
