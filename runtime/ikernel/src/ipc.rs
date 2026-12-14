@@ -3334,6 +3334,53 @@ pub fn kobject_destroy(name: u32) {
     kill_port(ep, true);
 }
 
+// IOSurfaces can outlive both the producing task and its name for a shared GPU
+// event. Validate the saved generation and kind on every operation under the IPC lock.
+fn surface_event(key: u64) -> Option<(u32, u64)> {
+    let id = port_for_key(key);
+    if id == 0 {
+        return None;
+    }
+    // SAFETY: port_for_key validated the live slot under the caller's IPC lock.
+    let p = unsafe { &*port_ptr(id) };
+    let event = p.kobj_data & !gpu::kEventPortTag;
+    (p.kind == Kind::kKobj && p.kobj == Kobj::kIoConnect && p.kobj_data & gpu::kEventPortTag != 0 && event != 0)
+        .then_some((id, event))
+}
+
+/// Retain one internal send right, independent of the caller's user references.
+/// The surface must pair it with one release, outside its own lock.
+pub fn retain_surface_event(name: u32) -> Option<(u64, u64)> {
+    let _h = IpcHold::new();
+    let e = entry(name);
+    // SAFETY: the IPC lock protects both the task entry and validated shared event port.
+    unsafe {
+        if e.is_null() || (*e).send_urefs == 0 || (*e).dead_urefs != 0 {
+            return None;
+        }
+        let key = ((*e).port_gen as u64) << 32 | (*e).port as u64;
+        let (id, event) = surface_event(key)?;
+        (*port_ptr(id)).srights += 1;
+        Some((key, event))
+    }
+}
+
+/// Give the requesting task its own send right to the event held by the surface.
+pub fn copy_surface_event(key: u64) -> Option<u32> {
+    let _h = IpcHold::new();
+    let (id, _) = surface_event(key)?;
+    // SAFETY: the IPC lock protects the validated shared event port through insertion.
+    unsafe { (*port_ptr(id)).srights += 1 };
+    Some(insert(id, R_SEND))
+}
+
+pub fn release_surface_event(key: u64) {
+    let _h = IpcHold::new();
+    if let Some((id, _)) = surface_event(key) {
+        drop_send(id);
+    }
+}
+
 /// The kernel object behind a name (kNone if it is not one).
 pub fn kobject_of(name: u32, data: Option<&mut u64>) -> Kobj {
     let _h = IpcHold::new();
@@ -5059,6 +5106,74 @@ mod tests {
         assert_eq!(kobject_of(fresh, None), Kobj::kIoObject);
         assert_ne!(kobject_port(Kobj::kIoConnect, 8), kobject_port(Kobj::kIoConnect, 8));
         assert_ne!(kobject_port(Kobj::kIoIterator, 8), kobject_port(Kobj::kIoIterator, 8));
+    }
+
+    #[test]
+    fn surface_event_survives_producer_exit_and_uses_consumers_own_namespace() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let consumer = cur_task();
+        let producer = task_create_for_spawn(2, consumer);
+        assert!(producer >= 0);
+        become_task(producer);
+        let name = kobject_port(Kobj::kIoConnect, gpu::kEventPortTag | 77);
+        let (key, event) = retain_surface_event(name).unwrap();
+        assert_eq!(event, 77);
+        let mut refs = 0;
+        assert_eq!(port_get_refs(producer, name, 0, &mut refs), 0);
+        assert_eq!(refs, 1);
+        become_task(consumer);
+        task_destroy(producer, 2);
+        let other = kobject_port(Kobj::kIoConnect, 13);
+        let copy = copy_surface_event(key).unwrap();
+        assert_ne!(copy, other);
+        assert_eq!(object_key(copy), key);
+        assert_eq!(copy_surface_event(key), Some(copy));
+        assert_eq!(port_get_refs(consumer, copy, 0, &mut refs), 0);
+        assert_eq!(refs, 2);
+        release_surface_event(key);
+        assert_eq!(port_deallocate(copy), 0);
+        assert_eq!(object_key(copy), key);
+        assert_eq!(port_deallocate(copy), 0);
+        assert_eq!(copy_surface_event(key), None);
+        assert_eq!(port_deallocate(other), 0);
+    }
+
+    #[test]
+    fn surface_event_rejects_other_objects_and_recycled_ports() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let name = kobject_port(Kobj::kIoConnect, gpu::kEventPortTag | 8);
+        let (key, _) = retain_surface_event(name).unwrap();
+        assert_eq!(port_deallocate(name), 0);
+        assert_eq!(retain_surface_event(name), None);
+        release_surface_event(key);
+        {
+            let _h = IpcHold::new();
+            // SAFETY: force allocation of the just-retired slot while holding the IPC lock.
+            unsafe { (*ipc_g()).port_hi = kMaxPorts as u32 };
+        }
+        let replacement = kobject_port(Kobj::kIoConnect, gpu::kEventPortTag | 9);
+        assert_eq!(object_key(replacement) as u32, key as u32);
+        assert_eq!(copy_surface_event(key), None);
+        release_surface_event(key);
+        let (second, event) = retain_surface_event(replacement).unwrap();
+        assert_eq!(event, 9);
+        release_surface_event(second);
+        assert_eq!(port_deallocate(replacement), 0);
+        for (kind, value) in
+            [(Kobj::kIoConnect, 5), (Kobj::kIoConnect, gpu::kEventPortTag), (Kobj::kIoIterator, gpu::kEventPortTag | 6)]
+        {
+            let unrelated = kobject_port(kind, value);
+            let key = object_key(unrelated);
+            assert_eq!(retain_surface_event(unrelated), None);
+            assert_eq!(copy_surface_event(key), None);
+            release_surface_event(key);
+            assert_eq!(kobject_of(unrelated, None), kind);
+            assert_eq!(port_deallocate(unrelated), 0);
+        }
     }
 
     #[test]
