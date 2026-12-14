@@ -34,6 +34,35 @@ the final disconnect, mask changes without replay, alias lifetime, and a reset
 with `ECONNRESET` still available to the guest. All 341 enabled host tests passed
 with four ignored, along with formatting and the Android arm64 check.
 
+## Semaphore lifetime
+
+Boot 47's later `latest-camera.log` contains nine breakpoints at the same
+libdispatch semaphore assertion, eight in Camera's capture daemon and one
+in MobileSafari (lines 15778–15791). Each has trap register `x16 = -38`
+(`semaphore_timedwait_trap`) and return register `x0 = 37` (`KERN_TERMINATED`).
+The local 24B156 cache resolves Safari's stack to the dispatch worker,
+`_dispatch_semaphore_wait_slow` and `_dispatch_sema4_wait.cold.3`. Separate
+media playback failures on lines 14526 and 17196 are CoreMedia timeouts
+creating a sample-buffer audio renderer. The associated WebKit calls returned
+nil in `late-native/ioslog.txt` on lines 14099915 and 14257414.
+
+Adapted [tiann/iDroid #1584, 0a9ac172](https://github.com/tiann/iDroid/commit/0a9ac1728093f2bf2a3702acdec129d6523fa307)
+from `kernel/ipc.cpp` to [ipc.rs](../../runtime/ikernel/src/ipc.rs). A wait now
+keeps the port slot and generation it entered on. It checks an already issued
+broadcast or signal before reporting destruction or an interrupted wait.
+Unsignalled waiters on a destroyed semaphore still receive `KERN_TERMINATED`.
+Reusing a slot or guest name cannot consume a different semaphore's signal.
+
+All three new tests failed before the change. In the two-waiter case, one
+signal followed by destruction returned 37 to both threads. Now one succeeds
+and one returns 37. Broadcast wakes both. The tests also exercise interruption,
+timeout, name deallocation and simultaneous slot and name reuse. Run
+`cargo test --locked --offline ipc::tests::semaphore_` in `runtime/ikernel`.
+The full suite passed in parallel and serially with 346 enabled tests, four
+ignored. Formatting and the Android arm64 check passed. The phone trace does
+not record signal order, so verify whether the dispatch assertion recurs
+during Safari use and Camera startup, separately from renderer timeouts.
+
 ## Device verification
 
 Host tested only. Rebuild `bin/ikernel` with `oneios-tool build ikernel rust`.

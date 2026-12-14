@@ -3447,37 +3447,58 @@ fn monotonic_now_ns() -> i64 {
     (t.tv_sec as i64) * 1_000_000_000 + (t.tv_nsec as i64)
 }
 
-/// timeout_ns < 0: forever. Returns KERN_SUCCESS or KERN_OPERATION_TIMED_OUT.
+/// A negative timeout waits indefinitely. A registered waiter keeps an already
+/// delivered signal across name deallocation and semaphore destruction.
 pub fn semaphore_wait(name: u32, timeout_ns: i64) -> u64 {
+    semaphore_wait_with(name, timeout_ns, shm::wait)
+}
+
+fn semaphore_wait_with(
+    name: u32,
+    timeout_ns: i64,
+    mut wait: impl FnMut(&AtomicU32, u32, i64, Option<&mut bool>) -> bool,
+) -> u64 {
     let mut deadline = 0i64;
     if timeout_ns >= 0 {
         let t = monotonic_now_ns();
         deadline = if timeout_ns > i64::MAX - t { i64::MAX } else { t + timeout_ns };
     }
-    let mut waited = false;
-    let mut gen = 0u32;
+    // XNU resolves the name once. The shared slot retains the count and broadcast
+    // generation after destruction until alloc_port assigns a new port generation.
+    let mut p = ptr::null_mut::<Port>();
+    let mut port_gen = 0;
+    let mut broadcast = 0;
+    let mut interrupted = false;
     loop {
-        let p: *mut Port;
         let seq: u32;
         let mut left = -1i64;
         {
             let _h = IpcHold::new();
-            p = semaphore_port(name);
-            if p.is_null() {
-                return if waited {
-                    37 /*KERN_TERMINATED*/
-                } else {
-                    not_a_semaphore(name)
-                };
-            }
-            // SAFETY: hold g->lock.
+            // SAFETY: the port table is permanent. Its generation, lifetime, and
+            // semaphore state can change only under the IPC lock held here.
             unsafe {
-                if waited && (*p).seqno != gen {
+                if p.is_null() {
+                    p = semaphore_port(name);
+                    if p.is_null() {
+                        return not_a_semaphore(name);
+                    }
+                    port_gen = (*p).gen;
+                    broadcast = (*p).seqno;
+                } else if (*p).gen != port_gen {
+                    return 37; // KERN_TERMINATED, this slot now belongs to another object
+                }
+                if (*p).seqno != broadcast {
                     return 0;
                 }
                 if (*p).kobj_data != 0 {
                     (*p).kobj_data -= 1;
                     return 0;
+                }
+                if !(*p).used || !(*p).alive {
+                    return 37; // KERN_TERMINATED, no signal for this waiter
+                }
+                if interrupted {
+                    return 14; // KERN_ABORTED, another waiter received the signal
                 }
                 if timeout_ns >= 0 {
                     left = deadline - monotonic_now_ns();
@@ -3485,24 +3506,20 @@ pub fn semaphore_wait(name: u32, timeout_ns: i64) -> u64 {
                         return 49;
                     }
                 }
-                if !waited {
-                    gen = (*p).seqno;
-                    waited = true;
-                }
                 seq = (*ptr::addr_of!((*p).seq)).load(Ordering::Relaxed);
                 (*ptr::addr_of!((*p).waiters)).fetch_add(1, Ordering::Relaxed);
             }
         }
-        let mut interrupted = false;
         // SAFETY: p points into permanent g->ports array; seq and waiters are preserved across reuse.
         unsafe {
-            shm::wait(&*ptr::addr_of!((*p).seq), seq, left, Some(&mut interrupted));
+            let word = &*ptr::addr_of!((*p).seq);
+            wait(word, seq, left, Some(&mut interrupted));
             (*ptr::addr_of!((*p).waiters)).fetch_sub(1, Ordering::Relaxed);
-        }
-        // A signal ends the wait, as it does XNU's abortable one: the caller gets
-        // KERN_ABORTED (EINTR) rather than sleeping out the timeout.
-        if interrupted {
-            return 14; // KERN_ABORTED
+            // A POSIX signal ends an untouched wait. If a semaphore operation also
+            // woke us, check its result under the lock before returning EINTR.
+            if interrupted && word.load(Ordering::Acquire) == seq {
+                return 14; // KERN_ABORTED
+            }
         }
     }
 }
@@ -4876,6 +4893,93 @@ pub fn mk_timer_cancel(name: u32, result_time: &mut u64) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semaphore_signal_precedes_immediate_destruction() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        for (signal, all, expected) in [(false, false, [37, 37]), (true, false, [0, 37]), (true, true, [0, 0])] {
+            let name = semaphore_create(0);
+            // Both waiters register before the signal. Neither can re-enter the IPC lock
+            // until the signaler has also destroyed the semaphore and its guest name.
+            let ready = std::sync::Barrier::new(3);
+            let released = std::sync::Barrier::new(3);
+            let waiter = || {
+                semaphore_wait_with(name, 5_000_000_000, |word, seq, left, interrupted| {
+                    ready.wait();
+                    let result = shm::wait(word, seq, left, interrupted);
+                    released.wait();
+                    result
+                })
+            };
+            let mut results = std::thread::scope(|scope| {
+                let first = scope.spawn(waiter);
+                let second = scope.spawn(waiter);
+                ready.wait();
+                if signal {
+                    assert_eq!(semaphore_signal(name, all), 0);
+                }
+                assert_eq!(semaphore_destroy(name), 0);
+                released.wait();
+                [first.join().unwrap(), second.join().unwrap()]
+            });
+            results.sort_unstable();
+            assert_eq!(results, expected, "signal={signal} all={all}");
+            assert_eq!(semaphore_wait(name, 0), 15);
+        }
+    }
+
+    #[test]
+    fn semaphore_wait_survives_dropped_name_and_rechecks_interruption() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let name = semaphore_create(0);
+        assert_eq!(semaphore_wait(name, 0), 49);
+        assert_eq!(
+            semaphore_wait_with(name, -1, |_, _, _, interrupted| {
+                *interrupted.unwrap() = true;
+                false
+            }),
+            14
+        );
+        let status = semaphore_wait_with(name, -1, |_, _, _, interrupted| {
+            assert_eq!(semaphore_signal(name, false), 0);
+            assert_eq!(port_deallocate(name), 0);
+            *interrupted.unwrap() = true;
+            false
+        });
+        assert_eq!(status, 0);
+    }
+
+    #[test]
+    fn semaphore_wait_never_consumes_a_recycled_ports_count() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let name = semaphore_create(0);
+        let key = object_key(name);
+        let status = semaphore_wait_with(name, -1, |_, _, _, _| {
+            assert_eq!(semaphore_destroy(name), 0);
+            {
+                let _h = IpcHold::new();
+                // SAFETY: under the IPC lock force reuse of both the name and the port slot.
+                unsafe {
+                    (*task_ptr(cur_task())).name_next = index_of(name);
+                    (*ipc_g()).port_hi = kMaxPorts as u32;
+                }
+            }
+            assert_eq!(semaphore_create(1), name);
+            let replacement = object_key(name);
+            assert_eq!(replacement as u32, key as u32);
+            assert_ne!(replacement, key);
+            true
+        });
+        assert_eq!(status, 37);
+        assert_eq!(semaphore_wait(name, 0), 0);
+        assert_eq!(semaphore_wait(name, 0), 49);
+    }
 
     fn object_key(name: u32) -> u64 {
         let _h = IpcHold::new();
