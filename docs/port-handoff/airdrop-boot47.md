@@ -70,7 +70,10 @@ same interface roster, link addresses and scoped IPv6 addresses for
 `SIOCGIFCONF` and the routing sysctls. Like
 [XNU ifconf](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/if.c#L5168-L5285),
 it advances by the interface name and the full socket address and stops
-before a partial record. The
+before a partial record. [Darwin link address allocation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/dlil_subr.c#L228-L248)
+rounds to four bytes with a [20-byte minimum](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/if_dl.h#L97-L104).
+The `awdl0` link entry therefore takes 36 bytes including the name slot.
+The routing sysctl keeps its existing padding. The
 [link address ioctl](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/if.c#L4177-L4195)
 returns the address length and six bytes of Ethernet address in the
 caller’s `ifreq`. The AWDL address comes from the live TAP. There is no
@@ -109,7 +112,8 @@ A packed Darwin ioctl request on a mapped guest page reproduced both
 missing link queries before the change. The test now gets a complete
 `AF_LINK` record and the expected `EADDRNOTAVAIL` on loopback. A TAP
 fixture covers attachment, scoped IPv6 assignment, short buffers and
-removal. The iKernel suite passed 343 tests with 4 ignored. Formatting
+removal, including 35-byte and exact 36-byte capacities for link entries.
+The integrated iKernel suite passed 346 tests with 4 ignored. Formatting
 and Android compilation checks passed. iKernel Clippy completed with
 pre-existing warnings.
 

@@ -925,7 +925,11 @@ fn encode_interfaces(ifaces: &NetInterfaces, format: InterfaceList) -> Vec<u8> {
         let (af, op) = match format {
             InterfaceList::Route { af, op, .. } => (af, op),
             InterfaceList::Ifconf { capacity } => {
-                full = !append_ifreq(&mut out, capacity, ifname, &sdl);
+                // XNU dlil_alloc_lladdr uses sizeof(sockaddr_dl) as the minimum
+                // and rounds up to four bytes. The route list reserves 24 bytes.
+                let len = (8 + nlen + mac.len()).max(20).next_multiple_of(4);
+                sdl[0] = len as u8;
+                full = !append_ifreq(&mut out, capacity, ifname, &sdl[..len]);
                 if !full && has_ipv4 {
                     let mut addr = [0; 16];
                     put_sin(&mut addr, ip_be);
@@ -2220,7 +2224,7 @@ mod tests {
         let mut tap = AwdlIfInfo { mac: [2, 3, 4, 5, 6, 7], mtu: 1560, flags: 0x8843, ipv6_ll: None };
         ifaces.awdl = Some(tap);
         let unnumbered = listing(&ifaces, usize::MAX);
-        assert_eq!(unnumbered.len(), before.len() + 40);
+        assert_eq!(unnumbered.len(), before.len() + 36);
         assert_eq!(&unnumbered[before.len()..before.len() + 6], b"awdl0\0");
         assert_eq!(link_sockaddr(&ifaces, b"awdl0"), Some([6, 18, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0, 0, 0, 0]));
         let ip6 = "fe80::42".parse::<std::net::Ipv6Addr>().unwrap().octets();
@@ -2229,13 +2233,15 @@ mod tests {
         let full = listing(&ifaces, usize::MAX);
         assert_eq!(full.len(), unnumbered.len() + 44);
         let route = encode_rt_iflist(&ifaces, true, 0, 3, IFINDEX_AWDL as c_int);
-        assert_eq!(&full[before.len() + 16..unnumbered.len()], &route[112..136]); // sockaddr_dl
+        assert_eq!(full[before.len() + 16], 20);
+        assert_eq!(&full[before.len() + 17..unnumbered.len()], &route[113..132]); // same AF_LINK payload
         assert_eq!(&full[unnumbered.len() + 16..], &route[136 + 48..]); // scoped sockaddr_in6
         assert_eq!(&full[unnumbered.len() + 24..unnumbered.len() + 28], &[0xfe, 0x80, 0, 6]);
         assert_eq!(listing(&ifaces, full.len() - 1), unnumbered);
         assert_eq!(listing(&ifaces, unnumbered.len() - 1), before);
         assert_eq!(listing(&ifaces, full.len()), full);
-        assert!(listing(&ifaces, 39).is_empty());
+        assert!(listing(&ifaces, 35).is_empty());
+        assert_eq!(listing(&ifaces, 36), before[..36]);
         ifaces.awdl = None;
         assert_eq!(listing(&ifaces, usize::MAX), before);
     }
@@ -2274,7 +2280,7 @@ mod tests {
         };
         assert!(list_handled);
         assert_eq!(list_result, Sys::ok(0));
-        assert_eq!((link_handled, first[1]), (true, 18));
+        assert_eq!((link_handled, first), (true, [20, 18]));
         assert_eq!(link_result, Sys::fail(d::EADDRNOTAVAIL_)); // lo0 has no MAC
     }
 
