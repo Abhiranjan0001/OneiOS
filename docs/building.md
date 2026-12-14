@@ -2249,3 +2249,5 @@ change after the writer exits. Check [the hardware guide](hardware.md#v54-native
 ## Tab S9 native runtime update
 
 The [SM-X710 workflow](../.github/workflows/tab-s9-ipados.yml) sets ONEIOS_TAB_S9_GPU=1 for the extra format 542 patch and builds the audio and DNS guest parts alongside Reims on macOS. Their checksums travel in reims.sha256. The Linux package job restores executable modes and verifies both signing identifiers.
+
+The Tab S9 jobs use the standard macos-26 runner after [three Xcode 27 runner acquisition failures](https://github.com/Abhiranjan0001/OneiOS/actions/runs/49299082197). Reims and the guest helpers retain their iOS 27 deployment target. The hosted plug-in uses its existing SDK selection. The firmware pin remains iPad17,3 24A446.

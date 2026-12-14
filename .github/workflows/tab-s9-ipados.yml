@@ -112,6 +112,7 @@ jobs:
     uses: ./.github/workflows/metal-plugin.yml
     with:
       target: 'iPad17,3 24A446'
+      use_macos_26: true
 
   reims:
     if: ${{ github.event_name == 'push' || inputs.build_runtime }}
@@ -119,6 +120,7 @@ jobs:
     with:
       reims_only: true
       tab_s9_services: true
+      use_macos_26: true
 
   runtime-package:
     needs: [checks-and-tests, ipados-pins-and-kernel, ipad-metal, reims]
