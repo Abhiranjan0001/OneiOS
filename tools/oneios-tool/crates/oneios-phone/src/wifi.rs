@@ -1,4 +1,4 @@
-//! `oneios-tool phone wifi bonjour|p2p|wonder`: Wi-Fi checks on the phone, as root, beside One UI
+//! `oneios-tool phone wifi lan|throughput|bonjour|p2p|wonder`: Wi-Fi checks on the phone, as root, beside One UI
 //! (docs/hardware.md 4a, runtime/bridges/README.md).
 //! - `bonjour`: passive mDNS kernel evidence and optional native guest DNS-SD browse (no saved report).
 //! - `p2p`: read only, safe beside One UI and in a session: every radio and interface, Google's Wonder radio (its
@@ -12,6 +12,8 @@
 //! The p2p and wonder commands run only wifictl. The arguments are checked here before
 //! they reach root's shell. `--save FILE` keeps what the phone printed.
 pub(crate) mod bonjour;
+pub(crate) mod lan;
+pub(crate) mod throughput;
 
 use crate::adb::{Adb, STAGE};
 use anyhow::{bail, Context, Result};

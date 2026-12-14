@@ -1151,6 +1151,9 @@ $T phone hw --out logs/phone-hw   # read only, no session: the device tree, iome
                                    # satellite-service.txt resolves Android satellite providers without starting them
 $T phone wifi bonjour              # passive wlan0 multicast memberships and wildcard UDP 5353 sockets
 $T phone wifi bonjour --browse --seconds 6 --receiver 'TV'  # exact receiver match via native iOS DNS-SD
+$T phone wifi throughput --save before.json       # passive numeric baseline
+$T phone wifi throughput --since before.json      # all wlan0 traffic during this interval
+$T phone wifi lan --phone-listen                 # 64 MiB over a trusted local network, PC initiates
 $T phone wifi p2p                  # the staged wifictl p2p as root (read only): every radio, Google's Wonder radio, the
                                    #   AirDrop verdicts, Wonder's files; then a summary of those lines (--save FILE keeps the report)
 $T phone wifi wonder --seconds 30 --freq 5745   # wifictl wonder: a monitor interface on Wonder's radio beside wlan0,

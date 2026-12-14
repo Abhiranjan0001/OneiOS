@@ -406,6 +406,21 @@ pub enum TouchCommand {
 
 #[derive(clap::Subcommand)]
 pub enum WifiCommand {
+    /// Measure a fixed 64 MiB download over the local network from this host to wlan0.
+    Lan {
+        /// Let the PC initiate the connection to a temporary single-use wlan0 listener.
+        #[arg(long)]
+        phone_listen: bool,
+    },
+    /// Read numeric Wi-Fi and transport counters. Compare two snapshots over a foreground transfer.
+    Throughput {
+        /// Measure the interval from a previous --save on this interface and boot
+        #[arg(long, value_name = "FILE")]
+        since: Option<std::path::PathBuf>,
+        /// Write a numeric JSON baseline without device, network or peer names
+        #[arg(long, value_name = "FILE")]
+        save: Option<std::path::PathBuf>,
+    },
     /// Read wlan0 mDNS memberships and wildcard UDP 5353 counts. No browse unless requested.
     Bonjour {
         /// Ask native iOS mDNSResponder to browse AirPlay and RAOP on en0
@@ -708,6 +723,12 @@ pub fn main(cli: Cli) -> i32 {
         Command::Pen { command: TouchCommand::Wake } => Adb::connect(serial).and_then(|adb| session::pen_wake(&adb)),
         Command::Cpu { trace, out } => Adb::connect(serial).and_then(|adb| cpu::cpu(&adb, trace, out.as_deref())),
         Command::Hw { out } => Adb::connect(serial).and_then(|adb| hw::hw(&adb, &out)),
+        Command::Wifi { command: WifiCommand::Lan { phone_listen } } => {
+            Adb::connect(serial).and_then(|adb| wifi::lan::run(&adb, phone_listen))
+        }
+        Command::Wifi { command: WifiCommand::Throughput { since, save } } => {
+            Adb::connect(serial).and_then(|adb| wifi::throughput::run(&adb, since.as_deref(), save.as_deref()))
+        }
         Command::Wifi { command: WifiCommand::Bonjour { browse, seconds, receiver } } => {
             Adb::connect(serial).and_then(|adb| wifi::bonjour::run(&adb, browse, seconds.unwrap_or(5), &receiver))
         }

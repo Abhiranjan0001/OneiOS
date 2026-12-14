@@ -2599,6 +2599,8 @@ oneios-tool phone inject seq [--file PATH] [STEP...]                 # scripted 
 oneios-tool phone backlight set N             # 1..max_brightness (12750); the return writes One UI's own value back
 oneios-tool phone cpu [--trace S] [--out F]   # cores, domains, top and capped clocks, cpusets, xnuhost's threads and uclamps (read only)
 oneios-tool phone hw [--out DIR]              # the hardware map of a new port: fdt.dtb, iomem, interrupts, partitions, treble.txt, kernel.config (read only)
+oneios-tool phone wifi throughput [--since FILE] [--save FILE] # numeric counters and optional interval
+oneios-tool phone wifi lan [--phone-listen] # trusted LAN only, 64 MiB from PC to wlan0
 oneios-tool phone wifi bonjour               # read passive Wi-Fi mDNS group and UDP socket counts
 oneios-tool phone wifi bonjour --browse --seconds 6 [--receiver NAME]  # guest en0, repeat --receiver for local matches
 oneios-tool phone wifi p2p [--station IFACE] [--save FILE]   # the staged wifictl p2p as root (read only): every radio, Wonder,
