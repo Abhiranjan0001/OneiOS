@@ -295,7 +295,7 @@ index 6262fdd8ec5d7a2b3ce8a555bce8ead1d4351cfc..10a490bee48dfe22b28dbace2e7c199f
          let form = texel_form(core, d.pixel_format, d.usage)?;
          let alignment = core.texels.alignment(u64::from(form.element));
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index 5df1940ceb3acff4770e5b7db92f45591c67d905..ede04b8bec4e77b6911905eee5911323207168ec 100644
+index 5df1940ceb3acff4770e5b7db92f45591c67d905..37fd16a9a94881eb4b9cec6230c5a139fd76d112 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
 @@ -226,7 +226,11 @@ fn textured_fetches(r: &RenderLinkInputs, fs: Option<&StageInterface>) -> Result
@@ -311,14 +311,16 @@ index 5df1940ceb3acff4770e5b7db92f45591c67d905..ede04b8bec4e77b6911905eee5911323
              || metal::format::ycbcr_pass_refused(pf)
              || metal::format::packed_codes(pf)
          {
-@@ -559,6 +563,13 @@ pub fn graphics_state(
+@@ -559,6 +563,15 @@ pub fn graphics_state(
                          usages.insert(FormatUsage::ColorAttachmentBlend);
                      }
                      let descriptor_mask = color_write_mask(a.write_mask)?;
 +                    // RGB8_444_2P has no alpha plane. Keep the backing alpha
 +                    // opaque across draws, including for destination-alpha blends.
 +                    let descriptor_mask = if a.pixel_format == metal::PixelFormat::RGB84442P {
-+                        descriptor_mask & !vk::ColorComponentFlags::A
++                        descriptor_mask & (vk::ColorComponentFlags::R
++                            | vk::ColorComponentFlags::G
++                            | vk::ColorComponentFlags::B)
 +                    } else {
 +                        descriptor_mask
 +                    };
