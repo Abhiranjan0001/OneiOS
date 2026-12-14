@@ -4,10 +4,10 @@ Subject: [PATCH] u_gralloc: verify SM8850 linear RGB layouts with IMapper5
 Preserve the original device-qualified IMapper5 metadata checks.
 
 diff --git a/src/util/u_gralloc/u_gralloc.c b/src/util/u_gralloc/u_gralloc.c
-index 960986fb89e998705f9c1c7f5c0b8e1789f1dc50..4867f9b09ca50ee8904151924de0d07150a0aa17 100644
+index 960986fb89e998705f9c1c7f5c0b8e1789f1dc50..6976b1d1cd214f03362a57fbce35095f3b3f6f30 100644
 --- a/src/util/u_gralloc/u_gralloc.c
 +++ b/src/util/u_gralloc/u_gralloc.c
-@@ -17,6 +17,282 @@
+@@ -17,6 +17,283 @@
  #include "util/u_atomic.h"
  #include "util/u_memory.h"
  
@@ -242,7 +242,8 @@ index 960986fb89e998705f9c1c7f5c0b8e1789f1dc50..4867f9b09ca50ee8904151924de0d071
 +   int64_t vertical = s26_i64(&r);
 +
 +   if (!r.ok || r.left != 0 ||
-+       width != 1440 || height != 3120 ||
++       width <= 0 || width > INT_MAX / 4 ||
++       height <= 0 || height > INT_MAX ||
 +       offset != 0 || increment != 32 ||
 +       horizontal != 1 || vertical != 1 ||
 +       stride < width * 4 || stride > INT_MAX ||
@@ -290,7 +291,7 @@ index 960986fb89e998705f9c1c7f5c0b8e1789f1dc50..4867f9b09ca50ee8904151924de0d071
  static simple_mtx_t u_gralloc_mutex = SIMPLE_MTX_INITIALIZER;
  
  static const struct u_grallocs {
-@@ -116,6 +392,10 @@ u_gralloc_get_buffer_basic_info(struct u_gralloc *gralloc,
+@@ -116,6 +393,10 @@ u_gralloc_get_buffer_basic_info(struct u_gralloc *gralloc,
     if (ret)
        return ret;
  
