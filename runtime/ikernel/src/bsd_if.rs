@@ -11,7 +11,6 @@ use core::mem::{size_of, zeroed};
 use core::ptr::{addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::bsd_net::net_loopback;
 use crate::bsd_sysctl::read_blob;
 use crate::darwin as d;
 use crate::path;
@@ -146,6 +145,10 @@ impl Default for NetIfInfo {
 }
 
 impl NetIfInfo {
+    fn wifi_link_local(&self) -> Option<([u8; 16], [u8; 16])> {
+        (self.addr != 0 && self.has_ipv6_ll).then_some((self.ipv6_ll, MASK_IPV6_64))
+    }
+
     fn flags(&self) -> c_int {
         if self.addr != 0 {
             0x8863
@@ -919,7 +922,7 @@ fn encode_rt_iflist(ifaces: &NetInterfaces, en0_powered: bool, af: c_int, op: c_
         info.addr,
         info.mask,
         info.mask != u32::MAX,
-        (info.addr != 0 && info.has_ipv6_ll).then_some((info.ipv6_ll, MASK_IPV6_64)),
+        info.wifi_link_local(),
     );
     if cell.addr != 0 || crate::baseband::is_available() {
         append_if(
@@ -1153,6 +1156,7 @@ pub fn net_cell_active() -> bool {
 pub struct NecpRoutes {
     pub primary: u32,
     pub wifi_addr: u32,
+    pub wifi_mask: u32,
     pub wifi_ipv6_ll: [u8; 16],
     pub awdl_ready: bool,
 }
@@ -1162,6 +1166,7 @@ pub fn net_necp_interfaces() -> NecpRoutes {
     NecpRoutes {
         primary: ifaces.primary_index,
         wifi_addr: ifaces.wifi.addr,
+        wifi_mask: ifaces.wifi.mask,
         // Match the addresses published by NET_RT_IFLIST, including late link-local assignment.
         wifi_ipv6_ll: ifaces.wifi.ipv6_ll,
         awdl_ready: ifaces.awdl.is_some_and(|info| info.ipv6_ll.is_some()),
@@ -1439,20 +1444,9 @@ pub fn connection_info(fd: c_int, arg: u64) -> Sys {
             return Sys::fail(d::ENOTSUP_);
         }
         req.flags = 0x2 | 0x80; // CIF_CONNECTED | CIF_PREFERRED
-        req.index = if net_loopback(&dst) {
-            IFINDEX_LO
-        } else if src.ss_family as c_int == libc::AF_INET {
-            let src_ip = (*(addr_of!(src).cast::<libc::sockaddr_in>())).sin_addr.s_addr;
-            net_ifindex_for_ipv4(src_ip)
-        } else if let Some(index) = crate::bsd_net::darwin_interface_scope(&src) {
-            index
-        } else {
-            let p = net_primary_ifindex();
-            if p != 0 {
-                p
-            } else {
-                IFINDEX_WIFI
-            }
+        req.index = match crate::bsd_net::connection_interface(fd, &src, &dst) {
+            Ok(index) => index,
+            Err(e) => return Sys::fail(e),
         };
         req.error = 0;
         req.aux_type = 0;
@@ -1772,15 +1766,19 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             let lt = In6AddrLifetime { expire: 0, preferred: 0, vltime: u32::MAX, pltime: u32::MAX };
             answer(out, arg, &lt)
         }
-        SIOCGIFADDR_IN6 | SIOCGIFNETMASK_IN6 if awdl.is_some() => {
-            let Some((addr, mask)) = awdl.and_then(|info| info.ipv6_ll) else {
+        SIOCGIFADDR_IN6 | SIOCGIFNETMASK_IN6 if !lo && !cell => {
+            let (index, link_local) = match awdl {
+                Some(info) => (IFINDEX_AWDL, info.ipv6_ll),
+                None => (IFINDEX_WIFI, ifaces.wifi.wifi_link_local()),
+            };
+            let Some((addr, mask)) = link_local else {
                 *out = Sys::fail(d::EADDRNOTAVAIL_);
                 return true;
             };
             let mut sa = [0u8; 28];
             if cmd == SIOCGIFADDR_IN6 {
                 put_sin6(&mut sa, addr, 0);
-                sa[24..].copy_from_slice(&IFINDEX_AWDL.to_ne_bytes());
+                sa[24..].copy_from_slice(&index.to_ne_bytes());
             } else {
                 put_sin6(&mut sa, mask, 0);
             }
@@ -2118,6 +2116,10 @@ mod tests {
         // Darwin sockaddr_in6 KAME scope embedding for fe80::/10 link-local vs ::1 loopback.
         let mut sa6 = [0u8; 28];
         let ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0xd2, 0x7a, 0xff, 0xfe, 0x00, 0x00, 0x01];
+        assert_eq!(ifaces.wifi.wifi_link_local(), None);
+        ifaces.wifi.ipv6_ll = ll;
+        ifaces.wifi.has_ipv6_ll = true;
+        assert_eq!(ifaces.wifi.wifi_link_local(), Some((ll, MASK_IPV6_64)));
         put_sin6(&mut sa6, ll, IFINDEX_WIFI as u16);
         assert_eq!((sa6[0], sa6[1]), (28, 30));
         assert_eq!(&sa6[8..12], &[0xfe, 0x80, 0x00, IFINDEX_WIFI as u8], "KAME embedded scope id");

@@ -1295,6 +1295,73 @@ const _: () = {
     assert!(size_of::<DarwinTcpInfo>() == 256);
 };
 
+/// Public arm64 tcp_connection_info (TCP_CONNECTION_INFO, 0x106). It is not
+/// a prefix of the private TCP_INFO. Include both padding fields for copyout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DarwinTcpConnectionInfo {
+    state: u8,
+    snd_scale: u8,
+    rcv_scale: u8,
+    pad: u8,
+    options: u32,
+    flags: u32,
+    rto: u32,
+    maxseg: u32,
+    snd_ssthresh: u32,
+    snd_cwnd: u32,
+    snd_wnd: u32,
+    snd_sbbytes: u32,
+    rcv_wnd: u32,
+    rttcur: u32,
+    srtt: u32,
+    rttvar: u32,
+    pad2: u32,
+    txpackets: u64,
+    txbytes: u64,
+    txretransmitbytes: u64,
+    rxpackets: u64,
+    rxbytes: u64,
+    rxoutoforderbytes: u64,
+    txretransmitpackets: u64,
+}
+
+const _: () = {
+    assert!(offset_of!(DarwinTcpConnectionInfo, txpackets) == 56);
+    assert!(size_of::<DarwinTcpConnectionInfo>() == 112);
+};
+
+impl DarwinTcpInfo {
+    pub fn connection_info(&self, total_retransmits: u32) -> DarwinTcpConnectionInfo {
+        DarwinTcpConnectionInfo {
+            state: self.state,
+            snd_scale: self.snd_scale,
+            rcv_scale: self.rcv_scale,
+            pad: 0,
+            options: self.options.into(),
+            flags: self.flags,
+            rto: self.rto,
+            maxseg: self.snd_mss,
+            snd_ssthresh: self.ssthresh,
+            snd_cwnd: self.cwnd,
+            snd_wnd: self.snd_wnd,
+            snd_sbbytes: self.snd_sbbytes,
+            rcv_wnd: self.rcv_space,
+            rttcur: self.rttcur,
+            srtt: self.srtt,
+            rttvar: self.rttvar,
+            pad2: 0,
+            txpackets: self.txpackets,
+            txbytes: self.txbytes,
+            txretransmitbytes: self.txretransmitbytes,
+            rxpackets: self.rxpackets,
+            rxbytes: self.rxbytes,
+            rxoutoforderbytes: self.rxoutoforderbytes,
+            txretransmitpackets: total_retransmits.into(),
+        }
+    }
+}
+
 /// Platform-independent snapshot of Linux `struct tcp_info` fields needed to build [`DarwinTcpInfo`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LinuxTcpSnapshot {
