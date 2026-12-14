@@ -1,6 +1,6 @@
 # Boot 39 native socket throughput
 
-[PR 275](https://github.com/akshaynexus/OneiOS/pull/275) · 2026-12-14 · S24 Ultra · **Host-tested, not booted**
+[PR 275](https://github.com/akshaynexus/OneiOS/pull/275) · 2026-12-14 · S24 Ultra · **Boot 40 tested on device**
 
 Safari reportedly downloaded at about 80 Mbps on Fast.com while Linux reached 400–500 Mbps on the same
 network. The phone snapshots were taken after the burst. They cannot identify what limited the active
@@ -109,7 +109,24 @@ The three ignored comparisons are opt-in. The Android arm64 check passed. From t
 Android arm64 `bin/ikernel`. Only that binary changes for this work. Rollback uses the previous runtime's
 matching binary.
 
-## Phone verification still needed
+## Boot 40 on the S24 Ultra
+
+The owner reported **490 Mbps** on Fast.com in Safari with the
+[socket changes](https://github.com/akshaynexus/OneiOS/commit/77763292),
+[LAN connection fixes](https://github.com/akshaynexus/OneiOS/commit/73817066) and
+[AWDL scheduling changes](https://github.com/akshaynexus/OneiOS/commit/3dfb2b51)
+installed together. The guest joined a 5 GHz network and obtained a DHCP lease before any
+injected input. Both test receivers were visible through the guest Bonjour service.
+
+Separate 64 MiB TCP loopback runs on that phone measured 3.71 and 4.92 Gbps through
+the updated iKernel with 16 and 64 KiB reads respectively. These exercise the socket
+translation path and exclude Wi-Fi, TLS, the browser and the internet.
+The Wi-Fi byte counter reset between snapshots, so the CLI rejected that interval.
+There is no independent byte-rate measurement of the Safari run or controlled
+attribution to one change. Two guest leave requests followed completed joins,
+roughly one minute apart. Sustained connectivity needs separate verification.
+
+## Follow-up measurements
 
 Compare the same Safari workload before and after under similar radio and thermal conditions. During
 the transfer, correlate elapsed time and received-byte deltas with receive queue depth, buffer growth,

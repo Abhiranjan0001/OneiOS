@@ -2839,6 +2839,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   The [native resolver](port-handoff/native-dns.md) uses an explicit `IDROID_RESOLV_CONF` or
   the atomically published takeover file. The file contains up to four distinct resolvers from
   the primary network. Offline it contains only a comment.
+  On a legal 5 GHz AWDL home channel the [native idle scheduler](port-handoff/boot39-awdl.md)
+  splits duplicate wildcard visits across passes. Explicit discovery, peer traffic and
+  service registrations use the full schedule. The [socket path](port-handoff/boot39-throughput.md)
+  preserves TCP receive autotuning when Linux would clip a large buffer request.
 - Motion sensors (`sensors.rs`): onebridges::sensors (SSC over QRTR; light, pressure and proximity not opened). Only
   what iOS asks for with `IDSR`, at most at its interval (`IDTM` + `IDSN`); the accelerometer as the gravity vector in
   g (face up z = -1), the gyroscope rad/s, the magnetometer microtesla. Orientation (sensor 5) is sent when it changes, from

@@ -3,7 +3,8 @@
 S24 Ultra, 24B156, 2026-12-14, [PR 275](https://github.com/akshaynexus/OneiOS/pull/275).
 The owner saw both receivers in Boot 39 and “Unable to Connect” for each.
 [Hosted XNU](airplay-main.md) reached TV playback with its own BSD stack.
-The native changes below are **host-tested only, not booted**.
+Boot 40 ran the native networking changes below. The guest found both receivers
+over Bonjour. Connection, pairing and sustained playback require separate checks.
 
 ## Evidence
 
@@ -11,6 +12,13 @@ In `out/session-logs/2026-12-14/boot39/airplay-failed.log`, lines 404–406 show
 lease and multicast routes, line 770 shows `airplayd`, and lines 905–974 show
 short AirPlay traffic registrations and clears. These records do not establish
 a TCP handshake, a receiver response or the cause of the picker error.
+
+The later native log recovery captured two IPv6 connections to port 7000.
+At guest times 13:41:02 and 13:41:10, CoreUtils reported
+`SocketGetInterfaceInfo interface not found` for the local socket address.
+The connection handler then returned `-6727` (`kNotFoundErr`). The old
+interface list included a link-local IPv6 address and omitted the selected
+interface's other assigned IPv6 addresses.
 
 The decoded archive in `ios-fail/fmt.jsonl` shows Network.framework reporting
 “Protocol not available” for `TCP_CONNECTION_INFO` (101770, 108960) and
@@ -22,6 +30,14 @@ also rejects initial vectors in `connectx`. Native returned error 45 before
 contacting the loopback test server.
 
 ## Changes
+
+- **Wi-Fi addresses.** Darwin interface enumeration now includes the selected
+  Wi-Fi interface's stable and temporary IPv6 unicast addresses with their masks.
+  It keeps the scoped link-local address, excludes other interfaces, and leaves
+  the hot packet path free of address-list allocation. A regression test for
+  both route-list formats failed with one address before the fix and passed
+  with all four expected addresses afterwards. The phone had two Wi-Fi
+  unicast IPv6 addresses during Boot 40.
 
 - **Resolution.** The unicast `resolve4` sysctl returns zero addresses for a
   final `local` label, case insensitive with an optional trailing dot, before

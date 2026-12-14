@@ -274,10 +274,13 @@ The native Wi-Fi worker rejects queued association requests after power-off and 
 delayed scan completions. It discards the scan cache at power-off, so a queued scan after
 the next power-on requests fresh results. iOS still chooses which network to join.
 
-Boot 23 shows `airplayd` started, while the saved Wi-Fi logs show a scan and no completed
-join in that session. AirPlay discovery and streaming remain unverified. On the next
-phone test, join the same Wi-Fi network as the receiver, verify it appears in the
-AirPlay picker, play audio or video, and repeat after disconnecting and rejoining Wi-Fi.
+On the S24 Ultra, Boot 40 joined Wi-Fi before input, acquired a DHCP lease and found both
+test receivers through the guest's Bonjour service. The owner reported 490 Mbps in Safari
+on Fast.com. The [phone measurements](port-handoff/boot39-throughput.md#boot-40-on-the-s24-ultra)
+cover the combined build. Two later leave requests still need investigation.
+See the [native AWDL scheduler](port-handoff/boot39-awdl.md) and
+[AirPlay connection path](port-handoff/airplay-connect.md) for the scope of these fixes.
+Check audio playback and reconnection separately from discovery.
 
 ### The phone [F, read on the owner's phone 2026-11-12 unless marked]
 

@@ -65,7 +65,12 @@ The 10 bridge and 6 xnuhost Rust tests, Android target check and format check
 passed. The local checkout lacked the optional virglrenderer source, so the
 checks used the 2D-only host build.
 
-**Host-tested only, not booted.** Stage the rebuilt runtime's `bin/xnuhost`
+**Boot 40.** The S24 Ultra ran the [updated native scheduler](https://github.com/akshaynexus/OneiOS/commit/3dfb2b51)
+in a renderer-enabled host. Both test receivers appeared in an iOS Bonjour browse.
+The [Safari result](boot39-throughput.md#boot-40-on-the-s24-ultra) covers the complete
+build. The 64-retune figure above comes from the controlled host test.
+
+For reproduction, stage the rebuilt runtime's `bin/xnuhost`
 with `oneios-tool phone stage runtime-asis DIR` using a matching runtime copy.
 No image or kernel update is needed for this change. Keep the prior binary for
 rollback. In a comparable native session check `awdl: Wonder wonder0 up`,

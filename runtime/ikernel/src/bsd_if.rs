@@ -186,9 +186,12 @@ struct AwdlIfInfo {
     ipv6_ll: Option<([u8; 16], [u8; 16])>,
 }
 
-#[derive(Clone, Copy, Default)]
+type AddressV6 = ([u8; 16], [u8; 16]);
+
+#[derive(Clone, Default)]
 struct NetInterfaces {
     wifi: NetIfInfo,
+    wifi_unicast: Vec<AddressV6>,
     wifi_meta: WifiLinkMeta,
     cell: NetIfInfo,
     awdl: Option<AwdlIfInfo>,
@@ -544,7 +547,35 @@ fn is_non_loopback_unicast(addr_be: u32) -> bool {
     ip != 0 && (ip >> 24) != 127 && (ip >> 16) != 0xa9fe
 }
 
+impl NetInterfaces {
+    // AirPlay compares a connected TCP socket's local address to getifaddrs().
+    // A Wi-Fi link can have multiple stable and temporary source addresses.
+    fn add_wifi_v6(&mut self, name: &[u8], addr: [u8; 16], mask: [u8; 16]) {
+        if self.wifi.addr == 0 || name.is_empty() || name != crate::global::cbuf(&self.wifi.linux_name).to_bytes() {
+            return;
+        }
+        let ip = std::net::Ipv6Addr::from(addr);
+        if ip.is_unicast_link_local() {
+            self.wifi.ipv6_ll = addr;
+            self.wifi.has_ipv6_ll = true;
+        } else if !ip.is_loopback()
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && ip.to_ipv4_mapped().is_none()
+            && !self.wifi_unicast.iter().any(|(current, _)| *current == addr)
+        {
+            self.wifi_unicast.push((addr, mask));
+        }
+    }
+}
+
 fn net_interfaces() -> NetInterfaces {
+    interface_snapshot(false)
+}
+
+// Only interface enumeration and address-specific ioctls need all aliases.
+// Normal route and data lookups keep their allocation-free address selection.
+fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
     let mut out = NetInterfaces::default();
     let dest = htonl(0xc0000201);
     let primary_ip = ipv4_source(dest);
@@ -552,6 +583,7 @@ fn net_interfaces() -> NetInterfaces {
 
     let mut primary_non_cell: Option<NetIfInfo> = None;
     let mut wifi_ipv6_ll: Option<([u8; 16], [u8; 16])> = None; // (linux_name, fe80:: addr)
+    let mut aliases = Vec::new();
     let mut awdl_ipv6_ll = None;
     let mut wifi_found = false;
     let mut cell_found = false;
@@ -601,7 +633,18 @@ fn net_interfaces() -> NetInterfaces {
 
                 if family == libc::AF_INET6 && up && name != b"lo" && !is_cell_linux_name(name) {
                     let addr6 = (*(ia.ifa_addr as *const libc::sockaddr_in6)).sin6_addr.s6_addr;
-                    if addr6[0] == 0xfe && (addr6[1] & 0xc0) == 0x80 {
+                    if include_aliases {
+                        // getifaddrs need not list IPv4 first. Keep owned copies until
+                        // we know which Linux interface backs en0, including on roam.
+                        let mut lname = [0u8; 16];
+                        copy_linux_name(&mut lname, name);
+                        let mask = if ia.ifa_netmask.is_null() {
+                            [0xff; 16]
+                        } else {
+                            (*ia.ifa_netmask.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr
+                        };
+                        aliases.push((lname, addr6, mask));
+                    } else if addr6[0] == 0xfe && (addr6[1] & 0xc0) == 0x80 {
                         let prefer = is_wifi_linux_name(name);
                         if wifi_ipv6_ll.is_none() || prefer {
                             let mut lname = [0u8; 16];
@@ -711,6 +754,9 @@ fn net_interfaces() -> NetInterfaces {
                 out.wifi.has_ipv6_ll = true;
             }
         }
+        for (name, addr6, mask) in aliases {
+            out.add_wifi_v6(crate::global::cbuf(&name).to_bytes(), addr6, mask);
+        }
         out.wifi_meta = hint.wifi_meta;
     }
 
@@ -790,7 +836,7 @@ fn net_rt_iflist(af: c_int, op: c_int, idx_filter: c_int, oldp: u64, oldlenp: u6
     if oldlenp == 0 {
         return if oldp != 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(0) };
     }
-    let ifaces = net_interfaces();
+    let ifaces = interface_snapshot(matches!(af, 0 | 30) && (idx_filter == 0 || idx_filter == IFINDEX_WIFI as c_int));
     let en0_powered = wifi::state(|| fallback_wifi_state(&ifaces)).powered;
     let out = encode_rt_iflist(&ifaces, en0_powered, af, op, idx_filter);
     read_blob(out.as_ptr().cast(), out.len() as u64, oldp, oldlenp)
@@ -877,8 +923,10 @@ fn encode_rt_iflist(ifaces: &NetInterfaces, en0_powered: bool, af: c_int, op: c_
             put_sin(&mut a[52..], if has_brd { ip_be | !mask_be } else { ip_be });
         }
 
-        if let Some((ip6, mask6)) = ipv6 {
-            if af == 0 || af == 30 {
+        if af == 0 || af == 30 {
+            let aliases: &[AddressV6] =
+                if index as u32 == IFINDEX_WIFI && has_ipv4 { &ifaces.wifi_unicast } else { &[] };
+            for (ip6, mask6) in ipv6.into_iter().chain(aliases.iter().copied()) {
                 // AF_UNSPEC or Darwin AF_INET6: RTM_NEWADDR with RTA_NETMASK | RTA_IFA (20 + 2 * 28 = 76 B).
                 const amsg6_len: usize = 20 + 2 * 28;
                 let abase = out.len();
@@ -1654,7 +1702,7 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
         return true;
     }
     let name = crate::global::cbuf(&name).to_bytes();
-    let ifaces = net_interfaces();
+    let ifaces = interface_snapshot(name == b"en0" && matches!(cmd, SIOCGIFADDR_IN6 | SIOCGIFNETMASK_IN6));
     let (lo, cell, awdl) = match name {
         b"lo0" => (true, false, None),
         b"en0" => (false, false, None),
@@ -1825,18 +1873,40 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             answer(out, arg, &lt)
         }
         SIOCGIFADDR_IN6 | SIOCGIFNETMASK_IN6 if !lo && !cell => {
-            let (index, link_local) = match awdl {
+            let mut requested = [0u8; 28];
+            if !copy_in(requested.as_mut_ptr().cast(), arg + 16, requested.len()) {
+                *out = Sys::fail(d::EFAULT_);
+                return true;
+            }
+            let (index, mut selected) = match awdl {
                 Some(info) => (IFINDEX_AWDL, info.ipv6_ll),
                 None => (IFINDEX_WIFI, ifaces.wifi.wifi_link_local()),
             };
-            let Some((addr, mask)) = link_local else {
+            if requested[1] == 30 && requested[8..24] != [0;16] {
+                let mut ip: [u8;16] = requested[8..24].try_into().unwrap();
+                let scope = u32::from_ne_bytes(requested[24..].try_into().unwrap());
+                if std::net::Ipv6Addr::from(ip).is_unicast_link_local() {
+                    let embedded = u16::from_be_bytes([ip[2],ip[3]]) as u32;
+                    if (embedded != 0 && embedded != index) || (scope != 0 && scope != index) {
+                        *out = Sys::fail(d::EADDRNOTAVAIL_);
+                        return true;
+                    }
+                    ip[2..4].fill(0);
+                    selected = selected.filter(|(addr,_)| *addr == ip);
+                } else {
+                    selected = ifaces.wifi_unicast.iter().find(|(addr,_)| *addr == ip).copied();
+                }
+            }
+            let Some((addr, mask)) = selected else {
                 *out = Sys::fail(d::EADDRNOTAVAIL_);
                 return true;
             };
             let mut sa = [0u8; 28];
             if cmd == SIOCGIFADDR_IN6 {
                 put_sin6(&mut sa, addr, 0);
-                sa[24..].copy_from_slice(&index.to_ne_bytes());
+                if std::net::Ipv6Addr::from(addr).is_unicast_link_local() {
+                    sa[24..].copy_from_slice(&index.to_ne_bytes());
+                }
             } else {
                 put_sin6(&mut sa, mask, 0);
             }
@@ -2013,6 +2083,51 @@ mod tests {
         samples.clear();
         assert_eq!(samples.lookup(wifi, tick + tick / 250, || None), None);
         assert_eq!(samples.lookup(0, 0, || None), None);
+    }
+
+    #[test]
+    fn airplay_local_socket_can_match_every_en0_address_in_both_route_lists() {
+        let mut ifaces = NetInterfaces::default();
+        ifaces.wifi.addr = u32::from_ne_bytes([192, 0, 2, 3]);
+        ifaces.wifi.mask = u32::from_ne_bytes([255, 255, 255, 0]);
+        copy_linux_name(&mut ifaces.wifi.linux_name, b"wlan0");
+        let ip = |s: &str| s.parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let stable = ip("2001:db8:88::17");
+        let temporary = ip("2001:db8:88::24:3");
+        let local = ip("fd10::43");
+        let mask = ip("ffff:ffff:ffff:ffff:ff00::");
+        for bad in [b"wlan1".as_slice(), b"rmnet2", b"awdl0", b"lo"] {
+            ifaces.add_wifi_v6(bad, ip("2001:db8:89::7"), mask);
+        }
+        for bad in ["::", "::1", "::ffff:192.0.2.33", "ff02::fb"] {
+            ifaces.add_wifi_v6(b"wlan0", ip(bad), mask);
+        }
+        ifaces.add_wifi_v6(b"wlan0", ip("fe80::3"), MASK_IPV6_64);
+        for addr in [stable, temporary, local, stable] {
+            ifaces.add_wifi_v6(b"wlan0", addr, mask);
+        }
+        for (op, hdr) in [(3, 136), (6, 184)] {
+            let idx = IFINDEX_WIFI as c_int;
+            for af in [0, 30] {
+                let list = encode_rt_iflist(&ifaces, true, af, op, idx);
+                let start = hdr + if af == 0 { 68 } else { 0 };
+                let mut entries = list[start..].chunks_exact(76);
+                assert_eq!(entries.len(), 4);
+                assert_eq!(&entries.next().unwrap()[56..60], &[0xfe, 0x80, 0, 4]);
+                for addr in [stable, temporary, local] {
+                    let a = entries.next().unwrap();
+                    assert_eq!(a[3], 0x0c);
+                    assert_eq!(&a[12..14], &(IFINDEX_WIFI as u16).to_ne_bytes());
+                    assert_eq!(&a[28..44], &mask);
+                    assert_eq!(&a[56..72], &addr);
+                    assert_eq!(&a[72..], &[0; 4]);
+                }
+            }
+            assert_eq!(encode_rt_iflist(&ifaces, true, 2, op, idx).len(), hdr + 68);
+            assert!(encode_rt_iflist(&ifaces, true, 30, op, IFINDEX_AWDL as c_int).is_empty());
+        }
+        ifaces.wifi.addr = 0;
+        assert_eq!(encode_rt_iflist(&ifaces, false, 30, 3, IFINDEX_WIFI as c_int).len(), 136);
     }
 
     #[test]
