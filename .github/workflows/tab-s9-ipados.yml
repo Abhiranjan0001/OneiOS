@@ -10,6 +10,11 @@ on:
       - native-runtime/ikernel-rust
   workflow_dispatch:
     inputs:
+      mac_image:
+        description: Hosted Mac for guest compilation
+        type: choice
+        options: [macos-26-intel, xcode-27, macos-26]
+        default: macos-26-intel
       ipados_build:
         description: 'Target iPadOS build (iPad17,3); only 24A446 currently has complete J820 pins'
         required: true
@@ -112,7 +117,7 @@ jobs:
     uses: ./.github/workflows/metal-plugin.yml
     with:
       target: 'iPad17,3 24A446'
-      use_macos_26: true
+      mac_image: ${{ inputs.mac_image || 'macos-26-intel' }}
 
   reims:
     if: ${{ github.event_name == 'push' || inputs.build_runtime }}
@@ -120,7 +125,7 @@ jobs:
     with:
       reims_only: true
       tab_s9_services: true
-      use_macos_26: true
+      mac_image: ${{ inputs.mac_image || 'macos-26-intel' }}
 
   runtime-package:
     needs: [checks-and-tests, ipados-pins-and-kernel, ipad-metal, reims]
