@@ -16,6 +16,40 @@ is the expected maximum for that front sensor.
 | 4 tele3 | 6 | parent 0 | 61 mm | 4000×3000 | 2.5 |
 | 5 tele5 | 7 | parent 0 | 113 mm | 4080×3060 | 1.25 |
 
+## Lens inventory
+
+Use `bin/camctl --backend auto inventory` in the staged runtime directory while
+iOS is stopped. This chooses Camera2 NDK with the Android framework running,
+otherwise the provider HAL. On devices where Camera2 reports only the logical
+group, `bin/camctl --backend hal inventory` requests AIDL characteristics directly.
+This command skips the capture core, sensor service stand-in, provider callback
+registration and camera open. During an iOS session read the matching rows from
+the current helper's initial enumeration. The helper adds the `oneios-camera: `
+log prefix. Never join rows from unrelated sessions or back ends.
+
+The command emits one ASCII line per assigned role. Its first word is
+`oneios-camera-v1`. Each remaining word is a `key=value` pair separated by
+whitespace. Missing values are `-`. Exit status 1 indicates an error or no
+assigned roles. On development hosts, only explicit `--backend test` returns
+synthetic records.
+
+| Field | Meaning |
+| --- | --- |
+| `role` | `wide` (1), `front` (2), `ultrawide` (3), `tele3` (4), `tele5` (5) |
+| `id_hex`, `parent_hex` | Lowercase hex of the UTF-8 camera IDs. An absent parent means the camera is listed directly. |
+| `facing`, `logical` | `front` or `back`, and 1 for a declared logical multi-camera, otherwise 0 |
+| `orientation` | Sensor mount in clockwise degrees, including an explicitly reported 0 |
+| `still_w`, `still_h` | Largest even YUV output within the shared still lane, before trying simultaneous preview |
+| `min_focus_d` | Closest focus in diopters. A known fixed-focus lens reports 0. |
+| `equiv35_mm` | First advertised focal length times 43.27 mm divided by the sensor diagonal |
+| `pixel_um` | Physical width in micrometres divided by the full pixel-array width. Binned outputs may have a different effective pitch. |
+| `focal_mm`, `aperture` | First advertised focal length in millimetres and smallest advertised positive f-number |
+
+Host tests check framing, an escaped physical ID and parent, missing values,
+fixed focus, zero-degree orientation, aperture selection, full-array versus
+cropped pitch, the still-lane ceiling, and rejection of implicit test data.
+Confirm the staged records against actual hardware before claiming a new device.
+
 ## Fixes
 
 The native socket regression originally sent a 4000×3000 still limit on a live lens

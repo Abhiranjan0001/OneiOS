@@ -15,6 +15,32 @@ use xh_core::virtio::testing::{self, Driver, GuestRam, RING_BYTES};
 
 const HELPER: &str = env!("CARGO_BIN_EXE_oneios-camera");
 
+#[test]
+fn inventory_stdout_contains_only_assigned_lenses_and_requires_explicit_mock() {
+    let camctl = env!("CARGO_BIN_EXE_camctl");
+    let run = |backend| std::process::Command::new(camctl).args(["--backend", backend, "inventory"]).output().unwrap();
+    let out = run("test");
+    assert!(out.status.success());
+    let body = std::str::from_utf8(&out.stdout).unwrap();
+    let roles: Vec<_> = body
+        .lines()
+        .map(|line| {
+            assert_eq!(line.split_ascii_whitespace().count(), 14);
+            let fields = line.strip_prefix("oneios-camera-v1 role=").unwrap();
+            assert!(fields.contains(" still_w=4000 still_h=3000 "));
+            fields.split_once(' ').unwrap().0
+        })
+        .collect();
+    assert_eq!(roles, ["wide", "front", "ultrawide", "tele3", "tele5"]);
+    let unknown = run("unsupported");
+    assert!(!unknown.status.success() && unknown.stdout.is_empty());
+    #[cfg(not(target_os = "android"))]
+    {
+        let auto = run("auto");
+        assert!(!auto.status.success() && auto.stdout.is_empty());
+    }
+}
+
 fn nap(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }

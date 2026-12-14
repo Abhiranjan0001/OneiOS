@@ -201,6 +201,16 @@ session's cgroup). It opens no input device, asks for no realtime class or nice 
 and never blocks xnuhost: commands to it are non-blocking sends, a full socket drops a frame note, not a frame.
 SIGKILL is enough for xnuhost; for the HAL see "In a session", point 4.
 
+## Native profile inventory
+
+With iOS stopped, `bin/camctl --backend auto inventory` writes a
+[oneios-camera-v1 record](../../../docs/port-handoff/rear-hal.md#lens-inventory)
+for every assigned lens. The direct `--backend hal inventory` path can reveal physical
+lenses that One UI's NDK enumeration omits. Neither command opens a capture stream,
+claims a provider callback, stops Android services or adjusts the torch. During a live
+session use the matching rows in the current helper's startup log. The helper reports the
+same inventory it uses for role routing.
+
 ## On the phone: camctl (root, One UI running)
 
 ```sh

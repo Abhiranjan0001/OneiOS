@@ -256,20 +256,22 @@ impl Backend for FallbackBackend {
 
 #[cfg(target_os = "android")]
 fn auto_backend() -> Box<dyn Backend> {
+    auto_with_hal(Box::new(crate::backend_hal::HalBackend::default()))
+}
+
+#[cfg(target_os = "android")]
+fn auto_with_hal(hal: Box<dyn Backend>) -> Box<dyn Backend> {
     // With Android's framework running, prefer Camera2 NDK (cameraserver tracks clients and works on both AIDL
     // and HIDL devices) and fall back to direct AIDL ICameraProvider HAL if cameraserver denies access.
     // In a takeover session (system_server stopped), prefer direct AIDL HAL and fall back to NDK if the device
     // exposes only a HIDL camera provider while cameraserver is still up.
     if system_server_running() {
-        Box::new(FallbackBackend::new(
-            Box::new(crate::backend_ndk::NdkBackend::default()),
-            Box::new(crate::backend_hal::HalBackend::default()),
-        ))
+        Box::new(FallbackBackend::new(Box::new(crate::backend_ndk::NdkBackend::default()), hal))
     } else {
         // In takeover mode, only fall back from AIDL HAL to Camera2 NDK if cameraserver is actually running
         // (e.g. a HIDL-only device where cameraserver stayed up); never stall on a stopped cameraserver.
         Box::new(FallbackBackend::with_gate(
-            Box::new(crate::backend_hal::HalBackend::default()),
+            hal,
             Box::new(crate::backend_ndk::NdkBackend::default()),
             Box::new(cameraserver_running),
         ))
@@ -279,6 +281,28 @@ fn auto_backend() -> Box<dyn Backend> {
 #[cfg(not(target_os = "android"))]
 fn auto_backend() -> Box<dyn Backend> {
     Box::new(TestBackend::default())
+}
+
+fn enumerate(backend: &mut dyn Backend) -> Result<Vec<CamInfo>, i32> {
+    let mut cameras = backend.list(CAM_MAX_LIST)?;
+    cameras.truncate(CAM_MAX_LIST);
+    assign_roles(&mut cameras);
+    Ok(cameras)
+}
+
+/// Enumerate without attaching a streaming core, allocating a ring, claiming provider
+/// callbacks, changing Android service state or owning a torch.
+pub(crate) fn inventory(name: &str) -> Result<Vec<CamInfo>, i32> {
+    let mut backend: Box<dyn Backend> = match name {
+        #[cfg(target_os = "android")]
+        "auto" => auto_with_hal(Box::new(crate::backend_hal::HalBackend::default().for_inventory())),
+        #[cfg(target_os = "android")]
+        "hal" => Box::new(crate::backend_hal::HalBackend::default().for_inventory()),
+        // A host's default backend is synthetic. Require explicit opt-in for test records.
+        "test" | "ndk" => backend_by_name(Some(name)).ok_or(libc::ENODEV)?,
+        _ => return Err(libc::ENODEV),
+    };
+    enumerate(&mut *backend)
 }
 
 pub(crate) fn process_cmdline_matches(cmdline: &[u8], expected: &[u8]) -> bool {
@@ -537,10 +561,7 @@ impl Core {
 
     /// Lists the cameras and gives them their roles. The count, or the back end's errno.
     pub fn list(&mut self) -> Result<usize, i32> {
-        let mut cameras = self.backend.list(CAM_MAX_LIST)?;
-        cameras.truncate(CAM_MAX_LIST);
-        assign_roles(&mut cameras);
-        self.cameras = cameras;
+        self.cameras = enumerate(&mut *self.backend)?;
         Ok(self.cameras.len())
     }
 
@@ -826,6 +847,7 @@ impl Backend for TestBackend {
                 let mut c = CamInfo {
                     facing,
                     orientation,
+                    orientation_known: true,
                     flash_available: facing == OC_FACING_BACK,
                     flash_max_level: if facing == OC_FACING_BACK { 5 } else { 0 },
                     flash_default_level: if facing == OC_FACING_BACK { 3 } else { 0 },

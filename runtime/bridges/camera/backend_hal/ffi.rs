@@ -1084,6 +1084,7 @@ type ConfigureErr = (Option<CallFailure>, &'static str);
 #[derive(Default)]
 pub struct HalBackend {
     ready: bool,
+    inventory_only: bool,
     device_class: usize,
     session_class: usize,
     provider: usize,
@@ -1111,6 +1112,11 @@ pub struct HalBackend {
 }
 
 impl HalBackend {
+    pub(crate) fn for_inventory(mut self) -> Self {
+        self.inventory_only = true;
+        self
+    }
+
     fn init(&mut self) -> Result<(), i32> {
         if self.ready {
             return Ok(());
@@ -1185,13 +1191,17 @@ impl HalBackend {
                 return Err(libc::ENOMEM);
             }
             vintf(callback); // a vendor process may call it only with this
-                             // Register the ISensorManager stand-in (and stop any lingering cameraserver without system_server)
-                             // BEFORE opening any camera so Samsung's provider never blocks inside configureStreams or open.
-            stand_in_sensor_manager(check, vintf);
+                             // A captured session needs the sensor service before the provider opens a stream.
+                             // A metadata-only command must leave service and callback ownership alone.
+            if !self.inventory_only {
+                stand_in_sensor_manager(check, vintf);
+            }
             let mut provider_callback: *mut AIBinder = null_mut();
             // In takeover mode cameraserver is stopped (so its old provider callback is dead); register a live
             // no-op ICameraProviderCallback so vendor HAL status/torch callbacks never hit DEAD_OBJECT.
-            if !crate::core::cameraserver_running() || CAMERASERVER_STOPPED.load(Ordering::Relaxed) {
+            if !self.inventory_only
+                && (!crate::core::cameraserver_running() || CAMERASERVER_STOPPED.load(Ordering::Relaxed))
+            {
                 let pcb = AIBinder_new(provider_cb_class, null_mut());
                 if !pcb.is_null() {
                     vintf(pcb);
