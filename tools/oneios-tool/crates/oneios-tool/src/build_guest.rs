@@ -247,7 +247,7 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     let (runtime, legacy) = if settings.no_metal_rt { ("624bab3", true) } else { ("rt", false) };
     let out = settings.out.clone().unwrap_or_else(|| {
         root.join("out").join(oneios_common::guest_kit_dir(
-            if matches!(build, Build::B91034) { "iPhone18,2" } else { device.name() },
+            if matches!(build, Build::B91034) { build.device() } else { device.name() },
             build.id(),
             legacy,
         ))

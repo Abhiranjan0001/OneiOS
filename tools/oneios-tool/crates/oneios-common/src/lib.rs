@@ -95,7 +95,11 @@ pub fn atomic_write(path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
 /// product, so the Tab S9's `iPad17,3` kit never overwrites the iPhone's of the same build (each holds a Metal bundle
 /// whose `oneios-target` names its own guest). `legacy` appends `-legacy` for the 624bab3 bridge.
 pub fn guest_kit_dir(device: &str, build: &str, legacy: bool) -> String {
-    let stem = if device == "iPhone18,2" { String::new() } else { format!("{}-", device.to_ascii_lowercase()) };
+    let stem = if device == "iPhone18,2" || (device == "iPhone19,4" && build == "24B91034") {
+        String::new()
+    } else {
+        format!("{}-", device.to_ascii_lowercase())
+    };
     format!("guest-{stem}{build}{}", if legacy { "-legacy" } else { "" })
 }
 
@@ -105,6 +109,7 @@ mod guest_kit_dir_tests {
 
     #[test]
     fn one_folder_per_product() {
+        assert_eq!(guest_kit_dir("iPhone19,4", "24B91034", false), "guest-24B91034");
         assert_eq!(guest_kit_dir("iPhone18,2", "24A446", false), "guest-24A446");
         assert_eq!(guest_kit_dir("iPhone18,2", "24B156", true), "guest-24B156-legacy");
         assert_eq!(guest_kit_dir("iPad17,3", "24A446", false), "guest-ipad17,3-24A446");

@@ -158,7 +158,7 @@ jobs:
           set -euo pipefail
           if report=$(scripts/setup/ios-toolchain.sh 2>&1); then
             printf '%s\n' "$report"
-          elif [[ "$report" == "ios toolchain: missing: the iOS 27 stubs in "*" (scripts/setup/ios-toolchain.sh --tbd, after the image set is built)" ]]; then
+          elif [[ "$report" == "ios toolchain: missing: the iOS 27.2.1 (24B156) stubs in "*" (scripts/setup/ios-toolchain.sh --tbd, after the image set is built)" ]]; then
             printf '%s\n' "$report"
             echo "Using Xcode SDK stubs; this workflow has no guest image-set input."
           else
@@ -170,6 +170,7 @@ jobs:
         timeout-minutes: 120
         env:
           ONEIOS_METAL_TARGET: ${{ inputs.target }}
+          JOBS: "6"
         run: |
           set -euo pipefail
           cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
