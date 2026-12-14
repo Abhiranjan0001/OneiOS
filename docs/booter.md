@@ -1212,7 +1212,9 @@ store of a word in the shared trap page and, when the other side sleeps, a futex
   device default cleanly.
   When the host refuses a vCPU's placement mask (Qualcomm `core_ctl` has isolated that core: `EINVAL`), the vCPU
   is placed on its cluster's whole mask instead: `cpu: vCPU N on host CPUs 0x..: ... -> placed on the cluster mask
-  0x.. instead` (not separately confirmed on the phone).
+  0x.. instead`, and if that is refused too, on the CPUs of every vCPU of the plan (`... placed on the plan's CPUs
+  0x.. instead`). Each vCPU thread logs it; for the iOS threads (`tid != 0`) only the first one does (not confirmed
+  on the phone).
 - **Wakes only for a sleeper.** Each side says when it sleeps (`host_sleeping`, `task_sleeping` in the trap page) and
   the other side issues `FUTEX_WAKE` only then (`runtime/abi/src/stub.rs` has the rule and its barriers).
 - **`map-defer` (default 1).** `task_map` puts the map in the task's queue (up to 256) and returns. The queue goes with
