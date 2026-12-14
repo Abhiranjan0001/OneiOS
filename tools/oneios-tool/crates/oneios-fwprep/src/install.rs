@@ -351,6 +351,32 @@ pub fn install_v54_image(image: &Path, device_tree: &Path, root: &Path, ikernel:
     install_root(&root, ikernel, PHONE_V54_DEVICE, &tree, || Ok(system), Some(|| Ok(cryptex)), || {})
 }
 
+/// Restore only the stock iPhone OS cryptex into an empty private staging directory.
+/// The caller verifies the image pin and publishes it without touching the Data tree.
+pub fn extract_v54_os_cryptex(image: &Path, dest: &Path) -> Result<()> {
+    let dest = direct_path(dest)?;
+    if fs::read_dir(&dest).map_err(path_err("open", &dest))?.next().is_some() {
+        return Err(errorf!("{}: expected an empty cryptex directory", dest.display()));
+    }
+    let im = Image::open_plain(&staged_file(image)?)?;
+    extract(&im, "", &dest, install_options(&dest, false, IOS_CACHE_DIR), Some(&progress_bytes))
+        .map_err(|e| e.wrap("extracting the OS cryptex"))?;
+    patch_cache(&dest.join(IOS_CACHE_DIR)).map_err(|e| e.wrap("preparing the shared cache"))?;
+    Ok(())
+}
+
+/// Identify the firmware already installed in an ordinary root, independently of the input image.
+pub fn root_build(root: &Path) -> Result<String> {
+    let path = staged_file(&root.join("System/Library/CoreServices/SystemVersion.plist"))?;
+    let value = plist::Value::from_file(&path).map_err(|e| errorf!("{}: {e}", path.display()))?;
+    value
+        .as_dictionary()
+        .and_then(|d| d.get("ProductBuildVersion"))
+        .and_then(plist::Value::as_string)
+        .map(str::to_owned)
+        .ok_or_else(|| errorf!("{}: missing ProductBuildVersion", path.display()))
+}
+
 /// Open one volume at a time for the standalone installer, which may need an
 /// AEA decryption cache. The hosted set supplies already opened APFS images.
 fn install_root(
