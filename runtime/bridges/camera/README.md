@@ -211,6 +211,11 @@ claims a provider callback, stops Android services or adjusts the torch. During 
 session use the matching rows in the current helper's startup log. The helper reports the
 same inventory it uses for role routing.
 
+If a primary back end refuses an open, the helper checks the other back end's own
+role and facing. When available, that route supplies its physical ID, logical parent,
+orientation, preview, frame rate and still size, including after a later switch.
+A missing telephoto cannot silently turn into a wide capture labeled telephoto.
+
 ## On the phone: camctl (root, One UI running)
 
 ```sh

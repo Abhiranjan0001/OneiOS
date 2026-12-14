@@ -52,6 +52,16 @@ Confirm the staged records against actual hardware before claiming a new device.
 
 ## Fixes
 
+A host fixture exposed two fallback errors. After the primary denied access, a
+subsequent telephoto start reused primary ID 3 instead of secondary ID 6 behind
+parent 0. In another test a secondary listing only wide and front incorrectly
+acknowledged a 5× open. The bridge now selects a matching role and facing before
+negotiating the active camera's sizes, frame rate and orientation. A failed
+alternate open does not take over later starts. When a requested lens is absent
+from the alternate inventory, the original open error survives. This concerns
+Camera2 versus provider fallback. The iOS bridge's explicit choice of an available
+role on a phone with fewer lenses still reports the chosen role.
+
 The native socket regression originally sent a 4000×3000 still limit on a live lens
 change after the first lens acknowledged that size. With a lens advertising 4080×3060,
 1920×1080 and 1440×1080, the same-aspect selection then chose 1440×1080. Every

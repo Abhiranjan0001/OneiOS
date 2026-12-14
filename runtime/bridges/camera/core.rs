@@ -30,6 +30,14 @@ pub trait Backend: Send {
     fn name(&self) -> &'static str;
     /// The cameras, at most `max` (an errno on failure).
     fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32>;
+    /// Select a backend-local camera before negotiating sizes and controls. Only a fallback
+    /// backend may choose a second route after an open failed.
+    fn select_for_start(&mut self, listed: &CamInfo, previous_error: Option<i32>) -> Result<CamInfo, i32> {
+        match previous_error {
+            None => Ok(listed.clone()),
+            Some(err) => Err(err),
+        }
+    }
     /// Opens `camera` and streams `width` x `height` at `fps_lo`-`fps_hi` into `sink`.
     /// A failed start must leave no active capture. EOPNOTSUPP means the stream
     /// configuration was refused and one smaller, same-lens mode can be tried.
@@ -87,6 +95,7 @@ pub struct FallbackBackend {
     secondary: Box<dyn Backend>,
     allow_secondary: Box<dyn Fn() -> bool + Send>,
     use_secondary: bool,
+    secondary_opened: bool,
     secondary_cameras: Vec<CamInfo>,
 }
 
@@ -100,7 +109,14 @@ impl FallbackBackend {
         secondary: Box<dyn Backend>,
         allow_secondary: Box<dyn Fn() -> bool + Send>,
     ) -> Self {
-        Self { primary, secondary, allow_secondary, use_secondary: false, secondary_cameras: Vec::new() }
+        Self {
+            primary,
+            secondary,
+            allow_secondary,
+            use_secondary: false,
+            secondary_opened: false,
+            secondary_cameras: Vec::new(),
+        }
     }
 
     fn should_fallback_on_start(errno: i32) -> bool {
@@ -110,8 +126,12 @@ impl FallbackBackend {
     fn match_secondary(&self, camera: &CamInfo) -> Option<CamInfo> {
         self.secondary_cameras
             .iter()
-            .find(|c| c.role == camera.role && camera.role != Role::None && camera.role != Role::Other)
-            .or_else(|| self.secondary_cameras.iter().find(|c| c.facing == camera.facing))
+            .find(|c| {
+                c.facing == camera.facing
+                    && c.role == camera.role
+                    && (!matches!(camera.role, Role::None | Role::Other)
+                        || (c.id == camera.id && c.parent == camera.parent))
+            })
             .cloned()
     }
 }
@@ -127,6 +147,7 @@ impl Backend for FallbackBackend {
 
     fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
         self.secondary_cameras.clear();
+        self.secondary_opened = false;
         match self.primary.list(max) {
             Ok(cams) if !cams.is_empty() => {
                 self.use_secondary = false;
@@ -166,6 +187,40 @@ impl Backend for FallbackBackend {
         }
     }
 
+    fn select_for_start(&mut self, listed: &CamInfo, previous_error: Option<i32>) -> Result<CamInfo, i32> {
+        if let Some(err) = previous_error {
+            if self.use_secondary || !Self::should_fallback_on_start(err) || !(self.allow_secondary)() {
+                return Err(err);
+            }
+            if self.secondary_cameras.is_empty() {
+                self.secondary_cameras = enumerate(&mut *self.secondary).map_err(|_| err)?;
+            }
+            let target = self.match_secondary(listed).ok_or(err)?;
+            cam_log!(
+                "{}: start failed ({}); trying {} fallback for {}",
+                self.primary.name(),
+                strerror(err),
+                self.secondary.name(),
+                target.role.name()
+            );
+            self.use_secondary = true;
+            self.secondary_opened = false;
+            return Ok(target);
+        }
+        // If enumeration itself failed over, `listed` is already a secondary ID. After an
+        // open-time failover the guest still selects roles from the original list.
+        if self.use_secondary && !self.secondary_cameras.is_empty() {
+            if self.secondary_opened && (self.allow_secondary)() {
+                if let Some(target) = self.match_secondary(listed) {
+                    return Ok(target);
+                }
+            }
+            // The fallback failed, became unavailable, or lacks this lens. Try the primary.
+            self.use_secondary = false;
+        }
+        Ok(listed.clone())
+    }
+
     fn start(
         &mut self,
         camera: &CamInfo,
@@ -176,34 +231,11 @@ impl Backend for FallbackBackend {
         sink: Arc<dyn FrameSink>,
     ) -> Result<(), i32> {
         if self.use_secondary {
-            return self.secondary.start(camera, width, height, fps_lo, fps_hi, sink);
-        }
-        match self.primary.start(camera, width, height, fps_lo, fps_hi, Arc::clone(&sink)) {
-            Ok(()) => Ok(()),
-            Err(err) if Self::should_fallback_on_start(err) && (self.allow_secondary)() => {
-                cam_log!(
-                    "{}: start failed ({}); trying {} fallback",
-                    self.primary.name(),
-                    strerror(err),
-                    self.secondary.name()
-                );
-                let mut cams = match self.secondary.list(CAM_MAX_LIST) {
-                    Ok(c) if !c.is_empty() => c,
-                    _ => return Err(err),
-                };
-                cams.truncate(CAM_MAX_LIST);
-                assign_roles(&mut cams);
-                self.secondary_cameras = cams;
-                let Some(sec_cam) = self.match_secondary(camera) else {
-                    return Err(err);
-                };
-                let (w, h) = sec_cam.pick_size(width, height).unwrap_or((width, height));
-                let (lo, hi) = sec_cam.pick_fps(fps_hi).unwrap_or((fps_lo, fps_hi));
-                self.secondary.start(&sec_cam, w, h, lo, hi, sink)?;
-                self.use_secondary = true;
-                Ok(())
-            }
-            Err(err) => Err(err),
+            let result = self.secondary.start(camera, width, height, fps_lo, fps_hi, sink);
+            self.secondary_opened = result.is_ok();
+            result
+        } else {
+            self.primary.start(camera, width, height, fps_lo, fps_hi, sink)
         }
     }
 
@@ -238,7 +270,13 @@ impl Backend for FallbackBackend {
 
     fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
         if self.use_secondary {
-            let target = self.match_secondary(camera).unwrap_or_else(|| camera.clone());
+            // A torch can use another rear flash even when it cannot supply the requested lens.
+            let target = self
+                .match_secondary(camera)
+                .or_else(|| {
+                    self.secondary_cameras.iter().find(|c| c.facing == camera.facing && c.flash_available).cloned()
+                })
+                .unwrap_or_else(|| camera.clone());
             self.secondary.set_torch(&target, level_milli)
         } else {
             self.primary.set_torch(camera, level_milli)
@@ -480,7 +518,7 @@ pub struct Core {
     stream: Arc<Stream>,
     cameras: Vec<CamInfo>,
     running: bool,
-    camera: Option<usize>,
+    camera: Option<CamInfo>,
     width: i32,
     height: i32,
     fps: i32,
@@ -616,7 +654,23 @@ impl Core {
             self.stop();
         }
         let fps = if fps == 0 { 30 } else { fps };
-        let camera = self.cameras.get(index).ok_or(libc::ENODEV)?.clone();
+        let camera = self.backend.select_for_start(self.cameras.get(index).ok_or(libc::ENODEV)?, None)?;
+        if let Err(err) = self.open_camera(camera, width, height, fps, still) {
+            let alternate = self.backend.select_for_start(&self.cameras[index], Some(err))?;
+            return self.open_camera(alternate, width, height, fps, still);
+        }
+        Ok(())
+    }
+
+    fn open_camera(
+        &mut self,
+        camera: CamInfo,
+        width: i32,
+        height: i32,
+        fps: i32,
+        still: Option<(i32, i32)>,
+    ) -> Result<(), i32> {
+        (self.camera, self.width, self.height, self.fps) = (None, 0, 0, 0);
         let Some((w, h)) = camera.pick_size(width, height) else {
             cam_log!("camera {} has no picture size within {}x{}", camera.id, OC_MAX_WIDTH, OC_MAX_HEIGHT);
             return Err(libc::ENOENT);
@@ -624,7 +678,6 @@ impl Core {
         let still_picked = still.and_then(|(sw, sh)| camera.pick_still_size(sw, sh));
         self.backend.set_still(still_picked);
         let (lo, hi) = camera.pick_fps(fps).unwrap_or((fps, fps));
-        (self.camera, self.width, self.height, self.fps) = (None, 0, 0, 0);
         {
             let mut s = self.stream.lock();
             (s.role, s.orientation, s.fps) = (camera.role, camera.orientation as u32, hi as u32);
@@ -651,7 +704,7 @@ impl Core {
             self.running = false;
             return Err(e);
         }
-        (self.camera, self.width, self.height, self.fps) = (Some(index), w, h, hi);
+        (self.width, self.height, self.fps) = (w, h, hi);
         if let Some((sw, sh)) = self.backend.still_size() {
             cam_log!(
                 "{name}: camera {} ({}) {w}x{h} at {lo}-{hi} fps (still {sw}x{sh})",
@@ -661,6 +714,7 @@ impl Core {
         } else {
             cam_log!("{name}: camera {} ({}) {w}x{h} at {lo}-{hi} fps", camera.id, camera.role.name());
         }
+        self.camera = Some(camera);
         let _ = io::Write::flush(&mut io::stderr());
         Ok(())
     }
@@ -746,7 +800,7 @@ impl Core {
 
     /// The running (or last) stream's camera.
     pub fn camera(&self) -> Option<&CamInfo> {
-        self.camera.map(|i| &self.cameras[i])
+        self.camera.as_ref()
     }
 
     pub fn width(&self) -> i32 {
@@ -1192,6 +1246,69 @@ mod tests {
     }
 
     #[test]
+    fn fallback_uses_its_own_physical_id_geometry_and_still_size_after_switch() {
+        #[derive(Default)]
+        struct Inventory {
+            secondary: bool,
+            opened: Arc<Mutex<Vec<(String, String)>>>,
+            still: Option<(i32, i32)>,
+        }
+        impl Backend for Inventory {
+            fn name(&self) -> &'static str {
+                if self.secondary {
+                    "secondary"
+                } else {
+                    "primary"
+                }
+            }
+            fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+                let mut cameras = TestBackend::default().list(max)?;
+                if self.secondary {
+                    cameras.retain(|c| c.id != "4");
+                    let tele = cameras.iter_mut().find(|c| c.id == "3").unwrap();
+                    tele.id = "6".into();
+                    tele.parent = "0".into();
+                    tele.sizes = vec![(4080, 3060), (1440, 1080), (1280, 720)];
+                    tele.fps = vec![(24, 24)];
+                    tele.orientation = 270;
+                }
+                Ok(cameras)
+            }
+            fn start(&mut self, c: &CamInfo, _: i32, _: i32, _: i32, _: i32, _: Arc<dyn FrameSink>) -> Result<(), i32> {
+                if !self.secondary {
+                    return Err(libc::EACCES);
+                }
+                self.opened.lock().unwrap().push((c.id.clone(), c.parent.clone()));
+                Ok(())
+            }
+            fn stop(&mut self) {}
+            fn set_still(&mut self, size: Option<(i32, i32)>) {
+                self.still = size;
+            }
+            fn still_size(&self) -> Option<(i32, i32)> {
+                self.still
+            }
+        }
+        let secondary = Inventory { secondary: true, ..Inventory::default() };
+        let opened = Arc::clone(&secondary.opened);
+        let fb = FallbackBackend::new(Box::new(Inventory::default()), Box::new(secondary));
+        let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+        core.list().unwrap();
+        let (wide, tele3, tele5) =
+            (core.find("wide").unwrap(), core.find("tele3").unwrap(), core.find("tele5").unwrap());
+        core.start(wide, 1920, 1080, 30).unwrap();
+        core.start_with_still(tele3, 1920, 1080, 30, Some((4096, 3072))).unwrap();
+        assert_eq!(opened.lock().unwrap().as_slice(), &[("0".into(), "".into()), ("6".into(), "0".into())]);
+        assert_eq!(core.camera().unwrap().id, "6");
+        assert_eq!((core.width(), core.height(), core.fps()), (1280, 720, 24));
+        assert_eq!(core.stream.lock().orientation, 270);
+        assert_eq!(core.still_size(), Some((4080, 3060)));
+        // An unavailable lens must never resolve to a different rear sensor and report tele5.
+        assert_eq!(core.start(tele5, 1920, 1080, 30), Err(libc::EACCES));
+        assert_eq!(opened.lock().unwrap().len(), 2);
+    }
+
+    #[test]
     fn fallback_backend_handles_hal_or_ndk_unavailability() {
         struct StubBackend {
             name: &'static str,
@@ -1251,6 +1368,45 @@ mod tests {
         assert_eq!(core.backend_name(), "hal");
         assert!(s_started.load(Ordering::Acquire));
         core.stop();
+
+        // The secondary lists a wide and front only. A shared facing is no proof of a telephoto.
+        let s_started = Arc::new(AtomicBool::new(false));
+        let fb = FallbackBackend::new(
+            Box::new(StubBackend {
+                name: "ndk",
+                list_res: Ok(5),
+                start_err: Some(libc::EACCES),
+                started: Arc::new(AtomicBool::new(false)),
+            }),
+            Box::new(StubBackend { name: "hal", list_res: Ok(2), start_err: None, started: Arc::clone(&s_started) }),
+        );
+        let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+        assert_eq!(core.list(), Ok(5));
+        assert_eq!(core.start(core.find("tele5").unwrap(), 1920, 1080, 30), Err(libc::EACCES));
+        assert!(!s_started.load(Ordering::Acquire));
+
+        // A failed fallback must not take over future opens from the primary.
+        let fb = FallbackBackend::new(
+            Box::new(StubBackend {
+                name: "ndk",
+                list_res: Ok(2),
+                start_err: Some(libc::EACCES),
+                started: Arc::new(AtomicBool::new(false)),
+            }),
+            Box::new(StubBackend {
+                name: "hal",
+                list_res: Ok(2),
+                start_err: Some(libc::EIO),
+                started: Arc::new(AtomicBool::new(false)),
+            }),
+        );
+        let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+        core.list().unwrap();
+        assert_eq!(core.start(core.find("wide").unwrap(), 1920, 1080, 30), Err(libc::EIO));
+        let front = core.find("front").unwrap();
+        let selected = core.backend.select_for_start(&core.cameras[front], None).unwrap();
+        assert_eq!(selected.role, Role::Front);
+        assert_eq!(core.backend_name(), "ndk");
 
         // Case 3: Primary start() returns EOPNOTSUPP -> must NOT switch backends (stays on primary for mode retry).
         let p_started = Arc::new(AtomicBool::new(false));
