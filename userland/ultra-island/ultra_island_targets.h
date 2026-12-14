@@ -137,4 +137,26 @@ static BOOL islandNeedsStock(OneiOSIslandContent content, BOOL hasElement, BOOL 
         (content == IslandUnknown && hasElement);
 }
 
+/* 24B156 reads the model alpha back after a transition. Clamping it to zero in
+ * Off made the same transition start again at each preference validation. A
+ * transparent mask on just this view leaves SpringBoard's value untouched.
+ * Never replace a UIKit or Core Animation mask belonging to the system. */
+static UIView *islandUpdateOffMask(UIView *view, UIView *owned, BOOL hide)
+{
+    if (owned && view.maskView == owned) {
+        if (hide)
+            return owned;
+        view.maskView = nil;
+    } else if (hide && !view.maskView && !view.layer.mask) {
+        UIView *clear = [UIView new];
+        clear.frame = CGRectMake(0, 0, 1, 1);
+        clear.opaque = NO;
+        clear.userInteractionEnabled = NO;
+        clear.alpha = 0;
+        view.maskView = clear;
+        return clear;
+    }
+    return nil;
+}
+
 #endif

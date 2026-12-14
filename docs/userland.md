@@ -147,6 +147,17 @@ CA_HEARTBEAT_RATE, MediaToolbox recorder and activation data ark (each works aro
 piece, or edits a file of the OS volume; the first boot's log decides which return); the Mi A3 shared-cache
 lowering and PAC stripping (the S24 Ultra has PAC: board note of 2026-11-10).
 
+### Ultra Dynamic Island on native iKernel
+
+On supported Galaxy Ultra profiles with 24B156, the [SpringBoard tweak](../userland/ultra-island/README.md)
+applies the companion's settings to the two sensor covers and optional primary view. Off hides idle
+content with a transparent mask so SpringBoard can complete opacity transitions. Privacy indicators
+always keep stock presentation. Live Activities expand unless the user disables expansion. Punch Dot
+changes compact geometry and Standard restores the stock layout.
+
+[S24 Ultra boot 40](port-handoff/island-boot39.md#boot-40-on-s24-ultra) confirmed discovery of both
+covers and exposed repeated opacity updates after charging dismissal. The mask fix is host-tested only.
+
 ## 4. Daemons: keep, idle, replace, disable (`userland/config/daemons.toml`)
 
 The file holds every label with its reason; `roottweak daemons` prints it. Summary:

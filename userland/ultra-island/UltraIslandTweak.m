@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #import <Foundation/Foundation.h>
+#import <QuartzCore/CALayer.h>
 #import <UIKit/UIKit.h>
 #import <notify.h>
 #import <objc/runtime.h>
@@ -24,7 +25,6 @@ static const char *const kOneiOSIslandAppliedName = "org.oneios.island.applied";
 
 typedef void (*RectSetter)(UIView *, SEL, CGRect);
 typedef void (*CenterSetter)(UIView *, SEL, CGPoint);
-typedef void (*AlphaSetter)(UIView *, SEL, CGFloat);
 typedef void (*ObjectSetter)(id, SEL, id);
 typedef void (*LayoutMethod)(id, SEL);
 
@@ -38,10 +38,9 @@ typedef void (*LayoutMethod)(id, SEL);
 
 @interface OneiOSIslandState : NSObject
 @property(nonatomic) CGRect stockFrame;
-@property(nonatomic) CGFloat stockAlpha;
 @property(nonatomic) NSUInteger settingFrame;
 @property(nonatomic) BOOL compactFrame;
-@property(nonatomic) BOOL hiddenAlpha;
+@property(nonatomic, strong) UIView *offMask;
 @property(nonatomic) BOOL curtain;
 @property(nonatomic, weak) UIViewController *controller;
 @end
@@ -51,10 +50,8 @@ typedef void (*LayoutMethod)(id, SEL);
 
 static RectSetter originalFrame;
 static RectSetter originalCurtainFrame;
-static AlphaSetter originalCurtainAlpha;
 static RectSetter originalBounds;
 static CenterSetter originalCenter;
-static AlphaSetter originalAlpha;
 static ObjectSetter originalElement;
 static ObjectSetter originalCurtainUpdate;
 static LayoutMethod originalLayout;
@@ -99,7 +96,6 @@ static OneiOSIslandState *track(UIView *view, UIViewController *controller, BOOL
     if (!state) {
         state = [OneiOSIslandState new];
         state.stockFrame = view.frame;
-        state.stockAlpha = view.alpha;
         state.curtain = curtain;
         objc_setAssociatedObject(view, &stateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
@@ -112,7 +108,9 @@ static ultra_island_layout layoutFor(UIView *view, OneiOSIslandState *state)
 {
     CGRect stock = state.stockFrame;
     ultra_island_rect local = {stock.origin.x, stock.origin.y, stock.size.width, stock.size.height};
-    ultra_island_layout stockLayout = {local, state.stockAlpha};
+    // Geometry's alpha is a visibility multiplier. SpringBoard owns the actual
+    // alpha, including a transition that starts at zero while the pill is idle.
+    ultra_island_layout stockLayout = {local, 1.0};
     UIViewController *controller = state.controller;
     if (!controller || preferences.mode == ULTRA_ISLAND_STANDARD)
         return stockLayout;
@@ -139,14 +137,14 @@ static ultra_island_layout layoutFor(UIView *view, OneiOSIslandState *state)
     CGRect viewport = space.bounds;
     if (preferences.mode == ULTRA_ISLAND_OFF)
         return ultra_island_compute(viewport.size.width, viewport.size.height,
-            local, state.stockAlpha, active, preferences);
+            local, 1.0, active, preferences);
     if (!parent || !view.window || !CGAffineTransformIsIdentity(view.transform))
         return stockLayout;
     CGRect inWindow = CGRectOffset([parent convertRect:stock toCoordinateSpace:space],
         -CGRectGetMinX(viewport), -CGRectGetMinY(viewport));
     ultra_island_rect input = {inWindow.origin.x, inWindow.origin.y, inWindow.size.width, inWindow.size.height};
     ultra_island_layout result = ultra_island_compute(viewport.size.width, viewport.size.height,
-        input, state.stockAlpha, active, preferences);
+        input, 1.0, active, preferences);
     CGRect modified = CGRectMake(result.frame.x, result.frame.y, result.frame.width, result.frame.height);
     if (CGRectEqualToRect(inWindow, modified))
         return (ultra_island_layout){local, result.alpha};
@@ -183,22 +181,15 @@ static void apply(UIView *view, OneiOSIslandState *state)
     ultra_island_layout layout = layoutFor(view, state);
     CGRect frame = layoutFrame(layout);
     BOOL compact = !CGRectEqualToRect(frame, state.stockFrame);
-    BOOL hidden = layout.alpha != state.stockAlpha;
-    BOOL changed = NO;
+    BOOL hide = layout.alpha == 0;
     state.settingFrame++;
     if ((compact || state.compactFrame) && !CGRectEqualToRect(view.frame, frame)) {
         (state.curtain ? originalCurtainFrame : originalFrame)(view, @selector(setFrame:), frame);
-        changed = YES;
-    }
-    if ((hidden || state.hiddenAlpha) && view.alpha != layout.alpha) {
-        (state.curtain ? originalCurtainAlpha : originalAlpha)(view, @selector(setAlpha:), layout.alpha);
-        changed = YES;
-    }
-    state.compactFrame = compact;
-    state.hiddenAlpha = hidden;
-    if (changed) {
         [view setNeedsLayout];
     }
+    state.compactFrame = compact;
+    if (hide || state.offMask)
+        state.offMask = islandUpdateOffMask(view, state.offMask, hide);
     reportFrame(view, state);
     state.settingFrame--;
 }
@@ -229,7 +220,7 @@ static void setCurtainFrame(UIView *view, SEL cmd, CGRect frame)
     // Neither is a container, and the high-level curtain can live in a second window.
     OneiOSIslandState *state = layoutController ? track(view, layoutController, YES) : stateFor(view);
     adjustFrame(view, cmd, frame, originalCurtainFrame, state);
-    if (state && (preferences.mode == ULTRA_ISLAND_OFF || state.hiddenAlpha))
+    if (state && (preferences.mode == ULTRA_ISLAND_OFF || state.offMask))
         apply(view, state);
 }
 
@@ -290,28 +281,6 @@ static void setBounds(UIView *view, SEL cmd, CGRect bounds)
     state.settingFrame--;
 }
 
-static void adjustAlpha(UIView *view, SEL cmd, CGFloat alpha, AlphaSetter setter)
-{
-    OneiOSIslandState *state = stateFor(view);
-    if (state && !state.settingFrame) {
-        state.stockAlpha = alpha;
-        if (preferences.mode == ULTRA_ISLAND_OFF)
-            alpha = layoutFor(view, state).alpha;
-        state.hiddenAlpha = alpha != state.stockAlpha;
-    }
-    setter(view, cmd, alpha);
-}
-
-static void setAlpha(UIView *view, SEL cmd, CGFloat alpha)
-{
-    adjustAlpha(view, cmd, alpha, originalAlpha);
-}
-
-static void setCurtainAlpha(UIView *view, SEL cmd, CGFloat alpha)
-{
-    adjustAlpha(view, cmd, alpha, originalCurtainAlpha);
-}
-
 static void setElement(UIView *view, SEL cmd, id element)
 {
     OneiOSIslandState *state = stateFor(view);
@@ -357,11 +326,11 @@ static NSUInteger syncAperture(UIViewController *controller)
         ++count;
         if (pendingStamp) {
             if (preferences.mode == ULTRA_ISLAND_OFF)
-                applied &= view.alpha == 0;
+                applied &= state.offMask && view.maskView == state.offMask;
             else if (preferences.mode == ULTRA_ISLAND_PUNCH_DOT)
                 applied &= state.compactFrame && !CGRectEqualToRect(view.frame, state.stockFrame);
             else
-                applied &= !state.compactFrame && !state.hiddenAlpha;
+                applied &= !state.compactFrame && !state.offMask;
         }
     }
     // A successful send only means the datagram was queued. Acknowledge this
@@ -523,24 +492,21 @@ static void installHooks(void)
     SEL frameSelector = @selector(setFrame:);
     SEL boundsSelector = @selector(setBounds:);
     SEL centerSelector = @selector(setCenter:);
-    SEL alphaSelector = @selector(setAlpha:);
     SEL elementSelector = @selector(setElementViewController:);
     Method update = checkedMethod(controller, updateSelector, @encode(void), @encode(id));
     Method layout = checkedMethod(controller, layoutSelector, @encode(void), NULL);
     Method frame = checkedMethod(container, frameSelector, @encode(void), @encode(CGRect));
     Method curtainFrame = checkedMethod(curtain, frameSelector, @encode(void), @encode(CGRect));
-    Method curtainAlpha = checkedMethod(curtain, alphaSelector, @encode(void), @encode(CGFloat));
     Method bounds = checkedMethod(container, boundsSelector, @encode(void), @encode(CGRect));
     Method center = checkedMethod(container, centerSelector, @encode(void), @encode(CGPoint));
-    Method alpha = checkedMethod(container, alphaSelector, @encode(void), @encode(CGFloat));
     Method element = checkedMethod(container, elementSelector, @encode(void), @encode(id));
     Method current = checkedMethod(container, @selector(elementViewController), @encode(id), NULL);
     Method outgoing = checkedMethod(container, @selector(outgoingElementViewController), @encode(id), NULL);
-    if (!targets.primary || !layout || !frame || !bounds || !alpha || !element || !current || !outgoing) {
+    if (!targets.primary || !layout || !frame || !bounds || !element || !current || !outgoing) {
         NSLog(@"oneios-island: SpringBoard aperture ABI unavailable (container=%d controller=%d "
-              @"primary=%d layout=%d frame=%d bounds=%d alpha=%d element=%d current=%d outgoing=%d)",
+              @"primary=%d layout=%d frame=%d bounds=%d element=%d current=%d outgoing=%d)",
             container != Nil, controller != Nil, targets.primary != NULL, layout != NULL, frame != NULL,
-            bounds != NULL, alpha != NULL, element != NULL, current != NULL, outgoing != NULL);
+            bounds != NULL, element != NULL, current != NULL, outgoing != NULL);
         return;
     }
 
@@ -549,14 +515,11 @@ static void installHooks(void)
     originalLayout = (LayoutMethod)method_getImplementation(layout);
     originalFrame = (RectSetter)method_getImplementation(frame);
     originalBounds = (RectSetter)method_getImplementation(bounds);
-    originalAlpha = (AlphaSetter)method_getImplementation(alpha);
     originalElement = (ObjectSetter)method_getImplementation(element);
     controllers = [NSHashTable weakObjectsHashTable];
-    if (curtainFrame && curtainAlpha && [curtain isSubclassOfClass:UIView.class]) {
+    if (curtainFrame && [curtain isSubclassOfClass:UIView.class]) {
         originalCurtainFrame = (RectSetter)method_getImplementation(curtainFrame);
-        originalCurtainAlpha = (AlphaSetter)method_getImplementation(curtainAlpha);
         installMethod(curtain, frameSelector, curtainFrame, (IMP)setCurtainFrame);
-        installMethod(curtain, alphaSelector, curtainAlpha, (IMP)setCurtainAlpha);
     }
     if (update) {
         originalCurtainUpdate = (ObjectSetter)method_getImplementation(update);
@@ -569,7 +532,6 @@ static void installHooks(void)
     installMethod(controller, layoutSelector, layout, (IMP)willLayout);
     installMethod(container, frameSelector, frame, (IMP)setFrame);
     installMethod(container, boundsSelector, bounds, (IMP)setBounds);
-    installMethod(container, alphaSelector, alpha, (IMP)setAlpha);
     if (!originalCurtainUpdate)
         installMethod(container, elementSelector, element, (IMP)setElement);
 

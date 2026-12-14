@@ -17,9 +17,14 @@ The controller owns `_magiciansCurtainView` and `_highLevelMagiciansCurtainView`
 different windows. The primary container can be absent or replaced. Type-checked lookups in
 `ultra_island_targets.h` resolve each independently. The tweak applies the settings after host layout
 and after `_handleCurtainUpdatesFromPreferences:`, which also runs during SpringBoard preference
-updates that do not resize the window. It tracks stock frame, bounds, center and alpha assignments.
-A former primary returns to stock when it becomes a secondary. The tweak never alters window or
-indicator portal visibility, hit tests or gesture recognizers.
+updates that do not resize the window. It tracks stock frame, bounds and center assignments.
+A former primary returns to stock when it becomes a secondary.
+
+SpringBoard owns each view's alpha. Off uses a transparent mask on each idle cover and primary so
+SpringBoard can read back the opacity it requested. Repeated updates reuse the mask. Leaving Off,
+showing a privacy indicator or expanding an activity removes only the tweak's own mask. A preexisting
+UIKit or Core Animation mask takes precedence. In that case the view may remain visible and the tweak
+withholds the Off acknowledgement. The tweak leaves windows, indicator portals and gestures alone.
 
 The stack's element descriptions determine whether an activity is visible. The indicator container
 description takes priority and keeps stock presentation even with `hideActive`. Before the first stack
@@ -52,7 +57,7 @@ Run these commands from the checkout root on Linux with Clang, the GNU Objective
 headers, and Swift 6. If Clang already finds the Objective-C headers, omit `-idirafter`.
 
 ```sh
-D=out/boot40-island
+D=out/boot41-island
 U=userland/ultra-island
 M=userland/OneiOSApp/OneiOS/Models
 mkdir -p "$D"
@@ -67,5 +72,6 @@ swiftc -swift-version 6 "$M/TelemetryModel.swift" "$M/IslandSettings.swift" \
 "$D/test-settings"
 ```
 
-The [boot 39 handoff](../../docs/port-handoff/island-boot39.md) records the local compiler include path,
-guest build, signed artifacts and phone checks. The updated pair is **host-tested, not booted**.
+The [handoff](../../docs/port-handoff/island-boot39.md) records the local compiler include path,
+guest build, signed artifacts and phone checks. Boot 40 found two attached views on S24 Ultra.
+The Off mask fix is **host-tested, not booted**.

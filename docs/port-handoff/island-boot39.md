@@ -65,19 +65,60 @@ Both signed arm64e binaries passed. A second check against stubs freshly generat
 resolved all 83 tweak imports and 164 app imports. The build log, checks and `sha256` file stay
 under `out/boot40-island/`.
 
+## Boot 40 on S24 Ultra
+
+The [discovery and companion changes](https://github.com/akshaynexus/OneiOS/commit/471505b4)
+reached the phone. In `out/session-logs/2026-12-14/boot40/ui2/ioslog.txt` the initial Off reload
+had `hideActive=0 views=2 plist=ok` and installation had `curtain=1 notify=0 socket=1 stack=1 covers=1`.
+After the charging element disappeared at 13:40:41.73, the log recorded 81,054 more lines for the same
+`System Aperture inactive content update` alpha property through 13:41:54.76. These count backlight
+assertion messages, including acquisitions and cancellations. Boot 39's `native-fresh/ioslog.txt`
+had two such lines in total. In boot 40's `live.log` the swap count advanced from 82 to 98 over 56.85 s.
+
+In 24B156 the transition check reads back the view's alpha to compare it with the requested value.
+Ending a backlight assertion triggers another preferences check. The Off setter forced the value
+back to zero each time, so a nonzero target could never settle. The new tweak leaves both alpha
+setters alone. Off installs a transparent mask once per eligible view. Existing UIKit and layer
+masks take precedence, so an already masked view can stay visible without an Off acknowledgement.
+
+## Off mode host replay
+
+The old setter in `out/boot41-island/replay-old.m` read back zero after all 128 requests for alpha 1.
+With the new helper the same 128 checks required one alpha transition and one mask assignment per
+cover and primary. The Objective-C fixture passed normally and with ASan and UBSan. It also checked
+fractional opacity, masks owned by other code, activity expansion, privacy priority and Standard.
+All six geometry tests and the Swift settings and socket checks passed. The fixtures do not render UIKit.
+
+```sh
+T=tools/oneios-tool/target/debug/oneios-tool
+D=out/boot41-island
+$T build ikernel guest --src out/ikernel-cache/src/3bf37771725b \
+  --guest-parts ultra-island --out "$D"
+TWEAK="$D/guest/usr/local/lib/liboneios-ultra-island.dylib"
+$T ios codesign --verify "$TWEAK"
+$T ios macho-check --tbd out/ios27-tbd "$TWEAK"
+$T ios macho-check --tbd out/boot40-island/check-24B156 "$TWEAK"
+sha256sum "$TWEAK"
+```
+
+The signed arm64e dylib passed both checks with all 83 imports resolved. Its SHA-256 was
+`6a7529d7b0935ae40e7d005996328714053a7bb092c10ded2f29e6e80aef534d`.
+
 ## Next phone validation
 
-**Not booted.** During an inactive V54 sync stage the dylib and the complete
-`guest/Applications/OneiOS.app/` from this output together. Preserve the live settings and other
-modifications. Keep the boot 24 layout pair for rollback. No runtime, image or launchd change
-is needed for this fix.
+**Mask fix not booted.** With iOS stopped, use the existing V54 sync with
+`--ultra-island "$TWEAK"`. Preserve the boot 40 app, live settings and other modifications.
+Keep `out/boot40-island/guest/usr/local/lib/liboneios-ultra-island.dylib` for rollback.
+No runtime or image rebuild is required.
 
 1. Check the guest log for `oneios-island: SpringBoard aperture installed` with `curtain=1`,
    `stack=1` and `covers=1`. On changing mode, expect `preferences reloaded (socket)` or
    `(notify)` with `plist=ok` and attached views, normally two covers and optionally a primary.
-2. Confirm Off leaves only the physical camera hole when idle. In Punch Dot drag both sliders
+2. Dismiss the charging element in Off. Verify touch and transitions stay responsive and the same
+   inactive alpha assertion does not keep repeating after dismissal.
+3. Confirm Off leaves only the physical camera hole when idle. In Punch Dot drag both sliders
    and compare the `oneios-island: compact` size and top with the real pill. Confirm Standard
    restores the stock position and opacity, then switching back retains the compact settings.
-3. Check Music or a timer expands, accepts touches and collapses on dismissal. Check the camera
+4. Check Music or a timer expands, accepts touches and collapses on dismissal. Check the camera
    and microphone privacy indicators in all modes, including with expansion disabled. Restore
    the owner's original settings and confirm persistence after reopening the app.

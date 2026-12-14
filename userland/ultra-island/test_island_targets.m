@@ -48,8 +48,52 @@ __attribute__((objc_root_class))
 - (NSArray *)childViewControllers { return children; }
 @end
 
-@interface UIView : IslandObject @end
-@implementation UIView @end
+typedef ultra_island_rect CGRect;
+static CGRect CGRectMake(double x, double y, double width, double height)
+{
+    return (CGRect){x, y, width, height};
+}
+
+@interface CALayer : IslandObject {
+    CALayer *_mask;
+}
+@property(nonatomic, assign) CALayer *mask;
+@end
+@implementation CALayer
+@synthesize mask = _mask;
+@end
+
+@interface UIView : IslandObject {
+    CGRect _frame;
+    double _alpha;
+    BOOL _opaque, _interactive;
+    CALayer *_layer;
+    UIView *_maskView;
+@public
+    unsigned maskWrites;
+}
+@property(nonatomic) CGRect frame;
+@property(nonatomic) double alpha;
+@property(nonatomic) BOOL opaque, userInteractionEnabled;
+@property(nonatomic, readonly) CALayer *layer;
+@property(nonatomic, assign) UIView *maskView;
+@end
+@implementation UIView
+@synthesize frame = _frame, alpha = _alpha, opaque = _opaque, userInteractionEnabled = _interactive;
+- (CALayer *)layer
+{
+    if (!_layer)
+        _layer = [CALayer new];
+    return _layer;
+}
+- (UIView *)maskView { return _maskView; }
+- (void)setMaskView:(UIView *)mask
+{
+    ++maskWrites;
+    _maskView = mask;
+    self.layer.mask = mask.layer;
+}
+@end
 @interface UIWindow : UIView {
 @public
     UIViewController *root;
@@ -106,6 +150,45 @@ static void checkLayout(OneiOSIslandContent content, BOOL hasElement, BOOL hideA
     assert(layout.frame.y == expectedTop);
 }
 
+static void checkIdleTransition(UIView *view)
+{
+    // Boot 40 dismissed the charging element, then repeatedly compared the
+    // current view alpha with the same target. Interactive playback can pass
+    // through zero, so test an already-transparent view entering Off as well.
+    UIView *owned = nil;
+    unsigned transitions = 0;
+    view.alpha = 0;
+    for (unsigned i = 0; i < 128; ++i) {
+        owned = islandUpdateOffMask(view, owned, YES);
+        if (view.alpha != 1) {
+            ++transitions;
+            view.alpha = 1;
+        }
+        assert(owned && view.maskView == owned && owned.alpha == 0);
+        assert(!owned.userInteractionEnabled && !owned.opaque);
+    }
+    assert(transitions == 1 && view.alpha == 1 && view->maskWrites == 1);
+    view.alpha = 0.7;
+    // Privacy wins even if the user keeps activity expansion disabled.
+    owned = islandUpdateOffMask(view, owned, !islandNeedsStock(IslandIndicator, NO, YES));
+    assert(!owned && !view.maskView && view.alpha == 0.7 && view->maskWrites == 2);
+    owned = islandUpdateOffMask(view, owned, !islandNeedsStock(IslandActivity, YES, NO));
+    assert(!owned && !view.maskView && view->maskWrites == 2);
+    owned = islandUpdateOffMask(view, owned, !islandNeedsStock(IslandActivity, YES, YES));
+    assert(owned && view.maskView == owned && view.alpha == 0.7);
+    // Another owner can replace our mask. Restoration must not remove theirs.
+    UIView *stock = [UIView new];
+    view.maskView = stock;
+    owned = islandUpdateOffMask(view, owned, NO);
+    assert(!owned && view.maskView == stock);
+    assert(!islandUpdateOffMask(view, nil, YES) && view.maskView == stock);
+    view.maskView = nil;
+    CALayer *shape = [CALayer new];
+    view.layer.mask = shape;
+    assert(!islandUpdateOffMask(view, nil, YES) && view.layer.mask == shape);
+    view.layer.mask = nil;
+}
+
 int main(void)
 {
     // Boot 39 created both windows about 2.7 s before the hook was installed.
@@ -143,6 +226,10 @@ int main(void)
     checkLayout(IslandUnknown, YES, YES, ULTRA_ISLAND_OFF, 0.7, 11);
     owner->primary = [SBSystemApertureContainerView new];
     assert(islandPrimary(targets, found) == owner->primary);
+    checkIdleTransition(owner->_magiciansCurtainView);
+    checkIdleTransition(owner->_highLevelMagiciansCurtainView);
+    checkIdleTransition(owner->primary);
+    puts("ultra-island: 128 identical Off updates per view, one alpha transition and one mask assignment");
     prefs->elements->entry = owner;
     assert(islandContent(targets, prefs) == IslandActivity);
     checkLayout(IslandActivity, YES, NO, ULTRA_ISLAND_OFF, 0.7, 11);
