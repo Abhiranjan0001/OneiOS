@@ -4,6 +4,22 @@ For native iKernel on the S24 Ultra, see the [CoreVideo and IOKit backports](por
 Boot 48 reported a 256-byte CoreVideo default and committed the first 1440×3120
 Vulkan frame. The alignment setting alone gives no measure of frame pacing.
 
+**Native iKernel on Android Turnip.** Reims patch 0017 keeps the first
+speculative graphics pipeline compile running. If more overlap, it reuses
+the [heap pressure test](port-handoff/s26-compile.md): at least 1 GiB of
+private GPU-host RSS and system or cgroup headroom no larger than that
+footprint. It samples at most once per 100 ms during overlap. Only then
+does it leave extra variants to Metal's existing first-use path, counted
+as `render-finishes-deferred`. With room or no reading it keeps normal
+parallelism. This does not disable wallpapers, limit compute workers,
+change the A840-only purge, or prevent a required draw from compiling.
+
+Host-tested, not booted. A deferred variant may make its first draw slower;
+one large compile can still exhaust memory. To verify, repeat the Flocon
+wallpaper launch and lock/wake test with the extension enabled. Check the
+counter, scanout, GPU-host private RSS, allocation failures and clean return
+to One UI. To roll back, remove 0017 and rebuild the native GPU library.
+
 > **The Galaxy A56 (Xclipse 540, iOS 16.5)** has its own GPU port, Metal on Mesa radeonsi without Vulkan: [a56-gpu.md](a56-gpu.md) (2026-11-24). The **Galaxy A55 (Xclipse 530)** shares the amdgpu render node but not yet the renderer: its first path is 2D (`gpu=2d`, [a55.md](a55.md)).
 
 Owner: fable-gpu. Date: 2026-11-10. The Metal path of OneiOS, as Droid-VM runs it on the same SoC: the guest's
