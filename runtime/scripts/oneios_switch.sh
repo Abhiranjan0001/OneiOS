@@ -947,7 +947,10 @@ takeover_checks() { # <xnuhost to ask>
                 for part in sbin/launchd .system-volume private/var/.data-volume System/Library/Extensions/reims-graphics.bundle/reims-graphics; do
                     [ -f "$STAGE/ikernel-root/$part" ] ||
                         refuse "Incomplete Tab S9 ikernel-root ($part missing). Run prepare-tab-s9-ikernel before takeover."
-                done ;;
+                done
+                [ "$(dd if="$STAGE/disks/disk0s1" bs=1 skip=32 count=4 2>/dev/null)" = NXSB ] ||
+                    refuse "Missing or invalid Tab S9 native APFS disk (disks/disk0s1)"
+                ;;
         esac
         if [ "$DISPLAY_EXPLICIT" = 1 ] && [ "$DISPLAY_BACK" != drm ]; then
             refuse "engine=ikernel (from $ENGINE_FROM) requires display=drm (got display=$DISPLAY_BACK)"

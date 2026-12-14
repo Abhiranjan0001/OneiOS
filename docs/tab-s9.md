@@ -135,13 +135,13 @@ The return log shows whether the watcher saw the request, stopped xnuhost, and r
 
 Keep the hosted image staged for the app preflight. Native mode uses its own root and DRM takeover. Boot, acceleration, touch alignment and return to One UI need hardware testing. Back up the tablet first. Android takeover is preselected on SM-X710. XNU allows you to uncheck it. Native iKernel always uses takeover and needs the prepared root before switching.
 
-Install the matching APK and runtime from the same workflow. With runtime 0.99.5-tabs9ikernel or later, if OneOS made the image on this tablet and retained make/inputs, stop the session and run in Termux:
+Install the matching APK and runtime from the same workflow. With runtime 0.99.6-tabs9ikernel or later, if OneOS made the image on this tablet and retained make/inputs, stop the session and run in Termux:
 
     su
     cd /data/local/tmp/oneios
     sh runtime/bin/prepare-tab-s9-ikernel --from-app
 
-This checks both decrypted DMG hashes and uses the local J820 tree. Keep enough space for a separate extracted root. The J820 cache keeps its native Metal renderer and has no phone-specific software fallback. Do not run the generic fwprep cache command on this root.
+This checks both decrypted DMG hashes and uses the local J820 tree. Keep enough space for a separate extracted root. The accompanying disks/disk0s1 is sparse. Its 128 GiB logical length is not its space usage. Keep disks beside ikernel-root. The J820 cache keeps its native Metal renderer and has no phone-specific software fallback. Do not run the generic fwprep cache command on this root.
 
 For a fresh install without local inputs, download the [pinned iPadOS 27.0.1 IPSW](https://updates.cdn-apple.com/2026FallFCS/6074e110-d48d-40c2-b0e8-b611520941a3/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.0.1_24A446_Restore.ipsw) as /sdcard/Download/24A446.ipsw. Allow free space for the extracted system and data volume. With the session stopped, run in Termux under One UI:
 

@@ -10,6 +10,7 @@ fail() { echo "$*" >&2; exit 1; }
 [ "$(getprop ro.product.model)" = SM-X710 ] || fail "Expected SM-X710"
 [ "$#" = 1 ] || fail "Pass --from-app or a local iPad17,3 24A446 IPSW path"
 [ ! -e "$dest" ] && [ ! -L "$dest" ] || fail "An ikernel-root already exists"
+[ ! -e "$S/disks" ] && [ ! -L "$S/disks" ] || fail "Existing disks directory, refusing to overwrite it"
 [ -x "$R/bin/fwprep" ] && [ -x "$R/bin/ikernel" ] && [ -x "$R/lib/guest/reims-graphics.bundle/reims-graphics" ] || fail "Incomplete iKernel runtime"
 for proc in ikernel xnuhost; do
     if pidof "$proc" >/dev/null 2>&1; then fail "Stop $proc before setup"; fi
@@ -52,5 +53,13 @@ for part in sbin/launchd .system-volume private/var/.data-volume "$bundle/reims-
     [ -f "$work/root/$part" ] || fail "Missing $part"
 done
 [ ! -e "$dest" ] && [ ! -L "$dest" ] || fail "Root already exists"
-mv -T "$work/root" "$dest"
+# iKernel opens disk nodes relative to the root's parent. Move the sparse
+# image on the same filesystem without copying its logical 128 GiB.
+[ "$(dd if="$work/disks/disk0s1" bs=1 skip=32 count=4 2>/dev/null)" = NXSB ] || fail "Missing APFS disk header"
+[ ! -e "$S/disks" ] && [ ! -L "$S/disks" ] || fail "Disks already exist"
+mv -T "$work/disks" "$S/disks"
+if ! mv -T "$work/root" "$dest"; then
+    mv -T "$S/disks" "$work/disks"
+    fail "Could not publish prepared root"
+fi
 echo "Native root prepared at $dest"
