@@ -431,6 +431,8 @@ fn mescal_client(path: &[u8], enabled: bool) -> bool {
         .unwrap_or(path);
     matches!(path,
         b"/Applications/AppStore.app/AppStore"
+        // 24B156 StocksKit signs quote requests inside Stocks itself.
+        | b"/Applications/Stocks.app/Stocks"
         | b"/Applications/Weather.app/Weather"
         | b"/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget"
         | b"/Applications/Music.app/Music"
@@ -3227,6 +3229,9 @@ mod tests {
     fn native_sapd_only_supplies_the_mescal_client_to_catalog_programs() {
         for target in [
             b"/Applications/AppStore.app/AppStore".as_slice(),
+            b"/Applications/Stocks.app/Stocks",
+            b"/private/preboot/Cryptexes/OS/Applications/Stocks.app/Stocks",
+            b"/System/Cryptexes/OS/Applications/Stocks.app/Stocks",
             b"/System/Cryptexes/OS/Applications/Weather.app/Weather",
             b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
         ] {
@@ -3239,6 +3244,9 @@ mod tests {
             b"/usr/libexec/fairplayd.H2",
             b"/tmp/appstored",
             b"/var/mobile/Containers/Bundle/Application/foo/AppStore.app/AppStore",
+            b"/var/mobile/Containers/Bundle/Application/foo/Stocks.app/Stocks",
+            b"/Applications/Stocks.app/Stocks.old",
+            b"/Applications/Stocks.app/PlugIns/StocksDiagnosticExtension.appex/StocksDiagnosticExtension",
             b"/Applications/Music.app/Music.old",
             b"/usr/libexec/locationd",
         ] {
