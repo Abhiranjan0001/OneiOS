@@ -730,3 +730,5 @@ repair backup is not overwritten. Show the exact refusal and keep Hosted XNU
 available; do not clear data automatically. After the command exits, run
 `prepare-v54 --local STAGE --check` and claim readiness only on
 `iKernel root ready`. Repair never starts iOS.
+Preparation releases the stage lock on every return, so a follow-up check
+does not need a delay. Concurrent operations still fail with a busy message.
