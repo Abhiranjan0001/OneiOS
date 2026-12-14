@@ -41,6 +41,12 @@ const EVFILT_MEMORYSTATUS: i16 = -14;
 const EVFILT_EXCEPT: i16 = -15;
 const EVFILT_WORKLOOP: i16 = -17;
 
+// Darwin bsd/sys/event_private.h. The two halves of a connected stream can close independently.
+const NOTE_READCLOSED: u32 = 0x2;
+const NOTE_WRITECLOSED: u32 = 0x4;
+const NOTE_CONNECTED: u32 = 0x800;
+const NOTE_DISCONNECTED: u32 = 0x1000;
+
 const EV_ADD: u16 = 0x1;
 const EV_DELETE: u16 = 0x2;
 const EV_ENABLE: u16 = 0x4;
@@ -100,10 +106,10 @@ struct Knote {
     interval: u64, // timers, in absolute ticks (0: one-shot)
     in_epoll: bool,
     edge_fd: c_int,
-    watch_token: u64,     // identifies an epoll edge or Mach watch across slot reuse
-    sock_connected: bool, // EVFILT_SOCK: connect completed, now watching for disconnect
-    wl_woken: bool,       // workloop sync waiter: SYNC_WAKE arrived
-    p_execs: u32,         // EVFILT_PROC: the target's counters when last seen
+    watch_token: u64, // identifies an epoll edge or Mach watch across slot reuse
+    sock_state: u32,  // EVFILT_SOCK: observed levels, including a peer half-close
+    wl_woken: bool,   // workloop sync waiter: SYNC_WAKE arrived
+    p_execs: u32,     // EVFILT_PROC: the target's counters when last seen
     p_forks: u32,
     p_pending: u32,     // EVFILT_PROC: NOTE_* bits not yet delivered
     p_status: i32,      // its exit status
@@ -130,7 +136,7 @@ impl Knote {
         in_epoll: false,
         edge_fd: -1,
         watch_token: 0,
-        sock_connected: false,
+        sock_state: 0,
         wl_woken: false,
         p_execs: 0,
         p_forks: 0,
@@ -588,13 +594,18 @@ fn forget_key(key: u64) {
     }
 }
 
-fn is_sock_connecting(fd: c_int) -> bool {
-    if fd < 0 {
+fn connect_started(fd: c_int) -> bool {
+    (fd as usize) < kSockBits && (st().sock_connecting[(fd >> 6) as usize] & (1u64 << (fd & 63))) != 0
+}
+
+fn socket_watch_ready(fd: c_int) -> bool {
+    if connect_started(fd) {
+        return true;
+    }
+    if fd < 0 || waiting_socket(fd) != 0 {
         return false;
     }
-    if (fd as usize) < kSockBits {
-        return (st().sock_connecting[(fd >> 6) as usize] & (1u64 << (fd & 63))) != 0;
-    }
+    // Accepted and inherited sockets may already have a peer without a local connect.
     // SAFETY: getpeername writes at most len bytes into ss.
     unsafe {
         let mut ss: libc::sockaddr_storage = core::mem::zeroed();
@@ -611,10 +622,18 @@ fn epoll_events(k: &Knote) -> u32 {
         return libc::EPOLLOUT as u32;
     }
     if k.kev.filter == EVFILT_SOCK {
-        if !k.sock_connected {
-            return libc::EPOLLOUT as u32;
+        if k.sock_state & NOTE_DISCONNECTED != 0 {
+            return 0;
         }
-        return if k.kev.fflags & 0x1000 != 0 { libc::EPOLLRDHUP as u32 } else { 0 };
+        let mut events = if k.sock_state & NOTE_CONNECTED == 0 { libc::EPOLLOUT } else { 0 };
+        if k.kev.fflags & !k.sock_state & NOTE_READCLOSED != 0 {
+            events |= libc::EPOLLRDHUP;
+        }
+        // RDHUP remains asserted after a peer FIN. Wait only for full close from then on.
+        if events == 0 && k.kev.fflags & (NOTE_DISCONNECTED | NOTE_WRITECLOSED) != 0 {
+            events = libc::EPOLLHUP;
+        }
+        return events as u32;
     }
     0
 }
@@ -750,23 +769,20 @@ extern "C" fn epoll_main(_: *mut c_void) -> *mut c_void {
                 }
                 k.in_epoll = false;
                 if k.kev.filter == EVFILT_SOCK {
-                    if !k.sock_connected {
-                        let failed = (events & errhup) != 0;
-                        k.fired = if failed { 0x1000 } else { 0x800 }; // disconnected / connected
-                        if !failed {
-                            k.sock_connected = true;
-                        }
-                        if k.kev.fflags as i64 & k.fired == 0 {
-                            if !failed && (k.kev.fflags & 0x1000) != 0 {
-                                k.in_epoll = true;
-                            }
-                            continue;
-                        }
+                    // A FIN can arrive with unread response data. Keep the connection usable in the
+                    // reverse direction and leave any pending SO_ERROR for the guest to consume.
+                    let previous = k.sock_state;
+                    if events & errhup != 0 {
+                        k.sock_state = NOTE_DISCONNECTED | NOTE_READCLOSED | NOTE_WRITECLOSED;
                     } else {
-                        k.fired = 0x1000; // disconnected
-                        if k.kev.fflags as i64 & k.fired == 0 {
-                            continue;
+                        k.sock_state |= NOTE_CONNECTED;
+                        if events & libc::EPOLLRDHUP as u32 != 0 {
+                            k.sock_state |= NOTE_READCLOSED;
                         }
+                    }
+                    if k.sock_state & !previous & k.kev.fflags == 0 {
+                        k.in_epoll = epoll_events(k) != 0;
+                        continue;
                     }
                 } else if if k.kev.filter == EVFILT_READ {
                     events & (libc::EPOLLHUP | libc::EPOLLRDHUP) as u32 != 0
@@ -1294,7 +1310,7 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
                     detach_knote(i);
                     return d::EBADF_;
                 }
-                if is_sock_connecting(c.ident as c_int) {
+                if socket_watch_ready(c.ident as c_int) {
                     epoll_arm(i);
                 }
             }
@@ -1347,8 +1363,21 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         let k = kn(i);
         k.kev.udata = c.udata;
         k.kev.flags = (k.kev.flags & EV_EOF) | c.flags;
-        if c.filter == EVFILT_SOCK {
+        if c.filter == EVFILT_SOCK && k.kev.fflags != c.fflags {
+            // Re-enabling a watch does not replay a FIN. A newly subscribed level may
+            // already be asserted even though there is no new epoll edge.
+            let added = c.fflags & !k.kev.fflags;
             k.kev.fflags = c.fflags;
+            if k.sock_state & c.fflags == 0 {
+                k.active = false;
+            }
+            if k.sock_state & added != 0 {
+                k.active = true;
+            }
+            if k.in_epoll {
+                k.in_epoll = !k.active && epoll_events(k) != 0;
+                update_epoll(c.ident as c_int);
+            }
         }
         if c.filter == EVFILT_MACHPORT {
             k.kev.fflags = c.fflags;
@@ -1378,12 +1407,12 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
     if c.flags & EV_DISABLE != 0 {
         kn(i).enabled = false;
     }
-    if c.flags & EV_ENABLE != 0 {
+    if c.flags & EV_ENABLE != 0 || (c.filter == EVFILT_SOCK && c.flags & (EV_ADD | EV_DISABLE) == EV_ADD) {
         let k = kn(i);
         k.enabled = true;
         if k.kev.filter == EVFILT_READ
             || k.kev.filter == EVFILT_WRITE
-            || (k.kev.filter == EVFILT_SOCK && is_sock_connecting(k.kev.ident as c_int))
+            || (k.kev.filter == EVFILT_SOCK && !k.active && socket_watch_ready(k.kev.ident as c_int))
         {
             epoll_arm(i);
         }
@@ -1433,7 +1462,8 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
             k.active = false;
         }
         EVFILT_SOCK => {
-            out.fflags = k.fired as u32;
+            out.fflags = k.sock_state & k.kev.fflags;
+            out.data = if k.sock_state & NOTE_DISCONNECTED != 0 { 2 } else { 1 };
             k.active = false;
         }
         EVFILT_USER => {
@@ -1629,10 +1659,7 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
     } else if k.kev.flags & (EV_DISPATCH | EV_ONESHOT) != 0 {
         // XNU (EV_DISPATCH2 + ONESHOT): disabled, dropped by the owner's EV_DELETE.
         k.enabled = false;
-    } else if k.kev.filter == EVFILT_READ
-        || k.kev.filter == EVFILT_WRITE
-        || (k.kev.filter == EVFILT_SOCK && is_sock_connecting(k.kev.ident as c_int))
-    {
+    } else if k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE || k.kev.filter == EVFILT_SOCK {
         epoll_arm(i);
     }
     true
@@ -2169,6 +2196,8 @@ pub fn socket_duplicated(from: c_int, to: c_int) {
     }
     kev_hold!();
     forget_socket(to);
+    // A nonblocking connect is already out of the waiting set before it has a peer.
+    set_sock_connecting(to, connect_started(from));
     let serial = waiting_socket(from);
     remember_socket(to as u32 as u64, serial);
 }
@@ -2202,14 +2231,12 @@ fn remember_socket(key: u64, serial: u64) -> bool {
     false
 }
 
-// Arms the read and write filters a waiting socket held back, on fd and on every waiting
-// descriptor for the same socket (dup, dup2, dup3, F_DUPFD): the state is the socket's, as
-// in XNU, so a connect or listen through any one of them wakes them all. Called with g_lock
-// held.
-fn arm_waiting(fd: c_int) {
+// A connect or listen releases the read and write filters on every waiting descriptor
+// for the same socket. Only connect arms EVFILT_SOCK. Called with g_lock held.
+fn arm_waiting(fd: c_int, connecting: bool) -> bool {
     let serial = waiting_socket(fd);
     if serial == 0 {
-        return;
+        return false;
     }
     let mut j = st().nwaiting;
     while j > 0 {
@@ -2224,6 +2251,9 @@ fn arm_waiting(fd: c_int) {
         if alias > c_int::MAX as u64 {
             continue; // fileport only, with no local descriptor to arm
         }
+        if connecting {
+            set_sock_connecting(alias as c_int, true);
+        }
         for i in 0..st().knote_end {
             let k = kn(i);
             if !k.used || k.dying || k.kev.ident != alias {
@@ -2235,27 +2265,34 @@ fn arm_waiting(fd: c_int) {
                 if err != 0 {
                     ilog!(kMissing, "kevent: arming edge fd %d failed: errno %d", edge_fd, err);
                 }
-            } else if k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE {
+            } else if k.kev.filter == EVFILT_READ
+                || k.kev.filter == EVFILT_WRITE
+                || (connecting && k.kev.filter == EVFILT_SOCK)
+            {
                 epoll_arm(i);
             }
         }
     }
+    true
 }
 
 pub fn socket_ready(fd: c_int) {
     kev_hold!();
-    arm_waiting(fd);
+    arm_waiting(fd, false);
 }
 
 pub fn socket_gone(fd: c_int) {
     kev_hold!();
+    set_sock_connecting(fd, false);
     forget_socket(fd);
 }
 
 pub fn socket_connecting(fd: c_int) {
     kev_hold!();
+    if arm_waiting(fd, true) {
+        return;
+    }
     set_sock_connecting(fd, true);
-    arm_waiting(fd);
     for i in 0..st().knote_end {
         let k = kn(i);
         if k.used && !k.dying && k.kev.ident == fd as u64 && k.kev.filter == EVFILT_SOCK {
@@ -3183,5 +3220,132 @@ mod tests {
                 unsafe { libc::close(fd) };
             }
         }
+    }
+
+    fn sock_pair() -> (c_int, std::net::TcpStream, std::net::TcpStream) {
+        test_ensure_epoll();
+        let kq = kqueue_create();
+        assert_eq!(kq.err, 0);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (kq.v0 as c_int, client, server)
+    }
+
+    fn sock_watch(fd: c_int, mask: u32) -> Kev {
+        Kev { ident: fd as u64, filter: EVFILT_SOCK, flags: EV_ADD | EV_CLEAR, fflags: mask, ..Kev::ZERO }
+    }
+
+    fn sock_event(kq: c_int, changes: &[Kev], want: Option<(u32, i64)>) {
+        let mut ev = [Kev::ZERO];
+        let r = kevent_call(kq, changes, &mut ev, if want.is_some() { 1000 } else { 30 });
+        assert_eq!(r.err, 0);
+        let got = (r.v0 == 1).then_some((ev[0].fflags, ev[0].data));
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn sock_fin_preserves_unread_bytes_and_the_reverse_direction() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        let (kq, mut client, mut server) = sock_pair();
+        let fd = client.as_raw_fd();
+        socket_connecting(fd);
+        let watch = sock_watch(fd, 0x1006);
+        sock_event(kq, &[watch], None);
+        server.write_all(b"abcd").unwrap();
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        sock_event(kq, &[], Some((2, 1)));
+        sock_event(kq, &[Kev { flags: EV_ENABLE, ..watch }], None);
+        let mut bytes = [0; 4];
+        client.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"abcd");
+        client.write_all(b"efgh").unwrap();
+        server.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"efgh");
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        sock_event(kq, &[], Some((0x1006, 2)));
+        sock_event(kq, &[], None);
+        assert_eq!(fd_closed(fd), 0);
+        assert_eq!(fd_closed(kq), 0);
+        unsafe { libc::close(kq) };
+    }
+
+    #[test]
+    fn sock_accepted_and_changed_masks_distinguish_fin_from_disconnect() {
+        use std::os::fd::AsRawFd;
+        let (kq, client, server) = sock_pair();
+        let fd = server.as_raw_fd();
+        sock_event(kq, &[sock_watch(fd, 0x1800)], Some((0x800, 1)));
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        sock_event(kq, &[], None);
+        sock_event(kq, &[sock_watch(fd, 0x1802)], Some((0x802, 1)));
+        sock_event(kq, &[sock_watch(fd, 0x1802)], None);
+        sock_event(kq, &[sock_watch(fd, 0x1000)], None);
+        sock_event(kq, &[sock_watch(fd, 0x1002)], Some((2, 1)));
+        assert_eq!(fd_closed(fd), 0);
+        assert_eq!(fd_closed(kq), 0);
+        unsafe { libc::close(kq) };
+    }
+
+    #[test]
+    fn sock_connect_on_duplicate_arms_every_alias_and_forgets_replaced_descriptors() {
+        use std::os::fd::AsRawFd;
+        let (kq, client, server) = sock_pair();
+        let fd = client.as_raw_fd();
+        let alias = client.try_clone().unwrap();
+        let other = alias.as_raw_fd();
+        socket_waiting(fd);
+        socket_duplicated(fd, other);
+        sock_event(kq, &[sock_watch(fd, 0x800)], None);
+        socket_connecting(other);
+        sock_event(kq, &[], Some((0x800, 1)));
+        let late = client.try_clone().unwrap();
+        socket_duplicated(fd, late.as_raw_fd());
+        if (late.as_raw_fd() as usize) < kSockBits {
+            kev_hold!();
+            assert!(connect_started(late.as_raw_fd()));
+        }
+        assert_eq!(fd_closed(other), 0);
+        assert_eq!(fd_closed(fd), 0);
+        sock_event(kq, &[sock_watch(late.as_raw_fd(), 0x1802)], Some((0x800, 1)));
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        sock_event(kq, &[], Some((0x802, 1)));
+        socket_gone(late.as_raw_fd());
+        {
+            kev_hold!();
+            assert!(!connect_started(late.as_raw_fd()));
+        }
+        assert_eq!(fd_closed(late.as_raw_fd()), 0);
+        assert_eq!(fd_closed(kq), 0);
+        unsafe { libc::close(kq) };
+    }
+
+    #[test]
+    fn sock_reset_keeps_pending_error_for_guest() {
+        use std::os::fd::AsRawFd;
+        let (kq, client, server) = sock_pair();
+        let fd = client.as_raw_fd();
+        socket_connecting(fd);
+        sock_event(kq, &[sock_watch(fd, 0x1006)], None);
+        let reset = libc::linger { l_onoff: 1, l_linger: 0 };
+        // SAFETY: the linger value is fully initialized and the socket is open.
+        let result = unsafe {
+            libc::setsockopt(
+                server.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const reset).cast(),
+                size_of_val(&reset) as libc::socklen_t,
+            )
+        };
+        assert_eq!(result, 0);
+        drop(server);
+        sock_event(kq, &[], Some((0x1006, 2)));
+        assert_eq!(client.take_error().unwrap().unwrap().raw_os_error(), Some(libc::ECONNRESET));
+        sock_event(kq, &[], None);
+        assert_eq!(fd_closed(fd), 0);
+        assert_eq!(fd_closed(kq), 0);
+        unsafe { libc::close(kq) };
     }
 }
