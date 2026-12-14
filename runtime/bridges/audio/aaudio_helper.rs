@@ -77,8 +77,8 @@
 //! and the writer, when three writes in a
 //! row take nothing (600 ms: the stream never started, so AAudio holds nothing) or AAudio holds frames the server has
 //! not read for 1 s (it stopped; the receive loop closes the stream and opens the mixer track while the guest's stream
-//! stays up: a gap of the ring's fill). Native playback uses a shorter 300 ms stall budget so the 500 ms
-//! ring can carry the backlog through the reopen. The fallback is logged; after it no open asks for MMAP again.
+//! stays up: a gap of the ring's fill). Native playback uses a shorter 300 ms stall budget and reserves
+//! room for carried PCM on reopen. The fallback is logged; after it no open asks for MMAP again.
 //!
 //! And a guard: every thread of the process is checked after each start and every 10 s, and one found SCHED_FIFO or
 //! SCHED_RR is set back to SCHED_OTHER (logged).
@@ -207,6 +207,9 @@ pub const RING_FRAMES: u32 = 24000;
 /// Boot 37 filled 24,000 frames and displaced another 32,816 within one sound.
 /// Allocate room for a 1.5 s burst at native START, independently of the 32 ms playback target.
 const NATIVE_RING_FRAMES: u32 = RATE * 3 / 2;
+/// Boot 39 carried 401 ms through an MMAP stall. Allow up to 500 ms in addition to a new
+/// burst, bounded across repeated route changes. This never enters the writer's priming target.
+const NATIVE_CARRY_FRAMES: u32 = RATE / 2;
 /// the largest AAudio burst taken as it is
 const MAX_BURST: u32 = 9600;
 const IN_PERIOD: usize = 240;
@@ -565,6 +568,23 @@ pub struct Ring {
 impl Ring {
     fn capacity_frames(&self) -> u32 {
         (self.ring.len() / 2) as u32
+    }
+
+    /// The old writer has joined and rewound unread guest PCM. Make room for packets queued
+    /// during close/open without letting that tail consume the new stream's burst budget.
+    fn reserve_native_carry(&mut self) {
+        let capacity = NATIVE_RING_FRAMES + self.count.min(NATIVE_CARRY_FRAMES);
+        if capacity <= self.capacity_frames() {
+            return;
+        }
+        let mut ring = vec![0; 2 * capacity as usize];
+        let start = 2 * self.head as usize;
+        let samples = 2 * self.count as usize;
+        let first = samples.min(self.ring.len() - start);
+        ring[..first].copy_from_slice(&self.ring[start..start + first]);
+        ring[first..samples].copy_from_slice(&self.ring[..samples - first]);
+        self.ring = ring;
+        self.head = 0;
     }
 
     fn new() -> Ring {
@@ -1481,7 +1501,7 @@ impl Helper {
         if output && self.ring().passthrough {
             eprintln!(
                 "oneios-audio: speaker: PCM passthrough, target {target_ms} ms, burst capacity {} ms",
-                frames_ms(NATIVE_RING_FRAMES)
+                frames_ms(self.ring().capacity_frames())
             );
             if out_path != OutPath::Legacy {
                 let _ = prefill_speaker(&*stream);
@@ -1611,7 +1631,7 @@ impl Helper {
         let mut phase = false;
         let mut xruns_seen = d.stream.xrun_count();
         let mut reported = d.started();
-        // Keep native recovery within the 500 ms ring even when a DSP stalls during a partial write.
+        // Bound native recovery even when a DSP stalls during a partial write.
         let stall_s = if passthrough { 0.3 } else { 1.0 };
         let mut read_seen = d.stream.frames_read();
         let mut read_moved = time::monotonic_s();
@@ -2010,7 +2030,7 @@ impl Helper {
                         discontinuity,
                     );
                 }
-                // Three failed MMAP writes must leave time to reopen before the 500 ms ring fills.
+                // Three failed native MMAP writes fit in the 300 ms stall budget.
                 let timeout_ms = if native_mmap { 100 } else { 200 };
                 let mut done = 0u32;
                 while done < length && d.run.load(Ordering::Acquire) {
@@ -2274,8 +2294,9 @@ impl Helper {
             r.allowance = RING_FRAMES;
             r.passthrough = passthrough;
             r.priming = true;
-            if start != Start::ResumePassthrough {
-                // A route reopen retains unplayed frames and their original wrap boundary.
+            if start == Start::ResumePassthrough {
+                r.reserve_native_carry();
+            } else {
                 let capacity = if passthrough { NATIVE_RING_FRAMES } else { RING_FRAMES };
                 r.ring.resize(capacity as usize * 2, 0);
                 r.head = 0;
@@ -2772,6 +2793,24 @@ pub fn main_with(args: &[String], aaudio: Arc<dyn AAudio>) -> i32 {
 #[cfg(test)]
 mod raise_tests {
     use super::*;
+
+    #[test]
+    fn native_reopen_preserves_wrapped_stereo_and_bounds_repeated_growth() {
+        let mut r = Ring::new();
+        r.ring.resize(2 * NATIVE_RING_FRAMES as usize, 0);
+        r.head = NATIVE_RING_FRAMES - 2;
+        r.count = 3;
+        r.ring[2 * r.head as usize..].copy_from_slice(&[1, -1, 2, -2]);
+        r.ring[..2].copy_from_slice(&[3, -3]);
+        r.reserve_native_carry();
+        assert_eq!((r.head, r.count, r.capacity_frames()), (0, 3, NATIVE_RING_FRAMES + 3));
+        assert_eq!(&r.ring[..6], &[1, -1, 2, -2, 3, -3]);
+        r.count = r.capacity_frames();
+        r.reserve_native_carry();
+        r.count = r.capacity_frames();
+        r.reserve_native_carry();
+        assert_eq!(r.capacity_frames(), RATE * 2);
+    }
 
     /// A burst of xrun/underrun reports inside one guest period raises the target once; the next period's raises
     /// again; a new stream (restart) starts uncoalesced. The ceiling still holds.

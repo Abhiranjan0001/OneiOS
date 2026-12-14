@@ -1,7 +1,8 @@
-# Boot 39 native speaker volume and stereo
+# Boot 39 native speaker volume, stereo and MMAP recovery
 
 S24 Ultra, 2026-12-14, [PR 275](https://github.com/akshaynexus/OneiOS/pull/275).
-Boot 39 ran the previous helper. The change below is host-tested and Android-built, **not booted**.
+Boot 39 ran the previous helper. The [volume and stereo changes](https://github.com/akshaynexus/OneiOS/commit/a2d5670a79db4d433e7a26c8ae0a1542e211b5e4)
+and the recovery fix below are host-tested and Android-built, **not booted**.
 
 ## What the phone showed
 
@@ -24,8 +25,33 @@ The local records are under `out/session-logs/2026-12-14/boot39/`.
 - **Timing.** From 790.2 through 840.2 s the underrun count held at 15 with no slips,
   cuts, overflows or AAudio xruns. A separate stall followed. At 841.5 s the ring held
   401 ms, the helper reported no server progress for 300 ms and reopened on the mixer.
-  Its next report counted 19 overflows and 8832 dropped frames. That later gap remains
-  a separate transport issue.
+  Its next report counted 19 overflows and 8,832 dropped frames (184 ms). These losses
+  cannot explain a tinny sound during earlier steady playback.
+
+## Reproducing the loss across the reopen
+
+In `wifi-late.log` lines 2773–2789 the helper stopped with 3,919,936 frames in and
+3,900,672 played. The 19,264 frames left included unread MMAP audio the writer had
+put back. The new mixer inherited that tail in the same 72,000-frame ring. It
+could accept only 52,736 more frames before the mixer started draining it.
+Line 2872 shows a 1,500 ms high water mark and 4,213,888 in versus 4,205,056 played
+after draining. The ring displaced its oldest samples as new packets arrived.
+
+`native_passthrough_boot39_mixer_backlog` stops fake 96-frame MMAP reads after the
+first pull containing PCM. It carries 19,264 frames, then feeds 61,568 more before
+allowing the first 960-frame mixer pull. This models the measured pressure. The log
+does not give individual packet sizes or arrival times. The old code reproduced
+19 overflows and 8,832 lost frames. With the fix, the ring peaked at 80,832 frames
+(1,684 ms), drained with zero overflows or drops and delivered both channels in order,
+sample for sample. A separate test covers a wrapped tail and repeated reopens.
+
+On native reopen, after the previous writer has joined, the helper grows the ring
+only as needed to hold the 72,000-frame burst plus up to 24,000 carried frames.
+The 500 ms allowance covers the observed 401 ms and caps the total at two seconds
+even after repeated switches. The writer still targets 32 ms by default. Preserving
+the tail can extend playback after a stall. The switch itself can still leave a gap,
+and sustained input beyond capacity can still overflow. No cause for the HAL stall
+has been established.
 
 ## Change and next phone check
 
@@ -47,13 +73,19 @@ The local records are under `out/session-logs/2026-12-14/boot39/`.
   `max |L-R|` and `full-scale samples` over a steady interval. Check guest mute and a
   lower guest level, listen for separation and distortion, and confirm the One UI level
   on return. Compare the MMAP interval separately from any later mixer fallback.
+- **Reopen proof.** Check `PCM passthrough, target 32 ms, burst capacity 1500 ms`
+  on the initial stream with default settings. If MMAP stalls again, compare
+  `speaker stopped` with the next mixer open (1,901 ms capacity for this tail).
+  Require no increase in overflows or dropped frames, `slips +0/-0`, `0 frames of
+  silence cut`, no `speaker packet rejected` and matching input and played counts
+  once drained. A run without a route switch only tests the normal path.
 
 ## Validation
 
 From `runtime/`, with the Android NDK r28c available via `NDK`:
 
 ```sh
-cargo test --locked -p onebridges --lib audio:: -- --test-threads=1
+CARGO_TARGET_DIR=../out/boot39-audio-test-target cargo test --locked -p onebridges --lib audio:: -- --test-threads=1
 cargo test --locked -p xnuhost --lib ikernel_host::devices::tests
 cargo test --locked -p xnuhost --lib ikernel_host::wire::tests::audio_volume_battery_and_torch_records
 cargo clippy --locked -p onebridges --lib --tests -- -D warnings
@@ -62,7 +94,7 @@ CARGO_TARGET_DIR=target/android cargo check --locked --target aarch64-linux-andr
 CARGO_TARGET_DIR=target/android cargo build --locked --release --target aarch64-linux-android -p onebridges --bin oneios-audio
 ```
 
-The three filters passed 25, 6 and 1 tests respectively. They cover guest gain at
+The three filters passed 27, 6 and 1 tests respectively. They cover guest gain at
 unity, half and mute, all S16 values, odd byte splits, unequal channels, quiet samples,
 both endpoints, fake MMAP and mixer reads, stalls, muted and 10/15 host policies and
 a subsequent volume change before exit. The host xnuhost tests used the 2D build

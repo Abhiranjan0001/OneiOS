@@ -86,6 +86,8 @@ struct Knobs {
     disconnect_once: bool,
     /// Stop the DSP after its first pull containing media, leaving both read and unread guest frames.
     stall_on_pcm: bool,
+    /// Hold the first mixer pull until the test has delivered the queued packets from a route change.
+    mixer_gate: Option<mpsc::Sender<mpsc::Sender<()>>>,
     /// PCM actually read by the server (including idle silence) across speaker streams and reopens.
     capture: Option<mpsc::Sender<(bool, Vec<i16>)>>,
     /// The audio policy's media index on the speaker (fix-audio-volume).
@@ -127,6 +129,7 @@ impl Knobs {
             dead_mmap: false,
             disconnect_once: false,
             stall_on_pcm: false,
+            mixer_gate: None,
             capture: None,
             media_index: 7,
             media_sets: 0,
@@ -253,6 +256,12 @@ impl FakeStream {
                 nap_s(0.0002);
             }
 
+            let gate = self.fake.k().mixer_gate.take();
+            if let Some(tx) = gate {
+                let (resume, wait) = mpsc::channel();
+                tx.send(resume).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            }
             nap_s(stall);
         }
         let start = time::monotonic_s();
@@ -1541,6 +1550,87 @@ fn native_passthrough() {
         let k = fake.k();
         assert_eq!((k.media_index, k.media_sets, k.media_bad), (4, 0, 0));
     }
+    std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+}
+
+/// Boot 39 stopped with 3,919,936 frames in and 3,900,672 played, then displaced another
+/// 8,832 frames from the full 72,000-frame ring. Replay that pressure before the first mixer pull.
+#[test]
+fn native_passthrough_boot39_mixer_backlog() {
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    let (tx, rx) = mpsc::channel();
+    let (gate, opened) = mpsc::channel();
+    let knobs = Knobs {
+        hal: Hal::MmapExclusive,
+        stall_on_pcm: true,
+        mmap_burst: 96,
+        dac_pull: 960,
+        capture: Some(tx),
+        mixer_gate: Some(gate),
+        ..Knobs::base()
+    };
+    let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+    let run = Run::up(&fake, "60");
+    let start = AuHeader { kind: AU_START, output: 1, channels: 2, reserved: AU_START_PASSTHROUGH, value: RATE };
+    send(run.guest.as_raw_fd(), &start.to_bytes());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+    let next = || rx.recv_timeout(remaining()).expect("missing server pull");
+    const CARRIED: usize = 19_264;
+    const BACKLOG: usize = 72_000 + 8_832;
+    let pcm: Vec<_> = (0..BACKLOG + 96).flat_map(|f| [f as i16, !(f as i16)]).collect();
+    let queue = |from: usize, to: usize| {
+        for packet in pcm[2 * from..2 * to].chunks(1024) {
+            let h = AuHeader { kind: AU_PCM, value: (packet.len() / 2) as u32, reserved: 0, ..start };
+            send(run.guest.as_raw_fd(), &au_message(h, packet));
+        }
+    };
+    queue(0, CARRIED);
+    let consumed = loop {
+        let (mmap, pulled) = next();
+        assert!(mmap);
+        if let Some(first) = pulled.as_chunks::<2>().0.iter().position(|&pair| pair != [0, 0]) {
+            let media = &pulled[first * 2..];
+            assert_eq!(media, &pcm[..media.len()]);
+            break media.len() / 2;
+        }
+    };
+    queue(CARRIED, CARRIED + consumed);
+    let resume = opened.recv_timeout(remaining()).expect("no mixer fallback");
+    assert_eq!(run.helper.ring().count as usize, CARRIED);
+    let total = BACKLOG + consumed;
+    // Split the last packet as well, for 19 packets crossing the old limit.
+    queue(CARRIED + consumed, total - 64);
+    queue(total - 64, total);
+    run.wait_in(total as u64);
+    let stats = run.stats();
+    resume.send(()).unwrap();
+    assert_eq!(stats.r#in, total as u64);
+    assert_eq!((stats.overflows, stats.dropped), (0, 0));
+    assert_eq!(stats.fill_max as usize, BACKLOG);
+    assert_eq!(run.helper.ring().target, ms_frames(32));
+    let mut seen = consumed;
+    while seen < total {
+        let (mmap, pulled) = next();
+        assert!(!mmap);
+        for &pair in pulled.as_chunks::<2>().0 {
+            if seen == consumed && pair == [0, 0] {
+                continue; // mixer priming
+            }
+            if seen == total {
+                assert_eq!(pair, [0, 0]);
+            } else {
+                assert_eq!(pair, pcm[2 * seen..2 * seen + 2], "frame {seen}");
+                seen += 1;
+            }
+        }
+    }
+    let stats = run.stats();
+    assert_eq!(stats.played, total as u64);
+    assert_eq!((stats.slips_up, stats.slips_down, stats.silence), (0, 0, 0));
+    run.down();
     std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
     std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
 }

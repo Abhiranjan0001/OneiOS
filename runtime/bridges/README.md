@@ -249,8 +249,8 @@ is an upper bound of the speaker's; the helper's `end-to-end` (stderr) is the sp
 timestamps, and the difference is the microphone's and the air's (about 0.5 ms for the phone's speaker to its
 microphone). `not heard` for every click: the media volume at 0, or the microphone silenced.
 
-Since 2026-11-22 (fix-audio-volume-haptics; host-tested, not run on the phone) the helper plays at full scale and
-iOS's volume is the one that counts (applied in the guest, `drivers/audio/README.md`): at the speaker's first open it
+For hosted virtio-snd, iOS applies volume in the guest (`drivers/audio/README.md`). Since 2026-11-22
+(fix-audio-volume-haptics, host-tested only), the helper plays at full scale. At the speaker's first open it
 sets the audio policy's index of USAGE_MEDIA on the speaker to its maximum (libaudioclient's `AudioSystem`, looked
 up by mangled name: `setVolumeIndexForAttributes` with `muted` (Android 16 and later) or without, `get...` and
 `getMaxVolumeIndexForAttributes`) and sets the index it found back when it ends. Only the audio policy's live index
@@ -265,17 +265,22 @@ system_server runs`): there the volume is AudioService's.
 
 Native iKernel playback starts on the first complete IDAU frame. For 48 kHz interleaved stereo S16,
 `AU_START_PASSTHROUGH` in `AU_START.reserved` tells the helper to copy the volume-adjusted PCM to AAudio
-unchanged, including quiet samples and partial chunks. Hosted virtio-snd keeps its clock correction and fades.
-Native playback targets 32 ms by default (`ONEIOS_AUDIO_TARGET_MS` overrides it). Its ring holds up to
-72,000 stereo frames (1.5 seconds) for bursts, without waiting for a full ring to play. Hosted playback
-retains its 500 ms capacity. The writer supplies silence while priming or after the queue runs dry. MMAP starts with silence
-until the first server read. A stalled MMAP stream reopens on the mixer with the same mode and requeues
-guest frames the server has yet to read. A route change can still leave a gap. Host-tested with
-`cd runtime && cargo test --locked -p onebridges --lib native_passthrough` against fake MMAP and mixer
-reads, including stalled streams and a 65,537-frame native MMAP burst. Boot 37 verified passthrough but
-overflowed the earlier 500 ms ring. To check the larger ring, stage matching `xnuhost` and `oneios-audio`,
-check for `PCM passthrough`, `slips +0/-0`, `0 frames of silence cut`, and `0 frames dropped` during
-playback, and listen for distortion on steady playback and after pauses.
+unchanged, including quiet samples and partial chunks. Native playback keeps One UI's speaker level,
+including mute, across opens and route changes. Hosted virtio-snd keeps its clock correction, fades
+and 500 ms ring.
+
+Native playback targets 32 ms by default (`ONEIOS_AUDIO_TARGET_MS` overrides it). Its initial ring holds
+72,000 stereo frames (1.5 seconds) for bursts. The writer supplies silence while priming and after the
+queue runs dry. A stalled MMAP stream reopens on the mixer and requeues guest frames the server has
+yet to read. On native reopen the ring can grow by up to 24,000 frames to accommodate that tail without
+changing the playback target. A route change can still leave a gap and delay the queued audio.
+
+Host-tested and Android-built, **not booted**. From `runtime/`, run
+`cargo test --locked -p onebridges --lib native_passthrough` for fake MMAP and mixer reads,
+including a 65,537-frame MMAP burst and the [Boot 39 mixer backlog](../../docs/port-handoff/boot39-audio.md).
+Stage the matching runtime with the rebuilt `bin/oneios-audio`. During playback and after fallback
+check for `PCM passthrough`, `slips +0/-0`, `0 frames of silence cut`, and `0 frames dropped`.
+Listen for separation and distortion during steady playback and after pauses.
 
 The cell bridge distinguishes a modem route from a confirmed data slot.
 See [Identifying the mobile data slot](../../docs/hardware.md#identifying-the-mobile-data-slot)
