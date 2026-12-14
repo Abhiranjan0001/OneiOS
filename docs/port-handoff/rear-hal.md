@@ -100,6 +100,32 @@ and applies exposure, zoom and focus for the active lens. A missing or malformed
 template falls back to preview defaults with photo intent. An explicit restore prevents
 the next preview request from inheriting one-shot settings. The NDK path is unchanged.
 
+## One private Camera capture
+
+With a live native iPhone session, first open Camera, set Photo mode and select
+the lens. Confirm the shutter location and a non-sensitive scene. For a single
+authorized test shot, run the following from the repository root. Replace X and Y
+with the shutter center in screen percentages across and down.
+
+```sh
+tools/oneios-tool/target/debug/oneios-tool phone camera-photo out/rear-wide --tap X Y
+```
+
+The command checks the current takeover and lit display, sends a single touch
+and lift, and allows one 12-second Photos save window. It compares the names
+in the numbered camera folders before and after the tap. It requires one new
+HEIC or JPEG with a current timestamp and checks the live engine PID throughout.
+An interrupted session, stale file, ambiguous result, link or malformed container
+prevents saving. Choose a fresh base in an existing directory without links.
+The command writes a new local `out/rear-wide.HEIC` or `out/rear-wide.JPG` with
+mode `0600` and leaves the original in iOS Photos. The copy includes original
+metadata, potentially including location. Keep it private. There is no retry.
+If a copy fails, check Camera and Photos before considering another shot.
+
+The host fixture delivered byte-identical JPEG and HEIC files and one tap each.
+The tests cover older files, multiple additions, links, changed PID, output
+collisions and container truncation. Device capture remains to be verified.
+
 ## Verification
 
 Run these commands from `runtime/`.

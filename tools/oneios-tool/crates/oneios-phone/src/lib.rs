@@ -214,6 +214,14 @@ pub enum Command {
         #[arg(long)]
         out: std::path::PathBuf,
     },
+    /// With Camera open in native iOS, tap the shutter once and copy the one new photo privately.
+    CameraPhoto {
+        /// New local path without an extension. The command appends .HEIC or .JPG.
+        output_base: std::path::PathBuf,
+        /// Shutter coordinates in screen percentages, X across and Y down.
+        #[arg(long, required = true, num_args = 2, value_names = ["X", "Y"], action = clap::ArgAction::Set)]
+        tap: Vec<f64>,
+    },
     /// Only during a session: the panel's level (/sys/class/backlight/panel0-backlight/brightness)
     Backlight {
         #[command(subcommand)]
@@ -789,6 +797,9 @@ pub fn main(cli: Cli) -> i32 {
             Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
         }
         Command::Screenshot { out } => Adb::connect(serial).and_then(|adb| screenshot::run(&adb, &out)),
+        Command::CameraPhoto { output_base, tap } => {
+            Adb::connect(serial).and_then(|adb| screenshot::camera_photo(&adb, &output_base, tap[0], tap[1]))
+        }
         Command::Backlight { command: BacklightCommand::Status } => {
             Adb::connect(serial).and_then(|adb| session::backlight_status(&adb))
         }
@@ -1038,6 +1049,19 @@ mod cli_tests {
             }
             _ => panic!("expected Command::PullLog"),
         }
+    }
+
+    #[test]
+    fn camera_photo_requires_a_single_shutter_position() {
+        let parse = |flags: &[&str]| {
+            TestPhoneCli::try_parse_from(["phone", "camera-photo", "out/shot"].into_iter().chain(flags.iter().copied()))
+        };
+        let parsed = parse(&["--tap", "50", "82.5"]).unwrap();
+        assert!(matches!(parsed.cli.command, Command::CameraPhoto { output_base, tap }
+            if output_base == std::path::Path::new("out/shot") && tap == [50.0, 82.5]));
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--tap", "45"]).is_err());
+        assert!(parse(&["--tap", "50", "82", "--tap", "50", "82"]).is_err());
     }
 
     #[test]
