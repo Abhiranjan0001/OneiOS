@@ -560,7 +560,7 @@ fn scan_diag(ctx: &str, up: (u64, u64), dl: (u64, u64), big: &mut Vec<(u64, u32,
     acc.up.1 += up.1;
     acc.dl.0 += dl.0;
     acc.dl.1 += dl.1;
-    big.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    big.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
     big.truncate(4);
     acc.big = std::mem::take(big);
     if now.saturating_sub(*since) < 10_000_000 {
