@@ -2914,6 +2914,7 @@ unsafe fn get_u8_or_int_opt(fd: c_int, level: c_int, opt: c_int, out: &mut [u8])
     }
 }
 
+const DARWIN_TCP_RXT_CONNDROPTIME: c_int = 0x80;
 const DARWIN_TCP_CONNECTION_INFO: c_int = 0x106;
 const DARWIN_TCP_INFO: c_int = 0x200;
 
@@ -3141,6 +3142,45 @@ fn socket_linger(fd: c_int, a: &[u64], get: bool, ticks: bool) -> Sys {
     }
 }
 
+// CoreUtils sets TCP_RXT_MINIMUM_TIMEOUT (0x215) first and proceeds even if it fails.
+// Linux has no matching floor. Only TCP_RXT_CONNDROPTIME sets a drop deadline.
+fn tcp_drop_timeout(fd: c_int, a: &[u64], get: bool) -> Sys {
+    use crate::bsd_sysctl::{copy_in, copy_out};
+    let size = size_of::<c_int>();
+    if !get {
+        if a[4] < size as u64 {
+            return Sys::fail(d::EINVAL_);
+        }
+        let mut seconds: c_int = 0;
+        if !copy_in(ptr::from_mut(&mut seconds).cast(), a[3], size) {
+            return Sys::fail(d::EFAULT_);
+        }
+        let Some(ms) = seconds.checked_mul(1000).filter(|&ms| ms >= 0) else {
+            return Sys::fail(d::EINVAL_);
+        };
+        // SAFETY: Linux reads one signed integer in milliseconds. Zero restores its default.
+        return host(unsafe { setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, ptr::from_ref(&ms).cast(), size as _) });
+    }
+    let mut capacity: socklen_t = 0;
+    if !copy_in(ptr::from_mut(&mut capacity).cast(), a[4], size_of::<socklen_t>()) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let mut ms: c_int = 0;
+    let mut len = size as socklen_t;
+    // SAFETY: the option and its length point to writable local integers.
+    if unsafe { getsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, ptr::from_mut(&mut ms).cast(), &mut len) } < 0 {
+        return Sys::fail(d::err(errno()));
+    }
+    let seconds = ms / 1000;
+    let written = capacity.min(size as socklen_t);
+    if (written != 0 && !copy_out(a[3], ptr::from_ref(&seconds).cast(), written as usize))
+        || !copy_out(a[4], ptr::from_ref(&written).cast(), size_of::<socklen_t>())
+    {
+        return Sys::fail(d::EFAULT_);
+    }
+    Sys::ok(0)
+}
+
 fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
     let mut level = a[1] as c_int;
     let mut opt = a[2] as c_int;
@@ -3331,6 +3371,7 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                 0x10 => opt = TCP_KEEPIDLE,   // Darwin TCP_KEEPALIVE
                 0x101 => opt = TCP_KEEPINTVL, // Darwin TCP_KEEPINTVL
                 0x102 => opt = TCP_KEEPCNT,   // Darwin TCP_KEEPCNT
+                DARWIN_TCP_RXT_CONNDROPTIME => return tcp_drop_timeout(fd, a, get),
                 DARWIN_TCP_INFO | DARWIN_TCP_CONNECTION_INFO if get => return get_darwin_tcp_info(fd, a),
                 0x201 => opt = 25, // Darwin TCP_NOTSENT_LOWAT -> Linux TCP_NOTSENT_LOWAT (25)
                 0x20 | 0x105 => {
@@ -4328,6 +4369,73 @@ mod tests {
                     assert_eq!(socket_option(fd, &args, true), Sys::ok(0));
                     assert_eq!((val.read(), len.read()), (enabled, 4));
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn airplay_tcp_drop_timeout_reaches_linux_in_milliseconds() {
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: the value and socklen_t occupy separate words of this mapped guest page.
+        with_guest_page(0x990000, |page| unsafe {
+            let value = page.cast::<c_int>();
+            let len = page.add(8).cast::<socklen_t>();
+            for addr in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+                let listener = TcpListener::bind((addr, 0)).unwrap();
+                let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                let fd = client.as_raw_fd();
+                let call = |syscall, opt, buf, size| {
+                    let mut result = Sys::default();
+                    assert!(net_call(syscall, &[fd as u64, 6, opt, buf, size], &mut result));
+                    result
+                };
+                let linux_timeout = || {
+                    let mut ms: c_int = -1;
+                    let mut size = 4;
+                    assert_eq!(
+                        getsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, ptr::from_mut(&mut ms).cast(), &mut size),
+                        0
+                    );
+                    ms
+                };
+                // CoreUtils sets a minimum first, then always sets the drop deadline.
+                value.write(60);
+                assert_eq!(call(B_setsockopt, 0x215, page as u64, 4), Sys::fail(d::ENOPROTOOPT_));
+                assert_eq!(linux_timeout(), 0);
+                assert_eq!(call(B_setsockopt, 0x80, page as u64, 4), Sys::ok(0));
+                assert_eq!(linux_timeout(), 60_000);
+                value.write(-1);
+                len.write(8);
+                assert_eq!(call(B_getsockopt, 0x80, page as u64, len as u64), Sys::ok(0));
+                assert_eq!((value.read(), len.read()), (60, 4));
+                // XNU's sooptcopyout clips the value to the caller's buffer.
+                value.write(-1);
+                len.write(1);
+                assert_eq!(call(B_getsockopt, 0x80, page as u64, len as u64), Sys::ok(0));
+                assert_eq!((page.read(), page.add(1).read(), len.read()), (60, 0xff, 1));
+                for invalid in [-1, c_int::MAX] {
+                    value.write(invalid);
+                    assert_eq!(call(B_setsockopt, 0x80, page as u64, 4), Sys::fail(d::EINVAL_));
+                }
+                value.write(0);
+                assert_eq!(call(B_setsockopt, 0x80, page as u64, 3), Sys::fail(d::EINVAL_));
+                assert_eq!(call(B_setsockopt, 0x80, 0, 4), Sys::fail(d::EFAULT_));
+                assert_eq!(call(B_getsockopt, 0x80, page as u64, 0), Sys::fail(d::EFAULT_));
+                assert_eq!(linux_timeout(), 60_000);
+                assert_eq!(call(B_setsockopt, 0x80, page as u64, 4), Sys::ok(0));
+                assert_eq!(linux_timeout(), 0);
+                // A change through another handle must be visible to the guest.
+                let alias = client.try_clone().unwrap();
+                let ms = 12_000i32;
+                assert_eq!(
+                    setsockopt(alias.as_raw_fd(), IPPROTO_TCP, TCP_USER_TIMEOUT, ptr::from_ref(&ms).cast(), 4),
+                    0
+                );
+                len.write(4);
+                assert_eq!(call(B_getsockopt, 0x80, page as u64, len as u64), Sys::ok(0));
+                assert_eq!(value.read(), 12);
             }
         });
     }
