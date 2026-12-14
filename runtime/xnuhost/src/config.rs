@@ -2380,9 +2380,21 @@ impl Config {
         self.panel_fallback = self.panel_fallback.or(image.panel_fallback).or(device.panel_fallback);
         self.ipsw_profile = self.ipsw_profile.take().or(image.ipsw_profile.clone()).or(device.ipsw_profile.clone());
         take!(self, image, "display-direct", display_direct);
-        take!(self, image, "display-format", display_format);
-        if !self.given("display-format") && !image.given("display-format") && device.given("display-format") {
-            self.display_format = device.display_format;
+        // iKernel uses native scanout, not the hosted frame helper. Keep the
+        // placeholder format DRM-compatible even before finish_ikernel selects
+        // DRM, including when a previous XNU session left rgba16f in config.
+        if self.engine == Engine::Ikernel {
+            self.display_format = DisplayFormat::Bgrx8;
+        } else {
+            take!(self, image, "display-format", display_format);
+            // The X710 profile's wide-colour default belongs to SHM only.
+            if self.display == DisplayBackend::Shm
+                && !self.given("display-format")
+                && !image.given("display-format")
+                && device.given("display-format")
+            {
+                self.display_format = device.display_format;
+            }
         }
         // The KMS back end scans out 32-bit pixels: half floats only go to a display helper (shm) or nowhere.
         if self.display_format == DisplayFormat::Rgba16f && self.display == DisplayBackend::Drm {

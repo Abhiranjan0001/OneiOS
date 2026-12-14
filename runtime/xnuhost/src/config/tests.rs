@@ -1845,6 +1845,10 @@ fn host_device() {
     let tabs9 = rig.finish(Some(&tabs9_props), None, None).unwrap();
     assert!(tabs9.host == find("galaxy-tab-s9-wifi"));
     assert!(!tabs9.display_present_ahb && tabs9.display_format == DisplayFormat::Rgba16f);
+    let drm = rig.finish_sets(Some(&tabs9_props), None, &["display=drm"]).unwrap();
+    assert_eq!(drm.display_format, DisplayFormat::Bgrx8);
+    let incompatible = rig.finish_sets(Some(&tabs9_props), None, &["display=drm", "display-format=rgba16f"]);
+    assert_eq!(incompatible.unwrap_err().lines, ["display-format=rgba16f needs --display shm"]);
     assert!(!tabs9.ram_fit_terms_old && tabs9.ram_gpu_reserve == 896 << 20);
     assert_eq!(tabs9.ram_task_cost, 3 << 20);
     // Replay the X710's 5412 MiB after display connect with the recorded locked-session settings.
@@ -4023,6 +4027,41 @@ fn s25_ultra_perf_defaults_are_scoped_and_reversible() {
         assert!(!cfg.gpu_frame_offload && !cfg.task_trim_pacing);
     }
     fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn x710_ikernel_switch_does_not_inherit_hosted_frame_format() {
+    let dir = testdir("ikernel-x710");
+    let image = dir.join("image");
+    fs::create_dir_all(&image).unwrap();
+    for conf in ["", "display-format=rgba16f\ndisplay-present=window\n"] {
+        write(image.join("xnuhost.conf"), conf);
+        let args = [
+            "--session-abi",
+            "1",
+            "--mode",
+            "ikernel",
+            "--runtime",
+            "/data/runtime",
+            "--image",
+            image.to_str().unwrap(),
+            "--data",
+            "/data/data",
+            "--session",
+            "/data/session",
+            "--set",
+            "host-device=galaxy-tab-s9-wifi",
+            "--set",
+            "session-mode=takeover",
+        ];
+        for display in [&["--set", "display=drm"][..], &[][..]] {
+            let c = run(&[&args[..], display].concat()).expect("X710 native takeover");
+            assert_eq!(c.engine, Engine::Ikernel);
+            assert_eq!(c.display, DisplayBackend::Drm);
+            assert_eq!(c.display_format, DisplayFormat::Bgrx8);
+            assert_eq!((c.width, c.height, c.ikernel.ppi), (0, 0, 274));
+        }
+    }
 }
 
 /// engine=ikernel (`--mode ikernel`): no kernel, no disks, no guest RAM block, the panel by DRM takeover; the
