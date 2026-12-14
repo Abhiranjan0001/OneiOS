@@ -120,7 +120,7 @@ fn path_text(p: &Path) -> String {
 }
 
 fn metal_plugin_to_place(h: &Hook) -> Option<&Path> {
-    if h.device.as_deref() == Some("iPhone18,2") && h.allow_no_metal {
+    if matches!(h.device.as_deref(), Some("iPhone18,2" | "iPad17,3")) && h.allow_no_metal {
         return None;
     }
     h.metal_plugin.as_deref().filter(|p| is_dir(p))
@@ -211,6 +211,9 @@ pub fn run_hook(h: &Hook) -> Result<HookDone> {
         None => argv.extend(["--root".into(), path_text(&h.os_root)]),
     }
     argv.extend(["--data".into(), path_text(&h.data), "--out".into(), path_text(&out)]);
+    if let Some(d) = h.device.as_deref().filter(|d| crate::config::device_profile_name(Some(d)).is_some()) {
+        argv.extend(["--device".into(), d.to_string()]);
+    }
     if let Some(b) = &h.build {
         argv.extend(["--build".into(), b.clone()]);
     }

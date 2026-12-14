@@ -69,6 +69,8 @@ fn host_device() {
                     | "thermal-cap-dwell-ms"
                     | "thermal-cap-uclamp-max"
                     | "display-ack"
+                    | "display-present"
+                    | "display-format"
                     | "gpu-anim-hold-ms"
                     | "cpu-ui-hold-ms"
                     | "hz"
@@ -79,6 +81,8 @@ fn host_device() {
                     | "astc"
                     | "ios16-serial"
                     | "pen"
+                    | "pen-rotate"
+                    | "touch-rotate"
                     | "encoder"
                     | "session-mode"
                     | "wifi"
@@ -86,6 +90,7 @@ fn host_device() {
                     | "s26-gpu-refresh-budget"
                     | "s26-gpu-blob-prep"
                     | "ram-gpu-reserve"
+                    | "ram-fit-terms"
                     | "ram-tasks"
                     | "ram-tasks-awake"
                     | "ram-task-cost"
@@ -168,9 +173,10 @@ fn host_device() {
     assert!(std::ptr::eq(host_find("XIAOMI-MI-A3").unwrap(), &t[9]));
     assert!(std::ptr::eq(host_find("GALAXY-FLIP6").unwrap(), &t[10]));
     assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[11]) && host_find("pixel").is_none());
+    assert!(std::ptr::eq(host_find("GALAXY-TAB-S9-WIFI").unwrap(), &t[13]));
     assert_eq!(
         host_names(),
-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7"
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-tab-s9-wifi"
     );
     for (model, dev, soc, want) in [
         ("SM-S916B", "dm2q", "SM8550", "galaxy-s23-plus"),
@@ -232,6 +238,7 @@ fn host_device() {
         ("s22-only-platform", "", "", "taro", "", "", "unknown"),
         ("s23", "SM-S911B", "dm1q", "kalama", "SM8550", "QTI", "galaxy-s23"),
         ("s23-plat", "", "", "kalama", "", "", "galaxy-s23"),
+        ("tab-s9-wifi", "SM-X710", "gts9wifi", "kalama", "SM8550", "QTI", "galaxy-tab-s9-wifi"),
     ] {
         let p = phone(&tmp, name, model, device, platform, soc, maker);
         let (got, why) = detect(&p, &empty);

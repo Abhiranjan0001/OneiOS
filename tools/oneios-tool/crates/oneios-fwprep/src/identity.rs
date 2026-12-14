@@ -179,6 +179,7 @@ pub fn panel_for_model(model: &str) -> Option<[i32; 3]> {
         "Watch7,2" | "Watch7,4" => Some([396, 484, 326]), // Series 9, 45 mm
         "Watch7,5" => Some([410, 502, 338]),     // Ultra 2
         "MacBookAir10,1" => Some([2560, 1600, 227]), // MacBook Air 13" M1
+        "iPad17,3" => Some([2064, 2752, 264]),   // J820AP, 13-inch iPad Pro
         "iPad14,1" | "iPad14,2" => Some([1488, 2266, 326]), // iPad mini (6th generation)
         _ => None,
     }

@@ -86,7 +86,11 @@ The hosted AHardwareBuffer path waits for a release fence or completion notifica
   layer (the log says `the frame is the panel's size: shown 1:1, not scaled`). A frame of another size (a
   mismatch: an override on xnuhost's side, or a panel that stayed in a lower mode) is scaled by the compositor
   to the largest rectangle of its aspect, centred, over a black layer that fills the bars (1320x2868 on
-  1440x3120: 1436x3120 at x = 2). Both layers are at the top of the built-in display's stack.
+  1440x3120: 1436x3120 at x = 2). When the guest's and panel's orientations differ, the helper rotates the
+  layer 90 degrees clockwise by default before fitting it. `--rotate 0|90|180|270` selects another clockwise
+  rotation and `--rotate auto` restores the aspect-based choice. On the Tab S9, the 2048x1280 guest is rotated and scaled
+  onto the 1600x2560 Android panel; the host profile applies the inverse 270-degree mapping to touch and S Pen.
+  Both layers are at the top of the built-in display's stack.
 - **The panel.** The modes come from surfaceflinger (`DisplayControl`, the way scrcpy reads them): the active
   one, and the native one, which is the largest the panel has at its highest refresh rate. With `--takeover` (a
   session: system_server is gone) the panel is asked for the native mode in **every** takeover: the display's
@@ -120,8 +124,11 @@ The hosted AHardwareBuffer path waits for a release fence or completion notifica
   shown 1:1 or scaled. Not booted with this change yet: the proof on the phone is the first line's `mode id` and
   the second line, with the panel at 120 Hz under Motion smoothness Standard (`dumpsys SurfaceFlinger` beside the
   session, or the guest's frame rate). Without `--takeover` nothing of the display is
-  changed and the logical size comes from the display manager. The layer votes for the mode's highest refresh
-  rate (`setFrameRate`, 120 Hz on this panel), which is the rate the guest's vsync tick runs at.
+  changed and the logical size comes from the display manager. By default the layer votes for the mode's highest refresh
+  rate (`setFrameRate`, 120 Hz on this panel). The Galaxy Tab S9 Wi-Fi (SM-X710) launch path passes `--hz 60` to
+  match its guest profile; its latest session log showed that SurfaceFlinger chose 30 Hz after the helper requested
+  120 Hz while the guest itself was configured for 60 Hz. This change aligns the helper vote and present cadence;
+  it does not establish that the refresh vote alone caused the observed flicker or slow response.
   Whether One UI's resolution setting is a panel mode or only a logical size on this phone is not known; the
   helper's `panel modes: active ..., native ...` line of the first run says.
 - **Frames.** One copy per frame, of the damaged rectangle only: the window copies back what the last buffer had
@@ -204,7 +211,8 @@ The hosted AHardwareBuffer path waits for a release fence or completion notifica
 
 ```
 oneios-display (--session DIR | --socket PATH) [--takeover] [--wait SECONDS] [--logical WxH]
-               [--hz N] [--format bgra|rgbx] [--dataspace auto|unknown|srgb|p3|scrgb|scrgb-linear] [--no-projection] [--no-direct]
+               [--hz N] [--format bgra|rgbx] [--dataspace auto|unknown|srgb|p3|scrgb|scrgb-linear]
+               [--rotate auto|0|90|180|270] [--no-projection] [--no-direct]
 ```
 
 `--format` chooses among the 8-bit layouts only; a half-float frame always gets `RGBA_FP16` buffers first.

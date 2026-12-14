@@ -512,11 +512,11 @@ fn kernel(root: &Path, stage: &Path) -> Result<bool> {
             ));
         }
         let profile = json_string(&value, "profile").unwrap_or_default();
-        let build = profile.rsplit('-').next().unwrap_or_default();
-        if build.is_empty() || !build.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        let build = pack::kernel_build_key(&profile);
+        if build.is_empty() {
             return fail(format!("KERNEL_MORE_DIRS: {}'s record names profile '{profile}'", dir.display()));
         }
-        let dest = stage.join("kernel").join(build);
+        let dest = stage.join("kernel").join(&build);
         if dest.exists() {
             return fail(format!("KERNEL_MORE_DIRS: a second kernel for build {build} ({})", dir.display()));
         }

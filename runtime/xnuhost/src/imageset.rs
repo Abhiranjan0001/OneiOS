@@ -481,7 +481,12 @@ pub struct ImageFile {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageSet {
     pub dir: String,
+    pub os: String,
     pub build: String,
+    pub device: String,
+    pub board: String,
+    pub chip_id: Option<u32>,
+    pub board_id: Option<u32>,
     pub data_uuid: String,
     pub data_name: String,
     pub store_gib: u32,
@@ -489,6 +494,11 @@ pub struct ImageSet {
 }
 
 impl ImageSet {
+    /// Whether this image set targets iPadOS (`os = "iPadOS"` or `device` starting with `"iPad"`).
+    pub fn is_ipad(&self) -> bool {
+        self.os == "iPadOS" || self.device.starts_with("iPad")
+    }
+
     /// xh_imageset_load: Ok(Some) read; Ok(None) the folder has no manifest.json (a bench folder: nothing is
     /// verified, and the log says so); Err a manifest that cannot be used, and why.
     pub fn load(dir: &str) -> Result<Option<ImageSet>, Error> {
@@ -513,6 +523,11 @@ impl ImageSet {
         }
         let mut set = ImageSet { dir: dir.to_owned(), ..ImageSet::default() };
         set.build = j.str(j.get(root, "build"), 16).ok_or("manifest.json: no build")?;
+        set.os = j.str(j.get(root, "os"), 32).unwrap_or_default();
+        set.device = j.str(j.get(root, "device"), 32).unwrap_or_default();
+        set.board = j.str(j.get(root, "board"), 32).unwrap_or_default();
+        set.chip_id = j.u64(j.get(root, "chip_id")).and_then(|n| u32::try_from(n).ok());
+        set.board_id = j.u64(j.get(root, "board_id")).and_then(|n| u32::try_from(n).ok());
         let data = j.get(root, "data");
         if data.is_some_and(|d| j.at(d) == b'{') {
             match (j.str(j.get(data, "volume_uuid"), 40), j.str(j.get(data, "volume_name"), 32)) {
@@ -770,17 +785,31 @@ impl Verify {
     /// outside any lock, in a buffer of the calling thread; the verified bitmap is lock-free (`AtomicU8`). Two threads
     /// that meet on one unchecked chunk both check it.
     pub fn range(&self, file: &File, offset: u64, length: u64) -> Result<(), IoFailed> {
+        self.range_with_copy(file, offset, length, |_| Ok(())).map(|_| ())
+    }
+
+    /// On a cold single-chunk read, supply exactly the requested bytes from the verified buffer.
+    /// False means the caller must read the range normally. Do not expose a partial multi-chunk request.
+    pub(crate) fn range_with_copy(
+        &self,
+        file: &File,
+        offset: u64,
+        length: u64,
+        copy: impl FnOnce(&[u8]) -> Result<(), IoFailed>,
+    ) -> Result<bool, IoFailed> {
         thread_local! {
             static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
         if length == 0 {
-            return Ok(());
+            return Ok(false);
         }
         if offset >= self.size || length > self.size - offset {
             return Err(IoFailed);
         }
         let chunk = self.chunk as u64;
-        for c in offset / chunk..=(offset + length - 1) / chunk {
+        let first = offset / chunk;
+        let last = (offset + length - 1) / chunk;
+        for c in first..=last {
             if self.is_done(c) {
                 continue;
             }
@@ -798,8 +827,13 @@ impl Verify {
                 return Err(IoFailed);
             }
             self.done[c as usize / 8].fetch_or(1 << (c % 8), Ordering::Release);
+            if first == last {
+                let start = (offset - at) as usize;
+                BUFFER.with(|b| copy(&b.borrow()[start..start + length as usize]))?;
+                return Ok(true);
+            }
         }
-        Ok(())
+        Ok(false)
     }
 
     #[inline]

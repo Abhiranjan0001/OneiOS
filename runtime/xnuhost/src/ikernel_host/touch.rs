@@ -64,6 +64,7 @@ impl Default for Slot {
 /// The touchscreen's state machine: evdev events in, panel-link records out (pure, for the tests).
 pub struct Touch {
     pub ax: Axis,
+    rotate: u32,
     pub ay: Axis,
     slots: [Slot; SLOTS],
     cur: usize,
@@ -74,6 +75,7 @@ pub struct Touch {
 impl Touch {
     pub fn new(ax: Axis, ay: Axis) -> Touch {
         Touch {
+            rotate: 0,
             ax,
             ay,
             slots: [Slot::default(); SLOTS],
@@ -115,6 +117,15 @@ impl Touch {
     }
 
     fn frame(&mut self, ns: u64) -> &[u8] {
+        let point = |x, y| {
+            let (x, y) = (self.ax.unit(x), self.ay.unit(y));
+            match self.rotate {
+                90 => (1.0 - y, x),
+                180 => (1.0 - x, 1.0 - y),
+                270 => (y, 1.0 - x),
+                _ => (x, y),
+            }
+        };
         let out = &mut self.records;
         out.clear();
         for (i, s) in self.slots.iter_mut().enumerate() {
@@ -125,12 +136,8 @@ impl Touch {
                     out.extend_from_slice(&wire::time(ns));
                 }
                 // a new contact in the same slot within one frame: the old one lifts first
-                out.extend_from_slice(&wire::touch(
-                    i as u32,
-                    Phase::Up,
-                    self.ax.unit(s.sent.0),
-                    self.ay.unit(s.sent.1),
-                ));
+                let (x, y) = point(s.sent.0, s.sent.1);
+                out.extend_from_slice(&wire::touch(i as u32, Phase::Up, x, y));
                 Phase::Down
             } else if s.sent_id < 0 && s.id >= 0 {
                 Phase::Down
@@ -143,7 +150,8 @@ impl Touch {
                 out.extend_from_slice(&wire::time(ns));
             }
             let (x, y) = if phase == Phase::Up { s.sent } else { (s.x, s.y) };
-            out.extend_from_slice(&wire::touch(i as u32, phase, self.ax.unit(x), self.ay.unit(y)));
+            let (x, y) = point(x, y);
+            out.extend_from_slice(&wire::touch(i as u32, phase, x, y));
             s.sent_id = s.id;
             s.sent = (s.x, s.y);
         }
@@ -275,7 +283,7 @@ fn native_touch_present() -> bool {
     })
 }
 
-fn open_devices() -> Vec<Device> {
+fn open_devices(rotate: u32) -> Vec<Device> {
     let mut out: Vec<Device> = Vec::new();
     let mut have_touch = false;
     let native_touch = native_touch_present();
@@ -316,7 +324,7 @@ fn open_devices() -> Vec<Device> {
             if wake_enabled {
                 logi!("ikernel: input: native touchscreen supports hardware wake (KEY_WAKEUP, guest display off only)");
             }
-            Some(Touch::new(ax, ay))
+            Some(Touch { rotate, ..Touch::new(ax, ay) })
         } else {
             logi!("ikernel: input {} \"{}\" keys, not grabbed", path, name);
             None
@@ -339,8 +347,9 @@ impl Reader {
         panel: Arc<Panel>,
         on_power_key: Box<dyn Fn() + Send + Sync>,
         boost: Option<Arc<KgslBoost>>,
+        rotate: u32,
     ) -> Option<Reader> {
-        let devices = open_devices();
+        let devices = open_devices(rotate);
         if devices.is_empty() {
             logi!("ikernel: input: no touchscreen or side key under /dev/input");
             return None;
@@ -716,6 +725,27 @@ mod tests {
         t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), &mut none);
         let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
         assert_eq!(r[1], wire::ClientMsg::Touch { finger: 1, phase: Phase::Up as u32, x: 1.0, y: 0.25 });
+    }
+
+    #[test]
+    fn tab_s9_rotates_down_move_and_up() {
+        let mut t = Touch::new(Axis { min: 0, max: 1000 }, Axis { min: 0, max: 2000 });
+        t.rotate = 270;
+        let mut none = || None;
+        for e in [ev(EV_ABS, ABS_MT_SLOT, 1), ev(EV_ABS, ABS_MT_TRACKING_ID, 7), ev(EV_ABS, ABS_MT_POSITION_X, 500)] {
+            assert!(t.event(&e, &mut none).is_empty());
+        }
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 500), &mut none);
+        let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(r[0], wire::ClientMsg::Time(1_000_500_000));
+        assert_eq!(r[1], wire::ClientMsg::Touch { finger: 1, phase: Phase::Down as u32, x: 0.25, y: 0.5 });
+        assert!(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none).is_empty(), "nothing changed: nothing sent");
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 1000), &mut none);
+        let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(r[1], wire::ClientMsg::Touch { finger: 1, phase: Phase::Move as u32, x: 0.25, y: 0.0 });
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), &mut none);
+        let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(r[1], wire::ClientMsg::Touch { finger: 1, phase: Phase::Up as u32, x: 0.25, y: 0.0 });
     }
 
     #[test]

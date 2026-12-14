@@ -1839,6 +1839,30 @@ fn host_device() {
     c.boot_args = off.boot_args.clone();
     c.hw = HwSettings::default();
     assert_eq!(c, off);
+    // Galaxy Tab S9 Wi-Fi: landscape 2048x1280@60 @2x with 270 deg touch/pen rotation, window present,
+    // half-float frames for iPad17,3 RGhA swaps, and task-aware fit terms with 896M GPU reserve.
+    let tabs9_props = host_props(&dir, "tabs9", "SM-X710", "SM8550");
+    let tabs9 = rig.finish(Some(&tabs9_props), None, None).unwrap();
+    assert!(tabs9.host == find("galaxy-tab-s9-wifi"));
+    assert!(!tabs9.display_present_ahb && tabs9.display_format == DisplayFormat::Rgba16f);
+    assert!(!tabs9.ram_fit_terms_old && tabs9.ram_gpu_reserve == 896 << 20);
+    assert_eq!(tabs9.ram_task_cost, 3 << 20);
+    // Replay the X710's 5412 MiB after display connect with the recorded locked-session settings.
+    let terms = FitTerms { reserve: 1536 << 20, awake: 150, ..tabs9.fit_terms() };
+    let fit = ram_fit(5412 << 20, &terms);
+    assert_eq!(ram_fit_auto(7213 << 20, 90, 1536 << 20, Some(fit)).0, 2048 << 20);
+    assert_eq!((tabs9.width, tabs9.height, tabs9.scale, tabs9.hz), (2048, 1280, 2, 60));
+    assert_eq!((tabs9.touch_rotate, tabs9.pen_rotate), (TouchRotate::R270, PenRotate::R270));
+    let tabs9_over = rig
+        .finish_sets(
+            Some(&tabs9_props),
+            None,
+            &["display-present=ahb", "display-format=bgrx", "touch-rotate=0", "pen-rotate=0", "hz=120"],
+        )
+        .unwrap();
+    assert!(tabs9_over.display_present_ahb && tabs9_over.display_format == DisplayFormat::Bgrx8);
+    assert_eq!(tabs9_over.hz, 120);
+    assert_eq!((tabs9_over.touch_rotate, tabs9_over.pen_rotate), (TouchRotate::R0, PenRotate::R0));
     // The S26 Ultra: takeover session + flagship thermal/efficiency defaults + brightness cap, audio probe prefill, CPU env.
     let props = host_props(&dir, "s26u", "SM-S948B", "SM8850");
     let c = rig.finish(Some(&props), None, None).unwrap();
@@ -2033,9 +2057,13 @@ fn host_device() {
                 "return-graceful-ms" => assert_eq!(c.return_graceful_ms, want.return_graceful_ms),
                 "astc" => assert_eq!(c.astc, want.astc),
                 "pen" => assert_eq!(c.pen, want.pen),
+                "pen-rotate" => assert_eq!(c.pen_rotate, want.pen_rotate),
+                "touch-rotate" => assert_eq!(c.touch_rotate, want.touch_rotate),
                 "encoder" => assert_eq!(c.encoder, want.encoder),
                 "session-mode" => assert_eq!(c.session_mode, want.session_mode),
                 "display-ack" => assert_eq!(c.display_ack_send, want.display_ack_send),
+                "display-present" => assert_eq!(c.display_present_ahb, want.display_present_ahb),
+                "display-format" => assert_eq!(c.display_format, want.display_format),
                 "cpu-pin" => assert_eq!(c.cpu_pin, want.cpu_pin),
                 "brightness-hold-off" => assert_eq!(c.brightness_hold_off, want.brightness_hold_off),
                 "memory-class" => assert_eq!(c.memory_class, want.memory_class),
@@ -2050,6 +2078,7 @@ fn host_device() {
                 "thermal-cap-dwell-ms" => assert_eq!(c.thermal_cap_dwell_ms, want.thermal_cap_dwell_ms),
                 "boot-args-add" => {}
                 "ram-gpu-reserve" => assert_eq!(c.ram_gpu_reserve, want.ram_gpu_reserve),
+                "ram-fit-terms" => assert_eq!(c.ram_fit_terms_old, want.ram_fit_terms_old),
                 "ram-tasks" => assert_eq!(c.ram_tasks, want.ram_tasks),
                 "ram-tasks-awake" => assert_eq!(c.ram_tasks_awake, want.ram_tasks_awake),
                 "ram-task-cost" => assert_eq!(c.ram_task_cost, want.ram_task_cost),
@@ -2661,6 +2690,21 @@ oneios-legacy-registered-ports=1 oneios-mac-exec-skip=mediaserverd,TVRemoteConne
 }
 
 #[test]
+fn ipados_j820_boot_args_respect_existing_values() {
+    let mut args = "debug=0x14e".to_owned();
+    assert_eq!(
+        ipados_j820_boot_args(&mut args, BOOT_ARGS_SIZE).unwrap(),
+        "oneios-audio-tunings oneios-cmcapture-model"
+    );
+    assert!(args.contains("oneios-audio-tunings=J820"));
+    assert!(args.contains("oneios-cmcapture-model=J820"));
+    assert_eq!(ipados_j820_boot_args(&mut args, BOOT_ARGS_SIZE).unwrap(), "");
+    let mut custom = "oneios-cmcapture-model=CUSTOM".to_owned();
+    assert_eq!(ipados_j820_boot_args(&mut custom, BOOT_ARGS_SIZE).unwrap(), "oneios-audio-tunings");
+    assert!(custom.contains("oneios-cmcapture-model=CUSTOM"));
+}
+
+#[test]
 fn ios16_boot_args_are_roottweaks_20f66_words() {
     // roottweak writes the same words into a new 20F66 image's boot-args (oneios-tweaks apply.rs): the two lists agree
     let apply = include_str!("../../../../tools/oneios-tool/crates/oneios-tweaks/src/apply.rs");
@@ -2917,6 +2961,7 @@ fn the_catalog() {
         ("wifi", Wifi::ALL.iter().map(|v| v.as_str()).collect()),
         ("pen", Pen::ALL.iter().map(|v| v.as_str()).collect()),
         ("pen-rotate", PenRotate::ALL.iter().map(|v| v.as_str()).collect()),
+        ("touch-rotate", TouchRotate::ALL.iter().map(|v| v.as_str()).collect()),
         ("encoder", Encoder::ALL.iter().map(|v| v.as_str()).collect()),
         ("camera-vm", CameraVm::ALL.iter().map(|v| v.as_str()).collect()),
         ("non-pac-emu", NonPacEmu::ALL.iter().map(|v| v.as_str()).collect()),

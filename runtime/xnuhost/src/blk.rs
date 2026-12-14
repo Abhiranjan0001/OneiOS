@@ -219,10 +219,22 @@ impl Blk {
     /// A read into a part of a guest's chain (it must be writable by the device).
     pub fn read_iov(&self, offset: u64, iov: &Viov) -> Result<(), IoFailed> {
         let length = iov.len() as u64;
-        if !iov.writable() {
+        if !iov.writable() || !self.in_range(offset, length) {
             return Err(IoFailed);
         }
-        self.checked(offset, length)?;
+        if let Some(v) = self.verify.get() {
+            let copied = v.range_with_copy(&self.file, offset, length, |bytes| {
+                if iov.write_at(0, bytes) == bytes.len() {
+                    Ok(())
+                } else {
+                    Err(IoFailed)
+                }
+            })?;
+            if copied {
+                self.count_read(length);
+                return Ok(());
+            }
+        }
         // SAFETY: the part is mapped guest memory of `length` bytes the device may write (Viov's contract); pread writes
         // only inside it.
         unsafe { pio(self.file.as_raw_fd(), iov.as_ptr(), length, offset, false) }?;

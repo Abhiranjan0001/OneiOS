@@ -272,6 +272,10 @@ named!(
     PenRotate { Auto = "auto", R0 = "0", R90 = "90", R180 = "180", R270 = "270" }
 );
 named!(
+    /// touch-rotate=: the touchscreen's coordinates turned clockwise onto the guest frame.
+    TouchRotate { R0 = "0", R90 = "90", R180 = "180", R270 = "270" }
+);
+named!(
     /// encoder=: off (the default until a phone session proves it) | auto: the video encoder bridge
     /// (runtime/bridges/encoder), /arm-io/virtio-media-0 with a media-host-pool: the phone's MediaCodec through the
     /// oneios-encoder helper in a session (the bridges on), the stand-in encoder inside xnuhost with the bridges off (a
@@ -425,6 +429,18 @@ impl PenRotate {
             PenRotate::R90 => Some(90),
             PenRotate::R180 => Some(180),
             PenRotate::R270 => Some(270),
+        }
+    }
+}
+
+impl TouchRotate {
+    /// The clockwise turn in degrees.
+    pub fn degrees(self) -> u32 {
+        match self {
+            TouchRotate::R0 => 0,
+            TouchRotate::R90 => 90,
+            TouchRotate::R180 => 180,
+            TouchRotate::R270 => 270,
         }
     }
 }
@@ -661,6 +677,7 @@ const GIVEN_KEYS: &[&str] = &[
     "pen",
     "pen-rotate",
     "pen-mirror",
+    "touch-rotate",
     "sensors",
     "sensors-hz",
     "s24-motion-coalesce",
@@ -925,6 +942,7 @@ pub struct Config {
     pub pen_rotate: PenRotate,
     /// pen-mirror=1: then mirrored left to right
     pub pen_mirror: bool,
+    pub touch_rotate: TouchRotate,
     pub sensors: Sensors,
     /// sensors-hz=N (5..200, default 50): the accelerometer's and gyroscope's rate (the magnetometer's at most 25)
     pub sensors_hz: u32,
@@ -1437,6 +1455,7 @@ impl Config {
             pen: Pen::Off,
             pen_rotate: PenRotate::Auto,
             pen_mirror: false,
+            touch_rotate: TouchRotate::R0,
             sensors: Sensors::Auto, // on by default since 2026-11-25 (the owner: every new fix on); off: no socket opened
             sensors_hz: 50,
             sensors_light: None,
@@ -1714,6 +1733,7 @@ impl Config {
             "pen" => self.pen = named(Pen::parse(value))?,
             "pen-rotate" => self.pen_rotate = named(PenRotate::parse(value))?,
             "pen-mirror" => self.pen_mirror = flag(value)?,
+            "touch-rotate" => self.touch_rotate = named(TouchRotate::parse(value))?,
             "sensors" => self.sensors = named(Sensors::parse(value))?,
             "sensors-hz" => self.sensors_hz = number(value, 5, 200)?,
             "s24-motion-coalesce" => self.s24_motion_coalesce = flag(value)?,
@@ -2069,6 +2089,7 @@ impl Config {
         take!(self, image, "pen", pen);
         take!(self, image, "pen-rotate", pen_rotate);
         take!(self, image, "pen-mirror", pen_mirror);
+        take!(self, image, "touch-rotate", touch_rotate);
         // sensors=, sensors-hz=, sensors-light= of the image set: how a phone session turns the sensor hub off (sensors=off) or to ssc.
         take!(self, image, "sensors", sensors);
         take!(self, image, "sensors-hz", sensors_hz);
@@ -2212,6 +2233,9 @@ impl Config {
         take!(self, image, "keystore-tee-alias", keystore_tee_alias);
         take!(self, image, "display-post", display_post_serial);
         take!(self, image, "display-present", display_present_ahb);
+        if !self.given("display-present") && !image.given("display-present") && device.given("display-present") {
+            self.display_present_ahb = device.display_present_ahb;
+        }
         take!(self, image, "display-ack", display_ack_send);
         take!(self, image, "display-drm-gpu-blit", display_drm_gpu_blit);
         if !self.given("display-ack") && !image.given("display-ack") && device.given("display-ack") {
@@ -2357,6 +2381,9 @@ impl Config {
         self.ipsw_profile = self.ipsw_profile.take().or(image.ipsw_profile.clone()).or(device.ipsw_profile.clone());
         take!(self, image, "display-direct", display_direct);
         take!(self, image, "display-format", display_format);
+        if !self.given("display-format") && !image.given("display-format") && device.given("display-format") {
+            self.display_format = device.display_format;
+        }
         // The KMS back end scans out 32-bit pixels: half floats only go to a display helper (shm) or nowhere.
         if self.display_format == DisplayFormat::Rgba16f && self.display == DisplayBackend::Drm {
             return Err(ConfigError::new("display-format=rgba16f needs --display shm"));
@@ -2384,6 +2411,12 @@ impl Config {
         // video decoder (`ONEIOS CODEC: 0 virtio-media device(s)`): Safari's video was decoded in software on the CPU.
         if !self.given("pen") && !image.given("pen") && device.given("pen") {
             self.pen = device.pen;
+        }
+        if !self.given("pen-rotate") && !image.given("pen-rotate") && device.given("pen-rotate") {
+            self.pen_rotate = device.pen_rotate;
+        }
+        if !self.given("touch-rotate") && !image.given("touch-rotate") && device.given("touch-rotate") {
+            self.touch_rotate = device.touch_rotate;
         }
         if !self.given("encoder") && !image.given("encoder") && device.given("encoder") {
             self.encoder = device.encoder;
@@ -2545,6 +2578,9 @@ impl Config {
     /// lock and the prefault size a block this mode does not have; iOS's processes allocate like any Linux process).
     fn finish_ikernel(&mut self, image: &Config) -> Result<(), ConfigError> {
         self.ikernel.merge_under(&image.ikernel);
+        if self.host.is_some_and(|h| h.0.name == "galaxy-tab-s9-wifi") && !self.ikernel.was_set("ikernel-ppi") {
+            self.ikernel.ppi = 274;
+        }
         let (runtime, image_dir, data) = (self.runtime.clone(), self.image.clone(), self.data.clone());
         self.ikernel.resolve(&runtime, &image_dir, &data, &|p| Path::new(p).is_file());
         if !self.given("display") && !image.given("display") {
@@ -2667,6 +2703,9 @@ impl Config {
         // The headroom: smaller with a lock that can work (no zram pool or working set for the guest's pages), which is
         // asked here, before the size is known (ramfix::can_lock: CAP_IPC_LOCK, or no RLIMIT_MEMLOCK).
         take!(self, image, "ram-fit-terms", ram_fit_terms_old);
+        if !self.given("ram-fit-terms") && !image.given("ram-fit-terms") && device.given("ram-fit-terms") {
+            self.ram_fit_terms_old = device.ram_fit_terms_old;
+        }
         // ram-ondemand locks each page as it comes in: the same headroom as a whole lock.
         self.ram_lock_expected = (self.ram_lock || self.ram_ondemand) && can_lock();
         if !self.given("ram-session-reserve") {
@@ -3072,16 +3111,21 @@ impl Config {
             | "display-ack"
             | "display-drm-gpu-blit"
             | "gpu-kgsl-ui-rb"
+            | "display-present"
+            | "display-format"
             | "gpu-anim-hold-ms"
             | "s26-gpu-refresh-budget"
             | "s26-gpu-blob-prep"
             | "cpu-ui-hold-ms"
             | "pen"
+            | "pen-rotate"
+            | "touch-rotate"
             | "encoder"
             | "session-mode"
             | "wifi"
             | "gpu-level"
             | "ram-gpu-reserve"
+            | "ram-fit-terms"
             | "ram-tasks"
             | "ram-tasks-awake"
             | "ram-task-cost"
@@ -3225,6 +3269,8 @@ fn device_key(key: &str) -> bool {
             | "display-ack"
             | "display-drm-gpu-blit"
             | "gpu-kgsl-ui-rb"
+            | "display-present"
+            | "display-format"
             | "gpu-anim-hold-ms"
             | "s26-gpu-refresh-budget"
             | "s26-gpu-blob-prep"
@@ -3237,11 +3283,14 @@ fn device_key(key: &str) -> bool {
             | "astc"
             | "ios16-serial"
             | "pen"
+            | "pen-rotate"
+            | "touch-rotate"
             | "encoder"
             | "session-mode"
             | "wifi"
             | "gpu-level"
             | "ram-gpu-reserve"
+            | "ram-fit-terms"
             | "ram-tasks"
             | "ram-tasks-awake"
             | "ram-task-cost"
@@ -3320,9 +3369,22 @@ com.apple.followupd,com.apple.tailspind";
 /// The words of [`IOS16_BOOT_ARGS`] that `args` does not name already, added (the command line's and the image set's
 /// win); the names of those added, space-separated (empty: all were named). Err when they do not fit `size` bytes.
 pub fn ios16_boot_args(args: &mut String, size: usize) -> Result<String, NoRoom> {
+    add_missing_boot_args(args, size, IOS16_BOOT_ARGS)
+}
+
+/// Boot arguments an iPadOS J820 guest needs when an image set's `xnuhost.conf` omits them: point kernel
+/// 0078/0088 at the J820 audio tunings and CMCapture model folder.
+pub const IPADOS_J820_BOOT_ARGS: &str = "oneios-audio-tunings=J820 oneios-cmcapture-model=J820";
+
+/// The words of [`IPADOS_J820_BOOT_ARGS`] that `args` does not name already, added (an explicit setting wins).
+pub fn ipados_j820_boot_args(args: &mut String, size: usize) -> Result<String, NoRoom> {
+    add_missing_boot_args(args, size, IPADOS_J820_BOOT_ARGS)
+}
+
+fn add_missing_boot_args(args: &mut String, size: usize, defaults: &str) -> Result<String, NoRoom> {
     let mut next = args.clone();
     let mut added = Vec::new();
-    for w in words(IOS16_BOOT_ARGS) {
+    for w in words(defaults) {
         let name = w.split('=').next().unwrap_or(w);
         if !boot_arg_named(&next, name) {
             append_arg(&mut next, size, w)?;

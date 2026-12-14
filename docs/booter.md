@@ -75,7 +75,7 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | (checked and changed by `oneios-tool conf` / `phone conf`, 2026-11-25 / 2026-11-29) | | `oneios-tool conf show\|check\|set\|unset\|write\|restore FILE` reads an `xnuhost.conf` (C blanks trimmed, `#` comments, `KEY=VALUE`) and changes one switch at a time with every other line kept, a kernel switch as a word of the one `boot-args-add=` line; every value is checked against the switch catalog `runtime/switches` (crate `oneios-switches`), which also makes the `switches:` line and which `config::tests::the_catalog` checks against this parser. `oneios-tool phone conf show\|push\|set\|unset\|clear` edits `<stage>/config/xnuhost.conf` directly on the phone without touching `image/` or `manifest.json` ([tools/oneios-tool/README.md](../tools/oneios-tool/README.md) "switches and conf" and "phone") |
 | `--width W --height H`, `--hz N` (or `width=`, `height=`, `hz=` in the image set's `xnuhost.conf`) | the display helper's report of the panel | the guest's display mode (section 2.8); for a PC run or another panel |
 | `--set panel-fallback=WxH[@HZ]` (or `panel-fallback=` in `xnuhost.conf`) | 1440x3120@120 | the mode assumed only where the panel cannot be read (no helper report in time, no DRM panel; a bench run): section 2.8 step 4. For a phone whose panel is not the S24 Ultra's: the Galaxy S25, A56 and A55 are 1080x2340@120 (`docs/s25.md`, `docs/a56.md`, `docs/a55.md`). A read panel still wins |
-| `--set display-direct=0` (or `display-direct=0` in `xnuhost.conf`) | 1 | 0: xnuhost copies every frame into the memfd, even for a helper that can copy from guest RAM (section 2.8, direct frames) |
+| `--set display-direct=0` (or `display-direct=0` in `xnuhost.conf`) | 1 | 0: xnuhost copies every frame into the memfd, even for a helper that can copy from guest RAM (section 2.8, direct frames). Half-float output always uses the memfd because the helper's direct snapshot accepts BGRX. |
 | `--set display-post=apart\|serial` (or in `xnuhost.conf`) | apart | serial: the display helper reads no frame until it has posted the last, the one loop before 2026-11-24 (section 2.8, docs/switches.md) |
 | `--set display-present=ahb\|window` (or in `xnuhost.conf`) | ahb | ahb: the display helper posts into write-only AHardwareBuffers on a child of its layer (no CPU cache maintenance of the whole buffer at each lock and post; it falls back to the window by itself when they cannot be had); window: it locks and posts the layer's window as before 2026-11-25 (section 2.8, docs/switches.md) |
 | `--scale 2\|3` (`--set scale=2`) | the image set's, else 3 | the UI scale: pixels per point |
@@ -281,6 +281,13 @@ A port of DarwinBoot with no firmware under it (C until 2026-11-23, now the crat
   `/options`, `/product` (copied from the identity tree, minus exclaves; APPLE2 and MTL2,2 of `graphics-featureset-fallbacks`
   only with `astc=0`, `Machine::astc`, 2026-11-25; `artwork-scale-factor` is the UI scale), `/buttons`, `/bluetooth`, `/arm-io` with the GICv3, `wlan`, `uart0` and one node per virtio window
   under the names and `compatible` strings UniXNU's drivers match; `/chosen/xnuhost` for a hosted kernel.
+  **`/chosen` `board-id` and `manifest-object-properties` (2026-12-13):** `board-id` (u32) is written only when
+  `Machine::board_id` is set, which is the iPad17,3 path in xnuhost (the image set's `manifest.json` `board_id`, 12 /
+  `0x0C` for iPad17,3, else 12); the iPhone18,2 tree has no `board-id`, as before. `manifest-object-properties` is an
+  empty child of `/chosen` for every device: both device profiles' `[adt.required]` list it, and an empty child does
+  not enter `identity_hash` (which hashes `/chosen`'s own properties), so an existing S24 Ultra tree keeps its
+  `oneios-identity`. Loader test `machine_ipad_identity_matches_the_device_profile` reads
+  `userland/config/device-ipad17,3.toml` `[adt.required]` and checks each key against the iPad tree.
   **The cameras (2026-11-22, `Machine::cameras`, only with an `oneios,camera` device):** `/arm-io/isp` with
   `camera-rear` = 1 when the camera helper lists a back camera (wide, ultra-wide or a telephoto) and `camera-front` = 1
   when it lists the front one (u32, the iPhone18,2's values; no `compatible`, no `device_type`: no driver matches it),

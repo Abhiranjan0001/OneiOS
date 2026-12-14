@@ -90,6 +90,28 @@ pub fn atomic_write(path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The folder name `build guest` uses under `out/` for one guest product and firmware build, without a separator:
+/// `guest-<build>` for the S24 Ultra's iPhone18,2, `guest-<device>-<build>` (device in lower case) for any other
+/// product, so the Tab S9's `iPad17,3` kit never overwrites the iPhone's of the same build (each holds a Metal bundle
+/// whose `oneios-target` names its own guest). `legacy` appends `-legacy` for the 624bab3 bridge.
+pub fn guest_kit_dir(device: &str, build: &str, legacy: bool) -> String {
+    let stem = if device == "iPhone18,2" { String::new() } else { format!("{}-", device.to_ascii_lowercase()) };
+    format!("guest-{stem}{build}{}", if legacy { "-legacy" } else { "" })
+}
+
+#[cfg(test)]
+mod guest_kit_dir_tests {
+    use super::guest_kit_dir;
+
+    #[test]
+    fn one_folder_per_product() {
+        assert_eq!(guest_kit_dir("iPhone18,2", "24A446", false), "guest-24A446");
+        assert_eq!(guest_kit_dir("iPhone18,2", "24B156", true), "guest-24B156-legacy");
+        assert_eq!(guest_kit_dir("iPad17,3", "24A446", false), "guest-ipad17,3-24A446");
+        assert_eq!(guest_kit_dir("iPad17,3", "24A446", true), "guest-ipad17,3-24A446-legacy");
+    }
+}
+
 /// Where a kernel panic's head is in the text of a guest console line: `panic(cpu N caller 0x...)`, also when the
 /// console lost its first letters (`anic(cpu 0 caller 0x...)`: the phone's panic of 2026-11-23, where the line before
 /// it was cut at the kernel's 512-byte console buffer). Returns the byte offset just after `(cpu `. A cut head must

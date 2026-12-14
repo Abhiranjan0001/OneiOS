@@ -302,7 +302,12 @@ pub fn main(config: &Config) -> i32 {
     let panel = Panel { width, height, hz };
     let host_root = if config.host_root.is_empty() { "/" } else { &config.host_root };
     let model = host_read(&config.host_props, &config.host_root).ok().map(|facts| facts.model).unwrap_or_default();
-    let ultra = [("SM-S928", "Galaxy S24 Ultra"), ("SM-S938", "Galaxy S25 Ultra"), ("SM-S948", "Galaxy S26 Ultra")];
+    let ultra = [
+        ("SM-X710", "Galaxy Tab S9 Wi-Fi"),
+        ("SM-S928", "Galaxy S24 Ultra"),
+        ("SM-S938", "Galaxy S25 Ultra"),
+        ("SM-S948", "Galaxy S26 Ultra"),
+    ];
     let device = ultra
         .iter()
         .find(|(prefix, _)| model.starts_with(*prefix))
@@ -366,6 +371,7 @@ pub fn main(config: &Config) -> i32 {
         bt_sim: config.bluetooth == crate::config::Bluetooth::Sim,
         bt_disabled: config.bluetooth == crate::config::Bluetooth::Virtual,
         pen_enabled: config.pen == crate::config::Pen::Auto,
+        touch_rotate: config.touch_rotate.degrees(),
         pen_rotate: config.pen_rotate.degrees(),
         pen_mirror: config.pen_mirror,
         panel_width: panel.width,

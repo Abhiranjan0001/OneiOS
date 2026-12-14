@@ -2326,6 +2326,9 @@ mod tests {
         // 24A446: the numbers are upstream's, nothing said
         let (same, said) = hook_options(text, &hooks_file("iPhone18,2 24A446")).unwrap();
         assert!(same == text && said.is_empty());
+        // iPad17,3 24A446: the same cache, so the identity mapping leaves the text as it is
+        let (ipad, said) = hook_options(text, &hooks_file("iPad17,3 24A446")).unwrap();
+        assert!(ipad == text && said.is_empty());
         // 24B156: 128 -> 129, 156 -> 159, in one pass (no number is changed twice)
         let (b, said) = hook_options(text, &hooks_file("iPhone18,2 24B156")).unwrap();
         assert_eq!(b, "a(0x1e702116c + 159 + slide); b(0x1e702116c + 129 + gSlide); c(0x1e702116c + 159 + gSlide); 0x1e702116c + 129)\n");
@@ -2357,6 +2360,19 @@ mod tests {
             "#define ONEIOS_CA_SCALER_CHECKS {0x184548980ull, 0x903156d4u}",
         ] {
             assert!(a.contains(line), "{a}");
+        }
+        let i = hook_defines(&hooks_file("iPad17,3 24A446")).unwrap();
+        for line in [
+            "#define ONEIOS_HOOKS_TARGET \"iPad17,3 24A446\"",
+            "#define ONEIOS_CA_RENDER_SERVER_START 0x1846dce88ull",
+            "#define ONEIOS_CA_DEBUG_OPTIONS 0x1e702116cull",
+            "#define ONEIOS_CA_OPTION_CA_FORCE_FP16_FRAMEBUFFER 128",
+            "#define ONEIOS_CA_OPTION_CA_ALLOW_EDR_MIRRORING 156",
+            "#define ONEIOS_CA_SCALER_TOKEN 0x1e7020ae0ull",
+            "#define ONEIOS_CA_SCALER_VALUE 0x1e7020ae8ull",
+            "#define ONEIOS_CA_SCALER_CHECKS {0x184548980ull, 0x903156d4u}",
+        ] {
+            assert!(i.contains(line), "{i}");
         }
         let b = hook_defines(&hooks_file("iPhone18,2 24B156")).unwrap();
         for line in [
@@ -2419,7 +2435,7 @@ mod tests {
             eprintln!("skipped: no {} (scripts/setup/get-references.sh NativeMetal)", upstream.display());
             return;
         };
-        for target in ["iPhone18,2 24A446", "iPhone18,2 24B156"] {
+        for target in ["iPhone18,2 24A446", "iPhone18,2 24B156", "iPad17,3 24A446"] {
             let hooks = hooks_file(target);
             let (mut t, _) = hook_options(&text, &hooks).unwrap();
             let mut items = vec![hooks["anchor"].clone()];
@@ -2430,6 +2446,10 @@ mod tests {
                 t = new;
             }
             assert!(t.contains(&format!("{} + slide", hooks["branch"]["address"].as_str().unwrap())), "{target}");
+            if target.starts_with("iPad17,3") {
+                // the identity mapping: the pinned plug-in was written against this cache
+                assert_eq!(t, text, "{target}: the plug-in text changed");
+            }
             if target.ends_with("24B156") {
                 for gone in [
                     "0x1846dce88",

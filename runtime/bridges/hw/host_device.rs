@@ -86,7 +86,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
-static TABLE: [HostDevice; 21] = [
+static TABLE: [HostDevice; 22] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -827,6 +827,42 @@ static TABLE: [HostDevice; 21] = [
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
+    },
+    HostDevice {
+        name: "galaxy-tab-s9-wifi",
+        label: "Galaxy Tab S9 Wi-Fi (SM-X710, SM8550)",
+        models: &["SM-X710"],
+        devices: &["gts9wifi"],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
+        config: &[
+            "panel-fallback=2560x1600@60",
+            "width=2048",
+            "height=1280",
+            "scale=2",
+            "hz=60",
+            "touch-rotate=270",
+            "pen-rotate=270",
+            "display-present=window",
+            "display-format=rgba16f",
+            "gpu=auto",
+            "gpu-level=deadline",
+            "gpu-anim-hold-ms=1500",
+            "cpu-ui-hold-ms=250",
+            "pen=auto",
+            "encoder=auto",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "ram-gpu-reserve=896M",
+            // X710: 275 live tasks at peak sampling, 2081 MiB minimum host available. Keep both reserves.
+            "ram-task-cost=3M",
+            "memory-class=auto",
+            "sensors-hz=20",
+            "session-mode=hosted",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices,com.apple.biomed,com.apple.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-max=256 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
+        ],
+        env: NONE,
+        takeover: true,
     },
 ];
 

@@ -90,6 +90,7 @@ pub struct Paths {
     /// Enable S Pen reader (`pen=auto`)
     pub pen_enabled: bool,
     pub pen_rotate: Option<u32>,
+    pub touch_rotate: u32,
     pub pen_mirror: bool,
     pub panel_width: u32,
     pub panel_height: u32,
@@ -137,6 +138,7 @@ impl Default for Paths {
             bt_disabled: false,
             pen_enabled: false,
             pen_rotate: None,
+            touch_rotate: 0,
             pen_mirror: false,
             panel_width: 0,
             panel_height: 0,
@@ -366,7 +368,7 @@ impl Bridge {
             }
         });
         *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
-            Reader::start(self.panel.clone(), on_power_key, boost.clone());
+            Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_rotate);
         if self.paths.pen_enabled {
             let kg_pen = boost;
             let on_pen_touch = Box::new(move || {

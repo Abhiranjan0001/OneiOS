@@ -1,0 +1,89 @@
+# The guest OneiOS presents on Galaxy Tab S9 Wi-Fi (SM-X710): iPad17,3 on iPadOS 27.0.1 / 27.2.1.
+# Read by the root tweaks (`oneios-tool image tweaks`, --device iPad17,3); the booter builds the device tree
+# from the [adt] tables through the boot contract (docs/userland.md, "Boot contract").
+#
+# Marks: [F] taken from a source named beside it, [I] inferred, [U] unknown.
+
+[device]
+product = "iPad17,3"          # [F] UniXNU ipados-27.0.1-24A446 / Droid-VM ipados27/board.toml
+board = "j820ap"              # [F] Apple BuildManifest (24A446 / 24B156)
+target_type = "J820"          # [F] UniXNU profile.toml / Apple DeviceTree target-type
+chip_id = 0x8142              # [F] profiles/ipados-27.0.1-iPad17,3.toml (T8142)
+board_id = 0x0C               # [F] the same
+device_class = "iPad"
+os = "iPadOS"
+version = "27.0.1"
+# The jetsam properties launchd reads follow target-type: com.apple.jetsamproperties.<target_type>.plist (J820).
+
+[display]
+# The Galaxy Tab S9 Wi-Fi (SM-X710) 11-inch panel at its native DRM mode, landscape (tab-s9-dump.txt):
+# 2560x1600 @2x gives 1280x800 points at 120 Hz.
+width = 2560
+height = 1600
+scale = 2
+points = [1280, 800]
+ppi = 274
+orientation = "landscape"
+refresh_hz = 120
+
+[adt.root]
+# [F] UniXNU profiles/os/ipados-27.0.1-24A446/profile.toml
+model = "iPad17,3"
+"target-type" = "J820"
+compatible = ["J820AP", "iPad17,3", "AppleARM"]
+
+[adt.chosen]
+# [F] UniXNU profiles/os/ipados-27.0.1-24A446/profile.toml: with this tuple mobileactivationd reports activated,
+# and AMFI takes platform code from the trust caches only.
+osenvironment = "main"
+"crypto-hash-method" = "sha2-384"
+"security-domain" = 1
+"certificate-production-status" = 0
+"effective-production-status-ap" = 0
+"certificate-security-mode" = 1
+"effective-security-mode-sep" = 1
+"amfi-only-platform-code" = 1
+"display-scale" = 2
+
+[adt.product]
+# [F] UniXNU docs/guide/mobilegestalt.md: the idiom MobileGestalt answers ("pad" for an iPad).
+"artwork-device-idiom" = "pad"
+"artwork-scale-factor" = 2
+"artwork-device-subtype" = 2752        # 2x iPad Pro artwork family [I]
+"artwork-display-gamut" = "sRGB"
+
+[adt.buttons]
+# [F] Droid-VM ipados27/board.toml & make-droidvm-adt.py: home-button-type 2 enables modern swipe-up unlock.
+"button-names" = ["volup", "voldown", "hold"]
+"home-button-type" = 2
+
+[adt.required]
+"arm-io/wlan" = "a node named wlan (device_type wlan): launchd loads wifid only where it exists and MobileGestalt answers wifi from it"
+"bluetooth" = "transport-encoding 10 (the virtual transport) and local-mac-address"
+"defaults/vmm-present" = "1, as UniXNU: MobileGestalt IsVirtualDevice"
+"chosen/unique-chip-id" = "a stable 64-bit number per install: without it there is no IOPlatformUUID, ByHost preferences fail and data migration runs at every boot"
+"chosen/mac-address-wifi0" = "6 bytes: without the three addresses MobileGestalt waits 5 s per answer and lsd, backboardd and SpringBoard stall"
+"chosen/mac-address-bluetooth0" = "6 bytes"
+"chosen/mac-address-ethernet0" = "6 bytes"
+"chosen/manifest-properties" = "present (may be empty): cryptexd panics in libimage4 without it"
+"chosen/manifest-object-properties" = "present (may be empty)"
+"chosen/board-id" = "0x0C (device.board_id)"
+"chosen/chip-id" = "0x8142 (device.chip_id)"
+
+[adt.absent]
+baseband = "SM-X710 and iPad17,3 are Wi-Fi devices with no cellular baseband; keep baseband out of the device tree"
+"filesystems/fstab" = "DT has it (os_env_type 1, seven volumes by APFS role). Here each image is its own container and the kernel mounts everything before launchd"
+
+[mobilegestalt.expect]
+ProductType = "iPad17,3"
+DeviceClass = "iPad"
+DeviceClassNumber = "3"
+"main-screen-width" = "2560"
+"main-screen-height" = "1600"
+"main-screen-scale" = "2"
+ArtworkDeviceSubType = "2752"
+
+[builds]
+# The builds of iPadOS this profile targets, each with its ProductVersion (SystemVersion.plist).
+"24A446" = "27.0.1"
+"24B156" = "27.2.1"

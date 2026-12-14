@@ -817,6 +817,12 @@ bootui_end
 while read -r bl lv; do
     case "$bl" in /sys/class/backlight/*/brightness) ;; *) continue ;; esac
     case "$lv" in ''|*[!0-9]*) continue ;; esac
+    # Match the brightness bridge: a panel with max_brightness=0 is a disabled stub.
+    # A missing maximum still gets the previous best-effort restore.
+    if [ "$(cat "$T${bl%/*}/max_brightness" 2>/dev/null)" = 0 ]; then
+        say "backlight: $bl skipped (max_brightness 0)"
+        continue
+    fi
     if echo "$lv" > "$T$bl" 2>/dev/null; then say "backlight: $bl back to $lv"; else say "backlight: $bl could not be written back (logged only)"; fi
 done < "$CTL/base/backlight" 2>/dev/null
 

@@ -14,7 +14,7 @@
 //! fixed in v0.1.38's plug-in), so backboardd aborted at every boot.
 //!
 //! A plug-in is linked against one iOS build's frameworks (its bundle's `oneios-target`, "MODEL BUILD"): a sidecar
-//! whose plug-ins name another build than the image set's is left out, and the image's own plug-in stays.
+//! whose plug-ins name another product or build than the image set's is left out.
 
 use xh_core::bytes::le;
 use xh_core::{loge, logi};
@@ -118,21 +118,20 @@ pub struct Addon {
 
 /// The runtime's boot addon for an image set of iOS build `build` (None: no image set, e.g. a bench folder):
 /// `kernel/<build>/gpuaddon` when the runtime has one for that build, else `kernel/gpuaddon`, each with its
-/// `.cdhashes`. None when the runtime has none, when its plug-ins are for another build, or when the file there is not
-/// a boot addon (left alone, said in the log).
-pub fn runtime_addon(runtime: &str, build: Option<&str>) -> Option<Addon> {
+/// `.cdhashes`. None when the runtime has none, the named product or build differs, or the file is not a boot addon.
+pub fn runtime_addon(runtime: &str, build: Option<&str>, product: Option<&str>) -> Option<Addon> {
     let root = runtime.trim_end_matches('/');
     let build = build.filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_alphanumeric()));
     if let Some(build) = build {
         let path = format!("{root}/kernel/{build}/gpuaddon");
         if std::path::Path::new(&path).exists() {
-            return addon_at(&path, Some(build));
+            return addon_at(&path, Some(build), product);
         }
     }
-    addon_at(&format!("{root}/kernel/gpuaddon"), build)
+    addon_at(&format!("{root}/kernel/gpuaddon"), build, product)
 }
 
-fn addon_at(path: &str, build: Option<&str>) -> Option<Addon> {
+fn addon_at(path: &str, build: Option<&str>, product: Option<&str>) -> Option<Addon> {
     let blob = crate::session::read_file(path, 64 << 20)?;
     // The loader checks the same magic and total: "NGPUADD2" and a total that is the file's length (ios addon writes
     // 24 + the body). A cut or padded file is refused here, where the log can name the runtime.
@@ -160,7 +159,7 @@ fn addon_at(path: &str, build: Option<&str>) -> Option<Addon> {
         }
     };
     // The plug-ins it carries are linked against one iOS build: on an image of another build they would load against
-    // the wrong frameworks. Every bundle's oneios-target must name the image set's build.
+    // the wrong frameworks. iPhone and iPad images can share a build identifier with different shared caches.
     let targets = match crate::gpu3d_amdgpu::bundle_targets(&blob) {
         Ok(targets) => targets,
         Err(why) => {
@@ -169,9 +168,15 @@ fn addon_at(path: &str, build: Option<&str>) -> Option<Addon> {
         }
     };
     if let Some(build) = build {
-        if let Some((bundle, line)) = targets.iter().find(|(_, line)| line.split_whitespace().nth(1) != Some(build)) {
+        let product = product.filter(|p| !p.is_empty());
+        if let Some((bundle, line)) = targets.iter().find(|(_, line)| {
+            let mut target = line.split_whitespace();
+            let target_product = target.next();
+            target.next() != Some(build) || product.is_some_and(|p| target_product != Some(p))
+        }) {
+            let expected = product.map_or_else(|| build.to_string(), |p| format!("{p} {build}"));
             logi!(
-                "gpuaddon: {path}: its {bundle} plug-in is for \"{line}\", the image set is build {build}: the runtime's \
+                "gpuaddon: {path}: its {bundle} plug-in is for \"{line}\", the image set targets {expected}: the runtime's \
                  add-on left out (the image's own plug-in stays)"
             );
             return None;
@@ -256,7 +261,7 @@ mod tests {
     fn the_runtime_addon() {
         // A runtime without one: nothing, quietly.
         let none = dir("none");
-        assert!(runtime_addon(none.to_str().unwrap(), None).is_none());
+        assert!(runtime_addon(none.to_str().unwrap(), None, None).is_none());
 
         // The pair the packager places: the blob and its list.
         let rt = dir("pair");
@@ -267,24 +272,24 @@ mod tests {
 33247c78e0afb60610a6239991a859e342ac29f1 camera/MediaCapture/H9ISP.mediacapture\n",
         )
         .unwrap();
-        let found = runtime_addon(rt.to_str().unwrap(), None).expect("the runtime's addon");
+        let found = runtime_addon(rt.to_str().unwrap(), None, None).expect("the runtime's addon");
         assert_eq!(found.blob, addon());
         assert_eq!(found.cdhashes.len(), 2);
         // A trailing slash names the same folder.
-        assert!(runtime_addon(&format!("{}/", rt.display()), None).is_some());
+        assert!(runtime_addon(&format!("{}/", rt.display()), None, None).is_some());
 
         // A blob without its trust list is not injected into the guest.
         fs::remove_file(rt.join("kernel/gpuaddon.cdhashes")).unwrap();
-        assert!(runtime_addon(rt.to_str().unwrap(), None).is_none());
+        assert!(runtime_addon(rt.to_str().unwrap(), None, None).is_none());
         // A list with a line that is not a CDHash: nothing is taken from it.
         fs::write(rt.join("kernel/gpuaddon.cdhashes"), "4baf addons/x\n").unwrap();
-        assert!(runtime_addon(rt.to_str().unwrap(), None).is_none());
+        assert!(runtime_addon(rt.to_str().unwrap(), None, None).is_none());
 
         // Not a boot addon at all: left alone.
         let bad = dir("bad");
         fs::write(bad.join("kernel/gpuaddon"), b"not an addon").unwrap();
         fs::write(bad.join("kernel/gpuaddon.cdhashes"), "").unwrap();
-        assert!(runtime_addon(bad.to_str().unwrap(), None).is_none());
+        assert!(runtime_addon(bad.to_str().unwrap(), None, None).is_none());
         // The magic, but a total that is not the file's length (cut short, or bytes after it): refused, as the loader
         // would refuse it.
         let cut = dir("cut");
@@ -292,9 +297,9 @@ mod tests {
         blob.push(0);
         fs::write(cut.join("kernel/gpuaddon"), &blob).unwrap();
         fs::write(cut.join("kernel/gpuaddon.cdhashes"), "").unwrap();
-        assert!(runtime_addon(cut.to_str().unwrap(), None).is_none());
+        assert!(runtime_addon(cut.to_str().unwrap(), None, None).is_none());
         fs::write(cut.join("kernel/gpuaddon"), &addon()[..20]).unwrap();
-        assert!(runtime_addon(cut.to_str().unwrap(), None).is_none());
+        assert!(runtime_addon(cut.to_str().unwrap(), None, None).is_none());
         for d in [none, rt, bad, cut] {
             let _ = fs::remove_dir_all(d);
         }
@@ -349,30 +354,37 @@ mod tests {
         fs::write(rt.join("kernel/gpuaddon.cdhashes"), LIST).unwrap();
         let root = rt.to_str().unwrap();
         // The default build's image, and no image set at all: the default's addon.
-        assert_eq!(runtime_addon(root, Some("24B156")).expect("24B156").blob, default);
-        assert_eq!(runtime_addon(root, None).expect("no image set").blob, default);
-        // Another build's image (iOS 27.0.1, the A56's iOS 16.5) and no addon of its own: none, the image's plug-in stays.
-        assert!(runtime_addon(root, Some("24A446")).is_none());
-        assert!(runtime_addon(root, Some("20F66")).is_none());
+        assert_eq!(runtime_addon(root, Some("24B156"), None).expect("24B156").blob, default);
+        assert_eq!(runtime_addon(root, None, None).expect("no image set").blob, default);
+        assert!(runtime_addon(root, Some("24B156"), Some("iPhone18,2")).is_some());
+        assert!(runtime_addon(root, Some("24B156"), Some("iPad17,3")).is_none());
+        // A matching iPad bundle is accepted, even though the phone and tablet firmware share a build identifier.
+        fs::write(rt.join("kernel/gpuaddon"), plugin(b"iPad17,3 24B156\n")).unwrap();
+        assert!(runtime_addon(root, Some("24B156"), Some("iPad17,3")).is_some());
+        assert!(runtime_addon(root, Some("24B156"), Some("iPhone18,2")).is_none());
+        fs::write(rt.join("kernel/gpuaddon"), &default).unwrap();
+        // Another build's image (iOS 27.2.1, the A56's iOS 16.5) and no addon of its own: none, the image's plug-in stays.
+        assert!(runtime_addon(root, Some("24A446"), None).is_none());
+        assert!(runtime_addon(root, Some("20F66"), None).is_none());
         // With kernel/24A446/gpuaddon: that one, for that build only.
         let other = plugin(b"iPhone18,2 24A446\n");
         fs::create_dir_all(rt.join("kernel/24A446")).unwrap();
         fs::write(rt.join("kernel/24A446/gpuaddon"), &other).unwrap();
         fs::write(rt.join("kernel/24A446/gpuaddon.cdhashes"), LIST).unwrap();
-        assert_eq!(runtime_addon(root, Some("24A446")).expect("24A446").blob, other);
-        assert_eq!(runtime_addon(root, Some("24B156")).expect("24B156").blob, default);
+        assert_eq!(runtime_addon(root, Some("24A446"), None).expect("24A446").blob, other);
+        assert_eq!(runtime_addon(root, Some("24B156"), None).expect("24B156").blob, default);
         // A build's folder holding another build's plug-in (a packaging mistake): refused, not the default's either.
         fs::write(rt.join("kernel/24A446/gpuaddon"), &default).unwrap();
-        assert!(runtime_addon(root, Some("24A446")).is_none());
+        assert!(runtime_addon(root, Some("24A446"), None).is_none());
         // A build name that is not one (a path) is not looked up as a folder.
-        assert_eq!(runtime_addon(root, Some("../24A446")).map(|a| a.blob), Some(default.clone()));
+        assert_eq!(runtime_addon(root, Some("../24A446"), None).map(|a| a.blob), Some(default.clone()));
         // A sidecar whose files are cut: refused.
         let mut cut = default.clone();
         cut.truncate(60);
         let total = cut.len() as u64;
         cut[16..24].copy_from_slice(&total.to_le_bytes());
         fs::write(rt.join("kernel/gpuaddon"), &cut).unwrap();
-        assert!(runtime_addon(root, Some("24B156")).is_none());
+        assert!(runtime_addon(root, Some("24B156"), None).is_none());
         let _ = fs::remove_dir_all(rt);
     }
 

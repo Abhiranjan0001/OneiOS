@@ -369,3 +369,34 @@ fn input_stop_wakes_indefinite_poll_with_no_events() {
     assert!(done.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
     reader.join().unwrap();
 }
+
+#[test]
+fn touch_rotate_transforms_partial_and_multi_slot_frames() {
+    let mut g = Guest::new(55);
+    let mut s = Source::new(g.dev.clone(), "touch", true);
+    s.transform = TouchTransform::new(270, 0, 1599, 0, 2559);
+    // Top-right in raw portrait (1599, 0) -> top-left in 270-deg CW landscape (0, 0).
+    s.feed(
+        &[
+            ev(10, EV_ABS, ABS_MT_TRACKING_ID, 1),
+            ev(10, EV_ABS, ABS_MT_POSITION_X, 1599),
+            ev(10, EV_ABS, ABS_MT_POSITION_Y, 0),
+            ev(10, EV_KEY, BTN_TOUCH, 1),
+            ev(10, EV_SYN, SYN_REPORT, 0),
+        ],
+        11,
+        11,
+        1_000_000_000,
+    );
+    let out = g.take();
+    assert!(out.contains(&(EV_ABS, ABS_MT_POSITION_X, 0)) && out.contains(&(EV_ABS, ABS_MT_POSITION_Y, 0)), "{out:?}");
+    // Single-axis Y update (only Y changes in evdev): X stays 1599, Y moves to 2559 -> (2559, 0).
+    s.feed(&[ev(20, EV_ABS, ABS_MT_POSITION_Y, 2559), ev(20, EV_SYN, SYN_REPORT, 0)], 21, 21, 1_000_000_000);
+    let out = g.take();
+    assert!(
+        out.contains(&(EV_ABS, ABS_MT_POSITION_X, 2559)) && out.contains(&(EV_ABS, ABS_MT_POSITION_Y, 0)),
+        "{out:?}"
+    );
+    assert_eq!(TouchTransform::new(90, 0, 1599, 0, 2559).map(0, 2559), (0, 0));
+    assert_eq!(TouchTransform::new(180, 0, 1599, 0, 2559).map(0, 2559), (1599, 0));
+}

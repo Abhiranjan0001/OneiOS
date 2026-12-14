@@ -11,10 +11,21 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 const DEVICE: &str = include_str!("../../../../../userland/config/device-iphone18,2.toml");
+const DEVICE_IPAD: &str = include_str!("../../../../../userland/config/device-ipad17,3.toml");
 const DAEMONS: &str = include_str!("../../../../../userland/config/daemons.toml");
 const PREFS: &str = include_str!("../../../../../userland/config/prefs.toml");
 pub const DEVICE_NAME: &str = "device-iphone18,2.toml";
+pub const DEVICE_IPAD_NAME: &str = "device-ipad17,3.toml";
 pub const SCALES: [i64; 2] = [2, 3];
+
+/// The device TOML filename for a guest product (`None` or `"iPhone18,2"` -> iPhone; `"iPad17,3"` -> iPad).
+pub fn device_profile_name(product: Option<&str>) -> Option<&'static str> {
+    match product {
+        None | Some("iPhone18,2") => Some(DEVICE_NAME),
+        Some("iPad17,3") => Some(DEVICE_IPAD_NAME),
+        Some(_) => None,
+    }
+}
 
 fn text(name: &str, dir: Option<&Path>, built_in: &str) -> Result<String> {
     match dir {
@@ -59,19 +70,31 @@ pub fn to_plist(v: &toml::Value) -> Result<P> {
     })
 }
 
-/// The device profile. `scale` (2 or 3) replaces the profile's UI scale in every place that states it.
+/// The default device profile (`iPhone18,2`). `scale` (2 or 3) replaces the profile's UI scale in every place that
+/// states it.
 pub fn device(dir: Option<&Path>, scale: Option<i64>) -> Result<Value> {
-    let name = DEVICE_NAME;
-    let mut d = to_value(&toml::Value::Table(table(name, dir, DEVICE)?))?;
+    device_for(None, dir, scale)
+}
+
+/// The named guest device profile (`None` or `"iPhone18,2"`, or `"iPad17,3"`).
+pub fn device_for(product: Option<&str>, dir: Option<&Path>, scale: Option<i64>) -> Result<Value> {
+    let (name, built_in) = match product {
+        None | Some("iPhone18,2") => (DEVICE_NAME, DEVICE),
+        Some("iPad17,3") => (DEVICE_IPAD_NAME, DEVICE_IPAD),
+        Some(other) => {
+            bail!(Refused(format!("unknown device profile {:?}; expected iPhone18,2 or iPad17,3", other)));
+        }
+    };
+    let mut d = to_value(&toml::Value::Table(table(name, dir, built_in)?))?;
     for t in ["device", "display", "adt", "mobilegestalt"] {
         if d.get(t).is_none() {
             bail!(Refused(format!("{name}: no [{t}]")));
         }
     }
     let class = d.get("device").and_then(|v| v.get("device_class")).cloned().unwrap_or(Value::Null);
-    if class.as_str() != Some("iPhone") {
+    if !matches!(class.as_str(), Some("iPhone" | "iPad")) {
         bail!(Refused(format!(
-            "{name}: OneiOS targets iOS on an iPhone, not {}",
+            "{name}: OneiOS targets iOS or iPadOS on an iPhone or iPad, not {}",
             oneios_common::pyrepr::str_value(&class)
         )));
     }

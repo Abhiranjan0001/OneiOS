@@ -182,14 +182,60 @@ fn validate_entries(ram_phys: u64, ram_size: u64, entries: &[Entry]) -> Result<u
     Ok(total)
 }
 
-/// A 64-bit fingerprint of `p[..len]` (never 0: 0 marks a page whose content is not known). Four independent lanes of
-/// xor-multiply-rotate over the `u64` words, then a finalizer; it reads the memory once, so a page compared by its
-/// fingerprint costs one read instead of the two of a byte compare against the SVM copy.
+/// Merge physically consecutive segments once, before the upload and readback workers walk them on every submit.
+/// Entries must already be validated. Preserve logical order, including aliases and gaps.
+fn compact_entries(entries: &[Entry]) -> Arc<[Entry]> {
+    if entries.len() <= 1 {
+        return Arc::from(entries);
+    }
+    let mut runs = Vec::new();
+    let mut last = entries[0];
+    for &entry in &entries[1..] {
+        if last.addr.checked_add(u64::from(last.length)) == Some(entry.addr) {
+            if let Some(length) = last.length.checked_add(entry.length) {
+                last.length = length;
+                continue;
+            }
+        }
+        runs.push(last);
+        last = entry;
+    }
+    runs.push(last);
+    runs.into()
+}
+
+/// A 64-bit fingerprint of `p[..len]` (never 0: 0 marks a page whose content is not known).
 ///
 /// # Safety
 /// `p` must be valid for reads of `len` bytes.
 #[inline]
 unsafe fn page_hash(p: *const u8, len: usize) -> u64 {
+    static ZERO: [u8; PAGE_SIZE as usize] = [0; PAGE_SIZE as usize];
+    static ZERO_HASH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if len == ZERO.len() {
+        // Screen out populated pages cheaply. Only a full comparison can establish that the page is zero.
+        // SAFETY: all probes and the comparison lie within the readable page.
+        let empty = unsafe {
+            p.cast::<u64>().read_unaligned() == 0
+                && p.add(len / 2).cast::<u64>().read_unaligned() == 0
+                && p.add(len - 8).cast::<u64>().read_unaligned() == 0
+                && libc::memcmp(p.cast(), ZERO.as_ptr().cast(), len) == 0
+        };
+        if empty {
+            // SAFETY: hash the immutable reference page using the same algorithm as copy_and_hash.
+            return *ZERO_HASH.get_or_init(|| unsafe { hash_bytes(ZERO.as_ptr(), ZERO.len()) });
+        }
+    }
+    // SAFETY: caller supplies the readable range.
+    unsafe { hash_bytes(p, len) }
+}
+
+/// Four independent lanes of xor-multiply-rotate over the `u64` words, then a finalizer.
+///
+/// # Safety
+/// `p` must be valid for reads of `len` bytes.
+#[inline]
+unsafe fn hash_bytes(p: *const u8, len: usize) -> u64 {
     const K: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut h = [K, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9, 0x27d4_eb2f_1656_67c5];
     let words = len / 8;
@@ -599,6 +645,7 @@ struct SyncStats {
 
 #[derive(Default)]
 struct SyncTelemetry {
+    readbacks: AtomicU64,
     scan_bytes: AtomicU64,
     upload_bytes: AtomicU64,
     download_bytes: AtomicU64,
@@ -611,7 +658,25 @@ struct SyncTelemetry {
 }
 
 impl SyncTelemetry {
-    fn note_gone(&self, stats: &SyncStats) {
+    /// Both parked and queued submissions complete only after guest memory is up to date.
+    fn note_readback(&self, stats: &SyncStats, render_at: Option<u64>) {
+        if let Some(at) = render_at {
+            let now = now_us();
+            crate::frame_path::render_retired(now, now.saturating_sub(at));
+        }
+        self.readbacks.fetch_add(1, Ordering::Relaxed);
+        if stats.copied_bytes > 0 {
+            self.download_bytes.fetch_add(stats.copied_bytes, Ordering::Relaxed);
+        }
+        if stats.scan_bytes > 0 {
+            self.scan_bytes.fetch_add(stats.scan_bytes, Ordering::Relaxed);
+        }
+        if stats.inv_us > 0 {
+            self.inv_us.fetch_add(stats.inv_us, Ordering::Relaxed);
+        }
+        if stats.dl_us > 0 {
+            self.dl_us.fetch_add(stats.dl_us, Ordering::Relaxed);
+        }
         if stats.gone_bos > 0 {
             self.gone_bos.fetch_add(stats.gone_bos, Ordering::Relaxed);
             self.gone_bytes.fetch_add(stats.gone_bytes, Ordering::Relaxed);
@@ -882,7 +947,7 @@ impl SyncPool {
     /// with another write-back) and held until every copy is done.
     fn download(&self, bos: Vec<DownloadBo>, ram: GuestRam) -> SyncStats {
         let mut lives: Vec<Arc<BoLife>> = bos.iter().map(|b| b.life.clone()).collect();
-        lives.sort_by_key(|l| Arc::as_ptr(l) as usize);
+        lives.sort_unstable_by_key(|l| Arc::as_ptr(l) as usize);
         lives.dedup_by(|a, b| Arc::ptr_eq(a, b));
         let guards: Vec<_> =
             lives.iter().map(|l| l.0.read().unwrap_or_else(std::sync::PoisonError::into_inner)).collect();
@@ -1076,6 +1141,7 @@ struct CtxBo {
 struct PendingSubmit {
     drawctxt_id: u32,
     kgsl_ts: u32,
+    render_at: Option<u64>,
     write_bos: Vec<DownloadBo>,
     keep_alive: Vec<Arc<SvmMapping>>,
 }
@@ -1156,6 +1222,8 @@ struct State {
     /// Guard mappings: zero-filled KGSL buffers at GPU addresses the GPU was seen reading though no BO is there
     /// ([`KNOWN_FAULT_VAS`], [`watch_gpu_faults`]). A BO that needs the range takes it ([`KgslSvm::evict_guards`]).
     guards: Vec<Arc<SvmMapping>>,
+    /// Last out-of-window page rejected by KGSL and when it may be retried (monotonic us).
+    rejected_guard: Option<(u64, u64)>,
     /// Guards are kept at [`KNOWN_FAULT_VAS`] (set by `open` on the real device).
     guards_on: bool,
     /// Since the start: BOs left without GPU memory, and submits refused for them.
@@ -1277,6 +1345,20 @@ const GUARDS_MAX: usize = 16;
 /// faulting contexts are kept alive; on every other GPU they are cut off (on SM6125 a fault has been followed by a
 /// TrustZone reset).
 const ADRENO_740_CHIP_ID: u64 = 0x4305_0a00;
+
+/// Older chips encode the decimal model in the first three bytes. The X710's 0x43, 5, 10
+/// would instead produce 6760. Preserve unrelated driver IDs and the original chip revision.
+fn model_id(raw_chip: u32, reported: u32) -> u32 {
+    let legacy = (raw_chip >> 24) * 100 + ((raw_chip >> 16) & 0xff) * 10 + ((raw_chip >> 8) & 0xff);
+    if u64::from(raw_chip & !0xff) == ADRENO_740_CHIP_ID && (reported == 0 || reported == legacy) {
+        740
+    } else if reported != 0 {
+        reported
+    } else {
+        legacy
+    }
+}
+
 const ADRENO_740_GUARD_VA_END: u64 = 0x80_0000_0000; // exclusive
 
 fn cut_off_after_gpu_fault(probe: &ProbeInfo) -> bool {
@@ -1288,6 +1370,8 @@ fn cut_off_after_gpu_fault(probe: &ProbeInfo) -> bool {
 #[derive(Clone)]
 struct Guards {
     dev: Arc<dyn KgslDev>,
+    log: LogFn,
+    failures: Arc<AtomicU64>,
     live: Arc<AtomicU64>,
     use_writeback: bool,
     use_iocoherent: bool,
@@ -1298,10 +1382,28 @@ struct Guards {
 }
 
 impl Guards {
+    fn failure(&self, op: &str, base: u64, len: u64, e: &Errno) {
+        let n = self.failures.fetch_add(1, Ordering::Relaxed);
+        if n < 4 || n.is_power_of_two() {
+            (self.log)(0, &format!("gpu: kgsl-svm: guard {op} failed at 0x{base:x}, {len} bytes: {e}"));
+        }
+    }
+
     /// Maps a guard around `addr` in a window no other mapping overlaps (1 MiB, 64 KiB, or the page); returns its range.
     fn map(&self, st: &mut State, addr: u64) -> Option<(u64, u64)> {
-        let va_end = self.va_start.checked_add(self.va_size)?.max(self.va_limit);
+        let window_end = self.va_start.checked_add(self.va_size)?;
+        let va_end = window_end.max(self.va_limit);
         if addr < self.va_start || addr >= va_end || st.guards.len() >= GUARDS_MAX {
+            return None;
+        }
+        // On X710 every observed fault was above the SVM window. KGSL rejected 1 MiB guards
+        // there with ENOMEM, sometimes several times in milliseconds for the same address.
+        let outside = addr >= window_end;
+        let page = addr & !(PAGE_SIZE - 1);
+        if outside && st.rejected_guard.is_some_and(|(a, until)| a == page && now_us() < until) {
+            return None;
+        }
+        if st.guards.iter().any(|m| ranges_overlap(m.iova, m.mmapsize, addr, 1)) {
             return None;
         }
         let mut used: Vec<(u64, u64)> =
@@ -1310,7 +1412,8 @@ impl Guards {
             used.extend(c.objects.values().filter_map(|b| b.svm.as_ref()).map(|m| (m.iova, m.mmapsize)));
             used.extend(c.retired_mappings.iter().map(|m| (m.iova, m.mmapsize)));
         }
-        let (base, len) = [GUARD_BYTES, 64 << 10, PAGE_SIZE].into_iter().find_map(|len| {
+        let sizes: &[u64] = if outside { &[PAGE_SIZE] } else { &[GUARD_BYTES, 64 << 10, PAGE_SIZE] };
+        let (base, len) = sizes.iter().copied().find_map(|len| {
             let base = addr & !(len - 1);
             let free = base >= self.va_start
                 && base + len <= va_end
@@ -1320,11 +1423,26 @@ impl Guards {
         let flags = KGSL_MEMFLAGS_USE_CPU_MAP
             | if self.use_writeback { KGSL_CACHEMODE_WRITEBACK } else { KGSL_CACHEMODE_WRITECOMBINE }
             | if self.use_iocoherent { KGSL_MEMFLAGS_IOCOHERENT as u32 } else { 0 };
-        let alloc = self.dev.alloc_svm(len, flags).ok()?;
+        let alloc = self.dev.alloc_svm(len, flags).inspect_err(|e| self.failure("alloc", base, len, e)).ok()?;
         let mmapsize = alloc.mmapsize.max(len);
-        let Ok(ptr) = self.dev.mmap_svm(alloc.id, base, mmapsize) else {
+        // KGSL can round the mapping up beyond the free range checked above.
+        if mmapsize > len
+            && (mmapsize > va_end - base || used.iter().any(|&(a, l)| ranges_overlap(a, l, base, mmapsize)))
+        {
             self.dev.free_id(alloc.id);
+            self.failure("range", base, mmapsize, &Errno(libc::ERANGE));
             return None;
+        }
+        let ptr = match self.dev.mmap_svm(alloc.id, base, mmapsize) {
+            Ok(ptr) => ptr,
+            Err(e) => {
+                self.dev.free_id(alloc.id);
+                if outside && e.0 == libc::ENOMEM {
+                    st.rejected_guard = Some((page, now_us().saturating_add(1_000_000)));
+                }
+                self.failure("mmap", base, mmapsize, &e);
+                return None;
+            }
         };
         self.live.fetch_add(mmapsize, Ordering::Relaxed);
         st.guards.push(Arc::new(SvmMapping {
@@ -1410,7 +1528,8 @@ fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size
             };
             let guard =
                 guard.map_or_else(|| "no guard".to_owned(), |(b, l)| format!("guard [0x{b:x}, +{} KiB)", l >> 10));
-            log(0, &format!("gpu: kgsl-svm: GPU page fault at 0x{addr:x}: {what}; {guard}"));
+            let window = if addr.wrapping_sub(va_start) < guards.va_size { "inside" } else { "outside" };
+            log(0, &format!("gpu: kgsl-svm: GPU page fault at 0x{addr:x}: {what}; {guard}; {window} SVM window"));
         }
     });
     if spawned.is_err() {
@@ -1500,6 +1619,8 @@ pub fn open_with_dev(
     let live_bytes = Arc::new(AtomicU64::new(0));
     let guards = Guards {
         dev: dev.clone(),
+        log,
+        failures: Arc::new(AtomicU64::new(0)),
         live: live_bytes.clone(),
         use_writeback,
         use_iocoherent,
@@ -1534,6 +1655,7 @@ pub fn open_with_dev(
             quarantine: HashMap::new(),
             quarantine_bytes: 0,
             guards: Vec::new(),
+            rejected_guard: None,
             guards_on: false,
             unbacked_total: 0,
             refused_total: 0,
@@ -1665,6 +1787,7 @@ impl KgslSvm {
         let ram = self.guest_ram();
         for (ctx_id, p) in parked {
             if let Err(e) = fences::wait_retired(self.dev.as_ref(), p.drawctxt_id, p.kgsl_ts) {
+                self.waiter.figures().not_retired.fetch_add(1, Ordering::Relaxed);
                 // Never free what the GPU may still read: keep this submit's buffers (and the context's retired
                 // ones) mapped for the session, and skip the download of a result that is not there.
                 let (n, mib) = {
@@ -1681,19 +1804,7 @@ impl KgslSvm {
                 continue;
             }
             let stats = self.sync_pool.download(p.write_bos, ram);
-            if stats.copied_bytes > 0 {
-                self.telemetry.download_bytes.fetch_add(stats.copied_bytes, Ordering::Relaxed);
-            }
-            if stats.scan_bytes > 0 {
-                self.telemetry.scan_bytes.fetch_add(stats.scan_bytes, Ordering::Relaxed);
-            }
-            if stats.inv_us > 0 {
-                self.telemetry.inv_us.fetch_add(stats.inv_us, Ordering::Relaxed);
-            }
-            if stats.dl_us > 0 {
-                self.telemetry.dl_us.fetch_add(stats.dl_us, Ordering::Relaxed);
-            }
-            self.telemetry.note_gone(&stats);
+            self.telemetry.note_readback(&stats, p.render_at);
             let retired_drop = {
                 let mut st = self.st();
                 if let Some(c) = st.ctx.get_mut(&ctx_id) {
@@ -1773,9 +1884,8 @@ impl KgslSvm {
         iova: u64,
         gpu_readonly: bool,
     ) -> Result<Arc<SvmMapping>, Errno> {
-        // First clear any retired mapping (or stale active mapping) overlapping `[iova, iova + alloc_size)`.
+        // Retire old buffers first, but keep guards until we have a valid allocation to replace them.
         self.clear_overlapping_va(ctx_id, iova, alloc_size);
-        self.evict_guards(iova, alloc_size);
 
         let mut flags = KGSL_MEMFLAGS_USE_CPU_MAP
             | if self.use_writeback { KGSL_CACHEMODE_WRITEBACK } else { KGSL_CACHEMODE_WRITECOMBINE };
@@ -1786,21 +1896,52 @@ impl KgslSvm {
             flags |= KGSL_MEMFLAGS_GPUREADONLY;
         }
         self.check_room(alloc_size)?;
-        let alloc = self.dev.alloc_svm(alloc_size, flags)?;
+        let mut alloc = self.dev.alloc_svm(alloc_size, flags).inspect_err(|e| {
+            err!(self, "gpu: kgsl-svm: context {ctx_id} alloc_svm failed at 0x{iova:x}, {alloc_size} bytes: {e}");
+        })?;
         let mmapsize = alloc.mmapsize.max(alloc_size);
 
-        // If KGSL padded `mmapsize` beyond `alloc_size` (e.g. guard page), clear any overlap for the full mmap span.
+        // The caller checked the BO. Check KGSL's actual span before touching any neighboring addresses.
         if mmapsize > alloc_size {
+            let in_slice = self.st().ctx.get(&ctx_id).is_some_and(|c| c.iova_in_slice(iova, mmapsize));
+            if !in_slice {
+                self.dev.free_id(alloc.id);
+                err!(self, "gpu: kgsl-svm: context {ctx_id} rounded span 0x{iova:x} + {mmapsize} outside slice");
+                return Err(Errno(libc::ERANGE));
+            }
             self.clear_overlapping_va(ctx_id, iova, mmapsize);
         }
+        self.evict_guards(iova, mmapsize);
 
+        let map_error = |e: &Errno| {
+            err!(self, "gpu: kgsl-svm: context {ctx_id} mmap_svm failed at 0x{iova:x}, {mmapsize} bytes: {e}");
+        };
+        let retry_oom = self.probe.chip_id == ADRENO_740_CHIP_ID;
         let ptr = match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
             Ok(p) => p,
-            Err(Errno(libc::EEXIST)) => {
-                // Flush any remaining in-flight submits / retired mappings on this context and retry once.
+            Err(Errno(code)) if code == libc::EEXIST || (code == libc::ENOMEM && retry_oom) => {
+                // The X710's 8 KiB backboardd mapping failed even after retrying the same KGSL ID.
+                // On ENOMEM release that ID and retry once with a fresh object at the exact same VA.
                 self.flush_ctx(ctx_id);
-                match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
-                    Ok(p) => p,
+                if code == libc::ENOMEM {
+                    self.dev.free_id(alloc.id);
+                    lock(&self.room).checked_us = 0;
+                    self.check_room(alloc_size)?;
+                    alloc = self.dev.alloc_svm(alloc_size, flags).inspect_err(|e| {
+                        err!(self, "gpu: kgsl-svm: context {ctx_id} replacement alloc failed at 0x{iova:x}: {e}");
+                    })?;
+                    if alloc.mmapsize.max(alloc_size) != mmapsize {
+                        self.dev.free_id(alloc.id);
+                        return Err(Errno(libc::ERANGE));
+                    }
+                }
+                match self.dev.mmap_svm(alloc.id, iova, mmapsize).inspect_err(map_error) {
+                    Ok(p) => {
+                        if code == libc::ENOMEM {
+                            (self.log)(1, &format!("gpu: kgsl-svm: context {ctx_id} recovered mmap at 0x{iova:x}"));
+                        }
+                        p
+                    }
                     Err(e) => {
                         self.dev.free_id(alloc.id);
                         return Err(e);
@@ -1808,6 +1949,7 @@ impl KgslSvm {
                 }
             }
             Err(e) => {
+                map_error(&e);
                 self.dev.free_id(alloc.id);
                 return Err(e);
             }
@@ -1816,7 +1958,8 @@ impl KgslSvm {
         self.live_bytes.fetch_add(mmapsize, Ordering::Relaxed);
         // The guest has put a new BO over any range it once believed backed: that BO is gone.
         if let Some(c) = self.st().ctx.get_mut(&ctx_id) {
-            c.unbacked.retain(|&(a, l)| !ranges_overlap(a, l, iova, mmapsize));
+            // KGSL padding cannot back a neighboring guest BO.
+            c.unbacked.retain(|&(a, l)| !ranges_overlap(a, l, iova, alloc_size));
         }
         Ok(Arc::new(SvmMapping {
             id: alloc.id,
@@ -1835,6 +1978,11 @@ impl KgslSvm {
     /// Maps a guard at each [`KNOWN_FAULT_VAS`] address that neither a guard nor a BO covers (real devices only: the
     /// guards are made by `open`, so a renderer without them never starts any).
     fn reguard_known(&self) {
+        // On the Tab S9 both legacy addresses are below the SVM window. Avoid locking and walking every BO
+        // on each submission. The fault watcher still handles addresses observed on this device.
+        if KNOWN_FAULT_VAS.iter().all(|&a| a < self.guards.va_start) {
+            return;
+        }
         let mut st = self.st();
         if !st.guards_on {
             return;
@@ -1909,15 +2057,23 @@ impl KgslSvm {
     fn check_room(&self, size: u64) -> Result<(), Errno> {
         let mut r = lock(&self.room);
         let now = now_us();
+        let required = size.saturating_add(HOST_FLOOR);
+        // The cached estimate subtracts allocations, but cannot see intervening frees. Before rejecting
+        // a request on that basis, sample again. A fresh low reading still enforces the same reserve.
+        let low_estimate = r.since != 0 && r.avail.saturating_sub(r.since) < required;
         if r.checked_us == 0
             || now.saturating_sub(r.checked_us) >= ROOM_RECHECK_US
             || r.since.saturating_add(size) >= ROOM_RECHECK_BYTES
+            || low_estimate
         {
-            let Some(avail) = self.dev.host_available() else { return Ok(()) };
-            *r = Room { avail, checked_us: now, since: 0, refused: r.refused };
+            if let Some(avail) = self.dev.host_available() {
+                *r = Room { avail, checked_us: now, since: 0, refused: r.refused };
+            } else if !low_estimate {
+                return Ok(());
+            }
         }
         let left = r.avail.saturating_sub(r.since);
-        if left < size.saturating_add(HOST_FLOOR) {
+        if left < required {
             r.refused += 1;
             let n = r.refused;
             drop(r);
@@ -1990,7 +2146,8 @@ impl KgslSvm {
 
         let has_out = (ioctl_cmd & IOC_OUT) != 0;
         let rsp_len = 8 + if has_out { payload_len } else { 0 };
-        let mut payload = vec![0u8; payload_len];
+        let mut scratch = [0u8; MAX_IOCTL_PAYLOAD];
+        let payload = &mut scratch[..payload_len];
         payload.copy_from_slice(&req[20..20 + payload_len]);
 
         let nr = ioctl_cmd & 0xff;
@@ -2004,12 +2161,12 @@ impl KgslSvm {
                 if payload_len < 24 {
                     rsp.set_ret(-libc::EINVAL);
                 } else {
-                    let param = le::u32(&payload, 4);
+                    let param = le::u32(payload, 4);
                     let val = self.msm_param(c, param);
-                    le::put_u64(&mut payload, 8, val);
+                    le::put_u64(payload, 8, val);
                     rsp.set_ret(0);
                     if has_out {
-                        rsp.0[8..8 + payload_len].copy_from_slice(&payload);
+                        rsp.0[8..8 + payload_len].copy_from_slice(payload);
                     }
                 }
                 Ok(Some(rsp))
@@ -2020,7 +2177,7 @@ impl KgslSvm {
                 let mut rsp = self.rsp(c, req, rsp_len)?;
                 rsp.set_ret(0);
                 if has_out {
-                    rsp.0[8..8 + payload_len].copy_from_slice(&payload);
+                    rsp.0[8..8 + payload_len].copy_from_slice(payload);
                 }
                 Ok(Some(rsp))
             }
@@ -2032,7 +2189,7 @@ impl KgslSvm {
                     rsp.set_ret(-libc::EINVAL);
                     return Ok(Some(rsp));
                 }
-                let _prio = le::u32(&payload, 4);
+                let _prio = le::u32(payload, 4);
                 let flags = KGSL_CONTEXT_SAVE_GMEM
                     | KGSL_CONTEXT_NO_GMEM_ALLOC
                     | KGSL_CONTEXT_PREAMBLE
@@ -2046,7 +2203,7 @@ impl KgslSvm {
                     Ok(drawctxt_id) => {
                         let ring_idx = MAX_PRIORITIES;
                         c.queues.insert(drawctxt_id, ring_idx);
-                        le::put_u32(&mut payload, 8, drawctxt_id);
+                        le::put_u32(payload, 8, drawctxt_id);
                         rsp.set_ret(0);
                     }
                     Err(e) => {
@@ -2055,7 +2212,7 @@ impl KgslSvm {
                     }
                 }
                 if has_out {
-                    rsp.0[8..8 + payload_len].copy_from_slice(&payload);
+                    rsp.0[8..8 + payload_len].copy_from_slice(payload);
                 }
                 Ok(Some(rsp))
             }
@@ -2067,7 +2224,7 @@ impl KgslSvm {
                     rsp.set_ret(-libc::EINVAL);
                     return Ok(Some(rsp));
                 }
-                let drawctxt_id = le::u32(&payload, 0);
+                let drawctxt_id = le::u32(payload, 0);
                 // Flush in-flight work before destroying the draw context so waiter never races destroy.
                 self.flush_ctx(ctx_id);
                 let removed = {
@@ -2084,7 +2241,7 @@ impl KgslSvm {
                 let mut rsp = self.rsp(c, req, rsp_len)?;
                 rsp.set_ret(0);
                 if has_out {
-                    rsp.0[8..8 + payload_len].copy_from_slice(&payload);
+                    rsp.0[8..8 + payload_len].copy_from_slice(payload);
                 }
                 Ok(Some(rsp))
             }
@@ -2292,7 +2449,7 @@ impl KgslSvm {
             return Err(Errno(libc::EINVAL));
         }
 
-        let (svm, entries) = {
+        let (svm, entries, busy, shared_busy) = {
             let st = self.st();
             let c = st.ctx.get(&ctx_id).ok_or(Errno(libc::EINVAL))?;
             let bo = c.objects.get(&res_id).ok_or(Errno(libc::ENOENT))?;
@@ -2303,9 +2460,38 @@ impl KgslSvm {
                 Some(ResKind::Guest { entries, .. }) => Some(entries.clone()),
                 _ => None,
             };
-            (bo.svm.clone(), entries)
+            if upload_len == 0 {
+                return Ok(None);
+            }
+            if bo.svm.as_ref().is_some_and(|m| st.quarantine.contains_key(&m.id)) {
+                self.bump_async_error(c);
+                return Ok(None);
+            }
+            let shared_busy = st.res.get(&res_id).is_some_and(|r| r.shared)
+                && st
+                    .ctx
+                    .iter()
+                    .any(|(&id, other)| id != ctx_id && other.has_busy_work() && other.objects.contains_key(&res_id));
+            (bo.svm.clone(), entries, c.has_busy_work(), shared_busy)
         };
 
+        // An earlier GPU write can still be waiting for readback. Finish it before changing either copy
+        // of the page or its fingerprint. Never hold the state lock across a wait.
+        if shared_busy {
+            self.flush_everything();
+        } else if busy {
+            self.flush_ctx(ctx_id);
+        }
+        if (busy || shared_busy) && svm.is_some() {
+            // The wait can fail and quarantine this mapping. Do not write into memory still in GPU use.
+            let st = self.st();
+            if svm.as_ref().is_some_and(|m| st.quarantine.contains_key(&m.id)) {
+                if let Some(c) = st.ctx.get(&ctx_id) {
+                    self.bump_async_error(c);
+                }
+                return Ok(None);
+            }
+        }
         let payload = &req[32..32 + upload_len];
         if let Some(entries) = entries {
             write_guest_entries(&entries, self.ram_host, self.ram_phys, self.ram_size, off, payload);
@@ -2317,14 +2503,12 @@ impl KgslSvm {
                     std::ptr::copy_nonoverlapping(payload.as_ptr(), (svm.ptr + off as usize) as *mut u8, upload_len);
                 }
                 // Both copies changed outside the page fingerprints: mark those pages unknown (compared byte by byte).
-                if upload_len > 0 {
-                    let first = (off / PAGE_SIZE) as usize;
-                    let last = ((off + upload_len as u64 - 1) / PAGE_SIZE) as usize;
-                    for slot in svm.hashes.iter().take(last + 1).skip(first) {
-                        slot.store(0, Ordering::Relaxed);
-                    }
+                let first = (off / PAGE_SIZE) as usize;
+                let last = ((off + upload_len as u64 - 1) / PAGE_SIZE) as usize;
+                for slot in svm.hashes.iter().take(last + 1).skip(first) {
+                    slot.store(0, Ordering::Relaxed);
                 }
-                if svm.needs_sync_cache() && upload_len > 0 {
+                if svm.needs_sync_cache() {
                     let _ = self.dev.sync_cache(
                         svm.id,
                         off,
@@ -2364,12 +2548,21 @@ impl KgslSvm {
         let (flush_all, flush_ctx) = {
             let st = self.st();
             let c = st.ctx.get(&ctx_id).ok_or(Errno(libc::EINVAL))?;
-            let any_shared_bo = c
-                .objects
-                .iter()
-                .any(|(res_id, bo)| bo.svm.is_some() && !bo.cache_idle && st.res.get(res_id).is_some_and(|r| r.shared));
-            let other_busy = any_shared_bo && st.ctx.iter().any(|(&id, oc)| id != ctx_id && oc.has_busy_work());
-            (other_busy, c.has_busy_work())
+            let other_busy = st.ctx.iter().any(|(&id, oc)| id != ctx_id && oc.has_busy_work());
+            let shared = |id: &u32| st.res.get(id).is_some_and(|r| r.shared);
+            // A command BO becomes active below even if Turnip never sent "act". Include it in the
+            // dependency check before reading its guest pages. Skip both scans when no other context is busy.
+            let needs_shared = other_busy
+                && (c.objects.iter().any(|(id, bo)| bo.svm.is_some() && !bo.cache_idle && shared(id))
+                    || (0..nr_cmds).any(|i| {
+                        let off = cmds_off + i * 32;
+                        let kind = le::u32(req, off);
+                        let idx = le::u32(req, off + 4) as usize;
+                        matches!(kind, MSM_SUBMIT_CMD_BUF | MSM_SUBMIT_CMD_IB_TARGET_BUF)
+                            && idx < nr_bos
+                            && shared(&le::u32(req, bos_off + idx * 16 + 4))
+                    }));
+            (needs_shared, c.has_busy_work())
         };
 
         if flush_all {
@@ -2381,13 +2574,21 @@ impl KgslSvm {
         // Validate queue, inspect reset status, build IB list, and gather BOs to sync.
         let (ring_idx, report_resets, kcmds, uploads, write_bos, keep_alive) = {
             let mut st = self.st();
-            let State { ctx, res, refused_total, .. } = &mut *st;
+            let State { ctx, res, refused_total, quarantine, .. } = &mut *st;
             let c = ctx.get_mut(&ctx_id).ok_or(Errno(libc::EINVAL))?;
             let Some(&ring_idx) = c.queues.get(&queue_id) else {
                 err!(self, "gpu: kgsl-svm: context {ctx_id}: unknown submitqueue {queue_id}");
                 return Err(Errno(libc::EINVAL));
             };
-            if let Some((a, l)) = c.unbacked.first().copied().or(c.gpu_fault.map(|a| (a, 0))) {
+            // Keep a failed wait from turning into another upload to the same in-use mapping. Once
+            // the guest drops those BOs a fresh mapping in this context can proceed normally.
+            let held = if quarantine.is_empty() {
+                None
+            } else {
+                c.objects.values().filter_map(|bo| bo.svm.as_ref()).find(|m| quarantine.contains_key(&m.id))
+            };
+            let blocked = c.unbacked.first().copied().or(c.gpu_fault.map(|a| (a, 0)));
+            if let Some((a, l)) = blocked.or_else(|| held.map(|m| (m.iova, m.size))) {
                 // The guest's GPU addresses include a BO the host could not back: on SM6125 the GPU's read of it is
                 // a translation fault, an XPU violation and a TrustZone reset of the phone. The work never reaches
                 // KGSL; the client sees a lost device (faults + async error) and its fence retires at once.
@@ -2401,7 +2602,7 @@ impl KgslSvm {
                 if n == 1 || n % 100 == 0 {
                     err!(
                         self,
-                        "gpu: kgsl-svm: context {ctx_id} ({name}): submit {n} refused: {ranges} BOs without GPU memory, or a GPU page fault (first 0x{a:x} + {} KiB)",
+                        "gpu: kgsl-svm: context {ctx_id} ({name}): submit {n} refused: {ranges} BOs without GPU memory, GPU fault or unretired mapping (first 0x{a:x} + {} KiB)",
                         l >> 10
                     );
                 }
@@ -2556,7 +2757,12 @@ impl KgslSvm {
         let mut st = self.st();
         st.submits_period += 1;
         if let Some(c) = st.ctx.get_mut(&ctx_id) {
-            c.pending_ring.insert(ring_idx, PendingSubmit { drawctxt_id: queue_id, kgsl_ts, write_bos, keep_alive });
+            let render_at = (c.name == "xnu:backboardd").then(now_us);
+            if let Some(at) = render_at {
+                crate::frame_path::render_submit(at);
+            }
+            let pending = PendingSubmit { drawctxt_id: queue_id, kgsl_ts, render_at, write_bos, keep_alive };
+            c.pending_ring.insert(ring_idx, pending);
         }
         Ok(None)
     }
@@ -2644,6 +2850,7 @@ impl KgslSvm {
         let gpu_us = figs.gpu_us.swap(0, Ordering::Relaxed);
         let fences_n = retired.saturating_sub(st.retired_said);
         let submits = std::mem::take(&mut st.submits_period);
+        let readbacks = self.telemetry.readbacks.swap(0, Ordering::Relaxed);
         let up_us = self.telemetry.up_us.swap(0, Ordering::Relaxed);
         let inv_us = self.telemetry.inv_us.swap(0, Ordering::Relaxed);
         let dl_us = self.telemetry.dl_us.swap(0, Ordering::Relaxed);
@@ -2665,15 +2872,14 @@ impl KgslSvm {
         );
         drop(st);
 
-        if fences_n != 0 || submits != 0 {
+        if fences_n != 0 || submits != 0 || readbacks != 0 {
             // Pages read and found unchanged (by fingerprint or byte compare), so neither copied up nor back.
             let same_kib = scan_kib.saturating_sub(up_kib + dl_kib);
             let mean_us = sum_us.checked_div(fences_n).unwrap_or(0);
             let gpu_mean = gpu_us.checked_div(fences_n).unwrap_or(0);
             let up_mean = up_us.checked_div(submits).unwrap_or(0);
-            let dl_den = if fences_n != 0 { fences_n } else { submits };
-            let inv_mean = inv_us.checked_div(dl_den).unwrap_or(0);
-            let dl_mean = dl_us.checked_div(dl_den).unwrap_or(0);
+            let inv_mean = inv_us.checked_div(readbacks).unwrap_or(0);
+            let dl_mean = dl_us.checked_div(readbacks).unwrap_or(0);
             (self.log)(
                 1,
                 &format!(
@@ -2808,14 +3014,21 @@ impl Gpu3d for KgslSvm {
                 err!(self, "gpu: kgsl-svm: context {ctx_id}: unknown ccmd {cmd}");
                 return Err(Errno(libc::EINVAL));
             };
-            let mut req = vec![0u8; len.max(need)];
-            req[..len].copy_from_slice(&h[..len]);
+            // Commands already live in the virtio request. Only older short layouts require a padded copy.
+            let mut padded;
+            let req = if len < need {
+                padded = vec![0u8; need];
+                padded[..len].copy_from_slice(&h[..len]);
+                &padded[..]
+            } else {
+                &h[..len]
+            };
 
-            match self.dispatch(ctx_id, cmd, &req, len) {
+            match self.dispatch(ctx_id, cmd, req, len) {
                 Ok(rsp) => {
                     let st = self.st();
                     if let Some(c) = st.ctx.get(&ctx_id) {
-                        self.respond(c, &req, rsp);
+                        self.respond(c, req, rsp);
                     }
                 }
                 Err(e) => {
@@ -2877,7 +3090,7 @@ impl Gpu3d for KgslSvm {
                 let sync_pool = self.sync_pool.clone();
                 let telemetry = self.telemetry.clone();
                 let ram = self.guest_ram();
-                let PendingSubmit { drawctxt_id, kgsl_ts, write_bos, keep_alive } = pending;
+                let PendingSubmit { drawctxt_id, kgsl_ts, render_at, write_bos, keep_alive } = pending;
 
                 let log = self.log;
                 let on_done = Box::new(move |retired: bool| {
@@ -2901,19 +3114,7 @@ impl Gpu3d for KgslSvm {
                         return;
                     }
                     let stats = sync_pool.download(write_bos, ram);
-                    if stats.copied_bytes > 0 {
-                        telemetry.download_bytes.fetch_add(stats.copied_bytes, Ordering::Relaxed);
-                    }
-                    if stats.scan_bytes > 0 {
-                        telemetry.scan_bytes.fetch_add(stats.scan_bytes, Ordering::Relaxed);
-                    }
-                    if stats.inv_us > 0 {
-                        telemetry.inv_us.fetch_add(stats.inv_us, Ordering::Relaxed);
-                    }
-                    if stats.dl_us > 0 {
-                        telemetry.dl_us.fetch_add(stats.dl_us, Ordering::Relaxed);
-                    }
-                    telemetry.note_gone(&stats);
+                    telemetry.note_readback(&stats, render_at);
                     let dropped_retired = {
                         let mut g = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         if let Some(c) = g.ctx.get_mut(&ctx_id) {
@@ -3054,13 +3255,13 @@ impl Gpu3d for KgslSvm {
                     None
                 };
 
+                let entries_arc = compact_entries(entries);
                 let mut st = self.st();
                 if st.res.contains_key(&res) || !st.ctx.contains_key(&ctx_id) {
                     drop(st);
                     drop(svm);
                     return Err(Errno(libc::EINVAL));
                 }
-                let entries_arc: Arc<[Entry]> = Arc::from(entries);
                 st.res.insert(
                     res,
                     Resource {
@@ -3095,6 +3296,7 @@ impl Gpu3d for KgslSvm {
                 if total_entry_bytes < size {
                     return Err(Errno(libc::EINVAL));
                 }
+                let entries = compact_entries(entries);
                 let mut st = self.st();
                 if st.res.contains_key(&res) {
                     return Err(Errno(libc::EINVAL));
@@ -3102,7 +3304,7 @@ impl Gpu3d for KgslSvm {
                 st.res.insert(
                     res,
                     Resource {
-                        kind: ResKind::Guest { entries: Arc::from(entries), mappable: true },
+                        kind: ResKind::Guest { entries, mappable: true },
                         size: alloc_size,
                         shared: true,
                         attach_count: 0,
@@ -3285,6 +3487,8 @@ mod tests {
 
     #[derive(Default)]
     struct MockInner {
+        fail_next_mmap: bool,
+        mmap_padding: u64,
         allocs: HashMap<u32, MockAlloc>,
         mapped_vas: Vec<(u32, u64, u64)>, // (id, iova, mmapsize)
         drawctxts: HashSet<u32>,
@@ -3319,7 +3523,7 @@ mod tests {
             // Use the device's actual IDs rather than the fault policy's own constant.
             probe.chip_id = 0x4305_0a00;
             probe.raw_chip_id = 0x4305_0a00;
-            probe.gpu_id = 740;
+            probe.gpu_id = model_id(probe.raw_chip_id as u32, 0);
             dev
         }
 
@@ -3363,7 +3567,8 @@ mod tests {
 
         fn alloc_svm(&self, size: u64, _flags: u32) -> Result<AllocResult, Errno> {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let mmapsize = align_up_page(size).ok_or(Errno(libc::EINVAL))?;
+            let padding = self.inner.lock().unwrap().mmap_padding;
+            let mmapsize = align_up_page(size).ok_or(Errno(libc::EINVAL))? + padding;
             let data = vec![0u8; mmapsize as usize].into_boxed_slice();
             self.inner.lock().unwrap().allocs.insert(id, MockAlloc { data, iova: None, mmapsize });
             Ok(AllocResult { id, mmapsize })
@@ -3371,6 +3576,9 @@ mod tests {
 
         fn mmap_svm(&self, id: u32, iova: u64, mmapsize: u64) -> Result<*mut u8, Errno> {
             let mut g = self.inner.lock().unwrap();
+            if std::mem::take(&mut g.fail_next_mmap) {
+                return Err(Errno(libc::ENOMEM));
+            }
             if g.mapped_vas.iter().any(|&(_, a, l)| ranges_overlap(a, l, iova, mmapsize)) {
                 return Err(Errno(libc::EEXIST));
             }
@@ -3634,6 +3842,22 @@ mod tests {
     }
 
     #[test]
+    fn adreno_740_model_matches_in_capset_and_msm_params() {
+        assert_eq!(model_id(0x4305_0a01, 0), 740);
+        assert_eq!(model_id(0x4305_0a00, 6760), 740);
+        assert_eq!(model_id(0x4305_0a00, 741), 741);
+        assert_eq!(model_id(0x0601_0001, 0), 610);
+        let mut h = Harness::new(MockKgsl::adreno_740(None));
+        let mut cap = [0u8; CAPSET_SIZE];
+        assert_eq!(h.gpu.capset(gpu3d::CAPSET_DRM, 0, &mut cap), CAPSET_SIZE);
+        assert_eq!(le::u32(&cap, cap::GPU_ID), 740);
+        assert_eq!(le::u64(&cap, cap::CHIP_ID), 0x4305_0a00);
+        let shmem = h.open_ctx(1, 10);
+        assert_eq!(h.get_param(1, shmem, 1, MSM_PARAM_GPU_ID), 740);
+        assert_eq!(h.get_param(1, shmem, 2, MSM_PARAM_CHIP_ID), 0x4305_0a00);
+    }
+
+    #[test]
     fn probe_capset_and_params() {
         let dev = MockKgsl::new();
         let mut h = Harness::new(dev);
@@ -3733,6 +3957,15 @@ mod tests {
 
     #[test]
     fn cross_context_blob_guest_iosurface_sharing() {
+        check_shared_surface(false);
+    }
+
+    #[test]
+    fn idle_command_bo_waits_for_parked_shared_surface_writer() {
+        check_shared_surface(true);
+    }
+
+    fn check_shared_surface(parked: bool) {
         let dev = MockKgsl::new();
         let mut h = Harness::new(dev.clone());
 
@@ -3773,7 +4006,13 @@ mod tests {
             le::put_u32(&mut alloc.data, 0, 0xa1b2_c3d4);
         });
         h.gem_submit(1, 4, q1, 1, &[(MSM_SUBMIT_BO_WRITE, 100)], &[(0, 0, 16)]);
-        h.gpu.submit_fence(1, 1, 1).expect("fence ctx1");
+        if parked {
+            // No fence yet: only the shared dependency check can make the producer's pixels visible.
+            h.gem_set_name(2, 4, 100, b"idl");
+            assert!(h.gpu.st().ctx[&2].objects[&100].cache_idle);
+        } else {
+            h.gpu.submit_fence(1, 1, 1).expect("fence ctx1");
+        }
 
         // Immediately submit on Ctx 2 reading res 100; KgslSvm must flush ctx 1 first and upload its pixels to ctx 2!
         let ctx2_saw_pixel = Arc::new(AtomicBool::new(false));
@@ -3784,11 +4023,12 @@ mod tests {
                 flag.store(true, Ordering::SeqCst);
             }
         });
-        h.gem_submit(2, 4, q2, 1, &[(MSM_SUBMIT_BO_READ, 100)], &[(0, 0, 16)]);
+        h.gem_submit(2, 5, q2, 1, &[(MSM_SUBMIT_BO_READ, 100)], &[(0, 0, 16)]);
         h.gpu.submit_fence(2, 1, 2).expect("fence ctx2");
         h.gpu.waiter.flush_all();
 
         assert!(ctx2_saw_pixel.load(Ordering::SeqCst), "ctx 2 must observe pixels written by ctx 1");
+        assert_eq!(h.gpu.telemetry.readbacks.load(Ordering::Relaxed), 2);
         assert_eq!(le::u32(h.guest_slice(surf_guest_off, 4), 0), 0xa1b2_c3d4);
     }
 
@@ -3847,6 +4087,40 @@ mod tests {
 
         assert!(h.gpu.st().ctx[&1].retired_mappings.is_empty());
         assert_eq!(h.gpu.st().ctx[&1].objects[&12].iova, reuse_va);
+    }
+
+    #[test]
+    fn adreno_740_replaces_failed_mapping_once_at_the_original_address() {
+        let dev = MockKgsl::adreno_740(None);
+        let mut h = Harness::new(dev.clone());
+        let sh = h.open_ctx(1, 10);
+        let va = h.get_param(1, sh, 1, MSM_PARAM_VA_START) + 0x40000;
+        let first = dev.next_id.load(Ordering::SeqCst);
+        dev.inner.lock().unwrap().fail_next_mmap = true;
+        let m = h.gpu.alloc_and_map_svm(1, 8192, va, false).unwrap();
+        assert_eq!((m.id, m.iova), (first + 1, va));
+        assert!(!dev.inner.lock().unwrap().allocs.contains_key(&first));
+        drop(m);
+        assert!(!dev.inner.lock().unwrap().allocs.contains_key(&(first + 1)));
+    }
+
+    #[test]
+    fn driver_padding_stays_in_slice_and_does_not_back_the_next_bo() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::new(dev.clone());
+        let sh = h.open_ctx(1, 10);
+        let base = h.get_param(1, sh, 1, MSM_PARAM_VA_START);
+        let end = base + h.gpu.st().ctx[&1].va_slice_size;
+        let last = end - PAGE_SIZE;
+        let before = dev.inner.lock().unwrap().allocs.len();
+        dev.inner.lock().unwrap().mmap_padding = PAGE_SIZE;
+        let result = h.gpu.alloc_and_map_svm(1, PAGE_SIZE, last, false);
+        assert!(matches!(result, Err(Errno(libc::ERANGE))));
+        assert_eq!(dev.inner.lock().unwrap().allocs.len(), before);
+
+        h.gpu.st().ctx.get_mut(&1).unwrap().unbacked.push((last, PAGE_SIZE));
+        let _bo = h.gpu.alloc_and_map_svm(1, PAGE_SIZE, last - PAGE_SIZE, false).unwrap();
+        assert!(h.gpu.st().ctx[&1].unbacked.contains(&(last, PAGE_SIZE)));
     }
 
     #[test]
@@ -4472,6 +4746,58 @@ mod tests {
     }
 
     #[test]
+    fn direct_upload_waits_for_previous_gpu_write_on_the_same_page() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::new(dev.clone());
+        let (_, _, q) = ctx_with_cmd_bo(&mut h);
+        dev.set_on_submit(|cmds, allocs| {
+            le::put_u32(&mut allocs.get_mut(&cmds[0].id).unwrap().data, 64, 0x1122_3344);
+        });
+        h.gem_submit(1, 4, q, 1, &[(MSM_SUBMIT_BO_WRITE, 11)], &[(0, 0, 16)]);
+        let mut up = [0u8; 36];
+        le::put_u32(&mut up, 0, MSM_CCMD_GEM_UPLOAD);
+        le::put_u32(&mut up, 4, 36);
+        le::put_u32(&mut up, 8, 5);
+        le::put_u32(&mut up, 16, 11);
+        le::put_u32(&mut up, 24, 68);
+        le::put_u32(&mut up, 28, 4);
+        le::put_u32(&mut up, 32, 0x5566_7788);
+        h.gpu.submit(1, &up).expect("direct upload");
+        assert!(!h.gpu.st().ctx[&1].has_busy_work());
+        let page = h.guest_slice(0x10000, 4096);
+        assert_eq!(le::u32(page, 64), 0x1122_3344);
+        assert_eq!(le::u32(page, 68), 0x5566_7788);
+
+        // A failed wait must leave the old contents intact, including on a second upload with no pending work.
+        dev.wait_err.store(libc::EDEADLK, Ordering::SeqCst);
+        h.gem_submit(1, 6, q, 2, &[(MSM_SUBMIT_BO_WRITE, 11)], &[(0, 0, 16)]);
+        le::put_u32(&mut up, 32, 0xdead_beef);
+        for seq in [7, 8] {
+            le::put_u32(&mut up, 8, seq);
+            h.gpu.submit(1, &up).expect("async error");
+            assert_eq!(le::u32(h.guest_slice(0x10000, 4096), 68), 0x5566_7788);
+        }
+        let st = h.gpu.st();
+        let mapping = st.ctx[&1].objects[&11].svm.as_ref().unwrap();
+        assert!(st.quarantine.contains_key(&mapping.id));
+        assert_eq!(le::u32(&dev.inner.lock().unwrap().allocs[&mapping.id].data, 68), 0x5566_7788);
+    }
+
+    #[test]
+    fn stale_room_estimate_is_rechecked_without_lowering_the_floor() {
+        let dev = MockKgsl::new();
+        let h = Harness::new(dev.clone());
+        dev.avail.store(HOST_FLOOR + PAGE_SIZE, Ordering::SeqCst);
+        *lock(&h.gpu.room) = Room::default();
+        h.gpu.check_room(PAGE_SIZE).unwrap();
+        // The first page was freed. A stale debit alone must not reject the next page.
+        h.gpu.check_room(PAGE_SIZE).unwrap();
+        dev.avail.store(HOST_FLOOR, Ordering::SeqCst);
+        assert_eq!(h.gpu.check_room(PAGE_SIZE), Err(Errno(libc::ENOMEM)));
+        assert_eq!(lock(&h.gpu.room).refused, 1);
+    }
+
+    #[test]
     fn a_blob_the_host_cannot_back_keeps_the_context_off_the_gpu() {
         let dev = MockKgsl::new();
         let mut h = Harness::new(dev.clone());
@@ -4579,6 +4905,11 @@ mod tests {
         assert_eq!(*retired.lock().unwrap(), vec![70], "the guest's fence still retires");
         assert_eq!(h.gpu.waiter.figures().not_retired.load(Ordering::Relaxed), 1);
 
+        // The failed submit's mapping is still attached. Do not overwrite or submit it a second time.
+        h.gem_submit(1, 5, q, 8, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        assert_eq!(dev.inner.lock().unwrap().submits.len(), 1);
+        assert_eq!(h.gpu.st().ctx[&1].refused, 1);
+
         // The guest frees the BO: its KGSL memory stays mapped (the GPU may still read it).
         h.gpu.unref(11);
         assert_eq!(dev.inner.lock().unwrap().allocs.len(), 1);
@@ -4587,7 +4918,7 @@ mod tests {
 
         // The parked path (a submit flushed before its fence arrives) keeps its buffers the same way.
         dev.wait_err.store(libc::ETIMEDOUT, Ordering::SeqCst);
-        h.gem_new(1, 5, va + 0x40000, 4096, MSM_BO_CACHED_COHERENT, 2);
+        h.gem_new(1, 6, va + 0x40000, 4096, MSM_BO_CACHED_COHERENT, 2);
         h.gpu
             .create_blob(
                 1,
@@ -4599,11 +4930,13 @@ mod tests {
                 &[Entry::new(TEST_RAM_PHYS + 0x40000, 4096)],
             )
             .expect("create cmd BO 2");
-        h.gem_submit(1, 6, q, 8, &[(MSM_SUBMIT_BO_READ, 14)], &[(0, 0, 16)]);
+        h.gem_submit(1, 7, q, 9, &[(MSM_SUBMIT_BO_READ, 14)], &[(0, 0, 16)]);
         h.gpu.ctx_destroy(1);
         h.gpu.unref(14);
         assert_eq!(dev.inner.lock().unwrap().allocs.len(), 2);
         assert_eq!(h.gpu.st().quarantine_bytes, 8192);
+        assert_eq!(h.gpu.waiter.figures().not_retired.load(Ordering::Relaxed), 2);
+        assert_eq!(h.gpu.telemetry.readbacks.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -4675,6 +5008,31 @@ mod tests {
         t.join().unwrap();
         assert!(ended.load(Ordering::SeqCst));
         assert!(!*life.0.read().unwrap());
+    }
+
+    #[test]
+    fn compact_entries_preserves_gaps_aliases_and_length_limits() {
+        let page = |addr| Entry::new(addr, 4096);
+        let entries = [page(0), page(4096), page(12288), page(12288), page(16384)];
+        let expected = [Entry::new(0, 8192), page(12288), Entry::new(12288, 8192)];
+        assert_eq!(&*compact_entries(&entries), &expected);
+        let large = [Entry::new(0, 0xffff_f000), page(0xffff_f000)];
+        assert_eq!(&*compact_entries(&large), &large);
+    }
+
+    #[test]
+    fn zero_page_fast_path_matches_copy_and_detects_sparse_writes() {
+        let mut page = [0u8; PAGE_SIZE as usize];
+        let mut dst = [1u8; PAGE_SIZE as usize];
+        // SAFETY: separate source and destination arrays of the same length.
+        let copied = unsafe { copy_and_hash(page.as_ptr(), dst.as_mut_ptr(), page.len()) };
+        // SAFETY: both hashes read the complete source array.
+        unsafe {
+            assert_eq!(page_hash(page.as_ptr(), page.len()), copied);
+            page[PAGE_SIZE as usize - 9] = 1;
+            assert_ne!(page_hash(page.as_ptr(), page.len()), copied);
+            assert_eq!(page_hash(page.as_ptr(), page.len()), hash_bytes(page.as_ptr(), page.len()));
+        }
     }
 
     #[test]
@@ -4878,6 +5236,7 @@ mod tests {
         let a740 = Harness::new(MockKgsl::adreno_740(None));
         let map = |addr| a740.gpu.guards.map(&mut a740.gpu.st(), addr);
         let (base, size) = map(ABOVE_WINDOW).expect("S23 fault address above the normal window");
+        assert_eq!(size, PAGE_SIZE);
         assert!(base <= ABOVE_WINDOW && ABOVE_WINDOW < base + size);
         let (base, size) = map(LIMIT - 1).expect("last byte below the expanded limit");
         assert_eq!(base + size, LIMIT);
@@ -4903,6 +5262,14 @@ mod tests {
         let sh2 = h.open_ctx(2, 20);
         let va2 = h.get_param(2, sh2, 1, MSM_PARAM_VA_START);
         assert_eq!(va2, 0x7_1000_0000);
+        // A refused allocation must leave the existing guard in place until a replacement is possible.
+        dev.avail.store(HOST_FLOOR, Ordering::SeqCst);
+        *lock(&h.gpu.room) = Room::default();
+        let refused = h.gpu.alloc_and_map_svm(2, 64 << 10, 0x7_1500_0000, false);
+        assert!(matches!(refused, Err(Errno(libc::ENOMEM))));
+        assert_eq!(ranges(&h).len(), 2);
+        dev.avail.store(8 << 30, Ordering::SeqCst);
+        *lock(&h.gpu.room) = Room::default();
         h.gem_new(2, 2, 0x7_1500_0000, 64 << 10, MSM_BO_CACHED_COHERENT, 1);
         h.gpu
             .create_blob(

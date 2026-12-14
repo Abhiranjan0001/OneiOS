@@ -88,6 +88,7 @@ Check the **model number and chipset**, not just the phone name. A device profil
 | [Galaxy Z Flip6](docs/flip6.md) (`SM-F741B`) | 27 target | Profile only. Main screen targeted; no confirmed boot or cover-screen support. |
 | Galaxy Z Flip5 / Flip7 (`SM-F731*`, `SM-F766*`) | 27 target | Experimental profile only (main screen targeted; cover-screen / foldable iPhone Duo IPSW support planned). |
 | Galaxy Z Fold5 / Fold6 / Fold7 (`SM-F946*`, `SM-F956*`, `SM-F966*`) | 27 target | Experimental profile only (inner unfolded panel targeted; dual-display / future foldable iPhone Duo IPSW support planned). |
+| [Galaxy Tab S9 Wi-Fi](docs/tab-s9.md) (`SM-X710`) | 27.0.1 (iPadOS) | Experimental iPadOS port (`iPad17,3` / `j820ap`). Hosted Home Screen and return verified. Native iKernel untested. |
 
 <details>
 <summary>Detailed tracker results and port credits</summary>

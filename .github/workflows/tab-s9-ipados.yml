@@ -1,0 +1,666 @@
+# Galaxy Tab S9 Wi-Fi (SM-X710) iPadOS 27 verification and build workflow.
+# Runs static checks, Rust unit tests, host shell tests, optional Android runtime packaging,
+# and optional iPadOS kernelcache pin extraction, hosted kernel compile and prelink on ubuntu-24.04.
+# No Apple binaries are committed or uploaded as artifacts.
+name: tab-s9-ipados
+
+on:
+  push:
+    branches:
+      - native-runtime/ikernel-rust
+  workflow_dispatch:
+    inputs:
+      ipados_build:
+        description: 'Target iPadOS build (iPad17,3); only 24A446 currently has complete J820 pins'
+        required: true
+        type: choice
+        options:
+          - '24A446'
+        default: '24A446'
+      build_runtime:
+        description: 'Cross-compile Android arm64 runtime package artifact (requires build_kernel)'
+        required: true
+        type: boolean
+        default: true
+      build_kernel:
+        description: 'Fetch iPadOS kernel/devicetree inputs (~23 MB), extract j820 class layout, and compile hosted XNU'
+        required: true
+        type: boolean
+        default: true
+      build_apk:
+        description: 'Build OneOS debug APK and run Android unit tests'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks-and-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      SETUP_QEMU: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Repo invariant and script checks
+        run: |
+          set -euo pipefail
+          .github/scripts/check-tracked-files.sh
+          git ls-files -z '*.sh' | xargs -0 -r chmod +x
+          .github/scripts/check-invariants.sh
+          git ls-files -z '*.sh' | xargs -0 -n1 bash -n
+          sh scripts/port/test-verify-host.sh
+      - name: Cache the pinned NDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: ci-ndk-28.2.13676358
+      - name: Cache Rust toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup
+          key: ci-rustup-tab-s9-stable-v1
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            tools/oneios-tool
+            runtime
+          shared-key: tab-s9-tests
+      - name: Setup NDK, Rust targets, and oneios-tool
+        run: .github/scripts/setup-build.sh
+      - name: Pinned references (virglrenderer, XnuPrelink)
+        run: scripts/setup/get-references.sh virglrenderer XnuPrelink
+      - name: Check Rust formatting
+        run: |
+          set -euo pipefail
+          command -v rustfmt > /dev/null || rustup component add rustfmt
+          cargo fmt --manifest-path runtime/Cargo.toml --all --check
+          cargo fmt --manifest-path tools/oneios-tool/Cargo.toml --all --check
+      - name: Verify IPSW profiles with oneios-tool
+        run: |
+          set -euo pipefail
+          TOOL=tools/oneios-tool/target/release/oneios-tool
+          "$TOOL" image profile profiles/ipados-27.0.1-iPad17,3.toml > /tmp/p24A446.json
+          "$TOOL" image profile profiles/ipados-27.2.1-iPad17,3.toml > /tmp/p24B156.json
+          jq -e '.os.device == "iPad17,3" and .os.build == "24A446"' /tmp/p24A446.json
+          jq -e '.os.device == "iPad17,3" and .os.build == "24B156"' /tmp/p24B156.json
+      - name: Run unit tests for modified crates and runtime
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib host::tests
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib devices::tests
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib kb::tests
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib benchmark::tests
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml \
+            -p oneios-package -p oneios-tweaks -p oneios-imagebuild -p oneios-kernel -p oneios-tool
+          cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-fwprep
+          cargo test --locked --manifest-path runtime/ikernel/Cargo.toml -- --test-threads=1
+          cargo test --locked --manifest-path runtime/ikernel-gpuhost/Cargo.toml
+          cargo test --locked --manifest-path runtime/Cargo.toml -p xnuloader -p xnuhost
+          cargo test --locked --manifest-path runtime/Cargo.toml -p oneios-display
+          cargo test --locked --manifest-path runtime/Cargo.toml -p onebridges -- --skip audio::test_audio_helper::audio_helper
+
+  ipad-metal:
+    if: ${{ github.event_name == 'push' || (inputs.build_runtime && inputs.build_kernel) }}
+    uses: ./.github/workflows/metal-plugin.yml
+    with:
+      target: 'iPad17,3 24A446'
+
+  reims:
+    if: ${{ github.event_name == 'push' || inputs.build_runtime }}
+    uses: ./.github/workflows/metal-plugin.yml
+    with:
+      reims_only: true
+
+  runtime-package:
+    needs: [checks-and-tests, ipados-pins-and-kernel, ipad-metal, reims]
+    if: ${{ github.event_name == 'push' || inputs.build_runtime }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: '0.99.4-tabs9ikernel'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      SETUP_QEMU: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore executable bits
+        run: git ls-files -z '*.sh' | xargs -0 -r chmod +x
+      - name: Cache the pinned NDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: ci-ndk-28.2.13676358
+      - name: Cache Rust toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup
+          key: ci-rustup-tab-s9-stable-v1
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            tools/oneios-tool
+            runtime
+          shared-key: tab-s9-runtime
+      - name: Setup NDK, Rust targets, and oneios-tool
+        run: .github/scripts/setup-build.sh
+      - name: Pinned references (virglrenderer, XnuPrelink)
+        run: scripts/setup/get-references.sh virglrenderer XnuPrelink
+      - name: Stage upstream pinned kernels and guest plug-ins
+        run: .github/scripts/stage-release-runtime.sh out/ci-release-inputs
+      - name: Download the verified iPadOS Metal add-on
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: NativeAdrenoMetal
+          path: out/userland
+      - name: Stage the iPadOS boot add-on
+        run: |
+          set -euo pipefail
+          [ "$(cat out/userland/NativeAdrenoMetal.bundle/oneios-target)" = 'iPad17,3 24A446' ]
+          sha256sum -c out/userland/NativeAdrenoMetal.sha256
+          addon=out/userland/NativeAdrenoMetal.gpuaddon
+          install -m 0644 "$addon" "$PACKAGE_EXTRA_DIR/kernel/gpuaddon"
+          install -m 0644 "$addon.cdhashes" "$PACKAGE_EXTRA_DIR/kernel/gpuaddon.cdhashes"
+          install -Dm644 "$addon" "$PACKAGE_EXTRA_DIR/kernel/24A446/gpuaddon"
+          install -Dm644 "$addon.cdhashes" "$PACKAGE_EXTRA_DIR/kernel/24A446/gpuaddon.cdhashes"
+      - name: Download compiled iPadOS XNU kernel artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ipados-${{ inputs.ipados_build || '24A446' }}-pins-and-xnu
+          path: out/ipados-xnu-dl
+      - name: Stage compiled iPadOS XNU kernel into KERNEL_MORE_DIRS
+        run: |
+          set -euo pipefail
+          dest="$PWD/out/ci-release-inputs/kernel-ipados"
+          mkdir -p "$dest"
+          xnu=$(find out/ipados-xnu-dl -type f -name 'xnu.macho' | head -n 1)
+          [ -n "$xnu" ] && [ -f "$xnu.build.json" ] || { find out/ipados-xnu-dl; exit 1; }
+          cp "$xnu" "$xnu.build.json" "$dest/"
+          jq -e '.releasable == true' "$dest/xnu.macho.build.json" >/dev/null
+          echo "KERNEL_MORE_DIRS=${KERNEL_MORE_DIRS:+$KERNEL_MORE_DIRS }$dest" >> "$GITHUB_ENV"
+      - name: Install Turnip build tools and Mesa generator dependencies
+        run: |
+          set -euo pipefail
+          # Reims selects this nightly in rust-toolchain.toml. Stable targets do not carry over.
+          rustup toolchain install nightly-2026-11-03 --profile minimal --target aarch64-linux-android --no-self-update
+          ubuntu_apt=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${ubuntu_apt[@]}" update -qq
+          sudo apt-get "${ubuntu_apt[@]}" install -y --no-install-recommends cmake ninja-build pkg-config bison flex glslang-tools
+          # The pinned Mesa requires Meson >= 1.7 and glslang >= 12.2.
+          pip install --target "$RUNNER_TEMP/mesa-tools" meson==1.7.2 mako pyyaml packaging
+          echo "$RUNNER_TEMP/mesa-tools/bin" >> "$GITHUB_PATH"
+          echo "PYTHONPATH=$RUNNER_TEMP/mesa-tools" >> "$GITHUB_ENV"
+      - name: Build native Android ports, Reims library and compiler, Vulkan shim, hooks and Turnip
+        run: tools/oneios-tool/target/release/oneios-tool build ikernel rust fwprep gpuhost gpu --gpu-parts lib,driver
+      - name: Include the X710 native root installer
+        run: |
+          install -Dm755 out/ikernel/bin/fwprep "$PACKAGE_EXTRA_DIR/bin/fwprep"
+          install -Dm755 scripts/port/prepare-tab-s9-ikernel.sh "$PACKAGE_EXTRA_DIR/bin/prepare-tab-s9-ikernel"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ikernel-reims
+          path: out/ikernel/guest/System/Library/Extensions
+      - name: Verify the same-run Reims guest
+        working-directory: out/ikernel/guest/System/Library/Extensions
+        run: sha256sum --strict -c reims.sha256
+      - name: Package hosted and native engines
+        env:
+          IKERNEL_DIR: ${{ github.workspace }}/out/ikernel
+        run: tools/oneios-tool/target/release/oneios-tool build package --with-ikernel "$VERSION"
+      - name: Check Android ELF compatibility
+        run: |
+          set -euo pipefail
+          d=$(mktemp -d)
+          zstd -dc "out/release/oneios-runtime-$VERSION-arm64.tar.zst" | tar -x -C "$d"
+          runtime/package/elf-check.sh "$d"
+          test -x "$d/bin/ikernel"
+          test -x "$d/bin/fwprep"
+          test -x "$d/bin/prepare-tab-s9-ikernel"
+          cmp "$d/kernel/gpuaddon" "$d/kernel/24A446/gpuaddon"
+          test -x "$d/bin/ikernel-gpuhost"
+          (cd "$d/lib/guest" && sha256sum --strict -c "$GITHUB_WORKSPACE/out/ikernel/guest/System/Library/Extensions/reims.sha256")
+          jq -e '.kbs["24A446J820"].device == "iPad17,3" and any(.kernels[]; .build == "24A446J820" and .path == "kernel/24A446J820/xnu.macho")' "$d/runtime.json" >/dev/null
+          cmp out/userland/NativeAdrenoMetal.gpuaddon "$d/kernel/gpuaddon"
+          cmp out/userland/NativeAdrenoMetal.gpuaddon.cdhashes "$d/kernel/gpuaddon.cdhashes"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: oneios-runtime-${{ inputs.ipados_build || '24A446' }}
+          path: |
+            out/release/oneios-runtime-*-arm64.tar.zst
+            out/release/oneios-runtime-*-arm64.tar.zst.sha256
+
+  apk:
+    needs: checks-and-tests
+    if: ${{ github.event_name == 'push' || inputs.build_apk }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout OneOS fork submodule (app/)
+        run: |
+          set -euo pipefail
+          git submodule sync app
+          git submodule update --init app
+          echo "app/: $(git config -f .gitmodules submodule.app.url) at $(git -C app rev-parse HEAD)"
+      - name: Which token reads tribalfs' packages
+        env:
+          RUN_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SECRET_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+          SECRET_USER: ${{ secrets.GH_PACKAGES_USER }}
+        run: .github/scripts/packages-token.sh
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+      - name: Cache Android SDK platform 37 and build-tools 37.0.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /usr/local/lib/android/sdk/platforms/android-37.0
+            /usr/local/lib/android/sdk/build-tools/37.0.0
+          key: ci-android-sdk-37.0-v1
+      - name: Android SDK platform 37
+        run: |
+          if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] || [ ! -d "$ANDROID_HOME/build-tools/37.0.0" ]; then
+            sdkmanager=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -n 1)
+            yes | "$sdkmanager" --licenses > /dev/null || true
+            "$sdkmanager" "platforms;android-37.0" "build-tools;37.0.0"
+          fi
+      - name: Debug key
+        env:
+          KEYSTORE_B64: ${{ secrets.ONEIOS_DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+          fi
+      - name: Guest app
+        run: app/scripts/build-guest-manager.sh --debug
+      - name: mksh for the script tests
+        run: sudo apt-get install -y --no-install-recommends mksh || echo "::warning::mksh could not be installed; the script tests run under dash only"
+      - name: Unit tests and the debug APK (full edition, no packed sets)
+        timeout-minutes: 40
+        working-directory: app/app-android
+        run: timeout --signal=TERM --kill-after=30s 35m ./gradlew --parallel --build-cache --max-workers=4 --console=plain --init-script "$GITHUB_WORKSPACE/.github/scripts/gradle-test-events.gradle" test assembleFullDebug
+      - name: Package debug APK and verify contents
+        run: |
+          set -euo pipefail
+          src=app/app-android/app/build/outputs/apk/full/debug/app-full-debug.apk
+          [ -s "$src" ] || { echo "::error::no $src"; exit 1; }
+          badging=$("$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$src" | sed -n 1p)
+          echo "$badging"
+          vname=$(sed -n "s/.* versionName='\([^']*\)'.*/\1/p" <<< "$badging")
+          [ -n "$vname" ] || { echo "::error::no versionName in APK"; exit 1; }
+          mkdir -p out/apk
+          out="OneOS-oneios-$vname-tabs9-debug.apk"
+          cp "$src" "out/apk/$out"
+          ( cd out/apk && sha256sum "$out" > "$out.sha256" && cat "$out.sha256" )
+          .github/scripts/check-apk.sh "out/apk/$out" app/app-android/packages
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: oneos-apk
+          path: |
+            out/apk/*.apk
+            out/apk/*.apk.sha256
+
+  ipados-pins-and-kernel:
+    needs: checks-and-tests
+    if: ${{ github.event_name == 'push' || inputs.build_kernel }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore executable bits
+        run: git ls-files -z '*.sh' | xargs -0 -r chmod +x
+      - name: Install Linux XNU build packages (Clang 21+)
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            gnupg wget ca-certificates lsb-release \
+            git make cmake ninja-build python3 flex bison m4 \
+            autoconf automake pkg-config bubblewrap libncurses-dev \
+            libblocksruntime-dev libbsd-dev uuid-dev zstd
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          LLVM_VER=""
+          for v in 23 22 21; do
+            if wget -q --spider "https://apt.llvm.org/noble/dists/llvm-toolchain-noble-${v}/Release"; then
+              LLVM_VER="$v"
+              break
+            fi
+          done
+          [ -n "$LLVM_VER" ] || { echo "No supported LLVM toolchain found on apt.llvm.org" >&2; exit 1; }
+          echo "Using upstream LLVM/Clang ${LLVM_VER}"
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_VER} main" | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "clang-${LLVM_VER}" "lld-${LLVM_VER}" "llvm-${LLVM_VER}"
+          for tool in clang clang++ lld ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-ranlib llvm-strip llvm-readelf llvm-size; do
+            if [ -x "/usr/bin/${tool}-${LLVM_VER}" ]; then
+              sudo ln -sf "/usr/bin/${tool}-${LLVM_VER}" "/usr/bin/${tool}"
+            fi
+          done
+          if [ -x "/usr/bin/dsymutil-${LLVM_VER}" ]; then
+            sudo ln -sf "/usr/bin/dsymutil-${LLVM_VER}" /usr/bin/dsymutil
+            sudo ln -sf "/usr/bin/dsymutil-${LLVM_VER}" /usr/bin/llvm-dsymutil
+          elif [ -x "/usr/bin/llvm-dsymutil-${LLVM_VER}" ]; then
+            sudo ln -sf "/usr/bin/llvm-dsymutil-${LLVM_VER}" /usr/bin/llvm-dsymutil
+            sudo ln -sf "/usr/bin/llvm-dsymutil-${LLVM_VER}" /usr/bin/dsymutil
+          fi
+          clang --version
+          echo 'int f(void) { return 0; }' | clang -x c -c - -o /tmp/ptrauth-test.o \
+            -target arm64e-apple-ios27.0 \
+            -Wa,-march=armv8.5-a \
+            -fptrauth-intrinsics -fptrauth-calls -fptrauth-returns \
+            -fptrauth-function-pointer-type-discrimination \
+            -mllvm -disable-atexit-based-global-dtor-lowering
+          rm -f /tmp/ptrauth-test.o
+          if [ ! -e /usr/include/dispatch/dispatch.h ]; then
+            if [ -e /usr/share/swift/usr/lib/swift/dispatch/dispatch.h ] && [ ! -e /usr/lib/swift ]; then
+              sudo ln -s /usr/share/swift/usr/lib/swift /usr/lib/swift
+            elif apt-cache show swiftlang >/dev/null 2>&1; then
+              sudo apt-get install -y -qq swiftlang
+            else
+              echo "No libdispatch headers found" >&2; exit 1
+            fi
+          fi
+      - name: Cache Rust toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup
+          key: ci-rustup-tab-s9-stable-v1
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/oneios-tool
+          shared-key: tab-s9-kernel-tool
+      - name: Build oneios-tool and fetch kernel driver references
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          scripts/setup/get-references.sh \
+            XnuPrelink NativeHidInput NativeMobileDisplay NativeAdreno NativeMetal ArmSmmu4K AdrenoPM4
+      - name: Fetch and decode iPadOS kernelcache + extract j820 class layouts
+        run: |
+          set -euo pipefail
+          TOOL=$(pwd)/tools/oneios-tool/target/release/oneios-tool
+          BUILD=${{ inputs.ipados_build || '24A446' }}
+          if [ "$BUILD" = "24A446" ]; then
+            PROF=profiles/ipados-27.0.1-iPad17,3.toml
+            OS_PROF=ipados-27.0.1-24A446
+          else
+            PROF=profiles/ipados-27.2.1-iPad17,3.toml
+            OS_PROF=ipados-27.2.1-24B156
+          fi
+          mkdir -p "out/kernel-inputs/ipados-$BUILD/ipsw" out/j820-pins
+          "$TOOL" build fetch --list "$PROF"
+          "$TOOL" build fetch --only kernelcache,devicetree,buildmanifest --indir "out/kernel-inputs/ipados-$BUILD/ipsw" "$PROF"
+          KC_IM4P=$("$TOOL" image profile --members "$PROF" | awk -F'\t' '$1=="kernelcache"{print $3}')
+          DT_IM4P=$("$TOOL" image profile --members "$PROF" | awk -F'\t' '$1=="devicetree"{print $3}')
+          "$TOOL" image im4p "out/kernel-inputs/ipados-$BUILD/ipsw/$KC_IM4P" "out/kernel-inputs/ipados-$BUILD/kernelcache.macho"
+          "$TOOL" image im4p "out/kernel-inputs/ipados-$BUILD/ipsw/$DT_IM4P" "out/kernel-inputs/ipados-$BUILD/devicetree.bin"
+          sha256sum "out/kernel-inputs/ipados-$BUILD/kernelcache.macho" "out/kernel-inputs/ipados-$BUILD/devicetree.bin" | tee out/j820-pins/SHA256SUMS.txt
+          KC="out/kernel-inputs/ipados-$BUILD/kernelcache.macho"
+          python3 - "$KC" "out/j820-pins/slide-$BUILD.json" <<'PY'
+          import json, struct, sys
+          kc_path, out_path = sys.argv[1], sys.argv[2]
+          with open(kc_path, "rb") as f:
+              data = f.read(65536)
+          magic, _, _, _, ncmds = struct.unpack_from("<5I", data, 0)
+          assert magic == 0xfeedfacf, hex(magic)
+          pos = 32
+          vas = []
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<2I", data, pos)
+              if cmd == 0x19:
+                  name = data[pos + 8:pos + 24].split(b"\0", 1)[0].decode()
+                  vmaddr, vmsize = struct.unpack_from("<2Q", data, pos + 24)
+                  if vmsize > 0 and name != "__PAGEZERO":
+                      vas.append(vmaddr)
+              pos += cmdsize
+          slide = 0xfffffff007004000 - min(vas)
+          with open(out_path, "w") as f:
+              json.dump({"collection_slide": hex(slide)}, f)
+          print(f"Computed collection_slide = {hex(slide)} (kc_base = {hex(min(vas))})")
+          PY
+          SLIDE="out/j820-pins/slide-$BUILD.json"
+          [ -f "kernel/prelink/classes-$BUILD-j820.json" ] || "$TOOL" prelink classes \
+            --prelink-report "$SLIDE" \
+            --xnuprelink external/XnuPrelink \
+            --kernelcache "$KC" \
+            --out "kernel/prelink/classes-$BUILD-j820.json" \
+            IOAESAccelerator IOMobileFramebufferLegacy IOHIDDevice IOAcceleratorES IOEthernetController IOEthernetInterface
+          [ -f "kernel/patches/oneios-hosted/aes/IOAESAccelerator-$BUILD-j820.json" ] || "$TOOL" prelink classes \
+            --prelink-report "$SLIDE" \
+            --xnuprelink external/XnuPrelink \
+            --kernelcache "$KC" \
+            --out "kernel/patches/oneios-hosted/aes/IOAESAccelerator-$BUILD-j820.json" \
+            IOAESAccelerator
+          [ -f "kernel/patches/oneios-hosted/gpu/IOAcceleratorES-$BUILD-j820.json" ] || "$TOOL" prelink classes \
+            --prelink-report "$SLIDE" \
+            --xnuprelink external/XnuPrelink \
+            --kernelcache "$KC" \
+            --out "kernel/patches/oneios-hosted/gpu/IOAcceleratorES-$BUILD-j820.json" \
+            IOAcceleratorES
+          [ -f "kernel/patches/oneios-hosted/hid/IOHIDDevice-$BUILD-j820.json" ] || "$TOOL" kernel layout hid \
+            --kernelcache "$KC" \
+            --prelink-report "$SLIDE" \
+            --out "kernel/patches/oneios-hosted/hid/IOHIDDevice-$BUILD-j820.json"
+          [ -f "kernel/patches/oneios-hosted/net/IONetworking-$BUILD-j820.json" ] || "$TOOL" kernel layout net \
+            --kernelcache "$KC" \
+            --prelink-report "$SLIDE" \
+            --out "kernel/patches/oneios-hosted/net/IONetworking-$BUILD-j820.json"
+          if [ ! -f "kernel/patches/oneios-hosted/display/legacy-display-$BUILD-j820.json" ]; then
+            if [ "$BUILD" != "24A446" ]; then
+              echo "Generating legacy-display-$BUILD-j820.json requires 24A446 base fixture" >&2
+              exit 1
+            fi
+            python3 - "$KC" "$SLIDE" \
+              "kernel/prelink/classes-$BUILD-j820.json" \
+              "kernel/patches/oneios-hosted/display/legacy-display-$BUILD-v54.json" \
+              "kernel/patches/oneios-hosted/display/legacy-display-$BUILD-j820.json" <<'PY'
+          import hashlib, json, struct, sys
+          kc_path, slide_path, cls_path, v54_path, out_path = sys.argv[1:6]
+          with open(kc_path, "rb") as f:
+              data = f.read()
+          magic, _, _, _, ncmds = struct.unpack_from("<5I", data, 0)
+          assert magic == 0xfeedfacf
+          pos = 32
+          segs = []
+          family_off = None
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<2I", data, pos)
+              if cmd == 0x19:
+                  name = data[pos + 8:pos + 24].split(b"\0", 1)[0].decode()
+                  vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<4Q", data, pos + 24)
+                  segs.append((name, vmaddr, vmsize, fileoff, filesize))
+              elif cmd == 0x80000035:
+                  vmaddr, fileoff, eid_off, _ = struct.unpack_from("<2Q2I", data, pos + 8)
+                  eid = data[pos + eid_off:pos + cmdsize].split(b"\0", 1)[0].decode()
+                  if eid == "com.apple.iokit.IOMobileGraphicsFamily":
+                      family_off = fileoff
+              pos += cmdsize
+          assert family_off is not None
+          _, _, _, _, f_ncmds = struct.unpack_from("<5I", data, family_off)
+          f_pos = family_off + 32
+          family_text = None
+          for _ in range(f_ncmds):
+              f_cmd, f_size = struct.unpack_from("<2I", data, f_pos)
+              if f_cmd == 0x19:
+                  f_name = data[f_pos + 8:f_pos + 24].split(b"\0", 1)[0].decode()
+                  f_va, f_vsz, _, _ = struct.unpack_from("<4Q", data, f_pos + 24)
+                  if f_name == "__TEXT_EXEC":
+                      family_text = [hex(f_va), hex(f_va + f_vsz)]
+              f_pos += f_size
+          assert family_text is not None
+
+          def read_va(va, n):
+              for _, sva, svsz, sfo, sfsz in segs:
+                  if sva <= va and va + n <= sva + sfsz:
+                      off = sfo + (va - sva)
+                      return data[off:off + n]
+              raise RuntimeError(f"VA {hex(va)} not mapped")
+
+          slide = json.load(open(slide_path))["collection_slide"]
+          classes = json.load(open(cls_path))
+          cls = classes["classes"]["IOMobileFramebufferLegacy"]
+          v54 = json.load(open(v54_path))
+          family_move = int(v54["ported_from"]["family_move"], 16)
+          surface_move = int(v54["ported_from"]["surface_move"], 16)
+          caller_div = v54.get("caller_diversity", {})
+          slots = []
+          for entry in cls["slot_table"]:
+              idx = str(entry["slot"])
+              div = caller_div[idx]["diversity"] if idx in caller_div else entry["diversity"]
+              slots.append([entry["original"], div])
+
+          surface_names = {
+              "_native_legacy_surface_descriptor", "_native_legacy_surface_width",
+              "_native_legacy_surface_height", "_native_legacy_surface_stride",
+              "_native_legacy_surface_format", "_native_legacy_surface_planes",
+              "_native_legacy_surface_create", "_native_legacy_surface_allocate",
+          }
+          bindings = {}
+          surface_v54 = set()
+          for k, v in v54["bindings"].items():
+              if k == "__ZN25IOMobileFramebufferLegacy10gMetaClassE":
+                  bindings[k] = cls["meta_class"]
+              elif k == "__ZTV25IOMobileFramebufferLegacy":
+                  bindings[k] = hex(int(cls["vtable"], 16) - 16)
+              elif k in surface_names:
+                  surface_v54.add(int(v, 16))
+                  bindings[k] = hex(int(v, 16) - surface_move)
+              else:
+                  bindings[k] = hex(int(v, 16) - family_move)
+          assert bindings["__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass"] == cls["stores_vtable"][0]["original"]
+
+          checks = []
+          for addr_s, length, expected_sha in v54["checks"]:
+              v54_addr = int(addr_s, 16)
+              j820_addr = v54_addr - (surface_move if v54_addr in surface_v54 else family_move)
+              got_sha = hashlib.sha256(read_va(j820_addr, length)).hexdigest()
+              assert got_sha == expected_sha, f"{hex(j820_addr)}: {got_sha} != {expected_sha}"
+              checks.append([hex(j820_addr), length, expected_sha])
+
+          out = {
+              "about": "The original IOMobileFramebufferLegacy of iPad17,3 (J820AP) 24A446, derived from classes-24A446-j820.json and verified byte-for-byte against the upstream checks.",
+              "kernelcache_sha256": classes["kernelcache_sha256"],
+              "collection_slide": slide,
+              "family_text": family_text,
+              "vtable": cls["vtable"],
+              "instance_size": cls["size"],
+              "slots": slots,
+              "methods": v54["methods"],
+              "leaves": v54["leaves"],
+              "bindings": bindings,
+              "checks": checks,
+              "display": v54["display"],
+              "request": v54["request"],
+              "names": v54["names"],
+              "caller_diversity": v54["caller_diversity"],
+          }
+          with open(out_path, "w") as f:
+              json.dump(out, f, indent=1)
+              f.write("\n")
+          print(f"Wrote {out_path} ({len(slots)} slots, {len(checks)} byte checks verified)")
+          PY
+          fi
+          cp \
+            "kernel/prelink/classes-$BUILD-j820.json" \
+            "kernel/patches/oneios-hosted/aes/IOAESAccelerator-$BUILD-j820.json" \
+            "kernel/patches/oneios-hosted/gpu/IOAcceleratorES-$BUILD-j820.json" \
+            "kernel/patches/oneios-hosted/hid/IOHIDDevice-$BUILD-j820.json" \
+            "kernel/patches/oneios-hosted/net/IONetworking-$BUILD-j820.json" \
+            "kernel/patches/oneios-hosted/display/legacy-display-$BUILD-j820.json" \
+            out/j820-pins/
+          mkdir -p out/j820-pins/prelink
+          if [ ! -f "kernel/prelink/reviewed-$BUILD-j820.json" ] || \
+             [ ! -f "kernel/prelink/lead/reviewed-lead-$BUILD-j820.json" ] || \
+             [ ! -f "kernel/prelink/user/reviewed-user-$BUILD-j820.json" ] || \
+             [ ! -f "kernel/prelink/pairs-$BUILD-j820.json" ] || \
+             [ ! -f "kernel/prelink/stubs-$BUILD-j820.json" ]; then
+            if [ "$BUILD" = "24A446" ]; then
+              IOS_PROF=profiles/ios-27.0.1-iPhone18,2.toml
+            else
+              IOS_PROF=profiles/ios-27.2.1-iPhone18,2.toml
+            fi
+            mkdir -p "out/kernel-inputs/$BUILD/ipsw"
+            "$TOOL" build fetch --only kernelcache,buildmanifest --indir "out/kernel-inputs/$BUILD/ipsw" "$IOS_PROF"
+            IOS_KC_IM4P=$("$TOOL" image profile --members "$IOS_PROF" | awk -F'\t' '$1=="kernelcache"{print $3}')
+            "$TOOL" image im4p "out/kernel-inputs/$BUILD/ipsw/$IOS_KC_IM4P" "out/kernel-inputs/$BUILD/kernelcache.macho"
+            "$TOOL" prelink port \
+              --from "out/kernel-inputs/$BUILD/kernelcache.macho" \
+              --to "$KC" \
+              --report "out/j820-pins/port-report-$BUILD-j820.json" \
+              --record "kernel/prelink/reviewed-$BUILD-v54.json=kernel/prelink/reviewed-$BUILD-j820.json" \
+              --record "kernel/prelink/lead/reviewed-lead-$BUILD-v54.json=kernel/prelink/lead/reviewed-lead-$BUILD-j820.json" \
+              --record "kernel/prelink/user/reviewed-user-$BUILD-v54.json=kernel/prelink/user/reviewed-user-$BUILD-j820.json" \
+              --record "kernel/prelink/pairs-$BUILD.json=kernel/prelink/pairs-$BUILD-j820.json" \
+              --record "kernel/prelink/stubs-$BUILD.json=kernel/prelink/stubs-$BUILD-j820.json"
+          fi
+          cp \
+            "kernel/prelink/reviewed-$BUILD-j820.json" \
+            "kernel/prelink/lead/reviewed-lead-$BUILD-j820.json" \
+            "kernel/prelink/user/reviewed-user-$BUILD-j820.json" \
+            "kernel/prelink/pairs-$BUILD-j820.json" \
+            "kernel/prelink/stubs-$BUILD-j820.json" \
+            out/j820-pins/prelink/
+          echo "BUILD=$BUILD" >> "$GITHUB_ENV"
+          echo "OS_PROF=$OS_PROF" >> "$GITHUB_ENV"
+      - name: Cache xnu-linux-toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out/toolchain
+          key: ci-xnu-linux-toolchain-v2
+      - name: Compile hosted XNU and verify kernel.kc prelink
+        run: |
+          set -euo pipefail
+          ./kernel/fetch.sh
+          ./kernel/linux/setup-toolchain.sh
+          ./kernel/linux/unixnu-layout.sh
+          sudo install -m755 out/toolchain/unixnu/usrbin/* /usr/bin/
+          if ! ./tools/oneios-tool/target/release/oneios-tool build kernel --profile "$OS_PROF" --out tab-s9; then
+            for f in out/kernel-hosted-tab-s9-ipados-*/unixnu/oneios/*/oneios_hosted/logs/archive*.log \
+                     out/kernel-hosted-tab-s9-ipados-*/unixnu/oneios/*/oneios_hosted/logs/kernel*.log; do
+              [ -f "$f" ] || continue
+              echo "=== $f (errors / tail) ==="
+              grep -n -C 3 -E "error:|fatal error:|Traceback|No such file|not found|permission denied|missing" "$f" | tail -n 60 || true
+              tail -n 60 "$f"
+            done
+            for r in "out/kernel/$BUILD-tab-s9/work/kernel.kc.prelink.json" "out/kernel/$BUILD-tab-s9/work/kernel.kc.binds.json"; do
+              [ -f "$r" ] && cp "$r" out/j820-pins/
+            done
+            exit 1
+          fi
+          cp "out/kernel/$BUILD-tab-s9/kernel.kc.build.json" "out/kernel/$BUILD-tab-s9/kernel.kc.prelink.json" out/j820-pins/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: ipados-${{ inputs.ipados_build || '24A446' }}-pins-and-xnu
+          path: |
+            out/j820-pins/SHA256SUMS.txt
+            out/j820-pins/*.json
+            out/j820-pins/prelink/*.json
+            out/kernel/current-hosted-tab-s9-ipados-*/xnu.macho
+            out/kernel/current-hosted-tab-s9-ipados-*/xnu.macho.build.json

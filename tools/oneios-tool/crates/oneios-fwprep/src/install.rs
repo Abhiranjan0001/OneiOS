@@ -91,6 +91,16 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             device_tree_size: 43_208,
         }),
         // iPad mini (6th generation), Wi-Fi: iPadOS 27.2.1 (24B156), laid out as the phone's.
+        // Galaxy Tab S9 Wi-Fi guest, from profiles/ipados-27.0.1-iPad17,3.toml (24A446).
+        "iPad17,3" => Some(FirmwareSet {
+            ipsw_size: 11_654_176_243,
+            system_image: "043-68950-668.dmg.aea",
+            system_size: 8_254_390_272,
+            cryptex_image: "043-69086-713.dmg.aea",
+            cryptex_size: 2_348_810_240,
+            device_tree: "DeviceTree.j820ap.im4p",
+            device_tree_size: 65_439,
+        }),
         "iPad14,1" => Some(FirmwareSet {
             ipsw_size: 11_076_975_641,
             system_image: "141-10472-224.dmg.aea",
@@ -403,6 +413,9 @@ mod tests {
 
         assert!(firmware_for(MAC_DEVICE).is_some());
         assert!(firmware_for("iPad14,1").is_some());
+        let j820 = firmware_for("iPad17,3").unwrap();
+        assert_eq!(j820.ipsw_size, 11_654_176_243);
+        assert_eq!(j820.device_tree, "DeviceTree.j820ap.im4p");
         assert!(firmware_for("Unknown1,1").is_none());
     }
 

@@ -175,6 +175,17 @@ public final class TestModes {
             set = OneiOSDisplay.setModeSpecsFallback(new Class<?>[]{String.class}, Object.class, token, new FakeSpecs(), via);
             check(via[0] == null && set == null, "no overload: nothing called");
             checkResolutionTransactions(); checkModeHandoff();
+            check(OneiOSDisplay.resolveRotate(-1, 2560, 1600, 1600, 2560) == 90,
+                "auto rotates landscape guest on portrait panel by 90 deg");
+            check(OneiOSDisplay.resolveRotate(-1, 1600, 2560, 1600, 2560) == 0,
+                "auto keeps matching aspect at 0 deg");
+            check(OneiOSDisplay.resolveRotate(270, 2560, 1600, 1600, 2560) == 270,
+                "explicit --rotate overrides auto");
+            int[] rotated = OneiOSDisplay.rotatedSize(2560, 1600, 90);
+            check(rotated[0] == 1600 && rotated[1] == 2560, "90 deg swaps guest fit dimensions");
+            float[] t90 = OneiOSDisplay.layerTransform(2560, 1600, new int[]{0, 0, 1600, 2560}, 90);
+            check(t90[0] == 0f && t90[1] == 1f && t90[2] == -1f && t90[3] == 0f && t90[4] == 1600f && t90[5] == 0f,
+                "90 deg layer matrix and position match 1600x2560 panel");
         } catch (Exception e) {
             check(false, "display transaction test threw " + e);
         }

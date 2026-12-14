@@ -449,6 +449,28 @@
       "socs": [],
       "takeover": false,
       "tested": false
+    },
+    {
+      "devices": [
+        "gts9wifi"
+      ],
+      "images": [
+        "ipados-24A446"
+      ],
+      "label": "Galaxy Tab S9 Wi-Fi (SM-X710, SM8550)",
+      "models": [
+        "SM-X710"
+      ],
+      "name": "galaxy-tab-s9-wifi",
+      "note": "Galaxy Tab S9 Wi-Fi (SM-X710) with iPadOS 27.0.1 (iPad17,3). Hosted mode reached the Home Screen and returned to One UI. Native iKernel with DRM takeover is experimental and untested.",
+      "platforms": [
+        "kalama"
+      ],
+      "socs": [
+        "SM8550"
+      ],
+      "takeover": true,
+      "tested": false
     }
   ],
   "images": [
@@ -478,6 +500,26 @@
       "profile": "runtime/lib/profiles/ios-16.5-a56.toml",
       "room_bytes": 25769803776,
       "version": "16.5"
+    },
+    {
+      "build": "ipados-24B156",
+      "download_bytes": 10848660040,
+      "kernel_build": "ipados-24B156",
+      "not_booted": true,
+      "os": "iPadOS",
+      "profile": "runtime/lib/profiles/ipados-27.2.1-iPad17-3.toml",
+      "room_bytes": 36507222016,
+      "version": "27.2.1"
+    },
+    {
+      "build": "ipados-24A446",
+      "download_bytes": 10647176989,
+      "kernel_build": "ipados-24A446",
+      "not_booted": true,
+      "os": "iPadOS",
+      "profile": "runtime/lib/profiles/ipados-27.0.1-iPad17-3.toml",
+      "room_bytes": 34359738368,
+      "version": "27.0.1"
     }
   ]
 }

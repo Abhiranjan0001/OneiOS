@@ -1,0 +1,143 @@
+# Galaxy Tab S9 Wi-Fi (SM-X710) — iPadOS 27 experimental port
+
+> **Experimental.** The SM-X710 owner reported reaching the iPadOS Home Screen on 2026-12-13 with the artifacts from
+> [run 49022416449](https://github.com/Abhiranjan0001/OneiOS/actions/runs/49022416449). The session was very slow. The
+> tablet drained its battery and booted One UI after charging. Later sessions confirmed in-place return using the volume keys.
+
+This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9wifi`, `SM8550` / `kalama`) with **iPadOS 27.0.1** (`iPad17,3` / `j820ap`, build `24A446`) instead of iOS. A 27.2.1 (`24B156`) profile exists as unfinished groundwork, but it is not currently buildable end-to-end or offered by the app/CI.
+
+## Host hardware facts (`[F]`, from live SM-X710 root dump, 2026-12-11)
+
+- **Model / Codename / SoC:** `SM-X710` / `gts9wifi` / `SM8550` (`ro.board.platform=kalama`, `soc0.machine=KALAMA`, `soc_id=519`, `dt=qcom,kalama-mtp,qcom,kalama,qcom,mtp`).
+- **Firmware / Kernel:** Android 17 (`X710XXU6FZK2`), `Linux 5.15.197-android13-8-34491669-abX710XXU6FZK2`.
+- **CPU:** 3x Cortex-A510 (`0x411fd461`, cap 266) + 2x Cortex-A715 (`0x411fd4d0`, cap 811) + 2x Cortex-A710 (`0x412fd470`, cap 811) + 1x Cortex-X3 (`0x411fd4e0`, cap 1024), all Arm `0x41` with hardware ARMv9 PAC/LSE/RCpc.
+- **Memory:** `MemTotal: 7386724 kB` (~7.04 GiB usable of 8 GB).
+- **GPU & Buffer nodes:** `/dev/kgsl-3d0`, `/dev/dri/card0`, `/dev/dri/renderD128`, `/dev/dma_heap/system`, and `/dev/gunyah` are present; **`/dev/udmabuf` is absent** and `/dev/kvm` is absent. Because `/dev/udmabuf` is missing, `gpu=auto` uses KGSL-SVM (`ram-gpu-reserve=896M`) or falls back to 2D.
+- **Display & Backlight:** DRM `card0-DSI-1` (`GTS9_ANA38407_AMSA10FA01`) exposes `2560x1600` at `120/60/30` Hz, while SurfaceFlinger (`wm size`) reports `1600x2560` (density `340`, override `300`). Backlight node `/sys/class/backlight/panel0-backlight/max_brightness` is `456`.
+- **Input:** `sec_e-pen` (`event8`), `sec_touchscreen` (`event9`), `sec_touchpad` (`event10`), and key devices `gpio-keys` (`event0`), `pmic_pwrkey` (`event2`), `pmic_resin` (`event3`).
+- **Kernel watchdog flags in `/proc/cmdline`:** `kernel.panic_on_rcu_stall=1` and `softdog.soft_panic=1` are active (`watchdog.stop_on_reboot=0`), matching the S22+ safety constraint: prefer hosted sessions by default and do not aggressively pin/starve little cores until tested on hardware.
+
+## iPadOS guest target (`iPad17,3` / `j820ap`)
+
+- **Guest identity:** `iPad17,3` (`J820` / `J820AP`, `chip_id=0x8142`, `board_id=0x0C`), `artwork-device-idiom="pad"`, no Dynamic Island (`island-notch-location` omitted), `@2x` UI scale (`1024x640` points at `2048x1280`).
+- **Profiles:**
+  - `profiles/ipados-27.0.1-iPad17,3.toml` (`24A446`, the supported target)
+  - `profiles/ipados-27.2.1-iPad17,3.toml` (`24B156`, incomplete: its J820 security pins, class/prelink records, runtime kb key, and app choice are not finished)
+  - `userland/config/device-ipad17,3.toml`
+  - `kernel/unixnu/profiles/os/ipados-27.0.1-24A446/` and `kernel/unixnu/profiles/os/ipados-27.2.1-24B156/`
+- **J820 kernel support:** the `24A446` class layouts, reviewed prelink pairs, stubs, and hosted-driver fixtures are committed under `kernel/prelink/` and `kernel/patches/oneios-hosted/`. The CI workflow verifies a complete `kernel.kc` prelink; [run 48881408087](https://github.com/Abhiranjan0001/OneiOS/actions/runs/48881408087) built the kernel, runtime, and APK successfully.
+
+## Current Tab S9 defaults and known limits
+
+- `panel-fallback=2560x1600@60`, `scale=2`, `display-present=window`, and `display-format=rgba16f`. The 60 Hz guest default reduces display work during bring-up. Set `hz=120` in the session configuration to restore 120 Hz. The display helper rotates the landscape guest onto Android's portrait layer space; `touch-rotate=270` and `pen-rotate=270` apply the inverse input mapping.
+- Session 8 (d34b477a) reached 2048 MiB guest RAM with 896 MiB reserved for GPU sizing. This estimate is not a cap.
+  KGSL reported 1058 MiB held and host MemAvailable reached a low of 1753 MiB. Keep automatic sizing and host headroom.
+- Since session 9 the guest renders 2048x1280 at 60 Hz and scales to the panel, reducing each full RGBA16F frame from 31.25 to
+  20 MiB. It sets memory-class=auto and caps retained Metal prewarm pipelines at 256 instead of 1024. To compare
+  with session 8, set width=2560, height=1600 and memory-class=off in xnuhost.conf and restore oneios-prewarm-max=1024
+  in the boot arguments. Check edge taps, widget layout, GPU faults and app launch time after the change.
+- In hosted mode, use the return shortcut. Hold both volume buttons for three seconds to request an in-place return to One UI.
+  The switch script arms the host-side key readers before the guest starts.
+- **Metal is built into the Tab S9 runtime archive starting with `0.99.3-tabs9metal`.** The workflow builds the verified `iPad17,3 24A446` sidecar and checks that the runtime contains it. Import the runtime through OneOS to update the existing image. The runtime checks both product and build when selecting its packaged add-on.
+- Session 8 logged 136 GPU page faults and a 240 KiB KGSL buffer failure just before backboardd exited.
+  The log does not establish causality. Touch-to-flush reached 24.9 seconds and 164 of 298 jetsam kills were due to
+  page shortage. The volume chord worked and One UI was restored in place. Daily use and peripherals remain unverified.
+
+- Session 9 (c26b05c3) confirmed 2048 MiB locked, memory class 15 and the smaller frame. In 373 seconds it logged
+  39 jetsam kills (37 idle exits and two process limits), 96 GPU faults without guards and a 4 KiB mmap_svm ENOMEM
+  in backboardd. The service exited 10 ms later and SpringBoard restarted. One UI restored in place.
+  On Adreno 740 the renderer now drains that context and retries a failed ENOMEM mapping once. Look for
+  `recovered mmap` or `mmap_svm failed`, guard allocation/mapping errors and any repeat service exits.
+  This does not address the source of the out-of-window GPU reads.
+
+- KGSL-SVM frame timing now tracks successful `xnu:backboardd` submissions through fence completion and
+  guest readback. This interval includes time waiting for the fence worker. It excludes the initial upload.
+  The Tab S9 skips per-submit buffer scans for legacy guard addresses below its SVM window. Dynamic fault
+  guards remain enabled and reject driver-rounded mappings that would overlap another buffer or exceed the limit.
+
+- At 44782.989 in session 9 the host scanned 57,752,724 KiB in 10 seconds for just 45,074 KiB of transfers.
+  KGSL-SVM now merges consecutive guest memory segments at creation, compares candidate zero pages against a
+  full zero page before reusing its fingerprint, and sorts readback locks in place. Compare `up` and `dl` times
+  at similar scan sizes per submit. These optimizations still check buffers omitted from the guest command list.
+
+- When another GPU context is busy, the renderer checks shared command buffers even if they were previously
+  marked idle. A pending writer must finish before the next context uploads those pixels. When all other
+  contexts are idle, the renderer skips the shared-buffer search. This ordering change needs a tablet test.
+  The `inv` and `dl` averages use completed readbacks, including work flushed before a guest fence arrives.
+  Failed waits on that path now count toward `not retired` and do not count as completed frames.
+
+- Direct GPU uploads wait for prior work that can write the same buffer. A failed wait leaves the affected
+  mappings unavailable for uploads and new submissions. Memory checks refresh a low estimate that includes
+  previously charged allocations before refusing another buffer. The 128 MiB host reserve stays in place.
+  A refusal before allocation no longer evicts a guard at the requested address.
+
+- Session 9 recorded 2,028,798 reads of `systemos.img` over the session. A first virtio read contained in
+  one newly verified chunk now copies from the verification buffer. Previously verified chunks and requests
+  spanning several chunks use the ordinary file read. Compare `oneios-disk` device and gate times during boot.
+  Only first reads can save a file read, so the total request count does not predict the speedup.
+
+- Session 9 reported `chip 0x43050a00 (gpu id 6760)`. The older decimal model formula gives 6760 for this
+  chip. When the driver omits the model or supplies that derived value, the guest capset and MSM query now
+  return 740. Check the startup line for `gpu id 740` and compare page faults and resets independently.
+  Full-size command requests reuse the host's request buffer. Short layouts retain zero padding.
+
+- The return log recorded a failed write to `panel/brightness` followed by a successful restore to
+  `panel0-backlight/brightness` at 121. The return script now skips disabled nodes reporting
+  `max_brightness=0`, matching the brightness bridge. A missing maximum still permits restoration.
+  The inactive node's maximum was not logged on the tablet.
+
+- The 09:06 session ran e65ff1cc for about 26 minutes. iPadOS locked 1792 MiB, recorded 1122 jetsam kills
+  (522 page shortages), and returned to One UI. The host's minimum MemAvailable was 2081 MiB. The X710 now
+  estimates 3 MiB per awake task, leaving the GPU and session reserves intact. Replaying the 5412 MiB
+  post-display reading yields 2048 MiB. Verify actual locked RAM and both memory margins on the next boot.
+  All 180 logged GPU faults were outside the SVM window. Requests there now cover only the faulting page and
+  suppress immediate retries of the same rejected page for one second. An 8 KiB backboardd mapping failed
+  despite the previous retry. On Adreno 740 an ENOMEM retry now uses a new allocation at the same address
+  after another host memory check. Neither change establishes why the GPU accessed those addresses.
+
+## Build and remaining hardware validation
+
+For a first retest, use the APK and runtime from the same successful `tab-s9-ipados` run. An existing installation can import the new runtime on its own.
+
+1. Extract the two Actions artifacts named `oneos-apk` and `oneios-runtime-24A446`. Install the `*-tabs9-debug.apk` on the rooted SM-X710 and copy `oneios-runtime-*-tabs9-arm64.tar.zst` to the tablet as an archive.
+2. Open the OneiOS setup page in OneOS. Choose **Use a runtime file I have** and select the Tab S9 archive. The app's upstream runtime download is for the upstream releases. The Tab S9 runtime supplies the `24A446J820` kernel and `iPad17,3` profile.
+3. Choose the on-device image build and select **iPadOS 27.0.1 (24A446)**. OneOS downloads the Apple files and builds the image locally. After the setup checks pass, start the hosted session and verify the Lock Screen, Home Screen, and volume-chord return to One UI.
+
+To rebuild from source or validate the rest of the port, follow the steps below.
+
+1. On a Linux x86_64 or macOS build host with Rust, NDK, and `xnu-linux-toolchain`:
+   - Run host tests (`cargo test` in `tools/oneios-tool`, `runtime/bridges/hw`, `runtime/loader`, and `runtime/xnuhost`, plus `sh scripts/port/test-verify-host.sh`).
+   - Fetch the small iPadOS kernel inputs with `oneios-tool build fetch --only kernelcache,devicetree,buildmanifest profiles/ipados-27.0.1-iPad17,3.toml`.
+   - Build the fully prelinked hosted kernel with `oneios-tool build kernel --profile ipados-27.0.1-24A446 --out tab-s9`, then build the runtime and iPadOS image set. The `tab-s9-ipados` GitHub Actions workflow builds and checks the kernel and produces the runtime/APK artifacts without distributing Apple firmware. Enable both `build_kernel` and `build_runtime` when requesting a runtime artifact manually. The APK job uses the OneOS commit pinned by the branch.
+2. Install the newest artifacts on the rooted SM-X710 and retest the current fixes:
+   - Reach the Lock Screen and Home Screen without the earlier zram/OOM failure.
+   - Verify `2048x1280@60` landscape output, `window` presentation, half-float frames, and touch/S Pen coordinates in both orientations. Compare `frame:` and `input: touch:` in `xnuhost.log` while opening Settings and returning to the Home Screen.
+   - Hold Volume Up + Volume Down and confirm an in-place return to One UI, including after a forced xnuhost stop.
+3. Verify KGSL-SVM stability with `ram-gpu-reserve=896M` and the automatic session reserve, then test audio, Wi-Fi, Bluetooth, backlight (`456` maximum), sensors, and clean restoration of every Android service.
+4. Build the Metal add-on with `oneios-tool build guest metal --device iPad17,3 --build 24A446` on macOS. If
+   `metal-plugin` is registered in Actions and has an `xcode-27` runner, it can build the same target `iPad17,3 24A446`.
+   The iPad target builds the Metal bundle and its add-on. The workflow builds the capture plug-in for the iPhone target only. On a rooted test tablet in One UI,
+   stage the matching `NativeAdrenoMetal.gpuaddon` with `oneios-tool phone addon FILE`. Keep its `.cdhashes` beside it.
+   Confirm the guest loads the iPad bundle and compare `frame:` timing with the CPU-composited run. Use
+   `oneios-tool phone addon --remove` to remove the staged add-on for the next boot.
+
+If the iPadOS UI is unresponsive and USB ADB still works, `oneios-tool phone return` requests an in-place return from the host. Save the previous run's logs before starting another session.
+
+```sh
+oneios-tool phone log --file return --tail 120
+oneios-tool phone log --file outcome
+oneios-tool phone log --file display --tail 60
+```
+
+The return log shows whether the watcher saw the request, stopped xnuhost, and reached the One UI restoration checks.
+
+## Experimental native iKernel on SM-X710
+
+Keep the hosted image staged for the app preflight. Native mode uses its own root and DRM takeover. Boot, acceleration, touch alignment and return to One UI need hardware testing. Back up the tablet first. Leave hosted mode selected until setup succeeds.
+
+Install the matching APK and runtime from the same workflow. Download the [pinned iPadOS 27.0.1 IPSW](https://updates.cdn-apple.com/2026FallFCS/6074e110-d48d-40c2-b0e8-b611520941a3/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.0.1_24A446_Restore.ipsw) as /sdcard/Download/24A446.ipsw. Allow free space for the extracted system and data volume. With the session stopped, run in Termux under One UI:
+
+    su
+    sh /data/local/tmp/oneios/runtime/bin/prepare-tab-s9-ikernel /sdcard/Download/24A446.ipsw
+
+The script checks the SHA-256 and refuses to replace an existing root. Failed installations leave the printed staging directory for inspection. After success select the iKernel engine with DRM display. The native engine uses Reims and Turnip. The hosted Metal add-on only applies to XNU sessions.

@@ -1,0 +1,1161 @@
+{
+ "about": "Kext imports of the 24A446 kernelcache that kernel.kc leaves on the panic stub (functions) or unpaired (data), each with its reason. kernel/prelink/audit.py fails the build for an import on the stub or unpaired that is not here, and for an entry here that is bound. A pair for one of these goes into pairs-24A446.json (or a reviewed record) and leaves this list. callers: the call sites in the kexts that load the slot or branch to its stub (data: the loads).",
+ "kernelcache_sha256": "38e6d9fa5f789b8228f4617ef4c6d2a3fd8ab564abdc9b62920f1db53fc1780a",
+ "functions": [
+  {
+   "original": "0xfffffe000acfc3a4",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _current_task and _kernel_debug",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleARMPlatform"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000ad0437c",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _current_thread and _ipc_port_release_send",
+   "callers": 4,
+   "kexts": [
+    "driver.AppleEmbeddedAudioLibs",
+    "driver.AppleH16ANEInterface",
+    "driver.AppleProxDriver"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000ad4e908",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _ml_io_write16 and _ml_io_write8",
+   "callers": 8,
+   "kexts": [
+    "driver.AppleEmbeddedPCIE",
+    "driver.AppleUSBXDCI",
+    "driver.usb.AppleUSBXHCI",
+    "iokit.IOUSBHostFamily"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000ad4e914",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _ml_io_read64 and _ml_set_interrupts_enabled",
+   "callers": 2,
+   "kexts": [
+    "driver.AppleUSBXDCI",
+    "driver.usb.AppleUSBXHCI"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000ad53f60",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _printf and _socd_client_trace",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleARMWatchdogTimer"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000ae01448",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _vfs_shutdown_in_progress and _vsnprintf",
+   "callers": 10,
+   "kexts": [
+    "driver.AppleARMWatchdogTimer",
+    "driver.AppleM2ScalerCSCDriver"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000ae014f8",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _thread_call_free and the table end",
+   "callers": 1,
+   "kexts": [
+    "iokit.IOGameControllerFamily"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000ae1e348",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _vfs_context_pid and _vnode_getfromfd",
+   "callers": 2,
+   "kexts": [
+    "driver.AppleDiskImages2"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000aeb44d4",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _panic and _printf",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleH16ANEInterface"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000aebde90",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _cpu_threadtype and _cpu_xcall",
+   "callers": 2,
+   "kexts": [
+    "driver.AppleARMWatchdogTimer"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000aebdef4",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _ml_get_max_cpu_number and _random_cpu_init",
+   "callers": 2,
+   "kexts": [
+    "driver.AppleARMPlatform",
+    "driver.AppleEmbeddedPCIE"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000aec5fe0",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _microtime and _panic",
+   "callers": 1,
+   "kexts": [
+    "iokit.IOCryptoAcceleratorFamily"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000aec6048",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _ml_set_interrupts_enabled and _nanoseconds_to_absolutetime",
+   "callers": 1,
+   "kexts": [
+    "driver.ApplePMGR"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000aec85b0",
+   "why": "every importer is code-only (its personalities are dropped, so it never starts): driver.AppleSEPManager, driver.RTBuddy",
+   "between": "its import slot sorts between _ml_static_mfree and _os_log_coprocessor_register_with_type",
+   "callers": 3,
+   "kexts": [
+    "driver.AppleSEPManager",
+    "driver.RTBuddy"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000af65e78",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _vfs_context_ucred and _vm_kernel_addrhash",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleH16ANEInterface"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b000978",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _ifnet_enable_cellular_thread_group and _ifnet_event",
+   "callers": 1,
+   "kexts": [
+    "iokit.IOSkywalkFamily"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b264c68",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between the table start and the table end",
+   "callers": 1,
+   "kexts": [
+    "driver.DiskImages"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b2a1778",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _image4_v2_interface_register and _kernel_image4_roll_nonce",
+   "callers": 1,
+   "kexts": [
+    "security.Image4"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b2a1798",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _image4_v2_interface_register and _kernel_image4_roll_nonce",
+   "callers": 1,
+   "kexts": [
+    "security.Image4"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b3c74c4",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _kern_packet_is_high_priority and _kern_packet_set_headroom",
+   "callers": 1,
+   "kexts": [
+    "iokit.IOSkywalkFamily"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b3c74e0",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _kern_packet_is_high_priority and _kern_packet_set_headroom",
+   "callers": 1,
+   "kexts": [
+    "iokit.IOSkywalkFamily"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b3c7500",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _kern_packet_is_high_priority and _kern_packet_set_headroom",
+   "callers": 1,
+   "kexts": [
+    "iokit.IOSkywalkFamily"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b3df32c",
+   "why": "The lead's record (dictEntry::compare) is contradicted by the code: the original is 100 bytes with a call and a string, dictEntry::compare is a 28-byte comparator; and by the order: its slot comes after OSDictionary C1 (0xfffffe000b271bd4, the constructor by its code: retain count 1, the vtable, the instance count). The importer, AppleEmbeddedAudio, is code-only (its personalities are dropped, it never starts). Left on the stub until the code names it",
+   "kexts": [
+    "driver.AppleEmbeddedAudio"
+   ],
+   "evidence": "bound to dictEntry::compare in both collections; the importer never starts"
+  },
+  {
+   "original": "0xfffffe000b417080",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between __Block_object_dispose and __Z16OSUnserializeXMLPKcmPP8OSString",
+   "callers": 2,
+   "kexts": [
+    "driver.AppleHIDTransport",
+    "driver.DiskImages.UDIFDiskImage"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b41d864",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between the table start and the table end",
+   "callers": 2,
+   "kexts": [
+    "iokit.IOAccessoryManager"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b41d888",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _microtime and _panic",
+   "callers": 4,
+   "kexts": [
+    "driver.AppleInputDeviceSupport",
+    "iokit.IOAccessoryManager"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b41e85c",
+   "why": "every importer is code-only (its personalities are dropped, so it never starts): driver.RTBuddy",
+   "between": "its import slot sorts between _ml_static_mfree and _os_log_coprocessor_register_with_type",
+   "callers": 1,
+   "kexts": [
+    "driver.RTBuddy"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b41ea90",
+   "why": "every importer is code-only (its personalities are dropped, so it never starts): driver.RTBuddy",
+   "between": "its import slot sorts between _os_log_coprocessor_register_with_type and _os_log_create",
+   "callers": 1,
+   "kexts": [
+    "driver.RTBuddy"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b42106c",
+   "why": "every importer is code-only (its personalities are dropped, so it never starts): driver.RTBuddy",
+   "between": "its import slot sorts between _os_log_create and _panic",
+   "callers": 1,
+   "kexts": [
+    "driver.RTBuddy"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b433e68",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between __ZN9IOService19getMatchingServicesEP12OSDictionary and __ZN9IOService21temporaryPowerClampOnEv",
+   "callers": 2,
+   "kexts": [
+    "driver.AppleARMPlatform"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b4ddd9c",
+   "why": "every importer is code-only (its personalities are dropped, so it never starts): driver.ApplePTD",
+   "between": "its import slot sorts between __ZN21IOInterruptController30timeStampInterruptHandlerStartEiP17IOInterruptVector and __ZN21IOInterruptControllerC2EPK11OSMetaClass",
+   "callers": 1,
+   "kexts": [
+    "driver.ApplePTD"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b52ee98",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between __ZN9IOService24registerInterestedDriverEPS_ and __ZN9IOServiceC2EPK11OSMetaClass",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleH16ANEInterface"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b52f46c",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between __ZN9IOService24registerInterestedDriverEPS_ and __ZN9IOServiceC2EPK11OSMetaClass",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleH16ANEInterface"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58cb5c",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 11,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58cc2c",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 11,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58cc68",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 2,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58ccc4",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 13,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58cd04",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 10,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58cd70",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 23,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58cdac",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 3,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58cdb4",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 49,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58d204",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 49,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58d220",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 102,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58d5fc",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 36,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58daa8",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 42,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58ddcc",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleFirmwareKit"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58df1c",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 3,
+   "kexts": [
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58df90",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 3,
+   "kexts": [
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58e034",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 34,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58e06c",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleALSColorSensor"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58e094",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleFirmwareKit"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58e0fc",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 42,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58e14c",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 117,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58e1a8",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 39,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58e1c4",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 22,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58e224",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 5,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58e290",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 5,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58e450",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 4,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58f940",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 73,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58f98c",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 28,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58f9d8",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 4,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58fb84",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 3,
+   "kexts": [
+    "driver.AppleALSColorSensor"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58fbe8",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 12,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58fc64",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 16,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58fcc4",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 3,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58fd54",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 55,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58fdb8",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 25,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58fde0",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 4,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58fe34",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 44,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58fe90",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 11,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58feb4",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 2,
+   "kexts": [
+    "driver.AppleALSColorSensor"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b58ff80",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 14,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b590010",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 2,
+   "kexts": [
+    "driver.AppleALSColorSensor"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b59006c",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 10,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b59010c",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 4,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b590170",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 84,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b590204",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 25,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b590260",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 48,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b590304",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 24,
+   "kexts": [
+    "driver.AppleFirmwareKit",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b590368",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 82,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b5903fc",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strnlen and _thread_call_allocate",
+   "callers": 53,
+   "kexts": [
+    "driver.AppleALSColorSensor",
+    "driver.AppleFirmwareKit",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b590458",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _task_reference_external and _thread_block",
+   "callers": 12,
+   "kexts": [
+    "driver.AppleH16ANEInterface",
+    "driver.ExclavesAudioKext"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b590728",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 4,
+   "kexts": [
+    "driver.AppleALSColorSensor"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b590814",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 3,
+   "kexts": [
+    "driver.AppleALSColorSensor"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b590918",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 6,
+   "kexts": [
+    "driver.AppleALSColorSensor"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b590a08",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 4,
+   "kexts": [
+    "driver.AppleALSColorSensor"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b590d74",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 32,
+   "kexts": [
+    "driver.AppleALSColorSensor"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b590e58",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 5,
+   "kexts": [
+    "driver.AppleALSColorSensor"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b590f14",
+   "why": "Tightbeam, the exclaves IPC (its slots sort in the tb_* names, between _task_reference_external and _thread_block, after _strnlen or _strcmp): this kernel has no tb_* function and no exclaves. The callers are the exclave paths of AppleALSColorSensor, AppleFirmwareKit, AppleH16ANEInterface and ExclavesAudioKext, taken when an exclave service is found",
+   "between": "its import slot sorts between _strcmp and the table end",
+   "callers": 14,
+   "kexts": [
+    "driver.AppleALSColorSensor"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b5a1a60",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between the table start and the table end",
+   "callers": 1,
+   "kexts": [
+    "kec.corecrypto"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b5a1a98",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between the table start and the table end",
+   "callers": 1,
+   "kexts": [
+    "kec.corecrypto"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b5a3ba8",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "its import slot sorts between _kernel_image4_monitor_trap and _kernel_thread_start",
+   "callers": 1,
+   "kexts": [
+    "security.AppleImage4"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000acf4540",
+   "why": "iPad17,3 24A446 hardware kext absent from xnuhost virtual board",
+   "kexts": [
+    "driver.AppleConvergedIPCBBControl",
+    "driver.IOACIPCFamily"
+   ],
+   "callers": 13
+  },
+  {
+   "original": "0xfffffe000ad44148",
+   "why": "iPad17,3 24A446 hardware kext absent from xnuhost virtual board",
+   "kexts": [
+    "iokit.IOAHCIBlockStorage"
+   ],
+   "callers": 1
+  },
+  {
+   "original": "0xfffffe000ad9cec8",
+   "why": "iPad17,3 24A446 hardware kext absent from xnuhost virtual board",
+   "kexts": [
+    "driver.AppleConvergedIPCBBControl"
+   ],
+   "callers": 1
+  },
+  {
+   "original": "0xfffffe000aecefd4",
+   "why": "iPad17,3 24A446 hardware kext absent from xnuhost virtual board",
+   "kexts": [
+    "driver.AWCSKext"
+   ],
+   "callers": 4
+  },
+  {
+   "original": "0xfffffe000b3d3338",
+   "why": "iPad17,3 24A446 hardware kext absent from xnuhost virtual board",
+   "kexts": [
+    "driver.AppleConvergedIPCBBControl"
+   ],
+   "callers": 2
+  },
+  {
+   "original": "0xfffffe000b4abfb8",
+   "why": "iPad17,3 24A446 hardware kext absent from xnuhost virtual board",
+   "kexts": [
+    "driver.IOACIPCFamily"
+   ],
+   "callers": 1
+  }
+ ],
+ "data": [
+  {
+   "original": "0xfffffe00070446a8",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleARMWatchdogTimer"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it",
+   "port": "review: 0xfffffe00070446b8 -> 0xfffffe00070446a8: data, 8 bytes before the pair 0xfffffe00070446c0 -> 0xfffffe00070446b0, the words between the same"
+  },
+  {
+   "original": "0xfffffe000b8b3ce8",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "",
+   "callers": 81,
+   "kexts": [
+    "iokit.IOHIDFamily"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b8ed198",
+   "why": "every importer is code-only (its personalities are dropped, so it never starts): driver.AppleSMC",
+   "between": "",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleSMC"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it",
+   "port": "review: 0xfffffe000b774c98 -> 0xfffffe000b8ed198: data, 8 bytes before the pair 0xfffffe000b774ca0 -> 0xfffffe000b8ed1a0, the words between the same"
+  },
+  {
+   "original": "0xfffffe000b914a18",
+   "why": "every importer is code-only (its personalities are dropped, so it never starts): iokit.IOSerialFamily",
+   "between": "",
+   "callers": 1,
+   "kexts": [
+    "iokit.IOSerialFamily"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b914a20",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "",
+   "callers": 2,
+   "kexts": [
+    "iokit.IOSerialFamily",
+    "nke.ppp"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b92b6c0",
+   "why": "no counterpart chosen: the candidates between its neighbours are not told apart by the code yet",
+   "between": "",
+   "callers": 2,
+   "kexts": [
+    "driver.AppleARMPlatform",
+    "driver.AppleARMWatchdogTimer"
+   ],
+   "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it",
+   "port": "review: 0xfffffe000b7b3000 -> 0xfffffe000b92b6c0: data, 8 bytes before the pair 0xfffffe000b7b3008 -> 0xfffffe000b92b6c8, the words between the same"
+  },
+  {
+   "original": "0xfffffe0007eccdb8",
+   "why": "iPad17,3 24A446 hardware kext absent from xnuhost virtual board",
+   "kexts": [
+    "driver.IOACIPCFamily"
+   ],
+   "callers": 1
+  },
+  {
+   "original": "0xfffffe000b89fe14",
+   "why": "iPad17,3 24A446 hardware kext absent from xnuhost virtual board",
+   "kexts": [
+    "iokit.IOSerialFamily"
+   ],
+   "callers": 1
+  },
+  {
+   "original": "0xfffffe000b9296e8",
+   "why": "iPad17,3 24A446 hardware kext absent from xnuhost virtual board",
+   "kexts": [
+    "iokit.IOSerialFamily"
+   ],
+   "callers": 1
+  }
+ ],
+ "ported": {
+  "from_kernelcache_sha256": "349c4692a6a85df0d396681f28d2d48dc04b95c6d60df0f94d84501e3d0c57e3",
+  "by": "oneios-tool prelink port (kernel/prelink/README.md, \"Another build\")",
+  "kept": 98,
+  "left_out": 1,
+  "review": 3
+ }
+}
