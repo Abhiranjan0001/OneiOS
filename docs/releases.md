@@ -102,6 +102,10 @@ In OneOS, open the iOS screen and choose Hardware options for supported switches
 The iKernel selection verifies both the kernel and GPU host against the staged artifact hashes.
 Starting in 0.1.85 the [first native switch](building.md#first-ikernel-switch-on-iphone182-24b156)
 can prepare a missing default iPhone18,2 24B156 root from the installed image.
+[OneOS 0.5.180](https://github.com/akshaynexus/OneOS/pull/25) adds **Repair iKernel** to
+the incomplete-installation warning. Tap it to review the cause and confirm repair in One UI.
+**What root said** shows the copyable reason. Install the [matching runtime](https://github.com/akshaynexus/OneiOS/pull/305)
+for in-place cache repair without replacing iOS user data. Host-tested only.
 Release checks require the switch script, Android tool, V54 profile and five core guest
 files alongside the native binaries and Reims bundle. OneOS installs the matching helpers
 before native takeover on new and existing default V54 roots. No separate download is
