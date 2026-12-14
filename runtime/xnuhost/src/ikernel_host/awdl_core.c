@@ -19,7 +19,7 @@ struct native_awdl {
 
 extern int native_awdl_radio_start(void *, uint8_t [6]);
 extern void native_awdl_radio_stop(void *);
-extern void native_awdl_tune(void *, uint16_t);
+extern void native_awdl_tune(void *, uint16_t, uint32_t);
 extern void native_awdl_peer(void *, const uint8_t [6], int, int8_t);
 extern void native_awdl_event(void *, uint32_t, const void *, uint32_t);
 extern int native_awdl_transmit(void *, const uint8_t *, size_t, uint16_t, uint64_t, int);
@@ -129,7 +129,14 @@ int oneios_native_awdl_request(struct native_awdl *a, int parent, int set, int32
     a->now = now;
     if (parent && type == A80211_IOC_VIRTUAL_IF_STATE && set)
         return switch_a80211_awdl_parent_state(&a->control, data, *len);
-    return a80211_awdl_request(&a->control, set, type, val, data, len, capacity, now);
+    int error = a80211_awdl_request(&a->control, set, type, val, data, len, capacity, now);
+    if (!error && set) {
+        const struct a80211_awdl *f = &a->control;
+        const int wildcard = f->traffic_registrations && !f->peer_traffic_registrations &&
+                             !f->switch_activation_explicit && !a->core.switch_service_bytes;
+        switch_awdl_sched_wildcard(&a->core, wildcard, now);
+    }
+    return error;
 }
 
 void oneios_native_awdl_infra(struct native_awdl *a, uint16_t freq, uint64_t now)
@@ -141,9 +148,13 @@ void oneios_native_awdl_infra(struct native_awdl *a, uint16_t freq, uint64_t now
 uint64_t oneios_native_awdl_timer(struct native_awdl *a, uint64_t now)
 {
     a->now = now;
-    if (switch_awdl_core_ready(&a->core))
-        native_awdl_tune(a->ctx, awdl_chan_freq(awdl_core_channel_at(&a->core, now)));
+    // A pass boundary or peer timeout can change the current slot. TX already
+    // tunes synchronously. For listening, follow the newly installed sequence.
     uint64_t deadline = awdl_core_timer(&a->core, now);
+    if (switch_awdl_core_ready(&a->core)) {
+        uint64_t end = awdl_eaw_start(&a->core, now) + AWDL_EAW_US;
+        native_awdl_tune(a->ctx, awdl_chan_freq(awdl_core_channel_at(&a->core, now)), (uint32_t)(end - now));
+    }
     switch_a80211_awdl_refresh(&a->control);
     return deadline;
 }

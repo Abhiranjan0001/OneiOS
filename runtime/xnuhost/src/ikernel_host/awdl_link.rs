@@ -129,10 +129,10 @@ unsafe extern "C" fn native_awdl_radio_stop(ctx: *mut Radio) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn native_awdl_tune(ctx: *mut Radio, freq: u16) {
+unsafe extern "C" fn native_awdl_tune(ctx: *mut Radio, freq: u16, dwell_us: u32) {
     let radio = unsafe { &mut *ctx };
     if freq_ok(u32::from(freq)) && freq != radio.wonder.active_freq() {
-        let _ = radio.wonder.set_channel_with_dwell(freq, 65_536);
+        let _ = radio.wonder.set_channel_with_dwell(freq, dwell_us);
     }
 }
 
