@@ -2722,6 +2722,18 @@ temperatures. Compare scanout FPS, drops, release waits, 50 ms warnings,
 BackBoard delivery and thermal pressure. Check wallpaper, app transitions and
 lock/wake for stale frames.
 
+### Native S26 Ultra compiler memory
+
+The [S26 Ultra capture and test procedure](port-handoff/s26-compile.md)
+document an Android low-memory failure during pipeline creation. On Android
+Turnip Adreno 840, Reims can ask bionic to reclaim unused heap pages after
+a compile takes at least 250 ms. A background thread checks the private
+resident footprint and the available memory before requesting a purge.
+The existing compile pool, graphics pipeline creation, clocks, rendering
+features and thermal limits are unchanged.
+Host-tested only. The capture used a different Reims revision. No post-change
+S26 Ultra memory profile is available.
+
 ### Native scanout fence ownership after Boot 35
 
 The first-flip host test waits on the actual readiness callback. The fake
