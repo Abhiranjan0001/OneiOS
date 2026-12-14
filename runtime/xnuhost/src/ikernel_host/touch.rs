@@ -12,6 +12,7 @@
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
+use onebridges::brightness::{self, DisplayPower};
 use xh_core::evdev::{self, codes::*, InputEvent};
 use xh_core::{loge, logi};
 
@@ -26,8 +27,48 @@ pub const SLOTS: usize = 16;
 /// Linux `KEY_WAKEUP` (143): emitted by Samsung `sec_touchscreen` firmware on hardware double-tap to wake (DT2W)
 /// while the display is off (LPM with `aot_enable,1`), matching hosted `runtime/xnuhost/src/input.rs`.
 pub const KEY_WAKEUP: u16 = 143;
-/// Debounce window (800 ms) for hardware wake gestures so a double-tap burst never locks the screen it just woke.
+/// Share one debounce window across firmware and finger reports of the same wake.
 pub const WAKE_REPEAT_NS: i64 = 800_000_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WakePolicy {
+    #[default]
+    Disabled,
+    Firmware,
+    FirmwareAndAodTaps,
+}
+
+impl WakePolicy {
+    pub fn for_host(enabled: bool, model: &str) -> Self {
+        if !enabled {
+            Self::Disabled
+        } else if model.starts_with("SM-S928") {
+            Self::FirmwareAndAodTaps
+        } else {
+            Self::Firmware
+        }
+    }
+
+    fn raw_taps(self, native_wake: bool, mode: DisplayPower) -> bool {
+        native_wake && self == Self::FirmwareAndAodTaps && mode == DisplayPower::Aod
+    }
+}
+
+// IDPW and brightness.sock arrive in either order. AOD keeps the panel lit but
+// it is not interactive. Never turn explicit Off into a raw-contact wake.
+fn input_power(on: bool, aod: bool, brightness: DisplayPower) -> DisplayPower {
+    if !on || brightness == DisplayPower::Off {
+        DisplayPower::Off
+    } else if aod || brightness == DisplayPower::Aod {
+        DisplayPower::Aod
+    } else {
+        DisplayPower::On
+    }
+}
+
+fn power(panel: &Panel) -> DisplayPower {
+    input_power(panel.is_on(), panel.is_aod(), brightness::display_power())
+}
 
 /// An axis range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,8 +142,7 @@ impl Touch {
                         }
                     }
                 }
-                let ns = e.sec as u64 * 1_000_000_000 + e.usec as u64 * 1000;
-                return self.frame(ns);
+                return self.frame(scan_ns(e));
             }
             _ if self.dropping => {}
             (EV_ABS, ABS_MT_SLOT) => self.cur = (e.value.max(0) as usize).min(SLOTS - 1),
@@ -151,6 +191,96 @@ impl Touch {
     }
 }
 
+fn scan_ns(e: &InputEvent) -> u64 {
+    e.sec as u64 * 1_000_000_000 + e.usec as u64 * 1000
+}
+
+#[derive(Clone, Copy)]
+struct Tap {
+    ns: u64,
+    x: f32,
+    y: f32,
+}
+
+impl Tap {
+    // The S24 Ultra advertises 0..4095 on both axes but is roughly twice as tall as wide.
+    fn near(self, other: Self, radius: f32) -> bool {
+        let dx = self.x - other.x;
+        let dy = 2.0 * (self.y - other.y);
+        dx * dx + dy * dy <= radius * radius
+    }
+}
+
+/// In AOD the S24 Ultra touch IC is awake and can report ordinary MT slots
+/// instead of LPM KEY_WAKEUP. Observe complete reports without consuming them.
+#[derive(Default)]
+enum AodTaps {
+    #[default]
+    Idle,
+    Down {
+        start: Tap,
+        second: bool,
+    },
+    Lifted(Tap),
+}
+
+impl AodTaps {
+    fn forward(
+        &mut self,
+        touch: &mut Touch,
+        e: &InputEvent,
+        eligible: bool,
+        resync: &mut dyn FnMut() -> Option<[(i32, i32, i32); SLOTS]>,
+        send: impl FnOnce(&[u8]) -> bool,
+    ) -> bool {
+        let double = if eligible {
+            self.report(touch, scan_ns(e))
+        } else {
+            *self = Self::Idle;
+            false
+        };
+        let frame = touch.event(e, resync);
+        if frame.is_empty() {
+            return false;
+        }
+        if !send(frame) {
+            *self = Self::Idle;
+            return false;
+        }
+        double
+    }
+
+    /// Before Touch::frame advances sent_id, so even a stationary second
+    /// finger or a same-slot replacement invalidates the whole gesture.
+    fn report(&mut self, touch: &Touch, ns: u64) -> bool {
+        if touch.dropping || touch.ax.max <= touch.ax.min || touch.ay.max <= touch.ay.min {
+            *self = Self::Idle;
+            return false;
+        }
+        let mut slots = touch.slots.iter().filter(|s| s.id >= 0 || s.sent_id >= 0);
+        let Some(s) = slots.next() else { return false };
+        if slots.next().is_some() || (s.id >= 0 && s.sent_id >= 0 && s.id != s.sent_id) {
+            *self = Self::Idle;
+            return false;
+        }
+        let here = Tap { ns, x: touch.ax.unit(s.x), y: touch.ay.unit(s.y) };
+        if s.sent_id < 0 {
+            let second = matches!(self, Self::Lifted(last)
+                if (30_000_000..=350_000_000).contains(&ns.saturating_sub(last.ns)) && here.near(*last, 0.12));
+            *self = Self::Down { start: here, second };
+        } else if let Self::Down { start, second } = *self {
+            let duration = ns.saturating_sub(start.ns);
+            if ns < start.ns || duration > 220_000_000 || !here.near(start, 0.05) {
+                *self = Self::Idle;
+            } else if s.id < 0 {
+                *self = if second || duration < 15_000_000 { Self::Idle } else { Self::Lifted(here) };
+                return second && duration >= 15_000_000;
+            }
+        }
+        false
+    }
+}
+
 /// A side key's record, None for anything else (autorepeat included).
 pub fn key_record(e: &InputEvent) -> Option<[u8; 20]> {
     if e.kind != EV_KEY || e.value == 2 {
@@ -189,47 +319,87 @@ impl WakeGesture {
     /// Translates a `KEY_WAKEUP` press (`value == 1`) while the guest display is off into a synthetic Consumer/Power
     /// press+release pair (40 bytes), debounced by [`WAKE_REPEAT_NS`]. Returns `None` while the display is on, when
     /// disabled, for release/autorepeat, or inside the debounce window.
-    pub fn handle(&mut self, e: &InputEvent, display_on: bool, now_ns: i64) -> Option<[u8; 40]> {
-        if !self.enabled || display_on || e.kind != EV_KEY || e.code != KEY_WAKEUP || e.value != 1 {
+    pub fn handle(&self, e: &InputEvent, display_on: bool, now_ns: i64) -> Option<[u8; 40]> {
+        if display_on || e.kind != EV_KEY || e.code != KEY_WAKEUP || e.value != 1 {
             return None;
         }
-        if self.last_wake_ns.is_some_and(|last| now_ns.saturating_sub(last) < WAKE_REPEAT_NS) {
+        self.pair(now_ns)
+    }
+
+    fn pair(&self, now_ns: i64) -> Option<[u8; 40]> {
+        if !self.enabled || self.last_wake_ns.is_some_and(|last| now_ns.saturating_sub(last) < WAKE_REPEAT_NS) {
             return None;
         }
-        self.last_wake_ns = Some(now_ns);
         let mut out = [0u8; 40];
         out[..20].copy_from_slice(&wire::key(wire::PAGE_CONSUMER, wire::USAGE_POWER, true));
         out[20..].copy_from_slice(&wire::key(wire::PAGE_CONSUMER, wire::USAGE_POWER, false));
         Some(out)
     }
+
+    fn after_double_tap(&self, mode: DisplayPower, now_ns: i64) -> KeyAction {
+        if mode == DisplayPower::Aod {
+            KeyAction::gesture(self.pair(now_ns))
+        } else {
+            KeyAction::default()
+        }
+    }
+
+    // A failed panel write did not wake iOS. Leave the next gesture eligible.
+    fn send(
+        &mut self,
+        action: &KeyAction,
+        now_ns: i64,
+        display_on: bool,
+        send: impl FnOnce(&[u8]) -> bool,
+        on_power_key: &dyn Fn(),
+        boost: Option<&KgslBoost>,
+    ) -> bool {
+        let sent = !action.wire.is_empty() && send(&action.wire);
+        if sent && action.wake_tsp {
+            if !display_on {
+                self.last_wake_ns = Some(now_ns);
+            }
+            on_power_key();
+            if let Some(k) = boost {
+                k.on_power_key(display_on);
+            }
+        }
+        sent
+    }
 }
 
 /// Outcome of handling one `EV_KEY` event from a side-key device or the native touchscreen.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyAction {
     /// Wire records (`IDKY`) to send on the panel link (empty if dropped/unmapped).
     pub wire: Vec<u8>,
     /// True when the brightness bridge should wake the touch IC (`on_power_key`).
     pub wake_tsp: bool,
-    /// True when this event was a hardware double-tap wake gesture (`KEY_WAKEUP`).
+    /// True for a firmware or raw double-tap wake gesture.
     pub is_dt2w: bool,
     /// True when this event was a physical power button press/release (`KEY_POWER`, value 0 or 1).
     pub is_power_key: bool,
 }
 
+impl KeyAction {
+    fn gesture(pair: Option<[u8; 40]>) -> Self {
+        match pair {
+            Some(pair) => Self { wire: pair.to_vec(), wake_tsp: true, is_dt2w: true, is_power_key: false },
+            None => Self::default(),
+        }
+    }
+}
+
 /// Pure dispatcher for `EV_KEY` events (used by `read_main` and unit tests).
-pub fn handle_key_event(e: &InputEvent, wake: &mut WakeGesture, display_on: bool, now_ns: i64) -> KeyAction {
+pub fn handle_key_event(e: &InputEvent, wake: &WakeGesture, display_on: bool, now_ns: i64) -> KeyAction {
     if e.kind != EV_KEY {
-        return KeyAction { wire: Vec::new(), wake_tsp: false, is_dt2w: false, is_power_key: false };
+        return KeyAction::default();
     }
     if e.code == KEY_WAKEUP {
-        return match wake.handle(e, display_on, now_ns) {
-            Some(pair) => KeyAction { wire: pair.to_vec(), wake_tsp: true, is_dt2w: true, is_power_key: false },
-            None => KeyAction { wire: Vec::new(), wake_tsp: false, is_dt2w: false, is_power_key: false },
-        };
+        return KeyAction::gesture(wake.handle(e, display_on, now_ns));
     }
     let Some(rec) = key_record(e) else {
-        return KeyAction { wire: Vec::new(), wake_tsp: false, is_dt2w: false, is_power_key: false };
+        return KeyAction::default();
     };
     let is_power_key = e.code == KEY_POWER;
     let wake_tsp = is_power_key && e.value == 1;
@@ -240,7 +410,7 @@ struct Device {
     path: String,
     fd: OwnedFd,
     touch: Option<Touch>,
-    wake: WakeGesture,
+    native_wake: bool,
 }
 
 fn resync(fd: RawFd) -> Option<[(i32, i32, i32); SLOTS]> {
@@ -275,11 +445,10 @@ fn native_touch_present() -> bool {
     })
 }
 
-fn open_devices() -> Vec<Device> {
+fn open_devices(policy: WakePolicy) -> Vec<Device> {
     let mut out: Vec<Device> = Vec::new();
     let mut have_touch = false;
     let native_touch = native_touch_present();
-    let wake_policy = wake_gesture_policy_from_env();
     for i in 0..32 {
         let Some((path, fd)) = evdev::open(i) else { continue };
         let raw = fd.as_raw_fd();
@@ -297,7 +466,7 @@ fn open_devices() -> Vec<Device> {
         // SAFE-RETURN INVARIANT: never call evdev::grab (EVIOCGRAB) on any device here; side keys (event0, event1,
         // event2, event4) stay shared with One UI's Volume Up + Volume Down return watcher.
         evdev::clock_monotonic(raw);
-        let wake_enabled = native_wake_source(wake_policy, touch, &name, &key);
+        let wake_enabled = native_wake_source(policy != WakePolicy::Disabled, touch, &name, &key);
         let t = if touch {
             let a = |axis| {
                 evdev::abs(raw, axis).map_or(Axis { min: 0, max: 0 }, |i| Axis { min: i.minimum, max: i.maximum })
@@ -314,14 +483,17 @@ fn open_devices() -> Vec<Device> {
                 ay.max
             );
             if wake_enabled {
-                logi!("ikernel: input: native touchscreen supports hardware wake (KEY_WAKEUP, guest display off only)");
+                logi!(
+                    "ikernel: input: native touchscreen supports hardware wake (KEY_WAKEUP, AOD taps={})",
+                    policy == WakePolicy::FirmwareAndAodTaps
+                );
             }
             Some(Touch::new(ax, ay))
         } else {
             logi!("ikernel: input {} \"{}\" keys, not grabbed", path, name);
             None
         };
-        out.push(Device { path, fd, touch: t, wake: WakeGesture::new(wake_enabled) });
+        out.push(Device { path, fd, touch: t, native_wake: wake_enabled });
     }
     out
 }
@@ -339,13 +511,14 @@ impl Reader {
         panel: Arc<Panel>,
         on_power_key: Box<dyn Fn() + Send + Sync>,
         boost: Option<Arc<KgslBoost>>,
+        policy: WakePolicy,
     ) -> Option<Reader> {
-        let devices = open_devices();
+        let devices = open_devices(policy);
         if devices.is_empty() {
             logi!("ikernel: input: no touchscreen or side key under /dev/input");
             return None;
         }
-        let dt2w_enabled = devices.iter().any(|device| device.wake.enabled);
+        let dt2w_enabled = devices.iter().any(|device| device.native_wake);
         // SAFETY: a new eventfd.
         let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if efd < 0 {
@@ -357,7 +530,7 @@ impl Reader {
         let stop_raw = stop.as_raw_fd();
         let thread = std::thread::Builder::new()
             .name("xh-ik-input".into())
-            .spawn(move || read_main(devices, stop_raw, panel, on_power_key, boost))
+            .spawn(move || read_main(devices, stop_raw, panel, on_power_key, boost, policy))
             .map_err(|e| loge!("ikernel: input thread: {}", e))
             .ok()?;
         Some(Reader { stop, thread: Some(thread), dt2w_enabled })
@@ -588,8 +761,11 @@ fn read_main(
     panel: Arc<Panel>,
     on_power_key: Box<dyn Fn() + Send + Sync>,
     boost: Option<Arc<KgslBoost>>,
+    policy: WakePolicy,
 ) {
     boost_input_thread();
+    let mut wake = WakeGesture::new(devices.iter().any(|d| d.native_wake));
+    let mut taps = AodTaps::Idle;
     let mut events = [InputEvent::default(); 64];
     let mut fds = Vec::with_capacity(devices.len() + 1);
     rebuild_pollfds(&devices, stop, &mut fds);
@@ -622,50 +798,64 @@ fn read_main(
             let raw = d.fd.as_raw_fd();
             while let Some(n) = evdev::read(raw, &mut events) {
                 for e in &events[..n] {
-                    if e.kind == EV_KEY {
-                        let display_on =
-                            panel.is_on() && onebridges::brightness::display_on() && !onebridges::brightness::is_aod();
-                        let now_ns = xh_core::time::monotonic_ns() as i64;
-                        let action = handle_key_event(e, &mut d.wake, display_on, now_ns);
-                        if action.wake_tsp {
-                            on_power_key();
+                    let raw_tap = e.kind != EV_KEY;
+                    if raw_tap {
+                        let Some(t) = d.touch.as_mut() else { continue };
+                        if e.kind != EV_SYN || e.code != SYN_REPORT {
+                            t.event(e, &mut || resync(raw));
+                            continue;
                         }
-                        if !action.wire.is_empty() {
-                            let sent = panel.send(&action.wire);
-                            // Only a delivered down edge (or debounced wake tap) starts a transition.
-                            // Capture the pre-send display state: IDPW can follow the key immediately.
-                            if sent && action.wake_tsp {
+                        let mode = power(&panel);
+                        let eligible = policy.raw_taps(d.native_wake, mode);
+                        let double = taps.forward(t, e, eligible, &mut || resync(raw), |frame| {
+                            let sent = panel.send(frame);
+                            if sent && mode == DisplayPower::On {
                                 if let Some(k) = &boost {
-                                    k.on_power_key(display_on);
+                                    k.on_touch();
                                 }
                             }
-                            if action.is_dt2w {
-                                logi!(
-                                    "ikernel: input: native touchscreen wake gesture (KEY_WAKEUP) -> power wake sent to iOS (linked={})",
-                                    sent
-                                );
-                            } else if action.is_power_key {
-                                logi!(
-                                    "ikernel: input: power key {} (display_on={}, linked={})",
-                                    if e.value != 0 { "down" } else { "up" },
-                                    display_on,
-                                    sent
-                                );
-                            }
+                            sent
+                        });
+                        if !double {
+                            continue;
                         }
+                    } else if e.code == KEY_WAKEUP && (!d.native_wake || d.touch.as_ref().is_some_and(|t| t.dropping)) {
                         continue;
                     }
-                    let out = match d.touch.as_mut() {
-                        Some(t) => t.event(e, &mut || resync(raw)),
-                        None => &[],
+                    // Recheck after delivering the last lift: iOS may already have
+                    // accepted the contact. A power pair on an active phone locks it.
+                    let mode = power(&panel);
+                    let display_on = mode == DisplayPower::On;
+                    let now_ns = xh_core::time::monotonic_ns() as i64;
+                    let action = if raw_tap {
+                        wake.after_double_tap(mode, now_ns)
+                    } else {
+                        handle_key_event(e, &wake, display_on, now_ns)
                     };
-                    if !out.is_empty() {
-                        // Send the touch frame over TCP_NODELAY first so backboardd wakes immediately, then notify
-                        // the non-blocking GPU boost hook.
-                        panel.send(out); // no link yet (or it ended): the event is not iOS's to see
-                        if let Some(k) = &boost {
-                            k.on_touch();
-                        }
+                    if action.wake_tsp {
+                        taps = AodTaps::Idle;
+                    }
+                    let sent = wake.send(
+                        &action,
+                        now_ns,
+                        display_on,
+                        |bytes| panel.send(bytes),
+                        &on_power_key,
+                        boost.as_deref(),
+                    );
+                    if action.is_dt2w {
+                        logi!(
+                            "ikernel: input: native touchscreen wake gesture ({}) -> iOS power pair (linked={})",
+                            if raw_tap { "AOD double tap" } else { "KEY_WAKEUP" },
+                            sent
+                        );
+                    } else if action.is_power_key {
+                        logi!(
+                            "ikernel: input: power key {} (display_on={}, linked={})",
+                            if e.value != 0 { "down" } else { "up" },
+                            display_on,
+                            sent
+                        );
                     }
                 }
             }
@@ -774,25 +964,25 @@ mod tests {
 
     #[test]
     fn power_key_forwards_press_and_release_and_drops_autorepeat() {
-        let mut wake = WakeGesture::new(false);
-        let down = handle_key_event(&ev(EV_KEY, KEY_POWER, 1), &mut wake, true, 100);
+        let wake = WakeGesture::new(false);
+        let down = handle_key_event(&ev(EV_KEY, KEY_POWER, 1), &wake, true, 100);
         assert!(down.wake_tsp);
         assert!(down.is_power_key);
         assert!(!down.is_dt2w);
         assert_eq!(records(&down.wire), [wire::ClientMsg::Key { page: 0x0c, usage: 0x30, down: true }]);
 
         // Autorepeat (value == 2) must be dropped without waking TSP or emitting IDKY.
-        let rep = handle_key_event(&ev(EV_KEY, KEY_POWER, 2), &mut wake, true, 200);
+        let rep = handle_key_event(&ev(EV_KEY, KEY_POWER, 2), &wake, true, 200);
         assert!(!rep.wake_tsp);
         assert!(rep.wire.is_empty());
 
-        let up = handle_key_event(&ev(EV_KEY, KEY_POWER, 0), &mut wake, true, 300);
+        let up = handle_key_event(&ev(EV_KEY, KEY_POWER, 0), &wake, true, 300);
         assert!(!up.wake_tsp);
         assert!(up.is_power_key);
         assert_eq!(records(&up.wire), [wire::ClientMsg::Key { page: 0x0c, usage: 0x30, down: false }]);
 
         // Volume keys still forward press/release without touching power/TSP wake.
-        let vol = handle_key_event(&ev(EV_KEY, KEY_VOLUMEDOWN, 1), &mut wake, true, 400);
+        let vol = handle_key_event(&ev(EV_KEY, KEY_VOLUMEDOWN, 1), &wake, true, 400);
         assert!(!vol.wake_tsp && !vol.is_power_key && !vol.is_dt2w);
         assert_eq!(records(&vol.wire), [wire::ClientMsg::Key { page: 0x0c, usage: 0xea, down: true }]);
     }
@@ -813,14 +1003,14 @@ mod tests {
     fn dt2w_emits_power_tap_only_when_display_off_and_debounces() {
         let mut wake = WakeGesture::new(false);
         // Disabled: ignored even when display is off.
-        assert!(handle_key_event(&ev(EV_KEY, KEY_WAKEUP, 1), &mut wake, false, 10).wire.is_empty());
+        assert!(handle_key_event(&ev(EV_KEY, KEY_WAKEUP, 1), &wake, false, 10).wire.is_empty());
 
         wake.enabled = true;
         // Display on: ignored so stray KEY_WAKEUP never locks an awake phone.
-        assert!(handle_key_event(&ev(EV_KEY, KEY_WAKEUP, 1), &mut wake, true, 20).wire.is_empty());
+        assert!(handle_key_event(&ev(EV_KEY, KEY_WAKEUP, 1), &wake, true, 20).wire.is_empty());
 
         // Display off + KEY_WAKEUP press: wakes TSP and emits Consumer/Power down+up pair.
-        let act = handle_key_event(&ev(EV_KEY, KEY_WAKEUP, 1), &mut wake, false, 1_000);
+        let act = handle_key_event(&ev(EV_KEY, KEY_WAKEUP, 1), &wake, false, 1_000);
         assert!(act.wake_tsp);
         assert!(act.is_dt2w);
         assert!(!act.is_power_key);
@@ -833,14 +1023,128 @@ mod tests {
         );
 
         // Autorepeat, release, and another press inside WAKE_REPEAT_NS are ignored.
-        assert!(handle_key_event(&ev(EV_KEY, KEY_WAKEUP, 2), &mut wake, false, 1_100).wire.is_empty());
-        assert!(handle_key_event(&ev(EV_KEY, KEY_WAKEUP, 0), &mut wake, false, 1_200).wire.is_empty());
-        assert!(handle_key_event(&ev(EV_KEY, KEY_WAKEUP, 1), &mut wake, false, WAKE_REPEAT_NS + 999).wire.is_empty());
+        assert!(wake.send(&act, 1_000, false, |_| true, &|| {}, None));
+        assert!(handle_key_event(&ev(EV_KEY, KEY_WAKEUP, 2), &wake, false, 1_100).wire.is_empty());
+        assert!(handle_key_event(&ev(EV_KEY, KEY_WAKEUP, 0), &wake, false, 1_200).wire.is_empty());
+        assert!(handle_key_event(&ev(EV_KEY, KEY_WAKEUP, 1), &wake, false, WAKE_REPEAT_NS + 999).wire.is_empty());
 
         // Once debounce expires while still off, a new gesture wakes again.
-        let again = handle_key_event(&ev(EV_KEY, KEY_WAKEUP, 1), &mut wake, false, WAKE_REPEAT_NS + 1_000);
+        let again = handle_key_event(&ev(EV_KEY, KEY_WAKEUP, 1), &wake, false, WAKE_REPEAT_NS + 1_000);
         assert!(again.wake_tsp && again.is_dt2w);
         assert_eq!(records(&again.wire).len(), 2);
+    }
+
+    #[test]
+    fn aod_recognition_requires_the_native_s24_and_respects_off_in_both_orders() {
+        use DisplayPower::*;
+        let policy = WakePolicy::for_host(true, "SM-S928B");
+        assert!(!WakePolicy::for_host(false, "SM-S928B").raw_taps(true, Aod));
+        assert!(!WakePolicy::for_host(true, "SM-S938B").raw_taps(true, Aod));
+        assert!(!policy.raw_taps(false, Aod));
+        let wake = WakeGesture::new(true);
+        for (on, dim, brightness, expected) in [
+            (true, false, On, On),
+            (true, true, On, Aod),
+            (true, false, Aod, Aod),
+            (true, true, Aod, Aod),
+            (true, true, Off, Off),
+            (false, false, Aod, Off),
+        ] {
+            let mode = input_power(on, dim, brightness);
+            assert_eq!(mode, expected);
+            assert_eq!(policy.raw_taps(true, mode), mode == Aod);
+            assert_eq!(wake.after_double_tap(mode, 10).is_dt2w, mode == Aod);
+            assert_eq!(handle_key_event(&ev(EV_KEY, KEY_WAKEUP, 1), &wake, mode == On, 10).is_dt2w, mode != On);
+        }
+    }
+
+    fn report(ms: i64) -> InputEvent {
+        InputEvent { sec: 1, usec: ms * 1000, kind: EV_SYN, code: SYN_REPORT, value: 0 }
+    }
+
+    #[test]
+    fn aod_forwards_both_taps_before_one_power_pair_and_debounces_only_on_delivery() {
+        let axis = Axis { min: 0, max: 4095 };
+        let mut touch = Touch::new(axis, axis);
+        let mut taps = AodTaps::Idle;
+        let mut sent = Vec::new();
+        let mut wake = WakeGesture::new(true);
+        for (ms, slot, id, x) in [(0, 0, 7, 600), (60, 0, -1, 600), (160, 1, 8, 710), (215, 1, -1, 710)] {
+            touch.event(&ev(EV_ABS, ABS_MT_SLOT, slot), &mut || None);
+            touch.event(&ev(EV_ABS, ABS_MT_POSITION_X, x), &mut || None);
+            touch.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, id), &mut || None);
+            let double = taps.forward(&mut touch, &report(ms), true, &mut || None, |frame| {
+                sent.extend(records(frame));
+                true
+            });
+            assert_eq!(double, ms == 215);
+        }
+        assert_eq!(sent.len(), 8);
+        for (pair, phase) in sent.as_chunks::<2>().0.iter().zip([0, 2, 0, 2]) {
+            assert!(matches!(pair[0], wire::ClientMsg::Time(_)));
+            assert!(matches!(pair[1], wire::ClientMsg::Touch { phase: p, .. } if p == phase));
+        }
+        let raw = wake.after_double_tap(DisplayPower::Aod, 1_000);
+        let key = ev(EV_KEY, KEY_WAKEUP, 1);
+        assert_eq!(raw, handle_key_event(&key, &wake, false, 1_000));
+        assert!(!wake.send(&raw, 1_000, false, |_| false, &|| panic!("failed delivery"), None));
+        assert_eq!(wake.after_double_tap(DisplayPower::Aod, 1_001), raw);
+        let count = std::cell::Cell::new(0);
+        assert!(wake.send(
+            &raw,
+            1_001,
+            false,
+            |b| {
+                sent.extend(records(b));
+                true
+            },
+            &|| count.set(count.get() + 1),
+            None
+        ));
+        assert_eq!(count.get(), 1);
+        assert_eq!(sent.len(), 10);
+        assert!(handle_key_event(&key, &wake, false, 1_002).wire.is_empty());
+        assert!(wake.after_double_tap(DisplayPower::Aod, 1_003).wire.is_empty());
+    }
+
+    #[test]
+    fn aod_rejects_holds_drags_noise_contact_changes_and_interrupted_pairs() {
+        let axis = Axis { min: 0, max: 4095 };
+        for case in ["hold", "drag", "noise", "gap", "far", "multi", "replace", "drop", "on", "lost"] {
+            let mut touch = Touch::new(axis, axis);
+            let mut taps = AodTaps::Idle;
+            let mut frame = |touch: &mut Touch, ms, id, x| {
+                touch.event(&ev(EV_ABS, ABS_MT_POSITION_X, x), &mut || None);
+                touch.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, id), &mut || None);
+                taps.forward(touch, &report(ms), case != "on" || ms != 60, &mut || None, |_| case != "lost" || ms != 60)
+            };
+            assert!(!frame(&mut touch, 0, 7, 1000));
+            assert!(!frame(&mut touch, 60, -1, 1000));
+            let x = if case == "far" { 2500 } else { 1000 };
+            let start = if case == "gap" { 600 } else { 180 };
+            assert!(!frame(&mut touch, start, 8, x));
+            match case {
+                "drag" => assert!(!frame(&mut touch, 200, 8, 1500)),
+                "replace" => assert!(!frame(&mut touch, 200, 9, x)),
+                "multi" => {
+                    touch.event(&ev(EV_ABS, ABS_MT_SLOT, 1), &mut || None);
+                    assert!(!frame(&mut touch, 200, 10, x));
+                    assert!(!frame(&mut touch, 210, -1, x));
+                    touch.event(&ev(EV_ABS, ABS_MT_SLOT, 0), &mut || None);
+                }
+                "drop" => {
+                    touch.event(&ev(EV_SYN, SYN_DROPPED, 0), &mut || None);
+                    assert!(!frame(&mut touch, 200, 8, x));
+                }
+                _ => {}
+            }
+            let duration = match case {
+                "hold" => 350,
+                "noise" => 5,
+                _ => 80,
+            };
+            assert!(!frame(&mut touch, start + duration, -1, x), "{case}");
+        }
     }
 
     #[test]
@@ -907,7 +1211,7 @@ mod tests {
         let zero_dist_hover = crate::pen::Sample { distance: 0, ..hover };
         let b2 = stream.encode_sample(3_000, &zero_dist_hover).unwrap();
         let PanelInputRecord::Stylus(r2) = decode_panel_input_stream(&b2).unwrap()[1] else { panic!() };
-        assert!(r2.distance >= MIN_HOVER_DISTANCE && r2.distance > 0.0);
+        assert_eq!(r2.distance, MIN_HOVER_DISTANCE);
         assert_eq!(r2.pressure, 0.0);
 
         // 3. Tip touches down with pressure (distance must drop to 0.0).

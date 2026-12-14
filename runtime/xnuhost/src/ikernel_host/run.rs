@@ -352,6 +352,10 @@ pub fn main(config: &Config) -> i32 {
         battery_socket: s.battery_socket(),
         torch_socket: s.torch_socket(),
         s24_ultra: model.starts_with("SM-S928"),
+        touch_wake: super::touch::WakePolicy::for_host(
+            config.touch_wake_gesture && super::touch::wake_gesture_policy_from_env(),
+            &model,
+        ),
         haptic_socket: s.haptic_socket(),
         camera_socket: s.camera_socket(),
         bt_socket: s.bt_socket(),

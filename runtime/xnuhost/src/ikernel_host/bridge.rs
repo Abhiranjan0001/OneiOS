@@ -43,7 +43,7 @@ use super::pen_link::{PenConfig, PenMode, PenReader};
 use super::scanout_link::ScanoutReceiver;
 use super::sensors::{Rates, Sensors};
 use super::thermal_link::{Environment, ThermalAlsLink, ThermalConfig};
-use super::touch::Reader;
+use super::touch::{Reader, WakePolicy};
 use super::unixlink::{self, Watch};
 use super::wire::{self, TorchRequest, TorchStatus};
 
@@ -60,6 +60,7 @@ pub struct Paths {
     pub torch_socket: String,
     /// Select the SM-S928 camera torch and station/Wonder coexistence policies.
     pub s24_ultra: bool,
+    pub touch_wake: WakePolicy,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
     /// Host-served camera stream socket (`<parent of ikernel-root>/camera.sock`, empty to disable in tests)
@@ -120,6 +121,7 @@ impl Default for Paths {
             battery_socket: String::new(),
             torch_socket: String::new(),
             s24_ultra: false,
+            touch_wake: WakePolicy::Disabled,
             haptic_socket: String::new(),
             camera_socket: String::new(),
             bt_socket: String::new(),
@@ -328,6 +330,7 @@ impl Bridge {
             }
         }
         let mut bo = bright::Options::from_env();
+        bo.aot_enable &= self.paths.touch_wake != WakePolicy::Disabled;
         if self.paths.pen_enabled && PenReader::probe_present() {
             bo.pen_ic = true;
         }
@@ -360,7 +363,7 @@ impl Bridge {
             }
         });
         *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
-            Reader::start(self.panel.clone(), on_power_key, boost.clone());
+            Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake);
         if self.paths.pen_enabled {
             let kg_pen = boost;
             let on_pen_touch = Box::new(move || {

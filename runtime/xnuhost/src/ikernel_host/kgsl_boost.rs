@@ -452,10 +452,10 @@ impl Inner {
         ready && self.last_busy_probe_ns.compare_exchange(prev, now_ns, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     }
 
-    fn touch_at(&self, now_ns: u64, brightness_aod: bool) {
-        // brightness.sock can announce AOD before IDPW. In the opposite order the
+    fn touch_at(&self, now_ns: u64, brightness_inactive: bool) {
+        // brightness.sock can announce AOD or Off before IDPW. In the opposite order the
         // panel mode below already suppresses contact boosts. Input still reaches iOS.
-        if !brightness_aod {
+        if !brightness_inactive {
             self.arm_for(now_ns, Input::Contact, self.hold_ns);
         }
     }
@@ -831,10 +831,13 @@ impl KgslBoost {
 
     /// Finger and pen activity only request an interactive hold on the active display.
     pub fn on_touch(&self) {
-        self.inner.touch_at(xh_core::time::monotonic_ns(), onebridges::brightness::is_aod());
+        self.inner.touch_at(
+            xh_core::time::monotonic_ns(),
+            onebridges::brightness::display_power() != onebridges::brightness::DisplayPower::On,
+        );
     }
 
-    /// Physical power-down or accepted hardware wake gesture. Full off waits for IDPW, while
+    /// Physical power-down or accepted wake gesture. Full off waits for IDPW, while
     /// AOD keeps scanout enabled and needs the input edge to restore interactive clocks.
     pub fn on_power_key(&self, display_on: bool) {
         self.inner.power_key_at(xh_core::time::monotonic_ns(), display_on);
@@ -1415,12 +1418,12 @@ mod tests {
 
         // The phone tool sends a PMIC KEY_POWER down/up pair. IDPW may be handled
         // before the sending thread returns from panel.send, or well afterwards.
-        let mut wake = WakeGesture::new(true);
+        let wake = WakeGesture::new(true);
         let event = |code, value| InputEvent { sec: 1, usec: 0, kind: EV_KEY, code, value };
-        let down = handle_key_event(&event(KEY_POWER, 1), &mut wake, true, 0);
+        let down = handle_key_event(&event(KEY_POWER, 1), &wake, true, 0);
         assert!(down.is_power_key && down.wake_tsp && !down.wire.is_empty());
-        assert!(!handle_key_event(&event(KEY_POWER, 0), &mut wake, true, 1).wake_tsp);
-        let tap = handle_key_event(&event(KEY_WAKEUP, 1), &mut wake, false, 2);
+        assert!(!handle_key_event(&event(KEY_POWER, 0), &wake, true, 1).wake_tsp);
+        let tap = handle_key_event(&event(KEY_WAKEUP, 1), &wake, false, 2);
         assert!(tap.is_dt2w && tap.wake_tsp && !tap.wire.is_empty());
 
         for panel_first in [true, false] {
