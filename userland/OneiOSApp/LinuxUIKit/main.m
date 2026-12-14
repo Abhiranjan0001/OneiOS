@@ -46,6 +46,7 @@ static NSString *const kOneiOSRecentLogFile = @"recent.log";
 /* Exact path, keys, and Darwin notification read by userland/ultra-island/UltraIslandTweak.m */
 static NSString *const kOneiOSIslandPlistPath = @"/private/var/mobile/Library/Preferences/com.oneios.island.plist";
 static const char *const kOneiOSIslandNotifyName = "org.oneios.island.changed";
+static const char *const kOneiOSIslandAppliedName = "org.oneios.island.applied";
 static const struct sockaddr_un kIslandWake = {
     .sun_len = sizeof(struct sockaddr_un), .sun_family = AF_UNIX,
     .sun_path = "/private/var/mobile/Library/Preferences/.oneios-island.sock",
@@ -1821,6 +1822,10 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     OneiOSSliderCell *_scaleCell;
     NSTimer *_previewSaveTimer;
     double _topOffset;
+    double _compactScale;
+    NSDictionary *_loadedPreferences;
+    uint64_t _lastSaveStamp;
+    int _appliedToken;
     NSString *_statusText;
 }
 
@@ -1828,7 +1833,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self) {
         self.title = @"Dynamic Island";
-        _statusText = @"Preferences sync live to SpringBoard.";
+        _appliedToken = NOTIFY_TOKEN_INVALID;
     }
     return self;
 }
@@ -1898,7 +1903,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     _modeControl = [[UISegmentedControl alloc] initWithItems:@[ @"Punch Dot", @"Off", @"Standard" ]];
     _modeControl.translatesAutoresizingMaskIntoConstraints = NO;
     _modeControl.selectedSegmentIndex = 0;
-    [_modeControl addTarget:self action:@selector(onPrefsChangedImmediate) forControlEvents:UIControlEventValueChanged];
+    [_modeControl addTarget:self action:@selector(onModeChanged) forControlEvents:UIControlEventValueChanged];
 
     _expandSwitch = [[UISwitch alloc] init];
     _expandSwitch.on = YES;
@@ -1923,12 +1928,22 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     _scaleCell.slider.minimumValue = 0.30f;
     _scaleCell.slider.maximumValue = 1.00f;
     _scaleCell.slider.value = (float)kUltraDefaultCompactScale;
-    [_scaleCell.slider addTarget:self action:@selector(onSliderValueChanged) forControlEvents:UIControlEventValueChanged];
+    [_scaleCell.slider addTarget:self action:@selector(onScaleChanged:) forControlEvents:UIControlEventValueChanged];
     [_scaleCell.slider addTarget:self
                           action:@selector(onSliderTouchEnded)
                 forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
 
     [self loadPreferences];
+    __weak OneiOSIslandViewController *weakSelf = self;
+    notify_register_dispatch(kOneiOSIslandAppliedName, &_appliedToken, dispatch_get_main_queue(), ^(int token) {
+        OneiOSIslandViewController *controller = weakSelf;
+        uint64_t stamp = 0;
+        if (controller && notify_get_state(token, &stamp) == NOTIFY_STATUS_OK &&
+            stamp && stamp == controller->_lastSaveStamp) {
+            controller->_statusText = @"SpringBoard applied the layout.";
+            [controller refreshStatusFooter];
+        }
+    });
 }
 
 - (void)viewDidLayoutSubviews {
@@ -1946,6 +1961,8 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 
 - (void)dealloc {
     [_previewSaveTimer invalidate];
+    if (_appliedToken != NOTIFY_TOKEN_INVALID)
+        notify_cancel(_appliedToken);
 }
 
 - (NSString *)selectedModeString {
@@ -1958,7 +1975,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 
 - (void)syncPreviewAndLabels {
     double offset = _topOffset;
-    double scale = round((double)_scaleCell.slider.value * 100.0) / 100.0;
+    double scale = _compactScale;
     NSString *mode = [self selectedModeString];
     BOOL hideActive = !_expandSwitch.on;
     BOOL previewActive = _previewActiveSwitch.on;
@@ -2000,6 +2017,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 
 - (void)loadPreferences {
     NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:kOneiOSIslandPlistPath];
+    _loadedPreferences = plist ?: @{};
     NSString *mode = as_string(plist[@"mode"]) ?: @"punch_dot";
     if ([mode isEqualToString:@"off"]) {
         _modeControl.selectedSegmentIndex = 1;
@@ -2020,17 +2038,29 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     // Preserve out-of-range offsets in old plists until the user moves this slider.
     _topOffset = offset;
     _offsetCell.slider.value = (float)offset;
-    _scaleCell.slider.value = (float)fmin(fmax(scale, 0.30), 1.00);
+    _compactScale = scale;
+    _scaleCell.slider.value = (float)scale;
     _expandSwitch.on = !hideActive;
     [self syncPreviewAndLabels];
 
     _statusText = plist
-        ? @"Loaded com.oneios.island.plist. Changes apply live to SpringBoard."
+        ? @"Loaded your saved Island settings."
         : @"Using Galaxy S24 Ultra defaults (plist created on first change).";
 }
 
 - (void)onPreviewToggleChanged {
     [self syncPreviewAndLabels];
+}
+
+- (void)onModeChanged {
+    // An expanded example looks identical for all three modes. Show the idle result.
+    _previewActiveSwitch.on = NO;
+    [self onPrefsChangedImmediate];
+}
+
+- (void)onScaleChanged:(UISlider *)slider {
+    _compactScale = round((double)slider.value * 100.0) / 100.0;
+    [self onSliderValueChanged];
 }
 
 - (void)onOffsetChanged:(UISlider *)slider {
@@ -2071,6 +2101,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     _modeControl.selectedSegmentIndex = 0;
     _topOffset = kUltraDefaultTopOffset;
     _offsetCell.slider.value = (float)kUltraDefaultTopOffset;
+    _compactScale = kUltraDefaultCompactScale;
     _scaleCell.slider.value = (float)kUltraDefaultCompactScale;
     _expandSwitch.on = YES;
     _previewActiveSwitch.on = NO;
@@ -2079,22 +2110,19 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 
 - (void)applyStockPreset {
     _modeControl.selectedSegmentIndex = 2;
-    _topOffset = 0.0;
-    _offsetCell.slider.value = 0.0f;
-    _scaleCell.slider.value = 1.0f;
-    _expandSwitch.on = YES;
-    _previewActiveSwitch.on = NO;
-    [self onPrefsChangedImmediate];
+    [self onModeChanged];
 }
 
 - (void)savePreferencesForPreview:(BOOL)preview {
     double offset = _topOffset;
-    double scale = round((double)_scaleCell.slider.value * 100.0) / 100.0;
+    double scale = _compactScale;
     BOOL expand = _expandSwitch.on;
     NSString *mode = [self selectedModeString];
-    int64_t nowMs = (int64_t)llround([[NSDate date] timeIntervalSince1970] * 1000.0);
+    uint64_t nowMs = (uint64_t)llround([[NSDate date] timeIntervalSince1970] * 1000.0);
+    _lastSaveStamp = MAX(nowMs, _lastSaveStamp + 1);
 
-    NSDictionary *dict = @{
+    NSMutableDictionary *dict = [_loadedPreferences mutableCopy];
+    [dict addEntriesFromDictionary:@{
         @"schemaVersion" : @1,
         @"mode" : mode,
         @"topOffsetPt" : @(offset),
@@ -2102,8 +2130,8 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         @"hideActive" : @(!expand),
         @"expandOnLiveActivity" : @(expand),
         @"deviceProfile" : [mode isEqualToString:@"standard"] ? @"iphone18_2" : @"samsung_ultra",
-        @"updatedAtMs" : @(nowMs),
-    };
+        @"updatedAtMs" : @(_lastSaveStamp),
+    }];
 
     NSError *err = nil;
     NSData *xmlData = [NSPropertyListSerialization dataWithPropertyList:dict
@@ -2138,9 +2166,9 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
             close(fd);
         }
         uint32_t notifyStatus = notify_post(kOneiOSIslandNotifyName);
-        _statusText = sent ? @"Saved and sent to SpringBoard."
-            : notifyStatus == NOTIFY_STATUS_OK ? @"Saved. Sent a Darwin notification only."
-            : [NSString stringWithFormat:@"Saved settings. SpringBoard notification failed (%u).", notifyStatus];
+        _statusText = sent || notifyStatus == NOTIFY_STATUS_OK
+            ? @"Saved. Sent the layout to SpringBoard."
+            : @"Saved. SpringBoard could not be reached.";
     } else {
         _statusText = [NSString stringWithFormat:@"Save failed: %@.", writeErr ?: @"unknown error"];
     }

@@ -9,6 +9,8 @@ import Foundation
 import Darwin
 @_silgen_name("notify_post")
 private func oneiosNotifyPost(_ name: UnsafePointer<CChar>) -> UInt32
+#elseif canImport(Glibc)
+import Glibc
 #endif
 
 /// Dynamic Island presentation mode for Samsung Ultra punch-hole displays.
@@ -191,7 +193,7 @@ public struct IslandSaveOutcome: Sendable, Equatable {
 }
 
 /// Reads and writes `/private/var/mobile/Library/Preferences/com.oneios.island.plist`
-/// and posts the `org.oneios.island.changed` Darwin notification.
+/// and wakes SpringBoard through its local socket and Darwin notification.
 public struct IslandPreferencesStore: Sendable {
     public let plistPath: String
     public let notificationName: String
@@ -245,12 +247,18 @@ public struct IslandPreferencesStore: Sendable {
         var plistError: String? = nil
 
         do {
+            let targetURL = URL(fileURLWithPath: plistPath)
+            var values = stamped.toPlistDictionary()
+            if let old = try? Data(contentsOf: targetURL),
+               let raw = try? PropertyListSerialization.propertyList(from: old, format: nil),
+               let existing = raw as? [String: Any] {
+                values.merge(existing) { current, _ in current }
+            }
             let data = try PropertyListSerialization.data(
-                fromPropertyList: stamped.toPlistDictionary(),
+                fromPropertyList: values,
                 format: .xml,
                 options: 0
             )
-            let targetURL = URL(fileURLWithPath: plistPath)
             let parentDir = targetURL.deletingLastPathComponent()
             if !FileManager.default.fileExists(atPath: parentDir.path) {
                 try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
@@ -262,7 +270,9 @@ public struct IslandPreferencesStore: Sendable {
         }
 
         var wroteFallback = false
-        if !preview, let defaults = UserDefaults(suiteName: OneiOSPaths.islandPreferenceDomain) {
+        // On iOS the suite backs the very same plist. Never let an older cached
+        // dictionary overwrite an atomic save made by this or the UIKit app.
+        if !wrotePlist, !preview, let defaults = UserDefaults(suiteName: OneiOSPaths.islandPreferenceDomain) {
             defaults.set(stamped.schemaVersion, forKey: "schemaVersion")
             defaults.set(stamped.mode.rawValue, forKey: "mode")
             defaults.set(stamped.topOffsetPt, forKey: "topOffsetPt")
@@ -274,11 +284,12 @@ public struct IslandPreferencesStore: Sendable {
             wroteFallback = true
         }
 
+        let sent = wrotePlist && wakeSpringBoard()
         let notified = wrotePlist && postDarwinNotification(notificationName)
 
         let summary: String
-        if wrotePlist && notified {
-            summary = "Saved to com.oneios.island.plist and notified SpringBoard"
+        if sent || notified {
+            summary = "Saved. Sent the layout to SpringBoard."
         } else if wrotePlist {
             summary = "Saved to com.oneios.island.plist"
         } else if wroteFallback {
@@ -295,6 +306,38 @@ public struct IslandPreferencesStore: Sendable {
             path: plistPath,
             summary: summary
         )
+    }
+
+    private func wakeSpringBoard() -> Bool {
+        #if canImport(Darwin) || canImport(Glibc)
+        let path = URL(fileURLWithPath: plistPath).deletingLastPathComponent()
+            .appendingPathComponent(".oneios-island.sock").path.utf8CString
+        var address = sockaddr_un()
+        let size = MemoryLayout<sockaddr_un>.size
+        guard path.count <= MemoryLayout.size(ofValue: address.sun_path) else { return false }
+        address.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &address.sun_path) { buffer in
+            path.withUnsafeBytes { buffer.copyBytes(from: $0) }
+        }
+        #if canImport(Darwin)
+        address.sun_len = UInt8(size)
+        let fd = socket(AF_UNIX, SOCK_DGRAM, 0)
+        let flags = MSG_DONTWAIT
+        #else
+        let fd = socket(AF_UNIX, Int32(SOCK_DGRAM.rawValue), 0)
+        let flags = Int32(MSG_DONTWAIT)
+        #endif
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var wake: UInt8 = 49 // ASCII "1", with settings read only from the plist
+        return withUnsafePointer(to: &address) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                sendto(fd, &wake, 1, flags, $0, socklen_t(size)) == 1
+            }
+        }
+        #else
+        return false
+        #endif
     }
 
     private func postDarwinNotification(_ name: String) -> Bool {
