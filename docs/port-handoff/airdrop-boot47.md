@@ -50,6 +50,33 @@ arrival and its queued services, and fresh service frames can displace
 stale ones under sustained pressure. Closing a client still removes it.
 There is no change to radio dwell times, authentication or visibility.
 
+## Enumerating IPv6-only interfaces
+
+The native iOS log at `boot47/camera-native/ioslog.txt` lines 8657–8658
+reports a missing hardware address for `awdl0`, then successful creation
+of its CoreWiFi object. On 24B156 that lookup starts in
+`CWFSCNetworkInterface` and uses `SCNetworkInterfaceCopyAll` and
+`SCNetworkInterfaceGetHardwareAddressString`. The
+[hosted service](../../kernel/patches/oneios-hosted/net/OneiOSAwdl.cpp#L1028)
+and [native registry](../../runtime/ikernel/src/iokit.rs#L1121) both
+expose a virtual Apple80211 service. The warning alone does not show a
+failed AirDrop transfer.
+
+A separate issue affected clients using BSD interface queries. Previously
+`SIOCGIFCONF` returned only IPv4 records, which omitted the entire AWDL
+interface. `SIOCGIFLLADDR` was unhandled. The
+[native interface code](../../runtime/ikernel/src/bsd_if.rs) now uses the
+same interface roster, link addresses and scoped IPv6 addresses for
+`SIOCGIFCONF` and the routing sysctls. Like
+[XNU ifconf](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/if.c#L5168-L5285),
+it advances by the interface name and the full socket address and stops
+before a partial record. The
+[link address ioctl](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/if.c#L4177-L4195)
+returns the address length and six bytes of Ethernet address in the
+caller’s `ifreq`. The AWDL address comes from the live TAP. There is no
+AWDL entry once the TAP disappears, and no IPv4 or default route is
+created for it.
+
 ## Validation
 
 From the repository root, with the configured Android NDK and renderer
@@ -63,6 +90,11 @@ cargo test --locked --offline -p xnuhost --lib
 cargo test --locked --offline -p onebridges --lib wifi::
 cargo clippy --locked --offline -p xnuhost --lib --tests --no-deps -- -D warnings
 cargo check --locked --offline -p xnuhost --target aarch64-linux-android --bin xnuhost
+cd ikernel
+cargo fmt --all --check
+cargo test --locked --offline
+cargo check --locked --offline --target aarch64-linux-android
+cargo clippy --tests --locked --offline
 ```
 
 An actual Linux `SOCK_SEQPACKET` with a small send buffer reproduced
@@ -73,7 +105,15 @@ The native host suite passed 635 tests with 3 ignored, the Wi-Fi suite
 passed 59 with 1 ignored, and the C AWDL suite passed under ASan and
 UBSan. Formatting, strict host Clippy and the Android check passed.
 
-Host-tested only. Stage the rebuilt `bin/xnuhost`. For a phone test
+A packed Darwin ioctl request on a mapped guest page reproduced both
+missing link queries before the change. The test now gets a complete
+`AF_LINK` record and the expected `EADDRNOTAVAIL` on loopback. A TAP
+fixture covers attachment, scoped IPv6 assignment, short buffers and
+removal. The iKernel suite passed 343 tests with 4 ignored. Formatting
+and Android compilation checks passed. iKernel Clippy completed with
+pre-existing warnings.
+
+Host-tested only. Stage the rebuilt `bin/xnuhost` and `bin/ikernel`. For a phone test
 use a nearby discoverable Mac with Wi-Fi and Bluetooth enabled. Check
 for rising Wonder RX counts and an `AWDL: peer` reachability event while
 the AirDrop sheet is open. Verify actual discovery and, with permission,

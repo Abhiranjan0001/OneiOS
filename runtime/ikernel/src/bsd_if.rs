@@ -4,7 +4,7 @@
 //!
 //! Interface and routing queries for configd and getifaddrs. Layouts and numbers are
 //! Darwin arm64's, from XNU bsd/net/{if,if_var,if_mib,if_media,if_dl,route}.h and
-//! bsd/sys/sockio.h. The single Ethernet interface has the index NECP reports.
+//! bsd/sys/sockio.h. The Wi-Fi and AWDL interfaces have the indices NECP reports.
 
 use core::ffi::{c_int, CStr};
 use core::mem::{size_of, zeroed};
@@ -64,6 +64,7 @@ const SIOCSIFLLADDR: u32 = iow(b'i', 60, 32);
 const SIOCPROTODETACH: u32 = iowr(b'i', 81, 32);
 const SIOCSIFXFLAGS: u32 = iow(b'i', 156, 32);
 const SIOCGIFXFLAGS: u32 = iowr(b'i', 157, 32);
+const SIOCGIFLLADDR: u32 = iowr(b'i', 158, 32);
 const SIOCGIFADDR_IN6: u32 = iowr(b'i', 33, 288);
 const SIOCGIFNETMASK_IN6: u32 = iowr(b'i', 37, 288);
 const SIOCGIFAFLAG_IN6: u32 = iowr(b'i', 73, 288);
@@ -105,6 +106,7 @@ const _: () = {
     assert!(SIOCDELMULTI == 0x80206932);
     assert!(SIOCSIFXFLAGS == 0x8020699c);
     assert!(SIOCGIFXFLAGS == 0xc020699d);
+    assert!(SIOCGIFLLADDR == 0xc020699e);
     assert!(SIOCSA80211 == 0x802869c8);
     assert!(SIOCGA80211 == 0xc02869c9);
     assert!(SIOCSA80211_44 == 0x802c69c8);
@@ -843,10 +845,52 @@ fn net_rt_iflist(af: c_int, op: c_int, idx_filter: c_int, oldp: u64, oldlenp: u6
 }
 
 fn encode_rt_iflist(ifaces: &NetInterfaces, en0_powered: bool, af: c_int, op: c_int, idx_filter: c_int) -> Vec<u8> {
+    encode_interfaces(ifaces, InterfaceList::Route { en0_powered, af, op, idx_filter })
+}
+
+enum InterfaceList {
+    Route { en0_powered: bool, af: c_int, op: c_int, idx_filter: c_int },
+    Ifconf { capacity: usize },
+}
+
+/// Darwin ifconf advances by IFNAMSIZ + max(sizeof(sockaddr), sa_len).
+/// A short buffer must end at a whole record, including for AF_LINK and AF_INET6.
+fn append_ifreq(out: &mut Vec<u8>, capacity: usize, name: &[u8], address: &[u8]) -> bool {
+    let start = out.len();
+    let end = start + 16 + address.len().max(16);
+    if end > capacity {
+        return false;
+    }
+    out.resize(end, 0);
+    out[start..start + name.len()].copy_from_slice(name);
+    out[start + 16..start + 16 + address.len()].copy_from_slice(address);
+    true
+}
+
+// SIOCGIFLLADDR packs just the address bytes into ifr_addr.sa_data.
+// sa_len is the MAC length, unlike the sockaddr_dl in an interface list.
+fn link_sockaddr(ifaces: &NetInterfaces, name: &[u8]) -> Option<[u8; 16]> {
+    let mac = match name {
+        b"awdl0" => ifaces.awdl?.mac,
+        b"en0" => ifaces.wifi.mac,
+        _ => return None,
+    };
+    let mut addr = [0u8; 16];
+    addr[0] = mac.len() as u8;
+    addr[1] = 18; // AF_LINK
+    addr[2..2 + mac.len()].copy_from_slice(&mac);
+    Some(addr)
+}
+
+// Keep ifconf and the routing sysctls on the same roster and address encoders.
+// In particular awdl0 has a link address and scoped IPv6, never an IPv4 entry.
+fn encode_interfaces(ifaces: &NetInterfaces, format: InterfaceList) -> Vec<u8> {
     let info = ifaces.wifi;
     let cell = ifaces.cell;
+    let en0_powered = matches!(format, InterfaceList::Route { en0_powered: true, .. });
 
     let mut out: Vec<u8> = Vec::with_capacity(768);
+    let mut full = false;
     #[allow(clippy::too_many_arguments)]
     let mut append_if = |index: u16,
                          ifname: &[u8],
@@ -859,14 +903,49 @@ fn encode_rt_iflist(ifaces: &NetInterfaces, en0_powered: bool, af: c_int, op: c_
                          mask_be: u32,
                          has_brd: bool,
                          ipv6: Option<([u8; 16], [u8; 16])>| {
-        if idx_filter != 0 && idx_filter != index as c_int {
+        if full
+            || matches!(format, InterfaceList::Route { idx_filter, .. } if idx_filter != 0 && idx_filter != index as c_int)
+        {
             return;
         }
+        let mut sdl = [0u8; 24];
+        let mac_len = mac.len() as u8;
+        let nlen = ifname.len();
+        sdl[0] = sdl.len() as u8;
+        sdl[1] = 18; // AF_LINK
+        sdl[2..4].copy_from_slice(&index.to_ne_bytes());
+        sdl[4] = iftype;
+        sdl[5] = nlen as u8;
+        sdl[6] = mac_len;
+        sdl[8..8 + nlen].copy_from_slice(ifname);
+        sdl[8 + nlen..8 + nlen + mac.len()].copy_from_slice(mac);
+        let aliases: &[AddressV6] = if index as u32 == IFINDEX_WIFI && has_ipv4 { &ifaces.wifi_unicast } else { &[] };
+        let v6 = ipv6.into_iter().chain(aliases.iter().copied());
+
+        let (af, op) = match format {
+            InterfaceList::Route { af, op, .. } => (af, op),
+            InterfaceList::Ifconf { capacity } => {
+                full = !append_ifreq(&mut out, capacity, ifname, &sdl);
+                if !full && has_ipv4 {
+                    let mut addr = [0; 16];
+                    put_sin(&mut addr, ip_be);
+                    full = !append_ifreq(&mut out, capacity, ifname, &addr);
+                }
+                for (addr6, _) in v6 {
+                    if full {
+                        break;
+                    }
+                    let mut addr = [0; 28];
+                    put_sin6(&mut addr, addr6, index);
+                    full = !append_ifreq(&mut out, capacity, ifname, &addr);
+                }
+                return;
+            }
+        };
         // Darwin arm64 ABI: if_msghdr (112B) or if_msghdr2 (160B) followed by 24B sockaddr_dl.
         let v2 = op == 6;
         let hdr_len = if v2 { 160 } else { 112 };
-        let sdl_len = 24;
-        let msg_len = hdr_len + sdl_len;
+        let msg_len = hdr_len + sdl.len();
         let base = out.len();
         out.resize(base + msg_len, 0);
         let m = &mut out[base..];
@@ -878,7 +957,6 @@ fn encode_rt_iflist(ifaces: &NetInterfaces, en0_powered: bool, af: c_int, op: c_
         m[8..12].copy_from_slice(&flags.to_ne_bytes());
         m[12..14].copy_from_slice(&index.to_ne_bytes());
         // if_data sits at offset 16 (RTM_IFINFO) or offset 32 (RTM_IFINFO2).
-        let mac_len = mac.len() as u8;
         {
             let id = &mut m[if v2 { 32 } else { 16 }..];
             id[0] = iftype; // ifi_type
@@ -886,20 +964,7 @@ fn encode_rt_iflist(ifaces: &NetInterfaces, en0_powered: bool, af: c_int, op: c_
             id[4] = if mac_len != 0 { 14 } else { 0 }; // ifi_hdrlen
             id[8..12].copy_from_slice(&mtu.to_ne_bytes()); // ifi_mtu
         }
-        // sockaddr_dl (AF_LINK = 18), padded to 24 bytes (divisible by both 4 and 8).
-        let sdl = &mut m[hdr_len..];
-        let nlen = ifname.len();
-        sdl[0] = sdl_len as u8;
-        sdl[1] = 18; // AF_LINK
-        sdl[2..4].copy_from_slice(&index.to_ne_bytes());
-        sdl[4] = iftype;
-        sdl[5] = nlen as u8;
-        sdl[6] = mac_len;
-        sdl[7] = 0;
-        sdl[8..8 + nlen].copy_from_slice(ifname);
-        if !mac.is_empty() {
-            sdl[8 + nlen..8 + nlen + mac.len()].copy_from_slice(mac);
-        }
+        m[hdr_len..].copy_from_slice(&sdl);
 
         if has_ipv4 && (af == 0 || af == 2) {
             // AF_UNSPEC or AF_INET
@@ -924,9 +989,7 @@ fn encode_rt_iflist(ifaces: &NetInterfaces, en0_powered: bool, af: c_int, op: c_
         }
 
         if af == 0 || af == 30 {
-            let aliases: &[AddressV6] =
-                if index as u32 == IFINDEX_WIFI && has_ipv4 { &ifaces.wifi_unicast } else { &[] };
-            for (ip6, mask6) in ipv6.into_iter().chain(aliases.iter().copied()) {
+            for (ip6, mask6) in v6 {
                 // AF_UNSPEC or Darwin AF_INET6: RTM_NEWADDR with RTA_NETMASK | RTA_IFA (20 + 2 * 28 = 76 B).
                 const amsg6_len: usize = 20 + 2 * 28;
                 let abase = out.len();
@@ -1467,27 +1530,11 @@ pub fn interface_list(arg: u64) -> Sys {
     if size < 0 {
         return Sys::fail(d::EINVAL_);
     }
-    let ifaces = net_interfaces();
-    let mut entries = [[0u8; 32]; 3];
-    let mut count = 1usize;
-    entries[0][..3].copy_from_slice(b"lo0");
-    put_sin(&mut entries[0][16..], htonl(0x7f000001));
-    if ifaces.wifi.addr != 0 {
-        entries[count][..3].copy_from_slice(b"en0");
-        put_sin(&mut entries[count][16..], ifaces.wifi.addr);
-        count += 1;
-    }
-    if ifaces.cell.addr != 0 {
-        entries[count][..7].copy_from_slice(b"pdp_ip0");
-        put_sin(&mut entries[count][16..], ifaces.cell.addr);
-        count += 1;
-    }
-    let mut len: i32 = (count * 32) as i32;
-    if cbuf != 0 {
-        len = len.min(size / 32 * 32);
-        if len != 0 && !copy_out(cbuf, entries.as_ptr().cast(), len as usize) {
-            return Sys::fail(d::EFAULT_);
-        }
+    let capacity = if cbuf == 0 { i32::MAX as usize } else { size as usize };
+    let entries = encode_interfaces(&interface_snapshot(true), InterfaceList::Ifconf { capacity });
+    let len = entries.len() as i32;
+    if cbuf != 0 && len != 0 && !copy_out(cbuf, entries.as_ptr().cast(), entries.len()) {
+        return Sys::fail(d::EFAULT_);
     }
     if copy_out(arg, addr_of!(len).cast(), size_of::<i32>()) {
         Sys::ok(0)
@@ -1991,6 +2038,13 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             );
             answer(out, arg, &sa)
         }
+        SIOCGIFLLADDR => match link_sockaddr(&ifaces, name) {
+            Some(addr) => answer(out, arg, &addr),
+            None => {
+                *out = Sys::fail(d::EADDRNOTAVAIL_);
+                true
+            }
+        },
         0xc0206933 => answer(out, arg, &mtu), // SIOCGIFMTU
         0xc0206944 => {
             // SIOCGIFDEVMTU
@@ -2152,6 +2206,76 @@ mod tests {
         assert_eq!(&list[184 + 56..184 + 60], &[0xfe, 0x80, 0, 6]); // Embedded KAME scope.
         assert_eq!(encode_rt_iflist(&ifaces, false, 2, 6, idx).len(), 184);
         assert!(encode_rt_dump_v4(&ifaces, 0, 1, 0).is_empty());
+    }
+
+    #[test]
+    fn ifconf_exposes_only_complete_awdl_records_for_the_live_tap() {
+        let mut ifaces = NetInterfaces::default();
+        ifaces.wifi.addr = htonl(0xc0000201);
+        let listing = |ifaces: &NetInterfaces, capacity| encode_interfaces(ifaces, InterfaceList::Ifconf { capacity });
+        let before = listing(&ifaces, usize::MAX);
+        assert!(!before.windows(5).any(|name| name == b"awdl0"));
+        assert_eq!(link_sockaddr(&ifaces, b"awdl0"), None);
+        assert_eq!(link_sockaddr(&ifaces, b"pdp_ip0"), None);
+        let mut tap = AwdlIfInfo { mac: [2, 3, 4, 5, 6, 7], mtu: 1560, flags: 0x8843, ipv6_ll: None };
+        ifaces.awdl = Some(tap);
+        let unnumbered = listing(&ifaces, usize::MAX);
+        assert_eq!(unnumbered.len(), before.len() + 40);
+        assert_eq!(&unnumbered[before.len()..before.len() + 6], b"awdl0\0");
+        assert_eq!(link_sockaddr(&ifaces, b"awdl0"), Some([6, 18, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let ip6 = "fe80::42".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        tap.ipv6_ll = Some((ip6, MASK_IPV6_64));
+        ifaces.awdl = Some(tap);
+        let full = listing(&ifaces, usize::MAX);
+        assert_eq!(full.len(), unnumbered.len() + 44);
+        let route = encode_rt_iflist(&ifaces, true, 0, 3, IFINDEX_AWDL as c_int);
+        assert_eq!(&full[before.len() + 16..unnumbered.len()], &route[112..136]); // sockaddr_dl
+        assert_eq!(&full[unnumbered.len() + 16..], &route[136 + 48..]); // scoped sockaddr_in6
+        assert_eq!(&full[unnumbered.len() + 24..unnumbered.len() + 28], &[0xfe, 0x80, 0, 6]);
+        assert_eq!(listing(&ifaces, full.len() - 1), unnumbered);
+        assert_eq!(listing(&ifaces, unnumbered.len() - 1), before);
+        assert_eq!(listing(&ifaces, full.len()), full);
+        assert!(listing(&ifaces, 39).is_empty());
+        ifaces.awdl = None;
+        assert_eq!(listing(&ifaces, usize::MAX), before);
+    }
+
+    #[test]
+    fn interface_ioctls_report_link_addresses() {
+        use crate::vm;
+        use std::os::fd::AsRawFd;
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fd = socket.as_raw_fd();
+        // SAFETY: mmap chooses a free page near the guest hint. Only the packed
+        // request and its separate output region are accessed before munmap.
+        let (link_handled, link_result, list_handled, list_result, first) = unsafe {
+            let page = libc::mmap(
+                (vm::kGuestLo + 0xa50000) as *mut _,
+                vm::kPage as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            let arg = page as u64;
+            assert!(vm::range_in_guest(arg, vm::kPage));
+            let req = page.cast::<u8>();
+            req.copy_from_nonoverlapping(b"lo0".as_ptr(), 3);
+            let mut link = Sys::default();
+            let link_handled = net_ioctl(fd, 0xc020699e, arg, &mut link); // SIOCGIFLLADDR
+            req.cast::<i32>().write(256);
+            req.add(4).cast::<u64>().write_unaligned(arg + 32);
+            let mut list = Sys::default();
+            let list_handled = net_ioctl(fd, 0xc00c6924, arg, &mut list); // SIOCGIFCONF
+            let first = req.add(32 + 16).cast::<[u8; 2]>().read();
+            libc::munmap(page, vm::kPage as usize);
+            (link_handled, link, list_handled, list, first)
+        };
+        assert!(list_handled);
+        assert_eq!(list_result, Sys::ok(0));
+        assert_eq!((link_handled, first[1]), (true, 18));
+        assert_eq!(link_result, Sys::fail(d::EADDRNOTAVAIL_)); // lo0 has no MAC
     }
 
     #[test]
