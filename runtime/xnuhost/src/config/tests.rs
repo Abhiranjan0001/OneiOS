@@ -2206,7 +2206,12 @@ fn session_mode() {
                 | "galaxy-s26"
                 | "galaxy-s23"
         );
-        assert_eq!(e.takeover, want_takeover, "{}", e.name);
+        // X710 allows opt-in DRM takeover for iKernel while keeping hosted XNU as default.
+        let tablet = e.name == "galaxy-tab-s9-wifi";
+        assert_eq!(e.takeover, want_takeover || tablet, "{}", e.name);
+        if tablet {
+            assert!(e.config.contains(&"session-mode=hosted"));
+        }
         assert_eq!(e.config.contains(&"session-mode=takeover"), want_takeover, "{}", e.name);
     }
 
