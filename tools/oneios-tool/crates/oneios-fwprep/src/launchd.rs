@@ -468,7 +468,9 @@ fn clear_pruned_disables(root: &Path, restored: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn restore_pruned_jobs(root: &Path, native_cellular: bool) -> Result<()> {
+/// Recover missing stock jobs on an existing root without reapplying the full
+/// first-install disable policy or overwriting later explicit user choices.
+pub fn restore_pruned_jobs(root: &Path, native_cellular: bool) -> Result<()> {
     let xpc = root.join("System/Library/xpc");
     let cache = xpc.join("launchd.plist");
     let original = xpc.join("launchd.plist.orig");

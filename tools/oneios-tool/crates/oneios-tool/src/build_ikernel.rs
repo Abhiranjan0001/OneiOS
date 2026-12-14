@@ -21,6 +21,7 @@
 
 use clap::{Args as ClapArgs, ValueEnum};
 use oneios_common::job;
+use oneios_package::pack;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -73,6 +74,13 @@ pub enum GuestPart {
     Installer,
     Tests,
     Netbench,
+}
+
+const V54_PARTS: [GuestPart; 4] = [GuestPart::Audio, GuestPart::Camera, GuestPart::Dns, GuestPart::Gpsd];
+
+/// The benchmark is built alongside the native stack but never copied to the runtime.
+pub(crate) fn runtime_guest_parts() -> Vec<GuestPart> {
+    V54_PARTS.into_iter().chain([GuestPart::Netbench]).collect()
 }
 
 #[derive(ClapArgs, Debug, Default)]
@@ -793,6 +801,31 @@ fn stage_gpu_stack_from_dir(root: &Path, dir: &Path, out: &Path) -> Result<()> {
     validate_gpu_stack(out)
 }
 
+fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
+    let mut source = dir.join(if dir.join("gpu").is_dir() { "guest" } else { pack::IKERNEL_GUEST });
+    // A prebuilt stack predating the V54 kit can still supply the ports and GPU files.
+    // Rebuild the entire missing kit in our cache, never mix a partial kit with local files.
+    if pack::ikernel_guest_files()
+        .all(|(name, _)| source.join(name).symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+    {
+        let ctx =
+            Ctx::new(root, root.join("out/ikernel-cache/runtime"), jobs()?, None, vec![], V54_PARTS.to_vec(), false);
+        crate::build_ikernel_guest::build(&ctx).map_err(|e| {
+            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd` outputs)", dir.display())
+        })?;
+        source = ctx.out.join("guest");
+    }
+    pack::check_ikernel_guest(&source).map_err(|e| match e {
+        pack::Stop::Failed(s) | pack::Stop::Refused(s) => s,
+    })?;
+    let dest = out.join(pack::IKERNEL_GUEST);
+    for (name, mode) in pack::ikernel_guest_files() {
+        copy_into_place(&source.join(name), &dest.join(name), mode)?;
+        println!("build ikernel: {}", dest.join(name).display());
+    }
+    Ok(())
+}
+
 pub(crate) fn stage_runtime_from_dir(root: &Path, ikernel_dir: &Path, out: &Path) -> Result<()> {
     for bin in ["ikernel", "ikernel-gpuhost"] {
         let src = ikernel_dir.join("bin").join(bin);
@@ -806,7 +839,8 @@ pub(crate) fn stage_runtime_from_dir(root: &Path, ikernel_dir: &Path, out: &Path
         stage(&src, &dest)?;
         println!("build ikernel: {}", dest.display());
     }
-    stage_gpu_stack_from_dir(root, ikernel_dir, out)
+    stage_gpu_stack_from_dir(root, ikernel_dir, out)?;
+    stage_native_guest(root, ikernel_dir, out)
 }
 
 pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
@@ -819,7 +853,7 @@ pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
         jobs()?,
         None,
         vec![GpuPart::Lib, GpuPart::Driver, GpuPart::Bundle],
-        vec![GuestPart::Netbench],
+        runtime_guest_parts(),
         false,
     );
     for bin in ["ikernel", "ikernel-gpuhost"] {
@@ -1121,6 +1155,26 @@ pub fn main(args: Args, root: &Path) -> i32 {
 }
 
 #[cfg(test)]
+pub(crate) fn write_test_guest(guest: &Path) {
+    for (name, id, kind, marker) in [
+        ("Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio", "dev.idroid.audio", 8, "audio"),
+        ("System/Library/MediaCapture/ISP.mediacapture", "ISP.mediacapture", 6, "camera"),
+        ("usr/libexec/idroid-dns", "idroid-dns", 2, oneios_phone::ikernel::DNS_UDP_MARKER),
+        ("usr/libexec/ikernel-gpsd", "com.apple.gpsd", 2, "com.apple.gpsd.ikernel"),
+    ] {
+        let path = guest.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, oneios_testkit::fixture::signed_macho(id, kind, true, marker.as_bytes()).0).unwrap();
+    }
+    fs::write(
+        guest.join("Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist"),
+        "<plist><dict><key>CFBundleIdentifier</key><string>dev.idroid.audio</string>\
+        <key>CFBundleExecutable</key><string>iDroidAudio</string></dict></plist>",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1319,6 +1373,8 @@ mod tests {
         fs::write(bundle.join("Info.plist"), "<plist/>").unwrap();
         fs::write(bundle.join("wire-version-3"), b"").unwrap();
 
+        write_test_guest(&src.join("guest"));
+        fs::write(src.join("guest/usr/libexec/test-only"), b"extraneous").unwrap();
         stage_runtime_from_dir(&dir, &src, &dst).unwrap();
         for (rel, want_mode) in [
             ("bin/ikernel", 0o755),
@@ -1331,12 +1387,27 @@ mod tests {
             ("lib/guest/reims-graphics.bundle/reims-graphics", 0o755),
             ("lib/guest/reims-graphics.bundle/Info.plist", 0o644),
             ("lib/guest/reims-graphics.bundle/wire-version-3", 0o644),
+            ("lib/guest/ikernel/24B156/usr/libexec/idroid-dns", 0o755),
+            ("lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist", 0o644),
             ("lib/LICENSES.ikernel-gpu.txt", 0o644),
         ] {
             let p = dst.join(rel);
             assert!(p.is_file(), "expected staged file {rel}");
             assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, want_mode, "{rel}");
         }
+
+        let kit = dst.join(pack::IKERNEL_GUEST);
+        assert_eq!(pack::files_of(&kit).unwrap().len(), 5);
+        assert!(!kit.join("usr/libexec/test-only").exists());
+        // The staged layout is also a valid IKERNEL_DIR on a machine without an iOS SDK.
+        let repacked = dir.join("repacked");
+        stage_runtime_from_dir(&dir, &dst, &repacked).unwrap();
+        pack::check_ikernel_guest(&repacked.join(pack::IKERNEL_GUEST)).unwrap();
+        let dns = src.join("guest/usr/libexec/idroid-dns");
+        fs::remove_file(&dns).unwrap();
+        assert!(stage_runtime_from_dir(&dir, &src, &dst).unwrap_err().contains("idroid-dns"));
+        std::os::unix::fs::symlink(kit.join("usr/libexec/idroid-dns"), &dns).unwrap();
+        assert!(stage_runtime_from_dir(&dir, &src, &dst).unwrap_err().contains("idroid-dns"));
 
         // Existing stage files must never mask a partial rebuild.
         for (source, _) in gpu_files() {

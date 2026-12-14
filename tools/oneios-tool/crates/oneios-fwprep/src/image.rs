@@ -999,6 +999,23 @@ impl ReadAt for ArchiveReader {
 }
 
 impl Image {
+    /// Open a staged, decrypted APFS volume. Never probe for an AEA archive, look
+    /// up its key or create a key file beside the owner's read-only input.
+    pub(crate) fn open_plain(path: &Path) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(path_err("open", path))?;
+        let meta = file.metadata().map_err(path_err("stat", path))?;
+        if !meta.is_file() {
+            return Err(errorf!("{}: expected a regular APFS image file", path.display()));
+        }
+        let mut image = Self { path: path.to_owned(), source: Arc::new(file), size: meta.len(), volume: None };
+        image.volume = Some(image.with_cached_volume()?);
+        Ok(image)
+    }
+
     pub fn reader(&self) -> Result<ApfsReader> {
         let meta = match &self.volume {
             Some(m) => m.clone(),
@@ -1745,6 +1762,40 @@ mod tests {
         }
 
         img
+    }
+
+    #[test]
+    fn staged_v54_opens_both_plain_images_before_extracting() {
+        let _umask_lock = crate::util::testutil::lock_umask();
+        let tmp = TempDir::new();
+        let stage = tmp.path().canonicalize().unwrap();
+        let root = stage.join("root");
+        let image = stage.join("image");
+        let tree = stage.join("DeviceTree");
+        let ikernel = stage.join("ikernel");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&image).unwrap();
+        fs::write(&tree, b"short").unwrap();
+        fs::write(&ikernel, []).unwrap();
+        let raw = build_test_apfs_image();
+        fs::write(image.join("os.img"), &raw).unwrap();
+        fs::write(image.join("systemos.img"), b"AEA1").unwrap();
+        let install = || crate::install::install_v54_image(&image, &tree, &root, &ikernel);
+        assert!(install().unwrap_err().to_string().contains("systemos.img"));
+        assert!(fs::read_dir(&root).unwrap().next().is_none());
+        assert!(!image.join("systemos.img.key").exists());
+
+        // A leftover download must neither shadow the hosted set nor be removed.
+        let archive = image.join(crate::install::firmware_for(crate::install::PHONE_V54_DEVICE).unwrap().system_image);
+        fs::write(&archive, b"AEA1").unwrap();
+        fs::write(image.join("systemos.img"), &raw).unwrap();
+        assert!(install().unwrap_err().to_string().contains("registry"));
+        assert_eq!(fs::read(root.join("hello.txt")).unwrap(), b"hello world\n");
+        assert_eq!(fs::read(root.join("private/preboot/Cryptexes/OS/hello.txt")).unwrap(), b"hello world\n");
+        assert_eq!(fs::read(archive).unwrap(), b"AEA1");
+        assert_eq!(fs::read(image.join("os.img")).unwrap(), raw);
+        assert_eq!(fs::read(image.join("systemos.img")).unwrap(), raw);
+        assert_eq!(fs::read(tree).unwrap(), b"short");
     }
 
     #[test]

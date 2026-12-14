@@ -2560,6 +2560,21 @@ both kernel rollback files and verify them against the staged manifest.
 
 ### Native V54 update and rollback files
 
+OneOS handles ordinary updates on the next iKernel switch. `build package --with-ikernel`
+includes the signed DNS, audio, camera and GPS files under `lib/guest/ikernel/24B156/`.
+For prebuilt inputs, supply all five files from
+`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd`.
+An older prebuilt with none of them requires the guest build tools. Manual
+`sync-v54` remains available for development and optional Island controls.
+
+`oneios-tool phone --serial SERIAL ikernel prepare-v54 --check` checks the takeover
+root or the inputs for its first install. Omit `--check` to prepare a missing or empty
+default root from the staged iPhone18,2 24B156 volumes while iOS is stopped. OneOS
+runs this on the first iKernel switch. The internal `--local STAGE` form runs on
+the phone without adb. It never replaces a nonempty root or prepares a custom path.
+Allow 24 GiB free and internet access if the signed device tree is absent from
+the image build cache. See [first switch](../../docs/building.md#first-ikernel-switch-on-iphone182-24b156).
+
 `oneios-tool phone --serial SERIAL ikernel home com.apple.mobilesafari` locates one
 or more requested app IDs in the saved native Dock, pages and folders. It prints
 one-based positions, omits neighboring apps and keeps no layout file. These are
@@ -2702,6 +2717,7 @@ oneios-tool phone stage runtime DIR           # an unpacked runtime package, thr
                                               #   or `none` each; the fork's script since 53abb04, fixed here 2026-11-21)
 oneios-tool phone ikernel backup --out NEW_DIR # verified subset of installed runtime and V54 files
 oneios-tool phone ikernel update [FILE OPTIONS] # update runtime or guest-root files while iOS is stopped
+oneios-tool phone ikernel prepare-v54 [--check]   # first takeover install or read-only preflight
 oneios-tool phone ikernel sync-v54 [FILE OPTIONS] # refresh policy and optionally install guest components
 oneios-tool phone ikernel netbench [--from DIR] # Android and guest loopback with iOS stopped
 oneios-tool phone ikernel aiocheck [--from DIR] # asynchronous file I/O with iOS stopped

@@ -345,6 +345,14 @@ be written back`). At level 0 a node that cannot be written back is logged only,
 keeps `mode=takeover`, the OneOS session) runs iOS natively as Linux processes under `bin/ikernel`, with `xnuhost` as
 its session supervisor and hardware bridge ([docs/booter.md](../docs/booter.md) 2.10).
 
+The runtime's `--check` accepts a usable native root or reports that first-time
+preparation is available. Only a real switch runs the installer, before stopping
+One UI. The detached switch can spend several minutes extracting the original
+24B156 volumes. It also updates the matching V54 guest services when the
+staged runtime changes. The existing OneOS root script installs the runtime's
+switch script and reads the same preflight progress messages. The protocol
+is unchanged. See [first switch](../docs/building.md#first-ikernel-switch-on-iphone182-24b156).
+
 - **Automatic takeover mode:** `engine=ikernel` automatically drives the panel via DRM takeover at its native mode
   (`display=drm` is forced unless given; `display=shm` is refused), without SurfaceFlinger or the hosted display helper.
   The switch's session ABI (`--session-abi 1`, `--runtime`, `--image`, `--data`, `--session`, mount namespace, cgroup,

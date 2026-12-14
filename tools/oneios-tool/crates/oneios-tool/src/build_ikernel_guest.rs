@@ -2183,7 +2183,6 @@ pub(crate) fn plan_units(
                     target: target27.clone(),
                     flags: [
                         "-O1",
-                        "-g",
                         "-Wall",
                         "-Wno-unused-parameter",
                         "-bundle",
