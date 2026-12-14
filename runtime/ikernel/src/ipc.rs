@@ -3194,6 +3194,11 @@ pub fn kobject_port(kind: Kobj, data: u64) -> u32 {
     if kind == Kobj::kIoObject {
         return insert(io_object_id(data), R_SEND);
     }
+    insert(new_kobject(kind, data), R_SEND)
+}
+
+// Called with the IPC lock held. The caller inserts the initial send right.
+fn new_kobject(kind: Kobj, data: u64) -> u32 {
     let id = alloc_port(Kind::kKobj);
     let p = port_ptr(id);
     // SAFETY: hold g->lock.
@@ -3205,7 +3210,7 @@ pub fn kobject_port(kind: Kobj, data: u64) -> u32 {
     if kind == Kobj::kThread || kind == Kobj::kSemaphore {
         owner_link(cur_task(), id);
     }
-    insert(id, R_SEND)
+    id
 }
 
 // Bind the backing description to the port's generation, never to a rotating
@@ -3314,24 +3319,95 @@ fn drain_fileport_cleanup(mut item: *mut FileportCleanup, local: bool) {
     }
 }
 
-/// Ends the kernel object of this task that `name` stands for (a thread, a semaphore):
-/// its port dies, and the names tasks have for it become dead names.
-pub fn kobject_destroy(name: u32) {
-    let _h = IpcHold::new();
-    let e = entry(name);
-    // SAFETY: hold g->lock.
-    let ep = unsafe {
-        if e.is_null() || (*e).dead_urefs != 0 || (*e).port == kDead {
-            return;
+/// Thread objects live until termination even when their last local name is
+/// deallocated. The key identifies the object, while the name may be reused.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ThreadPort {
+    pub name: u32,
+    pub key: u64,
+}
+
+impl ThreadPort {
+    // Both the object generation and the owner must match. A thread send right
+    // transferred to another task cannot identify one of its host workers.
+    fn owned_id(self) -> u32 {
+        let id = port_for_key(self.key);
+        if id == 0 {
+            return 0;
         }
-        let ep = (*e).port;
-        let p = port_ptr(ep);
-        if (*p).kind != Kind::kKobj || (*p).owner_task != cur_task() {
-            return;
+        let p = port_ptr(id);
+        // SAFETY: caller holds the IPC lock and port_for_key validated the slot.
+        unsafe {
+            if (*p).kind != Kind::kKobj || (*p).kobj != Kobj::kThread || (*p).owner_task != cur_task() {
+                return 0;
+            }
         }
-        ep
-    };
-    kill_port(ep, true);
+        id
+    }
+
+    fn send_key(name: u32) -> u64 {
+        let e = entry(name);
+        // SAFETY: caller holds the IPC lock. owned_id checks the slot bounds and generation.
+        unsafe {
+            if e.is_null() || (*e).dead_urefs != 0 || (*e).send_urefs == 0 {
+                return 0;
+            }
+            ((*e).port_gen as u64) << 32 | (*e).port as u64
+        }
+    }
+
+    pub fn from_name(name: u32) -> Self {
+        let _h = IpcHold::new();
+        let port = Self { name, key: Self::send_key(name) };
+        if port.owned_id() == 0 {
+            Self::default()
+        } else {
+            port
+        }
+    }
+
+    pub fn create() -> Self {
+        Self::default().copy_send()
+    }
+
+    /// Each thread_self trap hands out another send right. A worker upcall only
+    /// needs to restore a missing one, otherwise every park would leak a reference.
+    pub fn copy_send(self) -> Self {
+        self.ensure(true)
+    }
+
+    pub fn restore(self) -> Self {
+        self.ensure(false)
+    }
+
+    fn ensure(self, copy: bool) -> Self {
+        let _h = IpcHold::new();
+        let mut id = self.owned_id();
+        if id == 0 {
+            id = new_kobject(Kobj::kThread, 0);
+        } else {
+            if !copy && Self::send_key(self.name) == self.key {
+                return self;
+            }
+            // SAFETY: the validated thread port is live under the IPC lock.
+            unsafe { (*port_ptr(id)).srights += 1 };
+        }
+        Self { name: insert(id, R_SEND), key: port_key(id) }
+    }
+
+    pub fn terminate(self, release_name: u32) {
+        let _h = IpcHold::new();
+        let id = self.owned_id();
+        if id != 0 {
+            // A stale pthread TSD slot can name another thread or even a
+            // semaphore by now. Only consume the exiting thread's own right.
+            let release = Self::send_key(release_name) == self.key;
+            kill_port(id, true);
+            if release {
+                port_deallocate_locked(release_name, None);
+            }
+        }
+    }
 }
 
 // IOSurfaces can outlive both the producing task and its name for a shared GPU
@@ -3881,9 +3957,10 @@ fn port_deallocate_checked(name: u32, key: Option<u64>) -> c_int {
         return 0;
     }
     let _h = IpcHold::new();
-    if name == 0 || name == kDead {
-        return 0;
-    }
+    port_deallocate_locked(name, key)
+}
+
+fn port_deallocate_locked(name: u32, key: Option<u64>) -> c_int {
     let e = entry(name);
     if e.is_null() {
         return 15;
@@ -4940,6 +5017,149 @@ pub fn mk_timer_cancel(name: u32, result_time: &mut u64) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn thread_self(th: &mut crate::signals::ThreadHost) -> u32 {
+        let mut ctx = crate::trap::Ctx { th, uc: ptr::null_mut() };
+        crate::mach::mach(&mut ctx, crate::gen::M_thread_self_trap, &[0; 9]) as u32
+    }
+
+    #[test]
+    fn thread_self_restores_the_same_object_after_the_last_local_right_is_released() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        // SAFETY: zero is the initial unbound state of a new thread block.
+        let mut th = unsafe { core::mem::zeroed() };
+        let first = thread_self(&mut th);
+        let key = object_key(first);
+        assert_eq!(port_deallocate(first), 0);
+        let restored = thread_self(&mut th);
+        assert_eq!(object_key(restored), key);
+        assert_eq!(thread_self(&mut th), restored);
+        let mut refs = 0;
+        assert_eq!(port_get_refs(current_task(), restored, 0, &mut refs), 0);
+        assert_eq!(refs, 2);
+    }
+
+    #[test]
+    fn thread_self_cannot_adopt_foreign_rights_or_retire_a_reused_name() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let parent = cur_task();
+        let child = task_create_for_spawn(2, parent);
+        assert!(child >= 0);
+        let port = ThreadPort::create();
+        let foreign = {
+            let _h = IpcHold::new();
+            let mut id = 0;
+            let mut right = R_NONE;
+            assert!(copyin(port.name, 19, &mut id, &mut right));
+            insert_in(child, id, right)
+        };
+        become_task(child);
+        assert_eq!(ThreadPort::from_name(foreign), ThreadPort::default());
+        let local = port.restore();
+        assert_ne!(local.key, port.key);
+        port.terminate(foreign);
+        assert_eq!(kobject_of(foreign, None), Kobj::kThread);
+        local.terminate(local.name);
+        become_task(parent);
+        assert_eq!(port_deallocate(port.name), 0);
+        {
+            let _h = IpcHold::new();
+            // SAFETY: force reuse of libpthread's saved name in this task under the IPC lock.
+            unsafe { (*task_ptr(parent)).name_next = index_of(port.name) };
+        }
+        let other = ThreadPort::create();
+        assert_eq!(other.name, port.name);
+        let restored = port.restore();
+        assert_ne!(restored.name, port.name);
+        assert_eq!(restored.key, port.key);
+        restored.terminate(port.name);
+        let mut refs = 0;
+        assert_eq!(port_get_refs(parent, restored.name, 4, &mut refs), 0);
+        assert_eq!(refs, 1);
+        assert_eq!(port_get_refs(child, foreign, 4, &mut refs), 0);
+        assert_eq!(refs, 1);
+        assert_eq!(ThreadPort::from_name(other.name), other);
+        other.terminate(other.name);
+        task_destroy(child, 2);
+    }
+
+    #[test]
+    fn thread_self_ool_move_and_restore_coalesce_on_copyout() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let service = port_allocate(1);
+        assert_eq!(port_insert_right(service, service, 20), 0);
+        let port = ThreadPort::create();
+        let names = [port.name];
+        let names_addr = names.as_ptr() as u64;
+        let mut buf = [0u32; 32];
+        buf[6] = 1;
+        buf[7] = names_addr as u32;
+        buf[8] = (names_addr >> 32) as u32;
+        buf[9] = 2 << 24 | 17 << 16; // mach_msg_ool_ports_descriptor_t, MOVE_SEND
+        buf[10] = 1;
+        let out = buf.as_mut_ptr() as u64;
+        let request = MsgArgs {
+            options: 1,
+            bits: 0x80000000 | 19,
+            remote: service,
+            buf: out,
+            send_size: 44,
+            ..Default::default()
+        };
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        assert_eq!(mach_msg(&mut ctx, &request), 0);
+        assert_eq!(ThreadPort::from_name(port.name), ThreadPort::default());
+        let restored = port.restore();
+        assert_eq!(restored.key, port.key);
+        assert_eq!(receive_into(service, 0, out, 128, &mut 0), 0);
+        let mapping = buf[7] as u64 | (buf[8] as u64) << 32;
+        assert_ne!(mapping, 0);
+        assert_eq!(buf[10], 1);
+        // SAFETY: the receiver's OOL array has exactly one 32-bit Mach name.
+        let returned = unsafe { (mapping as *const u32).read_unaligned() };
+        assert_eq!(vm::deallocate(mapping, 4), 0);
+        assert_eq!(returned, restored.name);
+        let mut refs = 0;
+        assert_eq!(port_get_refs(cur_task(), returned, 0, &mut refs), 0);
+        assert_eq!(refs, 2);
+        assert_eq!(port_deallocate(returned), 0);
+        restored.terminate(restored.name);
+        assert_eq!(port_get_refs(cur_task(), returned, 4, &mut refs), 15);
+    }
+
+    #[test]
+    fn thread_self_rejects_recycled_names_even_when_the_new_right_is_another_thread() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        for other_kind in [Kobj::kThread, Kobj::kSemaphore] {
+            // SAFETY: zero is the initial unbound state of a new thread block.
+            let mut th = unsafe { core::mem::zeroed() };
+            let first = thread_self(&mut th);
+            let key = object_key(first);
+            assert_eq!(port_deallocate(first), 0);
+            {
+                let _h = IpcHold::new();
+                // SAFETY: under the IPC lock force reuse of the guest name.
+                unsafe { (*task_ptr(cur_task())).name_next = index_of(first) };
+            }
+            let other = kobject_port(other_kind, 0);
+            assert_eq!(other, first);
+            let restored = thread_self(&mut th);
+            assert_ne!(restored, other);
+            assert_eq!(object_key(restored), key);
+            let mut refs = 0;
+            assert_eq!(port_get_refs(current_task(), other, 0, &mut refs), 0);
+            assert_eq!(refs, 1);
+        }
+    }
 
     #[test]
     fn semaphore_signal_precedes_immediate_destruction() {

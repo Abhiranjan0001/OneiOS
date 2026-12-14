@@ -1116,11 +1116,12 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
     if th.is_null() {
         th = thread_prepare();
     }
-    let thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
+    guest_signals_on_exec(th);
+    let thread_port = ipc::ThreadPort::create();
     // SAFETY: th is this thread's live ThreadHost block.
     unsafe {
         (*th).host_tid = libc::gettid();
-        (*th).thread_port = thread_port;
+        (*th).set_thread_port(thread_port);
         (*th).reply_port = 0;
         // An execve's call does not return to the old image: the thread is in no call.
         (*th).in_call = null_mut();
@@ -1128,11 +1129,9 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
         (*th).suspend_count = 0;
         (*th).stopped = 0;
     }
-    guest_signals_on_exec(th);
-
     let mut lo: u64 = 0;
     let mut hi: u64 = 0;
-    let sp = loader::build_stack(&exe, path_cstr, argc, argv.cast(), envp.cast(), &mut lo, &mut hi, thread_port);
+    let sp = loader::build_stack(&exe, path_cstr, argc, argv.cast(), envp.cast(), &mut lo, &mut hi, thread_port.name);
     let mut dyld = loader::Image::default();
     let de = loader::map_dylinker(c"/usr/lib/dyld", &mut dyld);
     if de != 0 {
@@ -2196,14 +2195,14 @@ pub fn fork() -> Sys {
     trap::reset_sync_after_fork();
     let th = current_thread();
     if !th.is_null() {
-        let thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
+        guest_signals_on_fork(th);
+        let thread_port = ipc::ThreadPort::create();
         // SAFETY: th is this thread's live ThreadHost block.
         unsafe {
             (*th).host_tid = libc::gettid();
-            (*th).thread_port = thread_port;
+            (*th).set_thread_port(thread_port);
             (*th).reply_port = 0;
         }
-        guest_signals_on_fork(th);
     }
     trap::necp_reset(trap::NecpReset::Fork);
     Sys::ok2(pid as u64, 1)

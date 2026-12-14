@@ -145,13 +145,15 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
                 return 0;
             }
             // SAFETY: c.th is the calling thread's host block for the whole call.
-            let th = unsafe { &mut *th };
+            let th = unsafe { &*th };
             // XNU's thread_self_trap copies out a new send right on every call; callers balance
             // it with mach_port_deallocate(mach_task_self(), port).
-            if th.thread_port == 0 || ipc::port_mod_refs(th.thread_port, 0 /*MACH_PORT_RIGHT_SEND*/, 1) != 0 {
-                th.thread_port = ipc::kobject_port(Kobj::kThread, 0);
+            let old = th.thread_port();
+            let port = old.copy_send();
+            if port != old {
+                th.set_thread_port(port);
             }
-            th.thread_port as u64
+            port.name as u64
         }
         M_mach_reply_port => ipc::port_allocate(1) as u64,
         M_thread_get_special_reply_port => {

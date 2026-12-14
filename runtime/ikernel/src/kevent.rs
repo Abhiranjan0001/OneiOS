@@ -1957,7 +1957,7 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
         // XNU: NOTE_WL_IGNORE_ESTALE / ESTALE does not suppress NOTE_WL_END_OWNERSHIP.
         let th = current_thread();
         // SAFETY: th is this thread's block when not null.
-        if !th.is_null() && q.owner == unsafe { (*th).thread_port } {
+        if !th.is_null() && q.owner == unsafe { (*th).thread_port().name } {
             q.owner = 0;
         }
     }
@@ -2177,6 +2177,26 @@ pub fn workloop_collect(
         ilog!(kTrap, "  wl %#llx deliver ident %#llx filter %d fflags %#x", id, e.ident, e.filter as c_int, e.fflags);
     }
     n
+}
+
+/// Keep the currently served workloop bound to its worker when libpthread's
+/// Mach name changes. The IPC lock has already been released at this point.
+pub fn workloop_rebind_thread(id: u64, old: u32, new: u32) {
+    if id == 0 || id == u64::MAX || old == 0 || old == new {
+        return;
+    }
+    kev_hold!();
+    let kq = find_workloop(id, false);
+    if kq < 0 {
+        return;
+    }
+    let q = kqp(kq);
+    if q.servicing && q.servicer == old {
+        q.servicer = new;
+    }
+    if q.owner == old {
+        q.owner = new;
+    }
 }
 
 pub fn socket_waiting(fd: c_int) {
