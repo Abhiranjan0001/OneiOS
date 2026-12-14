@@ -438,6 +438,9 @@ mod main_cpp {
             } {
                 libc::exit(2);
             }
+            if !gpu_host.is_null() && identity::phone() && eq(program, c"/sbin/launchd") {
+                gpu::seed_corevideo_alignment(path::root());
+            }
             vm::reserve_all();
             install_signal_handlers();
             install_seccomp();
