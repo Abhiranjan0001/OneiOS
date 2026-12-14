@@ -129,7 +129,7 @@ struct awdl_core {
     uint8_t switch_channels_limited;
     uint16_t switch_legal_channels;
     uint8_t switch_timed_peer, switch_search_pass, switch_traffic_active, switch_data_active;
-    uint8_t switch_wildcard_only, switch_search_part;
+    uint8_t switch_wildcard_only, switch_search_part, switch_station_busy;
     uint8_t switch_discovery_active;
     uint8_t switch_data_burst[AWDL_MAX_PEERS];
     uint64_t switch_next_search, switch_discovery_until;

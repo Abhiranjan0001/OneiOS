@@ -242,12 +242,11 @@ impl WifiState {
         }
     }
 
-    fn rssi(&self) -> i32 {
-        if (-126..0).contains(&self.rssi_dbm) {
-            self.rssi_dbm
-        } else {
-            -50
-        }
+    fn rssi(&self, scanned: Option<i16>) -> i32 {
+        std::iter::once(self.rssi_dbm)
+            .chain(scanned.map(i32::from))
+            .find(|value| (-126..0).contains(value))
+            .unwrap_or(-50)
     }
 
     /// APPLE80211_IOC_STATE: 0 init/off, 1 scanning, 2 authenticating, 3 associating, 4 running.
@@ -483,6 +482,9 @@ fn scan_record(e: &ScanEntry, received_ns: u64, now_ns: u64) -> Vec<u8> {
 /// APPLE80211_IOC_CURRENT_NETWORK: the joined network's record (its scan entry's elements when the last scan has
 /// it), seen now.
 pub fn current_network_record(st: &WifiState, seen: Option<&ScanEntry>, now_ns: u64) -> Vec<u8> {
+    // A station sample may arrive after ASSOC_DONE. Only borrow measurements
+    // from this exact AP, never a same-name neighbor or the previous association.
+    let seen = seen.filter(|e| st.bssid != [0; 6] && e.bssid == st.bssid && e.ssid == st.ssid);
     let mut e = seen.cloned().unwrap_or_else(|| ScanEntry {
         bssid: st.bssid,
         ssid: st.ssid.clone(),
@@ -492,11 +494,13 @@ pub fn current_network_record(st: &WifiState, seen: Option<&ScanEntry>, now_ns: 
         ies: vec![1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c],
         ..ScanEntry::default()
     });
-    e.ssid = st.ssid.clone();
-    e.bssid = st.bssid;
-    e.freq_mhz = st.freq_mhz.min(u32::from(u16::MAX)) as u16;
-    e.rssi_dbm = st.rssi() as i16;
-    e.noise_dbm = st.noise() as i16;
+    if st.freq_mhz != 0 {
+        e.freq_mhz = st.freq_mhz.min(u32::from(u16::MAX)) as u16;
+    }
+    e.rssi_dbm = st.rssi(seen.map(|entry| entry.rssi_dbm)) as i16;
+    if st.noise_dbm < 0 {
+        e.noise_dbm = st.noise_dbm as i16;
+    }
     e.age_ms = 0;
     scan_record(&e, now_ns, now_ns)
 }
@@ -607,7 +611,7 @@ pub fn answer_get(ty: i32, st: &WifiState) -> Answer {
         IOC_RSSI if !up => Answer::Err(d::ENOENT_),
         IOC_RSSI | IOC_NOISE => {
             // {version, radios, unit (0: dBm), per chain[4], aggregate, extension per chain[4], its aggregate}
-            let v = (if ty == IOC_RSSI { st.rssi() } else { st.noise() }) as u32;
+            let v = (if ty == IOC_RSSI { st.rssi(None) } else { st.noise() }) as u32;
             Answer::Out(u32s(&[1, 1, 0, v, v, v, v, v, v, v, v, v, v]))
         }
         IOC_RSSI_BOUNDS => Answer::Out(u32s(&[1, (-90i32) as u32, (-40i32) as u32, (-80i32) as u32])),
@@ -1802,6 +1806,56 @@ mod tests {
     }
 
     #[test]
+    fn current_network_keeps_matched_measurements_until_each_station_value_arrives() {
+        let mut st = WifiState {
+            powered: true,
+            link: LINK_UP,
+            ssid: b"Cafe".to_vec(),
+            bssid: [2, 0, 0, 0, 0, 1],
+            ..WifiState::default()
+        };
+        let mut scan = ScanEntry {
+            bssid: st.bssid,
+            ssid: st.ssid.clone(),
+            freq_mhz: 5220,
+            rssi_dbm: -39,
+            noise_dbm: -92,
+            ..ScanEntry::default()
+        };
+        let reading = |state: &WifiState, entry: Option<&ScanEntry>| {
+            let record = current_network_record(state, entry, 123);
+            let signed = |at| i16::from_ne_bytes([record[at], record[at + 1]]);
+            assert_eq!(&record[28..34], &state.bssid);
+            (ne_u32_at(&record, 8), signed(22), signed(18), signed(20))
+        };
+        assert_eq!(reading(&st, Some(&scan)), (44, -39, -92, 53));
+        st.rssi_dbm = -127;
+        st.freq_mhz = 2422;
+        assert_eq!(reading(&st, Some(&scan)), (3, -39, -92, 53));
+        st.freq_mhz = 0;
+        st.rssi_dbm = -50;
+        assert_eq!(reading(&st, Some(&scan)), (44, -50, -92, 42));
+        st.freq_mhz = 2422;
+        st.rssi_dbm = -20;
+        st.noise_dbm = -94;
+        assert_eq!(reading(&st, Some(&scan)), (3, -20, -94, 74));
+
+        st.freq_mhz = 0;
+        st.rssi_dbm = 0;
+        st.noise_dbm = 0;
+        let bare = reading(&st, None);
+        scan.bssid[5] = 2;
+        assert_eq!(reading(&st, Some(&scan)), bare);
+        scan.bssid = st.bssid;
+        scan.ssid = b"Other".to_vec();
+        assert_eq!(reading(&st, Some(&scan)), bare);
+        scan.ssid = st.ssid.clone();
+        scan.bssid = [0; 6];
+        st.bssid = [0; 6];
+        assert_eq!(reading(&st, Some(&scan)), bare);
+    }
+
+    #[test]
     fn association_requests_parse_both_layouts_and_refused_sets_match_hosted() {
         let mut req = vec![0u8; ASSOC_REQUEST27_LEN as usize];
         req[0..4].copy_from_slice(&1u32.to_ne_bytes());
@@ -1957,7 +2011,10 @@ mod tests {
     fn mdns_event_callback_does_not_hold_the_resolver_lock_waiting_for_a_second_event() {
         let mut fd = [-1; 2];
         // SAFETY: private pair owned by the two OwnedFds below.
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fd.as_mut_ptr()) }, 0);
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fd.as_mut_ptr()) },
+            0
+        );
         // SAFETY: each descriptor was just created and is moved once.
         let [reader, peer] = fd.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
         let fd = reader.as_raw_fd();
@@ -1974,6 +2031,9 @@ mod tests {
             assert_eq!(buf[..24], [7; 24]);
             assert_eq!(libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0), -1);
             assert_eq!(crate::sys::errno(), libc::EAGAIN);
+            // A concurrent fork can briefly retain the peer even with
+            // CLOEXEC. End the stream explicitly before checking EOF.
+            assert_eq!(libc::shutdown(peer.as_raw_fd(), libc::SHUT_WR), 0);
             drop(peer);
             assert_eq!(libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0), 0);
         }

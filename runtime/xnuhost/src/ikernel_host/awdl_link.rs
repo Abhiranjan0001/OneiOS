@@ -2,8 +2,11 @@
 //! Native AWDL uses a Linux Ethernet TAP and the same Wonder and protocol engines as hosted XNU.
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void, CStr};
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -90,8 +93,58 @@ unsafe extern "C" {
     fn oneios_native_awdl_done(core: *mut c_void, token: u16, outcome: i32, now: u64);
 }
 
+// The station belongs to the native network namespace. Its netdev counters
+// cover both directions without touching each packet or waking another thread.
+struct StationLoad {
+    directory: PathBuf,
+    counters: Option<(File, File)>,
+    previous: Option<(u64, u64, u64)>,
+}
+
+impl StationLoad {
+    fn reset(&mut self) {
+        self.counters = None;
+        self.previous = None;
+    }
+
+    fn read_bytes(file: &File) -> Option<u64> {
+        let mut buf = [0u8; 32];
+        let size = file.read_at(&mut buf, 0).ok()?;
+        std::str::from_utf8(&buf[..size]).ok()?.strip_suffix('\n')?.parse().ok()
+    }
+
+    fn sample(&mut self) -> Option<(u64, u64)> {
+        if self.counters.is_none() {
+            let rx = File::open(self.directory.join("rx_bytes")).ok()?;
+            let tx = File::open(self.directory.join("tx_bytes")).ok()?;
+            self.counters = Some((rx, tx));
+        }
+        let (rx, tx) = self.counters.as_ref()?;
+        Some((Self::read_bytes(rx)?, Self::read_bytes(tx)?))
+    }
+
+    fn busy(&mut self, now_us: u64) -> bool {
+        let Some((rx, tx)) = self.sample() else {
+            self.reset();
+            return false;
+        };
+        let Some((then, old_rx, old_tx)) = self.previous.replace((now_us, rx, tx)) else {
+            return false;
+        };
+        // The nominal interval is 1.049 s. Discard partial or stale samples
+        // after an interrupted search and any reset of either counter.
+        let elapsed = now_us.saturating_sub(then);
+        if !(500_000..=2_000_000).contains(&elapsed) || rx < old_rx || tx < old_tx {
+            return false;
+        }
+        // 2 Mbit/s across the station is one byte per four microseconds.
+        (rx - old_rx).saturating_add(tx - old_tx) >= elapsed.div_ceil(4)
+    }
+}
+
 struct Radio {
     wonder: AwdlSession<PhoneWonder>,
+    load: StationLoad,
     tap: AwdlTap,
     mac: [u8; 6],
     infra: u16,
@@ -124,8 +177,16 @@ unsafe extern "C" fn native_awdl_radio_start(ctx: *mut Radio, air: *mut u8) -> i
 unsafe extern "C" fn native_awdl_radio_stop(ctx: *mut Radio) {
     let radio = unsafe { &mut *ctx };
     radio.wonder.disable();
+    radio.load.reset();
     radio.coex.awdl_active.store(false, Ordering::Release);
     radio.completions.clear();
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn native_awdl_station_busy(ctx: *mut Radio, now_us: u64) -> i32 {
+    // SAFETY: The timer calls synchronously on the worker with its live radio exclusively borrowed.
+    let radio = unsafe { &mut *ctx };
+    i32::from(radio.load.busy(now_us))
 }
 
 #[unsafe(no_mangle)]
@@ -289,6 +350,7 @@ impl Worker {
         }
         if self.radio.infra != freq {
             self.radio.infra = freq;
+            self.radio.load.reset();
             if let Some(core) = self.core {
                 unsafe { oneios_native_awdl_infra(core.as_ptr(), freq, self.now()) };
             }
@@ -485,6 +547,11 @@ impl AwdlLink {
         let listener = listen_seqpacket(&path)?;
         let radio = Box::new(Radio {
             wonder,
+            load: StationLoad {
+                directory: PathBuf::from(format!("/sys/class/net/{station}/statistics")),
+                counters: None,
+                previous: None,
+            },
             tap,
             mac,
             infra: 0,
@@ -710,6 +777,42 @@ fn subscribe(fd: RawFd, seq: &[u8], peers: &BTreeMap<[u8; 6], (u16, i8)>) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn awdl_station_transfer_uses_counter_deltas_and_recovers_from_resets() {
+        let directory = std::env::temp_dir().join(format!("oneios-awdl-load-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let rx = directory.join("rx_bytes");
+        let tx = directory.join("tx_bytes");
+        let mut load = StationLoad { directory, counters: None, previous: None };
+        assert!(!load.busy(0));
+        std::fs::write(&rx, "5000000000\n").unwrap();
+        std::fs::write(&tx, "100000\n").unwrap();
+        assert!(!load.busy(1_000_000));
+        std::fs::write(&rx, "5000262144\n").unwrap();
+        assert!(load.busy(2_048_576));
+        assert!(!load.busy(3_048_576));
+        std::fs::write(&tx, "349999\n").unwrap();
+        assert!(!load.busy(4_048_576));
+        std::fs::write(&tx, "600000\n").unwrap();
+        assert!(load.busy(5_048_576));
+        std::fs::write(&rx, "0\n").unwrap();
+        std::fs::write(&tx, "900000\n").unwrap();
+        assert!(!load.busy(6_048_576));
+        std::fs::write(&rx, "4000000\n").unwrap();
+        assert!(!load.busy(11_048_576));
+        std::fs::write(&rx, "incomplete").unwrap();
+        assert!(!load.busy(12_048_576));
+        std::fs::write(&rx, "5000000\n").unwrap();
+        assert!(!load.busy(13_048_576));
+        std::fs::write(&rx, "5130000\n").unwrap();
+        std::fs::write(&tx, "1030000\n").unwrap();
+        assert!(load.busy(14_048_576));
+        load.reset();
+        std::fs::write(&rx, "6000000\n").unwrap();
+        assert!(!load.busy(15_048_576));
+        std::fs::remove_dir_all(load.directory).unwrap();
+    }
 
     #[test]
     fn peer_route_retries_before_publication_and_cancels_on_loss() {

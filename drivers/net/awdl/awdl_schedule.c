@@ -104,6 +104,7 @@ static void reset_search(struct awdl_core *c, uint64_t now)
 {
     c->switch_search_pass = 0;
     c->switch_search_part = 0;
+    c->switch_station_busy = 0;
     c->switch_next_search = now + SWITCH_AWDL_SEARCH_US;
 }
 
@@ -229,8 +230,17 @@ static void search_sequence(struct awdl_core *c, struct awdl_chan home)
     const struct awdl_chan listen = {channel, awdl_opclass_20mhz(channel)};
     // The usual four slots are offset + {0,4,8,12}. Split passes alternate the
     // two pairs eight slots apart, retaining every phase on each legal channel.
-    const unsigned step = c->switch_search_part ? 8u : 4u;
-    const unsigned offset = (c->switch_search_pass / count) % 4u + (c->switch_search_part == 2 ? 4u : 0u);
+    const unsigned round = c->switch_search_pass / count;
+    unsigned step = c->switch_search_part ? 8u : 4u;
+    unsigned offset = round % 4u + (c->switch_search_part == 2 ? 4u : 0u);
+    // During a station transfer, native wildcard discovery visits one slot of
+    // each pair. The next four rounds visit the complementary slots. Busy and
+    // idle passes share a clock, so changes of load cannot starve a phase.
+    if (c->switch_search_part && c->switch_station_busy) {
+        step = AWDL_SEQ_SLOTS;
+        if (round & 4u)
+            offset += 8u;
+    }
     for (unsigned i = 0; i < AWDL_SEQ_SLOTS; ++i)
         c->cfg.seq[i] = !c->infra_mhz || i % step == offset ? listen : home;
 }

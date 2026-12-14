@@ -19,6 +19,7 @@ struct native_awdl {
 
 extern int native_awdl_radio_start(void *, uint8_t [6]);
 extern void native_awdl_radio_stop(void *);
+extern int native_awdl_station_busy(void *, uint64_t);
 extern void native_awdl_tune(void *, uint16_t, uint32_t);
 extern void native_awdl_peer(void *, const uint8_t [6], int, int8_t);
 extern void native_awdl_event(void *, uint32_t, const void *, uint32_t);
@@ -148,6 +149,10 @@ void oneios_native_awdl_infra(struct native_awdl *a, uint16_t freq, uint64_t now
 uint64_t oneios_native_awdl_timer(struct native_awdl *a, uint64_t now)
 {
     a->now = now;
+    // A split wildcard search already wakes at each sequence boundary. Sample
+    // only then, before the shared scheduler builds and advertises the next part.
+    if (a->core.switch_search_part && now >= awdl_sched_next(&a->core))
+        a->core.switch_station_busy = native_awdl_station_busy(a->ctx, now) != 0;
     // A pass boundary or peer timeout can change the current slot. TX already
     // tunes synchronously. For listening, follow the newly installed sequence.
     uint64_t deadline = awdl_core_timer(&a->core, now);

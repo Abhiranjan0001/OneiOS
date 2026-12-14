@@ -2836,6 +2836,11 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   initial address request fails, the radio worker retries after 500 ms with exponential backoff
   up to 15 seconds. Link loss or power-off cancels the deadline. No second supplicant join is
   sent. Normal lease renewal and rebinding use the acknowledged T1 and T2 deadlines.
+  [Temporary AP selection](port-handoff/boot41-bssid.md) lasts only through association.
+  A protected network with a fresh, strong 5 GHz candidate can use it for an automatic join.
+  The worker releases the selection before DHCP so roaming remains possible.
+  On eligible links [idle AWDL discovery](port-handoff/boot42-awdl.md) reduces
+  off-channel visits during a station transfer. Peer activity restores full discovery.
   The [native resolver](port-handoff/native-dns.md) uses an explicit `IDROID_RESOLV_CONF` or
   the atomically published takeover file. The file contains up to four distinct resolvers from
   the primary network. Offline it contains only a comment.
