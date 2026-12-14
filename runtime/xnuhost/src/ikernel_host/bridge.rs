@@ -42,7 +42,7 @@ use super::panel::Panel;
 use super::pen_link::{PenConfig, PenMode, PenReader};
 use super::scanout_link::ScanoutReceiver;
 use super::sensors::{Rates, Sensors};
-use super::thermal_link::{Environment, ThermalAlsLink, ThermalConfig};
+use super::thermal_link::{AlsCallback, Environment, ThermalAlsLink, ThermalConfig};
 use super::touch::{Reader, WakePolicy};
 use super::unixlink::{self, Watch};
 use super::wire::{self, TorchRequest, TorchStatus};
@@ -422,7 +422,7 @@ impl Bridge {
                 if let Some(srv) = weak.upgrade() {
                     srv.notify_als_channels(mlx, clear, ir);
                 }
-            }) as Arc<dyn Fn(u32, u32, u32) + Send + Sync>
+            }) as AlsCallback
         });
         let tcfg = ThermalConfig {
             pressure_file: (!self.paths.thermal_level_file.is_empty()).then(|| self.paths.thermal_level_file.clone()),

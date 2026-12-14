@@ -1075,11 +1075,11 @@ impl LeaseTimer {
 
 fn ip_checksum(data: &[u8]) -> u16 {
     let mut sum = 0u32;
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for &chunk in chunks {
+        sum += u32::from(u16::from_be_bytes(chunk));
     }
-    if let Some(&last) = chunks.remainder().first() {
+    if let Some(&last) = remainder.first() {
         sum += u32::from(last) << 8;
     }
     while sum > 0xffff {
@@ -1218,9 +1218,7 @@ fn parse_bootp(bootp: &[u8], expected_xid: u32, expected_mac: [u8; 6]) -> Option
             1 if olen == 4 => netmask = Ipv4Addr::new(data[0], data[1], data[2], data[3]),
             3 if olen >= 4 => router = Some(Ipv4Addr::new(data[0], data[1], data[2], data[3])),
             6 if olen >= 4 => {
-                for chunk in data.chunks_exact(4) {
-                    dns.push(Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]));
-                }
+                dns.extend(data.as_chunks::<4>().0.iter().copied().map(Ipv4Addr::from));
             }
             _ => {}
         }

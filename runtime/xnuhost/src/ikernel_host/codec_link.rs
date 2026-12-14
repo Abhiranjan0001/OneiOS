@@ -475,6 +475,7 @@ impl Pool {
     /// Caller ensures no concurrent writer modifies `[offset, offset + len)`.
     unsafe fn slice_ro(&self, offset: u64, len: usize) -> Option<&[u8]> {
         let end = offset.checked_add(len as u64)?;
+        // SAFETY: The checked range lies in the live pool mapping and the caller excludes concurrent writers.
         (end <= self.size).then(|| unsafe { std::slice::from_raw_parts(self.base.add(offset as usize), len) })
     }
 
@@ -485,6 +486,7 @@ impl Pool {
     #[allow(clippy::mut_from_ref)]
     unsafe fn slice_rw(&self, offset: u64, len: usize) -> Option<&mut [u8]> {
         let end = offset.checked_add(len as u64)?;
+        // SAFETY: The checked range lies in the live pool mapping and the caller grants exclusive access to it.
         (end <= self.size).then(|| unsafe { std::slice::from_raw_parts_mut(self.base.add(offset as usize), len) })
     }
 
@@ -773,18 +775,19 @@ impl CodecServer {
             }
         };
         let mem = pool.mem()?;
-        let (backend, enc_backend, helper): (
-            Arc<dyn DecodeBackend>,
-            Option<Arc<dyn Backend>>,
-            Option<Arc<HelperBackend>>,
-        ) = if cfg.sim {
-            (Arc::new(StubDecodeBackend::new(mem)), Some(Arc::new(StubBackend)), None)
+        if cfg.sim {
+            Self::start_with_backends(
+                cfg,
+                pool,
+                Arc::new(StubDecodeBackend::new(mem)),
+                Some(Arc::new(StubBackend)),
+                None,
+            )
         } else {
             let helper = HelperBackend::new(&cfg.helper);
             helper.set_pool(pool.fd.as_raw_fd(), 0, pool.size);
-            (helper.clone() as Arc<dyn DecodeBackend>, Some(helper.clone() as Arc<dyn Backend>), Some(helper))
-        };
-        Self::start_with_backends(cfg, pool, backend, enc_backend, helper)
+            Self::start_with_backends(cfg, pool, helper.clone(), Some(helper.clone()), Some(helper))
+        }
     }
 
     /// Starts the server over the stand-in decode and encode backends (host tests).

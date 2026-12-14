@@ -732,10 +732,10 @@ const K: [u32; 64] = [
     0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
     0xc67178f2,
 ];
-fn compress(state: &mut [u32; 8], block: &[u8]) {
+fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
-        *word = u32::from_be_bytes(bytes.try_into().unwrap());
+    for (word, &bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(bytes);
     }
     for i in 16..64 {
         let x = w[i - 15];
@@ -766,11 +766,11 @@ impl<'a> ShaPrefix<'a> {
     fn new(data: &'a [u8]) -> Self {
         let mut state =
             [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-        let mut blocks = data.chunks_exact(64);
-        for block in &mut blocks {
+        let (blocks, tail) = data.as_chunks::<64>();
+        for block in blocks {
             compress(&mut state, block);
         }
-        Self { state, tail: blocks.remainder(), len: data.len() }
+        Self { state, tail, len: data.len() }
     }
     fn finish(&self, decimal: &[u8]) -> [u32; 8] {
         let mut state = self.state;
@@ -781,7 +781,7 @@ impl<'a> ShaPrefix<'a> {
         pad[n] = 0x80;
         let end = if n < 56 { 64 } else { 128 };
         pad[end - 8..end].copy_from_slice(&(((self.len + decimal.len()) as u64) * 8).to_be_bytes());
-        for block in pad[..end].chunks_exact(64) {
+        for block in pad[..end].as_chunks::<64>().0 {
             compress(&mut state, block);
         }
         state
@@ -1446,9 +1446,9 @@ mod tests {
         let parent_events = owned_fd(unsafe { libc::inotify_init1(libc::IN_CLOEXEC) }).unwrap();
         let parent_cpath = CString::new(parent_dir.as_os_str().as_bytes()).unwrap();
         // SAFETY: valid inotify fd and live NUL-terminated path.
-        assert!(
-            unsafe { libc::inotify_add_watch(parent_events.as_raw_fd(), parent_cpath.as_ptr(), libc::IN_CREATE) } >= 0
-        );
+        let watch =
+            unsafe { libc::inotify_add_watch(parent_events.as_raw_fd(), parent_cpath.as_ptr(), libc::IN_CREATE) };
+        assert!(watch >= 0);
 
         fs::remove_dir_all(&run_dir).unwrap();
 
@@ -1465,9 +1465,9 @@ mod tests {
         let publish_events = owned_fd(unsafe { libc::inotify_init1(libc::IN_CLOEXEC) }).unwrap();
         let run_cpath = CString::new(run_dir.as_os_str().as_bytes()).unwrap();
         // SAFETY: valid inotify fd and live NUL-terminated path.
-        assert!(
-            unsafe { libc::inotify_add_watch(publish_events.as_raw_fd(), run_cpath.as_ptr(), libc::IN_MOVED_TO) } >= 0
-        );
+        let watch =
+            unsafe { libc::inotify_add_watch(publish_events.as_raw_fd(), run_cpath.as_ptr(), libc::IN_MOVED_TO) };
+        assert!(watch >= 0);
         let telemetry = run_dir.join("telemetry.json");
         if !telemetry.is_file() {
             let mut pfd = libc::pollfd { fd: publish_events.as_raw_fd(), events: libc::POLLIN, revents: 0 };

@@ -305,6 +305,8 @@ struct State {
     busy_extensions: u64,
 }
 
+type DisplayPowerHook = Box<dyn Fn(bool) + Send + Sync>;
+
 struct Inner {
     floors: FloorProfile,
     hold_ns: u64,
@@ -316,7 +318,7 @@ struct Inner {
     sysfs_lock: Mutex<()>,
     /// Optional display-power listener (wired by `ScanoutReceiver::start_drm` so `IDPW` lock/unlock blanks and resumes
     /// KMS scanout cleanly without stale pre-lock frame flashes).
-    display_power_hook: Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>,
+    display_power_hook: Mutex<Option<DisplayPowerHook>>,
     /// Optional control-link telemetry reporter for thermal-tier and write-error events.
     control: Mutex<Option<ControlReporter>>,
     last_touch_wake_ns: AtomicU64,
@@ -855,7 +857,7 @@ impl KgslBoost {
     }
 
     /// Registers a listener invoked on `IDPW` display power changes (`false` = lock/off, `true` = unlock/on).
-    pub fn set_display_power_hook(&self, hook: Box<dyn Fn(bool) + Send + Sync>) {
+    pub fn set_display_power_hook(&self, hook: DisplayPowerHook) {
         *self.inner.display_power_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
@@ -1600,10 +1602,13 @@ mod tests {
         assert_eq!(*events.lock().unwrap(), vec![false, true]);
     }
 
+    type MockThreads = Arc<Mutex<Vec<ThreadSched>>>;
+    type ClampWrites = Arc<Mutex<Vec<(i32, u32)>>>;
+
     /// A kernel of threads for UiClamp: (tid, policy, nice, uclamp.min), plus an errno to answer every set with.
     struct MockSched {
-        threads: Arc<Mutex<Vec<ThreadSched>>>,
-        sets: Arc<Mutex<Vec<(i32, u32)>>>,
+        threads: MockThreads,
+        sets: ClampWrites,
         refuse: Option<i32>,
     }
 
@@ -1643,10 +1648,7 @@ mod tests {
         }
     }
 
-    fn mock_ui(
-        threads: Vec<ThreadSched>,
-        refuse: Option<i32>,
-    ) -> (UiClamp, Arc<Mutex<Vec<ThreadSched>>>, Arc<Mutex<Vec<(i32, u32)>>>) {
+    fn mock_ui(threads: Vec<ThreadSched>, refuse: Option<i32>) -> (UiClamp, MockThreads, ClampWrites) {
         let threads = Arc::new(Mutex::new(threads));
         let sets = Arc::new(Mutex::new(Vec::new()));
         let ui = UiClamp::with_ops(Box::new(MockSched { threads: threads.clone(), sets: sets.clone(), refuse }));
@@ -1714,7 +1716,7 @@ mod tests {
 
     #[test]
     fn floor_changes_do_not_wait_for_the_thread_walk_or_unclamp() {
-        struct OrderedSysfs(Arc<Mutex<Vec<ThreadSched>>>);
+        struct OrderedSysfs(MockThreads);
         impl Sysfs for OrderedSysfs {
             fn poke_touch_wake(&self) {}
             fn write_min_pwrlevel(&self, idx: usize) -> bool {

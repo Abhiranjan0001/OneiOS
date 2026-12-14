@@ -233,6 +233,7 @@ fn decode_extended_command(opcode: u8, payload: &[u8]) -> Option<GuestCommand> {
 
 fn bind_stream(path: &str) -> io::Result<OwnedFd> {
     let cpath = CString::new(path).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: sockaddr_un contains only an integer family and a byte array, both valid when zeroed.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     let bytes = cpath.as_bytes_with_nul();
@@ -479,7 +480,7 @@ pub fn select_camera_for_role(primary_role: u32, cameras: &[OcCamera]) -> Option
     let (role, req_w, req_h, orientation) = match chosen {
         Some(c) => {
             let (w, h) = if c.max_width >= 2 && c.max_height >= 2 {
-                (c.max_width.min(DEFAULT_W).max(320) & !1, c.max_height.min(DEFAULT_H).max(240) & !1)
+                (c.max_width.clamp(320, DEFAULT_W) & !1, c.max_height.clamp(240, DEFAULT_H) & !1)
             } else {
                 (DEFAULT_W, DEFAULT_H)
             };
@@ -600,15 +601,14 @@ fn parallel_rows(dst: &mut [u8], rows: usize, row_bytes: usize, fill_strip: &(im
 }
 
 /// Packs and optionally rotates (`0`, `90`, `180`, `270` degrees clockwise) an NV12 frame (possibly row-padded with
-/// `stride > width`) into iDroid's tightly packed wire packet:
+/// `stride > width`) from source dimensions `(width, height)` into iDroid's tightly packed wire packet:
 /// `[tag: u8, ts_ns: u64 LE, Y (out_w * out_h), UV (out_w * out_h / 2)]`.
 /// Preserves Cb/Cr byte order in UV pairs under all rotations and executes multi-threaded row-strip transforms for
 /// full frames.
 pub fn pack_nv12_rotated(
     tag: u8,
     ts_ns: u64,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
     stride: u32,
     rotation: u32,
     src: &[u8],
@@ -682,7 +682,7 @@ pub fn pack_nv12_rotated(
             parallel_rows(dst_uv, cw, h, &|start_dcy, strip| {
                 for (local_dcy, dst_row) in strip.chunks_exact_mut(h).enumerate() {
                     let scx = start_dcy + local_dcy;
-                    for (dcx, pair) in dst_row.chunks_exact_mut(2).enumerate() {
+                    for (dcx, pair) in dst_row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                         let scy = ch - 1 - dcx;
                         let off = scy * s + scx * 2;
                         pair[0] = src_uv[off];
@@ -704,7 +704,7 @@ pub fn pack_nv12_rotated(
             parallel_rows(dst_uv, cw, h, &|start_dcy, strip| {
                 for (local_dcy, dst_row) in strip.chunks_exact_mut(h).enumerate() {
                     let scx = cw - 1 - (start_dcy + local_dcy);
-                    for (dcx, pair) in dst_row.chunks_exact_mut(2).enumerate() {
+                    for (dcx, pair) in dst_row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                         let off = dcx * s + scx * 2;
                         pair[0] = src_uv[off];
                         pair[1] = src_uv[off + 1];
@@ -736,7 +736,7 @@ pub fn pack_nv12_rotated_resized(
 ) -> bool {
     let rot = (rotation / 90 * 90) % 360;
     if rotated_dimensions(src_w, src_h, rot) == (dst_w, dst_h) {
-        return pack_nv12_rotated(tag, ts_ns, src_w, src_h, stride, rot, src, out);
+        return pack_nv12_rotated(tag, ts_ns, (src_w, src_h), stride, rot, src, out);
     }
     let (sw, sh, s) = (src_w as usize, src_h as usize, stride as usize);
     let (dw, dh) = (dst_w as usize, dst_h as usize);
@@ -781,7 +781,7 @@ pub fn pack_nv12_rotated_resized(
         for (local_dcy, dst_row) in strip.chunks_exact_mut(dw).enumerate() {
             let dcy = start_dcy + local_dcy;
             let rcy = (dcy * rot_ch / dst_ch).min(rot_ch - 1);
-            for (dcx, pair) in dst_row.chunks_exact_mut(2).enumerate() {
+            for (dcx, pair) in dst_row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let rcx = (dcx * rot_cw / dst_cw).min(rot_cw - 1);
                 let (scx, scy) = match rot {
                     180 => (src_cw_max - rcx, src_ch_max - rcy),
@@ -809,7 +809,7 @@ pub fn pack_nv12_packet(
     src: &[u8],
     out: &mut Vec<u8>,
 ) -> bool {
-    pack_nv12_rotated(tag, ts_ns, width, height, stride, 0, src, out)
+    pack_nv12_rotated(tag, ts_ns, (width, height), stride, 0, src, out)
 }
 
 type HelperFactory = Box<dyn Fn() -> Option<Camera> + Send + 'static>;
@@ -1648,6 +1648,8 @@ fn stream_peer(
 mod tests {
     use super::*;
     use onecamera::proto::OC_ROLE_ULTRAWIDE;
+    use std::os::fd::AsFd;
+    use xh_core::fd::{poll_one, recv_with_fds};
 
     #[test]
     fn pack_nv12_strips_row_padding() {
@@ -1681,7 +1683,7 @@ mod tests {
         // 4x2 NV12: Y rows [1,2,3,4], [5,6,7,8]; UV row [(10,20), (30,40)].
         let src = [1u8, 2, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40];
         let mut out = Vec::new();
-        assert!(pack_nv12_rotated(0, 99, 4, 2, 4, 180, &src, &mut out));
+        assert!(pack_nv12_rotated(0, 99, (4, 2), 4, 180, &src, &mut out));
         assert_eq!(out[0], 0);
         assert_eq!(u64::from_le_bytes(out[1..9].try_into().unwrap()), 99);
         // Y reversed: [8,7,6,5], [4,3,2,1]; UV pairs reversed without swapping U/V: [(30,40), (10,20)].
@@ -1693,14 +1695,14 @@ mod tests {
         // 4x2 NV12 -> rotated 90 or 270 gives 2x4 NV12 (UV is 1 pair x 2 rows = 4 bytes).
         let src = [1u8, 2, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40];
         let mut out90 = Vec::new();
-        assert!(pack_nv12_rotated(1, 7, 4, 2, 4, 90, &src, &mut out90));
+        assert!(pack_nv12_rotated(1, 7, (4, 2), 4, 90, &src, &mut out90));
         // 90 deg CW: dst(dx, dy) = src(dy, 1 - dx)
         // dy=0: [5, 1], dy=1: [6, 2], dy=2: [7, 3], dy=3: [8, 4]
         // UV: dcy=0 -> (10,20), dcy=1 -> (30,40)
         assert_eq!(&out90[9..], &[5, 1, 6, 2, 7, 3, 8, 4, 10, 20, 30, 40]);
 
         let mut out270 = Vec::new();
-        assert!(pack_nv12_rotated(1, 7, 4, 2, 4, 270, &src, &mut out270));
+        assert!(pack_nv12_rotated(1, 7, (4, 2), 4, 270, &src, &mut out270));
         // 270 deg CW: dst(dx, dy) = src(3 - dy, dx)
         // dy=0: [4, 8], dy=1: [3, 7], dy=2: [2, 6], dy=3: [1, 5]
         // UV: dcy=0 -> (30,40), dcy=1 -> (10,20)
@@ -1725,7 +1727,7 @@ mod tests {
             }
         }
         let mut out = Vec::new();
-        assert!(pack_nv12_rotated(0, 1234, w as u32, h as u32, w as u32, 180, &src, &mut out));
+        assert!(pack_nv12_rotated(0, 1234, (w as u32, h as u32), w as u32, 180, &src, &mut out));
         assert_eq!(out.len(), HEADER_LEN + src.len());
         // Check corners of Y and UV after 180 deg rotation.
         assert_eq!(out[HEADER_LEN], src[(h - 1) * w + (w - 1)]);
@@ -1858,7 +1860,6 @@ mod tests {
         use onecamera::pod::Pod;
         use onecamera::proto::{Role, OC_MAX_CAMERAS};
         use onecamera::ring::CAM_RING_VERSION;
-        use std::os::fd::AsFd;
 
         let (ours, theirs) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).ok()?;
         let camera = Camera::from_socket(ours, 0)?;
@@ -1894,34 +1895,28 @@ mod tests {
             msg::send(theirs.as_fd(), &Msg { a: list.len() as u32, ..Msg::new(Kind::Cameras) }, &payload, None)
                 .expect("cameras");
 
-            loop {
-                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                let r = unsafe { libc::poll(&mut pfd, 1, -1) };
-                if r <= 0 {
-                    break;
-                }
+            while poll_one(theirs.as_fd(), libc::POLLIN, -1, false).is_ok() {
                 let mut m = Msg::default();
-                let got = unsafe {
-                    libc::recv(fd, m.as_bytes_mut().as_mut_ptr().cast(), std::mem::size_of::<Msg>(), libc::MSG_DONTWAIT)
+                let Ok(packet) = recv_with_fds(theirs.as_fd(), m.as_bytes_mut(), 0, libc::MSG_DONTWAIT) else {
+                    break;
                 };
-                if got <= 0 {
+                if packet.length == 0 {
                     break;
                 }
                 match Kind::from_wire(m.kind) {
                     Some(Kind::Start) => {
                         if hang_on_start {
                             // Simulate a helper wedged inside HalBackend::open until its socket closes.
-                            loop {
-                                let mut wait_hup = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                                let _ = unsafe { libc::poll(&mut wait_hup, 1, -1) };
-                                if (wait_hup.revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+                            while let Ok(events) = poll_one(theirs.as_fd(), libc::POLLIN, -1, false) {
+                                if (events & (libc::POLLHUP | libc::POLLERR)) != 0 {
                                     break;
                                 }
                                 let mut drain = [0u8; 64];
-                                let n = unsafe {
-                                    libc::recv(fd, drain.as_mut_ptr().cast(), drain.len(), libc::MSG_DONTWAIT)
+                                let Ok(packet) = recv_with_fds(theirs.as_fd(), &mut drain, 0, libc::MSG_DONTWAIT)
+                                else {
+                                    break;
                                 };
-                                if n <= 0 {
+                                if packet.length == 0 {
                                     break;
                                 }
                             }
@@ -2139,7 +2134,6 @@ mod tests {
         use onecamera::msg::{self, Kind, Msg};
         use onecamera::ring::CAM_RING_VERSION;
         use std::io::{Read, Write};
-        use std::os::fd::AsFd;
 
         let sock_path = format!("/tmp/oneios-cam-link-test-{}-reopen.sock", std::process::id());
         let spawns = Arc::new(AtomicU64::new(0));
@@ -2593,8 +2587,8 @@ mod tests {
 
         // Pause guest reads while 30 fps frames fill the socket send buffer, simulating software H.264 encoder stalls.
         // Wait until the next frame has begun queueing on the socket, then verify controls still process immediately.
-        let mut pfd = libc::pollfd { fd: client.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        assert!(unsafe { libc::poll(&mut pfd, 1, 2_000) } > 0);
+        let events = poll_one(client.as_fd(), libc::POLLIN, 2_000, false).unwrap();
+        assert_ne!(events & libc::POLLIN, 0);
         let mut ctrl = Vec::new();
         push_ext(&mut ctrl, OP_ZOOM, &2500u32.to_le_bytes());
         client.write_all(&ctrl).unwrap();
@@ -2656,12 +2650,8 @@ mod tests {
         wedged.read_exact(&mut hdr).unwrap();
 
         // Wait on POLLHUP without reading or preempting: the server must close `wedged` on write_stall_ms alone.
-        let mut pfd = libc::pollfd { fd: wedged.as_raw_fd(), events: libc::POLLHUP, revents: 0 };
-        let pr = unsafe { libc::poll(&mut pfd, 1, 3_000) };
-        assert!(
-            pr > 0 && (pfd.revents & libc::POLLHUP) != 0,
-            "server must close permanently wedged peer on write stall"
-        );
+        let events = poll_one(wedged.as_fd(), libc::POLLHUP, 3_000, false).unwrap();
+        assert_ne!(events & libc::POLLHUP, 0, "server must close permanently wedged peer on write stall");
 
         // Next client connects cleanly and reuses the healthy persistent helper.
         let mut second = connect_unix_client(&sock_path);
@@ -2702,10 +2692,7 @@ mod tests {
         let (dw, dh) = (96u32, 72u32);
         let mut src = vec![0u8; (sw as usize) * (sh as usize) * 3 / 2];
         src[..(sw as usize) * (sh as usize)].fill(0x42);
-        for pair in src[(sw as usize) * (sh as usize)..].chunks_exact_mut(2) {
-            pair[0] = 0x55;
-            pair[1] = 0xaa;
-        }
+        src[(sw as usize) * (sh as usize)..].as_chunks_mut::<2>().0.fill([0x55, 0xaa]);
         let mut out = Vec::new();
         assert!(pack_nv12_rotated_resized(1, 777, sw, sh, sw, 180, dw, dh, &src, &mut out));
         assert_eq!(out.len(), HEADER_LEN + (dw as usize) * (dh as usize) * 3 / 2);
@@ -2713,7 +2700,7 @@ mod tests {
         assert_eq!(u64::from_le_bytes(out[1..HEADER_LEN].try_into().unwrap()), 777);
         let y_end = HEADER_LEN + (dw as usize) * (dh as usize);
         assert!(out[HEADER_LEN..y_end].iter().all(|&v| v == 0x42));
-        assert!(out[y_end..].chunks_exact(2).all(|p| p == [0x55, 0xaa]));
+        assert!(out[y_end..].as_chunks::<2>().0.iter().all(|&p| p == [0x55, 0xaa]));
     }
 
     #[test]

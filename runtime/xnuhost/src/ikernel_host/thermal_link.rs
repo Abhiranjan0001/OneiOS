@@ -65,8 +65,8 @@ impl EnvironmentalSample {
         };
         let [x, y, z] = values.map(f32::to_bits);
         let mut record = [0u8; 20];
-        for (out, word) in record.chunks_exact_mut(4).zip([wire::IDSN, self.sensor(), x, y, z]) {
-            out.copy_from_slice(&word.to_le_bytes());
+        for (out, word) in record.as_chunks_mut::<4>().0.iter_mut().zip([wire::IDSN, self.sensor(), x, y, z]) {
+            *out = word.to_le_bytes();
         }
         record
     }
@@ -543,6 +543,9 @@ fn publish_control(control: &ControlReporter, state: &ThermalState) {
     });
 }
 
+/// Receives ambient light in millilux and the raw clear and infrared channels.
+pub type AlsCallback = Arc<dyn Fn(u32, u32, u32) + Send + Sync>;
+
 /// Active thermal monitor and ALS/backlight synchronizer for `ikernel` mode.
 pub struct ThermalAlsLink {
     thermal: Mutex<Option<Thermal>>,
@@ -573,7 +576,7 @@ impl ThermalAlsLink {
         bright: Option<Arc<Bright>>,
         owns_bright: bool,
         cfg: ThermalConfig,
-        on_als: Option<Arc<dyn Fn(u32, u32, u32) + Send + Sync>>,
+        on_als: Option<AlsCallback>,
     ) -> Self {
         let mut topts = ThermalOptions::from_env();
         // ikernel mode gives iOS every CPU and never caps GPU/CPU clocks (options.rs).
@@ -603,7 +606,7 @@ impl ThermalAlsLink {
         bright: Option<Arc<Bright>>,
         owns_bright: bool,
         cfg: ThermalConfig,
-        on_als: Option<Arc<dyn Fn(u32, u32, u32) + Send + Sync>>,
+        on_als: Option<AlsCallback>,
     ) -> Self {
         let level = Arc::new(AtomicU32::new(NOMINAL));
         let last_millilux = Arc::new(AtomicU32::new(0));

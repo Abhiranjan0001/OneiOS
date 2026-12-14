@@ -587,7 +587,7 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         let mut lines = text.lines();
         let slack: u64 = lines.next().expect("timerslack_ns line").trim().parse().expect("u64 slack");
-        assert_eq!(slack, CHILD_TIMER_SLACK_NS as u64, "1 ns timer slack must survive execve");
+        assert_eq!(slack, CHILD_TIMER_SLACK_NS, "1 ns timer slack must survive execve");
         let cpus_line = lines.next().expect("Cpus_allowed_list line");
         assert!(cpus_line.starts_with("Cpus_allowed_list:"), "got {cpus_line}");
     }

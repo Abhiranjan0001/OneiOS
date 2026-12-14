@@ -159,6 +159,7 @@ struct Radio {
 // C calls these synchronously, exclusively on the worker, with the stable Box<Radio> pointer.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn native_awdl_radio_start(ctx: *mut Radio, air: *mut u8) -> i32 {
+    // SAFETY: start passes the worker's live, exclusively borrowed radio for this callback.
     let radio = unsafe { &mut *ctx };
     let requested = if freq_ok(u32::from(radio.infra)) { radio.infra } else { 5745 };
     let state = radio.wonder.enable(&OwAwdlEnable { enable: 1, freq_mhz: requested, mac: radio.mac, pad: 0 });
@@ -169,6 +170,7 @@ unsafe extern "C" fn native_awdl_radio_start(ctx: *mut Radio, air: *mut u8) -> i
         radio.wonder.disable();
         return libc::EADDRNOTAVAIL;
     }
+    // SAFETY: air is the C core's writable six-byte array, separate from the returned MAC.
     unsafe { std::ptr::copy_nonoverlapping(state.mac.as_ptr(), air, 6) };
     radio.coex.awdl_active.store(true, Ordering::Release);
     0
@@ -176,6 +178,7 @@ unsafe extern "C" fn native_awdl_radio_start(ctx: *mut Radio, air: *mut u8) -> i
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn native_awdl_radio_stop(ctx: *mut Radio) {
+    // SAFETY: stop runs exclusively on the worker, including during clear before the radio is dropped.
     let radio = unsafe { &mut *ctx };
     radio.wonder.disable();
     radio.load.reset();
@@ -198,6 +201,7 @@ unsafe extern "C" fn native_awdl_station_busy(ctx: *mut Radio, now_us: u64) -> i
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn native_awdl_tune(ctx: *mut Radio, freq: u16, dwell_us: u32) {
+    // SAFETY: The worker calls the timer with no outstanding borrows of its boxed radio.
     let radio = unsafe { &mut *ctx };
     if freq_ok(u32::from(freq)) && freq != radio.wonder.active_freq() {
         let _ = radio.wonder.set_channel_with_dwell(freq, dwell_us);
@@ -213,8 +217,9 @@ unsafe extern "C" fn native_awdl_transmit(
     dwell: u64,
     no_ack: i32,
 ) -> i32 {
-    let radio = unsafe { &mut *ctx };
-    let frame = unsafe { std::slice::from_raw_parts(frame, len) };
+    // SAFETY: tx lends the worker's radio exclusively and a separate readable core frame
+    // of len bytes for the duration of this synchronous callback.
+    let (radio, frame) = unsafe { (&mut *ctx, std::slice::from_raw_parts(frame, len)) };
     let freq = if freq_ok(u32::from(freq)) { freq } else { radio.wonder.active_freq() };
     let hdr = OwAwdlTx { freq_mhz: freq, flags: u16::from(no_ack != 0), stay_us: dwell.min(u32::MAX as u64) as u32 };
     // The shared sender retunes with the slot's remaining dwell and propagates failure.
@@ -229,8 +234,9 @@ unsafe extern "C" fn native_awdl_transmit(
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn native_awdl_deliver(ctx: *mut Radio, frame: *const u8, len: usize) {
-    let radio = unsafe { &mut *ctx };
-    let frame = unsafe { std::slice::from_raw_parts(frame, len) };
+    // SAFETY: deliver passes the worker's exclusive radio and the initialized prefix
+    // of its own stack buffer, which remains live until this callback returns.
+    let (radio, frame) = unsafe { (&mut *ctx, std::slice::from_raw_parts(frame, len)) };
     if link_local_frame(frame) {
         let _ = radio.tap.write_frame(frame);
     }
@@ -238,12 +244,15 @@ unsafe extern "C" fn native_awdl_deliver(ctx: *mut Radio, frame: *const u8, len:
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn native_awdl_peer(ctx: *mut Radio, mac: *const [u8; 6], present: i32, rssi: i8) {
-    let radio = unsafe { &mut *ctx };
-    radio.peers.push((unsafe { *mac }, present != 0, rssi));
+    // SAFETY: peer passes the worker's exclusive radio and a separate six-byte core
+    // address. Copy the address before the callback returns.
+    let (radio, mac) = unsafe { (&mut *ctx, *mac) };
+    radio.peers.push((mac, present != 0, rssi));
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn native_awdl_event(ctx: *mut Radio, id: u32, data: *const u8, len: u32) {
+    // SAFETY: The worker owns the boxed radio and lends it exclusively to this event callback.
     let radio = unsafe { &mut *ctx };
     if len > 0xff0 || radio.events.len() >= EVENTS_LIMIT {
         return;
@@ -251,6 +260,7 @@ unsafe extern "C" fn native_awdl_event(ctx: *mut Radio, id: u32, data: *const u8
     let mut packet = Vec::with_capacity(4 + len as usize);
     packet.extend_from_slice(&id.to_le_bytes());
     if len != 0 {
+        // SAFETY: Nonempty events supply len readable bytes until the callback returns.
         packet.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len as usize) });
     }
     radio.events.push(packet);
@@ -258,6 +268,7 @@ unsafe extern "C" fn native_awdl_event(ctx: *mut Radio, id: u32, data: *const u8
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn native_awdl_log(_: *mut Radio, line: *const c_char) {
+    // SAFETY: The core passes a NUL-terminated log line that lives through this callback.
     let line = unsafe { CStr::from_ptr(line) };
     logi!("ikernel: native awdl: {}", line.to_string_lossy());
 }
@@ -336,7 +347,8 @@ impl Worker {
 
     fn clear(&mut self) {
         if let Some(core) = self.core.take() {
-            // Frees the core before its callback context can be dropped.
+            // SAFETY: take removes the worker's sole live core before freeing it. Its boxed
+            // radio stays alive through the synchronous shutdown callbacks.
             unsafe { oneios_native_awdl_free(core.as_ptr()) };
         }
     }
@@ -355,6 +367,7 @@ impl Worker {
             self.radio.infra = freq;
             self.radio.load.reset();
             if let Some(core) = self.core {
+                // SAFETY: Only the worker accesses this live core, with the radio borrow above finished.
                 unsafe { oneios_native_awdl_infra(core.as_ptr(), freq, self.now()) };
             }
         }
@@ -398,6 +411,8 @@ impl Worker {
         if self.core.is_none() {
             let radio = &mut *self.radio;
             let mac = radio.mac;
+            // SAFETY: new copies the six-byte MAC and two-byte country. The only retained Rust pointer
+            // references the worker's boxed radio, which outlives the core (see clear and Drop).
             self.core = NonNull::new(unsafe {
                 oneios_native_awdl_new(
                     (radio as *mut Radio).cast(),
@@ -413,6 +428,8 @@ impl Worker {
         let mut data = vec![0; len];
         data[..input.len()].copy_from_slice(input);
         let mut written = input.len() as u32;
+        // SAFETY: The worker owns the live core. The writable buffer contains written input bytes
+        // and the reported capacity is its length. C retains none of these output pointers.
         let rc = unsafe {
             oneios_native_awdl_request(
                 core.as_ptr(),
@@ -437,8 +454,11 @@ impl Worker {
         let Some(core) = self.core else { return -1 };
         let now = self.now();
         for (token, outcome) in self.radio.completions.drain(..) {
+            // SAFETY: tx_done updates only core TX state, without borrowing the draining radio.
+            // The token and outcome come from the core frame and tx_outcome above.
             unsafe { oneios_native_awdl_done(core.as_ptr(), token, i32::from(outcome), now) };
         }
+        // SAFETY: The worker's core is live and the drain has ended before callbacks resume.
         let next = unsafe { oneios_native_awdl_timer(core.as_ptr(), now) };
         if !self.radio.completions.is_empty() {
             return 0;
@@ -480,6 +500,8 @@ impl Worker {
                     let Some((hdr, mpdu)) = payload.split_at_checked(OwAwdlRx::SIZE) else { continue };
                     let Some(rx) = OwAwdlRx::parse(hdr) else { continue };
                     let tsf = if rx.flags & OW_AWDL_RX_HAS_TSF != 0 { rx.tsf_us } else { 0 };
+                    // SAFETY: The worker owns the core and packet, and rx borrows only the MPDU slice
+                    // for the duration of this call.
                     unsafe {
                         oneios_native_awdl_rx(
                             core.as_ptr(),
@@ -544,10 +566,12 @@ impl AwdlLink {
             return Ok(None);
         }
         let tap = AwdlTap::open(mac)?;
+        // SAFETY: eventfd takes only an initial count and flags.
         let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if raw < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: The successful eventfd call returned a fresh descriptor, owned here once.
         let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(raw) });
         let stop = Arc::new(AtomicBool::new(false));
         let path = format!("{scratch}/awdl.sock");
@@ -596,6 +620,7 @@ impl AwdlLink {
 
 pub(super) fn wake(fd: RawFd) {
     let one = 1u64;
+    // SAFETY: one supplies the full eight-byte eventfd counter for this write.
     unsafe { libc::write(fd, (&raw const one).cast(), size_of::<u64>()) };
 }
 
@@ -626,6 +651,7 @@ fn peer_event(mac: [u8; 6], handle: u16, present: bool, rssi: i8) -> [u8; 72] {
 }
 
 fn send_packet(fd: RawFd, packet: &[u8]) -> bool {
+    // SAFETY: send reads at most the supplied slice length and does not retain the pointer.
     let sent = unsafe { libc::send(fd, packet.as_ptr().cast(), packet.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
     sent == packet.len() as isize
 }
@@ -690,6 +716,7 @@ fn serve(
         }
         if fds[0].revents != 0 {
             let mut count = 0u64;
+            // SAFETY: count is writable for the full eventfd counter and wake owns the descriptor.
             unsafe { libc::read(wake.as_raw_fd(), (&raw mut count).cast(), size_of::<u64>()) };
             let (powered, freq) = state();
             worker.station(powered, freq);
@@ -722,6 +749,7 @@ fn serve(
         }
         if fds[1].revents & libc::POLLIN != 0 {
             for _ in 0..MAX_CLIENTS {
+                // SAFETY: The listener is live and paired null pointers discard the peer address.
                 let fd = unsafe {
                     libc::accept4(
                         listener.as_raw_fd(),
@@ -733,6 +761,7 @@ fn serve(
                 if fd < 0 {
                     break;
                 }
+                // SAFETY: accept4 returned a fresh nonnegative descriptor with no other owner.
                 let fd = unsafe { OwnedFd::from_raw_fd(fd) };
                 if clients.len() + subscribers.len() < MAX_CLIENTS {
                     clients.push((fd, now + std::time::Duration::from_secs(2)));
@@ -744,6 +773,7 @@ fn serve(
 
 fn respond(fd: RawFd, worker: &mut Worker) -> bool {
     let mut data = [0u8; 8 + 12 + LIMIT];
+    // SAFETY: data is writable for its full length. Check the MSG_TRUNC result before slicing.
     let n = unsafe { libc::recv(fd, data.as_mut_ptr().cast(), data.len(), libc::MSG_TRUNC | libc::MSG_DONTWAIT) };
     if n < 8 || n as usize > data.len() {
         return false;
@@ -876,15 +906,17 @@ mod tests {
 
     #[test]
     fn event_subscription_acks_then_replays_route_ready_peers() {
+        use std::os::fd::AsFd;
+
         let (send, recv) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
         let addr = [2, 4, 6, 8, 10, 12];
         let peers = BTreeMap::from([(addr, (5, -42))]);
         assert!(subscribe(send.as_raw_fd(), &3u32.to_le_bytes(), &peers));
         let mut data = [0; 72];
-        let mut receive = || unsafe {
-            let n = libc::recv(recv.as_raw_fd(), data.as_mut_ptr().cast(), data.len(), libc::MSG_DONTWAIT);
-            assert!(n >= 0);
-            data[..n as usize].to_vec()
+        let mut receive = || {
+            let packet = xh_core::fd::recv_with_fds(recv.as_fd(), &mut data, 0, libc::MSG_DONTWAIT).unwrap();
+            assert!(!packet.truncated);
+            data[..packet.length].to_vec()
         };
         assert_eq!(receive(), [18, 128, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(receive(), SYNC_STATE_CHANGED.to_le_bytes());
