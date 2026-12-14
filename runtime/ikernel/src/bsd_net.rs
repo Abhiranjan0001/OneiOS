@@ -582,6 +582,7 @@ pub fn necp_route_event() {
                 && pos + hdr + elen <= n as usize
                 && before_nul(&buf.0[pos + hdr..pos + hdr + elen]) == b"network-v4";
             if (e.mask & IN_Q_OVERFLOW) != 0 || name_matches {
+                bsd_if::invalidate_socket_interfaces();
                 refresh_route();
                 break;
             }
@@ -1433,6 +1434,10 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
             *out = socket_message(fd, a[1], message_flags(a[2] as u32), recv);
             true
         }
+        B_recvmsg_x => {
+            *out = receive_datagrams(fd, a[1], a[2] as u32, a[3] as u32);
+            true
+        }
         B_listen => {
             *out = listen_socket(fd, a[1] as c_int);
             if out.err == 0 {
@@ -2005,7 +2010,9 @@ unsafe fn control_to_guest(msg: &msghdr, dst: *mut u8, room: u32, ip_recv_flags:
             }
             (IPPROTO_IP, IP_PKTINFO) if data_len >= size_of::<in_pktinfo>() => {
                 let mut pkt = CMSG_DATA(c).cast::<in_pktinfo>().read_unaligned();
-                let darwin_idx = bsd_if::net_if_darwin_index_for_linux(pkt.ipi_ifindex as u32).unwrap_or(0);
+                // IP_RECVDSTADDR needs only the packet's destination. No interface query in that case.
+                let darwin_idx =
+                    if ip_recv_flags == FD_RECV_DSTADDR { 0 } else { bsd_if::received_ifindex(pkt.ipi_ifindex as u32) };
                 pkt.ipi_ifindex = darwin_idx as c_int;
                 if ip_recv_flags == 0 || (ip_recv_flags & FD_RECV_PKTINFO) != 0 {
                     let bytes = core::slice::from_raw_parts(ptr::from_ref(&pkt).cast::<u8>(), size_of::<in_pktinfo>());
@@ -2030,7 +2037,7 @@ unsafe fn control_to_guest(msg: &msghdr, dst: *mut u8, room: u32, ip_recv_flags:
             }
             (IPPROTO_IPV6, LINUX_IPV6_PKTINFO) if data_len >= size_of::<in6_pktinfo>() => {
                 let mut pkt = CMSG_DATA(c).cast::<in6_pktinfo>().read_unaligned();
-                pkt.ipi6_ifindex = bsd_if::net_if_darwin_index_for_linux(pkt.ipi6_ifindex as u32).unwrap_or(0) as _;
+                pkt.ipi6_ifindex = bsd_if::received_ifindex(pkt.ipi6_ifindex as u32) as _;
                 let bytes = core::slice::from_raw_parts(ptr::from_ref(&pkt).cast::<u8>(), size_of::<in6_pktinfo>());
                 push_darwin_cmsg(dst, room, &mut at, IPPROTO_IPV6, DARWIN_IPV6_PKTINFO, bytes, truncated);
             }
@@ -2060,6 +2067,55 @@ struct DarwinMsghdr {
 
 const _: () = assert!(size_of::<DarwinMsghdr>() == 48);
 
+#[repr(C)]
+struct DarwinMsghdrX {
+    header: DarwinMsghdr,
+    data_len: usize,
+}
+
+const _: () = assert!(size_of::<DarwinMsghdrX>() == 56);
+
+// Darwin recvmsg_x (bsd/sys/socket.h) waits for at most the first datagram and stops on MSG_TRUNC.
+// Linux recvmmsg may consume packets *after* a truncated one. Drain only queued datagrams in this guest
+// call, passing every payload straight to its guest iovecs and retaining the ordinary cmsg/zone translation.
+fn receive_datagrams(fd: c_int, addr: u64, count: u32, flags: u32) -> Sys {
+    if !(1..=1024).contains(&count) || flags & !0x80 != 0 {
+        return Sys::fail(d::EINVAL_);
+    }
+    if !vm::range_in_guest(addr, u64::from(count) * size_of::<DarwinMsghdrX>() as u64) {
+        return Sys::fail(d::EFAULT_);
+    }
+    match get_socket_int(fd, SO_DOMAIN) {
+        None => return Sys::fail(d::err(errno())),
+        Some(AF_INET | AF_INET6) if get_socket_int(fd, SO_TYPE) == Some(SOCK_DGRAM) => {}
+        _ => return Sys::fail(d::EOPNOTSUPP_),
+    }
+    let mut received = 0;
+    let mut host_flags = message_flags(flags);
+    // SAFETY: the entire header array is in the guest range. DarwinMsghdr is the prefix of every entry.
+    unsafe {
+        for i in 0..count {
+            let msg = gp::<DarwinMsghdrX>(addr).add(i as usize);
+            let msg_flags = &raw mut (*msg).header.flags;
+            let result = if msg_flags.read_unaligned() == 0 {
+                socket_message(fd, msg as u64, host_flags, true)
+            } else {
+                Sys::fail(d::EINVAL_)
+            };
+            if result.err != 0 {
+                return if received == 0 { result } else { Sys::ok(received) };
+            }
+            (&raw mut (*msg).data_len).write_unaligned(result.v0 as usize);
+            received += 1;
+            if msg_flags.read_unaligned() & 0x10 != 0 {
+                break;
+            }
+            host_flags |= MSG_DONTWAIT;
+        }
+    }
+    Sys::ok(received)
+}
+
 fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
     if !vm::range_in_guest(addr, size_of::<DarwinMsghdr>() as u64) {
         return Sys::fail(d::EFAULT_);
@@ -2083,8 +2139,11 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
         let mut msg: msghdr = zeroed();
         msg.msg_iov = h.iov;
         msg.msg_iovlen = count as _;
-        let mut peer = Address::default();
+        // Connected TCP traffic normally supplies neither a peer address nor control data.
+        // Keep the scratch buffers out of that path, including the common nonblocking miss.
+        let mut peer = None;
         if h.name != 0 {
+            let peer = peer.insert(Address::default());
             if receive {
                 if !vm::range_in_guest(h.name, u64::from(h.name_len.min(ADDRESS_MAX))) {
                     return Sys::fail(d::EFAULT_);
@@ -2092,7 +2151,7 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
             } else {
                 let mut e = peer.read(h.name, h.name_len, false);
                 if e == 0 {
-                    e = lo_route(fd, &mut peer, false, &mut false);
+                    e = lo_route(fd, peer, false, &mut false);
                 }
                 if e != 0 {
                     return Sys::fail(e);
@@ -2101,10 +2160,11 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
             msg.msg_name = peer.ptr().cast();
             msg.msg_namelen = peer.len;
         }
-        let mut control_stack = [0usize; CONTROL_STACK_WORDS];
+        let mut control_stack;
         let mut control_heap = Vec::<usize>::new();
         if !receive {
             if h.control != 0 && h.control_len != 0 {
+                control_stack = [0usize; CONTROL_STACK_WORDS];
                 let (e, cptr, clen) = control_to_host(h.control, h.control_len, &mut control_stack, &mut control_heap);
                 if e != 0 {
                     return Sys::fail(e);
@@ -2129,7 +2189,10 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
             } else {
                 0
             };
-            return lo_sent(&peer, dgram, r, size);
+            return match peer {
+                Some(ref address) => lo_sent(address, dgram, r, size),
+                None => sent(dgram, r),
+            };
         }
         let control_room = if h.control != 0 { h.control_len } else { 0 };
         if control_room != 0 {
@@ -2142,6 +2205,7 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
             let host_bytes = (CMSG_SPACE((fds * size_of::<c_int>()) as u32) as usize).max(128);
             let words = host_bytes.div_ceil(size_of::<usize>());
             if words <= CONTROL_STACK_WORDS {
+                control_stack = [0usize; CONTROL_STACK_WORDS];
                 msg.msg_control = control_stack.as_mut_ptr().cast();
                 msg.msg_controllen = (words * size_of::<usize>()) as _;
             } else {
@@ -2166,7 +2230,7 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
         if r < 0 {
             return Sys::fail(d::err(errno()));
         }
-        if h.name != 0 {
+        if let Some(peer) = &mut peer {
             peer.len = msg.msg_namelen;
             peer.write(gp(h.name), &raw mut (*header).name_len);
         }
@@ -2193,13 +2257,31 @@ const TCP_KEEP_AUTOTUNE_BYTES: c_int = 16 * 1024 * 1024;
 /// What a guest's SO_RCVBUF/SO_SNDBUF on an Internet socket becomes on Linux: None to keep TCP autotuning (Darwin's
 /// own TCP autotunes past such a size, Linux's stops at it: a 256 KiB buffer caps a 20 ms path near 100 Mb/s); for
 /// UDP and QUIC (no autotuning) the asked size raised to at least the 1 MiB the socket opened with, so a smaller
-/// request never shrinks it. Linux caps the result at `rmem_max`/`wmem_max` (16 MiB).
+/// request never shrinks it. Linux caps the request at `rmem_max`/`wmem_max` before doubling for overhead.
 fn socket_buffer_size(stream: bool, asked: c_int) -> Option<c_int> {
     if stream {
         (asked > TCP_KEEP_AUTOTUNE_BYTES).then_some(asked)
     } else {
         Some(asked.max(UDP_DEFAULT_BUF_BYTES))
     }
+}
+
+// A large request can still *reduce* a TCP window: a 32 MiB request with rmem_max=4 MiB locks
+// SO_RCVBUF at 8 MiB even if the host can autotune to 32 MiB. Only consult procfs for rare large
+// requests. Keep existing behavior when the limits are unknown, and never change host settings.
+fn tcp_buffer_would_clip(opt: c_int, requested: c_int, read: impl Fn(&str) -> Option<String>) -> bool {
+    let (core, tcp) = if opt == SO_RCVBUF {
+        ("/proc/sys/net/core/rmem_max", "/proc/sys/net/ipv4/tcp_rmem")
+    } else {
+        ("/proc/sys/net/core/wmem_max", "/proc/sys/net/ipv4/tcp_wmem")
+    };
+    let Some(limit) = read(core).and_then(|s| s.trim().parse::<c_int>().ok()) else {
+        return false;
+    };
+    limit < requested
+        && read(tcp)
+            .and_then(|s| s.split_whitespace().nth(2)?.parse::<c_int>().ok())
+            .is_some_and(|max| limit.saturating_mul(2) < max)
 }
 
 fn bind_socket_to_darwin_if(fd: c_int, darwin_ifindex: u32) -> Sys {
@@ -3382,6 +3464,9 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
             let stream = get_socket_int(fd, SO_TYPE) == Some(SOCK_STREAM);
             return match socket_buffer_size(stream, asked) {
                 None => Sys::ok(0),
+                Some(want) if stream && tcp_buffer_would_clip(opt, want, |path| std::fs::read_to_string(path).ok()) => {
+                    Sys::ok(0)
+                }
                 Some(want) => {
                     host(setsockopt(fd, level, opt, ptr::from_ref(&want).cast(), size_of::<c_int>() as socklen_t))
                 }
@@ -4054,6 +4139,9 @@ fn necp_action(a: &[u64]) -> Sys {
 }
 
 #[cfg(test)]
+mod throughput;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4100,7 +4188,7 @@ mod tests {
         assert_eq!(necp_scope(&[&[200, 28, 0, 0, 0][..], &input].concat()), NecpScope::WifiLinkLocal);
     }
 
-    fn with_guest_page(offset: u64, test: impl FnOnce(*mut u8)) {
+    pub(super) fn with_guest_page(offset: u64, test: impl FnOnce(*mut u8)) {
         // SAFETY: the kernel chooses an unused page near the guest hint. No MAP_FIXED.
         unsafe {
             let page = mmap(
@@ -4812,6 +4900,21 @@ mod tests {
         });
         assert_eq!(result, Some(4));
         assert_eq!(out, [192, 0, 2, 9]);
+    }
+
+    #[test]
+    fn clamped_large_tcp_request_cannot_lock_out_a_bigger_autotuned_window() {
+        let limits = |path: &str| match path {
+            "/proc/sys/net/core/rmem_max" | "/proc/sys/net/core/wmem_max" => Some("4194304\n".into()),
+            "/proc/sys/net/ipv4/tcp_rmem" => Some("4096 131072 33554432\n".into()),
+            "/proc/sys/net/ipv4/tcp_wmem" => Some("4096 16384 4194304\n".into()),
+            _ => unreachable!(),
+        };
+        let requested = 32 * 1024 * 1024;
+        assert!(tcp_buffer_would_clip(SO_RCVBUF, requested, limits));
+        assert!(!tcp_buffer_would_clip(SO_SNDBUF, requested, limits));
+        assert!(!tcp_buffer_would_clip(SO_RCVBUF, requested, |_| None));
+        assert!(!tcp_buffer_would_clip(SO_RCVBUF, requested, |_| Some("33554432".into())));
     }
 
     #[test]

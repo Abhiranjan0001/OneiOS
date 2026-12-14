@@ -9,9 +9,10 @@
 use core::ffi::{c_int, CStr};
 use core::mem::{size_of, zeroed};
 use core::ptr::{addr_of, addr_of_mut};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::bsd_sysctl::read_blob;
+use crate::commpage;
 use crate::darwin as d;
 use crate::path;
 use crate::proc;
@@ -1258,6 +1259,62 @@ pub fn net_if_darwin_index_for_linux(linux_index: u32) -> Option<u32> {
     }
 }
 
+// IP_PKTINFO and TCP_INFO can ask for the same interface for every packet in a burst. Avoid another
+// getifaddrs, route and sysfs walk for up to 4 ms. These samples are for returned metadata only.
+// Binds, outgoing scopes, membership, listener admission and NECP always resolve against the live links.
+struct SocketInterfaces {
+    wifi: AtomicU64,
+    cell: AtomicU64,
+}
+
+impl SocketInterfaces {
+    const fn new() -> Self {
+        Self { wifi: AtomicU64::new(0), cell: AtomicU64::new(0) }
+    }
+
+    fn clear(&self) {
+        self.wifi.store(0, Ordering::Relaxed);
+        self.cell.store(0, Ordering::Relaxed);
+    }
+
+    fn lookup(&self, key: u32, ticks: u64, resolve: impl FnOnce() -> Option<u32>) -> Option<u32> {
+        // One atomic word per link keeps the sample coherent without holding a lock across a syscall or fork.
+        // Stop caching on overflow rather than reusing a bucket from a previous cycle.
+        let epoch = ticks / (commpage::kFrequency / 250);
+        if key == 0 || epoch > u64::from(u32::MAX) {
+            return resolve();
+        }
+        let sample = (epoch << 32) | u64::from(key);
+        if self.wifi.load(Ordering::Relaxed) == sample {
+            return Some(IFINDEX_WIFI);
+        }
+        if self.cell.load(Ordering::Relaxed) == sample {
+            return Some(IFINDEX_CELL);
+        }
+        let index = resolve()?;
+        match index {
+            IFINDEX_WIFI => self.wifi.store(sample, Ordering::Relaxed),
+            IFINDEX_CELL => self.cell.store(sample, Ordering::Relaxed),
+            _ => {}
+        }
+        Some(index)
+    }
+}
+
+static RX_INTERFACES: SocketInterfaces = SocketInterfaces::new();
+static LOCAL_ADDRESSES: SocketInterfaces = SocketInterfaces::new();
+
+pub(crate) fn invalidate_socket_interfaces() {
+    RX_INTERFACES.clear();
+    LOCAL_ADDRESSES.clear();
+}
+
+pub(crate) fn received_ifindex(linux_index: u32) -> u32 {
+    RX_INTERFACES
+        .lookup(linux_index, commpage::absolute_time(), || net_if_darwin_index_for_linux(linux_index))
+        .unwrap_or(0)
+}
+
 /// Primary IPv4 address (network byte order) of a Darwin interface (`1` lo0, `4` en0, `5` pdp_ip0).
 #[allow(dead_code)]
 pub fn net_if_ipv4(darwin_index: u32) -> Option<u32> {
@@ -1280,18 +1337,19 @@ pub fn net_ifindex_for_ipv4(addr_be: u32) -> u32 {
     if (u32::from_be(addr_be) >> 24) == 127 {
         return IFINDEX_LO;
     }
-    let ifaces = net_interfaces();
-    if addr_be != 0 && ifaces.cell.addr == addr_be {
-        return IFINDEX_CELL;
-    }
-    if addr_be != 0 && ifaces.wifi.addr == addr_be {
-        return IFINDEX_WIFI;
-    }
-    if ifaces.primary_index != 0 {
-        ifaces.primary_index
-    } else {
-        IFINDEX_WIFI
-    }
+    let mut primary = 0;
+    let matched = LOCAL_ADDRESSES.lookup(addr_be, commpage::absolute_time(), || {
+        let ifaces = net_interfaces();
+        primary = ifaces.primary_index;
+        if addr_be != 0 && ifaces.cell.addr == addr_be {
+            Some(IFINDEX_CELL)
+        } else if addr_be != 0 && ifaces.wifi.addr == addr_be {
+            Some(IFINDEX_WIFI)
+        } else {
+            None // Never remember a fallback for an unknown source.
+        }
+    });
+    matched.unwrap_or(if primary != 0 { primary } else { IFINDEX_WIFI })
 }
 
 /// Declared in bsd_sysctl.cpp. name.len() is the C++ n.
@@ -1937,6 +1995,25 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_metadata_reuses_only_exact_live_matches_within_a_burst() {
+        let samples = SocketInterfaces::new();
+        let tick = commpage::kFrequency;
+        let wifi = 0x01200caa;
+        let cell = 0x01200cab;
+        assert_eq!(samples.lookup(wifi, tick, || Some(IFINDEX_WIFI)), Some(IFINDEX_WIFI));
+        assert_eq!(samples.lookup(cell, tick, || Some(IFINDEX_CELL)), Some(IFINDEX_CELL));
+        assert_eq!(samples.lookup(wifi, tick + 1, || unreachable!()), Some(IFINDEX_WIFI));
+        assert_eq!(samples.lookup(cell, tick + 2, || unreachable!()), Some(IFINDEX_CELL));
+        assert_eq!(samples.lookup(3, tick, || None), None);
+        assert_eq!(samples.lookup(3, tick, || Some(IFINDEX_AWDL)), Some(IFINDEX_AWDL));
+        assert_eq!(samples.lookup(3, tick, || None), None);
+        assert_eq!(samples.lookup(wifi, tick + tick / 250, || Some(IFINDEX_CELL)), Some(IFINDEX_CELL));
+        samples.clear();
+        assert_eq!(samples.lookup(wifi, tick + tick / 250, || None), None);
+        assert_eq!(samples.lookup(0, 0, || None), None);
+    }
 
     #[test]
     fn awdl_iflist_contains_ethernet_identity_and_only_scoped_ipv6() {
