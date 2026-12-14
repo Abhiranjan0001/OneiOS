@@ -250,6 +250,8 @@ struct Entry {
 }
 
 const kMaxPorts: usize = 1 << 16;
+// iDroid b66395ca (#1585). An iPhone registry has a few thousand entries.
+const kMaxIoObjects: usize = 8192;
 const kMaxNames: usize = 1 << 16;
 const kRing: usize = 1024;
 
@@ -304,6 +306,7 @@ struct Ipc {
     clock_port: u32,
     calendar_clock_port: u32,
     host_special: [u32; 64], // host special ports set by launchd (port ids, a send right each)
+    io_objects: [u64; kMaxIoObjects], // weak port keys indexed by registry node, never task-local names
     port_free_q: [u32; kMaxPorts], // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
     ports: [Port; kMaxPorts],
     tasks: [Task; kMaxTasks as usize],
@@ -3164,10 +3167,33 @@ pub fn registered_set(t: c_int, which: c_int, name: u32) -> c_int {
     0
 }
 
-/// A new kernel-object port (thread, semaphore, ...) with a send right in the task's
-/// space; returns its name.
+// The caller holds the IPC lock. A lookup or an interest registration gets one
+// send right. The table itself owns none, so the last release retires the port.
+fn io_object_id(node: u64) -> u32 {
+    // SAFETY: the IPC lock protects both the published keys and the port generations.
+    unsafe {
+        let cached = node < kMaxIoObjects as u64;
+        let mut id = if cached { port_for_key((*ipc_g()).io_objects[node as usize]) } else { 0 };
+        if id == 0 {
+            id = alloc_port(Kind::kKobj);
+            (*port_ptr(id)).kobj = Kobj::kIoObject;
+            (*port_ptr(id)).kobj_data = node;
+            if cached {
+                (*ipc_g()).io_objects[node as usize] = port_key(id);
+            }
+        }
+        (*port_ptr(id)).srights += 1;
+        id
+    }
+}
+
+/// A send right to a kernel object in this task's space. Registry entries share
+/// their live port. Iterators, connections and other new objects get distinct ports.
 pub fn kobject_port(kind: Kobj, data: u64) -> u32 {
     let _h = IpcHold::new();
+    if kind == Kobj::kIoObject {
+        return insert(io_object_id(data), R_SEND);
+    }
     let id = alloc_port(Kind::kKobj);
     let p = port_ptr(id);
     // SAFETY: hold g->lock.
@@ -4368,11 +4394,7 @@ fn create_interest_locked(wake_port: u32, service_node: u64) -> u64 {
         }
         let wp_id = (*wake_e).port;
         (*port_ptr(wp_id)).srights += 1;
-        let service = alloc_port(Kind::kKobj);
-        let sp = port_ptr(service);
-        (*sp).kobj = Kobj::kIoObject;
-        (*sp).kobj_data = service_node;
-        (*sp).srights = 1;
+        let service = io_object_id(service_node);
         let id = alloc_port(Kind::kKobj);
         let notifier = port_ptr(id);
         (*notifier).kobj = Kobj::kIoInterest;
@@ -4854,6 +4876,110 @@ pub fn mk_timer_cancel(name: u32, result_time: &mut u64) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn object_key(name: u32) -> u64 {
+        let _h = IpcHold::new();
+        let e = entry(name);
+        assert!(!e.is_null());
+        // SAFETY: the entry is live under the IPC lock.
+        unsafe { port_key((*e).port) }
+    }
+
+    #[test]
+    fn registry_port_reuses_a_name_but_keeps_task_rights_independent() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let parent = current_task();
+        let a = kobject_port(Kobj::kIoObject, 7);
+        let key = object_key(a);
+        assert_eq!(kobject_port(Kobj::kIoObject, 7), a);
+        let b = kobject_port(Kobj::kIoObject, 8);
+        assert_ne!(a, b);
+        let child = task_create_for_spawn(2, parent);
+        assert!(child >= 0);
+        become_task(child);
+        assert_eq!(kobject_of(a, None), Kobj::kNone);
+        let c = kobject_port(Kobj::kIoObject, 7);
+        assert_eq!(object_key(c), key);
+        let mut refs = 0;
+        assert_eq!(port_get_refs(child, c, 0, &mut refs), 0);
+        assert_eq!(refs, 1);
+        become_task(parent);
+        assert_eq!(port_get_refs(parent, a, 0, &mut refs), 0);
+        assert_eq!(refs, 2);
+        assert_eq!(port_deallocate(a), 0);
+        assert_eq!(kobject_of(a, None), Kobj::kIoObject);
+        assert_eq!(port_deallocate(a), 0);
+        assert_eq!(kobject_of(a, None), Kobj::kNone);
+        let again = kobject_port(Kobj::kIoObject, 7);
+        assert_eq!(object_key(again), key);
+        assert_eq!(port_deallocate(again), 0);
+        task_destroy(child, 2);
+        {
+            let _h = IpcHold::new();
+            assert_eq!(port_for_key(key), 0);
+        }
+        let fresh = kobject_port(Kobj::kIoObject, 7);
+        assert_ne!(object_key(fresh), key);
+        let mut node = 0;
+        assert_eq!(kobject_of(fresh, Some(&mut node)), Kobj::kIoObject);
+        assert_eq!(node, 7);
+        assert_eq!(port_deallocate(fresh), 0);
+        assert_eq!(port_deallocate(b), 0);
+    }
+
+    #[test]
+    fn registry_port_rejects_a_recycled_slot() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let name = kobject_port(Kobj::kIoObject, 8);
+        let key = object_key(name);
+        assert_eq!(port_deallocate(name), 0);
+        {
+            let _h = IpcHold::new();
+            // SAFETY: simulate a full table under the IPC lock, forcing the
+            // next allocation to use the single released slot.
+            unsafe {
+                let old_hi = (*ipc_g()).port_hi;
+                (*ipc_g()).port_hi = kMaxPorts as u32;
+                let id = alloc_port(Kind::kNormal);
+                (*ipc_g()).port_hi = old_hi;
+                assert_eq!(id, key as u32);
+                assert_ne!(port_key(id), key);
+            }
+        }
+        let fresh = kobject_port(Kobj::kIoObject, 8);
+        assert_ne!(object_key(fresh) as u32, key as u32);
+        assert_eq!(kobject_of(fresh, None), Kobj::kIoObject);
+        assert_ne!(kobject_port(Kobj::kIoConnect, 8), kobject_port(Kobj::kIoConnect, 8));
+        assert_ne!(kobject_port(Kobj::kIoIterator, 8), kobject_port(Kobj::kIoIterator, 8));
+    }
+
+    #[test]
+    fn registry_port_survives_only_while_referenced_by_a_name_or_notifier() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let wake = port_allocate(1);
+        let notifier = io_interest_create(wake, 0);
+        assert_ne!(notifier, 0);
+        let entry = kobject_port(Kobj::kIoObject, 0);
+        let key = object_key(entry);
+        // More lookups than either global ports or per-task names.
+        for _ in 0..100_000 {
+            assert_eq!(kobject_port(Kobj::kIoObject, 0), entry);
+        }
+        assert_eq!(port_mod_refs(entry, 0, -100_001), 0);
+        assert_eq!(kobject_of(entry, None), Kobj::kNone);
+        let again = kobject_port(Kobj::kIoObject, 0);
+        assert_eq!(object_key(again), key);
+        io_interest_cancel(notifier);
+        assert_eq!(port_deallocate(again), 0);
+        let _h = IpcHold::new();
+        assert_eq!(port_for_key(key), 0);
+    }
 
     #[test]
     fn mach_deadline_eventlink_keeps_finite_timeouts_and_signal_semantics() {
