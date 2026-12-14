@@ -1437,11 +1437,10 @@ fn stream_peer(
                                 let new_rot = sensor_to_guest_rotation(new_orient);
                                 let (target_w, target_h) =
                                     if header_sent { (req_w, req_h) } else { requested_size.unwrap_or((new_w, new_h)) };
-                                let target_still = if header_sent {
-                                    negotiated_still.or_else(|| select_still_size_for_role(new_role, &session.cameras))
-                                } else {
-                                    select_still_size_for_role(new_role, &session.cameras)
-                                };
+                                // The wire header stays fixed for this connection. The sensor selection does
+                                // not. Capping a 4080x3060 lens at the previous lens's 4000x3000 can make
+                                // Camera3 choose a preview-sized source, then enlarge it to the wire dimensions.
+                                let target_still = select_still_size_for_role(new_role, &session.cameras);
                                 logi!(
                                     "ikernel: camera: switching active role {} -> {} ({}x{}@{} still={:?})",
                                     role,
@@ -1923,6 +1922,9 @@ mod tests {
                             break;
                         }
                         let still = if allow_still(m.a) {
+                            // Each physical lens negotiates against the full still lane.
+                            // A 4000x3000 header from the previous lens must not constrain it.
+                            assert_eq!(msg::unpack_dims(m.status), Some((CAM_STILL_MAX_WIDTH, CAM_STILL_MAX_HEIGHT)));
                             msg::unpack_dims(m.status).map(|(w, h)| (w as i32, h as i32))
                         } else {
                             None

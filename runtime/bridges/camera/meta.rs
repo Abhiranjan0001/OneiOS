@@ -917,6 +917,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn physical_lens_negotiates_stills_independently_of_previous_lens() {
+        let mut tele = CamInfo::named("7", "0");
+        tele.sizes = vec![(4080, 3060), (1920, 1080), (1440, 1080)];
+        // Formerly, the wire header from a different lens constrained Camera3's choice.
+        assert_eq!(tele.pick_still_size(4000, 3000), Some((1440, 1080)));
+        assert_eq!(tele.pick_still_size(CAM_STILL_MAX_WIDTH as i32, CAM_STILL_MAX_HEIGHT as i32), Some((4080, 3060)));
+    }
+
+    #[test]
     fn control_characteristics_and_high_res_still_selection() {
         let streams =
             [0x23, 4000, 3000, 0, 0x23, 3840, 2160, 0, 0x23, 2560, 1920, 0, 0x23, 1920, 1080, 0, 0x23, 1280, 720, 0];

@@ -996,6 +996,8 @@ pub const TAG_CONTROL_AE_PRECAPTURE_TRIGGER: u32 = 0x0001_0006; // byte (0=IDLE,
 pub const TAG_CONTROL_AF_MODE: u32 = 0x0001_0007; // byte (0=OFF, 1=AUTO, 2=MACRO, 3=CONT_VIDEO, 4=CONT_PICTURE)
 pub const TAG_CONTROL_AF_REGIONS: u32 = 0x0001_0008; // int32[5] ([x0, y0, x1, y1, weight])
 pub const TAG_CONTROL_AF_TRIGGER: u32 = 0x0001_0009; // byte (0=IDLE, 1=START, 2=CANCEL)
+pub const TAG_CONTROL_CAPTURE_INTENT: u32 = 0x0001_000d; // byte
+pub const INTENT_STILL_CAPTURE: u8 = 2;
 pub const TAG_CONTROL_MODE: u32 = 0x0001_000f; // byte (0=OFF, 1=AUTO, 2=USE_SCENE_MODE)
 pub const TAG_CONTROL_AE_STATE: u32 = 0x0001_001f; // byte
 pub const TAG_CONTROL_AF_STATE: u32 = 0x0001_0020; // byte
@@ -1370,6 +1372,11 @@ pub(crate) fn build_settings_for_capture(
 ) -> Option<Vec<u8>> {
     let controls = &caps.exposure_settings(*controls);
     let mut overrides = Vec::with_capacity(16);
+    if intent == crate::msg::CaptureIntent::Still {
+        // Some HALs can configure a dedicated stream but omit the still template.
+        // Even with the preview template as a base, tell the ISP this is a photo.
+        overrides.push(MetaOverride::byte(TAG_CONTROL_CAPTURE_INTENT, INTENT_STILL_CAPTURE));
+    }
     let fixed_focus = caps.min_focus_distance == Some(0.0);
     let (af_mode, focus_distance) = caps.focus_settings(controls);
     let any_3a_override = af_mode.is_some()
@@ -1468,6 +1475,30 @@ pub(crate) fn build_settings_for_capture(
         overrides.push(MetaOverride::byte(TAG_FLASH_MODE, flash));
     }
     patch_camera_metadata(base, &overrides)
+}
+
+/// Camera3 reuses the preceding settings for an empty request. Always pair a shutter request
+/// with an explicit preview restore, preserving the selected lens, exposure and focus.
+#[cfg(any(target_os = "android", test))]
+fn still_and_restore(
+    preview_base: &[u8],
+    still_base: &[u8],
+    preview: crate::msg::ControlState,
+    torch_level: u32,
+    caps: &ControlCaps,
+    bias_milli: i32,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let restore = build_control_settings_with_caps(preview_base, &preview, torch_level, caps, false)?;
+    let mut controls = preview;
+    if bias_milli != 0 {
+        controls.ae_bias_milli_ev = Some(bias_milli.clamp(-12_000, 12_000));
+    }
+    // A vendor photo template may default to automatic flash. Only fire when requested.
+    controls.flash_mode.get_or_insert(0);
+    let photo = |base: &[u8]| {
+        build_settings_for_capture(base, &controls, torch_level, caps, false, crate::msg::CaptureIntent::Still)
+    };
+    Some((photo(still_base).or_else(|| photo(preview_base))?, restore))
 }
 
 /// Convenience wrapper for [`build_control_settings_with_caps`] using default `(1/3 EV, [-12..12])` capabilities and
@@ -2504,6 +2535,51 @@ pub(crate) mod tests {
             &[MetaOverride { tag: TAG_CONTROL_ZOOM_RATIO, ty: CAM_META_FLOAT, count: 1, data: vec![0, 1] }]
         )
         .is_none());
+    }
+
+    #[test]
+    fn ordinary_shutter_requests_still_intent_then_restores_preview() {
+        use crate::meta::{find, tests::Builder};
+        use crate::msg::ControlState;
+        let intent = TAG_CONTROL_CAPTURE_INTENT;
+        // Different vendor defaults must remain with their own request.
+        let vendor = 0x8000_0001;
+        let base = Builder::new().bytes(intent, &[1]).bytes(vendor, &[5]).finish();
+        let photo_base =
+            Builder::new().bytes(intent, &[2]).bytes(vendor, &[7]).bytes(TAG_CONTROL_AE_MODE, &[2]).finish();
+        let caps = ControlCaps::for_dimensions(4080, 3060);
+        let ctl = ControlState::default();
+        for (template, quality) in [(&photo_base[..], 7), (&[][..], 5), (&photo_base[..30], 5)] {
+            let (still, preview) = still_and_restore(&base, template, ctl, 0, &caps, 0).unwrap();
+            assert_eq!(find(&still, intent).unwrap().data[0], 2);
+            assert_eq!(find(&still, vendor).unwrap().data[0], quality);
+            assert_eq!(find(&still, TAG_CONTROL_AE_MODE).unwrap().data[0], 1);
+            assert_eq!(find(&still, TAG_FLASH_MODE).unwrap().data[0], 0);
+            assert_eq!(find(&preview, intent).unwrap().data[0], 1);
+            assert_eq!(find(&preview, vendor).unwrap().data[0], 5);
+        }
+        assert!(still_and_restore(&[], &photo_base, ctl, 0, &caps, 0).is_none());
+    }
+
+    #[test]
+    fn still_bracket_keeps_lens_and_focus_and_restores_flash_and_ev() {
+        use crate::meta::{find, tests::Builder};
+        use crate::msg::{CameraControl, ControlState};
+        let preview = Builder::new().bytes(TAG_CONTROL_CAPTURE_INTENT, &[1]).finish();
+        let photo = Builder::new().bytes(TAG_CONTROL_CAPTURE_INTENT, &[2]).finish();
+        let mut caps = ControlCaps::for_dimensions(4000, 3000);
+        caps.base_zoom_ratio = 3.0;
+        let mut ctl = ControlState::default();
+        ctl.apply(CameraControl::AfMode(1));
+        ctl.apply(CameraControl::FlashMode(1));
+        ctl.apply(CameraControl::AeBiasMilliEv(-1000));
+        let (still, restore) = still_and_restore(&preview, &photo, ctl, 0, &caps, 1000).unwrap();
+        for (settings, ev, flash) in [(&still, 3, 1), (&restore, -3, 0)] {
+            assert_eq!(find(settings, TAG_CONTROL_AF_MODE).unwrap().data[0], 1);
+            assert_eq!(find(settings, TAG_CONTROL_AE_EXPOSURE_COMPENSATION).unwrap().i32_at(0), ev);
+            assert_eq!(find(settings, TAG_FLASH_MODE).unwrap().data[0], flash);
+            assert!((find(settings, TAG_CONTROL_ZOOM_RATIO).unwrap().f32_at(0) - 3.0).abs() < 1e-6);
+        }
     }
 
     #[test]

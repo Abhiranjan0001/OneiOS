@@ -344,9 +344,14 @@ The earlier `0x17` raw-distance request stays supported for existing guest provi
 provider returns the last valid manual position on property reads and keeps the existing 8-bit
 `FocusPosition` frame attachment. Install the matching provider, xnuhost and camera helper.
 
-The HAL applies Single and Auto flash only to the dedicated still request and restores preview
-metadata on the next request. Preview on either back end preserves continuous torch. The NDK
-fallback does not have a dedicated still-flash request.
+On every lens change the native bridge asks the new lens for its largest supported still within
+the shared lane. The guest keeps the original connection's frame dimensions. A 4000x3000 lens
+can therefore switch to a 4080x3060 source without forcing the new sensor to a small preview size.
+The HAL obtains a Camera3 photo template once per configured still stream, reapplies the live
+controls, then restores the preview settings on the next request. Providers missing the template
+use the preview defaults with explicit still capture intent. Single and Auto flash apply only to
+the dedicated photo request. Both preview back ends preserve continuous torch. The NDK fallback
+lacks a dedicated still-flash request. See [rear HAL tests and limits](../../../docs/port-handoff/rear-hal.md).
 
 **Host-tested and Android cross-built, not booted.** Run the crate tests and Android
 build above. Stage `bin/oneios-camera` with the matching `bin/xnuhost` and guest ISP

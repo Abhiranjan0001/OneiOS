@@ -45,6 +45,7 @@ pub const ERROR_CAMERA_DISABLED: i32 = 3;
 pub const ERROR_CAMERA_DEVICE: i32 = 4;
 pub const ERROR_CAMERA_SERVICE: i32 = 5;
 pub const TEMPLATE_PREVIEW: i32 = 1;
+pub const TEMPLATE_STILL_CAPTURE: i32 = 2;
 pub const CAPTURE_FAILURE_REASON_FLUSHED: i32 = 0;
 // Tags meta.rs does not have (NdkCameraMetadataTags.h)
 pub const ACAMERA_SENSOR_TIMESTAMP: u32 = 0xe0010;
