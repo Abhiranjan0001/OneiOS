@@ -15,7 +15,7 @@ This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9
 - **GPU & Buffer nodes:** `/dev/kgsl-3d0`, `/dev/dri/card0`, `/dev/dri/renderD128`, `/dev/dma_heap/system`, and `/dev/gunyah` are present; **`/dev/udmabuf` is absent** and `/dev/kvm` is absent. Because `/dev/udmabuf` is missing, `gpu=auto` uses KGSL-SVM (`ram-gpu-reserve=896M`) or falls back to 2D.
 - **Display & Backlight:** DRM `card0-DSI-1` (`GTS9_ANA38407_AMSA10FA01`) exposes `2560x1600` at `120/60/30` Hz, while SurfaceFlinger (`wm size`) reports `1600x2560` (density `340`, override `300`). Backlight node `/sys/class/backlight/panel0-backlight/max_brightness` is `456`.
 - **Input:** `sec_e-pen` (`event8`), `sec_touchscreen` (`event9`), `sec_touchpad` (`event10`), and key devices `gpio-keys` (`event0`), `pmic_pwrkey` (`event2`), `pmic_resin` (`event3`).
-- **Kernel watchdog flags in `/proc/cmdline`:** `kernel.panic_on_rcu_stall=1` and `softdog.soft_panic=1` are active (`watchdog.stop_on_reboot=0`), matching the S22+ safety constraint: prefer hosted sessions by default and do not aggressively pin/starve little cores until tested on hardware.
+- **Kernel watchdog flags in `/proc/cmdline`:** `kernel.panic_on_rcu_stall=1` and `softdog.soft_panic=1` are active (`watchdog.stop_on_reboot=0`), matching the S22+ safety constraint: do not aggressively pin/starve little cores until tested on hardware.
 
 ## iPadOS guest target (`iPad17,3` / `j820ap`)
 
@@ -133,7 +133,7 @@ The return log shows whether the watcher saw the request, stopped xnuhost, and r
 
 ## Experimental native iKernel on SM-X710
 
-Keep the hosted image staged for the app preflight. Native mode uses its own root and DRM takeover. Boot, acceleration, touch alignment and return to One UI need hardware testing. Back up the tablet first. Leave hosted mode selected until setup succeeds.
+Keep the hosted image staged for the app preflight. Native mode uses its own root and DRM takeover. Boot, acceleration, touch alignment and return to One UI need hardware testing. Back up the tablet first. Android takeover is preselected on SM-X710. XNU allows you to uncheck it. Native iKernel always uses takeover and needs the prepared root before switching.
 
 Install the matching APK and runtime from the same workflow. Download the [pinned iPadOS 27.0.1 IPSW](https://updates.cdn-apple.com/2026FallFCS/6074e110-d48d-40c2-b0e8-b611520941a3/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.0.1_24A446_Restore.ipsw) as /sdcard/Download/24A446.ipsw. Allow free space for the extracted system and data volume. With the session stopped, run in Termux under One UI:
 

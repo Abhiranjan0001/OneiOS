@@ -682,7 +682,11 @@ session_mode_pick() {
     else
         v=$(cat "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf" 2>/dev/null |
             sed -n 's/^[[:space:]]*session-mode=//p' | tail -n 1 | tr -d ' \t\r')
-        [ -z "$v" ] || SMODE=$v SMODE_FROM="the image's xnuhost.conf"
+        if [ -n "$v" ]; then
+            SMODE=$v SMODE_FROM="the image's xnuhost.conf"
+        elif [ "${P_MODEL:-}" = SM-X710 ]; then
+            SMODE=takeover SMODE_FROM="SM-X710 default"
+        fi
     fi
     case "$SMODE" in
         hosted|takeover) ;;

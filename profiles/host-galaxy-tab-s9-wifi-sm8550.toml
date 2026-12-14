@@ -11,7 +11,7 @@ models = ["SM-X710"]                 # [F] ro.product.model=SM-X710
 devices = ["gts9wifi"]               # [F] ro.product.device=gts9wifi
 socs = ["SM8550"]                    # [F] ro.soc.model=SM8550 (soc0.machine=KALAMA, soc_id=519)
 platforms = ["kalama"]               # [F] ro.board.platform=kalama, dt=qcom,kalama-mtp,qcom,kalama,qcom,mtp
-takeover = true                      # Opt-in DRM for iKernel, hosted by default
+takeover = true                      # Takeover by default, DRM required for iKernel
 form = "tablet"
 guest_target = "iPadOS 27 (iPad17,3 / j820ap)"
 android_os = "Android 17 (samsung/gts9wifixx/gts9wifi:17/CP2A.260605.016/X710XXU6FZK2:user/release-keys)" # [F]
@@ -82,4 +82,4 @@ session_abi = 1
 panic_on_rcu_stall = true
 softdog_soft_panic = true
 watchdog_stop_on_reboot = false
-note = "Keep hosted by default and do not pin or saturate all cores until validated on hardware so RCU/softdog watchdogs are not tripped."
+note = "Do not pin or saturate all cores until validated on hardware so RCU/softdog watchdogs are not tripped."
