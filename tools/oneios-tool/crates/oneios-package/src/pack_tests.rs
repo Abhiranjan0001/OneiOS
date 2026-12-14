@@ -337,6 +337,36 @@ fn our_guest_plugins_are_taken_and_named_in_the_manifest() {
 }
 
 #[test]
+fn tablet_guest_services_are_a_matched_pair_with_exact_signing_ids() {
+    use oneios_testkit::fixture::signed_macho;
+    let (dns, dns_hash) = signed_macho("idroid-dns", MH_EXECUTE, true, b"dns");
+    let (audio, audio_hash) = signed_macho("dev.idroid.audio", MH_BUNDLE, true, b"audio");
+    let record = format!(
+        r#"{{
+        "bundle": "TabS9Services.bundle", "target": "{TAB_S9_TARGET}", "files": {{
+            "idroid-dns": {{"cdhash":"{dns_hash}", "identifier":"idroid-dns"}},
+            "iDroidAudio.driver/iDroidAudio": {{"cdhash":"{audio_hash}", "identifier":"dev.idroid.audio"}}
+        }}
+    }}"#
+    );
+    let mut files = vec![
+        ("bin/xnuhost".to_string(), b"#!/bin/sh\n".to_vec()),
+        (TAB_S9_RECORD.to_string(), record.into_bytes()),
+        (TAB_S9_AUDIO.to_string(), audio),
+        (TAB_S9_PLIST.to_string(), b"<plist/>".to_vec()),
+    ];
+    assert!(refusal_of("tab-missing", &files).contains("incomplete Tab S9"));
+    files.push((TAB_S9_DNS.to_string(), dns.clone()));
+    assert_eq!(refusal_of("tab-services", &files), "");
+    files[4].1 = signed_macho("somebody.else", MH_EXECUTE, true, b"dns").0;
+    assert!(refusal_of("tab-wrong-id", &files).contains("expected the recorded"));
+    files[4].1 = signed_macho("idroid-dns", MH_EXECUTE, true, b"other").0;
+    assert!(refusal_of("tab-wrong-hash", &files).contains("CDHash"));
+    files[4] = ("lib/guest/idroid-dns".to_string(), dns);
+    assert!(refusal_of("tab-elsewhere", &files).contains("not an arm64 library or bundle"));
+}
+
+#[test]
 fn guest_code_that_is_not_ours_is_refused() {
     use oneios_testkit::fixture::signed_macho;
     let library = |id: &str, filetype: u32, adhoc: bool| signed_macho(id, filetype, adhoc, b"code").0;

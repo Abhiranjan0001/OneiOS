@@ -2118,6 +2118,16 @@ session_mode_pick
 # The CPU clock ceiling (clocks-top=, "ONE UI'S CLOCK CAPS" above): the staged xnuhost's answer, in both modes.
 clocks_top_pick "$X"
 
+# Keep --check read-only. For a real switch publish the guest DNS job only
+# after the runtime hashes, profile, offline root and free space have passed.
+# This still runs before any One UI service is stopped.
+services="$STAGE/runtime/lib/guest/TabS9Services.bundle"
+if [ "$P_MODEL:$ENGINE:$I_BUILD" = "SM-X710:ikernel:24A446" ] && [ -d "$services" ]; then
+    set -- tab-s9-services -root "$STAGE/ikernel-root" -guest "$services"
+    if [ "$MODE" = --check ]; then set -- "$@" -check; fi
+    "$STAGE/runtime/bin/fwprep" "$@" || refuse "Tab S9 audio and DNS setup failed. See the fwprep error above."
+fi
+
 echo "Preflight passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image iOS $I_VERSION $I_BUILD format $I_FORMAT, busybox $BB, SELinux $(getenforce 2>/dev/null))"
 if [ "$MODE" = --check ]; then
     echo "PREFLIGHT OK"

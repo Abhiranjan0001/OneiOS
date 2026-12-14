@@ -4469,3 +4469,7 @@ uses the signed ISP.mediacapture with the matching native camera bridge.
 Existing format choices and the selected lens survive migration. A failed
 read stops the update. A concurrent preference change skips that file
 instead of overwriting it. See [camera deployment](../../docs/building.md#updating-native-v54-camera-support).
+
+## Tab S9 native runtime update
+
+The [Tab S9 workflow](../../.github/workflows/tab-s9-ipados.yml) runs oneios-tool build ikernel guest --guest-parts audio,dns on macOS. On an offline iPad17,3 24A446 root, fwprep tab-s9-services -root DIR -guest PATH_TO_TabS9Services.bundle accepts -check for read-only validation. See [tablet setup](../../docs/tab-s9.md#experimental-native-ikernel-on-sm-x710).

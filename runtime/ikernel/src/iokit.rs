@@ -1489,6 +1489,24 @@ fn prune_unbacked_display_subsystems() {
 // at load time so existing staged Boot #19 registry.bin images heal immediately on runtime update.
 fn sanitize_display_services(machine: &[u8]) {
     let mut stripped = 0usize;
+    // Keep existing J820 roots consistent with device-ipad17,3.toml. CoreUI
+    // picks icon and widget assets from /product, independently of the panel
+    // scale that MobileGestalt reads from /chosen. Preserve real subtype and
+    // rotation, and never rewrite the user's SpringBoard layout or registry.
+    if machine == b"iPad17,3" {
+        let scale = 2u32.to_le_bytes();
+        let product = from_path(b"IODeviceTree:/product");
+        if product >= 0 {
+            let props = &mut g_nodes()[product as usize].props;
+            set_prop(props, b"artwork-device-idiom", vbytes(b"pad\0"));
+            set_prop(props, b"artwork-scale-factor", vbytes(&scale));
+            set_prop(props, b"artwork-display-gamut", vbytes(b"sRGB\0"));
+        }
+        let chosen = from_path(b"IODeviceTree:/chosen");
+        if chosen >= 0 {
+            set_prop(&mut g_nodes()[chosen as usize].props, b"display-scale", vbytes(&scale));
+        }
+    }
     let is_oled_phone = matches!(machine, b"iPhone18,2" | b"iPhone19,4");
     if is_oled_phone {
         // Match fwprep's V54/V68 profile on runtime-only updates. Only /product/iopm
@@ -8035,6 +8053,37 @@ mod tests {
         reg().g_nodes = saved_nodes;
         reg().g_dt_root = saved_dt_root;
         reg().g_loaded = saved_loaded;
+    }
+
+    #[test]
+    fn j820_artwork_tracks_the_tablet_backing_scale_on_existing_roots() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let saved_root = reg().g_dt_root;
+        let node = |name: &[u8], parent, children| Node {
+            name: name.to_vec(),
+            planes: 2,
+            parent,
+            children,
+            ..Default::default()
+        };
+        let tree = vec![node(b"device-tree", -1, vec![1, 2]), node(b"product", 0, vec![]), node(b"chosen", 0, vec![])];
+        let saved_nodes = std::mem::replace(&mut reg().g_nodes, tree);
+        reg().g_dt_root = 0;
+        set_prop(&mut g_nodes()[1].props, b"artwork-device-idiom", vbytes(b"phone\0"));
+        set_prop(&mut g_nodes()[1].props, b"artwork-device-subtype", vbytes(&77u32.to_le_bytes()));
+        set_prop(&mut g_nodes()[2].props, b"display-scale", vbytes(&3u32.to_le_bytes()));
+        sanitize_display_services(b"iPad13,1");
+        assert_eq!(g_nodes()[2].props.get(b"display-scale").unwrap().s, 3u32.to_le_bytes());
+        sanitize_display_services(b"iPad17,3");
+        sanitize_display_services(b"iPad17,3");
+        let props = &g_nodes()[1].props;
+        assert_eq!(props.get(b"artwork-device-idiom").unwrap().s, b"pad\0");
+        assert_eq!(props.get(b"artwork-scale-factor").unwrap().s, 2u32.to_le_bytes());
+        assert_eq!(props.get(b"artwork-display-gamut").unwrap().s, b"sRGB\0");
+        assert_eq!(props.get(b"artwork-device-subtype").unwrap().s, 77u32.to_le_bytes());
+        assert_eq!(g_nodes()[2].props.get(b"display-scale").unwrap().s, 2u32.to_le_bytes());
+        reg().g_nodes = saved_nodes;
+        reg().g_dt_root = saved_root;
     }
 
     #[test]

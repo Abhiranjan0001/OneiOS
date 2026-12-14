@@ -2245,3 +2245,7 @@ with the matching signed ISP.mediacapture. The migration repairs rear
 stream references and removes stale zoom calibration while preserving
 the user's camera settings. Retry a reported concurrent preference
 change after the writer exits. Check [the hardware guide](hardware.md#v54-native-camera-routing-on-the-galaxy-s24-ultra).
+
+## Tab S9 native runtime update
+
+The [SM-X710 workflow](../.github/workflows/tab-s9-ipados.yml) sets ONEIOS_TAB_S9_GPU=1 for the extra format 542 patch and builds the audio and DNS guest parts alongside Reims on macOS. Their checksums travel in reims.sha256. The Linux package job restores executable modes and verifies both signing identifiers.

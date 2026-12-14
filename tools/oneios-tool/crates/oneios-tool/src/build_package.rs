@@ -896,6 +896,12 @@ fn notices(
     if with_ikernel {
         notice.push_str("\nbin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later ports of tiann/iDroid.\nTheir source is in runtime/ikernel and runtime/ikernel-gpuhost in the OneiOS repository.\nSee LICENSE.ikernel for the license text.\n");
         copy_file(&root.join("runtime/ikernel/LICENSE"), &stage.join("LICENSE.ikernel"))?;
+        if stage.join(pack::TAB_S9_SERVICES).is_dir() {
+            notice.push_str(&format!(
+                "\niDroidAudio.driver and idroid-dns are GPL-3.0-or-later. See LICENSE.ikernel.\nSource (guest/audio and guest/dns): https://github.com/tiann/iDroid/tree/{}/guest\n",
+                crate::build_ikernel::IDROID_COMMIT
+            ));
+        }
         let gpu_items = ikernel_gpu_staged_items(stage);
         if !gpu_items.is_empty() || stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
             notice.push_str(&format!(

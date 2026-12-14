@@ -8,13 +8,21 @@ bundle=System/Library/Extensions/reims-graphics.bundle
 fail() { echo "$*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || fail "Run as root in One UI"
 [ "$(getprop ro.product.model)" = SM-X710 ] || fail "Expected SM-X710"
-[ "$#" = 1 ] || fail "Pass --from-app or a local iPad17,3 24A446 IPSW path"
-[ ! -e "$dest" ] && [ ! -L "$dest" ] || fail "An ikernel-root already exists"
-[ ! -e "$S/disks" ] && [ ! -L "$S/disks" ] || fail "Existing disks directory, refusing to overwrite it"
+[ "$#" = 1 ] || fail "Pass --sync, --from-app or a local iPad17,3 24A446 IPSW path"
 [ -x "$R/bin/fwprep" ] && [ -x "$R/bin/ikernel" ] && [ -x "$R/lib/guest/reims-graphics.bundle/reims-graphics" ] || fail "Incomplete iKernel runtime"
 for proc in ikernel xnuhost; do
     if pidof "$proc" >/dev/null 2>&1; then fail "Stop $proc before setup"; fi
 done
+sync_services() {
+    "$R/bin/fwprep" tab-s9-services -root "$1" -guest "$R/lib/guest/TabS9Services.bundle"
+}
+if [ "$1" = --sync ]; then
+    [ -f "$dest/.system-volume" ] && [ -s "$dest/sbin/launchd" ] || fail "Missing prepared iKernel root"
+    sync_services "$dest"
+    exit 0
+fi
+[ ! -e "$dest" ] && [ ! -L "$dest" ] || fail "An ikernel-root already exists"
+[ ! -e "$S/disks" ] && [ ! -L "$S/disks" ] || fail "Existing disks directory, refusing to overwrite it"
 if [ "$1" = --from-app ]; then
     inputs=$S/make/inputs
     [ -s "$inputs/DeviceTree.j820ap.im4p" ] || fail "Missing J820 device tree"
@@ -49,6 +57,7 @@ mkdir -p "$work/root/System/Library/Extensions"
 [ ! -e "$work/root/$bundle" ] || fail "Unexpected graphics bundle"
 cp -R "$R/lib/guest/reims-graphics.bundle" "$work/root/$bundle"
 chmod 755 "$work/root/$bundle/reims-graphics"
+sync_services "$work/root"
 for part in sbin/launchd .system-volume private/var/.data-volume "$bundle/reims-graphics"; do
     [ -f "$work/root/$part" ] || fail "Missing $part"
 done

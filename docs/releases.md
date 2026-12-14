@@ -1072,3 +1072,7 @@ had keys of their own), the fork's `docs/oneios.md` "CI".
 ```sh
 for r in akshaynexus/OneiOS akshaynexus/OneOS; do base64 -w0 secrets/oneios-debug.keystore | gh secret set ONEIOS_DEBUG_KEYSTORE_B64 -R "$r"; done
 ```
+
+## Tab S9 native runtime update
+
+The [Tab S9 update](tab-s9.md#experimental-native-ikernel-on-sm-x710) adds guest audio, DNS, WebKit memory handling and widget rendering changes in 0.99.8-tabs9ikernel. The [previous build](https://github.com/Abhiranjan0001/OneiOS/commit/56cc4fbd) booted on hardware. The update awaits a tablet test.

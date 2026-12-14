@@ -248,12 +248,23 @@ fn prepare_source(ctx: &Ctx, idroid_src: &Path, gpu_src_root: &Path, pin: &Sourc
     let overlay_dir = ctx.root.join("runtime/ikernel-gpuhost/patches").join(&pin.name);
     let metal_patch_dir = ctx.root.join("userland/metal/ikernel-patches").join(&pin.name);
     let stamp_path = dir.join(".git/oneios-gpu-stamp");
-    let want_stamp = source_stamp(&pin.commit, &patch_dir, &overlay_dir, &metal_patch_dir)?;
+    let mut want_stamp = source_stamp(&pin.commit, &patch_dir, &overlay_dir, &metal_patch_dir)?;
     let mut patches = sorted_patch_files(&patch_dir)?;
     // OneiOS overlays run after the iDroid series, followed by ported Metal/render-correctness
     // patches under userland/metal/ikernel-patches/<name>. Every layer invalidates the stamp.
     patches.extend(sorted_patch_files(&overlay_dir)?);
     patches.extend(sorted_patch_files(&metal_patch_dir)?);
+    // Opt in only from the X710 runtime job. A change of profile or patch
+    // bytes invalidates the source stamp, including on a shared builder.
+    if pin.name == "metal2vulkan" && std::env::var("ONEIOS_TAB_S9_GPU").as_deref() == Ok("1") {
+        let tablet = ctx.root.join("userland/metal/ikernel-patches/tab-s9/metal2vulkan");
+        let extra = sorted_patch_files(&tablet)?;
+        if extra.is_empty() {
+            return Err("missing Tab S9 graphics patches".into());
+        }
+        want_stamp = source_stamp(&want_stamp, &patch_dir, &overlay_dir, &tablet)?;
+        patches.extend(extra);
+    }
     let has_patches = (patch_dir.is_dir() && patch_dir.join("prepare.sh").is_file()) || !patches.is_empty();
 
     // Fast path: already prepared at this exact commit + patch series with a clean tree.

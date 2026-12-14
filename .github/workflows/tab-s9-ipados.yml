@@ -118,6 +118,7 @@ jobs:
     uses: ./.github/workflows/metal-plugin.yml
     with:
       reims_only: true
+      tab_s9_services: true
 
   runtime-package:
     needs: [checks-and-tests, ipados-pins-and-kernel, ipad-metal, reims]
@@ -126,7 +127,8 @@ jobs:
     timeout-minutes: 75
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: '0.99.7-tabs9ikernel'
+      VERSION: '0.99.8-tabs9ikernel'
+      ONEIOS_TAB_S9_GPU: '1'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       SETUP_QEMU: '0'
@@ -211,7 +213,11 @@ jobs:
           path: out/ikernel/guest/System/Library/Extensions
       - name: Verify the same-run Reims guest
         working-directory: out/ikernel/guest/System/Library/Extensions
-        run: sha256sum --strict -c reims.sha256
+        run: |
+          set -euo pipefail
+          sha256sum --strict -c reims.sha256
+          test -s TabS9Services.bundle/iDroidAudio.driver/iDroidAudio
+          test -s TabS9Services.bundle/idroid-dns
       - name: Package hosted and native engines
         env:
           IKERNEL_DIR: ${{ github.workspace }}/out/ikernel
@@ -227,6 +233,13 @@ jobs:
           test -x "$d/bin/prepare-tab-s9-ikernel"
           cmp "$d/kernel/gpuaddon" "$d/kernel/24A446/gpuaddon"
           test -x "$d/bin/ikernel-gpuhost"
+          test -x "$d/bin/oneios-audio"
+          test -x "$d/lib/guest/TabS9Services.bundle/iDroidAudio.driver/iDroidAudio"
+          test -x "$d/lib/guest/TabS9Services.bundle/idroid-dns"
+          jq -e '.bundle == "TabS9Services.bundle" and .target == "iPad17,3 24A446" and
+            .files["idroid-dns"].identifier == "idroid-dns" and
+            .files["iDroidAudio.driver/iDroidAudio"].identifier == "dev.idroid.audio" and
+            (.cdhashes | length == 2)' "$d/lib/guest/TabS9Services.build.json"
           (cd "$d/lib/guest" && sha256sum --strict -c "$GITHUB_WORKSPACE/out/ikernel/guest/System/Library/Extensions/reims.sha256")
           jq -e '.kbs["24A446J820"].device == "iPad17,3" and any(.kernels[]; .build == "24A446J820" and .path == "kernel/24A446J820/xnu.macho")' "$d/runtime.json" >/dev/null
           cmp out/userland/NativeAdrenoMetal.gpuaddon "$d/kernel/gpuaddon"

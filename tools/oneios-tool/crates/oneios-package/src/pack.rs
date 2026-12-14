@@ -21,7 +21,8 @@
 //! A kernel collection (MH_FILESET) is refused with or without a record: it holds Apple's kexts and belongs to the
 //! image set.
 //! The other exception is the guest's own code under lib/guest/ (runtime/package.sh's METAL_DIR and CAMERA_DIR): our
-//! iOS plug-ins, built from source against the SDK's stubs. Each Mach-O there must be a thin arm64 library or bundle,
+//! iOS plug-ins and a single named DNS service, built from source against the SDK's stubs.
+//! Each Mach-O must be a thin arm64 library or bundle (or the recorded arm64e idroid-dns executable),
 //! signed ad hoc for iOS with an identifier that is not com.apple.* (Apple's own code is never ad hoc signed), and a
 //! file of NAME.bundle must have the CDHash that NAME.build.json beside the bundle lists for it. The Metal bundle
 //! (lib/guest/NativeAdrenoMetal.bundle) goes whole, with its oneios-target and a record of the same target; the
@@ -259,6 +260,12 @@ fn own_kernel(path: &Path, relative: &str) -> Result<Value> {
 const GUEST: &str = "lib/guest/";
 const MH_DYLIB: u32 = 6;
 const MH_BUNDLE: u32 = 8;
+pub const TAB_S9_SERVICES: &str = "lib/guest/TabS9Services.bundle";
+pub const TAB_S9_RECORD: &str = "lib/guest/TabS9Services.build.json";
+pub const TAB_S9_TARGET: &str = "iPad17,3 24A446";
+const TAB_S9_DNS: &str = "lib/guest/TabS9Services.bundle/idroid-dns";
+const TAB_S9_AUDIO: &str = "lib/guest/TabS9Services.bundle/iDroidAudio.driver/iDroidAudio";
+const TAB_S9_PLIST: &str = "lib/guest/TabS9Services.bundle/iDroidAudio.driver/Info.plist";
 /// What runtime/package.sh places there, and what the phone's `serve make-image` takes (runtime.json "metal", "camera").
 pub const METAL_BUNDLE: &str = "lib/guest/NativeAdrenoMetal.bundle";
 pub const METAL_RECORD: &str = "lib/guest/NativeAdrenoMetal.build.json";
@@ -293,7 +300,7 @@ fn load_record(stage: &Path, relative: &str, of: &str) -> Result<Value> {
 }
 
 /// A Mach-O under lib/guest/ is taken only as our own iOS plug-in: a thin 64-bit arm64 library or bundle (never an
-/// executable, a kext or a kernel collection), signed ad hoc for iOS with an identifier that is not Apple's (Apple's
+/// arbitrary executable, a kext or a kernel collection), signed ad hoc for iOS with an identifier that is not Apple's (Apple's
 /// own code is never ad hoc signed), and, inside a bundle, with the CDHash its build record lists for it.
 fn own_guest_code(stage: &Path, relative: &str) -> Result<oneios_tweaks::macho::Slice> {
     let path = stage.join(relative);
@@ -311,7 +318,16 @@ fn own_guest_code(stage: &Path, relative: &str) -> Result<oneios_tweaks::macho::
             "{relative}: a kernel collection (MH_FILESET) holds Apple's kexts; it belongs to the image set"
         ));
     }
-    if cputype != 0x0100_000c || !(filetype == MH_DYLIB || filetype == MH_BUNDLE) {
+    let service = match relative {
+        TAB_S9_DNS => Some((MH_EXECUTE, "idroid-dns")),
+        TAB_S9_AUDIO => Some((MH_BUNDLE, "dev.idroid.audio")),
+        _ => None,
+    };
+    let allowed_type = match service {
+        Some((kind, _)) => filetype == kind,
+        None => matches!(filetype, MH_DYLIB | MH_BUNDLE),
+    };
+    if cputype != 0x0100_000c || !allowed_type {
         return refused(format!(
             "{relative}: a Mach-O under {GUEST} that is not an arm64 library or bundle (filetype {filetype})"
         ));
@@ -340,6 +356,21 @@ fn own_guest_code(stage: &Path, relative: &str) -> Result<oneios_tweaks::macho::
     }
     if let Some((record_path, file)) = bundle_record(relative) {
         let record = load_record(stage, &record_path, relative)?;
+        if let Some((_, id)) = service {
+            if slice.arch != "arm64e"
+                || slice.identifier != id
+                || record.get("target").and_then(Value::as_str) != Some(TAB_S9_TARGET)
+                || record.get("bundle").and_then(Value::as_str) != Some("TabS9Services.bundle")
+                || record
+                    .get("files")
+                    .and_then(|f| f.get(&file))
+                    .and_then(|f| f.get("identifier"))
+                    .and_then(Value::as_str)
+                    != Some(id)
+            {
+                return refused(format!("{relative}: expected the recorded arm64e {id} for {TAB_S9_TARGET}"));
+            }
+        }
         let listed =
             record.get("files").and_then(|f| f.get(&file)).and_then(|f| f.get("cdhash")).and_then(Value::as_str);
         if listed != Some(slice.cdhash.as_str()) {
@@ -659,6 +690,11 @@ fn checked(stage: &Path) -> Result<Checked> {
     for relative in files_of(stage)? {
         let path = stage.join(&relative);
         let name = relative.rsplit('/').next().unwrap_or(&relative).to_lowercase();
+        if relative.starts_with("lib/guest/TabS9Services.bundle/")
+            && !matches!(relative.as_str(), TAB_S9_DNS | TAB_S9_AUDIO | TAB_S9_PLIST)
+        {
+            return refused(format!("{relative}: unexpected Tab S9 service file"));
+        }
         match content_kind(&path)? {
             Some("Mach-O") if relative.starts_with(GUEST) => {
                 let slice = own_guest_code(stage, &relative)?;
@@ -706,6 +742,13 @@ fn checked(stage: &Path) -> Result<Checked> {
             return refused(format!(
                 "{relative}: the name matches {pattern} (Linux kernel module; not permitted in runtime package)"
             ));
+        }
+    }
+    if stage.join(TAB_S9_SERVICES).exists() || stage.join(TAB_S9_RECORD).exists() {
+        if !stage.join(TAB_S9_PLIST).is_file()
+            || ![TAB_S9_DNS, TAB_S9_AUDIO].iter().all(|&name| guest.iter().any(|(path, _)| path == name))
+        {
+            return refused("incomplete Tab S9 audio and DNS service bundle".to_string());
         }
     }
     let (metal, camera, metals, cameras) = guest_entries(stage, &guest)?;

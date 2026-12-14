@@ -133,7 +133,20 @@ The return log shows whether the watcher saw the request, stopped xnuhost, and r
 
 ## Experimental native iKernel on SM-X710
 
-Keep the hosted image staged for the app preflight. Native mode uses its own root and DRM takeover. Boot, acceleration, touch alignment and return to One UI need hardware testing. Back up the tablet first. Android takeover is preselected on SM-X710. XNU allows you to uncheck it. Native iKernel always uses takeover and needs the prepared root before switching.
+Keep the hosted image staged for the app preflight. Native mode uses its own root and DRM takeover. The [0.99.7 build](https://github.com/Abhiranjan0001/OneiOS/commit/56cc4fbd) reached SpringBoard on the SM-X710 with Reims presentation and an in-place volume-key return. Audio, Safari and Home Screen rendering had problems. Back up the tablet first. Android takeover is preselected on SM-X710. XNU allows you to uncheck it. Native iKernel always uses takeover and needs the prepared root before switching.
+
+### Updating an existing root to 0.99.8-tabs9ikernel
+
+Import the new runtime in OneOS. Keep the current image, root and disks. Check again validates the guest files without writing. The next real switch installs the signed CoreAudio driver and DNS service into the offline iPad17,3 24A446 root before Android stops. To do that step manually with the session stopped, use Termux under One UI.
+
+    su
+    cd /data/local/tmp/oneios
+    sh runtime/bin/prepare-tab-s9-ikernel --sync
+    sh oneios_switch.sh --check
+
+The switch should log iDroidAudio.driver and idroid-dns as updated or current. In the session log look for an audio link with a PCM format. Test speaker sound with a local sound, then open a fresh website in Safari after joining Wi-Fi. Compare WidgetRenderer pipeline failures and WebKit jetsam messages against the previous run. The new runtime keeps WebKit out of moderate-pressure widget cleanup, aligns iPad artwork at 2x and adds a format 542 framebuffer read path. These changes still need a device test.
+
+### First setup
 
 Install the matching APK and runtime from the same workflow. With runtime 0.99.6-tabs9ikernel or later, if OneOS made the image on this tablet and retained make/inputs, stop the session and run in Termux:
 

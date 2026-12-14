@@ -1306,6 +1306,33 @@ thread_local! {
     static t_victims: RefCell<Vec<Victim>> = const { RefCell::new(Vec::new()) };
 }
 
+// On 24A446 WebKit runs its networking, page and GPU workers as ExtensionKit
+// processes. Killing them in the widget batch tears down active Safari pages.
+// Allow recovery under severe pressure, after ordinary extensions and daemons.
+const TABLET_WEBKIT: [&[u8]; 4] = [
+    b"/System/Library/ExtensionKit/Extensions/NetworkingExtension.appex/com.apple.WebKit.Networking",
+    b"/System/Library/ExtensionKit/Extensions/GPUExtension.appex/com.apple.WebKit.GPU",
+    b"/System/Library/ExtensionKit/Extensions/WebContentExtension.appex/com.apple.WebKit.WebContent",
+    b"/System/Library/ExtensionKit/Extensions/WebContentEnhancedSecurityExtension.appex/com.apple.WebKit.WebContent.EnhancedSecurity",
+];
+
+fn pressure_tier(gp: &[u8], severe: bool, tablet: bool) -> Option<c_int> {
+    if find(gp, b".appex/").is_some() {
+        if tablet && TABLET_WEBKIT.contains(&gp) {
+            return severe.then_some(2);
+        }
+        return Some(0);
+    }
+    if severe
+        && !protected_daemon(gp)
+        && find(gp, b".app/").is_none()
+        && (gp.starts_with(b"/usr/libexec/") || gp.starts_with(b"/System/Library/"))
+    {
+        return Some(1);
+    }
+    None
+}
+
 fn shed_under_pressure() {
     let now = steady_now_ns();
     // Claim this second's look only when actually taking it: poll_children runs on every
@@ -1357,6 +1384,7 @@ fn shed_under_pressure() {
         return;
     }
     let severe = pct < 6;
+    let tablet = identity::get().machine() == c"iPad17,3" && identity::get().os_build() == c"24A446";
 
     t_victims.with(|cell| {
         let mut victims = cell.borrow_mut();
@@ -1370,15 +1398,7 @@ fn shed_under_pressure() {
                     continue;
                 }
                 let gp = cbuf(&(*p).path).to_bytes();
-                let tier = if find(gp, b".appex/").is_some() {
-                    0 // on-demand extension: shed first, restarted when asked again
-                } else if severe
-                    && !protected_daemon(gp)
-                    && find(gp, b".app/").is_none()
-                    && (gp.starts_with(b"/usr/libexec/") || gp.starts_with(b"/System/Library/"))
-                {
-                    1 // a non-core system daemon binary, never an app or protected daemon
-                } else {
+                let Some(tier) = pressure_tier(gp, severe, tablet) else {
                     continue;
                 };
                 let mut v = Victim { pid: (*p).pid, host: (*p).host_pid, tier, path: [0; 256] };
@@ -1394,7 +1414,7 @@ fn shed_under_pressure() {
         let mut killed = 0;
         // SAFETY: serialized by g_shed_last_ns CAS (at most one caller per second).
         let shed = unsafe { &mut *g_shed.get() };
-        for tier in 0..=1 {
+        for tier in 0..=2 {
             if killed >= budget {
                 break;
             }
@@ -3383,6 +3403,19 @@ mod tests {
         assert_eq!(wait_status_to_darwin(libc::SIGUSR1 | 0x80), 30 | 0x80);
         // WIFSTOPPED(SIGSTOP) -> (17 << 8) | 0x7f
         assert_eq!(wait_status_to_darwin((libc::SIGSTOP << 8) | 0x7f), (17 << 8) | 0x7f);
+    }
+
+    #[test]
+    fn tablet_safari_workers_survive_the_widget_batch() {
+        for path in TABLET_WEBKIT {
+            assert_eq!(pressure_tier(path, false, true), None);
+            assert_eq!(pressure_tier(path, true, true), Some(2));
+            assert_eq!(pressure_tier(path, false, false), Some(0));
+        }
+        assert_eq!(pressure_tier(b"/Applications/Test.app/Calendar.appex/com.apple.WebKit.GPU", false, true), Some(0));
+        assert_eq!(pressure_tier(b"/usr/libexec/idroid-dns", true, true), None);
+        assert_eq!(pressure_tier(b"/usr/libexec/optional", true, true), Some(1));
+        assert_eq!(pressure_tier(b"/Applications/MobileSafari.app/MobileSafari", true, true), None);
     }
 
     #[test]

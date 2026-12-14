@@ -559,38 +559,80 @@ fn own_jobs(root: &Path, daemons: &mut Dictionary) -> bool {
     let installer = installer_job();
     let mut changed = daemons.get(INSTALLER_JOB_KEY) != Some(&installer);
     daemons.insert(INSTALLER_JOB_KEY.into(), installer);
-    let old_dns_job = daemons.get(DNS_JOB_KEY).cloned();
-    let Some(services) = daemons
-        .get_mut(MDNS_JOB_KEY)
-        .and_then(Value::as_dictionary_mut)
-        .and_then(|mdns| mdns.get_mut("MachServices"))
-        .and_then(Value::as_dictionary_mut)
-    else {
-        return changed;
+    let install = match fs::metadata(root.join("usr/libexec/idroid-dns")) {
+        Ok(_) => true,
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(_) => return changed,
     };
-    const SERVICE: &str = "com.apple.dnssd.service";
-    match fs::metadata(root.join("usr/libexec/idroid-dns")) {
-        Ok(_) => {
-            let job = dict([
-                ("Label", s("dev.idroid.dns")),
-                ("ProgramArguments", strs(&["/usr/libexec/idroid-dns"])),
-                ("UserName", s("mobile")),
-                ("MachServices", dict([(SERVICE, b(true))])),
-                ("RunAtLoad", b(true)),
-                ("KeepAlive", b(true)),
-            ]);
-            let removed = services.remove(SERVICE).is_some();
-            changed |= removed || old_dns_job.as_ref() != Some(&job);
-            daemons.insert(DNS_JOB_KEY.into(), job);
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound && old_dns_job.is_some() => {
-            services.insert(SERVICE.into(), b(true));
-            daemons.remove(DNS_JOB_KEY);
-            changed = true;
-        }
-        Err(_) => {}
-    }
+    changed |= update_dns_job(daemons, MDNS_JOB_KEY, install).unwrap_or(false);
     changed
+}
+
+const DNS_SERVICE: &str = "com.apple.dnssd.service";
+
+/// Keep mDNSResponder's other services, including its control channel.
+fn update_dns_job(daemons: &mut Dictionary, mdns_key: &str, install: bool) -> Option<bool> {
+    let old_dns_job = daemons.get(DNS_JOB_KEY).cloned();
+    let services = daemons.get_mut(mdns_key)?.as_dictionary_mut()?.get_mut("MachServices")?.as_dictionary_mut()?;
+    if install {
+        let job = dict([
+            ("Label", s("dev.idroid.dns")),
+            ("ProgramArguments", strs(&["/usr/libexec/idroid-dns"])),
+            ("UserName", s("mobile")),
+            ("MachServices", dict([(DNS_SERVICE, b(true))])),
+            ("RunAtLoad", b(true)),
+            ("KeepAlive", b(true)),
+        ]);
+        let removed = services.remove(DNS_SERVICE).is_some();
+        let changed = removed || old_dns_job.as_ref() != Some(&job);
+        daemons.insert(DNS_JOB_KEY.into(), job);
+        Some(changed)
+    } else if old_dns_job.is_some() {
+        services.insert(DNS_SERVICE.into(), b(true));
+        daemons.remove(DNS_JOB_KEY);
+        Some(true)
+    } else {
+        Some(false)
+    }
+}
+
+/// Refresh only DNS on an existing tablet. Do not re-prune the cache, edit disabled
+/// jobs, or register an installer that this runtime does not ship.
+pub(crate) fn tablet_dns_cache(raw: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mut doc = parse_launchd_doc(raw)?;
+    let daemons = doc
+        .get_mut("LaunchDaemons")
+        .and_then(Value::as_dictionary_mut)
+        .ok_or_else(|| errorf!("launchd.plist has no LaunchDaemons"))?;
+    let mut responder = None;
+    for (key, value) in daemons.iter() {
+        if key == DNS_JOB_KEY {
+            continue;
+        }
+        let Some(job) = value.as_dictionary() else {
+            continue;
+        };
+        let Some(services) = job.get("MachServices").and_then(Value::as_dictionary) else {
+            continue;
+        };
+        let label = job.get("Label").and_then(Value::as_string).unwrap_or_default();
+        let mdns =
+            key == MDNS_JOB_KEY || matches!(label, "com.apple.mDNSResponder" | "com.apple.mDNSResponder.reloaded");
+        if services.contains_key(DNS_SERVICE) {
+            if !mdns || responder.as_ref().is_some_and(|(_, owns)| *owns) {
+                return Err(errorf!("unexpected owner of {DNS_SERVICE}: {key}"));
+            }
+            responder = Some((key.clone(), true));
+        } else if mdns && responder.is_none() {
+            responder = Some((key.clone(), false));
+        }
+    }
+    let (key, _) = responder.ok_or_else(|| errorf!("no mDNSResponder MachServices in tablet launchd.plist"))?;
+    match update_dns_job(daemons, &key, true) {
+        Some(true) => marshal_binary(&Value::Dictionary(doc)).map(Some),
+        Some(false) => Ok(None),
+        None => Err(errorf!("cannot register {DNS_SERVICE}")),
+    }
 }
 
 pub fn job_cmd(args: &[String]) -> Result<()> {

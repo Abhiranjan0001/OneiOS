@@ -1219,3 +1219,7 @@ The disabled policy applies again after syncing with cellular off. The migration
 test covers both settings, a repeat sync and listener preservation. The updated
 cache was staged for Boot 34. Listener availability alone proves neither modem
 startup nor a working call.
+
+## Tab S9 native runtime update
+
+On [SM-X710](tab-s9.md#experimental-native-ikernel-on-sm-x710), native iKernel publishes 2x pad artwork and the switch updates the offline CoreAudio driver and DNS job. The DNS bridge handles com.apple.dnssd.service while mDNSResponder keeps its control service.

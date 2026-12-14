@@ -789,7 +789,36 @@ fn stage_gpu_stack_from_dir(root: &Path, dir: &Path, out: &Path) -> Result<()> {
         fs::set_permissions(&dest_record, fs::Permissions::from_mode(0o644))
             .map_err(|e| format!("{}: {e}", dest_record.display()))?;
     }
+    stage_tab_s9_services(root, &bundle, out, raw)?;
     validate_gpu_stack(out)
+}
+
+/// The optional X710 archive travels with Reims. Restore executable modes lost in
+/// artifact transport and record just these three files, never the entire guest tree.
+fn stage_tab_s9_services(root: &Path, reims: &Path, out: &Path, raw: bool) -> Result<()> {
+    use oneios_package::pack::{TAB_S9_RECORD, TAB_S9_SERVICES, TAB_S9_TARGET};
+    let source = reims.with_file_name("TabS9Services.bundle");
+    if !source.try_exists().map_err(|e| format!("{}: {e}", source.display()))? {
+        return Ok(());
+    }
+    let dest = out.join(TAB_S9_SERVICES);
+    for (file, mode) in
+        [("idroid-dns", 0o755), ("iDroidAudio.driver/iDroidAudio", 0o755), ("iDroidAudio.driver/Info.plist", 0o644)]
+    {
+        let src = source.join(file);
+        let meta = fs::symlink_metadata(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(format!("{}: missing or invalid Tab S9 guest service", src.display()));
+        }
+        copy_into_place(&src, &dest.join(file), mode)?;
+    }
+    let record = out.join(TAB_S9_RECORD);
+    if !raw {
+        return copy_into_place(&source.with_file_name("TabS9Services.build.json"), &record, 0o644);
+    }
+    oneios_ios::metal::bundle_record(root, &dest, &record, TAB_S9_TARGET, &[format!("iDroid={IDROID_COMMIT}")])
+        .map_err(|e| format!("{}: {e:#}", record.display()))?;
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).map_err(|e| format!("{}: {e}", record.display()))
 }
 
 pub(crate) fn stage_runtime_from_dir(root: &Path, ikernel_dir: &Path, out: &Path) -> Result<()> {
