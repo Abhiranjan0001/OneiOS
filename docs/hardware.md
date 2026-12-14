@@ -2905,6 +2905,13 @@ MMAP, mixer, burst and stalled-stream recovery. Update `ikernel`, `xnuhost`, `on
 the signed `iDroidAudio.driver` together. On the phone verify `PCM passthrough`, `slips +0/-0`,
 no silence cuts or drops and listen for crackling after pauses and output switches.
 
+During [Boot 46 local playback](port-handoff/boot46-pcm.md) the speaker ring grew to
+270 ms and drained without dropping samples. Two host regressions exposed a blocking
+speaker index query during startup and a lost reconnect request on a second START.
+The sender now starts independently of the read-only index query and retains pending
+recovery work. See [Safari and AirPlay playback](port-handoff/boot45-playback.md)
+for the separate media cache and renderer waits.
+
 ### The phone [F]
 
 - One ALSA card, `pineapple-mtp-snd-card`. Codec WCD939x (`qcom,wcd939x-codec`, DT line 24679; modules

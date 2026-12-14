@@ -116,12 +116,47 @@ pub fn prepare_data(root: &Path, ikernel: &str, lockscreen: bool) -> Result<()> 
     write_plist(managed.join("com.apple.coreanimation.plist"), &ca_medina_prefs)?;
     write_plist(managed.join(".GlobalPreferences.plist"), &ca_fb_prefs)?;
     apply_hosted_ios_prefs(&v)?;
+    if !watch {
+        // Seed only new domains here. sync-v54 handles the guarded merge
+        // of existing guest files, including their ownership metadata.
+        let airplay = root.join(AIRPLAY_PREFS);
+        if fs::symlink_metadata(&airplay).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
+            if let Some(bytes) = airplay_clock_default(None)? {
+                crate::util::write_file(&airplay, &bytes, 0o600)?;
+            }
+        }
+    }
     seed_wifi_config(&v)?;
     stage_system_apps(root)?;
     mark_migrated(root, &v)?;
     prune_launchd_cache(root)?;
     ensure_own_jobs(root)?;
     disable_daemons(&v.join("db/com.apple.xpc.launchd"), watch)
+}
+
+pub const AIRPLAY_PREFS: &str = "private/var/mobile/Library/Preferences/com.apple.airplay.plist";
+
+/// The local Mach clocks do not supply a network grandmaster. Have the sender negotiate
+/// its stock NTP clock with the receiver. Preserve explicit choices and
+/// peer data. A malformed file must never turn into an empty dictionary.
+pub fn airplay_clock_default(existing: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+    const KEY: &str = "forceAirPlay2NTP";
+    let mut values = match existing {
+        Some(raw) => {
+            unmarshal(raw)?.into_dictionary().ok_or_else(|| errorf!("AirPlay preferences require a dictionary"))?
+        }
+        None => Dictionary::new(),
+    };
+    if values.contains_key(KEY) {
+        return Ok(None);
+    }
+    values.insert(KEY.into(), int(1));
+    let values = Value::Dictionary(values);
+    if existing.is_some_and(|raw| !raw.starts_with(b"bplist")) {
+        marshal_xml_indent(&values).map(Some)
+    } else {
+        crate::plistx::marshal_binary(&values).map(Some)
+    }
 }
 
 fn merge_plist_entries(path: impl AsRef<Path>, entries: &[(&str, Value)]) -> Result<()> {
@@ -581,6 +616,27 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn airplay_ntp_defaults_are_lossless_and_respect_explicit_choices() {
+        let seed = airplay_clock_default(None).unwrap().unwrap();
+        assert_eq!(unmarshal(&seed).unwrap(), dict([("forceAirPlay2NTP", int(1))]));
+        assert!(airplay_clock_default(Some(&seed)).unwrap().is_none());
+        let other = dict([("Output", s("local")), ("Blob", Value::Data(vec![0xff, 0, 2]))]);
+        for raw in [marshal_xml_indent(&other).unwrap(), crate::plistx::marshal_binary(&other).unwrap()] {
+            let merged = airplay_clock_default(Some(&raw)).unwrap().unwrap();
+            assert_eq!(merged.starts_with(b"bplist"), raw.starts_with(b"bplist"));
+            let mut value = unmarshal(&merged).unwrap();
+            assert_eq!(value.as_dictionary_mut().unwrap().remove("forceAirPlay2NTP"), Some(int(1)));
+            assert_eq!(value, other);
+        }
+        for choice in [int(0), int(1), b(false)] {
+            let old = marshal_xml_indent(&dict([("forceAirPlay2NTP", choice)])).unwrap();
+            assert!(airplay_clock_default(Some(&old)).unwrap().is_none());
+        }
+        assert!(airplay_clock_default(Some(b"truncated")).is_err());
+        assert!(airplay_clock_default(Some(&marshal_xml_indent(&s("value")).unwrap())).is_err());
+    }
+
+    #[test]
     fn test_stage_system_apps() {
         let dir = TempDir::new();
         let root = dir.path();
@@ -744,7 +800,9 @@ mod tests {
         assert_eq!(sb.get("RunAtLoad").and_then(Value::as_boolean), Some(true));
         assert_eq!(sb.get("KeepAlive").and_then(Value::as_boolean), Some(true));
 
-        assert!(!lds.contains_key("/System/Library/LaunchDaemons/com.apple.coreduetd.plist"));
+        let duet = lds["/System/Library/LaunchDaemons/com.apple.coreduetd.plist"].as_dictionary().unwrap();
+        assert!(duet.contains_key("MachServices"));
+        assert!(!duet.contains_key("RunAtLoad") && !duet.contains_key("LaunchEvents"));
 
         let inst = lds
             .get("/System/Library/LaunchDaemons/com.apple.mobile.installd.plist")

@@ -83,7 +83,6 @@ struct timeval32x {
     usec: i32,
     pad: i32,
 }
-static g_boottime: AtomicI64 = AtomicI64::new(0);
 static g_vmm_logged: AtomicBool = AtomicBool::new(false);
 static kZeroTimeval: timeval32x = timeval32x { sec: 0, usec: 0, pad: 0 };
 
@@ -155,10 +154,10 @@ static kEntries: &[Entry] = &[
     e!("kern.securelevel", [1, 9], || i32(0)),
     e!("kern.hostname", [1, 10], || str(if loader::is_macos() { c"Mac" } else { id().hostname() })),
     e!("kern.hostid", [1, 11], || i32(0)),
-    e!("kern.boottime", [1, 21], || Value::Timeval(timeval32x {
-        sec: g_boottime.load(Ordering::Relaxed),
-        ..kZeroTimeval
-    })),
+    e!("kern.boottime", [1, 21], || {
+        let us = crate::commpage::boot_wall_us();
+        Value::Timeval(timeval32x { sec: (us / 1_000_000) as i64, usec: (us % 1_000_000) as i32, pad: 0 })
+    }),
     e!("kern.waketime", [0], || Value::Timeval(kZeroTimeval)),
     e!("kern.maxfilesperproc", [1, 29], || i32(10240)),
     e!("kern.maxprocperuid", [1, 30], || i32(1000)),
@@ -187,7 +186,7 @@ static kEntries: &[Entry] = &[
     e!("kern.num_threads", [0], || i32(20480)),
     e!("kern.wq_max_threads", [0], || i32(512)),
     e!("kern.uuid", [0], || str(c"2E2AB47B-9C29-3D5B-9F11-2F6E6C2C1A27")),
-    e!("kern.bootsessionuuid", [0], || str(c"6F1B2B7C-34A4-4E0C-9B0A-1D4D8E2A9C10")),
+    e!("kern.bootsessionuuid", [0], || str(crate::commpage::boot_session_uuid())),
     e!("kern.osvariant_status", [0], || i64(0)),
     e!("kern.dyld_system_flags", [0], || i64(0)),
     e!("kern.monotonicclock", [0], || i32(1)),
@@ -531,17 +530,8 @@ fn kern_proc_pid(pid: i32, oldp: u64, oldlenp: u64) -> Sys {
     Sys::ok(0)
 }
 
-fn init_boottime() {
-    if g_boottime.load(Ordering::Relaxed) == 0 {
-        // SAFETY: a null argument asks libc to return the time without storing it.
-        let sec = unsafe { libc::time(core::ptr::null_mut()) } as i64 - 60;
-        let _ = g_boottime.compare_exchange(0, sec, Ordering::Relaxed, Ordering::Relaxed);
-    }
-}
-
 /// sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
-    init_boottime();
     let namep = a[0] as usize as *const c_int;
     let n = a[1] as u32;
     // SAFETY: as the C++: name is the guest's array of n ints.
@@ -625,7 +615,6 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
 
 /// sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
-    init_boottime();
     let nmp = a[0] as usize as *const u8;
     // SAFETY: as the C++: the guest's name of namelen bytes.
     let nm_all: &[u8] = if a[1] == 0 { &[] } else { unsafe { core::slice::from_raw_parts(nmp, a[1] as usize) } };
@@ -670,6 +659,16 @@ pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sysctl_reads_the_shared_commpage_epoch_and_session_id() {
+        let read = |name| (kEntries.iter().find(|e| e.name == name).unwrap().get)();
+        let Value::Timeval(boot) = read("kern.boottime") else { panic!("missing boot epoch") };
+        assert!((0..1_000_000).contains(&boot.usec));
+        assert_eq!(boot.sec as u64 * 1_000_000 + boot.usec as u64, crate::commpage::boot_wall_us());
+        let Value::Str(uuid) = read("kern.bootsessionuuid") else { panic!("missing boot uuid") };
+        assert_eq!(uuid, crate::commpage::boot_session_uuid());
+    }
 
     #[test]
     fn hv_vmm_present_hides_vmm_from_airplay_and_normal_daemons_keeping_bluetoothd_only() {

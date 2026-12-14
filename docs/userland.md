@@ -1180,6 +1180,18 @@ widget instances (PIDs 127 and 158). This identifies the watchdog but does
 not identify the call that timed out. Pressure kills retain the `ikernel: jetsam:`
 line and unaccounted exits retain `ended without notice: host signal 9`.
 
+### Native discovery and system services
+
+The iPhone v19 policy restores the stock on-demand `rapportd`, `deviceaccessd`,
+`coreduetd`, `biomed`, `searchd` and [`intelligentroutingd`](port-handoff/media-routing.md)
+jobs. The latter publishes the media route service queried by `mediaremoted`.
+On 24B156, `searchd` owns
+`com.apple.spotlight.IndexAgent`. Existing explicit disables of installed jobs
+are preserved. Watch policy is unchanged. The [V54 update](building.md#6-on-the-phone)
+restores jobs from the original cache and pairs the selected DNS helper with
+the correct [DNS-SD owner](port-handoff/airplay-resolver.md). Boot 40 verified
+the [pairing manager listener](port-handoff/airplay-services.md) and Bonjour discovery.
+
 ### Native Passbook widget services
 
 The 24B156 widget uses `PKPassLibrary`, `PKAccountService` and FinanceKitUI's

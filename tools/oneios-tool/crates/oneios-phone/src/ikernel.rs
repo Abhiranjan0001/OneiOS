@@ -28,9 +28,15 @@
 use crate::adb::{last_lines, Adb};
 use crate::log;
 use anyhow::{anyhow, bail, Context, Result};
+use oneios_fwprep::data::{airplay_clock_default, AIRPLAY_PREFS};
+pub use oneios_fwprep::launchd::DNS_UDP_MARKER;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+mod backup;
+mod clockcheck;
+mod home;
+mod netbench;
 
 /// Where ikernel lives on the phone.
 pub const IK_DIR: &str = "/data/local/tmp/oneios/ikernel";
@@ -92,6 +98,17 @@ const DEFAULT_MODELS: &str = "SM-S928";
 pub enum Command {
     /// Quarantine the generated ambient ClockPoster cache after repeated missing-descriptor crashes (iOS stopped).
     RepairAmbientClock,
+    /// Find specific app identifiers in the saved native Dock and Home Screen. Slots are one-based.
+    Home {
+        #[arg(required = true, value_name = "BUNDLE_ID")]
+        bundles: Vec<String>,
+    },
+    /// Save and verify the installed V54 runtime and guest update files before changing a stopped root
+    Backup {
+        /// New private output directory
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Push `oneios-tool build ikernel`'s output (bin/, guest/, gpu/) to /data/local/tmp/oneios/ikernel, checked
     Stage {
         /// The build's output folder
@@ -209,6 +226,24 @@ pub enum Command {
         #[arg(long)]
         save: Option<PathBuf>,
     },
+    /// Check Mach clocks, wake deadlines and local TimeSync on a stopped takeover root
+    Clockcheck {
+        /// Output directory of build ikernel guest --guest-parts tests
+        #[arg(long, default_value = "out/ikernel")]
+        from: PathBuf,
+    },
+    /// Check disk-backed audio reads, writes and completion waits on a stopped takeover root
+    Aiocheck {
+        /// Output directory of build ikernel guest --guest-parts tests
+        #[arg(long, default_value = "out/ikernel")]
+        from: PathBuf,
+    },
+    /// Compare Android and native iOS loopback TCP on a stopped takeover root
+    Netbench {
+        /// Output directory of build ikernel guest --guest-parts netbench
+        #[arg(long, default_value = "out/ikernel")]
+        from: PathBuf,
+    },
     /// Drive a true high-rate (default 120 Hz) continuous touch-drag benchmark on a live ikernel session with zero
     /// phone-side usleep forks, and report scanout FPS, delivery latency, KGSL clock, and temperatures
     Bench {
@@ -245,6 +280,9 @@ pub enum Command {
         /// Optional local ikernel-gpsd binary to stage into ikernel-root/usr/libexec/ikernel-gpsd
         #[arg(long)]
         gpsd: Option<PathBuf>,
+        /// Stage the signed UDP-only idroid-dns helper and move DNS-SD back to stock mDNSResponder
+        #[arg(long, value_name = "FILE")]
+        dns: Option<PathBuf>,
         /// Stage an arm64e Ultra Island dylib for SpringBoard on supported Galaxy Ultras (24B156 only).
         #[arg(long)]
         ultra_island: Option<PathBuf>,
@@ -1055,7 +1093,11 @@ pub fn collect_update_items(
     let mut items = Vec::new();
     let mut push_rt = |rel: &str, local: &Path| -> Result<()> {
         valid_rel_path(rel, "runtime file")?;
-        let mode = if rel.starts_with("bin/") { "0755" } else { "0644" };
+        let mode = if rel.starts_with("bin/") || rel == "lib/guest/reims-graphics.bundle/reims-graphics" {
+            "0755"
+        } else {
+            "0644"
+        };
         items.push(UpdateItem {
             local: local.to_path_buf(),
             rel: rel.to_string(),
@@ -1162,10 +1204,11 @@ fi
             continue;
         }
         if let Some((_, original_sha)) = original_files.iter().find(|(rel, _)| item.in_root && *rel == item.rel) {
-            // Camera's guest owner/mode can differ from Linux's via user.idroid.{owner,mode}.
-            let preserve = if item.rel == CAMERA_PREFS { " -p --preserve=xattr" } else { " -p" };
+            // Mobile's guest owner/mode can differ from Linux's via user.idroid.{owner,mode}.
+            let preserve =
+                if matches!(item.rel.as_str(), CAMERA_PREFS | AIRPLAY_PREFS) { " -p --preserve=xattr" } else { " -p" };
             s += &format!(
-                "if [ -f \"{dst}\" ] && [ \"$(sha256sum \"{dst}\" | cut -d' ' -f1)\" = \"{original_sha}\" ]; then\n\
+                "if [ ! -L \"{dst}\" ] && [ -f \"{dst}\" ] && [ \"$(sha256sum \"{dst}\" | cut -d' ' -f1)\" = \"{original_sha}\" ]; then\n\
                    rm -f \"{dst}.part\"\n\
                    cp{preserve} \"{dst}\" \"{dst}.part\"\n\
                    cat \"{src}\" > \"{dst}.part\"\n\
@@ -1179,7 +1222,7 @@ fi
             );
             continue;
         }
-        if item.in_root && item.rel == CAMERA_PREFS {
+        if item.in_root && matches!(item.rel.as_str(), CAMERA_PREFS | AIRPLAY_PREFS) {
             // A first-run seed has no previous hash. Never replace a file created since the pull.
             // Root creates the host file. Without an owner xattr, ikernel's darwin::default_owner
             // maps /private/var/mobile to guest 501:501, so mode 0600 gives mobile read/write.
@@ -1227,7 +1270,10 @@ fi
 
 fn update_staged(adb: &Adb, items: &[UpdateItem], original_files: &[(String, String)]) -> Result<()> {
     let push_dir = format!("{PUSH}-upd");
-    adb.shell(&format!("rm -rf {push_dir} && mkdir -p {push_dir}"))?;
+    let setup = adb.shell(&format!("umask 077; rm -rf {push_dir} && mkdir {push_dir}"))?;
+    if !setup.ok() {
+        bail!("creating private update directory failed");
+    }
     for (idx, item) in items.iter().enumerate() {
         let dest = format!("{push_dir}/f{idx}");
         adb.push(&item.local.display().to_string(), &dest)
@@ -1710,6 +1756,11 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
     let adb = connect(serial)?;
     match command {
         Command::Stage { dir } => stage(&adb, &dir).map(|_| 0),
+        Command::Clockcheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Clock).map(|_| 0),
+        Command::Aiocheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Aio).map(|_| 0),
+        Command::Netbench { from } => netbench::run(&adb, &from).map(|_| 0),
+        Command::Backup { out } => backup::run(&adb, &out).map(|_| 0),
+        Command::Home { bundles } => home::run(&adb, &bundles).map(|_| 0),
         Command::PrepareRoot { ipsw, rust, min_free_gb, force } => {
             prepare_root(&adb, ipsw.as_deref(), rust, min_free_gb, force).map(|_| 0)
         }
@@ -1735,16 +1786,21 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::Update { .. } => update_staged(&adb, update_items.as_deref().unwrap(), &[]).map(|_| 0),
         Command::Diag { stacks, save } => diag(&adb, stacks, save.as_deref()).map(|_| 0),
         Command::Bench { seconds, hz, save, unlock } => bench(&adb, seconds, hz, save.as_deref(), unlock).map(|_| 0),
-        Command::SyncV54 { devicetree, audio_driver, camera_provider, gpsd, ultra_island, oneios_app } => sync_v54(
-            &adb,
-            devicetree.as_deref(),
-            audio_driver.as_deref(),
-            camera_provider.as_deref(),
-            gpsd.as_deref(),
-            ultra_island.as_deref(),
-            oneios_app.as_deref(),
-        )
-        .map(|_| 0),
+        Command::SyncV54 { devicetree, audio_driver, camera_provider, gpsd, dns, ultra_island, oneios_app } => {
+            sync_v54(
+                &adb,
+                V54Input {
+                    devicetree: devicetree.as_deref(),
+                    audio_driver: audio_driver.as_deref(),
+                    camera_provider: camera_provider.as_deref(),
+                    gpsd: gpsd.as_deref(),
+                    dns: dns.as_deref(),
+                    ultra_island: ultra_island.as_deref(),
+                    oneios_app: oneios_app.as_deref(),
+                },
+            )
+            .map(|_| 0)
+        }
     }
 }
 
@@ -2073,15 +2129,34 @@ fn inject_island(bytes: &[u8], model: &str) -> Result<Vec<u8>> {
 ///    `System/Library/MediaCapture/ISP.mediacapture`.
 /// 5. Applies the verified 24B156 `-[CADisplayMode preferredScale]` @3x patch to `dyld_shared_cache_arm64e.01`
 ///    (gated on UUID `78b55cff20f43a3981afb6530b7e9789` and exact original/patched words).
-pub fn sync_v54(
-    adb: &Adb,
-    devicetree: Option<&Path>,
-    audio_driver: Option<&Path>,
-    camera_provider: Option<&Path>,
-    gpsd: Option<&Path>,
-    ultra_island: Option<&Path>,
-    oneios_app: Option<&Path>,
-) -> Result<()> {
+struct V54Input<'a> {
+    devicetree: Option<&'a Path>,
+    audio_driver: Option<&'a Path>,
+    camera_provider: Option<&'a Path>,
+    gpsd: Option<&'a Path>,
+    dns: Option<&'a Path>,
+    ultra_island: Option<&'a Path>,
+    oneios_app: Option<&'a Path>,
+}
+
+fn dns_payload(path: &Path) -> Result<Vec<u8>> {
+    let binary = fs::read(path).with_context(|| format!("reading --dns {}", path.display()))?;
+    if validate_oneios_app_header(&binary).is_err() {
+        bail!("--dns requires an arm64e Mach-O executable");
+    }
+    let slices = oneios_tweaks::macho::describe(&binary).map_err(|e| anyhow!("--dns signature: {e}"))?;
+    if !matches!(slices.as_slice(), [s] if s.identifier=="idroid-dns")
+        || !binary.windows(DNS_UDP_MARKER.len()).any(|w| w == DNS_UDP_MARKER.as_bytes())
+    {
+        bail!("--dns requires the UDP-only idroid-dns from 'oneios-tool build ikernel guest --guest-parts dns'");
+    }
+    Ok(binary)
+}
+
+fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let V54Input { devicetree, audio_driver, camera_provider, gpsd, dns, ultra_island, oneios_app } = input;
+    let dns_binary = dns.map(dns_payload).transpose()?;
     let island = if let Some(path) = ultra_island {
         use std::io::Read;
         let mut header = [0; 32];
@@ -2103,6 +2178,14 @@ pub fn sync_v54(
     let extra_items = sync_v54_extra_items(audio_driver, camera_provider, gpsd)?;
     let work = std::env::temp_dir().join(format!("oneios-sync-v54-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
+    fs::DirBuilder::new().mode(0o700).create(&work)?;
+    struct WorkGuard<'a>(&'a Path);
+    impl Drop for WorkGuard<'_> {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(self.0);
+        }
+    }
+    let _guard = WorkGuard(&work);
     let root_tmp = work.join("root");
     let idroid_dir = root_tmp.join("System/Library/Caches/idroid");
     let cs_dir = root_tmp.join("System/Library/CoreServices");
@@ -2144,8 +2227,17 @@ pub fn sync_v54(
          if [ -e \"$CONF\" ]; then cp \"$CONF\" \"$P/xnuhost.conf\"; else touch \"$P/xnuhost.conf\"; fi\n\
          getprop gsm.version.baseband > \"$P/baseband_version\" 2>/dev/null || : > \"$P/baseband_version\"\n\
          cp \"$R/System/Library/CoreServices/SystemVersion.plist\" \"$P/SystemVersion.plist\" 2>/dev/null || true\n\
-         cp \"$R/private/var/db/com.apple.xpc.launchd/disabled.plist\" \"$P/disabled.plist\" 2>/dev/null || true\n\
+         if [ -f \"$R/private/var/db/com.apple.xpc.launchd/disabled.plist\" ]; then\n\
+           cp \"$R/private/var/db/com.apple.xpc.launchd/disabled.plist\" \"$P/disabled.plist\"\n\
+           echo '@@V54_DISABLED_PRESENT'\n\
+         fi\n\
          if [ -e \"$R/{CAMERA_PREFS}\" ]; then cp \"$R/{CAMERA_PREFS}\" \"$P/com.apple.camera.plist\"; else echo '@@CAMERA_PREFS_ABSENT'; fi\n\
+         if [ -L \"$R/{AIRPLAY_PREFS}\" ]; then echo '@@REFUSED symlink at AirPlay preferences'; exit 1; fi\n\
+         if [ -e \"$R/{AIRPLAY_PREFS}\" ]; then\n\
+           [ -f \"$R/{AIRPLAY_PREFS}\" ] || exit 1\n\
+           digest=$(sha256sum \"$R/{AIRPLAY_PREFS}\" | cut -d' ' -f1)\n\
+           echo \"@@AIRPLAY_PREFS $digest\"\n\
+         else echo '@@AIRPLAY_PREFS absent'; fi\n\
          cp \"$R/private/var/root/Library/Preferences/.GlobalPreferences.plist\" \"$P/root_GlobalPreferences.plist\" 2>/dev/null || true\n\
          cp \"$R/private/var/preferences/.GlobalPreferences.plist\" \"$P/sys_GlobalPreferences.plist\" 2>/dev/null || true\n\
          LP=\"$R/{launchd_rel}\"\n\
@@ -2154,7 +2246,8 @@ pub fn sync_v54(
            cp \"$LP\" \"$P/launchd.plist\"\n\
          fi\n\
          if [ -f \"$R/usr/libexec/idroid-dns\" ]; then\n\
-           echo 1 > \"$P/has_idroid_dns\"\n\
+           cp \"$R/usr/libexec/idroid-dns\" \"$P/idroid-dns\"\n\
+           echo '@@V54_DNS_PRESENT'\n\
          fi\n\
          CAM=\"$R/{v54_cam_rel}\"\n\
          if [ -f \"$CAM.idroid-original\" ] || [ -f \"$CAM\" ]; then\n\
@@ -2208,7 +2301,9 @@ pub fn sync_v54(
 
     let _ =
         adb.pull(&format!("{pull_dir}/SystemVersion.plist"), &cs_dir.join("SystemVersion.plist").display().to_string());
-    let _ = adb.pull(&format!("{pull_dir}/disabled.plist"), &launchd_dir.join("disabled.plist").display().to_string());
+    if r.out.lines().any(|line| line == "@@V54_DISABLED_PRESENT") {
+        adb.pull(&format!("{pull_dir}/disabled.plist"), &launchd_dir.join("disabled.plist").display().to_string())?;
+    }
     // Only an explicit absence permits first-run defaults. An adb transfer failure must
     // never replace the saved format, last lens or other Camera preferences.
     let camera_prefs = root_tmp.join(CAMERA_PREFS);
@@ -2246,10 +2341,17 @@ pub fn sync_v54(
             adb.pull(&original, &xpc_dir.join("launchd.plist.orig").display().to_string())?;
         }
     }
-    let dns_flag = work.join("has_idroid_dns");
-    if adb.pull(&format!("{pull_dir}/has_idroid_dns"), &dns_flag.display().to_string()).is_ok() && dns_flag.exists() {
-        // Mirror the presence of /usr/libexec/idroid-dns so ensure_own_jobs() registers dev.idroid.dns.
-        fs::write(libexec_dir.join("idroid-dns"), b"")?;
+    let dns_local = libexec_dir.join("idroid-dns");
+    if let Some(binary) = dns_binary {
+        if !has_launchd_plist {
+            bail!("--dns requires a readable {launchd_rel} in ikernel-root");
+        }
+        // fwprep and the phone must both see the exact bytes that passed preflight.
+        fs::write(&dns_local, binary)?;
+    } else if r.out.lines().any(|s| s == "@@V54_DNS_PRESENT") {
+        // Missing and legacy helpers have different service ownership. A failed
+        // pull must never silently turn an installed helper into an absent one.
+        adb.pull(&format!("{pull_dir}/idroid-dns"), &dns_local.display().to_string())?;
     }
     let cam_orig_local = work.join("AVCaptureSession.plist");
     let has_v54_cam = !r.out.lines().any(|line| line == "@@V54_CAMERA_ABSENT");
@@ -2292,6 +2394,9 @@ pub fn sync_v54(
         .map_err(|e| anyhow!("sync_ikernel_daemons: {e}"))?;
     if has_launchd_plist {
         oneios_fwprep::launchd::ensure_own_jobs(&root_tmp).map_err(|e| anyhow!("ensure_own_jobs: {e}"))?;
+        if dns.is_some() {
+            oneios_fwprep::launchd::validate_native_dns(&launchd_local).map_err(|e| anyhow!("--dns: {e}"))?;
+        }
     }
     if let Some((_, model)) = &island {
         fs::write(&launchd_local, inject_island(&fs::read(&launchd_local)?, model)?)?;
@@ -2323,6 +2428,30 @@ pub fn sync_v54(
         },
     ];
     let mut original_files = Vec::new();
+    // Read this domain directly. It can contain user data and must never
+    // pass through the shared, readable pull directory. A failed transfer
+    // or a changed hash cannot be interpreted as a missing preference.
+    let stamp =
+        r.out.lines().find_map(|s| s.strip_prefix("@@AIRPLAY_PREFS ")).context("missing AirPlay snapshot status")?;
+    let existing = if stamp == "absent" {
+        None
+    } else {
+        let file = format!("/data/local/tmp/oneios/ikernel-root/{AIRPLAY_PREFS}");
+        let cmd = adb.root_cmd(&format!("[ ! -L {file} ] && cat {file}"));
+        let raw = adb.exec_out(&cmd)?.wait_with_output()?;
+        if !raw.status.success() || hex(&Sha256::digest(&raw.stdout)) != stamp {
+            bail!("could not verify the existing AirPlay preferences, leaving them unchanged");
+        }
+        Some(raw.stdout)
+    };
+    if let Some(bytes) = airplay_clock_default(existing.as_deref()).map_err(|e| anyhow!("AirPlay clock: {e}"))? {
+        if existing.is_some() {
+            original_files.push((AIRPLAY_PREFS.into(), stamp.to_owned()));
+        }
+        let local = root_tmp.join(AIRPLAY_PREFS);
+        fs::write(&local, bytes)?;
+        items.push(UpdateItem { local, rel: AIRPLAY_PREFS.into(), sha256: String::new(), mode: "0600", in_root: true });
+    }
     if original_camera_sha.as_ref() != Some(&sha256_file_local(&camera_prefs)?) {
         if let Some(sha) = original_camera_sha {
             original_files.push((CAMERA_PREFS.into(), sha));
@@ -2339,6 +2468,15 @@ pub fn sync_v54(
         items.push(UpdateItem {
             local: artifact.to_owned(),
             rel: ISLAND_LIB.trim_start_matches('/').into(),
+            sha256: String::new(),
+            mode: "0755",
+            in_root: true,
+        });
+    }
+    if dns.is_some() {
+        items.push(UpdateItem {
+            local: dns_local,
+            rel: "usr/libexec/idroid-dns".into(),
             sha256: String::new(),
             mode: "0755",
             in_root: true,
@@ -2910,6 +3048,21 @@ mod tests {
         assert!(root_only.find("pidof xnuhost ikernel").unwrap() < root_only.find("cp ").unwrap());
         assert!(!root_only.contains("runtime.sha256"));
         assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None).is_err());
+        let bundle = collect_update_items(
+            None,
+            None,
+            None,
+            &[
+                format!("lib/guest/reims-graphics.bundle/reims-graphics={}", gh.display()),
+                format!("lib/guest/reims-graphics.build.json={}", reg.display()),
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(bundle[0].mode, "0755");
+        assert_eq!(bundle[1].mode, "0644");
+        assert!(dns_payload(&gh).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2932,6 +3085,8 @@ mod tests {
             "/tmp/ISP.mediacapture",
             "--gpsd",
             "/tmp/ikernel-gpsd",
+            "--dns",
+            "/tmp/idroid-dns",
             "--ultra-island",
             "/tmp/island.dylib",
             "--oneios-app",
@@ -2939,7 +3094,8 @@ mod tests {
         ])
         .unwrap();
         match parsed.cmd {
-            Command::SyncV54 { devicetree, audio_driver, camera_provider, gpsd, ultra_island, oneios_app } => {
+            Command::SyncV54 { devicetree, audio_driver, camera_provider, gpsd, dns, ultra_island, oneios_app } => {
+                assert_eq!(dns.as_deref(), Some(Path::new("/tmp/idroid-dns")));
                 assert_eq!(devicetree.as_deref(), Some(Path::new("/tmp/dt.im4p")));
                 assert_eq!(audio_driver.as_deref(), Some(Path::new("/tmp/audio.driver")));
                 assert_eq!(camera_provider.as_deref(), Some(Path::new("/tmp/ISP.mediacapture")));
@@ -3208,10 +3364,17 @@ identity-udid-version=2
     #[test]
     #[cfg(target_os = "linux")]
     fn camera_sync_seeds_once_and_rejects_stale_preference_updates() {
+        for path in [CAMERA_PREFS, AIRPLAY_PREFS] {
+            check_mobile_preference_sync(path);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_mobile_preference_sync(path: &str) {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = std::env::temp_dir().join(format!("oneios-camera-sync-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        let prefs = dir.join("ikernel-root").join(CAMERA_PREFS);
+        let prefs = dir.join("ikernel-root").join(path);
         let run = |contents: &str, old: Option<&str>| {
             let upload = dir.join("upload");
             fs::create_dir(&upload).unwrap();
@@ -3221,10 +3384,10 @@ identity-udid-version=2
                 sha256: sha256_file_local(&local).unwrap(),
                 local,
                 in_root: true,
-                rel: CAMERA_PREFS.into(),
+                rel: path.into(),
                 mode: "0600",
             };
-            let snapshots = old.map(|sha| (CAMERA_PREFS.to_owned(), sha.to_owned()));
+            let snapshots = old.map(|sha| (path.to_owned(), sha.to_owned()));
             let script = update_script(&[item], snapshots.as_slice())
                 .replace(&format!("{PUSH}-upd"), "$PWD/upload")
                 .replace("/data/local/tmp/oneios", "$PWD");

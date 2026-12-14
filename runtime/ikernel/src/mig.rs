@@ -140,6 +140,7 @@ impl ReplySpec {
 
 const KERN_SUCCESS: i32 = 0;
 const KERN_INVALID_ARGUMENT: i32 = 4;
+const KERN_FAILURE: i32 = 5;
 const KERN_NOT_SUPPORTED: i32 = 46;
 const MIG_BAD_ID: i32 = -303;
 
@@ -591,9 +592,19 @@ pub fn serve(
             return 0;
         }
         MIG_host_get_clock_service => {
-            let name = ipc::kClockName;
-            let disp = MACH_MSG_TYPE_COPY_SEND;
-            *n = r.ports(&[name], &[disp], 1, &[]);
+            let service = if matches!(kind, Kobj::kHost | Kobj::kHostPriv) && rq.data_size == 4 && rq.nports == 0 {
+                match arg::<i32>(rq, 0) {
+                    0 => Some(ipc::kClockName),
+                    1 => Some(ipc::kCalendarClockName),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            *n = match service {
+                Some(name) => r.ports(&[name], &[MACH_MSG_TYPE_COPY_SEND], 1, &[]),
+                None => r.simple(KERN_INVALID_ARGUMENT, &[]),
+            };
             return 0;
         }
         MIG_host_get_special_port_from_user => {
@@ -1003,9 +1014,20 @@ pub fn serve(
             return 0;
         }
         MIG_clock_get_time => {
-            // SAFETY: clock_gettime fills ts.
-            let mut ts: libc::timespec = unsafe { core::mem::zeroed() };
-            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+            let ts = match (kind, rq.kobj_data) {
+                (Kobj::kClock, 0) => crate::commpage::tick_time(crate::commpage::absolute_time(), false),
+                (Kobj::kClock, 1) => {
+                    let Some(ts) = crate::commpage::calendar_time() else {
+                        *n = r.simple(KERN_FAILURE, &[]);
+                        return 0;
+                    };
+                    ts
+                }
+                _ => {
+                    *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                    return 0;
+                }
+            };
             let v: [u32; 2] = [ts.tv_sec as u32, ts.tv_nsec as u32];
             *n = r.simple(KERN_SUCCESS, bytes_of(&v));
             return 0;
@@ -1107,13 +1129,16 @@ pub fn serve(
             // (memory entry) [owner] ledger_tag, ledger_flags: whose footprint the entry's pages count
             // in. Core Audio's MemorySample gives a client's sound (a system sound, the keyboard's
             // click) to the client's identity token this way before it maps it, and drops the sound
-            // where the call fails. There are no ledgers here, so nothing moves; what XNU answers
-            // (tests/abi/memory_entry_ownership.c), in its order: flags other than
+            // where the call fails. Keep XNU's check order: flags other than
             // VM_LEDGER_FLAGS_USER are refused; giving the pages to another task, the network tag
             // and the no-footprint flags need com.apple.private.memory.ownership_transfer (audiomxd
             // has it); then refused are tags outside VM_LEDGER_TAG_UNCHANGED..VM_LEDGER_TAG_MAX and
             // what is no entry or has no object of its own to give, and VM_LEDGER_TAG_NONE for one
-            // that is not purgeable. An owner that is no task is none.
+            // that is not purgeable. A null owner leaves the existing charge in place.
+            if rq.nports != 1 || rq.data_size != 8 || rq.data.is_null() {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
             let tag: i32 = arg(rq, 0);
             let flags: i32 = arg(rq, 4);
             if (flags & !3) != 0 {
@@ -1122,10 +1147,22 @@ pub fn serve(
             }
             let me = ipc::current_task();
             let mut od: u64 = 0;
-            let owner = if rq.nports != 0 { ipc::kobject_of(rq.ports[0], Some(&mut od)) } else { Kobj::kNone };
-            let other = (owner == Kobj::kTask && (od as c_int) != me)
-                || (owner == Kobj::kTaskIdentityToken
-                    && ((od as u32 as c_int) != me || ((od >> 32) as i32) != ipc::pid_of_task(me)));
+            let target = if rq.ports[0] == 0 {
+                None
+            } else {
+                let owner = ipc::kobject_of(rq.ports[0], Some(&mut od));
+                let task = od as c_int;
+                let pid = ipc::pid_of_task(task);
+                if pid < 0
+                    || !matches!(owner, Kobj::kTask | Kobj::kTaskIdentityToken)
+                    || (owner == Kobj::kTaskIdentityToken && (od >> 32) as i32 != pid)
+                {
+                    *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                    return 0;
+                }
+                Some((task, pid))
+            };
+            let other = target.is_some_and(|(task, _)| task != me);
             let mut value = [0u8; 16];
             // SAFETY: g_exe_path is set at exec before guest threads run.
             let exe = cbuf(unsafe { &*crate::g_exe_path.get() });
@@ -1135,10 +1172,8 @@ pub fn serve(
                 *n = r.simple(8 /*KERN_NO_ACCESS*/, &[]);
                 return 0;
             }
-            let ledger = if kind == Kobj::kMemEntry { memobj::ledger_of(rq.kobj_data) } else { memobj::Ledger::kNone };
-            let ok = (-1..=5).contains(&tag)
-                && ledger != memobj::Ledger::kNone
-                && (tag != 0 || ledger == memobj::Ledger::kPurgeable);
+            let ok = kind == Kobj::kMemEntry
+                && memobj::assign_ownership(rq.kobj_data, target.map(|(_, pid)| pid), tag, flags);
             *n = r.simple(if ok { KERN_SUCCESS } else { KERN_INVALID_ARGUMENT }, &[]);
             return 0;
         }
@@ -1341,33 +1376,194 @@ mod tests {
         assert_eq!(r.payload, [2, 0, 0, 0, 1, 2, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1]);
     }
 
+    fn clock_reply(kind: Kobj, id: u32, kobj_data: u64, input: &[u8]) -> [u32; 16] {
+        let mut body = vec![0, 0, 0, 0, 1, 0, 0, 0];
+        body.extend_from_slice(input);
+        let mut rq = Request { id, body: body.as_ptr(), size: 24 + body.len() as u32, kobj_data, ..Default::default() };
+        assert!(parse(&mut rq));
+        let mut out = [0u8; 64];
+        let mut c = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let mut size = 0;
+        assert_eq!(serve(&mut c, kind, &rq, out.as_mut_ptr(), out.len() as u32, &mut size, &mut 0), 0);
+        assert!(size >= 36);
+        std::array::from_fn(|i| u32::from_ne_bytes(out[4 * i..4 * i + 4].try_into().unwrap()))
+    }
+
+    #[test]
+    fn mach_clock_services_distinguish_calendar_and_system() {
+        let service = |id: i32| clock_reply(Kobj::kHost, MIG_host_get_clock_service, 0, &id.to_ne_bytes());
+        let system = service(0);
+        let calendar = service(1);
+        assert_eq!(system[7], ipc::kClockName);
+        assert_ne!(calendar[7], system[7]);
+        assert_eq!(service(2)[8], KERN_INVALID_ARGUMENT as u32);
+        assert_eq!(clock_reply(Kobj::kHost, MIG_host_get_clock_service, 0, &[])[8], KERN_INVALID_ARGUMENT as u32);
+        assert_eq!(clock_reply(Kobj::kTask, MIG_clock_get_time, 0, &[])[8], KERN_INVALID_ARGUMENT as u32);
+    }
+
+    #[test]
+    fn mach_clock_system_matches_absolute_ticks() {
+        let ns = || crate::commpage::absolute_time() as u128 * 125 / 3;
+        let before = ns();
+        let out = clock_reply(Kobj::kClock, MIG_clock_get_time, 0, &[]);
+        let after = ns();
+        assert_eq!(out[8], 0);
+        assert!(out[10] < 1_000_000_000);
+        assert!((before..=after).contains(&(u128::from(out[9]) * 1_000_000_000 + u128::from(out[10]))));
+    }
+
+    #[test]
+    fn mach_clock_calendar_matches_realtime() {
+        let ns = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let before = ns();
+        let out = clock_reply(Kobj::kClock, MIG_clock_get_time, 1, &[]);
+        let after = ns();
+        assert_eq!(out[8], 0);
+        assert!(out[10] < 1_000_000_000);
+        assert!((before..=after).contains(&(u128::from(out[9]) * 1_000_000_000 + u128::from(out[10]))));
+    }
+
+    fn take_ownership(kind: Kobj, kobj_data: u64, owner: u32, tag: i32, flags: i32) -> i32 {
+        // One port descriptor, an NDR record and two inline integers.
+        let mut body = [0u8; 32];
+        body[..4].copy_from_slice(&1u32.to_ne_bytes());
+        body[4..8].copy_from_slice(&owner.to_ne_bytes());
+        body[14] = MACH_MSG_TYPE_COPY_SEND as u8;
+        body[20] = 1;
+        body[24..28].copy_from_slice(&tag.to_ne_bytes());
+        body[28..32].copy_from_slice(&flags.to_ne_bytes());
+        let mut rq = Request {
+            bits: MACH_MSGH_BITS_COMPLEX,
+            body: body.as_ptr(),
+            size: 24 + body.len() as u32,
+            id: MIG_mach_memory_entry_ownership_from_user,
+            kobj_data,
+            ..Default::default()
+        };
+        assert!(parse(&mut rq));
+        let mut out = [0u8; 64];
+        let mut n = 0u32;
+        let mut notifier = 0u64;
+        let mut c = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        assert_eq!(serve(&mut c, kind, &rq, out.as_mut_ptr(), out.len() as u32, &mut n, &mut notifier), 0);
+        assert!(n >= 36);
+        // Simple reply layout: 24-byte header + 8-byte NDR + 4-byte RetCode.
+        i32::from_ne_bytes(out[32..36].try_into().unwrap())
+    }
+
+    #[test]
+    fn webkit_purgeable_shared_entry_ownership() {
+        // The guest mapping and scratch directory are process-wide. Keep them
+        // separate from other memory-entry and filesystem tests.
+        const CHILD: &str = "IKERNEL_TEST_WEBKIT_MEMORY";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mig::tests::webkit_purgeable_shared_entry_ownership"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let scratch = std::env::temp_dir().join(format!("ikernel-webkit-memory-{}", std::process::id()));
+        std::fs::create_dir(&scratch).unwrap();
+        crate::path::set_shm_parent(&std::ffi::CString::new(scratch.as_os_str().as_encoded_bytes()).unwrap());
+        crate::shm::init();
+        ipc::init(1);
+        memobj::init();
+        let len = 2 * vm::kPage;
+        // SAFETY: use a hint with no MAP_FIXED and check the reservation before map_anon replaces it.
+        let reservation = unsafe {
+            libc::mmap(
+                vm::kAllocHint as *mut _,
+                len as usize,
+                libc::PROT_NONE,
+                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(reservation as u64, vm::kAllocHint);
+        let me = ipc::current_task();
+        let owner = ipc::task_port_name(me, 1);
+        assert_ne!(owner, 0);
+        let mut addr = vm::kAllocHint;
+        // WebCore SharedMemory::allocate and ::createSendRight on 24B156.
+        assert_eq!(vm::map_anon(&mut addr, len, 0, 3, 3), KERN_SUCCESS);
+        assert_eq!(addr, vm::kAllocHint);
+        // SAFETY: the test has just mapped this page read/write.
+        unsafe { (addr as *mut u32).write(0x2468) };
+        let mut size = len;
+        let mut name = 0;
+        assert_eq!(memobj::make_entry(&mut size, addr, 0x500041, 0, &mut name), KERN_SUCCESS);
+        let mut object = 0;
+        assert_eq!(ipc::kobject_of(name, Some(&mut object)), Kobj::kMemEntry);
+        // SAFETY: extracting a shared handle leaves the source mapped.
+        assert_eq!(unsafe { (addr as *const u32).read() }, 0x2468);
+        assert_eq!(memobj::charge_for_test(object), (1, 0, 0, len));
+        let receiver = ipc::task_create_for_spawn(2, me);
+        let other = ipc::task_port_name(receiver, 2);
+        assert_eq!(take_ownership(Kobj::kMemEntry, object, other, 4, 0), 8);
+        assert_eq!(take_ownership(Kobj::kMemEntry, object, name, 4, 0), KERN_INVALID_ARGUMENT);
+        let stale = ipc::kobject_port(Kobj::kTaskIdentityToken, (9u64 << 32) | me as u64);
+        assert_eq!(take_ownership(Kobj::kMemEntry, object, stale, 4, 0), KERN_INVALID_ARGUMENT);
+        assert_eq!(memobj::charge_for_test(object), (1, 0, 0, len));
+        ipc::become_task(receiver);
+        let receiver_self = ipc::task_port_name(receiver, 2);
+        assert_eq!(take_ownership(Kobj::kMemEntry, object, receiver_self, 4, 0), KERN_SUCCESS);
+        assert_eq!(take_ownership(Kobj::kMemEntry, object, receiver_self, -1, 0), KERN_SUCCESS);
+        assert_eq!(memobj::charge_for_test(object), (2, 4, 0, len));
+        ipc::become_task(me);
+
+        // A prefix or sub-entry may still be mapped, but it cannot move
+        // another process's charge for the entire backing object.
+        let mut prefix = vm::kPage;
+        let mut view = 0;
+        assert_eq!(memobj::make_entry(&mut prefix, addr, 0x500043, 0, &mut view), KERN_SUCCESS);
+        let mut partial = 0;
+        assert_eq!(ipc::kobject_of(view, Some(&mut partial)), Kobj::kMemEntry);
+        assert_eq!(take_ownership(Kobj::kMemEntry, partial, owner, 3, 0), KERN_INVALID_ARGUMENT);
+        assert_eq!(memobj::charge_for_test(object), (2, 4, 0, len));
+        assert_eq!(ipc::port_deallocate(view), 0);
+        assert_eq!(ipc::port_deallocate(name), 0);
+        assert_eq!(take_ownership(Kobj::kMemEntry, object, owner, 4, 0), KERN_INVALID_ARGUMENT);
+        assert_eq!(vm::deallocate(addr, len), 0);
+
+        // Plain, copied and partially overwritten ranges cannot gain
+        // ownership from an arbitrary request flag or a stale address.
+        for (allocation, extract, overwrite) in [(0, 0x540043, false), (2, 0x200003, false), (2, 0x500043, true)] {
+            assert_eq!(vm::map_anon(&mut addr, len, 0, allocation, 3), KERN_SUCCESS);
+            if overwrite {
+                let mut tail = addr + vm::kPage;
+                assert_eq!(vm::map_anon(&mut tail, vm::kPage, 0, 0x4000, 3), KERN_SUCCESS);
+            }
+            assert_eq!(memobj::make_entry(&mut size, addr, extract, 0, &mut name), KERN_SUCCESS);
+            assert_eq!(ipc::kobject_of(name, Some(&mut object)), Kobj::kMemEntry);
+            assert_eq!(take_ownership(Kobj::kMemEntry, object, owner, 4, 0), KERN_INVALID_ARGUMENT);
+            assert_eq!(ipc::port_deallocate(name), 0);
+            assert_eq!(vm::deallocate(addr, len), 0);
+        }
+        assert_eq!(vm::map_anon(&mut addr, len, 0, 2, 1), KERN_SUCCESS);
+        assert_eq!(memobj::make_entry(&mut size, addr, 0x500043, 0, &mut name), 2);
+        assert_eq!(vm::deallocate(addr, len), 0);
+        // SAFETY: deallocate reinstated the reservation.
+        unsafe { libc::munmap(reservation, len as usize) };
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
     #[test]
     fn memory_entry_ownership_rules() {
         let _shm_guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::shm::init();
         ipc::init(1);
         memobj::init();
-
-        let call_own = |kind: Kobj, kobj_data: u64, tag: i32, flags: i32| -> i32 {
-            let mut data = [0u8; 8];
-            data[0..4].copy_from_slice(&tag.to_ne_bytes());
-            data[4..8].copy_from_slice(&flags.to_ne_bytes());
-            let rq = Request {
-                id: MIG_mach_memory_entry_ownership_from_user,
-                kobj_data,
-                data: data.as_ptr(),
-                data_size: data.len() as u32,
-                ..Default::default()
-            };
-            let mut out = [0u8; 64];
-            let mut n = 0u32;
-            let mut notifier = 0u64;
-            let mut c = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
-            assert_eq!(serve(&mut c, kind, &rq, out.as_mut_ptr(), out.len() as u32, &mut n, &mut notifier), 0);
-            assert!(n >= 36);
-            // Simple reply layout: 24-byte header + 8-byte NDR + 4-byte RetCode.
-            i32::from_ne_bytes(out[32..36].try_into().unwrap())
-        };
+        let call_own = |kind, index, tag, flags| take_ownership(kind, index, 0, tag, flags);
 
         memobj::set_entry_ledger_for_test(1, true, memobj::Ledger::kNone);
         memobj::set_entry_ledger_for_test(2, true, memobj::Ledger::kTagged);

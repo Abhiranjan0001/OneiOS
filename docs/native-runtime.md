@@ -188,6 +188,13 @@ On the phone, check for backboardd setting notification port type 3 and calling 
 73 with type 3, then lock and unlock repeatedly. Verify the same backboardd and SpringBoard
 processes survive, with renewed framebuffer swaps and no flipbook assertion.
 
+### Native session clocks
+
+The guest uses a shared ARM counter origin, distinct system and calendar
+Mach clocks, and local TimeSync conversion services. See the
+[clock handoff](port-handoff/boot42-clock.md) and
+[stopped-root validation](port-handoff/clockcheck.md).
+
 ### Chrono startup on native 24B156 iPhones
 
 S24 Ultra Boots 24, 25, 27 and 30 trapped in `chronod` during display discovery.

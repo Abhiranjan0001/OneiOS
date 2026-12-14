@@ -12,6 +12,7 @@ use crate::global::{cbuf, Global};
 use crate::shm;
 
 mod awdl;
+mod time_sync;
 
 // Optional CLI override for the built-in panel geometry (--panel WxH[@PPI]); 0 falls back to identity::get().
 // Built-in panel geometry reported by IOMobileFramebufferShim and touch rim detection
@@ -1617,6 +1618,9 @@ fn load() {
     prune_unbacked_display_subsystems();
     size_disk();
     add_virtual_services();
+    if !crate::loader::is_macos() {
+        time_sync::publish(g_nodes());
+    }
     let mut i = 0;
     while i < g_nodes().len() && reg().g_battery < 0 {
         if conforms(&g_nodes()[i], b"IOPMPowerSource") {
@@ -6316,7 +6320,15 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             if !need_node(out) {
                 return true;
             }
+            if rd.left() < 4 {
+                out.ret = kIOReturnBadArgument;
+                return true;
+            }
             let type_ = rd.u32();
+            if time_sync::local(&g_nodes()[node as usize]) && type_ != time_sync::CLIENT_TYPE {
+                out.ret = kIOReturnUnsupported;
+                return true;
+            }
             if log_on(Log::kMissing) {
                 let cls_c = nul_terminated(&g_nodes()[node as usize].cls);
                 logf!("IOServiceOpen %s type %u", cls_c.as_ptr() as *const c_char, type_ as c_uint);
@@ -6500,6 +6512,18 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             let async_ = rq.id == 2866;
+            if !event_port {
+                let cn = &conns()[rq.kobj_data as usize];
+                let node = &g_nodes()[cn.node as usize];
+                if time_sync::local(node) {
+                    if async_ {
+                        out.ret = kIOReturnUnsupported;
+                    } else if let Err(err) = time_sync::call(node, &mut rd, out) {
+                        out.ret = err;
+                    }
+                    return true;
+                }
+            }
             // Preserve the caller's count. An empty reference is not an async PCI read.
             let mut async_ref = [0u64; 8];
             let mut async_port = 0u32;

@@ -14,6 +14,7 @@ use crate::shm;
 use crate::sys::errno;
 
 pub const kPage: u64 = 0x4000;
+pub const VM_FLAGS_PURGABLE: u32 = 0x2;
 pub const kGuestLo: u64 = 0x100000000; // 4 GiB: end of __PAGEZERO
                                        // WebKit needs a contiguous 32 GiB mmap for Gigacage. The fixed 34–50 GiB
                                        // reservation splits the address space below the commpages.
@@ -490,7 +491,7 @@ pub fn is_heap_tag(tag: u32) -> bool {
 }
 
 /// mach_vm_allocate / mach_vm_map of anonymous memory. *addr in/out; flags are VM_FLAGS_*
-/// (ANYWHERE 0x1, OVERWRITE 0x4000); mask is the alignment mask. Returns a kern_return_t.
+/// (ANYWHERE 0x1, PURGABLE 0x2, OVERWRITE 0x4000); mask is the alignment mask. Returns a kern_return_t.
 pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int) -> c_int {
     let len = round_up(size);
     if len == 0 {
@@ -548,6 +549,11 @@ pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int
         return 3;
     }
     mark(addr, len, true);
+    if flags & VM_FLAGS_PURGABLE != 0 {
+        // VM_FLAGS_PURGABLE belongs to this allocation, not to an arbitrary
+        // memory-entry request that might later mention the same address.
+        memobj::note_purgeable_allocation(addr, len, prot);
+    }
     *addr_io = addr;
     ilog!(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", addr as c_ulonglong, len as c_ulonglong, flags, prot);
     0

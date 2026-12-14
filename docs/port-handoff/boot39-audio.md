@@ -1,8 +1,11 @@
 # Boot 39 native speaker volume, stereo and MMAP recovery
 
 S24 Ultra, 2026-12-14, [PR 275](https://github.com/akshaynexus/OneiOS/pull/275).
-Boot 39 ran the previous helper. The [volume and stereo changes](https://github.com/akshaynexus/OneiOS/commit/a2d5670a79db4d433e7a26c8ae0a1542e211b5e4)
-and the recovery fix below are host-tested and Android-built, **not booted**.
+Boot 39 ran the previous helper. Boot 40 ran the [volume and stereo changes](https://github.com/akshaynexus/OneiOS/commit/cff6b152)
+and the [MMAP recovery fix](https://github.com/akshaynexus/OneiOS/commit/5648e027).
+The speaker retained index 10 of 15. At 520 s all 246,784 input frames had played,
+with two underruns, zero drops, zero slips and zero silence cuts. This sample
+did not exercise MMAP fallback or establish audible quality.
 
 ## What the phone showed
 

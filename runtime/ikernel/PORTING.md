@@ -3,6 +3,15 @@
 `runtime/ikernel` is a one-to-one Rust port of iDroid's `kernel/` (tiann/iDroid `2340844`, GPL-3.0-or-later). The
 reference checkout is `out/ref/idroid/kernel` (git-ignored). Who owns which file: `docs/port-handoff/README.md`.
 
+## Native media I/O
+
+The [file worker](src/bsd_aio.rs) implements the positional regular-file subset used by
+MediaToolbox with `SIGEV_NONE`. A running operation owns its buffer until completion.
+Close, descriptor replacement and exec drain outstanding work. Forked children start
+with an empty queue. Mach receive notifications carry the registration generation
+through the IPC watcher so stale callbacks cannot activate a recycled knote.
+See [playback validation](../../docs/port-handoff/boot45-playback.md).
+
 ## Conventions
 
 - One Rust module per C++ file pair: `kernel/foo.cpp` + `kernel/foo.h` -> `src/foo.rs`. C++ namespaces

@@ -100,7 +100,7 @@ struct Knote {
     interval: u64, // timers, in absolute ticks (0: one-shot)
     in_epoll: bool,
     edge_fd: c_int,
-    edge_token: u64,
+    watch_token: u64,     // identifies an epoll edge or Mach watch across slot reuse
     sock_connected: bool, // EVFILT_SOCK: connect completed, now watching for disconnect
     wl_woken: bool,       // workloop sync waiter: SYNC_WAKE arrived
     p_execs: u32,         // EVFILT_PROC: the target's counters when last seen
@@ -129,7 +129,7 @@ impl Knote {
         interval: 0,
         in_epoll: false,
         edge_fd: -1,
-        edge_token: 0,
+        watch_token: 0,
         sock_connected: false,
         wl_woken: false,
         p_execs: 0,
@@ -199,7 +199,9 @@ const kSockBits: usize = 1024;
 // after the original descriptor is closed, including above kSockBits.
 #[derive(Clone, Copy)]
 struct WaitingSocket {
-    fd: c_int,
+    // Descriptor numbers have a zero upper word. A fileport key always
+    // includes a nonzero generation there, including after slot reuse.
+    key: u64,
     serial: u64,
 }
 
@@ -224,7 +226,7 @@ struct State {
     waiting: [WaitingSocket; kMaxKnotes],
     nwaiting: usize,
     next_socket: u64,
-    edge_generation: u64,
+    watch_generation: u64,
     timer_thread: libc::pthread_t,
     threads_started: bool,
     proc_thread: libc::pthread_t,
@@ -248,10 +250,10 @@ static g_state: Global<State> = Global::new(State {
     epoll: -1,
     epoll_thread: 0,
     sock_connecting: [0; kSockBits / 64],
-    waiting: [WaitingSocket { fd: 0, serial: 0 }; kMaxKnotes],
+    waiting: [WaitingSocket { key: 0, serial: 0 }; kMaxKnotes],
     nwaiting: 0,
     next_socket: 0,
-    edge_generation: 0,
+    watch_generation: 0,
     timer_thread: 0,
     threads_started: false,
     proc_thread: 0,
@@ -453,7 +455,7 @@ fn wl_hash_insert(id: u64, kq: c_int) {
 }
 
 fn ns_to_abs(ns: u64) -> u64 {
-    ns.wrapping_mul(commpage::kTimebaseDenom) / commpage::kTimebaseNumer
+    (u128::from(ns) * u128::from(commpage::kTimebaseDenom) / u128::from(commpage::kTimebaseNumer)) as u64
 }
 
 /// Called with g_lock held when a knote's condition becomes true.
@@ -498,11 +500,30 @@ fn signal_kq(kq: c_int) {
     }
 }
 
+// Watchers can deliver a snapshot after EV_DELETE and reuse of this slot.
+// The low 16 bits identify the knote and the remaining bits its registration.
+fn next_watch_token(i: c_int) -> u64 {
+    let s = st();
+    s.watch_generation = s.watch_generation.wrapping_add(1);
+    (1u64 << 63) | (s.watch_generation << 16) | (i as u32 as u64)
+}
+
+fn mach_watch_is_live(i: c_int, cookie: u64) -> bool {
+    if i as usize >= kMaxKnotes {
+        return false;
+    }
+    let k = kn(i);
+    k.used && !k.dying && k.kev.filter == EVFILT_MACHPORT && k.watch_token == cookie
+}
+
 fn port_ready(cookie: u64) {
     // From the IPC watcher thread: do not call back into the IPC layer here.
     kev_hold!();
-    let i = cookie as c_int;
-    if crate::log::log_on(crate::log::Log::kTrap) && i >= 0 && (i as usize) < kMaxKnotes {
+    let i = cookie as u16 as c_int;
+    if !mach_watch_is_live(i, cookie) {
+        return;
+    }
+    if crate::log::log_on(crate::log::Log::kTrap) {
         let k = kn(i);
         let q = kqp(k.kq);
         logf!(
@@ -538,9 +559,13 @@ fn set_sock_connecting(fd: c_int, v: bool) {
 }
 
 fn waiting_socket(fd: c_int) -> u64 {
+    waiting_key(fd as u32 as u64)
+}
+
+fn waiting_key(key: u64) -> u64 {
     let s = st();
     for w in &s.waiting[..s.nwaiting] {
-        if w.fd == fd {
+        if w.key == key {
             return w.serial;
         }
     }
@@ -548,9 +573,13 @@ fn waiting_socket(fd: c_int) -> u64 {
 }
 
 fn forget_socket(fd: c_int) {
+    forget_key(fd as u32 as u64);
+}
+
+fn forget_key(key: u64) {
     let s = st();
     for i in 0..s.nwaiting {
-        if s.waiting[i].fd != fd {
+        if s.waiting[i].key != key {
             continue;
         }
         s.nwaiting -= 1;
@@ -633,20 +662,18 @@ fn register_edge(i: c_int, fd: c_int) -> c_int {
     if waiting_socket(ident) != 0 {
         let k = kn(i);
         k.edge_fd = fd;
-        k.edge_token = 0;
+        k.watch_token = 0;
         return 0;
     }
-    let s = st();
-    s.edge_generation = s.edge_generation.wrapping_add(1);
-    let token = (1u64 << 63) | (s.edge_generation << 16) | (i as u32 as u64);
+    let token = next_watch_token(i);
     let mut ev = libc::epoll_event { events: epoll_events(kn(i)) | (libc::EPOLLET as u32), u64: token };
     // SAFETY: plain epoll_ctl on this process's epoll.
-    if unsafe { libc::epoll_ctl(s.epoll, libc::EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
+    if unsafe { libc::epoll_ctl(st().epoll, libc::EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
         return d::err(errno());
     }
     let k = kn(i);
     k.edge_fd = fd;
-    k.edge_token = token;
+    k.watch_token = token;
     0
 }
 
@@ -674,7 +701,7 @@ fn unwatch_edge(i: c_int) {
         libc::close(k.edge_fd);
     }
     k.edge_fd = -1;
-    k.edge_token = 0;
+    k.watch_token = 0;
 }
 
 // Ordinary registration data is a nonnegative fd. Edge registrations set bit 63.
@@ -702,7 +729,7 @@ extern "C" fn epoll_main(_: *mut c_void) -> *mut c_void {
             if (e.u64 >> 63) != 0 {
                 let j = fd & 0xffff;
                 let k = kn(j);
-                if k.edge_token != e.u64 {
+                if k.watch_token != e.u64 {
                     continue;
                 }
                 if events & (libc::EPOLLHUP | libc::EPOLLRDHUP) as u32 != 0 {
@@ -897,8 +924,8 @@ extern "C" fn timer_main(_: *mut c_void) -> *mut c_void {
                 if k.deadline <= now {
                     if k.interval != 0 {
                         let missed = (now - k.deadline) / k.interval + 1;
-                        k.fired += missed as i64;
-                        k.deadline += missed * k.interval;
+                        k.fired = k.fired.saturating_add(i64::try_from(missed).unwrap_or(i64::MAX));
+                        k.deadline = k.deadline.saturating_add(missed.saturating_mul(k.interval));
                     } else {
                         k.fired += 1;
                         k.deadline = 0;
@@ -931,8 +958,7 @@ extern "C" fn timer_main(_: *mut c_void) -> *mut c_void {
         let mut tp: *const libc::timespec = ptr::null();
         if next != u64::MAX {
             let now = commpage::absolute_time();
-            let ns = if next > now { (next - now) * commpage::kTimebaseNumer / commpage::kTimebaseDenom } else { 0 };
-            ts = libc::timespec { tv_sec: (ns / 1000000000) as libc::time_t, tv_nsec: (ns % 1000000000) as c_long };
+            ts = commpage::tick_time(next.saturating_sub(now), true);
             tp = &ts;
         }
         futex_call(g_timer_seq.as_ptr().cast(), FUTEX_WAIT_PRIVATE, seq as c_int, tp);
@@ -1031,49 +1057,54 @@ fn epoll_arm(i: c_int) {
     update_epoll(k.kev.ident as c_int);
 }
 
-fn timer_set(i: c_int) {
-    let k = kn(i);
-    let f = k.kev.fflags;
-    let v = k.kev.data;
-    let ticks: u64 = if f & 0x100 != 0 {
-        v as u64 // NOTE_MACHTIME
-    } else if f & 0x4 != 0 {
-        ns_to_abs(v as u64) // NOTE_NSECONDS
-    } else if f & 0x2 != 0 {
-        ns_to_abs((v as u64).wrapping_mul(1000)) // NOTE_USECONDS
-    } else if f & 0x1 != 0 {
-        ns_to_abs((v as u64).wrapping_mul(1000000000)) // NOTE_SECONDS
-    } else {
-        ns_to_abs((v as u64).wrapping_mul(1000000)) // milliseconds
+const NOTE_ABSOLUTE: u32 = 0x8;
+const NOTE_MACHTIME: u32 = 0x100;
+
+// XNU filt_timervalidate: a signed negative interval is an immediate one-shot.
+// A wall deadline is converted to the Mach epoch once, at registration.
+fn timer_params(c: &Kev) -> Result<(u64, u64), c_int> {
+    let unit = match c.fflags & (NOTE_MACHTIME | 7) {
+        0 => 1_000_000,
+        1 => 1_000_000_000,
+        2 => 1_000,
+        4 => 1,
+        NOTE_MACHTIME => 0,
+        _ => return Err(d::EINVAL_),
     };
-    if f & 0x8 != 0 {
-        // NOTE_ABSOLUTE
-        if f & 0x100 != 0 {
-            k.deadline = if ticks != 0 { ticks } else { 1 };
-        } else {
-            // absolute in wall-clock units: convert from now
-            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-            // SAFETY: plain system call.
-            unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
-            let now_ns = (ts.tv_sec as u64).wrapping_mul(1000000000).wrapping_add(ts.tv_nsec as u64);
-            let v = v as u64;
-            let target = if f & 0x4 != 0 {
-                v
-            } else if f & 0x2 != 0 {
-                v.wrapping_mul(1000)
-            } else if f & 0x1 != 0 {
-                v.wrapping_mul(1000000000)
-            } else {
-                v.wrapping_mul(1000000)
-            };
-            k.deadline = commpage::absolute_time() + if target > now_ns { ns_to_abs(target - now_ns) } else { 0 };
+    if c.fflags & 0x10 != 0 && c.ext[1].checked_mul(unit).is_none() {
+        return Err(d::ERANGE_);
+    }
+    let absolute = c.fflags & NOTE_ABSOLUTE != 0;
+    if !absolute && c.data < 0 {
+        return Ok((1, 0));
+    }
+    let value = c.data as u64;
+    let ns = value.checked_mul(unit).ok_or(d::ERANGE_)?;
+    if absolute {
+        if unit == 0 {
+            return Ok((value.max(1), 0));
         }
-        k.interval = 0;
-    } else {
-        k.deadline = commpage::absolute_time().wrapping_add(ticks);
-        k.interval = if k.kev.flags & EV_ONESHOT != 0 { 0 } else { ticks };
+        let (wall, ticks) = commpage::wall_sample().ok_or(d::EIO_)?;
+        let wall_ns = u64::try_from(wall.tv_sec)
+            .ok()
+            .and_then(|s| s.checked_mul(1_000_000_000))
+            .and_then(|s| s.checked_add(wall.tv_nsec as u64))
+            .ok_or(d::ERANGE_)?;
+        return Ok((ticks.saturating_add(ns_to_abs(ns.saturating_sub(wall_ns))).max(1), 0));
+    }
+    let delta = if unit == 0 { value } else { ns_to_abs(ns) };
+    let due = commpage::absolute_time().checked_add(delta).ok_or(d::ERANGE_)?;
+    Ok((due.max(1), if c.flags & EV_ONESHOT == 0 { delta } else { 0 }))
+}
+
+fn timer_set(i: c_int, params: (u64, u64)) {
+    let k = kn(i);
+    (k.deadline, k.interval) = params;
+    if k.kev.fflags & NOTE_ABSOLUTE != 0 {
+        k.kev.flags |= EV_ONESHOT;
     }
     k.fired = 0;
+    k.active = false;
     kick_timers();
 }
 
@@ -1101,8 +1132,9 @@ fn drop_knote(i: c_int) {
     k.dying = true;
     if k.kev.filter == EVFILT_MACHPORT {
         let name = k.kev.ident as u32;
+        let cookie = k.watch_token;
         temp_unlock();
-        ipc::clear_ready_hook(name);
+        ipc::clear_ready_hook(name, cookie);
         g_lock.lock();
     }
     let k = kn(i);
@@ -1203,6 +1235,15 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         drop_knote(i);
         return 0;
     }
+    // Check a replacement before mutating an existing timer or allocating a new one.
+    let timer = if c.filter == EVFILT_TIMER && c.flags & EV_ADD != 0 {
+        match timer_params(c) {
+            Ok(params) => params,
+            Err(err) => return err,
+        }
+    } else {
+        (0, 0)
+    };
     if i < 0 {
         if c.flags & EV_ADD == 0 {
             return d::ENOENT_;
@@ -1218,11 +1259,20 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         k.enabled = c.flags & EV_DISABLE == 0;
         match c.filter {
             EVFILT_MACHPORT => {
+                let cookie = next_watch_token(i);
+                kn(i).watch_token = cookie;
                 temp_unlock();
-                ipc::set_ready_hook(c.ident as u32, port_ready, i as u64);
+                ipc::set_ready_hook(c.ident as u32, port_ready, cookie);
                 g_lock.lock();
+                if !mach_watch_is_live(i, cookie) {
+                    // A racing EV_DELETE may have cleared the watch before it was installed.
+                    temp_unlock();
+                    ipc::clear_ready_hook(c.ident as u32, cookie);
+                    g_lock.lock();
+                    return 0;
+                }
             }
-            EVFILT_TIMER => timer_set(i),
+            EVFILT_TIMER => timer_set(i, timer),
             EVFILT_READ | EVFILT_WRITE => {
                 // SAFETY: plain system call.
                 if unsafe { libc::fcntl(c.ident as c_int, libc::F_GETFD) } < 0 {
@@ -1308,7 +1358,7 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         if c.filter == EVFILT_TIMER {
             k.kev.fflags = c.fflags;
             k.kev.data = c.data;
-            timer_set(i);
+            timer_set(i, timer);
         }
     }
     if c.filter == EVFILT_USER {
@@ -1340,9 +1390,13 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         if k.kev.filter == EVFILT_MACHPORT {
             let mut sz = 0u32;
             let name = k.kev.ident as u32;
+            let cookie = k.watch_token;
             temp_unlock();
             let ready = ipc::peek(name, &mut sz, None);
             g_lock.lock();
+            if !mach_watch_is_live(i, cookie) {
+                return 0;
+            }
             if ready {
                 kn(i).active = true;
             }
@@ -2104,7 +2158,7 @@ pub fn socket_waiting(fd: c_int) {
     if s.nwaiting < kMaxKnotes {
         s.next_socket = s.next_socket.wrapping_add(1);
         let n = s.nwaiting;
-        s.waiting[n] = WaitingSocket { fd, serial: s.next_socket };
+        s.waiting[n] = WaitingSocket { key: fd as u32 as u64, serial: s.next_socket };
         s.nwaiting = n + 1;
     }
 }
@@ -2116,12 +2170,36 @@ pub fn socket_duplicated(from: c_int, to: c_int) {
     kev_hold!();
     forget_socket(to);
     let serial = waiting_socket(from);
+    remember_socket(to as u32 as u64, serial);
+}
+
+// Fileports hold an open description in the session keeper. An unconnected
+// local stream still shares readiness with its dup aliases after close(fd).
+pub fn socket_to_fileport(fd: c_int, key: u64) -> bool {
+    kev_hold!();
+    remember_socket(key, waiting_socket(fd))
+}
+
+pub fn socket_from_fileport(key: u64, fd: c_int) {
+    kev_hold!();
+    forget_socket(fd);
+    remember_socket(fd as u32 as u64, waiting_key(key));
+}
+
+pub fn socket_fileport_gone(key: u64) {
+    kev_hold!();
+    forget_key(key);
+}
+
+fn remember_socket(key: u64, serial: u64) -> bool {
     let s = st();
     if serial != 0 && s.nwaiting < kMaxKnotes {
         let n = s.nwaiting;
-        s.waiting[n] = WaitingSocket { fd: to, serial };
+        s.waiting[n] = WaitingSocket { key, serial };
         s.nwaiting = n + 1;
+        return true;
     }
+    false
 }
 
 // Arms the read and write filters a waiting socket held back, on fd and on every waiting
@@ -2139,13 +2217,16 @@ fn arm_waiting(fd: c_int) {
         if st().waiting[j].serial != serial {
             continue;
         }
-        let alias = st().waiting[j].fd;
+        let alias = st().waiting[j].key;
         let s = st();
         s.nwaiting -= 1;
         s.waiting[j] = s.waiting[s.nwaiting];
+        if alias > c_int::MAX as u64 {
+            continue; // fileport only, with no local descriptor to arm
+        }
         for i in 0..st().knote_end {
             let k = kn(i);
-            if !k.used || k.dying || k.kev.ident != alias as u64 {
+            if !k.used || k.dying || k.kev.ident != alias {
                 continue;
             }
             if k.edge_fd >= 0 {
@@ -2198,7 +2279,7 @@ pub fn fd_replaced(fd: c_int) {
         if !k.used || k.edge_fd != fd {
             continue;
         }
-        k.edge_token = 0;
+        k.watch_token = 0;
         let err = register_edge(i, fd);
         if err != 0 {
             ilog!(kMissing, "kevent: restoring edge fd %d failed: errno %d", fd, err);
@@ -2717,6 +2798,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timer_deadlines_use_the_requested_clock_and_reject_overflow() {
+        let params =
+            |fflags, data| timer_params(&Kev { fflags, data, filter: EVFILT_TIMER, flags: EV_ADD, ..Kev::ZERO });
+        assert_eq!(params(0, -1), Ok((1, 0)));
+        assert_eq!(params(3, 1), Err(d::EINVAL_));
+        assert_eq!(params(1, i64::MAX), Err(d::ERANGE_));
+        assert_eq!(params(1 | NOTE_ABSOLUTE, i64::MAX), Err(d::ERANGE_));
+        assert_eq!(params(NOTE_MACHTIME | NOTE_ABSOLUTE | 0x80, 12_345_678), Ok((12_345_678, 0)));
+        assert_eq!(params(4, i64::MAX).unwrap().1, (i64::MAX as u128 * 3 / 125) as u64);
+        assert_eq!(params(2, 1_000_000).unwrap().1, 24_000_000);
+        let (wall, start) = commpage::wall_sample().unwrap();
+        let wall_ns = wall.tv_sec as i64 * 1_000_000_000 + wall.tv_nsec as i64;
+        let (due, interval) = params(NOTE_ABSOLUTE | 4, wall_ns + 1_000_000_000).unwrap();
+        assert_eq!(interval, 0);
+        assert!(due.abs_diff(start + 24_000_000) < 240_000);
+        assert!(params(NOTE_ABSOLUTE | 4, wall_ns - 1).unwrap().0 <= commpage::absolute_time());
+    }
+
+    #[test]
     fn kev_forms_round_trip() {
         let k = Kev { ident: 7, filter: EVFILT_USER, flags: EV_ADD, fflags: 3, data: -2, udata: 9, ..Kev::ZERO };
         for which in [363, 369, 374] {
@@ -2792,6 +2892,108 @@ mod tests {
                 create_host_thread(&mut s.epoll_thread, ptr::null(), epoll_main, ptr::null_mut());
             }
         });
+    }
+
+    #[test]
+    fn machport_late_delete_keeps_the_replacement_receiving() {
+        // The real IPC watcher lives for the lifetime of the guest process.
+        // Isolate it from tests that replace the shared arena.
+        const CHILD: &str = "IKERNEL_TEST_MACHPORT_WATCH";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        test_ensure_epoll();
+        let queue = kqueue_create();
+        assert_eq!(queue.err, 0);
+        let fd = queue.v0 as c_int;
+        let port = ipc::port_allocate(1);
+        let mut buf = [0u32; 32];
+        let mut ev = [Kev::ZERO];
+        let watch = Kev {
+            filter: EVFILT_MACHPORT,
+            ident: port as u64,
+            flags: EV_ADD | EV_DISPATCH | EV_UDATA_SPECIFIC,
+            fflags: MACH_RCV_MSG,
+            ext: [buf.as_mut_ptr() as u64, size_of_val(&buf) as u64, 0, 0],
+            udata: 11,
+            ..Kev::ZERO
+        };
+        let next = Kev { udata: 22, ..watch };
+        let remove = Kev { flags: EV_DELETE | EV_ENABLE | EV_DISPATCH | EV_UDATA_SPECIFIC, ..watch };
+        assert_eq!(kevent_call(fd, &[watch, next, remove], &mut ev, 0), Sys::ok(0));
+        let mut message = [0u8; 24];
+        message[20..].copy_from_slice(&42u32.to_ne_bytes());
+        assert_eq!(ipc::kernel_send(port, 20, &message, 0), 0);
+        assert_eq!(kevent_call(fd, &[], &mut ev, 500), Sys::ok(1));
+        assert_eq!((ev[0].udata, ev[0].fflags, buf[5]), (22, 0, 42));
+        assert!(!ipc::peek(port, &mut 0, None));
+
+        // The opposite order also matters. Removing the newest watcher must
+        // leave the older dispatch knote armed. Simulate an in-flight callback
+        // after reuse of the temporary registration's slot.
+        let again = Kev { flags: EV_ENABLE | EV_UDATA_SPECIFIC, ..next };
+        let temporary = Kev { udata: 33, ..watch };
+        assert_eq!(kevent_call(fd, &[again, temporary], &mut ev, 0), Sys::ok(0));
+        let stale = {
+            kev_hold!();
+            let queue = kn((0..st().knote_end).find(|&j| kn(j).used && kn(j).kev.udata == 33).unwrap());
+            queue.watch_token
+        };
+        let replacement = Kev { udata: 44, ..watch };
+        assert_eq!(kevent_call(fd, &[Kev { udata: 33, ..remove }, replacement], &mut ev, 0), Sys::ok(0));
+        port_ready(stale);
+        {
+            kev_hold!();
+            let k = kn(stale as u16 as c_int);
+            assert_eq!(k.kev.udata, 44);
+            assert_ne!(k.watch_token, stale);
+            assert!(!k.active);
+        }
+        assert_eq!(kevent_call(fd, &[Kev { udata: 44, ..remove }], &mut ev, 0), Sys::ok(0));
+        message[20..].copy_from_slice(&43u32.to_ne_bytes());
+        assert_eq!(ipc::kernel_send(port, 20, &message, 0), 0);
+        assert_eq!(kevent_call(fd, &[], &mut ev, 500), Sys::ok(1));
+        assert_eq!((ev[0].udata, ev[0].fflags, buf[5]), (22, 0, 43));
+        assert!(!ipc::peek(port, &mut 0, None));
+    }
+
+    #[test]
+    fn fileport_stream_follows_socket_readiness_even_after_fd_reuse() {
+        let fd = 1100000;
+        let alias = fd + 1;
+        let key = (1u64 << 32) | fd as u64;
+        let next = (2u64 << 32) | fd as u64;
+        socket_waiting(fd);
+        assert!(socket_to_fileport(fd, key));
+        socket_gone(fd);
+        socket_waiting(fd);
+        assert!(socket_to_fileport(fd, next));
+        socket_from_fileport(key, alias);
+        socket_ready(alias);
+        {
+            kev_hold!();
+            assert_eq!(waiting_key(key), 0);
+            assert_ne!(waiting_key(next), 0);
+            assert_eq!(waiting_key(next), waiting_socket(fd));
+        }
+        socket_fileport_gone(next);
+        socket_gone(fd);
+        socket_gone(alias);
     }
 
     #[test]

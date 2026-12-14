@@ -92,6 +92,8 @@ struct Knobs {
     capture: Option<mpsc::Sender<(bool, Vec<i16>)>>,
     /// The audio policy's media index on the speaker (fix-audio-volume).
     media_index: i32,
+    /// Hold the first read-only AudioSystem query, independently of the server and the PCM stream.
+    volume_gate: Option<mpsc::Sender<mpsc::Sender<()>>>,
     media_sets: u32,
     media_bad: u32,
     /// The media range's maximum: -1 is a policy no AudioService initialized (fix-audio-silent-policy).
@@ -132,6 +134,7 @@ impl Knobs {
             mixer_gate: None,
             capture: None,
             media_index: 7,
+            volume_gate: None,
             media_sets: 0,
             media_bad: 0,
             media_max: 15,
@@ -564,6 +567,13 @@ impl AAudio for FakeAAudio {
         VolumeCalls { get: true, max: true, set: false, set_muted: true, init: true }
     }
     fn volume_index(&self) -> (i32, i32) {
+        let gate = self.0.k().volume_gate.take();
+        if let Some(entered) = gate {
+            let (resume, release) = mpsc::channel();
+            if entered.send(resume).is_ok() {
+                let _ = release.recv_timeout(std::time::Duration::from_secs(5));
+            }
+        }
         (0, self.0.k().media_index)
     }
     fn volume_max(&self) -> (i32, i32) {
@@ -1552,6 +1562,48 @@ fn native_passthrough() {
     }
     std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
     std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+}
+
+/// The speaker index is for the report only. An AudioSystem call that's still waiting for
+/// policy must leave the helper free to receive, write and play stereo PCM.
+#[test]
+fn native_passthrough_while_volume_query_waits() {
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    let (tx, rx) = mpsc::channel();
+    let (gate, entered) = mpsc::channel();
+    let knobs =
+        Knobs { hal: Hal::MmapExclusive, mmap_burst: 96, capture: Some(tx), volume_gate: Some(gate), ..Knobs::base() };
+    let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+    let run = Run::up(&fake, "60");
+    let start = AuHeader { kind: AU_START, output: 1, channels: 2, reserved: AU_START_PASSTHROUGH, value: RATE };
+    send(run.guest.as_raw_fd(), &start.to_bytes());
+    let resume = entered.recv_timeout(std::time::Duration::from_secs(2)).expect("expected speaker index read");
+    let pcm: Vec<_> = (1..=512i16).flat_map(|f| [f, -f]).collect();
+    let h = AuHeader { kind: AU_PCM, value: 512, reserved: 0, ..start };
+    send(run.guest.as_raw_fd(), &au_message(h, &pcm));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut played = Vec::new();
+    while played.len() < pcm.len() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok((true, pulled)) = rx.recv_timeout(remaining) else { break };
+        for pair in pulled.as_chunks::<2>().0 {
+            if *pair != [0, 0] || (!played.is_empty() && played.len() < pcm.len()) {
+                played.extend_from_slice(pair);
+            }
+        }
+    }
+    run.down();
+    resume.send(()).expect("stream shutdown must also complete before the query timeout");
+    std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+    assert_eq!(played.len(), pcm.len(), "the MMAP server must receive all frames before policy replies");
+    assert_eq!(played, pcm);
+    let k = fake.k();
+    assert_eq!((k.media_index, k.media_sets, k.media_inits), (7, 0, 0));
 }
 
 /// Boot 39 stopped with 3,919,936 frames in and 3,900,672 played, then displaced another

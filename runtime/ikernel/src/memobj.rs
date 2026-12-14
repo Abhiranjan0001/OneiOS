@@ -30,11 +30,8 @@ const PROT_EXEC: c_int = libc::PROT_EXEC;
 // <asm-generic/mman-common.h>
 const MADV_FREE: c_int = 8;
 
-/// Whose ledger an entry's pages may be given to (mach_memory_entry_ownership): an object of
-/// its own made with MAP_MEM_NAMED_CREATE and MAP_MEM_LEDGER_TAGGED or MAP_MEM_PURGABLE, not
-/// a copy or the pages of a region of no such object. An entry of part of such an object (a
-/// sub-entry, a region over part of its mapping) is the object's own entry here, so it can
-/// give them as XNU's cannot (tests/abi/deviations.txt).
+/// A tagged or purgeable named object, or a complete live purgeable allocation
+/// exported for sharing. Copies and subranges cannot transfer an object's charge.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Ledger {
@@ -57,9 +54,17 @@ struct Entry {
     ports: i32,      // kernel-object ports naming it (and 1 while it is being made)
     size: u64,
     ledger: Ledger, // what mach_memory_entry_ownership may give away (memobj.h)
+    // One charge per object, independent of how many ports or mappings refer to
+    // it. The guest pid is stable across reuse of an IPC task slot.
+    charged_pid: i32,
+    ledger_tag: i32,
+    ledger_flags: i32,
 }
 
 const kEntries: usize = 4096;
+// A subentry still maps the same backing file. Keep its right to charge the
+// complete object separate from that of a full memory-entry port.
+const PARTIAL_ENTRY: u64 = 1 << 63;
 const kRemoteMaps: usize = 512;
 const kRemoteLo: u64 = 0x410000000; // inside unused [kDefaultRangeEnd, kHeapRangeLo) gap
 const kRemoteHi: u64 = 0x4f0000000;
@@ -128,8 +133,8 @@ fn remote_slot(i: usize) -> *mut RemoteMap {
 struct LocalMap {
     lo: u64,
     hi: u64,
-    entry_id: c_int,  // > 0: mem-<entry_id>; 0: transient write-guard during snapshot copy
-    file_off: u64,    // offset into mem-<entry_id>
+    entry_id: c_int,  // > 0: mem-<entry_id>; 0: transient write guard; -1: anonymous purgeable allocation
+    file_off: u64,    // offset into mem-<entry_id>, or the anonymous allocation generation
     orig_prot: c_int, // logical guest protection
     cow_ro: bool,     // true => host mapping is write-protected (orig_prot & ~PROT_WRITE)
     shared: bool,     // true => MAP_SHARED on mutable mem-<entry_id>
@@ -151,6 +156,8 @@ const fn lm(
 }
 
 const kLocalMaps: usize = 512;
+const ANON_PURGEABLE: c_int = -1;
+static PURGEABLE_GENERATION: AtomicU64 = AtomicU64::new(1);
 const kEmptyLocal: LocalMap = lm(0, 0, 0, 0, 0, false, false, false);
 static g_local: Global<[LocalMap; kLocalMaps]> = Global::new([kEmptyLocal; kLocalMaps]);
 static g_local_used: Global<usize> = Global::new(0);
@@ -314,7 +321,9 @@ impl LocalGuard {
             if m.hi <= lo || m.lo >= hi {
                 continue;
             }
-            if lo <= m.lo && hi >= m.hi {
+            // Any hole invalidates whole-object ownership, including a trim
+            // whose surviving prefix still starts at the original address.
+            if m.entry_id == ANON_PURGEABLE || (lo <= m.lo && hi >= m.hi) {
                 self.erase_slot_locked(iu);
             } else if lo <= m.lo {
                 let delta = hi - m.lo;
@@ -677,24 +686,33 @@ fn collect() {
     );
 }
 
-// One more port names entry i. False if there is no such entry (any more).
-fn retain(i: c_int, is_immutable: Option<&mut bool>) -> bool {
+// Validate a view and take its reference under one lock. Return the source
+// object's size so its complete extent can be checked without locking twice.
+fn retain_object(i: c_int, require_immutable: Option<bool>) -> Option<(bool, u64)> {
     let _h = shm::Hold::new(table_lock());
     let tb = g_ptr();
     // SAFETY: g->lock held.
     if i <= 0 || i >= kEntries as c_int || !unsafe { (*tb).entries[i as usize].used } {
-        return false;
+        return None;
+    }
+    // SAFETY: g->lock held and index checked above.
+    let immutable = unsafe { (*tb).entries[i as usize].immutable };
+    if require_immutable.is_some_and(|required| required != immutable) {
+        return None;
     }
     ports(i as usize).fetch_add(1, Ordering::AcqRel);
-    if let Some(imm) = is_immutable {
-        // SAFETY: g->lock held.
-        *imm = unsafe { (*tb).entries[i as usize].immutable };
-    }
-    true
+    Some((immutable, unsafe { (*tb).entries[i as usize].size }))
 }
 
 fn port_for(i: c_int) -> u32 {
     ipc::kobject_port(Kobj::kMemEntry, i as u64)
+}
+
+fn port_for_range(index: u64, offset: u64, len: u64, require_immutable: Option<bool>) -> Option<u32> {
+    let id = index & !PARTIAL_ENTRY;
+    let (_, size) = retain_object(c_int::try_from(id).ok()?, require_immutable)?;
+    let full = index == id && offset == 0 && size == len;
+    Some(ipc::kobject_port(Kobj::kMemEntry, if full { id } else { id | PARTIAL_ENTRY }))
 }
 
 fn reclaim_dead_remote() {
@@ -832,6 +850,9 @@ fn publish_split_remote(
 }
 
 fn new_backing(len: u64, index: &mut c_int, immutable: bool, ledger: Ledger) -> c_int {
+    // Resolve the creator before taking the memory-object lock. IPC can call
+    // port_gone while holding its own lock.
+    let charged_pid = if ledger == Ledger::kNone { 0 } else { ipc::pid_of_task(ipc::current_task()) };
     let tb = g_ptr();
     // SAFETY: unlocked hint check matching C++ `g->collect_at && g->used >= g->collect_at` (re-checked under lock).
     let maybe_collect = unsafe {
@@ -858,7 +879,17 @@ fn new_backing(len: u64, index: &mut c_int, immutable: bool, ledger: Ledger) -> 
                 for i in 1..kEntries {
                     if !(*tb).entries[i].used {
                         let owner = libc::getpid();
-                        (*tb).entries[i] = Entry { used: true, immutable, owner, ports: 1, size: len, ledger };
+                        (*tb).entries[i] = Entry {
+                            used: true,
+                            immutable,
+                            owner,
+                            ports: 1,
+                            size: len,
+                            ledger,
+                            charged_pid,
+                            ledger_tag: i32::from(ledger == Ledger::kTagged),
+                            ledger_flags: 0,
+                        };
                         idx = i as c_int;
                         break;
                     }
@@ -1118,7 +1149,7 @@ fn find_local_covering(addr: u64, len: u64, out: &mut LocalMap) -> bool {
     }
     let lg = LocalGuard::new();
     for m in lg.maps() {
-        if m.entry_id > 0 && m.lo <= addr && addr + len <= m.hi {
+        if m.entry_id != 0 && m.lo <= addr && addr + len <= m.hi {
             *out = *m;
             return true;
         }
@@ -1564,10 +1595,20 @@ pub fn init() {
 /// Called with the IPC lock held: takes no lock of its own (an entry a port names is not
 /// freed under it, so the count is all that changes).
 pub fn port_gone(index: u64) {
+    let index = index & !PARTIAL_ENTRY;
     if g_ptr().is_null() || index == 0 || index >= kEntries as u64 {
         return;
     }
     ports(index as usize).fetch_sub(1, Ordering::AcqRel);
+}
+
+/// Keep anonymous pages private until they are actually shared. The local map
+/// cache already invalidates on unmap, overwrite and exec. Losing a cache record
+/// cannot grant ownership to a different allocation.
+pub fn note_purgeable_allocation(addr: u64, len: u64, prot: c_int) {
+    let mut lg = LocalGuard::new();
+    let generation = PURGEABLE_GENERATION.fetch_add(1, Ordering::Relaxed);
+    lg.insert_slot_locked(lm(addr, addr + len, ANON_PURGEABLE, generation, prot, false, false, false));
 }
 
 /// Async-signal-safe SIGSEGV (SEGV_ACCERR) handler hook: if `addr` lies in a write-protected
@@ -1731,6 +1772,10 @@ pub fn on_protect(addr: u64, len: u64, new_prot: c_int) {
         }
         let orig = lg.get(iu);
         if orig.hi <= lo || orig.lo >= hi {
+            continue;
+        }
+        if orig.entry_id == ANON_PURGEABLE && (lo > orig.lo || hi < orig.hi) {
+            lg.erase_slot_locked(iu);
             continue;
         }
         if lo <= orig.lo && hi >= orig.hi {
@@ -1911,8 +1956,7 @@ pub fn vm_copy(src: u64, size: u64, dst: u64) -> c_int {
     // Fast path 1: src is already backed by a clean immutable CoW snapshot in LocalMap.
     let mut sm = LocalMap::default();
     if find_local_covering(src, size, &mut sm) && sm.cow_ro && sm.immutable {
-        let mut imm = false;
-        if retain(sm.entry_id, Some(&mut imm)) && imm {
+        if retain_object(sm.entry_id, Some(true)).is_some() {
             let fd = fd_for(sm.entry_id, true);
             if fd >= 0 {
                 let foff = sm.file_off + (src - sm.lo);
@@ -1997,32 +2041,42 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
     }
     if parent != 0 {
         let mut pidx = 0u64;
-        if ipc::kobject_of(parent, Some(&mut pidx)) != Kobj::kMemEntry || !retain(pidx as c_int, None) {
+        if ipc::kobject_of(parent, Some(&mut pidx)) != Kobj::kMemEntry {
             return 4;
         }
         // A sub-range of an existing entry: share its object (offsets are applied at map).
-        *name = port_for(pidx as c_int);
+        let Some(port) = port_for_range(pidx, offset, len, None) else { return 4 };
+        *name = port;
         return 0;
     }
 
     let named_create = (permission & 0x020000/*NAMED_CREATE*/) != 0;
     let want_copy = (permission & 0x200000/*VM_COPY*/) != 0;
     let mut addr = 0u64;
+    let mut purgeable = None;
 
     if !named_create {
         addr = vm::round_down(offset);
         if !vm::range_in_guest(addr, len) {
             return 1;
         }
-
-        // Check LocalMap FIRST (O(1), no /proc/self/maps scan, no throwaway backing file!).
+        // Reuse a known local mapping without scanning /proc/self/maps.
         let mut l = LocalMap::default();
-        if find_local_covering(addr, len, &mut l) && l.lo == addr && l.file_off == 0 {
+        let local = find_local_covering(addr, len, &mut l);
+        if local && l.entry_id == ANON_PURGEABLE {
+            // VM_SHARE must export the complete object. A share flag alone,
+            // a prefix of a purgeable allocation or a VM_COPY cannot confer it.
+            if !want_copy && permission & 0x400000 != 0 && offset == addr && l.lo == addr && l.hi == addr + len {
+                if l.orig_prot & PROT_READ == 0 || (permission as c_int & 7) & !l.orig_prot != 0 {
+                    return kKernProtectionFailure;
+                }
+                purgeable = Some(l);
+            }
+        } else if local && l.lo == addr && l.file_off == 0 {
             if want_copy && l.cow_ro && l.immutable {
-                let mut imm = false;
-                if retain(l.entry_id, Some(&mut imm)) && imm {
+                if let Some(port) = port_for_range(l.entry_id as u64, offset - addr, len, Some(true)) {
                     *size = len;
-                    *name = port_for(l.entry_id);
+                    *name = port;
                     ilog!(
                         kVm,
                         "memory entry from %#llx: zero-copy shares immutable entry %d",
@@ -2032,10 +2086,9 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
                     return 0;
                 }
             } else if !want_copy && l.shared && !l.immutable {
-                let mut imm = false;
-                if retain(l.entry_id, Some(&mut imm)) && !imm {
+                if let Some(port) = port_for_range(l.entry_id as u64, offset - addr, len, Some(false)) {
                     *size = len;
-                    *name = port_for(l.entry_id);
+                    *name = port;
                     ilog!(kVm, "memory entry from %#llx: shares entry %d", offset as c_ulonglong, l.entry_id);
                     return 0;
                 }
@@ -2045,21 +2098,22 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
         // Fallback check only when creating a shared entry from an existing shared entry not in LocalMap.
         if !want_copy && g_local_count.load(Ordering::Relaxed) as usize >= kLocalMaps {
             let shared_id = entry_backing_maps(addr);
-            let mut imm = false;
-            if shared_id > 0 && retain(shared_id, Some(&mut imm)) {
-                if !imm {
+            if shared_id > 0 {
+                // No complete local record is available for this view.
+                if let Some(port) = port_for_range(shared_id as u64 | PARTIAL_ENTRY, 0, len, Some(false)) {
                     *size = len;
-                    *name = port_for(shared_id);
+                    *name = port;
                     ilog!(kVm, "memory entry from %#llx: shares entry %d", offset as c_ulonglong, shared_id);
                     return 0;
                 }
-                port_gone(shared_id as u64);
             }
         }
     }
 
     let mut idx: c_int = -1;
-    let ledger = if !named_create {
+    let ledger = if purgeable.is_some() {
+        Ledger::kPurgeable
+    } else if !named_create {
         Ledger::kNone
     } else if (permission & 0x040000/*PURGABLE*/) != 0 {
         Ledger::kPurgeable
@@ -2104,9 +2158,20 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
             port_gone(idx as u64);
             return 6;
         }
-        safe_copy_from_guest(tmp, addr, len, idx);
+        let copy_error = if purgeable.is_some() {
+            read_guest_bytes(tmp, addr, len, |_, _| kKernProtectionFailure)
+        } else {
+            safe_copy_from_guest(tmp, addr, len, idx);
+            0
+        };
         // SAFETY: the mapping made above.
         unsafe { libc::munmap(tmp, len as usize) };
+        if copy_error != 0 {
+            // SAFETY: the backing has not been published.
+            unsafe { libc::close(fd) };
+            port_gone(idx as u64);
+            return copy_error;
+        }
 
         if want_copy {
             if guarded {
@@ -2115,21 +2180,28 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
         } else {
             // Shared extract (VM_SHARE or plain named entry): replace owner's mapping with MAP_SHARED
             // so both sides see the same pages, and record it in LocalMap.
+            let prot = purgeable.map_or(PROT_READ | PROT_WRITE, |source| source.orig_prot);
             vm::note_ro_cache_write(addr, len);
             {
                 let mut lg = LocalGuard::new();
+                // No lock was held across the guest copy. A concurrent unmap,
+                // overwrite or protection change invalidates this extraction.
+                if let Some(source) = purgeable {
+                    if !lg.maps().iter().any(|m| {
+                        m.entry_id == ANON_PURGEABLE && m.file_off == source.file_off && m.orig_prot == source.orig_prot
+                    }) {
+                        drop(lg);
+                        // SAFETY: this call owns the unpublished file.
+                        unsafe { libc::close(fd) };
+                        port_gone(idx as u64);
+                        return kKernInvalidAddress;
+                    }
+                }
                 lg.remove_overlap_locked(addr, addr + len);
             }
             // SAFETY: maps the entry file over the guest range it was copied from.
             let r = unsafe {
-                libc::mmap(
-                    addr as *mut c_void,
-                    len as usize,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED | libc::MAP_FIXED,
-                    fd,
-                    0,
-                )
+                libc::mmap(addr as *mut c_void, len as usize, prot, libc::MAP_SHARED | libc::MAP_FIXED, fd, 0)
             };
             if r == libc::MAP_FAILED {
                 // SAFETY: our fd.
@@ -2138,7 +2210,7 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
                 return 1;
             }
             let mut lg = LocalGuard::new();
-            lg.insert_slot_locked(lm(addr, addr + len, idx, 0, PROT_READ | PROT_WRITE, false, true, false));
+            lg.insert_slot_locked(lm(addr, addr + len, idx, 0, prot, false, true, false));
         }
     }
 
@@ -2157,6 +2229,45 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
     0
 }
 
+/// Assign the single object charge under the same lock that guards entry reuse.
+/// Physical residency is still managed by the host.
+pub fn assign_ownership(index: u64, target_pid: Option<i32>, tag: i32, flags: i32) -> bool {
+    if index == 0 || index >= kEntries as u64 || !(-1..=5).contains(&tag) || flags & !3 != 0 {
+        return false;
+    }
+    ensure_table();
+    let _h = shm::Hold::new(table_lock());
+    if ports(index as usize).load(Ordering::Acquire) <= 0 {
+        return false;
+    }
+    // SAFETY: index checked, object metadata protected by the shared lock.
+    let entry = unsafe { &mut (*g_ptr()).entries[index as usize] };
+    if !entry.used
+        || entry.immutable
+        || entry.ledger == Ledger::kNone
+        || (tag == 0 && entry.ledger != Ledger::kPurgeable)
+    {
+        return false;
+    }
+    if let Some(pid) = target_pid {
+        entry.charged_pid = pid;
+    }
+    if tag != -1 {
+        entry.ledger_tag = tag;
+    }
+    entry.ledger_flags = flags;
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn charge_for_test(index: u64) -> (i32, i32, i32, u64) {
+    let _h = shm::Hold::new(table_lock());
+    // SAFETY: tests pass a live, full entry id.
+    let entry = unsafe { (*g_ptr()).entries[index as usize] };
+    (entry.charged_pid, entry.ledger_tag, entry.ledger_flags, entry.size)
+}
+
+#[cfg(test)]
 pub fn ledger_of(index: u64) -> Ledger {
     ensure_table();
     let _h = shm::Hold::new(table_lock());
@@ -2180,7 +2291,7 @@ pub(crate) fn set_entry_ledger_for_test(index: usize, used: bool, ledger: Ledger
     // SAFETY: g->lock held; caller passes index in 1..kEntries.
     unsafe {
         let tb = g_ptr();
-        (*tb).entries[index] = Entry { used, ledger, ..Default::default() };
+        (*tb).entries[index] = Entry { used, ports: i32::from(used), ledger, ..Default::default() };
     }
 }
 
@@ -2207,6 +2318,7 @@ pub fn map_entry(
     copy: bool,
     cur_prot: c_int,
 ) -> c_int {
+    let index = index & !PARTIAL_ENTRY;
     ensure_table();
     let e = {
         let _h = shm::Hold::new(table_lock());
@@ -2240,7 +2352,7 @@ pub fn map_entry(
     }
     let mut addr = *addr_io;
     // Reserve the range like an anonymous allocation, then put the object there.
-    let kr = vm::map_anon(&mut addr, len, mask, flags, PROT_NONE);
+    let kr = vm::map_anon(&mut addr, len, mask, flags & !vm::VM_FLAGS_PURGABLE, PROT_NONE);
     if kr != 0 {
         // SAFETY: our fd.
         unsafe { libc::close(fd) };
@@ -2359,7 +2471,7 @@ pub fn remap(
     }
     mi.prot = logical_prot(start, mi.prot);
     let mut addr = *addr_io;
-    let kr = vm::map_anon(&mut addr, len, mask, flags, PROT_NONE);
+    let kr = vm::map_anon(&mut addr, len, mask, flags & !vm::VM_FLAGS_PURGABLE, PROT_NONE);
     if kr != 0 {
         return kr;
     }
@@ -2482,14 +2594,15 @@ pub fn map_entry_remote(
     copy: bool,
     cur_prot: c_int,
 ) -> c_int {
+    let index = index & !PARTIAL_ENTRY;
     ensure_table();
     if ipc::pid_of_task(target_task) < 0 {
         return 4;
     }
-    let mut imm = false;
-    if index == 0 || index >= kEntries as u64 || !retain(index as c_int, Some(&mut imm)) {
+    if index == 0 || index >= kEntries as u64 {
         return 4;
     }
+    let Some((imm, _)) = retain_object(index as c_int, None) else { return 4 };
     let e = {
         let _h = shm::Hold::new(table_lock());
         // SAFETY: g->lock held; index in 1..kEntries.

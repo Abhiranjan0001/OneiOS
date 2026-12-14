@@ -2733,6 +2733,13 @@ that names them, and `oneios-tool ioslog` reads the job states from the Data sto
 
 ### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`)
 
+The native iPhone runtime serves positional file I/O for the MediaToolbox disk cache.
+Each participating process starts one file worker on first use. It parks when there
+is no work. Overlapping Mach receive watches keep distinct registrations, so deleting
+an older dispatch source leaves the replacement subscribed. See the
+[Boot 45 playback investigation](port-handoff/boot45-playback.md) for validation,
+remaining limits and the stopped-root file test.
+
 `engine=xnu|ikernel` (default `xnu`; `--mode ikernel` is the same as `--set engine=ikernel` and keeps `mode=takeover`,
 the OneOS session; `runtime=` stays the runtime folder) chooses what runs iOS. With `ikernel`, xnuhost starts the
 ikernel executable (a separate GPL program, `runtime/ikernel`) as an ordinary child and is its driver bridge and
@@ -2871,6 +2878,8 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   starting AAudio output. Native 48 kHz stereo S16 requests PCM passthrough in `AU_START.reserved`.
   The audio thread can wait up to 20 ms for a whole packet on a busy helper socket. Mono is doubled.
   Unsupported formats are drained. The separate `IDVL` volume still scales samples below unity.
+  The native speaker writer can start while the helper reads the Android volume index.
+  A new START preserves pending MMAP recovery. See [Boot 46 audio](port-handoff/boot46-pcm.md).
   Update `bin/oneios-audio` together with xnuhost. See [audio validation](hardware.md#6-audio).
 - Zero-copy GPU scanout link (`scanout_link.rs`, `runtime/ikernel-gpuhost/PROTOCOL.md`): bound and listening on
   `@oneios-scanout` (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte packets + `SCM_RIGHTS`) before `ikernel-gpuhost` starts.

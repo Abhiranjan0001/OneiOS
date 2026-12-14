@@ -100,6 +100,9 @@ fn enter_guest(r: &threads::GuestRegs) -> ! {
 }
 
 fn fork_guest() -> libc::pid_t {
+    // AIO submission can check a descriptor under the torch lock. Acquire
+    // the queue first here too, before taking the per-driver fork locks.
+    let aio = crate::bsd_aio::before_fork();
     battery::before_fork();
     crate::baseband::before_fork();
     crate::brightness::before_fork();
@@ -108,9 +111,7 @@ fn fork_guest() -> libc::pid_t {
     torch::before_fork();
     hostlink::torch_before_fork();
     trap::necp_before_fork();
-    // SAFETY: plain fork(2) after preparing host helper threads.
-    let child = unsafe { libc::fork() };
-    let saved_errno = errno();
+    let (child, saved_errno) = aio.fork();
     trap::necp_after_fork();
     hostlink::torch_after_fork(child == 0);
     torch::after_fork(child == 0);
@@ -661,6 +662,7 @@ pub fn shared_slot(name: &CStr, size: usize) -> *mut c_void {
 /// Sets up the process table with the first process (pid 1, task 0).
 pub fn init_first(pid: i32) {
     NATIVE_SAPD.store(pid == 1 && std::env::var("ONEIOS_NATIVE_SAPD").as_deref() == Ok("1"), Ordering::Relaxed);
+    crate::bsd_fs::revision::init();
     let t = shm::make::<Table>(1);
     g.store(t, Ordering::Relaxed);
     // SAFETY: t is freshly allocated from shm, single-threaded start-up.
@@ -1981,6 +1983,9 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         trap::necp_reset(trap::NecpReset::Spawn);
     }
 
+    if setexec {
+        crate::bsd_aio::exec();
+    }
     // File actions.
     let mut keep = [false; 1025];
     if fa != 0 {
@@ -2231,6 +2236,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
         );
     }
     // Other threads of the old image end with it (exec keeps only the calling thread).
+    crate::bsd_aio::exec();
     threads::kill_others();
     threads::reset_after_fork();
     kevent::reset_after_fork();
@@ -3258,6 +3264,23 @@ mod tests {
         assert_eq!(merge_dyld_insert_entry(value, MESCAL), entry);
     }
 
+    // set_root changes process-wide state. Keep each fixture that replaces it
+    // in a fresh process so it cannot invalidate the path tests' shared root.
+    fn isolated_guest_root(name: &str) -> bool {
+        const CHILD: &str = "IKERNEL_TEST_GUEST_ROOT";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, name)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        false
+    }
+
     #[test]
     fn checked_exec_path_selects_the_installed_gnss_bridge() {
         use std::ffi::CString;
@@ -3265,16 +3288,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
-        const CHILD: &str = "IKERNEL_TEST_GPSD_EXEC_PATH";
-        // The guest root is process-wide. Run this fixture in its own test process.
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "proc::tests::checked_exec_path_selects_the_installed_gnss_bridge"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        if !isolated_guest_root("proc::tests::checked_exec_path_selects_the_installed_gnss_bridge") {
             return;
         }
 
@@ -3321,6 +3335,9 @@ mod tests {
 
     #[test]
     fn springboard_gets_ultra_island_dylib_merged_cleanly_when_present() {
+        if !isolated_guest_root("proc::tests::springboard_gets_ultra_island_dylib_merged_cleanly_when_present") {
+            return;
+        }
         assert_eq!(
             wants_ultra_island_dylib(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true),
             Some(kUltraIslandDylibPath.to_bytes())

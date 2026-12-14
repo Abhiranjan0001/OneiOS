@@ -275,7 +275,12 @@ queue runs dry. A stalled MMAP stream reopens on the mixer and requeues guest fr
 yet to read. On native reopen the ring can grow by up to 24,000 frames to accommodate that tail without
 changing the playback target. A route change can still leave a gap and delay the queued audio.
 
-Host-tested and Android-built, **not booted**. From `runtime/`, run
+The native writer starts without waiting for Android's read-only volume report. The helper
+allows only one outstanding report across stream reopens. A new guest START keeps any
+pending reconnect or mixer fallback until the writer has been joined. See the
+[Boot 46 playback measurements and recovery tests](../../docs/port-handoff/boot46-pcm.md).
+
+From `runtime/`, run
 `cargo test --locked -p onebridges --lib native_passthrough` for fake MMAP and mixer reads,
 including a 65,537-frame MMAP burst and the [Boot 39 mixer backlog](../../docs/port-handoff/boot39-audio.md).
 Stage the matching runtime with the rebuilt `bin/oneios-audio`. During playback and after fallback

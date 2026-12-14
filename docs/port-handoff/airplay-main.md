@@ -33,16 +33,19 @@ Compared a stock V54 launchd cache with a prepared Boot 32 replica. These are fi
 They do not establish which service AirPlay called on Boot 38.
 
 1. **Resolution.** [5d02fc97](https://github.com/akshaynexus/OneiOS/commit/5d02fc97) (2026-12-13),
-   [fwprep `own_jobs`](../../tools/oneios-tool/crates/oneios-fwprep/src/launchd.rs), keeps
-   `com.apple.mDNSResponder.reloaded` and its Unix socket but transfers `com.apple.dnssd.service`
-   to `dev.idroid.dns` when installed. The [pinned helper](https://github.com/tiann/iDroid/blob/3bf37771725bf09e4e95c1e4a2e5e5575ac6e889/guest/dns/idroid-dns.c#L73-L113)
+   [fwprep `own_jobs`](../../tools/oneios-tool/crates/oneios-fwprep/src/launchd.rs), originally kept
+   `com.apple.mDNSResponder.reloaded` and its Unix socket but transferred `com.apple.dnssd.service`
+   to the legacy `dev.idroid.dns`. The [Boot 40 resolver](airplay-resolver.md) keeps
+   both discovery transports on mDNSResponder with the new UDP helper.
+   The [pinned helper](https://github.com/tiann/iDroid/blob/3bf37771725bf09e4e95c1e4a2e5e5575ac6e889/guest/dns/idroid-dns.c#L73-L113)
    accepts only `getaddrinfo` and `stop`, returns -65544 for other commands and resolves IPv4
    with interface index zero. Check scoped SRV/TXT and target A/AAAA resolution through the
    actual client. Keep local names with stock mDNSResponder and preserve unicast service.
 2. **Pairing.** Hosted [95889eee](https://github.com/akshaynexus/OneiOS/commit/95889eee)
    (2026-11-23) relaxed daemon pruning. Native retains the AirPlay discovery broker,
-   MediaRemote agent, sharing PIN, secure pairing and PTP manager listeners. It prunes
-   `rapportd` (owns `com.apple.PairingManager` and `com.apple.rapport.RPPairing`), `homed`,
+   MediaRemote agent, sharing PIN, secure pairing and PTP manager listeners.
+   [Policy v18](airplay-services.md) restores `rapportd` on demand for
+   `com.apple.PairingManager` and `com.apple.rapport.RPPairing`. It still prunes `homed`,
    `identityservicesd` and `cloudpaird`. If an actual failed lookup implicates one, restore
    only that stock job on demand for fresh and migrated iPhone roots using the
    [wifip2pd pattern](https://github.com/akshaynexus/OneiOS/commit/4e8f8e39) (2026-12-14).

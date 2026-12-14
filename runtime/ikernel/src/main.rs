@@ -17,6 +17,7 @@ mod baseband;
 mod battery;
 mod brightness;
 mod bsd;
+mod bsd_aio;
 mod bsd_fd;
 mod bsd_fs;
 mod bsd_if;
@@ -403,6 +404,8 @@ mod main_cpp {
                     libc::closedir(d);
                 }
             }
+            // Set the boot epoch and session ID once, before any guest process is forked.
+            crate::commpage::init_session();
             shm::init();
             iokit::init_panel_power();
             battery::init(); // before the first fork: every guest process reads the same report

@@ -5,7 +5,7 @@
 //! Mach traps. P1: one process; port names are handed out but messages are not routed
 //! yet (P2 brings the shared port space and real IPC).
 
-use core::ffi::{c_int, c_long};
+use core::ffi::c_int;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::gen::*;
@@ -16,7 +16,27 @@ use crate::{commpage, ipc, proc, vm};
 const KERN_SUCCESS: u64 = 0;
 const KERN_INVALID_ARGUMENT: u64 = 4;
 const KERN_FAILURE: u64 = 5;
+const KERN_ABORTED: u64 = 14;
 const KERN_NOT_SUPPORTED: u64 = 46;
+
+fn wait_until(
+    deadline: u64,
+    mut ticks: impl FnMut() -> u64,
+    mut block: impl FnMut(&libc::timespec) -> Result<(), c_int>,
+) -> u64 {
+    // Linux relative sleeps and the ARM guest counter can advance at
+    // slightly different rates. Recheck after each successful block.
+    loop {
+        let now = ticks();
+        if now >= deadline {
+            return KERN_SUCCESS;
+        }
+        let ts = commpage::tick_time(deadline - now, true);
+        if let Err(error) = block(&ts) {
+            return if error == libc::EINTR { KERN_ABORTED } else { KERN_FAILURE };
+        }
+    }
+}
 
 /// namespace idroid::mach: thread ports and reply ports are allocated by the IPC layer.
 pub fn new_port_name() -> u32 {
@@ -268,17 +288,14 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
             put::<[u32; 2]>(a[0], tb);
             KERN_SUCCESS
         }
-        M_mach_wait_until_trap => {
-            let now = commpage::absolute_time();
-            if a[0] > now {
-                let ns = (a[0] - now) * commpage::kTimebaseNumer / commpage::kTimebaseDenom;
-                let ts =
-                    libc::timespec { tv_sec: (ns / 1000000000) as libc::time_t, tv_nsec: (ns % 1000000000) as c_long };
-                // SAFETY: nanosleep reads ts.
-                unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
+        M_mach_wait_until_trap => wait_until(a[0], commpage::absolute_time, |ts| {
+            // SAFETY: the interval is live for the call and we don't request the remainder.
+            if unsafe { libc::nanosleep(ts, core::ptr::null_mut()) } == 0 {
+                Ok(())
+            } else {
+                Err(crate::sys::errno())
             }
-            KERN_SUCCESS
-        }
+        }),
         M_semaphore_signal_trap => ipc::semaphore_signal(a[0] as u32, false),
         M_semaphore_signal_all_trap => ipc::semaphore_signal(a[0] as u32, true),
         M_semaphore_wait_trap => ipc::semaphore_wait(a[0] as u32, -1),
@@ -410,4 +427,36 @@ fn host_create_mach_voucher(a: &[u64]) -> u64 {
     }
     put::<u32>(a[3], if have { ipc::kobject_port(Kobj::kVoucher, persona as u64) } else { 0 });
     KERN_SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mach_deadline_uses_remaining_counter_ticks_after_an_early_host_wake() {
+        let mut reads = [100, 109, 110].into_iter();
+        let mut intervals = Vec::new();
+        let result = wait_until(
+            110,
+            || reads.next().unwrap(),
+            |t| {
+                intervals.push((t.tv_sec, t.tv_nsec));
+                Ok(())
+            },
+        );
+        assert_eq!(result, KERN_SUCCESS);
+        assert_eq!(intervals, [(0, 417), (0, 42)]);
+        assert_eq!(reads.next(), None);
+    }
+
+    #[test]
+    fn mach_deadline_preserves_interrupts_and_skips_elapsed_deadlines() {
+        for (error, result) in [(libc::EINTR, KERN_ABORTED), (libc::EINVAL, KERN_FAILURE)] {
+            let mut reads = [100].into_iter();
+            assert_eq!(wait_until(110, || reads.next().unwrap(), |_| Err(error)), result);
+        }
+        assert_eq!(wait_until(100, || 100, |_| panic!("no wait due")), KERN_SUCCESS);
+        assert_eq!(wait_until(100, || 101, |_| panic!("no wait due")), KERN_SUCCESS);
+    }
 }

@@ -72,6 +72,7 @@ pub enum GuestPart {
     OneiosApp,
     Installer,
     Tests,
+    Netbench,
 }
 
 #[derive(ClapArgs, Debug, Default)]
@@ -85,7 +86,7 @@ pub struct Args {
     /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle; default: all)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
-    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,oneios-app,installer,tests; default: all)
+    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,oneios-app,installer,tests,netbench; default: all)
     #[arg(long, value_enum, value_delimiter = ',')]
     guest_parts: Vec<GuestPart>,
     /// Build iDroid's pinned Go `tools/fwprep` instead of the default Rust `oneios-fwprep` crate
@@ -818,13 +819,14 @@ pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
         jobs()?,
         None,
         vec![GpuPart::Lib, GpuPart::Driver, GpuPart::Bundle],
-        Vec::new(),
+        vec![GuestPart::Netbench],
         false,
     );
     for bin in ["ikernel", "ikernel-gpuhost"] {
         build_and_stage_port(&ctx, bin)?;
     }
     crate::build_ikernel_gpu::build(&ctx)?;
+    crate::build_ikernel_guest::build(&ctx)?;
     stage_runtime_from_dir(root, &ctx.out, out)
 }
 

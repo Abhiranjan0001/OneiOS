@@ -20,6 +20,8 @@ mod install_ipa;
 pub mod kb;
 pub mod local;
 pub mod log;
+mod media_sample;
+mod media_wait;
 pub mod phone;
 pub mod procs;
 pub mod pull;
@@ -173,6 +175,10 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         save: Option<String>,
     },
+    /// One read-only snapshot of native media daemons, their I/O counters and grouped thread waits
+    MediaWaits,
+    /// Offer a quiet generated WAV on a temporary adb loopback URL for a direct Safari playback check
+    MediaSample,
     /// Every process with its CPU share and RAM, read only, with or without a session: the session's own processes,
     /// the fork's watchers, the kernel's threads, and each Android or vendor process that still runs beside iOS (its
     /// init service, and which bridge needs it). docs/plan-ios-first-session.md
@@ -301,7 +307,7 @@ pub enum Command {
         #[arg(long)]
         ioslog: bool,
     },
-    /// iOS's own log of one boot without copying the Data store: the runtime's oneios-tool reads the staged store on
+    /// Pull one boot of iOS logs. For a live iKernel takeover use --native. By default the runtime reads the store on
     /// the phone (`ioslog show`), only the gzipped text crosses adb, then `ioslog health`, `ioslog keyboard` and
     /// `ioslog haptics` here (OUT_DIR/ioslog.txt, ioslog-health.txt, ioslog-keyboard.txt, ioslog-haptics.txt). Works beside an
     /// open session (its newest checkpoint, falling back to the live os_log stream if needed; or pass `--live` directly)
@@ -310,12 +316,18 @@ pub enum Command {
         /// The boot: last, or the start of a boot UUID (`ioslog boots`)
         #[arg(long, default_value = "last")]
         boot: String,
-        /// Keep the gzipped text on the phone (STAGE/logs/pull-log.txt.gz)
+        /// Keep the hosted gzip on the phone or the private native archive in OUT_DIR/native on the host
         #[arg(long)]
         keep: bool,
         /// Pull the live os_log stream (session/ioslog.log or logs/ioslog.log) directly without reading data.img
         #[arg(long)]
         live: bool,
+        /// Read only the live iKernel takeover traces newer than session/xnuhost.pid and decode locally
+        #[arg(long, conflicts_with_all = ["boot", "live"])]
+        native: bool,
+        /// Use the matching local dyld_shared_cache_arm64e and its siblings to recover missing strings
+        #[arg(long, requires = "native", value_name = "MAIN")]
+        dyld_cache: Option<std::path::PathBuf>,
     },
     /// stdin to OUT with zero runs as holes (no phone needed)
     SparseWrite {
@@ -750,6 +762,8 @@ pub fn main(cli: Cli) -> i32 {
         Command::Qrtr { sensors, binary, save } => {
             Adb::connect(serial).and_then(|adb| qrtr::qrtr(&adb, sensors, binary.as_deref(), &save))
         }
+        Command::MediaWaits => media_wait::run(serial),
+        Command::MediaSample => media_sample::run(serial),
         Command::Procs { seconds, sort, top, kernel, raw, from } => {
             let o = procs::Options { seconds, sort, top, kernel, raw, from };
             if o.from.is_some() {
@@ -825,7 +839,10 @@ pub fn main(cli: Cli) -> i32 {
                 (false, None, None) => Err(anyhow::anyhow!("phone addon FILE, --backup DIR or --remove")),
             })
         }
-        Command::PullLog { out_dir, boot, keep, live } => {
+        Command::PullLog { out_dir, native: true, keep, dyld_cache, .. } => {
+            pulllog::pull_native(serial, std::path::Path::new(&out_dir), keep, dyld_cache.as_deref())
+        }
+        Command::PullLog { out_dir, boot, keep, live, .. } => {
             Adb::connect(serial).and_then(|adb| pulllog::pull_log(&adb, &out_dir, &boot, keep, live))
         }
         Command::PullData { out, chunk, retries, backoff, stall, verify, restart, ioslog } => Adb::connect(serial)
@@ -947,6 +964,13 @@ mod cli_tests {
     }
 
     #[test]
+    fn media_waits_is_one_snapshot_without_raw_output() {
+        let cli = TestPhoneCli::try_parse_from(["phone", "--serial", "TEST", "media-waits"]).unwrap();
+        assert!(matches!(cli.cli.command, Command::MediaWaits));
+        assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--raw"]).is_err());
+    }
+
+    #[test]
     fn phone_install_ipa_requires_explicit_ios_target_and_has_no_system_mode() {
         let udid = "00008030-001A2B3C4D5E6F78";
         assert!(TestPhoneCli::try_parse_from(["phone", "install-ipa", "App.ipa"]).is_err());
@@ -1005,14 +1029,30 @@ mod cli_tests {
 
         let pull_live = TestPhoneCli::try_parse_from(["phone", "pull-log", "out/live", "--live", "--keep"]).unwrap();
         match pull_live.cli.command {
-            Command::PullLog { out_dir, boot, keep, live } => {
+            Command::PullLog { out_dir, boot, keep, live, native, dyld_cache } => {
                 assert_eq!(out_dir, "out/live");
+                assert!(!native && dyld_cache.is_none());
                 assert_eq!(boot, "last");
                 assert!(keep);
                 assert!(live);
             }
             _ => panic!("expected Command::PullLog"),
         }
+    }
+
+    #[test]
+    fn phone_pull_log_native_args_parse() {
+        let parse = |flags: &[&str]| {
+            TestPhoneCli::try_parse_from(["phone", "pull-log", "out/native"].into_iter().chain(flags.iter().copied()))
+        };
+        let cli = parse(&["--native", "--keep", "--dyld-cache", "cache"]).unwrap();
+        assert!(
+            matches!(cli.cli.command, Command::PullLog { native: true, keep: true, dyld_cache: Some(p), .. } if p == std::path::Path::new("cache"))
+        );
+        assert!(parse(&["--native"]).is_ok());
+        assert!(parse(&["--dyld-cache", "cache"]).is_err());
+        assert!(parse(&["--native", "--boot", "last"]).is_err());
+        assert!(parse(&["--native", "--live"]).is_err());
     }
 
     #[test]

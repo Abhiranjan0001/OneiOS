@@ -715,7 +715,8 @@ impl Ring {
         self.guest_on = true;
         self.raised_at = -1.0;
         self.generation += 1;
-        self.reopen = Reopen::None;
+        // START can reuse a lingering stream after its writer requested recovery and exited
+        // while the receiver was in poll(). Only stop_dir clears that request after joining.
         self.discontinuity = false;
         self.proactive_raised = false;
         self.starved = false;
@@ -789,6 +790,8 @@ pub struct Helper {
     /// the output latency iOS was told (AU_TOLD; 0: not known)
     told_frames: AtomicU32,
     host_volume: Mutex<HostVolume>,
+    /// At most one read-only speaker policy query, including across route changes.
+    volume_report: Mutex<Option<JoinHandle<()>>>,
     idle_since: Mutex<f64>,
     in_sent: AtomicU64,
     in_lost: AtomicU64,
@@ -1095,6 +1098,7 @@ impl Helper {
             reconnects_since_read: AtomicU32::new(0),
             told_frames: AtomicU32::new(0),
             host_volume: Mutex::new(HostVolume::default()),
+            volume_report: Mutex::new(None),
             idle_since: Mutex::new(0.0),
             in_sent: AtomicU64::new(0),
             in_lost: AtomicU64::new(0),
@@ -1149,10 +1153,10 @@ impl Helper {
 
     /// IDAU carries already gain-adjusted PCM. Leave Android's independent speaker ceiling and mute alone,
     /// even on a route reopen. A read failure must never turn into a write or a guessed level on return.
-    fn native_host_volume(&self) {
-        let calls = self.aaudio.volume_calls();
+    fn native_host_volume(aaudio: &dyn AAudio) {
+        let calls = aaudio.volume_calls();
         if calls.get && calls.max {
-            if let ((0, index), (0, max)) = (self.aaudio.volume_index(), self.aaudio.volume_max()) {
+            if let ((0, index), (0, max)) = (aaudio.volume_index(), aaudio.volume_max()) {
                 if max > 0 && (0..=max).contains(&index) {
                     eprintln!("oneios-audio: host volume: kept speaker index {index} of {max} (native PCM)");
                     return;
@@ -1160,6 +1164,17 @@ impl Helper {
             }
         }
         eprintln!("oneios-audio: host volume: kept (native PCM, speaker index unavailable)");
+    }
+
+    /// AudioSystem's speaker index and maximum can block in Binder. Never gate START, PCM
+    /// receipt or shutdown on that report. The worker holds no stream, helper or socket.
+    fn report_native_volume(&self) {
+        let mut worker = locked(&self.volume_report);
+        if worker.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let aaudio = Arc::clone(&self.aaudio);
+        *worker = xh_core::thread::spawn("audio-volume", move || Self::native_host_volume(&*aaudio)).ok();
     }
 
     // ---- Hosted virtio-snd only (fix-audio-volume, 2026-11-22) ----------------------------------------------------
@@ -2318,9 +2333,7 @@ impl Helper {
             return libc::EIO;
         };
         if output {
-            if passthrough {
-                self.native_host_volume();
-            } else {
+            if !passthrough {
                 self.host_volume_full();
             }
             // On hosted MMAP a new stream starts 5 ms above its floor until the writer sees on-time periods.
@@ -2354,6 +2367,9 @@ impl Helper {
                 self.stop_dir(output);
                 return libc::EAGAIN;
             }
+        }
+        if output && passthrough {
+            self.report_native_volume();
         }
         demote_realtime();
         0
@@ -2793,6 +2809,23 @@ pub fn main_with(args: &[String], aaudio: Arc<dyn AAudio>) -> i32 {
 #[cfg(test)]
 mod raise_tests {
     use super::*;
+
+    /// A lingering writer can exit while the receiver is in poll() for the next START. The
+    /// next turn of the receive loop must still service that writer's reopen request.
+    #[test]
+    fn guest_start_cannot_cancel_a_pending_speaker_reopen() {
+        for reopen in [Reopen::None, Reopen::Reconnect, Reopen::FallbackLegacy] {
+            let mut r = Ring::new();
+            r.passthrough = true;
+            r.count = 512;
+            r.guest_on = false;
+            r.reopen = reopen;
+            r.restart();
+            assert_eq!(r.reopen, reopen);
+            assert!(r.guest_on);
+            assert_eq!(r.count, 512);
+        }
+    }
 
     #[test]
     fn native_reopen_preserves_wrapped_stereo_and_bounds_repeated_growth() {
