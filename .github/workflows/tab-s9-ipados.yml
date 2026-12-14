@@ -40,6 +40,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   checks-and-tests:
@@ -112,12 +113,44 @@ jobs:
           cargo test --locked --manifest-path runtime/Cargo.toml -p oneios-display
           cargo test --locked --manifest-path runtime/Cargo.toml -p onebridges -- --skip audio::test_audio_helper::audio_helper
 
-  ipad-metal:
+  hosted-input:
     if: ${{ github.event_name == 'push' || (inputs.build_runtime && inputs.build_kernel) }}
+    runs-on: ubuntu-24.04
+    outputs:
+      reused: ${{ steps.pin.outputs.reused }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - id: pin
+        name: Check unchanged hosted Metal from the previous tablet boot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base=56cc4fbddcc0f62ec0f092b68d629ae4440b7a62
+          [ "$GITHUB_REPOSITORY" = Abhiranjan0001/OneiOS ] || exit 0
+          git fetch --depth=1 origin "$base" || exit 0
+          git diff --quiet "$base" HEAD -- userland scripts/ios scripts/setup tools/oneios-tool/Cargo.lock ':!userland/metal/ikernel-patches/**' || exit 0
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16742330590/zip" > "$RUNNER_TEMP/hosted.zip" || exit 0
+          echo "1a1574e2e548dddf4d5d139084a11eed302e1f5894ad8886ae3a5d84060ec71e  $RUNNER_TEMP/hosted.zip" | sha256sum -c -
+          mkdir -p out/userland
+          unzip -q "$RUNNER_TEMP/hosted.zip" -d out/userland
+          test "$(cat out/userland/NativeAdrenoMetal.bundle/oneios-target)" = 'iPad17,3 24A446'
+          sha256sum -c out/userland/NativeAdrenoMetal.sha256
+          echo 'reused=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.pin.outputs.reused == 'true'
+        with:
+          name: NativeAdrenoMetal
+          path: out/userland/
+          if-no-files-found: error
+          retention-days: 1
+
+  ipad-metal:
+    needs: hosted-input
+    if: needs.hosted-input.outputs.reused != 'true'
     uses: ./.github/workflows/metal-plugin.yml
     with:
       target: 'iPad17,3 24A446'
-      mac_image: ${{ inputs.mac_image || 'macos-26-intel' }}
 
   reims:
     if: ${{ github.event_name == 'push' || inputs.build_runtime }}
@@ -128,8 +161,12 @@ jobs:
       mac_image: ${{ inputs.mac_image || 'macos-26-intel' }}
 
   runtime-package:
-    needs: [checks-and-tests, ipados-pins-and-kernel, ipad-metal, reims]
-    if: ${{ github.event_name == 'push' || inputs.build_runtime }}
+    needs: [checks-and-tests, ipados-pins-and-kernel, hosted-input, ipad-metal, reims]
+    if: >-
+      ${{ !cancelled() && needs.checks-and-tests.result == 'success' &&
+      needs.ipados-pins-and-kernel.result == 'success' && needs.reims.result == 'success' &&
+      needs.hosted-input.result == 'success' &&
+      (needs.hosted-input.outputs.reused == 'true' || needs.ipad-metal.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
