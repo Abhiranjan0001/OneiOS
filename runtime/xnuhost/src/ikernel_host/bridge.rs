@@ -425,6 +425,7 @@ impl Bridge {
             }) as AlsCallback
         });
         let tcfg = ThermalConfig {
+            case_first: self.paths.s24_ultra && std::env::var_os("ONEIOS_THERMAL_SOC").is_none(),
             pressure_file: (!self.paths.thermal_level_file.is_empty()).then(|| self.paths.thermal_level_file.clone()),
             guest_pressure_file: (!self.paths.guest_thermal_level_file.is_empty())
                 .then(|| self.paths.guest_thermal_level_file.clone()),

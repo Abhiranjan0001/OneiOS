@@ -3126,3 +3126,15 @@ Each pending start has its own acknowledgement. Controls replay after
 startup, repeated zoom values coalesce and preview processing reuses
 parallel workers. A short socket write retains the frame and advances
 the offset without copying the unsent pixels. See [V54 camera routing](hardware.md#v54-native-camera-routing-on-the-galaxy-s24-ultra).
+
+For a native update, keep `xnuhost`, `oneios-camera` and `camctl` together.
+The [V54 sync](building.md#updating-native-v54-camera-support) reads available
+lens roles and geometry before building the guest profile.
+
+### Native thermal and network reporting
+
+On SM-S928, iOS and the control report use the [enclosure warning](../runtime/bridges/thermal/README.md#native-s24-ultra-enclosure-warning).
+Background backoff and the host thermal log retain the aggregate pressure.
+The [guest lease publisher](port-handoff/boot47-wifi.md) and
+[AirLink subscription handling](port-handoff/airdrop-boot47.md) cover separate
+paths for infrastructure Wi-Fi and peer discovery.

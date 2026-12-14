@@ -2589,7 +2589,7 @@ oneios-tool phone ikernel sync-v54 \
 ```
 
 `backup` requires a new directory and an installed `runtime/bin/ikernel`. It hashes a fixed subset
-of up to 18 runtime and guest files including the audio driver and plist, checks the host copies and confirms the manifest
+of up to 20 runtime and guest files including `oneios-camera`, `camctl`, the audio driver and plist, checks the host copies and confirms the manifest
 is unchanged before writing `SHA256SUMS`. Review the manifest for coverage. Preserve any other
 files you will replace separately. The backup excludes user data. Keep it private.
 
@@ -3051,6 +3051,13 @@ oneios-tool phone procs --from procs.raw --sort mem      # the report of a kept 
 # the session's own processes:        (xnuhost, the task factory, the helpers, the display helper; iOS's tasks as one line)
 # the kernel's threads at 0.1% of a CPU or more (the first 8; --kernel: all):
 ```
+
+`phone procs --threads PID --seconds 2 --top 10` reports the interval sample from Android
+`top` for one Linux PID. It verifies the process start time on both sides of the read.
+The process table also checks start ticks before calculating deltas for a reused PID.
+Use `--threads PID --sample --seconds 2` to collect a private user-space call graph on
+an installed native iKernel guest. This requires `simpleperf` and accepts 1 to 10 seconds.
+The temporary recording is removed when the sampling shell exits.
 
 - **What is read** (one script for root's shell, `procs.rs` `procs_script`): `/proc/stat` and every `/proc/PID/stat`
   (one `cat` of the files `ps -A -o PID=` names), the phone waits `--seconds`, the same again; then `grep -H` of six
@@ -4657,6 +4664,14 @@ stay on the phone with their current contents, metadata and user choices.
 
 The V54 camera update in `phone ikernel sync-v54 --camera-provider FILE`
 uses the signed ISP.mediacapture with the matching native camera bridge.
+Stage matching `camctl` and `oneios-camera` binaries first. The default
+`--camera-lenses auto` reads HAL characteristics. Only older SM-S928 runtimes
+without inventory support use the original profile automatically. Use `hal`
+to require enumeration or `s24` to restore the SM-S928 profile explicitly.
+With Camera open, `phone camera-photo BASE --tap X Y` taps the confirmed
+shutter position once in screen percentages and privately copies the one
+new JPEG or HEIC. The image remains in Photos. See the
+[capture checks](../../docs/port-handoff/rear-hal.md).
 Existing format choices and the selected lens survive migration. A failed
 read stops the update. A concurrent preference change skips that file
 instead of overwriting it. See [camera deployment](../../docs/building.md#updating-native-v54-camera-support).

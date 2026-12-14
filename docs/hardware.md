@@ -4767,6 +4767,11 @@ the health HAL (`android.hardware.health.IHealth/default`, `getHealthInfo`).
 
 ## 7d. Thermal (thermal, 2026-11-12)
 
+For the SM-S928 native runtime, the guest enclosure warning uses case and
+battery readings when both are available. A SoC-only trapping decision
+reports heavy pressure to iOS. The host still uses the full decision for
+thermal protection. See [thermal reporting](../runtime/bridges/thermal/README.md#native-s24-ultra-enclosure-warning).
+
 Details: `runtime/bridges/thermal/README.md` (sensors, levels, the step, `thermalctl`), `drivers/thermal/README.md`.
 The sensors have two backends since 2026-11-15 (section 7e): samsung, the files below (the default, unchanged);
 treble, the thermal HAL (`android.hardware.thermal.IThermal/default`, `getTemperatures`). The levels and the step are
@@ -5952,9 +5957,10 @@ The S24 Ultra entered heavy thermal pressure before Camera opened.
 The guest provider publishes the rear triple group first. It distinguishes
 the active imaging lens from synchronization and focus sources, applies
 group zoom origins and retains the selected lens across asynchronous
-startup. The V54 profile uses matching 4000 by 3000 still geometry and
-the measured minimum focus distances of 100 mm wide, 50 mm ultrawide,
-400 mm 3x and 200 mm front. The HAL maps tap regions to the preview crop,
+startup. The V54 profile uses the [HAL lens inventory](port-handoff/rear-hal.md)
+for optics, focus limits and still dimensions. On SM-S928B the wide and 5×
+sensors offer up to 4080×3060 and the other three offer up to 4000×3000.
+The HAL maps tap regions to the preview crop,
 clears stale AF triggers and seeds manual controls from live state. See
 [the camera bridge](../runtime/bridges/camera/README.md#native-ikernel-focus-exposure-and-flash).
 
@@ -5962,6 +5968,10 @@ Host tests covered group activation, control replay, partial socket writes
 and focus mapping. Phone acceptance requires mode 5 and role 1 streaming,
 front and rear switches, roles 3 through 5, focus on near and far subjects,
 exposure response and a saved still. Sensor limits are lens-specific.
+
+Boot 48 enumerated all five roles and passed the earlier missing-input
+failure. Rear preview still failed before the HAL opened. See the
+[24B156 capture graph evidence](userland.md#v54-rear-camera-on-boot-48).
 
 ### S24 Ultra Boot 32 Bluetooth and idle load
 

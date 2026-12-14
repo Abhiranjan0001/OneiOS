@@ -61,6 +61,32 @@ fn ms(n: u64) {
 }
 
 #[test]
+fn enclosure_warning_distinguishes_junctions_without_masking_case_or_battery() {
+    let l = Limits::default();
+    let sample = Raw { skin: 387, soc: 1060, battery: 356, ..Raw::default() };
+    let junction = decide(&l, &sample, None);
+    assert_eq!((junction.level, junction.reason, junction.enclosure_level()), (TRAPPING, BY_SOC, HEAVY));
+    let case = decide(&l, &Raw { skin: 460, ..sample.clone() }, Some(&junction));
+    assert_eq!((case.level, case.enclosure_level()), (TRAPPING, TRAPPING));
+    assert_eq!(case.cap, junction.cap);
+    assert!(junction.changed(&case, 0));
+    assert!(case.changed(&junction, 0));
+    let warm = decide(&l, &Raw { skin: 451, ..sample.clone() }, Some(&case));
+    assert_eq!(warm.enclosure_level(), TRAPPING);
+    for raw in [
+        Raw { battery: 500, ..sample.clone() },
+        Raw { battery: UNKNOWN, ..sample.clone() },
+        Raw { skin: UNKNOWN, ..sample.clone() },
+    ] {
+        let fallback = decide(&l, &raw, Some(&junction));
+        assert_eq!(fallback.enclosure_level(), TRAPPING);
+        assert!(junction.changed(&fallback, 0));
+    }
+    let stop = decide(&l, &Raw { skin: 500, ..sample }, None);
+    assert_eq!((stop.enclosure_level(), stop.cap), (SLEEPING, CAP_CRITICAL));
+}
+
+#[test]
 fn parse() {
     assert_eq!(parse_limits::<5>("39,42,44,46,50"), Some([390, 420, 440, 460, 500]));
     let v = parse_limits::<5>("38.5, 41,43,45,49\n").unwrap();

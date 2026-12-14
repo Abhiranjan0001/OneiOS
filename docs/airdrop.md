@@ -3,6 +3,11 @@
 These notes apply to `engine=ikernel` on the Galaxy S24 Ultra. The hosted XNU path has separate
 [hardware notes](hardware.md).
 
+The [Boot 47 lease analysis](port-handoff/boot47-wifi.md) covers a temporary loss of
+the primary interface during guest DHCP retries. The [peer discovery analysis](port-handoff/airdrop-boot47.md)
+covers Darwin interface enumeration and event socket backpressure. Boot 48 included
+both changes and joined 5 GHz Wi-Fi. Receiver discovery and file transfer remain unverified.
+
 ## Wi-Fi association and DHCP
 
 On 2026-12-14, Boot 23 recorded a scan and a power cycle. Boot 24 recorded a successful

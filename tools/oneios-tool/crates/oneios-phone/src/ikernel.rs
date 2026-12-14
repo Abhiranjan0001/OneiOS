@@ -94,6 +94,16 @@ pub const IPSW_MEMBERS: [&str; 3] =
 /// The default models: the Galaxy S24 Ultra (SM-S928B, SM-S928U, ...).
 const DEFAULT_MODELS: &str = "SM-S928";
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraLenses {
+    /// Use the installed HAL inventory. Older S24 Ultra runtimes can use the original measured profile.
+    Auto,
+    /// Require a complete, read-only enumeration from the staged camctl.
+    Hal,
+    /// Use the original SM-S928 lens map, without contacting the camera provider.
+    S24,
+}
+
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Quarantine the generated ambient ClockPoster cache after repeated missing-descriptor crashes (iOS stopped).
@@ -277,6 +287,9 @@ pub enum Command {
         /// ikernel-root/System/Library/MediaCapture/ISP.mediacapture
         #[arg(long)]
         camera_provider: Option<PathBuf>,
+        /// Source for the V54 lens map. No sensor is opened for capture.
+        #[arg(long, value_enum, default_value_t = CameraLenses::Auto)]
+        camera_lenses: CameraLenses,
         /// Optional local ikernel-gpsd binary to stage into ikernel-root/usr/libexec/ikernel-gpsd
         #[arg(long)]
         gpsd: Option<PathBuf>,
@@ -1786,21 +1799,29 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::Update { .. } => update_staged(&adb, update_items.as_deref().unwrap(), &[]).map(|_| 0),
         Command::Diag { stacks, save } => diag(&adb, stacks, save.as_deref()).map(|_| 0),
         Command::Bench { seconds, hz, save, unlock } => bench(&adb, seconds, hz, save.as_deref(), unlock).map(|_| 0),
-        Command::SyncV54 { devicetree, audio_driver, camera_provider, gpsd, dns, ultra_island, oneios_app } => {
-            sync_v54(
-                &adb,
-                V54Input {
-                    devicetree: devicetree.as_deref(),
-                    audio_driver: audio_driver.as_deref(),
-                    camera_provider: camera_provider.as_deref(),
-                    gpsd: gpsd.as_deref(),
-                    dns: dns.as_deref(),
-                    ultra_island: ultra_island.as_deref(),
-                    oneios_app: oneios_app.as_deref(),
-                },
-            )
-            .map(|_| 0)
-        }
+        Command::SyncV54 {
+            devicetree,
+            audio_driver,
+            camera_provider,
+            camera_lenses,
+            gpsd,
+            dns,
+            ultra_island,
+            oneios_app,
+        } => sync_v54(
+            &adb,
+            V54Input {
+                devicetree: devicetree.as_deref(),
+                audio_driver: audio_driver.as_deref(),
+                camera_provider: camera_provider.as_deref(),
+                camera_lenses,
+                gpsd: gpsd.as_deref(),
+                dns: dns.as_deref(),
+                ultra_island: ultra_island.as_deref(),
+                oneios_app: oneios_app.as_deref(),
+            },
+        )
+        .map(|_| 0),
     }
 }
 
@@ -2133,6 +2154,7 @@ struct V54Input<'a> {
     devicetree: Option<&'a Path>,
     audio_driver: Option<&'a Path>,
     camera_provider: Option<&'a Path>,
+    camera_lenses: CameraLenses,
     gpsd: Option<&'a Path>,
     dns: Option<&'a Path>,
     ultra_island: Option<&'a Path>,
@@ -2153,9 +2175,49 @@ fn dns_payload(path: &Path) -> Result<Vec<u8>> {
     Ok(binary)
 }
 
+// This backend only enumerates characteristics. Never borrow an Android
+// CameraService client or open a stream while preparing an inactive root.
+const CAMERA_INVENTORY: &str = r#"
+if pidof xnuhost ikernel >/dev/null 2>&1; then exit 2; fi
+ctl=/data/local/tmp/oneios/runtime/bin/camctl
+[ ! -L "$ctl" ] || exit 2
+if [ ! -x "$ctl" ] || ! grep -aFq oneios-camera-v1 "$ctl"; then
+    echo @@NO_INVENTORY
+    exit 0
+fi
+exec toybox timeout -k 1 12 "$ctl" --backend hal inventory
+"#;
+
+fn camera_lens_map(
+    model: &str,
+    mode: CameraLenses,
+    inventory: Option<&str>,
+) -> Result<std::collections::HashMap<String, oneios_fwprep::camera::CameraLens>> {
+    let s24 = model.starts_with(DEFAULT_MODELS);
+    if mode == CameraLenses::S24 || (mode == CameraLenses::Auto && inventory.is_none() && s24) {
+        if !s24 {
+            bail!("--camera-lenses s24 requires an SM-S928");
+        }
+        eprintln!("sync-v54 camera: using the SM-S928 baseline lens map");
+        return Ok(oneios_fwprep::camera::s24_ultra_default_lenses());
+    }
+    let records = inventory.context("stage a matching runtime/bin/camctl with HAL inventory support first")?;
+    let lenses = oneios_fwprep::camera_inventory::parse_inventory(records)
+        .map_err(|e| anyhow!("invalid HAL camera inventory: {e}"))?;
+    // A busy or partially enumerated logical group must not quietly remove a
+    // real S24 lens. Other Samsung models can have fewer physical cameras.
+    let roles: Vec<_> = records.split_whitespace().filter_map(|v| v.strip_prefix("role=")).collect();
+    if s24 && !["ultrawide", "tele3", "tele5"].iter().all(|r| roles.contains(r)) {
+        bail!("incomplete SM-S928 camera inventory, preserve the current profile or use --camera-lenses s24");
+    }
+    eprintln!("sync-v54 camera: HAL roles {}", roles.join(", "));
+    Ok(lenses)
+}
+
 fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    let V54Input { devicetree, audio_driver, camera_provider, gpsd, dns, ultra_island, oneios_app } = input;
+    let V54Input { devicetree, audio_driver, camera_provider, camera_lenses, gpsd, dns, ultra_island, oneios_app } =
+        input;
     let dns_binary = dns.map(dns_payload).transpose()?;
     let island = if let Some(path) = ultra_island {
         use std::io::Read;
@@ -2541,7 +2603,17 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
     }
     if has_v54_cam {
         let source = fs::read(&cam_orig_local)?;
-        let lenses = oneios_fwprep::camera::s24_ultra_default_lenses();
+        let model = adb.root_ok("getprop ro.product.model", "reading camera model")?;
+        let raw = if camera_lenses == CameraLenses::S24 {
+            None
+        } else {
+            let result = adb.root(CAMERA_INVENTORY)?;
+            if !result.ok() {
+                bail!("camctl HAL enumeration failed (status {}), leaving the profile unchanged", result.status);
+            }
+            (result.out.trim() != "@@NO_INVENTORY").then_some(result.out)
+        };
+        let lenses = camera_lens_map(model.trim(), camera_lenses, raw.as_deref())?;
         let patched = oneios_fwprep::camera::configure_camera_profile(&source, &lenses)
             .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
         let cam_out = work.join("AVCaptureSession.patched.plist");
@@ -3094,7 +3166,17 @@ mod tests {
         ])
         .unwrap();
         match parsed.cmd {
-            Command::SyncV54 { devicetree, audio_driver, camera_provider, gpsd, dns, ultra_island, oneios_app } => {
+            Command::SyncV54 {
+                devicetree,
+                audio_driver,
+                camera_provider,
+                camera_lenses,
+                gpsd,
+                dns,
+                ultra_island,
+                oneios_app,
+            } => {
+                assert_eq!(camera_lenses, CameraLenses::Auto);
                 assert_eq!(dns.as_deref(), Some(Path::new("/tmp/idroid-dns")));
                 assert_eq!(devicetree.as_deref(), Some(Path::new("/tmp/dt.im4p")));
                 assert_eq!(audio_driver.as_deref(), Some(Path::new("/tmp/audio.driver")));
@@ -3132,6 +3214,23 @@ mod tests {
         assert!(sync_v54_extra_items(None, Some(&dir.join("missing")), None).is_err());
         assert!(sync_v54_extra_items(None, None, Some(&dir.join("missing"))).is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sync_v54_lenses_use_single_complete_hal_observations_and_scoped_rollback() {
+        let pair = "oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=1 orientation=90 still_w=4080 still_h=3060 min_focus_d=10 equiv35_mm=22 pixel_um=2.4 focal_mm=6.3 aperture=1.7\n\
+                    oneios-camera-v1 role=front id_hex=31 parent_hex=- facing=front logical=0 orientation=270 still_w=4000 still_h=3000 min_focus_d=5 equiv35_mm=25 pixel_um=1.12 focal_mm=3.25 aperture=2.2";
+        assert!(CAMERA_INVENTORY.contains("pidof xnuhost ikernel"));
+        assert!(CAMERA_INVENTORY.ends_with(" --backend hal inventory\n"));
+        assert_eq!(camera_lens_map("SM-S928B", CameraLenses::Auto, None).unwrap().len(), 4);
+        assert!(camera_lens_map("SM-S928B", CameraLenses::Hal, None).is_err());
+        assert!(camera_lens_map("SM-S928B", CameraLenses::Auto, Some(pair)).is_err());
+        assert!(camera_lens_map("SM-S928B", CameraLenses::Auto, Some("")).is_err());
+        assert!(camera_lens_map("SM-S918", CameraLenses::S24, None).is_err());
+        assert!(camera_lens_map("SM-S918", CameraLenses::Auto, None).is_err());
+        let lenses = camera_lens_map("SM-S918", CameraLenses::Auto, Some(pair)).unwrap();
+        assert_eq!(lenses.len(), 2);
+        assert_eq!(lenses["Back Camera"].width, 4080);
     }
 
     #[test]

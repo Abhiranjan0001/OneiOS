@@ -1004,8 +1004,8 @@ $T phone ikernel backup --out out/private/before-v54
 
 On macOS use `shasum -a 256 -c SHA256SUMS` for the local check. The `backup` command checks
 the phone's hashes before and after transfer. Only a complete backup gets
-`SHA256SUMS`. It saves up to 18 installed files covering the runtime executables for iKernel,
-xnuhost and audio, the guest audio driver and plist, both Reims copies and the build record, the V54 camera profile and provider,
+`SHA256SUMS`. It saves up to 20 installed files covering the runtime executables for iKernel,
+xnuhost, audio, `oneios-camera` and `camctl`, the guest audio driver and plist, both Reims copies and the build record, the V54 camera profile and provider,
 launchd cache and overrides, DNS helper, Island dylib and companion files. Keep this subset private.
 Save other files you plan to replace separately, including any custom GPU host or registry.
 The backup omits guest user data and has no automatic restore command.
@@ -1097,8 +1097,20 @@ select `--guest-parts camera` and use just `--camera-provider` in the sync above
 the signed ISP.mediacapture with the V54 profile, including the rear secondary stream configuration.
 The migration repairs rear stream references and removes stale zoom calibration while preserving
 the user's camera settings. Retry a concurrent preference change after the writer exits. If you
-also changed the host bridge, stage matching `xnuhost` and `oneios-camera` binaries while stopped.
+also changed the host bridge, stage matching `xnuhost`, `oneios-camera` and `camctl` binaries while stopped.
 See [camera routing](hardware.md#v54-native-camera-routing-on-the-galaxy-s24-ultra).
+
+`sync-v54 --camera-lenses auto` reads the installed HAL inventory when supported.
+Only an SM-S928 without inventory support falls back to the original S24 Ultra map.
+`--camera-lenses hal` requires live enumeration. The S24 Ultra requires all five roles.
+An enumeration failure or incomplete record stops the update. For an explicit SM-S928
+rollback, use `--camera-lenses s24`. Enumeration does not open a capture stream.
+
+With Camera already in Photo mode, confirm the lens and shutter position first.
+`$T phone camera-photo out/private/lens --tap X Y` sends one tap in screen percentages.
+It copies only a single new HEIC or JPEG under a fresh base name. The original remains
+in Photos. Check Photos before retrying a failed copy. See the
+[lens inventory and capture checks](port-handoff/rear-hal.md).
 
 ### Check a live native takeover
 
@@ -1370,6 +1382,8 @@ $T phone qrtr                      # read only: whether a root process reaches t
 $T phone procs                     # every process with its CPU share and RAM (read only, with or without a session):
                                    #   what of One UI still runs beside iOS and what it costs (docs/plan-ios-first-session.md)
 $T phone procs --seconds 30 --raw > procs.raw; $T phone procs --from procs.raw --sort mem   # keep a capture; its report by RAM
+$T phone procs --threads PID --seconds 2 --top 10   # host Linux PID, interval thread CPU
+$T phone procs --threads PID --sample --seconds 2   # native iKernel guest, private simpleperf report
 $T phone pull-log DIR --native [--dyld-cache MAIN] [--keep]   # live iKernel takeover, host decode
 $T phone pull-log DIR               # hosted XNU, beside an open session: the runtime's oneios-tool
                                    #   reads the staged store on the phone (ioslog show), only the gzipped text crosses

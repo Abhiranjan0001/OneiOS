@@ -1,7 +1,8 @@
 # Native Wi-Fi primary interface loss during guest DHCP retries
 
 Galaxy S24 Ultra, iOS 27.2.1 (24B156), [PR 275](https://github.com/akshaynexus/OneiOS/pull/275).
-The phone observations below precede this change. The new helper is **host-tested only, not booted**.
+The observations below precede this change. Boot 48 ran the updated helper
+and joined the 5220 MHz network. The repeated DHCP-clear test remains open.
 
 ## What the phone recorded
 

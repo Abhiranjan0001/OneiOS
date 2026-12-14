@@ -8,12 +8,10 @@ OneiOS drivers or the One UI recovery path. During migration, the existing
 hosted build remains unchanged. It is removed only after the replacement is
 phone-validated with the required hardware features and safe return.
 
-The [iDroid source pin](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
-is maintained as a GPL-3.0 submodule, not vendored source. The upstream C++
-runtime is a reference and comparison target, not the deliverable. The
-[Rust port fork](https://github.com/akshaynexus/ikernel-oneios) starts at the
-same source pin. Move the gitlink to a fork revision only once its Rust
-implementation and tests are available. A Rust
+The original [Rust port baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
+predates the [current guest build pin](https://github.com/tiann/iDroid/tree/3bf37771725bf09e4e95c1e4a2e5e5575ac6e889).
+The GPL-3.0 submodule and the Rust guest builder both use `3bf37771`.
+The upstream C++ runtime provides a comparison target. A Rust
 translation or other derivative of that implementation belongs in a
 separately licensed GPL project and runs as an independent executable.
 The MIT OneiOS tree contains its own driver code, supervision, and the bridge
@@ -407,6 +405,17 @@ surface only when the worker needs pixels. A host H.264 round trip verifies the 
 guest reply. AirPlay mirroring still needs a compatible receiver test.
 
 ### iDroid backports
+
+The [December 14 review](port-handoff/idroid-60c27551.md) covers 215 upstream commits
+through `73f15079`, including the earlier baseline-to-pin range. Selected Rust changes
+cover Mach thread identity, IOKit registration, CoreVideo row alignment and
+[socket and semaphore lifetimes](port-handoff/safari-boot47.md).
+
+Boot 48 on SM-S928B reached the first 1440×3120 Vulkan flip with a release fence
+and reported a 256-byte CoreVideo default. It included the semaphore fix.
+The later event-right and workqueue identity changes have host coverage only.
+See the [rear preview failure](userland.md#v54-rear-camera-on-boot-48) and
+[Wi-Fi and peer discovery notes](airdrop.md).
 
 The native runtime carries selected changes from
 [the upstream comparison through 72f59f75](https://github.com/tiann/iDroid/compare/3bf37771725bf09e4e95c1e4a2e5e5575ac6e889...72f59f7502cefc6462147c0cd76b5abd9d09c43e).

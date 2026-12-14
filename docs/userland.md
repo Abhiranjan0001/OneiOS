@@ -1229,6 +1229,20 @@ aside, then move the saved extension back under the native root's
 On Boot 30 the system rebuilt five descriptors and all five identifier files. The repeated
 assertion stopped through a power-key test. A separate chronod abort preceded first scanout.
 
+### V54 rear camera on Boot 48
+
+The 24B156 still coordinator accepts the primary stream and an optional
+telephoto stream in the rear graph. Boot 47 passed a third preview source
+to a missing still input. The [camera provider](../userland/ikernel-camera/still_ports.inc)
+limits the still sink's source dictionary to the recognized inputs, leaving
+the preview graph and unknown configurations unchanged.
+
+On SM-S928B, Boot 48 enumerated the four rear lenses and front camera.
+The earlier `Input can't be nil` abort did not recur in the captured attempt.
+The preview connection from `BWDockKitNode` to `BWPreviewStitcherNode`
+then lacked a format for `SynchronizedSlaveFrame`. Graph construction
+returned `-16401` before a rear stream opened. No rear photo was saved.
+
 ### Native cellular call services
 
 The Boot 33 launchd cache retained CommCenter but omitted the stock 24B156

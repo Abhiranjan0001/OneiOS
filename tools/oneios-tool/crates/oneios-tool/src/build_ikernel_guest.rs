@@ -1454,6 +1454,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  if (patched > 0)\n",
             "    fprintf(stderr, \"camera-provider disabled boot Metal shader prewarming (%u hooks)\\n\", patched);\n",
             "}\n",
+            include_str!("../../../../../userland/ikernel-camera/still_ports.inc"),
+            "\n",
             "typedef int (*oneios_set_bias_fn)(id, SEL, float, int);\n",
             "typedef int (*oneios_set_ae_auto_fn)(id, SEL, CGRect, BOOL);\n",
             "typedef int (*oneios_set_ae_lock_fn)(id, SEL);\n",
@@ -1637,6 +1639,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  return g_orig_set_zoom ? g_orig_set_zoom(self, _cmd, zoom, cont) : 0;\n",
             "}\n",
             "static void oneios_install_camera_control_hooks(void) {\n",
+            "  oneios_install_still_sink();\n",
             "  static bool installed = false;\n",
             "  if (installed) return;\n",
             "  Class cls = objc_getClass(\"BWFigVideoCaptureDevice\");\n",
@@ -3663,8 +3666,23 @@ static void record(int fd, int op, int value) { sends[op]++; last[op] = value; }
             section("#define ONEIOS_ROLE_WIDE", "#include <objc/message.h>"),
             section("static int32_t oneios_bias_milli_ev", "static void oneios_replay_controls_locked"),
             section("static void oneios_apply_rear_zoom_and_lens_locked", "static int stream_copy"),
+            section("enum { STILL_WIDE", "static unsigned oneios_still_port(id"),
             r#"
 int main(void) {
+  // Boot 47: three preview sources, one or two real still inputs. Never lose
+  // a primary, an independently selected physical lens, or a foreign graph.
+  assert(oneios_still_port_mask(7, STILL_WIDE, 0) == STILL_WIDE);
+  assert(oneios_still_port_mask(7, STILL_WIDE, STILL_TELE) == (STILL_WIDE | STILL_TELE));
+  assert(oneios_still_port_mask(7, STILL_ULTRA, 0) == STILL_ULTRA);
+  assert(oneios_still_port_mask(7, STILL_TELE, 0) == STILL_TELE);
+  for (unsigned mask = 1; mask <= 7; ++mask) {
+    assert(oneios_still_port_mask(mask, 0, 0) == mask);
+    for (unsigned base = 1; base <= 4; base *= 2) {
+      unsigned selected = oneios_still_port_mask(mask, base, 0);
+      assert(selected == ((mask & base) ? base : mask));
+      assert(oneios_still_port_mask(mask | 8, base, 0) == (mask | 8));
+    }
+  }
   struct StreamState s = { .front = true };
   int32_t region[] = {4600, 4467, 5400, 5533, 1000};
   for (int i = 0; i < 23; ++i) {
@@ -3982,6 +4000,8 @@ int main(void) {
             "oneios.camera.still",
             "lastPts[tag]",
             "oneios_pick_stream_format",
+            "oneios_install_still_sink();",
+            "oneios_still_sources(device, outputs)",
             "oneios_ret_empty_array",
             "sensorRawStillImageOutputsEnabled",
             "isLearnedNRSupported",

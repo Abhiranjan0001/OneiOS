@@ -285,3 +285,16 @@ The clocks line adds `ceiling now N MHz` when a readable policy limit is below 9
 This reports the combined cpufreq limit without attributing it to a specific governor or changing it.
 Sensor selection, dwell, throttling and listener APIs are unchanged. Host fixtures cover profile selection,
 process grouping, thread deltas, clock limits and missing files. Native phone validation is pending.
+
+### Native S24 Ultra enclosure warning
+
+On SM-S928, native iKernel reports heavy pressure when the SoC alone
+reaches the trapping level and both case and battery sensors are readable.
+A case or battery trapping event is reported immediately, even if the SoC
+already raised the host level. Missing readings or an explicit
+`ONEIOS_THERMAL_SOC` retain the aggregate level. The raw log, background
+backoff, emergency cap and kernel thermal controls are unchanged.
+
+Host tests cover the warning transitions. Boot 48 ran this build on SM-S928B.
+Its initial heavy report at a 42.3 °C case and 95.0 °C SoC did not exercise
+the SoC-only trapping threshold.

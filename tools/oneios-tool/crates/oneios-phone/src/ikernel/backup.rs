@@ -12,6 +12,8 @@ const PARTS: &[&str] = &[
     "runtime/bin/ikernel",
     "runtime/bin/xnuhost",
     "runtime/bin/oneios-audio",
+    "runtime/bin/oneios-camera",
+    "runtime/bin/camctl",
     "ikernel-root/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio",
     "ikernel-root/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist",
     "runtime/lib/guest/reims-graphics.bundle/reims-graphics",
@@ -84,6 +86,8 @@ mod tests {
         let script = manifest();
         assert!(script.contains("iDroidAudio.driver/iDroidAudio"));
         assert!(script.contains("iDroidAudio.driver/Info.plist"));
+        assert!(script.contains("runtime/bin/oneios-camera"));
+        assert!(script.contains("runtime/bin/camctl"));
         assert!(script.find("pidof").unwrap() < script.find("sha256sum").unwrap());
         for p in PARTS {
             assert!(p.starts_with("runtime/") || p.starts_with("ikernel-root/"));
