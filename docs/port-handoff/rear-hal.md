@@ -50,6 +50,30 @@ fixed focus, zero-degree orientation, aperture selection, full-array versus
 cropped pitch, the still-lane ceiling, and rejection of implicit test data.
 Confirm the staged records against actual hardware before claiming a new device.
 
+### Native firmware profile selection
+
+`oneios_fwprep::camera_inventory::parse_inventory` consumes one complete
+`camctl inventory` stdout stream. It requires usable wide and front rows. It
+includes the ultrawide and a shared V54 telephoto port when present. With both
+telephotos, the 3× supplies the port's base optics. A 5×-only phone supplies its
+own measurements there. Sensor switching stays in the runtime. Duplicate IDs
+or roles, contradictory parents and facing, partial records and unusable still
+geometry reject the whole input. An unlisted logical parent is allowed because
+the helper emits only assigned roles. No Android IDs enter the plist.
+
+The parser copies the default-mode pixel pitch unchanged. A sensor whose
+default array is already binned thus retains its effective pitch. Neither a
+smaller output size nor the RAW Bayer grouping proves further YUV binning.
+It uses the physical focal length in millimetres. A reported positive focus
+range maps to the movable-lens profile and a rounded `1000 / diopters` mm
+minimum. Zero identifies fixed focus and missing optics stay absent. Actual
+AF modes and manual controls remain subject to the camera's request keys.
+
+The parser has host coverage for five roles, a smaller Samsung lens set,
+fixed focus, absent values and malformed or duplicate rows. Run
+`cargo test --locked -p oneios-fwprep camera_inventory::` in
+`tools/oneios-tool/`. The parser does not choose a fallback device profile.
+
 ## Fixes
 
 A host fixture exposed two fallback errors. After the primary denied access, a
