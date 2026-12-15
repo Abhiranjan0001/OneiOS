@@ -128,7 +128,7 @@ jobs:
               echo "path filter: runtime=$runtime apk=$apk"
             fi
           fi
-          refs_key=$(awk '$1=="virglrenderer" || $1=="XnuPrelink" {print $1 "-" substr($3,1,12)}' scripts/setup/get-references.sh | paste -sd- -)
+          refs_key=$(awk '$1=="virglrenderer" || $1=="XnuPrelink" || $1=="XnuPrelink-kb-fixtures" {print $1 "-" substr($3,1,12)}' scripts/setup/get-references.sh | paste -sd- -)
           echo "release=$release publish=$publish version=$version runtime=$runtime apk=$apk refs_key=$refs_key"
           {
             echo "release=$release"
@@ -228,6 +228,7 @@ jobs:
           path: |
             external/virglrenderer
             external/XnuPrelink
+            external/XnuPrelink-kb-fixtures
           key: ci-refs-${{ needs.plan.outputs.refs_key }}
       - name: NDK 28.2.13676358, Rust targets, qemu-user and oneios-tool
         run: .github/scripts/setup-build.sh
@@ -244,7 +245,7 @@ jobs:
       - name: Test native ikernel and ikernel-gpuhost Rust crates
         run: |
           set -euo pipefail
-          cargo test --locked --manifest-path runtime/ikernel/Cargo.toml -- --test-threads=1
+          bash runtime/ikernel/test-host.sh -- --test-threads=1
           cargo test --locked --manifest-path runtime/ikernel-gpuhost/Cargo.toml
       - name: Host tests (ELF check, kernel, runtime, drivers, userland)
         run: |
@@ -298,6 +299,7 @@ jobs:
           path: |
             external/virglrenderer
             external/XnuPrelink
+            external/XnuPrelink-kb-fixtures
           key: ci-refs-${{ needs.plan.outputs.refs_key }}
       - name: NDK 28.2.13676358, Rust targets and oneios-tool
         run: .github/scripts/setup-build.sh

@@ -94,6 +94,16 @@ pub fn sources(repo: &Path, build: &str) -> Result<Vec<(String, PathBuf)>> {
             dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
         );
     }
+    // Keep the prelink engine pinned independently of the supplemental
+    // reviewed fixture used by the KB package.
+    const SUPPLEMENT: &str = "fileset-26C5035r-symbols.json";
+    if !found.contains_key(SUPPLEMENT) {
+        let path = repo.join("external/XnuPrelink-kb-fixtures/fixtures").join(SUPPLEMENT);
+        if !path.is_file() {
+            bail!("kb: missing {SUPPLEMENT}; run scripts/setup/get-references.sh XnuPrelink");
+        }
+        found.insert(SUPPLEMENT.to_string(), path);
+    }
     for (name, f) in found {
         out.push((format!("match/fixtures/{name}"), f));
     }
@@ -238,7 +248,10 @@ mod tests {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
         for build in ["24A446", "24B156"] {
             let files = sources(&repo, build).unwrap();
-            assert!(files.iter().any(|(n, _)| n == "match/fixtures/fileset-24A446-symbols.json"), "{build}");
+            for fixture in ["23F84", "24A446", "26C5035r"] {
+                let name = format!("match/fixtures/fileset-{fixture}-symbols.json");
+                assert!(files.iter().any(|(n, _)| n == &name), "{build}: missing {name}");
+            }
             assert_eq!(files.len(), 9, "{build}: {files:?}");
         }
     }
