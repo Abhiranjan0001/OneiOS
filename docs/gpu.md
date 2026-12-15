@@ -4,6 +4,24 @@ For native iKernel on the S24 Ultra, see the [CoreVideo and IOKit backports](por
 Boot 48 reported a 256-byte CoreVideo default and committed the first 1440×3120
 Vulkan frame. The alignment setting alone gives no measure of frame pacing.
 
+**Native iKernel framebuffer fetch.** [Metal overlay 0015](../runtime/ikernel-gpuhost/patches/metal2vulkan/0015-fetch-two-plane-render-targets.patch)
+lets a fragment read the current pixel of an `RGB8_444_2P` (542) or `RGB8_420_2P` (540)
+render target. Both use an RGBA32Float image until the GPU stores its values in the
+two planes. The fetch uses that image as an input attachment or through Vulkan's
+feedback loop. Other two-plane formats keep their previous checks.
+
+The host test `fetch_two_plane_codes_reads_the_render_target` reproduced the format
+refusal in [#319](https://github.com/akshaynexus/OneiOS/issues/319) and checked the
+stored luma and chroma after a draw on Mesa lavapipe without validation layers.
+On 2026-12-15 the S24 Ultra with this library on 24B156 queued its first direct
+Vulkan frame at 1440×3120 and passed 1,700 swaps. The log did not establish that
+WidgetRenderer used format 542. The separate camera compute pipeline
+`postDemosaicProcStage_dotFix` still requested a storage format for texture slot 3.
+The S25 Ultra has not been booted with this fix. Check WidgetRenderer for the
+format 542 refusal and verify that widgets draw after lock and wake. The report
+does not establish that this pipeline caused the separate backboardd abort.
+To roll back, omit overlay 0015 and rebuild with `oneios-tool build ikernel gpu --gpu-parts lib`.
+
 **Native iKernel on Android Turnip.** The [driver](port-handoff/turnip-loop-expansion.md)
 keeps expensive indirectly indexed loops intact when unrolling them is optional.
 Reims [checks memory pressure](port-handoff/s26-compile.md) before speculative

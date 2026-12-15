@@ -5925,6 +5925,14 @@ closes also tore down discovery. [Separating power from channel lifetime](port-h
 retains the watcher across closes. Real NAS loss still invalidates the saved state. Both SIM slots
 reported absent on return. Carrier registration remains unverified.
 
+On iKernel, `session-mode=takeover` alone leaves the modem bridge off. The
+`--baseband-socket` argument names a path even when no listener starts. Check for
+`ikernel: baseband: listening` and then for bidirectional guest QMUX traffic.
+On iPhone18,2 24B156, a missing socket now also gates the
+[radio manager job](userland.md#native-cellular-call-services). This addresses
+the repeated missing-driver failure reported in [#319](https://github.com/akshaynexus/OneiOS/issues/319).
+The separate 24A446 BBUpdater transport error and S25 Ultra registration remain unverified.
+
 ### S26 Ultra baseband experiment
 
 The SM-S948B can explicitly request the existing native modem bridge under the [cellular experiment](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra). The bridge and earlier sound, calls, and data limitations on untested hardware are unchanged.

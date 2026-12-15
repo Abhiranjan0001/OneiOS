@@ -211,7 +211,8 @@ say how it ended, whatever it was:
 - **The inner shell's record (the OneOS app after 0.5.80; `oneos/interface.md` 4).** The switch's inner shell waits for
   xnuhost and writes `oneios inner: DATE TIME xnuhost PID ended: exit N` or `... ended: killed by signal 9 (SIGKILL)`
   as the log's last line, and `session/xnuhost.exit`. The watcher copies the record into `return.log` with what the
-  host saw right after (the OOM killer's and lmkd's lines that name xnuhost, xnuhost's own logcat lines, the memory
+  host saw right after (the OOM killer's and lmkd's lines that name xnuhost or ikernel-gpuhost,
+  xnuhost's own logcat lines, the memory
   pressure, the session cgroup's `memory.events`), lines `watcher: after xnuhost's end: ...`. `oneios-tool log
   summary` prints the record as its row `how xnuhost ended`, and its `the end` row is the head line of the last
   `xnuhost !!` group (the `fatal signal` line), not its last indented line.
@@ -2822,6 +2823,13 @@ machine runs):
    exit 4 through the normal One UI recovery path. A requested stop or launchd exit in the same batch takes
    precedence. Sessions started without a GPU host are unaffected. After the wait, xnuhost kills and reaps remaining
    descendants, logs `ikernel: end: N process(es) killed, exit C` and releases the panel.
+
+   Android GPU hosts also register a memory PSI trigger (100 ms of some stalls over two seconds).
+   On a notification the worker rechecks MemAvailable. Below 12% of MemTotal, the first iKernel jetsam
+   threshold, it asks bionic to return unused heap pages with M_PURGE even between shader compilations.
+   An unavailable trigger leaves compile-time reclaim in place. Live GPU allocations are unaffected.
+   A client that disconnects during a surface import now retains its waiter until the device replies.
+   Context teardown releases accepted imports and refused imports return their blocks immediately.
 
    On the S24 Ultra on 2026-12-14 (boot26), the old supervisor logged GPU host signal 9 and kept running.
    The guest then logged 3,130 failed GPU reconnects in `black.log`. The recovery change is host-tested only.

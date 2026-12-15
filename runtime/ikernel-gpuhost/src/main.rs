@@ -14,6 +14,9 @@ use gpuhost::host::{say, Host, HostConfig};
 use gpuhost::rvg;
 use gpuhost::scanout;
 
+#[cfg(any(target_os = "android", test))]
+mod pressure;
+
 /// Move the accepted socket into the job. If the OS refuses the thread, dropping the job closes the peer.
 fn gpu_peer_job(peer: OwnedFd, serve: impl FnOnce(OwnedFd) + Send) -> impl FnOnce() + Send {
     move || serve(peer)
@@ -611,6 +614,8 @@ fn main() {
         std::process::exit(1);
     }
     STARTED.store(true, Ordering::Release);
+    #[cfg(target_os = "android")]
+    pressure::start();
 
     let dump_host = Arc::clone(&host);
     let _ = std::thread::Builder::new().name("signal-dump".into()).spawn(move || {

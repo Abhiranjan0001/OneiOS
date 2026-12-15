@@ -191,6 +191,15 @@ must reuse the root without extracting the image again.
   `ikernel`. An early exit, broken pipe, or 15-second deadline fails setup and runs session cleanup. Each
   child gets `PR_SET_PDEATHSIG(SIGKILL)` and a dedicated log reader thread (`childlog.rs`) that forwards output to
   `xnuhost.log` and connects host links on demand as `ikernel` announces them (no retry timer loops).
+- During memory stalls, the Android GPU host can reclaim unused bionic pages even when shader compilation
+  has finished. See [GPU host reclaim and import ownership](booter.md) for the thresholds.
+  On 2026-12-15, [#314](https://github.com/akshaynexus/OneiOS/issues/314),
+  [#316](https://github.com/akshaynexus/OneiOS/issues/316) and [#317](https://github.com/akshaynexus/OneiOS/issues/317)
+  all showed jetsam followed by GPU host signal 9. The logs identify neither the sender nor a unique allocation site.
+  The S24 Ultra ran the updated iKernel and GPU host for 248 seconds on 24B156 with native cellular on,
+  logged `memory pressure: PSI reclaim armed` and 26,662 swaps, then returned to One UI in place on request.
+  This run did not reach jetsam or exercise the pressure purge. The disconnect race is covered by
+  `disconnected_surface_import_is_reclaimed_after_device_reply` in the GPU host suite.
 - If the OS cannot start a worker for a new GPU client, gpu-host closes just that client socket and keeps accepting
   other clients. It logs the first failure in a streak. Existing render and display connections are not closed by
   this path. This handles thread-creation failure, not a driver allocation failure or a kernel OOM kill.
