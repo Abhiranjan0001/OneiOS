@@ -29,6 +29,10 @@ on:
         description: Build only the native iKernel guest bundle for the runtime job
         type: boolean
         default: false
+      linux_reims:
+        description: Build the native iKernel guest bundle on Linux using the xtool Darwin SDK
+        type: boolean
+        default: false
       target:
         description: 'The guest to build for: "<product> <build>" (userland/metal/hooks/<product>-<build>.json)'
         required: false
@@ -45,35 +49,154 @@ permissions:
 jobs:
   reims:
     if: inputs.reims_only
-    runs-on: ${{ inputs.mac_image || 'xcode-27' }}
+    runs-on: ${{ inputs.linux_reims && 'ubuntu-24.04' || inputs.mac_image || 'xcode-27' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Build and verify the signed arm64e Reims guest with Xcode
+      - name: Restore executable bits (an upload drops them)
+        if: runner.os == 'Linux'
+        run: git grep -zIl -e '^#!' | xargs -0 -r chmod +x
+      - name: Install Linux iOS cross-build dependencies
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
+          sudo apt-get update -qq
+          sudo apt-get install -y clang-19 llvm-19 libclang-19-dev libblocksruntime-dev libbsd-dev uuid-dev ninja-build jq
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+      - name: Locate or install the xtool Darwin SDK
+        if: runner.os == 'Linux'
+        id: xtool
+        env:
+          SDK_URL: ${{ secrets.xtool_sdk_url }}
+          SDK_KEY: ${{ secrets.xtool_sdk_key }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SDK_URL" ]]; then
+            echo "No active xtool transfer. Using the pinned SDK."
+            exit 0
+          fi
+          [[ "$SDK_URL" == https://release-assets.githubusercontent.com/* && -n "$SDK_KEY" ]]
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
+            https://github.com/xtool-org/xtool/releases/download/1.24.0/xtool-x86_64.AppImage -o xtool
+          echo 'dbfd9d7216f077c84c171b688c4173c37c23ca76bf7fd185d1a9ae8a53dab59f  xtool' | sha256sum -c -
+          chmod +x xtool
+          ./xtool --appimage-extract > /dev/null
+          xtool="$RUNNER_TEMP/squashfs-root/AppRun"
+          curl --proto '=https' -fsS --retry 3 "$SDK_URL" -o sdk.enc
+          printf '%s\n' "$SDK_KEY" | openssl enc -d -aes-256-ctr -pbkdf2 -iter 200000 \
+            -md sha256 -pass stdin -in sdk.enc -out Xcode.xip
+          unset SDK_KEY SDK_URL
+          echo '038ad29cc2cd87e7762aac596833943000fd3d5fb64be530e2ecdbe5449cd660  Xcode.xip' | sha256sum -c -
+          "$xtool" sdk install --slim "$RUNNER_TEMP/Xcode.xip"
+          status=$("$xtool" sdk status)
+          echo "$status"
+          root=$(sed -n 's/^ *Path: //p' <<< "$status")
+          test -n "$root"
+          sdk="$root/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk"
+          test -s "$sdk/SDKSettings.json"
+          echo "IOS_SDK=$sdk" >> "$GITHUB_ENV"
+          echo "installed=true" >> "$GITHUB_OUTPUT"
+      - name: Fetch pinned iPhoneOS 27 headers and linker stubs
+        if: runner.os == 'Linux' && steps.xtool.outputs.installed != 'true'
+        run: |
+          set -euo pipefail
+          rev=e006ed40fc54e646622695c057bf430cc4babd57
+          dir="$RUNNER_TEMP/ios-sdks"
+          git init -q "$dir"
+          git -C "$dir" remote add origin https://github.com/xybp888/iOS-SDKs.git
+          git -C "$dir" sparse-checkout set --cone iPhoneOS27.0.sdk
+          git -C "$dir" fetch --depth=1 --filter=blob:none origin "$rev"
+          git -C "$dir" checkout --detach "$rev"
+          echo "IOS_SDK=$dir/iPhoneOS27.0.sdk" >> "$GITHUB_ENV"
+      - name: Validate the Linux iPad SDK
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sdk="$IOS_SDK"
+          for f in usr/include/stdio.h usr/include/c++/v1/vector usr/lib/libSystem.tbd System/Library/Frameworks/Metal.framework/Headers/Metal.h; do
+            test -s "$sdk/$f" || { echo "::error::Missing SDK input $f"; exit 1; }
+          done
+          jq -e '.Version | split(".")[0] == "27"' "$sdk/SDKSettings.json"
+          echo "IOS_MIN=27.0" >> "$GITHUB_ENV"
+          echo "IOS_TARGET=arm64e-apple-ios27.0" >> "$GITHUB_ENV"
+      - name: Check the SDK logging macros with the Linux compiler
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/log.mm" <<'EOF'
+          #include <os/log.h>
+          void check() { os_log(OS_LOG_DEFAULT, "Metal"); }
+          EOF
+          flags=(-O2 -Wall -Wextra -target "$IOS_TARGET" -isysroot "$IOS_SDK" -std=c++17 -fobjc-arc -Werror -fstack-protector-strong -fsyntax-only "$RUNNER_TEMP/log.mm")
+          if ! clang++ "${flags[@]}" 2>"$RUNNER_TEMP/log.err"; then
+            grep -q "unknown attribute 'stack_protector_ignore'" "$RUNNER_TEMP/log.err" || { cat "$RUNNER_TEMP/log.err"; exit 1; }
+            mkdir -p "$RUNNER_TEMP/metal-cc"
+            cat > "$RUNNER_TEMP/metal-cc/clang" <<'EOF'
+          #!/bin/bash
+          exec clang "$@" -Wno-error=unknown-attributes
+          EOF
+            cat > "$RUNNER_TEMP/metal-cc/clang++" <<'EOF'
+          #!/bin/bash
+          exec clang++ "$@" -Wno-error=unknown-attributes
+          EOF
+            chmod +x "$RUNNER_TEMP/metal-cc/clang" "$RUNNER_TEMP/metal-cc/clang++"
+            "$RUNNER_TEMP/metal-cc/clang++" "${flags[@]}"
+            echo "IOS_CLANG=$RUNNER_TEMP/metal-cc/clang" >> "$GITHUB_ENV"
+          fi
+      - name: Cache Linux linker tools
+        if: runner.os == 'Linux'
+        id: reims-linker
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            out/ios-toolchain/cctools
+            out/ios-toolchain/lib
+          key: ipad-metal-ubuntu24-llvm19-v1-${{ hashFiles('scripts/setup/ios-toolchain.sh', 'kernel/pins.sh') }}
+      - name: Build ld64 with TAPI support
+        if: runner.os == 'Linux' && steps.reims-linker.outputs.cache-hit != 'true'
+        run: bash scripts/setup/ios-toolchain.sh --ld
+      - name: Save the Linux linker before building reims
+        if: runner.os == 'Linux' && steps.reims-linker.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            out/ios-toolchain/cctools
+            out/ios-toolchain/lib
+          key: ipad-metal-ubuntu24-llvm19-v1-${{ hashFiles('scripts/setup/ios-toolchain.sh', 'kernel/pins.sh') }}
+      - name: Build and verify the signed arm64e Reims guest
+        run: |
+          set -euo pipefail
+          if [ "$(uname -s)" = Darwin ]; then
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-path
+          fi
           rustup toolchain install stable --profile minimal --no-self-update
           cargo +stable build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
-          tools/oneios-tool/target/release/oneios-tool build ikernel gpu --gpu-parts bundle
+          tool="$PWD/tools/oneios-tool/target/release/oneios-tool"
+          "$tool" build ikernel gpu --gpu-parts bundle
           cd out/ikernel/guest/System/Library/Extensions
           bundle=reims-graphics.bundle
-          test "$(plutil -extract CFBundleExecutable raw -o - "$bundle/Info.plist")" = reims-graphics
-          test -f "$bundle/wire-version-3"
-          xcrun lipo "$bundle/reims-graphics" -verify_arch arm64e
-          # The guest signer seals the Mach-O only. Inside the bundle codesign also
-          # looks for a macOS resource envelope. Verify identical bytes in isolation.
-          standalone=$(mktemp "$RUNNER_TEMP/reims-graphics.XXXXXX")
-          trap 'rm -f "$standalone"' EXIT
-          cp -p "$bundle/reims-graphics" "$standalone"
-          codesign --verify "$standalone"
+          if [ "$(uname -s)" = Darwin ]; then
+            test "$(plutil -extract CFBundleExecutable raw -o - "$bundle/Info.plist")" = reims-graphics
+            xcrun lipo "$bundle/reims-graphics" -verify_arch arm64e
+            # The guest signer seals the Mach-O only. Inside the bundle codesign also
+            # looks for a macOS resource envelope. Verify identical bytes in isolation.
+            standalone=$(mktemp "$RUNNER_TEMP/reims-graphics.XXXXXX")
+            trap 'rm -f "$standalone"' EXIT
+            cp -p "$bundle/reims-graphics" "$standalone"
+            codesign --verify "$standalone"
+          else
+            test "$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["CFBundleExecutable"])' "$bundle/Info.plist")" = reims-graphics
+            "$tool" ios macho-check --sdk "$bundle/reims-graphics"
+          fi
           shasum -a 256 "$bundle/reims-graphics" "$bundle/Info.plist" "$bundle/wire-version-3" > reims.sha256
       - name: Build and verify the Tab S9 CoreAudio, camera and DNS bridges
         if: inputs.tab_s9_services
         run: |
           set -euo pipefail
-          tools/oneios-tool/target/release/oneios-tool build ikernel guest --guest-parts audio,camera,dns
+          tool="$PWD/tools/oneios-tool/target/release/oneios-tool"
+          "$tool" build ikernel guest --guest-parts audio,camera,dns
           cd out/ikernel/guest
           bundle=TabS9Services.bundle
           driver=iDroidAudio.driver
@@ -82,14 +205,21 @@ jobs:
           cp -p "Library/Audio/Plug-Ins/HAL/$driver/"{iDroidAudio,Info.plist} "$dest/$driver/"
           cp -p usr/libexec/idroid-dns System/Library/MediaCapture/ISP.mediacapture "$dest/"
           cd System/Library/Extensions
-          test "$(plutil -extract CFBundleExecutable raw -o - "$bundle/$driver/Info.plist")" = iDroidAudio
-          standalone=$(mktemp "$RUNNER_TEMP/guest-service.XXXXXX")
-          trap 'rm -f "$standalone"' EXIT
-          for file in "$bundle/$driver/iDroidAudio" "$bundle/idroid-dns" "$bundle/ISP.mediacapture"; do
-            xcrun lipo "$file" -verify_arch arm64e
-            cp -p "$file" "$standalone"
-            codesign --verify "$standalone"
-          done
+          if [ "$(uname -s)" = Darwin ]; then
+            test "$(plutil -extract CFBundleExecutable raw -o - "$bundle/$driver/Info.plist")" = iDroidAudio
+            standalone=$(mktemp "$RUNNER_TEMP/guest-service.XXXXXX")
+            trap 'rm -f "$standalone"' EXIT
+            for file in "$bundle/$driver/iDroidAudio" "$bundle/idroid-dns" "$bundle/ISP.mediacapture"; do
+              xcrun lipo "$file" -verify_arch arm64e
+              cp -p "$file" "$standalone"
+              codesign --verify "$standalone"
+            done
+          else
+            test "$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["CFBundleExecutable"])' "$bundle/$driver/Info.plist")" = iDroidAudio
+            for file in "$bundle/$driver/iDroidAudio" "$bundle/idroid-dns" "$bundle/ISP.mediacapture"; do
+              "$tool" ios macho-check --sdk "$file"
+            done
+          fi
           shasum -a 256 "$bundle/$driver/iDroidAudio" "$bundle/$driver/Info.plist" "$bundle/idroid-dns" "$bundle/ISP.mediacapture" >> reims.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

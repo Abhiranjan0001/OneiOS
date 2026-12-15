@@ -196,7 +196,10 @@ jobs:
     with:
       reims_only: true
       tab_s9_services: true
-      mac_image: ${{ inputs.mac_image || 'macos-26-intel' }}
+      linux_reims: true
+    secrets:
+      xtool_sdk_url: ${{ secrets.TAB_S9_XTOOL_URL }}
+      xtool_sdk_key: ${{ secrets.TAB_S9_XIP_KEY }}
 
   runtime-package:
     needs: [checks-and-tests, ipados-pins-and-kernel, hosted-input, ipad-metal, native-input, reims]
