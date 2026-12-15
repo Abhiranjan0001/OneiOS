@@ -2679,6 +2679,8 @@ For runtime updates, `phone ikernel update` accepts `--ikernel FILE`, `--xnuhost
 The runtime Reims executable at `lib/guest/reims-graphics.bundle/reims-graphics` retains mode
 0755 and its `lib/guest/reims-graphics.build.json` record uses 0644. Pass `--bundle FILE` for
 the guest executable and `--registry FILE` for a replacement guest registry.
+Within `lib/guest/ikernel/24B156/`, the four native guest binaries use package mode 0755
+and the audio plist uses 0644. Apply a staged kit with `phone ikernel prepare-v54`.
 
 `oneios-tool phone ikernel repair-ambient-clock` moves the broken V54 ClockPoster tree to a private
 backup with iOS stopped. It requires two matching crashes in the session log, ambient configurations

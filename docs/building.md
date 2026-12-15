@@ -1087,6 +1087,9 @@ status, control block reuse and byte integrity in a temporary unlinked file. Exp
 `aiocheck ok writes=2 reads=2 wait_ms=10 reuse=2`.
 Peer clock negotiation and playback require separate testing.
 
+For a targeted `--runtime-file` update of the packaged V54 kit, executable modes follow
+the package list. Run `$T phone ikernel prepare-v54` to apply the verified kit before switching.
+
 To compare the installed runtime with Android, run the [paired benchmark](port-handoff/netbench.md)
 before and after a runtime change, each time with iOS and standalone guest processes stopped.
 
