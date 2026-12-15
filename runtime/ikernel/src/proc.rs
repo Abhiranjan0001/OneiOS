@@ -1242,7 +1242,8 @@ fn release_task(status: c_int) {
 /// (LMK-killed, every guest process in it). So pid 1, from poll_children, watches the host's
 /// MemAvailable and under pressure kills restartable guest processes: on-demand extensions
 /// (widget and poster .appex processes, which launchd starts again when asked) below 12%,
-/// and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
+/// and non-core system daemons below 6%. WebKit helpers follow other extensions
+/// when the One UI reserve is at risk or pressure is severe. Core daemons (including iDroid's own installer and
 /// DNS daemons), active camera capture, and foreground apps are never shed.
 pub fn memorystatus_level() -> i32 {
     let t = table_ptr();
@@ -1401,6 +1402,24 @@ thread_local! {
     static t_victims: RefCell<Vec<Victim>> = const { RefCell::new(Vec::new()) };
 }
 
+// WebKit's WebContent, Network and GPU extensions can own a live page.
+// Prefer restartable extensions, but keep these helpers eligible whenever
+// available memory has fallen into the One UI return reserve (iDroid #1862).
+fn pressure_tier(path: &[u8], severe: bool, reserve_at_risk: bool) -> Option<c_int> {
+    if find(path, b".appex/").is_some() {
+        let name = path.rsplit(|b| *b == b'/').next()?;
+        if matches!(name, b"com.apple.WebKit.WebContent" | b"com.apple.WebKit.Networking" | b"com.apple.WebKit.GPU") {
+            return (severe || reserve_at_risk).then_some(1);
+        }
+        return Some(0);
+    }
+    (severe
+        && !protected_daemon(path)
+        && find(path, b".app/").is_none()
+        && (path.starts_with(b"/usr/libexec/") || path.starts_with(b"/System/Library/")))
+    .then_some(1)
+}
+
 fn shed_under_pressure() {
     let now = steady_now_ns();
     // Claim this second's look only when actually taking it: poll_children runs on every
@@ -1459,6 +1478,7 @@ fn shed_under_pressure() {
         return;
     }
     let severe = pct < 6;
+    let reserve_at_risk = (avail_kb as u64).saturating_mul(1024) <= vm::return_reserve();
 
     t_victims.with(|cell| {
         let mut victims = cell.borrow_mut();
@@ -1472,17 +1492,7 @@ fn shed_under_pressure() {
                     continue;
                 }
                 let gp = cbuf(&(*p).path).to_bytes();
-                let tier = if find(gp, b".appex/").is_some() {
-                    0 // on-demand extension: shed first, restarted when asked again
-                } else if severe
-                    && !protected_daemon(gp)
-                    && find(gp, b".app/").is_none()
-                    && (gp.starts_with(b"/usr/libexec/") || gp.starts_with(b"/System/Library/"))
-                {
-                    1 // a non-core system daemon binary, never an app or protected daemon
-                } else {
-                    continue;
-                };
+                let Some(tier) = pressure_tier(gp, severe, reserve_at_risk) else { continue };
                 let mut v = Victim { pid: (*p).pid, host: (*p).host_pid, tier, path: [0; 256] };
                 copy_cstr(&mut v.path, gp);
                 victims.push(v);
@@ -3256,6 +3266,23 @@ pub fn task_suspend_resume(task: c_int, suspend: bool) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webkit_helpers_follow_restartable_extensions_and_respect_return_reserve() {
+        for helper in ["WebContent", "Networking", "GPU"] {
+            let path = format!(
+                "/System/Library/ExtensionKit/Extensions/com.apple.WebKit.{helper}.appex/com.apple.WebKit.{helper}"
+            );
+            assert_eq!(pressure_tier(path.as_bytes(), false, false), None);
+            assert_eq!(pressure_tier(path.as_bytes(), false, true), Some(1));
+            assert_eq!(pressure_tier(path.as_bytes(), true, false), Some(1));
+        }
+        assert_eq!(pressure_tier(b"/Applications/Widget.appex/Widget", false, false), Some(0));
+        assert_eq!(pressure_tier(b"/usr/libexec/cameracaptured", true, true), None);
+        assert_eq!(pressure_tier(b"/Applications/MobileSafari.app/MobileSafari", true, true), None);
+        assert_eq!(pressure_tier(b"/usr/libexec/other", false, true), None);
+        assert_eq!(pressure_tier(b"/usr/libexec/other", true, true), Some(1));
+    }
 
     #[test]
     fn exit_drains_nested_locks_and_parks_waiters_until_the_process_ends() {
