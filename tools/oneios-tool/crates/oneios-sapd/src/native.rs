@@ -111,7 +111,9 @@ fn prepare(image: &Path, root: &Path, out: &Path, assets: &[kit::Asset]) -> Resu
             let limit = match name {
                 CONF | MARKER => 4096,
                 _ => {
-                    match name.strip_prefix("oneios/sapd/").and_then(|key| wanted.get(key).or_else(|| optional.get(key)))
+                    match name
+                        .strip_prefix("oneios/sapd/")
+                        .and_then(|key| wanted.get(key).or_else(|| optional.get(key)))
                     {
                         Some(limit) => *limit,
                         None => return Ok(false),
