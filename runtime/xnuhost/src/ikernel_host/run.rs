@@ -339,7 +339,9 @@ pub fn main(config: &Config) -> i32 {
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
     let panel = Panel { width, height, hz };
     let host_root = if config.host_root.is_empty() { "/" } else { &config.host_root };
-    let model = host_read(&config.host_props, &config.host_root).ok().map(|facts| facts.model).unwrap_or_default();
+    let facts = host_read(&config.host_props, &config.host_root).unwrap_or_default();
+    let s25_ultra = onebridges::thermal::is_s25_ultra(&facts);
+    let model = facts.model;
     let ultra = [("SM-S928", "Galaxy S24 Ultra"), ("SM-S938", "Galaxy S25 Ultra"), ("SM-S948", "Galaxy S26 Ultra")];
     let device = ultra
         .iter()
@@ -389,6 +391,7 @@ pub fn main(config: &Config) -> i32 {
         torch_socket: s.torch_socket(),
         torch_mode: TorchMode::select(&model, &std::env::var("ONEIOS_TORCH_BACKEND").unwrap_or_default()),
         s24_ultra: model.starts_with("SM-S928"),
+        s25_ultra,
         touch_wake: super::touch::WakePolicy::for_host(
             config.touch_wake_gesture && super::touch::wake_gesture_policy_from_env(),
             &model,

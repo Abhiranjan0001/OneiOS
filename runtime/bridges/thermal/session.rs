@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! The thermal bridge's session (thermal.c's second half): the worker that reads the sensors from the start (the cap
-//! is the host's own protection and does not wait for the guest), its two listeners, the load line.
+//! is the host's own protection and does not wait for the guest), its listeners, the load line.
 
 use super::procs::{self, Procs};
 use super::{
@@ -48,7 +48,8 @@ pub struct Options {
     pub cap_dwell_ms: u32,
 }
 
-pub(super) fn detailed_load(facts: &crate::hw::HostFacts) -> bool {
+/// The S25 Ultra profile for load accounting and native thermal backoff.
+pub fn is_s25_ultra(facts: &crate::hw::HostFacts) -> bool {
     // SM8750 alone also matches the base S25. Require the Ultra's model or board.
     crate::hw::host_find("galaxy-s25-ultra").is_some_and(|device| {
         device.models.iter().any(|prefix| facts.model.starts_with(prefix))
@@ -129,6 +130,7 @@ struct Run {
     quit: bool,
     cap_fn: Option<Listener>,
     report_fn: Option<Listener>,
+    sample_fn: Option<Listener>,
     now: State,
     sent: State,
     sent_ms: u64,
@@ -352,7 +354,8 @@ impl Shared {
                 run.sent = state.clone();
                 run.sent_ms = now;
             }
-            if cap_fn.is_none() && report_fn.is_none() {
+            let sample_fn = run.sample_fn.clone();
+            if cap_fn.is_none() && report_fn.is_none() && sample_fn.is_none() {
                 continue;
             }
             drop(run);
@@ -361,6 +364,9 @@ impl Shared {
             }
             if let Some(f) = report_fn {
                 f(&state); // takes the bridge's lock
+            }
+            if let Some(f) = sample_fn {
+                f(&state);
             }
             run = lock(&self.run);
         }
@@ -464,8 +470,7 @@ impl Thermal {
         let mut battery_units = Units::for_current(if o.environment { Units::current_override() } else { None });
         let (load, stat_text) = HostLoad::read_with_stat(&sensors.root, &mut battery_units);
         // Restrict additional /proc and cpufreq reads to the measured SM-S938 profile.
-        let detailed =
-            o.environment && crate::hw::host_read("", &sensors.root).is_ok_and(|facts| detailed_load(&facts));
+        let detailed = o.environment && crate::hw::host_read("", &sensors.root).is_ok_and(|facts| is_s25_ultra(&facts));
         let procs = detailed.then(|| Procs::read(&sensors.root, &[]));
         let clocks = Clocks::sample(&sensors.root, stat_text.as_deref(), None, detailed);
         let shared = Shared {
@@ -582,6 +587,12 @@ impl Thermal {
         run.sent_ms = monotonic_ms();
     }
 
+    /// Optional host-side consumer of each sensor pass. Unlike guest reports this
+    /// can refresh protection for newly launched threads at a steady level.
+    pub fn on_sample(&self, listener: Option<Listener>) {
+        lock(&self.shared.run).sample_fn = listener;
+    }
+
     /// Stops the worker (the same as dropping it).
     pub fn close(self) {}
 }
@@ -591,6 +602,7 @@ fn empty_run() -> Run {
         quit: false,
         cap_fn: None,
         report_fn: None,
+        sample_fn: None,
         now: State::default(),
         sent: State::default(),
         sent_ms: 0,

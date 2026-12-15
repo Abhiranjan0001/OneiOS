@@ -3164,6 +3164,33 @@ lens roles and geometry before building the guest profile.
 
 On SM-S928, iOS and the control report use the [enclosure warning](../runtime/bridges/thermal/README.md#native-s24-ultra-enclosure-warning).
 Background backoff and the host thermal log retain the aggregate pressure.
+
+On SM-S938 or pa3q, the [native S25 Ultra background policy](../runtime/bridges/thermal/README.md#native-s25-ultra-background-work)
+requests a 1 s sensor interval. The 0.1.92 report with this profile's detailed
+CPU accounting showed the SoC rising from 60.2 to 103.8 °C between 5 s
+samples. Backoff covered 2,134 background threads at that point and 2,442 at
+105.4 °C five seconds later. The SoC then fell to 89.2 °C. A separate rise to
+104.6 °C preceded the GPU host's out-of-memory errors and abort.
+
+The background ceiling now reaches 192 at SoC heavy pressure and refreshes
+while hot. On all native profiles, cooldown or a foreground promotion
+restores each thread's prior ceiling. If another scheduler changed the
+ceiling during backoff, its value becomes the new baseline. Host tests cover
+these changes, the reported temperature sequence, new thread coverage and GPU
+exclusion. On-device temperature reduction remains unverified.
+Look for `read every 1000 ms` and
+`bg backoff heavy (uclamp.max 192` when the SoC crosses 95 °C. Compare
+the peak SoC and case readings, frame delivery and One UI return with the
+same workload. Setting `ONEIOS_THERMAL_SOC=95,105` explicitly restores
+the previous native cadence and backoff at those thresholds.
+
+The December 15 [cold wallpaper check](port-handoff/turnip-scratch.md)
+on SM-S928B used this build of xnuhost. Its existing heavy policy applied
+`uclamp.max 320` to 1,681 background threads. After cooldown the host
+reported restoring 1,667 threads to their previous ceilings. One UI
+returned in place with SELinux enforcing. This run did not exercise
+the S25 Ultra policy.
+
 The [guest lease publisher](port-handoff/boot47-wifi.md) and
 [AirLink subscription handling](port-handoff/airdrop-boot47.md) cover separate
 paths for infrastructure Wi-Fi and peer discovery.

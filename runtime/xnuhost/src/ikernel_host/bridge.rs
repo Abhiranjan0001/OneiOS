@@ -61,6 +61,7 @@ pub struct Paths {
     /// The flashlight route is independent of the SM-S928 network and thermal policies.
     pub torch_mode: TorchMode,
     pub s24_ultra: bool,
+    pub s25_ultra: bool,
     pub touch_wake: WakePolicy,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
@@ -123,6 +124,7 @@ impl Default for Paths {
             torch_socket: String::new(),
             torch_mode: TorchMode::SysfsFirst,
             s24_ultra: false,
+            s25_ultra: false,
             touch_wake: WakePolicy::Disabled,
             haptic_socket: String::new(),
             camera_socket: String::new(),
@@ -431,6 +433,7 @@ impl Bridge {
         });
         let tcfg = ThermalConfig {
             case_first: self.paths.s24_ultra && std::env::var_os("ONEIOS_THERMAL_SOC").is_none(),
+            s25_ultra: self.paths.s25_ultra,
             pressure_file: (!self.paths.thermal_level_file.is_empty()).then(|| self.paths.thermal_level_file.clone()),
             guest_pressure_file: (!self.paths.guest_thermal_level_file.is_empty())
                 .then(|| self.paths.guest_thermal_level_file.clone()),
