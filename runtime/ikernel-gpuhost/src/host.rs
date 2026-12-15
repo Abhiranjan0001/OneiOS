@@ -32,6 +32,9 @@ use crate::rvg::{
 use crate::scanout;
 use crate::wire::*;
 
+mod peer_watch;
+use peer_watch::{PeerWait, Watcher, Watches};
+
 pub const K_IO_RETURN_SUCCESS: i32 = 0;
 pub const K_IO_RETURN_INTERNAL_ERROR: i32 = 0xE000_02BCu32 as i32;
 pub const K_IO_RETURN_NO_MEMORY: i32 = 0xE000_02BDu32 as i32;
@@ -719,7 +722,7 @@ struct ClientShared {
     draws_poster: bool,
     compositor: bool,
     closed: AtomicBool,
-    wakes_changed: Condvar,
+    wakes_changed: Arc<Condvar>,
 }
 
 struct Client {
@@ -862,6 +865,7 @@ impl FreeBlocks {
 }
 
 struct HostState {
+    peers: Watches,
     writer_waiters: usize,
     waiters: BTreeMap<u64, Waiter>,
     refused_pipelines: HashMap<u64, RefusedPipeline>,
@@ -880,6 +884,7 @@ struct HostState {
 impl HostState {
     fn new() -> Self {
         Self {
+            peers: Watches::default(),
             writer_waiters: 0,
             waiters: BTreeMap::new(),
             refused_pipelines: HashMap::new(),
@@ -1048,9 +1053,10 @@ pub struct Host {
     trace_lock: Mutex<TraceState>,
 
     blocks_lock: Mutex<FreeBlocks>,
-    lock: Mutex<HostState>,
+    lock: Arc<Mutex<HostState>>,
+    peer_watcher: OnceLock<Option<Watcher>>,
     queues_changed: Condvar,
-    events_changed: Condvar,
+    events_changed: Arc<Condvar>,
 
     display_lock: Mutex<DisplayState>,
     display_complete: AtomicU64,
@@ -1096,9 +1102,10 @@ impl Host {
             post_lock: Mutex::new(PostState { produced: 0, seqno: 0 }),
             trace_lock: Mutex::new(TraceState::default()),
             blocks_lock: Mutex::new(FreeBlocks::default()),
-            lock: Mutex::new(HostState::new()),
+            lock: Arc::new(Mutex::new(HostState::new())),
+            peer_watcher: OnceLock::new(),
             queues_changed: Condvar::new(),
-            events_changed: Condvar::new(),
+            events_changed: Arc::default(),
             display_lock: Mutex::new(DisplayState { failed: false, ids: 1 }),
             display_complete: AtomicU64::new(0),
             display_consumed: AtomicU64::new(0),
@@ -2000,6 +2007,9 @@ impl Host {
                 break;
             }
         }
+        if let Some(Some(watcher)) = self.peer_watcher.get() {
+            watcher.remove(&mut self.lock.lock().unwrap_or_else(|e| e.into_inner()).peers, fd);
+        }
         if let Some(c) = client {
             self.detach(&c);
         }
@@ -2084,7 +2094,7 @@ impl Host {
             draws_poster,
             compositor,
             closed: AtomicBool::new(false),
-            wakes_changed: Condvar::new(),
+            wakes_changed: Arc::default(),
         });
         let client = Client {
             shared: Arc::clone(&shared),
@@ -2954,51 +2964,27 @@ impl Host {
                 if (n_in != 1 && n_in != 2) || n_out != 1 {
                     return K_IO_RETURN_BAD_ARGUMENT;
                 }
-                let peer_check = Duration::from_millis(200);
-                let mut next_check = Instant::now() + peer_check;
+                let mut wait = PeerWait::new(fd, &c.wakes_changed, None);
+                let mut disconnected = false;
                 let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    let wakes = st.clients.get(&c.id).map_or(0, |cl| cl.wakes);
-                    if wakes != inp[0] || c.closed.load(Ordering::Acquire) {
-                        rp.out[0] = wakes;
-                        return if c.closed.load(Ordering::Acquire) {
-                            K_IO_RETURN_NOT_OPEN
-                        } else {
-                            K_IO_RETURN_SUCCESS
-                        };
+                    let Some(cl) = st.clients.get_mut(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+                    rp.out[0] = cl.wakes;
+                    if c.closed.load(Ordering::Acquire) {
+                        return K_IO_RETURN_NOT_OPEN;
                     }
-                    let wait_for = next_check.saturating_duration_since(Instant::now());
+                    if cl.wakes != inp[0] {
+                        return K_IO_RETURN_SUCCESS;
+                    }
+                    if disconnected {
+                        return K_IO_RETURN_ABORTED;
+                    }
                     // Both the counter and the wake generation are protected by Host::lock.
                     // A completion outside the wait is observed by the next generation check.
-                    let Some(cl) = st.clients.get_mut(&c.id) else { return K_IO_RETURN_NOT_OPEN };
                     cl.completion_waiters += 1;
-                    let (guard, _) = c.wakes_changed.wait_timeout(st, wait_for).unwrap_or_else(|e| e.into_inner());
-                    st = guard;
+                    (st, disconnected) = wait.wait(self, st);
                     let Some(cl) = st.clients.get_mut(&c.id) else { return K_IO_RETURN_NOT_OPEN };
                     cl.completion_waiters -= 1;
-                    let wakes = cl.wakes;
-                    if wakes != inp[0] || c.closed.load(Ordering::Acquire) {
-                        rp.out[0] = wakes;
-                        return if c.closed.load(Ordering::Acquire) {
-                            K_IO_RETURN_NOT_OPEN
-                        } else {
-                            K_IO_RETURN_SUCCESS
-                        };
-                    }
-                    if Instant::now() >= next_check {
-                        drop(st);
-                        let is_gone = peer_gone(fd);
-                        st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                        next_check = Instant::now() + peer_check;
-                        if is_gone {
-                            let wakes = st.clients.get(&c.id).map_or(0, |cl| cl.wakes);
-                            rp.out[0] = wakes;
-                            if c.closed.load(Ordering::Acquire) {
-                                return K_IO_RETURN_NOT_OPEN;
-                            }
-                            return if wakes == inp[0] { K_IO_RETURN_ABORTED } else { K_IO_RETURN_SUCCESS };
-                        }
-                    }
                 }
             }
             kRgfxAccelMethodSurfaceBlock => {
@@ -3799,8 +3785,8 @@ impl Host {
             return K_IO_RETURN_NOT_READY;
         }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let peer_check = Duration::from_millis(200);
-        let mut next_check = Instant::now() + peer_check;
+        let mut wait = PeerWait::new(fd, &self.events_changed, Some(deadline));
+        let mut disconnected = false;
         let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let Some(e) = st.events.get(&name) else { return K_IO_RETURN_ABORTED };
@@ -3808,25 +3794,13 @@ impl Host {
             if *now_val >= value {
                 return K_IO_RETURN_SUCCESS;
             }
-            let now = Instant::now();
-            if now >= deadline {
+            if disconnected {
+                return K_IO_RETURN_ABORTED;
+            }
+            if Instant::now() >= deadline {
                 return K_IO_RETURN_TIMEOUT;
             }
-            let until = deadline.min(next_check);
-            let (guard, _) = self
-                .events_changed
-                .wait_timeout(st, until.saturating_duration_since(now))
-                .unwrap_or_else(|e| e.into_inner());
-            st = guard;
-            if Instant::now() >= next_check {
-                drop(st);
-                let is_gone = peer_gone(fd);
-                st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                next_check = Instant::now() + peer_check;
-                if is_gone {
-                    return K_IO_RETURN_ABORTED;
-                }
-            }
+            (st, disconnected) = wait.wait(self, st);
         }
     }
 
@@ -6103,6 +6077,51 @@ mod tests {
     }
 
     #[test]
+    fn peer_half_close_aborts_outstanding_completion_and_display_waits() {
+        let h = TestHarness::new(0, false);
+        let event = EventPort { exported: true, display_obj: 99, value: 4, ..Default::default() };
+        h.host.lock.lock().unwrap().events.insert(42, event);
+
+        for op in [gpulink::METHOD, gpulink::EVENT_WAIT] {
+            let mut sv = [0; 2];
+            assert_eq!(
+                unsafe {
+                    libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr())
+                },
+                0
+            );
+            let client = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+            let fd = client.as_raw_fd();
+            let host = Arc::clone(&h.host);
+            let server = std::thread::spawn(move || host.serve(sv[1]));
+            let mut rq = gpulink::Request { magic: gpulink::MAGIC, op, scalars_out: 1, ..Default::default() };
+            if op == gpulink::METHOD {
+                let open = gpulink::Request { magic: gpulink::MAGIC, op: gpulink::OPEN, ..Default::default() };
+                assert_eq!(h.rpc(fd, &open, &[]).0.result, K_IO_RETURN_SUCCESS);
+                rq.selector = kRgfxAccelMethodWaitCompletions;
+                rq.scalars_in = 1;
+            } else {
+                rq.scalars_in = 3;
+                rq.input[..3].copy_from_slice(&[42, 5, 30_000]);
+            }
+            // Preserve the receive side so the host can return the cancellation.
+            let packet = rq.encode();
+            assert_eq!(unsafe { libc::send(fd, packet.as_ptr().cast(), packet.len(), 0) }, packet.len() as isize);
+            assert_eq!(unsafe { libc::shutdown(fd, libc::SHUT_WR) }, 0);
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            assert_eq!(unsafe { libc::poll(&mut pfd, 1, 2000) }, 1);
+            let mut buf = [0; gpulink::REPLY_SIZE];
+            assert_eq!(unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) }, buf.len() as isize);
+            let reply = gpulink::Reply::decode(&buf).unwrap();
+            assert_eq!(reply.result, K_IO_RETURN_ABORTED);
+            assert_eq!(reply.out[0], if op == gpulink::METHOD { 0 } else { 4 });
+            server.join().unwrap();
+            assert!(matches!(h.host.peer_watcher.get(), Some(Some(_))));
+            assert!(h.host.lock.lock().unwrap().clients.is_empty());
+        }
+    }
+
+    #[test]
     fn shared_event_port_export_import_signal_wait_and_unname() {
         let h = TestHarness::new(RGFX_FEATURE_SHARED_EVENT_NAMES, false);
         let dev_cb = Arc::clone(&h.dev);
@@ -6247,6 +6266,11 @@ mod tests {
         let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
         assert_eq!((rp.result, rp.out[0]), (K_IO_RETURN_SUCCESS, 10));
 
+        rq.input[1] = 11;
+        rq.input[2] = 1;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!((rp.result, rp.out[0]), (K_IO_RETURN_TIMEOUT, 10));
+
         // EVENT_UNNAME
         let mut rq =
             gpulink::Request { magic: gpulink::MAGIC, op: gpulink::EVENT_UNNAME, scalars_in: 1, ..Default::default() };
@@ -6335,7 +6359,7 @@ mod tests {
             draws_poster: false,
             compositor: true,
             closed: AtomicBool::new(false),
-            wakes_changed: Condvar::new(),
+            wakes_changed: Arc::default(),
         });
         let mut client = Client {
             shared,

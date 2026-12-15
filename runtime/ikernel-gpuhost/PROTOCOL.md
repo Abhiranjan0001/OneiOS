@@ -12,6 +12,13 @@ owns the DRM device and flips the panel itself with atomic KMS. The scanout link
 dma-buf file descriptors, each with its layout and an acquire fence, so xnuhost imports each buffer once as a DRM
 framebuffer and flips it with `IN_FENCE_FD`. Nothing reads, writes or copies a pixel on the CPU on either side.
 
+### Reims and guest connections
+
+A guest GPU socket has its own lifetime. The [disconnect watcher](https://github.com/tiann/iDroid/pull/1829)
+wakes blocked completion and shared-event waits when that guest exits. If epoll registration or the
+watcher fails, these waits resume 200 ms peer checks and honor any earlier guest deadline.
+The host still waits for the device to finish outstanding surface imports before reclaiming blocks.
+
 ## The buffers
 
 The GPU library (reims-vgpu) presents into a direct Android native window or its `AImageReader` fallback. The GPU
