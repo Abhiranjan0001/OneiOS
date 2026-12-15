@@ -127,6 +127,7 @@ pub fn mach_name(n: c_int) -> &'static CStr {
 
 pub fn dispatch(uc: *mut ucontext_t) {
     proc::stay_if_ending();
+    commpage::quiescent_tick();
     dispatch_call(uc);
     proc::stay_if_ending();
 }
