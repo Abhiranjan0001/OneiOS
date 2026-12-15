@@ -2764,6 +2764,13 @@ oneios-tool phone ioslog [--tail N] [--follow] [--grep REGEX] [--save PATH | --s
 oneios-tool phone log --list                  # the logs by name (including `ioslog` and Treble `logs/`), with sizes
 oneios-tool phone sums                        # sha256 of the staged kernel.kc, its hash list, manifest.json, data.seed's line, xnuhost.conf, the runtime
 oneios-tool phone image-check                 # the staged manifest.json against the staged files (image.sha256), xnuhost.conf skipped (read only)
+oneios-tool phone prune [NAME ...]            # preview the selected obsolete OneOS files, or all candidates
+oneios-tool phone prune --apply NAME ...      # remove exactly these stage-relative names after repeating the checks
+                                              #   24B156 V54 only, from One UI with a ready guest and no active mounts or imports
+                                              #   make/inputs/*.dmg must match the corresponding live image byte for byte.
+                                              #   Only inactive kernel-build records and an empty tmp-bundle are eligible.
+                                              #   Selecting kernel.prev also discards the app's Restore kernel fallback.
+                                              #   Staged image, guest, data, settings, DeviceTree and One UI recovery files stay in place.
 oneios-tool phone manifest DIR [--out FILE] [--stage]   # the phone's manifest.json with DIR's files' entries set to theirs; when DIR's own manifest.json records DIR's OS images as they are on disk, each staged file takes that manifest's whole entry (an image's APFS volumes with it) and the manifest's os, version, build and device too (files are hashed in blocks: the OS images are 10 GiB and more)
 oneios-tool phone conf show                   # read STAGE/config/xnuhost.conf (outside image/ and manifest.json; read only)
 oneios-tool phone conf push FILE [--force]    # validate and stage FILE as STAGE/config/xnuhost.conf (no manifest update)

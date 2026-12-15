@@ -24,6 +24,7 @@ mod media_sample;
 mod media_wait;
 pub mod phone;
 pub mod procs;
+mod prune;
 pub mod pull;
 pub mod pulllog;
 pub mod qrtr;
@@ -240,6 +241,15 @@ pub enum Command {
         kind: String,
         /// An unpacked runtime package, or files of an image set at their paths
         dir: String,
+    },
+    /// Preview obsolete OneOS stage files. Removing kernel.prev discards Restore kernel's fallback.
+    Prune {
+        /// Delete only the exact names specified, after checking the live installation
+        #[arg(long, requires = "names")]
+        apply: bool,
+        /// Stage-relative names printed by the preview
+        #[arg(value_name = "NAME", value_parser = prune::parse_name)]
+        names: Vec<String>,
     },
     /// The sha256 of the staged kernel.kc, its hash list, manifest.json, data.seed's line, xnuhost.conf and the runtime
     Sums,
@@ -816,6 +826,7 @@ pub fn main(cli: Cli) -> i32 {
             Adb::connect(serial).and_then(|adb| session::backlight_set(&adb, level))
         }
         Command::Stage { kind, dir } => Adb::connect(serial).and_then(|adb| phone::stage(&adb, &kind, &dir)),
+        Command::Prune { names, apply } => Adb::connect(serial).and_then(|adb| prune::run(&adb, &names, apply)),
         Command::Sums => Adb::connect(serial).and_then(|adb| phone::sums_text(&adb).map(|text| print!("{text}"))),
         Command::PullKernel { dir } => Adb::connect(serial).and_then(|adb| phone::pull_kernel(&adb, &dir)),
         Command::ImageCheck => Adb::connect(serial).and_then(|adb| {

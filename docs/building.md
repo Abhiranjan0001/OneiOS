@@ -1455,6 +1455,8 @@ $T phone sim profiles --slot 1     # or --slot 2; supported S24/S25 Ultra alread
                                    # shared host eUICC counts only, no identifiers or writes; host-tested only
 $T phone sums                      # the staged files' sha256
 $T phone image-check               # the staged manifest.json lists the staged files (switch checks it first; xnuhost.conf skipped)
+$T phone prune                     # preview verified 24B156 duplicates and old kernel files with iOS stopped
+$T phone prune --apply NAME...     # exact names from the preview only. Removing kernel.prev discards Restore kernel
 $T phone manifest DIR --stage      # DIR's files (a new kernel.kc, kernel.kc.hashes) with the phone's manifest, their entries new
 $T phone conf show                 # read STAGE/config/xnuhost.conf (separate from image/ and manifest.json)
 $T phone conf set pen=auto encoder=auto   # edit STAGE/config/xnuhost.conf directly (no manifest update needed)
