@@ -11,8 +11,9 @@ Use the existing background worker and one deadline per burst. Preserve
 the high private-RSS requirement for purging and the one-second cooldown.
 All driver calls and reclamation run outside the bookkeeping locks.
 
+---
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
-index 8b12a41..9e10093 100644
+index 1591caf2a8cd5b9eeb45f0c7a3ae51e59ea461a5..d9865e681f23e17129ec8c8d53010a0ab7ad01da 100644
 --- a/crates/reims-vgpu-vulkan/src/os.rs
 +++ b/crates/reims-vgpu-vulkan/src/os.rs
 @@ -68,6 +68,8 @@ pub(crate) use host_os::keep_thread_name;
@@ -21,11 +22,11 @@ index 8b12a41..9e10093 100644
  pub use host_os::make_ended;
 +#[cfg(target_os = "android")]
 +pub use host_os::make_started;
- /// Each live thread of the process, its OS ID, name and CPU time, read at a host's ask for the
- /// pacing line (`crate::pacing`): from `/proc/self/task` on Linux, with the Mach thread info calls
- /// on macOS, and from a ToolHelp snapshot with `GetThreadTimes` on Windows
+ /// The calling thread's CPU slice, for the tests of the threads that ask for the wake slice, on
+ /// Linux (`os/linux/hints.rs`).
+ #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 diff --git a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
-index aa93e81..f187c83 100644
+index aa93e8177362dee3ce60aaddd07c6439e05efb8a..f187c83cebda232132fd99c667778ad1a0739155 100644
 --- a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
 @@ -159,6 +159,12 @@ pub(super) fn reclaim_headroom() -> Option<u64> {
@@ -42,7 +43,7 @@ index aa93e81..f187c83 100644
  const MEMORY_MOST: u64 = 3 << 30;
 
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
-index 23e2ab9..228b56c 100644
+index 51631e2de3be68e22cb87e022fe3d5f9f0f36fc3..d1e663cc3c94ceb6307c962f3ad4fb090a454f5e 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
 @@ -30,6 +30,8 @@ pub(crate) use device_lend::{dma_bufs_of_host, through_dma_bufs};
@@ -53,9 +54,9 @@ index 23e2ab9..228b56c 100644
 +#[cfg(target_os = "android")]
  pub(crate) use heap_trim::{finish_render_if_room, set_turnip_policy};
  #[cfg(test)]
- pub(crate) use import::{FreshImports, imports_need_files, several_dma_bufs_refused};
+ pub(crate) use hints::own_slice;
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
-index 7112e8c..72d9427 100644
+index 81f74c8ab2bdc89c4899b68a796a5d7f1ee7e23e..845d8d58559343d32936ec414890c369b6bf43b7 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
 @@ -2,6 +2,8 @@
@@ -451,18 +452,18 @@ index 7112e8c..72d9427 100644
 
      /// The trim thread waits until a make asks, and then trims once
 diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
-index 393868d..2d0cd9f 100644
+index de3c86dfb797dc71b6d31186f73120a30b790298..c93b07457d5c45b3194035531d426aab6b1352db 100644
 --- a/crates/reims-vgpu/src/graphics/compile.rs
 +++ b/crates/reims-vgpu/src/graphics/compile.rs
-@@ -702,7 +702,11 @@ fn run(shared: &Shared, queued: Queued) {
-     let text = in_flight_text(of, &what);
+@@ -802,7 +802,11 @@ fn run(shared: &Shared, queued: Queued) {
+         .and_then(|_| rt_platform::device::render_make_parts());
      trace::event("cmpstart", &[of.obj_id]);
      let in_flight = InFlight::set(&text);
 +    #[cfg(target_os = "android")]
 +    let making = reims_vgpu_vulkan::os::make_started();
-     job();
+     let made = job();
 +    #[cfg(target_os = "android")]
 +    drop(making);
      drop(in_flight);
      trace::event("cmpend", &[of.obj_id]);
-     let ended = (shared.now)();
+     let others = pipeline.map(|begun| shared.pipelines.end(begun));
