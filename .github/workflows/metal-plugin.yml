@@ -1,4 +1,4 @@
-# Build the Metal plug-in (NativeAdrenoMetal.bundle) and capture plug-in on a macOS runner: Xcode's iPhoneOS SDK, the pins'
+# Build the Metal plug-in (NativeAdrenoMetal.bundle) on Linux for iPad17,3 and macOS for phones using the iPhoneOS SDK, the pins'
 # public sources, this tree's patches — no Apple image, no shared cache (the link uses the SDK's .tbd
 # stubs; the plug-in's shared-cache addresses come from userland/metal/hooks/<product>-<build>.json, which
 # is committed). This is reusable by the runtime workflow; it can also be run manually for a stageable artifact.
@@ -100,10 +100,7 @@ jobs:
 
   build:
     if: ${{ !inputs.reims_only }}
-    # xcode-27 is the image that carries the toolchain and SDK this plug-in is built for (iOS 27, arm64e); the
-    # generic macos-15 label only has Xcode 26 and its queue was starved ("The job was not acquired by Runner of
-    # type hosted even after multiple attempts"), so two runs in a row built nothing at all.
-    runs-on: ${{ inputs.mac_image || 'xcode-27' }}
+    runs-on: ${{ inputs.target == 'iPad17,3 24A446' && 'ubuntu-24.04' || inputs.mac_image || 'xcode-27' }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -133,7 +130,56 @@ jobs:
           hooks="userland/metal/hooks/$target_slug.json"
           [ -s "$hooks" ] || { echo "::error::No checked-in shared-cache hooks for $ONEIOS_METAL_TARGET ($hooks)"; exit 1; }
           echo "Using target $ONEIOS_METAL_TARGET with $hooks"
+      - name: Install Linux Metal cross-build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y clang-19 llvm-19 libclang-19-dev libblocksruntime-dev libbsd-dev uuid-dev patchelf \
+            ninja-build glslang-tools glslc spirv-tools bison flex python3-venv
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+          swiftlib="$(dirname "$(realpath "$(command -v swift)")")/../lib/swift"
+          if [ -f "$swiftlib/dispatch/dispatch.h" ]; then
+            if [ ! -e /usr/lib/swift ]; then sudo ln -s "$(realpath "$swiftlib")" /usr/lib/swift; fi
+            realpath "$swiftlib/linux" | sudo tee /etc/ld.so.conf.d/oneios-swift.conf
+            sudo ldconfig
+          fi
+          python3 -m venv "$RUNNER_TEMP/py"
+          "$RUNNER_TEMP/py/bin/pip" install 'meson>=1.7' mako pyyaml packaging
+          echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
+      - name: Fetch pinned iPhoneOS 27 headers and linker stubs
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          rev=e006ed40fc54e646622695c057bf430cc4babd57
+          dir="$RUNNER_TEMP/ios-sdks"
+          git init -q "$dir"
+          git -C "$dir" remote add origin https://github.com/xybp888/iOS-SDKs.git
+          git -C "$dir" sparse-checkout set --cone iPhoneOS27.0.sdk
+          git -C "$dir" fetch --depth=1 --filter=blob:none origin "$rev"
+          git -C "$dir" checkout --detach "$rev"
+          sdk="$dir/iPhoneOS27.0.sdk"
+          for f in usr/include/stdio.h usr/include/c++/v1/vector usr/lib/libSystem.tbd System/Library/Frameworks/Metal.framework/Headers/Metal.h; do
+            test -s "$sdk/$f" || { echo "::error::Missing SDK input $f"; exit 1; }
+          done
+          jq -e '.Version == "27.0"' "$sdk/SDKSettings.json"
+          echo "IOS_SDK=$sdk" >> "$GITHUB_ENV"
+          echo "IOS_MIN=27.0" >> "$GITHUB_ENV"
+          echo "IOS_TARGET=arm64e-apple-ios27.0" >> "$GITHUB_ENV"
+      - name: Cache Linux linker tools
+        if: runner.os == 'Linux'
+        id: metal-linker
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            out/ios-toolchain/cctools
+            out/ios-toolchain/lib
+          key: ipad-metal-ubuntu24-llvm19-v1-${{ hashFiles('scripts/setup/ios-toolchain.sh', 'kernel/pins.sh') }}
+      - name: Build ld64 with TAPI support
+        if: runner.os == 'Linux' && steps.metal-linker.outputs.cache-hit != 'true'
+        run: bash scripts/setup/ios-toolchain.sh --ld
       - name: Xcode with the iPhoneOS SDK
+        if: runner.os == 'macOS'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -153,6 +199,7 @@ jobs:
           echo "IOS_MIN=$min" >> "$GITHUB_ENV"
           echo "IOS_TARGET=arm64e-apple-ios$min" >> "$GITHUB_ENV"
       - name: Homebrew's build tools
+        if: runner.os == 'macOS'
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -161,6 +208,7 @@ jobs:
           "$llvm_bin/llvm-as" --version
           echo "$llvm_bin" >> "$GITHUB_PATH"
       - name: Build dependencies for the pinned sources
+        if: runner.os == 'macOS'
         timeout-minutes: 15
         run: |
           set -euo pipefail
@@ -191,7 +239,7 @@ jobs:
             printf '%s\n' "$report"
           elif [[ "$report" == "ios toolchain: missing: the iOS 27.2.1 (24B156) stubs in "*" (scripts/setup/ios-toolchain.sh --tbd, after the image set is built)" ]]; then
             printf '%s\n' "$report"
-            echo "Using Xcode SDK stubs; this workflow has no guest image-set input."
+            echo "Using iPhoneOS SDK stubs; this workflow has no guest image-set input."
           else
             printf '%s\n' "$report" >&2
             echo "::error::The iOS linker toolchain check failed."
