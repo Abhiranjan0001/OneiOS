@@ -1855,7 +1855,7 @@ fn host_device() {
     let terms = FitTerms { reserve: 1536 << 20, awake: 150, ..tabs9.fit_terms() };
     let fit = ram_fit(5412 << 20, &terms);
     assert_eq!(ram_fit_auto(7213 << 20, 90, 1536 << 20, Some(fit)).0, 2048 << 20);
-    assert_eq!((tabs9.width, tabs9.height, tabs9.scale, tabs9.hz), (2048, 1280, 2, 60));
+    assert_eq!((tabs9.width, tabs9.height, tabs9.scale, tabs9.hz), (2048, 1280, 2, 0));
     assert_eq!((tabs9.touch_rotate, tabs9.pen_rotate), (TouchRotate::R270, PenRotate::R270));
     let tabs9_over = rig
         .finish_sets(

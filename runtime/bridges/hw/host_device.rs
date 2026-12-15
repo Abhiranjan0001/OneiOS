@@ -836,11 +836,10 @@ static TABLE: [HostDevice; 22] = [
         socs: &["SM8550"],
         platforms: &["kalama"],
         config: &[
-            "panel-fallback=2560x1600@60",
+            "panel-fallback=2560x1600@120",
             "width=2048",
             "height=1280",
             "scale=2",
-            "hz=60",
             "touch-rotate=270",
             "pen-rotate=270",
             "display-present=window",
@@ -861,7 +860,7 @@ static TABLE: [HostDevice; 22] = [
             "session-mode=takeover",
             "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices,com.apple.biomed,com.apple.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-max=256 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
         ],
-        env: NONE,
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: true,
     },
 ];

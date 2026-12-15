@@ -88,7 +88,6 @@ pub fn gpu_host_argv(path: &str, panel: Panel, driver: Option<&str>) -> Vec<Stri
         SCANOUT_SOCKET.into(),
         "--mode".into(),
         format!("{}x{}", panel.width, panel.height),
-        "--no-frame-hint".into(),
     ];
     if let Some(dir) = driver.filter(|d| !d.is_empty()) {
         argv.push("--driver".into());
@@ -141,6 +140,8 @@ pub fn gpu_host_env_for_settings(
     }
     let has_tu_debug = base_env.iter().any(|e| e.starts_with("TU_DEBUG="));
     let add_tu_debug = custom_driver && !has_tu_debug;
+    let has_native_fp16 = base_env.iter().any(|e| e.starts_with("ONEIOS_NATIVE_FP16="));
+    let add_native_fp16 = custom_driver && !has_native_fp16;
     let mut out = Vec::with_capacity(base_env.len() + 5);
     let mut existing = Vec::new();
     for entry in base_env {
@@ -168,6 +169,9 @@ pub fn gpu_host_env_for_settings(
     }
     if add_tu_debug {
         out.push(format!("TU_DEBUG={DEFAULT_TURNIP_TU_DEBUG}"));
+    }
+    if add_native_fp16 {
+        out.push("ONEIOS_NATIVE_FP16=1".to_owned());
     }
     if settings.refresh_source == RefreshSource::Legacy {
         set_env_var(&mut out, "IKERNEL_REFRESH_LEGACY", "1");
@@ -703,12 +707,12 @@ mod tests {
         let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, None);
         assert_eq!(
             a.join(" "),
-            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint @oneios-ikernel-gpu"
+            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 @oneios-ikernel-gpu"
         );
         let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, Some("/rt/lib"));
         assert_eq!(
             with_driver.join(" "),
-            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint --driver /rt/lib @oneios-ikernel-gpu"
+            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --driver /rt/lib @oneios-ikernel-gpu"
         );
     }
 
@@ -736,12 +740,20 @@ mod tests {
         let base = vec!["PATH=/system/bin".to_owned()];
         let env_turnip = gpu_host_env(&base, "/data/runtime", true, &|_| false);
         assert!(env_turnip.contains(&format!("TU_DEBUG={DEFAULT_TURNIP_TU_DEBUG}")));
+        assert!(env_turnip.contains(&"ONEIOS_NATIVE_FP16=1".to_owned()));
 
-        let base_override = vec!["PATH=/system/bin".to_owned(), "TU_DEBUG=sysmem,nocb".to_owned()];
+        let base_override = vec![
+            "PATH=/system/bin".to_owned(),
+            "TU_DEBUG=sysmem,nocb".to_owned(),
+            "ONEIOS_NATIVE_FP16=0".to_owned(),
+        ];
         let env_override = gpu_host_env(&base_override, "/data/runtime", true, &|_| false);
         let tu_entries: Vec<&str> =
             env_override.iter().filter(|e| e.starts_with("TU_DEBUG=")).map(String::as_str).collect();
         assert_eq!(tu_entries, vec!["TU_DEBUG=sysmem,nocb"]);
+        let fp16_entries: Vec<&str> =
+            env_override.iter().filter(|e| e.starts_with("ONEIOS_NATIVE_FP16=")).map(String::as_str).collect();
+        assert_eq!(fp16_entries, vec!["ONEIOS_NATIVE_FP16=0"]);
     }
 
     #[test]

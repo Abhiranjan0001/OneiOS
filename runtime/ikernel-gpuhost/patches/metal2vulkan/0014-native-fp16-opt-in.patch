@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 16 Dec 2026 01:30:00 +0530
+Subject: [PATCH] metal2vulkan: opt-in native FP16 lowering (ONEIOS_NATIVE_FP16=1)
+
+Port OneiOS rt patch 0070 onto metal2vulkan ea3ae5c0: when
+ONEIOS_NATIVE_FP16=1, enable native 16-bit float arithmetic on profiles
+that expose shaderFloat16 without the full VK_KHR_shader_float_controls
+triplet (Adreno Turnip), omit absent float-controls OpExecutionModes,
+and salt KeyHasher so native-FP16 and FP32-promoted shaders never collide.
+
+---
+ crates/metal2vulkan/src/lower/arith/narrow.rs   | 21 +++++++++++++++++++-
+ crates/metal2vulkan/src/pipeline/compile.rs     |  4 +++-
+ crates/metal2vulkan/src/pipeline/compile/key.rs |  3 +++
+ 3 files changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/lower/arith/narrow.rs b/crates/metal2vulkan/src/lower/arith/narrow.rs
+--- a/crates/metal2vulkan/src/lower/arith/narrow.rs
++++ b/crates/metal2vulkan/src/lower/arith/narrow.rs
+@@ -60,6 +60,8 @@
+ //! `f32` ([`f64_to_f32_odd`]), and a `bfloat` fused multiply-add corrects its one inexact case
+ //! ([`bf16_fma`]), so the final rounding is the only one that counts.
+ 
++use std::sync::OnceLock;
++
+ use crate::budget::Meter;
+ use crate::device::profile::Independence;
+ use crate::device::DeviceProfile;
+@@ -216,6 +218,14 @@ fn controlled(fb: &mut FunctionBuilder<'_>, wide: Form, x: Value) -> BResult<Val
+     fb.convert_no_contraction(n, w)
+ }
+ 
++/// Opt-in native 16-bit float lowering (`ONEIOS_NATIVE_FP16=1`): allows [`half_controls`] on
++/// profiles that expose `shaderFloat16` without the full `VK_KHR_shader_float_controls` triplet
++/// (e.g. Turnip on Adreno). Cached once per process; default `false`.
++pub fn native_fp16() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var("ONEIOS_NATIVE_FP16").as_deref() == Ok("1"))
++}
++
+ /// Whether profile `p`'s modules compute `half` under the 16-bit float controls: it has
+ /// `shaderFloat16` and every mode of [`controlled_modes`]. Under them the device's 16-bit `+ - *`
+ /// is Metal's `half` arithmetic and a single conversion between 16 and 32 bits Metal's by the
+@@ -228,6 +246,6 @@ fn controlled(fb: &mut FunctionBuilder<'_>, wide: Form, x: Value) -> BResult<Val
+ /// ([`flushes_half_denormals`]) the same holds but for a half denormal, which the device may flush
+ /// to a zero.
+ pub fn half_controls(p: &DeviceProfile) -> bool {
+-    p.fields().leaf.float16 && controlled_modes(p).is_some()
++    p.fields().leaf.float16 && (controlled_modes(p).is_some() || native_fp16())
+ }
+ 
+ /// Whether profile `p` computes `half` under the 16-bit float controls ([`half_controls`]) without
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -3106,8 +3106,9 @@ fn lower_bounded<K>(
+     let declares_controls =
+         controls && (widens || crate::lower::arith::narrow::computes_in_16_bits(&module) || fused);
+     if declares_controls {
+-        let modes = crate::lower::arith::narrow::controlled_modes(p).unwrap_or_default();
+-        module.declare_modes(&modes)?;
++        if let Some(modes) = crate::lower::arith::narrow::controlled_modes(p) {
++            module.declare_modes(&modes)?;
++        }
+     }
+     // Those controls without `DenormPreserve` for 16 bits, which the device does not offer: each
+     // `half` they cover is Metal's but a denormal, which the device may flush. Recorded by every
+diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -97,6 +97,9 @@ impl KeyHasher {
+         h.update(domain);
+         h.update([0]);
+         h.update(SEMANTICS_VERSION.to_le_bytes());
++        if crate::lower::arith::narrow::native_fp16() {
++            h.update(b"oneios-native-fp16-v1");
++        }
+         KeyHasher(h)
+     }
+ 
+-- 
+2.56.1
