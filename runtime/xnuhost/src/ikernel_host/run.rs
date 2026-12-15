@@ -109,10 +109,17 @@ fn set_env_var(out: &mut Vec<String>, key: &str, value: &str) {
 }
 
 // Android's inherited shell home may disappear behind the session's /data bind.
-// Reims uses HOME/.cache, while Turnip can also use XDG_CACHE_HOME.
+// Reims uses HOME/.cache. Android Mesa defaults its own cache off because EGL normally
+// supplies a blob cache. Native Vulkan has no EGL layer to do that work.
 fn gpu_cache_env(env: &mut Vec<String>, data: &str, usable: impl Fn(&str) -> bool) {
     if !data.starts_with('/') || data == "/" {
         return;
+    }
+    if !env.iter().any(|e| e.starts_with("MESA_SHADER_CACHE_DISABLE=")) {
+        env.push("MESA_SHADER_CACHE_DISABLE=false".into());
+    }
+    if !env.iter().any(|e| e.starts_with("MESA_SHADER_CACHE_DIR=") || e.starts_with("MESA_GLSL_CACHE_DIR=")) {
+        env.push(format!("MESA_SHADER_CACHE_DIR={}/.cache", data.trim_end_matches('/')));
     }
     if env
         .iter()
@@ -709,13 +716,34 @@ mod tests {
         for home in ["HOME=/", "HOME=", "HOME=/data/local/tmp"] {
             let mut env = vec![home.to_owned()];
             gpu_cache_env(&mut env, "/data/data", |_| false);
-            assert_eq!(env, ["HOME=/data/data", "XDG_CACHE_HOME=/data/data/.cache"]);
+            assert!(env.contains(&"HOME=/data/data".to_owned()));
+            assert!(env.contains(&"XDG_CACHE_HOME=/data/data/.cache".to_owned()));
+            assert!(env.contains(&"MESA_SHADER_CACHE_DISABLE=false".to_owned()));
+            assert!(env.contains(&"MESA_SHADER_CACHE_DIR=/data/data/.cache".to_owned()));
         }
         let mut env = vec!["HOME=/custom".to_owned(), "XDG_CACHE_HOME=/kept".to_owned()];
         gpu_cache_env(&mut env, "/data/data", |_| true);
-        assert_eq!(env, ["HOME=/custom", "XDG_CACHE_HOME=/kept"]);
+        assert_eq!(&env[..2], ["HOME=/custom", "XDG_CACHE_HOME=/kept"]);
+        assert_eq!(&env[2..], ["MESA_SHADER_CACHE_DISABLE=false", "MESA_SHADER_CACHE_DIR=/data/data/.cache"]);
         gpu_cache_env(&mut env, "/data/data", |_| false);
-        assert_eq!(env, ["XDG_CACHE_HOME=/kept", "HOME=/data/data"]);
+        assert_eq!(env.len(), 4);
+        assert_eq!(env[0], "XDG_CACHE_HOME=/kept");
+        assert_eq!(env[3], "HOME=/data/data");
+    }
+
+    #[test]
+    fn turnip_cache_preserves_explicit_policy_and_requires_private_data() {
+        for key in ["MESA_SHADER_CACHE_DIR", "MESA_GLSL_CACHE_DIR"] {
+            let mut env = vec!["HOME=/custom".into(), "MESA_SHADER_CACHE_DISABLE=true".into(), format!("{key}=/kept")];
+            let before = env.clone();
+            gpu_cache_env(&mut env, "/data/data/", |_| true);
+            assert_eq!(env, before);
+        }
+        for path in ["", "/", "relative"] {
+            let mut env = Vec::new();
+            gpu_cache_env(&mut env, path, |_| false);
+            assert!(env.is_empty());
+        }
     }
 
     #[test]

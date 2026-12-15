@@ -3125,3 +3125,66 @@ samples do not establish a speedup, visual correctness of the top blur
 region, shader cache reuse across boots or sustained 120 FPS.
 The updated build passed 320 Metal runtime tests, 249 supervisor tests,
 218 phone-tool tests and 10 GPU build tests. No tagged release was made.
+
+#### Native Turnip shader cache
+
+On the S24 Ultra the native GPU host opts into Mesa's disk shader cache for
+the staged Vulkan driver. Reims also keeps its own Vulkan pipeline blob.
+Run `oneios-tool phone ikernel status` with `ANDROID_SERIAL` set to compare
+the two caches before and after a boot. Disk usage shows persistence only.
+Check guest presentation events and KMS intervals independently. The
+[GPU child environment](booter.md) documents the opt-out.
+
+S24 Ultra, 24B156, motion-l (2026-12-15): the Turnip cache was absent
+before boot and occupied 5,325 KiB after returning to One UI. Reims had
+one pipeline blob, 3,301,534 bytes before and 3,723,862 after. The first
+flip had both fences. Four alternating Clock and Settings cycles at 850 ms
+spacing all returned Home in the guest log. KMS averaged 67.08 FPS on
+launch and 88.33 FPS returning, with maximum gaps of 85.655 and 54.422 ms.
+Both spaced Control Center openings and closings completed (2,000 ms,
+82.50/47.50 FPS). All four rapid openings were interrupted (850 ms,
+64.17/42.92 FPS). At monotonic 424125.723 s the framebuffer reported 52
+coalesced swaps and a 91.703 ms maximum present despite a 12.027 ms
+maximum SwapEnd interval. The case sample held at 30.4 °C across the
+rapid runs while SoC samples rose from 38.3 to 81.0 °C. The phone began
+cooler than motion-k. This run does not isolate a speedup or establish
+cache hits, visual correctness or sustained 120 FPS.
+
+Motion-m repeated the test on [5af86cb1](https://github.com/akshaynexus/OneiOS/commit/5af86cb168bba558d92092a32f4f5e7e459336e1)
+with this cache change. All 40 rebuilt native runtime files matched the staged
+SHA-256 values before boot, including the newer Turnip driver. Motion-l had
+used the installed 0.1.88 Turnip driver. All four rapid Clock and Settings
+round trips completed (67.08/88.75 KMS FPS). The two spaced Control Center
+cycles completed (79.17/55.00 FPS). All four rapid openings were interrupted
+and all four dismissals completed (68.33/48.33 FPS). Rapid-run samples reached
+36.1 °C case and 93.8 °C SoC. At 424645.794 s backboardd used 892.4 ms
+of GPU time over one second. The framebuffer reported 77 coalesced swaps
+and 99.658 ms maximum present. The worst rapid close gap was 132.309 ms.
+Different driver builds produced separate Reims blobs, so these boots
+cannot establish warm-cache performance with a single driver.
+
+Motion-n repeated that sequence with Turnip's `TU_AUTOTUNE_FLAGS=tune_small`
+on the same driver. All four rapid app pairs completed (70.00/90.00 FPS).
+Both spaced Control Center cycles completed (65.83/53.33 FPS). Rapid
+Control Center fell to 52.92/25.83 FPS. All four openings and one dismissal
+were interrupted. Across the eight backboardd reports following the first
+rapid Control Center gesture, GPU time totalled 5,122.7 ms against 4,399.1 ms
+in motion-m. The framebuffer coalesced 485 swaps against 304. The case
+started warmer and the shader caches persisted, so this is not an isolated
+driver comparison. The small-pass override was removed. One UI returned in
+place with SELinux enforcing and the original runtime hashes matched.
+
+Motion-o tested skipping a local feedback barrier when the sampled
+region, including helper pixels, lay outside the prior draws. The
+host library and its compiler changed. The guest bundle and Turnip
+matched motion-m. The Metal runtime passed 321 tests with two ignored.
+All four rapid app round trips completed (63.75/89.17 KMS FPS).
+Both spaced Control Center pairs completed (68.33/53.33 FPS). All four
+rapid openings were interrupted and all four dismissals completed
+(57.08/22.50 FPS). The eight rapid Control Center windows reported
+5,057 ms of backboardd GPU work and 486 coalesced swaps. At 426176.452 s
+the longest present took 131.515 ms and the longest SwapEnd gap was
+15.260 ms. Rapid samples reached 37.3 °C case and 88.8 °C SoC.
+Temperature and cache state differed across boots. The experiment was
+removed for lack of a demonstrated gain. One UI returned with SELinux
+enforcing and the restored hashes matched.

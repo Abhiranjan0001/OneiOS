@@ -1264,6 +1264,12 @@ by category, and shows address, gateway and DNS availability during takeover. Ke
 counts cover the available ring buffer and can include earlier sessions. Raw service output,
 network names and addresses stay on the phone.
 
+Run `oneios-tool phone ikernel status` before and after a native session to compare the
+Turnip (`data/.cache/mesa_shader_cache*`) and Reims (`data/.cache/reims-vgpu-rt`) disk
+footprints in KiB. Reims also reports the count and total bytes of completed pipeline
+blobs. Either cache may be absent before first use. Files surviving a session show
+persistence but do not establish cache hits or faster launches.
+
 During native takeover, `oneios-tool phone ikernel diag --stacks --save boot.log`
 prints a one-second GPU worker CPU sample and saves the session log. Match the
 thread IDs to the stack records. Multiple Reims worker names truncate identically.
@@ -2308,7 +2314,8 @@ Native iPhone takeover calls `oneios-tool sapd native --image IMAGE --root IKERN
 automatically for an installed [SAPD kit](sapd.md#native-ikernel). For an offline staging check, use a
 private, dedicated output directory outside the guest root and image. The command writes only
 `payload/` and `launchd.plist` there. It performs no download, mount or service launch.
-Use `oneios-tool phone ikernel status` to check the live listener.
+Use `oneios-tool phone ikernel status` to check the live listener and inspect the persistent
+[native GPU caches](#native-display-and-service-diagnostics).
 
 The hosted keystore archive generator stages selectors 34 and 93 and the unsupported-selector logging hook in
 UniXNU's user client. `kernel/tests/host.sh` checks both replies and the optional AirFair IPC deadline's matcher.

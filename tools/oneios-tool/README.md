@@ -4777,6 +4777,11 @@ DNS failure counts remain visible after a later warm-up timeout. Live uplink sta
 reports the type of connection and whether an address, gateway and DNS servers are
 available. The USB summary shows counts and a numeric error code when present.
 
+The same command reports the native Turnip and Reims cache sizes in KiB, including
+between sessions. Reims also shows the number of completed pipeline blobs and their
+combined size in bytes. A missing cache is reported as `absent`. These totals show
+what persists on disk without exposing cache keys. They do not measure cache hits.
+
 `phone ikernel sync-v54` now creates only missing SystemConfiguration seeds.
 Existing `com.apple.wifi.plist`, `NetworkInterfaces.plist` and `preferences.plist`
 stay on the phone with their current contents, metadata and user choices.

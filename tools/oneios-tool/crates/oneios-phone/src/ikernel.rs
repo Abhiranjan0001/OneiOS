@@ -183,7 +183,7 @@ pub enum Command {
     },
     /// End the boot or a run: every process of the cgroup /sys/fs/cgroup/oneios_ikernel
     Stop,
-    /// What is staged, whether the root is made, what runs
+    /// What is staged, whether the root is made, what runs, and the native GPU cache footprint
     Status,
     /// Run PROGRAM with ikernel-ref, then with the Rust ikernel, and compare their logs (one-to-one port check)
     Diff {
@@ -815,6 +815,43 @@ dmesg 2>/dev/null | awk '
     END {if (NR) printf "@@USB kernel buffer: matching errors=%d last-code=%s\n", errors+0, (last ? last : "unavailable")}'
 "#;
 
+// Read the persistent takeover cache even between sessions. Report only totals, no driver keys.
+const GPU_CACHE_STATUS: &str = r#"
+base="$S/data/.cache"
+mesa=absent
+if [ -L "$base" ]; then
+    mesa=unavailable
+else
+    for dir in "$base"/mesa_shader_cache*; do
+        [ ! -L "$dir" ] && [ -d "$dir" ] || continue
+        kib=$(du -sk "$dir" 2>/dev/null | awk 'NR==1 {print $1}')
+        if [ -z "$kib" ]; then mesa=unknown; break; fi
+        if [ "$mesa" = absent ]; then mesa=0; fi
+        mesa=$((mesa + kib))
+    done
+fi
+echo "@@GPUCACHE Turnip disk-kib=$mesa"
+cache="$base/reims-vgpu-rt"
+if [ -L "$base" ] || [ -L "$cache" ]; then
+    echo '@@GPUCACHE Reims unavailable'
+elif [ ! -d "$cache" ]; then
+    echo '@@GPUCACHE Reims absent'
+else
+    kib=$(du -sk "$cache" 2>/dev/null | awk 'NR==1 {print $1}')
+    count=0
+    bytes=0
+    for blob in "$cache"/pipelines-*; do
+        key=${blob##*/pipelines-}
+        case "$key" in *[!0-9a-fA-F]*) continue ;; esac
+        [ "${#key}" = 64 ] && [ ! -L "$blob" ] && [ -f "$blob" ] || continue
+        size=$(stat -c %s "$blob" 2>/dev/null) || continue
+        count=$((count + 1))
+        bytes=$((bytes + size))
+    done
+    echo "@@GPUCACHE Reims disk-kib=${kib:-unknown} pipeline-blobs=$count pipeline-bytes=$bytes"
+fi
+"#;
+
 pub fn status_script() -> String {
     let mut s = format!("I={IK_DIR}; CG={CGROUP}\n");
     s += "for f in bin/ikernel bin/ikernel-ref bin/fwprep gpu/bin/gpu-host; do if [ -f \"$I/$f\" ]; then echo \"@@FILE $f $(sha256sum < \"$I/$f\" | cut -c1-16)\"; else echo \"@@FILE $f missing\"; fi; done\n";
@@ -822,8 +859,9 @@ pub fn status_script() -> String {
     s += "[ ! -f \"$I/prepare.pid\" ] || { p=$(cat \"$I/prepare.pid\"); if [ -n \"$p\" ] && [ -d /proc/$p ]; then echo \"@@PREPARE running $p\"; else echo \"@@PREPARE $(tail -n 1 \"$I/logs/prepare-root.log\" 2>/dev/null)\"; fi; }\n";
     s += "echo \"@@PROCS $(grep -c . \"$CG/cgroup.procs\" 2>/dev/null || echo 0)\"\n";
     s += "echo \"@@FREE $(df -k /data | tail -n 1 | awk '{print $4}')\"\n";
+    s += &format!("S={}\n", crate::adb::STAGE);
+    s += GPU_CACHE_STATUS;
     s += r#"
-S=/data/local/tmp/oneios
 if [ -f "$S/ikernel-root/sbin/launchd" ]; then
     echo '@@TAKEOVER root present'
     "$S/runtime/bin/oneios-tool" image patches --stage "$S" 2>/dev/null |
@@ -861,6 +899,7 @@ pub fn status(adb: &Adb) -> Result<()> {
         match tag {
             "FILE" => println!("staged: {rest}"),
             "TAKEOVER" => println!("native takeover: {rest}"),
+            "GPUCACHE" => println!("native GPU cache: {rest}"),
             "KIT" => println!("image add-on: {rest}"),
             "SAPD" => println!("native SAPD: {rest}"),
             "UPLINK" => println!("native network: {rest}"),
@@ -3184,6 +3223,40 @@ mod tests {
         assert_eq!(fs::read_to_string(db).unwrap(), "unchanged");
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn takeover_cache_status_counts_only_finished_pipeline_blobs() {
+        use std::{os::unix::fs::symlink, process::Command};
+        let root = std::env::temp_dir().join(format!("oneios-cache-status-{}", std::process::id()));
+        let cache = root.join("data/.cache/reims-vgpu-rt");
+        let run = || {
+            let output = Command::new("sh").args(["-c", GPU_CACHE_STATUS]).env("S", &root).output().unwrap();
+            assert!(output.status.success());
+            assert!(output.stderr.is_empty());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert!(status_script().contains(GPU_CACHE_STATUS));
+        assert_eq!(run(), "@@GPUCACHE Turnip disk-kib=absent\n@@GPUCACHE Reims absent\n");
+        let mesa = cache.parent().unwrap().join("mesa_shader_cache_db");
+        fs::create_dir_all(&mesa).unwrap();
+        fs::write(mesa.join("shader"), [0xab; 8192]).unwrap();
+        let mesa_line = run().lines().next().unwrap().to_owned();
+        assert!(mesa_line.strip_prefix("@@GPUCACHE Turnip disk-kib=").unwrap().parse::<u64>().unwrap() > 0);
+        fs::create_dir_all(&cache).unwrap();
+        assert!(run().ends_with("pipeline-blobs=0 pipeline-bytes=0\n"));
+        let blob = |c: &str| cache.join(format!("pipelines-{}", c.repeat(64)));
+        fs::write(blob("a"), "123").unwrap();
+        fs::write(blob("b"), "4567").unwrap();
+        fs::write(blob("c").with_extension("tmp"), "unfinished").unwrap();
+        symlink(blob("a"), blob("d")).unwrap();
+        let report = run();
+        let reims = report.lines().nth(1).unwrap();
+        let kib = reims.strip_prefix("@@GPUCACHE Reims disk-kib=").unwrap().split_once(' ').unwrap().0;
+        assert!(kib.parse::<u64>().is_ok());
+        assert_eq!(report, format!("{mesa_line}\n@@GPUCACHE Reims disk-kib={kib} pipeline-blobs=2 pipeline-bytes=7\n"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn takeover_status_checks_readiness_without_signing() {
         let script = status_script();

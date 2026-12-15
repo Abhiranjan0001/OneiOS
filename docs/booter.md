@@ -3195,5 +3195,10 @@ session data directory as its home when the inherited Android home is
 missing, is the filesystem root or disappeared behind the stage bind.
 Reims can then reuse `$HOME/.cache/reims-vgpu-rt`. Turnip also gets
 `XDG_CACHE_HOME` at `$HOME/.cache` unless explicitly
-set. An existing accessible home takes precedence. The guest and other
-children keep their original environments.
+set. An existing accessible home takes precedence. For the native Vulkan
+path, the same GPU child defaults to `MESA_SHADER_CACHE_DISABLE=false`
+and `MESA_SHADER_CACHE_DIR=<session data>/.cache`. Android Mesa otherwise
+expects EGL to supply a cache. Explicit environment settings win, including
+the older `MESA_GLSL_CACHE_DIR`. Set `MESA_SHADER_CACHE_DISABLE=true` in
+the supervisor environment to opt out. The guest and other children keep
+their original environments.
