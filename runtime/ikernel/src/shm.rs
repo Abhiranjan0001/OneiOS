@@ -17,6 +17,7 @@ use crate::sys::errno;
 // (large blocks are kept on their own free list by exact page count).
 const kArenaSize: u64 = 8u64 << 30; // virtual; pages are allocated on touch
 const kClasses: usize = 16; // 32 << 0 .. 32 << 15 (1 MiB)
+const kPunched: u64 = 1; // low bit of a queued large block whose tail was discarded
 
 /// Header in front of every allocation.
 #[repr(C)]
@@ -298,9 +299,22 @@ pub fn init() {
 
 /// Allocation from the arena (zeroed). Thread- and process-safe.
 pub fn alloc(n: usize) -> *mut c_void {
+    alloc_impl(n, true)
+}
+
+/// Only for immediate full copies. Recycled bytes may belong to another process.
+pub(crate) fn alloc_raw(n: usize) -> *mut c_void {
+    alloc_impl(n, false)
+}
+
+fn alloc_impl(n: usize, zero_fill: bool) -> *mut c_void {
+    if n > kArenaSize as usize - size_of::<Block>() {
+        fatal!("shared arena allocation overflow");
+    }
     let c = class_of(n + core::mem::size_of::<Block>());
     let b: *mut Block;
     let mut fresh = false; // fresh arena memory is already zero (memfd pages)
+    let mut punched = false;
 
     // SAFETY: g_hdr/g_base are set by init before any allocation; the header's fields are
     // touched under its lock; the block is the caller's once it is off the free list.
@@ -329,7 +343,8 @@ pub fn alloc(n: usize) -> *mut c_void {
                 let mut prev: *mut *mut Block = &mut (*hdr).free_large;
                 let mut it = (*hdr).free_large;
                 while !it.is_null() {
-                    if (*it).size == size {
+                    if (*it).size & !kPunched == size {
+                        punched = (*it).size & kPunched != 0;
                         *prev = (*it).next;
                         break;
                     }
@@ -354,8 +369,9 @@ pub fn alloc(n: usize) -> *mut c_void {
         // message of every process takes.
         (*b).next = ptr::null_mut();
         let r = b.add(1).cast::<c_void>();
-        if !fresh {
-            ptr::write_bytes(r.cast::<u8>(), 0, (*b).size as usize - core::mem::size_of::<Block>());
+        if zero_fill && !fresh {
+            let bytes = if punched { n.min(4096 - size_of::<Block>()) } else { n };
+            ptr::write_bytes(r.cast::<u8>(), 0, bytes);
         }
         r
     }
@@ -382,6 +398,13 @@ pub fn zero(p: *mut c_void, len: usize) {
 }
 
 pub fn free(p: *mut c_void) {
+    free_with(p, |tail, size| {
+        // SAFETY: the caller still owns this page-aligned block.
+        unsafe { libc::madvise(tail, size, libc::MADV_REMOVE) == 0 }
+    });
+}
+
+fn free_with(p: *mut c_void, discard: impl FnOnce(*mut c_void, usize) -> bool) {
     if p.is_null() {
         return;
     }
@@ -392,13 +415,8 @@ pub fn free(p: *mut c_void) {
         let small = c >= 0 && (32u64 << c) == (*b).size;
         // Give a large block's pages back to the memfd (before the lock: it is still the
         // caller's alone); the block stays reusable.
-        if !small {
-            let sz = (*b).size;
-            libc::madvise(
-                b.cast::<u8>().add(4096).cast(),
-                if sz > 4096 { (sz - 4096) as usize } else { 0 },
-                libc::MADV_REMOVE,
-            );
+        if !small && discard(b.cast::<u8>().add(4096).cast(), (*b).size as usize - 4096) {
+            (*b).size |= kPunched;
         }
         let hdr = *g_hdr.get();
         let _h = Hold::new(&(*hdr).lock);
@@ -452,6 +470,49 @@ mod tests {
         assert_eq!(big as usize & 4095, 16);
         free(big);
         assert_eq!(alloc(3 << 20), big);
+    }
+
+    #[test]
+    fn arena_reuse_zeroes_dirty_raw_bytes_even_when_discard_fails() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        for n in [1, 23, 65_537, 2 << 20] {
+            let p = alloc_raw(n);
+            // SAFETY: the test owns all n bytes and reads them only after zeroed allocation.
+            unsafe { ptr::write_bytes(p.cast::<u8>(), 0x5a, n) };
+            free_with(p, |_, _| false);
+            let q = alloc(n);
+            assert_eq!(q, p);
+            assert!(unsafe { std::slice::from_raw_parts(q.cast::<u8>(), n) }.iter().all(|&v| v == 0));
+            free(q);
+        }
+    }
+
+    #[test]
+    fn arena_reuse_preserves_discarded_pages() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        const N: usize = 2 << 20;
+        let p = alloc(N);
+        // SAFETY: the large block owns its initial page and N bytes of page-aligned tail.
+        unsafe {
+            ptr::write_bytes(p.cast::<u8>(), 0xa5, N);
+            free(p);
+            let tail = p.cast::<Block>().sub(1).cast::<u8>().add(4096);
+            let resident = || {
+                let mut pages = [0u8; N / 4096];
+                assert_eq!(libc::mincore(tail.cast(), N, pages.as_mut_ptr()), 0);
+                pages.iter().filter(|p| **p & 1 != 0).count()
+            };
+            let discarded = libc::sysconf(libc::_SC_PAGESIZE) == 4096 && resident() == 0;
+            let q = alloc(N);
+            assert_eq!(p, q);
+            if discarded {
+                assert_eq!(resident(), 0);
+            }
+            assert!(std::slice::from_raw_parts(q.cast::<u8>(), N).iter().all(|&v| v == 0));
+            free(q);
+        }
     }
 
     #[test]

@@ -182,14 +182,15 @@ impl Msg {
         }
     }
 
-    // Called once. A packed allocation has reserved enough space for this body.
-    fn init_body(&mut self, len: u32) -> *mut u8 {
+    // Called once, immediately before copying every byte. Packed envelopes
+    // already reserved this space, and separate storage needs no zero fill.
+    fn body_for_copy(&mut self, len: u32) -> *mut u8 {
         self.body_len = len;
         if len as usize <= INLINE_BODY && self.external_body.is_null() {
             self.inline_body.as_mut_ptr()
         } else {
             if self.external_body.is_null() {
-                self.external_body = shm::alloc(len as usize).cast();
+                self.external_body = shm::alloc_raw(len as usize).cast();
             }
             self.external_body
         }
@@ -1218,7 +1219,7 @@ fn notify(r: NotifyRef, msgid: u32, value: u32) {
     unsafe {
         (*m).id = msgid;
         (*m).dest_right = R_SEND_ONCE as u32;
-        let body = (*m).init_body(12);
+        let body = (*m).body_for_copy(12);
         ptr::copy_nonoverlapping(kNdr.as_ptr(), body, 8);
         ptr::copy_nonoverlapping(value.to_ne_bytes().as_ptr(), body.add(8), 4);
     }
@@ -2143,7 +2144,7 @@ fn copyin_msg(
                     (*d).copy = *p.add(9);
                     (*d).size = sz as u64;
                     if sz != 0 {
-                        (*d).data = shm::alloc(sz as usize).cast::<u8>();
+                        (*d).data = shm::alloc_raw(sz as usize).cast::<u8>();
                         ptr::copy_nonoverlapping(addr as *const u8, (*d).data, sz as usize);
                         if (*d).dealloc != 0 {
                             if let Some(ref mut dl) = deallocs {
@@ -2192,7 +2193,7 @@ fn copyin_msg(
             return MACH_SEND_INVALID_DATA as u64;
         }
         if end > off {
-            let body = (*m).init_body((end - off) as u32);
+            let body = (*m).body_for_copy((end - off) as u32);
             ptr::copy_nonoverlapping(buf.add(off), body, end - off);
         }
         *out = m;
@@ -2655,7 +2656,8 @@ fn timer_look(id: u32, now: u64, next: &mut u64) -> bool {
         if (*p).deadline <= now {
             (*p).armed = false;
             let m = shm::make::<Msg>(1);
-            (*m).init_body(24); // mk_timer_expire_msg_t: header + 3 zero uint64s
+            const _: () = assert!(INLINE_BODY >= 24);
+            (*m).body_len = 24; // mk_timer_expire_msg_t has three zero uint64s in the zeroed envelope.
             (*m).dest_right = R_SEND as u32;
             enqueue(id, m);
         } else if (*p).deadline < *next {
@@ -4767,7 +4769,7 @@ fn notify_interest(key: u64, msg_id: u32, body: *const c_void, size: u32, coales
         (*(*m).descs).port = service;
         (*(*m).descs).right = R_SEND;
         if size != 0 {
-            ptr::copy_nonoverlapping(body.cast::<u8>(), (*m).init_body(size), size as usize);
+            ptr::copy_nonoverlapping(body.cast::<u8>(), (*m).body_for_copy(size), size as usize);
         }
         if (*notifier).interest_active {
             (*notifier).interest_queued = true;
