@@ -316,6 +316,43 @@ fn only_matches(gpath: &CStr) -> bool {
 
 const kGuestEnvCap: usize = 24;
 
+// Never log URLs, arguments, credentials or addresses. These are only
+// fixed names so a third-party executable path cannot enter the session log.
+fn catalog_program(path: &[u8]) -> Option<&'static CStr> {
+    let base = path.rsplit(|b| *b == b'/').next()?;
+    match base {
+        b"AppStore" => Some(c"AppStore"),
+        b"appstored" => Some(c"appstored"),
+        b"jetpackassetd" => Some(c"jetpackassetd"),
+        b"amsaccountsd" => Some(c"amsaccountsd"),
+        b"itunesstored" => Some(c"itunesstored"),
+        b"storekitd" => Some(c"storekitd"),
+        _ => None,
+    }
+}
+static CATALOG_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+static CATALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) fn catalog_connect(family: c_int, err: c_int) {
+    if !CATALOG_ACTIVE.load(Ordering::Relaxed) || !matches!(family, libc::AF_INET | libc::AF_INET6) {
+        return;
+    }
+    let attempt = CATALOG_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+    if attempt >= 8 && !attempt.is_power_of_two() {
+        return;
+    }
+    // SAFETY: exec_image publishes the path before starting guest threads.
+    let path = cbuf(unsafe { &*crate::g_exe_path.get() }).to_bytes();
+    if let Some(label) = catalog_program(path) {
+        logf!(
+            "ikernel: catalog %s connect #%u IPv%d initial Darwin errno=%d",
+            label.as_ptr(),
+            attempt.wrapping_add(1),
+            if family == libc::AF_INET { 4i32 } else { 6i32 },
+            err
+        );
+    }
+}
+
 fn is_program_base(path: &[u8], target: &[u8]) -> bool {
     let base = path.iter().rposition(|&b| b == b'/').map_or(path, |i| &path[i + 1..]);
     base == target
@@ -1042,6 +1079,12 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
         }
         log_program(base_cstr);
     }
+    let catalog = catalog_program(path_cstr.to_bytes()).filter(|_| tablet_runtime());
+    CATALOG_ACTIVE.store(catalog.is_some(), Ordering::Relaxed);
+    CATALOG_ATTEMPTS.store(0, Ordering::Relaxed);
+    if let Some(label) = catalog {
+        logf!("ikernel: catalog %s start", label.as_ptr());
+    }
     apply_ui_sched_tier(path_cstr.to_bytes());
 
     // SAFETY: fcntl(0, F_GETFD) has no preconditions.
@@ -1153,6 +1196,17 @@ pub fn on_exit(status: c_int) {
         let s = self_ptr();
         ((*s).pid, (*s).task, (*s).path.as_ptr())
     };
+    if CATALOG_ACTIVE.load(Ordering::Relaxed) {
+        // SAFETY: the current process keeps its executable path until exit.
+        if let Some(label) = catalog_program(cbuf(unsafe { &*crate::g_exe_path.get() }).to_bytes()) {
+            logf!(
+                "ikernel: catalog %s exit status=%#x connections=%u",
+                label.as_ptr(),
+                status,
+                CATALOG_ATTEMPTS.load(Ordering::Relaxed)
+            );
+        }
+    }
     if pid == 1 || log_on(Log::kLoad) {
         logf!("ikernel: pid %d (%s) exits, status %#x", pid, path_ptr, status);
     }
@@ -3459,6 +3513,14 @@ mod tests {
         assert_eq!(pressure_tier(widget, false, false), Some(0));
         assert_eq!([12, 11, 10, 9, 6, 5].map(|p| shed_budget(p, true)), [0, 2, 2, 8, 8, 16]);
         assert_eq!(shed_budget(11, false), 8);
+    }
+
+    #[test]
+    fn catalog_diagnostics_only_report_exact_program_names() {
+        assert_eq!(catalog_program(b"/Applications/AppStore.app/AppStore"), Some(c"AppStore"));
+        assert_eq!(catalog_program(b"/usr/libexec/jetpackassetd"), Some(c"jetpackassetd"));
+        assert_eq!(catalog_program(b"/Applications/AppStore.app/AppStoreSettingsAppIntents"), None);
+        assert_eq!(catalog_program(b"/usr/libexec/other"), None);
     }
 
     #[test]

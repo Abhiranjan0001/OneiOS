@@ -2016,11 +2016,16 @@ impl SessionShared {
     }
 }
 
+const HEVC_MAIN_AUTO: &str = "HEVC_Main_AutoLevel";
+const HEVC_MAIN10_AUTO: &str = "HEVC_Main10_AutoLevel";
+const PROFILE_KEY: &str = "ProfileLevel";
 const VIDEO_KEYS: [&str; 4] =
     ["MaxKeyFrameInterval", "MaxKeyFrameIntervalDuration", "ExpectedFrameRate", "AverageBitRate"];
 
 #[derive(Default, Clone, Copy, PartialEq)]
 struct VideoControls {
+    // None lets the source surface choose, Some(false) requires NV12 Main.
+    main10: Option<bool>,
     gop: u32,
     seconds: f64,
     fps: u32,
@@ -2041,6 +2046,14 @@ impl VideoControls {
         (self.bitrate, frames.min(timed), self.fps)
     }
     fn set(&mut self, key: &str, v: &plist::Value) -> Result<(), i32> {
+        if key == PROFILE_KEY {
+            self.main10 = Some(match v.as_string() {
+                Some(HEVC_MAIN_AUTO) => false,
+                Some(HEVC_MAIN10_AUTO) => true,
+                _ => return Err(VT_PROPERTY_NOT_SUPPORTED),
+            });
+            return Ok(());
+        }
         if !VIDEO_KEYS.contains(&key) {
             return Ok(());
         }
@@ -2077,7 +2090,7 @@ impl VideoControls {
                 }
             }
         } else if let Some(key) = find_param(msg, cc(b",key")).and_then(|p| parse_plist_string(p.value)) {
-            if VIDEO_KEYS.contains(&key.as_str()) {
+            if key == PROFILE_KEY || VIDEO_KEYS.contains(&key.as_str()) {
                 let val = find_param(msg, cc(b",val")).ok_or(VT_PARAMETER_ERR)?;
                 self.set(&key, &parse(val.value)?)?;
             }
@@ -3518,6 +3531,9 @@ impl Client {
             Ok(v) => v,
             Err(e) => return e,
         };
+        if controls.main10.is_some() && !is_hevc(s.codec) {
+            return VT_PROPERTY_NOT_SUPPORTED;
+        }
         if s.submitted && controls != s.controls {
             // Never restart a live stream and lose its pending samples.
             if (VideoControls { bitrate: controls.bitrate, ..s.controls }) != controls || controls.bitrate == 0 {
@@ -3527,6 +3543,13 @@ impl Client {
                 return VT_MALFUNCTION;
             }
             s.opened_controls = controls;
+        }
+        if controls.main10 != s.controls.main10 {
+            host_bridge::log_line(if controls.main10 == Some(true) {
+                "HEVC profile requested: Main10 auto"
+            } else {
+                "HEVC profile requested: Main auto"
+            });
         }
         s.controls = controls;
         0
@@ -3549,6 +3572,15 @@ impl Client {
             let number = p.string("Number");
             let writable = p.string("ReadWrite");
             let numeric = p.dict(&[(k_pt, number), (k_rw, writable)]);
+            if self.sessions.get(&h.uuid).is_some_and(|s| s.encoder && !s.tiles && is_hevc(s.codec)) {
+                let ty = p.string("String");
+                let list = p.string("SupportedValueList");
+                let main = p.string(HEVC_MAIN_AUTO);
+                let main10 = p.string(HEVC_MAIN10_AUTO);
+                let values = p.array(&[main, main10]);
+                let desc = p.dict(&[(k_pt, ty), (k_rw, writable), (list, values)]);
+                entries.push((p.string(PROFILE_KEY), desc));
+            }
             for key in VIDEO_KEYS {
                 entries.push((p.string(key), numeric));
             }
@@ -3564,13 +3596,26 @@ impl Client {
         let expected =
             if encoder { "UsingHardwareAcceleratedVideoEncoder" } else { "UsingHardwareAcceleratedVideoDecoder" };
         let key_name = find_param(msg, cc(b",key")).and_then(|p| parse_plist_string(p.value));
-        if let Some(key) = key_name.as_deref().filter(|key| encoder && VIDEO_KEYS.contains(key)) {
+        if let Some(key) =
+            key_name.as_deref().filter(|key| encoder && (*key == PROFILE_KEY || VIDEO_KEYS.contains(key)))
+        {
             let Some(session) = self.sessions.get(&h.uuid).filter(|s| s.encoder) else {
                 self.reply_status(h, VT_INVALID_SESSION);
                 return;
             };
             let c = session.controls;
             let value = match key {
+                PROFILE_KEY if is_hevc(session.codec) && !session.tiles => {
+                    plist::Value::from(if c.main10.unwrap_or(session.ten_bit) {
+                        HEVC_MAIN10_AUTO
+                    } else {
+                        HEVC_MAIN_AUTO
+                    })
+                }
+                PROFILE_KEY => {
+                    self.reply_status(h, VT_PROPERTY_NOT_SUPPORTED);
+                    return;
+                }
                 "MaxKeyFrameInterval" => plist::Value::from(c.gop),
                 "MaxKeyFrameIntervalDuration" => plist::Value::from(c.seconds),
                 "ExpectedFrameRate" => plist::Value::from(c.fps),
@@ -3917,7 +3962,12 @@ impl Client {
             if sample_bytes == 0 && (fmt != PIXEL_FORMAT_BGRA || s.output_sample_bytes != 1) {
                 return VT_PARAMETER_ERR;
             }
-            let ten_bit = sample_bytes == 2 || s.ten_bit;
+            let ten_bit = sample_bytes == 2;
+            if s.controls.main10.is_some_and(|requested| requested != ten_bit) {
+                // Do not label an 8-bit stream Main10 or silently truncate P010.
+                return VT_UNSUPPORTED_FORMAT;
+            }
+            let ten_bit = ten_bit || s.ten_bit;
             (s.width, s.height, ten_bit, ten_bit != s.ten_bit || s.opened_controls != s.controls)
         };
         // AVAssetWriter sets properties after esta. Apply the whole batch
@@ -4774,6 +4824,26 @@ mod tests {
     }
 
     #[test]
+    fn replaykit_profile_round_trip_and_unsupported_profile() {
+        let mut controls = VideoControls::default();
+        for (name, ten) in [(HEVC_MAIN_AUTO, false), (HEVC_MAIN10_AUTO, true)] {
+            let mut p = Plist::default();
+            let key = p.string(PROFILE_KEY);
+            let val = p.string(name);
+            let mut set = VtWriter::new(cc(b"eset"), FLAG_REQUEST, &[1; 16], 1);
+            set.plist(cc(b",key"), &p, key);
+            set.plist(cc(b",val"), &p, val);
+            controls = controls.updated(&set.into_bytes(), false).unwrap();
+            assert_eq!(controls.main10, Some(ten));
+        }
+        assert_eq!(
+            controls.set(PROFILE_KEY, &plist::Value::from("H264_High_AutoLevel")),
+            Err(VT_PROPERTY_NOT_SUPPORTED)
+        );
+        assert_eq!(controls.main10, Some(true));
+    }
+
+    #[test]
     fn video_control_batch_is_atomic_and_tiles_are_unchanged() {
         let mut p = Plist::default();
         let items = [
@@ -4833,6 +4903,21 @@ mod tests {
         send_guest_msg(handle, send_addr, &VtWriter::new(cc(b"jcap"), FLAG_REQUEST, &uuid, 2).into_bytes(), &[]);
         let r_jcap = dequeue_guest(queue_addr);
         assert_eq!(param_s32(&r_jcap, cc(b",err")), Some(VT_NO_ENCODER));
+
+        // Validate the HEVC descriptor used by AVAssetWriter before it creates a writer.
+        let hevc_uuid = [0x58u8; 16];
+        let mut create = VtWriter::new(cc(b"+enc"), FLAG_REQUEST, &hevc_uuid, 40);
+        create.s32(cc(b",cod"), cc(b"hvc1") as i32);
+        send_guest_msg(handle, send_addr, &create.into_bytes(), &[]);
+        let _ = dequeue_guest(queue_addr);
+        send_guest_msg(handle, send_addr, &VtWriter::new(cc(b"esup"), FLAG_REQUEST, &hevc_uuid, 41).into_bytes(), &[]);
+        let reply = dequeue_guest(queue_addr);
+        let props =
+            plist::Value::from_reader(std::io::Cursor::new(find_param(&reply, cc(b",sup")).unwrap().value)).unwrap();
+        let desc = props.as_dictionary().unwrap()[PROFILE_KEY].as_dictionary().unwrap();
+        assert_eq!(desc["PropertyType"].as_string(), Some("String"));
+        assert_eq!(desc["SupportedValueList"].as_array().unwrap()[0].as_string(), Some(HEVC_MAIN_AUTO));
+        send_guest_msg(handle, send_addr, &VtWriter::new(cc(b"-enc"), FLAG_REQUEST, &hevc_uuid, 42).into_bytes(), &[]);
 
         // `+enc` -> `esta` (128x128) -> `Epba` + `esta` reply 0.
         let mut w_add = VtWriter::new(cc(b"+enc"), FLAG_REQUEST, &uuid, 3);

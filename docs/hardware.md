@@ -5954,3 +5954,7 @@ immediate. Sixteen bridge and four native brightness tests passed.
 ### SM-X710 iKernel camera trial
 
 The optional J820 trial uses the native ISP provider with the host camera socket. See the [installation, rollback and hardware checks](tab-s9.md#native-camera-trial-on-09913-tabs9ikernel). The [previous runtime](https://github.com/Abhiranjan0001/OneiOS/commit/49d70ae5) only installed audio and DNS from the services bundle.
+
+### SM-X710 HEVC recording
+
+The [0.99.14 test](tab-s9.md#recording-and-catalog-test-on-09914-tabs9ikernel) adds HEVC profile negotiation and sampled catalog connection diagnostics to the [previous build](https://github.com/Abhiranjan0001/OneiOS/commit/e7c025a8). Screen recording, layout, responsiveness and catalog loading still need device verification.

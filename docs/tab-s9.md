@@ -135,6 +135,12 @@ The return log shows whether the watcher saw the request, stopped xnuhost, and r
 
 Keep the hosted image staged for the app preflight. Native mode uses its own root and DRM takeover. The [0.99.7 build](https://github.com/Abhiranjan0001/OneiOS/commit/56cc4fbd) reached SpringBoard on the SM-X710 with Reims presentation and an in-place volume-key return. Audio, Safari and Home Screen rendering had problems. Back up the tablet first. Android takeover is preselected on SM-X710. XNU allows you to uncheck it. Native iKernel always uses takeover and needs the prepared root before switching.
 
+### Recording and catalog test on 0.99.14-tabs9ikernel
+
+The 0.99.12 hardware log confirmed the J820 scale and MobileGestalt refresh. The user still observed visual problems. The session had 22 queue-to-host delays above 33 ms and five display waits above 50 ms. Both failed presentations were logged after the stop request. Avoid using the successful presentation count as a measure of smoothness.
+
+ReplayKit reached ProfileLevel validation and crashed before encoding a frame. The new HEVC descriptor lists Main and Main10 automatic level selection. The surface format must match the requested depth. Record a short clip and check the saved result. The catalog log records only selected program names, exit status and sampled initial socket errors. A pending nonblocking connection does not establish that TLS or catalog requests succeeded. Compare Wi-Fi join and DHCP events before opening Safari and the App Store in the same session. This update includes the [optional camera trial](https://github.com/Abhiranjan0001/OneiOS/commit/e7c025a8).
+
 ### Native camera trial on 0.99.13-tabs9ikernel
 
 The [0.99.12 runtime](https://github.com/Abhiranjan0001/OneiOS/commit/49d70ae5) carried a hosted H9ISP plug-in. iKernel uses its own signed ISP.mediacapture provider and camera socket. This build includes the provider for an optional test. Normal preflight and service sync leave the camera alone.

@@ -846,8 +846,14 @@ mod ffi {
                     set_open_step(0);
                     return None;
                 }
-                let (color, profile) =
-                    if ten { (COLOR_FORMAT_P010, Some(HEVC_PROFILE_MAIN10)) } else { (COLOR_FORMAT_NV12, None) };
+                let (color, profile) = if ten {
+                    (COLOR_FORMAT_P010, Some(HEVC_PROFILE_MAIN10))
+                } else if codec == MEDIA_PIXFMT_HEVC && params.low_latency {
+                    // Android HEVCProfileMain with automatic level selection for streaming NV12.
+                    (COLOR_FORMAT_NV12, Some(1))
+                } else {
+                    (COLOR_FORMAT_NV12, None)
+                };
                 let f = format(codec, width, height, Some(color), profile);
                 AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_FRAME_RATE, params.fps);
                 // Preserve subsecond GOPs. Rounding up would violate the maximum

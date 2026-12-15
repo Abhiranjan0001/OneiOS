@@ -165,12 +165,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          base=e02ede6a20a2d599499953023e718d7f335e1eaa
+          base=e7c025a8b306439aa1ccbd360434d9dfc0ae75f1
           [ "$GITHUB_REPOSITORY" = Abhiranjan0001/OneiOS ] || exit 0
           git fetch --depth=1 origin "$base" || exit 0
           git diff --quiet "$base" HEAD -- tools/oneios-tool scripts/ios runtime/ikernel-gpuhost/patches/reims-vgpu userland/metal/ikernel-patches/reims-vgpu ':!tools/oneios-tool/crates/oneios-fwprep/src/launchd.rs' ':!tools/oneios-tool/crates/oneios-fwprep/src/tab_s9.rs' || exit 0
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16774039758/zip" > "$RUNNER_TEMP/guest.zip" || exit 0
-          echo "1e08fe444e7de5eb92d8c7f4f34fbef101cad90149d68cfd0c1ec8bd362241b3  $RUNNER_TEMP/guest.zip" | sha256sum -c -
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16853504756/zip" > "$RUNNER_TEMP/guest.zip" || exit 0
+          echo "2e52dfcecc1a7e7ee44e599e1696a4028f3e7b2a649ccf7e9fb8f4b7923edf9b  $RUNNER_TEMP/guest.zip" | sha256sum -c -
           mkdir -p out/native
           unzip -q "$RUNNER_TEMP/guest.zip" -d out/native
           (cd out/native && sha256sum --strict -c reims.sha256)
@@ -207,7 +207,7 @@ jobs:
     timeout-minutes: 75
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: '0.99.13-tabs9ikernel'
+      VERSION: '0.99.14-tabs9ikernel'
       ONEIOS_TAB_S9_GPU: '1'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'

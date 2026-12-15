@@ -2524,6 +2524,7 @@ fn accept_socket(fd: c_int, dst: u64, len: u64) -> Sys {
 
 fn connect_socket(fd: c_int, dst: &mut Address) -> Sys {
     let result = host(unsafe { connect(fd, dst.ptr(), dst.len) });
+    crate::proc::catalog_connect(dst.storage.ss_family as c_int, result.err);
     if result.err == 0 || result.err == d::EINPROGRESS_ {
         kevent::socket_connecting(fd);
     } else {

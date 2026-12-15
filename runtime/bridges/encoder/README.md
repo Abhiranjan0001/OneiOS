@@ -712,3 +712,7 @@ opened nothing; a GOP set after STREAMON is in the `EncoderConfig` the backend i
 once. **Proof on the phone:** `encoder: session N: HEVC WxH on mediacodec-helper: ... [bitrate=B bps, gop=Some(G),
 fps=F, mode=...]` for a session an app or the Camera recorder configured, and its 10 s line's `asked VBR B Mbit/s at F
 fps`.
+
+### SM-X710 HEVC recording
+
+The [0.99.14 test](../../../docs/tab-s9.md#recording-and-catalog-test-on-09914-tabs9ikernel) adds HEVC profile negotiation and sampled catalog connection diagnostics to the [previous build](https://github.com/Abhiranjan0001/OneiOS/commit/e7c025a8). Screen recording, layout, responsiveness and catalog loading still need device verification.

@@ -1086,3 +1086,7 @@ The [Tab S9 update](tab-s9.md#experimental-native-ikernel-on-sm-x710) adds guest
 [Tab S9 0.99.12](tab-s9.md#orientation-test-on-09912-tabs9ikernel) filters brief flat-to-landscape transitions on SM-X710. The [recorder changes](https://github.com/Abhiranjan0001/OneiOS/commit/e6a4c3d3) are included.
 
 [Tab S9 camera trial](tab-s9.md#native-camera-trial-on-09913-tabs9ikernel) adds a signed iKernel provider alongside the [0.99.12 guest services](https://github.com/Abhiranjan0001/OneiOS/commit/49d70ae5). Installation and restoration are explicit offline commands.
+
+### SM-X710 HEVC recording
+
+The [0.99.14 test](tab-s9.md#recording-and-catalog-test-on-09914-tabs9ikernel) adds HEVC profile negotiation and sampled catalog connection diagnostics to the [previous build](https://github.com/Abhiranjan0001/OneiOS/commit/e7c025a8). Screen recording, layout, responsiveness and catalog loading still need device verification.
