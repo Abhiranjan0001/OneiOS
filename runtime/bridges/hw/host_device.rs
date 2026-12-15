@@ -637,6 +637,8 @@ static TABLE: [HostDevice; 21] = [
             "sensors-hz=20",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
+            // [F] 2026-12-15 phone log: core_ctl on CPUs 3-7 refused the 1:1 pins (EINVAL, vCPU 2/5 fell onto A510s); cluster masks: 1.5 -> ~20 guest fps
+            "cpu-pin-core-ctl=0",
             "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
