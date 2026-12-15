@@ -1246,12 +1246,13 @@ pub fn collect_update_items(
         let guest_executable = Path::new(rel).strip_prefix(pack::IKERNEL_GUEST).is_ok_and(|path| {
             pack::ikernel_guest_files().any(|(file, mode)| path == Path::new(file) && mode & 0o111 != 0)
         });
-        let mode =
-            if rel.starts_with("bin/") || rel == "lib/guest/reims-graphics.bundle/reims-graphics" || guest_executable {
-                "0755"
-            } else {
-                "0644"
-            };
+        // Match the runtime package on update and rollback, even when the
+        // local input is a private (0600) copy from phone ikernel backup.
+        let gpu_executable = matches!(
+            rel,
+            "lib/guest/reims-graphics.bundle/reims-graphics" | "lib/libreims_vgpu.so" | "lib/libvulkan_freedreno.so"
+        );
+        let mode = if rel.starts_with("bin/") || gpu_executable || guest_executable { "0755" } else { "0644" };
         items.push(UpdateItem {
             local: local.to_path_buf(),
             rel: rel.to_string(),
@@ -3719,6 +3720,9 @@ mod tests {
             &[
                 format!("lib/guest/reims-graphics.bundle/reims-graphics={}", gh.display()),
                 format!("lib/guest/reims-graphics.build.json={}", reg.display()),
+                format!("lib/libreims_vgpu.so={}", gh.display()),
+                format!("lib/libvulkan_freedreno.so={}", gh.display()),
+                format!("lib/LICENSES.ikernel-gpu.txt={}", reg.display()),
                 format!("lib/guest/ikernel/24B156/System/Library/MediaCapture/ISP.mediacapture={}", gh.display()),
                 format!(
                     "lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist={}",
@@ -3733,7 +3737,10 @@ mod tests {
         assert_eq!(bundle[0].mode, "0755");
         assert_eq!(bundle[1].mode, "0644");
         assert_eq!(bundle[2].mode, "0755");
-        assert_eq!(bundle[3].mode, "0644");
+        assert_eq!(bundle[3].mode, "0755");
+        assert_eq!(bundle[4].mode, "0644");
+        assert_eq!(bundle[5].mode, "0755");
+        assert_eq!(bundle[6].mode, "0644");
         assert!(dns_payload(&gh).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }

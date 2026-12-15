@@ -2686,6 +2686,13 @@ updates ISP.mediacapture with the V54 profile. `--ultra-island` checks the Galax
 and 24B156 cache UUID. Pass the entire app directory with `--oneios-app`. Other supported inputs
 are `--devicetree FILE`, `--audio-driver DIR` and `--gpsd FILE`.
 
+Before a native GPU update, run `phone ikernel backup --out NEW_DIR`. Its private
+manifest includes the installed compiler, Vulkan shim, loader hooks, Turnip driver,
+notices, bundle plist, build record, both Reims binaries, library and Rust GPU host.
+Compare the saved files against `phone sums` before updating. Keep them together for rollback.
+`phone ikernel update --runtime-file REL=PATH` installs the Reims and Turnip libraries
+with the package's mode 0755 even when the local input is a private backup.
+
 For runtime updates, `phone ikernel update` accepts `--ikernel FILE`, `--xnuhost FILE`,
 `--gpuhost FILE` and repeatable `--runtime-file REL=PATH` relative to `runtime/`.
 The runtime Reims executable at `lib/guest/reims-graphics.bundle/reims-graphics` retains mode

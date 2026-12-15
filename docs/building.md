@@ -1082,8 +1082,12 @@ $T phone ikernel backup --out out/private/before-v54
 
 On macOS use `shasum -a 256 -c SHA256SUMS` for the local check. The `backup` command checks
 the phone's hashes before and after transfer. Only a complete backup gets
-`SHA256SUMS`. It saves up to 22 installed files covering the runtime executables for iKernel, `ikernel-gpuhost`,
-xnuhost, audio, `oneios-camera` and `camctl`, the native `libreims_vgpu.so`, the guest audio driver and plist, both Reims copies and the build record, the V54 camera profile and provider,
+`SHA256SUMS`. The updater uses the packaged mode 0755 for `lib/libreims_vgpu.so` and
+`lib/libvulkan_freedreno.so` on both update and rollback. The backup includes up to 31
+installed files covering the runtime executables for iKernel,
+`ikernel-gpuhost`, xnuhost, audio, `oneios-camera` and `camctl`, the Reims library and compiler,
+Vulkan shim, hooks, Turnip driver and notices, both Reims executables, the runtime bundle plist
+and build record, the guest audio driver and plist, the V54 camera profile and provider,
 launchd cache and overrides, DNS helper, Island dylib and companion files. Keep this subset private.
 Save other files you plan to replace separately, including any custom registry.
 The backup omits guest user data and has no automatic restore command.

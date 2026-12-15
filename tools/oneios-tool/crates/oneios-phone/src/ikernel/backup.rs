@@ -13,6 +13,15 @@ const PARTS: &[&str] = &[
     "runtime/bin/ikernel",
     "runtime/bin/ikernel-gpuhost",
     VGPU,
+    "runtime/bin/reims-vgpu-compile",
+    "runtime/bin/libidroid_vulkan.so",
+    "runtime/bin/libfile_redirect_hook.so",
+    "runtime/bin/libgsl_alloc_hook.so",
+    "runtime/bin/libhook_impl.so",
+    "runtime/bin/libmain_hook.so",
+    "runtime/lib/libvulkan_freedreno.so",
+    "runtime/lib/LICENSES.ikernel-gpu.txt",
+    "runtime/lib/guest/reims-graphics.bundle/Info.plist",
     "runtime/bin/xnuhost",
     "runtime/bin/oneios-audio",
     "runtime/bin/oneios-camera",
@@ -68,7 +77,11 @@ pub(super) fn run(adb: &Adb, out: &Path) -> Result<()> {
         fs::create_dir_all(file.parent().unwrap())?;
         let mut dest = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&file)?;
         let mut child = adb.exec_out(&adb.root_cmd(&format!("cat {STAGE}/{rel}")))?;
-        let limit = if rel == VGPU { 256 << 20 } else { MAX };
+        let limit = if matches!(rel, VGPU | "runtime/lib/libvulkan_freedreno.so" | "runtime/bin/reims-vgpu-compile") {
+            256 << 20
+        } else {
+            MAX
+        };
         let n = io::copy(&mut child.stdout.take().context("missing adb output")?.take(limit + 1), &mut dest);
         let status = child.wait()?;
         ensure!(n? <= limit && status.success() && sha256_file_local(&file)? == sha, "backup failed for {rel}");
@@ -94,6 +107,15 @@ mod tests {
         assert!(script.contains("runtime/bin/camctl"));
         assert!(script.contains("runtime/bin/ikernel-gpuhost"));
         assert!(script.contains(VGPU));
+        for file in [
+            "runtime/bin/reims-vgpu-compile",
+            "runtime/bin/libidroid_vulkan.so",
+            "runtime/lib/libvulkan_freedreno.so",
+            "runtime/lib/LICENSES.ikernel-gpu.txt",
+            "runtime/lib/guest/reims-graphics.bundle/Info.plist",
+        ] {
+            assert!(PARTS.contains(&file));
+        }
         assert!(script.find("pidof").unwrap() < script.find("sha256sum").unwrap());
         for p in PARTS {
             assert!(p.starts_with("runtime/") || p.starts_with("ikernel-root/"));
