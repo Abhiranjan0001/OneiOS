@@ -17,7 +17,11 @@ implementing enumeration together with them.
 `cargo test --locked --manifest-path runtime/ikernel/Cargo.toml -- --test-threads=1`
 passed 374 unit tests and six root checks, with five ignored. This includes
 malformed requests and a query before and after removing a local mapping.
-The fix has not been booted. Stage the rebuilt `bin/ikernel`, repeat the
-rapid app and Control Center benchmarks, and compare the fault count in the
-native guest log alongside SwapEnd and KMS intervals. No speedup has been
-measured for this change.
+
+On 15 December 2026 the SM-S928B booted the [published package](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.92)
+with [selector 58](https://github.com/akshaynexus/OneiOS/commit/3b818b87).
+The two current native traces contained 288,816 decoded entries through
+Home and two Control Center cycles. None matched the earlier query fault.
+The captures differ in duration and workload, so this verifies the absence
+of the fault in this run without establishing a speedup.
+See [display intervals and temperatures](../gpu.md#s24-ultra-release-check-on-15-december-2026).

@@ -45,7 +45,9 @@ each PSI notification. This keeps the headroom check independent of heap
 allocation. Missing or incomplete fields skip the purge. Without permission
 to arm PSI, Turnip's independent compile-time reclaim remains available.
 
-The worker change passed host tests and an Android compile check only.
+The worker passed host tests and an Android compile check. The SM-S928B
+boot of 0.1.92 logged `memory pressure: PSI reclaim armed`. That line
+confirms registration. No forced out-of-memory test was performed.
 On the S25 Ultra, verify `memory pressure: PSI reclaim armed`, repeat the
 Settings launch and close, and check for continued successful presents
 without allocation failures. This change has not been shown to resolve #324.
