@@ -95,6 +95,33 @@ fn frameworks(names: impl IntoIterator<Item = &'static str>) -> Vec<String> {
     names.into_iter().flat_map(|name| ["-framework".to_owned(), name.to_owned()]).collect()
 }
 
+// With the xtool SDK, embed the original MSL and ask the guest's Metal
+// compiler for the library. Keep the offline path for IOS_METALLIB and xcrun.
+fn runtime_shader_test(src: &Path, cache: &Path, name: &str) -> Result<PathBuf> {
+    let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let size = if name == "metalblur" { "lib_size" } else { "size" };
+    let data = format!("dispatch_data_create(lib, {size}, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT)");
+    let (input, argument) = if name == "metaltri" {
+        (replace_once(&raw, &format!("dispatch_data_t data = {data};"), "", name)?, "data")
+    } else {
+        (raw, data.as_str())
+    };
+    let input = replace_once(&input, "\"__metallib\"", "\"__oneios_msl\"", name)?;
+    let output = replace_once(
+        &input,
+        &format!("newLibraryWithData:{argument}"),
+        &format!("newLibraryWithSource:[[NSString alloc] initWithBytes:lib length:{size} encoding:NSUTF8StringEncoding] options:nil"),
+        name,
+    )?;
+    let dir = cache.join("guest/shaders");
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dest = dir.join(format!("{name}.m"));
+    if fs::read_to_string(&dest).ok().as_ref() != Some(&output) {
+        fs::write(&dest, output).map_err(|e| format!("{}: {e}", dest.display()))?;
+    }
+    Ok(dest)
+}
+
 fn require_file(path: &Path) -> Result<PathBuf> {
     if !path.is_file() {
         return Err(format!("missing required iDroid guest source {}", path.display()));
@@ -2507,9 +2534,19 @@ pub(crate) fn plan_units(
                     if matches!(name.as_str(), "clockcheck" | "aiocheck") {
                         return Err(format!("upstream {name} conflicts with the native guest test"));
                     }
-                    let Some(extra) = test_extra_flags(&name, metallib) else {
-                        skipped.push(name);
-                        continue;
+                    let mut extra_inputs = Vec::new();
+                    let (src, extra) = if let Some(flags) = test_extra_flags(&name, metallib) {
+                        (src, flags)
+                    } else {
+                        let shader = idroid_src.join("tests/guest/metaltri.metal");
+                        if !shader.is_file() {
+                            skipped.push(name);
+                            continue;
+                        }
+                        let mut flags = frameworks(["Metal", "IOSurface"]);
+                        flags.push(format!("-Wl,-sectcreate,__DATA,__oneios_msl,{}", shader.display()));
+                        extra_inputs.push(shader);
+                        (runtime_shader_test(&src, cache, &name)?, flags)
                     };
                     let mut flags: Vec<String> =
                         ["-O1", "-g", "-fobjc-arc", "-framework", "Foundation", "-framework", "IOKit"]
@@ -2518,7 +2555,6 @@ pub(crate) fn plan_units(
                             .collect();
                     flags.extend(extra);
                     flags.push("-lsqlite3".into());
-                    let mut extra_inputs = Vec::new();
                     if name == "bootfixes" {
                         // The iOS 27 libSystem stubs export both calls. SDK 26.5 lacks the
                         // declarations and Darwin 27's O_CLOFORK (also in iDroid kernel/darwin.h).
@@ -2985,7 +3021,7 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         plan_units(&ctx.root, &idroid_src, &ctx.cache, &parts, &ios_min, metallib.as_deref(), ctx.fwprep_ref)?;
     if !skipped.is_empty() {
         eprintln!(
-            "build ikernel: guest: skipping {} (Metal shader compilation needs macOS Xcode or IOS_METALLIB=FILE)",
+            "build ikernel: guest: skipping {} (missing tests/guest/metaltri.metal and IOS_METALLIB)",
             skipped.join(", ")
         );
     }
@@ -3451,7 +3487,9 @@ int main(void) {
             ("tests/guest/motionattitude.m", "#import \"../../guest/panel/Motion.m\"\n"),
             ("tests/guest/surfaceport.c", "int main(void) { return 0; }\n"),
             ("tests/guest/installtxn.m", "int main(void) { return 0; }\n"),
-            ("tests/guest/metaltri.m", "int main(void) { return 0; }\n"),
+            ("tests/guest/metaltri.m", r#"getsectiondata(h,"__DATA","__metallib",&size);
+dispatch_data_t data = dispatch_data_create(lib, size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+[device newLibraryWithData:data error:&error];"#),
             ("tests/guest/metaltri.metal", "kernel void k() {}\n"),
             ("tests/abi/abi.h", "// abi\n"),
             ("tests/abi/deadname.c", "int main(void) { return 0; }\n"),
@@ -3562,9 +3600,14 @@ int main(void) {
 
         let cache = dir.join("cache");
         let (units, skipped) = plan_units(&dir, &dir, &cache, &DEFAULT_PARTS, "27.0", None, false).unwrap();
-        assert_eq!(skipped, ["metaltri"]);
+        assert!(skipped.is_empty());
 
         let by_key = |k: &str| units.iter().find(|u| u.cache_key == k).unwrap();
+        let shader = by_key("test-metaltri");
+        let patched = fs::read_to_string(&shader.sources[0]).unwrap();
+        assert!(patched.contains("newLibraryWithSource:") && !patched.contains("dispatch_data_create"));
+        assert!(shader.flags.iter().any(|s| s.contains("__DATA,__oneios_msl,")));
+        assert_eq!(shader.extra_inputs, [dir.join("tests/guest/metaltri.metal")]);
 
         let bench = by_key("netbench");
         assert_eq!(bench.dest_rel, Path::new("bench/netbench-ios"));

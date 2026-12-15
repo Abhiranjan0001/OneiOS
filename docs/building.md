@@ -551,9 +551,15 @@ oneios-tool build ikernel ref [--src DIR]                        # C++ reference
 | `rust` | Rust `runtime/ikernel` (`aarch64-linux-android`, static) | `bin/ikernel` |
 | `gpuhost` | Rust `runtime/ikernel-gpuhost` (`aarch64-linux-android`) | `bin/ikernel-gpuhost` |
 | `fwprep` | Standalone GPL-3.0-or-later `fwprep` from `tools/oneios-tool/crates/oneios-fwprep` (or iDroid's Go `tools/fwprep` with `--fwprep-ref`) | `bin/fwprep`, `host/fwprep` |
-| `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,oneios-app,installer,tests,netbench` with `--guest-parts`. Omitting the option selects all ten. Four Metal tests require `IOS_METALLIB` or Xcode. | Signed guest files under `guest/` in root layout, benchmark pair under `bench/` |
+| `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,oneios-app,installer,tests,netbench` with `--guest-parts`. Omitting the option selects all ten. Linux uses the xtool SDK and embeds source for four Metal tests. | Signed guest files under `guest/` in root layout, benchmark pair under `bench/` |
 | `gpu` | Pinned `metal2vulkan` at `a8ff25327` with the OneiOS Android port, plus `reims-vgpu`, `libadrenotools`, and Mesa Turnip from iDroid's `gpu/sources.lock` + `gpu/patches` (pure Rust rewrite and notice collection; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle` |
 | `ref` | iDroid's C++ `ikernel` at the pinned commit (`IDROID_COMMIT`, NDK API 33 CMake + Ninja; stale CMake caches reset automatically when switching `--src`) | `bin/ikernel-ref` |
+
+On Linux, `metaltri`, `metalsurf`, `metalfetch` and `metalblur` carry the pinned
+`metaltri.metal` source in `__DATA,__oneios_msl`. The guest compiles it with Metal when
+the test runs. Xcode is unnecessary for this build. Set `IOS_METALLIB=FILE` to use
+an offline library instead. macOS retains the `xcrun` build. These tests need a
+GPU-backed guest to run. The stopped-root kernel checks below do not start the GPU.
 
 The default Rust fwprep and `guest --guest-parts dns` work together. Stock mDNSResponder owns
 the DNS-SD socket and Mach listener. The guest helper publishes DNS through configd and forwards

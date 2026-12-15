@@ -1,5 +1,11 @@
 # Releases
 
+## Unreleased native runtime
+
+- **Linux guest build.** With the xtool SDK, the [four Metal tests](gpu.md#native-guest-graphics-backports)
+  now build and sign without Xcode by embedding shader source for guest compilation.
+  These binaries were verified on the host only.
+
 ## Unreleased reporting changes
 
 - [OneOS app](https://github.com/akshaynexus/OneOS/commit/2f859b5b) streams verified private ZIP uploads.

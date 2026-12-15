@@ -3115,6 +3115,13 @@ the display connection and the separately pinned renderer in place.
 IOSurface now supports cross-process keyed values, protects pending lookups
 from concurrent release and normalizes linear `&20h` to `2C0h` (RG16Float).
 
+With an xtool SDK and no offline Metal compiler, `oneios-tool build ikernel guest`
+embeds the pinned shader source in `metaltri`, `metalsurf`, `metalblur` and
+`metalfetch`. The tests call `newLibraryWithSource:options:error:` at runtime.
+The [build options](building.md#native-runtime-build-ikernel-and-phone-ikernel)
+still accept `IOS_METALLIB`. The S24 Ultra boot exercised the installed renderer.
+Only the host build and embedded bytes were verified for these four tests.
+
 ### Native Android GPU port, 15 December 2026
 
 The iKernel GPU build pins [Metal2Vulkan a8ff25327](https://github.com/steelbrain/metal2vulkan/commit/a8ff253277bad736023ab2a0365fe148d4fb28c9).

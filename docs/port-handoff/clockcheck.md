@@ -99,8 +99,8 @@ On Linux, 13 guest builder tests, four phone command tests and 11 selected
 iKernel clock, TimeSync and sysctl tests passed. All 67 generated programs
 passed signature and import checks with SDK 26.5 and iOS 27 stubs, including
 `clockcheck` (39 imports), `bootfixes` (82) and `timebase` (10).
-The build skipped four Metal shader tests that require macOS Xcode or
-`IOS_METALLIB=FILE`.
+That build skipped four Metal tests. The [current Linux builder](../building.md#native-runtime-build-ikernel-and-phone-ikernel)
+uses the xtool SDK and embeds their shader source.
 
 On the S24 Ultra with One UI active, the previous native iKernel failed
 the distinct clock port check with `clockcheck fail check=clock_ports code=0`.

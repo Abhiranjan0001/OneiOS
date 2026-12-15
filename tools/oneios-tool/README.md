@@ -4849,6 +4849,10 @@ read stops the update. A concurrent preference change skips that file
 instead of overwriting it. See [camera deployment](../../docs/building.md#updating-native-v54-camera-support).
 
 ### Native Metal source selection
+For `build ikernel guest --guest-parts tests` the Linux xtool SDK builds
+`metaltri`, `metalsurf`, `metalblur` and `metalfetch` with embedded MSL for runtime
+compilation by guest Metal. `IOS_METALLIB=FILE` supplies a prebuilt library instead.
+
 
 `oneios-tool build ikernel gpu --gpu-parts lib` builds the Android library and
 compiler with Metal2Vulkan `a8ff25327`. The builder applies the selected
