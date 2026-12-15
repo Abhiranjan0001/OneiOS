@@ -8,6 +8,8 @@
 # A directory that already exists is never changed (-l says "differs" when it is not at the pin).
 # REF_DIR=... puts the clones in another folder. Each fetch is a shallow fetch of the pinned commit; if the
 # server refuses it, a shallow fetch of the branch. Source only: no firmware, no Apple files, no release assets.
+# iDroid is a tracked submodule outside these tables. See docs/references.md for the checkout commands.
+# Its gitlink and oneios-tool IDROID_COMMIT select c5efe1f5. The GPU lock stays at 3bf37771.
 set -eu
 REPO=$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/../.." && pwd))
 DEST=${REF_DIR:-$REPO/external}

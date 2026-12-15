@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! `oneios-tool build ikernel gpu`: builds the pinned iDroid GPU stack from iDroid's `gpu/sources.lock`
-//! and `gpu/patches` (docs/port-handoff/gpu-patches.md):
+//! `oneios-tool build ikernel gpu`: builds the independently pinned iDroid GPU stack from
+//! `IDROID_GPU_COMMIT`'s `gpu/sources.lock` and `gpu/patches` (docs/port-handoff/gpu-patches.md):
 //!
 //! - `sources`: clones/fetches `reims-vgpu`, `metal2vulkan`, `libadrenotools`, and `mesa` into sibling
 //!   working copies under `out/ikernel-cache/gpu/src` (override with `IDROID_GPU_SRC`), runs the mechanical
@@ -242,7 +242,9 @@ fn prepare_note(name: &str, patch_dir: &Path) -> Result<String> {
     Ok(format!("iDroid: gpu/patches/{name}/prepare.sh ({id})"))
 }
 
-// The iDroid lock and patch series must move together. Only the translator is independently pinned.
+// Keep the lock, Reims patches, C++ host, bundle headers and Vulkan shim together. Newer
+// iDroid (#2242) targets a different Metal runtime and incorporates some of our overlays.
+pub(crate) const IDROID_GPU_COMMIT: &str = "3bf37771725bf09e4e95c1e4a2e5e5575ac6e889";
 const METAL_COMMIT: &str = "a8ff253277bad736023ab2a0365fe148d4fb28c9";
 
 fn source_base(root: &Path, idroid_src: &Path, pin: &SourcePin) -> Result<(SourcePin, PathBuf)> {
@@ -1298,12 +1300,28 @@ pub(crate) fn resolve_parts(requested: &[GpuPart]) -> (Vec<GpuPart>, Vec<&'stati
     (parts, sources)
 }
 
-pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
-    let idroid_src = ctx.source()?;
+fn gpu_source_pins(idroid_src: &Path) -> Result<Vec<SourcePin>> {
     let lock_path = idroid_src.join("gpu/sources.lock");
     let lock_text = fs::read_to_string(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     let pins = parse_sources_lock(&lock_text)?;
+    // Check the whole stack before prepare_source can reset any cached checkout. iDroid
+    // #2130 replaces numeric ordering with a manifest. Sorting those files would silently
+    // change the patch order. Metal uses our own series regardless of the upstream layout.
+    for pin in &pins {
+        let series = idroid_src.join("gpu/patches").join(&pin.name).join("series");
+        if pin.name != "metal2vulkan" && series.is_file() {
+            return Err(format!(
+                "unsupported GPU patch manifest {}: OneiOS overlays require the numbered series from iDroid {IDROID_GPU_COMMIT}. Omit --src for the GPU target or use a compatible source tree.",
+                series.display()
+            ));
+        }
+    }
+    Ok(pins)
+}
 
+pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
+    let idroid_src = ctx.pinned_source(IDROID_GPU_COMMIT)?;
+    let pins = gpu_source_pins(&idroid_src)?;
     let (parts, needed_sources) = resolve_parts(&ctx.gpu_parts);
     let src_root = gpu_src_dir(ctx);
     fs::create_dir_all(&src_root).map_err(|e| format!("{}: {e}", src_root.display()))?;
@@ -1421,6 +1439,24 @@ mod tests {
                 Command::new("git").current_dir(&repo).args(["apply", "--numstat", "--"]).arg(patch).output().unwrap();
             assert!(checked.status.success() && !checked.stdout.is_empty(), "{}", patch.display());
         }
+    }
+
+    #[test]
+    fn gpu_pin_requires_numbered_upstream_patches_except_for_metal() {
+        let root = std::env::temp_dir().join(format!("oneios-gpu-series-{}", std::process::id()));
+        let patches = root.join("gpu/patches");
+        fs::create_dir_all(patches.join("metal2vulkan")).unwrap();
+        fs::create_dir_all(patches.join("reims-vgpu")).unwrap();
+        fs::write(
+            root.join("gpu/sources.lock"),
+            format!("reims-vgpu https://example.org/rvg {IDROID_GPU_COMMIT}\nmetal2vulkan https://example.org/m2v {METAL_COMMIT}\n"),
+        ).unwrap();
+        fs::write(patches.join("metal2vulkan/series"), "metal.patch\n").unwrap();
+        assert_eq!(gpu_source_pins(&root).unwrap().len(), 2);
+        fs::write(patches.join("reims-vgpu/series"), "z.patch\na.patch\n").unwrap();
+        let error = gpu_source_pins(&root).unwrap_err();
+        assert!(error.contains("reims-vgpu/series") && error.contains(IDROID_GPU_COMMIT));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

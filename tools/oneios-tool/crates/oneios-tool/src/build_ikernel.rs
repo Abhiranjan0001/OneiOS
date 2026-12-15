@@ -14,8 +14,8 @@
 //! | `gpuhost` | the Rust port of gpu-host, `runtime/ikernel-gpuhost` | `bin/ikernel-gpuhost` |
 //!
 //! The default is `rust gpuhost`. Explicit `all` selects every target; `--skip T` leaves one out.
-//! The pinned source is read with `git archive` from the first object store that has `IDROID_COMMIT`
-//! (`IDROID_REF`, `out/ref/idroid`, else a one-commit shallow fetch into `out/ikernel-cache/idroid.git`; no
+//! Each pin (reference/guest, GPU) is read with `git archive` from the first matching object store
+//! (`IDROID_REF`, `external/ikernel-oneios`, `out/ref/idroid`, else a shallow fetch into `out/ikernel-cache/idroid.git`; no
 //! working copy's branch or edits count) into `out/ikernel-cache/src/<commit>`; the build caches are in `out/ikernel-cache`. Every step uses all
 //! CPUs (`JOBS` / `--jobs` limit them) and prints the common progress records.
 
@@ -163,7 +163,7 @@ pub(crate) struct Ctx {
     pub gpu_parts: Vec<GpuPart>,
     pub guest_parts: Vec<GuestPart>,
     pub fwprep_ref: bool,
-    source: Mutex<Option<PathBuf>>,
+    unpack: Mutex<()>,
 }
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
@@ -182,24 +182,25 @@ fn jobs() -> Result<usize> {
     }
 }
 
-/// Main iDroid pin (tiann/iDroid, GPL-3.0-or-later). Metal patches have their own pin in metal2vulkan-base/series.
-pub(crate) const IDROID_COMMIT: &str = "3bf37771725bf09e4e95c1e4a2e5e5575ac6e889";
+/// Match the external/ikernel-oneios gitlink. The GPU stack and Metal patches have separate pins.
+pub(crate) const IDROID_COMMIT: &str = "c5efe1f58703263a01c37bf9b2a7309d6f10f957";
 pub(crate) const IDROID_URL: &str = "https://github.com/tiann/iDroid";
 
-/// The git object stores that may hold [`IDROID_COMMIT`], in order: `IDROID_REF` (a clone named by the
-/// environment), the shared read-only reference clone `out/ref/idroid`, the build cache's own fetch.
+/// Prefer an explicit mirror, then the submodule, shared reference clone and the build cache.
 fn object_stores(root: &Path, cache: &Path) -> Vec<PathBuf> {
     let mut stores = Vec::new();
     if let Some(dir) = std::env::var_os("IDROID_REF").filter(|v| !v.is_empty()) {
         stores.push(PathBuf::from(dir));
     }
+    stores.push(root.join("external/ikernel-oneios"));
     stores.push(root.join("out/ref/idroid"));
     stores.push(cache.join("idroid.git"));
     stores
 }
 
 fn has_commit(store: &Path, commit: &str) -> bool {
-    store.exists()
+    // An uninitialized submodule is an empty directory. Don't let git discover the parent repo there.
+    (store.join(".git").exists() || store.join("HEAD").is_file())
         && Command::new("git")
             .arg("-C")
             .arg(store)
@@ -209,12 +210,7 @@ fn has_commit(store: &Path, commit: &str) -> bool {
             .is_ok_and(|s| s.success())
 }
 
-/// The object store with the pinned commit: one that has it, or `out/ikernel-cache/idroid.git` after a shallow
-/// fetch of that one commit from [`IDROID_URL`].
-pub(crate) fn fetch_source(root: &Path, cache: &Path) -> Result<PathBuf> {
-    fetch_revision(root, cache, IDROID_COMMIT)
-}
-
+/// Find the pinned object locally or shallow-fetch that one commit from [`IDROID_URL`].
 pub(crate) fn fetch_revision(root: &Path, cache: &Path, commit: &str) -> Result<PathBuf> {
     if let Some(store) = object_stores(root, cache).into_iter().find(|store| has_commit(store, commit)) {
         return Ok(store);
@@ -272,17 +268,17 @@ impl Ctx {
             gpu_parts,
             guest_parts,
             fwprep_ref,
-            source: Mutex::new(None),
+            unpack: Mutex::new(()),
         }
     }
 
-    /// iDroid's source: `--src`, or the pinned commit unpacked once into the cache (`git archive` from an object
-    /// store, so no working copy's branch or local edits count).
     pub(crate) fn source(&self) -> Result<PathBuf> {
-        let mut held = self.source.lock().unwrap();
-        if let Some(dir) = held.as_ref() {
-            return Ok(dir.clone());
-        }
+        self.pinned_source(IDROID_COMMIT)
+    }
+
+    /// A combined build needs both the current reference and the compatible GPU tree.
+    /// Only an explicit --src selects working files instead of the requested commit.
+    pub(crate) fn pinned_source(&self, commit: &str) -> Result<PathBuf> {
         let dir = match &self.src_override {
             Some(dir) => {
                 if !dir.join("CMakeLists.txt").is_file() || !dir.join("kernel").is_dir() {
@@ -294,10 +290,10 @@ impl Ctx {
                 std::path::absolute(dir).map_err(|e| e.to_string())?
             }
             None => {
-                let commit = IDROID_COMMIT;
+                let _guard = self.unpack.lock().unwrap();
                 let dir = self.cache.join("src").join(&commit[..12]);
-                if !dir.join(".oneios-complete").is_file() {
-                    let store = fetch_source(&self.root, &self.cache)?;
+                if fs::read_to_string(dir.join(".oneios-complete")).as_deref().map(str::trim).ok() != Some(commit) {
+                    let store = fetch_revision(&self.root, &self.cache, commit)?;
                     job::step(&format!("unpack iDroid {}", &commit[..12]));
                     let tmp = dir.with_extension("tmp");
                     let _ = fs::remove_dir_all(&tmp);
@@ -327,7 +323,6 @@ impl Ctx {
                 dir
             }
         };
-        *held = Some(dir.clone());
         Ok(dir)
     }
 }
@@ -790,7 +785,7 @@ fn stage_gpu_stack_from_dir(root: &Path, dir: &Path, out: &Path) -> Result<()> {
             &dest_bundle,
             &dest_record,
             "ios-ikernel",
-            &[format!("iDroid={IDROID_COMMIT}")],
+            &[format!("iDroid={}", crate::build_ikernel_gpu::IDROID_GPU_COMMIT)],
         )
         .map_err(|e| format!("reims-graphics.build.json: {e:#}"))?;
         fs::set_permissions(&dest_record, fs::Permissions::from_mode(0o644))
@@ -1233,8 +1228,67 @@ mod tests {
         let none = std::env::temp_dir().join(format!("oneios-no-idroid-{}", std::process::id()));
         assert!(!has_commit(&none, IDROID_COMMIT));
         let stores = object_stores(Path::new("/repo"), Path::new("/repo/out/ikernel-cache"));
-        assert!(stores
-            .ends_with(&[PathBuf::from("/repo/out/ref/idroid"), PathBuf::from("/repo/out/ikernel-cache/idroid.git")]));
+        assert!(stores.ends_with(&[
+            PathBuf::from("/repo/external/ikernel-oneios"),
+            PathBuf::from("/repo/out/ref/idroid"),
+            PathBuf::from("/repo/out/ikernel-cache/idroid.git"),
+        ]));
+    }
+
+    #[test]
+    fn reference_pin_matches_the_gitlink_even_without_a_submodule_checkout() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        if !root.join(".git").exists() {
+            return; // Source archives have no index.
+        }
+        let index = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "--stage", "--", "external/ikernel-oneios"])
+            .output()
+            .unwrap();
+        assert!(index.status.success());
+        assert_eq!(
+            String::from_utf8(index.stdout).unwrap().trim(),
+            format!("160000 {IDROID_COMMIT} 0\texternal/ikernel-oneios"),
+            "update IDROID_COMMIT and the iDroid submodule pointer together"
+        );
+    }
+
+    #[test]
+    fn combined_build_archives_each_pin_from_the_submodule_without_local_edits() {
+        let root = std::env::temp_dir().join(format!("oneios-idroid-archive-{}", std::process::id()));
+        let repo = root.join("external/ikernel-oneios");
+        fs::create_dir_all(&repo).unwrap();
+        let _cleanup = job::temp(root.clone());
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--quiet", "--separate-git-dir", "../../objects.git"]);
+        let commit = |text: &str| {
+            fs::write(repo.join("version"), text).unwrap();
+            git(&["add", "--", "version"]);
+            git(&["commit", "-qm", text, "--", "version"]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let gpu = commit("gpu");
+        let reference = commit("reference");
+        fs::write(repo.join("version"), "uncommitted").unwrap();
+        let ctx = Ctx::new(&root, root.join("out"), 1, None, vec![], vec![], false);
+        for (pin, expected) in [(&reference, "reference"), (&gpu, "gpu"), (&reference, "reference")] {
+            let source = ctx.pinned_source(pin).unwrap();
+            assert_eq!(fs::read_to_string(source.join("version")).unwrap(), expected);
+        }
+        assert_eq!(fs::read_to_string(repo.join("version")).unwrap(), "uncommitted");
+        assert!(!ctx.cache.join("idroid.git").exists());
     }
 
     #[test]

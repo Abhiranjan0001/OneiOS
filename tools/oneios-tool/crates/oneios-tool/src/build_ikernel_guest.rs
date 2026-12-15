@@ -44,8 +44,12 @@ const DEFAULT_PARTS: [GuestPart; 10] = [
 
 const SHADER_TESTS: [&str; 4] = ["metaltri", "metalsurf", "metalblur", "metalfetch"];
 
-const INSTALLER_HEADERS: [&str; 3] =
-    ["guest/installer/adhoc_sign.h", "guest/installer/install_registration.h", "guest/installer/install_transaction.h"];
+const INSTALLER_HEADERS: [&str; 4] = [
+    "guest/installer/adhoc_sign.h",
+    "guest/installer/install_registration.h",
+    "guest/installer/install_transaction.h",
+    "guest/installer/network_check.h",
+];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct GuestUnit {
@@ -3467,6 +3471,7 @@ int main(void) {
             ("guest/installer/adhoc_sign.h", "// header\n"),
             ("guest/installer/install_registration.h", "// reg\n"),
             ("guest/installer/install_transaction.h", "// txn\n"),
+            ("guest/installer/network_check.h", "// guest network check\n"),
             ("guest/panel/Motion.m", "#import \"Motion.h\"\n"),
             ("guest/panel/Motion.h", "// motion\n"),
             (
@@ -3698,7 +3703,8 @@ dispatch_data_t data = dispatch_data_create(lib, size, NULL, DISPATCH_DATA_DESTR
         assert_eq!(inst.expected_arch, "arm64e");
         assert_eq!(inst.dest_rel, Path::new("guest/usr/libexec/idroid-installd"));
         assert!(inst.entitlements.is_some());
-        assert_eq!(inst.extra_inputs.len(), 3);
+        assert_eq!(inst.extra_inputs.len(), 4);
+        assert!(inst.extra_inputs.contains(&dir.join("guest/installer/network_check.h")));
 
         let location = by_key("test-location");
         let reader = location_reader(location, &dir).unwrap();

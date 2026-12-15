@@ -2,6 +2,8 @@
 
 ## Unreleased native runtime
 
+- **Source selection.** Package notices identify the [iDroid guest revision](https://github.com/tiann/iDroid/commit/c5efe1f58703263a01c37bf9b2a7309d6f10f957)
+  and the [independent GPU lock](port-handoff/gpu-patches.md). The Rust ports remain the packaged binaries.
 - **iKernel.** The [semaphore count](https://github.com/tiann/iDroid/pull/478) and
   [Mach handle lifetime](https://github.com/tiann/iDroid/pull/1748) fixes passed a
   [before and after check](port-handoff/idroid-c5efe1f5.md#phone-verification) on SM-S928B.

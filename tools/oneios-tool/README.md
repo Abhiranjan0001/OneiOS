@@ -4862,11 +4862,22 @@ Existing format choices and the selected lens survive migration. A failed
 read stops the update. A concurrent preference change skips that file
 instead of overwriting it. See [camera deployment](../../docs/building.md#updating-native-v54-camera-support).
 
-### Native Metal source selection
+### Native iDroid and Metal source selection
+
+`oneios-tool build ikernel ref`, `fwprep --fwprep-ref` and the upstream guest helpers
+use [iDroid c5efe1f5](https://github.com/tiann/iDroid/commit/c5efe1f58703263a01c37bf9b2a7309d6f10f957).
 For `build ikernel guest --guest-parts tests` the Linux xtool SDK builds
 `metaltri`, `metalsurf`, `metalblur` and `metalfetch` with embedded MSL for runtime
 compilation by guest Metal. `IOS_METALLIB=FILE` supplies a prebuilt library instead.
 
+The builder looks for each commit in `IDROID_REF`, `external/ikernel-oneios`,
+`out/ref/idroid` and the bare cache under `out/ikernel-cache`. It fetches missing
+revisions and archives the exact commits. For an existing clone, run
+`git submodule sync -- external/ikernel-oneios` followed by
+`git submodule update --init --checkout -- external/ikernel-oneios`.
+Only `--src DIR` uses files from a working tree. Omit it for `build ikernel all`
+so the GPU target selects its compatible [3bf37771 source tree](../../docs/port-handoff/gpu-patches.md).
+The new upstream Reims manifest is rejected before changing any GPU checkout.
 
 `oneios-tool build ikernel gpu --gpu-parts lib` builds the Android library and
 compiler with Metal2Vulkan `a8ff25327`. The builder applies the selected

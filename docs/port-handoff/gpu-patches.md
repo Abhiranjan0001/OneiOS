@@ -6,6 +6,42 @@ and individual patches from [iDroid 4bab8721](https://github.com/tiann/iDroid/tr
 Use the [Android series](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base) for local adaptations
 and [GPU](../gpu.md#native-android-gpu-port-15-december-2026) for the retained overlays.
 
+## GPU compatibility at the December 15 iDroid update
+
+`oneios-tool build ikernel gpu` uses `IDROID_GPU_COMMIT=3bf37771` for the lock,
+numbered patches, C++ host and recorder, Vulkan shim and bundle headers. The
+[new reference](https://github.com/tiann/iDroid/commit/c5efe1f58703263a01c37bf9b2a7309d6f10f957)
+changes Reims to `35ae0d81` and Metal2Vulkan to `13d88d6e`. Its
+[Reims manifest](https://github.com/tiann/iDroid/blob/c5efe1f58703263a01c37bf9b2a7309d6f10f957/gpu/patches/reims-vgpu/series)
+orders 34 patches by name. Applying the files alphabetically changes that order.
+An explicit `--src` with the [new manifest format](https://github.com/tiann/iDroid/pull/2130)
+for Reims or Mesa stops before modifying GPU source checkouts. Omit `--src` for
+the GPU build to use the compatible stack.
+
+For a later paired GPU update, keep each patch separate. Replace local Reims
+0008 with upstream's sync-chunk patch, including its additional Managed-range
+retry fix. Drop the duplicate 0009 shared-event patch. Recheck 0007's thread
+names and 0020's 64-bit block IDs against the new sources. The updated
+[Vulkan shim](https://github.com/tiann/iDroid/pull/1550) also needs
+`vulkan_adapt.c` linked alongside `vulkan_shim.c`. Check the Rust wire layout,
+KMS scanout and Turnip memory behavior before shipping that pair.
+
+Two changes remain relevant to [the Rust host](../../runtime/ikernel-gpuhost/src/host.rs).
+[Peer disconnect notifications](https://github.com/tiann/iDroid/pull/1829)
+can replace repeated 100–200 ms checks during blocked waits.
+[Heap texture size queries](https://github.com/tiann/iDroid/pull/2124)
+can avoid waiting behind control-ring work on cache misses, but require the
+matching Reims C API. The [context-close fix](https://github.com/tiann/iDroid/pull/1989)
+addresses a different teardown order. OneiOS already closes the context before
+releasing its last surface blocks and quarantines a block still refused by the device.
+
+Host verification replayed the 44 Reims and 82 Metal commits after their respective
+prepared bases in a fresh source cache. Both final trees matched the existing builds.
+The [wire comparison](../gpu.md#native-android-gpu-port-15-december-2026) passed against
+the freshly patched Reims headers. The S24 Ultra test retained the installed GPU stack.
+
+## Original source pins
+
 The pins and series below are from iDroid commit [3bf37771](https://github.com/tiann/iDroid/blob/3bf37771725bf09e4e95c1e4a2e5e5575ac6e889/gpu/sources.lock) (58 patches total: 20 `reims-vgpu`, 38 `metal2vulkan`; no `libadrenotools` or `mesa` patches in `gpu/patches/`). File paths are relative to each upstream root. Line counts give insertions and deletions summed across each patch using Git numstat.
 
 | Upstream | Source URL | Commit |

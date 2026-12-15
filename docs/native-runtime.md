@@ -13,8 +13,9 @@ hosted build remains unchanged. It is removed only after the replacement is
 phone-validated with the required hardware features and safe return.
 
 The original [Rust port baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
-predates the [current guest build pin](https://github.com/tiann/iDroid/tree/3bf37771725bf09e4e95c1e4a2e5e5575ac6e889).
-The GPL-3.0 submodule and the Rust guest builder both use `3bf37771`.
+predates the [current guest build pin](https://github.com/tiann/iDroid/tree/c5efe1f58703263a01c37bf9b2a7309d6f10f957).
+The GPL-3.0-or-later submodule, C++ reference and guest builder use `c5efe1f5`.
+The [GPU stack](port-handoff/gpu-patches.md) keeps its own compatible revision.
 The upstream C++ runtime provides a comparison target. A Rust
 translation or other derivative of that implementation belongs in a
 separately licensed GPL project and runs as an independent executable.
@@ -24,9 +25,9 @@ A submodule or a process boundary alone does not settle distribution terms.
 Before distributing a combined build, verify the licensing arrangement and
 provide the applicable corresponding source, notices, and build materials.
 
-The reference checkout is explicit: `git submodule update --init --checkout -- external/ikernel-oneios`.
-Ordinary hosted builds do not need it. This change does not build, install,
-boot, or ship the submodule, or change the default runtime.
+The [reference checkout](references.md#native-runtime-reference-pin) is optional.
+Normal builds can fetch the pinned commits directly. The C++ comparison binary
+stays out of the runtime package.
 
 ## Timer and message costs
 
@@ -527,18 +528,18 @@ distinguishes confirmed presentation from ignored completion events and
 only retires a buffer after confirmed replacement. Live cgroup and DRM
 integration remain open.
 
+## December 13 baseline
+
 The `runtime/ikernel`, `runtime/ikernel-gpuhost`, `runtime/xnuhost` (`--mode
 ikernel`), `tools/oneios-tool/crates/oneios-fwprep`, and `app/` (`oneios`
-branch) implementations are host-tested, cross-compiled for
+branch) implementations were host-tested, cross-compiled for
 `aarch64-linux-android` at upstream iDroid `3bf37771`, and phone-booted to
 SpringBoard on **iOS 27.2.1 (`24B156`, `iPhone18,2`)** on the S24 Ultra
 (`SM-S928B`).
 
-## Current workstream status (2026-12-13)
-
-The 1:1 Rust port lives in `runtime/ikernel`, `runtime/ikernel-gpuhost`, and
-`tools/oneios-tool/crates/oneios-fwprep` (GPL-3.0-or-later, synced to
-`tiann/iDroid` `3bf37771` via submodule `external/ikernel-oneios`). MIT
+The Rust port lives in `runtime/ikernel`, `runtime/ikernel-gpuhost`, and
+`tools/oneios-tool/crates/oneios-fwprep` (GPL-3.0-or-later). See the
+[December 15 review](port-handoff/idroid-c5efe1f5.md) for subsequent changes. MIT
 `xnuhost` (`runtime/xnuhost/src/ikernel_host/`) owns the supervisor, uncapped
 CPU/GPU/RAM resource handoff, bounded realtime policy, hardware adapters, and
 zero-copy `@oneios-scanout` KMS receiver. The C++ reference remains available
@@ -558,7 +559,7 @@ and obtain the owner's approval before cutover.
 
 ## What ikernel uses on the S24 Ultra
 
-This assessment follows the pinned iDroid `3bf37771` implementation and the
+This assessment follows the earlier iDroid `3bf37771` implementation and the
 OneiOS takeover contract. iDroid's upstream tested firmware differs from our
 target iPhone18,2 **iOS 27.2.1 (`24B156`)** image on SM-S928B (Adreno 750).
 The comparisons below describe implementation paths.

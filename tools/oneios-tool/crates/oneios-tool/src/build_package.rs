@@ -905,8 +905,8 @@ fn notices(
         let gpu_items = ikernel_gpu_staged_items(stage);
         if !gpu_items.is_empty() || stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
             notice.push_str(&format!(
-                "\nThe staged iKernel GPU stack ({}) is built from the pinned iDroid\ngpu/sources.lock and gpu/patches series (reims-vgpu, metal2vulkan, libadrenotools, Mesa Turnip;\ndocs/port-handoff/gpu-patches.md).",
-                gpu_items.join(", ")
+                "\nThe iKernel GPU build ({}) uses {}/tree/{}/gpu for Reims, libadrenotools and Mesa Turnip.\nThe separate Metal2Vulkan pin and patch series are documented in docs/port-handoff/gpu-patches.md.",
+                gpu_items.join(", "), crate::build_ikernel::IDROID_URL, crate::build_ikernel_gpu::IDROID_GPU_COMMIT
             ));
             if stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
                 notice.push_str("\nDriver and library license notices are in lib/LICENSES.ikernel-gpu.txt.");

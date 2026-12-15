@@ -284,13 +284,25 @@ pin changed; the commits are those read. Taken since (fix/s24-fps-heat-camera, 2
 
 ## Native runtime reference pin
 
-The GPL-3.0-or-later iDroid source (`https://github.com/tiann/iDroid`) is pinned at commit
-`3bf37771725bf09e4e95c1e4a2e5e5575ac6e889` in `tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs`
-(`IDROID_COMMIT`, replacing the earlier `external/ikernel-oneios` submodule gitlink). `oneios-tool build ikernel`
-extracts that commit via `git archive` from `IDROID_REF`, `out/ref/idroid`, or a one-commit shallow bare fetch into
-`out/ikernel-cache/idroid.git` for the C++ reference (`ref`), the iOS guest helpers and tests (`guest`), the Go
-firmware-prep fallback (`fwprep --fwprep-ref`), and the GPU stack. The GPU build uses that revision's
-`gpu/sources.lock` and `gpu/patches` for `reims-vgpu`, `libadrenotools` and `mesa`.
+The GPL-3.0-or-later [iDroid submodule](https://github.com/tiann/iDroid/tree/c5efe1f58703263a01c37bf9b2a7309d6f10f957)
+at `external/ikernel-oneios` and [IDROID_COMMIT](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs)
+both pin `c5efe1f58703263a01c37bf9b2a7309d6f10f957`. Update the gitlink and constant together.
+These supply the C++ reference, iOS guest sources and tests, and optional Go firmware tool.
+For clones that still point at the old fork or skip submodule updates, run both commands.
+
+```sh
+git submodule sync -- external/ikernel-oneios
+git submodule update --init --checkout -- external/ikernel-oneios
+```
+
+The [builder](building.md#native-runtime-build-ikernel-and-phone-ikernel) archives each exact commit
+from `IDROID_REF`, the submodule, `out/ref/idroid` or `out/ikernel-cache/idroid.git`, in that order.
+Missing revisions are shallow-fetched from upstream into the last store. A checkout is optional.
+
+The [GPU builder](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs) keeps
+`IDROID_GPU_COMMIT` at [3bf37771](https://github.com/tiann/iDroid/tree/3bf37771725bf09e4e95c1e4a2e5e5575ac6e889/gpu)
+for Reims, libadrenotools, Mesa, the Vulkan shim and bundle. See the
+[GPU migration notes](port-handoff/gpu-patches.md#gpu-compatibility-at-the-december-15-idroid-update).
 
 For Metal2Vulkan, the native build pins [a8ff25327](https://github.com/steelbrain/metal2vulkan/commit/a8ff253277bad736023ab2a0365fe148d4fb28c9)
 and applies individual patches from [iDroid 4bab8721](https://github.com/tiann/iDroid/tree/4bab87218827e9e350e56895a2470362c061c0e1/gpu/patches/metal2vulkan)
