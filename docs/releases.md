@@ -106,6 +106,19 @@ can prepare a missing default iPhone18,2 24B156 root from the installed image.
 the incomplete-installation warning. Tap it to review the cause and confirm repair in One UI.
 **What root said** shows the copyable reason. Install the [matching runtime](https://github.com/akshaynexus/OneiOS/pull/305)
 for in-place cache repair without replacing iOS user data. Host-tested only.
+
+The [OneOS 0.5.181 candidate](https://github.com/akshaynexus/OneOS/pull/26)
+adds a **Live switch log** while One UI is still running. It shows the current
+check, extraction counts and late refusals. **Copy details** and **Share**
+use a filtered summary of the current attempt. The full switch log is a
+separate option and can contain older sessions. The app defers its extra
+status check while iKernel prepares the guest. **Edit file** checks drafts
+and offers explicit values for incomplete switches such as `native-cellular`.
+The [CLI repair commands](../tools/oneios-tool/README.md) also keep a backup.
+The [app change](https://github.com/akshaynexus/OneOS/commit/7c8d1666d3574b5a06282a186a054fd06bc1268a)
+works with the 0.1.88 runtime catalog. Host tests, S24 Ultra log replay and
+APK signature and content checks passed. Phone UI verification is pending.
+
 Release checks require the switch script, Android tool, V54 profile and five core guest
 files alongside the native binaries and Reims bundle. OneOS installs the matching helpers
 before native takeover on new and existing default V54 roots. No separate download is

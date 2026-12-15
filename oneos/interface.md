@@ -613,7 +613,41 @@ same files, redacted. It reads these lines and nothing else, so change one only 
 An exit with code 2 (setup) has no line of its own: the fork shows the last `xnuhost E` line of a log that never
 entered the kernel. A line that said so (`exit 2`) would be better, and the fork would read it as it is.
 
+### Current switch progress
+
+The OneOS launcher keeps `@@OK switch` as a dispatch acknowledgement. Immediately before this
+reply it sends `@@RESULT switch-attempt EPOCH.PID OFFSET`, where the decimal byte offset precedes
+the new header in `switch.log`. A separate read-only `switchlog OFFSET` request follows only that
+file after verifying its type and links. After `@@OK switchlog`, every complete line starts with
+`| ` and is log data. The app waits for the matching `=== OneOS switch attempt EPOCH.PID ===`
+and stops interpreting records on a new switch, a refusal, a recognized failure or launch.
+The follower is independently limited to five minutes and 1 MiB. Closing it cannot stop the session.
+
+The app recognizes `CHECKING:`, `PREFLIGHT REFUSED:`, the five session stages and the V54
+installer's `step` and `progress BYTES FILES` records. File counts restart per volume.
+The live dialog copies or shares only filtered, bounded details. The full file remains opt-in.
+Do not issue a second automatic `status` after a successful dispatch. Even the read-only
+`prepare-v54 --check` takes the same exclusive lock as the detached preparation.
+Host tests and an S24 Ultra log replay passed. The new app screen has not been phone-tested.
+
 ## 9. oneios-tool in the app (fork branch `app-oneios-tool`, 2026-11-15; not run on the phone yet)
+
+**Configuration checks and recovery (host-tested).** The editor correlates
+`conf check` results with the exact draft that produced them. A refused write
+can include a separate `show` reply for the unchanged saved file. The editor
+keeps the draft in that case. It reads both `switches` and `keys` from the
+version 1 catalog, so a config-only entry such as `native-cellular` can offer
+on and off choices. Choosing a value edits one line in memory and requests a
+new check. Only an explicit save writes through the existing root contract.
+Warnings are advisory. Missing rules and ambiguous lines require review.
+This works with the 0.1.88 catalog and does not require a new root verb.
+The independent CLI commands `conf lint` and `conf fix` are described in
+[the command reference](../tools/oneios-tool/README.md).
+
+**Failure details.** Keep the failed step and available refusal or error code
+with the suggested remedy. The app filters the diagnostic before display and
+copy. A configuration error uses line and rule information instead of quoting
+the draft. Copying neither restarts the job nor sends a report.
 
 The runtime package carries the Rust tools for the phone as `bin/oneios-tool` (`docs/releases.md`, "oneios-tool for
 the phone": why there and not in the APK). The fork runs it for one flow at a time, as root, with One UI up:

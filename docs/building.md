@@ -2247,7 +2247,7 @@ both are available to the test runner. Missing tools fail the regression instead
 No iOS SDK or phone is needed for this test action.
 
 Since 2026-11-25 also `switches` and `conf`, which the OneOS app's Switches screen runs as root from the staged
-runtime's `bin/oneios-tool` (the app parses no conf file and keeps no switch list of its own). The catalog is one
+runtime's `bin/oneios-tool`. The app uses its line findings and catalog for guided repairs. The catalog is one
 list, `runtime/switches` (crate `oneios-switches`), from which xnuhost's own `switches:` line is made; xnuhost's
 `config::tests::the_catalog` fails when the two disagree. The runtime package carries it as `lib/switches.json`
 (`oneios-tool build package` step 1d). The JSON of each command, the checks and the write rules:
@@ -2256,7 +2256,9 @@ list, `runtime/switches` (crate `oneios-switches`), from which xnuhost's own `sw
 ```sh
 oneios-tool switches --json [--runtime DIR]          # every switch: where, kind, values, default, off, group, title, help, phone, warning
 oneios-tool conf show FILE --json                    # text, set, boot_args_add, unknown, errors, warnings (a missing FILE is empty)
-oneios-tool conf check FILE --json                   # errors (what xnuhost would refuse) and unknown keys; exit 1 with an error
+oneios-tool conf check FILE --json                   # errors block saving, warnings are advisory
+oneios-tool conf lint FILE --json                    # alias for check
+oneios-tool conf fix FILE NAME=VALUE... [--json]     # repair broken settings with your chosen values
 oneios-tool conf set FILE NAME=VALUE... [--json]     # a boot-arg switch into boot-args-add=, a conf one as its own line; all or none
 oneios-tool conf unset FILE NAME... [--json]         # back to the default (the line or word removed)
 oneios-tool conf write FILE [--force] --json < TEXT  # the whole text, written only without errors (--force: anyway)
@@ -2264,6 +2266,13 @@ oneios-tool conf restore FILE                        # FILE.bak back (the replac
 # e.g. the image's overlay on the phone (as root):
 #   $STAGE/runtime/bin/oneios-tool conf set $IMAGE/overlay/userland/xnuhost.conf gpu-down=bottom oneios-pool-cut=0 --json
 ```
+
+If `conf lint` flags a bare `native-cellular`, choose `native-cellular=1` for on or `native-cellular=0` for off.
+For example, `oneios-tool conf fix xnuhost.conf native-cellular=1` only replaces a broken assignment.
+Supply all necessary fixes together. Unknown, repeated, already valid and ambiguous targets require review.
+Any remaining error prevents the write. Pass `--runtime DIR` to check against that runtime's catalog.
+The host replay with 0.1.88 reproduced one missing value on line 11 and three advisory warnings.
+Fix and restore each reproduced the expected file byte for byte. No phone settings were changed.
 
 Every write is atomic (a temporary file in the folder, the file's mode, owner and SELinux label kept, renamed over
 it) and keeps one backup, `FILE.bak`. Exit status: 0, 1 refused (`{"error": "..."}` with `--json`, the file

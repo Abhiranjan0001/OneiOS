@@ -3106,6 +3106,27 @@ fn separate_user_config_precedence_and_fallback() {
 }
 
 #[test]
+fn missing_value_reports_choices_without_enabling_a_flag_or_echoing_a_private_line() {
+    let dir = testdir("conf-missing-value");
+    let file = dir.join("xnuhost.conf");
+    let path = file.to_str().unwrap();
+    write(&file, "# saved settings\nnative-cellular\nprivate pasted text\n");
+    let mut config = Config::new();
+    let original = config.native_cellular;
+    config.file_lenient(path).unwrap();
+    assert_eq!(config.native_cellular, original);
+    let warning = &config.conf_warnings[0];
+    assert!(warning.contains(":2:") && warning.contains("native-cellular=1") && warning.contains("native-cellular=0"));
+    assert!(!config.conf_warnings[1].contains("private pasted text"));
+    assert!(config.file(path).unwrap_err().lines[0].contains("native-cellular needs a value"));
+    write(&file, "native-cellular=\n");
+    let error = &config.file_lenient(path).unwrap_err().lines[0];
+    assert!(error.contains(":1: bad setting native-cellular") && error.contains("native-cellular=0"));
+    assert_eq!(config.native_cellular, original);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn config_hardening_warns_on_unknown_and_malformed_lines() {
     let dir = testdir("conf-harden");
     let image = image_set(&dir, "image");

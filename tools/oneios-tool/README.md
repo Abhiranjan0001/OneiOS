@@ -860,9 +860,8 @@ committed copy is for the app's fetch alone.
 ## switches and conf: xnuhost's switches and an image's xnuhost.conf (2026-11-25)
 
 `oneios-tool switches` and `oneios-tool conf` (crate `crates/oneios-conf`) are what the OneOS app's Switches screen
-runs, as root, from the staged runtime's `bin/oneios-tool`: the app parses no conf file and keeps no list of switches
-of its own. No network, no Android API; a command reads one small file and the built-in catalog (3 ms on the build
-laptop).
+runs as root from the staged runtime's `bin/oneios-tool`. The editor matches line findings to the exact draft
+and uses the staged catalog for repair choices. The tool checks the complete file before a normal save.
 
 **One source:** the catalog is `runtime/switches` (crate `oneios-switches`, a member of `runtime/`'s workspace and a
 path dependency here): every switch of [docs/switches.md](../../docs/switches.md) with its rule, default, off value,
@@ -876,6 +875,8 @@ catalog's number readers against xh-core's. A new switch is a row there, in the 
 oneios-tool switches [--json] [--runtime DIR]        # the catalog (DIR/lib/switches.json with --runtime)
 oneios-tool conf show FILE [--json] [--runtime DIR]  # the file as xnuhost reads it
 oneios-tool conf check FILE [--json] [--runtime DIR] # its errors and unknown keys; exit 1 with an error
+oneios-tool conf lint FILE [--json] [--runtime DIR]  # alias for check
+oneios-tool conf fix FILE NAME=VALUE... [--json] [--runtime DIR]
 oneios-tool conf set FILE NAME=VALUE... [--json] [--runtime DIR]
 oneios-tool conf unset FILE NAME... [--json] [--runtime DIR]
 oneios-tool conf write FILE [--force] [--json] [--runtime DIR] < NEW-TEXT
@@ -883,7 +884,7 @@ oneios-tool conf restore FILE [--json] [--runtime DIR]
 ```
 
 Exit status: 0 done; 1 refused, the file untouched (with `--json` a JSON `{"error": "..."}` on standard output;
-`conf write` adds the `errors`, `unknown` and `warnings` of the text); 2 a wrong command line (clap's; also a `set`
+`conf write` and a failed final check in `conf fix` add the `errors`, `unknown` and `warnings` of the candidate text); 2 a wrong command line (clap's; also a `set`
 word without `=`). With `--json` all output is UTF-8 JSON on one line; without it, short text lines.
 
 **`switches --json`:** `{"version": 1, "switches": [...], "keys": [...], "key_prefixes": ["hw-backend"]}`. A
@@ -927,11 +928,11 @@ exit 1 when it has none: leave `--runtime` out), so the screen describes the xnu
 boot-args-add, the last line's value), "boot_args_add" ({word: value} of the boot-args-add= line xnuhost uses, its
 last; `""` for a word without `=`, as `-v`), "unknown" ([keys xnuhost does not read, lines that are not KEY=VALUE]),
 "errors" ([{"line": N, "message"}]), "warnings" ([{"line", "message"}]), "exists" (bool), "backup" (FILE.bak is
-there)}`. A missing FILE is an empty file (exit 0). An **error** is what xnuhost refuses, and it then refuses the
-whole file and the session does not start (`xnuhost: FILE:N: bad setting KEY`): a line without `=`, a key it does not
-read (both are in `unknown` too), a kernel switch written as a key, a value the key's rule does not take; also a
-boot-args-add= word of a kernel switch with a value its rule does not take, and a boot-args-add= of 512 bytes or
-more. A **warning**: a key given again (the last wins), a boot-args-add= word given again (the first wins), a word
+there)}`. A missing FILE is an empty file (exit 0). An **error** blocks a normal save. The editor flags missing
+`=` signs and unknown keys even when the runtime skips those lines with a warning. Known keys with invalid
+values can prevent startup. The checks also catch misplaced kernel switches, invalid values for known boot
+arguments and a `boot-args-add` value over the catalog limit (currently 4095 bytes).
+**Warnings** include a key given again (the last wins), a boot-args-add= word given again (the first wins), a word
 `boot-args=` names already (boot-args-add's is not used), a conf key written into boot-args-add=, a switch with a
 `warning` set off its default. `host-device`, `panel-fallback`, `text-fixup`, `camera-model`, `clusters` and the
 disks are checked for their length only. For example:
@@ -943,16 +944,27 @@ $ oneios-tool conf show xnuhost.conf --json
 $ oneios-tool conf set xnuhost.conf gpu-down=top --json        # exit 1, the file untouched
 {"error":"gpu-down=top: gpu-down takes one of governor, bottom"}
 $ printf 'gpu-down=top\nnot a line\n' | oneios-tool conf write xnuhost.conf --json   # exit 1
-{"error":"the text has 2 errors: xnuhost would refuse the file; nothing written (--force writes it anyway)","errors":[{"line":1,"message":"gpu-down=top: gpu-down takes one of governor, bottom; xnuhost refuses the file"},{"line":2,"message":"\"not a line\" is not KEY=VALUE: xnuhost refuses the file"}],"unknown":["not a line"],"warnings":[]}
+{"error":"Nothing saved. Fix line 1 and check again.","errors":[{"line":1,"message":"gpu-down has an invalid value. Set gpu-down to one of governor, bottom."},{"line":2,"message":"Use KEY=VALUE for a setting or start a comment with #."}],"unknown":["not a line"],"warnings":[]}
 ```
+
+**Repair a missing value.** Run `oneios-tool conf lint xnuhost.conf` to get line numbers. For a bare
+`native-cellular` or empty `native-cellular=`, choose `oneios-tool conf fix xnuhost.conf native-cellular=1`
+to turn it on or use `native-cellular=0` to turn it off. The tool never guesses the value. Pass multiple
+repairs together if needed. Each must name a single broken top-level setting. Review repeated keys, lines
+with extra text, identity settings and boot arguments manually. The tool checks the full draft before
+replacing the file, keeps comments, whitespace and final newline style, and leaves the original and
+backup untouched on validation failure. Use `oneios-tool conf restore xnuhost.conf` to undo a successful fix.
+With `--runtime DIR`, both commands use the installed runtime's catalog. Review JSON before sharing it
+because `unknown` may include the full text of a malformed line.
 
 **`conf set FILE NAME=VALUE...`, `conf unset FILE NAME...`:** NAME is a catalog switch (or another key of `keys`, but
 `boot-args-add` and the `many` ones, which `conf write` changes). A `conf` switch is its own `NAME=VALUE` line: the
 last line of that key is changed in its place (a Windows line keeps its `\r`), its other lines removed, else the line
-is added at the end. A `boot-arg` switch is a word of the last `boot-args-add=` line, kept one line: the other words
+is added at the end. A bare key counts as its own line, so setting it replaces the incomplete line in place.
+A `boot-arg` switch is a word of the last `boot-args-add=` line, kept one line: the other words
 first in their order, then the switches' words in the catalog's order (the same line whatever order they were set
 in); the line is added at the end when there is none, and removed when no word is left. Comments, blank lines and
-unknown lines stay as they are. A value its rule does not take, an unknown NAME or a boot-args-add= over 511 bytes is
+unknown lines stay as they are. A value its rule does not take, an unknown NAME or a boot-args-add= over 4095 bytes is
 refused (exit 1) and nothing is written; the pairs of one command are changed together or not at all. `unset` returns
 a switch to its default (its line or word removed). A file that is not UTF-8 is refused (edit it whole). Nothing is
 written when the text does not change. `conf set xnuhost.conf gpu-down=bottom oneios-m2v-shader-fix=0` on the file
@@ -964,7 +976,7 @@ written only when it has no error (exit 1 with them otherwise); `--force` writes
 first). **`conf restore FILE`:** FILE.bak goes back, and the text it replaces becomes FILE.bak (a second restore
 undoes the first); exit 1 when there is no FILE.bak.
 
-**Every write** (`set`, `unset`, `write`, `restore`): a temporary file in FILE's folder, given FILE's mode, owner (as
+**Every write** (`fix`, `set`, `unset`, `write`, `restore`) uses a temporary file in FILE's folder, given FILE's mode, owner (as
 root) and SELinux label (where it can be read and set), written and synced, then renamed over FILE (a reader sees the
 old text or the new, never half); a link is followed (the file it names is replaced, the link kept). The text it
 replaces is kept as `FILE.bak` (one backup; a new file is 0644 and makes none). `--json` then prints the new `conf

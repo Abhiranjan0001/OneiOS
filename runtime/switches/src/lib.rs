@@ -1212,6 +1212,16 @@ impl Rule {
         rule
     }
 
+    /// Actionable feedback for a known setting. Do not echo the supplied value.
+    pub fn value_error(&self, key: &str, missing: bool) -> String {
+        let problem = if missing { "needs a value" } else { "has an invalid value" };
+        if self.kind == RuleKind::Bool {
+            format!("{key} {problem}. Use {key}=1 (on) or {key}=0 (off).")
+        } else {
+            format!("{key} {problem}. Set {key} to {}.", self.describe())
+        }
+    }
+
     /// The values it takes, in words (for a refusal).
     pub fn describe(&self) -> String {
         let mut text = match self.kind {
