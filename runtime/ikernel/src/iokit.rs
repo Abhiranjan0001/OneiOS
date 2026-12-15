@@ -3082,6 +3082,8 @@ impl Swap {
 #[derive(Default, Clone, Copy)]
 struct SwapNote {
     coalesced: u64,
+    paced: u64,
+    timeouts: u64,
     queue_max_ns: u64,
     present_max_ns: u64,
     arrival_ns: u64,
@@ -3116,12 +3118,14 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
     hold.note.longest_ns = 0;
     hold.note.late = 0;
     hold.note.coalesced = 0;
+    hold.note.paced = 0;
+    hold.note.timeouts = 0;
     hold.note.queue_max_ns = 0;
     hold.note.present_max_ns = 0;
     drop(hold);
     let fourcc = layout.pixel_format.to_be_bytes().map(|c| if c.is_ascii_graphic() { c } else { b'.' });
     logf!(
-        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications, %llu coalesced, queue %llu max-us, present %llu max-us, SwapEnd %llu >12.5ms, %llu max-us",
+        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications, %llu coalesced, queue %llu max-us, present %llu max-us, SwapBegin %llu paced %llu timed out, SwapEnd %llu >12.5ms, %llu max-us",
         parsed as c_ulonglong,
         swap.id,
         surface_id,
@@ -3140,6 +3144,8 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
         n.coalesced as c_ulonglong,
         (n.queue_max_ns / 1000) as c_ulonglong,
         (n.present_max_ns / 1000) as c_ulonglong,
+        n.paced as c_ulonglong,
+        n.timeouts as c_ulonglong,
         n.late as c_ulonglong,
         (n.longest_ns / 1000) as c_ulonglong
     );
@@ -3160,16 +3166,21 @@ fn show_swap(swap: &mut Swap, by_host: bool, ready: bool) -> SwapResult {
 // How long a swap waits for its acquire event before skipping the picture.
 const kSwapWaitMs: u32 = 1000;
 
+#[derive(Default)]
 struct Swaps {
     g_swaps: VecDeque<Swap>,
     note: SwapNote,
     g_swaps_pid: c_int, // the process whose thread shows them
+    pace: bool,
+    producers: usize,
 }
 /// g_swaps_lock (with what it guards) and g_swaps_changed, which a fork's child constructs again.
 static g_swaps_lock: Global<Mutex<Swaps>> = Global::new(Mutex::new(Swaps {
     g_swaps: VecDeque::new(),
     note: SwapNote {
         coalesced: 0,
+        paced: 0,
+        timeouts: 0,
         queue_max_ns: 0,
         present_max_ns: 0,
         arrival_ns: 0,
@@ -3183,8 +3194,12 @@ static g_swaps_lock: Global<Mutex<Swaps>> = Global::new(Mutex::new(Swaps {
         idfb: 0,
     },
     g_swaps_pid: 0,
+    pace: false,
+    producers: 0,
 }));
 static g_swaps_changed: Global<Condvar> = Global::new(Condvar::new());
+// Separate from the worker's notify_one: a producer must never consume the worker's wake.
+static g_swap_taken: Global<Condvar> = Global::new(Condvar::new());
 
 fn swaps_lock() -> std::sync::MutexGuard<'static, Swaps> {
     // SAFETY: replaced only in reset_after_fork, in a child with one thread.
@@ -3193,6 +3208,43 @@ fn swaps_lock() -> std::sync::MutexGuard<'static, Swaps> {
 fn swaps_changed() -> &'static Condvar {
     // SAFETY: as swaps_lock.
     unsafe { &*g_swaps_changed.get() }
+}
+fn swap_taken() -> &'static Condvar {
+    // SAFETY: as swaps_lock.
+    unsafe { &*g_swap_taken.get() }
+}
+
+impl Swaps {
+    // BackBoard's 24B156 display swaps can have no retire fence at all. Once one is being
+    // presented and another is pending, drawing more just builds a GPU backlog: coalescing
+    // removes the stale presents, but cannot take their rendering off the GPU's queue.
+    fn waiting_for_worker(&self) -> bool {
+        self.pace
+            && self.g_swaps.front().is_some_and(|swap| {
+                !swap.blank
+                    && swap.surface.is_some()
+                    && swap.waits.is_empty()
+                    && swap.signals.is_empty()
+                    && swap.unresolved_waits == 0
+                    && swap.unresolved_signals == 0
+            })
+    }
+}
+
+// Wait before starting the next frame, never while submitting an event the worker may
+// need. Dequeue frees the slot before present starts. Bound the wait even on a stuck GPU.
+fn pace_swap_begin(mut hold: std::sync::MutexGuard<'_, Swaps>, taken: &Condvar, hz: i32) {
+    if !hold.waiting_for_worker() || !panel_is_on() || hz <= 0 {
+        return;
+    }
+    let budget = std::time::Duration::from_nanos(2 * refresh_period_ns(hz));
+    hold.producers += 1;
+    let (mut hold, result) = taken
+        .wait_timeout_while(hold, budget, |s| s.waiting_for_worker() && panel_is_on())
+        .unwrap_or_else(|e| e.into_inner());
+    hold.producers -= 1;
+    hold.note.paced += 1;
+    hold.note.timeouts += u64::from(result.timed_out());
 }
 
 fn getpid() -> c_int {
@@ -3358,6 +3410,9 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
                 }
             }
             let swap = pop_coalesced_swap(&mut hold.g_swaps, &mut superseded).unwrap();
+            if hold.producers != 0 {
+                swap_taken().notify_all();
+            }
             let taken_ns = frames_now_ns();
             if !swap.blank {
                 hold.note.coalesced += superseded.len() as u64;
@@ -3441,6 +3496,9 @@ fn swaps_blank() {
     }
     let wake = hold.g_swaps.is_empty();
     enqueue_blank_swap(&mut hold.g_swaps);
+    if hold.producers != 0 {
+        swap_taken().notify_all();
+    }
     drop(hold);
     if wake {
         swaps_changed().notify_one();
@@ -3616,6 +3674,9 @@ fn swap_end(mut swap: Swap) {
         // SAFETY: a thread just made.
         unsafe { libc::pthread_detach(thread) };
         hold.g_swaps_pid = getpid();
+        hold.pace = gpu::present()
+            && program_name() == b"backboardd\0"
+            && std::env::var_os("IKERNEL_SWAP_PACING").as_deref() == Some(std::ffi::OsStr::new("1"));
     }
     enqueue_swap(hold, swap);
 }
@@ -4070,11 +4131,9 @@ pub fn reset_after_fork() {
     // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
     // SAFETY: the child has one thread. The old lock and condition are forgotten, not dropped, as the C++ does.
     unsafe {
-        core::ptr::write(
-            g_swaps_lock.get(),
-            Mutex::new(Swaps { g_swaps: VecDeque::new(), note: SwapNote::default(), g_swaps_pid: 0 }),
-        );
+        core::ptr::write(g_swaps_lock.get(), Mutex::new(Swaps::default()));
         core::ptr::write(g_swaps_changed.get(), Condvar::new());
+        core::ptr::write(g_swap_taken.get(), Condvar::new());
         // The vsync clients are the parent's connections, and its thread is not here.
         core::ptr::write(g_vsync_lock.get(), Mutex::new(Vsync { clients: Vec::new(), pid: 0 }));
         core::ptr::write(g_vsync_changed.get(), Condvar::new());
@@ -7053,6 +7112,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     oscal[0] = u64::from(unsafe { &**g_panel_on.get() }.load(Ordering::Acquire));
                 } else if selector == 4 && scalar_out >= 1 {
                     // SwapBegin -> swap id
+                    pace_swap_begin(swaps_lock(), swap_taken(), hostlink::g_refresh_hz.load(Ordering::Relaxed));
                     oscal[0] = g_swap_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u64;
                 } else if selector == 5 && inband.len() >= 0xac {
                     // SwapEnd(swap state)
@@ -8065,6 +8125,62 @@ mod tests {
         assert_eq!(refresh_period_ns(60), 16_666_666);
         assert_eq!(refresh_period_ns(0), 0);
         assert_eq!(refresh_period_ns(-1), 0);
+    }
+
+    fn unfenced_frame() -> Swap {
+        let surface = SwapSurface { id: 0, base: 0, transfer: 0, layout: Default::default() };
+        Swap { surface: Some(surface), ..Default::default() }
+    }
+
+    #[test]
+    fn pacing_requires_an_unfenced_frame_and_stops_at_blank() {
+        let mut s = Swaps::default();
+        s.g_swaps.push_back(unfenced_frame());
+        assert!(!s.waiting_for_worker());
+        s.pace = true;
+        assert!(s.waiting_for_worker());
+        s.g_swaps[0].waits.push(SwapEvent::default());
+        assert!(!s.waiting_for_worker());
+        s.g_swaps[0].waits.clear();
+        s.g_swaps[0].signals.push(SwapEvent::default());
+        assert!(!s.waiting_for_worker());
+        s.g_swaps[0].signals.clear();
+        s.g_swaps[0].unresolved_signals = 1;
+        assert!(!s.waiting_for_worker());
+        enqueue_blank_swap(&mut s.g_swaps);
+        assert!(!s.waiting_for_worker());
+        s.g_swaps.clear();
+        assert!(!s.waiting_for_worker());
+    }
+
+    #[test]
+    fn swap_begin_timeout_leaves_pending_frame_for_worker() {
+        let state = Mutex::new(Swaps { pace: true, g_swaps: VecDeque::from([unfenced_frame()]), ..Default::default() });
+        let taken = Condvar::new();
+        pace_swap_begin(state.lock().unwrap(), &taken, 0);
+        assert_eq!(state.lock().unwrap().note.paced, 0);
+        pace_swap_begin(state.lock().unwrap(), &taken, 120);
+        let s = state.lock().unwrap();
+        assert_eq!((s.note.paced, s.note.timeouts, s.producers), (1, 1, 0));
+        assert_eq!(s.g_swaps.len(), 1);
+    }
+
+    #[test]
+    fn swap_begin_resumes_at_dequeue_before_present() {
+        let state = Mutex::new(Swaps { pace: true, g_swaps: VecDeque::from([unfenced_frame()]), ..Default::default() });
+        let taken = Condvar::new();
+        std::thread::scope(|scope| {
+            let hold = state.lock().unwrap();
+            scope.spawn(|| {
+                let mut s = state.lock().unwrap();
+                assert_eq!(s.producers, 1);
+                s.g_swaps.pop_front();
+                taken.notify_all();
+            });
+            pace_swap_begin(hold, &taken, 1);
+        });
+        let s = state.lock().unwrap();
+        assert_eq!((s.note.paced, s.note.timeouts, s.producers), (1, 0, 0));
     }
 
     #[test]

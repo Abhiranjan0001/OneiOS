@@ -627,3 +627,16 @@ and keeps retire signals until the selected swap finishes or times out.
 The framebuffer report counts coalesced swaps per window, excluding
 power-off flushes. Queue time measures dispatch to dequeue for the
 selected swap. Present time measures the synchronous GPU host call.
+
+On SM-S928 with the staged driver, BackBoard on 24B156 can submit new
+frames without a retire event while the worker is presenting an earlier
+frame. Coalescing skips stale presents but leaves the GPU rendering them.
+With `ikernel-swap-pacing=1` the next SwapBegin waits when an unfenced
+surface is already queued. The worker wakes the producer at dequeue,
+before it starts the next present. The wait releases the queue lock and
+expires after two refresh periods (16.67 ms at 120 Hz). Power-off
+flushes wake producers too. Blank, unresolved and event-bearing front
+records bypass the wait. SwapEnd remains asynchronous. No refresh rate,
+surface hold or fence changes. The per-window `SwapBegin` counters
+record how many calls waited and how many timed out. See the
+[device measurements](gpu.md#s24-ultra-swap-pacing).

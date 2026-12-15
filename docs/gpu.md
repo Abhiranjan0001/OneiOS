@@ -3188,3 +3188,34 @@ the longest present took 131.515 ms and the longest SwapEnd gap was
 Temperature and cache state differed across boots. The experiment was
 removed for lack of a demonstrated gain. One UI returned with SELinux
 enforcing and the restored hashes matched.
+
+#### S24 Ultra swap pacing
+
+Motion-p on SM-S928B (24B156, 2026-12-15) used the motion-m driver,
+Reims and guest files with [bounded SwapBegin waits](native-runtime.md).
+The runtime was built from [5af86cb1](https://github.com/akshaynexus/OneiOS/commit/5af86cb168bba558d92092a32f4f5e7e459336e1)
+with the local cache and pacing changes. All 40 staged hashes matched.
+Host tests passed for the supervisor (650), iKernel (372) and loader
+fixtures (6). The S24 Ultra committed the first flip with both fences.
+
+Four Clock and Settings round trips and four Control Center pairs per
+run, 850 ms apart, measured over 600 ms after each touch. FPS counts
+KMS commits. The last two columns count gaps across both directions.
+
+| Run | Launch / Home FPS | Open / close FPS | App gaps >20 ms | Control Center gaps >20 ms |
+|---|---:|---:|---:|---:|
+| Motion-p, first rapid run | 92.08 / 105.00 | 110.42 / 102.50 | 17 | 0 |
+| Motion-p, repeat | 100.42 / 115.00 | 109.17 / 103.33 | 8 | 0 |
+
+The first rapid Control Center run had a 12.790 ms maximum present
+and a 17.467 ms maximum KMS gap. The repeat had 12.191 and 17.581 ms.
+Neither rapid workload coalesced swaps or timed out at SwapBegin.
+Motion-m coalesced 154 app swaps and 304 Control Center swaps. Warmth
+and cache contents differed. The worst launch gaps were 80.393 and
+33.702 ms. Across rapid runs, samples reached 39.5 °C case and 85.3 °C SoC.
+Both 2,000 ms Control Center pairs completed (102.50/103.33 FPS).
+Guest evidence confirms all eight rapid app round trips and eight
+completed dismissals, with all eight rapid openings interrupted by
+the next gesture. This leaves visible blur correctness, sustained
+120 FPS and cool operation unverified. One UI returned in place with
+SELinux enforcing and the original runtime hashes matched.

@@ -1003,6 +1003,7 @@ pub const KEYS: &[Key] = &[
     flag("ikernel-realtime"),
     flag("ikernel-vsync"),
     flag("ikernel-swap-release"),
+    flag("ikernel-swap-pacing"),
     key("ikernel-refresh-source", Kind::Choice(&["kms", "legacy"])),
     flag("ikernel-gpu-deadline-submit"),
     flag("ikernel-scanout-ubwc"),
