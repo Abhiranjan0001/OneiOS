@@ -140,6 +140,9 @@ pub fn main() -> i32 {
             cam_log!("{}: {n} cameras", core.backend_name());
             if core.backend_name() != "test" {
                 for c in core.cameras().iter().filter(|c| c.role != Role::Other && c.role != Role::None) {
+                    if let Some(line) = c.inventory_line() {
+                        cam_log!("{line}");
+                    }
                     let max_still = c.pick_still_size(0, 0);
                     let max_prev = c.pick_size(crate::proto::OC_MAX_WIDTH as i32, crate::proto::OC_MAX_HEIGHT as i32);
                     cam_log!(

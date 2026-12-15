@@ -8,10 +8,11 @@ use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::mem::{offset_of, size_of};
 use core::ptr::{self, null, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::darwin as d;
 use crate::global::{cbuf, Global};
+use crate::ipc::ThreadPort;
 use crate::lock::futex_call;
 use crate::sys::{
     _aarch64_ctx, errno, fpsimd_context, mcontext_t, set_errno, ucontext_t, FPSIMD_MAGIC, FUTEX_WAIT_PRIVATE,
@@ -27,7 +28,7 @@ pub struct ThreadHost {
     pub magic: u64,               // +0
     pub host_x18: u64,            // +8
     pub tsd: u64,                 // +16: guest thread pointer (TPIDRRO_EL0 as the guest sees it)
-    pub thread_port: u32,         // +24
+    thread_port: AtomicU32,       // +24
     pub reply_port: u32,          // +28
     pub guest_tid: u64,           // +32
     pub host_tid: i32,            // +40
@@ -62,17 +63,30 @@ pub struct ThreadHost {
     pub restart_x0: u64,
     pub restart_x16: u64,
     pub restart_pstate: u64,
+    thread_port_key: AtomicU64, // appended so the assembly offsets remain unchanged
 }
 
 impl ThreadHost {
     pub const kMagic: u64 = 0x524f4944; // "DIOR"
     pub const kStackSize: u64 = 0x40000;
     pub const kAltStackOffset: u64 = 0x2000;
+
+    // Only the owning thread reads the pair. Other threads resolve a name under
+    // the IPC lock, then look for that exact object generation in live_find.
+    pub(crate) fn thread_port(&self) -> ThreadPort {
+        ThreadPort { name: self.thread_port.load(Ordering::Relaxed), key: self.thread_port_key.load(Ordering::Relaxed) }
+    }
+
+    pub(crate) fn set_thread_port(&self, port: ThreadPort) {
+        self.thread_port.store(port.name, Ordering::Relaxed);
+        self.thread_port_key.store(port.key, Ordering::Release);
+    }
 }
 
 // entry.S's offsets (TH_*, MC_*).
 const _: () = assert!(offset_of!(ThreadHost, magic) == 0);
 const _: () = assert!(offset_of!(ThreadHost, host_x18) == 8);
+const _: () = assert!(offset_of!(ThreadHost, thread_port) == 24);
 const _: () = assert!(offset_of!(ThreadHost, host_tpidr) == 48);
 const _: () = assert!(offset_of!(ThreadHost, tmp_x15) == 64);
 const _: () = assert!(offset_of!(ThreadHost, tmp_x16) == 72);
@@ -300,13 +314,14 @@ fn live_remove(th: *mut ThreadHost) {
 }
 
 fn live_find(port: u32) -> *mut ThreadHost {
-    if port == 0 {
+    let key = ThreadPort::from_name(port).key;
+    if key == 0 {
         return null_mut();
     }
     for slot in &g_live {
         let th = slot.load(Ordering::Acquire);
         // SAFETY: listed blocks stay mapped (retired blocks are reused, never unmapped while listed).
-        if !th.is_null() && unsafe { AtomicU32::from_ptr(&raw mut (*th).thread_port) }.load(Ordering::Acquire) == port {
+        if !th.is_null() && unsafe { (*th).thread_port_key.load(Ordering::Acquire) } == key {
             return th;
         }
     }
@@ -1113,6 +1128,7 @@ pub fn thread_prepare() -> *mut ThreadHost {
     // SAFETY: the block is freshly mapped or retired and belongs exclusively to this thread now.
     unsafe {
         core::ptr::write_bytes(th.cast::<u8>(), 0, offset_of!(ThreadHost, fast_q));
+        (*th).thread_port_key.store(0, Ordering::Relaxed);
         (*th).fast_uc.uc_mcontext.fault_address = 0;
         (*th).magic = ThreadHost::kMagic;
         (*th).host_x18 = x18;
@@ -2085,6 +2101,7 @@ pub fn guest_signals_on_fork(th: *mut ThreadHost) {
     unsafe {
         *g_pending_sender_pid.get() = [0; 32];
         if !th.is_null() {
+            (*th).set_thread_port(ThreadPort::default());
             (*th).pending_sigs = 0;
             (*th).has_sigsuspend_restore = 0;
             (*th).can_restart = 0;
@@ -2121,6 +2138,7 @@ pub fn guest_signals_on_exec(th: *mut ThreadHost) {
     unsafe {
         *g_pending_sender_pid.get() = [0; 32];
         if !th.is_null() {
+            (*th).set_thread_port(ThreadPort::default());
             (*th).pending_sigs = 0;
             (*th).has_sigsuspend_restore = 0;
             (*th).can_restart = 0;

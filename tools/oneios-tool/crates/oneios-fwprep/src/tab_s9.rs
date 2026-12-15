@@ -287,7 +287,7 @@ fn sync(root: &Path, guest: &Path, check: bool) -> Result<()> {
     }
     let cache = checked_file(root, CACHE)?;
     let raw = read_file(&cache)?;
-    let dns_update = tablet_dns_cache(&raw)?;
+    let dns_update = tablet_dns_cache(&raw, &dns)?;
     let (assets, available) = asset_service(root, dns_update.as_deref().unwrap_or(&raw))?;
     let updated = assets.or(dns_update);
     let disabled = checked_file(root, DISABLED)?;
@@ -471,6 +471,22 @@ mod tests {
         let ino = fs::metadata(&cache).unwrap().ino();
         run(false);
         assert_eq!(fs::metadata(&cache).unwrap().ino(), ino);
+    }
+
+    #[test]
+    fn upgrade_dns_transport_restores_stock_responder() {
+        let (root, guest) = setup();
+        sync(root.path(), guest.path(), false).unwrap();
+        let cache = fs::read(root.join(CACHE)).unwrap();
+        let marker = crate::launchd::DNS_UDP_MARKER.as_bytes();
+        let updated = tablet_dns_cache(&cache, marker).unwrap().unwrap();
+        assert!(tablet_dns_cache(&updated, marker).unwrap().is_none());
+        let doc = unmarshal(&updated).unwrap();
+        let jobs = doc.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
+        let mdns = jobs[RESPONDER].as_dictionary().unwrap()["MachServices"].as_dictionary().unwrap();
+        assert_eq!(mdns[CONTROL].as_boolean(), Some(true));
+        assert_eq!(mdns[SERVICE].as_boolean(), Some(true));
+        assert!(!jobs[JOB].as_dictionary().unwrap().contains_key("MachServices"));
     }
 
     #[test]

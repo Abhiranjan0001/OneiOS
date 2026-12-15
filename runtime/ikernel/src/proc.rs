@@ -100,6 +100,9 @@ fn enter_guest(r: &threads::GuestRegs) -> ! {
 }
 
 fn fork_guest() -> libc::pid_t {
+    // AIO submission can check a descriptor under the torch lock. Acquire
+    // the queue first here too, before taking the per-driver fork locks.
+    let aio = crate::bsd_aio::before_fork();
     battery::before_fork();
     crate::baseband::before_fork();
     crate::brightness::before_fork();
@@ -108,9 +111,7 @@ fn fork_guest() -> libc::pid_t {
     torch::before_fork();
     hostlink::torch_before_fork();
     trap::necp_before_fork();
-    // SAFETY: plain fork(2) after preparing host helper threads.
-    let child = unsafe { libc::fork() };
-    let saved_errno = errno();
+    let (child, saved_errno) = aio.fork();
     trap::necp_after_fork();
     hostlink::torch_after_fork(child == 0);
     torch::after_fork(child == 0);
@@ -155,7 +156,7 @@ struct Proc {
 #[repr(C)]
 struct Table {
     lock: shm::Lock,
-    chrono_start: ChronoStart,
+    display_starts: [DisplayStart; DISPLAY_CLIENTS.len()],
     events: AtomicU32,       // bumped on every exec, fork and exit (EVFILT_PROC)
     slots: [*mut c_void; 8], // shared kernel objects other modules keep (by name below)
     next_pid: i32,
@@ -468,6 +469,8 @@ fn mescal_client(path: &[u8], enabled: bool) -> bool {
         .unwrap_or(path);
     matches!(path,
         b"/Applications/AppStore.app/AppStore"
+        // 24B156 StocksKit signs quote requests inside Stocks itself.
+        | b"/Applications/Stocks.app/Stocks"
         | b"/Applications/Weather.app/Weather"
         | b"/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget"
         | b"/Applications/Music.app/Music"
@@ -696,6 +699,7 @@ pub fn shared_slot(name: &CStr, size: usize) -> *mut c_void {
 /// Sets up the process table with the first process (pid 1, task 0).
 pub fn init_first(pid: i32) {
     NATIVE_SAPD.store(pid == 1 && std::env::var("ONEIOS_NATIVE_SAPD").as_deref() == Ok("1"), Ordering::Relaxed);
+    crate::bsd_fs::revision::init();
     let t = shm::make::<Table>(1);
     g.store(t, Ordering::Relaxed);
     // SAFETY: t is freshly allocated from shm, single-threaded start-up.
@@ -993,14 +997,39 @@ fn apply_ui_sched_tier(path: &[u8]) {
     }
 }
 
-// On 24B156 ChronoKit instantiates SwiftUI before servicing requests. QuartzCore
-// aborts if CASGetDisplays cannot reach the render server within five seconds.
-// Give only the first chronod child a head start for BackBoard, never launchd.
+// On 24B156 ChronoKit's SwiftUI setup and CopresenceCore's display clone observer
+// both query CADisplay during startup. QuartzCore can abort after five seconds
+// without a render server. Give each stock child one independent wait for BackBoard.
+struct DisplayClient {
+    path: &'static CStr,
+    name: &'static CStr,
+    timeout_ns: i64,
+}
+
+const DISPLAY_CLIENTS: &[DisplayClient] = &[
+    DisplayClient {
+        path: c"/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod",
+        name: c"chronod",
+        // Boot 34 took 16 s from Chrono launch to the first swap.
+        timeout_ns: 18_000_000_000,
+    },
+    DisplayClient {
+        path: c"/System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd",
+        name: c"callservicesd",
+        // Boot 36 took 11.54 s from BackBoard's early exit to its replacement's first swap.
+        timeout_ns: 12_000_000_000,
+    },
+];
+
+fn display_client_index(path: &CStr) -> Option<usize> {
+    DISPLAY_CLIENTS.iter().position(|client| client.path == path)
+}
+
 // The shared process table starts zeroed. A timeout also consumes this one chance.
 #[derive(Default)]
-struct ChronoStart(AtomicU32);
+struct DisplayStart(AtomicU32);
 
-impl ChronoStart {
+impl DisplayStart {
     const CLAIMED: u32 = 1;
     const READY: u32 = 2;
 
@@ -1021,11 +1050,30 @@ impl ChronoStart {
 
 pub(crate) fn backboard_swaps_started() {
     // SAFETY: the swap worker runs after init_first. The table is shared across fork.
-    unsafe { (*table_ptr()).chrono_start.ready() };
+    for start in unsafe { &(*table_ptr()).display_starts } {
+        start.ready();
+    }
 }
 
-fn chrono_display_client(path: &CStr) -> bool {
-    path == c"/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod"
+fn wait_for_backboard(path: &CStr) {
+    let Some(index) = display_client_index(path) else { return };
+    if g_self.load(Ordering::Relaxed) == 0
+        || !identity::phone()
+        || identity::get().os_build() != c"24B156"
+        || !gpu::present()
+    {
+        return;
+    }
+    // SAFETY: init_first allocated the process table before this child forked.
+    let start = unsafe { &(*table_ptr()).display_starts[index] };
+    let client = &DISPLAY_CLIENTS[index];
+    if let Some(ready) = start.wait_once(client.timeout_ns) {
+        logf!(
+            "ikernel: %s startup: %s",
+            client.name.as_ptr(),
+            if ready { c"BackBoard swaps ready" } else { c"bounded fallback" }.as_ptr()
+        );
+    }
 }
 
 /// Replaces this process's guest image with `path` and enters it (dyld). The strings are
@@ -1126,11 +1174,12 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
     if th.is_null() {
         th = thread_prepare();
     }
-    let thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
+    guest_signals_on_exec(th);
+    let thread_port = ipc::ThreadPort::create();
     // SAFETY: th is this thread's live ThreadHost block.
     unsafe {
         (*th).host_tid = libc::gettid();
-        (*th).thread_port = thread_port;
+        (*th).set_thread_port(thread_port);
         (*th).reply_port = 0;
         // An execve's call does not return to the old image: the thread is in no call.
         (*th).in_call = null_mut();
@@ -1138,11 +1187,9 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
         (*th).suspend_count = 0;
         (*th).stopped = 0;
     }
-    guest_signals_on_exec(th);
-
     let mut lo: u64 = 0;
     let mut hi: u64 = 0;
-    let sp = loader::build_stack(&exe, path_cstr, argc, argv.cast(), envp.cast(), &mut lo, &mut hi, thread_port);
+    let sp = loader::build_stack(&exe, path_cstr, argc, argv.cast(), envp.cast(), &mut lo, &mut hi, thread_port.name);
     let mut dyld = loader::Image::default();
     let de = loader::map_dylinker(c"/usr/lib/dyld", &mut dyld);
     if de != 0 {
@@ -1163,23 +1210,8 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
         unsafe { shm::wait(&(*self_ptr()).suspend_seq, seq, -1, None) };
     }
 
-    if chrono_display_client(path_cstr)
-        && g_self.load(Ordering::Relaxed) != 0
-        && identity::phone()
-        && identity::get().os_build() == c"24B156"
-        && gpu::present()
-    {
-        // SAFETY: init_first allocated the process table before this child forked.
-        let start = unsafe { &(*table_ptr()).chrono_start };
-        // Boot 34 needed 16 s from Chrono launch to the first BackBoard swap.
-        // Keep the first child asleep until actual readiness even during a cold start.
-        if let Some(ready) = start.wait_once(18_000_000_000) {
-            logf!(
-                "ikernel: chronod startup: %s",
-                if ready { c"BackBoard swaps ready" } else { c"bounded fallback" }.as_ptr()
-            );
-        }
-    }
+    loader::radio::prepare(path_cstr);
+    wait_for_backboard(path_cstr);
     ilog!(kLoad, "exec %s: dyld %#llx sp %#llx", path_cstr.as_ptr(), dyld.entry, sp);
     let r = threads::GuestRegs { x: [0; 8], sp, pc: dyld.entry, x18: 0 };
     enter_guest(&r);
@@ -2053,6 +2085,9 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         trap::necp_reset(trap::NecpReset::Spawn);
     }
 
+    if setexec {
+        crate::bsd_aio::exec();
+    }
     // File actions.
     let mut keep = [false; 1025];
     if fa != 0 {
@@ -2263,14 +2298,14 @@ pub fn fork() -> Sys {
     trap::reset_sync_after_fork();
     let th = current_thread();
     if !th.is_null() {
-        let thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
+        guest_signals_on_fork(th);
+        let thread_port = ipc::ThreadPort::create();
         // SAFETY: th is this thread's live ThreadHost block.
         unsafe {
             (*th).host_tid = libc::gettid();
-            (*th).thread_port = thread_port;
+            (*th).set_thread_port(thread_port);
             (*th).reply_port = 0;
         }
-        guest_signals_on_fork(th);
     }
     trap::necp_reset(trap::NecpReset::Fork);
     Sys::ok2(pid as u64, 1)
@@ -2303,6 +2338,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
         );
     }
     // Other threads of the old image end with it (exec keeps only the calling thread).
+    crate::bsd_aio::exec();
     threads::kill_others();
     threads::reset_after_fork();
     kevent::reset_after_fork();
@@ -3249,19 +3285,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chrono_start_only_for_stock_daemon() {
-        assert!(chrono_display_client(c"/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod"));
-        assert!(!chrono_display_client(c"/usr/libexec/backboardd"));
-        assert!(!chrono_display_client(c"/sbin/launchd"));
-        assert!(!chrono_display_client(c"/Applications/Other.app/chronod"));
+    fn display_start_only_for_stock_clients_with_independent_first_launches() {
+        let chrono =
+            display_client_index(c"/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod").unwrap();
+        let calls =
+            display_client_index(c"/System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd")
+                .unwrap();
+        assert_eq!(DISPLAY_CLIENTS[chrono].timeout_ns, 18_000_000_000);
+        assert_eq!(DISPLAY_CLIENTS[calls].timeout_ns, 12_000_000_000);
+        let starts: [DisplayStart; DISPLAY_CLIENTS.len()] = Default::default();
+        assert_eq!(starts[chrono].wait_once(0), Some(false));
+        assert_eq!(starts[calls].wait_once(0), Some(false));
+        assert_eq!(starts[chrono].wait_once(0), None);
+        assert_eq!(starts[calls].wait_once(0), None);
+        for other in [
+            c"/usr/libexec/backboardd",
+            c"/sbin/launchd",
+            c"/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter",
+            c"/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenterMobileHelper",
+            c"/Applications/Other.app/chronod",
+            c"/Applications/Other.app/callservicesd",
+        ] {
+            assert_eq!(display_client_index(other), None);
+        }
     }
 
     #[test]
-    fn chrono_start_skips_ready_display_and_never_retries_a_timeout() {
-        let ready = ChronoStart::default();
+    fn display_start_skips_ready_display_and_never_retries_a_timeout() {
+        let ready = DisplayStart::default();
         ready.ready();
         assert_eq!(ready.wait_once(0), None);
-        let headless = ChronoStart::default();
+        let headless = DisplayStart::default();
         assert_eq!(headless.wait_once(0), Some(false));
         assert_eq!(headless.wait_once(0), None);
         headless.ready();
@@ -3269,8 +3323,8 @@ mod tests {
     }
 
     #[test]
-    fn chrono_start_handles_worker_racing_the_first_client() {
-        let start = ChronoStart::default();
+    fn display_start_handles_worker_racing_the_first_client() {
+        let start = DisplayStart::default();
         std::thread::scope(|scope| {
             let client = scope.spawn(|| start.wait_once(1_000_000_000));
             start.ready();
@@ -3283,6 +3337,9 @@ mod tests {
     fn native_sapd_only_supplies_the_mescal_client_to_catalog_programs() {
         for target in [
             b"/Applications/AppStore.app/AppStore".as_slice(),
+            b"/Applications/Stocks.app/Stocks",
+            b"/private/preboot/Cryptexes/OS/Applications/Stocks.app/Stocks",
+            b"/System/Cryptexes/OS/Applications/Stocks.app/Stocks",
             b"/System/Cryptexes/OS/Applications/Weather.app/Weather",
             b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
         ] {
@@ -3295,6 +3352,9 @@ mod tests {
             b"/usr/libexec/fairplayd.H2",
             b"/tmp/appstored",
             b"/var/mobile/Containers/Bundle/Application/foo/AppStore.app/AppStore",
+            b"/var/mobile/Containers/Bundle/Application/foo/Stocks.app/Stocks",
+            b"/Applications/Stocks.app/Stocks.old",
+            b"/Applications/Stocks.app/PlugIns/StocksDiagnosticExtension.appex/StocksDiagnosticExtension",
             b"/Applications/Music.app/Music.old",
             b"/usr/libexec/locationd",
         ] {
@@ -3306,6 +3366,23 @@ mod tests {
         assert_eq!(merge_dyld_insert_entry(value, MESCAL), entry);
     }
 
+    // set_root changes process-wide state. Keep each fixture that replaces it
+    // in a fresh process so it cannot invalidate the path tests' shared root.
+    fn isolated_guest_root(name: &str) -> bool {
+        const CHILD: &str = "IKERNEL_TEST_GUEST_ROOT";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, name)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        false
+    }
+
     #[test]
     fn checked_exec_path_selects_the_installed_gnss_bridge() {
         use std::ffi::CString;
@@ -3313,16 +3390,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
-        const CHILD: &str = "IKERNEL_TEST_GPSD_EXEC_PATH";
-        // The guest root is process-wide. Run this fixture in its own test process.
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "proc::tests::checked_exec_path_selects_the_installed_gnss_bridge"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        if !isolated_guest_root("proc::tests::checked_exec_path_selects_the_installed_gnss_bridge") {
             return;
         }
 
@@ -3369,6 +3437,9 @@ mod tests {
 
     #[test]
     fn springboard_gets_ultra_island_dylib_merged_cleanly_when_present() {
+        if !isolated_guest_root("proc::tests::springboard_gets_ultra_island_dylib_merged_cleanly_when_present") {
+            return;
+        }
         assert_eq!(
             wants_ultra_island_dylib(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true),
             Some(kUltraIslandDylibPath.to_bytes())

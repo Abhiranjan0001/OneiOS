@@ -28,9 +28,15 @@
 use crate::adb::{last_lines, Adb};
 use crate::log;
 use anyhow::{anyhow, bail, Context, Result};
+use oneios_fwprep::data::{airplay_clock_default, AIRPLAY_PREFS};
+pub use oneios_fwprep::launchd::DNS_UDP_MARKER;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+mod backup;
+mod clockcheck;
+mod home;
+mod netbench;
 
 /// Where ikernel lives on the phone.
 pub const IK_DIR: &str = "/data/local/tmp/oneios/ikernel";
@@ -88,10 +94,31 @@ pub const IPSW_MEMBERS: [&str; 3] =
 /// The default models: the Galaxy S24 Ultra (SM-S928B, SM-S928U, ...).
 const DEFAULT_MODELS: &str = "SM-S928";
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraLenses {
+    /// Use the installed HAL inventory. Older S24 Ultra runtimes can use the original measured profile.
+    Auto,
+    /// Require a complete, read-only enumeration from the staged camctl.
+    Hal,
+    /// Use the original SM-S928 lens map, without contacting the camera provider.
+    S24,
+}
+
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Quarantine the generated ambient ClockPoster cache after repeated missing-descriptor crashes (iOS stopped).
     RepairAmbientClock,
+    /// Find specific app identifiers in the saved native Dock and Home Screen. Slots are one-based.
+    Home {
+        #[arg(required = true, value_name = "BUNDLE_ID")]
+        bundles: Vec<String>,
+    },
+    /// Save and verify the installed V54 runtime and guest update files before changing a stopped root
+    Backup {
+        /// New private output directory
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Push `oneios-tool build ikernel`'s output (bin/, guest/, gpu/) to /data/local/tmp/oneios/ikernel, checked
     Stage {
         /// The build's output folder
@@ -209,6 +236,24 @@ pub enum Command {
         #[arg(long)]
         save: Option<PathBuf>,
     },
+    /// Check Mach clocks, wake deadlines and local TimeSync on a stopped takeover root
+    Clockcheck {
+        /// Output directory of build ikernel guest --guest-parts tests
+        #[arg(long, default_value = "out/ikernel")]
+        from: PathBuf,
+    },
+    /// Check disk-backed audio reads, writes and completion waits on a stopped takeover root
+    Aiocheck {
+        /// Output directory of build ikernel guest --guest-parts tests
+        #[arg(long, default_value = "out/ikernel")]
+        from: PathBuf,
+    },
+    /// Compare Android and native iOS loopback TCP on a stopped takeover root
+    Netbench {
+        /// Output directory of build ikernel guest --guest-parts netbench
+        #[arg(long, default_value = "out/ikernel")]
+        from: PathBuf,
+    },
     /// Drive a true high-rate (default 120 Hz) continuous touch-drag benchmark on a live ikernel session with zero
     /// phone-side usleep forks, and report scanout FPS, delivery latency, KGSL clock, and temperatures
     Bench {
@@ -242,9 +287,15 @@ pub enum Command {
         /// ikernel-root/System/Library/MediaCapture/ISP.mediacapture
         #[arg(long)]
         camera_provider: Option<PathBuf>,
+        /// Source for the V54 lens map. No sensor is opened for capture.
+        #[arg(long, value_enum, default_value_t = CameraLenses::Auto)]
+        camera_lenses: CameraLenses,
         /// Optional local ikernel-gpsd binary to stage into ikernel-root/usr/libexec/ikernel-gpsd
         #[arg(long)]
         gpsd: Option<PathBuf>,
+        /// Stage the signed UDP-only idroid-dns helper and move DNS-SD back to stock mDNSResponder
+        #[arg(long, value_name = "FILE")]
+        dns: Option<PathBuf>,
         /// Stage an arm64e Ultra Island dylib for SpringBoard on supported Galaxy Ultras (24B156 only).
         #[arg(long)]
         ultra_island: Option<PathBuf>,
@@ -674,6 +725,67 @@ pub fn stop(adb: &Adb) -> Result<()> {
     Ok(())
 }
 
+// Summarize locally. No Wi-Fi names, IP addresses, request bodies, account details or
+// free-form service errors may cross adb. A service log can outlive a takeover.
+const TAKEOVER_DIAGNOSTICS: &str = r#"
+if [ "$live" = 1 ]; then
+    uplink="$S/data/ikernel-scratch/uplink.state"
+    if [ ! -f "$uplink" ]; then uplink="/proc/$p/root/data/data/ikernel-scratch/uplink.state"; fi
+    if [ -f "$uplink" ] && [ ! -L "$uplink" ]; then
+        awk -F= '
+            $1=="primary" {pri=$2}
+            $1=="wifi_ifname" {wifi=$2}
+            $1=="cell_ifname" {cell=$2}
+            $1=="wifi_ip" && $2!="" && $2!="0.0.0.0" {ip=1}
+            $1=="wifi_gateway" && $2!="" && $2!="0.0.0.0" {gw=1}
+            $1~/^dns[0-9]+$/ && $2!="" {dns++}
+            END {printf "@@UPLINK primary=%s wifi-ip=%s wifi-gateway=%s dns-servers=%d\n",
+                (pri=="" ? "none" : pri==wifi ? "wifi" : pri==cell ? "cellular" : "other"),
+                (ip ? "yes" : "no"), (gw ? "yes" : "no"), dns+0}' "$uplink"
+    else
+        echo '@@UPLINK state unavailable'
+    fi
+fi
+service_log="$S/ikernel-root/private/var/tmp/oneios-sapd.log"
+if [ -f "$service_log" ] && [ ! -L "$service_log" ]; then
+    scope=saved
+    if [ "$live" = 1 ] && [ "$service_log" -nt "$S/session/xnuhost.pid" ]; then scope=live; fi
+    tail -c 65536 "$service_log" 2>/dev/null | awk -v scope="$scope" '
+        function fault(line) {
+            line=tolower(line)
+            if (line~/dns|name resolution|resolve|lookup|getaddrinfo|name or service|nodename nor servname/) {dns++; return "dns"}
+            if (line~/warm-up did not complete/) return "warmup"
+            if (line~/certificate|tls|ssl/) return "tls"
+            if (line~/connect|network|timed out|timeout|unreachable/) return "network"
+            if (line~/asset|no such file|permission denied/) return "files"
+            if (line~/http/) return "http"
+            return "other"
+        }
+        /^sapd: listening on 127[.]0[.]0[.]1:8099/ {starts++; ok=deferred=bad=warm=ready=dns=0; last=""}
+        /^sapd: signer ready/ {ready=1}
+        /^warning: signer warm-up attempt .* failed/ {warm++; last=fault($0)}
+        /^sign\([0-9]+ bytes\) -> signature / {ok++}
+        /^sign\([0-9]+ bytes\) deferred:/ {deferred++}
+        /^sign\([0-9]+ bytes\) (unavailable|failed):/ {bad++; last=fault($0)}
+        END {printf "@@SAPD %s log tail (%s): ready-event=%d successes=%d deferred=%d failures=%d warmup-warnings=%d dns-errors=%d last-error=%s\n",
+             scope, (starts ? "latest listener" : "partial"), ready+0, ok+0, deferred+0, bad+0, warm+0, dns+0, (last ? last : "none")}'
+else
+    echo '@@SAPD service log unavailable'
+fi
+# Numeric errno only. The kernel ring may have rotated since the disconnect.
+dmesg 2>/dev/null | awk '
+    {s=tolower($0)}
+    s~/dwc3|gadget|configfs|udc|functionfs|ffs[._]/ && s~/fail|busy|not ready|cannot|unable|error|errno|could not|refused/ {
+        errors++
+        if (match(s, /(errno|error|failed|returned|status|ret)[ :=(]+-[0-9][0-9]?[0-9]?[0-9]?([^0-9]|$)/)) {
+            code=substr(s,RSTART,RLENGTH)
+            sub(/^[^-]+/, "", code)
+            if (code+0 >= -4095 && code+0 < 0) last=code+0
+        }
+    }
+    END {if (NR) printf "@@USB kernel buffer: matching errors=%d last-code=%s\n", errors+0, (last ? last : "unavailable")}'
+"#;
+
 pub fn status_script() -> String {
     let mut s = format!("I={IK_DIR}; CG={CGROUP}\n");
     s += "for f in bin/ikernel bin/ikernel-ref bin/fwprep gpu/bin/gpu-host; do if [ -f \"$I/$f\" ]; then echo \"@@FILE $f $(sha256sum < \"$I/$f\" | cut -c1-16)\"; else echo \"@@FILE $f missing\"; fi; done\n";
@@ -690,6 +802,7 @@ if [ -f "$S/ikernel-root/sbin/launchd" ]; then
     p=$(cat "$S/session/xnuhost.pid" 2>/dev/null)
     case "$p" in ''|*[!0-9]*) p=0 ;; esac
     if [ "$p" != 0 ] && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q -- '--mode ikernel'; then
+        live=1
         # Only request the non-signing, non-warming readiness endpoint.
         reply=$(printf 'GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' |
             timeout 3 toybox nc -w 2 127.0.0.1 8099 2>/dev/null | tr -d '\r')
@@ -701,8 +814,12 @@ warming') echo '@@SAPD listener responded, signer not ready' ;;
             *) echo '@@SAPD no verified readiness reply' ;;
         esac
     else
+        live=0
         echo '@@SAPD no live native takeover'
     fi
+"#;
+    s += TAKEOVER_DIAGNOSTICS;
+    s += r#"
 fi
 "#;
     s
@@ -717,6 +834,8 @@ pub fn status(adb: &Adb) -> Result<()> {
             "TAKEOVER" => println!("native takeover: {rest}"),
             "KIT" => println!("image add-on: {rest}"),
             "SAPD" => println!("native SAPD: {rest}"),
+            "UPLINK" => println!("native network: {rest}"),
+            "USB" => println!("USB: {rest}"),
             "ROOT" => println!("root: {rest} ({IK_DIR}/root)"),
             "PREPARE" => println!("prepare-root: {rest}"),
             "PROCS" => println!("running: {rest} processes in {CGROUP}"),
@@ -987,7 +1106,11 @@ pub fn collect_update_items(
     let mut items = Vec::new();
     let mut push_rt = |rel: &str, local: &Path| -> Result<()> {
         valid_rel_path(rel, "runtime file")?;
-        let mode = if rel.starts_with("bin/") { "0755" } else { "0644" };
+        let mode = if rel.starts_with("bin/") || rel == "lib/guest/reims-graphics.bundle/reims-graphics" {
+            "0755"
+        } else {
+            "0644"
+        };
         items.push(UpdateItem {
             local: local.to_path_buf(),
             rel: rel.to_string(),
@@ -1038,6 +1161,13 @@ pub fn collect_update_items(
 }
 
 const CAMERA_PREFS: &str = "private/var/mobile/Library/Preferences/com.apple.camera.plist";
+const NETWORK_DIR: &str = "private/var/preferences/SystemConfiguration";
+const NETWORK_SEEDS: [&str; 3] = ["com.apple.wifi.plist", "NetworkInterfaces.plist", "preferences.plist"];
+
+fn is_network_seed(item: &UpdateItem) -> bool {
+    item.in_root
+        && item.rel.rsplit_once('/').is_some_and(|(dir, name)| dir == NETWORK_DIR && NETWORK_SEEDS.contains(&name))
+}
 
 fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> String {
     let mut s = format!("set -e\nS=/data/local/tmp/oneios\nP={PUSH}-upd\ncd \"$S\"\n");
@@ -1055,11 +1185,43 @@ fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> S
             sha = item.sha256,
             rel = item.rel,
         );
-        if let Some((_, original_sha)) = original_files.iter().find(|(rel, _)| item.in_root && *rel == item.rel) {
-            // Camera's guest owner/mode can differ from Linux's via user.idroid.{owner,mode}.
-            let preserve = if item.rel == CAMERA_PREFS { " -p --preserve=xattr" } else { " -p" };
+        if is_network_seed(item) {
+            // fwprep generated defaults against an empty local directory. Existing
+            // iOS Wi-Fi settings, DNS and interface IDs belong to the guest. Never
+            // pull these files off-device or replace them on a routine update.
             s += &format!(
-                "if [ -f \"{dst}\" ] && [ \"$(sha256sum \"{dst}\" | cut -d' ' -f1)\" = \"{original_sha}\" ]; then\n\
+                r#"D="$S/ikernel-root/{NETWORK_DIR}"
+if [ -e "{dst}" ] || [ -L "{dst}" ] || [ -L "$D" ]; then
+    echo "@@SKIPPED {rel} already configured"
+else
+    mkdir -p "$D"
+    tmp=$(mktemp "$D/.oneios-seed.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    cat "{src}" > "$tmp"
+    chmod {mode} "$tmp"
+    if ln "$tmp" "{dst}" 2>/dev/null; then
+        echo "@@UPDATED ikernel-root/{rel} {sha}"
+    elif [ -e "{dst}" ] || [ -L "{dst}" ]; then
+        echo "@@SKIPPED {rel} created during sync"
+    else
+        exit 1
+    fi
+    rm -f "$tmp"
+    trap - EXIT
+fi
+"#,
+                rel = item.rel,
+                sha = item.sha256,
+                mode = item.mode,
+            );
+            continue;
+        }
+        if let Some((_, original_sha)) = original_files.iter().find(|(rel, _)| item.in_root && *rel == item.rel) {
+            // Mobile's guest owner/mode can differ from Linux's via user.idroid.{owner,mode}.
+            let preserve =
+                if matches!(item.rel.as_str(), CAMERA_PREFS | AIRPLAY_PREFS) { " -p --preserve=xattr" } else { " -p" };
+            s += &format!(
+                "if [ ! -L \"{dst}\" ] && [ -f \"{dst}\" ] && [ \"$(sha256sum \"{dst}\" | cut -d' ' -f1)\" = \"{original_sha}\" ]; then\n\
                    rm -f \"{dst}.part\"\n\
                    cp{preserve} \"{dst}\" \"{dst}.part\"\n\
                    cat \"{src}\" > \"{dst}.part\"\n\
@@ -1073,7 +1235,7 @@ fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> S
             );
             continue;
         }
-        if item.in_root && item.rel == CAMERA_PREFS {
+        if item.in_root && matches!(item.rel.as_str(), CAMERA_PREFS | AIRPLAY_PREFS) {
             // A first-run seed has no previous hash. Never replace a file created since the pull.
             // Root creates the host file. Without an owner xattr, ikernel's darwin::default_owner
             // maps /private/var/mobile to guest 501:501, so mode 0600 gives mobile read/write.
@@ -1121,7 +1283,10 @@ fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> S
 
 fn update_staged(adb: &Adb, items: &[UpdateItem], original_files: &[(String, String)]) -> Result<()> {
     let push_dir = format!("{PUSH}-upd");
-    adb.shell(&format!("rm -rf {push_dir} && mkdir -p {push_dir}"))?;
+    let setup = adb.shell(&format!("umask 077; rm -rf {push_dir} && mkdir {push_dir}"))?;
+    if !setup.ok() {
+        bail!("creating private update directory failed");
+    }
     for (idx, item) in items.iter().enumerate() {
         let dest = format!("{push_dir}/f{idx}");
         adb.push(&item.local.display().to_string(), &dest)
@@ -1143,21 +1308,39 @@ fn update_staged(adb: &Adb, items: &[UpdateItem], original_files: &[(String, Str
     Ok(())
 }
 
-pub fn diag(adb: &Adb, stacks: bool, save: Option<&Path>) -> Result<()> {
-    let panel = adb.root(
-        r#"
-for node in /sys/class/drm/sde-crtc-0/{measured_fps,retire_frame_event} /sys/class/lcd/panel/{vrr,alpm,vrr_lfd}; do
+const PANEL_SAMPLE: &str = r#"
+crtc=/sys/class/drm/sde-crtc-0
+panel=/sys/class/lcd/panel
+for node in "$crtc/measured_fps" "$crtc/retire_frame_event" "$panel/vrr" "$panel/alpm" "$panel/vrr_lfd"; do
     [ -r "$node" ] || continue
     echo "${node##*/}:"
-    case "$node" in
-        */vrr_lfd) sed -n '/^\[result\]/,$p' "$node" ;;
-        *) cat "$node" ;;
-    esac
+    cat "$node"
 done
-"#,
-    )?;
-    if !panel.out.trim().is_empty() {
-        println!("Controller sample and panel limits (physical OLED refresh unknown)\n{}", panel.out.trim());
+note=/sys/module/msm_drm/notes/.note.gnu.build-id
+if [ -r "$note" ]; then
+    printf '\n@@MSM_DRM_NOTE\n'
+    od -An -v -tx1 "$note"
+fi
+"#;
+
+fn module_build_id(dump: &str) -> Option<String> {
+    // Little-endian ELF NT_GNU_BUILD_ID. Only the descriptor is the ID.
+    let bytes = dump.split_whitespace().map(|b| u8::from_str_radix(b, 16)).collect::<Result<Vec<_>, _>>().ok()?;
+    let [4, 0, 0, 0, a, b, c, d, 3, 0, 0, 0, b'G', b'N', b'U', 0, desc @ ..] = bytes.as_slice() else {
+        return None;
+    };
+    let size = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+    (size > 0 && desc.len() == size.checked_next_multiple_of(4)?).then(|| hex(&desc[..size]))
+}
+
+pub fn diag(adb: &Adb, stacks: bool, save: Option<&Path>) -> Result<()> {
+    let panel = adb.root(PANEL_SAMPLE)?;
+    let (sample, note) = panel.out.split_once("\n@@MSM_DRM_NOTE\n").unwrap_or((&panel.out, ""));
+    if !sample.trim().is_empty() {
+        println!("Controller sample and panel limits (physical OLED refresh unknown)\n{}", sample.trim());
+    }
+    if let Some(id) = module_build_id(note) {
+        println!("msm_drm GNU build ID: {id}");
     }
     let sig_script = if stacks {
         "GPID=$(pidof ikernel-gpuhost 2>/dev/null | awk '{print $1}'); \
@@ -1281,24 +1464,110 @@ fn pack_evdev_octal(kind: u16, code: u16, value: i32) -> String {
     out
 }
 
-fn bench_scanout(log: &str) -> Option<(usize, f64, f64)> {
-    // Omit reports that can include idle time before touch or adb latency after release.
-    let mut windows = log.lines().filter_map(|line| {
-        let (_, sample) = line.split_once("gpu-host: the scanout: ")?;
-        let (frames, rest) = sample.split_once(" frames to the panel in ")?;
-        let seconds = rest.split_once(" s (")?.0.parse::<f64>().ok()?;
-        (seconds.is_finite() && seconds > 0.0).then_some((frames.parse::<u32>().ok()?, seconds))
-    });
-    windows.next()?;
-    windows.next_back()?;
-    let (mut count, mut frames, mut elapsed, mut low) = (0, 0u64, 0.0, f64::INFINITY);
-    for (n, seconds) in windows {
-        count += 1;
-        frames += u64::from(n);
-        elapsed += seconds;
-        low = low.min(f64::from(n) / seconds);
+const BENCH_LOG: &str = "/data/local/tmp/oneios/session/xnuhost.log";
+
+fn log_position(header: &str) -> Result<(u64, usize)> {
+    let (inode, bytes) = header.trim().split_once(' ').context("missing benchmark log position")?;
+    Ok((inode.parse()?, bytes.parse()?))
+}
+
+// A last-line marker can occur many times. Split at the original byte count, before
+// decoding UTF-8 or normalizing line endings, and reject a replaced or truncated log.
+fn bench_snapshot(before: (u64, usize), snapshot: &[u8]) -> Result<(&[u8], &[u8])> {
+    let newline = snapshot.iter().position(|&b| b == b'\n').context("missing benchmark log header")?;
+    let (inode, size) = log_position(std::str::from_utf8(&snapshot[..newline])?)?;
+    if inode != before.0 || size < before.1 {
+        bail!("session log replaced or truncated during benchmark");
     }
-    (count > 0).then_some((count, frames as f64 / elapsed, low))
+    let log = snapshot[newline + 1..].get(..size).context("short benchmark log read")?;
+    Ok((log, &log[before.1..]))
+}
+
+struct ScanoutWindow {
+    end: Option<f64>,
+    frames: u32,
+    seconds: f64,
+    drops: Option<u32>,
+    waits: Option<u32>,
+}
+
+fn scanout_window(line: &str) -> Option<ScanoutWindow> {
+    let (prefix, sample) = line.split_once("gpu-host: the scanout: ")?;
+    let (frames, rest) = sample.split_once(" frames to the panel in ")?;
+    let (duration, counters) = rest.split_once(" s (")?;
+    let seconds = duration.parse::<f64>().ok()?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return None;
+    }
+    let end = prefix
+        .trim_start()
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']'))
+        .and_then(|(stamp, _)| stamp.parse::<f64>().ok())
+        .filter(|n| n.is_finite());
+    let counter = |suffix: &str| {
+        counters.trim_end_matches(')').split(',').find_map(|v| v.trim().strip_suffix(suffix)?.parse().ok())
+    };
+    Some(ScanoutWindow {
+        end,
+        frames: frames.parse().ok()?,
+        seconds,
+        drops: counter(" dropped"),
+        waits: counter(" waits for release"),
+    })
+}
+
+fn bench_scanout(log: &str) -> String {
+    // gpuhost resets its counters after every report. The receiver's ten-second
+    // "frames flipped" reports cover the same frames and must never be added.
+    let mut last_end = None;
+    let mut windows = Vec::new();
+    for window in log.lines().filter_map(scanout_window) {
+        if let Some(end) = window.end {
+            // Durations are rounded to 10 ms, log timestamps to 1 ms.
+            if last_end.is_some_and(|last| end - window.seconds < last - 0.006_001) {
+                continue;
+            }
+            last_end = Some(end);
+        }
+        windows.push(window);
+    }
+    // Omit reports that can include idle time before touch or adb latency after release.
+    if windows.len() < 3 {
+        return "scanout: insufficient complete windows".into();
+    }
+    let complete = &windows[1..windows.len() - 1];
+    let fps = |w: &ScanoutWindow| f64::from(w.frames) / w.seconds;
+    let worst = complete.iter().min_by(|a, b| fps(a).total_cmp(&fps(b))).expect("at least one complete window");
+    let frames: u64 = complete.iter().map(|w| u64::from(w.frames)).sum();
+    let elapsed: f64 = complete.iter().map(|w| w.seconds).sum();
+    let total = |field: fn(&ScanoutWindow) -> Option<u32>| {
+        complete
+            .iter()
+            .map(|w| field(w).map(u64::from))
+            .sum::<Option<u64>>()
+            .map_or_else(|| "unknown".to_owned(), |v| v.to_string())
+    };
+    let stamp = worst.end.map(|t| format!(" ending [{t:.3}]")).unwrap_or_default();
+    format!(
+        "scanout: {} complete windows, {frames} frames / {elapsed:.2} s, weighted mean {:.2} FPS, \
+         lowest window {:.2} FPS ({} frames / {:.2} s{stamp}), {} dropped, {} waits for release",
+        complete.len(),
+        frames as f64 / elapsed,
+        fps(worst),
+        worst.frames,
+        worst.seconds,
+        total(|w| w.drops),
+        total(|w| w.waits)
+    )
+}
+
+fn present_warning(line: &str) -> bool {
+    line.contains("gpu-host: the display: surface ") && line.contains("present is still in flight after 50 ms")
+}
+
+fn present_warnings(log: &str) -> usize {
+    log.lines().filter(|line| present_warning(line)).collect::<std::collections::HashSet<_>>().len()
 }
 
 pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool) -> Result<()> {
@@ -1379,7 +1648,8 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
         std::thread::sleep(Duration::from_millis(900));
     }
 
-    let marker = adb.root_ok("tail -n 1 /data/local/tmp/oneios/session/xnuhost.log\n", "reading benchmark boundary")?;
+    let position = format!("stat -c \"%i %s\" {BENCH_LOG}");
+    let before = log_position(&adb.root_ok(&format!("{position}\n"), "reading benchmark boundary")?)?;
     let total_steps = (seconds as usize).saturating_mul(hz as usize);
     let interval = Duration::from_nanos(1_000_000_000 / u64::from(hz));
     let start = Instant::now();
@@ -1442,7 +1712,11 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
         (total_steps as f64) * 1000.0 / (elapsed_ms.max(1) as f64)
     );
 
-    let log_res = adb.root("cat /data/local/tmp/oneios/session/xnuhost.log 2>/dev/null || true\n")?;
+    let snapshot = adb.exec_out(&adb.root_cmd(&format!("{position} && cat {BENCH_LOG}")))?.wait_with_output()?;
+    if !snapshot.status.success() {
+        bail!("reading benchmark log failed with {}", snapshot.status);
+    }
+    let (log, gesture) = bench_snapshot(before, &snapshot.stdout)?;
     println!("after:  {}", read_hw());
     if let Some(path) = save {
         if let Some(parent) = path.parent() {
@@ -1450,29 +1724,19 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
                 fs::create_dir_all(parent).with_context(|| parent.display().to_string())?;
             }
         }
-        fs::write(path, &log_res.out).with_context(|| path.display().to_string())?;
-        println!("saved {} lines to {}", log_res.out.lines().count(), path.display());
+        fs::write(path, log).with_context(|| path.display().to_string())?;
+        println!("saved {} lines to {}", log.iter().filter(|&&b| b == b'\n').count(), path.display());
     }
-    let marker = marker.trim_end();
-    let run = log_res
-        .out
-        .lines()
-        .position(|l| l == marker)
-        .filter(|_| !marker.is_empty())
-        .ok_or_else(|| anyhow!("benchmark boundary missing from session log, cannot attribute scanout"))?;
-    let gesture = log_res.out.lines().skip(run + 1).collect::<Vec<_>>().join("\n");
-    match bench_scanout(&gesture) {
-        Some((n, mean, low)) => {
-            println!("scanout: {n} complete windows, weighted mean {mean:.2} FPS, lowest window {low:.2} FPS")
-        }
-        None => println!("scanout: insufficient complete windows"),
-    }
+    let gesture = String::from_utf8_lossy(gesture);
+    println!("{}", bench_scanout(&gesture));
+    println!("gesture: {} distinct >50 ms present warnings (rate-limited)", present_warnings(&gesture));
     println!("\n=== gesture scanout and delivery latency ===");
     let lines: Vec<&str> = gesture
         .lines()
         .filter(|l| {
             l.contains("the scanout: ")
                 || l.contains("ikernel: scanout: ")
+                || present_warning(l)
                 || (l.contains("gpu-host: delivery") && l.contains("backboardd"))
         })
         .collect();
@@ -1505,6 +1769,11 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
     let adb = connect(serial)?;
     match command {
         Command::Stage { dir } => stage(&adb, &dir).map(|_| 0),
+        Command::Clockcheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Clock).map(|_| 0),
+        Command::Aiocheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Aio).map(|_| 0),
+        Command::Netbench { from } => netbench::run(&adb, &from).map(|_| 0),
+        Command::Backup { out } => backup::run(&adb, &out).map(|_| 0),
+        Command::Home { bundles } => home::run(&adb, &bundles).map(|_| 0),
         Command::PrepareRoot { ipsw, rust, min_free_gb, force } => {
             prepare_root(&adb, ipsw.as_deref(), rust, min_free_gb, force).map(|_| 0)
         }
@@ -1530,14 +1799,27 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::Update { .. } => update_staged(&adb, update_items.as_deref().unwrap(), &[]).map(|_| 0),
         Command::Diag { stacks, save } => diag(&adb, stacks, save.as_deref()).map(|_| 0),
         Command::Bench { seconds, hz, save, unlock } => bench(&adb, seconds, hz, save.as_deref(), unlock).map(|_| 0),
-        Command::SyncV54 { devicetree, audio_driver, camera_provider, gpsd, ultra_island, oneios_app } => sync_v54(
+        Command::SyncV54 {
+            devicetree,
+            audio_driver,
+            camera_provider,
+            camera_lenses,
+            gpsd,
+            dns,
+            ultra_island,
+            oneios_app,
+        } => sync_v54(
             &adb,
-            devicetree.as_deref(),
-            audio_driver.as_deref(),
-            camera_provider.as_deref(),
-            gpsd.as_deref(),
-            ultra_island.as_deref(),
-            oneios_app.as_deref(),
+            V54Input {
+                devicetree: devicetree.as_deref(),
+                audio_driver: audio_driver.as_deref(),
+                camera_provider: camera_provider.as_deref(),
+                camera_lenses,
+                gpsd: gpsd.as_deref(),
+                dns: dns.as_deref(),
+                ultra_island: ultra_island.as_deref(),
+                oneios_app: oneios_app.as_deref(),
+            },
         )
         .map(|_| 0),
     }
@@ -1600,14 +1882,18 @@ pub fn sync_v54_extra_items(
 }
 
 /// Builds the `IdentityProfile` for `sync-v54` from `/data/local/tmp/oneios/config/xnuhost.conf` (when present)
-/// and the host phone's `gsm.version.baseband` property (falling back to `"1.50.01"` when empty).
+/// and the host phone's `gsm.version.baseband` property when available.
 pub fn load_sync_identity_profile(
     conf_text: Option<&str>,
     host_baseband: Option<&str>,
 ) -> oneios_fwprep::registry::IdentityProfile {
     let mut profile = conf_text.map(oneios_fwprep::registry::IdentityProfile::from_xnuhost_conf).unwrap_or_default();
-    let bb = host_baseband.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("1.50.01");
-    profile.baseband_version = Some(bb.to_string());
+    // Use the first populated slot, as in xnuhost's native baseband link. An empty slot list
+    // supplies no firmware evidence. Keep the value safe for the line-based identity file.
+    profile.baseband_version = host_baseband
+        .and_then(|raw| raw.split(',').map(str::trim).find(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown")))
+        .filter(|s| s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic()))
+        .map(str::to_owned);
     profile
 }
 
@@ -1851,7 +2137,7 @@ fn inject_island(bytes: &[u8], model: &str) -> Result<Vec<u8>> {
 /// Syncs all hosted OneiOS iPhone18,2 (V54AP, 24B156) patches to `/data/local/tmp/oneios/ikernel-root`:
 /// 1. Pulls `/data/local/tmp/oneios/config/xnuhost.conf` (`identity-*`) and host `gsm.version.baseband`, then
 ///    rebuilds V54AP `registry.bin` (exclaves stripped, sRGB gamut, 256-byte linear display pipe, `AppleARMBacklight`,
-///    `AppleSPUHapticsAudioDriver`, OLED/AOD properties, clean `/baseband` IMEI + modem firmware, serial/MLB/model)
+///    `AppleSPUHapticsAudioDriver`, OLED/AOD properties, optional `/baseband` IMEI and firmware version, serial/MLB/model)
 ///    and enriches `System/Library/Caches/idroid/identity`.
 /// 2. Pulls existing preferences, `disabled.plist`, and `System/Library/xpc/launchd.plist`, merges hosted
 ///    `prefs.toml` (including Always-On Display + `Preferences` watchdog exemptions + clearing `SBDontLockEver`) +
@@ -1864,15 +2150,75 @@ fn inject_island(bytes: &[u8], model: &str) -> Result<Vec<u8>> {
 ///    `System/Library/MediaCapture/ISP.mediacapture`.
 /// 5. Applies the verified 24B156 `-[CADisplayMode preferredScale]` @3x patch to `dyld_shared_cache_arm64e.01`
 ///    (gated on UUID `78b55cff20f43a3981afb6530b7e9789` and exact original/patched words).
-pub fn sync_v54(
-    adb: &Adb,
-    devicetree: Option<&Path>,
-    audio_driver: Option<&Path>,
-    camera_provider: Option<&Path>,
-    gpsd: Option<&Path>,
-    ultra_island: Option<&Path>,
-    oneios_app: Option<&Path>,
-) -> Result<()> {
+struct V54Input<'a> {
+    devicetree: Option<&'a Path>,
+    audio_driver: Option<&'a Path>,
+    camera_provider: Option<&'a Path>,
+    camera_lenses: CameraLenses,
+    gpsd: Option<&'a Path>,
+    dns: Option<&'a Path>,
+    ultra_island: Option<&'a Path>,
+    oneios_app: Option<&'a Path>,
+}
+
+fn dns_payload(path: &Path) -> Result<Vec<u8>> {
+    let binary = fs::read(path).with_context(|| format!("reading --dns {}", path.display()))?;
+    if validate_oneios_app_header(&binary).is_err() {
+        bail!("--dns requires an arm64e Mach-O executable");
+    }
+    let slices = oneios_tweaks::macho::describe(&binary).map_err(|e| anyhow!("--dns signature: {e}"))?;
+    if !matches!(slices.as_slice(), [s] if s.identifier=="idroid-dns")
+        || !binary.windows(DNS_UDP_MARKER.len()).any(|w| w == DNS_UDP_MARKER.as_bytes())
+    {
+        bail!("--dns requires the UDP-only idroid-dns from 'oneios-tool build ikernel guest --guest-parts dns'");
+    }
+    Ok(binary)
+}
+
+// This backend only enumerates characteristics. Never borrow an Android
+// CameraService client or open a stream while preparing an inactive root.
+const CAMERA_INVENTORY: &str = r#"
+if pidof xnuhost ikernel >/dev/null 2>&1; then exit 2; fi
+ctl=/data/local/tmp/oneios/runtime/bin/camctl
+[ ! -L "$ctl" ] || exit 2
+if [ ! -x "$ctl" ] || ! grep -aFq oneios-camera-v1 "$ctl"; then
+    echo @@NO_INVENTORY
+    exit 0
+fi
+exec toybox timeout -k 1 12 "$ctl" --backend hal inventory
+"#;
+
+fn camera_lens_map(
+    model: &str,
+    mode: CameraLenses,
+    inventory: Option<&str>,
+) -> Result<std::collections::HashMap<String, oneios_fwprep::camera::CameraLens>> {
+    let s24 = model.starts_with(DEFAULT_MODELS);
+    if mode == CameraLenses::S24 || (mode == CameraLenses::Auto && inventory.is_none() && s24) {
+        if !s24 {
+            bail!("--camera-lenses s24 requires an SM-S928");
+        }
+        eprintln!("sync-v54 camera: using the SM-S928 baseline lens map");
+        return Ok(oneios_fwprep::camera::s24_ultra_default_lenses());
+    }
+    let records = inventory.context("stage a matching runtime/bin/camctl with HAL inventory support first")?;
+    let lenses = oneios_fwprep::camera_inventory::parse_inventory(records)
+        .map_err(|e| anyhow!("invalid HAL camera inventory: {e}"))?;
+    // A busy or partially enumerated logical group must not quietly remove a
+    // real S24 lens. Other Samsung models can have fewer physical cameras.
+    let roles: Vec<_> = records.split_whitespace().filter_map(|v| v.strip_prefix("role=")).collect();
+    if s24 && !["ultrawide", "tele3", "tele5"].iter().all(|r| roles.contains(r)) {
+        bail!("incomplete SM-S928 camera inventory, preserve the current profile or use --camera-lenses s24");
+    }
+    eprintln!("sync-v54 camera: HAL roles {}", roles.join(", "));
+    Ok(lenses)
+}
+
+fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let V54Input { devicetree, audio_driver, camera_provider, camera_lenses, gpsd, dns, ultra_island, oneios_app } =
+        input;
+    let dns_binary = dns.map(dns_payload).transpose()?;
     let island = if let Some(path) = ultra_island {
         use std::io::Read;
         let mut header = [0; 32];
@@ -1894,6 +2240,14 @@ pub fn sync_v54(
     let extra_items = sync_v54_extra_items(audio_driver, camera_provider, gpsd)?;
     let work = std::env::temp_dir().join(format!("oneios-sync-v54-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
+    fs::DirBuilder::new().mode(0o700).create(&work)?;
+    struct WorkGuard<'a>(&'a Path);
+    impl Drop for WorkGuard<'_> {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(self.0);
+        }
+    }
+    let _guard = WorkGuard(&work);
     let root_tmp = work.join("root");
     let idroid_dir = root_tmp.join("System/Library/Caches/idroid");
     let cs_dir = root_tmp.join("System/Library/CoreServices");
@@ -1933,10 +2287,19 @@ pub fn sync_v54(
          rm -rf \"$P\" && mkdir -p \"$P\"\n\
          CONF=/data/local/tmp/oneios/config/xnuhost.conf\n\
          if [ -e \"$CONF\" ]; then cp \"$CONF\" \"$P/xnuhost.conf\"; else touch \"$P/xnuhost.conf\"; fi\n\
-         getprop gsm.version.baseband > \"$P/baseband_version\" 2>/dev/null || true\n\
+         getprop gsm.version.baseband > \"$P/baseband_version\" 2>/dev/null || : > \"$P/baseband_version\"\n\
          cp \"$R/System/Library/CoreServices/SystemVersion.plist\" \"$P/SystemVersion.plist\" 2>/dev/null || true\n\
-         cp \"$R/private/var/db/com.apple.xpc.launchd/disabled.plist\" \"$P/disabled.plist\" 2>/dev/null || true\n\
+         if [ -f \"$R/private/var/db/com.apple.xpc.launchd/disabled.plist\" ]; then\n\
+           cp \"$R/private/var/db/com.apple.xpc.launchd/disabled.plist\" \"$P/disabled.plist\"\n\
+           echo '@@V54_DISABLED_PRESENT'\n\
+         fi\n\
          if [ -e \"$R/{CAMERA_PREFS}\" ]; then cp \"$R/{CAMERA_PREFS}\" \"$P/com.apple.camera.plist\"; else echo '@@CAMERA_PREFS_ABSENT'; fi\n\
+         if [ -L \"$R/{AIRPLAY_PREFS}\" ]; then echo '@@REFUSED symlink at AirPlay preferences'; exit 1; fi\n\
+         if [ -e \"$R/{AIRPLAY_PREFS}\" ]; then\n\
+           [ -f \"$R/{AIRPLAY_PREFS}\" ] || exit 1\n\
+           digest=$(sha256sum \"$R/{AIRPLAY_PREFS}\" | cut -d' ' -f1)\n\
+           echo \"@@AIRPLAY_PREFS $digest\"\n\
+         else echo '@@AIRPLAY_PREFS absent'; fi\n\
          cp \"$R/private/var/root/Library/Preferences/.GlobalPreferences.plist\" \"$P/root_GlobalPreferences.plist\" 2>/dev/null || true\n\
          cp \"$R/private/var/preferences/.GlobalPreferences.plist\" \"$P/sys_GlobalPreferences.plist\" 2>/dev/null || true\n\
          LP=\"$R/{launchd_rel}\"\n\
@@ -1945,7 +2308,8 @@ pub fn sync_v54(
            cp \"$LP\" \"$P/launchd.plist\"\n\
          fi\n\
          if [ -f \"$R/usr/libexec/idroid-dns\" ]; then\n\
-           echo 1 > \"$P/has_idroid_dns\"\n\
+           cp \"$R/usr/libexec/idroid-dns\" \"$P/idroid-dns\"\n\
+           echo '@@V54_DNS_PRESENT'\n\
          fi\n\
          CAM=\"$R/{v54_cam_rel}\"\n\
          if [ -f \"$CAM.idroid-original\" ] || [ -f \"$CAM\" ]; then\n\
@@ -1999,7 +2363,9 @@ pub fn sync_v54(
 
     let _ =
         adb.pull(&format!("{pull_dir}/SystemVersion.plist"), &cs_dir.join("SystemVersion.plist").display().to_string());
-    let _ = adb.pull(&format!("{pull_dir}/disabled.plist"), &launchd_dir.join("disabled.plist").display().to_string());
+    if r.out.lines().any(|line| line == "@@V54_DISABLED_PRESENT") {
+        adb.pull(&format!("{pull_dir}/disabled.plist"), &launchd_dir.join("disabled.plist").display().to_string())?;
+    }
     // Only an explicit absence permits first-run defaults. An adb transfer failure must
     // never replace the saved format, last lens or other Camera preferences.
     let camera_prefs = root_tmp.join(CAMERA_PREFS);
@@ -2037,10 +2403,17 @@ pub fn sync_v54(
             adb.pull(&original, &xpc_dir.join("launchd.plist.orig").display().to_string())?;
         }
     }
-    let dns_flag = work.join("has_idroid_dns");
-    if adb.pull(&format!("{pull_dir}/has_idroid_dns"), &dns_flag.display().to_string()).is_ok() && dns_flag.exists() {
-        // Mirror the presence of /usr/libexec/idroid-dns so ensure_own_jobs() registers dev.idroid.dns.
-        fs::write(libexec_dir.join("idroid-dns"), b"")?;
+    let dns_local = libexec_dir.join("idroid-dns");
+    if let Some(binary) = dns_binary {
+        if !has_launchd_plist {
+            bail!("--dns requires a readable {launchd_rel} in ikernel-root");
+        }
+        // fwprep and the phone must both see the exact bytes that passed preflight.
+        fs::write(&dns_local, binary)?;
+    } else if r.out.lines().any(|s| s == "@@V54_DNS_PRESENT") {
+        // Missing and legacy helpers have different service ownership. A failed
+        // pull must never silently turn an installed helper into an absent one.
+        adb.pull(&format!("{pull_dir}/idroid-dns"), &dns_local.display().to_string())?;
     }
     let cam_orig_local = work.join("AVCaptureSession.plist");
     let has_v54_cam = !r.out.lines().any(|line| line == "@@V54_CAMERA_ABSENT");
@@ -2083,6 +2456,9 @@ pub fn sync_v54(
         .map_err(|e| anyhow!("sync_ikernel_daemons: {e}"))?;
     if has_launchd_plist {
         oneios_fwprep::launchd::ensure_own_jobs(&root_tmp).map_err(|e| anyhow!("ensure_own_jobs: {e}"))?;
+        if dns.is_some() {
+            oneios_fwprep::launchd::validate_native_dns(&launchd_local).map_err(|e| anyhow!("--dns: {e}"))?;
+        }
     }
     if let Some((_, model)) = &island {
         fs::write(&launchd_local, inject_island(&fs::read(&launchd_local)?, model)?)?;
@@ -2114,6 +2490,30 @@ pub fn sync_v54(
         },
     ];
     let mut original_files = Vec::new();
+    // Read this domain directly. It can contain user data and must never
+    // pass through the shared, readable pull directory. A failed transfer
+    // or a changed hash cannot be interpreted as a missing preference.
+    let stamp =
+        r.out.lines().find_map(|s| s.strip_prefix("@@AIRPLAY_PREFS ")).context("missing AirPlay snapshot status")?;
+    let existing = if stamp == "absent" {
+        None
+    } else {
+        let file = format!("/data/local/tmp/oneios/ikernel-root/{AIRPLAY_PREFS}");
+        let cmd = adb.root_cmd(&format!("[ ! -L {file} ] && cat {file}"));
+        let raw = adb.exec_out(&cmd)?.wait_with_output()?;
+        if !raw.status.success() || hex(&Sha256::digest(&raw.stdout)) != stamp {
+            bail!("could not verify the existing AirPlay preferences, leaving them unchanged");
+        }
+        Some(raw.stdout)
+    };
+    if let Some(bytes) = airplay_clock_default(existing.as_deref()).map_err(|e| anyhow!("AirPlay clock: {e}"))? {
+        if existing.is_some() {
+            original_files.push((AIRPLAY_PREFS.into(), stamp.to_owned()));
+        }
+        let local = root_tmp.join(AIRPLAY_PREFS);
+        fs::write(&local, bytes)?;
+        items.push(UpdateItem { local, rel: AIRPLAY_PREFS.into(), sha256: String::new(), mode: "0600", in_root: true });
+    }
     if original_camera_sha.as_ref() != Some(&sha256_file_local(&camera_prefs)?) {
         if let Some(sha) = original_camera_sha {
             original_files.push((CAMERA_PREFS.into(), sha));
@@ -2130,6 +2530,15 @@ pub fn sync_v54(
         items.push(UpdateItem {
             local: artifact.to_owned(),
             rel: ISLAND_LIB.trim_start_matches('/').into(),
+            sha256: String::new(),
+            mode: "0755",
+            in_root: true,
+        });
+    }
+    if dns.is_some() {
+        items.push(UpdateItem {
+            local: dns_local,
+            rel: "usr/libexec/idroid-dns".into(),
             sha256: String::new(),
             mode: "0755",
             in_root: true,
@@ -2168,12 +2577,12 @@ pub fn sync_v54(
         in_root: true,
     });
     let sc_dir = var_dir.join("preferences/SystemConfiguration");
-    for sc_name in ["com.apple.wifi.plist", "NetworkInterfaces.plist", "preferences.plist"] {
+    for sc_name in NETWORK_SEEDS {
         let local = sc_dir.join(sc_name);
         if local.is_file() {
             items.push(UpdateItem {
                 local,
-                rel: format!("private/var/preferences/SystemConfiguration/{sc_name}"),
+                rel: format!("{NETWORK_DIR}/{sc_name}"),
                 sha256: String::new(),
                 mode: "0644",
                 in_root: true,
@@ -2194,7 +2603,17 @@ pub fn sync_v54(
     }
     if has_v54_cam {
         let source = fs::read(&cam_orig_local)?;
-        let lenses = oneios_fwprep::camera::s24_ultra_default_lenses();
+        let model = adb.root_ok("getprop ro.product.model", "reading camera model")?;
+        let raw = if camera_lenses == CameraLenses::S24 {
+            None
+        } else {
+            let result = adb.root(CAMERA_INVENTORY)?;
+            if !result.ok() {
+                bail!("camctl HAL enumeration failed (status {}), leaving the profile unchanged", result.status);
+            }
+            (result.out.trim() != "@@NO_INVENTORY").then_some(result.out)
+        };
+        let lenses = camera_lens_map(model.trim(), camera_lenses, raw.as_deref())?;
         let patched = oneios_fwprep::camera::configure_camera_profile(&source, &lenses)
             .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
         let cam_out = work.join("AVCaptureSession.patched.plist");
@@ -2301,15 +2720,91 @@ echo "@@CACHE_OK patched-3x"
 #[cfg(test)]
 mod tests {
     #[test]
+    fn module_id_decodes_only_the_gnu_descriptor() {
+        use super::module_build_id;
+        let note = "04 00 00 00 14 00 00 00 03 00 00 00 47 4e 55 00\n\
+                    cb 7b 05 0b 2f fb 62 f3 ad be 08 3c a5 83 12 ef\n9f 0f ab 44";
+        assert_eq!(module_build_id(note).as_deref(), Some("cb7b050b2ffb62f3adbe083ca58312ef9f0fab44"));
+        assert_eq!(module_build_id(&note.replace("03 00", "01 00")), None);
+        assert_eq!(module_build_id(&note[..note.len() - 3]), None);
+        assert_eq!(module_build_id(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn panel_sample_keeps_lfd_clients_and_result_without_module_note() {
+        let sample = "- client: aod\nscope=normal: scalability=6\n[result]\nscope=normal: LFD freq: 1.0hz ~ 120.0hz\n";
+        let script = super::PANEL_SAMPLE.replace("/sys/", "sys/");
+        let root = std::env::temp_dir().join(format!("oneios-panel-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(root.join("sys/class/lcd/panel")).unwrap();
+        std::fs::write(root.join("sys/class/lcd/panel/vrr_lfd"), sample).unwrap();
+        let output = std::process::Command::new("sh").args(["-c", &script]).current_dir(&root).output().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("vrr_lfd:\n{sample}"));
+    }
+
+    #[test]
+    fn bench_boundary_uses_original_bytes_even_with_repeated_lines() {
+        let old = b"same\n\xff\r\nsame\n";
+        let new = b"current\nsame\n";
+        let end = old.len() + new.len();
+        let snapshot = [format!("123 {end}\n").as_bytes(), old, new, b"after\n"].concat();
+        let (log, gesture) = super::bench_snapshot((123, old.len()), &snapshot).unwrap();
+        assert_eq!(gesture, new);
+        assert_eq!(log.len(), end);
+        assert!(super::bench_snapshot((124, 0), &snapshot).is_err());
+        assert!(super::bench_snapshot((123, end + 1), &snapshot).is_err());
+        assert!(super::bench_snapshot((123, 0), b"123 10\nshort").is_err());
+    }
+
+    #[test]
+    fn bench_native_windows_ignore_overlap_and_count_only_reported_warnings() {
+        let sample = |stamp, frames, duration, drops, waits| {
+            format!(
+                "[{stamp}] xnuhost I gpu-host: the scanout: {frames} frames to the panel in {duration} s \
+                 (88 presents asked, 88 released, {drops} dropped, {waits} waits for release, 2 held)"
+            )
+        };
+        let warning = "[320029.334] xnuhost I gpu-host: the display: surface 3's present is still in flight after 50 ms (9 so far)";
+        let log = [
+            sample("319933.391", 1, "39.01", 99, 99),
+            sample("319934.397", 78, "1.01", 1, 2),
+            sample("319934.397", 78, "1.01", 1, 2),
+            sample("319934.897", 999, "1.00", 99, 99),
+            "ikernel: scanout: 1060 frames flipped (0 skipped, 0 dropped, 0 ebusy) in 10 s".into(),
+            sample("319935.397", 120, "1.00", 3, 4),
+            sample("319936.397", 1, "1.00", 99, 99),
+            warning.into(),
+            warning.into(),
+            warning.replace("9 so far", "10 so far"),
+            "gpu-host: delivery p99 50 ms".into(),
+        ]
+        .join("\n");
+        assert_eq!(
+            super::bench_scanout(&log),
+            "scanout: 2 complete windows, 198 frames / 2.01 s, weighted mean 98.51 FPS, \
+             lowest window 77.23 FPS (78 frames / 1.01 s ending [319934.397]), 4 dropped, 6 waits for release"
+        );
+        assert_eq!(super::present_warnings(&log), 2);
+    }
+
+    #[test]
     fn bench_excludes_partial_window_and_weights_by_duration() {
         let start = "gpu-host: the scanout: 1 frames to the panel in 45.0 s (idle)\n";
-        assert_eq!(super::bench_scanout(start), None);
+        assert_eq!(super::bench_scanout(start), "scanout: insufficient complete windows");
+        assert_eq!(super::bench_scanout(&start.repeat(2)), "scanout: insufficient complete windows");
         let log = format!(
             "{start}gpu-host: the scanout: 120 frames to the panel in 1 s (ok)\n\
             gpu-host: the scanout: 120 frames to the panel in 2 s (slow)\n\
             gpu-host: the scanout: 9 frames to the panel in 0 s (bad)\ngpu-host: the scanout: 1 frames to the panel in 1 s (after release)"
         );
-        assert_eq!(super::bench_scanout(&log), Some((2, 80.0, 60.0)));
+        assert_eq!(
+            super::bench_scanout(&log),
+            "scanout: 2 complete windows, 240 frames / 3.00 s, weighted mean 80.00 FPS, \
+             lowest window 60.00 FPS (120 frames / 2.00 s), unknown dropped, unknown waits for release"
+        );
     }
     #[cfg(unix)]
     #[test]
@@ -2379,6 +2874,46 @@ mod tests {
         assert!(!script.contains("POST "));
         assert!(!script.contains("/sign"));
     }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn takeover_reports_only_safe_network_and_service_counts() {
+        use std::process::Command;
+        let root = std::env::temp_dir().join(format!("oneios-status-{}", std::process::id()));
+        let service = root.join("ikernel-root/private/var/tmp/oneios-sapd.log");
+        let state = root.join("data/ikernel-scratch/uplink.state");
+        fs::create_dir_all(service.parent().unwrap()).unwrap();
+        fs::create_dir_all(state.parent().unwrap()).unwrap();
+        fs::create_dir_all(root.join("session")).unwrap();
+        let run = |live: &str| {
+            let script = format!("dmesg() {{ echo 'gadget bind failed: -16 private'; echo 'usb 3-1: gadget busy'; }}\n{TAKEOVER_DIAGNOSTICS}");
+            let output = Command::new("sh").args(["-c", &script]).env("S", &root).env("live", live).output().unwrap();
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(!text.contains("private") && !text.contains("10.0.") && !text.contains("wlan0"));
+            assert!(text.contains("matching errors=2 last-code=-16"));
+            text
+        };
+        fs::write(&state, "wifi_ssid=private\ndns1=10.0.0.1\n").unwrap();
+        let missing = run("1");
+        assert!(missing.contains("primary=none wifi-ip=no wifi-gateway=no dns-servers=1"));
+        assert!(missing.contains("service log unavailable"));
+        fs::write(&state, "primary=wlan0\nwifi_ifname=wlan0\nwifi_ip=10.0.0.2\nwifi_gateway=10.0.0.1\ndns1=10.0.0.1\n")
+            .unwrap();
+        let marker = root.join("session/xnuhost.pid");
+        fs::File::create(&marker).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        fs::write(&service, "sign(1 bytes) failed: private\nsapd: listening on 127.0.0.1:8099\nwarning: signer warm-up attempt 1 failed (will retry): DNS private\nsign(2 bytes) deferred: signer warming up\nsapd: signer ready\nsign(3 bytes) -> signature 512 bytes\n").unwrap();
+        let live = run("1");
+        assert!(live.contains("primary=wifi wifi-ip=yes wifi-gateway=yes dns-servers=1"));
+        assert!(live.contains("live log tail (latest listener): ready-event=1 successes=1 deferred=1 failures=0 warmup-warnings=1 dns-errors=1 last-error=dns"), "{live}");
+        fs::write(&service, "warning: signer warm-up attempt 2 failed: DNS private\nsapd: listening on 127.0.0.1:8099\nwarning: signer warm-up attempt 10 failed: nodename nor servname provided\nsign(3 bytes) unavailable: signer warm-up did not complete\n").unwrap();
+        assert!(run("1").contains("failures=1 warmup-warnings=1 dns-errors=1 last-error=warmup"));
+        let saved = run("0");
+        assert!(saved.contains("saved log tail") && !saved.contains("@@UPLINK"));
+        fs::File::open(&service).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        assert!(run("1").contains("saved log tail"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn island_requires_ultra_and_matching_cache() {
         for model in ["SM-S928B", "SM-S938U", "SM-S948N"] {
@@ -2585,6 +3120,21 @@ mod tests {
         assert!(root_only.find("pidof xnuhost ikernel").unwrap() < root_only.find("cp ").unwrap());
         assert!(!root_only.contains("runtime.sha256"));
         assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None).is_err());
+        let bundle = collect_update_items(
+            None,
+            None,
+            None,
+            &[
+                format!("lib/guest/reims-graphics.bundle/reims-graphics={}", gh.display()),
+                format!("lib/guest/reims-graphics.build.json={}", reg.display()),
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(bundle[0].mode, "0755");
+        assert_eq!(bundle[1].mode, "0644");
+        assert!(dns_payload(&gh).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2607,6 +3157,8 @@ mod tests {
             "/tmp/ISP.mediacapture",
             "--gpsd",
             "/tmp/ikernel-gpsd",
+            "--dns",
+            "/tmp/idroid-dns",
             "--ultra-island",
             "/tmp/island.dylib",
             "--oneios-app",
@@ -2614,7 +3166,18 @@ mod tests {
         ])
         .unwrap();
         match parsed.cmd {
-            Command::SyncV54 { devicetree, audio_driver, camera_provider, gpsd, ultra_island, oneios_app } => {
+            Command::SyncV54 {
+                devicetree,
+                audio_driver,
+                camera_provider,
+                camera_lenses,
+                gpsd,
+                dns,
+                ultra_island,
+                oneios_app,
+            } => {
+                assert_eq!(camera_lenses, CameraLenses::Auto);
+                assert_eq!(dns.as_deref(), Some(Path::new("/tmp/idroid-dns")));
                 assert_eq!(devicetree.as_deref(), Some(Path::new("/tmp/dt.im4p")));
                 assert_eq!(audio_driver.as_deref(), Some(Path::new("/tmp/audio.driver")));
                 assert_eq!(camera_provider.as_deref(), Some(Path::new("/tmp/ISP.mediacapture")));
@@ -2654,6 +3217,23 @@ mod tests {
     }
 
     #[test]
+    fn sync_v54_lenses_use_single_complete_hal_observations_and_scoped_rollback() {
+        let pair = "oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=1 orientation=90 still_w=4080 still_h=3060 min_focus_d=10 equiv35_mm=22 pixel_um=2.4 focal_mm=6.3 aperture=1.7\n\
+                    oneios-camera-v1 role=front id_hex=31 parent_hex=- facing=front logical=0 orientation=270 still_w=4000 still_h=3000 min_focus_d=5 equiv35_mm=25 pixel_um=1.12 focal_mm=3.25 aperture=2.2";
+        assert!(CAMERA_INVENTORY.contains("pidof xnuhost ikernel"));
+        assert!(CAMERA_INVENTORY.ends_with(" --backend hal inventory\n"));
+        assert_eq!(camera_lens_map("SM-S928B", CameraLenses::Auto, None).unwrap().len(), 4);
+        assert!(camera_lens_map("SM-S928B", CameraLenses::Hal, None).is_err());
+        assert!(camera_lens_map("SM-S928B", CameraLenses::Auto, Some(pair)).is_err());
+        assert!(camera_lens_map("SM-S928B", CameraLenses::Auto, Some("")).is_err());
+        assert!(camera_lens_map("SM-S918", CameraLenses::S24, None).is_err());
+        assert!(camera_lens_map("SM-S918", CameraLenses::Auto, None).is_err());
+        let lenses = camera_lens_map("SM-S918", CameraLenses::Auto, Some(pair)).unwrap();
+        assert_eq!(lenses.len(), 2);
+        assert_eq!(lenses["Back Camera"].width, 4080);
+    }
+
+    #[test]
     fn sync_v54_reads_native_cellular_from_session_config() {
         assert!(!sync_native_cellular("").unwrap());
         assert!(!sync_native_cellular("# native-cellular=1\nother-native-cellular=1\n").unwrap());
@@ -2665,6 +3245,21 @@ mod tests {
         }
         assert!(sync_native_cellular("native-cellular= 1").is_err());
         assert!(sync_native_cellular("native-cellular=auto\nnative-cellular=1").is_err());
+    }
+
+    #[test]
+    fn sync_v54_baseband_version_requires_a_host_observation() {
+        for raw in [None, Some(""), Some("  \r\n"), Some(", ,"), Some("Unknown"), Some("bad\nserial=other")] {
+            let profile = load_sync_identity_profile(None, raw);
+            assert_eq!(profile.baseband_version, None, "{raw:?}");
+            let mut identity = String::new();
+            profile.append_identity_lines(0x8150, &mut identity);
+            assert!(!identity.contains("baseband_version="));
+        }
+        for raw in ["S928BXXS6EZJ1,S928BXXS6EZJ1\n", ", S928BXXS6EZJ1", "unknown,S928BXXS6EZJ1"] {
+            let profile = load_sync_identity_profile(None, Some(raw));
+            assert_eq!(profile.baseband_version.as_deref(), Some("S928BXXS6EZJ1"));
+        }
     }
 
     #[test]
@@ -2681,9 +3276,6 @@ identity-udid-version=2
         assert_eq!(profile.serial.as_deref(), Some("BCDFGH2345"));
         assert_eq!(profile.imei.as_deref(), Some("352099001761481"));
         assert_eq!(profile.baseband_version.as_deref(), Some("S928BXXS6EZJ1"));
-
-        let fallback = load_sync_identity_profile(None, Some("   \n"));
-        assert_eq!(fallback.baseband_version.as_deref(), Some("1.50.01"));
 
         let dir = std::env::temp_dir().join(format!("oneios-sync-v54-id-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2808,11 +3400,80 @@ identity-udid-version=2
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn sync_seeds_only_missing_network_files_and_leaves_user_configuration_private() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("oneios-network-sync-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let sc = dir.join("ikernel-root").join(NETWORK_DIR);
+        let run = || {
+            let upload = dir.join("upload");
+            fs::create_dir(&upload).unwrap();
+            let items = NETWORK_SEEDS
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let local = upload.join(format!("f{i}"));
+                    fs::write(&local, format!("default-{i}")).unwrap();
+                    UpdateItem {
+                        sha256: sha256_file_local(&local).unwrap(),
+                        local,
+                        in_root: true,
+                        rel: format!("{NETWORK_DIR}/{name}"),
+                        mode: "0644",
+                    }
+                })
+                .collect::<Vec<_>>();
+            let script = update_script(&items, &[])
+                .replace(&format!("{PUSH}-upd"), "$PWD/upload")
+                .replace("/data/local/tmp/oneios", "$PWD");
+            let output = std::process::Command::new("sh")
+                .current_dir(&dir)
+                .args(["-c", &format!("pidof() {{ return 1; }}\nsync() {{ :; }}\n{script}")])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(run().matches("@@UPDATED").count(), 3);
+        let wifi = sc.join(NETWORK_SEEDS[0]);
+        let interfaces = sc.join(NETWORK_SEEDS[1]);
+        let prefs = sc.join(NETWORK_SEEDS[2]);
+        fs::write(&wifi, "private network choices").unwrap();
+        fs::set_permissions(&wifi, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::metadata(&wifi).unwrap();
+        fs::remove_file(&interfaces).unwrap();
+        fs::write(&prefs, "custom DNS and service order").unwrap();
+        let second = run();
+        assert_eq!(second.matches("@@UPDATED").count(), 1);
+        assert_eq!(second.matches("@@SKIPPED").count(), 2);
+        assert!(!second.contains("private network choices"));
+        let after = fs::metadata(&wifi).unwrap();
+        assert_eq!((before.ino(), before.mode()), (after.ino(), after.mode()));
+        assert_eq!(fs::read_to_string(&wifi).unwrap(), "private network choices");
+        assert_eq!(fs::read_to_string(&interfaces).unwrap(), "default-1");
+        assert_eq!(fs::read_to_string(&prefs).unwrap(), "custom DNS and service order");
+        fs::remove_file(&wifi).unwrap();
+        symlink("absent", &wifi).unwrap();
+        assert_eq!(run().matches("@@SKIPPED").count(), 3);
+        assert!(wifi.is_symlink() && !sc.join("absent").exists());
+        assert_eq!(fs::read_dir(&sc).unwrap().count(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn camera_sync_seeds_once_and_rejects_stale_preference_updates() {
+        for path in [CAMERA_PREFS, AIRPLAY_PREFS] {
+            check_mobile_preference_sync(path);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_mobile_preference_sync(path: &str) {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = std::env::temp_dir().join(format!("oneios-camera-sync-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        let prefs = dir.join("ikernel-root").join(CAMERA_PREFS);
+        let prefs = dir.join("ikernel-root").join(path);
         let run = |contents: &str, old: Option<&str>| {
             let upload = dir.join("upload");
             fs::create_dir(&upload).unwrap();
@@ -2822,10 +3483,10 @@ identity-udid-version=2
                 sha256: sha256_file_local(&local).unwrap(),
                 local,
                 in_root: true,
-                rel: CAMERA_PREFS.into(),
+                rel: path.into(),
                 mode: "0600",
             };
-            let snapshots = old.map(|sha| (CAMERA_PREFS.to_owned(), sha.to_owned()));
+            let snapshots = old.map(|sha| (path.to_owned(), sha.to_owned()));
             let script = update_script(&[item], snapshots.as_slice())
                 .replace(&format!("{PUSH}-upd"), "$PWD/upload")
                 .replace("/data/local/tmp/oneios", "$PWD");

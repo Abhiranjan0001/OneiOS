@@ -175,6 +175,7 @@ struct DynamicIslandView: View {
                 let isSelected = (prefs.mode == mode)
                 Button {
                     withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
+                        previewExpanded = false
                         store.updateIslandMode(mode)
                     }
                 } label: {
@@ -236,6 +237,7 @@ struct DynamicIslandView: View {
                 Spacer()
                 Button {
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                        previewExpanded = false
                         store.resetIslandToUltraDefaults()
                     }
                 } label: {

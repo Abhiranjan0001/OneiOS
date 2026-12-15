@@ -147,6 +147,17 @@ CA_HEARTBEAT_RATE, MediaToolbox recorder and activation data ark (each works aro
 piece, or edits a file of the OS volume; the first boot's log decides which return); the Mi A3 shared-cache
 lowering and PAC stripping (the S24 Ultra has PAC: board note of 2026-11-10).
 
+### Ultra Dynamic Island on native iKernel
+
+On supported Galaxy Ultra profiles with 24B156, the [SpringBoard tweak](../userland/ultra-island/README.md)
+applies the companion's settings to the two sensor covers and optional primary view. Off hides idle
+content with a transparent mask so SpringBoard can complete opacity transitions. Privacy indicators
+always keep stock presentation. Live Activities expand unless the user disables expansion. Punch Dot
+changes compact geometry and Standard restores the stock layout.
+
+[S24 Ultra boot 40](port-handoff/island-boot39.md#boot-40-on-s24-ultra) confirmed discovery of both
+covers and exposed repeated opacity updates after charging dismissal. The mask fix is host-tested only.
+
 ## 4. Daemons: keep, idle, replace, disable (`userland/config/daemons.toml`)
 
 The file holds every label with its reason; `roottweak daemons` prints it. Summary:
@@ -1171,6 +1182,18 @@ widget instances (PIDs 127 and 158). This identifies the watchdog but does
 not identify the call that timed out. Pressure kills retain the `ikernel: jetsam:`
 line and unaccounted exits retain `ended without notice: host signal 9`.
 
+### Native discovery and system services
+
+The iPhone v19 policy restores the stock on-demand `rapportd`, `deviceaccessd`,
+`coreduetd`, `biomed`, `searchd` and [`intelligentroutingd`](port-handoff/media-routing.md)
+jobs. The latter publishes the media route service queried by `mediaremoted`.
+On 24B156, `searchd` owns
+`com.apple.spotlight.IndexAgent`. Existing explicit disables of installed jobs
+are preserved. Watch policy is unchanged. The [V54 update](building.md#6-on-the-phone)
+restores jobs from the original cache and pairs the selected DNS helper with
+the correct [DNS-SD owner](port-handoff/airplay-resolver.md). Boot 40 verified
+the [pairing manager listener](port-handoff/airplay-services.md) and Bonjour discovery.
+
 ### Native Passbook widget services
 
 The 24B156 widget uses `PKPassLibrary`, `PKAccountService` and FinanceKitUI's
@@ -1208,6 +1231,20 @@ aside, then move the saved extension back under the native root's
 On Boot 30 the system rebuilt five descriptors and all five identifier files. The repeated
 assertion stopped through a power-key test. A separate chronod abort preceded first scanout.
 
+### V54 rear camera on Boot 48
+
+The 24B156 still coordinator accepts the primary stream and an optional
+telephoto stream in the rear graph. Boot 47 passed a third preview source
+to a missing still input. The [camera provider](../userland/ikernel-camera/still_ports.inc)
+limits the still sink's source dictionary to the recognized inputs, leaving
+the preview graph and unknown configurations unchanged.
+
+On SM-S928B, Boot 48 enumerated the four rear lenses and front camera.
+The earlier `Input can't be nil` abort did not recur in the captured attempt.
+The preview connection from `BWDockKitNode` to `BWPreviewStitcherNode`
+then lacked a format for `SynchronizedSlaveFrame`. Graph construction
+returned `-16401` before a rear stream opened. No rear photo was saved.
+
 ### Native cellular call services
 
 The Boot 33 launchd cache retained CommCenter but omitted the stock 24B156
@@ -1219,6 +1256,12 @@ The disabled policy applies again after syncing with cellular off. The migration
 test covers both settings, a repeat sync and listener preservation. The updated
 cache was staged for Boot 34. Listener availability alone proves neither modem
 startup nor a working call.
+
+On Boot 36 the restored daemon aborted while discovering displays. Both the
+stock and prepared 24B156 launchd caches retain BackBoard's
+`com.apple.CARenderServer` listener. The [first-launch wait](native-runtime.md#call-services-and-backboard-startup)
+is in ikernel. It leaves CallKit listeners and cellular policy intact and
+requires no further launchd migration on an already synced root.
 
 ## Tab S9 native runtime update
 

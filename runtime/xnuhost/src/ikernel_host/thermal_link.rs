@@ -8,7 +8,8 @@
 //!   and never writes `/sys/power` or kernel thermal trips, preserving all kernel hardware thermal safeguards.
 //! - **Guest thermal pressure mirror & selective background-only backoff**: atomically publishes Apple's
 //!   `OSThermalNotification` pressure level (`0..50`) both to `<scratch>/thermal.level` and (when configured) to the
-//!   guest-visible `<ikernel-root>/private/var/oneios/run/thermal.level`, and under sustained pressure
+//!   guest-visible `<ikernel-root>/private/var/oneios/run/thermal.level`. On SM-S928, trapping requires
+//!   case or battery pressure while both readings are available. Under sustained host pressure
 //!   (`MODERATE`/`HEAVY`/`TRAPPING+`, `case >= 42 C` or `SoC >= 95 C`) applies a `uclamp.max` ceiling strictly to
 //!   unboosted background `SCHED_OTHER` daemon threads (`nice >= 0`, `util_min == 0`, outside protected UI/GPU/audio
 //!   processes) so foreground `SpringBoard`/`backboardd`/GPU remain uncapped (`ONEIOS_THERMAL_BG_CAP=0` disables).
@@ -65,8 +66,8 @@ impl EnvironmentalSample {
         };
         let [x, y, z] = values.map(f32::to_bits);
         let mut record = [0u8; 20];
-        for (out, word) in record.chunks_exact_mut(4).zip([wire::IDSN, self.sensor(), x, y, z]) {
-            out.copy_from_slice(&word.to_le_bytes());
+        for (out, word) in record.as_chunks_mut::<4>().0.iter_mut().zip([wire::IDSN, self.sensor(), x, y, z]) {
+            *out = word.to_le_bytes();
         }
         record
     }
@@ -124,8 +125,12 @@ pub fn format_deci(tenths_c: i32) -> String {
 
 /// Maps a thermal bridge [`ThermalState`] to Apple's `OSThermalNotification.h` pressure level
 /// (`0` nominal, `10` light, `20` moderate, `30` heavy, `40` trapping, `50` sleeping).
-pub fn pressure_level(state: &ThermalState) -> u32 {
-    state.level
+fn pressure_level(state: &ThermalState, case_first: bool) -> u32 {
+    if case_first {
+        state.enclosure_level()
+    } else {
+        state.level
+    }
 }
 
 /// Formats one concise `thermal:` status snapshot matching `oneios-tool log summary` / `log thermal` conventions.
@@ -496,6 +501,8 @@ impl BgThermalBackoff {
 /// Configuration for [`ThermalAlsLink`].
 #[derive(Clone, Debug)]
 pub struct ThermalConfig {
+    /// Use the surface and cell sensors for the guest enclosure alert on SM-S928.
+    pub case_first: bool,
     /// Optional status file (e.g. `<scratch>/thermal.level`) updated with Apple's thermal pressure level (`0..50`).
     pub pressure_file: Option<String>,
     /// Optional guest-visible mirror inside `<ikernel-root>` (e.g. `private/var/oneios/run/thermal.level`).
@@ -517,6 +524,7 @@ pub struct ThermalConfig {
 impl Default for ThermalConfig {
     fn default() -> Self {
         Self {
+            case_first: false,
             pressure_file: None,
             guest_pressure_file: None,
             emit_als_wire: true,
@@ -528,13 +536,13 @@ impl Default for ThermalConfig {
     }
 }
 
-fn publish_control(control: &ControlReporter, state: &ThermalState) {
+fn publish_control(control: &ControlReporter, state: &ThermalState, pressure: u32) {
     use super::control_link::Thermal as ControlThermal;
     let temp = |value| (value != UNKNOWN).then(|| f64::from(value) / 10.0);
     control.record_line(&format_snapshot(state));
     control.report(|report| {
         report.thermal = ControlThermal {
-            state: Some(level_name(state.level)),
+            state: Some(level_name(pressure)),
             soc_c: temp(state.raw.soc),
             case_c: temp(state.raw.skin),
             battery_c: temp(state.raw.battery),
@@ -542,6 +550,9 @@ fn publish_control(control: &ControlReporter, state: &ThermalState) {
         };
     });
 }
+
+/// Receives ambient light in millilux and the raw clear and infrared channels.
+pub type AlsCallback = Arc<dyn Fn(u32, u32, u32) + Send + Sync>;
 
 /// Active thermal monitor and ALS/backlight synchronizer for `ikernel` mode.
 pub struct ThermalAlsLink {
@@ -573,7 +584,7 @@ impl ThermalAlsLink {
         bright: Option<Arc<Bright>>,
         owns_bright: bool,
         cfg: ThermalConfig,
-        on_als: Option<Arc<dyn Fn(u32, u32, u32) + Send + Sync>>,
+        on_als: Option<AlsCallback>,
     ) -> Self {
         let mut topts = ThermalOptions::from_env();
         // ikernel mode gives iOS every CPU and never caps GPU/CPU clocks (options.rs).
@@ -603,7 +614,7 @@ impl ThermalAlsLink {
         bright: Option<Arc<Bright>>,
         owns_bright: bool,
         cfg: ThermalConfig,
-        on_als: Option<Arc<dyn Fn(u32, u32, u32) + Send + Sync>>,
+        on_als: Option<AlsCallback>,
     ) -> Self {
         let level = Arc::new(AtomicU32::new(NOMINAL));
         let last_millilux = Arc::new(AtomicU32::new(0));
@@ -612,7 +623,8 @@ impl ThermalAlsLink {
 
         if let Some(t) = &thermal {
             let init = t.get();
-            let init_lvl = pressure_level(&init);
+            let case_first = cfg.case_first;
+            let init_lvl = pressure_level(&init, case_first);
             level.store(init_lvl, Ordering::Relaxed);
             if let Some(p) = &cfg.pressure_file {
                 write_pressure_file(p, init_lvl);
@@ -621,11 +633,11 @@ impl ThermalAlsLink {
                 write_guest_pressure_file(gp, init_lvl);
             }
             if let Some(bg) = &bg_backoff {
-                bg.update(init_lvl, xh_core::time::monotonic_ns());
+                bg.update(init.level, xh_core::time::monotonic_ns());
             }
             logi!("ikernel: {}", format_snapshot(&init));
             if let Some(control) = &cfg.control {
-                publish_control(control, &init);
+                publish_control(control, &init, init_lvl);
             }
 
             let level_cb = level.clone();
@@ -634,7 +646,7 @@ impl ThermalAlsLink {
             let bg_cb = bg_backoff.clone();
             let control_cb = cfg.control.clone();
             t.on_report(Some(Arc::new(move |st: &ThermalState| {
-                let lvl = pressure_level(st);
+                let lvl = pressure_level(st, case_first);
                 let prev = level_cb.swap(lvl, Ordering::Relaxed);
                 if lvl != prev {
                     if let Some(p) = &file_cb {
@@ -652,10 +664,10 @@ impl ThermalAlsLink {
                     );
                 }
                 if let Some(bg) = &bg_cb {
-                    bg.update(lvl, xh_core::time::monotonic_ns());
+                    bg.update(st.level, xh_core::time::monotonic_ns());
                 }
                 if let Some(control) = &control_cb {
-                    publish_control(control, st);
+                    publish_control(control, st, lvl);
                 }
             })));
         } else {
@@ -779,7 +791,10 @@ mod tests {
             raw: Raw { skin: 412, soc: 963, soc_zone: "cpu-1-2-0".into(), battery: 365, ..Raw::default() },
             ..ThermalState::default()
         };
-        assert_eq!(pressure_level(&st), 30);
+        assert_eq!(pressure_level(&st, true), 30);
+        let spike = ThermalState { level: onebridges::thermal::TRAPPING, ..st.clone() };
+        assert_eq!(pressure_level(&spike, false), 40);
+        assert_eq!(pressure_level(&spike, true), 30);
         assert_eq!(
             format_snapshot(&st),
             "thermal: heavy (by SoC): case 41.2 C, SoC 96.3 C (cpu-1-2-0), battery 36.5 C"
@@ -789,7 +804,7 @@ mod tests {
         st.reason = BY_SKIN | BY_BATTERY;
         st.raw.soc = UNKNOWN;
         st.raw.soc_zone.clear();
-        assert_eq!(pressure_level(&st), 50);
+        assert_eq!(pressure_level(&st, true), 50);
         assert_eq!(format_snapshot(&st), "thermal: sleeping (by case battery): case 41.2 C, SoC - (-), battery 36.5 C");
     }
 
@@ -848,6 +863,7 @@ mod tests {
             Some(bright),
             true,
             ThermalConfig {
+                case_first: true,
                 pressure_file: Some(pressure_file.clone()),
                 guest_pressure_file: None,
                 emit_als_wire: true,

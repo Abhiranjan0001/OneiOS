@@ -12,6 +12,7 @@ pub mod util;
 
 pub mod cache;
 pub mod camera;
+pub mod camera_inventory;
 pub mod data;
 pub mod identity;
 pub mod image;

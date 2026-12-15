@@ -3,6 +3,9 @@
 
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicU64, Ordering};
+use std::ffi::{CStr, CString};
+use std::io::Read;
+use std::sync::OnceLock;
 
 use crate::{sys::*, vm};
 
@@ -102,19 +105,94 @@ fn capabilities(ncpu: c_int) -> u64 {
     caps
 }
 
-pub fn frequency() -> u64 {
-    kFrequency
-}
-
+/// Keep the guest's 24 MHz clock contract at the counter boundary. In
+/// particular the audio and haptics libraries keep their original constants.
 pub fn absolute_time() -> u64 {
     let host_frequency = HOST_FREQUENCY.load(Ordering::Relaxed);
     let elapsed = cntvct().wrapping_sub(BOOT_COUNTER.load(Ordering::Relaxed));
+    guest_ticks(elapsed, host_frequency)
+}
+
+fn guest_ticks(elapsed: u64, host_frequency: u64) -> u64 {
     if host_frequency == kFrequency {
-        return kFrequency.wrapping_add(elapsed);
+        return elapsed;
     }
-    kFrequency
-        .wrapping_add((elapsed / host_frequency).wrapping_mul(kFrequency))
+    (elapsed / host_frequency)
+        .wrapping_mul(kFrequency)
         .wrapping_add((elapsed % host_frequency).wrapping_mul(kFrequency) / host_frequency)
+}
+
+/// The fractional part fits in 32 bits after conversion, even for a distant deadline.
+/// Read clocks round down. A relative wait must not expire before the last tick.
+pub fn tick_time(ticks: u64, round_up: bool) -> libc::timespec {
+    let numerator = (ticks % kFrequency) * kTimebaseNumer;
+    let nanos = if round_up { numerator.div_ceil(kTimebaseDenom) } else { numerator / kTimebaseDenom };
+    libc::timespec { tv_sec: (ticks / kFrequency) as _, tv_nsec: nanos as _ }
+}
+
+pub fn calendar_time() -> Option<libc::timespec> {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: now is a writable timespec. CLOCK_REALTIME includes host wall-clock corrections.
+    (unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut now) } == 0).then_some(now)
+}
+
+/// Bound the wall sample by two reads of the same counter used by mach_absolute_time.
+fn bracket() -> Option<(libc::timespec, u64, u64)> {
+    let start = absolute_time();
+    let wall = calendar_time()?;
+    let span = absolute_time().checked_sub(start)?;
+    Some((wall, start + span / 2, span))
+}
+
+pub fn wall_sample() -> Option<(libc::timespec, u64)> {
+    bracket().map(|(wall, ticks, _)| (wall, ticks))
+}
+
+struct BootSession {
+    wall_us: u64,
+    uuid: CString,
+}
+
+static SESSION: OnceLock<BootSession> = OnceLock::new();
+
+fn new_session() -> Option<BootSession> {
+    let mut id = [0u8; 16];
+    std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut id).ok()?;
+    id[6] = (id[6] & 0x0f) | 0x40;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    let uuid = u128::from_be_bytes(id);
+    let uuid = CString::new(format!(
+        "{:08X}-{:04X}-{:04X}-{:04X}-{:012X}",
+        uuid >> 96,
+        (uuid >> 80) as u16,
+        (uuid >> 64) as u16,
+        (uuid >> 48) as u16,
+        uuid & 0xffff_ffff_ffff
+    ))
+    .ok()?;
+    // Pick the tightest correlation once, before the first fork. A slow startup
+    // or a preemption in one sample must not shift every process's boot epoch.
+    let (wall, ticks, _) = (0..3).filter_map(|_| bracket()).min_by_key(|sample| sample.2)?;
+    let elapsed = tick_time(ticks, false);
+    let ns = (i128::from(wall.tv_sec) - i128::from(elapsed.tv_sec)) * 1_000_000_000 + i128::from(wall.tv_nsec)
+        - i128::from(elapsed.tv_nsec);
+    Some(BootSession { wall_us: u64::try_from(ns.div_euclid(1_000)).ok()?, uuid })
+}
+
+fn session() -> &'static BootSession {
+    SESSION.get_or_init(|| new_session().unwrap_or_else(|| fatal!("cannot initialize boot session clock")))
+}
+
+pub fn init_session() {
+    let _ = session();
+}
+
+pub fn boot_wall_us() -> u64 {
+    session().wall_us
+}
+
+pub fn boot_session_uuid() -> &'static CStr {
+    &session().uuid
 }
 
 /// Maps and fills both commpages. Call after vm::reserve_all().
@@ -168,14 +246,11 @@ pub fn install() {
 
         // The guest can read the hardware counter directly when its frequency matches the A15 timebase.
         let direct = HOST_FREQUENCY.load(Ordering::Relaxed) == kFrequency;
-        put::<u64>(rw, 0x088, if direct { kFrequency.wrapping_sub(BOOT_COUNTER.load(Ordering::Relaxed)) } else { 0 });
+        put::<u64>(rw, 0x088, if direct { BOOT_COUNTER.load(Ordering::Relaxed).wrapping_neg() } else { 0 });
         put::<u8>(rw, 0x090, direct as u8); // USER_TIMEBASE_SPEC or USER_TIMEBASE_NONE
         put::<u8>(rw, 0x091, 0); // no continuous hw clock
         put::<u64>(rw, 0x098, 0); // continuous == absolute (no sleep)
-        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        libc::clock_gettime(libc::CLOCK_REALTIME, &mut now);
-        let wall_us = (now.tv_sec as u64).wrapping_mul(1_000_000).wrapping_add((now.tv_nsec / 1_000) as u64);
-        put::<u64>(rw, 0x0A0, wall_us.wrapping_sub(absolute_time() / (kFrequency / 1_000_000)));
+        put::<u64>(rw, 0x0A0, boot_wall_us());
         put::<u8>(rw, 0x0C8, 0); // no approximate time
         libc::mprotect(ro.cast(), vm::kPage as usize, libc::PROT_READ);
         libc::mprotect(rw.cast(), vm::kPage as usize, libc::PROT_READ); // the kernel remaps to write
@@ -190,4 +265,54 @@ pub fn install() {
         kTimebaseNumer as libc::c_ulonglong,
         kTimebaseDenom as libc::c_ulonglong,
     );
+}
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn counter_scaling_and_direct_page_have_one_zero_point() {
+        for freq in [13_000_000, 19_200_000, kFrequency, 38_400_000, 1_000_000_000] {
+            for cycles in [0, 1, freq - 1, freq, freq + 1, freq * 86_400 * 90 + 401] {
+                assert_eq!(
+                    u128::from(guest_ticks(cycles, freq)),
+                    u128::from(cycles) * u128::from(kFrequency) / u128::from(freq)
+                );
+            }
+        }
+        let origin = 145_233_119_900_u64;
+        let elapsed = 89_240;
+        assert_eq!((origin + elapsed).wrapping_add(origin.wrapping_neg()), guest_ticks(elapsed, kFrequency));
+    }
+
+    #[test]
+    fn clock_and_wait_rounding_never_wrap() {
+        for ticks in [0, 1, 2, 3, kFrequency - 1, kFrequency, kFrequency + 1, u64::MAX] {
+            for up in [false, true] {
+                let time = tick_time(ticks, up);
+                assert!((0..1_000_000_000).contains(&time.tv_nsec));
+                let ns = time.tv_sec as u128 * 1_000_000_000 + time.tv_nsec as u128;
+                let numer = u128::from(ticks) * 125;
+                assert_eq!(ns, if up { numer.div_ceil(3) } else { numer / 3 });
+            }
+        }
+    }
+
+    #[test]
+    fn one_wall_anchor_and_identifier_per_session() {
+        init_session();
+        let id = boot_session_uuid();
+        let us = boot_wall_us();
+        assert_eq!(id.to_bytes().len(), 36);
+        assert_eq!(id.to_bytes()[14], b'4');
+        assert!(b"89AB".contains(&id.to_bytes()[19]));
+        assert_ne!(new_session().unwrap().uuid.as_c_str(), id);
+        let before = absolute_time();
+        let (wall, ticks) = wall_sample().unwrap();
+        assert!((before..=absolute_time()).contains(&ticks));
+        let wall_us = wall.tv_sec as u64 * 1_000_000 + wall.tv_nsec as u64 / 1_000;
+        assert!(wall_us.abs_diff(us + ticks / 24) < 100_000);
+        assert_eq!(boot_wall_us(), us);
+        assert_eq!(boot_session_uuid(), id);
+    }
 }

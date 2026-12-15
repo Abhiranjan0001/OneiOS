@@ -19,7 +19,7 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    The session cache adds the `org.oneios.sapd` job as `mobile` with `SAPD_HOME`, launchd's bootstrap
    port, keepalive and a 30-second restart throttle. The original cache and its backup stay intact.
 3. After both mounts succeed, iKernel supplies only `libhakios-mescal.dylib` to the specific
-   App Store, Weather, Music and related framework executables listed in `runtime/ikernel/src/proc.rs`
+   App Store, Weather, Stocks, Music and related framework executables listed in `runtime/ikernel/src/proc.rs`
    (`mescal_client`). Existing library entries are preserved. The runtime leaves account credentials,
    activation, purchases, entitlements and protected playback to Apple's services.
 4. Session teardown removes the mounts. The next boot revalidates the source before reusing scratch
@@ -40,6 +40,25 @@ Check for `native SAPD: listener responded, signer ready` and
 `ikernel: sapd: Mescal client requested for` in the status and session log respectively.
 Guest stderr goes to `/private/var/tmp/oneios-sapd.log`. Look for a successful signature there
 and verify the requested catalog or forecast in the app. A mount or a listener alone proves neither.
+
+**Stocks on 24B156.** On S24 Ultra Boot 39 the signer reported ready, but the stock Stocks
+app did not receive the catalog client. In the same process the log records twelve
+`StocksKitAuthService` Mescal failures with `AMSErrorDomain` 12 (hardware information
+unavailable) followed by failed quote fetches. Native iKernel now includes exactly
+`/Applications/Stocks.app/Stocks` and the existing OS Cryptex aliases when the session kit
+is enabled. No extension, account service, login or trust policy changed. Host tests
+cover the stock path, opt-out, alternate roots and lookalikes. The fix still requires a
+phone check. Rebuild `bin/ikernel`, launch Stocks and check for a Mescal client request
+from that executable, successful quote refresh and no recurring code 12.
+
+**S24 Ultra Boot 36.** All three kit entries were applied. The saved listener tail had five DNS
+errors, two deferred requests and four failures with zero successful signatures. The last reported
+failure was a warm-up timeout. App Store started before Wi-Fi received a usable address. Use
+`oneios-tool phone ikernel status` to distinguish the live listener reply from those saved events.
+The tool counts only the last 64 KiB, starting at the last listener banner when present. A partial
+tail can omit earlier events. A refreshed native kit uses iKernel resolution at the native SAPD
+home and skips the hosted mDNS wait. Verify the updated kit with a live ready reply, successful
+signature counts and visible catalog results.
 
 Native iPhone preparation and `phone ikernel sync-v54` now retain or restore the stock
 `appleaccountd`, `appleidsetupd`, `akd`, `amsaccountsd`, `appstored` and `itunesstored`

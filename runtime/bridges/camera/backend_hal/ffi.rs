@@ -14,7 +14,7 @@ use crate::meta::{
     find as meta_find, set_i32, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_META_BYTE,
     CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_BUFFER_MANAGEMENT,
 };
-use crate::msg::{CameraControl, CaptureIntent, ControlState};
+use crate::msg::{CameraControl, ControlState};
 use crate::util::verbose;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::Write;
@@ -366,6 +366,8 @@ struct Stream {
     settings: Vec<u8>,
     /// original preview template kept so control/torch/still-bias patches stay clean
     base_settings: Vec<u8>,
+    /// The current lens's HAL photo defaults. Empty when the provider has only a preview template.
+    still_settings: Vec<u8>,
     /// active camera id while streaming (so set_torch knows whether to patch request settings vs device AIDL)
     active_id: String,
     /// active camera's control capabilities (active array, EV step/range, AF modes, focus/zoom ranges)
@@ -416,6 +418,7 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     flushed: 0,
     settings: Vec::new(),
     base_settings: Vec::new(),
+    still_settings: Vec::new(),
     active_id: String::new(),
     caps: ControlCaps::empty(),
     torch_level: 0,
@@ -814,30 +817,16 @@ fn submit() {
         // very next request so autofocus does not re-trigger on every frame.
         let mut settings = std::mem::take(&mut st.settings);
         if let Some((bias_milli, _)) = still_req {
-            let preview = st.effective_controls();
-            let photo_lighting = preview.effective_ae_and_flash(st.torch_level, CaptureIntent::Still);
-            let preview_lighting = preview.effective_ae_and_flash(st.torch_level, CaptureIntent::Preview);
-            if (bias_milli != 0 || photo_lighting != preview_lighting) && !st.base_settings.is_empty() {
-                let mut still_ctrls = preview;
-                if bias_milli != 0 {
-                    still_ctrls.ae_bias_milli_ev = Some(bias_milli.clamp(-12_000, 12_000));
-                }
-                // In case either metadata build fails, keep preview settings. An empty request reuses its
-                // predecessor's settings, so never submit a photo override without a prepared restore.
-                if let (Some(photo), Some(restore)) = (
-                    build_settings_for_capture(
-                        &st.base_settings,
-                        &still_ctrls,
-                        st.torch_level,
-                        &st.caps,
-                        false,
-                        CaptureIntent::Still,
-                    ),
-                    build_control_settings_with_caps(&st.base_settings, &preview, st.torch_level, &st.caps, false),
-                ) {
-                    settings = photo;
-                    st.settings = restore;
-                }
+            if let Some((photo, restore)) = still_and_restore(
+                &st.base_settings,
+                &st.still_settings,
+                st.effective_controls(),
+                st.torch_level,
+                &st.caps,
+                bias_milli,
+            ) {
+                settings = photo;
+                st.settings = restore;
             }
         }
         if st.pending_af_idle_reset && !settings.is_empty() {
@@ -1095,6 +1084,7 @@ type ConfigureErr = (Option<CallFailure>, &'static str);
 #[derive(Default)]
 pub struct HalBackend {
     ready: bool,
+    inventory_only: bool,
     device_class: usize,
     session_class: usize,
     provider: usize,
@@ -1122,6 +1112,11 @@ pub struct HalBackend {
 }
 
 impl HalBackend {
+    pub(crate) fn for_inventory(mut self) -> Self {
+        self.inventory_only = true;
+        self
+    }
+
     fn init(&mut self) -> Result<(), i32> {
         if self.ready {
             return Ok(());
@@ -1196,13 +1191,17 @@ impl HalBackend {
                 return Err(libc::ENOMEM);
             }
             vintf(callback); // a vendor process may call it only with this
-                             // Register the ISensorManager stand-in (and stop any lingering cameraserver without system_server)
-                             // BEFORE opening any camera so Samsung's provider never blocks inside configureStreams or open.
-            stand_in_sensor_manager(check, vintf);
+                             // A captured session needs the sensor service before the provider opens a stream.
+                             // A metadata-only command must leave service and callback ownership alone.
+            if !self.inventory_only {
+                stand_in_sensor_manager(check, vintf);
+            }
             let mut provider_callback: *mut AIBinder = null_mut();
             // In takeover mode cameraserver is stopped (so its old provider callback is dead); register a live
             // no-op ICameraProviderCallback so vendor HAL status/torch callbacks never hit DEAD_OBJECT.
-            if !crate::core::cameraserver_running() || CAMERASERVER_STOPPED.load(Ordering::Relaxed) {
+            if !self.inventory_only
+                && (!crate::core::cameraserver_running() || CAMERASERVER_STOPPED.load(Ordering::Relaxed))
+            {
                 let pcb = AIBinder_new(provider_cb_class, null_mut());
                 if !pcb.is_null() {
                     vintf(pcb);
@@ -1250,6 +1249,7 @@ impl HalBackend {
         st.results_said = 0;
         st.settings = Vec::new();
         st.base_settings = Vec::new();
+        st.still_settings = Vec::new();
         st.active_id.clear();
         st.caps = ControlCaps::empty();
         st.torch_level = 0;
@@ -1451,7 +1451,9 @@ impl HalBackend {
         self.res_queue = call(session, SESSION_RESULT_QUEUE, "getCaptureResultMetadataQueue", |_| {});
 
         let step = "constructDefaultRequestSettings";
-        let reply = call(session, SESSION_DEFAULT_SETTINGS, step, |p| p.write_i32(1)).ok_or(step)?; // PREVIEW
+        let reply =
+            call(session, SESSION_DEFAULT_SETTINGS, step, |p| p.write_i32(crate::backend_ndk::TEMPLATE_PREVIEW))
+                .ok_or(step)?;
         let mut settings = get_metadata(&mut AParcelRef(reply.0 .0)).filter(|s| s.len() >= 48).ok_or(step)?;
         drop(reply);
         if set_i32(&mut settings, CAM_TAG_AE_TARGET_FPS_RANGE, &fps).is_err() {
@@ -1622,7 +1624,17 @@ impl HalBackend {
             negotiated_still.map_or_else(String::new, |(sw, sh)| format!(" + still {sw}x{sh}"))
         );
         flush_stderr();
+        // Request the provider's per-lens photo defaults once, before starting the submit thread.
+        // Keep the binder call outside STREAM, just like the preview template above.
+        let still_settings = negotiated_still.and_then(|_| {
+            let reply =
+                call(session, SESSION_DEFAULT_SETTINGS, "constructDefaultRequestSettings(STILL_CAPTURE)", |p| {
+                    p.write_i32(crate::backend_ndk::TEMPLATE_STILL_CAPTURE)
+                })?;
+            get_metadata(&mut AParcelRef(reply.0 .0)).filter(|s| s.len() >= 48)
+        });
         let mut st = stream();
+        st.still_settings = still_settings.unwrap_or_default();
         st.hal_buffers = hal_buffers;
         st.still_hal_buffers = still_hal_buffers;
         st.still = negotiated_still;

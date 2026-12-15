@@ -8,12 +8,10 @@ OneiOS drivers or the One UI recovery path. During migration, the existing
 hosted build remains unchanged. It is removed only after the replacement is
 phone-validated with the required hardware features and safe return.
 
-The [iDroid source pin](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
-is maintained as a GPL-3.0 submodule, not vendored source. The upstream C++
-runtime is a reference and comparison target, not the deliverable. The
-[Rust port fork](https://github.com/akshaynexus/ikernel-oneios) starts at the
-same source pin. Move the gitlink to a fork revision only once its Rust
-implementation and tests are available. A Rust
+The original [Rust port baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
+predates the [current guest build pin](https://github.com/tiann/iDroid/tree/3bf37771725bf09e4e95c1e4a2e5e5575ac6e889).
+The GPL-3.0 submodule and the Rust guest builder both use `3bf37771`.
+The upstream C++ runtime provides a comparison target. A Rust
 translation or other derivative of that implementation belongs in a
 separately licensed GPL project and runs as an independent executable.
 The MIT OneiOS tree contains its own driver code, supervision, and the bridge
@@ -153,8 +151,23 @@ shipping default until phone validation passes.
 - **Battery and torch:** `inotify` on the scratch folder + shared `flock` on `PATH.lock` before `connect()`. Battery
   feeds `onebridges::battery` readings as `IDBT` immediately on connect and on change. Torch handles `IDTR` via
   `bin/oneios-camera`, answers `IDTS`, and turns the LED off on close.
-- **Audio and volume:** connects to `ikernel: audio link on ADDR`, reads `IDAU`, starts `bin/oneios-audio`, and streams
-  frame-aligned 16-bit mono (doubled) or stereo PCM scaled by `IDVL` from `ikernel: volume link on PATH`.
+- **Audio and volume.** The native `iDroidAudio.driver` advertises packed 48 kHz stereo S16LE for the speaker's
+  virtual and physical formats. Each nonempty `WriteMix` sends four bytes per frame (left, right) unchanged to
+  `/dev/idroid-audio`. The driver rejects a mismatched frame or packet stride.
+  The 4,800-frame zero timestamp period describes the clock. Callback lengths can vary. Restarting speaker I/O
+  gives CoreAudio a new clock seed. The driver retries an interrupted write once and never waits for queue space.
+  Hostlink sends each TCP client the 16-byte `IDAU` header before the first available PCM block, even when the
+  connection and PCM arrive together. It drops whole records if they end mid-frame, exceed 64 KiB or arrive
+  with more than 200 ms of output pending. The stream has no per-block headers or timestamps.
+  `xnuhost` forwards stereo samples unchanged at `IDVL` unity, scales lower volumes and duplicates mono
+  for `bin/oneios-audio`.
+  Boots 35 and 36 logged `ikernel: audio link: 48000 Hz, 2 channels, 16 bits` before these fixes. Boot 36's
+  shared mixer reported 37 underruns, 2,848 frames dropped and `slips +14794/-815`. Host tests verified
+  opposite-channel ramps byte for byte through the generated driver code and, separately, through real sockets
+  on connect and reconnect. Playback quality remains unverified on the phone.
+  Rebuild with `oneios-tool build ikernel rust guest --guest-parts audio`. While iOS is stopped, stage the
+  rebuilt iKernel and install the driver with
+  `oneios-tool phone ikernel sync-v54 --audio-driver out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver`.
 
 ### Lock-screen frame info on 24B156
 
@@ -172,6 +185,13 @@ Host coverage uses `cd runtime/ikernel && cargo test -- --test-threads=1`. Not b
 On the phone, check for backboardd setting notification port type 3 and calling selector
 73 with type 3, then lock and unlock repeatedly. Verify the same backboardd and SpringBoard
 processes survive, with renewed framebuffer swaps and no flipbook assertion.
+
+### Native session clocks
+
+The guest uses a shared ARM counter origin, distinct system and calendar
+Mach clocks, and local TimeSync conversion services. See the
+[clock handoff](port-handoff/boot42-clock.md) and
+[stopped-root validation](port-handoff/clockcheck.md).
 
 ### Chrono startup on native 24B156 iPhones
 
@@ -203,6 +223,30 @@ chronod, SpringBoard and backboardd across two power-key cycles. All five repair
 ClockPoster identifiers persisted. The panel returned from AOD to ON in 8 ms
 and 2 ms respectively, so these cycles do not establish sustained AOD.
 PassbookWidgetsExtension-iPhone still ended twice by host signal 9.
+
+### Call services and BackBoard startup
+
+On S24 Ultra Boot 36 (24B156), the first BackBoard process exited with host signal 6
+at 322362.431. Its replacement started at 322372.469. At 322373.611, `callservicesd`
+PID 67 aborted in QuartzCore's `query_displays`. CopresenceCore's
+`CPSystemStateObserver` created a `CPDisplayCloneStateObserver` that asked for
+`+[CADisplay mainDisplay]`. The swap worker released Chrono at 322373.971 and
+Vulkan queued its first frame at 322373.978. The cause of BackBoard's exit is
+separate from the client startup race.
+
+On GPU-backed 24B156 iPhones, the first stock `callservicesd` child waits before
+dyld entry for the same BackBoard worker as Chrono. Its independent 12-second
+limit covers the observed 11.54 seconds from BackBoard exit to worker startup.
+Each child wakes as soon as the worker starts. An earlier swap, an interruption
+or a timeout lets the child proceed. Neither daemon waits on relaunch.
+Launchd, BackBoard, CommCenter and its mobile helper start independently.
+
+Host-tested with `cd runtime/ikernel && cargo test -- --test-threads=1` (252 passed)
+and built with `oneios-tool build ikernel rust`. Not booted. Update only
+`bin/ikernel`. On an early launch check for `callservicesd startup: BackBoard swaps ready`
+alongside the Chrono wake, then verify the same call services process survives
+first scanout. A timeout or interruption logs `callservicesd startup: bounded fallback`.
+A launch after worker startup skips the wait and logs neither line.
 
 ### Always-On Display on existing V54 and V68 registries
 
@@ -361,6 +405,17 @@ surface only when the worker needs pixels. A host H.264 round trip verifies the 
 guest reply. AirPlay mirroring still needs a compatible receiver test.
 
 ### iDroid backports
+
+The [December 14 review](port-handoff/idroid-60c27551.md) covers 215 upstream commits
+through `73f15079`, including the earlier baseline-to-pin range. Selected Rust changes
+cover Mach thread identity, IOKit registration, CoreVideo row alignment and
+[socket and semaphore lifetimes](port-handoff/safari-boot47.md).
+
+Boot 48 on SM-S928B reached the first 1440×3120 Vulkan flip with a release fence
+and reported a 256-byte CoreVideo default. It included the semaphore fix.
+The later event-right and workqueue identity changes have host coverage only.
+See the [rear preview failure](userland.md#v54-rear-camera-on-boot-48) and
+[Wi-Fi and peer discovery notes](airdrop.md).
 
 The native runtime carries selected changes from
 [the upstream comparison through 72f59f75](https://github.com/tiann/iDroid/compare/3bf37771725bf09e4e95c1e4a2e5e5575ac6e889...72f59f7502cefc6462147c0cd76b5abd9d09c43e).

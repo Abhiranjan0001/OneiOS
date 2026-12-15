@@ -534,9 +534,7 @@ mod tests {
         let (rot, _) = pen::rotation(None, &d, 1440, 3120);
         assert_eq!(rot, 0, "S24 Ultra sec_e-pen portrait matches panel aspect");
 
-        let mut st = pen::State::default();
-        st.tool = true;
-        st.touch = true;
+        let mut st = pen::State { tool: true, touch: true, ..pen::State::default() };
         st.value[X] = 7229 / 2;
         st.value[Y] = 15662 / 4;
         st.value[PRESSURE] = 2048;

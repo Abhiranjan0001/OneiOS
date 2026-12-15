@@ -6,12 +6,13 @@
 //! /System/Library/Caches/idroid/registry.bin, built by tools/fwprep/registry.go), matching,
 //! properties in binary and XML form, iterators and user-client connections.
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::global::{cbuf, Global};
 use crate::shm;
 
 mod awdl;
+mod time_sync;
 
 // Optional CLI override for the built-in panel geometry (--panel WxH[@PPI]); 0 falls back to identity::get().
 // Built-in panel geometry reported by IOMobileFramebufferShim and touch rim detection
@@ -180,6 +181,10 @@ pub fn init() {
 }
 
 static NATIVE_BOOT_HASH: std::sync::OnceLock<[u8; 48]> = std::sync::OnceLock::new();
+
+pub(crate) fn has_native_modem_manifest() -> bool {
+    NATIVE_BOOT_HASH.get().is_some()
+}
 
 /// Read the staged registry once before launchd and share the native boot digest across forks.
 fn prepare_registry() {
@@ -810,7 +815,7 @@ fn strtoull0(t: &[u8]) -> u64 {
 use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CStr};
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use crate::log::{log_on, Log};
 use crate::{battery, commpage, gpu, hostlink, identity, iosurface, ipc, path, signals, vm};
@@ -833,17 +838,36 @@ struct Registry {
     g_dt_root: c_int,
     g_battery: c_int, // the power source (kernel/battery.h)
     g_backlight: c_int,
-    g_loaded: bool,
 }
-static g_registry: Global<Registry> =
-    Global::new(Registry { g_nodes: Vec::new(), g_dt_root: -1, g_battery: -1, g_backlight: -1, g_loaded: false });
 
-fn reg() -> &'static mut Registry {
-    // SAFETY: as the C++ globals: serve() runs one request at a time under the caller's IOKit lock.
+impl Registry {
+    const fn empty() -> Self {
+        Self { g_nodes: Vec::new(), g_dt_root: -1, g_battery: -1, g_backlight: -1 }
+    }
+}
+
+static g_registry: Global<Registry> = Global::new(Registry::empty());
+static REGISTRY_READY: AtomicBool = AtomicBool::new(false);
+static REGISTRY_LOCK: Global<crate::lock::Lock> = Global::new(crate::lock::Lock::new());
+
+fn reg() -> &'static Registry {
+    // SAFETY: load publishes the completed tree before serving any reader.
+    // During construction the loader is the only reader or writer.
+    unsafe { &*g_registry.get() }
+}
+
+fn g_nodes() -> &'static [Node] {
+    &reg().g_nodes
+}
+
+fn building_registry() -> &'static mut Registry {
+    // SAFETY: only called during construction under REGISTRY_LOCK, or by a
+    // single test fixture under REGISTRY_TEST_LOCK. Readers use reg() after publication.
     unsafe { &mut *g_registry.get() }
 }
-fn g_nodes() -> &'static mut Vec<Node> {
-    &mut reg().g_nodes
+
+fn building_nodes() -> &'static mut Vec<Node> {
+    &mut building_registry().g_nodes
 }
 
 fn vstr(s: &[u8]) -> Value {
@@ -864,7 +888,7 @@ fn kvs(c: Vec<(&[u8], Value)>) -> Vec<(Vec<u8>, Value)> {
 
 fn add_node(v: &Value, parent: c_int) -> c_int {
     let idx = g_nodes().len() as c_int;
-    g_nodes().push(Node::default());
+    building_nodes().push(Node::default());
     let mut n = Node::default();
     if let Some(x) = v.get(b"name") {
         n.name = x.s.clone();
@@ -887,15 +911,15 @@ fn add_node(v: &Value, parent: c_int) -> c_int {
         n.props = x.clone();
     }
     n.parent = parent;
-    g_nodes()[idx as usize] = n;
+    building_nodes()[idx as usize] = n;
     if let Some(x) = v.get(b"children") {
         for c in &x.arr {
             let ci = add_node(c, idx);
-            g_nodes()[idx as usize].children.push(ci);
+            building_nodes()[idx as usize].children.push(ci);
         }
     }
     if g_nodes()[idx as usize].name == b"device-tree" && reg().g_dt_root < 0 {
-        reg().g_dt_root = idx;
+        building_registry().g_dt_root = idx;
     }
     idx
 }
@@ -921,8 +945,8 @@ fn add_virtual_services() {
         n.props.t = T::kDict;
         n.parent = platform;
         let at = g_nodes().len() as c_int;
-        g_nodes()[platform as usize].children.push(at);
-        g_nodes().push(n);
+        building_nodes()[platform as usize].children.push(at);
+        building_nodes().push(n);
     };
 
     let mut hid = Node::default();
@@ -1005,8 +1029,8 @@ fn add_network_stack() {
         ]);
         n.parent = resources;
         let at = g_nodes().len() as c_int;
-        g_nodes()[resources as usize].children.push(at);
-        g_nodes().push(n);
+        building_nodes()[resources as usize].children.push(at);
+        building_nodes().push(n);
     }
     if !have_iface && platform >= 0 {
         // Expose en0 as a built-in native Wi-Fi interface (IO80211Interface : IOEthernetInterface)
@@ -1027,8 +1051,8 @@ fn add_network_stack() {
             (b"network-interface-unit-en", vbytes(&0u32.to_le_bytes())),
         ]);
         bus.parent = platform;
-        g_nodes()[platform as usize].children.push(bus_idx);
-        g_nodes().push(bus);
+        building_nodes()[platform as usize].children.push(bus_idx);
+        building_nodes().push(bus);
 
         let ctl_idx = g_nodes().len() as c_int;
         let mut ctl = Node::default();
@@ -1053,8 +1077,8 @@ fn add_network_stack() {
             (b"IOBuiltin", vflag(true)),
         ]);
         ctl.parent = bus_idx;
-        g_nodes()[bus_idx as usize].children.push(ctl_idx);
-        g_nodes().push(ctl);
+        building_nodes()[bus_idx as usize].children.push(ctl_idx);
+        building_nodes().push(ctl);
 
         let if_idx = g_nodes().len() as c_int;
         let mut iface = Node::default();
@@ -1092,16 +1116,16 @@ fn add_network_stack() {
             (b"IOMACAddress", vbytes(&en0_mac)),
         ]);
         iface.parent = ctl_idx;
-        g_nodes()[ctl_idx as usize].children.push(if_idx);
-        g_nodes().push(iface);
+        building_nodes()[ctl_idx as usize].children.push(if_idx);
+        building_nodes().push(iface);
     }
     if platform >= 0 && crate::wifi::awdl_transport_available() {
         if let Some(mac) = crate::bsd_if::awdl_mac() {
             let index = g_nodes().len() as c_int;
             let id = g_nodes().iter().map(|n| n.id).max().unwrap_or(top) + 1;
             let iface = awdl_service(platform, id, mac);
-            g_nodes()[platform as usize].children.push(index);
-            g_nodes().push(iface);
+            building_nodes()[platform as usize].children.push(index);
+            building_nodes().push(iface);
         }
     }
 }
@@ -1168,8 +1192,8 @@ fn add_smc() {
     ]);
     n.parent = parent;
     let at = g_nodes().len() as c_int;
-    g_nodes()[parent as usize].children.push(at);
-    g_nodes().push(n);
+    building_nodes()[parent as usize].children.push(at);
+    building_nodes().push(n);
 }
 
 // What the actuator's driver publishes when the actuator's firmware runs. The audio server
@@ -1205,8 +1229,8 @@ fn add_haptics() {
     n.props.dict = kvs(vec![(b"IOClass", cls)]);
     n.parent = parent;
     let at = g_nodes().len() as c_int;
-    g_nodes()[parent as usize].children.push(at);
-    g_nodes().push(n);
+    building_nodes()[parent as usize].children.push(at);
+    building_nodes().push(n);
 }
 
 fn make_num(n: u64, bits: u32) -> Value {
@@ -1319,7 +1343,7 @@ fn sync_display_timing() {
     let h = kPanelHeight();
     let ppi = if kPanelPpi() != 0 { kPanelPpi() } else { 227 };
     let hz: u32 = if refresh_hz > 0 { refresh_hz as u32 } else { 0 };
-    for n in g_nodes().iter_mut() {
+    for n in building_nodes().iter_mut() {
         if n.cls != b"IOMobileFramebufferShim" {
             continue;
         }
@@ -1415,7 +1439,7 @@ fn size_disk() {
         hs
     };
     let size = (hs.f_blocks as u64).wrapping_mul(hs.f_bsize as u64);
-    for n in g_nodes().iter_mut() {
+    for n in building_nodes().iter_mut() {
         if n.cls != b"IOMedia" {
             continue;
         }
@@ -1484,7 +1508,7 @@ fn prune_unbacked_display_subsystems() {
     if to_prune.is_empty() {
         return;
     }
-    let nodes = g_nodes();
+    let nodes = building_nodes();
     nodes[arm_io as usize].children.retain(|c| !to_prune.contains(c));
     for c in &to_prune {
         clear_subtree_planes(nodes, *c);
@@ -1542,7 +1566,7 @@ fn sanitize_display_services(machine: &[u8]) {
             if index < 0 {
                 continue;
             }
-            let props = &mut g_nodes()[index as usize].props;
+            let props = &mut building_nodes()[index as usize].props;
             for &(key, value) in entries {
                 if props.get(key).is_none() {
                     set_prop(props, key, vbytes(&value.to_le_bytes()));
@@ -1550,7 +1574,7 @@ fn sanitize_display_services(machine: &[u8]) {
             }
         }
     }
-    for n in g_nodes().iter_mut() {
+    for n in building_nodes().iter_mut() {
         if conforms(n, b"IOMobileFramebuffer") || n.cls == b"IOMobileFramebufferShim" {
             if del_prop(&mut n.props, b"primary") {
                 stripped += 1;
@@ -1585,7 +1609,7 @@ fn sanitize_display_services(machine: &[u8]) {
 // property at load time so existing staged registry.bin images heal on runtime update.
 fn sanitize_camera_orientation() {
     let mut stripped = 0usize;
-    for n in g_nodes().iter_mut() {
+    for n in building_nodes().iter_mut() {
         if n.name == b"product" && del_prop(&mut n.props, b"front-cam-rotation-isp") {
             stripped += 1;
         }
@@ -1596,18 +1620,30 @@ fn sanitize_camera_orientation() {
 }
 
 fn load() {
-    if reg().g_loaded {
+    load_registry_once(build_registry);
+}
+
+fn load_registry_once(build: impl FnOnce()) {
+    if REGISTRY_READY.load(Ordering::Acquire) {
         return;
     }
-    reg().g_loaded = true;
+    // SAFETY: the child's private lock is reset before it can start other threads.
+    let _hold = crate::lock::Hold::new(unsafe { &*REGISTRY_LOCK.get() });
+    if !REGISTRY_READY.load(Ordering::Relaxed) {
+        build();
+        REGISTRY_READY.store(true, Ordering::Release);
+    }
+}
+
+fn build_registry() {
     let mut hp = [0u8; path::kMax];
     path::resolve(c"/System/Library/Caches/idroid/registry.bin", true, &mut hp, None, None);
     // SAFETY: open on a NUL-terminated path.
     let fd = unsafe { libc::open(hp.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
     if fd < 0 {
         logf!("ikernel: no IOKit registry at %s", hp.as_ptr() as *const c_char);
-        g_nodes().push(Node::default());
-        let n = &mut g_nodes()[0];
+        building_nodes().push(Node::default());
+        let n = &mut building_nodes()[0];
         n.name = b"Root".to_vec();
         n.cls = b"IORegistryEntry".to_vec();
         n.planes = 3;
@@ -1633,7 +1669,7 @@ fn load() {
     add_node(&root, -1);
     // MobileGestalt reads the backing scale from IODeviceTree:/chosen (fwprep/registry.go).
     if identity::display_scale() != 3 {
-        for n in g_nodes().iter_mut() {
+        for n in building_nodes().iter_mut() {
             if n.name != b"chosen" {
                 continue;
             }
@@ -1650,10 +1686,13 @@ fn load() {
     prune_unbacked_display_subsystems();
     size_disk();
     add_virtual_services();
+    if !crate::loader::is_macos() {
+        time_sync::publish(building_nodes());
+    }
     let mut i = 0;
     while i < g_nodes().len() && reg().g_battery < 0 {
         if conforms(&g_nodes()[i], b"IOPMPowerSource") {
-            reg().g_battery = i as c_int;
+            building_registry().g_battery = i as c_int;
         }
         i += 1;
     }
@@ -1688,7 +1727,7 @@ fn add_backlight() {
     let mut top: u64 = 0;
     for (i, n) in g_nodes().iter().enumerate() {
         if conforms(n, b"AppleARMBacklight") {
-            reg().g_backlight = i as c_int;
+            building_registry().g_backlight = i as c_int;
             return;
         }
         if parent < 0 && n.name == b"backlight" {
@@ -1719,9 +1758,9 @@ fn add_backlight() {
     read_backlight(&mut n.props);
     n.parent = parent;
     let at = g_nodes().len() as c_int;
-    g_nodes()[parent as usize].children.push(at);
-    g_nodes().push(n);
-    reg().g_backlight = at;
+    building_nodes()[parent as usize].children.push(at);
+    building_nodes().push(n);
+    building_registry().g_backlight = at;
 }
 
 fn add_gnss() {
@@ -1749,8 +1788,8 @@ fn add_gnss() {
     ]);
     n.parent = dt_root;
     let at = g_nodes().len() as c_int;
-    g_nodes()[dt_root as usize].children.push(at);
-    g_nodes().push(n);
+    building_nodes()[dt_root as usize].children.push(at);
+    building_nodes().push(n);
 }
 
 fn add_baseband() {
@@ -1773,7 +1812,7 @@ fn publish_baseband(specs: Vec<crate::baseband::ServiceSpec>) {
         let chosen = from_path(b"IODeviceTree:/chosen");
         let asmb = from_path(b"IODeviceTree:/chosen/asmb");
         if chosen >= 0 && (asmb < 0 || g_nodes()[asmb as usize].props.get(b"lp-nsih").is_none()) {
-            publish_native_boot_hash(&mut g_nodes()[chosen as usize].props, hash);
+            publish_native_boot_hash(&mut building_nodes()[chosen as usize].props, hash);
         }
     }
     let defs = crate::baseband::dt_baseband_defaults();
@@ -1789,7 +1828,7 @@ fn publish_baseband(specs: Vec<crate::baseband::ServiceSpec>) {
     let dt_root = reg().g_dt_root;
     let resources = g_nodes().iter().position(|n| n.cls == b"IOResources").map(|i| i as c_int);
     let mut top = g_nodes().iter().map(|n| n.id).max().unwrap_or(0);
-    if let Some(product) = g_nodes().iter_mut().find(|n| n.name == b"product" && (n.planes & 2) != 0) {
+    if let Some(product) = building_nodes().iter_mut().find(|n| n.name == b"product" && (n.planes & 2) != 0) {
         if product.props.get(b"baseband-chipset").is_none() {
             set_prop(&mut product.props, b"baseband-chipset", vbytes(&chipset_z));
         }
@@ -1799,7 +1838,7 @@ fn publish_baseband(specs: Vec<crate::baseband::ServiceSpec>) {
             if dt_root < 0 {
                 continue;
             }
-            if let Some(existing) = g_nodes().iter_mut().find(|n| n.name == b"baseband" && (n.planes & 2) != 0) {
+            if let Some(existing) = building_nodes().iter_mut().find(|n| n.name == b"baseband" && (n.planes & 2) != 0) {
                 set_prop(&mut existing.props, b"compatible", vbytes(&compat_z));
                 set_prop(&mut existing.props, b"device_type", vbytes(b"baseband\0"));
                 set_prop(&mut existing.props, b"class", vbytes(&defs.class.to_le_bytes()));
@@ -1848,8 +1887,8 @@ fn publish_baseband(specs: Vec<crate::baseband::ServiceSpec>) {
             }
             n.props.dict = kvs(bb_props);
             let at = g_nodes().len() as c_int;
-            g_nodes()[dt_root as usize].children.push(at);
-            g_nodes().push(n);
+            building_nodes()[dt_root as usize].children.push(at);
+            building_nodes().push(n);
             continue;
         }
         let Some(parent) = resources else { continue };
@@ -1883,8 +1922,8 @@ fn publish_baseband(specs: Vec<crate::baseband::ServiceSpec>) {
         }
         n.props.dict = kvs(dict);
         let at = g_nodes().len() as c_int;
-        g_nodes()[parent as usize].children.push(at);
-        g_nodes().push(n);
+        building_nodes()[parent as usize].children.push(at);
+        building_nodes().push(n);
     }
 }
 
@@ -1904,8 +1943,8 @@ fn add_usb_mux() {
     n.props.dict =
         kvs(vec![(b"IOClass", vstr(cls)), (b"IOProviderClass", vstr(b"IOResources")), (b"IsActive", vflag(false))]);
     let at = g_nodes().len() as c_int;
-    g_nodes()[parent].children.push(at);
-    g_nodes().push(n);
+    building_nodes()[parent].children.push(at);
+    building_nodes().push(n);
 }
 
 fn add_codec() {
@@ -1932,8 +1971,8 @@ fn add_codec() {
         (b"NativeSandboxGrantProcess", vstr(crate::codec::SANDBOX_GRANT)),
     ]);
     let at = g_nodes().len() as c_int;
-    g_nodes()[parent].children.push(at);
-    g_nodes().push(n);
+    building_nodes()[parent].children.push(at);
+    building_nodes().push(n);
 }
 
 fn baseband_service_of_node(node: c_int) -> Option<crate::baseband::ServiceKind> {
@@ -1967,7 +2006,7 @@ fn baseband_client_class(n: &Node) -> Option<&[u8]> {
 fn baseband_connection_class(index: u64) -> Option<&'static [u8]> {
     conns()
         .get(index as usize)
-        .filter(|c| c.baseband_handle != 0)
+        .filter(|c| c.baseband_handle.load(Ordering::Acquire) != 0)
         .and_then(|c| g_nodes().get(c.node as usize))
         .and_then(baseband_client_class)
 }
@@ -2075,8 +2114,8 @@ fn add_environmental_sensors() {
             set_prop(&mut n.props, b"Placement", num(1));
         }
         let at = g_nodes().len() as c_int;
-        g_nodes()[parent].children.push(at);
-        g_nodes().push(n);
+        building_nodes()[parent].children.push(at);
+        building_nodes().push(n);
     }
 }
 
@@ -2131,8 +2170,8 @@ fn add_stylus() {
         (b"AccurateMaxDigitizerPressureValue", num(500)),
     ]);
     let at = g_nodes().len() as c_int;
-    g_nodes()[parent].children.push(at);
-    g_nodes().push(n);
+    building_nodes()[parent].children.push(at);
+    building_nodes().push(n);
     logf!(
         "ikernel: HID stylus: Digitizer/Stylus (0x0d/0x20) registered (MaxHoverHeight=1, AccurateMaxDigitizerPressureValue=500)"
     );
@@ -2157,7 +2196,7 @@ fn add_bluetooth() {
             dict.push((key.to_vec(), val));
         }
     };
-    for n in g_nodes().iter_mut() {
+    for n in building_nodes().iter_mut() {
         if n.name == b"bluetooth" {
             set_prop(&mut n.props.dict, b"local-mac-address", vbytes(&mac));
             set_prop(&mut n.props.dict, b"transport-encoding", vbytes(&enc));
@@ -2181,8 +2220,8 @@ fn add_bluetooth() {
     ]);
     n.parent = dt_root;
     let at = g_nodes().len() as c_int;
-    g_nodes()[dt_root as usize].children.push(at);
-    g_nodes().push(n);
+    building_nodes()[dt_root as usize].children.push(at);
+    building_nodes().push(n);
 }
 
 // One of the battery's properties a reading changes: registry.go makes every one.
@@ -2525,49 +2564,131 @@ fn match_all(m: &Value) -> Vec<c_int> {
 
 // ---- per-process objects ----------------------------------------------------------------------
 
-#[derive(Clone, Default)]
+// tiann/iDroid 46290935 (#1541), kernel/object_list.h. MIG drops the IPC
+// lock before dispatching. Reserve an index once and initialize just its slot.
+// A growing block never moves older objects. Readers use OnceLock::get, so a
+// method on one connection never takes a table lock or waits for another open.
+type ObjectBlock<T> = OnceLock<Box<[OnceLock<T>]>>;
+
+struct ObjectList<T> {
+    reserved: AtomicUsize,
+    blocks: [ObjectBlock<T>; usize::BITS as usize],
+}
+
+impl<T> ObjectList<T> {
+    const fn new() -> Self {
+        Self { reserved: AtomicUsize::new(0), blocks: [const { OnceLock::new() }; usize::BITS as usize] }
+    }
+
+    // Blocks of 16, 32, 64, ... entries.
+    fn slot(i: usize) -> (usize, usize) {
+        let block = (i / 16 + 1).ilog2() as usize;
+        (block, i - 16 * ((1usize << block) - 1))
+    }
+
+    fn add(&self, value: T) -> usize {
+        let i = self.reserved.fetch_add(1, Ordering::Relaxed);
+        let (block, at) = Self::slot(i);
+        let entries =
+            self.blocks[block].get_or_init(|| std::iter::repeat_with(OnceLock::new).take(16 << block).collect());
+        assert!(entries[at].set(value).is_ok());
+        i
+    }
+
+    fn get(&self, i: usize) -> Option<&T> {
+        let (block, at) = Self::slot(i);
+        self.blocks.get(block)?.get()?.get(at)?.get()
+    }
+
+    fn reset_after_fork(&mut self) {
+        // An interrupted block initializer has no published entries. Its
+        // owner is gone. Never wait on it or reuse an already reserved slot.
+        let Some(last) = self.reserved.get_mut().checked_sub(1) else { return };
+        for block in &mut self.blocks[..=Self::slot(last).0] {
+            if block.get().is_none() {
+                *block = OnceLock::new();
+            }
+        }
+    }
+
+    fn entries_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.blocks
+            .iter_mut()
+            .filter_map(OnceLock::get_mut)
+            .flat_map(|block| block.iter_mut())
+            .filter_map(OnceLock::get_mut)
+    }
+}
+
 struct Iterator_ {
     items: Vec<c_int>,
-    pos: usize,
+    pos: AtomicUsize,
 }
-#[derive(Clone)]
+
+impl Iterator_ {
+    fn next(&self) -> Option<c_int> {
+        self.items.get(self.pos.fetch_add(1, Ordering::Relaxed)).copied()
+    }
+}
+
 struct Connection {
     node: c_int,
     type_: u32,
+    baseband_handle: AtomicU64, // AppleBaseband* user-client handle (0 for non-baseband)
+    codec_handle: AtomicU64,    // AppleVideoToolboxParavirtualizationUserClient handle
+    state: Mutex<ConnectionState>,
+}
+
+#[derive(Default)]
+struct ConnectionState {
     home_button: bool,
     report_queue: u64,
-    fast_path: *mut u32, // a FastPath client's mapping: u32 size, then the latest event
+    fast_path: u64, // a FastPath client's mapping: u32 size, then the latest event
     frame_info: Option<Arc<FrameInfoClient>>,
     notify: [u32; kIOMFBNotifyTypes], // io_connect_set_notification_port's ports by type (IOMobileFramebuffer)
-    baseband_handle: u64,             // AppleBaseband* user-client handle (0 for non-baseband)
-    codec_handle: u64,                // AppleVideoToolboxParavirtualizationUserClient handle
     awdl: Option<Arc<awdl::Client>>,
 }
+
 impl Connection {
     fn new(node: c_int, type_: u32) -> Self {
-        Connection {
+        Self {
             node,
             type_,
-            home_button: false,
-            report_queue: 0,
-            fast_path: core::ptr::null_mut(),
-            frame_info: None,
-            notify: [0; kIOMFBNotifyTypes],
-            baseband_handle: 0,
-            codec_handle: 0,
-            awdl: None,
+            baseband_handle: AtomicU64::new(0),
+            codec_handle: AtomicU64::new(0),
+            state: Mutex::default(),
         }
     }
+
+    fn gpu_bundle(&self) -> bool {
+        self.type_ == gpu::kBundleClient && conforms(&g_nodes()[self.node as usize], gpu::kServiceClass.to_bytes())
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, ConnectionState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn reset_after_fork(&mut self) {
+        // A parent worker may have held this private mutex and the client's
+        // Arc at fork. Detach the child descriptors and forget that copy.
+        let mut state = std::mem::take(self.state.get_mut().unwrap_or_else(|e| e.into_inner()));
+        if let Some(client) = state.awdl.take() {
+            client.detach_after_fork();
+            core::mem::forget(client);
+        }
+        self.state = Mutex::new(state);
+    }
 }
-static g_iters: Global<Vec<Iterator_>> = Global::new(Vec::new());
-static g_conns: Global<Vec<Connection>> = Global::new(Vec::new());
-fn iters() -> &'static mut Vec<Iterator_> {
-    // SAFETY: as the C++ global (serve's requests run one at a time).
-    unsafe { &mut *g_iters.get() }
+
+static g_iters: Global<ObjectList<Iterator_>> = Global::new(ObjectList::new());
+static g_conns: Global<ObjectList<Connection>> = Global::new(ObjectList::new());
+fn iters() -> &'static ObjectList<Iterator_> {
+    // SAFETY: exclusive reset only in a single-threaded child or a serialized test.
+    unsafe { &*g_iters.get() }
 }
-fn conns() -> &'static mut Vec<Connection> {
-    // SAFETY: as the C++ global (serve's requests run one at a time).
-    unsafe { &mut *g_conns.get() }
+fn conns() -> &'static ObjectList<Connection> {
+    // SAFETY: exclusive reset only in a single-threaded child or a serialized test.
+    unsafe { &*g_conns.get() }
 }
 
 // The client of IOHIDLib's FastPath (locationd's device motion): reads the latest event
@@ -2575,12 +2696,10 @@ fn conns() -> &'static mut Vec<Connection> {
 const kHidFastPathClientType: u32 = 2;
 const kFastPathBytes: u64 = 0x10000;
 
-fn release_fast_path(c: &mut Connection) {
-    if c.fast_path.is_null() {
-        return;
+fn release_fast_path(c: &mut ConnectionState) {
+    if c.fast_path != 0 {
+        vm::deallocate(std::mem::take(&mut c.fast_path), kFastPathBytes);
     }
-    vm::deallocate(c.fast_path as u64, kFastPathBytes);
-    c.fast_path = core::ptr::null_mut();
 }
 
 fn object_port(node: c_int) -> u32 {
@@ -2591,8 +2710,12 @@ fn object_port(node: c_int) -> u32 {
 }
 
 fn iterator_port(items: Vec<c_int>) -> u32 {
-    iters().push(Iterator_ { items, pos: 0 });
-    ipc::kobject_port(Kobj::kIoIterator, (iters().len() - 1) as u64)
+    let index = iters().add(Iterator_ { items, pos: AtomicUsize::new(0) });
+    ipc::kobject_port(Kobj::kIoIterator, index as u64)
+}
+
+fn connection_port(c: Connection) -> u32 {
+    ipc::kobject_port(Kobj::kIoConnect, conns().add(c) as u64)
 }
 
 // ---- request reading ----------------------------------------------------------------------
@@ -3384,8 +3507,7 @@ fn swap_port_unknown(port: u32, kind: Kobj, data: u64, signal: bool, value: u64)
     let mut rights = 0u32;
     let have = ipc::port_type(port, &mut rights) == 0;
     // A connection's port names its class and connect type, which say whose it is.
-    let (cls, type_) = if kind == Kobj::kIoConnect && (data as usize) < conns().len() {
-        let cn = &conns()[data as usize];
+    let (cls, type_) = if let Some(cn) = conns().get(data as usize).filter(|_| kind == Kobj::kIoConnect) {
         (nul_terminated(&g_nodes()[cn.node as usize].cls), cn.type_)
     } else {
         (b"-\0".to_vec(), 0)
@@ -3519,7 +3641,13 @@ impl FrameInfoClient {
     }
 }
 
-fn frame_info_method(c: &mut Connection, selector: u32, input: &[u64], output: &mut [u64], bytes: &mut [u8]) -> i32 {
+fn frame_info_method(
+    c: &mut ConnectionState,
+    selector: u32,
+    input: &[u64],
+    output: &mut [u64],
+    bytes: &mut [u8],
+) -> i32 {
     match (selector, input) {
         (74, [0]) if !output.is_empty() && bytes.len() >= kPresentationTime.len() => {
             output[0] = 1; // one tag, no shared queue
@@ -3919,12 +4047,17 @@ pub fn reset_after_fork() {
         // The vsync clients are the parent's connections, and its thread is not here.
         core::ptr::write(g_vsync_lock.get(), Mutex::new(Vsync { clients: Vec::new(), pid: 0 }));
         core::ptr::write(g_vsync_changed.get(), Condvar::new());
-    }
-    for connection in conns() {
-        if let Some(client) = connection.awdl.take() {
-            client.detach_after_fork();
-            // A worker may have held this process-private mutex and Arc at fork. The child cannot drop that copy.
-            core::mem::forget(client);
+        REGISTRY_LOCK.get().write(crate::lock::Lock::new());
+        if !REGISTRY_READY.load(Ordering::Acquire) {
+            // A parent thread may have been constructing the tree. Its Vec
+            // and node fields are not safe to read or drop in this child.
+            g_registry.get().write(Registry::empty());
+        }
+        (*g_iters.get()).reset_after_fork();
+        let connections = &mut *g_conns.get();
+        connections.reset_after_fork();
+        for connection in connections.entries_mut() {
+            connection.reset_after_fork();
         }
     }
     crate::baseband::reset_after_fork();
@@ -5310,7 +5443,7 @@ extern "C" fn deliver_buttons(_: *mut c_void) -> *mut c_void {
     }
 }
 
-fn button_method(cn: &mut Connection, selector: u32, scalars: &[u64], input: &[u8]) -> i32 {
+fn button_method(cn: &mut ConnectionState, selector: u32, scalars: &[u64], input: &[u8]) -> i32 {
     match selector {
         0 => {
             // Create: consumer control, one Menu bit followed by seven padding bits.
@@ -5530,13 +5663,13 @@ pub fn disk_node(name: &CStr, raw: &mut bool, rdev: &mut u32) -> bool {
 pub fn user_client_trap(a: &[u64]) -> u64 {
     load();
     let mut data: u64 = 0;
-    if a.len() < 2
-        || ipc::kobject_of(a[0] as u32, Some(&mut data)) != Kobj::kIoConnect
-        || data as usize >= conns().len()
-    {
+    if a.len() < 2 || ipc::kobject_of(a[0] as u32, Some(&mut data)) != Kobj::kIoConnect {
         return kIOReturnBadArgument as u32 as u64;
     }
-    let cls = &g_nodes()[conns()[data as usize].node as usize].cls;
+    let Some(c) = conns().get(data as usize) else {
+        return kIOReturnBadArgument as u32 as u64;
+    };
+    let cls = &g_nodes()[c.node as usize].cls;
     if cls == b"IOSurfaceRoot" {
         return iosurface::trap(a[1] as u32, &a[2..]);
     }
@@ -5557,6 +5690,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
     if node >= g_nodes().len() as c_int {
         node = -1;
     }
+    let cidx = rq.kobj_data as usize;
+    let conn = if kind == Kobj::kIoConnect { conns().get(cidx) } else { None };
+    let iter = if kind == Kobj::kIoIterator { iters().get(cidx) } else { None };
     let need_node = |out: &mut ReplySpec| -> bool {
         if node < 0 {
             out.ret = kIOReturnBadArgument;
@@ -5629,21 +5765,13 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
         }
         2802 => {
             // io_iterator_next
-            let mut item: c_int = -1;
-            if kind == Kobj::kIoIterator && (rq.kobj_data as usize) < iters().len() {
-                let it = &mut iters()[rq.kobj_data as usize];
-                if it.pos < it.items.len() {
-                    item = it.items[it.pos];
-                    it.pos += 1;
-                }
-            }
-            out.ports.push(object_port(item));
+            out.ports.push(iter.and_then(Iterator_::next).map_or(0, object_port));
             true
         }
         2803 => {
             // io_iterator_reset
-            if kind == Kobj::kIoIterator && (rq.kobj_data as usize) < iters().len() {
-                iters()[rq.kobj_data as usize].pos = 0;
+            if let Some(it) = iter {
+                it.pos.store(0, Ordering::Relaxed);
             }
             true
         }
@@ -6041,16 +6169,15 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
         }
         2863 => {
             // io_connect_map_memory_into_task(memory_type, task, address, size, flags)
-            if kind != Kobj::kIoConnect || (rq.kobj_data as usize) >= conns().len() {
+            let Some(c) = conn else {
                 out.ret = kIOReturnUnsupported;
                 return true;
-            }
-            let cidx = rq.kobj_data as usize;
-            let c_node = conns()[cidx].node;
-            let c_type = conns()[cidx].type_;
+            };
+            let c_node = c.node;
+            let c_type = c.type_;
             let mtype = rd.u32();
             if g_nodes()[c_node as usize].cls == awdl::CLASS {
-                let result = conns()[cidx].awdl.as_ref().ok_or(kIOReturnNoDevice).and_then(|client| client.map(mtype));
+                let result = c.state().awdl.as_ref().ok_or(kIOReturnNoDevice).and_then(|client| client.map(mtype));
                 match result {
                     Ok((addr, size)) => {
                         out.u64(addr);
@@ -6060,8 +6187,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 }
                 return true;
             }
-            if conns()[cidx].baseband_handle != 0 {
-                let handle = conns()[cidx].baseband_handle;
+            let handle = c.baseband_handle.load(Ordering::Acquire);
+            if handle != 0 {
                 match crate::baseband::map_memory(handle, mtype) {
                     Ok((addr, size)) => {
                         out.u64(addr);
@@ -6076,7 +6203,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     out.ret = kIOReturnUnsupported;
                     return true;
                 }
-                if conns()[cidx].fast_path.is_null() {
+                let mut state = c.state();
+                if state.fast_path == 0 {
                     let mut addr: u64 = 0;
                     if vm::map_anon(
                         &mut addr,
@@ -6089,9 +6217,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         out.ret = kIOReturnNoMemory;
                         return true;
                     }
-                    conns()[cidx].fast_path = addr as *mut u32;
+                    state.fast_path = addr;
                 }
-                out.u64(conns()[cidx].fast_path as u64);
+                out.u64(state.fast_path);
                 out.u64(kFastPathBytes);
                 return true;
             }
@@ -6143,9 +6271,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 out.ret = kIOReturnUnsupported;
                 return true;
             }
-            if conns()[cidx].home_button {
+            let mut state = c.state();
+            if state.home_button {
                 // An input-only user device never receives get/set-report requests.
-                if conns()[cidx].report_queue == 0 {
+                if state.report_queue == 0 {
                     let mut addr: u64 = 0;
                     if vm::map_anon(&mut addr, kHidQueueBytes as u64, 0, 1, libc::PROT_READ | libc::PROT_WRITE) != 0 {
                         out.ret = kIOReturnNoMemory;
@@ -6153,12 +6282,13 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     }
                     // SAFETY: fresh writable mapping of kHidQueueBytes bytes.
                     unsafe { *(addr as *mut u32) = kHidQueueSize };
-                    conns()[cidx].report_queue = addr;
+                    state.report_queue = addr;
                 }
-                out.u64(conns()[cidx].report_queue);
+                out.u64(state.report_queue);
                 out.u64(kHidQueueBytes as u64);
                 return true;
             }
+            drop(state);
             if !conforms(&g_nodes()[c_node as usize], b"IOHIDEventService") {
                 out.ret = kIOReturnUnsupported;
                 return true;
@@ -6191,37 +6321,36 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
         }
         2864 => {
             // io_connect_unmap_memory_from_task: the queue stays (one client, one mapping)
-            if kind == Kobj::kIoConnect && (rq.kobj_data as usize) < conns().len() {
-                let cidx = rq.kobj_data as usize;
-                if let Some(client) = &conns()[cidx].awdl {
+            if let Some(c) = conn {
+                let mut state = c.state();
+                if let Some(client) = &state.awdl {
                     if let Err(err) = client.unmap(rd.u32()) {
                         out.ret = err;
                     }
                     return true;
                 }
-                let handle = conns()[cidx].baseband_handle;
+                let handle = c.baseband_handle.load(Ordering::Acquire);
                 if handle != 0 {
                     let mtype = rd.u32();
                     let _ = crate::baseband::unmap_memory(handle, mtype);
                 }
-                release_fast_path(&mut conns()[cidx]);
+                release_fast_path(&mut state);
             }
             true
         }
         2818 | 2867 => {
             // io_connect_set_notification_port(_64)(type, port, reference)
-            if kind == Kobj::kIoConnect && (rq.kobj_data as usize) < conns().len() {
-                let cidx = rq.kobj_data as usize;
-                let c_node = conns()[cidx].node;
-                if conns()[cidx].baseband_handle != 0 {
-                    let handle = conns()[cidx].baseband_handle;
+            if let Some(c) = conn {
+                let c_node = c.node;
+                let handle = c.baseband_handle.load(Ordering::Acquire);
+                if handle != 0 {
                     let type_ = rd.u32();
                     let port = if rq.nports != 0 { rq.ports[0] } else { 0 };
                     out.ret = crate::baseband::register_notification_port(handle, type_, port);
                     return true;
                 }
-                if conns()[cidx].codec_handle != 0 {
-                    let handle = conns()[cidx].codec_handle;
+                let handle = c.codec_handle.load(Ordering::Acquire);
+                if handle != 0 {
                     let type_ = rd.u32();
                     let port = if rq.nports != 0 { rq.ports[0] } else { 0 };
                     out.ret = crate::codec::register_notification_port(handle, type_, port);
@@ -6242,17 +6371,18 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         );
                     }
                     if type_ < kIOMFBNotifyTypes {
-                        if type_ == kFrameInfo && conns()[cidx].notify[type_] != port {
-                            conns()[cidx].frame_info = None;
+                        let mut state = c.state();
+                        if type_ == kFrameInfo && state.notify[type_] != port {
+                            state.frame_info = None;
                         }
-                        conns()[cidx].notify[type_] = port;
+                        state.notify[type_] = port;
                         if type_ as u64 == kIOMFBNotifyVSync {
                             vsync_set_port(cidx, port);
                         }
                         // A vsync client still without a port takes the first one this connection gives.
                         if port != 0
                             && type_ as u64 != kIOMFBNotifyVSync
-                            && conns()[cidx].notify[kIOMFBNotifyVSync as usize] == 0
+                            && state.notify[kIOMFBNotifyVSync as usize] == 0
                         {
                             vsync_set_port_if_none(cidx, port);
                         }
@@ -6274,47 +6404,41 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
         2828 | 2821 | 2816 | 2832 | 2890 | 2851 => {
             // set_properties, connect_set_properties,
             // service_close, wait_quiet(_with_options), acknowledge_notification
-            if rq.id == 2816 && kind == Kobj::kIoConnect && (rq.kobj_data as usize) < conns().len() {
-                let cidx = rq.kobj_data as usize;
-                let c_node = conns()[cidx].node;
+            if let Some(c) = conn.filter(|_| rq.id == 2816) {
+                let c_node = c.node;
+                let mut state = c.state();
                 if g_nodes()[c_node as usize].cls == b"IOMobileFramebufferShim" {
-                    conns()[cidx].frame_info = None;
+                    state.frame_info = None;
                     vsync_close(cidx);
                 }
                 if g_nodes()[c_node as usize].cls == b"IOHIDResource" {
-                    let cn = &mut conns()[cidx];
+                    let cn = &mut *state;
                     if cn.report_queue != 0 {
                         vm::deallocate(cn.report_queue, kHidQueueBytes as u64);
                     }
                     cn.report_queue = 0;
                     cn.home_button = false;
                 }
+                release_fast_path(&mut state);
+                let awdl = state.awdl.take();
+                drop(state);
                 if conforms(&g_nodes()[c_node as usize], gpu::kServiceClass.to_bytes()) {
-                    gpu::close(conns()[cidx].type_);
+                    gpu::close(c.type_);
                 }
-                if conns()[cidx].baseband_handle != 0 {
-                    let handle = conns()[cidx].baseband_handle;
-                    conns()[cidx].baseband_handle = 0;
+                let handle = c.baseband_handle.swap(0, Ordering::AcqRel);
+                if handle != 0 {
                     let _ = crate::baseband::close_user_client(handle);
                 }
-                if conns()[cidx].codec_handle != 0 {
-                    let handle = conns()[cidx].codec_handle;
-                    conns()[cidx].codec_handle = 0;
+                let handle = c.codec_handle.swap(0, Ordering::AcqRel);
+                if handle != 0 {
                     let _ = crate::codec::close_user_client(handle);
                 }
-                if let Some(client) = conns()[cidx].awdl.take() {
+                if let Some(client) = awdl {
                     client.close();
                 }
-                release_fast_path(&mut conns()[cidx]);
             }
             if rq.id == 2828 || rq.id == 2821 {
-                let n = if rq.id == 2828 {
-                    node
-                } else if kind == Kobj::kIoConnect && (rq.kobj_data as usize) < conns().len() {
-                    conns()[rq.kobj_data as usize].node
-                } else {
-                    -1
-                };
+                let n = if rq.id == 2828 { node } else { conn.map_or(-1, |c| c.node) };
                 if n >= 0 && conforms(&g_nodes()[n as usize], b"IOHIDEventService") {
                     motion_properties(n, rq);
                 } else if n >= 0
@@ -6360,7 +6484,15 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             if !need_node(out) {
                 return true;
             }
+            if rd.left() < 4 {
+                out.ret = kIOReturnBadArgument;
+                return true;
+            }
             let type_ = rd.u32();
+            if time_sync::local(&g_nodes()[node as usize]) && type_ != time_sync::CLIENT_TYPE {
+                out.ret = kIOReturnUnsupported;
+                return true;
+            }
             if log_on(Log::kMissing) {
                 let cls_c = nul_terminated(&g_nodes()[node as usize].cls);
                 logf!("IOServiceOpen %s type %u", cls_c.as_ptr() as *const c_char, type_ as c_uint);
@@ -6382,10 +6514,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 }
                 match awdl::Client::new() {
                     Ok(client) => {
-                        let mut c = Connection::new(node, type_);
-                        c.awdl = Some(Arc::new(client));
-                        conns().push(c);
-                        out.ports.push(ipc::kobject_port(Kobj::kIoConnect, (conns().len() - 1) as u64));
+                        let c = Connection::new(node, type_);
+                        c.state().awdl = Some(Arc::new(client));
+                        out.ports.push(connection_port(c));
                         out.u32(0);
                     }
                     Err(err) => out.ret = err,
@@ -6415,10 +6546,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             if let Some(svc) = baseband_service_of_node(node) {
                 match crate::baseband::open_user_client(svc, type_, g_nodes()[node as usize].id) {
                     Ok(handle) => {
-                        let mut c = Connection::new(node, type_);
-                        c.baseband_handle = handle;
-                        conns().push(c);
-                        out.ports.push(ipc::kobject_port(Kobj::kIoConnect, (conns().len() - 1) as u64));
+                        let c = Connection::new(node, type_);
+                        c.baseband_handle.store(handle, Ordering::Relaxed);
+                        out.ports.push(connection_port(c));
                         out.u32(0); // result
                         return true;
                     }
@@ -6431,10 +6561,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             if g_nodes()[node as usize].cls == crate::codec::SERVICE_NAME {
                 match crate::codec::open_user_client(type_) {
                     Ok(handle) => {
-                        let mut c = Connection::new(node, type_);
-                        c.codec_handle = handle;
-                        conns().push(c);
-                        out.ports.push(ipc::kobject_port(Kobj::kIoConnect, (conns().len() - 1) as u64));
+                        let c = Connection::new(node, type_);
+                        c.codec_handle.store(handle, Ordering::Relaxed);
+                        out.ports.push(connection_port(c));
                         out.u32(0);
                         return true;
                     }
@@ -6444,7 +6573,6 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     }
                 }
             }
-            conns().push(Connection::new(node, type_));
             if conforms(&g_nodes()[node as usize], b"IOHIDEventService") && type_ == kHidFastPathClientType {
                 let m = motion_sensor_of_node(node);
                 if !matches!(m, Some(m) if m.sensor == hostlink::kDeviceMotion) {
@@ -6495,7 +6623,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 hostlink::set_input_sink(input_from_host);
                 hostlink::start();
             }
-            out.ports.push(ipc::kobject_port(Kobj::kIoConnect, (conns().len() - 1) as u64));
+            out.ports.push(connection_port(Connection::new(node, type_)));
             out.u32(0); // result
             true
         }
@@ -6504,10 +6632,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             // The GPU bundle asks its own connection whether a port it was handed is a shared
             // event's port of the accelerator's, before it calls on it.
             let mut data: u64 = 0;
-            let ours = kind == Kobj::kIoConnect
-                && (rq.kobj_data as usize) < conns().len()
-                && conns()[rq.kobj_data as usize].type_ == gpu::kBundleClient
-                && conforms(&g_nodes()[conns()[rq.kobj_data as usize].node as usize], gpu::kServiceClass.to_bytes());
+            let ours = conn.is_some_and(Connection::gpu_bundle);
             if !ours
                 || rq.nports == 0
                 || ipc::kobject_of(rq.ports[0], Some(&mut data)) != Kobj::kIoConnect
@@ -6519,8 +6644,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
         }
         2817 => {
             // io_connect_get_service
-            if kind == Kobj::kIoConnect && (rq.kobj_data as usize) < conns().len() {
-                out.ports.push(object_port(conns()[rq.kobj_data as usize].node));
+            if let Some(c) = conn {
+                out.ports.push(object_port(c.node));
             } else {
                 out.ret = kIOReturnBadArgument;
             }
@@ -6530,20 +6655,23 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             // io_connect_method, io_connect_async_method
             // The GPU bundle's calls are every frame's: in the log only with the traps.
             let event_port = kind == Kobj::kIoConnect && (rq.kobj_data & gpu::kEventPortTag) != 0;
-            let gpu_call = (event_port
-                || (kind == Kobj::kIoConnect
-                    && (rq.kobj_data as usize) < conns().len()
-                    && conns()[rq.kobj_data as usize].type_ == gpu::kBundleClient
-                    && conforms(
-                        &g_nodes()[conns()[rq.kobj_data as usize].node as usize],
-                        gpu::kServiceClass.to_bytes(),
-                    )))
-                && !log_on(Log::kTrap);
-            if kind != Kobj::kIoConnect || (!event_port && (rq.kobj_data as usize) >= conns().len()) {
+            let gpu_call = (event_port || conn.is_some_and(Connection::gpu_bundle)) && !log_on(Log::kTrap);
+            if !event_port && conn.is_none() {
                 out.ret = kIOReturnBadArgument;
                 return true;
             }
             let async_ = rq.id == 2866;
+            if let Some(cn) = conn {
+                let node = &g_nodes()[cn.node as usize];
+                if time_sync::local(node) {
+                    if async_ {
+                        out.ret = kIOReturnUnsupported;
+                    } else if let Err(err) = time_sync::call(node, &mut rd, out) {
+                        out.ret = err;
+                    }
+                    return true;
+                }
+            }
             // Preserve the caller's count. An empty reference is not an async PCI read.
             let mut async_ref = [0u64; 8];
             let mut async_port = 0u32;
@@ -6608,9 +6736,11 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 out.u64(0); // ool_output_size
                 return true;
             }
-            let cidx = rq.kobj_data as usize;
-            let cn = conns()[cidx].clone();
-            let cls = g_nodes()[cn.node as usize].cls.clone();
+            let Some(cn) = conn else {
+                out.ret = kIOReturnBadArgument;
+                return true;
+            };
+            let cls = g_nodes()[cn.node as usize].cls.as_slice();
             // So are the display's calls of a swap and a method of IOSurface's that is not here,
             // which the compositor calls four times a frame: seven calls a frame, a hundred and
             // fifty megabytes of log an hour at 120 frames a second.
@@ -6632,7 +6762,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     }
                 }
                 logf!("  io_connect_method body(%u): %s", rq.size as c_uint, hex.as_ptr() as *const c_char);
-                let cls_c = nul_terminated(&cls);
+                let cls_c = nul_terminated(cls);
                 logf!(
                     "IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)",
                     cls_c.as_ptr() as *const c_char,
@@ -6653,7 +6783,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             }
             let mut obytes = vec![0u8; inband_out as usize];
             let mut oscal = vec![0u64; scalar_out as usize];
-            if cn.baseband_handle != 0 {
+            let baseband_handle = cn.baseband_handle.load(Ordering::Acquire);
+            if baseband_handle != 0 {
                 let struct_out_cap =
                     if ool_addr != 0 && ool_out != 0 { ool_out.min(64 * 1024) as usize } else { inband_out as usize };
                 let req = crate::baseband::MethodRequest {
@@ -6667,7 +6798,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     async_ref_count: async_count,
                 };
                 let mut resp = crate::baseband::MethodResponse::default();
-                let r = crate::baseband::external_method(cn.baseband_handle, &req, &mut resp);
+                let r = crate::baseband::external_method(baseband_handle, &req, &mut resp);
                 if r != 0 {
                     out.ret = r;
                     return true;
@@ -6696,7 +6827,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 out.u64(ool_written);
                 return true;
             }
-            if cn.codec_handle != 0 {
+            let codec_handle = cn.codec_handle.load(Ordering::Acquire);
+            if codec_handle != 0 {
                 let struct_out_cap =
                     if ool_addr != 0 && ool_out != 0 { ool_out.min(64 * 1024) as usize } else { inband_out as usize };
                 let req = crate::codec::MethodRequest {
@@ -6710,7 +6842,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     async_ref_count: if async_ { 8 } else { 0 },
                 };
                 let mut resp = crate::codec::MethodResponse::default();
-                let r = crate::codec::external_method(cn.codec_handle, &req, &mut resp);
+                let r = crate::codec::external_method(codec_handle, &req, &mut resp);
                 if r != 0 {
                     out.ret = r;
                     return true;
@@ -6730,7 +6862,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 out.ret = if async_ {
                     kIOReturnUnsupported
                 } else {
-                    button_method(&mut conns()[cidx], selector, &scalars, &inband)
+                    button_method(&mut cn.state(), selector, &scalars, &inband)
                 };
                 if out.ret != 0 {
                     return true;
@@ -6751,18 +6883,21 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     out.ret = kIOReturnUnsupported;
                     return true;
                 }
-                if selector == 2 && !cn.fast_path.is_null() {
-                    // SAFETY: g_latest_motion is allocated in shared memory; cn.fast_path is kFastPathBytes bytes.
+                // An unmap or close must not retire this mapping during the copy.
+                let state = cn.state();
+                let fast_path = state.fast_path as *mut u32;
+                if selector == 2 && !fast_path.is_null() {
+                    // SAFETY: g_latest_motion is in shared memory and state retains the kFastPathBytes mapping.
                     unsafe {
                         let lm = *g_latest_motion.get();
                         let _hold = shm::Hold::new(&(*lm).lock);
                         let now = now_ns();
-                        let size_slot = &*(cn.fast_path as *const AtomicU32);
+                        let size_slot = &*(fast_path as *const AtomicU32);
                         if (*lm).time_ns != 0 && now.wrapping_sub((*lm).time_ns) < 250_000_000 {
                             let ev_size = core::mem::size_of::<HidDeviceMotionEvent>();
                             core::ptr::copy_nonoverlapping(
                                 (&(*lm).event as *const HidDeviceMotionEvent).cast::<u8>(),
-                                cn.fast_path.add(1).cast::<u8>(),
+                                fast_path.add(1).cast::<u8>(),
                                 ev_size,
                             );
                             size_slot.store(ev_size as u32, Ordering::Release);
@@ -6929,7 +7064,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         swap.surface = Some(surface);
                         break;
                     }
-                    if let Some(client) = &cn.frame_info {
+                    if let Some(client) = &cn.state().frame_info {
                         swap.frame_info = Arc::downgrade(client);
                     }
                     swap_end(swap);
@@ -6937,7 +7072,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     || (selector == 72 && scalars.get(2) == Some(&3))
                     || (selector == 73 && scalars.first() == Some(&3))
                 {
-                    let ret = frame_info_method(&mut conns()[cidx], selector, &scalars, &mut oscal, &mut obytes);
+                    let ret = frame_info_method(&mut cn.state(), selector, &scalars, &mut oscal, &mut obytes);
                     if ret != 0 {
                         out.ret = ret;
                         return true;
@@ -6952,7 +7087,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                             let port = if async_ && async_port != 0 {
                                 async_port
                             } else {
-                                iomfb_vsync_port(&conns()[cidx].notify)
+                                iomfb_vsync_port(&cn.state().notify)
                             };
                             vsync_register(cidx, port, callback, refcon);
                         }
@@ -7121,7 +7256,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 let out_cap =
                     if ool_addr != 0 && ool_out != 0 { ool_out.min(64 * 1024) as usize } else { inband_out as usize };
                 let result = if cls == awdl::CLASS {
-                    cn.awdl.as_ref().ok_or(kIOReturnNoDevice).and_then(|client| {
+                    let client = cn.state().awdl.clone();
+                    client.as_ref().ok_or(kIOReturnNoDevice).and_then(|client| {
                         client.method(selector, &inband, out_cap, async_port, async_count, async_ref)
                     })
                 } else {
@@ -7152,7 +7288,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         return true;
                     }
                 }
-            } else if !accepting(&cls) {
+            } else if !accepting(cls) {
                 out.ret = kIOReturnUnsupported;
                 return true;
             }
@@ -7176,6 +7312,131 @@ mod tests {
     use super::*;
 
     static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn concurrent_readers_see_only_the_finished_registry() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let saved = std::mem::replace(building_registry(), Registry::empty());
+        let loaded = REGISTRY_READY.swap(false, Ordering::AcqRel);
+        let builds = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    load_registry_once(|| {
+                        builds.fetch_add(1, Ordering::Relaxed);
+                        building_nodes().push(Node::default());
+                        assert!(!REGISTRY_READY.load(Ordering::Acquire));
+                        building_nodes().push(Node { id: 24, ..Node::default() });
+                        building_registry().g_dt_root = 1;
+                    });
+                    assert_eq!(reg().g_dt_root, 1);
+                    assert_eq!(g_nodes()[1].id, 24);
+                });
+            }
+        });
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+        *building_registry() = saved;
+        REGISTRY_READY.store(loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn concurrent_opens_keep_stable_connection_and_iterator_numbers() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        let loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let mut tree = Registry::empty();
+        tree.g_nodes.push(Node { cls: b"IOService".to_vec(), ..Node::default() });
+        tree.g_nodes.push(Node { cls: b"IOHIDEventService".to_vec(), ..Node::default() });
+        let saved = std::mem::replace(building_registry(), tree);
+        // SAFETY: the registry fixture serializes all global table users.
+        let (old_conns, old_iters) =
+            unsafe { (g_conns.get().replace(ObjectList::new()), g_iters.get().replace(ObjectList::new())) };
+        let first = conns().add(Connection::new(0, u32::MAX));
+        let original = conns().get(first).unwrap();
+        let open = |node, ty: u32| {
+            let buf = ty.to_le_bytes();
+            let req = Request { id: 2862, kobj_data: node, data: buf.as_ptr(), data_size: 4, ..Request::default() };
+            let mut out = ReplySpec::default();
+            assert!(serve(Kobj::kIoObject, &req, &mut out));
+            out
+        };
+        // A rejected open must never publish a connection.
+        assert_eq!(open(1, 0xdead).ret, kIOReturnUnsupported);
+        assert_eq!(conns().reserved.load(Ordering::Relaxed), 1);
+        let index = |name, kind| {
+            let mut index = 0;
+            assert_eq!(ipc::kobject_of(name, Some(&mut index)), kind);
+            assert_eq!(ipc::port_deallocate(name), 0);
+            index as usize
+        };
+        const THREADS: usize = 8;
+        const COUNT: usize = 128;
+        let one_cursor =
+            iters().add(Iterator_ { items: (0..(THREADS * COUNT) as c_int).collect(), pos: AtomicUsize::new(0) });
+        let start = std::sync::Barrier::new(THREADS);
+        let mut seen = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..THREADS)
+                .map(|thread| {
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        let mut seen = Vec::with_capacity(COUNT);
+                        for i in 0..COUNT {
+                            let tag = (thread * COUNT + i) as u32;
+                            let reply = open(0, tag);
+                            assert_eq!(reply.ret, 0);
+                            let slot = index(reply.ports[0], Kobj::kIoConnect);
+                            let cn = conns().get(slot).unwrap();
+                            assert_eq!((cn.node, cn.type_), (0, tag));
+                            let slot = index(iterator_port(vec![tag as c_int]), Kobj::kIoIterator);
+                            let it = iters().get(slot).unwrap();
+                            assert_eq!(it.next(), Some(tag as c_int));
+                            assert_eq!(it.next(), None);
+                            seen.push(iters().get(one_cursor).unwrap().next().unwrap());
+                        }
+                        seen
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap()).collect::<Vec<_>>()
+        });
+        seen.sort_unstable();
+        assert_eq!(seen, (0..(THREADS * COUNT) as c_int).collect::<Vec<_>>());
+        assert!(std::ptr::eq(original, conns().get(first).unwrap()));
+        assert_eq!(original.type_, u32::MAX);
+        assert!(conns().get(usize::MAX).is_none());
+        let reset = Request { id: 2803, kobj_data: one_cursor as u64, data: b"".as_ptr(), ..Request::default() };
+        assert!(serve(Kobj::kIoIterator, &reset, &mut ReplySpec::default()));
+        assert_eq!(iters().get(one_cursor).unwrap().next(), Some(0));
+        // SAFETY: every worker is joined and the fixture retains exclusive ownership.
+        unsafe {
+            *g_conns.get() = old_conns;
+            *g_iters.get() = old_iters;
+        }
+        *building_registry() = saved;
+        REGISTRY_READY.store(loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn object_list_skips_interrupted_reservations_and_resets_inherited_locks() {
+        let mut table = ObjectList::new();
+        let i = table.add(Connection::new(3, 5));
+        let mut inherited = table.get(i).unwrap().state();
+        inherited.notify[2] = 9;
+        std::mem::forget(inherited); // the owner thread did not survive fork
+        let hole = table.reserved.fetch_add(1, Ordering::Relaxed);
+        table.reset_after_fork();
+        for c in table.entries_mut() {
+            c.reset_after_fork();
+        }
+        assert_eq!(table.get(i).unwrap().state.try_lock().unwrap().notify[2], 9);
+        assert_eq!(table.add(Connection::new(4, 7)), hole + 1);
+        assert!(table.get(hole).is_none());
+    }
 
     #[test]
     fn baseband_manifest_is_binary_chosen_data_and_preserves_existing_metadata() {
@@ -7203,8 +7464,9 @@ mod tests {
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         ipc::init(1);
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
         let saved = std::mem::replace(
-            reg(),
+            building_registry(),
             Registry {
                 g_nodes: vec![Node {
                     name: b"IOResources".to_vec(),
@@ -7214,14 +7476,14 @@ mod tests {
                     parent: -1,
                     ..Default::default()
                 }],
-                g_loaded: true,
                 g_dt_root: -1,
                 g_battery: -1,
                 g_backlight: -1,
             },
         );
-        let old_iters = iters().len();
-        let old_conns = conns().len();
+        // SAFETY: this test has the exclusive registry fixture.
+        let old_iters = unsafe { g_iters.get().replace(ObjectList::new()) };
+        let old_conns = unsafe { g_conns.get().replace(ObjectList::new()) };
         publish_baseband(baseband::service_specs());
         let call = |kind, index, id, data: &[u8]| {
             let req = Request {
@@ -7331,9 +7593,13 @@ mod tests {
         }
         set_prop(&mut query, b"ABPInterfaceProtocol", vstr(b"sahara"));
         assert!(match_all(&query).is_empty());
-        iters().truncate(old_iters);
-        conns().truncate(old_conns);
-        *reg() = saved;
+        // SAFETY: no borrowed fixture objects remain.
+        unsafe {
+            *g_iters.get() = old_iters;
+            *g_conns.get() = old_conns;
+        }
+        *building_registry() = saved;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
     }
 
     #[test]
@@ -7563,7 +7829,7 @@ mod tests {
 
     #[test]
     fn button_method_lifecycle() {
-        let mut cn = Connection::new(0, 0);
+        let mut cn = ConnectionState::default();
         assert_eq!(button_method(&mut cn, 4, &[], &[]), kIOReturnNoDevice);
         let mut props = Value { t: T::kDict, ..Default::default() };
         const DESC: [u8; 25] = [
@@ -7583,20 +7849,20 @@ mod tests {
     #[test]
     fn serve_version_and_user_clients() {
         let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
-        reg().g_loaded = true;
+        REGISTRY_READY.store(true, Ordering::Release);
         // Build a synthetic registry + connections for deterministic host testing.
         let base = g_nodes().len() as c_int;
         let mut aks = Node::default();
         aks.name = b"AppleKeyStore".to_vec();
         aks.cls = b"AppleKeyStore".to_vec();
         aks.chain = chain(&[b"AppleKeyStore", b"IOService"]);
-        g_nodes().push(aks);
+        building_nodes().push(aks);
 
         let mut smc = Node::default();
         smc.name = b"AppleSMCKeysEndpoint".to_vec();
         smc.cls = b"AppleSMCKeysEndpoint".to_vec();
         smc.chain = chain(&[b"AppleSMCKeysEndpoint", b"AppleSMC", b"IOService"]);
-        g_nodes().push(smc);
+        building_nodes().push(smc);
 
         let mut media = Node::default();
         media.name = b"disk0s1".to_vec();
@@ -7605,7 +7871,7 @@ mod tests {
         set_prop(&mut media.props, b"BSD Name", vstr(b"disk0s1"));
         set_prop(&mut media.props, b"BSD Major", make_num(1, 32));
         set_prop(&mut media.props, b"BSD Minor", make_num(3, 32));
-        g_nodes().push(media);
+        building_nodes().push(media);
 
         // disk_node check
         let mut raw = false;
@@ -7648,8 +7914,7 @@ mod tests {
         };
 
         // AppleKeyStore wrap (10) & unwrap (11)
-        let aks_conn = conns().len() as u64;
-        conns().push(Connection::new(base, 0));
+        let aks_conn = conns().add(Connection::new(base, 0)) as u64;
         let key = b"0123456789abcdef";
         let body = build_method_req(10, &[0, 4], key, 64, 1);
         let rq = Request {
@@ -7695,8 +7960,7 @@ mod tests {
         assert_eq!(out3.ret, kIOReturnBadArgument);
 
         // AppleSMC selector 2 (kGetKeyFromIndex -> 0xb8, other -> 0x84)
-        let smc_conn = conns().len() as u64;
-        conns().push(Connection::new(base + 1, 0));
+        let smc_conn = conns().add(Connection::new(base + 1, 0)) as u64;
         let mut smc_in = vec![0u8; 0xa8];
         smc_in[0x2a] = 8; // kGetKeyFromIndex
         let smc_body = build_method_req(2, &[], &smc_in, 0xa8, 0);
@@ -7802,15 +8066,15 @@ mod tests {
     #[test]
     fn iomfb_selector_72_vsync_register_unregister_and_relbuf_unsupported() {
         let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
-        reg().g_loaded = true;
+        REGISTRY_READY.store(true, Ordering::Release);
         let idx = g_nodes().len() as c_int;
         let mut disp = Node::default();
         disp.name = b"disp0".to_vec();
         disp.cls = b"IOMobileFramebufferShim".to_vec();
         disp.chain = chain(&[b"IOMobileFramebufferShim", b"IOService"]);
-        g_nodes().push(disp);
-        let conn = conns().len();
-        conns().push(Connection::new(idx, 0));
+        building_nodes().push(disp);
+        let conn = conns().add(Connection::new(idx, 0));
+        let display = conns().get(conn).unwrap();
         let call = |scalars: &[u64]| {
             let b = selector_72_body(scalars);
             let rq = Request {
@@ -7827,9 +8091,9 @@ mod tests {
 
         // Frame info needs its own notification port. The type 5 port must never receive it.
         assert_eq!(call(&[0x1000, 0x2000, 3, 0]), kIOReturnBadArgument);
-        conns()[conn].notify[3] = 0x1703;
+        display.state().notify[3] = 0x1703;
         assert_eq!(call(&[0x1000, 0x2000, 3, 0]), 0);
-        let pending = Arc::downgrade(conns()[conn].frame_info.as_ref().unwrap());
+        let pending = Arc::downgrade(display.state().frame_info.as_ref().unwrap());
         assert_eq!(pending.upgrade().unwrap().port, 0x1703);
 
         // Type 7 (RelbufInfo) stays unsupported, as hosted oneios-display-relbuf=0.
@@ -7853,7 +8117,7 @@ mod tests {
         };
         let mut out = ReplySpec::default();
         assert!(serve(Kobj::kIoConnect, &rq, &mut out));
-        assert_eq!(conns()[conn].notify[5], 0x1303);
+        assert_eq!(display.state().notify[5], 0x1303);
 
         // Type 5 {callback, refcon, 5}: registered on that port with setAsyncReference64's words.
         assert_eq!(call(&[0xabc0, 0x77, 5]), 0);
@@ -7906,7 +8170,7 @@ mod tests {
 
     #[test]
     fn frame_info_subscription_follows_the_display_connection() {
-        let mut c = Connection::new(0, 0);
+        let mut c = ConnectionState::default();
         let mut output = [0; 2];
         let mut bytes = [0; 64];
         assert_eq!(frame_info_method(&mut c, 74, &[0], &mut output, &mut bytes), 0);
@@ -8015,11 +8279,11 @@ mod tests {
         let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         let saved_nodes = reg().g_nodes.clone();
         let saved_dt_root = reg().g_dt_root;
-        let saved_loaded = reg().g_loaded;
+        let saved_loaded = REGISTRY_READY.load(Ordering::Relaxed);
 
-        reg().g_nodes.clear();
-        reg().g_dt_root = 0;
-        reg().g_loaded = true;
+        building_registry().g_nodes.clear();
+        building_registry().g_dt_root = 0;
+        REGISTRY_READY.store(true, Ordering::Release);
 
         let mut dt_root = Node::default();
         dt_root.name = b"device-tree".to_vec();
@@ -8068,7 +8332,7 @@ mod tests {
         crossbar.props.t = T::kDict;
         set_prop(&mut crossbar.props, b"device_type", vbytes(b"AAPL,display-crossbar\0"));
 
-        reg().g_nodes = vec![dt_root, arm_io, disp0, shim, dispext0, dcpext, crossbar];
+        building_registry().g_nodes = vec![dt_root, arm_io, disp0, shim, dispext0, dcpext, crossbar];
 
         prune_unbacked_display_subsystems();
 
@@ -8080,9 +8344,9 @@ mod tests {
         assert_eq!(reg().g_nodes[4].planes, 0);
         assert_eq!(reg().g_nodes[5].planes, 0);
 
-        reg().g_nodes = saved_nodes;
-        reg().g_dt_root = saved_dt_root;
-        reg().g_loaded = saved_loaded;
+        building_registry().g_nodes = saved_nodes;
+        building_registry().g_dt_root = saved_dt_root;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
     }
 
     #[test]
@@ -8137,13 +8401,13 @@ mod tests {
             node(b"iopm", 1, vec![]),
             node(b"iopm", 0, vec![]),
         ];
-        let saved_nodes = std::mem::replace(&mut reg().g_nodes, tree);
-        reg().g_dt_root = 0;
+        let saved_nodes = std::mem::replace(&mut building_registry().g_nodes, tree);
+        building_registry().g_dt_root = 0;
         sanitize_display_services(b"iPad13,1");
         assert!(g_nodes()[1].props.dict.is_empty());
         assert!(g_nodes()[2].props.dict.is_empty());
 
-        set_prop(&mut g_nodes()[1].props, b"supports-burnin-mitigation", vbytes(&0u32.to_le_bytes()));
+        set_prop(&mut building_nodes()[1].props, b"supports-burnin-mitigation", vbytes(&0u32.to_le_bytes()));
         sanitize_display_services(b"iPhone18,2");
         let check = |i: usize, key: &[u8], expected: u32| {
             let val = g_nodes()[i].props.get(key).unwrap();
@@ -8155,14 +8419,14 @@ mod tests {
         check(1, b"supports-burnin-mitigation", 0);
         check(2, b"aot-mode", 13);
         check(2, b"aot-linger-time-ms", 0);
-        set_prop(&mut g_nodes()[2].props, b"aot-mode", vbytes(&9u32.to_le_bytes()));
-        del_prop(&mut g_nodes()[1].props, b"oled-display");
+        set_prop(&mut building_nodes()[2].props, b"aot-mode", vbytes(&9u32.to_le_bytes()));
+        del_prop(&mut building_nodes()[1].props, b"oled-display");
         sanitize_display_services(b"iPhone19,4");
         check(1, b"oled-display", 1);
         check(2, b"aot-mode", 9);
         assert!(g_nodes()[3].props.dict.is_empty());
-        reg().g_nodes = saved_nodes;
-        reg().g_dt_root = saved_root;
+        building_registry().g_nodes = saved_nodes;
+        building_registry().g_dt_root = saved_root;
     }
 
     #[test]
@@ -8170,11 +8434,11 @@ mod tests {
         let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         let saved_nodes = reg().g_nodes.clone();
         let saved_dt_root = reg().g_dt_root;
-        let saved_loaded = reg().g_loaded;
+        let saved_loaded = REGISTRY_READY.load(Ordering::Relaxed);
 
-        reg().g_nodes.clear();
-        reg().g_dt_root = 0;
-        reg().g_loaded = true;
+        building_registry().g_nodes.clear();
+        building_registry().g_dt_root = 0;
+        REGISTRY_READY.store(true, Ordering::Release);
 
         let mut dt_root = Node::default();
         dt_root.name = b"device-tree".to_vec();
@@ -8215,7 +8479,7 @@ mod tests {
         dispext0.props.t = T::kDict;
         set_prop(&mut dispext0.props, b"device_type", vbytes(b"ext-display-subsystem\0"));
 
-        reg().g_nodes = vec![dt_root, arm_io, disp0, shim, dispext0];
+        building_registry().g_nodes = vec![dt_root, arm_io, disp0, shim, dispext0];
 
         sanitize_display_services(b"iPhone18,2");
         prune_unbacked_display_subsystems();
@@ -8231,19 +8495,19 @@ mod tests {
         set_prop(&mut matching, b"IOProviderClass", vstr(b"IOMobileFramebuffer"));
         assert_eq!(match_all(&matching), vec![3]);
 
-        reg().g_nodes = saved_nodes;
-        reg().g_dt_root = saved_dt_root;
-        reg().g_loaded = saved_loaded;
+        building_registry().g_nodes = saved_nodes;
+        building_registry().g_dt_root = saved_dt_root;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
     }
 
     #[test]
     fn wifi_io80211_interface_matches_by_iointerfacename_and_serves_userclient_bind() {
         let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         let saved_nodes = reg().g_nodes.clone();
-        let saved_loaded = reg().g_loaded;
+        let saved_loaded = REGISTRY_READY.load(Ordering::Relaxed);
 
-        reg().g_nodes.clear();
-        reg().g_loaded = true;
+        building_registry().g_nodes.clear();
+        REGISTRY_READY.store(true, Ordering::Release);
 
         let mut root = Node::default();
         root.name = b"Root".to_vec();
@@ -8269,7 +8533,7 @@ mod tests {
         platform.planes = 1;
         platform.parent = 0;
 
-        reg().g_nodes = vec![root, resources, platform];
+        building_registry().g_nodes = vec![root, resources, platform];
         add_network_stack();
 
         // Exact 24B156 IO80211 __Apple80211FindService matching dictionary:
@@ -8306,7 +8570,7 @@ mod tests {
         // Notification port type 9 (_ReqDCPResetNotifyFunc) fits inside kIOMFBNotifyTypes.
         assert!(kIOMFBNotifyTypes > 9);
 
-        reg().g_nodes = saved_nodes;
-        reg().g_loaded = saved_loaded;
+        building_registry().g_nodes = saved_nodes;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
     }
 }

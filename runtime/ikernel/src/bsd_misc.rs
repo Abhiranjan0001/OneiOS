@@ -7,6 +7,9 @@ use core::ffi::c_int;
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::collections::BTreeMap;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::sync::OnceLock;
 
 use crate::bsd_net;
 use crate::darwin as d;
@@ -163,99 +166,272 @@ fn personas() -> *mut PersonaTable {
     t
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Fileport {
-    host_pid: i32,
-    fd: i32,
-}
+// A Mach fileport retains an open file description, even after its creating
+// process exits. A private descriptor table in the first ikernel process
+// owns those references. Children inherit only the request socket. SCM_RIGHTS
+// preserves offsets, pipes and sockets without looking up another PID's fd.
+static FILEPORTS: OnceLock<Result<FileportSocket, c_int>> = OnceLock::new();
+const FILEPORT_LIMIT: usize = 4096;
+const PUT: u64 = 1;
+const GET: u64 = 2;
+const RELEASE: u64 = 3;
 
 #[repr(C)]
-struct FileportTable {
+struct FileportChannel {
     lock: Lock,
-    n: u32,
-    f: [Fileport; 4096],
+    serial: AtomicU64,
 }
 
-fn fileports() -> *mut FileportTable {
-    static TABLE: AtomicPtr<FileportTable> = AtomicPtr::new(ptr::null_mut());
-    let mut t = TABLE.load(Ordering::Acquire);
-    if t.is_null() {
-        t = proc::shared_slot(c"fileports", size_of::<FileportTable>()).cast();
-        TABLE.store(t, Ordering::Release);
+#[derive(Debug)]
+struct FileportSocket {
+    fd: OwnedFd,
+    inode: libc::ino_t,
+}
+
+impl FileportSocket {
+    fn inode(fd: c_int) -> Result<libc::ino_t, c_int> {
+        // SAFETY: fstat writes to the local stat record.
+        unsafe {
+            let mut st: libc::stat = core::mem::zeroed();
+            if libc::fstat(fd, &mut st) != 0 || st.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+                return Err(libc::EBADF);
+            }
+            Ok(st.st_ino)
+        }
     }
-    t
+
+    fn checked(&self) -> Result<c_int, c_int> {
+        // A guest spawn action can explicitly replace even a high descriptor.
+        // Never direct a later request to an unrelated socket at that number.
+        let fd = self.fd.as_raw_fd();
+        (Self::inode(fd)? == self.inode).then_some(fd).ok_or(libc::EBADF)
+    }
+}
+
+// SOCK_SEQPACKET preserves a header and its optional descriptor as a unit.
+// Requests carry [operation, generation key, serial], replies [errno, key, serial].
+type Packet = [u64; 3];
+
+fn send_packet(socket: c_int, mut packet: Packet, fd: Option<c_int>) -> Result<(), c_int> {
+    // SAFETY: the iovec and aligned ancillary storage stay live for sendmsg.
+    unsafe {
+        let mut control = [0u64; 3];
+        let mut io = libc::iovec { iov_base: packet.as_mut_ptr().cast(), iov_len: size_of::<Packet>() };
+        let mut msg: libc::msghdr = core::mem::zeroed();
+        msg.msg_iov = &mut io;
+        msg.msg_iovlen = 1;
+        if let Some(fd) = fd {
+            let bytes = size_of::<c_int>() as u32;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(bytes) as _;
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(bytes) as _;
+            libc::CMSG_DATA(c).cast::<c_int>().write(fd);
+        }
+        loop {
+            let n = libc::sendmsg(socket, &msg, libc::MSG_NOSIGNAL);
+            if n >= 0 {
+                return if n as usize == size_of::<Packet>() { Ok(()) } else { Err(libc::EIO) };
+            }
+            if errno() != libc::EINTR {
+                return Err(errno());
+            }
+        }
+    }
+}
+
+fn recv_packet(socket: c_int, flags: c_int) -> Result<(Packet, Option<OwnedFd>), c_int> {
+    // SAFETY: aligned storage for one header plus one fd. Take ownership of
+    // received descriptors immediately, including those in abandoned replies.
+    unsafe {
+        let mut packet = [0u64; 3];
+        let mut control = [0u64; 3];
+        let mut io = libc::iovec { iov_base: packet.as_mut_ptr().cast(), iov_len: size_of::<Packet>() };
+        let mut msg: libc::msghdr = core::mem::zeroed();
+        msg.msg_iov = &mut io;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = libc::CMSG_LEN(size_of::<c_int>() as u32) as _;
+        let n = loop {
+            let n = libc::recvmsg(socket, &mut msg, flags);
+            if n >= 0 {
+                break n as usize;
+            }
+            if errno() != libc::EINTR {
+                return Err(errno());
+            }
+        };
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        let fd = (!c.is_null()
+            && (*c).cmsg_type == libc::SCM_RIGHTS
+            && (*c).cmsg_level == libc::SOL_SOCKET
+            && (*c).cmsg_len == libc::CMSG_LEN(size_of::<c_int>() as u32) as _)
+            .then(|| OwnedFd::from_raw_fd(libc::CMSG_DATA(c).cast::<c_int>().read()));
+        if n != size_of::<Packet>() || msg.msg_flags & libc::MSG_TRUNC != 0 {
+            return Err(libc::EIO);
+        }
+        Ok((packet, fd))
+    }
+}
+
+extern "C" fn fileport_keeper(arg: *mut libc::c_void) -> *mut libc::c_void {
+    let socket = arg as c_int;
+    // Make a private fd table before accepting any rights. Even launchd's
+    // children and concurrent spawn file actions cannot inherit or close them.
+    const CLOSE_RANGE_UNSHARE: u32 = 2;
+    // SAFETY: close_range with UNSHARE atomically separates this thread. The
+    // second call can only close entries in the private copy, never the channel.
+    let status = unsafe {
+        if libc::syscall(libc::SYS_close_range, socket as u32 + 1, u32::MAX, CLOSE_RANGE_UNSHARE) != 0
+            || (socket > 3 && libc::syscall(libc::SYS_close_range, 3u32, socket as u32 - 1, 0u32) != 0)
+        {
+            errno()
+        } else {
+            0
+        }
+    };
+    if send_packet(socket, [status as u64, 0, 0], None).is_err() || status != 0 {
+        return ptr::null_mut();
+    }
+    let mut files = BTreeMap::<u64, OwnedFd>::new();
+    while let Ok(([op, key, serial], fd)) = recv_packet(socket, libc::MSG_CMSG_CLOEXEC) {
+        if op == RELEASE {
+            files.remove(&key);
+            continue;
+        }
+        if op == PUT && files.len() >= FILEPORT_LIMIT {
+            for old in ipc::retired_fileports(files.keys()) {
+                files.remove(&old);
+            }
+        }
+        let result = match op {
+            PUT if !ipc::fileport_live(key) || files.contains_key(&key) => Err(libc::EINVAL),
+            PUT if files.len() >= FILEPORT_LIMIT => Err(libc::ENFILE),
+            PUT => fd.ok_or(libc::EMFILE).map(|fd| {
+                files.insert(key, fd);
+                None
+            }),
+            GET => files.get(&key).map(|fd| Some(fd.as_raw_fd())).ok_or(libc::EINVAL),
+            _ => Err(libc::EINVAL),
+        };
+        let (error, reply) = match result {
+            Ok(fd) => (0, fd),
+            Err(error) => (error, None),
+        };
+        if send_packet(socket, [error as u64, key, serial], reply).is_err() {
+            break;
+        }
+    }
+    ptr::null_mut()
+}
+
+fn start_fileports() -> Result<FileportSocket, c_int> {
+    // SAFETY: socketpair creates two fresh descriptors. Only the high client
+    // endpoint lives past initialization in the guest-visible descriptor table.
+    let (client, server) = unsafe {
+        let mut pair = [-1; 2];
+        if libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) != 0 {
+            return Err(errno());
+        }
+        let low = OwnedFd::from_raw_fd(pair[0]);
+        let server = OwnedFd::from_raw_fd(pair[1]);
+        let client = libc::fcntl(low.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 2000);
+        if client < 0 {
+            return Err(errno());
+        }
+        (OwnedFd::from_raw_fd(client), server)
+    };
+    let mut th = 0;
+    let rc = crate::signals::create_host_thread(&mut th, ptr::null(), fileport_keeper, server.as_raw_fd() as *mut _);
+    if rc != 0 {
+        return Err(rc);
+    }
+    // SAFETY: the new thread is joinable and runs for the session's lifetime.
+    unsafe { libc::pthread_detach(th) };
+    // Keep server open here until the worker has its own descriptor table.
+    let ([error, _, _], _) = recv_packet(client.as_raw_fd(), 0)?;
+    if error == 0 {
+        Ok(FileportSocket { inode: FileportSocket::inode(client.as_raw_fd())?, fd: client })
+    } else {
+        Err(error as c_int)
+    }
+}
+
+pub fn init_fileports() {
+    if let Err(err) = FILEPORTS.get_or_init(start_fileports) {
+        logf!("ikernel: fileport keeper unavailable: errno %d", *err);
+    }
+}
+
+fn fileport_request(op: u64, key: u64, fd: Option<c_int>) -> Result<Option<OwnedFd>, c_int> {
+    let socket = FILEPORTS.get_or_init(start_fileports).as_ref().map_err(|e| *e)?;
+    let channel = proc::shared_slot(c"fileports", size_of::<FileportChannel>()).cast::<FileportChannel>();
+    // SAFETY: proc::init_first allocated the zeroed slot before any fork.
+    let channel = unsafe { channel.as_ref() }.ok_or(libc::ENOMEM)?;
+    // Only requests expecting a reply take this robust process-shared lock.
+    // A killed client may leave a reply behind. Never deliver it to another.
+    let _hold = Hold::new(&channel.lock);
+    let socket = socket.checked()?;
+    if fd == Some(socket) {
+        return Err(libc::EBADF);
+    }
+    let serial = channel.serial.fetch_add(1, Ordering::Relaxed);
+    send_packet(socket, [op, key, serial], fd)?;
+    loop {
+        let ([error, reply_key, reply_serial], fd) = recv_packet(socket, 0)?;
+        if reply_serial == serial && reply_key == key {
+            return if error == 0 { Ok(fd) } else { Err(error as c_int) };
+        }
+    }
+}
+
+pub fn fileport_gone(key: u64) {
+    // Called after releasing the global IPC lock, including during task reap.
+    if let Some(Ok(socket)) = FILEPORTS.get().map(|s| s.as_ref().map_err(|e| *e).and_then(FileportSocket::checked)) {
+        let _ = send_packet(socket, [RELEASE, key, 0], None);
+    }
+}
+
+pub fn fileport_local_gone(key: u64) {
+    kevent::socket_fileport_gone(key);
+    bsd_net::necp_fileport_gone(key);
 }
 
 fn fileport_makeport(fd: c_int, name_out: u64) -> Sys {
-    let t = fileports();
-    if t.is_null() {
-        return Sys::fail(d::ENOMEM_);
+    if name_out == 0 {
+        return Sys::fail(d::EFAULT_);
     }
-    // SAFETY: fcntl and getpid use scalar arguments. The table is held while updating its slot.
-    let keep = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 2000) };
-    if keep < 0 {
-        return Sys::fail(d::err(errno()));
+    let (name, key) = ipc::fileport_create();
+    // Snapshot local aliases before the round trip. The source fd may be
+    // closed and reused by the time the keeper acknowledges the transfer.
+    let socket = kevent::socket_to_fileport(fd, key);
+    let necp = bsd_net::necp_to_fileport(fd, key);
+    if (socket || necp) && !ipc::fileport_track_local(key) {
+        fileport_local_gone(key);
+        ipc::fileport_abort(name, key);
+        return Sys::fail(d::EINVAL_);
     }
-    kevent::socket_duplicated(fd, keep);
-    bsd_net::necp_duplicated(fd, keep, true);
-    let idx = unsafe {
-        let _hold = Hold::new(&(*t).lock);
-        let idx = (*t).n % 4096;
-        (*t).n = (*t).n.wrapping_add(1);
-        (*t).f[idx as usize] = Fileport { host_pid: libc::getpid(), fd: keep };
-        idx
-    };
-    let name = ipc::kobject_port(Kobj::kFileport, u64::from(idx));
+    if let Err(e) = fileport_request(PUT, key, Some(fd)) {
+        ipc::fileport_abort(name, key);
+        return Sys::fail(d::err(e));
+    }
     // SAFETY: the guest supplies the result address.
     unsafe { write_guest(name_out, name) };
     Sys::ok(0)
 }
 
 fn fileport_makefd(name: u32) -> Sys {
-    let mut idx = 0;
-    if ipc::kobject_of(name, Some(&mut idx)) != Kobj::kFileport {
-        return Sys::fail(d::EINVAL_);
-    }
-    let t = fileports();
-    // SAFETY: the shared table remains mapped and the slot is read under its lock.
-    let fp = unsafe {
-        let _hold = Hold::new(&(*t).lock);
-        (*t).f[(idx % 4096) as usize]
+    let Some(key) = ipc::fileport_key(name) else { return Sys::fail(d::EINVAL_) };
+    let fd = match fileport_request(GET, key, None) {
+        Ok(Some(fd)) => fd,
+        Ok(None) => return Sys::fail(d::err(libc::EMFILE)), // SCM_RIGHTS truncated at RLIMIT_NOFILE
+        Err(e) => return Sys::fail(d::err(e)),
     };
-    // SAFETY: kernel calls use scalar arguments and the path is built in a local buffer.
-    let fd = unsafe {
-        if fp.host_pid == libc::getpid() {
-            let fd = libc::fcntl(fp.fd, libc::F_DUPFD, 0);
-            if fd >= 0 {
-                kevent::socket_duplicated(fp.fd, fd);
-                bsd_net::necp_duplicated(fp.fd, fd, false);
-            }
-            fd
-        } else {
-            let mut fd = -1;
-            let pfd = libc::syscall(libc::SYS_pidfd_open, fp.host_pid, 0) as c_int;
-            if pfd >= 0 {
-                fd = libc::syscall(libc::SYS_pidfd_getfd, pfd, fp.fd, 0) as c_int;
-                libc::close(pfd);
-            }
-            if fd < 0 {
-                let mut path = [0u8; 64];
-                libc::snprintf(path.as_mut_ptr().cast(), path.len(), c"/proc/%d/fd/%d".as_ptr(), fp.host_pid, fp.fd);
-                fd = libc::open(path.as_ptr().cast(), libc::O_RDWR);
-                if fd < 0 {
-                    fd = libc::open(path.as_ptr().cast(), libc::O_RDONLY);
-                }
-            }
-            fd
-        }
-    };
-    if fd < 0 {
-        let err = errno();
-        ilog!(kMissing, "fileport_makefd: pid %d fd %d: %s", fp.host_pid, fp.fd, libc::strerror(err));
-        return Sys::fail(d::err(err));
-    }
-    Sys::ok(fd as u64)
+    kevent::socket_from_fileport(key, fd.as_raw_fd());
+    bsd_net::necp_from_fileport(key, fd.as_raw_fd());
+    Sys::ok(fd.into_raw_fd() as u64)
 }
 
 fn persona_call(a: &[u64]) -> Sys {
@@ -717,7 +893,118 @@ const _: () = {
     assert!(size_of::<PersonaTable>() == 22284);
     assert!(size_of::<AuditSession>() == 56);
     assert!(size_of::<AuditTable>() == 7176);
-    assert!(size_of::<Fileport>() == 8);
-    assert!(size_of::<FileportTable>() == 32776);
+    assert!(size_of::<FileportChannel>() <= 64 * 1024);
     assert!(size_of::<CreateParams>() == 16);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shm;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    fn prepare() {
+        shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        init_fileports();
+        assert!(FILEPORTS.get().unwrap().is_ok(), "{:?}", FILEPORTS.get());
+    }
+
+    fn make(fd: c_int) -> u32 {
+        let mut name = 0u32;
+        assert_eq!(fileport_makeport(fd, ptr::from_mut(&mut name) as u64), Sys::ok(0));
+        assert_ne!(name, 0);
+        name
+    }
+
+    fn get(name: u32) -> OwnedFd {
+        let fd = fileport_makefd(name);
+        assert_eq!(fd.err, 0);
+        // SAFETY: fileport_makefd transfers a fresh descriptor to the caller.
+        unsafe { OwnedFd::from_raw_fd(fd.v0 as c_int) }
+    }
+
+    #[test]
+    fn fileport_outlives_its_creator_and_closes_only_the_keepers_copy() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        prepare();
+        let parent = ipc::current_task();
+        let child = ipc::task_create_for_spawn(2, parent);
+        assert!(child >= 0);
+        let mut pipe = [-1; 2];
+        // SAFETY: both ends are fresh. The child transfers the write end to a
+        // registered Mach port and exits without cleaning up its own name.
+        unsafe {
+            assert_eq!(libc::pipe2(pipe.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC), 0);
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                ipc::become_task(child);
+                let (name, key) = ipc::fileport_create();
+                let ok = fileport_request(PUT, key, Some(pipe[1])).is_ok() && ipc::registered_set(parent, 0, name) == 0;
+                libc::_exit(if ok { 0 } else { 1 });
+            }
+            libc::close(pipe[1]);
+            let mut reader = std::fs::File::from_raw_fd(pipe[0]);
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+            ipc::task_destroy(child, 2);
+            let mut name = 0;
+            assert_eq!(ipc::registered_get(parent, 0, &mut name), 0);
+            assert_eq!(ipc::registered_set(parent, 0, 0), 0);
+            let key = ipc::fileport_key(name).unwrap();
+            let mut writer = std::fs::File::from(get(name));
+            assert_eq!(ipc::port_deallocate(name), 0);
+            assert_eq!(fileport_request(GET, key, None).unwrap_err(), libc::EINVAL);
+            writer.write_all(b"x").unwrap();
+            let mut byte = [0];
+            reader.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, *b"x");
+            drop(writer);
+            assert_eq!(reader.read(&mut byte).unwrap(), 0, "last send must release the retained writer");
+        }
+    }
+
+    #[test]
+    fn fileport_full_table_rejects_an_install_without_replacing_any_live_description() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        prepare();
+        let (original, mut peer) = UnixStream::pair().unwrap();
+        let first = make(original.as_raw_fd());
+        let key = ipc::fileport_key(first).unwrap();
+        drop(original);
+        let filler = std::fs::File::open("/dev/null").unwrap();
+        let mut names: Vec<_> = (1..FILEPORT_LIMIT).map(|_| make(filler.as_raw_fd())).collect();
+        let mut failed = 0u32;
+        assert_eq!(
+            fileport_makeport(filler.as_raw_fd(), ptr::from_mut(&mut failed) as u64),
+            Sys::fail(d::err(libc::ENFILE))
+        );
+        assert_eq!(failed, 0);
+        assert_eq!(ipc::port_deallocate(names.pop().unwrap()), 0);
+        names.push(make(filler.as_raw_fd()));
+        // A killed client can leave a reply for the next client to drain.
+        let channel = FILEPORTS.get().unwrap().as_ref().unwrap().checked().unwrap();
+        send_packet(channel, [GET, key, u64::MAX], None).unwrap();
+        assert_eq!(fileport_request(GET, 0, None).unwrap_err(), libc::EINVAL);
+        let mut alias = UnixStream::from(get(first));
+        alias.write_all(b"y").unwrap();
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"y");
+        drop(alias);
+        for name in names {
+            assert_eq!(ipc::port_deallocate(name), 0);
+        }
+        assert_eq!(ipc::port_mod_refs(first, 0, -1), 0);
+        assert_eq!(fileport_makefd(first), Sys::fail(d::EINVAL_));
+        assert_eq!(fileport_request(GET, key, None).unwrap_err(), libc::EINVAL);
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(peer.read(&mut byte).unwrap(), 0, "no stale reply may retain a descriptor");
+        assert_eq!(fileport_makeport(-1, ptr::from_mut(&mut failed) as u64), Sys::fail(d::EBADF_));
+        assert_eq!(fileport_makeport(filler.as_raw_fd(), 0), Sys::fail(d::EFAULT_));
+    }
+}

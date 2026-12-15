@@ -283,6 +283,9 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
                 "rust".into(),
                 "gpuhost".into(),
                 "gpu".into(),
+                "guest".into(),
+                "--guest-parts".into(),
+                "netbench".into(),
                 "--gpu-parts".into(),
                 "lib,driver,bundle".into(),
                 "--out".into(),
@@ -883,7 +886,19 @@ mod tests {
         assert_eq!(native.len(), 1);
         assert_eq!(
             native[0].args,
-            ["ikernel", "rust", "gpuhost", "gpu", "--gpu-parts", "lib,driver,bundle", "--out", "/repo/out/ikernel"]
+            [
+                "ikernel",
+                "rust",
+                "gpuhost",
+                "gpu",
+                "guest",
+                "--guest-parts",
+                "netbench",
+                "--gpu-parts",
+                "lib,driver,bundle",
+                "--out",
+                "/repo/out/ikernel"
+            ]
         );
         assert_eq!(native[0].jobs, 12);
         let pkg = pkg_lanes.iter().find(|lane| lane.name == "package").unwrap();

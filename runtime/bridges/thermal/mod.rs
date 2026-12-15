@@ -340,9 +340,25 @@ pub fn level_name(level: u32) -> &'static str {
 }
 
 impl State {
-    /// Whether `now` is worth a message after `self` was sent: a new level or cap at once, otherwise after REPORT_MS.
+    /// Guest enclosure warning for a device with separate surface and cell sensors.
+    /// A junction-only excursion still signals heavy load. If either independent
+    /// reading is missing, fall back to the full safety level. Scheduling, hardware
+    /// protections and the host log always use the original decision.
+    pub fn enclosure_level(&self) -> u32 {
+        if self.level == TRAPPING && self.reason == BY_SOC && self.raw.skin != UNKNOWN && self.raw.battery != UNKNOWN {
+            HEAVY
+        } else {
+            self.level
+        }
+    }
+
+    /// Report a case or battery warning even when a hotter junction already
+    /// raised the aggregate level and the emergency cap did not change.
     pub fn changed(&self, now: &State, ms_since_sent: u32) -> bool {
-        self.level != now.level || self.cap != now.cap || ms_since_sent >= REPORT_MS
+        self.level != now.level
+            || self.cap != now.cap
+            || self.enclosure_level() != now.enclosure_level()
+            || ms_since_sent >= REPORT_MS
     }
 }
 

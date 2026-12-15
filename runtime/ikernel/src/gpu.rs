@@ -1120,6 +1120,98 @@ pub fn surface_row_alignment() -> u32 {
     g_surface_rows.load(Ordering::Relaxed)
 }
 
+/// CoreVideo's own buffer pools use this domain, independently of the
+/// IOSurfaceRoot limits. Seed only a missing domain, before cfprefsd starts.
+/// Adapted from tiann/iDroid 237c649e (#1559), kernel/gpu.cpp.
+pub fn seed_corevideo_alignment(root: &CStr) {
+    let rows = surface_row_alignment();
+    match install_corevideo_default(root, rows) {
+        Ok(true) => logf!("ikernel: CoreVideo default row alignment %u bytes", rows),
+        Ok(false) => {}
+        Err(e) => logf!("ikernel: could not seed CoreVideo alignment (errno %d)", e.raw_os_error().unwrap_or(0)),
+    }
+}
+
+fn install_corevideo_default(root: &CStr, rows: u32) -> std::io::Result<bool> {
+    use std::fs::{File, Permissions};
+    use std::io::{self, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::PermissionsExt;
+
+    if rows <= kSurfaceRowsLeast
+        || rows > kSurfaceRowsMost
+        || !rows.is_power_of_two()
+        || !root.to_bytes().starts_with(b"/")
+        || root == c"/"
+    {
+        return Ok(false);
+    }
+
+    // path::root() is canonical. Stay beneath it even if the writable guest
+    // tree contains a symlink. fwprep creates these directories in advance.
+    let mut dir: Option<File> = None;
+    for name in [root, c"private", c"var", c"preferences"] {
+        let parent = dir.as_ref().map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
+        // SAFETY: parent stays open and name is a NUL-terminated directory component.
+        let fd = unsafe { libc::openat(parent, name.as_ptr(), libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned an owned descriptor.
+        dir = Some(unsafe { File::from_raw_fd(fd) });
+    }
+    let dir = dir.unwrap();
+    let d = dir.as_raw_fd();
+    let target = c"com.apple.corevideo.plist";
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: d is live, target is a C string and st has room for one stat.
+    if unsafe { libc::fstatat(d, target.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+        return Ok(false);
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() != io::ErrorKind::NotFound {
+        return Err(err);
+    }
+    let tmp = std::ffi::CString::new(format!(".oneios-corevideo-{}.tmp", std::process::id()))?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: d stays open. O_EXCL prevents truncating or following an existing entry.
+    let fd = unsafe { libc::openat(d, tmp.as_ptr(), flags, 0o600u32) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is a newly created, owned file.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let result = (|| {
+        writeln!(
+            file,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>corevideo_minimum_alignment</key><integer>{rows}</integer>
+</dict></plist>"#
+        )?;
+        file.set_permissions(Permissions::from_mode(0o644))?;
+        file.sync_all()?;
+        // SAFETY: both names are relative to our open directory. RENAME_NOREPLACE
+        // also preserves an existing preference created between stat and rename.
+        let rc = unsafe { libc::syscall(libc::SYS_renameat2, d, tmp.as_ptr(), d, target.as_ptr(), 1u32) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    })();
+    if !matches!(result, Ok(true)) {
+        // SAFETY: remove only our newly created temporary entry.
+        unsafe { libc::unlinkat(d, tmp.as_ptr(), 0) };
+    }
+    result
+}
+
 #[cfg(test)]
 pub(crate) fn set_surface_row_alignment_for_test(rows: u32) {
     g_surface_rows.store(rows, Ordering::Relaxed);
@@ -1729,6 +1821,47 @@ pub fn surface_gone(id: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corevideo_seed_uses_real_alignment_and_preserves_existing_preferences() {
+        use std::fs;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let root = std::env::temp_dir().join(format!(
+            "oneios-corevideo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let dir = root.join("private/var/preferences");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("com.apple.corevideo.plist");
+        let raw = std::ffi::CString::new(root.as_os_str().as_bytes()).unwrap();
+        for rows in [0, 64, 192, 8192] {
+            assert!(!install_corevideo_default(&raw, rows).unwrap());
+        }
+        assert!(!path.exists());
+        assert!(install_corevideo_default(&raw, 256).unwrap());
+        let expected = fs::read_to_string(&path).unwrap();
+        assert!(expected.contains("<key>corevideo_minimum_alignment</key><integer>256</integer>"));
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o644);
+        let ino = path.metadata().unwrap().ino();
+        assert!(!install_corevideo_default(&raw, 256).unwrap());
+        assert_eq!(path.metadata().unwrap().ino(), ino);
+        fs::write(&path, b"bplist00-existing-user-domain").unwrap();
+        assert!(!install_corevideo_default(&raw, 512).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"bplist00-existing-user-domain");
+        fs::remove_file(&path).unwrap();
+        symlink(root.join("outside"), &path).unwrap();
+        assert!(!install_corevideo_default(&raw, 256).unwrap());
+        assert!(path.is_symlink());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        symlink(&root, &dir).unwrap();
+        assert!(install_corevideo_default(&raw, 256).is_err());
+        assert!(!root.join("com.apple.corevideo.plist").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn wire_layouts() {

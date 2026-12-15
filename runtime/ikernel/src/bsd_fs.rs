@@ -17,6 +17,8 @@ use crate::shm;
 use crate::sys::errno;
 use crate::trap::{bsd_name, copy_in, Ctx, Sys};
 
+pub(crate) mod revision;
+
 #[derive(Clone, Copy)]
 struct Mount {
     on: &'static CStr,
@@ -149,6 +151,37 @@ fn fd_guest_path(fd: c_int, out: &mut PathBuf) -> c_int {
     let guest = host.strip_prefix(path::root().to_bytes()).unwrap_or(host);
     copy_cstr(out, if guest.is_empty() { b"/" } else { guest });
     0
+}
+
+fn pthread_fchdir(fd: c_int) -> c_int {
+    if fd == -1 {
+        return path::clear_thread_cwd();
+    }
+    // MetadataUtilities uses a real directory fd. Reject non-directories and
+    // descriptors outside the guest root before interpreting a host path.
+    let mut st = unsafe { zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return d::err(errno());
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return d::ENOTDIR_;
+    }
+    let mut host = [0; path::kMax];
+    if !fd_host_path(fd, &mut host) {
+        return d::EBADF_;
+    }
+    let host = cbuf(&host);
+    let root = path::root().to_bytes();
+    let guest = if root == b"/" {
+        host
+    } else {
+        match host.to_bytes().strip_prefix(root) {
+            Some([]) => c"/",
+            Some(rest) if rest.starts_with(b"/") => cbuf(&host.to_bytes_with_nul()[root.len()..]),
+            _ => return d::EACCES_,
+        }
+    };
+    path::thread_chdir(guest, Some(&st))
 }
 
 fn at_path(dirfd: c_int, guest: &CStr, follow: bool, host: &mut PathBuf, resolved: Option<&mut PathBuf>) -> c_int {
@@ -417,7 +450,10 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                         lf,
                     ))
                 } else {
-                    host(libc::rename(hp.as_ptr().cast(), hp2.as_ptr().cast()))
+                    match revision::rename(cbuf(&hp), cbuf(&hp2)) {
+                        Ok(()) => Sys::ok(0),
+                        Err(err) => Sys::fail(err),
+                    }
                 }
             }
         }
@@ -569,7 +605,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             if e != 0 {
                 Sys::fail(e)
             } else {
-                let r = d::set_guest_flags(Some(cbuf(&hp)), -1, a[1] as u32, true);
+                let r = revision::set_flags(Some(cbuf(&hp)), -1, a[1] as u32);
                 if r != 0 {
                     Sys::fail(r)
                 } else {
@@ -578,7 +614,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             }
         }
         B_fchflags => {
-            let r = d::set_guest_flags(None, a[0] as c_int, a[1] as u32, true);
+            let r = revision::set_flags(None, a[0] as c_int, a[1] as u32);
             if r != 0 {
                 Sys::fail(r)
             } else {
@@ -593,7 +629,11 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
-                host(libc::truncate(hp.as_ptr().cast(), a[1] as libc::off_t))
+                let result = host(libc::truncate(hp.as_ptr().cast(), a[1] as libc::off_t));
+                if result.err == 0 {
+                    revision::truncated(cbuf(&hp));
+                }
+                result
             }
         }
         B_ftruncate => {
@@ -609,7 +649,11 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 );
                 Sys::ok(0)
             } else {
-                host(libc::ftruncate(fd, a[1] as libc::off_t))
+                let result = host(libc::ftruncate(fd, a[1] as libc::off_t));
+                if result.err == 0 {
+                    revision::changed(fd);
+                }
+                result
             }
         }
         // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
@@ -622,6 +666,24 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             }
         }
         B_sync => Sys::ok(0),
+        B___pthread_chdir | B___pthread_fchdir => {
+            let error = if n == B___pthread_fchdir {
+                pthread_fchdir(a[0] as c_int)
+            } else {
+                let mut name = [0; K_DARWIN_PATH_MAX];
+                let error = copy_in_path(a[0], &mut name);
+                if error == 0 {
+                    path::thread_chdir(cbuf(&name), None)
+                } else {
+                    error
+                }
+            };
+            if error == 0 {
+                Sys::ok(0)
+            } else {
+                Sys::fail(error)
+            }
+        }
         B_chdir => {
             if a[0] == 0 {
                 Sys::fail(d::EFAULT_)
@@ -1326,6 +1388,15 @@ unsafe fn do_getattrlist(
         mnt.flags |= 0x1 | 0x40000000;
     }
     let vol_root = guest == mnt.on || (guest == c"" && mnt.on == c"/");
+    let revision_attrs = rc & (revision::GEN_COUNT | revision::DOCUMENT_ID);
+    let (generation, document) = if options & revision::EXTENDED != 0 && revision_attrs != 0 && mnt.fsid == DATA.fsid {
+        match revision::attributes(host_path, fd, &st, revision_attrs) {
+            Ok(values) => values,
+            Err(err) => return Sys::fail(err),
+        }
+    } else {
+        (0, 0)
+    };
     let ino = if vol_root { 2 } else { st.st_ino as u64 };
     if !vol_root {
         record_inode_path(mnt.fsid, ino, guest);
@@ -1346,7 +1417,9 @@ unsafe fn do_getattrlist(
             0x10 => o.put32(29),
             0x20 | 0x40 | 0x2000000 => o.put64(ino),
             0x80 | 0x4000000 => o.put64(parent),
-            0x100 | 0x80000 | 0x100000 => o.put32(0),
+            0x100 => o.put32(0),
+            revision::GEN_COUNT => o.put32(generation),
+            revision::DOCUMENT_ID => o.put32(document),
             0x200 | 0x800 | 0x10000000 => o.time(st.st_ctime as i64, st.st_ctime_nsec as i64),
             0x400 => o.time(st.st_mtime as i64, st.st_mtime_nsec as i64),
             0x1000 => o.time(st.st_atime as i64, st.st_atime_nsec as i64),
@@ -1405,6 +1478,7 @@ unsafe fn do_getattrlist(
                         | if macos { 0 } else { 0x4000 }
                         | 0x10000
                         | 0x20000
+                        | revision::capabilities(mnt.fsid)
                         | if sealed { 0x02000000 } else { 0 };
                     let interfaces =
                         0x2 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x10000 | 0x40000 | 0x80000;
@@ -1512,7 +1586,15 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
             libc::snprintf(ch.as_mut_ptr().cast(), ch.len(), c"%s/%s".as_ptr(), host.as_ptr(), name.as_ptr());
             libc::snprintf(cg.as_mut_ptr().cast(), cg.len(), c"%s/%s".as_ptr(), prefix.as_ptr(), name.as_ptr());
             let mut rec = [0u8; 8192];
-            let r = do_getattrlist(cbuf(&ch), cbuf(&cg), a[1], rec.as_mut_ptr() as u64, 8184, 1 | (a[4] & 8), -1);
+            let r = do_getattrlist(
+                cbuf(&ch),
+                cbuf(&cg),
+                a[1],
+                rec.as_mut_ptr() as u64,
+                8184,
+                1 | (a[4] & (8 | revision::EXTENDED)),
+                -1,
+            );
             let len = u32::from_ne_bytes(rec[..4].try_into().unwrap()) as usize;
             if r.err != 0 || !(4..=8184).contains(&len) {
                 pos = offset;
@@ -1995,7 +2077,7 @@ unsafe fn do_setattrlist(held: c_int, alist: u64, buf: u64, size: u64, options: 
         }
     }
     if has_flags {
-        let e = d::set_guest_flags(Some(host_path), FD, new_flags, FOLLOW);
+        let e = revision::set_flags(Some(host_path), held, new_flags);
         if e != 0 {
             return Sys::fail(e);
         }
@@ -2087,6 +2169,9 @@ unsafe fn do_setattrlist_call(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
 }
 
 fn xattr_name(darwin_name: &CStr, out: &mut [u8]) -> c_int {
+    if revision::reserved(darwin_name) {
+        return d::EACCES_;
+    }
     let n = unsafe { libc::snprintf(out.as_mut_ptr().cast(), out.len(), c"user.%s".as_ptr(), darwin_name.as_ptr()) };
     if n > 0 && (n as usize) < out.len() {
         0

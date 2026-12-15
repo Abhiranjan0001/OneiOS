@@ -429,12 +429,14 @@ impl Sensors {
     ) -> Option<Self> {
         let r = rates.clone();
         let processor = Mutex::new(MotionProcessor { tablet_orientation, ..Default::default() });
-        let mut listeners = sensors::Listeners::default();
-        listeners.motion = Some(Arc::new(move |m: &Motion| {
-            let now = xh_core::time::monotonic_ns();
-            let mut proc = processor.lock().unwrap_or_else(|e| e.into_inner());
-            proc.handle(m, &r, now, &panel)
-        }));
+        let mut listeners = sensors::Listeners {
+            motion: Some(Arc::new(move |m: &Motion| {
+                let now = xh_core::time::monotonic_ns();
+                let mut proc = processor.lock().unwrap_or_else(|e| e.into_inner());
+                proc.handle(m, &r, now, &panel)
+            })),
+            ..sensors::Listeners::default()
+        };
         if hub.has(sensors::Kind::Light) {
             let out = environment.clone();
             listeners.light = Some(Arc::new(move |millilux| {

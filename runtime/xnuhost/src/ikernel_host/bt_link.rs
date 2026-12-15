@@ -84,6 +84,13 @@ pub fn encode_h4(kind: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Why the H4 parser discarded the current frame and resynchronized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum H4FrameError {
+    InvalidHeader,
+    TooLarge,
+}
+
 /// Incremental H4 byte-stream parser (handles arbitrary TCP/Unix stream splits and coalesced frames).
 #[derive(Debug, Default)]
 pub struct H4Framer {
@@ -104,13 +111,12 @@ impl H4Framer {
     }
 
     /// Pushes one byte. Returns `Ok(Some((kind, payload)))` when a full H4 frame completes,
-    /// `Ok(None)` when more bytes are needed, or `Err(())` when an invalid indicator or oversized
-    /// frame caused a resync.
-    pub fn push(&mut self, byte: u8) -> Result<Option<(u8, Vec<u8>)>, ()> {
+    /// `Ok(None)` when more bytes are needed, or the reason for resynchronizing.
+    pub fn push(&mut self, byte: u8) -> Result<Option<(u8, Vec<u8>)>, H4FrameError> {
         if self.buf.is_empty() {
             let hlen = h4_header_len(byte);
             if hlen == 0 {
-                return Err(());
+                return Err(H4FrameError::InvalidHeader);
             }
             self.header_len = hlen;
             self.total_len = hlen;
@@ -119,12 +125,12 @@ impl H4Framer {
         if self.buf.len() == self.header_len {
             let Some(plen) = h4_payload_len(&self.buf) else {
                 self.reset();
-                return Err(());
+                return Err(H4FrameError::InvalidHeader);
             };
             let total = self.header_len.saturating_add(plen);
             if total > H4_MAX_FRAME {
                 self.reset();
-                return Err(());
+                return Err(H4FrameError::TooLarge);
             }
             self.total_len = total;
         }
@@ -145,7 +151,7 @@ impl H4Framer {
             match self.push(b) {
                 Ok(Some(frame)) => frames.push(frame),
                 Ok(None) => {}
-                Err(()) => errors += 1,
+                Err(_) => errors += 1,
             }
         }
         (frames, errors)
@@ -186,6 +192,8 @@ impl RadioCoex {
         }
         let active = self.awdl_active.load(Ordering::Acquire);
         let infra = self.infra.load(Ordering::Acquire);
+        // SAFETY: The length matches the exclusive parameter slice. The C helper edits it in place
+        // and retains no pointer.
         unsafe {
             oneios_native_bt_coex(i32::from(active), u32::from(infra), opcode, params.as_mut_ptr(), u32::from(*length))
         };
@@ -808,6 +816,19 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::sync::Weak;
+
+    #[test]
+    fn h4_framer_reports_bad_headers_and_resynchronizes_after_oversize() {
+        let mut f = H4Framer::new();
+        assert_eq!(f.push(0xff), Err(H4FrameError::InvalidHeader));
+        for byte in [H4_ACL, 0x40, 0, 0xff] {
+            assert_eq!(f.push(byte), Ok(None));
+        }
+        assert_eq!(f.push(0xff), Err(H4FrameError::TooLarge));
+        let (frames, errors) = f.feed(&[H4_COMMAND, 0x03, 0x0c, 0]);
+        assert_eq!(errors, 0);
+        assert_eq!(frames, [(H4_COMMAND, HCI_RESET_CMD.to_vec())]);
+    }
 
     #[test]
     fn h4_framer_parses_all_packet_types_and_splits() {

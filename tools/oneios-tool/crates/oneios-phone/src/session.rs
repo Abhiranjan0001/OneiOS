@@ -557,7 +557,7 @@ fn axis(p: f64, max: i32) -> Result<i32> {
 }
 
 /// Finds the touch screen's evdev node by its name (Samsung's `sec_touchscreen`) and prints `NODE MAX_X MAX_Y`.
-const INJECT_PROBE: &str = "for n in /sys/class/input/event*; do [ \"$(cat $n/device/name 2>/dev/null)\" = sec_touchscreen ] && D=/dev/input/${n##*/}; done\n\
+pub(crate) const INJECT_PROBE: &str = "for n in /sys/class/input/event*; do [ \"$(cat $n/device/name 2>/dev/null)\" = sec_touchscreen ] && D=/dev/input/${n##*/}; done\n\
 [ -n \"$D\" ] || { echo 'no sec_touchscreen input device' >&2; exit 2; }\n\
 P=$(getevent -pl $D)\n\
 mx() { echo \"$P\" | awk -v a=$1 '$0 ~ a { for (i = 1; i <= NF; i++) if ($i == \"max\") print $(i + 1) }' | tr -d ,; }\n\

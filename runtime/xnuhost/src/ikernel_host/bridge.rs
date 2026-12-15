@@ -42,8 +42,8 @@ use super::panel::Panel;
 use super::pen_link::{PenConfig, PenMode, PenReader};
 use super::scanout_link::ScanoutReceiver;
 use super::sensors::{Rates, Sensors};
-use super::thermal_link::{Environment, ThermalAlsLink, ThermalConfig};
-use super::touch::Reader;
+use super::thermal_link::{AlsCallback, Environment, ThermalAlsLink, ThermalConfig};
+use super::touch::{Reader, WakePolicy};
 use super::unixlink::{self, Watch};
 use super::wire::{self, TorchRequest, TorchStatus};
 
@@ -58,8 +58,9 @@ pub struct Paths {
     pub root_parent: String,
     pub battery_socket: String,
     pub torch_socket: String,
-    /// The SM-S928 rear flash has multiple current channels behind the Qualcomm switch.
-    pub torch_s24_ultra: bool,
+    /// Select the SM-S928 camera torch and station/Wonder coexistence policies.
+    pub s24_ultra: bool,
+    pub touch_wake: WakePolicy,
     pub tablet_orientation: bool,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
@@ -121,7 +122,8 @@ impl Default for Paths {
             root_parent: String::new(),
             battery_socket: String::new(),
             torch_socket: String::new(),
-            torch_s24_ultra: false,
+            s24_ultra: false,
+            touch_wake: WakePolicy::Disabled,
             tablet_orientation: false,
             haptic_socket: String::new(),
             camera_socket: String::new(),
@@ -235,17 +237,11 @@ impl Bridge {
                             b.display_power(bright::DisplayPower::Off, Some("ikernel IDPW"));
                             b.set_output_cap(None);
                         }
-                        if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            k.on_display_power(false);
-                        }
                     }
                     super::panel::PowerMode::Aod => {
                         ssc::display(true);
                         if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                             b.display_power(bright::DisplayPower::Aod, Some("ikernel IDPW (AOD)"));
-                        }
-                        if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            k.on_display_power(true);
                         }
                     }
                     super::panel::PowerMode::On => {
@@ -254,10 +250,10 @@ impl Bridge {
                             b.display_power(bright::DisplayPower::On, Some("ikernel IDPW"));
                             b.set_output_cap(None);
                         }
-                        if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            k.on_display_power(true);
-                        }
                     }
+                }
+                if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    k.on_display_power(mode);
                 }
             }),
         );
@@ -316,7 +312,7 @@ impl Bridge {
         if !self.paths.scratch.is_empty() {
             let root_parent = (!self.paths.root_parent.is_empty()).then_some(self.paths.root_parent.as_str());
             *self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()) =
-                NetUplink::start(&self.paths.scratch, root_parent);
+                NetUplink::start(&self.paths.scratch, root_parent, self.paths.s24_ultra);
         }
         if self.paths.cell_iradio {
             *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = CellLink::start();
@@ -338,6 +334,7 @@ impl Bridge {
             }
         }
         let mut bo = bright::Options::from_env();
+        bo.aot_enable &= self.paths.touch_wake != WakePolicy::Disabled;
         if self.paths.pen_enabled && PenReader::probe_present() {
             bo.pen_ic = true;
         }
@@ -369,8 +366,13 @@ impl Bridge {
                 b.key();
             }
         });
-        *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
-            Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_rotate);
+        *self.input.lock().unwrap_or_else(|e| e.into_inner()) = Reader::start(
+            self.panel.clone(),
+            on_power_key,
+            boost.clone(),
+            self.paths.touch_rotate,
+            self.paths.touch_wake,
+        );
         if self.paths.pen_enabled {
             let kg_pen = boost;
             let on_pen_touch = Box::new(move || {
@@ -429,9 +431,10 @@ impl Bridge {
                 if let Some(srv) = weak.upgrade() {
                     srv.notify_als_channels(mlx, clear, ir);
                 }
-            }) as Arc<dyn Fn(u32, u32, u32) + Send + Sync>
+            }) as AlsCallback
         });
         let tcfg = ThermalConfig {
+            case_first: self.paths.s24_ultra && std::env::var_os("ONEIOS_THERMAL_SOC").is_none(),
             pressure_file: (!self.paths.thermal_level_file.is_empty()).then(|| self.paths.thermal_level_file.clone()),
             guest_pressure_file: (!self.paths.guest_thermal_level_file.is_empty())
                 .then(|| self.paths.guest_thermal_level_file.clone()),
@@ -567,7 +570,7 @@ impl Bridge {
                     if let Some(mut prev) = torch.lock().unwrap_or_else(|e| e.into_inner()).take() {
                         prev.stop();
                     }
-                    let handle = TorchHandle::start(sock, camera.clone(), paths.torch_s24_ultra);
+                    let handle = TorchHandle::start(sock, camera.clone(), paths.s24_ultra);
                     if stopped.load(Ordering::Acquire) {
                         if let Some(mut h) = handle {
                             h.stop();

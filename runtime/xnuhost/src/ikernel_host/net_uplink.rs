@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use onebridges::wifi::nl;
 use onebridges::wifi::proto::{OwJoin, OW_SECURITY_AUTO, OW_SECURITY_OPEN};
-use onebridges::wifi::supplicant::{Event as SupEvent, Supplicant};
+use onebridges::wifi::supplicant::{security_parse, Event as SupEvent, Supplicant};
 use onebridges::wifi::{chip, wlan};
 use onecell::uplink::{kind_of, Kind as UplinkKind};
 use xh_core::{loge, logi};
@@ -65,8 +65,6 @@ pub const HIGH_THROUGHPUT_BUF_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_SOCKET_BUF_BYTES: u64 = 1024 * 1024;
 /// Minimum `netdev_max_backlog` (packets queued per CPU before the stack takes them).
 pub const NETDEV_BACKLOG_MIN: u64 = 4096;
-/// Guaranteed fallback DNS resolvers appended after live Wi-Fi/Cellular DNS servers.
-pub const FALLBACK_DNS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
 
 /// Copied host Wi-Fi files that older switch scripts may stage into `<scratch>/`;
 /// unlinked immediately on start and again on `NetUplink::stop` / `Drop` without ever reading them.
@@ -209,7 +207,7 @@ pub struct RestorePlan {
 }
 /// Active `ikernel` takeover network uplink handle. Stops and restores host state on [`NetUplink::stop`] or `Drop`.
 ///
-/// After the start-up auto-connect it serves iOS's live Wi-Fi control (power, scan, join, leave and the IEEE 802.11
+/// It starts unassociated and serves iOS's live Wi-Fi control (power, scan, join, leave and the IEEE 802.11
 /// kernel events) on `<scratch>/wifi.sock` ([`WifiControl`]); the radio itself ([`RealRadio`]) lives on the control's
 /// worker thread and comes back to [`NetUplink::stop`] for the restore.
 pub struct NetUplink {
@@ -224,12 +222,12 @@ pub struct NetUplink {
 impl NetUplink {
     /// Starts the takeover uplink manager using default interface `wlan0`, writing `<scratch>/resolv.conf` and
     /// `<scratch>/uplink.state` (and `<root_parent>/network-v4` when `root_parent` is given).
-    pub fn start(scratch: &str, root_parent: Option<&str>) -> Option<Self> {
-        Self::start_with_iface("wlan0", scratch, root_parent)
+    pub fn start(scratch: &str, root_parent: Option<&str>, s24_ultra: bool) -> Option<Self> {
+        Self::start_with_iface("wlan0", scratch, root_parent, s24_ultra)
     }
 
     /// Starts the takeover uplink manager for a specific Wi-Fi interface name (normally `"wlan0"`).
-    pub fn start_with_iface(ifname: &str, scratch: &str, root_parent: Option<&str>) -> Option<Self> {
+    pub fn start_with_iface(ifname: &str, scratch: &str, root_parent: Option<&str>, s24_ultra: bool) -> Option<Self> {
         if scratch.is_empty() {
             return None;
         }
@@ -317,6 +315,7 @@ impl NetUplink {
             root_parent: root_parent.filter(|p| !p.is_empty()).map(str::to_owned),
             extra_dns,
             lease: None,
+            acquiring: None,
             plan,
             torn_down: false,
         });
@@ -341,7 +340,15 @@ impl NetUplink {
                 let live = ctl.live.lock().unwrap_or_else(PoisonError::into_inner);
                 (live.powered, awdl_infra(&live))
             };
-            match AwdlLink::start(ifname, scratch_trimmed, mac, host_country(), state, control.ctl.coex.clone()) {
+            match AwdlLink::start(
+                ifname,
+                scratch_trimmed,
+                mac,
+                host_country(),
+                state,
+                control.ctl.coex.clone(),
+                s24_ultra,
+            ) {
                 Ok(link) => {
                     if let Some(link) = &link {
                         let _ = control.ctl.awdl_wake.set(link.wake.clone());
@@ -626,7 +633,7 @@ pub fn build_route_plan(wifi: Option<InterfaceLink>, cell: Option<InterfaceLink>
 
     let mut dns: Vec<Ipv4Addr> = Vec::new();
     let mut push_unique = |ip: Ipv4Addr| {
-        if is_usable_dns(ip) && !dns.contains(&ip) && dns.len() < 6 {
+        if is_usable_dns(ip) && !dns.contains(&ip) && dns.len() < 4 {
             dns.push(ip);
         }
     };
@@ -634,20 +641,15 @@ pub fn build_route_plan(wifi: Option<InterfaceLink>, cell: Option<InterfaceLink>
         for &ip in &w.dns {
             push_unique(ip);
         }
-    }
-    if let Some(c) = &cell {
+    } else if let Some(c) = &cell {
         for &ip in &c.dns {
             push_unique(ip);
         }
-    }
-    for &ip in extra_dns {
-        push_unique(ip);
-    }
-    if let Some(gw) = wifi.as_ref().and_then(|w| w.gateway) {
-        push_unique(gw);
-    }
-    for ip in FALLBACK_DNS {
-        push_unique(ip);
+        // These are Android cellular properties captured at takeover. They
+        // must not receive queries for the Wi-Fi LAN or outlive the link.
+        for &ip in extra_dns {
+            push_unique(ip);
+        }
     }
 
     RoutePlan { wifi, cell, primary_ifname, dns }
@@ -656,14 +658,10 @@ pub fn build_route_plan(wifi: Option<InterfaceLink>, cell: Option<InterfaceLink>
 /// Renders standard `resolv.conf` contents from the selected DNS servers.
 pub fn format_resolv_conf(dns: &[Ipv4Addr]) -> String {
     let mut out = String::from("# Generated by OneiOS ikernel net_uplink\n");
-    if dns.is_empty() {
-        for ip in FALLBACK_DNS {
-            out.push_str(&format!("nameserver {ip}\n"));
-        }
-    } else {
-        for ip in dns {
-            out.push_str(&format!("nameserver {ip}\n"));
-        }
+    // Leave an explicit, empty takeover file while offline. No inferred
+    // resolver from a router address, stale secondary link or public list.
+    for ip in dns {
+        out.push_str(&format!("nameserver {ip}\n"));
     }
     out
 }
@@ -1025,6 +1023,21 @@ pub struct DhcpLease {
     pub dns: Vec<Ipv4Addr>,
 }
 
+/// A joined network without an address has no lease to expire. Retry on the
+/// existing radio worker's deadline, independently of T1/T2 and association.
+#[derive(Clone, Copy, Debug)]
+struct AcquireRetry {
+    at: Instant,
+    delay: Duration,
+}
+
+impl AcquireRetry {
+    fn failed(previous: Option<Self>, now: Instant) -> Self {
+        let delay = previous.map_or(Duration::from_millis(500), |p| (p.delay * 2).min(Duration::from_secs(15)));
+        Self { at: now + delay, delay }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct LeaseTimer {
     server: Option<Ipv4Addr>,
@@ -1062,11 +1075,11 @@ impl LeaseTimer {
 
 fn ip_checksum(data: &[u8]) -> u16 {
     let mut sum = 0u32;
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for &chunk in chunks {
+        sum += u32::from(u16::from_be_bytes(chunk));
     }
-    if let Some(&last) = chunks.remainder().first() {
+    if let Some(&last) = remainder.first() {
         sum += u32::from(last) << 8;
     }
     while sum > 0xffff {
@@ -1205,9 +1218,7 @@ fn parse_bootp(bootp: &[u8], expected_xid: u32, expected_mac: [u8; 6]) -> Option
             1 if olen == 4 => netmask = Ipv4Addr::new(data[0], data[1], data[2], data[3]),
             3 if olen >= 4 => router = Some(Ipv4Addr::new(data[0], data[1], data[2], data[3])),
             6 if olen >= 4 => {
-                for chunk in data.chunks_exact(4) {
-                    dns.push(Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]));
-                }
+                dns.extend(data.as_chunks::<4>().0.iter().copied().map(Ipv4Addr::from));
             }
             _ => {}
         }
@@ -2250,6 +2261,9 @@ const SCAN_REUSE: Duration = Duration::from_secs(8);
 const SCAN_REUSE_DELAY: Duration = Duration::from_millis(20);
 /// A join with no result in this long fails as a timeout (DHCP is after the result).
 const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
+// Give a selected AP one scan cycle. The remaining join time is available
+// for ordinary supplicant selection if the AP disappeared before auth.
+const AP_SEARCH: Duration = Duration::from_secs(6);
 /// While joined: the signal and carrier are sampled this often (the hosted host's OW_STATE is every 2 s).
 const SIGNAL_PERIOD: Duration = Duration::from_secs(3);
 /// A new RSSI_CHANGED record when the RSSI moved by this many dB (or the rate by a quarter).
@@ -2322,7 +2336,7 @@ impl LiveWifi {
             self.bssid = b;
         }
         self.freq_mhz = l.freq_mhz.unwrap_or(self.freq_mhz);
-        self.rssi_dbm = l.rssi_dbm.unwrap_or(if self.rssi_dbm < 0 { self.rssi_dbm } else { -50 });
+        self.rssi_dbm = l.rssi_dbm.unwrap_or(self.rssi_dbm);
         self.tx_rate_mbps = l.rate_mbps.unwrap_or(self.tx_rate_mbps);
         self.ipv4 = Some((l.ip, l.prefix));
         self.gateway = l.gateway;
@@ -2337,6 +2351,7 @@ impl LiveWifi {
         self.ssid.clear();
         self.bssid = [0; 6];
         self.freq_mhz = 0;
+        self.rssi_dbm = 0;
         self.tx_rate_mbps = 0;
         self.ipv4 = None;
         self.gateway = None;
@@ -2487,7 +2502,7 @@ impl JoinRequest {
 }
 
 /// One GET_SCAN entry's bytes.
-pub fn encode_scan_entry(b: &ScannedBss, out: &mut Vec<u8>) {
+fn encode_scan_entry(b: &ScannedBss, elapsed_ms: u32, out: &mut Vec<u8>) {
     out.extend_from_slice(&b.bssid);
     let ssid = b.ssid.as_bytes();
     let n = ssid.len().min(32);
@@ -2500,14 +2515,17 @@ pub fn encode_scan_entry(b: &ScannedBss, out: &mut Vec<u8>) {
     put_u16(out, b.freq_mhz.min(u32::from(u16::MAX)) as u16);
     put_u16(out, b.beacon_interval);
     put_u16(out, b.capability);
-    put_u32(out, b.age_ms);
+    // Missing SEEN_MS_AGO: the dump is our first observation. Reserve MAX for unknown on the wire.
+    let age_ms = if b.age_ms == u32::MAX { 0 } else { b.age_ms };
+    put_u32(out, age_ms.saturating_add(elapsed_ms).min(u32::MAX - 1));
     let ies = &b.ies[..b.ies.len().min(CTL_MAX_IES)];
     put_u16(out, ies.len() as u16);
     out.extend_from_slice(ies);
 }
 
 /// One GET_SCAN page: as many entries from `start` as fit in a packet.
-pub fn encode_scan_page(generation: u32, list: &[ScannedBss], start: usize) -> Vec<u8> {
+fn encode_scan_page(generation: u32, list: &[ScannedBss], start: usize, elapsed: Duration) -> Vec<u8> {
+    let elapsed_ms = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
     let mut out = Vec::with_capacity(4096);
     put_u32(&mut out, generation);
     put_u32(&mut out, list.len() as u32);
@@ -2519,7 +2537,7 @@ pub fn encode_scan_page(generation: u32, list: &[ScannedBss], start: usize) -> V
         if CTL_REPLY_HDR_LEN + out.len() + need > CTL_MAX_MSG {
             break;
         }
-        encode_scan_entry(b, &mut out);
+        encode_scan_entry(b, elapsed_ms, &mut out);
         count += 1;
     }
     out[12..16].copy_from_slice(&count.to_le_bytes());
@@ -2648,6 +2666,10 @@ trait Radio: Send {
     fn scan(&mut self, ssid: Option<&[u8]>) -> Result<Vec<ScannedBss>, i32>;
     /// Starts a join; the result comes as `SupEvent::Joined` / `JoinFailed`.
     fn join(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32>;
+    /// Only while scanning for a selected AP, before authentication starts.
+    fn reselect(&mut self) -> bool {
+        false
+    }
     /// After `Joined`: address, routes, DNS, power save. The configured link, None without an address.
     fn configure(&mut self, ssid: &[u8], bssid: Option<[u8; 6]>) -> Option<InterfaceLink>;
     fn lease_deadline(&self) -> Option<Instant> {
@@ -2661,8 +2683,8 @@ trait Radio: Send {
     fn leave(&mut self);
     /// The link went away by itself: drop the address and route.
     fn link_lost(&mut self);
-    /// While joined: (carrier, RSSI, transmit rate).
-    fn sample(&mut self) -> (bool, Option<i32>, Option<u32>);
+    /// Read the current AP too, since an ordinary roam can change bands.
+    fn sample(&mut self) -> (bool, NlLinkInfo);
     /// The way back to One UI: restores everything this session changed.
     fn teardown(&mut self);
 }
@@ -2683,9 +2705,57 @@ struct ScanCache {
     current: Option<ScannedBss>,
     generation: u32,
     list: Vec<ScannedBss>,
+    /// Only a fresh dump resets this anchor. Reuse advances generation, never the observation.
+    stored_at: Option<Instant>,
     good_until: Option<Instant>,
     /// A scan is queued or running: another request gets its SCAN_DONE.
     busy: bool,
+}
+
+impl ScanCache {
+    /// Persist neither a network nor an AP here. Scope selection to this
+    /// iOS request, keeping the chosen BSSID and its security IEs together.
+    fn association<'a>(&'a self, req: &JoinRequest, now: Instant) -> (Option<&'a ScannedBss>, bool) {
+        let wildcard = req.bssid == [0; 6] || req.bssid == [0xff; 6];
+        let same = self.list.iter().filter(|b| b.ssid.as_bytes() == req.ssid);
+        let strongest = same.clone().filter(|b| wildcard || b.bssid == req.bssid).max_by_key(|b| b.rssi_dbm);
+        let Some(reference) = strongest else { return (None, false) };
+        let Some(stored) = self.stored_at.filter(|_| self.good_until.is_some_and(|end| now < end)) else {
+            return (strongest, false);
+        };
+        let elapsed = now.saturating_duration_since(stored);
+        let fresh = |b: &ScannedBss| {
+            b.bssid != [0; 6]
+                && b.bssid[0] & 1 == 0
+                && !b.ies.is_empty()
+                && (b.age_ms == u32::MAX || Duration::from_millis(b.age_ms.into()) + elapsed <= SCAN_REUSE)
+        };
+        if !wildcard {
+            // A user or CoreWiFi choice wins, on any band. As on GET_SCAN,
+            // a driver without SEEN_MS_AGO was first observed at dump time.
+            return (strongest, fresh(reference));
+        }
+        // If iOS specified only the SSID, prefer a strong 5 GHz radio on
+        // the same protected network. Leave weak, open, hidden, 6 GHz and
+        // ambiguous security cases to the supplicant's normal scoring.
+        if req.key_kind == KEY_NONE || same.clone().any(|b| b.freq_mhz >= 5925 && fresh(b)) {
+            return (strongest, false);
+        }
+        let security = security_parse(&reference.ies);
+        if !security.rsn || !(security.psk || security.psk_sha256 || security.sae) || security.eap || security.owe {
+            return (strongest, false);
+        }
+        let preferred = same
+            .filter(|b| {
+                (5000..5925).contains(&b.freq_mhz)
+                    && (-65..0).contains(&b.rssi_dbm)
+                    && fresh(b)
+                    && b.capability & 0x10 != 0
+                    && security_parse(&b.ies) == security
+            })
+            .max_by_key(|b| b.rssi_dbm);
+        (preferred.or(strongest), preferred.is_some())
+    }
 }
 
 struct Client {
@@ -2842,12 +2912,13 @@ impl Ctl {
             }
             CTL_OP_CURRENT_BSS => {
                 let cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
-                Some((0, encode_scan_page(cache.generation, cache.current.as_slice(), 0)))
+                Some((0, encode_scan_page(cache.generation, cache.current.as_slice(), 0, Duration::ZERO)))
             }
             CTL_OP_GET_SCAN => {
                 let start = le_u32(payload, 0) as usize;
                 let cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
-                Some((0, encode_scan_page(cache.generation, &cache.list, start)))
+                let elapsed = cache.stored_at.map_or(Duration::ZERO, |t| t.elapsed());
+                Some((0, encode_scan_page(cache.generation, &cache.list, start, elapsed)))
             }
             CTL_OP_JOIN => {
                 let Some(req) = JoinRequest::decode(payload) else { return Some((-libc::EINVAL, Vec::new())) };
@@ -2881,6 +2952,7 @@ impl Ctl {
             CTL_OP_SCAN_CLEAR => {
                 let mut cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
                 cache.list.clear();
+                cache.stored_at = None;
                 cache.good_until = None;
                 Some((0, Vec::new()))
             }
@@ -2894,6 +2966,7 @@ struct Pending {
     ssid: Vec<u8>,
     bssid: [u8; 6],
     deadline: Instant,
+    reselect_at: Option<Instant>,
     modern: bool,
     keyed: bool,
 }
@@ -2933,7 +3006,7 @@ impl Worker {
                 return Some(Some(c));
             }
             let due = [
-                self.pending.as_ref().map(|p| p.deadline),
+                self.pending.as_ref().map(|p| p.reselect_at.unwrap_or(p.deadline)),
                 self.reuse_done_at,
                 self.next_sample,
                 self.radio.lease_deadline(),
@@ -2979,6 +3052,8 @@ impl Worker {
             logi!("ikernel: wifi control: join: no result in {} s", JOIN_TIMEOUT.as_secs());
             self.radio.leave();
             self.join_failed(ASSOC_TIMEOUT);
+        } else if self.pending.as_ref().and_then(|p| p.reselect_at).is_some_and(|t| t <= now) {
+            self.retry_selection();
         }
         if self.reuse_done_at.is_some_and(|t| t <= now) {
             self.reuse_done_at = None;
@@ -3054,6 +3129,7 @@ impl Worker {
             self.reuse_done_at = None;
             let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
             cache.list.clear();
+            cache.stored_at = None;
             cache.generation = cache.generation.wrapping_add(1);
             cache.good_until = None;
             cache.busy = false;
@@ -3084,7 +3160,9 @@ impl Worker {
         }
         cache.list = list;
         cache.generation = cache.generation.wrapping_add(1);
-        cache.good_until = good.then(|| Instant::now() + SCAN_REUSE);
+        let now = Instant::now();
+        cache.stored_at = Some(now);
+        cache.good_until = good.then_some(now + SCAN_REUSE);
         cache.busy = false;
         n
     }
@@ -3119,16 +3197,15 @@ impl Worker {
         self.ctl.post_80211(APPLE80211_M_SCAN_DONE, &[]);
     }
 
-    /// The scan cache's elements of `ssid` (`bssid` when given, else the strongest).
-    fn ies_of(&self, ssid: &[u8], bssid: [u8; 6]) -> Option<Vec<u8>> {
-        let cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
-        let any = bssid == [0; 6];
-        cache
-            .list
-            .iter()
-            .filter(|b| b.ssid.as_bytes() == ssid && (any || b.bssid == bssid))
-            .max_by_key(|b| b.rssi_dbm)
-            .map(|b| b.ies.clone())
+    fn retry_selection(&mut self) -> bool {
+        let Some(p) = self.pending.as_mut() else { return false };
+        if p.reselect_at.take().is_none() || Instant::now() >= p.deadline || !self.radio.reselect() {
+            return false;
+        }
+        p.bssid = [0; 6];
+        self.ctl.with_live(|l| l.bssid = [0; 6]);
+        logi!("ikernel: wifi control: AP unavailable before authentication, automatic selection");
+        true
     }
 
     fn join(&mut self, req: JoinRequest) {
@@ -3142,7 +3219,7 @@ impl Worker {
             self.post_assoc_done(ASSOC_FAILED, req.modern, req.bssid);
             return;
         }
-        let Ok(join) = req.to_ow_join() else { return };
+        let Ok(mut join) = req.to_ow_join() else { return };
         if self.pending.is_some() {
             self.radio.leave(); // the earlier join is cut short: iOS's newest request wins
             self.pending = None;
@@ -3150,7 +3227,20 @@ impl Worker {
             self.radio.leave();
             self.left(false, 0);
         }
-        let ies = self.ies_of(&req.ssid, req.bssid);
+        let ies = {
+            let cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
+            let (entry, select) = cache.association(&req, Instant::now());
+            join.bssid = entry.filter(|_| select).map_or([0; 6], |b| b.bssid);
+            if let Some(b) = entry.filter(|_| select) {
+                logi!(
+                    "ikernel: wifi control: association target {} MHz ({}), {} dBm",
+                    b.freq_mhz,
+                    if req.bssid == b.bssid { "iOS" } else { "band preference" },
+                    b.rssi_dbm
+                );
+            }
+            entry.map(|b| b.ies.clone())
+        };
         logi!(
             "ikernel: wifi control: join: a network name of {} bytes, {}{}",
             req.ssid.len(),
@@ -3162,10 +3252,13 @@ impl Worker {
             if ies.is_some() { "" } else { ", not in the last scan" }
         );
         let keyed = req.key_kind != KEY_NONE;
-        self.start_join(join, ies, req.modern, keyed);
+        // Only a preference invented by this worker may be relaxed. An
+        // explicit BSSID from Apple80211 belongs to the guest.
+        let prefer = join.bssid != [0; 6] && join.bssid != req.bssid;
+        self.start_join(join, ies, req.modern, keyed, prefer);
     }
 
-    fn start_join(&mut self, mut join: OwJoin, ies: Option<Vec<u8>>, modern: bool, keyed: bool) {
+    fn start_join(&mut self, mut join: OwJoin, ies: Option<Vec<u8>>, modern: bool, keyed: bool, prefer: bool) {
         let rc = self.radio.join(&join, ies.as_deref());
         let ssid = join.ssid().to_vec();
         let bssid = join.bssid;
@@ -3179,7 +3272,9 @@ impl Worker {
                     l.bssid = bssid;
                     l.keyed = keyed;
                 });
-                self.pending = Some(Pending { ssid, bssid, deadline: Instant::now() + JOIN_TIMEOUT, modern, keyed });
+                let now = Instant::now();
+                let reselect_at = prefer.then_some(now + AP_SEARCH);
+                self.pending = Some(Pending { ssid, bssid, deadline: now + JOIN_TIMEOUT, reselect_at, modern, keyed });
             }
             Err(e) => {
                 loge!("ikernel: wifi control: join could not start: errno {}", -e);
@@ -3235,12 +3330,20 @@ impl Worker {
                 if self.pending.is_none() {
                     return;
                 }
+                if matches!(
+                    status,
+                    onebridges::wifi::proto::OW_JOIN_NO_NETWORK | onebridges::wifi::proto::OW_JOIN_TIMEOUT
+                ) && self.retry_selection()
+                {
+                    return;
+                }
                 logi!("ikernel: wifi control: join failed: status {} code {}", status, code);
                 let result = match status {
                     onebridges::wifi::proto::OW_JOIN_AUTH => ASSOC_BAD_KEY,
                     onebridges::wifi::proto::OW_JOIN_TIMEOUT => ASSOC_TIMEOUT,
                     _ => ASSOC_FAILED,
                 };
+                self.radio.leave();
                 self.join_failed(result);
             }
             SupEvent::Disconnected { code } => {
@@ -3327,22 +3430,37 @@ impl Worker {
             self.next_sample = None;
             return;
         }
-        let (carrier, rssi, rate) = self.radio.sample();
+        let (carrier, info) = self.radio.sample();
         if !carrier {
             logi!("ikernel: wifi control: link down (no carrier)");
             self.radio.link_lost();
             self.left(true, 0);
             return;
         }
-        let st = self.ctl.with_live(|l| {
-            if let Some(r) = rssi {
+        let (st, changed) = self.ctl.with_live(|l| {
+            let changed = info.bssid.is_some_and(|b| b != l.bssid && b != [0; 6] && b[0] & 1 == 0);
+            if changed {
+                l.bssid = info.bssid.unwrap();
+                l.freq_mhz = 0;
+                l.rssi_dbm = 0;
+                l.tx_rate_mbps = 0;
+            }
+            if let Some(f) = info.freq_mhz {
+                l.freq_mhz = f;
+            }
+            if let Some(r) = info.rssi_dbm {
                 l.rssi_dbm = r;
             }
-            if let Some(r) = rate {
+            if let Some(r) = info.rate_mbps {
                 l.tx_rate_mbps = r;
             }
-            l.clone()
+            (l.clone(), changed)
         });
+        if changed {
+            self.remember_current_bss(&st);
+            self.ctl.post_80211(APPLE80211_M_BSSID_CHANGED, &[]);
+            self.signal_sent = None;
+        }
         let due = match self.signal_sent {
             None => true,
             Some((r, t)) => {
@@ -3393,6 +3511,7 @@ impl WifiControl {
         if !initial_scan.is_empty() {
             let mut cache = ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
             cache.list = initial_scan;
+            cache.stored_at = Some(Instant::now());
             cache.generation = 1;
         }
         let worker = Worker {
@@ -3462,8 +3581,8 @@ impl Radio for NoRadio {
     }
     fn leave(&mut self) {}
     fn link_lost(&mut self) {}
-    fn sample(&mut self) -> (bool, Option<i32>, Option<u32>) {
-        (false, None, None)
+    fn sample(&mut self) -> (bool, NlLinkInfo) {
+        (false, NlLinkInfo::default())
     }
     fn teardown(&mut self) {}
 }
@@ -3644,6 +3763,7 @@ struct RealRadio {
     extra_dns: Vec<Ipv4Addr>,
     plan: RoutePlan,
     lease: Option<LeaseTimer>,
+    acquiring: Option<AcquireRetry>,
     torn_down: bool,
 }
 
@@ -3716,6 +3836,7 @@ impl RealRadio {
     /// Drops the Wi-Fi address (ours, or the one the interface still carries), allmulti state, and Wi-Fi routes.
     fn drop_wifi_link(&mut self) {
         self.lease = None;
+        self.acquiring = None;
         if let Some((dev, prev)) = self.restore.saved_allmulti.take() {
             let _ = set_iface_allmulti(&dev, prev);
         }
@@ -3760,22 +3881,31 @@ impl Radio for RealRadio {
     }
 
     fn join(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32> {
-        self.supplicant()?.join(join, ies)
+        self.supplicant()?.join_selected(join, ies)
+    }
+
+    fn reselect(&mut self) -> bool {
+        self.supplicant.as_mut().is_some_and(Supplicant::try_unpin_and_reselect)
     }
 
     fn configure(&mut self, ssid: &[u8], bssid: Option<[u8; 6]>) -> Option<InterfaceLink> {
-        let ssid = String::from_utf8_lossy(ssid).into_owned();
-        let sup = self.supplicant.take();
-        let mut restore = std::mem::take(&mut self.restore);
-        let link = acquire_wifi_link(&self.ifname, &ssid, bssid, sup.as_ref(), &mut restore, &mut self.lease);
-        if link.is_none() {
-            // Retry address acquisition on this association without another supplicant join.
-            let next = Instant::now() + Duration::from_secs(15);
-            self.lease = Some(LeaseTimer { server: None, next, rebind: next, expires: next });
+        if let Some(s) = self.supplicant.as_mut() {
+            let _ = s.release_bssid();
         }
-        self.restore = restore;
-        self.supplicant = sup;
-        let ps = disable_power_save(&self.ifname.clone(), &mut self.restore, true);
+        let ssid = String::from_utf8_lossy(ssid).into_owned();
+        let previous = self.acquiring.take();
+        self.lease = None;
+        let link =
+            acquire_wifi_link(&self.ifname, &ssid, bssid, self.supplicant.as_ref(), &mut self.restore, &mut self.lease);
+        if link.is_none() {
+            self.acquiring = Some(AcquireRetry::failed(previous, Instant::now()));
+            // Keep the already published cellular/offline plan. A retry did
+            // not change any addresses, multicast state or power settings.
+            if previous.is_some() {
+                return None;
+            }
+        }
+        let ps = disable_power_save(&self.ifname, &mut self.restore, true);
         let allmulti = if link.is_some() {
             match set_iface_allmulti(&self.ifname, true) {
                 Ok(prev) => {
@@ -3801,15 +3931,23 @@ impl Radio for RealRadio {
     }
 
     fn lease_deadline(&self) -> Option<Instant> {
-        self.lease.map(|l| l.next)
+        self.acquiring.map(|r| r.at).or_else(|| self.lease.map(|l| l.next))
     }
 
     fn refresh_lease(&mut self, state: &LiveWifi) -> Option<Option<InterfaceLink>> {
-        let mut timer = self.lease.take()?;
         if !state.powered || state.link != LINK_UP {
+            self.acquiring = None;
+            self.lease = None;
             return None;
         }
         let now = Instant::now();
+        if let Some(retry) = self.acquiring {
+            if now < retry.at {
+                return None;
+            }
+            return self.configure(&state.ssid, (state.bssid != [0; 6]).then_some(state.bssid)).map(Some);
+        }
+        let mut timer = self.lease.take()?;
         if now < timer.expires {
             let mut link = self.plan.wifi.clone()?;
             let server = if now < timer.rebind { timer.server } else { None };
@@ -3852,10 +3990,10 @@ impl Radio for RealRadio {
         self.drop_wifi_link();
     }
 
-    fn sample(&mut self) -> (bool, Option<i32>, Option<u32>) {
+    fn sample(&mut self) -> (bool, NlLinkInfo) {
         let carrier = iface_has_carrier(&self.ifname);
         let info = ifindex_of(&self.ifname).map(nl80211_get_link_info).unwrap_or_default();
-        (carrier, info.rssi_dbm, info.rate_mbps)
+        (carrier, info)
     }
 
     fn teardown(&mut self) {
@@ -3898,6 +4036,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn initial_dhcp_retry_is_prompt_bounded_and_independent_of_renewal() {
+        let now = Instant::now();
+        let mut prior = None;
+        for delay in [500, 1000, 2000, 4000, 8000, 15000, 15000] {
+            let retry = AcquireRetry::failed(prior, now);
+            assert_eq!(retry.at - now, Duration::from_millis(delay));
+            prior = Some(retry);
+        }
+        assert_eq!(AcquireRetry::failed(None, now).at - now, Duration::from_millis(500));
+    }
+
+    #[test]
     fn route_plan_prefers_wifi_with_cellular_failover_and_generates_resolv_conf() {
         let wifi = InterfaceLink {
             ifname: "wlan0".into(),
@@ -3933,20 +4083,19 @@ mod tests {
         // Both active: Wi-Fi primary (metric 100), Cellular failover (metric 200).
         let plan = build_route_plan(Some(wifi.clone()), Some(cell.clone()), &[Ipv4Addr::new(127, 0, 0, 1)]);
         assert_eq!(plan.primary_ifname.as_deref(), Some("wlan0"));
-        assert_eq!(
-            plan.dns,
-            vec![
-                Ipv4Addr::new(192, 168, 1, 1),
-                Ipv4Addr::new(198, 51, 100, 53),
-                Ipv4Addr::new(1, 1, 1, 1),
-                Ipv4Addr::new(8, 8, 8, 8),
-            ]
-        );
+        assert_eq!(plan.dns, wifi.dns);
         let resolv = format_resolv_conf(&plan.dns);
         assert!(resolv.contains("nameserver 192.168.1.1\n"));
-        assert!(resolv.contains("nameserver 198.51.100.53\n"));
-        assert!(resolv.contains("nameserver 1.1.1.1\n"));
-        assert!(resolv.contains("nameserver 8.8.8.8\n"));
+        assert_eq!(resolv.matches("nameserver").count(), 1);
+        let offline = build_route_plan(None, None, &cell.dns);
+        assert!(offline.dns.is_empty());
+        assert!(!format_resolv_conf(&offline.dns).contains("nameserver"));
+        let mut changed = wifi.clone();
+        changed.dns.clear();
+        assert!(build_route_plan(Some(changed.clone()), Some(cell.clone()), &cell.dns).dns.is_empty());
+        let advertised = Ipv4Addr::new(1, 1, 1, 1);
+        changed.dns = vec![Ipv4Addr::LOCALHOST, advertised, advertised, Ipv4Addr::BROADCAST];
+        assert_eq!(build_route_plan(Some(changed), None, &[]).dns, vec![advertised]);
 
         let cmds = plan_ip_commands(&plan);
         let joined: Vec<String> = cmds.iter().map(|c| c.join(" ")).collect();
@@ -3974,7 +4123,8 @@ mod tests {
         assert_eq!(&nv4[16..20], &[10, 42, 0, 5]);
 
         // Wi-Fi unavailable: Cellular automatically becomes primary (metric 100); no Wi-Fi multicast or IPv6 rules.
-        let cell_only = build_route_plan(None, Some(cell), &[]);
+        let cell_only = build_route_plan(None, Some(cell.clone()), &[]);
+        assert_eq!(cell_only.dns, cell.dns);
         assert_eq!(cell_only.primary_ifname.as_deref(), Some("rmnet_data0"));
         let cell_cmds: Vec<String> = plan_ip_commands(&cell_only).iter().map(|c| c.join(" ")).collect();
         assert!(cell_cmds.iter().any(|l| l.contains("default dev rmnet_data0 src 10.42.0.5 metric 100 table 208")));
@@ -4170,6 +4320,69 @@ mod tests {
         JoinRequest { ssid: ssid.to_vec(), bssid: [0; 6], key_kind, key: key.to_vec(), modern }
     }
 
+    fn dual_band(now: Instant) -> ScanCache {
+        let ap = |id, freq_mhz, rssi_dbm| ScannedBss {
+            ssid: "Home".into(),
+            bssid: [id; 6],
+            freq_mhz,
+            rssi_dbm,
+            capability: 0x11,
+            // CCMP and PSK in an RSN information element.
+            ies: vec![48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 2, 0, 0],
+            ..Default::default()
+        };
+        ScanCache {
+            list: vec![ap(2, 2422, -20), ap(4, 5220, -39), ap(6, 5220, -76)],
+            stored_at: Some(now),
+            good_until: Some(now + SCAN_REUSE),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn association_prefers_strong_matching_5ghz_and_honors_explicit_access_point() {
+        let now = Instant::now();
+        let cache = dual_band(now);
+        let mut req = jreq(b"Home", KEY_PMK, &[7; 32], true);
+        assert_eq!(cache.association(&req, now), (Some(&cache.list[1]), true));
+        req.bssid = [255; 6];
+        assert_eq!(cache.association(&req, now), (Some(&cache.list[1]), true));
+        req.bssid = [2; 6];
+        assert_eq!(cache.association(&req, now), (Some(&cache.list[0]), true));
+        req.bssid = [8; 6];
+        assert_eq!(cache.association(&req, now), (None, false));
+        req.bssid = [0; 6];
+        assert_eq!(cache.association(&req, now + SCAN_REUSE), (Some(&cache.list[0]), false));
+    }
+
+    #[test]
+    fn association_leaves_open_weak_stale_mixed_security_and_6ghz_selection_alone() {
+        let now = Instant::now();
+        let req = jreq(b"Home", KEY_PASSPHRASE, b"test-only", false);
+        let open = jreq(b"Home", KEY_NONE, b"", false);
+        let mut cache = dual_band(now);
+        assert!(!cache.association(&open, now).1);
+        cache.list[1].rssi_dbm = -66;
+        assert!(!cache.association(&req, now).1);
+        cache.list[1].rssi_dbm = -65;
+        assert!(cache.association(&req, now).1);
+        cache.list[1].age_ms = 7000;
+        assert!(!cache.association(&req, now + Duration::from_secs(2)).1);
+        cache.list[1].age_ms = 0;
+        cache.list[1].ies[19] = 8; // SAE only
+        assert!(!cache.association(&req, now).1);
+        cache.list[1].ies[19] = 2;
+        cache.list[1].bssid = [1; 6];
+        assert!(!cache.association(&req, now).1);
+        cache.list[1].bssid = [4; 6];
+        cache.list[2].freq_mhz = 6015;
+        assert!(!cache.association(&req, now).1);
+        cache.list[2].ssid = "Other".into();
+        assert!(cache.association(&req, now).1);
+        cache.list[1].ssid = "Other".into();
+        assert!(!cache.association(&req, now).1);
+    }
+
     #[test]
     fn live_state_and_join_wire_formats_round_trip_at_fixed_offsets() {
         let st = LiveWifi {
@@ -4283,6 +4496,19 @@ mod tests {
     }
 
     #[test]
+    fn scan_pages_age_from_the_dump_once_and_reserve_the_unknown_sentinel() {
+        let list = [125, u32::MAX, u32::MAX - 10].map(|age_ms| ScannedBss { age_ms, ..ScannedBss::default() });
+        let ages = |elapsed| {
+            let page = encode_scan_page(3, &list, 0, elapsed);
+            [0, 1, 2].map(|index| le_u32(&page, 16 + index * CTL_SCAN_ENTRY_FIXED + 49))
+        };
+        assert_eq!(ages(Duration::ZERO), [125, 0, u32::MAX - 10]);
+        assert_eq!(ages(Duration::from_secs(6)), [6125, 6000, u32::MAX - 1]);
+        assert_eq!(ages(Duration::from_millis(7999)), [8124, 7999, u32::MAX - 1]);
+        assert_eq!(ages(Duration::MAX), [u32::MAX - 1; 3]);
+    }
+
+    #[test]
     fn scan_pages_fit_one_packet_and_continue_where_they_stopped() {
         let list: Vec<ScannedBss> = (0..64u8)
             .map(|i| ScannedBss {
@@ -4296,7 +4522,7 @@ mod tests {
                 capability: 0x431,
             })
             .collect();
-        let p0 = encode_scan_page(3, &list, 0);
+        let p0 = encode_scan_page(3, &list, 0, Duration::ZERO);
         assert!(CTL_REPLY_HDR_LEN + p0.len() <= CTL_MAX_MSG);
         let (generation, total, start, count) = (le_u32(&p0, 0), le_u32(&p0, 4), le_u32(&p0, 8), le_u32(&p0, 12));
         assert_eq!((generation, total, start), (3, 64, 0));
@@ -4308,10 +4534,11 @@ mod tests {
         assert_eq!(le_u16(e, 43), 2412);
         assert_eq!((le_u16(e, 45), le_u16(e, 47)), (100, 0x431));
         assert_eq!(le_u16(e, 53) as usize, CTL_MAX_IES);
-        let p1 = encode_scan_page(3, &list, count as usize);
+        let p1 = encode_scan_page(3, &list, count as usize, Duration::from_millis(7000));
+        assert_eq!(le_u32(&p1, 16 + 49), count + 7000);
         assert_eq!(le_u32(&p1, 8), count);
         assert_eq!(p1[16], count as u8, "the next page starts at the first entry not sent");
-        assert_eq!(le_u32(&encode_scan_page(3, &list, 64), 12), 0);
+        assert_eq!(le_u32(&encode_scan_page(3, &list, 64, Duration::ZERO), 12), 0);
     }
 
     #[test]
@@ -4348,6 +4575,10 @@ mod tests {
     }
 
     impl Radio for FakeRadio {
+        fn reselect(&mut self) -> bool {
+            self.note("automatic".into());
+            true
+        }
         fn power(&mut self, on: bool) -> Result<(), i32> {
             self.note(format!("power {}", u8::from(on)));
             Ok(())
@@ -4394,12 +4625,61 @@ mod tests {
         fn link_lost(&mut self) {
             self.note("lost".into());
         }
-        fn sample(&mut self) -> (bool, Option<i32>, Option<u32>) {
-            (true, Some(-40), Some(1200))
+        fn sample(&mut self) -> (bool, NlLinkInfo) {
+            (true, NlLinkInfo { rssi_dbm: Some(-40), rate_mbps: Some(1200), ..Default::default() })
         }
         fn teardown(&mut self) {
             self.note("teardown".into());
         }
+    }
+
+    #[test]
+    fn automatic_reselection_only_before_auth_and_inside_the_first_join_deadline() {
+        use onebridges::wifi::proto::{OW_JOIN_AUTH, OW_JOIN_NO_NETWORK};
+        let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut worker = Worker {
+            ctl: ctl.clone(),
+            radio: Box::new(FakeRadio {
+                log: log.clone(),
+                sink: SupSink::new(),
+                scan: Vec::new(),
+                wrong_password_ssid: Vec::new(),
+            }),
+            pending: None,
+            reuse_done_at: None,
+            next_sample: None,
+            signal_sent: None,
+        };
+        worker.store_scan(dual_band(Instant::now()).list, true);
+        let req = jreq(b"Home", KEY_PMK, &[1; 32], true);
+        let missing = || SupEvent::JoinFailed { status: OW_JOIN_NO_NETWORK, code: 0 };
+        worker.join(req.clone());
+        assert_eq!(ctl.live_snapshot().bssid, [4; 6]);
+        let deadline = worker.pending.as_ref().unwrap().deadline;
+        worker.pending.as_mut().unwrap().reselect_at = Some(Instant::now());
+        worker.timers();
+        assert_eq!(worker.pending.as_ref().unwrap().deadline, deadline);
+        assert_eq!(ctl.live_snapshot().bssid, [0; 6]);
+        worker.supplicant_event(missing());
+        assert!(worker.pending.is_none());
+        worker.join(req.clone());
+        worker.supplicant_event(SupEvent::JoinFailed { status: OW_JOIN_AUTH, code: 15 });
+        assert_eq!(ctl.live_snapshot().assoc_result, ASSOC_BAD_KEY);
+        let mut explicit = req.clone();
+        explicit.bssid = [2; 6];
+        worker.join(explicit);
+        worker.supplicant_event(missing());
+        assert!(worker.pending.is_none());
+        worker.join(req);
+        worker.supplicant_event(missing());
+        worker.supplicant_event(SupEvent::Joined);
+        assert_eq!(ctl.live_snapshot().bssid, [7; 6], "report the actual AP after fallback");
+        worker.disconnect();
+        assert_eq!(ctl.live_snapshot().rssi_dbm, 0);
+        let events = log.lock().unwrap();
+        assert_eq!(events.iter().filter(|e| e.as_str() == "automatic").count(), 2);
+        assert_eq!(events.iter().filter(|e| e.as_str() == "leave").count(), 4);
     }
 
     #[test]
@@ -4419,7 +4699,14 @@ mod tests {
             next_sample: None,
             signal_sent: None,
         };
-        let p = Pending { ssid: b"Home".to_vec(), bssid: [0; 6], deadline: Instant::now(), modern: true, keyed: true };
+        let p = Pending {
+            ssid: b"Home".to_vec(),
+            bssid: [0; 6],
+            deadline: Instant::now(),
+            reselect_at: None,
+            modern: true,
+            keyed: true,
+        };
         worker.store_scan(vec![ScannedBss { ssid: "Home".into(), bssid: [7; 6], ..ScannedBss::default() }], true);
         worker.joined(&p, None);
         assert!(ctl.live_snapshot().ipv4.is_none());
@@ -4609,6 +4896,13 @@ mod tests {
         assert_eq!(next_event(&wifi).2, APPLE80211_M_SCAN_DONE);
         assert_eq!(next_event(&all).2, APPLE80211_M_SCAN_DONE);
         assert_eq!(log.lock().unwrap().iter().filter(|l| l.starts_with("scan")).count(), 1);
+        let (rc, reused) = call(&cmd, CTL_OP_GET_SCAN, &0u32.to_le_bytes());
+        assert_eq!(rc, 0);
+        assert_ne!(le_u32(&reused, 0), le_u32(&page, 0));
+        assert!(
+            le_u32(&reused, 16 + 49) >= le_u32(&page, 16 + 49) + SCAN_REUSE_DELAY.as_millis() as u32,
+            "GET_SCAN must include at least the reuse delay in the BSS age"
+        );
 
         // JOIN (open, 656-byte layout): link on, address, ASSOC_DONE(1), names, link up, the first signal record.
         let mut join = jreq(b"Cafe", KEY_NONE, &[], true);

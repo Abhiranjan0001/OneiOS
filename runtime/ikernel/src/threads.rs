@@ -16,9 +16,9 @@ use crate::global::{cbuf, Global};
 use crate::ipc;
 use crate::kevent;
 use crate::lock::{futex_call, Hold, Lock};
-use crate::mig;
 use crate::signals::{
     create_host_thread, current_thread, guest_signals_set_mask, thread_prepare, thread_retire, threads_retired_reset,
+    ThreadHost,
 };
 use crate::sys::{FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 use crate::trap::{Ctx, Sys};
@@ -267,7 +267,7 @@ pub fn apply_qos_nice_for_priority(pp: u64) {
 
 struct Start {
     regs: GuestRegs,
-    port: u32,
+    port: ipc::ThreadPort,
     kevent_flags: u32, // workqueue start: registers are built on the new thread
     worker: *mut Worker,
     sigmask: u32, // creator's Darwin signal mask (0 for workqueue threads)
@@ -275,8 +275,7 @@ struct Start {
 }
 
 thread_local! {
-    /// Cached `Worker` pointer for the calling workqueue host thread: makes `worker_of` O(1)
-    /// and lock-free on every `WQOPS_THREAD_*_RETURN` instead of scanning `g_wq.workers` under lock.
+    /// A worker belongs to its host thread. A recycled Mach name cannot select another worker.
     static CURRENT_WORKER: Cell<*mut Worker> = const { Cell::new(ptr::null_mut()) };
 }
 
@@ -285,24 +284,30 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
     let mut s = unsafe { *Box::from_raw(arg.cast::<Start>()) };
     let th = thread_prepare();
     guest_signals_set_mask(th, s.sigmask);
+    let port = s.port.restore();
     // SAFETY: thread_prepare returns this thread's live block.
     let host_tid = unsafe {
-        (*th).thread_port = s.port;
-        ilog!(kTrap, "  thread port %#x is host tid %d", s.port, (*th).host_tid);
+        (*th).set_thread_port(port);
+        ilog!(kTrap, "  thread port %#x is host tid %d", port.name, (*th).host_tid);
         (*th).host_tid
     };
     if !s.worker.is_null() {
         CURRENT_WORKER.with(|c| c.set(s.worker));
         // SAFETY: s.worker is this thread's live Worker (never freed).
         unsafe {
+            (*s.worker).port = port;
             (*s.worker).host_tid.store(host_tid, Ordering::Release);
         }
         // A new workqueue thread: build its upcall here, where waiting is allowed.
         while !wq_start_regs(s.worker, s.kevent_flags, &mut s.regs) {
             park_until_request(s.worker);
+            sync_worker_port(th, s.worker);
             s.kevent_flags = 0;
         }
     } else {
+        if s.regs.x[1] == s.port.name as u64 {
+            s.regs.x[1] = port.name as u64;
+        }
         // Explicit initial nice so plain pthreads spawned from a demoted background worker still
         // get their process/QoS tier, and background pthreads do not inherit nice -8 / -4.
         set_thread_nice(0, s.initial_nice);
@@ -310,7 +315,7 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
     // SAFETY: th is this thread's block; x18 is the new thread's TSD base.
     unsafe {
         (*th).tsd = s.regs.x18;
-        set_port_slot(s.regs.x18, s.port);
+        set_port_slot(s.regs.x18, (*th).thread_port().name);
     }
     enter_guest(&s.regs)
 }
@@ -350,7 +355,7 @@ const kNiceUnset: c_int = i32::MIN;
 
 struct Worker {
     stack_base: u64, // guard page at stack_base
-    port: u32,
+    port: ipc::ThreadPort,
     host_tid: AtomicI32,  // Linux tid of this worker thread (0 until host_thread_main starts)
     last_nice: AtomicI32, // last applied Linux nice (kNiceUnset before first apply)
     wake: AtomicI32,
@@ -370,14 +375,12 @@ fn wq_lock() -> &'static Lock {
 /// What g_wq_lock guards.
 struct Wq {
     idle: *mut Worker,
-    workers: [*mut Worker; kMaxWorkers],
     nworkers: c_int,
     spawning: c_int, // workers currently allocating stacks/ports outside g_wq_lock
     constrained: c_int,
     pending: [Request; kMaxPending],
     npending: c_int,
 }
-const kMaxWorkers: usize = 4096;
 
 // XNU's admission: constrained requests (neither overcommit nor event delivery) run on
 // at most wq_max_constrained_threads (WORKQUEUE_MAXTHREADS / 8) threads, blocked ones
@@ -389,7 +392,6 @@ const kMaxPending: usize = 1024;
 
 static g_wq: Global<Wq> = Global::new(Wq {
     idle: ptr::null_mut(),
-    workers: [ptr::null_mut(); kMaxWorkers],
     nworkers: 0,
     spawning: 0,
     constrained: 0,
@@ -500,7 +502,7 @@ fn wq_regs(w: *mut Worker, flags: u32, reuse: bool, out: &mut GuestRegs, changes
     let self_ = w.stack_base + kWqStackSize + vm::kPage + kPthreadTOffset;
     let mut r = GuestRegs { pc: g.wqthread, ..Default::default() };
     r.x[0] = self_;
-    r.x[1] = w.port as u64;
+    r.x[1] = w.port.name as u64;
     r.x[2] = w.stack_base + vm::kPage; // stack bottom (above the guard)
     r.x[3] = 0;
     r.x[5] = 0;
@@ -519,7 +521,7 @@ fn wq_regs(w: *mut Worker, flags: u32, reuse: bool, out: &mut GuestRegs, changes
             kKeventDataSize,
             &mut left,
             reuse && w.serving_wl == id,
-            w.port,
+            w.port.name,
         );
         if n <= 0 {
             w.serving_wl = 0;
@@ -599,7 +601,7 @@ fn allocate_worker() -> *mut Worker {
     vm::protect(base, vm::kPage, 0); // guard
     Box::into_raw(Box::new(Worker {
         stack_base: base,
-        port: ipc::kobject_port(mig::Kobj::kThread, 0),
+        port: ipc::ThreadPort::create(),
         host_tid: AtomicI32::new(0),
         last_nice: AtomicI32::new(kNiceUnset),
         wake: AtomicI32::new(0),
@@ -657,7 +659,7 @@ fn dispatch_worker_request(rq: &Request) {
                 (*w).req = *rq;
             }
             Action::Wake(w)
-        } else if q.nworkers + q.spawning >= kMaxThreads || (q.nworkers + q.spawning) as usize >= kMaxWorkers {
+        } else if q.nworkers + q.spawning >= kMaxThreads {
             let _ = enqueue_pending(&mut q.pending, &mut q.npending, *rq);
             Action::Done
         } else {
@@ -706,25 +708,12 @@ fn dispatch_worker_request(rq: &Request) {
                 (*w).req = *rq;
                 (*w).port
             };
-            let registered = {
+            {
                 let _h = Hold::new(wq_lock());
                 // SAFETY: under g_wq_lock.
                 let q = unsafe { wq() };
                 q.spawning -= 1;
-                if (q.nworkers as usize) < kMaxWorkers {
-                    q.workers[q.nworkers as usize] = w;
-                    q.nworkers += 1;
-                    true
-                } else {
-                    if constrained {
-                        q.constrained -= 1;
-                    }
-                    false
-                }
-            };
-            if !registered {
-                logf!("ikernel: workqueue: no worker available");
-                return;
+                q.nworkers += 1;
             }
             let s = Box::into_raw(Box::new(Start {
                 regs: GuestRegs::default(),
@@ -739,39 +728,43 @@ fn dispatch_worker_request(rq: &Request) {
                 create_host_thread(&mut t, attr, host_thread_main, s.cast())
             });
             if e != 0 {
-                // SAFETY: thread creation failed so host_thread_main never took ownership of s.
-                unsafe { drop(Box::from_raw(s)) };
-                if constrained {
+                // SAFETY: the failed start never published either allocation to a worker.
+                let worker = unsafe {
+                    drop(Box::from_raw(s));
+                    Box::from_raw(w)
+                };
+                port.terminate(port.name);
+                vm::deallocate(worker.stack_base, kWqStackSize + vm::kPage + kPthreadTOffset + reg().pthread_size);
+                {
                     let _h = Hold::new(wq_lock());
                     // SAFETY: under g_wq_lock.
                     let q = unsafe { wq() };
-                    q.constrained -= 1;
+                    q.nworkers -= 1;
+                    if constrained {
+                        q.constrained -= 1;
+                    }
                 }
                 logf!("ikernel: workqueue: thread failed");
+                return;
             }
-            ilog!(kTrap, "  workq: new worker port %#x flags %#x", port, rq.upcall_flags);
+            ilog!(kTrap, "  workq: new worker port %#x flags %#x", port.name, rq.upcall_flags);
         }
     }
 }
 
-fn worker_of(port: u32) -> *mut Worker {
-    let cached = CURRENT_WORKER.with(Cell::get);
-    if !cached.is_null() {
-        // SAFETY: workers are never freed; verify port matches this thread's worker.
-        if unsafe { (*cached).port } == port {
-            return cached;
-        }
+fn sync_worker_port(th: *mut ThreadHost, worker: *mut Worker) {
+    // SAFETY: both objects belong to the current host thread. No workqueue or
+    // kevent lock is held during the IPC lookup.
+    let (th, worker) = unsafe { (&*th, &mut *worker) };
+    let current = th.thread_port();
+    let live = current.restore();
+    if current != live {
+        th.set_thread_port(live);
     }
-    let _h = Hold::new(wq_lock());
-    // SAFETY: under g_wq_lock.
-    let q = unsafe { wq() };
-    for &w in &q.workers[..q.nworkers as usize] {
-        // SAFETY: workers are never freed.
-        if !w.is_null() && unsafe { (*w).port } == port {
-            return w;
-        }
+    if worker.port != live {
+        kevent::workloop_rebind_thread(worker.serving_wl, worker.port.name, live.name);
+        worker.port = live;
     }
-    ptr::null_mut()
 }
 
 // Blocks until dispatch_worker_request hands this worker a request (w->req).
@@ -823,20 +816,19 @@ fn restart(c: &mut Ctx, r: &GuestRegs) {
         m.sp = r.sp;
         m.pc = r.pc;
         (*c.th).tsd = r.x18;
-        set_port_slot(r.x18, (*c.th).thread_port);
+        set_port_slot(r.x18, (*c.th).thread_port().name);
     }
 }
 
 // WQOPS_THREAD_RETURN / THREAD_KEVENT_RETURN: apply returned changes, deliver more
 // events at once if there are some, else park until a request arrives and restart
 // _pthread_wqthread with REUSE by rewriting the saved context.
-fn park_worker(c: &mut Ctx, changes: u64, nchanges: c_int, kevent_thread: bool, workloop: bool) {
-    // SAFETY: c.th is this thread's block.
-    let port = unsafe { (*c.th).thread_port };
-    let w = worker_of(port);
-    if w.is_null() {
-        fatal!("workqueue: unknown worker %#x", port);
+fn park_worker(c: &mut Ctx, changes: u64, nchanges: c_int, kevent_thread: bool, workloop: bool) -> bool {
+    let w = CURRENT_WORKER.with(Cell::get);
+    if w.is_null() || c.th.is_null() {
+        return false;
     }
+    sync_worker_port(c.th, w);
     let mut r = GuestRegs::default();
     // SAFETY: w is this thread's worker (only it reads req outside the lock while running).
     let flags = |w: *mut Worker| unsafe { (*w).req.upcall_flags };
@@ -844,23 +836,24 @@ fn park_worker(c: &mut Ctx, changes: u64, nchanges: c_int, kevent_thread: bool, 
         // Same workloop again if it still has work (its changes applied first).
         if wq_regs(w, flags(w) | kFlagWorkloop | kFlagKevent, true, &mut r, changes, nchanges) {
             restart(c, &r);
-            return;
+            return true;
         }
         // SAFETY: as above.
         unsafe { (*w).serving_wl = 0 };
         loop {
             park_until_request(w);
+            sync_worker_port(c.th, w);
             if wq_regs(w, flags(w), true, &mut r, 0, 0) {
                 break;
             }
         }
         restart(c, &r);
-        return;
+        return true;
     }
     if kevent_thread && wq_regs(w, flags(w) | kFlagKevent, true, &mut r, changes, nchanges) {
         // more events of the same kind: deliver at once
         restart(c, &r);
-        return;
+        return true;
     }
     if !kevent_thread && nchanges != 0 {
         let mut ignored = GuestRegs::default();
@@ -868,11 +861,13 @@ fn park_worker(c: &mut Ctx, changes: u64, nchanges: c_int, kevent_thread: bool, 
     }
     loop {
         park_until_request(w);
+        sync_worker_port(c.th, w);
         if wq_regs(w, flags(w), true, &mut r, 0, 0) {
             break;
         }
     }
     restart(c, &r);
+    true
 }
 
 /// A workloop has events or a thread request: make sure a thread will serve it.
@@ -935,7 +930,7 @@ pub fn kevent_request(manager: bool) {
     dispatch_worker_request(&rq);
 }
 
-fn spawn_with_nice(r: &GuestRegs, thread_port: u32, initial_nice: c_int) {
+fn spawn_with_nice(r: &GuestRegs, thread_port: ipc::ThreadPort, initial_nice: c_int) {
     let cur = current_thread();
     let sigmask = if !cur.is_null() {
         // SAFETY: cur is the calling thread's live ThreadHost block.
@@ -963,7 +958,7 @@ fn spawn_with_nice(r: &GuestRegs, thread_port: u32, initial_nice: c_int) {
 
 /// Starts a host thread that enters guest code with these registers.
 pub fn spawn(r: &GuestRegs, thread_port: u32) {
-    spawn_with_nice(r, thread_port, current_process_sched_tier().baseline_nice());
+    spawn_with_nice(r, ipc::ThreadPort::from_name(thread_port), current_process_sched_tier().baseline_nice());
 }
 
 /// bsdthread_create(func, func_arg, stack, pthread, flags)
@@ -976,10 +971,10 @@ pub fn bsdthread_create(c: &mut Ctx, a: &[u64]) -> Sys {
     }
     flags &= !0x20000000u32; // SUSPENDED
     flags |= 0x10000000; // TSD_BASE_SET
-    let port = ipc::kobject_port(mig::Kobj::kThread, 0);
+    let port = ipc::ThreadPort::create();
     let mut r = GuestRegs { pc: reg().thread_start, ..Default::default() };
     r.x[0] = a[3]; // pthread_t
-    r.x[1] = port as u64;
+    r.x[1] = port.name as u64;
     r.x[2] = a[0]; // func
     r.x[3] = a[1]; // arg
     r.x[4] = a[2]; // stack
@@ -989,7 +984,7 @@ pub fn bsdthread_create(c: &mut Ctx, a: &[u64]) -> Sys {
     // The port is in the new thread's TSD before the call returns: pthread_join reads it
     // to tell a running thread from an exited one.
     // SAFETY: a[3] is the guest's pthread_t, mapped by libpthread before the call.
-    unsafe { set_port_slot(r.x18, port) };
+    unsafe { set_port_slot(r.x18, port.name) };
     let initial_nice = nice_for_bsdthread_create(current_process_sched_tier(), raw_flags);
     spawn_with_nice(&r, port, initial_nice);
     // SAFETY: as above.
@@ -997,7 +992,7 @@ pub fn bsdthread_create(c: &mut Ctx, a: &[u64]) -> Sys {
     ilog!(
         kTrap,
         "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x",
-        port,
+        port.name,
         a[3] as libc::c_ulonglong,
         sig as libc::c_ulonglong,
         flags
@@ -1007,7 +1002,6 @@ pub fn bsdthread_create(c: &mut Ctx, a: &[u64]) -> Sys {
 
 /// bsdthread_terminate(stackaddr, size, kthport, sem)
 pub fn bsdthread_terminate(c: &mut Ctx, a: &[u64]) -> Sys {
-    let _ = c;
     if a[0] != 0 && a[1] != 0 {
         vm::deallocate(a[0], a[1]);
     }
@@ -1016,9 +1010,9 @@ pub fn bsdthread_terminate(c: &mut Ctx, a: &[u64]) -> Sys {
     }
     // The thread is gone: so is its port, and the right libpthread kept for it (a[2]) is
     // released, as XNU does here.
-    if a[2] != 0 {
-        ipc::kobject_destroy(a[2] as u32);
-        ipc::port_deallocate(a[2] as u32);
+    if !c.th.is_null() {
+        // SAFETY: the current thread block remains live until thread_retire.
+        unsafe { (*c.th).thread_port() }.terminate(a[2] as u32);
     }
     // SAFETY: plain system calls.
     unsafe {
@@ -1051,19 +1045,12 @@ pub fn workq_kernreturn(c: &mut Ctx, a: &[u64]) -> Sys {
             }
             Sys::ok(0)
         }
-        0x004 => {
-            // WQOPS_THREAD_RETURN: park; never returns to the caller
-            park_worker(c, 0, 0, false, false);
-            x01(c)
-        }
-        0x100 => {
-            // WQOPS_THREAD_WORKLOOP_RETURN(eventlist, nevents)
-            park_worker(c, a[1], a[2] as c_int, false, true);
-            x01(c)
-        }
-        0x040 => {
-            // WQOPS_THREAD_KEVENT_RETURN(eventlist, nevents)
-            park_worker(c, a[1], a[2] as c_int, true, false);
+        0x004 | 0x100 | 0x040 => {
+            // WQOPS_THREAD_{,WORKLOOP_,KEVENT_}RETURN. Plain return carries no changes.
+            let (changes, n) = if op == 0x004 { (0, 0) } else { (a[1], a[2] as c_int) };
+            if !park_worker(c, changes, n, op == 0x040, op == 0x100) {
+                return Sys::fail(darwin::EINVAL_);
+            }
             x01(c)
         }
         // QUEUE_NEWSPISUPP, SET_EVENT_MANAGER_PRIORITY, SETUP_DISPATCH

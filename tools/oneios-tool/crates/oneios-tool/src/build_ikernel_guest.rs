@@ -8,10 +8,12 @@
 //! - `audio`: CoreAudio server plug-in (`arm64e`, iOS 27.0) -> `guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/`
 //! - `camera`: capture provider dylib (`arm64e`, iOS 16.0) -> `guest/System/Library/MediaCapture/ISP.mediacapture`
 //! - `clipboard`: foreground UIKit helper (`arm64`, iOS 15.0) -> `guest/usr/local/share/idroid/clip/Payload/Clip.app/`
-//! - `dns`: DNS bridge daemon (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-dns`
+//! - `dns`: UDP/configd bridge (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-dns`.
+//!   Explicit `--fwprep-ref` keeps the upstream Mach listener required by Go fwprep.
 //! - `oneios-app`: OneiOS Companion App (`arm64e`, iOS 27.0, entitled) -> `guest/Applications/OneiOS.app/`
 //! - `installer`: app installer daemon (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-installd`
-//! - `tests`: `tests/guest/*.{c,m}` -> `guest/usr/local/bin/<name>` and `tests/abi/*.c` -> `guest/usr/local/bin/abi-<name>`
+//! - `tests`: `tests/guest/*.{c,m}`, `aiocheck` and `clockcheck` -> `guest/usr/local/bin/<name>`,
+//!   `tests/abi/*.c` -> `guest/usr/local/bin/abi-<name>`
 //!
 //! Build artifacts and SHA-256 input stamps are cached under `out/ikernel-cache/guest` and shared
 //! across runs; independent targets compile and sign in parallel up to `--jobs` (all CPUs by default).
@@ -27,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-const DEFAULT_PARTS: [GuestPart; 9] = [
+const DEFAULT_PARTS: [GuestPart; 10] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
@@ -37,6 +39,7 @@ const DEFAULT_PARTS: [GuestPart; 9] = [
     GuestPart::OneiosApp,
     GuestPart::Installer,
     GuestPart::Tests,
+    GuestPart::Netbench,
 ];
 
 const SHADER_TESTS: [&str; 4] = ["metaltri", "metalsurf", "metalblur", "metalfetch"];
@@ -110,10 +113,10 @@ fn replace_once(src: &str, needle: &str, replacement: &str, label: &str) -> Resu
     let mut parts = src.splitn(2, needle);
     let head = parts.next().unwrap();
     let Some(tail) = parts.next() else {
-        return Err(format!("camera provider patch failed: missing anchor '{label}'"));
+        return Err(format!("guest source patch failed: missing anchor '{label}'"));
     };
     if tail.contains(needle) {
-        return Err(format!("camera provider patch failed: ambiguous anchor '{label}'"));
+        return Err(format!("guest source patch failed: ambiguous anchor '{label}'"));
     }
     let mut out = String::with_capacity(head.len() + replacement.len() + tail.len());
     out.push_str(head);
@@ -127,8 +130,7 @@ fn replace_once(src: &str, needle: &str, replacement: &str, label: &str) -> Resu
 /// 1. Resolves `CMCapture.framework/<TARGET>/AVCaptureSession.plist` dynamically (`V54` on iPhone18,2, `D27`, etc.);
 /// 2. Suppresses ANE-only SmartStyle/TextureStyle hooks AND boot-time Metal compute-pipeline prewarming
 ///    (`CMImagingShadersPrecompilation`, `PTEffect`, `CNUShaderPrewarm`, `CMIDemosaicStage`, `BWCoreImageFilterRenderer`,
-///    `FigMetalContext`, etc.) so `cameracaptured` stays idle at boot (0% GPU burn, no `StyleEngine::Apply` or
-///    `H13FastPostDemosaicProc::postDemosaicProcStage_dotFix` refusals);
+///    `FigMetalContext`, etc.). Other prewarm paths still run on 24B156, including H13 dotFix.
 /// 3. Supplies iOS 27 `ModuleInfo`, `WhiteBalanceGain`, `DeviceMethods` v3 (`request_streams`/`relinquish_streams`),
 ///    multi-lens stream creation (Wide, Front, Ultrawide, Telephoto), and full camera control (`SetProperty` ->
 ///    extended `[opcode >= 0x10, len, payload]` packets over `camera.sock` for AF/AE/Bias/ISO/Duration/Zoom/Flash/Torch).
@@ -168,6 +170,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "#define ONEIOS_OP_SET_SIZE 0x22u\n",
             "#include <objc/message.h>\n",
             "#include <pthread.h>\n",
+            "static NSString *const oneiosSecondaryConfig = @\"SynchronizedStreamsSecondaryStreamConfiguration\";\n",
             "struct StreamState;\n",
             "static pthread_mutex_t g_oneios_active_lock = PTHREAD_MUTEX_INITIALIZER;\n",
             "static struct StreamState *g_oneios_active_stream = NULL;\n",
@@ -596,6 +599,18 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         concat!(
             "  int prevW = state->width > 1920 ? 1920 : state->width;\n",
             "  int prevH = state->height > 1080 ? 1080 : state->height;\n",
+            "  // BWFigVideoCaptureStream.m:543 reads each active port before the group has a primary.\n",
+            "  // All rear ports share the same cadence. Only the selected lens feeds the NV12 socket.\n",
+            "  if (!state->front && [oneiosSecondaryConfig isEqualToString:(NSString *)k]) {\n",
+            "    pthread_mutex_lock(&state->lock);\n",
+            "    NSDictionary *config = [state->properties[oneiosSecondaryConfig] retain];\n",
+            "    pthread_mutex_unlock(&state->lock);\n",
+            "    *out = config ? (CFTypeRef)config : CFRetain((CFTypeRef)@{\n",
+            "      @\"PrimaryToSecondaryFrameRateRatio\": @1, @\"FrameSkippingEnabled\": @0,\n",
+            "      @\"StreamingOutputsEnabled\": @NO, @\"TimeMachineEnabled\": @NO\n",
+            "    });\n",
+            "    return 0;\n",
+            "  }\n",
             "  if (oneios_focus_position_key(k)) {\n",
             "    pthread_mutex_lock(&state->lock);\n",
             "    bool hasPosition = state->hasFocusPosition;\n",
@@ -698,6 +713,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         &out,
         "    props[@\"SupportedFormatsArray\"] = [NSDictionary dictionary];",
         concat!(
+            "    if (!state->front) props[oneiosSecondaryConfig] =\n",
+            "        @{@\"PropertyType\": @\"Collection\", @\"ReadWriteStatus\": @\"ReadWrite\"};\n",
             "    for (NSString *ctrlName in @[\n",
             "             @\"AutoFocusNow\", @\"ContinuousAutoFocusNow\", @\"FocusNow\", @\"LockAFNow\",\n",
             "             @\"AFWindowParams\", @\"FocusPointOfInterest\", @\"FocusPosition\", @\"LensPosition\",\n",
@@ -730,6 +747,16 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    return [(NSNumber *)v intValue] == 0 ? 0 : -12784;\n",
             "  }\n",
             "  struct StreamState *state = CMBaseObjectGetDerivedStorage(o);\n",
+            "  if (!state->front && [oneiosSecondaryConfig isEqualToString:(NSString *)k]) {\n",
+            "    // setMasterStream:allStreams: can write the per-port dictionary directly.\n",
+            "    if ((id)v == [NSNull null]) v = NULL;\n",
+            "    if (v) {\n",
+            "      if (![(id)v isKindOfClass:[NSDictionary class]]) return -12780;\n",
+            "      id ratio = ((NSDictionary *)v)[@\"PrimaryToSecondaryFrameRateRatio\"];\n",
+            "      if (![ratio isKindOfClass:[NSNumber class]] || [ratio intValue] < 1) return -12780;\n",
+            "      v = (CFTypeRef)[[(id)v copy] autorelease];\n",
+            "    }\n",
+            "  }\n",
             "  if (CFEqual(k, CFSTR(\"TorchLevel\"))) {\n",
             "    int err = torch_set_level(state, v);\n",
             "    double tl = 0.0;\n",
@@ -1072,12 +1099,17 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      NSDictionary *ro = @{@\"PropertyType\": @\"Collection\", @\"ReadWriteStatus\": @\"ReadOnly\"};\n",
             "      NSDictionary *rw = @{@\"PropertyType\": @\"Collection\", @\"ReadWriteStatus\": @\"ReadWrite\"};\n",
             "      value = @{\n",
-            "        @\"SupportedStreams\": ro, @\"ActiveStreams\": rw,\n",
+            "        @\"SupportedStreams\": ro, @\"ActiveStreams\": rw, @\"Extrinsics\": ro,\n",
             "        @\"SynchronizationPrimaryStream\": rw, @\"BaseZoomFactorsByPortType\": ro,\n",
             "        @\"PrimaryStreamConfigurationSupportedKeys\": ro, @\"PrimaryStreamConfiguration\": rw\n",
             "      };\n",
             "    } else if (CFEqual(k, CFSTR(\"SupportedStreams\"))) {\n",
             "      value = (id)sg->streams;\n",
+            "    } else if (CFEqual(k, CFSTR(\"Extrinsics\"))) {\n",
+            "      // Without per-stream CameraViewMatrix, 24B156 reads this port-pair map before\n",
+            "      // starting the rear group. An unlisted key fails in BW with -12787. The HAL\n",
+            "      // bridge supplies no calibrated pairs, so leave the relative poses unknown.\n",
+            "      value = @{};\n",
             "    } else if (CFEqual(k, CFSTR(\"ActiveStreams\"))) {\n",
             "      value = sg->props[@\"ActiveStreams\"] ?: @[];\n",
             "    } else if (CFEqual(k, CFSTR(\"SynchronizationPrimaryStream\"))) {\n",
@@ -1102,6 +1134,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "static int sync_group_set(CFTypeRef o, CFStringRef k, CFTypeRef v) {\n",
             "  struct SyncGroupState *sg = CMBaseObjectGetDerivedStorage(o);\n",
             "  if (!sg || !k) return -12780;\n",
+            "  if (CFEqual(k, CFSTR(\"Extrinsics\"))) return -12782;\n",
             "  NSArray *members = (NSArray *)sg->streams;\n",
             "  BOOL config = CFEqual(k, CFSTR(\"PrimaryStreamConfiguration\"));\n",
             "  BOOL sync = CFEqual(k, CFSTR(\"SynchronizationPrimaryStream\"));\n",
@@ -1421,6 +1454,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  if (patched > 0)\n",
             "    fprintf(stderr, \"camera-provider disabled boot Metal shader prewarming (%u hooks)\\n\", patched);\n",
             "}\n",
+            include_str!("../../../../../userland/ikernel-camera/still_ports.inc"),
+            "\n",
             "typedef int (*oneios_set_bias_fn)(id, SEL, float, int);\n",
             "typedef int (*oneios_set_ae_auto_fn)(id, SEL, CGRect, BOOL);\n",
             "typedef int (*oneios_set_ae_lock_fn)(id, SEL);\n",
@@ -1604,6 +1639,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  return g_orig_set_zoom ? g_orig_set_zoom(self, _cmd, zoom, cont) : 0;\n",
             "}\n",
             "static void oneios_install_camera_control_hooks(void) {\n",
+            "  oneios_install_still_sink();\n",
             "  static bool installed = false;\n",
             "  if (installed) return;\n",
             "  Class cls = objc_getClass(\"BWFigVideoCaptureDevice\");\n",
@@ -1895,6 +1931,192 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
     Ok(out)
 }
 
+// The HAL hands WriteMix the native, packed stream. A zero-length SOCK_SEQPACKET
+// record looks like EOF to the reader. Only EINTR permits a retry without risking
+// duplicate PCM, and the real-time callback must never wait for space.
+fn patch_audio_driver(source: &str) -> Result<String> {
+    let source = replace_once(
+        source,
+        "static int gSpeaker = -1;",
+        r#"static bool speaker_record(int fd, const void *data, size_t size) {
+  if (!data || !size || fd < 0) return false;
+  ssize_t n = write(fd, data, size);
+  if (n < 0 && errno == EINTR) n = write(fd, data, size);
+  return n == (ssize_t)size;
+}
+static int gSpeaker = -1;"#,
+        "speaker descriptor",
+    )?;
+    let source = replace_once(
+        &source,
+        "if (gSpeaker >= 0) write(gSpeaker, format, sizeof format);",
+        "if (gSpeaker >= 0 && !speaker_record(gSpeaker, format, sizeof format)) { close(gSpeaker); gSpeaker = -1; }",
+        "speaker IDAU",
+    )?;
+    let source = replace_once(
+        &source,
+        "if (gSpeaker >= 0) write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);",
+        "speaker_record(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);",
+        "speaker WriteMix",
+    )?;
+    let source = replace_once(
+        &source,
+        "f->mBitsPerChannel == own->mBitsPerChannel;",
+        r#"f->mBitsPerChannel == own->mBitsPerChannel &&
+                  (object != kObjStream || (f->mBytesPerFrame == own->mBytesPerFrame &&
+                                            f->mFramesPerPacket == own->mFramesPerPacket &&
+                                            f->mBytesPerPacket == own->mBytesPerPacket));"#,
+        "speaker packed PCM stride",
+    )?;
+    // CoreAudio uses the seed to detect a new timeline. Like the hosted engine,
+    // each device starts a generation only on the transition from zero clients.
+    let source = replace_once(
+        &source,
+        "static Float64 gHostTicksPerFrame;",
+        r#"static Float64 gHostTicksPerFrame;
+static UInt64 gClockSeed[kDeviceCount];        // guarded by gLock
+static UInt64 gStoppedHostTime[kDeviceCount];  // final client's stop, guarded by gLock"#,
+        "audio clock state",
+    )?;
+    let source = replace_once(
+        &source,
+        "gAnchorHostTime[i] = mach_absolute_time();",
+        "gAnchorHostTime[i] = mach_absolute_time();\n    ++gClockSeed[i];",
+        "audio clock start",
+    )?;
+    // A timestamp requested while stopped covers the last complete period at
+    // StopIO, including periods that elapsed after the final active query.
+    let source = replace_once(
+        &source,
+        "if (gIOClients[i]) --gIOClients[i];",
+        "if (gIOClients[i] && --gIOClients[i] == 0) gStoppedHostTime[i] = mach_absolute_time();",
+        "audio clock stop",
+    )?;
+    let source = replace_once(
+        &source,
+        "UInt64 now = mach_absolute_time();",
+        "UInt64 now = gIOClients[i] ? mach_absolute_time() : gStoppedHostTime[i];",
+        "audio clock observation",
+    )?;
+    replace_once(&source, "*outSeed = 1;", "*outSeed = gClockSeed[i];", "audio clock seed")
+}
+
+// Keep the pinned helper's UDP server and lease reader. Only stock mDNSResponder
+// can serve the full scoped DNS-SD API, including results from its multicast cache.
+fn patch_dns_bridge(src: &str) -> Result<String> {
+    let (headers, body) = src.split_once("#include <xpc/xpc.h>").ok_or("missing DNS XPC header")?;
+    let (listener, udp) = body.split_once("enum { kDnsHeader").ok_or("missing DNS UDP implementation")?;
+    if !listener.contains("\"com.apple.dnssd.service\"") || !udp.contains("\"net.idroid.resolve4\"") {
+        return Err("unexpected iDroid DNS transports".into());
+    }
+    let (udp, publisher) = udp.split_once("// Sets en0's service (lease)").ok_or("missing DNS service publisher")?;
+    if !publisher.contains("static void publish_service(void) {") || !publisher.contains("still_published(store)") {
+        return Err("unexpected iDroid DNS publisher".into());
+    }
+    // Drop the obsolete two-transport description while retaining the license and includes.
+    let headers = match headers.split_once("// iOS's name lookups") {
+        Some((license, description)) => {
+            let (_, includes) = description.split_once("#include").ok_or("missing DNS includes")?;
+            format!("{license}#include{includes}")
+        }
+        None => headers.to_owned(),
+    };
+    let mut out = format!(
+        r#"{headers}#include <strings.h>
+
+static int serve_queries(void);
+static void publish_service(void);
+int main(void) {{
+  if (!serve_queries()) return 1;
+  publish_service();
+  dispatch_main();
+}}
+
+enum {{ kDnsHeader{udp}"#
+    );
+    out = replace_once(&out, "dev.idroid.dns.udp", oneios_phone::ikernel::DNS_UDP_MARKER, "UDP-only bridge marker")?;
+    // reply() has validated label boundaries and appended the root dot. Refuse
+    // accidental unicast .local questions, preserving the question and transaction ID.
+    out = replace_once(
+        &out,
+        "if (!rcode && type == 1 && qclass == 1 && name_len) {",
+        r#"if (!rcode && name_len >= 6 && (name_len == 6 || name[name_len - 7] == '.') &&
+      !strncasecmp(name + name_len - 6, "local.", 6)) {
+    out[3] |= 5;  // REFUSED
+  } else if (!rcode && type == 1 && qclass == 1 && name_len) {"#,
+        "local DNS boundary",
+    )?;
+    // A successful empty address list is NODATA. A failed sysctl (including
+    // upstream exhaustion) must not turn into a negative answer for that name.
+    out = replace_once(
+        &out,
+        r#"if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) size = 0;"#,
+        r#"if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) {
+      out[3] |= 2;  // SERVFAIL
+      size = 0;
+    }"#,
+        "DNS lookup failure",
+    )?;
+    // Keep cellular fallback and the pinned PF_ROUTE lookup. The bridge below
+    // binds Wi-Fi to configd's configured en0 service whenever available.
+    out = replace_once(
+        &out,
+        "struct in_addr addr, mask, router;",
+        "struct in_addr addr, mask, router;\n  int cellular;",
+        "DNS lease",
+    )?;
+    out = replace_once(
+        &out,
+        r#"    if (strcmp(i->ifa_name, "en0") || !i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+    lease->addr = ((struct sockaddr_in*)i->ifa_addr)->sin_addr;
+    if (i->ifa_netmask) lease->mask = ((struct sockaddr_in*)i->ifa_netmask)->sin_addr;
+    break;"#,
+        r#"    if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !i->ifa_name) continue;
+    int cell = !strcmp(i->ifa_name, "pdp_ip0");
+    if (!cell && strcmp(i->ifa_name, "en0")) continue;
+    struct in_addr ip = ((struct sockaddr_in*)i->ifa_addr)->sin_addr;
+    uint32_t v4 = ntohl(ip.s_addr);
+    if (!v4 || (v4 >> 24) == 127 || (v4 >> 16) == 0xa9fe || (v4 >> 28) >= 14) continue;
+    lease->cellular = cell;
+    lease->addr = ip;
+    lease->mask = i->ifa_netmask ? ((struct sockaddr_in*)i->ifa_netmask)->sin_addr : (struct in_addr){0};
+    if (!cell) break;"#,
+        "DNS interface selection",
+    )?;
+    out = replace_once(
+        &out,
+        r#"if_nametoindex("en0")"#,
+        r#"if_nametoindex(lease->cellular ? "pdp_ip0" : "en0")"#,
+        "DNS gateway",
+    )?;
+    out.push_str(include_str!("../../../../../userland/ikernel-dns/lease.inc"));
+    Ok(out)
+}
+
+fn prepare_dns_bridge(cache: &Path, src: &Path) -> Result<PathBuf> {
+    let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let patched = patch_dns_bridge(&raw)?;
+    let dir = cache.join("guest/dns");
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dst = dir.join("idroid-dns.c");
+    if fs::read_to_string(&dst).ok().as_deref() != Some(&patched) {
+        fs::write(&dst, patched).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
+    Ok(dst)
+}
+
+fn prepare_audio_driver(cache: &Path, src: &Path) -> Result<PathBuf> {
+    let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let patched = patch_audio_driver(&raw)?;
+    let dir = cache.join("guest/audio");
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dst = dir.join("idroid_audio.c");
+    if fs::read_to_string(&dst).ok().as_deref() != Some(&patched) {
+        fs::write(&dst, patched).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
+    Ok(dst)
+}
+
 fn prepare_camera_provider(cache: &Path, src: &Path) -> Result<PathBuf> {
     let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
     let patched = patch_camera_provider(&raw)?;
@@ -1931,6 +2153,7 @@ pub(crate) fn plan_units(
     parts: &[GuestPart],
     ios_min: &str,
     metallib: Option<&Path>,
+    fwprep_ref: bool,
 ) -> Result<(Vec<GuestUnit>, Vec<String>)> {
     let mut units = Vec::new();
     let mut skipped = Vec::new();
@@ -1940,14 +2163,15 @@ pub(crate) fn plan_units(
         match part {
             GuestPart::Audio => {
                 let src = require_file(&idroid_src.join("guest/audio/idroid_audio.c"))?;
+                let driver = prepare_audio_driver(cache, &src)?;
                 let plist = require_file(&idroid_src.join("guest/audio/Info.plist"))?;
                 let plist_text = fs::read_to_string(&plist).map_err(|e| format!("{}: {e}", plist.display()))?;
                 let sign_id = parse_bundle_id(&plist_text, "dev.idroid.audio");
                 units.push(GuestUnit {
                     cache_key: "audio".into(),
                     label: "iDroidAudio.driver".into(),
-                    sources: vec![src],
-                    extra_inputs: vec![plist.clone()],
+                    sources: vec![driver],
+                    extra_inputs: vec![src, plist.clone()],
                     entitlements: None,
                     plist_copy: Some((
                         plist,
@@ -2047,12 +2271,19 @@ pub(crate) fn plan_units(
             }
             GuestPart::Dns => {
                 let src = require_file(&idroid_src.join("guest/dns/idroid-dns.c"))?;
-                let ent = require_file(&idroid_src.join("guest/dns/idroid-dns.entitlements"))?;
+                let ent = if fwprep_ref {
+                    require_file(&idroid_src.join("guest/dns/idroid-dns.entitlements"))?
+                } else {
+                    require_file(&repo_root.join("userland/ikernel-dns/entitlements.plist"))?
+                };
+                // The pinned Go reference still assigns the Mach service to this binary.
+                let (bridge, extra_inputs) =
+                    if fwprep_ref { (src, Vec::new()) } else { (prepare_dns_bridge(cache, &src)?, vec![src]) };
                 units.push(GuestUnit {
                     cache_key: "dns".into(),
                     label: "idroid-dns".into(),
-                    sources: vec![src],
-                    extra_inputs: Vec::new(),
+                    sources: vec![bridge],
+                    extra_inputs,
                     entitlements: Some(ent),
                     plist_copy: None,
                     dest_rel: PathBuf::from("guest/usr/libexec/idroid-dns"),
@@ -2098,6 +2329,23 @@ pub(crate) fn plan_units(
                     sign_id: "com.apple.gpsd".into(),
                 });
             }
+            GuestPart::Netbench => {
+                units.push(GuestUnit {
+                    cache_key: "netbench".into(),
+                    label: "iOS loopback TCP benchmark".into(),
+                    sources: vec![require_file(&repo_root.join("runtime/ikernel/tests/netbench.c"))?],
+                    extra_inputs: vec![],
+                    entitlements: None,
+                    plist_copy: None,
+                    // Never include diagnostic binaries in the prepared root or shipping runtime.
+                    dest_rel: PathBuf::from("bench/netbench-ios"),
+                    expected_arch: "arm64e",
+                    min_ios: ios_min.to_owned(),
+                    target: target27.clone(),
+                    flags: ["-O2", "-Wall", "-Wextra"].into_iter().map(str::to_owned).collect(),
+                    sign_id: "org.oneios.netbench".into(),
+                });
+            }
             GuestPart::UltraIsland => {
                 let dir = repo_root.join("userland/ultra-island");
                 units.push(GuestUnit {
@@ -2107,7 +2355,10 @@ pub(crate) fn plan_units(
                         require_file(&dir.join("ultra_island_geometry.c"))?,
                         require_file(&dir.join("UltraIslandTweak.m"))?,
                     ],
-                    extra_inputs: vec![require_file(&dir.join("ultra_island_geometry.h"))?],
+                    extra_inputs: vec![
+                        require_file(&dir.join("ultra_island_geometry.h"))?,
+                        require_file(&dir.join("ultra_island_targets.h"))?,
+                    ],
                     entitlements: None,
                     plist_copy: None,
                     dest_rel: PathBuf::from("guest/usr/local/lib/liboneios-ultra-island.dylib"),
@@ -2206,12 +2457,46 @@ pub(crate) fn plan_units(
                 });
             }
             GuestPart::Tests => {
+                units.push(GuestUnit {
+                    cache_key: "test-aiocheck".into(),
+                    label: "native asynchronous file I/O check".into(),
+                    sources: vec![require_file(&repo_root.join("runtime/ikernel/tests/aiocheck.c"))?],
+                    extra_inputs: vec![],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: PathBuf::from("guest/usr/local/bin/aiocheck"),
+                    expected_arch: "arm64e",
+                    min_ios: ios_min.to_owned(),
+                    target: target27.clone(),
+                    flags: ["-O2", "-Wall", "-Wextra"].into_iter().map(str::to_owned).collect(),
+                    sign_id: "aiocheck".into(),
+                });
+                units.push(GuestUnit {
+                    cache_key: "test-clockcheck".into(),
+                    label: "native Mach and TimeSync clock check".into(),
+                    sources: vec![require_file(&repo_root.join("runtime/ikernel/tests/clockcheck.c"))?],
+                    extra_inputs: vec![],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: PathBuf::from("guest/usr/local/bin/clockcheck"),
+                    expected_arch: "arm64e",
+                    min_ios: ios_min.to_owned(),
+                    target: target27.clone(),
+                    flags: ["-O2", "-Wall", "-Wextra", "-framework", "CoreFoundation", "-framework", "IOKit"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    sign_id: "clockcheck".into(),
+                });
                 for src in sorted_sources(&idroid_src.join("tests/guest"), &["c", "m"])? {
                     let name = src
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .ok_or_else(|| format!("non-UTF-8 test source {}", src.display()))?
                         .to_owned();
+                    if matches!(name.as_str(), "clockcheck" | "aiocheck") {
+                        return Err(format!("upstream {name} conflicts with the native guest test"));
+                    }
                     let Some(extra) = test_extra_flags(&name, metallib) else {
                         skipped.push(name);
                         continue;
@@ -2224,6 +2509,26 @@ pub(crate) fn plan_units(
                     flags.extend(extra);
                     flags.push("-lsqlite3".into());
                     let mut extra_inputs = Vec::new();
+                    if name == "bootfixes" {
+                        // The iOS 27 libSystem stubs export both calls. SDK 26.5 lacks the
+                        // declarations and Darwin 27's O_CLOFORK (also in iDroid kernel/darwin.h).
+                        const DECLS: &str = r#"#include <fcntl.h>
+#include <unistd.h>
+#ifndef O_CLOFORK
+#define O_CLOFORK 0x08000000
+extern int pipe2(int [2], int);
+extern int dup3(int, int, int);
+#endif
+"#;
+                        let dir = cache.join("guest/include");
+                        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                        let header = dir.join("bootfixes_sdk.h");
+                        if fs::read_to_string(&header).ok().as_deref() != Some(DECLS) {
+                            fs::write(&header, DECLS).map_err(|e| format!("{}: {e}", header.display()))?;
+                        }
+                        flags.extend(["-include".into(), header.display().to_string()]);
+                        extra_inputs.push(header);
+                    }
                     if name == "installtxn" {
                         for rel in ["guest/installer/install_transaction.h", "guest/installer/install_registration.h"] {
                             let h = idroid_src.join(rel);
@@ -2595,10 +2900,33 @@ fn write_png_atomic(destination: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(&tmp, destination).map_err(|e| format!("{} -> {}: {e}", tmp.display(), destination.display()))
 }
 
+fn android_netbench(ctx: &Ctx, unit: &GuestUnit) -> Result<PathBuf> {
+    let (ndk, tools) = crate::build_runtime::android_ndk().map_err(|e| e.to_string())?;
+    let cc = tools.join("aarch64-linux-android30-clang");
+    let stamp = unit_stamp(unit, &ndk, &tools, "netbench-android30-static-v1")?;
+    let dir = ctx.cache.join("guest/android").join(stamp);
+    let cached = dir.join("netbench");
+    let dest = ctx.out.join("bench/netbench-android");
+    if cached.is_file() && crate::build_ikernel::stage(&cached, &dest).is_ok() {
+        return Ok(dest);
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let tmp = dir.join(format!("netbench.{}.tmp", std::process::id()));
+    let mut cmd = Command::new(cc);
+    cmd.args(&unit.flags).args(["-std=c11", "-static"]).args(&unit.sources).arg("-o").arg(&tmp);
+    let result = logged(&mut cmd, &ctx.cache.join("logs/netbench-android.log"), "build Android TCP benchmark", |_| {})
+        .and_then(|()| crate::build_ikernel::stage(&tmp, &cached));
+    let _ = fs::remove_file(&tmp);
+    result?;
+    crate::build_ikernel::stage(&cached, &dest)?;
+    Ok(dest)
+}
+
 pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     let parts = resolve_parts(&ctx.guest_parts);
-    let needs_idroid =
-        parts.iter().any(|p| !matches!(p, GuestPart::Gpsd | GuestPart::UltraIsland | GuestPart::OneiosApp));
+    let needs_idroid = parts
+        .iter()
+        .any(|p| !matches!(p, GuestPart::Gpsd | GuestPart::UltraIsland | GuestPart::OneiosApp | GuestPart::Netbench));
     let idroid_src = if needs_idroid { ctx.source()? } else { ctx.root.clone() };
     let clang = ctx.root.join("scripts/ios/ios-clang");
     if !oneios_ios::is_executable(&clang) {
@@ -2610,7 +2938,8 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
 
     let metallib = if parts.contains(&GuestPart::Tests) { resolve_metallib(ctx, &idroid_src, &ios_min)? } else { None };
 
-    let (units, skipped) = plan_units(&ctx.root, &idroid_src, &ctx.cache, &parts, &ios_min, metallib.as_deref())?;
+    let (units, skipped) =
+        plan_units(&ctx.root, &idroid_src, &ctx.cache, &parts, &ios_min, metallib.as_deref(), ctx.fwprep_ref)?;
     if !skipped.is_empty() {
         eprintln!(
             "build ikernel: guest: skipping {} (Metal shader compilation needs macOS Xcode or IOS_METALLIB=FILE)",
@@ -2624,7 +2953,14 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     let indexed: Vec<(usize, &GuestUnit)> = units.iter().enumerate().collect();
 
     let status = run_parallel(&indexed, ctx.jobs, |(idx, unit)| {
-        let built = build_unit(ctx, &ios, &clang, &allocate, unit)?;
+        let mut built = build_unit(ctx, &ios, &clang, &allocate, unit)?;
+        if unit.cache_key == "netbench" {
+            if ctx.guest_parts.is_empty() && crate::build_runtime::android_ndk().is_err() {
+                eprintln!("build ikernel: guest: skipping Android netbench peer (no Android NDK)");
+            } else {
+                built.push(android_netbench(ctx, unit)?);
+            }
+        }
         *results[*idx].lock().unwrap() = Some(built);
         progress.add(1);
         Ok(())
@@ -2647,9 +2983,179 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
 mod tests {
     use super::*;
 
+    const AUDIO_FIXTURE: &str = r#"
+static int gSpeaker = -1;
+static void start(void) {
+  const uint32_t format[4] = {0x55414449, 48000, 2, 16};
+  if (gSpeaker >= 0) write(gSpeaker, format, sizeof format);
+}
+static void mix(const void *mainBuffer, unsigned frames) {
+  if (gSpeaker >= 0) write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);
+}
+static bool accepts(const Format *f, const Format *own, int object) {
+  return f->mBitsPerChannel == own->mBitsPerChannel;
+}
+static UInt32 gIOClients[kDeviceCount];
+static UInt64 gAnchorHostTime[kDeviceCount], gPeriods[kDeviceCount];
+static Float64 gHostTicksPerFrame;
+static void start_clock(int i) {
+  if (gIOClients[i]++ == 0) {
+    gPeriods[i] = 0;
+    gAnchorHostTime[i] = mach_absolute_time();
+  }
+}
+static void stop_clock(int i) {
+  if (gIOClients[i]) --gIOClients[i];
+}
+static void stamp(int i, Float64 *outSampleTime, UInt64 *outHostTime, UInt64 *outSeed) {
+  const Float64 ticks_per_period = gHostTicksPerFrame * kPeriodFrames;
+  UInt64 now = mach_absolute_time();
+  if (gAnchorHostTime[i] && ticks_per_period > 0 && now > gAnchorHostTime[i]) {
+    UInt64 periods = (UInt64)((now - gAnchorHostTime[i]) / ticks_per_period);
+    if (periods > gPeriods[i]) gPeriods[i] = periods;
+  }
+  *outSampleTime = (Float64)(gPeriods[i] * kPeriodFrames);
+  *outHostTime = gAnchorHostTime[i] + (UInt64)(gPeriods[i] * ticks_per_period);
+  *outSeed = 1;
+}
+"#;
+
+    const DNS_FIXTURE: &str = r#"#include <xpc/xpc.h>
+int main(void) { mach_listener("com.apple.dnssd.service"); }
+enum { kDnsHeader = 12 };
+static int answer(const char *name, size_t name_len, int type, int qclass, int rcode) {
+  unsigned char out[4] = {0, 0, 0, 0x80};
+  if (!rcode && type == 1 && qclass == 1 && name_len) {
+    uint32_t addresses[16];
+    size_t size = sizeof addresses;
+    if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) size = 0;
+    if (size) return -(int)(size / 4);
+  }
+  assert(out[3] & 0x80);
+  return out[3] & 15;
+}
+static const char *queue = "dev.idroid.dns.udp";
+struct Lease { struct in_addr addr, mask, router; };
+static void choose(struct Lease *lease, struct ifaddrs *list) {
+  for (struct ifaddrs* i = list; i; i = i->ifa_next) {
+    if (strcmp(i->ifa_name, "en0") || !i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+    lease->addr = ((struct sockaddr_in*)i->ifa_addr)->sin_addr;
+    if (i->ifa_netmask) lease->mask = ((struct sockaddr_in*)i->ifa_netmask)->sin_addr;
+    break;
+  }
+}
+// if_nametoindex("en0")
+// Sets en0's service (lease)
+static void publish_service(void) { still_published(store); }
+"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn dns_bridge_keeps_unicast_and_never_forwards_local_names() {
+        let patched = patch_dns_bridge(DNS_FIXTURE).unwrap();
+        assert!(!patched.contains("com.apple.dnssd.service"));
+        assert!(patched.contains(oneios_phone::ikernel::DNS_UDP_MARKER));
+        assert!(patched.contains(r#"if_nametoindex(lease->cellular ? "pdp_ip0" : "en0")"#));
+        assert!(patched.contains(r#"lease->cellular ? CFSTR("pdp_ip0") : CFSTR("en0")"#));
+        assert!(!patched.contains("still_published(store)"));
+        assert!(patch_dns_bridge(&DNS_FIXTURE.replace("still_published(store)", "")).is_err());
+        assert!(patch_dns_bridge(&DNS_FIXTURE.replace("type == 1", "type == 2")).is_err());
+        assert!(patch_dns_bridge(&DNS_FIXTURE.replace("size = 0;", "size = 4;")).is_err());
+        let source = [
+            r#"#include <assert.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#include <string.h>
+#include <strings.h>
+static int calls, fail;
+static size_t count;
+#define sysctlbyname fixture_sysctl
+static int fixture_sysctl(const char *oid, uint32_t *out, size_t *size, const char *name, size_t name_len) {
+  assert(!strcmp(oid, "net.idroid.resolve4"));
+  assert(!strcmp(name, "notlocal.") || !strcmp(name, "local.example."));
+  assert(name_len == strlen(name) && *size >= count * 4);
+  ++calls;
+  if (fail) return -1;
+  *size = count * 4;
+  memset(out, 0, *size);
+  return 0;
+}
+"#,
+            &patched[patched.find("enum { kDnsHeader").unwrap()..patched.find("// if_nametoindex").unwrap()],
+            r#"
+#define query(name, type) answer(name, sizeof(name) - 1, type, 1, 0)
+int main(void) {
+  assert(query("local.", 1) == 5);
+  assert(query("tv.LoCaL.", 1) == 5);
+  assert(query("_airplay._tcp.local.", 33) == 5);
+  assert(query("example.", 28) == 0 && !calls);
+  fail = 1;
+  assert(query("notlocal.", 1) == 2 && calls == 1);
+  fail = 0;
+  assert(query("notlocal.", 1) == 0 && calls == 2);
+  count = 2;
+  assert(query("notlocal.", 1) == -2 && query("local.example.", 1) == -2 && calls == 4);
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0xc0000201)};
+  struct ifaddrs wifi = {.ifa_name = "en0", .ifa_addr = (struct sockaddr *)&a};
+  struct ifaddrs cell = {.ifa_name = "pdp_ip0", .ifa_addr = (struct sockaddr *)&a};
+  struct Lease lease = {0};
+  choose(&lease, NULL);
+  assert(!lease.addr.s_addr);
+  choose(&lease, &cell);
+  assert(lease.addr.s_addr && lease.cellular);
+  cell.ifa_next = &wifi;
+  choose(&lease, &cell);
+  assert(lease.addr.s_addr && !lease.cellular);
+  a.sin_addr.s_addr = htonl(0xa9fe0102);
+  lease = (struct Lease){0};
+  choose(&lease, &wifi);
+  assert(!lease.addr.s_addr);
+  return 0;
+}
+"#,
+        ]
+        .concat();
+        let dir = std::env::temp_dir().join(format!("oneios-dns-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("test.c");
+        let bin = dir.join("test");
+        fs::write(&src, source).unwrap();
+        assert!(Command::new("cc").arg(&src).arg("-o").arg(&bin).status().unwrap().success());
+        assert!(Command::new(bin).status().unwrap().success());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn dns_bridge_reconciles_configured_en0_lease_with_core_foundation() {
+        // SystemConfiguration isn't available on Linux. Test the real CF dictionary
+        // changes on macOS and with Swift's CoreFoundation when present on Linux.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-dns");
+        let bin = std::env::temp_dir().join(format!("oneios-dns-lease-test-{}", std::process::id()));
+        let mut cc = Command::new("clang");
+        cc.current_dir(dir).args(["-fblocks", "-Wall", "-Wextra", "-Werror", "test_lease.c", "-o"]).arg(&bin);
+        if cfg!(target_os = "macos") {
+            cc.args(["-framework", "CoreFoundation"]);
+        } else {
+            let Ok(swift) = Command::new("swiftc").arg("-print-target-info").output() else {
+                eprintln!("Skipping the CoreFoundation fixture because swiftc is unavailable");
+                return;
+            };
+            let info: serde_json::Value = serde_json::from_slice(&swift.stdout).unwrap();
+            let include = Path::new(info["paths"]["runtimeResourcePath"].as_str().unwrap());
+            let lib = include.join("linux");
+            cc.arg("-isystem").arg(include).arg("-L").arg(&lib).arg(format!("-Wl,-rpath,{}", lib.display()));
+            cc.args(["-lFoundation", "-lBlocksRuntime"]);
+        }
+        assert!(cc.status().unwrap().success());
+        let result = Command::new(&bin).status().unwrap();
+        fs::remove_file(bin).unwrap();
+        assert!(result.success());
+    }
+
     fn write_fixture_idroid(root: &Path) {
         for (rel, content) in [
-            ("guest/audio/idroid_audio.c", "void IDroidAudio_Create(void) {}\n"),
+            ("guest/audio/idroid_audio.c", AUDIO_FIXTURE),
             (
                 "guest/audio/Info.plist",
                 "<plist><dict><key>CFBundleIdentifier</key><string>dev.idroid.audio</string></dict></plist>",
@@ -2845,7 +3351,8 @@ mod tests {
                 "guest/clipboard/Info.plist",
                 "<plist><dict><key>CFBundleIdentifier</key><string>dev.idroid.clip</string></dict></plist>",
             ),
-            ("guest/dns/idroid-dns.c", "int main(void) { return 0; }\n"),
+            ("guest/dns/idroid-dns.c", DNS_FIXTURE),
+            ("userland/ikernel-dns/entitlements.plist", include_str!("../../../../../userland/ikernel-dns/entitlements.plist")),
             (
                 "guest/dns/idroid-dns.entitlements",
                 r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -2861,6 +3368,10 @@ mod tests {
             ("userland/ultra-island/ultra_island_geometry.c", ""),
             ("userland/ultra-island/UltraIslandTweak.m", ""),
             ("userland/ultra-island/ultra_island_geometry.h", ""),
+            ("userland/ultra-island/ultra_island_targets.h", ""),
+            ("runtime/ikernel/tests/netbench.c", ""),
+            ("runtime/ikernel/tests/clockcheck.c", ""),
+            ("runtime/ikernel/tests/aiocheck.c", ""),
             ("userland/OneiOSApp/LinuxUIKit/main.m", "int main(void) { return 0; }\n"),
             (
                 "userland/OneiOSApp/LinuxUIKit/Info.plist",
@@ -2883,6 +3394,7 @@ mod tests {
 </dict></plist>"#,
             ),
             ("tests/guest/hello.c", "int main(void) { return 0; }\n"),
+            ("tests/guest/bootfixes.c", "int main(void) { return 0; }\n"),
             ("tests/guest/surfaceport.c", "int main(void) { return 0; }\n"),
             ("tests/guest/installtxn.m", "int main(void) { return 0; }\n"),
             ("tests/guest/metaltri.m", "int main(void) { return 0; }\n"),
@@ -2986,17 +3498,27 @@ mod tests {
         write_fixture_idroid(&dir);
 
         let cache = dir.join("cache");
-        let (units, skipped) = plan_units(&dir, &dir, &cache, &DEFAULT_PARTS, "27.0", None).unwrap();
+        let (units, skipped) = plan_units(&dir, &dir, &cache, &DEFAULT_PARTS, "27.0", None, false).unwrap();
         assert_eq!(skipped, ["metaltri"]);
 
         let by_key = |k: &str| units.iter().find(|u| u.cache_key == k).unwrap();
 
+        let bench = by_key("netbench");
+        assert_eq!(bench.dest_rel, Path::new("bench/netbench-ios"));
+        assert_eq!(bench.sign_id, "org.oneios.netbench");
+        assert_eq!(bench.sources, [dir.join("runtime/ikernel/tests/netbench.c")]);
         let island = by_key("ultra-island");
         assert_eq!(island.expected_arch, "arm64e");
         assert_eq!(island.sign_id, "org.oneios.UltraIsland");
         assert_eq!(island.dest_rel, Path::new("guest/usr/local/lib/liboneios-ultra-island.dylib"));
         assert_eq!(island.sources.len(), 2);
-        assert_eq!(island.extra_inputs, [dir.join("userland/ultra-island/ultra_island_geometry.h")]);
+        assert_eq!(
+            island.extra_inputs,
+            [
+                dir.join("userland/ultra-island/ultra_island_geometry.h"),
+                dir.join("userland/ultra-island/ultra_island_targets.h"),
+            ]
+        );
 
         let app = by_key("oneios-app");
         assert_eq!(app.expected_arch, "arm64e");
@@ -3009,6 +3531,9 @@ mod tests {
         );
         assert!(app.entitlements.is_some());
         let audio = by_key("audio");
+        assert_eq!(audio.sources, [cache.join("guest/audio/idroid_audio.c")]);
+        assert_eq!(fs::read_to_string(&audio.sources[0]).unwrap(), patch_audio_driver(AUDIO_FIXTURE).unwrap());
+        assert_eq!(fs::read_to_string(dir.join("guest/audio/idroid_audio.c")).unwrap(), AUDIO_FIXTURE);
         assert_eq!(audio.expected_arch, "arm64e");
         assert_eq!(audio.target, "arm64e-apple-ios27.0");
         assert_eq!(audio.sign_id, "dev.idroid.audio");
@@ -3040,7 +3565,16 @@ mod tests {
         let dns = by_key("dns");
         assert_eq!(dns.expected_arch, "arm64e");
         assert_eq!(dns.dest_rel, Path::new("guest/usr/libexec/idroid-dns"));
-        assert!(dns.entitlements.is_some());
+        assert_eq!(dns.entitlements, Some(dir.join("userland/ikernel-dns/entitlements.plist")));
+        assert_eq!(dns.sources, [cache.join("guest/dns/idroid-dns.c")]);
+        assert_eq!(dns.extra_inputs, [dir.join("guest/dns/idroid-dns.c")]);
+        assert_eq!(fs::read_to_string(&dns.extra_inputs[0]).unwrap(), DNS_FIXTURE);
+        let (reference, _) = plan_units(&dir, &dir, &cache, &[GuestPart::Dns], "27.0", None, true).unwrap();
+        assert_eq!(reference[0].sources, dns.extra_inputs);
+        assert_eq!(reference[0].entitlements, Some(dir.join("guest/dns/idroid-dns.entitlements")));
+        assert!(reference[0].extra_inputs.is_empty());
+        let stamp = |unit| unit_stamp(unit, Path::new("/sdk"), Path::new("/tbd"), "956.6").unwrap();
+        assert_ne!(stamp(dns), stamp(&reference[0]));
 
         let gpsd = by_key("gpsd");
         assert_eq!(gpsd.expected_arch, "arm64e");
@@ -3058,6 +3592,25 @@ mod tests {
         assert_eq!(txn.dest_rel, Path::new("guest/usr/local/bin/installtxn"));
         assert_eq!(txn.extra_inputs.len(), 2);
 
+        let aio = by_key("test-aiocheck");
+        assert_eq!(aio.sources, [dir.join("runtime/ikernel/tests/aiocheck.c")]);
+        assert_eq!(aio.dest_rel, Path::new("guest/usr/local/bin/aiocheck"));
+        assert_eq!(aio.sign_id, "aiocheck");
+        assert!(aio.entitlements.is_none());
+        let clock = by_key("test-clockcheck");
+        assert_eq!(clock.sources, [dir.join("runtime/ikernel/tests/clockcheck.c")]);
+        assert_eq!(clock.dest_rel, Path::new("guest/usr/local/bin/clockcheck"));
+        assert_eq!(clock.sign_id, "clockcheck");
+        assert!(clock.flags.iter().any(|flag| flag == "IOKit"));
+        assert!(clock.flags.iter().any(|flag| flag == "CoreFoundation"));
+        assert!(clock.entitlements.is_none());
+        let bootfixes = by_key("test-bootfixes");
+        let header = cache.join("guest/include/bootfixes_sdk.h");
+        assert_eq!(bootfixes.extra_inputs, [header.clone()]);
+        assert!(bootfixes.flags.ends_with(&["-include".into(), header.display().to_string()]));
+        assert!(fs::read_to_string(header).unwrap().contains("#ifndef O_CLOFORK"));
+        assert!(by_key("test-hello").extra_inputs.is_empty());
+
         let abi = by_key("abi-deadname");
         assert_eq!(abi.dest_rel, Path::new("guest/usr/local/bin/abi-deadname"));
         assert_eq!(abi.sign_id, "abi-deadname");
@@ -3066,10 +3619,14 @@ mod tests {
         // With a metallib, metaltri is included and not skipped.
         let lib = dir.join("metaltri.metallib");
         fs::write(&lib, b"MTLB").unwrap();
-        let (units2, skipped2) = plan_units(&dir, &dir, &cache, &[GuestPart::Tests], "27.0", Some(&lib)).unwrap();
+        let (units2, skipped2) =
+            plan_units(&dir, &dir, &cache, &[GuestPart::Tests], "27.0", Some(&lib), false).unwrap();
         assert!(skipped2.is_empty());
         let tri = units2.iter().find(|u| u.cache_key == "test-metaltri").unwrap();
         assert!(tri.extra_inputs.contains(&lib));
+        assert_eq!(units2.iter().filter(|u| u.dest_rel == clock.dest_rel).count(), 1);
+        fs::write(dir.join("tests/guest/clockcheck.c"), "").unwrap();
+        assert!(plan_units(&dir, &dir, &cache, &[GuestPart::Tests], "27.0", None, false).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3109,8 +3666,23 @@ static void record(int fd, int op, int value) { sends[op]++; last[op] = value; }
             section("#define ONEIOS_ROLE_WIDE", "#include <objc/message.h>"),
             section("static int32_t oneios_bias_milli_ev", "static void oneios_replay_controls_locked"),
             section("static void oneios_apply_rear_zoom_and_lens_locked", "static int stream_copy"),
+            section("enum { STILL_WIDE", "static unsigned oneios_still_port(id"),
             r#"
 int main(void) {
+  // Boot 47: three preview sources, one or two real still inputs. Never lose
+  // a primary, an independently selected physical lens, or a foreign graph.
+  assert(oneios_still_port_mask(7, STILL_WIDE, 0) == STILL_WIDE);
+  assert(oneios_still_port_mask(7, STILL_WIDE, STILL_TELE) == (STILL_WIDE | STILL_TELE));
+  assert(oneios_still_port_mask(7, STILL_ULTRA, 0) == STILL_ULTRA);
+  assert(oneios_still_port_mask(7, STILL_TELE, 0) == STILL_TELE);
+  for (unsigned mask = 1; mask <= 7; ++mask) {
+    assert(oneios_still_port_mask(mask, 0, 0) == mask);
+    for (unsigned base = 1; base <= 4; base *= 2) {
+      unsigned selected = oneios_still_port_mask(mask, base, 0);
+      assert(selected == ((mask & base) ? base : mask));
+      assert(oneios_still_port_mask(mask | 8, base, 0) == (mask | 8));
+    }
+  }
   struct StreamState s = { .front = true };
   int32_t region[] = {4600, 4467, 5400, 5533, 1000};
   for (int i = 0; i < 23; ++i) {
@@ -3191,6 +3763,139 @@ int main(void) {
     }
 
     #[test]
+    fn audio_driver_preserves_stereo_cycles_and_restarts_its_clock() {
+        assert!(patch_audio_driver("").is_err());
+        assert!(patch_audio_driver(&AUDIO_FIXTURE.repeat(2)).is_err());
+        let dir = std::env::temp_dir().join(format!("oneios-speaker-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = [
+            r#"
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+enum { kSpeaker, kActuator, kDeviceCount, kObjStream = 3, kBytesPerFrame = 4, kPeriodFrames = 4800 };
+typedef uint32_t UInt32;
+typedef uint64_t UInt64;
+typedef double Float64;
+static UInt64 tick;
+static UInt64 mach_absolute_time(void) { return tick; }
+typedef struct { unsigned mBitsPerChannel, mBytesPerFrame, mFramesPerPacket, mBytesPerPacket; } Format;
+static unsigned calls;
+static unsigned closes;
+static int error;
+static unsigned char record[2048];
+static int close_speaker(int fd) {
+  assert(fd == 42);
+  closes++;
+  return 0;
+}
+static ssize_t capture(int fd, const void *src, size_t n) {
+  assert(fd == 42 && n && n <= sizeof record);
+  calls++;
+  if (error) { errno = error; error = 0; return -1; }
+  memcpy(record, src, n);
+  return n;
+}
+#define write capture
+#define close close_speaker
+"#,
+            &patch_audio_driver(AUDIO_FIXTURE).unwrap(),
+            r#"
+static UInt64 check_stamp(int i, UInt64 frames, UInt64 ticks) {
+  Float64 sample;
+  UInt64 host, seed;
+  stamp(i, &sample, &host, &seed);
+  assert(sample == frames && host == ticks);
+  return seed;
+}
+static void check_clock(int i, UInt32 numer, UInt32 denom, UInt64 period) {
+  gHostTicksPerFrame = (1e9 / 48000.0) * denom / numer;
+  assert(gHostTicksPerFrame * kPeriodFrames == period);
+  const UInt64 anchor = tick;
+  start_clock(i);
+  const UInt64 first = check_stamp(i, 0, anchor);
+  tick += period - 1;
+  assert(check_stamp(i, 0, anchor) == first);
+  start_clock(i);
+  ++tick;
+  assert(check_stamp(i, kPeriodFrames, anchor + period) == first);
+  stop_clock(i);
+  // A second client still owns the device. A late read must catch up immediately.
+  tick += 5 * period + 1;
+  assert(check_stamp(i, 6 * kPeriodFrames, anchor + 6 * period) == first);
+  tick += 2 * period;
+  stop_clock(i);
+  tick += 15 * period;
+  stop_clock(i);
+  assert(check_stamp(i, 8 * kPeriodFrames, anchor + 8 * period) == first);
+  start_clock(i);
+  const UInt64 second = check_stamp(i, 0, tick);
+  assert(second != first);
+  stop_clock(i);
+  // The generation identifies the run even if two starts share the same host tick.
+  start_clock(i);
+  assert(check_stamp(i, 0, tick) != second);
+  stop_clock(i);
+}
+int main(void) {
+  const Format fmt = {16, 4, 1, 4};
+  Format padded = fmt;
+  padded.mBytesPerFrame = 8;
+  assert(accepts(&fmt, &fmt, kObjStream) && !accepts(&padded, &fmt, kObjStream));
+  padded = fmt;
+  padded.mBytesPerPacket = 8;
+  assert(!accepts(&padded, &fmt, kObjStream));
+  padded.mFramesPerPacket = 2;
+  padded.mBytesPerPacket = 4;
+  assert(!accepts(&padded, &fmt, kObjStream));
+  tick = 1234567890123ULL;
+  check_clock(kSpeaker, 125, 3, 2400000);
+  check_clock(kActuator, 125, 3, 2400000);
+  check_clock(kSpeaker, 1, 1, 100000000);
+  check_clock(kActuator, 625, 12, 1920000);
+  gSpeaker = 42;
+  start();
+  const uint32_t header[] = {0x55414449, 48000, 2, 16};
+  assert(calls == 1 && !memcmp(header, record, sizeof header));
+  int16_t pcm[512][2];
+  for (int i = 0; i < 512; ++i) { pcm[i][0] = -32768 + i; pcm[i][1] = 32767 - i; }
+  mix(pcm, 0);
+  mix(NULL, 512);
+  assert(calls == 1);
+  error = EINTR;
+  mix(pcm, 512);
+  assert(calls == 3 && !memcmp(record, pcm, sizeof pcm));
+  error = EAGAIN;
+  mix(pcm, 512);
+  assert(calls == 4);
+  error = EINTR;
+  start();
+  assert(calls == 6 && !memcmp(header, record, sizeof header));
+  error = EAGAIN;
+  start();
+  assert(calls == 7 && closes == 1 && gSpeaker == -1);
+  mix(pcm, 512);
+  assert(calls == 7);
+}
+"#,
+        ]
+        .concat();
+        fs::write(dir.join("speaker.c"), source).unwrap();
+        assert!(Command::new("cc")
+            .current_dir(&dir)
+            .args(["-std=c11", "speaker.c", "-o", "speaker"])
+            .status()
+            .unwrap()
+            .success());
+        let status = Command::new(dir.join("speaker")).status().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(status.success());
+    }
+
+    #[test]
     fn patch_camera_provider_fails_loudly_on_missing_anchor() {
         assert!(patch_camera_provider("void provider(void) {}\n").is_err());
     }
@@ -3215,6 +3920,27 @@ int main(void) {
         };
 
         let patched = patch_camera_provider(&raw).expect("patch_camera_provider must succeed");
+        // Boot 39 failed on the first Back stream, before the group received a port map.
+        let stream = patched.split_once("static int stream_copy(").unwrap().1;
+        let (read, write) = stream.split_once("static int set(").unwrap();
+        assert!(patched.contains(r#"oneiosSecondaryConfig = @"SynchronizedStreamsSecondaryStreamConfiguration";"#));
+        assert!(read.contains("if (!state->front) props[oneiosSecondaryConfig]"));
+        let check = "if (!state->front && [oneiosSecondaryConfig isEqualToString:(NSString *)k])";
+        let get = read.split_once(check).unwrap().1.split_once("return 0;").unwrap().0;
+        assert!(get.contains("[state->properties[oneiosSecondaryConfig] retain]"));
+        assert!(get.contains(r#"@"PrimaryToSecondaryFrameRateRatio": @1, @"FrameSkippingEnabled": @0"#));
+        let put = write.split_once(check).unwrap().1.split_once("CFSTR(\"TorchLevel\")").unwrap().0;
+        assert!(put.contains(r#"((NSDictionary *)v)[@"PrimaryToSecondaryFrameRateRatio"]"#));
+        assert!(put.contains("if ((id)v == [NSNull null]) v = NULL;"));
+        // BW checks the property list *before* calling copyProperty. Both steps must
+        // work for the V54 group, even when no pair of cameras has a measured pose.
+        let group = patched.split_once("static int sync_group_copy(").unwrap().1;
+        let (copy, set) = group.split_once("static int sync_group_set(").unwrap();
+        let (supported, reads) = copy.split_once("} else if").unwrap();
+        assert!(supported.contains("@\"Extrinsics\": ro"));
+        let extrinsics = reads.split_once("CFSTR(\"Extrinsics\")").unwrap().1.split_once("} else").unwrap().0;
+        assert!(extrinsics.contains("value = @{};"));
+        assert!(set.contains("if (CFEqual(k, CFSTR(\"Extrinsics\"))) return -12782;"));
         for needle in [
             "__attribute__((constructor))",
             "oneios_camera_provider_init",
@@ -3274,6 +4000,8 @@ int main(void) {
             "oneios.camera.still",
             "lastPts[tag]",
             "oneios_pick_stream_format",
+            "oneios_install_still_sink();",
+            "oneios_still_sources(device, outputs)",
             "oneios_ret_empty_array",
             "sensorRawStillImageOutputsEnabled",
             "isLearnedNRSupported",
@@ -3295,7 +4023,7 @@ int main(void) {
         write_fixture_idroid(&dir);
 
         let cache = dir.join("cache");
-        let (units, _) = plan_units(&dir, &dir, &cache, &[GuestPart::Installer], "27.0", None).unwrap();
+        let (units, _) = plan_units(&dir, &dir, &cache, &[GuestPart::Installer], "27.0", None, false).unwrap();
         let u = &units[0];
         let s1 = unit_stamp(u, Path::new("/sdk/27"), Path::new("/tbd"), "956.6").unwrap();
         let s2 = unit_stamp(u, Path::new("/sdk/27"), Path::new("/tbd"), "956.6").unwrap();

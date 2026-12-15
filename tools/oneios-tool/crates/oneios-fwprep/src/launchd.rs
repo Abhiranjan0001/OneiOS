@@ -11,11 +11,25 @@ use crate::flags::FlagSet;
 use crate::plistx::{b, dict, marshal_binary, marshal_xml_indent, s, str_field, strs, unmarshal};
 use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write_file_atomic, Error, Result};
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v17\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v16\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v19\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v18\n";
 const DUETEXPERTD: &str = "com.apple.duetexpertd";
 const MOBILEASSETD: &str = "com.apple.mobileassetd";
 const WIFIP2PD: &str = "com.apple.wifip2pd";
+// AirPlaySender's CoreUtils pairing client uses com.apple.PairingManager.
+const RAPPORTD: &str = "com.apple.rapportd";
+// 24B156 clients retry these missing Mach lookups continuously. Keep just
+// the stock listeners, never their notification and activity triggers.
+const DEVICEACCESSD: &str = "com.apple.deviceaccessd";
+const COREDUETD: &str = "com.apple.coreduetd";
+const BIOMED: &str = "com.apple.biomed";
+// On V54 the IndexAgent Mach service belongs to searchd. The similarly
+// named process instead serves spotlight.userfs.
+const SEARCHD: &str = "com.apple.searchd";
+// This is mediaremoted's sole com.apple.intelligentroutingd.xpc.media
+// provider on V54. Its stock job already uses on-demand, pressured exit.
+const INTELLIGENTROUTINGD: &str = "com.apple.intelligentroutingd";
+const RESTORE_ONCE: &[&str] = &[RAPPORTD, DEVICEACCESSD, COREDUETD, BIOMED, SEARCHD, INTELLIGENTROUTINGD];
 const PASSD: &str = "com.apple.passd";
 const FINANCED: &str = "com.apple.financed";
 const STOREFRONT: &[&str] = &[
@@ -28,7 +42,11 @@ const STOREFRONT: &[&str] = &[
 ];
 
 fn native_on_demand_services() -> Vec<&'static str> {
-    [DUETEXPERTD, MOBILEASSETD, WIFIP2PD, PASSD, FINANCED].into_iter().chain(STOREFRONT.iter().copied()).collect()
+    [DUETEXPERTD, MOBILEASSETD, WIFIP2PD, PASSD, FINANCED]
+        .into_iter()
+        .chain(RESTORE_ONCE.iter().copied())
+        .chain(STOREFRONT.iter().copied())
+        .collect()
 }
 const COMMCENTER: &str = "com.apple.CommCenter";
 const COMMCENTER_MOBILE_HELPER: &str = "com.apple.CommCenterMobileHelper";
@@ -117,9 +135,7 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.Maps.geocorrectiond",
     "com.apple.ap.adprivacyd",
     // Background Duet / proactive / AI / Fitness+ schedulers that trigger boot storms.
-    "com.apple.biomed",
     "com.apple.contextstored",
-    "com.apple.coreduetd",
     "com.apple.suggestd",
     "com.apple.siriknowledged",
     "com.apple.modelcatalogd",
@@ -141,7 +157,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.corespeechd",
     "com.apple.generativeexperiencesd",
     "com.apple.ospredictiond",
-    "com.apple.intelligentroutingd",
     "com.apple.milod",
     // Cellular / Telephony / FaceTime / iMessage / Voicemail.
     COMMCENTER,
@@ -195,11 +210,9 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.DeviceConfigurationAgent",
     "com.apple.appmanagedfeaturesd",
     // Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
-    "com.apple.rapportd",
     "com.apple.cloudpaird",
     "com.apple.coreservices.useractivityd",
     "com.apple.carkitd",
-    "com.apple.deviceaccessd",
     "com.apple.MobileInternetSharing",
     "com.apple.analyticsd",
     "com.apple.privacyaccountingd",
@@ -213,7 +226,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.pfd",
     "com.apple.mediaanalysisd",
     // Widgets / Spotlight / Accessibility / Background indexers.
-    "com.apple.searchd",
     "com.apple.AccessibilityUIServer",
     "com.apple.accessibility.axassetsd",
     "com.apple.corespotlightservice",
@@ -338,10 +350,13 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                 if stamp == LAUNCHD_PRUNE_VERSION {
                     return Ok(());
                 }
-                if stamp == LAUNCHD_PREVIOUS_VERSION || stamp == b"p1-2-v15\n" || stamp == b"p1-2-v14\n" {
+                if matches!(
+                    stamp.as_slice(),
+                    LAUNCHD_PREVIOUS_VERSION | b"p1-2-v17\n" | b"p1-2-v16\n" | b"p1-2-v15\n" | b"p1-2-v14\n"
+                ) {
                     // Restore missing stock services without rebuilding locally customized caches.
                     if !is_watch(root) {
-                        restore_pruned_jobs(&cache_path, &orig_path, &native_on_demand_services(), false)?;
+                        restore_pruned_jobs(root, false)?;
                     }
                     return write_file_atomic(stamp_path, LAUNCHD_PRUNE_VERSION);
                 }
@@ -404,6 +419,7 @@ pub fn disabled_labels(watch: bool) -> Vec<&'static str> {
         .copied()
         .filter(|label| !WATCH_OWN_LABELS.contains(label))
         .chain(WATCH_DISABLED_LABELS.iter().copied())
+        .chain(RESTORE_ONCE.iter().copied())
         .chain(STOREFRONT.iter().copied())
         .collect()
 }
@@ -414,13 +430,7 @@ pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
     crate::data::disable_daemons(&db, false)?;
 
     // A root prepared by fwprep may have had these job definitions pruned from its cache.
-    let xpc = root.join("System/Library/xpc");
-    restore_pruned_jobs(
-        &xpc.join("launchd.plist"),
-        &xpc.join("launchd.plist.orig"),
-        &native_on_demand_services(),
-        native_cellular,
-    )?;
+    restore_pruned_jobs(root, native_cellular)?;
     if !native_cellular {
         return Ok(());
     }
@@ -433,9 +443,38 @@ pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
     write_file_atomic(path, &marshal_xml_indent(&Value::Dictionary(disabled))?)
 }
 
-fn restore_pruned_jobs(cache: &Path, original: &Path, on_demand: &[&str], native_cellular: bool) -> Result<()> {
+// Older fwprep removed the job and wrote a true override. Clear that override only
+// when restoring the missing job, so later syncs respect a user's launchctl choice.
+fn clear_pruned_disables(root: &Path, restored: &[&str]) -> Result<()> {
+    if restored.is_empty() {
+        return Ok(());
+    }
+    let path = root.join("private/var/db/com.apple.xpc.launchd/disabled.plist");
+    let raw = match read_file(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.is_not_exist() => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let mut disabled = unmarshal(&raw)?.into_dictionary().ok_or_else(|| errorf!("disabled.plist has no dictionary"))?;
+    let old_len = disabled.len();
+    for &label in restored {
+        if disabled.get(label).and_then(Value::as_boolean) == Some(true) {
+            disabled.remove(label);
+        }
+    }
+    if disabled.len() != old_len {
+        write_file_atomic(path, &marshal_xml_indent(&Value::Dictionary(disabled))?)?;
+    }
+    Ok(())
+}
+
+fn restore_pruned_jobs(root: &Path, native_cellular: bool) -> Result<()> {
+    let xpc = root.join("System/Library/xpc");
+    let cache = xpc.join("launchd.plist");
+    let original = xpc.join("launchd.plist.orig");
+    let on_demand = native_on_demand_services();
     if cache.is_file() && original.is_file() {
-        let mut current = parse_launchd_doc(&read_file(cache)?)?;
+        let mut current = parse_launchd_doc(&read_file(&cache)?)?;
         let mut stock = parse_launchd_doc(&read_file(original)?)?;
         let jobs = current
             .get_mut("LaunchDaemons")
@@ -446,9 +485,11 @@ fn restore_pruned_jobs(cache: &Path, original: &Path, on_demand: &[&str], native
             .and_then(Value::into_dictionary)
             .ok_or_else(|| errorf!("launchd.plist.orig has no LaunchDaemons"))?;
         let mut changed = false;
+        let mut overrides = Vec::new();
         for (key, mut job) in stock_jobs {
             let Some(spec) = job.as_dictionary_mut() else { continue };
             let Some(label) = spec.get("Label").and_then(Value::as_string) else { continue };
+            let old_override = RESTORE_ONCE.iter().copied().find(|&old| old == label);
             // Leave the radio's normal boot triggers intact. CallKit only needs
             // the stock Mach listeners when a client asks for a call service.
             if on_demand.contains(&label) || (native_cellular && label == CALLSERVICESD) {
@@ -457,12 +498,16 @@ fn restore_pruned_jobs(cache: &Path, original: &Path, on_demand: &[&str], native
                 continue;
             }
             if !jobs.contains_key(&key) {
+                if let Some(restored) = old_override {
+                    overrides.push(restored);
+                }
                 jobs.insert(key, job);
                 changed = true;
             }
         }
         if changed {
-            write_launchd_doc(cache, current)?;
+            clear_pruned_disables(root, &overrides)?;
+            write_launchd_doc(&cache, current)?;
         }
     }
     Ok(())
@@ -511,6 +556,32 @@ pub fn prune_launchd_doc_for(doc: &mut Dictionary, watch: bool) {
 const INSTALLER_JOB_KEY: &str = "/System/Library/LaunchDaemons/dev.idroid.installd.plist";
 const DNS_JOB_KEY: &str = "/System/Library/LaunchDaemons/dev.idroid.dns.plist";
 const MDNS_JOB_KEY: &str = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist";
+/// Dispatch queue label in the UDP-only helper. Earlier binaries require a Mach listener at startup.
+pub const DNS_UDP_MARKER: &str = "dev.idroid.dns.udp.oneios.v1";
+
+/// A UDP-only helper cannot service the DNS-SD Mach API. Fail the staged update if
+/// its matching stock listener or the loopback helper job is missing or ambiguous.
+pub fn validate_native_dns(cache: &Path) -> Result<()> {
+    let doc = parse_launchd_doc(&read_file(cache)?)?;
+    let jobs = doc
+        .get("LaunchDaemons")
+        .and_then(Value::as_dictionary)
+        .ok_or_else(|| errorf!("launchd.plist has no LaunchDaemons"))?;
+    let mut owners = jobs.iter().filter(|(_, job)| {
+        job.as_dictionary()
+            .and_then(|job| job.get("MachServices"))
+            .and_then(Value::as_dictionary)
+            .and_then(|s| s.get("com.apple.dnssd.service"))
+            .is_some_and(|v| v.as_boolean() != Some(false))
+    });
+    if !jobs.contains_key(DNS_JOB_KEY)
+        || owners.next().map(|(key, _)| key.as_str()) != Some(MDNS_JOB_KEY)
+        || owners.next().is_some()
+    {
+        return Err(errorf!("expected the UDP helper and a single DNS-SD Mach listener on mDNSResponder"));
+    }
+    Ok(())
+}
 
 fn installer_job() -> Value {
     dict([
@@ -559,36 +630,51 @@ fn own_jobs(root: &Path, daemons: &mut Dictionary) -> bool {
     let installer = installer_job();
     let mut changed = daemons.get(INSTALLER_JOB_KEY) != Some(&installer);
     daemons.insert(INSTALLER_JOB_KEY.into(), installer);
-    let install = match fs::metadata(root.join("usr/libexec/idroid-dns")) {
-        Ok(_) => true,
-        Err(err) if err.kind() == ErrorKind::NotFound => false,
+    let binary = match fs::read(root.join("usr/libexec/idroid-dns")) {
+        Ok(binary) => Some(binary),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(_) => return changed,
     };
-    changed |= update_dns_job(daemons, MDNS_JOB_KEY, install).unwrap_or(false);
+    changed |= update_dns_job(daemons, MDNS_JOB_KEY, binary.as_deref()).unwrap_or(false);
     changed
 }
 
 const DNS_SERVICE: &str = "com.apple.dnssd.service";
 
 /// Keep mDNSResponder's other services, including its control channel.
-fn update_dns_job(daemons: &mut Dictionary, mdns_key: &str, install: bool) -> Option<bool> {
+fn update_dns_job(daemons: &mut Dictionary, mdns_key: &str, helper: Option<&[u8]>) -> Option<bool> {
     let old_dns_job = daemons.get(DNS_JOB_KEY).cloned();
     let services = daemons.get_mut(mdns_key)?.as_dictionary_mut()?.get_mut("MachServices")?.as_dictionary_mut()?;
-    if install {
-        let job = dict([
+    if let Some(binary) = helper {
+        let mut changed = false;
+        let mut job = dict([
             ("Label", s("dev.idroid.dns")),
             ("ProgramArguments", strs(&["/usr/libexec/idroid-dns"])),
             ("UserName", s("mobile")),
-            ("MachServices", dict([(DNS_SERVICE, b(true))])),
             ("RunAtLoad", b(true)),
             ("KeepAlive", b(true)),
         ]);
-        let removed = services.remove(DNS_SERVICE).is_some();
-        let changed = removed || old_dns_job.as_ref() != Some(&job);
+        // Both DNS-SD transports must see the same scoped mDNS records. The bridge
+        // publishes only loopback unicast DNS. Restore the V54 stock boolean on
+        // previously prepared roots without touching other listeners or sockets.
+        if binary.windows(DNS_UDP_MARKER.len()).any(|w| w == DNS_UDP_MARKER.as_bytes()) {
+            if !services.contains_key(DNS_SERVICE) {
+                services.insert(DNS_SERVICE.into(), b(true));
+                changed = true;
+            }
+        } else {
+            // Legacy helper still checks in for this name. Keep it paired with
+            // its original job until the binary and launchd cache upgrade together.
+            job.as_dictionary_mut().unwrap().insert("MachServices".into(), dict([(DNS_SERVICE, b(true))]));
+            changed |= services.remove(DNS_SERVICE).is_some();
+        }
+        changed |= old_dns_job.as_ref() != Some(&job);
         daemons.insert(DNS_JOB_KEY.into(), job);
         Some(changed)
     } else if old_dns_job.is_some() {
-        services.insert(DNS_SERVICE.into(), b(true));
+        if !services.contains_key(DNS_SERVICE) {
+            services.insert(DNS_SERVICE.into(), b(true));
+        }
         daemons.remove(DNS_JOB_KEY);
         Some(true)
     } else {
@@ -598,7 +684,7 @@ fn update_dns_job(daemons: &mut Dictionary, mdns_key: &str, install: bool) -> Op
 
 /// Refresh only DNS on an existing tablet. Do not re-prune the cache, edit disabled
 /// jobs, or register an installer that this runtime does not ship.
-pub(crate) fn tablet_dns_cache(raw: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(crate) fn tablet_dns_cache(raw: &[u8], binary: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut doc = parse_launchd_doc(raw)?;
     let daemons = doc
         .get_mut("LaunchDaemons")
@@ -628,7 +714,7 @@ pub(crate) fn tablet_dns_cache(raw: &[u8]) -> Result<Option<Vec<u8>>> {
         }
     }
     let (key, _) = responder.ok_or_else(|| errorf!("no mDNSResponder MachServices in tablet launchd.plist"))?;
-    match update_dns_job(daemons, &key, true) {
+    match update_dns_job(daemons, &key, Some(binary)) {
         Some(true) => marshal_binary(&Value::Dictionary(doc)).map(Some),
         Some(false) => Ok(None),
         None => Err(errorf!("cannot register {DNS_SERVICE}")),
@@ -814,6 +900,85 @@ mod tests {
     }
 
     #[test]
+    fn stock_listeners_are_on_demand_and_respect_later_disables() {
+        for (label, service) in [
+            (RAPPORTD, "com.apple.PairingManager"),
+            (DEVICEACCESSD, "com.apple.DeviceAccess.xpc"),
+            (COREDUETD, "com.apple.coreduetd.context"),
+            (BIOMED, "com.apple.biome.access.user"),
+            (SEARCHD, "com.apple.spotlight.IndexAgent"),
+        ] {
+            check_on_demand_migration(label, service, b"p1-2-v17\n");
+        }
+    }
+
+    #[test]
+    fn media_route_listener_survives_pruning_and_migrates_existing_roots() {
+        for stamp in [b"p1-2-v17\n", b"p1-2-v18\n"] {
+            check_on_demand_migration(
+                "com.apple.intelligentroutingd",
+                "com.apple.intelligentroutingd.xpc.media",
+                stamp,
+            );
+        }
+    }
+
+    fn check_on_demand_migration(label: &str, service: &str, stamp: &[u8]) {
+        let path = format!("/System/Library/LaunchDaemons/{label}.plist");
+        let job = path.as_str();
+        let listeners = dict([(service, b(true)), ("com.apple.other.listener", dict([("HideUntilCheckIn", b(true))]))]);
+        let expected = dict([("Label", s(label)), ("MachServices", listeners), ("UserName", s("mobile"))]);
+        let mut eager = expected.clone();
+        let spec = eager.as_dictionary_mut().unwrap();
+        spec.insert("KeepAlive".into(), b(true));
+        spec.insert("RunAtLoad".into(), b(true));
+        spec.insert("LaunchEvents".into(), dict([]));
+        let stock = dict([("LaunchDaemons", dict([(job, eager)]))]);
+        let mut fresh = stock.as_dictionary().unwrap().clone();
+        prune_launchd_doc(&mut fresh);
+        assert_eq!(fresh["LaunchDaemons"].as_dictionary().unwrap().get(job), Some(&expected));
+        assert!(!disabled_labels(false).contains(&label));
+        assert!(disabled_labels(false).contains(&"com.apple.cloudpaird"));
+        let mut watch = stock.as_dictionary().unwrap().clone();
+        prune_launchd_doc_for(&mut watch, true);
+        assert!(!watch["LaunchDaemons"].as_dictionary().unwrap().contains_key(job));
+
+        for sync in [None, Some(false), Some(true)] {
+            let dir = TempDir::new();
+            let root = dir.path();
+            let xpc = root.join("System/Library/xpc");
+            let db = root.join("private/var/db/com.apple.xpc.launchd");
+            fs::create_dir_all(&xpc).unwrap();
+            fs::create_dir_all(&db).unwrap();
+            let cache = xpc.join("launchd.plist");
+            let disabled = db.join("disabled.plist");
+            let local = dict([("Label", s("com.example.local")), ("KeepAlive", b(true))]);
+            write_plist(&cache, &dict([("LaunchDaemons", dict([("local", local.clone())]))])).unwrap();
+            write_plist(xpc.join("launchd.plist.orig"), &stock).unwrap();
+            fs::write(xpc.join(".launchd.pruned"), stamp).unwrap();
+            let flags = dict([(label, b(true)), ("com.example.disabled", b(true))]);
+            write_plist(&disabled, &flags).unwrap();
+            if let Some(cellular) = sync {
+                sync_ikernel_daemons(root, cellular).unwrap();
+            } else {
+                job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+            }
+            let doc = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
+            let jobs = doc["LaunchDaemons"].as_dictionary().unwrap();
+            assert_eq!(jobs.get(job), Some(&expected));
+            assert_eq!(jobs.get("local"), Some(&local));
+            let migrated = unmarshal(&fs::read(&disabled).unwrap()).unwrap().into_dictionary().unwrap();
+            assert!(!migrated.contains_key(label));
+            assert_eq!(migrated.get("com.example.disabled"), Some(&b(true)));
+
+            write_plist(&disabled, &flags).unwrap();
+            sync_ikernel_daemons(root, sync.unwrap_or(false)).unwrap();
+            let after_sync = unmarshal(&fs::read(disabled).unwrap()).unwrap().into_dictionary().unwrap();
+            assert_eq!(after_sync.get(label), Some(&b(true)));
+        }
+    }
+
+    #[test]
     fn wifip2pd_is_on_demand_on_fresh_and_migrated_iphone_roots() {
         const JOB: &str = "/System/Library/LaunchDaemons/com.apple.wifip2pd.plist";
         let services = dict([("com.apple.wifip2pd", b(true))]);
@@ -976,7 +1141,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dns_job() {
+    fn dns_job_follows_installed_helper_on_fresh_migrated_and_rolled_back_roots() {
         let dir = TempDir::new();
         let root = dir.path();
         let cache = root.join("System/Library/xpc/launchd.plist");
@@ -985,41 +1150,51 @@ mod tests {
         fs::create_dir_all(daemon.parent().unwrap()).unwrap();
         const SERVICE: &str = "com.apple.dnssd.service";
         const CONTROL: &str = "com.apple.mDNSResponder.control";
-        let mdns = dict([("MachServices", dict([(SERVICE, b(true)), (CONTROL, b(true))]))]);
-        write_plist(&cache, &dict([("LaunchDaemons", dict([(MDNS_JOB_KEY, mdns)]))])).unwrap();
-        write_file(&daemon, &[], 0o755).unwrap();
-
-        for installed in [true, true, false] {
-            if !installed {
-                fs::remove_file(&daemon).unwrap();
+        let mdns = dict([
+            ("Label", s("com.apple.mDNSResponder.reloaded")),
+            ("MachServices", dict([(SERVICE, b(true)), (CONTROL, b(true))])),
+            ("Sockets", dict([("Listeners", dict([("SockPathName", s("/var/run/mDNSResponder"))]))])),
+            ("KeepAlive", b(true)),
+        ]);
+        let stock = dict([("LaunchDaemons", dict([(MDNS_JOB_KEY, mdns.clone())]))]);
+        write_plist(&cache, &stock).unwrap();
+        let udp = format!("binary\0{DNS_UDP_MARKER}\0more");
+        write_file(&daemon, udp.as_bytes(), 0o755).unwrap();
+        prune_launchd_cache(root).unwrap();
+        let check = |installed: bool, legacy: bool| {
+            assert_eq!(validate_native_dns(&cache).is_ok(), installed && !legacy);
+            let doc = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
+            let jobs = doc["LaunchDaemons"].as_dictionary().unwrap();
+            let responder = jobs[MDNS_JOB_KEY].as_dictionary().unwrap();
+            let services = responder["MachServices"].as_dictionary().unwrap();
+            assert_eq!(services.get(CONTROL), Some(&b(true)));
+            assert_eq!(services.get(SERVICE), (!legacy).then(|| b(true)).as_ref());
+            if !legacy {
+                assert_eq!(jobs[MDNS_JOB_KEY], mdns);
             }
-            ensure_own_jobs(root).unwrap();
-            let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
-            let jobs = doc.as_dictionary().unwrap().get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
-            let services = jobs
-                .get(MDNS_JOB_KEY)
-                .and_then(Value::as_dictionary)
-                .unwrap()
-                .get("MachServices")
-                .and_then(Value::as_dictionary)
-                .unwrap();
             let job = jobs.get(DNS_JOB_KEY).and_then(Value::as_dictionary);
             assert_eq!(job.is_some(), installed);
-            assert_eq!(services.get(CONTROL).and_then(Value::as_boolean), Some(true));
-            assert_eq!(services.get(SERVICE).and_then(Value::as_boolean) == Some(true), !installed);
-            if installed {
-                let job = job.unwrap();
-                assert_eq!(
-                    job.get("MachServices")
-                        .and_then(Value::as_dictionary)
-                        .and_then(|m| m.get(SERVICE))
-                        .and_then(Value::as_boolean),
-                    Some(true)
-                );
-                assert_eq!(job.get("RunAtLoad").and_then(Value::as_boolean), Some(true));
-                assert_eq!(job.get("KeepAlive").and_then(Value::as_boolean), Some(true));
+            if let Some(job) = job {
+                assert_eq!(job.get("MachServices"), legacy.then(|| dict([(SERVICE, b(true))])).as_ref());
+                assert_eq!(job["UserName"], s("mobile"));
+                assert_eq!(job["RunAtLoad"], b(true));
+                assert_eq!(job["KeepAlive"], b(true));
             }
+            let mut unchanged = jobs.clone();
+            assert!(!own_jobs(root, &mut unchanged));
+        };
+        check(true, false);
+        // Older sync-v54 used an empty file for any installed helper. Simulate
+        // that layout, then refresh in place even without a launchd.plist.orig.
+        fs::remove_file(cache.with_extension("plist.orig")).unwrap();
+        for legacy in [true, false, true] {
+            write_file(&daemon, if legacy { b"" } else { udp.as_bytes() }, 0o755).unwrap();
+            ensure_own_jobs(root).unwrap();
+            check(true, legacy);
         }
+        fs::remove_file(&daemon).unwrap();
+        ensure_own_jobs(root).unwrap();
+        check(false, false);
     }
 
     #[test]
@@ -1199,7 +1374,9 @@ mod tests {
         let dir = TempDir::new();
         let root = dir.path();
 
-        // Seed minimal SSV layout: templates, launchd.plist, and 3 sample LaunchAgents (core, disabled, non-core).
+        // Seed the stock template modes even when the host runs the suite with
+        // umask 0077. The restrictive mask belongs to preparation below.
+        let _template_mask = UmaskGuard::set(0o022);
         for d in [
             "System/Library/Templates/Data/private/etc",
             "System/Library/Templates/Data/private/var/db",

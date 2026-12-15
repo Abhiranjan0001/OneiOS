@@ -17,6 +17,7 @@ mod baseband;
 mod battery;
 mod brightness;
 mod bsd;
+mod bsd_aio;
 mod bsd_fd;
 mod bsd_fs;
 mod bsd_if;
@@ -403,6 +404,8 @@ mod main_cpp {
                     libc::closedir(d);
                 }
             }
+            // Set the boot epoch and session ID once, before any guest process is forked.
+            crate::commpage::init_session();
             shm::init();
             iokit::init_panel_power();
             battery::init(); // before the first fork: every guest process reads the same report
@@ -434,6 +437,9 @@ mod main_cpp {
                 !gpu_record.is_null() && !gpu::use_record(cstr(gpu_record))
             } {
                 libc::exit(2);
+            }
+            if !gpu_host.is_null() && identity::phone() && eq(program, c"/sbin/launchd") {
+                gpu::seed_corevideo_alignment(path::root());
             }
             vm::reserve_all();
             install_signal_handlers();

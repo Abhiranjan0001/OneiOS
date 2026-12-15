@@ -1,5 +1,12 @@
 # runtime/bridges/camera: the Galaxy S24 Ultra's cameras for iOS
 
+**Native iKernel, Boot 38.** The S24 Ultra HAL listed five roles and streamed front camera 1.
+No rear request reached the HAL. On 24B156, the rear groups need a readable `Extrinsics`
+property when their streams lack `CameraViewMatrix`. The guest ISP now reports an empty
+dictionary of calibrated port pairs. The V54 profile also supplies `PixelSize` in micrometres
+and `FocalLength` in millimetres. This leaves the physical lens routes and controls intact.
+Host-tested only. See [the Boot 38 evidence, staging and phone checks](../../../docs/port-handoff/boot38-camera.md).
+
 **iKernel on the Galaxy S24 Ultra (2026-12-14).** Boot 24 enumerated five camera roles and
 streamed only the front camera. The [guest provider fix](https://github.com/akshaynexus/OneiOS/commit/553ec9f996a4781549b52d14af4257d17d3e4737)
 uses the V54 rear groups' primary stream properties, converts Fig exposure gain to milli-EV
@@ -194,6 +201,21 @@ session's cgroup). It opens no input device, asks for no realtime class or nice 
 and never blocks xnuhost: commands to it are non-blocking sends, a full socket drops a frame note, not a frame.
 SIGKILL is enough for xnuhost; for the HAL see "In a session", point 4.
 
+## Native profile inventory
+
+With iOS stopped, `bin/camctl --backend auto inventory` writes a
+[oneios-camera-v1 record](../../../docs/port-handoff/rear-hal.md#lens-inventory)
+for every assigned lens. The direct `--backend hal inventory` path can reveal physical
+lenses that One UI's NDK enumeration omits. Neither command opens a capture stream,
+claims a provider callback, stops Android services or adjusts the torch. During a live
+session use the matching rows in the current helper's startup log. The helper reports the
+same inventory it uses for role routing.
+
+If a primary back end refuses an open, the helper checks the other back end's own
+role and facing. When available, that route supplies its physical ID, logical parent,
+orientation, preview, frame rate and still size, including after a later switch.
+A missing telephoto cannot silently turn into a wide capture labeled telephoto.
+
 ## On the phone: camctl (root, One UI running)
 
 ```sh
@@ -337,9 +359,14 @@ The earlier `0x17` raw-distance request stays supported for existing guest provi
 provider returns the last valid manual position on property reads and keeps the existing 8-bit
 `FocusPosition` frame attachment. Install the matching provider, xnuhost and camera helper.
 
-The HAL applies Single and Auto flash only to the dedicated still request and restores preview
-metadata on the next request. Preview on either back end preserves continuous torch. The NDK
-fallback does not have a dedicated still-flash request.
+On every lens change the native bridge asks the new lens for its largest supported still within
+the shared lane. The guest keeps the original connection's frame dimensions. A 4000x3000 lens
+can therefore switch to a 4080x3060 source without forcing the new sensor to a small preview size.
+The HAL obtains a Camera3 photo template once per configured still stream, reapplies the live
+controls, then restores the preview settings on the next request. Providers missing the template
+use the preview defaults with explicit still capture intent. Single and Auto flash apply only to
+the dedicated photo request. Both preview back ends preserve continuous torch. The NDK fallback
+lacks a dedicated still-flash request. See [rear HAL tests and limits](../../../docs/port-handoff/rear-hal.md).
 
 **Host-tested and Android cross-built, not booted.** Run the crate tests and Android
 build above. Stage `bin/oneios-camera` with the matching `bin/xnuhost` and guest ISP

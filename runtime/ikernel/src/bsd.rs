@@ -60,6 +60,14 @@ fn host(r: impl HostRet) -> Sys {
     }
 }
 
+#[inline]
+fn written(fd: c_int, bytes: isize) -> Sys {
+    if bytes > 0 {
+        bsd_fs::revision::changed(fd);
+    }
+    host(bytes)
+}
+
 fn fd_guest_path(fd: c_int, out: &mut [u8; path::kMax]) -> bool {
     let mut name = [0; 64];
     let mut host = [0u8; path::kMax];
@@ -333,6 +341,9 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
             ));
         }
         let fd = open(host_path.as_ptr(), lflags, if narrow { want | 0o600 } else { want });
+        if fd >= 0 {
+            bsd_fs::revision::opened(fd, host_path, lflags);
+        }
         if fd >= 0 && narrow {
             d::set_guest_mode(None, fd, want, true);
         }
@@ -543,6 +554,7 @@ fn fcntl_flags_from_linux(l: c_int) -> c_int {
 fn duplicated(from: c_int, to: c_int, clofork: bool) -> Sys {
     if to >= 0 {
         kevent::socket_duplicated(from, to);
+        bsd_fs::revision::duplicated(from, to);
         bsd_net::necp_duplicated(from, to, clofork);
     }
     host(to)
@@ -1839,21 +1851,9 @@ fn eventlink_result(kr: u64, count: u64) -> Sys {
 fn eventlink_wait_trap(a: &[u64], signal: bool) -> Sys {
     let deadline = a[if signal { 3 } else { 2 }];
     let option = a[if signal { 5 } else { 4 }];
-    let mut timeout_ns: i64 = -1;
-    if option & 1 != 0 {
-        timeout_ns = 0;
-    } else if deadline != 0 {
-        let now = commpage::absolute_time();
-        if deadline <= now {
-            timeout_ns = 0;
-        } else {
-            let ns = u128::from(deadline - now) * u128::from(commpage::kTimebaseNumer)
-                / u128::from(commpage::kTimebaseDenom);
-            timeout_ns = if ns > i64::MAX as u128 { -1 } else { ns as i64 };
-        }
-    }
+    let deadline = if option & 1 != 0 { Some(0) } else { (deadline != 0).then_some(deadline) };
     let mut count = a[1];
-    let kr = ipc::eventlink_wait(a[0] as u32, &mut count, signal, timeout_ns);
+    let kr = ipc::eventlink_wait(a[0] as u32, &mut count, signal, deadline);
     eventlink_result(kr, count)
 }
 
@@ -1892,6 +1892,14 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             Sys::ok(1)
         }
         B_exit => do_exit(a[0] as c_int),
+        B_aio_read
+        | B_aio_write
+        | B_aio_fsync
+        | B_aio_suspend
+        | B_aio_suspend_nocancel
+        | B_aio_error
+        | B_aio_return
+        | B_aio_cancel => crate::bsd_aio::call(num, a),
         B_read | B_read_nocancel => unsafe {
             let mut r = read(a[0] as c_int, gp(a[1]), a[2] as usize);
             if r < 0 && errno() == EFAULT && memobj::prepare_write(a[1], a[2]) {
@@ -1927,7 +1935,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
                 logf!("[pid %d fd %d] %.*s", proc::self_pid(), fd, a[2].min(900) as c_int, gp::<c_char>(a[1]));
             }
-            host(r)
+            written(fd, r)
         },
         B_pread | B_pread_nocancel => unsafe {
             let mut r = pread(a[0] as c_int, gp(a[1]), a[2] as usize, a[3] as off_t);
@@ -1936,9 +1944,11 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             host(r)
         },
-        B_pwrite | B_pwrite_nocancel => unsafe { host(pwrite(a[0] as c_int, gp(a[1]), a[2] as usize, a[3] as off_t)) },
+        B_pwrite | B_pwrite_nocancel => unsafe {
+            written(a[0] as c_int, pwrite(a[0] as c_int, gp(a[1]), a[2] as usize, a[3] as off_t))
+        },
         B_pwritev | B_pwritev_nocancel => unsafe {
-            host(pwritev(a[0] as c_int, gp::<iovec>(a[1]), a[2] as c_int, a[3] as off_t))
+            written(a[0] as c_int, pwritev(a[0] as c_int, gp::<iovec>(a[1]), a[2] as c_int, a[3] as off_t))
         },
         // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
         B_guarded_write_np => unsafe {
@@ -1946,15 +1956,17 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if torch::is_inherited_writable(fd) {
                 return Sys::fail(d::EPERM_);
             }
-            host(write(fd, gp(a[2]), a[3] as usize))
+            written(fd, write(fd, gp(a[2]), a[3] as usize))
         },
-        B_guarded_pwrite_np => unsafe { host(pwrite(a[0] as c_int, gp(a[2]), a[3] as usize, a[4] as off_t)) },
+        B_guarded_pwrite_np => unsafe {
+            written(a[0] as c_int, pwrite(a[0] as c_int, gp(a[2]), a[3] as usize, a[4] as off_t))
+        },
         B_guarded_writev_np => unsafe {
             let fd = a[0] as c_int;
             if torch::is_inherited_writable(fd) {
                 return Sys::fail(d::EPERM_);
             }
-            host(writev(fd, gp::<iovec>(a[2]), a[3] as c_int))
+            written(fd, writev(fd, gp::<iovec>(a[2]), a[3] as c_int))
         },
         B_readv | B_readv_nocancel => unsafe {
             let iov = gp::<iovec>(a[1]);
@@ -1998,7 +2010,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if r < 0 && bsd_net::net_lo_reconnect(fd) {
                 r = writev(fd, gp::<iovec>(a[1]), a[2] as c_int);
             }
-            host(r)
+            written(fd, r)
         },
         B_guarded_close_np | B_close | B_close_nocancel => unsafe {
             let fd = a[0] as c_int;
@@ -2016,7 +2028,13 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 crate::baseband::close_device_fd(fd);
             }
             let lo = if fd >= 0 { bsd_net::net_lo_closing(fd) } else { -1 };
-            let r = host(close(fd));
+            let r = {
+                let _aio = crate::bsd_aio::replacing(fd);
+                if fd >= 0 {
+                    bsd_fs::revision::closed(fd);
+                }
+                host(close(fd))
+            };
             bsd_net::net_lo_closed(lo);
             r
         },
@@ -2061,7 +2079,8 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if to == log::kLogFd {
                 return Sys::fail(d::EBADF_);
             }
-            if from != to && to >= 0 && fcntl(from, F_GETFD) >= 0 {
+            let replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
+            if replacing {
                 let err = kevent::fd_closed(to);
                 if err != 0 {
                     return Sys::fail(err);
@@ -2069,7 +2088,11 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 bsd_net::net_fd_closed(to);
                 lo = bsd_net::net_lo_closing(to);
             }
-            let r = duplicated(from, dup2(from, to), false);
+            let result = {
+                let _aio = replacing.then(|| crate::bsd_aio::replacing(to));
+                dup2(from, to)
+            };
+            let r = duplicated(from, result, false);
             bsd_net::net_lo_closed(lo);
             r
         },
@@ -2085,7 +2108,8 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if to == log::kLogFd {
                 return Sys::fail(d::EBADF_);
             }
-            if to >= 0 && fcntl(from, F_GETFD) >= 0 {
+            let replacing = to >= 0 && fcntl(from, F_GETFD) >= 0;
+            if replacing {
                 let err = kevent::fd_closed(to);
                 if err != 0 {
                     return Sys::fail(err);
@@ -2093,11 +2117,11 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 bsd_net::net_fd_closed(to);
                 lo = bsd_net::net_lo_closing(to);
             }
-            let r = duplicated(
-                from,
-                sys::dup3(from, to, if flags & d::O_CLOEXEC_ != 0 { O_CLOEXEC } else { 0 }),
-                flags & d::O_CLOFORK_ != 0,
-            );
+            let result = {
+                let _aio = replacing.then(|| crate::bsd_aio::replacing(to));
+                sys::dup3(from, to, if flags & d::O_CLOEXEC_ != 0 { O_CLOEXEC } else { 0 })
+            };
+            let r = duplicated(from, result, flags & d::O_CLOFORK_ != 0);
             bsd_net::net_lo_closed(lo);
             r
         },
@@ -2363,15 +2387,18 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
         },
         B_gettimeofday => unsafe {
-            let mut tv = zeroed::<timeval>();
-            gettimeofday(&mut tv, ptr::null_mut());
+            if (a[0] != 0 && !vm::range_in_guest(a[0], 16)) || (a[2] != 0 && !vm::range_in_guest(a[2], 8)) {
+                return Sys::fail(d::EFAULT_);
+            }
+            let Some((tv, ticks)) = commpage::wall_sample() else {
+                return Sys::fail(d::EIO_);
+            };
             if a[0] != 0 {
-                let v = [tv.tv_sec as i64, tv.tv_usec as i64];
+                let v = [tv.tv_sec as i64, (tv.tv_nsec / 1_000) as i64];
                 ptr::write_unaligned(gp::<[i64; 2]>(a[0]), v);
             }
             if a[2] != 0 {
-                let t = commpage::absolute_time();
-                ptr::write_unaligned(gp::<u64>(a[2]), t);
+                ptr::write_unaligned(gp::<u64>(a[2]), ticks);
             }
             Sys::ok2(0, 0)
         },

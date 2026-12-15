@@ -1,5 +1,9 @@
 # GPU: virtio-gpu 3D on the phone's Adreno
 
+For native iKernel on the S24 Ultra, see the [CoreVideo and IOKit backports](port-handoff/idroid-60c27551.md).
+Boot 48 reported a 256-byte CoreVideo default and committed the first 1440×3120
+Vulkan frame. The alignment setting alone gives no measure of frame pacing.
+
 > **The Galaxy A56 (Xclipse 540, iOS 16.5)** has its own GPU port, Metal on Mesa radeonsi without Vulkan: [a56-gpu.md](a56-gpu.md) (2026-11-24). The **Galaxy A55 (Xclipse 530)** shares the amdgpu render node but not yet the renderer: its first path is 2D (`gpu=2d`, [a55.md](a55.md)).
 
 Owner: fable-gpu. Date: 2026-11-10. The Metal path of OneiOS, as Droid-VM runs it on the same SoC: the guest's
@@ -2531,13 +2535,35 @@ Stage the rebuilt `bin/ikernel-gpuhost` with its matching runtime. Compare `gpu-
 `still in flight after 50 ms`, `ikernel: scanout:` and `thermal:` during app switching and
 check visually for stale frames on lock and wake.
 
-Two upstream iDroid changes are now in the Rust port. IOSurface creation normalizes four known
+Two upstream iDroid changes are now in the Rust port. IOSurface creation normalizes known
 lossless formats to linear storage before allocation. Unknown compressed formats still return
 `kIOReturnUnsupported`. GPU placement scans run at most twice per second during queue creation
 bursts and reuse successful placements. If a caller enables Android frame hints, capped sessions
 prioritize the reporting, window and frame threads. Native takeover still passes `--no-frame-hint`.
 Host tests cover both changes. Check wallpaper saving, Safari video, and app transitions on the phone.
 See [linear surfaces](https://github.com/tiann/iDroid/pull/1050) and [thread selection](https://github.com/tiann/iDroid/commit/2578e0cbf5ba4a7b3e6709dd72a511e160aec3bf).
+
+**Boot 38, S24 Ultra, 24B156.** SpringBoard repeatedly requested 1440 × 3120
+`&8f0` snapshots. The previous four-format list rejected these before allocation.
+Native iKernel now maps lossless `&8f0` and `&8v0` to linear `420f` and `420v`
+respectively. It discards tile strides and size estimates, validates the chroma
+geometry and allocates both NV12 planes with the negotiated alignment. This
+happens once at creation without CPU conversion on presentation. Host tests
+cover the observed size, odd sizes, 64 and 256 byte alignment, both ranges and
+invalid geometry. Android arm64 compilation passed. Pending phone verification
+with a rebuilt `ikernel` during lock, unlock and wallpaper preview.
+
+Boot 38 showed active GPU queues for BackBoard, SpringBoard, PosterBoard and
+MercuryPosterExtension. During preview, separate faults in vImage's ARGB8888
+channel writer terminated MercuryPosterExtension. Check extension survival
+and the displayed colors independently of the IOSurface creation result.
+
+The next build pairs [the iKernel snapshot writer fix](port-handoff/g4.md#concurrent-snapshot-writers)
+with [Reims image ownership and storage views](port-handoff/metal-wallpaper.md).
+Rebuild `ikernel` and `libreims_vgpu.so`. These fixes retain the active Metal path.
+Host verification covers a second worker's pending fault after restoration and
+cross-format views through successive image moves. Neither result proves the
+displayed wallpaper colors on hardware.
 
 Reims groups padded texture transfer ranges into consecutive 4 KiB synchronization runs, tracking
 reads and writes separately. Small row or image gaps no longer make a tall texture transfer
@@ -2655,6 +2681,79 @@ between 320029.334 and 320030.088 during the second lock. The two changes
 [combining brightness writes](https://github.com/akshaynexus/OneiOS/commit/ad836718)
 do not eliminate the stall. These runs had different thermal conditions and do
 not isolate the performance effect of either change.
+
+### Native AOD input and wake latency
+
+Boot 38 had 27 GPU hold releases during 127 seconds with just two clock
+updates. Raw touch and pen contacts still reach iOS during AOD, but do not
+start CPU or GPU holds there. The side key, double tap, accepted wake and
+real animation still trigger boosts. The KGSL worker checks temperature
+and applies or restores the floor before walking the thread list. An On
+transition following an active side-key hold extends the hold without a
+second wake poke. See [Boot 38 pacing](port-handoff/boot38-pacing.md)
+for the host tests and phone checks. A refresh request alone cannot
+establish panel cadence.
+
+### Native display queue ordering after Boot 35
+
+During the second lock, Reims reported 16 and 32 panel frames in successive
+windows with zero drops and zero release waits. MercuryPosterEx completed 30
+buffers in the first window. BackBoard reported 504.8 ms of GPU time over 37
+completions and at most 5 ms from GPU end to host delivery. The 50 ms warning
+measures the wait for a Reims reply after posting. It does not measure time
+spent acquiring the host's present mutex. These logs show concurrent work but
+cannot assign the six delays to individual Vulkan submissions.
+
+The [native Metal scheduler overlay](../runtime/ikernel-gpuhost/patches/metal2vulkan/0013-prioritize-ready-display-and-stage-fence-updaters.patch)
+compares newly ready work with queues that just regained submission room.
+Previously any released hold beat a fresh display command. Now higher effective
+priority wins and the held command wins ties. A fence waiter first sends its
+required producer, following earlier holds if the producer has no staged group.
+This prevents repeatedly selecting the waiter and trying to flush an empty group.
+Event priority inheritance checks the event identity and signal value before
+taking its mutex. Surface holds, reply timing, rendering and thermal limits are unchanged.
+
+Host checks covered 71 GPU host tests and 19 scheduler, fence and event tests
+on Mesa lavapipe without the Vulkan validation layer. **Not booted** for this
+change. Rebuild with `oneios-tool build ikernel gpu --gpu-parts lib` and stage
+the matching runtime with the new `gpu/lib/libreims_vgpu.so`. Keep the previous
+library for rollback. Repeat both Boot 35 drags and locks at comparable starting
+temperatures. Compare scanout FPS, drops, release waits, 50 ms warnings,
+BackBoard delivery and thermal pressure. Check wallpaper, app transitions and
+lock/wake for stale frames.
+
+### Native scanout fence ownership after Boot 35
+
+The first-flip host test waits on the actual readiness callback. The fake
+display records the flip before returning to the worker, so its flip count
+alone cannot establish that the callback has run. The test also joins the
+worker before checking for a second signal. This fixes an intermittent
+parallel-test failure without changing live display scheduling.
+
+On the S24 Ultra, the first flip at 319894.204 reported `acquire_fence=yes`,
+`out_fence=yes` and `release_fence=prev(sde_output_fence)`. The ten seconds
+ending at 319924.390 had 1,105 flips with no skips, drops or busy retries.
+In this path xnuhost duplicated each KMS output fence locally and later closed
+that extra descriptor. Keeping the original on the displayed frame saves one
+duplicate and one close per fenced flip. Scanout socket control data and the
+single received descriptor now use stack storage.
+
+An `EBUSY` retry stops polling a signaled fence but keeps it for `RELEASED`.
+On Qualcomm command-mode panels the peer gets the outgoing frame's own
+`PP_DONE` fence through `SCM_RIGHTS`. If the buffer was forgotten while on
+screen, the original descriptor moves with it until retirement. Video-mode
+DRM still releases the outgoing frame with the replacing commit's fence.
+
+Host checks in `runtime/` (`cargo test --locked -p xnuhost --lib ikernel_host::scanout_link`)
+cover descriptor identity, delayed retirement, malformed packets, busy retries,
+video mode and lock/wake. All 15 scanout tests passed. The full xnuhost library
+rerun passed with 617 tests and three ignored. Android arm64 `cargo check`
+passed. **Not booted**. Stage the rebuilt `bin/xnuhost` in
+the matching native runtime and keep the previous binary for rollback. Repeat
+the drags and locks and compare the first flip, `ikernel: scanout:` totals,
+`gpu-host: the scanout:` release waits and `thermal:` at similar temperatures.
+Check visually for stale frames. This work scales with flips and does not
+explain the system CPU spikes during long gaps between AOD updates.
 
 ### Radeon AIR shader reuse and persistent cache
 

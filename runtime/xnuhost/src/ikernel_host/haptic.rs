@@ -101,9 +101,8 @@ impl<S: Sink> HapticDetector<S> {
     }
 
     pub fn feed(&mut self, pcm: &[u8]) {
-        for chunk in pcm.chunks_exact(2) {
-            let v = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
-            self.sample(v);
+        for &chunk in pcm.as_chunks::<2>().0 {
+            self.sample(i32::from(i16::from_le_bytes(chunk)));
         }
     }
 
@@ -257,6 +256,7 @@ impl Sink for BridgeSink {
 
 fn bind_seqpacket(path: &str) -> io::Result<OwnedFd> {
     let cpath = CString::new(path).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: sockaddr_un contains only an integer family and a byte array, both valid when zeroed.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     let bytes = cpath.as_bytes_with_nul();
@@ -476,7 +476,6 @@ mod tests {
         // Sustained 80 ms 150 Hz vibration followed by 15 ms silence.
         det.feed(&sine_pcm(150.0, 18_000.0, 80));
         det.feed(&vec![0u8; (RATE as usize * 15 / 1000) * 2]);
-        drop(det);
         assert!(rec.taps.len() >= 2);
         assert!(!rec.sustains.is_empty());
         assert_eq!(rec.ends, 1);
@@ -484,6 +483,8 @@ mod tests {
 
     #[test]
     fn haptic_server_plays_waveform_on_sim_actuator() {
+        use std::os::fd::AsFd;
+
         let dir = std::env::temp_dir().join(format!("oneios-ik-haptic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -491,25 +492,16 @@ mod tests {
         let haptic = Arc::new(Haptic::open_sim().unwrap());
         let mut srv = HapticServer::start_with(sock_path.display().to_string(), haptic.clone()).unwrap();
 
-        let cpath = CString::new(sock_path.display().to_string()).unwrap();
-        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        for (d, &s) in addr.sun_path.iter_mut().zip(cpath.as_bytes_with_nul().iter()) {
-            *d = s as libc::c_char;
-        }
-        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
-        assert!(fd >= 0);
-        let len =
-            (std::mem::offset_of!(libc::sockaddr_un, sun_path) + cpath.as_bytes_with_nul().len()) as libc::socklen_t;
-        assert_eq!(unsafe { libc::connect(fd, (&raw const addr).cast(), len) }, 0);
+        let fd = crate::ikernel_host::scanout_link::connect_seqpacket(sock_path.to_str().unwrap()).unwrap();
         let pcm = sine_pcm(180.0, 20_000.0, 10);
-        assert!(unsafe { libc::send(fd, pcm.as_ptr().cast(), pcm.len(), 0) } > 0);
-        unsafe { libc::close(fd) };
+        let sent = xh_core::fd::send_with_fds(fd.as_fd(), &[io::IoSlice::new(&pcm)], &[], 0).unwrap();
+        assert_eq!(sent, pcm.len());
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while haptic.stats().vib < 1 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        // play_peer closes its socket after processing the waveform and reaching EOF.
+        // SAFETY: fd owns the connected socket and SHUT_WR leaves it open for the hangup.
+        assert_eq!(unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_WR) }, 0);
+        let events = xh_core::fd::poll_one(fd.as_fd(), libc::POLLHUP, 2_000, false).unwrap();
+        assert_ne!(events & libc::POLLHUP, 0, "haptic server did not finish the waveform");
         srv.stop();
         assert!(haptic.stats().vib >= 1, "expected at least one vib from haptic waveform");
         let _ = std::fs::remove_dir_all(&dir);

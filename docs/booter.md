@@ -2022,8 +2022,8 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   finished reading the buffer into DDIC GRAM — tear-free buffer release without `RETIRE_FENCE`'s premature `wr_ptr_irq`
   wakeup, with `RETIRE_FENCE` as fallback; `max_inflight = 2`, NO `OUT_FENCE_PTR` and NO `PAGE_FLIP_EVENT`), Commit N+1
   enters hardware ahead of TE while Commit N transfers so scanout sustains `120 Hz` (`8.33 ms`). Using
-  `ATOMIC_ALLOW_MODESET` (instead of legacy `SETCRTC`) forces Qualcomm `msm_drm` / Samsung `mcd_panel` LTPO panels to
-  switch out of idle One UI's 30 Hz/60 Hz VRR rate into 120 Hz; if `/sys/class/lcd/panel/vrr` still reports a lower rate
+  `ATOMIC_ALLOW_MODESET` on Qualcomm `msm_drm` requests the 120 Hz mode when One UI left the panel in a 30 Hz or
+  60 Hz mode. If `/sys/class/lcd/panel/vrr` still reports a lower configured rate
   after the first modeset (for example if DRM's cached CRTC mode already matched via `drm_mode_equal`), `drm_init`
   performs a same-resolution alternate-rate bounce (`bounce -> target`) so `dsi_display_set_mode` reprograms the DDIC to
   the target refresh rate. On non-Qualcomm atomic drivers without connector `RETIRE_FENCE`, `Present::Atomic` falls back
@@ -2077,10 +2077,14 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   late but keeps both the previous front buffer and the target pinned. If there is still no completion at 1 s,
   or the event source fails, the runtime returns to Android without reusing either. An EBUSY (a commit of the driver's own, which sends no event) leaves the frame ready and retries after 4 ms (or sooner
   if a prior flip event arrives), and `drm_show` wakes `xh-drm-flip` whenever a flip is queued so its deadline is
-  always armed. On Samsung LTPO panels (`/sys/class/lcd/panel/{vrr,vrr_lfd}`), `drm_init` logs the panel's VRR mode
-  and hardware LFD range (`display: panel VRR: ...`, silent no-op on non-Samsung panels) and, unless
-  `ONEIOS_DISPLAY_VRR=off` or `display-vrr=off` is set, clears any stuck `client=disp` LFD cap and restores the
-  original state on `display::close` (strictly read-only on unknown formats; never touches `/sys/power`). On
+  always armed. On Samsung LTPO panels, `drm_init` reads `/sys/class/lcd/panel/{vrr,vrr_lfd}` once for the
+  initial mode and normal LFD policy (`display: panel VRR:`). The control link's `display.vrr` is true for a
+  variable normal range, false for a fixed one and unknown without a valid mode and range. Neither field
+  measures physical refresh. The [SM-S928 block format](hardware.md#s24-ultra-panel-policy-boot-35)
+  stays read-only, including during AOD and wake. Only a single legacy inline `client=disp, scope=normal`
+  divider row with zero scalability and valid mode and range is eligible for automatic cap clearing.
+  After a successful write the cached range is invalid and `display::close` restores the saved request.
+  `ONEIOS_DISPLAY_VRR=off` or `display-vrr=off` disables those legacy writes. On
   `display::close`, `Drm.closed` is set before `DROP_MASTER` and `xh-drm-flip` is woken to exit cleanly so neither the
   flip nor copy thread issues KMS ioctls after master hand-back. Only a flip
   the driver refuses for good steps down, once and logged: to a `SETCRTC` a frame (a whole commit, which a
@@ -2581,6 +2585,10 @@ line longer than 2-3 s.
 ### 2.9a The USB gadget in the log (`src/usb.rs`, 2026-11-13)
 
 The [opt-in native USB mux](usb.md) adds a FunctionFS interface to the adb gadget during iKernel takeover.
+The [switch watcher](port-handoff/usb-watcher.md) shares one shell sample of the UDC and cable attributes
+between its state and repair checks. On an SM-S928 takeover, if the original Samsung `sec_charging,adb`
+composite remains unbound after re-arming and a rejected rebind, the second existing attempt can request
+adb alone. The saved One UI configuration remains the return target. This recovery is host-tested only.
 Outside this option xnuhost never opens, writes or binds anything of USB, the USB gadget, configfs, Type-C or power supplies but
 the battery and thermal bridges' reads of named files of `/sys/class/power_supply/battery` and of `online` of
 `usb`, `ac`, `wireless` and `pogo` there (read only; checked in the sources, 2026-11-13), and it sets no property. Keeping
@@ -2732,6 +2740,13 @@ that names them, and `oneios-tool ioslog` reads the job states from the Data sto
 
 ### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`)
 
+The native iPhone runtime serves positional file I/O for the MediaToolbox disk cache.
+Each participating process starts one file worker on first use. It parks when there
+is no work. Overlapping Mach receive watches keep distinct registrations, so deleting
+an older dispatch source leaves the replacement subscribed. See the
+[Boot 45 playback investigation](port-handoff/boot45-playback.md) for validation,
+remaining limits and the stopped-root file test.
+
 `engine=xnu|ikernel` (default `xnu`; `--mode ikernel` is the same as `--set engine=ikernel` and keeps `mode=takeover`,
 the OneOS session; `runtime=` stays the runtime folder) chooses what runs iOS. With `ikernel`, xnuhost starts the
 ikernel executable (a separate GPL program, `runtime/ikernel`) as an ordinary child and is its driver bridge and
@@ -2817,9 +2832,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   converted to B,G,R,X on a persistent strip pool
   (`strips.rs`: one worker per CPU less the caller, at most 3, plus the caller; never one thread per frame). A frame of
   another size is drawn at the top left, cut to the panel. Every 10 s: `ikernel: panel frames N in 10 s (seq S, D not
-  shown), convert avg/max A/M ms on T threads`. `IDPW`: `ikernel: panel power on|off, refresh N Hz`, forwarded to
+  shown), convert avg/max A/M ms on T threads`. `IDPW`: `ikernel: panel power on|aod|off, refresh N Hz`, forwarded to
   `onebridges::brightness` (backlight + touch IC power, restored on exit; a power-key press wakes the touch IC). Writes
-  to the link time out after 100 ms and end it.
+  to the link time out after 100 ms and end it. The [native boost policy](port-handoff/boot38-pacing.md)
+  uses the IDPW and brightness states to distinguish active input from contacts during AOD.
 - Touch and side keys (`touch.rs`): /dev/input/event* read by one thread in one poll, nothing grabbed (the side keys
   still reach One UI's switch readers). The touchscreen's report buffer is allocated once when it opens.
   Multitouch protocol B: per SYN_REPORT one `IDTM` (the kernel's CLOCK_MONOTONIC
@@ -2830,6 +2846,24 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   the lock animation. A power press or accepted double tap from AOD requests the ordinary wake
   hold. Full display-off cancels the hold and defers boosting to panel wake. See the
   [native KGSL policy](gpu.md#native-ikernel-kgsl-idle-boost).
+- Native network (`net_uplink.rs`): Wi-Fi association and DHCP use separate deadlines. If the
+  initial address request fails, the radio worker retries after 500 ms with exponential backoff
+  up to 15 seconds. Link loss or power-off cancels the deadline. No second supplicant join is
+  sent. Normal lease renewal and rebinding use the acknowledged T1 and T2 deadlines.
+  [Temporary AP selection](port-handoff/boot41-bssid.md) lasts only through association.
+  A protected network with a fresh, strong 5 GHz candidate can use it for an automatic join.
+  The worker releases the selection before DHCP so roaming remains possible.
+  On eligible links [idle AWDL discovery](port-handoff/boot42-awdl.md) reduces
+  off-channel visits during a station transfer. Peer activity restores full discovery.
+  The [native resolver](port-handoff/native-dns.md) uses an explicit `IDROID_RESOLV_CONF` or
+  the atomically published takeover file. The file contains up to four distinct resolvers from
+  the primary network. Offline it contains only a comment.
+  On a legal 5 GHz AWDL home channel the [native idle scheduler](port-handoff/boot39-awdl.md)
+  splits duplicate wildcard visits across passes. On the S24 Ultra,
+  [passive surveys](port-handoff/boot43-awdl.md) release the shared radio
+  after a full sweep or earlier when a download starts. Explicit discovery, peer traffic and
+  service registrations use the full schedule. The [socket path](port-handoff/boot39-throughput.md)
+  preserves TCP receive autotuning when Linux would clip a large buffer request.
 - Motion sensors (`sensors.rs`): onebridges::sensors (SSC over QRTR; light, pressure and proximity not opened). Only
   what iOS asks for with `IDSR`, at most at its interval (`IDTM` + `IDSN`); the accelerometer as the gravity vector in
   g (face up z = -1), the gyroscope rad/s, the magnetometer microtesla. Orientation (sensor 5) is sent when it changes, from
@@ -2847,9 +2881,13 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   pending joins while powered off. The Bluetooth link retires tracked connections after
   a successful controller reset completion, including new connections that arrived
   while the reset was pending.
-- Audio and volume: at `ikernel: audio link on ADDR` xnuhost connects, reads `IDAU`, starts `bin/oneios-audio` (One
-  UI's audioserver through AAudio) and writes the PCM to it, 16-bit mono (doubled) or stereo; other sizes are read and
-  dropped with one line. At `ikernel: volume link on PATH` it reads `IDVL` (0..1) and scales the PCM by it.
+- At `ikernel: audio link on ADDR`, xnuhost reads the `IDAU` format and waits for a complete frame before
+  starting AAudio output. Native 48 kHz stereo S16 requests PCM passthrough in `AU_START.reserved`.
+  The audio thread can wait up to 20 ms for a whole packet on a busy helper socket. Mono is doubled.
+  Unsupported formats are drained. The separate `IDVL` volume still scales samples below unity.
+  The native speaker writer can start while the helper reads the Android volume index.
+  A new START preserves pending MMAP recovery. See [Boot 46 audio](port-handoff/boot46-pcm.md).
+  Update `bin/oneios-audio` together with xnuhost. See [audio validation](hardware.md#6-audio).
 - Zero-copy GPU scanout link (`scanout_link.rs`, `runtime/ikernel-gpuhost/PROTOCOL.md`): bound and listening on
   `@oneios-scanout` (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte packets + `SCM_RIGHTS`) before `ikernel-gpuhost` starts.
   With `ikernel-hdr=1`, [native HDR presentation](hdr.md) negotiates AB30 and tests a disposable
@@ -3075,6 +3113,15 @@ registration is a separate result. Only an explicit interface open assigns a `ba
 owner. `xnuhost` ignores writes and closes from a replaced connection. The native bridge filters
 shared eUICC slot metadata. See [cellular validation and limits](cellular.md#native-ikernel-euicc-boundary-takeover).
 
+On a native V54AP 24B156 root with a host firmware manifest, the CommCenter child
+can request this discovery before entering dyld. The host must complete an actual
+NAS request on the operating transport to select [host-managed modem startup](cellular.md#host-managed-modem-startup).
+This does not assign the QMUX channel to the platform connection. The native
+worker retains its own NAS watcher while powered. Closing a guest PCI interface
+releases its clients without repeating the NAS startup request on reopen. Power-off
+releases the watcher. A rejected power request returns `-EAGAIN` without changing
+the power preference. See the [Boot 37 QMUX lifetime analysis](port-handoff/qmux-lifetime.md).
+
 ### S26 Ultra baseband descriptor
 
 The SM-S948B experiment publishes the guest baseband descriptor only after the native cellular worker starts and the existing eligibility checks pass. It uses the scalar descriptor variant, without importing device-tree links or opaque firmware configuration. See [cellular.md](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra).
@@ -3086,3 +3133,15 @@ Each pending start has its own acknowledgement. Controls replay after
 startup, repeated zoom values coalesce and preview processing reuses
 parallel workers. A short socket write retains the frame and advances
 the offset without copying the unsent pixels. See [V54 camera routing](hardware.md#v54-native-camera-routing-on-the-galaxy-s24-ultra).
+
+For a native update, keep `xnuhost`, `oneios-camera` and `camctl` together.
+The [V54 sync](building.md#updating-native-v54-camera-support) reads available
+lens roles and geometry before building the guest profile.
+
+### Native thermal and network reporting
+
+On SM-S928, iOS and the control report use the [enclosure warning](../runtime/bridges/thermal/README.md#native-s24-ultra-enclosure-warning).
+Background backoff and the host thermal log retain the aggregate pressure.
+The [guest lease publisher](port-handoff/boot47-wifi.md) and
+[AirLink subscription handling](port-handoff/airdrop-boot47.md) cover separate
+paths for infrastructure Wi-Fi and peer discovery.

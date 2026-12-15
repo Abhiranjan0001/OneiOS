@@ -233,6 +233,27 @@ GPU memory on this phone (2026-11-11, `gpuctl` of runtime 0.1.3 as root; `docs/g
 
 ## 3. Wi-Fi and network
 
+For native iKernel, see [known-network discovery](port-handoff/wifi-autojoin.md) for guest clock
+conversion and scan cache aging. [Native access point selection](port-handoff/boot41-bssid.md)
+keeps a specific guest choice and favors a strong 5 GHz radio on eligible automatic joins.
+The [native AWDL scheduler](port-handoff/boot42-awdl.md) also spaces out wildcard
+visits while a transfer is using that radio. The [S24 Ultra transfer test](port-handoff/boot43-awdl.md)
+compares the same local download across takeovers and One UI. The
+[Wonder bridge](port-handoff/boot44-wonder.md) distinguishes advertised
+hopping support from successful setup. Explicit services keep their normal cadence.
+Boot 42 joined at 5220 MHz and released the selection before DHCP. The [Bonjour and AirPlay checks](airdrop.md) cover interface indices
+and multicast after DHCP. [VideoToolbox streaming](port-handoff/airplay-codec.md) covers the separate
+encoder path. Boot 36 reached the 96×96 encoder warm-up. A receiver session is still needed.
+
+On Boot 36 the first Wi-Fi configuration had no address. The next attempt obtained a lease
+15.12 seconds later. App Store started during the gap. Native takeover now retries early
+address failures after 500 ms, doubling the interval up to 15 seconds without repeating the
+Wi-Fi join. The [resolver file](port-handoff/native-dns.md) changes with the primary network.
+The host no longer treats the gateway as a DNS server without an advertised DNS address.
+Host tests cover delayed DHCP, retry bounds, cellular failover and offline DNS.
+On the phone, check the time from `join done` to `DHCP lease` when the first attempt fails,
+then confirm `phone ikernel status` shows an address, gateway and DNS servers.
+
 **Switches (2026-11-23, docs/switches.md):** `wifi-ring-wait=0` (a frame for iOS on a full ring is dropped at once),
 `wifi-send-wait=0` (EAGAIN fails the frame), `wifi-buffers=0` (the kernel's socket buffers), `wifi-joined-scan=low|plain`
 (no cached answer; plain: no scan flags) and the kernel's `oneios-wifi-rssi=0` (no RSSI_CHANGED) each turn one change of
@@ -260,10 +281,13 @@ The native Wi-Fi worker rejects queued association requests after power-off and 
 delayed scan completions. It discards the scan cache at power-off, so a queued scan after
 the next power-on requests fresh results. iOS still chooses which network to join.
 
-Boot 23 shows `airplayd` started, while the saved Wi-Fi logs show a scan and no completed
-join in that session. AirPlay discovery and streaming remain unverified. On the next
-phone test, join the same Wi-Fi network as the receiver, verify it appears in the
-AirPlay picker, play audio or video, and repeat after disconnecting and rejoining Wi-Fi.
+On the S24 Ultra, Boot 40 joined Wi-Fi before input, acquired a DHCP lease and found both
+test receivers through the guest's Bonjour service. The owner reported 490 Mbps in Safari
+on Fast.com. The [phone measurements](port-handoff/boot39-throughput.md#boot-40-on-the-s24-ultra)
+cover the combined build. Two later leave requests still need investigation.
+See the [native AWDL scheduler](port-handoff/boot39-awdl.md) and
+[AirPlay connection path](port-handoff/airplay-connect.md) for the scope of these fixes.
+Check audio playback and reconnection separately from discovery.
 
 ### The phone [F, read on the owner's phone 2026-11-12 unless marked]
 
@@ -2861,6 +2885,33 @@ Actuator, `server: up 1`, `chain: made 1`, no feedback asked yet).
 
 ## 6. Audio
 
+### Native iKernel PCM playback
+
+The S24 Ultra Boot 36 playback session recorded 37 underruns and 2,848 dropped frames. The native
+speaker path now waits for actual PCM before opening output and passes complete interleaved 48 kHz
+stereo S16 packets to AAudio. The helper preserves unread samples on MMAP fallback. Hosted
+virtio-snd keeps its existing drift correction. See [the bridge](../runtime/bridges/README.md) for
+buffering and volume controls.
+
+On Boot 37, all 150,784 frames reached the helper. The MMAP output logged no sample slips or
+silence cuts, but 71 overflows discarded 32,816 frames in the first ten seconds. A host replay
+of a 65,537-frame burst displaced the very first stereo pair. The native helper now allocates
+a 72,000-frame ring at stream start, keeps the 32 ms target and copies each packet in up to
+two contiguous spans. The same test preserves every sample through wraparound. This adds
+192,000 bytes per active native helper. Long sustained producer overrun can still exhaust the ring.
+
+Host checks cover all 65,536 sample values at unity gain and bit-exact playback through simulated
+MMAP, mixer, burst and stalled-stream recovery. Update `ikernel`, `xnuhost`, `oneios-audio` and
+the signed `iDroidAudio.driver` together. On the phone verify `PCM passthrough`, `slips +0/-0`,
+no silence cuts or drops and listen for crackling after pauses and output switches.
+
+During [Boot 46 local playback](port-handoff/boot46-pcm.md) the speaker ring grew to
+270 ms and drained without dropping samples. Two host regressions exposed a blocking
+speaker index query during startup and a lost reconnect request on a second START.
+The sender now starts independently of the read-only index query and retains pending
+recovery work. See [Safari and AirPlay playback](port-handoff/boot45-playback.md)
+for the separate media cache and renderer waits.
+
 ### The phone [F]
 
 - One ALSA card, `pineapple-mtp-snd-card`. Codec WCD939x (`qcom,wcd939x-codec`, DT line 24679; modules
@@ -4716,6 +4767,11 @@ the health HAL (`android.hardware.health.IHealth/default`, `getHealthInfo`).
 
 ## 7d. Thermal (thermal, 2026-11-12)
 
+For the SM-S928 native runtime, the guest enclosure warning uses case and
+battery readings when both are available. A SoC-only trapping decision
+reports heavy pressure to iOS. The host still uses the full decision for
+thermal protection. See [thermal reporting](../runtime/bridges/thermal/README.md#native-s24-ultra-enclosure-warning).
+
 Details: `runtime/bridges/thermal/README.md` (sensors, levels, the step, `thermalctl`), `drivers/thermal/README.md`.
 The sensors have two backends since 2026-11-15 (section 7e): samsung, the files below (the default, unchanged);
 treble, the thermal HAL (`android.hardware.thermal.IThermal/default`, `getTemperatures`). The levels and the step are
@@ -5851,6 +5907,15 @@ transport readiness. Cellular registration and calls remain unverified.
 [Shared eUICC discovery](cellular.md#native-ikernel-euicc-boundary-takeover)
 is a host-only diagnostic. Native iOS has no independently assigned eUICC.
 
+The [native firmware handoff](cellular.md#host-managed-modem-startup) requires a
+live serving-system reply before using Android firmware. The bootstrap client
+is released before guest traffic. Missing or ambiguous SIMs leave the data slot
+unassigned. Boot 37 on the S24 Ultra recorded bidirectional guest QMUX1 traffic and
+1,697 reset requests. One online request triggered 1,693 private NAS exchanges because PCI
+closes also tore down discovery. [Separating power from channel lifetime](port-handoff/qmux-lifetime.md)
+retains the watcher across closes. Real NAS loss still invalidates the saved state. Both SIM slots
+reported absent on return. Carrier registration remains unverified.
+
 ### S26 Ultra baseband experiment
 
 The SM-S948B can explicitly request the existing native modem bridge under the [cellular experiment](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra). The bridge and earlier sound, calls, and data limitations on untested hardware are unchanged.
@@ -5892,9 +5957,10 @@ The S24 Ultra entered heavy thermal pressure before Camera opened.
 The guest provider publishes the rear triple group first. It distinguishes
 the active imaging lens from synchronization and focus sources, applies
 group zoom origins and retains the selected lens across asynchronous
-startup. The V54 profile uses matching 4000 by 3000 still geometry and
-the measured minimum focus distances of 100 mm wide, 50 mm ultrawide,
-400 mm 3x and 200 mm front. The HAL maps tap regions to the preview crop,
+startup. The V54 profile uses the [HAL lens inventory](port-handoff/rear-hal.md)
+for optics, focus limits and still dimensions. On SM-S928B the wide and 5×
+sensors offer up to 4080×3060 and the other three offer up to 4000×3000.
+The HAL maps tap regions to the preview crop,
 clears stale AF triggers and seeds manual controls from live state. See
 [the camera bridge](../runtime/bridges/camera/README.md#native-ikernel-focus-exposure-and-flash).
 
@@ -5902,6 +5968,10 @@ Host tests covered group activation, control replay, partial socket writes
 and focus mapping. Phone acceptance requires mode 5 and role 1 streaming,
 front and rear switches, roles 3 through 5, focus on near and far subjects,
 exposure response and a saved still. Sensor limits are lens-specific.
+
+Boot 48 enumerated all five roles and passed the earlier missing-input
+failure. Rear preview still failed before the HAL opened. See the
+[24B156 capture graph evidence](userland.md#v54-rear-camera-on-boot-48).
 
 ### S24 Ultra Boot 32 Bluetooth and idle load
 
@@ -5950,6 +6020,60 @@ apart. The native brightness worker now coalesces instantaneous nonzero linear
 levels on an active AOD-capable panel for up to 8 ms. The regression replays
 that pair and checks for a single panel write. Power and thermal caps remain
 immediate. Sixteen bridge and four native brightness tests passed.
+
+### S24 Ultra panel policy, Boot 35
+
+On 2026-12-14 the SM-S928B requested dimmed AOD at 319946.659 and woke at
+319985.657. The SDE one-second samples showed zero new frames while locked,
+119.8 FPS after wake and zero again during the second lock. The GPU log
+recorded one present in 48.03 seconds at 320184.455. All three snapshots
+showed `vrr=120 1`, `alpm=0` and normal LFD limits of 1–120 Hz. **Physical
+1 Hz remains unverified.**
+
+The loaded Samsung `msm_drm.ko` matched the local firmware module by GNU
+build ID `cb7b050b2ffb62f3adbe083ca58312ef9f0fab44`. Its `vrr_show` reports
+the configured mode. `vrr_lfd_show` calls `ss_get_lfd_div` to calculate limits
+for normal, LPM and HMD separately. The full client dump showed an empty
+`disp` block and `aod` requesting `scalability=6` in normal scope. There was
+no display-client cap to clear. The store parses `min=` and `max=` and has
+no parser for the legacy divider keys. The runtime leaves this interface and ALPM
+alone. `te_check` samples a GPIO and exposes no panel data-refresh counter.
+
+For physical confirmation, use a documented panel counter that counts pixel
+data refreshes during self-refresh, or a calibrated external measurement.
+For an optical test, record a static lit patch with a fast photodiode and
+oscilloscope across active display, settled AOD and wake. First validate a
+refresh-specific signal against known rates on the same panel, separating
+it from PWM and skip-frame emission. Require repeated approximately one-second
+intervals during a stretch with no host presents. If the signal cannot
+distinguish refresh from emission, the result is inconclusive. See the
+[LTPO refresh and skip-frame measurements](https://www.nature.com/articles/s41598-025-96847-1).
+
+Boot 35 delivered the same AOD transition through IDPW and `brightness.sock`
+at 319946.659 and in reverse order at 320031.441. The bridge now wakes its
+worker once per AOD entry and compares linear brightness and the squared
+slider cap in panel units on wake. Repeated On requests still wake touch.
+Host tests passed for 66 display, 17 bridge and four native brightness cases.
+These changes were not booted on the phone. On the next runtime boot, check
+for one `brightness: iOS's display aod` per lock, a 120 Hz request on wake,
+restored brightness and touch, and unchanged Samsung client requests.
+
+### S24 Ultra native takeover, Boot 38
+
+On 24B156 the modem stayed up for over 30 minutes with a single private NAS
+startup, one guest open per QMUX channel and no platform resets before return.
+Twelve reset requests followed the bridge's shutdown. The last
+sampled guest channel 4 counters were 1,024 received and 568 transmitted.
+Neither phone slot had active service before takeover. See [cellular](cellular.md)
+for why this does not prove registration or profile provisioning.
+
+The Android camera HAL enumerated five roles. Only front mode 7 was requested.
+The [rear-group fix](port-handoff/boot38-camera.md) needs a new provider and
+V54 profile. For [AirPlay](airdrop.md), both wildcard mDNS sockets were bound,
+neither multicast group was joined and the local guest DNS-SD requests timed
+out. Recheck group membership and the daemon's response independently with
+[the guest browser](port-handoff/airplay-browse.md). The [hosted AirPlay history](port-handoff/airplay-main.md)
+lists the matching VMM settings and the distinct paths for discovery and playback.
 
 ### SM-X710 iKernel camera trial
 

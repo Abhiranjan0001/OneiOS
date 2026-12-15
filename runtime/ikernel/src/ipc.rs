@@ -18,13 +18,14 @@ use crate::log::{log_on, Log};
 use crate::mig::Kobj;
 use crate::signals::create_host_thread;
 use crate::trap::Ctx;
-use crate::{commpage, gpu, iosurface, lock, memobj, mig, proc, shm, sys, trap, vm};
+use crate::{bsd_misc, commpage, gpu, iosurface, lock, memobj, mig, proc, shm, sys, trap, vm};
 
 // Fixed names of this task's kernel-object ports (as XNU hands them out at exec).
 pub const kTaskName: u32 = 0x103;
 pub const kHostName: u32 = 0x203;
 pub const kHostPrivName: u32 = 0x303;
 pub const kClockName: u32 = 0x403;
+pub const kCalendarClockName: u32 = 0x503;
 
 pub const kMaxTasks: c_int = 512;
 
@@ -159,6 +160,14 @@ struct SoDnRef {
 
 const kInlineRefTasks: usize = 8;
 
+// Only overlapping EVFILT_MACHPORT registrations allocate a second record.
+// Keep it in the IPC arena so a different task can tear down a receive right.
+#[repr(C)]
+struct ReadyLink {
+    cookie: u64,
+    next: *mut ReadyLink,
+}
+
 #[repr(C)]
 struct Port {
     // Preserved atomically across port slot reuse: a thread waking from shm::wait(&seq)
@@ -201,6 +210,7 @@ struct Port {
     context: u64,
     hook_task: i32, // task whose kevent watches this port (-1: none)
     hook_cookie: u64,
+    other_hooks: *mut ReadyLink,
     hook_posted: bool, // it is in that task's ring, not yet taken out by the watcher
     deadline: u64,
     armed: bool,
@@ -240,8 +250,18 @@ struct Entry {
 }
 
 const kMaxPorts: usize = 1 << 16;
+// iDroid b66395ca (#1585). An iPhone registry has a few thousand entries.
+const kMaxIoObjects: usize = 8192;
 const kMaxNames: usize = 1 << 16;
 const kRing: usize = 1024;
+
+// A remote task can drop the last send. Only the creator's watcher may retire
+// its local socket and NECP bookkeeping. No descriptor numbers cross tasks.
+#[repr(C)]
+struct FileportCleanup {
+    key: u64,
+    next: *mut FileportCleanup,
+}
 
 #[repr(C)]
 struct Task {
@@ -258,9 +278,10 @@ struct Task {
     ring_head: u32,
     ring_tail: u32,
     ring_overflow: bool, // one did not fit: the watcher looks at every port it watches
-    owned: u32,          // ports with owner_task == this task
-    owned_head: u32,     // head of intrusive doubly-linked list of owned ports
-    ever_used: bool,     // slot has been allocated at least once
+    fileport_cleanup: *mut FileportCleanup,
+    owned: u32,      // ports with owner_task == this task
+    owned_head: u32, // head of intrusive doubly-linked list of owned ports
+    ever_used: bool, // slot has been allocated at least once
 }
 
 // Only modem registrations need a session-wide fanout. Keep the callback data
@@ -283,7 +304,9 @@ struct Ipc {
     host_port: u32,
     host_priv_port: u32,
     clock_port: u32,
+    calendar_clock_port: u32,
     host_special: [u32; 64], // host special ports set by launchd (port ids, a send right each)
+    io_objects: [u64; kMaxIoObjects], // weak port keys indexed by registry node, never task-local names
     port_free_q: [u32; kMaxPorts], // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
     ports: [Port; kMaxPorts],
     tasks: [Task; kMaxTasks as usize],
@@ -467,6 +490,7 @@ impl GoneSurfaces {
 thread_local! {
     static G_WAKES: UnsafeCell<WakeBatch> = const { UnsafeCell::new(WakeBatch::new()) };
     static G_GONE_SURFACES: UnsafeCell<GoneSurfaces> = const { UnsafeCell::new(GoneSurfaces::new()) };
+    static G_GONE_FILEPORTS: UnsafeCell<Vec<u64>> = const { UnsafeCell::new(Vec::new()) };
     static G_IN_HOLD: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -535,6 +559,13 @@ impl Drop for IpcHold {
         // SAFETY: paired with lock() in new().
         unsafe { (*ptr::addr_of!((*ipc_g()).lock)).unlock() };
         batch.flush();
+        G_GONE_FILEPORTS.with(|gone| {
+            // SAFETY: thread-local, outside the IPC lock. The release only
+            // sends on the keeper channel and never calls back into IPC.
+            for key in unsafe { &mut *gone.get() }.drain(..) {
+                bsd_misc::fileport_gone(key);
+            }
+        });
         surfaces.flush();
     }
 }
@@ -646,6 +677,7 @@ fn free_port(id: u32) {
         if !(*p).used {
             return;
         }
+        forget_hooks(p);
         (*p).used = false;
         let ig = ipc_g();
         let tail = (*ig).port_free_tail as usize;
@@ -1064,9 +1096,7 @@ fn detach_receiver(id: u32) {
     unsafe {
         (*p).recv_task = -1;
         (*p).receiver_epoch = (*p).receiver_epoch.wrapping_add(1);
-        (*p).hook_task = -1;
-        (*p).hook_cookie = 0;
-        (*p).hook_posted = false;
+        forget_hooks(p);
         (*p).mscount = 0;
         (*p).seqno = 0;
         (*p).context = 0;
@@ -1163,6 +1193,7 @@ fn handle_object(k: Kobj) -> bool {
         || k == Kobj::kIoInterest
         || k == Kobj::kIoMain
         || k == Kobj::kMemEntry
+        || k == Kobj::kFileport
         || k == Kobj::kIoSurface
         || k == Kobj::kVoucher
         || k == Kobj::kEventlink
@@ -1222,6 +1253,9 @@ fn drop_send(id: u32) {
                 notify(n, 70 /*MACH_NOTIFY_NO_SENDERS*/, (*p).mscount);
             }
             if (*p).used && (*p).kind == Kind::kKobj && handle_object((*p).kobj) {
+                if (*p).kobj == Kobj::kFileport && (*p).alive && (*p).kobj_data != 0 {
+                    retire_fileport(port_key(id), (*p).kobj_data);
+                }
                 if (*p).kobj == Kobj::kMemEntry && (*p).alive {
                     memobj::port_gone((*p).kobj_data);
                 }
@@ -2565,6 +2599,10 @@ fn load_hook() -> Option<ReadyHook> {
     }
 }
 
+fn timer_delay(next: u64, now: u64) -> libc::timespec {
+    commpage::tick_time(next.saturating_sub(now), true)
+}
+
 extern "C" fn timer_main(_: *mut c_void) -> *mut c_void {
     loop {
         let seq = g_timer_seq.load(Ordering::SeqCst);
@@ -2593,12 +2631,7 @@ extern "C" fn timer_main(_: *mut c_void) -> *mut c_void {
         }
         let ts;
         let tp: *const libc::timespec = if next != u64::MAX {
-            let now = commpage::absolute_time();
-            let ns = if next > now { (next - now) * commpage::kTimebaseNumer / commpage::kTimebaseDenom } else { 0 };
-            ts = libc::timespec {
-                tv_sec: (ns / 1_000_000_000) as libc::time_t,
-                tv_nsec: (ns % 1_000_000_000) as c_long,
-            };
+            ts = timer_delay(next, commpage::absolute_time());
             &ts
         } else {
             ptr::null()
@@ -2626,6 +2659,7 @@ extern "C" fn watch_main(_: *mut c_void) -> *mut c_void {
         let mut overflow: Vec<u64> = Vec::new();
         let mut seq = 0u32;
         let mut sleep_now = false;
+        let cleanup;
         {
             let _h = IpcHold::new();
             // SAFETY: hold g->lock.
@@ -2635,8 +2669,13 @@ extern "C" fn watch_main(_: *mut c_void) -> *mut c_void {
                     let port_hi = (*ipc_g()).port_hi;
                     for id in 1..port_hi {
                         let p = port_ptr(id);
-                        if (*p).used && (*p).hook_task == my_task && (!(*p).head.is_null() || (*p).kind == Kind::kSet) {
+                        if (*p).used
+                            && (*p).hook_task == my_task
+                            && !(*p).hook_posted
+                            && (!(*p).head.is_null() || (*p).kind == Kind::kSet)
+                        {
                             overflow.push((*p).hook_cookie);
+                            copy_other_hooks(p, &mut overflow);
                         }
                     }
                 }
@@ -2644,19 +2683,27 @@ extern "C" fn watch_main(_: *mut c_void) -> *mut c_void {
                     let id = (*t).ring[(*t).ring_head as usize];
                     (*t).ring_head = (((*t).ring_head as usize) + 1) as u32 % kRing as u32;
                     let p = port_ptr(id);
-                    if (*p).used && (*p).hook_task == my_task {
+                    if (*p).used && (*p).hook_task == my_task && (*p).hook_posted {
                         (*p).hook_posted = false;
                         batch[nbatch] = (*p).hook_cookie;
+                        copy_other_hooks(p, &mut overflow);
                         nbatch += 1;
                     }
                 }
-                if overflow.is_empty() && nbatch == 0 && (*t).ring_head == (*t).ring_tail && !(*t).ring_overflow {
+                cleanup = ptr::replace(&raw mut (*t).fileport_cleanup, ptr::null_mut());
+                if cleanup.is_null()
+                    && overflow.is_empty()
+                    && nbatch == 0
+                    && (*t).ring_head == (*t).ring_tail
+                    && !(*t).ring_overflow
+                {
                     seq = (*ptr::addr_of!((*t).events)).load(Ordering::Relaxed);
                     (*ptr::addr_of!((*t).waiters)).fetch_add(1, Ordering::Relaxed);
                     sleep_now = true;
                 }
             }
         }
+        drain_fileport_cleanup(cleanup, true);
         for c in overflow {
             if let Some(hook) = load_hook() {
                 hook(c);
@@ -2677,12 +2724,16 @@ extern "C" fn watch_main(_: *mut c_void) -> *mut c_void {
     }
 }
 
-fn start_watch() {
+fn start_watch() -> bool {
     if g_watch_started.swap(true, Ordering::AcqRel) {
-        return;
+        return true;
     }
     let mut th: libc::pthread_t = 0;
-    create_host_thread(&mut th, ptr::null(), watch_main, ptr::null_mut());
+    if create_host_thread(&mut th, ptr::null(), watch_main, ptr::null_mut()) != 0 {
+        g_watch_started.store(false, Ordering::Release);
+        return false;
+    }
+    true
 }
 
 fn new_task(pid: i32) -> c_int {
@@ -2708,7 +2759,7 @@ fn new_task(pid: i32) -> c_int {
             if (t as u32) + 1 > (*ig).task_hi {
                 (*ig).task_hi = (t as u32) + 1;
             }
-            // Fixed names: task, host, host_priv, clock.
+            // Fixed names: task, host, host_priv, system clock and calendar clock.
             (*tk).task_port = alloc_port(Kind::kKobj);
             let tp = port_ptr((*tk).task_port);
             (*tp).kobj = Kobj::kTask;
@@ -2718,6 +2769,7 @@ fn new_task(pid: i32) -> c_int {
                 (kHostName, (*ig).host_port),
                 (kHostPrivName, (*ig).host_priv_port),
                 (kClockName, (*ig).clock_port),
+                (kCalendarClockName, (*ig).calendar_clock_port),
             ];
             for (name, id) in fixed {
                 alloc_name_in(t, name);
@@ -2739,6 +2791,9 @@ fn new_task(pid: i32) -> c_int {
 
 /// Creates the shared IPC tables (in the shared arena) and the first task.
 pub fn init(pid: i32) {
+    // One private channel inherited by every child, created before the first fork.
+    #[cfg(not(test))]
+    bsd_misc::init_fileports();
     // SAFETY: called once at startup before fork or any other thread.
     unsafe {
         *g.get() = shm::make::<Ipc>(1);
@@ -2752,12 +2807,14 @@ pub fn init(pid: i32) {
             (ptr::addr_of_mut!((*ig).host_port), Kobj::kHost),
             (ptr::addr_of_mut!((*ig).host_priv_port), Kobj::kHostPriv),
             (ptr::addr_of_mut!((*ig).clock_port), Kobj::kClock),
+            (ptr::addr_of_mut!((*ig).calendar_clock_port), Kobj::kClock),
         ];
         for (slot, kind) in globals {
             let id = alloc_port(Kind::kKobj);
             *slot = id;
             (*port_ptr(id)).kobj = kind;
         }
+        (*port_ptr((*ig).calendar_clock_port)).kobj_data = 1; // CALENDAR_CLOCK
     }
     let _h = IpcHold::new();
     g_task.store(new_task(pid), Ordering::Relaxed);
@@ -2800,6 +2857,10 @@ pub fn become_task(t: c_int) {
     // In a new process (after fork): this process is task t; helper threads restart.
     g_task.store(t, Ordering::Relaxed);
     G_IN_HOLD.with(|b| b.set(false));
+    G_GONE_FILEPORTS.with(|gone| {
+        // SAFETY: post-fork single-threaded reset of thread-local releases.
+        unsafe { (*gone.get()).clear() };
+    });
     G_WAKES.with(|c| {
         // SAFETY: post-fork single-threaded reset of thread-local batch.
         unsafe { (*c.get()).n = 0 };
@@ -2903,6 +2964,7 @@ pub fn task_destroy(t: c_int, pid: i32) {
         }
         (*tk).owned = 0;
         kill_port((*tk).task_port, true);
+        drain_fileport_cleanup(ptr::replace(&raw mut (*tk).fileport_cleanup, ptr::null_mut()), false);
         (*tk).used = false;
         memobj::task_gone(t);
     }
@@ -3105,10 +3167,38 @@ pub fn registered_set(t: c_int, which: c_int, name: u32) -> c_int {
     0
 }
 
-/// A new kernel-object port (thread, semaphore, ...) with a send right in the task's
-/// space; returns its name.
+// The caller holds the IPC lock. A lookup or an interest registration gets one
+// send right. The table itself owns none, so the last release retires the port.
+fn io_object_id(node: u64) -> u32 {
+    // SAFETY: the IPC lock protects both the published keys and the port generations.
+    unsafe {
+        let cached = node < kMaxIoObjects as u64;
+        let mut id = if cached { port_for_key((*ipc_g()).io_objects[node as usize]) } else { 0 };
+        if id == 0 {
+            id = alloc_port(Kind::kKobj);
+            (*port_ptr(id)).kobj = Kobj::kIoObject;
+            (*port_ptr(id)).kobj_data = node;
+            if cached {
+                (*ipc_g()).io_objects[node as usize] = port_key(id);
+            }
+        }
+        (*port_ptr(id)).srights += 1;
+        id
+    }
+}
+
+/// A send right to a kernel object in this task's space. Registry entries share
+/// their live port. Iterators, connections and other new objects get distinct ports.
 pub fn kobject_port(kind: Kobj, data: u64) -> u32 {
     let _h = IpcHold::new();
+    if kind == Kobj::kIoObject {
+        return insert(io_object_id(data), R_SEND);
+    }
+    insert(new_kobject(kind, data), R_SEND)
+}
+
+// Called with the IPC lock held. The caller inserts the initial send right.
+fn new_kobject(kind: Kobj, data: u64) -> u32 {
     let id = alloc_port(Kind::kKobj);
     let p = port_ptr(id);
     // SAFETY: hold g->lock.
@@ -3120,27 +3210,251 @@ pub fn kobject_port(kind: Kobj, data: u64) -> u32 {
     if kind == Kobj::kThread || kind == Kobj::kSemaphore {
         owner_link(cur_task(), id);
     }
-    insert(id, R_SEND)
+    id
 }
 
-/// Ends the kernel object of this task that `name` stands for (a thread, a semaphore):
-/// its port dies, and the names tasks have for it become dead names.
-pub fn kobject_destroy(name: u32) {
+// Bind the backing description to the port's generation, never to a rotating
+// table index. Keep the ordinary send right visible to task_destroy even if
+// the creating process dies while the host is installing the description.
+pub fn fileport_create() -> (u32, u64) {
+    let _h = IpcHold::new();
+    let id = alloc_port(Kind::kKobj);
+    let key = port_key(id);
+    // SAFETY: the new port belongs exclusively to this call under the IPC lock.
+    unsafe {
+        let p = port_ptr(id);
+        (*p).kobj = Kobj::kFileport;
+        (*p).kobj_data = key;
+        (*p).srights = 1;
+    }
+    (insert(id, R_SEND), key)
+}
+
+pub fn fileport_key(name: u32) -> Option<u64> {
     let _h = IpcHold::new();
     let e = entry(name);
-    // SAFETY: hold g->lock.
-    let ep = unsafe {
-        if e.is_null() || (*e).dead_urefs != 0 || (*e).port == kDead {
+    // SAFETY: the IPC lock protects the name and its port generation.
+    unsafe {
+        if e.is_null() || (*e).send_urefs == 0 || !port_alive((*e).port, (*e).port_gen) {
+            return None;
+        }
+        let p = port_ptr((*e).port);
+        ((*p).kind == Kind::kKobj && (*p).kobj == Kobj::kFileport).then(|| port_key((*e).port))
+    }
+}
+
+pub fn fileport_live(key: u64) -> bool {
+    let _h = IpcHold::new();
+    let id = port_for_key(key);
+    // SAFETY: check the generation and kind while holding the IPC lock.
+    id != 0 && unsafe { (*port_ptr(id)).kind == Kind::kKobj && (*port_ptr(id)).kobj == Kobj::kFileport }
+}
+
+// If a process died after retiring a Mach name but before sending its
+// deferred release, reclaim the abandoned descriptions under pressure.
+pub fn retired_fileports<'a>(keys: impl Iterator<Item = &'a u64>) -> Vec<u64> {
+    let _h = IpcHold::new();
+    keys.copied().filter(|&key| port_for_key(key) == 0).collect()
+}
+
+pub fn fileport_track_local(key: u64) -> bool {
+    if !start_watch() {
+        return false;
+    }
+    let _h = IpcHold::new();
+    let id = port_for_key(key);
+    if id == 0 {
+        return false;
+    }
+    // SAFETY: record the task port generation too. A reused task slot must
+    // never receive an earlier process's local cleanup.
+    unsafe { (*port_ptr(id)).kobj_data = port_key((*task_ptr(cur_task())).task_port) };
+    true
+}
+
+fn retire_fileport(key: u64, owner: u64) {
+    G_GONE_FILEPORTS.with(|gone| {
+        // SAFETY: thread-local, while holding the IPC lock.
+        unsafe { (*gone.get()).push(key) };
+    });
+    if key == owner {
+        return; // no task-local metadata
+    }
+    let task_port = port_for_key(owner);
+    if task_port == 0 {
+        return;
+    }
+    // SAFETY: the IPC lock protects this task's pending list. Its watcher
+    // detaches the list before entering either the kevent or the NECP lock.
+    unsafe {
+        let p = port_ptr(task_port);
+        if (*p).kind != Kind::kKobj || (*p).kobj != Kobj::kTask || (*p).kobj_data >= kMaxTasks as u64 {
             return;
         }
-        let ep = (*e).port;
-        let p = port_ptr(ep);
-        if (*p).kind != Kind::kKobj || (*p).owner_task != cur_task() {
-            return;
+        let tk = task_ptr((*p).kobj_data as c_int);
+        let item = shm::make::<FileportCleanup>(1);
+        *item = FileportCleanup { key, next: (*tk).fileport_cleanup };
+        (*tk).fileport_cleanup = item;
+        if (*item).next.is_null() {
+            (*tk).events.fetch_add(1, Ordering::Release);
+            if (*tk).waiters.load(Ordering::Relaxed) > 0 {
+                wake_enqueue(&raw const (*tk).events, true);
+            }
         }
-        ep
-    };
-    kill_port(ep, true);
+    }
+}
+
+fn drain_fileport_cleanup(mut item: *mut FileportCleanup, local: bool) {
+    while !item.is_null() {
+        // SAFETY: the detached list belongs to the watcher, or to the reaper
+        // of an exited task whose process-local metadata died with it.
+        unsafe {
+            let next = (*item).next;
+            if local {
+                bsd_misc::fileport_local_gone((*item).key);
+            }
+            shm::free(item.cast());
+            item = next;
+        }
+    }
+}
+
+/// Thread objects live until termination even when their last local name is
+/// deallocated. The key identifies the object, while the name may be reused.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ThreadPort {
+    pub name: u32,
+    pub key: u64,
+}
+
+impl ThreadPort {
+    // Both the object generation and the owner must match. A thread send right
+    // transferred to another task cannot identify one of its host workers.
+    fn owned_id(self) -> u32 {
+        let id = port_for_key(self.key);
+        if id == 0 {
+            return 0;
+        }
+        let p = port_ptr(id);
+        // SAFETY: caller holds the IPC lock and port_for_key validated the slot.
+        unsafe {
+            if (*p).kind != Kind::kKobj || (*p).kobj != Kobj::kThread || (*p).owner_task != cur_task() {
+                return 0;
+            }
+        }
+        id
+    }
+
+    fn send_key(name: u32) -> u64 {
+        let e = entry(name);
+        // SAFETY: caller holds the IPC lock. owned_id checks the slot bounds and generation.
+        unsafe {
+            if e.is_null() || (*e).dead_urefs != 0 || (*e).send_urefs == 0 {
+                return 0;
+            }
+            ((*e).port_gen as u64) << 32 | (*e).port as u64
+        }
+    }
+
+    pub fn from_name(name: u32) -> Self {
+        let _h = IpcHold::new();
+        let port = Self { name, key: Self::send_key(name) };
+        if port.owned_id() == 0 {
+            Self::default()
+        } else {
+            port
+        }
+    }
+
+    pub fn create() -> Self {
+        Self::default().copy_send()
+    }
+
+    /// Each thread_self trap hands out another send right. A worker upcall only
+    /// needs to restore a missing one, otherwise every park would leak a reference.
+    pub fn copy_send(self) -> Self {
+        self.ensure(true)
+    }
+
+    pub fn restore(self) -> Self {
+        self.ensure(false)
+    }
+
+    fn ensure(self, copy: bool) -> Self {
+        let _h = IpcHold::new();
+        let mut id = self.owned_id();
+        if id == 0 {
+            id = new_kobject(Kobj::kThread, 0);
+        } else {
+            if !copy && Self::send_key(self.name) == self.key {
+                return self;
+            }
+            // SAFETY: the validated thread port is live under the IPC lock.
+            unsafe { (*port_ptr(id)).srights += 1 };
+        }
+        Self { name: insert(id, R_SEND), key: port_key(id) }
+    }
+
+    pub fn terminate(self, release_name: u32) {
+        let _h = IpcHold::new();
+        let id = self.owned_id();
+        if id != 0 {
+            // A stale pthread TSD slot can name another thread or even a
+            // semaphore by now. Only consume the exiting thread's own right.
+            let release = Self::send_key(release_name) == self.key;
+            kill_port(id, true);
+            if release {
+                port_deallocate_locked(release_name, None);
+            }
+        }
+    }
+}
+
+// IOSurfaces can outlive both the producing task and its name for a shared GPU
+// event. Validate the saved generation and kind on every operation under the IPC lock.
+fn surface_event(key: u64) -> Option<(u32, u64)> {
+    let id = port_for_key(key);
+    if id == 0 {
+        return None;
+    }
+    // SAFETY: port_for_key validated the live slot under the caller's IPC lock.
+    let p = unsafe { &*port_ptr(id) };
+    let event = p.kobj_data & !gpu::kEventPortTag;
+    (p.kind == Kind::kKobj && p.kobj == Kobj::kIoConnect && p.kobj_data & gpu::kEventPortTag != 0 && event != 0)
+        .then_some((id, event))
+}
+
+/// Retain one internal send right, independent of the caller's user references.
+/// The surface must pair it with one release, outside its own lock.
+pub fn retain_surface_event(name: u32) -> Option<(u64, u64)> {
+    let _h = IpcHold::new();
+    let e = entry(name);
+    // SAFETY: the IPC lock protects both the task entry and validated shared event port.
+    unsafe {
+        if e.is_null() || (*e).send_urefs == 0 || (*e).dead_urefs != 0 {
+            return None;
+        }
+        let key = ((*e).port_gen as u64) << 32 | (*e).port as u64;
+        let (id, event) = surface_event(key)?;
+        (*port_ptr(id)).srights += 1;
+        Some((key, event))
+    }
+}
+
+/// Give the requesting task its own send right to the event held by the surface.
+pub fn copy_surface_event(key: u64) -> Option<u32> {
+    let _h = IpcHold::new();
+    let (id, _) = surface_event(key)?;
+    // SAFETY: the IPC lock protects the validated shared event port through insertion.
+    unsafe { (*port_ptr(id)).srights += 1 };
+    Some(insert(id, R_SEND))
+}
+
+pub fn release_surface_event(key: u64) {
+    let _h = IpcHold::new();
+    if let Some((id, _)) = surface_event(key) {
+        drop_send(id);
+    }
 }
 
 /// The kernel object behind a name (kNone if it is not one).
@@ -3256,37 +3570,58 @@ fn monotonic_now_ns() -> i64 {
     (t.tv_sec as i64) * 1_000_000_000 + (t.tv_nsec as i64)
 }
 
-/// timeout_ns < 0: forever. Returns KERN_SUCCESS or KERN_OPERATION_TIMED_OUT.
+/// A negative timeout waits indefinitely. A registered waiter keeps an already
+/// delivered signal across name deallocation and semaphore destruction.
 pub fn semaphore_wait(name: u32, timeout_ns: i64) -> u64 {
+    semaphore_wait_with(name, timeout_ns, shm::wait)
+}
+
+fn semaphore_wait_with(
+    name: u32,
+    timeout_ns: i64,
+    mut wait: impl FnMut(&AtomicU32, u32, i64, Option<&mut bool>) -> bool,
+) -> u64 {
     let mut deadline = 0i64;
     if timeout_ns >= 0 {
         let t = monotonic_now_ns();
         deadline = if timeout_ns > i64::MAX - t { i64::MAX } else { t + timeout_ns };
     }
-    let mut waited = false;
-    let mut gen = 0u32;
+    // XNU resolves the name once. The shared slot retains the count and broadcast
+    // generation after destruction until alloc_port assigns a new port generation.
+    let mut p = ptr::null_mut::<Port>();
+    let mut port_gen = 0;
+    let mut broadcast = 0;
+    let mut interrupted = false;
     loop {
-        let p: *mut Port;
         let seq: u32;
         let mut left = -1i64;
         {
             let _h = IpcHold::new();
-            p = semaphore_port(name);
-            if p.is_null() {
-                return if waited {
-                    37 /*KERN_TERMINATED*/
-                } else {
-                    not_a_semaphore(name)
-                };
-            }
-            // SAFETY: hold g->lock.
+            // SAFETY: the port table is permanent. Its generation, lifetime, and
+            // semaphore state can change only under the IPC lock held here.
             unsafe {
-                if waited && (*p).seqno != gen {
+                if p.is_null() {
+                    p = semaphore_port(name);
+                    if p.is_null() {
+                        return not_a_semaphore(name);
+                    }
+                    port_gen = (*p).gen;
+                    broadcast = (*p).seqno;
+                } else if (*p).gen != port_gen {
+                    return 37; // KERN_TERMINATED, this slot now belongs to another object
+                }
+                if (*p).seqno != broadcast {
                     return 0;
                 }
                 if (*p).kobj_data != 0 {
                     (*p).kobj_data -= 1;
                     return 0;
+                }
+                if !(*p).used || !(*p).alive {
+                    return 37; // KERN_TERMINATED, no signal for this waiter
+                }
+                if interrupted {
+                    return 14; // KERN_ABORTED, another waiter received the signal
                 }
                 if timeout_ns >= 0 {
                     left = deadline - monotonic_now_ns();
@@ -3294,24 +3629,20 @@ pub fn semaphore_wait(name: u32, timeout_ns: i64) -> u64 {
                         return 49;
                     }
                 }
-                if !waited {
-                    gen = (*p).seqno;
-                    waited = true;
-                }
                 seq = (*ptr::addr_of!((*p).seq)).load(Ordering::Relaxed);
                 (*ptr::addr_of!((*p).waiters)).fetch_add(1, Ordering::Relaxed);
             }
         }
-        let mut interrupted = false;
         // SAFETY: p points into permanent g->ports array; seq and waiters are preserved across reuse.
         unsafe {
-            shm::wait(&*ptr::addr_of!((*p).seq), seq, left, Some(&mut interrupted));
+            let word = &*ptr::addr_of!((*p).seq);
+            wait(word, seq, left, Some(&mut interrupted));
             (*ptr::addr_of!((*p).waiters)).fetch_sub(1, Ordering::Relaxed);
-        }
-        // A signal ends the wait, as it does XNU's abortable one: the caller gets
-        // KERN_ABORTED (EINTR) rather than sleeping out the timeout.
-        if interrupted {
-            return 14; // KERN_ABORTED
+            // A POSIX signal ends an untouched wait. If a semaphore operation also
+            // woke us, check its result under the lock before returning EINTR.
+            if interrupted && word.load(Ordering::Acquire) == seq {
+                return 14; // KERN_ABORTED
+            }
         }
     }
 }
@@ -3407,16 +3738,17 @@ pub fn eventlink_associate(name: u32, mode: u8) -> u64 {
     0
 }
 
+fn eventlink_left_ns(deadline: u64, now: u64) -> i64 {
+    let delta = deadline.saturating_sub(now);
+    let ns = (u128::from(delta) * u128::from(commpage::kTimebaseNumer)).div_ceil(u128::from(commpage::kTimebaseDenom));
+    i64::try_from(ns).unwrap_or(i64::MAX)
+}
+
 /// Waits until this end's count is past *count (after signaling the other end, with
 /// `signal`), and sets *count to it (timed out: to the count it had when the wait began).
-/// timeout_ns < 0: forever; 0: not at all. Returns a kern_return_t: 0, KERN_INVALID_ARGUMENT
-/// (no thread associated), KERN_OPERATION_TIMED_OUT or KERN_TERMINATED.
-pub fn eventlink_wait(name: u32, count: &mut u64, signal: bool, timeout_ns: i64) -> u64 {
-    let mut deadline = 0i64;
-    if timeout_ns > 0 {
-        let t = monotonic_now_ns();
-        deadline = if timeout_ns > i64::MAX - t { i64::MAX } else { t + timeout_ns };
-    }
+/// None waits indefinitely. Some(0) checks the count without blocking.
+/// Keep finite deadlines in guest ticks through the signal and lock acquisition.
+pub fn eventlink_wait(name: u32, count: &mut u64, signal: bool, deadline: Option<u64>) -> u64 {
     // A wait needs a thread associated with the end (associate-on-wait takes one waiter at a
     // time), and ends, terminated, when the eventlink ends or the end is disassociated, even
     // if it is associated again before the waiter runs. Timed out, it gives back the count
@@ -3478,13 +3810,9 @@ pub fn eventlink_wait(name: u32, count: &mut u64, signal: bool, timeout_ns: i64)
                     *count = (*p).kobj_data;
                     return done(p, 0, claimed);
                 }
-                if timeout_ns == 0 {
-                    *count = observed;
-                    return done(p, 49, claimed); // KERN_OPERATION_TIMED_OUT
-                }
-                if timeout_ns > 0 {
-                    left = deadline - monotonic_now_ns();
-                    if left <= 0 {
+                if let Some(at) = deadline {
+                    left = eventlink_left_ns(at, commpage::absolute_time());
+                    if left == 0 {
                         *count = observed;
                         return done(p, 49, claimed); // KERN_OPERATION_TIMED_OUT
                     }
@@ -3617,19 +3945,31 @@ fn fixed_kobj(p: *const Port) -> bool {
 }
 
 pub fn port_deallocate(name: u32) -> c_int {
+    port_deallocate_checked(name, None)
+}
+
+pub fn fileport_abort(name: u32, key: u64) {
+    port_deallocate_checked(name, Some(key));
+}
+
+fn port_deallocate_checked(name: u32, key: Option<u64>) -> c_int {
     if name == 0 || name == kDead {
         return 0;
     }
     let _h = IpcHold::new();
-    if name == 0 || name == kDead {
-        return 0;
-    }
+    port_deallocate_locked(name, key)
+}
+
+fn port_deallocate_locked(name: u32, key: Option<u64>) -> c_int {
     let e = entry(name);
     if e.is_null() {
         return 15;
     }
     // SAFETY: hold g->lock.
     unsafe {
+        if key.is_some_and(|k| (*e).send_urefs == 0 || port_for_key(k) != (*e).port) {
+            return 15;
+        }
         if (*e).dead_urefs != 0 {
             (*e).dead_urefs -= 1;
             if (*e).dead_urefs == 0 {
@@ -4195,11 +4535,7 @@ fn create_interest_locked(wake_port: u32, service_node: u64) -> u64 {
         }
         let wp_id = (*wake_e).port;
         (*port_ptr(wp_id)).srights += 1;
-        let service = alloc_port(Kind::kKobj);
-        let sp = port_ptr(service);
-        (*sp).kobj = Kobj::kIoObject;
-        (*sp).kobj_data = service_node;
-        (*sp).srights = 1;
+        let service = io_object_id(service_node);
         let id = alloc_port(Kind::kKobj);
         let notifier = port_ptr(id);
         (*notifier).kobj = Kobj::kIoInterest;
@@ -4533,6 +4869,33 @@ fn watchable_port(name: u32) -> Option<*mut Port> {
     }
 }
 
+// The IPC lock protects all three operations. Never take the kevent lock
+// here. The watcher invokes callbacks from its snapshot after unlocking.
+unsafe fn forget_hooks(p: *mut Port) {
+    // SAFETY: the caller exclusively holds the port and its list under the IPC lock.
+    unsafe {
+        while !(*p).other_hooks.is_null() {
+            let link = (*p).other_hooks;
+            (*p).other_hooks = (*link).next;
+            shm::free(link.cast());
+        }
+        (*p).hook_task = -1;
+        (*p).hook_cookie = 0;
+        (*p).hook_posted = false;
+    }
+}
+
+unsafe fn copy_other_hooks(p: *const Port, out: &mut Vec<u64>) {
+    // SAFETY: the port and every link are live while the caller holds the IPC lock.
+    unsafe {
+        let mut link = (*p).other_hooks;
+        while !link.is_null() {
+            out.push((*link).cookie);
+            link = (*link).next;
+        }
+    }
+}
+
 pub fn set_ready_hook(name: u32, hook: ReadyHook, cookie: u64) {
     let ready = {
         let _h = IpcHold::new();
@@ -4540,9 +4903,15 @@ pub fn set_ready_hook(name: u32, hook: ReadyHook, cookie: u64) {
         // SAFETY: hold g->lock.
         unsafe {
             g_hook.store(hook as usize, Ordering::Relaxed);
-            (*p).hook_task = cur_task();
+            if (*p).hook_task == cur_task() {
+                let older = shm::make::<ReadyLink>(1);
+                older.write(ReadyLink { cookie: (*p).hook_cookie, next: (*p).other_hooks });
+                (*p).other_hooks = older;
+            } else {
+                (*p).hook_task = cur_task();
+                (*p).hook_posted = false;
+            }
             (*p).hook_cookie = cookie;
-            (*p).hook_posted = false;
             let mut r = !(*p).head.is_null();
             if (*p).kind == Kind::kSet {
                 for i in 0..(*p).nmembers as usize {
@@ -4558,11 +4927,33 @@ pub fn set_ready_hook(name: u32, hook: ReadyHook, cookie: u64) {
     }
 }
 
-pub fn clear_ready_hook(name: u32) {
+pub fn clear_ready_hook(name: u32, cookie: u64) {
     let _h = IpcHold::new();
     if let Some(p) = watchable_port(name) {
         // SAFETY: hold g->lock, this task owns the receive or set right.
-        unsafe { (*p).hook_task = -1 };
+        unsafe {
+            if (*p).hook_task != cur_task() {
+                return;
+            }
+            let mut slot = ptr::addr_of_mut!((*p).other_hooks);
+            if (*p).hook_cookie == cookie {
+                if (*slot).is_null() {
+                    forget_hooks(p);
+                    return;
+                }
+                (*p).hook_cookie = (**slot).cookie;
+            } else {
+                while !(*slot).is_null() && (**slot).cookie != cookie {
+                    slot = ptr::addr_of_mut!((**slot).next);
+                }
+                if (*slot).is_null() {
+                    return;
+                }
+            }
+            let removed = *slot;
+            *slot = (*removed).next;
+            shm::free(removed.cast());
+        }
     }
 }
 
@@ -4626,6 +5017,548 @@ pub fn mk_timer_cancel(name: u32, result_time: &mut u64) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn thread_self(th: &mut crate::signals::ThreadHost) -> u32 {
+        let mut ctx = crate::trap::Ctx { th, uc: ptr::null_mut() };
+        crate::mach::mach(&mut ctx, crate::gen::M_thread_self_trap, &[0; 9]) as u32
+    }
+
+    #[test]
+    fn thread_self_restores_the_same_object_after_the_last_local_right_is_released() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        // SAFETY: zero is the initial unbound state of a new thread block.
+        let mut th = unsafe { core::mem::zeroed() };
+        let first = thread_self(&mut th);
+        let key = object_key(first);
+        assert_eq!(port_deallocate(first), 0);
+        let restored = thread_self(&mut th);
+        assert_eq!(object_key(restored), key);
+        assert_eq!(thread_self(&mut th), restored);
+        let mut refs = 0;
+        assert_eq!(port_get_refs(current_task(), restored, 0, &mut refs), 0);
+        assert_eq!(refs, 2);
+    }
+
+    #[test]
+    fn thread_self_cannot_adopt_foreign_rights_or_retire_a_reused_name() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let parent = cur_task();
+        let child = task_create_for_spawn(2, parent);
+        assert!(child >= 0);
+        let port = ThreadPort::create();
+        let foreign = {
+            let _h = IpcHold::new();
+            let mut id = 0;
+            let mut right = R_NONE;
+            assert!(copyin(port.name, 19, &mut id, &mut right));
+            insert_in(child, id, right)
+        };
+        become_task(child);
+        assert_eq!(ThreadPort::from_name(foreign), ThreadPort::default());
+        let local = port.restore();
+        assert_ne!(local.key, port.key);
+        port.terminate(foreign);
+        assert_eq!(kobject_of(foreign, None), Kobj::kThread);
+        local.terminate(local.name);
+        become_task(parent);
+        assert_eq!(port_deallocate(port.name), 0);
+        {
+            let _h = IpcHold::new();
+            // SAFETY: force reuse of libpthread's saved name in this task under the IPC lock.
+            unsafe { (*task_ptr(parent)).name_next = index_of(port.name) };
+        }
+        let other = ThreadPort::create();
+        assert_eq!(other.name, port.name);
+        let restored = port.restore();
+        assert_ne!(restored.name, port.name);
+        assert_eq!(restored.key, port.key);
+        restored.terminate(port.name);
+        let mut refs = 0;
+        assert_eq!(port_get_refs(parent, restored.name, 4, &mut refs), 0);
+        assert_eq!(refs, 1);
+        assert_eq!(port_get_refs(child, foreign, 4, &mut refs), 0);
+        assert_eq!(refs, 1);
+        assert_eq!(ThreadPort::from_name(other.name), other);
+        other.terminate(other.name);
+        task_destroy(child, 2);
+    }
+
+    #[test]
+    fn thread_self_ool_move_and_restore_coalesce_on_copyout() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let service = port_allocate(1);
+        assert_eq!(port_insert_right(service, service, 20), 0);
+        let port = ThreadPort::create();
+        let names = [port.name];
+        let names_addr = names.as_ptr() as u64;
+        let mut buf = [0u32; 32];
+        buf[6] = 1;
+        buf[7] = names_addr as u32;
+        buf[8] = (names_addr >> 32) as u32;
+        buf[9] = 2 << 24 | 17 << 16; // mach_msg_ool_ports_descriptor_t, MOVE_SEND
+        buf[10] = 1;
+        let out = buf.as_mut_ptr() as u64;
+        let request = MsgArgs {
+            options: 1,
+            bits: 0x80000000 | 19,
+            remote: service,
+            buf: out,
+            send_size: 44,
+            ..Default::default()
+        };
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        assert_eq!(mach_msg(&mut ctx, &request), 0);
+        assert_eq!(ThreadPort::from_name(port.name), ThreadPort::default());
+        let restored = port.restore();
+        assert_eq!(restored.key, port.key);
+        assert_eq!(receive_into(service, 0, out, 128, &mut 0), 0);
+        let mapping = buf[7] as u64 | (buf[8] as u64) << 32;
+        assert_ne!(mapping, 0);
+        assert_eq!(buf[10], 1);
+        // SAFETY: the receiver's OOL array has exactly one 32-bit Mach name.
+        let returned = unsafe { (mapping as *const u32).read_unaligned() };
+        assert_eq!(vm::deallocate(mapping, 4), 0);
+        assert_eq!(returned, restored.name);
+        let mut refs = 0;
+        assert_eq!(port_get_refs(cur_task(), returned, 0, &mut refs), 0);
+        assert_eq!(refs, 2);
+        assert_eq!(port_deallocate(returned), 0);
+        restored.terminate(restored.name);
+        assert_eq!(port_get_refs(cur_task(), returned, 4, &mut refs), 15);
+    }
+
+    #[test]
+    fn thread_self_rejects_recycled_names_even_when_the_new_right_is_another_thread() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        for other_kind in [Kobj::kThread, Kobj::kSemaphore] {
+            // SAFETY: zero is the initial unbound state of a new thread block.
+            let mut th = unsafe { core::mem::zeroed() };
+            let first = thread_self(&mut th);
+            let key = object_key(first);
+            assert_eq!(port_deallocate(first), 0);
+            {
+                let _h = IpcHold::new();
+                // SAFETY: under the IPC lock force reuse of the guest name.
+                unsafe { (*task_ptr(cur_task())).name_next = index_of(first) };
+            }
+            let other = kobject_port(other_kind, 0);
+            assert_eq!(other, first);
+            let restored = thread_self(&mut th);
+            assert_ne!(restored, other);
+            assert_eq!(object_key(restored), key);
+            let mut refs = 0;
+            assert_eq!(port_get_refs(current_task(), other, 0, &mut refs), 0);
+            assert_eq!(refs, 1);
+        }
+    }
+
+    #[test]
+    fn semaphore_signal_precedes_immediate_destruction() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        for (signal, all, expected) in [(false, false, [37, 37]), (true, false, [0, 37]), (true, true, [0, 0])] {
+            let name = semaphore_create(0);
+            // Both waiters register before the signal. Neither can re-enter the IPC lock
+            // until the signaler has also destroyed the semaphore and its guest name.
+            let ready = std::sync::Barrier::new(3);
+            let released = std::sync::Barrier::new(3);
+            let waiter = || {
+                semaphore_wait_with(name, 5_000_000_000, |word, seq, left, interrupted| {
+                    ready.wait();
+                    let result = shm::wait(word, seq, left, interrupted);
+                    released.wait();
+                    result
+                })
+            };
+            let mut results = std::thread::scope(|scope| {
+                let first = scope.spawn(waiter);
+                let second = scope.spawn(waiter);
+                ready.wait();
+                if signal {
+                    assert_eq!(semaphore_signal(name, all), 0);
+                }
+                assert_eq!(semaphore_destroy(name), 0);
+                released.wait();
+                [first.join().unwrap(), second.join().unwrap()]
+            });
+            results.sort_unstable();
+            assert_eq!(results, expected, "signal={signal} all={all}");
+            assert_eq!(semaphore_wait(name, 0), 15);
+        }
+    }
+
+    #[test]
+    fn semaphore_wait_survives_dropped_name_and_rechecks_interruption() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let name = semaphore_create(0);
+        assert_eq!(semaphore_wait(name, 0), 49);
+        assert_eq!(
+            semaphore_wait_with(name, -1, |_, _, _, interrupted| {
+                *interrupted.unwrap() = true;
+                false
+            }),
+            14
+        );
+        let status = semaphore_wait_with(name, -1, |_, _, _, interrupted| {
+            assert_eq!(semaphore_signal(name, false), 0);
+            assert_eq!(port_deallocate(name), 0);
+            *interrupted.unwrap() = true;
+            false
+        });
+        assert_eq!(status, 0);
+    }
+
+    #[test]
+    fn semaphore_wait_never_consumes_a_recycled_ports_count() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let name = semaphore_create(0);
+        let key = object_key(name);
+        let status = semaphore_wait_with(name, -1, |_, _, _, _| {
+            assert_eq!(semaphore_destroy(name), 0);
+            {
+                let _h = IpcHold::new();
+                // SAFETY: under the IPC lock force reuse of both the name and the port slot.
+                unsafe {
+                    (*task_ptr(cur_task())).name_next = index_of(name);
+                    (*ipc_g()).port_hi = kMaxPorts as u32;
+                }
+            }
+            assert_eq!(semaphore_create(1), name);
+            let replacement = object_key(name);
+            assert_eq!(replacement as u32, key as u32);
+            assert_ne!(replacement, key);
+            true
+        });
+        assert_eq!(status, 37);
+        assert_eq!(semaphore_wait(name, 0), 0);
+        assert_eq!(semaphore_wait(name, 0), 49);
+    }
+
+    fn object_key(name: u32) -> u64 {
+        let _h = IpcHold::new();
+        let e = entry(name);
+        assert!(!e.is_null());
+        // SAFETY: the entry is live under the IPC lock.
+        unsafe { port_key((*e).port) }
+    }
+
+    #[test]
+    fn registry_port_reuses_a_name_but_keeps_task_rights_independent() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let parent = current_task();
+        let a = kobject_port(Kobj::kIoObject, 7);
+        let key = object_key(a);
+        assert_eq!(kobject_port(Kobj::kIoObject, 7), a);
+        let b = kobject_port(Kobj::kIoObject, 8);
+        assert_ne!(a, b);
+        let child = task_create_for_spawn(2, parent);
+        assert!(child >= 0);
+        become_task(child);
+        assert_eq!(kobject_of(a, None), Kobj::kNone);
+        let c = kobject_port(Kobj::kIoObject, 7);
+        assert_eq!(object_key(c), key);
+        let mut refs = 0;
+        assert_eq!(port_get_refs(child, c, 0, &mut refs), 0);
+        assert_eq!(refs, 1);
+        become_task(parent);
+        assert_eq!(port_get_refs(parent, a, 0, &mut refs), 0);
+        assert_eq!(refs, 2);
+        assert_eq!(port_deallocate(a), 0);
+        assert_eq!(kobject_of(a, None), Kobj::kIoObject);
+        assert_eq!(port_deallocate(a), 0);
+        assert_eq!(kobject_of(a, None), Kobj::kNone);
+        let again = kobject_port(Kobj::kIoObject, 7);
+        assert_eq!(object_key(again), key);
+        assert_eq!(port_deallocate(again), 0);
+        task_destroy(child, 2);
+        {
+            let _h = IpcHold::new();
+            assert_eq!(port_for_key(key), 0);
+        }
+        let fresh = kobject_port(Kobj::kIoObject, 7);
+        assert_ne!(object_key(fresh), key);
+        let mut node = 0;
+        assert_eq!(kobject_of(fresh, Some(&mut node)), Kobj::kIoObject);
+        assert_eq!(node, 7);
+        assert_eq!(port_deallocate(fresh), 0);
+        assert_eq!(port_deallocate(b), 0);
+    }
+
+    #[test]
+    fn registry_port_rejects_a_recycled_slot() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let name = kobject_port(Kobj::kIoObject, 8);
+        let key = object_key(name);
+        assert_eq!(port_deallocate(name), 0);
+        {
+            let _h = IpcHold::new();
+            // SAFETY: simulate a full table under the IPC lock, forcing the
+            // next allocation to use the single released slot.
+            unsafe {
+                let old_hi = (*ipc_g()).port_hi;
+                (*ipc_g()).port_hi = kMaxPorts as u32;
+                let id = alloc_port(Kind::kNormal);
+                (*ipc_g()).port_hi = old_hi;
+                assert_eq!(id, key as u32);
+                assert_ne!(port_key(id), key);
+            }
+        }
+        let fresh = kobject_port(Kobj::kIoObject, 8);
+        assert_ne!(object_key(fresh) as u32, key as u32);
+        assert_eq!(kobject_of(fresh, None), Kobj::kIoObject);
+        assert_ne!(kobject_port(Kobj::kIoConnect, 8), kobject_port(Kobj::kIoConnect, 8));
+        assert_ne!(kobject_port(Kobj::kIoIterator, 8), kobject_port(Kobj::kIoIterator, 8));
+    }
+
+    #[test]
+    fn surface_event_survives_producer_exit_and_uses_consumers_own_namespace() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let consumer = cur_task();
+        let producer = task_create_for_spawn(2, consumer);
+        assert!(producer >= 0);
+        become_task(producer);
+        let name = kobject_port(Kobj::kIoConnect, gpu::kEventPortTag | 77);
+        let (key, event) = retain_surface_event(name).unwrap();
+        assert_eq!(event, 77);
+        let mut refs = 0;
+        assert_eq!(port_get_refs(producer, name, 0, &mut refs), 0);
+        assert_eq!(refs, 1);
+        become_task(consumer);
+        task_destroy(producer, 2);
+        let other = kobject_port(Kobj::kIoConnect, 13);
+        let copy = copy_surface_event(key).unwrap();
+        assert_ne!(copy, other);
+        assert_eq!(object_key(copy), key);
+        assert_eq!(copy_surface_event(key), Some(copy));
+        assert_eq!(port_get_refs(consumer, copy, 0, &mut refs), 0);
+        assert_eq!(refs, 2);
+        release_surface_event(key);
+        assert_eq!(port_deallocate(copy), 0);
+        assert_eq!(object_key(copy), key);
+        assert_eq!(port_deallocate(copy), 0);
+        assert_eq!(copy_surface_event(key), None);
+        assert_eq!(port_deallocate(other), 0);
+    }
+
+    #[test]
+    fn surface_event_rejects_other_objects_and_recycled_ports() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let name = kobject_port(Kobj::kIoConnect, gpu::kEventPortTag | 8);
+        let (key, _) = retain_surface_event(name).unwrap();
+        assert_eq!(port_deallocate(name), 0);
+        assert_eq!(retain_surface_event(name), None);
+        release_surface_event(key);
+        {
+            let _h = IpcHold::new();
+            // SAFETY: force allocation of the just-retired slot while holding the IPC lock.
+            unsafe { (*ipc_g()).port_hi = kMaxPorts as u32 };
+        }
+        let replacement = kobject_port(Kobj::kIoConnect, gpu::kEventPortTag | 9);
+        assert_eq!(object_key(replacement) as u32, key as u32);
+        assert_eq!(copy_surface_event(key), None);
+        release_surface_event(key);
+        let (second, event) = retain_surface_event(replacement).unwrap();
+        assert_eq!(event, 9);
+        release_surface_event(second);
+        assert_eq!(port_deallocate(replacement), 0);
+        for (kind, value) in
+            [(Kobj::kIoConnect, 5), (Kobj::kIoConnect, gpu::kEventPortTag), (Kobj::kIoIterator, gpu::kEventPortTag | 6)]
+        {
+            let unrelated = kobject_port(kind, value);
+            let key = object_key(unrelated);
+            assert_eq!(retain_surface_event(unrelated), None);
+            assert_eq!(copy_surface_event(key), None);
+            release_surface_event(key);
+            assert_eq!(kobject_of(unrelated, None), kind);
+            assert_eq!(port_deallocate(unrelated), 0);
+        }
+    }
+
+    #[test]
+    fn registry_port_survives_only_while_referenced_by_a_name_or_notifier() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let wake = port_allocate(1);
+        let notifier = io_interest_create(wake, 0);
+        assert_ne!(notifier, 0);
+        let entry = kobject_port(Kobj::kIoObject, 0);
+        let key = object_key(entry);
+        // More lookups than either global ports or per-task names.
+        for _ in 0..100_000 {
+            assert_eq!(kobject_port(Kobj::kIoObject, 0), entry);
+        }
+        assert_eq!(port_mod_refs(entry, 0, -100_001), 0);
+        assert_eq!(kobject_of(entry, None), Kobj::kNone);
+        let again = kobject_port(Kobj::kIoObject, 0);
+        assert_eq!(object_key(again), key);
+        io_interest_cancel(notifier);
+        assert_eq!(port_deallocate(again), 0);
+        let _h = IpcHold::new();
+        assert_eq!(port_for_key(key), 0);
+    }
+
+    #[test]
+    fn mach_deadline_eventlink_keeps_finite_timeouts_and_signal_semantics() {
+        assert_eq!(eventlink_left_ns(100, 101), 0);
+        assert_eq!(eventlink_left_ns(100, 100), 0);
+        assert_eq!(eventlink_left_ns(110, 100), 417);
+        assert_eq!(eventlink_left_ns(110, 109), 42);
+        assert_eq!(eventlink_left_ns(u64::MAX, 0), i64::MAX);
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let mut ends = [0; 2];
+        eventlink_create(&mut ends);
+        for end in ends {
+            assert_eq!(eventlink_associate(end, kEventlinkOnWait), 0);
+        }
+        let mut count = 0;
+        assert_eq!(eventlink_wait(ends[0], &mut count, true, Some(0)), 49);
+        assert_eq!(eventlink_wait(ends[1], &mut count, false, Some(0)), 0);
+        assert_eq!(count, 1);
+        assert_eq!(eventlink_wait(ends[1], &mut count, false, Some(commpage::absolute_time())), 49);
+        assert_eq!(count, 1);
+        assert_eq!(eventlink_destroy(ends[0]), 0);
+    }
+
+    #[test]
+    fn mach_deadline_timer_delay_handles_overdue_and_distant_expiry() {
+        let far = u64::MAX / commpage::kTimebaseNumer + 1;
+        for (deadline, now) in [(12, 13), (12, 12), (13, 12), (far + 17, 17), (u64::MAX - 1, 0)] {
+            let delay = timer_delay(deadline, now);
+            let expected = (u128::from(deadline.saturating_sub(now)) * 125).div_ceil(3);
+            assert!((0..1_000_000_000).contains(&delay.tv_nsec));
+            assert_eq!(delay.tv_sec as u128 * 1_000_000_000 + delay.tv_nsec as u128, expected);
+        }
+    }
+
+    #[test]
+    fn fileport_lasts_through_a_queued_transfer_and_only_until_the_final_send() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let parent = cur_task();
+        let child = task_create_for_spawn(2, parent);
+        assert!(child >= 0);
+        become_task(child);
+        let name = kobject_port(Kobj::kFileport, 0);
+        let mut id = 0;
+        let mut right = R_NONE;
+        let key = {
+            let _h = IpcHold::new();
+            assert!(copyin(name, 19, &mut id, &mut right)); // COPY_SEND held by a queued message
+            assert_eq!(right, R_SEND);
+            port_key(id)
+        };
+        become_task(parent);
+        task_destroy(child, 2);
+        let delivered = {
+            let _h = IpcHold::new();
+            assert_eq!(port_for_key(key), id);
+            // SAFETY: the queued send keeps the object alive under the IPC lock.
+            unsafe { assert_eq!((*port_ptr(id)).srights, 1) };
+            insert_in(parent, id, right)
+        };
+        assert_eq!(port_mod_refs(delivered, 0, 2), 0);
+        assert_eq!(port_mod_refs(delivered, 0, -2), 0);
+        assert_eq!(kobject_of(delivered, None), Kobj::kFileport);
+        assert_eq!(port_deallocate(delivered), 0);
+        assert_eq!(port_get_refs(parent, delivered, 0, &mut 0), 15);
+        let _h = IpcHold::new();
+        assert_eq!(port_for_key(key), 0);
+    }
+
+    #[test]
+    fn fileport_move_send_survives_copyout_and_is_released_on_discard() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let service = port_allocate(1);
+        assert_eq!(port_insert_right(service, service, 20), 0);
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        for discard in [false, true] {
+            let name = kobject_port(Kobj::kFileport, 0);
+            let key = fileport_key(name).unwrap();
+            let mut buf = [0u32; 16];
+            buf[6] = 1; // mach_msg_body_t descriptor count
+            buf[7] = name;
+            buf[9] = 17 << 16; // mach_msg_port_descriptor_t, MOVE_SEND
+            let addr = buf.as_mut_ptr() as u64;
+            let request = MsgArgs {
+                options: 1,
+                bits: 0x80000000 | 19,
+                remote: service,
+                buf: addr,
+                send_size: 40,
+                ..Default::default()
+            };
+            assert_eq!(mach_msg(&mut ctx, &request), 0);
+            assert_eq!(fileport_key(name), None);
+            assert!(fileport_live(key));
+            if discard {
+                assert_eq!(receive_into(service, 0, addr, 8, &mut 0), MACH_RCV_TOO_LARGE as u64);
+            } else {
+                assert_eq!(receive_into(service, 0, addr, 64, &mut 0), 0);
+                assert_eq!(fileport_key(buf[7]), Some(key));
+                assert_eq!(port_deallocate(buf[7]), 0);
+            }
+            assert!(!fileport_live(key));
+        }
+    }
+
+    #[test]
+    fn fileport_churn_reuses_ports_without_resurrecting_stale_keys() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let mut first = 0;
+        let mut reused = false;
+        for _ in 0..kMaxPorts {
+            let name = kobject_port(Kobj::kFileport, 0);
+            let key = {
+                let _h = IpcHold::new();
+                // SAFETY: the new name is live under the IPC lock.
+                let id = unsafe { (*entry(name)).port };
+                if first == 0 {
+                    first = port_key(id);
+                } else if first as u32 == id {
+                    reused = true;
+                    assert_eq!(port_for_key(first), 0);
+                }
+                port_key(id)
+            };
+            assert_eq!(port_deallocate(name), 0);
+            let _h = IpcHold::new();
+            assert_eq!(port_for_key(key), 0);
+        }
+        assert!(reused);
+    }
 
     #[test]
     fn service_gets_no_senders_after_the_last_queued_request_leaves() {
@@ -4726,7 +5659,7 @@ mod tests {
             new_name
         };
         // A deferred EV_DELETE from the launcher can still resolve its retained send name.
-        clear_ready_hook(name);
+        clear_ready_hook(name, 0);
         {
             let _h = IpcHold::new();
             // SAFETY: the service owns the port under the IPC lock.

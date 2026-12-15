@@ -1295,6 +1295,73 @@ const _: () = {
     assert!(size_of::<DarwinTcpInfo>() == 256);
 };
 
+/// Public arm64 tcp_connection_info (TCP_CONNECTION_INFO, 0x106). It is not
+/// a prefix of the private TCP_INFO. Include both padding fields for copyout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DarwinTcpConnectionInfo {
+    state: u8,
+    snd_scale: u8,
+    rcv_scale: u8,
+    pad: u8,
+    options: u32,
+    flags: u32,
+    rto: u32,
+    maxseg: u32,
+    snd_ssthresh: u32,
+    snd_cwnd: u32,
+    snd_wnd: u32,
+    snd_sbbytes: u32,
+    rcv_wnd: u32,
+    rttcur: u32,
+    srtt: u32,
+    rttvar: u32,
+    pad2: u32,
+    txpackets: u64,
+    txbytes: u64,
+    txretransmitbytes: u64,
+    rxpackets: u64,
+    rxbytes: u64,
+    rxoutoforderbytes: u64,
+    txretransmitpackets: u64,
+}
+
+const _: () = {
+    assert!(offset_of!(DarwinTcpConnectionInfo, txpackets) == 56);
+    assert!(size_of::<DarwinTcpConnectionInfo>() == 112);
+};
+
+impl DarwinTcpInfo {
+    pub fn connection_info(&self, total_retransmits: u32) -> DarwinTcpConnectionInfo {
+        DarwinTcpConnectionInfo {
+            state: self.state,
+            snd_scale: self.snd_scale,
+            rcv_scale: self.rcv_scale,
+            pad: 0,
+            options: self.options.into(),
+            flags: self.flags,
+            rto: self.rto,
+            maxseg: self.snd_mss,
+            snd_ssthresh: self.ssthresh,
+            snd_cwnd: self.cwnd,
+            snd_wnd: self.snd_wnd,
+            snd_sbbytes: self.snd_sbbytes,
+            rcv_wnd: self.rcv_space,
+            rttcur: self.rttcur,
+            srtt: self.srtt,
+            rttvar: self.rttvar,
+            pad2: 0,
+            txpackets: self.txpackets,
+            txbytes: self.txbytes,
+            txretransmitbytes: self.txretransmitbytes,
+            rxpackets: self.rxpackets,
+            rxbytes: self.rxbytes,
+            rxoutoforderbytes: self.rxoutoforderbytes,
+            txretransmitpackets: total_retransmits.into(),
+        }
+    }
+}
+
 /// Platform-independent snapshot of Linux `struct tcp_info` fields needed to build [`DarwinTcpInfo`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LinuxTcpSnapshot {
@@ -1375,7 +1442,7 @@ pub fn translate_tcp_info(t: &LinuxTcpSnapshot, queued_bytes: u32, darwin_iface:
         wifi_txbytes: 0,
         tail: [0; 5],
     };
-    if darwin_iface > 1 {
+    if matches!(darwin_iface, crate::bsd_if::IFINDEX_WIFI | crate::bsd_if::IFINDEX_AWDL) {
         d.wifi_rxpackets = d.rxpackets;
         d.wifi_rxbytes = d.rxbytes;
         d.wifi_txpackets = d.txpackets;
@@ -2219,6 +2286,30 @@ mod tests {
         assert_eq!((d.state, d.srtt, d.rto, d.cwnd, d.ssthresh), (4, 2, 201, 14480, u32::MAX));
         assert_eq!((d.snd_bw, d.snd_nxt, d.rcv_nxt, d.txunacked, d.snd_sbbytes), (9_876_536, 6000, 912, 4000, 4500));
         assert_eq!((d.wifi_txbytes, d.last_outif), (snap.bytes_sent, 4));
+    }
+
+    #[test]
+    fn tcp_info_counts_only_infrastructure_and_peer_wifi_as_wifi() {
+        use crate::bsd_if::{IFINDEX_AWDL, IFINDEX_CELL, IFINDEX_LO, IFINDEX_WIFI};
+        let snap =
+            LinuxTcpSnapshot { segs_in: 3, bytes_received: 400, segs_out: 5, bytes_sent: 600, ..Default::default() };
+        for (index, wifi) in [
+            (0, false),
+            (IFINDEX_LO, false),
+            (2, false),
+            (IFINDEX_CELL, false),
+            (IFINDEX_WIFI, true),
+            (IFINDEX_AWDL, true),
+        ] {
+            let info = translate_tcp_info(&snap, 0, index);
+            assert_eq!(info.last_outif, index);
+            let totals = (info.rxpackets, info.rxbytes, info.txpackets, info.txbytes);
+            assert_eq!(totals, (3, 400, 5, 600));
+            assert_eq!(
+                (info.wifi_rxpackets, info.wifi_rxbytes, info.wifi_txpackets, info.wifi_txbytes),
+                if wifi { totals } else { (0, 0, 0, 0) }
+            );
+        }
     }
 
     #[test]

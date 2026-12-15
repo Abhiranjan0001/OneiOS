@@ -11,7 +11,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::global::{cbuf, copy_cstr, Global};
 use crate::signals::ThreadHost;
 use crate::sys::{errno, mcontext_t, ucontext_t};
-use crate::{commpage, darwin, gpu, identity, macho, path, trap, vm};
+use crate::{darwin, gpu, identity, macho, path, trap, vm};
+
+pub(crate) mod radio;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -541,81 +543,6 @@ fn restore_replaced_words(host_dir: &CStr) {
     logf!("ikernel: %d words of the cache restored for the GPU (%s)", count as c_int, p.as_ptr().cast::<c_char>());
 }
 
-// Every iPhone's counter runs at 24 MHz, and the firmware's audio libraries were built
-// knowing it: they turn mach_absolute_time() into seconds with a constant, 1/24000000, where
-// other code asks mach_timebase_info. Where the guest's clock has another rate (the host's
-// counter: 13, 19.2, 24, 38.4 or 1000 MHz) the two disagree. The haptic synthesizer takes its own
-// time from the constant and an event's from the timebase: at 13 MHz every event is in its
-// future, and none ever plays. The constants, literals each library keeps one of, get the
-// clock's rate, in this process's copy of the pages (its children inherit it). The addresses
-// are the known cache's, the literals of these values that the code next to them converts a
-// time with; where one holds another value the cache is another, and none is touched. Not a
-// patch of fwprep's (codePatches): the value is the device's that runs the system, and a
-// cache may be prepared on another machine.
-fn set_counter_rate() {
-    const kPhoneRate: f64 = 24_000_000.0;
-    let rate = commpage::frequency() as f64;
-    if rate == kPhoneRate {
-        return;
-    }
-    const kSecondsPerTick: [u64; 12] = [
-        0x19F1C62F0, // AudioToolboxCore
-        0x1B2551B70, // AudioToolbox (the haptic server and its synthesizer)
-        0x1C1260F88, // AVFAudio
-        0x206EEF170, // libAudioDSP
-        0x20DB734B0, // PHASE
-        0x2265294A8, // libEmbeddedSystemAUs
-        0x22BEA84B8, // CoreAudio
-        0x22C2318F8, // VoiceProcessor
-        0x22C306EC0, // CoreHaptics
-        0x24BC61C90, // CoreMIDI
-        0x2833A3D10, // GameControllerServer
-        0x2C69B7320, // libAudioDSPCore
-    ];
-    const kTicksPerSecond: [u64; 10] = [
-        0x19F1C5EF0, // AudioToolboxCore
-        0x1B2551A20, // AudioToolbox
-        0x1C1260F90, // AVFAudio
-        0x206EEFDD0, // libAudioDSP
-        0x2070822E8, // AudioDSPGraph
-        0x20DB73500, // PHASE
-        0x226528FE8, // libEmbeddedSystemAUs
-        0x22BEA82F8, // CoreAudio
-        0x22C231B98, // VoiceProcessor
-        0x2C0DB7CD8, // caulk
-    ];
-    let holds = |addr: u64, v: f64| -> bool {
-        let len = size_of::<f64>() as u64;
-        if !vm::range_in_guest(addr, len) || vm::is_free(addr, len) {
-            return false;
-        }
-        // SAFETY: addr..addr+8 is mapped in the guest address space.
-        unsafe { ptr::read_unaligned(addr as *const [u8; 8]) == v.to_ne_bytes() }
-    };
-    let mut known = true;
-    for a in kSecondsPerTick {
-        known = known && holds(a, 1.0 / kPhoneRate);
-    }
-    for a in kTicksPerSecond {
-        known = known && holds(a, kPhoneRate);
-    }
-    if !known {
-        logf!("ikernel: the cache's audio libraries are not the ones known: their clock stays at 24 MHz");
-        return;
-    }
-    let put = |addr: u64, v: f64| {
-        if !vm::write_code(addr, (&raw const v).cast(), size_of::<f64>()) {
-            fatal!("cache constant at %#llx: %s", addr as c_ulonglong, errstr());
-        }
-    };
-    for a in kSecondsPerTick {
-        put(a, 1.0 / rate);
-    }
-    for a in kTicksPerSecond {
-        put(a, rate);
-    }
-}
-
 const kSvcInsn: u32 = 0xD4001001; // svc #0x80
 const kMrsTpidrMask: u32 = 0xFFFFFFE0;
 const kMrsTpidrEl0: u32 = 0xD53BD040; // mrs xN, tpidr_el0
@@ -1074,9 +1001,6 @@ pub fn map_shared_cache(guest_dir: &CStr) {
         } else if !identity::mac() {
             restore_replaced_words(cbuf(&host));
         }
-    }
-    if identity::phone() {
-        set_counter_rate();
     }
     patch_shared_cache_fast_svc();
     make_dynamic_region(guest_dir);

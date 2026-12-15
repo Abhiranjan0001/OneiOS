@@ -7,58 +7,71 @@ the SpringBoard bundle identifier and a supported `ONEIOS_ULTRA_MODEL` (`SM-S928
 
 ## SpringBoard layout
 
-Boot 24 on SM-S928B recorded a 480 × 1040 pt guest and `ultra-island: injecting`. The staging hashes
-match the previous app and tweak. The saved host log does not establish whether SpringBoard applied
-the preferences.
+On [S24 Ultra boot 39](../../docs/port-handoff/island-boot39.md), both 24B156 aperture windows existed
+before the main-queue hook installed. All 32 settings reloads found zero views. Startup now checks the
+connected scenes for `SBSystemApertureWindow` and the capture shim's `SBSystemApertureViewController`
+child. A window visibility notification handles later windows. Settings changes repeat discovery only
+if there are no tracked controllers.
 
-On 24B156, `SBSystemApertureViewController.viewWillLayoutSubviews` calls `hostWillPerformLayout`,
-then uses `_frameForSensorRegionInBounds:` to position two `_SBSystemApertureMagiciansCurtainView`
-views. These sensor covers are separate from `_primaryContainerView`, which returns the first entry
-in the ordered container array and can be nil. The tweak tracks both cover frame assignments during
-layout, then looks up the primary `SBSystemApertureContainerView` after SpringBoard has updated the
-array. The high-level cover may live in a different window. Both use screen coordinates. The tweak
-checks method signatures before installing hooks and keeps the stock frame and alpha of each view.
+The controller owns `_magiciansCurtainView` and `_highLevelMagiciansCurtainView`. They can live in
+different windows. The primary container can be absent or replaced. Type-checked lookups in
+`ultra_island_targets.h` resolve each independently. The tweak applies the settings after host layout
+and after `_handleCurtainUpdatesFromPreferences:`, which also runs during SpringBoard preference
+updates that do not resize the window. It tracks stock frame, bounds and center assignments.
+A former primary returns to stock when it becomes a secondary.
+
+SpringBoard owns each view's alpha. Off uses a transparent mask on each idle cover and primary so
+SpringBoard can read back the opacity it requested. Repeated updates reuse the mask. Leaving Off,
+showing a privacy indicator or expanding an activity removes only the tweak's own mask. A preexisting
+UIKit or Core Animation mask takes precedence. In that case the view may remain visible and the tweak
+withholds the Off acknowledgement. The tweak leaves windows, indicator portals and gestures alone.
+
+The stack's element descriptions determine whether an activity is visible. The indicator container
+description takes priority and keeps stock presentation even with `hideActive`. Before the first stack
+update, a current or outgoing element keeps stock presentation. A dismissed element still retained
+by SpringBoard cannot keep the Island expanded after an idle update.
 
 ## Preferences
 
-OneiOS.app atomically replaces `/private/var/mobile/Library/Preferences/com.oneios.island.plist` and
-posts `org.oneios.island.changed`. iKernel supports socket readability but lacks vnode event delivery.
-The UIKit app also sends a nonblocking wakeup to `.oneios-island.sock` in the preferences directory.
-SpringBoard reads settings only from the plist, coalesces duplicate notifications by file metadata
-and reapplies the layout on its main queue. The preview updates immediately during a drag. The app
-shares intermediate values at most once per 125 ms and saves the final value on release.
+Both OneiOS.app implementations atomically replace
+`/private/var/mobile/Library/Preferences/com.oneios.island.plist`, send a nonblocking datagram to
+`.oneios-island.sock` in the same directory and post `org.oneios.island.changed`. The datagram carries
+only a wakeup. SpringBoard coalesces duplicate notifications by file metadata and applies the plist on
+its main queue. The UIKit companion distinguishes sending settings from SpringBoard acknowledging the
+matching `updatedAtMs` through `org.oneios.island.applied` after applying them to attached views.
+
+The preview updates immediately during a drag. The app shares intermediate values at most once per
+125 ms and saves the final value on release. Changing mode returns the preview to idle. Standard
+preserves the user's compact settings. Reset to S24 Ultra Default restores the compact preset.
 
 | Key | Default | Effect |
 |---|---|---|
 | `mode` | `punch_dot` | Compact when idle. `off` hides the idle pill. `standard` restores stock geometry and opacity. |
 | `topOffsetPt` | `-5.5` | Offset from the 11 pt reference top. The slider spans −11.0 to −4.3 pt, giving 0 to 6.7 pt of travel on the 480 pt tier. |
 | `compactScale` | `0.50` | Scale stock dimensions by 0.30–1.0. Height is at least 24 pt and grows as needed to cover the lens. |
-| `hideActive` | `false` | Inverse of Expand for Live Activities. When set, `punch_dot` keeps activities compact and `off` hides them. |
+| `hideActive` | `false` | Inverse of Expand for Live Activities. When set, `punch_dot` keeps activities compact and `off` hides them. Privacy indicators keep stock layout. |
 
-The current and outgoing elements count as active during transitions. Standard always uses stock
-geometry. Select Standard to roll back the customization. Older offsets outside the slider range
-remain in the plist until edited and are bounded at layout time by the screen edge and lens top.
+## Host checks
 
-## Verification
-
-From the checkout root, run the geometry tests and build the signed guest pair.
+Run these commands from the checkout root on Linux with Clang, the GNU Objective-C runtime and
+headers, and Swift 6. If Clang already finds the Objective-C headers, omit `-idirafter`.
 
 ```sh
+D=out/boot41-island
+U=userland/ultra-island
+M=userland/OneiOSApp/OneiOS/Models
+mkdir -p "$D"
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
-  userland/ultra-island/ultra_island_geometry.c userland/ultra-island/test_ultra_island.c \
-  -lm -o /tmp/oneios-ultra-island-test
-/tmp/oneios-ultra-island-test
-
-tools/oneios-tool/target/release/oneios-tool build ikernel guest \
-  --guest-parts ultra-island,oneios-app --out out/ikernel-boot24-island-layout
+  "$U/ultra_island_geometry.c" "$U/test_ultra_island.c" -lm -o "$D/test-geometry"
+"$D/test-geometry"
+clang -Wall -Wextra -Werror -idirafter "$(gcc -print-file-name=include)" \
+  "$U/test_island_targets.m" "$U/ultra_island_geometry.c" -lobjc -lm -o "$D/test-targets"
+"$D/test-targets"
+swiftc -swift-version 6 "$M/TelemetryModel.swift" "$M/IslandSettings.swift" \
+  "$U/test_island_settings.swift" -o "$D/test-settings"
+"$D/test-settings"
 ```
 
-Host-tested on Linux. Six geometry tests passed, including every slider step and the compact active
-case. The arm64e app and dylib built with embedded ad hoc signatures. The revised pair is **not booted**.
-
-For the next S24 Ultra check, stage both `guest/usr/local/lib/liboneios-ultra-island.dylib` and
-`guest/Applications/OneiOS.app` from the same output using `phone ikernel sync-v54`. In SpringBoard's
-guest log look for `oneios-island: SpringBoard aperture installed` with `curtain=1` and `socket=1`,
-`preferences reloaded` with the saved mode and nonzero view count, and `oneios-island: compact`
-with the actual frame. Verify the idle pill moves while dragging, Off leaves only the camera hole,
-Standard restores the original frame and opacity, and a timer expands and returns to idle.
+The [handoff](../../docs/port-handoff/island-boot39.md) records the local compiler include path,
+guest build, signed artifacts and phone checks. Boot 40 found two attached views on S24 Ultra.
+The Off mask fix is **host-tested, not booted**.
