@@ -24,6 +24,30 @@ The reference checkout is explicit: `git submodule update --init --checkout -- e
 Ordinary hosted builds do not need it. This change does not build, install,
 boot, or ship the submodule, or change the default runtime.
 
+## Timer and message costs
+
+The native kqueue timer thread tracks armed deadlines in a bitmap under
+the existing event lock. It skips unrelated knotes, walks full words in
+slot order and retains disabled timers so they accumulate missed ticks.
+One-shot expiry, deletion and child reset clear membership. Mach message
+bodies of 1–24 bytes now use space inside the same 128-byte arena class,
+avoiding a second allocation and free. The layout is private to a fresh
+iKernel session. Neither change requires an image rebuild.
+
+The framebuffer swap resolver can encounter a release flag of `0x1`.
+The IPC object and port-type lookups reject impossible name encodings
+before locking the shared arena. Valid port names still take the normal
+rights and dead-name checks.
+
+Mach and kqueue timer helpers publish their next wake under the timer lock. A rearm at the same or a later deadline avoids a redundant futex wake. Earlier deadlines still wake the worker, and already-expired waits go directly to expiry processing.
+
+Run the isolated deadline selection comparison on the host with
+`cargo test --release --locked --manifest-path runtime/ikernel/Cargo.toml timer_scan_bench -- --ignored --nocapture`.
+The median of seven 50,000-iteration batches on x86-64 with four future
+timers in 256 occupied slots went from 174.8 to 10.3 ns per scan.
+With all 256 timers armed it went from 339.8 to 194.1 ns. This excludes
+registration, thread wakeups and delivery. The workload is synthetic.
+
 ## Code ownership after cutover
 
 | Component | Owner |
@@ -552,3 +576,45 @@ at 319894.127. No Chrono abort followed during the first lock and wake. The AOD
 request lasted 38.998 seconds and the active display controller then measured 119.8 FPS.
 The two locked samples had an unchanged frame retirement timestamp and zero new
 frames. Physical self-refresh remains unmeasured.
+
+### Native clock and child notifications (2026-12-15)
+
+The 24 MHz guest clock scales 19.2 MHz counters by 5/4 and 38.4 MHz
+counters by 5/8 with shifts and adds. The quotient remains rounded down
+even across the high end of the 64-bit counter. Other counter frequencies
+retain the general conversion. The host test compares both fast paths
+with wide arithmetic at small values and near overflow.
+
+On signal delivery and sigsuspend, the child-reap flags are read before
+attempting a destructive exchange. A thread only claims a pending request
+when the exchange succeeds. This avoids writing shared cache lines on the
+common empty path. Child exit notification and waitpid semantics are unchanged.
+
+### Region lookups and Mach message storage (2026-12-15)
+
+Memory objects and mach_vm_region now share a single reader for
+/proc/self/maps. For a complete chunk, it checks the final mapping and
+skips addresses below the query by binary search. Split records use
+the original line assembly. Each lookup reads current mappings, including
+changes of protection. The region call skips PROT_NONE reservations and
+retains the logical copy-on-write permissions. On the Linux host, a
+standalone optimized comparison near the end of 4,096 alternating
+protection regions measured median 579 µs before and 285 µs after for
+the memory-object lookup (nine pairs of 50 lookups). This is a synthetic
+host measurement.
+
+The 128-byte message block still fits up to 24 body bytes. A message
+without descriptors and 25–128 body bytes now uses one 256-byte block.
+One descriptor plus up to 64 body bytes (60 for a 16-byte wire descriptor)
+also fits that block. This removes one or two trips through the shared
+allocator on both send and retirement. For 25–48 bytes without descriptors
+the single allocation uses 64 more bytes while queued. Out-of-line data
+keeps its own allocation. Tests cover both successful receives and
+too-small receive buffers across these boundaries.
+
+The native framebuffer worker wakes on the transition from an empty
+queue to pending work. It releases superseded surfaces outside the lock
+and keeps retire signals until the selected swap finishes or times out.
+The framebuffer report counts coalesced swaps per window, excluding
+power-off flushes. Queue time measures dispatch to dequeue for the
+selected swap. Present time measures the synchronous GPU host call.

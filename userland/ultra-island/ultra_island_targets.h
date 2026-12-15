@@ -137,6 +137,13 @@ static BOOL islandNeedsStock(OneiOSIslandContent content, BOOL hasElement, BOOL 
         (content == IslandUnknown && hasElement);
 }
 
+// The sensor covers already draw the compact silhouette. Keep the empty
+// content container at the bounds and center that SpringBoard validates.
+static BOOL islandCoverOwnsIdleShape(OneiOSIslandContent content, BOOL curtain, BOOL compactCover)
+{
+    return !curtain && compactCover && content == IslandIdle;
+}
+
 /* 24B156 reads the model alpha back after a transition. Clamping it to zero in
  * Off made the same transition start again at each preference validation. A
  * transparent mask on just this view leaves SpringBoard's value untouched.

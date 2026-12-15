@@ -2735,7 +2735,9 @@ pub fn take_child_exited() -> bool {
         return false;
     }
     // SAFETY: self_ptr() lives in the shared arena.
-    unsafe { (*self_ptr()).child_exited.swap(0, Ordering::AcqRel) != 0 }
+    let exited = unsafe { &(*self_ptr()).child_exited };
+    // Most traps find no work. Only contend for the cache line on an actual exit.
+    exited.load(Ordering::Acquire) != 0 && exited.swap(0, Ordering::AcqRel) != 0
 }
 
 /// Reap zombies when guest sets SIGCHLD SIG_IGN/SA_NOCLDWAIT.

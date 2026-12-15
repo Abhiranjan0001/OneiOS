@@ -2601,6 +2601,17 @@ device connected. These commands target an installed takeover root. Stop iOS and
 guest processes first. The standalone `ikernel stage`, `prepare-root` and headless `boot`
 commands use a separate root. See the [full procedure](../../docs/building.md#6-on-the-phone).
 
+With the V54 guest stopped, `oneios-tool phone ikernel island` reads the
+installed Ultra Island library SHA-256 and the saved mode, top offset, scale
+and activity preference. To update just that installed library after a
+verified backup, use
+`oneios-tool phone ikernel update --ultra-island out/motion-island/guest/usr/local/lib/liboneios-ultra-island.dylib`.
+The command checks the supported Ultra model, 24B156 cache, Mach-O header
+and installed file. It leaves launchd and user settings alone. To roll back
+use the same option with the backup's
+`ikernel-root/usr/local/lib/liboneios-ultra-island.dylib`.
+Use `sync-v54` for a first installation.
+
 ```sh
 export ANDROID_SERIAL=SERIAL
 umask 077
@@ -2620,7 +2631,7 @@ oneios-tool phone ikernel sync-v54 \
 ```
 
 `backup` requires a new directory and an installed `runtime/bin/ikernel`. It hashes a fixed subset
-of up to 20 runtime and guest files including `oneios-camera`, `camctl`, the audio driver and plist, checks the host copies and confirms the manifest
+of up to 22 runtime and guest files including `libreims_vgpu.so`, `ikernel-gpuhost`, `oneios-camera`, `camctl`, the audio driver and plist, checks the host copies and confirms the manifest
 is unchanged before writing `SHA256SUMS`. Review the manifest for coverage. Preserve any other
 files you will replace separately. The backup excludes user data. Keep it private.
 
@@ -4675,11 +4686,44 @@ release waits. Missing legacy counters read `unknown`. The separate count of dis
 present warnings over 50 ms covers the full gesture capture and is rate-limited.
 Window FPS cannot establish individual frame times, touch latency or physical refresh.
 
+Use `oneios-tool phone ikernel bench --seconds 15 --hz 120 --step 18` and
+repeat with `--step 36` (default) and `--step 54` to vary reversal cadence
+at the same input rate. Each move advances 1–2900 raw horizontal touch
+units, clipping at 600 and 3500. After the initial leg from 3400, the
+three steps take 162, 81 and 54 moves per traversal respectively.
+
+The host injector reports reversals, worst write lateness and full input
+slots missed. Writes over half a period late reset the next deadline
+to one period after the write, avoiding catch-up bursts. A delayed run
+can take longer to send all moves. The rate excludes finger-up and ADB
+shutdown. These are host timings. Phone-side delivery may differ.
+
+With a matching GPU host, the KMS commits line uses the timestamps xnuhost
+returns after successful display commits. It includes gaps across report
+boundaries and counts intervals over 12.5 and 20 ms, the longest gap, and
+frames returned without a commit. A 120 Hz period is about 8.33 ms.
+These are software commit intervals, not optical measurements. Older
+GPU hosts still produce the send-rate summary alone.
+With matching iKernel, the guest SwapEnd line reports gaps over 12.5 ms and
+the longest interval between guest frame submissions. Its reporting clock
+is independent of KMS. Each excludes its own first and last reports, so the
+two maxima need not refer to the same frame.
+The swap worker line counts superseded frames in complete guest windows
+and reports peak queue time for selected swaps and peak GPU host present
+call duration. Coalescing happens before scanout. Neither time is a GPU
+execution timer.
+
 `oneios-tool phone ikernel diag` prints controller FPS, last frame retirement, Samsung
 VRR and ALPM, the `vrr_lfd` client requests and result, and the loaded `msm_drm` GNU
 build ID from `/sys/module/msm_drm/notes/.note.gnu.build-id` when available.
 A zero frame count means no new display frames in the sample. Neither the count nor
 the LFD policy establishes the panel's self-refresh frequency.
+
+The same diagnostic requests a bounded RGB comparison on native direct
+linear AB24 or XB24 scanout. Use `oneios-tool phone log --grep 'RGB changes:'`
+for the asynchronous result. Up to 24 adjacent pairs are compared.
+Only counts leave the worker. No pairs means no comparison was possible.
+Run timing measurements separately from this diagnostic.
 
 For native GPU stalls run `oneios-tool phone ikernel diag --stacks --save boot.log`.
 The terminal includes the last one-second thread sample from Android top.

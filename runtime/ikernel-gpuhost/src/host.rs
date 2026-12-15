@@ -1703,9 +1703,10 @@ impl Host {
         self.post_with(msg, reply_type, Some(reply), None, || false)
     }
 
-    /// Posts `count` whole messages lying back to back in `messages`, each header's type and size set, which no one
-    /// waits for, in order. Publish once per batch when there is room and release the lock when the ring fills.
-    fn post_run(&self, mut messages: &[u8], count: u32) {
+    /// Posts `count` consecutive messages with type and size set and no control waiter.
+    /// Return the last sequence for present tracking. Publish once per batch when
+    /// there is room and release the lock when the ring fills.
+    fn post_run(&self, mut messages: &[u8], count: u32) -> u64 {
         let s = self.started();
         let data = RGFX_CONTROL_RING_DATA_SIZE;
         let mut posting = self.post_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1731,17 +1732,19 @@ impl Host {
             }
             unsafe {
                 let at = s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize);
-                std::ptr::copy_nonoverlapping(messages.as_ptr(), at, h_size);
                 let mut hdr = [0u8; SIZEOF_RgfxMsgHeader];
                 set(&mut hdr, RgfxMsgHeader_type, h_type as u64);
                 set(&mut hdr, RgfxMsgHeader_size, h_size as u64);
                 set(&mut hdr, RgfxMsgHeader_seqno, seqno);
                 std::ptr::copy_nonoverlapping(hdr.as_ptr(), at, SIZEOF_RgfxMsgHeader);
+                let payload = &messages[SIZEOF_RgfxMsgHeader..h_size];
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), at.add(SIZEOF_RgfxMsgHeader), payload.len());
             }
             posting.produced += h_size as u64;
             messages = &messages[h_size..];
         }
         self.publish_posts(&posting);
+        posting.seqno
     }
 
     // ---- Size cache ---------------------------------------------------------------------------------------------
@@ -3883,22 +3886,21 @@ impl Host {
         }
         let cached = block != 0;
         p.present_ids = p.present_ids.wrapping_add(1);
-        let msg_size = if cached {
-            RGFX_PRESENT_SURFACE_GEN_OFFSET as usize + SIZEOF_RgfxPresentSurfaceGen
-        } else {
-            SIZEOF_RgfxPresentSurface
-        };
-        let mut msg = message(RGFX_CMD_PRESENT_SURFACE, msg_size);
-        set(&mut msg, RgfxPresentSurface_iosurface_id, surface as u64);
-        set(&mut msg, RgfxPresentSurface_flags, u64::from(transfer));
-        set(&mut msg, RgfxPresentSurface_transaction_id, p.present_ids as u64);
+        // The ring takes a copy and present_lock already protects replies. Avoid allocating
+        // a request Vec per frame, including when the surface has a generation trailer.
+        const WITH_GEN: usize = RGFX_PRESENT_SURFACE_GEN_OFFSET as usize + SIZEOF_RgfxPresentSurfaceGen;
+        let mut storage = [0u8; WITH_GEN];
+        let msg_size = if cached { WITH_GEN } else { SIZEOF_RgfxPresentSurface };
+        let msg = &mut storage[..msg_size];
+        set(msg, RgfxMsgHeader_type, RGFX_CMD_PRESENT_SURFACE as u64);
+        set(msg, RgfxMsgHeader_size, msg_size as u64);
+        set(msg, RgfxPresentSurface_iosurface_id, surface as u64);
+        set(msg, RgfxPresentSurface_flags, u64::from(transfer));
+        set(msg, RgfxPresentSurface_transaction_id, p.present_ids as u64);
         if cached {
             set(&mut msg[RGFX_PRESENT_SURFACE_GEN_OFFSET as usize..], RgfxPresentSurfaceGen_cpu_gen, cpu_gen);
         }
-        let mut seqno = 0u64;
-        if self.post_with(msg, 0, None, Some(&mut seqno), || false) != K_IO_RETURN_SUCCESS {
-            return None;
-        }
+        let seqno = self.post_run(msg, 1);
         p.presents.insert(seqno, (surface, block));
         if surface == 0 {
             p.blank_seqno = Some(seqno);
@@ -3925,8 +3927,9 @@ impl Host {
             }
             PresentReply::Rejected
         };
-        if let Some(reply) = p.replies.get_mut(&seqno) {
-            *reply = reply.or(Some(answer));
+        if let Some(reply @ None) = p.replies.get_mut(&seqno) {
+            // K_PRESENT_COPIED may already have resolved and signalled this RPC.
+            *reply = Some(answer);
             self.copy_changed.notify_all();
         }
         true
@@ -5737,6 +5740,42 @@ mod tests {
         let surf = h.host.surface_lock.lock().unwrap();
         assert!(surf.surfaces[&77].writes.is_empty());
         assert!(surf.surfaces[&77].written);
+    }
+
+    #[test]
+    fn present_ring_preserves_generation_transfer_and_copy_reply() {
+        let h = TestHarness::new(0, false);
+        let generation = 0x1234_5678_9876_5432;
+        h.host
+            .surface_lock
+            .lock()
+            .unwrap()
+            .surfaces
+            .insert(77, SurfaceBlock { offset: 4096, cpu_gen: generation, ..Default::default() });
+        let mut p = h.host.present_lock.lock().unwrap();
+        let frame = h.host.post_present_locked(&mut p, 77, scanout::PQ).unwrap();
+        p.replies.insert(frame, Some(PresentReply::Copied));
+        let blank = h.host.post_present_locked(&mut p, 0, 0).unwrap();
+        drop(p);
+        let mut seen = Vec::new();
+        h.dev.drain_control(|kind, seq, msg| {
+            assert_eq!(kind, RGFX_CMD_PRESENT_SURFACE);
+            seen.push(seq);
+            let cached = seq == frame;
+            assert_eq!(get32(msg, RgfxPresentSurface_iosurface_id), if cached { 77 } else { 0 });
+            assert_eq!(get32(msg, RgfxPresentSurface_transaction_id), seen.len() as u32);
+            assert_eq!(get32(msg, RgfxPresentSurface_flags), if cached { scanout::PQ } else { 0 });
+            if cached {
+                let trailer = &msg[RGFX_PRESENT_SURFACE_GEN_OFFSET as usize..];
+                assert_eq!(trailer.len(), SIZEOF_RgfxPresentSurfaceGen);
+                assert_eq!(get(trailer, RgfxPresentSurfaceGen_cpu_gen), generation);
+            } else {
+                assert_eq!(msg.len(), SIZEOF_RgfxPresentSurface);
+            }
+        });
+        assert_eq!(seen, [frame, blank]);
+        assert!(h.host.present_answered(frame, RGFX_STATUS_OK));
+        assert_eq!(h.host.present_lock.lock().unwrap().replies[&frame], Some(PresentReply::Copied));
     }
 
     #[test]

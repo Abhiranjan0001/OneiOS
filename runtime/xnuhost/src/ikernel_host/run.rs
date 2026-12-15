@@ -484,9 +484,16 @@ fn run_children(
     if let Some(path) = s.gpu_host() {
         let gpu_driver = s.gpu_driver();
         let argv = gpu_host_argv(path, panel, gpu_driver);
-        let gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
+        let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
             std::path::Path::new(d).is_dir()
         });
+        if bridge.is_s24_ultra()
+            && gpu_driver.is_some()
+            && s.scanout_ubwc
+            && !gpu_env.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC="))
+        {
+            gpu_env.push("IKERNEL_SCANOUT_UBWC=1".into());
+        }
         logi!("ikernel: gpu host: {}", argv.join(" "));
         // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
         // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).

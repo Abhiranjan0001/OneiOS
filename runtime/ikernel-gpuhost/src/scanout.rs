@@ -287,6 +287,20 @@ pub fn send_packet(sock: RawFd, p: &Packet, fd: RawFd) -> bool {
 
 /// One packet and the descriptors that came with it, or None at the link's end or a packet of another size.
 pub fn recv_packet(sock: RawFd) -> Option<(Packet, Vec<OwnedFd>)> {
+    let mut fds = Vec::new();
+    let packet = recv_packet_into(sock, |fd| fds.push(fd))?;
+    Some((packet, fds))
+}
+
+// READY carries no fd and RELEASED carries at most one. Keep that fence inline on the link thread.
+fn recv_release_packet(sock: RawFd) -> Option<(Packet, Option<OwnedFd>)> {
+    let mut fence = None;
+    let mut excess = false;
+    let packet = recv_packet_into(sock, |fd| excess |= fence.replace(fd).is_some())?;
+    (!excess).then_some((packet, fence))
+}
+
+fn recv_packet_into(sock: RawFd, mut receive: impl FnMut(OwnedFd)) -> Option<Packet> {
     let mut bytes = [0u8; PACKET_SIZE + 1];
     unsafe {
         let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr() as *mut _, iov_len: bytes.len() };
@@ -303,8 +317,7 @@ pub fn recv_packet(sock: RawFd) -> Option<(Packet, Vec<OwnedFd>)> {
             }
             break n;
         };
-        let mut fds = Vec::new();
-        if n > 0 {
+        if n >= 0 {
             let mut c = libc::CMSG_FIRSTHDR(&msg);
             while !c.is_null() {
                 if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
@@ -316,7 +329,7 @@ pub fn recv_packet(sock: RawFd) -> Option<(Packet, Vec<OwnedFd>)> {
                             &mut fd as *mut RawFd as *mut u8,
                             4,
                         );
-                        fds.push(OwnedFd::from_raw_fd(fd));
+                        receive(OwnedFd::from_raw_fd(fd));
                     }
                 }
                 c = libc::CMSG_NXTHDR(&msg, c);
@@ -325,7 +338,7 @@ pub fn recv_packet(sock: RawFd) -> Option<(Packet, Vec<OwnedFd>)> {
         if n != PACKET_SIZE as isize || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
             return None;
         }
-        Packet::decode(&bytes[..PACKET_SIZE]).map(|p| (p, fds))
+        Packet::decode(&bytes[..PACKET_SIZE])
     }
 }
 
@@ -340,12 +353,67 @@ pub struct Config {
     pub modifier: Option<u64>,
 }
 
+mod changes;
+
+// The direct Vulkan queue passes a slot by value. AImageReader and callers with
+// their own cleanup still use the public Image contract.
+pub(crate) enum ImageToken {
+    Direct(crate::scanout_window::WindowSlotImage),
+    Other(Box<dyn Image>),
+}
+impl ImageToken {
+    fn release(self, fence: RawFd) {
+        match self {
+            Self::Direct(slot) => slot.release(fence),
+            Self::Other(image) => image.release(fence),
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Commits {
+    last: u64,
+    intervals: u32,
+    elapsed: u64,
+    over_12_5: u32,
+    over_20: u32,
+    longest: u64,
+    unshown: u32,
+}
+
+impl Commits {
+    // RELEASED carries the timestamp immediately after a successful KMS
+    // commit, or zero if the mailbox discarded the frame.
+    fn record(&mut self, ns: u64) {
+        if ns == 0 {
+            self.unshown += 1;
+            return;
+        }
+        if self.last != 0 && ns > self.last {
+            let delta = ns - self.last;
+            self.intervals += 1;
+            self.elapsed += delta;
+            self.over_12_5 += u32::from(delta > 12_500_000);
+            self.over_20 += u32::from(delta > 20_000_000);
+            self.longest = self.longest.max(delta);
+        }
+        self.last = ns;
+    }
+
+    fn take_window(&mut self) -> Self {
+        std::mem::replace(self, Self { last: self.last, ..Self::default() })
+    }
+}
+
 struct Held {
+    sample: Option<Box<changes::Sample>>,
     buffer: u64,
-    image: Box<dyn Image>,
+    image: ImageToken,
 }
 
 struct State {
+    commits: Commits,
+    compare: Option<std::sync::mpsc::SyncSender<changes::Frame>>,
     link: Option<Arc<OwnedFd>>,
     /// bumped at each new connection, so a reader of an older one changes nothing of the new one's
     generation: u64,
@@ -392,6 +460,8 @@ impl Scanout {
             config,
             say,
             state: Mutex::new(State {
+                commits: Commits::default(),
+                compare: None,
                 link: None,
                 generation: 0,
                 showing: false,
@@ -533,6 +603,7 @@ impl Scanout {
             (self.say)(&format!("the scanout: no hello to {} ({})", self.config.address, errno_text()));
             return;
         }
+        s.commits = Commits::default();
         s.generation += 1;
         s.link = Some(sock.clone());
         s.showing = false;
@@ -571,6 +642,18 @@ impl Scanout {
         swap_ns: u64,
         transfer: u32,
     ) -> Presented {
+        self.present_token(layout, dmabuf, acquire, ImageToken::Other(image), swap_ns, transfer)
+    }
+
+    pub(crate) fn present_token(
+        self: &Arc<Self>,
+        layout: &Layout,
+        dmabuf: RawFd,
+        acquire: Option<OwnedFd>,
+        image: ImageToken,
+        swap_ns: u64,
+        transfer: u32,
+    ) -> Presented {
         let mut s = self.lock();
         self.ensure_link_locked(&mut s);
         if s.link.is_some() && s.held.len() >= self.config.images {
@@ -589,7 +672,12 @@ impl Scanout {
             self.check_hdr(layout, dmabuf);
             s = self.lock();
         }
-        let Some(sock) = s.link.clone().filter(|_| s.showing && valid_transfer(transfer, s.hdr_caps, layout.fourcc))
+        // The state lock keeps the link alive through both sends and any shutdown.
+        let Some(sock) = s
+            .link
+            .as_ref()
+            .map(AsRawFd::as_raw_fd)
+            .filter(|_| s.showing && valid_transfer(transfer, s.hdr_caps, layout.fourcc))
         else {
             s.dropped += 1;
             drop(s);
@@ -599,7 +687,7 @@ impl Scanout {
         let mut ok = true;
         if !s.sent.contains(&layout.id) {
             let p = layout.buffer_packet();
-            ok = send_packet(sock.as_raw_fd(), &p, dmabuf);
+            ok = send_packet(sock, &p, dmabuf);
             if ok {
                 s.sent.insert(layout.id);
                 (self.say)(&format!(
@@ -622,11 +710,11 @@ impl Scanout {
             p.seq = seq;
             p.time_ns = swap_ns;
             p.flags = transfer | if acquire.is_some() { ACQUIRE_FENCE } else { 0 };
-            ok = send_packet(sock.as_raw_fd(), &p, acquire.as_ref().map_or(-1, |f| f.as_raw_fd()));
+            ok = send_packet(sock, &p, acquire.as_ref().map_or(-1, |f| f.as_raw_fd()));
         }
         if !ok {
             // A BUFFER may have gone without its FRAME: the link starts again.
-            unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
+            unsafe { libc::shutdown(sock, libc::SHUT_RDWR) };
             s.dropped += 1;
             drop(s);
             image.release(acquire.map_or(-1, into_raw));
@@ -634,29 +722,28 @@ impl Scanout {
         }
         // The fence was xnuhost's from the send on (SCM_RIGHTS duplicated it); this copy closes here.
         drop(acquire);
-        s.held.insert(seq, Held { buffer: layout.id, image });
+        let sample = s.compare.as_ref().and_then(|tx| changes::Sample::capture(*layout, dmabuf, tx));
+        s.held.insert(seq, Held { buffer: layout.id, image, sample });
         s.frames += 1;
         let now = Instant::now();
         let since = *s.since.get_or_insert(now);
         let t = now.duration_since(since).as_secs_f64();
         if t >= 1.0 {
-            (self.say)(&format!(
-                "the scanout: {} frames to the panel in {:.2} s ({} presents asked, {} released, {} dropped, {} waits \
-                 for release, {} held)",
-                s.frames,
-                t,
-                s.presented,
-                s.released,
-                s.dropped,
-                s.waited,
-                s.held.len()
-            ));
+            let (frames, presented, released, dropped, waited, held) =
+                (s.frames, s.presented, s.released, s.dropped, s.waited, s.held.len());
+            let c = s.commits.take_window();
             s.since = Some(now);
             s.frames = 0;
             s.presented = 0;
             s.released = 0;
             s.dropped = 0;
             s.waited = 0;
+            // Log formatting and writes must not hold up the release thread.
+            drop(s);
+            (self.say)(&format!(
+                "the scanout: {frames} frames to the panel in {t:.2} s ({presented} presents asked, {released} released, {dropped} dropped, {waited} waits for release, {held} held) commits: {} intervals, {} ns, {} >12.5ms, {} >20ms, {} max-us, {} unshown",
+                c.intervals, c.elapsed, c.over_12_5, c.over_20, c.longest.div_ceil(1000), c.unshown
+            ));
         }
         Presented::Sent
     }
@@ -678,12 +765,12 @@ impl Scanout {
     fn link_loop(self: Arc<Self>, sock: Arc<OwnedFd>, generation: u64) {
         let mut why = "closed";
         loop {
-            let Some((p, mut fds)) = recv_packet(sock.as_raw_fd()) else { break };
+            let Some((p, fence)) = recv_release_packet(sock.as_raw_fd()) else { break };
             let with_fence = p.magic == RELEASED && p.flags == RELEASE_FENCE;
             let valid = p.version == VERSION
                 && match p.magic {
-                    RELEASED => (p.flags == 0 || with_fence) && fds.len() == usize::from(with_fence),
-                    READY => fds.is_empty(),
+                    RELEASED => (p.flags == 0 || with_fence) && fence.is_some() == with_fence,
+                    READY => fence.is_none(),
                     _ => false,
                 };
             if !valid {
@@ -697,6 +784,7 @@ impl Scanout {
             if p.magic == READY {
                 let showing = p.flags & SHOWING != 0;
                 if showing != s.showing {
+                    s.commits.last = 0;
                     (self.say)(&format!(
                         "the scanout: xnuhost {}",
                         if showing { "shows it" } else { "has the panel off" }
@@ -716,9 +804,19 @@ impl Scanout {
             match s.held.remove(&p.seq) {
                 Some(held) if held.buffer == p.buffer || p.buffer == 0 => {
                     s.released += 1;
-                    self.image_released.notify_all();
+                    if s.showing {
+                        s.commits.record(p.time_ns);
+                    }
+                    // READY handles power/HDR waits. Only a full ring had slot waiters.
+                    if s.held.len() + 1 == self.config.images {
+                        self.image_released.notify_all();
+                    }
                     drop(s);
-                    held.image.release(fds.pop().map_or(-1, into_raw));
+                    if let Some(sample) = held.sample.filter(|_| p.time_ns != 0) {
+                        sample.offer(p.seq, held.image, fence);
+                    } else {
+                        held.image.release(fence.map_or(-1, into_raw));
+                    }
                 }
                 Some(held) => {
                     s.held.insert(p.seq, held);
@@ -762,6 +860,21 @@ fn into_raw(fd: OwnedFd) -> RawFd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_spacing_preserves_boundary_gaps_and_excludes_mailbox_drops() {
+        let mut c = Commits::default();
+        c.record(1_000_000);
+        c.record(9_333_333);
+        assert_eq!(c.take_window().intervals, 1);
+        c.record(0);
+        c.record(26_000_000);
+        c.record(48_000_000);
+        let w = c.take_window();
+        assert_eq!((w.intervals, w.elapsed, w.longest), (2, 38_666_667, 22_000_000));
+        assert_eq!((w.unshown, w.over_12_5, w.over_20), (1, 2, 1));
+        assert_eq!(c.intervals, 0);
+    }
 
     #[test]
     fn scanout_uses_the_described_format_and_pitch() {
@@ -886,6 +999,40 @@ mod tests {
     fn say(_: &str) {}
 
     const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn excess_release_fences_are_rejected_and_closed() {
+        let mut sv = [0; 2];
+        let (reader, writer) = pipe_fd();
+        let mut bytes = Packet::new(RELEASED).encode();
+        unsafe {
+            assert_eq!(
+                libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()),
+                0
+            );
+            let tx = OwnedFd::from_raw_fd(sv[0]);
+            let rx = OwnedFd::from_raw_fd(sv[1]);
+            let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
+            let mut control = [0u64; 4];
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(8) as _;
+            let cm = libc::CMSG_FIRSTHDR(&msg);
+            (*cm).cmsg_level = libc::SOL_SOCKET;
+            (*cm).cmsg_type = libc::SCM_RIGHTS;
+            (*cm).cmsg_len = libc::CMSG_LEN(8) as _;
+            libc::CMSG_DATA(cm).cast::<[RawFd; 2]>().write_unaligned([writer.as_raw_fd(); 2]);
+            assert_eq!(libc::sendmsg(tx.as_raw_fd(), &msg, 0), PACKET_SIZE as isize);
+            drop(writer);
+            assert!(recv_release_packet(rx.as_raw_fd()).is_none());
+            // The pipe sees HUP only once both received copies have been closed.
+            let mut fd = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            assert_eq!(libc::poll(&mut fd, 1, 0), 1);
+            assert_ne!(fd.revents & libc::POLLHUP, 0);
+        }
+    }
 
     /// xnuhost's side, as PROTOCOL.md describes it, over a socketpair given as `fd:N`.
     #[test]

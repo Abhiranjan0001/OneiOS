@@ -156,7 +156,7 @@ always keep stock presentation. Live Activities expand unless the user disables 
 changes compact geometry and Standard restores the stock layout.
 
 [S24 Ultra boot 40](port-handoff/island-boot39.md#boot-40-on-s24-ultra) confirmed discovery of both
-covers and exposed repeated opacity updates after charging dismissal. The mask fix is host-tested only.
+covers and exposed repeated opacity updates after charging dismissal. The [Punch Dot follow-up](../userland/ultra-island/README.md#idle-container-and-the-frame-rate-assertion-loop) kept the idle primary at stock geometry when a compact sensor cover was attached. It reduced measured post-drag SpringBoard CPU on the S24 Ultra. Off remains host-tested only.
 
 ## 4. Daemons: keep, idle, replace, disable (`userland/config/daemons.toml`)
 

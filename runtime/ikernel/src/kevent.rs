@@ -213,6 +213,11 @@ struct WaitingSocket {
 
 /// The C++'s file-scope tables, all guarded by g_lock.
 struct State {
+    // Only timers with a pending deadline, including disabled timers that accumulate expirations.
+    timers: [u64; kMaxKnotes.div_ceil(64)],
+    // Published under g_lock by the timer thread. A cancelled deadline
+    // still guarantees a rescan at that time.
+    timer_next: u64,
     wl_waiters: [u32; kMaxKnotes],
     knotes: [Knote; kMaxKnotes],
     /// One past the highest knote slot this process has used (slots are handed out lowest
@@ -244,6 +249,8 @@ struct State {
 }
 
 static g_state: Global<State> = Global::new(State {
+    timers: [0; kMaxKnotes.div_ceil(64)],
+    timer_next: u64::MAX,
     wl_waiters: [0; kMaxKnotes],
     knotes: [Knote::ZERO; kMaxKnotes],
     knote_end: 0,
@@ -849,6 +856,9 @@ fn detach_knote(i: c_int) {
     k.kq_prev = 0;
     k.kq_next = 0;
     k.used = false;
+    if k.kev.filter == EVFILT_TIMER {
+        disarm_timer(i);
+    }
     if i < st().free_knote_hint {
         st().free_knote_hint = i;
     }
@@ -923,37 +933,70 @@ fn wl_watchdog() {
     }
 }
 
+fn disarm_timer(i: c_int) {
+    st().timers[i as usize / 64] &= !(1 << (i % 64));
+}
+
+// Snapshot one word at a time under g_lock. Expiring a one-shot clears its
+// bit without disturbing other pending timers or changing their slot order.
+fn expire_armed(now: u64) -> u64 {
+    let mut next = u64::MAX;
+    for word in 0..(st().knote_end as usize).div_ceil(64) {
+        let mut bits = st().timers[word];
+        let base = (word * 64) as c_int;
+        if bits == u64::MAX {
+            next = next.min(expire_timers(now, base..base + 64));
+        } else if bits != 0 {
+            let slots = std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let bit = bits.trailing_zeros();
+                bits &= bits - 1;
+                Some(base + bit as c_int)
+            });
+            next = next.min(expire_timers(now, slots));
+        }
+    }
+    next
+}
+
+fn expire_timers(now: u64, timers: impl Iterator<Item = c_int>) -> u64 {
+    let mut next = u64::MAX;
+    for i in timers {
+        let k = kn(i);
+        debug_assert!(k.used && k.kev.filter == EVFILT_TIMER && k.deadline != 0);
+        if k.deadline <= now {
+            if k.interval != 0 {
+                let missed = (now - k.deadline) / k.interval + 1;
+                k.fired = k.fired.saturating_add(i64::try_from(missed).unwrap_or(i64::MAX));
+                k.deadline = k.deadline.saturating_add(missed.saturating_mul(k.interval));
+            } else {
+                k.fired += 1;
+                k.deadline = 0;
+                disarm_timer(i);
+            }
+            activate(i);
+        }
+        let k = kn(i);
+        if k.deadline != 0 && k.deadline < next {
+            next = k.deadline;
+        }
+    }
+
+    next
+}
+
 extern "C" fn timer_main(_: *mut c_void) -> *mut c_void {
     let mut watchdog_at: u64 = 0;
     let mut network_at: u64 = 0;
     loop {
-        let seq = g_timer_seq.load(Ordering::SeqCst);
-        let mut next = u64::MAX;
-        {
+        let (seq, mut next) = {
             kev_hold!();
-            let now = commpage::absolute_time();
-            for i in 0..st().knote_end {
-                let k = kn(i);
-                if !k.used || k.kev.filter != EVFILT_TIMER || k.deadline == 0 {
-                    continue;
-                }
-                if k.deadline <= now {
-                    if k.interval != 0 {
-                        let missed = (now - k.deadline) / k.interval + 1;
-                        k.fired = k.fired.saturating_add(i64::try_from(missed).unwrap_or(i64::MAX));
-                        k.deadline = k.deadline.saturating_add(missed.saturating_mul(k.interval));
-                    } else {
-                        k.fired += 1;
-                        k.deadline = 0;
-                    }
-                    activate(i);
-                }
-                let k = kn(i);
-                if k.deadline != 0 && k.deadline < next {
-                    next = k.deadline;
-                }
-            }
-        }
+            let next = expire_armed(commpage::absolute_time());
+            st().timer_next = next;
+            (g_timer_seq.load(Ordering::SeqCst), next)
+        };
         // The watchdog runs once a second (this loop also turns whenever a timer is set).
         {
             let now = commpage::absolute_time();
@@ -974,7 +1017,10 @@ extern "C" fn timer_main(_: *mut c_void) -> *mut c_void {
         let mut tp: *const libc::timespec = ptr::null();
         if next != u64::MAX {
             let now = commpage::absolute_time();
-            ts = commpage::tick_time(next.saturating_sub(now), true);
+            if next <= now {
+                continue;
+            }
+            ts = commpage::tick_time(next - now, true);
             tp = &ts;
         }
         futex_call(g_timer_seq.as_ptr().cast(), FUTEX_WAIT_PRIVATE, seq as c_int, tp);
@@ -1121,7 +1167,10 @@ fn timer_set(i: c_int, params: (u64, u64)) {
     }
     k.fired = 0;
     k.active = false;
-    kick_timers();
+    st().timers[i as usize / 64] |= 1 << (i % 64);
+    if params.0 < st().timer_next {
+        kick_timers();
+    }
 }
 
 fn find(kq: c_int, ident: u64, filter: i16, udata: u64, udata_specific: bool) -> c_int {
@@ -2428,6 +2477,8 @@ pub fn reset_after_fork() {
             s.wl_waiters[i] = 0;
         }
     }
+    s.timers[..(s.knote_end as usize).div_ceil(64)].fill(0);
+    s.timer_next = u64::MAX;
     s.knote_end = 0;
     s.free_knote_hint = 0;
     for i in 0..s.kq_end as usize {
@@ -2952,10 +3003,120 @@ mod tests {
     }
 
     #[test]
-    fn machport_late_delete_keeps_the_replacement_receiving() {
-        // The real IPC watcher lives for the lifetime of the guest process.
-        // Isolate it from tests that replace the shared arena.
-        const CHILD: &str = "IKERNEL_TEST_MACHPORT_WATCH";
+    fn timer_rearm_only_interrupts_a_later_wait() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        kev_hold!();
+        let i = free_knote();
+        attach_knote(i, 0);
+        kn(i).kev.filter = EVFILT_TIMER;
+        kn(i).enabled = false;
+        timer_set(i, (200_000, 0));
+        let seq = g_timer_seq.load(Ordering::Relaxed);
+        let next = expire_armed(1);
+        st().timer_next = next;
+        timer_set(i, (200_000, 0));
+        timer_set(i, (400_000, 0));
+        assert_eq!(g_timer_seq.load(Ordering::Relaxed), seq);
+        assert_eq!(expire_armed(200_000), 400_000);
+        assert_eq!(kn(i).fired, 0);
+        st().timer_next = 400_000;
+        timer_set(i, (300_000, 0));
+        assert_eq!(g_timer_seq.load(Ordering::Relaxed), seq.wrapping_add(1));
+        assert_eq!(expire_armed(300_000), u64::MAX);
+        assert_eq!(kn(i).fired, 1);
+    }
+
+    #[test]
+    fn sparse_timer_expiry_rearm_and_slot_reuse() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        kev_hold!();
+        st().knote_end = kMaxKnotes as c_int;
+        let last = kMaxKnotes as c_int - 1;
+        for i in [0, 63, 64, last] {
+            attach_knote(i, 0);
+            kn(i).kev.filter = EVFILT_TIMER;
+            kn(i).enabled = false;
+            timer_set(i, (10, if i == 64 { 5 } else { 0 }));
+        }
+        timer_set(63, (30, 0));
+        detach_knote(last);
+        attach_knote(last, 0);
+        kn(last).kev.filter = EVFILT_READ;
+        assert_eq!(&st().timers[..2], &[1 | (1 << 63), 1]);
+        assert_eq!(expire_armed(21), 25);
+        assert_eq!(kn(64).fired, 3);
+        assert_eq!(kn(0).fired, 1);
+        assert_eq!(&st().timers[..2], &[1 << 63, 1]);
+        timer_set(0, (22, 0));
+        detach_knote(64);
+        assert_eq!(expire_armed(22), 30);
+        assert_eq!(expire_armed(30), u64::MAX);
+        assert!(st().timers.iter().all(|&word| word == 0));
+        for i in 128..192 {
+            attach_knote(i, 0);
+            kn(i).kev.filter = EVFILT_TIMER;
+            kn(i).enabled = false;
+            timer_set(i, (40, 0));
+        }
+        assert_eq!(expire_armed(39), 40);
+        assert_eq!(expire_armed(40), u64::MAX);
+        assert!(st().knotes[128..192].iter().all(|k| k.fired == 1));
+    }
+
+    #[test]
+    #[ignore = "release-mode deadline selection microbenchmark"]
+    fn timer_scan_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        fn measure(mut scan: impl FnMut() -> u64) -> f64 {
+            assert_eq!(scan(), 100);
+            let mut samples = [0u128; 7];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..50_000 {
+                    black_box(scan());
+                }
+                *sample = start.elapsed().as_nanos();
+            }
+            samples.sort_unstable();
+            samples[3] as f64 / 50_000.0
+        }
+        kev_hold!();
+        assert_eq!(st().knote_end, 0, "run timer_scan_bench alone");
+        for (slots, count) in [(32, 1), (256, 4), (1024, 8), (256, 256)] {
+            st().knote_end = slots;
+            for i in 0..slots {
+                kn(i).used = true;
+                kn(i).kev.filter = EVFILT_READ;
+                if i % (slots / count) == 0 {
+                    kn(i).kev.filter = EVFILT_TIMER;
+                    timer_set(i, (100, 0));
+                }
+            }
+            let full = measure(|| {
+                expire_timers(
+                    black_box(1),
+                    (0..st().knote_end).filter(|&i| {
+                        let k = kn(i);
+                        k.used && k.kev.filter == EVFILT_TIMER && k.deadline != 0
+                    }),
+                )
+            });
+            let indexed = measure(|| expire_armed(black_box(1)));
+            eprintln!("{count}/{slots} timers: full {full:.1} ns, indexed {indexed:.1} ns");
+            st().timers.fill(0);
+            st().knotes[..slots as usize].fill(Knote::ZERO);
+            st().knote_end = 0;
+        }
+    }
+
+    // Keep synthetic table state and lifetime IPC watchers out of other tests.
+    fn isolated_kevent_test() -> bool {
+        const CHILD: &str = "IKERNEL_TEST_KEVENT_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let name = std::thread::current().name().unwrap().to_owned();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -2969,6 +3130,14 @@ mod tests {
                 "{stdout}{}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            return false;
+        }
+        true
+    }
+
+    #[test]
+    fn machport_late_delete_keeps_the_replacement_receiving() {
+        if !isolated_kevent_test() {
             return;
         }
         shm::init();

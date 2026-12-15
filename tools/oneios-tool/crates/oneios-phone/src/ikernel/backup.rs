@@ -8,8 +8,11 @@ use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
+const VGPU: &str = "runtime/lib/libreims_vgpu.so";
 const PARTS: &[&str] = &[
     "runtime/bin/ikernel",
+    "runtime/bin/ikernel-gpuhost",
+    VGPU,
     "runtime/bin/xnuhost",
     "runtime/bin/oneios-audio",
     "runtime/bin/oneios-camera",
@@ -65,9 +68,10 @@ pub(super) fn run(adb: &Adb, out: &Path) -> Result<()> {
         fs::create_dir_all(file.parent().unwrap())?;
         let mut dest = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&file)?;
         let mut child = adb.exec_out(&adb.root_cmd(&format!("cat {STAGE}/{rel}")))?;
-        let n = io::copy(&mut child.stdout.take().context("missing adb output")?.take(MAX + 1), &mut dest);
+        let limit = if rel == VGPU { 256 << 20 } else { MAX };
+        let n = io::copy(&mut child.stdout.take().context("missing adb output")?.take(limit + 1), &mut dest);
         let status = child.wait()?;
-        ensure!(n? <= MAX && status.success() && sha256_file_local(&file)? == sha, "backup failed for {rel}");
+        ensure!(n? <= limit && status.success() && sha256_file_local(&file)? == sha, "backup failed for {rel}");
         count += 1;
     }
     adb.refuse_in_session()?;
@@ -88,6 +92,8 @@ mod tests {
         assert!(script.contains("iDroidAudio.driver/Info.plist"));
         assert!(script.contains("runtime/bin/oneios-camera"));
         assert!(script.contains("runtime/bin/camctl"));
+        assert!(script.contains("runtime/bin/ikernel-gpuhost"));
+        assert!(script.contains(VGPU));
         assert!(script.find("pidof").unwrap() < script.find("sha256sum").unwrap());
         for p in PARTS {
             assert!(p.starts_with("runtime/") || p.starts_with("ikernel-root/"));

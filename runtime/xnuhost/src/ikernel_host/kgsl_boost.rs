@@ -313,8 +313,8 @@ struct State {
     fast_since_ns: u64,
     /// The last touch (or panel wake), for telling an interactive burst from untouched idle ticks.
     last_input_ns: u64,
-    /// The watchdog is to refresh [`UiClamp`]'s thread list (an event while active, at most once every five seconds).
-    ui_refresh: bool,
+    /// Recheck the thermal floor and refresh UiClamp if its thread list is due.
+    refresh_pending: bool,
     /// Holds extended at their end because the GPU was still busy.
     busy_extensions: u64,
 }
@@ -490,19 +490,30 @@ impl Inner {
             let fresh = !st.want_active && !st.active;
             // Boot 38's IDPW On followed the AOD wake key by 99 ms, past the 50 ms
             // cooldown. Renew the hold without another poke when already armed.
-            let poke =
+            let check =
                 (!matches!(input, Input::PanelWake) || !st.want_active) && self.should_poke_touch_wake(now_ns, fresh);
+            // At 120 Hz both a scanout and a contact arrive every ~8 ms. Keep
+            // checking thermal pressure at the same cadence, without issuing
+            // another KGSL wake in the middle of an already running burst.
+            let streaming = matches!(input, Input::Contact)
+                && st.active
+                && st.want_active
+                && st.applied_idx.is_some()
+                && st.last_frame_ns != 0
+                && st.last_input_ns != 0
+                && now_ns.saturating_sub(st.last_frame_ns) <= SMOOTH_FRAME_GAP_NS
+                && now_ns.saturating_sub(st.last_input_ns) <= SMOOTH_FRAME_GAP_NS;
+            let poke = check && !streaming;
             st.last_input_ns = now_ns;
             st.busy_demand = st.power == PowerMode::On;
             st.hold_until_ns = st.hold_until_ns.max(now_ns.saturating_add(duration_ns));
             st.want_active = true;
             st.pending_busy_probe = false;
             if self.async_sysfs {
-                if poke {
-                    st.pending_touch_wake = true;
-                }
+                st.pending_touch_wake |= poke;
+                st.refresh_pending |= check;
                 let refresh = self.ui_refresh_due(&mut st, now_ns);
-                if !st.active || st.pending_touch_wake || refresh {
+                if !st.active || check || refresh {
                     self.wake.notify_one();
                 }
                 return;
@@ -643,9 +654,9 @@ impl Inner {
     fn ui_refresh_due(&self, st: &mut State, now_ns: u64) -> bool {
         let due = st.active
             && st.thermal_tier != ThermalTier::Critical
-            && !st.ui_refresh
+            && !st.refresh_pending
             && self.ui.as_ref().is_some_and(|u| u.refresh_due(now_ns));
-        st.ui_refresh |= due;
+        st.refresh_pending |= due;
         due
     }
 
@@ -703,7 +714,7 @@ impl Inner {
                     st.want_active = false;
                     st.hold_until_ns = 0;
                 }
-                st.ui_refresh = false; // apply_floor_now below refreshes when due
+                st.refresh_pending = false; // apply_floor_now below refreshes when due
                 let do_wake = st.showing() && std::mem::take(&mut st.pending_touch_wake);
                 let target = st.want_active && st.showing();
                 // Recheck the thermal tier at the original hold interval even across the two lock bursts.
@@ -816,7 +827,7 @@ impl KgslBoost {
                 last_frame_ns: 0,
                 fast_since_ns: 0,
                 last_input_ns: 0,
-                ui_refresh: false,
+                refresh_pending: false,
                 busy_extensions: 0,
             }),
             wake: Condvar::new(),
@@ -837,7 +848,7 @@ impl KgslBoost {
                         if st.stop
                             || st.pending_touch_wake
                             || st.pending_busy_probe
-                            || st.ui_refresh
+                            || st.refresh_pending
                             || (st.want_active && st.showing()) != st.active
                         {
                             drop(st);
@@ -1002,6 +1013,20 @@ fn is_background_gpuhost_thread(thread_comm: &str) -> bool {
         || thread_comm == "signal-dump"
 }
 
+fn is_poster(proc_comm: &str) -> bool {
+    proc_comm == "PosterBoard" || proc_comm.contains("PosterEx")
+}
+
+// The scanner still returns demoted threads so UiClamp can undo previous boosts.
+// Skip the /proc task-name read when the classifier cannot use it. Keep the
+// existing nice-only fast path for ordinary foreground apps.
+fn needs_thread_comm(policy: u32, nice: i32, proc_comm: &str) -> bool {
+    policy == SCHED_OTHER
+        && nice > UI_NICE
+        && (proc_comm == "ikernel-gpuhost"
+            || (ui_uclamp_for(policy, nice).is_none() && (nice <= 0 || (nice == 4 && is_poster(proc_comm)))))
+}
+
 /// Full `UiClamp` tier classification combining nice tiers (`ikernel/src/proc.rs`) and process/thread `comm` names.
 /// Strictly `SCHED_OTHER` only (never touches `SCHED_FIFO`/`SCHED_RR`/`SCHED_IDLE`):
 /// - [`UI_UCLAMP`] (768): `backboardd`, `SpringBoard`, `WindowServer`, hot `ikernel-gpuhost` per-frame threads
@@ -1021,7 +1046,7 @@ fn ui_uclamp_for_thread(policy: u32, nice: i32, proc_comm: &str, thread_comm: &s
     // Native threads.rs maps utility/background/maintenance work to noninteractive nice values.
     // The poster is special: even its interactive workers start at +4. Do not promote its +8/+12/+16
     // workers, or let e.g. a Metal thread name override a real guest background QoS assignment.
-    let poster = proc_comm == "PosterBoard" || proc_comm.contains("PosterEx");
+    let poster = is_poster(proc_comm);
     if proc_comm != "ikernel-gpuhost" && nice > 0 && !(poster && nice == 4) {
         return None;
     }
@@ -1178,9 +1203,7 @@ impl SchedOps for KernelSched {
             for t in tasks.flatten() {
                 let Some(tid) = t.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
                 let Some((policy, nice, util_min)) = self.read_sched_attr(tid) else { continue };
-                let thread_comm = if policy == SCHED_OTHER
-                    && (proc_comm == "ikernel-gpuhost" || ui_uclamp_for(policy, nice).is_none())
-                {
+                let thread_comm = if needs_thread_comm(policy, nice, &proc_comm) {
                     xh_core::fs::read_bytes(format!("/proc/{pid}/task/{tid}/comm"), 64)
                         .ok()
                         .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
@@ -1372,6 +1395,39 @@ mod tests {
         fn poke_touch_wake(&self) {
             self.wakes.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn continuous_drag_keeps_thermal_checks_without_repeated_kgsl_wakes() {
+        let wakes = Arc::new(AtomicU64::new(0));
+        let boost = KgslBoost::with_sysfs(
+            13,
+            7,
+            1200,
+            Box::new(MockSysfs { writes: Arc::new(Mutex::new(Vec::new())), wakes: wakes.clone() }),
+            false,
+            None,
+        );
+        let k = &boost.inner;
+        let start = 1_000_000_000;
+        k.touch_at(start, false);
+        for frame in 1..=120 {
+            let now = start + frame * 8_333_333;
+            k.on_frame_at(now);
+            k.touch_at(now, false);
+        }
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(k.last_touch_wake_ns.load(Ordering::Relaxed) > start + 900_000_000);
+        // No scanout for 60 ms, even though contacts continue.
+        for frame in 1..=8 {
+            k.touch_at(start + 1_000_000_000 + frame * 8_333_333, false);
+        }
+        assert!(wakes.load(Ordering::Relaxed) > 1);
+        let resumed = start + 1_200_000_000;
+        k.on_frame_at(resumed);
+        let before = wakes.load(Ordering::Relaxed);
+        k.touch_at(resumed, false);
+        assert_eq!(wakes.load(Ordering::Relaxed), before + 1);
     }
 
     #[test]
@@ -1982,6 +2038,27 @@ mod tests {
             parse_stat_comm_ppid("19458 (MercuryPosterEx) R 1200 19458"),
             Some(("MercuryPosterEx".to_owned(), 1200))
         );
+    }
+
+    #[test]
+    fn burst_scan_skips_only_redundant_task_name_reads() {
+        assert!(!needs_thread_comm(SCHED_OTHER, 8, "searchd"));
+        assert!(!needs_thread_comm(SCHED_OTHER, UI_NICE, "ikernel-gpuhost"));
+        assert!(needs_thread_comm(SCHED_OTHER, 4, "MercuryPosterEx"));
+        assert!(needs_thread_comm(SCHED_OTHER, 0, "searchd"));
+        assert!(needs_thread_comm(SCHED_OTHER, 4, "ikernel-gpuhost"));
+        for policy in [SCHED_OTHER, libc::SCHED_FIFO as u32] {
+            for nice in -20..=19 {
+                for proc in ["SpringBoard", "ikernel-gpuhost", "MercuryPosterEx", "PosterBoard", "searchd"] {
+                    let old_read =
+                        policy == SCHED_OTHER && (proc == "ikernel-gpuhost" || ui_uclamp_for(policy, nice).is_none());
+                    for thread in ["m2v-submit", "reims-vgpu.grap", "Metal-CommandQ", "worker"] {
+                        let tier = |read| ui_uclamp_for_thread(policy, nice, proc, if read { thread } else { "" });
+                        assert_eq!(tier(needs_thread_comm(policy, nice, proc)), tier(old_read));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

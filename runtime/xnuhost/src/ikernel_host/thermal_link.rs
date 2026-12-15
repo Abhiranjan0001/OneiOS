@@ -19,6 +19,7 @@
 //!   auto-brightness synchronization while iOS's display is on. Cleanly restores backlight and touch/pen IC state on
 //!   [`ThermalAlsLink::stop`].
 
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -362,7 +363,8 @@ impl BgSchedOps for KernelBgSched {
 }
 
 struct BgBackoffState {
-    applied: Vec<(i32, u32)>,
+    // Hundreds to thousands of TIDs. Each refresh checks every guest thread.
+    applied: HashMap<i32, u32>,
     active_ceiling: u32,
     last_scan_ns: u64,
     disabled: bool,
@@ -370,7 +372,7 @@ struct BgBackoffState {
 
 impl Default for BgBackoffState {
     fn default() -> Self {
-        Self { applied: Vec::new(), active_ceiling: UCLAMP_MAX_UNBOUNDED, last_scan_ns: 0, disabled: false }
+        Self { applied: HashMap::new(), active_ceiling: UCLAMP_MAX_UNBOUNDED, last_scan_ns: 0, disabled: false }
     }
 }
 
@@ -435,10 +437,10 @@ impl BgThermalBackoff {
         let prev_count = st.applied.len();
         let prev_applied = std::mem::take(&mut st.applied);
         let threads = self.ops.threads();
-        let mut next_applied = Vec::with_capacity(prev_applied.len().max(16));
+        let mut next_applied = HashMap::with_capacity(prev_applied.len().max(16));
 
         for t in threads {
-            let prev_mine = prev_applied.iter().find(|(tid, _)| *tid == t.tid).map(|(_, v)| *v);
+            let prev_mine = prev_applied.get(&t.tid).copied();
             if !is_thermal_bg_backoff_eligible(t.policy, t.nice, t.util_min, &t.proc_comm) {
                 // If a thread we capped earlier became foreground/boosted, immediately remove our cap.
                 if let Some(applied_max) = prev_mine {
@@ -449,7 +451,7 @@ impl BgThermalBackoff {
                 continue;
             }
             if prev_mine == Some(ceiling) && t.util_max == ceiling {
-                next_applied.push((t.tid, ceiling));
+                next_applied.insert(t.tid, ceiling);
                 continue;
             }
             // Never loosen a tighter cap set by something else.
@@ -462,14 +464,14 @@ impl BgThermalBackoff {
                 }
             }
             match self.ops.set_uclamp_max(t.tid, ceiling) {
-                Ok(()) => next_applied.push((t.tid, ceiling)),
+                Ok(()) => {
+                    next_applied.insert(t.tid, ceiling);
+                }
                 Err(libc::EPERM) => {
                     loge!("ikernel: thermal: bg backoff disabled (sched_setattr uclamp.max EPERM)");
                     st.applied = next_applied;
                     for (tid, applied_max) in prev_applied {
-                        if !st.applied.iter().any(|(t, _)| *t == tid) {
-                            st.applied.push((tid, applied_max));
-                        }
+                        st.applied.entry(tid).or_insert(applied_max);
                     }
                     self.restore_locked(&mut st);
                     st.disabled = true;
@@ -1090,6 +1092,38 @@ mod tests {
         assert_eq!(backoff.restore(), 2);
         assert_eq!(ops.util_max_of(107), 1024);
         assert_eq!(ops.util_max_of(108), 1024);
+    }
+
+    #[test]
+    fn bg_refresh_matches_by_tid_across_reordering_and_respects_external_caps() {
+        let ops = FakeBgOps::new(
+            (100..104)
+                .map(|tid| BgThreadSched {
+                    tid,
+                    policy: 0,
+                    nice: 0,
+                    util_min: 0,
+                    util_max: 1024,
+                    proc_comm: "searchd".into(),
+                })
+                .collect(),
+            false,
+        );
+        let backoff = BgThermalBackoff::with_ops(Box::new(SharedBgOps(ops.clone())));
+        backoff.update(30, 1);
+        {
+            let mut tasks = ops.threads.lock().unwrap();
+            tasks[0].nice = -8;
+            tasks[1].util_max = 128;
+            tasks.pop();
+            tasks.reverse();
+        }
+        ops.set_calls.lock().unwrap().clear();
+        backoff.update(30, 1 + BG_BACKOFF_REFRESH_NS);
+        assert_eq!(*ops.set_calls.lock().unwrap(), [(100, 1024)]);
+        assert_eq!(backoff.restore(), 1);
+        assert_eq!(ops.util_max_of(101), 128);
+        assert_eq!(ops.util_max_of(102), 1024);
     }
 
     #[test]

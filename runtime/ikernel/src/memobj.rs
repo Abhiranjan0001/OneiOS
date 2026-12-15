@@ -1065,8 +1065,36 @@ fn parse_maps_line(s: &[u8]) -> Option<(u64, u64, [u8; 8], u64, &[u8])> {
     Some((lo, hi, perms, off, &s[i..]))
 }
 
-// Streams host mappings from the first one intersecting or following addr.
-fn visit_maps<V: FnMut(u64, u64, u64, c_int, bool, &[u8]) -> bool>(addr: u64, mut visit: V) {
+// Linux emits VMAs in address order. In a buffer of complete lines, discard
+// everything through the last VMA ending at or before addr. Most reads before
+// the requested mapping need just one address check. No VMA survives this read.
+fn maps_suffix(lines: &[u8], addr: u64) -> &[u8] {
+    let mut start = 0;
+    let mut end = lines.len();
+    let mut pivot = end;
+    while start < end {
+        // pivot is immediately after a newline. Find the start of its record.
+        let before = &lines[start..pivot - 1];
+        let row = before.iter().rposition(|&b| b == b'\n').map_or(start, |i| start + i + 1);
+        let Some((_, hi, ..)) = parse_maps_line(&lines[row..pivot - 1]) else { break };
+        if hi <= addr {
+            start = pivot;
+        } else {
+            end = row;
+        }
+        if start == end {
+            break;
+        }
+        let mid = start + (end - start) / 2;
+        pivot = lines[mid..end].iter().position(|&b| b == b'\n').map_or(end, |i| mid + i + 1);
+    }
+    &lines[start..]
+}
+
+/// Streams host mappings from the first one intersecting or following addr.
+/// Return false to stop. Callbacks can query logical_prot, but must not
+/// recursively walk maps while the thread's read buffer is borrowed.
+pub(crate) fn visit_maps<V: FnMut(u64, u64, u64, c_int, bool, &[u8]) -> bool>(addr: u64, mut visit: V) {
     // SAFETY: a NUL-terminated path.
     let fd = unsafe { libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
     if fd < 0 {
@@ -1094,7 +1122,19 @@ fn visit_maps<V: FnMut(u64, u64, u64, c_int, bool, &[u8]) -> bool>(addr: u64, mu
                 if got <= 0 {
                     break;
                 }
-                for &ch in &chunk[..got as usize] {
+                let bytes = &chunk[..got as usize];
+                if ll == 0 && bytes.ends_with(b"\n") {
+                    // Parse whole records in place. Retain the original limit on long paths.
+                    for row in maps_suffix(bytes, addr).split(|&b| b == b'\n') {
+                        parse_line(&row[..row.len().min(line.len() - 1)], &mut done);
+                        if done {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                // Short reads can split a record at any byte. Reassemble as before.
+                for &ch in bytes {
                     if done {
                         break;
                     }
@@ -2834,6 +2874,31 @@ mod tests {
 
     // Tests share the process-global LocalMap and CompletedRemote tables; serialize them under default `cargo test`.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn maps_suffix_boundaries_and_holes() {
+        let mut bytes = Vec::new();
+        let mut ends = Vec::new();
+        for i in 1..=350 {
+            let lo = 0x100000000u64 + i * 8192;
+            let hi = lo + 4096;
+            bytes.extend_from_slice(
+                format!("{lo:x}-{hi:x} r--p 00000000 00:00 0  /{}\n", "x".repeat(i as usize % 71)).as_bytes(),
+            );
+            ends.push((hi, bytes.len()));
+        }
+        let mut offset = 0;
+        for (hi, next) in ends {
+            for addr in [hi - 4097, hi - 4096, hi - 1] {
+                assert_eq!(maps_suffix(&bytes, addr).len(), bytes.len() - offset);
+            }
+            assert_eq!(maps_suffix(&bytes, hi).len(), bytes.len() - next);
+            offset = next;
+        }
+        assert_eq!(maps_suffix(&bytes, u64::MAX), b"");
+        bytes.extend_from_slice(b"malformed\n");
+        assert_eq!(maps_suffix(&bytes, u64::MAX), &bytes);
+    }
 
     #[test]
     fn maps_line() {

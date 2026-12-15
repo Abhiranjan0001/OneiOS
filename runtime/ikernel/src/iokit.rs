@@ -2955,6 +2955,7 @@ fn cpu_picture(surface: &SwapSurface) -> Option<hostlink::Picture> {
 
 #[derive(Clone, Copy, Default)]
 struct SwapResult {
+    present_ns: u64,
     gpu_attempted: bool,
     on_host: bool,
     copied: bool,
@@ -2970,8 +2971,10 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
     if by_host {
         let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
         let period_ns = refresh_period_ns(hz);
+        let start = frames_now_ns();
         result.on_host =
             gpu::present_rgb(surface.id, Some(&mut result.copied), swap.queued_ns, period_ns, surface.transfer);
+        result.present_ns = frames_now_ns().saturating_sub(start);
     }
     if result.on_host && !result.copied {
         // Reims showed this surface without a copy notice. Keep the swap's hold instead
@@ -3076,8 +3079,14 @@ impl Swap {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct SwapNote {
+    coalesced: u64,
+    queue_max_ns: u64,
+    present_max_ns: u64,
+    arrival_ns: u64,
+    longest_ns: u64,
+    late: u64,
     parsed: u64,
     last_ns: u64,
     attempts: u64,
@@ -3093,6 +3102,7 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
     let mut hold = swaps_lock();
     let n = &mut hold.note;
     n.attempts += u64::from(result.gpu_attempted);
+    n.present_max_ns = n.present_max_ns.max(result.present_ns);
     n.ok += u64::from(result.on_host);
     n.failed += u64::from(result.gpu_attempted && !result.on_host);
     n.idfb += u64::from(result.has_cpu_front && !result.on_host);
@@ -3102,9 +3112,16 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
     }
     n.last_ns = swap.queued_ns;
     n.parsed = parsed;
+    let n = *n;
+    hold.note.longest_ns = 0;
+    hold.note.late = 0;
+    hold.note.coalesced = 0;
+    hold.note.queue_max_ns = 0;
+    hold.note.present_max_ns = 0;
+    drop(hold);
     let fourcc = layout.pixel_format.to_be_bytes().map(|c| if c.is_ascii_graphic() { c } else { b'.' });
     logf!(
-        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications",
+        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications, %llu coalesced, queue %llu max-us, present %llu max-us, SwapEnd %llu >12.5ms, %llu max-us",
         parsed as c_ulonglong,
         swap.id,
         surface_id,
@@ -3119,7 +3136,12 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
         n.attempts as c_ulonglong,
         n.ok as c_ulonglong,
         n.failed as c_ulonglong,
-        n.idfb as c_ulonglong
+        n.idfb as c_ulonglong,
+        n.coalesced as c_ulonglong,
+        (n.queue_max_ns / 1000) as c_ulonglong,
+        (n.present_max_ns / 1000) as c_ulonglong,
+        n.late as c_ulonglong,
+        (n.longest_ns / 1000) as c_ulonglong
     );
 }
 
@@ -3146,7 +3168,20 @@ struct Swaps {
 /// g_swaps_lock (with what it guards) and g_swaps_changed, which a fork's child constructs again.
 static g_swaps_lock: Global<Mutex<Swaps>> = Global::new(Mutex::new(Swaps {
     g_swaps: VecDeque::new(),
-    note: SwapNote { parsed: 0, last_ns: 0, attempts: 0, ok: 0, failed: 0, idfb: 0 },
+    note: SwapNote {
+        coalesced: 0,
+        queue_max_ns: 0,
+        present_max_ns: 0,
+        arrival_ns: 0,
+        longest_ns: 0,
+        late: 0,
+        parsed: 0,
+        last_ns: 0,
+        attempts: 0,
+        ok: 0,
+        failed: 0,
+        idfb: 0,
+    },
     g_swaps_pid: 0,
 }));
 static g_swaps_changed: Global<Condvar> = Global::new(Condvar::new());
@@ -3256,18 +3291,28 @@ fn frames_note(taken_ms: u64, queued_ms: u64) {
 
 /// Mailbox-coalesce queued non-blank swaps so a temporary GPU stall (e.g. heavy wallpaper or
 /// Liquid Glass pass) never leaves `show_swaps` draining dozens of stale frames sequentially.
-/// Superseded swaps' retire signals are returned so the caller signals them once the newest
-/// swap is ready; blank barriers are never crossed.
-fn pop_coalesced_swap(queue: &mut VecDeque<Swap>) -> Option<(Swap, Vec<SwapEvent>)> {
+/// Move stale swaps out whole so releasing surface holds cannot block the queue lock.
+/// The caller retains their retire events until the newest swap is ready.
+fn pop_coalesced_swap(queue: &mut VecDeque<Swap>, superseded: &mut Vec<Swap>) -> Option<Swap> {
     let mut swap = queue.pop_front()?;
-    let mut superseded_signals = Vec::new();
     if !swap.blank {
         while queue.front().is_some_and(|next| !next.blank) {
-            superseded_signals.extend(swap.signals.drain(..));
+            superseded.push(swap);
             swap = queue.pop_front().unwrap();
         }
     }
-    Some((swap, superseded_signals))
+    Some(swap)
+}
+
+// One worker checks emptiness under the same lock before sleeping. A nonempty
+// queue already has a wake pending or a worker on its way back from present.
+fn enqueue_swap(mut hold: std::sync::MutexGuard<'_, Swaps>, swap: Swap) {
+    let wake = hold.g_swaps.is_empty();
+    hold.g_swaps.push_back(swap);
+    drop(hold);
+    if wake {
+        swaps_changed().notify_one();
+    }
 }
 
 /// Drop any stale queued swaps ahead of a display-off blank so `show_swaps` blanks immediately
@@ -3289,8 +3334,9 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
     let mut shown: Vec<SwapEvent> = Vec::new(); // the signals of the swap on the glass
     let mut settle = false;
     let mut shown_surface = None; // the GPU can keep the source when it gives no copy notice
+    let mut superseded = Vec::new();
     loop {
-        let (mut swap, superseded_signals) = {
+        let (mut swap, taken_ns) = {
             let mut hold = swaps_lock();
             while hold.g_swaps.is_empty() {
                 if !settle {
@@ -3311,7 +3357,13 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
                     }
                 }
             }
-            pop_coalesced_swap(&mut hold.g_swaps).unwrap()
+            let swap = pop_coalesced_swap(&mut hold.g_swaps, &mut superseded).unwrap();
+            let taken_ns = frames_now_ns();
+            if !swap.blank {
+                hold.note.coalesced += superseded.len() as u64;
+                hold.note.queue_max_ns = hold.note.queue_max_ns.max(taken_ns.saturating_sub(swap.queued_ns));
+            }
+            (swap, taken_ns)
         };
         if swap.blank {
             // The GPU's host shows the surface no longer, so the compositor may let go of it.
@@ -3331,13 +3383,17 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
             settle = false;
             continue;
         }
-        let taken_ms = frames_now_ms();
+        for old in &mut superseded {
+            old.surface = None;
+        }
         let ready = swap.waits.iter().all(|e| gpu::event_wait(e.name, e.value, kSwapWaitMs));
         let result = show_swap(&mut swap, gpu::present(), ready);
         // Superseded swaps were submitted before `swap`; once `swap` has completed (or timed out),
         // release their retire events so the compositor can reuse their surfaces immediately.
-        for e in &superseded_signals {
-            swap_event_signal(e);
+        for old in superseded.drain(..) {
+            for e in &old.signals {
+                swap_event_signal(e);
+            }
         }
         if !ready {
             continue;
@@ -3350,7 +3406,7 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
             continue;
         }
         if log_on(Log::kFrames) {
-            frames_note(taken_ms, swap.queued_ns / 1000000);
+            frames_note(taken_ns / 1000000, swap.queued_ns / 1000000);
         }
         if !result.on_host && shown_surface.is_some() && !gpu::present_surface(0, None, 0, 0) {
             continue; // Keep the previous GPU source and its retire events until blank or replacement.
@@ -3383,8 +3439,12 @@ fn swaps_blank() {
     if hold.g_swaps_pid != getpid() {
         return; // no swap of this process went to the GPU's host
     }
+    let wake = hold.g_swaps.is_empty();
     enqueue_blank_swap(&mut hold.g_swaps);
-    swaps_changed().notify_all();
+    drop(hold);
+    if wake {
+        swaps_changed().notify_one();
+    }
 }
 
 // A swap's release ("signal") event that is a Mach semaphore of the caller's, not a GPU shared
@@ -3519,10 +3579,9 @@ fn swap_end(mut swap: Swap) {
         // glitches and stale frame races). Forward any retire signals to the swap worker.
         swap.surface = None;
         if !swap.signals.is_empty() {
-            let mut hold = swaps_lock();
+            let hold = swaps_lock();
             if hold.g_swaps_pid == getpid() {
-                hold.g_swaps.push_back(Swap { blank: true, signals: swap.signals, ..Default::default() });
-                swaps_changed().notify_all();
+                enqueue_swap(hold, Swap { blank: true, signals: swap.signals, ..Default::default() });
             }
         }
         return;
@@ -3532,6 +3591,13 @@ fn swap_end(mut swap: Swap) {
         return;
     }
     let mut hold = swaps_lock();
+    let n = &mut hold.note;
+    if n.arrival_ns != 0 {
+        let gap = swap.queued_ns.saturating_sub(n.arrival_ns);
+        n.longest_ns = n.longest_ns.max(gap);
+        n.late += u64::from(gap > 12_500_000);
+    }
+    n.arrival_ns = n.arrival_ns.max(swap.queued_ns);
     if hold.g_swaps_pid != getpid() {
         if !swap.needs_worker(gpu::present()) {
             drop(hold);
@@ -3551,8 +3617,7 @@ fn swap_end(mut swap: Swap) {
         unsafe { libc::pthread_detach(thread) };
         hold.g_swaps_pid = getpid();
     }
-    hold.g_swaps.push_back(swap);
-    swaps_changed().notify_all();
+    enqueue_swap(hold, swap);
 }
 
 // ---- the display's vsync (IOMobileFramebuffer notification type 5) ---------------------------
@@ -7650,7 +7715,7 @@ mod tests {
         let mut record = [0u8; 0x6e0];
         record[0x2bc..0x2c0].copy_from_slice(&1u32.to_le_bytes());
         record[0x78..0x80].copy_from_slice(&((92u64 << 32) | 1).to_le_bytes());
-        let (swap, _) = Swap::read(&record, |_, _, _| kSwapNotAPort);
+        let (swap, _) = Swap::read(&record, swap_event_name);
         assert_eq!((swap.unresolved_signals, swap.signals.len(), swap.not_ports), (0, 0, 1));
         assert!(swap.ready_to_wait());
     }
@@ -8011,22 +8076,32 @@ mod tests {
         q.push_back(Swap { id: 0, blank: true, ..Default::default() });
         q.push_back(Swap { id: 4, signals: vec![SwapEvent { name: 13, value: 4 }], ..Default::default() });
 
-        let (latest, superseded) = pop_coalesced_swap(&mut q).unwrap();
+        let mut superseded = Vec::new();
+        let latest = pop_coalesced_swap(&mut q, &mut superseded).unwrap();
         assert_eq!(latest.id, 3);
         assert!(!latest.blank);
         assert_eq!(latest.signals.len(), 1);
         assert_eq!(latest.signals[0].name, 12);
         assert_eq!(superseded.len(), 2);
-        assert_eq!((superseded[0].name, superseded[0].value), (10, 1));
-        assert_eq!((superseded[1].name, superseded[1].value), (11, 2));
+        let retired: Vec<_> = superseded.drain(..).flat_map(|s| s.signals).map(|e| (e.name, e.value)).collect();
+        assert_eq!(retired, [(10, 1), (11, 2)]);
 
-        let (blank, sup_blank) = pop_coalesced_swap(&mut q).unwrap();
+        let blank = pop_coalesced_swap(&mut q, &mut superseded).unwrap();
         assert!(blank.blank);
-        assert!(sup_blank.is_empty());
+        assert!(superseded.is_empty());
 
-        let (after_unlock, sup_after) = pop_coalesced_swap(&mut q).unwrap();
+        let after_unlock = pop_coalesced_swap(&mut q, &mut superseded).unwrap();
         assert_eq!(after_unlock.id, 4);
-        assert!(sup_after.is_empty());
+        assert!(superseded.is_empty());
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn coalescing_counts_frames_even_without_retire_events() {
+        let mut q = VecDeque::from([Swap::default(), Swap::default(), Swap { id: 3, ..Default::default() }]);
+        let mut retired = Vec::new();
+        assert_eq!(pop_coalesced_swap(&mut q, &mut retired).unwrap().id, 3);
+        assert_eq!(retired.len(), 2);
         assert!(q.is_empty());
     }
 

@@ -201,6 +201,9 @@ fn environmental_sensor_mask(has: impl Fn(SensorKind) -> bool) -> u8 {
 }
 
 impl Bridge {
+    pub(super) fn is_s24_ultra(&self) -> bool {
+        self.paths.s24_ultra
+    }
     pub fn new(cpus: usize, paths: Paths) -> Arc<Bridge> {
         Self::new_with_control(cpus, paths, None)
     }

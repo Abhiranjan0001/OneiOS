@@ -2846,3 +2846,179 @@ with uneven output including 77 and 120 frames in separate one-second
 intervals. The 120-second SoC sample was 76.4 °C and case 40.1 °C.
 No GPU loss was forced to test recovery. Camera's post-demosaic dotFix
 compute pipeline still reported a missing storage texture format.
+
+### Native GPU host release fences
+
+On the S24 Ultra, Boot 16 logged `release_fence=prev(sde_output_fence)`
+and 59 releases in 1.02 seconds with no release waits. The GPU host
+now keeps the single received fence inline, saving a heap allocation and
+free per fenced release. The state lock holds the socket open through
+each frame send, so the sender also avoids a pair of atomic reference
+count updates. Fence timing and the wire format are unchanged.
+
+In `runtime/ikernel-gpuhost`, `cargo test --locked` passed 74 tests,
+including a socketpair check that surplus descriptors are rejected
+and closed. The S24 Ultra test on 2026-12-15 booted the installed
+0.1.88 runtime and then the same package with rebuilt `ikernel` and
+`ikernel-gpuhost` on 24B156. Both reached `guest ready: first frame`.
+With `oneios-tool phone ikernel bench --seconds 10 --hz 120` the eight
+complete windows averaged 119.83 and 119.90 FPS respectively, both
+with zero drops and release waits. The second drag began later and at
+42.4 °C case versus 32.9 °C. This does not establish a speedup.
+Lock/wake was not tested.
+
+Before the second drag, `ikernel: scanout: 1196 frames flipped` in 10 s
+coincided with backboardd GPU work of about 23 ms per second. A separate
+five-second startup sample from `phone procs` showed SpringBoard using
+108.5% CPU and ikernel-gpuhost 100.9% (100% is one core). The logs do
+not establish whether the pre-gesture frames contained changing content.
+
+### Native frame changes on the S24 Ultra, 2026-12-15
+
+The GPU host now posts a present request from a fixed stack buffer and
+avoids waking a copy waiter twice when the final response follows an
+earlier copy acknowledgement. The iKernel swap resolver skips two
+shared IPC lookups for the non-port release word `0x1`. These changes
+preserve every present and leave the refresh policy alone.
+
+`oneios-tool phone ikernel diag` also requests a bounded scanout comparison
+on the direct gralloc window. See `oneios-tool phone log --grep 'RGB changes:'`.
+The comparison takes up to 24 pairs with consecutive presentation sequence
+numbers, ignoring unshown buffers. Exactly four workers compare visible RGB
+in strips on the S24 Ultra after release fences signal and dma-buf read
+access begins. They ignore alpha, X and stride padding. The log records
+the second sequence of each pair and its count of differing pixels.
+Only linear AB24 and XB24 are supported. A busy sampler skips incoming
+buffers, and a fence timeout ends the sample. No comparison runs during
+normal display. The 1% bucket describes area only. It cannot establish
+whether a change matters to the user.
+
+On 24B156 with the 0.1.88 package and rebuilt native binaries, a
+1440 × 3120 pre-input sample showed 24 differing pairs out of 24,
+peaking at 20,759 changed pixels. Two early drag samples peaked at
+1,763 and 1,757 pixels. One other attempt had no usable fence.
+During `phone ikernel bench --unlock --seconds 10 --hz 120`, 16 of 24
+pairs changed at least 1%, peaking at 1,723,198 pixels. After the gesture,
+seven pairs were identical and the remaining 17 changed at most 661
+pixels each. The samples cannot identify the layer producing the changes.
+
+A separate 10-second drag with sampling off averaged 75.81 FPS across
+eight complete windows, with a low of 43.56 FPS, no drops and no waits
+for release. Backboardd went from 19.7 ms of GPU execution in a one-second
+window before motion to 755.8 ms in a one-second window during motion.
+The case was 40.9 °C. These are different workloads from the earlier
+near-120 FPS drags. No overall speedup can be inferred. Host tests
+passed for iKernel (368) and the GPU host (78).
+
+### Native motion timing on the S24 Ultra (2026-12-15)
+
+The direct Vulkan path passes its window slot inline through retirement.
+AImageReader retains its own release callback. A release wakes blocked senders
+only when needed. The display link reports the time immediately after each
+successful KMS commit. A zero timestamp counts as unshown. The interval
+histogram spans reporting boundaries and resets on reconnection. A commit
+does not prove that a different picture reached the eye. Use the RGB
+comparison above separately to check content.
+
+Patch 0014 preserves Vulkan DONT_CARE for a full, single-colour Reims
+window pass that overwrites the target. Scratch textures, partial draws,
+letterboxing, explicit clears and panel blanking retain their previous
+load actions. The host present tests passed with lavapipe and validation
+disabled. For a comparison with the earlier library, restore the backed-up
+lib/libreims_vgpu.so with phone ikernel update --runtime-file.
+
+The guest copies the swap counters under the queue lock and writes the
+report after unlocking. With frame tracing disabled the worker skips the
+extra timestamp read. The framebuffer report counts gaps over 12.5 ms
+and the longest gap between eligible SwapEnd arrivals, including the gap
+across a reporting boundary. Compare these with the downstream KMS
+intervals during continuous motion. Idle intervals can be intentional.
+
+On 24B156 at 1440×3120 and 120 Hz, each session used a 12 s unlock
+benchmark, a 12 s drag and a 15 s drag. The table uses complete windows
+from the final drag in each session. A used rebuilt native binaries with
+the original GPU library. B added patch 0014. C added the swap queue
+changes and temporarily ran WidgetRenderer at ordinary app priority.
+Widget priority was restored because the long stalls persisted.
+
+| Build | KMS FPS | Intervals | Over 12.5 ms | Over 20 ms | Max ms | Case start to end °C |
+|---|---:|---:|---:|---:|---:|---:|
+| A | 116.14 | 1521 | 19 | 13 | 54.676 | 39.0 to 39.1 |
+| B | 116.45 | 1527 | 19 | 10 | 51.930 | 43.1 to 43.4 |
+| C | 116.68 | 1531 | 14 | 9 | 54.673 | 41.2 to 42.1 |
+| D | 116.74 | 1527 | 17 | 10 | 46.900 | 39.8 to 41.0 |
+
+D retained the swap changes, restored the original widget scheduling and
+added the clock and child notification changes in [native runtime](native-runtime.md).
+Its 15 s drag logged 49.786 ms between guest SwapEnd calls, 46.900 ms
+between KMS commits and zero unshown frames, drops or release waits.
+The two clocks report separate windows. These maxima do not identify the
+same frame. Long gaps already occur upstream of KMS. Its 30 s thermal
+report during the drag measured 442% host CPU and 94.6 °C SoC.
+Unlock remained worse at 139.664 ms maximum KMS interval. Starting
+temperatures varied and the tests do not establish a causal speedup or
+sustained 120 FPS. Local logs are in out/session-logs/motion-d3.log and
+out/session-logs/motion-summaries-1215/. The final host runs passed
+371 iKernel tests (five ignored) and 79 GPU host tests.
+
+E kept D's GPU host, library and supervisor, and added the VM and IPC
+changes described in [native runtime](native-runtime.md). F used exactly
+E's four runtime hashes and changed only the installed Ultra Island dylib.
+
+| Build | KMS FPS | Intervals | Over 12.5 ms | Over 20 ms | Max ms | Guest max ms | Case start to end °C |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| E | 116.36 | 1520 | 17 | 11 | 53.050 | 60.264 | 38.5 to 40.2 |
+| F | 116.89 | 1526 | 15 | 10 | 46.338 | 50.901 | 34.2 to 35.9 |
+
+The larger difference came after motion stopped. SpringBoard fell from
+175.9% to 1.9% of a core in five-second samples. The session fell from
+276.5% to 152.3%. A later F sample showed SpringBoard at 1.0%,
+backboardd at 58.3% and the GPU host at 45.7%. The display still
+committed about 120 frames per second without touch. The 90 s thermal
+samples were 95.0 °C SoC for E and 81.1 °C for F. F later measured
+45.1 °C at 120 s and 65.2 °C at 150 s. These are snapshots at
+different starting temperatures and phases of motion.
+
+A fourth, separate 20 s drag on F drove the GPU to 97% busy at the end.
+KMS averaged 87.71 FPS over 1,588 intervals with 471 over 12.5 ms and
+122 over 20 ms. Several backboardd windows exceeded 800 ms of GPU
+execution per second. No dropped buffers or release waits were reported.
+This heavier GPU workload is not interchangeable with the earlier drags.
+See the local motion-e3, motion-f3, motion-f4 and motion-f-settled logs.
+
+### Direct scanout compression and swap timing (SM-S928B, 24B156)
+
+Boot G adds the Qualcomm UBWC allocation bit for GPU-only direct RGBA8
+windows on the S24 Ultra custom driver. The previous default allowed
+compression but F allocated linear slots. G also wakes the iKernel swap
+worker only on an empty-to-nonempty transition. Keep the presentation
+reply and retire fences intact. Use `ikernel-scanout-ubwc=0` for linear
+rollback or for the linear RGB comparison.
+
+On the phone, the direct gralloc window reported 1440 × 3120, stride
+5888, six buffers and modifier `0x0500000000000001`. The display log
+reported `KMS ATOMIC_TEST_ONLY accepted modifier 0x0500000000000001 on
+split planes L=93+R=144` followed by a committed flip with fences.
+These logs verify import and commit. Visual fidelity was not assessed.
+
+| Drag | KMS FPS | Intervals | >12.5 ms | >20 ms | Max ms | Guest max ms | Case °C |
+|---|---:|---:|---:|---:|---:|---:|---|
+| G3, 15 s | 116.77 | 1535 | 10 | 9 | 55.477 | 57.294 | 33.9 to 35.0 |
+| G4, 20 s | 104.41 | 1894 | 237 | 47 | 31.413 | 41.931 | 34.2 to 34.3 |
+
+G3 recorded six coalesced swaps, peak queue 5.485 ms and peak present
+12.486 ms. G4 recorded 208, 15.681 ms and 37.156 ms respectively. KMS
+reported zero unshown buffers in both. Independent report windows cannot
+align individual stalls. G4 was faster than F4, though backboardd averaged
+769 vs 803 ms of GPU execution in the last 18 delivery reports and the
+two changes were tested together. The SoC read 86.0 °C at 90 s, 44.0 °C
+at 120 s and 81.8 °C at 150 s. Sustained cool operation remains unproven.
+Local logs are motion-g1 through motion-g4 in out/session-logs. Host tests
+passed for iKernel (375), GPU host (79), supervisor ikernel_host (247)
+and phone ikernel (55).
+
+After G, the KGSL watchdog avoids repeat wake writes during continuous
+input and scanout while keeping thermal checks. The benchmark now reports
+host injection delays and accepts `--step` to vary direction changes at
+a fixed input frequency. These follow-ups passed 248 supervisor and 57
+phone CLI host tests. They have not been booted on the phone.

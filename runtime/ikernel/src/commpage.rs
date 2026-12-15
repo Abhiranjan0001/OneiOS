@@ -114,8 +114,13 @@ pub fn absolute_time() -> u64 {
 }
 
 fn guest_ticks(elapsed: u64, host_frequency: u64) -> u64 {
-    if host_frequency == kFrequency {
-        return elapsed;
+    // Reduce common counter ratios before multiplying. Keep the fractional
+    // ticks and the same modulo-2^64 result even after a counter wrap.
+    match host_frequency {
+        kFrequency => return elapsed,
+        19_200_000 => return elapsed.wrapping_add(elapsed >> 2),
+        38_400_000 => return (elapsed >> 3) * 5 + (((elapsed & 7) * 5) >> 3),
+        _ => {}
     }
     (elapsed / host_frequency)
         .wrapping_mul(kFrequency)
@@ -269,6 +274,18 @@ pub fn install() {
 #[cfg(test)]
 mod clock_tests {
     use super::*;
+
+    #[test]
+    fn reduced_counter_ratios_match_wide_arithmetic() {
+        for freq in [19_200_000, 38_400_000] {
+            for offset in 0..32 {
+                for cycles in [offset, u64::MAX / 5 + offset, u64::MAX - offset] {
+                    let expected = u128::from(cycles) * u128::from(kFrequency) / u128::from(freq);
+                    assert_eq!(guest_ticks(cycles, freq), expected as u64);
+                }
+            }
+        }
+    }
 
     #[test]
     fn counter_scaling_and_direct_page_have_one_zero_point() {

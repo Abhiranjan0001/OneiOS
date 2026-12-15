@@ -605,6 +605,7 @@ fn main() {
         ),
     };
 
+    let diagnostic_display = display.as_ref().map(Arc::downgrade);
     let host = Host::new(cli.host, say);
     if !host.start(display, cli.surface_ram_mib << 20) {
         std::process::exit(1);
@@ -620,6 +621,9 @@ fn main() {
                     threads::dump_all();
                 } else {
                     dump_host.dump();
+                    if let Some(display) = diagnostic_display.as_ref().and_then(|d| d.upgrade()) {
+                        display.compare_frames();
+                    }
                 }
             }
         }

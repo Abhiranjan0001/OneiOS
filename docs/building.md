@@ -1047,10 +1047,10 @@ $T phone ikernel backup --out out/private/before-v54
 
 On macOS use `shasum -a 256 -c SHA256SUMS` for the local check. The `backup` command checks
 the phone's hashes before and after transfer. Only a complete backup gets
-`SHA256SUMS`. It saves up to 20 installed files covering the runtime executables for iKernel,
-xnuhost, audio, `oneios-camera` and `camctl`, the guest audio driver and plist, both Reims copies and the build record, the V54 camera profile and provider,
+`SHA256SUMS`. It saves up to 22 installed files covering the runtime executables for iKernel, `ikernel-gpuhost`,
+xnuhost, audio, `oneios-camera` and `camctl`, the native `libreims_vgpu.so`, the guest audio driver and plist, both Reims copies and the build record, the V54 camera profile and provider,
 launchd cache and overrides, DNS helper, Island dylib and companion files. Keep this subset private.
-Save other files you plan to replace separately, including any custom GPU host or registry.
+Save other files you plan to replace separately, including any custom registry.
 The backup omits guest user data and has no automatic restore command.
 
 To test [guest clocks](port-handoff/clockcheck.md) and
@@ -1083,6 +1083,17 @@ Pass the build output directory to `--from`, which defaults to `out/ikernel`. Th
 and temporarily installs both executables. It runs Android then iKernel at each receive size
 (16 KiB and 64 KiB) and checks four completed 64 MiB loopback transfers. Compare elapsed times
 and call counts across repeated pairs. Use the live Wi-Fi counters below for network traffic.
+
+With the V54 guest stopped, `oneios-tool phone ikernel island` reads the
+installed Ultra Island library SHA-256 and the saved mode, top offset, scale
+and activity preference. To update just that installed library after a
+verified backup, use
+`oneios-tool phone ikernel update --ultra-island out/motion-island/guest/usr/local/lib/liboneios-ultra-island.dylib`.
+The command checks the supported Ultra model, 24B156 cache, Mach-O header
+and installed file. It leaves launchd and user settings alone. To roll back
+use the same option with the backup's
+`ikernel-root/usr/local/lib/liboneios-ultra-island.dylib`.
+Use `sync-v54` for a first installation.
 
 Use `phone ikernel update` for changed runtime binaries while iOS is stopped. For example,
 `$T phone ikernel update --ikernel out/ikernel/bin/ikernel` installs a rebuilt iKernel.
@@ -1262,6 +1273,14 @@ prints the loaded `msm_drm` module's GNU build ID when its sysfs note is readabl
 Compare the terminal output before lock, during AOD and after wake. Neither the
 controller sample nor the panel policy measures internal OLED refresh.
 
+On the native direct window with linear AB24 or XB24 buffers, the GPU dump also starts
+a short RGB comparison. Read the asynchronous result with
+`oneios-tool phone log --grep 'RGB changes:'`. It counts equal adjacent
+frames and pairs with fewer than 1% of visible pixels changed. A zero pair
+count is inconclusive. Sample before input, then repeat during a drag.
+The comparison temporarily adds CPU and memory traffic, so use a separate
+run for timing. No screenshots are saved.
+
 For a sustained drag use `oneios-tool phone ikernel bench --seconds 30 --save drag.log`.
 The command records the session log's inode and byte offset after any unlock swipe.
 It saves the full log but summarizes only the new part. The FPS calculation excludes
@@ -1270,6 +1289,33 @@ overlapping windows and the receiver's ten-second flip counts. Fewer than three 
 reports leave no complete window. The mean divides total frames sent by total reported
 seconds, which the GPU host rounds to hundredths per window. The lowest window's end
 timestamp locates it in the log. Drops and release waits cover the same complete windows.
+
+Use `oneios-tool phone ikernel bench --seconds 15 --hz 120 --step 18` and
+repeat with `--step 36` (default) and `--step 54` to vary reversal cadence
+at the same input rate. Each move advances 1–2900 raw horizontal touch
+units, clipping at 600 and 3500. After the initial leg from 3400, the
+three steps take 162, 81 and 54 moves per traversal respectively.
+
+The host injector reports reversals, worst write lateness and full input
+slots missed. Writes over half a period late reset the next deadline
+to one period after the write, avoiding catch-up bursts. A delayed run
+can take longer to send all moves. The rate excludes finger-up and ADB
+shutdown. These are host timings. Phone-side delivery may differ.
+
+With a matching GPU host, the KMS commits line uses the timestamps xnuhost
+returns after successful display commits. It includes gaps across report
+boundaries and counts intervals over 12.5 and 20 ms, the longest gap, and
+frames returned without a commit. A 120 Hz period is about 8.33 ms.
+These are software commit intervals, not optical measurements. Older
+GPU hosts still produce the send-rate summary alone.
+With matching iKernel, the guest SwapEnd line reports gaps over 12.5 ms and
+the longest interval between guest frame submissions. Its reporting clock
+is independent of KMS. Each excludes its own first and last reports, so the
+two maxima need not refer to the same frame.
+The swap worker line counts superseded frames in complete guest windows
+and reports peak queue time for selected swaps and peak GPU host present
+call duration. Coalescing happens before scanout. Neither time is a GPU
+execution timer.
 
 The separate count of distinct `still in flight after 50 ms` warnings covers the whole
 gesture capture. These rate-limited warnings concern the present reply. Zero warnings

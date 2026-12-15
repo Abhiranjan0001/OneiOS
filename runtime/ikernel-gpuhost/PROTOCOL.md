@@ -25,11 +25,12 @@ out of the buffer's native handle (its first fd) and sends it once.
 | fourcc | `DRM_FORMAT_ABGR8888` (`"AB24"`) for gralloc RGBA8 or `DRM_FORMAT_XBGR8888` (`"XB24"`) for RGBX8, or `DRM_FORMAT_ABGR2101010` (`"AB30"`) for negotiated direct-window RGB10A2. The receiver prefers the opaque XB24 alias of AB24 on the primary plane. |
 | stride | bytes per row (gralloc's stride in pixels x 4) |
 | offset | byte offset of the first pixel in the dma-buf (0 for Qualcomm's gralloc) |
-| modifier | `DRM_FORMAT_MOD_LINEAR` (`0`), or `DRM_FORMAT_MOD_QCOM_COMPRESSED` (`0x0500000000000001`, UBWC) when the buffer's gralloc usage has Qualcomm's UBWC allocation bit (`1 << 28`, `GRALLOC_USAGE_PRIVATE_ALLOC_UBWC`); `--scanout-modifier HEX` overrides it |
+| modifier | Direct window uses `DRM_FORMAT_MOD_QCOM_COMPRESSED` (`0x0500000000000001`) only on a confirmed Qualcomm UBWC handle. The request bit and `--scanout-modifier HEX` cannot prove compression. |
 
-The modifier choice for UBWC is unverified on the phone (no boot yet): it is what Qualcomm's gralloc and DRM
-drivers use, but it has not been seen on the S24 Ultra's panel. A wrong modifier shows a garbled picture, not an
-error; the receiver should log the modifier of each buffer it imports.
+For direct 8-bit RGBA slots without CPU access, a compression request adds
+`GRALLOC_USAGE_PRIVATE_ALLOC_UBWC` (bit 28). Allocation refusal or an unknown
+handle with this bit retries linear with CPU read access. A confirmed linear
+handle uses the linear modifier. The receiver tests non-linear KMS imports.
 
 Scanout uses the format and pitch reported by the allocated buffer. The negotiated direct window
 can carry SDR and HDR in one AB30 ring. The renderer supplies the final RGB transfer per frame.

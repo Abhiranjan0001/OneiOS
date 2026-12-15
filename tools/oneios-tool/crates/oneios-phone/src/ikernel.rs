@@ -17,6 +17,8 @@
 //! - `stop`: every process of the boot or a run ends (one cgroup, `cgroup.kill`).
 //! - `diff PROGRAM [ARGS]`: `run` with the reference, then with the port; their logs compared on this computer.
 //! - `status`: what is staged, the root, the running processes.
+//! - `island`: saved Island preferences and installed SHA-256. `update --ultra-island` replaces an existing dylib.
+//! - `bench --hz 120 --step 36`: drag with independent touch rate and distance per move.
 //! - `log`: the boot's (or a run's, or the root preparation's) log, through `phone log`'s reader.
 //!
 //! The rules (`adb.rs`'s and these): the phone is named (`--serial` or ANDROID_SERIAL; never the only one attached)
@@ -218,6 +220,8 @@ pub enum Command {
         #[arg(long)]
         save: Option<String>,
     },
+    /// Show the four saved Ultra Island display settings and installed dylib SHA-256 while iOS is stopped
+    Island,
     /// Atomically update staged runtime binaries/libs (updating runtime.sha256 + runtime.ids so status stays ready 1)
     /// and/or ikernel-root files (registry.bin, reims-graphics.bundle) while iOS is stopped
     Update {
@@ -239,6 +243,9 @@ pub enum Command {
         /// Replace /data/local/tmp/oneios/ikernel-root/System/Library/Extensions/reims-graphics.bundle/reims-graphics with PATH
         #[arg(long)]
         bundle: Option<PathBuf>,
+        /// Replace the installed Ultra Island dylib in a stopped 24B156 root without changing settings or launchd
+        #[arg(long, value_name = "PATH")]
+        ultra_island: Option<PathBuf>,
     },
     /// Live takeover-session GPU/display diagnostic: signal ikernel-gpuhost (SIGUSR1, plus SIGUSR2 with --stacks) and
     /// summarize scanout, framebuffer swaps, surfaces, clients, and delivery latency from xnuhost.log
@@ -277,6 +284,9 @@ pub enum Command {
         /// Touch input rate in Hz (default 120)
         #[arg(long, default_value_t = 120)]
         hz: u32,
+        /// Horizontal distance per move in raw touch units, clipped at each reversal
+        #[arg(long, default_value_t = 36, value_parser = clap::value_parser!(i32).range(1..=2900))]
+        step: i32,
         /// Save the full xnuhost.log snapshot to PATH
         #[arg(long)]
         save: Option<PathBuf>,
@@ -1116,6 +1126,7 @@ pub fn collect_update_items(
     runtime_files: &[String],
     registry: Option<&Path>,
     bundle: Option<&Path>,
+    ultra_island: Option<&Path>,
 ) -> Result<Vec<UpdateItem>> {
     let mut items = Vec::new();
     let mut push_rt = |rel: &str, local: &Path| -> Result<()> {
@@ -1166,9 +1177,20 @@ pub fn collect_update_items(
             in_root: true,
         });
     }
+    if let Some(path) = ultra_island {
+        let bytes = fs::read(path).with_context(|| path.display().to_string())?;
+        validate_island_header(&bytes)?;
+        items.push(UpdateItem {
+            local: path.to_owned(),
+            rel: ISLAND_LIB.trim_start_matches('/').into(),
+            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            mode: "0755",
+            in_root: true,
+        });
+    }
     if items.is_empty() {
         bail!(
-            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, or --bundle"
+            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle or --ultra-island"
         );
     }
     Ok(items)
@@ -1186,6 +1208,15 @@ fn is_network_seed(item: &UpdateItem) -> bool {
 fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> String {
     let mut s = format!("set -e\nS=/data/local/tmp/oneios\nP={PUSH}-upd\ncd \"$S\"\n");
     s += "if pidof xnuhost ikernel >/dev/null 2>&1; then echo '@@REFUSED iOS session is open: stop it before updating'; exit 1; fi\n";
+    // Only a targeted update supplies the original Island hash. sync-v54 also
+    // supports first-time installation, including the launchd entry.
+    if let Some((rel, hash)) = original_files.iter().find(|(rel, _)| rel == ISLAND_LIB.trim_start_matches('/')) {
+        s += &format!(
+            r#"f="$S/ikernel-root/{rel}"
+[ -f "$f" ] && [ ! -L "$f" ] && [ "$(realpath "$f")" = "$f" ] && [ "$(sha256sum "$f" | cut -d' ' -f1)" = "{hash}" ] || {{ echo '@@REFUSED installed Island dylib changed'; exit 1; }}
+"#
+        );
+    }
     if items.iter().any(|i| !i.in_root) {
         s += "[ -d runtime ] && [ -f runtime.sha256 ] && [ -f runtime.ids ] || { echo '@@REFUSED no staged runtime in /data/local/tmp/oneios'; exit 1; }\n";
     }
@@ -1503,6 +1534,16 @@ struct ScanoutWindow {
     seconds: f64,
     drops: Option<u32>,
     waits: Option<u32>,
+    commits: Option<[u64; 6]>,
+}
+
+fn commit_counts(line: &str) -> Option<[u64; 6]> {
+    let mut fields = line.split_once(") commits: ")?.1.split(", ");
+    let mut result = [0; 6];
+    for (field, suffix) in result.iter_mut().zip([" intervals", " ns", " >12.5ms", " >20ms", " max-us", " unshown"]) {
+        *field = fields.next()?.strip_suffix(suffix)?.parse::<u64>().ok()?;
+    }
+    Some(result)
 }
 
 fn scanout_window(line: &str) -> Option<ScanoutWindow> {
@@ -1528,7 +1569,50 @@ fn scanout_window(line: &str) -> Option<ScanoutWindow> {
         seconds,
         drops: counter(" dropped"),
         waits: counter(" waits for release"),
+        commits: commit_counts(line),
     })
+}
+
+// SwapEnd and KMS have independent reporting clocks. Drop each stream's own
+// boundary reports rather than treating a pair of maxima as the same frame.
+fn bench_swaps(log: &str) -> Option<String> {
+    let reports: Vec<_> = log.lines().filter(|l| l.contains("framebuffer: swaps parsed ")).collect();
+    if reports.len() < 3 {
+        return None;
+    }
+    let complete = &reports[1..reports.len() - 1];
+    let mut late = 0u64;
+    let mut max_us = 0u64;
+    for line in complete {
+        let (_, stats) = line.split_once(", SwapEnd ")?;
+        let (count, longest) = stats.split_once(" >12.5ms, ")?;
+        late = late.checked_add(count.parse().ok()?)?;
+        max_us = max_us.max(longest.strip_suffix(" max-us")?.parse().ok()?);
+    }
+    let mut summary = format!(
+        "guest SwapEnd: {} complete windows, {late} >12.5ms, max {:.3} ms",
+        complete.len(),
+        max_us as f64 / 1000.0
+    );
+    let timings = complete.iter().try_fold((0u64, 0u64, 0u64), |(total, queue, present), line| {
+        let (_, fields) = line.split_once(" publications, ")?;
+        let (count, fields) = fields.split_once(" coalesced, queue ")?;
+        let (wait, fields) = fields.split_once(" max-us, present ")?;
+        let (elapsed, _) = fields.split_once(" max-us, SwapEnd ")?;
+        Some((
+            total.checked_add(count.parse().ok()?)?,
+            queue.max(wait.parse().ok()?),
+            present.max(elapsed.parse().ok()?),
+        ))
+    });
+    if let Some((total, queue, present)) = timings {
+        summary.push_str(&format!(
+            "\nswap worker: {total} coalesced, peak queue {:.3} ms, peak present {:.3} ms",
+            queue as f64 / 1000.,
+            present as f64 / 1000.
+        ));
+    }
+    Some(summary)
 }
 
 fn bench_scanout(log: &str) -> String {
@@ -1563,7 +1647,7 @@ fn bench_scanout(log: &str) -> String {
             .map_or_else(|| "unknown".to_owned(), |v| v.to_string())
     };
     let stamp = worst.end.map(|t| format!(" ending [{t:.3}]")).unwrap_or_default();
-    format!(
+    let mut summary = format!(
         "scanout: {} complete windows, {frames} frames / {elapsed:.2} s, weighted mean {:.2} FPS, \
          lowest window {:.2} FPS ({} frames / {:.2} s{stamp}), {} dropped, {} waits for release",
         complete.len(),
@@ -1573,7 +1657,22 @@ fn bench_scanout(log: &str) -> String {
         worst.seconds,
         total(|w| w.drops),
         total(|w| w.waits)
-    )
+    );
+    if let Some(rows) = complete.iter().map(|w| w.commits).collect::<Option<Vec<_>>>() {
+        let sum = |i: usize| rows.iter().map(|w| w[i] as u128).sum::<u128>();
+        if sum(1) != 0 {
+            let rate = sum(0) as f64 * 1e9 / sum(1) as f64;
+            let max_ms = rows.iter().map(|w| w[4]).max().unwrap_or_default() as f64 / 1000.0;
+            summary.push_str(&format!(
+                "\nKMS commits: {rate:.2} FPS over {} intervals, {} >12.5ms, {} >20ms, max {max_ms:.3} ms, {} unshown",
+                sum(0),
+                sum(2),
+                sum(3),
+                sum(5)
+            ));
+        }
+    }
+    summary
 }
 
 fn present_warning(line: &str) -> bool {
@@ -1584,7 +1683,22 @@ fn present_warnings(log: &str) -> usize {
     log.lines().filter(|line| present_warning(line)).collect::<std::collections::HashSet<_>>().len()
 }
 
-pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool) -> Result<()> {
+fn drag_move(x: &mut i32, delta: &mut i32) -> bool {
+    *x = (*x + *delta).clamp(600, 3500);
+    if *x == 600 || *x == 3500 {
+        *delta = -*delta;
+        return true;
+    }
+    false
+}
+
+// Keep absolute deadlines under ordinary scheduling jitter. If a host write
+// took more than half the next slot, restart there instead of bursting moves.
+fn drag_rebase(late: std::time::Duration, interval: std::time::Duration) -> bool {
+    late > interval / 2
+}
+
+pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, unlock: bool) -> Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -1666,10 +1780,13 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
     let before = log_position(&adb.root_ok(&format!("{position}\n"), "reading benchmark boundary")?)?;
     let total_steps = (seconds as usize).saturating_mul(hz as usize);
     let interval = Duration::from_nanos(1_000_000_000 / u64::from(hz));
-    let start = Instant::now();
     let y = 2048i32;
     let mut x = 3400i32;
-    let mut dir = -36i32;
+    let mut dir = -step;
+    let mut reversals = 0;
+    let mut rebases = 0;
+    let mut missed = 0;
+    let mut max_late = Duration::ZERO;
 
     // Finger down
     let down = format!(
@@ -1686,24 +1803,30 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
     stdin.write_all(down.as_bytes())?;
     stdin.flush()?;
 
-    for step in 1..=total_steps {
-        let target = start + interval.saturating_mul(step as u32);
+    let start = Instant::now();
+    let mut target = start + interval;
+    for _ in 0..total_steps {
+        if drag_move(&mut x, &mut dir) {
+            reversals += 1;
+        }
+        let mv = format!("{}{}\n", pack_evdev_octal(3, 53, x), pack_evdev_octal(0, 0, 0));
         let now = Instant::now();
         if target > now {
             std::thread::sleep(target - now);
         }
-        x += dir;
-        if x <= 600 {
-            x = 600;
-            dir = 36;
-        } else if x >= 3500 {
-            x = 3500;
-            dir = -36;
-        }
-        let mv = format!("{}{}\n", pack_evdev_octal(3, 53, x), pack_evdev_octal(0, 0, 0));
         stdin.write_all(mv.as_bytes())?;
         stdin.flush()?;
+        let sent = Instant::now();
+        let late = sent.saturating_duration_since(target);
+        max_late = max_late.max(late);
+        missed += late.as_nanos() / interval.as_nanos();
+        if drag_rebase(late, interval) {
+            target = sent;
+            rebases += 1;
+        }
+        target += interval;
     }
+    let elapsed = start.elapsed();
 
     // Finger up
     let up = format!(
@@ -1717,14 +1840,15 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
     stdin.flush()?;
     drop(stdin);
     let status = child.wait()?;
-    let elapsed_ms = start.elapsed().as_millis();
     if !status.success() {
         bail!("evdev injector exited with {status}");
     }
     println!(
-        "injected {total_steps} touch moves in {elapsed_ms} ms ({:.1} Hz)",
-        (total_steps as f64) * 1000.0 / (elapsed_ms.max(1) as f64)
+        "injected {total_steps} touch moves in {} ms ({:.1} Hz)",
+        elapsed.as_millis(),
+        total_steps as f64 / elapsed.as_secs_f64()
     );
+    println!("host injector: step {step}, {reversals} reversals, {missed} missed slots, {rebases} rebases, max late {:.3} ms", max_late.as_secs_f64()*1000.0);
 
     let snapshot = adb.exec_out(&adb.root_cmd(&format!("{position} && cat {BENCH_LOG}")))?.wait_with_output()?;
     if !snapshot.status.success() {
@@ -1743,6 +1867,9 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
     }
     let gesture = String::from_utf8_lossy(gesture);
     println!("{}", bench_scanout(&gesture));
+    if let Some(summary) = bench_swaps(&gesture) {
+        println!("{summary}");
+    }
     println!("gesture: {} distinct >50 ms present warnings (rate-limited)", present_warnings(&gesture));
     println!("\n=== gesture scanout and delivery latency ===");
     let lines: Vec<&str> = gesture
@@ -1773,7 +1900,15 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         // the files are read before the phone is asked anything
         stage_files(dir)?;
     }
-    let update_items = if let Command::Update { gpuhost, ikernel, xnuhost, runtime_files, registry, bundle } = &command
+    let update_items = if let Command::Update {
+        gpuhost,
+        ikernel,
+        xnuhost,
+        runtime_files,
+        registry,
+        bundle,
+        ultra_island,
+    } = &command
     {
         Some(collect_update_items(
             gpuhost.as_deref(),
@@ -1782,6 +1917,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             runtime_files,
             registry.as_deref(),
             bundle.as_deref(),
+            ultra_island.as_deref(),
         )?)
     } else {
         None
@@ -1817,9 +1953,19 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             log::log(&adb, &log::Options { file: name.to_string(), tail, follow, save, analyze: false }, filter)
                 .map(|_| 0)
         }
-        Command::Update { .. } => update_staged(&adb, update_items.as_deref().unwrap(), &[]).map(|_| 0),
+        Command::Island => island_status(&adb).map(|_| 0),
+        Command::Update { ultra_island, .. } => {
+            let mut originals = Vec::new();
+            if ultra_island.is_some() {
+                island_model(&adb)?;
+                originals.push((ISLAND_LIB.trim_start_matches('/').to_owned(), island_sha(&adb)?));
+            }
+            update_staged(&adb, update_items.as_deref().unwrap(), &originals).map(|_| 0)
+        }
         Command::Diag { stacks, save } => diag(&adb, stacks, save.as_deref()).map(|_| 0),
-        Command::Bench { seconds, hz, save, unlock } => bench(&adb, seconds, hz, save.as_deref(), unlock).map(|_| 0),
+        Command::Bench { seconds, hz, step, save, unlock } => {
+            bench(&adb, seconds, hz, step, save.as_deref(), unlock).map(|_| 0)
+        }
         Command::SyncV54 {
             devicetree,
             audio_driver,
@@ -2108,6 +2254,91 @@ pub fn pin_bundle_in_icon_state(bytes: &[u8], bundle_id: &str) -> Result<Vec<u8>
     }
 }
 
+const ISLAND_PREFS: &str = "private/var/mobile/Library/Preferences/com.oneios.island.plist";
+
+fn island_model(adb: &Adb) -> Result<String> {
+    let model = adb.root_ok("getprop ro.product.model", "reading Ultra model")?;
+    let uuid = adb.root_ok(&format!("set -e\n{CACHE_UUID_READ}\necho \"$UUID\""), "reading dyld cache UUID")?;
+    validate_island_target(model.trim(), uuid.trim())?;
+    Ok(model.trim().to_owned())
+}
+
+fn island_sha(adb: &Adb) -> Result<String> {
+    adb.refuse_in_session()?;
+    let path = format!("{}/ikernel-root{ISLAND_LIB}", crate::adb::STAGE);
+    let response = adb.root_ok(
+        &format!(
+            r#"set -e
+pidof xnuhost ikernel >/dev/null 2>&1 && exit 1
+f={path}
+[ -f "$f" ] && [ ! -L "$f" ] && [ "$(realpath "$f")" = "$f" ] || exit 1
+sha256sum "$f""#
+        ),
+        "checking installed Ultra Island dylib in the stopped guest",
+    )?;
+    let hash = response.split_whitespace().next().unwrap_or_default();
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid installed Ultra Island hash");
+    }
+    Ok(hash.to_owned())
+}
+
+fn island_preferences(bytes: &[u8]) -> Result<String> {
+    if bytes.is_empty() {
+        return Ok("no saved Island preferences".into());
+    }
+    let value = oneios_fwprep::plistx::unmarshal(bytes).ok().context("invalid Island preferences")?;
+    let d = value.as_dictionary().context("expected Island preferences dictionary")?;
+    let mode = d
+        .get("mode")
+        .and_then(|v| v.as_string())
+        .filter(|m| matches!(*m, "standard" | "off" | "punch_dot"))
+        .unwrap_or("unknown");
+    let number = |key: &str| {
+        d.get(key)
+            .and_then(|v| v.as_real().or_else(|| v.as_signed_integer().map(|x| x as f64)))
+            .filter(|v| v.is_finite())
+            .map_or_else(|| "unknown".into(), |n| n.to_string())
+    };
+    // NSNumber.boolValue accepts both CFBoolean and numeric plists.
+    let hide = d
+        .get("hideActive")
+        .and_then(|v| {
+            v.as_boolean()
+                .or_else(|| v.as_signed_integer().map(|n| n != 0))
+                .or_else(|| v.as_real().filter(|n| n.is_finite()).map(|n| n != 0.0))
+        })
+        .map_or_else(|| "unknown".into(), |h| h.to_string());
+    Ok(format!(
+        "mode={mode} topOffsetPt={} compactScale={} hideActive={hide}",
+        number("topOffsetPt"),
+        number("compactScale")
+    ))
+}
+
+fn island_status(adb: &Adb) -> Result<()> {
+    let hash = island_sha(adb)?;
+    const MAX: usize = 64 * 1024;
+    let path = format!("{}/ikernel-root/{ISLAND_PREFS}", crate::adb::STAGE);
+    let command = format!(
+        r#"set -e
+pidof xnuhost ikernel >/dev/null 2>&1 && exit 1
+f={path}
+[ -e "$f" ] || exit 0
+[ -f "$f" ] && [ ! -L "$f" ] && [ "$(realpath "$f")" = "$f" ] || exit 1
+exec 3<"$f"
+[ "$(readlink /proc/$$/fd/3)" = "$f" ] || exit 1
+head -c {} <&3"#,
+        MAX + 1
+    );
+    let output = adb.exec_out(&adb.root_cmd(&command))?.wait_with_output()?;
+    if !output.status.success() || output.stdout.len() > MAX {
+        bail!("cannot read saved Island preferences from the stopped guest");
+    }
+    println!("Ultra Island sha256={hash}\n{}", island_preferences(&output.stdout)?);
+    Ok(())
+}
+
 fn validate_island_target(model: &str, uuid: &str) -> Result<()> {
     if !["SM-S928", "SM-S938", "SM-S948"].iter().any(|prefix| model.starts_with(prefix)) {
         bail!("--ultra-island requires SM-S928, SM-S938 or SM-S948, got {model:?}");
@@ -2247,10 +2478,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
             .and_then(|mut f| f.read_exact(&mut header))
             .with_context(|| format!("reading --ultra-island Mach-O header from {}", path.display()))?;
         validate_island_header(&header)?;
-        let model = adb.root_ok("getprop ro.product.model", "reading Ultra model")?;
-        let uuid = adb.root_ok(&format!("set -e\n{CACHE_UUID_READ}\necho \"$UUID\""), "reading dyld cache UUID")?;
-        validate_island_target(model.trim(), uuid.trim())?;
-        Some((path, model.trim().to_owned()))
+        Some((path, island_model(adb)?))
     } else {
         None
     };
@@ -2767,6 +2995,29 @@ mod tests {
     }
 
     #[test]
+    fn bench_reversals_clip_at_both_edges_and_keep_original_default() {
+        for (step, first, traverse) in [(18, 156, 162), (36, 78, 81), (54, 52, 54), (2900, 1, 1)] {
+            let (mut x, mut delta) = (3400, -step);
+            for n in 1..=first + traverse {
+                assert_eq!(super::drag_move(&mut x, &mut delta), n == first || n == first + traverse);
+                if n == first {
+                    assert_eq!((x, delta), (600, step));
+                }
+            }
+            assert_eq!((x, delta), (3500, -step));
+        }
+    }
+
+    #[test]
+    fn bench_host_stalls_restart_pacing_without_replaying_overdue_moves() {
+        use std::time::Duration;
+        let period = Duration::from_nanos(8_333_333);
+        assert!(!super::drag_rebase(period / 2, period));
+        assert!(super::drag_rebase(period / 2 + Duration::from_nanos(1), period));
+        assert!(super::drag_rebase(period * 3, period));
+    }
+
+    #[test]
     fn bench_boundary_uses_original_bytes_even_with_repeated_lines() {
         let old = b"same\n\xff\r\nsame\n";
         let new = b"current\nsame\n";
@@ -2809,6 +3060,41 @@ mod tests {
              lowest window 77.23 FPS (78 frames / 1.01 s ending [319934.397]), 4 dropped, 6 waits for release"
         );
         assert_eq!(super::present_warnings(&log), 2);
+    }
+
+    #[test]
+    fn swap_reports_exclude_their_own_boundaries() {
+        let row = |n, us| format!("ikernel: framebuffer: swaps parsed 42, SwapEnd {n} >12.5ms, {us} max-us\n");
+        let edge = row(60, 900000);
+        let log = format!("{edge}{}unrelated\n{}{edge}", row(3, 45802), row(1, 40013));
+        assert_eq!(
+            super::bench_swaps(&log).as_deref(),
+            Some("guest SwapEnd: 2 complete windows, 4 >12.5ms, max 45.802 ms")
+        );
+        assert_eq!(super::bench_swaps(&edge.repeat(2)), None);
+        let timed = log.replace(
+            ", SwapEnd",
+            ", IDFB 0 publications, 3 coalesced, queue 1200 max-us, present 9700 max-us, SwapEnd",
+        );
+        assert!(super::bench_swaps(&timed)
+            .unwrap()
+            .ends_with("swap worker: 6 coalesced, peak queue 1.200 ms, peak present 9.700 ms"));
+        assert_eq!(super::bench_swaps(&timed.replacen("9700", "bad", 2)), super::bench_swaps(&log));
+        assert_eq!(super::bench_swaps(&log.replace("45802", "unknown")), None);
+        assert_eq!(super::bench_swaps(&"framebuffer: swaps parsed 42\n".repeat(4)), None);
+    }
+
+    #[test]
+    fn bench_uses_commit_times_and_excludes_boundary_intervals() {
+        let edge = "gpu-host: the scanout: 1 frames to the panel in 1.00 s (idle)";
+        let line = "gpu-host: the scanout: 120 frames to the panel in 1.00 s (0 dropped, 0 waits for release, 3 held) commits: 118 intervals, 1000000000 ns, 2 >12.5ms, 1 >20ms, 21121 max-us, 2 unshown";
+        let summary = super::bench_scanout(&[edge, line, line, edge].join("\n"));
+        assert!(
+            summary
+                .ends_with("KMS commits: 118.00 FPS over 236 intervals, 4 >12.5ms, 2 >20ms, max 21.121 ms, 4 unshown"),
+            "{summary}"
+        );
+        assert!(super::commit_counts(&line.replace("21121", "?")).is_none());
     }
 
     #[test]
@@ -2933,6 +3219,92 @@ mod tests {
         fs::File::open(&service).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
         assert!(run("1").contains("saved log tail"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn island_reports_only_known_fields() {
+        use oneios_fwprep::plistx::{b, dict, int, marshal_binary, marshal_xml_indent, s};
+        let saved = dict([
+            ("mode", s("punch_dot")),
+            ("topOffsetPt", int(-7)),
+            ("compactScale", 0.5f64.into()),
+            ("hideActive", b(false)),
+            ("other", s("private")),
+        ]);
+        for bytes in [marshal_binary(&saved).unwrap(), marshal_xml_indent(&saved).unwrap()] {
+            assert_eq!(
+                island_preferences(&bytes).unwrap(),
+                "mode=punch_dot topOffsetPt=-7 compactScale=0.5 hideActive=false"
+            );
+        }
+        assert_eq!(island_preferences(&[]).unwrap(), "no saved Island preferences");
+        assert!(island_preferences(b"garbage").is_err());
+        for (number, hide) in [(int(0), false), (int(1), true), (0.0f64.into(), false), (1.0f64.into(), true)] {
+            let bytes = marshal_binary(&dict([("hideActive", number)])).unwrap();
+            assert!(island_preferences(&bytes).unwrap().ends_with(&format!("hideActive={hide}")));
+        }
+        let unknown = marshal_binary(&dict([("mode", s("private"))])).unwrap();
+        assert_eq!(
+            island_preferences(&unknown).unwrap(),
+            "mode=unknown topOffsetPt=unknown compactScale=unknown hideActive=unknown"
+        );
+    }
+
+    #[test]
+    fn update_existing_island_is_scoped_and_checks_original() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: Command,
+        }
+        assert!(matches!(Cli::try_parse_from(["ikernel", "island"]).unwrap().cmd, Command::Island));
+        let dir = std::env::temp_dir().join(format!("oneios-test-island-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let payload = dir.join("new.dylib");
+        let parsed = Cli::try_parse_from(["ikernel", "update", "--ultra-island", payload.to_str().unwrap()]).unwrap();
+        assert!(matches!(parsed.cmd,Command::Update{ultra_island:Some(ref path),..} if path==&payload));
+        let collect = || collect_update_items(None, None, None, &[], None, None, Some(&payload));
+        fs::write(&payload, b"invalid").unwrap();
+        assert!(collect().is_err());
+        let header = [0xfeedfacfu32, 0x0100000c, 0x80000002, 6, 0, 0, 0, 0].map(u32::to_le_bytes).concat();
+        fs::write(&payload, &header).unwrap();
+        let items = collect().unwrap();
+        assert_eq!(items.len(), 1);
+        let rel = ISLAND_LIB.trim_start_matches('/');
+        assert_eq!(items[0].rel, rel);
+        assert!(items[0].in_root);
+        let root = dir.join("ikernel-root");
+        let dest = root.join(rel);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let staged = dir.join("staged");
+        fs::create_dir_all(&staged).unwrap();
+        fs::copy(&payload, staged.join("f0")).unwrap();
+        let original = format!("{:x}", Sha256::digest(b"original"));
+        let script = update_script(&items, &[(rel.to_owned(), original)])
+            .replace("S=/data/local/tmp/oneios\n", &format!("S={}\n", dir.display()))
+            .replace(&format!("P={PUSH}-upd\n"), &format!("P={}\n", staged.display()));
+        assert!(
+            !script.contains("runtime.sha256") && !script.contains("launchd.plist") && !script.contains(ISLAND_PREFS)
+        );
+        let run = |session: bool| {
+            std::process::Command::new("sh")
+                .args(["-c", &format!("pidof() {{ return {}; }}\n{script}", u8::from(!session))])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(!run(false));
+        fs::write(&dest, b"changed").unwrap();
+        assert!(!run(false));
+        assert_eq!(fs::read(&dest).unwrap(), b"changed");
+        fs::write(&dest, b"original").unwrap();
+        assert!(!run(true));
+        assert_eq!(fs::read(&dest).unwrap(), b"original");
+        assert!(run(false));
+        assert_eq!(fs::read(&dest).unwrap(), header);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3127,7 +3499,7 @@ mod tests {
         let reg = dir.join("registry.bin");
         fs::write(&gh, b"fake-gpuhost").unwrap();
         fs::write(&reg, b"fake-reg").unwrap();
-        let items = collect_update_items(Some(&gh), None, None, &[], Some(&reg), None).unwrap();
+        let items = collect_update_items(Some(&gh), None, None, &[], Some(&reg), None, None).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].rel, "bin/ikernel-gpuhost");
         assert_eq!(items[0].mode, "0755");
@@ -3140,7 +3512,7 @@ mod tests {
         let root_only = update_script(&items[1..], &[]);
         assert!(root_only.find("pidof xnuhost ikernel").unwrap() < root_only.find("cp ").unwrap());
         assert!(!root_only.contains("runtime.sha256"));
-        assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None).is_err());
+        assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None, None).is_err());
         let bundle = collect_update_items(
             None,
             None,
@@ -3149,6 +3521,7 @@ mod tests {
                 format!("lib/guest/reims-graphics.bundle/reims-graphics={}", gh.display()),
                 format!("lib/guest/reims-graphics.build.json={}", reg.display()),
             ],
+            None,
             None,
             None,
         )

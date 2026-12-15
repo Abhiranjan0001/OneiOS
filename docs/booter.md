@@ -2,6 +2,8 @@
 
 See [frame handoff](idroid-frame-handoff.md) for how xnuhost wakes the DRM copy worker only on new mailbox work, keeps separate damage regions, and publishes grouped fence completions.
 
+For native iKernel sessions, the UI boost scan skips reading a thread name when policy, process and nice value already determine its tier. Thermal backoff matches previously capped threads by TID in a hash table. Both changes preserve the eligibility rules, temperature thresholds, caps and restoration checks.
+
 Owner: booter. Code: `runtime/loader/` (the loader, crate `xnuloader`), `runtime/xnuhost/` (the program, crate
 `xnuhost`), `runtime/build.sh` (what `runtime/package.sh` calls). Date: 2026-11-10.
 
@@ -3153,3 +3155,16 @@ Background backoff and the host thermal log retain the aggregate pressure.
 The [guest lease publisher](port-handoff/boot47-wifi.md) and
 [AirLink subscription handling](port-handoff/airdrop-boot47.md) cover separate
 paths for infrastructure Wi-Fi and peer discovery.
+
+### Native direct scanout on SM-S928
+
+For the custom GPU driver, xnuhost supplies `IKERNEL_SCANOUT_UBWC=1`
+when the environment has no override and `ikernel-scanout-ubwc` is on.
+Setting `ikernel-scanout-ubwc=0` forces linear allocation. Other models
+retain their allocator policy. See [GPU notes](gpu.md) for validation.
+
+During continuous contact with a confirmed interactive GPU floor, the
+native KGSL watchdog skips redundant `touch_wake` writes when both input
+and scanout were seen within 25 ms. It still checks the thermal floor at
+the existing cadence. Gaps in either stream restore the usual wake policy.
+This change was host-tested after boot G.

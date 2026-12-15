@@ -75,3 +75,22 @@ swiftc -swift-version 6 "$M/TelemetryModel.swift" "$M/IslandSettings.swift" \
 The [handoff](../../docs/port-handoff/island-boot39.md) records the local compiler include path,
 guest build, signed artifacts and phone checks. Boot 40 found two attached views on S24 Ultra.
 The Off mask fix is **host-tested, not booted**.
+
+## Idle container and the frame-rate assertion loop
+
+On the 24B156 S24 Ultra in Punch Dot, the compact sensor covers can
+already draw the idle shape. When a compact cover is attached and the
+stack reports idle, the tweak leaves the primary's bounds and center
+at their SpringBoard values and masks its empty contents. Otherwise
+the existing activity, privacy, Standard and detached-cover policies
+apply. An external mask always wins.
+
+On 2026-12-15 the installed mask build still had SpringBoard repeatedly
+validating aperture preferences and acquiring and cancelling unrestricted
+frame-rate assertions. Changing only the tweak reduced post-drag
+SpringBoard CPU from 175.9% to 1.9%. The native log recorded a
+106.5 × 31.2 pt compact cover at y=6.7, scale 0.85 and offset −4.3.
+It showed two acquisition/cancellation pairs for the inactive content
+update. The mode was Punch Dot throughout. The host fixture covers
+fallbacks. Live Activity expansion, privacy indicators, Off, Standard
+and visual placement still need separate device checks.

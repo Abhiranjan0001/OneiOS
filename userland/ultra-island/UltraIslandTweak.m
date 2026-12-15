@@ -31,6 +31,7 @@ typedef void (*LayoutMethod)(id, SEL);
 @interface OneiOSIslandAperture : NSObject
 @property(nonatomic, weak) UIView *primary;
 @property(nonatomic) OneiOSIslandContent content;
+@property(nonatomic) BOOL compactCover;
 @end
 
 @implementation OneiOSIslandAperture
@@ -115,7 +116,8 @@ static ultra_island_layout layoutFor(UIView *view, OneiOSIslandState *state)
     if (!controller || preferences.mode == ULTRA_ISLAND_STANDARD)
         return stockLayout;
 
-    OneiOSIslandContent content = apertureFor(controller).content;
+    OneiOSIslandAperture *aperture = apertureFor(controller);
+    OneiOSIslandContent content = aperture.content;
     BOOL hasElement = NO;
     if (content == IslandUnknown) {
         // The first stack update can follow adoption of an already loaded window.
@@ -138,6 +140,8 @@ static ultra_island_layout layoutFor(UIView *view, OneiOSIslandState *state)
     if (preferences.mode == ULTRA_ISLAND_OFF)
         return ultra_island_compute(viewport.size.width, viewport.size.height,
             local, 1.0, active, preferences);
+    if (islandCoverOwnsIdleShape(content, state.curtain, aperture.compactCover))
+        return (ultra_island_layout){local, 0.0};
     if (!parent || !view.window || !CGAffineTransformIsIdentity(view.transform))
         return stockLayout;
     CGRect inWindow = CGRectOffset([parent convertRect:stock toCoordinateSpace:space],
@@ -315,6 +319,7 @@ static NSUInteger syncAperture(UIViewController *controller)
     };
     NSUInteger count = 0;
     BOOL applied = YES;
+    aperture.compactCover = NO;
     for (unsigned i = 0; i < sizeof views / sizeof views[0]; ++i) {
         UIView *view = views[i];
         if (!view)
@@ -323,9 +328,13 @@ static NSUInteger syncAperture(UIViewController *controller)
         apply(view, state);
         if (!view.window)
             continue;
+        if (state.curtain && state.compactFrame && !CGRectEqualToRect(view.frame, state.stockFrame))
+            aperture.compactCover = YES;
         ++count;
         if (pendingStamp) {
-            if (preferences.mode == ULTRA_ISLAND_OFF)
+            if (preferences.mode == ULTRA_ISLAND_OFF ||
+                (preferences.mode == ULTRA_ISLAND_PUNCH_DOT &&
+                    islandCoverOwnsIdleShape(aperture.content, state.curtain, aperture.compactCover)))
                 applied &= state.offMask && view.maskView == state.offMask;
             else if (preferences.mode == ULTRA_ISLAND_PUNCH_DOT)
                 applied &= state.compactFrame && !CGRectEqualToRect(view.frame, state.stockFrame);

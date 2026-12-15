@@ -219,6 +219,12 @@ int main(void)
     SBSAPreferences *prefs = [SBSAPreferences new];
     prefs->elements = [NSArray new];
     assert(islandContent(targets, prefs) == IslandIdle);
+    assert(islandCoverOwnsIdleShape(IslandIdle, NO, YES));
+    assert(!islandCoverOwnsIdleShape(IslandIdle, NO, NO));
+    assert(!islandCoverOwnsIdleShape(IslandIdle, YES, YES));
+    assert(!islandCoverOwnsIdleShape(IslandActivity, NO, YES));
+    assert(!islandCoverOwnsIdleShape(IslandIndicator, NO, YES));
+    assert(!islandCoverOwnsIdleShape(IslandUnknown, NO, YES));
     checkLayout(IslandIdle, NO, NO, ULTRA_ISLAND_OFF, 0, 11);
     checkLayout(IslandIdle, NO, NO, ULTRA_ISLAND_PUNCH_DOT, 0.7, 11.0 - 10.9);
     checkLayout(IslandIdle, YES, NO, ULTRA_ISLAND_OFF, 0, 11); // dismissed controller still alive
