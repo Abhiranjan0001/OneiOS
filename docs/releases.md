@@ -107,6 +107,40 @@ the incomplete-installation warning. Tap it to review the cause and confirm repa
 **What root said** shows the copyable reason. Install the [matching runtime](https://github.com/akshaynexus/OneiOS/pull/305)
 for in-place cache repair without replacing iOS user data. Host-tested only.
 
+[OneiOS 0.1.92](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.92)
+pairs [OneOS 0.5.183](https://github.com/akshaynexus/OneOS/commit/8dad4d68b19357cb350dcc134ce98af99ca2cf17)
+(Android version code 312) with the [matching SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.92).
+Install the APK and update the runtime from One UI. Let OneOS prepare the
+guest if prompted. Keep the current image, data and configuration.
+
+- **S24 Ultra graphics.** The [Turnip shader cache](https://github.com/akshaynexus/OneiOS/commit/811498c0)
+  persists across sessions. [BackBoard pacing](https://github.com/akshaynexus/OneiOS/commit/a9f8cc6d)
+  limits pending work when display swaps fall behind. The experimental
+  [Reims change](https://github.com/akshaynexus/OneiOS/commit/590ae462) orders window reads
+  after accepted GPU writers. Its independent speed benefit was inconsistent.
+- **Runtime and memory.** [iKernel](https://github.com/akshaynexus/OneiOS/commit/3b818b87)
+  answers valid empty IOSurface transaction queries. The [GPU host](https://github.com/akshaynexus/OneiOS/commit/3762ebbf)
+  checks free memory without allocating under pressure. [GPU reclaim and planar texture fixes](https://github.com/akshaynexus/OneiOS/commit/ba34d34e)
+  address idle allocations and the pipeline format reported in [#319](https://github.com/akshaynexus/OneiOS/issues/319).
+- **Display and app.** [#322](https://github.com/akshaynexus/OneiOS/pull/322)
+  recovers SM8850 modesetting with an active CRTC.
+  [#321](https://github.com/akshaynexus/OneiOS/pull/321) preserves the latest session
+  when the telemetry preview lacks the engine name.
+- **Tools.** [Transition benchmarks and Metal2Vulkan](https://github.com/akshaynexus/OneiOS/commit/e3f99e25)
+  cover rapid app launches, Home and Control Center. The builder
+  [replays individual Metal patches](https://github.com/akshaynexus/OneiOS/commit/563c4f83).
+  [`phone prune`](https://github.com/akshaynexus/OneiOS/commit/8025167f)
+  previews obsolete 24B156 backups and byte-identical image copies. Removal
+  requires explicit names. Selecting `kernel.prev` discards the previous kernel fallback.
+- **Validation.** The S24 Ultra ran the graphics changes together on 24B156
+  and returned to One UI. The transition tests still recorded missed frames.
+  The subsequent IOSurface and pressure changes passed host tests. The
+  [S25 Ultra Settings failure](https://github.com/akshaynexus/OneiOS/issues/324)
+  and [S24 Ultra sound and wallpaper report](https://github.com/akshaynexus/OneiOS/issues/325)
+  still need reproduction on the affected phones. GPU memory pressure was
+  present in the reports. Neither the audio symptom nor a device reboot
+  has been established as a consequence of that pressure.
+
 [OneiOS 0.1.91](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.91)
 pins [OneOS 0.5.182](https://github.com/akshaynexus/OneOS/commit/ed15409e076f56edc8b2eaf6260f12fc595520c5)
 at Android version code 311. The app update includes troubleshooting guidance.
