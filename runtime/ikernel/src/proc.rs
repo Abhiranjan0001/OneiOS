@@ -160,6 +160,7 @@ struct Table {
     events: AtomicU32,       // bumped on every exec, fork and exit (EVFILT_PROC)
     slots: [*mut c_void; 8], // shared kernel objects other modules keep (by name below)
     next_pid: i32,
+    pressure_note: AtomicU32,
     mem_level: AtomicI32, // host memory pressure for every guest process (in the arena,
     // so forks and other processes read pid 1's live value)
     sched_setattr_logged: AtomicU32, // 1 once sched_setattr failure errno has been logged
@@ -668,6 +669,7 @@ pub fn init_first(pid: i32) {
     // SAFETY: t is freshly allocated from shm, single-threaded start-up.
     unsafe {
         (*t).next_pid = pid + 1;
+        (*t).pressure_note.store(PRESSURE_NORMAL, Ordering::SeqCst);
         (*t).mem_level.store(80, Ordering::SeqCst); // until the first pressure look, as this level always answered
         shared_slot(c"personas", 32 * 1024);
         shared_slot(c"fileports", 64 * 1024);
@@ -1216,6 +1218,31 @@ pub fn memorystatus_level() -> i32 {
     }
 }
 
+// Darwin NOTE_MEMORYSTATUS_PRESSURE_* flags. Warn before the 12% extension
+// and 6% daemon thresholds. Require three points of recovery to avoid churn.
+pub const PRESSURE_NORMAL: u32 = 1;
+const PRESSURE_WARN: u32 = 2;
+const PRESSURE_CRITICAL: u32 = 4;
+
+pub(crate) fn next_pressure(previous: u32, pct: i32) -> u32 {
+    if pct < 10 || (previous == PRESSURE_CRITICAL && pct < 13) {
+        PRESSURE_CRITICAL
+    } else if pct < 16 || (previous != PRESSURE_NORMAL && pct < 19) {
+        PRESSURE_WARN
+    } else {
+        PRESSURE_NORMAL
+    }
+}
+
+pub fn pressure_note() -> u32 {
+    let t = table_ptr();
+    if t.is_null() {
+        return PRESSURE_NORMAL;
+    }
+    // SAFETY: the table lives in the shared arena.
+    unsafe { (*t).pressure_note.load(Ordering::Acquire) }
+}
+
 fn protected_daemon(path: &[u8]) -> bool {
     const kProtectedPaths: [&[u8]; 4] = [
         b"/usr/libexec/idroid-installd",
@@ -1352,7 +1379,7 @@ fn shed_under_pressure() {
     }
 
     let mut total_kb: c_long = 0;
-    let mut avail_kb: c_long = 0;
+    let mut avail_kb: c_long = -1;
     // SAFETY: standard fopen/fgets/fclose on /proc/meminfo with a local buffer.
     unsafe {
         let f = libc::fopen(c"/proc/meminfo".as_ptr(), c"r".as_ptr());
@@ -1372,7 +1399,7 @@ fn shed_under_pressure() {
             libc::fclose(f);
         }
     }
-    if total_kb <= 0 {
+    if total_kb <= 0 || avail_kb < 0 {
         return;
     }
     let mut pct = avail_kb * 100 / total_kb;
@@ -1385,6 +1412,13 @@ fn shed_under_pressure() {
     let t = table_ptr();
     // SAFETY: t is the live shared process table.
     unsafe { (*t).mem_level.store(pct as i32, Ordering::SeqCst) };
+    let previous = pressure_note();
+    let note = next_pressure(previous, pct as i32);
+    if note != previous {
+        // SAFETY: pid 1 publishes transitions to the shared process watchers.
+        unsafe { (*t).pressure_note.store(note, Ordering::Release) };
+        shm::wake_all(events_word());
+    }
     if pct >= 12 {
         return;
     }
@@ -1985,6 +2019,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     if setexec {
         crate::bsd_aio::exec();
     }
+    gpu::release_spawn_surface_ram();
     // File actions.
     let mut keep = [false; 1025];
     if fa != 0 {
@@ -2162,7 +2197,9 @@ pub fn fork() -> Sys {
         shm::wake_all(&(*t).events);
         (pid, slot, ps)
     };
+    let surfaces = iosurface::inherit_for_fork(slot);
     let host = fork_guest();
+    drop(surfaces);
     if host < 0 {
         let e = errno();
         discard_child(pslot, slot, pid, 0);

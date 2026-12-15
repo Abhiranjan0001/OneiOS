@@ -166,6 +166,82 @@ struct TableData {
 struct Table {
     lock: shm::Lock,
     data: TableData,
+    clients: Clients,
+}
+
+// The process-local VM map disappears on SIGKILL. Keep the matching client
+// counts under the same shared lock as Surface::refs, so the reaper can
+// release them even then. Each row is demand-paged only for tasks with a
+// mapping. Mach send rights are separate references owned by IPC.
+#[repr(C)]
+struct Clients {
+    high: [usize; ipc::kMaxTasks as usize],
+    refs: [[i32; kMaxSurfaces]; ipc::kMaxTasks as usize],
+}
+
+impl Clients {
+    fn add(&mut self, task: c_int, slot: usize, count: i32) {
+        let t = task as usize;
+        self.high[t] = self.high[t].max(slot + 1);
+        self.refs[t][slot] += count;
+    }
+
+    fn remove(&mut self, task: c_int, slot: usize) -> bool {
+        let count = &mut self.refs[task as usize][slot];
+        if *count == 0 {
+            return false;
+        }
+        *count -= 1;
+        true
+    }
+
+    fn drain(&mut self, task: c_int, data: &mut TableData, mut defer: impl FnMut(u32)) {
+        let t = task as usize;
+        let end = core::mem::take(&mut self.high[t]);
+        for (slot, n) in self.refs[t][..end].iter_mut().enumerate() {
+            let count = core::mem::take(n);
+            if count == 0 {
+                continue;
+            }
+            let s = &mut data.s[slot];
+            // Leave the last drop to the ordinary GPU-safe release path
+            // after both the IOSurface and IPC locks have been released.
+            if s.refs == count {
+                s.refs = 1;
+                defer(s.id);
+            } else {
+                s.refs -= count;
+            }
+        }
+    }
+}
+
+/// Called before a dead task slot can be reused. The callback only queues ids.
+pub fn task_gone(task: c_int, defer: impl FnMut(u32)) {
+    // SAFETY: IPC can be initialized without a surface table in host tests.
+    if unsafe { (*g.get()).is_null() } || !(0..ipc::kMaxTasks).contains(&task) {
+        return;
+    }
+    let t = table();
+    let _h = shm::Hold::new(&t.lock);
+    t.clients.drain(task, &mut t.data, defer);
+}
+
+/// A real fork copies the caller's local mappings. Pin them for the child
+/// before the parent can release them. A failed fork destroys the child task.
+pub fn inherit_for_fork(child: c_int) -> Hold<'static> {
+    let guard = local_hold();
+    if !locals().is_empty() {
+        let t = table();
+        let _h = shm::Hold::new(&t.lock);
+        for l in locals().values() {
+            if let Some(slot) = find_slot(&t.data, l.id) {
+                t.clients.add(child, slot, l.refs);
+                t.data.s[slot].refs += l.refs;
+            }
+        }
+    }
+    guard
 }
 
 static g: Global<*mut Table> = Global::new(core::ptr::null_mut());
@@ -892,6 +968,10 @@ fn punch_surface_hole(fd: c_int, ram_at: u64, ram_len: u64) {
 }
 
 fn drop_global(id: u32) {
+    release_ref(id, Some(ipc::current_task()));
+}
+
+fn release_ref(id: u32, client: Option<c_int>) {
     let mut gone = false;
     let mut in_ram = false;
     let mut on_gpu = false;
@@ -901,6 +981,9 @@ fn drop_global(id: u32) {
         let t = table();
         let _h = shm::Hold::new(&t.lock);
         if let Some(slot) = find_slot(&t.data, id) {
+            if client.is_some_and(|task| !t.clients.remove(task, slot)) {
+                return;
+            }
             let s = &mut t.data.s[slot];
             s.refs -= 1;
             if s.refs <= 0 {
@@ -1037,7 +1120,9 @@ fn lookup(id: u32, out: &mut Vec<u8>) -> i32 {
     {
         let t = table();
         let _h = shm::Hold::new(&t.lock);
-        let Some(s) = find(&mut t.data, id) else { return kIOReturnNotFound };
+        let Some(slot) = find_slot(&t.data, id) else { return kIOReturnNotFound };
+        t.clients.add(ipc::current_task(), slot, 1);
+        let s = &mut t.data.s[slot];
         s.refs += 1;
         p = s.p;
         in_ram = s.in_ram;
@@ -1053,7 +1138,7 @@ fn lookup(id: u32, out: &mut Vec<u8>) -> i32 {
 }
 
 pub fn port_gone(id: u32) {
-    drop_global(id);
+    release_ref(id, None);
 }
 
 /// Creates the shared table (first process, before any fork).
@@ -1082,6 +1167,11 @@ pub fn reset() {
         g_local_lock.get().write(Lock::new());
     }
     locals().clear();
+    let mut pending = Vec::new();
+    task_gone(ipc::current_task(), |id| pending.push(id));
+    for id in pending {
+        release_ref(id, None);
+    }
     g_fails_logged.store(0, Ordering::Relaxed);
     g_fallbacks_logged.store(0, Ordering::Relaxed);
 }
@@ -1187,6 +1277,7 @@ pub fn method(
                     t.data.s[slot] =
                         Surface { used: true, id, refs: 1, p, in_ram, dying: false, on_gpu: false, ram_at, ram_len };
                     hash_insert(&mut t.data, id, slot);
+                    t.clients.add(ipc::current_task(), slot, 1);
                 }
             }
             if id == 0 {
@@ -1459,7 +1550,9 @@ fn hold_inner(id: u32, layout_out: &mut Props, base: &mut *mut libc::c_void, tra
     {
         let t = table();
         let _h = shm::Hold::new(&t.lock);
-        let Some(s) = find(&mut t.data, id) else { return false };
+        let Some(slot) = find_slot(&t.data, id) else { return false };
+        t.clients.add(ipc::current_task(), slot, 1);
+        let s = &mut t.data.s[slot];
         p = s.p;
         s.refs += 1;
         in_ram = s.in_ram;
@@ -2054,6 +2147,52 @@ mod tests {
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<TableData>();
         assert!(!ptr.is_null());
         unsafe { Box::from_raw(ptr) }
+    }
+
+    #[test]
+    fn reaper_reclaims_dead_client_mappings_but_preserves_other_clients_and_ports() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        init();
+        let parent = ipc::current_task();
+        let child = ipc::task_create_for_spawn(2, parent);
+        assert!(child >= 0);
+        let total = 4 * vm::kPage;
+        let id = 0x77;
+        let slot = {
+            let t = table();
+            let _h = shm::Hold::new(&t.lock);
+            let slot = table_alloc_slot(&mut t.data).unwrap();
+            let mut at = 0;
+            assert!(ram_take(&mut t.data, total, total, &mut at));
+            let s = &mut t.data.s[slot];
+            s.used = true;
+            s.in_ram = true;
+            s.id = id;
+            s.ram_len = total;
+            s.refs = 4; // two lookups in the victim, one survivor and one Mach port
+            hash_insert(&mut t.data, id, slot);
+            t.clients.add(child, slot, 2);
+            t.clients.add(parent, slot, 1);
+            slot
+        };
+        ipc::task_destroy(child, 2);
+        assert_eq!(table().data.s[slot].refs, 2);
+        drop_global(id);
+        drop_global(id); // duplicate drops must not consume a Mach port
+        assert_eq!(table().data.s[slot].refs, 1);
+        assert_eq!(table().data.ram_holes_len, 0);
+        let next = ipc::task_create_for_spawn(3, parent);
+        assert_eq!(next, child);
+        table().clients.add(next, slot, 1);
+        table().data.s[slot].refs += 1;
+        ipc::task_destroy(child, 2); // stale reaper
+        port_gone(id);
+        assert_eq!(table().data.s[slot].refs, 1);
+        ipc::task_destroy(next, 3);
+        assert!(find_slot(&table().data, id).is_none());
+        assert_eq!(table().data.ram_holes[0], RamHole { start: 0, len: total });
     }
 
     #[test]

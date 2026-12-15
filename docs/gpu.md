@@ -1,5 +1,22 @@
 # GPU: virtio-gpu 3D on the phone's Adreno
 
+For native iKernel, [guest IOSurface ownership](port-handoff/wallpaper-guest.md)
+describes how process teardown releases abandoned mappings while preserving
+surviving clients and Mach rights.
+
+**Astronomy.** The native GPU host translates AegirPoster's BGR10_XR_sRGB
+requests (555) to BGR10_XR (554) for texture descriptors, views and render
+attachments before Reims processes them. This keeps the packed XR layout
+and uses the supported GPU render path for Calliope. Transfer is linear,
+so colors can differ from Apple's sRGB rendering. Other clients keep their
+requested formats.
+
+**Idle wallpaper producers.** After one second with the display off or in
+always-on mode, a system wallpaper extension can wait up to 100 ms after
+publishing a GPU queue. The shared display power state wakes those producers
+on screen-on. The wait happens after returning the GPU connection to its pool.
+It does not apply to backboardd, PosterBoard, event handlers or completion reads.
+
 For native iKernel on the S24 Ultra, see the [CoreVideo and IOKit backports](port-handoff/idroid-60c27551.md).
 Boot 48 reported a 256-byte CoreVideo default and committed the first 1440×3120
 Vulkan frame. The alignment setting alone gives no measure of frame pacing.

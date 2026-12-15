@@ -16,7 +16,7 @@
 
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::mem::size_of;
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::collections::BTreeMap;
 
 use crate::global::{cbuf, copy_cstr, Global};
@@ -227,6 +227,8 @@ const kIOGPUConfigSharedMemory: usize = 0x20; // u64: the shared memory's size
 // wire's version 3 in crates/reims-vgpu-graphics/include/reims_graphics_wire.h).
 const kRgfxClient: u32 = 0x52474658; // 'RGFX'
 const kRgfxSelectorMap: u32 = 1;
+const kRgfxSelDoorbell: u32 = 0;
+const kRgfxSelSubmitBatch: u32 = 5;
 const kRgfxSelFeatures: u32 = 3;
 const kRgfxSelOpenContext: u32 = 0x100;
 const kRgfxSelFree: u32 = 0x102;
@@ -481,6 +483,24 @@ static g_blocks: Global<BTreeMap<u64, u64>> = Global::new(BTreeMap::new());
 // Number of open 'RGFX' user-client connections in this process; mutated under g_mem_lock,
 // checked lock-free on the hot method/event entry paths.
 static g_opens: AtomicI32 = AtomicI32::new(0);
+static g_poster: AtomicBool = AtomicBool::new(false);
+
+fn is_wallpaper_producer(path: &[u8]) -> bool {
+    let Some((name, bundle)) = path.rsplit(|&b| b == b'/').next().zip(path.rsplit(|&b| b == b'/').nth(1)) else {
+        return false;
+    };
+    (path.starts_with(b"/Applications/") || path.starts_with(b"/System/Library/"))
+        && bundle.ends_with(b".appex")
+        && (name.ends_with(b"Poster") || name.ends_with(b"PosterExtension"))
+}
+
+fn published_queue(selector: u32, input: &[u64], output: &[u64]) -> bool {
+    match selector {
+        kRgfxSelDoorbell => matches!(input, [ring] if *ring != 0),
+        kRgfxSelSubmitBatch => input.len() == 3 && matches!(output, [_, 1]),
+        _ => false,
+    }
+}
 
 // All guest processes use the same listener. After it disappears, even releasing a single
 // client's resources can otherwise cause hundreds of socket/connect/close calls during return.
@@ -1041,6 +1061,11 @@ fn host_method(
     if rp.result != 0 {
         return rp.result;
     }
+    // The host has accepted the work and the connection is back in the pool.
+    // Pace only the producer, never events, completion reads or control batches.
+    if op == gpulink::kMethod && g_poster.load(Ordering::Relaxed) && published_queue(selector, in_, out) {
+        crate::brightness::pace_idle_poster();
+    }
     if selector != kRgfxSelOpenContext && rp.map_size == 0 {
         return 0;
     }
@@ -1358,6 +1383,7 @@ pub fn close(type_: u32) {
 
 /// Forgets this process's context (exec: the address space is gone).
 pub fn reset() {
+    g_poster.store(is_wallpaper_producer(cbuf(&g!(g_exe_path)[..]).to_bytes()), Ordering::Relaxed);
     let _hold = g_mem_lock.hold();
     g_opens.store(0, Ordering::Release);
     *g!(g_window) = 0; // vm::reset dropped it
@@ -1811,6 +1837,18 @@ fn any_call(op: gpulink::Op, in_: &[u64]) -> i32 {
 // host's device keeps a copy of the surface in the GPU's memory, which meets the pages at a
 // CPU's lock of the surface.
 
+/// A parent can have opened surface RAM just by reaping a dead graphics client.
+/// A spawn inherits both the descriptor and its cache. Drop our copy before
+/// file actions can close it or reuse its number for an unrelated file.
+pub fn release_spawn_surface_ram() {
+    let _hold = g_ram_lock.hold();
+    let fd = g_ram_fd.swap(-1, Ordering::AcqRel);
+    g_ram_size.store(0, Ordering::Relaxed);
+    if fd >= 0 {
+        close_fd(fd);
+    }
+}
+
 /// The surface RAM's file, open in this process, and its size: false where the host has none.
 pub fn surface_ram(fd: &mut c_int, size: &mut u64) -> bool {
     if host_empty() {
@@ -1878,6 +1916,46 @@ pub fn surface_gone(id: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_system_wallpaper_extensions_and_accepted_queue_publishes_are_paced() {
+        assert!(is_wallpaper_producer(
+            b"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/MercuryPosterExtension"
+        ));
+        assert!(is_wallpaper_producer(b"/Applications/WeatherPosterApp.app/PlugIns/WeatherPoster.appex/WeatherPoster"));
+        assert!(!is_wallpaper_producer(b"/Applications/PosterBoard.app/PosterBoard"));
+        assert!(!is_wallpaper_producer(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard"));
+        assert!(!is_wallpaper_producer(b"/usr/libexec/backboardd"));
+        assert!(!is_wallpaper_producer(b"/var/containers/Bundle/Application/App.app/PlugIns/Poster.appex/Poster"));
+        assert!(published_queue(kRgfxSelDoorbell, &[1024], &[]));
+        assert!(!published_queue(kRgfxSelDoorbell, &[0], &[]));
+        assert!(published_queue(kRgfxSelSubmitBatch, &[1, 2, 3], &[4, 1]));
+        assert!(!published_queue(kRgfxSelSubmitBatch, &[1, 2, 3], &[4, 0]));
+        assert!(!published_queue(kRgfxSelSubmitBatch, &[], &[4]));
+        assert!(!published_queue(kRgfxSelWaitCompletions, &[1], &[2]));
+    }
+
+    #[test]
+    fn spawn_releases_inherited_surface_ram_before_descriptor_reuse() {
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (parent, peer) = UnixStream::pair().unwrap();
+        let inherited = parent.try_clone().unwrap().into_raw_fd();
+        g_ram_size.store(1 << 30, Ordering::Relaxed);
+        g_ram_fd.store(inherited, Ordering::Release);
+        release_spawn_surface_ram();
+        assert_eq!(g_ram_fd.load(Ordering::Acquire), -1);
+        assert_eq!(g_ram_size.load(Ordering::Relaxed), 0);
+        release_spawn_surface_ram();
+        // Only the parent's copy should keep the peer connected.
+        use std::io::{ErrorKind, Read};
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!((&peer).read(&mut [0]).unwrap_err().kind(), ErrorKind::WouldBlock);
+        drop(parent);
+        assert_eq!((&peer).read(&mut [0]).unwrap(), 0);
+    }
 
     #[test]
     fn refused_gpu_listener_skips_new_sockets_then_recovers() {

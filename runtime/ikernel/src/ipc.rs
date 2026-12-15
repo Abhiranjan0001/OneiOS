@@ -3043,6 +3043,7 @@ pub fn task_destroy(t: c_int, pid: i32) {
         (*tk).owned = 0;
         kill_port((*tk).task_port, true);
         drain_fileport_cleanup(ptr::replace(&raw mut (*tk).fileport_cleanup, ptr::null_mut()), false);
+        iosurface::task_gone(t, gone_surface_enqueue);
         (*tk).used = false;
         memobj::task_gone(t);
     }

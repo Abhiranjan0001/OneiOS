@@ -129,6 +129,9 @@ int main() {
   SIZE(RgfxPipelineReflection);
   FIELD(RgfxPipelineReflection, "obj_id", obj_id); FIELD(RgfxPipelineReflection, "status", status);
   SIZE(RgfxRenderPipelineCreate);
+  FIELD(RgfxRenderPipelineCreate, "colors", colors);
+  SIZE(RgfxColorAttachmentDesc);
+  FIELD(RgfxColorAttachmentDesc, "pixel_format", pixel_format);
   FIELD(RgfxRenderPipelineCreate, "vertex_name_offset", vertex_name_offset);
   FIELD(RgfxRenderPipelineCreate, "vertex_library_obj_id", vertex_library_obj_id);
   FIELD(RgfxRenderPipelineCreate, "fragment_library_obj_id", fragment_library_obj_id);

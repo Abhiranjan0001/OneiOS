@@ -97,6 +97,61 @@ fn is_poster_comm(comm: &str) -> bool {
     comm == "MercuryPosterEx" || comm == "PosterBoard" || comm.contains("PosterEx")
 }
 
+/// Aegir's Calliope pass requests BGR10_XR_sRGB. The pinned translator rejects both the
+/// texture and the fragment output. Keep their packed XR layout and range, using linear XR
+/// for both sides of the pass. Only the local copy of Aegir's control messages changes.
+/// Translate before the pipeline refusal and heap size caches see the descriptors.
+fn translate_aegir_formats(selector: u32, mut messages: &mut [u8]) {
+    const XR_SRGB: u32 = 555;
+    const XR_LINEAR: u32 = 554;
+    let translate = |desc: &mut [u8], field: F| {
+        if get32(desc, field) == XR_SRGB {
+            set(desc, field, u64::from(XR_LINEAR));
+        }
+    };
+    while messages.len() >= SIZEOF_RgfxMsgHeader {
+        let ty = get32(messages, RgfxMsgHeader_type);
+        #[allow(non_upper_case_globals)] // Kext ABI selector names.
+        let size = match selector {
+            kRgfxAccelMethodSubmit => messages.len(),
+            kRgfxAccelMethodSubmitBatch => {
+                let size = get32(messages, RgfxMsgHeader_size);
+                if size == 0 || size != rgfx_submit_batch_size(ty) || size as usize > messages.len() {
+                    return; // The normal submission validator rejects a malformed batch.
+                }
+                size as usize
+            }
+            _ => return,
+        };
+        let (msg, tail) = messages.split_at_mut(size);
+        messages = tail;
+        let desc = match ty {
+            RGFX_CMD_RENDER_PIPELINE_CREATE if size >= SIZEOF_RgfxRenderPipelineCreate => {
+                let F(start, len) = RgfxRenderPipelineCreate_colors;
+                for color in msg[start..start + len].as_chunks_mut::<SIZEOF_RgfxColorAttachmentDesc>().0 {
+                    translate(color, RgfxColorAttachmentDesc_pixel_format);
+                }
+                continue;
+            }
+            RGFX_CMD_TEXTURE_VIEW if size >= SIZEOF_RgfxTextureView => {
+                translate(msg, RgfxTextureView_pixel_format);
+                continue;
+            }
+            RGFX_CMD_TEXTURE_CREATE => RgfxTextureCreate_desc,
+            RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN => RgfxHeapTextureSizeAndAlign_desc,
+            RGFX_CMD_MANAGED_TEXTURE_CREATE => RgfxManagedTextureCreate_desc,
+            RGFX_CMD_SHARED_TEXTURE_CREATE => RgfxSharedTextureCreate_desc,
+            RGFX_CMD_TEXTURE_FROM_BUFFER => RgfxTextureFromBuffer_desc,
+            RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER => RgfxLinearTextureFromBuffer_desc,
+            RGFX_CMD_TEXTURE_FROM_IOSURFACE => RgfxTextureFromIOSurface_desc,
+            _ => continue,
+        };
+        if let Some(texture) = msg.get_mut(desc.0..desc.0 + desc.1) {
+            translate(texture, RgfxTextureDescriptor_pixel_format);
+        }
+    }
+}
+
 fn is_background_gpu_comm(comm: &str) -> bool {
     matches!(comm, "iconservicesage" | "WidgetRenderer_" | "cameracaptured" | "chronod")
 }
@@ -1815,7 +1870,7 @@ impl Host {
             let mut rp = gpulink::Reply::default();
             struct_out.clear();
             let mut pass_fd: RawFd = -1;
-            let struct_in = &packet[gpulink::REQUEST_SIZE..n];
+            let struct_in = &mut packet[gpulink::REQUEST_SIZE..n];
 
             match rq.op {
                 gpulink::HELLO => {
@@ -1921,6 +1976,9 @@ impl Host {
                 }
                 gpulink::EVENT_EXPORT | gpulink::EVENT_IMPORT | gpulink::METHOD => {
                     if let Some(ref c) = client {
+                        if rq.op == gpulink::METHOD && !struct_in.is_empty() && comm_of(&c.name) == "AegirPoster" {
+                            translate_aegir_formats(rq.selector, struct_in);
+                        }
                         rp.scalars_out = rq.scalars_out;
                         rp.result = self.call(c, fd, &rq, struct_in, &mut rp, &mut struct_out);
                         if rp.result != K_IO_RETURN_SUCCESS {
@@ -5048,6 +5106,56 @@ mod tests {
         let b = r.encode();
         assert_eq!(&b[0..4], &K_RECORD_MAGIC.to_le_bytes());
         assert_eq!(u64::from_le_bytes(b[8..16].try_into().unwrap()), 4096);
+    }
+
+    #[test]
+    fn aegir_xr_matches_calliope_attachment_and_heap_and_preserves_other_fields() {
+        use crate::rgfx::bytes_mut;
+        let mut pipeline = message(RGFX_CMD_RENDER_PIPELINE_CREATE, SIZEOF_RgfxRenderPipelineCreate);
+        let colors = bytes_mut(&mut pipeline, RgfxRenderPipelineCreate_colors);
+        set(colors, RgfxColorAttachmentDesc_pixel_format, 555);
+        set(&mut colors[SIZEOF_RgfxColorAttachmentDesc..], RgfxColorAttachmentDesc_pixel_format, 550);
+        pipeline.extend_from_slice(b"calliope_star_fsh");
+        let mut expected = pipeline.clone();
+        set(bytes_mut(&mut expected, RgfxRenderPipelineCreate_colors), RgfxColorAttachmentDesc_pixel_format, 554);
+        translate_aegir_formats(kRgfxAccelMethodSubmit, &mut pipeline);
+        assert_eq!(pipeline, expected);
+
+        for (ty, desc) in [
+            (RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN, RgfxHeapTextureSizeAndAlign_desc),
+            (RGFX_CMD_TEXTURE_CREATE, RgfxTextureCreate_desc),
+            (RGFX_CMD_MANAGED_TEXTURE_CREATE, RgfxManagedTextureCreate_desc),
+            (RGFX_CMD_SHARED_TEXTURE_CREATE, RgfxSharedTextureCreate_desc),
+            (RGFX_CMD_TEXTURE_FROM_IOSURFACE, RgfxTextureFromIOSurface_desc),
+            (RGFX_CMD_TEXTURE_FROM_BUFFER, RgfxTextureFromBuffer_desc),
+            (RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER, RgfxLinearTextureFromBuffer_desc),
+        ] {
+            let mut texture = message(ty, desc.0 + desc.1);
+            set(bytes_mut(&mut texture, desc), RgfxTextureDescriptor_pixel_format, 555);
+            translate_aegir_formats(kRgfxAccelMethodSubmit, &mut texture);
+            assert_eq!(get32(bytes(&texture, desc), RgfxTextureDescriptor_pixel_format), 554);
+        }
+    }
+
+    #[test]
+    fn aegir_texture_batch_translates_create_and_view_but_never_walks_an_invalid_size() {
+        let mut batch = message(RGFX_CMD_TEXTURE_CREATE, SIZEOF_RgfxTextureCreate);
+        set(&mut batch, RgfxMsgHeader_size, SIZEOF_RgfxTextureCreate as u64);
+        set(crate::rgfx::bytes_mut(&mut batch, RgfxTextureCreate_desc), RgfxTextureDescriptor_pixel_format, 555);
+        let mut view = message(RGFX_CMD_TEXTURE_VIEW, SIZEOF_RgfxTextureView);
+        set(&mut view, RgfxMsgHeader_size, SIZEOF_RgfxTextureView as u64);
+        set(&mut view, RgfxTextureView_pixel_format, 555);
+        batch.extend_from_slice(&view);
+        for size in [0, 8, u32::MAX] {
+            let mut invalid = batch.clone();
+            set(&mut invalid, RgfxMsgHeader_size, u64::from(size));
+            let before = invalid.clone();
+            translate_aegir_formats(kRgfxAccelMethodSubmitBatch, &mut invalid);
+            assert_eq!(invalid, before);
+        }
+        translate_aegir_formats(kRgfxAccelMethodSubmitBatch, &mut batch);
+        assert_eq!(get32(bytes(&batch, RgfxTextureCreate_desc), RgfxTextureDescriptor_pixel_format), 554);
+        assert_eq!(get32(&batch[SIZEOF_RgfxTextureCreate..], RgfxTextureView_pixel_format), 554);
     }
 
     #[test]

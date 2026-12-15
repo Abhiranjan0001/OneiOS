@@ -111,7 +111,8 @@ struct Knote {
     wl_woken: bool,   // workloop sync waiter: SYNC_WAKE arrived
     p_execs: u32,     // EVFILT_PROC: the target's counters when last seen
     p_forks: u32,
-    p_pending: u32,     // EVFILT_PROC: NOTE_* bits not yet delivered
+    p_pending: u32, // EVFILT_PROC: NOTE_* bits not yet delivered
+    pressure_seen: u32,
     p_status: i32,      // its exit status
     busy: bool,         // being produced (g_lock may be dropped meanwhile)
     dying: bool,        // being dropped (g_lock may be dropped meanwhile)
@@ -141,6 +142,7 @@ impl Knote {
         p_execs: 0,
         p_forks: 0,
         p_pending: 0,
+        pressure_seen: proc::PRESSURE_NORMAL,
         p_status: 0,
         busy: false,
         dying: false,
@@ -1065,6 +1067,17 @@ fn proc_check(i: c_int) {
     activate(i);
 }
 
+// Only the latest pressure state is actionable. In particular, cancel a queued
+// warning if memory has already recovered while the watch was disabled.
+fn pressure_changed(k: &mut Knote, note: u32) -> bool {
+    if k.pressure_seen == note {
+        return false;
+    }
+    k.pressure_seen = note;
+    k.active = k.kev.fflags & note != 0;
+    k.active
+}
+
 extern "C" fn proc_main(_: *mut c_void) -> *mut c_void {
     let w = proc::events_word();
     loop {
@@ -1074,9 +1087,12 @@ extern "C" fn proc_main(_: *mut c_void) -> *mut c_void {
         let children = proc::poll_children();
         {
             kev_hold!();
+            let pressure = proc::pressure_note();
             for i in 0..st().knote_end {
                 if kn(i).used && kn(i).kev.filter == EVFILT_PROC {
                     proc_check(i);
+                } else if kn(i).used && kn(i).kev.filter == EVFILT_MEMORYSTATUS && pressure_changed(kn(i), pressure) {
+                    activate(i);
                 }
             }
         }
@@ -1368,6 +1384,11 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
                     activate(i);
                 }
             }
+            EVFILT_MEMORYSTATUS => {
+                if pressure_changed(k, proc::pressure_note()) {
+                    activate(i);
+                }
+            }
             EVFILT_PROC => {
                 let mut execs = 0u32;
                 let mut forks = 0u32;
@@ -1412,6 +1433,14 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         let k = kn(i);
         k.kev.udata = c.udata;
         k.kev.flags = (k.kev.flags & EV_EOF) | c.flags;
+        if c.filter == EVFILT_MEMORYSTATUS && k.kev.fflags != c.fflags {
+            let added = c.fflags & !k.kev.fflags;
+            k.kev.fflags = c.fflags;
+            k.active &= c.fflags & k.pressure_seen != 0;
+            if k.pressure_seen != proc::PRESSURE_NORMAL && added & k.pressure_seen != 0 {
+                activate(i);
+            }
+        }
         if c.filter == EVFILT_SOCK && k.kev.fflags != c.fflags {
             // Re-enabling a watch does not replay a FIN. A newly subscribed level may
             // already be asserted even though there is no new epoll edge.
@@ -1658,6 +1687,11 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
             g_lock.lock();
             let k = kn(i);
             k.active = more || k.activations != seen;
+        }
+        EVFILT_MEMORYSTATUS => {
+            k.active = false;
+            out.fflags = k.pressure_seen & k.kev.fflags;
+            return out.fflags != 0;
         }
         EVFILT_PROC => {
             let notes = k.p_pending;
@@ -2904,6 +2938,30 @@ pub fn dump_recent() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_edges_and_report_326_burst() {
+        let mut k = Knote::ZERO;
+        k.kev.fflags = 7;
+        let mut step = |pct| {
+            let note = proc::next_pressure(k.pressure_seen, pct);
+            pressure_changed(&mut k, note).then_some(note)
+        };
+        assert_eq!(step(22), None);
+        assert_eq!(step(15), Some(2));
+        assert_eq!(step(16), None);
+        let available = [640564, 558184, 544688, 563872, 530752, 538812, 627300, 660060];
+        let edges: Vec<_> = available.into_iter().filter_map(|kb| step(kb * 100 / 11350576)).collect();
+        assert_eq!(edges, [4]);
+        assert_eq!(step(12), None);
+        assert_eq!(step(13), Some(2));
+        assert_eq!(step(19), Some(1));
+        assert_eq!(step(20), None);
+        k.kev.fflags = 2;
+        assert!(pressure_changed(&mut k, 2));
+        assert!(!pressure_changed(&mut k, 1));
+        assert!(!k.active);
+    }
 
     #[test]
     fn timer_deadlines_use_the_requested_clock_and_reject_overflow() {
