@@ -2513,6 +2513,12 @@ The [SM-X710 workflow](../.github/workflows/tab-s9-ipados.yml) sets ONEIOS_TAB_S
 
 The Tab S9 jobs use macos-26-intel after [Apple Silicon capacity delays](https://github.com/Abhiranjan0001/OneiOS/actions/runs/49310866151) and [three Xcode 27 runner acquisition failures](https://github.com/Abhiranjan0001/OneiOS/actions/runs/49299082197). Reims and the guest helpers retain their iOS 27 deployment target. The hosted plug-in uses its existing SDK selection. The firmware pin remains iPad17,3 24A446. Manual runs can also select xcode-27 or macos-26.
 
-The X710 workflow checks the SHA-256 of the archived [24A446 hosted Metal plug-in](https://github.com/Abhiranjan0001/OneiOS/actions/runs/49265027676), its target and the inner manifest before reuse. If its inputs change or the archive expires, the [Metal workflow](../.github/workflows/metal-plugin.yml) cross-compiles iPad17,3 on Ubuntu 24.04 with LLVM 19, ld64 and [pinned iPhoneOS 27.0 SDK files](https://github.com/xybp888/iOS-SDKs/tree/e006ed40fc54e646622695c057bf430cc4babd57/iPhoneOS27.0.sdk). Only linker tools are cached. Native Reims, the guest services and the Android GPU stack build separately each time.
+The X710 workflow checks the SHA-256 of the archived [24A446 hosted Metal plug-in](https://github.com/Abhiranjan0001/OneiOS/actions/runs/49265027676), its target and the inner manifest before reuse. If its inputs change or the archive expires, the [Metal workflow](../.github/workflows/metal-plugin.yml) cross-compiles iPad17,3 on Ubuntu 24.04 with Clang 19, LLVM 22 assembler, ld64 and [pinned iPhoneOS 27.0 SDK files](https://github.com/xybp888/iOS-SDKs/tree/e006ed40fc54e646622695c057bf430cc4babd57/iPhoneOS27.0.sdk). Only linker tools are cached.
+
+For an authorized Xcode 27.1 transfer, the [Tab S9 workflow](../.github/workflows/tab-s9-ipados.yml)
+passes a short-lived GitHub asset URL and AES-256 passphrase through separate Actions secrets.
+The Linux runner verifies the AppImage from [xtool 1.24.0](https://github.com/xtool-org/xtool/releases/tag/1.24.0)
+and the decrypted XIP digest, then runs xtool sdk install --slim. The SDK stays on the runner.
+Without a transfer URL, builds use the pinned SDK mirror. Both paths check LLVM IR support before building. Native Reims, the guest services and the Android GPU stack build separately each time.
 
 When available, the [matching signed guest files](https://github.com/Abhiranjan0001/OneiOS/actions/runs/49320149675) can also be reused after comparing the builder and Reims sources and verifying both the archive digest and reims.sha256. A skipped reims job following native-input means those files were verified. The Android graphics library builds from the current patches every time.

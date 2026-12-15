@@ -151,6 +151,9 @@ jobs:
     uses: ./.github/workflows/metal-plugin.yml
     with:
       target: 'iPad17,3 24A446'
+    secrets:
+      xtool_sdk_url: ${{ secrets.TAB_S9_XTOOL_URL }}
+      xtool_sdk_key: ${{ secrets.TAB_S9_XIP_KEY }}
 
   native-input:
     if: ${{ github.event_name == 'push' || (inputs.build_runtime && inputs.build_kernel) }}

@@ -11,6 +11,11 @@
 name: metal-plugin
 on:
   workflow_call:
+    secrets:
+      xtool_sdk_url:
+        required: false
+      xtool_sdk_key:
+        required: false
     inputs:
       mac_image:
         description: Hosted Mac for the arm64e cross-build
@@ -134,10 +139,16 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/metal-llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/metal-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' | sudo tee /etc/apt/sources.list.d/metal-llvm.list
           sudo apt-get update -qq
-          sudo apt-get install -y clang-19 llvm-19 libclang-19-dev libblocksruntime-dev libbsd-dev uuid-dev patchelf \
+          sudo apt-get install -y llvm-22 clang-19 llvm-19 libclang-19-dev libblocksruntime-dev libbsd-dev uuid-dev patchelf \
             ninja-build glslang-tools glslc spirv-tools bison flex python3-venv
           echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/metal-bin"
+          ln -s /usr/bin/llvm-as-22 "$RUNNER_TEMP/metal-bin/llvm-as"
+          echo "$RUNNER_TEMP/metal-bin" >> "$GITHUB_PATH"
+          echo 'declare void @check(ptr captures(none))' | llvm-as-22 -o /dev/null
           swiftlib="$(dirname "$(realpath "$(command -v swift)")")/../lib/swift"
           if [ -f "$swiftlib/dispatch/dispatch.h" ]; then
             if [ ! -e /usr/lib/swift ]; then sudo ln -s "$(realpath "$swiftlib")" /usr/lib/swift; fi
@@ -147,8 +158,42 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/pip" install 'meson>=1.7' mako pyyaml packaging
           echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
-      - name: Fetch pinned iPhoneOS 27 headers and linker stubs
+      - name: Locate or install the xtool Darwin SDK
         if: runner.os == 'Linux'
+        id: xtool
+        env:
+          SDK_URL: ${{ secrets.xtool_sdk_url }}
+          SDK_KEY: ${{ secrets.xtool_sdk_key }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SDK_URL" ]]; then
+            echo "No active xtool transfer. Using the pinned SDK."
+            exit 0
+          fi
+          [[ "$SDK_URL" == https://release-assets.githubusercontent.com/* && -n "$SDK_KEY" ]]
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
+            https://github.com/xtool-org/xtool/releases/download/1.24.0/xtool-x86_64.AppImage -o xtool
+          echo 'dbfd9d7216f077c84c171b688c4173c37c23ca76bf7fd185d1a9ae8a53dab59f  xtool' | sha256sum -c -
+          chmod +x xtool
+          ./xtool --appimage-extract > /dev/null
+          xtool="$RUNNER_TEMP/squashfs-root/AppRun"
+          curl --proto '=https' -fsS --retry 3 "$SDK_URL" -o sdk.enc
+          printf '%s\n' "$SDK_KEY" | openssl enc -d -aes-256-ctr -pbkdf2 -iter 200000 \
+            -md sha256 -pass stdin -in sdk.enc -out Xcode.xip
+          unset SDK_KEY SDK_URL
+          echo '038ad29cc2cd87e7762aac596833943000fd3d5fb64be530e2ecdbe5449cd660  Xcode.xip' | sha256sum -c -
+          "$xtool" sdk install --slim "$RUNNER_TEMP/Xcode.xip"
+          status=$("$xtool" sdk status)
+          echo "$status"
+          root=$(sed -n 's/^ *Path: //p' <<< "$status")
+          test -n "$root"
+          sdk="$root/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk"
+          test -s "$sdk/SDKSettings.json"
+          echo "IOS_SDK=$sdk" >> "$GITHUB_ENV"
+          echo "installed=true" >> "$GITHUB_OUTPUT"
+      - name: Fetch pinned iPhoneOS 27 headers and linker stubs
+        if: runner.os == 'Linux' && steps.xtool.outputs.installed != 'true'
         run: |
           set -euo pipefail
           rev=e006ed40fc54e646622695c057bf430cc4babd57
@@ -158,12 +203,16 @@ jobs:
           git -C "$dir" sparse-checkout set --cone iPhoneOS27.0.sdk
           git -C "$dir" fetch --depth=1 --filter=blob:none origin "$rev"
           git -C "$dir" checkout --detach "$rev"
-          sdk="$dir/iPhoneOS27.0.sdk"
+          echo "IOS_SDK=$dir/iPhoneOS27.0.sdk" >> "$GITHUB_ENV"
+      - name: Validate the Linux iPad SDK
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sdk="$IOS_SDK"
           for f in usr/include/stdio.h usr/include/c++/v1/vector usr/lib/libSystem.tbd System/Library/Frameworks/Metal.framework/Headers/Metal.h; do
             test -s "$sdk/$f" || { echo "::error::Missing SDK input $f"; exit 1; }
           done
-          jq -e '.Version == "27.0"' "$sdk/SDKSettings.json"
-          echo "IOS_SDK=$sdk" >> "$GITHUB_ENV"
+          jq -e '.Version | split(".")[0] == "27"' "$sdk/SDKSettings.json"
           echo "IOS_MIN=27.0" >> "$GITHUB_ENV"
           echo "IOS_TARGET=arm64e-apple-ios27.0" >> "$GITHUB_ENV"
       - name: Cache Linux linker tools
