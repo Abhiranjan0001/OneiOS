@@ -99,6 +99,24 @@ fn enter_guest(r: &threads::GuestRegs) -> ! {
     panic!("guest code runs on aarch64 only")
 }
 
+// Process-local, unlike the shared task table. Only the first exiting thread
+// dismantles this task. Other threads must not re-enter libdispatch after a
+// blocked Mach wait wakes up on a semaphore destroyed by the exit itself.
+static EXIT_OWNER: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+pub fn stay_if_ending() {
+    let owner = EXIT_OWNER.load(Ordering::Acquire);
+    // SAFETY: gettid has no precondition. Avoid it on the normal guest trap path.
+    if owner != 0 && owner != unsafe { libc::gettid() } as u32 {
+        shm::park_for_exit();
+    }
+}
+
+pub fn owns_exit(tid: u32) -> bool {
+    EXIT_OWNER.load(Ordering::Acquire) == tid
+}
+
 fn fork_guest() -> libc::pid_t {
     // AIO submission can check a descriptor under the torch lock. Acquire
     // the queue first here too, before taking the per-driver fork locks.
@@ -112,6 +130,12 @@ fn fork_guest() -> libc::pid_t {
     hostlink::torch_before_fork();
     trap::necp_before_fork();
     let (child, saved_errno) = aio.fork();
+    if child == 0 {
+        // A sibling may have started exit between fork preparation and the
+        // host fork. Reset before any helper can take a shared lock.
+        EXIT_OWNER.store(0, Ordering::Relaxed);
+        shm::reset_after_fork();
+    }
     trap::necp_after_fork();
     hostlink::torch_after_fork(child == 0);
     torch::after_fork(child == 0);
@@ -1163,6 +1187,18 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
 
 /// The guest process is ending (exit or a fatal signal): release its kernel objects.
 pub fn on_exit(status: c_int) {
+    // SAFETY: gettid identifies the host thread initiating this process's exit.
+    let tid = unsafe { libc::gettid() } as u32;
+    if EXIT_OWNER.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        stay_if_ending();
+        return;
+    }
+    release_task(status);
+    // Drain last, after cleanup that can need process-local locks held by siblings.
+    shm::quiesce_others();
+}
+
+fn release_task(status: c_int) {
     let t = table_ptr();
     if t.is_null() {
         return;
@@ -2272,6 +2308,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
         );
     }
     // Other threads of the old image end with it (exec keeps only the calling thread).
+    stay_if_ending();
     crate::bsd_aio::exec();
     threads::kill_others();
     threads::reset_after_fork();
@@ -3219,6 +3256,86 @@ pub fn task_suspend_resume(task: c_int, suspend: bool) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_drains_nested_locks_and_parks_waiters_until_the_process_ends() {
+        // The stopping flag and blocked siblings live until exit_group. Use a
+        // separate test process so parallel tests keep their own live task.
+        const CHILD: &str = "IKERNEL_TEST_EXIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let current = std::thread::current();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", current.name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && stderr.contains("exit checked"), "{stderr} {:?}", output.status);
+            return;
+        }
+
+        // SAFETY: bound failures in this dedicated subprocess.
+        unsafe { libc::alarm(5) };
+        shm::init();
+        ipc::init(27);
+        init_first(27);
+        let sem = ipc::semaphore_create(0);
+        let (entered, ready) = std::sync::mpsc::channel();
+        let waiting = entered.clone();
+        std::thread::spawn(move || {
+            let _ = ipc::semaphore_wait_with(sem, -1, None, |word, seq, left, interrupted| {
+                waiting.send(()).unwrap();
+                shm::wait(word, seq, left, interrupted)
+            });
+            stay_if_ending();
+            panic!("semaphore waiter returned to guest during exit");
+        });
+        static OUTER: shm::Lock = shm::Lock::new();
+        static DEFERRED: AtomicU32 = AtomicU32::new(0);
+        std::thread::spawn(move || {
+            let outer = shm::Hold::new(&OUTER);
+            entered.send(()).unwrap();
+            assert!(shm::wait(&shm::DRAIN_STARTED, 0, 1_000_000_000, None));
+            // A nested arena operation must still finish, and the deferred
+            // wake must run after unlock but before the holder parks.
+            shm::free(shm::alloc(128));
+            let deferred = shm::defer_exit();
+            drop(outer);
+            shm::wake_all(&DEFERRED);
+            drop(deferred);
+            panic!("sibling resumed past the last deferred wake");
+        });
+        ready.recv().unwrap();
+        ready.recv().unwrap();
+        on_exit(42 << 8);
+        assert_eq!(OUTER.s_.load(Ordering::Acquire), 0);
+        assert_eq!(DEFERRED.load(Ordering::Acquire), 1);
+        std::thread::spawn(|| on_exit(99 << 8));
+        loop {
+            let parked = shm::PARKED.load(Ordering::Acquire);
+            if parked >= 3 {
+                break;
+            }
+            assert!(shm::wait(&shm::PARKED, parked, 1_000_000_000, None));
+        }
+        // SAFETY: all guest siblings are now parked. A real fork must
+        // clear both exit markers before the first shared lock acquisition.
+        unsafe {
+            assert_eq!((*self_ptr()).status, 42 << 8);
+            let pid = fork_guest();
+            assert!(pid >= 0);
+            if pid == 0 {
+                libc::alarm(2);
+                stay_if_ending();
+                drop(shm::Hold::new(&OUTER));
+                libc::_exit(0);
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+        }
+        eprintln!("exit checked");
+    }
 
     #[test]
     fn display_start_only_for_stock_clients_with_independent_first_launches() {

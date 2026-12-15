@@ -126,6 +126,12 @@ pub fn mach_name(n: c_int) -> &'static CStr {
 }
 
 pub fn dispatch(uc: *mut ucontext_t) {
+    proc::stay_if_ending();
+    dispatch_call(uc);
+    proc::stay_if_ending();
+}
+
+fn dispatch_call(uc: *mut ucontext_t) {
     // Probes go in once the program is past its start (dyld maps over the cache's pages).
     probe_tick();
     let mut c = Ctx { uc, th: current_thread() };

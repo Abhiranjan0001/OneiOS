@@ -2383,6 +2383,8 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
         unsafe { libc::signal(sig, libc::SIG_DFL) };
         return;
     }
+    // A second guest fault during teardown must not replace the original exit.
+    proc::stay_if_ending();
     match sig {
         libc::SIGSYS => {
             let th = current_thread();

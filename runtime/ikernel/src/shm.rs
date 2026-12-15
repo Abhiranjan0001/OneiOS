@@ -5,12 +5,13 @@
 //! into it are valid in every process. Holds the IPC tables, messages and the process
 //! table. Locks and futexes in it are process-shared.
 
+use core::cell::Cell;
 use core::ffi::{c_int, c_long, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::global::Global;
-use crate::sys::errno;
+use crate::sys::{errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 
 // Arena: a header, then memory handed out in size classes (powers of two from 32 bytes to
 // 1 MiB, each with a free list) and, above that, whole runs of pages from a bump pointer
@@ -128,6 +129,112 @@ fn futex(w: *const AtomicU32, op: c_int, val: u32, ts: *const libc::timespec) ->
     unsafe { libc::syscall(libc::SYS_futex, w, op, val, ts, ptr::null::<c_void>(), 0) }
 }
 
+// Process-local exit coordination (iDroid #2174). The count covers one entry per
+// active thread. An existing holder must still be able to allocate or release
+// shared objects under another lock while the process is shutting down.
+const STOPPING: u32 = 1 << 31;
+static ACTIVE: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+pub static DRAIN_STARTED: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+pub static PARKED: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+pub fn reset_after_fork() {
+    ACTIVE.store(0, Ordering::Relaxed);
+    DEPTH.set(0);
+}
+
+#[cold]
+pub fn park_for_exit() -> ! {
+    #[cfg(test)]
+    wake_all(&PARKED);
+    // Only this process's exit_group ends the wait. Retry on signal interruption.
+    static PARK: AtomicU32 = AtomicU32::new(0);
+    loop {
+        futex(&PARK, FUTEX_WAIT_PRIVATE, 0, ptr::null());
+    }
+}
+
+#[inline]
+fn enter_lock(tid: u32, relay: Option<&AtomicU32>) {
+    let depth = DEPTH.get();
+    if depth == 0 {
+        let old = ACTIVE.fetch_add(1, Ordering::AcqRel);
+        if old & STOPPING != 0 && !crate::proc::owns_exit(tid) {
+            // Hand a consumed wake to another process while this thread is
+            // still counted, before the exiting thread can call exit_group.
+            if let Some(word) = relay {
+                futex_wake_one(word);
+            }
+            leave_outer_lock();
+        }
+    }
+    DEPTH.set(depth + 1);
+}
+
+#[inline]
+fn leave_outer_lock() {
+    let prev = ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    if prev & STOPPING != 0 {
+        if prev & !STOPPING <= 2 {
+            futex(&ACTIVE, FUTEX_WAKE_PRIVATE, 1, ptr::null());
+        }
+        crate::proc::stay_if_ending();
+    }
+}
+
+#[inline]
+fn leave_lock() {
+    let remaining = DEPTH.get() - 1;
+    DEPTH.set(remaining);
+    if remaining == 0 {
+        leave_outer_lock();
+    }
+}
+
+/// Keep the caller's current outer lock counted across deferred post-unlock work.
+pub struct DeferredExit;
+
+pub fn defer_exit() -> DeferredExit {
+    debug_assert_ne!(DEPTH.get(), 0);
+    DEPTH.set(DEPTH.get() + 1);
+    DeferredExit
+}
+
+impl Drop for DeferredExit {
+    fn drop(&mut self) {
+        leave_lock();
+    }
+}
+
+/// The exit owner blocks new critical sections and gives sibling holders up to
+/// 50 ms to finish. A stalled process outside ours cannot prevent return to One UI.
+pub fn quiesce_others() {
+    let mut current = ACTIVE.fetch_or(STOPPING, Ordering::AcqRel) | STOPPING;
+    #[cfg(test)]
+    wake_all(&DRAIN_STARTED);
+    let own = u32::from(DEPTH.get() != 0);
+    if current & !STOPPING <= own {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let budget = std::time::Duration::from_millis(50);
+    while current & !STOPPING > own {
+        let left = budget.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        let timeout = libc::timespec { tv_sec: 0, tv_nsec: left.subsec_nanos() as c_long };
+        if futex(&ACTIVE, FUTEX_WAIT_PRIVATE, current, &timeout) < 0 && errno() == libc::ETIMEDOUT {
+            break;
+        }
+        current = ACTIVE.load(Ordering::Acquire);
+    }
+}
+
 /// A futex lock that works across processes (shared, not private, futexes). The word
 /// holds the owner's thread id: if a process dies holding the lock (SIGKILL from launchd,
 /// a crash inside the kernel), a locker that has waited a while finds the owner gone and
@@ -149,6 +256,7 @@ impl Lock {
     pub fn lock(&self) {
         // SAFETY: gettid has no precondition.
         let tid = unsafe { libc::gettid() } as u32;
+        enter_lock(tid, None);
         let mut waited = false;
         let mut looked = false;
         loop {
@@ -187,10 +295,20 @@ impl Lock {
                 }
                 v |= kWaiters;
             }
+            // Only outermost waiters hold no other shared state. Exclude them
+            // from the drain while blocked, then check exit before taking the lock.
+            let suspend = DEPTH.get() == 1 && !crate::proc::owns_exit(tid);
+            if suspend {
+                leave_lock();
+            }
             let ts = libc::timespec { tv_sec: 0, tv_nsec: kOwnerCheckNs };
             let r = futex(&self.s_, libc::FUTEX_WAIT, v, &ts);
+            let timed_out = r < 0 && errno() == libc::ETIMEDOUT;
+            if suspend {
+                enter_lock(tid, (r == 0).then_some(&self.s_));
+            }
             waited = true;
-            if r < 0 && errno() == libc::ETIMEDOUT && !thread_alive(v & kTid) {
+            if timed_out && !thread_alive(v & kTid) {
                 // The owner died holding it (SIGKILL from launchd, a crash inside the kernel):
                 // whoever replaces the dead owner's word has the lock.
                 if self.s_.compare_exchange(v, tid | kWaiters, Ordering::Acquire, Ordering::Relaxed).is_ok() {
@@ -206,6 +324,7 @@ impl Lock {
         if (v & kWaiters) != 0 {
             futex(&self.s_, libc::FUTEX_WAKE, 1, ptr::null());
         }
+        leave_lock();
     }
 }
 

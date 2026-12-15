@@ -604,6 +604,9 @@ impl IpcHold {
 
 impl Drop for IpcHold {
     fn drop(&mut self) {
+        // A sibling's exit must not park this thread between unlock and
+        // delivery of the deferred futex wakes and handle releases.
+        let _deferred = shm::defer_exit();
         G_IN_HOLD.with(|b| b.set(false));
         let mut batch = WakeBatch::new();
         G_WAKES.with(|c| {
