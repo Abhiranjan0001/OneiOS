@@ -1361,7 +1361,12 @@ Five-second samples can miss short peaks. A steady display can repeat
 the same content. Verify real transitions separately using the UTC
 capture time and the guest's display-layout timeline. The offline
 command counts complete cycles across the entire supplied log, including
-earlier activity. Missing layout events leave success unverified.
+earlier activity. Some logs omit layout changes after the first Home event.
+The separate Control Center count requires SpringBoard's accessibility
+overlay to appear, the opening and closing animations to complete in order,
+then the same overlay to disappear. An interrupted animation cancels the
+sequence. The counts can describe the same gestures, so never add them.
+App round trips still require main-display layouts.
 
 The separate count of distinct `still in flight after 50 ms` warnings covers the whole
 gesture capture. These rate-limited warnings concern the present reply. Zero warnings

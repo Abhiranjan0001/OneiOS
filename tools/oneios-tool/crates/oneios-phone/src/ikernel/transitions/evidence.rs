@@ -17,6 +17,8 @@ enum Layout {
     ControlCenter(Surface),
     Returning(String),
     Animation(&'static str),
+    OverlayAppeared,
+    OverlayDismissed,
     Other,
 }
 
@@ -92,7 +94,14 @@ fn observation(buf: &[u8]) -> Option<(String, Layout)> {
         Some("fromState=dismissing, toState=presenting") => Layout::Animation("closing interrupted"),
         Some("fromState=presenting, toState=presented") => Layout::Animation("opening completed"),
         Some("fromState=dismissing, toState=dismissed") => Layout::Animation("closing completed"),
-        _ => layout(line)?,
+        _ => match line
+            .trim_end()
+            .split_once("[com.apple.Accessibility:AXSpringboardServer] AXOverlayMonitor: com.apple.control-center ")
+        {
+            Some((_, "APPEARED — firing AXSpringBoardActionType 16")) => Layout::OverlayAppeared,
+            Some((_, "DISMISSED — firing AXSpringBoardActionType 16")) => Layout::OverlayDismissed,
+            _ => layout(line)?,
+        },
     };
     let stamp = line.get(..26)?;
     let valid =
@@ -115,7 +124,10 @@ fn timeline(mut log: impl BufRead) -> Result<Vec<(String, Layout)>> {
         buf.clear();
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
-    rows.dedup_by(|a, b| a.1 == b.1 && (!matches!(a.1, Layout::Animation(_)) || a.0 == b.0));
+    rows.dedup_by(|a, b| {
+        a.1 == b.1
+            && (!matches!(a.1, Layout::Animation(_) | Layout::OverlayAppeared | Layout::OverlayDismissed) || a.0 == b.0)
+    });
     Ok(rows)
 }
 
@@ -139,6 +151,28 @@ fn cycles(events: &[(String, Layout)]) -> (usize, usize) {
     (apps, cc)
 }
 
+// Some 24B156 traces only contain the initial Home layout. Count an independent
+// visibility and animation sequence, never add it to the layout count.
+fn overlay_cycles(events: &[(String, Layout)]) -> usize {
+    use Layout::{Animation, Other, OverlayAppeared, OverlayDismissed};
+    let mut count = 0;
+    let mut step = 0;
+    for (_, event) in events {
+        step = match (step, event) {
+            (_, OverlayAppeared) => 1,
+            (1, Animation("opening completed")) => 2,
+            (2, Animation("closing completed")) => 3,
+            (3, OverlayDismissed) => {
+                count += 1;
+                0
+            }
+            (_, Animation(_) | OverlayDismissed | Other) => 0,
+            _ => step,
+        };
+    }
+    count
+}
+
 pub(in crate::ikernel) fn report(path: &Path) -> Result<()> {
     let file = if path.is_dir() { path.join("ioslog.txt") } else { path.to_path_buf() };
     let log = std::fs::File::open(&file).with_context(|| format!("reading {}", file.display()))?;
@@ -146,15 +180,19 @@ pub(in crate::ikernel) fn report(path: &Path) -> Result<()> {
     for (stamp, event) in &events {
         println!("{stamp}Z  {event:?}");
     }
-    events.retain(|(_, event)| !matches!(event, Layout::Animation(_)));
+    let overlays = overlay_cycles(&events);
+    events.retain(|(_, event)| {
+        !matches!(event, Layout::Animation(_) | Layout::OverlayAppeared | Layout::OverlayDismissed)
+    });
     events.dedup_by(|a, b| a.1 == b.1);
     let (apps, cc) = cycles(&events);
     println!(
         "Guest layout evidence across the entire log (UTC) — Home → app → Home {apps}, Control Center open → return {cc}"
     );
-    println!("Compare timestamps and bundle IDs to the run. Layout changes cannot prove animation completion or FPS.");
-    if apps == 0 && cc == 0 {
-        anyhow::bail!("no complete transition cycles verified by guest main-display layouts");
+    println!("Control Center visibility with both animations completed: {overlays} (can overlap layout cycles).");
+    println!("Compare timestamps and bundle IDs to the run. Guest events do not measure FPS.");
+    if apps == 0 && cc == 0 && overlays == 0 {
+        anyhow::bail!("no complete guest transition cycles verified");
     }
     Ok(())
 }
@@ -178,6 +216,27 @@ mod tests {
     fn reversal_is_not_a_completed_presentation() {
         let line = b"2026-12-15 07:54:07.312483Z ?[28] Default [com.apple.ControlCenter:UserInterface] Transitioning presentation state: fromState=presenting, toState=dismissing\n";
         assert_eq!(observation(line).unwrap().1, Layout::Animation("opening interrupted"));
+    }
+
+    #[test]
+    fn overlay_requires_both_visibility_edges_and_uninterrupted_animations() {
+        let visibility = "[com.apple.Accessibility:AXSpringboardServer] AXOverlayMonitor: com.apple.control-center";
+        let state = "[com.apple.ControlCenter:UserInterface] Transitioning presentation state:";
+        let line = |sec, text| format!("2026-01-02 03:04:{sec:02}.000000Z ?[28] Default {text}\n");
+        let show = line(1, format!("{visibility} APPEARED — firing AXSpringBoardActionType 16"));
+        let open = line(2, format!("{state} fromState=presenting, toState=presented"));
+        let back = line(3, format!("{state} fromState=presenting, toState=dismissing"));
+        let close = line(4, format!("{state} fromState=dismissing, toState=dismissed"));
+        let hide = line(5, format!("{visibility} DISMISSED — firing AXSpringBoardActionType 16"));
+        let count = |s: String| overlay_cycles(&timeline(s.as_bytes()).unwrap());
+        assert_eq!(count(format!("{open}{show}{close}{hide}{hide}")), 1);
+        assert_eq!(count(format!("{show}{open}{back}{close}{hide}")), 0);
+        assert_eq!(count(format!("{show}{close}{hide}")), 0);
+        assert_eq!(count(format!("{show}{open}{close}")), 0);
+        assert_eq!(
+            count(format!("{show}{open}{close}{hide}").replace("com.apple.control-center", "com.apple.other")),
+            0
+        );
     }
 
     #[test]

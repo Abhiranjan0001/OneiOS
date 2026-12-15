@@ -3235,6 +3235,26 @@ the next gesture. This leaves visible blur correctness, sustained
 120 FPS and cool operation unverified. One UI returned in place with
 SELinux enforcing and the original runtime hashes matched.
 
+#### S24 Ultra release check on 15 December 2026
+
+The [0.1.92 package](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.92)
+ran through the OneOS switch on an SM-S928B with 24B156. The guest log
+recorded Home, two Control Center appearances, two completed openings,
+two completed closings and two dismissals. Only the initial Home layout
+was present. The offline evidence command reports visibility and animation
+sequences separately so they can be checked without double-counting a
+layout event. The earlier fast run still yields nine app layout cycles
+and six Control Center layout cycles, with two fully corroborated
+Control Center animations.
+
+With two-second gesture spacing the release averaged 100.00 KMS commits/s
+opening and 95.00 closing. The longest interval was 83.334 ms. The two
+gesture-window samples measured 33.3 °C case and 93.9–94.6 °C SoC. During
+the full capture the case reached 35.7 °C and the SoC reached 95.4 °C,
+triggering the heavy thermal state. This short run does not establish
+sustained 120 FPS or a speed benefit from an individual change. One UI
+returned in place with SELinux enforcing after 75 seconds.
+
 #### Reims display submission on the S24 Ultra
 
 Native Reims overlay 0003 lets the Android window queue a read after
