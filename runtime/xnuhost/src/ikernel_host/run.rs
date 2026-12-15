@@ -525,6 +525,9 @@ fn run_children(
         });
         if bridge.is_s24_ultra() && gpu_driver.is_some() {
             gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
+            if s.swap_pacing && !gpu_env.iter().any(|e| e.starts_with("IKERNEL_QUEUE_DISPLAY=")) {
+                gpu_env.push("IKERNEL_QUEUE_DISPLAY=1".into());
+            }
         }
         if bridge.is_s24_ultra()
             && gpu_driver.is_some()

@@ -3182,6 +3182,12 @@ submission. An explicit setting takes precedence over the inherited
 `IKERNEL_SWAP_PACING` value. The [native runtime](native-runtime.md)
 describes the timeout and counters.
 
+With pacing enabled on that path, xnuhost also sets
+`IKERNEL_QUEUE_DISPLAY=1` in the GPU host unless inherited. Set
+`IKERNEL_QUEUE_DISPLAY=0` in the supervisor environment to keep pacing
+and wait for GPU completion before every window read. Without an
+environment override, `ikernel-swap-pacing=0` disables both changes.
+
 During continuous contact with a confirmed interactive GPU floor, the
 native KGSL watchdog skips redundant `touch_wake` writes when both input
 and scanout were seen within 25 ms. It still checks the thermal floor at

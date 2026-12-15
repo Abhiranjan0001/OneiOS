@@ -3219,3 +3219,24 @@ completed dismissals, with all eight rapid openings interrupted by
 the next gesture. This leaves visible blur correctness, sustained
 120 FPS and cool operation unverified. One UI returned in place with
 SELinux enforcing and the original runtime hashes matched.
+
+#### Reims display submission on the S24 Ultra
+
+Native Reims overlay 0003 lets the Android window queue a read after
+Vulkan accepts the exact GPU writer on the shared queue. It tracks
+queue and sequence together, drops records on completion or reset,
+and leaves guest completion and surface retirement unchanged. CPU and
+video sources, pending fills and missing submission notifications keep
+the completion wait. See the [supervisor overrides](booter.md#native-direct-scanout-on-sm-s928).
+
+Motion-q added this change to [swap pacing](https://github.com/akshaynexus/OneiOS/commit/a9f8cc6d31b418be5ce81f09f2f05ef902507b0a)
+on SM-S928B, 24B156. Both sets of four rapid app round trips completed.
+KMS launch / Home averaged 89.58 / 112.92 FPS and 102.08 / 112.92 FPS.
+Rapid Control Center open / close averaged 110.42 / 103.75 FPS and
+111.25 / 102.92 FPS. The spaced pairs completed. Rapid gestures
+interrupted openings and two dismissals. The worst launch gap was
+123.467 ms. Rapid samples reached 39.3 °C case and 87.2 °C SoC.
+The owner preferred this build in use. The measurements do not establish
+a consistent gain over pacing alone, sustained 120 FPS or blur correctness.
+One UI and the original files were restored. All 40 runtime hashes matched
+on rebuild and 41 Reims presentation tests passed serially.
