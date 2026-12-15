@@ -742,11 +742,8 @@ mod tests {
         assert!(env_turnip.contains(&format!("TU_DEBUG={DEFAULT_TURNIP_TU_DEBUG}")));
         assert!(env_turnip.contains(&"ONEIOS_NATIVE_FP16=1".to_owned()));
 
-        let base_override = vec![
-            "PATH=/system/bin".to_owned(),
-            "TU_DEBUG=sysmem,nocb".to_owned(),
-            "ONEIOS_NATIVE_FP16=0".to_owned(),
-        ];
+        let base_override =
+            vec!["PATH=/system/bin".to_owned(), "TU_DEBUG=sysmem,nocb".to_owned(), "ONEIOS_NATIVE_FP16=0".to_owned()];
         let env_override = gpu_host_env(&base_override, "/data/runtime", true, &|_| false);
         let tu_entries: Vec<&str> =
             env_override.iter().filter(|e| e.starts_with("TU_DEBUG=")).map(String::as_str).collect();
