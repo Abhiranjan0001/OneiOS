@@ -1312,6 +1312,7 @@ mod tests {
                 "0005-bound-nir-copy-alias-scans.patch",
                 "0006-bound-hinted-loop-expansion.patch",
                 "0007-android-gralloc-imapper5.patch",
+                "0008-bound-ir3-indirect-loop-expansion.patch",
             ]
         );
         for (patch, marker) in patches.iter().zip([
@@ -1322,6 +1323,7 @@ mod tests {
             "util_dynarray_num_elements(copies_array, struct copy_entry) >= 128",
             "(uint64_t)info->instr_cost * trips <= 2048",
             "S26_IMAPPER5: verified",
+            "compiler->nir_options.max_force_unroll_cost = 2048",
         ]) {
             let body = fs::read_to_string(patch).unwrap();
             assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());
