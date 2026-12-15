@@ -1882,6 +1882,24 @@ fn parse_container_extension_token(tok: &[u8]) -> Option<&CStr> {
     CStr::from_bytes_with_nul(&tok[OFF..]).ok()
 }
 
+fn qos_max_parallelism(qos: u64, flags: u64, reserved: u64) -> Sys {
+    const LOGICAL: u64 = 1;
+    const REALTIME: u64 = 2;
+    const CLUSTER_SHARED: u64 = 4;
+    if reserved != 0 || flags & !(LOGICAL | REALTIME | CLUSTER_SHARED) != 0 {
+        return Sys::fail(d::EINVAL_);
+    }
+    if flags & CLUSTER_SHARED != 0 {
+        return Sys::fail(d::ENOTSUP_);
+    }
+    if flags & REALTIME != 0 && qos != 0 || flags & REALTIME == 0 && !(1..=6).contains(&qos) {
+        return Sys::fail(d::EINVAL_);
+    }
+    // OneiOS exposes one performance level, with all cores available at
+    // each QoS. Keep workgroup sizes consistent with hw.perflevel0.*.
+    Sys::ok(bsd_sysctl::ncpu() as u64)
+}
+
 pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
     match num {
         crate::carplay::VT_BRIDGE_SYSCALL => {
@@ -2667,6 +2685,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_bsdthread_terminate => threads::bsdthread_terminate(c, a),
         B_workq_open => Sys::ok(0),
         B_workq_kernreturn => threads::workq_kernreturn(c, a),
+        B_bsdthread_ctl if a[0] == 0x800 => qos_max_parallelism(a[1], a[2], a[3]),
         B_bsdthread_ctl => {
             // BSDTHREAD_CTL_SET_SELF (0x100) / BSDTHREAD_CTL_SET_QOS (0x10): sync Linux nice tier to Darwin QoS.
             let cmd = a[0];
@@ -2878,6 +2897,21 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_workgroups_and_qos_agree_with_the_advertised_cpu_count() {
+        let cores = Sys::ok(bsd_sysctl::ncpu() as u64);
+        for logical in 0..=1 {
+            assert_eq!(qos_max_parallelism(0, 2 | logical, 0), cores);
+            for qos in 1..=6 {
+                assert_eq!(qos_max_parallelism(qos, logical, 0), cores);
+            }
+        }
+        for (qos, flags, reserved) in [(0, 0, 0), (7, 0, 0), (1, 2, 0), (1, 8, 0), (1, 1, 1)] {
+            assert_eq!(qos_max_parallelism(qos, flags, reserved), Sys::fail(d::EINVAL_));
+        }
+        assert_eq!(qos_max_parallelism(1, 4, 0), Sys::fail(d::ENOTSUP_));
+    }
 
     #[test]
     fn termios_round_trip() {
