@@ -135,6 +135,10 @@ fn replace_once(src: &str, needle: &str, replacement: &str, label: &str) -> Resu
 ///    multi-lens stream creation (Wide, Front, Ultrawide, Telephoto), and full camera control (`SetProperty` ->
 ///    extended `[opcode >= 0x10, len, payload]` packets over `camera.sock` for AF/AE/Bias/ISO/Duration/Zoom/Flash/Torch).
 pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
+    // #722 added a third stream device. The OneiOS host selects all rear
+    // lenses on its existing back stream with ONEIOS_OP_SELECT_ROLE. Keep
+    // the two-device --src layout as well as the current port-aware one.
+    let multiport = source.contains("  CFStringRef unique;");
     let mut out = replace_once(
         source,
         "#import <Foundation/Foundation.h>",
@@ -182,7 +186,17 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
     )?;
     out = replace_once(
         &out,
-        "  bool front;\n  int control; /* fd + 1 while active, zero-initialized by Core Media */",
+        if multiport {
+            concat!(
+                "  bool front;\n",
+                "  /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front),\n",
+                "     the Fig port type and the profile's uniqueName (fwprep's iDroidStream, iDroidPortType). */\n",
+                "  const char *device;\n  CFStringRef port;\n  CFStringRef unique;\n",
+                "  int control; /* fd + 1 while active, zero-initialized by Core Media */"
+            )
+        } else {
+            "  bool front;\n  int control; /* fd + 1 while active, zero-initialized by Core Media */"
+        },
         concat!(
             "  bool front;\n",
             "  uint8_t role;\n",
@@ -673,16 +687,16 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
     )?;
     out = replace_once(
         &out,
+        if multiport {
+            "    @\"PortType\" : (NSString *)state->port,\n    @\"UniqueID\" : (NSString *)state->unique\n  };"
+        } else {
+            concat!(
+                "    @\"PortType\" : state->front ? @\"PortTypeFront\" : @\"PortTypeBack\",\n",
+                "    @\"UniqueID\" : state->front ? @\"Front Camera\" : @\"Back Camera\"\n",
+                "  };"
+            )
+        },
         concat!(
-            "    @\"SupportedColorSpaces\" : @[ @0 ],\n",
-            "    @\"FormatIndex\" : @0,\n",
-            "    @\"PortType\" : state->front ? @\"PortTypeFront\" : @\"PortTypeBack\",\n",
-            "    @\"UniqueID\" : state->front ? @\"Front Camera\" : @\"Back Camera\"\n",
-            "  };"
-        ),
-        concat!(
-            "    @\"SupportedColorSpaces\" : @[ @0 ],\n",
-            "    @\"FormatIndex\" : @0,\n",
             "    @\"PortType\" : state->portType ?: (state->front ? @\"PortTypeFront\" : @\"PortTypeBack\"),\n",
             "    @\"UniqueID\" : state->uniqueID ?: (state->front ? @\"Front Camera\" : @\"Back Camera\"),\n",
             "    @\"ModelID\" : state->uniqueID ?: (state->front ? @\"Front Camera\" : @\"Back Camera\"),\n",
@@ -778,9 +792,26 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         ),
         "set() controls and TorchLevel",
     )?;
+    if multiport {
+        out = replace_once(
+            &out,
+            "  CFStringRef port = state->port;\n  const char *device = state->device;",
+            concat!(
+                "  CFStringRef port = (CFStringRef)state->portType;\n",
+                "  const char *device = state->front ? \"/dev/idroid-camera-front-stream\" : \"/dev/idroid-camera-stream\";"
+            ),
+            "start_stream OneiOS device",
+        )?;
+    }
+    let port_expr = if multiport { "(NSString *)port" } else { "front ? @\"PortTypeFront\" : @\"PortTypeBack\"" };
+    let meta_port = if multiport {
+        "(NSString *)port"
+    } else {
+        "state->portType ?: (front ? @\"PortTypeFront\" : @\"PortTypeBack\")"
+    };
     out = replace_once(
         &out,
-        concat!(
+        &concat!(
             "    int64_t first = 0;\n",
             "    CMTime base = kCMTimeInvalid;\n",
             "    while (buf) {\n",
@@ -817,7 +848,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "                                kCVImageBufferYCbCrMatrix_ITU_R_601_4,\n",
             "                                kCVAttachmentMode_ShouldPropagate);\n",
             "          CVBufferSetAttachment(pixel, CFSTR(\"MetadataDictionary\"),\n",
-            "                                (CFTypeRef) @{@\"PortType\" : front ? @\"PortTypeFront\" : @\"PortTypeBack\"},\n",
+            "                                (CFTypeRef) @{@\"PortType\" : $PORT},\n",
             "                                kCVAttachmentMode_ShouldPropagate);\n",
             "          emit(pixel, pts);\n",
             "          if (output == outputs.firstObject)\n",
@@ -826,8 +857,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "        }\n",
             "      }\n",
             "    }"
-        ),
-        concat!(
+        ).replace("$PORT", port_expr),
+        &concat!(
             "    static dispatch_queue_t stillQueue = NULL;\n",
             "    static dispatch_once_t stillQueueOnce;\n",
             "    dispatch_once(&stillQueueOnce, ^{\n",
@@ -884,7 +915,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          CVBufferSetAttachment(pixel, kCVImageBufferTransferFunctionKey,\n",
             "                                kCVImageBufferTransferFunction_ITU_R_709_2,\n",
             "                                kCVAttachmentMode_ShouldPropagate);\n",
-            "          NSString *metaPort = state->portType ?: (front ? @\"PortTypeFront\" : @\"PortTypeBack\");\n",
+            "          NSString *metaPort = $PORT;\n",
             "          CVBufferSetAttachment(pixel, CFSTR(\"MetadataDictionary\"),\n",
             "                                (CFTypeRef) @{\n",
             "                                  @\"PortType\" : metaPort,\n",
@@ -911,18 +942,12 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "        }\n",
             "      }\n",
             "    }"
-        ),
+        ).replace("$PORT", meta_port),
         "pump monotonic PTS, still queue, and MetadataDictionary",
     )?;
     out = replace_once(
         &out,
         concat!(
-            "  bool front = state->front;\n",
-            "  uint64_t expectedSession = state->session;\n",
-            "  pthread_mutex_unlock(&state->lock);\n",
-            "\n",
-            "  int fd = open(front ? \"/dev/idroid-camera-front-stream\" : \"/dev/idroid-camera-stream\",\n",
-            "                O_RDWR | O_CLOEXEC);\n",
             "  if (fd < 0) {\n",
             "    perror(\"camera-provider open\");\n",
             "    return -12780;\n",
@@ -934,12 +959,6 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  }"
         ),
         concat!(
-            "  bool front = state->front;\n",
-            "  uint64_t expectedSession = state->session;\n",
-            "  pthread_mutex_unlock(&state->lock);\n",
-            "\n",
-            "  int fd = open(front ? \"/dev/idroid-camera-front-stream\" : \"/dev/idroid-camera-stream\",\n",
-            "                O_RDWR | O_CLOEXEC);\n",
             "  if (fd < 0) {\n",
             "    perror(\"camera-provider open\");\n",
             "    return -12780;\n",
@@ -1000,7 +1019,16 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
     )?;
     out = replace_once(
         &out,
-        "  [state->properties release];\n  state->properties = nil;",
+        if multiport {
+            concat!(
+                "  [state->properties release];\n  state->properties = nil;\n",
+                "  if (state->port) CFRelease(state->port);\n",
+                "  if (state->unique) CFRelease(state->unique);\n",
+                "  state->port = state->unique = NULL;"
+            )
+        } else {
+            "  [state->properties release];\n  state->properties = nil;"
+        },
         concat!(
             "  [state->properties release];\n",
             "  state->properties = nil;\n",
@@ -1252,39 +1280,19 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         ),
         "device_copy and SupportedSynchronizedStreamsGroups",
     )?;
+    // Both provider layouts build the stream list from the D27 profile. Replace
+    // that complete loop so Go fwprep's device IDs cannot override V54 roles.
+    let create = "int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,\n";
+    let end = "    [streams addObject:(id)stream];\n    CFRelease(stream);\n  }";
+    let (_, body) = source.split_once(create).ok_or("missing ISPCaptureDeviceCreate")?;
+    let (body, _) = body.split_once(end).ok_or("missing ISPCaptureDeviceCreate stream list")?;
+    let selector = if multiport { "device[@\"iDroidStream\"]" } else { "BOOL front = [name isEqualToString:" };
+    if !body.contains("CMCapture.framework/D27/AVCaptureSession.plist") || !body.contains(selector) {
+        return Err("unexpected ISPCaptureDeviceCreate camera profile".into());
+    }
     out = replace_once(
         &out,
-        concat!(
-            "int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,\n",
-            "                           CFTypeRef *out) {\n",
-            "  (void)deviceID;\n",
-            "  NSDictionary *profile = [NSDictionary dictionaryWithContentsOfFile:\n",
-            "      @\"/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist\"];\n",
-            "  NSMutableArray *streams = [NSMutableArray array];\n",
-            "  NSArray *devices = profile[@\"AVCaptureDevices\"];\n",
-            "  for (NSDictionary *device in devices) {\n",
-            "    NSString *name = device[@\"uniqueName\"];\n",
-            "    BOOL front = [name isEqualToString:@\"Front Camera\"];\n",
-            "    if (!front && ![name isEqualToString:@\"Back Camera\"]) continue;\n",
-            "    NSDictionary *formats = device[@\"MultiStream\"][@\"FigCaptureStreamFormats\"];\n",
-            "    // Prepared profiles have one physical stream format per wide-angle lens.\n",
-            "    NSDictionary *format = formats.count == 1 ? [formats allValues].firstObject : nil;\n",
-            "    if (!format) continue;\n",
-            "    CFTypeRef stream = NULL;\n",
-            "    int err = CMDerivedObjectCreate(alloc, &stream_table, FigCaptureStreamGetClassID(), &stream);\n",
-            "    if (err) return err;\n",
-            "    struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);\n",
-            "    pthread_mutex_init(&state->lock, NULL);\n",
-            "    pthread_cond_init(&state->done, NULL);\n",
-            "    state->lockInit = true;\n",
-            "    state->width = [format[@\"SensorWidth\"] intValue];\n",
-            "    state->height = [format[@\"SensorHeight\"] intValue];\n",
-            "    state->front = front;\n",
-            "    state->properties = [device[@\"iDroidLensProperties\"] mutableCopy];\n",
-            "    [streams addObject:(id)stream];\n",
-            "    CFRelease(stream);\n",
-            "  }"
-        ),
+        &format!("{create}{body}{end}"),
         concat!(
             "static void oneios_ret_void(id self, SEL _cmd) {\n",
             "  (void)self;\n",
@@ -3903,9 +3911,10 @@ int main(void) {
     fn patch_camera_provider_adds_boot_prewarm_hooks_v3_table_multilens_and_controls() {
         // Test against the real upstream idroid/guest/camera/provider.m if present in the repo checkout,
         // otherwise fall back to the test fixture.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
         let real_candidates = [
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../out/ref/idroid/guest/camera/provider.m"),
-            Path::new("/home/akshay/Documents/GitHub/OneiOS/out/ref/idroid/guest/camera/provider.m").to_path_buf(),
+            root.join("external/ikernel-oneios/guest/camera/provider.m"),
+            root.join("out/ref/idroid/guest/camera/provider.m"),
         ];
         let raw = if let Some(path) = real_candidates.into_iter().find(|p| p.is_file()) {
             fs::read_to_string(&path).unwrap()
@@ -3919,6 +3928,12 @@ int main(void) {
         };
 
         let patched = patch_camera_provider(&raw).expect("patch_camera_provider must succeed");
+        assert!(!patched.contains("/dev/idroid-camera-ultrawide-stream"));
+        assert!(patched.contains("/dev/idroid-camera-front-stream"));
+        assert!(patched.contains("/dev/idroid-camera-stream"));
+        if raw.contains("VideoMaxIntegrationTime") {
+            assert!(patched.contains("VideoMaxIntegrationTime"));
+        }
         // Boot 39 failed on the first Back stream, before the group received a port map.
         let stream = patched.split_once("static int stream_copy(").unwrap().1;
         let (read, write) = stream.split_once("static int set(").unwrap();
