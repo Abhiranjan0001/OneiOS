@@ -1963,7 +1963,7 @@ static int gSpeaker = -1;"#,
     )?;
     let source = replace_once(
         &source,
-        "if (gSpeaker >= 0) write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);",
+        "write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);",
         "speaker_record(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);",
         "speaker WriteMix",
     )?;
