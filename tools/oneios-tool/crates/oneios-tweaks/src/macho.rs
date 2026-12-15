@@ -9,6 +9,7 @@ const FAT_MAGIC_64: u32 = 0xCAFE_BABF;
 const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 const LC_CODE_SIGNATURE: u32 = 0x1D;
 const LC_BUILD_VERSION: u32 = 0x32;
+const LC_VERSION_MIN_IPHONEOS: u32 = 0x29;
 const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xFADE_0CC0;
 const CSMAGIC_CODEDIRECTORY: u32 = 0xFADE_0C02;
 const CS_ADHOC: u32 = 0x2;
@@ -151,6 +152,12 @@ fn describe_slice(data: &[u8]) -> Result<Slice, String> {
         } else if cmd == LC_BUILD_VERSION {
             let (p, m) = (le32(data, at + 8)?, le32(data, at + 12)?);
             platform = Some(platform_name(p));
+            minos = Some(format!("{}.{}", m >> 16, (m >> 8) & 0xFF));
+        } else if cmd == LC_VERSION_MIN_IPHONEOS {
+            // LC_VERSION_MIN_IPHONEOS (0x29): the older form of LC_BUILD_VERSION for iOS.
+            // Its version word is at offset 8, encoded the same way; the platform is iOS.
+            let m = le32(data, at + 8)?;
+            platform = Some("ios".into());
             minos = Some(format!("{}.{}", m >> 16, (m >> 8) & 0xFF));
         }
         at += size;
