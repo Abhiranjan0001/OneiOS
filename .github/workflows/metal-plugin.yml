@@ -215,10 +215,33 @@ jobs:
           jq -e '.Version | split(".")[0] == "27"' "$sdk/SDKSettings.json"
           echo "IOS_MIN=27.0" >> "$GITHUB_ENV"
           echo "IOS_TARGET=arm64e-apple-ios27.0" >> "$GITHUB_ENV"
+      - name: Check the SDK logging macros with the Metal compiler flags
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          # Apple uses stack_protector_ignore in os_log. Keep stack protection and
+          # report unsupported attributes as warnings only for Metal Objective-C++.
+          cat > "$RUNNER_TEMP/log.mm" <<'EOF'
+          #include <os/log.h>
+          void check() { os_log(OS_LOG_DEFAULT, "Metal"); }
+          EOF
+          flags=(-O2 -Wall -Wextra -target "$IOS_TARGET" -isysroot "$IOS_SDK" -std=c++17 -fobjc-arc -Werror -fstack-protector-strong -fsyntax-only "$RUNNER_TEMP/log.mm")
+          if ! clang++ "${flags[@]}" 2>"$RUNNER_TEMP/log.err"; then
+            grep -q "unknown attribute 'stack_protector_ignore'" "$RUNNER_TEMP/log.err" || { cat "$RUNNER_TEMP/log.err"; exit 1; }
+            mkdir "$RUNNER_TEMP/metal-cc"
+            ln -s "$(command -v clang)" "$RUNNER_TEMP/metal-cc/clang"
+            cat > "$RUNNER_TEMP/metal-cc/clang++" <<'EOF'
+          #!/bin/bash
+          exec clang++ "$@" -Wno-error=unknown-attributes
+          EOF
+            chmod +x "$RUNNER_TEMP/metal-cc/clang++"
+            "$RUNNER_TEMP/metal-cc/clang++" "${flags[@]}"
+            echo "IOS_CLANG=$RUNNER_TEMP/metal-cc/clang" >> "$GITHUB_ENV"
+          fi
       - name: Cache Linux linker tools
         if: runner.os == 'Linux'
         id: metal-linker
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             out/ios-toolchain/cctools
@@ -227,6 +250,14 @@ jobs:
       - name: Build ld64 with TAPI support
         if: runner.os == 'Linux' && steps.metal-linker.outputs.cache-hit != 'true'
         run: bash scripts/setup/ios-toolchain.sh --ld
+      - name: Save the Linux linker before building the guest
+        if: runner.os == 'Linux' && steps.metal-linker.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            out/ios-toolchain/cctools
+            out/ios-toolchain/lib
+          key: ipad-metal-ubuntu24-llvm19-v1-${{ hashFiles('scripts/setup/ios-toolchain.sh', 'kernel/pins.sh') }}
       - name: Xcode with the iPhoneOS SDK
         if: runner.os == 'macOS'
         timeout-minutes: 5

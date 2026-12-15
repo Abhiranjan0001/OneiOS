@@ -2519,6 +2519,6 @@ For an authorized Xcode 27.1 transfer, the [Tab S9 workflow](../.github/workflow
 passes a short-lived GitHub asset URL and AES-256 passphrase through separate Actions secrets.
 The Linux runner verifies the AppImage from [xtool 1.24.0](https://github.com/xtool-org/xtool/releases/tag/1.24.0)
 and the decrypted XIP digest, then runs xtool sdk install --slim. The SDK stays on the runner.
-Without a transfer URL, builds use the pinned SDK mirror. Both paths check LLVM IR support before building. Native Reims, the guest services and the Android GPU stack build separately each time.
+Without a transfer URL, builds use the pinned SDK mirror. Both paths check LLVM IR and compile an os_log example before building. When Clang rejects Apple's stack_protector_ignore attribute, the Metal C++ driver keeps unknown attributes as warnings with stack protection enabled. Native Reims, the guest services and the Android GPU stack build separately each time.
 
 When available, the [matching signed guest files](https://github.com/Abhiranjan0001/OneiOS/actions/runs/49320149675) can also be reused after comparing the builder and Reims sources and verifying both the archive digest and reims.sha256. A skipped reims job following native-input means those files were verified. The Android graphics library builds from the current patches every time.
