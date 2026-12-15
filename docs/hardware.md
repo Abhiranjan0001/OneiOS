@@ -5950,3 +5950,7 @@ apart. The native brightness worker now coalesces instantaneous nonzero linear
 levels on an active AOD-capable panel for up to 8 ms. The regression replays
 that pair and checks for a single panel write. Power and thermal caps remain
 immediate. Sixteen bridge and four native brightness tests passed.
+
+### SM-X710 iKernel camera trial
+
+The optional J820 trial uses the native ISP provider with the host camera socket. See the [installation, rollback and hardware checks](tab-s9.md#native-camera-trial-on-09913-tabs9ikernel). The [previous runtime](https://github.com/Abhiranjan0001/OneiOS/commit/49d70ae5) only installed audio and DNS from the services bundle.

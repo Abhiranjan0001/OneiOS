@@ -737,6 +737,10 @@ pub fn default_camera_encoding(root: &Path) -> Result<()> {
 }
 
 fn publish_camera_services(path: &Path) -> Result<()> {
+    write_camera_file(path, &camera_registry(path)?)
+}
+
+pub(crate) fn camera_registry(path: &Path) -> Result<Vec<u8>> {
     let mut tree = read_registry(path)?;
     let next_id = max_registry_id(&tree) + 1;
     let RegValue::Dict(root_dict) = &mut tree else {
@@ -780,7 +784,7 @@ fn publish_camera_services(path: &Path) -> Result<()> {
             }
         }
         platform.set("children", RegValue::Array(services));
-        return write_camera_file(path, &serialize_registry(&tree));
+        return Ok(serialize_registry(&tree));
     }
     Err(errorf!("camera registry has no AppleARMPE"))
 }

@@ -135,6 +135,24 @@ The return log shows whether the watcher saw the request, stopped xnuhost, and r
 
 Keep the hosted image staged for the app preflight. Native mode uses its own root and DRM takeover. The [0.99.7 build](https://github.com/Abhiranjan0001/OneiOS/commit/56cc4fbd) reached SpringBoard on the SM-X710 with Reims presentation and an in-place volume-key return. Audio, Safari and Home Screen rendering had problems. Back up the tablet first. Android takeover is preselected on SM-X710. XNU allows you to uncheck it. Native iKernel always uses takeover and needs the prepared root before switching.
 
+### Native camera trial on 0.99.13-tabs9ikernel
+
+The [0.99.12 runtime](https://github.com/Abhiranjan0001/OneiOS/commit/49d70ae5) carried a hosted H9ISP plug-in. iKernel uses its own signed ISP.mediacapture provider and camera socket. This build includes the provider for an optional test. Normal preflight and service sync leave the camera alone.
+
+Under One UI with the session stopped, install the matching runtime, back up the guest and run in Termux
+
+    su
+    cd /data/local/tmp/oneios
+    sh runtime/bin/prepare-tab-s9-ikernel --camera
+
+Only use the trial after a successful preflight. It requires the J820 profile and two physical camera entries. It targets a 1920×1080 streaming frame for each camera. The profile uses SDR and omits Apple ISP and Neural Engine features. Lens calibration and full-resolution still photography are unverified. It saves the exact original provider, camera profile and registry under System/Library/Caches/idroid/tab-s9-camera.plist inside the guest root. Do not clear this backup or regenerate the registry during the test.
+
+Test preview, shutter and switching cameras. Compare camera.sock activity and StyleEngine and H13 shader refusals with the previous session. After returning to One UI, undo the trial before changing the runtime or registry. Use the same restore command after an interrupted installation.
+
+    sh runtime/bin/prepare-tab-s9-ikernel --restore-camera
+
+Restore refuses to overwrite files changed separately. Keep the backup if this happens.
+
 ### Orientation test on 0.99.12-tabs9ikernel
 
 The X710 reported 118 orientation changes during the test session. Of these, 54 occurred within 150 ms of the previous event. The tablet now waits 150 ms before reporting a flat position or a shallow lift. First delivery, direct rotations and decisive lifts remain immediate. The change leaves raw accelerometer and gyroscope samples alone. On a stand, compare the frequency of orientation messages during a slow tilt. Rotate to portrait and back, then test the wallpaper picker. This build includes [the recording and preflight changes](https://github.com/Abhiranjan0001/OneiOS/commit/e6a4c3d3).

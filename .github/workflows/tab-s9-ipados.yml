@@ -174,6 +174,7 @@ jobs:
           mkdir -p out/native
           unzip -q "$RUNNER_TEMP/guest.zip" -d out/native
           (cd out/native && sha256sum --strict -c reims.sha256)
+          test -s out/native/TabS9Services.bundle/ISP.mediacapture || exit 0
           test -s out/native/TabS9Services.bundle/idroid-dns
           test -s out/native/TabS9Services.bundle/iDroidAudio.driver/iDroidAudio
           echo 'reused=true' >> "$GITHUB_OUTPUT"
@@ -206,7 +207,7 @@ jobs:
     timeout-minutes: 75
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: '0.99.12-tabs9ikernel'
+      VERSION: '0.99.13-tabs9ikernel'
       ONEIOS_TAB_S9_GPU: '1'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
@@ -296,6 +297,7 @@ jobs:
           set -euo pipefail
           sha256sum --strict -c reims.sha256
           test -s TabS9Services.bundle/iDroidAudio.driver/iDroidAudio
+          test -s TabS9Services.bundle/ISP.mediacapture
           test -s TabS9Services.bundle/idroid-dns
       - name: Package hosted and native engines
         env:
@@ -314,11 +316,13 @@ jobs:
           test -x "$d/bin/ikernel-gpuhost"
           test -x "$d/bin/oneios-audio"
           test -x "$d/lib/guest/TabS9Services.bundle/iDroidAudio.driver/iDroidAudio"
+          test -x "$d/lib/guest/TabS9Services.bundle/ISP.mediacapture"
           test -x "$d/lib/guest/TabS9Services.bundle/idroid-dns"
           jq -e '.bundle == "TabS9Services.bundle" and .target == "iPad17,3 24A446" and
             .files["idroid-dns"].identifier == "idroid-dns" and
             .files["iDroidAudio.driver/iDroidAudio"].identifier == "dev.idroid.audio" and
-            (.cdhashes | length == 2)' "$d/lib/guest/TabS9Services.build.json"
+            .files["ISP.mediacapture"].identifier == "ISP.mediacapture" and
+            (.cdhashes | length == 3)' "$d/lib/guest/TabS9Services.build.json"
           (cd "$d/lib/guest" && sha256sum --strict -c "$GITHUB_WORKSPACE/out/ikernel/guest/System/Library/Extensions/reims.sha256")
           jq -e '.kbs["24A446J820"].device == "iPad17,3" and any(.kernels[]; .build == "24A446J820" and .path == "kernel/24A446J820/xnu.macho")' "$d/runtime.json" >/dev/null
           cmp out/userland/NativeAdrenoMetal.gpuaddon "$d/kernel/gpuaddon"

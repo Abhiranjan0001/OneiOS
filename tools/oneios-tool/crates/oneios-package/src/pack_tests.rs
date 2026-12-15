@@ -339,11 +339,13 @@ fn our_guest_plugins_are_taken_and_named_in_the_manifest() {
 #[test]
 fn tablet_guest_services_are_a_matched_pair_with_exact_signing_ids() {
     use oneios_testkit::fixture::signed_macho;
+    let (cam, cam_hash) = signed_macho("ISP.mediacapture", MH_DYLIB, true, b"camera");
     let (dns, dns_hash) = signed_macho("idroid-dns", MH_EXECUTE, true, b"dns");
     let (audio, audio_hash) = signed_macho("dev.idroid.audio", MH_BUNDLE, true, b"audio");
     let record = format!(
         r#"{{
         "bundle": "TabS9Services.bundle", "target": "{TAB_S9_TARGET}", "files": {{
+            "ISP.mediacapture": {{"cdhash":"{cam_hash}", "identifier":"ISP.mediacapture"}},
             "idroid-dns": {{"cdhash":"{dns_hash}", "identifier":"idroid-dns"}},
             "iDroidAudio.driver/iDroidAudio": {{"cdhash":"{audio_hash}", "identifier":"dev.idroid.audio"}}
         }}
@@ -358,6 +360,11 @@ fn tablet_guest_services_are_a_matched_pair_with_exact_signing_ids() {
     assert!(refusal_of("tab-missing", &files).contains("incomplete Tab S9"));
     files.push((TAB_S9_DNS.to_string(), dns.clone()));
     assert_eq!(refusal_of("tab-services", &files), "");
+    files.push((TAB_S9_CAMERA.to_string(), cam));
+    assert_eq!(refusal_of("tab-camera", &files), "");
+    files[5].1 = signed_macho("wrong.camera", MH_DYLIB, true, b"camera").0;
+    assert!(refusal_of("tab-camera-id", &files).contains("expected the recorded"));
+    files.pop();
     files[4].1 = signed_macho("somebody.else", MH_EXECUTE, true, b"dns").0;
     assert!(refusal_of("tab-wrong-id", &files).contains("expected the recorded"));
     files[4].1 = signed_macho("idroid-dns", MH_EXECUTE, true, b"other").0;

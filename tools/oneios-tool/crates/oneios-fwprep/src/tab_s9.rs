@@ -20,12 +20,23 @@ pub(crate) fn services_cmd(args: &[String]) -> Result<()> {
     let mut flags = FlagSet::new("tab-s9-services");
     flags.string("root", "", "prepared iPad17,3 guest root");
     flags.string("guest", "", "runtime TabS9Services.bundle");
+    flags.bool("camera", false, "install the experimental J820 camera provider");
+    flags.bool("restore-camera", false, "restore the pre-test camera configuration");
     flags.bool("check", false, "validate without writing");
     flags.parse(args)?;
     let root = flags.get_str("root");
     let guest = flags.get_str("guest");
     if root.is_empty() || guest.is_empty() || flags.narg() != 0 {
         return Err(Error::Usage);
+    }
+    let install = flags.get_bool("camera");
+    let restore = flags.get_bool("restore-camera");
+    if install && restore {
+        return Err(Error::Usage);
+    }
+    if install || restore {
+        check_identity(Path::new(&root))?;
+        return camera(Path::new(&root), Path::new(&guest), restore, flags.get_bool("check"));
     }
     sync(Path::new(&root), Path::new(&guest), flags.get_bool("check"))
 }
@@ -139,12 +150,132 @@ fn asset_service(root: &Path, cache: &[u8]) -> Result<(Option<Vec<u8>>, bool)> {
     Ok((None, false))
 }
 
-fn sync(root: &Path, guest: &Path, check: bool) -> Result<()> {
+// Only the J820 capture profile belongs to this tablet. Never fall back to
+// iPhone calibration or overwrite capture preferences. Keep the exact before
+// and after images together so interrupted installs can be retried or undone.
+const CAM_PATHS: [&str; 3] = [
+    "System/Library/MediaCapture/ISP.mediacapture",
+    "System/Library/PrivateFrameworks/CMCapture.framework/J820/AVCaptureSession.plist",
+    "System/Library/Caches/idroid/registry.bin",
+];
+const CAM_BACKUP: &str = "System/Library/Caches/idroid/tab-s9-camera.plist";
+
+fn camera(root: &Path, guest: &Path, restore: bool, check: bool) -> Result<()> {
+    use crate::camera::{camera_registry, configure_camera_profile, CameraLens};
+    let backup = checked_file(root, CAM_BACKUP)?;
+    let paths = CAM_PATHS.iter().map(|name| checked_file(root, name)).collect::<Result<Vec<_>>>()?;
+    let mut current = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        if index == 0 && !path.exists() {
+            current.push((Vec::new(), 0u32));
+            continue;
+        }
+        let data = read_file(path)?;
+        if data.is_empty() {
+            return Err(errorf!("empty {}", path.display()));
+        }
+        let mode = fs::metadata(path).map_err(path_err("stat", path))?.permissions().mode() & 0o777;
+        current.push((data, mode));
+    }
+    let exists = backup.is_file();
+    type Snapshot = Vec<(Vec<u8>, u32)>;
+    let (old, new): (Snapshot, Snapshot) = if exists {
+        let doc = unmarshal(&read_file(&backup)?)?;
+        let items = doc.as_array().filter(|v| v.len() == 6).ok_or_else(|| errorf!("invalid camera backup"))?;
+        let mut both = Vec::new();
+        for entry in items {
+            let fields =
+                entry.as_array().filter(|v| v.len() == 2).ok_or_else(|| errorf!("invalid camera backup entry"))?;
+            let data = fields[0].as_data().ok_or_else(|| errorf!("invalid camera backup bytes"))?;
+            let mode = fields[1]
+                .as_unsigned_integer()
+                .filter(|v| *v <= 0o777)
+                .ok_or_else(|| errorf!("invalid camera backup mode"))?;
+            both.push((data.to_vec(), mode as u32));
+        }
+        let after = both.split_off(3);
+        (both, after)
+    } else {
+        if restore {
+            return Err(errorf!("no Tab S9 camera backup"));
+        }
+        let provider = payload(guest, "ISP.mediacapture", 6)?;
+        // The host bridge scales and rotates both lenses into 1920x1080 NV12.
+        let lenses = ["Back Camera", "Front Camera"]
+            .into_iter()
+            .map(|name| (name.to_owned(), CameraLens { width: 1920, height: 1080, ..Default::default() }))
+            .collect();
+        let profile = configure_camera_profile(&current[1].0, &lenses)?;
+        let doc = unmarshal(&profile)?;
+        let devices = doc
+            .as_dictionary()
+            .and_then(|d| d.get("AVCaptureDevices"))
+            .and_then(plist::Value::as_array)
+            .ok_or_else(|| errorf!("missing J820 camera devices"))?;
+        if !lenses.keys().all(|name| devices.iter().any(|v| str_field(v, "uniqueName") == *name)) {
+            return Err(errorf!("J820 profile does not expose both physical cameras"));
+        }
+        let registry = camera_registry(&paths[2])?;
+        (current.clone(), vec![(provider, 0o755), (profile, 0o644), (registry, 0o644)])
+    };
+    if old.len() != 3
+        || new.len() != 3
+        || old[1..].iter().any(|v| v.0.is_empty())
+        || new.iter().any(|v| v.0.is_empty())
+        || old.iter().chain(new.iter()).any(|v| v.1 > 0o777)
+    {
+        return Err(errorf!("incomplete Tab S9 camera backup"));
+    }
+    if !restore && new[0].0 != payload(guest, "ISP.mediacapture", 6)? {
+        return Err(errorf!("restore the previous camera test before upgrading the provider"));
+    }
+    for (i, (data, _)) in current.iter().enumerate() {
+        if *data != old[i].0 && *data != new[i].0 {
+            return Err(errorf!("{} changed outside camera setup, refusing to overwrite", paths[i].display()));
+        }
+    }
+    if check {
+        return Ok(());
+    }
+    if !exists {
+        use plist::Value;
+        let items = old
+            .iter()
+            .chain(new.iter())
+            .map(|(data, mode)| Value::Array(vec![Value::Data(data.clone()), Value::from(*mode)]))
+            .collect();
+        let bytes = crate::plistx::marshal_binary(&Value::Array(items))?;
+        write_file_atomic(&backup, &bytes)?;
+        chmod(&backup, 0o600)?;
+    }
+    let desired = if restore { &old } else { &new };
+    for (path, (data, mode)) in paths.iter().zip(desired) {
+        if data.is_empty() {
+            if path.exists() {
+                fs::remove_file(path).map_err(path_err("remove", path))?;
+            }
+        } else {
+            install_file(root, path, data, *mode)?;
+        }
+    }
+    if restore {
+        fs::remove_file(&backup).map_err(path_err("remove", &backup))?;
+    }
+    println!("Tab S9 camera {}", if restore { "restored" } else { "installed" });
+    Ok(())
+}
+
+fn check_identity(root: &Path) -> Result<()> {
     let identity = read_file(checked_file(root, IDENTITY)?)?;
     let identity = String::from_utf8_lossy(&identity);
     if !identity.lines().any(|v| v == "machine=iPad17,3") || !identity.lines().any(|v| v == "os_build=24A446") {
         return Err(errorf!("expected an iPad17,3 24A446 root"));
     }
+    Ok(())
+}
+
+fn sync(root: &Path, guest: &Path, check: bool) -> Result<()> {
+    check_identity(root)?;
     let audio = payload(guest, "iDroidAudio.driver/iDroidAudio", 8)?;
     let dns = payload(guest, "idroid-dns", 2)?;
     let info = read_file(checked_file(guest, "iDroidAudio.driver/Info.plist")?)?;
@@ -235,6 +366,62 @@ mod tests {
             fs::write(path, data).unwrap();
         }
         (root, guest)
+    }
+
+    #[test]
+    fn camera_trial_checks_installs_and_restores_both_lenses() {
+        use crate::registry::{install_registry, u32 as word};
+        use plist::Value;
+        let (root, guest) = setup();
+        let mut tree = word(1);
+        tree.extend(word(0));
+        let mut name = [0; 32];
+        name[..4].copy_from_slice(b"name");
+        tree.extend(name);
+        tree.extend(word(12));
+        tree.extend(b"device-tree\0");
+        let dt = guest.join("tree");
+        fs::write(&dt, tree).unwrap();
+        install_registry(root.path(), &dt).unwrap();
+        let devices = ["Back Camera", "Front Camera"]
+            .into_iter()
+            .map(|name| {
+                dict([
+                    ("uniqueName", s(name)),
+                    (
+                        "MultiStream",
+                        dict([("AVCaptureSessionPresets", dict([("AVCaptureSessionPresetHigh", dict([]))]))]),
+                    ),
+                ])
+            })
+            .collect();
+        let profile = marshal_binary(&dict([("AVCaptureDevices", Value::Array(devices))])).unwrap();
+        let target = root.join(CAM_PATHS[1]);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, &profile).unwrap();
+        let registry = fs::read(root.join(CAM_PATHS[2])).unwrap();
+        let mut provider = fs::read(guest.join("idroid-dns")).unwrap();
+        let run = |restore, check| camera(root.path(), guest.path(), restore, check);
+        fs::write(guest.join("ISP.mediacapture"), &provider).unwrap();
+        assert!(run(false, false).is_err());
+        provider[12..16].copy_from_slice(&6u32.to_le_bytes());
+        fs::write(guest.join("ISP.mediacapture"), &provider).unwrap();
+        run(false, true).unwrap();
+        assert!(!root.join(CAM_BACKUP).exists());
+        assert_eq!(fs::read(&target).unwrap(), profile);
+        run(false, false).unwrap();
+        assert_eq!(fs::read(root.join(CAM_PATHS[0])).unwrap(), provider);
+        let changed = fs::read(&target).unwrap();
+        assert_ne!(changed, profile);
+        run(false, false).unwrap();
+        fs::write(&target, b"external change").unwrap();
+        assert!(run(true, false).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"external change");
+        fs::write(&target, changed).unwrap();
+        run(true, false).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), profile);
+        assert_eq!(fs::read(root.join(CAM_PATHS[2])).unwrap(), registry);
+        assert!(!root.join(CAM_PATHS[0]).exists() && !root.join(CAM_BACKUP).exists());
     }
 
     #[test]

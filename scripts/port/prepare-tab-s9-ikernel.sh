@@ -8,7 +8,7 @@ bundle=System/Library/Extensions/reims-graphics.bundle
 fail() { echo "$*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || fail "Run as root in One UI"
 [ "$(getprop ro.product.model)" = SM-X710 ] || fail "Expected SM-X710"
-[ "$#" = 1 ] || fail "Pass --sync, --from-app or a local iPad17,3 24A446 IPSW path"
+[ "$#" = 1 ] || fail "Pass --sync, --camera, --restore-camera, --from-app or a local iPad17,3 24A446 IPSW path"
 [ -x "$R/bin/fwprep" ] && [ -x "$R/bin/ikernel" ] && [ -x "$R/lib/guest/reims-graphics.bundle/reims-graphics" ] || fail "Incomplete iKernel runtime"
 [ -d "$R/lib/guest/TabS9Services.bundle" ] || fail "Missing Tab S9 guest services"
 for proc in ikernel ikernel-gpuhost xnuhost; do
@@ -17,6 +17,13 @@ done
 sync_services() {
     "$R/bin/fwprep" tab-s9-services -root "$1" -guest "$R/lib/guest/TabS9Services.bundle"
 }
+if [ "$1" = --camera ] || [ "$1" = --restore-camera ]; then
+    # Only the explicitly requested test touches camera settings.
+    if [ "$1" = --camera ]; then
+        (cd "$S" && sh oneios_switch.sh --check) || fail "Preflight failed before camera setup"
+    fi
+    exec "$R/bin/fwprep" tab-s9-services -root "$dest" -guest "$R/lib/guest/TabS9Services.bundle" "${1#-}"
+fi
 if [ "$1" = --sync ]; then
     [ -f "$dest/.system-volume" ] && [ -f "$dest/private/var/.data-volume" ] || fail "Missing prepared volume markers"
     for part in sbin/launchd System/Library/Caches/idroid/registry.bin "$bundle/reims-graphics"; do

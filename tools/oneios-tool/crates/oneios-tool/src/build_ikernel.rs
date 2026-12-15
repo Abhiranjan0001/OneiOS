@@ -794,7 +794,7 @@ fn stage_gpu_stack_from_dir(root: &Path, dir: &Path, out: &Path) -> Result<()> {
 }
 
 /// The optional X710 archive travels with Reims. Restore executable modes lost in
-/// artifact transport and record just these three files, never the entire guest tree.
+/// artifact transport and record only the expected services, never the entire guest tree.
 fn stage_tab_s9_services(root: &Path, reims: &Path, out: &Path, raw: bool) -> Result<()> {
     use oneios_package::pack::{TAB_S9_RECORD, TAB_S9_SERVICES, TAB_S9_TARGET};
     let source = reims.with_file_name("TabS9Services.bundle");
@@ -811,6 +811,14 @@ fn stage_tab_s9_services(root: &Path, reims: &Path, out: &Path, raw: bool) -> Re
             return Err(format!("{}: missing or invalid Tab S9 guest service", src.display()));
         }
         copy_into_place(&src, &dest.join(file), mode)?;
+    }
+    let provider = source.join("ISP.mediacapture");
+    if provider.try_exists().map_err(|e| format!("{}: {e}", provider.display()))? {
+        let meta = fs::symlink_metadata(&provider).map_err(|e| format!("{}: {e}", provider.display()))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(format!("{}: invalid camera provider", provider.display()));
+        }
+        copy_into_place(&provider, &dest.join("ISP.mediacapture"), 0o755)?;
     }
     let record = out.join(TAB_S9_RECORD);
     if !raw {

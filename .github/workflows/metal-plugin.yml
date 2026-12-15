@@ -17,7 +17,7 @@ on:
         type: string
         default: xcode-27
       tab_s9_services:
-        description: Include the native Tab S9 guest audio driver and DNS service
+        description: Include the native Tab S9 guest audio, camera and DNS services
         type: boolean
         default: false
       reims_only:
@@ -64,28 +64,28 @@ jobs:
           cp -p "$bundle/reims-graphics" "$standalone"
           codesign --verify "$standalone"
           shasum -a 256 "$bundle/reims-graphics" "$bundle/Info.plist" "$bundle/wire-version-3" > reims.sha256
-      - name: Build and verify the Tab S9 CoreAudio and DNS bridges
+      - name: Build and verify the Tab S9 CoreAudio, camera and DNS bridges
         if: inputs.tab_s9_services
         run: |
           set -euo pipefail
-          tools/oneios-tool/target/release/oneios-tool build ikernel guest --guest-parts audio,dns
+          tools/oneios-tool/target/release/oneios-tool build ikernel guest --guest-parts audio,camera,dns
           cd out/ikernel/guest
           bundle=TabS9Services.bundle
           driver=iDroidAudio.driver
           dest=System/Library/Extensions/$bundle
           mkdir -p "$dest/$driver"
           cp -p "Library/Audio/Plug-Ins/HAL/$driver/"{iDroidAudio,Info.plist} "$dest/$driver/"
-          cp -p usr/libexec/idroid-dns "$dest/"
+          cp -p usr/libexec/idroid-dns System/Library/MediaCapture/ISP.mediacapture "$dest/"
           cd System/Library/Extensions
           test "$(plutil -extract CFBundleExecutable raw -o - "$bundle/$driver/Info.plist")" = iDroidAudio
           standalone=$(mktemp "$RUNNER_TEMP/guest-service.XXXXXX")
           trap 'rm -f "$standalone"' EXIT
-          for file in "$bundle/$driver/iDroidAudio" "$bundle/idroid-dns"; do
+          for file in "$bundle/$driver/iDroidAudio" "$bundle/idroid-dns" "$bundle/ISP.mediacapture"; do
             xcrun lipo "$file" -verify_arch arm64e
             cp -p "$file" "$standalone"
             codesign --verify "$standalone"
           done
-          shasum -a 256 "$bundle/$driver/iDroidAudio" "$bundle/$driver/Info.plist" "$bundle/idroid-dns" >> reims.sha256
+          shasum -a 256 "$bundle/$driver/iDroidAudio" "$bundle/$driver/Info.plist" "$bundle/idroid-dns" "$bundle/ISP.mediacapture" >> reims.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ikernel-reims

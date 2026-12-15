@@ -264,6 +264,7 @@ pub const TAB_S9_SERVICES: &str = "lib/guest/TabS9Services.bundle";
 pub const TAB_S9_RECORD: &str = "lib/guest/TabS9Services.build.json";
 pub const TAB_S9_TARGET: &str = "iPad17,3 24A446";
 const TAB_S9_DNS: &str = "lib/guest/TabS9Services.bundle/idroid-dns";
+const TAB_S9_CAMERA: &str = "lib/guest/TabS9Services.bundle/ISP.mediacapture";
 const TAB_S9_AUDIO: &str = "lib/guest/TabS9Services.bundle/iDroidAudio.driver/iDroidAudio";
 const TAB_S9_PLIST: &str = "lib/guest/TabS9Services.bundle/iDroidAudio.driver/Info.plist";
 /// What runtime/package.sh places there, and what the phone's `serve make-image` takes (runtime.json "metal", "camera").
@@ -319,6 +320,7 @@ fn own_guest_code(stage: &Path, relative: &str) -> Result<oneios_tweaks::macho::
         ));
     }
     let service = match relative {
+        TAB_S9_CAMERA => Some((MH_DYLIB, "ISP.mediacapture")),
         TAB_S9_DNS => Some((MH_EXECUTE, "idroid-dns")),
         TAB_S9_AUDIO => Some((MH_BUNDLE, "dev.idroid.audio")),
         _ => None,
@@ -691,7 +693,7 @@ fn checked(stage: &Path) -> Result<Checked> {
         let path = stage.join(&relative);
         let name = relative.rsplit('/').next().unwrap_or(&relative).to_lowercase();
         if relative.starts_with("lib/guest/TabS9Services.bundle/")
-            && !matches!(relative.as_str(), TAB_S9_DNS | TAB_S9_AUDIO | TAB_S9_PLIST)
+            && !matches!(relative.as_str(), TAB_S9_DNS | TAB_S9_AUDIO | TAB_S9_PLIST | TAB_S9_CAMERA)
         {
             return refused(format!("{relative}: unexpected Tab S9 service file"));
         }

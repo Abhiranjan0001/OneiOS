@@ -423,3 +423,7 @@ are at the top of this file.
     LED stayed dark on every boot where the HAL path did not answer; a missing HAL device also returned `ENODEV`
     before the fallback was tried. Proof line on the phone: `torch 1000/1000 via sysfs /sys/class/leds/led:switch_0/brightness`.
     Host-tested (`set_sysfs_torch_at_lights_the_switch_on_qualcomm_flash_drivers`); not booted.
+
+### SM-X710 iKernel camera trial
+
+The optional J820 trial uses the native ISP provider with the host camera socket. See the [installation, rollback and hardware checks](../../../docs/tab-s9.md#native-camera-trial-on-09913-tabs9ikernel). The [previous runtime](https://github.com/Abhiranjan0001/OneiOS/commit/49d70ae5) only installed audio and DNS from the services bundle.
