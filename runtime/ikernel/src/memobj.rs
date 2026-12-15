@@ -1515,6 +1515,14 @@ fn zero_mappings(lo: u64, hi: u64) -> c_int {
     kr
 }
 
+// Reuse faulted-in pages for common image copies. Contention and larger
+// transfers get a private mapping, so no copy waits on another thread.
+const COPY_STAGE_SIZE: usize = 512 << 10;
+#[repr(C, align(4096))]
+struct CopyStage([u8; COPY_STAGE_SIZE]);
+static COPY_STAGE: Global<CopyStage> = Global::new(CopyStage([0; COPY_STAGE_SIZE]));
+static COPY_BUSY: AtomicBool = AtomicBool::new(false);
+
 // Copies through a staging buffer: the whole source is read before any destination byte is
 // written, since it may overlap or alias the destination, or fault. A destination the caller
 // has not checked is checked here once the source is known to be good, unless it lies in one
@@ -1524,9 +1532,16 @@ fn copy_bytes(src: u64, size: u64, dst: u64, dst_checked: bool) -> c_int {
     const kStackStage: u64 = 16 << 10;
     #[repr(C, align(16))]
     struct Stage([u8; kStackStage as usize]);
-    let mut on_stack = Stage([0; kStackStage as usize]);
-    let mut bytes: *mut u8 = on_stack.0.as_mut_ptr();
-    if size > kStackStage {
+    // stage_source initializes every byte before a successful copy.
+    let mut on_stack = core::mem::MaybeUninit::<Stage>::uninit();
+    let bytes: *mut u8;
+    if size <= kStackStage {
+        bytes = on_stack.as_mut_ptr().cast();
+    } else if size <= COPY_STAGE_SIZE as u64
+        && COPY_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    {
+        bytes = COPY_STAGE.get().cast();
+    } else {
         // SAFETY: a fresh private mapping.
         let m = unsafe {
             libc::mmap(
@@ -1556,7 +1571,9 @@ fn copy_bytes(src: u64, size: u64, dst: u64, dst_checked: bool) -> c_int {
     if kr == 0 {
         kr = write_guest_bytes(dst, bytes.cast(), size);
     }
-    if bytes != on_stack.0.as_mut_ptr() {
+    if bytes == COPY_STAGE.get().cast() {
+        COPY_BUSY.store(false, Ordering::Release);
+    } else if size > kStackStage {
         // SAFETY: the mapping made above.
         unsafe { libc::munmap(bytes.cast(), size as usize) };
     }
@@ -1862,6 +1879,7 @@ fn clear_completed() {
 pub fn reset_local() {
     // Called during exec (single-threaded after fork): clear the spinlocks directly in case
     // another parent thread held them at the moment of fork(), matching vm::reset().
+    COPY_BUSY.store(false, Ordering::Relaxed);
     g_local_lock.store(false, Ordering::Relaxed);
     // SAFETY: single-threaded at exec (and tests).
     unsafe {
@@ -1875,6 +1893,7 @@ pub fn reset_local() {
 }
 
 pub fn reset_lock_after_fork() {
+    COPY_BUSY.store(false, Ordering::Relaxed);
     g_local_lock.store(false, Ordering::Relaxed);
     g_completed_lock.store(false, Ordering::Relaxed);
     clear_completed();
@@ -2874,6 +2893,36 @@ mod tests {
 
     // Tests share the process-global LocalMap and CompletedRemote tables; serialize them under default `cargo test`.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn staging_handles_overlap_faults_and_concurrent_copies() {
+        let _t = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let overlap = |len: usize, seed: u8| {
+            let mut data: Vec<u8> = (0..len + 31).map(|i| seed.wrapping_add(i as u8)).collect();
+            let mut expected = data.clone();
+            expected.copy_within(..len, 31);
+            let p = data.as_mut_ptr() as u64;
+            assert_eq!(copy_bytes(p, len as u64, p + 31, true), 0);
+            assert_eq!(data, expected);
+        };
+        overlap(16 << 10, 1);
+        overlap(COPY_STAGE_SIZE, 2);
+        overlap(COPY_STAGE_SIZE + 1, 3);
+        let mut dst = vec![42u8; 32 << 10];
+        assert_eq!(copy_bytes(0, dst.len() as u64, dst.as_mut_ptr() as u64, true), kKernInvalidAddress);
+        assert!(dst.iter().all(|&v| v == 42));
+        assert!(!COPY_BUSY.swap(true, Ordering::Acquire));
+        // A contending copy must leave the original caller's buffer claimed.
+        overlap(32 << 10, 4);
+        assert!(COPY_BUSY.load(Ordering::Relaxed));
+        reset_lock_after_fork();
+        assert!(!COPY_BUSY.load(Ordering::Relaxed));
+        std::thread::scope(|scope| {
+            scope.spawn(|| overlap(COPY_STAGE_SIZE, 5));
+            overlap(COPY_STAGE_SIZE, 6);
+        });
+        assert!(!COPY_BUSY.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn maps_suffix_boundaries_and_holes() {
