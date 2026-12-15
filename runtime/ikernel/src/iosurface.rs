@@ -1294,6 +1294,23 @@ pub fn method(
             apply_bulk_attachments(l.addr, Some(&struct_in[..size]), size, mask);
             0
         }
+        58 => {
+            // 24B156 IOSurfaceClientQueryTransactionList passes a 24-byte record array by
+            // address. The append and prune traps (11 and 12) are unsupported, so a live
+            // client's list is empty. No record is copied and no GPU event is signalled.
+            let &[id, records, capacity, _, _] = in_ else { return kIOReturnBadArgument };
+            let Ok(id) = u32::try_from(id) else { return kIOReturnBadArgument };
+            let Some(bytes) = capacity.checked_mul(24) else { return kIOReturnBadArgument };
+            if id == 0 || bytes == 0 || !vm::range_in_guest(records, bytes) || !struct_in.is_empty() || out.len() != 3 {
+                return kIOReturnBadArgument;
+            }
+            let _hold = local_hold();
+            if !locals().contains_key(&id) {
+                return kIOReturnNotFound;
+            }
+            out.fill(0);
+            0
+        }
         // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
         // state, ownership, timestamps, accelerator binding, notifications.
         5 | 9 | 11 | 12 | 17 | 18 | 19 | 20 | 21 | 22 | 24 | 31 | 33 | 43 | 44 | 50 | 52 | 54 => 0,
@@ -2114,6 +2131,50 @@ mod tests {
         ram_give(&mut t, d, 6 * vm::kPage);
         assert_eq!(t.ram_holes_len, 1);
         assert_eq!(t.ram_holes[0], RamHole { start: 0, len: ram_size });
+    }
+
+    #[test]
+    fn query_transaction_list_only_reports_an_empty_list_for_a_local_surface() {
+        let id = 0x7fff_ff03;
+        let input = [u64::from(id), vm::kHeapRangeLo, 4, 0, 0];
+        let mut out = vec![u64::MAX; 3];
+        let mut bytes = Vec::new();
+        {
+            let _hold = local_hold();
+            locals().insert(id, Local { id, refs: 1, ..Default::default() });
+        }
+        // The destination need not be touched when no record exists.
+        assert_eq!(method(58, &input, &[], None, &mut out, &mut bytes), 0);
+        assert_eq!(out, [0, 0, 0]);
+        assert!(bytes.is_empty());
+        // A future transaction producer must also implement enumeration.
+        for index in [11, 12] {
+            assert_eq!(trap(index, &[input[0], 0, 0, 0]), kIOReturnUnsupported as u32 as u64);
+        }
+        {
+            let _hold = local_hold();
+            locals().remove(&id);
+        }
+        assert_eq!(method(58, &input, &[], None, &mut out, &mut bytes), kIOReturnNotFound);
+    }
+
+    #[test]
+    fn query_transaction_list_rejects_malformed_buffers_and_counts() {
+        let input = [7, vm::kHeapRangeLo, 1, 0, 0];
+        let check = |scalars: &[u64], data: &[u8], count| {
+            let mut out = vec![42; count];
+            assert_eq!(method(58, scalars, data, None, &mut out, &mut Vec::new()), kIOReturnBadArgument);
+            assert_eq!(out, vec![42; count]);
+        };
+        check(&input[..4], &[], 3);
+        check(&input, &[1], 3);
+        check(&input, &[], 2);
+        check(&input, &[], 4);
+        for (slot, value) in [(0, 0), (0, 1 << 32), (1, 0), (1, vm::kGuestHi - 23), (2, 0), (2, u64::MAX)] {
+            let mut bad = input;
+            bad[slot] = value;
+            check(&bad, &[], 3);
+        }
     }
 
     #[test]

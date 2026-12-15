@@ -6831,9 +6831,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             };
             let cls = g_nodes()[cn.node as usize].cls.as_slice();
-            // So are the display's calls of a swap and a method of IOSurface's that is not here,
-            // which the compositor calls four times a frame: seven calls a frame, a hundred and
-            // fifty megabytes of log an hour at 120 frames a second.
+            // Display swaps and IOSurface transaction queries run several times per frame.
+            // Keep their full request dumps behind trap tracing.
             let frame_call = !log_on(Log::kTrap)
                 && ((cls == b"IOMobileFramebufferShim" && (4..=6).contains(&selector))
                     || (cls == b"IOSurfaceRoot" && selector == 58));
@@ -7028,6 +7027,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 // Notification registrations (surface events for this client): accepted, never fired.
                 ilog!(kMissing, "IOSurface async method %u: accepted", selector as c_uint);
             } else if cls == b"IOSurfaceRoot" {
+                if selector == 58 && (inband_out != 0 || ool_out != 0) {
+                    out.ret = kIOReturnBadArgument;
+                    return true;
+                }
                 let mut props = iosurface::Props::default();
                 let have = selector == 0 && surface_props(&inband, &mut props);
                 if selector == 0 && !have {

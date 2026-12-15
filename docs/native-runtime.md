@@ -26,6 +26,11 @@ boot, or ship the submodule, or change the default runtime.
 
 ## Timer and message costs
 
+On 24B156, BackBoard asks IOSurfaceRoot for each surface's transaction
+list while preparing frames. Selector 58 now returns an empty list for
+valid local mappings because iKernel has no transaction producers. Invalid
+requests still fail. See the [guest log counts and host tests](port-handoff/iosurface-transaction-query.md).
+
 The native kqueue timer thread tracks armed deadlines in a bitmap under
 the existing event lock. It skips unrelated knotes, walks full words in
 slot order and retains disabled timers so they accumulate missed ticks.
