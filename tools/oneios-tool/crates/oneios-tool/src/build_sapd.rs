@@ -79,6 +79,9 @@ impl<'a> SapdBuild<'a> {
         job::step("sapd Unicorn host");
         let directory = self.root.join("out/unicorn/host");
         fs::create_dir_all(&directory)?;
+        if std::env::consts::OS == "macos" {
+            return self.host_unicorn_macos(&directory);
+        }
         let library = directory.join("libunicorn.so.2");
         if !library.is_file() {
             let wheel = self.root.join("out/unicorn-host.whl");
@@ -102,6 +105,70 @@ impl<'a> SapdBuild<'a> {
         symlink_relative("libunicorn.so.2", &directory.join("libunicorn.so"))?;
         println!("sapd-build: Unicorn host library: {}", library.display());
         Ok(directory.join("libunicorn.so"))
+    }
+
+    /// macOS cannot link the x86-64 manylinux Unicorn wheel (`libunicorn.so`, an ELF)
+    /// into sapd's host binary (`aarch64-apple-darwin`, Mach-O): `ld` rejects it with
+    /// "unknown file type". Build Unicorn 2.1.4 from source as a macOS host static
+    /// library instead and link sapd against it statically, so there is no host dylib
+    /// dependency at run time either.
+    fn host_unicorn_macos(&self, directory: &Path) -> Result<PathBuf> {
+        let library = directory.join("libunicorn.a");
+        if library.is_file() {
+            println!("sapd-build: Unicorn host library: {}", library.display());
+            return Ok(library.to_path_buf());
+        }
+        let tarball = self.root.join("out/unicorn.tar.gz");
+        if !tarball.is_file() {
+            download(UNICORN_TAR_URL, &tarball)?;
+        }
+        verify_sha(&tarball, UNICORN_SHA)?;
+        let src = self.root.join("out/unicorn-src");
+        if src.exists() {
+            fs::remove_dir_all(&src)?;
+        }
+        fs::create_dir_all(&src)?;
+        checked(Command::new("tar").arg("-xzf").arg(&tarball).arg("-C").arg(&src), "extract Unicorn source")?;
+        let source = src.join("unicorn-2.1.4");
+        let build = directory.join("build");
+        let sdk = Command::new("xcrun")
+            .args(["--sdk", "macosx", "--show-sdk-path"])
+            .output()
+            .ok()
+            .and_then(|o| o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()))
+            .unwrap_or_else(|| {
+                "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+                    .to_string()
+            });
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            _ => "x86_64",
+        };
+        let mut configure = Command::new("cmake");
+        configure.arg("-S").arg(&source).arg("-B").arg(&build).args([
+            "-G",
+            "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DBUILD_SHARED_LIBS=OFF",
+            "-DUNICORN_BUILD_TESTS=OFF",
+            "-DUNICORN_INSTALL=OFF",
+            &format!("-DCMAKE_OSX_SYSROOT={}", sdk),
+            &format!("-DCMAKE_OSX_ARCHITECTURES={}", arch),
+            "-DCMAKE_C_COMPILER=clang",
+            "-DCMAKE_CXX_COMPILER=clang++",
+        ]);
+        checked(&mut configure, "configure Unicorn for macOS host")?;
+        checked(
+            Command::new("cmake").arg("--build").arg(&build).arg("--parallel").arg(build_jobs().to_string()),
+            "compile Unicorn for macOS host",
+        )?;
+        let built = build.join("libunicorn.a");
+        if !built.is_file() {
+            return Err("sapd-build: Unicorn macOS host build did not produce libunicorn.a".into());
+        }
+        fs::copy(&built, &library)?;
+        println!("sapd-build: Unicorn host library: {}", library.display());
+        Ok(library.to_path_buf())
     }
 
     fn ios_unicorn(&self, jobs: usize) -> Result<PathBuf> {
