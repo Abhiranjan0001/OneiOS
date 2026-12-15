@@ -472,19 +472,27 @@ const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
 static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
 
 // xnuhost publishes this only with both session mounts in place. Resolve it once before fork.
-// Keep the catalog client separate from account authentication, provisioning and protected media.
 static NATIVE_SAPD: AtomicBool = AtomicBool::new(false);
 const MESCAL: &[u8] = b"/private/var/oneios/native-sapd/lib/libhakios-mescal.dylib";
+const APPLEID: &[u8] = b"/private/var/oneios/native-sapd/lib/liboneios-appleid.dylib";
+const kAppleIdDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-appleid.dylib";
+const MESCAL_APPLEID: &[u8] = concat!(
+    "/private/var/oneios/native-sapd/lib/libhakios-mescal.dylib:",
+    "/private/var/oneios/native-sapd/lib/liboneios-appleid.dylib",
+)
+.as_bytes();
+
+fn strip_cryptex_prefix(path: &[u8]) -> &[u8] {
+    path.strip_prefix(b"/private/preboot/Cryptexes/OS")
+        .or_else(|| path.strip_prefix(b"/System/Cryptexes/OS"))
+        .unwrap_or(path)
+}
 
 fn mescal_client(path: &[u8], enabled: bool) -> bool {
     if !enabled {
         return false;
     }
-    let path = path
-        .strip_prefix(b"/private/preboot/Cryptexes/OS")
-        .or_else(|| path.strip_prefix(b"/System/Cryptexes/OS"))
-        .unwrap_or(path);
-    matches!(path,
+    matches!(strip_cryptex_prefix(path),
         b"/Applications/AppStore.app/AppStore"
         // 24B156 StocksKit signs quote requests inside Stocks itself.
         | b"/Applications/Stocks.app/Stocks"
@@ -495,24 +503,32 @@ fn mescal_client(path: &[u8], enabled: bool) -> bool {
         | b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd"
         | b"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored"
         | b"/System/Library/PrivateFrameworks/iTunesCloud.framework/Support/itunescloudd"
+        | b"/System/Library/PrivateFrameworks/JetCore.framework/Support/jetpackassetd"
         | b"/System/Library/Frameworks/StoreKit.framework/Support/storekitd"
         | b"/System/Library/PrivateFrameworks/WeatherDaemon.framework/weatherd"
         | b"/System/Library/Frameworks/WeatherKit.framework/XPCServices/com.apple.weatherkit.authservice.xpc/com.apple.weatherkit.authservice"
     )
 }
 
-fn service_dylib(program: &CStr) -> Option<&'static [u8]> {
-    let path = program.to_bytes();
-    if mescal_client(path, NATIVE_SAPD.load(Ordering::Relaxed)) {
-        logf!("ikernel: sapd: Mescal client requested for %s", program.as_ptr());
-        return Some(MESCAL);
+fn appleid_client(path: &[u8], enabled: bool) -> bool {
+    if !enabled {
+        return false;
     }
-    wants_ultra_island_dylib(path, is_program_base(path, b"SpringBoard") && ultra_island_dylib_exists())
+    matches!(
+        strip_cryptex_prefix(path),
+        b"/Applications/AppStore.app/AppStore"
+            | b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored"
+            | b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd"
+            | b"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored"
+            | b"/System/Library/Frameworks/Accounts.framework/Support/accountsd"
+            | b"/usr/libexec/akd"
+            | b"/usr/libexec/adid"
+    )
 }
 
-fn ultra_island_dylib_exists() -> bool {
+fn guest_dylib_exists(path: &CStr) -> bool {
     let mut hp = [0u8; path::kMax];
-    if path::resolve(kUltraIslandDylibPath, true, &mut hp, None, None) != 0 {
+    if path::resolve(path, true, &mut hp, None, None) != 0 {
         return false;
     }
     // SAFETY: hp is NUL-terminated by path::resolve.
@@ -524,22 +540,43 @@ fn ultra_island_dylib_exists() -> bool {
     }
 }
 
+fn select_sapd_dylib(path: &[u8], sapd: bool, has_appleid: bool) -> Option<&'static [u8]> {
+    match (mescal_client(path, sapd), appleid_client(path, sapd && has_appleid)) {
+        (true, true) => Some(MESCAL_APPLEID),
+        (true, false) => Some(MESCAL),
+        (false, true) => Some(APPLEID),
+        (false, false) => None,
+    }
+}
+
+fn service_dylib(program: &CStr) -> Option<&'static [u8]> {
+    let path = program.to_bytes();
+    let sapd = NATIVE_SAPD.load(Ordering::Relaxed);
+    if let Some(dylib) = select_sapd_dylib(path, sapd, sapd && guest_dylib_exists(kAppleIdDylibPath)) {
+        logf!("ikernel: sapd: service dylib requested for %s", program.as_ptr());
+        return Some(dylib);
+    }
+    wants_ultra_island_dylib(path, is_program_base(path, b"SpringBoard") && guest_dylib_exists(kUltraIslandDylibPath))
+}
+
 fn wants_ultra_island_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
     (exists && is_program_base(path, b"SpringBoard")).then_some(kUltraIslandDylibPath.to_bytes())
 }
 
-/// Builds a NUL-terminated `DYLD_INSERT_LIBRARIES=<merged>` entry without duplicating `dylib`.
+/// Builds a NUL-terminated `DYLD_INSERT_LIBRARIES=<merged>` entry without duplicating any part of `dylib`.
 fn merge_dyld_insert_entry(existing_val: &[u8], dylib: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(kDyldInsertPrefix.len() + existing_val.len() + 1 + dylib.len() + 1);
     out.extend_from_slice(kDyldInsertPrefix);
-    if existing_val.is_empty() {
-        out.extend_from_slice(dylib);
-    } else if existing_val.split(|&b| b == b':').any(|part| part == dylib) {
-        out.extend_from_slice(existing_val);
-    } else {
-        out.extend_from_slice(existing_val);
-        out.push(b':');
-        out.extend_from_slice(dylib);
+    out.extend_from_slice(existing_val);
+    for part in dylib.split(|&b| b == b':').filter(|p| !p.is_empty()) {
+        let cur = &out[kDyldInsertPrefix.len()..];
+        if cur.split(|&b| b == b':').any(|have| have == part) {
+            continue;
+        }
+        if !cur.is_empty() {
+            out.push(b':');
+        }
+        out.extend_from_slice(part);
     }
     out.push(0);
     out
@@ -3360,6 +3397,7 @@ mod tests {
             b"/System/Cryptexes/OS/Applications/Stocks.app/Stocks",
             b"/System/Cryptexes/OS/Applications/Weather.app/Weather",
             b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
+            b"/System/Library/PrivateFrameworks/JetCore.framework/Support/jetpackassetd",
         ] {
             assert!(mescal_client(target, true));
             assert!(!mescal_client(target, false));
@@ -3378,10 +3416,18 @@ mod tests {
         ] {
             assert!(!mescal_client(other, true));
         }
+        assert_eq!(select_sapd_dylib(b"/Applications/AppStore.app/AppStore", true, true), Some(MESCAL_APPLEID));
+        assert_eq!(select_sapd_dylib(b"/Applications/AppStore.app/AppStore", true, false), Some(MESCAL));
+        assert_eq!(select_sapd_dylib(b"/usr/libexec/akd", true, true), Some(APPLEID));
+        assert_eq!(select_sapd_dylib(b"/usr/libexec/akd", true, false), None);
         let entry = merge_dyld_insert_entry(b"/a.dylib", MESCAL);
         let value = &entry[kDyldInsertPrefix.len()..entry.len() - 1];
         assert!(value.starts_with(b"/a.dylib:"));
         assert_eq!(merge_dyld_insert_entry(value, MESCAL), entry);
+        let both = merge_dyld_insert_entry(value, MESCAL_APPLEID);
+        let both_val = &both[kDyldInsertPrefix.len()..both.len() - 1];
+        assert_eq!(both_val.split(|&b| b == b':').filter(|&p| p == MESCAL).count(), 1);
+        assert!(both_val.split(|&b| b == b':').any(|p| p == APPLEID));
     }
 
     // set_root changes process-wide state. Keep each fixture that replaces it

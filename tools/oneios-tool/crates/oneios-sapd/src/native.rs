@@ -1,6 +1,6 @@
 //! Prepare the two read-only mounts used by one native iPhone session.
 //! The image set, the live launchd cache and its original backup are inputs only.
-use super::{kit, MESCAL_DYLIB, SAPD_ASSETS_DIR, SAPD_DAEMON};
+use super::{kit, APPLEID_DYLIB, MESCAL_DYLIB, SAPD_ASSETS_DIR, SAPD_DAEMON};
 use anyhow::{ensure, Context, Result};
 use oneios_common::{json, sha256_hex};
 use oneios_ios::addon;
@@ -74,12 +74,35 @@ fn listed(manifest: &json::Value, path: &str, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn verify_member(rel: &str, data: &[u8], assets: &[kit::Asset], trust: Option<&json::Value>) -> Result<()> {
+    if let Some(asset) = assets.iter().find(|a| rel == format!("{SAPD_ASSETS_DIR}/{}", a.name)) {
+        return kit::check_asset(asset, data.len() as u64, &sha256_hex(data));
+    }
+    let kind: u32 = if rel == SAPD_DAEMON { 2 } else { 6 };
+    let slices = macho::describe(data).map_err(anyhow::Error::msg)?;
+    ensure!(data.get(12..16) == Some(&kind.to_le_bytes()) && slices.len() == 1, "wrong Mach-O type for {rel}");
+    let slice = &slices[0];
+    ensure!(
+        matches!(slice.arch.as_str(), "arm64" | "arm64e") && slice.platform.as_deref() == Some("ios"),
+        "wrong platform for {rel}"
+    );
+    if let Some(trust) = trust {
+        let hashes = trust.get("cdhashes").and_then(json::Value::as_list).context("missing owner trust")?;
+        ensure!(
+            hashes.iter().filter_map(json::Value::as_str).any(|h| h.eq_ignore_ascii_case(&slice.cdhash)),
+            "untrusted {rel}"
+        );
+    }
+    Ok(())
+}
+
 // Only fixed names reach disk. Do not expand Metal, camera, auth or other service records.
 fn prepare(image: &Path, root: &Path, out: &Path, assets: &[kit::Asset]) -> Result<&'static str> {
     let mut wanted = BTreeMap::from([(SAPD_DAEMON.to_owned(), BIN_LIMIT), (MESCAL_DYLIB.to_owned(), BIN_LIMIT)]);
     for asset in assets {
         wanted.insert(format!("{SAPD_ASSETS_DIR}/{}", asset.name), asset.size);
     }
+    let optional = BTreeMap::from([(APPLEID_DYLIB.to_owned(), BIN_LIMIT)]);
     let mut files = BTreeMap::new();
     let addon_path = image.join("kernel.kc.gpuaddon");
     if addon_path.try_exists()? {
@@ -87,10 +110,13 @@ fn prepare(image: &Path, root: &Path, out: &Path, assets: &[kit::Asset]) -> Resu
         for (name, _, data) in addon::read_selected(&blob, |name, size| {
             let limit = match name {
                 CONF | MARKER => 4096,
-                _ => match name.strip_prefix("oneios/sapd/").and_then(|key| wanted.get(key)) {
-                    Some(limit) => *limit,
-                    None => return Ok(false),
-                },
+                _ => {
+                    match name.strip_prefix("oneios/sapd/").and_then(|key| wanted.get(key).or_else(|| optional.get(key)))
+                    {
+                        Some(limit) => *limit,
+                        None => return Ok(false),
+                    }
+                }
             };
             ensure!(size <= limit, "{name} too large");
             Ok(true)
@@ -128,30 +154,28 @@ fn prepare(image: &Path, root: &Path, out: &Path, assets: &[kit::Asset]) -> Resu
             listed(&manifest, &format!("{OVERLAY}/{name}"), &data)?;
             data
         };
-        if let Some(asset) = assets.iter().find(|a| rel == format!("{SAPD_ASSETS_DIR}/{}", a.name)) {
-            kit::check_asset(asset, data.len() as u64, &sha256_hex(&data))?;
-        } else {
-            let kind: u32 = if rel == SAPD_DAEMON { 2 } else { 6 };
-            let slices = macho::describe(&data).map_err(anyhow::Error::msg)?;
-            ensure!(data.get(12..16) == Some(&kind.to_le_bytes()) && slices.len() == 1, "wrong Mach-O type for {rel}");
-            let slice = &slices[0];
-            ensure!(
-                matches!(slice.arch.as_str(), "arm64" | "arm64e") && slice.platform.as_deref() == Some("ios"),
-                "wrong platform for {rel}"
-            );
-            if let Some(trust) = &trust {
-                let hashes = trust.get("cdhashes").and_then(json::Value::as_list).context("missing owner trust")?;
-                ensure!(
-                    hashes.iter().filter_map(json::Value::as_str).any(|h| h.eq_ignore_ascii_case(&slice.cdhash)),
-                    "untrusted {rel}"
-                );
-            }
-        }
+        verify_member(&rel, &data, assets, trust.as_ref())?;
         payload.insert(rel, data);
+    }
+    for (rel, limit) in optional {
+        let name = format!("oneios/sapd/{rel}");
+        let data = if sidecar {
+            files.remove(&name)
+        } else if overlay.join(&name).try_exists()? {
+            let data = read(&overlay.join(&name), limit)?;
+            listed(&manifest, &format!("{OVERLAY}/{name}"), &data)?;
+            Some(data)
+        } else {
+            None
+        };
+        if let Some(data) = data {
+            verify_member(&rel, &data, assets, trust.as_ref())?;
+            payload.insert(rel, data);
+        }
     }
     // The caller mounts only after a successful ready response. Never activate a previous session on error.
     for (rel, data) in payload {
-        let mode = if rel == SAPD_DAEMON || rel == MESCAL_DYLIB { 0o755 } else { 0o644 };
+        let mode = if rel == SAPD_DAEMON || rel == MESCAL_DYLIB || rel == APPLEID_DYLIB { 0o755 } else { 0o644 };
         install(out, &format!("payload/{rel}"), &data, mode)?;
     }
     install(out, "launchd.plist", &cache, 0o644)?;
@@ -276,6 +300,7 @@ mod tests {
         assert_eq!(bin.metadata().unwrap().ino(), ino);
         assert_eq!(out.join("payload").metadata().unwrap().mode() & 0o777, 0o755);
         assert!(!out.join("payload/lib/liboneios-activation.dylib").exists());
+        assert!(!out.join("payload/lib/liboneios-appleid.dylib").exists());
         let cache = document(&out.join("launchd.plist")).unwrap();
         let jobs = cache.get("LaunchDaemons").unwrap();
         assert!(jobs.get("stock").unwrap().truthy());
@@ -285,6 +310,19 @@ mod tests {
         assert!(job.get("RunAtLoad").unwrap().truthy());
         assert!(job.get("KeepAlive").unwrap().truthy());
         assert_eq!(fs::read(dir.join(CACHE)).unwrap(), orig);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stages_verified_appleid_dylib_when_present() {
+        let (dir, mut files) = fixture("appleid");
+        let appleid = files[3].2.clone();
+        files.push((format!("oneios/sapd/{APPLEID_DYLIB}"), 0o755, appleid));
+        fs::write(dir.join("kernel.kc.gpuaddon"), addon::pack(&files).unwrap()).unwrap();
+        let out = dir.join("out");
+        assert_eq!(prepare(&dir, &dir, &out, &[ASSET]).unwrap(), "ready (image add-on)");
+        assert!(out.join("payload/lib/liboneios-appleid.dylib").is_file());
+        assert_eq!(out.join("payload/lib/liboneios-appleid.dylib").metadata().unwrap().mode() & 0o777, 0o755);
         fs::remove_dir_all(dir).unwrap();
     }
 
