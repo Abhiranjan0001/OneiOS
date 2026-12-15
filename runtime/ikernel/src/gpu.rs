@@ -459,7 +459,9 @@ fn host_cstr() -> &'static CStr {
 // flight, kept for the next. A fork's child has none of its parent's.
 static g_plain_lock: Mutex = Mutex::new();
 static g_plain: Global<Vec<c_int>> = Global::new(Vec::new());
-static g_plain_pid: Global<i32> = Global::new(0);
+// Includes connections being established and requests awaiting their reply.
+static g_plain_all: Global<Vec<c_int>> = Global::new(Vec::new());
+const PLAIN_PRIVATE_FD: c_int = 2000; // above spawn's CLOEXEC_DEFAULT sweep, like fileports
 
 // The surface RAM's file here: -1 before the first ask, -2 where the host explicitly answered
 // kIOReturnUnsupported, >= 0 once opened. Atomic fast path avoids locking g_ram_lock per surface.
@@ -540,13 +542,17 @@ fn dial_if_ready(
 // Report a refused listener whichever caller discovers it. As before, only client
 // opens and attaches report process-local errors (e.g. a full descriptor table).
 fn dial(report_local_error: bool) -> c_int {
+    dial_with(report_local_error, || dial_socket(host_cstr()))
+}
+
+fn dial_with(report_local_error: bool, connect: impl FnOnce() -> Result<c_int, c_int>) -> c_int {
     // SAFETY: use_host installs this zeroed arena word before forking. It lives for the session.
     let Some(retry_at) = (unsafe { g_retry_at_ms.load(Ordering::Acquire).as_ref() }) else { return -1 };
     let now_ms = || {
         let t = monotonic();
         t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000
     };
-    match dial_if_ready(retry_at, now_ms, || dial_socket(host_cstr())) {
+    match dial_if_ready(retry_at, now_ms, connect) {
         Some(Ok(fd)) => fd,
         Some(Err(error)) if report_local_error || error == libc::ECONNREFUSED => {
             logf!("ikernel: the GPU's host at %s is gone (errno %d)", host_cstr().as_ptr(), error);
@@ -557,12 +563,26 @@ fn dial(report_local_error: bool) -> c_int {
 }
 
 fn dial_socket(path: &CStr) -> Result<c_int, c_int> {
+    let fd = new_socket()?;
+    if let Err(error) = connect_host(fd, path) {
+        close_fd(fd);
+        return Err(error);
+    }
+    Ok(fd)
+}
+
+fn new_socket() -> Result<c_int, c_int> {
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        Err(errno())
+    } else {
+        Ok(fd)
+    }
+}
+
+fn connect_host(fd: c_int, path: &CStr) -> Result<(), c_int> {
     // SAFETY: plain socket calls on a local sockaddr_un.
     unsafe {
-        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
-        if fd < 0 {
-            return Err(errno());
-        }
         let mut addr: libc::sockaddr_un = core::mem::zeroed();
         addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
         let host = path.to_bytes();
@@ -575,11 +595,9 @@ fn dial_socket(path: &CStr) -> Result<c_int, c_int> {
         }
         let path_off = core::mem::offset_of!(libc::sockaddr_un, sun_path);
         if libc::connect(fd, (&addr as *const libc::sockaddr_un).cast(), (path_off + len) as libc::socklen_t) != 0 {
-            let error = errno();
-            libc::close(fd);
-            return Err(error);
+            return Err(errno());
         }
-        Ok(fd)
+        Ok(())
     }
 }
 
@@ -1440,11 +1458,7 @@ pub fn reset_after_fork() {
         *g!(g_client) = 0;
         *g!(g_key) = 0;
         g!(g_blocks).clear();
-        for &fd in g!(g_plain).iter() {
-            close_fd(fd);
-        }
-        g!(g_plain).clear();
-        *g!(g_plain_pid) = 0;
+        close_plain();
         if *g!(g_display_fd) >= 0 {
             close_fd(*g!(g_display_fd));
         }
@@ -1796,36 +1810,64 @@ pub fn present_rgb(surface: u32, copied: Option<&mut bool>, since_ns: u64, perio
     shown
 }
 
+fn close_plain() {
+    for fd in g!(g_plain_all).drain(..) {
+        close_fd(fd);
+    }
+    g!(g_plain).clear();
+}
+
+pub(crate) fn before_fork() -> Hold<'static> {
+    g_plain_lock.hold()
+}
+
+pub(crate) fn after_fork(guard: Hold<'static>, child: bool) {
+    if child {
+        close_plain();
+    }
+    drop(guard);
+}
+
 fn take_plain_fd() -> c_int {
-    let mut fd: c_int = -1;
     {
         let _hold = g_plain_lock.hold();
-        if *g!(g_plain_pid) != getpid() {
-            for &old in g!(g_plain).iter() {
-                close_fd(old);
+        if let Some(fd) = g!(g_plain).pop() {
+            return fd;
+        }
+    }
+    dial_with(false, || {
+        let fd = {
+            // Fork must see even a socket that has not connected yet. Never
+            // hold this lock across connect, sendmsg or recvmsg.
+            let _hold = g_plain_lock.hold();
+            let mut fd = new_socket()?;
+            if fd < PLAIN_PRIVATE_FD {
+                let high = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, PLAIN_PRIVATE_FD) };
+                if high >= 0 {
+                    close_fd(fd);
+                    fd = high;
+                }
             }
-            g!(g_plain).clear();
-            *g!(g_plain_pid) = getpid();
+            g!(g_plain_all).push(fd);
+            fd
+        };
+        if let Err(error) = connect_host(fd, host_cstr()) {
+            give_plain_fd(fd, false);
+            return Err(error);
         }
-        if let Some(f) = g!(g_plain).pop() {
-            fd = f;
-        }
-    }
-    if fd < 0 {
-        fd = dial(false);
-    }
-    fd
+        Ok(fd)
+    })
 }
 
 fn give_plain_fd(fd: c_int, good: bool) {
-    if !good {
-        close_fd(fd);
-        return;
-    }
     let _hold = g_plain_lock.hold();
-    if *g!(g_plain_pid) == getpid() && g!(g_plain).len() < 8 {
+    if good && fd >= PLAIN_PRIVATE_FD && g!(g_plain).len() < 8 {
         g!(g_plain).push(fd);
     } else {
+        let all = g!(g_plain_all);
+        if let Some(i) = all.iter().position(|&v| v == fd) {
+            all.swap_remove(i);
+        }
         close_fd(fd);
     }
 }
@@ -2115,6 +2157,37 @@ mod tests {
         assert_eq!(row_alignment_of(&make(2, 256, sz), sz as u32), 64);
         assert_eq!(row_alignment_of(&make(3, 256, sz - 1), (sz - 1) as u32), 64);
         assert_eq!(row_alignment_of(&make(3, 256, sz - 1), sz as u32), 64);
+    }
+
+    #[test]
+    fn fork_drops_both_borrowed_and_idle_plain_connections_only_in_child() {
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b) = UnixStream::pair().unwrap();
+        let (idle, borrowed) = (a.into_raw_fd(), b.into_raw_fd());
+        let pool = before_fork();
+        g!(g_plain_all).extend([idle, borrowed]);
+        g!(g_plain).push(idle);
+        // SAFETY: child only drops inherited descriptors and exits via _exit.
+        unsafe {
+            let pid = libc::fork();
+            after_fork(pool, pid == 0);
+            if pid == 0 {
+                let closed = libc::fcntl(idle, libc::F_GETFD) == -1 && libc::fcntl(borrowed, libc::F_GETFD) == -1;
+                libc::_exit(i32::from(!closed));
+            }
+            assert!(pid > 0);
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+            assert_eq!(take_plain_fd(), idle);
+            assert!(libc::fcntl(idle, libc::F_GETFD) >= 0 && libc::fcntl(borrowed, libc::F_GETFD) >= 0);
+        }
+        give_plain_fd(idle, false);
+        give_plain_fd(borrowed, false);
+        let _pool = before_fork();
+        assert!(g!(g_plain_all).is_empty());
     }
 
     #[test]

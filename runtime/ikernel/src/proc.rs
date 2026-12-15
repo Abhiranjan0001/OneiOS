@@ -129,7 +129,9 @@ fn fork_guest() -> libc::pid_t {
     torch::before_fork();
     hostlink::torch_before_fork();
     trap::necp_before_fork();
+    let gpu_pool = gpu::before_fork();
     let (child, saved_errno) = aio.fork();
+    gpu::after_fork(gpu_pool, child == 0);
     if child == 0 {
         // A sibling may have started exit between fork preparation and the
         // host fork. Reset before any helper can take a shared lock.

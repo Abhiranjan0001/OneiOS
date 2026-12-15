@@ -3104,6 +3104,17 @@ closing independently. Fence closing and first-buffer logging happen
 outside the scanout mutex. For the commands and guest verification see
 [Building OneiOS](building.md).
 
+### Native guest graphics backports
+
+In the [second iDroid pass](port-handoff/idroid-next.md), iKernel tracks GPU
+event sockets during connection and borrowing so a fork can close its inherited
+copies. Large replies reuse per-thread storage with a per-call length limit.
+See [fork ownership](https://github.com/tiann/iDroid/pull/2056) and
+[reply storage](https://github.com/tiann/iDroid/pull/1758). The changes leave
+the display connection and the separately pinned renderer in place.
+IOSurface now supports cross-process keyed values, protects pending lookups
+from concurrent release and normalizes linear `&20h` to `2C0h` (RG16Float).
+
 ### Native Android GPU port, 15 December 2026
 
 The iKernel GPU build pins [Metal2Vulkan a8ff25327](https://github.com/steelbrain/metal2vulkan/commit/a8ff253277bad736023ab2a0365fe148d4fb28c9).
