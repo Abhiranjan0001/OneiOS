@@ -944,9 +944,13 @@ takeover_checks() { # <xnuhost to ask>
     if [ "$ENGINE" = ikernel ]; then
         case "$info" in
             *" device=galaxy-tab-s9-wifi "*)
-                for part in sbin/launchd .system-volume private/var/.data-volume System/Library/Extensions/reims-graphics.bundle/reims-graphics; do
+                for part in .system-volume private/var/.data-volume; do
                     [ -f "$STAGE/ikernel-root/$part" ] ||
                         refuse "Incomplete Tab S9 ikernel-root ($part missing). Run prepare-tab-s9-ikernel before takeover."
+                done
+                for part in sbin/launchd System/Library/Caches/idroid/registry.bin System/Library/xpc/launchd.plist System/Library/Extensions/reims-graphics.bundle/reims-graphics; do
+                    [ -f "$STAGE/ikernel-root/$part" ] && [ -s "$STAGE/ikernel-root/$part" ] ||
+                        refuse "Incomplete Tab S9 root ($part missing or empty). Keep One UI running and verify the prepared root."
                 done
                 [ "$(dd if="$STAGE/disks/disk0s1" bs=1 skip=32 count=4 2>/dev/null)" = NXSB ] ||
                     refuse "Missing or invalid Tab S9 native APFS disk (disks/disk0s1)"
@@ -2122,10 +2126,12 @@ clocks_top_pick "$X"
 # after the runtime hashes, profile, offline root and free space have passed.
 # This still runs before any One UI service is stopped.
 services="$STAGE/runtime/lib/guest/TabS9Services.bundle"
-if [ "$P_MODEL:$ENGINE:$I_BUILD" = "SM-X710:ikernel:24A446" ] && [ -d "$services" ]; then
+if [ "$P_MODEL:$ENGINE:$I_BUILD" = "SM-X710:ikernel:24A446" ]; then
+    [ -d "$services" ] && [ -x "$STAGE/runtime/bin/fwprep" ] ||
+        refuse "Missing Tab S9 guest services or fwprep. Reimport the complete X710 runtime."
     set -- tab-s9-services -root "$STAGE/ikernel-root" -guest "$services"
     if [ "$MODE" = --check ]; then set -- "$@" -check; fi
-    "$STAGE/runtime/bin/fwprep" "$@" || refuse "Tab S9 audio and DNS setup failed. See the fwprep error above."
+    "$STAGE/runtime/bin/fwprep" "$@" || refuse "Tab S9 guest service setup failed. See the fwprep error above."
 fi
 
 echo "Preflight passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image iOS $I_VERSION $I_BUILD format $I_FORMAT, busybox $BB, SELinux $(getenforce 2>/dev/null))"

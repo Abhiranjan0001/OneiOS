@@ -12,6 +12,7 @@ build = "build.rs"
 
 [dependencies]
 libc = "0.2"
+plist = { version = "1.10.3", default-features = false }
 sha2 = "0.10"
 
 [features]

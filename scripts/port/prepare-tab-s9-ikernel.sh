@@ -10,14 +10,19 @@ fail() { echo "$*" >&2; exit 1; }
 [ "$(getprop ro.product.model)" = SM-X710 ] || fail "Expected SM-X710"
 [ "$#" = 1 ] || fail "Pass --sync, --from-app or a local iPad17,3 24A446 IPSW path"
 [ -x "$R/bin/fwprep" ] && [ -x "$R/bin/ikernel" ] && [ -x "$R/lib/guest/reims-graphics.bundle/reims-graphics" ] || fail "Incomplete iKernel runtime"
-for proc in ikernel xnuhost; do
+[ -d "$R/lib/guest/TabS9Services.bundle" ] || fail "Missing Tab S9 guest services"
+for proc in ikernel ikernel-gpuhost xnuhost; do
     if pidof "$proc" >/dev/null 2>&1; then fail "Stop $proc before setup"; fi
 done
 sync_services() {
     "$R/bin/fwprep" tab-s9-services -root "$1" -guest "$R/lib/guest/TabS9Services.bundle"
 }
 if [ "$1" = --sync ]; then
-    [ -f "$dest/.system-volume" ] && [ -s "$dest/sbin/launchd" ] || fail "Missing prepared iKernel root"
+    [ -f "$dest/.system-volume" ] && [ -f "$dest/private/var/.data-volume" ] || fail "Missing prepared volume markers"
+    for part in sbin/launchd System/Library/Caches/idroid/registry.bin "$bundle/reims-graphics"; do
+        [ -f "$dest/$part" ] && [ -s "$dest/$part" ] || fail "Missing or empty $part"
+    done
+    [ "$(dd if="$S/disks/disk0s1" bs=1 skip=32 count=4 2>/dev/null)" = NXSB ] || fail "Missing APFS disk header"
     sync_services "$dest"
     exit 0
 fi

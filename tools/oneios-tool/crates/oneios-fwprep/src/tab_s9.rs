@@ -98,7 +98,18 @@ fn asset_service(root: &Path, cache: &[u8]) -> Result<(Option<Vec<u8>>, bool)> {
         .and_then(Value::as_dictionary_mut)
         .ok_or_else(|| errorf!("missing LaunchDaemons"))?;
     let matches = |v: &Value| str_field(v, "Label") == ASSET;
-    if jobs.values().any(matches) {
+    if let Some(current) = jobs.values_mut().find(|job| matches(job)) {
+        let Some(spec) = current.as_dictionary_mut() else {
+            return Ok((None, false));
+        };
+        if !spec.get("MachServices").and_then(Value::as_dictionary).is_some_and(|services| !services.is_empty()) {
+            return Ok((None, false));
+        }
+        let before = spec.len();
+        crate::launchd::make_on_demand(spec);
+        if before != spec.len() {
+            return Ok((Some(crate::plistx::marshal_binary(&doc)?), true));
+        }
         return Ok((None, true));
     }
     let original = checked_file(root, "System/Library/xpc/launchd.plist.orig")?;
@@ -224,6 +235,27 @@ mod tests {
             fs::write(path, data).unwrap();
         }
         (root, guest)
+    }
+
+    #[test]
+    fn current_asset_job_needs_a_listener_and_runs_on_demand() {
+        let (root, _) = setup();
+        let cache = |services| {
+            marshal_binary(&dict([(
+                "LaunchDaemons",
+                dict([("asset", dict([("Label", s(ASSET)), ("MachServices", services), ("KeepAlive", b(true))]))]),
+            )]))
+            .unwrap()
+        };
+        assert_eq!(asset_service(root.path(), &cache(dict([]))).unwrap(), (None, false));
+        let (changed, available) = asset_service(root.path(), &cache(dict([(ASSET, b(true))]))).unwrap();
+        assert!(available);
+        let raw = changed.unwrap();
+        assert_eq!(asset_service(root.path(), &raw).unwrap(), (None, true));
+        let doc = unmarshal(&raw).unwrap();
+        let job =
+            doc.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap()["asset"].as_dictionary().unwrap();
+        assert!(!job.contains_key("KeepAlive") && job.contains_key("MachServices"));
     }
 
     #[test]

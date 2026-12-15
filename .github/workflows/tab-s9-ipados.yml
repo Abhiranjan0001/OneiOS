@@ -109,7 +109,7 @@ jobs:
           cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-fwprep
           cargo test --locked --manifest-path runtime/ikernel/Cargo.toml -- --test-threads=1
           cargo test --locked --manifest-path runtime/ikernel-gpuhost/Cargo.toml
-          cargo test --locked --manifest-path runtime/Cargo.toml -p xnuloader -p xnuhost -- --test-threads=1
+          cargo test --locked --manifest-path runtime/Cargo.toml -p xnuloader -p xnuhost -p oneencoder -- --test-threads=1
           cargo test --locked --manifest-path runtime/Cargo.toml -p oneios-display
           cargo test --locked --manifest-path runtime/Cargo.toml -p onebridges -- --skip audio::test_audio_helper::audio_helper
 
@@ -206,7 +206,7 @@ jobs:
     timeout-minutes: 75
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: '0.99.10-tabs9ikernel'
+      VERSION: '0.99.11-tabs9ikernel'
       ONEIOS_TAB_S9_GPU: '1'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'

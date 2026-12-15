@@ -135,6 +135,12 @@ The return log shows whether the watcher saw the request, stopped xnuhost, and r
 
 Keep the hosted image staged for the app preflight. Native mode uses its own root and DRM takeover. The [0.99.7 build](https://github.com/Abhiranjan0001/OneiOS/commit/56cc4fbd) reached SpringBoard on the SM-X710 with Reims presentation and an in-place volume-key return. Audio, Safari and Home Screen rendering had problems. Back up the tablet first. Android takeover is preselected on SM-X710. XNU allows you to uncheck it. Native iKernel always uses takeover and needs the prepared root before switching.
 
+### Recorder and preflight test on 0.99.11-tabs9ikernel
+
+The SM-X710 session recorded two replayd crashes while validating MaxKeyFrameInterval. The video bridge now passes the frame interval, duration limit, expected frame rate and bitrate to the encoder. If the guest sets these after opening the stream, the bridge applies the batch before submitting the first frame. The still image path stays all-intra. The guest service check now requires a listener before clearing the JetEngine override. The switch refuses incomplete native files before stopping Android. Keep the existing root and data.
+
+On hardware, start a 15-second recording while scrolling, stop and play it back. Check sound, motion and the saved duration. Inspect the session log for coded frames and any replayd exception. Check the App Store catalog without signing in. Test both cameras and compare shader failures for StyleEngine and H13FastPostDemosaicProc. Check the Home Screen and Customize as below, then confirm the return to One UI. The [previous display patch](https://github.com/Abhiranjan0001/OneiOS/commit/ca72d878) is included.
+
 ### Display test on 0.99.10-tabs9ikernel
 
 The [previous runtime](https://github.com/Abhiranjan0001/OneiOS/commit/a79196a6) left the firmware artwork subtype and display rotation untouched. The J820 now uses the profile's 2752 artwork family, 2x backing scale and zero additional rotation on the 2560×1600 landscape framebuffer. On the first launch the runtime refreshes MobileGestalt's derived cache. It keeps the icon layout, wallpaper choices and app data.

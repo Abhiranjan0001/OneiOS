@@ -2016,7 +2016,80 @@ impl SessionShared {
     }
 }
 
+const VIDEO_KEYS: [&str; 4] =
+    ["MaxKeyFrameInterval", "MaxKeyFrameIntervalDuration", "ExpectedFrameRate", "AverageBitRate"];
+
+#[derive(Default, Clone, Copy, PartialEq)]
+struct VideoControls {
+    gop: u32,
+    seconds: f64,
+    fps: u32,
+    bitrate: u32,
+}
+
+impl VideoControls {
+    fn fields(self, tiles: bool) -> (u32, u32, u32) {
+        if tiles {
+            return (0, 1, 0);
+        }
+        let frames = if self.gop == 0 { u32::MAX } else { self.gop };
+        let timed = if self.seconds > 0.0 {
+            (self.seconds * f64::from(if self.fps == 0 { 30 } else { self.fps })).floor().max(1.0) as u32
+        } else {
+            u32::MAX
+        };
+        (self.bitrate, frames.min(timed), self.fps)
+    }
+    fn set(&mut self, key: &str, v: &plist::Value) -> Result<(), i32> {
+        if !VIDEO_KEYS.contains(&key) {
+            return Ok(());
+        }
+        let val = v.as_real().or_else(|| v.as_unsigned_integer().map(|n| n as f64)).ok_or(VT_PARAMETER_ERR)?;
+        if !val.is_finite() || val < 0.0 {
+            return Err(VT_PARAMETER_ERR);
+        }
+        match key {
+            "MaxKeyFrameInterval" if val.fract() == 0.0 && val <= i32::MAX as f64 => self.gop = val as u32,
+            "MaxKeyFrameIntervalDuration" if val <= i32::MAX as f64 => self.seconds = val,
+            "ExpectedFrameRate" if val <= 240.0 => self.fps = val.round() as u32,
+            "AverageBitRate" if val <= i32::MAX as f64 => self.bitrate = val.round() as u32,
+            _ => return Err(VT_PARAMETER_ERR),
+        }
+        Ok(())
+    }
+    fn updated(mut self, mut msg: &[u8], multi: bool) -> Result<Self, i32> {
+        let parse = |bytes: &[u8]| {
+            if bytes.len() > 65536 || !bytes.starts_with(b"bplist00") {
+                return Err(VT_PARAMETER_ERR);
+            }
+            plist::Value::from_reader(std::io::Cursor::new(bytes)).map_err(|_| VT_PARAMETER_ERR)
+        };
+        if multi {
+            while let Some(a) = next_atom(&mut msg) {
+                if a.kind != cc(b"para") || a.body.len() < 8 || be32(&a.body[4..8]) != cc(b"=pls") {
+                    continue;
+                }
+                let value = parse(&a.body[8..])?;
+                if let Some(dict) = value.as_dictionary() {
+                    for (key, v) in dict {
+                        self.set(key, v)?;
+                    }
+                }
+            }
+        } else if let Some(key) = find_param(msg, cc(b",key")).and_then(|p| parse_plist_string(p.value)) {
+            if VIDEO_KEYS.contains(&key.as_str()) {
+                let val = find_param(msg, cc(b",val")).ok_or(VT_PARAMETER_ERR)?;
+                self.set(&key, &parse(val.value)?)?;
+            }
+        }
+        Ok(self)
+    }
+}
+
 struct Session {
+    controls: VideoControls,
+    opened_controls: VideoControls,
+    submitted: bool,
     codec: u32,
     encoder: bool,
     tiles: bool,
@@ -2041,6 +2114,9 @@ struct Session {
 impl Session {
     fn new(codec: u32, encoder: bool) -> Self {
         Self {
+            controls: VideoControls::default(),
+            opened_controls: VideoControls::default(),
+            submitted: false,
             codec,
             encoder,
             tiles: false,
@@ -2138,16 +2214,24 @@ impl LinkIo {
         }
     }
 
-    fn open_encode_sync(&self, codec_idx: u32, fourcc: u32, width: u32, height: u32, tiles: bool) -> (u32, i32, u32) {
+    fn open_encode_sync(
+        &self,
+        codec_idx: u32,
+        fourcc: u32,
+        width: u32,
+        height: u32,
+        tiles: bool,
+        controls: VideoControls,
+    ) -> (u32, i32, u32) {
         let tag = self.next_tag.fetch_add(1, Ordering::Relaxed).max(1);
         let waiter = Arc::new((Mutex::new(PendingOpen { result: None }), Condvar::new()));
         self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).insert(tag, waiter.clone());
         let mut payload = [0u8; 36];
-        let gop = if tiles { 1u32 } else { u32::MAX };
+        let (bitrate, gop, fps) = controls.fields(tiles);
         // Explicit VBR selects the low-latency video path for HEVC as well as AVC.
         // HEIC tiles retain all-intra still-image rate control.
         let bitrate_mode = if tiles { 0 } else { 1 };
-        let fields = [codec_idx, fourcc, width, height, 0, gop, 0, bitrate_mode, 2];
+        let fields = [codec_idx, fourcc, width, height, bitrate, gop, fps, bitrate_mode, 2];
         for (i, v) in fields.into_iter().enumerate() {
             payload[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
@@ -3169,7 +3253,11 @@ impl Client {
             x if x == cc(b"dcap") => self.handle_dcap(&h, msg),
             x if x == cc(b"dcan") => self.handle_dcan(&h, msg),
             x if x == cc(b"+dec") || x == cc(b"+enc") => self.handle_create(&h, msg, x == cc(b"+enc")),
-            x if x == cc(b"dset") || x == cc(b"dmul") || x == cc(b"eset") || x == cc(b"emul") || x == cc(b"epfr") => {
+            x if x == cc(b"eset") || x == cc(b"emul") => {
+                let result = self.update_video(&h.uuid, msg, x == cc(b"emul"));
+                self.reply_status(&h, result);
+            }
+            x if x == cc(b"dset") || x == cc(b"dmul") || x == cc(b"epfr") => {
                 self.reply_status(&h, 0);
             }
             x if x == cc(b"dsup") || x == cc(b"esup") => self.handle_supported_props(&h, x == cc(b"esup")),
@@ -3419,6 +3507,31 @@ impl Client {
         let _ = self.send_guest(&w.into_bytes());
     }
 
+    fn update_video(&mut self, uuid: &[u8; 16], msg: &[u8], multi: bool) -> i32 {
+        let Some(s) = self.sessions.get_mut(uuid).filter(|s| s.encoder) else {
+            return VT_INVALID_SESSION;
+        };
+        if s.tiles {
+            return 0;
+        }
+        let controls = match s.controls.updated(msg, multi) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if s.submitted && controls != s.controls {
+            // Never restart a live stream and lose its pending samples.
+            if (VideoControls { bitrate: controls.bitrate, ..s.controls }) != controls || controls.bitrate == 0 {
+                return VT_PROPERTY_NOT_SUPPORTED;
+            }
+            if !self.io.send(ocdc_message(MSG_ENC_SET_BITRATE, s.host_session, &controls.bitrate.to_le_bytes())) {
+                return VT_MALFUNCTION;
+            }
+            s.opened_controls = controls;
+        }
+        s.controls = controls;
+        0
+    }
+
     fn handle_supported_props(&self, h: &VtHeader, encoder: bool) {
         let mut p = Plist::default();
         let k_pt = p.string("PropertyType");
@@ -3431,7 +3544,16 @@ impl Client {
         } else {
             p.string("UsingHardwareAcceleratedVideoDecoder")
         };
-        let sup = p.dict(&[(name, desc)]);
+        let mut entries = vec![(name, desc)];
+        if encoder {
+            let number = p.string("Number");
+            let writable = p.string("ReadWrite");
+            let numeric = p.dict(&[(k_pt, number), (k_rw, writable)]);
+            for key in VIDEO_KEYS {
+                entries.push((p.string(key), numeric));
+            }
+        }
+        let sup = p.dict(&entries);
         let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
         w.s32(cc(b",err"), 0);
         w.plist(cc(b",sup"), &p, sup);
@@ -3442,7 +3564,28 @@ impl Client {
         let expected =
             if encoder { "UsingHardwareAcceleratedVideoEncoder" } else { "UsingHardwareAcceleratedVideoDecoder" };
         let key_name = find_param(msg, cc(b",key")).and_then(|p| parse_plist_string(p.value));
-        if key_name.as_deref() == Some(expected) {
+        if let Some(key) = key_name.as_deref().filter(|key| encoder && VIDEO_KEYS.contains(key)) {
+            let Some(session) = self.sessions.get(&h.uuid).filter(|s| s.encoder) else {
+                self.reply_status(h, VT_INVALID_SESSION);
+                return;
+            };
+            let c = session.controls;
+            let value = match key {
+                "MaxKeyFrameInterval" => plist::Value::from(c.gop),
+                "MaxKeyFrameIntervalDuration" => plist::Value::from(c.seconds),
+                "ExpectedFrameRate" => plist::Value::from(c.fps),
+                _ => plist::Value::from(c.bitrate),
+            };
+            let mut bytes = Vec::new();
+            if value.to_writer_binary(&mut bytes).is_err() {
+                self.reply_status(h, VT_MALFUNCTION);
+                return;
+            }
+            let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
+            w.s32(cc(b",err"), 0);
+            w.para(cc(b",val"), cc(b"=pls"), &bytes);
+            let _ = self.send_guest(&w.into_bytes());
+        } else if key_name.as_deref() == Some(expected) {
             let mut p = Plist::default();
             let yes = p.boolean(true);
             let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
@@ -3658,7 +3801,10 @@ impl Client {
 
         let s = self.sessions.get_mut(uuid).unwrap();
         Self::teardown_session(&self.io, s);
-        let (host_session, err, coding) = self.io.open_encode_sync(enc_idx, fourcc, coded_w, coded_h, tiles);
+        let (host_session, err, coding) =
+            self.io.open_encode_sync(enc_idx, fourcc, coded_w, coded_h, tiles, s.controls);
+        s.opened_controls = s.controls;
+        s.submitted = false;
         if err != 0 || host_session == 0 {
             return if err != 0 { err } else { VT_MALFUNCTION };
         }
@@ -3761,7 +3907,7 @@ impl Client {
         if pts_p.value.len() < 24 || uui_p.value.len() < 16 {
             return VT_PARAMETER_ERR;
         }
-        let (w, h, need_reopen_10bit) = {
+        let (w, h, ten_bit, reopen) = {
             let Some(s) = self.sessions.get(uuid) else { return VT_INVALID_SESSION };
             if !s.encoder || s.host_session == 0 {
                 return VT_PARAMETER_ERR;
@@ -3771,10 +3917,13 @@ impl Client {
             if sample_bytes == 0 && (fmt != PIXEL_FORMAT_BGRA || s.output_sample_bytes != 1) {
                 return VT_PARAMETER_ERR;
             }
-            (s.width, s.height, sample_bytes == 2 && !s.ten_bit)
+            let ten_bit = sample_bytes == 2 || s.ten_bit;
+            (s.width, s.height, ten_bit, ten_bit != s.ten_bit || s.opened_controls != s.controls)
         };
-        if need_reopen_10bit {
-            let err = self.open_encoder_session(uuid, w, h, false, true, false);
+        // AVAssetWriter sets properties after esta. Apply the whole batch
+        // once before the first frame without a second pixel-format announcement.
+        if reopen {
+            let err = self.open_encoder_session(uuid, w, h, false, ten_bit, false);
             if err != 0 {
                 return err;
             }
@@ -3789,12 +3938,13 @@ impl Client {
                 dur.copy_from_slice(&d.value[..24]);
             }
         }
-        let Some(s) = self.sessions.get(uuid) else { return VT_INVALID_SESSION };
+        let Some(s) = self.sessions.get_mut(uuid) else { return VT_INVALID_SESSION };
         let (lock, cv) = &*s.shared;
         let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
         if !g.can_queue_encode() {
             return VT_MALFUNCTION;
         }
+        s.submitted = true;
         g.events.push_back(SessionEvent::EncodeFrame(EncodeFrameItem {
             frame_id,
             host_pts_us: 0,
@@ -4348,7 +4498,12 @@ mod tests {
                     }
                     MSG_ENC_OPEN => {
                         let tiles = p[8..12] == 96u32.to_le_bytes();
-                        assert_eq!(p[20..24], if tiles { 1u32 } else { u32::MAX }.to_le_bytes());
+                        let gop = u32::from_le_bytes(p[20..24].try_into().unwrap());
+                        if tiles {
+                            assert_eq!(gop, 1);
+                        } else {
+                            assert!(matches!(gop, u32::MAX | 45));
+                        }
                         assert_eq!(p[28..32], u32::from(!tiles).to_le_bytes());
                         let mut r = [0u8; 12];
                         r[0..4].copy_from_slice(&h.session.to_le_bytes());
@@ -4619,6 +4774,30 @@ mod tests {
     }
 
     #[test]
+    fn video_control_batch_is_atomic_and_tiles_are_unchanged() {
+        let mut p = Plist::default();
+        let items = [
+            ("MaxKeyFrameInterval", 120),
+            ("ExpectedFrameRate", 60),
+            ("AverageBitRate", 8000000),
+            ("MaxKeyFrameIntervalDuration", 1),
+        ]
+        .map(|(k, v)| (p.string(k), p.integer(v)));
+        let top = p.dict(&items);
+        let mut msg = VtWriter::new(cc(b"emul"), FLAG_REQUEST, &[0; 16], 1);
+        msg.plist(cc(b",prp"), &p, top);
+        let controls = VideoControls::default().updated(&msg.into_bytes(), true).unwrap();
+        assert_eq!(controls.fields(false), (8000000, 60, 60));
+        assert_eq!(controls.fields(true), (0, 1, 0));
+        let mut bad = VtWriter::new(cc(b"emul"), FLAG_REQUEST, &[0; 16], 2);
+        bad.para(cc(b",prp"), cc(b"=pls"), b"bplist00");
+        assert!(controls.updated(&bad.into_bytes(), true).is_err());
+        let mut invalid = controls;
+        assert!(invalid.set("ExpectedFrameRate", &plist::Value::from(f64::NAN)).is_err());
+        assert_eq!(invalid.fields(false), controls.fields(false));
+    }
+
+    #[test]
     fn encoder_session_lifecycle_emits_efds_and_eemt() {
         let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let path = temp_sock_path("enc");
@@ -4668,6 +4847,32 @@ mod tests {
         assert_eq!(parse_vt_header(&epba).unwrap().msg_type, cc(b"Epba"));
         let r_sta = dequeue_guest(queue_addr);
         assert_eq!(param_s32(&r_sta, cc(b",err")), Some(0));
+
+        // ReplayKit queries the supported keys and configures its GOP after esta.
+        send_guest_msg(handle, send_addr, &VtWriter::new(cc(b"esup"), FLAG_REQUEST, &uuid, 70).into_bytes(), &[]);
+        let response = dequeue_guest(queue_addr);
+        let supported =
+            plist::Value::from_reader(std::io::Cursor::new(find_param(&response, cc(b",sup")).unwrap().value)).unwrap();
+        for key in VIDEO_KEYS {
+            let desc = supported.as_dictionary().unwrap()[key].as_dictionary().unwrap();
+            assert_eq!(desc["PropertyType"].as_string(), Some("Number"));
+            assert_eq!(desc["ReadWriteStatus"].as_string(), Some("ReadWrite"));
+        }
+        let mut params = Plist::default();
+        let key = params.string("MaxKeyFrameInterval");
+        let period = params.integer(45);
+        let mut set = VtWriter::new(cc(b"eset"), FLAG_REQUEST, &uuid, 71);
+        set.plist(cc(b",key"), &params, key);
+        set.plist(cc(b",val"), &params, period);
+        send_guest_msg(handle, send_addr, &set.into_bytes(), &[]);
+        assert_eq!(param_s32(&dequeue_guest(queue_addr), cc(b",err")), Some(0));
+        let mut copy = VtWriter::new(cc(b"ecop"), FLAG_REQUEST, &uuid, 72);
+        copy.plist(cc(b",key"), &params, key);
+        send_guest_msg(handle, send_addr, &copy.into_bytes(), &[]);
+        let reply = dequeue_guest(queue_addr);
+        let readback =
+            plist::Value::from_reader(std::io::Cursor::new(find_param(&reply, cc(b",val")).unwrap().value)).unwrap();
+        assert_eq!(readback.as_unsigned_integer(), Some(45));
 
         // Submit `efrm` with a 128x128 `420v` surface -> receive `Efds` + `Eemt`.
         let surf_id = 9002u32;

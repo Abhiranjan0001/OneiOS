@@ -39,6 +39,8 @@ pub struct MediaCodecParams {
     pub fps: i32,
     /// `i-frame-interval` in seconds (`0` = every frame is an IDR; `>= 1` = IDR every N seconds).
     pub i_frame_interval_sec: i32,
+    /// Exact frame count when the interval is not a whole number of seconds.
+    pub fractional_gop: Option<u32>,
     /// `bitrate-mode`: [`BITRATE_MODE_CQ`], [`BITRATE_MODE_VBR`], or [`BITRATE_MODE_CBR`].
     pub bitrate_mode: i32,
     /// Target bitrate in bits/sec (`AMEDIAFORMAT_KEY_BIT_RATE`).
@@ -129,6 +131,7 @@ pub fn resolve_codec_params(
     MediaCodecParams {
         fps,
         i_frame_interval_sec,
+        fractional_gop: config.gop_frames.filter(|g| *g > 1 && *g % fps as u32 != 0),
         bitrate_mode,
         bitrate_bps,
         quality,
@@ -561,6 +564,7 @@ mod ffi {
         fn AMediaFormat_new() -> *mut AMediaFormat;
         fn AMediaFormat_delete(f: *mut AMediaFormat) -> i32;
         fn AMediaFormat_setString(f: *mut AMediaFormat, name: *const c_char, value: *const c_char);
+        fn AMediaFormat_setFloat(f: *mut AMediaFormat, name: *const c_char, value: f32);
         fn AMediaFormat_setInt32(f: *mut AMediaFormat, name: *const c_char, value: i32);
         fn AMediaFormat_getInt32(f: *mut AMediaFormat, name: *const c_char, out: *mut i32) -> bool;
     }
@@ -846,7 +850,13 @@ mod ffi {
                     if ten { (COLOR_FORMAT_P010, Some(HEVC_PROFILE_MAIN10)) } else { (COLOR_FORMAT_NV12, None) };
                 let f = format(codec, width, height, Some(color), profile);
                 AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_FRAME_RATE, params.fps);
-                AMediaFormat_setInt32(f, c"i-frame-interval".as_ptr(), params.i_frame_interval_sec);
+                // Preserve subsecond GOPs. Rounding up would violate the maximum
+                // requested by AVAssetWriter (e.g. 45 frames at 30 fps).
+                if let Some(gop) = params.fractional_gop {
+                    AMediaFormat_setFloat(f, c"i-frame-interval".as_ptr(), gop as f32 / params.fps as f32);
+                } else {
+                    AMediaFormat_setInt32(f, c"i-frame-interval".as_ptr(), params.i_frame_interval_sec);
+                }
                 AMediaFormat_setInt32(f, c"bitrate-mode".as_ptr(), params.bitrate_mode);
                 if let Some(quality) = params.quality {
                     AMediaFormat_setInt32(f, c"quality".as_ptr(), quality);
@@ -1321,6 +1331,7 @@ mod tests {
             MediaCodecParams {
                 fps: 30,
                 i_frame_interval_sec: 0,
+                fractional_gop: None,
                 bitrate_mode: BITRATE_MODE_CQ,
                 bitrate_bps: 512 * 512 * 4,
                 quality: Some(90),
@@ -1342,6 +1353,7 @@ mod tests {
             MediaCodecParams {
                 fps: 30,
                 i_frame_interval_sec: 2,
+                fractional_gop: None,
                 bitrate_mode: BITRATE_MODE_VBR,
                 bitrate_bps: 8_294_400,
                 quality: None,
@@ -1390,12 +1402,17 @@ mod tests {
             bitrate_mode: BitrateMode::Cbr,
             prepend_headers: None,
         };
+        let partial = EncoderConfig { gop_frames: Some(45), ..stream_cfg };
+        let short = resolve_codec_params(MEDIA_PIXFMT_HEVC, 2560, 1600, &partial, true);
+        assert_eq!(short.fractional_gop, Some(45));
+        assert_eq!(short.fps, 60);
         let hevc_stream = resolve_codec_params(MEDIA_PIXFMT_HEVC, 1920, 1080, &stream_cfg, true);
         assert_eq!(
             hevc_stream,
             MediaCodecParams {
                 fps: 60,
                 i_frame_interval_sec: 2,
+                fractional_gop: None,
                 bitrate_mode: BITRATE_MODE_CBR,
                 bitrate_bps: 6_000_000,
                 quality: None,
