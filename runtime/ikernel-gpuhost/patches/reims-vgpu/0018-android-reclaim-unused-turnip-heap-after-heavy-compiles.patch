@@ -9,34 +9,29 @@ Allow the optional trim thread to retry after a refused spawn. Required
 workers keep their original failure handling.
 
 ---
-diff --git a/crates/reims-vgpu-vulkan/src/answer.rs b/crates/reims-vgpu-vulkan/src/answer.rs
---- a/crates/reims-vgpu-vulkan/src/answer.rs
-+++ b/crates/reims-vgpu-vulkan/src/answer.rs
-@@ -256,7 +256,7 @@ pub fn out_of_host_memory_count() -> u64 {
- /// `private-take-span-us`), with the longest a take held the thread that carried it out
- /// (`private-take-lane-us-most`); and the `Managed` buffers' creates at their CPU copies' addresses
- /// that the platform made at others, where they are kept (`managed-at-copy-unkept`); and, on Linux
--/// with glibc or Android with Turnip A840, heap trims after heavy makes (`heap-trims`), their time in
-+/// with glibc or Android with Turnip, heap trims after heavy makes (`heap-trims`), their time in
- /// microseconds (`heap-trim-us`) and the resident KiB they handed back (`heap-trim-returned-kib`,
- /// `os/linux/heap_trim.rs`).
- static COUNTED: crate::core::sync::Mutex<Vec<(&'static str, u64)>> =
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index faea7eed7e6ad6a022e8ae525231ee85922e98bc..1591caf2a8cd5b9eeb45f0c7a3ae51e59ea461a5 100644
 --- a/crates/reims-vgpu-vulkan/src/os.rs
 +++ b/crates/reims-vgpu-vulkan/src/os.rs
-@@ -66,10 +66,8 @@ pub(crate) use host_os::allocate_aliasable;
+@@ -66,7 +66,7 @@ pub(crate) use host_os::allocate_aliasable;
  #[cfg(any(target_os = "linux", target_os = "android"))]
  pub(crate) use host_os::keep_thread_name;
  /// A compile-pool make of 250 ms or more can request a background heap trim on glibc
 -/// and on Android with Turnip A840 under memory pressure (`os/linux/heap_trim.rs`).
 +/// and on Android with Turnip under memory pressure (`os/linux/heap_trim.rs`).
  pub use host_os::make_ended;
+ /// The calling thread's CPU slice, for the tests of the threads that ask for the wake slice, on
+ /// Linux (`os/linux/hints.rs`).
+@@ -85,8 +85,6 @@ pub fn ask_wake_slice() {}
+ /// no request for a thread's CPU slice.
+ #[cfg(not(any(target_os = "linux", target_os = "android")))]
+ pub fn keep_kernel_slice() {}
 -#[cfg(target_os = "android")]
 -pub(crate) use host_os::{finish_render_if_room, set_turnip_policy};
  /// Each live thread of the process, its OS ID, name and CPU time, read at a host's ask for the
  /// pacing line (`crate::pacing`): from `/proc/self/task` on Linux, with the Mach thread info calls
  /// on macOS, and from a ToolHelp snapshot with `GetThreadTimes` on Windows
-@@ -100,6 +98,8 @@ pub(crate) use host_os::{PAGE, mapped, writable};
+@@ -121,6 +119,8 @@ pub(crate) use host_os::{PAGE, mapped, writable};
  /// (`os/linux/device_lend.rs`).
  #[cfg(any(target_os = "linux", target_os = "android"))]
  pub(crate) use host_os::{dma_bufs_of_host, through_dma_bufs};
@@ -46,6 +41,7 @@ diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/o
  /// view's one dma-buf, of views mapped from their files for the imports of their pages, on Linux
  /// (`os/linux/import.rs`).
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
+index 4c9152fc1cccd8e48788125d5bc78689507d90a9..81f74c8ab2bdc89c4899b68a796a5d7f1ee7e23e 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
 @@ -1,5 +1,5 @@
@@ -166,6 +162,7 @@ diff --git a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs b/crates/reims-v
      #[test]
      fn a_make_is_heavy_from_heavy_on() {
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs b/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
+index af1ffe7bbcc2ccb72ab53910445404dc5be2c27e..1b25d1e1561977234fd3615b4918dc7fd688f0f8 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
 @@ -31,20 +31,29 @@ fn kept_name(name: &str) -> &str {
@@ -206,9 +203,10 @@ diff --git a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs b/crates/reims-vgp
 
  /// The process's threads, and its clock for timers.
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 181f0884bcb43d7edce93ba5277023e6f1a90d05..70a010e0d07acea1fe2ee6daa5300b1f66727000 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -1511,27 +1517,21 @@ impl From<rt::Error> for Unopened {
+@@ -2539,27 +2539,21 @@ impl From<rt::Error> for Unopened {
      }
  }
 
@@ -245,9 +243,9 @@ diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-v
      }
  }
 
-@@ -1614,25 +1614,21 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
-     options.pipeline_cache_dir = crate::os::user_cache_directory().map(|dir| dir.join(CACHE));
-     options.pipeline_cache_cap = Some(SHADER_CACHE_CAPACITY);
+@@ -2649,25 +2643,21 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+     // helper's device takes too, leaves it out.
+     options.host_memory_limit = host_memory_limit;
      #[cfg(target_os = "android")]
 -    let (turnip, reclaim_heap) = {
 +    let is_turnip = {
@@ -277,9 +275,10 @@ diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-v
      }
      // Where it binds no several dma-bufs behind one buffer, a view more than one holds is mapped
 diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 56139bc690b9cf7c49e9135902a0cd99c8c575ba..de3c86dfb797dc71b6d31186f73120a30b790298 100644
 --- a/crates/reims-vgpu/src/graphics/compile.rs
 +++ b/crates/reims-vgpu/src/graphics/compile.rs
-@@ -117,7 +117,7 @@
+@@ -138,7 +138,7 @@
  //! no compile of the pool's is inside the driver's compiler as the driver's destructors run.
  //!
  //! **After a heavy make.** Each compile's wall time goes to the platform's OS layer as the
