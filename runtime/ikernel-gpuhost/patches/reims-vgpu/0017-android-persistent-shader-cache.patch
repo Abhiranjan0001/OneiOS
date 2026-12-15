@@ -1,0 +1,23 @@
+From: OneiOS maintainers <oneios@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:00:00 +0000
+Subject: [PATCH] Support a persistent cache directory in the Android graphics host
+
+The takeover shell has no stable home directory. Accept the cache directory
+from xnuhost on Android so the Vulkan runtime can reuse compiled pipelines.
+
+diff --git a/crates/reims-vgpu-vulkan/src/os/home.rs b/crates/reims-vgpu-vulkan/src/os/home.rs
+--- a/crates/reims-vgpu-vulkan/src/os/home.rs
++++ b/crates/reims-vgpu-vulkan/src/os/home.rs
+@@ -7,4 +7,11 @@
+-/// `.cache` under `HOME`; `None` where `HOME` is not set.
++/// An explicit absolute cache path on Android, otherwise `.cache` under `HOME`.
+ pub(super) fn cache_directory() -> Option<PathBuf> {
++    #[cfg(target_os = "android")]
++    if let Some(path) = std::env::var_os("ONEIOS_GPU_CACHE_DIR")
++        .map(PathBuf::from)
++        .filter(|path| path.is_absolute())
++    {
++        return Some(path);
++    }
+     in_home(std::env::var_os("HOME"))
+ }

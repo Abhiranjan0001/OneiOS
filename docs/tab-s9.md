@@ -143,7 +143,11 @@ The [native launcher](../runtime/xnuhost/src/ikernel_host/run.rs) gives the GPU-
 
 Use the matching APK and runtime on the existing root. Check for X710 guest 1600x2560 and chronod startup in the session log. Check Home and Customize when flat, in portrait and in both landscape orientations. Tap all corners and compare the S Pen tip with its hover position. Return to One UI using the hardware controls if touch is displaced. Restore the previous runtime as a unit if necessary.
 
-The App Store termination remains under investigation. The next log records a bounded number of socket results when the guest reads them. No URL or account data is requested. Camera shader translation, audio startup and frame pacing still need device testing.
+The 0.99.15 tester confirmed that the widgets and wallpaper preview display correctly. The log shows the 1600×2560 guest mode, chronod starting after BackBoard is ready and a clean return to One UI. App Store browsing remains stuck loading. The App Store exit in the previous session was a manual swipe. Its current log shows a nonblocking connect request whose outcome was never recorded.
+
+### Updating an existing root to 0.99.16-tabs9ikernel
+
+The Android graphics process uses the stage's private `data/reims-cache` directory for Reims compilation and pipeline caches. It shares those files across sessions. The first run fills the cache. Compare a second run with the same wallpaper and the same scrolling and touch sequence. The 0.99.15 test logged 166 GPU handoffs over 33 ms in 6,737 present attempts, all in the first three minutes. Keep the 0.99.15 display geometry when comparing builds. Game performance and App Store browsing still require testing.
 
 ### Recording and catalog test on 0.99.14-tabs9ikernel
 

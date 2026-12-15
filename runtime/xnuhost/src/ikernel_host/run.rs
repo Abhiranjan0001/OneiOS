@@ -526,6 +526,11 @@ fn run_children(
             std::path::Path::new(d).is_dir()
         });
         set_env_var(&mut gpu_env, "ONEIOS_X710_PORTRAIT", if layout.turned() { "1" } else { "0" });
+        // Reims can reuse compiled shaders across takeovers from the private data mount.
+        if layout.turned() && Path::new(&config.data).is_absolute() {
+            let cache = Path::new(&config.data).join("reims-cache");
+            set_env_var(&mut gpu_env, "ONEIOS_GPU_CACHE_DIR", &cache.to_string_lossy());
+        }
         logi!("ikernel: gpu host: {}", argv.join(" "));
         // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
         // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).

@@ -210,7 +210,7 @@ jobs:
     timeout-minutes: 75
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: '0.99.15-tabs9ikernel'
+      VERSION: '0.99.16-tabs9ikernel'
       ONEIOS_TAB_S9_GPU: '1'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
@@ -320,6 +320,8 @@ jobs:
           # A portrait guest must never ship with an unrotated presentation library.
           grep -aFq ONEIOS_X710_PORTRAIT "$d/bin/xnuhost"
           grep -aFq ONEIOS_X710_PORTRAIT "$d/lib/libreims_vgpu.so"
+          grep -aFq ONEIOS_GPU_CACHE_DIR "$d/bin/xnuhost"
+          grep -aFq ONEIOS_GPU_CACHE_DIR "$d/lib/libreims_vgpu.so"
           test -x "$d/bin/oneios-audio"
           test -x "$d/lib/guest/TabS9Services.bundle/iDroidAudio.driver/iDroidAudio"
           test -x "$d/lib/guest/TabS9Services.bundle/ISP.mediacapture"
