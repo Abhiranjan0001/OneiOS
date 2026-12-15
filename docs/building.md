@@ -1455,6 +1455,7 @@ $T phone sim profiles --slot 1     # or --slot 2; supported S24/S25 Ultra alread
                                    # shared host eUICC counts only, no identifiers or writes; host-tested only
 $T phone sums                      # the staged files' sha256
 $T phone image-check               # the staged manifest.json lists the staged files (switch checks it first; xnuhost.conf skipped)
+$T phone refresh-addons --sapd-kit DIR  # refresh installed runtime plug-ins and SAPD from a matching unpacked public kit
 $T phone prune                     # preview verified 24B156 duplicates and old kernel files with iOS stopped
 $T phone prune --apply NAME...     # exact names from the preview only. Removing kernel.prev discards Restore kernel
 $T phone manifest DIR --stage      # DIR's files (a new kernel.kc, kernel.kc.hashes) with the phone's manifest, their entries new
@@ -2272,6 +2273,16 @@ When `oneios-tool build image --patch-sapd` is used, the sapd service and payloa
 and overlay. The builder uses a read-only OS mount and leaves its launchd cache unchanged.
 
 ## 10. Rust tools (`oneios-tool`)
+
+For an existing SAPD installation, build the current host CLI and run
+`oneios-tool phone refresh-addons --sapd-kit out/release-local/0.1.92/kit/stage`
+after staging the matching runtime from One UI. Use the trusted kit from the same
+release. The command checks each public file in transit and reuses the four
+local SAPD assets on the phone. OneOS first replaces stale runtime plug-ins
+and then installs the service add-on. Each placement updates the image
+manifest and trust file independently. If the second step fails the runtime
+refresh can already be installed. Correct the reported error and rerun.
+For a first install use the app's kit download.
 
 Rebuild the host CLI for [stopped V54 updates](#update-a-stopped-native-v54-root),
 [native log pulls, media waits, the media sample, screenshots and network measurements](#check-a-live-native-takeover)

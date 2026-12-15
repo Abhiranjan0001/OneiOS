@@ -28,6 +28,7 @@ mod prune;
 pub mod pull;
 pub mod pulllog;
 pub mod qrtr;
+mod refresh_addons;
 pub mod screenshot;
 pub mod session;
 pub mod sim;
@@ -241,6 +242,12 @@ pub enum Command {
         kind: String,
         /// An unpacked runtime package, or files of an image set at their paths
         dir: String,
+    },
+    /// Update the installed image's runtime plug-ins and existing SAPD kit through OneOS with iOS stopped.
+    RefreshAddons {
+        /// Trusted unpacked SAPD kit for the staged release. Private assets stay on the phone.
+        #[arg(long)]
+        sapd_kit: String,
     },
     /// Preview obsolete OneOS stage files. Removing kernel.prev discards Restore kernel's fallback.
     Prune {
@@ -826,6 +833,9 @@ pub fn main(cli: Cli) -> i32 {
             Adb::connect(serial).and_then(|adb| session::backlight_set(&adb, level))
         }
         Command::Stage { kind, dir } => Adb::connect(serial).and_then(|adb| phone::stage(&adb, &kind, &dir)),
+        Command::RefreshAddons { sapd_kit } => {
+            Adb::connect(serial).and_then(|adb| refresh_addons::refresh(&adb, &sapd_kit))
+        }
         Command::Prune { names, apply } => Adb::connect(serial).and_then(|adb| prune::run(&adb, &names, apply)),
         Command::Sums => Adb::connect(serial).and_then(|adb| phone::sums_text(&adb).map(|text| print!("{text}"))),
         Command::PullKernel { dir } => Adb::connect(serial).and_then(|adb| phone::pull_kernel(&adb, &dir)),
