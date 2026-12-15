@@ -3634,6 +3634,12 @@ pub fn semaphore_destroy(name: u32) -> u64 {
     0
 }
 
+fn signal_one(p: *mut Port) {
+    // SAFETY: callers resolve a live semaphore under the IPC lock.
+    unsafe { (*p).kobj_data = (*p).kobj_data.wrapping_add(1) };
+    wake(port_id(p), false);
+}
+
 pub fn semaphore_signal(name: u32, all: bool) -> u64 {
     let _h = IpcHold::new();
     let p = semaphore_port(name);
@@ -3647,9 +3653,7 @@ pub fn semaphore_signal(name: u32, all: bool) -> u64 {
         unsafe { (*p).seqno = (*p).seqno.wrapping_add(1) };
         wake(port_id(p), true);
     } else {
-        // SAFETY: hold g->lock.
-        unsafe { (*p).kobj_data = (*p).kobj_data.wrapping_add(1) };
-        wake(port_id(p), false);
+        signal_one(p);
     }
     0
 }
@@ -3664,12 +3668,17 @@ fn monotonic_now_ns() -> i64 {
 /// A negative timeout waits indefinitely. A registered waiter keeps an already
 /// delivered signal across name deallocation and semaphore destruction.
 pub fn semaphore_wait(name: u32, timeout_ns: i64) -> u64 {
-    semaphore_wait_with(name, timeout_ns, shm::wait)
+    semaphore_wait_with(name, timeout_ns, None, shm::wait)
 }
 
-fn semaphore_wait_with(
+pub fn semaphore_wait_signal(name: u32, signal: u32, timeout_ns: i64) -> u64 {
+    semaphore_wait_with(name, timeout_ns, Some(signal), shm::wait)
+}
+
+pub(crate) fn semaphore_wait_with(
     name: u32,
     timeout_ns: i64,
+    signal_name: Option<u32>,
     mut wait: impl FnMut(&AtomicU32, u32, i64, Option<&mut bool>) -> bool,
 ) -> u64 {
     let mut deadline = 0i64;
@@ -3692,9 +3701,28 @@ fn semaphore_wait_with(
             // semaphore state can change only under the IPC lock held here.
             unsafe {
                 if p.is_null() {
+                    // XNU resolves the signal right first. Change neither count until
+                    // both lookups succeed, and never signal again after a wakeup.
+                    let signal = if let Some(n) = signal_name {
+                        let port = semaphore_port(n);
+                        if port.is_null() {
+                            return not_a_semaphore(n);
+                        }
+                        Some(port)
+                    } else {
+                        None
+                    };
                     p = semaphore_port(name);
                     if p.is_null() {
                         return not_a_semaphore(name);
+                    }
+                    if let Some(port) = signal {
+                        // A poll observes the old count even when both names match.
+                        let empty_poll = timeout_ns == 0 && (*p).kobj_data == 0;
+                        signal_one(port);
+                        if empty_poll {
+                            return 49;
+                        }
                     }
                     port_gen = (*p).gen;
                     broadcast = (*p).seqno;
@@ -5363,7 +5391,7 @@ mod tests {
             let ready = std::sync::Barrier::new(3);
             let released = std::sync::Barrier::new(3);
             let waiter = || {
-                semaphore_wait_with(name, 5_000_000_000, |word, seq, left, interrupted| {
+                semaphore_wait_with(name, 5_000_000_000, None, |word, seq, left, interrupted| {
                     ready.wait();
                     let result = shm::wait(word, seq, left, interrupted);
                     released.wait();
@@ -5395,13 +5423,13 @@ mod tests {
         let name = semaphore_create(0);
         assert_eq!(semaphore_wait(name, 0), 49);
         assert_eq!(
-            semaphore_wait_with(name, -1, |_, _, _, interrupted| {
+            semaphore_wait_with(name, -1, None, |_, _, _, interrupted| {
                 *interrupted.unwrap() = true;
                 false
             }),
             14
         );
-        let status = semaphore_wait_with(name, -1, |_, _, _, interrupted| {
+        let status = semaphore_wait_with(name, -1, None, |_, _, _, interrupted| {
             assert_eq!(semaphore_signal(name, false), 0);
             assert_eq!(port_deallocate(name), 0);
             *interrupted.unwrap() = true;
@@ -5417,7 +5445,7 @@ mod tests {
         init(1);
         let name = semaphore_create(0);
         let key = object_key(name);
-        let status = semaphore_wait_with(name, -1, |_, _, _, _| {
+        let status = semaphore_wait_with(name, -1, None, |_, _, _, _| {
             assert_eq!(semaphore_destroy(name), 0);
             {
                 let _h = IpcHold::new();
@@ -5444,6 +5472,25 @@ mod tests {
         assert!(!e.is_null());
         // SAFETY: the entry is live under the IPC lock.
         unsafe { port_key((*e).port) }
+    }
+
+    #[test]
+    fn semaphore_handoff_posts_just_once_across_spurious_wake_and_interruption() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let sem = semaphore_create(0);
+        let other = semaphore_create(0);
+        let mut wakes = 0;
+        let result = semaphore_wait_with(sem, -1, Some(other), |_, _, _, interrupted| {
+            wakes += 1;
+            assert!(wakes <= 2);
+            *interrupted.unwrap() = wakes == 2;
+            true
+        });
+        assert_eq!(result, 14);
+        assert_eq!(semaphore_wait(other, 0), 0);
+        assert_eq!(semaphore_wait(other, 0), 49);
     }
 
     fn check_handle_port(kind: Kobj) {
