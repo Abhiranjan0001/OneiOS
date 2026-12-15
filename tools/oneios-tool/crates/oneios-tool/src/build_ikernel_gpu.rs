@@ -1398,6 +1398,8 @@ mod tests {
                 "0006-bound-hinted-loop-expansion.patch",
                 "0007-android-gralloc-imapper5.patch",
                 "0008-bound-ir3-indirect-loop-expansion.patch",
+                "0009-turnip-grow-private-scratch-safely.patch",
+                "0010-turnip-release-partial-cache-probes.patch",
             ]
         );
         for (patch, marker) in patches.iter().zip([
@@ -1409,6 +1411,8 @@ mod tests {
             "(uint64_t)info->instr_cost * trips <= 2048",
             "S26_IMAPPER5: verified",
             "compiler->nir_options.max_force_unroll_cost = 2048",
+            "tu_bo_init_new(dev, NULL, &bo",
+            "vk_pipeline_cache_object_unref(&builder->device->vk, &shader->base)",
         ]) {
             let body = fs::read_to_string(patch).unwrap();
             assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());

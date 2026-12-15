@@ -44,8 +44,11 @@ keeps expensive indirectly indexed loops intact when unrolling them is optional.
 Reims [checks memory pressure](port-handoff/s26-compile.md) before speculative
 render finishes, including the first one. Workers share a sample for 100 ms.
 Low headroom leaves those variants to Metal's first-use path, counted as
-`render-finishes-deferred`. With room or no headroom reading, normal parallel
-compilation continues. Required draws and compute worker counts are unchanged.
+`render-finishes-deferred`. A separate [large shader check](port-handoff/turnip-scratch.md)
+coordinates cold graphics compiles across first draws and speculative finishes.
+Ordinary shaders, warm cache hits, compute and submission stay parallel.
+Turnip also reduces excess scratch space for large shaders and preserves
+valid buffer ownership when a memory allocation or cache lookup fails.
 
 A deferred variant can take longer on first use. One large compile can still
 exhaust memory. Repeat the Flocon wallpaper launch and lock/wake test with
