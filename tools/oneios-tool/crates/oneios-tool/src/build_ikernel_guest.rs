@@ -2711,7 +2711,36 @@ fn audio_plugin_include_dir(ctx: &Ctx, ios_sdk: &Path) -> Option<PathBuf> {
     Some(inc_root)
 }
 
-fn build_unit(ctx: &Ctx, ios: &IosEnv, clang: &Path, allocate: &Path, unit: &GuestUnit) -> Result<Vec<PathBuf>> {
+// iDroid runs the same location test with and without the reader entitlement.
+// Keep the second signature in its own cache entry and reuse the linked Mach-O.
+fn location_reader(unit: &GuestUnit, out: &Path) -> Option<GuestUnit> {
+    if unit.cache_key != "test-location" {
+        return None;
+    }
+    let entitlements = unit.sources.first()?.with_file_name("location-reader.entitlements");
+    entitlements.is_file().then(|| GuestUnit {
+        cache_key: "test-location-reader".into(),
+        label: "tests/guest/location-reader".into(),
+        sources: vec![out.join(&unit.dest_rel)],
+        entitlements: Some(entitlements),
+        dest_rel: unit.dest_rel.with_file_name("location-reader"),
+        sign_id: "location-reader".into(),
+        ..unit.clone()
+    })
+}
+
+enum GuestInput<'a> {
+    Clang(&'a Path),
+    Linked,
+}
+
+fn build_unit(
+    ctx: &Ctx,
+    ios: &IosEnv,
+    input: GuestInput<'_>,
+    allocate: &Path,
+    unit: &GuestUnit,
+) -> Result<Vec<PathBuf>> {
     let stamp = unit_stamp(unit, &ios.sdk, &ios.tbd, &ios.ld_version)?;
     let staged = ctx.cache.join("guest/stage").join(&unit.dest_rel);
     let stamp_path = ctx.cache.join("guest/stamps").join(format!("{}.sha256", unit.cache_key));
@@ -2734,22 +2763,26 @@ fn build_unit(ctx: &Ctx, ios: &IosEnv, clang: &Path, allocate: &Path, unit: &Gue
         let _ = fs::remove_file(&staged_tmp);
         let temp = job::temp(staged_tmp.clone());
 
-        let mut cmd = Command::new(clang);
-        cmd.current_dir(&ctx.root);
-        ios.apply(&mut cmd);
-        cmd.env("IOS_MIN", &unit.min_ios).env("IOS_TARGET", &unit.target).arg("-target").arg(&unit.target);
-        if unit.cache_key == "audio" {
-            if let Some(inc_dir) = audio_plugin_include_dir(ctx, &ios.sdk) {
-                cmd.arg("-isystem").arg(inc_dir);
+        match input {
+            GuestInput::Linked => copy_into_place(&unit.sources[0], &staged_tmp, 0o755)?,
+            GuestInput::Clang(clang) => {
+                let mut cmd = Command::new(clang);
+                cmd.current_dir(&ctx.root);
+                ios.apply(&mut cmd);
+                cmd.env("IOS_MIN", &unit.min_ios).env("IOS_TARGET", &unit.target).arg("-target").arg(&unit.target);
+                if unit.cache_key == "audio" {
+                    if let Some(inc_dir) = audio_plugin_include_dir(ctx, &ios.sdk) {
+                        cmd.arg("-isystem").arg(inc_dir);
+                    }
+                }
+                cmd.args(&unit.flags).args(&unit.sources).arg("-o").arg(&staged_tmp);
+                let log = ctx.cache.join(format!("logs/guest-{}.log", unit.cache_key));
+                logged(&mut cmd, &log, &format!("ios-clang ({})", unit.label), |_| {})?;
+                let dsym = PathBuf::from(format!("{}.dSYM", staged_tmp.display()));
+                if dsym.exists() {
+                    let _ = fs::remove_dir_all(&dsym);
+                }
             }
-        }
-        cmd.args(&unit.flags).args(&unit.sources).arg("-o").arg(&staged_tmp);
-        let log = ctx.cache.join(format!("logs/guest-{}.log", unit.cache_key));
-        logged(&mut cmd, &log, &format!("ios-clang ({})", unit.label), |_| {})?;
-
-        let dsym = PathBuf::from(format!("{}.dSYM", staged_tmp.display()));
-        if dsym.exists() {
-            let _ = fs::remove_dir_all(&dsym);
         }
 
         let bytes = fs::read(&staged_tmp).map_err(|e| format!("{}: {e}", staged_tmp.display()))?;
@@ -2957,13 +2990,19 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         );
     }
 
-    job::step(&format!("compile & sign iKernel guest ({} binaries)", units.len()));
-    let progress = job::Progress::new("build ikernel guest", "binaries", units.len() as u64);
+    let reader = units.iter().find_map(|unit| location_reader(unit, &ctx.out));
+    let total = units.len() + usize::from(reader.is_some());
+    job::step(&format!("compile & sign iKernel guest ({total} binaries)"));
+    let progress = job::Progress::new("build ikernel guest", "binaries", total as u64);
     let results: Vec<Mutex<Option<Vec<PathBuf>>>> = (0..units.len()).map(|_| Mutex::new(None)).collect();
     let indexed: Vec<(usize, &GuestUnit)> = units.iter().enumerate().collect();
 
     let status = run_parallel(&indexed, ctx.jobs, |(idx, unit)| {
-        let mut built = build_unit(ctx, &ios, &clang, &allocate, unit)?;
+        let mut built = build_unit(ctx, &ios, GuestInput::Clang(&clang), &allocate, unit)?;
+        if let Some(reader) = reader.as_ref().filter(|_| unit.cache_key == "test-location") {
+            built.extend(build_unit(ctx, &ios, GuestInput::Linked, &allocate, reader)?);
+            progress.add(1);
+        }
         if unit.cache_key == "netbench" {
             if ctx.guest_parts.is_empty() && crate::build_runtime::android_ndk().is_err() {
                 eprintln!("build ikernel: guest: skipping Android netbench peer (no Android NDK)");
@@ -3407,6 +3446,8 @@ int main(void) {
             ),
             ("tests/guest/hello.c", "int main(void) { return 0; }\n"),
             ("tests/guest/bootfixes.c", "int main(void) { return 0; }\n"),
+            ("tests/guest/location.c", "int main(void) { return 0; }\n"),
+            ("tests/guest/location-reader.entitlements", "<plist><dict/></plist>"),
             ("tests/guest/motionattitude.m", "#import \"../../guest/panel/Motion.m\"\n"),
             ("tests/guest/surfaceport.c", "int main(void) { return 0; }\n"),
             ("tests/guest/installtxn.m", "int main(void) { return 0; }\n"),
@@ -3618,6 +3659,13 @@ int main(void) {
         assert_eq!(inst.dest_rel, Path::new("guest/usr/libexec/idroid-installd"));
         assert!(inst.entitlements.is_some());
         assert_eq!(inst.extra_inputs.len(), 3);
+
+        let location = by_key("test-location");
+        let reader = location_reader(location, &dir).unwrap();
+        assert_eq!(reader.sources, [dir.join(&location.dest_rel)]);
+        assert!(location.entitlements.is_none());
+        assert_eq!(reader.entitlements, Some(dir.join("tests/guest/location-reader.entitlements")));
+        assert_eq!(reader.dest_rel, Path::new("guest/usr/local/bin/location-reader"));
         let motion = by_key("test-motionattitude");
         assert_eq!(motion.extra_inputs, [dir.join("guest/panel/Motion.m"), dir.join("guest/panel/Motion.h")]);
 
