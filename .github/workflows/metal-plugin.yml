@@ -124,6 +124,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/metal-cc"
+          extra=""
           cat > "$RUNNER_TEMP/log.mm" <<'EOF'
           #include <os/log.h>
           void check() { os_log(OS_LOG_DEFAULT, "Metal"); }
@@ -131,19 +133,21 @@ jobs:
           flags=(-O2 -Wall -Wextra -target "$IOS_TARGET" -isysroot "$IOS_SDK" -std=c++17 -fobjc-arc -Werror -fstack-protector-strong -fsyntax-only "$RUNNER_TEMP/log.mm")
           if ! clang++ "${flags[@]}" 2>"$RUNNER_TEMP/log.err"; then
             grep -q "unknown attribute 'stack_protector_ignore'" "$RUNNER_TEMP/log.err" || { cat "$RUNNER_TEMP/log.err"; exit 1; }
-            mkdir -p "$RUNNER_TEMP/metal-cc"
-            cat > "$RUNNER_TEMP/metal-cc/clang" <<'EOF'
-          #!/bin/bash
-          exec clang "$@" -Wno-error=unknown-attributes
-          EOF
-            cat > "$RUNNER_TEMP/metal-cc/clang++" <<'EOF'
-          #!/bin/bash
-          exec clang++ "$@" -Wno-error=unknown-attributes
-          EOF
-            chmod +x "$RUNNER_TEMP/metal-cc/clang" "$RUNNER_TEMP/metal-cc/clang++"
-            "$RUNNER_TEMP/metal-cc/clang++" "${flags[@]}"
-            echo "IOS_CLANG=$RUNNER_TEMP/metal-cc/clang" >> "$GITHUB_ENV"
+            extra="-Wno-error=unknown-attributes"
           fi
+          for tool_bin in clang clang++; do
+            cat > "$RUNNER_TEMP/metal-cc/$tool_bin" <<EOF
+          #!/bin/bash
+          args=()
+          for a in "\$@"; do
+            [ "\$a" = "-fno-objc-msgsend-selector-stubs" ] || args+=("\$a")
+          done
+          exec $tool_bin "\${args[@]}" $extra
+          EOF
+            chmod +x "$RUNNER_TEMP/metal-cc/$tool_bin"
+          done
+          "$RUNNER_TEMP/metal-cc/clang++" "${flags[@]}"
+          echo "IOS_CLANG=$RUNNER_TEMP/metal-cc/clang" >> "$GITHUB_ENV"
       - name: Cache Linux linker tools
         if: runner.os == 'Linux'
         id: reims-linker
