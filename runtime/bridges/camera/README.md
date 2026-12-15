@@ -17,11 +17,14 @@ These changes are host-tested only. See the [camera validation notes](../../../d
 
 **iKernel flashlight.** Boot 24 logged 75 `torch On` requests through `sysfs-qcom-switch`
 and no visible light. The direct path picked the first writable current and switch nodes.
-Successful writes could not establish which channels drive the rear LED. On SM-S928 models,
-the flashlight now shares the camera server's persistent `oneios-camera` process. It enumerates
-the cameras without starting capture. Role 0 lets the helper select the rear flash and use
-Samsung's HAL when idle or capture metadata while that camera streams. Other models keep
-direct sysfs first. `ONEIOS_TORCH_BACKEND=sysfs` restores direct-first selection and
+Successful writes could not establish which channels drive the rear LED. The same direct path
+reported ON despite a dark LED on the [base Galaxy S25](https://github.com/akshaynexus/OneiOS/issues/308).
+On SM-S928 and SM-S931 models the flashlight prefers the camera server's persistent
+`oneios-camera` process. If that helper cannot list a rear camera, the bridge falls back to
+direct sysfs. The helper enumerates the cameras without starting capture. Role 0 lets it
+select the rear flash and use Samsung's HAL when idle or capture metadata while that
+camera streams. Other models, including S25+ and S25 Ultra, keep direct sysfs first.
+`ONEIOS_TORCH_BACKEND=sysfs` restores direct-first selection and
 `ONEIOS_TORCH_BACKEND=helper` forces the helper. The helper retains its own sysfs fallback.
 
 Stage `bin/xnuhost` and `bin/oneios-camera` together. The helper reports rear strength steps

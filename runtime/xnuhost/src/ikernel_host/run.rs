@@ -18,7 +18,7 @@ use std::sync::Arc;
 use onebridges::hw::host_device::host_read;
 use xh_core::{loge, logi};
 
-use super::bridge::{Bridge, Paths};
+use super::bridge::{Bridge, Paths, TorchMode};
 use super::childlog::{self, Event};
 use super::control_link::{self, ControlLink, Display as ControlDisplay, Reports as ControlReports};
 use super::options::{self, Panel, RefreshSource, Resources, Settings};
@@ -351,6 +351,7 @@ pub fn main(config: &Config) -> i32 {
         root_parent,
         battery_socket: s.battery_socket(),
         torch_socket: s.torch_socket(),
+        torch_mode: TorchMode::select(&model, &std::env::var("ONEIOS_TORCH_BACKEND").unwrap_or_default()),
         s24_ultra: model.starts_with("SM-S928"),
         touch_wake: super::touch::WakePolicy::for_host(
             config.touch_wake_gesture && super::touch::wake_gesture_policy_from_env(),

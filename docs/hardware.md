@@ -3818,11 +3818,12 @@ guest still gets 0 periods, the capture line's `reads from the helper` and `no f
 
 ## 7. Camera (fable-camera, 2026-11-11; camera, 2026-11-12)
 
-**iKernel flashlight (SM-S928, host-tested only).** On Boot 24 the front stream had flushed before
-the flashlight animation. The direct Qualcomm switch writes succeeded but the LED stayed dark.
-The [torch bridge](../runtime/bridges/camera/README.md) now routes requests through the same
-helper as Camera, uses its reported rear brightness steps and checks the helper result.
-Check for visible light and `hal: camera 0 torch ... (strength ...)`, then verify OFF and return to One UI.
+**iKernel flashlight (SM-S928 and SM-S931, host-tested only).** On S24 Ultra Boot 24, direct Qualcomm
+switch writes succeeded but the LED stayed dark. The [base Galaxy S25 report](https://github.com/akshaynexus/OneiOS/issues/308)
+also showed a software ON state without visible light. The [torch bridge](../runtime/bridges/camera/README.md)
+prefers the same helper as Camera, uses its reported rear brightness steps and checks the helper result.
+If no rear camera is available from the helper, direct sysfs remains a fallback. Check visible light and
+`hal: camera 0 torch ... (strength ...)`, then verify OFF and the One UI flashlight after return.
 
 **iKernel V54 rear selection (2026-12-14, host-tested only).** Boot 21 repeatedly reached
 `mode 5 -> starting role 1`. Boots 23 and 24 enumerated five lenses but opened only mode 7
