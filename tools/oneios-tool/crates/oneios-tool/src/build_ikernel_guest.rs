@@ -75,31 +75,24 @@ pub(crate) fn resolve_parts(requested: &[GuestPart]) -> Vec<GuestPart> {
 /// Returns `None` when a shader-carrying Metal test needs `metaltri.metallib` and none is available.
 pub(crate) fn test_extra_flags(name: &str, metallib: Option<&Path>) -> Option<Vec<String>> {
     match name {
-        "surfaceport" => {
-            Some(vec!["-framework".into(), "CoreFoundation".into(), "-framework".into(), "IOSurface".into()])
-        }
-        "metaldev" => Some(vec!["-framework".into(), "Metal".into()]),
-        "tone" => Some(vec!["-framework".into(), "AVFAudio".into()]),
-        "surfacetiles" => Some(vec!["-framework".into(), "IOSurface".into()]),
-        "atxwrite" => Some(vec![
-            "-framework".into(),
-            "CoreGraphics".into(),
-            "-framework".into(),
-            "ImageIO".into(),
-            "-framework".into(),
-            "IOSurface".into(),
-        ]),
+        "surfaceport" => Some(frameworks(["CoreFoundation", "IOSurface"])),
+        "metaldev" | "metalpvrtc" => Some(frameworks(["Metal"])),
+        "motionattitude" => Some(frameworks(["UIKit", "CoreMotion", "CoreLocation"])),
+        "postersnapshot" => Some(frameworks(["UIKit", "QuartzCore", "CoreGraphics"])),
+        "tone" => Some(frameworks(["AVFAudio"])),
+        "surfacetiles" => Some(frameworks(["IOSurface"])),
+        "atxwrite" => Some(frameworks(["CoreGraphics", "ImageIO", "IOSurface"])),
         n if SHADER_TESTS.contains(&n) => metallib.map(|path| {
-            vec![
-                "-framework".into(),
-                "Metal".into(),
-                "-framework".into(),
-                "IOSurface".into(),
-                format!("-Wl,-sectcreate,__DATA,__metallib,{}", path.display()),
-            ]
+            let mut flags = frameworks(["Metal", "IOSurface"]);
+            flags.push(format!("-Wl,-sectcreate,__DATA,__metallib,{}", path.display()));
+            flags
         }),
         _ => Some(Vec::new()),
     }
+}
+
+fn frameworks(names: impl IntoIterator<Item = &'static str>) -> Vec<String> {
+    names.into_iter().flat_map(|name| ["-framework".to_owned(), name.to_owned()]).collect()
 }
 
 fn require_file(path: &Path) -> Result<PathBuf> {
@@ -2546,14 +2539,14 @@ extern int dup3(int, int, int);
                         flags.extend(["-include".into(), header.display().to_string()]);
                         extra_inputs.push(header);
                     }
-                    if name == "installtxn" {
-                        for rel in ["guest/installer/install_transaction.h", "guest/installer/install_registration.h"] {
-                            let h = idroid_src.join(rel);
-                            if h.is_file() {
-                                extra_inputs.push(h);
-                            }
+                    let includes: &[&str] = match name.as_str() {
+                        "installtxn" => {
+                            &["guest/installer/install_transaction.h", "guest/installer/install_registration.h"]
                         }
-                    }
+                        "motionattitude" => &["guest/panel/Motion.m", "guest/panel/Motion.h"],
+                        _ => &[],
+                    };
+                    extra_inputs.extend(includes.iter().map(|rel| idroid_src.join(rel)).filter(|path| path.is_file()));
                     if SHADER_TESTS.contains(&name.as_str()) {
                         if let Some(lib) = metallib {
                             extra_inputs.push(lib.to_path_buf());
@@ -3402,6 +3395,8 @@ int main(void) {
             ("guest/installer/adhoc_sign.h", "// header\n"),
             ("guest/installer/install_registration.h", "// reg\n"),
             ("guest/installer/install_transaction.h", "// txn\n"),
+            ("guest/panel/Motion.m", "#import \"Motion.h\"\n"),
+            ("guest/panel/Motion.h", "// motion\n"),
             (
                 "guest/installer/entitlements.plist",
                 r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -3412,6 +3407,7 @@ int main(void) {
             ),
             ("tests/guest/hello.c", "int main(void) { return 0; }\n"),
             ("tests/guest/bootfixes.c", "int main(void) { return 0; }\n"),
+            ("tests/guest/motionattitude.m", "#import \"../../guest/panel/Motion.m\"\n"),
             ("tests/guest/surfaceport.c", "int main(void) { return 0; }\n"),
             ("tests/guest/installtxn.m", "int main(void) { return 0; }\n"),
             ("tests/guest/metaltri.m", "int main(void) { return 0; }\n"),
@@ -3496,6 +3492,15 @@ int main(void) {
             ["-framework", "CoreFoundation", "-framework", "IOSurface"]
         );
         assert_eq!(test_extra_flags("metaldev", None).unwrap(), ["-framework", "Metal"]);
+        assert_eq!(test_extra_flags("metalpvrtc", None).unwrap(), ["-framework", "Metal"]);
+        assert_eq!(
+            test_extra_flags("motionattitude", None).unwrap(),
+            ["-framework", "UIKit", "-framework", "CoreMotion", "-framework", "CoreLocation"]
+        );
+        assert_eq!(
+            test_extra_flags("postersnapshot", None).unwrap(),
+            ["-framework", "UIKit", "-framework", "QuartzCore", "-framework", "CoreGraphics"]
+        );
         assert_eq!(test_extra_flags("tone", None).unwrap(), ["-framework", "AVFAudio"]);
         assert_eq!(test_extra_flags("surfacetiles", None).unwrap(), ["-framework", "IOSurface"]);
         assert_eq!(
@@ -3613,6 +3618,8 @@ int main(void) {
         assert_eq!(inst.dest_rel, Path::new("guest/usr/libexec/idroid-installd"));
         assert!(inst.entitlements.is_some());
         assert_eq!(inst.extra_inputs.len(), 3);
+        let motion = by_key("test-motionattitude");
+        assert_eq!(motion.extra_inputs, [dir.join("guest/panel/Motion.m"), dir.join("guest/panel/Motion.h")]);
 
         let txn = by_key("test-installtxn");
         assert_eq!(txn.dest_rel, Path::new("guest/usr/local/bin/installtxn"));
@@ -3632,7 +3639,7 @@ int main(void) {
         assert!(clock.entitlements.is_none());
         let bootfixes = by_key("test-bootfixes");
         let header = cache.join("guest/include/bootfixes_sdk.h");
-        assert_eq!(bootfixes.extra_inputs, [header.clone()]);
+        assert_eq!(bootfixes.extra_inputs, std::slice::from_ref(&header));
         assert!(bootfixes.flags.ends_with(&["-include".into(), header.display().to_string()]));
         assert!(fs::read_to_string(header).unwrap().contains("#ifndef O_CLOFORK"));
         assert!(by_key("test-hello").extra_inputs.is_empty());
