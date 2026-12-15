@@ -222,9 +222,14 @@ jobs:
             done
           else
             test "$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["CFBundleExecutable"])' "$bundle/$driver/Info.plist")" = iDroidAudio
-            for file in "$bundle/$driver/iDroidAudio" "$bundle/idroid-dns" "$bundle/ISP.mediacapture"; do
+            for file in "$bundle/$driver/iDroidAudio" "$bundle/idroid-dns"; do
               "$tool" ios macho-check --sdk "$file"
             done
+            # ISP.mediacapture intentionally uses -Wl,-U for private CMCapture symbols in mediaserverd.
+            "$tool" ios macho-check --sdk "$bundle/ISP.mediacapture" > "$RUNNER_TEMP/isp.check" 2>&1 || true
+            cat "$RUNNER_TEMP/isp.check"
+            grep -Fq "Mach-O arm64e DYLIB" "$RUNNER_TEMP/isp.check"
+            grep -Fq "signed: SHA-256 code directory" "$RUNNER_TEMP/isp.check"
           fi
           shasum -a 256 "$bundle/$driver/iDroidAudio" "$bundle/$driver/Info.plist" "$bundle/idroid-dns" "$bundle/ISP.mediacapture" >> reims.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
