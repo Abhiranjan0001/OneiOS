@@ -1534,7 +1534,7 @@ fn sanitize_display_services(machine: &[u8]) {
         let scale = 2u32.to_le_bytes();
         let product = from_path(b"IODeviceTree:/product");
         if product >= 0 {
-            let props = &mut g_nodes()[product as usize].props;
+            let props = &mut building_nodes()[product as usize].props;
             set_prop(props, b"artwork-device-idiom", vbytes(b"pad\0"));
             set_prop(props, b"artwork-device-subtype", vbytes(&2752u32.to_le_bytes()));
             set_prop(props, b"artwork-scale-factor", vbytes(&scale));
@@ -1542,7 +1542,7 @@ fn sanitize_display_services(machine: &[u8]) {
         }
         let chosen = from_path(b"IODeviceTree:/chosen");
         if chosen >= 0 {
-            let props = &mut g_nodes()[chosen as usize].props;
+            let props = &mut building_nodes()[chosen as usize].props;
             set_prop(props, b"display-scale", vbytes(&scale));
             set_prop(props, b"display-rotation", vbytes(&0u32.to_le_bytes()));
         }
@@ -8361,12 +8361,12 @@ mod tests {
             ..Default::default()
         };
         let tree = vec![node(b"device-tree", -1, vec![1, 2]), node(b"product", 0, vec![]), node(b"chosen", 0, vec![])];
-        let saved_nodes = std::mem::replace(&mut reg().g_nodes, tree);
-        reg().g_dt_root = 0;
-        set_prop(&mut g_nodes()[1].props, b"artwork-device-idiom", vbytes(b"phone\0"));
-        set_prop(&mut g_nodes()[1].props, b"artwork-device-subtype", vbytes(&77u32.to_le_bytes()));
-        set_prop(&mut g_nodes()[2].props, b"display-scale", vbytes(&3u32.to_le_bytes()));
-        set_prop(&mut g_nodes()[2].props, b"display-rotation", vbytes(&90u32.to_le_bytes()));
+        let saved_nodes = std::mem::replace(&mut building_registry().g_nodes, tree);
+        building_registry().g_dt_root = 0;
+        set_prop(&mut building_nodes()[1].props, b"artwork-device-idiom", vbytes(b"phone\0"));
+        set_prop(&mut building_nodes()[1].props, b"artwork-device-subtype", vbytes(&77u32.to_le_bytes()));
+        set_prop(&mut building_nodes()[2].props, b"display-scale", vbytes(&3u32.to_le_bytes()));
+        set_prop(&mut building_nodes()[2].props, b"display-rotation", vbytes(&90u32.to_le_bytes()));
         sanitize_display_services(b"iPad13,1");
         assert_eq!(g_nodes()[1].props.get(b"artwork-device-subtype").unwrap().s, 77u32.to_le_bytes());
         assert_eq!(g_nodes()[2].props.get(b"display-rotation").unwrap().s, 90u32.to_le_bytes());
@@ -8380,8 +8380,8 @@ mod tests {
         assert_eq!(props.get(b"artwork-device-subtype").unwrap().s, 2752u32.to_le_bytes());
         assert_eq!(g_nodes()[2].props.get(b"display-rotation").unwrap().s, 0u32.to_le_bytes());
         assert_eq!(g_nodes()[2].props.get(b"display-scale").unwrap().s, 2u32.to_le_bytes());
-        reg().g_nodes = saved_nodes;
-        reg().g_dt_root = saved_root;
+        building_registry().g_nodes = saved_nodes;
+        building_registry().g_dt_root = saved_root;
     }
 
     #[test]
