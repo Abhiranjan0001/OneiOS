@@ -2547,9 +2547,14 @@ bridges and iOS's report lines with its count of lines, its last line and its fi
 the gestures and the `xnuhost E` lines, and how xnuhost ended (the row `how xnuhost ended`: the fork's inner shell's
 record, `exit N` or `killed by signal S (NAME)`, from the OneOS app after 0.5.80; booter.md "Log"; and the row `host short
 of memory at the end` when xnuhost's last `memory: the host is short of memory` line had no "over" after it, booter.md
-2.2 "The host's pressure") (which line each
-part writes: [booter.md](booter.md) 2.9b; the output:
-tools/oneios-tool/README.md "log"):
+2.2 "The host's pressure"). See [booter.md](booter.md) 2.9b and the `log` section in
+[the tool guide](../tools/oneios-tool/README.md) for the report format.
+
+For iKernel, `log summary` and the report ZIP's `summary.txt` count processes shed under memory
+pressure as jetsam kills. The GPU row includes `gpu-host:` output and the supervisor's exit message.
+The summary also shows the first GPU host allocation failure even if an earlier pipeline error
+appears in that row. Check the child's status before interpreting xnuhost exit 4. iKernel also
+returns that code when the GPU host exits.
 
 ```sh
 oneios-tool log summary xnuhost.log                 # the last boot (--all: every boot)

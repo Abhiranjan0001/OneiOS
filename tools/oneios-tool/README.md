@@ -2378,6 +2378,14 @@ and its first problem. Then the crashes and kills (panics, `sheng-exc` exception
 that died on their own, jetsam kills, virtio queues that held chains), the gestures and how many had no guest frame,
 and the `xnuhost E` lines with the first one. Which line each part writes: docs/booter.md 2.9b.
 
+For iKernel, the memory row includes `ikernel: jetsam:` messages. Both the summary and report
+telemetry count each `shed at memory level` record once. Guest termination requests and processes
+cleaned up at session end are excluded. The GPU row includes `gpu-host:` messages and supervisor
+errors. The first GPU host out-of-memory error in the selected window has a separate line.
+`ikernel: end:` marks the end of the session. When the supervisor reports that the GPU host
+exited and triggered the return to One UI, the app and `log summary --json` show the child's
+exit status separately from xnuhost's exit code. This applies even if the child exited with code 0.
+
 ```sh
 oneios-tool log summary xnuhost.log                 # the last boot
 oneios-tool log summary xnuhost.log --all           # every boot
