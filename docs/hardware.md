@@ -4773,6 +4773,12 @@ battery readings when both are available. A SoC-only trapping decision
 reports heavy pressure to iOS. The host still uses the full decision for
 thermal protection. See [thermal reporting](../runtime/bridges/thermal/README.md#native-s24-ultra-enclosure-warning).
 
+In native iKernel sessions, the interactive boost watchdog also reads case and
+battery temperature. At its critical threshold, it releases its CPU and GPU
+minimums together. Android's governors and hardware protections retain control.
+See [native power controls](port-handoff/ikernel-power.md) for the S24 Ultra and
+S25 Ultra evidence, recovery behavior and validation limits.
+
 Details: `runtime/bridges/thermal/README.md` (sensors, levels, the step, `thermalctl`), `drivers/thermal/README.md`.
 The sensors have two backends since 2026-11-15 (section 7e): samsung, the files below (the default, unchanged);
 treble, the thermal HAL (`android.hardware.thermal.IThermal/default`, `getTemperatures`). The levels and the step are

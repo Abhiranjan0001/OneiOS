@@ -2849,6 +2849,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   the lock animation. A power press or accepted double tap from AOD requests the ordinary wake
   hold. Full display-off cancels the hold and defers boosting to panel wake. See the
   [native KGSL policy](gpu.md#native-ikernel-kgsl-idle-boost).
+- Native interactive power (`kgsl_boost.rs`) follows guest display mode, scanout and
+  thread QoS. Device-wide GPU busy can only extend a hold once per fresh guest demand.
+  Isolated AOD ticks leave idle clocks alone. Critical case or battery heat releases
+  the interactive CPU and GPU minima together. See [power controls and validation](port-handoff/ikernel-power.md).
 - Native network (`net_uplink.rs`): Wi-Fi association and DHCP use separate deadlines. If the
   initial address request fails, the radio worker retries after 500 ms with exponential backoff
   up to 15 seconds. Link loss or power-off cancels the deadline. No second supplicant join is
