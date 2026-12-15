@@ -51,7 +51,7 @@ Two consequences for OneiOS:
 | Guest kernel: accelerator | `NativeAdrenoUserClient.cpp`, `NativeAdrenoPublish.cpp`, `NativeAdrenoSubmit.cpp`, `NativeAdrenoMemory.cpp`, `NativeAdrenoAccelerator.cpp`, `DroidVMVirtgpuABI.h`, `NativeAdrenoABI.h` | `NativeAdreno` 627836d (= `drivers/Adreno740` of the kernel base 62d0b11) | MIT | **Direct** (only these files; the GMU, SMMU, ring and firmware files are sheng's hardware) |
 | Guest kernel: policy | `droidvm-gpu-sandbox-first.patch`, `droidvm-gpu-grant-apps.patch`, `droidvm-surface-gpu-wait.patch`, `droidvm-osmetaclass-adopt-superclass.patch`, `zzw-native-sandbox-grant-patterns.patch` | `UniXNU-droidvm` | BSD-2-Clause-Patent | Already in `kernel/device/patches/xnu-12377/series` |
 | User space: plug-in | `NativeAdrenoMetalPlugin.mm`, `NativeBridgeMetalFrontend.mm`, `bridge/`, `shaders/`, `tools/` | `NativeMetal` b0d6a07 (= `drivers/AdrenoMetal` of the kernel base) | MIT | **Direct** for the API; its QuartzCore and RenderBox hooks are found per shared cache, so they must be re-found in the iPhone18,2 cache (`macOS-DroidVM/docs/TODO-gpu.md`) |
-| Native iKernel translator | metal2vulkan `a8ff25327` | [steelbrain/metal2vulkan](https://github.com/steelbrain/metal2vulkan/commit/a8ff253277bad736023ab2a0365fe148d4fb28c9) | GPL-2.0 / LGPL-3.0 parts | Built by `oneios-tool build ikernel gpu` in its own cache with the [independently pinned Metal patch series](#native-runtime-reference-pin). |
+| Native iKernel translator | metal2vulkan `13d88d6e` | [steelbrain/metal2vulkan](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec) | GPL-2.0 / LGPL-3.0 parts | Built by `oneios-tool build ikernel gpu` from the [iDroid GPU lock and manifests](#native-runtime-reference-pin). |
 | User space: translator | metal2vulkan `624bab3` (`development`) + `patches/metal2vulkan/0001..0038` | steelbrain/metal2vulkan, patches in `Droid-VM-UniXNU` 62d0b11 (pin: `scripts/data/gpu-metal-vulkan-inputs.json`) | GPL-2.0 / LGPL-3.0 parts | Direct. In the table as `metal2vulkan` since 2026-11-11 (`userland/metal/build.sh` builds it; the shallow clone is 1.8 GB with its fixtures). Never linked into the kernel. Kept at `624bab3` on 2026-11-23: upstream `development` (`6462199fa`) replaced this runtime with a new one (`5d725aeec`), 1 of the 51 bridge patches applies there and the bridge names 47 types it has not (`docs/gpu.md` 7, "metal2vulkan's upstream"); OneiOS adds `userland/metal/m2v-spare-command-pools.patch` and `m2v-idle-memory.patch` |
 | User space: translator, the rt port | metal2vulkan `d8735b75` (`development`, 2026-12-02) + `userland/metal/rt/patches` | steelbrain/metal2vulkan (the same clone: `userland/metal/rt/build.sh source` fetches `development` and makes a worktree in `out/m2v-rt/src`) | GPL-2.0 / LGPL-3.0 parts | Direct. The port of the bridge to `metal2vulkan-runtime` 0.2 (`userland/metal/rt/README.md`, patches 0001-0038) |
 | User space: Vulkan driver | Mesa: Droid-VM/mesa `cecc0e9` (`droidvm`; the pin of `scripts/data/adreno-compiler-inputs.json`, in the table as `mesa-droidvm`; `gpu-metal-vulkan-inputs.json` names upstream `c823a83e` as the reference) + `patches/mesa/*` (the 30 that file lists: `turnip-darwin-kmd`, `turnip-darwin-virtgpu`, `-virtgpu-resets`, `-lazy-bos`, `-bo-slot-before-reuse`, A8xx backports); built by `scripts/build-turnip-darwin.py`, plug-in by `build-adreno-metal-plugin.py`, `build-adreno-metal-bridge.py`, staged by `add-gpu-plugin-data.py` | Mesa upstream, patches in `Droid-VM-UniXNU` | MIT | Direct: A750 (`0x43051400` family) is in upstream Mesa's device table. Check that the build has the A750 fix Droid-VM carries in its phone-side Turnip (BR-only `RB_CCU` registers, 9452b5e9090: without it KGSL logs `CP: AHB bus error` every frame, `plans/ACCEPTANCE_REPORT_20260816.md`) |
@@ -299,12 +299,11 @@ The [builder](building.md#native-runtime-build-ikernel-and-phone-ikernel) archiv
 from `IDROID_REF`, the submodule, `out/ref/idroid` or `out/ikernel-cache/idroid.git`, in that order.
 Missing revisions are shallow-fetched from upstream into the last store. A checkout is optional.
 
-The [GPU builder](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs) keeps
-`IDROID_GPU_COMMIT` at [3bf37771](https://github.com/tiann/iDroid/tree/3bf37771725bf09e4e95c1e4a2e5e5575ac6e889/gpu)
-for Reims, libadrenotools, Mesa, the Vulkan shim and bundle. See the
-[GPU migration notes](port-handoff/gpu-patches.md#gpu-compatibility-at-the-december-15-idroid-update).
-
-For Metal2Vulkan, the native build pins [a8ff25327](https://github.com/steelbrain/metal2vulkan/commit/a8ff253277bad736023ab2a0365fe148d4fb28c9)
-and applies individual patches from [iDroid 4bab8721](https://github.com/tiann/iDroid/tree/4bab87218827e9e350e56895a2470362c061c0e1/gpu/patches/metal2vulkan)
-with [OneiOS adaptations](../runtime/ikernel-gpuhost/patches/metal2vulkan-base). The hosted XNU bridges retain
+The [GPU builder](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs)
+reads [the lock at c5efe1f5](https://github.com/tiann/iDroid/blob/c5efe1f58703263a01c37bf9b2a7309d6f10f957/gpu/sources.lock).
+It pairs [Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817)
+with [Metal2Vulkan 13d88d6e](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec).
+Mesa remains at `fe24cbae` and libadrenotools at `8fae8ce2`. Each upstream patch is applied
+in [manifest order](port-handoff/gpu-patches.md), followed by the numbered Android
+and userland patches. The hosted XNU bridges retain
 their own pins. See [Native iOS runtime](native-runtime.md) for licensing and driver boundaries.

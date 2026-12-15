@@ -552,7 +552,7 @@ oneios-tool build ikernel ref [--src DIR]                        # C++ reference
 | `gpuhost` | Rust `runtime/ikernel-gpuhost` (`aarch64-linux-android`) | `bin/ikernel-gpuhost` |
 | `fwprep` | Standalone GPL-3.0-or-later `fwprep` from `tools/oneios-tool/crates/oneios-fwprep` (or iDroid's Go `tools/fwprep` with `--fwprep-ref`) | `bin/fwprep`, `host/fwprep` |
 | `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,oneios-app,installer,tests,netbench` with `--guest-parts`. Omitting the option selects all ten. Linux uses the xtool SDK and embeds source for four Metal tests. | Signed guest files under `guest/` in root layout, benchmark pair under `bench/` |
-| `gpu` | Pinned `metal2vulkan` at `a8ff25327` with the OneiOS Android port, plus `reims-vgpu`, `libadrenotools`, and Mesa Turnip from iDroid's `gpu/sources.lock` + `gpu/patches` (pure Rust rewrite and notice collection; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle` |
+| `gpu` | Reims `35ae0d81`, Metal2Vulkan `13d88d6e`, libadrenotools and Mesa Turnip from iDroid’s `gpu/sources.lock` and ordered `gpu/patches/*/series` (pure Rust rewrite and notice collection; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle` |
 | `ref` | iDroid's C++ `ikernel` at the pinned commit (`IDROID_COMMIT`, NDK API 33 CMake + Ninja; stale CMake caches reset automatically when switching `--src`) | `bin/ikernel-ref` |
 
 On Linux, `metaltri`, `metalsurf`, `metalfetch` and `metalblur` carry the pinned
@@ -577,9 +577,9 @@ An unfiltered guest build without an NDK skips the Android peer with a notice.
 in the build output for `phone ikernel netbench` and is excluded from the runtime package.
 
 The [iDroid submodule and source pins](references.md#native-runtime-reference-pin) select
-`c5efe1f58703263a01c37bf9b2a7309d6f10f957` for `ref`, `fwprep --fwprep-ref` and upstream guest sources.
-The GPU uses the compatible `3bf37771` tree with a separate Metal series. A combined build extracts
-each pin independently with `git archive`, ignoring working edits. The builder tries `IDROID_REF`,
+`c5efe1f58703263a01c37bf9b2a7309d6f10f957` for `ref`, `fwprep --fwprep-ref`, upstream guest
+sources and the native GPU stack. A combined build extracts the exact revision once
+with `git archive`, ignoring working edits. The builder tries `IDROID_REF`,
 `external/ikernel-oneios`, `out/ref/idroid` and finally `out/ikernel-cache/idroid.git`, fetching missing
 commits into that cache. For an older clone, update its URL and override its saved `update=none` setting.
 
@@ -589,9 +589,9 @@ git submodule update --init --checkout -- external/ikernel-oneios
 oneios-tool build ikernel all
 ```
 
-Use `--src DIR` for working files, including edits, on the selected targets. The new upstream
-GPU manifests need [a paired port](port-handoff/gpu-patches.md). Omit `--src` for `gpu` or
-`all` to keep the compatible stack. See [guest compatibility](port-handoff/idroid-guest-c5efe1f5.md).
+Use `--src DIR` to select an edited iDroid tree. The builder checks every GPU series
+before changing a cached checkout. See the [GPU patch inventory](port-handoff/gpu-patches.md)
+and [guest compatibility](port-handoff/idroid-guest-c5efe1f5.md).
 
 Passing `--with-ikernel` (or `WITH_IKERNEL=1`) to `build runtime`, `build package`, or `build all` stages both Rust executables,
 the matching Reims host and shader compiler, Turnip, the Vulkan shim and all four hooks, and the signed
@@ -2391,11 +2391,11 @@ The tests use temporary matcher files. For actual packages, run
 the 26C5035r fixture used by the two iOS builds.
 
 The `build_ikernel` tests compare the Git index with `IDROID_COMMIT` even without an initialized
-submodule. They also check that one build can use two pins without picking up working edits.
+submodule. They check that cached archives exclude working edits and validate the GPU manifests.
 To rebuild the native Metal library and compiler, run `oneios-tool build ikernel gpu --gpu-parts lib`.
 The builder applies the [pinned iDroid Metal patches](references.md#native-runtime-reference-pin)
-individually in order, including [local adaptations](../runtime/ikernel-gpuhost/patches/metal2vulkan-base),
-then applies the GPU host and userland overlays. When updating the pin, resolve each conflict in the
+in manifest order before the [Android](../runtime/ikernel-gpuhost/patches/metal2vulkan) and
+[userland overlays](../userland/metal/ikernel-patches/metal2vulkan). When updating the pin, resolve each conflict in the
 corresponding patch and skip changes already present upstream. Check the result from a fresh source
 cache by setting `IDROID_GPU_SRC` to the absolute path of a new directory under `out/` for the build.
 

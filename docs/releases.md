@@ -2,8 +2,20 @@
 
 ## Unreleased native runtime
 
-- **Source selection.** Package notices identify the [iDroid guest revision](https://github.com/tiann/iDroid/commit/c5efe1f58703263a01c37bf9b2a7309d6f10f957)
-  and the [independent GPU lock](port-handoff/gpu-patches.md). The Rust ports remain the packaged binaries.
+- **GPU sources.** The reference, guest, package notices and [native GPU build](port-handoff/gpu-patches.md)
+  share [iDroid c5efe1f5](https://github.com/tiann/iDroid/commit/c5efe1f58703263a01c37bf9b2a7309d6f10f957).
+  The builder follows the [ordered manifests](https://github.com/tiann/iDroid/pull/2130)
+  for the [Reims and Metal2Vulkan update](https://github.com/tiann/iDroid/pull/2242).
+  Android patches remain individual commits. The packaged kernel and GPU host remain Rust binaries.
+- **Android GPU host.** Added [peer disconnect notifications](https://github.com/tiann/iDroid/pull/1829),
+  [direct heap texture queries](https://github.com/tiann/iDroid/pull/2124) and the
+  [Vulkan adapter](https://github.com/tiann/iDroid/pull/1550). The phone backup now includes
+  the compiler, loader hooks, shim, driver, notices and guest bundle metadata.
+- **S24 Ultra GPU validation.** On [24B156](port-handoff/gpu-patches.md#s24-ultra-validation),
+  a missing Reims batch command caused the camera service to abort during shader prewarming.
+  The corrected Rust host accepted 48-byte buffer creates. The phone recorded two complete
+  Control Center animation cycles and 3,099 successful GPU presents. The existing camera
+  texture-format refusal remains. The C++ GPU host and recorder were host-built only.
 - **iKernel.** The [semaphore count](https://github.com/tiann/iDroid/pull/478) and
   [Mach handle lifetime](https://github.com/tiann/iDroid/pull/1748) fixes passed a
   [before and after check](port-handoff/idroid-c5efe1f5.md#phone-verification) on SM-S928B.

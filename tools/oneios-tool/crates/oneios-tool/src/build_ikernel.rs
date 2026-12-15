@@ -14,7 +14,7 @@
 //! | `gpuhost` | the Rust port of gpu-host, `runtime/ikernel-gpuhost` | `bin/ikernel-gpuhost` |
 //!
 //! The default is `rust gpuhost`. Explicit `all` selects every target; `--skip T` leaves one out.
-//! Each pin (reference/guest, GPU) is read with `git archive` from the first matching object store
+//! The reference kernel, guest and GPU use one iDroid revision, read with `git archive` from the first matching object store
 //! (`IDROID_REF`, `external/ikernel-oneios`, `out/ref/idroid`, else a shallow fetch into `out/ikernel-cache/idroid.git`; no
 //! working copy's branch or edits count) into `out/ikernel-cache/src/<commit>`; the build caches are in `out/ikernel-cache`. Every step uses all
 //! CPUs (`JOBS` / `--jobs` limit them) and prints the common progress records.
@@ -182,7 +182,7 @@ fn jobs() -> Result<usize> {
     }
 }
 
-/// Match the external/ikernel-oneios gitlink. The GPU stack and Metal patches have separate pins.
+/// Match the external/ikernel-oneios gitlink. The GPU manifests come from this same revision.
 pub(crate) const IDROID_COMMIT: &str = "c5efe1f58703263a01c37bf9b2a7309d6f10f957";
 pub(crate) const IDROID_URL: &str = "https://github.com/tiann/iDroid";
 
@@ -211,7 +211,7 @@ fn has_commit(store: &Path, commit: &str) -> bool {
 }
 
 /// Find the pinned object locally or shallow-fetch that one commit from [`IDROID_URL`].
-pub(crate) fn fetch_revision(root: &Path, cache: &Path, commit: &str) -> Result<PathBuf> {
+fn fetch_revision(root: &Path, cache: &Path, commit: &str) -> Result<PathBuf> {
     if let Some(store) = object_stores(root, cache).into_iter().find(|store| has_commit(store, commit)) {
         return Ok(store);
     }
@@ -276,9 +276,8 @@ impl Ctx {
         self.pinned_source(IDROID_COMMIT)
     }
 
-    /// A combined build needs both the current reference and the compatible GPU tree.
     /// Only an explicit --src selects working files instead of the requested commit.
-    pub(crate) fn pinned_source(&self, commit: &str) -> Result<PathBuf> {
+    fn pinned_source(&self, commit: &str) -> Result<PathBuf> {
         let dir = match &self.src_override {
             Some(dir) => {
                 if !dir.join("CMakeLists.txt").is_file() || !dir.join("kernel").is_dir() {
@@ -785,7 +784,7 @@ fn stage_gpu_stack_from_dir(root: &Path, dir: &Path, out: &Path) -> Result<()> {
             &dest_bundle,
             &dest_record,
             "ios-ikernel",
-            &[format!("iDroid={}", crate::build_ikernel_gpu::IDROID_GPU_COMMIT)],
+            &[format!("iDroid={IDROID_COMMIT}")],
         )
         .map_err(|e| format!("reims-graphics.build.json: {e:#}"))?;
         fs::set_permissions(&dest_record, fs::Permissions::from_mode(0o644))

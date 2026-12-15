@@ -4882,15 +4882,16 @@ The builder looks for each commit in `IDROID_REF`, `external/ikernel-oneios`,
 revisions and archives the exact commits. For an existing clone, run
 `git submodule sync -- external/ikernel-oneios` followed by
 `git submodule update --init --checkout -- external/ikernel-oneios`.
-Only `--src DIR` uses files from a working tree. Omit it for `build ikernel all`
-so the GPU target selects its compatible [3bf37771 source tree](../../docs/port-handoff/gpu-patches.md).
-The new upstream Reims manifest is rejected before changing any GPU checkout.
+Only `--src DIR` uses files from a working tree. The GPU target reads
+[iDroid's lock and ordered manifests](../../docs/port-handoff/gpu-patches.md)
+from the same tree as the guest build. It validates all manifests before touching
+a source checkout. Missing, linked, duplicate, case-colliding and unlisted patches
+fail validation.
 
-`oneios-tool build ikernel gpu --gpu-parts lib` builds the Android library and
-compiler with Metal2Vulkan `a8ff25327`. The builder applies the selected
-[iDroid 4bab8721 patches](https://github.com/tiann/iDroid/tree/4bab87218827e9e350e56895a2470362c061c0e1/gpu/patches/metal2vulkan)
-one at a time in series order. Keep each local adaptation in
-[`metal2vulkan-base`](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base)
-and identify the iDroid patch it replaces. The GPU host overlays follow
-the Android series, then the userland overlays. See [the reference pins](../../docs/references.md#native-runtime-reference-pin)
+`oneios-tool build ikernel gpu --gpu-parts lib` builds Reims `35ae0d81` and its
+compiler with Metal2Vulkan `13d88d6e`. Each upstream series runs first, followed by
+the numbered [GPU host patches](../../runtime/ikernel-gpuhost/patches) and then
+the [userland patches](../../userland/metal/ikernel-patches). The `driver` part links
+the Vulkan shim and adapter together. A standalone `host` or `record` build refreshes
+the matching headers and library through Cargo. See [the reference pins](../../docs/references.md#native-runtime-reference-pin)
 for the other GPU sources.

@@ -15,7 +15,7 @@ phone-validated with the required hardware features and safe return.
 The original [Rust port baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
 predates the [current guest build pin](https://github.com/tiann/iDroid/tree/c5efe1f58703263a01c37bf9b2a7309d6f10f957).
 The GPL-3.0-or-later submodule, C++ reference and guest builder use `c5efe1f5`.
-The [GPU stack](port-handoff/gpu-patches.md) keeps its own compatible revision.
+The [native GPU stack](port-handoff/gpu-patches.md) now uses that same revision for its lock, manifests, headers and Vulkan shim.
 The upstream C++ runtime provides a comparison target. A Rust
 translation or other derivative of that implementation belongs in a
 separately licensed GPL project and runs as an independent executable.

@@ -34,7 +34,7 @@ realtime threads for the threads iOS marks realtime.
 | Base: shared contract, trap entry, small core files (`main`, `build.rs`, `entry.S`, `global`, `sys`, `lock`, `log`, `path`, `macho`, `commpage`, `identity`, `isa_compat`) | `runtime/ikernel/` contract files (AGENT-BRIEF.md) | `base.md` | Done (`3bf37771`) |
 | Driver bridge: `xnuhost --mode ikernel`, full resources, realtime, zero-copy scanout, GPU `--driver` | `runtime/xnuhost/src/ikernel_host/`, `display.rs`, `docs/booter.md`, `docs/architecture.md`, `docs/native-runtime.md`, `oneos/interface.md` | `bridge.md` | Done (host-tested) |
 | Build and phone tooling | `tools/oneios-tool/` (not `crates/oneios-fwprep`), `docs/building.md`, `docs/references.md`, `.gitmodules`, `external/ikernel-oneios` (`3bf37771`) | `tooling.md` | Done (host-tested) |
-| GPU host port (`gpu/host`) + zero-copy presentation | `runtime/ikernel-gpuhost/` | `gpuhost.md` | Done (`3bf37771`) |
+| GPU host port (`gpu/host`) + zero-copy presentation | `runtime/ikernel-gpuhost/` | `gpuhost.md` | Ported at `3bf37771`, [GPU update and S24 Ultra test](gpu-patches.md#s24-ultra-validation) at `c5efe1f5` |
 | fwprep port (Go -> Rust) | `tools/oneios-tool/crates/oneios-fwprep/` | `fwprep.md` | Done (`3bf37771`) |
 | G1 BSD core | `bsd.rs`, `bsd_lock.rs`, `bsd_fd.rs`, `bsd_sysctl.rs`, `bsd_proc.rs`, `bsd_misc.rs` | `g1.md` | Done (`3bf37771`) |
 | G2 BSD fs/net | `bsd_fs.rs`, `bsd_net.rs`, `bsd_if.rs` | `g2.md` | Done (`3bf37771`) |

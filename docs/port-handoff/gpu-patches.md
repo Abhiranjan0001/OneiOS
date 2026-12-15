@@ -1,44 +1,133 @@
 # iDroid GPU patch inventory
 
-This inventory records the original lock. Native OneiOS builds replace the Metal row and its 38 patches
-with [Metal2Vulkan a8ff25327](https://github.com/steelbrain/metal2vulkan/commit/a8ff253277bad736023ab2a0365fe148d4fb28c9)
-and individual patches from [iDroid 4bab8721](https://github.com/tiann/iDroid/tree/4bab87218827e9e350e56895a2470362c061c0e1/gpu/patches/metal2vulkan).
-Use the [Android series](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base) for local adaptations
-and [GPU](../gpu.md#native-android-gpu-port-15-december-2026) for the retained overlays.
-
 ## GPU compatibility at the December 15 iDroid update
 
-`oneios-tool build ikernel gpu` uses `IDROID_GPU_COMMIT=3bf37771` for the lock,
-numbered patches, C++ host and recorder, Vulkan shim and bundle headers. The
-[new reference](https://github.com/tiann/iDroid/commit/c5efe1f58703263a01c37bf9b2a7309d6f10f957)
-changes Reims to `35ae0d81` and Metal2Vulkan to `13d88d6e`. Its
-[Reims manifest](https://github.com/tiann/iDroid/blob/c5efe1f58703263a01c37bf9b2a7309d6f10f957/gpu/patches/reims-vgpu/series)
-orders 34 patches by name. Applying the files alphabetically changes that order.
-An explicit `--src` with the [new manifest format](https://github.com/tiann/iDroid/pull/2130)
-for Reims or Mesa stops before modifying GPU source checkouts. Omit `--src` for
-the GPU build to use the compatible stack.
+`oneios-tool build ikernel gpu` reads the [iDroid c5efe1f5 source lock](https://github.com/tiann/iDroid/blob/c5efe1f58703263a01c37bf9b2a7309d6f10f957/gpu/sources.lock).
+The host, recorder, Vulkan shim and bundle headers use that same checkout.
+The [manifest format](https://github.com/tiann/iDroid/pull/2130) defines upstream order.
+Sorting the upstream filenames would change it. Each entry applies as its own
+commit, followed by the numbered runtime patches, then the userland patches.
 
-For a later paired GPU update, keep each patch separate. Replace local Reims
-0008 with upstream's sync-chunk patch, including its additional Managed-range
-retry fix. Drop the duplicate 0009 shared-event patch. Recheck 0007's thread
-names and 0020's 64-bit block IDs against the new sources. The updated
-[Vulkan shim](https://github.com/tiann/iDroid/pull/1550) also needs
-`vulkan_adapt.c` linked alongside `vulkan_shim.c`. Check the Rust wire layout,
-KMS scanout and Turnip memory behavior before shipping that pair.
+| Component | Upstream base | iDroid | Runtime | Userland | Total |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Reims](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817) | `35ae0d81` | 34 | 18 | 3 | 55 |
+| [Metal2Vulkan](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec) | `13d88d6e` | 44 | 25 | 5 | 74 |
+| [Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa/-/commit/fe24cbaefe403aad62f8f4705612a68cbf68cc9a) | `fe24cbae` | 1 | 10 | 0 | 11 |
+| [libadrenotools](https://github.com/bylaws/libadrenotools/commit/8fae8ce254dfc1344527e05301e43f37dea2df80) | `8fae8ce2` | 0 | 0 | 0 | 0 |
 
-Two changes remain relevant to [the Rust host](../../runtime/ikernel-gpuhost/src/host.rs).
-[Peer disconnect notifications](https://github.com/tiann/iDroid/pull/1829)
-can replace repeated 100–200 ms checks during blocked waits.
-[Heap texture size queries](https://github.com/tiann/iDroid/pull/2124)
-can avoid waiting behind control-ring work on cache misses, but require the
-matching Reims C API. The [context-close fix](https://github.com/tiann/iDroid/pull/1989)
-addresses a different teardown order. OneiOS already closes the context before
-releasing its last surface blocks and quarantines a block still refused by the device.
+- **Reims.** The builder prepares 286 Android configuration sites before counting patches.
+  The [Reims mapping](../../runtime/ikernel-gpuhost/patches/reims-vgpu/README.md)
+  lists replacements for 0008, 0009 and 0020, the remaining Main10 check in 0010,
+  and the local KMS, queue and Turnip changes.
+- **Metal2Vulkan.** The [migration table](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md)
+  maps the retired 23 local replacements to upstream entries. All 44 upstream patches now
+  apply in full. Driver decisions use Metal2Vulkan's workaround table, and the device
+  caches its shader-dump setting. Device loss is handled for both timeline and sync-file waits.
+- **Android drivers.** The [Vulkan shim](https://github.com/tiann/iDroid/pull/1550)
+  links `vulkan_adapt.c` alongside `vulkan_shim.c`. Mesa takes iDroid's Gralloc
+  modifier fix as well as the existing OneiOS mapper and memory patches.
+- **Rust GPU host.** The [host](../../runtime/ikernel-gpuhost/src/host.rs) uses
+  [peer disconnect notifications](https://github.com/tiann/iDroid/pull/1829)
+  with a timed fallback. [Heap texture queries](https://github.com/tiann/iDroid/pull/2124)
+  use the direct C API when available and fall back to the control ring.
+  The [context-close fix](https://github.com/tiann/iDroid/pull/1989) covers a different teardown
+  order. OneiOS already closes the context before releasing its last surface blocks
+  and quarantines a block still refused by the device.
 
-Host verification replayed the 44 Reims and 82 Metal commits after their respective
-prepared bases in a fresh source cache. Both final trees matched the existing builds.
-The [wire comparison](../gpu.md#native-android-gpu-port-15-december-2026) passed against
-the freshly patched Reims headers. The S24 Ultra test retained the installed GPU stack.
+### Verification
+
+Use the [wire comparison](../gpu.md#native-android-gpu-port-15-december-2026)
+after preparing sources. For an independent replay, set `IDROID_GPU_SRC` to a
+second source directory and repeat `oneios-tool build ikernel gpu --gpu-parts sources`.
+Compare `git rev-parse 'HEAD^{tree}'` between the two copies of each repository
+and `git rev-list --count refs/idroid/base..HEAD` against the totals for each patched tree.
+
+The two builds matched on all four trees. Repeating source preparation with
+`--src "$PWD/external/ikernel-oneios"` also matched. The patched trees were `e53d5850`
+(Reims), `188e6df2` (Metal2Vulkan) and `ce317f95` (Mesa). Host checks passed
+for the 91 Rust GPU host and wire tests, 332 active CLI, package and phone
+tests, 21 Reims queue and memory tests, 329 Metal runtime tests and five
+strict render-constant tests. Five optional tool tests and two runtime tests
+were ignored. One parallel run of a V54 fixture hit `Text file busy`.
+The full tool suite passed with `RUST_TEST_THREADS=1`. Strict Clippy still
+reports three existing warnings in the scanout code.
+
+Software Vulkan (lavapipe) passed three Main10 tests and five Metal tests
+covering immutable tables, driver selection, ordered inputs, two-plane fetches
+and command tracking after device loss. The optional validation layer was
+unavailable. A separate wait-failure test timed out before injecting a
+failure. It could not observe the completion thread entering its GPU wait.
+The timing diagnostic remains unverified.
+
+### S24 Ultra validation
+
+On December 15 the SM-S928B ran the 24B156 iPhone18,2 guest. The Linux build
+used the xtool SDK. `oneios-tool build ikernel all --out out/gpu-c5` built all
+six targets, including the signed arm64e bundle. Staging used
+`IKERNEL_DIR="$PWD/out/gpu-c5" oneios-tool build runtime --with-ikernel out/gpu-c5-stage`.
+All 15 dynamic ELF checks passed. The phone retained its image and settings.
+
+- **Initial boots.** The first boot replaced 12 GPU files on the installed 0.1.92
+  runtime. The second added the [previously tested Rust kernel and xnuhost](idroid-next.md).
+  Both displayed iOS. The camera service repeatedly hit the same Metal assertion during
+  shader prewarming. The first run completed a Control Center cycle with a 208.846 ms
+  opening interval. The second run reported an interrupted opening. One UI returned
+  in place with SELinux enforcing in 73 seconds each time.
+- **Cause and fix.** The [Reims serializer](https://github.com/steelbrain/reims-vgpu/blob/35ae0d81e4ed4563c852cbee201f7913cca32817/guest/bundle/src/RgfxSerializer.cpp)
+  now batches buffer creation. The Rust host rejected command 516, so flushing held
+  creates failed before the next compute request could post. The guest reported
+  `MPSMatrixCholeskyPivot` and `create did not fit the ring` in `cameracaptured`.
+  The [batch gate](../../runtime/ikernel-gpuhost/src/rgfx.rs) now accepts the 48-byte
+  record with the normal context checks. A mixed create/destroy test and the header
+  comparison both failed before the fix and passed afterward. The latter covers all
+  239 command IDs between queue creation and context close. The fix preserves batching.
+- **Corrected boot.** Running `oneios-tool build ikernel gpuhost --out out/gpu-c5`
+  and restaging the runtime changed only `bin/ikernel-gpuhost` on the phone
+  (SHA-256 prefix `7729d13cf7d5`). The Rust kernel was `17d00666fb0d`, xnuhost
+  `401b4a733b76` and the Reims library `57aff2b404b6`. The direct six-buffer
+  gralloc window used 1440×3120, modifier `0x0500000000000001`. The log showed
+  `Turnip active`, `screen refresh=120000 mHz source=kms-ready` and
+  `guest ready: first frame (it has content)` at +12.93 s. The last captured
+  framebuffer report read `GPU presents 3099 attempted 3099 ok 0 failed`.
+- **Camera.** The log showed one camera service launch, GPU completions for the
+  same client and no guest breakpoints or SIGTRAP exits. The earlier
+  `postDemosaicProcStage_dotFix` refusal for texture slot 3 remains, also seen in
+  the pre-migration `idroid-next/interaction-end.log`. This check covers
+  prewarming. It does not verify lens previews, capture or recording.
+- **Interaction.** Guest overlay visibility and animation events confirmed both
+  Control Center open/close cycles. The first open had a longest KMS interval of
+  88.328 ms. The following five-second touch test injected 600 moves without
+  missing a slot. Three complete windows delivered 359 frames in 3.02 s
+  (118.87 FPS) with zero drops or release waits and a 43.340 ms maximum KMS
+  interval. These are short-run observations. Cache state, temperature and
+  gesture cadence differed between runs.
+- **Health.** HangTracer emitted three records for the same 0.54 s launch stall.
+  The captured log had no watchdog kills, jetsam events or crashes. Peak sampled
+  temperatures were 97.0 °C SoC and 43.9 °C case. The thermal policy stayed enabled.
+- **Return and rollback.** One UI returned in place in 77 seconds with SELinux
+  enforcing. After USB ADB disconnected, the already-paired wireless connection
+  identified the same device and its staged hashes matched. `phone ikernel update`
+  restored the 14 original runtime files, then `phone ikernel prepare-v54`
+  reapplied the installed kit. The complete `phone sums` output and all 31 files
+  from a second `phone ikernel backup` matched the originals. Final status
+  reported `session none returned` and `ready 1`.
+
+The final run used the commands below with `D=out/session-logs/gpu-c5/fixed`
+and the matching local 24B156 cache. The host checks are in `../host-final.log`
+and `../final-replay.log` relative to that directory. The regression failed
+in `../batch-before.log` and passed in `../batch-after.log`.
+
+```sh
+oneios-tool phone switch
+# End the follow after the first frame and two fresh thermal samples with headroom.
+oneios-tool phone log --follow --grep 'guest ready:|thermal: sample-ms|Turnip active'
+oneios-tool phone ikernel transitions control-center --cycles 2 --period-ms 2200 --unlock --save "$D/cc.log"
+oneios-tool phone ikernel bench --seconds 5 --save "$D/touch-full.log"
+oneios-tool phone pull-log "$D/ios" --native --keep --dyld-cache "$PWD/out/dsc-24B156/dyld_shared_cache_arm64e"
+oneios-tool phone ikernel transition-evidence "$D/ios/ioslog.txt"
+oneios-tool phone log --save "$D/boot-end.log" --grep 'guest ready:|thermal: sample-ms|ikernel: framebuffer:|panic:|fatal:|kernel lock'
+oneios-tool phone return
+```
 
 ## Original source pins
 

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-//! `oneios-tool build ikernel gpu`: builds the independently pinned iDroid GPU stack from
-//! `IDROID_GPU_COMMIT`'s `gpu/sources.lock` and `gpu/patches` (docs/port-handoff/gpu-patches.md):
+//! `oneios-tool build ikernel gpu`: builds the pinned iDroid GPU stack from
+//! `IDROID_COMMIT`'s `gpu/sources.lock` and `gpu/patches` (docs/port-handoff/gpu-patches.md):
 //!
 //! - `sources`: clones/fetches `reims-vgpu`, `metal2vulkan`, `libadrenotools`, and `mesa` into sibling
 //!   working copies under `out/ikernel-cache/gpu/src` (override with `IDROID_GPU_SRC`), runs the mechanical
-//!   `reims-vgpu` Linux->Android rewrite in Rust (no Python glue), and applies each numbered patch series.
+//!   `reims-vgpu` Linux->Android rewrite in Rust (no Python glue), and applies each upstream manifest before OneiOS's numbered patches.
 //! - `lib`: cross-builds `libreims_vgpu.so` and `reims-vgpu-compile` for `aarch64-linux-android`.
 //! - `host`: cross-builds iDroid's C++ `gpu-host` against `libreims_vgpu.so` (`gpu/bin/gpu-host`).
 //! - `record`: cross-builds `record-device` (`gpu/bin/record-device`).
@@ -85,6 +85,12 @@ pub(crate) fn parse_sources_lock(text: &str) -> Result<Vec<SourcePin>> {
         else {
             return Err(format!("gpu/sources.lock line {}: expected '<name> <url> <commit>'", idx + 1));
         };
+        if name.starts_with('.')
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || pins.iter().any(|p: &SourcePin| p.name == name)
+        {
+            return Err(format!("gpu/sources.lock line {}: invalid or repeated name '{name}'", idx + 1));
+        }
         if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("gpu/sources.lock line {}: invalid commit hash '{commit}'", idx + 1));
         }
@@ -178,8 +184,8 @@ fn sorted_patch_files(patch_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(patches)
 }
 
-/// Stable stamp over the upstream commit plus every file in `gpu/patches/<name>`,
-/// `runtime/ikernel-gpuhost/patches/<name>`, and optional `userland/metal/ikernel-patches/<name>`.
+/// Hash all upstream inputs, including manifest order and preparation scripts.
+/// Only patch files affect the two local overlay layers.
 fn source_stamp(commit: &str, patch_dir: &Path, overlay_dir: &Path, metal_patch_dir: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(commit.as_bytes());
@@ -192,7 +198,7 @@ fn source_stamp(commit: &str, patch_dir: &Path, overlay_dir: &Path, metal_patch_
             let mut entries = Vec::new();
             for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
                 let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
-                if path.is_file() {
+                if path.is_file() && (idx == 0 || path.extension().is_some_and(|ext| ext == "patch")) {
                     entries.push(path);
                 }
             }
@@ -215,7 +221,10 @@ fn prepare_note(name: &str, patch_dir: &Path) -> Result<String> {
     let mut non_patches = Vec::new();
     for entry in fs::read_dir(patch_dir).map_err(|e| format!("{}: {e}", patch_dir.display()))? {
         let path = entry.map_err(|e| format!("{}: {e}", patch_dir.display()))?.path();
-        if path.is_file() && path.extension().and_then(|e| e.to_str()) != Some("patch") {
+        if path.is_file()
+            && path.file_name().is_some_and(|n| n != "series")
+            && path.extension().and_then(|e| e.to_str()) != Some("patch")
+        {
             non_patches.push(path);
         }
     }
@@ -242,103 +251,64 @@ fn prepare_note(name: &str, patch_dir: &Path) -> Result<String> {
     Ok(format!("iDroid: gpu/patches/{name}/prepare.sh ({id})"))
 }
 
-// Keep the lock, Reims patches, C++ host, bundle headers and Vulkan shim together. Newer
-// iDroid (#2242) targets a different Metal runtime and incorporates some of our overlays.
-pub(crate) const IDROID_GPU_COMMIT: &str = "3bf37771725bf09e4e95c1e4a2e5e5575ac6e889";
-const METAL_COMMIT: &str = "a8ff253277bad736023ab2a0365fe148d4fb28c9";
-
-fn source_base(root: &Path, idroid_src: &Path, pin: &SourcePin) -> Result<(SourcePin, PathBuf)> {
-    let mut pin = pin.clone();
-    let patches = if pin.name == "metal2vulkan" {
-        pin.commit = METAL_COMMIT.to_owned();
-        let dir = root.join("runtime/ikernel-gpuhost/patches/metal2vulkan-base");
-        if !dir.join("series").is_file() {
-            return Err(format!("missing Android runtime patches in {}", dir.display()));
-        }
-        dir
-    } else {
-        idroid_src.join("gpu/patches").join(&pin.name)
-    };
-    Ok((pin, patches))
-}
-
-struct MetalPatch<'a> {
-    local: bool,
-    name: &'a str,
-    exclude: Vec<&'a str>,
-}
-
-fn metal_series<'a>(manifest: &'a str, dir: &Path) -> Result<(&'a str, Vec<MetalPatch<'a>>)> {
-    let mut lines = manifest.lines();
-    let revision = lines.next().unwrap_or_default();
-    if revision.len() != 40 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("expected a pinned iDroid commit in metal2vulkan-base/series".into());
+// iDroid #2130: the manifest is authoritative. In particular the alphabetical
+// order of the unnumbered files is different from their dependency order.
+fn upstream_series(dir: &Path) -> Result<Vec<PathBuf>> {
+    let manifest = dir.join("series");
+    let files = sorted_patch_files(dir)?;
+    if !manifest.exists() && !manifest.is_symlink() && files.is_empty() {
+        return Ok(Vec::new());
     }
-    let mut locals: BTreeSet<_> = sorted_patch_files(dir)?.into_iter().collect();
-    let mut steps = Vec::new();
-    for line in lines.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
-        let mut fields = line.split_whitespace();
-        let source = fields.next().unwrap();
-        let name = fields.next().unwrap_or_default();
-        let exclude: Vec<_> = fields.collect();
-        let local = source == "local";
-        if !name.ends_with(".patch")
-            || name.contains('/')
-            || (!local && source != "idroid")
-            || (local && (!exclude.is_empty() || !locals.remove(&dir.join(name))))
+    if manifest.is_symlink() || !manifest.is_file() {
+        return Err(format!("{}: expected a regular series manifest", manifest.display()));
+    }
+    let text = fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let mut names = BTreeSet::new();
+    let mut patches = Vec::new();
+    for entry in text.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
+        if entry.starts_with(['.', '-'])
+            || !entry.ends_with(".patch")
+            || entry.contains(['/', '\\'])
+            || entry.chars().any(|c| c.is_control() || c.is_whitespace())
         {
-            return Err(format!("invalid or missing Metal patch: {line}"));
+            return Err(format!("{}: invalid patch entry {entry:?}", manifest.display()));
         }
-        steps.push(MetalPatch { local, name, exclude });
+        let path = dir.join(entry);
+        if !names.insert(entry.to_ascii_lowercase()) {
+            return Err(format!("{}: duplicate or case-colliding entry {entry}", manifest.display()));
+        }
+        if path.is_symlink() || !path.is_file() {
+            return Err(format!("{}: missing or linked patch {entry}", manifest.display()));
+        }
+        patches.push(path);
     }
-    if steps.is_empty() || !locals.is_empty() {
-        return Err(format!("empty Metal series or unlisted local patches: {locals:?}"));
+    if patches.is_empty() {
+        return Err(format!("{}: empty series", manifest.display()));
     }
-    Ok((revision, steps))
+    if let Some(orphan) = files.iter().find(|path| !patches.contains(path)) {
+        return Err(format!("{} is not listed in {}", orphan.display(), manifest.display()));
+    }
+    Ok(patches)
 }
 
-fn apply_metal_series(ctx: &Ctx, dir: &Path, patches: &Path, log: &Path) -> Result<()> {
-    let manifest = fs::read_to_string(patches.join("series")).map_err(|e| e.to_string())?;
-    let (revision, steps) = metal_series(&manifest, patches)?;
-    let store = crate::build_ikernel::fetch_revision(&ctx.root, &ctx.cache, revision)?;
-    for step in steps {
-        let mut am = plain_git(dir);
-        am.args(["am", "-q", "--keep-cr", "--committer-date-is-author-date", "--whitespace=nowarn"]);
-        if step.local {
-            am.arg(patches.join(step.name));
-        } else {
-            // Read the original mail verbatim, including non-UTF8 content. Never fall back
-            // to a three-way merge that could reintroduce an excluded file.
-            let blob = format!("{revision}:gpu/patches/metal2vulkan/{}", step.name);
-            let mail = plain_git(&store).args(["show", &blob]).output().map_err(|e| e.to_string())?;
-            if !mail.status.success() {
-                return Err(format!("git show {blob}: {}", String::from_utf8_lossy(&mail.stderr)));
-            }
-            for path in step.exclude {
-                am.arg(format!("--exclude={path}"));
-            }
-            fs::write(dir.join(".git/oneios-idroid.patch"), mail.stdout).map_err(|e| e.to_string())?;
-            am.arg(".git/oneios-idroid.patch");
-        }
-        logged(&mut am, log, &format!("git am (Metal {})", step.name), |_| {})?;
-    }
-    Ok(())
-}
-
-fn prepare_source(ctx: &Ctx, idroid_src: &Path, gpu_src_root: &Path, pin: &SourcePin) -> Result<PathBuf> {
-    let (pin, patch_dir) = source_base(&ctx.root, idroid_src, pin)?;
+fn prepare_source(
+    ctx: &Ctx,
+    idroid_src: &Path,
+    gpu_src_root: &Path,
+    pin: &SourcePin,
+    mut patches: Vec<PathBuf>,
+) -> Result<PathBuf> {
+    let patch_dir = idroid_src.join("gpu/patches").join(&pin.name);
     let dir = gpu_src_root.join(&pin.name);
     let overlay_dir = ctx.root.join("runtime/ikernel-gpuhost/patches").join(&pin.name);
     let metal_patch_dir = ctx.root.join("userland/metal/ikernel-patches").join(&pin.name);
     let stamp_path = dir.join(".git/oneios-gpu-stamp");
     let want_stamp = source_stamp(&pin.commit, &patch_dir, &overlay_dir, &metal_patch_dir)?;
-    let metal = pin.name == "metal2vulkan";
-    let mut patches = if metal { Vec::new() } else { sorted_patch_files(&patch_dir)? };
     // OneiOS overlays run after the iDroid series, followed by ported Metal/render-correctness
     // patches under userland/metal/ikernel-patches/<name>. Every layer invalidates the stamp.
     patches.extend(sorted_patch_files(&overlay_dir)?);
     patches.extend(sorted_patch_files(&metal_patch_dir)?);
-    let has_patches = metal || patch_dir.join("prepare.sh").is_file() || !patches.is_empty();
+    let has_patches = patch_dir.join("prepare.sh").is_file() || !patches.is_empty();
 
     // Fast path: already prepared at this exact commit + patch series with a clean tree.
     if dir.join(".git").is_dir() && fs::read_to_string(&stamp_path).ok().as_deref() == Some(want_stamp.as_str()) {
@@ -420,7 +390,12 @@ fn prepare_source(ctx: &Ctx, idroid_src: &Path, gpu_src_root: &Path, pin: &Sourc
                 )?;
             }
             let note = prepare_note(&pin.name, &patch_dir)?;
-            logged(Command::new("git").arg("-C").arg(&dir).args(["add", "-A"]), &log, "git add prepare", |_| {})?;
+            logged(
+                Command::new("git").arg("-C").arg(&dir).args(["add", "-u", "--", "crates"]),
+                &log,
+                "git add prepare",
+                |_| {},
+            )?;
             logged(
                 plain_git(&dir)
                     .env("GIT_AUTHOR_NAME", "iDroid")
@@ -439,16 +414,23 @@ fn prepare_source(ctx: &Ctx, idroid_src: &Path, gpu_src_root: &Path, pin: &Sourc
             "git update-ref base",
             |_| {},
         )?;
-        if metal {
-            apply_metal_series(ctx, &dir, &patch_dir, &log)?;
-        }
         if !patches.is_empty() {
             let mut am = plain_git(&dir);
-            am.args(["am", "-q", "-3", "--keep-cr", "--committer-date-is-author-date", "--whitespace=nowarn"]);
+            am.args(["am", "-q", "-3", "--keep-cr", "--committer-date-is-author-date", "--whitespace=nowarn", "--"]);
             for patch in &patches {
                 am.arg(patch);
             }
             logged(&mut am, &log, &format!("git am ({}, {} patches)", pin.name, patches.len()), |_| {})?;
+            // git am -3 can silently skip a patch when its change is already present.
+            // Keep the manifest and overlays reviewable, one patch per commit.
+            let count = git_stdout(&dir, &["rev-list", "--count", "refs/idroid/base..HEAD"]);
+            if count.and_then(|n| n.parse::<usize>().ok()) != Some(patches.len()) {
+                return Err(format!(
+                    "{}: expected {} individual GPU patch commits. Check for superseded overlays",
+                    pin.name,
+                    patches.len()
+                ));
+            }
         }
         logged(
             Command::new("git").arg("-C").arg(&dir).args(["update-ref", "refs/idroid/applied", "HEAD"]),
@@ -915,6 +897,7 @@ fn build_driver(ctx: &Ctx, idroid_src: &Path, adrenotools_src: &Path, mesa_src: 
     job::step("compile libidroid_vulkan.so shim");
     let shim_obj = adrenotools_build.join("vulkan_shim.o");
     let shim_so = adrenotools_build.join("libidroid_vulkan.so");
+    let adapt_obj = adrenotools_build.join("vulkan_adapt.o");
     logged(
         Command::new(&cc)
             .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC"])
@@ -929,10 +912,31 @@ fn build_driver(ctx: &Ctx, idroid_src: &Path, adrenotools_src: &Path, mesa_src: 
         |_| {},
     )?;
     logged(
+        Command::new(&cc)
+            .args([
+                "-std=gnu11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-missing-field-initializers",
+                "-fPIC",
+                "-c",
+            ])
+            .arg(idroid_src.join("gpu/host/vulkan_adapt.c"))
+            .arg("-o")
+            .arg(&adapt_obj),
+        &ctx.cache.join("logs/gpu-vulkan-adapt.log"),
+        "clang (vulkan_adapt.c)",
+        |_| {},
+    )?;
+    logged(
         Command::new(&cxx)
             .args(["-shared", "-o"])
             .arg(&shim_so)
             .arg(&shim_obj)
+            .arg(&adapt_obj)
+            .arg("-Wl,-z,defs")
             .arg("-Wl,-soname,libvulkan.so.1")
             .arg(format!("-Wl,--version-script,{}", idroid_src.join("gpu/host/vulkan_shim.map").display()))
             .arg("-Wl,--exclude-libs,ALL")
@@ -1300,39 +1304,34 @@ pub(crate) fn resolve_parts(requested: &[GpuPart]) -> (Vec<GpuPart>, Vec<&'stati
     (parts, sources)
 }
 
-fn gpu_source_pins(idroid_src: &Path) -> Result<Vec<SourcePin>> {
+fn gpu_source_pins(idroid_src: &Path) -> Result<BTreeMap<String, (SourcePin, Vec<PathBuf>)>> {
     let lock_path = idroid_src.join("gpu/sources.lock");
     let lock_text = fs::read_to_string(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
-    let pins = parse_sources_lock(&lock_text)?;
-    // Check the whole stack before prepare_source can reset any cached checkout. iDroid
-    // #2130 replaces numeric ordering with a manifest. Sorting those files would silently
-    // change the patch order. Metal uses our own series regardless of the upstream layout.
-    for pin in &pins {
-        let series = idroid_src.join("gpu/patches").join(&pin.name).join("series");
-        if pin.name != "metal2vulkan" && series.is_file() {
-            return Err(format!(
-                "unsupported GPU patch manifest {}: OneiOS overlays require the numbered series from iDroid {IDROID_GPU_COMMIT}. Omit --src for the GPU target or use a compatible source tree.",
-                series.display()
-            ));
+    // Validate *all* series before touching any checkout, even in partial builds.
+    let mut plans = BTreeMap::new();
+    for pin in parse_sources_lock(&lock_text)? {
+        let dir = idroid_src.join("gpu/patches").join(&pin.name);
+        let patches = upstream_series(&dir)?;
+        if patches.is_empty() && matches!(pin.name.as_str(), "reims-vgpu" | "metal2vulkan" | "mesa") {
+            return Err(format!("{}: missing pinned GPU series", dir.display()));
         }
+        plans.insert(pin.name.clone(), (pin, patches));
     }
-    Ok(pins)
+    Ok(plans)
 }
 
 pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
-    let idroid_src = ctx.pinned_source(IDROID_GPU_COMMIT)?;
-    let pins = gpu_source_pins(&idroid_src)?;
+    let idroid_src = ctx.source()?;
+    let mut pins = gpu_source_pins(&idroid_src)?;
     let (parts, needed_sources) = resolve_parts(&ctx.gpu_parts);
     let src_root = gpu_src_dir(ctx);
     fs::create_dir_all(&src_root).map_err(|e| format!("{}: {e}", src_root.display()))?;
 
     let mut dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
     for wanted in &needed_sources {
-        let pin = pins
-            .iter()
-            .find(|p| p.name == *wanted)
-            .ok_or_else(|| format!("gpu/sources.lock does not list '{wanted}'"))?;
-        let dir = prepare_source(ctx, &idroid_src, &src_root, pin)?;
+        let (pin, patches) =
+            pins.remove(*wanted).ok_or_else(|| format!("gpu/sources.lock does not list '{wanted}'"))?;
+        let dir = prepare_source(ctx, &idroid_src, &src_root, &pin, patches)?;
         dirs.insert(pin.name.clone(), dir);
     }
 
@@ -1342,9 +1341,9 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         return Ok(outputs);
     }
 
-    let need_lib = parts.contains(&GpuPart::Lib)
-        || ((parts.contains(&GpuPart::Host) || parts.contains(&GpuPart::Record))
-            && !ctx.cache.join("gpu/dist/lib/libreims_vgpu.so").is_file());
+    // A host-only or recorder-only rebuild must never link yesterday's cached
+    // library and headers against today's checkout. Cargo caches unchanged work.
+    let need_lib = parts.iter().any(|p| matches!(p, GpuPart::Lib | GpuPart::Host | GpuPart::Record));
     if need_lib {
         outputs.extend(build_lib(ctx, &dirs["reims-vgpu"], &dirs["metal2vulkan"])?);
     }
@@ -1442,21 +1441,48 @@ mod tests {
     }
 
     #[test]
-    fn gpu_pin_requires_numbered_upstream_patches_except_for_metal() {
+    fn upstream_manifests_preserve_order_and_reject_partial_or_ambiguous_series() {
         let root = std::env::temp_dir().join(format!("oneios-gpu-series-{}", std::process::id()));
-        let patches = root.join("gpu/patches");
-        fs::create_dir_all(patches.join("metal2vulkan")).unwrap();
-        fs::create_dir_all(patches.join("reims-vgpu")).unwrap();
-        fs::write(
-            root.join("gpu/sources.lock"),
-            format!("reims-vgpu https://example.org/rvg {IDROID_GPU_COMMIT}\nmetal2vulkan https://example.org/m2v {METAL_COMMIT}\n"),
-        ).unwrap();
-        fs::write(patches.join("metal2vulkan/series"), "metal.patch\n").unwrap();
-        assert_eq!(gpu_source_pins(&root).unwrap().len(), 2);
-        fs::write(patches.join("reims-vgpu/series"), "z.patch\na.patch\n").unwrap();
-        let error = gpu_source_pins(&root).unwrap_err();
-        assert!(error.contains("reims-vgpu/series") && error.contains(IDROID_GPU_COMMIT));
-        fs::remove_dir_all(&root).unwrap();
+        let _cleanup = job::temp(root.clone());
+        let dir = root.join("gpu/patches/reims-vgpu");
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("series");
+        let lock = format!("reims-vgpu https://example.org/reims {}\n", crate::build_ikernel::IDROID_COMMIT);
+        fs::write(root.join("gpu/sources.lock"), lock).unwrap();
+        assert!(gpu_source_pins(&root).is_err());
+        for file in ["z.patch", "a.patch"] {
+            fs::write(dir.join(file), file).unwrap();
+        }
+        assert!(gpu_source_pins(&root).is_err());
+        for bad in [
+            "",
+            "# no entries",
+            "z.patch",
+            "z.patch\nz.patch",
+            "z.patch\nA.patch\na.patch",
+            "z.patch\na.patch\nmissing.patch",
+            "../a.patch",
+            "-a.patch",
+            "two names.patch",
+            "a\\b.patch",
+        ] {
+            fs::write(&manifest, bad).unwrap();
+            assert!(gpu_source_pins(&root).is_err(), "accepted {bad:?}");
+        }
+        fs::write(&manifest, " # upstream order\r\n z.patch\r\n\n a.patch \n").unwrap();
+        assert_eq!(gpu_source_pins(&root).unwrap()["reims-vgpu"].1, [dir.join("z.patch"), dir.join("a.patch")]);
+        let before = source_stamp("pin", &dir, &root, &root).unwrap();
+        fs::write(&manifest, "a.patch\nz.patch\n").unwrap();
+        assert_ne!(before, source_stamp("pin", &dir, &root, &root).unwrap());
+        #[cfg(unix)]
+        {
+            fs::remove_file(dir.join("z.patch")).unwrap();
+            std::os::unix::fs::symlink("a.patch", dir.join("z.patch")).unwrap();
+            assert!(gpu_source_pins(&root).is_err());
+            fs::remove_file(&manifest).unwrap();
+            std::os::unix::fs::symlink("a.patch", manifest).unwrap();
+            assert!(gpu_source_pins(&root).is_err());
+        }
     }
 
     #[test]
@@ -1470,23 +1496,8 @@ metal2vulkan https://github.com/steelbrain/metal2vulkan ea3ae5c095719234b213ec52
         assert_eq!(pins.len(), 2);
         assert_eq!(pins[0].name, "reims-vgpu");
         assert_eq!(pins[1].commit, "ea3ae5c095719234b213ec521b67e16b5dffc6d5");
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-        let upstream = Path::new("idroid");
-        let (metal, patches) = source_base(&root, upstream, &pins[1]).unwrap();
-        assert_eq!(metal.commit, METAL_COMMIT);
-        assert_eq!(metal.url, pins[1].url);
-        assert_eq!(patches, root.join("runtime/ikernel-gpuhost/patches/metal2vulkan-base"));
-        let manifest = fs::read_to_string(patches.join("series")).unwrap();
-        let (_, steps) = metal_series(&manifest, &patches).unwrap();
-        assert_eq!(steps.iter().filter(|p| p.local).count(), 23);
-        assert_eq!(steps.iter().filter(|p| !p.local).count(), 32);
-        assert!(steps.iter().any(|p| !p.exclude.is_empty()));
-        assert!(metal_series(&manifest.replace("local 0001", "# local 0001"), &patches).is_err());
-        assert!(source_base(&root.join("missing"), upstream, &pins[1]).is_err());
-        assert_eq!(
-            source_base(&root, upstream, &pins[0]).unwrap(),
-            (pins[0].clone(), upstream.join("gpu/patches/reims-vgpu"))
-        );
+        assert!(parse_sources_lock(&format!("{sample}{sample}")).is_err());
+        assert!(parse_sources_lock(&sample.replace("reims-vgpu ", "../reims-vgpu ")).is_err());
         assert!(parse_sources_lock("reims-vgpu https://example.com short").is_err());
         assert!(parse_sources_lock("# only comments\n").is_err());
     }
@@ -1616,6 +1627,8 @@ int main() {}
         fs::write(patch_dir.join("0001-a.patch"), b"a").unwrap();
 
         let without = source_stamp("deadbeef", &patch_dir, &overlay_dir, &metal_dir).unwrap();
+        fs::write(overlay_dir.join("README.md"), b"patch mapping").unwrap();
+        assert_eq!(without, source_stamp("deadbeef", &patch_dir, &overlay_dir, &metal_dir).unwrap());
         fs::create_dir_all(&metal_dir).unwrap();
         fs::write(metal_dir.join("0001-m.patch"), b"m1").unwrap();
         let with_v1 = source_stamp("deadbeef", &patch_dir, &overlay_dir, &metal_dir).unwrap();

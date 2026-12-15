@@ -3124,15 +3124,15 @@ Only the host build and embedded bytes were verified for these four tests.
 
 ### Native Android GPU port, 15 December 2026
 
-The iKernel GPU build pins [Metal2Vulkan a8ff25327](https://github.com/steelbrain/metal2vulkan/commit/a8ff253277bad736023ab2a0365fe148d4fb28c9).
-For this translator, `oneios-tool` applies the selected patches from
-[iDroid 4bab8721](https://github.com/tiann/iDroid/tree/4bab87218827e9e350e56895a2470362c061c0e1/gpu/patches/metal2vulkan)
-individually in order. The [Android series](../runtime/ikernel-gpuhost/patches/metal2vulkan-base)
-keeps each local adaptation separate so it can be reviewed or retired when
-upstream covers it. This series replaces the 38 Metal patches in the
-[original iDroid inventory](port-handoff/gpu-patches.md). The GPU lock stays at iDroid
-`3bf37771` independently of the `c5efe1f5` reference checkout. Verify the Rust ABI after
-preparing sources from the repository root.
+The native GPU stack follows the [iDroid c5efe1f5 lock](https://github.com/tiann/iDroid/blob/c5efe1f58703263a01c37bf9b2a7309d6f10f957/gpu/sources.lock).
+[Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817)
+and [Metal2Vulkan 13d88d6e](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec)
+build together. The [patch inventory](port-handoff/gpu-patches.md) records which Android
+changes moved upstream and which still apply after each manifest. The Vulkan shim now
+links the [adapter](https://github.com/tiann/iDroid/pull/1550), and the Turnip build
+takes iDroid's Gralloc fix before the ten OneiOS Mesa patches.
+
+Check the Rust host against the exact Reims headers used by the guest and host library.
 
 ```sh
 oneios-tool build ikernel gpu --gpu-parts sources
@@ -3140,18 +3140,25 @@ REIMS_VGPU_SRC="$PWD/out/ikernel-cache/gpu/src/reims-vgpu" \
   cargo test --locked --manifest-path runtime/ikernel-gpuhost/Cargo.toml --test wire -- --ignored
 ```
 
-If using `IDROID_GPU_SRC`, point `REIMS_VGPU_SRC` at its `reims-vgpu` directory instead. Reims
-0020 carries 64-bit allocation IDs, constructs surface specs through the public
-API and accounts for staging regions.
+If using `IDROID_GPU_SRC`, point `REIMS_VGPU_SRC` at its `reims-vgpu` directory.
+The 120-byte graphics callback table includes the optional scanout notification.
+OneiOS keeps its DMA-BUF and fence path for KMS. The Rust host can query texture
+sizes directly and uses the control ring when the new query is unavailable or fails.
+Blocked waits observe client disconnects through epoll where supported.
 
-The native overlays omit 0010 (workgroup size validation now supplied by the
-Android port) and 0011 ([upstream YCbCr coefficients](https://github.com/steelbrain/metal2vulkan/commit/7a58baa37)).
-Upstream also supplies the framebuffer cache, volatile image semantics,
-second-plane descriptor handling and dynamic feedback feature negotiation.
-Keep the dynamic raster-order flag, layout transitions before feedback reads,
-ordering after clears and cross-pixel reads, and live two-plane fetches.
-The separate legacy and rt bridge pins are unchanged. Roll back the native
-pin, Android port and matching overlays together.
+The [Reims overlays](../runtime/ikernel-gpuhost/patches/reims-vgpu) preserve queue
+priorities, KMS refresh, Main10 validation and Turnip memory management.
+The [Metal overlays](../runtime/ikernel-gpuhost/patches/metal2vulkan-base) keep
+driver workarounds in the device table, device-loss handling on both completion
+paths, attachment ordering and two-plane fetches. The separate hosted XNU bridges
+are unchanged. Keep the host, library, compiler, driver, shim and signed guest
+bundle together for deployment and rollback.
+
+The [S24 Ultra validation](port-handoff/gpu-patches.md#s24-ultra-validation) caught a
+missing 48-byte buffer create in the Rust host's batch table. After that fix,
+camera shader prewarming ran without the previous assertion, iOS completed two
+Control Center cycles and the final framebuffer sample showed 3,099 successful
+presents. The existing camera texture format refusal remains.
 
 #### S24 Ultra measurements before the patch series was separated
 

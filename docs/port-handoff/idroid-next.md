@@ -3,8 +3,8 @@
 This follows the [December 15 comparison](idroid-c5efe1f5.md) through
 [c5efe1f5](https://github.com/tiann/iDroid/commit/c5efe1f58703263a01c37bf9b2a7309d6f10f957).
 The links below identify upstream changes. The implementation here is in
-[OneiOS's Rust iKernel](../../runtime/ikernel/src/). The C++ reference kernel
-and the [separately pinned Android GPU stack](gpu-patches.md) remain distinct.
+[OneiOS's Rust iKernel](../../runtime/ikernel/src/). This pass kept the installed
+GPU stack. The [subsequent GPU migration](gpu-patches.md) uses the same iDroid revision.
 
 ## Changelog
 
