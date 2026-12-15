@@ -218,8 +218,15 @@ fn swap_pacing_env(env: &mut Vec<String>, settings: &Settings, s24_ultra: bool) 
 }
 
 /// Child environment for `ikernel` including `IDROID_RESOLV_CONF` and 120 FPS rollback switches from `Settings`.
-pub fn ikernel_env(base_env: &[String], settings: &Settings, resolv_conf: Option<&str>) -> Vec<String> {
+pub fn ikernel_env(
+    base_env: &[String],
+    settings: &Settings,
+    resolv_conf: Option<&str>,
+    return_reserve: u64,
+) -> Vec<String> {
     let mut out = base_env.to_vec();
+    // Guest memory queries must leave the configured One UI return headroom intact.
+    set_env_var(&mut out, "ONEIOS_RETURN_RESERVE_BYTES", &return_reserve.to_string());
     if let Some(resolv) = resolv_conf
         .filter(|_| !base_env.iter().any(|v| v.strip_prefix("IDROID_RESOLV_CONF=").is_some_and(|p| !p.is_empty())))
     {
@@ -570,7 +577,7 @@ fn run_children(
     }
     let argv = options::argv(s, panel);
     logi!("ikernel: {}", argv.join(" "));
-    let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref());
+    let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
     swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra());
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
@@ -811,10 +818,13 @@ mod tests {
 
         // Defaults emit none of the rollback override variables.
         let defaults = Settings::default();
-        let ik_default = ikernel_env(&base, &defaults, Some("/tmp/resolv.conf"));
+        let ik_default = ikernel_env(&base, &defaults, Some("/tmp/resolv.conf"), 1536 << 20);
+        assert!(ik_default.contains(&"ONEIOS_RETURN_RESERVE_BYTES=1610612736".to_owned()));
         assert!(ik_default.contains(&"IDROID_RESOLV_CONF=/tmp/resolv.conf".to_owned()));
-        let explicit = vec!["IDROID_RESOLV_CONF=/local/servers".to_owned()];
-        let env = ikernel_env(&explicit, &defaults, Some("/tmp/resolv.conf"));
+        let explicit = vec!["IDROID_RESOLV_CONF=/local/servers".to_owned(), "ONEIOS_RETURN_RESERVE_BYTES=0".to_owned()];
+        let env = ikernel_env(&explicit, &defaults, Some("/tmp/resolv.conf"), 2048 << 20);
+        assert!(env.contains(&"ONEIOS_RETURN_RESERVE_BYTES=2147483648".to_owned()));
+        assert!(!env.contains(&explicit[1]));
         assert!(env.contains(&explicit[0]));
         assert_eq!(env.iter().filter(|v| v.starts_with("IDROID_RESOLV_CONF=")).count(), 1);
         assert!(!ik_default.iter().any(|e| e.starts_with("IKERNEL_VSYNC=")));
@@ -833,7 +843,7 @@ mod tests {
         rolled_back.set("ikernel-gpu-deadline-submit", "0").unwrap();
         rolled_back.set("ikernel-scanout-ubwc", "0").unwrap();
 
-        let ik_rb = ikernel_env(&base, &rolled_back, None);
+        let ik_rb = ikernel_env(&base, &rolled_back, None, 0);
         assert!(ik_rb.contains(&"IKERNEL_VSYNC=0".to_owned()));
         assert!(ik_rb.contains(&"IKERNEL_SWAP_RELEASE=0".to_owned()));
         assert!(!ik_rb.iter().any(|e| e.starts_with("IKERNEL_REFRESH_LEGACY=")));

@@ -752,6 +752,7 @@ fn iopolicysys(cmd: u64, addr: u64) -> Sys {
 /// Returns true if n is one of the calls here, with its result in *out (declared in bsd.cpp).
 pub fn misc_call(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     *out = match n {
+        B_memorystatus_available_memory => Sys::ok(crate::mig::self_limit_bytes_remaining()),
         B_memorystatus_control => {
             let cmd = a[0] as u32;
             if cmd != 1 && cmd != 3 {

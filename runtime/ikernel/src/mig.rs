@@ -14,6 +14,9 @@ use crate::signals::{thread_get_state_port, thread_resume_port, thread_suspend_p
 use crate::trap::Ctx;
 use crate::{ipc, memobj, proc, trap, vm};
 
+mod memory;
+pub(crate) use memory::self_limit_bytes_remaining;
+
 /// enum class Kobj : uint8_t. A newtype, not a Rust enum: the byte is read back from shared memory.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -364,10 +367,15 @@ fn host_info(flavor: i32, out: &mut [i32], cap: u32) -> u32 {
 }
 
 fn task_info(task: c_int, flavor: i32, out: &mut [i32], cap: u32) -> u32 {
+    let cap = cap.min(out.len() as u32);
     out[..cap as usize].fill(0);
     match flavor {
+        4 | 5 | 18 | 20 | 22 | 23 => memory::task_info(task, flavor, &mut out[..cap as usize]),
         15 => {
             // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
+            if cap < 8 {
+                return 0;
+            }
             let pid = ipc::pid_of_task(task);
             let mut cr = proc::Cred::default();
             if pid < 0 || !proc::cred_of_pid(pid, &mut cr) {
@@ -384,20 +392,6 @@ fn task_info(task: c_int, flavor: i32, out: &mut [i32], cap: u32) -> u32 {
                 cap
             } else {
                 5
-            }
-        }
-        20 => {
-            // MACH_TASK_BASIC_INFO
-            let v: [u64; 5] = [memsize() as u64, 64u64 << 20, 64u64 << 20, 0, 0];
-            for (i, w) in v.iter().enumerate() {
-                out[2 * i] = *w as u32 as i32;
-                out[2 * i + 1] = (*w >> 32) as u32 as i32;
-            }
-            out[10] = 1; // policy
-            if cap < 12 {
-                cap
-            } else {
-                12
             }
         }
         _ => {

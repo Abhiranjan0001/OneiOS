@@ -68,6 +68,8 @@ static g_bits: Global<[u64; kWords]> = Global::new([0; kWords]); // 1 = used
 
 // Only the bitmap writer updates this count. Mach queries avoid walking the bitmap.
 static g_mapped_pages: AtomicU64 = AtomicU64::new(0);
+// Match xnuhost's ram-session-reserve default when launched by an older runtime.
+static RETURN_RESERVE: AtomicU64 = AtomicU64::new(1792 << 20);
 static g_lock: AtomicBool = AtomicBool::new(false);
 static g_alloc_cur: AtomicU64 = AtomicU64::new(0); // next-fit page cursor for kAllocHint
 static g_heap_cur: AtomicU64 = AtomicU64::new(0); // next-fit page cursor for kHeapRangeLo
@@ -197,6 +199,10 @@ pub fn mapped_bytes() -> u64 {
     g_mapped_pages.load(Ordering::Relaxed) * kPage
 }
 
+pub fn return_reserve() -> u64 {
+    RETURN_RESERVE.load(Ordering::Relaxed)
+}
+
 fn set_range(p: u64, n: u64, v: bool) {
     if n == 0 {
         return;
@@ -273,6 +279,9 @@ fn mremap_fixed(old: *mut c_void, old_len: usize, new_len: usize, flags: c_int, 
 
 /// Reserves the whole range PROT_NONE. Called once, before anything else maps.
 pub fn reserve_all() {
+    if let Some(bytes) = std::env::var("ONEIOS_RETURN_RESERVE_BYTES").ok().and_then(|s| s.parse().ok()) {
+        RETURN_RESERVE.store(bytes, Ordering::Relaxed);
+    }
     // SAFETY: reserves the fixed guest range; MAP_FIXED_NOREPLACE never replaces a host mapping.
     let r = unsafe {
         libc::mmap(
