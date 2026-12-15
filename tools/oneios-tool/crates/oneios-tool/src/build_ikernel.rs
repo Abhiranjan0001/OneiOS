@@ -182,8 +182,7 @@ fn jobs() -> Result<usize> {
     }
 }
 
-/// The iDroid commit the port is made from (tiann/iDroid, GPL-3.0-or-later): the one source of truth since the
-/// `external/ikernel-oneios` gitlink was retired (docs/references.md, "Native runtime reference pin").
+/// Main iDroid pin (tiann/iDroid, GPL-3.0-or-later). Metal patches have their own pin in metal2vulkan-base/series.
 pub(crate) const IDROID_COMMIT: &str = "3bf37771725bf09e4e95c1e4a2e5e5575ac6e889";
 pub(crate) const IDROID_URL: &str = "https://github.com/tiann/iDroid";
 
@@ -210,19 +209,18 @@ fn has_commit(store: &Path, commit: &str) -> bool {
             .is_ok_and(|s| s.success())
 }
 
-/// The object store that holds the pinned commit, if one does (no network).
-pub(crate) fn find_source(root: &Path, cache: &Path) -> Option<PathBuf> {
-    object_stores(root, cache).into_iter().find(|store| has_commit(store, IDROID_COMMIT))
-}
-
 /// The object store with the pinned commit: one that has it, or `out/ikernel-cache/idroid.git` after a shallow
 /// fetch of that one commit from [`IDROID_URL`].
 pub(crate) fn fetch_source(root: &Path, cache: &Path) -> Result<PathBuf> {
-    if let Some(store) = find_source(root, cache) {
+    fetch_revision(root, cache, IDROID_COMMIT)
+}
+
+pub(crate) fn fetch_revision(root: &Path, cache: &Path, commit: &str) -> Result<PathBuf> {
+    if let Some(store) = object_stores(root, cache).into_iter().find(|store| has_commit(store, commit)) {
         return Ok(store);
     }
     let store = cache.join("idroid.git");
-    job::step(&format!("fetch iDroid {} from {IDROID_URL}", &IDROID_COMMIT[..12]));
+    job::step(&format!("fetch iDroid {} from {IDROID_URL}", &commit[..12]));
     if !store.join("HEAD").is_file() {
         fs::create_dir_all(&store).map_err(|e| format!("{}: {e}", store.display()))?;
         logged(
@@ -233,13 +231,13 @@ pub(crate) fn fetch_source(root: &Path, cache: &Path) -> Result<PathBuf> {
         )?;
     }
     logged(
-        Command::new("git").arg("-C").arg(&store).args(["fetch", "-q", "--depth", "1", IDROID_URL, IDROID_COMMIT]),
+        Command::new("git").arg("-C").arg(&store).args(["fetch", "-q", "--depth", "1", IDROID_URL, commit]),
         &cache.join("logs/idroid-fetch.log"),
         "git fetch (iDroid)",
         |_| {},
     )?;
-    if !has_commit(&store, IDROID_COMMIT) {
-        return Err(format!("{} has no {IDROID_COMMIT} after the fetch", store.display()));
+    if !has_commit(&store, commit) {
+        return Err(format!("{} has no {commit} after the fetch", store.display()));
     }
     Ok(store)
 }

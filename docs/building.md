@@ -2284,7 +2284,14 @@ The tests use temporary matcher files. For actual packages, run
 `scripts/setup/get-references.sh XnuPrelink` to fetch both the engine and
 the 26C5035r fixture used by the two iOS builds.
 
-The GPU builder tests check the Mesa patch list. Rebuild both native parts with
+To rebuild the native Metal library and compiler, run `oneios-tool build ikernel gpu --gpu-parts lib`.
+The builder applies the [pinned iDroid Metal patches](references.md#native-runtime-reference-pin)
+individually in order, including [local adaptations](../runtime/ikernel-gpuhost/patches/metal2vulkan-base),
+then applies the GPU host and userland overlays. When updating the pin, resolve each conflict in the
+corresponding patch and skip changes already present upstream. Check the result from a fresh source
+cache by setting `IDROID_GPU_SRC` to the absolute path of a new directory under `out/` for the build.
+
+The GPU builder tests also check the Mesa patch list. Rebuild both native parts with
 `oneios-tool build ikernel gpu --gpu-parts lib,driver` for the
 [Turnip compiler](port-handoff/turnip-loop-expansion.md) and
 [Reims pressure checks](port-handoff/s26-compile.md). A prebuilt `TURNIP`

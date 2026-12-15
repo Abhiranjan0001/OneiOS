@@ -3062,10 +3062,12 @@ outside the scanout mutex. For the commands and guest verification see
 ### Native Android GPU port, 15 December 2026
 
 The iKernel GPU build pins [Metal2Vulkan a8ff25327](https://github.com/steelbrain/metal2vulkan/commit/a8ff253277bad736023ab2a0365fe148d4fb28c9).
-The [Android compatibility patch](../runtime/ikernel-gpuhost/patches/metal2vulkan-base)
-ports the remaining [iDroid work](https://github.com/tiann/iDroid/tree/4bab87218827e9e350e56895a2470362c061c0e1/gpu/patches/metal2vulkan)
-to upstream descriptor batching and render-pass caching. It replaces the 38 Metal
-patches in the older iDroid lock. The other sources still use that lock. Reims
+For this translator, `oneios-tool` applies the selected patches from
+[iDroid 4bab8721](https://github.com/tiann/iDroid/tree/4bab87218827e9e350e56895a2470362c061c0e1/gpu/patches/metal2vulkan)
+individually in order. The [Android series](../runtime/ikernel-gpuhost/patches/metal2vulkan-base)
+keeps each local adaptation separate so it can be reviewed or retired when
+upstream covers it. This series replaces the 38 Metal patches in the
+[original iDroid inventory](port-handoff/gpu-patches.md). The other sources still use that lock. Reims
 0020 carries 64-bit allocation IDs, constructs surface specs through the public
 API and accounts for staging regions.
 
@@ -3078,7 +3080,10 @@ ordering after clears and cross-pixel reads, and live two-plane fetches.
 The separate legacy and rt bridge pins are unchanged. Roll back the native
 pin, Android port and matching overlays together.
 
-Before the update, motion-i on the S24 Ultra recorded 60.00/57.08 KMS FPS
+#### S24 Ultra measurements before the patch series was separated
+
+These results cover the GPU work in [e3f99e25](https://github.com/akshaynexus/OneiOS/commit/e3f99e25501cfbf48997af294ecdea26645857ac).
+Before the GPU update, motion-i on the S24 Ultra recorded 60.00/57.08 KMS FPS
 opening/closing Control Center at 850 ms spacing. The thermal check stopped
 the run after four pairs at 38.9 °C case and 96.2 °C SoC. The six alternating
 Clock and Settings pairs averaged 63.06/81.39 FPS launching/returning.

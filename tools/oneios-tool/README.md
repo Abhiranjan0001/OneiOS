@@ -4798,7 +4798,10 @@ instead of overwriting it. See [camera deployment](../../docs/building.md#updati
 ### Native Metal source selection
 
 `oneios-tool build ikernel gpu --gpu-parts lib` builds the Android library and
-compiler with Metal2Vulkan `a8ff25327`. The native build replaces the iDroid
-Metal pin and patch directory as a pair, applies the Android port from
-`runtime/ikernel-gpuhost/patches/metal2vulkan-base`, then the GPU host and
-userland overlays. The source stamp includes all three layers.
+compiler with Metal2Vulkan `a8ff25327`. The builder applies the selected
+[iDroid 4bab8721 patches](https://github.com/tiann/iDroid/tree/4bab87218827e9e350e56895a2470362c061c0e1/gpu/patches/metal2vulkan)
+one at a time in series order. Keep each local adaptation in
+[`metal2vulkan-base`](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base)
+and identify the iDroid patch it replaces. The GPU host overlays follow
+the Android series, then the userland overlays. See [the reference pins](../../docs/references.md#native-runtime-reference-pin)
+for the other GPU sources.

@@ -24,7 +24,7 @@ DEST=${REF_DIR:-$REPO/external}
 # metal2vulkan, mesa-droidvm  the Metal plug-in's translator and Turnip's source, at the pins of the kernel base's
 #                   scripts/data/gpu-metal-vulkan-inputs.json and adreno-compiler-inputs.json. userland/metal/build.sh
 #                   patches copies of them (patches/metal2vulkan, patches/mesa of Droid-VM-UniXNU); these stay as fetched.
-#                   Native iKernel uses a separate GPU cache at a8ff25327 (build_ikernel_gpu.rs).
+#                   Native iKernel uses a separate GPU cache at a8ff25327 with iDroid 4bab8721 patches (metal2vulkan-base/series).
 #                   metal2vulkan stays at 624bab3 (2026-11-23): upstream development replaced the runtime the bridge and its
 #                   51 patches are written for (5d725aeec); docs/gpu.md section 7, "metal2vulkan's upstream".
 #                   metal2vulkan-rt (userland/metal/rt): its pin, development d8735b75, is fetched into this same clone by

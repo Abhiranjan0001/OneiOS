@@ -250,7 +250,7 @@ fn source_base(root: &Path, idroid_src: &Path, pin: &SourcePin) -> Result<(Sourc
     let patches = if pin.name == "metal2vulkan" {
         pin.commit = METAL_COMMIT.to_owned();
         let dir = root.join("runtime/ikernel-gpuhost/patches/metal2vulkan-base");
-        if sorted_patch_files(&dir)?.is_empty() {
+        if !dir.join("series").is_file() {
             return Err(format!("missing Android runtime patches in {}", dir.display()));
         }
         dir
@@ -260,6 +260,69 @@ fn source_base(root: &Path, idroid_src: &Path, pin: &SourcePin) -> Result<(Sourc
     Ok((pin, patches))
 }
 
+struct MetalPatch<'a> {
+    local: bool,
+    name: &'a str,
+    exclude: Vec<&'a str>,
+}
+
+fn metal_series<'a>(manifest: &'a str, dir: &Path) -> Result<(&'a str, Vec<MetalPatch<'a>>)> {
+    let mut lines = manifest.lines();
+    let revision = lines.next().unwrap_or_default();
+    if revision.len() != 40 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected a pinned iDroid commit in metal2vulkan-base/series".into());
+    }
+    let mut locals: BTreeSet<_> = sorted_patch_files(dir)?.into_iter().collect();
+    let mut steps = Vec::new();
+    for line in lines.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
+        let mut fields = line.split_whitespace();
+        let source = fields.next().unwrap();
+        let name = fields.next().unwrap_or_default();
+        let exclude: Vec<_> = fields.collect();
+        let local = source == "local";
+        if !name.ends_with(".patch")
+            || name.contains('/')
+            || (!local && source != "idroid")
+            || (local && (!exclude.is_empty() || !locals.remove(&dir.join(name))))
+        {
+            return Err(format!("invalid or missing Metal patch: {line}"));
+        }
+        steps.push(MetalPatch { local, name, exclude });
+    }
+    if steps.is_empty() || !locals.is_empty() {
+        return Err(format!("empty Metal series or unlisted local patches: {locals:?}"));
+    }
+    Ok((revision, steps))
+}
+
+fn apply_metal_series(ctx: &Ctx, dir: &Path, patches: &Path, log: &Path) -> Result<()> {
+    let manifest = fs::read_to_string(patches.join("series")).map_err(|e| e.to_string())?;
+    let (revision, steps) = metal_series(&manifest, patches)?;
+    let store = crate::build_ikernel::fetch_revision(&ctx.root, &ctx.cache, revision)?;
+    for step in steps {
+        let mut am = plain_git(dir);
+        am.args(["am", "-q", "--keep-cr", "--committer-date-is-author-date", "--whitespace=nowarn"]);
+        if step.local {
+            am.arg(patches.join(step.name));
+        } else {
+            // Read the original mail verbatim, including non-UTF8 content. Never fall back
+            // to a three-way merge that could reintroduce an excluded file.
+            let blob = format!("{revision}:gpu/patches/metal2vulkan/{}", step.name);
+            let mail = plain_git(&store).args(["show", &blob]).output().map_err(|e| e.to_string())?;
+            if !mail.status.success() {
+                return Err(format!("git show {blob}: {}", String::from_utf8_lossy(&mail.stderr)));
+            }
+            for path in step.exclude {
+                am.arg(format!("--exclude={path}"));
+            }
+            fs::write(dir.join(".git/oneios-idroid.patch"), mail.stdout).map_err(|e| e.to_string())?;
+            am.arg(".git/oneios-idroid.patch");
+        }
+        logged(&mut am, log, &format!("git am (Metal {})", step.name), |_| {})?;
+    }
+    Ok(())
+}
+
 fn prepare_source(ctx: &Ctx, idroid_src: &Path, gpu_src_root: &Path, pin: &SourcePin) -> Result<PathBuf> {
     let (pin, patch_dir) = source_base(&ctx.root, idroid_src, pin)?;
     let dir = gpu_src_root.join(&pin.name);
@@ -267,12 +330,13 @@ fn prepare_source(ctx: &Ctx, idroid_src: &Path, gpu_src_root: &Path, pin: &Sourc
     let metal_patch_dir = ctx.root.join("userland/metal/ikernel-patches").join(&pin.name);
     let stamp_path = dir.join(".git/oneios-gpu-stamp");
     let want_stamp = source_stamp(&pin.commit, &patch_dir, &overlay_dir, &metal_patch_dir)?;
-    let mut patches = sorted_patch_files(&patch_dir)?;
+    let metal = pin.name == "metal2vulkan";
+    let mut patches = if metal { Vec::new() } else { sorted_patch_files(&patch_dir)? };
     // OneiOS overlays run after the iDroid series, followed by ported Metal/render-correctness
     // patches under userland/metal/ikernel-patches/<name>. Every layer invalidates the stamp.
     patches.extend(sorted_patch_files(&overlay_dir)?);
     patches.extend(sorted_patch_files(&metal_patch_dir)?);
-    let has_patches = (patch_dir.is_dir() && patch_dir.join("prepare.sh").is_file()) || !patches.is_empty();
+    let has_patches = metal || patch_dir.join("prepare.sh").is_file() || !patches.is_empty();
 
     // Fast path: already prepared at this exact commit + patch series with a clean tree.
     if dir.join(".git").is_dir() && fs::read_to_string(&stamp_path).ok().as_deref() == Some(want_stamp.as_str()) {
@@ -373,6 +437,9 @@ fn prepare_source(ctx: &Ctx, idroid_src: &Path, gpu_src_root: &Path, pin: &Sourc
             "git update-ref base",
             |_| {},
         )?;
+        if metal {
+            apply_metal_series(ctx, &dir, &patch_dir, &log)?;
+        }
         if !patches.is_empty() {
             let mut am = plain_git(&dir);
             am.args(["am", "-q", "-3", "--keep-cr", "--committer-date-is-author-date", "--whitespace=nowarn"]);
@@ -1369,6 +1436,12 @@ metal2vulkan https://github.com/steelbrain/metal2vulkan ea3ae5c095719234b213ec52
         assert_eq!(metal.commit, METAL_COMMIT);
         assert_eq!(metal.url, pins[1].url);
         assert_eq!(patches, root.join("runtime/ikernel-gpuhost/patches/metal2vulkan-base"));
+        let manifest = fs::read_to_string(patches.join("series")).unwrap();
+        let (_, steps) = metal_series(&manifest, &patches).unwrap();
+        assert_eq!(steps.iter().filter(|p| p.local).count(), 23);
+        assert_eq!(steps.iter().filter(|p| !p.local).count(), 32);
+        assert!(steps.iter().any(|p| !p.exclude.is_empty()));
+        assert!(metal_series(&manifest.replace("local 0001", "# local 0001"), &patches).is_err());
         assert!(source_base(&root.join("missing"), upstream, &pins[1]).is_err());
         assert_eq!(
             source_base(&root, upstream, &pins[0]).unwrap(),
