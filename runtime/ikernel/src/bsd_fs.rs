@@ -965,6 +965,28 @@ mod tests {
     use core::mem::offset_of;
 
     #[test]
+    fn named_semaphore_each_post_grants_one_wait() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // Separate mappings of the same counter, as when two tasks open the same name.
+        let fd = unsafe { libc::memfd_create(c"sem-count".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let writer = unsafe { std::fs::File::from_raw_fd(fd) };
+        writer.set_len(4096).unwrap();
+        let reader = writer.try_clone().unwrap();
+        let post = || unsafe { do_sem_op(B_sem_post, &[writer.as_raw_fd() as u64]).err };
+        let take = || unsafe { do_sem_op(B_sem_trywait, &[reader.as_raw_fd() as u64]).err };
+        assert_eq!(take(), d::EAGAIN_);
+        assert_eq!(post(), 0);
+        assert_eq!(take(), 0);
+        assert_eq!(take(), d::EAGAIN_);
+        assert_eq!(post(), 0);
+        assert_eq!(post(), 0);
+        assert_eq!(take(), 0);
+        assert_eq!(take(), 0);
+        assert_eq!(take(), d::EAGAIN_);
+    }
+
+    #[test]
     fn statfs64_layout_and_conversion() {
         assert_eq!(size_of::<Statfs64>(), 2168);
         assert_eq!(offset_of!(Statfs64, fsid), 48);
@@ -2379,7 +2401,8 @@ unsafe fn do_sem_op(n: c_int, a: &[u64]) -> Sys {
     let w = &*(m as *const AtomicU32);
     let res = if n == B_sem_post {
         w.fetch_add(1, SeqCst);
-        shm::wake_all(w);
+        // This word counts permits. wake_all would increment it again as a sequence number.
+        shm::futex_wake_all(w);
         Sys::ok(0)
     } else {
         loop {
