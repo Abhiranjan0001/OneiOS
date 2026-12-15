@@ -2000,7 +2000,11 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   and the primary plane's `FB_ID`/`CRTC_ID`/`SRC_*`/`CRTC_*` — plus normalizing Qualcomm connector
   `frame_trigger_mode = default` (`0`, matching One UI on S24 Ultra so `prepare_for_kickoff` always waits for prior
   `PP_DONE` instead of `posted_start` overlapping mid-transfer) when present — falling back to legacy `SETCRTC` if
-  atomic modeset is unavailable), and then pipelined non-blocking atomic commits (`Present::Atomic`). On Qualcomm
+  atomic modeset is unavailable), and then pipelined non-blocking atomic commits (`Present::Atomic`).
+  On the Galaxy S26 Ultra in iKernel mode, a final atomic `E2BIG` triggers one CRTC reset, active mode
+  readback and plane-only retry. If that fails, initialization tries legacy `SETCRTC`. Both paths require
+  verified exclusive use of the CRTC. A shared CRTC or incomplete connector inventory stops recovery.
+  On Qualcomm
   `msm_drm` command-mode 2-LM panels (`E3_S6E3HAF_AMB679FN01`, `1440x3120x120xcmdHS`, `qcom,lm-split = <720 720>`,
   `has_src_split=1`), two hardware constraints gate `120 Hz` (`8.32 ms` TE): (1) SM8650's max MDP `core_clk` is
   `514 MHz`, so a single SSPP fetching `1440x3120` at 1 px/clk takes `8.64 ms` (`320 us` past TE #2, hitting
