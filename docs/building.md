@@ -1075,14 +1075,17 @@ launchd cache and overrides, DNS helper, Island dylib and companion files. Keep 
 Save other files you plan to replace separately, including any custom registry.
 The backup omits guest user data and has no automatic restore command.
 
-To test [guest clocks](port-handoff/clockcheck.md) and
-[asynchronous media I/O](port-handoff/boot45-playback.md) with iOS stopped, use the prepared native
+To test [guest clocks](port-handoff/clockcheck.md),
+[asynchronous media I/O](port-handoff/boot45-playback.md) and
+[IPC lifetimes](port-handoff/idroid-c5efe1f5.md) with iOS stopped, use the prepared native
 root and the installed `runtime/bin/ikernel`. No separate standalone root or receiver is needed.
 
 ```sh
 $T build ikernel guest --guest-parts tests --out out/ikernel
 $T phone ikernel clockcheck --from out/ikernel
 $T phone ikernel aiocheck --from out/ikernel
+$T phone ikernel ipccheck --from out/ikernel
+$T phone ikernel backportcheck --from out/ikernel
 ```
 
 The CLI checks each signed guest executable, copies it to a temporary directory, runs it
@@ -1093,8 +1096,21 @@ status, control block reuse and byte integrity in a temporary unlinked file. Exp
 `aiocheck ok writes=2 reads=2 wait_ms=10 reuse=2`.
 Peer clock negotiation and playback require separate testing.
 
+`ipccheck` checks that one post permits one wait and that work-interval and audit-session
+port names disappear only after the final send right is dropped. Expect
+`ipccheck ok permits=1 work_interval=retired audit_session=retired`. To compare a candidate,
+back up first, run the check, use `$T phone ikernel update --ikernel out/ikernel/bin/ikernel`
+and rerun the same check. Use the backed-up `runtime/bin/ikernel` for rollback.
 For a targeted `--runtime-file` update of the packaged V54 kit, executable modes follow
 the package list. Run `$T phone ikernel prepare-v54` to apply the verified kit before switching.
+
+`backportcheck` checks Mach semaphore handoff, 8 GiB VM alignment, task memory reporting,
+UDP batches and queue aliases across 6,000 closes. It then runs the pinned `workgroup`,
+`once`, `kqclear` and `exitquiet` programs, checking their success markers. Each program
+has a separate 30 s limit. See the [S24 Ultra results](port-handoff/idroid-next.md).
+For a full boot build the supervisor with `$T build runtime out/idroid-next-host` and
+stage both executables with `$T phone ikernel update --ikernel out/ikernel/bin/ikernel --xnuhost out/idroid-next-host/bin/xnuhost`.
+Restore both paths from the backup's `runtime/bin/` after testing.
 
 To compare the installed runtime with Android, run the [paired benchmark](port-handoff/netbench.md)
 before and after a runtime change, each time with iOS and standalone guest processes stopped.
@@ -2338,6 +2354,7 @@ refresh can already be installed. Correct the reported error and rerun.
 For a first install use the app's kit download.
 
 Rebuild the host CLI for [stopped V54 updates](#update-a-stopped-native-v54-root),
+[native iKernel regression checks](port-handoff/idroid-next.md#s24-ultra-verification),
 [native log pulls, media waits, the media sample, screenshots and network measurements](#check-a-live-native-takeover)
 and [SIM diagnostics](cellular.md#6-item-3-esim). With dependencies cached, check these
 commands offline from the repository root.

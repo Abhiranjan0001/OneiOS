@@ -487,6 +487,16 @@ guest reply. AirPlay mirroring still needs a compatible receiver test.
 
 ### iDroid backports
 
+The [second pass](port-handoff/idroid-next.md) covers kqueue teardown, socket
+readiness, VM and memory accounting, Mach semaphore and process exit ordering,
+workgroup sizes, one-time initialization, IOSurface values and GPU transport.
+Run `oneios-tool phone ikernel backportcheck` with the takeover root stopped.
+
+The [December 15 review](port-handoff/idroid-c5efe1f5.md) covers the update to
+`c5efe1f5`, the named-semaphore and Mach handle fixes verified on the S24 Ultra,
+and the original queue, memory and scheduling findings. See also the
+[guest helper changes](port-handoff/idroid-guest-c5efe1f5.md).
+
 The [December 14 review](port-handoff/idroid-60c27551.md) covers 215 upstream commits
 through `73f15079`, including the earlier baseline-to-pin range. Selected Rust changes
 cover Mach thread identity, IOKit registration, CoreVideo row alignment and

@@ -283,6 +283,18 @@ pub enum Command {
         #[arg(long, default_value = "out/ikernel")]
         from: PathBuf,
     },
+    /// Check named semaphore counts and Mach send-right lifetimes on a stopped takeover root
+    Ipccheck {
+        /// Output directory of build ikernel guest --guest-parts tests
+        #[arg(long, default_value = "out/ikernel")]
+        from: PathBuf,
+    },
+    /// Exercise VM, Mach, UDP, kqueues, workgroups, dispatch_once and process exit on a stopped root
+    Backportcheck {
+        /// Output directory of build ikernel guest --guest-parts tests
+        #[arg(long, default_value = "out/ikernel")]
+        from: PathBuf,
+    },
     /// Compare Android and native iOS loopback TCP on a stopped takeover root
     Netbench {
         /// Output directory of build ikernel guest --guest-parts netbench
@@ -2037,6 +2049,8 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::Stage { dir } => stage(&adb, &dir).map(|_| 0),
         Command::Clockcheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Clock).map(|_| 0),
         Command::Aiocheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Aio).map(|_| 0),
+        Command::Ipccheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Ipc).map(|_| 0),
+        Command::Backportcheck { from } => clockcheck::backports(&adb, &from).map(|_| 0),
         Command::Netbench { from } => netbench::run(&adb, &from).map(|_| 0),
         Command::PrepareV54 { check, repair, .. } => prepare_v54::remote(&adb, check, repair).map(|_| 0),
         Command::Backup { out } => backup::run(&adb, &out).map(|_| 0),

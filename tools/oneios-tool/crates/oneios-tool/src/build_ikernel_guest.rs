@@ -12,7 +12,7 @@
 //!   Explicit `--fwprep-ref` keeps the upstream Mach listener required by Go fwprep.
 //! - `oneios-app`: OneiOS Companion App (`arm64e`, iOS 27.0, entitled) -> `guest/Applications/OneiOS.app/`
 //! - `installer`: app installer daemon (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-installd`
-//! - `tests`: `tests/guest/*.{c,m}`, `aiocheck` and `clockcheck` -> `guest/usr/local/bin/<name>`,
+//! - `tests`: `tests/guest/*.{c,m}`, `aiocheck`, `backportcheck`, `ipccheck` and `clockcheck` -> `guest/usr/local/bin/<name>`,
 //!   `tests/abi/*.c` -> `guest/usr/local/bin/abi-<name>`
 //!
 //! Build artifacts and SHA-256 input stamps are cached under `out/ikernel-cache/guest` and shared
@@ -2494,44 +2494,39 @@ pub(crate) fn plan_units(
                 });
             }
             GuestPart::Tests => {
-                units.push(GuestUnit {
-                    cache_key: "test-aiocheck".into(),
-                    label: "native asynchronous file I/O check".into(),
-                    sources: vec![require_file(&repo_root.join("runtime/ikernel/tests/aiocheck.c"))?],
-                    extra_inputs: vec![],
-                    entitlements: None,
-                    plist_copy: None,
-                    dest_rel: PathBuf::from("guest/usr/local/bin/aiocheck"),
-                    expected_arch: "arm64e",
-                    min_ios: ios_min.to_owned(),
-                    target: target27.clone(),
-                    flags: ["-O2", "-Wall", "-Wextra"].into_iter().map(str::to_owned).collect(),
-                    sign_id: "aiocheck".into(),
-                });
-                units.push(GuestUnit {
-                    cache_key: "test-clockcheck".into(),
-                    label: "native Mach and TimeSync clock check".into(),
-                    sources: vec![require_file(&repo_root.join("runtime/ikernel/tests/clockcheck.c"))?],
-                    extra_inputs: vec![],
-                    entitlements: None,
-                    plist_copy: None,
-                    dest_rel: PathBuf::from("guest/usr/local/bin/clockcheck"),
-                    expected_arch: "arm64e",
-                    min_ios: ios_min.to_owned(),
-                    target: target27.clone(),
-                    flags: ["-O2", "-Wall", "-Wextra", "-framework", "CoreFoundation", "-framework", "IOKit"]
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
-                    sign_id: "clockcheck".into(),
-                });
+                const CHECKS: [(&str, &str); 4] = [
+                    ("aiocheck", "native asynchronous file I/O check"),
+                    ("backportcheck", "native iDroid backport checks"),
+                    ("ipccheck", "native Mach IPC check"),
+                    ("clockcheck", "native Mach and TimeSync clock check"),
+                ];
+                for (name, label) in CHECKS {
+                    let mut flags = vec!["-O2", "-Wall", "-Wextra"];
+                    if name == "clockcheck" {
+                        flags.extend(["-framework", "CoreFoundation", "-framework", "IOKit"]);
+                    }
+                    units.push(GuestUnit {
+                        cache_key: format!("test-{name}"),
+                        label: label.into(),
+                        sources: vec![require_file(&repo_root.join(format!("runtime/ikernel/tests/{name}.c")))?],
+                        extra_inputs: vec![],
+                        entitlements: None,
+                        plist_copy: None,
+                        dest_rel: PathBuf::from(format!("guest/usr/local/bin/{name}")),
+                        expected_arch: "arm64e",
+                        min_ios: ios_min.to_owned(),
+                        target: target27.clone(),
+                        flags: flags.into_iter().map(str::to_owned).collect(),
+                        sign_id: name.into(),
+                    });
+                }
                 for src in sorted_sources(&idroid_src.join("tests/guest"), &["c", "m"])? {
                     let name = src
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .ok_or_else(|| format!("non-UTF-8 test source {}", src.display()))?
                         .to_owned();
-                    if matches!(name.as_str(), "clockcheck" | "aiocheck") {
+                    if CHECKS.iter().any(|(check, _)| *check == name) {
                         return Err(format!("upstream {name} conflicts with the native guest test"));
                     }
                     let mut extra_inputs = Vec::new();
@@ -3457,6 +3452,8 @@ int main(void) {
             ("runtime/ikernel/tests/netbench.c", ""),
             ("runtime/ikernel/tests/clockcheck.c", ""),
             ("runtime/ikernel/tests/aiocheck.c", ""),
+            ("runtime/ikernel/tests/backportcheck.c", ""),
+            ("runtime/ikernel/tests/ipccheck.c", ""),
             ("userland/OneiOSApp/LinuxUIKit/main.m", "int main(void) { return 0; }\n"),
             (
                 "userland/OneiOSApp/LinuxUIKit/Info.plist",
@@ -3721,6 +3718,12 @@ dispatch_data_t data = dispatch_data_create(lib, size, NULL, DISPATCH_DATA_DESTR
         assert_eq!(aio.dest_rel, Path::new("guest/usr/local/bin/aiocheck"));
         assert_eq!(aio.sign_id, "aiocheck");
         assert!(aio.entitlements.is_none());
+        let ipc = by_key("test-ipccheck");
+        assert_eq!(ipc.sources, [dir.join("runtime/ikernel/tests/ipccheck.c")]);
+        assert_eq!(ipc.dest_rel, Path::new("guest/usr/local/bin/ipccheck"));
+        assert_eq!(ipc.sign_id, "ipccheck");
+        assert_eq!(ipc.flags, aio.flags);
+        assert!(ipc.entitlements.is_none());
         let clock = by_key("test-clockcheck");
         assert_eq!(clock.sources, [dir.join("runtime/ikernel/tests/clockcheck.c")]);
         assert_eq!(clock.dest_rel, Path::new("guest/usr/local/bin/clockcheck"));

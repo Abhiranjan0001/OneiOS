@@ -2,6 +2,18 @@
 
 ## Unreleased native runtime
 
+- **iKernel.** The [semaphore count](https://github.com/tiann/iDroid/pull/478) and
+  [Mach handle lifetime](https://github.com/tiann/iDroid/pull/1748) fixes passed a
+  [before and after check](port-handoff/idroid-c5efe1f5.md#phone-verification) on SM-S928B.
+  The phone boot used the new Rust kernel and updated camera and audio helpers with the installed GPU stack.
+  The reference kernel and rebuilt GPU stack were host-built only.
+- **Native runtime follow-up.** The [second backport pass](port-handoff/idroid-next.md)
+  covers [queue lifetime](https://github.com/tiann/iDroid/pull/1756),
+  [Mach handoff](https://github.com/tiann/iDroid/pull/1965),
+  [memory](https://github.com/tiann/iDroid/pull/1777), sockets, workgroups, process exit,
+  [IOSurface](https://github.com/tiann/iDroid/pull/1776) and GPU transport. The new
+  `phone ikernel backportcheck` reproduced five failures on the installed SM-S928B kernel.
+  All five passed after the update. The 24B156 boot replaced only iKernel and xnuhost.
 - **Linux guest build.** With the xtool SDK, the [four Metal tests](gpu.md#native-guest-graphics-backports)
   now build and sign without Xcode by embedding shader source for guest compilation.
   These binaries were verified on the host only.

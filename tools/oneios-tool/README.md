@@ -2636,6 +2636,8 @@ oneios-tool phone ikernel backup --out out/private/before-v54
 oneios-tool build ikernel guest --guest-parts tests --out out/ikernel
 oneios-tool phone ikernel clockcheck --from out/ikernel
 oneios-tool phone ikernel aiocheck --from out/ikernel
+oneios-tool phone ikernel ipccheck --from out/ikernel
+oneios-tool phone ikernel backportcheck --from out/ikernel
 oneios-tool phone ikernel netbench --from out/ikernel
 G=out/ikernel/guest
 oneios-tool phone ikernel sync-v54 \
@@ -2659,7 +2661,17 @@ contains only intervals and checks. This test makes no network connection.
 the signed `guest/usr/local/bin/aiocheck` built by `--guest-parts tests`. It writes
 two 16 KiB blocks to an unlinked file, waits on a list and reads the ranges in reverse
 order. It checks the data, gap, guard bytes, request reuse and completion status.
-Both checks remove their temporary programs and have a 30 s limit.
+
+[`ipccheck`](../../docs/port-handoff/idroid-c5efe1f5.md) runs a signed named-semaphore and Mach
+port regression on the same stopped root. One post must allow exactly one wait. It duplicates
+and drops the send right on both a work interval and an audit session, checking the name after
+each drop. Expect `ipccheck ok permits=1 work_interval=retired audit_session=retired`.
+
+[`backportcheck`](../../docs/port-handoff/idroid-next.md) checks valid and invalid
+Mach handoffs, 8 GiB VM alignment, task memory headroom, local UDP and 6,000 kqueue
+cycles. It then runs the upstream `workgroup`, `once`, `kqclear` and `exitquiet`
+tests. Each command checks the signed program, enforces a 30 s limit per program
+and cleans up the temporary upload. Use the repository's rebuilt CLI.
 
 `netbench` accepts the parent of `bench/` (default `out/ikernel`). It verifies both binaries,
 runs four 64 MiB TCP transfers on loopback and removes temporary files. For each receive size
@@ -2765,6 +2777,8 @@ oneios-tool phone ikernel prepare-v54 [--check|--repair]   # install, check or r
 oneios-tool phone ikernel sync-v54 [FILE OPTIONS] # refresh policy and optionally install guest components
 oneios-tool phone ikernel netbench [--from DIR] # Android and guest loopback with iOS stopped
 oneios-tool phone ikernel aiocheck [--from DIR] # asynchronous file I/O with iOS stopped
+oneios-tool phone ikernel ipccheck [--from DIR] # semaphore permits and Mach rights with iOS stopped
+oneios-tool phone ikernel backportcheck [--from DIR] # signed native regression suite with iOS stopped
 oneios-tool phone media-waits                  # one live native media process snapshot
 oneios-tool phone media-sample                 # local direct URL playback fixture
 oneios-tool phone stage runtime-asis DIR      # the same with each file's own size and SHA-256
