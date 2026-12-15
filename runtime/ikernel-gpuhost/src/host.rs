@@ -5327,6 +5327,21 @@ mod tests {
         assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
         assert_eq!(rp.out[0], 1);
 
+        // Reims flushes held buffer creates before a synchronous pipeline create.
+        // Reject malformed or foreign creates without consuming any part of the batch.
+        let mut batch = message(RGFX_CMD_BUFFER_CREATE, SIZEOF_RgfxBufferCreate);
+        set(&mut batch, RgfxMsgHeader_size, SIZEOF_RgfxBufferCreate as u64);
+        set(&mut batch, RgfxBufferCreate_obj_id, ((ctx + 1) << RGFX_CONTEXT_OBJ_ID_SHIFT) | 100);
+        batch.extend_from_slice(&destroy);
+        let rq = gpulink::Request { struct_in_size: batch.len() as u32, ..rq };
+        assert_eq!(h.rpc(client_fd.as_raw_fd(), &rq, &batch).0.result, K_IO_RETURN_BAD_ARGUMENT);
+        set(&mut batch, RgfxBufferCreate_obj_id, (ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 100);
+        set(&mut batch, RgfxMsgHeader_size, (SIZEOF_RgfxBufferCreate - 8) as u64);
+        assert_eq!(h.rpc(client_fd.as_raw_fd(), &rq, &batch).0.result, K_IO_RETURN_BAD_ARGUMENT);
+        set(&mut batch, RgfxMsgHeader_size, SIZEOF_RgfxBufferCreate as u64);
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &batch);
+        assert_eq!((rp.result, rp.out[0]), (K_IO_RETURN_SUCCESS, 2));
+
         // Free block
         let mut rq = gpulink::Request {
             magic: gpulink::MAGIC,

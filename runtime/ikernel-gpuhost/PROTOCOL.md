@@ -18,6 +18,12 @@ framebuffer and flips it with `IN_FENCE_FD`. Nothing reads, writes or copies a p
 adds an optional `scanout_written` callback for framebuffer dirty tracking. OneiOS leaves it unset.
 The KMS link still uses the presented surfaces and fences described below.
 
+Reims batches 48-byte `RGFX_CMD_BUFFER_CREATE` records with other lifecycle commands.
+The host checks each record's type, size and context before posting any part of the batch.
+A rejected batch blocks the next synchronous pipeline creation while the guest flushes
+pending work. The [wire test](tests/wire.rs) compares each lifecycle command's accepted
+batch size with the [Reims gate](https://github.com/steelbrain/reims-vgpu/blob/35ae0d81e4ed4563c852cbee201f7913cca32817/guest/kext/src/RgfxSubmitGate.hpp),
+including the zero size for commands that must be sent separately.
 
 A guest GPU socket has its own lifetime. The [disconnect watcher](https://github.com/tiann/iDroid/pull/1829)
 wakes blocked completion and shared-event waits when that guest exits. If epoll registration or the

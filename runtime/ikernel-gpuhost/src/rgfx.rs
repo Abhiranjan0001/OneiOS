@@ -338,6 +338,7 @@ pub fn rgfx_submit_routes_queue_destroy(type_: u32) -> bool {
 pub fn rgfx_submit_batch_size(type_: u32) -> u32 {
     (match type_ {
         RGFX_CMD_OBJECT_DESTROY => SIZEOF_RgfxObjectDestroy,
+        RGFX_CMD_BUFFER_CREATE => SIZEOF_RgfxBufferCreate,
         RGFX_CMD_BUFFER_AT_OFFSET => SIZEOF_RgfxBufferAtOffset,
         RGFX_CMD_TEXTURE_CREATE => SIZEOF_RgfxTextureCreate,
         RGFX_CMD_TEXTURE_VIEW => SIZEOF_RgfxTextureView,

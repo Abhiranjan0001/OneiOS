@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Compare the Rust ABI with the actual patched Reims tree, independently of the iDroid reference checkout.
 
+use gpuhost::rgfx::rgfx_submit_batch_size;
+use gpuhost::wire::{RGFX_CMD_CONTEXT_CLOSE, RGFX_CMD_QUEUE_CREATE};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -15,6 +17,7 @@ fn wire_matches_headers() {
     }
     assert!(cxx.args(["-std=c++20", "gen/wire_layout.cpp", "-o"]).arg(&exe).status().unwrap().success());
     let generated = Command::new(&exe).output();
+    let batch = Command::new(&exe).arg("--batch-sizes").output();
     std::fs::remove_file(exe).unwrap();
     let generated = generated.unwrap();
     assert!(generated.status.success());
@@ -24,4 +27,15 @@ fn wire_matches_headers() {
         assert_eq!(rust, header, "Reims wire layout differs on line {}", number + 1);
     }
     assert_eq!(expected.lines().count(), actual.lines().count());
+
+    // A type may move from single submits to batches without changing its wire layout.
+    let batch = batch.unwrap();
+    assert!(batch.status.success());
+    let sizes = String::from_utf8(batch.stdout).unwrap();
+    let mut sizes = sizes.lines();
+    for ty in RGFX_CMD_QUEUE_CREATE + 1..RGFX_CMD_CONTEXT_CLOSE {
+        let size = sizes.next().unwrap().parse::<u32>().unwrap();
+        assert_eq!(rgfx_submit_batch_size(ty), size, "Reims batch size differs for command {ty}");
+    }
+    assert!(sizes.next().is_none());
 }
