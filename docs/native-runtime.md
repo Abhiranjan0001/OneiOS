@@ -40,6 +40,17 @@ necessary bounded data or explicitly authorized buffer handles, not an arbitrary
 syscall, device ioctl, or address-space proxy. Keep large buffers off the
 control channel and preserve their lifetime through fence completion.
 
+## Native iPhone storage reporting
+
+The native Data volume is backed by the host filesystem at the guest's
+`/private/var`, not the sparse `disks/disk0s1` used for the APFS disk facade.
+The iKernel registry's Data volume (`disk0s1s2`) and guest filesystem
+statistics use that same host capacity. One UI files, iOS files, and free space
+share the backing filesystem; this is not an iOS-only storage quota.
+System, Preboot and snapshot sizes are not rewritten by the Data sizing rule.
+If the host capacity cannot be read, the runtime leaves the registry's
+existing size hints alone rather than writing zero.
+
 ## First deliverable and cutover gates
 
 1. Pin the upstream source and record this boundary. This commit is that

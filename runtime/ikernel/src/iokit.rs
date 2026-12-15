@@ -1414,27 +1414,41 @@ fn sync_display_timing() {
     }
 }
 
-// The disk's size is the phone's storage, where the files are: statfs answers that storage's
-// free space, and Settings takes the used space as the disk's size less that. The registry
-// is made ahead of time, maybe on another machine, so its size (128 GB) is replaced here.
+// The native phone's Data mount is the host directory at /private/var.
+// IOKit and statfs should describe the same filesystem for that mount.
 fn size_disk() {
     let mut hp = [0u8; path::kMax];
-    path::resolve(c"/private/var", true, &mut hp, None, None);
-    // SAFETY: statfs into a zeroed struct on a NUL-terminated path.
-    let hs: libc::statfs = unsafe {
-        let mut hs: libc::statfs = core::mem::zeroed();
-        libc::statfs(hp.as_ptr().cast(), &mut hs);
-        hs
-    };
-    let size = (hs.f_blocks as u64).wrapping_mul(hs.f_bsize as u64);
-    for n in building_nodes().iter_mut() {
-        if n.cls != b"IOMedia" {
+    if path::resolve(c"/private/var", true, &mut hp, None, None) != 0 {
+        return;
+    }
+    let is_phone = identity::get().machine().to_bytes().starts_with(b"iPhone");
+    apply_disk_size(building_nodes(), disk_capacity(cbuf(&hp)), is_phone);
+}
+
+fn disk_capacity(host_path: &CStr) -> Option<u64> {
+    // SAFETY: statfs receives a C string and writable local storage.
+    let mut hs: libc::statfs = unsafe { core::mem::zeroed() };
+    if unsafe { libc::statfs(host_path.as_ptr(), &mut hs) } != 0 {
+        return None;
+    }
+    // Use the same block units as the native statfs/getattrlist path.
+    (hs.f_blocks as u64).checked_mul(hs.f_bsize as u64).filter(|&size| size != 0)
+}
+
+fn apply_disk_size(nodes: &mut [Node], capacity: Option<u64>, is_phone: bool) {
+    let Some(size) = capacity.filter(|&size| size != 0) else { return };
+    for node in nodes {
+        let phone_data = is_phone
+            && node.cls == b"AppleAPFSVolume"
+            && node.props.get(b"BSD Name").is_some_and(|name| name.t == T::kString && name.s == b"disk0s1s2")
+            && node.props.get(b"Role").is_some_and(|role| {
+                role.t == T::kArray && role.arr.iter().any(|entry| entry.t == T::kString && entry.s == b"Data")
+            });
+        if node.cls != b"IOMedia" && !phone_data {
             continue;
         }
-        for kv in n.props.dict.iter_mut() {
-            if kv.0 == b"Size" {
-                kv.1.num = size;
-            }
+        if let Some(prop) = find_mut(&mut node.props, b"Size").filter(|prop| prop.t == T::kNumber) {
+            *prop = make_num(size, 64);
         }
     }
 }
@@ -7264,6 +7278,42 @@ mod tests {
     use super::*;
 
     static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn phone_data_capacity_matches_the_host_without_altering_other_volumes() {
+        const PLACEHOLDER: u64 = 4 << 30;
+        const HOST_SIZE: u64 = 465 << 30;
+        let media = |class: &[u8], bsd: &[u8], role: &[u8]| {
+            let mut node = Node { cls: class.to_vec(), ..Default::default() };
+            set_prop(&mut node.props, b"BSD Name", vstr(bsd));
+            set_prop(&mut node.props, b"Role", Value { t: T::kArray, arr: vec![vstr(role)], ..Default::default() });
+            set_prop(&mut node.props, b"Size", make_num(PLACEHOLDER, 64));
+            node
+        };
+        let fixture = [
+            media(b"IOMedia", b"disk0", b"Container"),
+            media(b"AppleAPFSVolume", b"disk0s1s2", b"Data"),
+            media(b"AppleAPFSVolume", b"disk0s1s1", b"System"),
+            media(b"AppleAPFSVolume", b"disk0s1s3", b"Preboot"),
+            media(b"AppleAPFSSnapshot", b"disk0s1s2", b"Data"),
+            media(b"AppleAPFSVolume", b"disk0s1s2", b"System"),
+        ];
+        let sizes = |nodes: &[Node]| nodes.iter().map(|node| node.props.get(b"Size").unwrap().num).collect::<Vec<_>>();
+
+        let mut no_capacity = fixture.clone();
+        assert_eq!(disk_capacity(c""), None);
+        apply_disk_size(&mut no_capacity, disk_capacity(c""), true);
+        apply_disk_size(&mut no_capacity, Some(0), true);
+        assert_eq!(sizes(&no_capacity), [PLACEHOLDER; 6]);
+
+        let mut non_phone = fixture.clone();
+        apply_disk_size(&mut non_phone, Some(HOST_SIZE), false);
+        assert_eq!(sizes(&non_phone), [HOST_SIZE, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER]);
+
+        let mut phone = fixture;
+        apply_disk_size(&mut phone, Some(HOST_SIZE), true);
+        assert_eq!(sizes(&phone), [HOST_SIZE, HOST_SIZE, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER]);
+    }
 
     #[test]
     fn concurrent_readers_see_only_the_finished_registry() {
