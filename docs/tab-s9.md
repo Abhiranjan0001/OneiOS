@@ -135,6 +135,10 @@ The return log shows whether the watcher saw the request, stopped xnuhost, and r
 
 Keep the hosted image staged for the app preflight. Native mode uses its own root and DRM takeover. The [0.99.7 build](https://github.com/Abhiranjan0001/OneiOS/commit/56cc4fbd) reached SpringBoard on the SM-X710 with Reims presentation and an in-place volume-key return. Audio, Safari and Home Screen rendering had problems. Back up the tablet first. Android takeover is preselected on SM-X710. XNU allows you to uncheck it. Native iKernel always uses takeover and needs the prepared root before switching.
 
+### Orientation test on 0.99.12-tabs9ikernel
+
+The X710 reported 118 orientation changes during the test session. Of these, 54 occurred within 150 ms of the previous event. The tablet now waits 150 ms before reporting a flat position or a shallow lift. First delivery, direct rotations and decisive lifts remain immediate. The change leaves raw accelerometer and gyroscope samples alone. On a stand, compare the frequency of orientation messages during a slow tilt. Rotate to portrait and back, then test the wallpaper picker. This build includes [the recording and preflight changes](https://github.com/Abhiranjan0001/OneiOS/commit/e6a4c3d3).
+
 ### Recorder and preflight test on 0.99.11-tabs9ikernel
 
 The SM-X710 session recorded two replayd crashes while validating MaxKeyFrameInterval. The video bridge now passes the frame interval, duration limit, expected frame rate and bitrate to the encoder. If the guest sets these after opening the stream, the bridge applies the batch before submitting the first frame. The still image path stays all-intra. The guest service check now requires a listener before clearing the JetEngine override. The switch refuses incomplete native files before stopping Android. Keep the existing root and data.

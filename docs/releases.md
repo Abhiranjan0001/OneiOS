@@ -1082,3 +1082,5 @@ The [Tab S9 update](tab-s9.md#experimental-native-ikernel-on-sm-x710) adds guest
 [Tab S9 display test](tab-s9.md#display-test-on-09910-tabs9ikernel) updates J820 display traits and refreshes cached device information on upgrade from [0.99.9](https://github.com/Abhiranjan0001/OneiOS/commit/a79196a6). The runtime keeps existing widget placements and wallpaper selections.
 
 [Tab S9 0.99.11](tab-s9.md#recorder-and-preflight-test-on-09911-tabs9ikernel) carries screen recording settings to MediaCodec and checks guest services and native files before takeover. It includes [0.99.10](https://github.com/Abhiranjan0001/OneiOS/commit/ca72d878).
+
+[Tab S9 0.99.12](tab-s9.md#orientation-test-on-09912-tabs9ikernel) filters brief flat-to-landscape transitions on SM-X710. The [recorder changes](https://github.com/Abhiranjan0001/OneiOS/commit/e6a4c3d3) are included.

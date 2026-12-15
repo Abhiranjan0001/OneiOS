@@ -60,6 +60,7 @@ pub struct Paths {
     pub torch_socket: String,
     /// The SM-S928 rear flash has multiple current channels behind the Qualcomm switch.
     pub torch_s24_ultra: bool,
+    pub tablet_orientation: bool,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
     /// Host-served camera stream socket (`<parent of ikernel-root>/camera.sock`, empty to disable in tests)
@@ -121,6 +122,7 @@ impl Default for Paths {
             battery_socket: String::new(),
             torch_socket: String::new(),
             torch_s24_ultra: false,
+            tablet_orientation: false,
             haptic_socket: String::new(),
             camera_socket: String::new(),
             bt_socket: String::new(),
@@ -442,7 +444,14 @@ impl Bridge {
         *self.thermal_als.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(ThermalAlsLink::start_with_als_cb(self.environment.clone(), bright_arc.clone(), false, tcfg, on_als));
         let s = hub.and_then(|hub| {
-            Sensors::start(hub, self.panel.clone(), self.rates.clone(), bright_arc.clone(), self.environment.clone())
+            Sensors::start(
+                hub,
+                self.panel.clone(),
+                self.rates.clone(),
+                bright_arc.clone(),
+                self.environment.clone(),
+                self.paths.tablet_orientation,
+            )
         });
         let available = (if s.is_some() { mask } else { 0 })
             | u8::from(!front_light && bright_arc.as_ref().is_some_and(|bright| bright.info().als));

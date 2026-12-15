@@ -355,6 +355,7 @@ pub fn main(config: &Config) -> i32 {
         battery_socket: s.battery_socket(),
         torch_socket: s.torch_socket(),
         torch_s24_ultra: model.starts_with("SM-S928"),
+        tablet_orientation: model == "SM-X710",
         haptic_socket: s.haptic_socket(),
         camera_socket: s.camera_socket(),
         bt_socket: s.bt_socket(),

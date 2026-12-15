@@ -70,6 +70,7 @@ fn angular_distance_deg(a: f64, b: f64) -> f64 {
 struct OrientationTracker {
     held: u8,
     flat_candidate: u8,
+    tablet_candidate: Option<(u8, u64)>,
 }
 
 impl OrientationTracker {
@@ -89,7 +90,35 @@ impl OrientationTracker {
         (!waiting && next != 0 && next != self.held).then_some(next)
     }
 
+    // X710 session logs alternated between face-up and landscape
+    // within 40 ms. Hub callbacks can repeat an accelerometer sample, so
+    // use elapsed time instead of counting callbacks. A decisive lift,
+    // first delivery and a direct rotation stay immediate.
+    fn tablet_pending(&mut self, accel: [f32; 3], now_ns: u64) -> Option<u8> {
+        let next = self.classify(accel);
+        if next == 0 || next == self.held {
+            self.tablet_candidate = None;
+            return None;
+        }
+        let shallow_lift =
+            self.held >= 5 && next <= 4 && accel[2].abs() > 0.72 * accel[0].hypot(accel[1]).hypot(accel[2]);
+        if self.held == 0 || (next <= 4 && !shallow_lift) {
+            self.tablet_candidate = None;
+            return Some(next);
+        }
+        match self.tablet_candidate {
+            Some((candidate, since)) if candidate == next && now_ns >= since => {
+                (now_ns - since >= 150_000_000).then_some(next)
+            }
+            _ => {
+                self.tablet_candidate = Some((next, now_ns));
+                None
+            }
+        }
+    }
+
     fn commit(&mut self, orientation: u8) {
+        self.tablet_candidate = None;
         self.held = orientation;
         self.flat_candidate = 0;
     }
@@ -259,6 +288,7 @@ fn normalize_quat(q: [f32; 4]) -> [f32; 4] {
 /// change-driven Orientation, and 6-DOF DeviceMotion.
 #[derive(Default)]
 struct MotionProcessor {
+    tablet_orientation: bool,
     orientation: OrientationTracker,
     orientation_gen: u64,
     fusion: DeviceMotionFusion,
@@ -293,7 +323,13 @@ impl MotionProcessor {
             }
         }
 
-        let pending_orient = if want_orient { self.orientation.pending(accel_ios) } else { None };
+        let pending_orient = if !want_orient {
+            None
+        } else if self.tablet_orientation {
+            self.orientation.tablet_pending(accel_ios, now_ns)
+        } else {
+            self.orientation.pending(accel_ios)
+        };
         if let Some(o) = pending_orient {
             frame[len..len + 20].copy_from_slice(&wire::sensor(Sensor::Orientation, [f32::from(o), 0.0, 0.0]));
             len += 20;
@@ -389,9 +425,10 @@ impl Sensors {
         rates: Arc<Rates>,
         bright: Option<Arc<Bright>>,
         environment: Arc<Environment>,
+        tablet_orientation: bool,
     ) -> Option<Self> {
         let r = rates.clone();
-        let processor = Mutex::new(MotionProcessor::default());
+        let processor = Mutex::new(MotionProcessor { tablet_orientation, ..Default::default() });
         let mut listeners = sensors::Listeners::default();
         listeners.motion = Some(Arc::new(move |m: &Motion| {
             let now = xh_core::time::monotonic_ns();
@@ -540,6 +577,31 @@ mod tests {
         tracker.commit(5);
         let lift_right = accel_to_ios_g([-STANDARD_GRAVITY * 0.6, 0.0, STANDARD_GRAVITY * 0.8]);
         assert_eq!(tracker.pending(lift_right), Some(4), "lifting from face-up snaps immediately");
+    }
+
+    #[test]
+    fn tablet_stabilizes_flat_transitions_without_delaying_direct_rotation() {
+        let mut t = OrientationTracker::default();
+        let flat = [0., 0., -1.];
+        let shallow = [-0.55, 0., -0.835];
+        assert_eq!(t.tablet_pending(flat, 0), Some(5));
+        t.commit(5);
+        for i in 0..20 {
+            let ns = i * 100_000_000;
+            assert_eq!(t.tablet_pending(shallow, ns), None);
+            assert_eq!(t.tablet_pending(flat, ns + 40_000_000), None);
+        }
+        assert_eq!(t.tablet_pending(shallow, 2_000_000_000), None);
+        assert_eq!(t.tablet_pending(shallow, 2_150_000_000), Some(3));
+        assert_eq!(t.tablet_pending(shallow, 2_160_000_000), Some(3));
+        t.commit(3);
+        assert_eq!(t.tablet_pending(flat, 2_180_000_000), None);
+        assert_eq!(t.tablet_pending([0., -1., 0.], 2_200_000_000), Some(1));
+        t.commit(1);
+        assert_eq!(t.tablet_pending(flat, 2_300_000_000), None);
+        assert_eq!(t.tablet_pending(flat, 2_450_000_000), Some(5));
+        t.commit(5);
+        assert_eq!(t.tablet_pending([-1., 0., 0.], 2_460_000_000), Some(3));
     }
 
     #[test]
