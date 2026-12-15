@@ -1204,6 +1204,12 @@ The OneOS app files OneiOS reports (`POST /api/reports`) and the opt-in session 
 `BuildConfig.ONEIOS_TRACKER_KEY` (the fork's `app/build.gradle.kts`: `-Poneios.trackerKey`, `ONEIOS_TRACKER_KEY`, or
 `~/.oneios-tracker-key`). An APK without it only offers "Copy & open GitHub": every APK up to v0.1.80 was built that
 way, and the tracker had no report at all on 2026-12-12.
+
+**Report verification.** Check that a blank problem description keeps the draft open,
+that a report needs no optional notes or logs, and that two earlier logs can be selected
+without the latest session. Reports label installed versions separately from versions
+in the selected logs. The Android model tests exercise these cases without submitting a report.
+
 - **Build machine:** the key in `~/.oneios-tracker-key` (one line, `chmod 600`). `scripts/release/release.sh`
   passes it to Gradle and checks that the key's string is in the APK's dex. The key is optional: any other
   machine (a fork, a contributor) builds an APK without it, with a warning. Only on the owner's release machines

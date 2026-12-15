@@ -256,8 +256,13 @@ impl Req {
 
     /// A list of texts (missing: empty).
     pub fn list(&self, key: &str) -> Result<Vec<String>, Fail> {
+        Ok(self.opt_list(key)?.unwrap_or_default())
+    }
+
+    /// Distinguish an explicit empty selection from a request for a command's defaults.
+    pub fn opt_list(&self, key: &str) -> Result<Option<Vec<String>>, Fail> {
         match self.take(key) {
-            None => Ok(Vec::new()),
+            None => Ok(None),
             Some(Value::Array(items)) => items
                 .iter()
                 .map(|v| {
@@ -266,7 +271,8 @@ impl Req {
                         .map(str::to_string)
                         .ok_or_else(|| self.wrong(key, "a list of texts"))
                 })
-                .collect(),
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
             Some(_) => Err(self.wrong(key, "a list of texts")),
         }
     }

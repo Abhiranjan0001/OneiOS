@@ -1470,7 +1470,11 @@ fn log_bundle(rq: &Rq) -> Result<Done, Fail> {
     use serde_json::Value;
     use std::io::Read as _;
     let report = rq.req.opt_str("report")?;
-    let include = rq.req.list("include")?;
+    // Only omission opts into the default logs. Never expand an empty selection into a full report.
+    let include = match rq.req.opt_list("include")? {
+        Some(ids) if ids.is_empty() => return Err(Fail::usage("log-bundle: select at least one log")),
+        ids => ids.unwrap_or_default(),
+    };
     let redact = rq.req.opt_flag("redact")?.unwrap_or(true);
     let include_metrics = rq.req.opt_flag("include_metrics")?.unwrap_or(true);
     use oneios_log::bundle::History;

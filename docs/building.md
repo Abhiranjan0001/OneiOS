@@ -2279,6 +2279,11 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 ## 10. Rust tools (`oneios-tool`)
 
+The report picker passes selected session names to `serve log-bundle` in a
+nonempty `include` list with `include_metrics: false`. The runtime rejects an
+empty list. Omit the field to request the default bundle. See the
+[log bundle protocol](../tools/oneios-tool/README.md#log).
+
 For an existing SAPD installation, build the current host CLI and run
 `oneios-tool phone refresh-addons --sapd-kit out/release-local/0.1.92/kit/stage`
 after staging the matching runtime from One UI. Use the trusted kit from the same
