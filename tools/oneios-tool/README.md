@@ -4793,6 +4793,20 @@ For native GPU stalls run `oneios-tool phone ikernel diag --stacks --save boot.l
 The terminal includes the last one-second thread sample from Android top.
 Match TIDs with the GPU host stacks in the saved log to identify hot workers.
 
+For a cold GPU comparison, run `oneios-tool phone ikernel cold-gpu-cache`
+while iOS is stopped. The command parks the default Mesa and Reims caches.
+After the test and return to Android, run
+`oneios-tool phone ikernel cold-gpu-cache --restore` to restore both.
+Trial files remain in the directory printed by the command.
+
+`oneios-tool phone ikernel cold-mercury-cache` parks only generated pair previews
+for saved Mercury wallpapers in the V54 takeover root. Run it with iOS stopped,
+then boot and open Settings > Wallpaper to rebuild the previews. Saved pairs,
+other providers, gallery descriptors and shader caches remain in place.
+After returning, `oneios-tool phone ikernel cold-mercury-cache --restore` restores
+the originals and preserves any new previews separately. A second park is
+refused until the previous originals are restored. Retry `--restore` if interrupted.
+
 `oneios-tool phone ikernel status` reports the takeover root separately from the
 standalone root. It distinguishes image SAPD kit presence from a live `GET /readyz`
 response on the phone. It does not send a signing request or submit account information.

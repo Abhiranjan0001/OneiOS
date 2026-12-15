@@ -39,6 +39,7 @@ use std::path::{Path, PathBuf};
 mod backup;
 mod clockcheck;
 mod home;
+mod mercury_cache;
 mod netbench;
 mod prepare_v54;
 mod transitions;
@@ -113,6 +114,18 @@ pub enum CameraLenses {
 pub enum Command {
     /// Quarantine the generated ambient ClockPoster cache after repeated missing-descriptor crashes (iOS stopped).
     RepairAmbientClock,
+    /// Park takeover Mesa and Reims caches for a cold boot, or restore them after return.
+    ColdGpuCache {
+        /// Put the original caches back and retain the test caches separately.
+        #[arg(long)]
+        restore: bool,
+    },
+    /// Park generated pair previews for saved iOS 27 Mercury wallpapers while iOS is stopped.
+    ColdMercuryCache {
+        /// Restore the original previews and preserve any regenerated caches separately.
+        #[arg(long)]
+        restore: bool,
+    },
     /// Find specific app identifiers in the saved native Dock and Home Screen. Slots are one-based.
     Home {
         #[arg(required = true, value_name = "BUNDLE_ID")]
@@ -813,6 +826,48 @@ dmesg 2>/dev/null | awk '
         }
     }
     END {if (NR) printf "@@USB kernel buffer: matching errors=%d last-code=%s\n", errors+0, (last ? last : "unavailable")}'
+"#;
+
+// Each rename stays on the same filesystem. Restore is resumable after either move.
+const COLD_GPU_CACHE: &str = r#"
+set -eu
+umask 077
+cd /data/local/tmp/oneios
+[ ! -L data ] && [ ! -L data/.cache ] || exit 1
+cd data/.cache
+saved=.oneios-warm
+[ ! -L "$saved" ] || exit 1
+if [ "$restore" = 0 ]; then
+    mkdir "$saved"
+else
+    [ -d "$saved" ] || exit 1
+    trial=.oneios-trial-$(date +%s)-$$
+    mkdir "$trial"
+fi
+for name in mesa_shader_cache reims-vgpu-rt; do
+    [ ! -L "$name" ] && [ ! -L "$saved/$name" ] || exit 1
+    if [ "$restore" = 0 ]; then
+        if [ -d "$name" ]; then
+            mv "$name" "$saved/$name"
+        elif [ ! -e "$name" ]; then
+            mkdir "$saved/$name"
+        else
+            exit 1
+        fi
+    elif [ -d "$saved/$name" ]; then
+        if [ -e "$name" ]; then
+            [ -d "$name" ] || exit 1
+            mv "$name" "$trial/$name"
+        fi
+        mv "$saved/$name" "$name"
+    fi
+done
+if [ "$restore" = 1 ]; then
+    rmdir "$saved"
+    echo "Original GPU caches restored. Test caches in data/.cache/$trial"
+else
+    echo "GPU caches parked. After returning run phone ikernel cold-gpu-cache --restore"
+fi
 "#;
 
 // Read the persistent takeover cache even between sessions. Report only totals, no driver keys.
@@ -1993,6 +2048,13 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             println!("{}", reply.trim());
             Ok(0)
         }
+        Command::ColdGpuCache { restore } => {
+            adb.refuse_in_session()?;
+            let script = format!("restore={}\n{COLD_GPU_CACHE}", u8::from(restore));
+            println!("{}", adb.root_ok(&script, "switching GPU caches")?.trim());
+            Ok(0)
+        }
+        Command::ColdMercuryCache { restore } => mercury_cache::run(&adb, restore).map(|_| 0),
         Command::Status => status(&adb).map(|_| 0),
         Command::Diff { log, timeout, raw, out, program } => {
             diff(&adb, &log, timeout, raw, out.as_deref(), &program).map(|same| if same { 0 } else { 1 })
@@ -3020,6 +3082,38 @@ echo "@@CACHE_OK patched-3x"
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn cold_gpu_cache_preserves_both_runs_and_refuses_double_parking() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("oneios-cold-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let base = root.join("data/.cache");
+        let mesa = base.join("mesa_shader_cache");
+        fs::create_dir_all(&mesa).unwrap();
+        fs::write(mesa.join("warm"), "old").unwrap();
+        let run = |restore| {
+            let script = super::COLD_GPU_CACHE.replace("/data/local/tmp/oneios", ".");
+            std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("restore", restore)
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(run("0"));
+        assert!(!mesa.exists());
+        assert!(!run("0"));
+        fs::create_dir(&mesa).unwrap();
+        fs::write(mesa.join("trial"), "new").unwrap();
+        assert!(run("1"));
+        assert_eq!(fs::read(mesa.join("warm")).unwrap(), b"old");
+        assert!(fs::read_dir(&base).unwrap().flatten().any(|e| e.path().join("mesa_shader_cache/trial").is_file()));
+        assert!(!run("1"));
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn module_id_decodes_only_the_gnu_descriptor() {
         use super::module_build_id;

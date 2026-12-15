@@ -133,6 +133,7 @@ impl Payload {
         fs::write(tmp.join(STAMP), &self.stamp)?;
         updates.push((STAMP, 0o600));
 
+        oneios_fwprep::data::restore_wallpapers(root)?;
         publish(cleanup, root, &updates)
     }
 }

@@ -413,7 +413,7 @@ pub fn seed_wifi_config(v: &Path) -> Result<()> {
     Ok(())
 }
 
-const PRUNED_POSTER_APPS: &[&str] = &[
+const PREVIOUSLY_PRUNED_POSTER_APPS: &[&str] = &[
     "AegirProxyApp.app",
     "EmojiPoster.app",
     "GradientPoster.app",
@@ -422,6 +422,170 @@ const PRUNED_POSTER_APPS: &[&str] = &[
     "UnityPosterApp.app",
     "WeatherPosterApp.app",
 ];
+
+// The previous LaunchServices store points at AppPlaceholders even after
+// the real bundle returns. Invalidate just the daemon's derived stores.
+fn invalidate_poster_registration(root: &Path) -> std::io::Result<()> {
+    let mut containers = root.to_owned();
+    for part in ["private", "var", "mobile", "Containers", "Data", "InternalDaemon"] {
+        containers.push(part);
+        match fs::symlink_metadata(&containers) {
+            Ok(m) if m.is_dir() => (),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => return Ok(()),
+        }
+    }
+    for entry in fs::read_dir(containers)? {
+        let entry = entry?;
+        let lib = entry.path().join("Library");
+        let caches = lib.join("Caches");
+        if !entry.file_type()?.is_dir()
+            || !fs::symlink_metadata(lib).is_ok_and(|m| m.is_dir())
+            || !fs::symlink_metadata(&caches).is_ok_and(|m| m.is_dir())
+        {
+            continue;
+        }
+        for file in fs::read_dir(caches)? {
+            let file = file?;
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            if name.strip_prefix("SystemDataOnly-").unwrap_or(&name).starts_with("com.apple.LaunchServices-")
+                && name.ends_with(".csstore")
+                && file.file_type()?.is_file()
+            {
+                fs::remove_file(file.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn existing_directory(root: &Path, parts: &[&str]) -> std::io::Result<Option<std::path::PathBuf>> {
+    let mut path = root.to_owned();
+    for part in parts {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(path))
+}
+
+const POSTER_STORE: &[&str] =
+    &["private", "var", "mobile", "Library", "Application Support", "PRBPosterExtensionDataStore", "61", "Extensions"];
+
+// A failed Metal preview can leave a database that PosterBoard treats as fresh.
+// Only park a descriptor cache if every snapshot has metadata but no image.
+// Unknown layouts, mixed caches and symlinks are left alone.
+fn metadata_only_snapshots(cache: &Path) -> std::io::Result<bool> {
+    let Some(bundles) = existing_directory(cache, &["PosterSnapshotCache.bundle", "SnapshotBundles"])? else {
+        return Ok(false);
+    };
+    let mut found = false;
+    for entry in fs::read_dir(bundles)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            return Ok(false);
+        }
+        let Some(contents) = existing_directory(&entry.path(), &["Snapshot.pks", "Contents"])? else {
+            return Ok(false);
+        };
+        let Some(resources) = existing_directory(&entry.path(), &["Snapshot.pks", "Resources"])? else {
+            return Ok(false);
+        };
+        if fs::read_dir(resources)?.next().is_some() {
+            return Ok(false);
+        }
+        let mut files = fs::read_dir(contents)?;
+        let Some(file) = files.next().transpose()? else { return Ok(false) };
+        if file.file_name() != "Info.plist" || !file.file_type()?.is_file() || files.next().is_some() {
+            return Ok(false);
+        }
+        found = true;
+    }
+    Ok(found)
+}
+
+fn refresh_incomplete_previews(root: &Path) -> std::io::Result<()> {
+    let Some(store) = existing_directory(root, POSTER_STORE)? else { return Ok(()) };
+    for provider in [
+        "com.apple.EmojiPoster.EmojiPosterExtension",
+        "com.apple.GradientPoster.GradientPosterExtension",
+        "com.apple.MercuryPoster",
+        "com.apple.NanoUniverse.AegirProxyApp.AegirPoster",
+        "com.apple.Posters.UnityPosterApp.ExtragalacticPoster",
+        "com.apple.Posters.UnityPosterApp.Unity2025Poster",
+        "com.apple.Posters.UnityPosterApp.UnityPosterExtension",
+        "com.apple.Posters.WeatherPosterApp.WeatherPoster",
+        "com.apple.PridePoster.PridePosterExtension",
+        "com.apple.WallpaperKit.CollectionsPoster",
+    ] {
+        let Some(descriptors) = existing_directory(&store, &[provider, "descriptors"])? else { continue };
+        for entry in fs::read_dir(descriptors)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let Some(cache) =
+                existing_directory(&entry.path(), &["versions", "0", "scratch", "SnapshotCache.cachedb"])?
+            else {
+                continue;
+            };
+            let backup = cache.with_file_name("SnapshotCache.cachedb.oneios-incomplete");
+            if matches!(fs::symlink_metadata(&backup), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                && metadata_only_snapshots(&cache)?
+            {
+                fs::rename(cache, backup)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Restore parked providers and retire only their redundant download placeholders.
+/// Keeping both registrations lets appstored terminate the built-in extension
+/// during its first descriptor reload, even though the uninstall itself fails.
+pub fn restore_wallpapers(root: &Path) -> std::io::Result<()> {
+    let Some(apps) = existing_directory(root, &["Applications"])? else { return Ok(()) };
+    // Optional generated caches must never prevent firmware installation.
+    if let Err(e) = refresh_incomplete_previews(root) {
+        eprintln!("iKernel: could not refresh incomplete wallpaper previews ({e})");
+    }
+    let parked = existing_directory(root, &["private", "var", "staged_system_apps", ".pruned"])?;
+    let placeholders = existing_directory(root, &["System", "Library", "AppPlaceholders"])?;
+    let posters = existing_directory(root, &["System", "Library", "Posters"])?;
+    let mut invalidated = false;
+    let mut move_bundle = |src: &Path, dst: &Path| -> std::io::Result<()> {
+        if fs::symlink_metadata(dst).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && fs::symlink_metadata(src).is_ok_and(|m| m.is_dir())
+            && fs::symlink_metadata(src.join("Info.plist")).is_ok_and(|m| m.is_file())
+        {
+            if !invalidated {
+                invalidate_poster_registration(root)?;
+                invalidated = true;
+            }
+            fs::rename(src, dst)?;
+        }
+        Ok(())
+    };
+    for name in PREVIOUSLY_PRUNED_POSTER_APPS {
+        let app = apps.join(name);
+        if let Some(parked) = &parked {
+            move_bundle(&parked.join(name), &app)?;
+        }
+        if let (Some(placeholders), Some(posters)) = (&placeholders, &posters) {
+            if existing_directory(&apps, &[name, "Extensions"])?.is_some()
+                && fs::symlink_metadata(app.join("Info.plist")).is_ok_and(|m| m.is_file())
+            {
+                move_bundle(&placeholders.join(name), &posters.join(format!("{name}.placeholder")))?;
+            }
+        }
+    }
+    Ok(())
+}
 
 fn move_replace(src: &Path, dst: &Path) -> Result<()> {
     mkdir_all(dst.parent().unwrap_or(Path::new("")), 0o755)?;
@@ -433,7 +597,6 @@ fn move_replace(src: &Path, dst: &Path) -> Result<()> {
 
 fn stage_system_apps(root: &Path) -> Result<()> {
     let staged = root.join("private/var/staged_system_apps");
-    let pruned = staged.join(".pruned");
     let apps = root.join("Applications");
     match fs::read_dir(&staged).map_err(path_err("open", &staged)) {
         Ok(entries) => {
@@ -443,22 +606,15 @@ fn stage_system_apps(root: &Path) -> Result<()> {
                 .map_err(path_err("readdirent", &staged))?;
             names.sort_unstable();
             for name in names {
-                let text = name.to_string_lossy();
-                if text.ends_with(".app") {
-                    let dst = if PRUNED_POSTER_APPS.contains(&text.as_ref()) { &pruned } else { &apps };
-                    move_replace(&staged.join(&name), &dst.join(&name))?;
+                if name.to_string_lossy().ends_with(".app") {
+                    move_replace(&staged.join(&name), &apps.join(&name))?;
                 }
             }
         }
         Err(err) if err.is_not_exist() => {}
         Err(err) => return Err(err),
     }
-    for name in PRUNED_POSTER_APPS {
-        let src = apps.join(name);
-        if fs::symlink_metadata(&src).is_ok() {
-            move_replace(&src, &pruned.join(name))?;
-        }
-    }
+    restore_wallpapers(root).map_err(path_err("restore wallpaper apps", root))?;
     Ok(())
 }
 
@@ -637,27 +793,85 @@ mod tests {
     }
 
     #[test]
+    fn wallpaper_repair_only_parks_incomplete_builtin_previews() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let store = root.join(POSTER_STORE.join("/"));
+        let weather = store.join("com.apple.Posters.WeatherPosterApp.WeatherPoster");
+        let create = |base: &Path, rel: &str| {
+            let cache = base.join(rel).join("versions/0/scratch/SnapshotCache.cachedb");
+            let info = cache.join("PosterSnapshotCache.bundle/SnapshotBundles/a/Snapshot.pks/Contents/Info.plist");
+            fs::create_dir_all(info.parent().unwrap()).unwrap();
+            fs::create_dir_all(info.ancestors().nth(2).unwrap().join("Resources")).unwrap();
+            fs::write(&info, b"metadata").unwrap();
+            (cache, info)
+        };
+        let (bad, _) = create(&weather, "descriptors/bad");
+        let backup = bad.with_file_name("SnapshotCache.cachedb.oneios-incomplete");
+        let (_, good) = create(&weather, "descriptors/good");
+        let (_, saved) = create(&weather, "configurations/active");
+        let (_, other) = create(&store.join("other"), "descriptors/a");
+        let image = good.ancestors().nth(2).unwrap().join("Resources/Composite.atx");
+        fs::write(&image, b"preview").unwrap();
+        let (_, mixed) = create(&weather, "descriptors/mixed");
+        let second = mixed.ancestors().nth(4).unwrap().join("b/Snapshot.pks");
+        fs::create_dir_all(second.join("Contents")).unwrap();
+        fs::create_dir_all(second.join("Resources")).unwrap();
+        fs::write(second.join("Contents/Info.plist"), b"metadata").unwrap();
+        fs::write(second.join("Resources/Composite.atx"), b"preview").unwrap();
+        refresh_incomplete_previews(root).unwrap();
+        assert!(!bad.exists() && backup.is_dir());
+        let (_, retry) = create(&weather, "descriptors/bad");
+        refresh_incomplete_previews(root).unwrap();
+        for path in [good, saved, other, mixed, image, retry] {
+            assert!(path.is_file(), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn installed_poster_supersedes_only_its_own_placeholder() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let app = root.join("Applications/EmojiPoster.app");
+        fs::create_dir_all(app.join("Extensions")).unwrap();
+        fs::write(app.join("Info.plist"), b"app").unwrap();
+        let placeholders = root.join("System/Library/AppPlaceholders");
+        let posters = root.join("System/Library/Posters");
+        fs::create_dir_all(&posters).unwrap();
+        for name in ["EmojiPoster.app", "WeatherPosterApp.app", "Other.app"] {
+            fs::create_dir_all(placeholders.join(name)).unwrap();
+            fs::write(placeholders.join(name).join("Info.plist"), b"stub").unwrap();
+        }
+        restore_wallpapers(root).unwrap();
+        restore_wallpapers(root).unwrap();
+        assert!(!placeholders.join("EmojiPoster.app").exists());
+        assert_eq!(fs::read(posters.join("EmojiPoster.app.placeholder/Info.plist")).unwrap(), b"stub");
+        assert!(placeholders.join("WeatherPosterApp.app").is_dir());
+        assert!(placeholders.join("Other.app").is_dir());
+        assert_eq!(fs::read(app.join("Info.plist")).unwrap(), b"app");
+    }
+
+    #[test]
     fn test_stage_system_apps() {
         let dir = TempDir::new();
         let root = dir.path();
         let staged = root.join("private/var/staged_system_apps");
         fs::create_dir_all(staged.join("Calculator.app")).unwrap();
         fs::write(staged.join("Calculator.app/Info.plist"), b"calc").unwrap();
-        fs::create_dir_all(staged.join("EmojiPoster.app")).unwrap();
+        for name in PREVIOUSLY_PRUNED_POSTER_APPS {
+            fs::create_dir_all(staged.join(name)).unwrap();
+            fs::write(staged.join(name).join("Info.plist"), b"fresh").unwrap();
+        }
         fs::write(staged.join(".DS_Store"), b"ignore").unwrap();
-        // Pre-existing non-colliding app in /Applications must remain untouched; pre-existing
-        // pruned poster proxy apps in /Applications must be moved aside into .pruned.
         fs::create_dir_all(root.join("Applications/Preferences.app")).unwrap();
-        fs::create_dir_all(root.join("Applications/PridePosterApp.app")).unwrap();
 
         stage_system_apps(root).unwrap();
         assert_eq!(fs::read(root.join("Applications/Calculator.app/Info.plist")).unwrap(), b"calc");
         assert!(fs::metadata(staged.join("Calculator.app")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
-        for poster in ["EmojiPoster.app", "PridePosterApp.app"] {
-            assert!(fs::metadata(root.join("Applications").join(poster))
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
-            assert!(fs::metadata(staged.join(".pruned").join(poster)).is_ok());
+        for name in PREVIOUSLY_PRUNED_POSTER_APPS {
+            assert_eq!(fs::read(root.join("Applications").join(name).join("Info.plist")).unwrap(), b"fresh");
         }
+        assert!(!staged.join(".pruned").exists());
         assert!(fs::metadata(staged.join(".DS_Store")).is_ok());
         assert!(fs::metadata(root.join("Applications/Preferences.app")).is_ok());
 
@@ -669,6 +883,42 @@ mod tests {
         fs::write(staged.join("Calculator.app/Info.plist"), b"calc2").unwrap();
         stage_system_apps(root).unwrap();
         assert_eq!(fs::read(root.join("Applications/Calculator.app/Info.plist")).unwrap(), b"calc2");
+    }
+
+    #[test]
+    fn restores_only_parked_wallpapers_and_refreshes_registration_once() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let parked = root.join("private/var/staged_system_apps/.pruned");
+        let apps = root.join("Applications");
+        fs::create_dir_all(&apps).unwrap();
+        for name in PREVIOUSLY_PRUNED_POSTER_APPS.iter().copied().chain(["Other.app"]) {
+            fs::create_dir_all(parked.join(name)).unwrap();
+            fs::write(parked.join(name).join("Info.plist"), name).unwrap();
+        }
+        let caches = root.join("private/var/mobile/Containers/Data/InternalDaemon/example/Library/Caches");
+        fs::create_dir_all(&caches).unwrap();
+        let ls = caches.join("com.apple.LaunchServices-123-v2.csstore");
+        let system = caches.join("SystemDataOnly-com.apple.LaunchServices-123-v2.csstore");
+        fs::write(&ls, b"placeholder").unwrap();
+        fs::write(&system, b"placeholder").unwrap();
+        fs::write(caches.join("other.csstore"), b"other").unwrap();
+        stage_system_apps(root).unwrap();
+        for name in PREVIOUSLY_PRUNED_POSTER_APPS {
+            assert_eq!(fs::read_to_string(apps.join(name).join("Info.plist")).unwrap(), *name);
+            assert!(!parked.join(name).exists());
+        }
+        assert!(parked.join("Other.app").is_dir());
+        assert!(!ls.exists());
+        assert!(!system.exists());
+        assert!(caches.join("other.csstore").is_file());
+        fs::write(&ls, b"rebuilt").unwrap();
+        fs::create_dir_all(parked.join("WeatherPosterApp.app")).unwrap();
+        fs::write(parked.join("WeatherPosterApp.app/Info.plist"), b"old").unwrap();
+        restore_wallpapers(root).unwrap();
+        assert_eq!(fs::read(ls).unwrap(), b"rebuilt");
+        assert_eq!(fs::read(apps.join("WeatherPosterApp.app/Info.plist")).unwrap(), b"WeatherPosterApp.app");
+        assert!(parked.join("WeatherPosterApp.app/Info.plist").is_file());
     }
 
     #[test]

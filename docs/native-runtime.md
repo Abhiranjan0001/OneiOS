@@ -1,5 +1,9 @@
 # Native iOS runtime: Rust ikernel
 
+On V54, guest updates restore the seven parked wallpaper apps for Settings.
+See [wallpaper testing and IOSurface ownership](port-handoff/wallpaper-guest.md)
+for the memory-pressure report and verification steps.
+
 ## Goal and licensing decision
 
 The target is a Rust implementation of ikernel as the primary iOS runtime.

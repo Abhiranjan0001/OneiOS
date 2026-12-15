@@ -1,5 +1,26 @@
 # iOS 27 userland for OneiOS
 
+Native iKernel firmware preparation retains the Astronomy, Weather, Emoji,
+Gradient, Kaleidoscope, Pride and Unity apps in `/Applications` for the
+Settings wallpaper gallery.
+On a V54 guest update, the installer checks known built-in providers in
+PosterBoard store 61. If every snapshot in a version 0 descriptor cache
+has just `Contents/Info.plist` and an empty `Resources` directory, it parks
+`SnapshotCache.cachedb` beside the original path with a
+`.oneios-incomplete` suffix. PosterBoard can then recreate the thumbnails.
+The installer preserves existing backups, mixed caches, personal wallpaper
+configurations and other store versions.
+On existing V54 roots, guest updates move these bundles back from
+`/private/var/staged_system_apps/.pruned` when the destination is absent
+and the parked directory contains a regular `Info.plist`. The migration clears
+the internal daemon's LaunchServices registration stores once so the next
+boot scans the restored apps. Other parked apps and saved wallpaper pairs
+remain in place. When an installed provider has an extension directory,
+its matching `System/Library/AppPlaceholders` stub moves to
+`System/Library/Posters/<app>.placeholder`. This prevents an automatic
+removal request from killing the built-in provider while it populates
+the gallery. The downloadable metadata stays in place.
+
 Owner: userland. Code: `userland/`. Date: 2026-11-11.
 
 **State: run on the real root and booted on the PC; nothing has run on the phone.** `oneios-tool build image` with

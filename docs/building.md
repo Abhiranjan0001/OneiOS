@@ -1038,7 +1038,9 @@ missing directory. Rebuilding the image preserves the existing native root.
 
 **Normal updates need no host tool.** Install the new runtime in OneOS and switch to
 iKernel. Before stopping Android, the switch updates the default 24B156 root with
-the matching Reims bundle, DNS, audio, camera, GPS and AirPlay settings. It checks
+the matching Reims bundle, DNS, audio, camera, GPS and AirPlay settings. It also
+[restores the seven parked wallpaper providers](userland.md) and refreshes
+LaunchServices registration on the next boot when a provider moves. It checks
 the V54 tree and avoids custom roots. Island controls and SAPD remain opt-in.
 Use the manual procedure below for development, custom files or rollback.
 
@@ -1283,6 +1285,24 @@ Turnip (`data/.cache/mesa_shader_cache*`) and Reims (`data/.cache/reims-vgpu-rt`
 footprints in KiB. Reims also reports the count and total bytes of completed pipeline
 blobs. Either cache may be absent before first use. Files surviving a session show
 persistence but do not establish cache hits or faster launches.
+
+For a cold compilation comparison with iOS stopped, run
+`oneios-tool phone ikernel cold-gpu-cache` before switching. It parks the
+default Mesa and Reims directories in `data/.cache/.oneios-warm` and refuses
+a second park. After returning to Android, run
+`oneios-tool phone ikernel cold-gpu-cache --restore` to recover the originals.
+The new cache files remain in the printed trial directory. The command
+does not clear guest wallpaper thumbnails or change custom cache locations.
+
+To rebuild stale previews for saved iOS 27 Mercury wallpaper pairs, stop iOS and
+run `oneios-tool phone ikernel cold-mercury-cache`. This moves only the generated
+`versions/0/scratch/SnapshotCache.cachedb` directories from Mercury's saved
+configurations in PosterBoard store 61 to `.oneios-mercury-previews` under the
+phone's OneiOS stage. Open Settings > Wallpaper on the next boot. After returning
+to One UI, `oneios-tool phone ikernel cold-mercury-cache --restore` puts the
+original previews back and prints where any rebuilt caches were retained.
+Use the same restore command after an interrupted move. The host tests cover
+recovery, symlink rejection and preservation of configurations and descriptors.
 
 During native takeover, `oneios-tool phone ikernel diag --stacks --save boot.log`
 prints a one-second GPU worker CPU sample and saves the session log. Match the
