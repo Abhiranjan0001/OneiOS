@@ -1257,6 +1257,21 @@ returned `-16401` before a rear stream opened. No rear photo was saved.
 
 ### Native cellular call services
 
+On iPhone18,2 24B156, WirelessRadioManagerd retried roughly every 15 seconds
+when AppleBaseband was absent. The S24 Ultra reports [#316](https://github.com/akshaynexus/OneiOS/issues/316)
+and [#317](https://github.com/akshaynexus/OneiOS/issues/317) recorded 10 and 13
+`Unable to communicate with AppleBaseband driver` exceptions. Before launchd starts,
+iKernel now adds a `com.apple.WirelessRadioManager` disable to the prepared XML
+`disabled.plist` only when there is no baseband socket and no existing override.
+It records ownership in `/private/var/oneios/wireless-radio-manager-no-baseband`
+and removes its own disable when the bridge returns or the guest profile changes.
+Existing explicit overrides and binary plists are left alone. On a prepared root
+this needs only the updated `bin/ikernel`. Host tests passed with
+`cd runtime/ikernel && cargo test --locked baseband::`. The S24 Ultra boot with the bridge enabled logged
+`baseband: guest QMUX iface 5 tx 256 rx 309`. The no-bridge path is host-tested only. Verify the
+repeated exception stops with cellular off, then check normal radio manager
+startup with the bridge enabled.
+
 The Boot 33 launchd cache retained CommCenter but omitted the stock 24B156
 `com.apple.telephonyutilities.callservicesd` job. This removed `com.apple.callkit.service`
 and the phone call controller listeners. With `native-cellular=1`, run

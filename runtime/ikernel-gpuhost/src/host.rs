@@ -2089,7 +2089,7 @@ impl Host {
                 c.closed.store(true, Ordering::Release);
                 closer = true;
                 c.wakes_changed.notify_all();
-                // A disconnect can cancel any outstanding call. Ordinary replies wake only their owner.
+                // Wake cancellable calls on disconnect. Ownership transfers still need their device reply.
                 for waiter in st.waiters.values() {
                     waiter.ready.notify_one();
                 }
@@ -3209,7 +3209,10 @@ impl Host {
         }
         let context = {
             let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.clients.get(&c.id).map_or(0, |cl| cl.context)
+            let Some(cl) = st.clients.get(&c.id).filter(|cl| cl.has_context) else {
+                return K_IO_RETURN_NOT_OPEN;
+            };
+            cl.context
         };
         let with_layout = struct_in.len() >= SIZEOF_RgfxSurfacePagesLayout;
         let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3313,28 +3316,25 @@ impl Host {
         }
 
         let mut reply = Vec::new();
-        let r = self.post_with(msg, RGFX_EVT_COMPLETE, Some(&mut reply), None, gone);
-        let status = if r == K_IO_RETURN_SUCCESS { status_of(&reply) } else { RGFX_STATUS_REFUSED };
-
-        if r != K_IO_RETURN_SUCCESS || status != RGFX_STATUS_OK {
-            if r == K_IO_RETURN_SUCCESS {
+        // Once posted, SURFACE_PAGES can succeed even if jetsam disconnects the client. Keep the
+        // waiter until ownership is known. detach waits for this call, so a late successful import
+        // gets a normal hold and close_context can release it after the device drains the context.
+        self.post_wait(msg, RGFX_EVT_COMPLETE, &mut reply);
+        let status = status_of(&reply);
+        if status != RGFX_STATUS_OK {
+            {
                 // Refused: the device holds nothing of it, and the process copies the surface.
                 let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
                 blocks.give_block(s.region(), offset, K_SURFACE_TAKEN);
             }
             let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if r == K_IO_RETURN_SUCCESS {
-                surf.refused += 1;
-                if surf.refused <= 8 {
-                    self.say(&format!(
-                        "surface {surface}: the device refused its pages (status {status}): it is copied"
-                    ));
-                }
+            surf.refused += 1;
+            if surf.refused <= 8 {
+                self.say(&format!("surface {surface}: the device refused its pages (status {status}): it is copied"));
             }
-            // (One not answered may be the device's yet: its block is not given out again.)
             surf.remove_surface(surface);
             self.surface_changed.notify_all();
-            return if r == K_IO_RETURN_SUCCESS { K_IO_RETURN_UNSUPPORTED } else { r };
+            return K_IO_RETURN_UNSUPPORTED;
         }
         let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(b) = surf.surfaces.get_mut(&surface) {
@@ -5361,6 +5361,67 @@ mod tests {
 
         let text = unsafe { Host::records(ring.as_ptr(), 512) };
         assert!(text.contains("768/7:deadbeef(64) {5[12 34 ] }"), "got: {text}");
+    }
+
+    #[test]
+    fn disconnected_surface_import_is_reclaimed_after_device_reply() {
+        let h = TestHarness::new(RGFX_FEATURE_SURFACE_PAGES | RGFX_FEATURE_SURFACE_CACHE, true);
+        let initial = h.host.blocks_lock.lock().unwrap().free.clone();
+        let client = h.host.new_client(-1);
+        let mut rq = gpulink::Request {
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodSurfaceBlock,
+            scalars_in: 8,
+            scalars_out: 5,
+            ..Default::default()
+        };
+        rq.input[2..8].copy_from_slice(&[K_SURFACE_SPAN, 1, 77, 1, 0, K_PAGE]);
+        let call = |host: &Host, client: &Arc<ClientShared>, rq: &gpulink::Request| {
+            host.call(client, -1, rq, &[], &mut gpulink::Reply::default(), &mut Vec::new())
+        };
+        // A client with no context has no teardown path for a hold.
+        assert_eq!(call(&h.host, &client, &rq), K_IO_RETURN_NOT_OPEN);
+        let open = gpulink::Request {
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodOpenContext,
+            scalars_out: 6,
+            ..Default::default()
+        };
+        assert_eq!(call(&h.host, &client, &open), K_IO_RETURN_SUCCESS);
+        let (posted, incoming) = std::sync::mpsc::channel();
+        let dev = Arc::clone(&h.dev);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            dev.drain_control(|ty, seq, _| posted.send((ty, seq)).unwrap());
+        }));
+        let receive = |expected| {
+            let (ty, seq) = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(ty, expected);
+            seq
+        };
+        let answer = |seq| {
+            let mut rep = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+            set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+            set(&mut rep, RgfxMsgHeader_seqno, seq);
+            set(&mut rep, RgfxComplete_status, RGFX_STATUS_OK as u64);
+            h.dev.push_control_reply(&h.host, &rep);
+        };
+        let host = Arc::clone(&h.host);
+        let importer = Arc::clone(&client);
+        let import = std::thread::spawn(move || call(&host, &importer, &rq));
+        let seq = receive(RGFX_CMD_SURFACE_PAGES);
+        let host = Arc::clone(&h.host);
+        let closing = std::thread::spawn(move || host.detach(&client));
+        // Detach wakes the outstanding call. No context close or offset reuse before the answer.
+        assert_eq!(incoming.recv_timeout(Duration::from_millis(300)), Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        assert_ne!(h.host.blocks_lock.lock().unwrap().free, initial);
+        answer(seq);
+        receive(RGFX_CMD_BLOCK_SHARE);
+        assert_eq!(import.join().unwrap(), K_IO_RETURN_SUCCESS);
+        answer(receive(RGFX_CMD_CONTEXT_CLOSE));
+        answer(receive(RGFX_CMD_BLOCK_RELEASE));
+        closing.join().unwrap();
+        assert!(h.host.surface_lock.lock().unwrap().surfaces.is_empty());
+        assert_eq!(h.host.blocks_lock.lock().unwrap().free, initial);
     }
 
     #[test]

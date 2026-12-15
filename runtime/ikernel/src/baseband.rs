@@ -706,6 +706,7 @@ pub const MOBILEGESTALT_CACHE_REL: &str =
     "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
 pub const MOBILEGESTALT_MARKER_REL: &str = "private/var/oneios/mobilegestalt-baseband-identity";
 const LAUNCHD_DISABLED_PLIST_REL: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
+const RADIO_MANAGER_MARKER: &str = "private/var/oneios/wireless-radio-manager-no-baseband";
 // Keep in step with fwprep's CELLULAR_DISABLED_LABELS. The launchd job
 // definition still controls activation (CallKit listeners are on demand).
 const COMMCENTER_LABELS: [&str; 3] =
@@ -783,10 +784,50 @@ pub fn sync_mobilegestalt_cache_in_root(
     removed
 }
 
-/// Ensures CommCenter, its mobile helper and callservicesd are not disabled in an
-/// XML `private/var/db/com.apple.xpc.launchd/disabled.plist` when `baseband.sock` is available.
-/// Leaves binary plists (`bplist00`) untouched. Returns `true` if the plist was updated.
-pub fn ensure_commcenter_enabled_in_root(root: &std::path::Path) -> bool {
+/// WirelessRadioManagerd on V54AP 24B156 throws every 15 seconds without
+/// AppleBaseband. Remember ownership outside the plist because sync-v54
+/// reserializes it. Never claim a pre-existing launchctl override.
+fn sync_radio_manager(root: &Path, text: &mut String, no_bridge: bool) -> bool {
+    const KEY: &str = "<key>com.apple.WirelessRadioManager</key>";
+    let marker = root.join(RADIO_MANAGER_MARKER);
+    let owned = marker.is_file();
+    if let Some(start) = text.find(KEY) {
+        if !owned {
+            return false;
+        }
+        let value = text[start + KEY.len()..].trim_start();
+        if !value.starts_with("<true/>") {
+            // The user re-enabled it since the last boot.
+            let _ = std::fs::remove_file(marker);
+            return false;
+        }
+        if no_bridge {
+            return false;
+        }
+        let end = text.len() - value.len() + "<true/>".len();
+        let start = text[..start].strip_suffix("\n\t").map_or(start, str::len);
+        text.replace_range(start..end, "");
+        return true;
+    }
+    if !no_bridge {
+        return false;
+    }
+    let Some((_, tail)) = text.split_once("<dict>") else { return false };
+    let Some((_, end)) = tail.split_once("</dict>") else { return false };
+    if end.trim() != "</plist>" || tail.contains("<dict>") {
+        return false;
+    }
+    let at = text.len() - tail.len();
+    if !owned && !write_atomic_bytes(&marker, b"1\n") {
+        return false;
+    }
+    text.insert_str(at, &format!("\n\t{KEY}\n\t<true/>"));
+    true
+}
+
+/// Apply the cellular launch policy before launchd reads the XML overrides.
+/// Leave binary plists alone. Restore only our own radio manager override.
+fn sync_cellular_jobs(root: &Path, avail: bool, v54: bool) -> bool {
     let path = root.join(LAUNCHD_DISABLED_PLIST_REL);
     let Ok(bytes) = std::fs::read(&path) else {
         return false;
@@ -798,8 +839,10 @@ pub fn ensure_commcenter_enabled_in_root(root: &std::path::Path) -> bool {
     let Ok(mut text) = String::from_utf8(bytes) else {
         return false;
     };
-    let mut changed = false;
-    for label in COMMCENTER_LABELS {
+    let marker = root.join(RADIO_MANAGER_MARKER);
+    let previous_override = marker.is_file();
+    let mut changed = sync_radio_manager(root, &mut text, v54 && !avail);
+    for label in COMMCENTER_LABELS.into_iter().filter(|_| avail) {
         let needle = format!("<key>{label}</key>");
         let mut search_from = 0;
         while let Some(rel) = text[search_from..].find(&needle) {
@@ -815,11 +858,13 @@ pub fn ensure_commcenter_enabled_in_root(root: &std::path::Path) -> bool {
             }
         }
     }
-    if changed {
-        write_atomic_bytes(&path, text.as_bytes())
-    } else {
-        false
+    let written = changed && write_atomic_bytes(&path, text.as_bytes());
+    if (previous_override && (avail || !v54) && (!changed || written))
+        || (!previous_override && v54 && !avail && changed && !written)
+    {
+        let _ = std::fs::remove_file(marker);
     }
+    written
 }
 
 static SHARED: AtomicPtr<SharedState> = AtomicPtr::new(ptr::null_mut());
@@ -855,19 +900,21 @@ pub fn init() {
             let props = load_identity_baseband_props(root);
             let avail = is_available();
             let invalidated = sync_mobilegestalt_cache_in_root(root, avail, &props);
-            let enabled_cc = if avail { ensure_commcenter_enabled_in_root(root) } else { false };
+            let identity = crate::identity::get();
+            let v54 = identity.machine() == c"iPhone18,2" && identity.os_build() == c"24B156";
+            let updated_jobs = sync_cellular_jobs(root, avail, v54);
             *DT_PROPS.lock().unwrap_or_else(PoisonError::into_inner) = Some(props.clone());
             #[cfg(not(test))]
             {
                 if invalidated {
                     logf!("ikernel: baseband: invalidated stale MobileGestalt cache (bb=%u)", u32::from(avail));
                 }
-                if enabled_cc {
-                    logf!("ikernel: baseband: restored cellular jobs in launchd disabled.plist");
+                if updated_jobs {
+                    logf!("ikernel: baseband: updated launchd cellular jobs (bb=%u)", u32::from(avail));
                 }
             }
             #[cfg(test)]
-            let _ = (invalidated, enabled_cc);
+            let _ = (invalidated, updated_jobs);
         }
     }
 }
@@ -3805,7 +3852,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_commcenter_enabled_updates_xml_and_skips_binary_plist() {
+    fn cellular_jobs_follow_bridge_availability_and_preserve_explicit_overrides() {
         let root = std::env::temp_dir().join(format!(
             "oneios-bb-cc-{}-{}",
             std::process::id(),
@@ -3823,19 +3870,39 @@ mod tests {
             "</dict>\n</plist>\n",
         );
         std::fs::write(&plist, xml).unwrap();
-        assert!(ensure_commcenter_enabled_in_root(&root));
+        assert!(!sync_cellular_jobs(&root, false, false));
+        assert!(sync_cellular_jobs(&root, false, true));
+        let offline = std::fs::read_to_string(&plist).unwrap();
+        assert!(offline.contains("<key>com.apple.WirelessRadioManager</key>\n\t<true/>"));
+        assert!(offline.contains("<key>com.apple.CommCenter</key>\n\t<true/>"));
+        assert!(!sync_cellular_jobs(&root, false, true));
+        assert!(sync_cellular_jobs(&root, true, true));
         let updated = std::fs::read_to_string(&plist).unwrap();
+        assert!(!updated.contains("WirelessRadioManager"));
+        assert!(!root.join(RADIO_MANAGER_MARKER).exists());
         assert!(updated.contains("<key>com.apple.CommCenter</key>\n\t<false/>"));
         assert!(updated.contains("<key>com.apple.CommCenterMobileHelper</key>\n\t<false/>"));
         assert!(updated.contains("<key>com.apple.telephonyutilities.callservicesd</key>\n\t<false/>"));
         assert!(updated.contains("<key>com.apple.nfcd</key>\n\t<true/>"));
         // Idempotent second call.
-        assert!(!ensure_commcenter_enabled_in_root(&root));
+        assert!(!sync_cellular_jobs(&root, true, true));
+        assert!(sync_cellular_jobs(&root, false, true));
+        assert!(sync_cellular_jobs(&root, false, false));
+        assert_eq!(std::fs::read_to_string(&plist).unwrap(), updated);
+        for value in ["<true/>", "<false/>"] {
+            let explicit =
+                updated.replace("</dict>", &format!("<key>com.apple.WirelessRadioManager</key>{value}</dict>"));
+            std::fs::write(&plist, &explicit).unwrap();
+            assert!(!sync_cellular_jobs(&root, false, true));
+            assert!(!sync_cellular_jobs(&root, true, true));
+            assert_eq!(std::fs::read_to_string(&plist).unwrap(), explicit);
+        }
 
         // Binary plist must never be corrupted.
         let bplist = b"bplist00\x01\x02com.apple.CommCenter";
         std::fs::write(&plist, bplist).unwrap();
-        assert!(!ensure_commcenter_enabled_in_root(&root));
+        assert!(!sync_cellular_jobs(&root, false, true));
+        assert!(!sync_cellular_jobs(&root, true, true));
         assert_eq!(std::fs::read(&plist).unwrap(), bplist);
 
         let _ = std::fs::remove_dir_all(&root);
