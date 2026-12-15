@@ -135,6 +135,12 @@ The return log shows whether the watcher saw the request, stopped xnuhost, and r
 
 Keep the hosted image staged for the app preflight. Native mode uses its own root and DRM takeover. The [0.99.7 build](https://github.com/Abhiranjan0001/OneiOS/commit/56cc4fbd) reached SpringBoard on the SM-X710 with Reims presentation and an in-place volume-key return. Audio, Safari and Home Screen rendering had problems. Back up the tablet first. Android takeover is preselected on SM-X710. XNU allows you to uncheck it. Native iKernel always uses takeover and needs the prepared root before switching.
 
+### Display test on 0.99.10-tabs9ikernel
+
+The [previous runtime](https://github.com/Abhiranjan0001/OneiOS/commit/a79196a6) left the firmware artwork subtype and display rotation untouched. The J820 now uses the profile's 2752 artwork family, 2x backing scale and zero additional rotation on the 2560×1600 landscape framebuffer. On the first launch the runtime refreshes MobileGestalt's derived cache. It keeps the icon layout, wallpaper choices and app data.
+
+Import the runtime over the existing installation. Check the session log for `J820 display: 2560x1600 at 274 ppi, scale 2`. Compare the Clock, Calendar and Notes positions on Home, then check that the selected wallpaper preview is centered in Customize. Repeat after locking and unlocking. These visual results need confirmation on hardware.
+
 ### Updating an existing root to 0.99.9-tabs9ikernel
 
 On the [previous build](https://github.com/Abhiranjan0001/OneiOS/commit/a2954ee1), Safari and sound worked on SM-X710. The test showed overlapping widgets and 158 extension kills. At 10–11% memory available the runtime now sheds up to two extensions per second, prefers to keep widgets and gives background intent extensions lower scheduling priority. Emergency limits are unchanged. The framebuffer log reports peak queue-to-host time and counts over 33 ms per reporting interval. These exclude the final scanout and idle gaps.

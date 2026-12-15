@@ -205,6 +205,18 @@ fn prepare_registry() {
             }
         }
     }
+    if identity::get().machine() == c"iPad17,3" {
+        // baseband::init already refreshed the fixed and UUID caches on a
+        // profile change. The unmodified registry can still carry the camera key.
+        logf!(
+            "ikernel: J820 display: %ux%u at %u ppi, scale %u",
+            kPanelWidth(),
+            kPanelHeight(),
+            kPanelPpi(),
+            identity::display_scale()
+        );
+        return;
+    }
     // Older V54AP registries carry a 270 degree camera rotation. Force MobileGestalt to
     // refresh once after sanitize_camera_orientation strips it from the in-memory tree.
     const NEEDLE: &[u8] = b"front-cam-rotation-isp";
@@ -1491,20 +1503,27 @@ fn sanitize_display_services(machine: &[u8]) {
     let mut stripped = 0usize;
     // Keep existing J820 roots consistent with device-ipad17,3.toml. CoreUI
     // picks icon and widget assets from /product, independently of the panel
-    // scale that MobileGestalt reads from /chosen. Preserve real subtype and
-    // rotation, and never rewrite the user's SpringBoard layout or registry.
+    // scale that MobileGestalt reads from /chosen. The artwork family is
+    // the iPad model's long edge, independent of the X710's physical pixels.
+    // KMS already scans out landscape so no extra panel transform is needed.
     if machine == b"iPad17,3" {
         let scale = 2u32.to_le_bytes();
         let product = from_path(b"IODeviceTree:/product");
         if product >= 0 {
             let props = &mut g_nodes()[product as usize].props;
             set_prop(props, b"artwork-device-idiom", vbytes(b"pad\0"));
+            set_prop(props, b"artwork-device-subtype", vbytes(&2752u32.to_le_bytes()));
             set_prop(props, b"artwork-scale-factor", vbytes(&scale));
             set_prop(props, b"artwork-display-gamut", vbytes(b"sRGB\0"));
         }
         let chosen = from_path(b"IODeviceTree:/chosen");
         if chosen >= 0 {
-            set_prop(&mut g_nodes()[chosen as usize].props, b"display-scale", vbytes(&scale));
+            let props = &mut g_nodes()[chosen as usize].props;
+            set_prop(props, b"display-scale", vbytes(&scale));
+            set_prop(props, b"display-rotation", vbytes(&0u32.to_le_bytes()));
+        }
+        if product < 0 || chosen < 0 {
+            logf!("ikernel: J820 display: incomplete device tree (product=%d chosen=%d)", product, chosen);
         }
     }
     let is_oled_phone = matches!(machine, b"iPhone18,2" | b"iPhone19,4");
@@ -8083,7 +8102,10 @@ mod tests {
         set_prop(&mut g_nodes()[1].props, b"artwork-device-idiom", vbytes(b"phone\0"));
         set_prop(&mut g_nodes()[1].props, b"artwork-device-subtype", vbytes(&77u32.to_le_bytes()));
         set_prop(&mut g_nodes()[2].props, b"display-scale", vbytes(&3u32.to_le_bytes()));
+        set_prop(&mut g_nodes()[2].props, b"display-rotation", vbytes(&90u32.to_le_bytes()));
         sanitize_display_services(b"iPad13,1");
+        assert_eq!(g_nodes()[1].props.get(b"artwork-device-subtype").unwrap().s, 77u32.to_le_bytes());
+        assert_eq!(g_nodes()[2].props.get(b"display-rotation").unwrap().s, 90u32.to_le_bytes());
         assert_eq!(g_nodes()[2].props.get(b"display-scale").unwrap().s, 3u32.to_le_bytes());
         sanitize_display_services(b"iPad17,3");
         sanitize_display_services(b"iPad17,3");
@@ -8091,7 +8113,8 @@ mod tests {
         assert_eq!(props.get(b"artwork-device-idiom").unwrap().s, b"pad\0");
         assert_eq!(props.get(b"artwork-scale-factor").unwrap().s, 2u32.to_le_bytes());
         assert_eq!(props.get(b"artwork-display-gamut").unwrap().s, b"sRGB\0");
-        assert_eq!(props.get(b"artwork-device-subtype").unwrap().s, 77u32.to_le_bytes());
+        assert_eq!(props.get(b"artwork-device-subtype").unwrap().s, 2752u32.to_le_bytes());
+        assert_eq!(g_nodes()[2].props.get(b"display-rotation").unwrap().s, 0u32.to_le_bytes());
         assert_eq!(g_nodes()[2].props.get(b"display-scale").unwrap().s, 2u32.to_le_bytes());
         reg().g_nodes = saved_nodes;
         reg().g_dt_root = saved_root;

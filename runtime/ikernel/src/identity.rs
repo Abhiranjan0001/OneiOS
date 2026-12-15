@@ -150,6 +150,11 @@ pub fn get() -> &'static Identity {
             }
         }
 
+        // The J820 uses a 2x backing store even when --panel overrides the
+        // physical dimensions. Do not expose the phone default to registry consumers.
+        if id.machine() == c"iPad17,3" {
+            SCALE.store(2, Ordering::Relaxed);
+        }
         if id.panel_width == 0 || id.panel_height == 0 || id.panel_ppi == 0 {
             let phone = Identity::new();
             id.panel_width = phone.panel_width;

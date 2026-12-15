@@ -748,11 +748,15 @@ pub fn sync_mobilegestalt_cache_in_root(
     root: &std::path::Path,
     baseband_available: bool,
     props: &DtBasebandProps,
+    j820: bool,
 ) -> bool {
     let (reg_len, reg_mt) = file_stamp(&root.join("System/Library/Caches/idroid/registry.bin"));
     let (id_len, id_mt) = file_stamp(&root.join("System/Library/Caches/idroid/identity"));
+    // Runtime display overrides change without changing registry.bin. Keep
+    // the original marker for every other model and refresh J820 once.
+    let profile = if j820 { "v1;j820-pad-2752-2x-r0" } else { "v1" };
     let fp = format!(
-        "v1;bb={};chipset={};chipid={:#x};compat={};class={};reg={}:{};id={}:{}\n",
+        "{profile};bb={};chipset={};chipid={:#x};compat={};class={};reg={}:{};id={}:{}\n",
         u8::from(baseband_available),
         props.chipset,
         props.chip_id,
@@ -858,7 +862,8 @@ pub fn init() {
             let root = std::path::Path::new(root_str);
             let props = load_identity_baseband_props(root);
             let avail = is_available();
-            let invalidated = sync_mobilegestalt_cache_in_root(root, avail, &props);
+            let invalidated =
+                sync_mobilegestalt_cache_in_root(root, avail, &props, crate::identity::get().machine() == c"iPad17,3");
             let enabled_cc = if avail { ensure_commcenter_enabled_in_root(root) } else { false };
             *DT_PROPS.lock().unwrap_or_else(PoisonError::into_inner) = Some(props.clone());
             #[cfg(not(test))]
@@ -3437,18 +3442,29 @@ mod tests {
         std::fs::write(&uuid_cache, b"stale-uuid").unwrap();
 
         let props = DtBasebandProps::default_v54ap();
-        assert!(sync_mobilegestalt_cache_in_root(&root, true, &props));
+        assert!(sync_mobilegestalt_cache_in_root(&root, true, &props, false));
         assert!(!fixed_cache.exists());
         assert!(!uuid_cache.exists());
         assert!(root.join(MOBILEGESTALT_MARKER_REL).exists());
 
         // Subsequent boot with unchanged baseband state/identity keeps the newly built cache.
         std::fs::write(&fixed_cache, b"fresh-cellular").unwrap();
-        assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props));
+        assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props, false));
         assert!(fixed_cache.exists());
 
+        // Changing only the in-memory J820 display profile refreshes both
+        // locations once without changing the registry file.
+        std::fs::write(&uuid_cache, b"previous-scale").unwrap();
+        assert!(sync_mobilegestalt_cache_in_root(&root, true, &props, true));
+        assert!(!fixed_cache.exists() && !uuid_cache.exists());
+        std::fs::write(&fixed_cache, b"fresh-pad").unwrap();
+        assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props, true));
+        assert_eq!(std::fs::read(&fixed_cache).unwrap(), b"fresh-pad");
+        assert!(sync_mobilegestalt_cache_in_root(&root, true, &props, false));
+        std::fs::write(&fixed_cache, b"fresh-cellular").unwrap();
+
         // Toggling baseband availability invalidates again.
-        assert!(sync_mobilegestalt_cache_in_root(&root, false, &props));
+        assert!(sync_mobilegestalt_cache_in_root(&root, false, &props, false));
         assert!(!fixed_cache.exists());
 
         let _ = std::fs::remove_dir_all(&root);

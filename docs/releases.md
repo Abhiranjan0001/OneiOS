@@ -1078,3 +1078,5 @@ for r in akshaynexus/OneiOS akshaynexus/OneOS; do base64 -w0 secrets/oneios-debu
 The [Tab S9 update](tab-s9.md#experimental-native-ikernel-on-sm-x710) adds guest audio, DNS, WebKit memory handling and widget rendering changes in 0.99.8-tabs9ikernel. The [previous build](https://github.com/Abhiranjan0001/OneiOS/commit/56cc4fbd) booted on hardware. The update awaits a tablet test.
 
 [Tab S9 0.99.9](tab-s9.md#updating-an-existing-root-to-0999-tabs9ikernel) reduces bursts of extension cleanup, measures delayed frames and restores the stock JetEngine asset service on prepared tablets. The [previous build](https://github.com/Abhiranjan0001/OneiOS/commit/a2954ee1) passed the Safari and speaker test on SM-X710. App Store loading needs a device test.
+
+[Tab S9 display test](tab-s9.md#display-test-on-09910-tabs9ikernel) updates J820 display traits and refreshes cached device information on upgrade from [0.99.9](https://github.com/Abhiranjan0001/OneiOS/commit/a79196a6). The runtime keeps existing widget placements and wallpaper selections.
