@@ -927,6 +927,38 @@ mod tests {
     }
 
     #[test]
+    fn fileport_low_limit_is_reported_without_starting_keeper() {
+        const CHILD: &str = "ONEIOS_TEST_FILEPORT_LOW_LIMIT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: only this dedicated child process changes its soft limit.
+            unsafe {
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+                limit.rlim_cur = limit.rlim_cur.min(1024);
+                assert!(limit.rlim_cur >= 32);
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+            }
+            assert_eq!(start_fileports().unwrap_err(), libc::EINVAL);
+            println!("FILEPORT_LOW_LIMIT_CHILD=PASS");
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "bsd_misc::tests::fileport_low_limit_is_reported_without_starting_keeper", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("FILEPORT_LOW_LIMIT_CHILD=PASS"),
+            "child status: {}; stdout: {}; stderr: {}",
+            output.status,
+            stdout,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn fileport_outlives_its_creator_and_closes_only_the_keepers_copy() {
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         prepare();
