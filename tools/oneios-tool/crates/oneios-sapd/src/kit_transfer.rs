@@ -62,10 +62,22 @@ impl KitIo for TransferIo {
         // `OUT.part.done` what an older tool wrote).
         let out = dest.to_string_lossy().into_owned();
         let part = format!("{out}.part");
-        let placed =
-            oneios_image::transfer::download(url, &out, 1, oneios_image::transfer::CHUNK, None, &|_| Ok(()), &|_| {})
-                .map_err(|e| anyhow!("{e}"))
-                .and_then(|_| std::fs::rename(&part, dest).with_context(|| format!("{part} -> {}", dest.display())));
+        let res = match oneios_image::transfer::download(
+            url,
+            &out,
+            1,
+            oneios_image::transfer::CHUNK,
+            None,
+            &|_| Ok(()),
+            &|_| {},
+        ) {
+            Ok(_) => Ok(()),
+            Err(e) if e.ends_with("no Content-Length") => oneios_image::transfer::get_to_part(url, &part).map(|_| ()),
+            Err(e) => Err(e),
+        };
+        let placed = res
+            .map_err(|e| anyhow!("{e}"))
+            .and_then(|_| std::fs::rename(&part, dest).with_context(|| format!("{part} -> {}", dest.display())));
         let left = [part.clone(), format!("{part}.state"), format!("{part}.state.tmp"), format!("{part}.done")];
         match placed {
             // (a file that stays would make the folder one `sapd-kit` refuses: that is a failure, not a note)
@@ -200,6 +212,45 @@ mod tests {
         std::fs::create_dir_all(&left[0]).unwrap();
         let err = clear(&left).err().expect("a directory is not removed as a file");
         assert!(err.to_string().contains("x.tar.zst.part"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_handles_chunked_response_without_content_length() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                reader.read_line(&mut line).unwrap();
+                loop {
+                    let mut hdr = String::new();
+                    reader.read_line(&mut hdr).unwrap();
+                    if hdr == "\r\n" || hdr.is_empty() {
+                        break;
+                    }
+                }
+                if line.starts_with("HEAD ") {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                              2\r\n[]\r\n0\r\n\r\n",
+                        )
+                        .unwrap();
+                }
+            }
+        });
+        let dir = temp("chunked");
+        let dest = dir.join("releases.json");
+        TransferIo.download(&format!("http://{addr}/releases"), &dest).unwrap();
+        handle.join().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"[]");
+        assert_eq!(names(&dir), ["releases.json"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

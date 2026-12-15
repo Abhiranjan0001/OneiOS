@@ -641,7 +641,7 @@ impl Shared {
 }
 
 impl Source {
-    pub fn open(spec: &str) -> Result<Source> {
+    fn unprobed(spec: &str) -> Source {
         let remote = spec.starts_with("http://") || spec.starts_with("https://");
         // ureq's connect timeout starts before the resolver's tries and must not end the request while they run:
         // it is three tries long (an address family that failed is tried last from then on, so the tries before
@@ -660,7 +660,7 @@ impl Source {
             .timeout_write(stall)
             .max_idle_connections(0)
             .build();
-        let mut source = Source {
+        Source {
             spec: spec.to_string(),
             size: 0,
             etag: None,
@@ -669,8 +669,12 @@ impl Source {
             agent,
             health: Health::new(),
             ranges: OnceLock::new(),
-        };
-        if remote {
+        }
+    }
+
+    pub fn open(spec: &str) -> Result<Source> {
+        let mut source = Self::unprobed(spec);
+        if source.remote {
             let answer = source.retried(|| source.call("HEAD", None)).map_err(|e| format!("{spec}: {e}"))?;
             let header = |name: &str| answer.header(name).map(str::to_string);
             let size = header("Content-Length")
@@ -1180,6 +1184,27 @@ pub fn download(
     };
     let fetched = source.fetch(&part, log).map_err(|e| format!("{spec}: download failed ({e})"))?;
     Ok((source.size, fetched))
+}
+
+/// Stream an HTTP/HTTPS GET response without requiring `Content-Length` into `part` (used for chunked API JSON
+/// responses such as GitHub releases).
+pub fn get_to_part(spec: &str, part: &str) -> Result<u64> {
+    let source = Source::unprobed(spec);
+    if !source.remote {
+        return std::fs::copy(spec, part).map_err(|e| format!("{spec}: {e}"));
+    }
+    source
+        .retried(|| {
+            let answer = source.call("GET", None)?;
+            let mut file = File::create(part).map_err(|e| Trouble::Final(format!("{part}: {e}")))?;
+            std::io::copy(&mut answer.into_reader(), &mut file).map_err(|e| Trouble::Again {
+                why: "read",
+                status: None,
+                text: e.to_string(),
+                after: None,
+            })
+        })
+        .map_err(|e| format!("{spec}: {e}"))
 }
 
 #[cfg(test)]
