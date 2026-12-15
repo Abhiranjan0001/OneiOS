@@ -316,8 +316,8 @@ struct Entry {
 }
 
 const kMaxPorts: usize = 1 << 16;
-// iDroid b66395ca (#1585). An iPhone registry has a few thousand entries.
-const kMaxIoObjects: usize = 8192;
+// Cover the full port space, including high-numbered registry nodes (iDroid #1755).
+const kMaxIoObjects: usize = kMaxPorts;
 const kMaxNames: usize = 1 << 16;
 const kRing: usize = 1024;
 
@@ -5550,6 +5550,22 @@ mod tests {
         assert_eq!(node, 7);
         assert_eq!(port_deallocate(fresh), 0);
         assert_eq!(port_deallocate(b), 0);
+    }
+
+    #[test]
+    fn registry_port_shares_high_nodes_and_retires_the_last_reference() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        for node in [40_000, kMaxPorts as u64 - 1] {
+            let name = kobject_port(Kobj::kIoObject, node);
+            let key = object_key(name);
+            assert_eq!(kobject_port(Kobj::kIoObject, node), name);
+            assert_eq!(port_deallocate(name), 0);
+            assert_eq!(object_key(name), key);
+            assert_eq!(port_deallocate(name), 0);
+            assert_ne!(object_key(kobject_port(Kobj::kIoObject, node)), key);
+        }
     }
 
     #[test]
