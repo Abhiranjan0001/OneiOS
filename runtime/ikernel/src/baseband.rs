@@ -2700,6 +2700,19 @@ mod tests {
         format!("/tmp/oneios-ik-bb-test-{}-{}-{}-{}.sock", tag, std::process::id(), ts, n)
     }
 
+    // Callers hold TEST_SERIAL for the lifetime of the mock host. Clear the
+    // explicit override before another test acquires the process-wide state.
+    fn test_socket(name: &str) -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_socket(c"");
+            }
+        }
+        set_socket(&CString::new(name).unwrap());
+        Reset
+    }
+
     fn stop_test_proxy() {
         let wake = {
             let mut st = state_lock();
@@ -2747,6 +2760,7 @@ mod tests {
 
     #[test]
     fn ip_appender_opens_without_claiming_filter_offload() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         let specs = service_specs();
         let spec = specs.iter().find(|s| s.class == "AppleIPAppender").unwrap();
         assert_eq!(spec.planes, 1);
@@ -2913,7 +2927,7 @@ mod tests {
         init_test_session();
         let name = unique_sock("managed");
         let listener = UnixListener::bind(&name).unwrap();
-        set_socket(&CString::new(name.as_str()).unwrap());
+        let _socket = test_socket(&name);
         let peer = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut framer = WireFramer::new();
@@ -3089,7 +3103,7 @@ mod tests {
         init_test_session();
         let sock = unique_sock("owner");
         let listener = UnixListener::bind(&sock).unwrap();
-        set_socket(&CString::new(sock.as_str()).unwrap());
+        let _socket = test_socket(&sock);
         let iface = OB_BB_IF_QMUX1;
         let client = || open_user_client(ServiceKind::Interface(iface), 0, 12).unwrap();
         let owner = client();
@@ -3216,7 +3230,7 @@ mod tests {
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         reset_after_fork();
         init_test_session();
-        set_socket(&CString::new(unique_sock("missing")).unwrap());
+        let _socket = test_socket(&unique_sock("missing"));
         let client = open_user_client(ServiceKind::Interface(OB_BB_IF_QMUX1), 0, 12).unwrap();
         let mut resp = MethodResponse::default();
         let open = MethodRequest { selector: 0, scalars: &[0], ..Default::default() };
@@ -3307,8 +3321,7 @@ mod tests {
             (opened, power_requests)
         });
 
-        let c_sock = CString::new(sock_str.as_str()).unwrap();
-        set_socket(&c_sock);
+        let _socket = test_socket(&sock_str);
         assert!(is_available());
 
         // 1. Platform AppleBaseband user client + interest notifications.
@@ -3622,6 +3635,7 @@ mod tests {
 
     #[test]
     fn device_node_stat_and_qmux1_open_roundtrip() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(is_device_path(kDevBaseband));
         assert!(is_device_path(kDevQmux1));
         assert!(is_device_path(kDevQmux2));
@@ -3655,8 +3669,7 @@ mod tests {
             }
         });
 
-        let c_sock = CString::new(sock_str.as_str()).unwrap();
-        set_socket(&c_sock);
+        let _socket = test_socket(&sock_str);
         let open_res = handle_device_open(kDevQmux1, 0);
         assert_eq!(open_res.err, 0);
         let fd = open_res.v0 as c_int;

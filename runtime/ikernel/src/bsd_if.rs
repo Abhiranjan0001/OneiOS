@@ -2132,6 +2132,17 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
 mod tests {
     use super::*;
 
+    fn fixture_rt_iflist(
+        ifaces: &NetInterfaces,
+        en0_powered: bool,
+        af: c_int,
+        op: c_int,
+        idx_filter: c_int,
+    ) -> Vec<u8> {
+        let format = InterfaceList::Route { en0_powered, af, op, idx_filter };
+        encode_interfaces_with_baseband(ifaces, format, || false)
+    }
+
     #[test]
     fn socket_metadata_reuses_only_exact_live_matches_within_a_burst() {
         let samples = SocketInterfaces::new();
@@ -2175,7 +2186,7 @@ mod tests {
         for (op, hdr) in [(3, 136), (6, 184)] {
             let idx = IFINDEX_WIFI as c_int;
             for af in [0, 30] {
-                let list = encode_rt_iflist(&ifaces, true, af, op, idx);
+                let list = fixture_rt_iflist(&ifaces, true, af, op, idx);
                 let start = hdr + if af == 0 { 68 } else { 0 };
                 let mut entries = list[start..].chunks_exact(76);
                 assert_eq!(entries.len(), 4);
@@ -2189,18 +2200,18 @@ mod tests {
                     assert_eq!(&a[72..], &[0; 4]);
                 }
             }
-            assert_eq!(encode_rt_iflist(&ifaces, true, 2, op, idx).len(), hdr + 68);
-            assert!(encode_rt_iflist(&ifaces, true, 30, op, IFINDEX_AWDL as c_int).is_empty());
+            assert_eq!(fixture_rt_iflist(&ifaces, true, 2, op, idx).len(), hdr + 68);
+            assert!(fixture_rt_iflist(&ifaces, true, 30, op, IFINDEX_AWDL as c_int).is_empty());
         }
         ifaces.wifi.addr = 0;
-        assert_eq!(encode_rt_iflist(&ifaces, false, 30, 3, IFINDEX_WIFI as c_int).len(), 136);
+        assert_eq!(fixture_rt_iflist(&ifaces, false, 30, 3, IFINDEX_WIFI as c_int).len(), 136);
     }
 
     #[test]
     fn awdl_iflist_contains_ethernet_identity_and_only_scoped_ipv6() {
         let idx = IFINDEX_AWDL as c_int;
         let mut ifaces = NetInterfaces::default();
-        assert!(encode_rt_iflist(&ifaces, false, 0, 6, idx).is_empty());
+        assert!(fixture_rt_iflist(&ifaces, false, 0, 6, idx).is_empty());
         let link_local = "fe80::1".parse::<std::net::Ipv6Addr>().unwrap().octets();
         ifaces.awdl = Some(AwdlIfInfo {
             mac: [2, 3, 4, 5, 6, 7],
@@ -2208,7 +2219,7 @@ mod tests {
             flags: 0x8843,
             ipv6_ll: Some((link_local, MASK_IPV6_64)),
         });
-        let list = encode_rt_iflist(&ifaces, false, 0, 6, idx);
+        let list = fixture_rt_iflist(&ifaces, false, 0, 6, idx);
         assert_eq!(list.len(), 184 + 76);
         assert_eq!(list[3], 0x12); // RTM_IFINFO2
         assert_eq!(&list[12..14], &(IFINDEX_AWDL as u16).to_ne_bytes());
@@ -2216,8 +2227,21 @@ mod tests {
         assert_eq!(&list[168..179], b"awdl0\x02\x03\x04\x05\x06\x07");
         assert_eq!(list[184 + 3], 0x0c); // RTM_NEWADDR
         assert_eq!(&list[184 + 56..184 + 60], &[0xfe, 0x80, 0, 6]); // Embedded KAME scope.
-        assert_eq!(encode_rt_iflist(&ifaces, false, 2, 6, idx).len(), 184);
+        assert_eq!(fixture_rt_iflist(&ifaces, false, 2, 6, idx).len(), 184);
         assert!(encode_rt_dump_v4(&ifaces, 0, 1, 0).is_empty());
+    }
+
+    #[test]
+    fn route_cellular_availability_is_explicit() {
+        let mut ifaces = NetInterfaces::default();
+        let route = || InterfaceList::Route { en0_powered: false, af: 0, op: 3, idx_filter: IFINDEX_CELL as c_int };
+        assert!(encode_interfaces_with_baseband(&ifaces, route(), || false).is_empty());
+        assert_eq!(encode_interfaces_with_baseband(&ifaces, route(), || true).len(), 136);
+        ifaces.cell.addr = htonl(0xc0000201);
+        let numbered = encode_interfaces_with_baseband(&ifaces, route(), || {
+            panic!("numbered cellular interface must not query baseband")
+        });
+        assert_eq!(numbered.len(), 136 + 68);
     }
 
     #[test]
@@ -2261,7 +2285,7 @@ mod tests {
         ifaces.awdl = Some(tap);
         let full = listing(&ifaces, usize::MAX);
         assert_eq!(full.len(), unnumbered.len() + 44);
-        let route = encode_rt_iflist(&ifaces, true, 0, 3, IFINDEX_AWDL as c_int);
+        let route = fixture_rt_iflist(&ifaces, true, 0, 3, IFINDEX_AWDL as c_int);
         assert_eq!(full[before.len() + 16], 20);
         assert_eq!(&full[before.len() + 17..unnumbered.len()], &route[113..132]); // same AF_LINK payload
         assert_eq!(&full[unnumbered.len() + 16..], &route[136 + 48..]); // scoped sockaddr_in6

@@ -3,7 +3,7 @@
 # clones unless an owner's own script says so, and the kernel's four sources stay in kernel/pins.sh).
 # Usage: get-references.sh            fetch every missing repo of the main table
 #        get-references.sh -a         the main table and the extra one
-#        get-references.sh NAME...    fetch the named repos (either table)
+#        get-references.sh NAME...    fetch the named repos (XnuPrelink also fetches XnuPrelink-kb-fixtures)
 #        get-references.sh -l         list both tables and the on-disk state
 # A directory that already exists is never changed (-l says "differs" when it is not at the pin).
 # REF_DIR=... puts the clones in another folder. Each fetch is a shallow fetch of the pinned commit; if the
@@ -42,6 +42,7 @@ DEST=${REF_DIR:-$REPO/external}
 #                   base's kits/XnuPrelink submodule at b74ed7c). Needed: from 2b7baca it retargets the `<stub>.original`
 #                   branches of the hosted kernel's archives (native_original_branches); b74ed7c leaves all 507 of them
 #                   pointing past the collection and the kernel panics at the GPU's start (phone, 2026-11-12).
+# XnuPrelink-kb-fixtures  reviewed 26C5035r symbols for app kb, pinned independently of the matcher engine.
 # Jesvi-iOS        iOS 16.5 on the Galaxy S20 (HakiOS-based; MIT outside xnu/, APSL in xnu/): Metal over Mesa Gallium without
 #                   Vulkan (tools/mesa/air: the AIR frontend, air_metal.c; userland/src/redwoodmetal.m: the Metal device
 #                   classes). The A56's Metal plug-in is ported from these (docs/a56-gpu.md). Source only: its prebuilt/

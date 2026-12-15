@@ -3707,7 +3707,10 @@ oneios-tool app kb 24B156 [--check] [--repo .]   # one build's pairing files (as
   XnuPrelink's `fixtures/fileset-*-symbols.json` (`match/fixtures/`, the folder kernel/prelink/build.sh takes) and
   `kb.json` (format 2: the build, the device, the profile's kernelcache SHA-256, each file's). `--check` writes nothing
   and fails on a file that differs or one that is not a pairing file. On the fork's `assets/kb/` of `38dc4f1`:
-  `app kb 24A446 --check` says "none changed" (the folder was copied by hand until then). Unit tests: `kb::tests`.
+  `app kb 24A446 --check` says "none changed" (the folder was copied by hand until then).
+  The [`kb::tests` fixtures](../../docs/port-handoff/kb-fixtures.md) cover all three filesets
+  independently of local checkouts. Run `scripts/setup/get-references.sh XnuPrelink` before
+  packaging to get the pinned engine and the separate 26C5035r fixture.
 - `stage-scripts` is for sessions started without the app (`docs/newtodo.md` step 4): each of the three files is
   pushed, copied to `NAME.part` in the stage as root (`root:root`, mode 0700) and moved into place, so what was
   there is replaced and never written through; the SHA-256 of each staged file is printed before and after and

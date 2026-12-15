@@ -241,6 +241,8 @@ visits while a transfer is using that radio. The [S24 Ultra transfer test](port-
 compares the same local download across takeovers and One UI. The
 [Wonder bridge](port-handoff/boot44-wonder.md) distinguishes advertised
 hopping support from successful setup. Explicit services keep their normal cadence.
+The [AWDL interface tests](port-handoff/awdl-test-isolation.md) use a fixed cellular
+roster so a concurrent mock modem cannot move the AWDL records between reads.
 Boot 42 joined at 5220 MHz and released the selection before DHCP. The [Bonjour and AirPlay checks](airdrop.md) cover interface indices
 and multicast after DHCP. [VideoToolbox streaming](port-handoff/airplay-codec.md) covers the separate
 encoder path. Boot 36 reached the 96×96 encoder warm-up. A receiver session is still needed.

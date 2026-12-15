@@ -518,6 +518,18 @@ failed. `runtime/tests/host.sh` is the shorter set CI runs (CI runs every execut
 line otherwise). Other host tests: `userland/tests/host.sh` (the guest helpers' C, built for this machine).
 `scripts/image/tests/run.sh` (the Python image tool's tests) was deleted with that tool on 2026-11-21.
 
+On Linux, run the native tests with eight workers to exercise [AWDL and baseband
+isolation](port-handoff/awdl-test-isolation.md). The second command also checks
+[fileport startup and table exhaustion](port-handoff/fileport-limits.md) with a
+hard limit of 1,024 descriptors. The limit applies to that command alone.
+CI uses `bash runtime/ikernel/test-host.sh -- --test-threads=8` for the first
+command to print the limits inherited from the runner.
+
+```sh
+cargo test --locked --manifest-path runtime/ikernel/Cargo.toml -- --test-threads=8
+prlimit --nofile=1024:1024 -- cargo test --locked --manifest-path runtime/ikernel/Cargo.toml fileport -- --test-threads=8
+```
+
 ### Native runtime (`build ikernel` and `phone ikernel`)
 
 `oneios-tool build ikernel [TARGET...]` builds the native iOS runtime artifacts into one output folder (default
@@ -2179,6 +2191,12 @@ cargo test --locked --offline --manifest-path tools/oneios-tool/Cargo.toml \
 cargo test --locked --offline --manifest-path tools/oneios-tool/Cargo.toml \
   -p oneios-tool --bin oneios-tool -- build_ikernel_guest::tests build_ikernel_gpu::tests build_all::tests
 ```
+
+To run just the phone benchmarks and [pairing tests](port-handoff/kb-fixtures.md),
+use `cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- --test-threads=8 benchmark::tests kb::tests`.
+The tests use temporary matcher files. For actual packages, run
+`scripts/setup/get-references.sh XnuPrelink` to fetch both the engine and
+the 26C5035r fixture used by the two iOS builds.
 
 The GPU builder tests check the Mesa patch list. Rebuild both native parts with
 `oneios-tool build ikernel gpu --gpu-parts lib,driver` for the

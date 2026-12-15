@@ -172,6 +172,7 @@ fn personas() -> *mut PersonaTable {
 // preserves offsets, pipes and sockets without looking up another PID's fd.
 static FILEPORTS: OnceLock<Result<FileportSocket, c_int>> = OnceLock::new();
 const FILEPORT_LIMIT: usize = 4096;
+const FILEPORT_MIN_FD: c_int = 2000;
 const PUT: u64 = 1;
 const GET: u64 = 2;
 const RELEASE: u64 = 3;
@@ -277,7 +278,10 @@ fn recv_packet(socket: c_int, flags: c_int) -> Result<(Packet, Option<OwnedFd>),
 }
 
 extern "C" fn fileport_keeper(arg: *mut libc::c_void) -> *mut libc::c_void {
-    let socket = arg as c_int;
+    serve_fileports(arg as c_int, FILEPORT_LIMIT)
+}
+
+fn serve_fileports(socket: c_int, capacity: usize) -> *mut libc::c_void {
     // Make a private fd table before accepting any rights. Even launchd's
     // children and concurrent spawn file actions cannot inherit or close them.
     const CLOSE_RANGE_UNSHARE: u32 = 2;
@@ -301,14 +305,14 @@ extern "C" fn fileport_keeper(arg: *mut libc::c_void) -> *mut libc::c_void {
             files.remove(&key);
             continue;
         }
-        if op == PUT && files.len() >= FILEPORT_LIMIT {
+        if op == PUT && files.len() >= capacity {
             for old in ipc::retired_fileports(files.keys()) {
                 files.remove(&old);
             }
         }
         let result = match op {
             PUT if !ipc::fileport_live(key) || files.contains_key(&key) => Err(libc::EINVAL),
-            PUT if files.len() >= FILEPORT_LIMIT => Err(libc::ENFILE),
+            PUT if files.len() >= capacity => Err(libc::ENFILE),
             PUT => fd.ok_or(libc::EMFILE).map(|fd| {
                 files.insert(key, fd);
                 None
@@ -328,6 +332,13 @@ extern "C" fn fileport_keeper(arg: *mut libc::c_void) -> *mut libc::c_void {
 }
 
 fn start_fileports() -> Result<FileportSocket, c_int> {
+    start_keeper(FILEPORT_MIN_FD, fileport_keeper)
+}
+
+fn start_keeper(
+    min_fd: c_int,
+    keeper: extern "C" fn(*mut libc::c_void) -> *mut libc::c_void,
+) -> Result<FileportSocket, c_int> {
     // SAFETY: socketpair creates two fresh descriptors. Only the high client
     // endpoint lives past initialization in the guest-visible descriptor table.
     let (client, server) = unsafe {
@@ -337,14 +348,14 @@ fn start_fileports() -> Result<FileportSocket, c_int> {
         }
         let low = OwnedFd::from_raw_fd(pair[0]);
         let server = OwnedFd::from_raw_fd(pair[1]);
-        let client = libc::fcntl(low.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 2000);
+        let client = libc::fcntl(low.as_raw_fd(), libc::F_DUPFD_CLOEXEC, min_fd);
         if client < 0 {
             return Err(errno());
         }
         (OwnedFd::from_raw_fd(client), server)
     };
     let mut th = 0;
-    let rc = crate::signals::create_host_thread(&mut th, ptr::null(), fileport_keeper, server.as_raw_fd() as *mut _);
+    let rc = crate::signals::create_host_thread(&mut th, ptr::null(), keeper, server.as_raw_fd() as *mut _);
     if rc != 0 {
         return Err(rc);
     }
@@ -904,12 +915,80 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
-    fn prepare() {
+    // Only used when even the inherited hard limit cannot fit the production table.
+    static FIXTURE_CAPACITY: OnceLock<usize> = OnceLock::new();
+
+    extern "C" fn constrained_keeper(arg: *mut libc::c_void) -> *mut libc::c_void {
+        serve_fileports(arg as c_int, *FIXTURE_CAPACITY.get().unwrap())
+    }
+
+    fn in_fileport_child(check: impl FnOnce()) {
+        // RLIMIT_NOFILE is process-wide. The keeper and its OnceLock also live
+        // until exit, including after an assertion fails with live rights.
+        const CHILD: &str = "IKERNEL_TEST_FILEPORT_CHILD";
+        let current = std::thread::current();
+        let name = current.name().unwrap();
+        if std::env::var_os(CHILD).is_none() {
+            // Three concurrent Command::output calls can exhaust a 16-fd
+            // parent just creating the stdout/stderr pipes for these tests.
+            static CHILD_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _slot = CHILD_SLOT.lock().unwrap_or_else(|err| err.into_inner());
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, name)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stderr.lines().any(|line| line == format!("checked {name}")),
+                "{}\n{stderr}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        assert_eq!(std::env::var(CHILD).unwrap(), name);
+        check();
+        eprintln!("checked {name}");
+    }
+
+    fn with_keeper(check: impl FnOnce(usize)) {
+        in_fileport_child(|| check(init_keeper()));
+    }
+
+    fn init_keeper() -> usize {
+        // close_range leaves stdio and the private endpoint in the keeper.
+        const OVERHEAD: usize = 4;
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: getrlimit fills a live local, and setrlimit only raises this
+        // isolated child's soft limit, bounded by its original hard limit.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            let needed = limit.rlim_max.min((FILEPORT_LIMIT + OVERHEAD) as libc::rlim_t);
+            if limit.rlim_cur < needed {
+                limit.rlim_cur = needed;
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0, "{}", std::io::Error::last_os_error());
+            }
+        }
         shm::init();
         ipc::init(1);
         proc::init_first(1);
-        init_fileports();
-        assert!(FILEPORTS.get().unwrap().is_ok(), "{:?}", FILEPORTS.get());
+        let (min_fd, capacity) = if limit.rlim_cur >= (FILEPORT_LIMIT + OVERHEAD) as libc::rlim_t {
+            init_fileports();
+            (FILEPORT_MIN_FD, FILEPORT_LIMIT)
+        } else {
+            // Exercise the real full/reject/reuse path with every slot that
+            // can fit. Never change the native keeper's reserved FD or size.
+            let available = limit.rlim_cur as usize;
+            assert!(available >= 16, "fileport fixture needs at least 16 descriptors");
+            let capacity = available - OVERHEAD;
+            let min_fd = FILEPORT_MIN_FD.min(available as c_int - 1);
+            FIXTURE_CAPACITY.set(capacity).unwrap();
+            FILEPORTS.set(start_keeper(min_fd, constrained_keeper)).unwrap();
+            (min_fd, capacity)
+        };
+        let socket = FILEPORTS.get().unwrap().as_ref().unwrap();
+        assert!(socket.checked().unwrap() >= min_fd);
+        capacity
     }
 
     fn make(fd: c_int) -> u32 {
@@ -928,40 +1007,25 @@ mod tests {
 
     #[test]
     fn fileport_low_limit_is_reported_without_starting_keeper() {
-        const CHILD: &str = "ONEIOS_TEST_FILEPORT_LOW_LIMIT_CHILD";
-        if std::env::var_os(CHILD).is_some() {
+        in_fileport_child(|| {
             let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
             // SAFETY: only this dedicated child process changes its soft limit.
             unsafe {
                 assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
                 limit.rlim_cur = limit.rlim_cur.min(1024);
-                assert!(limit.rlim_cur >= 32);
+                assert!(limit.rlim_cur >= 16);
                 assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
             }
             assert_eq!(start_fileports().unwrap_err(), libc::EINVAL);
-            println!("FILEPORT_LOW_LIMIT_CHILD=PASS");
-            return;
-        }
-
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "bsd_misc::tests::fileport_low_limit_is_reported_without_starting_keeper", "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("FILEPORT_LOW_LIMIT_CHILD=PASS"),
-            "child status: {}; stdout: {}; stderr: {}",
-            output.status,
-            stdout,
-            String::from_utf8_lossy(&output.stderr)
-        );
+        });
     }
 
     #[test]
     fn fileport_outlives_its_creator_and_closes_only_the_keepers_copy() {
-        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        prepare();
+        with_keeper(|_| check_lifetime());
+    }
+
+    fn check_lifetime() {
         let parent = ipc::current_task();
         let child = ipc::task_create_for_spawn(2, parent);
         assert!(child >= 0);
@@ -1002,14 +1066,16 @@ mod tests {
 
     #[test]
     fn fileport_full_table_rejects_an_install_without_replacing_any_live_description() {
-        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        prepare();
+        with_keeper(check_full_table);
+    }
+
+    fn check_full_table(capacity: usize) {
         let (original, mut peer) = UnixStream::pair().unwrap();
         let first = make(original.as_raw_fd());
         let key = ipc::fileport_key(first).unwrap();
         drop(original);
         let filler = std::fs::File::open("/dev/null").unwrap();
-        let mut names: Vec<_> = (1..FILEPORT_LIMIT).map(|_| make(filler.as_raw_fd())).collect();
+        let mut names: Vec<_> = (1..capacity).map(|_| make(filler.as_raw_fd())).collect();
         let mut failed = 0u32;
         assert_eq!(
             fileport_makeport(filler.as_raw_fd(), ptr::from_mut(&mut failed) as u64),
