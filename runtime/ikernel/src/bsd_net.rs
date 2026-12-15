@@ -1434,6 +1434,7 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 let is_bind = n == B_bind;
                 let mut e = addr.read(a[1], a[2] as u32, is_bind);
                 if e == d::EAFNOSUPPORT_ && !is_bind && *gp::<u8>(a[1]).add(1) == 32 {
+                    kevent::socket_connecting(fd);
                     *out = Sys::ok(0); // PF_SYSTEM control socket
                 } else if e != 0 {
                     *out = Sys::fail(e);
@@ -2553,6 +2554,7 @@ fn open_socket(domain: c_int, ty: c_int, protocol: c_int) -> Sys {
             }
         }
         set_inert_ctl(pair[0], true);
+        kevent::socket_waiting(pair[0]);
         set_fd_local_dgram(pair[0], true);
         clear_fd_net_opts(pair[0]);
         return Sys::ok(pair[0] as u64);

@@ -203,7 +203,7 @@ const NOTE_WL_DISCOVER_OWNER: u32 = 0x80;
 const NOTE_WL_IGNORE_ESTALE: u32 = 0x100;
 const NOTE_WL_DISCOVER_INTERMEDIATE: u32 = 0x200;
 
-const kSockBits: usize = 1024;
+const kSockBits: usize = 65536;
 
 // A sparse set of unconnected streams. A dup shares the socket's serial even
 // after the original descriptor is closed, including above kSockBits.
@@ -618,9 +618,23 @@ fn socket_watch_ready(fd: c_int) -> bool {
     if fd < 0 || waiting_socket(fd) != 0 {
         return false;
     }
-    // Accepted and inherited sockets may already have a peer without a local connect.
-    // SAFETY: getpeername writes at most len bytes into ss.
+    // TCP_INFO also sees SYN_SENT on inherited or duplicated streams before
+    // getpeername succeeds. Its first byte is the Linux TCP state.
+    // SAFETY: both queries receive a length bounded by the destination object.
     unsafe {
+        let mut state: u8 = 0;
+        let mut size: libc::socklen_t = 1;
+        if libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_INFO, (&raw mut state).cast(), &mut size) == 0 && size == 1
+        {
+            const TCP_CLOSE: u8 = 7;
+            const TCP_LISTEN: u8 = 10;
+            if matches!(state, TCP_CLOSE | TCP_LISTEN) {
+                return false;
+            }
+            set_sock_connecting(fd, true);
+            return true;
+        }
+        // Non-TCP descriptors, including Unix stream socketpairs.
         let mut ss: libc::sockaddr_storage = core::mem::zeroed();
         let mut len = core::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         libc::getpeername(fd, (&mut ss as *mut libc::sockaddr_storage).cast(), &mut len) == 0
@@ -1486,6 +1500,9 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
             k.kev.fflags = c.fflags;
             k.kev.data = c.data;
             timer_set(i, timer);
+        } else if matches!(c.filter, EVFILT_READ | EVFILT_WRITE) && c.flags & EV_DISABLE == 0 && k.enabled && !k.active
+        {
+            epoll_arm(i);
         }
     }
     if c.filter == EVFILT_USER {
@@ -1510,7 +1527,11 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         k.enabled = true;
         if k.kev.filter == EVFILT_READ
             || k.kev.filter == EVFILT_WRITE
-            || (k.kev.filter == EVFILT_SOCK && !k.active && socket_watch_ready(k.kev.ident as c_int))
+            // An accepted peer may have reset while an EV_DISPATCH notification
+            // was outstanding. Rearm a known connection even without a live peer.
+            || (k.kev.filter == EVFILT_SOCK
+                && !k.active
+                && (k.sock_state & NOTE_CONNECTED != 0 || socket_watch_ready(k.kev.ident as c_int)))
         {
             epoll_arm(i);
         }
@@ -1546,7 +1567,25 @@ fn wl_stale(c: &Kev) -> bool {
     (cur & mask) != (c.ext[3] & mask)
 }
 
-/// Produces the event for an active knote; false if it is no longer active.
+// Linux includes bookkeeping in SO_SNDBUF. XNU reports the available payload
+// bytes, with at least one byte of space when the socket is reported writable.
+fn send_space(fd: c_int) -> c_int {
+    let mut buf: c_int = 0;
+    let mut queued: c_int = 0;
+    let mut len = size_of::<c_int>() as libc::socklen_t;
+    // SAFETY: both destinations are writable ints of the indicated size.
+    unsafe {
+        if libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw mut buf).cast(), &mut len) != 0 {
+            return 0;
+        }
+        if libc::ioctl(fd, libc::TIOCOUTQ, &raw mut queued) != 0 {
+            queued = 0;
+        }
+    }
+    (buf / 2).saturating_sub(queued).max(1)
+}
+
+/// Produces an event when the knote is still active.
 /// Called with g_lock held; may drop it to receive a message.
 fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64, stack_data: bool) -> bool {
     let k = kn(i);
@@ -1576,7 +1615,7 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
                 epoll_arm(i);
                 return false;
             }
-            let mut avail: c_int = 0;
+            let mut avail = if k.kev.filter == EVFILT_WRITE { send_space(fd) } else { 0 };
             // SAFETY: FIONREAD writes an int; getsockopt writes at most len bytes.
             unsafe {
                 if k.kev.filter == EVFILT_READ && libc::ioctl(fd, libc::FIONREAD, &mut avail) != 0 {
@@ -2557,7 +2596,11 @@ pub fn reset_after_fork() {
     g_kev_wakes.with(|c| c.set(ptr::null_mut()));
     let s = st();
     s.busy_waiters = 0;
-    s.sock_connecting = [0; kSockBits / 64];
+    for bits in &mut s.sock_connecting {
+        if *bits != 0 {
+            *bits = 0;
+        }
+    }
     // Spawn file actions can replace inherited descriptors without fd_closed.
     s.nwaiting = 0;
     // Only what the parent used is written: the tables are megabytes, and a page that is
@@ -3815,6 +3858,81 @@ mod tests {
             assert!(!connect_started(late.as_raw_fd()));
         }
         assert_eq!(fd_closed(late.as_raw_fd()), 0);
+        assert_eq!(fd_closed(kq), 0);
+        unsafe { libc::close(kq) };
+    }
+
+    #[test]
+    fn high_socket_alias_tracks_connect_and_non_tcp_peer() {
+        use std::os::fd::AsRawFd;
+        test_ensure_epoll();
+        let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = socket.as_raw_fd();
+        // The constrained host lane has a hard limit of 1024. Exercise the
+        // bitmap on that lane too, without owning an out-of-range descriptor.
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        if limit.rlim_cur <= 1050 {
+            kev_hold!();
+            set_sock_connecting(1050, true);
+            assert!(connect_started(1050));
+            set_sock_connecting(1050, false);
+            return;
+        }
+        let alias = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 1050) };
+        assert!(alias >= 1050);
+        let q = kqueue_create();
+        assert_eq!(q.err, 0);
+        let kq = q.v0 as c_int;
+        socket_duplicated(fd, alias);
+        sock_event(kq, &[sock_watch(alias, 0x1800)], Some((NOTE_CONNECTED, 1)));
+        socket_connecting(fd);
+        socket_duplicated(fd, alias);
+        {
+            kev_hold!();
+            assert!(connect_started(alias));
+        }
+        drop(peer);
+        sock_event(kq, &[], Some((NOTE_DISCONNECTED, 2)));
+        assert_eq!(fd_closed(fd), 0);
+        assert_eq!(fd_closed(alias), 0);
+        assert_eq!(fd_closed(kq), 0);
+        unsafe {
+            libc::close(alias);
+            libc::close(kq);
+        }
+    }
+
+    #[test]
+    fn write_filter_reports_space_and_socket_dispatch_survives_peer_reset() {
+        use std::os::fd::AsRawFd;
+        let (kq, client, server) = sock_pair();
+        let fd = server.as_raw_fd();
+        let write = Kev { ident: fd as u64, filter: EVFILT_WRITE, flags: EV_ADD | EV_ONESHOT, ..Kev::ZERO };
+        let mut ev = [Kev::ZERO];
+        assert_eq!(kevent_call(kq, &[write], &mut ev, 1000), Sys::ok(1));
+        assert!(ev[0].data > 0);
+        let watch = Kev { flags: EV_ADD | EV_CLEAR | EV_DISPATCH, ..sock_watch(fd, 0x1806) };
+        sock_event(kq, &[watch], Some((NOTE_CONNECTED, 1)));
+        let reset = libc::linger { l_onoff: 1, l_linger: 0 };
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    client.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    (&raw const reset).cast(),
+                    size_of_val(&reset) as libc::socklen_t,
+                )
+            },
+            0
+        );
+        drop(client);
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 1000) }, 1);
+        sock_event(kq, &[Kev { flags: EV_ENABLE, ..watch }], Some((0x1006, 2)));
+        assert_eq!(server.take_error().unwrap().unwrap().raw_os_error(), Some(libc::ECONNRESET));
+        assert_eq!(fd_closed(fd), 0);
         assert_eq!(fd_closed(kq), 0);
         unsafe { libc::close(kq) };
     }
