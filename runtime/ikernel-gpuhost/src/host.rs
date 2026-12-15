@@ -3,6 +3,7 @@
 //! Port of iDroid's `gpu/host/gpu-host.cpp` (tiann/iDroid 3bf37771): the GPU host's device manager (`Host`), control
 //! ring, clients, region blocks, `Submit`/`SubmitBatch`, shared events, surfaces in place, display events and present
 //! (wired to `display_out.rs` + zero-copy `scanout.rs`), and trace/dump output.
+//! The Reims ABI, direct heap texture queries and peer disconnect handling follow iDroid c5efe1f5.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{c_uint, c_void, CString};
@@ -603,6 +604,10 @@ impl GpuPerf {
 pub trait DeviceOps: Send + Sync {
     fn mmio_read(&self, offset: u32) -> u32;
     fn mmio_write_taking(&self, offset: u32, value: u32);
+    /// Devices without the direct query receive the original request on ring 0.
+    fn heap_texture_size(&self, _message: &[u8]) -> Option<SizeAnsBytes> {
+        None
+    }
 }
 
 struct RvgDevice {
@@ -621,6 +626,15 @@ impl DeviceOps for RvgDevice {
 
     fn mmio_write_taking(&self, offset: u32, value: u32) {
         unsafe { (self.rvg.graphics_device_mmio_write_taking)(self.device, offset as u64, value) }
+    }
+
+    fn heap_texture_size(&self, message: &[u8]) -> Option<SizeAnsBytes> {
+        let query = self.rvg.graphics_device_heap_texture_size?;
+        let mut answer = [0; SIZEOF_RgfxSizeAndAlign];
+        // SAFETY: the device remains live for all calls. Reims accepts this query on any
+        // thread and writes the complete reply synchronously into the separate buffer.
+        let status = unsafe { query(self.device, message.as_ptr(), message.len(), answer.as_mut_ptr(), answer.len()) };
+        (status == RVG_OK).then_some(answer)
     }
 }
 
@@ -2674,8 +2688,22 @@ impl Host {
                     && struct_in.len() == SIZEOF_RgfxHeapTextureSizeAndAlign
                 {
                     let key: SizeDescKey = bytes(struct_in, RgfxHeapTextureSizeAndAlign_desc).try_into().unwrap();
-                    if let Some(mut cached) = self.lookup_size_cache(&key) {
-                        set(&mut cached, RgfxMsgHeader_seqno, 0);
+                    // On a miss, query the device outside the cache and posting locks.
+                    // Older libraries and failed calls still use the normal ring 0 path.
+                    let answer = self.lookup_size_cache(&key).or_else(|| {
+                        let mut ans = s.device.heap_texture_size(struct_in)?;
+                        if get32(&ans, RgfxMsgHeader_type) != RGFX_EVT_SIZE_AND_ALIGN
+                            || get32(&ans, RgfxMsgHeader_size) as usize != ans.len()
+                        {
+                            return None;
+                        }
+                        set(&mut ans, RgfxMsgHeader_seqno, 0);
+                        if get32(&ans, RgfxSizeAndAlign_status) == RGFX_STATUS_OK {
+                            self.store_size_cache(key, ans);
+                        }
+                        Some(ans)
+                    });
+                    if let Some(cached) = answer {
                         let n =
                             SIZEOF_RgfxSizeAndAlign.min(rq.struct_out_max.min(K_LIFECYCLE_REPLY_MAX as u64) as usize);
                         rp.out[0] = 0;
@@ -4832,6 +4860,8 @@ mod tests {
         driver_lo: AtomicU32,
         driver_hi: AtomicU32,
         doorbells: Mutex<Vec<u32>>,
+        heap_queries: AtomicU32,
+        heap_answer: Mutex<Option<SizeAnsBytes>>,
         on_control_doorbell: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
 
@@ -4846,6 +4876,8 @@ mod tests {
                 driver_lo: AtomicU32::new(0),
                 driver_hi: AtomicU32::new(0),
                 doorbells: Mutex::new(Vec::new()),
+                heap_queries: AtomicU32::new(0),
+                heap_answer: Mutex::default(),
                 on_control_doorbell: Mutex::new(None),
             })
         }
@@ -4907,6 +4939,13 @@ mod tests {
 
     struct ArcDev(Arc<FakeDevice>);
     impl DeviceOps for ArcDev {
+        fn heap_texture_size(&self, message: &[u8]) -> Option<SizeAnsBytes> {
+            assert_eq!(message.len(), SIZEOF_RgfxHeapTextureSizeAndAlign);
+            assert_eq!(get32(message, RgfxMsgHeader_type), RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN);
+            self.0.heap_queries.fetch_add(1, Ordering::Relaxed);
+            *self.0.heap_answer.lock().unwrap()
+        }
+
         fn mmio_read(&self, offset: u32) -> u32 {
             match offset {
                 RGFX_REG_MAGIC => RGFX_MAGIC,
@@ -5392,6 +5431,45 @@ mod tests {
         let (rp2, out2, _) = h.rpc(client_fd.as_raw_fd(), &rq, &sz_msg);
         assert_eq!((rp2.result, out2.len()), (K_IO_RETURN_SUCCESS, SIZEOF_RgfxSizeAndAlign));
         assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert_eq!(h.dev.heap_queries.load(Ordering::Relaxed), 1);
+
+        // Direct answers have no ring sequence. Forward a refusal once without
+        // caching it. A later success caches even when this caller asks for less.
+        let mut answer = [0; SIZEOF_RgfxSizeAndAlign];
+        set(&mut answer, RgfxMsgHeader_type, RGFX_EVT_SIZE_AND_ALIGN as u64);
+        set(&mut answer, RgfxMsgHeader_size, SIZEOF_RgfxSizeAndAlign as u64);
+        set(&mut answer, RgfxMsgHeader_seqno, 77);
+        set(&mut answer, RgfxSizeAndAlign_status, RGFX_STATUS_REFUSED as u64);
+        *h.dev.heap_answer.lock().unwrap() = Some(answer);
+        set(bytes_mut(&mut sz_msg, RgfxHeapTextureSizeAndAlign_desc), RgfxTextureDescriptor_width, 1024);
+        let (rp, refused, _) = h.rpc(client_fd.as_raw_fd(), &rq, &sz_msg);
+        assert_eq!((rp.result, rp.out[0]), (K_IO_RETURN_SUCCESS, 0));
+        assert_eq!(get32(&refused, RgfxSizeAndAlign_status), RGFX_STATUS_REFUSED);
+        assert_eq!(get(&refused, RgfxMsgHeader_seqno), 0);
+        set(&mut answer, RgfxSizeAndAlign_status, RGFX_STATUS_OK as u64);
+        set(&mut answer, RgfxSizeAndAlign_size, 65536);
+        set(&mut answer, RgfxSizeAndAlign_align, 4096);
+        *h.dev.heap_answer.lock().unwrap() = Some(answer);
+        let short = gpulink::Request { struct_out_max: 8, ..rq };
+        let (rp, truncated, _) = h.rpc(client_fd.as_raw_fd(), &short, &sz_msg);
+        assert_eq!((rp.result, rp.out[0], truncated.len()), (K_IO_RETURN_SUCCESS, 0, 8));
+        *h.dev.heap_answer.lock().unwrap() = None;
+        let (rp, cached, _) = h.rpc(client_fd.as_raw_fd(), &rq, &sz_msg);
+        set(&mut answer, RgfxMsgHeader_seqno, 0);
+        assert_eq!((rp.result, rp.out[0]), (K_IO_RETURN_SUCCESS, 0));
+        assert_eq!(cached, answer);
+        assert_eq!(h.dev.heap_queries.load(Ordering::Relaxed), 3);
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+        // A mismatched direct reply must leave the descriptor available for a ring answer.
+        set(&mut answer, RgfxMsgHeader_type, RGFX_EVT_COMPLETE as u64);
+        *h.dev.heap_answer.lock().unwrap() = Some(answer);
+        set(bytes_mut(&mut sz_msg, RgfxHeapTextureSizeAndAlign_desc), RgfxTextureDescriptor_width, 2048);
+        let (rp, full, _) = h.rpc(client_fd.as_raw_fd(), &rq, &sz_msg);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        assert_ne!(rp.out[0], 0);
+        assert_eq!(get32(&full, RgfxMsgHeader_type), RGFX_EVT_SIZE_AND_ALIGN);
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
 
         // Compute pipeline refusal: first call posts, second call with fresh obj_id hits refusal cache.
         let mut p_msg = message(RGFX_CMD_COMPUTE_PIPELINE_CREATE, SIZEOF_RgfxComputePipelineCreate + 8);
@@ -5412,13 +5490,13 @@ mod tests {
         let (rp1, out1, _) = h.rpc(client_fd.as_raw_fd(), &rq, &p_msg);
         assert_eq!(rp1.result, K_IO_RETURN_SUCCESS);
         assert_eq!(get32(&out1, RgfxPipelineReflection_status), RGFX_STATUS_REFUSED);
-        assert_eq!(posts.load(Ordering::SeqCst), 2);
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
 
         p_msg[16..24].copy_from_slice(&((ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 11).to_le_bytes());
         let (rp2, out2, _) = h.rpc(client_fd.as_raw_fd(), &rq, &p_msg);
         assert_eq!(rp2.result, K_IO_RETURN_SUCCESS);
         assert_eq!(get(&out2, RgfxPipelineReflection_obj_id), (ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 11);
-        assert_eq!(posts.load(Ordering::SeqCst), 2);
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
 
         drop(client_fd);
         server.join().unwrap();

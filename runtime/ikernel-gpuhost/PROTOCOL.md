@@ -14,10 +14,18 @@ framebuffer and flips it with `IN_FENCE_FD`. Nothing reads, writes or copies a p
 
 ### Reims and guest connections
 
+[Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817)
+adds an optional `scanout_written` callback for framebuffer dirty tracking. OneiOS leaves it unset.
+The KMS link still uses the presented surfaces and fences described below.
+
+
 A guest GPU socket has its own lifetime. The [disconnect watcher](https://github.com/tiann/iDroid/pull/1829)
 wakes blocked completion and shared-event waits when that guest exits. If epoll registration or the
 watcher fails, these waits resume 200 ms peer checks and honor any earlier guest deadline.
 The host still waits for the device to finish outstanding surface imports before reclaiming blocks.
+On a texture size cache miss the host uses [the direct Reims query](https://github.com/tiann/iDroid/pull/2124)
+when available. Missing symbols, API errors and malformed answers fall back to control ring 0.
+Neither change adds a packet to the scanout link.
 
 ## The buffers
 

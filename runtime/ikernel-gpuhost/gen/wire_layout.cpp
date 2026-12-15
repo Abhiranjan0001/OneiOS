@@ -11,6 +11,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <type_traits>
 
 #include "reims_graphics_wire.h"
 #include "reims_vgpu.h"
@@ -23,6 +25,10 @@
 #include "RgfxSharedEventPorts.hpp"
 #include "RgfxSubmitGate.hpp"
 #include "RgfxUserClientABI.hpp"
+
+using HeapTextureSizeFn = RvgStatus (*)(const RvgGraphicsDevice *, const uint8_t *, size_t, uint8_t *, size_t);
+static_assert(std::is_same_v<decltype(&rvg_graphics_device_heap_texture_size), HeapTextureSizeFn>);
+static_assert(std::is_same_v<RvgGraphicsScanoutWrittenFn, bool (*)(void *, uint32_t, uint32_t, uint64_t, uint64_t)>);
 
 #define C32(name) printf("pub const %s: u32 = %llu;\n", #name, (unsigned long long)(uint32_t)(name))
 #define C64(name) printf("pub const %s: u64 = %llu;\n", #name, (unsigned long long)(name))
@@ -123,6 +129,7 @@ int main() {
   FIELD(RgfxTextureDescriptor, "options", options); FIELD(RgfxTextureDescriptor, "swizzle", swizzle);
   SIZE(RgfxSizeAndAlign);
   FIELD(RgfxSizeAndAlign, "status", status);
+  FIELD(RgfxSizeAndAlign, "size", size); FIELD(RgfxSizeAndAlign, "align", align);
   SIZE(RgfxHeapTextureSizeAndAlign);
   FIELD(RgfxHeapTextureSizeAndAlign, "desc", desc);
   SIZE(RgfxPipelineReflection);
@@ -253,6 +260,7 @@ int main() {
   C32(RVG_OK); C32(RVG_GUEST_ARCH_ARM64);
   SIZE(RvgGraphicsCallbacks);
   FIELD(RvgGraphicsCallbacks, "ctx", ctx); FIELD(RvgGraphicsCallbacks, "raise_interrupt", raise_interrupt);
+  FIELD(RvgGraphicsCallbacks, "scanout_written", scanout_written);
   SIZE(RvgGraphicsDeviceConfig);
   FIELD(RvgGraphicsDeviceConfig, "callbacks", callbacks); FIELD(RvgGraphicsDeviceConfig, "window", window);
   FIELD(RvgGraphicsDeviceConfig, "memory_map", memory_map);
