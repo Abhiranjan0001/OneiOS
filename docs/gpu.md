@@ -3123,7 +3123,17 @@ For this translator, `oneios-tool` applies the selected patches from
 individually in order. The [Android series](../runtime/ikernel-gpuhost/patches/metal2vulkan-base)
 keeps each local adaptation separate so it can be reviewed or retired when
 upstream covers it. This series replaces the 38 Metal patches in the
-[original iDroid inventory](port-handoff/gpu-patches.md). The other sources still use that lock. Reims
+[original iDroid inventory](port-handoff/gpu-patches.md). The GPU lock stays at iDroid
+`3bf37771` independently of the `c5efe1f5` reference checkout. Verify the Rust ABI after
+preparing sources from the repository root.
+
+```sh
+oneios-tool build ikernel gpu --gpu-parts sources
+REIMS_VGPU_SRC="$PWD/out/ikernel-cache/gpu/src/reims-vgpu" \
+  cargo test --locked --manifest-path runtime/ikernel-gpuhost/Cargo.toml --test wire -- --ignored
+```
+
+If using `IDROID_GPU_SRC`, point `REIMS_VGPU_SRC` at its `reims-vgpu` directory instead. Reims
 0020 carries 64-bit allocation IDs, constructs surface specs through the public
 API and accounts for staging regions.
 

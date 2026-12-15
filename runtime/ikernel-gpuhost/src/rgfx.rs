@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The plain headers of reims-vgpu's `guest/kext/src` that gpu-host.cpp builds (pinned commit in
-//! external/ikernel-oneios/gpu/sources.lock, with iDroid's patches): RgfxContextSlots.hpp, RgfxIdChunks.hpp,
+//! The plain headers of reims-vgpu's `guest/kext/src` that gpu-host.cpp builds (prepared by
+//! `oneios-tool build ikernel gpu --gpu-parts sources`): RgfxContextSlots.hpp, RgfxIdChunks.hpp,
 //! RgfxRegionSpans.hpp, RgfxSubmitGate.hpp, RgfxQueuePublish.hpp, RgfxSharedEventPorts.hpp and RgfxFeatures.hpp's
 //! rgfxQueueFlagsGranted, ported one to one (snake_case names). The wire's structs are bytes here: each field is
 //! read and written at its place and size as `wire.rs` (generated from the headers) gives them.
