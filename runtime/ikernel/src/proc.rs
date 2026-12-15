@@ -3576,9 +3576,9 @@ mod tests {
         std::fs::create_dir_all(base.join("usr/local/lib")).unwrap();
         let root_c = std::ffi::CString::new(base.to_string_lossy().as_bytes()).unwrap();
         path::set_root(&root_c);
-        assert!(!ultra_island_dylib_exists(), "absent dylib must not be injected");
+        assert!(!guest_dylib_exists(kUltraIslandDylibPath), "absent dylib must not be injected");
         std::fs::write(base.join("usr/local/lib/liboneios-ultra-island.dylib"), b"dylib").unwrap();
-        assert!(ultra_island_dylib_exists(), "readable regular dylib in guest root triggers injection");
+        assert!(guest_dylib_exists(kUltraIslandDylibPath), "readable regular dylib in guest root triggers injection");
         std::fs::remove_dir_all(&base).unwrap();
     }
 
