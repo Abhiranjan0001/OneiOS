@@ -723,7 +723,10 @@ invalid dyld cache, it verifies the original staged OS image, restores only
 the firmware cryptex, and checks the result. It leaves `private/var` and
 `disks` alone, keeps replaced firmware in `.ikernel-cryptex-repair/OS`,
 and restores the old layout if the check fails. Allow 10 GiB of free space
-for the cryptex repair.
+for the cryptex repair. A missing /sbin/launchd in an otherwise recognizable
+standard 24B156 installation is restored from the hash-verified staged System
+image. That repair needs 1 GiB free, never overwrites an existing path, and
+rolls back the added file if the full root check still fails.
 
 A custom path, different installed build, unrelated failing check, or previous
 repair backup is not overwritten. Show the exact refusal and keep Hosted XNU

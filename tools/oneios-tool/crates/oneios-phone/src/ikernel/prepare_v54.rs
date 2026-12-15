@@ -3,7 +3,7 @@
 
 mod guest;
 mod repair;
-use repair::{refuse_live_repair, repair_cryptex};
+use repair::{refuse_live_repair, repair_firmware};
 
 use super::{enrich_identity_file, load_sync_identity_profile, sync_native_cellular, Adb};
 use crate::adb::STAGE;
@@ -230,7 +230,7 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                 if !repair {
                     return Err(problem);
                 }
-                repair_cryptex(stage, &lock.0, &kernel, &root, &problem)?;
+                repair_firmware(stage, &lock.0, &kernel, &root, &problem)?;
             }
             if root == stage.join("ikernel-root") && guest::v54(&root)? {
                 let payload = guest::Payload::load(stage)?;

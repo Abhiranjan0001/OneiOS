@@ -365,6 +365,25 @@ pub fn extract_v54_os_cryptex(image: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Extract only the stock System-volume launchd to a private staging directory.
+/// The caller verifies the 24B156 image hash and never extracts into the live root.
+pub fn extract_v54_launchd(image: &Path, dest: &Path) -> Result<()> {
+    let dest = direct_path(dest)?;
+    if fs::read_dir(&dest).map_err(path_err("open", &dest))?.next().is_some() {
+        return Err(errorf!("{}: expected an empty launchd staging directory", dest.display()));
+    }
+    let image = Image::open_plain(&staged_file(image)?)?;
+    let opts = ExtractOptions {
+        filter: Some(Box::new(|_, entries| {
+            entries.into_iter().filter(|entry| entry.name == "launchd" && entry.kind == DT_REG).collect()
+        })),
+        after_write: None,
+    };
+    extract(&image, "/sbin", &dest, opts, None).map_err(|e| e.wrap("extracting launchd"))?;
+    staged_file(&dest.join("launchd"))?;
+    Ok(())
+}
+
 /// Identify the firmware already installed in an ordinary root, independently of the input image.
 pub fn root_build(root: &Path) -> Result<String> {
     let path = staged_file(&root.join("System/Library/CoreServices/SystemVersion.plist"))?;
