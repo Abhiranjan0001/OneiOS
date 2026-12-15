@@ -632,6 +632,12 @@ Host tests and an S24 Ultra log replay passed. The new app screen has not been p
 
 ## 9. oneios-tool in the app (fork branch `app-oneios-tool`, 2026-11-15; not run on the phone yet)
 
+**Performance sharing.** The engine and version in a `telemetry-sessions` preview can be
+null when the end of a large log lacks the boot records. Keep the entry in order and send
+its ID and fingerprint to `report-attest` in performance mode. Check any known preview
+values against the full log's attested metrics and send the metrics bytes unchanged.
+Never fill in a missing engine from the current settings.
+
 **Configuration checks and recovery (host-tested).** The editor correlates
 `conf check` results with the exact draft that produced them. A refused write
 can include a separate `show` reply for the unchanged saved file. The editor

@@ -157,6 +157,9 @@ The [S25 Ultra failure](https://github.com/akshaynexus/OneiOS/issues/299)
 was reproduced at the filesystem boundary. The repair is host-tested only.
 Users who opt in can choose to share eligible retained performance sessions as well as future
 sessions. Each retained run uses its recorded engine and version when available.
+The updated OneOS app keeps the latest session selected when the bounded preview has no engine.
+The runtime can still identify the engine from the full log during attestation. This change
+has JVM test coverage only.
 
 The runtime package:
 
