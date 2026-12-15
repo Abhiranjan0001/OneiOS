@@ -885,6 +885,14 @@ fn link_sockaddr(ifaces: &NetInterfaces, name: &[u8]) -> Option<[u8; 16]> {
 // Keep ifconf and the routing sysctls on the same roster and address encoders.
 // In particular awdl0 has a link address and scoped IPv6, never an IPv4 entry.
 fn encode_interfaces(ifaces: &NetInterfaces, format: InterfaceList) -> Vec<u8> {
+    encode_interfaces_with_baseband(ifaces, format, crate::baseband::is_available)
+}
+
+fn encode_interfaces_with_baseband(
+    ifaces: &NetInterfaces,
+    format: InterfaceList,
+    baseband_available: impl FnOnce() -> bool,
+) -> Vec<u8> {
     let info = ifaces.wifi;
     let cell = ifaces.cell;
     let en0_powered = matches!(format, InterfaceList::Route { en0_powered: true, .. });
@@ -1040,7 +1048,7 @@ fn encode_interfaces(ifaces: &NetInterfaces, format: InterfaceList) -> Vec<u8> {
         info.mask != u32::MAX,
         info.wifi_link_local(),
     );
-    if cell.addr != 0 || crate::baseband::is_available() {
+    if cell.addr != 0 || baseband_available() {
         append_if(
             IFINDEX_CELL as u16,
             b"pdp_ip0",
@@ -2213,10 +2221,31 @@ mod tests {
     }
 
     #[test]
+    fn ifconf_cellular_availability_is_explicit() {
+        let mut ifaces = NetInterfaces::default();
+        let listing = |ifaces: &NetInterfaces, available| {
+            encode_interfaces_with_baseband(ifaces, InterfaceList::Ifconf { capacity: usize::MAX }, || available)
+        };
+        let absent = listing(&ifaces, false);
+        let present = listing(&ifaces, true);
+        assert!(!absent.windows(7).any(|name| name == b"pdp_ip0"));
+        assert!(present.windows(7).any(|name| name == b"pdp_ip0"));
+        assert_eq!(present.len(), absent.len() + 36);
+
+        ifaces.cell.addr = htonl(0xc0000202);
+        let numbered = encode_interfaces_with_baseband(&ifaces, InterfaceList::Ifconf { capacity: usize::MAX }, || {
+            panic!("numbered cellular interface must not query baseband")
+        });
+        assert!(numbered.windows(7).any(|name| name == b"pdp_ip0"));
+    }
+
+    #[test]
     fn ifconf_exposes_only_complete_awdl_records_for_the_live_tap() {
         let mut ifaces = NetInterfaces::default();
         ifaces.wifi.addr = htonl(0xc0000201);
-        let listing = |ifaces: &NetInterfaces, capacity| encode_interfaces(ifaces, InterfaceList::Ifconf { capacity });
+        let listing = |ifaces: &NetInterfaces, capacity| {
+            encode_interfaces_with_baseband(ifaces, InterfaceList::Ifconf { capacity }, || false)
+        };
         let before = listing(&ifaces, usize::MAX);
         assert!(!before.windows(5).any(|name| name == b"awdl0"));
         assert_eq!(link_sockaddr(&ifaces, b"awdl0"), None);
