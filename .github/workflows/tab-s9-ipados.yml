@@ -126,12 +126,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          base=56cc4fbddcc0f62ec0f092b68d629ae4440b7a62
+          base=4e73e445679e63a310d47c9c7334c9d74f8f6326
           [ "$GITHUB_REPOSITORY" = Abhiranjan0001/OneiOS ] || exit 0
           git fetch --depth=1 origin "$base" || exit 0
-          git diff --quiet "$base" HEAD -- userland scripts/ios scripts/setup tools/oneios-tool/Cargo.lock ':!userland/metal/ikernel-patches/**' || exit 0
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16742330590/zip" > "$RUNNER_TEMP/hosted.zip" || exit 0
-          echo "1a1574e2e548dddf4d5d139084a11eed302e1f5894ad8886ae3a5d84060ec71e  $RUNNER_TEMP/hosted.zip" | sha256sum -c -
+          git diff --quiet "$base" HEAD -- userland scripts/ios scripts/setup tools/oneios-tool kernel/pins.sh .github/workflows/metal-plugin.yml ':!userland/metal/ikernel-patches/**' || exit 0
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16885075374/zip" > "$RUNNER_TEMP/hosted.zip" || exit 0
+          echo "097cbc740dbbd1b88d1c329a975fc56584074b9d27bbb24998637b7ab3285955  $RUNNER_TEMP/hosted.zip" | sha256sum -c -
           mkdir -p out/userland
           unzip -q "$RUNNER_TEMP/hosted.zip" -d out/userland
           test "$(cat out/userland/NativeAdrenoMetal.bundle/oneios-target)" = 'iPad17,3 24A446'
@@ -210,7 +210,7 @@ jobs:
     timeout-minutes: 75
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: '0.99.14-tabs9ikernel'
+      VERSION: '0.99.15-tabs9ikernel'
       ONEIOS_TAB_S9_GPU: '1'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
@@ -317,6 +317,9 @@ jobs:
           test -x "$d/bin/prepare-tab-s9-ikernel"
           cmp "$d/kernel/gpuaddon" "$d/kernel/24A446/gpuaddon"
           test -x "$d/bin/ikernel-gpuhost"
+          # A portrait guest must never ship with an unrotated presentation library.
+          grep -aFq ONEIOS_X710_PORTRAIT "$d/bin/xnuhost"
+          grep -aFq ONEIOS_X710_PORTRAIT "$d/lib/libreims_vgpu.so"
           test -x "$d/bin/oneios-audio"
           test -x "$d/lib/guest/TabS9Services.bundle/iDroidAudio.driver/iDroidAudio"
           test -x "$d/lib/guest/TabS9Services.bundle/ISP.mediacapture"

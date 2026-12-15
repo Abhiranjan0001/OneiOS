@@ -1,0 +1,18 @@
+diff --git a/crates/reims-vgpu/src/graphics/sink.rs b/crates/reims-vgpu/src/graphics/sink.rs
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -1909,5 +1909,13 @@
+             Some(Converter {
+                 positions: buffer(&STRIP_POSITIONS)?,
+-                coordinates: buffer(&STRIP_COORDINATES)?,
++                // The X710 digitizer and UIKit use a portrait surface. The physical
++                // KMS strip is BL, TL, BR, TR. Sample guest (1-y, x) exactly once.
++                coordinates: if cfg!(target_os = "android")
++                    && std::env::var("ONEIOS_X710_PORTRAIT").as_deref() == Ok("1")
++                {
++                    buffer(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0])?
++                } else {
++                    buffer(&STRIP_COORDINATES)?
++                },
+                 pipelines,
+             })

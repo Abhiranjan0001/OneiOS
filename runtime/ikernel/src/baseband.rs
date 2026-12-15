@@ -750,7 +750,13 @@ pub fn sync_mobilegestalt_cache_in_root(
     let (id_len, id_mt) = file_stamp(&root.join("System/Library/Caches/idroid/identity"));
     // Runtime display overrides change without changing registry.bin. Keep
     // the original marker for every other model and refresh J820 once.
-    let profile = if j820 { "v1;j820-pad-2752-2x-r0" } else { "v1" };
+    let profile = if j820 {
+        let width = crate::iokit::g_panel_width.load(Ordering::Relaxed);
+        let height = crate::iokit::g_panel_height.load(Ordering::Relaxed);
+        format!("v2;j820-pad-2752-2x-r0-{width}x{height}")
+    } else {
+        String::from("v1")
+    };
     let fp = format!(
         "{profile};bb={};chipset={};chipid={:#x};compat={};class={};reg={}:{};id={}:{}\n",
         u8::from(baseband_available),

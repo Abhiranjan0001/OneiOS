@@ -304,6 +304,17 @@ pub fn main(config: &Config) -> i32 {
     let panel = Panel { width, height, hz };
     let host_root = if config.host_root.is_empty() { "/" } else { &config.host_root };
     let model = host_read(&config.host_props, &config.host_root).ok().map(|facts| facts.model).unwrap_or_default();
+    let layout = PanelLayout::new(&model, panel, s.gpu_host().is_some());
+    let panel = layout.guest;
+    if layout.turned() {
+        logi!(
+            "ikernel: X710 guest {}x{} portrait, KMS {}x{}, scanout 270, native digitizers",
+            panel.width,
+            panel.height,
+            layout.scanout.width,
+            layout.scanout.height
+        );
+    }
     let ultra = [
         ("SM-X710", "Galaxy Tab S9 Wi-Fi"),
         ("SM-S928", "Galaxy S24 Ultra"),
@@ -378,8 +389,8 @@ pub fn main(config: &Config) -> i32 {
         bt_sim: config.bluetooth == crate::config::Bluetooth::Sim,
         bt_disabled: config.bluetooth == crate::config::Bluetooth::Virtual,
         pen_enabled: config.pen == crate::config::Pen::Auto,
-        touch_rotate: config.touch_rotate.degrees(),
-        pen_rotate: config.pen_rotate.degrees(),
+        touch_rotate: if layout.turned() { 0 } else { config.touch_rotate.degrees() },
+        pen_rotate: if layout.turned() { Some(0) } else { config.pen_rotate.degrees() },
         pen_mirror: config.pen_mirror,
         panel_width: panel.width,
         panel_height: panel.height,
@@ -400,7 +411,7 @@ pub fn main(config: &Config) -> i32 {
     let usb_mux = super::usb_mux::start(config);
     let b = bridge.clone();
     let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |e| b.on_event(e));
-    let code = run_children(config, &policy, &signals, panel, on_event, &bridge, sapd.is_some());
+    let code = run_children(config, &policy, &signals, layout, on_event, &bridge, sapd.is_some());
     drop(usb_mux);
     bridge.stop();
     if let Some(link) = control.as_mut() {
@@ -472,11 +483,32 @@ fn gpu_running(pid: libc::pid_t, failed: bool) -> bool {
     false
 }
 
+// The digitizer's absolute axes and the iPad's natural orientation are portrait.
+// Keep the physical KMS mode independent from the dimensions advertised to UIKit.
+#[derive(Clone, Copy)]
+struct PanelLayout {
+    scanout: Panel,
+    guest: Panel,
+}
+impl PanelLayout {
+    fn new(model: &str, scanout: Panel, gpu: bool) -> Self {
+        let guest = if gpu && model == "SM-X710" && (scanout.width, scanout.height) == (2560, 1600) {
+            Panel { width: scanout.height, height: scanout.width, ..scanout }
+        } else {
+            scanout
+        };
+        Self { scanout, guest }
+    }
+    fn turned(self) -> bool {
+        self.guest != self.scanout
+    }
+}
+
 fn run_children(
     config: &Config,
     policy: &Policy,
     signals: &std::os::fd::OwnedFd,
-    panel: Panel,
+    layout: PanelLayout,
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
     bridge: &Bridge,
     sapd: bool,
@@ -489,10 +521,11 @@ fn run_children(
     let mut gpu_pid: Option<libc::pid_t> = None;
     if let Some(path) = s.gpu_host() {
         let gpu_driver = s.gpu_driver();
-        let argv = gpu_host_argv(path, panel, gpu_driver);
-        let gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
+        let argv = gpu_host_argv(path, layout.scanout, gpu_driver);
+        let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
             std::path::Path::new(d).is_dir()
         });
+        set_env_var(&mut gpu_env, "ONEIOS_X710_PORTRAIT", if layout.turned() { "1" } else { "0" });
         logi!("ikernel: gpu host: {}", argv.join(" "));
         // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
         // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).
@@ -522,7 +555,7 @@ fn run_children(
             }
         }
     }
-    let argv = options::argv(s, panel);
+    let argv = options::argv(s, layout.guest);
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref());
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
@@ -575,6 +608,18 @@ fn run_children(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x710_turns_only_the_guest_frame() {
+        let p = Panel { width: 2560, height: 1600, hz: 60 };
+        let l = PanelLayout::new("SM-X710", p, true);
+        assert!(l.turned());
+        assert_eq!(l.scanout, p);
+        assert_eq!(l.guest, Panel { width: 1600, height: 2560, hz: 60 });
+        assert!(!PanelLayout::new("SM-S928B", p, true).turned());
+        assert!(!PanelLayout::new("SM-X710", p, false).turned());
+        assert!(!PanelLayout::new("SM-X710", l.guest, true).turned());
+    }
 
     #[test]
     fn baseband_explicit_disable_wins_over_debug_environment() {

@@ -291,6 +291,7 @@ struct MotionProcessor {
     tablet_orientation: bool,
     orientation: OrientationTracker,
     orientation_gen: u64,
+    delivered_orientation: bool,
     fusion: DeviceMotionFusion,
 }
 
@@ -326,7 +327,14 @@ impl MotionProcessor {
         let pending_orient = if !want_orient {
             None
         } else if self.tablet_orientation {
-            self.orientation.tablet_pending(accel_ios, now_ns)
+            let next = self.orientation.tablet_pending(accel_ios, now_ns);
+            // A flat cold boot has no in-plane heading. Seed the native sensor
+            // frame with the top edge at the left, then report actual gravity.
+            if !self.delivered_orientation && next == Some(5) {
+                Some(3)
+            } else {
+                next
+            }
         } else {
             self.orientation.pending(accel_ios)
         };
@@ -348,6 +356,7 @@ impl MotionProcessor {
             let ok = panel.send(&frame[..len]);
             if ok {
                 if let Some(o) = pending_orient {
+                    self.delivered_orientation = true;
                     self.orientation.commit(o);
                     logi!("ikernel: sensors: orientation -> {} ({})", o, orientation_name(o));
                 }
@@ -579,6 +588,28 @@ mod tests {
         tracker.commit(5);
         let lift_right = accel_to_ios_g([-STANDARD_GRAVITY * 0.6, 0.0, STANDARD_GRAVITY * 0.8]);
         assert_eq!(tracker.pending(lift_right), Some(4), "lifting from face-up snaps immediately");
+    }
+
+    #[test]
+    fn x710_initial_flat_posture_is_seeded_once_only_after_delivery() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let panel = Panel::new(1, Box::new(|_, _| {}), Box::new(|_, _| {}));
+        let rates = Rates::default();
+        rates.set(Sensor::Orientation, 1);
+        let mut proc = MotionProcessor { tablet_orientation: true, ..Default::default() };
+        let flat = motion_with_accel([0.0, 0.0, STANDARD_GRAVITY]);
+        assert!(!proc.handle(&flat, &rates, 1, &panel));
+        assert!(!proc.delivered_orientation);
+        panel.connect(l.local_addr().unwrap());
+        let (_server, _) = l.accept().unwrap();
+        assert!(proc.handle(&flat, &rates, 2, &panel));
+        assert_eq!(proc.orientation.held, 3);
+        assert!(proc.handle(&flat, &rates, 10_000_000, &panel));
+        assert!(proc.handle(&flat, &rates, 170_000_000, &panel));
+        assert_eq!(proc.orientation.held, 5);
+        proc.orientation.reset();
+        assert!(proc.handle(&flat, &rates, 180_000_000, &panel));
+        assert_eq!(proc.orientation.held, 5);
     }
 
     #[test]

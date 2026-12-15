@@ -135,6 +135,16 @@ The return log shows whether the watcher saw the request, stopped xnuhost, and r
 
 Keep the hosted image staged for the app preflight. Native mode uses its own root and DRM takeover. The [0.99.7 build](https://github.com/Abhiranjan0001/OneiOS/commit/56cc4fbd) reached SpringBoard on the SM-X710 with Reims presentation and an in-place volume-key return. Audio, Safari and Home Screen rendering had problems. Back up the tablet first. Android takeover is preselected on SM-X710. XNU allows you to uncheck it. Native iKernel always uses takeover and needs the prepared root before switching.
 
+### Display and widget test on 0.99.15-tabs9ikernel
+
+The [0.99.14 build](https://github.com/Abhiranjan0001/OneiOS/actions/runs/49546220873) presented 7,283 frames successfully on X710 while the reported widget layout and wallpaper preview were wrong. The session recorded 15 GPU queue delays above 33 ms and one chronod breakpoint before the first swap. A clean return to Android followed the stop request.
+
+The [native launcher](../runtime/xnuhost/src/ikernel_host/run.rs) gives the GPU-backed X710 guest a 1600×2560 portrait panel at 2x. Touch and pen stay in portrait coordinates. The [Reims sampling pass](../runtime/ikernel-gpuhost/patches/reims-vgpu/0016-x710-portrait-scanout.patch) turns the frame once for 2560×1600 KMS. A flat start initially selects landscape left before reporting the actual flat position. The [widget startup wait](../runtime/ikernel/src/proc.rs) is limited to the first launch and expires after 18 seconds. No widget layout, wallpaper or account data is reset.
+
+Use the matching APK and runtime on the existing root. Check for X710 guest 1600x2560 and chronod startup in the session log. Check Home and Customize when flat, in portrait and in both landscape orientations. Tap all corners and compare the S Pen tip with its hover position. Return to One UI using the hardware controls if touch is displaced. Restore the previous runtime as a unit if necessary.
+
+The App Store termination remains under investigation. The next log records a bounded number of socket results when the guest reads them. No URL or account data is requested. Camera shader translation, audio startup and frame pacing still need device testing.
+
 ### Recording and catalog test on 0.99.14-tabs9ikernel
 
 The 0.99.12 hardware log confirmed the J820 scale and MobileGestalt refresh. The user still observed visual problems. The session had 22 queue-to-host delays above 33 ms and five display waits above 50 ms. Both failed presentations were logged after the stop request. Avoid using the successful presentation count as a measure of smoothness.

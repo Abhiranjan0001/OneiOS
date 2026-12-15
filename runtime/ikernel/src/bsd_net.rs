@@ -2763,7 +2763,7 @@ fn connect_socket(fd: c_int, dst: &mut Address, web_quic: bool) -> Sys {
     } else if result.err == 0 && G_HAS_SOCKET_FLOWS.load(Ordering::Relaxed) {
         necp_socket_path(fd, SocketCheck::Connected);
     }
-    crate::proc::catalog_connect(dst.storage.ss_family as c_int, result.err);
+    crate::proc::catalog_connect(fd, dst.storage.ss_family as c_int, result.err);
     if result.err == 0 || result.err == d::EINPROGRESS_ {
         kevent::socket_connecting(fd);
     } else {
@@ -3733,6 +3733,9 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                 } else if value != 0 {
                     value = d::err(value);
                 }
+            }
+            if level == SOL_SOCKET && opt == SO_ERROR {
+                crate::proc::catalog_socket_result(fd, value);
             }
             // Network.framework checks SO_ERROR and IP_OUT_IF after a
             // nonblocking connect. SO_ERROR is consumed only by the guest.

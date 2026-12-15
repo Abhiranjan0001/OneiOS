@@ -332,8 +332,24 @@ fn catalog_program(path: &[u8]) -> Option<&'static CStr> {
     }
 }
 static CATALOG_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+static CATALOG_RESULTS: AtomicU32 = AtomicU32::new(0);
 static CATALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
-pub(crate) fn catalog_connect(family: c_int, err: c_int) {
+// Observe only the status already consumed by the guest. Reading SO_ERROR
+// again would clear the pending error before Network.framework can see it.
+pub(crate) fn catalog_socket_result(fd: c_int, error: c_int) {
+    if !CATALOG_ACTIVE.load(Ordering::Relaxed) || CATALOG_ATTEMPTS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if CATALOG_RESULTS.fetch_add(1, Ordering::Relaxed) >= 16 {
+        return;
+    }
+    // SAFETY: exec_image publishes the path before starting guest threads.
+    if let Some(label) = catalog_program(cbuf(unsafe { &*crate::g_exe_path.get() }).to_bytes()) {
+        logf!("ikernel: catalog %s fd=%d guest SO_ERROR Darwin errno=%d", label.as_ptr(), fd, error);
+    }
+}
+
+pub(crate) fn catalog_connect(fd: c_int, family: c_int, err: c_int) {
     if !CATALOG_ACTIVE.load(Ordering::Relaxed) || !matches!(family, libc::AF_INET | libc::AF_INET6) {
         return;
     }
@@ -345,9 +361,10 @@ pub(crate) fn catalog_connect(family: c_int, err: c_int) {
     let path = cbuf(unsafe { &*crate::g_exe_path.get() }).to_bytes();
     if let Some(label) = catalog_program(path) {
         logf!(
-            "ikernel: catalog %s connect #%u IPv%d initial Darwin errno=%d",
+            "ikernel: catalog %s connect #%u fd=%d IPv%d initial Darwin errno=%d",
             label.as_ptr(),
             attempt.wrapping_add(1),
+            fd,
             if family == libc::AF_INET { 4i32 } else { 6i32 },
             err
         );
@@ -1057,11 +1074,11 @@ pub(crate) fn backboard_swaps_started() {
 
 fn wait_for_backboard(path: &CStr) {
     let Some(index) = display_client_index(path) else { return };
-    if g_self.load(Ordering::Relaxed) == 0
-        || !identity::phone()
-        || identity::get().os_build() != c"24B156"
-        || !gpu::present()
-    {
+    // J820 24A446: chronod trapped about two seconds before the first swap.
+    // Use the existing one-shot deadline only for the observed tablet client.
+    let supported = (identity::phone() && identity::get().os_build() == c"24B156")
+        || (DISPLAY_CLIENTS[index].name == c"chronod" && tablet_runtime());
+    if g_self.load(Ordering::Relaxed) == 0 || !supported || !gpu::present() {
         return;
     }
     // SAFETY: init_first allocated the process table before this child forked.
@@ -1130,6 +1147,7 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
     let catalog = catalog_program(path_cstr.to_bytes()).filter(|_| tablet_runtime());
     CATALOG_ACTIVE.store(catalog.is_some(), Ordering::Relaxed);
     CATALOG_ATTEMPTS.store(0, Ordering::Relaxed);
+    CATALOG_RESULTS.store(0, Ordering::Relaxed);
     if let Some(label) = catalog {
         logf!("ikernel: catalog %s start", label.as_ptr());
     }
