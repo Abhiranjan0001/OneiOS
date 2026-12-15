@@ -14,11 +14,12 @@ pub(super) fn start() {
         // 100 ms of memory stalls in two seconds. The 2 s window also works
         // without CAP_SYS_RESOURCE. Each trigger is scoped to its open fd.
         psi.write_all(b"some 100000 2000000\0")?;
+        let mut meminfo = std::fs::File::open("/proc/meminfo")?;
         std::thread::Builder::new().name("gpu-reclaim".into()).spawn(move || {
             use std::os::fd::AsFd;
             super::say("memory pressure: PSI reclaim armed");
             while let Ok(()) = wait(psi.as_fd()) {
-                if !std::fs::read_to_string("/proc/meminfo").is_ok_and(|info| low_memory(&info)) {
+                if !sample_pressure(&mut meminfo).unwrap_or(false) {
                     continue;
                 }
                 // Android malloc.h, API 28. Only release free allocator pages,
@@ -40,6 +41,25 @@ pub(super) fn start() {
     if let Err(error) = result {
         super::say(&format!("memory pressure: PSI reclaim unavailable ({error})"));
     }
+}
+
+// Keep the descriptor across notifications and read into the worker's stack.
+// Allocating a fresh String can fail precisely when we need to reclaim memory.
+fn sample_pressure(info: &mut (impl io::Read + io::Seek)) -> io::Result<bool> {
+    info.rewind()?;
+    let mut buf = [0; 4096];
+    let mut used = 0;
+    while used < buf.len() {
+        match info.read(&mut buf[used..]) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    // Both fields are near the start of meminfo. Ignore a partial last line.
+    let Some(end) = buf[..used].iter().rposition(|&b| b == b'\n') else { return Ok(false) };
+    Ok(std::str::from_utf8(&buf[..end]).is_ok_and(low_memory))
 }
 
 fn wait(fd: BorrowedFd<'_>) -> io::Result<()> {
@@ -74,6 +94,16 @@ fn low_memory(info: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_sample_rewinds_and_ignores_partial_fields() {
+        let mut file = io::Cursor::new(*b"MemTotal: 1000 kB\nMemAvailable: 119 kB\n");
+        assert!(sample_pressure(&mut file).unwrap());
+        *file.get_mut() = *b"MemTotal: 1000 kB\nMemAvailable: 120 kB\n";
+        assert!(!sample_pressure(&mut file).unwrap());
+        let mut partial = io::Cursor::new(b"MemTotal: 1000 kB\nMemAvailable: 119 kB");
+        assert!(!sample_pressure(&mut partial).unwrap());
+    }
 
     #[test]
     fn validates_headroom_after_pressure_notification() {

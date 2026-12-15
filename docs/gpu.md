@@ -35,6 +35,21 @@ exhaust memory. Repeat the Flocon wallpaper launch and lock/wake test with
 the extension enabled. Compare scanout, private RSS, allocation failures
 and return to One UI. See the [phone checks and rollback](port-handoff/s26-compile.md).
 
+**Native iKernel memory reclaim.** The S25 Ultra running 0.1.91 in
+[#324](https://github.com/akshaynexus/OneiOS/issues/324) reported failed
+graphics pipeline creation, `mmap` and `mprotect` errors and failed allocations
+as small as 1,224 bytes before GPU host signal 6. That build predates the
+Android GPU host's memory pressure worker. The worker now opens
+`/proc/meminfo` once and rereads its first 4 KiB into a stack buffer on
+each PSI notification. This keeps the headroom check independent of heap
+allocation. Missing or incomplete fields skip the purge. Without permission
+to arm PSI, Turnip's independent compile-time reclaim remains available.
+
+The worker change passed host tests and an Android compile check only.
+On the S25 Ultra, verify `memory pressure: PSI reclaim armed`, repeat the
+Settings launch and close, and check for continued successful presents
+without allocation failures. This change has not been shown to resolve #324.
+
 The separate [native power controls](port-handoff/ikernel-power.md) use guest
 display activity and thread QoS to release Android GPU and CPU boosts.
 These changes were host-tested separately from the graphics library boot.
