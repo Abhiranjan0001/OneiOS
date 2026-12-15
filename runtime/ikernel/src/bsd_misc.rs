@@ -414,6 +414,9 @@ fn fileport_makeport(fd: c_int, name_out: u64) -> Sys {
     if name_out == 0 {
         return Sys::fail(d::EFAULT_);
     }
+    if kevent::is_kqueue(fd) {
+        return Sys::fail(d::EINVAL_);
+    }
     let (name, key) = ipc::fileport_create();
     // Snapshot local aliases before the round trip. The source fd may be
     // closed and reused by the time the keeper acknowledges the transfer.

@@ -158,9 +158,10 @@ impl Knote {
 struct Kq {
     used: bool,
     workq: bool,
-    fd: c_int, // the eventfd that stands for this kqueue in the fd table
+    fd: c_int,        // the eventfd that stands for this kqueue in the fd table
+    active_refs: u32, // calls that can still refer to this slot after dropping g_lock
     seq: AtomicU32,
-    waiters: AtomicU32,
+    waiters: u32,
     knote_head: u16, // 1-based head of knotes attached to this Kq (0 = empty)
     wl_id: u64,      // workloops: the dynamic kqueue id (libdispatch's wlh)
     servicing: bool, // a workloop thread owns it
@@ -177,8 +178,9 @@ impl Kq {
         used: false,
         workq: false,
         fd: 0,
+        active_refs: 0,
         seq: AtomicU32::new(0),
-        waiters: AtomicU32::new(0),
+        waiters: 0,
         knote_head: 0,
         wl_id: 0,
         servicing: false,
@@ -228,6 +230,7 @@ struct State {
     knote_end: c_int,
     free_knote_hint: c_int,
     kqs: [Kq; kMaxKqs],
+    queue_fds: Vec<(c_int, c_int)>, // (descriptor, queue), including all dup aliases
     kq_end: c_int,
     /// Open-addressed map from workloop id (wl_id != 0) to kq index + 1 (0 = empty, -1 = tombstone).
     wl_hash: [i32; kWlHash],
@@ -258,6 +261,7 @@ static g_state: Global<State> = Global::new(State {
     knote_end: 0,
     free_knote_hint: 0,
     kqs: [Kq::ZERO; kMaxKqs],
+    queue_fds: Vec::new(),
     kq_end: 0,
     wl_hash: [0; kWlHash],
     wl_tombstones: 0,
@@ -505,7 +509,7 @@ fn signal_kq(kq: c_int) {
         return; // activate() asks for the right kind of workqueue thread
     }
     q.seq.fetch_add(1, Ordering::Release);
-    if q.waiters.load(Ordering::Relaxed) > 0 {
+    if q.waiters > 0 {
         queue_wake(&q.seq, true);
     }
     let one: u64 = 1;
@@ -1226,6 +1230,19 @@ fn drop_knote(i: c_int) {
     detach_knote(i);
 }
 
+// Called with g_lock held. Registration and delivery may release the lock for IPC.
+// The last close can disarm a busy knote, but only its user can finish the drop.
+fn finish_busy(i: c_int) {
+    kn(i).busy = false;
+    if kn(i).used && kn(i).dying {
+        drop_knote(i);
+    }
+    if st().busy_waiters > 0 {
+        g_busy_seq.fetch_add(1, Ordering::Release);
+        queue_wake(&g_busy_seq, true);
+    }
+}
+
 /// Flight recorder: the last events delivered and changes applied in this process.
 #[derive(Clone, Copy)]
 struct Rec {
@@ -1342,15 +1359,16 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
             EVFILT_MACHPORT => {
                 let cookie = next_watch_token(i);
                 kn(i).watch_token = cookie;
+                kn(i).busy = true;
                 temp_unlock();
                 ipc::set_ready_hook(c.ident as u32, port_ready, cookie);
                 g_lock.lock();
-                if !mach_watch_is_live(i, cookie) {
-                    // A racing EV_DELETE may have cleared the watch before it was installed.
-                    temp_unlock();
-                    ipc::clear_ready_hook(c.ident as u32, cookie);
-                    g_lock.lock();
-                    return 0;
+                finish_busy(i);
+                if kqp(kq).fd == CLOSED_KQ {
+                    return d::EBADF_;
+                }
+                if mach_watch_is_live(i, cookie) && kn(i).enabled && kn(i).active {
+                    activate(i);
                 }
             }
             EVFILT_TIMER => timer_set(i, timer),
@@ -1790,30 +1808,85 @@ fn collect(
         // must not be delivered twice or deleted under it.
         k.busy = true;
         let got = produce(i, &mut out[n as usize], data_top.as_deref_mut(), data_bottom, stack_data);
-        kn(i).busy = false;
-        if st().busy_waiters > 0 {
-            g_busy_seq.fetch_add(1, Ordering::Release);
-            queue_wake(&g_busy_seq, true);
-        }
         if got {
             kn(i).delivered = kn(i).delivered.wrapping_add(1);
             record(b'E', kq, &out[n as usize], 0);
             n += 1;
         }
+        finish_busy(i);
     }
     n
 }
 
 fn kq_from_fd(fd: c_int) -> c_int {
-    if fd < 0 {
-        return -1;
+    st().queue_fds.iter().find_map(|&(alias, q)| (alias == fd).then_some(q)).unwrap_or(-1)
+}
+
+pub fn is_kqueue(fd: c_int) -> bool {
+    kev_hold!();
+    kq_from_fd(fd) >= 0
+}
+
+// Workqueues and workloops use -1. A closed queue can be reused only after every
+// waiter and any registration/delivery that temporarily dropped g_lock are gone.
+const CLOSED_KQ: c_int = -2;
+
+fn put_queue(kq: c_int) {
+    let q = kqp(kq);
+    q.active_refs -= 1;
+    if q.fd == CLOSED_KQ && q.active_refs == 0 {
+        debug_assert_eq!(q.knote_head, 0);
+        debug_assert_eq!(q.waiters, 0);
+        q.used = false;
     }
-    for i in 0..st().kq_end {
-        if kqp(i).used && kqp(i).fd == fd {
-            return i;
+}
+
+fn retire_knote(i: c_int) {
+    if !kn(i).busy {
+        drop_knote(i);
+        return;
+    }
+    let k = kn(i);
+    k.enabled = false;
+    k.active = false;
+    k.dying = true;
+    if k.edge_fd >= 0 {
+        unwatch_edge(i);
+    }
+    if kn(i).in_epoll {
+        kn(i).in_epoll = false;
+        update_epoll(kn(i).kev.ident as c_int);
+    }
+}
+
+fn release_queue_fd(fd: c_int) {
+    let fds = &mut st().queue_fds;
+    let Some(index) = fds.iter().position(|&(alias, _)| alias == fd) else { return };
+    let (_, kq) = fds.swap_remove(index);
+    if kqp(kq).fd != fd {
+        return;
+    }
+    if let Some(&(other, _)) = st().queue_fds.iter().find(|&&(_, q)| q == kq) {
+        kqp(kq).fd = other;
+        return;
+    }
+    kqp(kq).fd = CLOSED_KQ;
+    kqp(kq).active_refs += 1;
+    // Stop collectors before dropping the lock for the first Mach unregister.
+    signal_kq(kq);
+    let mut cur = kqp(kq).knote_head;
+    while cur != 0 {
+        let i = cur as c_int - 1;
+        cur = kn(i).kq_next;
+        if !kn(i).dying {
+            let unlocks = !kn(i).busy && kn(i).kev.filter == EVFILT_MACHPORT;
+            retire_knote(i);
+            if unlocks {
+                cur = kqp(kq).knote_head;
+            }
         }
     }
-    -1
+    put_queue(kq);
 }
 
 fn workq_kq() -> c_int {
@@ -1826,7 +1899,7 @@ fn workq_kq() -> c_int {
                 q.workq = true;
                 q.fd = -1;
                 q.knote_head = 0;
-                q.waiters.store(0, Ordering::Relaxed);
+                q.waiters = 0;
                 s.workq_kq = i;
                 if i >= s.kq_end {
                     s.kq_end = i + 1;
@@ -1949,7 +2022,7 @@ fn find_workloop(id: u64, create: bool) -> c_int {
             q.workq = false;
             q.fd = -1;
             q.knote_head = 0;
-            q.waiters.store(0, Ordering::Relaxed);
+            q.waiters = 0;
             q.wl_id = id;
             q.servicing = false;
             q.servicer = 0;
@@ -2294,10 +2367,16 @@ pub fn socket_waiting(fd: c_int) {
 }
 
 pub fn socket_duplicated(from: c_int, to: c_int) {
-    if from == to {
+    if from < 0 || to < 0 || from == to {
         return;
     }
     kev_hold!();
+    // dup2 in a SETEXEC spawn can replace the target without an earlier fd_closed.
+    release_queue_fd(to);
+    let queue = kq_from_fd(from);
+    if queue >= 0 {
+        st().queue_fds.push((to, queue));
+    }
     forget_socket(to);
     // A nonblocking connect is already out of the waiting set before it has a peer.
     set_sock_connecting(to, connect_started(from));
@@ -2386,6 +2465,7 @@ pub fn socket_ready(fd: c_int) {
 
 pub fn socket_gone(fd: c_int) {
     kev_hold!();
+    release_queue_fd(fd);
     set_sock_connecting(fd, false);
     forget_socket(fd);
 }
@@ -2451,37 +2531,18 @@ pub fn fd_closed(fd: c_int) -> c_int {
             break;
         }
     }
-    // A later socket may reuse this kqueue's fd. Don't signal the socket or
-    // close it in a forked child. -1 is reserved for workloops and workqueues.
-    let queue = kq_from_fd(fd);
-    if queue >= 0 {
-        kqp(queue).fd = -2;
-    }
+    release_queue_fd(fd);
     set_sock_connecting(fd, false);
     forget_socket(fd);
     for i in 0..st().knote_end {
         let k = kn(i);
-        if queue >= 0 && k.used && k.kq == queue && k.edge_fd >= 0 {
-            drop_knote(i);
-            continue;
-        }
         if !k.used || k.dying || k.kev.ident != fd as u64 {
             continue;
         }
         if k.kev.filter != EVFILT_READ && k.kev.filter != EVFILT_WRITE && k.kev.filter != EVFILT_SOCK {
             continue;
         }
-        if k.busy {
-            k.enabled = false;
-            k.active = false;
-            k.dying = true;
-            if k.in_epoll {
-                k.in_epoll = false;
-                update_epoll(fd);
-            }
-        } else {
-            drop_knote(i);
-        }
+        retire_knote(i);
     }
     0
 }
@@ -2515,20 +2576,21 @@ pub fn reset_after_fork() {
     s.timer_next = u64::MAX;
     s.knote_end = 0;
     s.free_knote_hint = 0;
+    for (fd, _) in s.queue_fds.drain(..) {
+        // SAFETY: these are the inherited eventfds, including duplicates.
+        unsafe { libc::close(fd) };
+    }
     for i in 0..s.kq_end as usize {
         let q = &mut s.kqs[i];
         if !q.used {
             continue;
         }
-        if q.fd >= 0 {
-            // SAFETY: the kqueue's own eventfd.
-            unsafe { libc::close(q.fd) };
-        }
+        q.active_refs = 0;
         q.used = false;
         q.workq = false;
         q.fd = -1;
         q.knote_head = 0;
-        q.waiters.store(0, Ordering::Relaxed);
+        q.waiters = 0;
         q.wl_id = 0;
         q.servicing = false;
         q.servicer = 0;
@@ -2584,7 +2646,8 @@ pub fn kqueue_create() -> Sys {
         q.workq = false;
         q.fd = fd;
         q.knote_head = 0;
-        q.waiters.store(0, Ordering::Relaxed);
+        q.waiters = 0;
+        st().queue_fds.push((fd, i));
         if i >= st().kq_end {
             st().kq_end = i + 1;
         }
@@ -2701,7 +2764,11 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
         if kq < 0 {
             return Sys::fail(d::EBADF_);
         }
+        kqp(kq).active_refs += 1;
         for i in 0..nchanges {
+            if kqp(kq).fd == CLOSED_KQ {
+                break;
+            }
             let ch = load(a[1] + i as u64 * stride(which) as u64, which);
             let err = apply(kq, &ch);
             if (err != 0 || (ch.flags & EV_RECEIPT) != 0) && out < nevents {
@@ -2714,9 +2781,11 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
                 ilog!(kMissing, "kevent change ident %llu filter %d: errno %d", ch.ident, ch.filter as c_int, err);
             }
         }
-    }
-    if out != 0 || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) != 0 || kqp(kq).workq {
-        return Sys::ok(out as u64);
+        let closed = kqp(kq).fd == CLOSED_KQ;
+        if closed || out != 0 || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) != 0 || kqp(kq).workq {
+            put_queue(kq);
+            return if closed && out == 0 { Sys::fail(d::EBADF_) } else { Sys::ok(out as u64) };
+        }
     }
 
     // Wait for events.
@@ -2748,19 +2817,33 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
         data_top = a[5] + avail;
     }
     let mut evs = [Kev::ZERO; 64];
+    let mut waiting = false;
     loop {
-        let mut seq = 0u32;
+        let mut wait = None;
         let n;
-        let mut will_wait = false;
         {
             kev_hold!();
+            if waiting {
+                kqp(kq).waiters -= 1;
+            }
+            if kqp(kq).fd == CLOSED_KQ {
+                put_queue(kq);
+                return Sys::fail(d::EBADF_);
+            }
             let max = if nevents < 64 { nevents } else { 64 };
             let top = if data_top != 0 { Some(&mut data_top) } else { None };
             n = collect(kq, &mut evs, max, top, data_bottom, flags & KEVENT_FLAG_STACK_DATA != 0, -1);
+            // collect can drop g_lock to receive a Mach message.
+            if n == 0 && kqp(kq).fd == CLOSED_KQ {
+                put_queue(kq);
+                return Sys::fail(d::EBADF_);
+            }
             if n == 0 && timeout_ns != 0 {
-                seq = kqp(kq).seq.load(Ordering::Relaxed);
-                kqp(kq).waiters.fetch_add(1, Ordering::Relaxed);
-                will_wait = true;
+                let q = kqp(kq);
+                wait = Some((q.seq.as_ptr(), q.seq.load(Ordering::Relaxed)));
+                q.waiters += 1;
+            } else {
+                put_queue(kq);
             }
         }
         if n > 0 {
@@ -2774,9 +2857,7 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
             }
             return Sys::ok(n as u64);
         }
-        if !will_wait {
-            return Sys::ok(0);
-        }
+        let Some((word, seq)) = wait else { return Sys::ok(0) };
         let rel;
         let mut tp: *const libc::timespec = ptr::null();
         if timeout_ns > 0 {
@@ -2785,15 +2866,18 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
             unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
             let left = (deadline.tv_sec - now.tv_sec) as i64 * 1000000000 + (deadline.tv_nsec - now.tv_nsec) as i64;
             if left <= 0 {
-                kqp(kq).waiters.fetch_sub(1, Ordering::Relaxed);
-                return Sys::ok(0);
+                kev_hold!();
+                kqp(kq).waiters -= 1;
+                let closed = kqp(kq).fd == CLOSED_KQ;
+                put_queue(kq);
+                return if closed { Sys::fail(d::EBADF_) } else { Sys::ok(0) };
             }
             rel =
                 libc::timespec { tv_sec: (left / 1000000000) as libc::time_t, tv_nsec: (left % 1000000000) as c_long };
             tp = &rel;
         }
-        futex_call(kqp(kq).seq.as_ptr().cast(), FUTEX_WAIT_PRIVATE, seq as c_int, tp);
-        kqp(kq).waiters.fetch_sub(1, Ordering::Relaxed);
+        futex_call(word.cast(), FUTEX_WAIT_PRIVATE, seq as c_int, tp);
+        waiting = true;
     }
 }
 
@@ -3191,6 +3275,151 @@ mod tests {
             return false;
         }
         true
+    }
+
+    #[test]
+    fn kqueue_churn_releases_user_timer_and_descriptor_watches() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        test_ensure_epoll();
+        let (rx, _tx) = std::os::unix::net::UnixStream::pair().unwrap();
+        use std::os::fd::AsRawFd;
+        let changes = [
+            Kev { ident: 1, filter: EVFILT_USER, flags: EV_ADD | EV_RECEIPT, ..Kev::ZERO },
+            Kev { ident: 2, filter: EVFILT_TIMER, data: 5000, flags: EV_ADD | EV_RECEIPT, ..Kev::ZERO },
+            Kev { ident: rx.as_raw_fd() as u64, filter: EVFILT_READ, flags: EV_ADD | EV_RECEIPT, ..Kev::ZERO },
+        ];
+        for _ in 0..6000 {
+            let queue = kqueue_create();
+            assert_eq!(queue.err, 0);
+            let fd = queue.v0 as c_int;
+            let mut receipts = [Kev::ZERO; 3];
+            assert_eq!(kevent_call(fd, &changes, &mut receipts, 0), Sys::ok(3));
+            assert!(receipts.iter().all(|r| r.flags == EV_ERROR && r.data == 0));
+            assert_eq!(fd_closed(fd), 0);
+            unsafe { libc::close(fd) };
+        }
+        kev_hold!();
+        assert!(st().timers.iter().all(|w| *w == 0));
+        assert!(st().knotes.iter().all(|k| !k.used));
+        assert!(st().kqs.iter().all(|q| !q.used));
+    }
+
+    #[test]
+    fn kqueue_alias_survives_close_until_last_alias_wakes_all_waiters() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        test_ensure_epoll();
+        let queue = kqueue_create();
+        assert_eq!(queue.err, 0);
+        let fd = queue.v0 as c_int;
+        let alias = unsafe { libc::dup(fd) };
+        assert!(alias >= 0);
+        socket_duplicated(fd, alias);
+        let add = Kev { ident: 1, filter: EVFILT_USER, flags: EV_ADD | EV_CLEAR, ..Kev::ZERO };
+        assert_eq!(kevent_call(fd, &[add], &mut [], 0), Sys::ok(0));
+        assert_eq!(fd_closed(fd), 0);
+        unsafe { libc::close(fd) };
+        // A trigger and delete under the same lock signal the eventfd and leave no
+        // pending events. Once poll returns, this kevent already holds its queue.
+        let start_waiter = || {
+            let waiter = std::thread::spawn(move || {
+                let trigger = Kev { flags: 0, fflags: NOTE_TRIGGER, ..add };
+                let delete = Kev { flags: EV_DELETE, ..add };
+                kevent_call(alias, &[trigger, delete], &mut [Kev::ZERO], 2000)
+            });
+            let mut pfd = libc::pollfd { fd: alias, events: libc::POLLIN, revents: 0 };
+            assert_eq!(unsafe { libc::poll(&mut pfd, 1, 1000) }, 1);
+            let mut count = 0u64;
+            assert_eq!(unsafe { libc::read(alias, (&raw mut count).cast(), 8) }, 8);
+            waiter
+        };
+        let first = start_waiter();
+        assert_eq!(kevent_call(alias, &[add], &mut [], 0), Sys::ok(0));
+        let second = start_waiter();
+        assert_eq!(fd_closed(alias), 0);
+        unsafe { libc::close(alias) };
+        let next = kqueue_create();
+        assert_eq!(next.err, 0);
+        assert_eq!(first.join().unwrap(), Sys::fail(d::EBADF_));
+        assert_eq!(second.join().unwrap(), Sys::fail(d::EBADF_));
+        assert_eq!(kevent_call(next.v0 as c_int, &[], &mut [Kev::ZERO], 0), Sys::ok(0));
+        assert_eq!(fd_closed(next.v0 as c_int), 0);
+        unsafe { libc::close(next.v0 as c_int) };
+    }
+
+    #[test]
+    fn kqueue_replacement_and_child_reset_close_only_own_aliases() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        // Model the one surviving thread after fork. No inherited helpers
+        // should be running while reset_after_fork rebuilds g_lock.
+        st().threads_started = true;
+        let first = kqueue_create();
+        let second = kqueue_create();
+        assert_eq!((first.err, second.err), (0, 0));
+        let (fd, other) = (first.v0 as c_int, second.v0 as c_int);
+        let alias = unsafe { libc::dup(fd) };
+        assert!(alias >= 0);
+        socket_duplicated(fd, alias);
+        assert!(is_kqueue(alias));
+        let unrelated = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK) };
+        assert!(unrelated >= 0);
+        assert_eq!(unsafe { libc::dup2(unrelated, fd) }, fd);
+        socket_gone(fd);
+        assert!(!is_kqueue(fd));
+        assert_eq!(unsafe { libc::dup2(alias, other) }, other);
+        socket_duplicated(alias, other);
+        assert!(is_kqueue(other));
+        assert_eq!(st().kqs.iter().filter(|q| q.used).count(), 1);
+        reset_after_fork();
+        assert!(st().queue_fds.is_empty());
+        unsafe {
+            assert_eq!(libc::fcntl(alias, libc::F_GETFD), -1);
+            assert_eq!(libc::fcntl(other, libc::F_GETFD), -1);
+            assert!(libc::fcntl(fd, libc::F_GETFD) >= 0);
+            libc::close(fd);
+            libc::close(unrelated);
+        }
+    }
+
+    #[test]
+    fn closing_one_queue_preserves_other_mach_watch() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        test_ensure_epoll();
+        let first = kqueue_create();
+        let second = kqueue_create();
+        assert_eq!((first.err, second.err), (0, 0));
+        let (fd, other) = (first.v0 as c_int, second.v0 as c_int);
+        let port = ipc::port_allocate(1);
+        let mut buf = [0u32; 32];
+        let watch = Kev {
+            filter: EVFILT_MACHPORT,
+            ident: port as u64,
+            flags: EV_ADD | EV_DISPATCH,
+            fflags: MACH_RCV_MSG,
+            ext: [buf.as_mut_ptr() as u64, size_of_val(&buf) as u64, 0, 0],
+            ..Kev::ZERO
+        };
+        assert_eq!(kevent_call(fd, &[watch], &mut [], 0), Sys::ok(0));
+        assert_eq!(kevent_call(other, &[watch], &mut [], 0), Sys::ok(0));
+        assert_eq!(fd_closed(fd), 0);
+        unsafe { libc::close(fd) };
+        let mut message = [0u8; 24];
+        message[20..].copy_from_slice(&100u32.to_ne_bytes());
+        assert_eq!(ipc::kernel_send(port, 20, &message, 0), 0);
+        assert_eq!(kevent_call(other, &[], &mut [Kev::ZERO], 500), Sys::ok(1));
+        assert_eq!(buf[5], 100);
+        assert_eq!(fd_closed(other), 0);
+        unsafe { libc::close(other) };
     }
 
     #[test]
