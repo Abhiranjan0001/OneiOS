@@ -3176,3 +3176,20 @@ native KGSL watchdog skips redundant `touch_wake` writes when both input
 and scanout were seen within 25 ms. It still checks the thermal floor at
 the existing cadence. Gaps in either stream restore the usual wake policy.
 This change was host-tested after boot G.
+
+### Native transition measurements
+
+For touch slot zero with benchmark tracking IDs 31000 through 31063,
+xnuhost logs the sequence index and monotonic SYN_REPORT time in
+microseconds after successfully forwarding a new contact. Ordinary
+coordinates are omitted. The thermal worker reports existing case and
+SoC readings at most once every five seconds with a monotonic millisecond
+timestamp. Sampling, cap decisions and recovery remain unchanged.
+
+On the S24 Ultra with a staged GPU driver, the GPU child uses the private
+session data directory as its home when the inherited Android home is
+missing, is the filesystem root or disappeared behind the stage bind.
+Reims can then reuse `$HOME/.cache/reims-vgpu-rt`. Turnip also gets
+`XDG_CACHE_HOME` at `$HOME/.cache` unless explicitly
+set. An existing accessible home takes precedence. The guest and other
+children keep their original environments.

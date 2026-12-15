@@ -4,72 +4,33 @@ Date: Tue, 15 Dec 2026 13:03:00 +0530
 Subject: [PATCH] Fetch RGB8 two-plane colors from the live render target
 
 WidgetRenderer uses framebuffer fetch on format 542. Both supported
-RGB8 code formats render to an RGBA32Float image until the plane store.
+RGB8 code formats render to an RGBA16Float image until the plane store.
 Fetch that image in place or through the existing feedback-loop slot.
 Keep ordinary plane sampling and unsupported formats unchanged.
 
 ---
-diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
---- a/crates/metal2vulkan-runtime/src/arrays.rs
-+++ b/crates/metal2vulkan-runtime/src/arrays.rs
-@@ -906,7 +906,7 @@
-     /// first where it is not yet ([`Arrays::plane_set_made`]); without, where it displaced and set
-     /// 2 is made, it writes that element null. The
-     /// descriptor-slot gauge rises where no object held the index. Its owner word, which
--    /// [`Arrays::vacate_texture`] and [`Arrays::place_shadow`] take.
-+    /// [`Arrays::vacate_texture`] and [`Arrays::place_second`] take.
-     ///
-     /// Err: [`Refusal::IndicesNotGranted`]; [`Error::Vulkan`] where set 2 cannot be made.
-     ///
-@@ -1083,25 +1083,21 @@
-         lock(&self.grants).owns(IndexClass::Texture, index, owner)
-     }
-
--    /// Writes the second element of the texture of `owner` at `index` with `view`, its view of its
--    /// image's shadow, in the shadow's home layout, shader-read-only, where the texture still owns
--    /// the index: a draw reads an attachment through it on a device without the attachment
--    /// feedback loop (`crate::shadow`). A displaced texture writes nothing: the element is its
--    /// displacer's, which wrote it null.
-+    /// Place a shadow or a two-plane render target at the owning texture's second
-+    /// element. A displaced texture must leave the new owner's element intact.
-     ///
-     /// # Safety
-     ///
--    /// The set was made with the second elements, and `view` is live and of the device, of an
--    /// image in that layout whenever work uses it, until the texture's elements are vacated.
--    pub(crate) unsafe fn place_shadow(
-+    /// The set has second elements. The view in `second` belongs to this device and stays live,
-+    /// in the specified layout whenever sampled, until the texture's elements are vacated.
-+    pub(crate) unsafe fn place_second(
-         &self,
-         device: &ash::Device,
-         (index, owner): (u32, Owner),
--        view: vk::ImageView,
-+        second: Sampled,
-     ) {
-         let grants = lock(&self.grants);
-         if grants.owns(IndexClass::Texture, index, owner) {
--            let second = (view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-             // SAFETY: the caller's contract; the texture owns the index, and the lock is held.
-             unsafe { self.write_second(device, index, second) };
-         }
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 8b4bf23..e2de827 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -5080,8 +5095,10 @@
-             // element reads (or its alpha in red, which the read moves to alpha, or `BGR10_XR` /
+@@ -5651,8 +5651,14 @@ impl RenderCommandEncoder {
              // `RGB10A8_2P_XR10`'s identity-ordered 10-bit UNORM codes, with `RGB10A8_2P_XR10`'s
              // alpha plane read from its own input attachment).
+             // A supported tile image can also supply the value without a layout change.
 -            let held = target.texture.emulation();
 -            let pf = target.texture.descriptor().pixel_format;
-+            // Fetch the live colour from the RGBA32Float attachment before it is stored to the planes.
-+            let texture = target.ycbcr.as_ref().map_or(&target.texture, |y| &y.rt);
++            // RGB8 two-plane fetches read the live RGBA16Float backing before its store.
++            let texture = target
++                .ycbcr
++                .as_ref()
++                .and_then(|y| y.floats.as_ref())
++                .unwrap_or(&target.texture);
 +            let held = texture.emulation();
 +            let pf = texture.descriptor().pixel_format;
              let in_place_emulation =
                  matches!(held, FormatEmulation::Direct | FormatEmulation::AlphaInRed)
                      || (held == FormatEmulation::ExtendedRangeUnorm
-@@ -5101,9 +5118,9 @@
+@@ -5672,9 +5678,9 @@ impl RenderCommandEncoder {
                  found.in_place.colors.push(color);
                  continue;
              }
@@ -81,12 +42,12 @@ diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vu
              let planes = (self.pass.planes.iter())
                  .filter(|p| p.texture.hazard_id() == hazard)
                  .count();
-@@ -5117,10 +5134,10 @@
+@@ -5688,10 +5694,10 @@ impl RenderCommandEncoder {
              };
              let readable = shaped
                  && target.stand_in.is_none()
 -                && target.ycbcr.is_none()
-+                && (target.ycbcr.is_none() || texture.looped())
++                && (target.ycbcr.is_none() || target.texture.ycbcr_loop(texture))
                  && texture.attachment_reads()
                  && texture.base() == [a.level, a.layer]
 -                && texture.second_resource_id().index != 0
@@ -94,68 +55,44 @@ diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vu
                  && (self.pass.targets())
                      .filter(|t| t.texture.hazard_id() == hazard)
                      .count()
-@@ -5953,8 +5962,15 @@
-                         .load_op(load_op)
-                         .store_op(vk::AttachmentStoreOp::STORE),
-                 ];
--                // SAFETY: outside any render pass; `y.rt` is at home (`SHADER_READ_ONLY_OPTIMAL`)
--                // after `back`, and both planes are kept by `building` until retirement.
-+                // The store shares the immutable descriptor used for framebuffer fetch.
-+                // Match its feedback layout even on passes that never fetched a colour.
-+                if y.rt.looped() {
+@@ -6580,10 +6586,10 @@ impl RenderCommandEncoder {
+                     false => vk::AttachmentLoadOp::LOAD,
+                 };
+                 let moved = || (y.planes.iter()).filter(|a| a.home == shader);
+-                let into: Vec<_> = moved()
++                let mut into: Vec<_> = moved()
+                     .map(|a| layout_barrier(a.image, crate::pass::range(a), shader, attachment))
+                     .collect();
+-                let back: Vec<_> = moved()
++                let mut back: Vec<_> = moved()
+                     .map(|a| layout_barrier(a.image, crate::pass::range(a), attachment, shader))
+                     .collect();
+                 let planes = y.planes.each_ref().map(|a| {
+@@ -6593,10 +6599,15 @@ impl RenderCommandEncoder {
+                         .load_op(load)
+                         .store_op(vk::AttachmentStoreOp::STORE)
+                 });
+-                // SAFETY: the command buffer records outside any rendering and keeps the texture,
+-                // its planes and its image of floats until it retires; the image is at home,
+-                // shader-read-only, the layout of its element, and each plane in the layout its
+-                // attachment names once the barrier moved it.
++                // The store shares the immutable descriptor used for framebuffer fetch,
++                // including on passes that never fetched a colour.
++                if y.floats.as_ref().is_some_and(|f| t.texture.ycbcr_loop(f)) {
 +                    let home = t.attachment.home;
-+                    to_att.push(layout_barrier(t.attachment.image, sub, home, looped));
-+                    to_home.push(layout_barrier(t.attachment.image, sub, looped, home));
++                    into.push(t.barrier(home, looped));
++                    back.push(t.barrier(looped, home));
 +                }
-+                // SAFETY: outside any render pass, the store reads the backing in its
-+                // descriptor layout and building keeps both planes until retirement.
++                // SAFETY: the backing is in its descriptor layout after the barrier,
++                // and the command buffer keeps it and the planes until retirement.
                  unsafe {
-                     if !to_att.is_empty() {
+                     if !into.is_empty() {
                          device.cmd_pipeline_barrier2(
-diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
---- a/crates/metal2vulkan-runtime/src/texture.rs
-+++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -6180,10 +6180,17 @@
-             .imaged()
-             .sampled
-             .expect("SHADER_READ RGBA32Float backing target has sampled view");
--        // SAFETY: set 1 holds `SAMPLED_ELEMENTS = 2 * TEXTURES`; `luma_at` is owned above; `rt` is
--        // kept in `planes.render_target` until `self` drops and vacates `luma_at` with
--        // `second = true`; `rt` is in `SHADER_READ_ONLY_OPTIMAL` whenever `StoreRgb84442p` reads it.
--        unsafe { core.arrays.place_shadow(&core.device, luma_at, rt_view) };
-+        let layout = if rt.looped() {
-+            vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
-+        } else {
-+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-+        };
-+        // SAFETY: the planes keep this view until the second slot is vacated.
-+        // Both fetching draws and the plane store read it in this layout.
-+        unsafe {
-+            core.arrays
-+                .place_second(&core.device, luma_at, (rt_view, layout))
-+        };
-         *guard = Some(rt.clone());
-         Ok(Some((rt, planes.plane.clone(), rt_index)))
-     }
-@@ -7209,7 +7216,13 @@
-             // SAFETY: the set has the second elements (the device reads attachments); the view
-             // lives until the texture's elements are vacated, and the shadow is at home,
-             // shader-read-only, whenever work reads it.
--            unsafe { (core.arrays).place_shadow(&core.device, index, made) };
-+            unsafe {
-+                core.arrays.place_second(
-+                    &core.device,
-+                    index,
-+                    (made, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
-+                )
-+            };
-         }
-         Ok(Some(shadow))
-     }
 diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index 2902d52..f70dbd3 100644
 --- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-@@ -39,6 +39,50 @@
+@@ -41,6 +41,50 @@ mod on_device {
      #[cfg(not(unix))]
      const HANDLES: [ExportHandle; 1] = [OPAQUE];
 
@@ -206,22 +143,74 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulka
      /// `colored_vertex` with `fragment` of the owned fixture `engine/<fixture>.ll`, into one
      /// colour attachment of `format`; `None` where `llvm-as` is missing.
      fn fetching(
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 5723273..072d420 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -7031,9 +7031,8 @@ impl Texture {
+     /// the first pass that renders the texture and kept for its life: an `RGBA16Float` texture of
+     /// the runtime's of the texture's size, its 16-bit floats the pass's values as Metal's tile
+     /// holds them (`metal::format::FormatEmulation::YCbCrRendered`), whose sampled view becomes
+-    /// the texture's second element, which the texture's placement left null or its view through
+-    /// the feedback loop; a two-plane RGB attachment is read through neither
+-    /// (`DrawKind::AttachmentRead`, `DrawKind::FetchedAttachment`).
++    /// the texture's second element. RGB8 code targets use that same descriptor for
++    /// framebuffer fetch and the plane store.
+     ///
+     /// Err: [`Gap::YCbCrPlanes`] of [`YCbCrPlanesGap::RenderTarget`] for a texture without one
+     /// ([`ycbcr_target`](Self::ycbcr_target) answers `None`), and where the image has no sampled
+@@ -7065,11 +7064,14 @@ impl Texture {
+         let view = (image.sampled).ok_or_else(gap)?;
+         let core = &self.inner.core;
+         if let Some(at) = self.inner.index {
+-            // SAFETY: set 1 holds every index's second element; the view is of the image the
+-            // texture keeps until its index is vacated with its second element (its drop), at
+-            // home whenever work reads it there; the element is written where the texture still
+-            // owns the index.
+-            unsafe { (core.arrays).place_shadow(&core.device, at, (view, image.home)) };
++            let layout = if self.ycbcr_loop(&texture) {
++                vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
++            } else {
++                image.home
++            };
++            // SAFETY: the texture retains the view until it vacates the second element.
++            // Fetch and store both read the backing in this layout.
++            unsafe { (core.arrays).place_shadow(&core.device, at, (view, layout)) };
+         }
+         core.counters.rise(Gauge::YCbCrFloatImages);
+         core.counters
+@@ -7078,6 +7080,14 @@ impl Texture {
+         Ok(texture)
+     }
+
++    /// The two code formats can fetch the backing through the feedback loop.
++    pub(crate) fn ycbcr_loop(&self, floats: &Texture) -> bool {
++        matches!(
++            self.descriptor().pixel_format,
++            PixelFormat::RGB84442P | PixelFormat::RGB84202P
++        ) && floats.looped()
++    }
++
+     /// Whether it still owns the index it was made at: its elements of set 1 and set 2 are its
+     /// own, not those of a texture made at the index later.
+     pub(crate) fn owns_index(&self) -> bool {
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index 054c1dd..423d6b9 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-@@ -202,8 +202,9 @@
+@@ -202,8 +202,9 @@ use crate::vk;
  /// identity domains' form), each such attachment
  /// checked as an input attachment of it is: the pipeline has it, its view holds Metal's channels
  /// or the UNORM codes of a `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10` attachment's bits, which
 -/// the stage decodes (`lower::fragment::color`; no rotated or two-plane YCbCr format, nor an
 -/// extended-range one held raw, whose texels the view does not hold as Metal's), and its format's
 +/// the stage decodes (`lower::fragment::color`). The two RGB8 code formats read the live
-+/// RGBA32Float target before its store. Other two-plane, rotated and raw extended-range
++/// RGBA16Float target before its store. Other two-plane, rotated and raw extended-range
 +/// formats have no matching view. The format's
  /// numeric class is the one the stage reads, else Metal's pipeline error.
  fn textured_fetches(r: &RenderLinkInputs, fs: Option<&StageInterface>) -> Result<bool, Error> {
      let mut any = false;
-@@ -226,7 +227,11 @@
+@@ -226,7 +227,11 @@ fn textured_fetches(r: &RenderLinkInputs, fs: Option<&StageInterface>) -> Result
              return Err(refused.at_attachment(Attachment::Color(color)).into());
          }
          if metal::format::rotated_channels(pf)

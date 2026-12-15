@@ -10,6 +10,7 @@
 //! image back to its queue with a release fence.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -405,6 +406,51 @@ impl Commits {
     }
 }
 
+/// Commit times on the link reader's own stack. Collect the timestamps
+/// already supplied by KMS, without a new clock read or a per-frame log.
+struct CommitTrace {
+    us: [u64; 128],
+    len: usize,
+}
+
+impl CommitTrace {
+    fn new() -> Self {
+        Self { us: [0; 128], len: 0 }
+    }
+
+    fn record(&mut self, ns: u64, say: impl Fn(&str)) {
+        if ns == 0 {
+            return; // mailbox discard
+        }
+        let us = ns / 1000;
+        if self.len != 0 && us < self.us[self.len - 1] {
+            self.flush(&say);
+        }
+        self.us[self.len] = us;
+        self.len += 1;
+        if self.len == self.us.len() || us - self.us[0] >= 1_000_000 {
+            self.flush(say);
+        }
+    }
+
+    fn flush(&mut self, say: impl Fn(&str)) {
+        if self.len == 0 {
+            return;
+        }
+        // Absolute first stamp per batch. Subtract after converting so that
+        // rounding never accumulates and gaps between batches are recoverable.
+        let mut line = String::with_capacity(48 + self.len * 7);
+        write!(line, "the scanout: KMS us {}", self.us[0]).unwrap();
+        let mut separator = " +";
+        for pair in self.us[..self.len].windows(2) {
+            write!(line, "{separator}{}", pair[1] - pair[0]).unwrap();
+            separator = ",";
+        }
+        say(&line);
+        self.len = 0;
+    }
+}
+
 struct Held {
     sample: Option<Box<changes::Sample>>,
     buffer: u64,
@@ -685,21 +731,12 @@ impl Scanout {
             return Presented::Dropped;
         };
         let mut ok = true;
-        if !s.sent.contains(&layout.id) {
+        let first = !s.sent.contains(&layout.id);
+        if first {
             let p = layout.buffer_packet();
             ok = send_packet(sock, &p, dmabuf);
             if ok {
                 s.sent.insert(layout.id);
-                (self.say)(&format!(
-                    "the scanout: buffer {:#x} {}x{} stride {} offset {} fourcc {:#x} modifier {:#x}",
-                    layout.id,
-                    layout.width,
-                    layout.height,
-                    layout.stride,
-                    layout.offset,
-                    layout.fourcc,
-                    layout.modifier
-                ));
             }
         }
         s.seq = s.seq.wrapping_add(1).max(1);
@@ -720,15 +757,13 @@ impl Scanout {
             image.release(acquire.map_or(-1, into_raw));
             return Presented::Dropped;
         }
-        // The fence was xnuhost's from the send on (SCM_RIGHTS duplicated it); this copy closes here.
-        drop(acquire);
         let sample = s.compare.as_ref().and_then(|tx| changes::Sample::capture(*layout, dmabuf, tx));
         s.held.insert(seq, Held { buffer: layout.id, image, sample });
         s.frames += 1;
         let now = Instant::now();
         let since = *s.since.get_or_insert(now);
-        let t = now.duration_since(since).as_secs_f64();
-        if t >= 1.0 {
+        let elapsed = now.duration_since(since);
+        let summary = if elapsed >= Duration::from_secs(1) {
             let (frames, presented, released, dropped, waited, held) =
                 (s.frames, s.presented, s.released, s.dropped, s.waited, s.held.len());
             let c = s.commits.take_window();
@@ -738,8 +773,22 @@ impl Scanout {
             s.released = 0;
             s.dropped = 0;
             s.waited = 0;
-            // Log formatting and writes must not hold up the release thread.
-            drop(s);
+            Some((frames, presented, released, dropped, waited, held, c))
+        } else {
+            None
+        };
+        // SCM_RIGHTS duplicated the fence. Keep close(2) and all formatting
+        // outside the release thread's lock, even for a new swapchain.
+        drop(s);
+        drop(acquire);
+        if first {
+            (self.say)(&format!(
+                "the scanout: buffer {:#x} {}x{} stride {} offset {} fourcc {:#x} modifier {:#x}",
+                layout.id, layout.width, layout.height, layout.stride, layout.offset, layout.fourcc, layout.modifier
+            ));
+        }
+        if let Some((frames, presented, released, dropped, waited, held, c)) = summary {
+            let t = elapsed.as_secs_f64();
             (self.say)(&format!(
                 "the scanout: {frames} frames to the panel in {t:.2} s ({presented} presents asked, {released} released, {dropped} dropped, {waited} waits for release, {held} held) commits: {} intervals, {} ns, {} >12.5ms, {} >20ms, {} max-us, {} unshown",
                 c.intervals, c.elapsed, c.over_12_5, c.over_20, c.longest.div_ceil(1000), c.unshown
@@ -764,6 +813,7 @@ impl Scanout {
     /// The link's thread: READY and RELEASED, to the link's end.
     fn link_loop(self: Arc<Self>, sock: Arc<OwnedFd>, generation: u64) {
         let mut why = "closed";
+        let mut trace = CommitTrace::new();
         loop {
             let Some((p, fence)) = recv_release_packet(sock.as_raw_fd()) else { break };
             let with_fence = p.magic == RELEASED && p.flags == RELEASE_FENCE;
@@ -783,12 +833,9 @@ impl Scanout {
             }
             if p.magic == READY {
                 let showing = p.flags & SHOWING != 0;
-                if showing != s.showing {
+                let changed = showing != s.showing;
+                if changed {
                     s.commits.last = 0;
-                    (self.say)(&format!(
-                        "the scanout: xnuhost {}",
-                        if showing { "shows it" } else { "has the panel off" }
-                    ));
                 }
                 s.showing = showing;
                 s.hdr_caps = p.flags & (PQ | HLG);
@@ -799,12 +846,22 @@ impl Scanout {
                     s.refresh_mhz = p.refresh_mhz;
                 }
                 self.image_released.notify_all();
+                drop(s);
+                if changed {
+                    trace.flush(self.say);
+                    (self.say)(if showing {
+                        "the scanout: xnuhost shows it"
+                    } else {
+                        "the scanout: xnuhost has the panel off"
+                    });
+                }
                 continue;
             }
             match s.held.remove(&p.seq) {
                 Some(held) if held.buffer == p.buffer || p.buffer == 0 => {
                     s.released += 1;
-                    if s.showing {
+                    let showing = s.showing;
+                    if showing {
                         s.commits.record(p.time_ns);
                     }
                     // READY handles power/HDR waits. Only a full ring had slot waiters.
@@ -816,6 +873,9 @@ impl Scanout {
                         sample.offer(p.seq, held.image, fence);
                     } else {
                         held.image.release(fence.map_or(-1, into_raw));
+                    }
+                    if showing {
+                        trace.record(p.time_ns, self.say);
                     }
                 }
                 Some(held) => {
@@ -845,6 +905,7 @@ impl Scanout {
         for (_, h) in held {
             h.image.release(-1);
         }
+        trace.flush(self.say);
     }
 }
 
@@ -860,6 +921,42 @@ fn into_raw(fd: OwnedFd) -> RawFd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_preserves_commit_times_across_gaps_discards_and_reordering() {
+        let lines = std::cell::RefCell::new(Vec::new());
+        let say = |s: &str| lines.borrow_mut().push(s.to_owned());
+        let mut trace = CommitTrace::new();
+        trace.flush(say);
+        for ns in [1_000_000_600, 1_008_333_933, 0, 1_016_667_266, 4_000_000_000, 5_000_000_000, 4_500_000_000] {
+            trace.record(ns, say);
+        }
+        trace.flush(say);
+        assert_eq!(
+            lines.into_inner(),
+            [
+                "the scanout: KMS us 1000000 +8333,8334,2983333",
+                "the scanout: KMS us 5000000",
+                "the scanout: KMS us 4500000",
+            ]
+        );
+    }
+
+    #[test]
+    fn trace_capacity_flushes_without_losing_stamps_or_truncating_a_line() {
+        let lines = std::cell::RefCell::new(Vec::new());
+        let say = |s: &str| lines.borrow_mut().push(s.to_owned());
+        let mut trace = CommitTrace::new();
+        for n in 1..=129 {
+            trace.record(4_000_000 * n, say);
+        }
+        trace.flush(say);
+        let lines = lines.into_inner();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].len() < 1900);
+        assert_eq!(lines[0].split_once(" +").unwrap().1.split(',').count(), 127);
+        assert_eq!(lines[1], "the scanout: KMS us 516000");
+    }
 
     #[test]
     fn commit_spacing_preserves_boundary_gaps_and_excludes_mailbox_drops() {

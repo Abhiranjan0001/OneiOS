@@ -1,5 +1,7 @@
 # iDroid GPU patch inventory
 
+The list records the original lock. Native OneiOS builds replace the Metal row and its 38 patches with [a8ff25327](https://github.com/steelbrain/metal2vulkan/commit/a8ff253277bad736023ab2a0365fe148d4fb28c9) and the [Android runtime port](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base). See [GPU](../gpu.md) for the retained overlays.
+
 The pins and series below are from iDroid commit [3bf37771](https://github.com/tiann/iDroid/blob/3bf37771725bf09e4e95c1e4a2e5e5575ac6e889/gpu/sources.lock) (58 patches total: 20 `reims-vgpu`, 38 `metal2vulkan`; no `libadrenotools` or `mesa` patches in `gpu/patches/`). File paths are relative to each upstream root. Line counts give insertions and deletions summed across each patch using Git numstat.
 
 | Upstream | Source URL | Commit |

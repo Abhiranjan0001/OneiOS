@@ -312,12 +312,21 @@ impl Shared {
 
     fn worker(&self) {
         let mut run = lock(&self.run);
+        let mut last_sample = 0;
         while !run.quit {
             run = self.wake.wait_timeout(run, self.poll).unwrap_or_else(PoisonError::into_inner).0;
             if run.quit {
                 break;
             }
             self.step(&mut run);
+            // Preserve the existing readings between 30 s host summaries for
+            // short motion tests. No extra sensor reads, even on listener wakes.
+            let sample_ms = monotonic_ms();
+            if sample_ms.saturating_sub(last_sample) >= u64::from(POLL_MS) {
+                last_sample = sample_ms;
+                let raw = &run.now.raw;
+                br_info!("thermal: sample-ms {} case {} soc {}", sample_ms, deci_text(raw.skin), deci_text(raw.soc));
+            }
             self.load_tick(&mut run);
             let now = monotonic_ms();
             // The dwell (`cap_dwell_ms`): the cap the session runs under. A raise, and every cap when the dwell is

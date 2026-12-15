@@ -3040,3 +3040,83 @@ input and scanout while keeping thermal checks. The benchmark now reports
 host injection delays and accepts `--step` to vary direction changes at
 a fixed input frequency. These follow-ups passed 248 supervisor and 57
 phone CLI host tests. They have not been booted on the phone.
+
+### Drag distance and short transitions
+
+The S24 Ultra boot of [735e4095](https://github.com/akshaynexus/OneiOS/commit/735e4095726fa2f78d0e2e5e2521354e5c5170a4)
+used the updated KGSL wake logic. Local motion-h2 and motion-h3 each
+injected 1,800 moves in 15 seconds at 120 Hz with no host slots missed.
+Step 18 produced 117.74 KMS FPS with seven intervals over 20 ms. Guest
+peaks of 43–49 ms occurred in five one-second windows. Step 54 produced
+104.48 FPS with 33 intervals over 20 ms and 111 coalesced swaps. The last
+ten backboardd reports averaged 497 and 732 ms of GPU execution respectively.
+The case rose from 34.0 to 35.6 °C and then 37.4 °C. These runs cannot
+isolate drag direction from page content or GPU pressure.
+
+The later transition benchmark uses compact [KMS timestamps](../runtime/ikernel-gpuhost/PROTOCOL.md)
+and touch events on the same monotonic clock to score each opening and
+closing independently. Fence closing and first-buffer logging happen
+outside the scanout mutex. For the commands and guest verification see
+[Building OneiOS](building.md).
+
+### Native Android GPU port, 15 December 2026
+
+The iKernel GPU build pins [Metal2Vulkan a8ff25327](https://github.com/steelbrain/metal2vulkan/commit/a8ff253277bad736023ab2a0365fe148d4fb28c9).
+The [Android compatibility patch](../runtime/ikernel-gpuhost/patches/metal2vulkan-base)
+ports the remaining [iDroid work](https://github.com/tiann/iDroid/tree/4bab87218827e9e350e56895a2470362c061c0e1/gpu/patches/metal2vulkan)
+to upstream descriptor batching and render-pass caching. It replaces the 38 Metal
+patches in the older iDroid lock. The other sources still use that lock. Reims
+0020 carries 64-bit allocation IDs, constructs surface specs through the public
+API and accounts for staging regions.
+
+The native overlays omit 0010 (workgroup size validation now supplied by the
+Android port) and 0011 ([upstream YCbCr coefficients](https://github.com/steelbrain/metal2vulkan/commit/7a58baa37)).
+Upstream also supplies the framebuffer cache, volatile image semantics,
+second-plane descriptor handling and dynamic feedback feature negotiation.
+Keep the dynamic raster-order flag, layout transitions before feedback reads,
+ordering after clears and cross-pixel reads, and live two-plane fetches.
+The separate legacy and rt bridge pins are unchanged. Roll back the native
+pin, Android port and matching overlays together.
+
+Before the update, motion-i on the S24 Ultra recorded 60.00/57.08 KMS FPS
+opening/closing Control Center at 850 ms spacing. The thermal check stopped
+the run after four pairs at 38.9 °C case and 96.2 °C SoC. The six alternating
+Clock and Settings pairs averaged 63.06/81.39 FPS launching/returning.
+SpringBoard reversed all five observed Control Center openings, including
+the earlier 1100 ms trial. A layout round trip alone cannot establish a
+completed animation. Check the guest presentation state and the 600 ms
+gesture windows separately.
+
+The first updated build (motion-j) reached the S24 Ultra's
+`first flip committed` with acquisition and release fences. Two spaced
+Control Center openings reached `presented` after 1.59 and 1.50 s. All
+six rapid opens were interrupted. Rapid opening/closing averaged
+56.11/25.28 KMS FPS. One second of backboardd delivery included 946 ms
+of GPU work, with up to 114 coalesced swaps in a framebuffer report.
+The first Clock launch had a 289 ms gap. SwapEnd later reported a 545 ms
+gap while the GPU executed just 28 ms of backboardd work over 1.3 s.
+A warm app run stopped at 39.6 °C case and 95.4 °C SoC.
+
+The follow-up retains the global dependency for cross-pixel sampling
+and marks the local dependency after each draw on a feedback attachment.
+A same-pixel sample then orders earlier colour writes by region.
+Native overlay 0016 limits the **estimated** time batched into one
+submission to 4 ms instead of 16 ms. A long command buffer still runs
+whole. See [the booter](booter.md) for the GPU cache fallback.
+
+On the follow-up S24 Ultra boot (motion-k, guest 24B156) the first
+content flip had acquire and release fences. The first three app pairs
+averaged 32.22/13.33 KMS FPS (launch/Home), with a 344.896 ms launch gap
+and a 515.210 ms Home gap. Two later pairs averaged 45.00/82.50 FPS.
+Guest layouts confirm four complete round trips and the last Settings
+launch. The final return was absent from the captured guest log.
+
+At 2000 ms spacing both Control Center openings reached presented and
+both dismissals completed (58.33/59.17 KMS FPS). At 850 ms both opens
+were interrupted (80.83/46.67 FPS). The thermal guard stopped after two
+pairs at 40.2 °C case and 95.7 °C SoC. The case later reached 41.0 °C.
+Temperatures, launch order and run lengths differed across boots. These
+samples do not establish a speedup, visual correctness of the top blur
+region, shader cache reuse across boots or sustained 120 FPS.
+The updated build passed 320 Metal runtime tests, 249 supervisor tests,
+218 phone-tool tests and 10 GPU build tests. No tagged release was made.

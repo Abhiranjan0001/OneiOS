@@ -11,10 +11,10 @@ Keep explicit black clears, Load, partial renders and guest targets.
 
 ---
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index bad60d2..6a70263 100644
+index 243b2a4..bd9d884 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -1426,6 +1426,23 @@ impl Pass {
+@@ -1697,6 +1697,23 @@ impl Pass {
              pass.area[axis] = area;
              pass.reach[axis] = area.next_multiple_of(REACH).min(level[axis]);
          }
@@ -35,14 +35,14 @@ index bad60d2..6a70263 100644
 +                }
 +            }
 +        }
-         pass.positions = crate::positions::check(
-             core.sample_locations.as_ref(),
-             &d.sample_positions,
+         pass.render_area = vk::Rect2D {
+             offset: vk::Offset2D { x: 0, y: 0 },
+             extent: vk::Extent2D {
 diff --git a/crates/metal2vulkan-runtime/src/tests/present.rs b/crates/metal2vulkan-runtime/src/tests/present.rs
-index b49379c..1e60627 100644
+index 535381f..a303193 100644
 --- a/crates/metal2vulkan-runtime/src/tests/present.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/present.rs
-@@ -458,6 +458,29 @@ mod on_device {
+@@ -484,6 +484,29 @@ mod on_device {
                      unsafe { drawable.drawable_acquired() }
                          .unwrap_or_else(|error| panic!("{name}: an acquire: {error}"));
                      settled(&device);
@@ -73,10 +73,12 @@ index b49379c..1e60627 100644
                      let command_buffer = queue.command_buffer().expect("a command buffer");
                      presenting.frame(command_buffer, clear, from);
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index f46a9f4..c949a8f 100644
+index 5723273..b54ec41 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -5945,4 +5945,14 @@ impl TextureInner {
+@@ -6833,6 +6833,16 @@ impl TextureInner {
+ }
+
  impl Texture {
 +    /// Only the window sink wraps acquired swapchain images. Guest render targets,
 +    /// including linear IOSurfaces and memoryless scratch attachments, never qualify.
@@ -88,6 +90,6 @@ index f46a9f4..c949a8f 100644
 +                .is_some_and(|image| image.drawable.is_some())
 +    }
 +
-     /// A Managed texture's named bytes ([`Device::new_managed_texture`]), as a handle of the
-     /// buffer, and their places, one for each level and, within it, each slice. `None` for any
-     /// other texture.
+     /// Of a texture buffer ([`Buffer::new_texture`] of a [`TextureType::TextureBuffer`]): a
+     /// handle of the buffer whose bytes its texels are, and its first texel's offset there. `None`
+     /// for any other texture.

@@ -242,9 +242,27 @@ fn prepare_note(name: &str, patch_dir: &Path) -> Result<String> {
     Ok(format!("iDroid: gpu/patches/{name}/prepare.sh ({id})"))
 }
 
+// The iDroid lock and patch series must move together. Only the translator is independently pinned.
+const METAL_COMMIT: &str = "a8ff253277bad736023ab2a0365fe148d4fb28c9";
+
+fn source_base(root: &Path, idroid_src: &Path, pin: &SourcePin) -> Result<(SourcePin, PathBuf)> {
+    let mut pin = pin.clone();
+    let patches = if pin.name == "metal2vulkan" {
+        pin.commit = METAL_COMMIT.to_owned();
+        let dir = root.join("runtime/ikernel-gpuhost/patches/metal2vulkan-base");
+        if sorted_patch_files(&dir)?.is_empty() {
+            return Err(format!("missing Android runtime patches in {}", dir.display()));
+        }
+        dir
+    } else {
+        idroid_src.join("gpu/patches").join(&pin.name)
+    };
+    Ok((pin, patches))
+}
+
 fn prepare_source(ctx: &Ctx, idroid_src: &Path, gpu_src_root: &Path, pin: &SourcePin) -> Result<PathBuf> {
+    let (pin, patch_dir) = source_base(&ctx.root, idroid_src, pin)?;
     let dir = gpu_src_root.join(&pin.name);
-    let patch_dir = idroid_src.join("gpu/patches").join(&pin.name);
     let overlay_dir = ctx.root.join("runtime/ikernel-gpuhost/patches").join(&pin.name);
     let metal_patch_dir = ctx.root.join("userland/metal/ikernel-patches").join(&pin.name);
     let stamp_path = dir.join(".git/oneios-gpu-stamp");
@@ -1345,6 +1363,17 @@ metal2vulkan https://github.com/steelbrain/metal2vulkan ea3ae5c095719234b213ec52
         assert_eq!(pins.len(), 2);
         assert_eq!(pins[0].name, "reims-vgpu");
         assert_eq!(pins[1].commit, "ea3ae5c095719234b213ec521b67e16b5dffc6d5");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let upstream = Path::new("idroid");
+        let (metal, patches) = source_base(&root, upstream, &pins[1]).unwrap();
+        assert_eq!(metal.commit, METAL_COMMIT);
+        assert_eq!(metal.url, pins[1].url);
+        assert_eq!(patches, root.join("runtime/ikernel-gpuhost/patches/metal2vulkan-base"));
+        assert!(source_base(&root.join("missing"), upstream, &pins[1]).is_err());
+        assert_eq!(
+            source_base(&root, upstream, &pins[0]).unwrap(),
+            (pins[0].clone(), upstream.join("gpu/patches/reims-vgpu"))
+        );
         assert!(parse_sources_lock("reims-vgpu https://example.com short").is_err());
         assert!(parse_sources_lock("# only comments\n").is_err());
     }
@@ -1429,7 +1458,7 @@ int main() {}
         for (patch, marker) in m2v.iter().zip([
             "color_blend_flags",
             "pub fn texture_barrier",
-            "feedback_barrier_owed",
+            "clear_owed",
             "before_skipping",
             "view_type_check",
         ]) {

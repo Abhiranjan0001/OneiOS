@@ -6091,3 +6091,11 @@ neither multicast group was joined and the local guest DNS-SD requests timed
 out. Recheck group membership and the daemon's response independently with
 [the guest browser](port-handoff/airplay-browse.md). The [hosted AirPlay history](port-handoff/airplay-main.md)
 lists the matching VMM settings and the distinct paths for discovery and playback.
+
+### Native gesture timing
+
+On the S24 Ultra, `phone ikernel transitions` uses the sec_touchscreen
+0..4095 axes and slot-zero tracking IDs 31000 through 31063. The touch
+bridge logs the monotonic down timestamp and index when the panel link
+accepts the report. Thermal samples reuse the existing sensor pass.
+See [the benchmark commands](building.md) and [thermal bridge](../runtime/bridges/thermal/README.md).

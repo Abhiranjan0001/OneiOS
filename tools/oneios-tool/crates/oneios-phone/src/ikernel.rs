@@ -41,6 +41,7 @@ mod clockcheck;
 mod home;
 mod netbench;
 mod prepare_v54;
+mod transitions;
 
 /// Where ikernel lives on the phone.
 pub const IK_DIR: &str = "/data/local/tmp/oneios/ikernel";
@@ -275,6 +276,10 @@ pub enum Command {
         #[arg(long, default_value = "out/ikernel")]
         from: PathBuf,
     },
+    /// Rapid launch and Home gestures or Control Center open and close swipes.
+    Transitions(transitions::Options),
+    /// Check actual app and Control Center visibility in a pulled guest log (offline).
+    TransitionEvidence { path: PathBuf },
     /// Drive a true high-rate (default 120 Hz) continuous touch-drag benchmark on a live ikernel session with zero
     /// phone-side usleep forks, and report scanout FPS, delivery latency, KGSL clock, and temperatures
     Bench {
@@ -1694,6 +1699,12 @@ fn drag_move(x: &mut i32, delta: &mut i32) -> bool {
 
 // Keep absolute deadlines under ordinary scheduling jitter. If a host write
 // took more than half the next slot, restart there instead of bursting moves.
+fn pace(target: std::time::Instant) {
+    if let Some(remaining) = target.checked_duration_since(std::time::Instant::now()) {
+        std::thread::sleep(remaining);
+    }
+}
+
 fn drag_rebase(late: std::time::Duration, interval: std::time::Duration) -> bool {
     late > interval / 2
 }
@@ -1810,10 +1821,7 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
             reversals += 1;
         }
         let mv = format!("{}{}\n", pack_evdev_octal(3, 53, x), pack_evdev_octal(0, 0, 0));
-        let now = Instant::now();
-        if target > now {
-            std::thread::sleep(target - now);
-        }
+        pace(target);
         stdin.write_all(mv.as_bytes())?;
         stdin.flush()?;
         let sent = Instant::now();
@@ -1890,6 +1898,9 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
 // ---------------------------------------------------------------- the command
 
 pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
+    if let Command::TransitionEvidence { path } = &command {
+        return transitions::evidence::report(path).map(|_| 0);
+    }
     if let Command::PrepareV54 { local: Some(stage), check, repair } = &command {
         if serial.is_some() {
             bail!("choose --local or --serial");
@@ -1963,6 +1974,8 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             update_staged(&adb, update_items.as_deref().unwrap(), &originals).map(|_| 0)
         }
         Command::Diag { stacks, save } => diag(&adb, stacks, save.as_deref()).map(|_| 0),
+        Command::Transitions(opts) => transitions::run(&adb, opts).map(|_| 0),
+        Command::TransitionEvidence { .. } => unreachable!(),
         Command::Bench { seconds, hz, step, save, unlock } => {
             bench(&adb, seconds, hz, step, save.as_deref(), unlock).map(|_| 0)
         }

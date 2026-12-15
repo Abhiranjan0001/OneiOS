@@ -298,3 +298,8 @@ backoff, emergency cap and kernel thermal controls are unchanged.
 Host tests cover the warning transitions. Boot 48 ran this build on SM-S928B.
 Its initial heavy report at a 42.3 °C case and 95.0 °C SoC did not exercise
 the SoC-only trapping threshold.
+
+For short frame benchmarks the worker emits `thermal: sample-ms` with
+the monotonic observation time, case and SoC in degrees Celsius. It uses
+the existing sensor pass at most once every five seconds. A dash means
+the reading was unavailable. Spikes between readings may be missed.

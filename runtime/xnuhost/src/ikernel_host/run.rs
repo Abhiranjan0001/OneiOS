@@ -108,6 +108,25 @@ fn set_env_var(out: &mut Vec<String>, key: &str, value: &str) {
     out.push(format!("{prefix}{value}"));
 }
 
+// Android's inherited shell home may disappear behind the session's /data bind.
+// Reims uses HOME/.cache, while Turnip can also use XDG_CACHE_HOME.
+fn gpu_cache_env(env: &mut Vec<String>, data: &str, usable: impl Fn(&str) -> bool) {
+    if !data.starts_with('/') || data == "/" {
+        return;
+    }
+    if env
+        .iter()
+        .filter_map(|e| e.strip_prefix("HOME="))
+        .any(|home| home.starts_with('/') && home != "/" && usable(home))
+    {
+        return;
+    }
+    set_env_var(env, "HOME", data);
+    if !env.iter().any(|e| e.starts_with("XDG_CACHE_HOME=")) {
+        env.push(format!("XDG_CACHE_HOME={}/.cache", data.trim_end_matches('/')));
+    }
+}
+
 /// Child environment for `ikernel-gpuhost`:
 /// - prepends `<runtime>/lib` (and `<runtime>/lib/ikernel-gpu` when present) to `LD_LIBRARY_PATH` so
 ///   `libreims_vgpu.so` resolves to the staged patched library before any system path;
@@ -487,6 +506,9 @@ fn run_children(
         let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
             std::path::Path::new(d).is_dir()
         });
+        if bridge.is_s24_ultra() && gpu_driver.is_some() {
+            gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
+        }
         if bridge.is_s24_ultra()
             && gpu_driver.is_some()
             && s.scanout_ubwc
@@ -680,6 +702,20 @@ mod tests {
             env_with_subdir.iter().find(|e| e.starts_with("LD_LIBRARY_PATH=")).map(String::as_str),
             Some("LD_LIBRARY_PATH=/data/runtime/lib:/data/runtime/lib/ikernel-gpu:/vendor/lib64:/system/lib64")
         );
+    }
+
+    #[test]
+    fn gpu_cache_uses_private_data_when_android_home_is_hidden() {
+        for home in ["HOME=/", "HOME=", "HOME=/data/local/tmp"] {
+            let mut env = vec![home.to_owned()];
+            gpu_cache_env(&mut env, "/data/data", |_| false);
+            assert_eq!(env, ["HOME=/data/data", "XDG_CACHE_HOME=/data/data/.cache"]);
+        }
+        let mut env = vec!["HOME=/custom".to_owned(), "XDG_CACHE_HOME=/kept".to_owned()];
+        gpu_cache_env(&mut env, "/data/data", |_| true);
+        assert_eq!(env, ["HOME=/custom", "XDG_CACHE_HOME=/kept"]);
+        gpu_cache_env(&mut env, "/data/data", |_| false);
+        assert_eq!(env, ["XDG_CACHE_HOME=/kept", "HOME=/data/data"]);
     }
 
     #[test]

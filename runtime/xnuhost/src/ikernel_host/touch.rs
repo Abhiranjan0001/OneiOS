@@ -239,6 +239,10 @@ impl AodTaps {
             *self = Self::Idle;
             false
         };
+        // The transition benchmark uses a distinct tracking ID per gesture.
+        // Record only its down edge, without coordinates or ordinary touch data.
+        let slot = &touch.slots[0];
+        let marker = (slot.sent_id < 0 && !touch.dropping && (31000..31064).contains(&slot.id)).then_some(slot.id);
         let frame = touch.event(e, resync);
         if frame.is_empty() {
             return false;
@@ -246,6 +250,9 @@ impl AodTaps {
         if !send(frame) {
             *self = Self::Idle;
             return false;
+        }
+        if let Some(id) = marker {
+            logi!("ikernel: transition {} down-us {}", id - 31000, scan_ns(e) / 1000);
         }
         double
     }

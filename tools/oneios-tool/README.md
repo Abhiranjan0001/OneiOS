@@ -4713,6 +4713,46 @@ and reports peak queue time for selected swaps and peak GPU host present
 call duration. Coalescing happens before scanout. Neither time is a GPU
 execution timer.
 
+For short transitions, use the matching native GPU host and xnuhost on
+the S24 Ultra. Start unlocked on Home with the intended icons visible.
+The command injects real touch events. Confirm each icon center on the
+current page before passing it. The example variables are raw X,Y pairs
+on the 0..4095 touchscreen, not pixels. Folder and widget layouts can
+change the coordinates. Use only apps that can be safely opened and
+dismissed without handling a prompt.
+
+```sh
+oneios-tool phone ikernel transitions apps --icon "$CLOCK_XY" --icon "$SETTINGS_XY" --cycles 6 --save apps.log
+oneios-tool phone ikernel transitions control-center --cycles 2 --period-ms 2000 --save settled.log
+oneios-tool phone ikernel transitions control-center --cycles 6 --save control-center.log
+oneios-tool phone pull-log --native out/session-logs/transition-guest
+oneios-tool phone ikernel transition-evidence out/session-logs/transition-guest
+```
+
+An app cycle taps an icon and swipes up from the bottom to Home.
+Repeating `--icon` cycles through the supplied positions. Apps may resume
+from memory. The command does not force-quit them. A Control Center cycle
+swipes down from the upper right and up from the bottom. Use `--unlock`
+only when a preliminary swipe is needed. Each pair uses two 600 ms
+measurement windows at an 850 ms start interval by default
+(`--period-ms 650..3000`, `--cycles 1..30`). Check one pair before
+increasing the count. Stop if the wrong view appears.
+The injector waits for the phone to open the touch device before timing the first gesture.
+The tool checks before each pair and stops at 42 °C case or 95 °C SoC.
+Use `--period-ms 2000` separately to allow slow animations to settle.
+Check `transition-evidence` for interrupted and completed Control Center animations.
+
+Each line counts KMS commits in the half-open interval beginning with
+the device's touch-down time. At 120 Hz, 72 commits fit in 600 ms.
+The longest gap and counts over 12.5 and 20 ms include gaps clipped at
+both window edges. A missing timestamp boundary invalidates the score.
+Read the pre-run and subsequent thermal samples alongside each capture.
+Five-second samples can miss short peaks. A steady display can repeat
+the same content. Verify real transitions separately using the UTC
+capture time and the guest's display-layout timeline. The offline
+command counts complete cycles across the entire supplied log, including
+earlier activity. Missing layout events leave success unverified.
+
 `oneios-tool phone ikernel diag` prints controller FPS, last frame retirement, Samsung
 VRR and ALPM, the `vrr_lfd` client requests and result, and the loaded `msm_drm` GNU
 build ID from `/sys/module/msm_drm/notes/.note.gnu.build-id` when available.
@@ -4754,3 +4794,11 @@ new JPEG or HEIC. The image remains in Photos. See the
 Existing format choices and the selected lens survive migration. A failed
 read stops the update. A concurrent preference change skips that file
 instead of overwriting it. See [camera deployment](../../docs/building.md#updating-native-v54-camera-support).
+
+### Native Metal source selection
+
+`oneios-tool build ikernel gpu --gpu-parts lib` builds the Android library and
+compiler with Metal2Vulkan `a8ff25327`. The native build replaces the iDroid
+Metal pin and patch directory as a pair, applies the Android port from
+`runtime/ikernel-gpuhost/patches/metal2vulkan-base`, then the GPU host and
+userland overlays. The source stamp includes all three layers.

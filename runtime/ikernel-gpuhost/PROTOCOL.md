@@ -143,8 +143,18 @@ The GPU host sends no `FRAME` before the first `READY` with `SHOWING`.
 The frame `seq` (and its `buffer`) is off the screen and may be drawn into again. Every `FRAME` gets exactly one
 `RELEASED`, shown or skipped. `flags` bit 0 (`RELEASE_FENCE`): exactly one descriptor is attached, a sync_file that
 signals when the display engine has stopped reading the buffer; the GPU host's next draw into the buffer waits for
-it on the GPU. `time_ns` is when the frame reached the glass (the flip event's or out fence's timestamp of the commit
-that showed it), 0 when it was never shown.
+it on the GPU. `time_ns` is the host's monotonic timestamp just after the frame's atomic KMS commit succeeded,
+or zero for a skipped frame. This measures software commit timing. Optical latency and GPU completion require
+separate measurements.
+
+The GPU host logs compact batches of successful commits while the panel is showing. In
+`the scanout: KMS us 1000000 +8333,8334` the first stamp is absolute in monotonic microseconds.
+Adding the deltas gives 1008333 and 1016667. A single stamp has no suffix. Batches are disjoint,
+so include the gap between consecutive batches. The link reader flushes after a second of commit
+time, at 128 stamps, on a panel transition or when the link closes. Allow for the replacing frame
+and one batch of continued activity after a measured transition. A partial final batch may still
+be pending if the display stops updating. Group by the embedded times, since a log line arrives
+after the individual commits.
 
 When a frame is released: a frame on the screen is released by the commit that replaces it. The receiver sends its
 `RELEASED` either with that replacing commit's `OUT_FENCE_PTR` fence attached, as soon as the replacing commit is
