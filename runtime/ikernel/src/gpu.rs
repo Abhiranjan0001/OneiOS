@@ -588,6 +588,11 @@ const SMALL_REPLY_MAX: usize = 4096;
 #[repr(C, align(8))]
 struct SmallBuf([u8; size_of::<gpulink::Reply>() + SMALL_REPLY_MAX]);
 
+thread_local! {
+    // A nested call can take its own allocation without aliasing an in-flight recvmsg.
+    static LARGE_REPLY: core::cell::Cell<Vec<u8>> = const { core::cell::Cell::new(Vec::new()) };
+}
+
 fn reply_recv_cap(op: gpulink::Op, struct_out_max: u64) -> usize {
     let rp_size = size_of::<gpulink::Reply>();
     if op == gpulink::kHello {
@@ -630,12 +635,15 @@ fn exchange(
         }
         let need_cap = reply_recv_cap(rq.op, rq.struct_out_max);
         let mut small_buf = core::mem::MaybeUninit::<SmallBuf>::uninit();
-        let mut large_buf: Vec<u8> = Vec::new();
+        let mut large_buf = Vec::new();
         let (recv_buf, recv_cap) = if need_cap <= size_of::<SmallBuf>() {
             (small_buf.as_mut_ptr().cast::<u8>(), size_of::<SmallBuf>())
         } else {
-            large_buf.resize(need_cap, 0);
-            (large_buf.as_mut_ptr(), large_buf.len())
+            large_buf = LARGE_REPLY.take();
+            // recvmsg initializes only the returned prefix. Keep the vector length
+            // zero, even if we previously received a much larger reply here.
+            large_buf.reserve(need_cap);
+            (large_buf.as_mut_ptr(), need_cap)
         };
         let mut in_ = libc::iovec { iov_base: recv_buf.cast(), iov_len: recv_cap };
         let mut control = [0u64; 4];
@@ -649,6 +657,9 @@ fn exchange(
             if !(n < 0 && errno() == libc::EINTR) {
                 break;
             }
+        }
+        if n < 0 {
+            return false;
         }
         let mut got: c_int = -1;
         let mut cm = libc::CMSG_FIRSTHDR(&reply);
@@ -670,6 +681,9 @@ fn exchange(
             } else {
                 bytes.clear();
             }
+        }
+        if need_cap > size_of::<SmallBuf>() {
+            LARGE_REPLY.set(large_buf);
         }
         match passed {
             Some(p) if ok => *p = got,
@@ -2101,6 +2115,40 @@ mod tests {
         assert_eq!(row_alignment_of(&make(2, 256, sz), sz as u32), 64);
         assert_eq!(row_alignment_of(&make(3, 256, sz - 1), (sz - 1) as u32), 64);
         assert_eq!(row_alignment_of(&make(3, 256, sz - 1), sz as u32), 64);
+    }
+
+    #[test]
+    fn large_replies_reuse_the_allocation_but_still_bound_each_packet() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let mut pair = [-1; 2];
+        // SAFETY: each socket is owned exactly once. The reply is an initialized
+        // header plus payload, sent as a single packet on the other socket.
+        let (a, b) = unsafe {
+            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, pair.as_mut_ptr()), 0);
+            (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1]))
+        };
+        let mut storage: *const u8 = core::ptr::null();
+        for (len, cap) in [(8192usize, 8192u64), (5000, 5000), (5001, 5000)] {
+            let mut packet = vec![0x55u8; size_of::<gpulink::Reply>() + len];
+            let mut rp = gpulink::Reply { struct_out_size: len as _, ..Default::default() };
+            unsafe {
+                packet.as_mut_ptr().cast::<gpulink::Reply>().write_unaligned(rp);
+                assert_eq!(libc::send(b.as_raw_fd(), packet.as_ptr().cast(), packet.len(), 0), packet.len() as isize);
+            }
+            let rq = gpulink::Request { op: gpulink::kMethod, struct_out_max: cap, ..Default::default() };
+            let mut bytes = Vec::new();
+            let ok = exchange(a.as_raw_fd(), &rq, core::ptr::null(), &mut rp, &mut bytes, None);
+            assert_eq!(ok, len <= cap as usize);
+            if ok {
+                assert_eq!(bytes, vec![0x55; len]);
+            }
+            let buf = LARGE_REPLY.take();
+            if storage.is_null() {
+                storage = buf.as_ptr();
+            }
+            assert_eq!(storage, buf.as_ptr());
+            LARGE_REPLY.set(buf);
+        }
     }
 
     #[test]
