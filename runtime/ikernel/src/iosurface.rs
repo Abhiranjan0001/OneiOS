@@ -914,22 +914,23 @@ fn attach(id: u32, alloc_size: u64, create: bool, out: &mut Local, in_ram: bool,
     true
 }
 
-fn detach(id: u32) {
+fn detach(id: u32) -> bool {
     let release = {
         let _hold = local_hold();
         let map = locals();
         let Some(entry) = map.get_mut(&id) else {
-            return;
+            return false;
         };
         entry.refs -= 1;
         if entry.refs > 0 {
-            return;
+            return true;
         }
         let l = map.remove(&id).unwrap();
         (l.addr, l.len)
     };
     // Release VA / PROT_NONE outside g_local_lock so concurrent swaps and traps never block on TLB shootdown.
     vm::release(release.0, release.1);
+    true
 }
 
 fn punch_surface_hole(fd: c_int, ram_at: u64, ram_len: u64) {
@@ -1364,7 +1365,12 @@ pub fn method(
             if out.is_empty() {
                 out.resize(1, 0);
             }
-            out[0] = ipc::kobject_port(Kobj::kIoSurface, in_[0]) as u64;
+            let name = ipc::kobject_port(Kobj::kIoSurface, in_[0]);
+            if name == 0 {
+                port_gone(in_[0] as u32);
+                return kIOReturnNoMemory;
+            }
+            out[0] = name as u64;
             0
         }
         27 => {
@@ -1487,11 +1493,9 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
             // Lets go of one reference (id): the one a create or a lookup gave. The framework
             // keeps one client a surface in a process, and calls this for each lookup that found
             // the client it already had, and once more as that client ends.
-            let mut l = Local::default();
-            if !local(id, &mut l) {
+            if !detach(id) {
                 return not_found;
             }
-            detach(id);
             drop_global(id);
             0
         }
@@ -1576,8 +1580,9 @@ fn hold_inner(id: u32, layout_out: &mut Props, base: &mut *mut libc::c_void, tra
 }
 
 pub fn unhold(id: u32) {
-    detach(id);
-    drop_global(id);
+    if detach(id) {
+        drop_global(id);
+    }
 }
 
 /// For the GPU (the bundle's ask for a surface's block in place): where the pixels of surface
@@ -2193,6 +2198,49 @@ mod tests {
         ipc::task_destroy(next, 3);
         assert!(find_slot(&table().data, id).is_none());
         assert_eq!(table().data.ram_holes[0], RamHole { start: 0, len: total });
+    }
+
+    fn fixture(id: u32, refs: i32, addr: u64) -> usize {
+        let slot = table_alloc_slot(&mut table().data).unwrap();
+        let s = &mut table().data.s[slot];
+        s.id = id;
+        s.used = true;
+        s.in_ram = true;
+        s.refs = refs;
+        hash_insert(&mut table().data, id, slot);
+        table().clients.add(ipc::current_task(), slot, refs);
+        let _hold = local_hold();
+        locals().insert(id, Local { id, addr, refs: 1, ..Default::default() });
+        slot
+    }
+
+    #[test]
+    fn release_cannot_steal_a_lookup_in_progress() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        init();
+        let id = 0x7fff_ff04;
+        // One mapping, one lookup between the table increment and attach(), one Mach port.
+        let slot = fixture(id, 2, vm::kHeapRangeLo);
+        table().data.s[slot].refs += 1;
+        let barrier = std::sync::Barrier::new(8);
+        let wins = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        trap(5, &[u64::from(id)]) == 0
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|job| job.join().unwrap() as usize).sum::<usize>()
+        });
+        unhold(id);
+        let remaining = table().data.s[slot].refs;
+        drop_global(id);
+        port_gone(id);
+        assert_eq!((wins, remaining), (1, 2));
     }
 
     #[test]
