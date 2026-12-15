@@ -55,6 +55,14 @@ exhaust memory. Repeat the Flocon wallpaper launch and lock/wake test with
 the extension enabled. Compare scanout, private RSS, allocation failures
 and return to One UI. See the [phone checks and rollback](port-handoff/s26-compile.md).
 
+**Native iKernel render constants.** [Large read-only tables](port-handoff/turnip-scratch.md#shared-render-tables)
+in vertex and fragment shaders can share one GPU buffer per stage. The
+translator counts dynamically indexed arrays together and moves tables
+above 16 KiB through 1 MiB out of per-invocation storage. The runtime
+uploads their bytes once per compiled pipeline. Small tables, writable
+thread-local memory and compute keep their existing paths. This change
+has host coverage only.
+
 **Native iKernel memory reclaim.** The S25 Ultra running 0.1.91 in
 [#324](https://github.com/akshaynexus/OneiOS/issues/324) reported failed
 graphics pipeline creation, `mmap` and `mprotect` errors and failed allocations

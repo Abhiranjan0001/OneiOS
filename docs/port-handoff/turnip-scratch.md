@@ -129,3 +129,91 @@ SoC and case temperatures were 96.5 °C and 44.0 °C. The S24 Ultra uses
 the existing 5 s sensor cadence. One UI returned in place with SELinux
 enforcing, then all three preview caches and both graphics caches were
 restored. The reporting S25 Ultra still needs a cold-cache comparison.
+
+## Shared render tables
+
+The phone run above predates this change. A synthetic, dynamically
+indexed vertex table reproduced the reported storage note on the pinned
+iKernel Metal translator through overlay 0017. Reinterpreting the same
+size of data as bytes instead hit the module constant limit. The logs do
+not identify the failing shader. Writable private arrays can produce
+the same note and still use the regular scratch path.
+
+| Host input | Through 0017 | With 0018–0020 |
+|---|---|---|
+| 16 KiB typed table | 16 KiB private, no warning | Same |
+| 32 KiB typed table | 32 KiB private, storage warning | 0 private bytes, no storage warning |
+| 192 KiB typed table | 192 KiB private, storage warning | 0 private bytes, no storage warning |
+| 192 KiB byte-addressed vertex table | Refused with `Identity(ConstantBlob)` | 300 SPIR-V words, 0 private bytes |
+
+Private bytes are the translator's estimate. Driver RAM, temperature and
+frame time still require device measurements. The bytes of the tables
+remain in the cached pipeline and take space on the GPU.
+
+Metal [0018](../../runtime/ikernel-gpuhost/patches/metal2vulkan/0018-back-large-render-blobs-with-device-addresses.patch)
+uses a bounds-checked device address for large constant blobs in vertex
+and fragment stages. The linked pipeline holds the original bytes.
+Cache keys change with semantics version 2469, the encoding moves to
+631, and the content digest covers the table even when two stages
+emit identical shader code. An update can therefore trigger cold compiles.
+
+[0019](../../runtime/ikernel-gpuhost/patches/metal2vulkan/0019-bind-render-tables-for-the-pipeline-lifetime.patch)
+uploads each stage's table in coherent GPU memory once per compiled
+pipeline. The final vector is zero-padded. The shader checks against the
+unpadded length. Submission retains the allocation until completion.
+[0020](../../runtime/ikernel-gpuhost/patches/metal2vulkan/0020-share-large-indexed-render-tables.patch)
+routes dynamically indexed read-only arrays through that same path
+when their total exceeds 16 KiB. The per-stage upload limit is 1 MiB.
+Compute, thread-local writes and ordinary small constants keep their
+existing storage rules.
+
+### Reproduce on the host
+
+Use LLVM's `llvm-as`, SPIRV-Tools and Mesa lavapipe. The last command
+uses the local lavapipe ICD path and runs without the optional Vulkan
+validation layer. The translator cases separately run `spirv-val`.
+
+```sh
+oneios-tool build ikernel gpu --gpu-parts sources,lib
+cd out/ikernel-cache/gpu/src/metal2vulkan
+ONEIOS_REQUIRE_RENDER_TEST_TOOLS=1 cargo test --offline -p metal2vulkan --test render_constants
+cargo test --offline -p metal2vulkan-runtime --lib
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json METAL2VULKAN_TEST_UNVALIDATED=1 \
+  RUSTFLAGS='--cfg m2v_cpu_icd' cargo test --offline -p metal2vulkan-runtime --lib \
+  every_device_draws_with_immutable_render_constants -- --nocapture
+```
+
+The five translator cases check exact table contents, cache round trips,
+the 16 KiB and 1 MiB boundaries, two 12 KiB arrays sharing a 24 KiB
+buffer and compute limits.
+Metal 0021 updates the older device tests for the pinned test interfaces.
+The draw in 0022 reads different tables in two pipelines, drops the caller's
+handles before submission and compares every returned pixel. It passed on
+lavapipe. [0023](../../runtime/ikernel-gpuhost/patches/metal2vulkan/0023-address-aligned-render-constant-loads.patch)
+fixes whole-word loads to read the word containing the requested bytes
+instead of the table base. [0024](../../runtime/ikernel-gpuhost/patches/metal2vulkan/0024-use-narrow-render-table-loads.patch)
+reads aligned byte and halfword entries directly where supported and pads
+one zero vector after each table so a bounded out-of-range load needs only
+an address selection. The Android library and compile helper built together. The
+library retained all 33 exported symbols. No phone ran 0018–0024.
+
+With the shared graphics overlays applied, 324 runtime tests passed
+and two were ignored. Of 18 selected lavapipe checks, 17 passed.
+The triangle check expected one barrier and counted three on both
+the previous build and this build. Both used the test API corrections
+in 0021.
+
+The wider translator suite before the shared overlays passed 2,729
+tests with 18 ignored and 11 failures. The same two-plane blend refusal,
+51 differences across eight fixture tests and 674 changed golden cells
+appeared through 0017. The remaining test counts relocations across the
+whole process. It passed alone with one test thread. No reference data
+or expected counts were changed.
+
+For a device check, stage `libreims_vgpu.so` and `reims-vgpu-compile`
+together. Repeat the cold Settings > Wallpaper > Add New Wallpaper
+sequence with a saved demanding pair, then lock and wake. Check the
+preview images, GPU completions, storage warnings, available memory,
+jetsam, SoC and case readings, and the return to One UI. To roll back,
+omit Metal overlays 0018–0024 and rebuild both artifacts from the same
+revision. No guest image or thermal threshold change is required.
