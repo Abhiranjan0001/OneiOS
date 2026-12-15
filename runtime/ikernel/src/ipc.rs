@@ -795,7 +795,7 @@ fn alloc_port(kind: Kind) -> u32 {
         return id;
     }
     // Who holds the table: ports by kind and kernel-object type, and those nobody can name.
-    let mut by = [[0u32; 16]; 4];
+    let mut by = [[0u32; Kobj::kAuditSession.0 as usize + 1]; 4];
     let mut orphans = 0u32;
     for pid in 1..kMaxPorts as u32 {
         let p = port_ptr(pid);
@@ -804,7 +804,10 @@ fn alloc_port(kind: Kind) -> u32 {
             if !(*p).used {
                 continue;
             }
-            by[((*p).kind.0 as usize) & 3][((*p).kobj.0 as usize) & 15] += 1;
+            // Kobj is a byte in shared memory. Never alias higher values onto task or host ports.
+            if let Some(count) = by[((*p).kind.0 as usize) & 3].get_mut((*p).kobj.0 as usize) {
+                *count += 1;
+            }
             if (*p).srights == 0 && (*p).recv_task < 0 {
                 orphans += 1;
             }
@@ -1255,19 +1258,25 @@ fn drop_io_callbacks(wake_id: u32, key: u64) {
 }
 
 // Kernel objects that exist only as the handle a task holds (the kernel keeps no id of
-// its own to them): the port goes with its last send right.
+// its own to them): the port goes with its last send right. Work intervals and audit
+// sessions keep flags or a session ID in the port, with no separate port owner (iDroid #1748).
 fn handle_object(k: Kobj) -> bool {
-    k == Kobj::kIoObject
-        || k == Kobj::kIoIterator
-        || k == Kobj::kIoConnect
-        || k == Kobj::kIoInterest
-        || k == Kobj::kIoMain
-        || k == Kobj::kMemEntry
-        || k == Kobj::kFileport
-        || k == Kobj::kIoSurface
-        || k == Kobj::kVoucher
-        || k == Kobj::kEventlink
-        || k == Kobj::kTaskIdentityToken
+    matches!(
+        k,
+        Kobj::kIoMain
+            | Kobj::kMemEntry
+            | Kobj::kIoObject
+            | Kobj::kIoIterator
+            | Kobj::kIoConnect
+            | Kobj::kFileport
+            | Kobj::kIoSurface
+            | Kobj::kVoucher
+            | Kobj::kWorkInterval
+            | Kobj::kIoInterest
+            | Kobj::kEventlink
+            | Kobj::kTaskIdentityToken
+            | Kobj::kAuditSession
+    )
 }
 
 // The other end of eventlink end `p`, while it is alive.
@@ -5435,6 +5444,68 @@ mod tests {
         assert!(!e.is_null());
         // SAFETY: the entry is live under the IPC lock.
         unsafe { port_key((*e).port) }
+    }
+
+    fn check_handle_port(kind: Kobj) {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let name = kobject_port(kind, 123);
+        let key = object_key(name);
+        assert_eq!(port_mod_refs(name, 0, 1), 0);
+        assert_eq!(port_deallocate(name), 0);
+        let mut data = 0;
+        assert_eq!(kobject_of(name, Some(&mut data)), kind);
+        assert_eq!(data, 123);
+        assert_eq!(port_mod_refs(name, 0, -1), 0);
+        assert_eq!(kobject_of(name, None), Kobj::kNone);
+        assert_eq!(port_deallocate(name), 15);
+        {
+            let _h = IpcHold::new();
+            assert_eq!(port_for_key(key), 0);
+        }
+
+        // Cross the shared table's capacity using mach_port_deallocate alone.
+        for i in 0..kMaxPorts {
+            let name = kobject_port(kind, i as u64);
+            assert_eq!(port_deallocate(name), 0);
+            assert_eq!(kobject_of(name, None), Kobj::kNone);
+        }
+
+        // A task can exit with local and exported handles. Only the exported one survives.
+        let parent = current_task();
+        let child = task_create_for_spawn(2, parent);
+        assert!(child >= 0);
+        become_task(child);
+        let local = object_key(kobject_port(kind, 456));
+        let exported = kobject_port(kind, 789);
+        let copy = {
+            let _h = IpcHold::new();
+            let mut id = 0;
+            let mut right = R_NONE;
+            assert!(copyin(exported, 19, &mut id, &mut right));
+            insert_in(parent, id, right)
+        };
+        become_task(parent);
+        task_destroy(child, 2);
+        {
+            let _h = IpcHold::new();
+            assert_eq!(port_for_key(local), 0);
+        }
+        assert_eq!(kobject_of(copy, Some(&mut data)), kind);
+        assert_eq!(data, 789);
+        assert_eq!(port_deallocate(copy), 0);
+        assert_eq!(kobject_of(copy, None), Kobj::kNone);
+    }
+
+    #[test]
+    fn handle_port_work_interval() {
+        check_handle_port(Kobj::kWorkInterval);
+    }
+
+    #[test]
+    fn handle_port_audit_session() {
+        check_handle_port(Kobj::kAuditSession);
     }
 
     #[test]
