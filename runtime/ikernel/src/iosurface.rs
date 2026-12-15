@@ -681,6 +681,7 @@ fn layout_at(p: &mut Props, row_align: u64) -> bool {
                 0x32433066 | 0x52476841 => 8,              // 2C0f RGhA
                 0x52476641 => 16,                          // RGfA
                 0x42475241 | 0x52474241 | 0x77333072 => 4, // BGRA RGBA w30r
+                0x32433068 => 4,                           // 2C0h, Reims RG16Float (two half components)
                 _ => {
                     bytes_known = false;
                     4
@@ -744,6 +745,7 @@ fn linear_format(format: u32) -> Option<u32> {
     Some(match &format.to_be_bytes() {
         b"&BGA" => u32::from_be_bytes(*b"BGRA"),
         b"&RhA" => u32::from_be_bytes(*b"RGhA"),
+        b"&20h" => u32::from_be_bytes(*b"2C0h"),
         b"&w3r" => u32::from_be_bytes(*b"w30r"),
         b"&b38" => u32::from_be_bytes(*b"b3a8"),
         b"&8f0" => u32::from_be_bytes(*b"420f"),
@@ -1725,6 +1727,7 @@ mod tests {
         for (source, target, width, height, bytes, estimate, alignment, stride) in [
             (*b"&BGA", *b"BGRA", 1088, 1984, 4, 0x85cf40, 64, 4352),
             (*b"&RhA", *b"RGhA", 576, 2048, 8, 0x910040, 64, 4608),
+            (*b"&20h", *b"2C0h", 1024, 1536, 4, 0x610900, 256, 4096),
             (*b"&w3r", *b"w30r", 1536, 1536, 4, 9584640, 64, 6144),
             (*b"&w3r", *b"w30r", 1488, 2266, 4, 0xd25d28, 64, 5952),
             (*b"&w3r", *b"w30r", 1488, 2266, 4, 0xd25d28, 256, 6144),
