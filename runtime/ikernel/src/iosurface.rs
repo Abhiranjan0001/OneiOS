@@ -19,6 +19,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::collections::BTreeMap;
 
 use crate::global::{cbuf, Global};
+use crate::iokit::SurfaceValues;
 use crate::lock::{Hold, Lock};
 use crate::mig::Kobj;
 use crate::sys::errno;
@@ -81,6 +82,9 @@ const kState2: u64 = 0x2000; // the second shared block (timestamps, ...)
 const kStRegistryId: u64 = 0x0;
 const kStSeed: u64 = 0xc;
 const kStUseCount: u64 = 0x18;
+const kStAttachSeed: u64 = 0x20;
+const kStAttachSize: u64 = 0x28;
+const kMaxAttachments: usize = 4 << 20;
 const kStDisplayable: u64 = 0x2d;
 // IOSurfaceColorAndSpatialKeys (132 bytes) read directly from state_page + 0x34 by
 // IOSurfaceClientGetBulkAttachments and updated/cleared via selector 27 / trap 9.
@@ -137,6 +141,10 @@ struct Surface {
     on_gpu: bool, // the GPU was asked to work on it in place
     ram_at: u64,
     ram_len: u64,
+    // Canonical OSSerializeBinary dictionary, owned by the surface in the shared arena.
+    attachments: *mut u8,
+    attachment_len: u32,
+    attachment_seed: u32,
 }
 
 #[repr(C)]
@@ -988,6 +996,9 @@ fn release_ref(id: u32, client: Option<c_int>) {
             let s = &mut t.data.s[slot];
             s.refs -= 1;
             if s.refs <= 0 {
+                shm::free(core::mem::replace(&mut s.attachments, core::ptr::null_mut()).cast());
+                s.attachment_len = 0;
+                s.attachment_seed = 0;
                 gone = true;
                 in_ram = s.in_ram;
                 on_gpu = s.on_gpu;
@@ -1112,6 +1123,80 @@ fn apply_bulk_attachments(base: u64, src: Option<&[u8]>, size: usize, mask: u64)
         }
     }
     core::sync::atomic::fence(Ordering::Release);
+}
+
+// IOSurfaceValueArgs is id, padding, flags, followed by the binary value or a key.
+// Pin the mapping while publishing the state words, in the same lock order as fork.
+fn keyed_attachments(selector: u32, input: &[u8], out: &mut Vec<u8>) -> i32 {
+    if input.len() < 13 || input.len() > 12 + kMaxAttachments {
+        return kIOReturnBadArgument;
+    }
+    let id = u32::from_le_bytes(input[..4].try_into().unwrap());
+    let payload = &input[12..];
+    let updates = if selector == 9 {
+        let Some(updates) = SurfaceValues::parse(payload) else {
+            return kIOReturnBadArgument;
+        };
+        Some(updates)
+    } else {
+        None
+    };
+    let key = payload.split(|&b| b == 0).next().unwrap();
+    let _local = local_hold();
+    let t = table();
+    let _hold = shm::Hold::new(&t.lock);
+    let Some(s) = find(&mut t.data, id) else {
+        return kIOReturnNotFound;
+    };
+    let mut values = if s.attachment_len == 0 {
+        SurfaceValues::empty()
+    } else {
+        // SAFETY: the surface owns this arena allocation until replacement or last
+        // release, both serialized by the shared table lock.
+        let bytes = unsafe { core::slice::from_raw_parts(s.attachments, s.attachment_len as usize) };
+        let Some(values) = SurfaceValues::parse(bytes) else {
+            return kIOReturnNoMemory;
+        };
+        values
+    };
+    out.clear();
+    if selector == 10 {
+        if let Some(value) = values.get(key) {
+            let seed = s.attachment_seed.max(3);
+            out.extend_from_slice(&seed.to_le_bytes());
+            out.extend_from_slice(&seed.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&value);
+        }
+        return 0;
+    }
+    if let Some(updates) = updates {
+        values.merge(updates);
+    } else {
+        values.remove(key);
+    }
+    let Some(blob) = values.store().filter(|b| b.len() <= kMaxAttachments) else {
+        return kIOReturnNoMemory;
+    };
+    let next = if blob.is_empty() {
+        core::ptr::null_mut()
+    } else {
+        let dst = shm::alloc_raw(blob.len()).cast::<u8>();
+        // SAFETY: fresh shared storage, fully initialized before publication.
+        unsafe {
+            core::ptr::copy_nonoverlapping(blob.as_ptr(), dst, blob.len());
+        }
+        dst
+    };
+    shm::free(core::mem::replace(&mut s.attachments, next).cast());
+    s.attachment_len = blob.len() as u32;
+    s.attachment_seed = (s.attachment_seed | 1).wrapping_add(2);
+    if let Some(l) = locals().get(&id) {
+        word(l, kStAttachSize).store(s.attachment_len, Ordering::Release);
+        word(l, kStAttachSeed).store(s.attachment_seed, Ordering::Release);
+    }
+    out.extend_from_slice(&s.attachment_seed.to_le_bytes());
+    0
 }
 
 fn lookup(id: u32, out: &mut Vec<u8>) -> i32 {
@@ -1275,8 +1360,20 @@ pub fn method(
                     if t.data.next_id == 0 {
                         t.data.next_id = 1;
                     }
-                    t.data.s[slot] =
-                        Surface { used: true, id, refs: 1, p, in_ram, dying: false, on_gpu: false, ram_at, ram_len };
+                    t.data.s[slot] = Surface {
+                        used: true,
+                        id,
+                        refs: 1,
+                        p,
+                        in_ram,
+                        dying: false,
+                        on_gpu: false,
+                        ram_at,
+                        ram_len,
+                        attachments: core::ptr::null_mut(),
+                        attachment_len: 0,
+                        attachment_seed: 0,
+                    };
                     hash_insert(&mut t.data, id, slot);
                     t.clients.add(ipc::current_task(), slot, 1);
                 }
@@ -1298,6 +1395,8 @@ pub fn method(
                 core::ptr::write_unaligned((l.addr + kStRegistryId) as *mut u64, rid);
                 (*((l.addr + kStUseCount) as *const AtomicU64)).store(0, Ordering::Release);
                 word(&l, kStOnGpu).store(0, Ordering::Release);
+                word(&l, kStAttachSeed).store(0, Ordering::Release);
+                word(&l, kStAttachSize).store(0, Ordering::Release);
                 (*((l.addr + kStDisplayable) as *const AtomicU8)).store(1, Ordering::Release);
                 core::ptr::write_bytes((l.addr + kStBulkAttachments) as *mut u8, 0, kBulkAttachmentsSize);
             }
@@ -1373,6 +1472,7 @@ pub fn method(
             out[0] = name as u64;
             0
         }
+        9..=11 => keyed_attachments(selector, struct_in, struct_out),
         27 => {
             // IOSurfaceClientSetBulkAttachments: masked write into state_page + 0x34 (132 bytes).
             if struct_in.len() < kBulkSetStructMin {
@@ -1410,7 +1510,7 @@ pub fn method(
         }
         // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
         // state, ownership, timestamps, accelerator binding, notifications.
-        5 | 9 | 11 | 12 | 17 | 18 | 19 | 20 | 21 | 22 | 24 | 31 | 33 | 43 | 44 | 50 | 52 | 54 => 0,
+        5 | 12 | 17 | 18 | 19 | 20 | 21 | 22 | 24 | 31 | 33 | 43 | 44 | 50 | 52 | 54 => 0,
         _ => kIOReturnUnsupported,
     }
 }
@@ -2241,6 +2341,86 @@ mod tests {
         drop_global(id);
         port_gone(id);
         assert_eq!((wins, remaining), (1, 2));
+    }
+
+    #[test]
+    fn keyed_attachments_survive_fork_and_are_independent_of_bulk() {
+        // Isolate fork from concurrent tests using the shared tables.
+        const CHILD: &str = "IKERNEL_TEST_SURFACE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let current = std::thread::current();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", current.name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && stderr.contains("attachments checked"), "{stderr} {:?}", output.status);
+            return;
+        }
+        shm::init();
+        ipc::init(1);
+        init();
+        let child = ipc::task_create_for_spawn(2, ipc::current_task());
+        assert!(child >= 0);
+        let id = 123u32;
+        let page = shm::alloc(kStatePage as usize);
+        fixture(id, 1, page as u64);
+        let l = Local { id, addr: page as u64, refs: 1, ..Default::default() };
+        word(&l, kStBulkAttachments).store(77, Ordering::Release);
+        let call = |selector, bytes: &[u8]| {
+            let mut args = vec![0; 12];
+            args[..4].copy_from_slice(&id.to_le_bytes());
+            args.extend_from_slice(bytes);
+            let mut out = Vec::new();
+            let r = method(selector, &[], &args, None, &mut Vec::new(), &mut out);
+            if r == 0 {
+                Ok(out)
+            } else {
+                Err(r)
+            }
+        };
+        let words = |v: &[u32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let pair = words(&[0xd3, 0x82000002, 0x0b000001, 0x88000002, 65]);
+        assert_eq!(call(9, &pair), Ok(words(&[3])));
+        assert_eq!(call(9, &pair[..12]), Err(kIOReturnBadArgument));
+        assert_eq!(call(10, b"A\0"), Ok(words(&[3, 3, 0, 0xd3, 0x8b000001])));
+        drop(inherit_for_fork(child));
+        // SAFETY: this isolated process owns the fixture. The child exits without running destructors.
+        unsafe {
+            libc::alarm(5);
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                libc::alarm(3);
+                ipc::become_task(child);
+                reset_after_fork();
+                // Replace A and store B by reference to A's object in the original stream.
+                let dict = words(&[0xd3, 0x81000002, 0x08000002, 65, 0x09000003, 0x636261, 0x08000002, 66, 0x8c000002]);
+                let ok = call(10, b"A\0") == Ok(words(&[3, 3, 0, 0xd3, 0x8b000001]))
+                    && call(9, &dict) == Ok(words(&[5]))
+                    && call(11, b"A\0") == Ok(words(&[7]));
+                libc::_exit(if ok { 0 } else { 1 });
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+        }
+        ipc::task_destroy(child, 2);
+        assert_eq!(call(10, b"A\0"), Ok(Vec::new()));
+        assert_eq!(call(10, b"B\0"), Ok(words(&[7, 7, 0, 0xd3, 0x89000003, 0x636261])));
+        crate::iokit::check_surface_output(id, &call(10, b"B\0").unwrap());
+        let all = call(10, b"\0").unwrap();
+        assert_eq!(word(&l, 0x28).load(Ordering::Acquire) as usize, all.len() - 12);
+        assert_eq!(word(&l, 0x20).load(Ordering::Acquire), 7);
+        assert_eq!(call(11, b"\0"), Ok(words(&[9])));
+        assert_eq!(word(&l, 0x28).load(Ordering::Acquire), 0);
+        assert_eq!(word(&l, kStBulkAttachments).load(Ordering::Acquire), 77);
+        assert_eq!(call(9, &pair), Ok(words(&[11])));
+        reset();
+        assert_eq!(call(10, b"A\0"), Err(kIOReturnNotFound));
+        shm::free(page);
+        eprintln!("attachments checked");
     }
 
     #[test]

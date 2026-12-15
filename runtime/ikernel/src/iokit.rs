@@ -385,11 +385,14 @@ struct BinParser<'a> {
     p_: &'a [u8],
     pos_: usize,
     objs_: Vec<Value>,
+    // Attachment object references become independent values on readback.
+    // Bound their expanded size as well as the incoming wire representation.
+    attachment_budget: Option<usize>,
 }
 
 impl<'a> BinParser<'a> {
     fn new(p: &'a [u8]) -> Self {
-        BinParser { p_: p, pos_: 0, objs_: Vec::new() }
+        BinParser { p_: p, pos_: 0, objs_: Vec::new(), attachment_budget: None }
     }
 
     fn parse(&mut self, out: &mut Value) -> bool {
@@ -398,7 +401,7 @@ impl<'a> BinParser<'a> {
         }
         self.pos_ = 4;
         let mut end = false;
-        self.one(out, &mut end)
+        self.one(out, &mut end, 0)
     }
 
     fn word(&mut self, w: &mut u32) -> bool {
@@ -410,7 +413,13 @@ impl<'a> BinParser<'a> {
         true
     }
 
-    fn one(&mut self, v: &mut Value, end: &mut bool) -> bool {
+    fn one(&mut self, v: &mut Value, end: &mut bool, depth: usize) -> bool {
+        if let Some(budget) = &mut self.attachment_budget {
+            if depth > 16 || *budget < size_of::<Value>() {
+                return false;
+            }
+            *budget -= size_of::<Value>();
+        }
         let mut key = 0u32;
         if !self.word(&mut key) {
             return false;
@@ -436,11 +445,13 @@ impl<'a> BinParser<'a> {
                     if v.t == T::kDict {
                         let mut k = Value::default();
                         let mut ke = false;
-                        if !self.one(&mut k, &mut ke) {
+                        if !self.one(&mut k, &mut ke, depth + 1)
+                            || (self.attachment_budget.is_some() && k.t != T::kString)
+                        {
                             return false;
                         }
                         let mut val = Value::default();
-                        if !self.one(&mut val, &mut e) {
+                        if !self.one(&mut val, &mut e, depth + 1) {
                             return false;
                         }
                         let mut ks = k.s;
@@ -450,7 +461,7 @@ impl<'a> BinParser<'a> {
                         v.dict.push((ks, val));
                     } else {
                         let mut val = Value::default();
-                        if !self.one(&mut val, &mut e) {
+                        if !self.one(&mut val, &mut e, depth + 1) {
                             return false;
                         }
                         v.arr.push(val);
@@ -495,6 +506,11 @@ impl<'a> BinParser<'a> {
                 if len as usize >= my_index {
                     return false;
                 }
+                if let Some(budget) = &mut self.attachment_budget {
+                    if !attachment_fits(&self.objs_[len as usize], budget, depth) {
+                        return false;
+                    }
+                }
                 *v = self.objs_[len as usize].clone();
                 self.objs_.pop();
                 return true;
@@ -503,6 +519,97 @@ impl<'a> BinParser<'a> {
         }
         self.objs_[my_index] = v.clone();
         true
+    }
+}
+
+fn attachment_fits(v: &Value, budget: &mut usize, depth: usize) -> bool {
+    let cost = size_of::<Value>() + v.s.len();
+    if v.t == T::kNone || depth > 16 || cost > *budget {
+        return false;
+    }
+    *budget -= cost;
+    for (key, value) in &v.dict {
+        if key.len() > *budget {
+            return false;
+        }
+        *budget -= key.len();
+        if !attachment_fits(value, budget, depth + 1) {
+            return false;
+        }
+    }
+    v.arr.iter().all(|child| attachment_fits(child, budget, depth + 1))
+}
+
+// IOSurfaceSetValue uses [value, key]. SetValues sends a dictionary directly
+// or wrapped in a one-element array. Resolve references before merging so
+// deleting one key cannot break another key's serialized value.
+pub(crate) struct SurfaceValues(Value);
+
+impl SurfaceValues {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+        if !matches!(bytes, [0xd3 | 0xd4, 0, 0, 0, ..]) {
+            return None;
+        }
+        let mut parser = BinParser::new(bytes);
+        parser.attachment_budget = Some(8 << 20);
+        let mut root = Value::default();
+        if !parser.parse(&mut root) {
+            return None;
+        }
+        if root.t == T::kArray {
+            match root.arr.len() {
+                1 => root = root.arr.pop()?,
+                2 => {
+                    let key = root.arr.pop()?;
+                    if key.t != T::kString {
+                        return None;
+                    }
+                    root = Value { t: T::kDict, dict: vec![(key.s, root.arr.pop()?)], ..Default::default() };
+                }
+                _ => return None,
+            }
+        }
+        if root.t != T::kDict || root.dict.is_empty() || root.dict.len() > 2048 {
+            return None;
+        }
+        for (key, _) in &mut root.dict {
+            while key.last() == Some(&0) {
+                key.pop();
+            }
+            if key.is_empty() || key.contains(&0) {
+                return None;
+            }
+        }
+        Some(Self(root))
+    }
+
+    pub(crate) fn empty() -> Self {
+        Self(Value { t: T::kDict, ..Default::default() })
+    }
+
+    pub(crate) fn merge(&mut self, updates: Self) {
+        for (key, value) in updates.0.dict {
+            set_prop(&mut self.0, &key, value);
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: &[u8]) {
+        if key.is_empty() {
+            self.0.dict.clear();
+        } else {
+            del_prop(&mut self.0, key);
+        }
+    }
+
+    pub(crate) fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        Some(serialize(if key.is_empty() { &self.0 } else { self.0.get(key)? }))
+    }
+
+    pub(crate) fn store(&self) -> Option<Vec<u8>> {
+        if self.0.dict.len() > 2048 || !attachment_fits(&self.0, &mut (8 << 20), 0) {
+            return None;
+        }
+        Some(if self.0.dict.is_empty() { Vec::new() } else { serialize(&self.0) })
     }
 }
 
@@ -7053,12 +7160,31 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     out.ret = r;
                     return true;
                 }
-                if so.len() > inband_out as usize {
+                if ool_addr != 0 && ool_out != 0 {
+                    if so.len() as u64 > ool_out {
+                        out.ret = kIOReturnNoSpace;
+                        return true;
+                    }
+                    if !so.is_empty() {
+                        if !vm::range_in_guest(ool_addr, so.len() as u64) {
+                            out.ret = kIOReturnBadArgument;
+                            return true;
+                        }
+                        // SAFETY: the guest range above covers the complete serialized result.
+                        unsafe { core::ptr::copy_nonoverlapping(so.as_ptr(), ool_addr as *mut u8, so.len()) };
+                    }
+                    ool_written = so.len() as u64;
+                    inband_out = 0;
+                } else {
+                    if selector == 10 && so.len() > inband_out as usize {
+                        out.ret = kIOReturnNoSpace;
+                        return true;
+                    }
                     so.truncate(inband_out as usize);
-                }
-                if !so.is_empty() || matches!(selector, 0 | 4 | 13 | 34) {
-                    inband_out = so.len() as u32;
-                    obytes = so;
+                    if !so.is_empty() || matches!(selector, 0 | 4 | 10 | 13 | 34) {
+                        inband_out = so.len() as u32;
+                        obytes = so;
+                    }
                 }
             } else if cls == b"IOMobileFramebufferShim" {
                 if iomfb_first(iomfb_method_bit(selector, async_)) {
@@ -7402,10 +7528,65 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) use tests::check_surface_output;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    // Called by the isolated IOSurface fork fixture while its state page is live.
+    pub(crate) fn check_surface_output(id: u32, expected: &[u8]) {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        REGISTRY_READY.store(true, Ordering::Release);
+        let node = g_nodes().len() as c_int;
+        building_nodes().push(Node { cls: b"IOSurfaceRoot".to_vec(), ..Default::default() });
+        let conn = conns().add(Connection::new(node, 0)) as u64;
+        let get = |key: u8, inband: u32, addr: u64, capacity: u64| {
+            let mut body = Vec::new();
+            for x in [10u32, 0, 14, id, 0, 0, u32::from(key), 0, 0, 0, 0, inband, 0] {
+                body.extend_from_slice(&x.to_le_bytes());
+            }
+            body.extend_from_slice(&addr.to_le_bytes());
+            body.extend_from_slice(&capacity.to_le_bytes());
+            let rq = Request {
+                id: 2865,
+                kobj_data: conn,
+                data: body.as_ptr(),
+                data_size: body.len() as u32,
+                ..Default::default()
+            };
+            let mut out = ReplySpec::default();
+            assert!(serve(Kobj::kIoConnect, &rq, &mut out));
+            out
+        };
+        let missing = get(b'Z', 64, 0, 0);
+        assert_eq!(missing.ret, 0);
+        assert_eq!(missing.payload, [0u8; 16]);
+        assert_eq!(get(b'B', 4, 0, 0).ret, kIOReturnNoSpace);
+        assert_eq!(get(b'B', 0, 1, 4096).ret, kIOReturnBadArgument);
+        let len = vm::kPage as usize;
+        // SAFETY: a non-fixed hint in the guest range. Only this fixture maps and releases the page.
+        unsafe {
+            let page = libc::mmap(
+                vm::kHeapRangeLo as *mut _,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert!(vm::range_in_guest(page as u64, len as u64));
+            assert_eq!(get(b'B', 0, page as u64, 4).ret, kIOReturnNoSpace);
+            assert_eq!(*page.cast::<u8>(), 0);
+            let reply = get(b'B', 0, page as u64, len as u64);
+            assert_eq!(reply.ret, 0);
+            assert_eq!(&reply.payload[8..], &(expected.len() as u64).to_le_bytes());
+            assert_eq!(core::slice::from_raw_parts(page.cast::<u8>(), expected.len()), expected);
+            assert_eq!(libc::munmap(page, len), 0);
+        }
+    }
 
     #[test]
     fn phone_data_capacity_matches_the_host_without_altering_other_volumes() {
