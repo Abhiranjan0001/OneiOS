@@ -2592,6 +2592,12 @@ the phone without adb. It never replaces a nonempty root or prepares a custom pa
 Allow 24 GiB free and internet access if the signed device tree is absent from
 the image build cache. See [first switch](../../docs/building.md#first-ikernel-switch-on-iphone182-24b156).
 
+With iOS stopped, `oneios-tool phone --serial SERIAL ikernel prepare-v54 --repair`
+can restore missing `/sbin/launchd` from the verified 24B156 system image in a standard
+default installation. If the entire `/sbin` directory is absent it restores the stock
+directory atomically. It refuses unsafe paths, preserves existing files and rolls back
+the restoration if the native root check fails.
+
 `oneios-tool phone --serial SERIAL ikernel home com.apple.mobilesafari` locates one
 or more requested app IDs in the saved native Dock, pages and folders. It prints
 one-based positions, omits neighboring apps and keeps no layout file. These are
@@ -2745,7 +2751,7 @@ oneios-tool phone stage runtime DIR           # an unpacked runtime package, thr
                                               #   or `none` each; the fork's script since 53abb04, fixed here 2026-11-21)
 oneios-tool phone ikernel backup --out NEW_DIR # verified subset of installed runtime and V54 files
 oneios-tool phone ikernel update [FILE OPTIONS] # update runtime or guest-root files while iOS is stopped
-oneios-tool phone ikernel prepare-v54 [--check]   # first takeover install or read-only preflight
+oneios-tool phone ikernel prepare-v54 [--check|--repair]   # install, check or repair the takeover root
 oneios-tool phone ikernel sync-v54 [FILE OPTIONS] # refresh policy and optionally install guest components
 oneios-tool phone ikernel netbench [--from DIR] # Android and guest loopback with iOS stopped
 oneios-tool phone ikernel aiocheck [--from DIR] # asynchronous file I/O with iOS stopped

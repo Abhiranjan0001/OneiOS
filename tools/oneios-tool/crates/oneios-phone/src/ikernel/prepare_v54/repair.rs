@@ -34,10 +34,9 @@ pub(super) fn repair_firmware(
     problem: &anyhow::Error,
 ) -> Result<()> {
     ensure!(root == stage.join("ikernel-root"), "{problem}. Automatic repair does not change a custom iKernel root");
-    let launchd = root.join("sbin/launchd");
     let message = problem.to_string();
-    if message.contains("/sbin/launchd: No such file or directory") && optional(&launchd)?.is_none() {
-        return repair_launchd(stage, stage_fd, kernel, root, &launchd);
+    if message.contains("/sbin/launchd: No such file or directory") {
+        return repair_launchd(stage, stage_fd, kernel, root);
     }
     ensure!(
         message.contains("cache directory ") || message.contains("dyld_shared_cache_arm64e"),
@@ -109,31 +108,53 @@ fn verified_image(stage: &Path, root: &Path, stage_fd: &File, index: usize, min_
     Ok(image)
 }
 
-fn repair_launchd(stage: &Path, stage_fd: &File, kernel: &Path, root: &Path, live: &Path) -> Result<()> {
-    let parent = live.parent().context("no launchd parent")?;
-    require_direct_dir(parent)
-        .context("cannot restore just launchd: the installed sbin directory is missing or unsafe")?;
+fn check_sbin(path: &Path) -> Result<()> {
+    require_direct_dir(path)?;
+    ensure!(fs::symlink_metadata(path)?.mode() & 0o022 == 0, "refusing group- or world-writable sbin");
+    Ok(())
+}
+
+fn repair_launchd(stage: &Path, stage_fd: &File, kernel: &Path, root: &Path) -> Result<()> {
+    let sbin = root.join("sbin");
+    let launchd_only = optional(&sbin)?.is_some();
+    if launchd_only {
+        check_sbin(&sbin)?;
+        ensure!(optional(&sbin.join("launchd"))?.is_none(), "refusing to replace an existing /sbin/launchd");
+    }
     let image = verified_image(stage, root, stage_fd, 0, 1)?;
     let work = stage.join(".ikernel-launchd-repair");
     fs::DirBuilder::new().mode(0o700).create(&work).context("creating a private launchd repair directory")?;
     let _cleanup = oneios_common::job::temp(&work);
-    println!("iKernel: restoring /sbin/launchd from the verified 24B156 system image");
-    install::extract_v54_launchd(&image, &work).map_err(|e| anyhow::anyhow!("restoring launchd: {e}"))?;
-    let candidate = work.join("launchd");
-    ensure!(regular(&candidate)? > 0, "refusing to install an empty launchd");
-    ensure!(fs::metadata(&candidate)?.permissions().mode() & 0o111 != 0, "launchd is not executable");
-    File::open(&candidate)?.sync_all().context("syncing restored launchd")?;
-    require_direct_dir(parent)?;
+    let target = if launchd_only { "sbin/launchd" } else { "sbin" };
+    let staged = work.join("sbin");
+    fs::create_dir(&staged)?;
+    println!("iKernel: restoring /{target} from the verified 24B156 system image");
+    install::extract_v54_sbin(&image, &staged, launchd_only)
+        .map_err(|e| anyhow::anyhow!("restoring /{target}: {e}"))?;
+    let launchd = staged.join("launchd");
+    ensure!(regular(&launchd)? > 0, "refusing to install an empty launchd");
+    ensure!(fs::metadata(&launchd)?.permissions().mode() & 0o111 != 0, "launchd is not executable");
+    File::open(&launchd)?.sync_all().context("syncing restored launchd")?;
+    // The switch runs with umask 077. Publish a traversable firmware directory
+    // in one no-replace rename, never unpack into a partly installed root.
+    if !launchd_only {
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
+    }
     refuse_live_repair(stage)?;
-    publish_launchd(&candidate, live, || verify_root(kernel, root))?;
-    println!("iKernel: restored /sbin/launchd; iOS data was not changed");
+    if launchd_only {
+        check_sbin(&sbin)?;
+    } else {
+        require_direct_dir(root)?;
+    }
+    publish_launchd(&work.join(target), &root.join(target), || verify_root(kernel, root))?;
+    println!("iKernel: restored /{target}; iOS data was not changed");
     Ok(())
 }
 
 fn publish_launchd(candidate: &Path, live: &Path, verify: impl FnOnce() -> Result<()>) -> Result<()> {
     let original = fs::symlink_metadata(candidate)?;
     rename_without_replacing(candidate, live)
-        .context("could not install launchd without replacing an existing entry")?;
+        .with_context(|| format!("could not restore {} without replacing an existing entry", live.display()))?;
     if let Err(problem) = verify() {
         let current = fs::symlink_metadata(live).context("launchd changed before repair could roll back")?;
         ensure!(
@@ -278,10 +299,63 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn missing_sbin_is_published_as_a_unit_and_never_clobbers_a_racing_install() {
+        let (stage, _cleanup) = super::super::tests::fixture();
+        let root = stage.join("ikernel-root");
+        let live = root.join("sbin");
+        let staged = stage.join(".ikernel-launchd-repair/sbin");
+        fs::create_dir_all(root.join("private/var")).unwrap();
+        fs::write(root.join("private/var/keep"), "saved").unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("launchd"), "stock").unwrap();
+        fs::write(staged.join("another"), "sibling").unwrap();
+        fs::create_dir(&live).unwrap();
+        assert!(publish_launchd(&staged, &live, || panic!("must not validate")).is_err());
+        fs::remove_dir(&live).unwrap();
+        assert!(publish_launchd(&staged, &live, || bail!("bad root")).is_err());
+        assert!(!live.exists());
+        assert!(staged.join("another").is_file());
+        publish_launchd(&staged, &live, || Ok(())).unwrap();
+        assert_eq!(fs::read(live.join("launchd")).unwrap(), b"stock");
+        assert_eq!(fs::read(live.join("another")).unwrap(), b"sibling");
+        assert_eq!(fs::read(root.join("private/var/keep")).unwrap(), b"saved");
+    }
+
+    #[test]
+    fn missing_sbin_checks_identity_first_and_rejects_unsafe_paths() {
+        let (stage, _cleanup) = super::super::tests::fixture();
+        let root = stage.join("ikernel-root");
+        let sbin = root.join("sbin");
+        let kernel = stage.join("runtime/bin/ikernel");
+        let fd = File::open(&stage).unwrap();
+        fs::create_dir(&root).unwrap();
+        let problem = anyhow::anyhow!("/sbin/launchd: No such file or directory (os error 2)");
+        let refused = || repair_firmware(&stage, &fd, &kernel, &root, &problem).unwrap_err().to_string();
+        assert!(refused().contains("no standard firmware install marker"));
+        assert!(!sbin.exists());
+        std::os::unix::fs::symlink(stage.join("runtime"), &sbin).unwrap();
+        assert!(refused().contains("linked or non-directory"));
+        assert!(!stage.join("runtime/launchd").exists());
+        fs::remove_file(&sbin).unwrap();
+        fs::write(&sbin, "keep").unwrap();
+        assert!(refused().contains("linked or non-directory"));
+        assert_eq!(fs::read(&sbin).unwrap(), b"keep");
+        fs::remove_file(&sbin).unwrap();
+        fs::create_dir(&sbin).unwrap();
+        fs::set_permissions(&sbin, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(refused().contains("writable sbin"));
+        fs::set_permissions(&sbin, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("missing", sbin.join("launchd")).unwrap();
+        assert!(refused().contains("existing /sbin/launchd"));
+    }
+
+    #[test]
     fn missing_launchd_uses_system_repair_and_refuses_unidentified_roots() {
         let (stage, _cleanup) = super::super::tests::fixture();
         let root = stage.join("ikernel-root");
         fs::create_dir_all(root.join("sbin")).unwrap();
+        fs::set_permissions(root.join("sbin"), fs::Permissions::from_mode(0o755)).unwrap();
         let kernel = stage.join("runtime/bin/ikernel");
         fs::write(
             &kernel,

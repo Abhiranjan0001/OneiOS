@@ -1022,6 +1022,20 @@ or extracting. The install verifies both volume hashes before running the guest 
 Do not erase a partial root, an existing `disks/` directory or interrupted `.ikernel-prepare/`
 to make a check pass. Preserve them and repair the installation or select hosted XNU.
 See [native startup](native-runtime.md#first-switch-and-loader-check) for the proof lines.
+
+**Repair a missing launchd.** With iOS stopped, install the updated runtime and use
+**Repair iKernel** in OneOS or run `oneios-tool phone --serial SERIAL ikernel prepare-v54 --repair`.
+The default root must have a standard 24B156 installation marker and matching build.
+Allow 1 GiB free for this repair. The tool verifies the staged `os.img` size and SHA-256,
+then restores only `launchd` if `/sbin` exists or the entire stock `/sbin` if it is absent.
+It refuses links, non-directories and group- or world-writable `/sbin` directories.
+It never overwrites an existing entry and rolls back the restoration if the native root
+check fails. Guest data and disks stay in place. Run the check above again before switching.
+For reports like [#327](https://github.com/akshaynexus/OneiOS/issues/327), include
+the complete final **iKernel repair (restore)** or **iKernel repair (verify)** message.
+The initial missing-launchd check alone cannot distinguish a missing file from a
+missing directory. Rebuilding the image preserves the existing native root.
+
 **Normal updates need no host tool.** Install the new runtime in OneOS and switch to
 iKernel. Before stopping Android, the switch updates the default 24B156 root with
 the matching Reims bundle, DNS, audio, camera, GPS and AirPlay settings. It checks

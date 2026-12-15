@@ -135,7 +135,7 @@ pub enum Command {
         /// Only check the existing root or prerequisites. No writes, downloads or guest execution.
         #[arg(long)]
         check: bool,
-        /// Restore the default root's 24B156 OS cryptex without touching guest data.
+        /// Repair a missing launchd, missing sbin directory or damaged OS cryptex in the default 24B156 root.
         #[arg(long, conflicts_with = "check")]
         repair: bool,
         /// Work on this machine's OneiOS stage directly instead of using adb (used by the phone switch)

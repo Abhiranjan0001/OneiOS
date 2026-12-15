@@ -365,21 +365,25 @@ pub fn extract_v54_os_cryptex(image: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Extract only the stock System-volume launchd to a private staging directory.
+/// Extract the stock System-volume /sbin, or only launchd when the directory survives.
 /// The caller verifies the 24B156 image hash and never extracts into the live root.
-pub fn extract_v54_launchd(image: &Path, dest: &Path) -> Result<()> {
+pub fn extract_v54_sbin(image: &Path, dest: &Path, launchd_only: bool) -> Result<()> {
     let dest = direct_path(dest)?;
     if fs::read_dir(&dest).map_err(path_err("open", &dest))?.next().is_some() {
-        return Err(errorf!("{}: expected an empty launchd staging directory", dest.display()));
+        return Err(errorf!("{}: expected an empty sbin staging directory", dest.display()));
     }
     let image = Image::open_plain(&staged_file(image)?)?;
-    let opts = ExtractOptions {
-        filter: Some(Box::new(|_, entries| {
-            entries.into_iter().filter(|entry| entry.name == "launchd" && entry.kind == DT_REG).collect()
-        })),
-        after_write: None,
+    let opts = if launchd_only {
+        ExtractOptions {
+            filter: Some(Box::new(|_, entries| {
+                entries.into_iter().filter(|entry| entry.name == "launchd" && entry.kind == DT_REG).collect()
+            })),
+            after_write: None,
+        }
+    } else {
+        install_options(&dest, true, "")
     };
-    extract(&image, "/sbin", &dest, opts, None).map_err(|e| e.wrap("extracting launchd"))?;
+    extract(&image, "/sbin", &dest, opts, None).map_err(|e| e.wrap("extracting the sbin repair files"))?;
     staged_file(&dest.join("launchd"))?;
     Ok(())
 }
