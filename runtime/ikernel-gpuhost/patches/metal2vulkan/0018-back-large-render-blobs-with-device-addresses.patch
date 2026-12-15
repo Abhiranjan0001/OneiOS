@@ -11,19 +11,19 @@ Carry table bytes through function and stage artifacts, count them
 in pipeline footprint and content digests, and invalidate prior keys
 and cache encodings. Device addresses never enter the cache.
 
----
 diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 342831c7..ef116f75 100644
 --- a/crates/metal2vulkan/src/cache/codec.rs
 +++ b/crates/metal2vulkan/src/cache/codec.rs
-@@ -892,6 +892,7 @@
-         DepthRangeFold,
-         GroupCountsAddress,
+@@ -895,6 +895,7 @@ codec_enum! {
          FetchedPlane { color },
+         TextureRows(f0),
+         RowsTable,
 +        RenderConstantAddress(f0),
      }
      Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
  }
-@@ -1254,7 +1255,7 @@
+@@ -1261,7 +1262,7 @@ codec_struct! {
      RelocatableModule { words, relocs, requirements }
      FunctionArtifact {
          key, module, interface, facts, subgroup, reconvergence, precision, strategies,
@@ -32,7 +32,7 @@ diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/ca
      }
      StageReflection { bindings, attributes }
      SlotWrite { name, parameter, binding_type, index, count, used, access, writes }
-@@ -1292,7 +1293,7 @@
+@@ -1299,7 +1300,7 @@ codec_struct! {
      StageModule {
          stage, entry_point, spirv, specialization, required_subgroup_size, stage_flags,
          reconvergence, precision_notes, strategies, rounded_colors, own_pixel_textures,
@@ -42,30 +42,32 @@ diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/ca
      SpecializationLayout { constants }
      SpecConstant { id, key, size, default }
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 68fdad10..531090dc 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
-@@ -60,7 +60,7 @@
+@@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2468;
-+pub const SEMANTICS_VERSION: u32 = 2469;
+-pub const SEMANTICS_VERSION: u32 = 2477;
++pub const SEMANTICS_VERSION: u32 = 2478;
 
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
-@@ -70,7 +70,7 @@
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2477;
  /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
  /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
  /// bumps it says what changed; this comment keeps no history.
--pub const ARTIFACT_FORMAT_VERSION: u32 = 630;
-+pub const ARTIFACT_FORMAT_VERSION: u32 = 631;
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 633;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 634;
 
  /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
  /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
 diff --git a/crates/metal2vulkan/src/cache/tests.rs b/crates/metal2vulkan/src/cache/tests.rs
+index 926b4682..ac64e83f 100644
 --- a/crates/metal2vulkan/src/cache/tests.rs
 +++ b/crates/metal2vulkan/src/cache/tests.rs
-@@ -655,6 +655,14 @@
+@@ -655,6 +655,14 @@ fn the_version_602_member_round_trips() {
      assert_eq!(decode::<PrecisionNote>(&encode(&note)), Ok(note));
  }
 
@@ -80,7 +82,7 @@ diff --git a/crates/metal2vulkan/src/cache/tests.rs b/crates/metal2vulkan/src/ca
  /// The precision notes format versions 153, 155 and 161 joined from every side encode and decode
  /// together in one render pipeline: `PrecisionNote::CubeGradientFootprint`,
  /// `HalfTexelConversion` and `SrgbTexelDecode`, each beside the others rather than only on its own
-@@ -974,6 +982,24 @@
+@@ -974,6 +982,24 @@ fn a_content_digest_is_the_content_not_the_key() {
      let mut edited = render.clone();
      edited.graphics.alpha_to_one = !edited.graphics.alpha_to_one;
      assert_ne!(edited.content_digest(), digest);
@@ -106,9 +108,10 @@ diff --git a/crates/metal2vulkan/src/cache/tests.rs b/crates/metal2vulkan/src/ca
 
  /// A render descriptor's linked-use answers and reflection decode as they were encoded, under
 diff --git a/crates/metal2vulkan/src/library/compiled.rs b/crates/metal2vulkan/src/library/compiled.rs
+index f0d49045..48ae0264 100644
 --- a/crates/metal2vulkan/src/library/compiled.rs
 +++ b/crates/metal2vulkan/src/library/compiled.rs
-@@ -301,6 +301,8 @@
+@@ -301,6 +301,8 @@ pub struct FunctionArtifact {
      pub key: FunctionCompileKey,
      /// SPIR-V words with their link-assigned literals still symbolic.
      pub module: RelocatableModule,
@@ -118,6 +121,7 @@ diff --git a/crates/metal2vulkan/src/library/compiled.rs b/crates/metal2vulkan/s
      pub interface: StageInterface,
      /// Runtime facts the function depends on.
 diff --git a/crates/metal2vulkan/src/lower/access/blob.rs b/crates/metal2vulkan/src/lower/access/blob.rs
+index 02a2a0a5..47bdac3e 100644
 --- a/crates/metal2vulkan/src/lower/access/blob.rs
 +++ b/crates/metal2vulkan/src/lower/access/blob.rs
 @@ -6,13 +6,11 @@
@@ -138,7 +142,7 @@ diff --git a/crates/metal2vulkan/src/lower/access/blob.rs b/crates/metal2vulkan/
 
  use std::sync::Arc;
 
-@@ -20,11 +18,12 @@
+@@ -20,11 +18,12 @@ use crate::air::ir::{CastOp, Const, Inst, InstId, InstKind, Value, ValueId};
  use crate::error::{AccessCause, DiagName, Error, IdentityCause, Unsupported};
  use crate::lower::emit::EmitCx;
  use crate::lower::select::SelectCx;
@@ -152,7 +156,7 @@ diff --git a/crates/metal2vulkan/src/lower/access/blob.rs b/crates/metal2vulkan/
  use crate::spirv::builder::FunctionBuilder;
  use crate::spirv::error::BResult;
  use crate::spirv::ids::{DemoteTy, Value as SValue};
-@@ -32,6 +31,7 @@
+@@ -32,6 +31,7 @@ use crate::spirv::ir::BinOp;
 
  use super::emit::index_u32;
  use super::local::LocalPtr;
@@ -160,7 +164,7 @@ diff --git a/crates/metal2vulkan/src/lower/access/blob.rs b/crates/metal2vulkan/
  use super::root_sets::SetFacts;
  use super::{is_ptr_ty, operand, refuse, GepTerms};
 
-@@ -143,10 +143,7 @@
+@@ -143,10 +143,7 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>,
      Ok(Some(DemoteTy::ArenaOffset))
  }
 
@@ -172,7 +176,7 @@ diff --git a/crates/metal2vulkan/src/lower/access/blob.rs b/crates/metal2vulkan/
  pub fn use_blob(cx: &mut SelectCx<'_>) -> Result<(), Error> {
      if cx.families.access.blob.is_some() {
          return Ok(());
-@@ -156,13 +153,17 @@
+@@ -156,13 +153,17 @@ pub fn use_blob(cx: &mut SelectCx<'_>) -> Result<(), Error> {
          None => return Err(cx.invariant("a blob pointer without a blob")),
      };
      let len = bytes.len() as u64;
@@ -192,7 +196,7 @@ diff --git a/crates/metal2vulkan/src/lower/access/blob.rs b/crates/metal2vulkan/
      Ok(())
  }
 
-@@ -311,19 +312,47 @@
+@@ -311,19 +312,47 @@ pub fn load_at(
      let Some(decl) = cx.decl.families.access.blob else {
          return Err(cx.fail("the constant blob is not declared"));
      };
@@ -247,9 +251,10 @@ diff --git a/crates/metal2vulkan/src/lower/access/blob.rs b/crates/metal2vulkan/
 
  /// Load `leaf` at byte offset `off` of `mem`, whose bytes number `size`: the leaf, or zero where
 diff --git a/crates/metal2vulkan/src/lower/access/emit.rs b/crates/metal2vulkan/src/lower/access/emit.rs
+index e99b4154..c51e76e6 100644
 --- a/crates/metal2vulkan/src/lower/access/emit.rs
 +++ b/crates/metal2vulkan/src/lower/access/emit.rs
-@@ -582,6 +582,7 @@
+@@ -582,6 +582,7 @@ pub(super) fn access_at(
              return Err(cx.fail("a store through a pointer into the constant blob"));
          }
          let root = fat_part(fb, p, 0)?;
@@ -257,7 +262,7 @@ diff --git a/crates/metal2vulkan/src/lower/access/emit.rs b/crates/metal2vulkan/
          let mut cases: Vec<(Vec<u32>, ArmFn<'_, ()>)> = Vec::with_capacity(prepared.len() + 1);
          for (r, _, prep) in prepared.iter().copied() {
              let arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
-@@ -591,7 +592,7 @@
+@@ -591,7 +592,7 @@ pub(super) fn access_at(
              cases.push((vec![r], arm));
          }
          let arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
@@ -267,9 +272,10 @@ diff --git a/crates/metal2vulkan/src/lower/access/emit.rs b/crates/metal2vulkan/
          });
          cases.push((vec![BLOB_ROOT], arm));
 diff --git a/crates/metal2vulkan/src/lower/access/mod.rs b/crates/metal2vulkan/src/lower/access/mod.rs
+index 440757ce..9326099b 100644
 --- a/crates/metal2vulkan/src/lower/access/mod.rs
 +++ b/crates/metal2vulkan/src/lower/access/mod.rs
-@@ -903,8 +903,8 @@
+@@ -903,8 +903,8 @@ pub struct Declared {
      pub views: Vec<Option<View>>,
      /// The arenas.
      pub local: local::LocalDecl,
@@ -281,9 +287,10 @@ diff --git a/crates/metal2vulkan/src/lower/access/mod.rs b/crates/metal2vulkan/s
      pub units: Vec<views::UnitViews>,
      /// A tile function's attachment images and render area ([`tile`]).
 diff --git a/crates/metal2vulkan/src/lower/push.rs b/crates/metal2vulkan/src/lower/push.rs
+index 2360550c..a1ae0d8c 100644
 --- a/crates/metal2vulkan/src/lower/push.rs
 +++ b/crates/metal2vulkan/src/lower/push.rs
-@@ -175,6 +175,7 @@
+@@ -175,6 +175,7 @@ pub const fn shape(f: PushField) -> FieldShape {
          | PushField::TessellationFactorAddress
          | PushField::PatchIndexAddress
          | PushField::ControlPointIndexAddress
@@ -292,9 +299,10 @@ diff --git a/crates/metal2vulkan/src/lower/push.rs b/crates/metal2vulkan/src/low
          // A Metal address, low word first: the same eight bytes as a `u64`, readable without
          // `shaderInt64`.
 diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+index 3fb4ccde..d76a5315 100644
 --- a/crates/metal2vulkan/src/lower/select.rs
 +++ b/crates/metal2vulkan/src/lower/select.rs
-@@ -1768,6 +1768,7 @@
+@@ -1770,6 +1770,7 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
          | PushField::StencilBit
          | PushField::RenderTargetArrayLength
          | PushField::PrivateArenaAddress
@@ -303,6 +311,7 @@ diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/l
          | PushField::DepthRangeFold
          | PushField::IndirectRange
 diff --git a/crates/metal2vulkan/src/memory/blob.rs b/crates/metal2vulkan/src/memory/blob.rs
+index a5bf618d..0a37c6dd 100644
 --- a/crates/metal2vulkan/src/memory/blob.rs
 +++ b/crates/metal2vulkan/src/memory/blob.rs
 @@ -5,9 +5,9 @@
@@ -346,7 +355,7 @@ diff --git a/crates/metal2vulkan/src/memory/blob.rs b/crates/metal2vulkan/src/me
  }
 
  /// The most bytes a blob the module holds may have:
-@@ -46,9 +57,20 @@
+@@ -46,9 +57,20 @@ pub struct ModuleWords {
      pub words: u32,
  }
 
@@ -371,9 +380,10 @@ diff --git a/crates/metal2vulkan/src/memory/blob.rs b/crates/metal2vulkan/src/me
 
  /// The module's words of `bytes`: a `Private` `u32` array initialized with the bytes'
 diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/memory/plan.rs
+index 534e5f5e..359db751 100644
 --- a/crates/metal2vulkan/src/memory/plan.rs
 +++ b/crates/metal2vulkan/src/memory/plan.rs
-@@ -363,8 +363,8 @@
+@@ -363,8 +363,8 @@ pub struct MemoryPlan {
      /// merge, escape, or reinterpret its bytes) unless it lives in device memory
      /// ([`ArenaLayout::device`]), and each typed alloca (a recursion's call stacks
      /// among them) and each constant held as a `Private` variable that some access indexes at run
@@ -384,7 +394,7 @@ diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/me
      /// the run knows, at their size. An object reached only at constant offsets counts
      /// nothing: a driver holds its parts in registers. Nothing is shared between objects whose
      /// lives do not overlap, so the sum is conservative.
-@@ -862,9 +862,9 @@
+@@ -862,9 +862,9 @@ impl Planner<'_> {
      /// The bytes of private memory a thread holds where a driver backs it with scratch memory
      /// ([`MemoryPlan::private_bytes`]): the private arena's size where it is not in device memory,
      /// and the allocation size of each
@@ -397,7 +407,7 @@ diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/me
      /// holds each as its two elements ([`super::fragment::bytes`]).
      fn private_bytes(
          &self,
-@@ -908,7 +908,9 @@
+@@ -908,7 +908,9 @@ impl Planner<'_> {
          };
          let in_blob = |c: &&ConstGlobalPlan| matches!(c.form, ConstGlobalForm::Blob { .. });
          if let Some(blob) = blob {
@@ -409,9 +419,10 @@ diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/me
                  bytes = bytes.saturating_add(size);
              }
 diff --git a/crates/metal2vulkan/src/pipeline/api_tests.rs b/crates/metal2vulkan/src/pipeline/api_tests.rs
+index 9ff1d2cf..30541258 100644
 --- a/crates/metal2vulkan/src/pipeline/api_tests.rs
 +++ b/crates/metal2vulkan/src/pipeline/api_tests.rs
-@@ -26,6 +26,7 @@
+@@ -26,6 +26,7 @@ fn stage_module_bytes_are_little_endian_words() {
          stage: vk::ShaderStage::COMPUTE,
          entry_point: "main".into(),
          spirv: Arc::from(vec![0x0723_0203u32, 0x0001_0500]),
@@ -420,9 +431,10 @@ diff --git a/crates/metal2vulkan/src/pipeline/api_tests.rs b/crates/metal2vulkan
          required_subgroup_size: None,
          stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
 diff --git a/crates/metal2vulkan/src/pipeline/artifact.rs b/crates/metal2vulkan/src/pipeline/artifact.rs
+index 1e002e58..d6e08751 100644
 --- a/crates/metal2vulkan/src/pipeline/artifact.rs
 +++ b/crates/metal2vulkan/src/pipeline/artifact.rs
-@@ -75,6 +75,10 @@
+@@ -75,6 +75,10 @@ fn vector_bytes<T>(capacity: usize) -> u64 {
  fn stage_footprint(stage: &StageModule) -> u64 {
      stage.entry_point.capacity() as u64
          + vector_bytes::<u32>(stage.spirv.len())
@@ -433,7 +445,7 @@ diff --git a/crates/metal2vulkan/src/pipeline/artifact.rs b/crates/metal2vulkan/
          + vector_bytes::<SpecConstant>(stage.specialization.constants.capacity())
          + vector_bytes::<PrecisionNote>(stage.precision_notes.capacity())
          + vector_bytes::<u32>(
-@@ -124,6 +128,9 @@
+@@ -124,6 +128,9 @@ pub struct StageModule {
      pub entry_point: String,
      /// SPIR-V 1.5 words, relocated for this pipeline.
      pub spirv: Arc<[u32]>,
@@ -444,9 +456,10 @@ diff --git a/crates/metal2vulkan/src/pipeline/artifact.rs b/crates/metal2vulkan/
      /// local size of 1): create each compute `VkPipeline` with the values its dispatch gives
      /// the constants' keys, never from this stage's defaults.
 diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index 9d3ffc34..9c495f95 100644
 --- a/crates/metal2vulkan/src/pipeline/compile.rs
 +++ b/crates/metal2vulkan/src/pipeline/compile.rs
-@@ -3274,6 +3274,13 @@
+@@ -3274,6 +3274,13 @@ fn lower_bounded<K>(
      let artifact = Arc::new(FunctionArtifact {
          key,
          module,
@@ -461,9 +474,10 @@ diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/s
          facts: plan.facts.clone(),
          subgroup: plan.subgroup,
 diff --git a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulkan/src/pipeline/compile/api.rs
+index 6f37c6db..8093e789 100644
 --- a/crates/metal2vulkan/src/pipeline/compile/api.rs
 +++ b/crates/metal2vulkan/src/pipeline/compile/api.rs
-@@ -1660,6 +1660,7 @@
+@@ -1667,6 +1667,7 @@ fn stage_module(c: &CompiledFunction, linked: &Linked, i: usize) -> Result<Stage
          stage: a.interface.vk_stage(),
          entry_point: ENTRY_NAME.to_owned(),
          spirv: words,
@@ -472,9 +486,10 @@ diff --git a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulk
          required_subgroup_size: a.subgroup.size,
          stage_flags,
 diff --git a/crates/metal2vulkan/src/pipeline/link/band.rs b/crates/metal2vulkan/src/pipeline/link/band.rs
+index 67f172d8..ae733546 100644
 --- a/crates/metal2vulkan/src/pipeline/link/band.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/band.rs
-@@ -374,6 +374,7 @@
+@@ -374,6 +374,7 @@ impl LineBand {
                      stage,
                      entry_point: ENTRY_NAME.to_owned(),
                      spirv: words.into(),
@@ -483,9 +498,10 @@ diff --git a/crates/metal2vulkan/src/pipeline/link/band.rs b/crates/metal2vulkan
                      required_subgroup_size: None,
                      stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
 diff --git a/crates/metal2vulkan/src/pipeline/link/mesh.rs b/crates/metal2vulkan/src/pipeline/link/mesh.rs
+index da59125a..080760b2 100644
 --- a/crates/metal2vulkan/src/pipeline/link/mesh.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/mesh.rs
-@@ -142,6 +142,7 @@
+@@ -142,6 +142,7 @@ impl Launcher {
                  stage: vk::ShaderStage::TASK_EXT,
                  entry_point: ENTRY_NAME.to_owned(),
                  spirv: words.into(),
@@ -494,9 +510,10 @@ diff --git a/crates/metal2vulkan/src/pipeline/link/mesh.rs b/crates/metal2vulkan
                  required_subgroup_size: None,
                  stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
 diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs b/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
+index efde7a50..03a0869a 100644
 --- a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
-@@ -403,6 +403,7 @@
+@@ -403,6 +403,7 @@ pub fn synthesized_stages(
                  stage,
                  entry_point: ENTRY_NAME.to_owned(),
                  spirv: words.into(),
@@ -505,9 +522,10 @@ diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs b/crates/
                  required_subgroup_size: None,
                  stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
 diff --git a/crates/metal2vulkan/src/pipeline/link/tests.rs b/crates/metal2vulkan/src/pipeline/link/tests.rs
+index 02f9c99f..67a2831d 100644
 --- a/crates/metal2vulkan/src/pipeline/link/tests.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/tests.rs
-@@ -174,6 +174,7 @@
+@@ -175,6 +175,7 @@ pub(super) fn artifact(
      FunctionArtifact {
          key: FunctionCompileKey::new([0; 32]),
          module,
@@ -516,9 +534,10 @@ diff --git a/crates/metal2vulkan/src/pipeline/link/tests.rs b/crates/metal2vulka
          facts: Vec::new(),
          subgroup: SubgroupRequirement::NONE,
 diff --git a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/pipeline/mod.rs
+index d81f1941..b680cf9f 100644
 --- a/crates/metal2vulkan/src/pipeline/mod.rs
 +++ b/crates/metal2vulkan/src/pipeline/mod.rs
-@@ -105,6 +105,7 @@
+@@ -105,6 +105,7 @@ pub(crate) mod table;
  pub(crate) mod testing;
  pub(crate) mod vertex;
 
@@ -527,9 +546,10 @@ diff --git a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/p
      ComputePipeline, ComputePipelineMetalInfo, ModuleStats, PrecisionNote, Reconvergence,
      RenderPipeline, RuntimeDependency, SpecConstant, SpecializationLayout, StageModule,
 diff --git a/crates/metal2vulkan/src/pipeline/sym.rs b/crates/metal2vulkan/src/pipeline/sym.rs
+index 7251e7aa..33587eb2 100644
 --- a/crates/metal2vulkan/src/pipeline/sym.rs
 +++ b/crates/metal2vulkan/src/pipeline/sym.rs
-@@ -687,6 +687,9 @@
+@@ -716,6 +716,9 @@ pub enum PushField {
      /// dispatch that may run beside it reaches those slots. Nothing is zeroed: the arena's bytes
      /// are undefined until the thread writes them, as Metal's private memory is.
      PrivateArenaAddress,
@@ -539,6 +559,3 @@ diff --git a/crates/metal2vulkan/src/pipeline/sym.rs b/crates/metal2vulkan/src/p
      // The check's fields come last in the order: what every access reads is placed ahead of what
      // only a checked access reads, so where a function's fields spill into its parameter block
      // they are the first to go.
-
---
-2.51.0

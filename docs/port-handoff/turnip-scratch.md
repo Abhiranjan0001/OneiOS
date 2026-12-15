@@ -153,8 +153,9 @@ remain in the cached pipeline and take space on the GPU.
 Metal [0018](../../runtime/ikernel-gpuhost/patches/metal2vulkan/0018-back-large-render-blobs-with-device-addresses.patch)
 uses a bounds-checked device address for large constant blobs in vertex
 and fragment stages. The linked pipeline holds the original bytes.
-Cache keys change with semantics version 2469, the encoding moves to
-631, and the content digest covers the table even when two stages
+On [Metal2Vulkan 13d88d6e](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec)
+the patch raises the semantics version from 2477 to 2478 and the artifact
+format from 633 to 634. The content digest covers the table even when two stages
 emit identical shader code. An update can therefore trigger cold compiles.
 
 [0019](../../runtime/ikernel-gpuhost/patches/metal2vulkan/0019-bind-render-tables-for-the-pipeline-lifetime.patch)
