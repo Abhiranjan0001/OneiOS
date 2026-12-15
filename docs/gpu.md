@@ -11,14 +11,21 @@ private GPU-host RSS and system or cgroup headroom no larger than that
 footprint. It samples at most once per 100 ms during overlap. Only then
 does it leave extra variants to Metal's existing first-use path, counted
 as `render-finishes-deferred`. With room or no reading it keeps normal
-parallelism. This does not disable wallpapers, limit compute workers,
-change the A840-only purge, or prevent a required draw from compiling.
+parallelism. Wallpaper rendering, required draws and compute worker
+counts are unchanged. Patch 0018 uses the same driver selection for
+background heap reclamation.
 
-Host-tested, not booted. A deferred variant may make its first draw slower;
-one large compile can still exhaust memory. To verify, repeat the Flocon
+Deferring a variant can make its first draw slower.
+One large compile can still exhaust memory. To verify, repeat the Flocon
 wallpaper launch and lock/wake test with the extension enabled. Check the
 counter, scanout, GPU-host private RSS, allocation failures and clean return
-to One UI. To roll back, remove 0017 and rebuild the native GPU library.
+to One UI. To revert both changes, rebuild the native GPU library with
+the series ending at 0016. See the [phone checks](port-handoff/s26-compile.md).
+
+If the GPU listener stops accepting connections, iKernel [spaces out new
+connection attempts](port-handoff/gpu-host-reconnect.md) after a refusal.
+Existing connections stay available. The retry change was host-tested separately
+after the S24 Ultra run.
 
 > **The Galaxy A56 (Xclipse 540, iOS 16.5)** has its own GPU port, Metal on Mesa radeonsi without Vulkan: [a56-gpu.md](a56-gpu.md) (2026-11-24). The **Galaxy A55 (Xclipse 530)** shares the amdgpu render node but not yet the renderer: its first path is 2D (`gpu=2d`, [a55.md](a55.md)).
 
@@ -2738,17 +2745,16 @@ temperatures. Compare scanout FPS, drops, release waits, 50 ms warnings,
 BackBoard delivery and thermal pressure. Check wallpaper, app transitions and
 lock/wake for stale frames.
 
-### Native S26 Ultra compiler memory
+### Native Turnip compiler memory
 
 The [S26 Ultra capture and test procedure](port-handoff/s26-compile.md)
 document an Android low-memory failure during pipeline creation. On Android
-Turnip Adreno 840, Reims can ask bionic to reclaim unused heap pages after
+Turnip, Reims can ask bionic to reclaim unused heap pages after
 a compile takes at least 250 ms. A background thread checks the private
 resident footprint and the available memory before requesting a purge.
-The existing compile pool, graphics pipeline creation, clocks, rendering
-features and thermal limits are unchanged.
-Host-tested only. The capture used a different Reims revision. No post-change
-S26 Ultra memory profile is available.
+If Android refuses the optional worker, a later heavy compile retries the
+start. Required workers retain their existing error handling. There is no
+fixed compiler cap. Clocks, rendering features and thermal limits are unchanged.
 
 ### Native scanout fence ownership after Boot 35
 

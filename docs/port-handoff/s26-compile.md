@@ -1,4 +1,4 @@
-# S26 Ultra native iKernel GPU memory failure
+# Native iKernel GPU memory pressure on Android Turnip
 
 ## Phone evidence before the change
 
@@ -69,18 +69,31 @@ miss that path. The logs support concurrent in-process compilation as a
 likely source of the spike. They do not identify a particular app, shader
 or repeated descriptor.
 
+## December crash reports
+
+One 0.1.87 session started shedding guest processes at +66 s. The driver
+reported signal 11 during `vkCreateGraphicsPipelines` around +119 s and
+the GPU host ended with signal 9 at +125 s. The log lacks the previous
+`Turnip A840 active` line and does not identify the GPU.
+
+A second archive contained six sessions. Four on 0.1.86 through 0.1.88
+reported three or four pipeline failures together around +75 to +80 s,
+`mprotect failed on atexit array: Out of memory`, then GPU-host signal 9
+and exit 4. The last two sessions ran for 536 and 517 seconds and exited
+normally. These logs show memory exhaustion but lack per-allocation stacks
+and the kernel kill record. They cannot establish the culprit shader,
+the amount of reusable heap or the sender of signal 9.
+
 ## What changed on the OneiOS pins
 
-The [Reims overlay](../../runtime/ikernel-gpuhost/patches/reims-vgpu/0016-android-reclaim-unused-a840-heap-under-pressure.patch)
-enables background heap reclamation for the Android device selected at Vulkan startup when
-the driver ID is `MESA_TURNIP` and the device ID is `0x44050a31` or
-`0x44050a21`. These match the two Adreno 840 entries in the pinned
-`freedreno_devices.py`. Turnip sets `deviceID` from the chip ID in
-`tu_device.cc`. The submitted trace confirms `libvulkan_freedreno.so`
-on SM-S948B but does not report its Vulkan device ID.
+[Reims overlay 0018](../../runtime/ikernel-gpuhost/patches/reims-vgpu/0018-android-reclaim-unused-turnip-heap-after-heavy-compiles.patch)
+uses the Vulkan driver's `MESA_TURNIP` identity for both memory policies.
+Previously only Adreno 840 IDs `0x44050a31` and `0x44050a21` could request
+heap reclamation. [Overlay 0017](https://github.com/akshaynexus/OneiOS/pull/304)
+already defers overlapping speculative render finishes under pressure.
+Required draws can still compile and the compile pool retains all workers.
 
-The original compiler pool and all Vulkan pipeline creation paths remain
-unchanged. A completed compile that took at least 250 ms signals the existing
+A completed compile that took at least 250 ms signals the existing
 background trim worker. That thread reads resident minus shared pages from
 `/proc/self/statm`. For a footprint of at least 1 GiB it checks the smaller
 of system `MemAvailable` and any applicable cgroup v2 headroom. It requests
@@ -88,6 +101,11 @@ of system `MemAvailable` and any applicable cgroup v2 headroom. It requests
 footprint. Missing measurements skip the purge. A one-second cooldown after
 a request combines further signals. Compiler workers never wait for a purge
 to complete, although bionic may contend with other allocator activity.
+
+A refused optional thread start used to call the fatal thread launcher.
+The next heavy make can now retry the start. This is separate from the
+[GPU client worker fix](https://github.com/akshaynexus/OneiOS/pull/303).
+Neither fix guarantees that a process already out of memory can recover.
 
 At the first three samples the worker would leave the pages available for
 reuse. The last two meet the threshold if a heavy compile completes. The
@@ -101,25 +119,52 @@ One UI return path are unchanged.
 The build uses the existing GPU toolchain and the pins above.
 
 ```sh
-oneios-tool build ikernel gpu --gpu-parts lib --out out/s26-gpu
+oneios-tool build ikernel gpuhost gpu --gpu-parts lib --out out/s26-gpu
 (cd runtime/ikernel-gpuhost && cargo test --locked --offline --workspace)
 (cd tools/oneios-tool && cargo test --locked --offline -p oneios-tool --bin oneios-tool build_ikernel_gpu::tests)
 ```
 
-Host checks cover the GPU host, builder, device selection, memory and
-cgroup parsing, threshold replay and request coalescing. The replay uses
-the five supplied samples. It verifies when the worker would request a purge.
-The amount reclaimed and any effect on frame timing require a phone run.
+Host checks passed for the GPU host (73), builder (10), Reims pressure,
+driver and worker failure cases (15) and compile pool (12). All 33 dynamic
+library exports matched the previous build.
 
-**Not booted.** This change is separate from 0.1.85. Keep the previous
-runtime for rollback. On a matching OneiOS build, replace the runtime's
-`lib/libreims_vgpu.so` with `out/s26-gpu/gpu/lib/libreims_vgpu.so` before
-staging the runtime. For another fork, apply the Reims overlay against that
+### S24 Ultra, 24B156, December 14–15
+
+The first two sessions are historical comparisons. They had different
+workloads and starting temperatures. The final session used 0.1.88 with
+the rebuilt GPU host, compiler helper and library on top of `f42c0444`.
+All three logs showed `touch: hardware double-tap wake enabled` and a
+content-bearing first frame. Times start at the first timestamped line.
+
+| Session | First frame | Logged seconds | Best 10 s flips | First 30 s case / SoC |
+| --- | ---: | ---: | ---: | ---: |
+| 0.1.83 baseline | 11.26 s | 13,516 | 1,201 | 39.0 / 93.9 °C |
+| 0.1.88 with broader reclaim only | 12.29 s | 484 | 1,201 | 44.6 / 95.0 °C |
+| Combined GPU build | 12.74 s | 154 | 1,188 | 30.6 / 91.1 °C |
+
+The combined build logged `Turnip active, Android heap reclaim under memory pressure`.
+The three 120 Hz touch runs used `oneios-tool phone ikernel bench` with
+`--seconds 20`, `26` and `20` respectively. Complete windows yielded
+1,594 frames in 18.64 s (85.52 FPS), 2,500 in 24.16 s (103.48 FPS) and
+1,883 in 18.11 s (103.98 FPS after lock and wake). The first run had
+two logged presents over 50 ms. All had zero reported drops and release
+waits. These are scanout counters, not a physical panel measurement.
+
+GPU-host RSS samples were 467.2, 460.4 and 470.6 MiB. No pressure-triggered
+purge was observed. The peak 30 s case sample was 39.5 °C. The session
+exited 0 and One UI returned in place with SELinux enforcing.
+
+### Reproduction on the affected device
+
+**Not booted on the reporting phones.** Keep the previous runtime for
+rollback. On a matching OneiOS build, stage `bin/ikernel-gpuhost` from
+`out/s26-gpu/` with `bin/reims-vgpu-compile` and `lib/libreims_vgpu.so`
+from `out/s26-gpu/gpu/`. For another fork, apply the Reims overlay against that
 fork's sources and rebuild its matching library. Do not assume ABI or
 driver compatibility from a similar product name.
 
-1. Check for `reims-vgpu: Turnip A840 active, Android heap reclaim under memory pressure`
-   at device creation. An unmatched device retains its existing policy.
+1. Check for `reims-vgpu: Turnip active, Android heap reclaim under memory pressure`
+   at device creation. A non-Turnip device retains its existing policy.
 2. Repeat the same cold workload with comparable starting temperature and
    available memory. Compare GPU host RSS, RssAnon, Scudo mappings, faults,
    system MemAvailable and thermal readings through startup and steady state.
