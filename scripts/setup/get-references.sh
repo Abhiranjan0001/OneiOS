@@ -69,6 +69,7 @@ droidvm-meta-repo    https://github.com/Droid-VM/droidvm-meta-repo.git    a18ec7
 macOS-DroidVM        https://github.com/Droid-VM/macOS-DroidVM.git        77f761485bfc2c2e379ee49eb5c6a25c19b98739 main
 gunyah_host_mod      https://github.com/Droid-VM/gunyah_host_mod.git      44e8ae5a088a3a35290a5cacb205640cff187b99 droidvm
 XnuPrelink           https://github.com/UniXNU/XnuPrelink.git             9b950f2e104da77f494e8f2735c6f044f0e4db4d main
+XnuPrelink-kb-fixtures https://github.com/UniXNU/XnuPrelink.git             e1b222b7403073fbfd79fedbcbbb2632a313abbd main
 Jesvi-iOS            https://github.com/jesvi-eulah/Jesvi-iOS.git         a13e4060dbc81b9db54f4688efbd51e695998420 main
 OneiOS-A56           https://github.com/Musicalista/OneiOS-A56.git        c83b9cae30207d8256cdbf1ad6bb4d81405df8cd main
 Apkeep               https://github.com/EFForg/apkeep.git                 3356f137e34b50c3ae198d23d09dd2aab8799310 v1.1.0
@@ -122,10 +123,31 @@ list() { # TABLE LABEL
   done
 }
 
+check_kb_fixture() (
+  [ "$1" = XnuPrelink-kb-fixtures ] || exit 0
+  d=$2
+  pin=$3
+  actual=$(git -C "$d" rev-parse HEAD) || exit 1
+  [ "$actual" = "$pin" ] || {
+    echo "$d: fixture reference is not at $pin" >&2
+    exit 1
+  }
+  fixture=fixtures/fileset-26C5035r-symbols.json
+  blob=$(git -C "$d" hash-object "$fixture") || exit 1
+  [ "$blob" = 21551d0e5aadc048aa8547fc0a6bf3d1cb37fccf ] || {
+    echo "$d: unexpected KB fixture blob $blob" >&2
+    exit 1
+  }
+)
+
 fetch() { # NAME URL COMMIT BRANCH
   name=$1 url=$2 commit=$3 branch=${4:-}
   d=$DEST/$name
-  if [ -e "$d" ]; then echo "$name: $d exists, not changed"; return 0; fi
+  if [ -e "$d" ]; then
+    echo "$name: $d exists, not changed"
+    check_kb_fixture "$name" "$d" "$commit"
+    return $?
+  fi
   tmp=$d.partial
   rm -rf "$tmp"
   mkdir -p "$tmp"
@@ -143,6 +165,7 @@ fetch() { # NAME URL COMMIT BRANCH
   if [ "$head" != "$commit" ]; then echo "$name: HEAD $head is not the pin $commit" >&2; rm -rf "$tmp"; return 1; fi
   mv "$tmp" "$d"
   echo "$name: $d at $commit"
+  check_kb_fixture "$name" "$d" "$commit"
 }
 
 fetch_table() { # TABLE
@@ -172,6 +195,11 @@ else
     if [ -z "$row" ]; then echo "$want: not in the tables (see -l)" >&2; fail=1; continue; fi
     # shellcheck disable=SC2086
     fetch $row || fail=1
+    if [ "$want" = XnuPrelink ]; then
+      supplement=$(rows "$TABLE" | awk '$1 == "XnuPrelink-kb-fixtures"')
+      # shellcheck disable=SC2086
+      fetch $supplement || fail=1
+    fi
   done
 fi
 exit $fail
