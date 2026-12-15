@@ -2177,8 +2177,14 @@ cargo build --locked --offline --manifest-path tools/oneios-tool/Cargo.toml -p o
 cargo test --locked --offline --manifest-path tools/oneios-tool/Cargo.toml \
   -p oneios-phone -p oneios-ioslog -p oneios-fwprep --lib
 cargo test --locked --offline --manifest-path tools/oneios-tool/Cargo.toml \
-  -p oneios-tool --bin oneios-tool -- build_ikernel_guest::tests build_all::tests
+  -p oneios-tool --bin oneios-tool -- build_ikernel_guest::tests build_ikernel_gpu::tests build_all::tests
 ```
+
+The GPU builder tests check the Mesa patch list. Rebuild both native parts with
+`oneios-tool build ikernel gpu --gpu-parts lib,driver` for the
+[Turnip compiler](port-handoff/turnip-loop-expansion.md) and
+[Reims pressure checks](port-handoff/s26-compile.md). A prebuilt `TURNIP`
+override skips compiling the patched driver.
 
 For fresh native iPhone roots, `oneios-tool build ikernel fwprep` builds host and Android tools
 with the v19 launchd policy. For an offline copy of a v14 through v18 iPhone root,

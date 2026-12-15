@@ -4,23 +4,22 @@ For native iKernel on the S24 Ultra, see the [CoreVideo and IOKit backports](por
 Boot 48 reported a 256-byte CoreVideo default and committed the first 1440×3120
 Vulkan frame. The alignment setting alone gives no measure of frame pacing.
 
-**Native iKernel on Android Turnip.** Reims patch 0017 keeps the first
-speculative graphics pipeline compile running. If more overlap, it reuses
-the [heap pressure test](port-handoff/s26-compile.md): at least 1 GiB of
-private GPU-host RSS and system or cgroup headroom no larger than that
-footprint. It samples at most once per 100 ms during overlap. Only then
-does it leave extra variants to Metal's existing first-use path, counted
-as `render-finishes-deferred`. With room or no reading it keeps normal
-parallelism. Wallpaper rendering, required draws and compute worker
-counts are unchanged. Patch 0018 uses the same driver selection for
-background heap reclamation.
+**Native iKernel on Android Turnip.** The [driver](port-handoff/turnip-loop-expansion.md)
+keeps expensive indirectly indexed loops intact when unrolling them is optional.
+Reims [checks memory pressure](port-handoff/s26-compile.md) before speculative
+render finishes, including the first one. Workers share a sample for 100 ms.
+Low headroom leaves those variants to Metal's first-use path, counted as
+`render-finishes-deferred`. With room or no headroom reading, normal parallel
+compilation continues. Required draws and compute worker counts are unchanged.
 
-Deferring a variant can make its first draw slower.
-One large compile can still exhaust memory. To verify, repeat the Flocon
-wallpaper launch and lock/wake test with the extension enabled. Check the
-counter, scanout, GPU-host private RSS, allocation failures and clean return
-to One UI. To revert both changes, rebuild the native GPU library with
-the series ending at 0016. See the [phone checks](port-handoff/s26-compile.md).
+A deferred variant can take longer on first use. One large compile can still
+exhaust memory. Repeat the Flocon wallpaper launch and lock/wake test with
+the extension enabled. Compare scanout, private RSS, allocation failures
+and return to One UI. See the [phone checks and rollback](port-handoff/s26-compile.md).
+
+The separate [native power controls](port-handoff/ikernel-power.md) use guest
+display activity and thread QoS to release Android GPU and CPU boosts.
+These changes were host-tested separately from the graphics library boot.
 
 If the GPU listener stops accepting connections, iKernel [spaces out new
 connection attempts](port-handoff/gpu-host-reconnect.md) after a refusal.
@@ -2747,14 +2746,13 @@ lock/wake for stale frames.
 
 ### Native Turnip compiler memory
 
-The [S26 Ultra capture and test procedure](port-handoff/s26-compile.md)
-document an Android low-memory failure during pipeline creation. On Android
-Turnip, Reims can ask bionic to reclaim unused heap pages after
-a compile takes at least 250 ms. A background thread checks the private
-resident footprint and the available memory before requesting a purge.
-If Android refuses the optional worker, a later heavy compile retries the
-start. Required workers retain their existing error handling. There is no
-fixed compiler cap. Clocks, rendering features and thermal limits are unchanged.
+The [Galaxy captures and test procedure](port-handoff/s26-compile.md)
+document low memory during pipeline creation. On Android Turnip, the
+background worker checks headroom while compiles run and after a burst.
+It can ask bionic to return unused heap pages before the driver returns.
+The periodic check disarms at idle. If Android refuses the optional worker,
+a later compile can retry. Required workers retain their existing error
+handling. There is no fixed compiler cap.
 
 ### Native scanout fence ownership after Boot 35
 

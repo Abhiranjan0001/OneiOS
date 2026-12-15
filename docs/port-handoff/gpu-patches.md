@@ -13,7 +13,10 @@ The local [Turnip memory changes](s26-compile.md) follow the pinned iDroid
 series. Reims overlay 0016 introduced background heap reclamation on the
 Adreno 840. Overlay 0017 defers overlapping speculative render work under
 pressure. Overlay 0018 extends reclamation to the same Android Turnip driver
-scope and retries a refused cleanup thread. The upstream counts below
+scope and retries a refused cleanup thread. Overlay 0019 checks even a
+single speculative finish and can reclaim unused pages during compilation.
+[Mesa overlay 0008](turnip-loop-expansion.md) applies IR3's existing loop
+expansion budget to indirectly indexed locals. The upstream counts below
 exclude these OneiOS overlays.
 
 ## reims-vgpu

@@ -30,6 +30,10 @@ complete prebuilt stack. The package build fails if a required file or matching 
 `oneios-tool build all --with-ikernel` also builds the native lane with shared caches and honors `JOBS` / `--jobs`.
 `oneios-tool build ikernel gpu --gpu-parts bundle` selects the Reims guest's Metal compatibility declarations
 from compile checks against the chosen iPhoneOS SDK.
+`oneios-tool build ikernel gpu --gpu-parts lib,driver` builds the matching
+[Reims memory policy](../../docs/port-handoff/s26-compile.md) and
+[Turnip shader loop fix](../../docs/port-handoff/turnip-loop-expansion.md).
+A prebuilt `TURNIP` override must include the driver change itself.
 
 Run the relevant build from the repository root. The output defaults to `out/ikernel`.
 An [existing takeover root](../../docs/building.md#update-a-stopped-native-v54-root)

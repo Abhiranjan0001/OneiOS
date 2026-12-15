@@ -84,7 +84,23 @@ normally. These logs show memory exhaustion but lack per-allocation stacks
 and the kernel kill record. They cannot establish the culprit shader,
 the amount of reusable heap or the sender of signal 9.
 
-## What changed on the OneiOS pins
+### Galaxy S25 Ultra and S24 Ultra, December 15
+
+[Issue #314](https://github.com/akshaynexus/OneiOS/issues/314) on the S25 Ultra
+with 0.1.90 reached its first frame in about nine seconds. From +32 s the
+guest logged 218 process sheds. Available memory reached 427 MiB, a busy
+graphics thread was sampled in `mmap` and the kernel swap daemon was active.
+The GPU host received signal 9 at +87 s. BackBoard reported a Metal pipeline
+failure **after** losing the GPU host. The kernel recorded an earlier GPU-host
+OOM kill in the return log. The sender of signal 9 in this session is unknown.
+
+A separate S24 Ultra log on 0.1.89 reached the first frame in 9.8 s,
+logged 104 process sheds from about +160 s, fell to 517 MiB available and
+lost the GPU host to signal 9 at +171 s. Both sessions exited 4. Earlier
+S24 Ultra preflight refusals for less than 2 GiB free on `/data` concerned
+storage. The launch that reached the first frame had passed that check.
+
+## Previous behavior through 0.1.90
 
 [Reims overlay 0018](../../runtime/ikernel-gpuhost/patches/reims-vgpu/0018-android-reclaim-unused-turnip-heap-after-heavy-compiles.patch)
 uses the Vulkan driver's `MESA_TURNIP` identity for both memory policies.
@@ -114,19 +130,45 @@ how many unused pages Scudo could release. This cannot control the footprint
 of live allocations or recover a driver fault. Thermal protection and the
 One UI return path are unchanged.
 
+## During compilation
+
+[Reims overlay 0019](../../runtime/ikernel-gpuhost/patches/reims-vgpu/0019-android-check-turnip-pressure-during-compilation.patch)
+covers two gaps. A single speculative render finish used to bypass the
+headroom check, even while the guest was already shedding processes.
+The first finish now shares the same 100 ms pressure sample as the others.
+If available headroom falls below 12% of physical memory, or the previous
+private-footprint test fires, leave that variant to the regular first-use
+path. Missing headroom data allows compilation. The first draw may pay
+the deferred cost. Required work and worker counts are unchanged.
+
+Waiting for a heavy compile to return missed long-running driver calls
+and bursts of short compiles. On Android Turnip the first compile arms a
+shared 250 ms deadline. The existing background worker checks pressure
+while jobs remain in flight and once after a burst. At idle it blocks
+without a timer. The 1 GiB private-footprint test, headroom comparison
+and one-second purge cooldown still apply. The 12% check alone never
+requests a purge. A separate [Turnip fix](turnip-loop-expansion.md)
+avoids excessive optional loop expansion inside the compiler.
+
+To roll back to 0.1.90 behavior, rebuild the GPU library and compile
+helper with the Reims series ending at 0018 and the driver with the
+Mesa series ending at 0007. Keep the matched binaries together.
+
 ## Host checks and S26 Ultra validation
 
 The build uses the existing GPU toolchain and the pins above.
 
 ```sh
-oneios-tool build ikernel gpuhost gpu --gpu-parts lib --out out/s26-gpu
+oneios-tool build ikernel gpuhost gpu --gpu-parts lib,driver --out out/s26-gpu
 (cd runtime/ikernel-gpuhost && cargo test --locked --offline --workspace)
 (cd tools/oneios-tool && cargo test --locked --offline -p oneios-tool --bin oneios-tool build_ikernel_gpu::tests)
 ```
 
 Host checks passed for the GPU host (73), builder (10), Reims pressure,
-driver and worker failure cases (15) and compile pool (12). All 33 dynamic
-library exports matched the previous build.
+driver and worker failure cases (19) and compile pool (12). The single
+speculative finish test failed before 0019. Cases include both phones'
+memory readings, active compiles, short bursts and disarming at idle.
+The Android arm64 library and driver retained their exported symbols.
 
 ### S24 Ultra, 24B156, December 14–15
 
@@ -154,12 +196,36 @@ GPU-host RSS samples were 467.2, 460.4 and 470.6 MiB. No pressure-triggered
 purge was observed. The peak 30 s case sample was 39.5 °C. The session
 exited 0 and One UI returned in place with SELinux enforcing.
 
+### Integrated graphics test, S24 Ultra, December 15
+
+The separate test phone ran 24B156 on its existing 0.1.88 runtime with
+only `bin/reims-vgpu-compile`, `lib/libreims_vgpu.so` and
+`lib/libvulkan_freedreno.so` replaced. This run included Mesa 0008 and
+Reims 0019. It did not include the new [CPU and GPU boost changes](ikernel-power.md).
+The log confirmed Turnip, hardware double-tap wake and the first direct
+1440×3120 Vulkan frame 13.9 s after the session ABI line.
+
+`oneios-tool phone --serial SERIAL ikernel bench --seconds 20 --unlock`
+injected 2,400 moves. Fifteen complete windows contained 1,504 scanouts
+in 16.05 s (93.71 FPS, lowest window 3.96 FPS). The gesture reported zero
+drops, release waits and distinct rate-limited 50 ms warnings. A process
+snapshot showed GPU-host RSS 390.7 MiB, 169.0 MiB anonymous and 5,915 MiB
+system memory available. The 30 s case samples were 26.2, 32.2 and 34.9 °C.
+The session ran 115 seconds, exited 0 and returned to One UI in place with
+SELinux enforcing. After restoring the original runtime, all 127
+`phone sums` hashes matched the backup, including the 121 runtime files.
+Only the staging timestamp changed. There were no guest memory sheds or
+logged purges.
+This checks startup and input on a different handset. It did not reproduce
+the memory pressure or cover the full 171 s of the reported S24 Ultra run.
+
 ### Reproduction on the affected device
 
 **Not booted on the reporting phones.** Keep the previous runtime for
 rollback. On a matching OneiOS build, stage `bin/ikernel-gpuhost` from
 `out/s26-gpu/` with `bin/reims-vgpu-compile` and `lib/libreims_vgpu.so`
-from `out/s26-gpu/gpu/`. For another fork, apply the Reims overlay against that
+from `out/s26-gpu/gpu/`. Include `lib/libvulkan_freedreno.so` from
+`out/s26-gpu/gpu/driver/`. For another fork, apply the Reims overlay against that
 fork's sources and rebuild its matching library. Do not assume ABI or
 driver compatibility from a similar product name.
 
@@ -168,7 +234,7 @@ driver compatibility from a similar product name.
 2. Repeat the same cold workload with comparable starting temperature and
    available memory. Compare GPU host RSS, RssAnon, Scudo mappings, faults,
    system MemAvailable and thermal readings through startup and steady state.
-   Check the `heap trimmed after` message when info logs are enabled and
+   Check the `heap trimmed on compile pressure check` message when info logs are enabled and
    the `heap-trim-returned-kib` counter. A purge can return zero.
 3. Verify continued display output and One UI recovery. Check both the
    Vulkan pipeline fault and the kernel OOM record. A lower memory peak
