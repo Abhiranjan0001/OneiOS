@@ -107,6 +107,26 @@ the incomplete-installation warning. Tap it to review the cause and confirm repa
 **What root said** shows the copyable reason. Install the [matching runtime](https://github.com/akshaynexus/OneiOS/pull/305)
 for in-place cache repair without replacing iOS user data. Host-tested only.
 
+[OneiOS 0.1.91](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.91)
+pins [OneOS 0.5.182](https://github.com/akshaynexus/OneOS/commit/ed15409e076f56edc8b2eaf6260f12fc595520c5)
+at Android version code 311. The app update includes troubleshooting guidance.
+Install the runtime update while iOS is stopped to pick up the fixes. Existing
+images and settings can stay in place.
+
+- **Graphics memory.** [Turnip](https://github.com/akshaynexus/OneiOS/commit/9b014a1007c45872d8dddc247220ca1d7def6361)
+  avoids expanding large optional shader loops. [Reims](https://github.com/akshaynexus/OneiOS/commit/249d2bad9233f918b3670fac9f74b779649664e2)
+  checks available memory before the first speculative render finish and can
+  reclaim unused heap pages while compilation is still in progress.
+- **Power.** [Native boost handling](https://github.com/akshaynexus/OneiOS/commit/d93d141450a754c5e21f245447b1cd942026d4c5)
+  releases temporary CPU and GPU minimums at critical case or battery heat.
+  GPU activity alone cannot renew the boost indefinitely. Maximum clocks and
+  compiler worker counts are unchanged.
+- **Validation.** The [S24 Ultra graphics test](port-handoff/s26-compile.md)
+  ran the three graphics binaries on a development runtime and returned to One UI.
+  The [power change](port-handoff/ikernel-power.md) was host-tested separately.
+  The reporting [S25 Ultra](https://github.com/akshaynexus/OneiOS/issues/314)
+  still needs verification under memory pressure. The complete release was not phone-booted.
+
 [OneiOS 0.1.90](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.90)
 pins the [merged OneOS 0.5.181 source](https://github.com/akshaynexus/OneOS/commit/9f6ab699cd68c2a2033b746b11e3be0979363ff0)
 at Android version code 310. [OneOS #26](https://github.com/akshaynexus/OneOS/pull/26)
