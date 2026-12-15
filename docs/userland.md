@@ -794,6 +794,13 @@ scale (3.27 would give 440 points) is not something UIKit has. So 3 stays the de
 
 ## 7. Guest helpers (`userland/helpers`)
 
+The [native guest build](port-handoff/idroid-guest-c5efe1f5.md) uses iDroid `c5efe1f5`
+with the V54 rear lens selector and stereo PCM bridge. The optional
+`oneios-tool build ikernel guest --guest-parts clipboard` builds the standalone
+`dev.idroid.clip` app using [OneiOS's entry point](../userland/ikernel-clipboard/Clip.m)
+and iDroid's clipboard service. Only the audio, camera, DNS and GPS helpers ship in
+the V54 guest kit. The clipboard app and signed regression tests stay in build output.
+
 | Helper | Job |
 |---|---|
 | `oneios-init` | Our service manager outside launchd. Reads `services.d/NAME.conf` (`arg=`, `env=`, `uid=`, `keepalive=`, `throttle=`, `bootstrap=`), starts what `enabled/` names, restarts with a throttle, logs to `log/`, writes `state/status`. Ignores a service file that others can write |

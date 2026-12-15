@@ -2252,13 +2252,23 @@ pub(crate) fn plan_units(
             }
             GuestPart::Clipboard => {
                 let src = require_file(&idroid_src.join("guest/clipboard/main.m"))?;
-                let plist = require_file(&idroid_src.join("guest/clipboard/Info.plist"))?;
+                // iDroid #1295 moved main() into its installer. Keep Clip.app standalone,
+                // including when --src points at a checkout predating that move.
+                let legacy = idroid_src.join("guest/clipboard/Info.plist");
+                let mut sources = vec![src];
+                let plist = if legacy.is_file() {
+                    legacy
+                } else {
+                    let dir = repo_root.join("userland/ikernel-clipboard");
+                    sources.push(require_file(&dir.join("Clip.m"))?);
+                    require_file(&dir.join("Info.plist"))?
+                };
                 let plist_text = fs::read_to_string(&plist).map_err(|e| format!("{}: {e}", plist.display()))?;
                 let sign_id = parse_bundle_id(&plist_text, "dev.idroid.clip");
                 units.push(GuestUnit {
                     cache_key: "clipboard".into(),
                     label: "Clip.app".into(),
-                    sources: vec![src],
+                    sources,
                     extra_inputs: vec![plist.clone()],
                     entitlements: None,
                     plist_copy: Some((
@@ -3568,6 +3578,15 @@ int main(void) {
         assert_eq!(clip.sign_id, "dev.idroid.clip");
         assert_eq!(clip.dest_rel, Path::new("guest/usr/local/share/idroid/clip/Payload/Clip.app/Clip"));
         assert!(clip.plist_copy.is_some());
+        assert_eq!(clip.sources, [dir.join("guest/clipboard/main.m")]);
+        let shell = dir.join("userland/ikernel-clipboard");
+        fs::create_dir_all(&shell).unwrap();
+        fs::rename(dir.join("guest/clipboard/Info.plist"), shell.join("Info.plist")).unwrap();
+        fs::write(shell.join("Clip.m"), "").unwrap();
+        let (embedded, _) = plan_units(&dir, &dir, &cache, &[GuestPart::Clipboard], "27.0", None, false).unwrap();
+        assert_eq!(embedded[0].sources, [dir.join("guest/clipboard/main.m"), shell.join("Clip.m")]);
+        assert_eq!(embedded[0].dest_rel, clip.dest_rel);
+        assert_eq!(embedded[0].sign_id, clip.sign_id);
 
         let dns = by_key("dns");
         assert_eq!(dns.expected_arch, "arm64e");
