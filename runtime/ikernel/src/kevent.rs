@@ -222,6 +222,8 @@ struct State {
     // Published under g_lock by the timer thread. A cancelled deadline
     // still guarantees a rescan at that time.
     timer_next: u64,
+    timer_wake_ns: Option<u64>, // host monotonic bound, independent of the guest counter
+    wl_watch_armed: bool,
     wl_waiters: [u32; kMaxKnotes],
     knotes: [Knote; kMaxKnotes],
     /// One past the highest knote slot this process has used (slots are handed out lowest
@@ -256,6 +258,8 @@ struct State {
 static g_state: Global<State> = Global::new(State {
     timers: [0; kMaxKnotes.div_ceil(64)],
     timer_next: u64::MAX,
+    timer_wake_ns: None,
+    wl_watch_armed: false,
     wl_waiters: [0; kMaxKnotes],
     knotes: [Knote::ZERO; kMaxKnotes],
     knote_end: 0,
@@ -289,6 +293,8 @@ static g_wl_seq: [AtomicU32; kMaxKnotes] = [const { AtomicU32::new(0) }; kMaxKno
 static g_lock: Lock = Lock::new();
 static g_timer_seq: AtomicU32 = AtomicU32::new(0);
 static g_busy_seq: AtomicU32 = AtomicU32::new(0);
+// Sticky across exec. A forked child has a different guest pid, so it starts parked.
+static g_proc_watch_pid: AtomicU32 = AtomicU32::new(0);
 
 /// The tables. Callers hold g_lock (or run before other threads, after fork).
 #[inline]
@@ -477,6 +483,13 @@ fn ns_to_abs(ns: u64) -> u64 {
     (u128::from(ns) * u128::from(commpage::kTimebaseDenom) / u128::from(commpage::kTimebaseNumer)) as u64
 }
 
+fn arm_wl_watchdog() {
+    if !st().wl_watch_armed {
+        st().wl_watch_armed = true;
+        kick_timers();
+    }
+}
+
 /// Called with g_lock held when a knote's condition becomes true.
 fn activate(i: c_int) {
     let k = kn(i);
@@ -492,6 +505,7 @@ fn activate(i: c_int) {
     let qos = k.kev.qos;
     let q = kqp(kqi);
     if q.wl_id != 0 {
+        arm_wl_watchdog();
         if !q.servicing && !q.requested && q.owner == 0 {
             q.requested = true;
             threads::workloop_request(q.wl_id, q.wl_qos);
@@ -908,8 +922,7 @@ fn wl_lock_owner(kq: c_int) -> u32 {
 /// Watchdog for lost workloop wakeups: a workloop with deliverable events, no thread asked
 /// for and no servicer, for two passes in a row, gets a thread (and its state is logged:
 /// each such case is a kernel bug to find).
-fn wl_watchdog() {
-    kev_hold!();
+fn wl_watchdog_locked() -> bool {
     let s = st();
     // The first deliverable knote of each kqueue, in one pass over the knotes.
     for q in 0..s.kq_end as usize {
@@ -921,6 +934,7 @@ fn wl_watchdog() {
             s.wl_ready[n.kq as usize] = i as i32;
         }
     }
+    let mut active = false;
     for q in 0..s.kq_end {
         let qi = q as usize;
         let k = kqp(q);
@@ -928,6 +942,7 @@ fn wl_watchdog() {
             s.wl_stall[qi] = 0;
             continue;
         }
+        active |= s.wl_ready[qi] >= 0 || k.requested || k.servicing || k.owner != 0;
         let stalled = s.wl_ready[qi] >= 0 && !k.requested && !k.servicing && k.owner == 0 && wl_lock_owner(q) == 0;
         if !stalled {
             s.wl_stall[qi] = 0;
@@ -951,6 +966,7 @@ fn wl_watchdog() {
         k.requested = true;
         threads::workloop_request(k.wl_id, k.wl_qos);
     }
+    active
 }
 
 fn disarm_timer(i: c_int) {
@@ -1007,31 +1023,78 @@ fn expire_timers(now: u64, timers: impl Iterator<Item = c_int>) -> u64 {
     next
 }
 
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a writable timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+fn wake_bound(now: u64, next: u64, mono_ns: u64) -> u64 {
+    let delay = commpage::tick_time(next.saturating_sub(now), true);
+    mono_ns.saturating_add((delay.tv_sec as u64).saturating_mul(1_000_000_000)).saturating_add(delay.tv_nsec as u64)
+}
+
+#[derive(Default)]
+struct TimerSchedule {
+    watchdog: Option<u64>,
+    network: Option<u64>,
+}
+
+impl TimerSchedule {
+    // Called with g_lock held. No timer, workloop or NECP descriptor means
+    // an indefinite futex wait. A new source wakes the thread via g_timer_seq.
+    fn scan(&mut self, now: u64, necp: bool) -> (u64, bool) {
+        const SEC: u64 = commpage::kFrequency;
+        let mut next = expire_armed(now);
+        // A host relative futex wait can lag the guest counter after suspend.
+        // Bound rechecks only when there is a pending guest timer.
+        if next != u64::MAX {
+            next = next.min(now.saturating_add(SEC));
+        }
+        if st().wl_watch_armed {
+            let due = self.watchdog.get_or_insert_with(|| now.saturating_add(SEC));
+            if now >= *due {
+                st().wl_watch_armed = wl_watchdog_locked();
+                *due = now.saturating_add(SEC);
+            }
+            if st().wl_watch_armed {
+                next = next.min(*due);
+            } else {
+                self.watchdog = None;
+            }
+        }
+        let mut route_due = false;
+        if necp {
+            let due = self.network.get_or_insert_with(|| now.saturating_add(3 * SEC));
+            if now >= *due {
+                route_due = true;
+                *due = now.saturating_add(3 * SEC);
+            }
+            next = next.min(*due);
+        } else {
+            self.network = None;
+        }
+        st().timer_next = next;
+        st().timer_wake_ns = (next != u64::MAX).then(|| wake_bound(now, next, monotonic_ns()));
+        (next, route_due)
+    }
+}
+
 extern "C" fn timer_main(_: *mut c_void) -> *mut c_void {
-    let mut watchdog_at: u64 = 0;
-    let mut network_at: u64 = 0;
+    let mut schedule = TimerSchedule::default();
     loop {
-        let (seq, mut next) = {
+        // Read the sequence before checking NECP: the first open signals
+        // without g_lock and can race us all the way up to FUTEX_WAIT.
+        let seq = g_timer_seq.load(Ordering::Acquire);
+        let (next, route_due) = {
             kev_hold!();
-            let next = expire_armed(commpage::absolute_time());
-            st().timer_next = next;
-            (g_timer_seq.load(Ordering::SeqCst), next)
+            schedule.scan(commpage::absolute_time(), bsd_net::necp_opened())
         };
-        // The watchdog runs once a second (this loop also turns whenever a timer is set).
-        {
-            let now = commpage::absolute_time();
-            let sec = ns_to_abs(1000000000);
-            if now >= network_at {
-                bsd_net::necp_route_tick();
-                network_at = now + 3 * sec;
-            }
-            if now >= watchdog_at {
-                wl_watchdog();
-                watchdog_at = commpage::absolute_time() + sec;
-            }
-            if next == u64::MAX || next > watchdog_at {
-                next = watchdog_at;
-            }
+        if route_due {
+            // NECP may call watch_network with its lock held.
+            bsd_net::necp_route_tick();
+            continue;
         }
         let ts;
         let mut tp: *const libc::timespec = ptr::null();
@@ -1096,8 +1159,26 @@ fn pressure_changed(k: &mut Knote, note: u32) -> bool {
     k.active
 }
 
+/// Wake a leaf's private watcher for its first child, process watch or pressure subscription.
+pub fn watch_processes() {
+    let pid = proc::self_pid() as u32;
+    if pid > 1 && g_proc_watch_pid.swap(pid, Ordering::Release) != pid {
+        queue_wake(&g_proc_watch_pid, true);
+    }
+}
+
 extern "C" fn proc_main(_: *mut c_void) -> *mut c_void {
     let w = proc::events_word();
+    let pid = proc::self_pid() as u32;
+    if pid > 1 {
+        loop {
+            let seen = g_proc_watch_pid.load(Ordering::Acquire);
+            if seen == pid {
+                break;
+            }
+            futex_call(g_proc_watch_pid.as_ptr().cast(), FUTEX_WAIT_PRIVATE, seen as c_int, ptr::null());
+        }
+    }
     loop {
         let seq = w.load(Ordering::SeqCst);
         // Children that were killed: looked for whenever something happens to a process and,
@@ -1114,7 +1195,8 @@ extern "C" fn proc_main(_: *mut c_void) -> *mut c_void {
                 }
             }
         }
-        shm::wait(w, seq, if children { 1000000000 } else { -1 }, None);
+        // PID 1 samples pressure even before the first child is published.
+        shm::wait(w, seq, if pid == 1 || children { 1000000000 } else { -1 }, None);
     }
 }
 
@@ -1134,6 +1216,11 @@ fn start_threads() {
 fn kick_timers() {
     g_timer_seq.fetch_add(1, Ordering::Release);
     queue_wake(&g_timer_seq, false);
+}
+
+/// NECP's first open can happen while the timer thread is parked indefinitely.
+pub fn wake_timers() {
+    kick_timers();
 }
 
 fn epoll_arm(i: c_int) {
@@ -1202,7 +1289,20 @@ fn timer_set(i: c_int, params: (u64, u64)) {
     k.fired = 0;
     k.active = false;
     st().timers[i as usize / 64] |= 1 << (i % 64);
-    if params.0 < st().timer_next {
+    let earlier = params.0 < st().timer_next
+        || st().timer_wake_ns.is_some_and(|bound| {
+            // Suspend can advance the counter while CLOCK_MONOTONIC is paused.
+            let now = commpage::absolute_time();
+            let mono = monotonic_ns();
+            st().timer_next <= now
+                || bound <= mono
+                || wake_bound(now, params.0.min(now.saturating_add(commpage::kFrequency)), mono) < bound
+        });
+    if earlier {
+        // A wake is queued, so further registrations need no second wake
+        // until the timer thread has taken its next snapshot under g_lock.
+        st().timer_next = 0;
+        st().timer_wake_ns = None;
         kick_timers();
     }
 }
@@ -1417,6 +1517,7 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
                 }
             }
             EVFILT_MEMORYSTATUS => {
+                watch_processes();
                 if pressure_changed(k, proc::pressure_note()) {
                     activate(i);
                 }
@@ -1433,6 +1534,7 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
                 k.p_execs = execs;
                 k.p_forks = forks;
                 k.p_status = status;
+                watch_processes();
                 if exited {
                     k.p_pending = NOTE_EXIT;
                     activate(i);
@@ -2090,6 +2192,7 @@ fn request_if_pending(kq: c_int) {
         let k = kn(cur as c_int - 1);
         if k.enabled && k.active {
             q.requested = true;
+            arm_wl_watchdog();
             threads::workloop_request(q.wl_id, q.wl_qos);
             break;
         }
@@ -2148,6 +2251,9 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
             let owner = name | 3; // the low two bits are libdispatch's flags
                                   // XNU: if already tracked as servicer, don't also track as owner.
             q.owner = if q.servicing && q.servicer == owner { 0 } else { owner };
+            if q.owner != 0 {
+                arm_wl_watchdog();
+            }
         }
     }
     if c.fflags & NOTE_WL_END_OWNERSHIP != 0 {
@@ -2156,6 +2262,7 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
         // SAFETY: th is this thread's block when not null.
         if !th.is_null() && q.owner == unsafe { (*th).thread_port().name } {
             q.owner = 0;
+            arm_wl_watchdog();
         }
     }
     if q.owner == 0 && !q.servicing && !q.requested && wl_lock_owner(kq) == 0 {
@@ -2357,6 +2464,9 @@ pub fn workloop_collect(
     let q = kqp(kq);
     q.servicing = n > 0;
     q.servicer = if n > 0 { thread } else { 0 };
+    if q.servicing {
+        arm_wl_watchdog();
+    }
     if n == 0 && !q.requested && q.owner == 0 && wl_lock_owner(kq) == 0 {
         // Work that arrived while it was being served gets a new thread.
         request_if_pending(kq);
@@ -2619,6 +2729,8 @@ pub fn reset_after_fork() {
     }
     s.timers[..(s.knote_end as usize).div_ceil(64)].fill(0);
     s.timer_next = u64::MAX;
+    s.timer_wake_ns = None;
+    s.wl_watch_armed = false;
     s.knote_end = 0;
     s.free_knote_hint = 0;
     for (fd, _) in s.queue_fds.drain(..) {
@@ -2666,6 +2778,7 @@ pub fn reset_after_fork() {
 pub fn watch_network(fd: c_int) -> bool {
     kev_hold!();
     start_threads();
+    kick_timers();
     if fd < 0 {
         return true; // periodic checks only
     }
@@ -2844,9 +2957,9 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
         timeout_ns = ts[0].wrapping_mul(1000000000).wrapping_add(ts[1]);
     }
     let mut deadline = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: plain system call.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut deadline) };
     if timeout_ns > 0 {
+        // SAFETY: only timed waits need a monotonic deadline.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut deadline) };
         deadline.tv_sec += (timeout_ns / 1000000000) as libc::time_t;
         deadline.tv_nsec += (timeout_ns % 1000000000) as c_long;
         if deadline.tv_nsec >= 1000000000 {
@@ -3187,6 +3300,69 @@ mod tests {
                 create_host_thread(&mut s.epoll_thread, ptr::null(), epoll_main, ptr::null_mut());
             }
         });
+    }
+
+    #[test]
+    fn idle_timer_schedule_tracks_only_live_sources() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        kev_hold!();
+        let mut schedule = TimerSchedule::default();
+        let s = commpage::kFrequency;
+        assert_eq!(schedule.scan(s, false), (u64::MAX, false));
+        assert_eq!(st().timer_wake_ns, None);
+        let seq = g_timer_seq.load(Ordering::Relaxed);
+        arm_wl_watchdog();
+        arm_wl_watchdog();
+        assert_eq!(g_timer_seq.load(Ordering::Relaxed), seq + 1);
+        assert_eq!(schedule.scan(s, false), (2 * s, false));
+        // Nothing to service on the first watchdog pass. Keep NECP's
+        // independent cadence until the final descriptor closes.
+        assert_eq!(schedule.scan(2 * s, true), (5 * s, false));
+        assert!(!st().wl_watch_armed);
+        assert_eq!(schedule.scan(4 * s, true), (5 * s, false));
+        assert_eq!(schedule.scan(5 * s, true), (8 * s, true));
+        assert_eq!(schedule.scan(6 * s, false), (u64::MAX, false));
+        let i = free_knote();
+        attach_knote(i, 0);
+        kn(i).kev.filter = EVFILT_TIMER;
+        timer_set(i, (20 * s, 0));
+        assert_eq!(schedule.scan(7 * s, false), (8 * s, false));
+        // Model a suspended host with an already expired monotonic bound.
+        st().timer_wake_ns = Some(0);
+        let seq = g_timer_seq.load(Ordering::Relaxed);
+        timer_set(i, (21 * s, 0));
+        assert_eq!(g_timer_seq.load(Ordering::Relaxed), seq + 1);
+        detach_knote(i);
+        assert_eq!(schedule.scan(8 * s, false), (u64::MAX, false));
+    }
+
+    #[test]
+    fn earlier_timer_wakes_leaf_without_enabling_global_process_watch() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        ipc::init(21);
+        proc::init_first(21);
+        let q = kqueue_create();
+        assert_eq!(q.err, 0);
+        let fd = q.v0 as c_int;
+        let timer = Kev { ident: 1, filter: EVFILT_TIMER, flags: EV_ADD | EV_ONESHOT, data: 30_000, ..Kev::ZERO };
+        assert_eq!(kevent_call(fd, &[timer], &mut [], 0), Sys::ok(0));
+        let mut ev = [Kev::ZERO];
+        assert_eq!(kevent_call(fd, &[Kev { data: 2, ..timer }], &mut ev, 500), Sys::ok(1));
+        assert_eq!((ev[0].filter, ev[0].data), (EVFILT_TIMER, 1));
+        let invalid = Kev { ident: 444, filter: EVFILT_PROC, flags: EV_ADD, fflags: NOTE_EXEC, ..Kev::ZERO };
+        assert_eq!(kevent_call(fd, &[invalid], &mut ev, 0), Sys::ok(1));
+        assert_eq!(ev[0].data, d::ESRCH_ as i64);
+        assert_eq!(g_proc_watch_pid.load(Ordering::Acquire), 0);
+        let pressure = Kev { ident: 0, filter: EVFILT_MEMORYSTATUS, flags: EV_ADD, fflags: 6, ..Kev::ZERO };
+        assert_eq!(kevent_call(fd, &[pressure], &mut ev, 0), Sys::ok(0));
+        assert_eq!(g_proc_watch_pid.load(Ordering::Acquire), 21);
+        assert_eq!(fd_closed(fd), 0);
+        unsafe { libc::close(fd) };
     }
 
     #[test]

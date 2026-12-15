@@ -4386,6 +4386,10 @@ unsafe fn refresh_route() {
     }
 }
 
+pub(crate) fn necp_opened() -> bool {
+    G_HAS_NECP.load(Ordering::SeqCst)
+}
+
 fn necp_open() -> Sys {
     let _lock = lock::Hold::new(&G_NECP_LOCK);
     unsafe {
@@ -4406,7 +4410,11 @@ fn necp_open() -> Sys {
             sockets: Vec::new(),
             state: NecpMapped(p.cast()),
         });
-        G_HAS_NECP.store(true, Ordering::SeqCst);
+        let first = !G_HAS_NECP.swap(true, Ordering::SeqCst);
+        drop(_lock);
+        if first {
+            kevent::wake_timers();
+        }
         Sys::ok(fd as u64)
     }
 }

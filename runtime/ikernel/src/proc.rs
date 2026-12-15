@@ -2019,6 +2019,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
                 (*p).host_pid = host;
             }
         }
+        kevent::watch_processes();
         if want_setpgroup {
             let pr = setpgid(pid, spawn_pgroup);
             if pr.err != 0 {
@@ -2260,6 +2261,7 @@ pub fn fork() -> Sys {
                 (*p).host_pid = host;
             }
         }
+        kevent::watch_processes();
         ilog!(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
         return Sys::ok2(pid as u64, 0);
     }
