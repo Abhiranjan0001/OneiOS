@@ -1450,7 +1450,9 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         }
         let k = kn(i);
         k.kev.udata = c.udata;
-        k.kev.flags = (k.kev.flags & EV_EOF) | c.flags;
+        // EVFILT_USER is edge or level triggered for the lifetime of the registration.
+        let keep = if c.filter == EVFILT_USER { EV_CLEAR } else { 0 };
+        k.kev.flags = (k.kev.flags & (EV_EOF | keep)) | (c.flags & !keep);
         if c.filter == EVFILT_MEMORYSTATUS && k.kev.fflags != c.fflags {
             let added = c.fflags & !k.kev.fflags;
             k.kev.fflags = c.fflags;
@@ -3383,6 +3385,26 @@ mod tests {
             assert!(libc::fcntl(fd, libc::F_GETFD) >= 0);
             libc::close(fd);
             libc::close(unrelated);
+        }
+    }
+
+    #[test]
+    fn user_readd_keeps_original_clear_mode() {
+        test_ensure_epoll();
+        for initial in [0, EV_CLEAR] {
+            for replacement in [0, EV_CLEAR] {
+                let queue = kqueue_create();
+                assert_eq!(queue.err, 0);
+                let fd = queue.v0 as c_int;
+                let add = Kev { ident: 1, filter: EVFILT_USER, flags: EV_ADD | initial, ..Kev::ZERO };
+                let trigger = Kev { flags: EV_ADD | replacement, fflags: NOTE_TRIGGER, ..add };
+                let mut ev = [Kev::ZERO];
+                assert_eq!(kevent_call(fd, &[add, trigger], &mut ev, 0), Sys::ok(1));
+                assert_eq!(ev[0].flags & EV_CLEAR, initial);
+                assert_eq!(kevent_call(fd, &[], &mut ev, 0), Sys::ok(u64::from(initial == 0)));
+                assert_eq!(fd_closed(fd), 0);
+                unsafe { libc::close(fd) };
+            }
         }
     }
 
