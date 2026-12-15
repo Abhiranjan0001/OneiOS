@@ -468,7 +468,7 @@ fn restore_pruned_jobs(cache: &Path, original: &Path, on_demand: &[&str], native
     Ok(())
 }
 
-fn make_on_demand(job: &mut Dictionary) {
+pub(crate) fn make_on_demand(job: &mut Dictionary) {
     job.remove("RunAtLoad");
     job.remove("KeepAlive");
     job.remove("LaunchEvents");

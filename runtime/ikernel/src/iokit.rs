@@ -2959,6 +2959,8 @@ impl Swap {
 
 #[derive(Default)]
 struct SwapNote {
+    over_33ms: u64,
+    peak_us: u64,
     parsed: u64,
     last_ns: u64,
     attempts: u64,
@@ -2973,6 +2975,11 @@ static g_swap_parsed: AtomicU64 = AtomicU64::new(0);
 fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: SwapResult) {
     let mut hold = swaps_lock();
     let n = &mut hold.note;
+    if result.on_host && swap.queued_ns != 0 {
+        let us = frames_now_ns().saturating_sub(swap.queued_ns) / 1000;
+        n.peak_us = n.peak_us.max(us);
+        n.over_33ms += u64::from(us > 33_333);
+    }
     n.attempts += u64::from(result.gpu_attempted);
     n.ok += u64::from(result.on_host);
     n.failed += u64::from(result.gpu_attempted && !result.on_host);
@@ -2985,7 +2992,7 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
     n.parsed = parsed;
     let fourcc = layout.pixel_format.to_be_bytes().map(|c| if c.is_ascii_graphic() { c } else { b'.' });
     logf!(
-        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications",
+        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications, GPU queue to host peak %llu us, %llu over 33ms",
         parsed as c_ulonglong,
         swap.id,
         surface_id,
@@ -3000,8 +3007,12 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
         n.attempts as c_ulonglong,
         n.ok as c_ulonglong,
         n.failed as c_ulonglong,
-        n.idfb as c_ulonglong
+        n.idfb as c_ulonglong,
+        n.peak_us as c_ulonglong,
+        n.over_33ms as c_ulonglong
     );
+    n.peak_us = 0;
+    n.over_33ms = 0;
 }
 
 fn show_swap(swap: &mut Swap, by_host: bool, ready: bool) -> SwapResult {
@@ -3027,7 +3038,7 @@ struct Swaps {
 /// g_swaps_lock (with what it guards) and g_swaps_changed, which a fork's child constructs again.
 static g_swaps_lock: Global<Mutex<Swaps>> = Global::new(Mutex::new(Swaps {
     g_swaps: VecDeque::new(),
-    note: SwapNote { parsed: 0, last_ns: 0, attempts: 0, ok: 0, failed: 0, idfb: 0 },
+    note: SwapNote { over_33ms: 0, peak_us: 0, parsed: 0, last_ns: 0, attempts: 0, ok: 0, failed: 0, idfb: 0 },
     g_swaps_pid: 0,
 }));
 static g_swaps_changed: Global<Condvar> = Global::new(Condvar::new());

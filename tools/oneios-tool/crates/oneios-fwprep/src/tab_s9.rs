@@ -5,7 +5,7 @@
 
 use crate::flags::FlagSet;
 use crate::launchd::tablet_dns_cache;
-use crate::plistx::{str_field, unmarshal};
+use crate::plistx::{marshal_xml_indent, str_field, unmarshal};
 use crate::util::{chmod, errorf, path_err, read_file, write_file_atomic, Error, Result};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -84,6 +84,50 @@ fn install_file(root: &Path, path: &Path, bytes: &[u8], mode: u32) -> Result<boo
     Ok(true)
 }
 
+const DISABLED: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
+const ASSET: &str = "com.apple.jetpackassetd";
+
+// fwprep disables the JetEngine asset service in the data volume and can also
+// prune its system job. Only lift the override if a stock listener is available.
+fn asset_service(root: &Path, cache: &[u8]) -> Result<(Option<Vec<u8>>, bool)> {
+    use plist::Value;
+    let mut doc = unmarshal(cache)?;
+    let jobs = doc
+        .as_dictionary_mut()
+        .and_then(|d| d.get_mut("LaunchDaemons"))
+        .and_then(Value::as_dictionary_mut)
+        .ok_or_else(|| errorf!("missing LaunchDaemons"))?;
+    let matches = |v: &Value| str_field(v, "Label") == ASSET;
+    if jobs.values().any(matches) {
+        return Ok((None, true));
+    }
+    let original = checked_file(root, "System/Library/xpc/launchd.plist.orig")?;
+    if !original.is_file() {
+        return Ok((None, false));
+    }
+    let stock = unmarshal(&read_file(original)?)?;
+    let Some(daemons) = stock.as_dictionary().and_then(|d| d.get("LaunchDaemons")).and_then(Value::as_dictionary)
+    else {
+        return Ok((None, false));
+    };
+    for (key, v) in daemons {
+        if !matches(v) || jobs.contains_key(key) {
+            continue;
+        }
+        let mut job = v.clone();
+        let Some(spec) = job.as_dictionary_mut() else {
+            continue;
+        };
+        if !spec.get("MachServices").and_then(Value::as_dictionary).is_some_and(|d| !d.is_empty()) {
+            continue;
+        }
+        crate::launchd::make_on_demand(spec);
+        jobs.insert(key.clone(), job);
+        return Ok((Some(crate::plistx::marshal_binary(&doc)?), true));
+    }
+    Ok((None, false))
+}
+
 fn sync(root: &Path, guest: &Path, check: bool) -> Result<()> {
     let identity = read_file(checked_file(root, IDENTITY)?)?;
     let identity = String::from_utf8_lossy(&identity);
@@ -100,7 +144,25 @@ fn sync(root: &Path, guest: &Path, check: bool) -> Result<()> {
         return Err(errorf!("wrong CoreAudio plug-in"));
     }
     let cache = checked_file(root, CACHE)?;
-    let updated = tablet_dns_cache(&read_file(&cache)?)?;
+    let raw = read_file(&cache)?;
+    let dns_update = tablet_dns_cache(&raw)?;
+    let (assets, available) = asset_service(root, dns_update.as_deref().unwrap_or(&raw))?;
+    let updated = assets.or(dns_update);
+    let disabled = checked_file(root, DISABLED)?;
+    let mut overrides = None;
+    if available && disabled.is_file() {
+        let mut doc = unmarshal(&read_file(&disabled)?)?;
+        let flags = doc.as_dictionary_mut().ok_or_else(|| errorf!("expected disabled.plist dictionary"))?;
+        if flags.get(ASSET).and_then(plist::Value::as_boolean) == Some(true) {
+            flags.remove(ASSET);
+            overrides = Some(marshal_xml_indent(&doc)?);
+        }
+    }
+    println!(
+        "Tab S9: JetEngine asset job {}, disabled override change={}",
+        if available { "present" } else { "missing" },
+        overrides.is_some()
+    );
     let driver = checked_file(root, &format!("{DRIVER}/iDroidAudio"))?;
     let metadata = checked_file(root, &format!("{DRIVER}/Info.plist"))?;
     let daemon = checked_file(root, DNS)?;
@@ -114,6 +176,10 @@ fn sync(root: &Path, guest: &Path, check: bool) -> Result<()> {
     // Publish the launchd change last, only once the executable is in place.
     if let Some(bytes) = updated {
         write_file_atomic(&cache, &bytes)?;
+        changed = true;
+    }
+    if let Some(bytes) = overrides {
+        write_file_atomic(&disabled, &bytes)?;
         changed = true;
     }
     println!("Tab S9: iDroidAudio.driver and idroid-dns {}", if changed { "updated" } else { "already current" });
@@ -158,6 +224,34 @@ mod tests {
             fs::write(path, data).unwrap();
         }
         (root, guest)
+    }
+
+    #[test]
+    fn restore_asset_listener_only_and_preserve_overrides() {
+        let (root, guest) = setup();
+        let disabled = root.join(DISABLED);
+        fs::create_dir_all(disabled.parent().unwrap()).unwrap();
+        let flags = marshal_binary(&dict([(ASSET, b(true)), ("other", b(true))])).unwrap();
+        fs::write(&disabled, &flags).unwrap();
+        let job = dict([("Label", s(ASSET)), ("MachServices", dict([(ASSET, b(true))])), ("RunAtLoad", b(true))]);
+        let stock = dict([("LaunchDaemons", dict([("asset", job), ("other", dict([("Label", s("other"))]))]))]);
+        let cache = root.join(CACHE);
+        let run = |check| sync(root.path(), guest.path(), check).unwrap();
+        run(false);
+        assert_eq!(fs::read(&disabled).unwrap(), flags);
+        fs::write(root.join("System/Library/xpc/launchd.plist.orig"), marshal_binary(&stock).unwrap()).unwrap();
+        run(true);
+        assert_eq!(fs::read(&disabled).unwrap(), flags);
+        run(false);
+        let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
+        let jobs = doc.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
+        assert!(jobs.contains_key(JOB) && !jobs.contains_key("other"));
+        let spec = jobs["asset"].as_dictionary().unwrap();
+        assert!(spec.contains_key("MachServices") && !spec.contains_key("RunAtLoad"));
+        assert_eq!(unmarshal(&fs::read(&disabled).unwrap()).unwrap(), dict([("other", b(true))]));
+        let ino = fs::metadata(&cache).unwrap().ino();
+        run(false);
+        assert_eq!(fs::metadata(&cache).unwrap().ino(), ino);
     }
 
     #[test]

@@ -134,6 +134,9 @@ pub fn classify_process_sched_tier(path: &[u8]) -> ProcessSchedTier {
 fn current_process_sched_tier() -> ProcessSchedTier {
     // SAFETY: g_exe_path is updated at exec before guest threads run and NUL-terminated.
     let path = cbuf(unsafe { &*crate::g_exe_path.get() }).to_bytes();
+    if crate::proc::background_intent(path, crate::proc::tablet_runtime()) {
+        return ProcessSchedTier::BackgroundPoster;
+    }
     classify_process_sched_tier(path)
 }
 

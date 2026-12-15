@@ -742,9 +742,9 @@ enum UiSchedTier {
     /// Foreground apps under `/Applications/` or `/var/containers/Bundle/Application/` (excluding `.appex` extensions):
     /// `nice -4`, `uclamp.min = 512`.
     ForegroundApp,
-    /// Heavy background wallpaper/poster extensions (`MercuryPosterExtension`, etc.) so they cannot starve compositing:
+    /// Tablet intent extensions and heavy background wallpaper/poster extensions (`MercuryPosterExtension`, etc.) so they cannot starve compositing:
     /// `nice +4`, `uclamp.min = 0`.
-    BackgroundPoster,
+    BackgroundHelper,
     /// All other daemons and helpers: explicit reset to `nice 0`, `uclamp.min = 0` so boosted parents never leak clamp.
     Default,
 }
@@ -754,7 +754,7 @@ impl UiSchedTier {
         match self {
             UiSchedTier::CompositorOrShell => -8,
             UiSchedTier::ForegroundApp => -4,
-            UiSchedTier::BackgroundPoster => 4,
+            UiSchedTier::BackgroundHelper => 4,
             UiSchedTier::Default => 0,
         }
     }
@@ -763,7 +763,7 @@ impl UiSchedTier {
         match self {
             UiSchedTier::CompositorOrShell => 768,
             UiSchedTier::ForegroundApp => 512,
-            UiSchedTier::BackgroundPoster | UiSchedTier::Default => 0,
+            UiSchedTier::BackgroundHelper | UiSchedTier::Default => 0,
         }
     }
 }
@@ -777,7 +777,7 @@ fn classify_ui_sched_tier(path: &[u8]) -> UiSchedTier {
         return UiSchedTier::CompositorOrShell;
     }
     if find(base, b"PosterExtension").is_some() || base == b"PosterBoard" {
-        return UiSchedTier::BackgroundPoster;
+        return UiSchedTier::BackgroundHelper;
     }
     let is_app_bundle = path.starts_with(b"/Applications/")
         || path.starts_with(b"/var/containers/Bundle/Application/")
@@ -867,11 +867,26 @@ fn read_current_sched() -> Result<SchedReadback, c_int> {
     Ok(SchedReadback { policy: attr.policy, nice, util_min: attr.util_min })
 }
 
+pub(crate) fn tablet_runtime() -> bool {
+    identity::get().machine() == c"iPad17,3" && identity::get().os_build() == c"24A446"
+}
+
+pub(crate) fn background_intent(path: &[u8], tablet: bool) -> bool {
+    tablet && find(path, b".appex/").is_some() && find(path, b"Intents").is_some()
+}
+
+fn session_tier(path: &[u8], tablet: bool) -> UiSchedTier {
+    if background_intent(path, tablet) {
+        return UiSchedTier::BackgroundHelper;
+    }
+    classify_ui_sched_tier(path)
+}
+
 /// Applies the normal-CFS (`SCHED_OTHER`) nice + `uclamp.min` tier for `path` to the current process/thread, verifies
 /// `sched_setattr` / `nice` readback, and logs ONCE if `sched_setattr` fails with `errno` instead of silently ignoring.
 /// Never switches to realtime (`SCHED_FIFO`/`SCHED_RR`) so One UI's return path is always preserved.
 fn apply_ui_sched_tier(path: &[u8]) {
-    let tier = classify_ui_sched_tier(path);
+    let tier = session_tier(path, tablet_runtime());
     let base = match path.iter().rposition(|&b| b == b'/') {
         Some(slash) => &path[slash + 1..],
         None => path,
@@ -1316,10 +1331,24 @@ const TABLET_WEBKIT: [&[u8]; 4] = [
     b"/System/Library/ExtensionKit/Extensions/WebContentEnhancedSecurityExtension.appex/com.apple.WebKit.WebContent.EnhancedSecurity",
 ];
 
+// Keep active widget hosts out of the first round of tablet cleanup. At 10-11%
+// available the X710 was killing eight extensions at once, then relaunching them.
+fn shed_budget(pct: c_long, tablet: bool) -> usize {
+    match pct {
+        12.. => 0,
+        10..=11 if tablet => 2,
+        6..=11 => 8,
+        _ => 16,
+    }
+}
+
 fn pressure_tier(gp: &[u8], severe: bool, tablet: bool) -> Option<c_int> {
     if find(gp, b".appex/").is_some() {
         if tablet && TABLET_WEBKIT.contains(&gp) {
             return severe.then_some(2);
+        }
+        if tablet && !severe && find(gp, b"Widget").is_some() {
+            return Some(1);
         }
         return Some(0);
     }
@@ -1380,11 +1409,12 @@ fn shed_under_pressure() {
     let t = table_ptr();
     // SAFETY: t is the live shared process table.
     unsafe { (*t).mem_level.store(pct as i32, Ordering::SeqCst) };
-    if pct >= 12 {
+    let tablet = tablet_runtime();
+    let budget = shed_budget(pct, tablet);
+    if budget == 0 {
         return;
     }
     let severe = pct < 6;
-    let tablet = identity::get().machine() == c"iPad17,3" && identity::get().os_build() == c"24A446";
 
     t_victims.with(|cell| {
         let mut victims = cell.borrow_mut();
@@ -1410,7 +1440,6 @@ fn shed_under_pressure() {
         // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
         // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
         // and entries are recorded only after a successful kill.
-        let budget = if severe { 16 } else { 8 };
         let mut killed = 0;
         // SAFETY: serialized by g_shed_last_ns CAS (at most one caller per second).
         let shed = unsafe { &mut *g_shed.get() };
@@ -3419,6 +3448,20 @@ mod tests {
     }
 
     #[test]
+    fn tablet_cleanup_limits_bursts_but_keeps_emergency_budget() {
+        let intent = b"/System/Library/ExtensionKit/Extensions/HealthStandaloneIntents.appex/HealthStandaloneIntents";
+        assert_eq!(session_tier(intent, true).nice(), 4);
+        assert_eq!(session_tier(intent, false).nice(), 0);
+        assert_eq!(session_tier(b"/Applications/AppStore.app/AppStore", true).nice(), -4);
+        let widget = b"/Applications/MobileCal.app/PlugIns/CalendarWidgetExtension.appex/CalendarWidgetExtension";
+        assert_eq!(pressure_tier(widget, false, true), Some(1));
+        assert_eq!(pressure_tier(widget, true, true), Some(0));
+        assert_eq!(pressure_tier(widget, false, false), Some(0));
+        assert_eq!([12, 11, 10, 9, 6, 5].map(|p| shed_budget(p, true)), [0, 2, 2, 8, 8, 16]);
+        assert_eq!(shed_budget(11, false), 8);
+    }
+
+    #[test]
     fn protected_and_meminfo_helpers() {
         assert!(protected_daemon(b"/usr/libexec/idroid-installd"));
         assert!(protected_daemon(b"/usr/libexec/cameracaptured"));
@@ -3700,7 +3743,7 @@ mod tests {
             classify_ui_sched_tier(
                 b"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/MercuryPosterExtension"
             ),
-            UiSchedTier::BackgroundPoster
+            UiSchedTier::BackgroundHelper
         );
         assert_eq!(
             classify_ui_sched_tier(b"/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget"),
