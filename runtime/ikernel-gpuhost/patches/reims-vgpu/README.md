@@ -1,0 +1,29 @@
+# Reims overlays for Android
+
+[iDroid PR 2242](https://github.com/tiann/iDroid/pull/2242) pins
+[Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817).
+The GPU builder rewrites 286 Linux configuration sites for Android, applies all 34 patches
+in [iDroid manifest order](https://github.com/tiann/iDroid/blob/c5efe1f58703263a01c37bf9b2a7309d6f10f957/gpu/patches/reims-vgpu/series),
+then the 18 numbered patches here, then the three
+[userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
+The gaps in the numbering keep earlier patch references stable.
+
+| Previous OneiOS patch | Where the change now lives |
+| --- | --- |
+| [0008](https://github.com/akshaynexus/OneiOS/commit/94dbe309) | Manifest entry 20 tracks copied buffers in runs of sync chunks. It also preserves pending Managed range indices through a refused commit and retry. |
+| [0009](https://github.com/akshaynexus/OneiOS/commit/28466cb0) | Manifest entry 21 delivers IOSurface shared-event notifications on the registered queue, including the listener tests. |
+| [0010](https://github.com/akshaynexus/OneiOS/commit/217a6cfc) | Reims implements Main10 sampling and checks Metal's recorded bounds. The remaining local patch requires exactly two planes for format 505 and tests full-range BT.709 and malformed surfaces. |
+| [0020](https://github.com/akshaynexus/OneiOS/commit/e3f99e25) | Reims already uses 64-bit allocation IDs throughout the pool and fault records, including an atomic 64-bit test allocator. It also uses the surface constructor and staging-region counters. |
+
+Patches 0003 and 0013 retain KMS refresh and the per-draw transfer tag. Patches 0006 and
+0007 preserve the guest queue count and the host's extra command-buffer slots for all priority
+classes. Upstream thread initialization runs before OneiOS assigns `rgfx-*` names and CFS
+priorities to Android control, queue and lane workers. The frame scheduler uses those names to
+distinguish compositor work from shader compilation. Patches 0016 through 0019 and 0021
+preserve Turnip heap reclamation and speculative compile limits alongside the new host memory
+limit and wake-path scheduling hooks.
+
+An isolated host replay from the pin produced tree `6e605912ded0de4565ee775a14b08697a73dcb4f`
+after the manifest and `e53d585004797a6e4cf6410ecd50f069b4a9c368` after all 55 patches.
+The replay checks source preparation only. See [GPU validation](../../../../docs/gpu.md)
+for device results.
