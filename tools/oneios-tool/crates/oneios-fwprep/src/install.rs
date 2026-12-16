@@ -459,7 +459,7 @@ fn install_root(
     }
 
     step("cache");
-    patch_cache(&cache_dir).map_err(|err| err.wrap("shared cache"))?;
+    crate::cache::patch_installed_cache(&cache_dir, device, root).map_err(|err| err.wrap("shared cache"))?;
 
     step("registry");
     install_registry(root, tree_path).map_err(|err| err.wrap("registry"))?;

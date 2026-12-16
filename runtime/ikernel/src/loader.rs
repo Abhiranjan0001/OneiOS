@@ -434,12 +434,19 @@ fn make_dynamic_region(guest_dir: &CStr) {
     register_file(cache.dev, cache.ino, cgp);
 }
 
+// Match fwprep's cache::patch_installed_cache. A newer cache starts with
+// the stock compositor and may not even map the old addresses.
+fn needs_compositor_restore(uuid: [u8; 16], machine: &CStr, build: &CStr) -> bool {
+    uuid == 0x78b55cff20f43a3981afb6530b7e9789_u128.to_be_bytes()
+        || ((machine == c"iPhone14,7" || machine == c"iPad14,1") && build == c"24B156")
+}
+
 // Where there is a GPU, the window server composites with Metal as it does on a phone:
 // the two functions of QuartzCore that fwprep turned to the CPU renderer in the cache's
-// file (codePatches in tools/fwprep/cache.go) get their first instructions back, in this
+// file get their first instructions back, in this
 // process's copy of the pages. A word that is neither the patch's nor the original's is
 // another cache: left alone.
-fn restore_metal_compositor() {
+fn restore_metal_compositor(ro: &[vm::Range]) {
     struct Word {
         addr: u64,
         patched: u32,
@@ -451,7 +458,7 @@ fn restore_metal_compositor() {
         Word { addr: 0x1846BA544, patched: 0xD65F03C0, original: 0xA9BE4FF4 }, //   ret / stp x20, x19, [sp, #-0x20]!
     ];
     for w in &kWords {
-        if !vm::range_in_guest(w.addr, 4) {
+        if !ro.iter().any(|r| r.lo <= w.addr && r.hi >= w.addr + 4) {
             logf!("ikernel: the cache's QuartzCore is not the one known: the window server stays on the CPU");
             return;
         }
@@ -1016,10 +1023,16 @@ pub fn map_shared_cache(guest_dir: &CStr) {
     // SAFETY: closes DIR* owned by this function.
     unsafe { libc::closedir(d) };
     if gpu::present() {
-        // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
-        // looks before it writes). macOS has no CPU-only QuartzCore patches to undo.
+        // macOS has no CPU-only QuartzCore patches to undo.
         if identity::ios() {
-            restore_metal_compositor();
+            let id = identity::get();
+            // SAFETY: the header and mapped ranges were populated above, before guest threads start.
+            let uuid = unsafe { (*g_cache.get()).uuid };
+            if needs_compositor_restore(uuid, id.machine(), id.os_build()) {
+                // SAFETY: the ranges remain immutable until cache finalization below.
+                let ro = unsafe { &(&*g_ro_ranges.get())[..*g_nro_ranges.get()] };
+                restore_metal_compositor(ro);
+            }
         } else if !identity::mac() {
             restore_replaced_words(host);
         }
@@ -1642,6 +1655,19 @@ pub fn build_stack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compositor_restore_matches_only_the_layouts_patched_by_fwprep() {
+        let known = 0x78b55cff20f43a3981afb6530b7e9789_u128.to_be_bytes();
+        let unknown = [0x99; 16];
+        assert!(needs_compositor_restore(known, c"iPhone18,2", c"24B156"));
+        assert!(!needs_compositor_restore(unknown, c"iPhone18,2", c"24B156"));
+        assert!(!needs_compositor_restore(unknown, c"iPhone18,2", c"99Z123"));
+        for legacy in [c"iPhone14,7", c"iPad14,1"] {
+            assert!(needs_compositor_restore(unknown, legacy, c"24B156"));
+            assert!(!needs_compositor_restore(unknown, legacy, c"99Z123"));
+        }
+    }
 
     #[test]
     fn executable_uuid_respects_command_bounds_and_byte_order() {

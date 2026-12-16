@@ -2087,6 +2087,11 @@ mod tests {
             .map(|i| u8::from_str_radix(&MAC_CACHE_UUID[i..i + 2], 16).unwrap())
             .collect();
         main_hdr[0x58..0x58 + uuid_bytes.len()].copy_from_slice(&uuid_bytes);
+        // UUID bytes outside a dyld header must never select address-based edits.
+        write_file(dir.join(MAIN), &main_hdr, 0o600).unwrap();
+        patch_cache(&dir).unwrap();
+        check(MAC_CODE_PATCHES[0].expect[0]);
+        main_hdr[..15].copy_from_slice(b"dyld_v1  arm64e");
         write_file(dir.join(MAIN), &main_hdr, 0o600).unwrap();
         patch_cache(&dir).unwrap();
         // After patch_cache: still rebased once (not double-rebased), and now code-patched.

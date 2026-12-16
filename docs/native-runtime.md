@@ -257,6 +257,10 @@ also has a modified launchd cache and a prepared dyld cache. A stock
 delta requires the original system files. There is no native OTA
 snapshot or restore handoff to apply it to the extracted directory.
 
+The selected device tree and SystemVersion build must agree. The V54
+compositor uses fixed QuartzCore addresses only for the matching cache
+UUID and original instruction words. New layouts keep the native Metal path.
+
 ## First deliverable and cutover gates
 
 1. Pin the upstream source and record this boundary. This commit is that
