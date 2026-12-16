@@ -490,6 +490,112 @@ static void installMethod(Class cls, SEL selector, Method method, IMP replacemen
     class_replaceMethod(cls, selector, replacement, method_getTypeEncoding(method));
 }
 
+@protocol OneiOSHomeMetrics
+@property(nonatomic, readonly) NSUInteger columns, rows;
+@property(nonatomic, readonly) CGSize iconSize;
+@property(nonatomic) CGSize iconSpacing;
+@property(nonatomic) UIEdgeInsets iconInsets;
+@end
+
+@protocol OneiOSHomeList
+@property(nonatomic, readonly) NSString *iconLocation;
+@end
+
+static Class homeMetricsClass;
+static IslandGetter originalMetrics;
+static id (*originalOrientationMetrics)(id, SEL, NSInteger);
+static id (*originalModelMetrics)(id, SEL, id);
+
+/* SpringBoard computes both icon positions and touch regions from these
+ * metrics. Adjust only the root page, after any automatic axis matching.
+ * The same metrics can be returned again while layout is locked. The
+ * corrected pitch no longer matches the compact geometry on that path. */
+static id homeMetrics(UIView<OneiOSHomeList> *list, id result)
+{
+    if (![result isKindOfClass:homeMetricsClass])
+        return result;
+    NSString *location = list.iconLocation;
+    if (![location isEqual:@"SBIconLocationRoot"] && ![location isEqual:@"SBIconLocationRootWithWidgets"])
+        return result;
+    id<OneiOSHomeMetrics> metrics = result;
+    UIScreen *screen = list.window.windowScene.screen;
+    if (!screen) {
+        /* First layout can be cached before the list joins its window.
+         * Only the primary display is eligible for this detached case. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        screen = UIScreen.mainScreen;
+#pragma clang diagnostic pop
+    }
+    CGSize size = screen.bounds.size;
+    CGSize spacing = metrics.iconSpacing;
+    UIEdgeInsets insets = metrics.iconInsets;
+    CGFloat pitch = metrics.iconSize.width + spacing.width;
+    CGFloat expansion = ultra_home_grid_expansion(size.width, size.height, metrics.columns, metrics.rows,
+        metrics.iconSize.width, spacing.width, insets.left, insets.right);
+    if (!expansion) {
+        static dispatch_once_t retained;
+        dispatch_once(&retained, ^{
+            NSLog(@"oneios-home: initial root %.0fx%.0f page %.2f grid %lux%lu icon %.2f pitch %.2f sides %.2f %.2f",
+                size.width, size.height, list.bounds.size.width, (unsigned long)metrics.columns,
+                (unsigned long)metrics.rows, metrics.iconSize.width, pitch, insets.left, insets.right);
+        });
+        return result;
+    }
+    insets.left -= expansion;
+    insets.right -= expansion;
+    spacing.width += expansion * 2 / 3;
+    metrics.iconSpacing = spacing;
+    metrics.iconInsets = insets;
+    static dispatch_once_t logged;
+    dispatch_once(&logged, ^{
+        NSLog(@"oneios-home: %.0fx%.0f grid %lux%lu pitch %.2f -> %.2f side inset %.2f -> %.2f",
+            size.width, size.height, (unsigned long)metrics.columns, (unsigned long)metrics.rows,
+            pitch, pitch + expansion * 2 / 3, insets.left + expansion, insets.left);
+    });
+    return result;
+}
+
+static id listMetrics(id list, SEL selector)
+{
+    return homeMetrics(list, originalMetrics(list, selector));
+}
+
+static id orientationMetrics(id list, SEL selector, NSInteger orientation)
+{
+    id result = originalOrientationMetrics(list, selector, orientation);
+    return orientation == UIInterfaceOrientationPortrait ? homeMetrics(list, result) : result;
+}
+
+static id modelMetrics(id list, SEL selector, id model)
+{
+    return homeMetrics(list, originalModelMetrics(list, selector, model));
+}
+
+static void installHomeGrid(void)
+{
+    Class list = objc_getClass("SBIconListView");
+    homeMetricsClass = objc_getClass("SBIconListViewLayoutMetrics");
+    SEL layout = sel_registerName("layoutMetrics");
+    SEL orientation = sel_registerName("layoutMetricsForOrientation:");
+    SEL model = sel_registerName("layoutMetricsForModel:");
+    Method oriented = checkedMethod(list, orientation, @encode(id), @encode(NSInteger));
+    Method modeled = checkedMethod(list, model, @encode(id), @encode(id));
+    if (![list isSubclassOfClass:UIView.class] || !homeGridMethods(list, homeMetricsClass) ||
+        !oriented || !modeled) {
+        NSLog(@"oneios-home: stock grid retained, incompatible layout metrics ABI");
+        return;
+    }
+    Method base = class_getInstanceMethod(list, layout);
+    originalMetrics = (IslandGetter)method_getImplementation(base);
+    originalOrientationMetrics = (id (*)(id, SEL, NSInteger))method_getImplementation(oriented);
+    originalModelMetrics = (id (*)(id, SEL, id))method_getImplementation(modeled);
+    installMethod(list, layout, base, (IMP)listMetrics);
+    installMethod(list, orientation, oriented, (IMP)orientationMetrics);
+    installMethod(list, model, modeled, (IMP)modelMetrics);
+    NSLog(@"oneios-home: SpringBoard root layout adapter installed");
+}
+
 static void installHooks(void)
 {
     targets = islandTargets();
@@ -576,6 +682,11 @@ static void initialize(void)
                 bundleId, model ? model : "(unset)");
             return;
         }
+        if (ultra_home_grid_enabled(model, getenv("ONEIOS_HOME_GRID")))
+            installHomeGrid();
+        const char *gridOnly = getenv("ONEIOS_HOME_GRID_ONLY");
+        if (gridOnly && !strcmp(gridOnly, "1"))
+            return;
         NSLog(@"oneios-island: loaded in %@ (model=%s)", bundleId, model);
         dispatch_async(dispatch_get_main_queue(), ^{ installHooks(); });
     }

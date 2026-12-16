@@ -41,6 +41,44 @@ static void test_models(void)
     assert(!ultra_island_supported_model(NULL));
 }
 
+static void test_home_grid(void)
+{
+    assert(ultra_home_grid_enabled("SM-S928B", "1"));
+    assert(ultra_home_grid_enabled("SM-S928U1", "1"));
+    assert(!ultra_home_grid_enabled("SM-S928B", "0"));
+    assert(!ultra_home_grid_enabled("SM-S928B", NULL));
+    assert(!ultra_home_grid_enabled("SM-S928B", "10"));
+    assert(!ultra_home_grid_enabled("SM-S938U", "1"));
+    assert(!ultra_home_grid_enabled("SM-S948B", "1"));
+    assert(!ultra_home_grid_enabled(NULL, "1"));
+    for (unsigned long rows = 6; rows <= 7; ++rows) {
+        const double inset = 59.25, icon = 60, gap = 40.5;
+        double shift = ultra_home_grid_expansion(480, 1040, 4, rows, icon, gap, inset, inset);
+        same(shift, 20.25);
+        double first = inset - shift + icon / 2, pitch = icon + gap + 2 * shift / 3;
+        same(first, 69);
+        same(pitch, 114);
+        same(first + 3 * pitch, 411);
+        same(ultra_home_grid_expansion(480, 1040, 4, rows, icon, pitch - icon, 39, 39), 0);
+    }
+    same(ultra_home_grid_expansion(1040, 480, 4, 6, 60, 40, 60, 60), 0);
+    same(ultra_home_grid_expansion(440, 956, 4, 6, 60, 40, 40, 40), 0);
+    same(ultra_home_grid_expansion(480, 1040, 5, 6, 60, 40, 60, 60), 0);
+    same(ultra_home_grid_expansion(480, 1040, 4, 1, 60, 40, 60, 60), 0);
+    same(ultra_home_grid_expansion(480, 1040, 4, 6, 60, 40, 54, 66), 0);
+    /* 24C69, 204 px icons on the 1440 px panel, centers 302 px apart. */
+    double pitch = 302.0 / 3;
+    double shift = ultra_home_grid_expansion(480, 1040, 4, 6, 68, pitch - 68, 35, 35);
+    same(shift, 20);
+    same(20 + 35 - shift + 34, 69);
+    same(20 + 35 - shift + 34 + 3 * pitch + 2 * shift, 411);
+    same(ultra_home_grid_expansion(480, 1040, 4, 6, 68, 114 - 68, 15, 15), 0);
+    same(ultra_home_grid_expansion(440, 956, 4, 6, 68, pitch - 68, 35, 35), 0);
+    same(ultra_home_grid_expansion(480, 1040, 4, 6, 60, 40, 45, 45), 0);
+    same(ultra_home_grid_expansion(480, 1040, 4, 6, 60, NAN, 60, 60), 0);
+    same(ultra_home_grid_expansion(480, 1040, 4, 6, 60, 40, INFINITY, 60), 0);
+}
+
 static void test_default_layout(void)
 {
     ultra_island_rect stock = {180, 12, 120, 36};
@@ -131,11 +169,12 @@ static void test_slider_travel_and_curtains(void)
 int main(void)
 {
     test_models();
+    test_home_grid();
     test_default_layout();
     test_tiers_and_clamps();
     test_modes_and_activity();
     test_nonfinite_preferences();
     test_slider_travel_and_curtains();
-    puts("ultra-island geometry: 6 tests passed");
+    puts("ultra-island geometry: 7 tests passed");
     return 0;
 }

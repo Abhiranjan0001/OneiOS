@@ -31,6 +31,31 @@ description takes priority and keeps stock presentation even with `hideActive`. 
 update, a current or outgoing element keeps stock presentation. A dismissed element still retained
 by SpringBoard cannot keep the Island expanded after an idle update.
 
+## Home Screen grid
+
+V54 guest preparation can use this library for Home Screen layout alone on
+SM-S928. `ONEIOS_HOME_GRID_ONLY=1` leaves the Island hooks and preference
+listener inactive. `ONEIOS_HOME_GRID=1` enables the grid correction on a
+480 × 1040 point portrait screen. The helper checks the layout methods and
+their type encodings before use. Only centered, four-column root pages with
+six or seven rows, a 440 or 480 point page and a 98–103 point column pitch qualify. The target is
+114 points between centers, with the space taken equally from the edges.
+Icon sizes and vertical positions stay as supplied by SpringBoard. The
+Dock, folders, App Library and other panel sizes keep their own metrics.
+The tweak never rewrites the saved icon arrangement.
+
+On SM-S928B, 24C69, the 440 point page was centered inside a 480 point
+screen. Using only screen width for the page check left 165 pixels before
+the first 204 pixel icon. The next boot logged `480x1040 grid 4x6 pitch
+100.67 -> 114.00 side inset 35.00 -> 15.00`. During the first layout
+the list can have zero width and no window. The helper waits for usable
+metrics and uses the primary screen when the list is detached.
+
+To disable automatic layout at the next switch, run
+`oneios-tool phone conf set ikernel-home-grid=0`. Restore automatic selection
+with `oneios-tool phone conf unset ikernel-home-grid`. The automatic update
+leaves a manually installed library in place.
+
 ## Preferences
 
 Both OneiOS.app implementations atomically replace

@@ -714,7 +714,12 @@ ONEIOS16A56`; `oneios-iokit: bluetoothd[N] property "product-id" ... -> found`; 
 `crashed: bluetoothd`; About shows a Model Name and Serial Number `ONEIOS16A56`. What bluetoothd does after the chip
 (its BlueTool chip boot, the transport) is docs/hardware.md section 4.
 
-**Layout risks. None of this has been seen: no frame of SpringBoard's has been rendered at any size.**
+**Layout risks for hosted XNU.** The native guest has separate measurements.
+On the S24 Ultra, 24C69 reports `480x1040@3x 120Hz sRGB SDR`. The first
+Home icon center moved from about 69 points on 24B156 to 89 points on
+24C69. The [native grid correction](../userland/ultra-island/README.md#home-screen-grid)
+uses the observed pitch and symmetric margins. Guest preparation preserves
+the existing icon arrangement and any manually installed Ultra Island.
 
 Both scales:
 
