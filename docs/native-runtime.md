@@ -102,6 +102,38 @@ disabled `com.apple.mobile.softwareupdated` installer. No Android lock setting, 
 verification or update authorization is changed. Use a supported OneiOS
 image for upgrades.
 
+## Native iPhone Software Update
+
+Firmware preparation v27 restores `com.apple.mobile.softwareupdated` on
+demand by default. The previous failure occurred during `loadUpdateBrainWithMAOptions`
+before an update payload was confirmed. Stopped-root migration needs the
+original launchd cache. It changes no update preferences and issues no update
+request. Automatic Updates and other iOS clients can still request work.
+The supported native boot path checks a 24B156 device tree and matching
+image hashes. In-place preparation of 27.3 failed on the S24 Ultra.
+Keep automatic updates off during testing.
+
+**S24 Ultra, 2026-12-16, firmware preparation v27.** On 24B156, one
+manual **Update Now** request for 27.3 (24C69) recorded acceptance of the
+terms and displayed **Update Requested**. Settings showed Automatic
+Updates on. Launchd started `softwareupdated` and the service reported
+`loadUpdateBrainWithMAOptions | SUCCESS`. A size query logged error 9
+(`missing InstallationSize`), then `MSUPreflightUpdate | SUCCESS` followed.
+At 04:31:38 UTC, `mobileassetd` returned `MADownloadSuccessful` for
+`com.apple.MobileAsset.SoftwareUpdate` with `downloadSize:3422552064`.
+The update service recorded `DownloadingSU` → `DownloadSucceeded` and
+finished fetching additional assets at 04:32:12 UTC (100% fetching,
+50% overall).
+
+**Preparation failed.** The updater reported 17.1 GB available on Data,
+then waited 30 seconds for `EmbeddedDeviceTypeRoot`. The I/O service
+lookup failed. At 04:32:43 UTC the updater reported
+`failed to init update partition. error 1`. At 04:35:01 UTC
+`softwareupdateservicesd` returned `MobileSoftwareUpdateErrorDomain` 7,
+Settings received `downloadDidFail:withError:` and the service logged
+`[SUSUIDownloadFailedAlertItem] willPresentAlert`. The separate recovery
+service timeout was logged as non-fatal. The phone remained on 24B156.
+
 ## First deliverable and cutover gates
 
 1. Pin the upstream source and record this boundary. This commit is that

@@ -724,7 +724,8 @@ pub fn disable_daemons(dir: &Path, watch: bool) -> Result<()> {
         .and_then(|raw| unmarshal(raw).ok())
         .and_then(Value::into_dictionary)
         .unwrap_or_else(Dictionary::new);
-    for label in LAUNCHD_REENABLED_LABELS.iter().chain(crate::launchd::reenabled_storefront(watch)) {
+    // Store jobs clear their old override only when restoring a missing job.
+    for label in LAUNCHD_REENABLED_LABELS {
         disabled.remove(label);
     }
     for label in disabled_labels(watch) {

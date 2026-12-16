@@ -1181,10 +1181,132 @@ Phone-proof so far: 0120 and the codec edit are built but **not yet phone-booted
 
 ### Native iPhone storefront jobs
 
-Firmware preparation v16 restores stock account and store Mach services on demand.
+Firmware preparation v16 restored stock account and store Mach services on demand.
+Version 20 also keeps the stock `com.apple.adid` Mach service that `akd` calls for Anisette.
+The S24 Ultra 24B156 sign-in log on 2026-12-16 recorded 52 failed `akd` lookups for
+`com.apple.adid` (error 3), followed during sign-in by `AKAnisetteError` −8025 with
+`AKUnderlyingADIErrors` −45017. The guest cache lacked the job and its disabled flag was true.
+The SAPD listener was ready. Its readiness does not establish Apple Account sign-in.
+
+On the next S24 Ultra boot, launchd logged `Successfully spawned adid` and the missing
+lookup stopped. Sign-in still failed with `AKAuthenticationError` −7018, Anisette
+−8001/−8004 and underlying ADI −43004. The same attempt logged a missing
+`com.apple.ctkd.token-client` and reference-key creation failures (−26276).
+Opening the App Store account page logged failed lookups for
+`com.apple.xpc.amsengagementd` and `com.apple.jetpackassetd.xpc`, then
+`JetEngine.DaemonError` 1 and a generic unavailable view.
+Version 21 restores the firmware's on-demand `ctkd`, `amsengagementd` and
+`jetpackassetd` jobs. The job changes do not supply Apple hardware keys or
+establish successful authentication.
+
+On the v21 S24 Ultra boot all four jobs started. CryptoTokenKit logged
+`ACMContextCreate failed: -5` and reference key creation still failed.
+The App Store requested its account page, JetPack cached the page assets, and
+`GetAssetRequestHandler` failed with `APSPubSubErrorDomain` 100 after failed
+`com.apple.apsd` lookups. The sheet reported `JetEngine.DaemonError` 5.
+Version 22 restores the stock push service on demand, leaving its keep-alive and
+notification triggers off. This does not establish push delivery or Apple sign-in.
+
+Settings also reported `StorageShared` 4099 when requesting app sizes.
+On native iPhone the registry omits the split-user `e-apfs` property. Version 22
+removes the matching single `filesystems:e-apfs` condition from the stock
+`spaceattributiond` job only, keeping both Mach listeners and any custom filters.
+See [native volume accounting](native-runtime.md#native-iphone-storage-reporting).
+
+The S24 Ultra v22 test on 2026-12-16 confirmed that the App Store account
+sheet opened. The earlier JetPack and push-subscription errors were absent.
+Apple Account sign-in still failed. AuthKit reported −7018, Anisette
+−8001/−8004 and underlying ADI −43004. The same attempt logged failed
+reference-key creation (−26276) and a missing `com.apple.corefollowup.agent`
+lookup (4099). The storage service started but exited before serving app sizes.
+
+Version 23 restores the firmware's `followupd` account-prompt listener on demand.
+This addresses the missing lookup only. The logs do not show that it causes
+the ADI error. No authentication response, device identity or hardware key
+is supplied by this migration. The v24 boot launched `followupd`.
+
+#### Native App Store and Music service audit
+
+On 24B156 the stock cache contained 733 daemon entries. The S24 Ultra v22
+cache omitted 153 and added two OneiOS jobs. It retained the stock Music,
+StoreKit, installation and download listeners, but stripped their event
+registrations. A client could still launch a daemon over XPC while a completed
+background download could no longer wake it through its stock registration.
+
+Version 24 includes the v23 change. Compared with v22, it restores the following
+18 stock jobs on demand, with 126 Mach service names. In the captured session
+1,003 failed lookups across all processes matched those names, including retries.
+The counts below are from the old session and include lookups with flags.
+
+| Area | Stock providers restored | Evidence |
+|---|---|---|
+| Account prompts and protection | `followupd`, `cdpd` | `akd` queried both during sign-in. CoreCDP reported 4099 when fetching protection status. |
+| Identity and trust | `identityservicesd`, `transparencyd`, `devicecheckd` | 45 identity lookups including `appstored`, `itunescloudd` and `akd`. The stock transparency job exposes account and IDS support. `financed` requested DeviceCheck. |
+| Shared account data | `cloudd`, `syncdefaultsd`, `homed` | 678 CloudKit and 24 key-value lookups. Media Services requested both, plus the Home multi-user listener. |
+| Purchases, family and restrictions | `familycircled`, `askpermissiond`, `ScreenTimeAgent`, `ScreenTimeSettingsAgent`, `FamilyControlsAgent`, `ManagedSettingsAgent` | App Store queried both Screen Time agents. The firmware also registers App Store age exceptions, family age ranges and controls. |
+| Games, network and library access | `gamed`, `symptomsd`, `privacyaccountingd` | App Store requested Game Center and network status. Music widgets and library services requested privacy accounting. |
+| Protected content | `fairplayd.H2` | 93 failed lookups including `appstored`, `itunescloudd`, `atc` and App Store. The unmodified daemon still needs the underlying device support. |
+
+[Event selection](../tools/oneios-tool/crates/oneios-fwprep/src/launchd/store_events.rs)
+keeps 51 registrations across 12 jobs on this firmware. Five URL session completion
+handlers cover the App Store, iTunes Store, media accounts, managed app distribution
+and Wallet. Further registrations handle account, storefront, app installation,
+Ask to Buy, subscription, library, artwork and offline-download changes. The
+firmware supplies the full payload, including the actual notification name and
+client identifier. No periodic maintenance, unlock, boot or keep-alive triggers
+are added. Existing custom event dictionaries and replacement programs survive.
+
+Shared jobs can service other apps too. Identity registration and CloudKit requests
+can occur on demand under the guest's account settings. This policy leaves Messages,
+device backup, telemetry, NFC and Watch pairing disabled. The
+stock listeners do not supply a Secure Enclave, a license or proof of sign-in.
+The v22 trace also recorded `itunesstored` reporting ADI −43004. No successful
+Apple Account verification, Store download or protected Music playback was observed.
+
+**S24 Ultra v24, 2026-12-16.** The installed 24B156 cache matched all 126
+listeners and 51 selected events. The restored jobs had no missing lookups
+in the first 165 seconds. App Store still stalled while loading. The captured
+session contained 42,076 Screen Time connection attempts to the missing
+`com.apple.dmd` service and 112 launches of `fairplayd.H2`. Apple Account
+provisioning still logged ADI errors. See [native SAPD](sapd.md#native-ikernel).
+
+**Version 25.** The S24 Ultra boot restored three `dmd` listeners on demand
+with startup and scheduled triggers off. Screen Time connected once during
+startup, with no missing `dmd` lookup. The retry policy for `fairplayd.H2`
+had no effect. It exited 17 times with status 0 and launchd deferred each
+restart by ten seconds. The App Store configuration request stalled before
+the URL session could create a task.
+
+**Version 26.** Return the H2 service to the earlier native iPhone policy.
+Only remove a generated v24 or v25 entry matching the stock backup. Preserve
+local replacements and explicit enables. No replacement service is supplied.
+Keep the other account and media jobs, Screen Time dependency and selected
+events. For rollback restore the runtime and launchd files together.
+
+**S24 Ultra v26, 2026-12-16.** Only the phone tool and launchd cache changed
+in the 32-file backup set. The native kernel was identical. The owner saw
+the catalog load again. App Store logged two completed configuration loads
+and 12 completed URL tasks. SAPD recorded eight successes with no failures.
+There was no H2 respawn loop. Purchases, sign-in and protected playback
+remain unverified.
+
+**Version 27.** On the native iPhone, Settings could check space and select
+27.3 but `softwareupdateservicesd` failed to load the update component with
+`MobileSoftwareUpdateErrorDomain` 7. Launchd could not find
+`com.apple.mobile.softwareupdated`. Restore that stock listener on demand
+by default. Preserve the firmware's program, user and transaction settings,
+omit its boot and cleanup triggers and respect later explicit disables.
+On the [S24 Ultra](native-runtime.md#native-iphone-software-update), the
+only launchd changes from v26 were the restored job and removal of its
+disable override. The manual 27.3 request on 24B156 completed fetching
+the update. Installation preparation failed at the root media lookup.
+
+On the default V54 root, the updated phone tool restores a missing stock job during
+`oneios-tool phone ikernel prepare-v54` when the runtime manifest changes. It clears the
+old true override only on restoration. Later explicit disables survive.
 For an existing 24B156 iPhone root run `oneios-tool phone ikernel sync-v54` with iOS stopped.
 The migration reads the firmware's original launchd cache, retains local job edits and
-leaves Watch, cloud sync and SEP-dependent DRM policy unchanged. The fresh and migrated
+leaves Watch and macOS policy unchanged. The fresh and migrated
 job tests passed. An enabled local [SAPD kit](sapd.md#native-ikernel) adds a session-only
 `org.oneios.sapd` job on native iPhone takeover. The installed launchd cache stays unchanged.
 
@@ -1222,7 +1344,7 @@ line and unaccounted exits retain `ended without notice: host signal 9`.
 
 ### Native discovery and system services
 
-The iPhone v19 policy restores the stock on-demand `rapportd`, `deviceaccessd`,
+The iPhone v19 policy introduced the stock on-demand `rapportd`, `deviceaccessd`,
 `coreduetd`, `biomed`, `searchd` and [`intelligentroutingd`](port-handoff/media-routing.md)
 jobs. The latter publishes the media route service queried by `mediaremoted`.
 On 24B156, `searchd` owns
