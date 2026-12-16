@@ -2695,8 +2695,10 @@ updates ISP.mediacapture with the V54 profile. `--ultra-island` checks the Galax
 and 24B156 cache UUID. Pass the entire app directory with `--oneios-app`. Other supported inputs
 are `--devicetree FILE`, `--audio-driver DIR` and `--gpsd FILE`.
 
-Before a native GPU update, run `phone ikernel backup --out NEW_DIR`. Its private
-manifest includes the installed compiler, Vulkan shim, loader hooks, Turnip driver,
+Before a native update, run `phone ikernel backup --out NEW_DIR` with iOS stopped.
+The private backup covers up to 32 installed files, including the phone's
+`runtime/bin/oneios-tool` that prepares the V54 guest, the launchd cache and its overrides.
+The GPU files include the installed compiler, Vulkan shim, loader hooks, Turnip driver,
 notices, bundle plist, build record, both Reims binaries, library and Rust GPU host.
 Compare the saved files against `phone sums` before updating. Keep them together for rollback.
 `phone ikernel update --runtime-file REL=PATH` installs the Reims and Turnip libraries

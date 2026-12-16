@@ -10,6 +10,7 @@ use std::path::Path;
 
 const VGPU: &str = "runtime/lib/libreims_vgpu.so";
 const PARTS: &[&str] = &[
+    "runtime/bin/oneios-tool",
     "runtime/bin/ikernel",
     "runtime/bin/ikernel-gpuhost",
     VGPU,
@@ -108,6 +109,9 @@ mod tests {
         assert!(script.contains("runtime/bin/ikernel-gpuhost"));
         assert!(script.contains(VGPU));
         for file in [
+            "runtime/bin/oneios-tool",
+            "ikernel-root/System/Library/xpc/launchd.plist",
+            "ikernel-root/private/var/db/com.apple.xpc.launchd/disabled.plist",
             "runtime/bin/reims-vgpu-compile",
             "runtime/bin/libidroid_vulkan.so",
             "runtime/lib/libvulkan_freedreno.so",
