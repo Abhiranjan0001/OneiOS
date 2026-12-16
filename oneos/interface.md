@@ -754,6 +754,35 @@ the phone": why there and not in the APK). The fork runs it for one flow at a ti
   the tool's README of branch `tool-download-resume` ("Downloads on a mobile network"). A flow the
   app was ended in is started again with the same requests; the tool goes on from what `resume` kept.
 
+### Native iOS 27.3 update
+
+OneOS reads the installed iKernel build separately from the hosted image.
+The hosted manifest stays on 24B156 after a native upgrade. For a stopped,
+standard V54 installation, `status` runs the verified runtime tool's
+`phone ikernel update-v54 --local STAGE --check`. The optional
+`@@RESULT native` record carries one of these values.
+
+| Value | OneOS behavior |
+| --- | --- |
+| `24B156` | Offer **Update to iOS 27.3** for an eligible native installation. |
+| `24C69` | Report iOS 27.3 as installed when iKernel is selected. |
+| `runtime` | The tool lacks this command. Check for a newer runtime and repeat detection before downloading firmware. |
+
+An absent or unrecognized result gives no permission to upgrade. The
+`update-ikernel` root verb accepts no arguments. It checks the selected engine,
+session, staged image and runtime tools, then invokes
+`phone ikernel update-v54 --local STAGE`. The installer uses the pinned
+iPhone18,2 profile and the same locked preparation and selection as the
+[host-assisted upgrade](../docs/building.md#stage-a-native-273-upgrade).
+It copies iOS data into the candidate root, verifies the selected root and
+disk, and retains the previous pair in the slot. Later writes to one
+installation do not propagate to the other.
+
+The app displays `@@STEP` progress. Success requires a zero exit, a
+`@@RESULT native 24C69` record and `@@OK update-ikernel`. Refresh status
+before offering to boot. The update itself never starts a session. **Later**
+leaves One UI running. A user-requested switch uses the usual switch checks.
+
 ### Native iPhone storage
 
 The OneOS storage editor uses the verified phone tool through the root script's

@@ -224,6 +224,23 @@ the incomplete-installation warning. Tap it to review the cause and confirm repa
 **What root said** shows the copyable reason. Install the [matching runtime](https://github.com/akshaynexus/OneiOS/pull/305)
 for in-place cache repair without replacing iOS user data. Host-tested only.
 
+**Native iOS 27.3 update (unreleased).** Pair the
+[updated OneOS APK](https://github.com/akshaynexus/OneOS/commit/35f691f579d485ea5a1a19dcb9ce231f8f00c0a3)
+with a [runtime containing `phone ikernel update-v54`](https://github.com/akshaynexus/OneiOS/commit/3aa7129739339a24d4611edde700b9c2984c041f).
+The app can offer
+**Update to iOS 27.3** for a prepared native iPhone18,2 installation
+on iOS 27.2.1 (24B156). If the installed tool predates this feature,
+OneOS checks for a newer runtime first. The installer fetches the pinned
+Apple firmware directly on the phone. Budget about 11.9 GB of downloads
+and 36 GiB of free space plus room for a separate copy of the guest's data.
+The old native installation and the hosted XNU image are retained.
+After verification the user can switch to 27.3 or stay in One UI.
+See the [app protocol](../oneos/interface.md#native-ios-273-update).
+The Android debug APK and arm64 tool built successfully. Host checks
+identified both builds, rejected a mismatched device tree and stopped
+an update with insufficient storage before the download. A full update
+from OneOS has not been run on a phone.
+
 [OneiOS 0.1.92](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.92)
 pairs [OneOS 0.5.183](https://github.com/akshaynexus/OneOS/commit/8dad4d68b19357cb350dcc134ce98af99ca2cf17)
 (Android version code 312) with the [matching SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.92).
