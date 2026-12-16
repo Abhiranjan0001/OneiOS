@@ -504,19 +504,21 @@ fn own_guest_code(stage: &Path, relative: &str, native: Option<(u32, &str)>) -> 
     }
     if let Some((record_path, file)) = bundle_record(relative) {
         let record = load_record(stage, &record_path, relative)?;
-        if let Some((_, id)) = service {
-            if slice.arch != "arm64e"
-                || slice.identifier != id
-                || record.get("target").and_then(Value::as_str) != Some(TAB_S9_TARGET)
-                || record.get("bundle").and_then(Value::as_str) != Some("TabS9Services.bundle")
-                || record
-                    .get("files")
-                    .and_then(|f| f.get(&file))
-                    .and_then(|f| f.get("identifier"))
-                    .and_then(Value::as_str)
-                    != Some(id)
-            {
-                return refused(format!("{relative}: expected the recorded arm64e {id} for {TAB_S9_TARGET}"));
+        if matches!(relative, TAB_S9_CAMERA | TAB_S9_DNS | TAB_S9_AUDIO) {
+            if let Some((_, id)) = native {
+                if slice.arch != "arm64e"
+                    || slice.identifier != id
+                    || record.get("target").and_then(Value::as_str) != Some(TAB_S9_TARGET)
+                    || record.get("bundle").and_then(Value::as_str) != Some("TabS9Services.bundle")
+                    || record
+                        .get("files")
+                        .and_then(|f| f.get(&file))
+                        .and_then(|f| f.get("identifier"))
+                        .and_then(Value::as_str)
+                        != Some(id)
+                {
+                    return refused(format!("{relative}: expected the recorded arm64e {id} for {TAB_S9_TARGET}"));
+                }
             }
         }
         let listed =
