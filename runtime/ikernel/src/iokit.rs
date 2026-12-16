@@ -3373,6 +3373,9 @@ static g_swap_parsed: AtomicU64 = AtomicU64::new(0);
 
 fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: SwapResult) {
     let mut hold = swaps_lock();
+    if hold.pace && result.gpu_attempted {
+        hold.last_present_ns = if result.on_host && panel_is_on() { result.present_ns } else { 0 };
+    }
     let n = &mut hold.note;
     n.attempts += u64::from(result.gpu_attempted);
     n.present_max_ns = n.present_max_ns.max(result.present_ns);
@@ -3443,6 +3446,7 @@ struct Swaps {
     note: SwapNote,
     g_swaps_pid: c_int, // the process whose thread shows them
     pace: bool,
+    last_present_ns: u64,
     producers: usize,
 }
 /// g_swaps_lock (with what it guards) and g_swaps_changed, which a fork's child constructs again.
@@ -3466,6 +3470,7 @@ static g_swaps_lock: Global<Mutex<Swaps>> = Global::new(Mutex::new(Swaps {
     },
     g_swaps_pid: 0,
     pace: false,
+    last_present_ns: 0,
     producers: 0,
 }));
 static g_swaps_changed: Global<Condvar> = Global::new(Condvar::new());
@@ -3491,7 +3496,8 @@ impl Swaps {
     // removes the stale presents, but cannot take their rendering off the GPU's queue.
     fn waiting_for_worker(&self) -> bool {
         self.pace
-            && self.g_swaps.front().is_some_and(|swap| {
+            && !self.g_swaps.is_empty()
+            && self.g_swaps.iter().all(|swap| {
                 !swap.blank
                     && swap.surface.is_some()
                     && swap.waits.is_empty()
@@ -3499,6 +3505,25 @@ impl Swaps {
                     && swap.unresolved_waits == 0
                     && swap.unresolved_signals == 0
             })
+    }
+
+    fn producer_wait(&self, hz: i32) -> std::time::Duration {
+        // Once the GPU takes longer than two vblanks, letting even one more
+        // render in on every timeout overwrites alternating scanout sources.
+        // A hot S24 can take over 100 ms just to render one frame. Admitting
+        // frames faster than that leaves more GPU work in front of the next
+        // present even though coalescing removes the stale swaps. Allow for
+        // two alternating surfaces and the present. This is a watchdog only:
+        // dequeue wakes us immediately, even after a long stall.
+        let normal = 2 * refresh_period_ns(hz);
+        let recovery = if self.g_swaps.len() > 1 {
+            250_000_000
+        } else if self.last_present_ns > normal {
+            self.last_present_ns.saturating_mul(3).clamp(100_000_000, 250_000_000)
+        } else {
+            0
+        };
+        std::time::Duration::from_nanos(normal.max(recovery))
     }
 }
 
@@ -3508,7 +3533,7 @@ fn pace_swap_begin(mut hold: std::sync::MutexGuard<'_, Swaps>, taken: &Condvar, 
     if !hold.waiting_for_worker() || !panel_is_on() || hz <= 0 {
         return;
     }
-    let budget = std::time::Duration::from_nanos(2 * refresh_period_ns(hz));
+    let budget = hold.producer_wait(hz);
     hold.producers += 1;
     let (mut hold, result) = taken
         .wait_timeout_while(hold, budget, |s| s.waiting_for_worker() && panel_is_on())
@@ -3632,6 +3657,9 @@ fn pop_coalesced_swap(queue: &mut VecDeque<Swap>, superseded: &mut Vec<Swap>) ->
 fn enqueue_swap(mut hold: std::sync::MutexGuard<'_, Swaps>, swap: Swap) {
     let wake = hold.g_swaps.is_empty();
     hold.g_swaps.push_back(swap);
+    if hold.producers != 0 && !hold.waiting_for_worker() {
+        swap_taken().notify_all();
+    }
     drop(hold);
     if wake {
         swaps_changed().notify_one();
@@ -3766,6 +3794,7 @@ fn swaps_blank() {
         return; // no swap of this process went to the GPU's host
     }
     let wake = hold.g_swaps.is_empty();
+    hold.last_present_ns = 0;
     enqueue_blank_swap(&mut hold.g_swaps);
     if hold.producers != 0 {
         swap_taken().notify_all();
@@ -3934,6 +3963,7 @@ fn swap_end(mut swap: Swap) {
             return;
         }
         hold.g_swaps.clear();
+        hold.last_present_ns = 0;
         let mut thread: libc::pthread_t = 0;
         if crate::signals::create_host_thread(&mut thread, core::ptr::null(), show_swaps, core::ptr::null_mut()) != 0 {
             logf!("ikernel: no thread for the display's swaps (errno %d)", crate::sys::errno());
@@ -8712,6 +8742,39 @@ mod tests {
         enqueue_blank_swap(&mut s.g_swaps);
         assert!(!s.waiting_for_worker());
         s.g_swaps.clear();
+        assert!(!s.waiting_for_worker());
+    }
+
+    #[test]
+    fn unfenced_backlog_extends_only_the_emergency_wait_until_dequeue() {
+        let mut s = Swaps { pace: true, ..Default::default() };
+        s.g_swaps.push_back(unfenced_frame());
+        assert_eq!(s.producer_wait(120).as_nanos(), 16_666_666);
+        s.g_swaps.push_back(unfenced_frame());
+        assert!(s.waiting_for_worker());
+        assert_eq!(s.producer_wait(120).as_millis(), 250);
+        s.g_swaps[1].signals.push(SwapEvent::default());
+        assert!(!s.waiting_for_worker());
+        s.g_swaps.pop_front();
+        assert_eq!(s.producer_wait(120).as_nanos(), 16_666_666);
+    }
+
+    #[test]
+    fn swap_pacing_follows_present_cost_and_recovers_on_the_next_fast_frame() {
+        let mut s = Swaps { pace: true, ..Default::default() };
+        s.g_swaps.push_back(unfenced_frame());
+        s.last_present_ns = 23_000_000;
+        assert_eq!(s.producer_wait(120).as_millis(), 100);
+        assert_eq!(s.producer_wait(60).as_nanos(), 33_333_332);
+        s.last_present_ns = 58_000_000;
+        assert_eq!(s.producer_wait(120).as_millis(), 174);
+        s.last_present_ns = 111_000_000;
+        assert_eq!(s.producer_wait(120).as_millis(), 250);
+        s.last_present_ns = 3_000_000;
+        assert_eq!(s.producer_wait(120).as_nanos(), 16_666_666);
+        s.last_present_ns = u64::MAX;
+        assert_eq!(s.producer_wait(120).as_millis(), 250);
+        s.g_swaps.front_mut().unwrap().waits.push(SwapEvent::default());
         assert!(!s.waiting_for_worker());
     }
 

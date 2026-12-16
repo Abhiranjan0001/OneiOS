@@ -827,12 +827,19 @@ selected swap. Present time measures the synchronous GPU host call.
 On SM-S928 with the staged driver, BackBoard on 24B156 can submit new
 frames without a retire event while the worker is presenting an earlier
 frame. Coalescing skips stale presents but leaves the GPU rendering them.
-With `ikernel-swap-pacing=1` the next SwapBegin waits when an unfenced
-surface is already queued. The worker wakes the producer at dequeue,
-before it starts the next present. The wait releases the queue lock and
-expires after two refresh periods (16.67 ms at 120 Hz). Power-off
-flushes wake producers too. Blank, unresolved and event-bearing front
-records bypass the wait. SwapEnd remains asynchronous. No refresh rate,
+With `ikernel-swap-pacing=1` the next SwapBegin waits when the queue
+contains only unfenced surfaces. The worker wakes the producer at
+dequeue, before it starts the next present. The wait releases the
+queue lock. Normally the timeout is two refresh periods (16.67 ms at
+120 Hz). With two or more pending or a previous GPU present longer
+than two periods, repeated short timeouts would let the producer
+overwrite a surface still in use. On the S24 Ultra the timeout then
+allows three times the previous present duration, bounded to 100–250 ms.
+Two pending frames get the full 250 ms recovery window. These are
+deadlines. A dequeue wakes the producer immediately, and a fast present
+restores the normal timeout once the backlog clears. Power-off flushes and the
+arrival of blank, unresolved or event-bearing records also wake the
+producer. SwapEnd remains asynchronous. No refresh rate,
 surface hold or fence changes. The per-window `SwapBegin` counters
 record how many calls waited and how many timed out. See the
 [device measurements](gpu.md#s24-ultra-swap-pacing).
