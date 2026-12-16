@@ -1593,7 +1593,6 @@ fn pressure_tier(path: &[u8], severe: bool, reserve_at_risk: bool) -> Option<c_i
 fn tablet_pressure_tier(path: &[u8], severe: bool, tablet: bool) -> Option<c_int> {
     pressure_tier_for(path, severe, false, tablet)
 }
-}
 
 fn shed_under_pressure() {
     let now = steady_now_ns();
