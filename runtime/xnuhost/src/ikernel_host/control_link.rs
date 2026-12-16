@@ -803,11 +803,13 @@ fn privacy_display_request(dir: &Path, host_root: &Path, device: &str) -> io::Re
     #[derive(serde::Deserialize)]
     struct Action {
         action: String,
+        request_id: Option<String>,
         #[serde(alias = "enabled")]
         enable: Option<bool>,
         level: Option<i32>,
     }
-    let reply = match serde_json::from_slice::<Action>(&bytes) {
+    let request = serde_json::from_slice::<Action>(&bytes);
+    let mut reply = match &request {
         Ok(action) if action.action == "privacy_display" && (action.enable.is_some() || action.level.is_some()) => {
             match set_privacy_display(host_root, device, action.enable, action.level) {
                 Ok(state) => {
@@ -832,6 +834,9 @@ fn privacy_display_request(dir: &Path, host_root: &Path, device: &str) -> io::Re
         }
         _ => json!({"version":1,"ok":false,"message":"invalid privacy_display request"}),
     };
+    if let Ok(Action { request_id: Some(id), .. }) = request {
+        reply["request_id"] = json!(id);
+    }
     atomic_write(dir, PRIVACY_DISPLAY_REPLY, reply.to_string().as_bytes())
 }
 
@@ -1330,8 +1335,9 @@ mod tests {
             &fixture.run_dir(),
             PRIVACY_DISPLAY,
             PRIVACY_DISPLAY_REPLY,
-            br#"{"action":"privacy_display","enable":true}"#,
+            br#"{"action":"privacy_display","enable":true,"request_id":"enable-1"}"#,
         );
+        assert_eq!(reply["request_id"], "enable-1");
         assert_eq!(reply["ok"], true);
         assert_eq!(reply["enabled"], true);
         assert_eq!(reply["mode"], 1);
@@ -1404,8 +1410,9 @@ mod tests {
             &fixture.run_dir(),
             PRIVACY_DISPLAY,
             PRIVACY_DISPLAY_REPLY,
-            br#"{"action":"privacy_display","level":2}"#,
+            br#"{"action":"privacy_display","level":2,"request_id":"bad-level"}"#,
         );
+        assert_eq!(reply["request_id"], "bad-level");
         assert_eq!(reply["ok"], false);
         assert_eq!(fs::read_to_string(&node).unwrap(), "1 1\n");
 

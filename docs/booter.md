@@ -2740,6 +2740,11 @@ that names them, and `oneios-tool ioslog` reads the job states from the Data sto
 
 ### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`)
 
+On the Galaxy S26 Ultra, the native control link accepts an optional string `request_id` in
+`privacy_display.request` and echoes it in `privacy_display.response.json` on success or error
+for a decoded request. The [companion app](../userland/OneiOSApp/README.md) uses that ID to
+ignore replies from earlier updates.
+
 For native sessions xnuhost passes the configured `ram-session-reserve` in bytes as
 `ONEIOS_RETURN_RESERVE_BYTES` to iKernel. The guest's `TASK_VM_INFO` and
 `os_proc_available_memory()` reports subtract that reserve from host availability.

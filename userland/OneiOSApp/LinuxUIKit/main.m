@@ -377,9 +377,10 @@ static NSString *oneios_trigger_import_wifi(void) {
                                       fileErr ?: @"no active OneiOS session"];
 }
 
-static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *level) {
+static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *level, NSString *requestID) {
     NSMutableDictionary *request = [@{
         @"action": @"privacy_display",
+        @"request_id": requestID,
         @"source": @"org.oneios.ControlCenter",
         @"version": @1,
     } mutableCopy];
@@ -401,12 +402,15 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
                                           jsonError.localizedDescription ?: @"JSON error"];
     }
     NSString *reqPath = [oneios_active_run_dir() stringByAppendingPathComponent:kOneiOSPrivacyDisplayReqFile];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:reqPath]) {
+        return @"Host has not collected the previous Privacy Display request.";
+    }
     NSString *fileErr = nil;
     if (!oneios_atomic_write_data(reqPath, payload, &fileErr)) {
         return [NSString stringWithFormat:@"Host control bridge unavailable (%@).",
                                           fileErr ?: @"no active OneiOS session"];
     }
-    return @"Privacy Display request queued.";
+    return nil;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -572,6 +576,8 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
     UILabel *_heroFpsValue;
     NSArray<NSArray<NSString *> *> *_bridgeDefs;
     NSString *_actionStatusText;
+    NSString *_privacyRequestID;
+    NSString *_privacyError;
     BOOL _privacyEnablePending;
     BOOL _privacyEnableValue;
     BOOL _privacyLevelPending;
@@ -807,6 +813,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 
 - (void)onTelemetryUpdated {
     [self updateHeaderMetrics];
+    if (_privacyRequestID) [self checkPrivacyReply];
     if (!self.tableView.isDragging && !self.tableView.isDecelerating) {
         [self.tableView reloadData];
     }
@@ -843,7 +850,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
-    if (section == 2) return @"S26 Ultra panel privacy control.";
+    if (section == 2) return _privacyError ?: @"S26 Ultra panel privacy control.";
     if (section == 3) return _actionStatusText;
     return nil;
 }
@@ -1046,7 +1053,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
                 cell.detailTextLabel.textColor = enabled ? UIColor.systemIndigoColor : UIColor.secondaryLabelColor;
             }
             toggle.on = enabled;
-            toggle.enabled = available && !_privacyEnablePending;
+            toggle.enabled = available && !_privacyRequestID;
             return cell;
         }
         static NSString *const kPrivacyLevelId = @"PrivacyMaximumCell";
@@ -1078,7 +1085,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
             cell.detailTextLabel.textColor = maximum ? UIColor.systemPurpleColor : UIColor.secondaryLabelColor;
         }
         toggle.on = maximum;
-        toggle.enabled = available && !_privacyLevelPending;
+        toggle.enabled = available && !_privacyRequestID;
         return cell;
     }
 
@@ -1142,7 +1149,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
     if (enableCell) {
         UISwitch *toggle = (UISwitch *)enableCell.accessoryView;
         toggle.on = enabled;
-        toggle.enabled = available && !_privacyEnablePending;
+        toggle.enabled = available && !_privacyRequestID;
         if (!connected) {
             enableCell.detailTextLabel.text = @"Waiting for host";
             enableCell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
@@ -1159,7 +1166,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
     if (levelCell) {
         UISwitch *toggle = (UISwitch *)levelCell.accessoryView;
         toggle.on = maximum;
-        toggle.enabled = available && !_privacyLevelPending;
+        toggle.enabled = available && !_privacyRequestID;
         if (!connected) {
             levelCell.detailTextLabel.text = @"Waiting for host";
             levelCell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
@@ -1173,39 +1180,63 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
     }
 }
 
+- (void)finishPrivacyRequest:(NSString *)requestID error:(NSString *)error {
+    if (![_privacyRequestID isEqualToString:requestID]) return;
+    _privacyRequestID = nil;
+    _privacyEnablePending = NO;
+    _privacyLevelPending = NO;
+    _privacyError = error;
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+    [[OneiOSTelemetryStore sharedStore] refreshNow];
+}
+
+// Reuse the telemetry tick while a request is outstanding. A previous reply can
+// remain on disk even after the next request has been delivered.
+- (void)checkPrivacyReply {
+    NSString *requestID = _privacyRequestID;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *path = [oneios_active_run_dir() stringByAppendingPathComponent:@"privacy_display.response.json"];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data.length) return;
+        NSDictionary *reply = as_dict([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]);
+        if (![requestID isEqualToString:as_string(reply[@"request_id"])]) return;
+        NSString *error = [as_number(reply[@"ok"]) boolValue] ? nil :
+            (as_string(reply[@"message"]) ?: @"Privacy Display update failed.");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self finishPrivacyRequest:requestID error:error];
+        });
+    });
+}
+
 - (void)sendPrivacyRequestWithEnable:(NSNumber *)enable level:(NSNumber *)level {
-    __weak typeof(self) weakSelf = self;
+    if (_privacyRequestID) return;
+    NSString *requestID = NSUUID.UUID.UUIDString;
+    _privacyRequestID = requestID;
+    _privacyError = nil;
+    _privacyEnablePending = enable != nil;
+    _privacyEnableValue = enable.boolValue;
+    _privacyLevelPending = level != nil;
+    _privacyLevelValue = level.boolValue;
+    [self updateVisiblePrivacyCells];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        (void)oneios_trigger_privacy_display(enable, level);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)),
-                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            dispatch_async(dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf) return;
-                strongSelf->_privacyEnablePending = NO;
-                strongSelf->_privacyLevelPending = NO;
-                [strongSelf updateVisiblePrivacyCells];
-                [[OneiOSTelemetryStore sharedStore] refreshNow];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)),
-                               dispatch_get_main_queue(), ^{
-                                   [[OneiOSTelemetryStore sharedStore] refreshNow];
-                               });
+        NSString *error = oneios_trigger_privacy_display(enable, level, requestID);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (error) {
+                [self finishPrivacyRequest:requestID error:error];
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                [self finishPrivacyRequest:requestID error:@"Host did not confirm the Privacy Display update."];
             });
         });
     });
 }
 
 - (void)onPrivacyEnableChanged:(UISwitch *)sender {
-    _privacyEnablePending = YES;
-    _privacyEnableValue = sender.on;
-    [self updateVisiblePrivacyCells];
     [self sendPrivacyRequestWithEnable:@(sender.on) level:nil];
 }
 
 - (void)onPrivacyMaximumChanged:(UISwitch *)sender {
-    _privacyLevelPending = YES;
-    _privacyLevelValue = sender.on;
-    [self updateVisiblePrivacyCells];
     [self sendPrivacyRequestWithEnable:nil level:@(sender.on ? 1 : 0)];
 }
 
