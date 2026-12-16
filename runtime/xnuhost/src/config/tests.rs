@@ -1847,6 +1847,7 @@ fn host_device() {
     assert_eq!(c.session_mode, SessionMode::Takeover);
     assert!(c.touch_exclusive);
     assert_eq!(c.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Treble);
+    assert_eq!(c.touch_rim_mm, 5);
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms, c.sensors_hz), (Some(448), 120_000, 20));
     // hz=60 and One UI's CPU ceilings (YMGPwcca/OneiOS integration/sm8850-upstream, the SM-S948B sessions of 2026-12-07).
     assert!(c.hz == 60 && c.clocks_top_oneui);
@@ -1860,6 +1861,7 @@ fn host_device() {
     assert!(
         c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, hz=60, clocks-top=oneui")
             && c.host_line.contains("hw-backend-haptics=treble")
+            && c.host_line.contains("touch-rim-mm=5")
             && c.host_line.contains("ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"),
         "{}",
         c.host_line
@@ -1881,6 +1883,7 @@ fn host_device() {
     c.clocks_top_oneui = false;
     c.thermal_cap_uclamp_max = None;
     c.thermal_cap_dwell_ms = 0;
+    c.touch_rim_mm = 0;
     c.boot_args = off.boot_args.clone();
     c.hw = HwSettings::default();
     assert_eq!(c, off);

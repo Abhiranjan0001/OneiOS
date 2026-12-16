@@ -362,6 +362,7 @@ static TABLE: [HostDevice; 21] = [
             "clocks-top=oneui",
             "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
             "hw-backend-haptics=treble",
+            "touch-rim-mm=5",
         ],
         env: &[
             "ONEIOS_BRIGHT_MAX=2300",

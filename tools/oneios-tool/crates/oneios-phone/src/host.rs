@@ -176,6 +176,7 @@ pub const TABLE: &[HostDevice] = &[
             "clocks-top=oneui",
             "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
             "hw-backend-haptics=treble",
+            "touch-rim-mm=5",
         ],
         env: &[
             "ONEIOS_BRIGHT_MAX=2300",
@@ -775,6 +776,7 @@ mod tests {
         let f = parse("ro.product.model=SM-S948B\nro.soc.model=SM8850\n");
         assert!(line(&f).contains("defaults: encoder=auto, session-mode=takeover, display-ack=send"));
         assert!(line(&f).contains("hw-backend-haptics=treble"));
+        assert!(line(&f).contains("touch-rim-mm=5"));
         assert!(line(&f).ends_with(
             "ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"
         ));

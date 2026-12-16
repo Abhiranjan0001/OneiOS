@@ -97,6 +97,10 @@ pub struct Paths {
     pub pen_mirror: bool,
     pub panel_width: u32,
     pub panel_height: u32,
+    /// Panel density in pixels per inch (the value ikernel is told with `--panel`), used to size touch rim snap.
+    pub touch_panel_height_mm: u32,
+    /// Top/bottom touch rim snap in millimetres (0 disables; the S26 Ultra row sets 5).
+    pub touch_rim_mm: u32,
     /// Host-written thermal pressure level file (`<scratch>/thermal.level`, empty to disable)
     pub thermal_level_file: String,
     /// Guest-visible mirror of Apple's thermal pressure level (`<ikernel-root>/private/var/oneios/run/thermal.level`)
@@ -148,6 +152,8 @@ impl Default for Paths {
             pen_mirror: false,
             panel_width: 0,
             panel_height: 0,
+            touch_panel_height_mm: 0,
+            touch_rim_mm: 0,
             thermal_level_file: String::new(),
             guest_thermal_level_file: String::new(),
             thermal_cap_dwell_ms: 0,
@@ -375,8 +381,9 @@ impl Bridge {
                 b.key();
             }
         });
+        let rim = super::touch::Rim::from_mm(self.paths.touch_rim_mm, self.paths.touch_panel_height_mm);
         *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
-            Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake);
+            Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake, rim);
         if self.paths.pen_enabled {
             let kg_pen = boost;
             let on_pen_touch = Box::new(move || {

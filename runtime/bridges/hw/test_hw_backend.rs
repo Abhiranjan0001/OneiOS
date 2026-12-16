@@ -100,6 +100,7 @@ fn host_device() {
                     | "wifi-cell-if-no-wifi"
                     | "cell-iradio"
                     | "ipsw-profile"
+                    | "touch-rim-mm"
             );
             assert!(device_key || key.starts_with("hw-backend"), "{c}");
         }
@@ -124,6 +125,7 @@ fn host_device() {
         assert_eq!(e.config.contains(&"s26-gpu-blob-prep=1"), is_ultra, "{}", e.name);
         if is_ultra {
             assert!(e.config.contains(&"hw-backend-haptics=treble"), "{}", e.name);
+            assert!(e.config.contains(&"touch-rim-mm=5"), "{}", e.name);
         }
     }
     // The home device (S24 Ultra): usage-based full GPU/CPU ramping + Boot11-proved fast-first / core_ctl pins.

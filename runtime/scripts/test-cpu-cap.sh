@@ -130,8 +130,16 @@ done
 echo "thermal-cap test: pass (invalid and missing samples break the cooling streak)"
 
 # Battery level 3 at 55 C must request return even with the case at 35 C, preserving its 60% cap.
+new_fixture 350 549
+printf '350 549\n' > "$FIXTURE/thermal-next"
+run_cap || fail "below-limit battery CPU cap loop exited unsuccessfully"
+[ ! -e "$FIXTURE/data/local/tmp/oneios/session/return.request" ] || fail "54.9 C unexpectedly requested return"
+equals_file "$FIXTURE/data/local/tmp/oneios/control/cpu-cap.level" 2
+cleanup
+
 new_fixture 350 550
-: > "$FIXTURE/thermal-next"
+# Even after more than the normal recovery dwell, a pending return must keep level 3.
+printf '350 500\n350 500\n350 500\n350 500\n' > "$FIXTURE/thermal-next"
 run_cap || fail "battery CPU cap loop exited unsuccessfully"
 contains "level 3 (60 % of each policy's top; stricter cap from battery"
 contains "battery level 3: a return to One UI is asked"
@@ -140,7 +148,7 @@ equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1
 grep -F "battery limit: cell 55.0 C" "$FIXTURE/data/local/tmp/oneios/session/return.request" >/dev/null ||
     fail "battery level 3 did not record the return reason"
 cleanup
-echo "thermal-cap test: pass (battery level 3 requests return with a cool case)"
+echo "thermal-cap test: pass (battery return starts at 55 C and holds its cap even after cooling)"
 
 s25_fixture() {
     cat > "$FIXTURE/bin/getprop" <<'GETPROP'

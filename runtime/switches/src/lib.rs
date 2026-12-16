@@ -1098,6 +1098,7 @@ pub const KEYS: &[Key] = &[
     int("perf-log", 0, 86400),
     int("spin-host", 0, 1000),
     int("spin-task", 0, 1000),
+    int("touch-rim-mm", 0, 20),
     Key { also: &["2"], ..flag("cpu-pin") },
     flag("cpu-fast-first"),
     flag("cpu-pin-core-ctl"),

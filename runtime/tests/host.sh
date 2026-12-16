@@ -16,6 +16,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export NDK=${NDK:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-$HOME/Android/Sdk/ndk/28.2.13676358}}}
 sh tests/return-chord.sh
 sh tests/pdn.sh
+# Keep the 55 C battery return covered by GitHub CI as well as the standalone suite.
+sh scripts/test-cpu-cap.sh
 # Exercise the native eUICC command framing and cleanup without a modem.
 tmp_euicc=$(mktemp -d)
 trap 'rm -rf "$tmp_euicc"' EXIT

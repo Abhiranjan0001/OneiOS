@@ -1158,7 +1158,14 @@ impl Helper {
         if calls.get && calls.max {
             if let ((0, index), (0, max)) = (aaudio.volume_index(), aaudio.volume_max()) {
                 if max > 0 && (0..=max).contains(&index) {
-                    eprintln!("oneios-audio: host volume: kept speaker index {index} of {max} (native PCM)");
+                    if index == 0 {
+                        eprintln!(
+                            "oneios-audio: host volume: speaker is muted (0 of {max}, native PCM); \
+                             raise One UI Media volume before switching to iOS"
+                        );
+                    } else {
+                        eprintln!("oneios-audio: host volume: kept speaker index {index} of {max} (native PCM)");
+                    }
                     return;
                 }
             }

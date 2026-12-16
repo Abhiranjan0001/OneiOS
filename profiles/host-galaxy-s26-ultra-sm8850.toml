@@ -49,7 +49,7 @@ oneios_display = "oneios-display + surfaceflinger layer (displayctl test: PASS o
 [input]
 # [F] evdev on the fork's phone. xnuhost never grabs a key device on any phone (input.c); the touch screen is chosen by
 # INPUT_PROP_DIRECT and the sec_touchscreen name (a wearable's virtual direct touchscreen is not taken).
-touch = "sec_touchscreen (event8, direct, 10 slots, MT 0..4095)"
+touch = "sec_touchscreen (event8, direct, 10 slots, MT 0..4095); host rim snap touch-rim-mm=5 snaps DOWN within 5 mm of top/bottom to 0/1 (iDroid RIM_MM)"
 touchpad = "sec_touchpad (event9, MT, not direct: not taken)"
 pen = "sec_e-pen (event12): 0x140 (getevent's BTN_DIGI, the kernel's BTN_TOOL_PEN), BTN_TOUCH, BTN_STYLUS, x 0..7330, y 0..15881, pressure 0..4095, distance 0..255, tilt -63..63"
 volume_up = "gpio-keys (event0)"
