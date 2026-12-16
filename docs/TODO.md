@@ -4,6 +4,15 @@ Work that is known and wanted but not on the critical path to a first phone boot
 blockers live in the board, [agents.md](agents.md), and the status in [../README.md](../README.md). Keep this list
 short: an item here has a one-line what and why, and points at the file or doc that describes it.
 
+## Camera
+
+**Working on the Galaxy S24 Ultra** for still photos on all four rear cameras and the front camera.
+See the [camera checklist](camera-todo.md) for per-lens results and acceptance checks.
+
+- [ ] Verify the complete RAW capture, Apple processing and Photos save sequence on every lens.
+- [ ] Test near and far focus, exposure, zoom changes and rapid captures in a detailed scene.
+- [ ] Check video and higher-resolution modes on hardware, then repeat on other supported phones.
+
 ## Bridges: follow Project Treble / GSI standards where a HAL is reachable
 
 OneiOS runs as a Treble/GSI-style container: the switch stops the Android framework (zygote, system_server, apps)

@@ -175,7 +175,7 @@ Full documentation and keyboard shortcuts: [tools/oneios-gui/README.md](tools/on
 
 | Area | Current status | Details |
 |---|---|---|
-| **Camera preview** | Camera app opens to a black preview; capture bridge & Metal heap work still in progress | [docs/hardware.md](docs/hardware.md) §7 |
+| **Camera** | Working for still photos on the S24 Ultra, iOS 27.3. All four rear cameras and the front saved JPEGs. Apple RAW development was verified on wide and ultrawide. | [Phone evidence](docs/port-handoff/rear-hal.md) and [remaining checks](docs/camera-todo.md) |
 | **App Store / Apple ID** | FairPlay bridge active & App Store launches; compat shims + activation guard in [PR #140](https://github.com/akshaynexus/OneiOS/pull/140) pending phone test | [docs/userland.md](docs/userland.md) |
 | **Audio & Safari video** | Speaker, volume keys, and HEVC encode work; slight audio crackles and Safari YouTube preroll stalls still being tuned | [docs/hardware.md](docs/hardware.md) §6 |
 | **Motion sensors** | Auto-brightness & flashlight work; general motion sensors bridge is still WIP | [docs/hardware.md](docs/hardware.md) §7 |
