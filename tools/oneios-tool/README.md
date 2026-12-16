@@ -201,6 +201,15 @@ The code is `oneios-common/src/job.rs`: the thread count, the nice value, and wh
 stop, its progress, its temporary files, the heat and battery limits). A command that runs alone sees none of the
 latter: every check is one atomic load.
 
+## build guest sapd
+
+`oneios-tool build guest sapd --component host,ios` builds both signers without fetching storefront assets.
+Linux x86-64 uses the pinned Unicorn wheel. The macOS and iOS builds share a verified Unicorn 2.1.4
+source archive, with a separate extraction for each target. Supply a local archive via
+`--unicorn-tarball FILE` or `UNICORN_TARBALL`. Set `--unicorn-src DIR` or `UNICORN_SRC` to override
+`out/unicorn-src`. iOS patches `DIR/unicorn-2.1.4` and macOS uses `DIR/macos/unicorn-2.1.4` unchanged.
+See [the SAPD build](../../docs/sapd.md#the-build) for the complete kit.
+
 ## build kit: the SAPD kit release archive (2026-12-10)
 
 `oneios-tool build kit VERSION [--out DIR] [--work DIR] [--sapd DIR] [--helpers DIR] [--jobs N]` builds, checks and

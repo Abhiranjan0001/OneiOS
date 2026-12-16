@@ -2342,11 +2342,12 @@ Nothing of it has run in iOS.
 
 ### The storefront-signing service (`tools/sapd`)
 
-`sapd` is a Rust service (built by `scripts/sapd/build.sh` into `out/sapd`) that makes the App Store /
+`sapd` is a Rust service (built by `oneios-tool build guest sapd` into `out/sapd`) that makes the App Store /
 Weather chain's `X-Apple-ActionSignature` on the phone, by running Apple's x86-64 CoreFP under Unicorn
 (default-on `--patch-sapd`, or `--no-sapd`; docs/sapd.md). Its own Rust crate is `tools/sapd` (a separate workspace, so it
-does not disturb `oneios-tool`). Host build ↔ the prebuilt `libunicorn.so.2`; iOS build ↔ a cmake-built
-Unicorn for `aarch64-apple-ios`. `scripts/sapd/host-test.sh` runs the host tests (unit + the real sign
+does not disturb `oneios-tool`). Linux x86-64 uses the prebuilt `libunicorn.so.2`. macOS uses the
+macOS SDK selected by `xcrun`, CMake and Ninja to build a static `libunicorn.a`. The iOS build applies
+its patch in a separate source directory. `scripts/sapd/host-test.sh` runs the host tests (unit + the real sign
 against Apple). On this build host the iOS cross-link and the inject dylib still need the SDK/ld64/ldid
 (docs/sapd.md "The build").
 
@@ -2354,6 +2355,11 @@ When `oneios-tool build image --patch-sapd` is used, the sapd service and payloa
 and overlay. The builder uses a read-only OS mount and leaves its launchd cache unchanged.
 
 ## 10. Rust tools (`oneios-tool`)
+
+`oneios-tool build guest sapd --component host,ios` builds both binaries without fetching storefront assets.
+Use `--unicorn-tarball FILE` for a local copy of the pinned Unicorn 2.1.4 source archive. Both source builds
+use the same verified archive. `--unicorn-src DIR` sets the extraction directory (default `out/unicorn-src`).
+iOS uses `DIR/unicorn-2.1.4` and macOS uses `DIR/macos/unicorn-2.1.4`. See [the SAPD build](sapd.md#the-build).
 
 The report picker passes selected session names to `serve log-bundle` in a
 nonempty `include` list with `include_metrics: false`. The runtime rejects an
