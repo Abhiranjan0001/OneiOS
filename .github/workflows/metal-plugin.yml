@@ -142,7 +142,7 @@ jobs:
           for a in "\$@"; do
             [ "\$a" = "-fno-objc-msgsend-selector-stubs" ] || args+=("\$a")
           done
-          exec $tool_bin "\${args[@]}" $extra
+          exec $tool_bin "\${args[@]}" -iframework "$IOS_SDK/System/Library/SubFrameworks" $extra
           EOF
             chmod +x "$RUNNER_TEMP/metal-cc/$tool_bin"
           done
