@@ -2702,6 +2702,8 @@ and 24B156 cache UUID. Pass the entire app directory with `--oneios-app`. Other 
 are `--devicetree FILE`, `--audio-driver DIR` and `--gpsd FILE`.
 
 Before a native update, run `phone ikernel backup --out NEW_DIR` with iOS stopped.
+The backup includes `runtime/bin/oneios-encoder` when installed so you can restore
+the encoder helper alongside the matching iKernel.
 For [full-firmware recovery](../../docs/building.md#stage-a-native-273-upgrade),
 also keep a separate firmware archive. The host checks the three fixed system
 trees against an independent walk by the phone CLI. Staging retains the old guest's
@@ -2714,7 +2716,7 @@ Use `--profile FILE` to supply the trusted profile explicitly. V54 hardware
 identity, the target build and each member's size and SHA-256 must match.
 This host recovery command is independent of the Settings OTA service.
 
-The private backup covers up to 32 installed files, including the phone's
+The private backup covers up to 34 installed files, including the phone's
 `runtime/bin/oneios-tool` that prepares the V54 guest, the launchd cache and its overrides.
 The GPU files include the installed compiler, Vulkan shim, loader hooks, Turnip driver,
 notices, bundle plist, build record, both Reims binaries, library and Rust GPU host.

@@ -1176,9 +1176,10 @@ $T phone ikernel backup --out out/private/before-v54
 ```
 
 On macOS use `shasum -a 256 -c SHA256SUMS` for the local check. The `backup` command checks
-the phone's hashes before and after transfer. Only a complete backup gets
+the phone's hashes before and after transfer, including the installed
+`runtime/bin/oneios-encoder` helper when present. Only a complete backup gets
 `SHA256SUMS`. The updater uses the packaged mode 0755 for `lib/libreims_vgpu.so` and
-`lib/libvulkan_freedreno.so` on both update and rollback. The backup includes up to 32
+`lib/libvulkan_freedreno.so` on both update and rollback. The backup includes up to 34
 installed files. It saves `runtime/bin/oneios-tool`, which prepares the V54 guest before
 takeover, alongside the launchd cache and overrides. It also covers the executables for iKernel,
 `ikernel-gpuhost`, xnuhost, audio, `oneios-camera` and `camctl`, the Reims library and compiler,

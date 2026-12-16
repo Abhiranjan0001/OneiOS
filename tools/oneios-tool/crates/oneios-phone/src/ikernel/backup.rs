@@ -578,6 +578,7 @@ const PARTS: &[&str] = &[
     "runtime/bin/xnuhost",
     "runtime/bin/oneios-audio",
     "runtime/bin/oneios-camera",
+    "runtime/bin/oneios-encoder",
     "runtime/bin/camctl",
     "ikernel-root/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio",
     "ikernel-root/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist",
@@ -657,6 +658,7 @@ mod tests {
         assert!(script.contains("iDroidAudio.driver/iDroidAudio"));
         assert!(script.contains("iDroidAudio.driver/Info.plist"));
         assert!(script.contains("runtime/bin/oneios-camera"));
+        assert!(script.contains("runtime/bin/oneios-encoder"));
         assert!(script.contains("runtime/bin/camctl"));
         assert!(script.contains("runtime/bin/ikernel-gpuhost"));
         assert!(script.contains(VGPU));
