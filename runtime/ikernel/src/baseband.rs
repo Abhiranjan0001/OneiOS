@@ -1021,7 +1021,8 @@ pub fn init() {
             let root = std::path::Path::new(root_str);
             let props = load_identity_baseband_props(root);
             let avail = is_available();
-            let invalidated = sync_mobilegestalt_cache_in_root(root, avail, &props);
+            let invalidated =
+                sync_mobilegestalt_cache_in_root(root, avail, &props, crate::identity::get().machine() == c"iPad17,3");
             let v54 = v54_build(crate::identity::get()).is_some();
             let updated_jobs = sync_cellular_jobs(root, avail, v54);
             *DT_PROPS.lock().unwrap_or_else(PoisonError::into_inner) = Some(props.clone());
