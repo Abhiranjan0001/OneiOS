@@ -214,7 +214,15 @@ jobs:
           set -euo pipefail
           tool="$PWD/tools/oneios-tool/target/release/oneios-tool"
           export IOS_DIR="$PWD/scripts/ios"
-          "$tool" build ikernel guest --guest-parts audio,camera,dns
+          "$tool" build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app
+          (
+            cd out/ikernel/guest
+            audio=Library/Audio/Plug-Ins/HAL/iDroidAudio.driver
+            app=Applications/OneiOS.app
+            shasum -a 256 "$audio/iDroidAudio" "$audio/Info.plist" System/Library/MediaCapture/ISP.mediacapture \
+              "$app/OneiOS" "$app/Info.plist" "$app/AppIcon60x60@2x.png" "$app/AppIcon60x60@3x.png" \
+              usr/libexec/idroid-dns usr/libexec/ikernel-gpsd usr/local/lib/liboneios-ultra-island.dylib > guest.sha256
+          )
           cd out/ikernel/guest
           bundle=TabS9Services.bundle
           driver=iDroidAudio.driver
@@ -256,7 +264,7 @@ jobs:
             out/ikernel/guest/System/Library/Extensions/reims.sha256
             out/ikernel/guest/System/Library/Extensions/TabS9Services.bundle/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' || inputs.tab_s9_services
         with:
           name: ikernel-guest
           if-no-files-found: error
