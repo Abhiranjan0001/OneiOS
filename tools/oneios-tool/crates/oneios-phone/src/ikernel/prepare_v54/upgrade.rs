@@ -264,6 +264,7 @@ fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
     );
     println!("iKernel: preserving native data in the separate {build} root");
     copy_data(&old, &root, &work)?;
+    guest::register_migrated_companion(&old, &root, &work)?;
     storage::prepare(&root)?;
     disk_space(&lock.0, 2)?;
     stopped(stage)?;

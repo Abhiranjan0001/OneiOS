@@ -423,9 +423,9 @@ const PREVIOUSLY_PRUNED_POSTER_APPS: &[&str] = &[
     "WeatherPosterApp.app",
 ];
 
-// The previous LaunchServices store points at AppPlaceholders even after
-// the real bundle returns. Invalidate just the daemon's derived stores.
-fn invalidate_poster_registration(root: &Path) -> std::io::Result<()> {
+/// Have LaunchServices rescan a changed system app or restored placeholder
+/// on the next boot. Invalidate just the daemon's derived stores.
+pub fn invalidate_app_registration(root: &Path) -> std::io::Result<()> {
     let mut containers = root.to_owned();
     for part in ["private", "var", "mobile", "Containers", "Data", "InternalDaemon"] {
         containers.push(part);
@@ -564,7 +564,7 @@ pub fn restore_wallpapers(root: &Path) -> std::io::Result<()> {
             && fs::symlink_metadata(src.join("Info.plist")).is_ok_and(|m| m.is_file())
         {
             if !invalidated {
-                invalidate_poster_registration(root)?;
+                invalidate_app_registration(root)?;
                 invalidated = true;
             }
             fs::rename(src, dst)?;

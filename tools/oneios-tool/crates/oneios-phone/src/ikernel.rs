@@ -1330,7 +1330,9 @@ pub fn collect_update_items(
         use oneios_package::pack;
         let guest_executable = Path::new(rel).strip_prefix(pack::IKERNEL_GUEST).is_ok_and(|path| {
             path == Path::new(pack::IKERNEL_ISLAND)
-                || pack::ikernel_guest_files().any(|(file, mode)| path == Path::new(file) && mode & 0o111 != 0)
+                || pack::ikernel_guest_files()
+                    .chain(pack::IKERNEL_APP_FILES)
+                    .any(|(file, mode)| path == Path::new(file) && mode & 0o111 != 0)
         });
         // Match the runtime package on update and rollback, even when the
         // local input is a private (0600) copy from phone ikernel backup.
@@ -3998,6 +4000,8 @@ mod tests {
                     "lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist={}",
                     reg.display()
                 ),
+                format!("lib/guest/ikernel/24B156/Applications/OneiOS.app/OneiOS={}", gh.display()),
+                format!("lib/guest/ikernel/24B156/Applications/OneiOS.app/AppIcon60x60-3x.png={}", reg.display()),
             ],
             None,
             None,
@@ -4011,6 +4015,8 @@ mod tests {
         assert_eq!(bundle[4].mode, "0644");
         assert_eq!(bundle[5].mode, "0755");
         assert_eq!(bundle[6].mode, "0644");
+        assert_eq!(bundle[7].mode, "0755");
+        assert_eq!(bundle[8].mode, "0644");
         assert!(dns_payload(&gh).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }

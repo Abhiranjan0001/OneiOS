@@ -575,6 +575,10 @@ const PARTS: &[&str] = &[
     "runtime/lib/LICENSES.ikernel-gpu.txt",
     "runtime/lib/guest/reims-graphics.bundle/Info.plist",
     "runtime/lib/guest/ikernel/24B156/usr/local/lib/liboneios-ultra-island.dylib",
+    "runtime/lib/guest/ikernel/24B156/Applications/OneiOS.app/OneiOS",
+    "runtime/lib/guest/ikernel/24B156/Applications/OneiOS.app/Info.plist",
+    "runtime/lib/guest/ikernel/24B156/Applications/OneiOS.app/AppIcon60x60-2x.png",
+    "runtime/lib/guest/ikernel/24B156/Applications/OneiOS.app/AppIcon60x60-3x.png",
     "runtime/bin/xnuhost",
     "runtime/bin/oneios-audio",
     "runtime/bin/oneios-camera",
@@ -662,6 +666,11 @@ mod tests {
         assert!(script.contains("runtime/bin/camctl"));
         assert!(script.contains("runtime/bin/ikernel-gpuhost"));
         assert!(script.contains(VGPU));
+        for (path, _) in oneios_package::pack::IKERNEL_APP_FILES {
+            assert!(PARTS.contains(&format!("runtime/{}/{path}", oneios_package::pack::IKERNEL_GUEST).as_str()));
+            let dest = oneios_package::pack::ikernel_guest_destination(path);
+            assert!(PARTS.contains(&format!("ikernel-root/{dest}").as_str()));
+        }
         for file in [
             "runtime/bin/oneios-tool",
             "ikernel-root/System/Library/xpc/launchd.plist",

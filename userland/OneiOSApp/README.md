@@ -10,6 +10,14 @@ Expand for Live Activities in both Punch Dot and Off. The UIKit app signals the
 The updated pair is host-tested only. Use the OneOS Android app to send a diagnostic bundle or
 share opted-in session history.
 
+The native release kit includes this UIKit build. The matching phone tool installs
+it during V54 preparation and restores the two icon filenames declared in the
+app's Info.plist. A first installation updates compatible saved Home Screen
+layouts. Later updates preserve the user's icon placement. The [runtime package
+checks](../../docs/releases.md) cover the executable, plist and both icons.
+Package and migration checks ran on the host. Launch from a packaged runtime
+still needs verification on the phone.
+
 The Linux build uses the UIScene lifecycle. `UIApplicationSceneManifest` declares
 `Default Configuration` for `UIWindowSceneSessionRoleApplication`. In `LinuxUIKit/main.m`,
 `OneiOSSceneDelegate` creates the window when the scene connects. This addresses the launch

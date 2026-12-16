@@ -803,8 +803,16 @@ The [native guest build](port-handoff/idroid-guest-c5efe1f5.md) uses iDroid `c5e
 with the V54 rear lens selector and stereo PCM bridge. The optional
 `oneios-tool build ikernel guest --guest-parts clipboard` builds the standalone
 `dev.idroid.clip` app using [OneiOS's entry point](../userland/ikernel-clipboard/Clip.m)
-and iDroid's clipboard service. Only the audio, camera, DNS and GPS helpers ship in
-the V54 guest kit. The clipboard app and signed regression tests stay in build output.
+and iDroid's clipboard service. The V54 guest kit ships audio, camera, DNS, GPS,
+the Ultra layout helper and the [OneiOS companion](../userland/OneiOSApp/README.md).
+The clipboard app and signed regression tests stay in build output.
+
+Native guest preparation places the signed companion in `/Applications/OneiOS.app`.
+When the bundle changes, the installer invalidates the derived LaunchServices
+registration cache. On first install it adds the icon to compatible saved Home
+Screen layouts. Later updates leave the user's placement alone. During a firmware
+upgrade the same work runs against the migrated copy of Data. The original
+installation stays available for rollback. Host-tested only.
 
 | Helper | Job |
 |---|---|

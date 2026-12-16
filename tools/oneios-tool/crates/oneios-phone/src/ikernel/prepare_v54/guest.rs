@@ -2,7 +2,10 @@
 //! Keep signed files and launchd's DNS-SD ownership together. Only touch the
 //! known V54 default root or a verified upgrade candidate.
 
-use super::super::{airplay_clock_default, camera_lens_map, CameraLenses, AIRPLAY_PREFS, CAMERA_PREFS};
+use super::super::{
+    airplay_clock_default, camera_lens_map, pin_bundle_in_icon_state, CameraLenses, AIRPLAY_PREFS, CAMERA_PREFS,
+    ONEIOS_APP_BUNDLE_ID,
+};
 use super::{check_bundle, optional, regular, sync_native_cellular, upgrade, TREE_SHA};
 use anyhow::{ensure, Context, Result};
 use oneios_fwprep::{camera, launchd};
@@ -21,6 +24,10 @@ const CAM: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCa
 const CAM_ORIG: &str =
     "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist.idroid-original";
 const REGISTRY: &str = "System/Library/Caches/idroid/registry.bin";
+const ICON_STATES: [&str; 2] = [
+    "private/var/mobile/Library/SpringBoard/IconState.plist",
+    "private/var/mobile/Library/SpringBoard/DesiredIconState.plist",
+];
 
 pub(super) fn v54(stage: &Path, root: &Path) -> Result<bool> {
     let dt = root.join(TREE);
@@ -49,7 +56,8 @@ impl Payload {
         let bundle = check_bundle(stage)?;
         let mut files = Vec::new();
         for (rel, mode) in pack::ikernel_guest_files_in(&runtime.join(pack::IKERNEL_GUEST)) {
-            files.push((runtime.join(pack::IKERNEL_GUEST).join(rel), rel.to_owned(), mode));
+            let dest = pack::ikernel_guest_destination(rel);
+            files.push((runtime.join(pack::IKERNEL_GUEST).join(rel), dest.to_owned(), mode));
         }
         for name in ["Info.plist", "reims-graphics", "wire-version-3"] {
             let mode = if name == "reims-graphics" { 0o755 } else { 0o644 };
@@ -74,7 +82,23 @@ impl Payload {
             return Ok(false);
         }
         regular(&stamp)?;
-        Ok(fs::read_to_string(stamp)? == self.stamp)
+        if fs::read_to_string(stamp)? != self.stamp {
+            return Ok(false);
+        }
+        // A restored System tree can retain the stamp without the companion.
+        // Legacy kits have no app members, so leave their manual installs alone.
+        for (src, rel, mode) in &self.files {
+            if Path::new(rel).starts_with(pack::IKERNEL_APP) {
+                let Some(installed) = optional(&root.join(rel))? else { return Ok(false) };
+                if !installed.is_file()
+                    || installed.len() != regular(src)?
+                    || installed.permissions().mode() & 0o777 != *mode
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn install(&self, stage: &Path, root: &Path, config: &str) -> Result<()> {
@@ -101,7 +125,7 @@ impl Payload {
             );
             updates.push((rel.as_str(), *mode));
         }
-        pack::check_ikernel_guest(&tmp).map_err(|e| match e {
+        pack::check_ikernel_guest_destination(&tmp).map_err(|e| match e {
             pack::Stop::Failed(s) | pack::Stop::Refused(s) => anyhow::anyhow!(s),
         })?;
         // Prepare the same stock job migration as sync-v54, without rewriting
@@ -161,6 +185,7 @@ impl Payload {
             Err(e) => eprintln!("iKernel: retaining current camera profile ({e})"),
         }
         updates.push((LAUNCHD, 0o644));
+        updates.extend(companion_registration(root, &tmp, root, &tmp)?);
         fs::create_dir_all(tmp.join(STAMP).parent().unwrap())?;
         fs::write(tmp.join(STAMP), &self.stamp)?;
         updates.push((STAMP, 0o600));
@@ -168,6 +193,67 @@ impl Payload {
         oneios_fwprep::data::restore_wallpapers(root)?;
         publish(cleanup, root, &updates)
     }
+}
+
+// The system and Data directories are different during a firmware migration.
+// Invalidate only on a bundle change. A user can move or hide the app after
+// installation, so never pin it again on a later runtime refresh.
+fn companion_registration(
+    previous: &Path,
+    candidate: &Path,
+    data: &Path,
+    tmp: &Path,
+) -> Result<Vec<(&'static str, u32)>> {
+    let mut updates = Vec::new();
+    if optional(&candidate.join(pack::IKERNEL_APP))?.is_none() {
+        return Ok(updates);
+    }
+    let mut changed = false;
+    for (rel, _) in pack::IKERNEL_APP_FILES {
+        let path = pack::ikernel_guest_destination(rel);
+        let old = previous.join(path);
+        let new = candidate.join(path);
+        if optional(&old)?.is_none()
+            || regular(&old)? != regular(&new)?
+            || oneios_common::sha256_file(old)?.1 != oneios_common::sha256_file(new)?.1
+        {
+            changed = true;
+            break;
+        }
+    }
+    if !changed {
+        return Ok(updates);
+    }
+    oneios_fwprep::data::invalidate_app_registration(data)?;
+    if optional(&previous.join(pack::IKERNEL_APP).join("OneiOS"))?.is_some() {
+        return Ok(updates);
+    }
+    for rel in ICON_STATES {
+        let src = data.join(rel);
+        if optional(&src)?.is_none() {
+            continue;
+        }
+        if regular(&src)? > 4 * 1024 * 1024 {
+            continue;
+        }
+        let raw = fs::read(src)?;
+        let Ok(pinned) = pin_bundle_in_icon_state(&raw, ONEIOS_APP_BUNDLE_ID) else { continue };
+        if pinned != raw {
+            let dst = tmp.join(rel);
+            fs::create_dir_all(dst.parent().unwrap())?;
+            fs::write(dst, pinned)?;
+            updates.push((rel, 0o644));
+        }
+    }
+    Ok(updates)
+}
+
+/// The candidate's initial Data volume was replaced after guest installation.
+/// Only the private migration copy may be changed. The outer preparation
+/// guard discards this entire candidate on failure.
+pub(super) fn register_migrated_companion(old: &Path, root: &Path, work: &Path) -> Result<()> {
+    let updates = companion_registration(old, root, root, &work.join("new"))?;
+    publish_files(work, root, &updates, &mut Vec::new())
 }
 
 fn publish(cleanup: oneios_common::job::Temp, root: &Path, updates: &[(&str, u32)]) -> Result<()> {
@@ -246,15 +332,19 @@ fn publish_files(
         let old = if optional(&dst)?.is_some() {
             regular(&dst)?;
             let bytes = fs::read(&src)?;
-            if fs::read(&dst)? == bytes
-                && (matches!(rel, CAMERA_PREFS | AIRPLAY_PREFS)
-                    || fs::metadata(&dst)?.permissions().mode() & 0o777 == mode)
+            let preserve_mobile = matches!(rel, CAMERA_PREFS | AIRPLAY_PREFS) || ICON_STATES.contains(&rel);
+            if fs::read(&dst)? == bytes && (preserve_mobile || fs::metadata(&dst)?.permissions().mode() & 0o777 == mode)
             {
                 continue;
             }
-            if matches!(rel, CAMERA_PREFS | AIRPLAY_PREFS) {
+            if preserve_mobile {
                 // Preserve mobile ownership and Darwin uid/mode xattrs as in sync-v54.
-                let status = Command::new("cp").args(["-p", "--preserve=xattr"]).arg(&dst).arg(&src).status()?;
+                let mut cp = Command::new("cp");
+                cp.arg("-p");
+                if !cfg!(target_os = "macos") {
+                    cp.arg("--preserve=xattr");
+                }
+                let status = cp.arg(&dst).arg(&src).status()?;
                 ensure!(status.success(), "could not preserve the original {rel} metadata");
                 fs::write(&src, bytes)?;
             } else {
@@ -283,6 +373,110 @@ mod tests {
         let base = stage.join("work");
         fs::create_dir_all(base.join("new")).unwrap();
         oneios_common::job::temp(base)
+    }
+
+    fn member(root: &Path, rel: &str, bytes: &[u8]) {
+        parent_dirs(root, rel).unwrap();
+        fs::write(root.join(rel), bytes).unwrap();
+    }
+
+    fn companion(root: &Path) {
+        for (name, _) in pack::IKERNEL_APP_FILES {
+            member(root, pack::ikernel_guest_destination(name), b"guest");
+        }
+    }
+
+    #[test]
+    fn companion_uses_transport_names_for_checksums_and_uikit_names_on_disk() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let guest = stage.join("runtime").join(pack::IKERNEL_GUEST);
+        fs::create_dir_all(&guest).unwrap();
+        for (name, _) in pack::ikernel_guest_files() {
+            member(&guest, name, b"guest");
+        }
+        for name in ["Info.plist", "reims-graphics", "wire-version-3"] {
+            member(&stage, &format!("runtime/lib/guest/reims-graphics.bundle/{name}"), b"guest");
+        }
+        fs::write(stage.join("runtime.sha256"), b"test").unwrap();
+        let legacy = Payload::load(&stage, "").unwrap();
+        for (rel, _) in pack::IKERNEL_APP_FILES {
+            member(&guest, rel, b"guest");
+        }
+        let payload = Payload::load(&stage, "").unwrap();
+        assert_eq!(payload.files.len(), legacy.files.len() + 4);
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        member(&root, STAMP, payload.stamp.as_bytes());
+        assert!(legacy.current(&root).unwrap());
+        assert!(!payload.current(&root).unwrap());
+        for (rel, mode) in pack::IKERNEL_APP_FILES {
+            let dest = pack::ikernel_guest_destination(rel);
+            member(&root, dest, b"guest");
+            fs::set_permissions(root.join(dest), Permissions::from_mode(mode)).unwrap();
+        }
+        assert!(payload.current(&root).unwrap());
+        fs::remove_file(root.join("Applications/OneiOS.app/AppIcon60x60@3x.png")).unwrap();
+        assert!(!payload.current(&root).unwrap());
+        for scale in [2, 3] {
+            let src = guest.join(format!("Applications/OneiOS.app/AppIcon60x60-{scale}x.png"));
+            let dst = format!("Applications/OneiOS.app/AppIcon60x60@{scale}x.png");
+            assert!(payload.files.contains(&(src, dst, 0o644)));
+        }
+    }
+
+    const LS: &str =
+        "private/var/mobile/Containers/Data/InternalDaemon/ls/Library/Caches/com.apple.LaunchServices-1.csstore";
+
+    #[test]
+    fn companion_migration_registers_only_the_new_copy_and_keeps_mobile_metadata() {
+        use oneios_fwprep::plistx::{dict, marshal_binary, strs};
+        let (stage, _guard) = super::super::tests::fixture();
+        let work = setup_work(&stage);
+        let old = stage.join("old");
+        let root = work.path().join("root");
+        let mut pages = strs(&[]);
+        pages.as_array_mut().unwrap().push(strs(&["com.apple.Preferences"]));
+        let raw = marshal_binary(&dict([("iconLists", pages)])).unwrap();
+        for dir in [&old, &root] {
+            fs::create_dir(dir).unwrap();
+            member(dir, LS, b"old");
+            for rel in ICON_STATES {
+                member(dir, rel, &raw);
+                fs::set_permissions(dir.join(rel), Permissions::from_mode(0o640)).unwrap();
+            }
+        }
+        companion(&root);
+        register_migrated_companion(&old, &root, work.path()).unwrap();
+        assert!(old.join(LS).is_file());
+        assert!(!root.join(LS).exists());
+        let pinned = pin_bundle_in_icon_state(&raw, ONEIOS_APP_BUNDLE_ID).unwrap();
+        assert_ne!(pinned, raw);
+        for rel in ICON_STATES {
+            assert_eq!(fs::read(old.join(rel)).unwrap(), raw);
+            assert_eq!(fs::read(root.join(rel)).unwrap(), pinned);
+            assert_eq!(fs::metadata(root.join(rel)).unwrap().permissions().mode() & 0o777, 0o640);
+        }
+    }
+
+    #[test]
+    fn companion_refresh_respects_hidden_icons_and_only_invalidates_changed_bundles() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let work = setup_work(&stage);
+        let tmp = work.path().join("new");
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        member(&root, LS, b"old");
+        member(&root, ICON_STATES[0], br#"<plist><dict><key>iconLists</key><array><array/></array></dict></plist>"#);
+        companion(&root);
+        assert!(companion_registration(&root, &tmp, &root, &tmp).unwrap().is_empty());
+        assert!(root.join(LS).is_file());
+        companion(&tmp);
+        assert!(companion_registration(&root, &tmp, &root, &tmp).unwrap().is_empty());
+        assert!(root.join(LS).is_file());
+        member(&tmp, "Applications/OneiOS.app/OneiOS", b"newer");
+        assert!(companion_registration(&root, &tmp, &root, &tmp).unwrap().is_empty());
+        assert!(!root.join(LS).exists());
+        assert!(!tmp.join(ICON_STATES[0]).exists());
     }
 
     #[test]
