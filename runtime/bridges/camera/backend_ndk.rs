@@ -800,10 +800,10 @@ mod ffi {
                     _ => {
                         let clamped = z.clamp(0.5, 100.0);
                         let _ = ACaptureRequest_setEntry_float(request, TAG_CONTROL_ZOOM_RATIO, 1, &clamped);
-                        if clamped > 1.001 {
-                            if let Some(crop) = caps.crop_region_for_zoom(clamped) {
-                                let _ = ACaptureRequest_setEntry_i32(request, TAG_SCALER_CROP_REGION, 4, crop.as_ptr());
-                            }
+                        // This request persists across updates. Restore the full
+                        // array when leaving a digital crop for 1x.
+                        if let Some(crop) = caps.crop_region_for_zoom(clamped) {
+                            let _ = ACaptureRequest_setEntry_i32(request, TAG_SCALER_CROP_REGION, 4, crop.as_ptr());
                         }
                     }
                 }
@@ -1197,40 +1197,55 @@ mod ffi {
         }
 
         fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
-            let armed_trigger = self.controls.apply(control);
+            let previous = self.controls;
+            let armed_trigger = self.caps.apply_control(&mut self.controls, control);
+            if previous == self.controls && !matches!(control, CameraControl::AfTrigger(_) | CameraControl::Reset) {
+                return Ok(());
+            }
             if !self.running || self.session.is_null() || self.device.is_null() || self.request.is_null() {
                 return Ok(());
             }
             // SAFETY: active NDK session, device, target, and request owned by this backend.
             unsafe {
-                if matches!(control, CameraControl::Reset) && !self.target.is_null() {
+                // Removing a region must also remove the previous coordinates
+                // from the mutable NDK request. Reapply remaining overrides.
+                let clear_region = (previous.af_region.is_some() && self.controls.af_region.is_none())
+                    || (previous.ae_region.is_some() && self.controls.ae_region.is_none());
+                if (matches!(control, CameraControl::Reset) || clear_region) && !self.target.is_null() {
                     let mut fresh = null_mut();
-                    if ACameraDevice_createCaptureRequest(self.device, TEMPLATE_PREVIEW, &mut fresh) == ACAMERA_OK
-                        && !fresh.is_null()
-                    {
-                        if ACaptureRequest_addTarget(fresh, self.target) == ACAMERA_OK {
-                            let _ = ACaptureRequest_setEntry_i32(
-                                fresh,
-                                crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE,
-                                2,
-                                self.fps_range.as_ptr(),
-                            );
-                            ACaptureRequest_free(self.request);
-                            self.request = fresh;
-                        } else {
-                            ACaptureRequest_free(fresh);
-                        }
+                    let created = ACameraDevice_createCaptureRequest(self.device, TEMPLATE_PREVIEW, &mut fresh);
+                    if created != ACAMERA_OK || fresh.is_null() {
+                        self.controls = previous;
+                        return Err(if created == ACAMERA_OK { libc::EIO } else { error_of(created) });
                     }
+                    let added = ACaptureRequest_addTarget(fresh, self.target);
+                    if added != ACAMERA_OK {
+                        ACaptureRequest_free(fresh);
+                        self.controls = previous;
+                        return Err(error_of(added));
+                    }
+                    let _ = ACaptureRequest_setEntry_i32(
+                        fresh,
+                        crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE,
+                        2,
+                        self.fps_range.as_ptr(),
+                    );
+                    ACaptureRequest_free(self.request);
+                    self.request = fresh;
                 }
                 let force_idle = matches!(control, CameraControl::AfTrigger(0) | CameraControl::Reset);
                 apply_controls_to_request(self.request, &self.controls, &self.caps, force_idle);
                 let mut seq = -1;
                 if armed_trigger {
-                    let _ =
+                    let capture =
                         ACameraCaptureSession_capture(self.session, &CAPTURE_CALLBACKS, 1, &mut self.request, &mut seq);
                     self.controls.af_trigger = 0;
                     let idle: u8 = 0;
-                    let _ = ACaptureRequest_setEntry_u8(self.request, TAG_CONTROL_AF_TRIGGER, 1, &idle);
+                    let cleared = ACaptureRequest_setEntry_u8(self.request, TAG_CONTROL_AF_TRIGGER, 1, &idle);
+                    if cleared != ACAMERA_OK || capture != ACAMERA_OK {
+                        self.controls = previous;
+                        return Err(error_of(if cleared != ACAMERA_OK { cleared } else { capture }));
+                    }
                 }
                 let status = ACameraCaptureSession_setRepeatingRequest(
                     self.session,
@@ -1242,6 +1257,7 @@ mod ffi {
                 if status == ACAMERA_OK {
                     Ok(())
                 } else {
+                    self.controls = previous;
                     Err(error_of(status))
                 }
             }

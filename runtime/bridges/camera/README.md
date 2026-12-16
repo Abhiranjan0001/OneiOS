@@ -1,5 +1,15 @@
 # runtime/bridges/camera: the Galaxy S24 Ultra's cameras for iOS
 
+**Native iKernel, SM-S928B, 24C69, 2026-12-16.** Stock Camera saved JPEGs
+from all five routes. See [the measured lens and output sizes](../../../docs/port-handoff/rear-hal.md).
+The HAL snapshots its latest partial capture results into preview
+`OcFrame.reserved[1]`. Bits 0–7 carry normalized lens position from near
+to infinity, bit 8 marks it valid, bits 9 and 10 indicate AF scan and AE
+search, and bit 11 marks signed milli-EV in bits 16–31 valid. A missing
+distance is distinct from zero diopters. Still frames retain their
+original request tag and bracket bias. The [native link](../../../docs/booter.md#native-camera-stream-changes)
+sends changed values only to a provider that requested feedback.
+
 **Native iKernel, Boot 38.** The S24 Ultra HAL listed five roles and streamed front camera 1.
 No rear request reached the HAL. On 24B156, the rear groups need a readable `Extrinsics`
 property when their streams lack `CameraViewMatrix`. The guest ISP now reports an empty
@@ -85,13 +95,20 @@ A frame: NV12, at most 1920x1080, with the sensor's timestamp, a sequence number
 camera made (a gap = frames nobody read), the camera's role and how it is turned. Selection: camera by role (`wide`,
 `front`, `ultrawide`, `tele3`, `tele5`; assigned from each camera's facing and 35 mm equivalent focal length), picture
 size (the same if the camera has it, else the largest of the same shape below it), frames a second (the camera's fixed
-range at that rate, else the nearest). A role goes first to a camera listed by itself, then to a logical camera, last
-to a physical camera that is only reached through its logical camera.
+range at that rate, else the nearest). A role prefers a usable preview and then a listed ID over a physical
+substream. Front ties prefer the largest still that fits. Remaining ties favor a plain camera over a logical
+group, then follow Android's listing order.
 
-`camctl --backend hal modes` and `camctl --backend ndk modes` report all IDs, including unselected ones.
-The `oneios-camera-modes-v1` rows describe static characteristics. The `oneios-camera-streams-v1` rows
-separate default and maximum-pixel-mode outputs. These can exceed transport limits. This command
-does not open a stream or change the separate `inventory` format used by V54.
+### Native still capture
+
+The V54 provider asks for sensor RAW on open. The native host forwards this
+as `Start.seq = 1` to a matching helper. This applies only to the dedicated
+still stream. Existing readers leave the field zero. The preview stays NV12.
+The HAL tries full-resolution RAW_SENSOR when the camera advertises the
+size and RAW capability and has usable Bayer calibration. It checks buffer
+allocation and CPU access before accepting the stream. An unsupported
+combination takes the existing YUV ladder. `ONEIOS_CAMERA_RAW=0` in the
+xnuhost environment selects the previous processed still path.
 
 Format 2 in the separate native still lane carries 128 bytes of calibration
 and tightly packed 16-bit little-endian sensor samples. The four black levels
@@ -100,6 +117,35 @@ level, white balance, color transforms and framing. No host demosaic, scale,
 rotation or JPEG compression is applied to these samples. The
 [guest ISP](../../../docs/userland.md#native-sensor-still-processing) receives
 the original mosaic. Older negotiated NV12 streams stay format 1.
+
+`camctl --backend hal modes` and `camctl --backend ndk modes` report all IDs, including unselected ones.
+The `oneios-camera-modes-v1` rows describe static characteristics. The `oneios-camera-streams-v1` rows
+separate default and maximum-pixel-mode outputs. These can exceed transport limits. This command
+does not open a stream or change the separate `inventory` format used by V54.
+
+The HAL keeps submitting previews while a shutter waits for current AF and AE results.
+Single-shot AUTO and MACRO can retry once within 600 ms. A second failed lock with settled exposure
+releases the shutter. After 850 ms the next available request can shoot even without result metadata.
+With settled exposure and an active single-shot scan or confirmed lens motion,
+the deadline extends to 1700 ms from the original shutter. Manual lens movement
+can delay the shutter without starting an autofocus scan.
+Manual, fixed focus and EDOF never initiate a scan. See `hal: still` for the decision and frame numbers.
+
+Dedicated YUV still templates request HIGH_QUALITY (2) only for supported keys and modes.
+RAW stills leave the Bayer samples intact and request OFF for optional processing when supported.
+The request and result log arrays list aberration, edge, hot pixel, noise reduction, shading,
+tonemap and distortion in that order. Missing values in partial results are unknown. Custom tone curves
+and disabled geometric correction are preserved. Preview settings return on the next frame.
+Set `ONEIOS_CAMERA_STILL_QUALITY=0` in the helper environment to retain the original template.
+
+Android can place the first autofocus and exposure readings in the synchronized result
+queue (FMQ). The helper maps the session's grantors, consumes complete records without
+waiting, and advances the read cursor once per record. It drains physical records in
+parcel order, ignoring readings for other lenses. A missing descriptor or incomplete
+read leaves inline results available. `ONEIOS_CAMERA_RESULT_FMQ=0` keeps the inline-only
+path. The parcel layout follows the Android declarations for
+[CaptureResult](https://android.googlesource.com/platform/hardware/interfaces/+/refs/heads/main/camera/device/aidl/android/hardware/camera/device/CaptureResult.aidl)
+and [PhysicalCameraMetadata](https://android.googlesource.com/platform/hardware/interfaces/+/refs/heads/main/camera/device/aidl/android/hardware/camera/device/PhysicalCameraMetadata.aidl).
 
 ## The first phone run (2026-11-11), the cause and the fix
 
@@ -358,12 +404,23 @@ AF and AE coordinates into the visible preview. For example, the 4000x3000 front
 array contributes rows 375 through 2624 to a 16:9 preview. Camera2 zoom-ratio
 coordinates already follow the zoomed view. Only scaler-based zoom needs another crop.
 Switching from a tap to continuous or manual focus clears any unsent tap trigger.
-The HAL skips unchanged settings while preserving explicit triggers and resets.
+Both backends skip unchanged settings while preserving explicit triggers and resets.
+On lenses limited to single-shot autofocus, a continuous request starts a scan on entry
+and when the metering point changes. This cannot provide continuous tracking.
+On continuous-only lenses the helper cancels the tap lock when tracking resumes.
+Fixed-focus cameras skip the scan. The NDK backend rebuilds its repeating request
+when a metering region is cleared and restores the full scaler crop at 1x.
 
 When switching AF off without an explicit position, the HAL holds the most recent
 reported focus distance. For ISO-only or duration-only control it holds the other
 reported value from the transition to manual exposure. An explicit value takes priority.
-Without an inline result for that lens the missing value stays at its template default.
+In the S24 Ultra log `out/session-logs/wall326/final12.log`, front controls arrived
+before the first inline feedback at frame 21 (4.12 diopters, ISO 3215, 29994 µs).
+When a lock arrives that early, the HAL keeps focus on the preview template and
+exposure on auto until it receives the missing value for each control. It then
+applies the lock once. Explicit positions and complete ISO/time pairs still apply
+immediately. A provider that never returns the required metadata through either path cannot
+complete a pending lock. The NDK path does not snapshot sensor results.
 The backends check AE OFF support and sensor request keys when available and respect
 a zero-only exposure compensation range. The helper ignores older in-flight frames
 when reporting feedback for a new control. Partial results can still carry only some
@@ -372,8 +429,10 @@ of the fields and a feedback line alone cannot confirm sharpness.
 `camera.sock` opcode `0x23` and helper control 14 carry the iOS 0-to-1 near-to-far lens position.
 Both backends convert the position using the selected lens's focus range and manual-focus capabilities.
 The earlier `0x17` raw-distance request stays supported for existing guest providers. The generated
-provider returns the last valid manual position on property reads and keeps the existing 8-bit
-`FocusPosition` frame attachment. Install the matching provider, xnuhost and camera helper.
+provider returns the explicit manual position or the last measured position for the
+current role. Frames use the measured 8-bit `FocusPosition` when available. With
+neither a reading nor a manual position the attachment is omitted. Install the
+matching provider, xnuhost and camera helper.
 
 On every lens change the native bridge asks the new lens for its largest supported still within
 the shared lane. The guest keeps the original connection's frame dimensions. A 4000x3000 lens
@@ -384,7 +443,7 @@ use the preview defaults with explicit still capture intent. Single and Auto fla
 the dedicated photo request. Both preview back ends preserve continuous torch. The NDK fallback
 lacks a dedicated still-flash request. See [rear HAL tests and limits](../../../docs/port-handoff/rear-hal.md).
 
-**Host-tested and Android cross-built, not booted.** Run the crate tests and Android
+**Phone-tested on SM-S928B, 24C69.** For another device run the crate tests and Android
 build above. Stage `bin/oneios-camera` with the matching `bin/xnuhost` and guest ISP
 provider. Verify `hal: opening cam 0`, `role 1 streaming` and a saved rear still.
 Tap near and far objects at opposite preview edges on both cameras. Check for
