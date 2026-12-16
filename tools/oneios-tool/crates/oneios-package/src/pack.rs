@@ -260,9 +260,10 @@ fn own_kernel(path: &Path, relative: &str) -> Result<Value> {
 const GUEST: &str = "lib/guest/";
 const MH_DYLIB: u32 = 6;
 const MH_BUNDLE: u32 = 8;
-/// The 24B156 takeover guest is separate from the hosted Metal/camera slots. These are the only
-/// guest files copied from a native build. Optional apps, tweaks and tests stay on the build host.
+/// The V54 takeover guest is separate from the hosted Metal/camera slots.
 pub const IKERNEL_GUEST: &str = "lib/guest/ikernel/24B156";
+/// New native builds include the Ultra layout helper. Earlier kits can omit it.
+pub const IKERNEL_ISLAND: &str = "usr/local/lib/liboneios-ultra-island.dylib";
 const IKERNEL_AUDIO_PLIST: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist";
 const IKERNEL_CODE: [(&str, u32, &str); 4] = [
     ("Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio", MH_BUNDLE, "dev.idroid.audio"),
@@ -275,12 +276,21 @@ pub fn ikernel_guest_files() -> impl Iterator<Item = (&'static str, u32)> {
     IKERNEL_CODE.into_iter().map(|(path, _, _)| (path, 0o755)).chain([(IKERNEL_AUDIO_PLIST, 0o644)])
 }
 
+/// Include optional code unless it is absent. Broken links and unreadable entries must fail validation.
+pub fn ikernel_guest_files_in(dir: &Path) -> impl Iterator<Item = (&'static str, u32)> {
+    let missing = dir.join(IKERNEL_ISLAND).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    ikernel_guest_files().chain((!missing).then_some((IKERNEL_ISLAND, 0o755)))
+}
+
 /// Check the whole set before copying a prebuilt guest and again before writing the manifest.
 pub fn check_ikernel_guest(dir: &Path) -> Result<()> {
-    for (relative, _) in ikernel_guest_files() {
+    for (relative, _) in ikernel_guest_files_in(dir) {
         let path = dir.join(relative);
         if !path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             return refused(format!("{}: missing or invalid iKernel guest file", path.display()));
+        }
+        if relative == IKERNEL_ISLAND {
+            own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.UltraIsland")))?;
         }
     }
     for (relative, kind, id) in IKERNEL_CODE {
@@ -333,7 +343,7 @@ fn load_record(stage: &Path, relative: &str, of: &str) -> Result<Value> {
 }
 
 /// Hosted plug-ins must be libraries or bundles. Native paths must match the exact arm64e binary
-/// listed in IKERNEL_CODE. Both require a thin build signed ad hoc for iOS.
+/// registered for each path. Both require a thin build signed ad hoc for iOS.
 fn own_guest_code(stage: &Path, relative: &str, native: Option<(u32, &str)>) -> Result<oneios_tweaks::macho::Slice> {
     let path = stage.join(relative);
     let data = io(std::fs::read(&path), &path)?;
@@ -706,7 +716,9 @@ fn checked(stage: &Path) -> Result<Checked> {
     for relative in files_of(stage)? {
         let path = stage.join(&relative);
         if relative.starts_with("lib/guest/ikernel/") {
-            if !ikernel_guest_files().any(|(name, _)| relative == format!("{IKERNEL_GUEST}/{name}")) {
+            if relative != format!("{IKERNEL_GUEST}/{IKERNEL_ISLAND}")
+                && !ikernel_guest_files().any(|(name, _)| relative == format!("{IKERNEL_GUEST}/{name}"))
+            {
                 return refused(format!("{relative}: unexpected iKernel guest file"));
             }
             native = true;

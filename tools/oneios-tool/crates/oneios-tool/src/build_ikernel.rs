@@ -76,7 +76,8 @@ pub enum GuestPart {
     Netbench,
 }
 
-const V54_PARTS: [GuestPart; 4] = [GuestPart::Audio, GuestPart::Camera, GuestPart::Dns, GuestPart::Gpsd];
+const V54_PARTS: [GuestPart; 5] =
+    [GuestPart::Audio, GuestPart::Camera, GuestPart::Dns, GuestPart::Gpsd, GuestPart::UltraIsland];
 
 /// The benchmark is built alongside the native stack but never copied to the runtime.
 pub(crate) fn runtime_guest_parts() -> Vec<GuestPart> {
@@ -797,13 +798,13 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
     let mut source = dir.join(if dir.join("gpu").is_dir() { "guest" } else { pack::IKERNEL_GUEST });
     // A prebuilt stack predating the V54 kit can still supply the ports and GPU files.
     // Rebuild the entire missing kit in our cache, never mix a partial kit with local files.
-    if pack::ikernel_guest_files()
+    if pack::ikernel_guest_files_in(&source)
         .all(|(name, _)| source.join(name).symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
     {
         let ctx =
             Ctx::new(root, root.join("out/ikernel-cache/runtime"), jobs()?, None, vec![], V54_PARTS.to_vec(), false);
         crate::build_ikernel_guest::build(&ctx).map_err(|e| {
-            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd` outputs)", dir.display())
+            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island` outputs)", dir.display())
         })?;
         source = ctx.out.join("guest");
     }
@@ -811,9 +812,18 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
         pack::Stop::Failed(s) | pack::Stop::Refused(s) => s,
     })?;
     let dest = out.join(pack::IKERNEL_GUEST);
-    for (name, mode) in pack::ikernel_guest_files() {
+    for (name, mode) in pack::ikernel_guest_files_in(&source) {
         copy_into_place(&source.join(name), &dest.join(name), mode)?;
         println!("build ikernel: {}", dest.join(name).display());
+    }
+    // An older kit staged over a new build must not pick up its layout helper.
+    if !source.join(pack::IKERNEL_ISLAND).is_file() {
+        let stale = dest.join(pack::IKERNEL_ISLAND);
+        if let Err(e) = fs::remove_file(&stale) {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(format!("{}: {e}", stale.display()));
+            }
+        }
     }
     Ok(())
 }
@@ -1153,6 +1163,7 @@ pub(crate) fn write_test_guest(guest: &Path) {
         ("System/Library/MediaCapture/ISP.mediacapture", "ISP.mediacapture", 6, "camera"),
         ("usr/libexec/idroid-dns", "idroid-dns", 2, oneios_phone::ikernel::DNS_UDP_MARKER),
         ("usr/libexec/ikernel-gpsd", "com.apple.gpsd", 2, "com.apple.gpsd.ikernel"),
+        (pack::IKERNEL_ISLAND, "org.oneios.UltraIsland", 6, "layout"),
     ] {
         let path = guest.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1439,6 +1450,7 @@ mod tests {
             ("lib/guest/reims-graphics.bundle/Info.plist", 0o644),
             ("lib/guest/reims-graphics.bundle/wire-version-3", 0o644),
             ("lib/guest/ikernel/24B156/usr/libexec/idroid-dns", 0o755),
+            ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-ultra-island.dylib", 0o755),
             ("lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist", 0o644),
             ("lib/LICENSES.ikernel-gpu.txt", 0o644),
         ] {
@@ -1448,12 +1460,17 @@ mod tests {
         }
 
         let kit = dst.join(pack::IKERNEL_GUEST);
-        assert_eq!(pack::files_of(&kit).unwrap().len(), 5);
+        assert_eq!(pack::files_of(&kit).unwrap().len(), 6);
         assert!(!kit.join("usr/libexec/test-only").exists());
         // The staged layout is also a valid IKERNEL_DIR on a machine without an iOS SDK.
         let repacked = dir.join("repacked");
         stage_runtime_from_dir(&dir, &dst, &repacked).unwrap();
         pack::check_ikernel_guest(&repacked.join(pack::IKERNEL_GUEST)).unwrap();
+        assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_ISLAND).is_file());
+        fs::remove_file(src.join("guest").join(pack::IKERNEL_ISLAND)).unwrap();
+        stage_runtime_from_dir(&dir, &src, &dst).unwrap();
+        assert_eq!(pack::files_of(&kit).unwrap().len(), 5);
+        assert!(!kit.join(pack::IKERNEL_ISLAND).exists());
         let dns = src.join("guest/usr/libexec/idroid-dns");
         fs::remove_file(&dns).unwrap();
         assert!(stage_runtime_from_dir(&dir, &src, &dst).unwrap_err().contains("idroid-dns"));

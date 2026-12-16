@@ -598,9 +598,10 @@ the matching Reims host and shader compiler, Turnip, the Vulkan shim and all fou
 `reims-graphics.bundle` and notices. It builds the GPU parts `lib,driver,bundle` when `IKERNEL_DIR` is unset.
 An `IKERNEL_DIR` override must contain a complete GPU build or a complete prebuilt runtime. Staging checks the
 ARM64 ELF headers and guest bundle wire version before treating the result as a usable iKernel runtime.
-The native runtime also carries the signed V54 DNS, audio, camera and GPS components
-in `lib/guest/ikernel/24B156/`. If a prebuilt has none, packaging builds all four
-from source. A partial set or invalid identity stops packaging.
+The native runtime also carries the signed V54 DNS, audio, camera, GPS and Ultra layout
+components in `lib/guest/ikernel/24B156/`. If a prebuilt has no guest kit,
+packaging builds the kit from source. Older kits may omit the layout helper.
+A partial set of required files or an invalid identity stops packaging.
 The shared AWDL core is linked into `xnuhost` through `runtime/ndk-cc` and the same pinned NDK archive tool.
 
 The Reims guest build checks the selected iPhoneOS SDK's Metal declarations before compilation. It adds
@@ -608,8 +609,8 @@ compatibility declarations only for types or properties that its headers lack. T
 Mach-O. On macOS, run `codesign --verify` on a copy of `reims-graphics` outside the bundle so the verifier
 checks the embedded signature without expecting a bundle resource seal.
 
-For a split build, run `oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd`
-on the Xcode host. Transfer the resulting `out/ikernel/guest/` files to the same relative paths on Linux,
+For a split build, run `oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island`
+on the guest build host. Transfer the resulting `out/ikernel/guest/` files to the same relative paths on Linux,
 including the empty `wire-version-3` file. Use the same checkout revision on both hosts. Install the Android
 target for Reims with `rustup toolchain install nightly-2026-11-03 --profile minimal --target aarch64-linux-android`
 in addition to the stable targets. On Linux run
@@ -1166,6 +1167,14 @@ Pass the build output directory to `--from`, which defaults to `out/ikernel`. Th
 and temporarily installs both executables. It runs Android then iKernel at each receive size
 (16 KiB and 64 KiB) and checks four completed 64 MiB loopback transfers. Compare elapsed times
 and call counts across repeated pairs. Use the live Wi-Fi counters below for network traffic.
+
+**S24 Ultra Home Screen.** Native guest preparation uses the signed Ultra helper
+on SM-S928 models when the kit supplies it. The [grid correction](../userland/ultra-island/README.md#home-screen-grid)
+leaves the Island in its stock mode and preserves an existing manual installation.
+Run `oneios-tool phone conf set ikernel-home-grid=0` for the stock grid on the
+next switch, or `oneios-tool phone conf unset ikernel-home-grid` for automatic
+selection. The setting changes the guest update marker, so no image rebuild
+or icon state reset is needed. Use a matching host and phone tool.
 
 With the V54 guest stopped, `oneios-tool phone ikernel island` reads the
 installed Ultra Island library SHA-256 and the saved mode, top offset, scale

@@ -43,12 +43,12 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path
           rustup toolchain install stable --profile minimal --no-self-update
           cargo +stable build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
-          tools/oneios-tool/target/release/oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd
+          tools/oneios-tool/target/release/oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island
           (
             cd out/ikernel/guest
             audio=Library/Audio/Plug-Ins/HAL/iDroidAudio.driver
             shasum -a 256 "$audio/iDroidAudio" "$audio/Info.plist" System/Library/MediaCapture/ISP.mediacapture \
-              usr/libexec/idroid-dns usr/libexec/ikernel-gpsd > guest.sha256
+              usr/libexec/idroid-dns usr/libexec/ikernel-gpsd usr/local/lib/liboneios-ultra-island.dylib > guest.sha256
           )
           cd out/ikernel/guest/System/Library/Extensions
           bundle=reims-graphics.bundle
@@ -84,6 +84,7 @@ jobs:
             out/ikernel/guest/System/Library/MediaCapture/ISP.mediacapture
             out/ikernel/guest/usr/libexec/idroid-dns
             out/ikernel/guest/usr/libexec/ikernel-gpsd
+            out/ikernel/guest/usr/local/lib/liboneios-ultra-island.dylib
 
   build:
     if: ${{ !inputs.reims_only }}

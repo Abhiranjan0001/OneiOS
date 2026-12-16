@@ -234,7 +234,7 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                 repair_firmware(stage, &lock.0, &kernel, &root, &problem)?;
             }
             if root == stage.join("ikernel-root") && guest::v54(&root)? {
-                let payload = guest::Payload::load(stage)?;
+                let payload = guest::Payload::load(stage, &config)?;
                 if !payload.current(&root)? {
                     if check {
                         println!("iKernel root needs preparation before takeover (V54 guest update)");
@@ -282,7 +282,7 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
             "unexpected {name} size. Install the original iPhone18,2 24B156 image"
         );
     }
-    let payload = guest::Payload::load(stage)?;
+    let payload = guest::Payload::load(stage, &config)?;
     let tree = tree_source(stage)?;
     disk_space(&lock.0, 24)?;
     if check {

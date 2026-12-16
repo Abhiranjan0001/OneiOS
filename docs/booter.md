@@ -3210,6 +3210,11 @@ paths for infrastructure Wi-Fi and peer discovery.
 
 ### Native direct scanout on SM-S928
 
+The separate `ikernel-home-grid` setting is read by V54 guest preparation
+before takeover. It defaults to enabled for the [S24 Ultra Home grid](../userland/ultra-island/README.md#home-screen-grid).
+Setting it to `0` keeps the stock layout. It does not change panel resolution,
+refresh rate, display scale or the artwork subtype.
+
 For the custom GPU driver, xnuhost supplies `IKERNEL_SCANOUT_UBWC=1`
 when the environment has no override and `ikernel-scanout-ubwc` is on.
 Setting `ikernel-scanout-ubwc=0` forces linear allocation. Other models

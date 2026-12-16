@@ -33,11 +33,11 @@ pub(super) struct Payload {
 }
 
 impl Payload {
-    pub(super) fn load(stage: &Path) -> Result<Self> {
+    pub(super) fn load(stage: &Path, config: &str) -> Result<Self> {
         let runtime = stage.join("runtime");
         let bundle = check_bundle(stage)?;
         let mut files = Vec::new();
-        for (rel, mode) in pack::ikernel_guest_files() {
+        for (rel, mode) in pack::ikernel_guest_files_in(&runtime.join(pack::IKERNEL_GUEST)) {
             files.push((runtime.join(pack::IKERNEL_GUEST).join(rel), rel.to_owned(), mode));
         }
         for name in ["Info.plist", "reims-graphics", "wire-version-3"] {
@@ -46,7 +46,10 @@ impl Payload {
         }
         let sums = stage.join("runtime.sha256");
         regular(&sums)?;
-        let stamp = oneios_common::sha256_file(sums)?.1;
+        let mut stamp = oneios_common::sha256_file(sums)?.1;
+        if !super::super::session_flag(config, "ikernel-home-grid", true)? {
+            stamp.push_str(":stock-grid");
+        }
         for (src, _, _) in &files {
             let size = regular(src).context("incomplete iKernel guest kit. Update the runtime")?;
             ensure!(size > 0 || src.ends_with("wire-version-3"), "empty guest file {}", src.display());
@@ -103,6 +106,24 @@ impl Payload {
         ensure!(tmp.join(LAUNCHD).is_file(), "missing native launchd cache");
         launchd::restore_pruned_jobs(&tmp, sync_native_cellular(config)?).map_err(|e| anyhow::anyhow!("{e}"))?;
         launchd::ensure_own_jobs(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let grid = tmp.join(pack::IKERNEL_ISLAND);
+        let model = if grid.is_file() && super::super::session_flag(config, "ikernel-home-grid", true)? {
+            Some(android_model()?)
+        } else {
+            None
+        };
+        let job = tmp.join(LAUNCHD);
+        let change = super::super::IslandInstall::Home {
+            model: model.as_deref(),
+            installed: optional(&root.join(pack::IKERNEL_ISLAND))?.is_some(),
+        };
+        let layout = super::super::configure_island(&fs::read(&job)?, change)?;
+        if layout.is_none() || !model.as_deref().is_some_and(|m| m.starts_with("SM-S928")) {
+            updates.retain(|(path, _)| *path != pack::IKERNEL_ISLAND);
+        }
+        if let Some(bytes) = layout {
+            fs::write(job, bytes)?;
+        }
         launchd::validate_native_dns(&tmp.join(LAUNCHD)).map_err(|e| anyhow::anyhow!("{e}"))?;
         if tmp.join(DISABLED).is_file() {
             updates.push((DISABLED, 0o644));
@@ -155,10 +176,15 @@ fn publish(cleanup: oneios_common::job::Temp, root: &Path, updates: &[(&str, u32
     Ok(())
 }
 
-fn prepare_camera(stage: &Path, root: &Path, tmp: &Path) -> Result<()> {
+fn android_model() -> Result<String> {
     let prop = Command::new("/system/bin/getprop").arg("ro.product.model").output()?;
     ensure!(prop.status.success(), "model unavailable");
-    let model = std::str::from_utf8(&prop.stdout)?.trim();
+    Ok(std::str::from_utf8(&prop.stdout)?.trim().to_owned())
+}
+
+fn prepare_camera(stage: &Path, root: &Path, tmp: &Path) -> Result<()> {
+    let product = android_model()?;
+    let model = product.as_str();
     let camctl = stage.join("runtime/bin/camctl");
     regular(&camctl)?;
     let inventory = Command::new("/system/bin/toybox")

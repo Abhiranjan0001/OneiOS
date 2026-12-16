@@ -2595,9 +2595,15 @@ both kernel rollback files and verify them against the staged manifest.
 ### Native V54 update and rollback files
 
 OneOS handles ordinary updates on the next iKernel switch. `build package --with-ikernel`
-includes the signed DNS, audio, camera and GPS files under `lib/guest/ikernel/24B156/`.
-For prebuilt inputs, supply all five files from
-`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd`.
+includes the signed DNS, audio, camera, GPS and Ultra layout files under `lib/guest/ikernel/24B156/`.
+For prebuilt inputs, supply the guest files from
+`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island`.
+Older kits can omit the Ultra helper. On SM-S928 the optional helper
+corrects the compact Home grid without changing Island preferences.
+Use `oneios-tool phone conf set ikernel-home-grid=0` to opt out or
+`oneios-tool phone conf unset ikernel-home-grid` to restore automatic selection.
+The change takes effect at the next V54 switch. A separately installed Island
+library remains owner-managed.
 An older prebuilt with none of them requires the guest build tools. Manual
 `sync-v54` remains available for development and optional Island controls.
 

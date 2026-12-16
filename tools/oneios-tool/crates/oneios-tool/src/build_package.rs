@@ -901,6 +901,9 @@ fn notices(
              The OneiOS GPS bridge is built from userland/ikernel-gpsd (LICENSE).\n",
             pack::IKERNEL_GUEST, crate::build_ikernel::IDROID_URL, crate::build_ikernel::IDROID_COMMIT,
         ));
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_ISLAND).is_file() {
+            notice.push_str("The OneiOS Ultra layout helper is built from userland/ultra-island (MIT, LICENSE).\n");
+        }
         copy_file(&root.join("runtime/ikernel/LICENSE"), &stage.join("LICENSE.ikernel"))?;
         let gpu_items = ikernel_gpu_staged_items(stage);
         if !gpu_items.is_empty() || stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
@@ -1239,6 +1242,18 @@ mod tests {
             let err = pack::check(stage.path()).unwrap_err();
             assert!(matches!(&err, pack::Stop::Refused(s) if s.contains(expected)), "{err:?}");
         };
+        let island = guest.join(pack::IKERNEL_ISLAND);
+        fs::write(&island, signed_macho("org.oneios.other", 6, true, b"layout").0).unwrap();
+        rejected("signed as 'org.oneios.UltraIsland'");
+        fs::write(&island, signed_macho("org.oneios.UltraIsland", 8, true, b"layout").0).unwrap();
+        rejected("filetype");
+        fs::remove_file(&island).unwrap();
+        std::os::unix::fs::symlink("missing", &island).unwrap();
+        assert!(
+            matches!(pack::check_ikernel_guest(&guest), Err(pack::Stop::Refused(s)) if s.contains("missing or invalid"))
+        );
+        fs::remove_file(&island).unwrap();
+        pack::check(stage.path()).unwrap(); // Kits from before the Ultra layout helper.
         let extra = guest.join("usr/libexec/test-only");
         fs::write(&extra, b"test").unwrap();
         rejected("unexpected iKernel guest file");
@@ -1349,6 +1364,7 @@ mod tests {
             assert!(path.len() <= 100 && required.lines().any(|member| member == path), "{path}");
             assert!(has(&path, &format!("{mode:04o}")), "{path}");
         }
+        assert!(has(&format!("{}/{}", pack::IKERNEL_GUEST, pack::IKERNEL_ISLAND), "0755"));
         assert!(has("lib/LICENSES.ikernel-gpu.txt", "0644"));
         assert!(has("LICENSE.ikernel", "0644"));
         assert!(has("NOTICE", "0644"));
@@ -1361,6 +1377,7 @@ mod tests {
         assert!(notice.contains("lib/libvulkan_freedreno.so"));
         assert!(notice.contains("lib/guest/reims-graphics.bundle"));
         assert!(notice.contains(pack::IKERNEL_GUEST));
+        assert!(notice.contains("userland/ultra-island"));
         assert!(notice.contains("lib/LICENSES.ikernel-gpu.txt"));
         assert!(notice.contains(&format!("/tree/{}/gpu for Reims, Metal2Vulkan", crate::build_ikernel::IDROID_COMMIT)));
 

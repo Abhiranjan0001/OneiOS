@@ -1259,7 +1259,8 @@ pub fn collect_update_items(
         valid_rel_path(rel, "runtime file")?;
         use oneios_package::pack;
         let guest_executable = Path::new(rel).strip_prefix(pack::IKERNEL_GUEST).is_ok_and(|path| {
-            pack::ikernel_guest_files().any(|(file, mode)| path == Path::new(file) && mode & 0o111 != 0)
+            path == Path::new(pack::IKERNEL_ISLAND)
+                || pack::ikernel_guest_files().any(|(file, mode)| path == Path::new(file) && mode & 0o111 != 0)
         });
         // Match the runtime package on update and rollback, even when the
         // local input is a private (0600) copy from phone ikernel backup.
@@ -2254,16 +2255,19 @@ pub fn sync_v54_cleanup_script() -> &'static str {
 }
 
 fn sync_native_cellular(conf: &str) -> Result<bool> {
-    let mut enabled = false;
+    session_flag(conf, "native-cellular", false)
+}
+
+fn session_flag(conf: &str, key: &str, mut enabled: bool) -> Result<bool> {
     for line in conf.lines() {
         // Match xnuhost's boolean values and trim only the outside of the line.
-        let Some(value) = line.trim_ascii().strip_prefix("native-cellular=") else {
+        let Some(value) = line.trim_ascii().strip_prefix(key).and_then(|rest| rest.strip_prefix('=')) else {
             continue;
         };
         enabled = match value {
             "1" | "yes" | "true" => true,
             "0" | "no" | "false" => false,
-            _ => bail!("xnuhost.conf: invalid native-cellular value {value:?}"),
+            _ => bail!("xnuhost.conf: invalid {key} value {value:?}"),
         };
     }
     Ok(enabled)
@@ -2519,6 +2523,17 @@ fn validate_island_target(model: &str, uuid: &str) -> Result<()> {
 }
 
 fn inject_island(bytes: &[u8], model: &str) -> Result<Vec<u8>> {
+    configure_island(bytes, IslandInstall::Manual(model))?.context("no SpringBoard configuration")
+}
+
+enum IslandInstall<'a> {
+    Manual(&'a str),
+    Home { model: Option<&'a str>, installed: bool },
+}
+
+// A runtime may supply the same signed helper for the Home grid alone.
+// Never take ownership of a user's separately installed Island or preferences.
+fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<Vec<u8>>> {
     use oneios_fwprep::plistx::{dict, marshal_binary, s, unmarshal};
     let mut plist = unmarshal(bytes).map_err(|e| anyhow!("reading launchd.plist: {e}"))?;
     let jobs = plist
@@ -2544,15 +2559,46 @@ fn inject_island(bytes: &[u8], model: &str) -> Result<Vec<u8>> {
         .map(|v| v.as_string().context("SpringBoard DYLD_INSERT_LIBRARIES must be a string"))
         .transpose()?
         .unwrap_or_default();
+    let managed = env.get("ONEIOS_HOME_GRID_ONLY").and_then(|v| v.as_string()) == Some("1");
+    let model = match install {
+        IslandInstall::Manual(model) => Some(model),
+        IslandInstall::Home { model, installed } => {
+            let eligible = model.filter(|m| m.starts_with("SM-S928"));
+            if !managed
+                && (eligible.is_none()
+                    || installed
+                    || existing.split(':').any(|s| s == ISLAND_LIB)
+                    || env.contains_key("ONEIOS_HOME_GRID")
+                    || env.contains_key("ONEIOS_ULTRA_MODEL"))
+            {
+                return Ok(None);
+            }
+            eligible
+        }
+    };
     let mut libs = Vec::new();
-    for lib in existing.split(':').chain([ISLAND_LIB]) {
+    for lib in existing.split(':').filter(|lib| *lib != ISLAND_LIB).chain(model.map(|_| ISLAND_LIB)) {
         if !lib.is_empty() && !libs.contains(&lib) {
             libs.push(lib);
         }
     }
-    env.insert(key.into(), s(&libs.join(":")));
-    env.insert("ONEIOS_ULTRA_MODEL".into(), s(model));
-    marshal_binary(&plist).map_err(|e| anyhow!("encoding launchd.plist: {e}"))
+    if libs.is_empty() {
+        env.remove(key);
+    } else {
+        env.insert(key.into(), s(&libs.join(":")));
+    }
+    if let Some(model) = model {
+        env.insert("ONEIOS_ULTRA_MODEL".into(), s(model));
+    } else {
+        env.remove("ONEIOS_ULTRA_MODEL");
+    }
+    if matches!(install, IslandInstall::Home { .. }) {
+        env.insert("ONEIOS_HOME_GRID_ONLY".into(), s("1"));
+        env.insert("ONEIOS_HOME_GRID".into(), s(if model.is_some() { "1" } else { "0" }));
+    } else if managed {
+        env.remove("ONEIOS_HOME_GRID_ONLY");
+    }
+    marshal_binary(&plist).map(Some).map_err(|e| anyhow!("encoding launchd.plist: {e}"))
 }
 
 /// Syncs all hosted OneiOS iPhone18,2 (V54AP, 24B156) patches to `/data/local/tmp/oneios/ikernel-root`:
@@ -3581,6 +3627,41 @@ mod tests {
         assert_eq!(env["KEEP"], s("yes"));
         assert_eq!(env["ONEIOS_ULTRA_MODEL"], s("SM-S928B"));
         assert_eq!(env[key], s(&format!("/a:/b:{ISLAND_LIB}")));
+    }
+
+    #[test]
+    fn home_grid_preserves_existing_island_and_unrelated_jobs_and_can_revert() {
+        use oneios_fwprep::plistx::{dict, marshal_binary, s, unmarshal};
+        let key = "DYLD_INSERT_LIBRARIES";
+        let initial = dict([("KEEP", s("yes")), (key, s("/other"))]);
+        let sb = dict([("Label", s("com.apple.SpringBoard")), ("EnvironmentVariables", initial)]);
+        let original = marshal_binary(&dict([("LaunchDaemons", dict([("sb", sb)]))])).unwrap();
+        let home =
+            |bytes: &[u8], model, installed| configure_island(bytes, IslandInstall::Home { model, installed }).unwrap();
+        let model = Some("SM-S928B");
+        assert!(home(&original, None, false).is_none());
+        assert!(home(&original, Some("SM-S938B"), false).is_none());
+        assert!(home(&original, model, true).is_none());
+        let manual = inject_island(&original, "SM-S928B").unwrap();
+        assert!(home(&manual, model, true).is_none());
+        let active = home(&original, model, false).unwrap();
+        assert_eq!(home(&active, model, true).unwrap(), active);
+        let check = |bytes: &[u8], list: &str, flag: &str| {
+            let plist = unmarshal(bytes).unwrap();
+            let jobs = plist.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
+            let env = jobs["sb"].as_dictionary().unwrap()["EnvironmentVariables"].as_dictionary().unwrap();
+            assert_eq!(env["KEEP"], s("yes"));
+            assert_eq!(env[key], s(list));
+            assert_eq!(env["ONEIOS_HOME_GRID_ONLY"], s("1"));
+            assert_eq!(env["ONEIOS_HOME_GRID"], s(flag));
+        };
+        check(&active, &format!("/other:{ISLAND_LIB}"), "1");
+        let stock = home(&active, None, true).unwrap();
+        check(&stock, "/other", "0");
+        assert_eq!(home(&stock, model, true).unwrap(), active);
+        assert!(session_flag("", "ikernel-home-grid", true).unwrap());
+        assert!(session_flag("ikernel-home-grid=2", "ikernel-home-grid", true).is_err());
+        assert!(!session_flag("ikernel-home-grid=1\nikernel-home-grid=0", "ikernel-home-grid", true).unwrap());
     }
 
     #[test]
