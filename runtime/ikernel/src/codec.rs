@@ -1309,6 +1309,59 @@ impl EncoderControls {
     const TILE: Self = Self { bitrate: 0, fps: 0, gop: 1, mode: 0 };
 }
 
+// The virtual display discards large pictures after encoding. Replacing
+// each with another oversized IDR can keep the receiver behind indefinitely.
+// Use the guest's own restore requests as feedback. Keep explicit CBR,
+// camera recording and still images out of this controller.
+#[derive(Default)]
+struct MirrorRate {
+    target: u32,
+    limit: u32,
+    frames: u32,
+    restores: u32,
+}
+
+impl MirrorRate {
+    fn open(controls: &mut EncoderControls, codec: u32, sender: &std::ffi::CStr) -> Option<Self> {
+        if sender != c"/usr/libexec/airplayd"
+            || is_hevc(codec)
+            || controls.mode != 1
+            || controls.gop == 1
+            || controls.bitrate == 0
+        {
+            return None;
+        }
+        // Pace the hardware at the current budget instead of permitting VBR bursts.
+        controls.mode = 2;
+        Some(Self { target: controls.bitrate, limit: controls.bitrate, ..Self::default() })
+    }
+
+    fn next(&mut self, target: u32, restore: bool) -> u32 {
+        if target != 0 && self.target != target {
+            // Respect a lower guest target immediately. Allow increases at
+            // once only if we weren't already recovering from drops.
+            self.limit = if self.limit == self.target { target } else { self.limit.min(target) };
+            self.target = target;
+            self.frames = 0;
+            self.restores = 0;
+        }
+        self.frames += 1;
+        self.restores += u32::from(restore);
+        if self.frames >= 24 && self.restores >= 3 {
+            self.limit = (self.limit - self.limit / 4).max(self.target / 4).max(64_000).min(self.target);
+            self.frames = 0;
+            self.restores = 0;
+        } else if self.frames >= 120 {
+            if self.restores == 0 {
+                self.limit = self.limit.saturating_add(self.target / 16).min(self.target);
+            }
+            self.frames = 0;
+            self.restores = 0;
+        }
+        self.limit
+    }
+}
+
 /// Binary property list (`bplist00`) builder matching Apple's `CFPropertyListCreateData`.
 #[derive(Default)]
 pub struct Plist {
@@ -2918,6 +2971,7 @@ extern "C" fn decode_worker_entry(raw: *mut c_void) -> *mut c_void {
 }
 
 struct EncodeWorkerArg {
+    mirror_rate: Option<MirrorRate>,
     controls: EncoderControls,
     uuid: [u8; 16],
     codec: u32,
@@ -3087,7 +3141,8 @@ fn emit_encoded_frame(arg: &EncodeWorkerArg, frame: &EncodeFrameItem, sample: Re
 
 extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
     // SAFETY: boxed in `open_encoder_session` and owned exclusively by this worker thread.
-    let arg = unsafe { Box::from_raw(raw.cast::<EncodeWorkerArg>()) };
+    let mut arg = unsafe { Box::from_raw(raw.cast::<EncodeWorkerArg>()) };
+    let mut mirror_rate = arg.mirror_rate.take();
     let (lock, cv) = &*arg.shared;
     let hevc = is_hevc(arg.codec);
     let mut vps = Vec::<u8>::new();
@@ -3117,7 +3172,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 if g.stopping {
                     drop(g);
                     host_bridge::log_line(&format!(
-                        "encode session {} closed: delivered {delivered}, IDR {idrs}, failed {failed}, AVC DPB {snapshots}, restores {restores}",
+                        "encode session {} closed: delivered {delivered}, IDR {idrs}, failed {failed}, AVC DPB {snapshots}, restores {restores}, final bps {bitrate}",
                         arg.host_session
                     ));
                     return ptr::null_mut();
@@ -3202,6 +3257,9 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     continue;
                 }
                 // Keep a live bitrate change behind frames queued with the previous rate.
+                if let Some(rate) = &mut mirror_rate {
+                    item.bitrate = rate.next(item.bitrate, restore);
+                }
                 if item.bitrate != 0 && item.bitrate != bitrate {
                     if !arg.io.send(ocdc_message(MSG_ENC_SET_BITRATE, arg.host_session, &item.bitrate.to_le_bytes())) {
                         failed += 1;
@@ -4125,7 +4183,10 @@ impl Client {
         let fourcc = if ten_bit { MEDIA_PIXFMT_P010 } else { MEDIA_PIXFMT_NV12 };
 
         Self::teardown_session(&self.io, s);
-        let controls = if tiles { EncoderControls::TILE } else { s.properties.controls() };
+        let mut controls = if tiles { EncoderControls::TILE } else { s.properties.controls() };
+        // SAFETY: the process executable name is fixed after guest startup.
+        let exe = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
+        let mirror_rate = MirrorRate::open(&mut controls, codec, exe);
         let (host_session, err, _) = self.io.open_encode_sync(enc_idx, fourcc, coded_w, coded_h, controls);
         if err != 0 || host_session == 0 {
             return if err != 0 { err } else { VT_ENCODER_MALFUNCTION };
@@ -4145,6 +4206,7 @@ impl Client {
 
         let next_req = Arc::new(AtomicU64::new(s.alloc_host_req()));
         let arg = Box::into_raw(Box::new(EncodeWorkerArg {
+            mirror_rate,
             controls,
             uuid: *uuid,
             codec,
@@ -4757,6 +4819,34 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn mirror_rate_backs_off_on_repeated_restores_and_recovers_gradually() {
+        let mut controls = EncoderControls { mode: 1, bitrate: 8_000_000, gop: u32::MAX, fps: 60 };
+        let sender = c"/usr/libexec/airplayd";
+        let avc = cc(b"avc1");
+        assert!(MirrorRate::open(&mut controls, avc, c"/usr/sbin/cameracaptured").is_none());
+        assert!(MirrorRate::open(&mut controls, cc(b"hvc1"), sender).is_none());
+        let mut tiles = EncoderControls::TILE;
+        assert!(MirrorRate::open(&mut tiles, avc, sender).is_none());
+        let mut rate = MirrorRate::open(&mut controls, avc, sender).unwrap();
+        assert_eq!(controls.mode, 2);
+        assert!(MirrorRate::open(&mut controls, avc, sender).is_none());
+        for i in 0..23 {
+            assert_eq!(rate.next(8_000_000, i < 3), 8_000_000);
+        }
+        assert_eq!(rate.next(8_000_000, false), 6_000_000);
+        for _ in 0..240 {
+            rate.next(8_000_000, true);
+        }
+        assert_eq!(rate.limit, 2_000_000);
+        for _ in 0..120 {
+            rate.next(8_000_000, false);
+        }
+        assert_eq!(rate.limit, 2_500_000);
+        assert_eq!(rate.next(1_000_000, false), 1_000_000);
+        assert_eq!(rate.next(0, false), 1_000_000);
     }
 
     #[test]

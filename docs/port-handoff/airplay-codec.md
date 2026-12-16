@@ -135,6 +135,17 @@ and zero failed submissions. The virtual display still reported encoder
 drops during motion and separate sink overflows. Sending an IDR in
 response to each discarded picture can itself exceed the frame budget.
 
+The next build asks MediaCodec for CBR pacing on `airplayd` AVC streams
+with an average bitrate. A session with at least three restore requests
+in a window of 24 to 120 pictures lowers its target by a quarter, down to
+one quarter of the guest rate or the encoder minimum. Each clean window
+of 120 pictures regains one sixteenth of the guest rate. The controller
+obeys lower guest limits immediately. It skips explicit constant bitrate,
+all-intra, HEVC and other senders. The vendor can fall back to VBR.
+The regression test is `mirror_rate_backs_off_on_repeated_restores_and_recovers_gradually`.
+The build booted on the S24 Ultra and ran Safari. Its effect on mirroring
+latency still needs a receiver test.
+
 For rollback use the matching pre-test iKernel and encoder from
 `phone ikernel backup`. Keep the active image and guest data intact.
 

@@ -636,6 +636,12 @@ sent. A camera recording's HEVC (a video size, no bitrate from the guest) is ask
 `camera_hevc_bitrate` (5/4 of the streaming default: 10.4 Mbit/s at 1080p30, 41.5 at 4K30, 4.6 at 720p30); H.264 and
 other sizes (AirPlay, screen recording) keep the streaming default. A bitrate the guest sets still wins.
 
+For native iKernel, the [AirPlay sender](../../../docs/port-handoff/airplay-codec.md)
+can request CBR pacing and adapt the AVC bitrate within the guest's average
+rate when the virtual display discards reference pictures. This is scoped
+to `airplayd`. Camera recording and explicit constant-rate sessions retain
+their configured rates.
+
 **The line.** `encoder: session N: 10 s: ...` now ends with what the window made and what was asked, and the window's
 pictures: `; coded 10.4 Mbit/s, asked VBR 10.4 Mbit/s at 30 fps; input Y 42 Cb 147 Cr 130 (300 sampled),
 black-bordered 0, all-zero 0`. `black-bordered` counts pictures with a black band (luma at or under 24 at every one
