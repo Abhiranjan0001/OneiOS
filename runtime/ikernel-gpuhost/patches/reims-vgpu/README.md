@@ -4,7 +4,7 @@
 [Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817).
 The GPU builder rewrites 286 Linux configuration sites for Android, applies all 34 patches
 in [iDroid manifest order](https://github.com/tiann/iDroid/blob/c5efe1f58703263a01c37bf9b2a7309d6f10f957/gpu/patches/reims-vgpu/series),
-then the 19 numbered patches here, then the three
+then the 20 numbered patches here, then the three
 [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
 The gaps in the numbering keep earlier patch references stable.
 
@@ -32,4 +32,14 @@ gate. Revisit this check if dedicated images gain support independently of heaps
 Only explicit refusals are cached for creation. The key includes the descriptor
 and the cache belongs to the device serializer.
 
-The first source preparation with 56 patches produced tree `d4da5f00`.
+Patch [0023](0023-ios-decode-xr-capture.patch) handles a refused single-plane
+`w30r` wallpaper capture in SpringBoard. It reads the packed XR codes and
+uses Metal2Vulkan's signed sRGB lookup values in a GPU compute pass, producing
+a private half-float texture before filtering. The consumer's command buffer
+orders this work after its earlier waits and writers. The shared surface is
+still the source. A failed pipeline creation leaves the original refusal intact.
+
+Source preparation from the pin produced tree `6e605912ded0de4565ee775a14b08697a73dcb4f`
+after the manifest and `f17c52c180a909b33bb89ce846b83cf13ab5e6fd` after all 57 patches.
+The replay checks source preparation only. See [GPU validation](../../../../docs/gpu.md)
+for device results.

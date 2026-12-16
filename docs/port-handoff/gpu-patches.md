@@ -10,7 +10,7 @@ commit, followed by the numbered runtime patches, then the userland patches.
 
 | Component | Upstream base | iDroid | Runtime | Userland | Total |
 | --- | --- | ---: | ---: | ---: | ---: |
-| [Reims](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817) | `35ae0d81` | 34 | 19 | 3 | 56 |
+| [Reims](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817) | `35ae0d81` | 34 | 20 | 3 | 57 |
 | [Metal2Vulkan](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec) | `13d88d6e` | 44 | 25 | 5 | 74 |
 | [Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa/-/commit/fe24cbaefe403aad62f8f4705612a68cbf68cc9a) | `fe24cbae` | 1 | 10 | 0 | 11 |
 | [libadrenotools](https://github.com/bylaws/libadrenotools/commit/8fae8ce254dfc1344527e05301e43f37dea2df80) | `8fae8ce2` | 0 | 0 | 0 | 0 |
@@ -45,6 +45,10 @@ and `git rev-list --count refs/idroid/base..HEAD` against the totals for each pa
 On December 16 [Reims patch 0022](../../runtime/ikernel-gpuhost/patches/reims-vgpu/0022-ios-preflight-private-xr-srgb-textures.patch)
 added an early check for refused BGR10_XR_sRGB textures, including the private
 images backing shared surfaces. The 56-patch Reims tree was `d4da5f00`.
+[Reims 0023](../../runtime/ikernel-gpuhost/patches/reims-vgpu/0023-ios-decode-xr-capture.patch)
+adds a GPU decode pass for the refused wallpaper capture. The signed arm64e
+bundle built on Linux from tree `f17c52c1`. A host harness passed 171 checks,
+including the capture command order and lifetime tests.
 
 On December 15 the two builds matched on all four trees. Repeating source preparation with
 `--src "$PWD/external/ikernel-oneios"` also matched. The patched trees were `e53d5850`
