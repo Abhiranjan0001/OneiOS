@@ -577,7 +577,7 @@ An unfiltered guest build without an NDK skips the Android peer with a notice.
 in the build output for `phone ikernel netbench` and is excluded from the runtime package.
 
 The [iDroid submodule and source pins](references.md#native-runtime-reference-pin) select
-`c5efe1f58703263a01c37bf9b2a7309d6f10f957` for `ref`, `fwprep --fwprep-ref`, upstream guest
+`a4b532956f19be170cee739098eeb21a9b85e693` for `ref`, `fwprep --fwprep-ref`, upstream guest
 sources and the native GPU stack. A combined build extracts the exact revision once
 with `git archive`, ignoring working edits. The builder tries `IDROID_REF`,
 `external/ikernel-oneios`, `out/ref/idroid` and finally `out/ikernel-cache/idroid.git`, fetching missing

@@ -42,19 +42,19 @@ index 342831c7..ef116f75 100644
      SpecializationLayout { constants }
      SpecConstant { id, key, size, default }
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 68fdad10..531090dc 100644
+index 9214f603..cb635c5f 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2477;
-+pub const SEMANTICS_VERSION: u32 = 2478;
+-pub const SEMANTICS_VERSION: u32 = 2478;
++pub const SEMANTICS_VERSION: u32 = 2479;
 
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
-@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2477;
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2478;
  /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
  /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
  /// bumps it says what changed; this comment keeps no history.

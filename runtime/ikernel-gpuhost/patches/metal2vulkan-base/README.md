@@ -1,7 +1,7 @@
 # Metal2Vulkan patch mapping
 
 The native GPU build uses [Metal2Vulkan 13d88d6e](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec)
-with the 44 patches in [iDroid c5efe1f5 manifest order](https://github.com/tiann/iDroid/blob/c5efe1f58703263a01c37bf9b2a7309d6f10f957/gpu/patches/metal2vulkan/series).
+with the 46 patches in [iDroid a4b53295 manifest order](https://github.com/tiann/iDroid/blob/a4b532956f19be170cee739098eeb21a9b85e693/gpu/patches/metal2vulkan/series).
 Every manifest entry applies in full. The builder then applies the individual
 [runtime overlays](../metal2vulkan) and [rendering overlays](../../../../userland/metal/ikernel-patches/metal2vulkan)
 in filename order within each directory. This directory records the migration only.
@@ -39,7 +39,10 @@ prefix. The table pairs old file numbers with one-based manifest positions.
   the fence. Idle queues retain their blocking wait.
 * Runtime 0017 retains the cold Turnip compile gate and upstream pipeline
   descriptions. Runtime 0018 keeps the new texture-row symbols and gives
-  render constants distinct cache versions.
+  render constants distinct cache versions. With the two additional
+  upstream patches the cache version reaches 2478 before the local
+  changes. Runtime 0018 advances to 2479 and 0025 to 2480. The XR
+  shader change therefore cannot reuse an earlier lowering.
 * Rendering 0001 preserves the upstream ordered-subpass test for pipelines
   reading inputs and handles dynamic colour fetch. Rendering 0003 tracks
   cross-pixel barriers alongside position 38's split-fetch state.

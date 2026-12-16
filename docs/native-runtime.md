@@ -13,9 +13,13 @@ hosted build remains unchanged. It is removed only after the replacement is
 phone-validated with the required hardware features and safe return.
 
 The original [Rust port baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
-predates the [current guest build pin](https://github.com/tiann/iDroid/tree/c5efe1f58703263a01c37bf9b2a7309d6f10f957).
-The GPL-3.0-or-later submodule, C++ reference and guest builder use `c5efe1f5`.
+predates the [current guest build pin](https://github.com/tiann/iDroid/tree/a4b532956f19be170cee739098eeb21a9b85e693).
+The GPL-3.0-or-later submodule, C++ reference and guest builder use `a4b53295`.
 The [native GPU stack](port-handoff/gpu-patches.md) now uses that same revision for its lock, manifests, headers and Vulkan shim.
+The [December 16 reference update](https://github.com/tiann/iDroid/compare/c5efe1f58703263a01c37bf9b2a7309d6f10f957...a4b532956f19be170cee739098eeb21a9b85e693)
+brings in the newer guest utilities and GPU patches. The Rust kernel
+remains separately maintained. The reference update alone does not port
+the C++ syscall changes.
 The upstream C++ runtime provides a comparison target. A Rust
 translation or other derivative of that implementation belongs in a
 separately licensed GPL project and runs as an independent executable.

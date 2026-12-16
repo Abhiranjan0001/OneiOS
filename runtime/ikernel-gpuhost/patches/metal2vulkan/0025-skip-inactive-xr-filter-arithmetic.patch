@@ -17,15 +17,15 @@ fragment's sample and control flow in linked SPIR-V.
 
 ---
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 531090dc11160969c575c36b11b4f8dd1133e240..cb635c5f345b292c1224895ddfcfd6f22f4d3823 100644
+index cb635c5f345b292c1224895ddfcfd6f22f4d3823..8b0c741302c33bf4aeef9d007f1c3817b743b2ce 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2478;
-+pub const SEMANTICS_VERSION: u32 = 2479;
+-pub const SEMANTICS_VERSION: u32 = 2479;
++pub const SEMANTICS_VERSION: u32 = 2480;
 
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another

@@ -284,9 +284,9 @@ pin changed; the commits are those read. Taken since (fix/s24-fps-heat-camera, 2
 
 ## Native runtime reference pin
 
-The GPL-3.0-or-later [iDroid submodule](https://github.com/tiann/iDroid/tree/c5efe1f58703263a01c37bf9b2a7309d6f10f957)
+The GPL-3.0-or-later [iDroid submodule](https://github.com/tiann/iDroid/tree/a4b532956f19be170cee739098eeb21a9b85e693)
 at `external/ikernel-oneios` and [IDROID_COMMIT](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs)
-both pin `c5efe1f58703263a01c37bf9b2a7309d6f10f957`. Update the gitlink and constant together.
+both pin `a4b532956f19be170cee739098eeb21a9b85e693`. Update the gitlink and constant together.
 These supply the C++ reference, iOS guest sources and tests, and optional Go firmware tool.
 For clones that still point at the old fork or skip submodule updates, run both commands.
 
@@ -300,10 +300,15 @@ from `IDROID_REF`, the submodule, `out/ref/idroid` or `out/ikernel-cache/idroid.
 Missing revisions are shallow-fetched from upstream into the last store. A checkout is optional.
 
 The [GPU builder](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs)
-reads [the lock at c5efe1f5](https://github.com/tiann/iDroid/blob/c5efe1f58703263a01c37bf9b2a7309d6f10f957/gpu/sources.lock).
+reads [the lock at a4b53295](https://github.com/tiann/iDroid/blob/a4b532956f19be170cee739098eeb21a9b85e693/gpu/sources.lock).
 It pairs [Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817)
 with [Metal2Vulkan 13d88d6e](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec).
 Mesa remains at `fe24cbae` and libadrenotools at `8fae8ce2`. Each upstream patch is applied
 in [manifest order](port-handoff/gpu-patches.md), followed by the numbered Android
-and userland patches. The hosted XNU bridges retain
+and userland patches. The December 16 manifests add
+[decoder thread priority](https://github.com/tiann/iDroid/commit/8f09d15),
+[threadgroup addresses on phi edges](https://github.com/tiann/iDroid/commit/58dfe83)
+and [Adreno render area alignment](https://github.com/tiann/iDroid/commit/32bc7ab).
+The [queue policy overlay](../runtime/ikernel-gpuhost/patches/reims-vgpu/0024-apply-queue-policy-after-decoder-hints.patch)
+applies the OneiOS priorities after the upstream hint. The hosted XNU bridges retain
 their own pins. See [Native iOS runtime](native-runtime.md) for licensing and driver boundaries.

@@ -3124,13 +3124,13 @@ Only the host build and embedded bytes were verified for these four tests.
 
 ### Native Android GPU port, 15 December 2026
 
-The native GPU stack follows the [iDroid c5efe1f5 lock](https://github.com/tiann/iDroid/blob/c5efe1f58703263a01c37bf9b2a7309d6f10f957/gpu/sources.lock).
+The native GPU stack follows the [iDroid a4b53295 lock](https://github.com/tiann/iDroid/blob/a4b532956f19be170cee739098eeb21a9b85e693/gpu/sources.lock).
 [Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817)
 and [Metal2Vulkan 13d88d6e](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec)
 build together. The [patch inventory](port-handoff/gpu-patches.md) records which Android
 changes moved upstream and which still apply after each manifest. The Vulkan shim now
 links the [adapter](https://github.com/tiann/iDroid/pull/1550), and the Turnip build
-takes iDroid's Gralloc fix before the ten OneiOS Mesa patches.
+takes iDroid's Gralloc fix before the eleven OneiOS Mesa patches.
 
 Check the Rust host against the exact Reims headers used by the guest and host library.
 
