@@ -170,7 +170,8 @@ struct Kq {
     wl_qos: i32,
     owner: u32, // NOTE_WL_DISCOVER_OWNER: the thread holding the queue (no servicer
     // is started for the thread request while another thread owns it)
-    held: bool, // made by kqueue_workloop_ctl and not destroyed yet
+    owner_addr: u64, // dq_state that supplied this owner, zero for an explicit owner
+    held: bool,      // made by kqueue_workloop_ctl and not destroyed yet
 }
 
 impl Kq {
@@ -188,8 +189,28 @@ impl Kq {
         requested: false,
         wl_qos: 0,
         owner: 0,
+        owner_addr: 0,
         held: false,
     };
+
+    fn clear_owner(&mut self) {
+        self.owner = 0;
+        self.owner_addr = 0;
+    }
+
+    fn discover_owner(&mut self, addr: u64, state: u64) {
+        let name = (state as u32) & !3; // low two bits are libdispatch flags
+        if name == 0 {
+            if addr != 0 && self.owner_addr == addr {
+                self.clear_owner();
+            }
+        } else if self.servicing && self.servicer == (name | 3) {
+            self.clear_owner(); // a servicer is never also the owner
+        } else {
+            self.owner = name | 3;
+            self.owner_addr = addr;
+        }
+    }
 }
 
 const kMaxKnotes: usize = 16384;
@@ -919,6 +940,43 @@ fn wl_lock_owner(kq: c_int) -> u32 {
     0
 }
 
+/// A sync drain can finish after DISCOVER_OWNER without another poke.
+/// Recheck only a pending thread request for the same queue state word.
+/// A child queue, unreadable word or another holder cannot release it.
+fn wl_unowned(kq: c_int) -> bool {
+    let q = kqp(kq);
+    if q.owner == 0 {
+        return wl_lock_owner(kq) == 0;
+    }
+    if q.owner_addr == 0 {
+        return false;
+    }
+    let mut cur = q.knote_head;
+    while cur != 0 {
+        let k = kn(cur as c_int - 1);
+        cur = k.kq_next;
+        if !k.enabled
+            || !k.active
+            || k.busy
+            || k.kev.filter != EVFILT_WORKLOOP
+            || k.kev.fflags & NOTE_WL_THREAD_REQUEST == 0
+            || k.kev.ext[1] != q.owner_addr
+        {
+            continue;
+        }
+        let mut state = 0u64;
+        if crate::bsd_sysctl::copy_in((&raw mut state).cast(), q.owner_addr, 8)
+            && (state as u32) & !3 == 0
+            && !wl_state_stale(&k.kev, state)
+        {
+            q.clear_owner();
+            return true;
+        }
+        return false;
+    }
+    false
+}
+
 /// Watchdog for lost workloop wakeups: a workloop with deliverable events, no thread asked
 /// for and no servicer, for two passes in a row, gets a thread (and its state is logged:
 /// each such case is a kernel bug to find).
@@ -943,7 +1001,7 @@ fn wl_watchdog_locked() -> bool {
             continue;
         }
         active |= s.wl_ready[qi] >= 0 || k.requested || k.servicing || k.owner != 0;
-        let stalled = s.wl_ready[qi] >= 0 && !k.requested && !k.servicing && k.owner == 0 && wl_lock_owner(q) == 0;
+        let stalled = s.wl_ready[qi] >= 0 && !k.requested && !k.servicing && wl_unowned(q);
         if !stalled {
             s.wl_stall[qi] = 0;
             continue;
@@ -1664,7 +1722,10 @@ fn wl_stale(c: &Kev) -> bool {
     if addr == 0 {
         return false;
     }
-    let cur = read_u64(addr);
+    wl_state_stale(c, read_u64(addr))
+}
+
+fn wl_state_stale(c: &Kev, cur: u64) -> bool {
     let mask = c.ext[2]; // XNU: (value at addr & mask) != (expected & mask); 0 never stale
     (cur & mask) != (c.ext[3] & mask)
 }
@@ -2171,7 +2232,7 @@ fn find_workloop(id: u64, create: bool) -> c_int {
             q.servicer = 0;
             q.requested = false;
             q.wl_qos = 0;
-            q.owner = 0;
+            q.clear_owner();
             q.held = false;
             if i >= st().kq_end {
                 st().kq_end = i + 1;
@@ -2233,7 +2294,10 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
             cur
         );
     }
-    let stale = wl_stale(c);
+    // Debounce and owner discovery must use the same snapshot. An unlock or
+    // handoff may race the change even with the kernel's own lock held.
+    let state = if c.ext[1] != 0 { read_u64(c.ext[1]) } else { 0 };
+    let stale = c.ext[1] != 0 && wl_state_stale(c, state);
     record(if stale { b'S' } else { b'W' }, kq, c, q.owner as c_int);
     if c.fflags & NOTE_WL_DISCOVER_INTERMEDIATE != 0 {
         // iOS 17+/27+ libdispatch emits fflags=0x388 (NOTE_WL_SYNC_WAKE | NOTE_WL_DISCOVER_OWNER |
@@ -2245,15 +2309,9 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
         return 0;
     }
     if !stale && (c.fflags & NOTE_WL_DISCOVER_OWNER) != 0 && c.ext[1] != 0 {
-        let cur = read_u64(c.ext[1]);
-        let name = (cur as u32) & !3u32;
-        if name != 0 {
-            let owner = name | 3; // the low two bits are libdispatch's flags
-                                  // XNU: if already tracked as servicer, don't also track as owner.
-            q.owner = if q.servicing && q.servicer == owner { 0 } else { owner };
-            if q.owner != 0 {
-                arm_wl_watchdog();
-            }
+        q.discover_owner(c.ext[1], state);
+        if q.owner != 0 {
+            arm_wl_watchdog();
         }
     }
     if c.fflags & NOTE_WL_END_OWNERSHIP != 0 {
@@ -2261,7 +2319,7 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
         let th = current_thread();
         // SAFETY: th is this thread's block when not null.
         if !th.is_null() && q.owner == unsafe { (*th).thread_port().name } {
-            q.owner = 0;
+            q.clear_owner();
             arm_wl_watchdog();
         }
     }
@@ -2753,7 +2811,7 @@ pub fn reset_after_fork() {
         q.servicer = 0;
         q.requested = false;
         q.wl_qos = 0;
-        q.owner = 0;
+        q.clear_owner();
         q.held = false;
     }
     if s.kq_end > 0 {
@@ -3240,6 +3298,86 @@ mod tests {
     fn workloop_hash() {
         assert!(wl_slot_hash(0x1234) < kWlHash as u32);
         assert_eq!(wl_slot_hash(42), wl_slot_hash(42));
+    }
+
+    #[test]
+    fn workloop_discovery_requires_a_matching_unlock() {
+        let mut q = Kq::ZERO;
+        q.owner = 0x3603;
+        q.discover_owner(8, 0);
+        assert_eq!(q.owner, 0x3603); // no inferred release for an explicit owner
+        q.discover_owner(8, 0x3601);
+        q.discover_owner(16, 0);
+        assert_eq!((q.owner, q.owner_addr), (0x3603, 8));
+        q.discover_owner(8, 0x7402);
+        assert_eq!(q.owner, 0x7403);
+        q.discover_owner(8, 3); // libdispatch flags only
+        assert_eq!((q.owner, q.owner_addr), (0, 0));
+        q.servicing = true;
+        q.servicer = 0x7403;
+        q.discover_owner(8, 0x7400);
+        assert_eq!((q.owner, q.owner_addr), (0, 0));
+    }
+
+    #[test]
+    fn workloop_pending_thread_request_survives_sync_unlock_without_a_poke() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        // SAFETY: anonymous guest-range hint without MAP_FIXED, used only in this child.
+        let page = unsafe {
+            libc::mmap(
+                0x8a8000000usize as *mut _,
+                16384,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
+                -1,
+                0,
+            )
+        };
+        let addr = page as u64;
+        assert!(crate::vm::range_in_guest(addr, 16384));
+        let store_state = |state: u64| {
+            // SAFETY: aligned word in the test page above, no concurrent accesses.
+            unsafe { ptr::write_volatile(page.cast::<u64>(), state) }
+        };
+        let mask = 1u64 << 40;
+        let request = Kev {
+            ident: 0x4880,
+            filter: EVFILT_WORKLOOP,
+            flags: EV_ADD | EV_ENABLE,
+            fflags: 0x191,
+            qos: 2303,
+            ext: [0, addr, mask, mask],
+            ..Kev::ZERO
+        };
+        {
+            kev_hold!();
+            let id = find_workloop(request.ident, true);
+            store_state(mask | 0x3601);
+            assert_eq!(apply_workloop(id, &request), 0);
+            assert_eq!(kqp(id).owner, 0x3603);
+            assert!(!kqp(id).requested);
+            assert!(wl_watchdog_locked());
+            assert_eq!(st().wl_stall[id as usize], 0);
+            store_state(mask | 0x7403); // another thread took the drain
+            assert!(!wl_unowned(id));
+            store_state(0); // request failed its debounce check
+            assert!(!wl_unowned(id));
+            store_state(mask | 1);
+            assert!(wl_watchdog_locked());
+            assert_eq!(st().wl_stall[id as usize], 1);
+            assert_eq!(kqp(id).owner, 0);
+        }
+        // Simulate a worker arriving after the normal watchdog retry.
+        let mut buf = [0u64; 1 + 16 * 9];
+        let mut left = 0;
+        let list = buf.as_mut_ptr() as u64 + 8;
+        assert_eq!(workloop_collect(request.ident, 0, 0, list, 0, 0, &mut left, false, 0x7403), 1);
+        assert_eq!(load(list, 374).ident, request.ident);
+        assert_eq!(workloop_collect(request.ident, 0, 0, list, 0, 0, &mut left, true, 0x7403), 0);
+        // SAFETY: this isolated test does not use the queue or page again.
+        assert_eq!(unsafe { libc::munmap(page, 16384) }, 0);
     }
 
     #[test]
