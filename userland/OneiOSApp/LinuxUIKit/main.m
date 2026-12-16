@@ -41,6 +41,7 @@ static NSString *const kOneiOSControlSockFile = @"control.sock";
 static NSString *const kOneiOSReturnReqFile = @"return.request";
 static NSString *const kOneiOSImportWifiReqFile = @"import_wifi.request";
 static NSString *const kOneiOSImportWifiRespFile = @"import_wifi.response.json";
+static NSString *const kOneiOSPrivacyDisplayReqFile = @"privacy_display.request";
 static NSString *const kOneiOSRecentLogFile = @"recent.log";
 
 /* Exact path, keys, and Darwin notification read by userland/ultra-island/UltraIslandTweak.m */
@@ -376,6 +377,42 @@ static NSString *oneios_trigger_import_wifi(void) {
                                       fileErr ?: @"no active OneiOS session"];
 }
 
+static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *level, NSString *requestID) {
+    NSMutableDictionary *request = [@{
+        @"action": @"privacy_display",
+        @"request_id": requestID,
+        @"source": @"org.oneios.ControlCenter",
+        @"version": @1,
+    } mutableCopy];
+    if (enable) request[@"enable"] = enable;
+    if (level) request[@"level"] = level;
+    if (level) {
+        request[@"reason"] = [level boolValue]
+            ? @"user enabled Maximum Privacy from OneiOS app"
+            : @"user disabled Maximum Privacy from OneiOS app";
+    } else {
+        request[@"reason"] = [enable boolValue]
+            ? @"user enabled Privacy Display from OneiOS app"
+            : @"user disabled Privacy Display from OneiOS app";
+    }
+    NSError *jsonError = nil;
+    NSData *payload = [NSJSONSerialization dataWithJSONObject:request options:0 error:&jsonError];
+    if (!payload) {
+        return [NSString stringWithFormat:@"Privacy Display request failed (%@).",
+                                          jsonError.localizedDescription ?: @"JSON error"];
+    }
+    NSString *reqPath = [oneios_active_run_dir() stringByAppendingPathComponent:kOneiOSPrivacyDisplayReqFile];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:reqPath]) {
+        return @"Host has not collected the previous Privacy Display request.";
+    }
+    NSString *fileErr = nil;
+    if (!oneios_atomic_write_data(reqPath, payload, &fileErr)) {
+        return [NSString stringWithFormat:@"Host control bridge unavailable (%@).",
+                                          fileErr ?: @"no active OneiOS session"];
+    }
+    return nil;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Telemetry Store (1s NSTimer polling /private/var/oneios/run/telemetry.json)*/
 /* -------------------------------------------------------------------------- */
@@ -539,6 +576,12 @@ static NSString *oneios_trigger_import_wifi(void) {
     UILabel *_heroFpsValue;
     NSArray<NSArray<NSString *> *> *_bridgeDefs;
     NSString *_actionStatusText;
+    NSString *_privacyRequestID;
+    NSString *_privacyError;
+    BOOL _privacyEnablePending;
+    BOOL _privacyEnableValue;
+    BOOL _privacyLevelPending;
+    BOOL _privacyLevelValue;
 }
 
 - (instancetype)init {
@@ -770,6 +813,7 @@ static NSString *oneios_trigger_import_wifi(void) {
 
 - (void)onTelemetryUpdated {
     [self updateHeaderMetrics];
+    if (_privacyRequestID) [self checkPrivacyReply];
     if (!self.tableView.isDragging && !self.tableView.isDecelerating) {
         [self.tableView reloadData];
     }
@@ -779,7 +823,7 @@ static NSString *oneios_trigger_import_wifi(void) {
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     (void)tableView;
-    return 3;
+    return 4;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -787,7 +831,8 @@ static NSString *oneios_trigger_import_wifi(void) {
     switch (section) {
         case 0: return 7; /* Live Telemetry */
         case 1: return (NSInteger)_bridgeDefs.count; /* Hardware Bridges */
-        case 2: return 2; /* Session Actions */
+        case 2: return 2; /* Display */
+        case 3: return 2; /* Session Actions */
         default: return 0;
     }
 }
@@ -797,16 +842,16 @@ static NSString *oneios_trigger_import_wifi(void) {
     switch (section) {
         case 0: return @"Live Telemetry";
         case 1: return @"Hardware Bridges";
-        case 2: return @"Session Actions";
+        case 2: return @"Display";
+        case 3: return @"Session Actions";
         default: return nil;
     }
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
-    if (section == 2) {
-        return _actionStatusText;
-    }
+    if (section == 2) return _privacyError ?: @"S26 Ultra panel privacy control.";
+    if (section == 3) return _actionStatusText;
     return nil;
 }
 
@@ -971,7 +1016,80 @@ static NSString *oneios_trigger_import_wifi(void) {
         return cell;
     }
 
-    /* Section 2: Session Actions */
+    if (indexPath.section == 2) {
+        NSDictionary *privacy = as_dict(snap[@"privacy_display"]);
+        BOOL available = connected && privacy != nil && [as_number(privacy[@"available"]) boolValue];
+        BOOL enabled = _privacyEnablePending ? _privacyEnableValue
+                                             : (available && [as_number(privacy[@"enabled"]) boolValue]);
+        BOOL maximum = _privacyLevelPending ? _privacyLevelValue
+                                            : (available && [as_number(privacy[@"level"]) integerValue] != 0);
+        if (indexPath.row == 0) {
+            static NSString *const kPrivacyEnableId = @"PrivacyEnableCell";
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kPrivacyEnableId];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:kPrivacyEnableId];
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+                cell.textLabel.font = oneios_font(UIFontTextStyleBody);
+                cell.textLabel.adjustsFontForContentSizeCategory = YES;
+                cell.detailTextLabel.font = oneios_font(UIFontTextStyleSubheadline);
+                cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+                UISwitch *toggle = [[UISwitch alloc] init];
+                toggle.accessibilityLabel = @"Privacy Display";
+                [toggle addTarget:self action:@selector(onPrivacyEnableChanged:) forControlEvents:UIControlEventValueChanged];
+                cell.accessoryView = toggle;
+            }
+            UISwitch *toggle = (UISwitch *)cell.accessoryView;
+            cell.textLabel.text = @"Privacy Display";
+            cell.imageView.image = oneios_symbol(@"eye.slash.fill", UIImageSymbolScaleMedium);
+            cell.imageView.tintColor = UIColor.systemIndigoColor;
+            if (!connected) {
+                cell.detailTextLabel.text = @"Waiting for host";
+                cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+            } else if (!available) {
+                cell.detailTextLabel.text = @"Unavailable";
+                cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+            } else {
+                cell.detailTextLabel.text = enabled ? @"On" : @"Off";
+                cell.detailTextLabel.textColor = enabled ? UIColor.systemIndigoColor : UIColor.secondaryLabelColor;
+            }
+            toggle.on = enabled;
+            toggle.enabled = available && !_privacyRequestID;
+            return cell;
+        }
+        static NSString *const kPrivacyLevelId = @"PrivacyMaximumCell";
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kPrivacyLevelId];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:kPrivacyLevelId];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.font = oneios_font(UIFontTextStyleBody);
+            cell.textLabel.adjustsFontForContentSizeCategory = YES;
+            cell.detailTextLabel.font = oneios_font(UIFontTextStyleSubheadline);
+            cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+            UISwitch *toggle = [[UISwitch alloc] init];
+            toggle.accessibilityLabel = @"Maximum Privacy";
+            [toggle addTarget:self action:@selector(onPrivacyMaximumChanged:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+        }
+        UISwitch *toggle = (UISwitch *)cell.accessoryView;
+        cell.textLabel.text = @"Maximum Privacy";
+        cell.imageView.image = oneios_symbol(@"eye.fill", UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = UIColor.systemPurpleColor;
+        if (!connected) {
+            cell.detailTextLabel.text = @"Waiting for host";
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else if (!available) {
+            cell.detailTextLabel.text = @"Unavailable";
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else {
+            cell.detailTextLabel.text = maximum ? @"On" : @"Off";
+            cell.detailTextLabel.textColor = maximum ? UIColor.systemPurpleColor : UIColor.secondaryLabelColor;
+        }
+        toggle.on = maximum;
+        toggle.enabled = available && !_privacyRequestID;
+        return cell;
+    }
+
+    /* Section 3: Session Actions */
     static NSString *const kActionId = @"ActionCell";
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kActionId];
     if (!cell) {
@@ -995,7 +1113,7 @@ static NSString *oneios_trigger_import_wifi(void) {
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView;
-    if (indexPath.section == 2) return 50.0;
+    if (indexPath.section == 2 || indexPath.section == 3) return 50.0;
     return UITableViewAutomaticDimension;
 }
 
@@ -1003,7 +1121,7 @@ static NSString *oneios_trigger_import_wifi(void) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section != 2) return;
+    if (indexPath.section != 3) return;
     if (indexPath.row == 0) {
         [self promptReturnToOneUI];
     } else if (indexPath.row == 1) {
@@ -1013,8 +1131,113 @@ static NSString *oneios_trigger_import_wifi(void) {
 
 - (void)updateActionFooter:(NSString *)msg {
     _actionStatusText = msg ?: @"";
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:3]
                   withRowAnimation:UITableViewRowAnimationNone];
+}
+
+- (void)updateVisiblePrivacyCells {
+    NSDictionary *snap = [OneiOSTelemetryStore sharedStore].snapshot;
+    BOOL connected = [OneiOSTelemetryStore sharedStore].hostConnected && snap != nil;
+    NSDictionary *privacy = as_dict(snap[@"privacy_display"]);
+    BOOL available = connected && privacy != nil && [as_number(privacy[@"available"]) boolValue];
+    BOOL enabled = _privacyEnablePending ? _privacyEnableValue
+                                         : (available && [as_number(privacy[@"enabled"]) boolValue]);
+    BOOL maximum = _privacyLevelPending ? _privacyLevelValue
+                                        : (available && [as_number(privacy[@"level"]) integerValue] != 0);
+
+    UITableViewCell *enableCell = [self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:2]];
+    if (enableCell) {
+        UISwitch *toggle = (UISwitch *)enableCell.accessoryView;
+        toggle.on = enabled;
+        toggle.enabled = available && !_privacyRequestID;
+        if (!connected) {
+            enableCell.detailTextLabel.text = @"Waiting for host";
+            enableCell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else if (!available) {
+            enableCell.detailTextLabel.text = @"Unavailable";
+            enableCell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else {
+            enableCell.detailTextLabel.text = enabled ? @"On" : @"Off";
+            enableCell.detailTextLabel.textColor = enabled ? UIColor.systemIndigoColor : UIColor.secondaryLabelColor;
+        }
+    }
+
+    UITableViewCell *levelCell = [self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:2]];
+    if (levelCell) {
+        UISwitch *toggle = (UISwitch *)levelCell.accessoryView;
+        toggle.on = maximum;
+        toggle.enabled = available && !_privacyRequestID;
+        if (!connected) {
+            levelCell.detailTextLabel.text = @"Waiting for host";
+            levelCell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else if (!available) {
+            levelCell.detailTextLabel.text = @"Unavailable";
+            levelCell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else {
+            levelCell.detailTextLabel.text = maximum ? @"On" : @"Off";
+            levelCell.detailTextLabel.textColor = maximum ? UIColor.systemPurpleColor : UIColor.secondaryLabelColor;
+        }
+    }
+}
+
+- (void)finishPrivacyRequest:(NSString *)requestID error:(NSString *)error {
+    if (![_privacyRequestID isEqualToString:requestID]) return;
+    _privacyRequestID = nil;
+    _privacyEnablePending = NO;
+    _privacyLevelPending = NO;
+    _privacyError = error;
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+    [[OneiOSTelemetryStore sharedStore] refreshNow];
+}
+
+// Reuse the telemetry tick while a request is outstanding. A previous reply can
+// remain on disk even after the next request has been delivered.
+- (void)checkPrivacyReply {
+    NSString *requestID = _privacyRequestID;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *path = [oneios_active_run_dir() stringByAppendingPathComponent:@"privacy_display.response.json"];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data.length) return;
+        NSDictionary *reply = as_dict([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]);
+        if (![requestID isEqualToString:as_string(reply[@"request_id"])]) return;
+        NSString *error = [as_number(reply[@"ok"]) boolValue] ? nil :
+            (as_string(reply[@"message"]) ?: @"Privacy Display update failed.");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self finishPrivacyRequest:requestID error:error];
+        });
+    });
+}
+
+- (void)sendPrivacyRequestWithEnable:(NSNumber *)enable level:(NSNumber *)level {
+    if (_privacyRequestID) return;
+    NSString *requestID = NSUUID.UUID.UUIDString;
+    _privacyRequestID = requestID;
+    _privacyError = nil;
+    _privacyEnablePending = enable != nil;
+    _privacyEnableValue = enable.boolValue;
+    _privacyLevelPending = level != nil;
+    _privacyLevelValue = level.boolValue;
+    [self updateVisiblePrivacyCells];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *error = oneios_trigger_privacy_display(enable, level, requestID);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (error) {
+                [self finishPrivacyRequest:requestID error:error];
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                [self finishPrivacyRequest:requestID error:@"Host did not confirm the Privacy Display update."];
+            });
+        });
+    });
+}
+
+- (void)onPrivacyEnableChanged:(UISwitch *)sender {
+    [self sendPrivacyRequestWithEnable:@(sender.on) level:nil];
+}
+
+- (void)onPrivacyMaximumChanged:(UISwitch *)sender {
+    [self sendPrivacyRequestWithEnable:nil level:@(sender.on ? 1 : 0)];
 }
 
 - (void)promptReturnToOneUI {

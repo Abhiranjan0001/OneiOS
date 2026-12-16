@@ -11,7 +11,7 @@ commit, followed by the numbered runtime patches, then the userland patches.
 | Component | Upstream base | iDroid | Runtime | Userland | Total |
 | --- | --- | ---: | ---: | ---: | ---: |
 | [Reims](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817) | `35ae0d81` | 35 | 21 | 3 | 59 |
-| [Metal2Vulkan](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec) | `13d88d6e` | 47 | 26 | 5 | 78 |
+| [Metal2Vulkan](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec) | `13d88d6e` | 47 | 27 | 5 | 79 |
 | [Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa/-/commit/fe24cbaefe403aad62f8f4705612a68cbf68cc9a) | `fe24cbae` | 1 | 11 | 0 | 12 |
 | [libadrenotools](https://github.com/bylaws/libadrenotools/commit/8fae8ce254dfc1344527e05301e43f37dea2df80) | `8fae8ce2` | 0 | 0 | 0 | 0 |
 
@@ -64,6 +64,11 @@ skips inactive XR math for fixed texture slots with constexpr fragment samplers.
 It preserves derivatives by keeping the sample outside the branch. The Android
 library and compiler built from tree `1257ef51` with cache semantics 2479.
 The targeted host tests passed 90 cases. Three macOS compiler checks were skipped.
+
+[OneiOS Metal2Vulkan 0026](../../runtime/ikernel-gpuhost/patches/metal2vulkan/0026-lower-undefined-arena-pointer-phi-inputs.patch)
+lowers undefined or poison threadgroup arena pointer phi operands to offset zero, keeping the
+private-arena null rule. This is the MPS `cnnConvArray` lowering refusal seen in
+`PhotosPosterProvider`.
 
 [Turnip 0011](../../runtime/ikernel-gpuhost/patches/mesa/0011-turnip-block-emulated-timeline-wait-any.patch)
 blocks on the first emulated timeline for up to 1 ms between checks of the
