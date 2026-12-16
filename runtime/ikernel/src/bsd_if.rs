@@ -11,6 +11,7 @@ use core::mem::{size_of, zeroed};
 use core::ptr::{addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::baseband::PdpAddress;
 use crate::bsd_sysctl::read_blob;
 use crate::commpage;
 use crate::darwin as d;
@@ -575,6 +576,40 @@ fn net_interfaces() -> NetInterfaces {
     interface_snapshot(false)
 }
 
+// Darwin puts the IPv4 sockaddr at offset 16 in both ifreq (delete) and in_aliasreq (add).
+// The latter carries the netmask after the destination address. Ignore other address families.
+fn pdp_update(cmd: u32, request: &[u8]) -> Option<(u32, Option<u32>)> {
+    let inet = |offset: usize| {
+        let sa = request.get(offset..offset + 16)?;
+        (sa[..2] == [16, 2]).then(|| u32::from_ne_bytes(sa[4..8].try_into().unwrap()))
+    };
+    let addr = inet(16)?;
+    if addr == 0 {
+        return None;
+    }
+    match cmd {
+        SIOCAIFADDR => Some((addr, Some(inet(48)?))),
+        SIOCDIFADDR => Some((addr, None)),
+        _ => None,
+    }
+}
+
+// Unit 0 is bound to mux 8. A host-selected rmnet or CLAT link can belong to a different SIM.
+// Construct the entire interface afresh to avoid inheriting that link's mask, MTU or gateway.
+const PDP_DEVICE: &[u8] = b"rmnet_data7";
+fn guest_pdp(addr: u32, mask: u32, primary_ip: u32, mtu: Option<u32>) -> NetIfInfo {
+    let mut info = NetIfInfo {
+        addr,
+        mask,
+        mtu: mtu.unwrap_or(1500),
+        mac: [0; 6],
+        has_default: primary_ip == addr,
+        ..NetIfInfo::default()
+    };
+    copy_linux_name(&mut info.linux_name, PDP_DEVICE);
+    info
+}
+
 // Only interface enumeration and address-specific ioctls need all aliases.
 // Normal route and data lookups keep their allocation-free address selection.
 fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
@@ -582,6 +617,7 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
     let dest = htonl(0xc0000201);
     let primary_ip = ipv4_source(dest);
     let hint = read_uplink_hint();
+    let pdp = crate::baseband::pdp_address();
 
     let mut primary_non_cell: Option<NetIfInfo> = None;
     let mut wifi_ipv6_ll: Option<([u8; 16], [u8; 16])> = None; // (linux_name, fe80:: addr)
@@ -678,6 +714,8 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
                         out.wifi = info;
                         wifi_found = true;
                     }
+                } else if pdp != PdpAddress::Host && is_cell_linux_name(name) {
+                    continue;
                 } else if is_cell_linux_name(name) && up {
                     let clat = name.starts_with(b"v4-");
                     let better = !cell_found || addr == primary_ip || (clat && !cell_is_clat);
@@ -762,8 +800,11 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
         out.wifi_meta = hint.wifi_meta;
     }
 
-    // Fill gateway & default-route status for Cellular (pdp_ip0).
-    if cell_found {
+    // network-v4 and uplink.state describe host-owned addresses only.
+    if let PdpAddress::Guest { addr, mask } = pdp {
+        out.cell = guest_pdp(addr, mask, primary_ip, read_sysfs_mtu(PDP_DEVICE));
+        cell_found = true;
+    } else if cell_found {
         if let Some((mask, gw, has_def)) = read_network_v4_entry(out.cell.addr) {
             if mask != 0 {
                 out.cell.mask = mask;
@@ -1983,8 +2024,8 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             };
             true
         }
-        // The host already owns protocol attachment, address assignment, ND6 flushes, and autoconfiguration.
-        // Acknowledge configd / IPConfiguration setup & teardown requests only for our known interfaces.
+        // Acknowledge host-owned setup and teardown. For the native S25 Ultra session only,
+        // retain the guest's own pdp_ip0 address even when the host link has no IPv4 address.
         SIOCSIFFLAGS
         | SIOCDIFADDR
         | SIOCAIFADDR
@@ -2008,6 +2049,11 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             let len = ((cmd >> 16) & 0x1fff) as usize;
             let mut request = [0u8; 288];
             *out = if len <= request.len() && copy_in(request.as_mut_ptr().cast(), arg, len) {
+                if cell && matches!(cmd, SIOCAIFADDR | SIOCDIFADDR) {
+                    if let Some((addr, mask)) = pdp_update(cmd, &request[..len]) {
+                        crate::baseband::update_pdp_address(addr, mask);
+                    }
+                }
                 Sys::ok(0)
             } else {
                 Sys::fail(d::EFAULT_)
@@ -2403,6 +2449,39 @@ mod tests {
         assert_eq!(cell.cell_flags(), 0x8051);
         assert_eq!(NetIfInfo::default().cell_flags(), 0x8010);
         assert_eq!(IFM_IEEE80211_AUTO, 0x80);
+    }
+
+    #[test]
+    fn cellular_guest_add_and_delete_use_the_requested_ipv4_address() {
+        let addr = htonl(0x0a2a0005);
+        let mask = htonl(0xfffffffc);
+        let mut req = [0u8; 64];
+        req[..7].copy_from_slice(b"pdp_ip0");
+        put_sin(&mut req[16..], addr);
+        put_sin(&mut req[48..], mask);
+        assert_eq!(pdp_update(SIOCAIFADDR, &req), Some((addr, Some(mask))));
+        assert_eq!(pdp_update(SIOCAIFADDR, &req[..32]), None);
+        assert_eq!(pdp_update(SIOCDIFADDR, &req[..32]), Some((addr, None)));
+        req[17] = 30;
+        assert_eq!(pdp_update(SIOCDIFADDR, &req[..32]), None);
+        assert_eq!(pdp_update(SIOCAIFADDR, &req), None);
+        put_sin(&mut req[16..], 0);
+        assert_eq!(pdp_update(SIOCDIFADDR, &req[..32]), None);
+        assert_eq!(pdp_update(SIOCAIFADDR, &req), None);
+    }
+
+    #[test]
+    fn guest_pdp_unit_zero_has_its_own_link_and_no_foreign_route() {
+        let addr = htonl(0x0a2a0005);
+        let mask = htonl(0xfffffffc);
+        let info = guest_pdp(addr, mask, htonl(0x0a000001), None);
+        assert_eq!(crate::global::cbuf(&info.linux_name).to_bytes(), b"rmnet_data7");
+        assert_eq!((info.addr, info.mask, info.gateway, info.mtu), (addr, mask, 0, 1500));
+        assert_eq!(info.cell_flags(), 0x8051);
+        assert!(!info.has_default);
+        let primary = guest_pdp(addr, mask, addr, Some(1420));
+        assert!(primary.has_default);
+        assert_eq!(primary.mtu, 1420);
     }
 
     #[test]

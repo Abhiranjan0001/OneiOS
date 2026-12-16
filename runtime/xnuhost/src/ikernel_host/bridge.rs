@@ -77,6 +77,7 @@ pub struct Paths {
     pub baseband_socket: String,
     /// Opt-in gate for Boot #19 A/B validation (`native-cellular=1` / `ONEIOS_IKERNEL_BASEBAND=1`)
     pub baseband_enabled: bool,
+    pub s25_pdn: bool,
     /// Use simulated QRTR/QMUX endpoint (`ONEIOS_BASEBAND_SIM=1`, host tests)
     pub baseband_sim: bool,
     /// Host-served VideoToolbox paravirtualization codec socket (`<scratch>/codec.sock`, empty to disable)
@@ -133,6 +134,7 @@ impl Default for Paths {
             gnss_socket: String::new(),
             baseband_socket: String::new(),
             baseband_enabled: false,
+            s25_pdn: false,
             baseband_sim: false,
             codec_socket: String::new(),
             carplay_enabled: false,
@@ -203,6 +205,10 @@ fn environmental_sensor_mask(has: impl Fn(SensorKind) -> bool) -> u8 {
 }
 
 impl Bridge {
+    pub(super) fn s25_pdn(&self) -> bool {
+        self.paths.s25_pdn
+    }
+
     pub(super) fn is_s24_ultra(&self) -> bool {
         self.paths.s24_ultra
     }
@@ -398,8 +404,11 @@ impl Bridge {
             *self.gnss.lock().unwrap_or_else(|e| e.into_inner()) = GnssServer::start(self.paths.gnss_socket.clone());
         }
         if self.paths.baseband_enabled && !self.paths.baseband_socket.is_empty() {
-            *self.baseband.lock().unwrap_or_else(|e| e.into_inner()) =
-                BasebandServer::start(self.paths.baseband_socket.clone(), self.paths.baseband_sim);
+            *self.baseband.lock().unwrap_or_else(|e| e.into_inner()) = BasebandServer::start_configured(
+                self.paths.baseband_socket.clone(),
+                self.paths.baseband_sim,
+                self.paths.s25_pdn.then(|| self.paths.scratch.clone()),
+            );
         }
         if !self.paths.codec_socket.is_empty() && !self.paths.bin.is_empty() {
             let helper = format!("{}/oneios-encoder", self.paths.bin);

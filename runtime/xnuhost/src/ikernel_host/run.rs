@@ -269,6 +269,10 @@ fn baseband_enabled(config: &Config, env_requested: bool) -> bool {
         && (config.native_cellular_request() == Some(true) || env_requested)
 }
 
+fn s25_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled: bool, simulated: bool) -> bool {
+    enabled && !simulated && profile == "galaxy-s25-ultra" && crate::session::native_cellular_host(profile, facts)
+}
+
 fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
     let enabled = |key| {
         config
@@ -390,6 +394,19 @@ pub fn main(config: &Config) -> i32 {
     } else {
         String::new()
     };
+    let baseband_enabled = baseband_enabled(config, std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1"));
+    let baseband_sim = std::env::var("ONEIOS_BASEBAND_SIM").is_ok_and(|v| v == "1");
+    // Recheck the physical phone. A forced profile, saved property dump or
+    // inherited environment variable cannot enable cellular changes on the S24.
+    let s25_pdn = cfg!(target_os = "android")
+        && baseband_enabled
+        && !baseband_sim
+        && config.wifi != crate::config::Wifi::Cell
+        && !std::env::var("ONEIOS_S25_PDN").is_ok_and(|v| v == "0")
+        && config.host.as_ref().is_some_and(|host| {
+            host_read("", "")
+                .is_ok_and(|physical| s25_pdn_allowed(host.0.name, &physical, baseband_enabled, baseband_sim))
+        });
     let paths = Paths {
         bin: format!("{}/bin", config.runtime),
         scratch: s.scratch.clone(),
@@ -409,8 +426,9 @@ pub fn main(config: &Config) -> i32 {
         brightness_socket: s.brightness_socket(),
         gnss_socket: s.gnss_socket(),
         baseband_socket: s.baseband_socket(),
-        baseband_enabled: baseband_enabled(config, std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1")),
-        baseband_sim: std::env::var("ONEIOS_BASEBAND_SIM").is_ok_and(|v| v == "1"),
+        baseband_enabled,
+        baseband_sim,
+        s25_pdn,
         codec_socket: s.codec_socket(),
         carplay_enabled: s.carplay || std::env::var("ONEIOS_IKERNEL_CARPLAY").is_ok_and(|v| v == "1"),
         carplay_socket: s.carplay_socket(),
@@ -579,6 +597,7 @@ fn run_children(
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
     swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra());
+    set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
     if bridge.pen_stylus_active() {
@@ -629,6 +648,26 @@ fn run_children(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_pdn_is_exclusive_to_a_matched_native_s25_ultra() {
+        let mut facts = onebridges::hw::HostFacts {
+            model: "SM-S938B".into(),
+            device: "pa3q".into(),
+            soc_model: "SM8750".into(),
+            ..Default::default()
+        };
+        let profile = "galaxy-s25-ultra";
+        assert!(s25_pdn_allowed(profile, &facts, true, false));
+        assert!(!s25_pdn_allowed(profile, &facts, false, false));
+        assert!(!s25_pdn_allowed(profile, &facts, true, true));
+        assert!(!s25_pdn_allowed("galaxy-s24-ultra", &facts, true, false));
+        facts.model = "SM-S928B".into();
+        facts.device = "e3q".into();
+        facts.soc_model = "SM8650".into();
+        assert!(!s25_pdn_allowed(profile, &facts, true, false));
+        assert!(!s25_pdn_allowed("galaxy-s24-ultra", &facts, true, false));
+    }
 
     #[test]
     fn baseband_explicit_disable_wins_over_debug_environment() {

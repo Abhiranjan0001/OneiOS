@@ -785,7 +785,7 @@ fn net_device(slots: &mut Slots, net: &NetConfig, open: onebridges::net::NetOpen
 
 /// Match a physical model, board and chip together. A forced host profile or a
 /// saved property dump must not opt a different phone in to native radio.
-fn native_cellular_host(host: &str, facts: &HostFacts) -> bool {
+pub(crate) fn native_cellular_host(host: &str, facts: &HostFacts) -> bool {
     match host {
         "galaxy-s24-ultra" => {
             facts.model.eq_ignore_ascii_case("SM-S928B")

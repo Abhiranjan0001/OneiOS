@@ -521,6 +521,17 @@ fn send_queue_wakeup(port: u32) -> bool {
 // cause init to power off the modem before it starts the new manager.
 const MANAGER_STOPPED: u64 = 3;
 
+/// How the session maps pdp_ip0. A disabled data link must not fall back to a different SIM's rmnet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PdpAddress {
+    Host,
+    Disabled,
+    Guest { addr: u32, mask: u32 },
+}
+
+// A zero address cannot be added. Reserve one such pair for data-off, distinct from host discovery (0).
+const PDP_DISABLED: u64 = 1 << 32;
+
 #[repr(C)]
 struct SharedState {
     lock: shm::Lock,
@@ -539,6 +550,11 @@ struct SharedState {
     data_enabled: AtomicU32,
     /// Counters mirroring `oneios_baseband_counts[6]`: calls, tx_bytes, tx_frames, rx_frames, rx_bytes, dropped.
     counts: [AtomicU64; 6],
+    // Internal pre-fork state, never serialized onto OBB1. CommCenter and configd can run in distinct processes.
+    s25_pdn: bool,
+    radio_on: AtomicBool,
+    data_slot: AtomicU32,
+    guest_address: AtomicU64,
 }
 
 impl SharedState {
@@ -552,6 +568,10 @@ impl SharedState {
             baseband_state: AtomicU64::new(0),
             power_owner: AtomicU64::new(0),
             data_enabled: AtomicU32::new(1),
+            s25_pdn: false,
+            radio_on: AtomicBool::new(true),
+            data_slot: AtomicU32::new(0),
+            guest_address: AtomicU64::new(0),
             counts: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -560,6 +580,70 @@ impl SharedState {
                 AtomicU64::new(0),
                 AtomicU64::new(0),
             ],
+        }
+    }
+
+    fn pdp_address(&self) -> PdpAddress {
+        if !self.s25_pdn {
+            return PdpAddress::Host;
+        }
+        // Readers see a coherent address, mask and enabled state without a lock on the socket path.
+        match self.guest_address.load(Ordering::Acquire) {
+            0 => PdpAddress::Host,
+            PDP_DISABLED => PdpAddress::Disabled,
+            pair => PdpAddress::Guest { addr: pair as u32, mask: (pair >> 32) as u32 },
+        }
+    }
+
+    // Serialize address replacement and matching deletion with acknowledgements that retire the bearer.
+    fn update_pdp_address(&self, addr: u32, mask: Option<u32>) {
+        if !self.s25_pdn || addr == 0 {
+            return;
+        }
+        let _hold = shm::Hold::new(&self.lock);
+        let current = self.pdp_address();
+        match mask {
+            Some(mask) if current != PdpAddress::Disabled => {
+                self.guest_address.store(u64::from(mask) << 32 | u64::from(addr), Ordering::Release);
+            }
+            None if matches!(current, PdpAddress::Guest { addr: active, .. } if addr == active) => {
+                self.guest_address.store(0, Ordering::Release);
+            }
+            _ => return,
+        }
+        crate::bsd_if::invalidate_socket_interfaces();
+    }
+
+    // Called under self.lock when a radio, data or SIM change retires the existing address.
+    fn reset_pdp_address(&self) {
+        let enabled = self.radio_on.load(Ordering::Relaxed) && self.data_enabled.load(Ordering::Relaxed) != 0;
+        self.guest_address.store(if enabled { 0 } else { PDP_DISABLED }, Ordering::Release);
+        crate::bsd_if::invalidate_socket_interfaces();
+    }
+
+    fn acknowledge_data(&self, enabled: u32, slot: u8) {
+        if !self.s25_pdn {
+            self.data_enabled.store(enabled, Ordering::Release);
+            return;
+        }
+        let _hold = shm::Hold::new(&self.lock);
+        let slot = u32::from(slot);
+        let switched = slot != 0 && self.data_slot.swap(slot, Ordering::Relaxed) != slot;
+        if self.data_enabled.swap(enabled, Ordering::Relaxed) != enabled || switched {
+            self.reset_pdp_address();
+        }
+    }
+
+    fn acknowledge_radio(&self, on: bool) {
+        if on && !self.s25_pdn {
+            return;
+        }
+        let _hold = shm::Hold::new(&self.lock);
+        if !on {
+            self.power_owner.store(0, Ordering::Release);
+        }
+        if self.s25_pdn && self.radio_on.swap(on, Ordering::Relaxed) != on {
+            self.reset_pdp_address();
         }
     }
 }
@@ -888,8 +972,10 @@ fn shared() -> &'static SharedState {
 pub fn init() {
     let p = shm::alloc(size_of::<SharedState>()).cast::<SharedState>();
     if !p.is_null() {
+        let mut state = SharedState::new();
+        state.s25_pdn = std::env::var("ONEIOS_S25_PDN").as_deref() == Ok("1");
         // SAFETY: freshly allocated `shm` block of `size_of::<SharedState>()` bytes.
-        unsafe { p.write(SharedState::new()) };
+        unsafe { p.write(state) };
         SHARED.store(p, Ordering::Release);
     }
 
@@ -927,6 +1013,14 @@ pub fn bootstage() -> u32 {
 /// Current baseband link state (`0` = down, `1` = up).
 pub fn link_up() -> bool {
     shared().link.load(Ordering::Acquire) != OB_BB_LINK_DOWN
+}
+
+pub(crate) fn pdp_address() -> PdpAddress {
+    shared().pdp_address()
+}
+
+pub(crate) fn update_pdp_address(addr: u32, mask: Option<u32>) {
+    shared().update_pdp_address(addr, mask);
 }
 
 /// Snapshot of the six monotonic baseband counters `[calls, tx_bytes, tx_frames, rx_frames, rx_bytes, dropped]`.
@@ -2033,12 +2127,11 @@ fn request_radio_power(on: bool, timeout: Duration) -> Result<bool, i32> {
     }
     match u32::from_le_bytes(raw[8..12].try_into().unwrap()) {
         0 => {
-            let s = shared();
-            let _hold = shm::Hold::new(&s.lock);
-            s.power_owner.store(0, Ordering::Release);
+            shared().acknowledge_radio(false);
             Ok(false)
         }
         1 => {
+            shared().acknowledge_radio(true);
             let id = u32::from_le_bytes(raw[..4].try_into().unwrap());
             let mut st = state_lock();
             if on && st.proxy_power == ProxyPower::Pending(id) {
@@ -2188,6 +2281,9 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
         // OneiOS extension: 0x43 set cellular data (scalars[0]: 0/1, scalars[1]: optional slot 0..2).
         SEL_ONEIOS_SET_CELL_DATA => {
             let enable = in0 != 0;
+            if s.s25_pdn && req.scalars.get(1).is_some_and(|&slot| slot > 2) {
+                return kIOReturnBadArgument;
+            }
             let slot = req.scalars.get(1).copied().and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
             match host_rpc(
                 WIRE_BB_SET_DATA_REQ,
@@ -2206,7 +2302,7 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
                     if st != 0 {
                         return kIOReturnBadArgument;
                     }
-                    s.data_enabled.store(actual, Ordering::Release);
+                    s.acknowledge_data(actual, slot);
                     if let Some(slot) = resp.scalars.first_mut() {
                         *slot = u64::from(actual);
                     }
@@ -2922,6 +3018,44 @@ mod tests {
         s.manager_state.store(MANAGER_STOPPED, Ordering::Release);
         shm::init();
         ipc::init(1);
+    }
+
+    #[test]
+    fn guest_pdp_replacement_and_bearer_lifetime_are_session_scoped() {
+        let mut s = SharedState::new();
+        s.update_pdp_address(1, Some(2));
+        s.acknowledge_data(0, 1);
+        assert_eq!(s.pdp_address(), PdpAddress::Host);
+
+        s.s25_pdn = true;
+        s.acknowledge_data(1, 1);
+        s.update_pdp_address(1, Some(2));
+        s.update_pdp_address(3, Some(4));
+        s.update_pdp_address(1, None);
+        s.acknowledge_data(1, 0); // no new slot
+        s.acknowledge_data(1, 1); // same slot
+        assert_eq!(s.pdp_address(), PdpAddress::Guest { addr: 3, mask: 4 });
+        s.update_pdp_address(3, None);
+        assert_eq!(s.pdp_address(), PdpAddress::Host);
+
+        s.update_pdp_address(1, Some(2));
+        s.acknowledge_data(1, 2);
+        assert_eq!(s.pdp_address(), PdpAddress::Host);
+        s.update_pdp_address(1, Some(2));
+        s.acknowledge_data(0, 0);
+        s.update_pdp_address(3, Some(4));
+        assert_eq!(s.pdp_address(), PdpAddress::Disabled);
+        s.acknowledge_data(1, 0);
+        assert_eq!(s.pdp_address(), PdpAddress::Host);
+        s.update_pdp_address(1, Some(2));
+        s.acknowledge_radio(false);
+        s.update_pdp_address(3, Some(4));
+        assert_eq!(s.pdp_address(), PdpAddress::Disabled);
+        s.acknowledge_data(0, 0);
+        s.acknowledge_radio(true);
+        assert_eq!(s.pdp_address(), PdpAddress::Disabled);
+        s.acknowledge_data(1, 0);
+        assert_eq!(s.pdp_address(), PdpAddress::Host);
     }
 
     #[test]

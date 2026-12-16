@@ -11,6 +11,7 @@
 #                                  the Android xnuhost and test image are the Mac's and are never remade there)
 # The suite, one line each at the end (pass, FAIL or skipped). The runtime is the Rust workspace runtime/Cargo.toml
 # (runtime/RUST.md):
+#   pdn       simulated QMUX handoff and isolated network ownership and rollback tests
 #   workspace cargo test --workspace --locked: every crate's tests (xh-core, the loader, xnuhost with drm2kgsl and its
 #             stand-in KGSL scenarios when external/virglrenderer is there (the memory ones need /dev/udmabuf), the display
 #             helper, the bridges (the binder tests on a binderfs in a user namespace: they say "skipped" when the kernel
@@ -94,6 +95,7 @@ suite() {
   if [ "${PREBUILT:-0}:${RETURN_CHORD_ON_HOST:-0}" != 1:1 ]; then
     part return-chord sh runtime/tests/return-chord.sh
   fi
+  part pdn sh runtime/tests/pdn.sh
   part workspace sh -c 'cd runtime && cargo test --workspace --locked'
   # Both linters run and both report: a format diff must not hide the clippy errors of every crate, and --keep-going
   # carries clippy past the first crate that fails (a failed base crate still stops its dependents).

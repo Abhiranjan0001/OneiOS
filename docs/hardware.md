@@ -5931,7 +5931,16 @@ On iKernel, `session-mode=takeover` alone leaves the modem bridge off. The
 On iPhone18,2 24B156, a missing socket now also gates the
 [radio manager job](userland.md#native-cellular-call-services). This addresses
 the repeated missing-driver failure reported in [#319](https://github.com/akshaynexus/OneiOS/issues/319).
-The separate 24A446 BBUpdater transport error and S25 Ultra registration remain unverified.
+The separate 24A446 BBUpdater transport error remains unverified.
+
+### S25 Ultra data handoff
+
+The [native packet data fallback](cellular.md#s25-ultra-native-packet-data)
+is restricted to a matched SM-S938, pa3q and SM8750. Each session owns its
+network changes and preserves pre-existing Android routes, rules, addresses
+and link settings. The contributor reported Safari over cellular on an earlier
+build. The revised cleanup and Android connectivity after return still need
+an S25 Ultra test. The S24 Ultra keeps its existing modem path.
 
 ### S26 Ultra baseband experiment
 

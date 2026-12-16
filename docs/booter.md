@@ -3150,6 +3150,13 @@ releases its clients without repeating the NAS startup request on reopen. Power-
 releases the watcher. A rejected power request returns `-EAGAIN` without changing
 the power preference. See the [Boot 37 QMUX lifetime analysis](port-handoff/qmux-lifetime.md).
 
+For [S25 Ultra packet data](cellular.md#s25-ultra-native-packet-data), xnuhost
+checks the live board and the selected host profile before passing
+`ONEIOS_S25_PDN=1` to iKernel. All other launches receive zero. The two
+guest proxies share the backend session's bearer. Data and radio requests
+use the same worker queue as channel operations. The baseband server joins
+the worker and releases the bearer before the network manager stops.
+
 ### S26 Ultra baseband descriptor
 
 The SM-S948B experiment publishes the guest baseband descriptor only after the native cellular worker starts and the existing eligibility checks pass. It uses the scalar descriptor variant, without importing device-tree links or opaque firmware configuration. See [cellular.md](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra).
