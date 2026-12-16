@@ -1417,6 +1417,7 @@ mod tests {
                 "0008-bound-ir3-indirect-loop-expansion.patch",
                 "0009-turnip-grow-private-scratch-safely.patch",
                 "0010-turnip-release-partial-cache-probes.patch",
+                "0011-turnip-block-emulated-timeline-wait-any.patch",
             ]
         );
         for (patch, marker) in patches.iter().zip([
@@ -1430,6 +1431,7 @@ mod tests {
             "compiler->nir_options.max_force_unroll_cost = 2048",
             "tu_bo_init_new(dev, NULL, &bo",
             "vk_pipeline_cache_object_unref(&builder->device->vk, &shader->base)",
+            "vk_sync_type_is_vk_sync_timeline(waits[0].sync->type)",
         ]) {
             let body = fs::read_to_string(patch).unwrap();
             assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());
