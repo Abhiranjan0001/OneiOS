@@ -5,10 +5,39 @@
 - **Storage.** Update `bin/ikernel` and `bin/oneios-tool` together for
   [native storage reporting](native-runtime.md#native-iphone-storage-reporting).
   The [OneOS editor](https://github.com/akshaynexus/OneOS/commit/b8792adb39c83c361e51719f2b04c5ebc84541c1)
-  and [CLI](building.md#native-ios-storage) share automatic and
-  custom totals on the default 24B156 iPhone root. No image rebuild is needed.
+  and [CLI](https://github.com/akshaynexus/OneiOS/commit/4dd054da14753cee6e528ddd2e3adb939ceb01de)
+  share [automatic and custom totals](building.md#native-ios-storage)
+  on the default 24B156 iPhone root. No image rebuild is needed.
   The v3 record splits auxiliary volume usage. iKernel exposes the containing
-  disk and answers read-only directory size requests on copy-backed storage.
+  disk and answers [read-only directory size requests](https://github.com/akshaynexus/OneiOS/commit/313154ce2a1b6e6b1f268f0088772a4da6b3a9a9) on copy-backed storage.
+- **Accounts and input.** [Firmware preparation v27](https://github.com/akshaynexus/OneiOS/commit/8692df488638ac4e0a75f75dc0eab66a1482af86) retains the v24
+  [stock App Store and Music dependencies](userland.md#native-app-store-and-music-service-audit)
+  and their download and subscription wakeups. It also restores the Screen Time
+  dependency `dmd` on demand. It restores the previous native H2 policy after
+  repeated immediate exits on the S24 Ultra. Native process queries now return
+  the [executable UUID](native-runtime.md#executable-uuids-in-native-process-queries).
+  The matching host and Android tools support `phone inject text --check` and a
+  hidden terminal prompt for [`phone inject text`](https://github.com/akshaynexus/OneiOS/commit/a2fd0a1ff13c43d893d7bed82538f5aebb5c99e4).
+- **Software Update.** The native iPhone policy restores Apple's update service
+  on demand. The phone tool preserves the Automatic Updates setting. The
+  supported native firmware remains 24B156.
+- **S24 Ultra validation.** On 24B156, the account sheet opened on v22 and
+  keyboard preflight passed. On v24 the service migration and executable UUIDs
+  were verified. Software Update saw 21.39 GB free. On v25 the
+  [guest passcode state](native-runtime.md#native-iphone-passcode-state)
+  changed to no passcode and Screen Time reached `dmd`. The storage service
+  returned a 48.76 GB total and nonzero app sizes. The owner confirmed the
+  passcode prompt was gone. On v26 the owner confirmed the catalog loaded
+  and SAPD recorded eight successes. On v27, [Software Update](native-runtime.md#native-iphone-software-update)
+  completed the 27.3 download. Installation preparation failed when the
+  updater could not find `EmbeddedDeviceTypeRoot`. After the [iKernel fix](https://github.com/akshaynexus/OneiOS/commit/79709311ad52a6ce88206f6d5e98f53ae10e3f43),
+  the retry resolved the boot disk in under a millisecond. The next
+  media scan failed and the phone stayed on 24B156. Apple Account
+  verification and protected playback remain unverified.
+- **APFS metadata.** The [follow-up](https://github.com/akshaynexus/OneiOS/commit/8cb35f176e042fdfbbbdcf09004e61b9761f4e44)
+  supplies the physical store hint, container superclass and snapshot leaf
+  flag. Host tests passed with a generated 24B156 registry. Phone validation
+  of this follow-up is pending.
 - **GPU sources.** The reference, guest, package notices and [native GPU build](port-handoff/gpu-patches.md)
   share [iDroid c5efe1f5](https://github.com/tiann/iDroid/commit/c5efe1f58703263a01c37bf9b2a7309d6f10f957).
   The builder follows the [ordered manifests](https://github.com/tiann/iDroid/pull/2130)
