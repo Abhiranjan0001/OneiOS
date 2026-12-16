@@ -310,6 +310,8 @@ static BOOL oneios_replace_method(Class target, const char *selectorName, const 
         snprintf(expected + used, sizeof expected - used, ")");
         os_log(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@: unexpected ABI: the method is \"%s\" (%u args), this build expects %s",
                label, encoding ? encoding : "(none)", method_getNumberOfArguments(method), expected);
+        // Mark attempted so subsequent _dyld_register_func_for_add_image callbacks do not repeat this log.
+        *hookedFlag = YES;
         if (error)
             *error = oneios_appleid_error([NSString stringWithFormat:@"Unexpected %@ ABI", label]);
         return NO;
@@ -1922,14 +1924,24 @@ BOOL oneios_appleid_activate_reverse_push(Class purchaseProtocolHandler, Class u
     os_unfair_lock_lock(&oneios_appleid_lock);
     BOOL ok = YES;
     NSError *first = nil;
-    if (purchaseProtocolHandler) {
-        oneios_try_hook(&ok, &first, object_getClass(purchaseProtocolHandler),
-                        "reversePushSamplingPercentageForTask:", "d", kTaskArgs,
-                        sizeof(kTaskArgs) / sizeof(kTaskArgs[0]),
-                        reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage),
-                        &oneios_original_reverse_push_sampling_percentage,
-                        &oneios_reverse_push_sampling_percentage_hooked,
-                        @"+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]");
+    if (purchaseProtocolHandler && !oneios_reverse_push_sampling_percentage_hooked) {
+        Class meta = object_getClass(purchaseProtocolHandler);
+        Method samplingMethod = class_getInstanceMethod(meta, sel_registerName("reversePushSamplingPercentageForTask:"));
+        char *retType = samplingMethod ? method_copyReturnType(samplingMethod) : NULL;
+        BOOL returnsObject = retType && retType[0] == '@';
+        free(retType);
+        if (returnsObject) {
+            // iPadOS 27.0.1 (24A446) returns an object ("@24@0:8@16") rather than double; keep native and rely on
+            // setReversePushType:/reversePushType below.
+            oneios_reverse_push_sampling_percentage_hooked = YES;
+        } else {
+            oneios_try_hook(&ok, &first, meta, "reversePushSamplingPercentageForTask:", "d", kTaskArgs,
+                            sizeof(kTaskArgs) / sizeof(kTaskArgs[0]),
+                            reinterpret_cast<IMP>(oneios_reverse_push_sampling_percentage),
+                            &oneios_original_reverse_push_sampling_percentage,
+                            &oneios_reverse_push_sampling_percentage_hooked,
+                            @"+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]");
+        }
     }
     if (urlRequestProperties) {
         oneios_try_hook(&ok, &first, urlRequestProperties, "setReversePushType:", "v", kSetterTypeArgs,
