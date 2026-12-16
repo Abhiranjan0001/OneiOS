@@ -1042,6 +1042,30 @@ Do not erase a partial root, an existing `disks/` directory or interrupted `.ike
 to make a check pass. Preserve them and repair the installation or select hosted XNU.
 See [native startup](native-runtime.md#first-switch-and-loader-check) for the proof lines.
 
+#### Native iOS storage
+
+In OneOS select **iOS → On this phone → iOS storage** in iKernel mode.
+Choose automatic sizing or enter a total in whole GiB. The host CLI uses the same setting.
+
+```sh
+oneios-tool phone ikernel storage
+oneios-tool phone ikernel storage --gib 32
+oneios-tool phone ikernel storage --auto
+```
+
+With the default native 24B156 root, change the size in One UI and switch to iOS
+to apply it. Use a larger or smaller total within the displayed range. It includes
+iOS itself and its data. The tool refuses to go below measured use or above
+available shared space after leaving 2 GiB for One UI. Automatic uses that maximum.
+This changes [reported capacity](native-runtime.md#native-iphone-storage-reporting)
+without deleting data or enforcing a physical quota. A live query gives an estimate.
+For a target of 10 GiB free, add 10 to the measured usage and round up, or leave
+Automatic enabled. Check the available amount before a large download. Firmware
+preparation v27 restores the stock update service on demand. The native port
+still targets the 24B156 image. A successful space check does not validate
+in-place installation or boot of a new build. Keep automatic updates off
+during compatibility testing.
+
 **Repair a missing launchd.** With iOS stopped, install the updated runtime and use
 **Repair iKernel** in OneOS or run `oneios-tool phone --serial SERIAL ikernel prepare-v54 --repair`.
 The default root must have a standard 24B156 installation marker and matching build.
@@ -2434,6 +2458,10 @@ with the v27 launchd policy. For an offline copy of a v14 through v26 iPhone roo
 Keep the previous cache, disabled plist and prune stamp together for rollback. For an existing
 takeover root, rebuilding the host CLI and running `phone ikernel sync-v54` also refreshes baseband
 metadata. Staging a new DNS helper requires the matching [guest build](#native-runtime-build-ikernel-and-phone-ikernel).
+
+Use `oneios-tool phone ikernel storage --json` for the [native capacity](#native-ios-storage)
+in bytes. The phone tool measures the stopped root and iKernel reads that record at launch.
+Update both binaries together. The OneOS storage editor calls the same command locally.
 
 Native iPhone takeover calls `oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR`
 automatically for an installed [SAPD kit](sapd.md#native-ikernel). For an offline staging check, use a

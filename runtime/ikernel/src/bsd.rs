@@ -2833,8 +2833,11 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_crossarch_trap => Sys::fail(d::ENOTSUP_),
         B_fsctl | B_ffsctl => {
             // (path or fd, request, data, options): file-system private requests (APFS 'J'
-            // group, ...). Reads answer zeroes: no snapshot, sealed state or device status.
+            // group, ...). Unhandled reads return zeroed status.
             let req = a[1] as u32;
+            if req == bsd_fs::storage::APFSIOC_ENTITLED_RESERVE && bsd_fs::storage::capacity().is_some() {
+                return bsd_fs::storage::reserve_query(num == B_ffsctl, a[0], a[2]);
+            }
             let len = (req >> 16) & 0x1fff;
             ilog!(
                 kMissing,

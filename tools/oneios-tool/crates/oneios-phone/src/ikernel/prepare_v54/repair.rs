@@ -8,22 +8,24 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub(super) fn refuse_live_repair(stage: &Path) -> Result<()> {
+    ensure!(!live(stage)?, "an iOS session is running: return to One UI before repairing iKernel");
+    Ok(())
+}
+
+pub(super) fn live(stage: &Path) -> Result<bool> {
     let path = stage.join("session/xnuhost.pid");
     if optional(&path)?.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     regular(&path)?;
     if let Ok(pid) = fs::read_to_string(path)?.trim().parse::<u32>() {
         match fs::read(format!("/proc/{pid}/cmdline")) {
-            Ok(cmd) => ensure!(
-                !cmd.split(|&b| b == 0).any(|arg| arg.ends_with(b"xnuhost")),
-                "an iOS session is running: return to One UI before repairing iKernel"
-            ),
+            Ok(cmd) => return Ok(cmd.split(|&b| b == 0).any(|arg| arg.ends_with(b"xnuhost"))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e).context("checking whether iOS is running before repair"),
+            Err(e) => return Err(e).context("checking whether iOS is running"),
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(super) fn repair_firmware(

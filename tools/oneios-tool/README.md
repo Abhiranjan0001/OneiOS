@@ -2803,6 +2803,9 @@ oneios-tool phone stage runtime DIR           # an unpacked runtime package, thr
 oneios-tool phone ikernel backup --out NEW_DIR # verified subset of installed runtime and V54 files
 oneios-tool phone ikernel update [FILE OPTIONS] # update runtime or guest-root files while iOS is stopped
 oneios-tool phone ikernel prepare-v54 [--check|--repair]   # install, check or repair the takeover root
+oneios-tool phone ikernel storage [--json]                 # measure while stopped, estimate while running
+oneios-tool phone ikernel storage --gib 32                 # total including iOS, change while stopped
+oneios-tool phone ikernel storage --auto                   # use shared space above the 2 GiB reserve
 oneios-tool phone ikernel sync-v54 [FILE OPTIONS] # refresh policy and optionally install guest components
 oneios-tool phone ikernel netbench [--from DIR] # Android and guest loopback with iOS stopped
 oneios-tool phone ikernel aiocheck [--from DIR] # asynchronous file I/O with iOS stopped
@@ -3340,6 +3343,13 @@ No glob and no directory walk (`cpu::tests::the_script_reads_named_files_only`).
 report's parsing (2 unit tests); not run on the phone (no phone on the PC). What to read on the phone before and after a
 change: the X4's top and boost, any `CAPPED` domain, xnuhost's cpuset (`allowed 0-7`), the vCPU threads one per CPU,
 and the iOS threads' uclamp.min spread (1024 on the P cores while UI runs, 0 for background).
+
+**`phone ikernel storage`** shares its setting with **OneOS → iOS → On this phone → iOS storage**.
+On the default native 24B156 installation, return to One UI to increase or shrink the
+total in whole GiB. The minimum covers allocated guest blocks and the maximum adds
+available shared space above 2 GiB. The next launch uses this reported capacity.
+No files are truncated, no space is preallocated and there is no hard quota.
+Install the matching phone tool and iKernel. See [native storage](../../docs/building.md#native-ios-storage).
 
 **`phone inject text`** requires a matching host and installed phone tool, the default native
 iKernel panel port (27042), an awake display and an interactive terminal. Use

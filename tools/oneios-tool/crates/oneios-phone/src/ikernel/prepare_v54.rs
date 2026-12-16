@@ -3,6 +3,7 @@
 
 mod guest;
 mod repair;
+pub(super) mod storage;
 use repair::{refuse_live_repair, repair_firmware};
 
 use super::{enrich_identity_file, load_sync_identity_profile, sync_native_cellular, Adb};
@@ -104,7 +105,7 @@ fn verify_root(kernel: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn disk_space(dir: &File, gib: u64) -> Result<()> {
+fn available_bytes(dir: &File) -> Result<u64> {
     let mut vfs = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: dir owns the descriptor and the writable struct is used only on success.
     let stat = unsafe {
@@ -113,12 +114,12 @@ fn disk_space(dir: &File, gib: u64) -> Result<()> {
         }
         vfs.assume_init()
     };
-    let available = u128::from(stat.f_bavail) * u128::from(stat.f_frsize);
-    ensure!(
-        available >= u128::from(gib * GIB),
-        "iKernel needs {gib} GiB free on /data ({} GiB available)",
-        available / u128::from(GIB)
-    );
+    u64::from(stat.f_bavail).checked_mul(u64::from(stat.f_frsize)).context("invalid volume size")
+}
+
+fn disk_space(dir: &File, gib: u64) -> Result<()> {
+    let available = available_bytes(dir)?;
+    ensure!(available >= gib * GIB, "iKernel needs {gib} GiB free on /data ({} GiB available)", available / GIB);
     Ok(())
 }
 
@@ -242,6 +243,13 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                     payload.install(stage, &root, &config)?;
                     println!("iKernel guest updated");
                 }
+                if check && storage::stale(stage, &root)? {
+                    println!("iKernel root needs preparation before takeover (refresh iOS storage)");
+                    return Ok(());
+                }
+                if !check {
+                    storage::prepare(&root)?;
+                }
             }
             println!("iKernel root ready");
             return Ok(());
@@ -308,6 +316,7 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
     payload.install(stage, &tmp, &config)?;
     verify_root(&kernel, &tmp)?;
     disk_space(&lock.0, 2)?;
+    storage::prepare(&tmp)?;
     publish(&work, &root)?;
     println!("iKernel root prepared");
     Ok(())

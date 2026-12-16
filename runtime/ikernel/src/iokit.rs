@@ -177,6 +177,7 @@ pub fn init_input() {
 pub fn init() {
     // SAFETY: start-up, one thread.
     unsafe { *g_latest_motion.get() = shm::make::<LatestMotion>(1) };
+    crate::bsd_fs::storage::init();
     prepare_registry();
 }
 
@@ -1563,12 +1564,51 @@ fn sync_display_timing() {
 // The native phone's Data mount is the host directory at /private/var.
 // IOKit and statfs should describe the same filesystem for that mount.
 fn size_disk() {
+    if let Some(capacity) = crate::bsd_fs::storage::capacity() {
+        apply_disk_size(building_nodes(), Some(capacity), true, crate::bsd_fs::storage::has_update_volume());
+        publish_boot_storage_device(building_nodes());
+        return;
+    }
     let mut hp = [0u8; path::kMax];
     if path::resolve(c"/private/var", true, &mut hp, None, None) != 0 {
         return;
     }
     let is_phone = identity::get().machine().to_bytes().starts_with(b"iPhone");
-    apply_disk_size(building_nodes(), disk_capacity(cbuf(&hp)), is_phone);
+    apply_disk_size(building_nodes(), disk_capacity(cbuf(&hp)), is_phone, false);
+}
+
+// SpaceAttribution walks from the boot volume up to IOBlockStorageDevice,
+// then down to its first IOMedia to read Size. The firmware-prepared tree
+// starts at the whole media. Insert its provider without renumbering nodes
+// or creating a second device with the same BSD name.
+fn publish_boot_storage_device(nodes: &mut Vec<Node>) {
+    let Some(disk) = nodes.iter().position(|n| {
+        n.cls == b"IOMedia"
+            && n.planes == 1
+            && n.props.get(b"BSD Name").is_some_and(|v| v.t == T::kString && v.s == b"disk0")
+            && n.props.get(b"Whole").is_some_and(|v| v.t == T::kBool && v.b)
+    }) else {
+        return;
+    };
+    let parent = nodes[disk].parent;
+    let Some(provider) = nodes.get(parent as usize).filter(|p| p.planes & 1 != 0) else { return };
+    let Some(slot) = provider.children.iter().position(|&c| c == disk as c_int) else { return };
+    if !conforms(provider, b"IOBlockStorageDevice") {
+        let Some(id) = nodes.iter().map(|n| n.id).max().and_then(|id| id.checked_add(1)) else { return };
+        let index = nodes.len() as c_int;
+        nodes.push(Node {
+            name: b"IOBlockStorageDevice".to_vec(),
+            cls: b"IOBlockStorageDevice".to_vec(),
+            chain: chain(&[b"IOBlockStorageDevice", b"IOService", b"IORegistryEntry", b"OSObject"]),
+            id,
+            planes: 1,
+            parent,
+            children: vec![disk as c_int],
+            props: Value::default(),
+        });
+        nodes[parent as usize].children[slot] = index;
+        nodes[disk].parent = index;
+    }
 }
 
 fn disk_capacity(host_path: &CStr) -> Option<u64> {
@@ -1581,16 +1621,19 @@ fn disk_capacity(host_path: &CStr) -> Option<u64> {
     (hs.f_blocks as u64).checked_mul(hs.f_bsize as u64).filter(|&size| size != 0)
 }
 
-fn apply_disk_size(nodes: &mut [Node], capacity: Option<u64>, is_phone: bool) {
+fn apply_disk_size(nodes: &mut [Node], capacity: Option<u64>, is_phone: bool, has_update: bool) {
     let Some(size) = capacity.filter(|&size| size != 0) else { return };
     for node in nodes {
-        let phone_data = is_phone
+        let volume = |bsd: &[u8], role: &[u8]| {
+            node.props.get(b"BSD Name").is_some_and(|name| name.t == T::kString && name.s == bsd)
+                && node.props.get(b"Role").is_some_and(|roles| {
+                    roles.t == T::kArray && roles.arr.iter().any(|entry| entry.t == T::kString && entry.s == role)
+                })
+        };
+        let shared = is_phone
             && node.cls == b"AppleAPFSVolume"
-            && node.props.get(b"BSD Name").is_some_and(|name| name.t == T::kString && name.s == b"disk0s1s2")
-            && node.props.get(b"Role").is_some_and(|role| {
-                role.t == T::kArray && role.arr.iter().any(|entry| entry.t == T::kString && entry.s == b"Data")
-            });
-        if node.cls != b"IOMedia" && !phone_data {
+            && (volume(b"disk0s1s2", b"Data") || (has_update && volume(b"disk0s1s5", b"Update")));
+        if node.cls != b"IOMedia" && !shared {
             continue;
         }
         if let Some(prop) = find_mut(&mut node.props, b"Size").filter(|prop| prop.t == T::kNumber) {
@@ -2449,6 +2492,46 @@ fn plane_bit(plane: &[u8]) -> c_int {
 
 fn children_in(i: c_int, bit: c_int) -> Vec<c_int> {
     g_nodes()[i as usize].children.iter().copied().filter(|&c| g_nodes()[c as usize].planes & bit != 0).collect()
+}
+
+// IORegistryEntryCreateIterator supports independent recursive (1) and
+// parent (2) options. The starting entry is excluded in either direction.
+fn registry_walk(nodes: &[Node], start: c_int, bit: c_int, options: u32) -> Vec<c_int> {
+    let mut entries = Vec::new();
+    let recursive = options & 1 != 0;
+    // Each entry in this registry has one parent. Walk directly so a
+    // malformed self-parent or cycle cannot keep a client in the kernel.
+    if options & 2 != 0 {
+        let mut current = start;
+        while let Some(node) = nodes.get(current as usize) {
+            let parent = node.parent;
+            if parent == start
+                || entries.contains(&parent)
+                || !nodes.get(parent as usize).is_some_and(|p| p.planes & bit != 0)
+            {
+                break;
+            }
+            entries.push(parent);
+            if !recursive {
+                break;
+            }
+            current = parent;
+        }
+        return entries;
+    }
+    let mut queue = VecDeque::from([start]);
+    while let Some(current) = queue.pop_front() {
+        let Some(node) = nodes.get(current as usize) else { continue };
+        for &index in &node.children {
+            if nodes.get(index as usize).is_some_and(|entry| entry.planes & bit != 0) {
+                entries.push(index);
+                if recursive {
+                    queue.push_back(index);
+                }
+            }
+        }
+    }
+    entries
 }
 
 fn name_matches(n: &Node, want: &[u8]) -> bool {
@@ -6210,17 +6293,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 } else {
                     node
                 };
-                if start >= 0 {
-                    let mut stack: VecDeque<c_int> = children_in(start, bit).into();
-                    while let Some(c) = stack.pop_front() {
-                        items.push(c);
-                        if (options & 1) != 0 {
-                            for k in children_in(c, bit) {
-                                stack.push_back(k);
-                            }
-                        }
-                    }
-                }
+                items = registry_walk(g_nodes(), start, bit, options);
             }
             out.ports.push(iterator_port(items));
             true
@@ -7686,17 +7759,22 @@ mod tests {
 
         let mut no_capacity = fixture.clone();
         assert_eq!(disk_capacity(c""), None);
-        apply_disk_size(&mut no_capacity, disk_capacity(c""), true);
-        apply_disk_size(&mut no_capacity, Some(0), true);
+        apply_disk_size(&mut no_capacity, disk_capacity(c""), true, false);
+        apply_disk_size(&mut no_capacity, Some(0), true, false);
         assert_eq!(sizes(&no_capacity), [PLACEHOLDER; 6]);
 
         let mut non_phone = fixture.clone();
-        apply_disk_size(&mut non_phone, Some(HOST_SIZE), false);
+        apply_disk_size(&mut non_phone, Some(HOST_SIZE), false, false);
         assert_eq!(sizes(&non_phone), [HOST_SIZE, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER]);
 
         let mut phone = fixture;
-        apply_disk_size(&mut phone, Some(HOST_SIZE), true);
+        apply_disk_size(&mut phone, Some(HOST_SIZE), true, false);
         assert_eq!(sizes(&phone), [HOST_SIZE, HOST_SIZE, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER]);
+        let mut update = [media(b"AppleAPFSVolume", b"disk0s1s5", b"Update")];
+        apply_disk_size(&mut update, Some(HOST_SIZE), true, false);
+        assert_eq!(sizes(&update), [PLACEHOLDER]);
+        apply_disk_size(&mut update, Some(HOST_SIZE), true, true);
+        assert_eq!(sizes(&update), [HOST_SIZE]);
     }
 
     #[test]
@@ -7725,6 +7803,38 @@ mod tests {
         assert_eq!(builds.load(Ordering::Relaxed), 1);
         *building_registry() = saved;
         REGISTRY_READY.store(loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn boot_volume_reaches_whole_media_through_block_device() {
+        let mut nodes = vec![
+            Node { parent: -1, planes: 3, children: vec![1, 4], ..Node::default() },
+            Node { cls: b"IOMedia".to_vec(), parent: 0, planes: 1, children: vec![2], ..Node::default() },
+            Node { cls: b"AppleAPFSContainer".to_vec(), parent: 1, planes: 1, children: vec![3], ..Node::default() },
+            Node { cls: b"AppleAPFSVolume".to_vec(), parent: 2, planes: 1, ..Node::default() },
+            Node { parent: 0, planes: 2, id: 100, ..Node::default() },
+        ];
+        nodes[1].props.t = T::kDict;
+        set_prop(&mut nodes[1].props, b"BSD Name", vstr(b"disk0"));
+        set_prop(&mut nodes[1].props, b"Whole", vflag(true));
+        set_prop(&mut nodes[1].props, b"Size", make_num(128 << 30, 64));
+        let size = 48_335_224_832;
+        apply_disk_size(&mut nodes, Some(size), true, true);
+        publish_boot_storage_device(&mut nodes);
+        publish_boot_storage_device(&mut nodes);
+        assert_eq!(nodes.len(), 6);
+        assert_eq!(nodes[5].id, 101);
+        assert_eq!(registry_walk(&nodes, 0, 2, 1), vec![4]);
+        assert_eq!(registry_walk(&nodes, 3, 1, 2), vec![2]);
+        let parents = registry_walk(&nodes, 3, 1, 3);
+        assert_eq!(parents, vec![2, 1, 5, 0]);
+        let block = parents.into_iter().find(|&id| conforms(&nodes[id as usize], b"IOBlockStorageDevice")).unwrap();
+        let children = registry_walk(&nodes, block, 1, 1);
+        assert_eq!(children, vec![1, 2, 3]);
+        assert_eq!(nodes[children[0] as usize].props.get(b"Size").unwrap().num, size);
+        nodes[0].parent = 0;
+        assert!(registry_walk(&nodes, 0, 1, 3).is_empty());
+        assert_eq!(registry_walk(&nodes, 3, 1, 3), vec![2, 1, 5, 0]);
     }
 
     #[test]

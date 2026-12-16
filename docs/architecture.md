@@ -19,6 +19,14 @@ on One UI's kernel:
 
 The image, the switch and the way back stay OneOS-shaped across both engines.
 
+On a native 24B156 iPhone, OneOS and the CLI share a [storage setting](building.md#native-ios-storage).
+The phone tool measures the stopped guest tree. iKernel reads that measurement at launch
+and reports one capacity through IOKit and filesystem calls. The whole disk
+has a block storage provider. System, Data, Update, Preboot, Hardware and xART
+share the same free pool and have separate usage totals. The files remain on shared
+Android storage. See [native storage reporting](native-runtime.md#native-iphone-storage-reporting)
+and [guest passcode state](native-runtime.md#native-iphone-passcode-state).
+
 ```
  One UI's Linux kernel (unchanged, KernelSU root)          Samsung vendor half keeps running
  ├─ surfaceflinger + composer HAL ◄── oneios-display (layer with iOS's frames)

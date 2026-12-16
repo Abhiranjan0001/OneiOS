@@ -137,6 +137,21 @@ pub enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Show or change native iOS storage capacity. Shared disk space, no resizing or deleting files.
+    Storage {
+        /// Total iOS capacity in GiB, including the installed guest. Change while iOS is stopped.
+        #[arg(long, conflicts_with = "auto")]
+        gib: Option<std::num::NonZeroU64>,
+        /// Use all available space above One UI's 2 GiB reserve (default)
+        #[arg(long)]
+        auto: bool,
+        /// Emit a single JSON object with byte counts
+        #[arg(long)]
+        json: bool,
+        /// Use the phone's local stage instead of adb
+        #[arg(long, value_name = "STAGE")]
+        local: Option<PathBuf>,
+    },
     /// Push `oneios-tool build ikernel`'s output (bin/, guest/, gpu/) to /data/local/tmp/oneios/ikernel, checked
     Stage {
         /// The build's output folder
@@ -2010,6 +2025,13 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
 // ---------------------------------------------------------------- the command
 
 pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
+    if let Command::Storage { local: Some(stage), gib, auto, json } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        let change = if *auto { Some(0) } else { gib.map(|n| n.get()) };
+        return prepare_v54::storage::local(stage, change, *json).map(|_| 0);
+    }
     if let Command::TransitionEvidence { path } = &command {
         return transitions::evidence::report(path).map(|_| 0);
     }
@@ -2055,6 +2077,19 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::Netbench { from } => netbench::run(&adb, &from).map(|_| 0),
         Command::PrepareV54 { check, repair, .. } => prepare_v54::remote(&adb, check, repair).map(|_| 0),
         Command::Backup { out } => backup::run(&adb, &out).map(|_| 0),
+        Command::Storage { gib, auto, json, .. } => {
+            let mut cmd = format!("{PHONE_TOOL} phone ikernel storage --local {}", crate::adb::STAGE);
+            if let Some(size) = gib {
+                cmd.push_str(&format!(" --gib {size}"));
+            } else if auto {
+                cmd.push_str(" --auto");
+            }
+            if json {
+                cmd.push_str(" --json");
+            }
+            print!("{}", adb.root_ok(&cmd, "native iOS storage")?);
+            Ok(0)
+        }
         Command::Home { bundles } => home::run(&adb, &bundles).map(|_| 0),
         Command::PrepareRoot { ipsw, rust, min_free_gb, force } => {
             prepare_root(&adb, ipsw.as_deref(), rust, min_free_gb, force).map(|_| 0)

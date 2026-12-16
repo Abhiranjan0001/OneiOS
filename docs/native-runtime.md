@@ -76,14 +76,46 @@ control channel and preserve their lifetime through fence completion.
 
 ## Native iPhone storage reporting
 
-The native Data volume is backed by the host filesystem at the guest's
-`/private/var`, not the sparse `disks/disk0s1` used for the APFS disk facade.
-The iKernel registry's Data volume (`disk0s1s2`) and guest filesystem
-statistics use that same host capacity. One UI files, iOS files, and free space
-share the backing filesystem; this is not an iOS-only storage quota.
-System, Preboot and snapshot sizes are not rewritten by the Data sizing rule.
-If the host capacity cannot be read, the runtime leaves the registry's
-existing size hints alone rather than writing zero.
+The default 24B156 guest shares Android `/data`. Passing through the whole host
+capacity made unrelated One UI files count as iOS usage. While stopped, the phone
+tool counts allocated blocks in `ikernel-root`, including the OS and user data.
+It counts hard links once, skips other filesystems and does not follow symlinks.
+Automatic capacity is that usage plus available space above a 2 GiB One UI reserve.
+A custom whole-GiB total can reduce this amount. If host space changes, preparation
+clamps the effective total between usage and the current maximum.
+
+The tool records the measurement and requested total in
+`System/Library/Caches/idroid/oneios-storage`. At launch, iKernel logs
+`ikernel: storage:` and uses one pool of free space. The v3 record tracks
+System, Preboot, Hardware, xART and Update separately. Data is the remaining
+allocation. Each volume contributes its own `ATTR_VOL_SPACEUSED` once.
+The phone tool refreshes older records at stopped preparation and preserves
+the selected limit. OneOS and the CLI include the auxiliary volumes in System.
+The whole `disk0` media has an `IOBlockStorageDevice` provider, so a client
+can follow the boot volume's parents and find the same disk capacity.
+CacheDelete subtracts System usage from
+the shared capacity to size Data. Giving it the whole guest for both volumes
+previously left no room for app data in that calculation. The registry's Data
+and active Update volumes use the same total as the filesystem calls.
+Free space tracks shared host availability, so changes
+made by Android during a session can affect the live estimate. Preparation refreshes
+the measurement after a session. Without a valid record the old host view remains.
+The [OneOS and CLI controls](building.md#native-ios-storage) change the reported
+capacity. They do not reserve blocks, enforce a write quota, repartition the phone
+or truncate files.
+
+Free space alone does not establish support for installing an iOS update in
+Settings. This native port targets a verified 24B156 image. The size check in
+`softwareupdateservicesd` runs separately from that installer.
+
+**S24 Ultra verification, 2026-12-16.** The OneOS root command and host CLI
+shared a 32 → 36 → 32 GiB limit. Both 1 and 999 GiB were rejected. Automatic
+was restored before switching. The v22 boot logged 27,177,525,248 bytes used
+and 21,710,426,112 available. Settings showed approximately 27.3 GB used of
+49 GB. Its app list stayed on Sizing. Software Update requested 3,798,085,632
+bytes and reported zero shared free bytes even though CacheDelete logged
+21,640,368,128 free bytes.
+
 
 ## Native iPhone passcode state
 
