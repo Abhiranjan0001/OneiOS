@@ -1609,6 +1609,10 @@ fn publish_boot_storage_device(nodes: &mut Vec<Node>) {
         nodes[parent as usize].children[slot] = index;
         nodes[disk].parent = index;
     }
+    // libpartition2 matches this boolean on the device and searches the
+    // IOService parents of a volume for it. Only disk0's provider is root.
+    let device = nodes[disk].parent as usize;
+    set_prop(&mut nodes[device].props, b"EmbeddedDeviceTypeRoot", vflag(true));
 }
 
 fn disk_capacity(host_path: &CStr) -> Option<u64> {
@@ -7835,6 +7839,41 @@ mod tests {
         nodes[0].parent = 0;
         assert!(registry_walk(&nodes, 0, 1, 3).is_empty());
         assert_eq!(registry_walk(&nodes, 3, 1, 3), vec![2, 1, 5, 0]);
+    }
+
+    #[test]
+    fn partition_lookup_finds_only_the_iphone_boot_provider() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let mut tree = Registry::empty();
+        tree.g_nodes = vec![
+            Node { parent: -1, planes: 3, children: vec![1, 3], ..Node::default() },
+            Node { cls: b"IOMedia".to_vec(), parent: 0, planes: 1, children: vec![2], ..Node::default() },
+            Node { cls: b"AppleAPFSVolume".to_vec(), parent: 1, planes: 1, ..Node::default() },
+            Node { cls: b"IOBlockStorageDevice".to_vec(), parent: 0, planes: 1, ..Node::default() },
+        ];
+        set_prop(&mut tree.g_nodes[1].props, b"BSD Name", vstr(b"disk0"));
+        set_prop(&mut tree.g_nodes[1].props, b"Whole", vflag(true));
+        set_prop(&mut tree.g_nodes[2].props, b"BSD Name", vstr(b"disk0s1s5"));
+        publish_boot_storage_device(&mut tree.g_nodes);
+        let mut props = Value::default();
+        set_prop(&mut props, b"EmbeddedDeviceTypeRoot", vflag(true));
+        let mut query = Value::default();
+        set_prop(&mut query, b"IOProviderClass", vstr(b"IOBlockStorageDevice"));
+        set_prop(&mut query, b"IOPropertyMatch", props);
+
+        let saved = std::mem::replace(building_registry(), tree);
+        let created = match_all(&query);
+        // A prepared registry may already contain the provider, without the role.
+        del_prop(&mut building_nodes()[4].props, b"EmbeddedDeviceTypeRoot");
+        publish_boot_storage_device(building_nodes());
+        let reused = match_all(&query);
+        let parents = registry_walk(g_nodes(), 2, 1, 3);
+        let tree = std::mem::replace(building_registry(), saved);
+        assert_eq!(created, [4]);
+        assert_eq!(reused, [4]);
+        assert_eq!(parents, [1, 4, 0]);
+        assert_eq!(tree.g_nodes.len(), 5);
+        assert!(tree.g_nodes[..4].iter().all(|node| node.props.get(b"EmbeddedDeviceTypeRoot").is_none()));
     }
 
     #[test]

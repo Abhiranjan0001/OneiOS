@@ -93,6 +93,11 @@ The phone tool refreshes older records at stopped preparation and preserves
 the selected limit. OneOS and the CLI include the auxiliary volumes in System.
 The whole `disk0` media has an `IOBlockStorageDevice` provider, so a client
 can follow the boot volume's parents and find the same disk capacity.
+On a native iPhone with a valid storage record, iKernel sets the boolean
+`EmbeddedDeviceTypeRoot` on this provider. The partition library can match
+the device directly and find the same property from a volume's parents.
+Only the boot disk's provider receives the property. This also applies to
+existing installations when iKernel loads the saved registry.
 CacheDelete subtracts System usage from
 the shared capacity to size Data. Giving it the whole guest for both volumes
 previously left no room for app data in that calculation. The registry's Data
@@ -189,6 +194,23 @@ lookup failed. At 04:32:43 UTC the updater reported
 Settings received `downloadDidFail:withError:` and the service logged
 `[SUSUIDownloadFailedAlertItem] willPresentAlert`. The separate recovery
 service timeout was logged as non-fatal. The phone remained on 24B156.
+
+**Root device lookup.** The original [storage model](#native-iphone-storage-reporting)
+published the Update volume and its capacity, but omitted the root
+property on the block device. A regression test reproduced the empty
+match using the 24B156 partition library's query. With the fix it finds
+exactly one provider, including when the provider already exists.
+The native guest still uses files on Android storage. Its sparse APFS
+container for filesystem checks is separate from the guest files.
+The fix changes no disk image, capacity setting or Android partition.
+
+**S24 Ultra retry, 2026-12-16.** Only the iKernel binary changed in the
+32-file backup. At 04:57:01 UTC the 27.3 updater resolved
+`Using device path /dev/disk0 for EmbeddedDeviceTypeRoot` in 367 µs.
+It then skipped the container, VM and system snapshot, ending with
+`ran out of registry entries without finding a leaf media object`.
+The update service reported the same error 7 during partition preparation.
+The cleanup service also reported error 62 while looking for Preboot.
 
 ## First deliverable and cutover gates
 
