@@ -1094,10 +1094,29 @@ This experimental recovery path requires a verified native iPhone18,2 guest
 with its default root, a matching new iKernel and phone CLI, and One UI
 running. It does not flash the Android phone or modify the hosted XNU
 image set. Keep the [runtime rollback set](#update-a-stopped-native-v54-root)
-and any firmware backup on a private host volume. This is an explicit
-full-system replacement from a build host. It does not implement the
-Settings OTA installer. The example upgrades 24B156 using the
-[24C69 profile](image-format.md#ios-273-firmware-inputs-for-iphone182).
+and any firmware backup on a private host volume. Both methods below
+install full firmware using the [24C69 profile](image-format.md#ios-273-firmware-inputs-for-iphone182).
+The Settings OTA installer is separate.
+
+**From OneOS (unreleased, host-tested only).** With iOS 27.2.1 (24B156)
+already prepared, select **iKernel (Native)**, then tap **Update to iOS 27.3**
+on the iOS page. A runtime predating `update-v54` requires a newer release.
+OneOS checks for and stages that runtime first. Budget 11.9 GB of network
+traffic for firmware and 36 GiB free plus space to copy native iOS data.
+The on-phone tool checks capacity, downloads the pinned System, SystemOS
+and device tree from Apple, and verifies the candidate before selecting it.
+The phone keeps the old installation and the encrypted SystemOS download.
+A compatible interrupted download can resume. An existing root, disk set
+or unfinished preparation in the destination slot blocks another installation
+so a retry cannot select an old copy of user data.
+
+After the fresh preflight passes, choose **Switch to iOS 27.3** in the normal
+safety dialog or **Later** to stay in One UI. Check the native version on the
+iOS page. The hosted image still reports 24B156. For phone validation, look
+for `iKernel: installed 24C69`, a successful switch and `BootedOSVersion = 24C69`
+in the iOS log, then check the migrated data and return to One UI.
+
+**From a build host.** The example upgrades the same 24B156 installation.
 
 ```sh
 export ANDROID_SERIAL=SERIAL

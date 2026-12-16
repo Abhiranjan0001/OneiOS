@@ -12,6 +12,7 @@
 //!   computer), then `fwprep install` (iDroid's, Go) makes `ikernel/root`. Detached; its log is `prepare`.
 //! - `prepare-v54`: verify the takeover root, or create it once from the verified 24B156 image while One UI runs.
 //! - `upgrade-v54`: prepare an independent V54 root and disk from pinned firmware, retaining the source Data tree.
+//! - `update-v54`: OneOS's on-device 24B156 to 24C69 update. Select the new pair without starting iOS.
 //! - `run PROGRAM [ARGS]`: one guest program (iDroid's scripts/run.sh), its output printed and kept as a log.
 //! - `boot`: `/sbin/launchd` in the background (iDroid's scripts/boot.sh), log `ikernel`. Headless: One UI's display
 //!   is not touched (taking the screen over is the existing `phone switch` path's alone).
@@ -167,6 +168,15 @@ pub enum Command {
         build: String,
         #[arg(long, value_name = "STAGE")]
         local: Option<PathBuf>,
+    },
+    /// Download, verify and select native iOS 27.3 from 27.2.1 on the phone. Does not start iOS.
+    UpdateV54 {
+        /// Stopped native stage on this phone
+        #[arg(long, value_name = "STAGE")]
+        local: PathBuf,
+        /// Only identify the installed build. No network or changes.
+        #[arg(long)]
+        check: bool,
     },
     /// Stage an independent iPhone18,2 root and disk. Does not select the new root or start iOS.
     UpgradeV54 {
@@ -2086,6 +2096,12 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
 // ---------------------------------------------------------------- the command
 
 pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
+    if let Command::UpdateV54 { local, check } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        return prepare_v54::upgrade::update(local, *check).map(|_| 0);
+    }
     if let Command::Storage { local: Some(stage), gib, auto, json } = &command {
         if serial.is_some() {
             bail!("choose --local or --serial");
@@ -2154,6 +2170,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
     };
     let adb = connect(serial)?;
     match command {
+        Command::UpdateV54 { .. } => unreachable!("on-device update handled before connecting to adb"),
         Command::Stage { dir } => stage(&adb, &dir).map(|_| 0),
         Command::Clockcheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Clock).map(|_| 0),
         Command::Aiocheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Aio).map(|_| 0),

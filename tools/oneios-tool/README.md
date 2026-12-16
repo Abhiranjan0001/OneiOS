@@ -2833,6 +2833,8 @@ oneios-tool phone ikernel firmware-backup --out NEW.tar.zst # system frameworks 
 oneios-tool phone ikernel firmware-offload --check --archive FILE.tar.zst # read-only comparison
 oneios-tool phone ikernel firmware-offload --archive FILE.tar.zst # removes verified system trees, old guest cannot boot
 oneios-tool phone ikernel firmware-offload --archive FILE.tar.zst --restore # restore those trees to their original slot
+oneios-tool phone ikernel update-v54 --local /data/local/tmp/oneios --check # on device, identify the native build offline
+oneios-tool phone ikernel update-v54 --local /data/local/tmp/oneios # on device, fetch verified 24C69, migrate stopped 24B156 and select without booting
 oneios-tool phone ikernel upgrade-v54 --firmware inputs/24C69 # stage an independent guest and disk
 oneios-tool phone ikernel clean-v54 --firmware inputs/24C69 --check # verify leftover SystemOS transfer against the host copy
 oneios-tool phone ikernel clean-v54 --firmware inputs/24C69 # reclaim that duplicate only, safe during a live session

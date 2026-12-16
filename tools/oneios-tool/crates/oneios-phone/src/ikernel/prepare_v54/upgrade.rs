@@ -16,8 +16,10 @@ use std::process::Command;
 mod cleanup;
 pub(in crate::ikernel) use cleanup::clean;
 mod profile;
+mod update;
 pub(in crate::ikernel) use profile::build_arg;
 use profile::{Member, Target};
+pub(in crate::ikernel) use update::update;
 
 pub(in crate::ikernel) fn source_build(stage: &Path, root: &Path) -> Result<String> {
     directory(root)?;
@@ -205,11 +207,18 @@ fn copy_data(old: &Path, root: &Path, work: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(in crate::ikernel) fn prepare(stage: &Path, build: &str) -> Result<()> {
+fn lock_stage(stage: &Path) -> Result<StageLock> {
     directory(stage)?;
     let fd = File::open(stage)?;
     fd.try_lock().context("another iKernel preparation is running")?;
-    let lock = StageLock(fd);
+    Ok(StageLock(fd))
+}
+
+pub(in crate::ikernel) fn prepare(stage: &Path, build: &str) -> Result<()> {
+    prepare_locked(stage, build, &lock_stage(stage)?)
+}
+
+fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
     stopped(stage)?;
     let (old, config) = configured_root(stage)?;
     ensure!(old == stage.join("ikernel-root"), "an upgrade requires the default native root");
@@ -311,12 +320,12 @@ fn find_slot(stage: &Path, build: &str) -> Result<std::path::PathBuf> {
 /// Select a specific build, never toggle blindly on retries. The stage lock is
 /// shared with takeover preparation. Neither slot is removed during publication.
 pub(in crate::ikernel) fn select(stage: &Path, build: &str) -> Result<()> {
-    use std::os::unix::fs::FileExt;
     build_arg(build).map_err(anyhow::Error::msg)?;
-    directory(stage)?;
-    let fd = File::open(stage)?;
-    fd.try_lock().context("another iKernel preparation is running")?;
-    let lock = StageLock(fd);
+    select_locked(stage, build, &lock_stage(stage)?)
+}
+
+fn select_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
+    use std::os::unix::fs::FileExt;
     stopped(stage)?;
     let (active, _) = configured_root(stage)?;
     ensure!(active == stage.join("ikernel-root"), "selection requires the default native root");
