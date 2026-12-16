@@ -270,8 +270,11 @@ pub(in crate::ikernel) fn local(stage: &Path, change: Option<u64>, json: bool) -
     let _lock = StageLock(fd);
     let (root, _) = configured_root(&stage)?;
     ensure!(
-        root == stage.join("ikernel-root") && root.is_dir() && root.canonicalize()? == root && guest::v54(&root)?,
-        "prepare the default native 24B156 root before configuring storage"
+        root == stage.join("ikernel-root")
+            && root.is_dir()
+            && root.canonicalize()? == root
+            && guest::v54(&stage, &root)?,
+        "prepare a verified native V54 root before configuring storage"
     );
     let saved = Snapshot::load(&root)?;
     if repair::live(&stage)? {

@@ -1,9 +1,9 @@
 //! Apply the matching guest side of an installed runtime once, before takeover.
 //! Keep signed files and launchd's DNS-SD ownership together. Only touch the
-//! known V54 default root. Other firmware and custom roots remain user-managed.
+//! known V54 default root or a verified upgrade candidate.
 
 use super::super::{airplay_clock_default, camera_lens_map, CameraLenses, AIRPLAY_PREFS, CAMERA_PREFS};
-use super::{check_bundle, optional, regular, sync_native_cellular, TREE_SHA};
+use super::{check_bundle, optional, regular, sync_native_cellular, upgrade, TREE_SHA};
 use anyhow::{ensure, Context, Result};
 use oneios_fwprep::{camera, launchd};
 use oneios_package::pack;
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
-const TREE: &str = "System/Library/Caches/idroid/DeviceTree";
+pub(super) const TREE: &str = "System/Library/Caches/idroid/DeviceTree";
 const LAUNCHD: &str = "System/Library/xpc/launchd.plist";
 const STOCK: &str = "System/Library/xpc/launchd.plist.orig";
 const DISABLED: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
@@ -22,9 +22,20 @@ const CAM_ORIG: &str =
     "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist.idroid-original";
 const REGISTRY: &str = "System/Library/Caches/idroid/registry.bin";
 
-pub(super) fn v54(root: &Path) -> Result<bool> {
+pub(super) fn v54(stage: &Path, root: &Path) -> Result<bool> {
     let dt = root.join(TREE);
-    Ok(optional(&dt)?.is_some() && regular(&dt)? == 68_474 && oneios_common::sha256_file(dt)?.1 == TREE_SHA)
+    if optional(&dt)?.is_none() {
+        return Ok(false);
+    }
+    let size = regular(&dt)?;
+    if size > 4 * 1024 * 1024 {
+        return Ok(false);
+    }
+    let hash = oneios_common::sha256_file(&dt)?.1;
+    if size == 68_474 && hash == TREE_SHA && oneios_fwprep::install::root_build(root).is_ok_and(|b| b == "24B156") {
+        return Ok(true);
+    }
+    upgrade::matches_tree(stage, root, size, &hash)
 }
 
 pub(super) struct Payload {
@@ -67,7 +78,7 @@ impl Payload {
     }
 
     pub(super) fn install(&self, stage: &Path, root: &Path, config: &str) -> Result<()> {
-        ensure!(v54(root)?, "unexpected iKernel DeviceTree");
+        ensure!(v54(stage, root)?, "unexpected iKernel DeviceTree");
         let base = stage.join(".ikernel-guest-update");
         DirBuilder::new().mode(0o700).create(&base).context("check for an interrupted .ikernel-guest-update")?;
         let cleanup = oneios_common::job::temp(&base);

@@ -19,7 +19,12 @@ on One UI's kernel:
 
 The image, the switch and the way back stay OneOS-shaped across both engines.
 
-On a native 24B156 iPhone, OneOS and the CLI share a [storage setting](building.md#native-ios-storage).
+The native iPhone18,2 root and its APFS metadata disk can be selected
+together from a [verified full-firmware installation](native-runtime.md#staged-native-273-upgrade).
+The hosted image manifest still identifies the hosted XNU image. The
+selected native build comes from the native root's SystemVersion.
+
+On a verified native V54 iPhone, OneOS and the CLI share a [storage setting](building.md#native-ios-storage).
 The phone tool measures the stopped guest tree. iKernel reads that measurement at launch
 and reports one capacity through IOKit and filesystem calls. The whole disk
 has a block storage provider. System, Data, Update, Preboot, Hardware and xART

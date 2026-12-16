@@ -2702,6 +2702,18 @@ and 24B156 cache UUID. Pass the entire app directory with `--oneios-app`. Other 
 are `--devicetree FILE`, `--audio-driver DIR` and `--gpsd FILE`.
 
 Before a native update, run `phone ikernel backup --out NEW_DIR` with iOS stopped.
+For [full-firmware recovery](../../docs/building.md#stage-a-native-273-upgrade),
+also keep a separate firmware archive. The host checks the three fixed system
+trees against an independent walk by the phone CLI. Staging retains the old guest's
+Data, copies it locally into a separate root, and leaves the active selection
+unchanged. Selecting a build checks its SystemVersion, device tree and native
+boot files and exchanges both directories with the other slot. An offloaded
+system requires its firmware folders back before it can be selected.
+The inputs receipt selects the profile by basename under `profiles/`.
+Use `--profile FILE` to supply the trusted profile explicitly. V54 hardware
+identity, the target build and each member's size and SHA-256 must match.
+This host recovery command is independent of the Settings OTA service.
+
 The private backup covers up to 32 installed files, including the phone's
 `runtime/bin/oneios-tool` that prepares the V54 guest, the launchd cache and its overrides.
 The GPU files include the installed compiler, Vulkan shim, loader hooks, Turnip driver,
@@ -2808,6 +2820,14 @@ oneios-tool phone stage runtime DIR           # an unpacked runtime package, thr
                                               #   (finish's ten fields: runtime.json's kernel build_id, sha256, xnu last,
                                               #   or `none` each; the fork's script since 53abb04, fixed here 2026-11-21)
 oneios-tool phone ikernel backup --out NEW_DIR # verified subset of installed runtime and V54 files
+oneios-tool phone ikernel firmware-backup --out NEW.tar.zst # system frameworks and OS cryptex only
+oneios-tool phone ikernel firmware-offload --check --archive FILE.tar.zst # read-only comparison
+oneios-tool phone ikernel firmware-offload --archive FILE.tar.zst # removes verified system trees, old guest cannot boot
+oneios-tool phone ikernel firmware-offload --archive FILE.tar.zst --restore # restore those trees to their original slot
+oneios-tool phone ikernel upgrade-v54 --firmware inputs/24C69 # stage an independent guest and disk
+oneios-tool phone ikernel clean-v54 --firmware inputs/24C69 --check # verify leftover SystemOS transfer against the host copy
+oneios-tool phone ikernel clean-v54 --firmware inputs/24C69 # reclaim that duplicate only, safe during a live session
+oneios-tool phone ikernel select-v54 24C69 # select a verified slot by its actual SystemVersion build
 oneios-tool phone ikernel update [FILE OPTIONS] # update runtime or guest-root files while iOS is stopped
 oneios-tool phone ikernel prepare-v54 [--check|--repair]   # install, check or repair the takeover root
 oneios-tool phone ikernel storage [--json]                 # measure while stopped, estimate while running

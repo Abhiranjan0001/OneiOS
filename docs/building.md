@@ -1088,6 +1088,76 @@ LaunchServices registration on the next boot when a provider moves. It checks
 the V54 tree and avoids custom roots. Island controls and SAPD remain opt-in.
 Use the manual procedure below for development, custom files or rollback.
 
+### Stage a native 27.3 upgrade
+
+This experimental recovery path requires a verified native iPhone18,2 guest
+with its default root, a matching new iKernel and phone CLI, and One UI
+running. It does not flash the Android phone or modify the hosted XNU
+image set. Keep the [runtime rollback set](#update-a-stopped-native-v54-root)
+and any firmware backup on a private host volume. This is an explicit
+full-system replacement from a build host. It does not implement the
+Settings OTA installer. The example upgrades 24B156 using the
+[24C69 profile](image-format.md#ios-273-firmware-inputs-for-iphone182).
+
+```sh
+export ANDROID_SERIAL=SERIAL
+umask 077
+mkdir -p out/private
+T=tools/oneios-tool/target/release/oneios-tool
+$T image fetch 'profiles/ios-27.3-iPhone18,2.toml' inputs/24C69 --only os,systemos,devicetree,buildmanifest
+$T phone ikernel firmware-backup --out out/private/24B156.tar.zst
+$T phone ikernel upgrade-v54 --firmware inputs/24C69
+$T phone ikernel select-v54 24C69
+$T phone ikernel prepare-v54 --check
+$T phone switch
+```
+
+The fetch receipt names a file in the checkout's `profiles/` directory.
+To select a trusted file directly, add `--profile FILE` to `upgrade-v54`.
+The profile must match V54AP and pin the SHA-256 and size of the two
+encrypted images and the device tree. The phone retains this profile in
+`.v54-<target build>/firmware/profile.toml` and compares the extracted
+SystemVersion and tree to it. The receipt supplies no trusted hashes.
+Keep the two encrypted archives in the host input directory. The phone
+verifies the hashes and consumes its own System archive copy after System
+extraction. Once the new root and disk are published, the host tool verifies
+both SystemOS archive copies again and removes the encrypted transfer copy
+on the phone. For 24C69 allow 11.88 GB for the transfer plus 24 GiB of working space.
+The phone checks room again before copying Data and retains the 2 GiB
+One UI reserve. A previously staged slot is never overwritten. The phone
+needs network access to Apple's firmware service on first use.
+
+For an older published slot or an interrupted cleanup, run
+`$T phone ikernel clean-v54 --firmware inputs/24C69 --check` to verify both
+copies and report the reclaimable bytes. Omit `--check` to remove the duplicate.
+The same `--profile FILE` option applies. This can run during native iOS.
+The command requires a matching profile, published slot, installed device
+tree and SHA-256 pins. It leaves the extracted OS, user data, rollback
+files and host inputs in place. If cleanup fails, retry this command without
+restaging the guest.
+
+`firmware-backup` requires host zstd and saves only Frameworks,
+PrivateFrameworks and the OS cryptex. The updated phone CLI walks those
+three trees independently. Its digest covers names, file contents, link
+targets, modes, owners and groups. Run
+`$T phone ikernel firmware-offload --check --archive out/private/24B156.tar.zst`
+to repeat the comparison. The backup operation does not remove
+the sources or include app data. If working space is tight, an explicit
+`$T phone ikernel firmware-offload --archive out/private/24B156.tar.zst`
+before staging verifies the archive again against the stopped source
+root and removes exactly those three folders from that root. **This makes
+the old guest unbootable until restored.** Keep the archive outside
+release and cleanup directories. With enough free space and iOS stopped,
+use the same command with `--restore` to put the folders back into their
+original slot. Restore requires the uncompressed archive size plus 3 GiB
+free on the phone. It matches the recorded checksum, checks the extracted
+tree, and refuses to overwrite existing directories. The default root and
+its sibling disk exchange places with the selected slot's `root` and `disks`.
+Selection finds the actual SystemVersion in the slot after every exchange,
+including when the directory name still refers to a different build.
+Use `$T phone ikernel select-v54 24B156` with iOS stopped to return to a
+complete previous installation. Changes made on 24C69 do not sync back.
+
 ### Update a stopped native V54 root
 
 These commands assume a prepared iPhone18,2 root (24B156) at
@@ -1227,8 +1297,9 @@ The [Software Update service](native-runtime.md#native-iphone-software-update)
 is available by default through its stock Mach listener. The migration leaves
 the iOS Automatic Updates preference alone. Other iOS processes can request
 the service even when Settings is closed. On the S24 Ultra the 27.3
-download completed, but preparing the update partition failed. Continue
-using 24B156 for the native guest.
+download and Update partition setup completed. After the directory lookup
+fix, the stock delta failed the installed-system check against `pre.bom`.
+For testing, use the [separate firmware stage](#stage-a-native-273-upgrade).
 It also adapts the stock `spaceattributiond` job to the single Data volume. For existing
 roots the sync restores missing jobs from `System/Library/xpc/launchd.plist.orig` with either
 cellular setting. For these jobs it removes an old disable only when restoring the missing

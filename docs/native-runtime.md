@@ -260,14 +260,40 @@ replacement. The previous extractor omitted this APFS entry. Fresh
 extraction now retains the actual entry and the guest's mode and ownership
 on Linux and Android. The host fixture checks the zero-byte file, mode
 0000 and owner 0:80. This change postdates the 24C69 phone installation.
-The guest
-also has a modified launchd cache and a prepared dyld cache. A stock
+The guest also has a modified launchd cache and a prepared dyld cache. A stock
 delta requires the original system files. There is no native OTA
 snapshot or restore handoff to apply it to the extracted directory.
+
+### Staged native 27.3 upgrade
+
+The [V54 staging commands](building.md#stage-a-native-273-upgrade) take
+build and archive member pins from a verified hardware profile. The
+24C69 recovery kept the 24B156 image set, default
+profile and hosted XNU installation unchanged. The phone builds a
+separate root and APFS metadata disk, then copies the stopped guest's
+`private/var` and `private/xarts` locally. The original remains the
+rollback copy. Changes after selection belong to the selected root.
 
 The selected device tree and SystemVersion build must agree. The V54
 compositor uses fixed QuartzCore addresses only for the matching cache
 UUID and original instruction words. New layouts keep the native Metal path.
+
+**SM-S928B, 2026-12-16.** The first boot reported
+`BootedOSVersion = 24C69` while all display swaps decoded as surface 0.
+Selector 5 supplied 2096 bytes. The corrected iKernel decoded swap 1,
+surface 2, BGRA and reported `guest ready: first frame (it has content)`
+at 498517.168. The iOS log again confirmed 24C69. The original Data
+stayed on the phone. Returning to the old root requires restoration of
+the offloaded firmware folders. This test used the full restore firmware.
+
+**Transfer cleanup.** A published root runs from its extracted files. The
+[cleanup command](building.md#stage-a-native-273-upgrade) verifies the
+selected firmware profile, installed tree and both copies of the encrypted
+SystemOS transfer before removing the phone's staging copy. On this S24
+Ultra the command reclaimed 2,483,027,968 bytes while iOS was running.
+Available space rose from 4.95 to 7.43 GB with the 2 GiB reserve unchanged.
+A second check found no duplicate. The next 24C69 boot reported 7.50 GB
+available. The host source, old guest Data and rollback archive remain.
 
 ## First deliverable and cutover gates
 

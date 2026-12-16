@@ -328,6 +328,16 @@ fn staged_file(path: &Path) -> Result<PathBuf> {
 /// a private work directory, and publishes or discards the root and its sibling
 /// disks directory together. This path never runs the CLI's input or root cleanup.
 pub fn install_v54_image(image: &Path, device_tree: &Path, root: &Path, ikernel: &Path) -> Result<()> {
+    let root = empty_v54_stage(root)?;
+    let tree = staged_file(device_tree)?;
+    let ikernel = staged_file(ikernel)?;
+    let ikernel = ikernel.to_str().ok_or_else(|| errorf!("non-UTF-8 ikernel path"))?;
+    let system = Image::open_plain(&staged_file(&image.join("os.img"))?)?;
+    let cryptex = Image::open_plain(&staged_file(&image.join("systemos.img"))?)?;
+    install_root(&root, ikernel, PHONE_V54_DEVICE, &tree, || Ok(system), Some(|| Ok(cryptex)), || {})
+}
+
+fn empty_v54_stage(root: &Path) -> Result<PathBuf> {
     let root = direct_path(root)?;
     if fs::read_dir(&root).map_err(path_err("open", &root))?.next().is_some() {
         return Err(errorf!("{}: expected an empty staging root", root.display()));
@@ -343,12 +353,50 @@ pub fn install_v54_image(image: &Path, device_tree: &Path, root: &Path, ikernel:
             Ok(_) => return Err(errorf!("{}: staging path already exists", path.display())),
         }
     }
-    let tree = staged_file(device_tree)?;
+    Ok(root)
+}
+
+/// Install the phone tool's hash-verified staging copies. The original
+/// archives remain on the build host. Consume the large staging copy only
+/// after System extraction succeeds, before allocating the OS cryptex.
+pub fn install_v54_upgrade(firmware: &Path, root: &Path, ikernel: &Path, build: &str, names: [&str; 3]) -> Result<()> {
+    let root = empty_v54_stage(root)?;
+    let firmware = direct_path(firmware)?;
+    let work = firmware.parent().ok_or_else(|| errorf!("missing staging directory"))?;
+    if build.is_empty()
+        || !build.bytes().all(|b| b.is_ascii_alphanumeric())
+        || work.file_name() != Some(format!(".v54-{build}").as_ref())
+        || root != work.join(".prepare/root")
+        || firmware != work.join("firmware")
+        || names.iter().any(|n| Path::new(n).file_name() != Some(n.as_ref()))
+        || names[0] != "DeviceTree.v54ap.im4p"
+        || !names[1].ends_with(".dmg.aea")
+        || !names[2].ends_with(".dmg.aea")
+        || names[1] == names[2]
+    {
+        return Err(errorf!("expected the private V54 upgrade stage and three distinct firmware members"));
+    }
+    let tree = staged_file(&firmware.join(names[0]))?;
     let ikernel = staged_file(ikernel)?;
     let ikernel = ikernel.to_str().ok_or_else(|| errorf!("non-UTF-8 ikernel path"))?;
-    let system = Image::open_plain(&staged_file(&image.join("os.img"))?)?;
-    let cryptex = Image::open_plain(&staged_file(&image.join("systemos.img"))?)?;
-    install_root(&root, ikernel, PHONE_V54_DEVICE, &tree, || Ok(system), Some(|| Ok(cryptex)), || {})
+    let system = staged_file(&firmware.join(names[1]))?;
+    let cryptex = staged_file(&firmware.join(names[2]))?;
+    install_root(
+        &root,
+        ikernel,
+        PHONE_V54_DEVICE,
+        &tree,
+        || open_image(&system),
+        Some(|| {
+            if root_build(&root)? != build {
+                return Err(errorf!("unexpected System build in {build} upgrade"));
+            }
+            let image = open_image(&cryptex)?;
+            remove(&system)?;
+            Ok(image)
+        }),
+        || {},
+    )
 }
 
 /// Restore only the stock iPhone OS cryptex into an empty private staging directory.
@@ -487,6 +535,22 @@ pub fn progress_bytes(files: i64, bytes: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v54_upgrade_never_consumes_an_original_firmware_directory() {
+        let stage = crate::util::testutil::TempDir::new();
+        let root = stage.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let archive = stage.path().join("original.dmg.aea");
+        fs::write(&archive, b"original").unwrap();
+        let names = ["DeviceTree.v54ap.im4p", "original.dmg.aea", "other.dmg.aea"];
+        assert!(install_v54_upgrade(stage.path(), &root, &archive, "99X1", names)
+            .unwrap_err()
+            .to_string()
+            .contains("private V54"));
+        assert_eq!(fs::read(archive).unwrap(), b"original");
+        assert!(fs::read_dir(root).unwrap().next().is_none());
+    }
     use crate::util::testutil::TempDir;
 
     #[test]

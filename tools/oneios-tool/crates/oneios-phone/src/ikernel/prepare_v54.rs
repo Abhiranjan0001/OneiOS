@@ -4,6 +4,7 @@
 mod guest;
 mod repair;
 pub(super) mod storage;
+pub(super) mod upgrade;
 use repair::{refuse_live_repair, repair_firmware};
 
 use super::{enrich_identity_file, load_sync_identity_profile, sync_native_cellular, Adb};
@@ -18,7 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 const TREE: &str = "DeviceTree.v54ap.im4p";
-const TREE_SHA: &str = "deca7bb0a630db97c48b11bfc52df1c08142ace26780ae91405afb54e6bbe4d6";
+pub(super) const TREE_SHA: &str = "deca7bb0a630db97c48b11bfc52df1c08142ace26780ae91405afb54e6bbe4d6";
 const PROFILE: &str = "runtime/lib/profiles/ios-27.2.1-iPhone18-2.toml";
 const BUNDLE: &str = "reims-graphics.bundle";
 const GIB: u64 = 1 << 30;
@@ -46,7 +47,7 @@ pub(super) fn remote(adb: &Adb, check: bool, repair: bool) -> Result<()> {
     Ok(())
 }
 
-fn optional(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(super) fn optional(path: &Path) -> Result<Option<fs::Metadata>> {
     match path.symlink_metadata() {
         Ok(m) => Ok(Some(m)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -54,13 +55,13 @@ fn optional(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
-fn regular(path: &Path) -> Result<u64> {
+pub(super) fn regular(path: &Path) -> Result<u64> {
     let m = path.symlink_metadata().with_context(|| path.display().to_string())?;
     ensure!(m.is_file() && path.canonicalize()? == path, "expected an ordinary file at {}", path.display());
     Ok(m.len())
 }
 
-fn configured_root(stage: &Path) -> Result<(PathBuf, String)> {
+pub(super) fn configured_root(stage: &Path) -> Result<(PathBuf, String)> {
     let mut configured = "";
     let mut config = String::new();
     for name in ["image/xnuhost.conf", "image/overlay/userland/xnuhost.conf", "config/xnuhost.conf"] {
@@ -105,7 +106,7 @@ fn verify_root(kernel: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn available_bytes(dir: &File) -> Result<u64> {
+pub(super) fn available_bytes(dir: &File) -> Result<u64> {
     let mut vfs = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: dir owns the descriptor and the writable struct is used only on success.
     let stat = unsafe {
@@ -233,7 +234,7 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                 }
                 repair_firmware(stage, &lock.0, &kernel, &root, &problem)?;
             }
-            if root == stage.join("ikernel-root") && guest::v54(&root)? {
+            if root == stage.join("ikernel-root") && guest::v54(stage, &root)? {
                 let payload = guest::Payload::load(stage, &config)?;
                 if !payload.current(&root)? {
                     if check {

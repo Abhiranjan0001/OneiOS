@@ -209,7 +209,7 @@ fn publish_cryptex(candidate: &Path, live: &Path, had_old: bool, verify: impl Fn
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+pub(super) fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
     rename_atomic(a, b, libc::RENAME_EXCHANGE as libc::c_uint)
 }
 
@@ -230,7 +230,7 @@ fn rename_atomic(a: &Path, b: &Path, flags: libc::c_uint) -> std::io::Result<()>
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn exchange(_: &Path, _: &Path) -> std::io::Result<()> {
+pub(super) fn exchange(_: &Path, _: &Path) -> std::io::Result<()> {
     Err(std::io::Error::other("repair needs atomic directory exchange on the phone"))
 }
 

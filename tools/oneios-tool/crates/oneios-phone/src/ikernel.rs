@@ -11,6 +11,7 @@
 //!   IPSW members are downloaded there by the staged runtime's own `oneios-tool remotezip get` (no copy on this
 //!   computer), then `fwprep install` (iDroid's, Go) makes `ikernel/root`. Detached; its log is `prepare`.
 //! - `prepare-v54`: verify the takeover root, or create it once from the verified 24B156 image while One UI runs.
+//! - `upgrade-v54`: prepare an independent V54 root and disk from pinned firmware, retaining the source Data tree.
 //! - `run PROGRAM [ARGS]`: one guest program (iDroid's scripts/run.sh), its output printed and kept as a log.
 //! - `boot`: `/sbin/launchd` in the background (iDroid's scripts/boot.sh), log `ikernel`. Headless: One UI's display
 //!   is not touched (taking the screen over is the existing `phone switch` path's alone).
@@ -136,6 +137,62 @@ pub enum Command {
         /// New private output directory
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Save the three largest V54 firmware directories to a new private tar.zst, omitting guest Data
+    FirmwareBackup {
+        #[arg(long, required_unless_present = "local", conflicts_with = "local")]
+        out: Option<PathBuf>,
+        /// Produce the source tree digest on the stopped phone
+        #[arg(long, hide = true)]
+        local: Option<PathBuf>,
+    },
+    /// Move three V54 firmware directories to an already verified archive, or restore them.
+    FirmwareOffload {
+        #[arg(long)]
+        archive: PathBuf,
+        /// Restore the archived folders to the matching V54 slot instead of freeing space.
+        #[arg(long, conflicts_with = "check")]
+        restore: bool,
+        /// Only compare the archive with the current firmware
+        #[arg(long)]
+        check: bool,
+        #[arg(long, hide = true, requires = "local")]
+        verified: Option<String>,
+        #[arg(long, hide = true, requires = "verified")]
+        local: Option<PathBuf>,
+    },
+    /// Select a verified, stopped V54 root and its disk. Retains the previous pair in the other slot.
+    SelectV54 {
+        #[arg(value_parser = prepare_v54::upgrade::build_arg)]
+        build: String,
+        #[arg(long, value_name = "STAGE")]
+        local: Option<PathBuf>,
+    },
+    /// Stage an independent iPhone18,2 root and disk. Does not select the new root or start iOS.
+    UpgradeV54 {
+        /// On the host, the verified AEA archives and DeviceTree from image fetch
+        #[arg(long, required_unless_present = "local", conflicts_with = "local")]
+        firmware: Option<PathBuf>,
+        /// Trusted IPSW profile. Defaults to the named file under profiles/ from image fetch.
+        #[arg(long, conflicts_with = "local")]
+        profile: Option<PathBuf>,
+        #[arg(long, hide = true, requires = "local", value_parser = prepare_v54::upgrade::build_arg)]
+        build: Option<String>,
+        /// Prepare an already staged private slot on this phone
+        #[arg(long, value_name = "STAGE")]
+        local: Option<PathBuf>,
+    },
+    /// Reclaim a verified duplicate SystemOS archive from a published V54 slot, even while iOS runs.
+    CleanV54 {
+        /// Host input directory retaining the original encrypted archive and fetch receipt
+        #[arg(long)]
+        firmware: PathBuf,
+        /// Trusted IPSW profile, defaulting to the file named in the fetch receipt
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        /// Verify both copies and report reclaimable bytes without removing anything
+        #[arg(long)]
+        check: bool,
     },
     /// Show or change native iOS storage capacity. Shared disk space, no resizing or deleting files.
     Storage {
@@ -2036,6 +2093,30 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
     if let Command::TransitionEvidence { path } = &command {
         return transitions::evidence::report(path).map(|_| 0);
     }
+    if let Command::FirmwareBackup { local: Some(stage), .. } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        return backup::local_digest(stage).map(|_| 0);
+    }
+    if let Command::FirmwareOffload { local: Some(stage), verified: Some(record), archive, restore, check } = &command {
+        if serial.is_some() || archive != Path::new("-") || *check {
+            bail!("invalid local firmware offload");
+        }
+        return backup::local_offload(stage, record, *restore).map(|_| 0);
+    }
+    if let Command::SelectV54 { local: Some(stage), build } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        return prepare_v54::upgrade::select(stage, build).map(|_| 0);
+    }
+    if let Command::UpgradeV54 { local: Some(stage), build, .. } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        return prepare_v54::upgrade::prepare(stage, build.as_deref().context("missing --build")?).map(|_| 0);
+    }
     if let Command::PrepareV54 { local: Some(stage), check, repair } = &command {
         if serial.is_some() {
             bail!("choose --local or --serial");
@@ -2078,6 +2159,23 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::Netbench { from } => netbench::run(&adb, &from).map(|_| 0),
         Command::PrepareV54 { check, repair, .. } => prepare_v54::remote(&adb, check, repair).map(|_| 0),
         Command::Backup { out } => backup::run(&adb, &out).map(|_| 0),
+        Command::FirmwareBackup { out, .. } => backup::firmware(&adb, &out.context("missing --out")?).map(|_| 0),
+        Command::FirmwareOffload { archive, restore, check, .. } => {
+            backup::offload(&adb, &archive, restore, check).map(|_| 0)
+        }
+        Command::SelectV54 { build, .. } => {
+            adb.refuse_in_session()?;
+            refuse_running(&adb)?;
+            let cmd = format!("{PHONE_TOOL} phone ikernel select-v54 {build} --local {}", crate::adb::STAGE);
+            print!("{}", adb.root_ok(&cmd, "selecting the native V54 installation")?);
+            Ok(0)
+        }
+        Command::UpgradeV54 { firmware, profile, .. } => {
+            prepare_v54::upgrade::remote(&adb, &firmware.context("missing --firmware")?, profile.as_deref()).map(|_| 0)
+        }
+        Command::CleanV54 { firmware, profile, check } => {
+            prepare_v54::upgrade::clean(&adb, &firmware, profile.as_deref(), check).map(|_| 0)
+        }
         Command::Storage { gib, auto, json, .. } => {
             let mut cmd = format!("{PHONE_TOOL} phone ikernel storage --local {}", crate::adb::STAGE);
             if let Some(size) = gib {
