@@ -126,8 +126,8 @@ pub(crate) fn install_entries(system: bool, cache_dir: &str) -> EntryFilter {
     let cache_dir = cache_dir.to_string();
     Box::new(move |dir: &str, mut entries: Vec<DirEntry>| {
         if system && dir.is_empty() {
-            // The APFS driver's placeholder does not belong in the root.
-            entries.retain(|e| e.name != ".file");
+            // The System volume's .file is a real catalog entry checked by
+            // MobileSoftwareUpdate's pre.bom. Keep the original inode.
             return entries;
         }
         if cache_dir.is_empty() || dir != cache_dir {

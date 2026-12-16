@@ -244,6 +244,19 @@ relative targets, descriptor-relative lookups, non-directories, missing
 targets, loops and the Darwin `/.nofollow/` prefix. The change leaves
 mutating operations and package verification unchanged.
 
+**Verified on the S24 Ultra, 2026-12-16.** The next manual download
+finished at 05:42:54 UTC. The verifier got past `source/` and reached
+`Verifying with the pre.bom`. At 05:43:33 UTC, error 3 reported
+`'./.file' is missing` on the installed root and recommended a full
+replacement. The previous extractor omitted this APFS entry. Fresh
+extraction now retains the actual entry and the guest's mode and ownership
+on Linux and Android. The host fixture checks the zero-byte file, mode
+0000 and owner 0:80. This change postdates the 24C69 phone installation.
+The guest
+also has a modified launchd cache and a prepared dyld cache. A stock
+delta requires the original system files. There is no native OTA
+snapshot or restore handoff to apply it to the extracted directory.
+
 ## First deliverable and cutover gates
 
 1. Pin the upstream source and record this boundary. This commit is that
