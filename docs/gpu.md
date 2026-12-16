@@ -3271,6 +3271,15 @@ enforcing and the restored hashes matched.
 
 #### S24 Ultra swap pacing
 
+On the native iPhone18,2 guest, IOMobileFramebuffer selector 5 supplies
+the SwapEnd layout by byte count. The 1760-byte layout has its swap ID
+at 0x98. The 2096-byte layout moves the ID, layer list and event port
+tables forward 64 bytes. Event values stay at their original offsets.
+Both layouts have host tests. On SM-S928B, 24C69 on 2026-12-16, the
+larger record decoded a valid surface and produced a first frame at
+498517.168. The earlier decoder saw only surface zero. The shared cache
+on this build keeps its own compositor code.
+
 Motion-p on SM-S928B (24B156, 2026-12-15) used the motion-m driver,
 Reims and guest files with [bounded SwapBegin waits](native-runtime.md).
 The runtime was built from [5af86cb1](https://github.com/akshaynexus/OneiOS/commit/5af86cb168bba558d92092a32f4f5e7e459336e1)

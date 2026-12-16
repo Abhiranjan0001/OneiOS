@@ -3307,8 +3307,13 @@ impl Swap {
     /// [`kSwapNotAPort`]: the word is no port name at all, so the slot is skipped).
     fn read(record: &[u8], mut resolve: impl FnMut(u32, bool, u64) -> u64) -> (Self, [u32; 4]) {
         let word = |off| u32::from_le_bytes(record[off..off + 4].try_into().unwrap());
-        let mut swap = Self { id: word(0x98), ..Default::default() };
-        let layers = std::array::from_fn(|i| word(0x9c + 4 * i));
+        // IOMobileFramebuffer passes the size of its swap state to selector 5.
+        // The 0x830-byte ABI expands the event-value area before the swap ID.
+        // Both the layer list and port tables move by 64 bytes, while the
+        // first five wait and signal values retain their original positions.
+        let extra = if record.len() == 0x830 { 0x40 } else { 0 };
+        let mut swap = Self { id: word(0x98 + extra), ..Default::default() };
+        let layers = std::array::from_fn(|i| word(0x9c + extra + 4 * i));
         let mut not_ports = 0u32;
         if record.len() >= 0x2d0 {
             for slot in 0..5 {
@@ -3316,7 +3321,7 @@ impl Swap {
                     (0x2a8, 0x50, false, &mut swap.waits, &mut swap.unresolved_waits),
                     (0x2bc, 0x78, true, &mut swap.signals, &mut swap.unresolved_signals),
                 ] {
-                    let port = word(port_at + 4 * slot);
+                    let port = word(port_at + extra + 4 * slot);
                     if port != 0 {
                         let off = value_at + 8 * slot;
                         let value = u64::from_le_bytes(record[off..off + 8].try_into().unwrap());
@@ -7419,7 +7424,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         }
                         logf!("  SwapEnd state: %s", line.as_ptr() as *const c_char);
                     }
-                    // The 24B156 SwapEnd record names a swap, four layers, and five event slots.
+                    // Decode the layout from the size supplied by SwapEnd.
                     let (mut swap, layers) = Swap::read(&inband, swap_event_name);
                     for (layer, id) in layers.into_iter().enumerate() {
                         let Some(surface) = SwapSurface::hold(id) else { continue };
@@ -8300,6 +8305,34 @@ mod tests {
         assert_eq!(layers, [77, 0, 0, 88]);
         assert_eq!((swap.waits[0].name, swap.waits[0].value), (1041, 123));
         assert_eq!((swap.signals[0].name, swap.signals[0].value), (1042, 456));
+    }
+
+    #[test]
+    fn framebuffer_reads_extended_swap_state_without_using_legacy_offsets() {
+        let mut record = [0u8; 0x830];
+        for (offset, value) in [
+            (0x98, 100u32),
+            (0x9c, 101),
+            (0xd8, 9),
+            (0xdc, 77),
+            (0xe8, 88),
+            (0x2a8, 102),
+            (0x2bc, 103),
+            (0x2f8, 41),
+            (0x2fc, 42),
+        ] {
+            record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        record[0x70..0x78].copy_from_slice(&123u64.to_le_bytes());
+        record[0x78..0x80].copy_from_slice(&456u64.to_le_bytes());
+        let (swap, layers) = Swap::read(&record, |port, signal, value| {
+            assert!(matches!((port, signal, value), (41, false, 123) | (42, true, 456)));
+            u64::from(port)
+        });
+        assert_eq!(swap.id, 9);
+        assert_eq!(layers, [77, 0, 0, 88]);
+        assert_eq!((swap.waits.len(), swap.signals.len()), (1, 1));
+        assert_eq!((swap.waits[0].name, swap.signals[0].name), (41, 42));
     }
 
     #[test]
