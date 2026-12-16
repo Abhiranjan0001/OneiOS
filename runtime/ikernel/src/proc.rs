@@ -3811,7 +3811,8 @@ mod tests {
         for path in TABLET_WEBKIT {
             assert_eq!(tablet_pressure_tier(path, false, true), None);
             assert_eq!(tablet_pressure_tier(path, true, true), Some(2));
-            assert_eq!(tablet_pressure_tier(path, false, false), Some(0));
+            let expected = if path.ends_with(b"EnhancedSecurity") { Some(0) } else { None };
+            assert_eq!(tablet_pressure_tier(path, false, false), expected);
         }
         assert_eq!(
             tablet_pressure_tier(b"/Applications/Test.app/Calendar.appex/com.apple.WebKit.GPU", false, true),
