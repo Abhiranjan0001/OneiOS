@@ -222,6 +222,12 @@ pub enum Command {
         #[arg(long)]
         out: std::path::PathBuf,
     },
+    /// List the installed camctl's advertised sensor modes and controls while One UI is active.
+    CameraModes {
+        /// Camera provider to enumerate. No stream is opened.
+        #[arg(long, value_parser = ["hal", "ndk"], default_value = "hal")]
+        backend: String,
+    },
     /// With Camera open in native iOS, tap the shutter once and copy the one new photo privately.
     CameraPhoto {
         /// New local path without an extension. The command appends .HEIC or .JPG.
@@ -712,6 +718,19 @@ fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
     log::log(&adb, &log::Options { file: a.file, tail: a.tail, follow: a.follow, save, analyze: a.analyze }, filter)
 }
 
+fn camera_modes_script(backend: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(matches!(backend, "hal" | "ndk"), "unsupported camera backend");
+    Ok(format!(
+        r#"
+if pidof xnuhost ikernel >/dev/null 2>&1; then echo "return to One UI first" >&2; exit 2; fi
+ctl={}/runtime/bin/camctl
+if [ ! -x "$ctl" ] || [ -L "$ctl" ]; then echo "missing staged camctl" >&2; exit 2; fi
+exec toybox timeout -k 1 15 "$ctl" --backend {backend} modes
+"#,
+        adb::STAGE
+    ))
+}
+
 /// Run a parsed command; the exit status.
 pub fn main(cli: Cli) -> i32 {
     let Cli { serial: named, command } = cli;
@@ -836,6 +855,16 @@ pub fn main(cli: Cli) -> i32 {
             Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
         }
         Command::Screenshot { out } => Adb::connect(serial).and_then(|adb| screenshot::run(&adb, &out)),
+        Command::CameraModes { backend } => Adb::connect(serial).and_then(|adb| {
+            let script = camera_modes_script(&backend)?;
+            let report = adb.root_ok(&script, "reading the staged camera modes")?;
+            anyhow::ensure!(
+                report.lines().any(|s| s.starts_with("oneios-camera-modes-v1 ")),
+                "no camera modes returned, stage an updated runtime/bin/camctl"
+            );
+            print!("{report}");
+            Ok(())
+        }),
         Command::CameraPhoto { output_base, tap } => {
             Adb::connect(serial).and_then(|adb| screenshot::camera_photo(&adb, &output_base, tap[0], tap[1]))
         }
@@ -1092,6 +1121,18 @@ mod cli_tests {
             }
             _ => panic!("expected Command::PullLog"),
         }
+    }
+
+    #[test]
+    fn camera_modes_only_accepts_read_only_device_backends() {
+        for backend in ["hal", "ndk"] {
+            let script = camera_modes_script(backend).unwrap();
+            assert!(script.contains("pidof xnuhost ikernel"));
+            assert!(script.contains(&format!("--backend {backend} modes")));
+            assert!(TestPhoneCli::try_parse_from(["phone", "camera-modes", "--backend", backend]).is_ok());
+        }
+        assert!(camera_modes_script("test").is_err());
+        assert!(TestPhoneCli::try_parse_from(["phone", "camera-modes", "--backend", "test"]).is_err());
     }
 
     #[test]

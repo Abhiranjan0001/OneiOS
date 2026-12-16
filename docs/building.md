@@ -1323,6 +1323,11 @@ Verify automatic reconnection after a second sync and boot.
 
 ### Updating native V54 camera support
 
+With One UI active and the matching `camctl` staged, run `oneios-tool phone camera-modes`
+for HAL characteristics or `oneios-tool phone camera-modes --backend ndk` for the
+Android camera service view. Both report stream sizes and controls without opening
+a camera. Verify actual stream combinations by capturing with the installed provider.
+
 For a [provider-only update](port-handoff/boot39-camera.md) on an existing compatible runtime,
 select `--guest-parts camera` and use just `--camera-provider` in the sync above. This stages
 the signed ISP.mediacapture with the V54 profile, including the rear secondary stream configuration.

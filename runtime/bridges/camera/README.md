@@ -88,6 +88,11 @@ size (the same if the camera has it, else the largest of the same shape below it
 range at that rate, else the nearest). A role goes first to a camera listed by itself, then to a logical camera, last
 to a physical camera that is only reached through its logical camera.
 
+`camctl --backend hal modes` and `camctl --backend ndk modes` report all IDs, including unselected ones.
+The `oneios-camera-modes-v1` rows describe static characteristics. The `oneios-camera-streams-v1` rows
+separate default and maximum-pixel-mode outputs. These can exceed transport limits. This command
+does not open a stream or change the separate `inventory` format used by V54.
+
 ## The first phone run (2026-11-11), the cause and the fix
 
 SM-S928B, Android 17 (`CP2A.260605.016.S928BXXU6EZIF`), fork 0.4.75, runtime 0.1.1, root through KernelSU, One UI

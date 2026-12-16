@@ -4,6 +4,7 @@
 //! ```text
 //!   camctl [options] list                     the cameras of the back end, with the role each one gets
 //!   camctl [options] inventory                read-only oneios-camera-v1 records for native profile selection
+//!   camctl [options] modes                    all advertised output sizes and control modes, without capture
 //!   camctl [options] capture                  opens a camera, takes frames out of the ring, writes one as a PNG
 //!   camctl [options] helper PATH              the same through the helper process (PATH = oneios-camera), the
 //!                                             way xnuhost uses it: socket, ring descriptor, frame notes
@@ -23,7 +24,7 @@
 use crate::convert::{nv12_to_rgb, png_write};
 use crate::core::Core;
 use crate::link::{Camera, Event};
-use crate::meta::CamInfo;
+use crate::meta::{id_hex, CamInfo, CAM_TAG_SENSOR_PIXEL_MODE, FORMAT_YUV_420_888};
 use crate::proto::{OcFrame, Role, OC_FACING_BACK, OC_FACING_FRONT, OC_FRAME_BYTES_MAX, OC_MAX_CAMERAS};
 use crate::proto::{OC_MAX_HEIGHT, OC_MAX_WIDTH};
 use crate::ring::RingReader;
@@ -117,6 +118,92 @@ fn print_camera(index: usize, c: &CamInfo) {
     println!("{line}");
 }
 
+/// Preserve Android enum values, including future and vendor-specific values. A dash
+/// distinguishes unavailable metadata from a zero enum or a fixed-focus lens.
+fn mode_records(c: &CamInfo) -> String {
+    use std::collections::BTreeMap;
+    use std::fmt::{Display, Write};
+
+    fn csv(values: impl IntoIterator<Item = impl Display>) -> String {
+        let mut result = String::new();
+        for value in values {
+            if !result.is_empty() {
+                result.push(',');
+            }
+            let _ = write!(result, "{value}");
+        }
+        if result.is_empty() {
+            "-".into()
+        } else {
+            result
+        }
+    }
+    fn dimensions(size: Option<(i32, i32)>) -> String {
+        csv(size.map(|(w, h)| format!("{w}x{h}")))
+    }
+    let modes = &c.modes;
+    let route = format!("role={} id_hex={}", c.role.name(), id_hex(&c.id));
+    let mut result = format!(
+        "oneios-camera-modes-v1 {route} parent_hex={} facing={} logical={} sensor={} maximum_sensor={} capabilities={} pixel_mode_key={} aperture_key={} apertures={} focal_mm={} min_focus_d={} manual_focus={} manual_exposure={} zoom={} iso={} exposure_ns={} fps={}",
+        id_hex(&c.parent), facing_name(c.facing).trim(), u8::from(c.logical),
+        dimensions((c.pixel_w > 0 && c.pixel_h > 0).then_some((c.pixel_w,c.pixel_h))), dimensions(modes.maximum_pixels),
+        csv(&modes.capabilities), csv(modes.has_request_key(CAM_TAG_SENSOR_PIXEL_MODE).map(u8::from)),
+        csv(modes.has_request_key(0x80000).map(u8::from)), csv(&modes.apertures), csv(&modes.focal_lengths),
+        csv(c.min_focus_distance), csv(c.manual_focus_supported.map(u8::from)),
+        csv(c.manual_exposure_supported.map(u8::from)), csv(c.zoom_range.map(|(a,b)| format!("{a},{b}"))),
+        csv(c.iso_range.map(|(a,b)| format!("{a},{b}"))), csv(c.exposure_time_range.map(|(a,b)| format!("{a},{b}"))),
+        csv(c.fps.iter().map(|(lo,hi)| format!("{lo}-{hi}"))),
+    );
+    for (name, values) in [
+        ("af", &c.af_modes),
+        ("ae", &modes.ae),
+        ("awb", &modes.awb),
+        ("ois", &modes.ois),
+        ("video_stabilization", &modes.video_stabilization),
+        ("noise_reduction", &modes.noise_reduction),
+        ("edge", &modes.edge),
+        ("aberration", &modes.aberration),
+        ("hot_pixel", &modes.hot_pixel),
+        ("shading", &modes.shading),
+        ("tonemap", &modes.tonemap),
+        ("distortion", &modes.distortion),
+    ] {
+        let _ = write!(result, " {name}={}", csv(values));
+    }
+    for (pixel_mode, outputs) in [("default", &modes.outputs), ("maximum", &modes.maximum_outputs)] {
+        let mut groups = BTreeMap::<i32, Vec<(i32, i32)>>::new();
+        for &(format, w, h) in outputs {
+            groups.entry(format).or_default().push((w, h));
+        }
+        if pixel_mode == "default" && outputs.is_empty() && !c.sizes.is_empty() {
+            // Synthetic test cameras provide only the regular YUV sizes.
+            groups.insert(FORMAT_YUV_420_888, c.sizes.clone());
+        }
+        for (code, mut sizes) in groups {
+            // Camera3 reports JPEG as BLOB. The NDK may instead return AIMAGE_FORMAT_JPEG.
+            let format = match code {
+                FORMAT_YUV_420_888 => "yuv",
+                0x21 | 0x100 => "jpeg",
+                0x20 => "raw16",
+                0x22 => "private",
+                0x24 => "raw_opaque",
+                0x25 => "raw10",
+                0x26 => "raw12",
+                0x36 => "p010",
+                _ => "other",
+            };
+            sizes.sort_unstable_by_key(|&(w, h)| std::cmp::Reverse((i64::from(w) * i64::from(h), w, h)));
+            sizes.dedup();
+            let _ = write!(
+                result,
+                "\noneios-camera-streams-v1 {route} pixel_mode={pixel_mode} format={format} sizes={} code={code:#x}",
+                csv(sizes.into_iter().map(|(w, h)| format!("{w}x{h}")))
+            );
+        }
+    }
+    result
+}
+
 #[derive(Default)]
 struct Stats {
     frames: u64,
@@ -194,7 +281,7 @@ fn report(s: &Stats, f: &OcFrame, nv12: &[u8], out: &str, raw: Option<&str>, ope
     0
 }
 
-const USAGE: &str = "usage: camctl [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | inventory | capture | helper PATH-TO-oneios-camera | torch off|1..100";
+const USAGE: &str = "usage: camctl [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | inventory | modes | capture | helper PATH-TO-oneios-camera | torch off|1..100";
 
 struct Options {
     backend: String,
@@ -289,7 +376,7 @@ fn options(args: &[String]) -> Option<Options> {
                 o.raw = Some(v.to_owned());
                 i += 1;
             }
-            ("list" | "inventory" | "capture", _) if o.command.is_empty() => o.command = a.to_owned(),
+            ("list" | "inventory" | "modes" | "capture", _) if o.command.is_empty() => o.command = a.to_owned(),
             ("helper", Some(v)) if o.command.is_empty() => {
                 o.command = a.to_owned();
                 o.helper = Some(v.to_owned());
@@ -474,7 +561,7 @@ pub fn main() -> i32 {
         eprintln!("{USAGE}");
         return 2;
     };
-    if o.command == "inventory" {
+    if matches!(o.command.as_str(), "inventory" | "modes") {
         let cameras = match crate::core::inventory(&o.backend) {
             Ok(cameras) => cameras,
             Err(e) => {
@@ -482,6 +569,12 @@ pub fn main() -> i32 {
                 return 1;
             }
         };
+        if o.command == "modes" {
+            for camera in &cameras {
+                println!("{}", mode_records(camera));
+            }
+            return i32::from(cameras.is_empty());
+        }
         let mut emitted = false;
         for line in cameras.iter().filter_map(CamInfo::inventory_line) {
             println!("{line}");
@@ -520,6 +613,8 @@ mod tests {
 
     #[test]
     fn command_lines() {
+        assert_eq!(options(&args("--backend hal modes")).unwrap().command, "modes");
+        assert!(options(&args("modes capture")).is_none());
         let o = options(&args("--camera front --size 640x480 --fps 60 --frames 5 capture")).unwrap();
         assert!(o.which == "front" && o.width == 640 && o.height == 480 && o.fps == 60 && o.frames == 5);
         assert_eq!(o.command, "capture");
@@ -537,5 +632,54 @@ mod tests {
         assert!(options(&args("--size big capture")).is_none());
         assert!(options(&args("list capture")).is_none());
         assert!(options(&args("--frames 0 list")).is_none());
+    }
+
+    #[test]
+    fn modes_separate_pixel_modes_and_keep_all_output_sizes() {
+        use crate::meta::{tests::Builder, *};
+        let mut camera = CamInfo::named("7", "0");
+        camera.role = Role::Tele5;
+        let m = Builder::new()
+            .bytes(CAM_TAG_LENS_FACING, &[1])
+            .i32s(
+                CAM_TAG_STREAM_CONFIGURATIONS,
+                &[
+                    0x23, 1920, 1080, 0, 0x23, 8160, 6120, 0, 0x23, 1920, 1080, 0, 0x23, 240, 320, 1, 0x21, 8160, 6120,
+                    0, 0x25, -1, 1, 0, 0x26, 123, 456,
+                ],
+            )
+            .i32s(CAM_TAG_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION, &[0x20, 16320, 12240, 0, 0x23, 16320, 12240, 0])
+            .i32s(CAM_TAG_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION, &[16320, 12240])
+            .bytes(CAM_TAG_CAPABILITIES, &[1, 3, 16])
+            .i32s(CAM_TAG_AVAILABLE_REQUEST_KEYS, &[CAM_TAG_SENSOR_PIXEL_MODE as i32])
+            .f32s(CAM_TAG_LENS_APERTURES, &[3.4, 4.0, f32::NAN])
+            .bytes(CAM_TAG_AF_AVAILABLE_MODES, &[0, 1, 4])
+            .bytes(0xa0002, &[0, 1, 2])
+            .bytes(0x30002, &[0, 2])
+            .bytes(0x00004, &[1, 2])
+            .bytes(0x60001, &[1])
+            .bytes(0x100002, &[0, 1, 2])
+            .bytes(0x130005, &[0, 1, 2, 3])
+            .finish();
+        camera.read(&m[..]);
+        let report = mode_records(&camera);
+        assert!(report.starts_with("oneios-camera-modes-v1 role=tele5 id_hex=37 parent_hex=30 "));
+        assert!(report.contains(
+            "maximum_sensor=16320x12240 capabilities=1,3,16 pixel_mode_key=1 aperture_key=0 apertures=3.4,4"
+        ));
+        assert!(report.contains("af=0,1,4 ae=-"));
+        assert!(
+            report.contains("noise_reduction=0,1,2 edge=0,2 aberration=1,2 hot_pixel=1 shading=0,1,2 tonemap=0,1,2,3")
+        );
+        assert!(report.contains("pixel_mode=default format=yuv sizes=8160x6120,1920x1080 code=0x23"));
+        assert!(report.contains("pixel_mode=default format=jpeg sizes=8160x6120"));
+        assert!(report.contains("pixel_mode=maximum format=raw16 sizes=16320x12240"));
+        assert!(report.contains("pixel_mode=maximum format=yuv sizes=16320x12240"));
+        assert_eq!(report.lines().count(), 5);
+        assert!(!camera.sizes.contains(&(16320, 12240)));
+        assert!(camera.inventory_line().unwrap().contains("still_w=1920 still_h=1080"));
+        camera.read(&[][..]);
+        assert_eq!(camera.modes, CameraModes::default());
+        assert_eq!(mode_records(&camera).lines().count(), 1);
     }
 }

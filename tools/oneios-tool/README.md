@@ -4941,6 +4941,11 @@ Stage matching `camctl` and `oneios-camera` binaries first. The default
 `--camera-lenses auto` reads HAL characteristics. Only older SM-S928 runtimes
 without inventory support use the original profile automatically. Use `hal`
 to require enumeration or `s24` to restore the SM-S928 profile explicitly.
+While One UI is active, `phone camera-modes [--backend hal|ndk]` runs the
+staged `camctl` without starting a stream. HAL is the default. The rows
+include available focus, exposure and processing modes and the advertised
+sizes by pixel mode and format. The command refuses a running guest.
+
 With Camera open, `phone camera-photo BASE --tap X Y` taps the confirmed
 shutter position once in screen percentages and privately copies the one
 new JPEG or HEIC. The image remains in Photos. See the
