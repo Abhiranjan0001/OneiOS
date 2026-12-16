@@ -117,7 +117,7 @@ fn asset_service(root: &Path, cache: &[u8]) -> Result<(Option<Vec<u8>>, bool)> {
             return Ok((None, false));
         }
         let before = spec.len();
-        crate::launchd::make_on_demand(spec);
+        crate::launchd::make_on_demand(spec, false);
         if before != spec.len() {
             return Ok((Some(crate::plistx::marshal_binary(&doc)?), true));
         }
@@ -143,7 +143,7 @@ fn asset_service(root: &Path, cache: &[u8]) -> Result<(Option<Vec<u8>>, bool)> {
         if !spec.get("MachServices").and_then(Value::as_dictionary).is_some_and(|d| !d.is_empty()) {
             continue;
         }
-        crate::launchd::make_on_demand(spec);
+        crate::launchd::make_on_demand(spec, false);
         jobs.insert(key.clone(), job);
         return Ok((Some(crate::plistx::marshal_binary(&doc)?), true));
     }
