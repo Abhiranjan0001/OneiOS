@@ -9,6 +9,7 @@ const FAT_MAGIC_64: u32 = 0xCAFE_BABF;
 const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 const LC_CODE_SIGNATURE: u32 = 0x1D;
 const LC_BUILD_VERSION: u32 = 0x32;
+const LC_VERSION_MIN_IPHONEOS: u32 = 0x25;
 const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xFADE_0CC0;
 const CSMAGIC_CODEDIRECTORY: u32 = 0xFADE_0C02;
 const CS_ADHOC: u32 = 0x2;
@@ -139,7 +140,12 @@ fn describe_slice(data: &[u8]) -> Result<Slice, String> {
             return Err("load commands out of range".into());
         }
         let (cmd, size) = (le32(data, at)?, le32(data, at + 4)? as usize);
-        if size < 8 {
+        let min_size = match cmd {
+            LC_BUILD_VERSION => 24,
+            LC_CODE_SIGNATURE | LC_VERSION_MIN_IPHONEOS => 16,
+            _ => 8,
+        };
+        if size < min_size || size > data.len().min(32 + sizeofcmds) - at {
             return Err("bad load command".into());
         }
         if cmd == LC_CODE_SIGNATURE {
@@ -151,6 +157,11 @@ fn describe_slice(data: &[u8]) -> Result<Slice, String> {
         } else if cmd == LC_BUILD_VERSION {
             let (p, m) = (le32(data, at + 8)?, le32(data, at + 12)?);
             platform = Some(platform_name(p));
+            minos = Some(format!("{}.{}", m >> 16, (m >> 8) & 0xFF));
+        } else if cmd == LC_VERSION_MIN_IPHONEOS && platform.is_none() {
+            // Use the legacy minimum only when LC_BUILD_VERSION has not supplied a platform.
+            let m = le32(data, at + 8)?;
+            platform = Some("ios".into());
             minos = Some(format!("{}.{}", m >> 16, (m >> 8) & 0xFF));
         }
         at += size;

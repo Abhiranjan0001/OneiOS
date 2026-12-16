@@ -4533,6 +4533,10 @@ oneios-tool image tweaks cdhash FILE...
 oneios-tool image tweaks boot-check --data DATA_VOLUME [--root OS_TREE] [--ignore-owner]
 ```
 
+`image tweaks cdhash` reads `platform` and `minos` from `LC_BUILD_VERSION`.
+For older iOS binaries, `LC_VERSION_MIN_IPHONEOS` supplies the deployment
+target. A modern build command takes precedence in either order.
+
 `apply`'s options are `roottweak apply`'s (`--group`, `--no-group`, `--keep`, `--disable`, `--scale 2|3`, `--build`,
 `--any-version`, `--helpers`, `--metal-plugin`, `--metal-plugin-unchecked`, `--metal-client`, `--camera-plugin`,
 `--camera-most-compatible`, `--appos`, `--no-setup|migration|watchdogs|awake|coreanimation`, `--lighter-visuals`, `--plain-keybag`,
