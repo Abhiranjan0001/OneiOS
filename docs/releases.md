@@ -2,6 +2,13 @@
 
 ## Unreleased native runtime
 
+- **Storage.** Update `bin/ikernel` and `bin/oneios-tool` together for
+  [native storage reporting](native-runtime.md#native-iphone-storage-reporting).
+  The [OneOS editor](https://github.com/akshaynexus/OneOS/commit/b8792adb39c83c361e51719f2b04c5ebc84541c1)
+  and [CLI](building.md#native-ios-storage) share automatic and
+  custom totals on the default 24B156 iPhone root. No image rebuild is needed.
+  The v3 record splits auxiliary volume usage. iKernel exposes the containing
+  disk and answers read-only directory size requests on copy-backed storage.
 - **GPU sources.** The reference, guest, package notices and [native GPU build](port-handoff/gpu-patches.md)
   share [iDroid c5efe1f5](https://github.com/tiann/iDroid/commit/c5efe1f58703263a01c37bf9b2a7309d6f10f957).
   The builder follows the [ordered manifests](https://github.com/tiann/iDroid/pull/2130)

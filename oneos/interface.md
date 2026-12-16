@@ -754,6 +754,20 @@ the phone": why there and not in the APK). The fork runs it for one flow at a ti
   the tool's README of branch `tool-download-resume` ("Downloads on a mobile network"). A flow the
   app was ended in is started again with the same requests; the tool goes on from what `resume` kept.
 
+### Native iPhone storage
+
+The OneOS storage editor uses the verified phone tool through the root script's
+`ikernel-storage` verb. The local command is
+`oneios-tool phone ikernel storage --local STAGE --json [--gib N | --auto]`.
+The single `@@RESULT storage` JSON record has `used_bytes` (the sum of `system_bytes`,
+`data_bytes` and `update_bytes`), `available_bytes`,
+`capacity_bytes`, `max_bytes`, `host_available_bytes`, `reserve_bytes`, `limit_bytes`
+(zero selects automatic sizing) and `live`. Changes require One UI, the standard
+24B156 root and the preparation lock. Refuse out-of-range totals without modifying
+the previous setting. The value covers the OS and its data together. Automatic
+leaves 2 GiB of shared storage for Android. The next launch applies the reported
+capacity without allocating a partition. See [storage reporting](../docs/native-runtime.md#native-iphone-storage-reporting).
+
 ### iKernel firmware repair
 
 The companion app may run `oneios-tool phone ikernel prepare-v54 --local STAGE --repair`
