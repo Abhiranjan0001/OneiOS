@@ -16,9 +16,17 @@ struct Usage {
     remaining: u64,
 }
 
+fn task_limit_bytes(total: u64) -> u64 {
+    (total / 2).max(1536 << 20)
+}
+
+/// Default footprint in MiB, before subtracting live RSS or host pressure.
+pub(crate) fn default_task_limit_mb() -> u64 {
+    (task_limit_bytes(bsd_sysctl::memsize().max(0) as u64) >> 20).min(i32::MAX as u64)
+}
+
 fn remaining(total: u64, rss: u64, available: u64, reserve: u64) -> u64 {
-    let task_limit = (total / 2).max(1536 << 20);
-    task_limit.saturating_sub(rss).min(available.saturating_sub(reserve))
+    task_limit_bytes(total).saturating_sub(rss).min(available.saturating_sub(reserve))
 }
 
 fn read_proc<'a>(path: &CStr, buf: &'a mut [u8]) -> &'a [u8] {

@@ -31,6 +31,14 @@ stays out of the runtime package.
 
 ## Timer and message costs
 
+RunningBoard uses `MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB` when applications
+change state. Following [XNU's memory-limit query](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_memorystatus.c#L8148-L8174),
+iKernel returns positive limits in MiB and resolves nonpositive limits
+to the same default used by task memory reporting. Exited or missing tasks
+return `ESRCH`. This leaves live memory pressure, the return reserve and
+jetsam unchanged. On SM-S928B, 24C69 logged 88 conversion errors in the
+ten seconds starting at 07:51:00 UTC during app switching.
+
 On 24B156, BackBoard asks IOSurfaceRoot for each surface's transaction
 list while preparing frames. Selector 58 now returns an empty list for
 valid local mappings because iKernel has no transaction producers. Invalid

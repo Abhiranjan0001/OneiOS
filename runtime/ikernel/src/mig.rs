@@ -15,7 +15,7 @@ use crate::trap::Ctx;
 use crate::{ipc, memobj, proc, trap, vm};
 
 mod memory;
-pub(crate) use memory::self_limit_bytes_remaining;
+pub(crate) use memory::{default_task_limit_mb, self_limit_bytes_remaining};
 
 /// enum class Kobj : uint8_t. A newtype, not a Rust enum: the byte is read back from shared memory.
 #[repr(transparent)]

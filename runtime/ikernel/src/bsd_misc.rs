@@ -752,10 +752,22 @@ fn iopolicysys(cmd: u64, addr: u64) -> Sys {
     Sys::ok(0)
 }
 
+const MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB: u32 = 28;
+
 /// Returns true if n is one of the calls here, with its result in *out (declared in bsd.cpp).
 pub fn misc_call(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     *out = match n {
         B_memorystatus_available_memory => Sys::ok(crate::mig::self_limit_bytes_remaining()),
+        B_memorystatus_control if a[0] as u32 == MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB => {
+            // RunningBoard passes the signed MiB limit in flags. Non-positive
+            // values request the task default, even when the task is idle.
+            let limit = a[2] as i32;
+            if proc::task_of_pid(a[1] as i32) < 0 {
+                Sys::fail(d::ESRCH_)
+            } else {
+                Sys::ok(if limit > 0 { limit as u64 } else { crate::mig::default_task_limit_mb() })
+            }
+        }
         B_memorystatus_control => {
             let cmd = a[0] as u32;
             if cmd != 1 && cmd != 3 {
@@ -918,6 +930,24 @@ mod tests {
     use crate::shm;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn runningboard_converts_signed_memory_limits_for_live_tasks() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        proc::init_first(27);
+        let query = |pid, flags| {
+            let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+            let mut out = Sys::default();
+            assert!(misc_call(&mut ctx, B_memorystatus_control, &[28, pid, flags, 0, 0], &mut out));
+            out
+        };
+        let default = (crate::bsd_sysctl::memsize().max(0) as u64 >> 21).max(1536);
+        assert_eq!(query(27, u32::MAX as u64), Sys::ok(default));
+        assert_eq!(query(27, 0), Sys::ok(default));
+        assert_eq!(query(27, 512), Sys::ok(512));
+        assert_eq!(query(28, 0), Sys::fail(d::ESRCH_));
+    }
 
     // Only used when even the inherited hard limit cannot fit the production table.
     static FIXTURE_CAPACITY: OnceLock<usize> = OnceLock::new();
