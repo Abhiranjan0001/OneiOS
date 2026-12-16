@@ -11,7 +11,7 @@ use anyhow::{ensure, Context, Result};
 use oneios_fwprep::{camera, launchd};
 use oneios_package::pack;
 use std::fs::{self, DirBuilder, Permissions};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -50,6 +50,17 @@ pub(super) struct Payload {
     stamp: String,
 }
 
+fn verify_runtime_file(sums: &str, file: &str, path: &Path) -> Result<()> {
+    let hash = oneios_common::sha256_file(path)?.1;
+    let mut entries = sums.lines().filter_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let digest = fields.next()?;
+        (fields.next() == Some(file) && fields.next().is_none()).then_some(digest)
+    });
+    ensure!(entries.next() == Some(hash.as_str()) && entries.next().is_none(), "unverified runtime file {file}");
+    Ok(())
+}
+
 impl Payload {
     pub(super) fn load(stage: &Path, config: &str) -> Result<Self> {
         let runtime = stage.join("runtime");
@@ -74,6 +85,67 @@ impl Payload {
             ensure!(size > 0 || src.ends_with("wire-version-3"), "empty guest file {}", src.display());
         }
         Ok(Self { files, stamp })
+    }
+
+    fn runtime_sums(&self, stage: &Path) -> Result<String> {
+        let path = stage.join("runtime.sha256");
+        regular(&path)?;
+        let sums = fs::read_to_string(path)?;
+        ensure!(
+            self.stamp.split(':').next() == Some(oneios_common::sha256_hex(sums.as_bytes()).as_str()),
+            "runtime changed during iOS preparation. Try again"
+        );
+        Ok(sums)
+    }
+
+    fn has_companion(&self) -> bool {
+        self.files.iter().any(|(_, rel, _)| Path::new(rel).starts_with(pack::IKERNEL_APP))
+    }
+
+    /// OneOS upgrades always need the bundled app, even from a guest that
+    /// predates it. Check the package identities before fetching any firmware.
+    pub(super) fn require_companion(&self, stage: &Path) -> Result<()> {
+        ensure!(self.has_companion(), "OneiOS.app is missing. Update the OneiOS runtime before upgrading iOS");
+        let sums = self.runtime_sums(stage)?;
+        let guest = stage.join("runtime").join(pack::IKERNEL_GUEST);
+        for (name, _) in pack::IKERNEL_APP_FILES {
+            let src = guest.join(name);
+            regular(&src).context("incomplete OneiOS.app. Update the OneiOS runtime")?;
+            verify_runtime_file(&sums, &format!("{}/{name}", pack::IKERNEL_GUEST), &src)?;
+        }
+        pack::check_ikernel_guest(&guest).map_err(|e| match e {
+            pack::Stop::Failed(s) | pack::Stop::Refused(s) => anyhow::anyhow!(s),
+        })
+    }
+
+    // Legacy host-assisted upgrades may use an older kit only if there is
+    // no installed companion that the new System volume would leave behind.
+    pub(super) fn check_upgrade_kit(&self, stage: &Path, old: &Path) -> Result<()> {
+        if self.has_companion() || optional(&old.join(pack::IKERNEL_APP))?.is_some() {
+            self.require_companion(stage)?;
+        }
+        Ok(())
+    }
+
+    /// install() checked the signed bundle in the private update directory.
+    /// Re-read the final System copy against that same manifest before publication.
+    pub(super) fn verify_migrated_companion(&self, stage: &Path, old: &Path, root: &Path) -> Result<()> {
+        if !self.has_companion() {
+            return self.check_upgrade_kit(stage, old);
+        }
+        let sums = self.runtime_sums(stage)?;
+        let app = root.join(pack::IKERNEL_APP);
+        upgrade::directory(&app)?;
+        ensure!(fs::read_dir(&app)?.count() == pack::IKERNEL_APP_FILES.len(), "unexpected OneiOS.app members");
+        for (name, mode) in pack::IKERNEL_APP_FILES {
+            let target = root.join(pack::ikernel_guest_destination(name));
+            regular(&target).context("incomplete migrated OneiOS.app")?;
+            let meta = target.symlink_metadata()?;
+            ensure!(meta.nlink() == 1 && meta.mode() & 0o7777 == mode, "unexpected migrated OneiOS.app metadata");
+            verify_runtime_file(&sums, &format!("{}/{name}", pack::IKERNEL_GUEST), &target)
+                .context("migrated OneiOS.app differs from the verified runtime")?;
+        }
+        Ok(())
     }
 
     pub(super) fn current(&self, root: &Path) -> Result<bool> {
@@ -108,21 +180,14 @@ impl Payload {
         let cleanup = oneios_common::job::temp(&base);
         let tmp = base.join("new");
         fs::create_dir(&tmp)?;
-        let sums = fs::read_to_string(stage.join("runtime.sha256"))?;
+        let sums = self.runtime_sums(stage)?;
         let mut updates = Vec::new();
         for (source, rel, mode) in &self.files {
             let file = source.strip_prefix(stage.join("runtime"))?.to_str().context("guest file name")?;
             let target = tmp.join(rel);
             fs::create_dir_all(target.parent().unwrap())?;
             fs::copy(source, &target)?;
-            let hash = oneios_common::sha256_file(&target)?.1;
-            ensure!(
-                sums.lines().any(|line| {
-                    let mut fields = line.split_ascii_whitespace();
-                    fields.next() == Some(&hash) && fields.next() == Some(file) && fields.next().is_none()
-                }),
-                "unverified runtime file {file}"
-            );
+            verify_runtime_file(&sums, file, &target)?;
             updates.push((rel.as_str(), *mode));
         }
         pack::check_ikernel_guest_destination(&tmp).map_err(|e| match e {
@@ -386,18 +451,76 @@ mod tests {
         }
     }
 
-    #[test]
-    fn companion_uses_transport_names_for_checksums_and_uikit_names_on_disk() {
-        let (stage, _guard) = super::super::tests::fixture();
+    fn legacy_kit(stage: &Path) -> PathBuf {
         let guest = stage.join("runtime").join(pack::IKERNEL_GUEST);
         fs::create_dir_all(&guest).unwrap();
         for (name, _) in pack::ikernel_guest_files() {
             member(&guest, name, b"guest");
         }
         for name in ["Info.plist", "reims-graphics", "wire-version-3"] {
-            member(&stage, &format!("runtime/lib/guest/reims-graphics.bundle/{name}"), b"guest");
+            member(stage, &format!("runtime/lib/guest/reims-graphics.bundle/{name}"), b"guest");
         }
         fs::write(stage.join("runtime.sha256"), b"test").unwrap();
+        guest
+    }
+
+    #[test]
+    fn companion_upgrade_refuses_legacy_kit_if_app_would_be_lost() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let old = stage.join("old");
+        fs::create_dir(&old).unwrap();
+        let guest = legacy_kit(&stage);
+        let payload = Payload::load(&stage, "").unwrap();
+        assert!(payload.require_companion(&stage).is_err());
+        payload.check_upgrade_kit(&stage, &old).unwrap();
+        companion(&old);
+        assert!(payload.check_upgrade_kit(&stage, &old).is_err());
+        assert!(payload.verify_migrated_companion(&stage, &old, &stage.join("new")).is_err());
+        member(&guest, "Applications/OneiOS.app/OneiOS", b"incomplete");
+        assert!(Payload::load(&stage, "").is_err());
+        assert_eq!(fs::read(old.join("Applications/OneiOS.app/OneiOS")).unwrap(), b"guest");
+    }
+
+    #[test]
+    fn companion_publication_requires_all_four_verified_members_and_original_runtime() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let guest = legacy_kit(&stage);
+        let old = stage.join("old");
+        let root = stage.join("new");
+        fs::create_dir(&root).unwrap();
+        let mut sums = String::new();
+        for (rel, mode) in pack::IKERNEL_APP_FILES {
+            let dest = pack::ikernel_guest_destination(rel);
+            member(&guest, rel, rel.as_bytes());
+            member(&root, dest, rel.as_bytes());
+            fs::set_permissions(root.join(dest), Permissions::from_mode(mode)).unwrap();
+            let hash = oneios_common::sha256_hex(rel.as_bytes());
+            sums.push_str(&format!("{hash}  {}/{rel}\n", pack::IKERNEL_GUEST));
+        }
+        fs::write(stage.join("runtime.sha256"), &sums).unwrap();
+        let payload = Payload::load(&stage, "").unwrap();
+        // A matching digest alone cannot make this fake executable a signed app.
+        assert!(payload.require_companion(&stage).is_err());
+        let check = || payload.verify_migrated_companion(&stage, &old, &root);
+        check().unwrap();
+        for (rel, mode) in pack::IKERNEL_APP_FILES {
+            let file = root.join(pack::ikernel_guest_destination(rel));
+            fs::write(&file, vec![0; rel.len()]).unwrap();
+            assert!(check().is_err(), "same-size change accepted for {rel}");
+            fs::write(&file, rel.as_bytes()).unwrap();
+            fs::set_permissions(&file, Permissions::from_mode(mode ^ 0o111)).unwrap();
+            assert!(check().is_err());
+            fs::set_permissions(&file, Permissions::from_mode(mode)).unwrap();
+        }
+        check().unwrap();
+        fs::write(stage.join("runtime.sha256"), format!("{sums}\n")).unwrap();
+        assert!(check().unwrap_err().to_string().contains("runtime changed"));
+    }
+
+    #[test]
+    fn companion_uses_transport_names_for_checksums_and_uikit_names_on_disk() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let guest = legacy_kit(&stage);
         let legacy = Payload::load(&stage, "").unwrap();
         for (rel, _) in pack::IKERNEL_APP_FILES {
             member(&guest, rel, b"guest");

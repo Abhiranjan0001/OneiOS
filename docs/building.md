@@ -1111,11 +1111,29 @@ A compatible interrupted download can resume. An existing root, disk set
 or unfinished preparation in the destination slot blocks another installation
 so a retry cannot select an old copy of user data.
 
+**Data and companion checks.** Back up irreplaceable files off the phone before
+updating. OneOS needs a runtime with the signed OneiOS companion. The phone tool
+checks the bundle before downloading and compares the installed executable,
+Info.plist and both icons to the runtime manifest before publishing. It reads
+back both copied Data trees before changing the Home Screen layout. A mismatch
+stops the upgrade with the original system still selected. The verification
+step can take longer for a large photo library.
+
 After the fresh preflight passes, choose **Switch to iOS 27.3** in the normal
 safety dialog or **Later** to stay in One UI. Check the native version on the
-iOS page. The hosted image still reports 24B156. For phone validation, look
+iOS page. The hosted image still reports 24B156. If iOS asks to finish setup,
+follow the prompts without erasing the phone. Check your photos, documents,
+app data and preferences, then launch OneiOS. The two copies have independent
+data after the switch. **Remove the iOS files** deletes both installations.
+For phone validation, look
 for `iKernel: installed 24C69`, a successful switch and `BootedOSVersion = 24C69`
 in the iOS log, then check the migrated data and return to One UI.
+
+**Interrupted selection.** If the phone stops partway through exchanging the
+system and disk, the next normal `prepare-v54` restores the previous pair
+before boot. The read-only check reports that preparation is needed. If the
+journal or either pair cannot be verified, keep both installations stopped
+and preserve the stage. Do not delete the slot or the journal to force a retry.
 
 **From a build host.** The example upgrades the same 24B156 installation.
 

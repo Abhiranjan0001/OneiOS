@@ -14,7 +14,10 @@ use std::path::Path;
 use std::process::Command;
 
 mod cleanup;
+mod data_check;
+pub(super) mod exchange;
 pub(in crate::ikernel) use cleanup::clean;
+use exchange::exchange_pair;
 mod profile;
 mod update;
 pub(in crate::ikernel) use profile::build_arg;
@@ -207,15 +210,17 @@ fn copy_data(old: &Path, root: &Path, work: &Path) -> Result<()> {
     Ok(())
 }
 
-fn lock_stage(stage: &Path) -> Result<StageLock> {
+fn lock_stage(stage: &Path, check: bool) -> Result<StageLock> {
     directory(stage)?;
     let fd = File::open(stage)?;
     fd.try_lock().context("another iKernel preparation is running")?;
-    Ok(StageLock(fd))
+    let lock = StageLock(fd);
+    exchange::recover(stage, check)?;
+    Ok(lock)
 }
 
 pub(in crate::ikernel) fn prepare(stage: &Path, build: &str) -> Result<()> {
-    prepare_locked(stage, build, &lock_stage(stage)?)
+    prepare_locked(stage, build, &lock_stage(stage, false)?)
 }
 
 fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
@@ -240,6 +245,7 @@ fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
     let kernel = stage.join("runtime/bin/ikernel");
     regular(&kernel)?;
     let payload = guest::Payload::load(stage, &config)?;
+    payload.check_upgrade_kit(stage, &old)?;
     let firmware = slot.join("firmware");
     disk_space(&lock.0, 24)?;
     let need = data_bytes(&old)?;
@@ -264,33 +270,18 @@ fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
     );
     println!("iKernel: preserving native data in the separate {build} root");
     copy_data(&old, &root, &work)?;
+    println!("iKernel: checking copied iOS data");
+    data_check::verify(&old, &root).context("could not verify the iOS data copy. Original installation kept")?;
+    payload.verify_migrated_companion(stage, &old, &root)?;
     guest::register_migrated_companion(&old, &root, &work)?;
     storage::prepare(&root)?;
+    verify_root(&kernel, &root)?;
     disk_space(&lock.0, 2)?;
     stopped(stage)?;
     // Both paths are inside the private slot. Never publish over the
     // installed root or point takeover at this candidate automatically.
     publish(&work, &slot.join("root"))?;
     println!("iKernel: staged {build}, existing session configuration unchanged");
-    Ok(())
-}
-
-fn exchange_pair(stage: &Path, slot: &Path, verify: impl FnOnce() -> Result<()>) -> Result<()> {
-    use super::repair::exchange;
-    let disks = stage.join("disks");
-    let other_disks = slot.join("disks");
-    let root = stage.join("ikernel-root");
-    let other_root = slot.join("root");
-    exchange(&disks, &other_disks).context("exchanging V54 disks")?;
-    if let Err(err) = exchange(&root, &other_root) {
-        exchange(&disks, &other_disks).context("failed to undo disk exchange, keep both slots stopped")?;
-        return Err(err).context("exchanging V54 roots");
-    }
-    if let Err(err) = verify() {
-        exchange(&root, &other_root).context("failed to undo root exchange, keep both slots stopped")?;
-        exchange(&disks, &other_disks).context("failed to undo disk exchange, keep both slots stopped")?;
-        return Err(err).context("restored the previous V54 pair");
-    }
     Ok(())
 }
 
@@ -322,7 +313,7 @@ fn find_slot(stage: &Path, build: &str) -> Result<std::path::PathBuf> {
 /// shared with takeover preparation. Neither slot is removed during publication.
 pub(in crate::ikernel) fn select(stage: &Path, build: &str) -> Result<()> {
     build_arg(build).map_err(anyhow::Error::msg)?;
-    select_locked(stage, build, &lock_stage(stage)?)
+    select_locked(stage, build, &lock_stage(stage, false)?)
 }
 
 fn select_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
@@ -377,6 +368,7 @@ mod tests {
     fn selection_keeps_both_pairs_and_undoes_failed_validation() {
         let (stage, _guard) = fixture();
         let slot = stage.join(".v54-24C69");
+        fs::DirBuilder::new().mode(0o700).create(&slot).unwrap();
         for (name, label) in
             [("ikernel-root", "a"), ("disks", "a"), (".v54-24C69/root", "b"), (".v54-24C69/disks", "b")]
         {
@@ -511,6 +503,7 @@ mod tests {
         fs::write(new.join("private/var/history"), b"24C69").unwrap();
         assert!(data_bytes(&old).unwrap() >= 9);
         copy_data(&old, &new, &work).unwrap();
+        data_check::verify(&old, &new).unwrap();
         let copied = new.join("private/var");
         assert_eq!(fs::read(copied.join("history")).unwrap(), b"24B156");
         assert_eq!(fs::read_link(copied.join("symlink")).unwrap(), Path::new("/does/not/exist"));

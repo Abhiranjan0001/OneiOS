@@ -64,7 +64,7 @@ fn room(inputs: &Path, target: &profile::Target) -> Result<u64> {
 }
 
 pub(in crate::ikernel) fn update(stage: &Path, check: bool) -> Result<()> {
-    let lock = lock_stage(stage)?;
+    let lock = lock_stage(stage, check)?;
     stopped(stage)?;
     let (root, config) = configured_root(stage)?;
     ensure!(root == stage.join("ikernel-root"), "update requires the default native root");
@@ -78,7 +78,8 @@ pub(in crate::ikernel) fn update(stage: &Path, check: bool) -> Result<()> {
     }
     if build != BUILD {
         verify_root(&stage.join("runtime/bin/ikernel"), &root)?;
-        guest::Payload::load(stage, &config)?;
+        let payload = guest::Payload::load(stage, &config)?;
+        payload.require_companion(stage)?;
         let inputs = download_dir(stage)?;
         let manifest = inputs.join("profile.toml");
         let target = profile::load(&manifest)?;
@@ -96,6 +97,7 @@ pub(in crate::ikernel) fn update(stage: &Path, check: bool) -> Result<()> {
             true,
         )
         .map_err(|e| anyhow::anyhow!("iOS 27.3 download failed: {e}"))?;
+        payload.require_companion(stage)?;
         prepare_locked(stage, BUILD, &lock)?;
     }
     select_locked(stage, BUILD, &lock)?;

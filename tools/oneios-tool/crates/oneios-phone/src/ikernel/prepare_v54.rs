@@ -217,6 +217,11 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
     let stage_fd = File::open(stage)?;
     stage_fd.try_lock().context("another iKernel preparation is running")?;
     let lock = StageLock(stage_fd);
+    if check && upgrade::exchange::pending(stage)? {
+        println!("iKernel root needs preparation before takeover (interrupted V54 selection)");
+        return Ok(());
+    }
+    upgrade::exchange::recover(stage, check)?;
     let (root, config) = configured_root(stage)?;
     if repair {
         ensure!(root == stage.join("ikernel-root"), "automatic repair does not change a custom iKernel root");

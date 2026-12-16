@@ -278,6 +278,21 @@ separate root and APFS metadata disk, then copies the stopped guest's
 `private/var` and `private/xarts` locally. The original remains the
 rollback copy. Changes after selection belong to the selected root.
 
+Before changing registration or copying the new guest into place, the
+updater compares the two Data trees to their stopped originals. It checks
+directory entries, file bytes, links, Unix permissions and ownership. On
+Android and Linux it also checks `user.*` attributes, including guest
+ownership and document IDs. The installer verifies all four OneiOS app
+members against the staged runtime and checks the root again after migration.
+
+Selection records the identities of the active and staged root and disk
+directories in `.v54-exchange` under the stage lock. It syncs the filesystem
+before exchange on Android and Linux. Removing the journal commits the
+verified change. Normal preparation recovers an interrupted selection to the
+original pair. Unrecognized identities stop recovery. Host fixtures covered
+each interrupted state and refused a missing or altered app, changed file
+contents and an incorrect link. Full OneOS migration still needs phone testing.
+
 The selected device tree and SystemVersion build must agree. The V54
 compositor uses fixed QuartzCore addresses only for the matching cache
 UUID and original instruction words. New layouts keep the native Metal path.

@@ -2734,6 +2734,14 @@ For runtime updates, `phone ikernel update` accepts `--ikernel FILE`, `--xnuhost
 The runtime Reims executable at `lib/guest/reims-graphics.bundle/reims-graphics` retains mode
 0755 and its `lib/guest/reims-graphics.build.json` record uses 0644. Pass `--bundle FILE` for
 the guest executable and `--registry FILE` for a replacement guest registry.
+For the [OneOS upgrade](../../docs/building.md#stage-a-native-273-upgrade),
+`update-v54` requires a complete OneiOS companion kit before fetching firmware.
+An older host-assisted kit cannot replace a system that already has the app
+unless the kit supplies the companion. The tool compares copied data before
+registration. `prepare-v54 --check` reports unfinished system and disk
+exchanges without modifying them. Normal preparation recovers the original
+pair under the stage lock.
+
 Within `lib/guest/ikernel/24B156/`, native binaries use package mode 0755
 and the plists and icons use 0644. The two packaged `OneiOS.app` icons use
 `-2x` and `-3x` in place of `@2x` and `@3x` for compatibility with OneOS.
