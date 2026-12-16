@@ -93,6 +93,14 @@ The `oneios-camera-modes-v1` rows describe static characteristics. The `oneios-c
 separate default and maximum-pixel-mode outputs. These can exceed transport limits. This command
 does not open a stream or change the separate `inventory` format used by V54.
 
+Format 2 in the separate native still lane carries 128 bytes of calibration
+and tightly packed 16-bit little-endian sensor samples. The four black levels
+are in sensor order. The header also carries the color filter pattern, white
+level, white balance, color transforms and framing. No host demosaic, scale,
+rotation or JPEG compression is applied to these samples. The
+[guest ISP](../../../docs/userland.md#native-sensor-still-processing) receives
+the original mosaic. Older negotiated NV12 streams stay format 1.
+
 ## The first phone run (2026-11-11), the cause and the fix
 
 SM-S928B, Android 17 (`CP2A.260605.016.S928BXXU6EZIF`), fork 0.4.75, runtime 0.1.1, root through KernelSU, One UI

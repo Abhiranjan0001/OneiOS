@@ -487,10 +487,26 @@ impl RingReader {
                 if !whole(lock) {
                     continue;
                 }
+                *frame = header;
                 return Err(ReadError::TooBig);
             }
-            // SAFETY: `bytes` <= slot_bytes, so the source is inside the place's picture area; dst is long enough.
-            unsafe { std::ptr::copy_nonoverlapping(self.map.data_ptr(slot), dst.as_mut_ptr(), bytes) };
+            let src = self.map.data_ptr(slot);
+            if slot >= self.map.slots && bytes >= 256 * 1024 {
+                let strip = bytes.div_ceil(4);
+                std::thread::scope(|scope| {
+                    for (i, part) in dst[..bytes].chunks_mut(strip).enumerate() {
+                        let addr = src.wrapping_add(i * strip) as usize;
+                        scope.spawn(move || {
+                            // SAFETY: each strip is within this slot, and the scoped
+                            // copies join before the sequence check or unmapping.
+                            unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, part.as_mut_ptr(), part.len()) };
+                        });
+                    }
+                });
+            } else {
+                // SAFETY: bytes is bounded by both the slot and destination.
+                unsafe { std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), bytes) };
+            }
             if !whole(lock) {
                 continue; // torn: written again during the copy
             }

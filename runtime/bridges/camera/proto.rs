@@ -51,6 +51,26 @@ impl Role {
         Role::ALL.get(value as usize).copied()
     }
 
+    /// Optical baseline relative to the wide lens. Use the same rounded 35 mm
+    /// equivalents on the socket and inside the helper's logical-camera retry.
+    /// Keep native framing for small differences from a nominal zoom stop.
+    pub fn tele_base_zoom(self, wide_equiv_mm: u32, lens_equiv_mm: u32) -> f32 {
+        let nominal = match self {
+            Role::Tele3 => 3.0,
+            Role::Tele5 => 5.0,
+            _ => return 1.0,
+        };
+        if wide_equiv_mm == 0 || lens_equiv_mm <= wide_equiv_mm {
+            return nominal;
+        }
+        let measured = lens_equiv_mm as f32 / wide_equiv_mm as f32;
+        if (nominal * 0.9..=nominal * 1.1).contains(&measured) {
+            nominal
+        } else {
+            measured
+        }
+    }
+
     /// The name camctl and the logs use (`cam_role_name`): "none", "wide", ... "other".
     pub fn name(self) -> &'static str {
         ["none", "wide", "front", "ultrawide", "tele3", "tele5", "other"][self as usize]
@@ -78,6 +98,11 @@ pub const OC_ROLE_OTHER: u32 = Role::Other as u32;
 
 /// Y plane, then interleaved CbCr at half size; rows `stride` apart.
 pub const OC_FMT_NV12: u32 = 1;
+/// Opt-in still lane only. RAW1 calibration followed by packed little-endian Bayer samples.
+pub const OC_FMT_RAW16: u32 = 2;
+pub const OC_RAW_HEADER_BYTES: usize = 128;
+pub const OC_RAW_STILL_BYTES_MAX: usize =
+    OC_RAW_HEADER_BYTES + crate::meta::CAM_STILL_MAX_WIDTH as usize * crate::meta::CAM_STILL_MAX_HEIGHT as usize * 2;
 pub const OC_FACING_FRONT: i32 = 0;
 pub const OC_FACING_BACK: i32 = 1;
 pub const OC_FACING_EXTERNAL: i32 = 2;
@@ -147,7 +172,7 @@ pub struct OcFrame {
     pub height: u32,
     /// bytes from one row to the next, both planes
     pub stride: u32,
-    /// OC_FMT_NV12
+    /// OC_FMT_NV12 or OC_FMT_RAW16 in a negotiated native still slot.
     pub format: u32,
     /// stride * height * 3 / 2
     pub bytes: u32,
@@ -170,7 +195,8 @@ impl OcFrame {
         self.reserved[0] = tag;
     }
 
-    /// Exposure bias in milli-EV stored in `reserved[1]` (`0` = unbiased).
+    /// Still exposure bias in milli-EV. On the preview ring only, this
+    /// word carries ResultAe::preview_feedback instead.
     pub fn exposure_bias_milli(&self) -> i32 {
         self.reserved[1] as i32
     }
@@ -280,6 +306,17 @@ mod tests {
         assert_eq!(Role::name_of(99), "other");
         assert_eq!(Role::from_wire(6), Some(Role::Other));
         assert_eq!(Role::from_wire(7), None);
+    }
+
+    #[test]
+    fn tele_baseline_preserves_native_stops_and_handles_other_lenses() {
+        assert_eq!(Role::Tele3.tele_base_zoom(22, 61), 3.0);
+        assert_eq!(Role::Tele5.tele_base_zoom(22, 113), 5.0);
+        assert_eq!(Role::Tele3.tele_base_zoom(0, 60), 3.0);
+        assert_eq!(Role::Tele5.tele_base_zoom(24, 0), 5.0);
+        assert_eq!(Role::Tele3.tele_base_zoom(24, 48), 2.0);
+        assert_eq!(Role::Tele5.tele_base_zoom(24, 96), 4.0);
+        assert_eq!(Role::Tele5.tele_base_zoom(24, 144), 6.0);
     }
 
     #[test]

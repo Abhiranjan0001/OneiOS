@@ -322,6 +322,19 @@ impl Camera {
         fps: u32,
         still: Option<(u32, u32)>,
     ) -> Result<(), i32> {
+        self.start_with_raw_still(role, width, height, fps, still, false)
+    }
+
+    /// Request sensor data only if the reader accepts calibrated RAW16 as well as NV12.
+    pub fn start_with_raw_still(
+        &self,
+        role: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        still: Option<(u32, u32)>,
+        raw: bool,
+    ) -> Result<(), i32> {
         let gone = {
             let mut state = self.shared.lock();
             // What is in the ring now is from before this start.
@@ -337,6 +350,7 @@ impl Camera {
         let still_packed = still.map_or(0, |(w, h)| msg::pack_dims(w, h));
         self.shared.send_capture_change(&Msg {
             status: still_packed,
+            seq: u64::from(raw && still.is_some()),
             a: role,
             b: width,
             c: height,
