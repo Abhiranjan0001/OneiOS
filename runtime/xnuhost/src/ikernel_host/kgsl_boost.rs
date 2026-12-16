@@ -1837,7 +1837,7 @@ mod tests {
         let levels = || threads.lock().unwrap().iter().map(|t| t.util_min).collect::<Vec<_>>();
         assert_eq!(levels(), [APP_UCLAMP, 0, 64, UI_UCLAMP]);
         ui.set(false, 2 + UI_REFRESH_NS);
-        assert_eq!(levels(), [128, 0, 64, 256]);
+        assert_eq!(levels(), [128, 0, 64, UI_IDLE_UCLAMP]);
     }
 
     #[test]
@@ -1869,7 +1869,7 @@ mod tests {
         assert_eq!(level(), UI_UCLAMP);
         hot.store(true, Ordering::Relaxed);
         k.watchdog_step(2);
-        assert_eq!(level(), 0);
+        assert_eq!(level(), UI_IDLE_UCLAMP);
         assert!(k.state.lock().unwrap().needs_restore);
         k.watchdog_step(3);
         assert_eq!(writes.lock().unwrap().clone(), [0, 14, 14]);
@@ -1877,13 +1877,13 @@ mod tests {
         // A fresh burst while already critical must not re-arm CPU floors either.
         k.watchdog_step(2_500_000_001);
         k.touch_at(3_000_000_000, false);
-        assert_eq!(level(), 0);
+        assert_eq!(level(), UI_IDLE_UCLAMP);
         hot.store(false, Ordering::Relaxed);
         k.watchdog_step(3_100_000_000);
         assert_eq!(level(), UI_UCLAMP);
         boost.stop();
         assert_eq!(*writes.lock().unwrap(), [0, 14, 14, 0, 14]);
-        assert_eq!(level(), 0);
+        assert_eq!(level(), UI_IDLE_UCLAMP);
     }
 
     #[test]
@@ -1909,7 +1909,7 @@ mod tests {
         k.on_frame_at(4_000_000_000);
         k.on_frame_at(5_000_000_000);
         assert_eq!(k.watchdog_step(5_010_000_000), Some(None));
-        assert_eq!(*clamps.lock().unwrap(), [(100, UI_UCLAMP), (100, 0)]);
+        assert_eq!(*clamps.lock().unwrap(), [(100, UI_UCLAMP), (100, UI_IDLE_UCLAMP)]);
         // IDPW On is an immediate wake. Switching back to AOD keeps only its animation hold.
         k.display_power_at(6_000_000_000, PowerMode::On);
         k.display_power_at(6_100_000_000, PowerMode::Aod);
