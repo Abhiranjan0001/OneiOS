@@ -4,7 +4,7 @@
 [Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817).
 The GPU builder rewrites 286 Linux configuration sites for Android, applies all 34 patches
 in [iDroid manifest order](https://github.com/tiann/iDroid/blob/c5efe1f58703263a01c37bf9b2a7309d6f10f957/gpu/patches/reims-vgpu/series),
-then the 18 numbered patches here, then the three
+then the 19 numbered patches here, then the three
 [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
 The gaps in the numbering keep earlier patch references stable.
 
@@ -23,7 +23,13 @@ distinguish compositor work from shader compilation. Patches 0016 through 0019 a
 preserve Turnip heap reclamation and speculative compile limits alongside the new host memory
 limit and wake-path scheduling hooks.
 
-An isolated host replay from the pin produced tree `6e605912ded0de4565ee775a14b08697a73dcb4f`
-after the manifest and `e53d585004797a6e4cf6410ecd50f069b4a9c368` after all 55 patches.
-The replay checks source preparation only. See [GPU validation](../../../../docs/gpu.md)
-for device results.
+Patch [0022](0022-ios-preflight-private-xr-srgb-textures.patch) asks the host about
+private, device-placed BGR10_XR_sRGB scratch images before allocating an object.
+For a cached IOSurface that needs a storage image it checks both the backing
+image and the alternate buffer view. Both must be refused before returning nil.
+At this pin the heap query and standalone create share the same format conversion
+gate. Revisit this check if dedicated images gain support independently of heaps.
+Only explicit refusals are cached for creation. The key includes the descriptor
+and the cache belongs to the device serializer.
+
+The first source preparation with 56 patches produced tree `d4da5f00`.
