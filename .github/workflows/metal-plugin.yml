@@ -43,11 +43,13 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path
           rustup toolchain install stable --profile minimal --no-self-update
           cargo +stable build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
-          tools/oneios-tool/target/release/oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island
+          tools/oneios-tool/target/release/oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app
           (
             cd out/ikernel/guest
             audio=Library/Audio/Plug-Ins/HAL/iDroidAudio.driver
+            app=Applications/OneiOS.app
             shasum -a 256 "$audio/iDroidAudio" "$audio/Info.plist" System/Library/MediaCapture/ISP.mediacapture \
+              "$app/OneiOS" "$app/Info.plist" "$app/AppIcon60x60@2x.png" "$app/AppIcon60x60@3x.png" \
               usr/libexec/idroid-dns usr/libexec/ikernel-gpsd usr/local/lib/liboneios-ultra-island.dylib > guest.sha256
           )
           cd out/ikernel/guest/System/Library/Extensions
@@ -79,6 +81,10 @@ jobs:
           retention-days: 1
           path: |
             out/ikernel/guest/guest.sha256
+            out/ikernel/guest/Applications/OneiOS.app/OneiOS
+            out/ikernel/guest/Applications/OneiOS.app/Info.plist
+            out/ikernel/guest/Applications/OneiOS.app/AppIcon60x60@2x.png
+            out/ikernel/guest/Applications/OneiOS.app/AppIcon60x60@3x.png
             out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio
             out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist
             out/ikernel/guest/System/Library/MediaCapture/ISP.mediacapture

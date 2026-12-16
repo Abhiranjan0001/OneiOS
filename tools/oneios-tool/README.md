@@ -2599,10 +2599,11 @@ both kernel rollback files and verify them against the staged manifest.
 ### Native V54 update and rollback files
 
 OneOS handles ordinary updates on the next iKernel switch. `build package --with-ikernel`
-includes the signed DNS, audio, camera, GPS and Ultra layout files under `lib/guest/ikernel/24B156/`.
+includes the signed DNS, audio, camera, GPS, Ultra layout and OneiOS companion files under `lib/guest/ikernel/24B156/`.
 For prebuilt inputs, supply the guest files from
-`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island`.
-Older kits can omit the Ultra helper. On SM-S928 the optional helper
+`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app`.
+Older kits can omit the Ultra helper or the companion. New releases require both.
+On SM-S928 the optional helper
 corrects the compact Home grid without changing Island preferences.
 Use `oneios-tool phone conf set ikernel-home-grid=0` to opt out or
 `oneios-tool phone conf unset ikernel-home-grid` to restore automatic selection.
@@ -2733,8 +2734,10 @@ For runtime updates, `phone ikernel update` accepts `--ikernel FILE`, `--xnuhost
 The runtime Reims executable at `lib/guest/reims-graphics.bundle/reims-graphics` retains mode
 0755 and its `lib/guest/reims-graphics.build.json` record uses 0644. Pass `--bundle FILE` for
 the guest executable and `--registry FILE` for a replacement guest registry.
-Within `lib/guest/ikernel/24B156/`, the four native guest binaries use package mode 0755
-and the audio plist uses 0644. Apply a staged kit with `phone ikernel prepare-v54`.
+Within `lib/guest/ikernel/24B156/`, native binaries use package mode 0755
+and the plists and icons use 0644. The two packaged `OneiOS.app` icons use
+`-2x` and `-3x` in place of `@2x` and `@3x` for compatibility with OneOS.
+Apply a staged kit with `phone ikernel prepare-v54`. This restores the iOS icon names.
 
 `oneios-tool phone ikernel repair-ambient-clock` moves the broken V54 ClockPoster tree to a private
 backup with iOS stopped. It requires two matching crashes in the session log, ambient configurations

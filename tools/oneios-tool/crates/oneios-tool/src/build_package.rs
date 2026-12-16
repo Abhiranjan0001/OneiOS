@@ -904,6 +904,9 @@ fn notices(
         if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_ISLAND).is_file() {
             notice.push_str("The OneiOS Ultra layout helper is built from userland/ultra-island (MIT, LICENSE).\n");
         }
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).is_dir() {
+            notice.push_str("The OneiOS companion app is built from userland/OneiOSApp/LinuxUIKit (MIT, LICENSE).\n");
+        }
         copy_file(&root.join("runtime/ikernel/LICENSE"), &stage.join("LICENSE.ikernel"))?;
         let gpu_items = ikernel_gpu_staged_items(stage);
         if !gpu_items.is_empty() || stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
@@ -1236,12 +1239,31 @@ mod tests {
         let _ = fs::remove_dir_all(&stage);
         let stage = job::temp(stage);
         let guest = stage.path().join(pack::IKERNEL_GUEST);
-        crate::build_ikernel::write_test_guest(&guest);
+        crate::build_ikernel::write_test_guest(&guest, false);
         pack::check(stage.path()).unwrap();
         let rejected = |expected: &str| {
             let err = pack::check(stage.path()).unwrap_err();
             assert!(matches!(&err, pack::Stop::Refused(s) if s.contains(expected)), "{err:?}");
         };
+        let app = guest.join(pack::IKERNEL_APP);
+        let icon = app.join("AppIcon60x60-2x.png");
+        let png = fs::read(&icon).unwrap();
+        fs::remove_file(&icon).unwrap();
+        rejected("AppIcon60x60-2x.png");
+        fs::write(&icon, b"AEA1test").unwrap();
+        rejected("AEA archive");
+        fs::write(&icon, fs::read(app.join("AppIcon60x60-3x.png")).unwrap()).unwrap();
+        rejected("120x120");
+        fs::write(&icon, png).unwrap();
+        let exe = app.join("OneiOS");
+        let saved = fs::read(&exe).unwrap();
+        fs::write(&exe, signed_macho("org.oneios.other", 2, true, b"app").0).unwrap();
+        rejected("signed as 'org.oneios.ControlCenter'");
+        fs::write(&exe, saved).unwrap();
+        fs::write(app.join("Info.plist"), "<plist><dict/></plist>").unwrap();
+        rejected("wrong OneiOS app identity");
+        fs::remove_dir_all(&app).unwrap();
+        pack::check(stage.path()).unwrap(); // Older kits have no companion.
         let island = guest.join(pack::IKERNEL_ISLAND);
         fs::write(&island, signed_macho("org.oneios.other", 6, true, b"layout").0).unwrap();
         rejected("signed as 'org.oneios.UltraIsland'");
@@ -1330,7 +1352,7 @@ mod tests {
         fs::write(bundle.join("Info.plist"), b"<plist/>").unwrap();
         fs::write(bundle.join("wire-version-3"), b"").unwrap();
 
-        crate::build_ikernel::write_test_guest(&ikernel_out.join("guest"));
+        crate::build_ikernel::write_test_guest(&ikernel_out.join("guest"), true);
         crate::build_ikernel::stage_runtime_from_dir(&root, &ikernel_out, &stage).unwrap();
         validate_binaries(&stage).unwrap();
         notices(&root, &stage, "0.0.0-dev", false, false, true).unwrap();
@@ -1359,7 +1381,7 @@ mod tests {
         assert!(has("lib/guest/reims-graphics.bundle/Info.plist", "0644"));
         assert!(has("lib/guest/reims-graphics.bundle/wire-version-3", "0644"));
         let required = include_str!("../../../../../scripts/release/ikernel-members.txt");
-        for (name, mode) in pack::ikernel_guest_files() {
+        for (name, mode) in pack::ikernel_guest_files().chain(pack::IKERNEL_APP_FILES) {
             let path = format!("{}/{name}", pack::IKERNEL_GUEST);
             assert!(path.len() <= 100 && required.lines().any(|member| member == path), "{path}");
             assert!(has(&path, &format!("{mode:04o}")), "{path}");
@@ -1378,6 +1400,7 @@ mod tests {
         assert!(notice.contains("lib/guest/reims-graphics.bundle"));
         assert!(notice.contains(pack::IKERNEL_GUEST));
         assert!(notice.contains("userland/ultra-island"));
+        assert!(notice.contains("userland/OneiOSApp/LinuxUIKit"));
         assert!(notice.contains("lib/LICENSES.ikernel-gpu.txt"));
         assert!(notice.contains(&format!("/tree/{}/gpu for Reims, Metal2Vulkan", crate::build_ikernel::IDROID_COMMIT)));
 

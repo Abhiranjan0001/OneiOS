@@ -357,7 +357,10 @@ jobs:
             if strings "$d/$b" | grep -q 'this build has no drm2kgsl'; then echo "$b was built without drm2kgsl"; exit 1; fi
           done
           (cd "$d/lib/guest" && sha256sum --strict -c "$GITHUB_WORKSPACE/out/ikernel/guest/System/Library/Extensions/reims.sha256")
-          (cd "$d/lib/guest/ikernel/24B156" && sha256sum --strict -c "$GITHUB_WORKSPACE/out/ikernel/guest/guest.sha256")
+          # The Android runtime importer accepts '-' instead of '@' in the two icon names.
+          (cd "$d/lib/guest/ikernel/24B156" &&
+            sed 's|/AppIcon60x60@|/AppIcon60x60-|' "$GITHUB_WORKSPACE/out/ikernel/guest/guest.sha256" |
+              sha256sum --strict -c -)
       - name: Android can load the package's libraries and dynamic helpers
         run: |
           set -euo pipefail

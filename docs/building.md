@@ -598,10 +598,11 @@ the matching Reims host and shader compiler, Turnip, the Vulkan shim and all fou
 `reims-graphics.bundle` and notices. It builds the GPU parts `lib,driver,bundle` when `IKERNEL_DIR` is unset.
 An `IKERNEL_DIR` override must contain a complete GPU build or a complete prebuilt runtime. Staging checks the
 ARM64 ELF headers and guest bundle wire version before treating the result as a usable iKernel runtime.
-The native runtime also carries the signed V54 DNS, audio, camera, GPS and Ultra layout
-components in `lib/guest/ikernel/24B156/`. If a prebuilt has no guest kit,
-packaging builds the kit from source. Older kits may omit the layout helper.
-A partial set of required files or an invalid identity stops packaging.
+The native runtime also carries the signed V54 DNS, audio, camera, GPS, Ultra layout
+helper and [OneiOS companion](../userland/OneiOSApp/README.md) in
+`lib/guest/ikernel/24B156/`. If a prebuilt has no guest kit, packaging builds the
+kit from source. Older kits may omit the layout helper or the companion. Release
+checks require both. A partial app bundle or an invalid identity stops packaging.
 The shared AWDL core is linked into `xnuhost` through `runtime/ndk-cc` and the same pinned NDK archive tool.
 
 The Reims guest build checks the selected iPhoneOS SDK's Metal declarations before compilation. It adds
@@ -609,7 +610,7 @@ compatibility declarations only for types or properties that its headers lack. T
 Mach-O. On macOS, run `codesign --verify` on a copy of `reims-graphics` outside the bundle so the verifier
 checks the embedded signature without expecting a bundle resource seal.
 
-For a split build, run `oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island`
+For a split build, run `oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app`
 on the guest build host. Transfer the resulting `out/ikernel/guest/` files to the same relative paths on Linux,
 including the empty `wire-version-3` file. Use the same checkout revision on both hosts. Install the Android
 target for Reims with `rustup toolchain install nightly-2026-11-03 --profile minimal --target aarch64-linux-android`

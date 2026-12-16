@@ -2,6 +2,12 @@
 
 ## Unreleased native runtime
 
+- **OneiOS companion.** The [native installer](https://github.com/akshaynexus/OneiOS/commit/eb4ddc12b19e1827ba70172e14ecfc2c634f3e04)
+  places the signed UIKit app in `/Applications/OneiOS.app`. The local and CI release checks require its
+  executable, Info.plist, both icons, the Ultra layout helper and the 27.3
+  firmware profile. Older runtime kits remain readable. The companion is
+  separate from the Android OneOS APK and the SAPD kit. Host-tested only.
+
 - **Storage.** Update `bin/ikernel` and `bin/oneios-tool` together for
   [native storage reporting](native-runtime.md#native-iphone-storage-reporting).
   The [OneOS editor](https://github.com/akshaynexus/OneOS/commit/b8792adb39c83c361e51719f2b04c5ebc84541c1)
@@ -394,7 +400,11 @@ enforces this on every package, and `runtime/package/test.sh` tests it:
   The packager checks the path, Mach-O type, signing identity and implementation marker of `idroid-dns`
   and `ikernel-gpsd`. Only the OneiOS GPS bridge uses the stock service identity `com.apple.gpsd`, with
   the `com.apple.gpsd.ikernel` dispatch marker. The audio bundle, its plist and the camera library also
-  have fixed paths. An incomplete kit fails packaging.
+  have fixed paths. The companion under `Applications/OneiOS.app/` has one
+  signed arm64e executable with identifier `org.oneios.ControlCenter`, a matching
+  Info.plist and two PNG icons. The package uses `-2x` and `-3x` in the icon
+  names to fit the Android importer. The native installer restores `@2x` and
+  `@3x`. An incomplete kit fails packaging.
 
 A refusal ends with exit code 3 and no package. CI also refuses firmware-like names, Mach-O files and files over
 5 MiB in git (`.github/scripts/check-tracked-files.sh`), and a package with a member outside `runtime.json`,
