@@ -78,8 +78,11 @@
   state without a separate temperature threshold. Verified in Settings on
   the S24 Ultra. Session thermal controls are unchanged.
 - **GPU sources.** The reference, guest, package notices and [native GPU build](port-handoff/gpu-patches.md)
-  share [iDroid a4b53295](https://github.com/tiann/iDroid/commit/a4b532956f19be170cee739098eeb21a9b85e693).
-  The [new pin](https://github.com/akshaynexus/OneiOS/commit/7f2009217f3fe9910d9b7879e5917f87d974d98c)
+  share [iDroid c554e1d0](https://github.com/tiann/iDroid/commit/c554e1d05e7e70794c91dd455c6fee82175e46c1).
+  Two replays matched at every step across 149 patches. The [PanVK change](https://github.com/tiann/iDroid/pull/2483)
+  retains the non-coherent memory fallback on the two supported Mali drivers.
+  This revision was built and host-tested only.
+  The [earlier a4b53295 pin](https://github.com/akshaynexus/OneiOS/commit/7f2009217f3fe9910d9b7879e5917f87d974d98c)
   and [queue priorities](https://github.com/akshaynexus/OneiOS/commit/7b56d29dbcf96421fd9d626ff00a44402dea8f9b)
   passed two 148-patch replays. The Linux guest build, signed arm64e
   graphics bundle, Android library and shader compiler built successfully.

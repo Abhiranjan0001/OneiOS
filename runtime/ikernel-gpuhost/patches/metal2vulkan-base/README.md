@@ -1,7 +1,7 @@
 # Metal2Vulkan patch mapping
 
 The native GPU build uses [Metal2Vulkan 13d88d6e](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec)
-with the 46 patches in [iDroid a4b53295 manifest order](https://github.com/tiann/iDroid/blob/a4b532956f19be170cee739098eeb21a9b85e693/gpu/patches/metal2vulkan/series).
+with the 47 patches in [iDroid c554e1d0 manifest order](https://github.com/tiann/iDroid/blob/c554e1d05e7e70794c91dd455c6fee82175e46c1/gpu/patches/metal2vulkan/series).
 Every manifest entry applies in full. The builder then applies the individual
 [runtime overlays](../metal2vulkan) and [rendering overlays](../../../../userland/metal/ikernel-patches/metal2vulkan)
 in filename order within each directory. This directory records the migration only.
@@ -27,10 +27,11 @@ prefix. The table pairs old file numbers with one-based manifest positions.
 
 ## Retained OneiOS behavior
 
-* Runtime 0000-1 and 0000-2 move the driver decisions from positions 21, 31 and 34
+* Runtime 0000-1 and 0000-2 move the driver decisions from positions 21, 31, 34 and 47
   into Metal2Vulkan's driver table. Only Qualcomm's proprietary driver takes the
-  two-subpass and array-rebinding workarounds. Only ARM's proprietary driver
-  may use the non-coherent fallback on Android AArch64 with active coherence.
+  two-subpass and array-rebinding workarounds. ARM's proprietary driver and
+  [Mesa PanVK](https://github.com/tiann/iDroid/pull/2483) have separate rows
+  for the non-coherent fallback on Android AArch64 with active coherence.
 * Runtime 0000-3 reads `M2V_DUMP_SPIRV` once at device creation for positions 2
   and 27. Device diagnostics, pipeline descriptions and shader dumps share that
   setting. A change to the environment takes effect on the next device.

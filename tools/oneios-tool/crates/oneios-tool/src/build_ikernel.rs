@@ -184,7 +184,7 @@ fn jobs() -> Result<usize> {
 }
 
 /// Match the external/ikernel-oneios gitlink. The GPU manifests come from this same revision.
-pub(crate) const IDROID_COMMIT: &str = "a4b532956f19be170cee739098eeb21a9b85e693";
+pub(crate) const IDROID_COMMIT: &str = "c554e1d05e7e70794c91dd455c6fee82175e46c1";
 pub(crate) const IDROID_URL: &str = "https://github.com/tiann/iDroid";
 
 /// Prefer an explicit mirror, then the submodule, shared reference clone and the build cache.
