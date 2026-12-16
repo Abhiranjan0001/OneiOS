@@ -10,6 +10,13 @@ Expand for Live Activities in both Punch Dot and Off. The UIKit app signals the
 The updated pair is host-tested only. Use the OneOS Android app to send a diagnostic bundle or
 share opted-in session history.
 
+The Linux build uses the UIScene lifecycle. `UIApplicationSceneManifest` declares
+`Default Configuration` for `UIWindowSceneSessionRoleApplication`. In `LinuxUIKit/main.m`,
+`OneiOSSceneDelegate` creates the window when the scene connects. This addresses the launch
+failure reported in `____UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption`.
+The app built and signed on Linux with `oneios-tool build ikernel guest --guest-parts oneios-app`.
+Launching it on iOS 27 still needs a phone test.
+
 Both guest app builds use the mint numeral mark on a dark background. The Linux build renders
 opaque 120 and 180 px icons in `build_ikernel_guest.rs`. The Xcode asset catalog holds the
 1024 px rendering of the same mark and lets iOS derive its appearance variants.

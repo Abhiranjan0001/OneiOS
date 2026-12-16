@@ -2554,14 +2554,21 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 @end
 
 /* -------------------------------------------------------------------------- */
-/* AppDelegate & Main Entry Point                                             */
+/* AppDelegate & Scene Delegate Entry Points                                  */
 /* -------------------------------------------------------------------------- */
+/* iOS 27 requires SDK 27 apps to adopt the UIScene lifecycle: without a      */
+/* UIApplicationSceneManifest, UIKit deliberately traps at launch in          */
+/* ____UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption. The      */
+/* window therefore belongs to OneiOSSceneDelegate, not the app delegate.     */
 
 @interface OneiOSAppDelegate : UIResponder <UIApplicationDelegate>
+@end
+
+@interface OneiOSSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property(nonatomic, strong) UIWindow *window;
 @end
 
-@implementation OneiOSAppDelegate
+@implementation OneiOSSceneDelegate
 
 - (UINavigationController *)wrapTab:(UIViewController *)vc
                               title:(NSString *)tabTitle
@@ -2574,11 +2581,13 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     return nav;
 }
 
-- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    (void)launchOptions;
-    signal(SIGPIPE, SIG_IGN);
+- (void)scene:(UIScene *)scene
+    willConnectToSession:(UISceneSession *)session
+                 options:(UISceneConnectionOptions *)connectionOptions {
+    (void)session;
+    (void)connectionOptions;
 
-    [[OneiOSTelemetryStore sharedStore] start];
+    UIWindowScene *windowScene = (UIWindowScene *)scene;
 
     UINavigationController *overviewNav = [self wrapTab:[[OneiOSOverviewViewController alloc] init]
                                                   title:@"Overview"
@@ -2600,26 +2609,36 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     UITabBarController *tabs = [[UITabBarController alloc] init];
     tabs.viewControllers = @[ overviewNav, thermalsNav, islandNav, logsNav ];
 
-    UIWindowScene *activeScene = nil;
-    for (UIScene *scene in application.connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]]) {
-            activeScene = (UIWindowScene *)scene;
-            break;
-        }
-    }
-    if (activeScene) {
-        self.window = [[UIWindow alloc] initWithWindowScene:activeScene];
-    } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        CGRect bounds = UIScreen.mainScreen.bounds;
-        self.window = [[UIWindow alloc] initWithFrame:bounds];
-#pragma clang diagnostic pop
-    }
+    self.window = [[UIWindow alloc] initWithWindowScene:windowScene];
     self.window.tintColor = UIColor.systemBlueColor;
     self.window.rootViewController = tabs;
     [self.window makeKeyAndVisible];
+}
+
+@end
+
+@implementation OneiOSAppDelegate
+
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    (void)application;
+    (void)launchOptions;
+    signal(SIGPIPE, SIG_IGN);
+
+    [[OneiOSTelemetryStore sharedStore] start];
+
     return YES;
+}
+
+- (UISceneConfiguration *)application:(UIApplication *)application
+    configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
+                                   options:(UISceneConnectionOptions *)options {
+    (void)application;
+    (void)options;
+    UISceneConfiguration *config = [[UISceneConfiguration alloc]
+        initWithName:@"Default Configuration"
+         sessionRole:connectingSceneSession.role];
+    config.delegateClass = [OneiOSSceneDelegate class];
+    return config;
 }
 
 @end
