@@ -2887,6 +2887,7 @@ struct ConnectionState {
     frame_info: Option<Arc<FrameInfoClient>>,
     notify: [u32; kIOMFBNotifyTypes], // io_connect_set_notification_port's ports by type (IOMobileFramebuffer)
     awdl: Option<Arc<awdl::Client>>,
+    time_sync: Option<Box<time_sync::Daemon>>,
 }
 
 impl Connection {
@@ -2912,6 +2913,7 @@ impl Connection {
         // A parent worker may have held this private mutex and the client's
         // Arc at fork. Detach the child descriptors and forget that copy.
         let mut state = std::mem::take(self.state.get_mut().unwrap_or_else(|e| e.into_inner()));
+        state.time_sync = None;
         if let Some(client) = state.awdl.take() {
             client.detach_after_fork();
             core::mem::forget(client);
@@ -6798,6 +6800,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     cn.home_button = false;
                 }
                 release_fast_path(&mut state);
+                state.time_sync = None;
                 let awdl = state.awdl.take();
                 drop(state);
                 if conforms(&g_nodes()[c_node as usize], gpu::kServiceClass.to_bytes()) {
@@ -6867,7 +6870,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             let type_ = rd.u32();
-            if time_sync::local(&g_nodes()[node as usize]) && type_ != time_sync::CLIENT_TYPE {
+            if time_sync::local(&g_nodes()[node as usize]) && !time_sync::supports(&g_nodes()[node as usize], type_) {
                 out.ret = kIOReturnUnsupported;
                 return true;
             }
@@ -7042,9 +7045,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             if let Some(cn) = conn {
                 let node = &g_nodes()[cn.node as usize];
                 if time_sync::local(node) {
-                    if async_ {
-                        out.ret = kIOReturnUnsupported;
-                    } else if let Err(err) = time_sync::call(node, &mut rd, out) {
+                    let port = async_.then(|| if rq.nports == 0 { 0 } else { rq.ports[0] });
+                    if let Err(err) = time_sync::call(node, cn.type_, &mut rd, out, &mut cn.state(), port) {
                         out.ret = err;
                     }
                     return true;

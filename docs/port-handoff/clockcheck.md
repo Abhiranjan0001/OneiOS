@@ -6,6 +6,14 @@
 The pinned `timebase` test covers absolute time, continuous time and a
 kevent timer. This test also calls the stock Mach clock services, reads
 the boot session and checks the local IOKit clocks from a single iOS process.
+It also matches the port manager and exercises the daemon service directly
+by registering the current process, opening the clock manager, reading the
+base clock identifier through the forwarded method and closing both handles.
+It balances an acquisition and release of the port manager, checks both
+clocks map to one nonzero CoreAudio domain, and exercises notification
+registration and cancellation for types 42 and 24.
+The summary format is unchanged. This verifies the kernel interface
+independently of `clocksyncd` and its XPC listener.
 It starts no network protocol and requests no external clock reference.
 
 ## Build and verify
@@ -120,3 +128,12 @@ The evidence is line 1 of each `clockcheck-prior.log`, `clockcheck-1.log`,
 the guest executable without a full iOS boot. The standalone root path
 was host-tested only. External synchronization and receiver compatibility
 remain outside this test.
+
+On 2026-12-16 the extended fixture passed on the stopped S24 Ultra takeover
+root with the 24C69 runtime. It measured a 10,086 µs wait, two local clocks
+and zero boot gap. The new checks exercise the daemon user client and its
+local clock handles. The subsequent test with domain mapping, subscriptions
+and manager reference counting passed on the same phone with a 10,110 µs
+wait, two local clocks and zero boot gap.
+See [clock service registration](boot42-clock.md#native-24c69-clock-daemon)
+for the separate test with the live Apple daemon.

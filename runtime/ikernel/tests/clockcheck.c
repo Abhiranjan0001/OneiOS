@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <unistd.h>
 #include <uuid/uuid.h>
 
 static mach_timebase_info_data_t tb;
@@ -172,6 +173,41 @@ static void check_service(int64_t id)
     mach_check(IOServiceClose(client), "service_close");
 }
 
+static void check_daemon_client(uint64_t base, uint64_t entry)
+{
+    io_service_t ports = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOTimeSyncgPTPManager"));
+    check(ports != IO_OBJECT_NULL, "port_manager_missing", 0);
+    mach_check(IOObjectRelease(ports), "release_manager");
+    io_service_t broker = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOTimeSyncDaemonService"));
+    check(broker != IO_OBJECT_NULL, "broker_missing", 0);
+    io_connect_t client = open_clock(broker);
+    uint64_t pid = (uint64_t)getpid(), handle = 0, result = 0;
+    scalar(client, 0, (uint64_t[]){0, pid}, 2, &result, 1, "broker_register");
+    scalar(client, 0, (uint64_t[]){4, pid, entry, 42}, 4, &handle, 1, "broker_open");
+    check(handle != 0, "broker_handle", 0);
+    scalar(client, 1, (uint64_t[]){handle, 0}, 2, &result, 1, "broker_base");
+    check(result == base, "broker_clock_id", 0);
+    scalar(client, 1, (uint64_t[]){handle, 5}, 2, NULL, 0, "port_manager_acquire");
+    scalar(client, 1, (uint64_t[]){handle, 6}, 2, NULL, 0, "port_manager_release");
+    uint64_t domain = 0;
+    for (uint64_t i = 0; i < 2; ++i) {
+        scalar(client, 1, (uint64_t[]){handle, 3, base + i}, 3, &result, 1, "audio_map");
+        check(result && result <= UINT32_MAX && (!i || result == domain), "audio_domain", 0);
+        domain = result;
+        scalar(client, 1, (uint64_t[]){handle, 4, base + i}, 3, NULL, 0, "audio_unmap");
+    }
+    scalar(client, 0, (uint64_t[]){5, pid, handle}, 3, NULL, 0, "broker_close");
+    for (uint64_t i = 0; i < 2; ++i) {
+        uint64_t kind = i ? 24 : 42, op = i ? 0 : 6;
+        scalar(client, 0, (uint64_t[]){4, pid, base, kind}, 4, &handle, 1, "broker_clock_open");
+        scalar(client, 1, (uint64_t[]){handle, op}, 2, NULL, 0, "clock_subscribe");
+        scalar(client, 1, (uint64_t[]){handle, op + 1}, 2, NULL, 0, "clock_unsubscribe");
+        scalar(client, 0, (uint64_t[]){5, pid, handle}, 3, NULL, 0, "broker_clock_close");
+    }
+    scalar(client, 0, (uint64_t[]){1, pid}, 2, NULL, 0, "broker_unregister");
+    mach_check(IOServiceClose(client), "broker_service_close");
+}
+
 static void check_local_clocks(void)
 {
     CFMutableDictionaryRef match = IOServiceMatching("IOTimeSyncClockManager");
@@ -179,6 +215,9 @@ static void check_local_clocks(void)
     io_service_t manager = IOServiceGetMatchingService(kIOMainPortDefault, match);
     check(manager != IO_OBJECT_NULL, "manager_missing", 0);
     uint64_t base = identifier(manager);
+    uint64_t entry = 0;
+    mach_check(IORegistryEntryGetRegistryEntryID(manager, &entry), "manager_registry_id");
+    check_daemon_client(base, entry);
     io_connect_t client = open_clock(manager);
     uint64_t reported = 0, uses_mach = 0;
     scalar(client, 0, NULL, 0, &reported, 1, "manager_id");
