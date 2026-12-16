@@ -10,6 +10,7 @@ clap.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 libc.workspace = true
+zeroize = "1"
 oneios-common.workspace = true
 oneios-conf.workspace = true
 # `phone identity`: the identity-* rules (runtime/switches identity.rs), the ones xnuhost checks with

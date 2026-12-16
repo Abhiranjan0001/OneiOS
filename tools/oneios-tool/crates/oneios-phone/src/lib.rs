@@ -34,6 +34,7 @@ pub mod session;
 pub mod sim;
 pub mod sparse;
 pub mod standby;
+mod typing;
 pub mod wifi;
 
 pub use checks::{checks_main, ChecksCli};
@@ -210,8 +211,7 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         from: Option<String>,
     },
-    /// Only during a session: a touch written into the touch screen's evdev node (sendevent), as a finger would give
-    /// it: tap X Y or swipe X1 Y1 X2 Y2, in percent of the screen (x across, y down). For driving iOS from the computer
+    /// Drive a live iOS session with touches, power or native iKernel keyboard input
     Inject {
         #[command(subcommand)]
         command: InjectCommand,
@@ -543,6 +543,16 @@ pub enum SimCommand {
 
 #[derive(clap::Subcommand)]
 pub enum InjectCommand {
+    /// Type one hidden line into the focused native iOS field (US ASCII). Never sends Return.
+    /// Check focus and try harmless text first. The tool cannot identify a password field.
+    Text {
+        /// Verify the live iKernel keyboard path without prompting or typing
+        #[arg(long)]
+        check: bool,
+        /// Internal receiver in the installed phone tool
+        #[arg(long, hide = true)]
+        local: bool,
+    },
     /// Press and release the guest's power key once (takeover only).
     Power,
     /// One tap at X Y (percent of the screen)
@@ -806,6 +816,7 @@ pub fn main(cli: Cli) -> i32 {
                 Adb::connect(serial).and_then(|adb| procs::procs(Some(&adb), &o))
             }
         }
+        Command::Inject { command: InjectCommand::Text { check, local } } => typing::run(serial, check, local),
         Command::Inject { command: InjectCommand::Power } => {
             Adb::connect(serial).and_then(|adb| session::inject_power(&adb))
         }
@@ -814,7 +825,9 @@ pub fn main(cli: Cli) -> i32 {
         }
         Command::Inject { command } => {
             let g = match command {
-                InjectCommand::Power | InjectCommand::Seq { .. } => unreachable!("handled above"),
+                InjectCommand::Text { .. } | InjectCommand::Power | InjectCommand::Seq { .. } => {
+                    unreachable!("handled above")
+                }
                 InjectCommand::Tap { x, y } => session::Gesture::Tap { x, y },
                 InjectCommand::Swipe { x1, y1, x2, y2, steps, ms } => {
                     session::Gesture::Swipe { x1, y1, x2, y2, steps, ms }
