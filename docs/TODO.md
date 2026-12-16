@@ -13,6 +13,18 @@ See the [camera checklist](camera-todo.md) for per-lens results and acceptance c
 - [ ] Test near and far focus, exposure, zoom changes and rapid captures in a detailed scene.
 - [ ] Check video and higher-resolution modes on hardware, then repeat on other supported phones.
 
+## AirPlay
+
+**Partially working on the Galaxy S24 Ultra** with iOS 27.3 (24C69), tested on 2026-12-16.
+The TV played YouTube Music from Safari. Screen Mirroring recovered from the frozen
+first frame and severe corruption, but motion was still too slow. The owner reported
+playback on the last Safari video attempt. Repeatability and sustained video need verification.
+See the [AirPlay checklist](airplay-todo.md) for the test sequence and logs.
+
+- [ ] Measure mirroring latency and dropped frames with adaptive bitrate in portrait and landscape.
+- [ ] Verify direct YouTube video and sound together, including seek and reconnect.
+- [ ] Change tracks in YouTube Music and check that playback continues past 100 seconds.
+
 ## Bridges: follow Project Treble / GSI standards where a HAL is reachable
 
 OneiOS runs as a Treble/GSI-style container: the switch stops the Android framework (zygote, system_server, apps)
