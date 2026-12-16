@@ -48,7 +48,7 @@ const INPUT_RECENT_NS: u64 = 500_000_000;
 const DEFAULT_HOLD_MS: u64 = 2500;
 /// At hold expiry (or an idle probe), real load must justify boosting a slow unattended scene. Boot #21 held the
 /// floor through low-load 20 Hz ticks from `CA_DISABLE_APT=1`. A slow saturated poster still raises the floor.
-const BUSY_KEEP_PCT: u32 = 10;
+const BUSY_KEEP_PCT: u32 = 25;
 /// Fast flips (40 Hz or more) qualify even without touch, including a scroll settling after the finger lifts.
 const SMOOTH_FRAME_GAP_NS: u64 = 25_000_000;
 const BUSY_PATH: &str = "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage";
@@ -926,6 +926,7 @@ const UCLAMP_MIN_ONLY: u64 = 0x08 | 0x10 | 0x20;
 const UI_NICE: i32 = -8;
 const APP_NICE: i32 = -4;
 const UI_UCLAMP: u32 = 896;
+const UI_IDLE_UCLAMP: u32 = 512;
 const APP_UCLAMP: u32 = 512;
 /// How long the list of xnuhost's descendant processes is trusted before /proc is read again.
 const PROC_CACHE_NS: u64 = 2_000_000_000;
@@ -1232,8 +1233,11 @@ impl UiClamp {
                 st.on = false;
                 for (tid, v) in std::mem::take(&mut st.applied) {
                     // Only where it is still ours: never clobber a value someone else set since.
+                    // Keep UI_UCLAMP threads on P-cores (UI_IDLE_UCLAMP) so the first wakeup frame
+                    // never lands on slow E-cores; sleeping threads use zero CPU/power.
+                    let rest = if v == UI_UCLAMP { UI_IDLE_UCLAMP } else { 0 };
                     if self.ops.read(tid).is_some_and(|t| t.util_min == v) {
-                        let _ = self.ops.set_uclamp_min(tid, 0);
+                        let _ = self.ops.set_uclamp_min(tid, rest);
                     }
                 }
             }
@@ -1452,7 +1456,7 @@ mod tests {
             k.touch_at(5_000_000_000, false);
             k.on_frame_at(61_000_000_000);
             assert_eq!(*writes.lock().unwrap(), [0, 13]);
-            assert_eq!(*sets.lock().unwrap(), [(100, UI_UCLAMP), (100, 0)]);
+            assert_eq!(*sets.lock().unwrap(), [(100, UI_UCLAMP), (100, UI_IDLE_UCLAMP)]);
             assert_eq!(wakes.load(Ordering::Relaxed), 1);
 
             // An accepted key or double tap on AOD still gets the normal wake hold.
@@ -1698,7 +1702,10 @@ mod tests {
         ui.set(false, 16_000_000_000);
         let ts = threads.lock().unwrap().clone();
         let u = |tid| ts.iter().find(|t| t.tid == tid).unwrap().util_min;
-        assert_eq!((u(100), u(101), u(102), u(103), u(104), u(105), u(106)), (0, 900, 0, 0, 0, 1024, 0));
+        assert_eq!(
+            (u(100), u(101), u(102), u(103), u(104), u(105), u(106)),
+            (UI_IDLE_UCLAMP, 900, 0, 0, 0, 1024, UI_IDLE_UCLAMP)
+        );
         // Idempotent off.
         let n = sets.lock().unwrap().len();
         ui.set(false, 17_000_000_000);
@@ -1728,7 +1735,7 @@ mod tests {
         let boost = KgslBoost::with_sysfs(13, 0, 1200, Box::new(OrderedSysfs(threads)), false, Some(ui));
         boost.inner.power_key_at(1_000_000_000, false);
         assert_eq!(boost.inner.watchdog_step(2_200_000_000), Some(None));
-        assert_eq!(*sets.lock().unwrap(), [(100, UI_UCLAMP), (100, 0)]);
+        assert_eq!(*sets.lock().unwrap(), [(100, UI_UCLAMP), (100, UI_IDLE_UCLAMP)]);
     }
 
     #[test]
@@ -1742,12 +1749,12 @@ mod tests {
         boost.inner.touch_at(10_000_000_000, false);
         assert_eq!((u(100), u(102)), (896, 512));
         boost.on_display_power(PowerMode::Off);
-        assert_eq!((u(100), u(102)), (0, 0), "display off: back to 0");
+        assert_eq!((u(100), u(102)), (UI_IDLE_UCLAMP, 0), "display off: UI to P-core floor, app back to 0");
         boost.on_display_power(PowerMode::On);
         boost.inner.touch_at(20_000_000_000, false);
         assert_eq!(u(100), 896);
         boost.stop();
-        assert_eq!(u(100), 0, "stop: back to 0");
+        assert_eq!(u(100), UI_IDLE_UCLAMP, "stop: UI restored to idle P-core floor");
         assert_eq!(*writes.lock().unwrap(), vec![1, 13, 1, 13]);
     }
 
@@ -1881,9 +1888,12 @@ mod tests {
         // launchd (209), SCHED_FIFO (210), and background queue workers (215, 216) stay untouched.
         let u = |tid: i32| threads.lock().unwrap().iter().find(|t| t.tid == tid).unwrap().util_min;
         assert_eq!((u(209), u(210), u(215), u(216)), (0, 0, 0, 0));
-        // Release restores all boosted threads cleanly to 0.
+        // Release restores UI threads to UI_IDLE_UCLAMP and app/compiler threads cleanly to 0.
         ui.set(false, 12_000_000_000);
-        for tid in [200, 201, 202, 203, 204, 205, 206, 207, 208, 211, 212, 213, 214] {
+        for tid in [200, 201, 204, 205, 211, 212, 213, 214] {
+            assert_eq!(u(tid), UI_IDLE_UCLAMP, "tid {tid} restored to UI_IDLE_UCLAMP");
+        }
+        for tid in [202, 203, 206, 207, 208] {
             assert_eq!(u(tid), 0, "tid {tid} restored to 0");
         }
     }
@@ -1931,7 +1941,7 @@ mod tests {
         }
         assert!(boost.inner.watchdog_step(3_500_000_000).unwrap().is_none());
         assert_eq!(*writes.lock().unwrap(), vec![1, 13]);
-        assert_eq!(*clamps.lock().unwrap(), vec![(100, UI_UCLAMP), (100, 0)]);
+        assert_eq!(*clamps.lock().unwrap(), vec![(100, UI_UCLAMP), (100, UI_IDLE_UCLAMP)]);
         boost.inner.on_frame_at(3_520_000_000);
         assert_eq!(*writes.lock().unwrap(), vec![1, 13]);
 

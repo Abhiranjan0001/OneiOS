@@ -868,7 +868,7 @@ fn classify_ui_sched_tier(path: &[u8]) -> UiSchedTier {
         Some(slash) => &path[slash + 1..],
         None => path,
     };
-    if base == b"backboardd" || base == b"SpringBoard" {
+    if base == b"backboardd" || base == b"SpringBoard" || base == b"WindowServer" {
         return UiSchedTier::CompositorOrShell;
     }
     if find(base, b"PosterExtension").is_some() || base == b"PosterBoard" {
