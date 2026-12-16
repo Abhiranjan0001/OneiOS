@@ -778,10 +778,16 @@ It copies iOS data into the candidate root, verifies the selected root and
 disk, and retains the previous pair in the slot. Later writes to one
 installation do not propagate to the other.
 
-The app displays `@@STEP` progress. Success requires a zero exit, a
+The app displays `@@STEP` progress. The `iKernel: checking copied iOS data`
+step compares the independent copy with both stopped guest volumes. The
+installer checks the signed OneiOS companion before downloading and verifies
+its installed files against the runtime before selecting the new root.
+Success requires a zero exit, a
 `@@RESULT native 24C69` record and `@@OK update-ikernel`. Refresh status
 before offering to boot. The update itself never starts a session. **Later**
 leaves One UI running. A user-requested switch uses the usual switch checks.
+OneOS explains that first boot may require setup and warns that removing iOS
+deletes both installations and their data.
 
 ### Native iPhone storage
 

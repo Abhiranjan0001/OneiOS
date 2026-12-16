@@ -231,7 +231,7 @@ the incomplete-installation warning. Tap it to review the cause and confirm repa
 for in-place cache repair without replacing iOS user data. Host-tested only.
 
 **Native iOS 27.3 update (unreleased).** Pair the
-[updated OneOS APK](https://github.com/akshaynexus/OneOS/commit/35f691f579d485ea5a1a19dcb9ce231f8f00c0a3)
+[updated OneOS APK](https://github.com/akshaynexus/OneOS/commit/fa6445dedcf42c6bf8b10ec2383d5a38671fd00c)
 with a [runtime containing `phone ikernel update-v54`](https://github.com/akshaynexus/OneiOS/commit/3aa7129739339a24d4611edde700b9c2984c041f).
 The app can offer
 **Update to iOS 27.3** for a prepared native iPhone18,2 installation
@@ -240,6 +240,11 @@ OneOS checks for a newer runtime first. The installer fetches the pinned
 Apple firmware directly on the phone. Budget about 11.9 GB of downloads
 and 36 GiB of free space plus room for a separate copy of the guest's data.
 The old native installation and the hosted XNU image are retained.
+The [migration checks](https://github.com/akshaynexus/OneiOS/commit/159b3239cee96e29e12d5f04474aaed3aa4ac128)
+verify the signed companion, compare both copied Data volumes
+with the originals and record the system and disk exchange for recovery
+after interruption. A failed comparison blocks the switch. OneOS explains
+first-boot setup and warns that removing iOS deletes both native copies.
 After verification the user can switch to 27.3 or stay in One UI.
 See the [app protocol](../oneos/interface.md#native-ios-273-update).
 The Android debug APK and arm64 tool built successfully. Host checks
