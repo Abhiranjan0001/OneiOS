@@ -1410,6 +1410,68 @@ The preview connection from `BWDockKitNode` to `BWPreviewStitcherNode`
 then lacked a format for `SynchronizedSlaveFrame`. Graph construction
 returned `-16401` before a rear stream opened. No rear photo was saved.
 
+On 24C69 the SM-S928B reproduced this error on 240 graph builds in one session.
+The [preview adapter](../userland/ikernel-camera/preview.inc) selects single-stream
+processing for the rear preview and its zoom inset. The provider routes one physical
+sensor at a time. There is no second frame to stitch. The adapter checks the exact
+initializer signature and leaves other signatures and front-only graphs untouched.
+The ISP looks up pixel pitch, focal length and f-number by selected role, including
+the second telephoto on the shared V54 port. Aperture values describe the lens.
+
+The provider maps smooth continuous focus to the Android video mode and ordinary
+continuous focus to picture mode. An explicit near range on `AutoFocusRangeRestriction`
+selects MACRO for the next single-shot scan. Reopening a stream restores the region
+before starting a new single-shot scan. The bridge resolves unavailable modes per lens.
+These translations have host coverage. Stock Camera does not expose every mode as a button.
+
+The first single-stream run passed graph construction. At startup the shared
+buffer allocator read a missing pixel format on a rear output and rejected the
+`420f` pool. A second run resolved all eight named formats after aligning the
+rear Fig stream geometry, but still hit this exception. The ISP now fills
+missing rear preview and still configuration fields on readback, keeping the
+explicit pool, format and dimensions supplied by the graph. Matching-size
+NV12 copies use synchronous parallel strips before unlocking the pixel buffer.
+
+The rear group keeps one active source, Back. The stream selector on 24C69
+receives virtual zoom before the scaler applies its overscan adjustment.
+For the multiplexed rear stream it keeps the current source, converts zoom
+using the group's wide base, and requests the lens and remaining digital zoom
+from the host. Later scaler writes cannot override that choice. Standalone
+streams and unfamiliar selector signatures retain their original path.
+See the [phone measurements](port-handoff/rear-hal.md).
+
+When available, HAL feedback supplies the measured lens position, focus
+scan and exposure search state. The ISP uses the measured compensation
+in EV for EXIF. Before that reading it converts the requested Fig gain
+to EV. A single-shot focus rectangle also meters exposure unless the
+client set a separate exposure point. Returning to continuous autofocus
+clears only the exposure point that followed focus.
+
+### Native sensor still processing
+
+The OneiOS V54 provider asks the host for unprocessed Bayer stills. It
+receives the [RAW16 record](booter.md#native-camera-stream-changes) in
+sensor coordinates. The preview continues to use a separate NV12 stream.
+The provider writes a 4096-byte [DNG header](../userland/ikernel-camera/dng.inc)
+ahead of the samples in memory. This single-image DNG has no JPEG preview.
+It describes the sensor pattern, black and white levels, orientation,
+neutral point and color calibration. It is not saved as a second photo.
+
+The [system renderer](../userland/ikernel-camera/system_raw.inc) first
+asks Apple's [CIRAWFilter](https://developer.apple.com/documentation/coreimage/cirawfilter?language=objc)
+to develop the sensor data with its default adjustments. If no filtered
+image is available, the provider tries the operating system's CIImage
+DNG reader. Core Image frames the output for the selected zoom and Fig
+pixel buffer. A completion acknowledgement requires a successful render.
+The [guest fallback](../userland/ikernel-camera/raw.inc) uses parallel
+CPU strips with vImage or software conversion if Apple cannot render
+the DNG. These are distinct results in the host log. Devices without a
+compatible RAW configuration retain the Android YUV still path.
+
+The system Camera app still receives a processed still from the ISP and
+controls the encoded photo. This does not publish an Apple ProRAW format,
+implement an Apple sensor driver or enable Apple Neural Engine processing.
+
 ### Native cellular call services
 
 On iPhone18,2 24B156, WirelessRadioManagerd retried roughly every 15 seconds

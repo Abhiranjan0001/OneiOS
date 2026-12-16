@@ -35,7 +35,7 @@ The transport and rollback have host tests. Enumeration, Trust and pairing still
 | AirDrop | `drivers/net/awdl/` (portable C11 AWDL protocol core, `BSD-2-Clause-Patent`, ported from `brunostjohn/ios-on-switch-lmao` through `e3f17fb2a9`) + `kernel/patches/oneios-hosted/0113-necp-signing-identifier-retry.patch` (NECP `SIGNING_IDENTIFIER` outside `APP_ID` with drop-flag `0x08` session retry, from `0150b66424`) + `kernel/patches/oneios-hosted/net/OneiOSAwdl.{cpp,h}`, `OneiOSAwdlNeighbor.{c,h}` (`awdl0` `ifnet`, `IFEF_AWDL`/`ND6ALT`, MTU `1560` (1600 B on-air encap budget) with `1420` fallback, `OW_AWDL_TX_DONE` completion, `IO80211InterfaceRole="AirLink"`, user-client event ring, `VIRTUAL_IF_CREATE`/`DELETE`/`STATE` on `en0`); `drivers/bluetooth/oneios_bt_h4.c` + `oneios_bt_coex.h` (BLE duplicate-filter bypass on `0xfce2` sub-op `0x1e` cleared on `0x0c03` reset + AWDL-active LE scan window/duty-cycle shaping on `0x200b`/`0x2041`, from `fcb9e9c885`) | `runtime/bridges/wifi/awdl.rs`, `wonder.rs`, `proto.rs`, `wlan.rs`, `devices/virtio_net.rs` (live Wonder 1.5 PASSTHRU vdev bridge `wonder0`/`wondertap0` over `OW_AWDL_*`, jumbo 1600 B AWDL MPDUs, `OW_AWDL_TX_DONE` completion, `guest_awdl_mac` echo drop, lazy open on `OW_AWDL_ENABLE`, guaranteed teardown on disable/exit), `wifictl p2p` and `wifictl wonder` (`oneios-tool phone wifi p2p\|wonder`) | **ported and host-tested (2026-11-29, not yet booted on phone)**: `0113` applies cleanly to XNU `necp.{h,c}`; C11 AWDL core tests, `onebridges` `awdl`/`proto`/`virtio_net` tests, `oneios-kernel` `net_transport` golden tests, `kernel/tests/host.sh`, and Bluetooth dup-bypass + coex scan-shaping tests all pass; requires kernel rebuild (`0113` + `liboneiosnet.a` + `liboneiosdrivers.a`), runtime rebuild (`xnuhost`), and phone boot to verify live AirDrop with an iPhone (section 4a) |
 | Haptics | `drivers/haptics` (port of iOSPlus10's LaurelVibrator and haptic node) and, since 2026-11-12, the Actuator IOAudio2Device of the audio archive (UI and keyboard taps) | `runtime/bridges/haptics`: evdev force feedback | **fully working on the phone (the owner, 2026-11-28, SM-S928B)**: UI, keyboard, Core Haptics and system haptics through the Actuator + hosted 0078/0086 and the evdev force-feedback bridge (section 5) |
 | Audio | `DroidVMVirtioSnd.c` + `DroidVMAudio.cpp`: the hosted kernel's audio archive since 2026-11-12 (before: not built, no device in iOS) | `devices/virtio_snd.rs`, `audio/aaudio_helper.rs` (`oneios-audio`) | helper run on the phone beside One UI (plays and records, 0 underruns, about 130 ms); host-tested against a fake AAudio; in sessions iOS's I/O thread failed for large buffers (system sounds 3 s late or lost): hosted 0052, not yet run; no volume (audiomxd threw at every volume set: no hardware volume control on the Speaker) and the host at One UI's media volume: the control and the host at full scale, 2026-11-22, not yet on the phone (section 6, "Volume") |
-| Camera | `drivers/camera`: the `oneios,camera` transport, `/dev/oneios-camera`; `userland/camera`: the capture plug-in (`H9ISPCaptureDeviceCreate`) — Samsung-side sensor/CCIs and provider inventory for this device: `docs/s24u-firmware-mining.md` §3 (HP2 on CCI-0, IMX854 shared slot-6 on CCI-2, UniHAL gate `vendor.camera.unihal.enable=true`) | `runtime/bridges/camera`: helper `oneios-camera` (provider HAL in a session, Camera2 NDK with One UI), ring, device, `camctl` | host and kernel sides built and host-tested; in iOS (2026-11-22) the plug-in makes its device, CMCapture made no source (no `/product unique-model`: fixed with the camera nodes, not run yet, section 7); one phone run (2026-11-11): cameraserver lists 4 cameras and opens one for a root client, no frame arrived (no binder threads in the process: fixed, the fix not yet run on the phone); the HAL back end never run (section 7) |
+| Camera | Native V54 uses `ISP.mediacapture` and one active rear stream. Hosted XNU uses `drivers/camera` and `userland/camera`. | `runtime/bridges/camera` provides the Camera3 HAL, Camera2 NDK, frame rings and `camctl`. | [Native SM-S928B on 24C69](port-handoff/rear-hal.md) saved JPEGs from all five routes. Hosted XNU history is in section 7. |
 | Backlight and light sensor | `drivers/brightness`: the backlight service (port of iOSPlus10's `AppleARMBacklight`), the light readings; the HID light sensor device, built into the hosted kernel's HID archive | `runtime/bridges/brightness`: the backlight sysfs node, `als_rear` by evdev, `brightctl` | both built; host tested; in a PC boot the HID device starts and Apple's `AppleUSBALSService` attaches to it; on the phone backboardd finds the service; the slider reached no request because CoreBrightness ran VMBLControl (fixed 2026-11-12 in backboardd through the Metal plug-in, not yet run; section 7a) |
 | Motion sensors and the front light (2026-11-25; on by default since the merge into main: xnuhost `sensors=auto`, `sensors=off` turns it off; the motion half was off in v0.1.30: its kernel class `AppleSPUHIDDevice` clashed with `com.apple.driver.AppleSPU`'s and v0.1.29 panicked at kernel start on the S24 Ultra; on again on fix/motion-spu-clash, where `prelink roots` leaves AppleSPU and the kexts that link it out of both collections and xnuhost gives the motion device only to a collection without it; the front light sensor stays either way) | the HID archive: UniXNU-droidvm's `AppleSPUHIDDevice`s (accelerometer, gyroscope, orientation) and a compass (`oneios-motion=MASK`); the light sensor as an iPhone's SPU ALS (`oneios-als-spu=1`) | `runtime/bridges/sensors`: the sensor hub (SSC) over QRTR (QMI 400, ported from ios-redfin), xnuhost's motion device `/arm-io/input-N`; `sensorctl`, `oneios-tool phone qrtr` | host-tested and built. On the S24 Ultra (v0.1.29, 2026-11-25 05:05) the hub answered a root process (`sensors: on: ssc (sensors=auto): service 400 ...`, `sensors: streaming: accelerometer, gyroscope, magnetometer, light`), then the kernel panicked on the AppleSPU clash; On Boot 15e (2026-12-06) the kernel's motion devices sent about 1120 reports a minute and CoreBrightness ramped on the front light, but CoreMotion said `No accelerometer`: the tree had no `/product product-id`, so every `MGIsDeviceOfType` was NO and CoreMotion knew no platform (no rotation, no CMMotionManager, CMSuppressionManager unavailable); xnuhost gives the iPhone18,2's since (`product-id=auto`), not booted (section 7i, "iOS did not use the motion sensors") |
 | Battery | `drivers/battery`: an `IOPMPowerSource` powerd reads | `runtime/bridges/battery`: Android's `power_supply` nodes, polled, changes sent over the bridge channel; `batteryctl` | both built; host tested with a fake sysfs; one phone session (2026-11-12 23:45, on the charger): published, and a "plugged in" sound before the lock screen (the startup chime: section 7c) |
@@ -5981,6 +5981,31 @@ These are observations for that configuration. They do not establish availabilit
 
 ### V54 native camera routing on the Galaxy S24 Ultra
 
+On 2026-12-16, the SM-S928B running native iOS 27.3 saved a JPEG through
+each of the five HAL routes. See the [per-lens results](port-handoff/rear-hal.md)
+for input sizes, EXIF, zoom controls and validation limits. The full-width
+front mode saved 4000×3000. The other phones have host coverage only.
+
+`oneios-tool phone camera-modes` on this phone showed one aperture per lens,
+AF modes 0 through 4 and no sensor pixel mode request key. The largest
+advertised YUV and JPEG streams for these routes fit the 4096×3072 still lane.
+The [camera bridge](../runtime/bridges/camera/README.md#native-still-capture)
+checks still processing support per lens and waits for focus and metering
+with a bounded delay. It reads both inline metadata and the session's result
+queue. On other phones the helper and host use the ratio of telephoto to wide
+35 mm equivalents when it differs from the nominal stop by more than 10%.
+The matching V54 ISP requests sensor RAW16 alongside processed preview
+and [develops it inside iOS](userland.md#native-sensor-still-processing).
+P010 is advertised by the HAL but is not part of this transport.
+
+The 24C69 camera provider uses the rear preview stitcher's single-stream path
+for the OneiOS transport. The HAL and NDK choose an available autofocus mode
+per lens. Single-shot autofocus cannot track continuously. A HAL focus or
+exposure lock requested before the first usable sensor reading keeps automatic
+control active until the missing reading arrives. The NDK clears old metering
+regions when reset and restores the active array when leaving a digital crop.
+The V54 profile carries both telephoto apertures, with one active lens at a time.
+
 Boot 21 recorded rear mode 5 and front mode 7. Boot 27 opened only mode 7,
 without a rear HAL rejection. Both recorded the same dotFix Metal refusal,
 so that line by itself cannot explain the loss of the rear preview.
@@ -6004,6 +6029,15 @@ exposure response and a saved still. Sensor limits are lens-specific.
 Boot 48 enumerated all five roles and passed the earlier missing-input
 failure. Rear preview still failed before the HAL opened. See the
 [24B156 capture graph evidence](userland.md#v54-rear-camera-on-boot-48).
+
+On the SM-S928B running 24C69, the rear group chose Back and marked both
+secondaries `StreamingOutputsEnabled:0`. Fig still called start on every
+port. The unguarded starts preempted role 1 and then role 3, leaving only
+role 4 streaming to the inactive telephoto output. The provider now keeps
+the wide connection for grouped requests and uses role changes for optical
+switches. A standalone physical port can still open its own connection.
+The ISP supplies the centre crop from the current frame size and zoom.
+The HAL continues to own autofocus and exposure convergence.
 
 ### S24 Ultra Boot 32 Bluetooth and idle load
 

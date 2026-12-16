@@ -155,6 +155,13 @@ executables ([booter.md](booter.md) 2.10, [native-runtime.md](native-runtime.md)
   and side keys (evdev without `EVIOCGRAB`, power key wakes the touch IC), motion sensors (`onebridges::sensors`),
   battery (`onebridges::battery` -> `IDBT`), torch (`IDTR`/`IDTS` -> `bin/oneios-camera`), and audio/volume (`IDAU` +
   frame-aligned PCM -> `bin/oneios-audio`, scaled by `IDVL`).
+- **Native camera:** V54 uses the Android lens inventory to populate the camera profile.
+  The guest ISP keeps one active rear source while `xnuhost` switches physical cameras.
+  The HAL helper reads inline and shared-queue capture results for focus, exposure and shutter timing.
+  For a calibrated RAW16 still, the guest ISP presents unmodified Bayer data
+  to [Core Image](userland.md#native-sensor-still-processing) in an in-memory DNG.
+  Preview, stills, control requests and optional sensor feedback share
+  [the native camera socket](booter.md#native-camera-stream-changes).
 - **Zero-copy DMA-BUF scanout:** before starting `ikernel-gpuhost`, `xnuhost` listens on `@oneios-scanout`
   (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte packets + `SCM_RIGHTS`; [PROTOCOL.md](../runtime/ikernel-gpuhost/PROTOCOL.md)).
   Each gralloc buffer is imported once (`PRIME_FD_TO_HANDLE` + `ADDFB2` with modifier, cached by buffer id) and flipped
