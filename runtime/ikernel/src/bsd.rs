@@ -147,18 +147,56 @@ fn disk_stat(st: &mut libc::stat, raw: bool, rdev: u32) {
 }
 
 unsafe fn at_path(dirfd: i64, p: u64, follow: bool, host_out: &mut [u8; path::kMax]) -> c_int {
+    unsafe { resolve_at(dirfd, p, follow, host_out, None, false) }
+}
+
+/// A terminal separator in a metadata query names a directory, as if followed
+/// by ".". Resolve links inside the guest even for lstat and FSOPT_NOFOLLOW.
+/// Do not redirect operations on a directory entry (unlink, rename) this way.
+pub(crate) unsafe fn metadata_path(
+    dirfd: i64,
+    p: u64,
+    follow: bool,
+    host_out: &mut [u8; path::kMax],
+    resolved: Option<&mut [u8; path::kMax]>,
+) -> c_int {
+    unsafe { resolve_at(dirfd, p, follow, host_out, resolved, true) }
+}
+
+unsafe fn resolve_at(
+    dirfd: i64,
+    p: u64,
+    follow: bool,
+    host_out: &mut [u8; path::kMax],
+    resolved: Option<&mut [u8; path::kMax]>,
+    metadata: bool,
+) -> c_int {
     if p == 0 {
         return d::EFAULT_;
     }
     let guest = unsafe { gstr(p) };
-    if guest.to_bytes().starts_with(b"/") || dirfd as c_int == d::AT_FDCWD_ {
-        return path::resolve(guest, follow, host_out, None, None);
-    }
+    let directory = metadata && guest.to_bytes().len() > 1 && guest.to_bytes().ends_with(b"/");
     let mut base = [0; path::kMax];
-    if !fd_guest_path(dirfd as c_int, &mut base) {
-        return d::EBADF_;
+    let base = if guest.to_bytes().starts_with(b"/") || dirfd as c_int == d::AT_FDCWD_ {
+        None
+    } else {
+        if !fd_guest_path(dirfd as c_int, &mut base) {
+            return d::EBADF_;
+        }
+        Some(cbuf(&base))
+    };
+    let e = path::resolve(guest, follow || directory, host_out, resolved, base);
+    if e != 0 || !directory {
+        return e;
     }
-    path::resolve(guest, follow, host_out, None, Some(cbuf(&base)))
+    let mut st = unsafe { zeroed::<libc::stat>() };
+    if unsafe { lstat(cbuf(host_out).as_ptr(), &mut st) } != 0 {
+        return d::err(errno());
+    }
+    if st.st_mode & S_IFMT != S_IFDIR {
+        return d::ENOTDIR_;
+    }
+    0
 }
 
 fn open_camera(flags: c_int, stream: u8) -> Sys {
@@ -2153,7 +2191,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_stat64 | B_lstat64 | B_stat64_extended | B_lstat64_extended => unsafe {
             let mut hp = [0; path::kMax];
             let follow = matches!(num, B_stat64 | B_stat64_extended);
-            let e = path::resolve(gstr(a[0]), follow, &mut hp, None, None);
+            let e = metadata_path(d::AT_FDCWD_ as i64, a[0], follow, &mut hp, None);
             if e != 0 {
                 return Sys::fail(e);
             }
@@ -2166,7 +2204,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_fstatat64 => unsafe {
             let mut hp = [0; path::kMax];
             let follow = a[3] as c_int & d::AT_SYMLINK_NOFOLLOW_ == 0;
-            let e = at_path(a[0] as i64, a[1], follow, &mut hp);
+            let e = metadata_path(a[0] as i64, a[1], follow, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
             } else {

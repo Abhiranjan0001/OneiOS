@@ -223,9 +223,26 @@ The regression test failed on a registry generated from the 24B156
 device tree before this change and passed afterward. To run with a local
 registry, set `ONEIOS_TEST_V54_REGISTRY` to its absolute path when running
 `cargo test --manifest-path runtime/ikernel/Cargo.toml native_apfs_partition_scan`.
-The default test uses a small registry fixture. The Android binary built.
-This follow-up has only been tested on the host. Installing and booting 27.3
-remain unverified.
+The default test uses a small registry fixture.
+
+**APFS phone verification, 2026-12-16.** The S24 Ultra booted 24B156
+with the [partition metadata fix](https://github.com/akshaynexus/OneiOS/commit/8cb35f176e042fdfbbbdcf09004e61b9761f4e44).
+At 05:11:07 UTC the cleanup service logged `device is APFS formatted`.
+It located Preboot on `disk0s1s3` and reported the Update partition
+already mounted. A manual retry of 27.3 finished fetching at 05:18:15 UTC.
+At 05:18:16 UTC the update service logged `Done creating folder hierarchy
+for update partition`. This verifies partition discovery in the guest.
+The guest mount calls still use the existing Android directory tree.
+
+**Directory lookup.** At 05:18:25 UTC the 24C69 verifier reported
+`expected a directory` for `source/` with mode 41471 (a symlink).
+Software Update wrapped error 7 in `MSU_ERR_CONTENT_HASHES` (21).
+The host regression reproduced that file type. Metadata queries now
+resolve the directory before a final slash inside the guest. Without
+the slash, `lstat` still reports the link. Tests cover absolute and
+relative targets, descriptor-relative lookups, non-directories, missing
+targets, loops and the Darwin `/.nofollow/` prefix. The change leaves
+mutating operations and package verification unchanged.
 
 ## First deliverable and cutover gates
 

@@ -784,7 +784,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 let i = usize::from(n == B_getattrlistat);
                 let fd = if i == 0 { d::AT_FDCWD_ } else { a[0] as c_int };
                 let options = a[i + 4];
-                let e = at(fd, a[i], options & 1 == 0, &mut hp, Some(&mut guest));
+                let e = crate::bsd::metadata_path(fd as i64, a[i], options & 1 == 0, &mut hp, Some(&mut guest));
                 if e != 0 {
                     Sys::fail(e)
                 } else {
