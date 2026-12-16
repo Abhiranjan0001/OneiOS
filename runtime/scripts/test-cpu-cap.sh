@@ -129,29 +129,18 @@ for bad_case in invalid missing; do
 done
 echo "thermal-cap test: pass (invalid and missing samples break the cooling streak)"
 
-# Battery level 3 at 55 C must keep the 60% cap without asking for return, even with the case at 35 C.
+# Battery level 3 at 55 C must request return even with the case at 35 C, preserving its 60% cap.
 new_fixture 350 550
 : > "$FIXTURE/thermal-next"
 run_cap || fail "battery CPU cap loop exited unsuccessfully"
 contains "level 3 (60 % of each policy's top; stricter cap from battery"
-contains "battery level 3: cap at 60 % (no return), steps up after cooling"
+contains "battery level 3: a return to One UI is asked"
 equals_file "$FIXTURE/data/local/tmp/oneios/control/cpu-cap.level" 3
 equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1800000
-[ ! -e "$FIXTURE/data/local/tmp/oneios/session/return.request" ] || fail "battery level 3 requested return"
+grep -F "battery limit: cell 55.0 C" "$FIXTURE/data/local/tmp/oneios/session/return.request" >/dev/null ||
+    fail "battery level 3 did not record the return reason"
 cleanup
-echo "thermal-cap test: pass (battery level 3 caps without return with a cool case)"
-
-# Battery level 3 (55 C) steps back to level 2 after 3 readings below 53 C, without return.
-new_fixture 350 550
-printf '350 520\n350 520\n350 520\n350 520\n' > "$FIXTURE/thermal-next"
-run_cap || fail "battery level 3 recovery loop exited unsuccessfully"
-contains "level 3 (60 % of each policy's top; stricter cap from battery"
-contains "level 2 (60 % of each policy's top; stricter cap from battery"
-equals_file "$FIXTURE/data/local/tmp/oneios/control/cpu-cap.level" 2
-equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1800000
-[ ! -e "$FIXTURE/data/local/tmp/oneios/session/return.request" ] || fail "battery level 3 recovery requested return"
-cleanup
-echo "thermal-cap test: pass (battery level 3 retains the 2 C / 3-reading recovery rule)"
+echo "thermal-cap test: pass (battery level 3 requests return with a cool case)"
 
 s25_fixture() {
     cat > "$FIXTURE/bin/getprop" <<'GETPROP'
@@ -195,11 +184,10 @@ printf 's25-case-cpu-cap=0\n' > "$stage/config/xnuhost.conf"
 : > "$FIXTURE/thermal-next"
 run_cap
 contains 'policy=off'
-contains 'battery level 3: cap at 60 % (no return), steps up after cooling'
+contains 'battery level 3: a return to One UI is asked'
 equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1800000
-[ ! -e "$stage/session/return.request" ] || fail 'S25 battery level 3 requested return'
 cleanup
-echo 'thermal-cap test: pass (S25 opt-out still caps battery heat without return)'
+echo 'thermal-cap test: pass (S25 opt-out still caps battery heat and requests return)'
 
 new_fixture 510 300
 s25_fixture

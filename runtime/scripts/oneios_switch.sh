@@ -1038,17 +1038,15 @@ takeover_checks() { # <xnuhost to ask>
     [ $n -gt 0 ] || refuse "session-mode=takeover (from $SMODE_FROM): no CPU policy for its CPU cap (/sys/devices/system/cpu/cpufreq/policy*)"
     [ -r "$T/sys/class/power_supply/battery/temp" ] ||
         refuse "session-mode=takeover (from $SMODE_FROM): the battery-cell temperature, the CPU cap's battery-safety input, is not readable"
-    echo "Session mode: Android takeover (session-mode=takeover, from $SMODE_FROM; ${info#host-info: }): iOS gets the touchscreen alone; Android's services stopped for the session: ${TSTOPS:-none} (from $TSTOPS_FROM); battery CPU cap at 50/52/55 C with case policy logged by the watcher (caps clocks only, no thermal return); the way back as in every session"
+    echo "Session mode: Android takeover (session-mode=takeover, from $SMODE_FROM; ${info#host-info: }): iOS gets the touchscreen alone; Android's services stopped for the session: ${TSTOPS:-none} (from $TSTOPS_FROM); battery CPU cap at 50/52/55 C with case policy logged by the watcher (only battery level 3 asks for return); the way back as in every session"
 }
 
 # The Android takeover's CPU cap (--cpu-cap) uses two independent readings in tenths of a degree C. The case sensor
 # (Samsung's lrp; the board thermistor where there is none) applies the reversible cap already used by the app's
 # takeover path: 45/47/50 C, with 2 C hysteresis, at 80/65/50 % of each policy's top. The cell
-# (power_supply/battery/temp) applies its own thresholds: 50 C -> 80 %, 52 C -> 60 %, and 55 C -> 60 %. Thermal
-# readings only cap clocks: neither the case, the cell, nor the S26 junction monitor writes session/return.request.
-# A level falls one step only after the sensor is 2 C below that level's threshold for 3 consecutive readings (case
-# and battery levels 1-3); the S26 junction monitor applies the same 2 C / 3-reading recovery to its own 70/78/85 C
-# thresholds, so clocks rise again when the phone cools.
+# (power_supply/battery/temp) caps at 80 % at 50 C and 60 % at 52 C. At 55 C it requests return to One UI
+# and holds the cap until the session ends. Case levels and battery levels 1-2 recover one step after three
+# readings 2 C below the holding threshold. S26 junction caps recover independently after 24 quarter-second ticks.
 # The earlier decision not to use case temperature for the takeover CPU cap was based on hosted-session temperatures;
 # the explicit case cap here is reversible and independent from the cell cap.
 # The measured base S25 uses its own opt-in lrp policy (45/47 C, 80/60 %); other phones keep the existing policy.
@@ -1371,8 +1369,7 @@ case "$MODE" in
             cap_battery_level "$CELL" 0
             if [ "$LV" -gt "$BATTERY_LEVEL" ]; then
                 BATTERY_LEVEL=$LV CELL_LOW=0
-            elif [ "$LV" -lt "$BATTERY_LEVEL" ]; then
-                # Preserve the battery cap's existing 2 C / 3-sample cool-down hysteresis, including level 3.
+            elif [ "$LV" -lt "$BATTERY_LEVEL" ] && [ "$BATTERY_LEVEL" -lt 3 ]; then
                 cap_battery_level "$CELL" 20
                 if [ "$LV" -lt "$BATTERY_LEVEL" ]; then CELL_LOW=$((CELL_LOW + 1)); else CELL_LOW=0; fi
                 if [ "$CELL_LOW" -ge 3 ]; then BATTERY_LEVEL=$((BATTERY_LEVEL - 1)) CELL_LOW=0; fi
@@ -1449,7 +1446,7 @@ case "$MODE" in
         LEVEL=0 PCT=100 CAP_SOURCE=none BATTERY_LEVEL=0 CASE_LEVEL=0
         CASE= CELL= CASE_LOW=0 CELL_LOW=0 bad="" asked=0 t=0
         echo 0 > "$CTL/cpu-cap.level"
-        csay "watching every $CAP_EVERY s: case $CASE_F (policy=$CASE_POLICY), cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; independent case and battery caps; temperature caps clocks only and never requests return"
+        csay "watching every $CAP_EVERY s: case $CASE_F (policy=$CASE_POLICY), cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; independent case and battery caps; only battery level 3 asks for return"
         while :; do
             read -r st < "$CTL/state" 2>/dev/null || st=""
             case "$st" in starting|running) ;; *) csay "the session is over (state '$st'): the cap ends at level $LEVEL"; exit 0 ;; esac
@@ -1478,7 +1475,9 @@ case "$MODE" in
             fi
             if [ "$BATTERY_LEVEL" = 3 ] && [ $asked = 0 ]; then
                 asked=1
-                csay "battery level 3: cap at 60 % (no return), steps up after cooling"
+                [ -e "$SESSION/return.request" ] ||
+                    echo "thermal: the Android takeover's battery limit: cell $(deg "$CELL") (limit $(deg "$CAP_CELL_LIMIT")), case $(tdeg "$CASE") ($CASE_N) at $(date '+%F %T')" > "$SESSION/return.request"
+                csay "battery level 3: a return to One UI is asked (session/return.request); its cap stays at 60 % until it ends"
             fi
             # One line a minute while capped, so the log shows the readings the level rests on.
             t=$((t + CAP_EVERY))
@@ -2626,7 +2625,7 @@ if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
     fi
     echo "S26_SOC_BOOT_CLOCKS=VERIFIED"
 fi
-# The Android takeover's CPU cap: case 45/47/50 C, battery 50/52/55 C; caps clocks only, never requests return.
+# The Android takeover's CPU cap: case 45/47/50 C, battery 50/52/55 C; only battery level 3 asks for return.
 # Not a condition of the session: without it the session runs as a hosted one does (the kernel's trips, xnuhost's
 # thermal step); the return writes One UI's clocks back either way.
 if [ "$SMODE" = takeover ]; then
