@@ -3141,7 +3141,8 @@ registration is a separate result. Only an explicit interface open assigns a `ba
 owner. `xnuhost` ignores writes and closes from a replaced connection. The native bridge filters
 shared eUICC slot metadata. See [cellular validation and limits](cellular.md#native-ikernel-euicc-boundary-takeover).
 
-On a native V54AP 24B156 root with a host firmware manifest, the CommCenter child
+On a native V54AP root with a host firmware manifest and a verified
+24B156 or 24C69 shared cache, the CommCenter child
 can request this discovery before entering dyld. The host must complete an actual
 NAS request on the operating transport to select [host-managed modem startup](cellular.md#host-managed-modem-startup).
 This does not assign the QMUX channel to the platform connection. The native

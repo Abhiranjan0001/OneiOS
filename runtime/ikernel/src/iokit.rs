@@ -195,10 +195,7 @@ fn prepare_registry() {
     }
     use std::os::unix::ffi::OsStrExt;
     let Ok(buf) = std::fs::read(std::ffi::OsStr::from_bytes(cbuf(&reg_hp).to_bytes())) else { return };
-    if crate::baseband::is_available()
-        && identity::get().machine() == c"iPhone18,2"
-        && identity::get().os_build() == c"24B156"
-    {
+    if crate::baseband::is_available() && crate::baseband::v54_build(identity::get()).is_some() {
         let root = std::path::Path::new(std::ffi::OsStr::from_bytes(path::root().to_bytes()));
         match crate::baseband::prepare_preboot(root, &buf, &crate::baseband::dt_baseband_defaults()) {
             Ok(hash) => {

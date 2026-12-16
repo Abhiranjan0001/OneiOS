@@ -5928,9 +5928,15 @@ reported absent on return. Carrier registration remains unverified.
 On iKernel, `session-mode=takeover` alone leaves the modem bridge off. The
 `--baseband-socket` argument names a path even when no listener starts. Check for
 `ikernel: baseband: listening` and then for bidirectional guest QMUX traffic.
-On iPhone18,2 24B156, a missing socket now also gates the
+On V54AP iOS 27 guests, a missing socket also gates the
 [radio manager job](userland.md#native-cellular-call-services). This addresses
 the repeated missing-driver failure reported in [#319](https://github.com/akshaynexus/OneiOS/issues/319).
+On the S24 Ultra running 24C69 a listener was present, but CommCenter reported
+a missing Mav25 directory under a zero boot digest. The
+[native Preboot manifest](cellular.md#native-preboot-across-ios-27-updates)
+now follows the guest build. On the next 24C69 boot, CommCenter marked
+firmware health as passing and both QMUX channels exchanged messages.
+Both SIM slots reported absent. Network service remains unverified.
 The separate 24A446 BBUpdater transport error remains unverified.
 
 ### S25 Ultra data handoff

@@ -688,11 +688,37 @@ pub fn dt_baseband_defaults() -> DtBasebandProps {
     DT_PROPS.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_else(DtBasebandProps::default_v54ap)
 }
 
-// 24B156 BootControllerLegacy::prepare stats personalizedFirmwarePath() before it
+/// The Preboot directory and radio manager job belong to the V54 device
+/// family. The loader separately verifies the exact CommCenter cache.
+pub(crate) fn v54_build(id: &crate::identity::Identity) -> Option<&str> {
+    if id.machine() != c"iPhone18,2"
+        || !id.board().to_bytes().eq_ignore_ascii_case(b"V54AP")
+        || !id.os_version().to_bytes().starts_with(b"27.")
+    {
+        return None;
+    }
+    let build = id.os_build().to_str().ok()?;
+    let [b'2', b'4', b'A'..=b'Z', b'0'..=b'9', rest @ ..] = build.as_bytes() else {
+        return None;
+    };
+    (build.len() <= 24 && rest.iter().all(u8::is_ascii_alphanumeric)).then_some(build)
+}
+
+pub(crate) fn prepare_preboot(root: &Path, registry: &[u8], props: &DtBasebandProps) -> io::Result<[u8; 48]> {
+    prepare_guest_preboot(root, registry, props, crate::identity::get())
+}
+
+// BootControllerLegacy::prepare stats personalizedFirmwarePath() before it
 // can call PowerOnModem. MSU resolves data type 1 relative to the boot manifest.
 // The Android modem boots its own firmware. Describe that binding in the native
 // root, with no Apple ticket, downloader, or claim about the current link state.
-pub(crate) fn prepare_preboot(root: &Path, registry: &[u8], props: &DtBasebandProps) -> io::Result<[u8; 48]> {
+fn prepare_guest_preboot(
+    root: &Path,
+    registry: &[u8],
+    props: &DtBasebandProps,
+    guest: &crate::identity::Identity,
+) -> io::Result<[u8; 48]> {
+    let build = v54_build(guest).ok_or_else(|| io::Error::other("unsupported baseband guest"))?;
     // sync-v54 supplies gsm.version.baseband. Its fallback isn't a firmware observation.
     let version = props
         .firmware_version
@@ -703,7 +729,7 @@ pub(crate) fn prepare_preboot(root: &Path, registry: &[u8], props: &DtBasebandPr
         return Err(io::Error::other("missing registry or unsupported modem"));
     }
     let manifest = format!(
-        "OneiOS native boot v1\nguest=iPhone18,2/24B156\nregistry-sha384={:X}\ntransport=OBB1/QRTR\nfirmware-owner=Android\nbaseband-version={version}\n",
+        "OneiOS native boot v1\nguest=iPhone18,2/{build}\nregistry-sha384={:X}\ntransport=OBB1/QRTR\nfirmware-owner=Android\nbaseband-version={version}\n",
         Sha384::digest(registry),
     );
     let digest = Sha384::digest(manifest.as_bytes());
@@ -986,8 +1012,7 @@ pub fn init() {
             let props = load_identity_baseband_props(root);
             let avail = is_available();
             let invalidated = sync_mobilegestalt_cache_in_root(root, avail, &props);
-            let identity = crate::identity::get();
-            let v54 = identity.machine() == c"iPhone18,2" && identity.os_build() == c"24B156";
+            let v54 = v54_build(crate::identity::get()).is_some();
             let updated_jobs = sync_cellular_jobs(root, avail, v54);
             *DT_PROPS.lock().unwrap_or_else(PoisonError::into_inner) = Some(props.clone());
             #[cfg(not(test))]
@@ -4042,6 +4067,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn v54_guest(build: &[u8]) -> crate::identity::Identity {
+        let mut guest = crate::identity::Identity::new();
+        copy_cstr(&mut guest.machine, b"iPhone18,2");
+        copy_cstr(&mut guest.board, b"V54AP");
+        copy_cstr(&mut guest.os_build, build);
+        guest
+    }
+
+    #[test]
+    fn v54_preboot_identity_follows_the_guest_across_updates() {
+        let mut guest = v54_guest(b"24C69");
+        copy_cstr(&mut guest.os_version, b"27.3");
+        assert_eq!(v54_build(&guest), Some("24C69"));
+        assert_eq!(v54_build(&v54_guest(b"24D5031a")), Some("24D5031a"));
+        for bad in [b"23C69".as_slice(), b"24C", b"24C69\nextra", b"24C69/path", b"24*69"] {
+            assert_eq!(v54_build(&v54_guest(bad)), None);
+        }
+        copy_cstr(&mut guest.board, b"V68AP");
+        assert_eq!(v54_build(&guest), None);
+        copy_cstr(&mut guest.board, b"v54ap");
+        assert_eq!(v54_build(&guest), Some("24C69"));
+        copy_cstr(&mut guest.os_version, b"26.3");
+        assert_eq!(v54_build(&guest), None);
+        copy_cstr(&mut guest.os_version, b"27.3");
+        copy_cstr(&mut guest.machine, b"iPhone19,4");
+        assert_eq!(v54_build(&guest), None);
+    }
+
     #[test]
     fn preboot_tracks_registry_and_real_host_version_and_preserves_other_files() {
         let root = std::env::temp_dir().join(format!(
@@ -4052,6 +4105,10 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let mut props = DtBasebandProps::default_v54ap();
         let registry = b"registry for first boot";
+        let guest = v54_guest(b"24B156");
+        let prepare_preboot = |root: &Path, registry: &[u8], props: &DtBasebandProps| {
+            prepare_guest_preboot(root, registry, props, &guest)
+        };
         assert!(prepare_preboot(&root, registry, &props).is_err());
         props.firmware_version = Some("1.50.01".into());
         assert!(prepare_preboot(&root, registry, &props).is_err());
@@ -4064,6 +4121,18 @@ mod tests {
         let file = dir.join("oneios-boot.manifest");
         let manifest = std::fs::read_to_string(&file).unwrap();
         assert_eq!(Sha384::digest(&manifest)[..], digest);
+        assert!(manifest.contains("guest=iPhone18,2/24B156\n"));
+        let updated = prepare_guest_preboot(&root, registry, &props, &v54_guest(b"24C69")).unwrap();
+        assert_ne!(updated, digest);
+        let updated_key = updated.iter().map(|b| format!("{b:02X}")).collect::<String>();
+        let updated_path = root
+            .join("private/preboot")
+            .join(updated_key)
+            .join("usr/local/standalone/firmware/Baseband/Mav25/oneios-boot.manifest");
+        let updated_manifest = std::fs::read_to_string(updated_path).unwrap();
+        assert_eq!(updated_manifest, manifest.replace("24B156", "24C69"));
+        assert_eq!(Sha384::digest(&updated_manifest)[..], updated);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), manifest);
         assert!(manifest.contains("firmware-owner=Android\nbaseband-version=S928BXXU4AYB1\n"));
         assert!(manifest.contains(&format!("registry-sha384={:X}", Sha384::digest(registry))));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
@@ -4091,7 +4160,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root.join("private/preboot")).unwrap();
         let mut props = DtBasebandProps::default_v54ap();
         props.firmware_version = Some("S928BXXU4AYB1".into());
-        assert!(prepare_preboot(&root, b"registry", &props).is_err());
+        assert!(prepare_guest_preboot(&root, b"registry", &props, &v54_guest(b"24C69")).is_err());
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
         std::fs::remove_dir_all(root).unwrap();
     }

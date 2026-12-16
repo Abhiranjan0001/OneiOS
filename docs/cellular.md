@@ -469,6 +469,36 @@ Check for `native Preboot manifest ready`, then separately for `PowerOnModem on=
 `host state link=1 stage=3`, an interface open with `kind=2 iface=4` or `5`, and
 nonzero QMUX TX and RX. Directory preparation alone proves none of the later steps.
 
+### Native Preboot across iOS 27 updates
+
+On the S24 Ultra running 24C69 on 2026-12-16, the host opened the QRTR listener.
+At 08:20:49 UTC CommCenter looked for the Mav25 directory under a digest of 96
+zeroes, reported `Baseband Firmware Path Not Found` and marked baseband firmware
+health as failed. The guest never opened QMUX1 or QMUX2. The Preboot check
+had required the exact previous build, 24B156.
+
+For an iPhone18,2 V54AP guest running iOS 27, iKernel now derives the manifest
+from the staged 24-series build identifier. Changing that identifier changes
+the directory digest even when the registry and Android modem version are
+unchanged. Returning to the earlier build reuses its original manifest.
+The same guest check applies to the [radio manager job](userland.md#native-cellular-call-services).
+The [loader checks the specific cache and a live QMI reply](#host-managed-modem-startup)
+separately before selecting Android firmware ownership.
+
+All 24 host tests passed with
+`runtime/ikernel/test-host.sh baseband::tests:: -- --test-threads=1`.
+Coverage includes distinct 24B156 and 24C69 paths, malformed builds, wrong
+devices, missing host versions and conflicting files.
+
+**SM-S928B verification, 24C69, 2026-12-16.** At 506053.921 the host
+reported `native Preboot manifest ready`. It recorded a live QMI reply
+and opened both QMUX interfaces. Interface 4 reached 256 received and
+223 sent frames. Interface 5 reached 290 received and 256 sent frames.
+At 08:37:53 UTC CommCenter transitioned from Booted to IsReady and
+reported `Set Baseband FW health status to Pass`. Startup, crash and ping
+failure counters were zero. Neither slot reported a SIM. Registration,
+calls, messaging and mobile data remain unverified.
+
 ### Boot 34 power-on and retries
 
 On the S24 Ultra, [the Preboot change](https://github.com/akshaynexus/OneiOS/commit/00339f0dcac2ac8fd3c43505bb1e3fca88d741f3)
@@ -509,7 +539,7 @@ The legacy 24B156 controller follows power-on with BBUpdater's firmware boot.
 The Mav25 validator expects Apple boot assets even when the Qualcomm radio already
 runs Android's firmware. The [ASoftware hosted runtime](https://github.com/alpersamur3/asoft-hosted/blob/1fdda34971a6e85e234e20c5048365165d9d9fed/engine/runtime/xnuhost/src/config.c#L739-L743)
 identifies the firmware ownership decision on 24A446. OneiOS checks it separately
-against the owner's 24B156 cache and requires a reply from the modem.
+against the 24B156 and 24C69 caches and requires a reply from the modem.
 
 1. The native worker borrows a NAS client on QMUX1 before guest traffic. It reads
    Get Serving System, validates the transaction, result and network status and
@@ -523,9 +553,11 @@ against the owner's 24B156 cache and requires a reply from the modem.
    Incoming NAS reports can refresh it. Bit 7 of ModemInfo flags means a known
    registration sample for a single ready line. Unknown or ambiguous SIM state
    cannot select a default data line or show an old carrier name.
-3. Only the 24B156 iPhone18,2 CommCenter child with a native manifest, matching
+3. Only the iPhone18,2 CommCenter child with a native manifest, matching
    cache UUID, verified policy digest, and pristine private data can select
-   host-managed firmware. Before dyld entry the loader initializes the process-local
+   host-managed firmware. The 24B156 and 24C69 caches use separate checked
+   layouts. An unknown cache retains the guest startup path. Before dyld
+   entry the loader initializes the process-local
    `capabilities::abs::shouldBoot()` cache to false for that radio. No instructions
    or files on disk are modified. The bridge waits up to 500 ms for its power
    reply and up to one second for the modem. The guest still owns PCI discovery,
