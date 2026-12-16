@@ -1327,6 +1327,8 @@ Verify [buffering, playback and replay](port-handoff/boot45-playback.md) separat
 For an intended [iOS screenshot](port-handoff/native-screenshot.md), outside performance measurements,
 use `$T phone screenshot --out out/private/current.png` once on an unlocked, non-sensitive screen.
 It sends Power + Volume Up and requires exactly one new SDR PNG in DCIM within 12 seconds.
+Capture requires a live takeover with a ready guest and the display fully on.
+It has no separate temperature threshold. Session thermal controls remain active.
 **The original stays in guest Photos.** Full-Screen Previews may need an explicit save. If no PNG
 appears, inspect the preview before considering a second shot. The helper leaves it untouched.
 

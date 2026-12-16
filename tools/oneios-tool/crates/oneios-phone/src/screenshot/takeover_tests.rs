@@ -47,11 +47,9 @@ impl Phone {
 
     fn ready(&self, session: Session, log: &str) -> bool {
         fs::write(self.0.join(LOG), log).unwrap();
-        let script = guest_chord_script(session);
-        // Exercise only through the guest readiness gate, before any actual input or thermal paths.
-        let (gate, _) = script.split_once("awk '($1>=150").unwrap();
+        let gate = guest_ready(session);
         assert!(!gate.contains("sendevent"));
-        self.run(gate).status.success()
+        self.run(&gate).status.success()
     }
 }
 
@@ -76,7 +74,7 @@ fn current_session_requires_a_matching_engine_pid_and_lit_panel() {
 }
 
 #[test]
-fn chord_checks_temperature_and_releases_both_keys_on_an_input_error() {
+fn chord_needs_no_thermal_sensor_and_releases_both_keys_on_an_input_error() {
     let phone = Phone::new("chord");
     fs::write(phone.0.join(LOG), format!("{ABI}{POWER}{READY}")).unwrap();
     for (event, key) in [("event0", "gpio-keys"), ("event1", "pmic_pwrkey")] {
@@ -89,16 +87,8 @@ getevent() { case "$2" in */event0) echo KEY_VOLUMEUP ;; */event1) echo KEY_POWE
 sendevent() { echo "${1##*/} $2 $3 $4"; [ "$FAIL:$3:$4" != "yes:115:1" ]; }
 usleep() { :; }
 "#;
-    let chord = guest_chord_script(NATIVE)
-        .replace("/sys/class/power_supply/battery/lrp", "$s/lrp")
-        .replace("/sys/class/input", "$s/input")
-        .replace("/dev/input", "$s/input");
+    let chord = guest_chord_script(NATIVE).replace("/sys/class/input", "$s/input").replace("/dev/input", "$s/input");
     assert!(!chord.contains("/dev/input") && !chord.contains("/sys/"));
-    fs::write(phone.0.join("lrp"), "410\n").unwrap();
-    let hot = phone.run(&format!("{mock}{chord}"));
-    assert!(!hot.status.success());
-    assert!(hot.stdout.is_empty());
-    fs::write(phone.0.join("lrp"), "345\n").unwrap();
     for fail in ["no", "yes"] {
         let result = phone.run(&format!("{mock}FAIL={fail}\n{chord}"));
         assert_eq!(result.status.success(), fail == "no");

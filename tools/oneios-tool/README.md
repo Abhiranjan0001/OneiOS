@@ -2780,7 +2780,8 @@ Existing icon placements, folders and widgets stay in their original slots.
   outside benchmarks. Power + Volume Up is sent once. Exactly one new SDR PNG must appear within
   12 seconds. Full-Screen Previews may require manual saving. The command leaves the original
   in iOS Photos and creates a new 0600 host file. Native sessions read DCIM under `ikernel-root`.
-  Hosted takeover uses APFS.
+  Hosted takeover uses APFS. Both modes require a ready session and the display fully on.
+  Screenshots have no temperature cutoff of their own. Session thermal controls still apply.
 
 [Boot 40 on the S24 Ultra](../../docs/building.md#native-phone-validation)
 ([PR 275](https://github.com/akshaynexus/OneiOS/pull/275)) verified 16 backup files, ran paired
