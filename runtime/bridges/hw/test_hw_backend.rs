@@ -122,6 +122,9 @@ fn host_device() {
         let is_ultra = e.name == "galaxy-s26-ultra";
         assert_eq!(e.config.contains(&"s26-gpu-refresh-budget=1"), is_ultra, "{}", e.name);
         assert_eq!(e.config.contains(&"s26-gpu-blob-prep=1"), is_ultra, "{}", e.name);
+        if is_ultra {
+            assert!(e.config.contains(&"hw-backend-haptics=treble"), "{}", e.name);
+        }
     }
     // The home device (S24 Ultra): usage-based full GPU/CPU ramping + Boot11-proved fast-first / core_ctl pins.
     assert!(
@@ -406,9 +409,14 @@ fn host_device() {
         line,
         "host: galaxy-s26-ultra, matched by ro.product.model=SM-S948B; read: ro.product.model=SM-S948B \
          ro.product.device=(none) ro.board.platform=(none) ro.soc.model=SM8850 ro.soc.manufacturer=QTI; defaults: \
-         ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"
+         ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, \
+         hw-backend-haptics=treble"
     );
-    assert!(hw.one[Bridge::Backlight as usize] == Backend::Treble && hw.all == Backend::Unset);
+    assert!(
+        hw.one[Bridge::Backlight as usize] == Backend::Treble
+            && hw.one[Bridge::Haptics as usize] == Backend::Treble
+            && hw.all == Backend::Unset
+    );
     for v in ["ONEIOS_BRIGHT_MAX", "ONEIOS_AUDIO_PROBE_PREFILL", "ONEIOS_CPU_FAST_FIRST", "ONEIOS_CPU_PIN_CORE_CTL"] {
         env::remove_var(v);
     }
@@ -422,6 +430,9 @@ fn host_device() {
     for v in ["ONEIOS_CPU_FAST_FIRST", "ONEIOS_CPU_PIN_CORE_CTL"] {
         env::remove_var(v);
     }
+    // The S26 Ultra's own hw default left haptics at treble in the shared settings; clear it so the unknown-phone
+    // fallback default is exercised, while keeping the caller's backlight override.
+    hw.one[Bridge::Haptics as usize] = Backend::Unset;
     env::set_var("ONEIOS_HOST_PROPS", phone(&tmp, "pixel", "Pixel 11 Pro", "frankel", "zuma", "Tensor G5", "Google"));
     let (e, line) = host_tool(&mut hw).unwrap();
     assert!(
