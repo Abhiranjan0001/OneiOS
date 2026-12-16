@@ -304,7 +304,6 @@ fn prepare_source(
     let metal_patch_dir = ctx.root.join("userland/metal/ikernel-patches").join(&pin.name);
     let stamp_path = dir.join(".git/oneios-gpu-stamp");
     let mut want_stamp = source_stamp(&pin.commit, &patch_dir, &overlay_dir, &metal_patch_dir)?;
-    let mut patches = sorted_patch_files(&patch_dir)?;
     // OneiOS overlays run after the iDroid series, followed by ported Metal/render-correctness
     // patches under userland/metal/ikernel-patches/<name>. Every layer invalidates the stamp.
     patches.extend(sorted_patch_files(&overlay_dir)?);

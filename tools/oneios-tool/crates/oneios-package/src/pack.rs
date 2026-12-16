@@ -451,20 +451,26 @@ fn own_guest_code(stage: &Path, relative: &str, native: Option<(u32, &str)>) -> 
             "{relative}: a kernel collection (MH_FILESET) holds Apple's kexts; it belongs to the image set"
         ));
     }
-    let native = native.or_else(|| match relative {
+    let service = match relative {
         TAB_S9_CAMERA => Some((MH_DYLIB, "ISP.mediacapture")),
         TAB_S9_DNS => Some((MH_EXECUTE, "idroid-dns")),
         TAB_S9_AUDIO => Some((MH_BUNDLE, "dev.idroid.audio")),
         _ => None,
-    });
+    };
     if let Some((kind, _)) = native {
         if filetype != kind {
             return refused(format!("{relative}: expected iKernel Mach-O filetype {kind}, got {filetype}"));
         }
-    } else if cputype != 0x0100_000c || !(filetype == MH_DYLIB || filetype == MH_BUNDLE) {
-        return refused(format!(
-            "{relative}: a Mach-O under {GUEST} that is not an arm64 library or bundle (filetype {filetype})"
-        ));
+    } else {
+        let allowed_type = match service {
+            Some((kind, _)) => filetype == kind,
+            None => matches!(filetype, MH_DYLIB | MH_BUNDLE),
+        };
+        if cputype != 0x0100_000c || !allowed_type {
+            return refused(format!(
+                "{relative}: a Mach-O under {GUEST} that is not an arm64 library or bundle (filetype {filetype})"
+            ));
+        }
     }
     let slices = match oneios_tweaks::macho::describe(&data) {
         Ok(slices) => slices,
@@ -483,12 +489,11 @@ fn own_guest_code(stage: &Path, relative: &str, native: Option<(u32, &str)>) -> 
         if slice.arch != "arm64e" || slice.identifier != id {
             return refused(format!("{relative}: expected an arm64e iKernel helper signed as '{id}'"));
         }
-        let skip_marker = matches!(relative, TAB_S9_CAMERA | TAB_S9_DNS | TAB_S9_AUDIO);
         // The GPS bridge serves the stock Mach service. Distinguish our implementation from the
         // stock daemon, and reject the old DNS listener that conflicts with mDNSResponder.
         let marker = match id {
-            "com.apple.gpsd" if !skip_marker => Some("com.apple.gpsd.ikernel"),
-            "idroid-dns" if !skip_marker => Some("dev.idroid.dns.udp.oneios.v1"),
+            "com.apple.gpsd" => Some("com.apple.gpsd.ikernel"),
+            "idroid-dns" => Some("dev.idroid.dns.udp.oneios.v1"),
             _ => None,
         };
         if marker.is_some_and(|s| !data.windows(s.len()).any(|w| w == s.as_bytes())) {
@@ -505,21 +510,19 @@ fn own_guest_code(stage: &Path, relative: &str, native: Option<(u32, &str)>) -> 
     }
     if let Some((record_path, file)) = bundle_record(relative) {
         let record = load_record(stage, &record_path, relative)?;
-        if matches!(relative, TAB_S9_CAMERA | TAB_S9_DNS | TAB_S9_AUDIO) {
-            if let Some((_, id)) = native {
-                if slice.arch != "arm64e"
-                    || slice.identifier != id
-                    || record.get("target").and_then(Value::as_str) != Some(TAB_S9_TARGET)
-                    || record.get("bundle").and_then(Value::as_str) != Some("TabS9Services.bundle")
-                    || record
-                        .get("files")
-                        .and_then(|f| f.get(&file))
-                        .and_then(|f| f.get("identifier"))
-                        .and_then(Value::as_str)
-                        != Some(id)
-                {
-                    return refused(format!("{relative}: expected the recorded arm64e {id} for {TAB_S9_TARGET}"));
-                }
+        if let Some((_, id)) = service {
+            if slice.arch != "arm64e"
+                || slice.identifier != id
+                || record.get("target").and_then(Value::as_str) != Some(TAB_S9_TARGET)
+                || record.get("bundle").and_then(Value::as_str) != Some("TabS9Services.bundle")
+                || record
+                    .get("files")
+                    .and_then(|f| f.get(&file))
+                    .and_then(|f| f.get("identifier"))
+                    .and_then(Value::as_str)
+                    != Some(id)
+            {
+                return refused(format!("{relative}: expected the recorded arm64e {id} for {TAB_S9_TARGET}"));
             }
         }
         let listed =
