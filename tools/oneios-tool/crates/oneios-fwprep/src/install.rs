@@ -222,6 +222,7 @@ impl Drop for RemoveOnDrop {
 // install_options already rebased and prepared each mapping during extraction.
 // The separate QuartzCore CPU fallback targets phone addresses. J820 24A446
 // uses Reims and must keep its own renderer and CAMetalContextCreate intact.
+#[cfg(test)]
 fn finish_cache(device: &str, dir: &Path) -> Result<()> {
     if device != "iPad17,3" {
         return patch_cache(dir);

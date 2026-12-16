@@ -264,14 +264,28 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let cleanup = oneios_common::job::temp(&root);
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-        for (build, version) in [("24A446", "27.0.1"), ("24B156", "27.2.1")] {
+        for (os_dir, build, suffix) in [
+            ("ios-27.0.1-24A446", "24A446", "v54"),
+            ("ipados-27.0.1-24A446", "24A446", "j820"),
+            ("ios-27.2.1-24B156", "24B156", "v54"),
+        ] {
+            let pairs = if suffix == "v54" {
+                format!("kernel/prelink/pairs-{build}.json")
+            } else {
+                format!("kernel/prelink/pairs-{build}-{suffix}.json")
+            };
+            let stubs = if suffix == "v54" {
+                format!("kernel/prelink/stubs-{build}.json")
+            } else {
+                format!("kernel/prelink/stubs-{build}-{suffix}.json")
+            };
             for name in [
-                format!("kernel/unixnu/profiles/os/ios-{version}-{build}/profile.toml"),
-                format!("kernel/prelink/reviewed-{build}-v54.json"),
-                format!("kernel/prelink/lead/reviewed-lead-{build}-v54.json"),
-                format!("kernel/prelink/user/reviewed-user-{build}-v54.json"),
-                format!("kernel/prelink/pairs-{build}.json"),
-                format!("kernel/prelink/stubs-{build}.json"),
+                format!("kernel/unixnu/profiles/os/{os_dir}/profile.toml"),
+                format!("kernel/prelink/reviewed-{build}-{suffix}.json"),
+                format!("kernel/prelink/lead/reviewed-lead-{build}-{suffix}.json"),
+                format!("kernel/prelink/user/reviewed-user-{build}-{suffix}.json"),
+                pairs,
+                stubs,
             ] {
                 let dest = root.join(&name);
                 fs::create_dir_all(dest.parent().unwrap()).unwrap();

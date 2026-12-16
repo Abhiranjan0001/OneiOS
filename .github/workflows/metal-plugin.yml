@@ -179,15 +179,19 @@ jobs:
           cargo +stable build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
           tool="$PWD/tools/oneios-tool/target/release/oneios-tool"
           export IOS_DIR="$PWD/scripts/ios"
-          "$tool" build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app
-          (
-            cd out/ikernel/guest
-            audio=Library/Audio/Plug-Ins/HAL/iDroidAudio.driver
-            app=Applications/OneiOS.app
-            shasum -a 256 "$audio/iDroidAudio" "$audio/Info.plist" System/Library/MediaCapture/ISP.mediacapture \
-              "$app/OneiOS" "$app/Info.plist" "$app/AppIcon60x60@2x.png" "$app/AppIcon60x60@3x.png" \
-              usr/libexec/idroid-dns usr/libexec/ikernel-gpsd usr/local/lib/liboneios-ultra-island.dylib > guest.sha256
-          )
+          if [ "$(uname -s)" = Darwin ]; then
+            "$tool" build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app
+            (
+              cd out/ikernel/guest
+              audio=Library/Audio/Plug-Ins/HAL/iDroidAudio.driver
+              app=Applications/OneiOS.app
+              shasum -a 256 "$audio/iDroidAudio" "$audio/Info.plist" System/Library/MediaCapture/ISP.mediacapture \
+                "$app/OneiOS" "$app/Info.plist" "$app/AppIcon60x60@2x.png" "$app/AppIcon60x60@3x.png" \
+                usr/libexec/idroid-dns usr/libexec/ikernel-gpsd usr/local/lib/liboneios-ultra-island.dylib > guest.sha256
+            )
+          else
+            "$tool" build ikernel gpu --gpu-parts bundle || { cat out/ikernel-cache/logs/gpu-source-reims-vgpu.log 2>/dev/null || true; exit 1; }
+          fi
           cd out/ikernel/guest/System/Library/Extensions
           bundle=reims-graphics.bundle
           if [ "$(uname -s)" = Darwin ]; then
@@ -252,6 +256,7 @@ jobs:
             out/ikernel/guest/System/Library/Extensions/reims.sha256
             out/ikernel/guest/System/Library/Extensions/TabS9Services.bundle/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS'
         with:
           name: ikernel-guest
           if-no-files-found: error
