@@ -212,6 +212,21 @@ It then skipped the container, VM and system snapshot, ending with
 The update service reported the same error 7 during partition preparation.
 The cleanup service also reported error 62 while looking for Preboot.
 
+**APFS media scan.** On the native iPhone, iKernel now fills in the
+physical store's missing `Content Hint` from its APFS type, exposes the
+container's `IOPartitionScheme` superclass, and marks the childless system
+snapshot as a leaf. These are the fields used by the partition walk.
+The change runs as the existing registry loads. It preserves explicit
+metadata and supplies no new disk nodes or mount operations.
+
+The regression test failed on a registry generated from the 24B156
+device tree before this change and passed afterward. To run with a local
+registry, set `ONEIOS_TEST_V54_REGISTRY` to its absolute path when running
+`cargo test --manifest-path runtime/ikernel/Cargo.toml native_apfs_partition_scan`.
+The default test uses a small registry fixture. The Android binary built.
+This follow-up has only been tested on the host. Installing and booting 27.3
+remain unverified.
+
 ## First deliverable and cutover gates
 
 1. Pin the upstream source and record this boundary. This commit is that
