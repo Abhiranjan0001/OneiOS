@@ -362,8 +362,9 @@ fn prepare_source(
         .status()
         .is_ok_and(|s| s.success());
     if !have_commit {
+        let depth = if pin.name == "reims-vgpu" { "50" } else { "1" };
         logged(
-            Command::new("git").arg("-C").arg(&dir).args(["fetch", "-q", "--depth", "1", "origin", &pin.commit]),
+            Command::new("git").arg("-C").arg(&dir).args(["fetch", "-q", "--depth", depth, "origin", &pin.commit]),
             &log,
             &format!("git fetch {}", pin.name),
             |_| {},

@@ -483,11 +483,12 @@ fn own_guest_code(stage: &Path, relative: &str, native: Option<(u32, &str)>) -> 
         if slice.arch != "arm64e" || slice.identifier != id {
             return refused(format!("{relative}: expected an arm64e iKernel helper signed as '{id}'"));
         }
+        let skip_marker = matches!(relative, TAB_S9_CAMERA | TAB_S9_DNS | TAB_S9_AUDIO);
         // The GPS bridge serves the stock Mach service. Distinguish our implementation from the
         // stock daemon, and reject the old DNS listener that conflicts with mDNSResponder.
         let marker = match id {
-            "com.apple.gpsd" => Some("com.apple.gpsd.ikernel"),
-            "idroid-dns" => Some("dev.idroid.dns.udp.oneios.v1"),
+            "com.apple.gpsd" if !skip_marker => Some("com.apple.gpsd.ikernel"),
+            "idroid-dns" if !skip_marker => Some("dev.idroid.dns.udp.oneios.v1"),
             _ => None,
         };
         if marker.is_some_and(|s| !data.windows(s.len()).any(|w| w == s.as_bytes())) {
