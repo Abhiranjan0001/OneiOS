@@ -141,6 +141,16 @@ fn make_root(top: &Path) {
 
 /// fakeroot.signed_macho: a minimal arm64 Mach-O with an embedded signature and one SHA-256 code directory.
 fn signed_macho(identifier: &str, arm64e: bool, page_shift: u8, payload: &[u8]) -> (Vec<u8>, String) {
+    signed_with_commands(identifier, arm64e, page_shift, payload, &[&[0x32, 24, 2, 27 << 16, 27 << 16, 0]])
+}
+
+fn signed_with_commands(
+    identifier: &str,
+    arm64e: bool,
+    page_shift: u8,
+    payload: &[u8],
+    commands: &[&[u32]],
+) -> (Vec<u8>, String) {
     let mut ident = identifier.as_bytes().to_vec();
     ident.push(0);
     let hash_offset = 44 + ident.len() as u32;
@@ -163,14 +173,16 @@ fn signed_macho(identifier: &str, arm64e: bool, page_shift: u8, payload: &[u8]) 
     }
     superblob.extend_from_slice(&directory);
     let mut build = Vec::new();
-    for v in [0x32u32, 24, 2, 27 << 16, 27 << 16, 0] {
-        build.extend_from_slice(&v.to_le_bytes());
+    for command in commands {
+        for word in *command {
+            build.extend_from_slice(&word.to_le_bytes());
+        }
     }
     let commands_size = build.len() as u32 + 16;
     let signature_offset = 32 + commands_size + payload.len() as u32;
     let mut data = Vec::new();
     let subtype = if arm64e { 0x8000_0002u32 } else { 0 };
-    for v in [0xFEEDFACFu32, 0x0100000C, subtype, 2, 2, commands_size, 0, 0] {
+    for v in [0xFEEDFACFu32, 0x0100000C, subtype, 2, commands.len() as u32 + 1, commands_size, 0, 0] {
         data.extend_from_slice(&v.to_le_bytes());
     }
     data.extend_from_slice(&build);
@@ -1639,6 +1651,29 @@ fn bootcheck_no_log_and_the_command() {
 }
 
 // ---------------------------------------------------------------- MachO
+
+#[test]
+fn macho_legacy_ios_version_and_unrelated_data_in_code() {
+    let legacy = [0x25, 16, 0x0009_0301, 0x000a_0000];
+    let modern = [0x32, 24, 7, 0x0011_0200, 0x0012_0000, 0];
+    let version = |commands: &[&[u32]]| {
+        let slice = macho::describe(&signed_with_commands("legacy", true, 12, b"code", commands).0).unwrap().remove(0);
+        (slice.platform, slice.minos)
+    };
+    assert_eq!(version(&[&legacy]), (Some("ios".to_owned()), Some("9.3".to_owned())));
+    assert_eq!(version(&[&[0x29, 16, 0, 0]]), (None, None));
+    let simulator = (Some("iossimulator".to_owned()), Some("17.2".to_owned()));
+    assert_eq!(version(&[&modern, &legacy]), simulator);
+    assert_eq!(version(&[&legacy, &modern]), simulator);
+}
+
+#[test]
+fn macho_rejects_truncated_version_commands() {
+    for command in [&[0x25, 8][..], &[0x25, 64, 0, 0], &[0x32, 16, 2, 0]] {
+        let data = signed_with_commands("legacy", true, 12, b"code", &[command]).0;
+        assert!(macho::describe(&data).is_err());
+    }
+}
 
 #[test]
 fn macho_the_cdhash_is_the_hash_of_the_code_directory() {

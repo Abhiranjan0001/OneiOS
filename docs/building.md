@@ -2355,6 +2355,10 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 ## 10. Rust tools (`oneios-tool`)
 
+`oneios-tool image tweaks cdhash FILE` reports the platform and minimum OS
+from a signed Mach-O's build command. It also recognizes the legacy iPhoneOS
+minimum version when there is no modern build command.
+
 The report picker passes selected session names to `serve log-bundle` in a
 nonempty `include` list with `include_metrics: false`. The runtime rejects an
 empty list. Omit the field to request the default bundle. See the
