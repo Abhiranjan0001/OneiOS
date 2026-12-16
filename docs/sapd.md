@@ -151,8 +151,12 @@ bounds compile lanes. Independent host, iOS and injection lanes split that budge
 is `host,assets`. `build guest all` requires the **complete** kit (`host,ios,assets,inject`) unless
 `--no-sapd` is explicit. Normal builds do not run test suites.
 
-1. **Unicorn 2.1.4** — the pinned, SHA-256-verified host wheel; for iOS, the pinned tarball with
-   ipatool's iOS patch (`tools/sapd/patches/unicorn-ios.patch`, MIT), built by cmake into `libunicorn.a`.
+1. **Unicorn 2.1.4** — Linux x86-64 uses the verified host wheel. On macOS, CMake and Ninja build
+   `out/unicorn/host/libunicorn.a` against the macOS SDK. Both macOS and iOS read one SHA-256-verified
+   archive (`out/unicorn.tar.gz`, or a read-only input from `--unicorn-tarball` / `UNICORN_TARBALL`).
+   iOS extracts into `out/unicorn-src/unicorn-2.1.4` and macOS uses `out/unicorn-src/macos/unicorn-2.1.4`.
+   Override `out/unicorn-src` with `--unicorn-src` or `UNICORN_SRC`. Only the iOS copy receives ipatool's patch
+   (`tools/sapd/patches/unicorn-ios.patch`, MIT). Its archive is `out/unicorn/ios/libunicorn.a`.
 2. **The Rust crate** — `cargo build` for the host and/or `--target aarch64-apple-ios` for the phone; the
    iOS binary is signed with ldid + `tools/sapd/sapd-ent.plist` when ldid is available. The complete
    default kit also requires ldid for its injection libraries and fails clearly when it is absent.

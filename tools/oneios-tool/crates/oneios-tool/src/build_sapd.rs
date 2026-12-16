@@ -1,11 +1,13 @@
 //! sapd's host/iOS signer, verified Apple-asset cache, Unicorn dependency and
 //! optional hakios injection libraries. Apple inputs stay under out/ and are
-//! never staged by this build command.
+//! never staged by this build command. macOS and iOS share the verified source
+//! archive, each extracting its own tree before applying target-specific changes.
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use clap::{Args, ValueEnum};
 use oneios_common::job;
@@ -57,7 +59,7 @@ pub struct Options {
     /// Local Unicorn 2.1.4 source tarball (SHA-256 is still enforced).
     #[arg(long)]
     unicorn_tarball: Option<PathBuf>,
-    /// Unicorn source extraction directory (default: out/unicorn-src).
+    /// Unicorn extraction directory (default: out/unicorn-src, macOS builds below macos/).
     #[arg(long)]
     unicorn_src: Option<PathBuf>,
     /// Pinned hakios injection source revision.
@@ -65,20 +67,67 @@ pub struct Options {
     hakios_inject_commit: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug)]
+enum UnicornTarget {
+    Macos,
+    Ios,
+}
+
 struct SapdBuild<'a> {
     root: &'a Path,
     out: PathBuf,
     unicorn_src: PathBuf,
     unicorn_tarball: Option<PathBuf>,
+    archive: OnceLock<std::result::Result<PathBuf, String>>,
     inject_commit: &'a str,
 }
 
 impl<'a> SapdBuild<'a> {
-    fn host_unicorn(&self) -> Result<PathBuf> {
+    // A supplied archive stays read-only, including when it already names the cache.
+    // Publish a download only once its hash matches, so a failed run cannot leave a
+    // truncated archive behind for the next build.
+    fn prepare_archive(&self) -> Result<PathBuf> {
+        let cache = self.root.join("out/unicorn.tar.gz");
+        let source = self.unicorn_tarball.as_ref().unwrap_or(&cache);
+        if self.unicorn_tarball.is_none() && !cache.is_file() {
+            let part = job::temp(cache.with_extension(format!("gz.{}.part", std::process::id())));
+            download(UNICORN_TAR_URL, part.path())?;
+            verify_sha(part.path(), UNICORN_SHA)?;
+            fs::rename(part.path(), &cache)?;
+            part.keep();
+        } else {
+            verify_sha(source, UNICORN_SHA)?;
+        }
+        Ok(source.clone())
+    }
+
+    fn extract_unicorn(&self, target: UnicornTarget) -> Result<PathBuf> {
+        let archive = self.archive.get_or_init(|| self.prepare_archive().map_err(|err| err.to_string()));
+        let tarball = archive.as_ref().map_err(String::as_str)?;
+        // Keep iOS's existing source path: CMake records it in the build cache.
+        // Only replace our own target's subtree, never the caller's --unicorn-src.
+        let source = match target {
+            UnicornTarget::Macos => self.unicorn_src.join("macos/unicorn-2.1.4"),
+            UnicornTarget::Ios => self.unicorn_src.join("unicorn-2.1.4"),
+        };
+        if source.exists() {
+            fs::remove_dir_all(&source)?;
+        }
+        fs::create_dir_all(&source)?;
+        checked(
+            Command::new("tar").arg("-xzf").arg(tarball).arg("--strip-components=1").arg("-C").arg(&source),
+            &format!("extract Unicorn for {target:?}"),
+        )?;
+        Ok(source)
+    }
+
+    fn host_unicorn(&self, jobs: usize) -> Result<PathBuf> {
         job::step("sapd Unicorn host");
         let directory = self.root.join("out/unicorn/host");
         fs::create_dir_all(&directory)?;
+        if std::env::consts::OS == "macos" {
+            return self.host_unicorn_macos(&directory, jobs);
+        }
         let library = directory.join("libunicorn.so.2");
         if !library.is_file() {
             let wheel = self.root.join("out/unicorn-host.whl");
@@ -104,28 +153,63 @@ impl<'a> SapdBuild<'a> {
         Ok(directory.join("libunicorn.so"))
     }
 
+    /// macOS cannot link the x86-64 manylinux Unicorn wheel (`libunicorn.so`, an ELF)
+    /// into sapd's host binary (`aarch64-apple-darwin`, Mach-O): `ld` rejects it with
+    /// "unknown file type". Build Unicorn 2.1.4 from source as a macOS host static
+    /// library instead and link sapd against it statically, so there is no host dylib
+    /// dependency at run time either.
+    fn host_unicorn_macos(&self, directory: &Path, jobs: usize) -> Result<PathBuf> {
+        let library = directory.join("libunicorn.a");
+        if library.is_file() {
+            println!("sapd-build: Unicorn host library: {}", library.display());
+            return Ok(library.to_path_buf());
+        }
+        let source = self.extract_unicorn(UnicornTarget::Macos)?;
+        let build = directory.join("build-macos");
+        let sdk =
+            super::output_text(Command::new("xcrun").args(["--sdk", "macosx", "--show-sdk-path"]), "find macOS SDK")?;
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            _ => "x86_64",
+        };
+        let mut configure = Command::new("cmake");
+        configure.arg("-S").arg(&source).arg("-B").arg(&build).args([
+            "-G",
+            "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DBUILD_SHARED_LIBS=OFF",
+            "-DUNICORN_ARCH=x86",
+            "-DUNICORN_BUILD_TESTS=OFF",
+            "-DUNICORN_INSTALL=OFF",
+            &format!("-DCMAKE_OSX_SYSROOT={}", sdk),
+            &format!("-DCMAKE_OSX_ARCHITECTURES={}", arch),
+            "-DCMAKE_C_COMPILER=clang",
+            "-DCMAKE_CXX_COMPILER=clang++",
+        ]);
+        checked(&mut configure, "configure Unicorn for macOS host")?;
+        checked(
+            Command::new("cmake").arg("--build").arg(&build).arg("--parallel").arg(jobs.to_string()),
+            "compile Unicorn for macOS host",
+        )?;
+        let built = build.join("libunicorn.a");
+        if !built.is_file() {
+            return Err("sapd-build: Unicorn macOS host build did not produce libunicorn.a".into());
+        }
+        let part = job::temp(directory.join(format!("libunicorn.{}.part", std::process::id())));
+        fs::copy(&built, part.path())?;
+        fs::rename(part.path(), &library)?;
+        part.keep();
+        println!("sapd-build: Unicorn host library: {}", library.display());
+        Ok(library.to_path_buf())
+    }
+
     fn ios_unicorn(&self, jobs: usize) -> Result<PathBuf> {
         job::step("sapd Unicorn iOS");
         let ios = IosEnv::load(self.root)?;
         for tool in ["cmake", "ninja", "patch", "tar"] {
             require_tool(tool)?;
         }
-        let tarball = self.root.join("out/unicorn.tar.gz");
-        if let Some(source) = &self.unicorn_tarball {
-            fs::copy(source, &tarball)?;
-        } else if !tarball.is_file() {
-            download(UNICORN_TAR_URL, &tarball)?;
-        }
-        verify_sha(&tarball, UNICORN_SHA)?;
-        if self.unicorn_src.exists() {
-            fs::remove_dir_all(&self.unicorn_src)?;
-        }
-        fs::create_dir_all(&self.unicorn_src)?;
-        checked(
-            Command::new("tar").arg("-xzf").arg(&tarball).arg("-C").arg(&self.unicorn_src),
-            "extract Unicorn source",
-        )?;
-        let source = self.unicorn_src.join("unicorn-2.1.4");
+        let source = self.extract_unicorn(UnicornTarget::Ios)?;
         let patch = fs::File::open(self.root.join("tools/sapd/patches/unicorn-ios.patch"))?;
         checked(
             Command::new("patch").arg("-d").arg(&source).arg("-p1").stdin(Stdio::from(patch)),
@@ -190,7 +274,7 @@ impl<'a> SapdBuild<'a> {
     fn host_binary(&self, copy: bool, jobs: usize) -> Result<PathBuf> {
         job::step("sapd host compile");
         require_tool("cargo")?;
-        let unicorn = self.host_unicorn()?;
+        let unicorn = self.host_unicorn(jobs)?;
         let built = self.root.join("tools/sapd/target/release/sapd");
         let mut cargo = Command::new("cargo");
         cargo
@@ -1076,6 +1160,7 @@ pub fn build(root: &Path, options: &Options) -> Result<PathBuf> {
             .unicorn_tarball
             .clone()
             .or_else(|| std::env::var_os("UNICORN_TARBALL").map(PathBuf::from)),
+        archive: OnceLock::new(),
         inject_commit: &options.hakios_inject_commit,
     };
     let host_lane = selected.contains(&Component::Host) || selected.contains(&Component::Assets);
@@ -1231,4 +1316,79 @@ fn copy_artifact(source: &Path, destination: &Path) -> Result<()> {
     fs::copy(source, destination)?;
     fs::set_permissions(destination, fs::metadata(source)?.permissions())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> job::Temp {
+        let path = std::env::temp_dir().join(format!("oneios-unicorn-{name}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        job::temp(path)
+    }
+
+    fn fixture(root: &Path) -> SapdBuild<'_> {
+        SapdBuild {
+            root,
+            out: root.join("out"),
+            unicorn_src: root.join("custom-src"),
+            unicorn_tarball: Some(root.join("out/unicorn.tar.gz")),
+            archive: OnceLock::new(),
+            inject_commit: "",
+        }
+    }
+
+    #[test]
+    fn parallel_unicorn_extraction_isolates_the_ios_patch() -> Result<()> {
+        let tmp = scratch("parallel");
+        let build = fixture(tmp.path());
+        let input = build.root.join("unicorn-2.1.4");
+        fs::create_dir(&input)?;
+        fs::write(input.join("uc.c"), "original")?;
+        fs::create_dir(&build.out)?;
+        let tarball = build.unicorn_tarball.clone().unwrap();
+        checked(
+            Command::new("tar").arg("-czf").arg(&tarball).arg("-C").arg(build.root).arg("unicorn-2.1.4"),
+            "create synthetic archive",
+        )?;
+        // Supply a stand-in for the verified archive without accessing the network.
+        build.archive.set(Ok(tarball)).unwrap();
+        fs::create_dir(&build.unicorn_src)?;
+        fs::write(build.unicorn_src.join("keep"), "unrelated")?;
+        let (host, ios) = std::thread::scope(|scope| {
+            let host = scope.spawn(|| build.extract_unicorn(UnicornTarget::Macos));
+            let ios = build.extract_unicorn(UnicornTarget::Ios);
+            (host.join().unwrap(), ios)
+        });
+        let (host, ios) = (host?, ios?);
+        assert_eq!(ios, build.unicorn_src.join("unicorn-2.1.4"));
+        fs::write(ios.join("uc.c"), "iOS patch")?;
+        assert_eq!(fs::read_to_string(host.join("uc.c"))?, "original");
+        build.extract_unicorn(UnicornTarget::Macos)?;
+        assert_eq!(fs::read_to_string(ios.join("uc.c"))?, "iOS patch");
+        fs::write(host.join("keep"), "host")?;
+        build.extract_unicorn(UnicornTarget::Ios)?;
+        assert_eq!(fs::read_to_string(host.join("keep"))?, "host");
+        assert_eq!(fs::read_to_string(ios.join("uc.c"))?, "original");
+        assert_eq!(fs::read_to_string(build.unicorn_src.join("keep"))?, "unrelated");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_local_archive_is_neither_truncated_nor_extracted() -> Result<()> {
+        let tmp = scratch("invalid");
+        let build = fixture(tmp.path());
+        fs::create_dir(&build.out)?;
+        let tarball = build.unicorn_tarball.as_ref().unwrap();
+        fs::write(tarball, "invalid")?;
+        let error = build.extract_unicorn(UnicornTarget::Ios).unwrap_err().to_string();
+        assert!(error.contains("failed its SHA-256"));
+        assert_eq!(fs::read_to_string(tarball)?, "invalid");
+        fs::remove_file(tarball)?;
+        // Both callers get the same error, even if the original input has since disappeared.
+        assert_eq!(build.extract_unicorn(UnicornTarget::Macos).unwrap_err().to_string(), error);
+        assert!(!build.unicorn_src.exists());
+        Ok(())
+    }
 }
