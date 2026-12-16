@@ -2571,7 +2571,9 @@ fn make_image_takes_the_apps_request_with_the_released_runtimes_profiles() {
             iphone.replace("device = \"iPhone18,2\"", &format!("device = \"{}\"", other.replace('-', ","))).as_bytes(),
         );
     }
-    for name in ["ios-27.0.1-iPhone18-2.toml", "ios-27.2.1-iPhone18-2.toml"] {
+    // Include the native upgrade profile and any future V54 firmware in
+    // this fixture's removal of every iPhone18,2 candidate.
+    for name in names.iter().filter(|name| name.ends_with("-iPhone18-2.toml")) {
         std::fs::remove_file(b.stage(&format!("runtime/lib/profiles/{name}"))).unwrap();
     }
     let last = s.ask(app.clone());

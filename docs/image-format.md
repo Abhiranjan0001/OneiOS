@@ -145,8 +145,8 @@ iOS 27.0.1 (24A446), iPhone18,2: 13 of the IPSW's 165 members, 10.59 GiB of 11.8
 | devicetree | `Firmware/all_flash/DeviceTree.v54ap.im4p` | 68 480 |
 | buildmanifest, restore | `BuildManifest.plist`, `Restore.plist` | 816 945, 1 093 |
 
-iOS 27.2.1 (24B156), iPhone18,2 (`profiles/ios-27.2.1-iPhone18,2.toml`, beside 24A446's, 2026-11-25; the only build
-Apple signs since 2026-11-09, per api.ipsw.me): 13 of the IPSW's 165 members, 10.91 GiB of 12.25 GiB, the same roles.
+iOS 27.2.1 (24B156), iPhone18,2 (`profiles/ios-27.2.1-iPhone18,2.toml`, 2026-11-25) uses 13 of the IPSW's
+165 members, 10.91 GiB of 12.25 GiB, with the same roles.
 Pins read on 2026-11-20 from the ZIP directory and BuildManifest (`image check-ipsw`: "ok ... matches", again on
 2026-11-25); the SystemOS image's `sha256` and `plain_sha256` from a fetch and `aea-decrypt` on the build laptop
 (2026-11-25, 3 min); the OS image's are not pinned yet (not fetched: it needs about 20 GiB of room at once, the
@@ -160,6 +160,30 @@ default profile; 24A446 remains as the other shipped build.
 | systemos | `141-10617-235.dmg.aea` | 2 415 919 104 |
 | app | `141-08824-252.dmg` | 16 777 216 |
 | kernelcache | `kernelcache.release.v54` | 23 545 189 |
+
+### iOS 27.3 firmware inputs for iPhone18,2
+
+Use the explicit [24C69 profile](../profiles/ios-27.3-iPhone18,2.toml) to select the 27.3 restore archive.
+The default remains 24B156. To check the archive without downloading the images, run
+
+```sh
+oneios-tool build fetch 'profiles/ios-27.3-iPhone18,2.toml' --list
+```
+
+On 2026-12-16, the ZIP directory and the V54AP `Customer Erase Install (IPSW)` identity matched all 13
+selected members. They account for 11.09 GiB of the 12.46 GiB archive. A host fetch verified the hashes of both property
+lists, the device tree, three trust caches and three root hashes. For the two AEA archives,
+`buildmanifest_digest` records the component digest from Apple. The archive SHA-256 pins were measured
+on the two full downloads. The device tree also has a SHA-256 pin for the extracted root check.
+The plain images are unpinned. The S24 Ultra [booted this full system](native-runtime.md#staged-native-273-upgrade)
+on 2026-12-16. The stock incremental update stopped at its installed-system check.
+
+| Role | Member | Bytes |
+| --- | --- | --- |
+| os | `141-82188-100.dmg.aea` | 9 395 240 960 |
+| systemos | `141-81272-109.dmg.aea` | 2 483 027 968 |
+| app | `141-82350-110.dmg` | 18 874 368 |
+| kernelcache | `kernelcache.release.v54` | 23 654 972 |
 
 ## 3. `manifest.json`
 
