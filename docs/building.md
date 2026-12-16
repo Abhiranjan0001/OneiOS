@@ -1328,6 +1328,20 @@ for HAL characteristics or `oneios-tool phone camera-modes --backend ndk` for th
 Android camera service view. Both report stream sizes and controls without opening
 a camera. Verify actual stream combinations by capturing with the installed provider.
 
+For native sensor stills, build both `oneios-tool build runtime` and
+`oneios-tool build ikernel guest --guest-parts camera --out out/stage`.
+Stage the matching camera binaries below, including the new ISP. Check
+`phone log --grep 'RAW16|using YUV still'` after a shot. A configuration
+message only confirms stream setup. Check the separate guest renderer
+acknowledgement and saved image. See [sensor processing](userland.md#native-sensor-still-processing).
+
+On a stopped root with the original `AVCaptureSession.plist.idroid-original` already saved,
+finish any pending runtime refresh with `phone ikernel prepare-v54` first. Then
+use `phone ikernel sync-v54 --camera-only --camera-provider FILE --camera-lenses hal`
+to replace only the V54 profile and ISP. This leaves preferences, registry, identity and
+launch jobs alone. Take a `phone ikernel backup --out DIR` before staging. A first-time
+installation needs the full sync below.
+
 For a [provider-only update](port-handoff/boot39-camera.md) on an existing compatible runtime,
 select `--guest-parts camera` and use just `--camera-provider` in the sync above. This stages
 the signed ISP.mediacapture with the V54 profile, including the rear secondary stream configuration.
@@ -1337,10 +1351,23 @@ also changed the host bridge, stage matching `xnuhost`, `oneios-camera` and `cam
 See [camera routing](hardware.md#v54-native-camera-routing-on-the-galaxy-s24-ultra).
 
 `sync-v54 --camera-lenses auto` reads the installed HAL inventory when supported.
-Only an SM-S928 without inventory support falls back to the original S24 Ultra map.
+Only an SM-S928 without inventory support falls back to the recorded S24 Ultra map.
 `--camera-lenses hal` requires live enumeration. The S24 Ultra requires all five roles.
-An enumeration failure or incomplete record stops the update. For an explicit SM-S928
-rollback, use `--camera-lenses s24`. Enumeration does not open a capture stream.
+An enumeration failure or incomplete record stops the update. To select the recorded
+SM-S928 map explicitly, use `--camera-lenses s24`. Enumeration does not open a capture stream.
+
+The SM-S928B inventory on 2026-12-16 reported a 4080×3060 wide mode and a 4000×3000
+front mode with a 3.3 mm f/2.2 lens. The recorded profile now matches those values.
+V54 has one telephoto port. When both telephotos exist, the profile supplies the
+3× optics in `iDroidLensProperties` and the 5× optics in `iDroidTele5LensProperties`
+on that port. A phone with only the 5× telephoto uses role 5 directly. Stage the matching
+camera provider with the profile for live optical changes. Aperture is reported lens
+metadata. Actual still resolution depends on the combination accepted by the HAL.
+The rear ports share the wide Fig stream name and geometry so the virtual
+camera can resolve its mode on every member. Native photo dimensions stay
+per lens. A shared output size does not increase the detail of a smaller sensor.
+Run `cargo test --locked -p oneios-fwprep camera` in `tools/oneios-tool/` for the
+host profile checks. Verify the captured dimensions and optics on each phone.
 
 With Camera already in Photo mode, confirm the lens and shutter position first.
 `$T phone camera-photo out/private/lens --tap X Y` sends one tap in screen percentages.

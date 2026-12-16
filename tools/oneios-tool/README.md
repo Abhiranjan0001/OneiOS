@@ -4937,10 +4937,16 @@ stay on the phone with their current contents, metadata and user choices.
 
 The V54 camera update in `phone ikernel sync-v54 --camera-provider FILE`
 uses the signed ISP.mediacapture with the matching native camera bridge.
+Add `--camera-only` on a stopped, previously synced root to update only the provider
+and V54 camera profile from the saved original. It requires `--camera-provider`
+and cannot be combined with non-camera payloads. Apply pending runtime updates with
+`phone ikernel prepare-v54` first, since guest refresh replaces the installed ISP.
+The full sync also migrates preferences.
 Stage matching `camctl` and `oneios-camera` binaries first. The default
 `--camera-lenses auto` reads HAL characteristics. Only older SM-S928 runtimes
 without inventory support use the original profile automatically. Use `hal`
 to require enumeration or `s24` to restore the SM-S928 profile explicitly.
+
 While One UI is active, `phone camera-modes [--backend hal|ndk]` runs the
 staged `camctl` without starting a stream. HAL is the default. The rows
 include available focus, exposure and processing modes and the advertised

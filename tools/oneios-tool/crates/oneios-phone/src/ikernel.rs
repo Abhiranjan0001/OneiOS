@@ -413,6 +413,9 @@ pub enum Command {
         /// ikernel-root/System/Library/MediaCapture/ISP.mediacapture
         #[arg(long)]
         camera_provider: Option<PathBuf>,
+        /// Only refresh the V54 camera profile and provider on a previously prepared root.
+        #[arg(long, requires="camera_provider", conflicts_with_all=["devicetree","audio_driver","gpsd","dns","ultra_island","oneios_app"])]
+        camera_only: bool,
         /// Source for the V54 lens map. No sensor is opened for capture.
         #[arg(long, value_enum, default_value_t = CameraLenses::Auto)]
         camera_lenses: CameraLenses,
@@ -2238,6 +2241,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             devicetree,
             audio_driver,
             camera_provider,
+            camera_only,
             camera_lenses,
             gpsd,
             dns,
@@ -2249,6 +2253,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
                 devicetree: devicetree.as_deref(),
                 audio_driver: audio_driver.as_deref(),
                 camera_provider: camera_provider.as_deref(),
+                camera_only,
                 camera_lenses,
                 gpsd: gpsd.as_deref(),
                 dns: dns.as_deref(),
@@ -2716,6 +2721,7 @@ fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<V
 /// 5. Applies the verified 24B156 `-[CADisplayMode preferredScale]` @3x patch to `dyld_shared_cache_arm64e.01`
 ///    (gated on UUID `78b55cff20f43a3981afb6530b7e9789` and exact original/patched words).
 struct V54Input<'a> {
+    camera_only: bool,
     devicetree: Option<&'a Path>,
     audio_driver: Option<&'a Path>,
     camera_provider: Option<&'a Path>,
@@ -2779,10 +2785,40 @@ fn camera_lens_map(
     Ok(lenses)
 }
 
+const V54_CAMERA: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist";
+
+fn camera_profile_item(adb: &Adb, camera_lenses: CameraLenses, source: &[u8], work: &Path) -> Result<UpdateItem> {
+    let model = adb.root_ok("getprop ro.product.model", "reading camera model")?;
+    let raw = if camera_lenses == CameraLenses::S24 {
+        None
+    } else {
+        let result = adb.root(CAMERA_INVENTORY)?;
+        if !result.ok() {
+            bail!("camctl HAL enumeration failed (status {}), leaving the profile unchanged", result.status);
+        }
+        (result.out.trim() != "@@NO_INVENTORY").then_some(result.out)
+    };
+    let lenses = camera_lens_map(model.trim(), camera_lenses, raw.as_deref())?;
+    let patched = oneios_fwprep::camera::configure_camera_profile(source, &lenses)
+        .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
+    let cam_out = work.join("AVCaptureSession.patched.plist");
+    fs::write(&cam_out, &patched)?;
+    Ok(UpdateItem { local: cam_out, rel: V54_CAMERA.into(), sha256: String::new(), mode: "0644", in_root: true })
+}
+
 fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    let V54Input { devicetree, audio_driver, camera_provider, camera_lenses, gpsd, dns, ultra_island, oneios_app } =
-        input;
+    let V54Input {
+        devicetree,
+        audio_driver,
+        camera_provider,
+        camera_only,
+        camera_lenses,
+        gpsd,
+        dns,
+        ultra_island,
+        oneios_app,
+    } = input;
     let dns_binary = dns.map(dns_payload).transpose()?;
     let island = if let Some(path) = ultra_island {
         use std::io::Read;
@@ -2810,6 +2846,31 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         }
     }
     let _guard = WorkGuard(&work);
+    if camera_only {
+        use crate::adb::STAGE;
+        // A pending guest refresh would overwrite both camera files on the next switch.
+        let check = adb.root_ok(
+            &format!("{STAGE}/runtime/bin/oneios-tool phone ikernel prepare-v54 --local {STAGE} --check"),
+            "checking for a pending V54 guest update",
+        )?;
+        if check.contains("V54 guest update") {
+            bail!("run phone ikernel prepare-v54 before --camera-only to apply the pending guest update");
+        }
+        let cmd = format!(
+            "f={STAGE}/ikernel-root/{V54_CAMERA}.idroid-original\n\
+            [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ \"$(stat -c %s \"$f\")\" -le 16777216 ] && cat \"$f\""
+        );
+        let original = adb.exec_out(&adb.root_cmd(&cmd))?.wait_with_output()?;
+        if !original.status.success() || original.stdout.is_empty() {
+            bail!("--camera-only requires the original V54 profile saved by a full sync");
+        }
+        let mut items = extra_items;
+        items.push(camera_profile_item(adb, camera_lenses, &original.stdout, &work)?);
+        for item in &mut items {
+            item.sha256 = sha256_file_local(&item.local)?;
+        }
+        return update_staged(adb, &items, &[]);
+    }
     let root_tmp = work.join("root");
     let idroid_dir = root_tmp.join("System/Library/Caches/idroid");
     let cs_dir = root_tmp.join("System/Library/CoreServices");
@@ -2839,7 +2900,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         "com.apple.assistant.support.plist",
         "com.apple.purplebuddy.notbackedup.plist",
     ];
-    let v54_cam_rel = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist";
+    let v54_cam_rel = V54_CAMERA;
     let launchd_rel = "System/Library/xpc/launchd.plist";
 
     let mut pull_script = format!(
@@ -3164,29 +3225,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         }
     }
     if has_v54_cam {
-        let source = fs::read(&cam_orig_local)?;
-        let model = adb.root_ok("getprop ro.product.model", "reading camera model")?;
-        let raw = if camera_lenses == CameraLenses::S24 {
-            None
-        } else {
-            let result = adb.root(CAMERA_INVENTORY)?;
-            if !result.ok() {
-                bail!("camctl HAL enumeration failed (status {}), leaving the profile unchanged", result.status);
-            }
-            (result.out.trim() != "@@NO_INVENTORY").then_some(result.out)
-        };
-        let lenses = camera_lens_map(model.trim(), camera_lenses, raw.as_deref())?;
-        let patched = oneios_fwprep::camera::configure_camera_profile(&source, &lenses)
-            .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
-        let cam_out = work.join("AVCaptureSession.patched.plist");
-        fs::write(&cam_out, &patched)?;
-        items.push(UpdateItem {
-            local: cam_out,
-            rel: v54_cam_rel.into(),
-            sha256: String::new(),
-            mode: "0644",
-            in_root: true,
-        });
+        items.push(camera_profile_item(adb, camera_lenses, &fs::read(&cam_orig_local)?, &work)?);
     }
     items.extend(oneios_app_items);
     for (name, local) in pulled_sb_icons {
@@ -3967,6 +4006,10 @@ mod tests {
             #[command(subcommand)]
             cmd: Command,
         }
+        let camera = ["ikernel", "sync-v54", "--camera-only", "--camera-provider", "ISP.mediacapture"];
+        assert!(Cli::try_parse_from(camera).is_ok());
+        assert!(Cli::try_parse_from(&camera[..3]).is_err());
+        assert!(Cli::try_parse_from(camera.into_iter().chain(["--dns", "dns"])).is_err());
         let parsed = Cli::try_parse_from([
             "ikernel",
             "sync-v54",
@@ -3991,6 +4034,7 @@ mod tests {
                 devicetree,
                 audio_driver,
                 camera_provider,
+                camera_only: false,
                 camera_lenses,
                 gpsd,
                 dns,
