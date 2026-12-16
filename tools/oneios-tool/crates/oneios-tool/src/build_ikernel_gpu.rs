@@ -313,11 +313,10 @@ fn prepare_source(
     if pin.name == "metal2vulkan" && std::env::var("ONEIOS_TAB_S9_GPU").as_deref() == Ok("1") {
         let tablet = ctx.root.join("userland/metal/ikernel-patches/tab-s9/metal2vulkan");
         let extra = sorted_patch_files(&tablet)?;
-        if extra.is_empty() {
-            return Err("missing Tab S9 graphics patches".into());
+        if !extra.is_empty() {
+            want_stamp = source_stamp(&want_stamp, &patch_dir, &overlay_dir, &tablet)?;
+            patches.extend(extra);
         }
-        want_stamp = source_stamp(&want_stamp, &patch_dir, &overlay_dir, &tablet)?;
-        patches.extend(extra);
     }
     let has_patches = (patch_dir.is_dir() && patch_dir.join("prepare.sh").is_file()) || !patches.is_empty();
 
