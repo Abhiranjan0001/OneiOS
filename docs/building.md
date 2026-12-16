@@ -1432,6 +1432,11 @@ For a playback stall, run [`$T phone media-waits`](port-handoff/media-waits.md) 
 the route change and again during the stall. The command reports selected media services'
 wait classes and I/O counts. Match the process start time as well as PID before comparing
 samples. Take the native log capture in the same active session.
+The snapshot includes `clocksyncd` and the TCP queue sizes and timers for
+`airplayd` without endpoints. Use `$T phone media-waits --stacks` for
+`mediaplaybackd` or `$T phone media-waits --clock-stacks` for `clocksyncd`.
+Each requests a guest stack dump in the private host log. Collect the frames with
+`$T phone log --save out/private/playback.log` after the dump completes.
 
 To exercise Safari's direct URL cache without a receiver, run `$T phone media-sample`
 and open the printed loopback URL in Safari. The command serves a generated 40-second

@@ -178,8 +178,15 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         save: Option<String>,
     },
-    /// One read-only snapshot of native media daemons, their I/O counters and grouped thread waits
-    MediaWaits,
+    /// One snapshot of native media daemons, their I/O counters and grouped thread waits
+    MediaWaits {
+        /// Also request mediaplaybackd guest stacks in the private xnuhost log
+        #[arg(long)]
+        stacks: bool,
+        /// Request clocksyncd guest stacks when investigating a synchronous TimeSync wait
+        #[arg(long, conflicts_with = "stacks")]
+        clock_stacks: bool,
+    },
     /// Offer a quiet generated WAV on a temporary adb loopback URL for a direct Safari playback check
     MediaSample,
     /// Every process with its CPU share and RAM, read only, with or without a session: the session's own processes,
@@ -825,7 +832,7 @@ pub fn main(cli: Cli) -> i32 {
         Command::Qrtr { sensors, binary, save } => {
             Adb::connect(serial).and_then(|adb| qrtr::qrtr(&adb, sensors, binary.as_deref(), &save))
         }
-        Command::MediaWaits => media_wait::run(serial),
+        Command::MediaWaits { stacks, clock_stacks } => media_wait::run(serial, stacks, clock_stacks),
         Command::MediaSample => media_sample::run(serial),
         Command::Procs { seconds, top, threads: Some(pid), sample, .. } => {
             Adb::connect(serial).and_then(|adb| procs::threads(&adb, pid, seconds, top, sample))
@@ -1052,7 +1059,11 @@ mod cli_tests {
     #[test]
     fn media_waits_is_one_snapshot_without_raw_output() {
         let cli = TestPhoneCli::try_parse_from(["phone", "--serial", "TEST", "media-waits"]).unwrap();
-        assert!(matches!(cli.cli.command, Command::MediaWaits));
+        assert!(matches!(cli.cli.command, Command::MediaWaits { stacks: false, clock_stacks: false }));
+        let cli = TestPhoneCli::try_parse_from(["phone", "media-waits", "--stacks"]).unwrap();
+        assert!(matches!(cli.cli.command, Command::MediaWaits { stacks: true, clock_stacks: false }));
+        assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--clock-stacks"]).is_ok());
+        assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--stacks", "--clock-stacks"]).is_err());
         assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--raw"]).is_err());
     }
 

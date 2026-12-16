@@ -2793,7 +2793,10 @@ Existing icon placements, folders and widgets stay in their original slots.
   [Provisioning](../../docs/port-handoff/esim-settings.md) remains blocked.
 - **Playback.** Use [`phone media-waits`](../../docs/port-handoff/media-waits.md) during
   native takeover. Compare two snapshots only when session and process start times
-  agree. Counters and wait states cannot establish audible playback.
+  agree. The snapshot includes AirPlay TCP queue sizes and timers without
+  addresses. Counters and wait states cannot establish audible playback.
+  Add `--stacks` for the playback daemon or `--clock-stacks` for the clock
+  daemon. Each writes guest stacks asynchronously to the private host log.
   Run [`phone media-sample`](../../docs/port-handoff/boot45-playback.md) and open its
   printed URL in Safari on the test phone. It serves a 40-second, 48 kHz stereo WAV
   locally and removes its temporary adb reverse mapping. Check the final contiguous
@@ -2845,6 +2848,8 @@ oneios-tool phone ikernel aiocheck [--from DIR] # asynchronous file I/O with iOS
 oneios-tool phone ikernel ipccheck [--from DIR] # semaphore permits and Mach rights with iOS stopped
 oneios-tool phone ikernel backportcheck [--from DIR] # signed native regression suite with iOS stopped
 oneios-tool phone media-waits                  # one live native media process snapshot
+oneios-tool phone media-waits --stacks         # also request mediaplaybackd stacks in xnuhost.log
+oneios-tool phone media-waits --clock-stacks   # request clocksyncd stacks instead
 oneios-tool phone media-sample                 # local direct URL playback fixture
 oneios-tool phone stage runtime-asis DIR      # the same with each file's own size and SHA-256
 oneios-tool phone stage image DIR             # files of an image set at their paths; image.sha256 and image.ids follow.
