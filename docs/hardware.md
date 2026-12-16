@@ -245,7 +245,9 @@ The [AWDL interface tests](port-handoff/awdl-test-isolation.md) use a fixed cell
 roster so a concurrent mock modem cannot move the AWDL records between reads.
 Boot 42 joined at 5220 MHz and released the selection before DHCP. The [Bonjour and AirPlay checks](airdrop.md) cover interface indices
 and multicast after DHCP. [VideoToolbox streaming](port-handoff/airplay-codec.md) covers the separate
-encoder path. Boot 36 reached the 96×96 encoder warm-up. A receiver session is still needed.
+encoder path. The S24 Ultra reached 498×1080 and 1920×886 H.264 on 24C69.
+The first receiver test froze after the initial picture. The encoder helper now waits
+for an actual picture when the codec returns its parameter sets separately.
 
 On Boot 36 the first Wi-Fi configuration had no address. The next attempt obtained a lease
 15.12 seconds later. App Store started during the gap. Native takeover now retries early

@@ -144,22 +144,22 @@ fn send_coded(link: &Link, id: u32, p: &Polled, coded: &[u8]) {
 }
 
 /// After a feed: every coded unit the session has ready (an error, or nothing more, ends it; so does an eos). The
-/// units sent.
-fn after_feed(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) -> u64 {
-    let mut sent = 0;
-    while let Ok(p) = enc.poll(coded) {
+/// number of pictures sent. A configuration packet can arrive before the first picture.
+pub(crate) fn after_feed(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) -> u64 {
+    let mut pictures = 0;
+    while let Ok((p, config_only)) = enc.poll_with_config(coded) {
         if p.bytes == 0 && !p.eos {
             break;
         }
         if p.bytes > 0 {
             send_coded(link, id, &p, coded);
-            sent += 1;
+            pictures += u64::from(!config_only);
         }
         if p.eos {
             break;
         }
     }
-    sent
+    pictures
 }
 
 /// The first and the longest wait (ms) for a message while a session has frames fed and not yet coded: each wait that

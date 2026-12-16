@@ -668,6 +668,24 @@ sessions' units. Each look that finds none doubles the wait, up to 64 ms. A drai
 every unit there was. With no frames waiting, the helper blocks in its read as before. In-process backends were never
 affected, because the device's worker polls each streaming session itself.
 
+### Standalone codec headers (2026-12-16)
+
+The S24 Ultra AirPlay capture in `out/airplay16/current.log` had 324 inputs and 325 coded packets
+for session 13, then 414 inputs and 415 packets for session 15. MediaCodec can return its setup
+packet before the first picture. Counting that packet as the picture could make the helper block
+for a new feed while VideoToolbox waited for the first picture. The repeated drains in that capture
+could mask this issue.
+
+`Session::poll_with_config` preserves the distinction inside the helper. A packet carrying
+`BUFFER_FLAG_CODEC_CONFIG` alone still goes to the client and leaves the picture outstanding.
+A keyframe carrying headers completes a picture. The helper wire format is unchanged.
+The test `standalone_headers_leave_the_first_picture_outstanding` exercises both cases and an
+ordinary inter frame over a local socket. Run `cargo test --locked -p oneencoder` from `runtime`.
+On the S24 Ultra the helper delivered 3,108 pictures on the first retest.
+The TV still froze until the separate [AVC reference changes](../../../docs/port-handoff/airplay-codec.md).
+
+### Delayed picture test
+
 **Test.** `tests/late_output.rs` (its own binary). The stand-in codes each frame 150 ms after its feed
 (`ONEIOS_ENCODER_STUB_LATE_MS`, which only the helper's environment sets). Three feeds, then none; all three units must
 come back in order within 1.5 s. Without the fix it got none in 3 s. **Proof on the phone:** a movie's
