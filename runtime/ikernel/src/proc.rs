@@ -57,12 +57,13 @@ pub const kAuthIdNone: u32 = u32::MAX - 100; // Darwin KAUTH_UID_NONE / KAUTH_GI
 pub const kNoPersona: u32 = 0xffffffff;
 pub const kSystemPersona: u32 = 99; // PERSONA_SYSTEM_UID
 
-/// What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).
+/// Process metadata for KERN_PROC_PID and proc_info, read in one table lookup.
 /// An exited one stays in the table until its parent reaps it.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Info {
     pub comm: [u8; 17], // the executable's name (p_comm)
+    pub uuid: [u8; 16], // main executable, shared by fork until the next exec
     pub ppid: i32,
     pub cred: Cred,
     pub exited: bool,
@@ -168,6 +169,7 @@ struct Proc {
     execs: u32, // EVFILT_PROC: images entered (NOTE_EXEC)
     forks: u32, // children created (NOTE_FORK)
     path: [u8; 512],
+    uuid: [u8; 16],
     comm: [u8; 17],               // the executable's name (p_comm, MAXCOMLEN), from its full path
     cred: Cred,                   // inherited by spawned children
     persona: u32,                 // kNoPersona, or the persona it was spawned into (inherited)
@@ -260,14 +262,21 @@ unsafe fn set_comm(p: *mut Proc, full_path: &CStr) {
     unsafe { copy_cstr(&mut (*p).comm, base) };
 }
 
-/// An exec of a running process (not a spawned child's first image): NOTE_EXEC.
-fn note_exec() {
+/// Publish path and UUID together before waking NOTE_EXEC observers. First
+/// images (including posix_spawn) have no previous image to replace.
+fn publish_image(path: &CStr, uuid: [u8; 16], replacing: bool) {
     let t = table_ptr();
     // SAFETY: t is the live shared process table.
     unsafe {
         {
             let _h = shm::Hold::new(&(*t).lock);
             let s = self_ptr();
+            copy_cstr(&mut (*s).path, path.to_bytes());
+            set_comm(s, path);
+            (*s).uuid = uuid;
+            if !replacing {
+                return;
+            }
             (*s).execs = (*s).execs.wrapping_add(1);
         }
         shm::wake_all(&(*t).events);
@@ -1052,10 +1061,12 @@ fn wait_for_backboard(path: &CStr) {
     }
 }
 
-/// Replaces this process's guest image with `path` and enters it (dyld). The strings are
-/// copied before the old image goes. Used by the first process, posix_spawn's child and
-/// execve. argv and envp are null-terminated arrays of C strings.
+/// Start the first process. argv and envp are null-terminated arrays of C strings.
 pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *const c_char) -> ! {
+    enter_image(path_in, argv_in, envp_in, false)
+}
+
+fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *const c_char, replacing: bool) -> ! {
     // Copy everything that may live in the old image first.
     let mut path_buf = [0u8; 1024];
     copy_cstr(&mut path_buf, path_in.to_bytes());
@@ -1085,12 +1096,10 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
         (argc, argv, envp)
     };
 
-    // SAFETY: single-threaded exec image replacement; updates process globals and self slot.
+    // SAFETY: single-threaded exec image replacement. The shared slot is
+    // updated separately once the loader has selected and mapped the image.
     unsafe {
         copy_cstr(&mut *crate::g_exe_path.get(), path_cstr.to_bytes());
-        let s = self_ptr();
-        copy_cstr(&mut (*s).path, path_cstr.to_bytes());
-        set_comm(s, path_cstr);
     }
     {
         // The host thread name shows the guest program in ps/top (15 characters).
@@ -1120,6 +1129,7 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
         // SAFETY: _exit has no preconditions.
         unsafe { libc::_exit(127) };
     }
+    publish_image(path_cstr, exe.uuid, replacing);
     // The Sandbox policy puts a program into a sandbox as it is entered when its signature
     // names a profile, or when it is an app (those run in containers). "temporary-sandbox"
     // is the profile of daemons that have none of their own yet: it restricts nothing, and
@@ -2192,11 +2202,8 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         // POSIX_SPAWN_SETSIGMASK: apply signal mask
         guest_signals_set_mask(current_thread(), sigmask);
     }
-    if setexec {
-        note_exec();
-    }
     trap::necp_reset(trap::NecpReset::Exec);
-    exec_image(effective_gpath, argv.cast(), envp.cast());
+    enter_image(effective_gpath, argv.cast(), envp.cast(), setexec);
 }
 
 /// fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -2242,6 +2249,7 @@ pub fn fork() -> Sys {
         (*p).task = slot;
         copy_cstr(&mut (*p).path, cbuf(&(*s).path).to_bytes());
         (*p).comm = (*s).comm;
+        (*p).uuid = (*s).uuid;
         (*s).forks = (*s).forks.wrapping_add(1);
         shm::wake_all(&(*t).events);
         (pid, slot, ps)
@@ -2331,9 +2339,8 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
-    note_exec();
     trap::necp_reset(trap::NecpReset::Exec);
-    exec_image(cbuf(&path_copy), argv.cast(), envp.cast());
+    enter_image(cbuf(&path_copy), argv.cast(), envp.cast(), true);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose
@@ -3170,52 +3177,36 @@ pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
     Sys::ok(0)
 }
 
-/// The guest path of a process's executable (false: no such process). out.len() is the C++ cap.
-pub fn path_of(pid: i32, out: &mut [u8]) -> bool {
+/// Read the target once so an exec or a reused table slot cannot mix a
+/// previous path with another image's UUID or credentials.
+pub fn info_with_path(pid: i32, path: &mut [u8]) -> Option<Info> {
     let t = table_ptr();
     // SAFETY: lock guards procs.
     unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = by_pid(t, pid);
         if p.is_null() {
-            return false;
+            return None;
         }
-        if !out.is_empty() {
-            copy_cstr(out, cbuf(&(*p).path).to_bytes());
+        if !path.is_empty() {
+            copy_cstr(path, cbuf(&(*p).path).to_bytes());
         }
-        true
+        Some(Info { comm: (*p).comm, uuid: (*p).uuid, ppid: (*p).ppid, cred: (*p).cred, exited: (*p).exited })
     }
+}
+
+pub fn path_of(pid: i32, out: &mut [u8]) -> bool {
+    info_with_path(pid, out).is_some()
 }
 
 pub fn ppid_of(pid: i32) -> i32 {
-    let t = table_ptr();
-    // SAFETY: lock guards procs.
-    unsafe {
-        let _h = shm::Hold::new(&(*t).lock);
-        let p = by_pid(t, pid);
-        if !p.is_null() {
-            (*p).ppid
-        } else {
-            -1
-        }
-    }
+    info_with_path(pid, &mut []).map_or(-1, |info| info.ppid)
 }
 
 pub fn info_of_pid(pid: i32, out: &mut Info) -> bool {
-    let t = table_ptr();
-    // SAFETY: lock guards procs.
-    unsafe {
-        let _h = shm::Hold::new(&(*t).lock);
-        let p = by_pid(t, pid);
-        if p.is_null() {
-            return false;
-        }
-        out.comm = (*p).comm;
-        out.ppid = (*p).ppid;
-        out.cred = (*p).cred;
-        out.exited = (*p).exited;
-        true
-    }
+    let Some(info) = info_with_path(pid, &mut []) else { return false };
+    *out = info;
+    true
 }
 
 pub fn getppid() -> Sys {
@@ -3752,6 +3743,62 @@ mod tests {
     }
 
     #[test]
+    fn executable_uuid_tracks_target_exec_and_reaped_slots() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(42);
+        let before = events_word().load(Ordering::SeqCst);
+        publish_image(c"/sbin/parent", [42; 16], false);
+        // SAFETY: this test owns a fresh process table. Simulate a spawned
+        // child and later reuse its slot, as posix_spawn does before exec.
+        let spawn = |pid| unsafe {
+            let p = addr_of_mut!((*table_ptr()).procs[1]);
+            ptr::write_bytes(p, 0, 1);
+            (*p).used = true;
+            (*p).pid = pid;
+            (*p).ppid = 42;
+        };
+        spawn(43);
+        g_self.store(1, Ordering::Relaxed);
+        let uuid = *b"0123456789abcdef";
+        publish_image(c"/usr/libexec/child", uuid, false);
+        assert_eq!(events_word().load(Ordering::SeqCst), before);
+        g_self.store(0, Ordering::Relaxed);
+        let query = |pid, flavor, out: &mut [u8]| {
+            let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+            crate::bsd_proc::proc_info(&mut ctx, &[2, pid, flavor, 0, out.as_mut_ptr() as u64, out.len() as u64])
+        };
+        let mut unique = [0xee; 56];
+        let mut combined = [0xee; 192];
+        assert_eq!(query(43, 17, &mut unique[..55]), Sys::fail(d::ENOMEM_));
+        assert_eq!(query(43, 18, &mut combined[..191]), Sys::fail(d::ENOMEM_));
+        assert_eq!(unique, [0xee; 56]);
+        assert_eq!(combined, [0xee; 192]);
+        assert_eq!(query(43, 17, &mut unique), Sys::ok(56));
+        assert_eq!(query(43, 18, &mut combined), Sys::ok(192));
+        assert_eq!(&combined[48..54], b"child\0");
+        assert_eq!(combined[136..], unique);
+        assert_eq!(unique[..16], uuid);
+        assert_eq!(unique[16..24], 43u64.to_ne_bytes());
+        assert_eq!(unique[24..32], 42u64.to_ne_bytes());
+        assert_eq!(unique[32..36], 1i32.to_ne_bytes());
+        assert_eq!(query(0, 17, &mut unique), Sys::ok(56));
+        assert_eq!(unique[..16], [42; 16]);
+
+        g_self.store(1, Ordering::Relaxed);
+        publish_image(c"/usr/bin/next", [0; 16], true);
+        g_self.store(0, Ordering::Relaxed);
+        assert_eq!(events_word().load(Ordering::SeqCst), before + 1);
+        assert_eq!(query(43, 18, &mut combined), Sys::ok(192));
+        assert_eq!(&combined[48..53], b"next\0");
+        assert_eq!(combined[136..152], [0; 16]);
+        spawn(44);
+        assert_eq!(query(43, 17, &mut unique), Sys::fail(d::ESRCH_));
+        assert_eq!(query(44, 17, &mut unique), Sys::ok(56));
+        assert_eq!(unique[..16], [0; 16]);
+    }
+
+    #[test]
     fn process_table_lifecycle() {
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
@@ -3840,10 +3887,10 @@ mod tests {
         assert!(cred_of_pid(1, &mut cr));
         assert_eq!(cr.euid, 0);
 
-        // events_word & event_state & note_exec
+        // events_word & event_state & publishing a replacement image
         let w = events_word();
         let before = w.load(Ordering::SeqCst);
-        note_exec();
+        publish_image(c"/sbin/launchd", [42; 16], true);
         assert_eq!(w.load(Ordering::SeqCst), before + 1);
         let (mut execs, mut forks, mut exited, mut status) = (0, 0, true, 99);
         assert!(event_state(1, &mut execs, &mut forks, &mut exited, &mut status));
@@ -3868,10 +3915,6 @@ mod tests {
         assert_eq!(task_suspend_resume(42, true), 4);
 
         // info_of_pid & path_of
-        unsafe {
-            copy_cstr(&mut (*self_ptr()).path, b"/sbin/launchd");
-            set_comm(self_ptr(), c"/sbin/launchd");
-        }
         let mut pbuf = [0u8; 64];
         assert!(path_of(1, &mut pbuf));
         assert_eq!(cbuf(&pbuf), c"/sbin/launchd");
@@ -3879,6 +3922,7 @@ mod tests {
         let mut info = Info::default();
         assert!(info_of_pid(1, &mut info));
         assert_eq!(cbuf(&info.comm), c"launchd");
+        assert_eq!(info.uuid, [42; 16]);
         assert_eq!(info.ppid, 0);
         assert!(!info.exited);
 

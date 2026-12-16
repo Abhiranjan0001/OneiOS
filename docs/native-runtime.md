@@ -660,3 +660,18 @@ records bypass the wait. SwapEnd remains asynchronous. No refresh rate,
 surface hold or fence changes. The per-window `SwapBegin` counters
 record how many calls waited and how many timed out. See the
 [device measurements](gpu.md#s24-ultra-swap-pacing).
+
+## Executable UUIDs in native process queries
+
+The S24 Ultra 24B156 native sign-in trace included `akd` and `adid` messages
+with an all-zero UUIDText lookup. iKernel had left the main executable UUID
+empty in both `PROC_PIDUNIQIDENTIFIERINFO` and `PROC_PIDT_BSDINFOWITHUNIQID`.
+The loader now reads `LC_UUID` from the selected Mach-O slice. A fork inherits
+that value. An exec publishes the new path and UUID together before notifying
+observers, with zero for an image that lacks a valid UUID command.
+
+Host tests cover command bounds, both query layouts, short buffers, exec and
+process slot reuse. The S24 Ultra v24 log resolved the names and executable
+messages of `akd`, `adid` and `spaceattributiond`. Existing traces retain their old
+UUIDs. This change supplies executable metadata only and leaves Apple Account
+verification unchanged.
