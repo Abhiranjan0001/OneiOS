@@ -230,3 +230,19 @@ the owner. The `/track` skill (`.claude/skills/track/SKILL.md`) has the commands
   run. No email address, no personal detail, no Apple file in anything sent to the tracker.
 - Not signed in on this machine (`whoami` gives 401): skip the update and tell the owner to run `/track` once.
 - A contributor who ports a phone (CONTRIBUTING.md "Add a device") is pointed at `/track` for their own fork and phone.
+
+## iOSOnAnd tracker
+
+In this fork the section above about `akshaynexus/OneiOS` / `s24-ultra` is upstream's; use the target below.
+
+This port's per-phone status is on the iOSOnAnd tracker (https://hackios.appaiproxy.com/device/s23), repo julfy-0/OneiOS-S23, phone s23.
+Follow the iosonand-tracker skill (.claude/skills/iosonand-tracker/SKILL.md; latest at https://hackios.appaiproxy.com/SKILL.md):
+   * CLI: TRACKER_URL=https://hackios.appaiproxy.com node ~/.local/share/iosonand/cli.mjs (keep it outside the repo; read and check its sha256 when downloaded or updated)
+   * first use: ask the user once how tracker updates and release posts should go (auto, ask or off) and save the answers in ~/.config/iosonand/agent-prefs.json (never committed)
+   * read first: <CLI> status-get --device s23; the area slugs: <CLI> areas
+   * record after a phone boot: <CLI> status-set s23 <area> works|in-progress|broken --detail "<phone model, build, date, log line>" --source "<public commit, doc or issue URL>" --os ios|macos|tvos --version "<e.g. iOS 27.2>"
+   * GPU acceleration and issues: <CLI> gpu-set s23 ... and <CLI> gpu-issue-add s23 ...; notable extra hardware: <CLI> feature-add s23 ...
+   * release updates (per posts pref): <CLI> update s23 --text "<release summary and URL>" (post-add is for Reddit links only)
+   * images and videos: always ask and show the exact file and caption before any --photo, media-upload or update with files, even when updates are set to auto
+   * no personal data, no vendor files, no keys in git; only claim what a log, capture or pushed doc shows; unproven stays unknown
+   * tracker unreachable: <CLI> queue status-set ..., then <CLI> flush later
