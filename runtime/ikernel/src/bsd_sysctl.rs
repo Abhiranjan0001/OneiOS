@@ -245,6 +245,7 @@ static kEntries: &[Entry] = &[
     e!("hw.tbfrequency", [0], || i64(commpage::kFrequency as i64)),
     e!("hw.pagesize32", [0], || i64(16384)),
     e!("hw.targettype", [0], || str(if loader::is_macos() { c"J313" } else { id().target_type() })),
+    e!("hw.platform", [0], || str(if loader::is_macos() { c"J313" } else { id().target_type() })),
     e!("hw.product", [0], || str(if loader::is_macos() { c"MacBookAir10,1" } else { id().machine() })),
     e!("hw.nperflevels", [0], || i32(1)),
     e!("hw.perflevel0.physicalcpu", [0], || i32(ncpu() as i64)),
@@ -793,6 +794,7 @@ mod tests {
         assert_eq!(get_str(b"hw.machine"), "iPhone14,7");
         assert_eq!(get_str(b"hw.model"), "D27AP");
         assert_eq!(get_str(b"hw.target"), "D27AP");
+        assert_eq!(get_str(b"hw.platform"), "D27");
         assert_eq!(get_str(b"machdep.cpu.brand_string"), "Apple A15 Bionic");
 
         assert_eq!(trim_trailing_nul(b"kern.hv_vmm_present\0\0"), b"kern.hv_vmm_present");

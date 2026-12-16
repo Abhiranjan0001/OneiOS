@@ -13,7 +13,7 @@
 //! - The CPU side of the same bursts ([`UiClamp`]): the ikernel tree has no `CAP_SYS_NICE` (realtime.rs), so its own
 //!   `uclamp.min` requests fail (Boot #17: `sched_setattr(uclamp.min=0) failed ... errno 1`, Cortex-X4 at 6 %/995 MHz).
 //!   xnuhost keeps the capability and mirrors each descendant thread's tier from its nice (ikernel sets nice -8 for
-//!   backboardd/SpringBoard and its display threads, -4 for apps, within `RLIMIT_NICE`): `uclamp.min` 768 / 512 while
+//!   backboardd/SpringBoard and its display threads, -4 for apps, within `RLIMIT_NICE`): `uclamp.min` 896 / 512 while
 //!   active, 0 again on idle, display off and stop. SCHED_OTHER threads only, KEEP_POLICY: never realtime.
 //!   `IKERNEL_UI_UCLAMP=0` in xnuhost's environment turns it off.
 
@@ -54,7 +54,7 @@ const SMOOTH_FRAME_GAP_NS: u64 = 25_000_000;
 const BUSY_PATH: &str = "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage";
 /// Thread list refresh while active (new app threads): at most this often, on an event, never on a timer. Boot #21:
 /// 1 s refreshes walked ~650 thread comms a second (4-6% of xnuhost's CPU while boosted).
-const UI_REFRESH_NS: u64 = 5_000_000_000;
+const UI_REFRESH_NS: u64 = 2_000_000_000;
 /// Target interactive floor for Adreno 750 Liquid Glass / Control Center animations: pin to peak `idx 0`
 /// (~1000 MHz on S24 Ultra) while cool/nominal (`ThermalTier::Full`, always bounded by KGSL `thermal_pwrlevel`).
 /// Smooth thermal step-down targets (% of top GPU frequency) under real case/battery thermal pressure.
@@ -925,7 +925,7 @@ const UCLAMP_MIN_ONLY: u64 = 0x08 | 0x10 | 0x20;
 /// The tiers ikernel's proc.rs gives by nice (UiSchedTier): compositor/shell and its display threads, apps.
 const UI_NICE: i32 = -8;
 const APP_NICE: i32 = -4;
-const UI_UCLAMP: u32 = 768;
+const UI_UCLAMP: u32 = 896;
 const APP_UCLAMP: u32 = 512;
 /// How long the list of xnuhost's descendant processes is trusted before /proc is read again.
 const PROC_CACHE_NS: u64 = 2_000_000_000;
@@ -960,8 +960,7 @@ fn ui_uclamp_for(policy: u32, nice: i32) -> Option<u32> {
 /// True when a `ikernel-gpuhost` thread is a background/housekeeping thread that should stay unboosted so it never
 /// steals prime/big cores from per-frame `backboardd` / `m2v-submit` / `scanout-link` work.
 fn is_background_gpuhost_thread(thread_comm: &str) -> bool {
-    thread_comm.starts_with("reims-vgpu.grap")
-        || thread_comm.starts_with("rgfx-q-bg")
+    thread_comm.starts_with("rgfx-q-bg")
         || thread_comm.starts_with("rgfx-lane-bg")
         || thread_comm.starts_with("disk_cache")
         || thread_comm == "sigterm-wait"
@@ -970,14 +969,14 @@ fn is_background_gpuhost_thread(thread_comm: &str) -> bool {
 
 /// Full `UiClamp` tier classification combining nice tiers (`ikernel/src/proc.rs`) and process/thread `comm` names.
 /// Strictly `SCHED_OTHER` only (never touches `SCHED_FIFO`/`SCHED_RR`/`SCHED_IDLE`):
-/// - [`UI_UCLAMP`] (768): `backboardd`, `SpringBoard`, `WindowServer`, hot `ikernel-gpuhost` per-frame threads
+/// - [`UI_UCLAMP`] (896, above SM8550/SM8650 P-core capacity 811 so EAS uses the prime core): `backboardd`, `SpringBoard`, `WindowServer`, hot `ikernel-gpuhost` per-frame threads
 ///   (`reims-vgpu.wind*`, `m2v-submit*`, `m2v-complete*`, `gpu-service*`, `scanout-link*`, `display-link*`,
 ///   `rgfx-ctrl*`, `rgfx-vbl*`, `rgfx-ring0*`, `rgfx-q-ui*`, `rgfx-lane-ui*`, `CARenderServer`, `RenderServer`), or
 ///   any `SCHED_OTHER` thread with `nice <= -8`.
 /// - [`APP_UCLAMP`] (512): foreground apps (`nice <= -4`), `MercuryPosterEx` / `*PosterEx*` / `PosterBoard` (Lock
 ///   Screen Liquid Glass poster renderers — kept at lower CFS weight `nice +4` so `backboardd` wins tie-breaks,
 ///   while placed on big/prime cores during bursts), `ikernel-gpuhost` main/Vulkan/Turnip/Metal threads (excluding
-///   background shader-compile pool `reims-vgpu.grap` and poster/background queue workers `rgfx-q-bg` / `rgfx-lane-bg`),
+///   poster/background queue workers `rgfx-q-bg` / `rgfx-lane-bg` stay unboosted; `reims-vgpu.grap` shader-compile pool gets `APP_UCLAMP` so first-use compiles run on P-cores without stealing prime),
 ///   `CommCenter`, `mediaserverd`, `runningboardd`, `UIKitSystem`, and `Metal` / `CAMetal` / `CA::` / `gpulink` /
 ///   `vulkan` / `turnip` threads.
 fn ui_uclamp_for_thread(policy: u32, nice: i32, proc_comm: &str, thread_comm: &str) -> Option<u32> {
@@ -1657,7 +1656,7 @@ mod tests {
 
     #[test]
     fn ui_uclamp_follows_ikernels_nice_tiers_and_never_touches_realtime() {
-        assert_eq!(ui_uclamp_for(SCHED_OTHER, -8), Some(768), "backboardd, SpringBoard, display threads");
+        assert_eq!(ui_uclamp_for(SCHED_OTHER, -8), Some(896), "backboardd, SpringBoard, display threads");
         assert_eq!(ui_uclamp_for(SCHED_OTHER, -4), Some(512), "apps");
         assert_eq!(ui_uclamp_for(SCHED_OTHER, -6), Some(512));
         assert_eq!(ui_uclamp_for(SCHED_OTHER, 0), None, "daemons");
@@ -1686,7 +1685,7 @@ mod tests {
         );
         let s = ui.set(true, 10_000_000_000).unwrap();
         assert_eq!(s, UiScan { ui: 2, app: 1, readback_ok: 3, failed: 0 });
-        assert_eq!(*sets.lock().unwrap(), vec![(100, 768), (101, 768), (102, 512)]);
+        assert_eq!(*sets.lock().unwrap(), vec![(100, 896), (101, 896), (102, 512)]);
         // Events inside the refresh interval do not rescan; a later event picks up new threads.
         assert!(ui.set(true, 10_500_000_000).is_none());
         assert!(!ui.refresh_due(10_500_000_000));
@@ -1741,12 +1740,12 @@ mod tests {
             KgslBoost::with_sysfs(13, 1, 2500, Box::new(MockSysfs { writes: writes.clone(), wakes }), false, Some(ui));
         let u = |tid: i32| threads.lock().unwrap().iter().find(|t| t.tid == tid).unwrap().util_min;
         boost.inner.touch_at(10_000_000_000, false);
-        assert_eq!((u(100), u(102)), (768, 512));
+        assert_eq!((u(100), u(102)), (896, 512));
         boost.on_display_power(PowerMode::Off);
         assert_eq!((u(100), u(102)), (0, 0), "display off: back to 0");
         boost.on_display_power(PowerMode::On);
         boost.inner.touch_at(20_000_000_000, false);
-        assert_eq!(u(100), 768);
+        assert_eq!(u(100), 896);
         boost.stop();
         assert_eq!(u(100), 0, "stop: back to 0");
         assert_eq!(*writes.lock().unwrap(), vec![1, 13, 1, 13]);
@@ -1860,7 +1859,7 @@ mod tests {
             None,
         );
         let scan = ui.set(true, 10_000_000_000).unwrap();
-        assert_eq!(scan, UiScan { ui: 8, app: 4, readback_ok: 12, failed: 0 });
+        assert_eq!(scan, UiScan { ui: 8, app: 5, readback_ok: 13, failed: 0 });
         assert_eq!(
             *sets.lock().unwrap(),
             vec![
@@ -1870,6 +1869,7 @@ mod tests {
                 (203, APP_UCLAMP),
                 (204, UI_UCLAMP),
                 (205, UI_UCLAMP),
+                (206, APP_UCLAMP),
                 (207, APP_UCLAMP),
                 (208, APP_UCLAMP),
                 (211, UI_UCLAMP),
@@ -1878,12 +1878,12 @@ mod tests {
                 (214, UI_UCLAMP),
             ]
         );
-        // Background shader compiler (206), launchd (209), SCHED_FIFO (210), and background queue workers (215, 216) stay untouched.
+        // launchd (209), SCHED_FIFO (210), and background queue workers (215, 216) stay untouched.
         let u = |tid: i32| threads.lock().unwrap().iter().find(|t| t.tid == tid).unwrap().util_min;
-        assert_eq!((u(206), u(209), u(210), u(215), u(216)), (0, 0, 0, 0, 0));
+        assert_eq!((u(209), u(210), u(215), u(216)), (0, 0, 0, 0));
         // Release restores all boosted threads cleanly to 0.
         ui.set(false, 12_000_000_000);
-        for tid in [200, 201, 202, 203, 204, 205, 207, 208, 211, 212, 213, 214] {
+        for tid in [200, 201, 202, 203, 204, 205, 206, 207, 208, 211, 212, 213, 214] {
             assert_eq!(u(tid), 0, "tid {tid} restored to 0");
         }
     }

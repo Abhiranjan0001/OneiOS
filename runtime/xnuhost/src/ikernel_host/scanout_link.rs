@@ -623,7 +623,7 @@ impl ScanoutBackend for DrmScanoutBackend {
     }
 }
 
-/// Favors `xh-ik-scanout` under normal CFS (`SCHED_OTHER`, `nice -8`, `uclamp.min = 768`, never realtime) so KMS
+/// Favors `xh-ik-scanout` under normal CFS (`SCHED_OTHER`, `nice -8`, `uclamp.min = 896`, never realtime) so KMS
 /// atomic flip commits and `RELEASED` replies wake immediately on Big/Prime cores instead of stalling on idle
 /// E-cores. Best-effort: ignored on hosts without uclamp or `CAP_SYS_NICE`.
 fn boost_scanout_thread() {
@@ -631,7 +631,7 @@ fn boost_scanout_thread() {
     unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, -8) };
     // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20)
     const FLAGS: u64 = 0x08 | 0x10 | 0x20;
-    const SCANOUT_UCLAMP_MIN: u32 = 768;
+    const SCANOUT_UCLAMP_MIN: u32 = 896;
     let set = loop {
         if crate::task::sched_setattr_uclamp(0, FLAGS, SCANOUT_UCLAMP_MIN, 0) == 0 {
             break Ok(());
@@ -1663,15 +1663,15 @@ mod tests {
     #[test]
     fn scanout_thread_sched_readback_line() {
         assert_eq!(
-            scanout_sched_line(Ok(()), Some((0, -8, 768)), -8, 768),
-            "ikernel: scanout: thread sched ok: SCHED_OTHER nice -8 uclamp.min 768"
+            scanout_sched_line(Ok(()), Some((0, -8, 896)), -8, 896),
+            "ikernel: scanout: thread sched ok: SCHED_OTHER nice -8 uclamp.min 896"
         );
         assert_eq!(
-            scanout_sched_line(Err(1), Some((0, -8, 0)), -8, 768),
-            "ikernel: scanout: thread sched off: policy 0 nice -8 (want -8) uclamp.min 0 (want 768), sched_setattr errno 1"
+            scanout_sched_line(Err(1), Some((0, -8, 0)), -8, 896),
+            "ikernel: scanout: thread sched off: policy 0 nice -8 (want -8) uclamp.min 0 (want 896), sched_setattr errno 1"
         );
-        assert!(scanout_sched_line(Ok(()), Some((1, -8, 768)), -8, 768).contains("thread sched off: policy 1"));
-        assert!(scanout_sched_line(Ok(()), None, -8, 768).contains("unreadable"));
+        assert!(scanout_sched_line(Ok(()), Some((1, -8, 896)), -8, 896).contains("thread sched off: policy 1"));
+        assert!(scanout_sched_line(Ok(()), None, -8, 896).contains("unreadable"));
         // This test thread: the readback works and reports SCHED_OTHER.
         assert_eq!(read_this_thread_sched().map(|(p, _, _)| p), Some(0));
     }
