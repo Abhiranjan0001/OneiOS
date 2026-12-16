@@ -361,13 +361,16 @@ fn prepare_source(
         .status()
         .is_ok_and(|s| s.success());
     if !have_commit {
-        let depth = if matches!(pin.name.as_str(), "reims-vgpu" | "metal2vulkan") { "50" } else { "1" };
-        logged(
-            Command::new("git").arg("-C").arg(&dir).args(["fetch", "-q", "--depth", depth, "origin", &pin.commit]),
-            &log,
-            &format!("git fetch {}", pin.name),
-            |_| {},
-        )?;
+        let mut fetch = Command::new("git");
+        fetch.arg("-C").arg(&dir).args(["fetch", "-q"]);
+        if pin.name == "reims-vgpu" {
+            fetch.args(["--depth", "50", "origin", &pin.commit]);
+        } else if pin.name == "metal2vulkan" {
+            fetch.args(["origin", &pin.commit]);
+        } else {
+            fetch.args(["--depth", "1", "origin", &pin.commit]);
+        }
+        logged(&mut fetch, &log, &format!("git fetch {}", pin.name), |_| {})?;
     }
 
     // Abort any stale interrupted `git am` before resetting to the pin.
