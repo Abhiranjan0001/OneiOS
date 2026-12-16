@@ -2355,10 +2355,6 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 ## 10. Rust tools (`oneios-tool`)
 
-`oneios-tool image tweaks cdhash FILE` reports the platform and minimum OS
-from a signed Mach-O's build command. It also recognizes the legacy iPhoneOS
-minimum version when there is no modern build command.
-
 The report picker passes selected session names to `serve log-bundle` in a
 nonempty `include` list with `include_metrics: false`. The runtime rejects an
 empty list. Omit the field to request the default bundle. See the
@@ -2446,6 +2442,11 @@ section 7: version, doctor, build, install, stage-scripts) and `cycle` (one test
 `image tweaks` (the root tweaks and the image build's userland hook: the port of `userland/roottweak` and
 `userland/image-hook`, `apply`, `hook`, `daemons`, `cdhash`, `boot-check`; compared with the Python by
 `tests/tweakspy/compare-python.sh`, 33 of 33 the same, before the Python and that script were deleted on 2026-11-21).
+
+`oneios-tool image tweaks cdhash FILE` reports the platform and minimum OS
+from a signed Mach-O's build command. It also recognizes the legacy iPhoneOS
+minimum version when there is no modern build command.
+
 Since 2026-12-03 also `corefp` (Apple Music Android's libCoreFP.so set: `unpack`, `deps`, `run`, `boot`) and its
 `image fairplay-patch` for an already-built set — the App Store/FairPlay story of section 1's `--patch-fairplay`,
 [userland.md](userland.md) 4a — and `image sapd-patch` (the storefront-signing kit of `--patch-sapd`:
