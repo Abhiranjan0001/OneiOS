@@ -1147,6 +1147,10 @@ and `ioslog-haptics.txt`. All four files are private (0600). `--keep` retains th
 transfer under `native/db/`, even on a decode error, for the second command. An empty capture
 can mean logd has yet to flush. No fallback reads another session.
 
+After a crash or return to One UI, use `phone pull-log DIR --native --stopped`
+before the next switch. The recorded PID must have exited and the matching native
+session log must still contain its exit record. The same cache and archive options apply.
+
 `--dyld-cache MAIN` is optional for `phone pull-log --native` and `ioslog show`. It fills a missing
 `uuidtext/dsc` table in memory for the corresponding UUID. Existing tables win. Without a matching
 cache some formats can remain unresolved. Short catalog persona names such as `mobile` are expanded

@@ -362,6 +362,9 @@ pub enum Command {
         /// Read only the live iKernel takeover traces newer than session/xnuhost.pid and decode locally
         #[arg(long, conflicts_with_all = ["boot", "live"])]
         native: bool,
+        /// Read the last terminated native takeover before another switch replaces its session files
+        #[arg(long, requires = "native")]
+        stopped: bool,
         /// Use the matching local dyld_shared_cache_arm64e and its siblings to recover missing strings
         #[arg(long, requires = "native", value_name = "MAIN")]
         dyld_cache: Option<std::path::PathBuf>,
@@ -922,8 +925,8 @@ pub fn main(cli: Cli) -> i32 {
                 (false, None, None) => Err(anyhow::anyhow!("phone addon FILE, --backup DIR or --remove")),
             })
         }
-        Command::PullLog { out_dir, native: true, keep, dyld_cache, .. } => {
-            pulllog::pull_native(serial, std::path::Path::new(&out_dir), keep, dyld_cache.as_deref())
+        Command::PullLog { out_dir, native: true, stopped, keep, dyld_cache, .. } => {
+            pulllog::pull_native(serial, std::path::Path::new(&out_dir), keep, dyld_cache.as_deref(), stopped)
         }
         Command::PullLog { out_dir, boot, keep, live, .. } => {
             Adb::connect(serial).and_then(|adb| pulllog::pull_log(&adb, &out_dir, &boot, keep, live))
@@ -1112,7 +1115,8 @@ mod cli_tests {
 
         let pull_live = TestPhoneCli::try_parse_from(["phone", "pull-log", "out/live", "--live", "--keep"]).unwrap();
         match pull_live.cli.command {
-            Command::PullLog { out_dir, boot, keep, live, native, dyld_cache } => {
+            Command::PullLog { out_dir, boot, keep, live, native, dyld_cache, stopped } => {
+                assert!(!stopped);
                 assert_eq!(out_dir, "out/live");
                 assert!(!native && dyld_cache.is_none());
                 assert_eq!(boot, "last");
@@ -1158,6 +1162,8 @@ mod cli_tests {
             matches!(cli.cli.command, Command::PullLog { native: true, keep: true, dyld_cache: Some(p), .. } if p == std::path::Path::new("cache"))
         );
         assert!(parse(&["--native"]).is_ok());
+        assert!(parse(&["--native", "--stopped"]).is_ok());
+        assert!(parse(&["--stopped"]).is_err());
         assert!(parse(&["--dyld-cache", "cache"]).is_err());
         assert!(parse(&["--native", "--boot", "last"]).is_err());
         assert!(parse(&["--native", "--live"]).is_err());

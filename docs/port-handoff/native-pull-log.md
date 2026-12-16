@@ -1,4 +1,4 @@
-# Pull the live iKernel unified log
+# Pull the iKernel unified log
 
 Run this during the native takeover. Choose a fresh directory on a volume with room for the decoded text.
 The example uses the matching 24B156 cache outside this worktree.
@@ -29,6 +29,14 @@ The hosted Data image can belong to a different run. The native takeover writes 
 `/data/local/tmp/oneios/session/xnuhost.pid` identifies a live `xnuhost --mode ikernel` process and
 rechecks the PID before and after streaming. It never falls back to the hosted image or a saved text log.
 `--live` and `--boot` conflict with `--native`.
+
+For a takeover that ended before collection, add `--stopped` to `--native`.
+Run it before switching again. The PID must be absent from procfs, and the newer
+regular session log must show native startup and a matching exit in its last 16 lines.
+The same checks run before and after streaming. A reused PID or missing exit record
+fails closed. On 2026-12-16 the S24 Ultra returned six traces (88,303,578 bytes
+including metadata) after an unexpected exit on 24C69. The decoded AirPlay session
+matched the two H.264 opens in the runtime log.
 
 - From `diagnostics/Persist` and `diagnostics/Special`, only 16-hex-digit `.tracev3` files strictly newer
   than the PID file qualify. The shell tests each file with `-nt`. A missing session or no current

@@ -1421,7 +1421,9 @@ $T ioslog show out/private/native-boot/native --boot last --dyld-cache "$MAIN" \
 ```
 
 `--native` reads only current Persist and Special traces newer than `session/xnuhost.pid` plus
-metadata. It requires a live iKernel session and conflicts with `--live` and `--boot`. Host decoding
+metadata. By default it requires a live iKernel session. After a crash or return to One UI,
+use `$T phone pull-log DIR --native --stopped` before the next switch replaces the PID
+and exit record. Both modes conflict with `--live` and `--boot`. Host decoding
 writes private `ioslog.txt`, `ioslog-health.txt`, `ioslog-keyboard.txt` and `ioslog-haptics.txt`.
 `--keep` retains the completed raw transfer in `native/db/` for the second command even if
 decoding fails. Without it the CLI deletes the raw transfer. Keep reports and traces private.
