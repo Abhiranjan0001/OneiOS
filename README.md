@@ -60,6 +60,12 @@ Live status of the Galaxy S24 Ultra on the [iOSOnAnd tracker](https://hackios.ap
 Updated with `scripts/tracker/sync-readme.sh --write`; the tracker is the source of truth ([docs/fork-backport.md](docs/fork-backport.md) Phase 4).
 <!-- tracker:s24-ultra:end -->
 
+On 2026-12-16, the S24 Ultra reached the Home Screen on **iOS 27.3 (24C69)**
+with native iKernel and returned to One UI. This was a [full firmware stage](docs/building.md#stage-a-native-273-upgrade)
+using a local copy of the previous Data volume. The [Settings update](docs/native-runtime.md#native-iphone-software-update)
+still stops at the installed-system check. [Modem health passed](docs/cellular.md#native-preboot-across-ios-27-updates)
+with both SIM slots reporting absent.
+
 On 2026-12-04, the S24 Ultra upgraded an existing 27.0.1 Data store to 27.2.1 in 479 seconds. A subsequent
 recovery boot re-registered the stock Safari, Camera, and App Store bundles from the staged system image.
 See the [upgrade results](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-result) and
@@ -75,7 +81,7 @@ Check the **model number and chipset**, not just the phone name. A device profil
 
 | Device | iOS | What to expect |
 |---|---|---|
-| [Galaxy S24 Ultra](docs/hardware.md) (`SM-S928B`, Snapdragon) | 27.0.1, 27.2.1 | **Primary test device.** Home Screen, GPU acceleration, and return to One UI tested. |
+| [Galaxy S24 Ultra](docs/hardware.md) (`SM-S928B`, Snapdragon) | 27.0.1, 27.2.1, 27.3 (native) | **Primary test device.** Home Screen, GPU acceleration, and return to One UI tested. |
 | [Galaxy S25 Ultra](docs/s25.md) (`SM-S938B`, `SM-S938U`) | 27.0.1, 27.2.1 | Community reports confirm Home Screen and return to One UI on those variants. |
 | [Galaxy S26 Snapdragon](docs/s26.md) (`SM-S942U1`, `SC-51G`) | 27.0.1, 27.2.1 | Home Screen on `SM-S942U1` with 27.2.1; Home Screen and return to One UI reported on `SC-51G` with 27.0.1. These results don't cover Exynos. |
 | [Galaxy S25](docs/s25.md) (`SM-S931B`) | 27.0.1 | Experimental. Fork boot reported; stability on current main is unverified. |

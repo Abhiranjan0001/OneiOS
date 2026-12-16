@@ -3280,6 +3280,78 @@ larger record decoded a valid surface and produced a first frame at
 498517.168. The earlier decoder saw only surface zero. The shared cache
 on this build keeps its own compositor code.
 
+**Post-upgrade Hello animation, December 16.** SpringBoard logged
+`[CursiveHello] setup adopted to display SB-main`. After the first
+20 seconds, the four successive ten-second scanout reports showed
+8, 7, 10 and 46 flips. One present took 1.525 seconds while all 27
+SwapBegin waits timed out. The GPU ran for 59.86 seconds in a minute.
+The display reported no dropped flips. Extending the wait when two
+unfenced frames had accumulated gave 93, 70, 85 and 81 flips in the
+corresponding windows. At 499227.850, 13 of 25 waits still timed out
+and 13 swaps were coalesced. Restricting the format check to private
+textures left 978 invalid-resource failures in the first minute.
+
+With the [cached surface preflight](../runtime/ikernel-gpuhost/patches/reims-vgpu/0022-ios-preflight-private-xr-srgb-textures.patch)
+and the longer wait after a slow present, the next run showed 187, 182,
+194 and 207 flips across those four windows. At the end of the sample
+2,376 of 2,395 swaps reached GPU presentation with zero failed presents.
+The invalid-resource errors stopped. The owner still saw lag. SpringBoard
+kept retrying a 480 by 1040 `w30r` wallpaper capture with Core Video error
+`-6684`. SpringBoard used about 95% of the available GPU time.
+
+The [GPU capture decoder](../runtime/ikernel-gpuhost/patches/reims-vgpu/0023-ios-decode-xr-capture.patch)
+and [shader change](../runtime/ikernel-gpuhost/patches/metal2vulkan/0025-skip-inactive-xr-filter-arithmetic.patch)
+booted together on 24C69. The next guest trace showed Glass Cursive startup
+and no BGRA creation errors. The same windows had 167, 156, 176 and 168 flips.
+From 20 to 60 seconds after first frame, the 95th percentile KMS interval
+fell from 116.6 to 91.3 ms. The median rose from 49.9 to 58.3 ms.
+Case temperature differed between the runs (42.1–43.6 and 45.8–47.1 °C).
+
+In the longer run at 502094.370 the worker presented for 903 ms. Fifteen
+of 17 producer waits timed out and 13 swaps were coalesced. The following
+change lets the producer wait out an expensive present, with the bounded
+deadline described in [native runtime](native-runtime.md). The GPU completion
+thread used 68% of a core over six seconds. Its Turnip stack ran through
+`vk_common_WaitSemaphores`, `__vk_sync_wait_many`, `vk_sync_timeline_wait`
+and the timed condition wait. [Mesa 0011](port-handoff/gpu-patches.md#verification)
+lets that thread block between readiness checks.
+
+These are display commits during Setup Assistant. They do not measure
+unique animation frames, ordinary lock screen gestures or visual fidelity.
+
+**Normal iOS after Setup Assistant, 24C69.** With Mesa 0011 and the
+bounded producer recovery, the first frame appeared at 503061.873.
+The Lock Screen delivered 1,200 flips in each of two consecutive ten-second
+windows with no skipped, dropped or busy flips. The busiest GPU host thread
+used 8% of a core over six seconds. At 503931.607, on Home, the case sensor
+read 38.2 °C and BackBoard used about 49 ms of GPU time in a second.
+The earlier 47.7 °C reading was during the animated greeting. The scenes
+and initial temperatures differ, so this comparison cannot isolate the
+driver's effect on case temperature or on greeting frame rate.
+
+Three Settings taps and Home swipes, spaced 1,450 ms apart, averaged
+92.78 and 73.33 KMS commits/s over the first 600 ms of each gesture.
+Six launch intervals and 13 return intervals exceeded 20 ms. The longest
+return gap was 158.55 ms. Guest events recorded three Settings activations,
+two complete returns to Home and Settings leaving the foreground on the
+third return before the trace cut. The Home screenshot confirmed that
+the main icon grid moved inward while the Dock retained its width.
+
+**Home and Settings, S24 Ultra, 24C69, 2026-12-16.** On the next
+corrected boot the Home Screen measured 204 px icons and 342 px between
+centers, with a 105 px left margin instead of 165 px. The Dock stayed
+in the same position. SpringBoard logged `pitch 100.67 -> 114.00` in
+points. The guest reported no memory-limit conversion errors after
+the [RunningBoard fix](native-runtime.md#timer-and-message-costs).
+
+The first three Settings transitions averaged 94.44 KMS commits/s
+opening and 80.56 returning, with a worst return interval of 87.13 ms.
+The repeat recorded 97.22 and 88.89, with a 45.27 ms worst return
+interval. Case samples rose from 40.3 to 41.1 °C. The captured guest
+events verified the first four complete round trips. The other two
+windows measure display commits only. These measurements used the
+earlier graphics pin and do not establish sustained 120 FPS.
+
 Motion-p on SM-S928B (24B156, 2026-12-15) used the motion-m driver,
 Reims and guest files with [bounded SwapBegin waits](native-runtime.md).
 The runtime was built from [5af86cb1](https://github.com/akshaynexus/OneiOS/commit/5af86cb168bba558d92092a32f4f5e7e459336e1)
