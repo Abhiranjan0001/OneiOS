@@ -293,6 +293,13 @@ See the [native AWDL scheduler](port-handoff/boot39-awdl.md) and
 [AirPlay connection path](port-handoff/airplay-connect.md) for the scope of these fixes.
 Check audio playback and reconnection separately from discovery.
 
+On 24C69 the owner heard Safari YouTube Music over AirPlay after a long
+startup delay. The second [mirroring test](port-handoff/airplay-codec.md)
+produced a moving but corrupted image. The next run cleared the corruption
+but remained very slow. See the
+[clock service investigation](port-handoff/boot42-clock.md#native-24c69-clock-daemon)
+for the separate delay when routing Safari media.
+
 ### The phone [F, read on the owner's phone 2026-11-12 unless marked]
 
 - Chip: Qualcomm WCN785x / FastConnect 7800 ("kiwi"): DT node `compatible = "qcom,cnss-kiwi"`, `supported-ids =

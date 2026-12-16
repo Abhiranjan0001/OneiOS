@@ -73,7 +73,7 @@ They do not establish which service AirPlay called on Boot 38.
   [3490d56e](https://github.com/akshaynexus/OneiOS/commit/3490d56e) and
   [a097aac2](https://github.com/akshaynexus/OneiOS/commit/a097aac2) (2026-12-14) cover BGRA,
   timestamps, stream properties and keyframes in `codec.rs` and `ikernel_host/codec_link.rs`.
-  Use the [VideoToolbox delivery checks](airplay-codec.md#phone-proof-still-needed).
+  Use the [VideoToolbox delivery checks](airplay-codec.md#phone-verification).
 
 ## Validation
 
