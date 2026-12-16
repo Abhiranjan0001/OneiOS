@@ -1,8 +1,8 @@
 # iDroid GPU patch inventory
 
-## GPU compatibility at the December 15 iDroid update
+## GPU compatibility at the December 16 iDroid update
 
-`oneios-tool build ikernel gpu` reads the [iDroid c5efe1f5 source lock](https://github.com/tiann/iDroid/blob/c5efe1f58703263a01c37bf9b2a7309d6f10f957/gpu/sources.lock).
+`oneios-tool build ikernel gpu` reads the [iDroid a4b53295 source lock](https://github.com/tiann/iDroid/blob/a4b532956f19be170cee739098eeb21a9b85e693/gpu/sources.lock).
 The host, recorder, Vulkan shim and bundle headers use that same checkout.
 The [manifest format](https://github.com/tiann/iDroid/pull/2130) defines upstream order.
 Sorting the upstream filenames would change it. Each entry applies as its own
@@ -10,8 +10,8 @@ commit, followed by the numbered runtime patches, then the userland patches.
 
 | Component | Upstream base | iDroid | Runtime | Userland | Total |
 | --- | --- | ---: | ---: | ---: | ---: |
-| [Reims](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817) | `35ae0d81` | 34 | 20 | 3 | 57 |
-| [Metal2Vulkan](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec) | `13d88d6e` | 44 | 26 | 5 | 75 |
+| [Reims](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817) | `35ae0d81` | 35 | 21 | 3 | 59 |
+| [Metal2Vulkan](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec) | `13d88d6e` | 46 | 26 | 5 | 77 |
 | [Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa/-/commit/fe24cbaefe403aad62f8f4705612a68cbf68cc9a) | `fe24cbae` | 1 | 11 | 0 | 12 |
 | [libadrenotools](https://github.com/bylaws/libadrenotools/commit/8fae8ce254dfc1344527e05301e43f37dea2df80) | `8fae8ce2` | 0 | 0 | 0 | 0 |
 
@@ -20,7 +20,7 @@ commit, followed by the numbered runtime patches, then the userland patches.
   lists replacements for 0008, 0009 and 0020, the remaining Main10 check in 0010,
   and the local KMS, queue and Turnip changes.
 - **Metal2Vulkan.** The [migration table](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md)
-  maps the retired 23 local replacements to upstream entries. All 44 upstream patches now
+  maps the retired 23 local replacements to upstream entries. All 46 upstream patches now
   apply in full. Driver decisions use Metal2Vulkan's workaround table, and the device
   caches its shader-dump setting. Device loss is handled for both timeline and sync-file waits.
 - **Android drivers.** The [Vulkan shim](https://github.com/tiann/iDroid/pull/1550)
@@ -35,6 +35,14 @@ commit, followed by the numbered runtime patches, then the userland patches.
   and quarantines a block still refused by the device.
 
 ### Verification
+
+Two independent replays of the December 16 pin applied all 148 patches
+in sequence, with no skipped entries. They produced identical trees at
+each step. Reims ended at `ddf60149`, Metal2Vulkan at `62f18517` and
+Mesa at `10c68ecf`. Eight host checks covered lane and queue priorities.
+The guest build with the Linux xtool SDK also produced all 107 test
+executables. The earlier phone measurements below used the preceding
+pin, `c5efe1f5`.
 
 Use the [wire comparison](../gpu.md#native-android-gpu-port-15-december-2026)
 after preparing sources. For an independent replay, set `IDROID_GPU_SRC` to a

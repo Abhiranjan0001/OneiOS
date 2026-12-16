@@ -2,9 +2,9 @@
 
 [iDroid PR 2242](https://github.com/tiann/iDroid/pull/2242) pins
 [Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817).
-The GPU builder rewrites 286 Linux configuration sites for Android, applies all 34 patches
-in [iDroid manifest order](https://github.com/tiann/iDroid/blob/c5efe1f58703263a01c37bf9b2a7309d6f10f957/gpu/patches/reims-vgpu/series),
-then the 20 numbered patches here, then the three
+The GPU builder rewrites 286 Linux configuration sites for Android, applies all 35 patches
+in [iDroid manifest order](https://github.com/tiann/iDroid/blob/a4b532956f19be170cee739098eeb21a9b85e693/gpu/patches/reims-vgpu/series),
+then the 21 numbered patches here, then the three
 [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
 The gaps in the numbering keep earlier patch references stable.
 
@@ -39,7 +39,11 @@ a private half-float texture before filtering. The consumer's command buffer
 orders this work after its earlier waits and writers. The shared surface is
 still the source. A failed pipeline creation leaves the original refusal intact.
 
-Source preparation from the pin produced tree `6e605912ded0de4565ee775a14b08697a73dcb4f`
-after the manifest and `f17c52c180a909b33bb89ce846b83cf13ab5e6fd` after all 57 patches.
+Patch [0024](0024-apply-queue-policy-after-decoder-hints.patch) keeps the
+upstream decoder priority hint for untagged work. Tagged lanes apply the
+queue priorities from 0007 after the hint, including on worker restart.
+
+Source preparation from the pin produced tree `9603f21cf0fdf658b0c17cb6c9d952e1905c0972`
+after the manifest and `ddf60149ccf92cbb41b69a2b656aff42302804d6` after all 59 patches.
 The replay checks source preparation only. See [GPU validation](../../../../docs/gpu.md)
 for device results.
