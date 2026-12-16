@@ -326,6 +326,9 @@ static TABLE: [HostDevice; 22] = [
     // not a default here: session-mode=takeover turns it on (xnuhost's config), session-mode=hosted keeps it off on every
     // phone. The native-touchscreen priority (xnuhost's input::accept_touch) and the cpu-hw-trip-* exclusion (thermal)
     // already apply on every phone.
+    // haptics defaults to the AIDL vibrator HAL (`hw-backend-haptics=treble`): on the S26 Ultra's 6.12 kernel
+    // sec_vibrator_inputff rejects EVIOCSFF FF_PERIODIC/FF_SINE with EINVAL (SM-S948B event6, 2026-12-16), while
+    // the HAL v3 (capabilities 0x3c) plays the continuous vibration path cleanly (verified with bridgectl).
     // hz=60 and clocks-top=oneui [F YMGPwcca/OneiOS integration/sm8850-upstream, deploy/sm8850-upstream/README.md,
     // SM-S948B S948BXXS4BZIG, 2026-12-07; not booted with this row]: the fork's physical sessions of upstream's runtime
     // run the guest at hz=60 (its session.conf) with One UI's CPU ceilings kept through the takeover (2ced4b8a).
@@ -358,6 +361,7 @@ static TABLE: [HostDevice; 22] = [
             "hz=60",
             "clocks-top=oneui",
             "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+            "hw-backend-haptics=treble",
         ],
         env: &[
             "ONEIOS_BRIGHT_MAX=2300",

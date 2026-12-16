@@ -12,6 +12,15 @@ pub mod euicc;
 
 use crate::proto::*;
 
+/// Only the exclusive native S25 Ultra backend provides this policy.
+/// Slot 0 means automatic selection when exactly one SIM is available.
+pub struct PdnConfig {
+    pub scratch: std::ffi::CString,
+    pub radio: bool,
+    pub enabled: bool,
+    pub slot: u8,
+}
+
 pub type Callback = Box<dyn Fn(u64, u16, &[u8]) + Send + Sync>;
 const PREFIX: usize = ObBbIf::SIZE;
 const MAX_PAYLOAD: usize = OB_MAX_PAYLOAD as usize;

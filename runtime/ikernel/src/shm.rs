@@ -5,18 +5,20 @@
 //! into it are valid in every process. Holds the IPC tables, messages and the process
 //! table. Locks and futexes in it are process-shared.
 
+use core::cell::Cell;
 use core::ffi::{c_int, c_long, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::global::Global;
-use crate::sys::errno;
+use crate::sys::{errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 
 // Arena: a header, then memory handed out in size classes (powers of two from 32 bytes to
 // 1 MiB, each with a free list) and, above that, whole runs of pages from a bump pointer
 // (large blocks are kept on their own free list by exact page count).
 const kArenaSize: u64 = 8u64 << 30; // virtual; pages are allocated on touch
 const kClasses: usize = 16; // 32 << 0 .. 32 << 15 (1 MiB)
+const kPunched: u64 = 1; // low bit of a queued large block whose tail was discarded
 
 /// Header in front of every allocation.
 #[repr(C)]
@@ -127,6 +129,112 @@ fn futex(w: *const AtomicU32, op: c_int, val: u32, ts: *const libc::timespec) ->
     unsafe { libc::syscall(libc::SYS_futex, w, op, val, ts, ptr::null::<c_void>(), 0) }
 }
 
+// Process-local exit coordination (iDroid #2174). The count covers one entry per
+// active thread. An existing holder must still be able to allocate or release
+// shared objects under another lock while the process is shutting down.
+const STOPPING: u32 = 1 << 31;
+static ACTIVE: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+pub static DRAIN_STARTED: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+pub static PARKED: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+pub fn reset_after_fork() {
+    ACTIVE.store(0, Ordering::Relaxed);
+    DEPTH.set(0);
+}
+
+#[cold]
+pub fn park_for_exit() -> ! {
+    #[cfg(test)]
+    wake_all(&PARKED);
+    // Only this process's exit_group ends the wait. Retry on signal interruption.
+    static PARK: AtomicU32 = AtomicU32::new(0);
+    loop {
+        futex(&PARK, FUTEX_WAIT_PRIVATE, 0, ptr::null());
+    }
+}
+
+#[inline]
+fn enter_lock(tid: u32, relay: Option<&AtomicU32>) {
+    let depth = DEPTH.get();
+    if depth == 0 {
+        let old = ACTIVE.fetch_add(1, Ordering::AcqRel);
+        if old & STOPPING != 0 && !crate::proc::owns_exit(tid) {
+            // Hand a consumed wake to another process while this thread is
+            // still counted, before the exiting thread can call exit_group.
+            if let Some(word) = relay {
+                futex_wake_one(word);
+            }
+            leave_outer_lock();
+        }
+    }
+    DEPTH.set(depth + 1);
+}
+
+#[inline]
+fn leave_outer_lock() {
+    let prev = ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    if prev & STOPPING != 0 {
+        if prev & !STOPPING <= 2 {
+            futex(&ACTIVE, FUTEX_WAKE_PRIVATE, 1, ptr::null());
+        }
+        crate::proc::stay_if_ending();
+    }
+}
+
+#[inline]
+fn leave_lock() {
+    let remaining = DEPTH.get() - 1;
+    DEPTH.set(remaining);
+    if remaining == 0 {
+        leave_outer_lock();
+    }
+}
+
+/// Keep the caller's current outer lock counted across deferred post-unlock work.
+pub struct DeferredExit;
+
+pub fn defer_exit() -> DeferredExit {
+    debug_assert_ne!(DEPTH.get(), 0);
+    DEPTH.set(DEPTH.get() + 1);
+    DeferredExit
+}
+
+impl Drop for DeferredExit {
+    fn drop(&mut self) {
+        leave_lock();
+    }
+}
+
+/// The exit owner blocks new critical sections and gives sibling holders up to
+/// 50 ms to finish. A stalled process outside ours cannot prevent return to One UI.
+pub fn quiesce_others() {
+    let mut current = ACTIVE.fetch_or(STOPPING, Ordering::AcqRel) | STOPPING;
+    #[cfg(test)]
+    wake_all(&DRAIN_STARTED);
+    let own = u32::from(DEPTH.get() != 0);
+    if current & !STOPPING <= own {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let budget = std::time::Duration::from_millis(50);
+    while current & !STOPPING > own {
+        let left = budget.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        let timeout = libc::timespec { tv_sec: 0, tv_nsec: left.subsec_nanos() as c_long };
+        if futex(&ACTIVE, FUTEX_WAIT_PRIVATE, current, &timeout) < 0 && errno() == libc::ETIMEDOUT {
+            break;
+        }
+        current = ACTIVE.load(Ordering::Acquire);
+    }
+}
+
 /// A futex lock that works across processes (shared, not private, futexes). The word
 /// holds the owner's thread id: if a process dies holding the lock (SIGKILL from launchd,
 /// a crash inside the kernel), a locker that has waited a while finds the owner gone and
@@ -148,6 +256,7 @@ impl Lock {
     pub fn lock(&self) {
         // SAFETY: gettid has no precondition.
         let tid = unsafe { libc::gettid() } as u32;
+        enter_lock(tid, None);
         let mut waited = false;
         let mut looked = false;
         loop {
@@ -186,10 +295,20 @@ impl Lock {
                 }
                 v |= kWaiters;
             }
+            // Only outermost waiters hold no other shared state. Exclude them
+            // from the drain while blocked, then check exit before taking the lock.
+            let suspend = DEPTH.get() == 1 && !crate::proc::owns_exit(tid);
+            if suspend {
+                leave_lock();
+            }
             let ts = libc::timespec { tv_sec: 0, tv_nsec: kOwnerCheckNs };
             let r = futex(&self.s_, libc::FUTEX_WAIT, v, &ts);
+            let timed_out = r < 0 && errno() == libc::ETIMEDOUT;
+            if suspend {
+                enter_lock(tid, (r == 0).then_some(&self.s_));
+            }
             waited = true;
-            if r < 0 && errno() == libc::ETIMEDOUT && !thread_alive(v & kTid) {
+            if timed_out && !thread_alive(v & kTid) {
                 // The owner died holding it (SIGKILL from launchd, a crash inside the kernel):
                 // whoever replaces the dead owner's word has the lock.
                 if self.s_.compare_exchange(v, tid | kWaiters, Ordering::Acquire, Ordering::Relaxed).is_ok() {
@@ -205,6 +324,7 @@ impl Lock {
         if (v & kWaiters) != 0 {
             futex(&self.s_, libc::FUTEX_WAKE, 1, ptr::null());
         }
+        leave_lock();
     }
 }
 
@@ -298,9 +418,22 @@ pub fn init() {
 
 /// Allocation from the arena (zeroed). Thread- and process-safe.
 pub fn alloc(n: usize) -> *mut c_void {
+    alloc_impl(n, true)
+}
+
+/// Only for immediate full copies. Recycled bytes may belong to another process.
+pub(crate) fn alloc_raw(n: usize) -> *mut c_void {
+    alloc_impl(n, false)
+}
+
+fn alloc_impl(n: usize, zero_fill: bool) -> *mut c_void {
+    if n > kArenaSize as usize - size_of::<Block>() {
+        fatal!("shared arena allocation overflow");
+    }
     let c = class_of(n + core::mem::size_of::<Block>());
     let b: *mut Block;
     let mut fresh = false; // fresh arena memory is already zero (memfd pages)
+    let mut punched = false;
 
     // SAFETY: g_hdr/g_base are set by init before any allocation; the header's fields are
     // touched under its lock; the block is the caller's once it is off the free list.
@@ -329,7 +462,8 @@ pub fn alloc(n: usize) -> *mut c_void {
                 let mut prev: *mut *mut Block = &mut (*hdr).free_large;
                 let mut it = (*hdr).free_large;
                 while !it.is_null() {
-                    if (*it).size == size {
+                    if (*it).size & !kPunched == size {
+                        punched = (*it).size & kPunched != 0;
                         *prev = (*it).next;
                         break;
                     }
@@ -354,8 +488,9 @@ pub fn alloc(n: usize) -> *mut c_void {
         // message of every process takes.
         (*b).next = ptr::null_mut();
         let r = b.add(1).cast::<c_void>();
-        if !fresh {
-            ptr::write_bytes(r.cast::<u8>(), 0, (*b).size as usize - core::mem::size_of::<Block>());
+        if zero_fill && !fresh {
+            let bytes = if punched { n.min(4096 - size_of::<Block>()) } else { n };
+            ptr::write_bytes(r.cast::<u8>(), 0, bytes);
         }
         r
     }
@@ -382,6 +517,13 @@ pub fn zero(p: *mut c_void, len: usize) {
 }
 
 pub fn free(p: *mut c_void) {
+    free_with(p, |tail, size| {
+        // SAFETY: the caller still owns this page-aligned block.
+        unsafe { libc::madvise(tail, size, libc::MADV_REMOVE) == 0 }
+    });
+}
+
+fn free_with(p: *mut c_void, discard: impl FnOnce(*mut c_void, usize) -> bool) {
     if p.is_null() {
         return;
     }
@@ -392,13 +534,8 @@ pub fn free(p: *mut c_void) {
         let small = c >= 0 && (32u64 << c) == (*b).size;
         // Give a large block's pages back to the memfd (before the lock: it is still the
         // caller's alone); the block stays reusable.
-        if !small {
-            let sz = (*b).size;
-            libc::madvise(
-                b.cast::<u8>().add(4096).cast(),
-                if sz > 4096 { (sz - 4096) as usize } else { 0 },
-                libc::MADV_REMOVE,
-            );
+        if !small && discard(b.cast::<u8>().add(4096).cast(), (*b).size as usize - 4096) {
+            (*b).size |= kPunched;
         }
         let hdr = *g_hdr.get();
         let _h = Hold::new(&(*hdr).lock);
@@ -452,6 +589,49 @@ mod tests {
         assert_eq!(big as usize & 4095, 16);
         free(big);
         assert_eq!(alloc(3 << 20), big);
+    }
+
+    #[test]
+    fn arena_reuse_zeroes_dirty_raw_bytes_even_when_discard_fails() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        for n in [1, 23, 65_537, 2 << 20] {
+            let p = alloc_raw(n);
+            // SAFETY: the test owns all n bytes and reads them only after zeroed allocation.
+            unsafe { ptr::write_bytes(p.cast::<u8>(), 0x5a, n) };
+            free_with(p, |_, _| false);
+            let q = alloc(n);
+            assert_eq!(q, p);
+            assert!(unsafe { std::slice::from_raw_parts(q.cast::<u8>(), n) }.iter().all(|&v| v == 0));
+            free(q);
+        }
+    }
+
+    #[test]
+    fn arena_reuse_preserves_discarded_pages() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        const N: usize = 2 << 20;
+        let p = alloc(N);
+        // SAFETY: the large block owns its initial page and N bytes of page-aligned tail.
+        unsafe {
+            ptr::write_bytes(p.cast::<u8>(), 0xa5, N);
+            free(p);
+            let tail = p.cast::<Block>().sub(1).cast::<u8>().add(4096);
+            let resident = || {
+                let mut pages = [0u8; N / 4096];
+                assert_eq!(libc::mincore(tail.cast(), N, pages.as_mut_ptr()), 0);
+                pages.iter().filter(|p| **p & 1 != 0).count()
+            };
+            let discarded = libc::sysconf(libc::_SC_PAGESIZE) == 4096 && resident() == 0;
+            let q = alloc(N);
+            assert_eq!(p, q);
+            if discarded {
+                assert_eq!(resident(), 0);
+            }
+            assert!(std::slice::from_raw_parts(q.cast::<u8>(), N).iter().all(|&v| v == 0));
+            free(q);
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Read only the active native takeover's log. No temporary phone files and no hosted fallback.
+//! Read the live or last stopped native takeover. No temporary phone files and no hosted fallback.
 use super::{Adb, HAPTICS_FILE, KEYBOARD_FILE, STAGE, TEXT_FILE};
 use crate::pull::HEALTH_FILE;
 use anyhow::{bail, ensure, Context, Result};
@@ -14,7 +14,7 @@ const MAX_FILES: usize = 8192;
 // Fixed-depth globs only. The shell's -nt is the file-by-file equivalent of find -newer.
 // Only traces contain log entries. Time mappings and UUID string tables can predate the session.
 // adb exec-out does not reliably convey the remote exit status, so require a final success marker.
-fn script() -> String {
+fn script(stopped: bool) -> String {
     let hex = "[0-9A-Fa-f]";
     format!(
         r#"
@@ -26,6 +26,14 @@ session() {{
     [ ! -L "$S" ] && [ ! -L "$S/session" ] && [ ! -L "$marker" ] && [ -f "$marker" ] || return 1
     p=$(cat "$marker") || return 1
     case "$p" in ""|*[!0-9]*) return 1 ;; esac
+    if [ "{stopped}" = true ]; then
+        log=$S/session/xnuhost.log
+        [ ! -d "/proc/$p" ] && [ ! -L "$log" ] && [ -f "$log" ] && [ "$log" -nt "$marker" ] || return 1
+        grep -qF "xnuhost I ikernel: cpus=" "$log" || return 1
+        tail -n 16 "$log" | grep -qF "xnuhost $p ended:" || return 1
+        echo "$p"
+        return
+    fi
     cmd=$(tr "\000" " " < "/proc/$p/cmdline") || return 1
     case "${{cmd%% *}}" in */xnuhost|xnuhost) ;; *) return 1 ;; esac
     case "$cmd " in *" --mode ikernel "*) echo "$p" ;; *) return 1 ;; esac
@@ -103,7 +111,7 @@ fn receive(mut input: impl Read, root: &Path) -> Result<(usize, u64)> {
     input.read_exact(&mut start)?;
     match &start {
         b"EMPTY\n" => bail!("no native traces newer than session/xnuhost.pid; logd may not have flushed yet"),
-        b"CLOSED" => bail!("--native requires a live xnuhost --mode ikernel session"),
+        b"CLOSED" => bail!("no matching native takeover; use --native while running or --native --stopped after exit"),
         b"START\n" => (),
         _ => bail!("unexpected native log stream"),
     }
@@ -151,11 +159,11 @@ fn receive(mut input: impl Read, root: &Path) -> Result<(usize, u64)> {
     unreachable!()
 }
 
-fn transfer(adb: &Adb, dir: &Path) -> Result<(usize, u64)> {
+fn transfer(adb: &Adb, dir: &Path, stopped: bool) -> Result<(usize, u64)> {
     let mut child = adb
         .adb()
         .arg("exec-out")
-        .arg(adb.root_cmd(&script()))
+        .arg(adb.root_cmd(&script(stopped)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -182,7 +190,7 @@ impl Drop for Archive {
     }
 }
 
-pub fn pull(serial: Option<&str>, out: &Path, keep: bool, cache: Option<&Path>) -> Result<()> {
+pub fn pull(serial: Option<&str>, out: &Path, keep: bool, cache: Option<&Path>, stopped: bool) -> Result<()> {
     // adb diagnostics can include wireless serials (addresses) or arbitrary device output.
     let adb = Adb::connect(serial).map_err(|_| anyhow::anyhow!("select one ready adb device with --serial"))?;
     adb.need_root().map_err(|_| anyhow::anyhow!("native log pull requires root"))?;
@@ -200,9 +208,9 @@ pub fn pull(serial: Option<&str>, out: &Path, keep: bool, cache: Option<&Path>) 
     let dir = out.join("native");
     DirBuilder::new().mode(0o700).create(&dir).context("use a fresh output directory for each native pull")?;
     let mut archive = Archive { dir: dir.clone(), keep: false };
-    let (traces, bytes) = transfer(&adb, &dir)?;
+    let (traces, bytes) = transfer(&adb, &dir, stopped)?;
     archive.keep = keep;
-    println!("pull-log: {traces} current native traces, {bytes} bytes including metadata");
+    println!("pull-log: {traces} native traces, {bytes} bytes including metadata");
     // Keep decoder warnings, example lines and process names off the console. Run the same
     // host CLI so the cache path never reaches a root shell or the device.
     let mut show = Command::new(std::env::current_exe()?);
@@ -266,12 +274,15 @@ mod tests {
         for p in [&old, &marker, &db.join(META)] {
             File::options().write(true).open(p).unwrap().set_modified(past).unwrap();
         }
-        let script = script();
-        assert!(!script.contains(['\'', '\0']) && !script.contains("data.img") && !script.contains("ioslog.log"));
-        let shell = script
-            .replace(STAGE, "\"$FAKE\"")
-            .replace("/proc/", "$FAKE/proc/")
-            .replace("toybox tar", "tar --format=ustar");
+        let prepare = |stopped| {
+            let script = script(stopped);
+            assert!(!script.contains(['\'', '\0']) && !script.contains("data.img") && !script.contains("ioslog.log"));
+            script
+                .replace(STAGE, "\"$FAKE\"")
+                .replace("/proc/", "$FAKE/proc/")
+                .replace("toybox tar", "tar --format=ustar")
+        };
+        let shell = prepare(false);
         let run = |s: &str| Command::new("sh").env("FAKE", root).args(["-c", s]).output().unwrap().stdout;
         fs::write(&cmd, b"/bin/xnuhost\0--mode\0takeover\0").unwrap();
         assert_eq!(run(&shell), b"CLOSED\n");
@@ -285,6 +296,16 @@ mod tests {
         assert_eq!(dest.dir.join("db").join(TRACE).metadata().unwrap().permissions().mode() & 0o777, 0o600);
         let changed = run(&shell.replace("&& echo DONE", "&& :"));
         assert!(receive(changed.as_slice(), &scratch("changed").dir).is_err());
+        let stopped = prepare(true);
+        let log = root.join("session/xnuhost.log");
+        fs::write(&log, "xnuhost I ikernel: cpus=8\nxnuhost 42 ended: exit 4\n").unwrap();
+        assert_eq!(run(&stopped), b"CLOSED\n");
+        fs::rename(root.join("proc/42"), root.join("proc/gone")).unwrap();
+        assert_eq!(run(&shell), b"CLOSED\n");
+        assert_eq!(receive(run(&stopped).as_slice(), &scratch("stopped").dir).unwrap(), (1, 10));
+        fs::write(&log, "xnuhost I ikernel: cpus=8\nxnuhost 43 ended: exit 4\n").unwrap();
+        assert_eq!(run(&stopped), b"CLOSED\n");
+        fs::rename(root.join("proc/gone"), root.join("proc/42")).unwrap();
         fs::rename(db.join("diagnostics"), db.join("elsewhere")).unwrap();
         symlink("elsewhere", db.join("diagnostics")).unwrap();
         assert!(run(&shell).is_empty());

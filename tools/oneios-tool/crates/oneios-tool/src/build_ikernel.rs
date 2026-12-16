@@ -14,13 +14,14 @@
 //! | `gpuhost` | the Rust port of gpu-host, `runtime/ikernel-gpuhost` | `bin/ikernel-gpuhost` |
 //!
 //! The default is `rust gpuhost`. Explicit `all` selects every target; `--skip T` leaves one out.
-//! The pinned source is read with `git archive` from the first object store that has `IDROID_COMMIT`
-//! (`IDROID_REF`, `out/ref/idroid`, else a one-commit shallow fetch into `out/ikernel-cache/idroid.git`; no
+//! The reference kernel, guest and GPU use one iDroid revision, read with `git archive` from the first matching object store
+//! (`IDROID_REF`, `external/ikernel-oneios`, `out/ref/idroid`, else a shallow fetch into `out/ikernel-cache/idroid.git`; no
 //! working copy's branch or edits count) into `out/ikernel-cache/src/<commit>`; the build caches are in `out/ikernel-cache`. Every step uses all
 //! CPUs (`JOBS` / `--jobs` limit them) and prints the common progress records.
 
 use clap::{Args as ClapArgs, ValueEnum};
 use oneios_common::job;
+use oneios_package::pack;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -73,6 +74,20 @@ pub enum GuestPart {
     Installer,
     Tests,
     Netbench,
+}
+
+const V54_PARTS: [GuestPart; 6] = [
+    GuestPart::Audio,
+    GuestPart::Camera,
+    GuestPart::Dns,
+    GuestPart::Gpsd,
+    GuestPart::UltraIsland,
+    GuestPart::OneiosApp,
+];
+
+/// The benchmark is built alongside the native stack but never copied to the runtime.
+pub(crate) fn runtime_guest_parts() -> Vec<GuestPart> {
+    V54_PARTS.into_iter().chain([GuestPart::Netbench]).collect()
 }
 
 #[derive(ClapArgs, Debug, Default)]
@@ -155,7 +170,7 @@ pub(crate) struct Ctx {
     pub gpu_parts: Vec<GpuPart>,
     pub guest_parts: Vec<GuestPart>,
     pub fwprep_ref: bool,
-    source: Mutex<Option<PathBuf>>,
+    unpack: Mutex<()>,
 }
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
@@ -174,25 +189,25 @@ fn jobs() -> Result<usize> {
     }
 }
 
-/// The iDroid commit the port is made from (tiann/iDroid, GPL-3.0-or-later): the one source of truth since the
-/// `external/ikernel-oneios` gitlink was retired (docs/references.md, "Native runtime reference pin").
-pub(crate) const IDROID_COMMIT: &str = "3bf37771725bf09e4e95c1e4a2e5e5575ac6e889";
+/// Match the external/ikernel-oneios gitlink. The GPU manifests come from this same revision.
+pub(crate) const IDROID_COMMIT: &str = "c554e1d05e7e70794c91dd455c6fee82175e46c1";
 pub(crate) const IDROID_URL: &str = "https://github.com/tiann/iDroid";
 
-/// The git object stores that may hold [`IDROID_COMMIT`], in order: `IDROID_REF` (a clone named by the
-/// environment), the shared read-only reference clone `out/ref/idroid`, the build cache's own fetch.
+/// Prefer an explicit mirror, then the submodule, shared reference clone and the build cache.
 fn object_stores(root: &Path, cache: &Path) -> Vec<PathBuf> {
     let mut stores = Vec::new();
     if let Some(dir) = std::env::var_os("IDROID_REF").filter(|v| !v.is_empty()) {
         stores.push(PathBuf::from(dir));
     }
+    stores.push(root.join("external/ikernel-oneios"));
     stores.push(root.join("out/ref/idroid"));
     stores.push(cache.join("idroid.git"));
     stores
 }
 
 fn has_commit(store: &Path, commit: &str) -> bool {
-    store.exists()
+    // An uninitialized submodule is an empty directory. Don't let git discover the parent repo there.
+    (store.join(".git").exists() || store.join("HEAD").is_file())
         && Command::new("git")
             .arg("-C")
             .arg(store)
@@ -202,19 +217,13 @@ fn has_commit(store: &Path, commit: &str) -> bool {
             .is_ok_and(|s| s.success())
 }
 
-/// The object store that holds the pinned commit, if one does (no network).
-pub(crate) fn find_source(root: &Path, cache: &Path) -> Option<PathBuf> {
-    object_stores(root, cache).into_iter().find(|store| has_commit(store, IDROID_COMMIT))
-}
-
-/// The object store with the pinned commit: one that has it, or `out/ikernel-cache/idroid.git` after a shallow
-/// fetch of that one commit from [`IDROID_URL`].
-pub(crate) fn fetch_source(root: &Path, cache: &Path) -> Result<PathBuf> {
-    if let Some(store) = find_source(root, cache) {
+/// Find the pinned object locally or shallow-fetch that one commit from [`IDROID_URL`].
+fn fetch_revision(root: &Path, cache: &Path, commit: &str) -> Result<PathBuf> {
+    if let Some(store) = object_stores(root, cache).into_iter().find(|store| has_commit(store, commit)) {
         return Ok(store);
     }
     let store = cache.join("idroid.git");
-    job::step(&format!("fetch iDroid {} from {IDROID_URL}", &IDROID_COMMIT[..12]));
+    job::step(&format!("fetch iDroid {} from {IDROID_URL}", &commit[..12]));
     if !store.join("HEAD").is_file() {
         fs::create_dir_all(&store).map_err(|e| format!("{}: {e}", store.display()))?;
         logged(
@@ -225,13 +234,13 @@ pub(crate) fn fetch_source(root: &Path, cache: &Path) -> Result<PathBuf> {
         )?;
     }
     logged(
-        Command::new("git").arg("-C").arg(&store).args(["fetch", "-q", "--depth", "1", IDROID_URL, IDROID_COMMIT]),
+        Command::new("git").arg("-C").arg(&store).args(["fetch", "-q", "--depth", "1", IDROID_URL, commit]),
         &cache.join("logs/idroid-fetch.log"),
         "git fetch (iDroid)",
         |_| {},
     )?;
-    if !has_commit(&store, IDROID_COMMIT) {
-        return Err(format!("{} has no {IDROID_COMMIT} after the fetch", store.display()));
+    if !has_commit(&store, commit) {
+        return Err(format!("{} has no {commit} after the fetch", store.display()));
     }
     Ok(store)
 }
@@ -266,17 +275,16 @@ impl Ctx {
             gpu_parts,
             guest_parts,
             fwprep_ref,
-            source: Mutex::new(None),
+            unpack: Mutex::new(()),
         }
     }
 
-    /// iDroid's source: `--src`, or the pinned commit unpacked once into the cache (`git archive` from an object
-    /// store, so no working copy's branch or local edits count).
     pub(crate) fn source(&self) -> Result<PathBuf> {
-        let mut held = self.source.lock().unwrap();
-        if let Some(dir) = held.as_ref() {
-            return Ok(dir.clone());
-        }
+        self.pinned_source(IDROID_COMMIT)
+    }
+
+    /// Only an explicit --src selects working files instead of the requested commit.
+    fn pinned_source(&self, commit: &str) -> Result<PathBuf> {
         let dir = match &self.src_override {
             Some(dir) => {
                 if !dir.join("CMakeLists.txt").is_file() || !dir.join("kernel").is_dir() {
@@ -288,10 +296,10 @@ impl Ctx {
                 std::path::absolute(dir).map_err(|e| e.to_string())?
             }
             None => {
-                let commit = IDROID_COMMIT;
+                let _guard = self.unpack.lock().unwrap();
                 let dir = self.cache.join("src").join(&commit[..12]);
-                if !dir.join(".oneios-complete").is_file() {
-                    let store = fetch_source(&self.root, &self.cache)?;
+                if fs::read_to_string(dir.join(".oneios-complete")).as_deref().map(str::trim).ok() != Some(commit) {
+                    let store = fetch_revision(&self.root, &self.cache, commit)?;
                     job::step(&format!("unpack iDroid {}", &commit[..12]));
                     let tmp = dir.with_extension("tmp");
                     let _ = fs::remove_dir_all(&tmp);
@@ -321,7 +329,6 @@ impl Ctx {
                 dir
             }
         };
-        *held = Some(dir.clone());
         Ok(dir)
     }
 }
@@ -830,6 +837,68 @@ fn stage_tab_s9_services(root: &Path, reims: &Path, out: &Path, raw: bool) -> Re
     fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).map_err(|e| format!("{}: {e}", record.display()))
 }
 
+fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
+    let mut raw = dir.join("gpu").is_dir();
+    let mut source = dir.join(if raw { "guest" } else { pack::IKERNEL_GUEST });
+    // A prebuilt stack predating the V54 kit can still supply the ports and GPU files.
+    // Rebuild the entire missing kit in our cache, never mix a partial kit with local files.
+    if source.join(pack::IKERNEL_APP).symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        && pack::ikernel_guest_files_in(&source)
+            .all(|(name, _)| source.join(name).symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+    {
+        let ctx =
+            Ctx::new(root, root.join("out/ikernel-cache/runtime"), jobs()?, None, vec![], V54_PARTS.to_vec(), false);
+        crate::build_ikernel_guest::build(&ctx).map_err(|e| {
+            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app` outputs)", dir.display())
+        })?;
+        source = ctx.out.join("guest");
+        raw = true;
+    }
+    let check = if raw { pack::check_ikernel_guest_destination } else { pack::check_ikernel_guest };
+    check(&source).map_err(|e| match e {
+        pack::Stop::Failed(s) | pack::Stop::Refused(s) => s,
+    })?;
+    let dest = out.join(pack::IKERNEL_GUEST);
+    // Both restaging the app and removing stale files must stay in the stage.
+    for parent in ["Applications", pack::IKERNEL_APP] {
+        let path = dest.join(parent);
+        match path.symlink_metadata() {
+            Ok(m) if m.is_dir() => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            _ => return Err(format!("{}: expected a real directory", path.display())),
+        }
+    }
+    for (name, mode) in pack::ikernel_guest_files_in(&source) {
+        let file = if raw { pack::ikernel_guest_destination(name) } else { name };
+        copy_into_place(&source.join(file), &dest.join(name), mode)?;
+        println!("build ikernel: {}", dest.join(name).display());
+    }
+    // Never let optional files from a previous stage leak into an older kit.
+    if !source.join(pack::IKERNEL_APP).is_dir() {
+        let stale = dest.join(pack::IKERNEL_APP);
+        if stale.is_dir() {
+            for (file, _) in pack::IKERNEL_APP_FILES {
+                let path = dest.join(file);
+                if let Err(e) = fs::remove_file(&path) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        return Err(format!("{}: {e}", path.display()));
+                    }
+                }
+            }
+            fs::remove_dir(&stale).map_err(|e| format!("{}: {e}", stale.display()))?;
+        }
+    }
+    if !source.join(pack::IKERNEL_ISLAND).is_file() {
+        let stale = dest.join(pack::IKERNEL_ISLAND);
+        if let Err(e) = fs::remove_file(&stale) {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(format!("{}: {e}", stale.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn stage_runtime_from_dir(root: &Path, ikernel_dir: &Path, out: &Path) -> Result<()> {
     for bin in ["ikernel", "ikernel-gpuhost"] {
         let src = ikernel_dir.join("bin").join(bin);
@@ -843,7 +912,8 @@ pub(crate) fn stage_runtime_from_dir(root: &Path, ikernel_dir: &Path, out: &Path
         stage(&src, &dest)?;
         println!("build ikernel: {}", dest.display());
     }
-    stage_gpu_stack_from_dir(root, ikernel_dir, out)
+    stage_gpu_stack_from_dir(root, ikernel_dir, out)?;
+    stage_native_guest(root, ikernel_dir, out)
 }
 
 pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
@@ -856,7 +926,7 @@ pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
         jobs()?,
         None,
         vec![GpuPart::Lib, GpuPart::Driver, GpuPart::Bundle],
-        vec![GuestPart::Netbench],
+        runtime_guest_parts(),
         false,
     );
     for bin in ["ikernel", "ikernel-gpuhost"] {
@@ -1158,6 +1228,39 @@ pub fn main(args: Args, root: &Path) -> i32 {
 }
 
 #[cfg(test)]
+pub(crate) fn write_test_guest(guest: &Path, raw: bool) {
+    for (name, id, kind, marker) in [
+        ("Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio", "dev.idroid.audio", 8, "audio"),
+        ("System/Library/MediaCapture/ISP.mediacapture", "ISP.mediacapture", 6, "camera"),
+        ("usr/libexec/idroid-dns", "idroid-dns", 2, oneios_phone::ikernel::DNS_UDP_MARKER),
+        ("usr/libexec/ikernel-gpsd", "com.apple.gpsd", 2, "com.apple.gpsd.ikernel"),
+        (pack::IKERNEL_ISLAND, "org.oneios.UltraIsland", 6, "layout"),
+        ("Applications/OneiOS.app/OneiOS", "org.oneios.ControlCenter", 2, "app"),
+    ] {
+        let path = guest.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, oneios_testkit::fixture::signed_macho(id, kind, true, marker.as_bytes()).0).unwrap();
+    }
+    let app = guest.join(pack::IKERNEL_APP);
+    fs::write(app.join("Info.plist"), include_bytes!("../../../../../userland/OneiOSApp/LinuxUIKit/Info.plist"))
+        .unwrap();
+    for (scale, size) in [(2, 120), (3, 180)] {
+        let sep = if raw { '@' } else { '-' };
+        fs::write(
+            app.join(format!("AppIcon60x60{sep}{scale}x.png")),
+            crate::build_ikernel_guest::render_oneios_icon_png(size),
+        )
+        .unwrap();
+    }
+    fs::write(
+        guest.join("Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist"),
+        "<plist><dict><key>CFBundleIdentifier</key><string>dev.idroid.audio</string>\
+        <key>CFBundleExecutable</key><string>iDroidAudio</string></dict></plist>",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1218,8 +1321,67 @@ mod tests {
         let none = std::env::temp_dir().join(format!("oneios-no-idroid-{}", std::process::id()));
         assert!(!has_commit(&none, IDROID_COMMIT));
         let stores = object_stores(Path::new("/repo"), Path::new("/repo/out/ikernel-cache"));
-        assert!(stores
-            .ends_with(&[PathBuf::from("/repo/out/ref/idroid"), PathBuf::from("/repo/out/ikernel-cache/idroid.git")]));
+        assert!(stores.ends_with(&[
+            PathBuf::from("/repo/external/ikernel-oneios"),
+            PathBuf::from("/repo/out/ref/idroid"),
+            PathBuf::from("/repo/out/ikernel-cache/idroid.git"),
+        ]));
+    }
+
+    #[test]
+    fn reference_pin_matches_the_gitlink_even_without_a_submodule_checkout() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        if !root.join(".git").exists() {
+            return; // Source archives have no index.
+        }
+        let index = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "--stage", "--", "external/ikernel-oneios"])
+            .output()
+            .unwrap();
+        assert!(index.status.success());
+        assert_eq!(
+            String::from_utf8(index.stdout).unwrap().trim(),
+            format!("160000 {IDROID_COMMIT} 0\texternal/ikernel-oneios"),
+            "update IDROID_COMMIT and the iDroid submodule pointer together"
+        );
+    }
+
+    #[test]
+    fn combined_build_archives_each_pin_from_the_submodule_without_local_edits() {
+        let root = std::env::temp_dir().join(format!("oneios-idroid-archive-{}", std::process::id()));
+        let repo = root.join("external/ikernel-oneios");
+        fs::create_dir_all(&repo).unwrap();
+        let _cleanup = job::temp(root.clone());
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--quiet", "--separate-git-dir", "../../objects.git"]);
+        let commit = |text: &str| {
+            fs::write(repo.join("version"), text).unwrap();
+            git(&["add", "--", "version"]);
+            git(&["commit", "-qm", text, "--", "version"]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let gpu = commit("gpu");
+        let reference = commit("reference");
+        fs::write(repo.join("version"), "uncommitted").unwrap();
+        let ctx = Ctx::new(&root, root.join("out"), 1, None, vec![], vec![], false);
+        for (pin, expected) in [(&reference, "reference"), (&gpu, "gpu"), (&reference, "reference")] {
+            let source = ctx.pinned_source(pin).unwrap();
+            assert_eq!(fs::read_to_string(source.join("version")).unwrap(), expected);
+        }
+        assert_eq!(fs::read_to_string(repo.join("version")).unwrap(), "uncommitted");
+        assert!(!ctx.cache.join("idroid.git").exists());
     }
 
     #[test]
@@ -1356,6 +1518,8 @@ mod tests {
         fs::write(bundle.join("Info.plist"), "<plist/>").unwrap();
         fs::write(bundle.join("wire-version-3"), b"").unwrap();
 
+        write_test_guest(&src.join("guest"), true);
+        fs::write(src.join("guest/usr/libexec/test-only"), b"extraneous").unwrap();
         stage_runtime_from_dir(&dir, &src, &dst).unwrap();
         for (rel, want_mode) in [
             ("bin/ikernel", 0o755),
@@ -1368,12 +1532,44 @@ mod tests {
             ("lib/guest/reims-graphics.bundle/reims-graphics", 0o755),
             ("lib/guest/reims-graphics.bundle/Info.plist", 0o644),
             ("lib/guest/reims-graphics.bundle/wire-version-3", 0o644),
+            ("lib/guest/ikernel/24B156/usr/libexec/idroid-dns", 0o755),
+            ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-ultra-island.dylib", 0o755),
+            ("lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist", 0o644),
             ("lib/LICENSES.ikernel-gpu.txt", 0o644),
         ] {
             let p = dst.join(rel);
             assert!(p.is_file(), "expected staged file {rel}");
             assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, want_mode, "{rel}");
         }
+
+        let kit = dst.join(pack::IKERNEL_GUEST);
+        assert_eq!(pack::files_of(&kit).unwrap().len(), 10);
+        for (name, mode) in pack::IKERNEL_APP_FILES {
+            let staged = kit.join(name);
+            assert_eq!(
+                fs::read(&staged).unwrap(),
+                fs::read(src.join("guest").join(pack::ikernel_guest_destination(name))).unwrap()
+            );
+            assert_eq!(staged.metadata().unwrap().permissions().mode() & 0o777, mode);
+        }
+        assert!(!kit.join("usr/libexec/test-only").exists());
+        // The staged layout is also a valid IKERNEL_DIR on a machine without an iOS SDK.
+        let repacked = dir.join("repacked");
+        stage_runtime_from_dir(&dir, &dst, &repacked).unwrap();
+        pack::check_ikernel_guest(&repacked.join(pack::IKERNEL_GUEST)).unwrap();
+        assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_ISLAND).is_file());
+        assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).join("OneiOS").is_file());
+        fs::remove_dir_all(src.join("guest").join(pack::IKERNEL_APP)).unwrap();
+        fs::remove_file(src.join("guest").join(pack::IKERNEL_ISLAND)).unwrap();
+        stage_runtime_from_dir(&dir, &src, &dst).unwrap();
+        assert_eq!(pack::files_of(&kit).unwrap().len(), 5);
+        assert!(!kit.join(pack::IKERNEL_ISLAND).exists());
+        assert!(!kit.join(pack::IKERNEL_APP).exists());
+        let dns = src.join("guest/usr/libexec/idroid-dns");
+        fs::remove_file(&dns).unwrap();
+        assert!(stage_runtime_from_dir(&dir, &src, &dst).unwrap_err().contains("idroid-dns"));
+        std::os::unix::fs::symlink(kit.join("usr/libexec/idroid-dns"), &dns).unwrap();
+        assert!(stage_runtime_from_dir(&dir, &src, &dst).unwrap_err().contains("idroid-dns"));
 
         // Existing stage files must never mask a partial rebuild.
         for (source, _) in gpu_files() {

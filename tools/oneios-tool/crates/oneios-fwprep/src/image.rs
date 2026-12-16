@@ -77,6 +77,8 @@ pub struct DirEntry {
 pub struct ApfsFile {
     pub id: u64,
     pub private_id: u64,
+    pub uid: u32,
+    pub gid: u32,
     pub mode: u16,
     pub bsd_flags: u32,
     pub size: u64,
@@ -676,6 +678,8 @@ impl ApfsReader {
                 found = Some(ApfsFile {
                     id: oid,
                     private_id: u64_le(val, 8)?,
+                    uid: u32_le(val, 72)?,
+                    gid: u32_le(val, 76)?,
                     mode: u16_le(val, 80)?,
                     bsd_flags: u32_le(val, 68)?,
                     size,
@@ -999,6 +1003,23 @@ impl ReadAt for ArchiveReader {
 }
 
 impl Image {
+    /// Open a staged, decrypted APFS volume. Never probe for an AEA archive, look
+    /// up its key or create a key file beside the owner's read-only input.
+    pub(crate) fn open_plain(path: &Path) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(path_err("open", path))?;
+        let meta = file.metadata().map_err(path_err("stat", path))?;
+        if !meta.is_file() {
+            return Err(errorf!("{}: expected a regular APFS image file", path.display()));
+        }
+        let mut image = Self { path: path.to_owned(), source: Arc::new(file), size: meta.len(), volume: None };
+        image.volume = Some(image.with_cached_volume()?);
+        Ok(image)
+    }
+
     pub fn reader(&self) -> Result<ApfsReader> {
         let meta = match &self.volume {
             Some(m) => m.clone(),
@@ -1505,6 +1526,22 @@ fn extract_file(
     if existing || mode & EXTRACT_MASK != 0 {
         out.set_permissions(fs::Permissions::from_mode(mode)).map_err(path_err("chmod", path))?;
     }
+    // iKernel keeps owner access for the Linux worker and reads guest mode
+    // and ownership from xattrs. Preserve the actual APFS .file metadata
+    // even though extraction grants owner access on the host.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if path.file_name().is_some_and(|name| name == ".file") {
+        use std::os::fd::AsRawFd;
+        let owner = [f.uid.to_le_bytes(), f.gid.to_le_bytes()].concat();
+        let perms = (f.mode & 0o7777).to_le_bytes();
+        for (key, value) in [(c"user.idroid.owner", owner.as_slice()), (c"user.idroid.mode", perms.as_slice())] {
+            // SAFETY: out is the open file just extracted, and the slice
+            // covers all the bytes supplied to fsetxattr.
+            if unsafe { libc::fsetxattr(out.as_raw_fd(), key.as_ptr(), value.as_ptr().cast(), value.len(), 0) } != 0 {
+                return Err(path_err("preserve APFS metadata", path)(std::io::Error::last_os_error()));
+            }
+        }
+    }
     drop(out);
     files.fetch_add(1, Ordering::Relaxed);
     Ok(())
@@ -1684,15 +1721,19 @@ mod tests {
             (k, v)
         };
 
-        // Root dir (oid 2): entries ".file" (skipped), "sub" (oid 5), "hello.txt" (oid 10), "link.txt" (hard link -> oid 10)
+        // Root dir (oid 2): System .file (oid 4), sub, hello.txt and a hard link.
         recs.push((
             ((TYPE_INODE << 60) | ROOT_DIR).to_le_bytes().to_vec(),
             make_inode_val(ROOT_DIR, 0o040755, 0, None),
         ));
-        recs.push(make_drec(ROOT_DIR, ".file", 10, DT_REG));
+        recs.push(make_drec(ROOT_DIR, ".file", 4, DT_REG));
         recs.push(make_drec(ROOT_DIR, "sub", 5, DT_DIR));
         recs.push(make_drec(ROOT_DIR, "hello.txt", 10, DT_REG));
         recs.push(make_drec(ROOT_DIR, "link.txt", 10, DT_REG));
+
+        let mut placeholder = make_inode_val(4, 0o100000, 0, None);
+        put_u32(&mut placeholder, 76, 80);
+        recs.push((((TYPE_INODE << 60) | 4).to_le_bytes().to_vec(), placeholder));
 
         // Subdir (oid 5, mode 0555): entries "sym" (oid 11), "comp.txt" (oid 12)
         recs.push((((TYPE_INODE << 60) | 5).to_le_bytes().to_vec(), make_inode_val(5, 0o040555, 0, None)));
@@ -1748,6 +1789,40 @@ mod tests {
     }
 
     #[test]
+    fn staged_v54_opens_both_plain_images_before_extracting() {
+        let _umask_lock = crate::util::testutil::lock_umask();
+        let tmp = TempDir::new();
+        let stage = tmp.path().canonicalize().unwrap();
+        let root = stage.join("root");
+        let image = stage.join("image");
+        let tree = stage.join("DeviceTree");
+        let ikernel = stage.join("ikernel");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&image).unwrap();
+        fs::write(&tree, b"short").unwrap();
+        fs::write(&ikernel, []).unwrap();
+        let raw = build_test_apfs_image();
+        fs::write(image.join("os.img"), &raw).unwrap();
+        fs::write(image.join("systemos.img"), b"AEA1").unwrap();
+        let install = || crate::install::install_v54_image(&image, &tree, &root, &ikernel);
+        assert!(install().unwrap_err().to_string().contains("systemos.img"));
+        assert!(fs::read_dir(&root).unwrap().next().is_none());
+        assert!(!image.join("systemos.img.key").exists());
+
+        // A leftover download must neither shadow the hosted set nor be removed.
+        let archive = image.join(crate::install::firmware_for(crate::install::PHONE_V54_DEVICE).unwrap().system_image);
+        fs::write(&archive, b"AEA1").unwrap();
+        fs::write(image.join("systemos.img"), &raw).unwrap();
+        assert!(install().unwrap_err().to_string().contains("registry"));
+        assert_eq!(fs::read(root.join("hello.txt")).unwrap(), b"hello world\n");
+        assert_eq!(fs::read(root.join("private/preboot/Cryptexes/OS/hello.txt")).unwrap(), b"hello world\n");
+        assert_eq!(fs::read(archive).unwrap(), b"AEA1");
+        assert_eq!(fs::read(image.join("os.img")).unwrap(), raw);
+        assert_eq!(fs::read(image.join("systemos.img")).unwrap(), raw);
+        assert_eq!(fs::read(tree).unwrap(), b"short");
+    }
+
+    #[test]
     fn test_apfs_readat_and_extract() {
         let _umask_lock = crate::util::testutil::lock_umask();
         let raw = build_test_apfs_image();
@@ -1769,25 +1844,37 @@ mod tests {
             &img,
             "",
             dest.path(),
-            ExtractOptions {
-                filter: Some(Box::new(|dir, mut entries| {
-                    if dir.is_empty() {
-                        entries.retain(|e| e.name != ".file");
-                    }
-                    entries
-                })),
-                after_write: None,
-            },
+            crate::install::install_options(dest.path(), true, ""),
             Some(&|f, b| {
                 *progress_state.lock().unwrap() = (f, b);
             }),
         )
         .unwrap();
         let (last_files, last_bytes) = *progress_state.lock().unwrap();
-        assert_eq!(last_files, 2); // hello.txt + sub/comp.txt (link.txt is a hard link)
+        assert_eq!(last_files, 3); // .file, hello.txt, sub/comp.txt (link.txt is a hard link)
         assert_eq!(last_bytes, (b"hello world\n".len() + b"compressed payload!".len()) as i64);
 
-        assert!(!dest.join(".file").exists());
+        assert_eq!(fs::metadata(dest.join(".file")).unwrap().len(), 0);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::fd::AsRawFd;
+            let file = File::open(dest.join(".file")).unwrap();
+            let mut owner = [0u32; 2];
+            let mut mode = u16::MAX;
+            // SAFETY: the live file and output buffers cover each requested size.
+            unsafe {
+                assert_eq!(
+                    libc::fgetxattr(file.as_raw_fd(), c"user.idroid.owner".as_ptr(), owner.as_mut_ptr().cast(), 8),
+                    8
+                );
+                assert_eq!(
+                    libc::fgetxattr(file.as_raw_fd(), c"user.idroid.mode".as_ptr(), (&mut mode as *mut u16).cast(), 2),
+                    2
+                );
+            }
+            assert_eq!(owner, [0, 80]);
+            assert_eq!(mode, 0);
+        }
         assert_eq!(fs::read(dest.join("hello.txt")).unwrap(), b"hello world\n");
         assert_eq!(fs::read(dest.join("link.txt")).unwrap(), b"hello world\n");
         assert_eq!(fs::read_link(dest.join("sub/sym")).unwrap(), Path::new("../hello.txt"));
@@ -1849,7 +1936,12 @@ mod tests {
         }
         assert_eq!(install_entries(true, "")(IOS_CACHE_DIR, entries.clone()), entries, "filtered the wrong volume");
         let watch = install_entries(true, IOS_CACHE_DIR);
-        assert_eq!(watch("", vec![regular(".file"), other.clone()]), vec![other.clone()], "system root");
+        assert_eq!(
+            watch("", vec![regular(".file"), other.clone()]),
+            vec![regular(".file"), other.clone()],
+            "system root"
+        );
+        assert_eq!(watch("", vec![other.clone()]), vec![other.clone()], "never invent a missing entry");
         assert_eq!(watch(IOS_CACHE_DIR, entries.clone()), vec![large, main, other], "system cache");
     }
 
@@ -1877,6 +1969,8 @@ mod tests {
             Ok(ApfsFile {
                 id,
                 private_id: id,
+                uid: 0,
+                gid: 0,
                 mode: f.mode,
                 bsd_flags: 0,
                 size: f.size,
@@ -1993,6 +2087,11 @@ mod tests {
             .map(|i| u8::from_str_radix(&MAC_CACHE_UUID[i..i + 2], 16).unwrap())
             .collect();
         main_hdr[0x58..0x58 + uuid_bytes.len()].copy_from_slice(&uuid_bytes);
+        // UUID bytes outside a dyld header must never select address-based edits.
+        write_file(dir.join(MAIN), &main_hdr, 0o600).unwrap();
+        patch_cache(&dir).unwrap();
+        check(MAC_CODE_PATCHES[0].expect[0]);
+        main_hdr[..15].copy_from_slice(b"dyld_v1  arm64e");
         write_file(dir.join(MAIN), &main_hdr, 0o600).unwrap();
         patch_cache(&dir).unwrap();
         // After patch_cache: still rebased once (not double-rebased), and now code-patched.

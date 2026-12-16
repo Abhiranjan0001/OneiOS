@@ -895,6 +895,18 @@ fn notices(
     notice.push_str(include_str!("../../../../../drivers/net/awdl/LICENSE"));
     if with_ikernel {
         notice.push_str("\nbin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later ports of tiann/iDroid.\nTheir source is in runtime/ikernel and runtime/ikernel-gpuhost in the OneiOS repository.\nSee LICENSE.ikernel for the license text.\n");
+        notice.push_str(&format!(
+            "\n{}/ contains the iDroid audio driver, camera provider and DNS bridge (GPL-3.0-or-later, LICENSE.ikernel).\n\
+             The sources are at {}/tree/{}/guest with OneiOS adaptations in tools/oneios-tool/crates/oneios-tool/src/build_ikernel_guest.rs.\n\
+             The OneiOS GPS bridge is built from userland/ikernel-gpsd (LICENSE).\n",
+            pack::IKERNEL_GUEST, crate::build_ikernel::IDROID_URL, crate::build_ikernel::IDROID_COMMIT,
+        ));
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_ISLAND).is_file() {
+            notice.push_str("The OneiOS Ultra layout helper is built from userland/ultra-island (MIT, LICENSE).\n");
+        }
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).is_dir() {
+            notice.push_str("The OneiOS companion app is built from userland/OneiOSApp/LinuxUIKit (MIT, LICENSE).\n");
+        }
         copy_file(&root.join("runtime/ikernel/LICENSE"), &stage.join("LICENSE.ikernel"))?;
         if stage.join(pack::TAB_S9_SERVICES).is_dir() {
             notice.push_str(&format!(
@@ -905,8 +917,8 @@ fn notices(
         let gpu_items = ikernel_gpu_staged_items(stage);
         if !gpu_items.is_empty() || stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
             notice.push_str(&format!(
-                "\nThe staged iKernel GPU stack ({}) is built from the pinned iDroid\ngpu/sources.lock and gpu/patches series (reims-vgpu, metal2vulkan, libadrenotools, Mesa Turnip;\ndocs/port-handoff/gpu-patches.md).",
-                gpu_items.join(", ")
+                "\nThe iKernel GPU build ({}) uses {}/tree/{}/gpu for Reims, Metal2Vulkan, libadrenotools and Mesa Turnip.\nThe ordered patch series and OneiOS adaptations are documented in docs/port-handoff/gpu-patches.md.",
+                gpu_items.join(", "), crate::build_ikernel::IDROID_URL, crate::build_ikernel::IDROID_COMMIT
             ));
             if stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
                 notice.push_str("\nDriver and library license notices are in lib/LICENSES.ikernel-gpu.txt.");
@@ -976,7 +988,8 @@ fn validate_ikernel(stage: &Path, with_ikernel: bool) -> Result<()> {
     if !stage.join("LICENSE.ikernel").is_file() {
         return fail("--with-ikernel requires LICENSE.ikernel to be staged");
     }
-    crate::build_ikernel::validate_gpu_stack(stage).map_err(Failure::new)
+    crate::build_ikernel::validate_gpu_stack(stage).map_err(Failure::new)?;
+    pack::check_ikernel_guest(&stage.join(pack::IKERNEL_GUEST)).map_err(pack_error)
 }
 
 fn elf_check(root: &Path, stage: &Path, ndk: &Ndk) -> Result<()> {
@@ -1225,6 +1238,78 @@ mod tests {
     }
 
     #[test]
+    fn ikernel_guest_requires_the_complete_matching_signed_services() {
+        use oneios_testkit::fixture::signed_macho;
+
+        let stage = std::env::temp_dir().join(format!("oneios-pkg-v54-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&stage);
+        let stage = job::temp(stage);
+        let guest = stage.path().join(pack::IKERNEL_GUEST);
+        crate::build_ikernel::write_test_guest(&guest, false);
+        pack::check(stage.path()).unwrap();
+        let rejected = |expected: &str| {
+            let err = pack::check(stage.path()).unwrap_err();
+            assert!(matches!(&err, pack::Stop::Refused(s) if s.contains(expected)), "{err:?}");
+        };
+        let app = guest.join(pack::IKERNEL_APP);
+        let icon = app.join("AppIcon60x60-2x.png");
+        let png = fs::read(&icon).unwrap();
+        fs::remove_file(&icon).unwrap();
+        rejected("AppIcon60x60-2x.png");
+        fs::write(&icon, b"AEA1test").unwrap();
+        rejected("AEA archive");
+        fs::write(&icon, fs::read(app.join("AppIcon60x60-3x.png")).unwrap()).unwrap();
+        rejected("120x120");
+        fs::write(&icon, png).unwrap();
+        let exe = app.join("OneiOS");
+        let saved = fs::read(&exe).unwrap();
+        fs::write(&exe, signed_macho("org.oneios.other", 2, true, b"app").0).unwrap();
+        rejected("signed as 'org.oneios.ControlCenter'");
+        fs::write(&exe, saved).unwrap();
+        fs::write(app.join("Info.plist"), "<plist><dict/></plist>").unwrap();
+        rejected("wrong OneiOS app identity");
+        fs::remove_dir_all(&app).unwrap();
+        pack::check(stage.path()).unwrap(); // Older kits have no companion.
+        let island = guest.join(pack::IKERNEL_ISLAND);
+        fs::write(&island, signed_macho("org.oneios.other", 6, true, b"layout").0).unwrap();
+        rejected("signed as 'org.oneios.UltraIsland'");
+        fs::write(&island, signed_macho("org.oneios.UltraIsland", 8, true, b"layout").0).unwrap();
+        rejected("filetype");
+        fs::remove_file(&island).unwrap();
+        std::os::unix::fs::symlink("missing", &island).unwrap();
+        assert!(
+            matches!(pack::check_ikernel_guest(&guest), Err(pack::Stop::Refused(s)) if s.contains("missing or invalid"))
+        );
+        fs::remove_file(&island).unwrap();
+        pack::check(stage.path()).unwrap(); // Kits from before the Ultra layout helper.
+        let extra = guest.join("usr/libexec/test-only");
+        fs::write(&extra, b"test").unwrap();
+        rejected("unexpected iKernel guest file");
+        fs::remove_file(&extra).unwrap();
+        let gpsd = guest.join("usr/libexec/ikernel-gpsd");
+        let original = fs::read(&gpsd).unwrap();
+        let marker = b"com.apple.gpsd.ikernel";
+        fs::write(&gpsd, signed_macho("com.apple.gpsd", 2, false, marker).0).unwrap();
+        rejected("not signed ad hoc");
+        fs::write(&gpsd, signed_macho("com.apple.gpsd", 2, true, b"other daemon").0).unwrap();
+        rejected("service marker");
+        fs::write(&gpsd, signed_macho("com.apple.gpsd", 6, true, marker).0).unwrap();
+        rejected("filetype");
+        fs::write(&gpsd, signed_macho("com.apple.other", 2, true, marker).0).unwrap();
+        rejected("signed as 'com.apple.gpsd'");
+        let mut arm64 = original.clone();
+        arm64[8..12].fill(0);
+        fs::write(&gpsd, arm64).unwrap();
+        rejected("arm64e");
+        fs::write(&gpsd, original).unwrap();
+        let dns = guest.join("usr/libexec/idroid-dns");
+        fs::write(&dns, signed_macho("idroid-dns", 2, true, b"old DNS listener").0).unwrap();
+        rejected("service marker");
+        fs::remove_file(dns).unwrap();
+        rejected("missing or invalid");
+    }
+
+    #[test]
     fn ikernel_gpu_stack_stages_and_passes_manifest_and_archive() {
         let dir = std::env::temp_dir().join(format!("oneios-pkg-ikernel-gpu-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1273,6 +1358,7 @@ mod tests {
         fs::write(bundle.join("Info.plist"), b"<plist/>").unwrap();
         fs::write(bundle.join("wire-version-3"), b"").unwrap();
 
+        crate::build_ikernel::write_test_guest(&ikernel_out.join("guest"), true);
         crate::build_ikernel::stage_runtime_from_dir(&root, &ikernel_out, &stage).unwrap();
         validate_binaries(&stage).unwrap();
         notices(&root, &stage, "0.0.0-dev", false, false, true).unwrap();
@@ -1300,6 +1386,13 @@ mod tests {
         assert!(has("lib/guest/reims-graphics.bundle/reims-graphics", "0755"));
         assert!(has("lib/guest/reims-graphics.bundle/Info.plist", "0644"));
         assert!(has("lib/guest/reims-graphics.bundle/wire-version-3", "0644"));
+        let required = include_str!("../../../../../scripts/release/ikernel-members.txt");
+        for (name, mode) in pack::ikernel_guest_files().chain(pack::IKERNEL_APP_FILES) {
+            let path = format!("{}/{name}", pack::IKERNEL_GUEST);
+            assert!(path.len() <= 100 && required.lines().any(|member| member == path), "{path}");
+            assert!(has(&path, &format!("{mode:04o}")), "{path}");
+        }
+        assert!(has(&format!("{}/{}", pack::IKERNEL_GUEST, pack::IKERNEL_ISLAND), "0755"));
         assert!(has("lib/LICENSES.ikernel-gpu.txt", "0644"));
         assert!(has("LICENSE.ikernel", "0644"));
         assert!(has("NOTICE", "0644"));
@@ -1311,7 +1404,11 @@ mod tests {
         assert!(notice.contains("bin/libidroid_vulkan.so"));
         assert!(notice.contains("lib/libvulkan_freedreno.so"));
         assert!(notice.contains("lib/guest/reims-graphics.bundle"));
+        assert!(notice.contains(pack::IKERNEL_GUEST));
+        assert!(notice.contains("userland/ultra-island"));
+        assert!(notice.contains("userland/OneiOSApp/LinuxUIKit"));
         assert!(notice.contains("lib/LICENSES.ikernel-gpu.txt"));
+        assert!(notice.contains(&format!("/tree/{}/gpu for Reims, Metal2Vulkan", crate::build_ikernel::IDROID_COMMIT)));
 
         let mut members = vec!["runtime.json".to_owned()];
         members.extend(walk_files(&stage).unwrap().into_iter().filter(|p| p != "runtime.json"));

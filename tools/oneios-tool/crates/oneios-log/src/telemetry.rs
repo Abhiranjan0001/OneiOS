@@ -7,7 +7,7 @@
 
 use crate::app_summary;
 use crate::parse::{self, boots, Src};
-use crate::summary::{part_of, PARTS};
+use crate::summary::{ikernel_jetsam, part_of, problem, PARTS};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -115,6 +115,9 @@ const TRACKED_SUBSYSTEMS: &[&str] = &[
 ];
 
 fn looks_like_problem(line: &str) -> bool {
+    if line.starts_with("gpu-host:") {
+        return problem(line);
+    }
     let low = line.to_ascii_lowercase();
     if low.contains("0 failed") || low.contains("0 errors") || low.contains("refused 0") {
         return false;
@@ -232,7 +235,9 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
         }
         match r.src {
             Src::Host(_) => {
-                if let Some(fps) = native_scanout(line) {
+                if ikernel_jetsam(line) {
+                    jetsam += 1;
+                } else if let Some(fps) = native_scanout(line) {
                     scanout_fps.push(FpsPoint { t: rel_t, fps });
                 } else if let Some(rest) = line.strip_prefix("display: ") {
                     if let (Some(secs), Some(flushes)) = (

@@ -8,6 +8,8 @@
 #
 #   oneios_switch.sh            the session (preflight, stop, start xnuhost)
 #   oneios_switch.sh --check    the preflight only; changes nothing
+# The first iKernel switch prepares an absent V54 root while One UI still runs.
+# --check only validates an installed root or the inputs for that preparation.
 #   oneios_switch.sh --inner    (internal) inside the session's mount namespace
 #   oneios_switch.sh --watch    (internal) the watcher that returns to One UI
 #   oneios_switch.sh --keys D TOK        (internal) Volume Up + Volume Down, from device D's events
@@ -411,15 +413,15 @@ end_of() { # <xnuhost pid>
 }
 # What the host saw of xnuhost's end, read at once by the watcher (the kernel's ring and logcat's are overwritten
 # within minutes; on 2026-11-23 neither reached back to the end by the time they were read): the kernel OOM killer's
-# and lmkd's lines that name xnuhost or its pid, xnuhost's own lines in logcat (bionic's and the allocator's fatal
+# and lmkd's lines that name xnuhost, its pid or ikernel-gpuhost, xnuhost logcat lines (bionic and allocator fatal
 # messages go there, not to its log), the host's memory pressure and memory, and the session cgroup's memory events
 # where the cgroup has the memory controller. One line each, into return.log.
 death_notes() { # <xnuhost pid>
     _say() { echo "$(date '+%F %T') watcher: after xnuhost's end: $*"; }
-    _k=$($TMO dmesg 2>/dev/null | grep -i -E "out of memory|oom-kill|oom_reaper|killed process|lowmemorykiller|xnuhost|[^0-9]$1[^0-9]" | tail -n 6 | cut -c1-300)
-    if [ -n "$_k" ]; then echo "$_k" | while IFS= read -r _l; do _say "kernel: $_l"; done; else _say "kernel: no OOM kill and no line of xnuhost or pid $1 in dmesg"; fi
-    _l=$($TMO logcat -d -b main,system,events -s lowmemorykiller killinfo 2>/dev/null | grep -E "xnuhost|[^0-9]$1[^0-9]" | tail -n 3 | cut -c1-300)
-    if [ -n "$_l" ]; then echo "$_l" | while IFS= read -r _x; do _say "lmkd: $_x"; done; else _say "lmkd: no kill of xnuhost or pid $1 in logcat"; fi
+    _k=$($TMO dmesg 2>/dev/null | grep -i -E "out of memory|oom-kill|oom_reaper|killed process|lowmemorykiller|xnuhost|ikernel-gpuhost|[^0-9]$1[^0-9]" | tail -n 6 | cut -c1-300)
+    if [ -n "$_k" ]; then echo "$_k" | while IFS= read -r _l; do _say "kernel: $_l"; done; else _say "kernel: no OOM kill and no line of ikernel-gpuhost, xnuhost or pid $1 in dmesg"; fi
+    _l=$($TMO logcat -d -b main,system,events -s lowmemorykiller killinfo 2>/dev/null | grep -E "xnuhost|ikernel-gpuhost|[^0-9]$1[^0-9]" | tail -n 3 | cut -c1-300)
+    if [ -n "$_l" ]; then echo "$_l" | while IFS= read -r _x; do _say "lmkd: $_x"; done; else _say "lmkd: no kill of ikernel-gpuhost, xnuhost or pid $1 in logcat"; fi
     _l=$($TMO logcat -d -b main,system,crash --pid="$1" 2>/dev/null | tail -n 4 | cut -c1-300)
     [ -z "$_l" ] || echo "$_l" | while IFS= read -r _x; do _say "logcat of pid $1: $_x"; done
     _m=$(awk '/^(MemAvailable|SwapTotal|SwapFree):/ { printf "%s%s %d MiB", s, $1, $2 / 1024; s = ", " }' "$P/meminfo" 2>/dev/null)
@@ -572,12 +574,24 @@ check_list() {
 #   cell cap scales from what is written here (its top: the third column of control/base/clocks).
 CLOCKS_TOP=hardware
 clocks_top_pick() { # <xnuhost to ask>
-    if [ "${ENGINE:-xnu}" = ikernel ]; then
-        CLOCKS_TOP=hardware
-        echo "CPU clock ceiling: clocks-top=hardware (engine=ikernel: uncapped CPU and GPU clocks)"
-        return 0
-    fi
+    S26_SOC_POLICY=0
     ci=$("$1" --host-info $(for f in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do [ -f "$f" ] && echo "--config $f"; done) 2>/dev/null </dev/null | grep -m1 '^host-info: ')
+    if [ "${ENGINE:-xnu}" = ikernel ]; then
+        # Keep the native default on other devices.
+        # S26 Ultra may opt into the existing One UI ceilings.
+        case "$ci" in
+            "host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui "*)
+                if [ "$(getprop ro.product.model)" = SM-S948B ]; then
+                    S26_SOC_POLICY=1
+                fi
+                ;;
+            *)
+                CLOCKS_TOP=hardware
+                echo "CPU clock ceiling: clocks-top=hardware (engine=ikernel: uncapped CPU and GPU clocks)"
+                return 0
+                ;;
+        esac
+    fi
     case "$ci" in *" clocks-top=oneui "*) CLOCKS_TOP=oneui ;; *) CLOCKS_TOP=hardware ;; esac
     echo "CPU clock ceiling: clocks-top=$CLOCKS_TOP (${ci:-no answer from xnuhost --host-info: hardware})"
 }
@@ -587,6 +601,9 @@ clock_top() { # <list of numbers>: the largest
 clocks_save() {
     out="$CTL/base/clocks"
     true > "$out"
+    if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
+        echo 1 > "$CTL/base/s26-soc-policy"
+    fi
     # Samsung's cpufreq_limit (drivers/cpufreq/cpufreq_limit.c of the SM8650 kernel): SSRM's one value for every
     # cluster, held as a freq QoS request of its own above scaling_max_freq and scaling_min_freq (so a write there
     # does not lift it: the phone, 2026-11-12, 2035200 kept); -1 releases it. First in the file: released first,
@@ -613,6 +630,14 @@ clocks_save() {
         # docs/hardware.md 7d, would otherwise hold the whole session there).
         [ "$CLOCKS_TOP" != oneui ] || [ "$mx" -ge "$hi" ] || top=$mx
         [ "$top" -ge $((hi / 100 * 60)) ] || top=$((hi / 100 * 60))
+        if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
+            case "${pol##*/}" in
+                policy0) boot_top=2112000 ;;
+                policy6) boot_top=2438400 ;;
+                *) boot_top=$top ;;
+            esac
+            [ "$top" -le "$boot_top" ] || top=$boot_top
+        fi
         echo "${pol#"$T"}/scaling_max_freq $mx $top" >> "$out"
     done
     # 2>/dev/null before the <: the shell opens the redirections in order, and a node the phone does not have
@@ -669,6 +694,57 @@ engine_pick() {
         [ -f "$STAGE/runtime/bin/ikernel" ] && [ -x "$STAGE/runtime/bin/ikernel" ] ||
             refuse "engine=ikernel (from $ENGINE_FROM): the staged runtime ${R_VERSION:-?} lacks bin/ikernel"
     fi
+}
+# OneOS consumes one PREFLIGHT REFUSED line, at most 400 characters. Preserve
+# the tool's reason and nested loader error, even if advice follows on a new
+# line. An empty refusal would be mistaken for a missing preflight answer.
+native_root_failure() { # <exit status> <step>
+    native_reason=$(printf '%s\n' "$native_result" | awk '
+        /^WARNING: linker: / { next }
+        /^oneios-tool phone ikernel: / { reason = "" }
+        { gsub(/[[:cntrl:]]/, " ") }
+        NF && length(reason) < 400 { reason = reason (reason == "" ? "" : " ") $0 }
+        END { print substr(reason, 1, 400) }')
+    refuse "${native_reason:-iKernel $2 failed (oneios-tool exit $1). Check the staged runtime.}"
+}
+# An image set that passes the hosted checks is not an extracted iKernel
+# filesystem. Check the same guest links/cache the loader will use. Keep the
+# app's status and switch --check paths read-only, including on first install.
+native_root_check() {
+    [ "$ENGINE" = ikernel ] || return 0
+    checking "Checking the iKernel guest filesystem…"
+    native_tool="$STAGE/runtime/bin/oneios-tool"
+    [ -f "$native_tool" ] && [ -x "$native_tool" ] && root_only "$native_tool" ||
+        refuse "iKernel needs the matching runtime's bin/oneios-tool"
+    native_result=$("$native_tool" phone ikernel prepare-v54 --local "$STAGE" --check </dev/null 2>&1) ||
+        native_root_failure "$?" "root check"
+    # Android's dynamic linker may warn on stderr even on success. Still
+    # require exactly one status line before allowing preparation or takeover.
+    native_result=$(printf '%s\n' "$native_result" | awk '
+        !/^WARNING: linker: / { count++; result = $0 }
+        END { if (count == 1) print result }')
+    case "$native_result" in
+        'iKernel root ready') ;;
+        'iKernel root needs preparation '*)
+            [ "${ONEIOS_NATIVE_PREPARED:-0}" != 1 ] || refuse "iKernel root is still missing after preparation"
+            checking "$native_result"
+            [ "$MODE" = session ] || return 0
+            checking "Preparing iKernel and guest services. Keep One UI running…"
+            # Stream preparation progress to switch.log. Collect stderr for
+            # the same single-line refusal as --check and retain it in full.
+            {
+                native_result=$("$native_tool" phone ikernel prepare-v54 --local "$STAGE" </dev/null 2>&1 >&3)
+                native_status=$?
+            } 3>&1
+            [ -z "$native_result" ] || printf '%s\n' "$native_result" >&2
+            [ "$native_status" = 0 ] || native_root_failure "$native_status" "preparation"
+            # Extraction can take minutes. Recheck the live session, image IDs,
+            # power, temperature and available space before taking over.
+            export ONEIOS_NATIVE_PREPARED=1
+            exec "$SH" "$SELF"
+            ;;
+        *) refuse "iKernel root check returned an unexpected result. Update the runtime" ;;
+    esac
 }
 SMODE=hosted SMODE_FROM=default
 session_mode_pick() {
@@ -986,17 +1062,18 @@ takeover_checks() { # <xnuhost to ask>
 # The Android takeover's CPU cap (--cpu-cap) uses two independent readings in tenths of a degree C. The case sensor
 # (Samsung's lrp; the board thermistor where there is none) applies the reversible cap already used by the app's
 # takeover path: 45/47/50 C, with 2 C hysteresis, at 80/65/50 % of each policy's top. The cell
-# (power_supply/battery/temp) retains its own safety thresholds: 50 C -> 80 %, 52 C -> 60 %, and 55 C -> 60 % plus
-# a return to One UI (session/return.request). A case-only level 3 never asks for a return. The stricter of the two
-# requested percentages is applied. A case level falls one step only after it is 2 C below that level for 3
-# consecutive readings; battery levels 1-2 keep that recovery rule, while battery level 3 holds until its return.
+# (power_supply/battery/temp) caps at 80 % at 50 C and 60 % at 52 C. At 55 C it requests return to One UI
+# and holds the cap until the session ends. Case levels and battery levels 1-2 recover one step after three
+# readings 2 C below the holding threshold. S26 junction caps recover independently after 24 quarter-second ticks.
 # The earlier decision not to use case temperature for the takeover CPU cap was based on hosted-session temperatures;
-# the explicit case cap here is reversible and independent from the cell-triggered safety return.
+# the explicit case cap here is reversible and independent from the cell cap.
 # The measured base S25 uses its own opt-in lrp policy (45/47 C, 80/60 %); other phones keep the existing policy.
-# Only scaling_max_freq of the policies clocks_save saved is written, never above the top clocks_tops wrote, never
-# under cpuinfo_min_freq; never scaling_min_freq, a thermal node, a GPU node or /sys/power.
+# Only scaling_max_freq of the policies clocks_save saved (and the S26 GPU max-clock nodes) is written, never above
+# the top clocks_tops wrote, never under cpuinfo_min_freq; never scaling_min_freq, a thermal node or /sys/power.
 CAP_EVERY=2
 CAP_CELL_LIMIT=550
+# soc_tick runs every 0.25 s (8 ticks per 2 s CAP_EVERY reading); require 3 full 2 s readings to step a cap up.
+SOC_RECOVER_TICKS=24
 cap_battery_level() { # <cell> <margin>, tenths of a degree: LV
     cl_b=$(($1 + $2))
     if [ $cl_b -ge $CAP_CELL_LIMIT ]; then LV=3
@@ -1016,7 +1093,131 @@ cap_pct() { # choose the stricter percentage, battery wins ties
     case "$CASE_LEVEL:$CASE_POLICY" in 0:*) CPCT=100 ;; 1:*) CPCT=80 ;; 2:s25-lrp) CPCT=60 ;; 2:*) CPCT=65 ;; *) CPCT=50 ;; esac
     PCT=$BPCT LEVEL=$BATTERY_LEVEL CAP_SOURCE=battery
     if [ "$CPCT" -lt "$PCT" ]; then PCT=$CPCT LEVEL=$CASE_LEVEL CAP_SOURCE=case; fi
+    if [ "${SOC_ON:-0}" = 1 ] && [ "${SOC_PCT:-100}" -lt "$PCT" ]; then
+        PCT=$SOC_PCT LEVEL=$SOC_LEVEL CAP_SOURCE=soc
+    fi
 }
+
+# B1: real junction sensors, not cpu-hw-trip-* threshold zones.
+soc_zones() {
+    for z in "$T"/sys/class/thermal/thermal_zone*; do
+        read -r name < "$z/type" 2>/dev/null || continue
+        printf '%s\n' "$name" |
+            grep -Eq '^(cpu|gpuss)-[0-9]+(-[0-9]+)*$' ||
+            continue
+        printf '%s\n' "$z"
+    done
+}
+
+soc_read() {
+    SOC_MAX=0 SOC_COUNT=0 SOC_HOT=unknown
+    for z in $SOC_ZONES; do
+        read -r temp < "$z/temp" 2>/dev/null || continue
+        case "$temp" in ''|*[!0-9]*) continue ;; esac
+        [ "$temp" -gt 0 ] && [ "$temp" -lt 150000 ] || continue
+        SOC_COUNT=$((SOC_COUNT + 1))
+        if [ "$temp" -gt "$SOC_MAX" ]; then
+            SOC_MAX=$temp
+            read -r SOC_HOT < "$z/type" 2>/dev/null || SOC_HOT=unknown
+        fi
+    done
+}
+
+soc_step() {
+    SOC_REASON=""
+    if [ "$SOC_COUNT" -lt 27 ]; then
+        SOC_LEVEL=3 SOC_PCT=50 SOC_REASON=sensor_unavailable SOC_LOW=0
+        return 0
+    fi
+    if [ "$SOC_MAX" -ge 85000 ]; then
+        # At the thermal limit keep the session running: cap CPU and GPU instead of returning to One UI.
+        SOC_LEVEL=3 SOC_PCT=50
+    elif [ "$SOC_MAX" -ge 78000 ]; then
+        if [ "$SOC_LEVEL" -lt 2 ]; then SOC_LEVEL=2 SOC_PCT=60; fi
+    elif [ "$SOC_MAX" -ge 70000 ]; then
+        if [ "$SOC_LEVEL" -lt 1 ]; then SOC_LEVEL=1 SOC_PCT=80; fi
+    fi
+    # Step one level back up after the junction stays 2 C below the threshold that holds it for 3 full readings
+    # (83 C releases 50 %, 76 C releases 60 %, 68 C releases 80 %). Any hotter sample breaks the cool streak.
+    case "$SOC_LEVEL" in
+        3) soc_release=83000 ;;
+        2) soc_release=76000 ;;
+        1) soc_release=68000 ;;
+        *) soc_release=0 ;;
+    esac
+    if [ "$SOC_LEVEL" -gt 0 ] && [ "$SOC_MAX" -le "$soc_release" ]; then
+        SOC_LOW=$((SOC_LOW + 1))
+        if [ "$SOC_LOW" -ge "$SOC_RECOVER_TICKS" ]; then
+            SOC_LEVEL=$((SOC_LEVEL - 1))
+            case "$SOC_LEVEL" in
+                0) SOC_PCT=100 ;;
+                1) SOC_PCT=80 ;;
+                2) SOC_PCT=60 ;;
+            esac
+            SOC_LOW=0
+        fi
+    else
+        SOC_LOW=0
+    fi
+}
+
+
+gpu_freq_pick() { # <node> <want>: the highest available clock <= want, else the lowest
+    case "$1" in
+        /sys/kernel/gpu/gpu_max_clock) f="$T/sys/kernel/gpu/gpu_freq_table" ;;
+        /sys/class/kgsl/kgsl-3d0/max_gpuclk) f="$T/sys/class/kgsl/kgsl-3d0/gpu_available_frequencies" ;;
+        *) return 1 ;;
+    esac
+    awk -v want="$2" '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) {
+        v = $i + 0
+        if (v <= want && (pick == 0 || v > pick)) pick = v
+        if (lo == 0 || v < lo) lo = v
+    } } END { if (pick) print pick; else if (lo) print lo }' "$f" 2>/dev/null
+}
+
+soc_gpu_write() { # cap the S26 GPU clock nodes to SOC_PCT% of their saved top
+    # Both vendor and KGSL limits must be saved for return. Never write an unsaved node.
+    out="" gpu_ok=1
+    for node in /sys/kernel/gpu/gpu_max_clock /sys/class/kgsl/kgsl-3d0/max_gpuclk; do
+        top=$(awk -v n="$node" '$1 == n { print $3; exit }' "$CTL/base/clocks")
+        case "$top" in ''|*[!0-9]*) gpu_ok=0; out="$out $node:unsaved"; continue ;; esac
+        want=$(gpu_freq_pick "$node" "$((top * SOC_PCT / 100))")
+        case "$want" in ''|*[!0-9]*) gpu_ok=0; out="$out $node:no-opp"; continue ;; esac
+        if [ "$want" -le 0 ] || [ "$want" -gt "$top" ]; then
+            gpu_ok=0; out="$out $node:invalid-opp"; continue
+        fi
+        read -r st < "$CTL/state" 2>/dev/null || st=""
+        case "$st" in starting|running) ;; *) return 1 ;; esac
+        [ ! -e "$CTL/cpu-cap.off" ] || return 1
+        if echo "$want" 2>/dev/null > "$T$node"; then
+            read -r got < "$T$node" 2>/dev/null || got="?"
+            out="$out $node=$got"
+            case "$got" in ''|*[!0-9]*) gpu_ok=0 ;;
+                *) [ "$got" -gt 0 ] && [ "$got" -le "$want" ] || gpu_ok=0 ;;
+            esac
+        else
+            gpu_ok=0; out="$out $node:not-written"
+        fi
+    done
+    csay "S26_SOC_GPU: $SOC_PCT% of top:$out"
+    [ "$gpu_ok" = 1 ]
+}
+
+soc_verify_boot_clocks() {
+    for p in 0 6; do
+        node="/sys/devices/system/cpu/cpufreq/policy$p/scaling_max_freq"
+        case "$p" in
+            0) limit=2112000 ;;
+            6) limit=2438400 ;;
+        esac
+        want=$(awk -v n="$node" '$1 == n { print $3; exit }' "$CTL/base/clocks")
+        read -r got < "$T$node" 2>/dev/null || return 1
+        case "$want:$got" in *[!0-9:]*|:*|*:) return 1 ;; esac
+        [ "$want" -gt 0 ] && [ "$got" -gt 0 ] || return 1
+        [ "$want" -le "$limit" ] && [ "$got" -le "$want" ] || return 1
+    done
+}
+
 deg() { echo "$(($1 / 10)).$(($1 % 10)) C"; }
 tdeg() { case "${1#-}" in ''|*[!0-9]*) echo "?" ;; *) deg "$1" ;; esac; } # a reading that may be missing
 pol_name() { pn=${1#/sys/devices/system/cpu/cpufreq/}; echo "${pn%/scaling_max_freq}"; }
@@ -1117,6 +1318,19 @@ case "$MODE" in
         mkdir -p "$CTL/base"
         if [ "$MODE" = --clocks-save ]; then clocks_save; else clocks_tops; fi
         exit 0 ;;
+    --clocks-pick)
+        # The tests' way in (test-cpu-cap.sh, against a fake phone): the clock policy pick alone.
+        [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        ENGINE=${ONEIOS_TEST_ENGINE:-ikernel}
+        clocks_top_pick "${ONEIOS_TEST_XNUHOST:-$T/none}"
+        echo "S26_SOC_POLICY=${S26_SOC_POLICY:-0}"
+        exit 0 ;;
+    --s26-verify-clocks)
+        # The tests' way in (test-cpu-cap.sh, against a fake sysfs): the S26 boot ceiling readback alone.
+        [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        soc_verify_boot_clocks || exit 1
+        echo "S26_SOC_BOOT_CLOCKS=VERIFIED"
+        exit 0 ;;
     --usb-save)
         # The tests' way in (against a fake phone): the step the session takes at its baseline.
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
@@ -1129,6 +1343,7 @@ case "$MODE" in
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
         session_mode_pick
         [ "$SMODE" = hosted ] || takeover_checks "${ONEIOS_TEST_XNUHOST:-$T/none}"
+        native_root_check
         echo "MODE OK $SMODE"
         exit 0 ;;
     --cpu-cap)
@@ -1172,7 +1387,6 @@ case "$MODE" in
             if [ "$LV" -gt "$BATTERY_LEVEL" ]; then
                 BATTERY_LEVEL=$LV CELL_LOW=0
             elif [ "$LV" -lt "$BATTERY_LEVEL" ] && [ "$BATTERY_LEVEL" -lt 3 ]; then
-                # Preserve the battery cap's existing 2 C / 3-sample cool-down hysteresis.
                 cap_battery_level "$CELL" 20
                 if [ "$LV" -lt "$BATTERY_LEVEL" ]; then CELL_LOW=$((CELL_LOW + 1)); else CELL_LOW=0; fi
                 if [ "$CELL_LOW" -ge 3 ]; then BATTERY_LEVEL=$((BATTERY_LEVEL - 1)) CELL_LOW=0; fi
@@ -1212,6 +1426,52 @@ case "$MODE" in
             done
             echo "$LEVEL" 2>/dev/null > "$CTL/cpu-cap.level"
             csay "level $LEVEL ($PCT % of each policy's top; stricter cap from $CAP_SOURCE, battery level $BATTERY_LEVEL, case level $CASE_LEVEL): case $(tdeg "$CASE") ($CASE_N), cell $(tdeg "$CELL"):$out"
+            return 0
+        }
+        GPU_APPLIED=unknown GPU_FAILURES=0
+        SOC_ON=0 SOC_PCT=100 SOC_LEVEL=0 SOC_ASKED=0 SOC_LOW=0
+        if [ -s "$CTL/base/s26-soc-policy" ]; then
+            SOC_ON=1
+            SOC_ZONES=$(soc_zones)
+        fi
+        soc_tick() {
+            [ "$SOC_ON" = 1 ] || return 0
+
+            read -r st < "$CTL/state" 2>/dev/null || st=""
+            case "$st" in starting|running) ;; *) return 1 ;; esac
+            [ ! -e "$CTL/cpu-cap.off" ] || return 1
+
+            old_soc_pct=$SOC_PCT
+            soc_read
+            soc_step
+
+            if [ "$SOC_PCT" != "$old_soc_pct" ]; then
+                csay "S26_SOC: $SOC_MAX mC ($SOC_HOT), cap=$SOC_PCT%"
+                cap_write || return 1
+            fi
+            # Retry on subsequent monitor ticks even when the temperature stays in the same band.
+            if [ "$GPU_APPLIED" != "$SOC_PCT" ]; then
+                if soc_gpu_write; then
+                    GPU_APPLIED=$SOC_PCT GPU_FAILURES=0
+                else
+                    GPU_APPLIED=unknown
+                    GPU_FAILURES=$((GPU_FAILURES + 1))
+                    [ "$GPU_FAILURES" -ge 3 ] || return 0
+                    [ -e "$SESSION/return.request" ] ||
+                        echo "S26_SOC: GPU cap verification failed at $SOC_PCT%" > "$SESSION/return.request"
+                    csay "S26_SOC: GPU cap verification failed after three attempts, requesting return"
+                    return 1
+                fi
+            fi
+
+            if [ -n "$SOC_REASON" ] && [ "$SOC_ASKED" = 0 ]; then
+                SOC_ASKED=1
+                csay "S26_SOC: $SOC_REASON $SOC_MAX mC ($SOC_HOT), cap=$SOC_PCT%"
+            fi
+            if [ ! -e "$CTL/cpu-cap.soc-ready" ]; then
+                echo 1 > "$CTL/cpu-cap.soc-ready"
+                csay "S26_SOC_READY: $SOC_COUNT sensors, $SOC_MAX mC"
+            fi
             return 0
         }
         LEVEL=0 PCT=100 CAP_SOURCE=none BATTERY_LEVEL=0 CASE_LEVEL=0
@@ -1254,7 +1514,16 @@ case "$MODE" in
             t=$((t + CAP_EVERY))
             cap_pct
             [ "$PCT" = 100 ] || [ $((t % 60)) -ne 0 ] || csay "level $LEVEL: case $(tdeg "$CASE"), cell $(tdeg "$CELL")"
-            sleep $CAP_EVERY
+            if [ "$SOC_ON" = 1 ]; then
+                j=0
+                while [ "$j" -lt 8 ]; do
+                    soc_tick || exit 0
+                    sleep 0.25
+                    j=$((j + 1))
+                done
+            else
+                sleep $CAP_EVERY
+            fi
         done ;;
     --usb-watch)
         # The session's USB watcher, started once One UI's framework is stopped
@@ -2035,6 +2304,8 @@ esac
 # switch leaves One UI exactly as it was.
 if [ -n "$T" ]; then
     stage_checks
+    engine_pick
+    [ "$MODE" != --check ] || native_root_check
     echo "TEST ROOT: stage checks passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image $I_VERSION $I_BUILD format $I_FORMAT); nothing was started"
     exit 0
 fi
@@ -2188,6 +2459,7 @@ session_mode_pick
 [ "$SMODE" = hosted ] || takeover_checks "$X"
 # The CPU clock ceiling (clocks-top=, "ONE UI'S CLOCK CAPS" above): the staged xnuhost's answer, in both modes.
 clocks_top_pick "$X"
+native_root_check
 
 # Keep --check read-only. For a real switch publish the guest DNS job only
 # after the runtime hashes, profile, offline root and free space have passed.
@@ -2389,6 +2661,13 @@ kill -9 $(pidof zygote64) $(pidof zygote) 2>/dev/null
 rmdir "$CTL/stop.lock" 2>/dev/null
 # system_server is gone, so nothing of One UI writes the clock caps any more.
 clocks_tops
+if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
+    if [ ! -s "$CTL/base/s26-soc-policy" ] || ! soc_verify_boot_clocks; then
+        echo "S26_SOC: boot ceiling verification failed" > "$SESSION/return.request"
+        end_for_return "S26 SOC boot clock verification"
+    fi
+    echo "S26_SOC_BOOT_CLOCKS=VERIFIED"
+fi
 # The Android takeover's CPU cap: case 45/47/50 C, battery 50/52/55 C; only battery level 3 asks for return.
 # Not a condition of the session: without it the session runs as a hosted one does (the kernel's trips, xnuhost's
 # thermal step); the return writes One UI's clocks back either way.
@@ -2399,6 +2678,20 @@ if [ "$SMODE" = takeover ]; then
     while [ $n -lt 10 ] && [ ! -s "$CTL/cpu-cap.pid" ]; do sleep 0.2; n=$((n + 1)); done
     if [ -s "$CTL/cpu-cap.pid" ]; then echo "CPU cap (Android takeover): pid $(cat "$CTL/cpu-cap.pid"), log $CTL/cpu-cap.log"
     else echo "CPU cap (Android takeover): did not start within 2 s (log $CTL/cpu-cap.log): the session goes on without it"; fi
+    if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
+        n=0
+        while [ "$n" -lt 15 ] && [ ! -s "$CTL/cpu-cap.soc-ready" ]; do
+            return_asked && end_for_return "S26 SOC monitor initialization"
+            sleep 0.2
+            n=$((n + 1))
+        done
+        if [ ! -s "$CTL/cpu-cap.soc-ready" ]; then
+            echo "S26_SOC: monitor not ready" > "$SESSION/return.request"
+            end_for_return "S26 SOC monitor initialization"
+        fi
+        return_asked && end_for_return "S26 SOC monitor initialization"
+        echo "S26_SOC_MONITOR=READY"
+    fi
     # Its stops (takeover_stops): recorded in control/base/stopped before each, so the stop loop below keeps them
     # stopped and every return starts them again; before xnuhost, so that ram=auto gives the guest what they held.
     takeover_stops

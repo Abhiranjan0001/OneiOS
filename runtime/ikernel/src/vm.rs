@@ -65,6 +65,11 @@ const MREMAP_FIXED: c_int = 2;
 const kPages: u64 = (kGuestHi - kGuestLo) / kPage;
 const kWords: usize = (kPages / 64) as usize;
 static g_bits: Global<[u64; kWords]> = Global::new([0; kWords]); // 1 = used
+
+// Only the bitmap writer updates this count. Mach queries avoid walking the bitmap.
+static g_mapped_pages: AtomicU64 = AtomicU64::new(0);
+// Match xnuhost's ram-session-reserve default when launched by an older runtime.
+static RETURN_RESERVE: AtomicU64 = AtomicU64::new(1792 << 20);
 static g_lock: AtomicBool = AtomicBool::new(false);
 static g_alloc_cur: AtomicU64 = AtomicU64::new(0); // next-fit page cursor for kAllocHint
 static g_heap_cur: AtomicU64 = AtomicU64::new(0); // next-fit page cursor for kHeapRangeLo
@@ -142,7 +147,9 @@ fn any_used(lo_addr: u64, hi_addr: u64) -> bool {
 struct Guard;
 impl Guard {
     fn new() -> Self {
-        while g_lock.swap(true, Ordering::Acquire) {}
+        while g_lock.swap(true, Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
         Guard
     }
 }
@@ -188,50 +195,54 @@ fn first_used_in_range(p: u64, n: u64) -> u64 {
 }
 
 #[inline]
-fn set_word(word: &mut u64, mask: u64, v: bool) {
-    // Only written when it changes, so untouched bitmap pages stay shared with the parent after fork.
-    if v {
-        if (*word & mask) != mask {
-            *word |= mask;
-        }
-    } else if (*word & mask) != 0 {
-        *word &= !mask;
-    }
+pub fn mapped_bytes() -> u64 {
+    g_mapped_pages.load(Ordering::Relaxed) * kPage
 }
 
-fn set_range_bits(p: u64, n: u64, v: bool) {
+pub fn return_reserve() -> u64 {
+    RETURN_RESERVE.load(Ordering::Relaxed)
+}
+
+fn set_range(p: u64, n: u64, v: bool) {
     if n == 0 {
         return;
     }
     let b = bits();
+    let mut changed = 0u64;
+    let mut apply = |i: usize, mask: u64| {
+        let old = b[i];
+        let new = if v { old | mask } else { old & !mask };
+        if old != new {
+            // Leave untouched bitmap pages shared across forks. The word-aligned
+            // commpage nesting reservation does not count as guest memory.
+            b[i] = new;
+            let addr = kGuestLo + i as u64 * 64 * kPage;
+            if !(kNestingStart..kNestingEnd).contains(&addr) {
+                changed += (old ^ new).count_ones() as u64;
+            }
+        }
+    };
     let end = p + n;
     let mut w = (p >> 6) as usize;
     let w_end = (end >> 6) as usize;
     if w == w_end {
-        let mask = ((1u64 << (end - p)) - 1) << (p & 63);
-        set_word(&mut b[w], mask, v);
-        return;
-    }
-    if (p & 63) != 0 {
-        let mask = !0u64 << (p & 63);
-        set_word(&mut b[w], mask, v);
-        w += 1;
-    }
-    let fill = if v { !0u64 } else { 0u64 };
-    while w < w_end {
-        if b[w] != fill {
-            b[w] = fill;
+        apply(w, ((1u64 << n) - 1) << (p & 63));
+    } else {
+        if p & 63 != 0 {
+            apply(w, !0u64 << (p & 63));
+            w += 1;
         }
-        w += 1;
+        for i in w..w_end {
+            apply(i, !0);
+        }
+        if end & 63 != 0 {
+            apply(w_end, (1u64 << (end & 63)) - 1);
+        }
     }
-    if (end & 63) != 0 {
-        let mask = (1u64 << (end & 63)) - 1;
-        set_word(&mut b[w_end], mask, v);
+    if changed != 0 {
+        let used = g_mapped_pages.load(Ordering::Relaxed);
+        g_mapped_pages.store(if v { used + changed } else { used.saturating_sub(changed) }, Ordering::Relaxed);
     }
-}
-
-fn set_range(p: u64, n: u64, v: bool) {
-    set_range_bits(p, n, v);
 }
 
 /// Clears allocator bits in [lo, hi) while leaving [kNestingStart, kNestingEnd) marked used,
@@ -268,6 +279,9 @@ fn mremap_fixed(old: *mut c_void, old_len: usize, new_len: usize, flags: c_int, 
 
 /// Reserves the whole range PROT_NONE. Called once, before anything else maps.
 pub fn reserve_all() {
+    if let Some(bytes) = std::env::var("ONEIOS_RETURN_RESERVE_BYTES").ok().and_then(|s| s.parse().ok()) {
+        RETURN_RESERVE.store(bytes, Ordering::Relaxed);
+    }
     // SAFETY: reserves the fixed guest range; MAP_FIXED_NOREPLACE never replaces a host mapping.
     let r = unsafe {
         libc::mmap(
@@ -393,17 +407,23 @@ pub fn is_free(addr: u64, len: u64) -> bool {
 /// used and returns it; 0 if none. align is a power of two >= kPage. (C++ defaults: hint
 /// kAllocHint, align kPage.)
 pub fn allocate(len: u64, hint: u64, align: u64) -> u64 {
-    let n = round_up(len) / kPage;
-    if n == 0 {
+    allocate_in(len, hint, align, kGuestLo, kGuestHi)
+}
+
+fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64) -> u64 {
+    let align = align.max(kPage);
+    if len == 0 || len > hi - lo || !align.is_power_of_two() || align >= hi {
         return 0;
     }
+    let n = round_up(len) / kPage;
     let step = align / kPage;
     let _g = Guard::new();
-    let align_up = |p: u64| if step == 1 { p } else { p.div_ceil(step) * step };
+    // Align absolute guest pages, not offsets from the 4 GiB bitmap base.
+    let align_up = |p: u64| ((p + kGuestLo / kPage + step - 1) & !(step - 1)) - kGuestLo / kPage;
     let search = |from: u64, to: u64| -> u64 {
-        let b = bits();
         let mut p = align_up(from);
         while p + n <= to {
+            let b = bits();
             let w = (p >> 6) as usize;
             let bit = p & 63;
             let rem = b[w] >> bit;
@@ -429,8 +449,9 @@ pub fn allocate(len: u64, hint: u64, align: u64) -> u64 {
         }
         u64::MAX
     };
-    let h = if hint < kGuestLo { 0 } else { (round_down(hint) - kGuestLo) / kPage };
-    let top = kPages;
+    let h = (hint.clamp(lo, hi) - kGuestLo) / kPage;
+    let bottom = (lo - kGuestLo) / kPage;
+    let top = (hi - kGuestLo) / kPage;
     let cur: Option<&AtomicU64> = if hint == kAllocHint {
         Some(&g_alloc_cur)
     } else if hint == kHeapRangeLo {
@@ -441,9 +462,9 @@ pub fn allocate(len: u64, hint: u64, align: u64) -> u64 {
     // Keep default-range allocations in [kAllocHint, kDefaultRangeEnd) before spilling above,
     // and heap-range allocations in [kHeapRangeLo, kHeapRangeHi) before spilling.
     let pref_hi = if hint == kAllocHint {
-        (kDefaultRangeEnd - kGuestLo) / kPage
+        (kDefaultRangeEnd.min(hi) - kGuestLo) / kPage
     } else if hint == kHeapRangeLo {
-        (kHeapRangeHi - kGuestLo) / kPage
+        (kHeapRangeHi.min(hi) - kGuestLo) / kPage
     } else {
         top
     };
@@ -461,8 +482,8 @@ pub fn allocate(len: u64, hint: u64, align: u64) -> u64 {
     if r == u64::MAX && pref_hi < top {
         r = search(pref_hi, top);
     }
-    if r == u64::MAX && h != 0 {
-        r = search(0, if h + n < top { h + n } else { top });
+    if r == u64::MAX && h > bottom {
+        r = search(bottom, (h + n).min(top));
     }
     if r == u64::MAX {
         return 0;
@@ -493,14 +514,17 @@ pub fn is_heap_tag(tag: u32) -> bool {
 /// mach_vm_allocate / mach_vm_map of anonymous memory. *addr in/out; flags are VM_FLAGS_*
 /// (ANYWHERE 0x1, PURGABLE 0x2, OVERWRITE 0x4000); mask is the alignment mask. Returns a kern_return_t.
 pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int) -> c_int {
+    if size == 0 || size > u64::MAX - (kPage - 1) {
+        return 4;
+    } // KERN_INVALID_ARGUMENT
     let len = round_up(size);
-    if len == 0 {
-        return 4; // KERN_INVALID_ARGUMENT
-    }
     let mut addr = *addr_io;
-    let mut align = kPage;
-    if mask >= kPage {
-        align = mask + 1;
+    // Bits above the guest address space are already zero. A sparse mask
+    // requires alignment beyond its highest in-range bit.
+    let effective = mask & (kGuestHi.next_power_of_two() - 1);
+    let align = (effective + 1).next_power_of_two().max(kPage);
+    if align >= kGuestHi {
+        return 3;
     }
     if (flags & 1) != 0 {
         // VM_FLAGS_ANYWHERE
@@ -514,12 +538,9 @@ pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int
         } else {
             kAllocHint
         };
-        addr = allocate(len, hint, align);
-        if addr != 0 && (addr < lo || addr + len > hi) {
-            // spilled out of its range
-            mark(addr, len, false);
-            addr = 0;
-        }
+        // Search below the hint before reporting a full range. A global
+        // allocation can spill above hi despite a suitable aligned hole below.
+        addr = allocate_in(len, hint, align, lo, hi);
         if addr == 0 {
             return 3; // KERN_NO_SPACE
         }
@@ -546,9 +567,14 @@ pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int
         )
     };
     if m == libc::MAP_FAILED {
+        if flags & 1 != 0 {
+            mark(addr, len, false);
+        }
         return 3;
     }
-    mark(addr, len, true);
+    if flags & 1 == 0 {
+        mark(addr, len, true);
+    }
     if flags & VM_FLAGS_PURGABLE != 0 {
         // VM_FLAGS_PURGABLE belongs to this allocation, not to an arbitrary
         // memory-entry request that might later mention the same address.
@@ -560,14 +586,14 @@ pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int
 }
 
 pub fn protect(a: u64, size: u64, prot: c_int) -> c_int {
-    let addr = round_down(a);
-    let len = round_up(a.wrapping_add(size).wrapping_sub(addr));
-    if len == 0 {
+    if size == 0 {
         return 0;
     }
-    if !range_in_guest(addr, len) {
+    if !range_in_guest(a, size) {
         return 1;
     }
+    let addr = round_down(a);
+    let len = round_up(a + size) - addr;
     if (prot & libc::PROT_WRITE) != 0 {
         note_ro_cache_write(addr, len);
     }
@@ -581,10 +607,9 @@ pub fn protect(a: u64, size: u64, prot: c_int) -> c_int {
 }
 
 pub fn deallocate(a: u64, size: u64) -> c_int {
-    let addr = round_down(a);
-    let len = round_up(a.wrapping_add(size).wrapping_sub(addr));
-    if len != 0 && range_in_guest(addr, len) {
-        release(addr, len);
+    if size != 0 && range_in_guest(a, size) {
+        let addr = round_down(a);
+        release(addr, round_up(a + size) - addr);
     }
     0
 }
@@ -752,6 +777,76 @@ pub fn write_held(addr: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allocation_alignment_rollback_and_empty_ranges() {
+        // Isolate the process-wide address space limit, allocator and fixed mappings.
+        const CHILD: &str = "ONEIOS_TEST_VM_RANGES";
+        if std::env::var_os(CHILD).is_none() {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "vm::tests::allocation_alignment_rollback_and_empty_ranges"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
+        let mut addr = 0;
+        assert_eq!(map_anon(&mut addr, kPage, u64::MAX, 1, 3), 3);
+        assert_eq!(map_anon(&mut addr, u64::MAX, 0, 1, 3), 4);
+        assert_eq!(allocate(kPage, 0, 3 * kPage), 0);
+        assert_eq!(allocate(u64::MAX, 0, kPage), 0);
+        let aligned = allocate(kPage, kAllocHint, 8 << 30);
+        assert_ne!(aligned, 0);
+        assert_eq!(aligned % (8 << 30), 0);
+        mark(aligned, kPage, false);
+        let wrapped = allocate_in(kPage, kAllocHint, 8 << 30, kGuestLo, kDefaultRangeEnd);
+        assert_eq!(wrapped, 8 << 30);
+        assert_eq!(allocate_in(kPage, kAllocHint, 8 << 30, kGuestLo, kDefaultRangeEnd), 0);
+        mark(wrapped, kPage, false);
+        let first = allocate(kPage, u64::MAX, 0);
+        assert_eq!(first, kGuestLo);
+        mark(first, kPage, false);
+        mark(kNestingStart, kNestingEnd - kNestingStart, true);
+        mark(first + kPage, 130 * kPage, true);
+        mark(first + kPage, 130 * kPage, true);
+        assert_eq!(mapped_bytes(), 130 * kPage);
+        mark(first, 131 * kPage, false);
+        assert_eq!(mapped_bytes(), 0);
+
+        // SAFETY: lower only this child's soft limit and restore it before checking the result.
+        unsafe {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            assert_eq!(libc::getrlimit(libc::RLIMIT_AS, &mut limit), 0);
+            let tight = libc::rlimit { rlim_cur: 1 << 20, ..limit };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_AS, &tight), 0);
+            let result = map_anon(&mut addr, kPage, 0, 1, 3);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_AS, &limit), 0);
+            assert_eq!((result, addr, mapped_bytes()), (3, 0, 0));
+            assert!(is_free(kAllocHint, kPage));
+
+            // Own this address before the guest replaces it with MAP_FIXED.
+            let p = libc::mmap(kAllocHint as *mut _, kPage as usize, 3, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+            assert_eq!(p as u64, kAllocHint);
+            assert_eq!(map_anon(&mut addr, kPage, (1 << 63) | kPage, 1, 3), 0);
+            assert_eq!(addr, kAllocHint);
+            p.cast::<u8>().write(42);
+            assert_eq!(protect(addr + 4, 0, libc::PROT_NONE), 0);
+            assert_eq!(protect(addr + 4, u64::MAX, libc::PROT_NONE), 1);
+            assert_eq!(deallocate(addr + 4, 0), 0);
+            assert_eq!(deallocate(addr + 4, u64::MAX), 0);
+            assert_eq!(mapped_bytes(), kPage);
+            assert_eq!(p.cast::<u8>().read_volatile(), 42);
+            assert_eq!(deallocate(addr, kPage), 0);
+            assert_eq!(mapped_bytes(), 0);
+            assert_eq!(libc::munmap(p, kPage as usize), 0);
+        }
+    }
 
     #[test]
     fn heap_tags() {

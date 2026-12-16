@@ -31,6 +31,21 @@ static Method checkedMethod(Class cls, SEL selector, const char *result, const c
     return method;
 }
 
+/* Only install if each argument and result used by the grid adapter still
+ * matches. A change to the return convention for either struct is fatal. */
+static BOOL homeGridMethods(Class list, Class metrics)
+{
+    return checkedMethod(list, sel_registerName("iconLocation"), @encode(id), NULL) &&
+        checkedMethod(list, sel_registerName("layoutMetrics"), @encode(id), NULL) &&
+        checkedMethod(metrics, sel_registerName("columns"), @encode(NSUInteger), NULL) &&
+        checkedMethod(metrics, sel_registerName("rows"), @encode(NSUInteger), NULL) &&
+        checkedMethod(metrics, sel_registerName("iconSize"), @encode(CGSize), NULL) &&
+        checkedMethod(metrics, sel_registerName("iconSpacing"), @encode(CGSize), NULL) &&
+        checkedMethod(metrics, sel_registerName("setIconSpacing:"), @encode(void), @encode(CGSize)) &&
+        checkedMethod(metrics, sel_registerName("iconInsets"), @encode(UIEdgeInsets), NULL) &&
+        checkedMethod(metrics, sel_registerName("setIconInsets:"), @encode(void), @encode(UIEdgeInsets));
+}
+
 /* On 24B156 the regular and super-high-level sensor covers belong to the same
  * controller. They need not share a window or have a primary container. */
 typedef struct {
@@ -135,6 +150,13 @@ static BOOL islandNeedsStock(OneiOSIslandContent content, BOOL hasElement, BOOL 
 {
     return content == IslandIndicator || (content == IslandActivity && !hideActive) ||
         (content == IslandUnknown && hasElement);
+}
+
+// The sensor covers already draw the compact silhouette. Keep the empty
+// content container at the bounds and center that SpringBoard validates.
+static BOOL islandCoverOwnsIdleShape(OneiOSIslandContent content, BOOL curtain, BOOL compactCover)
+{
+    return !curtain && compactCover && content == IslandIdle;
 }
 
 /* 24B156 reads the model alpha back after a transition. Clamping it to zero in

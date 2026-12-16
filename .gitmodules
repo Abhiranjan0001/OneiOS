@@ -5,5 +5,4 @@
 
 [submodule "external/ikernel-oneios"]
 	path = external/ikernel-oneios
-	url = https://github.com/akshaynexus/ikernel-oneios.git
-	update = none
+	url = https://github.com/tiann/iDroid.git

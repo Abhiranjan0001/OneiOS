@@ -2,7 +2,7 @@
 //! Port of kernel/commpage.cpp and kernel/commpage.h from iDroid commit 2340844.
 
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::ffi::{CStr, CString};
 use std::io::Read;
 use std::sync::OnceLock;
@@ -114,8 +114,13 @@ pub fn absolute_time() -> u64 {
 }
 
 fn guest_ticks(elapsed: u64, host_frequency: u64) -> u64 {
-    if host_frequency == kFrequency {
-        return elapsed;
+    // Reduce common counter ratios before multiplying. Keep the fractional
+    // ticks and the same modulo-2^64 result even after a counter wrap.
+    match host_frequency {
+        kFrequency => return elapsed,
+        19_200_000 => return elapsed.wrapping_add(elapsed >> 2),
+        38_400_000 => return (elapsed >> 3) * 5 + (((elapsed & 7) * 5) >> 3),
+        _ => {}
     }
     (elapsed / host_frequency)
         .wrapping_mul(kFrequency)
@@ -195,26 +200,80 @@ pub fn boot_session_uuid() -> &'static CStr {
     &session().uuid
 }
 
+// dispatch_once promotes a completed token after four quiescent steps. Keep
+// the pace in a second, host-only page so forks share the same rate limit.
+const QUIESCENT: usize = 0x180;
+static SHARED: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+thread_local! {
+    static SAMPLE: core::cell::Cell<u8> = const { core::cell::Cell::new(0) };
+}
+
+fn advance(counter: &AtomicU64, pace: &AtomicU64, now: u64, hz: u64, published: impl FnOnce() -> u64) {
+    let last = pace.load(Ordering::Acquire);
+    // A stopped publisher gets a second to finish. Normally leave 4 ms
+    // between visible steps. A delayed clock sample must not move time back.
+    let wait = if last & 1 == 0 { hz / 250 } else { hz };
+    if (now.wrapping_sub(last & !1) as i64) < wait as i64 {
+        return;
+    }
+    let value = counter.load(Ordering::Relaxed);
+    let claim = now | 1;
+    if pace.compare_exchange(last, claim, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        let _ = counter.compare_exchange(value, value.wrapping_add(1), Ordering::SeqCst, Ordering::Relaxed);
+        let _ = pace.compare_exchange(claim, published() & !1, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn quiescent_tick() {
+    if SAMPLE.with(|s| {
+        s.set(s.get().wrapping_add(1));
+        s.get() & 15 != 0
+    }) {
+        return;
+    }
+    let base = SHARED.load(Ordering::Acquire);
+    if !base.is_null() {
+        // SAFETY: install keeps this alias mapped at the same address across exec.
+        let (counter, pace) =
+            unsafe { (&*base.add(QUIESCENT).cast::<AtomicU64>(), &*base.add(vm::kPage as usize).cast::<AtomicU64>()) };
+        advance(counter, pace, cntvct(), HOST_FREQUENCY.load(Ordering::Relaxed), cntvct);
+    }
+}
+
 /// Maps and fills both commpages. Call after vm::reserve_all().
 pub fn install() {
-    for addr in [vm::kCommpage, vm::kCommpageRo] {
-        // SAFETY: vm::reserve_all reserves both commpage addresses.
-        let page = unsafe {
-            libc::mmap(
-                addr as *mut c_void,
-                vm::kPage as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
-                -1,
-                0,
-            )
-        };
-        if page == libc::MAP_FAILED {
-            fatal!("commpage map failed");
-        }
-        vm::mark(addr, vm::kPage, true);
+    let page = vm::kPage as usize;
+    let old = SHARED.load(Ordering::Acquire);
+    // SAFETY: vm::reserve_all reserves both guest addresses. The writer
+    // mapping is kernel-private and never moves once published.
+    let fd = unsafe { libc::syscall(libc::SYS_memfd_create, c"ikernel-commpage".as_ptr(), libc::MFD_CLOEXEC) as c_int };
+    if fd < 0 || unsafe { libc::ftruncate(fd, (2 * page) as _) } != 0 {
+        fatal!("commpage backing failed");
     }
-    let rw = vm::kCommpage as *mut u8;
+    let (writable, guest, ro) = unsafe {
+        let flags = libc::MAP_SHARED | if old.is_null() { 0 } else { libc::MAP_FIXED };
+        let writable = libc::mmap(old.cast(), 2 * page, libc::PROT_READ | libc::PROT_WRITE, flags, fd, 0);
+        let guest =
+            libc::mmap(vm::kCommpage as *mut c_void, page, libc::PROT_READ, libc::MAP_SHARED | libc::MAP_FIXED, fd, 0);
+        libc::close(fd);
+        let ro = libc::mmap(
+            vm::kCommpageRo as *mut c_void,
+            page,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+            -1,
+            0,
+        );
+        (writable, guest, ro)
+    };
+    if writable == libc::MAP_FAILED || guest == libc::MAP_FAILED || ro == libc::MAP_FAILED {
+        fatal!("commpage map failed");
+    }
+    let rw = writable.cast::<u8>();
+    SHARED.store(rw, Ordering::Release);
+    vm::mark(vm::kCommpage, vm::kPage, true);
+    vm::mark(vm::kCommpageRo, vm::kPage, true);
     let ro = vm::kCommpageRo as *mut u8;
     let ncpu = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) } as c_int;
     let caps = capabilities(ncpu);
@@ -253,7 +312,6 @@ pub fn install() {
         put::<u64>(rw, 0x0A0, boot_wall_us());
         put::<u8>(rw, 0x0C8, 0); // no approximate time
         libc::mprotect(ro.cast(), vm::kPage as usize, libc::PROT_READ);
-        libc::mprotect(rw.cast(), vm::kPage as usize, libc::PROT_READ); // the kernel remaps to write
     }
 
     ilog!(
@@ -269,6 +327,38 @@ pub fn install() {
 #[cfg(test)]
 mod clock_tests {
     use super::*;
+
+    #[test]
+    fn quiescent_publication_is_paced_across_threads_and_stalled_claims() {
+        let count = AtomicU64::new(0);
+        let pace = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| advance(&count, &pace, 10, 1000, || 20));
+            }
+        });
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        advance(&count, &pace, 8, 1000, || unreachable!());
+        advance(&count, &pace, 23, 1000, || unreachable!());
+        advance(&count, &pace, 24, 1000, || 24);
+        pace.store(29, Ordering::Release);
+        advance(&count, &pace, 1027, 1000, || unreachable!());
+        advance(&count, &pace, 1028, 1000, || 1030);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        assert_eq!(pace.load(Ordering::Acquire), 1030);
+    }
+
+    #[test]
+    fn reduced_counter_ratios_match_wide_arithmetic() {
+        for freq in [19_200_000, 38_400_000] {
+            for offset in 0..32 {
+                for cycles in [offset, u64::MAX / 5 + offset, u64::MAX - offset] {
+                    let expected = u128::from(cycles) * u128::from(kFrequency) / u128::from(freq);
+                    assert_eq!(guest_ticks(cycles, freq), expected as u64);
+                }
+            }
+        }
+    }
 
     #[test]
     fn counter_scaling_and_direct_page_have_one_zero_point() {

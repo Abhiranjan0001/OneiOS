@@ -1515,13 +1515,17 @@ dependencies = [
  "oneios-common",
  "oneios-conf",
  "oneios-fwprep",
+ "oneios-image",
  "oneios-ioslog",
  "oneios-log",
+ "oneios-package",
  "oneios-switches",
  "oneios-tweaks",
  "regex",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
+ "zeroize",
 ]
 
 [[package]]

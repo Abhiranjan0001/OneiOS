@@ -13,6 +13,17 @@ use crate::registry::{
 use crate::registry_migrate::{max_registry_id, read_registry};
 use crate::util::{errorf, mkdir_all, quote, read_file, write_file_atomic, Result};
 
+/// V54 has a single telephoto port. Keep the actual optical routes behind it.
+#[derive(Clone, Debug, Default)]
+pub enum TelephotoRoute {
+    #[default]
+    Standard,
+    FiveOnly,
+    Shared {
+        five: Box<CameraLens>,
+    },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CameraLens {
     pub width: i64,
@@ -24,6 +35,21 @@ pub struct CameraLens {
     pub lens_f_number: Option<f64>,
     pub has_auto_focus: Option<bool>,
     pub minimum_focus_distance_mm: Option<i64>,
+    pub telephoto: TelephotoRoute,
+}
+
+impl CameraLens {
+    fn optics(&self) -> PlistValue {
+        let mut props = Dictionary::new();
+        for (key, value) in
+            [("PixelSize", self.pixel_size), ("FocalLength", self.focal_length), ("LensFNumber", self.lens_f_number)]
+        {
+            if let Some(v) = value {
+                props.insert(key.into(), PlistValue::Real(v));
+            }
+        }
+        PlistValue::Dictionary(props)
+    }
 }
 
 const DEFAULT_CAMERA_PROFILE: &str = "System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist";
@@ -176,32 +202,31 @@ fn virtual_camera_requirements(name: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-fn lens_port_and_role(name: &str) -> (&'static str, i64) {
+fn lens_port_and_role(name: &str, five_only: bool) -> (&'static str, i64) {
     match name {
         "Front Camera" => ("PortTypeFront", 2),
         "Back Ultra Wide Camera" => ("PortTypeBackSuperWide", 3),
-        "Back Telephoto Camera" => ("PortTypeBackTelephoto", 4),
+        "Back Telephoto Camera" => ("PortTypeBackTelephoto", if five_only { 5 } else { 4 }),
         _ => ("PortTypeBack", 1),
     }
 }
 
-/// Default Samsung Galaxy S24 Ultra physical camera lens map at 12 MP (4000x3000). Nominal effective
-/// pitches describe the readout seen by Fig. Boot 38 reported 22/14/61/25 mm equivalent for wide,
-/// ultrawide, 3x and front. The 5x lens shares the telephoto port. Boot 27 HAL min_fd in diopters was
-/// 10 / 20 / 2.5 / 5 respectively. V54 minimumFocusDistance is in millimetres (1000 / min_fd).
+/// SM-S928B oneios-camera-v1 inventory, 2026-12-16. V54 minimumFocusDistance is in
+/// millimetres (1000 / min_fd). The 5x lens shares the telephoto port.
 pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
     let mut lenses = HashMap::with_capacity(4);
     lenses.insert(
         "Back Camera".to_string(),
         CameraLens {
-            width: 4000,
-            height: 3000,
+            width: 4080,
+            height: 3060,
             // About 9.8 mm across 4080 active columns in the binned wide mode.
             pixel_size: Some(2.4),
             focal_length: Some(6.3),
             lens_f_number: Some(1.7),
             has_auto_focus: Some(true),
             minimum_focus_distance_mm: Some(100),
+            ..Default::default()
         },
     );
     lenses.insert(
@@ -214,6 +239,7 @@ pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
             lens_f_number: Some(2.2),
             has_auto_focus: Some(true),
             minimum_focus_distance_mm: Some(50),
+            ..Default::default()
         },
     );
     lenses.insert(
@@ -226,6 +252,18 @@ pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
             lens_f_number: Some(2.4),
             has_auto_focus: Some(true),
             minimum_focus_distance_mm: Some(400),
+            telephoto: TelephotoRoute::Shared {
+                five: Box::new(CameraLens {
+                    width: 4080,
+                    height: 3060,
+                    pixel_size: Some(1.4),
+                    focal_length: Some(18.6),
+                    lens_f_number: Some(3.4),
+                    has_auto_focus: Some(true),
+                    minimum_focus_distance_mm: Some(800),
+                    ..Default::default()
+                }),
+            },
         },
     );
     lenses.insert(
@@ -234,10 +272,11 @@ pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
             width: 4000,
             height: 3000,
             pixel_size: Some(1.12),
-            focal_length: Some(3.25),
+            focal_length: Some(3.3),
             lens_f_number: Some(2.2),
             has_auto_focus: Some(true),
             minimum_focus_distance_mm: Some(200),
+            ..Default::default()
         },
     );
     lenses
@@ -274,7 +313,7 @@ fn disable_ane_isp_keys(d: &mut Dictionary) {
         }
     }
     for (k, v) in d.iter_mut() {
-        if k == "iDroidLensProperties" {
+        if k == "iDroidLensProperties" || k == "iDroidTele5LensProperties" {
             continue;
         }
         if let Some(sub) = v.as_dictionary_mut() {
@@ -424,6 +463,9 @@ pub fn camera_cmd(args: &[String]) -> Result<()> {
 }
 
 pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLens>) -> Result<Vec<u8>> {
+    let five_only =
+        matches!(lenses.get("Back Telephoto Camera").map(|lens| &lens.telephoto), Some(TelephotoRoute::FiveOnly));
+    let tele_zoom = if five_only { 5.0 } else { 3.0 };
     let mut profile =
         unmarshal(source)?.into_dictionary().ok_or_else(|| errorf!("camera profile is not a dictionary"))?;
     let devices = profile.get("AVCaptureDevices").and_then(PlistValue::as_array).cloned().unwrap_or_default();
@@ -450,92 +492,103 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
         .next()
         .unwrap_or_default();
 
-    let build_multistream =
-        |existing_presets: Option<&Dictionary>, lens: &CameraLens, max_zoom: f64, auto_focus: bool| -> PlistValue {
-            let mut presets = existing_presets.cloned().unwrap_or_default();
-            if presets.is_empty() {
-                presets = fallback_presets.clone();
+    let build_multistream = |existing_presets: Option<&Dictionary>,
+                             lens: &CameraLens,
+                             sensor: &CameraLens,
+                             max_zoom: f64,
+                             auto_focus: bool|
+     -> PlistValue {
+        let mut presets = existing_presets.cloned().unwrap_or_default();
+        if presets.is_empty() {
+            presets = fallback_presets.clone();
+        }
+        if presets.is_empty() {
+            for &preset in FALLBACK_SESSION_PRESETS {
+                presets.insert(preset.into(), dict([]));
             }
-            if presets.is_empty() {
-                for &preset in FALLBACK_SESSION_PRESETS {
-                    presets.insert(preset.into(), dict([]));
-                }
-            }
-            if lens.width >= 1920 && lens.height >= 1080 && !presets.contains_key("AVCaptureSessionPreset1920x1080") {
-                presets.insert("AVCaptureSessionPreset1920x1080".into(), dict([]));
-            }
-            let format = format!("{}x{}", lens.width, lens.height);
-            let has_1080p = lens.width >= 1920 && lens.height >= 1080;
-            let has_720p = lens.width >= 1280 && lens.height >= 720;
-            let high_video = if has_1080p {
-                "1080p30".to_string()
-            } else if has_720p {
-                "720p30".to_string()
-            } else {
-                format.clone()
-            };
-            let low_video = if has_720p { "720p30".to_string() } else { format.clone() };
-            let af_system = if auto_focus { 2 } else { 0 };
-            let make_format_dict = |w: i64, h: i64| -> PlistValue {
-                let mut d = Dictionary::new();
-                d.insert("Width".into(), int(w));
-                d.insert("Height".into(), int(h));
-                d.insert("CaptureStreamFormat".into(), s(&format));
-                d.insert("MaxFrameRateOverride".into(), int(30));
-                d.insert("AutoFocusSystem".into(), int(af_system));
-                d.insert("VideoMaxZoomFactor".into(), PlistValue::Real(max_zoom));
-                d.insert("HDR10BitVideoSupported".into(), b(false));
-                d.insert("DolbyVisionSupported".into(), b(false));
-                d.insert("AppleLogSupported".into(), b(false));
-                d.insert("StereoVideoCaptureSupported".into(), b(false));
-                d.insert("SpatialOverCaptureSupported".into(), b(false));
-                d.insert("CinematicVideoSupported".into(), b(false));
-                if lens.width >= 1920 && lens.height >= 1080 {
-                    d.insert(
-                        "HighResStillImageDimensions".into(),
-                        PlistValue::Array(vec![dict([("Width", int(lens.width)), ("Height", int(lens.height))])]),
-                    );
-                }
-                PlistValue::Dictionary(d)
-            };
-            let mut formats = Dictionary::new();
-            formats.insert("Common".into(), dict([]));
-            formats.insert(format.clone(), make_format_dict(lens.width, lens.height));
-            if has_1080p {
-                formats.insert("1080p30".into(), make_format_dict(1920, 1080));
-            }
-            if has_720p {
-                formats.insert("720p30".into(), make_format_dict(1280, 720));
-            }
-            for (p, val) in presets.iter_mut() {
-                if p == "Common" {
-                    continue;
-                }
-                let f = if p.contains("Photo") {
-                    &format
-                } else if p.contains("1280x720")
-                    || p.contains("720")
-                    || p.contains("Medium")
-                    || p.contains("Low")
-                    || p.contains("640")
-                    || p.contains("352")
-                {
-                    &low_video
-                } else {
-                    &high_video
-                };
-                *val = dict([("DeviceFormat", s(f)), ("MinFrameRate", int(15)), ("MaxFrameRate", int(30))]);
-            }
-            let mut ms = Dictionary::new();
-            ms.insert("AVCaptureSessionPresets".into(), PlistValue::Dictionary(presets));
-            ms.insert("AVCaptureDeviceFormats".into(), PlistValue::Dictionary(formats));
-            // V54 also carries FigCaptureStreamFormats on the synchronized devices. Each
-            // CaptureStreamFormat above must resolve to the same named mode as the wide stream.
-            let stream =
-                dict([("SensorWidth", int(lens.width)), ("SensorHeight", int(lens.height)), ("MaxFrameRate", int(30))]);
-            ms.insert("FigCaptureStreamFormats".into(), dict([(format.as_str(), stream)]));
-            PlistValue::Dictionary(ms)
+        }
+        // A sidecar may leave only video presets on the physical device.
+        if !presets.contains_key("AVCaptureSessionPresetPhoto") {
+            presets.insert("AVCaptureSessionPresetPhoto".into(), dict([]));
+        }
+        if lens.width >= 1920 && lens.height >= 1080 && !presets.contains_key("AVCaptureSessionPreset1920x1080") {
+            presets.insert("AVCaptureSessionPreset1920x1080".into(), dict([]));
+        }
+        let format = format!("{}x{}", lens.width, lens.height);
+        // CMCapture resolves the virtual device's Fig mode on every constituent port.
+        // Keep native photo dimensions independent from the shared transport format.
+        let stream_name = format!("{}x{}", sensor.width, sensor.height);
+        let has_1080p = lens.width >= 1920 && lens.height >= 1080;
+        let has_720p = lens.width >= 1280 && lens.height >= 720;
+        let high_video = if has_1080p {
+            "1080p30".to_string()
+        } else if has_720p {
+            "720p30".to_string()
+        } else {
+            format.clone()
         };
+        let low_video = if has_720p { "720p30".to_string() } else { format.clone() };
+        let af_system = if auto_focus { 2 } else { 0 };
+        let make_format_dict = |w: i64, h: i64| -> PlistValue {
+            let mut d = Dictionary::new();
+            d.insert("Width".into(), int(w));
+            d.insert("Height".into(), int(h));
+            d.insert("CaptureStreamFormat".into(), s(&stream_name));
+            d.insert("MaxFrameRateOverride".into(), int(30));
+            d.insert("AutoFocusSystem".into(), int(af_system));
+            d.insert("VideoMaxZoomFactor".into(), PlistValue::Real(max_zoom));
+            d.insert("HDR10BitVideoSupported".into(), b(false));
+            d.insert("DolbyVisionSupported".into(), b(false));
+            d.insert("AppleLogSupported".into(), b(false));
+            d.insert("StereoVideoCaptureSupported".into(), b(false));
+            d.insert("SpatialOverCaptureSupported".into(), b(false));
+            d.insert("CinematicVideoSupported".into(), b(false));
+            if lens.width >= 1920 && lens.height >= 1080 {
+                d.insert(
+                    "HighResStillImageDimensions".into(),
+                    PlistValue::Array(vec![dict([("Width", int(lens.width)), ("Height", int(lens.height))])]),
+                );
+            }
+            PlistValue::Dictionary(d)
+        };
+        let mut formats = Dictionary::new();
+        formats.insert("Common".into(), dict([]));
+        formats.insert(format.clone(), make_format_dict(lens.width, lens.height));
+        if has_1080p {
+            formats.insert("1080p30".into(), make_format_dict(1920, 1080));
+        }
+        if has_720p {
+            formats.insert("720p30".into(), make_format_dict(1280, 720));
+        }
+        for (p, val) in presets.iter_mut() {
+            if p == "Common" {
+                continue;
+            }
+            let f = if p.contains("Photo") {
+                &format
+            } else if p.contains("1280x720")
+                || p.contains("720")
+                || p.contains("Medium")
+                || p.contains("Low")
+                || p.contains("640")
+                || p.contains("352")
+            {
+                &low_video
+            } else {
+                &high_video
+            };
+            *val = dict([("DeviceFormat", s(f)), ("MinFrameRate", int(15)), ("MaxFrameRate", int(30))]);
+        }
+        let mut ms = Dictionary::new();
+        ms.insert("AVCaptureSessionPresets".into(), PlistValue::Dictionary(presets));
+        ms.insert("AVCaptureDeviceFormats".into(), PlistValue::Dictionary(formats));
+        // V54 also carries FigCaptureStreamFormats on the synchronized devices. Each
+        // CaptureStreamFormat above must resolve to the same named mode as the wide stream.
+        let stream =
+            dict([("SensorWidth", int(sensor.width)), ("SensorHeight", int(sensor.height)), ("MaxFrameRate", int(30))]);
+        ms.insert("FigCaptureStreamFormats".into(), dict([(stream_name.as_str(), stream)]));
+        PlistValue::Dictionary(ms)
+    };
 
     let mut active = Vec::new();
     let mut matched = std::collections::HashSet::new();
@@ -567,39 +620,37 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
             let has_af = base_lens.has_auto_focus.unwrap_or(true);
             if let Some(mm) = required.iter().filter_map(|name| lenses[*name].minimum_focus_distance_mm).min() {
                 device.insert("minimumFocusDistance".into(), int(mm));
+            } else {
+                device.remove("minimumFocusDistance");
             }
             device.insert("hasAutoFocus".into(), b(has_af));
             device.insert("smoothAutoFocusSupported".into(), b(has_af));
             device.insert("manualFocusSupported".into(), b(has_af));
             device.insert("manualExposureSupported".into(), b(true));
-            let (client_zooms, base_overrides, max_zoom) = match raw_name.as_str() {
+            let (client_zooms, max_zoom) = match raw_name.as_str() {
                 "Back Dual Wide Camera" => (
-                    dict([("PortTypeBackSuperWide", PlistValue::Real(1.0)), ("PortTypeBack", PlistValue::Real(2.0))]),
                     dict([("PortTypeBackSuperWide", PlistValue::Real(1.0)), ("PortTypeBack", PlistValue::Real(2.0))]),
                     10.0,
                 ),
                 "Back Dual Camera" => (
-                    dict([("PortTypeBack", PlistValue::Real(1.0)), ("PortTypeBackTelephoto", PlistValue::Real(3.0))]),
-                    dict([("PortTypeBack", PlistValue::Real(1.0)), ("PortTypeBackTelephoto", PlistValue::Real(3.0))]),
+                    dict([
+                        ("PortTypeBack", PlistValue::Real(1.0)),
+                        ("PortTypeBackTelephoto", PlistValue::Real(tele_zoom)),
+                    ]),
                     15.0,
                 ),
                 _ => (
-                    // Back Triple Camera: client zoom 1.0 = 0.5x UW, 2.0 = 1x Wide, 6.0 = 3x Tele (and >=10.0 = 5x Tele5).
+                    // Triple-camera client zoom starts at the ultrawide. Wide is 2.0.
                     dict([
                         ("PortTypeBackSuperWide", PlistValue::Real(1.0)),
                         ("PortTypeBack", PlistValue::Real(2.0)),
-                        ("PortTypeBackTelephoto", PlistValue::Real(6.0)),
-                    ]),
-                    dict([
-                        ("PortTypeBackSuperWide", PlistValue::Real(1.0)),
-                        ("PortTypeBack", PlistValue::Real(2.0)),
-                        ("PortTypeBackTelephoto", PlistValue::Real(6.0)),
+                        ("PortTypeBackTelephoto", PlistValue::Real(2.0 * tele_zoom)),
                     ]),
                     20.0,
                 ),
             };
-            device.insert("synchronizedStreamsClientBaseZoomFactorsByPortType".into(), client_zooms);
-            device.insert("synchronizedStreamsBaseZoomFactorOverrides".into(), base_overrides);
+            device.insert("synchronizedStreamsClientBaseZoomFactorsByPortType".into(), client_zooms.clone());
+            device.insert("synchronizedStreamsBaseZoomFactorOverrides".into(), client_zooms);
             disable_ane_isp_keys(&mut device);
             let existing_presets = device
                 .get("MultiStream")
@@ -609,7 +660,7 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
                 .cloned();
             device.insert(
                 "MultiStream".into(),
-                build_multistream(existing_presets.as_ref(), base_lens, max_zoom, has_af),
+                build_multistream(existing_presets.as_ref(), base_lens, base_lens, max_zoom, has_af),
             );
             active.push(PlistValue::Dictionary(device));
             continue;
@@ -645,7 +696,7 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
                 }
             }
         }
-        let (port_type, role_id) = lens_port_and_role(&name);
+        let (port_type, role_id) = lens_port_and_role(&name, five_only);
         device.insert("iDroidPortType".into(), s(port_type));
         device.insert("iDroidCameraRole".into(), int(role_id));
         let existing_presets = device
@@ -657,23 +708,23 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
         device.insert("stillImageNoiseReductionAndFusionScheme".into(), int(0));
         disable_ane_isp_keys(&mut device);
         let has_af = lens.has_auto_focus.unwrap_or(true);
-        device.insert("MultiStream".into(), build_multistream(existing_presets.as_ref(), lens, 10.0, has_af));
+        let sensor = if name.starts_with("Back ") { lenses.get("Back Camera").unwrap_or(lens) } else { lens };
+        device.insert("MultiStream".into(), build_multistream(existing_presets.as_ref(), lens, sensor, 10.0, has_af));
         if let Some(mm) = lens.minimum_focus_distance_mm {
             device.insert("minimumFocusDistance".into(), int(mm));
+        } else {
+            device.remove("minimumFocusDistance");
         }
         device.insert("hasAutoFocus".into(), b(has_af));
         device.insert("smoothAutoFocusSupported".into(), b(has_af));
         device.insert("manualFocusSupported".into(), b(has_af));
         device.insert("manualExposureSupported".into(), b(true));
-        let mut props = Dictionary::new();
-        for (key, value) in
-            [("PixelSize", lens.pixel_size), ("FocalLength", lens.focal_length), ("LensFNumber", lens.lens_f_number)]
-        {
-            if let Some(v) = value {
-                props.insert(key.into(), PlistValue::Real(v));
-            }
+        device.insert("iDroidLensProperties".into(), lens.optics());
+        if let TelephotoRoute::Shared { five } = &lens.telephoto {
+            device.insert("iDroidTele5LensProperties".into(), five.optics());
+        } else {
+            device.remove("iDroidTele5LensProperties");
         }
-        device.insert("iDroidLensProperties".into(), PlistValue::Dictionary(props));
         active.push(PlistValue::Dictionary(device));
     }
     if active.is_empty() || matched.len() != lenses.len() {
@@ -738,7 +789,8 @@ pub fn default_camera_encoding(root: &Path) -> Result<()> {
     write_file_atomic(&path, &out)
 }
 
-fn publish_camera_services(path: &Path) -> Result<()> {
+/// Refresh only the camera services of an existing native registry.
+pub fn publish_camera_services(path: &Path) -> Result<()> {
     write_camera_file(path, &camera_registry(path)?)
 }
 
@@ -997,7 +1049,11 @@ mod tests {
                 dict([
                     ("uniqueName", s("Front Ultra Wide Camera")),
                     ("deviceInfoBase", s("Charleston-v1-Camera.plist")),
-                    ("MultiStream", dict([("AVCaptureDeviceFormats", dict([]))])),
+                    ("minimumFocusDistance", int(250)),
+                    (
+                        "MultiStream",
+                        dict([("AVCaptureSessionPresets", dict([("AVCaptureSessionPresetHigh", dict([]))]))]),
+                    ),
                 ]),
             ]),
         )]))
@@ -1005,7 +1061,10 @@ mod tests {
 
         let mut lenses = HashMap::new();
         lenses.insert("Back Camera".into(), CameraLens { width: 1280, height: 720, ..Default::default() });
-        lenses.insert("Front Camera".into(), CameraLens { width: 1280, height: 720, ..Default::default() });
+        lenses.insert(
+            "Front Camera".into(),
+            CameraLens { width: 1280, height: 720, has_auto_focus: Some(false), ..Default::default() },
+        );
 
         let out = configure_camera_profile(&v54, &lenses).unwrap();
         let parsed = unmarshal(&out).unwrap();
@@ -1014,6 +1073,8 @@ mod tests {
         let front = devices[1].as_dictionary().unwrap();
         assert_eq!(front.get("uniqueName").and_then(PlistValue::as_string), Some("Front Camera"));
         assert!(!front.contains_key("deviceInfoBase"));
+        assert!(!front.contains_key("minimumFocusDistance"));
+        assert_eq!(front["manualFocusSupported"], b(false));
         assert_eq!(front.get("mediaType").and_then(PlistValue::as_string), Some("vide"));
         let presets = front
             .get("MultiStream")
@@ -1311,7 +1372,7 @@ mod tests {
         };
 
         let back = by_name("Back Camera");
-        // The HAL rounds to whole mm and wide uses 4080x3060 before the common 12 MP crop.
+        // The HAL rounds to whole mm and wide uses 4080x3060.
         // Reconstruct equivalent focal length from the serialized Fig properties to catch
         // both millimetres leaking into PixelSize and the wrong sensor's pitch.
         for (name, equiv_mm) in [
@@ -1323,7 +1384,8 @@ mod tests {
             let props = by_name(name)["iDroidLensProperties"].as_dictionary().unwrap();
             let pitch_um = props["PixelSize"].as_real().unwrap();
             let focal_mm = props["FocalLength"].as_real().unwrap();
-            let diagonal_mm = 4000.0_f64.hypot(3000.0) * pitch_um / 1000.0;
+            let lens = &lenses[name];
+            let diagonal_mm = (lens.width as f64).hypot(lens.height as f64) * pitch_um / 1000.0;
             let projected = focal_mm * 43.27 / diagonal_mm;
             assert!((projected - equiv_mm).abs() < 1.0, "{name} projects to {projected} mm");
         }
@@ -1343,8 +1405,9 @@ mod tests {
             let device = by_name(name);
             assert_eq!(device["minimumFocusDistance"], int(mm), "{name}");
             let ms = device["MultiStream"].as_dictionary().unwrap();
-            assert_eq!(ms["FigCaptureStreamFormats"], back_ms["FigCaptureStreamFormats"], "{name}");
+            let lens = lenses.get(name).unwrap_or(&lenses["Back Camera"]);
             if virtual_camera_requirements(name).is_some() {
+                assert_eq!(ms["FigCaptureStreamFormats"], back_ms["FigCaptureStreamFormats"], "{name}");
                 assert!(!device.contains_key("synchronizedStreamsBaseZoomFactorCalibrations"));
                 assert!(!device.contains_key("iDroidCameraRole"));
                 assert_eq!(device["baseCaptureDeviceUniqueName"], s("Back Camera"));
@@ -1357,12 +1420,20 @@ mod tests {
                 let fmt = ms["AVCaptureDeviceFormats"].as_dictionary().unwrap()[mode].as_dictionary().unwrap();
                 let stream = fmt["CaptureStreamFormat"].as_string().unwrap();
                 let fig = ms["FigCaptureStreamFormats"].as_dictionary().unwrap()[stream].as_dictionary().unwrap();
-                assert_eq!(fig["SensorWidth"], int(4000), "{name} {preset}");
-                assert_eq!(fig["SensorHeight"], int(3000), "{name} {preset}");
+                let sensor = if name.starts_with("Back ") { &lenses["Back Camera"] } else { lens };
+                assert_eq!(fig["SensorWidth"], int(sensor.width), "{name} {preset}");
+                assert_eq!(fig["SensorHeight"], int(sensor.height), "{name} {preset}");
+                if name.starts_with("Back ") {
+                    assert_eq!(stream, "4080x3060");
+                }
+                assert_eq!(
+                    fmt["HighResStillImageDimensions"],
+                    PlistValue::Array(vec![dict([("Width", int(lens.width)), ("Height", int(lens.height))])])
+                );
             }
         }
         let back_fmts = back_ms.get("AVCaptureDeviceFormats").and_then(PlistValue::as_dictionary).unwrap();
-        assert!(back_fmts.contains_key("4000x3000"));
+        assert!(back_fmts.contains_key("4080x3060"));
         assert!(back_fmts.contains_key("1080p30"));
         assert!(back_fmts.contains_key("720p30"));
         let fmt_1080 = back_fmts.get("1080p30").and_then(PlistValue::as_dictionary).unwrap();
@@ -1379,7 +1450,7 @@ mod tests {
                 .and_then(PlistValue::as_dictionary)
                 .and_then(|d| d.get("DeviceFormat"))
                 .and_then(PlistValue::as_string),
-            Some("4000x3000")
+            Some("4080x3060")
         );
         assert_eq!(
             back_presets
@@ -1413,5 +1484,44 @@ mod tests {
         // Front Ultra Wide normalized to Front Camera at 4000x3000 + 1080p30.
         let front = by_name("Front Camera");
         assert_eq!(front.get("iDroidPortType").and_then(PlistValue::as_string), Some("PortTypeFront"));
+        let front_props = front["iDroidLensProperties"].as_dictionary().unwrap();
+        assert_eq!(front_props["FocalLength"].as_real(), Some(3.3));
+        assert_eq!(front_props["LensFNumber"].as_real(), Some(2.2));
+        let tele = by_name("Back Telephoto Camera");
+        assert_eq!(tele["iDroidCameraRole"], int(4));
+        let five = tele["iDroidTele5LensProperties"].as_dictionary().unwrap();
+        assert_eq!(five["FocalLength"].as_real(), Some(18.6));
+        assert_eq!(five["PixelSize"].as_real(), Some(1.4));
+        assert_eq!(five["LensFNumber"].as_real(), Some(3.4));
+
+        // Reprofiling a shared port for a phone with only tele5 must drop stale 3x routing.
+        let mut five_only = lenses;
+        let tele = five_only.get_mut("Back Telephoto Camera").unwrap();
+        let TelephotoRoute::Shared { five } = std::mem::take(&mut tele.telephoto) else { panic!() };
+        *tele = *five;
+        tele.telephoto = TelephotoRoute::FiveOnly;
+        let updated = unmarshal(&configure_camera_profile(&out, &five_only).unwrap()).unwrap();
+        let devices = updated.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
+        for d in devices {
+            let device = d.as_dictionary().unwrap();
+            match device["uniqueName"].as_string().unwrap() {
+                "Back Telephoto Camera" => {
+                    assert!(!device.contains_key("iDroidTele5LensProperties"));
+                    assert_eq!(device["iDroidCameraRole"], int(5));
+                    assert_eq!(device["iDroidLensProperties"], five_only["Back Telephoto Camera"].optics());
+                    assert_eq!(device["minimumFocusDistance"], int(800));
+                }
+                name @ ("Back Dual Camera" | "Back Triple Camera") => {
+                    let zoom = if name == "Back Dual Camera" { 5.0 } else { 10.0 };
+                    for key in [
+                        "synchronizedStreamsClientBaseZoomFactorsByPortType",
+                        "synchronizedStreamsBaseZoomFactorOverrides",
+                    ] {
+                        assert_eq!(device[key].as_dictionary().unwrap()["PortTypeBackTelephoto"].as_real(), Some(zoom));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }

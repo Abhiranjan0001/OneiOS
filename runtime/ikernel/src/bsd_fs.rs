@@ -17,7 +17,9 @@ use crate::shm;
 use crate::sys::errno;
 use crate::trap::{bsd_name, copy_in, Ctx, Sys};
 
+pub(crate) mod attribution;
 pub(crate) mod revision;
+pub(crate) mod storage;
 
 #[derive(Clone, Copy)]
 struct Mount {
@@ -44,6 +46,11 @@ const DATA: Mount = Mount {
     fsid: 0x1000002,
 };
 const PREBOOT: Mount = Mount { on: c"/private/preboot", from: c"/dev/disk0s1s3", fsid: 0x1000003, ..DATA };
+// Match the Update role already published by the V54 iPhone registry.
+const UPDATE: Mount =
+    Mount { on: c"/private/var/MobileSoftwareUpdate", from: c"/dev/disk0s1s5", fsid: 0x1000005, ..DATA };
+const XARTS: Mount = Mount { on: c"/private/xarts", from: c"/dev/disk0s1s6", fsid: 0x1000006, ..DATA };
+const HARDWARE: Mount = Mount { on: c"/private/var/hardware", from: c"/dev/disk0s1s7", fsid: 0x1000007, ..DATA };
 const CRYPTEX: Mount = Mount {
     on: c"/System/Cryptexes/OS",
     kind: c"apfs",
@@ -52,6 +59,7 @@ const CRYPTEX: Mount = Mount {
     fsid: 0x1000004,
 };
 const MOUNTS: [Mount; 5] = [ROOT, DEV, DATA, PREBOOT, CRYPTEX];
+const PHONE_MOUNTS: [Mount; 8] = [ROOT, DEV, DATA, PREBOOT, CRYPTEX, XARTS, HARDWARE, UPDATE];
 const MAC_MOUNTS: [Mount; 5] = [
     Mount { from: c"/dev/disk0s1s1", flags: 0x1000 | 0x4000 | 0x8000 | 0x800000, ..ROOT },
     DEV,
@@ -63,13 +71,20 @@ const MAC_MOUNTS: [Mount; 5] = [
 fn active_mounts() -> &'static [Mount] {
     if d::g_macos_ssv.load(Relaxed) {
         &MAC_MOUNTS
+    } else if storage::has_update_volume() {
+        &PHONE_MOUNTS
+    } else if storage::capacity().is_some() {
+        &PHONE_MOUNTS[..PHONE_MOUNTS.len() - 1]
     } else {
         &MOUNTS
     }
 }
 
 fn mount_of(guest: &[u8]) -> Mount {
-    let mounts = active_mounts();
+    mount_in(guest, active_mounts())
+}
+
+fn mount_in(guest: &[u8], mounts: &[Mount]) -> Mount {
     let mut best = mounts[0];
     for &mount in &mounts[1..] {
         let prefix = mount.on.to_bytes();
@@ -106,10 +121,10 @@ fn statfs64(mount: Mount, hs: &libc::statfs) -> Statfs64 {
     let mut out: Statfs64 = unsafe { zeroed() };
     out.bsize = 4096;
     out.iosize = 1 << 20;
-    let scale = |blocks: u64| blocks.wrapping_mul(hs.f_bsize as u64) / u64::from(out.bsize);
-    out.blocks = scale(hs.f_blocks as u64);
-    out.bfree = scale(hs.f_bfree as u64);
-    out.bavail = scale(hs.f_bavail as u64);
+    let (total, free, available) = storage::space(mount, hs);
+    out.blocks = total / u64::from(out.bsize);
+    out.bfree = free / u64::from(out.bsize);
+    out.bavail = available / u64::from(out.bsize);
     out.files = hs.f_files as u64;
     out.ffree = hs.f_ffree as u64;
     out.kind = if mount.kind == c"apfs" { 0x1a } else { 0x13 };
@@ -769,7 +784,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 let i = usize::from(n == B_getattrlistat);
                 let fd = if i == 0 { d::AT_FDCWD_ } else { a[0] as c_int };
                 let options = a[i + 4];
-                let e = at(fd, a[i], options & 1 == 0, &mut hp, Some(&mut guest));
+                let e = crate::bsd::metadata_path(fd as i64, a[i], options & 1 == 0, &mut hp, Some(&mut guest));
                 if e != 0 {
                     Sys::fail(e)
                 } else {
@@ -965,6 +980,28 @@ mod tests {
     use core::mem::offset_of;
 
     #[test]
+    fn named_semaphore_each_post_grants_one_wait() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // Separate mappings of the same counter, as when two tasks open the same name.
+        let fd = unsafe { libc::memfd_create(c"sem-count".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let writer = unsafe { std::fs::File::from_raw_fd(fd) };
+        writer.set_len(4096).unwrap();
+        let reader = writer.try_clone().unwrap();
+        let post = || unsafe { do_sem_op(B_sem_post, &[writer.as_raw_fd() as u64]).err };
+        let take = || unsafe { do_sem_op(B_sem_trywait, &[reader.as_raw_fd() as u64]).err };
+        assert_eq!(take(), d::EAGAIN_);
+        assert_eq!(post(), 0);
+        assert_eq!(take(), 0);
+        assert_eq!(take(), d::EAGAIN_);
+        assert_eq!(post(), 0);
+        assert_eq!(post(), 0);
+        assert_eq!(take(), 0);
+        assert_eq!(take(), 0);
+        assert_eq!(take(), d::EAGAIN_);
+    }
+
+    #[test]
     fn statfs64_layout_and_conversion() {
         assert_eq!(size_of::<Statfs64>(), 2168);
         assert_eq!(offset_of!(Statfs64, fsid), 48);
@@ -995,6 +1032,13 @@ mod tests {
         assert_eq!(mount_of(b"/dev/null").fsid, DEV.fsid);
         assert_eq!(mount_of(b"/device").fsid, ROOT.fsid);
         assert_eq!(mount_of(b"/private/var/mobile").fsid, DATA.fsid);
+        assert_eq!(mount_in(b"/private/var/MobileSoftwareUpdate/MobileAsset", &PHONE_MOUNTS).fsid, UPDATE.fsid);
+        assert_eq!(mount_in(b"/private/var/MobileSoftwareUpdate2", &PHONE_MOUNTS).fsid, DATA.fsid);
+        assert_eq!(mount_in(b"/private/xarts", &PHONE_MOUNTS).fsid, XARTS.fsid);
+        assert_eq!(mount_in(b"/private/var/hardware/model", &PHONE_MOUNTS).fsid, HARDWARE.fsid);
+        assert_eq!(mount_in(b"/private/var/hardware2", &PHONE_MOUNTS).fsid, DATA.fsid);
+        assert_eq!(mount_in(b"/private/var/hardware", &MOUNTS).fsid, DATA.fsid);
+        assert_eq!(mount_in(b"/private/var/MobileSoftwareUpdate", &MOUNTS).fsid, DATA.fsid);
         assert_eq!(mount_point(DEV.fsid), Some(c"/dev"));
         assert_eq!(mount_point(0x7777777), None);
 
@@ -1441,8 +1485,7 @@ unsafe fn do_getattrlist(
     if rv != 0 {
         let mut hs = zeroed::<libc::statfs>();
         libc::statfs(host_path.as_ptr(), &mut hs);
-        let scale = |blocks: u64| blocks.wrapping_mul(hs.f_bsize as u64);
-        let (total, free, avail) = (scale(hs.f_blocks as u64), scale(hs.f_bfree as u64), scale(hs.f_bavail as u64));
+        let (total, free, avail) = storage::space(mnt, &hs);
         let macos = d::g_macos_ssv.load(Relaxed);
         const ORDER: [u32; 27] =
             [0, 1, 2, 3, 4, 23, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 28, 29, 30, 20, 22, 21];
@@ -1460,7 +1503,19 @@ unsafe fn do_getattrlist(
                 0x80 => o.put32(1 << 20),
                 0x100 | 0x200 | 0x400 | 0x800 | 0x80000 | 0x200000 | 0x400000 => o.put32(0),
                 0x1000 => o.reference(mnt.on.to_bytes_with_nul()),
-                0x2000 => o.reference(if macos && mnt.fsid == ROOT.fsid { b"Macintosh HD\0" } else { b"Data\0" }),
+                0x2000 => o.reference(if macos && mnt.fsid == ROOT.fsid {
+                    b"Macintosh HD\0"
+                } else if mnt.fsid == UPDATE.fsid {
+                    b"Update\0"
+                } else if mnt.fsid == HARDWARE.fsid {
+                    b"Hardware\0"
+                } else if mnt.fsid == XARTS.fsid {
+                    b"xART\0"
+                } else if mnt.fsid == PREBOOT.fsid && storage::capacity().is_some() {
+                    b"Preboot\0"
+                } else {
+                    b"Data\0"
+                }),
                 0x4000 => o.put32(mnt.flags),
                 0x8000 => o.reference(mnt.from.to_bytes_with_nul()),
                 0x10000 | 0x10000000 | 0x20000000 => o.put64(0),
@@ -1479,6 +1534,7 @@ unsafe fn do_getattrlist(
                         | 0x10000
                         | 0x20000
                         | revision::capabilities(mnt.fsid)
+                        | attribution::capabilities(mnt, &hs)
                         | if sealed { 0x02000000 } else { 0 };
                     let interfaces =
                         0x2 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x10000 | 0x40000 | 0x80000;
@@ -1490,7 +1546,7 @@ unsafe fn do_getattrlist(
                     o.put(&uuid);
                 }
                 0x100000 => o.reference(b"apfs\0"),
-                0x800000 => o.put64(total.wrapping_sub(free)),
+                0x800000 => o.put64(storage::used(mnt, total, free)), // ATTR_VOL_SPACEUSED
                 0x40000000 => o.words(&[
                     CMN_KNOWN, VOL_KNOWN, DIR_KNOWN, FILE_KNOWN, 0, CMN_KNOWN, VOL_KNOWN, DIR_KNOWN, FILE_KNOWN, 0,
                 ]),
@@ -2379,7 +2435,8 @@ unsafe fn do_sem_op(n: c_int, a: &[u64]) -> Sys {
     let w = &*(m as *const AtomicU32);
     let res = if n == B_sem_post {
         w.fetch_add(1, SeqCst);
-        shm::wake_all(w);
+        // This word counts permits. wake_all would increment it again as a sequence number.
+        shm::futex_wake_all(w);
         Sys::ok(0)
     } else {
         loop {

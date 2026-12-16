@@ -1179,6 +1179,30 @@ fn text(value: &str, size: usize) -> Result<String, BadSetting> {
     }
 }
 
+/// Only include names from the switch catalog. A malformed line can contain private text.
+fn missing_value_hint(key: &str) -> String {
+    if let Some(s) = oneios_switches::switch(key) {
+        let hint = s.rule().value_error(key, true);
+        return if s.place == oneios_switches::Place::BootArg {
+            format!("Put {key} in boot-args-add. {hint}")
+        } else {
+            hint
+        };
+    }
+    if let Some(k) = oneios_switches::key_named(key) {
+        return k.rule().value_error(key, true);
+    }
+    "Use KEY=VALUE for a setting or start a comment with #.".to_owned()
+}
+
+fn file_setting_error(path: &str, number: usize, key: &str, empty: bool) -> ConfigError {
+    let prefix = format!("{path}:{number}: bad setting {key}");
+    if empty && (oneios_switches::switch(key).is_some() || oneios_switches::key_named(key).is_some()) {
+        return ConfigError::new(format!("{prefix}. {}", missing_value_hint(key)));
+    }
+    ConfigError::new(bad_setting_message(&prefix, key))
+}
+
 /// Extra validation detail for keys that report expected values on error (preserves existing error text for other keys).
 fn bad_setting_message(prefix: &str, key: &str) -> String {
     match key {
@@ -1928,12 +1952,11 @@ impl Config {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let (key, value) = line.split_once('=').ok_or_else(ConfigError::silent)?;
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| ConfigError::new(format!("{path}:{}: {}", index + 1, missing_value_hint(line))))?;
             if self.set(key, value).is_err() {
-                return Err(ConfigError::new(bad_setting_message(
-                    &format!("{path}:{}: bad setting {key}", index + 1),
-                    key,
-                )));
+                return Err(file_setting_error(path, index + 1, key, value.is_empty()));
             }
         }
         Ok(())
@@ -1956,8 +1979,11 @@ impl Config {
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
-                self.conf_warnings
-                    .push(format!("{path}:{}: ignoring malformed line (expected KEY=VALUE): {line}", index + 1));
+                self.conf_warnings.push(format!(
+                    "{path}:{}: ignoring malformed line. {}",
+                    index + 1,
+                    missing_value_hint(line)
+                ));
                 continue;
             };
             if key.is_empty() || key.bytes().any(is_c_space) {
@@ -1970,10 +1996,7 @@ impl Config {
                     self.conf_warnings.push(format!("{path}:{}: ignoring unknown key {key}", index + 1));
                 }
                 Err(SetError::BadValue) => {
-                    return Err(ConfigError::new(bad_setting_message(
-                        &format!("{path}:{}: bad setting {key}", index + 1),
-                        key,
-                    )));
+                    return Err(file_setting_error(path, index + 1, key, value.is_empty()));
                 }
             }
         }

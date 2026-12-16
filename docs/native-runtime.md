@@ -1,5 +1,9 @@
 # Native iOS runtime: Rust ikernel
 
+On V54, guest updates restore the seven parked wallpaper apps for Settings.
+See [wallpaper testing and IOSurface ownership](port-handoff/wallpaper-guest.md)
+for the memory-pressure report and verification steps.
+
 ## Goal and licensing decision
 
 The target is a Rust implementation of ikernel as the primary iOS runtime.
@@ -9,8 +13,13 @@ hosted build remains unchanged. It is removed only after the replacement is
 phone-validated with the required hardware features and safe return.
 
 The original [Rust port baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
-predates the [current guest build pin](https://github.com/tiann/iDroid/tree/3bf37771725bf09e4e95c1e4a2e5e5575ac6e889).
-The GPL-3.0 submodule and the Rust guest builder both use `3bf37771`.
+predates the [current guest build pin](https://github.com/tiann/iDroid/tree/c554e1d05e7e70794c91dd455c6fee82175e46c1).
+The GPL-3.0-or-later submodule, C++ reference and guest builder use `c554e1d0`.
+The [native GPU stack](port-handoff/gpu-patches.md) now uses that same revision for its lock, manifests, headers and Vulkan shim.
+The [December 16 reference update](https://github.com/tiann/iDroid/compare/c5efe1f58703263a01c37bf9b2a7309d6f10f957...c554e1d05e7e70794c91dd455c6fee82175e46c1)
+brings in the newer guest utilities and GPU patches. The Rust kernel
+remains separately maintained. The reference update alone does not port
+the C++ syscall changes.
 The upstream C++ runtime provides a comparison target. A Rust
 translation or other derivative of that implementation belongs in a
 separately licensed GPL project and runs as an independent executable.
@@ -20,9 +29,46 @@ A submodule or a process boundary alone does not settle distribution terms.
 Before distributing a combined build, verify the licensing arrangement and
 provide the applicable corresponding source, notices, and build materials.
 
-The reference checkout is explicit: `git submodule update --init --checkout -- external/ikernel-oneios`.
-Ordinary hosted builds do not need it. This change does not build, install,
-boot, or ship the submodule, or change the default runtime.
+The [reference checkout](references.md#native-runtime-reference-pin) is optional.
+Normal builds can fetch the pinned commits directly. The C++ comparison binary
+stays out of the runtime package.
+
+## Timer and message costs
+
+RunningBoard uses `MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB` when applications
+change state. Following [XNU's memory-limit query](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_memorystatus.c#L8148-L8174),
+iKernel returns positive limits in MiB and resolves nonpositive limits
+to the same default used by task memory reporting. Exited or missing tasks
+return `ESRCH`. This leaves live memory pressure, the return reserve and
+jetsam unchanged. On SM-S928B, 24C69 logged 88 conversion errors in the
+ten seconds starting at 07:51:00 UTC during app switching.
+
+On 24B156, BackBoard asks IOSurfaceRoot for each surface's transaction
+list while preparing frames. Selector 58 now returns an empty list for
+valid local mappings because iKernel has no transaction producers. Invalid
+requests still fail. See the [guest log counts and host tests](port-handoff/iosurface-transaction-query.md).
+
+The native kqueue timer thread tracks armed deadlines in a bitmap under
+the existing event lock. It skips unrelated knotes, walks full words in
+slot order and retains disabled timers so they accumulate missed ticks.
+One-shot expiry, deletion and child reset clear membership. Mach message
+bodies of 1–24 bytes now use space inside the same 128-byte arena class,
+avoiding a second allocation and free. The layout is private to a fresh
+iKernel session. Neither change requires an image rebuild.
+
+The framebuffer swap resolver can encounter a release flag of `0x1`.
+The IPC object and port-type lookups reject impossible name encodings
+before locking the shared arena. Valid port names still take the normal
+rights and dead-name checks.
+
+Mach and kqueue timer helpers publish their next wake under the timer lock. A rearm at the same or a later deadline avoids a redundant futex wake. Earlier deadlines still wake the worker, and already-expired waits go directly to expiry processing.
+
+Run the isolated deadline selection comparison on the host with
+`cargo test --release --locked --manifest-path runtime/ikernel/Cargo.toml timer_scan_bench -- --ignored --nocapture`.
+The median of seven 50,000-iteration batches on x86-64 with four future
+timers in 256 occupied slots went from 174.8 to 10.3 ns per scan.
+With all 256 timers armed it went from 339.8 to 194.1 ns. This excludes
+registration, thread wakeups and delivery. The workload is synthetic.
 
 ## Code ownership after cutover
 
@@ -39,6 +85,234 @@ ownership. Keep privileged handles in the hardware service. Pass only
 necessary bounded data or explicitly authorized buffer handles, not an arbitrary
 syscall, device ioctl, or address-space proxy. Keep large buffers off the
 control channel and preserve their lifetime through fence completion.
+
+## Native iPhone storage reporting
+
+The default 24B156 guest shares Android `/data`. Passing through the whole host
+capacity made unrelated One UI files count as iOS usage. While stopped, the phone
+tool counts allocated blocks in `ikernel-root`, including the OS and user data.
+It counts hard links once, skips other filesystems and does not follow symlinks.
+Automatic capacity is that usage plus available space above a 2 GiB One UI reserve.
+A custom whole-GiB total can reduce this amount. If host space changes, preparation
+clamps the effective total between usage and the current maximum.
+
+The tool records the measurement and requested total in
+`System/Library/Caches/idroid/oneios-storage`. At launch, iKernel logs
+`ikernel: storage:` and uses one pool of free space. The v3 record tracks
+System, Preboot, Hardware, xART and Update separately. Data is the remaining
+allocation. Each volume contributes its own `ATTR_VOL_SPACEUSED` once.
+The phone tool refreshes older records at stopped preparation and preserves
+the selected limit. OneOS and the CLI include the auxiliary volumes in System.
+The whole `disk0` media has an `IOBlockStorageDevice` provider, so a client
+can follow the boot volume's parents and find the same disk capacity.
+On a native iPhone with a valid storage record, iKernel sets the boolean
+`EmbeddedDeviceTypeRoot` on this provider. The partition library can match
+the device directly and find the same property from a volume's parents.
+Only the boot disk's provider receives the property. This also applies to
+existing installations when iKernel loads the saved registry.
+CacheDelete subtracts System usage from
+the shared capacity to size Data. Giving it the whole guest for both volumes
+previously left no room for app data in that calculation. The registry's Data
+and active Update volumes use the same total as the filesystem calls.
+Free space tracks shared host availability, so changes
+made by Android during a session can affect the live estimate. Preparation refreshes
+the measurement after a session. Without a valid record the old host view remains.
+The [OneOS and CLI controls](building.md#native-ios-storage) change the reported
+capacity. They do not reserve blocks, enforce a write quota, repartition the phone
+or truncate files.
+
+Free space alone does not establish support for installing an iOS update in
+Settings. This native port targets a verified 24B156 image. The size check in
+`softwareupdateservicesd` runs separately from that installer.
+
+**S24 Ultra verification, 2026-12-16.** The OneOS root command and host CLI
+shared a 32 → 36 → 32 GiB limit. Both 1 and 999 GiB were rejected. Automatic
+was restored before switching. The v22 boot logged 27,177,525,248 bytes used
+and 21,710,426,112 available. Settings showed approximately 27.3 GB used of
+49 GB. Its app list stayed on Sizing. Software Update requested 3,798,085,632
+bytes and reported zero shared free bytes even though CacheDelete logged
+21,640,368,128 free bytes.
+
+**S24 Ultra v24.** The 24B156 CacheDelete daemon reads shared free
+space via `APFSIOC_ENTITLED_RESERVE`. Its query now reports the live shared
+pool after the One UI reserve and custom limit. Dedicated reservations are
+zero and requests to change them return `ENOTSUP`. On F2FS and ext4, where
+file clones are independent copies, the app size service can query volume roles
+and enumerate an empty clone map. Reflink filesystems do not advertise this
+map. Software Update reported 21,391,163,392 bytes of shared free space.
+`spaceattributiond` stayed up but could not locate the containing block
+device. Its app sizer reported 26,968,502,272 bytes used and zero capacity.
+It also counted host usage at Preboot and skipped directories after
+unsupported directory statistics calls. Settings remained on Sizing.
+
+**v25 follow-up.** As well as the provider and volume split, the native phone
+answers the 24B156 v3 directory statistics GET on copy-backed volumes using
+allocated blocks. Walks stay below the mount root, skip symlink targets and
+count hard links once per walk. They stop at 64 directory levels, 32,768
+entries per request or 262,144 entries per process per five-second window.
+Incomplete walks return an error. SET and persistent indexes remain unsupported.
+
+**S24 Ultra v25, 2026-12-16.** The runtime reported 48,758,226,944 bytes
+of capacity and 21,399,728,128 available at boot. The guest's app sizer
+reported the same capacity, 374,801,615 bytes for visible apps and positive
+system data in 1.29 seconds. Some paths still requested unsupported SET.
+These totals do not confirm that every app appeared in Settings.
+
+## Native iPhone passcode state
+
+The native software guest has no device passcode facility. Its read-only
+AppleKeyStore device state and extended state now report the same configuration
+as its existing lock-state query. The structured queries previously returned
+zero-filled buffers. On the S24 Ultra v24, SpringBoard reported
+`hasPasscodeSet: YES`, ManagedConfiguration could not read public passcode
+metadata and Software Update asked for a device passcode. On the 2026-12-16
+v25 boot, SpringBoard reported `hasPasscodeSet: NO` and CommCenter reported
+`isPasscodeSet:false`. The public metadata file was still absent. The owner
+confirmed the passcode prompt was gone. The owner's 27.3 download attempt
+failed while loading the update service with `MobileSoftwareUpdateErrorDomain`
+7 and an invalid XPC connection. Launchd recorded failed lookups for the
+disabled `com.apple.mobile.softwareupdated` installer. No Android lock setting, Apple Account
+verification or update authorization is changed. Use a supported OneiOS
+image for upgrades.
+
+## Native iPhone Software Update
+
+Firmware preparation v27 restores `com.apple.mobile.softwareupdated` on
+demand by default. The previous failure occurred during `loadUpdateBrainWithMAOptions`
+before an update payload was confirmed. Stopped-root migration needs the
+original launchd cache. It changes no update preferences and issues no update
+request. Automatic Updates and other iOS clients can still request work.
+The supported native boot path checks a 24B156 device tree and matching
+image hashes. In-place preparation of 27.3 failed on the S24 Ultra.
+Keep automatic updates off during testing.
+
+**S24 Ultra, 2026-12-16, firmware preparation v27.** On 24B156, one
+manual **Update Now** request for 27.3 (24C69) recorded acceptance of the
+terms and displayed **Update Requested**. Settings showed Automatic
+Updates on. Launchd started `softwareupdated` and the service reported
+`loadUpdateBrainWithMAOptions | SUCCESS`. A size query logged error 9
+(`missing InstallationSize`), then `MSUPreflightUpdate | SUCCESS` followed.
+At 04:31:38 UTC, `mobileassetd` returned `MADownloadSuccessful` for
+`com.apple.MobileAsset.SoftwareUpdate` with `downloadSize:3422552064`.
+The update service recorded `DownloadingSU` → `DownloadSucceeded` and
+finished fetching additional assets at 04:32:12 UTC (100% fetching,
+50% overall).
+
+**Preparation failed.** The updater reported 17.1 GB available on Data,
+then waited 30 seconds for `EmbeddedDeviceTypeRoot`. The I/O service
+lookup failed. At 04:32:43 UTC the updater reported
+`failed to init update partition. error 1`. At 04:35:01 UTC
+`softwareupdateservicesd` returned `MobileSoftwareUpdateErrorDomain` 7,
+Settings received `downloadDidFail:withError:` and the service logged
+`[SUSUIDownloadFailedAlertItem] willPresentAlert`. The separate recovery
+service timeout was logged as non-fatal. The phone remained on 24B156.
+
+**Root device lookup.** The original [storage model](#native-iphone-storage-reporting)
+published the Update volume and its capacity, but omitted the root
+property on the block device. A regression test reproduced the empty
+match using the 24B156 partition library's query. With the fix it finds
+exactly one provider, including when the provider already exists.
+The native guest still uses files on Android storage. Its sparse APFS
+container for filesystem checks is separate from the guest files.
+The fix changes no disk image, capacity setting or Android partition.
+
+**S24 Ultra retry, 2026-12-16.** Only the iKernel binary changed in the
+32-file backup. At 04:57:01 UTC the 27.3 updater resolved
+`Using device path /dev/disk0 for EmbeddedDeviceTypeRoot` in 367 µs.
+It then skipped the container, VM and system snapshot, ending with
+`ran out of registry entries without finding a leaf media object`.
+The update service reported the same error 7 during partition preparation.
+The cleanup service also reported error 62 while looking for Preboot.
+
+**APFS media scan.** On the native iPhone, iKernel now fills in the
+physical store's missing `Content Hint` from its APFS type, exposes the
+container's `IOPartitionScheme` superclass, and marks the childless system
+snapshot as a leaf. These are the fields used by the partition walk.
+The change runs as the existing registry loads. It preserves explicit
+metadata and supplies no new disk nodes or mount operations.
+
+The regression test failed on a registry generated from the 24B156
+device tree before this change and passed afterward. To run with a local
+registry, set `ONEIOS_TEST_V54_REGISTRY` to its absolute path when running
+`cargo test --manifest-path runtime/ikernel/Cargo.toml native_apfs_partition_scan`.
+The default test uses a small registry fixture.
+
+**APFS phone verification, 2026-12-16.** The S24 Ultra booted 24B156
+with the [partition metadata fix](https://github.com/akshaynexus/OneiOS/commit/8cb35f176e042fdfbbbdcf09004e61b9761f4e44).
+At 05:11:07 UTC the cleanup service logged `device is APFS formatted`.
+It located Preboot on `disk0s1s3` and reported the Update partition
+already mounted. A manual retry of 27.3 finished fetching at 05:18:15 UTC.
+At 05:18:16 UTC the update service logged `Done creating folder hierarchy
+for update partition`. This verifies partition discovery in the guest.
+The guest mount calls still use the existing Android directory tree.
+
+**Directory lookup.** At 05:18:25 UTC the 24C69 verifier reported
+`expected a directory` for `source/` with mode 41471 (a symlink).
+Software Update wrapped error 7 in `MSU_ERR_CONTENT_HASHES` (21).
+The host regression reproduced that file type. Metadata queries now
+resolve the directory before a final slash inside the guest. Without
+the slash, `lstat` still reports the link. Tests cover absolute and
+relative targets, descriptor-relative lookups, non-directories, missing
+targets, loops and the Darwin `/.nofollow/` prefix. The change leaves
+mutating operations and package verification unchanged.
+
+**Verified on the S24 Ultra, 2026-12-16.** The next manual download
+finished at 05:42:54 UTC. The verifier got past `source/` and reached
+`Verifying with the pre.bom`. At 05:43:33 UTC, error 3 reported
+`'./.file' is missing` on the installed root and recommended a full
+replacement. The previous extractor omitted this APFS entry. Fresh
+extraction now retains the actual entry and the guest's mode and ownership
+on Linux and Android. The host fixture checks the zero-byte file, mode
+0000 and owner 0:80. This change postdates the 24C69 phone installation.
+The guest also has a modified launchd cache and a prepared dyld cache. A stock
+delta requires the original system files. There is no native OTA
+snapshot or restore handoff to apply it to the extracted directory.
+
+### Staged native 27.3 upgrade
+
+The [V54 staging commands](building.md#stage-a-native-273-upgrade) take
+build and archive member pins from a verified hardware profile. The
+24C69 recovery kept the 24B156 image set, default
+profile and hosted XNU installation unchanged. The phone builds a
+separate root and APFS metadata disk, then copies the stopped guest's
+`private/var` and `private/xarts` locally. The original remains the
+rollback copy. Changes after selection belong to the selected root.
+
+Before changing registration or copying the new guest into place, the
+updater compares the two Data trees to their stopped originals. It checks
+directory entries, file bytes, links, Unix permissions and ownership. On
+Android and Linux it also checks `user.*` attributes, including guest
+ownership and document IDs. The installer verifies all four OneiOS app
+members against the staged runtime and checks the root again after migration.
+
+Selection records the identities of the active and staged root and disk
+directories in `.v54-exchange` under the stage lock. It syncs the filesystem
+before exchange on Android and Linux. Removing the journal commits the
+verified change. Normal preparation recovers an interrupted selection to the
+original pair. Unrecognized identities stop recovery. Host fixtures covered
+each interrupted state and refused a missing or altered app, changed file
+contents and an incorrect link. Full OneOS migration still needs phone testing.
+
+The selected device tree and SystemVersion build must agree. The V54
+compositor uses fixed QuartzCore addresses only for the matching cache
+UUID and original instruction words. New layouts keep the native Metal path.
+
+**SM-S928B, 2026-12-16.** The first boot reported
+`BootedOSVersion = 24C69` while all display swaps decoded as surface 0.
+Selector 5 supplied 2096 bytes. The corrected iKernel decoded swap 1,
+surface 2, BGRA and reported `guest ready: first frame (it has content)`
+at 498517.168. The iOS log again confirmed 24C69. The original Data
+stayed on the phone. Returning to the old root requires restoration of
+the offloaded firmware folders. This test used the full restore firmware.
+
+**Transfer cleanup.** A published root runs from its extracted files. The
+[cleanup command](building.md#stage-a-native-273-upgrade) verifies the
+selected firmware profile, installed tree and both copies of the encrypted
+SystemOS transfer before removing the phone's staging copy. On this S24
+Ultra the command reclaimed 2,483,027,968 bytes while iOS was running.
+Available space rose from 4.95 to 7.43 GB with the 2 GiB reserve unchanged.
+A second check found no duplicate. The next 24C69 boot reported 7.50 GB
+available. The host source, old guest Data and rollback archive remain.
 
 ## First deliverable and cutover gates
 
@@ -105,6 +379,31 @@ hosted XNU continues to use its virtio input adapter.
 driver bridge for the separate GPL `ikernel` and `ikernel-gpuhost` executables. Hosted XNU (`engine=xnu`) remains the
 shipping default until phone validation passes.
 
+### First switch and loader check
+
+In [issue #299](https://github.com/akshaynexus/OneiOS/issues/299) the SM-S938B
+passed the 0.1.84 image checks and started the GPU host. The first exec failed
+on the missing `System/Cryptexes/OS/System/Library/Caches/com.apple.dyld`
+directory under the native root. The launcher exited 134, the supervisor returned
+4 and One UI recovered. The raw hosted volumes alone could pass preflight.
+
+The [first switch](building.md#first-ikernel-switch-on-iphone182-24b156) now builds
+the missing default root and its sibling disk in private staging. The loader's
+`--check-root` follows guest paths for launchd, dyld and the shared cache. It checks
+the arm64 Mach-O headers, cache mappings, and the presence and UUID of each
+declared subcache without mapping the cache or starting launchd. A failed check
+leaves any existing root intact. A successful install publishes the root last.
+
+**Host validation only.** A Linux replay extracted the original 24B156 volumes,
+checked the resulting root, rejected a missing `.01` subcache and accepted it
+again after restoration. An upgrade replay installed all five bundled service files,
+kept AirPlay preferences, the stock job backup and service overrides byte-identical,
+and skipped reinstallation on the next check. The test substituted the disk signature for the
+Android-only guest formatter. No S25 Ultra boot was performed. On the phone,
+verify `iKernel root prepared` followed by a new `Preflight passed`, launchd
+survival, first scanout and a successful return to One UI. The next switch
+must reuse the root without extracting the image again.
+
 ### Full resources and bounded realtime
 
 - **Full hardware resources (owner decision 2026-12-12):** before spawning any thread or child, `xnuhost` widens its
@@ -131,6 +430,18 @@ shipping default until phone validation passes.
   `ikernel`. An early exit, broken pipe, or 15-second deadline fails setup and runs session cleanup. Each
   child gets `PR_SET_PDEATHSIG(SIGKILL)` and a dedicated log reader thread (`childlog.rs`) that forwards output to
   `xnuhost.log` and connects host links on demand as `ikernel` announces them (no retry timer loops).
+- During memory stalls, the Android GPU host can reclaim unused bionic pages even when shader compilation
+  has finished. See [GPU host reclaim and import ownership](booter.md) for the thresholds.
+  On 2026-12-15, [#314](https://github.com/akshaynexus/OneiOS/issues/314),
+  [#316](https://github.com/akshaynexus/OneiOS/issues/316) and [#317](https://github.com/akshaynexus/OneiOS/issues/317)
+  all showed jetsam followed by GPU host signal 9. The logs identify neither the sender nor a unique allocation site.
+  The S24 Ultra ran the updated iKernel and GPU host for 248 seconds on 24B156 with native cellular on,
+  logged `memory pressure: PSI reclaim armed` and 26,662 swaps, then returned to One UI in place on request.
+  This run did not reach jetsam or exercise the pressure purge. The disconnect race is covered by
+  `disconnected_surface_import_is_reclaimed_after_device_reply` in the GPU host suite.
+- If the OS cannot start a worker for a new GPU client, gpu-host closes just that client socket and keeps accepting
+  other clients. It logs the first failure in a streak. Existing render and display connections are not closed by
+  this path. This handles thread-creation failure, not a driver allocation failure or a kernel OOM kill.
 - On a stop signal (graceful `SIGTERM` to `launchd` for `return-graceful-ms`, or immediate on a second signal) or
   `launchd` exit, `xnuhost` stops all bridges and the scanout receiver, kills and reaps every descendant from `/proc`,
   and closes DRM (`DROP_MASTER`).
@@ -406,6 +717,16 @@ guest reply. AirPlay mirroring still needs a compatible receiver test.
 
 ### iDroid backports
 
+The [second pass](port-handoff/idroid-next.md) covers kqueue teardown, socket
+readiness, VM and memory accounting, Mach semaphore and process exit ordering,
+workgroup sizes, one-time initialization, IOSurface values and GPU transport.
+Run `oneios-tool phone ikernel backportcheck` with the takeover root stopped.
+
+The [December 15 review](port-handoff/idroid-c5efe1f5.md) covers the update to
+`c5efe1f5`, the named-semaphore and Mach handle fixes verified on the S24 Ultra,
+and the original queue, memory and scheduling findings. See also the
+[guest helper changes](port-handoff/idroid-guest-c5efe1f5.md).
+
 The [December 14 review](port-handoff/idroid-60c27551.md) covers 215 upstream commits
 through `73f15079`, including the earlier baseline-to-pin range. Selected Rust changes
 cover Mach thread identity, IOKit registration, CoreVideo row alignment and
@@ -436,18 +757,18 @@ distinguishes confirmed presentation from ignored completion events and
 only retires a buffer after confirmed replacement. Live cgroup and DRM
 integration remain open.
 
+## December 13 baseline
+
 The `runtime/ikernel`, `runtime/ikernel-gpuhost`, `runtime/xnuhost` (`--mode
 ikernel`), `tools/oneios-tool/crates/oneios-fwprep`, and `app/` (`oneios`
-branch) implementations are host-tested, cross-compiled for
+branch) implementations were host-tested, cross-compiled for
 `aarch64-linux-android` at upstream iDroid `3bf37771`, and phone-booted to
 SpringBoard on **iOS 27.2.1 (`24B156`, `iPhone18,2`)** on the S24 Ultra
 (`SM-S928B`).
 
-## Current workstream status (2026-12-13)
-
-The 1:1 Rust port lives in `runtime/ikernel`, `runtime/ikernel-gpuhost`, and
-`tools/oneios-tool/crates/oneios-fwprep` (GPL-3.0-or-later, synced to
-`tiann/iDroid` `3bf37771` via submodule `external/ikernel-oneios`). MIT
+The Rust port lives in `runtime/ikernel`, `runtime/ikernel-gpuhost`, and
+`tools/oneios-tool/crates/oneios-fwprep` (GPL-3.0-or-later). See the
+[December 15 review](port-handoff/idroid-c5efe1f5.md) for subsequent changes. MIT
 `xnuhost` (`runtime/xnuhost/src/ikernel_host/`) owns the supervisor, uncapped
 CPU/GPU/RAM resource handoff, bounded realtime policy, hardware adapters, and
 zero-copy `@oneios-scanout` KMS receiver. The C++ reference remains available
@@ -467,7 +788,7 @@ and obtain the owner's approval before cutover.
 
 ## What ikernel uses on the S24 Ultra
 
-This assessment follows the pinned iDroid `3bf37771` implementation and the
+This assessment follows the earlier iDroid `3bf37771` implementation and the
 OneiOS takeover contract. iDroid's upstream tested firmware differs from our
 target iPhone18,2 **iOS 27.2.1 (`24B156`)** image on SM-S928B (Adreno 750).
 The comparisons below describe implementation paths.
@@ -513,3 +834,80 @@ at 319894.127. No Chrono abort followed during the first lock and wake. The AOD
 request lasted 38.998 seconds and the active display controller then measured 119.8 FPS.
 The two locked samples had an unchanged frame retirement timestamp and zero new
 frames. Physical self-refresh remains unmeasured.
+
+### Native clock and child notifications (2026-12-15)
+
+The 24 MHz guest clock scales 19.2 MHz counters by 5/4 and 38.4 MHz
+counters by 5/8 with shifts and adds. The quotient remains rounded down
+even across the high end of the 64-bit counter. Other counter frequencies
+retain the general conversion. The host test compares both fast paths
+with wide arithmetic at small values and near overflow.
+
+On signal delivery and sigsuspend, the child-reap flags are read before
+attempting a destructive exchange. A thread only claims a pending request
+when the exchange succeeds. This avoids writing shared cache lines on the
+common empty path. Child exit notification and waitpid semantics are unchanged.
+
+### Region lookups and Mach message storage (2026-12-15)
+
+Memory objects and mach_vm_region now share a single reader for
+/proc/self/maps. For a complete chunk, it checks the final mapping and
+skips addresses below the query by binary search. Split records use
+the original line assembly. Each lookup reads current mappings, including
+changes of protection. The region call skips PROT_NONE reservations and
+retains the logical copy-on-write permissions. On the Linux host, a
+standalone optimized comparison near the end of 4,096 alternating
+protection regions measured median 579 µs before and 285 µs after for
+the memory-object lookup (nine pairs of 50 lookups). This is a synthetic
+host measurement.
+
+The 128-byte message block still fits up to 24 body bytes. A message
+without descriptors and 25–128 body bytes now uses one 256-byte block.
+One descriptor plus up to 64 body bytes (60 for a 16-byte wire descriptor)
+also fits that block. This removes one or two trips through the shared
+allocator on both send and retirement. For 25–48 bytes without descriptors
+the single allocation uses 64 more bytes while queued. Out-of-line data
+keeps its own allocation. Tests cover both successful receives and
+too-small receive buffers across these boundaries.
+
+The native framebuffer worker wakes on the transition from an empty
+queue to pending work. It releases superseded surfaces outside the lock
+and keeps retire signals until the selected swap finishes or times out.
+The framebuffer report counts coalesced swaps per window, excluding
+power-off flushes. Queue time measures dispatch to dequeue for the
+selected swap. Present time measures the synchronous GPU host call.
+
+On SM-S928 with the staged driver, BackBoard on 24B156 can submit new
+frames without a retire event while the worker is presenting an earlier
+frame. Coalescing skips stale presents but leaves the GPU rendering them.
+With `ikernel-swap-pacing=1` the next SwapBegin waits when the queue
+contains only unfenced surfaces. The worker wakes the producer at
+dequeue, before it starts the next present. The wait releases the
+queue lock. Normally the timeout is two refresh periods (16.67 ms at
+120 Hz). With two or more pending or a previous GPU present longer
+than two periods, repeated short timeouts would let the producer
+overwrite a surface still in use. On the S24 Ultra the timeout then
+allows three times the previous present duration, bounded to 100–250 ms.
+Two pending frames get the full 250 ms recovery window. These are
+deadlines. A dequeue wakes the producer immediately, and a fast present
+restores the normal timeout once the backlog clears. Power-off flushes and the
+arrival of blank, unresolved or event-bearing records also wake the
+producer. SwapEnd remains asynchronous. No refresh rate,
+surface hold or fence changes. The per-window `SwapBegin` counters
+record how many calls waited and how many timed out. See the
+[device measurements](gpu.md#s24-ultra-swap-pacing).
+
+## Executable UUIDs in native process queries
+
+The S24 Ultra 24B156 native sign-in trace included `akd` and `adid` messages
+with an all-zero UUIDText lookup. iKernel had left the main executable UUID
+empty in both `PROC_PIDUNIQIDENTIFIERINFO` and `PROC_PIDT_BSDINFOWITHUNIQID`.
+The loader now reads `LC_UUID` from the selected Mach-O slice. A fork inherits
+that value. An exec publishes the new path and UUID together before notifying
+observers, with zero for an image that lacks a valid UUID command.
+
+Host tests cover command bounds, both query layouts, short buffers, exec and
+process slot reuse. The S24 Ultra v24 log resolved the names and executable
+messages of `akd`, `adid` and `spaceattributiond`. Existing traces retain their old
+UUIDs. This change supplies executable metadata only and leaves Apple Account
+verification unchanged.

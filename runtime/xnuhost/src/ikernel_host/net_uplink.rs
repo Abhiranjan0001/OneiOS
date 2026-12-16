@@ -4877,6 +4877,11 @@ mod tests {
         send_msg(&all, CTL_OP_FILTER, 0, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         send_msg(&wifi, CTL_OP_FILTER, 0, &[1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
         send_msg(&none, CTL_OP_SUBSCRIBE, 0, &[]);
+        // Subscribe/filter takes no reply. A reply on each listener socket proves its preceding request ran
+        // before the command socket can start the scan; sending on different sockets does not order the server.
+        for listener in [&all, &wifi, &none] {
+            assert_eq!(call(listener, CTL_OP_GET_STATE, &[]).0, 0);
+        }
 
         // GET_STATE: clean unassociated handoff to iOS (no Android network inherited).
         let (rc, st) = call(&cmd, CTL_OP_GET_STATE, &[]);

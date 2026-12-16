@@ -2399,9 +2399,343 @@ mod kms {
         AtomicFenceKind::PageFlipEvent { crtc, active_prop: crtc_active }
     }
 
-    fn test_modeset_arrays(raw: RawFd, arrays: &mut ModesetArrays) -> bool {
+    // Disable only the selected CRTC and its attached planes.
+    fn crtc_reset_arrays(
+        connector: u32,
+        crtc: u32,
+        (conn_crtc, active, mode): (u32, u32, u32),
+        planes: &[(u32, u32, u32, u32)],
+    ) -> ModesetArrays {
+        let mut a = ModesetArrays {
+            objs: vec![connector, crtc],
+            count_props: vec![1, 2],
+            props: vec![conn_crtc, active, mode],
+            values: vec![0, 0, 0],
+        };
+        for &(plane, bound_crtc, fb_prop, crtc_prop) in planes {
+            if bound_crtc == crtc {
+                a.objs.push(plane);
+                a.count_props.push(2);
+                a.props.extend_from_slice(&[fb_prop, crtc_prop]);
+                a.values.extend_from_slice(&[0, 0]);
+            }
+        }
+        a
+    }
+
+    #[test]
+    fn crtc_reset_leaves_other_crtcs_and_unused_planes_untouched() {
+        let a = crtc_reset_arrays(
+            70,
+            210,
+            (11, 12, 13),
+            &[(161, 210, 17, 18), (186, 210, 27, 28), (190, 211, 37, 38), (191, 0, 47, 48)],
+        );
+
+        assert_eq!(a.objs, vec![70, 210, 161, 186]);
+        assert_eq!(a.count_props, vec![1, 2, 2, 2]);
+        assert_eq!(a.props, vec![11, 12, 13, 17, 18, 27, 28]);
+        assert_eq!(a.values, vec![0; 7]);
+    }
+
+    // Activate the mode before attaching any planes.
+    fn mode_only_arrays(
+        connector: u32,
+        crtc: u32,
+        (conn_crtc, active, mode): (u32, u32, u32),
+        frame_trigger: Option<(u32, u64, u64)>,
+        blob: u32,
+    ) -> ModesetArrays {
+        let mut a = ModesetArrays {
+            objs: vec![connector, crtc],
+            count_props: vec![1, 2],
+            props: vec![conn_crtc],
+            values: vec![u64::from(crtc)],
+        };
+
+        if let Some((id, _, value)) = frame_trigger {
+            a.props.push(id);
+            a.values.push(value);
+            a.count_props[0] += 1;
+        }
+
+        a.props.extend_from_slice(&[active, mode]);
+        a.values.extend_from_slice(&[1, u64::from(blob)]);
+
+        a
+    }
+
+    #[test]
+    fn mode_only_activates_crtc_without_attaching_planes() {
+        let a = mode_only_arrays(70, 210, (11, 12, 13), None, 500);
+
+        assert_eq!(a.objs, vec![70, 210]);
+        assert_eq!(a.count_props, vec![1, 2]);
+        assert_eq!(a.props, vec![11, 12, 13]);
+        assert_eq!(a.values, vec![210, 1, 500]);
+
+        let b = mode_only_arrays(70, 210, (11, 12, 13), Some((14, 2, 0)), 500);
+
+        assert_eq!(b.objs, vec![70, 210]);
+        assert_eq!(b.count_props, vec![2, 2]);
+        assert_eq!(b.props, vec![11, 14, 12, 13]);
+        assert_eq!(b.values, vec![210, 0, 1, 500]);
+    }
+
+    pub fn prepare_active_crtc_mode(
+        raw: RawFd,
+        connector: u32,
+        crtc: u32,
+        p: &AtomicModesetProps,
+        mode: &ModeInfo,
+    ) -> Result<String, String> {
+        let mut blob = CreateBlob {
+            data: mode as *const ModeInfo as u64,
+            length: std::mem::size_of::<ModeInfo>() as u32,
+            blob_id: 0,
+        };
+
+        if !call(raw, CREATEPROPBLOB, &mut blob) || blob.blob_id == 0 {
+            return Err(format!("mode-only CREATEPROPBLOB: {}", std::io::Error::last_os_error()));
+        }
+
+        let result = (|| -> Result<String, String> {
+            let mut a = mode_only_arrays(
+                connector,
+                crtc,
+                (p.conn_crtc_id, p.crtc_active, p.crtc_mode_id),
+                p.conn_frame_trigger,
+                blob.blob_id,
+            );
+
+            if !test_modeset_arrays(raw, &mut a) {
+                return Err(format!("mode-only TEST_ONLY: {}", std::io::Error::last_os_error()));
+            }
+
+            let mut req = Atomic {
+                flags: ATOMIC_ALLOW_MODESET,
+                count_objs: a.objs.len() as u32,
+                objs_ptr: a.objs.as_mut_ptr() as u64,
+                count_props_ptr: a.count_props.as_mut_ptr() as u64,
+                props_ptr: a.props.as_mut_ptr() as u64,
+                prop_values_ptr: a.values.as_mut_ptr() as u64,
+                reserved: 0,
+                user_data: 0,
+            };
+
+            if !call(raw, ATOMIC, &mut req) {
+                return Err(format!("mode-only commit: {}", std::io::Error::last_os_error()));
+            }
+
+            let cp = object_props(raw, crtc, OBJECT_CRTC);
+
+            let active = find_prop_opt(&cp, "ACTIVE").map(|(_, v)| v);
+
+            let mode_id = find_prop_opt(&cp, "MODE_ID").map(|(_, v)| v);
+
+            let connector_props = object_props(raw, connector, OBJECT_CONNECTOR);
+
+            let bound = find_prop_opt(&connector_props, "CRTC_ID").map(|(_, v)| v);
+
+            let mut state = Crtc { crtc_id: crtc, ..Default::default() };
+
+            let getcrtc = iowr(0xa1, std::mem::size_of::<Crtc>());
+
+            let got = call(raw, getcrtc, &mut state);
+
+            let note = format!(
+                "ACTIVE={active:?} MODE_ID={mode_id:?} \
+                 connector_CRTC_ID={bound:?} \
+                 GETCRTC={got} mode_valid={} mode={}x{}",
+                state.mode_valid, state.mode.hdisplay, state.mode.vdisplay
+            );
+
+            if active != Some(1)
+                || mode_id != Some(u64::from(blob.blob_id))
+                || bound != Some(u64::from(crtc))
+                || !got
+                || state.mode_valid == 0
+                || state.mode.hdisplay != mode.hdisplay
+                || state.mode.vdisplay != mode.vdisplay
+            {
+                return Err(format!("mode-only readback mismatch: {note}"));
+            }
+
+            Ok(note)
+        })();
+
+        let mut destroy = DestroyBlob { blob_id: blob.blob_id };
+
+        let _ = call(raw, DESTROYPROPBLOB, &mut destroy);
+
+        result
+    }
+
+    pub enum Recovery<T> {
+        Unsafe(String),
+        Legacy(String),
+        Active(T),
+    }
+
+    // SETCRTC also changes connector routing. Only allow it after verifying exclusive ownership.
+    pub fn recover_modeset<T>(
+        ownership: Result<u32, String>,
+        retry: impl FnOnce(u32) -> Result<T, String>,
+    ) -> Recovery<T> {
+        match ownership {
+            Err(why) => Recovery::Unsafe(why),
+            Ok(prop) => match retry(prop) {
+                Ok(props) => Recovery::Active(props),
+                Err(why) => Recovery::Legacy(why),
+            },
+        }
+    }
+
+    #[test]
+    fn recovery_preserves_legacy_fallback_only_for_exclusive_crtc() {
+        let failed = recover_modeset::<()>(Ok(11), |_| Err("plane-only TEST_ONLY".into()));
+        assert!(matches!(failed, Recovery::Legacy(why) if why == "plane-only TEST_ONLY"));
+        let shared = recover_modeset::<()>(Err("shared".into()), |_| panic!("must not touch shared CRTC"));
+        assert!(matches!(shared, Recovery::Unsafe(_)));
+        assert!(matches!(recover_modeset(Ok(11), Ok), Recovery::Active(11)));
+    }
+
+    pub fn exclusive_crtc_property(raw: RawFd, connector: u32, crtc: u32, connectors: &[u32]) -> Result<u32, String> {
+        enable_atomic_caps(raw)?;
+
+        let conn_props = object_props(raw, connector, OBJECT_CONNECTOR);
+        let (conn_crtc, attached) = find_prop_opt(&conn_props, "CRTC_ID").ok_or("reset: missing connector CRTC_ID")?;
+
+        if attached != 0 && attached != u64::from(crtc) {
+            return Err("reset: connector belongs to another CRTC".into());
+        }
+
+        for &other in connectors {
+            if other == connector {
+                continue;
+            }
+
+            let props = object_props(raw, other, OBJECT_CONNECTOR);
+            let (_, bound) = find_prop_opt(&props, "CRTC_ID").ok_or("reset: cannot verify another connector")?;
+
+            if bound == u64::from(crtc) {
+                return Err("reset: CRTC shared by another connector".into());
+            }
+        }
+        Ok(conn_crtc)
+    }
+
+    pub fn reset_crtc_for_modeset(
+        raw: RawFd,
+        connector: u32,
+        crtc: u32,
+        crtc_idx: usize,
+        conn_crtc: u32,
+    ) -> Result<(), String> {
+        let props = object_props(raw, crtc, OBJECT_CRTC);
+        let active = find_prop(&props, "reset CRTC", "ACTIVE")?;
+        let mode = find_prop(&props, "reset CRTC", "MODE_ID")?;
+
+        let (candidates, plane_props) = discover_planes(raw, crtc_idx)?;
+        let mut planes = Vec::new();
+
+        for p in candidates.iter().filter(|p| p.crtc_id == crtc) {
+            let (_, props) = plane_props
+                .iter()
+                .find(|(id, _)| *id == p.plane_id)
+                .ok_or("reset: missing attached plane properties")?;
+
+            planes.push((
+                p.plane_id,
+                p.crtc_id,
+                find_prop(props, "reset plane", "FB_ID")?,
+                find_prop(props, "reset plane", "CRTC_ID")?,
+            ));
+        }
+
+        let mut a = crtc_reset_arrays(connector, crtc, (conn_crtc, active, mode), &planes);
+
+        if !test_modeset_arrays(raw, &mut a) {
+            return Err(format!("reset TEST_ONLY: {}", std::io::Error::last_os_error()));
+        }
+
         let mut req = Atomic {
-            flags: ATOMIC_TEST_ONLY | ATOMIC_ALLOW_MODESET,
+            flags: ATOMIC_ALLOW_MODESET,
+            count_objs: a.objs.len() as u32,
+            objs_ptr: a.objs.as_mut_ptr() as u64,
+            count_props_ptr: a.count_props.as_mut_ptr() as u64,
+            props_ptr: a.props.as_mut_ptr() as u64,
+            prop_values_ptr: a.values.as_mut_ptr() as u64,
+            reserved: 0,
+            user_data: 0,
+        };
+
+        if !call(raw, ATOMIC, &mut req) {
+            return Err(format!("reset commit: {}", std::io::Error::last_os_error()));
+        }
+
+        Ok(())
+    }
+
+    fn strip_modeset_objects(a: &mut ModesetArrays) {
+        let n = (a.count_props[0] + a.count_props[1]) as usize;
+        drop(a.objs.drain(..2));
+        drop(a.count_props.drain(..2));
+        drop(a.props.drain(..n));
+        drop(a.values.drain(..n));
+    }
+
+    #[test]
+    fn plane_attach_excludes_connector_and_crtc_properties() {
+        let mut a = ModesetArrays {
+            objs: vec![70, 210, 100, 161],
+            count_props: vec![1, 2, 2, 2],
+            props: vec![11, 12, 13, 20, 21, 30, 31],
+            values: vec![210, 1, 500, 71, 210, 71, 210],
+        };
+
+        strip_modeset_objects(&mut a);
+
+        assert_eq!(a.objs, vec![100, 161]);
+        assert_eq!(a.count_props, vec![2, 2]);
+        assert_eq!(a.props, vec![20, 21, 30, 31]);
+        assert_eq!(a.values, vec![71, 210, 71, 210]);
+    }
+
+    pub fn atomic_plane_attach(
+        raw: RawFd,
+        connector: u32,
+        crtc: u32,
+        p: &AtomicModesetProps,
+        mode: &ModeInfo,
+        fb: u32,
+        src: (u32, u32),
+    ) -> Result<(), (String, Option<i32>)> {
+        let mut arrays =
+            build_modeset_arrays(connector, crtc, p, 0, fb, mode.hdisplay as u32, mode.vdisplay as u32, src);
+
+        strip_modeset_objects(&mut arrays);
+
+        if !submit_arrays(raw, &mut arrays, ATOMIC_TEST_ONLY) {
+            let e = std::io::Error::last_os_error();
+            return Err((format!("plane-only TEST_ONLY: {e}"), e.raw_os_error()));
+        }
+
+        if !submit_arrays(raw, &mut arrays, 0) {
+            let e = std::io::Error::last_os_error();
+            return Err((format!("plane-only commit: {e}"), e.raw_os_error()));
+        }
+
+        Ok(())
+    }
+
+    fn test_modeset_arrays(raw: RawFd, arrays: &mut ModesetArrays) -> bool {
+        submit_arrays(raw, arrays, ATOMIC_TEST_ONLY | ATOMIC_ALLOW_MODESET)
+    }
+
+    fn submit_arrays(raw: RawFd, arrays: &mut ModesetArrays, flags: u32) -> bool {
+        let mut req = Atomic {
+            flags,
             count_objs: arrays.objs.len() as u32,
             objs_ptr: arrays.objs.as_mut_ptr() as u64,
             count_props_ptr: arrays.count_props.as_mut_ptr() as u64,
@@ -2431,6 +2765,18 @@ mod kms {
         mode: &ModeInfo,
         initial_fb: u32,
         src: (u32, u32),
+    ) -> Result<(AtomicModesetProps, PlaneProps, Option<String>), String> {
+        probe_atomic_modeset_path(raw, connector, (crtc, crtc_idx), mode, initial_fb, src, false)
+    }
+
+    pub fn probe_atomic_modeset_path(
+        raw: RawFd,
+        connector: u32,
+        (crtc, crtc_idx): (u32, usize),
+        mode: &ModeInfo,
+        initial_fb: u32,
+        src: (u32, u32),
+        planes_only: bool,
     ) -> Result<(AtomicModesetProps, PlaneProps, Option<String>), String> {
         enable_atomic_caps(raw)?;
         let conn_label = format!("connector {connector}");
@@ -2488,7 +2834,7 @@ mod kms {
                     length: std::mem::size_of::<ModeInfo>() as u32,
                     blob_id: 0,
                 };
-                if call(raw, CREATEPROPBLOB, &mut blob) && blob.blob_id != 0 {
+                if planes_only || (call(raw, CREATEPROPBLOB, &mut blob) && blob.blob_id != 0) {
                     let mut last_err: Option<std::io::Error> = None;
                     'search: for partner_id in partners {
                         let Some((_, partner_raw)) = plane_props_list.iter().find(|(id, _)| *id == partner_id) else {
@@ -2510,15 +2856,23 @@ mod kms {
                             cand.target.split_plane = Some((right_p.plane, right_p.fb_id));
                             let mut arrays =
                                 build_modeset_arrays(connector, crtc, &cand, blob.blob_id, initial_fb, w, h, src);
-                            if test_modeset_arrays(raw, &mut arrays) {
+                            let valid = if planes_only {
+                                strip_modeset_objects(&mut arrays);
+                                submit_arrays(raw, &mut arrays, ATOMIC_TEST_ONLY)
+                            } else {
+                                test_modeset_arrays(raw, &mut arrays)
+                            };
+                            if valid {
                                 base = cand;
                                 break 'search;
                             }
                             last_err = Some(std::io::Error::last_os_error());
                         }
                     }
-                    let mut destroy = DestroyBlob { blob_id: blob.blob_id };
-                    let _ = call(raw, DESTROYPROPBLOB, &mut destroy);
+                    if blob.blob_id != 0 {
+                        let mut destroy = DestroyBlob { blob_id: blob.blob_id };
+                        let _ = call(raw, DESTROYPROPBLOB, &mut destroy);
+                    }
                     if base.right.is_none() {
                         let err_s = last_err.map_or_else(|| "none".into(), |e| e.to_string());
                         split_note = Some(format!(
@@ -2545,13 +2899,25 @@ mod kms {
         fb: u32,
         src: (u32, u32),
     ) -> Result<(), String> {
+        atomic_modeset_with_errno(raw, connector, crtc, p, mode, fb, src).map_err(|(message, _)| message)
+    }
+
+    pub fn atomic_modeset_with_errno(
+        raw: RawFd,
+        connector: u32,
+        crtc: u32,
+        p: &AtomicModesetProps,
+        mode: &ModeInfo,
+        fb: u32,
+        src: (u32, u32),
+    ) -> Result<(), (String, Option<i32>)> {
         let mut blob = CreateBlob {
             data: mode as *const ModeInfo as u64,
             length: std::mem::size_of::<ModeInfo>() as u32,
             blob_id: 0,
         };
         if !call(raw, CREATEPROPBLOB, &mut blob) || blob.blob_id == 0 {
-            return Err(format!("CREATEPROPBLOB('{}'): {}", mode_name(mode), std::io::Error::last_os_error()));
+            return Err((format!("CREATEPROPBLOB('{}'): {}", mode_name(mode), std::io::Error::last_os_error()), None));
         }
         let mut arrays =
             build_modeset_arrays(connector, crtc, p, blob.blob_id, fb, mode.hdisplay as u32, mode.vdisplay as u32, src);
@@ -2570,7 +2936,7 @@ mod kms {
         let mut destroy = DestroyBlob { blob_id: blob.blob_id };
         let _ = call(raw, DESTROYPROPBLOB, &mut destroy);
         if let Some(e) = err {
-            return Err(format!("ATOMIC(ALLOW_MODESET, '{}'): {e}", mode_name(mode)));
+            return Err((format!("ATOMIC(ALLOW_MODESET, '{}'): {e}", mode_name(mode)), e.raw_os_error()));
         }
         Ok(())
     }
@@ -3661,21 +4027,23 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                 if let Some(ref note) = split_note {
                     logi!("display: KMS dual-SSPP split skipped ({note}); using single plane {}", primary_plane.plane);
                 }
-                let mut modeset_res = kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
-                if let Err(ref why) = modeset_res {
+                let mut modeset_res =
+                    kms::atomic_modeset_with_errno(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
+                if let Err((ref why, _)) = modeset_res {
                     if ms_props.right.is_some() {
                         logi!(
                             "display: KMS dual-SSPP atomic modeset failed ({why}); retrying single plane {}",
                             primary_plane.plane
                         );
                         ms_props = ms_props.without_split(primary_plane);
-                        modeset_res = kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
+                        modeset_res =
+                            kms::atomic_modeset_with_errno(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
                     }
                 }
                 // The SDE may refuse to scale a smaller frame up (or a driver without the scaler): the panel keeps its
                 // mode and the frame is centred in the buffer, exactly as before.
                 if modeset_res.is_err() && src != (mode.hdisplay as u32, mode.vdisplay as u32) {
-                    let why = modeset_res.as_ref().err().cloned().unwrap_or_default();
+                    let why = modeset_res.as_ref().err().map(|(why, _)| why.clone()).unwrap_or_default();
                     loge!(
                         "display: the SDE refused to scale {}x{} to {}x{} ({why}); the frame is centred instead",
                         src.0,
@@ -3684,7 +4052,62 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                         mode.vdisplay
                     );
                     src = (w, h);
-                    modeset_res = kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
+                    modeset_res =
+                        kms::atomic_modeset_with_errno(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
+                }
+
+                // SM8850 may validate planes against a zero-sized adjusted
+                // CRTC mode after Android releases the display. Force one
+                // complete disable/re-enable cycle, then rediscover planes.
+                if c.engine == config::Engine::Ikernel
+                    && c.host.as_ref().is_some_and(|h| h.0.name == "galaxy-s26-ultra")
+                    && matches!(&modeset_res, Err((_, Some(libc::E2BIG))))
+                {
+                    logi!("display: SM8850 KMS E2BIG: resetting CRTC {crtc}");
+
+                    if res.count_connectors as usize > connectors.len() {
+                        loge!("display: cannot safely reset: connector list truncated");
+                        return Err(());
+                    }
+
+                    let ownership = kms::exclusive_crtc_property(
+                        raw,
+                        *connector,
+                        crtc,
+                        &connectors[..res.count_connectors as usize],
+                    );
+                    match kms::recover_modeset(ownership, |conn_crtc| {
+                        kms::reset_crtc_for_modeset(raw, *connector, crtc, crtc_idx, conn_crtc)?;
+                        logi!("display: SM8850 CRTC reset committed");
+                        let note = kms::prepare_active_crtc_mode(raw, *connector, crtc, &ms_props, &mode)?;
+                        logi!("display: SM8850 mode-only committed: {note}");
+                        let (props, _, note) = kms::probe_atomic_modeset_path(
+                            raw,
+                            *connector,
+                            (crtc, crtc_idx),
+                            &mode,
+                            bufs[0].fb,
+                            src,
+                            true,
+                        )?;
+                        if let Some(note) = note {
+                            logi!("display: post-reset split probe: {note}");
+                        }
+                        kms::atomic_plane_attach(raw, *connector, crtc, &props, &mode, bufs[0].fb, src)
+                            .map_err(|(why, _)| why)?;
+                        Ok(props)
+                    }) {
+                        kms::Recovery::Unsafe(why) => {
+                            loge!("display: cannot safely reset CRTC: {why}");
+                            return Err(());
+                        }
+                        kms::Recovery::Legacy(why) => modeset_res = Err((format!("SM8850 recovery: {why}"), None)),
+                        kms::Recovery::Active(props) => {
+                            ms_props = props;
+                            modeset_res = Ok(());
+                            logi!("display: SM8850 V3 KMS recovery succeeded");
+                        }
+                    }
                 }
                 match modeset_res {
                     Ok(()) => {
@@ -3783,7 +4206,7 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                             Err(why) => atomic_err = Some(why),
                         }
                     }
-                    Err(why) => {
+                    Err((why, _)) => {
                         logi!("display: KMS atomic modeset failed ({why}); falling back to legacy SETCRTC");
                         atomic_err = Some(why);
                     }

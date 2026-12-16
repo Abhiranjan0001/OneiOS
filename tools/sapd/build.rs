@@ -1,5 +1,5 @@
 //! Links the Unicorn library that `oneios-tool build guest sapd` prepares:
-//! the verified host wheel, or pinned Unicorn 2.1.4 + ipatool's iOS patch
+//! the verified Linux wheel, the macOS static build, or pinned Unicorn 2.1.4 + ipatool's iOS patch
 //! (tools/sapd/patches/unicorn-ios.patch) for iOS. The path is taken from
 //! `SAPD_UNICORN_LIB`; without it the default host location under
 //! `out/unicorn/host/` is used. Fails clearly rather than linking silently.
@@ -16,7 +16,12 @@ fn main() {
         None => {
             // Default host location prepared by the Rust guest build.
             let crate_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-            crate_dir.join("../../out/unicorn/host/libunicorn.so")
+            let library = if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+                "libunicorn.a"
+            } else {
+                "libunicorn.so"
+            };
+            crate_dir.join("../../out/unicorn/host").join(library)
         }
     };
 
@@ -28,6 +33,7 @@ fn main() {
         );
     }
 
+    println!("cargo:rerun-if-changed={}", lib.display());
     let dir = lib.parent().unwrap();
     println!("cargo:rustc-link-search=native={}", dir.display());
     let name = lib.file_name().unwrap().to_string_lossy();

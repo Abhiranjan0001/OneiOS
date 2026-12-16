@@ -617,6 +617,47 @@ mod tests {
     }
 
     #[test]
+    fn metadata_trailing_slash_requires_a_directory_even_for_lstat() {
+        use crate::gen::{B_fstatat64, B_getattrlist, B_getattrlistat, B_lstat64, B_lstat64_extended, B_stat64};
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let root = test_root();
+        let base = std::fs::File::open(root.join("System")).unwrap();
+        let fd = base.as_raw_fd() as u64;
+        let mut stat = darwin::stat64_::default();
+        let out = std::ptr::addr_of_mut!(stat) as u64;
+        let nofollow = darwin::AT_SYMLINK_NOFOLLOW_ as u64;
+        assert_eq!(syscall(B_lstat64, &[c"/var".as_ptr() as u64, out]), Sys::ok(0));
+        assert_eq!(stat.mode as u32 & libc::S_IFMT, libc::S_IFLNK);
+        for call in [B_lstat64, B_lstat64_extended, B_stat64] {
+            assert_eq!(syscall(call, &[c"/var/".as_ptr() as u64, out, 0, 0]), Sys::ok(0));
+            assert_eq!(stat.mode as u32 & libc::S_IFMT, libc::S_IFDIR);
+            for (name, err) in [
+                (c"/private/var/file/", darwin::ENOTDIR_),
+                (c"/var/mobile/up//", darwin::ENOTDIR_),
+                (c"/missing/", darwin::ENOENT_),
+                (c"/loop1/", darwin::ELOOP_),
+                (c"/.nofollow/var/", darwin::ELOOP_),
+            ] {
+                assert_eq!(syscall(call, &[name.as_ptr() as u64, out, 0, 0]), Sys::fail(err));
+            }
+        }
+        // Absolute link targets remain inside the guest even from a relative dirfd lookup.
+        let link = c"os-usr///".as_ptr() as u64;
+        assert_eq!(syscall(B_fstatat64, &[fd, link, out, nofollow]), Sys::ok(0));
+        assert_eq!(stat.mode as u32 & libc::S_IFMT, libc::S_IFDIR);
+        let attrs = [5u32, 8, 0, 0, 0, 0]; // ATTR_CMN_OBJTYPE
+        let mut info = [0u32; 2];
+        let a = attrs.as_ptr() as u64;
+        let b = info.as_mut_ptr() as u64;
+        assert_eq!(syscall(B_getattrlist, &[c"/var".as_ptr() as u64, a, b, 8, 1]), Sys::ok(0));
+        assert_eq!(info, [8, 5]); // VLNK
+        assert_eq!(syscall(B_getattrlistat, &[fd, link, a, b, 8, 1]), Sys::ok(0));
+        assert_eq!(info, [8, 2]); // VDIR
+    }
+
+    #[test]
     fn nofollow_prefix_forbids_traversing_symlinks() {
         assert_eq!(
             host("/.nofollow/private/var/file", false),

@@ -14,6 +14,9 @@ use crate::signals::{thread_get_state_port, thread_resume_port, thread_suspend_p
 use crate::trap::Ctx;
 use crate::{ipc, memobj, proc, trap, vm};
 
+mod memory;
+pub(crate) use memory::{default_task_limit_mb, self_limit_bytes_remaining};
+
 /// enum class Kobj : uint8_t. A newtype, not a Rust enum: the byte is read back from shared memory.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -364,10 +367,15 @@ fn host_info(flavor: i32, out: &mut [i32], cap: u32) -> u32 {
 }
 
 fn task_info(task: c_int, flavor: i32, out: &mut [i32], cap: u32) -> u32 {
+    let cap = cap.min(out.len() as u32);
     out[..cap as usize].fill(0);
     match flavor {
+        4 | 5 | 18 | 20 | 22 | 23 => memory::task_info(task, flavor, &mut out[..cap as usize]),
         15 => {
             // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
+            if cap < 8 {
+                return 0;
+            }
             let pid = ipc::pid_of_task(task);
             let mut cr = proc::Cred::default();
             if pid < 0 || !proc::cred_of_pid(pid, &mut cr) {
@@ -384,20 +392,6 @@ fn task_info(task: c_int, flavor: i32, out: &mut [i32], cap: u32) -> u32 {
                 cap
             } else {
                 5
-            }
-        }
-        20 => {
-            // MACH_TASK_BASIC_INFO
-            let v: [u64; 5] = [memsize() as u64, 64u64 << 20, 64u64 << 20, 0, 0];
-            for (i, w) in v.iter().enumerate() {
-                out[2 * i] = *w as u32 as i32;
-                out[2 * i + 1] = (*w >> 32) as u32 as i32;
-            }
-            out[10] = 1; // policy
-            if cap < 12 {
-                cap
-            } else {
-                12
             }
         }
         _ => {
@@ -548,9 +542,6 @@ pub fn kobject(name: u32) -> Kobj {
 }
 
 thread_local! {
-    // mach_vm_region's static thread_local text and line buffers.
-    static g_region_text: core::cell::UnsafeCell<[u8; 1 << 16]> = const { core::cell::UnsafeCell::new([0; 1 << 16]) };
-    static g_region_line: core::cell::UnsafeCell<[u8; 512]> = const { core::cell::UnsafeCell::new([0; 512]) };
     // mach_vm_read's static thread_local buffer: the reply's OOL data stays valid until the reply is copied out.
     static g_vm_read_buf: core::cell::UnsafeCell<Vec<u8>> = const { core::cell::UnsafeCell::new(Vec::new()) };
 }
@@ -1254,6 +1245,25 @@ fn mach_vm_map(r: &mut Reply, rq: &Request) -> u32 {
     }
 }
 
+// Visit only the first accessible VMA at or above the requested address.
+// The host also maps the unused part of the guest reservation as PROT_NONE.
+fn next_region(want: u64, start: u64, end: u64) -> Option<(u64, u64, u64, c_int, bool)> {
+    let mut region = None;
+    if want < end {
+        memobj::visit_maps(want.max(start), |lo, hi, offset, prot, shared, _| {
+            if lo >= end {
+                return false;
+            }
+            if prot == libc::PROT_NONE {
+                return true;
+            }
+            region = Some((lo.max(start), hi, offset, prot, shared));
+            false
+        });
+    }
+    region
+}
+
 /// The MIG_mach_vm_region case of serve().
 fn mach_vm_region(r: &mut Reply, rq: &Request) -> u32 {
     // (address, flavor, infoCnt) -> address, size, info, object_name: the first mapped
@@ -1266,76 +1276,10 @@ fn mach_vm_region(r: &mut Reply, rq: &Request) -> u32 {
         ilog!(kMissing, "mach_vm_region task %llu flavor %d", rq.kobj_data, flavor);
         return r.simple(KERN_INVALID_ARGUMENT, &[]);
     }
-    let mut lo: u64 = 0;
-    let mut hi: u64 = 0;
-    let mut off: u64 = 0;
-    let mut prot: c_int = 0;
-    let mut shared = false;
-    // SAFETY: open/read/close/sscanf on this thread's own buffers; line stays NUL-terminated within its 512 bytes.
-    unsafe {
-        let fd = libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
-        if fd >= 0 {
-            let text = &mut *g_region_text.with(|b| b.get());
-            let line = &mut *g_region_line.with(|b| b.get());
-            let mut ll: usize = 0;
-            let mut found = false;
-            while !found {
-                let got = libc::read(fd, text.as_mut_ptr().cast(), text.len());
-                if got <= 0 {
-                    break;
-                }
-                let have = got as usize;
-                let mut i = 0;
-                while i < have && !found {
-                    let ch = text[i];
-                    i += 1;
-                    if ch != b'\n' {
-                        if ll < line.len() - 1 {
-                            line[ll] = ch;
-                            ll += 1;
-                        }
-                        continue;
-                    }
-                    line[ll] = 0;
-                    ll = 0;
-                    let mut a: u64 = 0;
-                    let mut b2: u64 = 0;
-                    let mut o: u64 = 0;
-                    let mut perm = [0u8; 8];
-                    if libc::sscanf(
-                        line.as_ptr().cast(),
-                        c"%llx-%llx %7s %llx".as_ptr(),
-                        &mut a as *mut u64,
-                        &mut b2 as *mut u64,
-                        perm.as_mut_ptr(),
-                        &mut o as *mut u64,
-                    ) != 4
-                    {
-                        continue;
-                    }
-                    if b2 <= want || b2 <= vm::kGuestLo || a >= vm::kGuestHi {
-                        continue;
-                    }
-                    if perm[0] == b'-' && perm[1] == b'-' && perm[2] == b'-' {
-                        continue;
-                    }
-                    lo = if a < vm::kGuestLo { vm::kGuestLo } else { a };
-                    hi = b2;
-                    off = o;
-                    prot = (if perm[0] == b'r' { 1 } else { 0 })
-                        | (if perm[1] == b'w' { 2 } else { 0 })
-                        | (if perm[2] == b'x' { 4 } else { 0 });
-                    prot = memobj::logical_prot(lo, prot);
-                    shared = perm[3] == b's';
-                    found = true;
-                }
-            }
-            libc::close(fd);
-        }
-    }
-    if hi == 0 {
+    let Some((lo, hi, off, host_prot, shared)) = next_region(want, vm::kGuestLo, vm::kGuestHi) else {
         return r.simple(1, &[]); // KERN_INVALID_ADDRESS: nothing above
-    }
+    };
+    let prot = memobj::logical_prot(lo, host_prot);
     let mut sp = ReplySpec::default();
     sp.ports.push(0); // object_name: always null
     sp.u64(lo);
@@ -1363,6 +1307,34 @@ fn mach_vm_region(r: &mut Reply, rq: &Request) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn region_lookup_skips_reservations_and_observes_protection_changes() {
+        // SAFETY: reserve three pages for this test alone and split them with mprotect.
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let p = libc::mmap(
+                core::ptr::null_mut(),
+                3 * page,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(p, libc::MAP_FAILED);
+            let start = p as u64;
+            let mid = start + page as u64;
+            let end = start + 3 * page as u64;
+            assert_eq!(libc::mprotect(p.add(page), page, libc::PROT_READ), 0);
+            let r = (mid, mid + page as u64, 0, libc::PROT_READ, false);
+            assert_eq!(next_region(start, start, end), Some(r));
+            assert_eq!(next_region(mid + 1, start, end), Some(r));
+            assert_eq!(next_region(mid + page as u64, start, end), None);
+            assert_eq!(libc::mprotect(p.add(page), page, libc::PROT_NONE), 0);
+            assert_eq!(next_region(start, start, end), None);
+            assert_eq!(libc::munmap(p, 3 * page), 0);
+        }
+    }
 
     #[test]
     fn reply_spec_payload() {

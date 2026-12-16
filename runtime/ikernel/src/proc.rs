@@ -57,12 +57,13 @@ pub const kAuthIdNone: u32 = u32::MAX - 100; // Darwin KAUTH_UID_NONE / KAUTH_GI
 pub const kNoPersona: u32 = 0xffffffff;
 pub const kSystemPersona: u32 = 99; // PERSONA_SYSTEM_UID
 
-/// What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).
+/// Process metadata for KERN_PROC_PID and proc_info, read in one table lookup.
 /// An exited one stays in the table until its parent reaps it.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Info {
     pub comm: [u8; 17], // the executable's name (p_comm)
+    pub uuid: [u8; 16], // main executable, shared by fork until the next exec
     pub ppid: i32,
     pub cred: Cred,
     pub exited: bool,
@@ -99,6 +100,24 @@ fn enter_guest(r: &threads::GuestRegs) -> ! {
     panic!("guest code runs on aarch64 only")
 }
 
+// Process-local, unlike the shared task table. Only the first exiting thread
+// dismantles this task. Other threads must not re-enter libdispatch after a
+// blocked Mach wait wakes up on a semaphore destroyed by the exit itself.
+static EXIT_OWNER: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+pub fn stay_if_ending() {
+    let owner = EXIT_OWNER.load(Ordering::Acquire);
+    // SAFETY: gettid has no precondition. Avoid it on the normal guest trap path.
+    if owner != 0 && owner != unsafe { libc::gettid() } as u32 {
+        shm::park_for_exit();
+    }
+}
+
+pub fn owns_exit(tid: u32) -> bool {
+    EXIT_OWNER.load(Ordering::Acquire) == tid
+}
+
 fn fork_guest() -> libc::pid_t {
     // AIO submission can check a descriptor under the torch lock. Acquire
     // the queue first here too, before taking the per-driver fork locks.
@@ -111,7 +130,15 @@ fn fork_guest() -> libc::pid_t {
     torch::before_fork();
     hostlink::torch_before_fork();
     trap::necp_before_fork();
+    let gpu_pool = gpu::before_fork();
     let (child, saved_errno) = aio.fork();
+    gpu::after_fork(gpu_pool, child == 0);
+    if child == 0 {
+        // A sibling may have started exit between fork preparation and the
+        // host fork. Reset before any helper can take a shared lock.
+        EXIT_OWNER.store(0, Ordering::Relaxed);
+        shm::reset_after_fork();
+    }
     trap::necp_after_fork();
     hostlink::torch_after_fork(child == 0);
     torch::after_fork(child == 0);
@@ -142,6 +169,7 @@ struct Proc {
     execs: u32, // EVFILT_PROC: images entered (NOTE_EXEC)
     forks: u32, // children created (NOTE_FORK)
     path: [u8; 512],
+    uuid: [u8; 16],
     comm: [u8; 17],               // the executable's name (p_comm, MAXCOMLEN), from its full path
     cred: Cred,                   // inherited by spawned children
     persona: u32,                 // kNoPersona, or the persona it was spawned into (inherited)
@@ -160,6 +188,7 @@ struct Table {
     events: AtomicU32,       // bumped on every exec, fork and exit (EVFILT_PROC)
     slots: [*mut c_void; 8], // shared kernel objects other modules keep (by name below)
     next_pid: i32,
+    pressure_note: AtomicU32,
     mem_level: AtomicI32, // host memory pressure for every guest process (in the arena,
     // so forks and other processes read pid 1's live value)
     sched_setattr_logged: AtomicU32, // 1 once sched_setattr failure errno has been logged
@@ -233,14 +262,21 @@ unsafe fn set_comm(p: *mut Proc, full_path: &CStr) {
     unsafe { copy_cstr(&mut (*p).comm, base) };
 }
 
-/// An exec of a running process (not a spawned child's first image): NOTE_EXEC.
-fn note_exec() {
+/// Publish path and UUID together before waking NOTE_EXEC observers. First
+/// images (including posix_spawn) have no previous image to replace.
+fn publish_image(path: &CStr, uuid: [u8; 16], replacing: bool) {
     let t = table_ptr();
     // SAFETY: t is the live shared process table.
     unsafe {
         {
             let _h = shm::Hold::new(&(*t).lock);
             let s = self_ptr();
+            copy_cstr(&mut (*s).path, path.to_bytes());
+            set_comm(s, path);
+            (*s).uuid = uuid;
+            if !replacing {
+                return;
+            }
             (*s).execs = (*s).execs.wrapping_add(1);
         }
         shm::wake_all(&(*t).events);
@@ -759,6 +795,7 @@ pub fn init_first(pid: i32) {
     // SAFETY: t is freshly allocated from shm, single-threaded start-up.
     unsafe {
         (*t).next_pid = pid + 1;
+        (*t).pressure_note.store(PRESSURE_NORMAL, Ordering::SeqCst);
         (*t).mem_level.store(80, Ordering::SeqCst); // until the first pressure look, as this level always answered
         shared_slot(c"personas", 32 * 1024);
         shared_slot(c"fileports", 64 * 1024);
@@ -1130,10 +1167,12 @@ fn wait_for_backboard(path: &CStr) {
     }
 }
 
-/// Replaces this process's guest image with `path` and enters it (dyld). The strings are
-/// copied before the old image goes. Used by the first process, posix_spawn's child and
-/// execve. argv and envp are null-terminated arrays of C strings.
+/// Start the first process. argv and envp are null-terminated arrays of C strings.
 pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *const c_char) -> ! {
+    enter_image(path_in, argv_in, envp_in, false)
+}
+
+fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *const c_char, replacing: bool) -> ! {
     // Copy everything that may live in the old image first.
     let mut path_buf = [0u8; 1024];
     copy_cstr(&mut path_buf, path_in.to_bytes());
@@ -1163,12 +1202,10 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
         (argc, argv, envp)
     };
 
-    // SAFETY: single-threaded exec image replacement; updates process globals and self slot.
+    // SAFETY: single-threaded exec image replacement. The shared slot is
+    // updated separately once the loader has selected and mapped the image.
     unsafe {
         copy_cstr(&mut *crate::g_exe_path.get(), path_cstr.to_bytes());
-        let s = self_ptr();
-        copy_cstr(&mut (*s).path, path_cstr.to_bytes());
-        set_comm(s, path_cstr);
     }
     {
         // The host thread name shows the guest program in ps/top (15 characters).
@@ -1205,6 +1242,7 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
         // SAFETY: _exit has no preconditions.
         unsafe { libc::_exit(127) };
     }
+    publish_image(path_cstr, exe.uuid, replacing);
     // The Sandbox policy puts a program into a sandbox as it is entered when its signature
     // names a profile, or when it is an app (those run in containers). "temporary-sandbox"
     // is the profile of daemons that have none of their own yet: it restricts nothing, and
@@ -1274,6 +1312,18 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
 
 /// The guest process is ending (exit or a fatal signal): release its kernel objects.
 pub fn on_exit(status: c_int) {
+    // SAFETY: gettid identifies the host thread initiating this process's exit.
+    let tid = unsafe { libc::gettid() } as u32;
+    if EXIT_OWNER.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        stay_if_ending();
+        return;
+    }
+    release_task(status);
+    // Drain last, after cleanup that can need process-local locks held by siblings.
+    shm::quiesce_others();
+}
+
+fn release_task(status: c_int) {
     let t = table_ptr();
     if t.is_null() {
         return;
@@ -1328,7 +1378,8 @@ pub fn on_exit(status: c_int) {
 /// (LMK-killed, every guest process in it). So pid 1, from poll_children, watches the host's
 /// MemAvailable and under pressure kills restartable guest processes: on-demand extensions
 /// (widget and poster .appex processes, which launchd starts again when asked) below 12%,
-/// and non-core system daemons below 6%. Core daemons (including iDroid's own installer and
+/// and non-core system daemons below 6%. WebKit helpers follow other extensions
+/// when the One UI reserve is at risk or pressure is severe. Core daemons (including iDroid's own installer and
 /// DNS daemons), active camera capture, and foreground apps are never shed.
 pub fn memorystatus_level() -> i32 {
     let t = table_ptr();
@@ -1338,6 +1389,31 @@ pub fn memorystatus_level() -> i32 {
         // SAFETY: t lives in the shared arena.
         unsafe { (*t).mem_level.load(Ordering::SeqCst) }
     }
+}
+
+// Darwin NOTE_MEMORYSTATUS_PRESSURE_* flags. Warn before the 12% extension
+// and 6% daemon thresholds. Require three points of recovery to avoid churn.
+pub const PRESSURE_NORMAL: u32 = 1;
+const PRESSURE_WARN: u32 = 2;
+const PRESSURE_CRITICAL: u32 = 4;
+
+pub(crate) fn next_pressure(previous: u32, pct: i32) -> u32 {
+    if pct < 10 || (previous == PRESSURE_CRITICAL && pct < 13) {
+        PRESSURE_CRITICAL
+    } else if pct < 16 || (previous != PRESSURE_NORMAL && pct < 19) {
+        PRESSURE_WARN
+    } else {
+        PRESSURE_NORMAL
+    }
+}
+
+pub fn pressure_note() -> u32 {
+    let t = table_ptr();
+    if t.is_null() {
+        return PRESSURE_NORMAL;
+    }
+    // SAFETY: the table lives in the shared arena.
+    unsafe { (*t).pressure_note.load(Ordering::Acquire) }
 }
 
 fn protected_daemon(path: &[u8]) -> bool {
@@ -1483,24 +1559,40 @@ fn shed_budget(pct: c_long, tablet: bool) -> usize {
     }
 }
 
-fn pressure_tier(gp: &[u8], severe: bool, tablet: bool) -> Option<c_int> {
-    if find(gp, b".appex/").is_some() {
-        if tablet && TABLET_WEBKIT.contains(&gp) {
+fn pressure_tier_for(path: &[u8], severe: bool, reserve_at_risk: bool, tablet: bool) -> Option<c_int> {
+    if find(path, b".appex/").is_some() {
+        if tablet && TABLET_WEBKIT.contains(&path) {
             return severe.then_some(2);
         }
-        if tablet && !severe && find(gp, b"Widget").is_some() {
+        if tablet && !severe && find(path, b"Widget").is_some() {
             return Some(1);
+        }
+        let name = path.rsplit(|b| *b == b'/').next()?;
+        if !tablet
+            && matches!(name, b"com.apple.WebKit.WebContent" | b"com.apple.WebKit.Networking" | b"com.apple.WebKit.GPU")
+        {
+            return (severe || reserve_at_risk).then_some(1);
         }
         return Some(0);
     }
-    if severe
-        && !protected_daemon(gp)
-        && find(gp, b".app/").is_none()
-        && (gp.starts_with(b"/usr/libexec/") || gp.starts_with(b"/System/Library/"))
-    {
-        return Some(1);
-    }
-    None
+    (severe
+        && !protected_daemon(path)
+        && find(path, b".app/").is_none()
+        && (path.starts_with(b"/usr/libexec/") || path.starts_with(b"/System/Library/")))
+    .then_some(1)
+}
+
+// WebKit's WebContent, Network and GPU extensions can own a live page.
+// Prefer restartable extensions, but keep these helpers eligible whenever
+// available memory has fallen into the One UI return reserve (iDroid #1862).
+fn pressure_tier(path: &[u8], severe: bool, reserve_at_risk: bool) -> Option<c_int> {
+    pressure_tier_for(path, severe, reserve_at_risk, false)
+}
+
+#[cfg(test)]
+fn tablet_pressure_tier(path: &[u8], severe: bool, tablet: bool) -> Option<c_int> {
+    pressure_tier_for(path, severe, false, tablet)
+}
 }
 
 fn shed_under_pressure() {
@@ -1517,7 +1609,7 @@ fn shed_under_pressure() {
     }
 
     let mut total_kb: c_long = 0;
-    let mut avail_kb: c_long = 0;
+    let mut avail_kb: c_long = -1;
     // SAFETY: standard fopen/fgets/fclose on /proc/meminfo with a local buffer.
     unsafe {
         let f = libc::fopen(c"/proc/meminfo".as_ptr(), c"r".as_ptr());
@@ -1537,7 +1629,7 @@ fn shed_under_pressure() {
             libc::fclose(f);
         }
     }
-    if total_kb <= 0 {
+    if total_kb <= 0 || avail_kb < 0 {
         return;
     }
     let mut pct = avail_kb * 100 / total_kb;
@@ -1550,12 +1642,20 @@ fn shed_under_pressure() {
     let t = table_ptr();
     // SAFETY: t is the live shared process table.
     unsafe { (*t).mem_level.store(pct as i32, Ordering::SeqCst) };
+    let previous = pressure_note();
+    let note = next_pressure(previous, pct as i32);
+    if note != previous {
+        // SAFETY: pid 1 publishes transitions to the shared process watchers.
+        unsafe { (*t).pressure_note.store(note, Ordering::Release) };
+        shm::wake_all(events_word());
+    }
     let tablet = tablet_runtime();
     let budget = shed_budget(pct, tablet);
     if budget == 0 {
         return;
     }
     let severe = pct < 6;
+    let reserve_at_risk = (avail_kb as u64).saturating_mul(1024) <= vm::return_reserve();
 
     t_victims.with(|cell| {
         let mut victims = cell.borrow_mut();
@@ -1569,9 +1669,7 @@ fn shed_under_pressure() {
                     continue;
                 }
                 let gp = cbuf(&(*p).path).to_bytes();
-                let Some(tier) = pressure_tier(gp, severe, tablet) else {
-                    continue;
-                };
+                let Some(tier) = pressure_tier_for(gp, severe, reserve_at_risk, tablet) else { continue };
                 let mut v = Victim { pid: (*p).pid, host: (*p).host_pid, tier, path: [0; 256] };
                 copy_cstr(&mut v.path, gp);
                 victims.push(v);
@@ -2097,6 +2195,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
                 (*p).host_pid = host;
             }
         }
+        kevent::watch_processes();
         if want_setpgroup {
             let pr = setpgid(pid, spawn_pgroup);
             if pr.err != 0 {
@@ -2143,6 +2242,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     if setexec {
         crate::bsd_aio::exec();
     }
+    gpu::release_spawn_surface_ram();
     // File actions.
     let mut keep = [false; 1025];
     if fa != 0 {
@@ -2266,11 +2366,8 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         // POSIX_SPAWN_SETSIGMASK: apply signal mask
         guest_signals_set_mask(current_thread(), sigmask);
     }
-    if setexec {
-        note_exec();
-    }
     trap::necp_reset(trap::NecpReset::Exec);
-    exec_image(effective_gpath, argv.cast(), envp.cast());
+    enter_image(effective_gpath, argv.cast(), envp.cast(), setexec);
 }
 
 /// fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -2316,11 +2413,14 @@ pub fn fork() -> Sys {
         (*p).task = slot;
         copy_cstr(&mut (*p).path, cbuf(&(*s).path).to_bytes());
         (*p).comm = (*s).comm;
+        (*p).uuid = (*s).uuid;
         (*s).forks = (*s).forks.wrapping_add(1);
         shm::wake_all(&(*t).events);
         (pid, slot, ps)
     };
+    let surfaces = iosurface::inherit_for_fork(slot);
     let host = fork_guest();
+    drop(surfaces);
     if host < 0 {
         let e = errno();
         discard_child(pslot, slot, pid, 0);
@@ -2335,6 +2435,7 @@ pub fn fork() -> Sys {
                 (*p).host_pid = host;
             }
         }
+        kevent::watch_processes();
         ilog!(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
         return Sys::ok2(pid as u64, 0);
     }
@@ -2393,6 +2494,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
         );
     }
     // Other threads of the old image end with it (exec keeps only the calling thread).
+    stay_if_ending();
     crate::bsd_aio::exec();
     threads::kill_others();
     threads::reset_after_fork();
@@ -2401,9 +2503,8 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
-    note_exec();
     trap::necp_reset(trap::NecpReset::Exec);
-    exec_image(cbuf(&path_copy), argv.cast(), envp.cast());
+    enter_image(cbuf(&path_copy), argv.cast(), envp.cast(), true);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose
@@ -2893,7 +2994,9 @@ pub fn take_child_exited() -> bool {
         return false;
     }
     // SAFETY: self_ptr() lives in the shared arena.
-    unsafe { (*self_ptr()).child_exited.swap(0, Ordering::AcqRel) != 0 }
+    let exited = unsafe { &(*self_ptr()).child_exited };
+    // Most traps find no work. Only contend for the cache line on an actual exit.
+    exited.load(Ordering::Acquire) != 0 && exited.swap(0, Ordering::AcqRel) != 0
 }
 
 /// Reap zombies when guest sets SIGCHLD SIG_IGN/SA_NOCLDWAIT.
@@ -3238,52 +3341,36 @@ pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
     Sys::ok(0)
 }
 
-/// The guest path of a process's executable (false: no such process). out.len() is the C++ cap.
-pub fn path_of(pid: i32, out: &mut [u8]) -> bool {
+/// Read the target once so an exec or a reused table slot cannot mix a
+/// previous path with another image's UUID or credentials.
+pub fn info_with_path(pid: i32, path: &mut [u8]) -> Option<Info> {
     let t = table_ptr();
     // SAFETY: lock guards procs.
     unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = by_pid(t, pid);
         if p.is_null() {
-            return false;
+            return None;
         }
-        if !out.is_empty() {
-            copy_cstr(out, cbuf(&(*p).path).to_bytes());
+        if !path.is_empty() {
+            copy_cstr(path, cbuf(&(*p).path).to_bytes());
         }
-        true
+        Some(Info { comm: (*p).comm, uuid: (*p).uuid, ppid: (*p).ppid, cred: (*p).cred, exited: (*p).exited })
     }
+}
+
+pub fn path_of(pid: i32, out: &mut [u8]) -> bool {
+    info_with_path(pid, out).is_some()
 }
 
 pub fn ppid_of(pid: i32) -> i32 {
-    let t = table_ptr();
-    // SAFETY: lock guards procs.
-    unsafe {
-        let _h = shm::Hold::new(&(*t).lock);
-        let p = by_pid(t, pid);
-        if !p.is_null() {
-            (*p).ppid
-        } else {
-            -1
-        }
-    }
+    info_with_path(pid, &mut []).map_or(-1, |info| info.ppid)
 }
 
 pub fn info_of_pid(pid: i32, out: &mut Info) -> bool {
-    let t = table_ptr();
-    // SAFETY: lock guards procs.
-    unsafe {
-        let _h = shm::Hold::new(&(*t).lock);
-        let p = by_pid(t, pid);
-        if p.is_null() {
-            return false;
-        }
-        out.comm = (*p).comm;
-        out.ppid = (*p).ppid;
-        out.cred = (*p).cred;
-        out.exited = (*p).exited;
-        true
-    }
+    let Some(info) = info_with_path(pid, &mut []) else { return false };
+    *out = info;
+    true
 }
 
 pub fn getppid() -> Sys {
@@ -3338,6 +3425,103 @@ pub fn task_suspend_resume(task: c_int, suspend: bool) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webkit_helpers_follow_restartable_extensions_and_respect_return_reserve() {
+        for helper in ["WebContent", "Networking", "GPU"] {
+            let path = format!(
+                "/System/Library/ExtensionKit/Extensions/com.apple.WebKit.{helper}.appex/com.apple.WebKit.{helper}"
+            );
+            assert_eq!(pressure_tier(path.as_bytes(), false, false), None);
+            assert_eq!(pressure_tier(path.as_bytes(), false, true), Some(1));
+            assert_eq!(pressure_tier(path.as_bytes(), true, false), Some(1));
+        }
+        assert_eq!(pressure_tier(b"/Applications/Widget.appex/Widget", false, false), Some(0));
+        assert_eq!(pressure_tier(b"/usr/libexec/cameracaptured", true, true), None);
+        assert_eq!(pressure_tier(b"/Applications/MobileSafari.app/MobileSafari", true, true), None);
+        assert_eq!(pressure_tier(b"/usr/libexec/other", false, true), None);
+        assert_eq!(pressure_tier(b"/usr/libexec/other", true, true), Some(1));
+    }
+
+    #[test]
+    fn exit_drains_nested_locks_and_parks_waiters_until_the_process_ends() {
+        // The stopping flag and blocked siblings live until exit_group. Use a
+        // separate test process so parallel tests keep their own live task.
+        const CHILD: &str = "IKERNEL_TEST_EXIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let current = std::thread::current();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", current.name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && stderr.contains("exit checked"), "{stderr} {:?}", output.status);
+            return;
+        }
+
+        // SAFETY: bound failures in this dedicated subprocess.
+        unsafe { libc::alarm(5) };
+        shm::init();
+        ipc::init(27);
+        init_first(27);
+        let sem = ipc::semaphore_create(0);
+        let (entered, ready) = std::sync::mpsc::channel();
+        let waiting = entered.clone();
+        std::thread::spawn(move || {
+            let _ = ipc::semaphore_wait_with(sem, -1, None, |word, seq, left, interrupted| {
+                waiting.send(()).unwrap();
+                shm::wait(word, seq, left, interrupted)
+            });
+            stay_if_ending();
+            panic!("semaphore waiter returned to guest during exit");
+        });
+        static OUTER: shm::Lock = shm::Lock::new();
+        static DEFERRED: AtomicU32 = AtomicU32::new(0);
+        std::thread::spawn(move || {
+            let outer = shm::Hold::new(&OUTER);
+            entered.send(()).unwrap();
+            assert!(shm::wait(&shm::DRAIN_STARTED, 0, 1_000_000_000, None));
+            // A nested arena operation must still finish, and the deferred
+            // wake must run after unlock but before the holder parks.
+            shm::free(shm::alloc(128));
+            let deferred = shm::defer_exit();
+            drop(outer);
+            shm::wake_all(&DEFERRED);
+            drop(deferred);
+            panic!("sibling resumed past the last deferred wake");
+        });
+        ready.recv().unwrap();
+        ready.recv().unwrap();
+        on_exit(42 << 8);
+        assert_eq!(OUTER.s_.load(Ordering::Acquire), 0);
+        assert_eq!(DEFERRED.load(Ordering::Acquire), 1);
+        std::thread::spawn(|| on_exit(99 << 8));
+        loop {
+            let parked = shm::PARKED.load(Ordering::Acquire);
+            if parked >= 3 {
+                break;
+            }
+            assert!(shm::wait(&shm::PARKED, parked, 1_000_000_000, None));
+        }
+        // SAFETY: all guest siblings are now parked. A real fork must
+        // clear both exit markers before the first shared lock acquisition.
+        unsafe {
+            assert_eq!((*self_ptr()).status, 42 << 8);
+            let pid = fork_guest();
+            assert!(pid >= 0);
+            if pid == 0 {
+                libc::alarm(2);
+                stay_if_ending();
+                drop(shm::Hold::new(&OUTER));
+                libc::_exit(0);
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+        }
+        eprintln!("exit checked");
+    }
 
     #[test]
     fn display_start_only_for_stock_clients_with_independent_first_launches() {
@@ -3626,14 +3810,17 @@ mod tests {
     #[test]
     fn tablet_safari_workers_survive_the_widget_batch() {
         for path in TABLET_WEBKIT {
-            assert_eq!(pressure_tier(path, false, true), None);
-            assert_eq!(pressure_tier(path, true, true), Some(2));
-            assert_eq!(pressure_tier(path, false, false), Some(0));
+            assert_eq!(tablet_pressure_tier(path, false, true), None);
+            assert_eq!(tablet_pressure_tier(path, true, true), Some(2));
+            assert_eq!(tablet_pressure_tier(path, false, false), Some(0));
         }
-        assert_eq!(pressure_tier(b"/Applications/Test.app/Calendar.appex/com.apple.WebKit.GPU", false, true), Some(0));
-        assert_eq!(pressure_tier(b"/usr/libexec/idroid-dns", true, true), None);
-        assert_eq!(pressure_tier(b"/usr/libexec/optional", true, true), Some(1));
-        assert_eq!(pressure_tier(b"/Applications/MobileSafari.app/MobileSafari", true, true), None);
+        assert_eq!(
+            tablet_pressure_tier(b"/Applications/Test.app/Calendar.appex/com.apple.WebKit.GPU", false, true),
+            Some(0)
+        );
+        assert_eq!(tablet_pressure_tier(b"/usr/libexec/idroid-dns", true, true), None);
+        assert_eq!(tablet_pressure_tier(b"/usr/libexec/optional", true, true), Some(1));
+        assert_eq!(tablet_pressure_tier(b"/Applications/MobileSafari.app/MobileSafari", true, true), None);
     }
 
     #[test]
@@ -3643,9 +3830,9 @@ mod tests {
         assert_eq!(session_tier(intent, false).nice(), 0);
         assert_eq!(session_tier(b"/Applications/AppStore.app/AppStore", true).nice(), -4);
         let widget = b"/Applications/MobileCal.app/PlugIns/CalendarWidgetExtension.appex/CalendarWidgetExtension";
-        assert_eq!(pressure_tier(widget, false, true), Some(1));
-        assert_eq!(pressure_tier(widget, true, true), Some(0));
-        assert_eq!(pressure_tier(widget, false, false), Some(0));
+        assert_eq!(tablet_pressure_tier(widget, false, true), Some(1));
+        assert_eq!(tablet_pressure_tier(widget, true, true), Some(0));
+        assert_eq!(tablet_pressure_tier(widget, false, false), Some(0));
         assert_eq!([12, 11, 10, 9, 6, 5].map(|p| shed_budget(p, true)), [0, 2, 2, 8, 8, 16]);
         assert_eq!(shed_budget(11, false), 8);
     }
@@ -3767,6 +3954,62 @@ mod tests {
     }
 
     #[test]
+    fn executable_uuid_tracks_target_exec_and_reaped_slots() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(42);
+        let before = events_word().load(Ordering::SeqCst);
+        publish_image(c"/sbin/parent", [42; 16], false);
+        // SAFETY: this test owns a fresh process table. Simulate a spawned
+        // child and later reuse its slot, as posix_spawn does before exec.
+        let spawn = |pid| unsafe {
+            let p = addr_of_mut!((*table_ptr()).procs[1]);
+            ptr::write_bytes(p, 0, 1);
+            (*p).used = true;
+            (*p).pid = pid;
+            (*p).ppid = 42;
+        };
+        spawn(43);
+        g_self.store(1, Ordering::Relaxed);
+        let uuid = *b"0123456789abcdef";
+        publish_image(c"/usr/libexec/child", uuid, false);
+        assert_eq!(events_word().load(Ordering::SeqCst), before);
+        g_self.store(0, Ordering::Relaxed);
+        let query = |pid, flavor, out: &mut [u8]| {
+            let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+            crate::bsd_proc::proc_info(&mut ctx, &[2, pid, flavor, 0, out.as_mut_ptr() as u64, out.len() as u64])
+        };
+        let mut unique = [0xee; 56];
+        let mut combined = [0xee; 192];
+        assert_eq!(query(43, 17, &mut unique[..55]), Sys::fail(d::ENOMEM_));
+        assert_eq!(query(43, 18, &mut combined[..191]), Sys::fail(d::ENOMEM_));
+        assert_eq!(unique, [0xee; 56]);
+        assert_eq!(combined, [0xee; 192]);
+        assert_eq!(query(43, 17, &mut unique), Sys::ok(56));
+        assert_eq!(query(43, 18, &mut combined), Sys::ok(192));
+        assert_eq!(&combined[48..54], b"child\0");
+        assert_eq!(combined[136..], unique);
+        assert_eq!(unique[..16], uuid);
+        assert_eq!(unique[16..24], 43u64.to_ne_bytes());
+        assert_eq!(unique[24..32], 42u64.to_ne_bytes());
+        assert_eq!(unique[32..36], 1i32.to_ne_bytes());
+        assert_eq!(query(0, 17, &mut unique), Sys::ok(56));
+        assert_eq!(unique[..16], [42; 16]);
+
+        g_self.store(1, Ordering::Relaxed);
+        publish_image(c"/usr/bin/next", [0; 16], true);
+        g_self.store(0, Ordering::Relaxed);
+        assert_eq!(events_word().load(Ordering::SeqCst), before + 1);
+        assert_eq!(query(43, 18, &mut combined), Sys::ok(192));
+        assert_eq!(&combined[48..53], b"next\0");
+        assert_eq!(combined[136..152], [0; 16]);
+        spawn(44);
+        assert_eq!(query(43, 17, &mut unique), Sys::fail(d::ESRCH_));
+        assert_eq!(query(44, 17, &mut unique), Sys::ok(56));
+        assert_eq!(unique[..16], [0; 16]);
+    }
+
+    #[test]
     fn process_table_lifecycle() {
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
@@ -3855,10 +4098,10 @@ mod tests {
         assert!(cred_of_pid(1, &mut cr));
         assert_eq!(cr.euid, 0);
 
-        // events_word & event_state & note_exec
+        // events_word & event_state & publishing a replacement image
         let w = events_word();
         let before = w.load(Ordering::SeqCst);
-        note_exec();
+        publish_image(c"/sbin/launchd", [42; 16], true);
         assert_eq!(w.load(Ordering::SeqCst), before + 1);
         let (mut execs, mut forks, mut exited, mut status) = (0, 0, true, 99);
         assert!(event_state(1, &mut execs, &mut forks, &mut exited, &mut status));
@@ -3883,10 +4126,6 @@ mod tests {
         assert_eq!(task_suspend_resume(42, true), 4);
 
         // info_of_pid & path_of
-        unsafe {
-            copy_cstr(&mut (*self_ptr()).path, b"/sbin/launchd");
-            set_comm(self_ptr(), c"/sbin/launchd");
-        }
         let mut pbuf = [0u8; 64];
         assert!(path_of(1, &mut pbuf));
         assert_eq!(cbuf(&pbuf), c"/sbin/launchd");
@@ -3894,6 +4133,7 @@ mod tests {
         let mut info = Info::default();
         assert!(info_of_pid(1, &mut info));
         assert_eq!(cbuf(&info.comm), c"launchd");
+        assert_eq!(info.uuid, [42; 16]);
         assert_eq!(info.ppid, 0);
         assert!(!info.exited);
 

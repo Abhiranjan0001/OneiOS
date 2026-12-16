@@ -136,6 +136,20 @@ retains that packet across partial writes, avoiding two full-frame copies. The c
 checks the 32 MiB link limit before opening a session and counts queued submissions
 toward its pending-frame limit. A successful encode requires a guest acknowledgment.
 
+The [24C69 mirroring tests](port-handoff/airplay-codec.md) distinguish delivery
+to VideoToolbox from transmission to the TV. Check the virtual display's
+`EncDrops` and `Bytes` while the screen moves. For direct Safari playback,
+also check the [media service during the route change](port-handoff/airplay-workloop.md).
+
+On the S24 Ultra running 24C69, the owner confirmed that YouTube Music
+played on the TV. After [clock service startup](port-handoff/boot42-clock.md#native-24c69-clock-daemon)
+was fixed, selecting the TV before opening a Safari YouTube video started
+buffered audio promptly on unmute. The video still decoded on the phone.
+The fullscreen player reported `allowsExternalPlayback=0` for this run.
+Test direct video by starting the video first and selecting the receiver
+during playback. Test Screen Mirroring separately using the overlapping
+rectangles in Control Center. Check for motion, sound and recovery on the TV.
+
 ## Validation
 
 Host checks from the worktree root, without a phone or a guest boot, include

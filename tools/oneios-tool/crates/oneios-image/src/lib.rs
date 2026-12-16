@@ -30,6 +30,7 @@ mod archive;
 pub mod build_fetch;
 mod ipsw;
 mod profile;
+pub use profile::load_profile;
 mod py;
 pub mod rangeserve;
 pub mod remotezip;

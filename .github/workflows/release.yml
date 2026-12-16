@@ -128,7 +128,7 @@ jobs:
               echo "path filter: runtime=$runtime apk=$apk"
             fi
           fi
-          refs_key=$(awk '$1=="virglrenderer" || $1=="XnuPrelink" {print $1 "-" substr($3,1,12)}' scripts/setup/get-references.sh | paste -sd- -)
+          refs_key=$(awk '$1=="virglrenderer" || $1=="XnuPrelink" || $1=="XnuPrelink-kb-fixtures" {print $1 "-" substr($3,1,12)}' scripts/setup/get-references.sh | paste -sd- -)
           echo "release=$release publish=$publish version=$version runtime=$runtime apk=$apk refs_key=$refs_key"
           {
             echo "release=$release"
@@ -228,6 +228,7 @@ jobs:
           path: |
             external/virglrenderer
             external/XnuPrelink
+            external/XnuPrelink-kb-fixtures
           key: ci-refs-${{ needs.plan.outputs.refs_key }}
       - name: NDK 28.2.13676358, Rust targets, qemu-user and oneios-tool
         run: .github/scripts/setup-build.sh
@@ -236,15 +237,18 @@ jobs:
           set -euo pipefail
           scripts/setup/get-references.sh virglrenderer XnuPrelink
           test -f external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c || { echo "virglrenderer checkout has no drm2kgsl"; exit 1; }
-          test -d external/XnuPrelink/fixtures || { echo "XnuPrelink checkout has no fixtures"; exit 1; }
+          test -s external/XnuPrelink/fixtures/fileset-23F84-symbols.json
+          test -s external/XnuPrelink/fixtures/fileset-24A446-symbols.json
+          test -s external/XnuPrelink-kb-fixtures/fixtures/fileset-26C5035r-symbols.json
       - name: Test boot add-on release verification
         run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-ios --lib addon::tests::release_
-      - name: Test native phone benchmark tooling
-        run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib benchmark::tests
+      - name: Test phone benchmarks and prelink pairing records
+        run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- --test-threads=8 benchmark::tests kb::tests
       - name: Test native ikernel and ikernel-gpuhost Rust crates
         run: |
           set -euo pipefail
-          cargo test --locked --manifest-path runtime/ikernel/Cargo.toml -- --test-threads=1
+          bash runtime/ikernel/test-host.sh -- --test-threads=8
+          prlimit --nofile=1024:1024 -- cargo test --locked --manifest-path runtime/ikernel/Cargo.toml fileport -- --test-threads=8
           cargo test --locked --manifest-path runtime/ikernel-gpuhost/Cargo.toml
       - name: Host tests (ELF check, kernel, runtime, drivers, userland)
         run: |
@@ -298,6 +302,7 @@ jobs:
           path: |
             external/virglrenderer
             external/XnuPrelink
+            external/XnuPrelink-kb-fixtures
           key: ci-refs-${{ needs.plan.outputs.refs_key }}
       - name: NDK 28.2.13676358, Rust targets and oneios-tool
         run: .github/scripts/setup-build.sh
@@ -331,6 +336,13 @@ jobs:
       - name: Verify the same-run Reims guest
         working-directory: out/ikernel/guest/System/Library/Extensions
         run: sha256sum --strict -c reims.sha256
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ikernel-guest
+          path: out/ikernel/guest
+      - name: Verify the same-run native V54 guest helpers
+        working-directory: out/ikernel/guest
+        run: sha256sum --strict -c guest.sha256
       - name: Stage both pinned kernels and the verified guest plug-ins
         run: .github/scripts/stage-release-runtime.sh out/ci-release-inputs
       - name: Package with native ikernel runtime (refuses Apple files and what Android cannot load)
@@ -345,6 +357,10 @@ jobs:
             if strings "$d/$b" | grep -q 'this build has no drm2kgsl'; then echo "$b was built without drm2kgsl"; exit 1; fi
           done
           (cd "$d/lib/guest" && sha256sum --strict -c "$GITHUB_WORKSPACE/out/ikernel/guest/System/Library/Extensions/reims.sha256")
+          # The Android runtime importer accepts '-' instead of '@' in the two icon names.
+          (cd "$d/lib/guest/ikernel/24B156" &&
+            sed 's|/AppIcon60x60@|/AppIcon60x60-|' "$GITHUB_WORKSPACE/out/ikernel/guest/guest.sha256" |
+              sha256sum --strict -c -)
       - name: Android can load the package's libraries and dynamic helpers
         run: |
           set -euo pipefail

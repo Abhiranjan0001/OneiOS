@@ -469,6 +469,44 @@ Check for `native Preboot manifest ready`, then separately for `PowerOnModem on=
 `host state link=1 stage=3`, an interface open with `kind=2 iface=4` or `5`, and
 nonzero QMUX TX and RX. Directory preparation alone proves none of the later steps.
 
+### Native Preboot across iOS 27 updates
+
+On the S24 Ultra running 24C69 on 2026-12-16, the host opened the QRTR listener.
+At 08:20:49 UTC CommCenter looked for the Mav25 directory under a digest of 96
+zeroes, reported `Baseband Firmware Path Not Found` and marked baseband firmware
+health as failed. The guest never opened QMUX1 or QMUX2. The Preboot check
+had required the exact previous build, 24B156.
+
+For an iPhone18,2 V54AP guest running iOS 27, iKernel now derives the manifest
+from the staged 24-series build identifier. Changing that identifier changes
+the directory digest even when the registry and Android modem version are
+unchanged. Returning to the earlier build reuses its original manifest.
+The same guest check applies to the [radio manager job](userland.md#native-cellular-call-services).
+The [loader checks the specific cache and a live QMI reply](#host-managed-modem-startup)
+separately before selecting Android firmware ownership.
+
+All 24 host tests passed with
+`runtime/ikernel/test-host.sh baseband::tests:: -- --test-threads=1`.
+Coverage includes distinct 24B156 and 24C69 paths, malformed builds, wrong
+devices, missing host versions and conflicting files.
+
+**SM-S928B verification, 24C69, 2026-12-16.** At 506053.921 the host
+reported `native Preboot manifest ready`. It recorded a live QMI reply
+and opened both QMUX interfaces. Interface 4 reached 256 received and
+223 sent frames. Interface 5 reached 290 received and 256 sent frames.
+At 08:37:53 UTC CommCenter transitioned from Booted to IsReady and
+reported `Set Baseband FW health status to Pass`. Startup, crash and ping
+failure counters were zero. Neither slot reported a SIM. Registration,
+calls, messaging and mobile data remain unverified.
+
+After the [graphics update](https://github.com/akshaynexus/OneiOS/commit/7b56d29dbcf96421fd9d626ff00a44402dea8f9b),
+the same phone returned from One UI to 24C69. The host prepared Preboot at
+507003.182 and opened QMUX1 and QMUX2 at 507008.488 and 507008.490.
+Interface 4 reached 256 sent and 287 received frames. The captured log
+shows only the initial send on interface 5. At 08:53:43 UTC CommCenter
+again reported `Set Baseband FW health status to Pass`, with zero startup,
+crash and ping failures. Both slots reported `kSimStateNoSim`.
+
 ### Boot 34 power-on and retries
 
 On the S24 Ultra, [the Preboot change](https://github.com/akshaynexus/OneiOS/commit/00339f0dcac2ac8fd3c43505bb1e3fca88d741f3)
@@ -509,7 +547,7 @@ The legacy 24B156 controller follows power-on with BBUpdater's firmware boot.
 The Mav25 validator expects Apple boot assets even when the Qualcomm radio already
 runs Android's firmware. The [ASoftware hosted runtime](https://github.com/alpersamur3/asoft-hosted/blob/1fdda34971a6e85e234e20c5048365165d9d9fed/engine/runtime/xnuhost/src/config.c#L739-L743)
 identifies the firmware ownership decision on 24A446. OneiOS checks it separately
-against the owner's 24B156 cache and requires a reply from the modem.
+against the 24B156 and 24C69 caches and requires a reply from the modem.
 
 1. The native worker borrows a NAS client on QMUX1 before guest traffic. It reads
    Get Serving System, validates the transaction, result and network status and
@@ -523,9 +561,11 @@ against the owner's 24B156 cache and requires a reply from the modem.
    Incoming NAS reports can refresh it. Bit 7 of ModemInfo flags means a known
    registration sample for a single ready line. Unknown or ambiguous SIM state
    cannot select a default data line or show an old carrier name.
-3. Only the 24B156 iPhone18,2 CommCenter child with a native manifest, matching
+3. Only the iPhone18,2 CommCenter child with a native manifest, matching
    cache UUID, verified policy digest, and pristine private data can select
-   host-managed firmware. Before dyld entry the loader initializes the process-local
+   host-managed firmware. The 24B156 and 24C69 caches use separate checked
+   layouts. An unknown cache retains the guest startup path. Before dyld
+   entry the loader initializes the process-local
    `capabilities::abs::shouldBoot()` cache to false for that radio. No instructions
    or files on disk are modified. The bridge waits up to 500 ms for its power
    reply and up to one second for the modem. The guest still owns PCI discovery,
@@ -607,3 +647,85 @@ transport separately from host inventory and iOS profile management. The
 Boot 38 live check returned `guest_qmux=bidirectional` and `add_esim=blocked`.
 This run did not test carrier registration, calls, data or satellite messages.
 No profile was changed.
+
+### S25 Ultra native packet data
+
+[PR #334](https://github.com/akshaynexus/OneiOS/pull/334) adds a host fallback
+for the case where the modem reports an attach APN but CommCenter never asks
+WDS to start a data call. An attach indication alone does not establish a
+bearer. The contributor saw this with an MTS SIM, including after toggling
+cellular data in Settings.
+
+The fallback requires the native modem bridge in Android Takeover, the
+`galaxy-s25-ultra` profile and live SM-S938, pa3q and SM8750 hardware.
+Simulation, hosted XNU, `wifi=cell`, other profiles and `native-cellular=0`
+leave it off. Set `ONEIOS_S25_PDN=0` before launching xnuhost to keep the
+native modem bridge without this fallback. An environment override cannot
+opt another phone in.
+
+**Subscription and ownership**
+
+- The backend worker owns one PDN per session generation. Both guest QMUX
+  interfaces borrow that owner. Closing a guest channel or restarting the
+  separate NAS watcher leaves the bearer intact. Reset and last disconnect
+  release the owner after the reader threads have joined.
+- A guest proxy retries the UIM read at most six times while a present SIM
+  starts. It can refresh missing identities at BSP activation. Only a ready
+  provisioning application maps a physical slot to a GW subscription.
+- `ONEIOS_CELL_SLOT=1` or `2` supplies the initial physical slot. A guest
+  data request can select a different slot. Zero retains the current
+  selection. Without a selection, automatic startup requires one unambiguous
+  card. The attach APN comes from TLV 0x10 of the bound WDS 0xa5 indication.
+  Single names such as `internet` and dotted names are valid. The proxy
+  keeps each APN with its slot and confirmed subscription.
+- The [WDS bind](https://github.com/linux-mobile-broadband/libqmi/blob/main/data/qmi-service-wds.json#L2310-L2320)
+  uses the [subscription ID](https://github.com/linux-mobile-broadband/libqmi/blob/main/src/libqmi-glib/qmi-enums.h#L229-L245)
+  for primary or secondary. A failed bind aborts that attempt. No default-SIM
+  retry is permitted. The host uses its own client for StartNetwork, settings
+  and StopNetwork, including on partial failure.
+- The worker cancels a pending or live call on data-off, radio-off or a
+  selection change. A competing guest StartNetwork takes priority. The
+  proxy waits for the host to release mux 8 before forwarding the request
+  and refuses a handoff if StopNetwork failed. Once the guest claims the
+  bearer the host stays out for the rest of the generation.
+- Normal logs contain results and error codes. Full WDS frames require the
+  proxy's explicit private `trace_path` diagnostic. The shipping shim leaves
+  it unset.
+
+**Network changes and return**
+
+The packet reader no longer raises links on demand. A successful guest call
+on mux 8 may raise an addressless `rmnet_data7`. For a host call the worker
+records the interface index, UP bit, address, netmask and MTU. It leaves an
+existing matching address in place and refuses to overwrite a different or
+dormant Android address. The worker adds the bearer address, main-table
+default route and IPv4 rule at priority 30500 with exclusive netlink requests.
+Only acknowledged creations are removed. A matching pre-existing rule or
+route stays in place. Cleanup checks the link identity and preserves later
+address or MTU changes.
+
+The session scratch directory supplies `uplink.state` and `resolv.conf`.
+The worker preserves a Wi-Fi primary and restores only files it published
+and that another writer has not replaced. The guest shares a single
+`pdp_ip0` address and mask across processes, uses `rmnet_data7` for that
+mapping and ignores a late deletion of the preceding address. Data-off,
+radio-off and line changes retire stale guest state.
+
+**Validation**
+
+The contributor [reported Safari and DNS traffic on the earlier S25 Ultra build](https://github.com/akshaynexus/OneiOS/pull/334)
+with Wi-Fi off. Those results predate these ownership changes. The revised
+code is host-tested only, **not booted**. Run `sh runtime/tests/pdn.sh`
+for the isolated network, SIM selection, QMUX and handoff fixtures.
+`runtime/host-tests.sh` also runs them. The iKernel workspace has separate
+tests for replacement addresses and data control acknowledgements.
+
+Before merging, stage the rebuilt `bin/xnuhost` and `bin/ikernel` together on
+an S25 Ultra. Record Android mobile data working with Wi-Fi off, the selected
+SIM, the interface flags, addresses, MTU, routes and policy rules before
+switching. Check `pdn: PDN up`, DNS and a fresh Safari load. Exercise data
+off and on, then run `oneios-tool phone return`. Check for
+`pdn: host bearer released` and the native session closure. Compare Android
+link and routing state with the baseline, verify One UI has reattached on the
+same SIM and load a fresh page over Android mobile data with Wi-Fi still off.
+Session exit alone does not demonstrate working data.

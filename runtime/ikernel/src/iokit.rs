@@ -177,6 +177,7 @@ pub fn init_input() {
 pub fn init() {
     // SAFETY: start-up, one thread.
     unsafe { *g_latest_motion.get() = shm::make::<LatestMotion>(1) };
+    crate::bsd_fs::storage::init();
     prepare_registry();
 }
 
@@ -194,10 +195,7 @@ fn prepare_registry() {
     }
     use std::os::unix::ffi::OsStrExt;
     let Ok(buf) = std::fs::read(std::ffi::OsStr::from_bytes(cbuf(&reg_hp).to_bytes())) else { return };
-    if crate::baseband::is_available()
-        && identity::get().machine() == c"iPhone18,2"
-        && identity::get().os_build() == c"24B156"
-    {
+    if crate::baseband::is_available() && crate::baseband::v54_build(identity::get()).is_some() {
         let root = std::path::Path::new(std::ffi::OsStr::from_bytes(path::root().to_bytes()));
         match crate::baseband::prepare_preboot(root, &buf, &crate::baseband::dt_baseband_defaults()) {
             Ok(hash) => {
@@ -257,6 +255,45 @@ const kIOReturnNotPrivileged: i32 = 0xe00002c1_u32 as i32;
 const kIOReturnNoMemory: i32 = 0xe00002bd_u32 as i32;
 const kIOReturnNoSpace: i32 = 0xe00002db_u32 as i32;
 const kWrappedKeyMagic: u32 = 0x574b4449; // 'IDKW': AppleKeyStore wrapped keys
+
+// The software guest has no passcode facility. Both read-only views must
+// describe the same guest, independently of the Android screen lock.
+const GUEST_NO_PASSCODE: u64 = 2;
+const GUEST_UNLOCKED_SINCE_BOOT: u64 = 4;
+const GUEST_LOCK_STATE: u64 = GUEST_NO_PASSCODE | GUEST_UNLOCKED_SINCE_BOOT;
+
+// Same public device-state dictionary as the hosted AppleKeyStoreState
+// driver. MobileKeyBag reads a DER set of (UTF8String, INTEGER) pairs.
+// A zero-filled output buffer is not a dictionary. Only the software
+// guest's existing passcode-free state is supported here.
+fn guest_device_state(lock_state: u64) -> Result<Vec<u8>, i32> {
+    if lock_state != (GUEST_NO_PASSCODE | GUEST_UNLOCKED_SINCE_BOOT) {
+        return Err(kIOReturnUnsupported);
+    }
+    let fields = [
+        ("bh", 0),
+        ("sb", 0),
+        ("ss", (lock_state & GUEST_UNLOCKED_SINCE_BOOT) as u8),
+        ("sas", 0),
+        ("sfa", 0),
+        ("sgs", 0),
+        ("sls", 3),
+        ("sms", 0),
+        ("sgpe", 0),
+        ("srcd", 0),
+    ];
+    // In DER order by encoded sequence. All lengths and values fit one byte.
+    let mut der = Vec::with_capacity(100);
+    der.extend_from_slice(&[0x31, 0]);
+    for (name, value) in fields {
+        let len = name.len() as u8;
+        der.extend_from_slice(&[0x30, 5 + len, 0x0c, len]);
+        der.extend_from_slice(name.as_bytes());
+        der.extend_from_slice(&[0x02, 1, value]);
+    }
+    der[1] = (der.len() - 2) as u8;
+    Ok(der)
+}
 
 // The built-in panel the framebuffer service reports: CLI --panel override or the root's device (identity.h).
 fn kPanelWidth() -> u32 {
@@ -397,11 +434,14 @@ struct BinParser<'a> {
     p_: &'a [u8],
     pos_: usize,
     objs_: Vec<Value>,
+    // Attachment object references become independent values on readback.
+    // Bound their expanded size as well as the incoming wire representation.
+    attachment_budget: Option<usize>,
 }
 
 impl<'a> BinParser<'a> {
     fn new(p: &'a [u8]) -> Self {
-        BinParser { p_: p, pos_: 0, objs_: Vec::new() }
+        BinParser { p_: p, pos_: 0, objs_: Vec::new(), attachment_budget: None }
     }
 
     fn parse(&mut self, out: &mut Value) -> bool {
@@ -410,7 +450,7 @@ impl<'a> BinParser<'a> {
         }
         self.pos_ = 4;
         let mut end = false;
-        self.one(out, &mut end)
+        self.one(out, &mut end, 0)
     }
 
     fn word(&mut self, w: &mut u32) -> bool {
@@ -422,7 +462,13 @@ impl<'a> BinParser<'a> {
         true
     }
 
-    fn one(&mut self, v: &mut Value, end: &mut bool) -> bool {
+    fn one(&mut self, v: &mut Value, end: &mut bool, depth: usize) -> bool {
+        if let Some(budget) = &mut self.attachment_budget {
+            if depth > 16 || *budget < size_of::<Value>() {
+                return false;
+            }
+            *budget -= size_of::<Value>();
+        }
         let mut key = 0u32;
         if !self.word(&mut key) {
             return false;
@@ -448,11 +494,13 @@ impl<'a> BinParser<'a> {
                     if v.t == T::kDict {
                         let mut k = Value::default();
                         let mut ke = false;
-                        if !self.one(&mut k, &mut ke) {
+                        if !self.one(&mut k, &mut ke, depth + 1)
+                            || (self.attachment_budget.is_some() && k.t != T::kString)
+                        {
                             return false;
                         }
                         let mut val = Value::default();
-                        if !self.one(&mut val, &mut e) {
+                        if !self.one(&mut val, &mut e, depth + 1) {
                             return false;
                         }
                         let mut ks = k.s;
@@ -462,7 +510,7 @@ impl<'a> BinParser<'a> {
                         v.dict.push((ks, val));
                     } else {
                         let mut val = Value::default();
-                        if !self.one(&mut val, &mut e) {
+                        if !self.one(&mut val, &mut e, depth + 1) {
                             return false;
                         }
                         v.arr.push(val);
@@ -507,6 +555,11 @@ impl<'a> BinParser<'a> {
                 if len as usize >= my_index {
                     return false;
                 }
+                if let Some(budget) = &mut self.attachment_budget {
+                    if !attachment_fits(&self.objs_[len as usize], budget, depth) {
+                        return false;
+                    }
+                }
                 *v = self.objs_[len as usize].clone();
                 self.objs_.pop();
                 return true;
@@ -515,6 +568,97 @@ impl<'a> BinParser<'a> {
         }
         self.objs_[my_index] = v.clone();
         true
+    }
+}
+
+fn attachment_fits(v: &Value, budget: &mut usize, depth: usize) -> bool {
+    let cost = size_of::<Value>() + v.s.len();
+    if v.t == T::kNone || depth > 16 || cost > *budget {
+        return false;
+    }
+    *budget -= cost;
+    for (key, value) in &v.dict {
+        if key.len() > *budget {
+            return false;
+        }
+        *budget -= key.len();
+        if !attachment_fits(value, budget, depth + 1) {
+            return false;
+        }
+    }
+    v.arr.iter().all(|child| attachment_fits(child, budget, depth + 1))
+}
+
+// IOSurfaceSetValue uses [value, key]. SetValues sends a dictionary directly
+// or wrapped in a one-element array. Resolve references before merging so
+// deleting one key cannot break another key's serialized value.
+pub(crate) struct SurfaceValues(Value);
+
+impl SurfaceValues {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+        if !matches!(bytes, [0xd3 | 0xd4, 0, 0, 0, ..]) {
+            return None;
+        }
+        let mut parser = BinParser::new(bytes);
+        parser.attachment_budget = Some(8 << 20);
+        let mut root = Value::default();
+        if !parser.parse(&mut root) {
+            return None;
+        }
+        if root.t == T::kArray {
+            match root.arr.len() {
+                1 => root = root.arr.pop()?,
+                2 => {
+                    let key = root.arr.pop()?;
+                    if key.t != T::kString {
+                        return None;
+                    }
+                    root = Value { t: T::kDict, dict: vec![(key.s, root.arr.pop()?)], ..Default::default() };
+                }
+                _ => return None,
+            }
+        }
+        if root.t != T::kDict || root.dict.is_empty() || root.dict.len() > 2048 {
+            return None;
+        }
+        for (key, _) in &mut root.dict {
+            while key.last() == Some(&0) {
+                key.pop();
+            }
+            if key.is_empty() || key.contains(&0) {
+                return None;
+            }
+        }
+        Some(Self(root))
+    }
+
+    pub(crate) fn empty() -> Self {
+        Self(Value { t: T::kDict, ..Default::default() })
+    }
+
+    pub(crate) fn merge(&mut self, updates: Self) {
+        for (key, value) in updates.0.dict {
+            set_prop(&mut self.0, &key, value);
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: &[u8]) {
+        if key.is_empty() {
+            self.0.dict.clear();
+        } else {
+            del_prop(&mut self.0, key);
+        }
+    }
+
+    pub(crate) fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        Some(serialize(if key.is_empty() { &self.0 } else { self.0.get(key)? }))
+    }
+
+    pub(crate) fn store(&self) -> Option<Vec<u8>> {
+        if self.0.dict.len() > 2048 || !attachment_fits(&self.0, &mut (8 << 20), 0) {
+            return None;
+        }
+        Some(if self.0.dict.is_empty() { Vec::new() } else { serialize(&self.0) })
     }
 }
 
@@ -1426,27 +1570,120 @@ fn sync_display_timing() {
     }
 }
 
-// The disk's size is the phone's storage, where the files are: statfs answers that storage's
-// free space, and Settings takes the used space as the disk's size less that. The registry
-// is made ahead of time, maybe on another machine, so its size (128 GB) is replaced here.
+// The native phone's Data mount is the host directory at /private/var.
+// IOKit and statfs should describe the same filesystem for that mount.
 fn size_disk() {
+    if let Some(capacity) = crate::bsd_fs::storage::capacity() {
+        apply_disk_size(building_nodes(), Some(capacity), true, crate::bsd_fs::storage::has_update_volume());
+        publish_boot_storage_device(building_nodes());
+        return;
+    }
     let mut hp = [0u8; path::kMax];
-    path::resolve(c"/private/var", true, &mut hp, None, None);
-    // SAFETY: statfs into a zeroed struct on a NUL-terminated path.
-    let hs: libc::statfs = unsafe {
-        let mut hs: libc::statfs = core::mem::zeroed();
-        libc::statfs(hp.as_ptr().cast(), &mut hs);
-        hs
+    if path::resolve(c"/private/var", true, &mut hp, None, None) != 0 {
+        return;
+    }
+    let is_phone = identity::get().machine().to_bytes().starts_with(b"iPhone");
+    apply_disk_size(building_nodes(), disk_capacity(cbuf(&hp)), is_phone, false);
+}
+
+// SpaceAttribution walks from the boot volume up to IOBlockStorageDevice,
+// then down to its first IOMedia to read Size. The firmware-prepared tree
+// starts at the whole media. Insert its provider without renumbering nodes
+// or creating a second device with the same BSD name.
+fn publish_boot_storage_device(nodes: &mut Vec<Node>) {
+    let Some(disk) = nodes.iter().position(|n| {
+        n.cls == b"IOMedia"
+            && n.planes == 1
+            && n.props.get(b"BSD Name").is_some_and(|v| v.t == T::kString && v.s == b"disk0")
+            && n.props.get(b"Whole").is_some_and(|v| v.t == T::kBool && v.b)
+    }) else {
+        return;
     };
-    let size = (hs.f_blocks as u64).wrapping_mul(hs.f_bsize as u64);
-    for n in building_nodes().iter_mut() {
-        if n.cls != b"IOMedia" {
+    let parent = nodes[disk].parent;
+    let Some(provider) = nodes.get(parent as usize).filter(|p| p.planes & 1 != 0) else { return };
+    let Some(slot) = provider.children.iter().position(|&c| c == disk as c_int) else { return };
+    if !conforms(provider, b"IOBlockStorageDevice") {
+        let Some(id) = nodes.iter().map(|n| n.id).max().and_then(|id| id.checked_add(1)) else { return };
+        let index = nodes.len() as c_int;
+        nodes.push(Node {
+            name: b"IOBlockStorageDevice".to_vec(),
+            cls: b"IOBlockStorageDevice".to_vec(),
+            chain: chain(&[b"IOBlockStorageDevice", b"IOService", b"IORegistryEntry", b"OSObject"]),
+            id,
+            planes: 1,
+            parent,
+            children: vec![disk as c_int],
+            props: Value::default(),
+        });
+        nodes[parent as usize].children[slot] = index;
+        nodes[disk].parent = index;
+    }
+    // libpartition2 matches this boolean on the device and searches the
+    // IOService parents of a volume for it. Only disk0's provider is root.
+    let device = nodes[disk].parent as usize;
+    set_prop(&mut nodes[device].props, b"EmbeddedDeviceTypeRoot", vflag(true));
+    complete_boot_partition_metadata(nodes, disk);
+}
+
+// Existing V54 registries carry the APFS type in Content. The partition
+// scanner reads Content Hint, then walks partition schemes and leaf media.
+// Complete only the guest boot store. Keep any explicit registry choices.
+fn complete_boot_partition_metadata(nodes: &mut [Node], disk: usize) {
+    const APFS_STORE: &[u8] = b"7C3457EF-0000-11AA-AA11-00306543ECAC";
+    let Some(store) = nodes[disk].children.iter().copied().find(|&index| {
+        nodes.get(index as usize).is_some_and(|n| {
+            n.planes & 1 != 0
+                && n.cls == b"IOMedia"
+                && n.props.get(b"BSD Name").is_some_and(|v| v.s == b"disk0s1")
+                && n.props.get(b"Content").is_some_and(|v| v.t == T::kString && v.s == APFS_STORE)
+        })
+    }) else {
+        return;
+    };
+    let props = &mut nodes[store as usize].props;
+    if props.get(b"Content Hint").is_none() {
+        set_prop(props, b"Content Hint", vstr(APFS_STORE));
+    }
+    for index in registry_walk(nodes, store, 1, 1) {
+        let n = &mut nodes[index as usize];
+        if n.cls == b"AppleAPFSContainer" && !conforms(n, b"IOPartitionScheme") {
+            if let Some(pos) = n.chain.iter().position(|name| name == b"IOStorage") {
+                n.chain.insert(pos, b"IOPartitionScheme".to_vec());
+            }
+        }
+        if n.cls == b"AppleAPFSSnapshot" && n.children.is_empty() && n.props.get(b"Leaf").is_none() {
+            set_prop(&mut n.props, b"Leaf", vflag(true));
+        }
+    }
+}
+
+fn disk_capacity(host_path: &CStr) -> Option<u64> {
+    // SAFETY: statfs receives a C string and writable local storage.
+    let mut hs: libc::statfs = unsafe { core::mem::zeroed() };
+    if unsafe { libc::statfs(host_path.as_ptr(), &mut hs) } != 0 {
+        return None;
+    }
+    // Use the same block units as the native statfs/getattrlist path.
+    (hs.f_blocks as u64).checked_mul(hs.f_bsize as u64).filter(|&size| size != 0)
+}
+
+fn apply_disk_size(nodes: &mut [Node], capacity: Option<u64>, is_phone: bool, has_update: bool) {
+    let Some(size) = capacity.filter(|&size| size != 0) else { return };
+    for node in nodes {
+        let volume = |bsd: &[u8], role: &[u8]| {
+            node.props.get(b"BSD Name").is_some_and(|name| name.t == T::kString && name.s == bsd)
+                && node.props.get(b"Role").is_some_and(|roles| {
+                    roles.t == T::kArray && roles.arr.iter().any(|entry| entry.t == T::kString && entry.s == role)
+                })
+        };
+        let shared = is_phone
+            && node.cls == b"AppleAPFSVolume"
+            && (volume(b"disk0s1s2", b"Data") || (has_update && volume(b"disk0s1s5", b"Update")));
+        if node.cls != b"IOMedia" && !shared {
             continue;
         }
-        for kv in n.props.dict.iter_mut() {
-            if kv.0 == b"Size" {
-                kv.1.num = size;
-            }
+        if let Some(prop) = find_mut(&mut node.props, b"Size").filter(|prop| prop.t == T::kNumber) {
+            *prop = make_num(size, 64);
         }
     }
 }
@@ -2328,6 +2565,46 @@ fn children_in(i: c_int, bit: c_int) -> Vec<c_int> {
     g_nodes()[i as usize].children.iter().copied().filter(|&c| g_nodes()[c as usize].planes & bit != 0).collect()
 }
 
+// IORegistryEntryCreateIterator supports independent recursive (1) and
+// parent (2) options. The starting entry is excluded in either direction.
+fn registry_walk(nodes: &[Node], start: c_int, bit: c_int, options: u32) -> Vec<c_int> {
+    let mut entries = Vec::new();
+    let recursive = options & 1 != 0;
+    // Each entry in this registry has one parent. Walk directly so a
+    // malformed self-parent or cycle cannot keep a client in the kernel.
+    if options & 2 != 0 {
+        let mut current = start;
+        while let Some(node) = nodes.get(current as usize) {
+            let parent = node.parent;
+            if parent == start
+                || entries.contains(&parent)
+                || !nodes.get(parent as usize).is_some_and(|p| p.planes & bit != 0)
+            {
+                break;
+            }
+            entries.push(parent);
+            if !recursive {
+                break;
+            }
+            current = parent;
+        }
+        return entries;
+    }
+    let mut queue = VecDeque::from([start]);
+    while let Some(current) = queue.pop_front() {
+        let Some(node) = nodes.get(current as usize) else { continue };
+        for &index in &node.children {
+            if nodes.get(index as usize).is_some_and(|entry| entry.planes & bit != 0) {
+                entries.push(index);
+                if recursive {
+                    queue.push_back(index);
+                }
+            }
+        }
+    }
+    entries
+}
+
 fn name_matches(n: &Node, want: &[u8]) -> bool {
     if n.name == want || (want == b"AppleBasebandPCIInterface" && n.cls == want) {
         return true;
@@ -2647,6 +2924,7 @@ struct ConnectionState {
     frame_info: Option<Arc<FrameInfoClient>>,
     notify: [u32; kIOMFBNotifyTypes], // io_connect_set_notification_port's ports by type (IOMobileFramebuffer)
     awdl: Option<Arc<awdl::Client>>,
+    time_sync: Option<Box<time_sync::Daemon>>,
 }
 
 impl Connection {
@@ -2672,6 +2950,7 @@ impl Connection {
         // A parent worker may have held this private mutex and the client's
         // Arc at fork. Detach the child descriptors and forget that copy.
         let mut state = std::mem::take(self.state.get_mut().unwrap_or_else(|e| e.into_inner()));
+        state.time_sync = None;
         if let Some(client) = state.awdl.take() {
             client.detach_after_fork();
             core::mem::forget(client);
@@ -2978,6 +3257,7 @@ fn cpu_picture(surface: &SwapSurface) -> Option<hostlink::Picture> {
 
 #[derive(Clone, Copy, Default)]
 struct SwapResult {
+    present_ns: u64,
     gpu_attempted: bool,
     on_host: bool,
     copied: bool,
@@ -2993,8 +3273,10 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
     if by_host {
         let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
         let period_ns = refresh_period_ns(hz);
+        let start = frames_now_ns();
         result.on_host =
             gpu::present_rgb(surface.id, Some(&mut result.copied), swap.queued_ns, period_ns, surface.transfer);
+        result.present_ns = frames_now_ns().saturating_sub(start);
     }
     if result.on_host && !result.copied {
         // Reims showed this surface without a copy notice. Keep the swap's hold instead
@@ -3061,8 +3343,13 @@ impl Swap {
     /// [`kSwapNotAPort`]: the word is no port name at all, so the slot is skipped).
     fn read(record: &[u8], mut resolve: impl FnMut(u32, bool, u64) -> u64) -> (Self, [u32; 4]) {
         let word = |off| u32::from_le_bytes(record[off..off + 4].try_into().unwrap());
-        let mut swap = Self { id: word(0x98), ..Default::default() };
-        let layers = std::array::from_fn(|i| word(0x9c + 4 * i));
+        // IOMobileFramebuffer passes the size of its swap state to selector 5.
+        // The 0x830-byte ABI expands the event-value area before the swap ID.
+        // Both the layer list and port tables move by 64 bytes, while the
+        // first five wait and signal values retain their original positions.
+        let extra = if record.len() == 0x830 { 0x40 } else { 0 };
+        let mut swap = Self { id: word(0x98 + extra), ..Default::default() };
+        let layers = std::array::from_fn(|i| word(0x9c + extra + 4 * i));
         let mut not_ports = 0u32;
         if record.len() >= 0x2d0 {
             for slot in 0..5 {
@@ -3070,7 +3357,7 @@ impl Swap {
                     (0x2a8, 0x50, false, &mut swap.waits, &mut swap.unresolved_waits),
                     (0x2bc, 0x78, true, &mut swap.signals, &mut swap.unresolved_signals),
                 ] {
-                    let port = word(port_at + 4 * slot);
+                    let port = word(port_at + extra + 4 * slot);
                     if port != 0 {
                         let off = value_at + 8 * slot;
                         let value = u64::from_le_bytes(record[off..off + 8].try_into().unwrap());
@@ -3099,10 +3386,16 @@ impl Swap {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct SwapNote {
-    over_33ms: u64,
-    peak_us: u64,
+    coalesced: u64,
+    paced: u64,
+    timeouts: u64,
+    queue_max_ns: u64,
+    present_max_ns: u64,
+    arrival_ns: u64,
+    longest_ns: u64,
+    late: u64,
     parsed: u64,
     last_ns: u64,
     attempts: u64,
@@ -3116,13 +3409,12 @@ static g_swap_parsed: AtomicU64 = AtomicU64::new(0);
 
 fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: SwapResult) {
     let mut hold = swaps_lock();
-    let n = &mut hold.note;
-    if result.on_host && swap.queued_ns != 0 {
-        let us = frames_now_ns().saturating_sub(swap.queued_ns) / 1000;
-        n.peak_us = n.peak_us.max(us);
-        n.over_33ms += u64::from(us > 33_333);
+    if hold.pace && result.gpu_attempted {
+        hold.last_present_ns = if result.on_host && panel_is_on() { result.present_ns } else { 0 };
     }
+    let n = &mut hold.note;
     n.attempts += u64::from(result.gpu_attempted);
+    n.present_max_ns = n.present_max_ns.max(result.present_ns);
     n.ok += u64::from(result.on_host);
     n.failed += u64::from(result.gpu_attempted && !result.on_host);
     n.idfb += u64::from(result.has_cpu_front && !result.on_host);
@@ -3132,9 +3424,18 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
     }
     n.last_ns = swap.queued_ns;
     n.parsed = parsed;
+    let n = *n;
+    hold.note.longest_ns = 0;
+    hold.note.late = 0;
+    hold.note.coalesced = 0;
+    hold.note.paced = 0;
+    hold.note.timeouts = 0;
+    hold.note.queue_max_ns = 0;
+    hold.note.present_max_ns = 0;
+    drop(hold);
     let fourcc = layout.pixel_format.to_be_bytes().map(|c| if c.is_ascii_graphic() { c } else { b'.' });
     logf!(
-        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications, GPU queue to host peak %llu us, %llu over 33ms",
+        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications, %llu coalesced, queue %llu max-us, present %llu max-us, SwapBegin %llu paced %llu timed out, SwapEnd %llu >12.5ms, %llu max-us",
         parsed as c_ulonglong,
         swap.id,
         surface_id,
@@ -3150,11 +3451,14 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
         n.ok as c_ulonglong,
         n.failed as c_ulonglong,
         n.idfb as c_ulonglong,
-        n.peak_us as c_ulonglong,
-        n.over_33ms as c_ulonglong
+        n.coalesced as c_ulonglong,
+        (n.queue_max_ns / 1000) as c_ulonglong,
+        (n.present_max_ns / 1000) as c_ulonglong,
+        n.paced as c_ulonglong,
+        n.timeouts as c_ulonglong,
+        n.late as c_ulonglong,
+        (n.longest_ns / 1000) as c_ulonglong
     );
-    n.peak_us = 0;
-    n.over_33ms = 0;
 }
 
 fn show_swap(swap: &mut Swap, by_host: bool, ready: bool) -> SwapResult {
@@ -3172,18 +3476,42 @@ fn show_swap(swap: &mut Swap, by_host: bool, ready: bool) -> SwapResult {
 // How long a swap waits for its acquire event before skipping the picture.
 const kSwapWaitMs: u32 = 1000;
 
+#[derive(Default)]
 struct Swaps {
     g_swaps: VecDeque<Swap>,
     note: SwapNote,
     g_swaps_pid: c_int, // the process whose thread shows them
+    pace: bool,
+    last_present_ns: u64,
+    producers: usize,
 }
 /// g_swaps_lock (with what it guards) and g_swaps_changed, which a fork's child constructs again.
 static g_swaps_lock: Global<Mutex<Swaps>> = Global::new(Mutex::new(Swaps {
     g_swaps: VecDeque::new(),
-    note: SwapNote { over_33ms: 0, peak_us: 0, parsed: 0, last_ns: 0, attempts: 0, ok: 0, failed: 0, idfb: 0 },
+    note: SwapNote {
+        coalesced: 0,
+        paced: 0,
+        timeouts: 0,
+        queue_max_ns: 0,
+        present_max_ns: 0,
+        arrival_ns: 0,
+        longest_ns: 0,
+        late: 0,
+        parsed: 0,
+        last_ns: 0,
+        attempts: 0,
+        ok: 0,
+        failed: 0,
+        idfb: 0,
+    },
     g_swaps_pid: 0,
+    pace: false,
+    last_present_ns: 0,
+    producers: 0,
 }));
 static g_swaps_changed: Global<Condvar> = Global::new(Condvar::new());
+// Separate from the worker's notify_one: a producer must never consume the worker's wake.
+static g_swap_taken: Global<Condvar> = Global::new(Condvar::new());
 
 fn swaps_lock() -> std::sync::MutexGuard<'static, Swaps> {
     // SAFETY: replaced only in reset_after_fork, in a child with one thread.
@@ -3192,6 +3520,63 @@ fn swaps_lock() -> std::sync::MutexGuard<'static, Swaps> {
 fn swaps_changed() -> &'static Condvar {
     // SAFETY: as swaps_lock.
     unsafe { &*g_swaps_changed.get() }
+}
+fn swap_taken() -> &'static Condvar {
+    // SAFETY: as swaps_lock.
+    unsafe { &*g_swap_taken.get() }
+}
+
+impl Swaps {
+    // BackBoard's 24B156 display swaps can have no retire fence at all. Once one is being
+    // presented and another is pending, drawing more just builds a GPU backlog: coalescing
+    // removes the stale presents, but cannot take their rendering off the GPU's queue.
+    fn waiting_for_worker(&self) -> bool {
+        self.pace
+            && !self.g_swaps.is_empty()
+            && self.g_swaps.iter().all(|swap| {
+                !swap.blank
+                    && swap.surface.is_some()
+                    && swap.waits.is_empty()
+                    && swap.signals.is_empty()
+                    && swap.unresolved_waits == 0
+                    && swap.unresolved_signals == 0
+            })
+    }
+
+    fn producer_wait(&self, hz: i32) -> std::time::Duration {
+        // Once the GPU takes longer than two vblanks, letting even one more
+        // render in on every timeout overwrites alternating scanout sources.
+        // A hot S24 can take over 100 ms just to render one frame. Admitting
+        // frames faster than that leaves more GPU work in front of the next
+        // present even though coalescing removes the stale swaps. Allow for
+        // two alternating surfaces and the present. This is a watchdog only:
+        // dequeue wakes us immediately, even after a long stall.
+        let normal = 2 * refresh_period_ns(hz);
+        let recovery = if self.g_swaps.len() > 1 {
+            250_000_000
+        } else if self.last_present_ns > normal {
+            self.last_present_ns.saturating_mul(3).clamp(100_000_000, 250_000_000)
+        } else {
+            0
+        };
+        std::time::Duration::from_nanos(normal.max(recovery))
+    }
+}
+
+// Wait before starting the next frame, never while submitting an event the worker may
+// need. Dequeue frees the slot before present starts. Bound the wait even on a stuck GPU.
+fn pace_swap_begin(mut hold: std::sync::MutexGuard<'_, Swaps>, taken: &Condvar, hz: i32) {
+    if !hold.waiting_for_worker() || !panel_is_on() || hz <= 0 {
+        return;
+    }
+    let budget = hold.producer_wait(hz);
+    hold.producers += 1;
+    let (mut hold, result) = taken
+        .wait_timeout_while(hold, budget, |s| s.waiting_for_worker() && panel_is_on())
+        .unwrap_or_else(|e| e.into_inner());
+    hold.producers -= 1;
+    hold.note.paced += 1;
+    hold.note.timeouts += u64::from(result.timed_out());
 }
 
 fn getpid() -> c_int {
@@ -3290,18 +3675,31 @@ fn frames_note(taken_ms: u64, queued_ms: u64) {
 
 /// Mailbox-coalesce queued non-blank swaps so a temporary GPU stall (e.g. heavy wallpaper or
 /// Liquid Glass pass) never leaves `show_swaps` draining dozens of stale frames sequentially.
-/// Superseded swaps' retire signals are returned so the caller signals them once the newest
-/// swap is ready; blank barriers are never crossed.
-fn pop_coalesced_swap(queue: &mut VecDeque<Swap>) -> Option<(Swap, Vec<SwapEvent>)> {
+/// Move stale swaps out whole so releasing surface holds cannot block the queue lock.
+/// The caller retains their retire events until the newest swap is ready.
+fn pop_coalesced_swap(queue: &mut VecDeque<Swap>, superseded: &mut Vec<Swap>) -> Option<Swap> {
     let mut swap = queue.pop_front()?;
-    let mut superseded_signals = Vec::new();
     if !swap.blank {
         while queue.front().is_some_and(|next| !next.blank) {
-            superseded_signals.extend(swap.signals.drain(..));
+            superseded.push(swap);
             swap = queue.pop_front().unwrap();
         }
     }
-    Some((swap, superseded_signals))
+    Some(swap)
+}
+
+// One worker checks emptiness under the same lock before sleeping. A nonempty
+// queue already has a wake pending or a worker on its way back from present.
+fn enqueue_swap(mut hold: std::sync::MutexGuard<'_, Swaps>, swap: Swap) {
+    let wake = hold.g_swaps.is_empty();
+    hold.g_swaps.push_back(swap);
+    if hold.producers != 0 && !hold.waiting_for_worker() {
+        swap_taken().notify_all();
+    }
+    drop(hold);
+    if wake {
+        swaps_changed().notify_one();
+    }
 }
 
 /// Drop any stale queued swaps ahead of a display-off blank so `show_swaps` blanks immediately
@@ -3323,8 +3721,9 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
     let mut shown: Vec<SwapEvent> = Vec::new(); // the signals of the swap on the glass
     let mut settle = false;
     let mut shown_surface = None; // the GPU can keep the source when it gives no copy notice
+    let mut superseded = Vec::new();
     loop {
-        let (mut swap, superseded_signals) = {
+        let (mut swap, taken_ns) = {
             let mut hold = swaps_lock();
             while hold.g_swaps.is_empty() {
                 if !settle {
@@ -3345,7 +3744,16 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
                     }
                 }
             }
-            pop_coalesced_swap(&mut hold.g_swaps).unwrap()
+            let swap = pop_coalesced_swap(&mut hold.g_swaps, &mut superseded).unwrap();
+            if hold.producers != 0 {
+                swap_taken().notify_all();
+            }
+            let taken_ns = frames_now_ns();
+            if !swap.blank {
+                hold.note.coalesced += superseded.len() as u64;
+                hold.note.queue_max_ns = hold.note.queue_max_ns.max(taken_ns.saturating_sub(swap.queued_ns));
+            }
+            (swap, taken_ns)
         };
         if swap.blank {
             // The GPU's host shows the surface no longer, so the compositor may let go of it.
@@ -3365,13 +3773,17 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
             settle = false;
             continue;
         }
-        let taken_ms = frames_now_ms();
+        for old in &mut superseded {
+            old.surface = None;
+        }
         let ready = swap.waits.iter().all(|e| gpu::event_wait(e.name, e.value, kSwapWaitMs));
         let result = show_swap(&mut swap, gpu::present(), ready);
         // Superseded swaps were submitted before `swap`; once `swap` has completed (or timed out),
         // release their retire events so the compositor can reuse their surfaces immediately.
-        for e in &superseded_signals {
-            swap_event_signal(e);
+        for old in superseded.drain(..) {
+            for e in &old.signals {
+                swap_event_signal(e);
+            }
         }
         if !ready {
             continue;
@@ -3384,7 +3796,7 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
             continue;
         }
         if log_on(Log::kFrames) {
-            frames_note(taken_ms, swap.queued_ns / 1000000);
+            frames_note(taken_ns / 1000000, swap.queued_ns / 1000000);
         }
         if !result.on_host && shown_surface.is_some() && !gpu::present_surface(0, None, 0, 0) {
             continue; // Keep the previous GPU source and its retire events until blank or replacement.
@@ -3417,8 +3829,16 @@ fn swaps_blank() {
     if hold.g_swaps_pid != getpid() {
         return; // no swap of this process went to the GPU's host
     }
+    let wake = hold.g_swaps.is_empty();
+    hold.last_present_ns = 0;
     enqueue_blank_swap(&mut hold.g_swaps);
-    swaps_changed().notify_all();
+    if hold.producers != 0 {
+        swap_taken().notify_all();
+    }
+    drop(hold);
+    if wake {
+        swaps_changed().notify_one();
+    }
 }
 
 // A swap's release ("signal") event that is a Mach semaphore of the caller's, not a GPU shared
@@ -3553,10 +3973,9 @@ fn swap_end(mut swap: Swap) {
         // glitches and stale frame races). Forward any retire signals to the swap worker.
         swap.surface = None;
         if !swap.signals.is_empty() {
-            let mut hold = swaps_lock();
+            let hold = swaps_lock();
             if hold.g_swaps_pid == getpid() {
-                hold.g_swaps.push_back(Swap { blank: true, signals: swap.signals, ..Default::default() });
-                swaps_changed().notify_all();
+                enqueue_swap(hold, Swap { blank: true, signals: swap.signals, ..Default::default() });
             }
         }
         return;
@@ -3566,6 +3985,13 @@ fn swap_end(mut swap: Swap) {
         return;
     }
     let mut hold = swaps_lock();
+    let n = &mut hold.note;
+    if n.arrival_ns != 0 {
+        let gap = swap.queued_ns.saturating_sub(n.arrival_ns);
+        n.longest_ns = n.longest_ns.max(gap);
+        n.late += u64::from(gap > 12_500_000);
+    }
+    n.arrival_ns = n.arrival_ns.max(swap.queued_ns);
     if hold.g_swaps_pid != getpid() {
         if !swap.needs_worker(gpu::present()) {
             drop(hold);
@@ -3573,6 +3999,7 @@ fn swap_end(mut swap: Swap) {
             return;
         }
         hold.g_swaps.clear();
+        hold.last_present_ns = 0;
         let mut thread: libc::pthread_t = 0;
         if crate::signals::create_host_thread(&mut thread, core::ptr::null(), show_swaps, core::ptr::null_mut()) != 0 {
             logf!("ikernel: no thread for the display's swaps (errno %d)", crate::sys::errno());
@@ -3584,9 +4011,11 @@ fn swap_end(mut swap: Swap) {
         // SAFETY: a thread just made.
         unsafe { libc::pthread_detach(thread) };
         hold.g_swaps_pid = getpid();
+        hold.pace = gpu::present()
+            && program_name() == b"backboardd\0"
+            && std::env::var_os("IKERNEL_SWAP_PACING").as_deref() == Some(std::ffi::OsStr::new("1"));
     }
-    hold.g_swaps.push_back(swap);
-    swaps_changed().notify_all();
+    enqueue_swap(hold, swap);
 }
 
 // ---- the display's vsync (IOMobileFramebuffer notification type 5) ---------------------------
@@ -4039,11 +4468,9 @@ pub fn reset_after_fork() {
     // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
     // SAFETY: the child has one thread. The old lock and condition are forgotten, not dropped, as the C++ does.
     unsafe {
-        core::ptr::write(
-            g_swaps_lock.get(),
-            Mutex::new(Swaps { g_swaps: VecDeque::new(), note: SwapNote::default(), g_swaps_pid: 0 }),
-        );
+        core::ptr::write(g_swaps_lock.get(), Mutex::new(Swaps::default()));
         core::ptr::write(g_swaps_changed.get(), Condvar::new());
+        core::ptr::write(g_swap_taken.get(), Condvar::new());
         // The vsync clients are the parent's connections, and its thread is not here.
         core::ptr::write(g_vsync_lock.get(), Mutex::new(Vsync { clients: Vec::new(), pid: 0 }));
         core::ptr::write(g_vsync_changed.get(), Condvar::new());
@@ -5974,17 +6401,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 } else {
                     node
                 };
-                if start >= 0 {
-                    let mut stack: VecDeque<c_int> = children_in(start, bit).into();
-                    while let Some(c) = stack.pop_front() {
-                        items.push(c);
-                        if (options & 1) != 0 {
-                            for k in children_in(c, bit) {
-                                stack.push_back(k);
-                            }
-                        }
-                    }
-                }
+                items = registry_walk(g_nodes(), start, bit, options);
             }
             out.ports.push(iterator_port(items));
             true
@@ -6420,6 +6837,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     cn.home_button = false;
                 }
                 release_fast_path(&mut state);
+                state.time_sync = None;
                 let awdl = state.awdl.take();
                 drop(state);
                 if conforms(&g_nodes()[c_node as usize], gpu::kServiceClass.to_bytes()) {
@@ -6489,7 +6907,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             let type_ = rd.u32();
-            if time_sync::local(&g_nodes()[node as usize]) && type_ != time_sync::CLIENT_TYPE {
+            if time_sync::local(&g_nodes()[node as usize]) && !time_sync::supports(&g_nodes()[node as usize], type_) {
                 out.ret = kIOReturnUnsupported;
                 return true;
             }
@@ -6664,9 +7082,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             if let Some(cn) = conn {
                 let node = &g_nodes()[cn.node as usize];
                 if time_sync::local(node) {
-                    if async_ {
-                        out.ret = kIOReturnUnsupported;
-                    } else if let Err(err) = time_sync::call(node, &mut rd, out) {
+                    let port = async_.then(|| if rq.nports == 0 { 0 } else { rq.ports[0] });
+                    if let Err(err) = time_sync::call(node, cn.type_, &mut rd, out, &mut cn.state(), port) {
                         out.ret = err;
                     }
                     return true;
@@ -6741,9 +7158,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             };
             let cls = g_nodes()[cn.node as usize].cls.as_slice();
-            // So are the display's calls of a swap and a method of IOSurface's that is not here,
-            // which the compositor calls four times a frame: seven calls a frame, a hundred and
-            // fifty megabytes of log an hour at 120 frames a second.
+            // Display swaps and IOSurface transaction queries run several times per frame.
+            // Keep their full request dumps behind trap tracing.
             let frame_call = !log_on(Log::kTrap)
                 && ((cls == b"IOMobileFramebufferShim" && (4..=6).contains(&selector))
                     || (cls == b"IOSurfaceRoot" && selector == 58));
@@ -6938,6 +7354,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 // Notification registrations (surface events for this client): accepted, never fired.
                 ilog!(kMissing, "IOSurface async method %u: accepted", selector as c_uint);
             } else if cls == b"IOSurfaceRoot" {
+                if selector == 58 && (inband_out != 0 || ool_out != 0) {
+                    out.ret = kIOReturnBadArgument;
+                    return true;
+                }
                 let mut props = iosurface::Props::default();
                 let have = selector == 0 && surface_props(&inband, &mut props);
                 if selector == 0 && !have {
@@ -6960,12 +7380,31 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     out.ret = r;
                     return true;
                 }
-                if so.len() > inband_out as usize {
+                if ool_addr != 0 && ool_out != 0 {
+                    if so.len() as u64 > ool_out {
+                        out.ret = kIOReturnNoSpace;
+                        return true;
+                    }
+                    if !so.is_empty() {
+                        if !vm::range_in_guest(ool_addr, so.len() as u64) {
+                            out.ret = kIOReturnBadArgument;
+                            return true;
+                        }
+                        // SAFETY: the guest range above covers the complete serialized result.
+                        unsafe { core::ptr::copy_nonoverlapping(so.as_ptr(), ool_addr as *mut u8, so.len()) };
+                    }
+                    ool_written = so.len() as u64;
+                    inband_out = 0;
+                } else {
+                    if selector == 10 && so.len() > inband_out as usize {
+                        out.ret = kIOReturnNoSpace;
+                        return true;
+                    }
                     so.truncate(inband_out as usize);
-                }
-                if !so.is_empty() || matches!(selector, 0 | 4 | 13 | 34) {
-                    inband_out = so.len() as u32;
-                    obytes = so;
+                    if !so.is_empty() || matches!(selector, 0 | 4 | 10 | 13 | 34) {
+                        inband_out = so.len() as u32;
+                        obytes = so;
+                    }
                 }
             } else if cls == b"IOMobileFramebufferShim" {
                 if iomfb_first(iomfb_method_bit(selector, async_)) {
@@ -7022,6 +7461,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     oscal[0] = u64::from(unsafe { &**g_panel_on.get() }.load(Ordering::Acquire));
                 } else if selector == 4 && scalar_out >= 1 {
                     // SwapBegin -> swap id
+                    pace_swap_begin(swaps_lock(), swap_taken(), hostlink::g_refresh_hz.load(Ordering::Relaxed));
                     oscal[0] = g_swap_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u64;
                 } else if selector == 5 && inband.len() >= 0xac {
                     // SwapEnd(swap state)
@@ -7050,7 +7490,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         }
                         logf!("  SwapEnd state: %s", line.as_ptr() as *const c_char);
                     }
-                    // The 24B156 SwapEnd record names a swap, four layers, and five event slots.
+                    // Decode the layout from the size supplied by SwapEnd.
                     let (mut swap, layers) = Swap::read(&inband, swap_event_name);
                     for (layer, id) in layers.into_iter().enumerate() {
                         let Some(surface) = SwapSurface::hold(id) else { continue };
@@ -7133,7 +7573,43 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
                 // has been unlocked since boot 4. A phone without a passcode: its keybag is open
                 // from boot on (what waits for "first unlock" goes ahead).
-                oscal[0] = 2 | 4;
+                oscal[0] = GUEST_LOCK_STATE;
+            } else if cls == b"AppleKeyStore" && matches!(selector, 17 | 35) && identity::phone() {
+                // Device state and extended device state, read-only. The
+                // native phone models just the system bag (handle zero).
+                if scalars.len() > 1 || scalar_out != 0 || !inband.is_empty() {
+                    out.ret = kIOReturnBadArgument;
+                    return true;
+                }
+                if scalars.first().is_some_and(|&handle| handle != 0) {
+                    out.ret = kIOReturnNotFound;
+                    return true;
+                }
+                let state = match guest_device_state(GUEST_LOCK_STATE) {
+                    Ok(state) => state,
+                    Err(err) => {
+                        out.ret = err;
+                        return true;
+                    }
+                };
+                if ool_out != 0 {
+                    if ool_out < state.len() as u64 {
+                        out.ret = kIOReturnNoSpace;
+                        return true;
+                    }
+                    if !crate::trap::copy_out(ool_addr, state.as_ptr().cast(), state.len()) {
+                        out.ret = kIOReturnBadArgument;
+                        return true;
+                    }
+                    ool_written = state.len() as u64;
+                    inband_out = 0;
+                } else if state.len() > inband_out as usize {
+                    out.ret = kIOReturnNoSpace;
+                    return true;
+                } else {
+                    inband_out = state.len() as u32;
+                    obytes = state;
+                }
             } else if cls == b"AppleKeyStore" && selector == 10 && !inband.is_empty() && inband.len() <= 64 {
                 // aks_wrap_key(key, class, handle) -> wrapped key, class. On the phone the keybag's
                 // class keys live in the SEP and wrap with AES; there is no SEP here, and nothing
@@ -7308,10 +7784,106 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) use tests::check_surface_output;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    // Called by the isolated IOSurface fork fixture while its state page is live.
+    pub(crate) fn check_surface_output(id: u32, expected: &[u8]) {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        REGISTRY_READY.store(true, Ordering::Release);
+        let node = g_nodes().len() as c_int;
+        building_nodes().push(Node { cls: b"IOSurfaceRoot".to_vec(), ..Default::default() });
+        let conn = conns().add(Connection::new(node, 0)) as u64;
+        let get = |key: u8, inband: u32, addr: u64, capacity: u64| {
+            let mut body = Vec::new();
+            for x in [10u32, 0, 14, id, 0, 0, u32::from(key), 0, 0, 0, 0, inband, 0] {
+                body.extend_from_slice(&x.to_le_bytes());
+            }
+            body.extend_from_slice(&addr.to_le_bytes());
+            body.extend_from_slice(&capacity.to_le_bytes());
+            let rq = Request {
+                id: 2865,
+                kobj_data: conn,
+                data: body.as_ptr(),
+                data_size: body.len() as u32,
+                ..Default::default()
+            };
+            let mut out = ReplySpec::default();
+            assert!(serve(Kobj::kIoConnect, &rq, &mut out));
+            out
+        };
+        let missing = get(b'Z', 64, 0, 0);
+        assert_eq!(missing.ret, 0);
+        assert_eq!(missing.payload, [0u8; 16]);
+        assert_eq!(get(b'B', 4, 0, 0).ret, kIOReturnNoSpace);
+        assert_eq!(get(b'B', 0, 1, 4096).ret, kIOReturnBadArgument);
+        let len = vm::kPage as usize;
+        // SAFETY: a non-fixed hint in the guest range. Only this fixture maps and releases the page.
+        unsafe {
+            let page = libc::mmap(
+                vm::kHeapRangeLo as *mut _,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert!(vm::range_in_guest(page as u64, len as u64));
+            assert_eq!(get(b'B', 0, page as u64, 4).ret, kIOReturnNoSpace);
+            assert_eq!(*page.cast::<u8>(), 0);
+            let reply = get(b'B', 0, page as u64, len as u64);
+            assert_eq!(reply.ret, 0);
+            assert_eq!(&reply.payload[8..], &(expected.len() as u64).to_le_bytes());
+            assert_eq!(core::slice::from_raw_parts(page.cast::<u8>(), expected.len()), expected);
+            assert_eq!(libc::munmap(page, len), 0);
+        }
+    }
+
+    #[test]
+    fn phone_data_capacity_matches_the_host_without_altering_other_volumes() {
+        const PLACEHOLDER: u64 = 4 << 30;
+        const HOST_SIZE: u64 = 465 << 30;
+        let media = |class: &[u8], bsd: &[u8], role: &[u8]| {
+            let mut node = Node { cls: class.to_vec(), ..Default::default() };
+            set_prop(&mut node.props, b"BSD Name", vstr(bsd));
+            set_prop(&mut node.props, b"Role", Value { t: T::kArray, arr: vec![vstr(role)], ..Default::default() });
+            set_prop(&mut node.props, b"Size", make_num(PLACEHOLDER, 64));
+            node
+        };
+        let fixture = [
+            media(b"IOMedia", b"disk0", b"Container"),
+            media(b"AppleAPFSVolume", b"disk0s1s2", b"Data"),
+            media(b"AppleAPFSVolume", b"disk0s1s1", b"System"),
+            media(b"AppleAPFSVolume", b"disk0s1s3", b"Preboot"),
+            media(b"AppleAPFSSnapshot", b"disk0s1s2", b"Data"),
+            media(b"AppleAPFSVolume", b"disk0s1s2", b"System"),
+        ];
+        let sizes = |nodes: &[Node]| nodes.iter().map(|node| node.props.get(b"Size").unwrap().num).collect::<Vec<_>>();
+
+        let mut no_capacity = fixture.clone();
+        assert_eq!(disk_capacity(c""), None);
+        apply_disk_size(&mut no_capacity, disk_capacity(c""), true, false);
+        apply_disk_size(&mut no_capacity, Some(0), true, false);
+        assert_eq!(sizes(&no_capacity), [PLACEHOLDER; 6]);
+
+        let mut non_phone = fixture.clone();
+        apply_disk_size(&mut non_phone, Some(HOST_SIZE), false, false);
+        assert_eq!(sizes(&non_phone), [HOST_SIZE, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER]);
+
+        let mut phone = fixture;
+        apply_disk_size(&mut phone, Some(HOST_SIZE), true, false);
+        assert_eq!(sizes(&phone), [HOST_SIZE, HOST_SIZE, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER]);
+        let mut update = [media(b"AppleAPFSVolume", b"disk0s1s5", b"Update")];
+        apply_disk_size(&mut update, Some(HOST_SIZE), true, false);
+        assert_eq!(sizes(&update), [PLACEHOLDER]);
+        apply_disk_size(&mut update, Some(HOST_SIZE), true, true);
+        assert_eq!(sizes(&update), [HOST_SIZE]);
+    }
 
     #[test]
     fn concurrent_readers_see_only_the_finished_registry() {
@@ -7339,6 +7911,123 @@ mod tests {
         assert_eq!(builds.load(Ordering::Relaxed), 1);
         *building_registry() = saved;
         REGISTRY_READY.store(loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn boot_volume_reaches_whole_media_through_block_device() {
+        let mut nodes = vec![
+            Node { parent: -1, planes: 3, children: vec![1, 4], ..Node::default() },
+            Node { cls: b"IOMedia".to_vec(), parent: 0, planes: 1, children: vec![2], ..Node::default() },
+            Node { cls: b"AppleAPFSContainer".to_vec(), parent: 1, planes: 1, children: vec![3], ..Node::default() },
+            Node { cls: b"AppleAPFSVolume".to_vec(), parent: 2, planes: 1, ..Node::default() },
+            Node { parent: 0, planes: 2, id: 100, ..Node::default() },
+        ];
+        nodes[1].props.t = T::kDict;
+        set_prop(&mut nodes[1].props, b"BSD Name", vstr(b"disk0"));
+        set_prop(&mut nodes[1].props, b"Whole", vflag(true));
+        set_prop(&mut nodes[1].props, b"Size", make_num(128 << 30, 64));
+        let size = 48_335_224_832;
+        apply_disk_size(&mut nodes, Some(size), true, true);
+        publish_boot_storage_device(&mut nodes);
+        publish_boot_storage_device(&mut nodes);
+        assert_eq!(nodes.len(), 6);
+        assert_eq!(nodes[5].id, 101);
+        assert_eq!(registry_walk(&nodes, 0, 2, 1), vec![4]);
+        assert_eq!(registry_walk(&nodes, 3, 1, 2), vec![2]);
+        let parents = registry_walk(&nodes, 3, 1, 3);
+        assert_eq!(parents, vec![2, 1, 5, 0]);
+        let block = parents.into_iter().find(|&id| conforms(&nodes[id as usize], b"IOBlockStorageDevice")).unwrap();
+        let children = registry_walk(&nodes, block, 1, 1);
+        assert_eq!(children, vec![1, 2, 3]);
+        assert_eq!(nodes[children[0] as usize].props.get(b"Size").unwrap().num, size);
+        nodes[0].parent = 0;
+        assert!(registry_walk(&nodes, 0, 1, 3).is_empty());
+        assert_eq!(registry_walk(&nodes, 3, 1, 3), vec![2, 1, 5, 0]);
+    }
+
+    #[test]
+    fn partition_lookup_finds_only_the_iphone_boot_provider() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let mut tree = Registry::empty();
+        tree.g_nodes = vec![
+            Node { parent: -1, planes: 3, children: vec![1, 3], ..Node::default() },
+            Node { cls: b"IOMedia".to_vec(), parent: 0, planes: 1, children: vec![2], ..Node::default() },
+            Node { cls: b"AppleAPFSVolume".to_vec(), parent: 1, planes: 1, ..Node::default() },
+            Node { cls: b"IOBlockStorageDevice".to_vec(), parent: 0, planes: 1, ..Node::default() },
+        ];
+        set_prop(&mut tree.g_nodes[1].props, b"BSD Name", vstr(b"disk0"));
+        set_prop(&mut tree.g_nodes[1].props, b"Whole", vflag(true));
+        set_prop(&mut tree.g_nodes[2].props, b"BSD Name", vstr(b"disk0s1s5"));
+        publish_boot_storage_device(&mut tree.g_nodes);
+        let mut props = Value::default();
+        set_prop(&mut props, b"EmbeddedDeviceTypeRoot", vflag(true));
+        let mut query = Value::default();
+        set_prop(&mut query, b"IOProviderClass", vstr(b"IOBlockStorageDevice"));
+        set_prop(&mut query, b"IOPropertyMatch", props);
+
+        let saved = std::mem::replace(building_registry(), tree);
+        let created = match_all(&query);
+        // A prepared registry may already contain the provider, without the role.
+        del_prop(&mut building_nodes()[4].props, b"EmbeddedDeviceTypeRoot");
+        publish_boot_storage_device(building_nodes());
+        let reused = match_all(&query);
+        let parents = registry_walk(g_nodes(), 2, 1, 3);
+        let tree = std::mem::replace(building_registry(), saved);
+        assert_eq!(created, [4]);
+        assert_eq!(reused, [4]);
+        assert_eq!(parents, [1, 4, 0]);
+        assert_eq!(tree.g_nodes.len(), 5);
+        assert!(tree.g_nodes[..4].iter().all(|node| node.props.get(b"EmbeddedDeviceTypeRoot").is_none()));
+    }
+
+    #[test]
+    fn native_apfs_partition_scan_recognizes_the_store_and_terminal_snapshot() {
+        // Also accept a V54 registry generated by fwprep, without checking
+        // any firmware into the test suite.
+        let mut nodes = if let Some(path) = std::env::var_os("ONEIOS_TEST_V54_REGISTRY") {
+            let bytes = std::fs::read(path).unwrap();
+            let mut root = Value::default();
+            assert!(BinParser::new(&bytes).parse(&mut root));
+            let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+            let saved = std::mem::replace(building_registry(), Registry::empty());
+            add_node(&root, -1);
+            std::mem::replace(building_registry(), saved).g_nodes
+        } else {
+            let service = |class: &[u8], bsd: &[u8], parent, children| {
+                let mut n = Node { cls: class.to_vec(), parent, planes: 1, children, ..Node::default() };
+                set_prop(&mut n.props, b"BSD Name", vstr(bsd));
+                n
+            };
+            let mut tree = vec![
+                Node { planes: 3, parent: -1, children: vec![1, 6], ..Node::default() },
+                service(b"IOMedia", b"disk0", 0, vec![2]),
+                service(b"IOMedia", b"disk0s1", 1, vec![3]),
+                service(b"AppleAPFSContainer", b"disk0s1", 2, vec![4]),
+                service(b"AppleAPFSVolume", b"disk0s1s1", 3, vec![5]),
+                service(b"AppleAPFSSnapshot", b"disk0s1s1s1", 4, vec![]),
+                service(b"AppleAPFSSnapshot", b"disk1s1s1s1", 0, vec![]),
+            ];
+            set_prop(&mut tree[1].props, b"Whole", vflag(true));
+            set_prop(&mut tree[2].props, b"Content", vstr(b"7C3457EF-0000-11AA-AA11-00306543ECAC"));
+            tree[3].chain = chain(&[b"AppleAPFSContainer", b"IOStorage", b"IOService"]);
+            tree
+        };
+        publish_boot_storage_device(&mut nodes);
+        publish_boot_storage_device(&mut nodes);
+        let find = |class: &[u8], bsd: &[u8]| {
+            nodes.iter().find(|n| n.cls == class && n.props.get(b"BSD Name").is_some_and(|v| v.s == bsd)).unwrap()
+        };
+        let store = find(b"IOMedia", b"disk0s1");
+        assert!(store.props.get(b"Content Hint").is_some_and(|v| equal(v, store.props.get(b"Content").unwrap())));
+        let container = find(b"AppleAPFSContainer", b"disk0s1");
+        assert!(conforms(container, b"IOPartitionScheme"));
+        assert_eq!(container.chain.iter().filter(|s| *s == b"IOPartitionScheme").count(), 1);
+        let snapshot = find(b"AppleAPFSSnapshot", b"disk0s1s1s1");
+        assert!(snapshot.props.get(b"Leaf").is_some_and(|v| v.t == T::kBool && v.b));
+        assert!(nodes
+            .iter()
+            .filter(|n| n.props.get(b"BSD Name").is_some_and(|v| v.s == b"disk1s1s1s1"))
+            .all(|n| n.props.get(b"Leaf").is_none()));
     }
 
     #[test]
@@ -7648,7 +8337,7 @@ mod tests {
         let mut record = [0u8; 0x6e0];
         record[0x2bc..0x2c0].copy_from_slice(&1u32.to_le_bytes());
         record[0x78..0x80].copy_from_slice(&((92u64 << 32) | 1).to_le_bytes());
-        let (swap, _) = Swap::read(&record, |_, _, _| kSwapNotAPort);
+        let (swap, _) = Swap::read(&record, swap_event_name);
         assert_eq!((swap.unresolved_signals, swap.signals.len(), swap.not_ports), (0, 0, 1));
         assert!(swap.ready_to_wait());
     }
@@ -7682,6 +8371,34 @@ mod tests {
         assert_eq!(layers, [77, 0, 0, 88]);
         assert_eq!((swap.waits[0].name, swap.waits[0].value), (1041, 123));
         assert_eq!((swap.signals[0].name, swap.signals[0].value), (1042, 456));
+    }
+
+    #[test]
+    fn framebuffer_reads_extended_swap_state_without_using_legacy_offsets() {
+        let mut record = [0u8; 0x830];
+        for (offset, value) in [
+            (0x98, 100u32),
+            (0x9c, 101),
+            (0xd8, 9),
+            (0xdc, 77),
+            (0xe8, 88),
+            (0x2a8, 102),
+            (0x2bc, 103),
+            (0x2f8, 41),
+            (0x2fc, 42),
+        ] {
+            record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        record[0x70..0x78].copy_from_slice(&123u64.to_le_bytes());
+        record[0x78..0x80].copy_from_slice(&456u64.to_le_bytes());
+        let (swap, layers) = Swap::read(&record, |port, signal, value| {
+            assert!(matches!((port, signal, value), (41, false, 123) | (42, true, 456)));
+            u64::from(port)
+        });
+        assert_eq!(swap.id, 9);
+        assert_eq!(layers, [77, 0, 0, 88]);
+        assert_eq!((swap.waits.len(), swap.signals.len()), (1, 1));
+        assert_eq!((swap.waits[0].name, swap.signals[0].name), (41, 42));
     }
 
     #[test]
@@ -7913,8 +8630,46 @@ mod tests {
             b
         };
 
-        // AppleKeyStore wrap (10) & unwrap (11)
         let aks_conn = conns().add(Connection::new(base, 0)) as u64;
+        let aks_query = |body: &[u8]| {
+            let rq = Request {
+                id: 2865,
+                kobj_data: aks_conn,
+                data: body.as_ptr(),
+                data_size: body.len() as u32,
+                ..Default::default()
+            };
+            let mut out = ReplySpec::default();
+            assert!(serve(Kobj::kIoConnect, &rq, &mut out));
+            out
+        };
+        let lock = aks_query(&build_method_req(7, &[0], &[], 0, 1));
+        assert_eq!(lock.ret, 0);
+        let flags = u64::from_ne_bytes(lock.payload[8..16].try_into().unwrap());
+        assert_eq!(flags, GUEST_LOCK_STATE);
+        assert_eq!(guest_device_state(flags & !GUEST_NO_PASSCODE), Err(kIOReturnUnsupported));
+        assert_eq!(guest_device_state(flags | 1), Err(kIOReturnUnsupported));
+        for selector in [17, 35] {
+            let state = aks_query(&build_method_req(selector, &[0], &[], 4096, 0));
+            assert_eq!(state.ret, 0);
+            let size = u32::from_ne_bytes(state.payload[..4].try_into().unwrap());
+            assert_eq!(size, 101);
+            let der = &state.payload[4..4 + size as usize];
+            assert_eq!(&der[..2], &[0x31, 99]);
+            assert!(der.windows(10).any(|w| w == b"\x30\x08\x0c\x03sls\x02\x01\x03"));
+            assert!(der.windows(9).any(|w| w == b"\x30\x07\x0c\x02ss\x02\x01\x04"));
+            assert_eq!(aks_query(&build_method_req(selector, &[], &[], size, 0)).payload, state.payload);
+            assert_eq!(aks_query(&build_method_req(selector, &[], &[], size - 1, 0)).ret, kIOReturnNoSpace);
+            assert_eq!(aks_query(&build_method_req(selector, &[1], &[], size, 0)).ret, kIOReturnNotFound);
+            assert_eq!(aks_query(&build_method_req(selector, &[0, 0], &[], size, 0)).ret, kIOReturnBadArgument);
+            assert_eq!(aks_query(&build_method_req(selector, &[], &[], size, 1)).ret, kIOReturnBadArgument);
+            let mut indirect = build_method_req(selector, &[0], &[], 0, 0);
+            let end = indirect.len();
+            indirect[end - 8..].copy_from_slice(&8192_u64.to_le_bytes());
+            assert_eq!(aks_query(&indirect).ret, kIOReturnBadArgument);
+        }
+
+        // AppleKeyStore wrap (10) & unwrap (11)
         let key = b"0123456789abcdef";
         let body = build_method_req(10, &[0, 4], key, 64, 1);
         let rq = Request {
@@ -8000,6 +8755,95 @@ mod tests {
         assert_eq!(refresh_period_ns(-1), 0);
     }
 
+    fn unfenced_frame() -> Swap {
+        let surface = SwapSurface { id: 0, base: 0, transfer: 0, layout: Default::default() };
+        Swap { surface: Some(surface), ..Default::default() }
+    }
+
+    #[test]
+    fn pacing_requires_an_unfenced_frame_and_stops_at_blank() {
+        let mut s = Swaps::default();
+        s.g_swaps.push_back(unfenced_frame());
+        assert!(!s.waiting_for_worker());
+        s.pace = true;
+        assert!(s.waiting_for_worker());
+        s.g_swaps[0].waits.push(SwapEvent::default());
+        assert!(!s.waiting_for_worker());
+        s.g_swaps[0].waits.clear();
+        s.g_swaps[0].signals.push(SwapEvent::default());
+        assert!(!s.waiting_for_worker());
+        s.g_swaps[0].signals.clear();
+        s.g_swaps[0].unresolved_signals = 1;
+        assert!(!s.waiting_for_worker());
+        enqueue_blank_swap(&mut s.g_swaps);
+        assert!(!s.waiting_for_worker());
+        s.g_swaps.clear();
+        assert!(!s.waiting_for_worker());
+    }
+
+    #[test]
+    fn unfenced_backlog_extends_only_the_emergency_wait_until_dequeue() {
+        let mut s = Swaps { pace: true, ..Default::default() };
+        s.g_swaps.push_back(unfenced_frame());
+        assert_eq!(s.producer_wait(120).as_nanos(), 16_666_666);
+        s.g_swaps.push_back(unfenced_frame());
+        assert!(s.waiting_for_worker());
+        assert_eq!(s.producer_wait(120).as_millis(), 250);
+        s.g_swaps[1].signals.push(SwapEvent::default());
+        assert!(!s.waiting_for_worker());
+        s.g_swaps.pop_front();
+        assert_eq!(s.producer_wait(120).as_nanos(), 16_666_666);
+    }
+
+    #[test]
+    fn swap_pacing_follows_present_cost_and_recovers_on_the_next_fast_frame() {
+        let mut s = Swaps { pace: true, ..Default::default() };
+        s.g_swaps.push_back(unfenced_frame());
+        s.last_present_ns = 23_000_000;
+        assert_eq!(s.producer_wait(120).as_millis(), 100);
+        assert_eq!(s.producer_wait(60).as_nanos(), 33_333_332);
+        s.last_present_ns = 58_000_000;
+        assert_eq!(s.producer_wait(120).as_millis(), 174);
+        s.last_present_ns = 111_000_000;
+        assert_eq!(s.producer_wait(120).as_millis(), 250);
+        s.last_present_ns = 3_000_000;
+        assert_eq!(s.producer_wait(120).as_nanos(), 16_666_666);
+        s.last_present_ns = u64::MAX;
+        assert_eq!(s.producer_wait(120).as_millis(), 250);
+        s.g_swaps.front_mut().unwrap().waits.push(SwapEvent::default());
+        assert!(!s.waiting_for_worker());
+    }
+
+    #[test]
+    fn swap_begin_timeout_leaves_pending_frame_for_worker() {
+        let state = Mutex::new(Swaps { pace: true, g_swaps: VecDeque::from([unfenced_frame()]), ..Default::default() });
+        let taken = Condvar::new();
+        pace_swap_begin(state.lock().unwrap(), &taken, 0);
+        assert_eq!(state.lock().unwrap().note.paced, 0);
+        pace_swap_begin(state.lock().unwrap(), &taken, 120);
+        let s = state.lock().unwrap();
+        assert_eq!((s.note.paced, s.note.timeouts, s.producers), (1, 1, 0));
+        assert_eq!(s.g_swaps.len(), 1);
+    }
+
+    #[test]
+    fn swap_begin_resumes_at_dequeue_before_present() {
+        let state = Mutex::new(Swaps { pace: true, g_swaps: VecDeque::from([unfenced_frame()]), ..Default::default() });
+        let taken = Condvar::new();
+        std::thread::scope(|scope| {
+            let hold = state.lock().unwrap();
+            scope.spawn(|| {
+                let mut s = state.lock().unwrap();
+                assert_eq!(s.producers, 1);
+                s.g_swaps.pop_front();
+                taken.notify_all();
+            });
+            pace_swap_begin(hold, &taken, 1);
+        });
+        let s = state.lock().unwrap();
+        assert_eq!((s.note.paced, s.note.timeouts, s.producers), (1, 0, 0));
+    }
+
     #[test]
     fn pop_coalesced_swap_skips_stale_frames_and_respects_blank_barrier() {
         let mut q = VecDeque::new();
@@ -8009,22 +8853,32 @@ mod tests {
         q.push_back(Swap { id: 0, blank: true, ..Default::default() });
         q.push_back(Swap { id: 4, signals: vec![SwapEvent { name: 13, value: 4 }], ..Default::default() });
 
-        let (latest, superseded) = pop_coalesced_swap(&mut q).unwrap();
+        let mut superseded = Vec::new();
+        let latest = pop_coalesced_swap(&mut q, &mut superseded).unwrap();
         assert_eq!(latest.id, 3);
         assert!(!latest.blank);
         assert_eq!(latest.signals.len(), 1);
         assert_eq!(latest.signals[0].name, 12);
         assert_eq!(superseded.len(), 2);
-        assert_eq!((superseded[0].name, superseded[0].value), (10, 1));
-        assert_eq!((superseded[1].name, superseded[1].value), (11, 2));
+        let retired: Vec<_> = superseded.drain(..).flat_map(|s| s.signals).map(|e| (e.name, e.value)).collect();
+        assert_eq!(retired, [(10, 1), (11, 2)]);
 
-        let (blank, sup_blank) = pop_coalesced_swap(&mut q).unwrap();
+        let blank = pop_coalesced_swap(&mut q, &mut superseded).unwrap();
         assert!(blank.blank);
-        assert!(sup_blank.is_empty());
+        assert!(superseded.is_empty());
 
-        let (after_unlock, sup_after) = pop_coalesced_swap(&mut q).unwrap();
+        let after_unlock = pop_coalesced_swap(&mut q, &mut superseded).unwrap();
         assert_eq!(after_unlock.id, 4);
-        assert!(sup_after.is_empty());
+        assert!(superseded.is_empty());
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn coalescing_counts_frames_even_without_retire_events() {
+        let mut q = VecDeque::from([Swap::default(), Swap::default(), Swap { id: 3, ..Default::default() }]);
+        let mut retired = Vec::new();
+        assert_eq!(pop_coalesced_swap(&mut q, &mut retired).unwrap().id, 3);
+        assert_eq!(retired.len(), 2);
         assert!(q.is_empty());
     }
 

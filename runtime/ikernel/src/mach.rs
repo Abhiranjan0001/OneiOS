@@ -301,16 +301,20 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
         M_semaphore_signal_trap => ipc::semaphore_signal(a[0] as u32, false),
         M_semaphore_signal_all_trap => ipc::semaphore_signal(a[0] as u32, true),
         M_semaphore_wait_trap => ipc::semaphore_wait(a[0] as u32, -1),
-        M_semaphore_timedwait_trap => {
-            ipc::semaphore_wait(a[0] as u32, (a[1] as u32 as i64) * 1000000000 + (a[2] as u32 as i64))
-        }
-        M_semaphore_wait_signal_trap => {
-            ipc::semaphore_signal(a[1] as u32, false);
-            ipc::semaphore_wait(a[0] as u32, -1)
-        }
-        M_semaphore_timedwait_signal_trap => {
-            ipc::semaphore_signal(a[1] as u32, false);
-            ipc::semaphore_wait(a[0] as u32, (a[2] as u32 as i64) * 1000000000 + (a[3] as u32 as i64))
+        M_semaphore_wait_signal_trap => ipc::semaphore_wait_signal(a[0] as u32, a[1] as u32, -1),
+        M_semaphore_timedwait_trap | M_semaphore_timedwait_signal_trap => {
+            let signal = n == M_semaphore_timedwait_signal_trap;
+            let time = if signal { 2 } else { 1 };
+            let ns = a[time + 1] as u32;
+            if ns >= 1_000_000_000 {
+                return 18; // KERN_INVALID_VALUE takes precedence over either port error.
+            }
+            let timeout = i64::from(a[time] as u32) * 1_000_000_000 + i64::from(ns);
+            if signal {
+                ipc::semaphore_wait_signal(a[0] as u32, a[1] as u32, timeout)
+            } else {
+                ipc::semaphore_wait(a[0] as u32, timeout)
+            }
         }
         M_swtch_pri | M_swtch | M_thread_switch => {
             // SAFETY: sched_yield has no precondition.
@@ -434,6 +438,33 @@ fn host_create_mach_voucher(a: &[u64]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semaphore_handoff_validates_both_rights_and_timespec_before_mutating_counts() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        let sem = ipc::semaphore_create(0);
+        let other = ipc::semaphore_create(0);
+        let mut c = Ctx { th: std::ptr::null_mut(), uc: std::ptr::null_mut() };
+        let mut call = |n, w: u32, s: u32, ns: u32| mach(&mut c, n, &[w.into(), s.into(), 0, ns.into()]);
+        let timed = M_semaphore_timedwait_signal_trap;
+        assert_eq!(call(M_semaphore_wait_signal_trap, ipc::kTaskName, other, 0), 20);
+        assert_eq!(ipc::semaphore_wait(other, 0), 49);
+        assert_eq!(call(timed, sem, ipc::kTaskName, 0), 20);
+        assert_eq!(call(timed, ipc::kTaskName, 0, 0), 15);
+        assert_eq!(call(timed, sem, other, 0), 49);
+        assert_eq!(ipc::semaphore_wait(other, 0), 0);
+        assert_eq!(call(timed, sem, sem, 0), 49);
+        assert_eq!(ipc::semaphore_wait(sem, 0), 0);
+        assert_eq!(call(M_semaphore_wait_signal_trap, sem, sem, 0), 0);
+        assert_eq!(ipc::semaphore_signal(sem, false), 0);
+        assert_eq!(call(timed, sem, other, 1_000_000_000), 18);
+        assert_eq!(call(timed, ipc::kTaskName, 0, u32::MAX), 18);
+        assert_eq!(mach(&mut c, M_semaphore_timedwait_trap, &[sem.into(), 0, 1_000_000_000]), 18);
+        assert_eq!(ipc::semaphore_wait(sem, 0), 0);
+        assert_eq!(ipc::semaphore_wait(other, 0), 49);
+    }
 
     #[test]
     fn mach_deadline_uses_remaining_counter_ticks_after_an_early_host_wake() {

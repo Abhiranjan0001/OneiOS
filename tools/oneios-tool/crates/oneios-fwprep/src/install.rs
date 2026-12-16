@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Full firmware installation pipeline (`install.go`): unpacks the System volume and optional OS
-//! cryptex (from downloaded members or directly from a local IPSW via stdin/Unix socket), prepares
+//! cryptex (from downloaded members, a local IPSW or a verified hosted image set), prepares
 //! the dyld shared cache, generates the IOKit registry, and prepares the Data volume.
 
 use std::fs::{self, File};
@@ -20,7 +20,7 @@ use crate::localfd::receive_firmware_fd;
 use crate::localipsw::{open_local_ipsw, IpswMember, LocalIpsw};
 use crate::macos::prepare_macos_data;
 use crate::registry::install_registry;
-use crate::util::{errno_text, errorf, mkdir_all, remove, remove_all, symlink, write_file, Error, Result};
+use crate::util::{errno_text, errorf, mkdir_all, path_err, remove, remove_all, symlink, write_file, Error, Result};
 
 // The IPSW and the members of it the app downloads, with their sizes unpacked: as in
 // FirmwareDownload.java, which changes with them (it has the device tree's packed size).
@@ -136,8 +136,8 @@ pub(crate) fn install_entries(system: bool, cache_dir: &str) -> EntryFilter {
     let cache_dir = cache_dir.to_string();
     Box::new(move |dir: &str, mut entries: Vec<DirEntry>| {
         if system && dir.is_empty() {
-            // The APFS driver's placeholder does not belong in the root.
-            entries.retain(|e| e.name != ".file");
+            // The System volume's .file is a real catalog entry checked by
+            // MobileSoftwareUpdate's pre.bom. Keep the original inode.
             return entries;
         }
         if cache_dir.is_empty() || dir != cache_dir {
@@ -271,7 +271,7 @@ pub fn install(args: &[String]) -> Result<()> {
     let img_path = |name: &str| firmware_dir.join(name);
 
     let mut local_archive: Option<LocalIpsw> = None;
-    let mut _local_tree_cleanup = RemoveOnDrop(None);
+    let mut local_tree_cleanup = RemoveOnDrop(None);
 
     if local {
         mkdir_all(firmware_dir, 0o700)?;
@@ -283,7 +283,7 @@ pub fn install(args: &[String]) -> Result<()> {
         // Keep the tiny device tree separate; large AEA members are never copied.
         let local_tree = PathBuf::from(format!("{}.local", img_path(fw.device_tree).display()));
         write_file(&local_tree, &tree, 0o600)?;
-        _local_tree_cleanup = RemoveOnDrop(Some(local_tree));
+        local_tree_cleanup = RemoveOnDrop(Some(local_tree));
         local_archive = Some(archive);
     }
 
@@ -311,7 +311,184 @@ pub fn install(args: &[String]) -> Result<()> {
     };
 
     remove_all(root)?;
+    let tree = img_path(fw.device_tree);
+    let cleanup = || {
+        if !keep && !local {
+            for name in [fw.system_image, fw.cryptex_image] {
+                if name.is_empty() {
+                    continue;
+                }
+                let p = img_path(name);
+                let _ = remove(&p);
+                let _ = remove(format!("{}.key", p.display()));
+            }
+        }
+    };
+    install_root(
+        root,
+        &ikernel,
+        &device,
+        local_tree_cleanup.0.as_deref().unwrap_or(&tree),
+        || open(fw.system_image, "os.img"),
+        (!fw.cryptex_image.is_empty()).then_some(|| open(fw.cryptex_image, "systemos.img")),
+        cleanup,
+    )
+}
 
+/// Resolve relative paths before newfs_apfs changes directory. Only accept direct
+/// paths, including the parents of each file, in the caller's private staging area.
+fn direct_path(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path).map_err(path_err("resolve", path))?;
+    if absolute.canonicalize().map_err(path_err("resolve", path))? != absolute {
+        return Err(errorf!("{}: refusing symlinks or .. in staging path", path.display()));
+    }
+    Ok(absolute)
+}
+
+fn staged_file(path: &Path) -> Result<PathBuf> {
+    let path = direct_path(path)?;
+    if !fs::symlink_metadata(&path).map_err(path_err("lstat", &path))?.is_file() {
+        return Err(errorf!("{}: expected a regular file", path.display()));
+    }
+    Ok(path)
+}
+
+/// Install the caller's verified iPhone18,2 24B156 image set offline. The caller
+/// pins the hashes of both volumes and the device tree, supplies an empty root in
+/// a private work directory, and publishes or discards the root and its sibling
+/// disks directory together. This path never runs the CLI's input or root cleanup.
+pub fn install_v54_image(image: &Path, device_tree: &Path, root: &Path, ikernel: &Path) -> Result<()> {
+    let root = empty_v54_stage(root)?;
+    let tree = staged_file(device_tree)?;
+    let ikernel = staged_file(ikernel)?;
+    let ikernel = ikernel.to_str().ok_or_else(|| errorf!("non-UTF-8 ikernel path"))?;
+    let system = Image::open_plain(&staged_file(&image.join("os.img"))?)?;
+    let cryptex = Image::open_plain(&staged_file(&image.join("systemos.img"))?)?;
+    install_root(&root, ikernel, PHONE_V54_DEVICE, &tree, || Ok(system), Some(|| Ok(cryptex)), || {})
+}
+
+fn empty_v54_stage(root: &Path) -> Result<PathBuf> {
+    let root = direct_path(root)?;
+    if fs::read_dir(&root).map_err(path_err("open", &root))?.next().is_some() {
+        return Err(errorf!("{}: expected an empty staging root", root.display()));
+    }
+    // prepare_data's newfs_apfs uses ../disks/disk0s1 and clears ../fwprep-scratch.
+    // Reject even dangling links here, before writing anything into the root.
+    let work = root.parent().ok_or_else(|| errorf!("missing staging directory"))?;
+    for name in ["disks", "fwprep-scratch"] {
+        let path = work.join(name);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(path_err("lstat", &path)(e)),
+            Ok(_) => return Err(errorf!("{}: staging path already exists", path.display())),
+        }
+    }
+    Ok(root)
+}
+
+/// Install the phone tool's hash-verified staging copies. The original
+/// archives remain on the build host. Consume the large staging copy only
+/// after System extraction succeeds, before allocating the OS cryptex.
+pub fn install_v54_upgrade(firmware: &Path, root: &Path, ikernel: &Path, build: &str, names: [&str; 3]) -> Result<()> {
+    let root = empty_v54_stage(root)?;
+    let firmware = direct_path(firmware)?;
+    let work = firmware.parent().ok_or_else(|| errorf!("missing staging directory"))?;
+    if build.is_empty()
+        || !build.bytes().all(|b| b.is_ascii_alphanumeric())
+        || work.file_name() != Some(format!(".v54-{build}").as_ref())
+        || root != work.join(".prepare/root")
+        || firmware != work.join("firmware")
+        || names.iter().any(|n| Path::new(n).file_name() != Some(n.as_ref()))
+        || names[0] != "DeviceTree.v54ap.im4p"
+        || !names[1].ends_with(".dmg.aea")
+        || !names[2].ends_with(".dmg.aea")
+        || names[1] == names[2]
+    {
+        return Err(errorf!("expected the private V54 upgrade stage and three distinct firmware members"));
+    }
+    let tree = staged_file(&firmware.join(names[0]))?;
+    let ikernel = staged_file(ikernel)?;
+    let ikernel = ikernel.to_str().ok_or_else(|| errorf!("non-UTF-8 ikernel path"))?;
+    let system = staged_file(&firmware.join(names[1]))?;
+    let cryptex = staged_file(&firmware.join(names[2]))?;
+    install_root(
+        &root,
+        ikernel,
+        PHONE_V54_DEVICE,
+        &tree,
+        || open_image(&system),
+        Some(|| {
+            if root_build(&root)? != build {
+                return Err(errorf!("unexpected System build in {build} upgrade"));
+            }
+            let image = open_image(&cryptex)?;
+            remove(&system)?;
+            Ok(image)
+        }),
+        || {},
+    )
+}
+
+/// Restore only the stock iPhone OS cryptex into an empty private staging directory.
+/// The caller verifies the image pin and publishes it without touching the Data tree.
+pub fn extract_v54_os_cryptex(image: &Path, dest: &Path) -> Result<()> {
+    let dest = direct_path(dest)?;
+    if fs::read_dir(&dest).map_err(path_err("open", &dest))?.next().is_some() {
+        return Err(errorf!("{}: expected an empty cryptex directory", dest.display()));
+    }
+    let im = Image::open_plain(&staged_file(image)?)?;
+    extract(&im, "", &dest, install_options(&dest, false, IOS_CACHE_DIR), Some(&progress_bytes))
+        .map_err(|e| e.wrap("extracting the OS cryptex"))?;
+    patch_cache(&dest.join(IOS_CACHE_DIR)).map_err(|e| e.wrap("preparing the shared cache"))?;
+    Ok(())
+}
+
+/// Extract the stock System-volume /sbin, or only launchd when the directory survives.
+/// The caller verifies the 24B156 image hash and never extracts into the live root.
+pub fn extract_v54_sbin(image: &Path, dest: &Path, launchd_only: bool) -> Result<()> {
+    let dest = direct_path(dest)?;
+    if fs::read_dir(&dest).map_err(path_err("open", &dest))?.next().is_some() {
+        return Err(errorf!("{}: expected an empty sbin staging directory", dest.display()));
+    }
+    let image = Image::open_plain(&staged_file(image)?)?;
+    let opts = if launchd_only {
+        ExtractOptions {
+            filter: Some(Box::new(|_, entries| {
+                entries.into_iter().filter(|entry| entry.name == "launchd" && entry.kind == DT_REG).collect()
+            })),
+            after_write: None,
+        }
+    } else {
+        install_options(&dest, true, "")
+    };
+    extract(&image, "/sbin", &dest, opts, None).map_err(|e| e.wrap("extracting the sbin repair files"))?;
+    staged_file(&dest.join("launchd"))?;
+    Ok(())
+}
+
+/// Identify the firmware already installed in an ordinary root, independently of the input image.
+pub fn root_build(root: &Path) -> Result<String> {
+    let path = staged_file(&root.join("System/Library/CoreServices/SystemVersion.plist"))?;
+    let value = plist::Value::from_file(&path).map_err(|e| errorf!("{}: {e}", path.display()))?;
+    value
+        .as_dictionary()
+        .and_then(|d| d.get("ProductBuildVersion"))
+        .and_then(plist::Value::as_string)
+        .map(str::to_owned)
+        .ok_or_else(|| errorf!("{}: missing ProductBuildVersion", path.display()))
+}
+
+/// Open one volume at a time for the standalone installer, which may need an
+/// AEA decryption cache. The hosted set supplies already opened APFS images.
+fn install_root(
+    root: &Path,
+    ikernel: &str,
+    device: &str,
+    tree_path: &Path,
+    open_system: impl FnOnce() -> Result<Image>,
+    open_cryptex: Option<impl FnOnce() -> Result<Image>>,
+    cleanup: impl FnOnce(),
+) -> Result<()> {
     // CI and the app's fwprep.log both capture stderr. Keep the progress
     // protocol on stdout independent of the timings.
     let mut current = "";
@@ -327,9 +504,9 @@ pub fn install(args: &[String]) -> Result<()> {
 
     // The System volume, with what restore leaves of the Data volume under private/var.
     step("system");
-    let system_cache = if fw.cryptex_image.is_empty() { IOS_CACHE_DIR } else { "" };
+    let system_cache = if open_cryptex.is_none() { IOS_CACHE_DIR } else { "" };
     {
-        let im = open(fw.system_image, "os.img")?;
+        let im = open_system()?;
         extract(&im, "", root, install_options(root, true, system_cache), Some(&progress_bytes))
             .map_err(|err| err.wrap("system volume"))?;
     }
@@ -337,9 +514,9 @@ pub fn install(args: &[String]) -> Result<()> {
     // The OS cryptex, where the System volume's System/Cryptexes/OS points, and the shared
     // cache in it; without one the cache is on the System volume.
     let mut cache_dir = root.join(system_cache);
-    if !fw.cryptex_image.is_empty() {
+    if let Some(open_cryptex) = open_cryptex {
         step("cryptex");
-        let im = open(fw.cryptex_image, "systemos.img")?;
+        let im = open_cryptex()?;
         let (cryptex_root, cryptex_cache) = if device == MAC_DEVICE {
             (root.join("System/Volumes/Preboot/Cryptexes/OS"), MAC_CACHE_DIR)
         } else {
@@ -360,37 +537,23 @@ pub fn install(args: &[String]) -> Result<()> {
     }
 
     step("cache");
-    finish_cache(&device, &cache_dir).map_err(|err| err.wrap("shared cache"))?;
+    crate::cache::patch_installed_cache(&cache_dir, device, root).map_err(|err| err.wrap("shared cache"))?;
 
     step("registry");
-    let tree_path = if local {
-        PathBuf::from(format!("{}.local", img_path(fw.device_tree).display()))
-    } else {
-        img_path(fw.device_tree)
-    };
-    install_registry(root, &tree_path).map_err(|err| err.wrap("registry"))?;
+    install_registry(root, tree_path).map_err(|err| err.wrap("registry"))?;
 
     step("data");
     if device == MAC_DEVICE {
         prepare_macos_data(root).map_err(|err| err.wrap("macOS data volume"))?;
     } else {
-        prepare_data(root, &ikernel, false).map_err(|err| err.wrap("data volume"))?;
+        prepare_data(root, ikernel, false).map_err(|err| err.wrap("data volume"))?;
     }
 
     // What scripts/demo.sh marks a root it installed with.
     for marker in [".system-volume", "private/var/.data-volume"] {
         write_file(root.join(marker), &[], 0o644)?;
     }
-    if !keep && !local {
-        for name in [fw.system_image, fw.cryptex_image] {
-            if name.is_empty() {
-                continue;
-            }
-            let p = img_path(name);
-            let _ = remove(&p);
-            let _ = remove(format!("{}.key", p.display()));
-        }
-    }
+    cleanup();
     step("done");
     Ok(())
 }
@@ -426,6 +589,73 @@ mod tests {
         finish_cache("iPad17,3", dir).unwrap();
         assert_eq!(fs::read(&path).unwrap(), sub);
         assert!(finish_cache(PHONE_DEVICE, dir).unwrap_err().to_string().contains("0x290b5d"));
+    }
+
+    #[test]
+    fn v54_upgrade_never_consumes_an_original_firmware_directory() {
+        let stage = crate::util::testutil::TempDir::new();
+        let root = stage.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let archive = stage.path().join("original.dmg.aea");
+        fs::write(&archive, b"original").unwrap();
+        let names = ["DeviceTree.v54ap.im4p", "original.dmg.aea", "other.dmg.aea"];
+        assert!(install_v54_upgrade(stage.path(), &root, &archive, "99X1", names)
+            .unwrap_err()
+            .to_string()
+            .contains("private V54"));
+        assert_eq!(fs::read(archive).unwrap(), b"original");
+        assert!(fs::read_dir(root).unwrap().next().is_none());
+    }
+    use crate::util::testutil::TempDir;
+
+    #[test]
+    fn v54_preserves_existing_root_disk_and_scratch() {
+        let tmp = TempDir::new();
+        let stage = tmp.path().canonicalize().unwrap();
+        let root = stage.join("root");
+        fs::create_dir(&root).unwrap();
+        let install = || install_v54_image(&stage, &stage, &root, &stage).unwrap_err().to_string();
+        let saved = root.join(".system-volume");
+        fs::write(&saved, b"keep").unwrap();
+        assert!(install().contains("empty staging root"));
+        assert_eq!(fs::read(&saved).unwrap(), b"keep");
+        fs::remove_file(saved).unwrap();
+        for name in ["disks", "fwprep-scratch"] {
+            let sibling = stage.join(name);
+            symlink("missing", &sibling).unwrap();
+            assert!(install().contains("already exists"));
+            assert_eq!(fs::read_link(&sibling).unwrap(), Path::new("missing"));
+            fs::remove_file(sibling).unwrap();
+        }
+    }
+
+    #[test]
+    fn v54_rejects_staging_symlinks_and_non_files() {
+        let tmp = TempDir::new();
+        let stage = tmp.path().canonicalize().unwrap();
+        let root = stage.join("root");
+        let tree = stage.join("DeviceTree");
+        let ikernel = stage.join("ikernel");
+        let image = stage.join("image");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&image).unwrap();
+        fs::write(&tree, []).unwrap();
+        fs::write(&ikernel, []).unwrap();
+        let os = image.join("os.img");
+        fs::write(&os, []).unwrap();
+        let install = || install_v54_image(&image, &tree, &root, &ikernel).unwrap_err().to_string();
+        let original = stage.join("original");
+        for path in [&root, &tree, &ikernel, &image, &os] {
+            fs::rename(path, &original).unwrap();
+            symlink(&original, path).unwrap();
+            assert!(install().contains("symlink"));
+            fs::remove_file(path).unwrap();
+            fs::rename(&original, path).unwrap();
+        }
+        fs::remove_file(&os).unwrap();
+        fs::create_dir(&os).unwrap();
+        assert!(install().contains("regular file"));
+        assert!(fs::read_dir(root).unwrap().next().is_none());
     }
 
     #[test]

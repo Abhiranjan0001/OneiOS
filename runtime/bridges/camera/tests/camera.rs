@@ -480,10 +480,11 @@ fn helper_high_res_12mp_still_lane_beside_1080p_preview() {
     let camera = Camera::helper(HELPER, Some("test")).expect("the helper starts");
     let events = Events::listen(&camera);
     assert_eq!(camera.list(OC_MAX_CAMERAS as usize, Duration::from_secs(5)).len(), 5);
-    assert_eq!(camera.still_slot_bytes(), CAM_STILL_FRAME_BYTES_MAX);
+    assert_eq!(camera.still_slot_bytes() as usize, onecamera::proto::OC_RAW_STILL_BYTES_MAX);
 
     // 1920x1080 preview beside full 4000x3000 (12 MP) dedicated still output.
-    assert_eq!(camera.start_with_still(OC_ROLE_WIDE, 1920, 1080, 30, Some((4000, 3000))), Ok(()));
+    // A RAW request on a backend with only YUV must still fit the original NV12 reader.
+    assert_eq!(camera.start_with_raw_still(OC_ROLE_WIDE, 1920, 1080, 30, Some((4000, 3000)), true), Ok(()));
     assert_eq!(events.state(1), Some(0));
     assert_eq!(camera.active_mode(), (1920, 1080, 30));
     assert_eq!(camera.still_mode(), Some((4000, 3000)));
@@ -498,6 +499,7 @@ fn helper_high_res_12mp_still_lane_beside_1080p_preview() {
         (4000, 3000, OC_ROLE_WIDE, 77, 1500)
     );
     assert_eq!(sf.bytes, 4000 * 3000 * 3 / 2);
+    assert_eq!(sf.format, onecamera::proto::OC_FMT_NV12);
     assert!(is_test_picture(&sf, &still_buf));
 
     let pid = camera.pid();

@@ -13,6 +13,7 @@ use crate::signals::ThreadHost;
 use crate::sys::{errno, mcontext_t, ucontext_t};
 use crate::{darwin, gpu, identity, macho, path, trap, vm};
 
+pub(crate) mod preflight;
 pub(crate) mod radio;
 
 #[repr(C)]
@@ -61,12 +62,24 @@ pub struct Image {
     pub entry: u64, // LC_UNIXTHREAD pc (dyld), slid
     pub dev: u64,
     pub ino: u64,
-    pub platform: u32, // LC_BUILD_VERSION platform (default PLATFORM_IOS)
+    pub platform: u32,  // LC_BUILD_VERSION platform (default PLATFORM_IOS)
+    pub uuid: [u8; 16], // LC_UUID of the selected Mach-O slice, zero if absent
 }
 
 impl Default for Image {
     fn default() -> Self {
-        Self { mh: 0, entry: 0, dev: 0, ino: 0, platform: 2 }
+        Self { mh: 0, entry: 0, dev: 0, ino: 0, platform: 2, uuid: [0; 16] }
+    }
+}
+
+impl Image {
+    /// The caller bounds the slice to this command's declared cmdsize.
+    fn read_metadata(&mut self, cmd: u32, command: &[u8]) {
+        match cmd {
+            0x1b if command.len() == 24 => self.uuid.copy_from_slice(&command[8..]), // LC_UUID
+            0x32 if command.len() >= 12 => self.platform = rd_u32(&command[8..]),    // LC_BUILD_VERSION
+            _ => {}
+        }
     }
 }
 
@@ -78,6 +91,18 @@ struct CacheMapping {
     file_off: u64,
     max_prot: u32,
     init_prot: u32,
+}
+
+impl CacheMapping {
+    fn parse(m: &[u8; 32]) -> Self {
+        Self {
+            addr: rd_u64(m),
+            size: rd_u64(&m[8..]),
+            file_off: rd_u64(&m[16..]),
+            max_prot: rd_u32(&m[24..]),
+            init_prot: rd_u32(&m[28..]),
+        }
+    }
 }
 
 // Pre-parsed shared cache layout captured during the first full map_shared_cache() and
@@ -103,6 +128,8 @@ impl WrMap {
 
 static g_cache_dir: Global<[u8; 256]> = Global::new([0; 256]);
 static g_cache_guest_path: Global<[u8; 320]> = Global::new([0; 320]);
+const kCacheFile: &CStr = c"dyld_shared_cache_arm64e";
+const kCacheHeaderSize: usize = 0x200;
 
 // The cache's main file as the guest names it: in g_cache_dir, wherever that is.
 fn cache_guest_path() -> &'static CStr {
@@ -113,8 +140,9 @@ fn cache_guest_path() -> &'static CStr {
         libc::snprintf(
             p.as_mut_ptr().cast(),
             p.len(),
-            c"%s/dyld_shared_cache_arm64e".as_ptr(),
+            c"%s/%s".as_ptr(),
             dir.as_ptr().cast::<c_char>(),
+            kCacheFile.as_ptr(),
         );
         cbuf(p)
     }
@@ -200,8 +228,7 @@ fn fast_svc_entry_addr() -> u64 {
 }
 
 fn is_cache_file(name: &[u8]) -> bool {
-    const kPrefix: &[u8] = b"dyld_shared_cache_arm64e";
-    if !name.starts_with(kPrefix) {
+    if !name.starts_with(kCacheFile.to_bytes()) {
         return false;
     }
     let Some(dot) = name.iter().rposition(|&b| b == b'.') else {
@@ -231,7 +258,7 @@ fn map_cache_file(host_path: &CStr, first: bool) {
     if fd < 0 {
         fatal!("open %s: %s", host_path.as_ptr(), errstr());
     }
-    let mut hdr = [0u8; 0x200];
+    let mut hdr = [0u8; kCacheHeaderSize];
     // SAFETY: reads 0x200 bytes from open fd into hdr.
     let n = unsafe { libc::pread(fd, hdr.as_mut_ptr().cast(), hdr.len(), 0) };
     if n != hdr.len() as isize || &hdr[..7] != b"dyld_v1" {
@@ -255,13 +282,7 @@ fn map_cache_file(host_path: &CStr, first: bool) {
         if rn != m.len() as isize {
             fatal!("short read %s", host_path.as_ptr());
         }
-        let cm = CacheMapping {
-            addr: rd_u64(&m[0..]),
-            size: rd_u64(&m[8..]),
-            file_off: rd_u64(&m[16..]),
-            max_prot: rd_u32(&m[24..]),
-            init_prot: rd_u32(&m[28..]),
-        };
+        let cm = CacheMapping::parse(&m);
         if !vm::range_in_guest(cm.addr, cm.size) {
             fatal!("cache mapping %#llx outside the guest", cm.addr as c_ulonglong);
         }
@@ -413,12 +434,19 @@ fn make_dynamic_region(guest_dir: &CStr) {
     register_file(cache.dev, cache.ino, cgp);
 }
 
+// Match fwprep's cache::patch_installed_cache. A newer cache starts with
+// the stock compositor and may not even map the old addresses.
+fn needs_compositor_restore(uuid: [u8; 16], machine: &CStr, build: &CStr) -> bool {
+    uuid == 0x78b55cff20f43a3981afb6530b7e9789_u128.to_be_bytes()
+        || ((machine == c"iPhone14,7" || machine == c"iPad14,1") && build == c"24B156")
+}
+
 // Where there is a GPU, the window server composites with Metal as it does on a phone:
 // the two functions of QuartzCore that fwprep turned to the CPU renderer in the cache's
-// file (codePatches in tools/fwprep/cache.go) get their first instructions back, in this
+// file get their first instructions back, in this
 // process's copy of the pages. A word that is neither the patch's nor the original's is
 // another cache: left alone.
-fn restore_metal_compositor() {
+fn restore_metal_compositor(ro: &[vm::Range]) {
     struct Word {
         addr: u64,
         patched: u32,
@@ -430,7 +458,7 @@ fn restore_metal_compositor() {
         Word { addr: 0x1846BA544, patched: 0xD65F03C0, original: 0xA9BE4FF4 }, //   ret / stp x20, x19, [sp, #-0x20]!
     ];
     for w in &kWords {
-        if !vm::range_in_guest(w.addr, 4) {
+        if !ro.iter().any(|r| r.lo <= w.addr && r.hi >= w.addr + 4) {
             logf!("ikernel: the cache's QuartzCore is not the one known: the window server stays on the CPU");
             return;
         }
@@ -897,6 +925,24 @@ pub fn known_path(dev: u64, ino: u64) -> Option<&'static CStr> {
 
 static g_found_cache_dir: Global<Option<&'static CStr>> = Global::new(None);
 
+// Resolve the directory once. Keep the guest path for resolving individual
+// files so an absolute link never gets interpreted relative to the host's /.
+struct CacheDir {
+    host: [u8; path::kMax],
+    guest: [u8; path::kMax],
+}
+
+impl CacheDir {
+    fn resolve(dir: &CStr) -> Option<Self> {
+        let mut d = Self { host: [0; path::kMax], guest: [0; path::kMax] };
+        (path::resolve(dir, true, &mut d.host, Some(&mut d.guest), None) == 0).then_some(d)
+    }
+
+    fn resolve_file(&self, name: &CStr, host: &mut [u8; path::kMax]) -> bool {
+        path::resolve(name, true, host, None, Some(cbuf(&self.guest))) == 0
+    }
+}
+
 /// The guest directory of the firmware's shared cache (the OS cryptex's, or the System
 /// volume's where the firmware has no cryptex).
 pub fn shared_cache_dir() -> &'static CStr {
@@ -913,12 +959,9 @@ pub fn shared_cache_dir() -> &'static CStr {
             return found;
         }
         for d in kDirs {
-            let mut guest = [0u8; path::kMax];
+            let Some(dir) = CacheDir::resolve(d) else { continue };
             let mut host = [0u8; path::kMax];
-            libc::snprintf(guest.as_mut_ptr().cast(), guest.len(), c"%s/dyld_shared_cache_arm64e".as_ptr(), d.as_ptr());
-            if path::resolve(cbuf(&guest), true, &mut host, None, None) == 0
-                && libc::access(host.as_ptr().cast(), libc::R_OK) == 0
-            {
+            if dir.resolve_file(kCacheFile, &mut host) && libc::access(host.as_ptr().cast(), libc::R_OK) == 0 {
                 *g_found_cache_dir.get() = Some(d);
                 return d;
             }
@@ -942,24 +985,18 @@ pub fn map_shared_cache(guest_dir: &CStr) {
         *g_cache_overflow.get() = false;
         copy_cstr(&mut *g_cache_dir.get(), guest_dir.to_bytes());
     }
-    let mut host = [0u8; path::kMax];
-    if path::resolve(guest_dir, true, &mut host, None, None) != 0 {
+    let Some(dir) = CacheDir::resolve(guest_dir) else {
         fatal!("cache dir %s", guest_dir.as_ptr());
-    }
+    };
+    let host = cbuf(&dir.host);
     // SAFETY: host is NUL-terminated by path::resolve.
-    let d = unsafe { libc::opendir(host.as_ptr().cast()) };
+    let d = unsafe { libc::opendir(host.as_ptr()) };
     if d.is_null() {
-        fatal!("cache dir %s: %s", host.as_ptr().cast::<c_char>(), errstr());
+        fatal!("cache dir %s: %s", host.as_ptr(), errstr());
     }
     let mut main_path = [0u8; path::kMax];
-    // SAFETY: formats NUL-terminated path into main_path.
-    unsafe {
-        libc::snprintf(
-            main_path.as_mut_ptr().cast(),
-            main_path.len(),
-            c"%s/dyld_shared_cache_arm64e".as_ptr(),
-            host.as_ptr().cast::<c_char>(),
-        );
+    if !dir.resolve_file(kCacheFile, &mut main_path) {
+        fatal!("cannot resolve %s/%s", guest_dir.as_ptr(), kCacheFile.as_ptr());
     }
     map_cache_file(cbuf(&main_path), true);
     // SAFETY: single-threaded read after map_cache_file.
@@ -974,32 +1011,30 @@ pub fn map_shared_cache(guest_dir: &CStr) {
         }
         // SAFETY: d_name is NUL-terminated inside dirent.
         let d_name = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) };
-        if !is_cache_file(d_name.to_bytes()) || d_name.to_bytes() == b"dyld_shared_cache_arm64e" {
+        if !is_cache_file(d_name.to_bytes()) || d_name == kCacheFile {
             continue;
         }
         let mut p = [0u8; path::kMax];
-        // SAFETY: formats NUL-terminated subcache path into p.
-        unsafe {
-            libc::snprintf(
-                p.as_mut_ptr().cast(),
-                p.len(),
-                c"%s/%s".as_ptr(),
-                host.as_ptr().cast::<c_char>(),
-                d_name.as_ptr(),
-            );
+        if !dir.resolve_file(d_name, &mut p) {
+            fatal!("cannot resolve %s/%s", guest_dir.as_ptr(), d_name.as_ptr());
         }
         map_cache_file(cbuf(&p), false);
     }
     // SAFETY: closes DIR* owned by this function.
     unsafe { libc::closedir(d) };
     if gpu::present() {
-        // J820 has no phone CPU renderer substitutions to undo.
+        // macOS has no CPU-only QuartzCore patches to undo; J820 has no phone CPU renderer substitutions.
         if identity::ios() {
-            if identity::get().machine().to_bytes() != b"iPad17,3" {
-                restore_metal_compositor();
+            let id = identity::get();
+            // SAFETY: the header and mapped ranges were populated above, before guest threads start.
+            let uuid = unsafe { (*g_cache.get()).uuid };
+            if id.machine().to_bytes() != b"iPad17,3" && needs_compositor_restore(uuid, id.machine(), id.os_build()) {
+                // SAFETY: the ranges remain immutable until cache finalization below.
+                let ro = unsafe { &(&*g_ro_ranges.get())[..*g_nro_ranges.get()] };
+                restore_metal_compositor(ro);
             }
         } else if !identity::mac() {
-            restore_replaced_words(cbuf(&host));
+            restore_replaced_words(host);
         }
     }
     patch_shared_cache_fast_svc();
@@ -1155,25 +1190,10 @@ pub fn rewrite_tpidrro(addr: u64, len: u64) {
     }
 }
 
-fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
-    let mut host = [0u8; path::kMax];
-    let e = path::resolve(guest_path, true, &mut host, None, None);
-    if e != 0 {
-        return e;
-    }
-    // SAFETY: host is NUL-terminated by path::resolve.
-    let fd = unsafe { libc::open(host.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return darwin::err(errno());
-    }
-    // SAFETY: plain fstat on open fd.
-    let st = unsafe {
-        let mut st: libc::stat = core::mem::zeroed();
-        libc::fstat(fd, &mut st);
-        st
-    };
+// Read the same thin or universal Mach-O slice for preflight and exec, without mapping it.
+fn macho_header(fd: c_int, guest_path: &CStr, filetype: u32, file_size: u64) -> Option<(u64, u64, macho::Header)> {
     let mut base: u64 = 0;
-    let mut limit: u64 = if st.st_size > 0 { st.st_size as u64 } else { 0 };
+    let mut limit = file_size;
     let mut fat = [0u8; 8];
     // SAFETY: reads up to 8 bytes from open fd.
     if unsafe { libc::pread(fd, fat.as_mut_ptr().cast(), 8, 0) } == 8 {
@@ -1186,7 +1206,6 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
             let mut found = false;
             // Universal Mac binaries can carry both arm64 and arm64e. Keep the first
             // usable arm64 slice as a fallback while looking for the native arm64e one.
-            let file_size = limit;
             for i in 0..n {
                 // SAFETY: reads fat_arch/fat_arch_64 entry into arch (entsize <= 32).
                 let rn = unsafe {
@@ -1211,8 +1230,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                 }
             }
             if !found {
-                unsafe { libc::close(fd) };
-                return 8;
+                return None;
             }
             ilog!(
                 kLoad,
@@ -1227,22 +1245,40 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     if limit < u64::from(macho::kHeaderSize)
         || unsafe { libc::pread(fd, hdr.as_mut_ptr().cast(), hdr.len(), base as libc::off_t) } != hdr.len() as isize
     {
-        unsafe { libc::close(fd) };
-        return 8; // ENOEXEC
+        return None;
     }
     let header = macho::parse_header(&hdr);
     if header.magic != macho::kMagic64 || header.cputype != macho::kCpuTypeArm64 || header.filetype != filetype {
+        return None;
+    }
+    macho::commands_in_file(header.sizeofcmds, limit).then_some((base, limit, header))
+}
+
+fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
+    let mut host = [0u8; path::kMax];
+    let e = path::resolve(guest_path, true, &mut host, None, None);
+    if e != 0 {
+        return e;
+    }
+    // SAFETY: host is NUL-terminated by path::resolve.
+    let fd = unsafe { libc::open(host.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return darwin::err(errno());
+    }
+    // SAFETY: plain fstat on open fd.
+    let st = unsafe {
+        let mut st: libc::stat = core::mem::zeroed();
+        libc::fstat(fd, &mut st);
+        st
+    };
+    let Some((base, limit, header)) = macho_header(fd, guest_path, filetype, st.st_size.max(0) as u64) else {
         unsafe { libc::close(fd) };
         return 8; // ENOEXEC
-    }
+    };
     // The header states the command table's size; it has to be in the slice, and the
     // commands inside it (XNU checks both before it reads any command).
     let ncmds = header.ncmds;
     let sizeofcmds = header.sizeofcmds;
-    if !macho::commands_in_file(sizeofcmds, limit) {
-        unsafe { libc::close(fd) };
-        return 8; // ENOEXEC
-    }
     let mut cmds = vec![0u8; sizeofcmds as usize];
     // SAFETY: reads sizeofcmds bytes into cmds.
     let rn = unsafe {
@@ -1259,7 +1295,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     }
     let mut mh: u64 = 0;
     let mut entry: u64 = 0;
-    let mut platform: u32 = 2;
+    let mut image = Image::default();
     // SAFETY: plain sysconf query.
     let host_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
     // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
@@ -1306,11 +1342,8 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
             unsafe { libc::close(fd) };
             return 8;
         }
-        let c = &cmds[off as usize..];
-        if cmd == 0x32 && size >= 12 {
-            // LC_BUILD_VERSION
-            platform = rd_u32(&c[8..]);
-        }
+        let c = &cmds[off as usize..(off + size) as usize];
+        image.read_metadata(cmd, c);
         if cmd == 0x5 && size >= 16 + 34 * 8 && rd_u32(&c[8..]) == 6 {
             // LC_UNIXTHREAD: flavor, count, ARM_THREAD_STATE64
             entry = rd_u64(&c[16 + 32 * 8..]).wrapping_add(slide); // pc after x0..x28, fp, lr, sp
@@ -1443,16 +1476,12 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     if mh == 0 {
         return 8;
     }
-    out.mh = mh;
-    out.entry = entry;
-    out.platform = platform;
-    if filetype == 2 && platform != 0 {
-        g_platform.store(platform, Ordering::Relaxed);
+    if filetype == 2 && image.platform != 0 {
+        g_platform.store(image.platform, Ordering::Relaxed);
     }
     let dev = trap::volume_dev(cbuf(&host)) as u32;
     register_file(u64::from(dev), st.st_ino as u64, guest_path);
-    out.dev = u64::from(dev);
-    out.ino = st.st_ino as u64;
+    *out = Image { mh, entry, dev: u64::from(dev), ino: st.st_ino as u64, ..image };
     0
 }
 
@@ -1626,6 +1655,37 @@ pub fn build_stack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compositor_restore_matches_only_the_layouts_patched_by_fwprep() {
+        let known = 0x78b55cff20f43a3981afb6530b7e9789_u128.to_be_bytes();
+        let unknown = [0x99; 16];
+        assert!(needs_compositor_restore(known, c"iPhone18,2", c"24B156"));
+        assert!(!needs_compositor_restore(unknown, c"iPhone18,2", c"24B156"));
+        assert!(!needs_compositor_restore(unknown, c"iPhone18,2", c"99Z123"));
+        for legacy in [c"iPhone14,7", c"iPad14,1"] {
+            assert!(needs_compositor_restore(unknown, legacy, c"24B156"));
+            assert!(!needs_compositor_restore(unknown, legacy, c"99Z123"));
+        }
+    }
+
+    #[test]
+    fn executable_uuid_respects_command_bounds_and_byte_order() {
+        let mut image = Image::default();
+        let mut cmds = [0u8; 32];
+        cmds[..4].copy_from_slice(&0x1bu32.to_le_bytes());
+        cmds[8..24].copy_from_slice(b"0123456789abcdef");
+        for size in [8u32, 16, 32, 24] {
+            cmds[4..8].copy_from_slice(&size.to_le_bytes());
+            let mut cmd = 0;
+            let len = macho::command_at(&cmds, cmds.len() as u32, 0, &mut cmd);
+            image.read_metadata(cmd, &cmds[..len as usize]);
+            assert_eq!(image.uuid, if size == 24 { *b"0123456789abcdef" } else { [0; 16] });
+        }
+        let mut next = Image::default();
+        next.read_metadata(0x32, &[0; 24]);
+        assert_eq!(next.uuid, [0; 16]);
+    }
 
     #[test]
     fn cache_file_filter() {

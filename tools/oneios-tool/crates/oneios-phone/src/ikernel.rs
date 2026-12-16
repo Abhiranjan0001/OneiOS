@@ -10,12 +10,17 @@
 //! - `prepare-root`: iDroid's firmware (iPhone14,7, iOS 27.2.1 24B156) made into a root ON THE PHONE: the three
 //!   IPSW members are downloaded there by the staged runtime's own `oneios-tool remotezip get` (no copy on this
 //!   computer), then `fwprep install` (iDroid's, Go) makes `ikernel/root`. Detached; its log is `prepare`.
+//! - `prepare-v54`: verify the takeover root, or create it once from the verified 24B156 image while One UI runs.
+//! - `upgrade-v54`: prepare an independent V54 root and disk from pinned firmware, retaining the source Data tree.
+//! - `update-v54`: OneOS's on-device 24B156 to 24C69 update. Select the new pair without starting iOS.
 //! - `run PROGRAM [ARGS]`: one guest program (iDroid's scripts/run.sh), its output printed and kept as a log.
 //! - `boot`: `/sbin/launchd` in the background (iDroid's scripts/boot.sh), log `ikernel`. Headless: One UI's display
 //!   is not touched (taking the screen over is the existing `phone switch` path's alone).
 //! - `stop`: every process of the boot or a run ends (one cgroup, `cgroup.kill`).
 //! - `diff PROGRAM [ARGS]`: `run` with the reference, then with the port; their logs compared on this computer.
 //! - `status`: what is staged, the root, the running processes.
+//! - `island`: saved Island preferences and installed SHA-256. `update --ultra-island` replaces an existing dylib.
+//! - `bench --hz 120 --step 36`: drag with independent touch rate and distance per move.
 //! - `log`: the boot's (or a run's, or the root preparation's) log, through `phone log`'s reader.
 //!
 //! The rules (`adb.rs`'s and these): the phone is named (`--serial` or ANDROID_SERIAL; never the only one attached)
@@ -36,7 +41,10 @@ use std::path::{Path, PathBuf};
 mod backup;
 mod clockcheck;
 mod home;
+mod mercury_cache;
 mod netbench;
+mod prepare_v54;
+mod transitions;
 
 /// Where ikernel lives on the phone.
 pub const IK_DIR: &str = "/data/local/tmp/oneios/ikernel";
@@ -108,6 +116,18 @@ pub enum CameraLenses {
 pub enum Command {
     /// Quarantine the generated ambient ClockPoster cache after repeated missing-descriptor crashes (iOS stopped).
     RepairAmbientClock,
+    /// Park takeover Mesa and Reims caches for a cold boot, or restore them after return.
+    ColdGpuCache {
+        /// Put the original caches back and retain the test caches separately.
+        #[arg(long)]
+        restore: bool,
+    },
+    /// Park generated pair previews for saved iOS 27 Mercury wallpapers while iOS is stopped.
+    ColdMercuryCache {
+        /// Restore the original previews and preserve any regenerated caches separately.
+        #[arg(long)]
+        restore: bool,
+    },
     /// Find specific app identifiers in the saved native Dock and Home Screen. Slots are one-based.
     Home {
         #[arg(required = true, value_name = "BUNDLE_ID")]
@@ -119,13 +139,105 @@ pub enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Save the three largest V54 firmware directories to a new private tar.zst, omitting guest Data
+    FirmwareBackup {
+        #[arg(long, required_unless_present = "local", conflicts_with = "local")]
+        out: Option<PathBuf>,
+        /// Produce the source tree digest on the stopped phone
+        #[arg(long, hide = true)]
+        local: Option<PathBuf>,
+    },
+    /// Move three V54 firmware directories to an already verified archive, or restore them.
+    FirmwareOffload {
+        #[arg(long)]
+        archive: PathBuf,
+        /// Restore the archived folders to the matching V54 slot instead of freeing space.
+        #[arg(long, conflicts_with = "check")]
+        restore: bool,
+        /// Only compare the archive with the current firmware
+        #[arg(long)]
+        check: bool,
+        #[arg(long, hide = true, requires = "local")]
+        verified: Option<String>,
+        #[arg(long, hide = true, requires = "verified")]
+        local: Option<PathBuf>,
+    },
+    /// Select a verified, stopped V54 root and its disk. Retains the previous pair in the other slot.
+    SelectV54 {
+        #[arg(value_parser = prepare_v54::upgrade::build_arg)]
+        build: String,
+        #[arg(long, value_name = "STAGE")]
+        local: Option<PathBuf>,
+    },
+    /// Download, verify and select native iOS 27.3 from 27.2.1 on the phone. Does not start iOS.
+    UpdateV54 {
+        /// Stopped native stage on this phone
+        #[arg(long, value_name = "STAGE")]
+        local: PathBuf,
+        /// Only identify the installed build. No network or changes.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Stage an independent iPhone18,2 root and disk. Does not select the new root or start iOS.
+    UpgradeV54 {
+        /// On the host, the verified AEA archives and DeviceTree from image fetch
+        #[arg(long, required_unless_present = "local", conflicts_with = "local")]
+        firmware: Option<PathBuf>,
+        /// Trusted IPSW profile. Defaults to the named file under profiles/ from image fetch.
+        #[arg(long, conflicts_with = "local")]
+        profile: Option<PathBuf>,
+        #[arg(long, hide = true, requires = "local", value_parser = prepare_v54::upgrade::build_arg)]
+        build: Option<String>,
+        /// Prepare an already staged private slot on this phone
+        #[arg(long, value_name = "STAGE")]
+        local: Option<PathBuf>,
+    },
+    /// Reclaim a verified duplicate SystemOS archive from a published V54 slot, even while iOS runs.
+    CleanV54 {
+        /// Host input directory retaining the original encrypted archive and fetch receipt
+        #[arg(long)]
+        firmware: PathBuf,
+        /// Trusted IPSW profile, defaulting to the file named in the fetch receipt
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        /// Verify both copies and report reclaimable bytes without removing anything
+        #[arg(long)]
+        check: bool,
+    },
+    /// Show or change native iOS storage capacity. Shared disk space, no resizing or deleting files.
+    Storage {
+        /// Total iOS capacity in GiB, including the installed guest. Change while iOS is stopped.
+        #[arg(long, conflicts_with = "auto")]
+        gib: Option<std::num::NonZeroU64>,
+        /// Use all available space above One UI's 2 GiB reserve (default)
+        #[arg(long)]
+        auto: bool,
+        /// Emit a single JSON object with byte counts
+        #[arg(long)]
+        json: bool,
+        /// Use the phone's local stage instead of adb
+        #[arg(long, value_name = "STAGE")]
+        local: Option<PathBuf>,
+    },
     /// Push `oneios-tool build ikernel`'s output (bin/, guest/, gpu/) to /data/local/tmp/oneios/ikernel, checked
     Stage {
         /// The build's output folder
         #[arg(default_value = "out/ikernel")]
         dir: PathBuf,
     },
-    /// Make the iOS root on the phone: download iDroid's IPSW members there and run fwprep install (detached; follow
+    /// Prepare the native takeover root from an installed iPhone18,2 24B156 image, without switching
+    PrepareV54 {
+        /// Only check the existing root or prerequisites. No writes, downloads or guest execution.
+        #[arg(long)]
+        check: bool,
+        /// Repair a missing launchd, missing sbin directory or damaged OS cryptex in the default 24B156 root.
+        #[arg(long, conflicts_with = "check")]
+        repair: bool,
+        /// Work on this machine's OneiOS stage directly instead of using adb (used by the phone switch)
+        #[arg(long, value_name = "STAGE")]
+        local: Option<PathBuf>,
+    },
+    /// Make the standalone iPhone14,7 root: download iDroid's IPSW members there and run fwprep install (detached; follow
     /// it with `phone ikernel log --file prepare --follow`)
     PrepareRoot {
         /// An https URL of the IPSW (default: iPhone14,7 iOS 27.2.1 24B156, iDroid's), or the path of a whole IPSW
@@ -166,7 +278,7 @@ pub enum Command {
     },
     /// End the boot or a run: every process of the cgroup /sys/fs/cgroup/oneios_ikernel
     Stop,
-    /// What is staged, whether the root is made, what runs
+    /// What is staged, whether the root is made, what runs, and the native GPU cache footprint
     Status,
     /// Run PROGRAM with ikernel-ref, then with the Rust ikernel, and compare their logs (one-to-one port check)
     Diff {
@@ -204,6 +316,8 @@ pub enum Command {
         #[arg(long)]
         save: Option<String>,
     },
+    /// Show the four saved Ultra Island display settings and installed dylib SHA-256 while iOS is stopped
+    Island,
     /// Atomically update staged runtime binaries/libs (updating runtime.sha256 + runtime.ids so status stays ready 1)
     /// and/or ikernel-root files (registry.bin, reims-graphics.bundle) while iOS is stopped
     Update {
@@ -225,6 +339,9 @@ pub enum Command {
         /// Replace /data/local/tmp/oneios/ikernel-root/System/Library/Extensions/reims-graphics.bundle/reims-graphics with PATH
         #[arg(long)]
         bundle: Option<PathBuf>,
+        /// Replace the installed Ultra Island dylib in a stopped 24B156 root without changing settings or launchd
+        #[arg(long, value_name = "PATH")]
+        ultra_island: Option<PathBuf>,
     },
     /// Live takeover-session GPU/display diagnostic: signal ikernel-gpuhost (SIGUSR1, plus SIGUSR2 with --stacks) and
     /// summarize scanout, framebuffer swaps, surfaces, clients, and delivery latency from xnuhost.log
@@ -248,12 +365,28 @@ pub enum Command {
         #[arg(long, default_value = "out/ikernel")]
         from: PathBuf,
     },
+    /// Check named semaphore counts and Mach send-right lifetimes on a stopped takeover root
+    Ipccheck {
+        /// Output directory of build ikernel guest --guest-parts tests
+        #[arg(long, default_value = "out/ikernel")]
+        from: PathBuf,
+    },
+    /// Exercise VM, Mach, UDP, kqueues, workgroups, dispatch_once and process exit on a stopped root
+    Backportcheck {
+        /// Output directory of build ikernel guest --guest-parts tests
+        #[arg(long, default_value = "out/ikernel")]
+        from: PathBuf,
+    },
     /// Compare Android and native iOS loopback TCP on a stopped takeover root
     Netbench {
         /// Output directory of build ikernel guest --guest-parts netbench
         #[arg(long, default_value = "out/ikernel")]
         from: PathBuf,
     },
+    /// Rapid launch and Home gestures or Control Center open and close swipes.
+    Transitions(transitions::Options),
+    /// Check actual app and Control Center visibility in a pulled guest log (offline).
+    TransitionEvidence { path: PathBuf },
     /// Drive a true high-rate (default 120 Hz) continuous touch-drag benchmark on a live ikernel session with zero
     /// phone-side usleep forks, and report scanout FPS, delivery latency, KGSL clock, and temperatures
     Bench {
@@ -263,6 +396,9 @@ pub enum Command {
         /// Touch input rate in Hz (default 120)
         #[arg(long, default_value_t = 120)]
         hz: u32,
+        /// Horizontal distance per move in raw touch units, clipped at each reversal
+        #[arg(long, default_value_t = 36, value_parser = clap::value_parser!(i32).range(1..=2900))]
+        step: i32,
         /// Save the full xnuhost.log snapshot to PATH
         #[arg(long)]
         save: Option<PathBuf>,
@@ -287,6 +423,9 @@ pub enum Command {
         /// ikernel-root/System/Library/MediaCapture/ISP.mediacapture
         #[arg(long)]
         camera_provider: Option<PathBuf>,
+        /// Only refresh the V54 camera profile and provider on a previously prepared root.
+        #[arg(long, requires="camera_provider", conflicts_with_all=["devicetree","audio_driver","gpsd","dns","ultra_island","oneios_app"])]
+        camera_only: bool,
         /// Source for the V54 lens map. No sensor is opened for capture.
         #[arg(long, value_enum, default_value_t = CameraLenses::Auto)]
         camera_lenses: CameraLenses,
@@ -786,6 +925,85 @@ dmesg 2>/dev/null | awk '
     END {if (NR) printf "@@USB kernel buffer: matching errors=%d last-code=%s\n", errors+0, (last ? last : "unavailable")}'
 "#;
 
+// Each rename stays on the same filesystem. Restore is resumable after either move.
+const COLD_GPU_CACHE: &str = r#"
+set -eu
+umask 077
+cd /data/local/tmp/oneios
+[ ! -L data ] && [ ! -L data/.cache ] || exit 1
+cd data/.cache
+saved=.oneios-warm
+[ ! -L "$saved" ] || exit 1
+if [ "$restore" = 0 ]; then
+    mkdir "$saved"
+else
+    [ -d "$saved" ] || exit 1
+    trial=.oneios-trial-$(date +%s)-$$
+    mkdir "$trial"
+fi
+for name in mesa_shader_cache reims-vgpu-rt; do
+    [ ! -L "$name" ] && [ ! -L "$saved/$name" ] || exit 1
+    if [ "$restore" = 0 ]; then
+        if [ -d "$name" ]; then
+            mv "$name" "$saved/$name"
+        elif [ ! -e "$name" ]; then
+            mkdir "$saved/$name"
+        else
+            exit 1
+        fi
+    elif [ -d "$saved/$name" ]; then
+        if [ -e "$name" ]; then
+            [ -d "$name" ] || exit 1
+            mv "$name" "$trial/$name"
+        fi
+        mv "$saved/$name" "$name"
+    fi
+done
+if [ "$restore" = 1 ]; then
+    rmdir "$saved"
+    echo "Original GPU caches restored. Test caches in data/.cache/$trial"
+else
+    echo "GPU caches parked. After returning run phone ikernel cold-gpu-cache --restore"
+fi
+"#;
+
+// Read the persistent takeover cache even between sessions. Report only totals, no driver keys.
+const GPU_CACHE_STATUS: &str = r#"
+base="$S/data/.cache"
+mesa=absent
+if [ -L "$base" ]; then
+    mesa=unavailable
+else
+    for dir in "$base"/mesa_shader_cache*; do
+        [ ! -L "$dir" ] && [ -d "$dir" ] || continue
+        kib=$(du -sk "$dir" 2>/dev/null | awk 'NR==1 {print $1}')
+        if [ -z "$kib" ]; then mesa=unknown; break; fi
+        if [ "$mesa" = absent ]; then mesa=0; fi
+        mesa=$((mesa + kib))
+    done
+fi
+echo "@@GPUCACHE Turnip disk-kib=$mesa"
+cache="$base/reims-vgpu-rt"
+if [ -L "$base" ] || [ -L "$cache" ]; then
+    echo '@@GPUCACHE Reims unavailable'
+elif [ ! -d "$cache" ]; then
+    echo '@@GPUCACHE Reims absent'
+else
+    kib=$(du -sk "$cache" 2>/dev/null | awk 'NR==1 {print $1}')
+    count=0
+    bytes=0
+    for blob in "$cache"/pipelines-*; do
+        key=${blob##*/pipelines-}
+        case "$key" in *[!0-9a-fA-F]*) continue ;; esac
+        [ "${#key}" = 64 ] && [ ! -L "$blob" ] && [ -f "$blob" ] || continue
+        size=$(stat -c %s "$blob" 2>/dev/null) || continue
+        count=$((count + 1))
+        bytes=$((bytes + size))
+    done
+    echo "@@GPUCACHE Reims disk-kib=${kib:-unknown} pipeline-blobs=$count pipeline-bytes=$bytes"
+fi
+"#;
+
 pub fn status_script() -> String {
     let mut s = format!("I={IK_DIR}; CG={CGROUP}\n");
     s += "for f in bin/ikernel bin/ikernel-ref bin/fwprep gpu/bin/gpu-host; do if [ -f \"$I/$f\" ]; then echo \"@@FILE $f $(sha256sum < \"$I/$f\" | cut -c1-16)\"; else echo \"@@FILE $f missing\"; fi; done\n";
@@ -793,8 +1011,9 @@ pub fn status_script() -> String {
     s += "[ ! -f \"$I/prepare.pid\" ] || { p=$(cat \"$I/prepare.pid\"); if [ -n \"$p\" ] && [ -d /proc/$p ]; then echo \"@@PREPARE running $p\"; else echo \"@@PREPARE $(tail -n 1 \"$I/logs/prepare-root.log\" 2>/dev/null)\"; fi; }\n";
     s += "echo \"@@PROCS $(grep -c . \"$CG/cgroup.procs\" 2>/dev/null || echo 0)\"\n";
     s += "echo \"@@FREE $(df -k /data | tail -n 1 | awk '{print $4}')\"\n";
+    s += &format!("S={}\n", crate::adb::STAGE);
+    s += GPU_CACHE_STATUS;
     s += r#"
-S=/data/local/tmp/oneios
 if [ -f "$S/ikernel-root/sbin/launchd" ]; then
     echo '@@TAKEOVER root present'
     "$S/runtime/bin/oneios-tool" image patches --stage "$S" 2>/dev/null |
@@ -832,6 +1051,7 @@ pub fn status(adb: &Adb) -> Result<()> {
         match tag {
             "FILE" => println!("staged: {rest}"),
             "TAKEOVER" => println!("native takeover: {rest}"),
+            "GPUCACHE" => println!("native GPU cache: {rest}"),
             "KIT" => println!("image add-on: {rest}"),
             "SAPD" => println!("native SAPD: {rest}"),
             "UPLINK" => println!("native network: {rest}"),
@@ -1102,15 +1322,25 @@ pub fn collect_update_items(
     runtime_files: &[String],
     registry: Option<&Path>,
     bundle: Option<&Path>,
+    ultra_island: Option<&Path>,
 ) -> Result<Vec<UpdateItem>> {
     let mut items = Vec::new();
     let mut push_rt = |rel: &str, local: &Path| -> Result<()> {
         valid_rel_path(rel, "runtime file")?;
-        let mode = if rel.starts_with("bin/") || rel == "lib/guest/reims-graphics.bundle/reims-graphics" {
-            "0755"
-        } else {
-            "0644"
-        };
+        use oneios_package::pack;
+        let guest_executable = Path::new(rel).strip_prefix(pack::IKERNEL_GUEST).is_ok_and(|path| {
+            path == Path::new(pack::IKERNEL_ISLAND)
+                || pack::ikernel_guest_files()
+                    .chain(pack::IKERNEL_APP_FILES)
+                    .any(|(file, mode)| path == Path::new(file) && mode & 0o111 != 0)
+        });
+        // Match the runtime package on update and rollback, even when the
+        // local input is a private (0600) copy from phone ikernel backup.
+        let gpu_executable = matches!(
+            rel,
+            "lib/guest/reims-graphics.bundle/reims-graphics" | "lib/libreims_vgpu.so" | "lib/libvulkan_freedreno.so"
+        );
+        let mode = if rel.starts_with("bin/") || gpu_executable || guest_executable { "0755" } else { "0644" };
         items.push(UpdateItem {
             local: local.to_path_buf(),
             rel: rel.to_string(),
@@ -1152,9 +1382,20 @@ pub fn collect_update_items(
             in_root: true,
         });
     }
+    if let Some(path) = ultra_island {
+        let bytes = fs::read(path).with_context(|| path.display().to_string())?;
+        validate_island_header(&bytes)?;
+        items.push(UpdateItem {
+            local: path.to_owned(),
+            rel: ISLAND_LIB.trim_start_matches('/').into(),
+            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            mode: "0755",
+            in_root: true,
+        });
+    }
     if items.is_empty() {
         bail!(
-            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, or --bundle"
+            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle or --ultra-island"
         );
     }
     Ok(items)
@@ -1172,6 +1413,15 @@ fn is_network_seed(item: &UpdateItem) -> bool {
 fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> String {
     let mut s = format!("set -e\nS=/data/local/tmp/oneios\nP={PUSH}-upd\ncd \"$S\"\n");
     s += "if pidof xnuhost ikernel >/dev/null 2>&1; then echo '@@REFUSED iOS session is open: stop it before updating'; exit 1; fi\n";
+    // Only a targeted update supplies the original Island hash. sync-v54 also
+    // supports first-time installation, including the launchd entry.
+    if let Some((rel, hash)) = original_files.iter().find(|(rel, _)| rel == ISLAND_LIB.trim_start_matches('/')) {
+        s += &format!(
+            r#"f="$S/ikernel-root/{rel}"
+[ -f "$f" ] && [ ! -L "$f" ] && [ "$(realpath "$f")" = "$f" ] && [ "$(sha256sum "$f" | cut -d' ' -f1)" = "{hash}" ] || {{ echo '@@REFUSED installed Island dylib changed'; exit 1; }}
+"#
+        );
+    }
     if items.iter().any(|i| !i.in_root) {
         s += "[ -d runtime ] && [ -f runtime.sha256 ] && [ -f runtime.ids ] || { echo '@@REFUSED no staged runtime in /data/local/tmp/oneios'; exit 1; }\n";
     }
@@ -1489,6 +1739,16 @@ struct ScanoutWindow {
     seconds: f64,
     drops: Option<u32>,
     waits: Option<u32>,
+    commits: Option<[u64; 6]>,
+}
+
+fn commit_counts(line: &str) -> Option<[u64; 6]> {
+    let mut fields = line.split_once(") commits: ")?.1.split(", ");
+    let mut result = [0; 6];
+    for (field, suffix) in result.iter_mut().zip([" intervals", " ns", " >12.5ms", " >20ms", " max-us", " unshown"]) {
+        *field = fields.next()?.strip_suffix(suffix)?.parse::<u64>().ok()?;
+    }
+    Some(result)
 }
 
 fn scanout_window(line: &str) -> Option<ScanoutWindow> {
@@ -1514,7 +1774,50 @@ fn scanout_window(line: &str) -> Option<ScanoutWindow> {
         seconds,
         drops: counter(" dropped"),
         waits: counter(" waits for release"),
+        commits: commit_counts(line),
     })
+}
+
+// SwapEnd and KMS have independent reporting clocks. Drop each stream's own
+// boundary reports rather than treating a pair of maxima as the same frame.
+fn bench_swaps(log: &str) -> Option<String> {
+    let reports: Vec<_> = log.lines().filter(|l| l.contains("framebuffer: swaps parsed ")).collect();
+    if reports.len() < 3 {
+        return None;
+    }
+    let complete = &reports[1..reports.len() - 1];
+    let mut late = 0u64;
+    let mut max_us = 0u64;
+    for line in complete {
+        let (_, stats) = line.split_once(", SwapEnd ")?;
+        let (count, longest) = stats.split_once(" >12.5ms, ")?;
+        late = late.checked_add(count.parse().ok()?)?;
+        max_us = max_us.max(longest.strip_suffix(" max-us")?.parse().ok()?);
+    }
+    let mut summary = format!(
+        "guest SwapEnd: {} complete windows, {late} >12.5ms, max {:.3} ms",
+        complete.len(),
+        max_us as f64 / 1000.0
+    );
+    let timings = complete.iter().try_fold((0u64, 0u64, 0u64), |(total, queue, present), line| {
+        let (_, fields) = line.split_once(" publications, ")?;
+        let (count, fields) = fields.split_once(" coalesced, queue ")?;
+        let (wait, fields) = fields.split_once(" max-us, present ")?;
+        let (elapsed, _) = fields.split_once(" max-us, SwapEnd ")?;
+        Some((
+            total.checked_add(count.parse().ok()?)?,
+            queue.max(wait.parse().ok()?),
+            present.max(elapsed.parse().ok()?),
+        ))
+    });
+    if let Some((total, queue, present)) = timings {
+        summary.push_str(&format!(
+            "\nswap worker: {total} coalesced, peak queue {:.3} ms, peak present {:.3} ms",
+            queue as f64 / 1000.,
+            present as f64 / 1000.
+        ));
+    }
+    Some(summary)
 }
 
 fn bench_scanout(log: &str) -> String {
@@ -1549,7 +1852,7 @@ fn bench_scanout(log: &str) -> String {
             .map_or_else(|| "unknown".to_owned(), |v| v.to_string())
     };
     let stamp = worst.end.map(|t| format!(" ending [{t:.3}]")).unwrap_or_default();
-    format!(
+    let mut summary = format!(
         "scanout: {} complete windows, {frames} frames / {elapsed:.2} s, weighted mean {:.2} FPS, \
          lowest window {:.2} FPS ({} frames / {:.2} s{stamp}), {} dropped, {} waits for release",
         complete.len(),
@@ -1559,7 +1862,22 @@ fn bench_scanout(log: &str) -> String {
         worst.seconds,
         total(|w| w.drops),
         total(|w| w.waits)
-    )
+    );
+    if let Some(rows) = complete.iter().map(|w| w.commits).collect::<Option<Vec<_>>>() {
+        let sum = |i: usize| rows.iter().map(|w| w[i] as u128).sum::<u128>();
+        if sum(1) != 0 {
+            let rate = sum(0) as f64 * 1e9 / sum(1) as f64;
+            let max_ms = rows.iter().map(|w| w[4]).max().unwrap_or_default() as f64 / 1000.0;
+            summary.push_str(&format!(
+                "\nKMS commits: {rate:.2} FPS over {} intervals, {} >12.5ms, {} >20ms, max {max_ms:.3} ms, {} unshown",
+                sum(0),
+                sum(2),
+                sum(3),
+                sum(5)
+            ));
+        }
+    }
+    summary
 }
 
 fn present_warning(line: &str) -> bool {
@@ -1570,7 +1888,28 @@ fn present_warnings(log: &str) -> usize {
     log.lines().filter(|line| present_warning(line)).collect::<std::collections::HashSet<_>>().len()
 }
 
-pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool) -> Result<()> {
+fn drag_move(x: &mut i32, delta: &mut i32) -> bool {
+    *x = (*x + *delta).clamp(600, 3500);
+    if *x == 600 || *x == 3500 {
+        *delta = -*delta;
+        return true;
+    }
+    false
+}
+
+// Keep absolute deadlines under ordinary scheduling jitter. If a host write
+// took more than half the next slot, restart there instead of bursting moves.
+fn pace(target: std::time::Instant) {
+    if let Some(remaining) = target.checked_duration_since(std::time::Instant::now()) {
+        std::thread::sleep(remaining);
+    }
+}
+
+fn drag_rebase(late: std::time::Duration, interval: std::time::Duration) -> bool {
+    late > interval / 2
+}
+
+pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, unlock: bool) -> Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -1652,10 +1991,13 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
     let before = log_position(&adb.root_ok(&format!("{position}\n"), "reading benchmark boundary")?)?;
     let total_steps = (seconds as usize).saturating_mul(hz as usize);
     let interval = Duration::from_nanos(1_000_000_000 / u64::from(hz));
-    let start = Instant::now();
     let y = 2048i32;
     let mut x = 3400i32;
-    let mut dir = -36i32;
+    let mut dir = -step;
+    let mut reversals = 0;
+    let mut rebases = 0;
+    let mut missed = 0;
+    let mut max_late = Duration::ZERO;
 
     // Finger down
     let down = format!(
@@ -1672,24 +2014,27 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
     stdin.write_all(down.as_bytes())?;
     stdin.flush()?;
 
-    for step in 1..=total_steps {
-        let target = start + interval.saturating_mul(step as u32);
-        let now = Instant::now();
-        if target > now {
-            std::thread::sleep(target - now);
-        }
-        x += dir;
-        if x <= 600 {
-            x = 600;
-            dir = 36;
-        } else if x >= 3500 {
-            x = 3500;
-            dir = -36;
+    let start = Instant::now();
+    let mut target = start + interval;
+    for _ in 0..total_steps {
+        if drag_move(&mut x, &mut dir) {
+            reversals += 1;
         }
         let mv = format!("{}{}\n", pack_evdev_octal(3, 53, x), pack_evdev_octal(0, 0, 0));
+        pace(target);
         stdin.write_all(mv.as_bytes())?;
         stdin.flush()?;
+        let sent = Instant::now();
+        let late = sent.saturating_duration_since(target);
+        max_late = max_late.max(late);
+        missed += late.as_nanos() / interval.as_nanos();
+        if drag_rebase(late, interval) {
+            target = sent;
+            rebases += 1;
+        }
+        target += interval;
     }
+    let elapsed = start.elapsed();
 
     // Finger up
     let up = format!(
@@ -1703,14 +2048,15 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
     stdin.flush()?;
     drop(stdin);
     let status = child.wait()?;
-    let elapsed_ms = start.elapsed().as_millis();
     if !status.success() {
         bail!("evdev injector exited with {status}");
     }
     println!(
-        "injected {total_steps} touch moves in {elapsed_ms} ms ({:.1} Hz)",
-        (total_steps as f64) * 1000.0 / (elapsed_ms.max(1) as f64)
+        "injected {total_steps} touch moves in {} ms ({:.1} Hz)",
+        elapsed.as_millis(),
+        total_steps as f64 / elapsed.as_secs_f64()
     );
+    println!("host injector: step {step}, {reversals} reversals, {missed} missed slots, {rebases} rebases, max late {:.3} ms", max_late.as_secs_f64()*1000.0);
 
     let snapshot = adb.exec_out(&adb.root_cmd(&format!("{position} && cat {BENCH_LOG}")))?.wait_with_output()?;
     if !snapshot.status.success() {
@@ -1729,6 +2075,9 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
     }
     let gesture = String::from_utf8_lossy(gesture);
     println!("{}", bench_scanout(&gesture));
+    if let Some(summary) = bench_swaps(&gesture) {
+        println!("{summary}");
+    }
     println!("gesture: {} distinct >50 ms present warnings (rate-limited)", present_warnings(&gesture));
     println!("\n=== gesture scanout and delivery latency ===");
     let lines: Vec<&str> = gesture
@@ -1749,11 +2098,65 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
 // ---------------------------------------------------------------- the command
 
 pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
+    if let Command::UpdateV54 { local, check } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        return prepare_v54::upgrade::update(local, *check).map(|_| 0);
+    }
+    if let Command::Storage { local: Some(stage), gib, auto, json } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        let change = if *auto { Some(0) } else { gib.map(|n| n.get()) };
+        return prepare_v54::storage::local(stage, change, *json).map(|_| 0);
+    }
+    if let Command::TransitionEvidence { path } = &command {
+        return transitions::evidence::report(path).map(|_| 0);
+    }
+    if let Command::FirmwareBackup { local: Some(stage), .. } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        return backup::local_digest(stage).map(|_| 0);
+    }
+    if let Command::FirmwareOffload { local: Some(stage), verified: Some(record), archive, restore, check } = &command {
+        if serial.is_some() || archive != Path::new("-") || *check {
+            bail!("invalid local firmware offload");
+        }
+        return backup::local_offload(stage, record, *restore).map(|_| 0);
+    }
+    if let Command::SelectV54 { local: Some(stage), build } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        return prepare_v54::upgrade::select(stage, build).map(|_| 0);
+    }
+    if let Command::UpgradeV54 { local: Some(stage), build, .. } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        return prepare_v54::upgrade::prepare(stage, build.as_deref().context("missing --build")?).map(|_| 0);
+    }
+    if let Command::PrepareV54 { local: Some(stage), check, repair } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        return prepare_v54::local_with_repair(stage, *check, *repair).map(|_| 0);
+    }
     if let Command::Stage { dir } = &command {
         // the files are read before the phone is asked anything
         stage_files(dir)?;
     }
-    let update_items = if let Command::Update { gpuhost, ikernel, xnuhost, runtime_files, registry, bundle } = &command
+    let update_items = if let Command::Update {
+        gpuhost,
+        ikernel,
+        xnuhost,
+        runtime_files,
+        registry,
+        bundle,
+        ultra_island,
+    } = &command
     {
         Some(collect_update_items(
             gpuhost.as_deref(),
@@ -1762,17 +2165,52 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             runtime_files,
             registry.as_deref(),
             bundle.as_deref(),
+            ultra_island.as_deref(),
         )?)
     } else {
         None
     };
     let adb = connect(serial)?;
     match command {
+        Command::UpdateV54 { .. } => unreachable!("on-device update handled before connecting to adb"),
         Command::Stage { dir } => stage(&adb, &dir).map(|_| 0),
         Command::Clockcheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Clock).map(|_| 0),
         Command::Aiocheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Aio).map(|_| 0),
+        Command::Ipccheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Ipc).map(|_| 0),
+        Command::Backportcheck { from } => clockcheck::backports(&adb, &from).map(|_| 0),
         Command::Netbench { from } => netbench::run(&adb, &from).map(|_| 0),
+        Command::PrepareV54 { check, repair, .. } => prepare_v54::remote(&adb, check, repair).map(|_| 0),
         Command::Backup { out } => backup::run(&adb, &out).map(|_| 0),
+        Command::FirmwareBackup { out, .. } => backup::firmware(&adb, &out.context("missing --out")?).map(|_| 0),
+        Command::FirmwareOffload { archive, restore, check, .. } => {
+            backup::offload(&adb, &archive, restore, check).map(|_| 0)
+        }
+        Command::SelectV54 { build, .. } => {
+            adb.refuse_in_session()?;
+            refuse_running(&adb)?;
+            let cmd = format!("{PHONE_TOOL} phone ikernel select-v54 {build} --local {}", crate::adb::STAGE);
+            print!("{}", adb.root_ok(&cmd, "selecting the native V54 installation")?);
+            Ok(0)
+        }
+        Command::UpgradeV54 { firmware, profile, .. } => {
+            prepare_v54::upgrade::remote(&adb, &firmware.context("missing --firmware")?, profile.as_deref()).map(|_| 0)
+        }
+        Command::CleanV54 { firmware, profile, check } => {
+            prepare_v54::upgrade::clean(&adb, &firmware, profile.as_deref(), check).map(|_| 0)
+        }
+        Command::Storage { gib, auto, json, .. } => {
+            let mut cmd = format!("{PHONE_TOOL} phone ikernel storage --local {}", crate::adb::STAGE);
+            if let Some(size) = gib {
+                cmd.push_str(&format!(" --gib {size}"));
+            } else if auto {
+                cmd.push_str(" --auto");
+            }
+            if json {
+                cmd.push_str(" --json");
+            }
+            print!("{}", adb.root_ok(&cmd, "native iOS storage")?);
+            Ok(0)
+        }
         Command::Home { bundles } => home::run(&adb, &bundles).map(|_| 0),
         Command::PrepareRoot { ipsw, rust, min_free_gb, force } => {
             prepare_root(&adb, ipsw.as_deref(), rust, min_free_gb, force).map(|_| 0)
@@ -1786,6 +2224,13 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             println!("{}", reply.trim());
             Ok(0)
         }
+        Command::ColdGpuCache { restore } => {
+            adb.refuse_in_session()?;
+            let script = format!("restore={}\n{COLD_GPU_CACHE}", u8::from(restore));
+            println!("{}", adb.root_ok(&script, "switching GPU caches")?.trim());
+            Ok(0)
+        }
+        Command::ColdMercuryCache { restore } => mercury_cache::run(&adb, restore).map(|_| 0),
         Command::Status => status(&adb).map(|_| 0),
         Command::Diff { log, timeout, raw, out, program } => {
             diff(&adb, &log, timeout, raw, out.as_deref(), &program).map(|same| if same { 0 } else { 1 })
@@ -1796,13 +2241,26 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             log::log(&adb, &log::Options { file: name.to_string(), tail, follow, save, analyze: false }, filter)
                 .map(|_| 0)
         }
-        Command::Update { .. } => update_staged(&adb, update_items.as_deref().unwrap(), &[]).map(|_| 0),
+        Command::Island => island_status(&adb).map(|_| 0),
+        Command::Update { ultra_island, .. } => {
+            let mut originals = Vec::new();
+            if ultra_island.is_some() {
+                island_model(&adb)?;
+                originals.push((ISLAND_LIB.trim_start_matches('/').to_owned(), island_sha(&adb)?));
+            }
+            update_staged(&adb, update_items.as_deref().unwrap(), &originals).map(|_| 0)
+        }
         Command::Diag { stacks, save } => diag(&adb, stacks, save.as_deref()).map(|_| 0),
-        Command::Bench { seconds, hz, save, unlock } => bench(&adb, seconds, hz, save.as_deref(), unlock).map(|_| 0),
+        Command::Transitions(opts) => transitions::run(&adb, opts).map(|_| 0),
+        Command::TransitionEvidence { .. } => unreachable!(),
+        Command::Bench { seconds, hz, step, save, unlock } => {
+            bench(&adb, seconds, hz, step, save.as_deref(), unlock).map(|_| 0)
+        }
         Command::SyncV54 {
             devicetree,
             audio_driver,
             camera_provider,
+            camera_only,
             camera_lenses,
             gpsd,
             dns,
@@ -1814,6 +2272,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
                 devicetree: devicetree.as_deref(),
                 audio_driver: audio_driver.as_deref(),
                 camera_provider: camera_provider.as_deref(),
+                camera_only,
                 camera_lenses,
                 gpsd: gpsd.as_deref(),
                 dns: dns.as_deref(),
@@ -1918,16 +2377,19 @@ pub fn sync_v54_cleanup_script() -> &'static str {
 }
 
 fn sync_native_cellular(conf: &str) -> Result<bool> {
-    let mut enabled = false;
+    session_flag(conf, "native-cellular", false)
+}
+
+fn session_flag(conf: &str, key: &str, mut enabled: bool) -> Result<bool> {
     for line in conf.lines() {
         // Match xnuhost's boolean values and trim only the outside of the line.
-        let Some(value) = line.trim_ascii().strip_prefix("native-cellular=") else {
+        let Some(value) = line.trim_ascii().strip_prefix(key).and_then(|rest| rest.strip_prefix('=')) else {
             continue;
         };
         enabled = match value {
             "1" | "yes" | "true" => true,
             "0" | "no" | "false" => false,
-            _ => bail!("xnuhost.conf: invalid native-cellular value {value:?}"),
+            _ => bail!("xnuhost.conf: invalid {key} value {value:?}"),
         };
     }
     Ok(enabled)
@@ -2087,6 +2549,91 @@ pub fn pin_bundle_in_icon_state(bytes: &[u8], bundle_id: &str) -> Result<Vec<u8>
     }
 }
 
+const ISLAND_PREFS: &str = "private/var/mobile/Library/Preferences/com.oneios.island.plist";
+
+fn island_model(adb: &Adb) -> Result<String> {
+    let model = adb.root_ok("getprop ro.product.model", "reading Ultra model")?;
+    let uuid = adb.root_ok(&format!("set -e\n{CACHE_UUID_READ}\necho \"$UUID\""), "reading dyld cache UUID")?;
+    validate_island_target(model.trim(), uuid.trim())?;
+    Ok(model.trim().to_owned())
+}
+
+fn island_sha(adb: &Adb) -> Result<String> {
+    adb.refuse_in_session()?;
+    let path = format!("{}/ikernel-root{ISLAND_LIB}", crate::adb::STAGE);
+    let response = adb.root_ok(
+        &format!(
+            r#"set -e
+pidof xnuhost ikernel >/dev/null 2>&1 && exit 1
+f={path}
+[ -f "$f" ] && [ ! -L "$f" ] && [ "$(realpath "$f")" = "$f" ] || exit 1
+sha256sum "$f""#
+        ),
+        "checking installed Ultra Island dylib in the stopped guest",
+    )?;
+    let hash = response.split_whitespace().next().unwrap_or_default();
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid installed Ultra Island hash");
+    }
+    Ok(hash.to_owned())
+}
+
+fn island_preferences(bytes: &[u8]) -> Result<String> {
+    if bytes.is_empty() {
+        return Ok("no saved Island preferences".into());
+    }
+    let value = oneios_fwprep::plistx::unmarshal(bytes).ok().context("invalid Island preferences")?;
+    let d = value.as_dictionary().context("expected Island preferences dictionary")?;
+    let mode = d
+        .get("mode")
+        .and_then(|v| v.as_string())
+        .filter(|m| matches!(*m, "standard" | "off" | "punch_dot"))
+        .unwrap_or("unknown");
+    let number = |key: &str| {
+        d.get(key)
+            .and_then(|v| v.as_real().or_else(|| v.as_signed_integer().map(|x| x as f64)))
+            .filter(|v| v.is_finite())
+            .map_or_else(|| "unknown".into(), |n| n.to_string())
+    };
+    // NSNumber.boolValue accepts both CFBoolean and numeric plists.
+    let hide = d
+        .get("hideActive")
+        .and_then(|v| {
+            v.as_boolean()
+                .or_else(|| v.as_signed_integer().map(|n| n != 0))
+                .or_else(|| v.as_real().filter(|n| n.is_finite()).map(|n| n != 0.0))
+        })
+        .map_or_else(|| "unknown".into(), |h| h.to_string());
+    Ok(format!(
+        "mode={mode} topOffsetPt={} compactScale={} hideActive={hide}",
+        number("topOffsetPt"),
+        number("compactScale")
+    ))
+}
+
+fn island_status(adb: &Adb) -> Result<()> {
+    let hash = island_sha(adb)?;
+    const MAX: usize = 64 * 1024;
+    let path = format!("{}/ikernel-root/{ISLAND_PREFS}", crate::adb::STAGE);
+    let command = format!(
+        r#"set -e
+pidof xnuhost ikernel >/dev/null 2>&1 && exit 1
+f={path}
+[ -e "$f" ] || exit 0
+[ -f "$f" ] && [ ! -L "$f" ] && [ "$(realpath "$f")" = "$f" ] || exit 1
+exec 3<"$f"
+[ "$(readlink /proc/$$/fd/3)" = "$f" ] || exit 1
+head -c {} <&3"#,
+        MAX + 1
+    );
+    let output = adb.exec_out(&adb.root_cmd(&command))?.wait_with_output()?;
+    if !output.status.success() || output.stdout.len() > MAX {
+        bail!("cannot read saved Island preferences from the stopped guest");
+    }
+    println!("Ultra Island sha256={hash}\n{}", island_preferences(&output.stdout)?);
+    Ok(())
+}
+
 fn validate_island_target(model: &str, uuid: &str) -> Result<()> {
     if !["SM-S928", "SM-S938", "SM-S948"].iter().any(|prefix| model.starts_with(prefix)) {
         bail!("--ultra-island requires SM-S928, SM-S938 or SM-S948, got {model:?}");
@@ -2098,6 +2645,17 @@ fn validate_island_target(model: &str, uuid: &str) -> Result<()> {
 }
 
 fn inject_island(bytes: &[u8], model: &str) -> Result<Vec<u8>> {
+    configure_island(bytes, IslandInstall::Manual(model))?.context("no SpringBoard configuration")
+}
+
+enum IslandInstall<'a> {
+    Manual(&'a str),
+    Home { model: Option<&'a str>, installed: bool },
+}
+
+// A runtime may supply the same signed helper for the Home grid alone.
+// Never take ownership of a user's separately installed Island or preferences.
+fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<Vec<u8>>> {
     use oneios_fwprep::plistx::{dict, marshal_binary, s, unmarshal};
     let mut plist = unmarshal(bytes).map_err(|e| anyhow!("reading launchd.plist: {e}"))?;
     let jobs = plist
@@ -2123,15 +2681,46 @@ fn inject_island(bytes: &[u8], model: &str) -> Result<Vec<u8>> {
         .map(|v| v.as_string().context("SpringBoard DYLD_INSERT_LIBRARIES must be a string"))
         .transpose()?
         .unwrap_or_default();
+    let managed = env.get("ONEIOS_HOME_GRID_ONLY").and_then(|v| v.as_string()) == Some("1");
+    let model = match install {
+        IslandInstall::Manual(model) => Some(model),
+        IslandInstall::Home { model, installed } => {
+            let eligible = model.filter(|m| m.starts_with("SM-S928"));
+            if !managed
+                && (eligible.is_none()
+                    || installed
+                    || existing.split(':').any(|s| s == ISLAND_LIB)
+                    || env.contains_key("ONEIOS_HOME_GRID")
+                    || env.contains_key("ONEIOS_ULTRA_MODEL"))
+            {
+                return Ok(None);
+            }
+            eligible
+        }
+    };
     let mut libs = Vec::new();
-    for lib in existing.split(':').chain([ISLAND_LIB]) {
+    for lib in existing.split(':').filter(|lib| *lib != ISLAND_LIB).chain(model.map(|_| ISLAND_LIB)) {
         if !lib.is_empty() && !libs.contains(&lib) {
             libs.push(lib);
         }
     }
-    env.insert(key.into(), s(&libs.join(":")));
-    env.insert("ONEIOS_ULTRA_MODEL".into(), s(model));
-    marshal_binary(&plist).map_err(|e| anyhow!("encoding launchd.plist: {e}"))
+    if libs.is_empty() {
+        env.remove(key);
+    } else {
+        env.insert(key.into(), s(&libs.join(":")));
+    }
+    if let Some(model) = model {
+        env.insert("ONEIOS_ULTRA_MODEL".into(), s(model));
+    } else {
+        env.remove("ONEIOS_ULTRA_MODEL");
+    }
+    if matches!(install, IslandInstall::Home { .. }) {
+        env.insert("ONEIOS_HOME_GRID_ONLY".into(), s("1"));
+        env.insert("ONEIOS_HOME_GRID".into(), s(if model.is_some() { "1" } else { "0" }));
+    } else if managed {
+        env.remove("ONEIOS_HOME_GRID_ONLY");
+    }
+    marshal_binary(&plist).map(Some).map_err(|e| anyhow!("encoding launchd.plist: {e}"))
 }
 
 /// Syncs all hosted OneiOS iPhone18,2 (V54AP, 24B156) patches to `/data/local/tmp/oneios/ikernel-root`:
@@ -2151,6 +2740,7 @@ fn inject_island(bytes: &[u8], model: &str) -> Result<Vec<u8>> {
 /// 5. Applies the verified 24B156 `-[CADisplayMode preferredScale]` @3x patch to `dyld_shared_cache_arm64e.01`
 ///    (gated on UUID `78b55cff20f43a3981afb6530b7e9789` and exact original/patched words).
 struct V54Input<'a> {
+    camera_only: bool,
     devicetree: Option<&'a Path>,
     audio_driver: Option<&'a Path>,
     camera_provider: Option<&'a Path>,
@@ -2214,10 +2804,40 @@ fn camera_lens_map(
     Ok(lenses)
 }
 
+const V54_CAMERA: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist";
+
+fn camera_profile_item(adb: &Adb, camera_lenses: CameraLenses, source: &[u8], work: &Path) -> Result<UpdateItem> {
+    let model = adb.root_ok("getprop ro.product.model", "reading camera model")?;
+    let raw = if camera_lenses == CameraLenses::S24 {
+        None
+    } else {
+        let result = adb.root(CAMERA_INVENTORY)?;
+        if !result.ok() {
+            bail!("camctl HAL enumeration failed (status {}), leaving the profile unchanged", result.status);
+        }
+        (result.out.trim() != "@@NO_INVENTORY").then_some(result.out)
+    };
+    let lenses = camera_lens_map(model.trim(), camera_lenses, raw.as_deref())?;
+    let patched = oneios_fwprep::camera::configure_camera_profile(source, &lenses)
+        .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
+    let cam_out = work.join("AVCaptureSession.patched.plist");
+    fs::write(&cam_out, &patched)?;
+    Ok(UpdateItem { local: cam_out, rel: V54_CAMERA.into(), sha256: String::new(), mode: "0644", in_root: true })
+}
+
 fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    let V54Input { devicetree, audio_driver, camera_provider, camera_lenses, gpsd, dns, ultra_island, oneios_app } =
-        input;
+    let V54Input {
+        devicetree,
+        audio_driver,
+        camera_provider,
+        camera_only,
+        camera_lenses,
+        gpsd,
+        dns,
+        ultra_island,
+        oneios_app,
+    } = input;
     let dns_binary = dns.map(dns_payload).transpose()?;
     let island = if let Some(path) = ultra_island {
         use std::io::Read;
@@ -2226,10 +2846,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
             .and_then(|mut f| f.read_exact(&mut header))
             .with_context(|| format!("reading --ultra-island Mach-O header from {}", path.display()))?;
         validate_island_header(&header)?;
-        let model = adb.root_ok("getprop ro.product.model", "reading Ultra model")?;
-        let uuid = adb.root_ok(&format!("set -e\n{CACHE_UUID_READ}\necho \"$UUID\""), "reading dyld cache UUID")?;
-        validate_island_target(model.trim(), uuid.trim())?;
-        Some((path, model.trim().to_owned()))
+        Some((path, island_model(adb)?))
     } else {
         None
     };
@@ -2248,6 +2865,31 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         }
     }
     let _guard = WorkGuard(&work);
+    if camera_only {
+        use crate::adb::STAGE;
+        // A pending guest refresh would overwrite both camera files on the next switch.
+        let check = adb.root_ok(
+            &format!("{STAGE}/runtime/bin/oneios-tool phone ikernel prepare-v54 --local {STAGE} --check"),
+            "checking for a pending V54 guest update",
+        )?;
+        if check.contains("V54 guest update") {
+            bail!("run phone ikernel prepare-v54 before --camera-only to apply the pending guest update");
+        }
+        let cmd = format!(
+            "f={STAGE}/ikernel-root/{V54_CAMERA}.idroid-original\n\
+            [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ \"$(stat -c %s \"$f\")\" -le 16777216 ] && cat \"$f\""
+        );
+        let original = adb.exec_out(&adb.root_cmd(&cmd))?.wait_with_output()?;
+        if !original.status.success() || original.stdout.is_empty() {
+            bail!("--camera-only requires the original V54 profile saved by a full sync");
+        }
+        let mut items = extra_items;
+        items.push(camera_profile_item(adb, camera_lenses, &original.stdout, &work)?);
+        for item in &mut items {
+            item.sha256 = sha256_file_local(&item.local)?;
+        }
+        return update_staged(adb, &items, &[]);
+    }
     let root_tmp = work.join("root");
     let idroid_dir = root_tmp.join("System/Library/Caches/idroid");
     let cs_dir = root_tmp.join("System/Library/CoreServices");
@@ -2277,7 +2919,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         "com.apple.assistant.support.plist",
         "com.apple.purplebuddy.notbackedup.plist",
     ];
-    let v54_cam_rel = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist";
+    let v54_cam_rel = V54_CAMERA;
     let launchd_rel = "System/Library/xpc/launchd.plist";
 
     let mut pull_script = format!(
@@ -2602,29 +3244,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         }
     }
     if has_v54_cam {
-        let source = fs::read(&cam_orig_local)?;
-        let model = adb.root_ok("getprop ro.product.model", "reading camera model")?;
-        let raw = if camera_lenses == CameraLenses::S24 {
-            None
-        } else {
-            let result = adb.root(CAMERA_INVENTORY)?;
-            if !result.ok() {
-                bail!("camctl HAL enumeration failed (status {}), leaving the profile unchanged", result.status);
-            }
-            (result.out.trim() != "@@NO_INVENTORY").then_some(result.out)
-        };
-        let lenses = camera_lens_map(model.trim(), camera_lenses, raw.as_deref())?;
-        let patched = oneios_fwprep::camera::configure_camera_profile(&source, &lenses)
-            .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
-        let cam_out = work.join("AVCaptureSession.patched.plist");
-        fs::write(&cam_out, &patched)?;
-        items.push(UpdateItem {
-            local: cam_out,
-            rel: v54_cam_rel.into(),
-            sha256: String::new(),
-            mode: "0644",
-            in_root: true,
-        });
+        items.push(camera_profile_item(adb, camera_lenses, &fs::read(&cam_orig_local)?, &work)?);
     }
     items.extend(oneios_app_items);
     for (name, local) in pulled_sb_icons {
@@ -2719,6 +3339,38 @@ echo "@@CACHE_OK patched-3x"
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn cold_gpu_cache_preserves_both_runs_and_refuses_double_parking() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("oneios-cold-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let base = root.join("data/.cache");
+        let mesa = base.join("mesa_shader_cache");
+        fs::create_dir_all(&mesa).unwrap();
+        fs::write(mesa.join("warm"), "old").unwrap();
+        let run = |restore| {
+            let script = super::COLD_GPU_CACHE.replace("/data/local/tmp/oneios", ".");
+            std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("restore", restore)
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(run("0"));
+        assert!(!mesa.exists());
+        assert!(!run("0"));
+        fs::create_dir(&mesa).unwrap();
+        fs::write(mesa.join("trial"), "new").unwrap();
+        assert!(run("1"));
+        assert_eq!(fs::read(mesa.join("warm")).unwrap(), b"old");
+        assert!(fs::read_dir(&base).unwrap().flatten().any(|e| e.path().join("mesa_shader_cache/trial").is_file()));
+        assert!(!run("1"));
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn module_id_decodes_only_the_gnu_descriptor() {
         use super::module_build_id;
@@ -2743,6 +3395,29 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
         assert!(output.status.success());
         assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("vrr_lfd:\n{sample}"));
+    }
+
+    #[test]
+    fn bench_reversals_clip_at_both_edges_and_keep_original_default() {
+        for (step, first, traverse) in [(18, 156, 162), (36, 78, 81), (54, 52, 54), (2900, 1, 1)] {
+            let (mut x, mut delta) = (3400, -step);
+            for n in 1..=first + traverse {
+                assert_eq!(super::drag_move(&mut x, &mut delta), n == first || n == first + traverse);
+                if n == first {
+                    assert_eq!((x, delta), (600, step));
+                }
+            }
+            assert_eq!((x, delta), (3500, -step));
+        }
+    }
+
+    #[test]
+    fn bench_host_stalls_restart_pacing_without_replaying_overdue_moves() {
+        use std::time::Duration;
+        let period = Duration::from_nanos(8_333_333);
+        assert!(!super::drag_rebase(period / 2, period));
+        assert!(super::drag_rebase(period / 2 + Duration::from_nanos(1), period));
+        assert!(super::drag_rebase(period * 3, period));
     }
 
     #[test]
@@ -2788,6 +3463,41 @@ mod tests {
              lowest window 77.23 FPS (78 frames / 1.01 s ending [319934.397]), 4 dropped, 6 waits for release"
         );
         assert_eq!(super::present_warnings(&log), 2);
+    }
+
+    #[test]
+    fn swap_reports_exclude_their_own_boundaries() {
+        let row = |n, us| format!("ikernel: framebuffer: swaps parsed 42, SwapEnd {n} >12.5ms, {us} max-us\n");
+        let edge = row(60, 900000);
+        let log = format!("{edge}{}unrelated\n{}{edge}", row(3, 45802), row(1, 40013));
+        assert_eq!(
+            super::bench_swaps(&log).as_deref(),
+            Some("guest SwapEnd: 2 complete windows, 4 >12.5ms, max 45.802 ms")
+        );
+        assert_eq!(super::bench_swaps(&edge.repeat(2)), None);
+        let timed = log.replace(
+            ", SwapEnd",
+            ", IDFB 0 publications, 3 coalesced, queue 1200 max-us, present 9700 max-us, SwapEnd",
+        );
+        assert!(super::bench_swaps(&timed)
+            .unwrap()
+            .ends_with("swap worker: 6 coalesced, peak queue 1.200 ms, peak present 9.700 ms"));
+        assert_eq!(super::bench_swaps(&timed.replacen("9700", "bad", 2)), super::bench_swaps(&log));
+        assert_eq!(super::bench_swaps(&log.replace("45802", "unknown")), None);
+        assert_eq!(super::bench_swaps(&"framebuffer: swaps parsed 42\n".repeat(4)), None);
+    }
+
+    #[test]
+    fn bench_uses_commit_times_and_excludes_boundary_intervals() {
+        let edge = "gpu-host: the scanout: 1 frames to the panel in 1.00 s (idle)";
+        let line = "gpu-host: the scanout: 120 frames to the panel in 1.00 s (0 dropped, 0 waits for release, 3 held) commits: 118 intervals, 1000000000 ns, 2 >12.5ms, 1 >20ms, 21121 max-us, 2 unshown";
+        let summary = super::bench_scanout(&[edge, line, line, edge].join("\n"));
+        assert!(
+            summary
+                .ends_with("KMS commits: 118.00 FPS over 236 intervals, 4 >12.5ms, 2 >20ms, max 21.121 ms, 4 unshown"),
+            "{summary}"
+        );
+        assert!(super::commit_counts(&line.replace("21121", "?")).is_none());
     }
 
     #[test]
@@ -2865,6 +3575,40 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    #[cfg(target_os = "linux")]
+    fn takeover_cache_status_counts_only_finished_pipeline_blobs() {
+        use std::{os::unix::fs::symlink, process::Command};
+        let root = std::env::temp_dir().join(format!("oneios-cache-status-{}", std::process::id()));
+        let cache = root.join("data/.cache/reims-vgpu-rt");
+        let run = || {
+            let output = Command::new("sh").args(["-c", GPU_CACHE_STATUS]).env("S", &root).output().unwrap();
+            assert!(output.status.success());
+            assert!(output.stderr.is_empty());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert!(status_script().contains(GPU_CACHE_STATUS));
+        assert_eq!(run(), "@@GPUCACHE Turnip disk-kib=absent\n@@GPUCACHE Reims absent\n");
+        let mesa = cache.parent().unwrap().join("mesa_shader_cache_db");
+        fs::create_dir_all(&mesa).unwrap();
+        fs::write(mesa.join("shader"), [0xab; 8192]).unwrap();
+        let mesa_line = run().lines().next().unwrap().to_owned();
+        assert!(mesa_line.strip_prefix("@@GPUCACHE Turnip disk-kib=").unwrap().parse::<u64>().unwrap() > 0);
+        fs::create_dir_all(&cache).unwrap();
+        assert!(run().ends_with("pipeline-blobs=0 pipeline-bytes=0\n"));
+        let blob = |c: &str| cache.join(format!("pipelines-{}", c.repeat(64)));
+        fs::write(blob("a"), "123").unwrap();
+        fs::write(blob("b"), "4567").unwrap();
+        fs::write(blob("c").with_extension("tmp"), "unfinished").unwrap();
+        symlink(blob("a"), blob("d")).unwrap();
+        let report = run();
+        let reims = report.lines().nth(1).unwrap();
+        let kib = reims.strip_prefix("@@GPUCACHE Reims disk-kib=").unwrap().split_once(' ').unwrap().0;
+        assert!(kib.parse::<u64>().is_ok());
+        assert_eq!(report, format!("{mesa_line}\n@@GPUCACHE Reims disk-kib={kib} pipeline-blobs=2 pipeline-bytes=7\n"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn takeover_status_checks_readiness_without_signing() {
         let script = status_script();
         assert!(script.contains("ikernel-root/sbin/launchd"));
@@ -2915,6 +3659,92 @@ mod tests {
     }
 
     #[test]
+    fn island_reports_only_known_fields() {
+        use oneios_fwprep::plistx::{b, dict, int, marshal_binary, marshal_xml_indent, s};
+        let saved = dict([
+            ("mode", s("punch_dot")),
+            ("topOffsetPt", int(-7)),
+            ("compactScale", 0.5f64.into()),
+            ("hideActive", b(false)),
+            ("other", s("private")),
+        ]);
+        for bytes in [marshal_binary(&saved).unwrap(), marshal_xml_indent(&saved).unwrap()] {
+            assert_eq!(
+                island_preferences(&bytes).unwrap(),
+                "mode=punch_dot topOffsetPt=-7 compactScale=0.5 hideActive=false"
+            );
+        }
+        assert_eq!(island_preferences(&[]).unwrap(), "no saved Island preferences");
+        assert!(island_preferences(b"garbage").is_err());
+        for (number, hide) in [(int(0), false), (int(1), true), (0.0f64.into(), false), (1.0f64.into(), true)] {
+            let bytes = marshal_binary(&dict([("hideActive", number)])).unwrap();
+            assert!(island_preferences(&bytes).unwrap().ends_with(&format!("hideActive={hide}")));
+        }
+        let unknown = marshal_binary(&dict([("mode", s("private"))])).unwrap();
+        assert_eq!(
+            island_preferences(&unknown).unwrap(),
+            "mode=unknown topOffsetPt=unknown compactScale=unknown hideActive=unknown"
+        );
+    }
+
+    #[test]
+    fn update_existing_island_is_scoped_and_checks_original() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: Command,
+        }
+        assert!(matches!(Cli::try_parse_from(["ikernel", "island"]).unwrap().cmd, Command::Island));
+        let dir = std::env::temp_dir().join(format!("oneios-test-island-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let payload = dir.join("new.dylib");
+        let parsed = Cli::try_parse_from(["ikernel", "update", "--ultra-island", payload.to_str().unwrap()]).unwrap();
+        assert!(matches!(parsed.cmd,Command::Update{ultra_island:Some(ref path),..} if path==&payload));
+        let collect = || collect_update_items(None, None, None, &[], None, None, Some(&payload));
+        fs::write(&payload, b"invalid").unwrap();
+        assert!(collect().is_err());
+        let header = [0xfeedfacfu32, 0x0100000c, 0x80000002, 6, 0, 0, 0, 0].map(u32::to_le_bytes).concat();
+        fs::write(&payload, &header).unwrap();
+        let items = collect().unwrap();
+        assert_eq!(items.len(), 1);
+        let rel = ISLAND_LIB.trim_start_matches('/');
+        assert_eq!(items[0].rel, rel);
+        assert!(items[0].in_root);
+        let root = dir.join("ikernel-root");
+        let dest = root.join(rel);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let staged = dir.join("staged");
+        fs::create_dir_all(&staged).unwrap();
+        fs::copy(&payload, staged.join("f0")).unwrap();
+        let original = format!("{:x}", Sha256::digest(b"original"));
+        let script = update_script(&items, &[(rel.to_owned(), original)])
+            .replace("S=/data/local/tmp/oneios\n", &format!("S={}\n", dir.display()))
+            .replace(&format!("P={PUSH}-upd\n"), &format!("P={}\n", staged.display()));
+        assert!(
+            !script.contains("runtime.sha256") && !script.contains("launchd.plist") && !script.contains(ISLAND_PREFS)
+        );
+        let run = |session: bool| {
+            std::process::Command::new("sh")
+                .args(["-c", &format!("pidof() {{ return {}; }}\n{script}", u8::from(!session))])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(!run(false));
+        fs::write(&dest, b"changed").unwrap();
+        assert!(!run(false));
+        assert_eq!(fs::read(&dest).unwrap(), b"changed");
+        fs::write(&dest, b"original").unwrap();
+        assert!(!run(true));
+        assert_eq!(fs::read(&dest).unwrap(), b"original");
+        assert!(run(false));
+        assert_eq!(fs::read(&dest).unwrap(), header);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn island_requires_ultra_and_matching_cache() {
         for model in ["SM-S928B", "SM-S938U", "SM-S948N"] {
             validate_island_target(model, UUID_24B156).unwrap();
@@ -2953,6 +3783,41 @@ mod tests {
         assert_eq!(env["KEEP"], s("yes"));
         assert_eq!(env["ONEIOS_ULTRA_MODEL"], s("SM-S928B"));
         assert_eq!(env[key], s(&format!("/a:/b:{ISLAND_LIB}")));
+    }
+
+    #[test]
+    fn home_grid_preserves_existing_island_and_unrelated_jobs_and_can_revert() {
+        use oneios_fwprep::plistx::{dict, marshal_binary, s, unmarshal};
+        let key = "DYLD_INSERT_LIBRARIES";
+        let initial = dict([("KEEP", s("yes")), (key, s("/other"))]);
+        let sb = dict([("Label", s("com.apple.SpringBoard")), ("EnvironmentVariables", initial)]);
+        let original = marshal_binary(&dict([("LaunchDaemons", dict([("sb", sb)]))])).unwrap();
+        let home =
+            |bytes: &[u8], model, installed| configure_island(bytes, IslandInstall::Home { model, installed }).unwrap();
+        let model = Some("SM-S928B");
+        assert!(home(&original, None, false).is_none());
+        assert!(home(&original, Some("SM-S938B"), false).is_none());
+        assert!(home(&original, model, true).is_none());
+        let manual = inject_island(&original, "SM-S928B").unwrap();
+        assert!(home(&manual, model, true).is_none());
+        let active = home(&original, model, false).unwrap();
+        assert_eq!(home(&active, model, true).unwrap(), active);
+        let check = |bytes: &[u8], list: &str, flag: &str| {
+            let plist = unmarshal(bytes).unwrap();
+            let jobs = plist.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
+            let env = jobs["sb"].as_dictionary().unwrap()["EnvironmentVariables"].as_dictionary().unwrap();
+            assert_eq!(env["KEEP"], s("yes"));
+            assert_eq!(env[key], s(list));
+            assert_eq!(env["ONEIOS_HOME_GRID_ONLY"], s("1"));
+            assert_eq!(env["ONEIOS_HOME_GRID"], s(flag));
+        };
+        check(&active, &format!("/other:{ISLAND_LIB}"), "1");
+        let stock = home(&active, None, true).unwrap();
+        check(&stock, "/other", "0");
+        assert_eq!(home(&stock, model, true).unwrap(), active);
+        assert!(session_flag("", "ikernel-home-grid", true).unwrap());
+        assert!(session_flag("ikernel-home-grid=2", "ikernel-home-grid", true).is_err());
+        assert!(!session_flag("ikernel-home-grid=1\nikernel-home-grid=0", "ikernel-home-grid", true).unwrap());
     }
 
     #[test]
@@ -3106,7 +3971,7 @@ mod tests {
         let reg = dir.join("registry.bin");
         fs::write(&gh, b"fake-gpuhost").unwrap();
         fs::write(&reg, b"fake-reg").unwrap();
-        let items = collect_update_items(Some(&gh), None, None, &[], Some(&reg), None).unwrap();
+        let items = collect_update_items(Some(&gh), None, None, &[], Some(&reg), None, None).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].rel, "bin/ikernel-gpuhost");
         assert_eq!(items[0].mode, "0755");
@@ -3119,7 +3984,7 @@ mod tests {
         let root_only = update_script(&items[1..], &[]);
         assert!(root_only.find("pidof xnuhost ikernel").unwrap() < root_only.find("cp ").unwrap());
         assert!(!root_only.contains("runtime.sha256"));
-        assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None).is_err());
+        assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None, None).is_err());
         let bundle = collect_update_items(
             None,
             None,
@@ -3127,13 +3992,31 @@ mod tests {
             &[
                 format!("lib/guest/reims-graphics.bundle/reims-graphics={}", gh.display()),
                 format!("lib/guest/reims-graphics.build.json={}", reg.display()),
+                format!("lib/libreims_vgpu.so={}", gh.display()),
+                format!("lib/libvulkan_freedreno.so={}", gh.display()),
+                format!("lib/LICENSES.ikernel-gpu.txt={}", reg.display()),
+                format!("lib/guest/ikernel/24B156/System/Library/MediaCapture/ISP.mediacapture={}", gh.display()),
+                format!(
+                    "lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist={}",
+                    reg.display()
+                ),
+                format!("lib/guest/ikernel/24B156/Applications/OneiOS.app/OneiOS={}", gh.display()),
+                format!("lib/guest/ikernel/24B156/Applications/OneiOS.app/AppIcon60x60-3x.png={}", reg.display()),
             ],
+            None,
             None,
             None,
         )
         .unwrap();
         assert_eq!(bundle[0].mode, "0755");
         assert_eq!(bundle[1].mode, "0644");
+        assert_eq!(bundle[2].mode, "0755");
+        assert_eq!(bundle[3].mode, "0755");
+        assert_eq!(bundle[4].mode, "0644");
+        assert_eq!(bundle[5].mode, "0755");
+        assert_eq!(bundle[6].mode, "0644");
+        assert_eq!(bundle[7].mode, "0755");
+        assert_eq!(bundle[8].mode, "0644");
         assert!(dns_payload(&gh).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -3146,6 +4029,10 @@ mod tests {
             #[command(subcommand)]
             cmd: Command,
         }
+        let camera = ["ikernel", "sync-v54", "--camera-only", "--camera-provider", "ISP.mediacapture"];
+        assert!(Cli::try_parse_from(camera).is_ok());
+        assert!(Cli::try_parse_from(&camera[..3]).is_err());
+        assert!(Cli::try_parse_from(camera.into_iter().chain(["--dns", "dns"])).is_err());
         let parsed = Cli::try_parse_from([
             "ikernel",
             "sync-v54",
@@ -3170,6 +4057,7 @@ mod tests {
                 devicetree,
                 audio_driver,
                 camera_provider,
+                camera_only: false,
                 camera_lenses,
                 gpsd,
                 dns,

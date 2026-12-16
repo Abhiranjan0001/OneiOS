@@ -1434,6 +1434,7 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 let is_bind = n == B_bind;
                 let mut e = addr.read(a[1], a[2] as u32, is_bind);
                 if e == d::EAFNOSUPPORT_ && !is_bind && *gp::<u8>(a[1]).add(1) == 32 {
+                    kevent::socket_connecting(fd);
                     *out = Sys::ok(0); // PF_SYSTEM control socket
                 } else if e != 0 {
                     *out = Sys::fail(e);
@@ -1539,6 +1540,14 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
         }
         B_recvmsg_x => {
             *out = receive_datagrams(fd, a[1], a[2] as u32, a[3] as u32);
+            true
+        }
+        B_sendmsg_x => {
+            *out = if crate::torch::is_inherited_writable(fd) {
+                Sys::fail(d::EPERM_)
+            } else {
+                send_datagrams(fd, a[1], a[2], a[3] as u32)
+            };
             true
         }
         B_listen => {
@@ -2178,6 +2187,38 @@ struct DarwinMsghdrX {
 
 const _: () = assert!(size_of::<DarwinMsghdrX>() == 56);
 
+// Reuse sendmsg's address, scope and control conversion. Return the
+// completed prefix if the next datagram would block or has a bad vector.
+fn send_datagrams(fd: c_int, addr: u64, count: u64, flags: u32) -> Sys {
+    let count = count.min(256);
+    if count == 0 {
+        return Sys::fail(d::EINVAL_);
+    }
+    if !vm::range_in_guest(addr, count * size_of::<DarwinMsghdrX>() as u64) {
+        return Sys::fail(d::EFAULT_);
+    }
+    match get_socket_int(fd, SO_DOMAIN) {
+        None => return Sys::fail(d::err(errno())),
+        Some(AF_INET | AF_INET6) if get_socket_int(fd, SO_TYPE) == Some(SOCK_DGRAM) => {}
+        _ => return Sys::fail(d::EOPNOTSUPP_),
+    }
+    let mut host_flags = message_flags(flags);
+    for i in 0..count {
+        // SAFETY: checked the entire array above. Each entry begins with a DarwinMsghdr.
+        let msg = unsafe { gp::<DarwinMsghdrX>(addr).add(i as usize) };
+        let result = socket_message(fd, msg as u64, host_flags, false);
+        if result.err != 0 {
+            return if i == 0 { result } else { Sys::ok(i) };
+        }
+        let len = msg as u64 + offset_of!(DarwinMsghdrX, data_len) as u64;
+        if !crate::bsd_sysctl::copy_out(len, ptr::from_ref(&result.v0).cast(), size_of::<u64>()) {
+            return if i == 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(i) };
+        }
+        host_flags |= MSG_DONTWAIT;
+    }
+    Sys::ok(count)
+}
+
 // Darwin recvmsg_x (bsd/sys/socket.h) waits for at most the first datagram and stops on MSG_TRUNC.
 // Linux recvmmsg may consume packets *after* a truncated one. Drain only queued datagrams in this guest
 // call, passing every payload straight to its guest iovecs and retaining the ordinary cmsg/zone translation.
@@ -2553,6 +2594,7 @@ fn open_socket(domain: c_int, ty: c_int, protocol: c_int) -> Sys {
             }
         }
         set_inert_ctl(pair[0], true);
+        kevent::socket_waiting(pair[0]);
         set_fd_local_dgram(pair[0], true);
         clear_fd_net_opts(pair[0]);
         return Sys::ok(pair[0] as u64);
@@ -4388,6 +4430,10 @@ unsafe fn refresh_route() {
     }
 }
 
+pub(crate) fn necp_opened() -> bool {
+    G_HAS_NECP.load(Ordering::SeqCst)
+}
+
 fn necp_open() -> Sys {
     let _lock = lock::Hold::new(&G_NECP_LOCK);
     unsafe {
@@ -4408,7 +4454,11 @@ fn necp_open() -> Sys {
             sockets: Vec::new(),
             state: NecpMapped(p.cast()),
         });
-        G_HAS_NECP.store(true, Ordering::SeqCst);
+        let first = !G_HAS_NECP.swap(true, Ordering::SeqCst);
+        drop(_lock);
+        if first {
+            kevent::wake_timers();
+        }
         Sys::ok(fd as u64)
     }
 }

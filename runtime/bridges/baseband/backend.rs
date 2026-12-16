@@ -3,11 +3,12 @@
 //! waits for QRTR, sends binder calls, or joins a native reader while holding a virtio lock.
 mod serving;
 use super::call_audio::{self, Call, Route};
-use super::Request;
+use super::{PdnConfig, Request};
 use crate::hal::aidl::Connection;
 use crate::proto::*;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -34,6 +35,7 @@ unsafe extern "C" {
         interface: u32,
         simulated: bool,
         block_euicc_management: bool,
+        pdn: *mut c_void,
         out: RawFn,
         calls: CallsFn,
         nas_available: Option<unsafe extern "C" fn(*mut c_void, bool)>,
@@ -41,6 +43,9 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn oneios_qmux_push(p: *mut c_void, data: *const u8, len: usize);
     fn oneios_qmux_free(p: *mut c_void);
+    fn br_pdn_create(scratch: *const libc::c_char, radio: bool, enabled: bool, slot: u32) -> *mut c_void;
+    fn br_pdn_configure(p: *mut c_void, radio: bool, enabled: bool, slot: u32);
+    fn br_pdn_destroy(p: *mut c_void);
     fn oneios_data_new(out: DataFn, ctx: *mut c_void) -> *mut c_void;
     fn oneios_data_push(p: *mut c_void, unit: u32, data: *const u8, len: usize);
     fn oneios_data_free(p: *mut c_void);
@@ -169,7 +174,29 @@ unsafe extern "C" fn nas_available(ctx: *mut c_void, available: bool) {
     }
 }
 
+// One worker-local owner per generation. Each guest pipe retains the owner
+// until its C reader has joined. NAS discovery never receives a PDN pointer.
+struct Pdn(NonNull<c_void>);
+impl Pdn {
+    fn open(config: &PdnConfig) -> Option<Rc<Self>> {
+        // SAFETY: create copies the C string and returns a new, uniquely owned session.
+        let raw = unsafe { br_pdn_create(config.scratch.as_ptr(), config.radio, config.enabled, config.slot.into()) };
+        NonNull::new(raw).map(|p| Rc::new(Self(p)))
+    }
+    fn configure(&self, config: &PdnConfig) {
+        // SAFETY: the worker holds the session owner throughout this call.
+        unsafe { br_pdn_configure(self.0.as_ptr(), config.radio, config.enabled, config.slot.into()) };
+    }
+}
+impl Drop for Pdn {
+    fn drop(&mut self) {
+        // SAFETY: no pipe can still have a reader borrowing this allocation.
+        unsafe { br_pdn_destroy(self.0.as_ptr()) };
+    }
+}
+
 struct Pipe {
+    _pdn: Option<Rc<Pdn>>,
     raw: NonNull<c_void>,
     context: Box<Context>,
 }
@@ -180,6 +207,7 @@ impl Pipe {
         kind: PipeKind,
         simulated: bool,
         native_guest: bool,
+        pdn: Option<&Rc<Pdn>>,
     ) -> Option<Self> {
         let ctx = Box::new(Context { startup: Mutex::new(None), shared: shared.clone(), generation, kind });
         // SAFETY: the context lives in the Pipe until after free joins the C readers.
@@ -189,7 +217,8 @@ impl Pipe {
             } else {
                 let interface = if let PipeKind::Guest(iface) = kind { iface } else { OB_BB_IF_QMUX1 };
                 let watch = native_guest.then_some(nas_available as unsafe extern "C" fn(*mut c_void, bool));
-                oneios_qmux_new(interface, simulated, native_guest, raw, calls, watch, ctx.pointer())
+                let owner = pdn.map_or(std::ptr::null_mut(), |session| session.0.as_ptr());
+                oneios_qmux_new(interface, simulated, native_guest, owner, raw, calls, watch, ctx.pointer())
             }
         };
         // The initial discovery callback can run before native reader creation fails.
@@ -197,7 +226,7 @@ impl Pipe {
             shared.nas.lock().unwrap_or_else(|e| e.into_inner()).update(kind, None);
             return None;
         };
-        Some(Self { raw, context: ctx })
+        Some(Self { raw, context: ctx, _pdn: pdn.cloned() })
     }
     fn push(&self, unit: u32, bytes: &[u8]) {
         // SAFETY: the live Pipe owns this pointer and calls its matching API on its worker.
@@ -228,6 +257,7 @@ impl Drop for Pipe {
 enum Event {
     Packet(u64, u16, Vec<u8>),
     NativePower(u64, bool),
+    NativeData(bool, u8),
     Wake,
 }
 pub struct Backend {
@@ -238,14 +268,23 @@ pub struct Backend {
 }
 impl Backend {
     pub fn start(simulated: bool, send: super::Callback) -> std::io::Result<Self> {
-        Self::start_with_policy(simulated, false, send)
+        Self::start_with_policy(simulated, false, None, send)
     }
 
     pub fn start_for_native_guest(simulated: bool, send: super::Callback) -> std::io::Result<Self> {
-        Self::start_with_policy(simulated, true, send)
+        Self::start_with_policy(simulated, true, None, send)
     }
 
-    fn start_with_policy(simulated: bool, native_guest: bool, send: super::Callback) -> std::io::Result<Self> {
+    pub fn start_with_pdn(config: PdnConfig, send: super::Callback) -> std::io::Result<Self> {
+        Self::start_with_policy(false, true, Some(config), send)
+    }
+
+    fn start_with_policy(
+        simulated: bool,
+        native_guest: bool,
+        mut config: Option<PdnConfig>,
+        send: super::Callback,
+    ) -> std::io::Result<Self> {
         let (queue, recv) = mpsc::sync_channel::<Event>(128);
         let shared = Arc::new(Shared {
             nas: Mutex::new(Nas::default()),
@@ -258,6 +297,7 @@ impl Backend {
         let state = shared.clone();
         let worker = thread::Builder::new().name("cellular-bridge".into()).spawn(move || {
             let mut generation = 0;
+            let mut pdn = config.as_ref().and_then(Pdn::open);
             let mut slots: [Option<Pipe>; 2] = [None, None];
             let mut watcher = None;
             let mut bootstrap_due = false;
@@ -295,16 +335,38 @@ impl Backend {
                     bootstrap_due = false;
                     reported_up = false;
                     ip = None;
+                    drop(pdn.take());
+                    pdn = config.as_ref().and_then(Pdn::open);
                     update_audio(None);
                     generation = current;
                 }
                 let mut reply = None;
-                if let Ok(Event::NativePower(epoch, on)) = message {
+                if let Ok(Event::NativeData(enabled, slot)) = message {
+                    if let Some(c) = config.as_mut() {
+                        c.enabled = enabled;
+                        c.slot = slot;
+                        if let Some(p) = &pdn {
+                            p.configure(c);
+                        }
+                        if !enabled {
+                            ip = None;
+                        }
+                    }
+                } else if let Ok(Event::NativePower(epoch, on)) = message {
                     if epoch != generation {
                         continue;
                     }
+                    if let Some(c) = config.as_mut() {
+                        c.radio = on;
+                        if let Some(p) = &pdn {
+                            p.configure(c);
+                        }
+                        if !on {
+                            ip = None;
+                        }
+                    }
                     if on && watcher.is_none() {
-                        watcher = Pipe::open(&state, generation, PipeKind::Discovery, simulated, true);
+                        watcher = Pipe::open(&state, generation, PipeKind::Discovery, simulated, true, None);
                         bootstrap_due = watcher.is_some();
                     } else if !on {
                         watcher = None;
@@ -319,9 +381,15 @@ impl Backend {
                         Some(Request::LinkState) => reply = Some(slots.iter().any(Option::is_some)),
                         Some(Request::Open(interface)) => {
                             let slot = &mut slots[(interface - OB_BB_IF_QMUX1) as usize];
-                            if slot.is_none() {
-                                *slot =
-                                    Pipe::open(&state, generation, PipeKind::Guest(interface), simulated, native_guest);
+                            if slot.is_none() && (config.is_none() || pdn.is_some()) {
+                                *slot = Pipe::open(
+                                    &state,
+                                    generation,
+                                    PipeKind::Guest(interface),
+                                    simulated,
+                                    native_guest,
+                                    pdn.as_ref(),
+                                );
                             }
                             reply = Some(slot.is_some());
                         }
@@ -335,9 +403,11 @@ impl Backend {
                                 slot.push(0, bytes);
                             }
                         }
-                        Some(Request::Packet { unit, ip: bytes }) if !simulated => {
+                        Some(Request::Packet { unit, ip: bytes })
+                            if !simulated && config.as_ref().is_none_or(|c| c.enabled && c.radio) =>
+                        {
                             if ip.is_none() {
-                                ip = Pipe::open(&state, generation, PipeKind::Packets, false, native_guest);
+                                ip = Pipe::open(&state, generation, PipeKind::Packets, false, native_guest, None);
                             }
                             if let Some(pipe) = &ip {
                                 pipe.push(unit, bytes);
@@ -357,7 +427,7 @@ impl Backend {
                             // discovery without retrying a failed request in a loop.
                             xh_core::loge!("baseband: QMUX startup incomplete, restarting NAS discovery only");
                             drop(watcher.take());
-                            watcher = Pipe::open(&state, generation, PipeKind::Discovery, simulated, true);
+                            watcher = Pipe::open(&state, generation, PipeKind::Discovery, simulated, true, None);
                         }
                     }
                     let up = state.nas.lock().unwrap_or_else(|e| e.into_inner()).up();
@@ -389,6 +459,12 @@ impl Backend {
         self.native_guest
             && !self.shared.stopping.load(Ordering::Acquire)
             && self.queue.try_send(Event::NativePower(generation, on)).is_ok()
+    }
+    pub fn try_set_native_data(&self, enabled: bool, slot: u8) -> bool {
+        self.native_guest
+            && slot <= 2
+            && !self.shared.stopping.load(Ordering::Acquire)
+            && self.queue.try_send(Event::NativeData(enabled, slot)).is_ok()
     }
     pub fn push(&self, kind: u16, bytes: &[u8]) {
         let _ = self.try_push(kind, bytes);

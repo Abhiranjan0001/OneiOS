@@ -7,6 +7,7 @@
 
 mod board;
 mod bridges;
+pub(crate) use bridges::native_cellular_host;
 mod host;
 mod keystore;
 mod memory;

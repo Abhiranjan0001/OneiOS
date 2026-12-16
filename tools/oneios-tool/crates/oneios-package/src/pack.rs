@@ -20,15 +20,15 @@
 //! file's SHA-256, says no kernelcache kexts were added and lists no source whose licence forbids redistribution.
 //! A kernel collection (MH_FILESET) is refused with or without a record: it holds Apple's kexts and belongs to the
 //! image set.
-//! The other exception is the guest's own code under lib/guest/ (runtime/package.sh's METAL_DIR and CAMERA_DIR): our
-//! iOS plug-ins and a single named DNS service, built from source against the SDK's stubs.
-//! Each Mach-O must be a thin arm64 library or bundle (or the recorded arm64e idroid-dns executable),
+//! The other exception is the guest's own code under lib/guest/, built from source against the SDK's stubs.
+//! Each hosted plug-in (METAL_DIR and CAMERA_DIR) must be a thin arm64 library or bundle (or the recorded arm64e Tab S9 services),
 //! signed ad hoc for iOS with an identifier that is not com.apple.* (Apple's own code is never ad hoc signed), and a
 //! file of NAME.bundle must have the CDHash that NAME.build.json beside the bundle lists for it. The Metal bundle
 //! (lib/guest/NativeAdrenoMetal.bundle) goes whole, with its oneios-target and a record of the same target; the
 //! capture plug-in (lib/guest/camera/H9ISP.mediacapture) only with it. Another iOS build of the device (24A446 beside the
 //! default 24B156) has the same three in lib/guest/<build>/ (runtime/package.sh's METAL_MORE_DIRS), the folder named after
-//! its bundle's build, and only beside the default's.
+//! its bundle's build, and only beside the default's. The native 24B156 helpers have a separate, closed list of
+//! paths, Mach-O types and signing identities. Only the OneiOS GPS bridge uses an Apple service identifier.
 //!
 //! Every rule of the script is here in the script's order, with its message (`package: refused: ...`, status 3).
 //! Where the script ended with a traceback instead (a Mach-O magic with no header behind it, a record that is no
@@ -267,6 +267,139 @@ const TAB_S9_DNS: &str = "lib/guest/TabS9Services.bundle/idroid-dns";
 const TAB_S9_CAMERA: &str = "lib/guest/TabS9Services.bundle/ISP.mediacapture";
 const TAB_S9_AUDIO: &str = "lib/guest/TabS9Services.bundle/iDroidAudio.driver/iDroidAudio";
 const TAB_S9_PLIST: &str = "lib/guest/TabS9Services.bundle/iDroidAudio.driver/Info.plist";
+
+/// The V54 takeover guest is separate from the hosted Metal/camera slots.
+pub const IKERNEL_GUEST: &str = "lib/guest/ikernel/24B156";
+/// New native builds include the Ultra layout helper. Earlier kits can omit it.
+pub const IKERNEL_ISLAND: &str = "usr/local/lib/liboneios-ultra-island.dylib";
+/// The runtime importers accept '-' but not '@'. Only the two UIKit icon names
+/// change between the installed bundle and the transport paths below.
+pub const IKERNEL_APP: &str = "Applications/OneiOS.app";
+const APP_CODE: &str = "Applications/OneiOS.app/OneiOS";
+const APP_INFO: &str = "Applications/OneiOS.app/Info.plist";
+const ICON_2X: &str = "Applications/OneiOS.app/AppIcon60x60-2x.png";
+const ICON_3X: &str = "Applications/OneiOS.app/AppIcon60x60-3x.png";
+pub const IKERNEL_APP_FILES: [(&str, u32); 4] =
+    [(APP_CODE, 0o755), (APP_INFO, 0o644), (ICON_2X, 0o644), (ICON_3X, 0o644)];
+
+pub fn ikernel_guest_destination(relative: &str) -> &str {
+    match relative {
+        ICON_2X => "Applications/OneiOS.app/AppIcon60x60@2x.png",
+        ICON_3X => "Applications/OneiOS.app/AppIcon60x60@3x.png",
+        _ => relative,
+    }
+}
+
+const IKERNEL_AUDIO_PLIST: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist";
+const IKERNEL_CODE: [(&str, u32, &str); 4] = [
+    ("Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio", MH_BUNDLE, "dev.idroid.audio"),
+    ("System/Library/MediaCapture/ISP.mediacapture", MH_DYLIB, "ISP.mediacapture"),
+    ("usr/libexec/idroid-dns", MH_EXECUTE, "idroid-dns"),
+    ("usr/libexec/ikernel-gpsd", MH_EXECUTE, "com.apple.gpsd"),
+];
+
+pub fn ikernel_guest_files() -> impl Iterator<Item = (&'static str, u32)> {
+    IKERNEL_CODE.into_iter().map(|(path, _, _)| (path, 0o755)).chain([(IKERNEL_AUDIO_PLIST, 0o644)])
+}
+
+/// Include optional code unless it is absent. Broken links and unreadable entries must fail validation.
+pub fn ikernel_guest_files_in(dir: &Path) -> impl Iterator<Item = (&'static str, u32)> {
+    let present = |name| !dir.join(name).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    ikernel_guest_files()
+        .chain(present(IKERNEL_ISLAND).then_some((IKERNEL_ISLAND, 0o755)))
+        .chain(present(IKERNEL_APP).then_some(IKERNEL_APP_FILES).into_iter().flatten())
+}
+
+/// Check the whole set before copying a prebuilt guest and again before writing the manifest.
+pub fn check_ikernel_guest(dir: &Path) -> Result<()> {
+    check_guest_layout(dir, std::convert::identity)
+}
+
+/// Source builds and the install transaction use the final iOS icon names.
+pub fn check_ikernel_guest_destination(dir: &Path) -> Result<()> {
+    check_guest_layout(dir, ikernel_guest_destination)
+}
+
+fn check_guest_layout(dir: &Path, name: fn(&'static str) -> &'static str) -> Result<()> {
+    for (member, _) in ikernel_guest_files_in(dir) {
+        let relative = name(member);
+        let path = dir.join(relative);
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return refused(format!("{}: missing or invalid iKernel guest file", path.display()));
+        }
+        if relative == IKERNEL_ISLAND {
+            own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.UltraIsland")))?;
+        } else if relative == APP_CODE {
+            for parent in ["Applications", IKERNEL_APP] {
+                if !dir.join(parent).symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    return refused(format!("{parent}: expected a real directory"));
+                }
+            }
+            own_guest_code(dir, relative, Some((MH_EXECUTE, "org.oneios.ControlCenter")))?;
+        } else if relative == APP_INFO {
+            check_app_info(&path)?;
+        } else if matches!(member, ICON_2X | ICON_3X) {
+            check_app_icon(&path, if member == ICON_2X { 120 } else { 180 })?;
+        }
+    }
+    for (relative, kind, id) in IKERNEL_CODE {
+        own_guest_code(dir, relative, Some((kind, id)))?;
+    }
+    let path = dir.join(IKERNEL_AUDIO_PLIST);
+    if let Some(kind) = content_kind(&path)? {
+        return refused(format!("{}: {kind}", path.display()));
+    }
+    let plist = oneios_tweaks::plist::loads(&io(std::fs::read(&path), &path)?)
+        .map_err(|e| Stop::Refused(format!("{}: invalid audio driver plist ({e})", path.display())))?;
+    let field = |key| plist.get(key).and_then(oneios_tweaks::plist::P::as_str);
+    if field("CFBundleIdentifier") != Some("dev.idroid.audio") || field("CFBundleExecutable") != Some("iDroidAudio") {
+        return refused(format!("{}: wrong audio driver identity", path.display()));
+    }
+    Ok(())
+}
+
+fn check_app_info(path: &Path) -> Result<()> {
+    use oneios_tweaks::plist::{loads, P};
+    if let Some(kind) = content_kind(path)? {
+        return refused(format!("{}: {kind}", path.display()));
+    }
+    let plist = loads(&io(std::fs::read(path), path)?)
+        .map_err(|e| Stop::Refused(format!("{}: invalid OneiOS plist ({e})", path.display())))?;
+    let field = |key| plist.get(key).and_then(P::as_str);
+    let icons = matches!(plist.get("CFBundleIconFiles"), Some(P::Array(names)) if names.len() == 2
+        && ["AppIcon60x60@2x.png", "AppIcon60x60@3x.png"].iter().all(|icon| names.iter().any(|n| n.as_str() == Some(*icon))));
+    if field("CFBundleIdentifier") != Some("org.oneios.ControlCenter")
+        || field("CFBundleExecutable") != Some("OneiOS")
+        || field("CFBundlePackageType") != Some("APPL")
+        || !icons
+    {
+        return refused(format!("{}: wrong OneiOS app identity or icons", path.display()));
+    }
+    Ok(())
+}
+
+fn check_app_icon(path: &Path, size: u32) -> Result<()> {
+    if let Some(kind) = content_kind(path)? {
+        return refused(format!("{}: {kind}", path.display()));
+    }
+    // render_oneios_icon_png emits a single RGB IDAT chunk. Its payload starts
+    // at byte 41 and is followed by a 4-byte CRC and a 12-byte IEND.
+    let mut png = Vec::new();
+    io(io(File::open(path), path)?.take(128 * 1024 + 1).read_to_end(&mut png), path)?;
+    if png.len() > 128 * 1024
+        || png.len() <= 57
+        || !png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+        || png.get(16..20) != Some(&size.to_be_bytes())
+        || png.get(20..24) != Some(&size.to_be_bytes())
+        || png[24..29] != [8, 2, 0, 0, 0]
+        || png[33..37] != ((png.len() - 57) as u32).to_be_bytes()
+        || png.get(37..41) != Some(b"IDAT")
+        || !png.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82")
+    {
+        return refused(format!("{}: expected a {size}x{size} OneiOS PNG", path.display()));
+    }
+    Ok(())
+}
 /// What runtime/package.sh places there, and what the phone's `serve make-image` takes (runtime.json "metal", "camera").
 pub const METAL_BUNDLE: &str = "lib/guest/NativeAdrenoMetal.bundle";
 pub const METAL_RECORD: &str = "lib/guest/NativeAdrenoMetal.build.json";
@@ -300,10 +433,9 @@ fn load_record(stage: &Path, relative: &str, of: &str) -> Result<Value> {
     }
 }
 
-/// A Mach-O under lib/guest/ is taken only as our own iOS plug-in: a thin 64-bit arm64 library or bundle (never an
-/// arbitrary executable, a kext or a kernel collection), signed ad hoc for iOS with an identifier that is not Apple's (Apple's
-/// own code is never ad hoc signed), and, inside a bundle, with the CDHash its build record lists for it.
-fn own_guest_code(stage: &Path, relative: &str) -> Result<oneios_tweaks::macho::Slice> {
+/// Hosted plug-ins must be libraries or bundles. Native paths must match the exact arm64e binary
+/// registered for each path. Both require a thin build signed ad hoc for iOS.
+fn own_guest_code(stage: &Path, relative: &str, native: Option<(u32, &str)>) -> Result<oneios_tweaks::macho::Slice> {
     let path = stage.join(relative);
     let data = io(std::fs::read(&path), &path)?;
     if data.get(..4) != Some(&[0xcf, 0xfa, 0xed, 0xfe]) {
@@ -319,17 +451,17 @@ fn own_guest_code(stage: &Path, relative: &str) -> Result<oneios_tweaks::macho::
             "{relative}: a kernel collection (MH_FILESET) holds Apple's kexts; it belongs to the image set"
         ));
     }
-    let service = match relative {
+    let native = native.or_else(|| match relative {
         TAB_S9_CAMERA => Some((MH_DYLIB, "ISP.mediacapture")),
         TAB_S9_DNS => Some((MH_EXECUTE, "idroid-dns")),
         TAB_S9_AUDIO => Some((MH_BUNDLE, "dev.idroid.audio")),
         _ => None,
-    };
-    let allowed_type = match service {
-        Some((kind, _)) => filetype == kind,
-        None => matches!(filetype, MH_DYLIB | MH_BUNDLE),
-    };
-    if cputype != 0x0100_000c || !allowed_type {
+    });
+    if let Some((kind, _)) = native {
+        if filetype != kind {
+            return refused(format!("{relative}: expected iKernel Mach-O filetype {kind}, got {filetype}"));
+        }
+    } else if cputype != 0x0100_000c || !(filetype == MH_DYLIB || filetype == MH_BUNDLE) {
         return refused(format!(
             "{relative}: a Mach-O under {GUEST} that is not an arm64 library or bundle (filetype {filetype})"
         ));
@@ -347,7 +479,21 @@ fn own_guest_code(stage: &Path, relative: &str) -> Result<oneios_tweaks::macho::
             slice.identifier
         ));
     }
-    if slice.identifier.starts_with("com.apple.") || slice.identifier.is_empty() {
+    if let Some((_, id)) = native {
+        if slice.arch != "arm64e" || slice.identifier != id {
+            return refused(format!("{relative}: expected an arm64e iKernel helper signed as '{id}'"));
+        }
+        // The GPS bridge serves the stock Mach service. Distinguish our implementation from the
+        // stock daemon, and reject the old DNS listener that conflicts with mDNSResponder.
+        let marker = match id {
+            "com.apple.gpsd" => Some("com.apple.gpsd.ikernel"),
+            "idroid-dns" => Some("dev.idroid.dns.udp.oneios.v1"),
+            _ => None,
+        };
+        if marker.is_some_and(|s| !data.windows(s.len()).any(|w| w == s.as_bytes())) {
+            return refused(format!("{relative}: missing OneiOS service marker"));
+        }
+    } else if slice.identifier.starts_with("com.apple.") || slice.identifier.is_empty() {
         return refused(format!("{relative}: signed as {}, not as our own code", repr_str(&slice.identifier)));
     }
     if slice.platform.as_deref() != Some("ios") {
@@ -492,7 +638,7 @@ fn a56_entry(stage: &Path, guest: &[(String, oneios_tweaks::macho::Slice)]) -> R
 }
 
 /// The folders of lib/guest/ that hold another target's plug-ins (`lib/guest/<build>/`, runtime/package.sh's
-/// METAL_MORE_DIRS), sorted: every folder of lib/guest/ but camera/ and the default's bundle.
+/// METAL_MORE_DIRS), sorted. Native helpers occupy their own reserved folder.
 fn more_guest_folders(stage: &Path) -> Result<Vec<String>> {
     let dir = stage.join(GUEST);
     let mut out = Vec::new();
@@ -500,7 +646,10 @@ fn more_guest_folders(stage: &Path) -> Result<Vec<String>> {
         for entry in entries {
             let entry = io(entry, &dir)?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if io(entry.file_type(), &entry.path())?.is_dir() && name != "camera" && !name.ends_with(".bundle") {
+            if io(entry.file_type(), &entry.path())?.is_dir()
+                && !matches!(name.as_str(), "camera" | "ikernel")
+                && !name.ends_with(".bundle")
+            {
                 out.push(name);
             }
         }
@@ -689,8 +838,18 @@ fn checked(stage: &Path) -> Result<Checked> {
     let mut kernel: Option<Value> = None;
     let mut kernels: Vec<Value> = Vec::new();
     let mut guest = Vec::new();
+    let mut native = false;
     for relative in files_of(stage)? {
         let path = stage.join(&relative);
+        if relative.starts_with("lib/guest/ikernel/") {
+            if !ikernel_guest_files_in(&stage.join(IKERNEL_GUEST))
+                .any(|(name, _)| relative == format!("{IKERNEL_GUEST}/{name}"))
+            {
+                return refused(format!("{relative}: unexpected iKernel guest file"));
+            }
+            native = true;
+            continue;
+        }
         let name = relative.rsplit('/').next().unwrap_or(&relative).to_lowercase();
         if relative.starts_with("lib/guest/TabS9Services.bundle/")
             && !matches!(relative.as_str(), TAB_S9_DNS | TAB_S9_AUDIO | TAB_S9_PLIST | TAB_S9_CAMERA)
@@ -699,7 +858,7 @@ fn checked(stage: &Path) -> Result<Checked> {
         }
         match content_kind(&path)? {
             Some("Mach-O") if relative.starts_with(GUEST) => {
-                let slice = own_guest_code(stage, &relative)?;
+                let slice = own_guest_code(stage, &relative, None)?;
                 guest.push((relative, slice));
                 continue;
             }
@@ -752,6 +911,9 @@ fn checked(stage: &Path) -> Result<Checked> {
         {
             return refused("incomplete Tab S9 audio and DNS service bundle".to_string());
         }
+    }
+    if native {
+        check_ikernel_guest(&stage.join(IKERNEL_GUEST))?;
     }
     let (metal, camera, metals, cameras) = guest_entries(stage, &guest)?;
     let metal_a56 = a56_entry(stage, &guest)?;

@@ -10,6 +10,7 @@ clap.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 libc.workspace = true
+zeroize = "1"
 oneios-common.workspace = true
 oneios-conf.workspace = true
 # `phone identity`: the identity-* rules (runtime/switches identity.rs), the ones xnuhost checks with
@@ -26,5 +27,8 @@ flate2 = { version = "1", features = ["zlib-rs"] }
 apk-info-zip = "1.1"
 oneios-log.workspace = true
 oneios-fwprep = { path = "../oneios-fwprep" }
+oneios-image.workspace = true
+oneios-package.workspace = true
 oneios-tweaks.workspace = true
 regex = "1"
+tar = { version = "0.4", default-features = false }

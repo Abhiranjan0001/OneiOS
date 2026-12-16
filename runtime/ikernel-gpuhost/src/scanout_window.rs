@@ -25,7 +25,7 @@ use crate::ndk::{
     AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY, AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT,
     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
 };
-use crate::scanout::{self, Image, Layout, Scanout};
+use crate::scanout::{self, Layout, Scanout};
 
 /// READY carries the nominal mode rate. A missing rate is left unset for the Reims default.
 pub(crate) fn ready_refresh_mhz(scanout: &Scanout) -> u32 {
@@ -46,10 +46,16 @@ pub(crate) fn gralloc_modifier(usage: u64, confirmed_ubwc: Option<bool>, request
 }
 
 /// Qualcomm gralloc disables UBWC on buffers requested with CPU access. The host never maps these buffers.
-pub(crate) fn scanout_usage(usage: u64, request: Option<u64>) -> u64 {
+pub(crate) fn scanout_usage(usage: u64, format: u32, request: Option<u64>) -> u64 {
     if request == Some(scanout::DRM_FORMAT_MOD_LINEAR) {
         const CPU_READ_RARELY: u64 = 2;
         (usage & !scanout::USAGE_QCOM_UBWC) | CPU_READ_RARELY
+    } else if request == Some(scanout::DRM_FORMAT_MOD_QCOM_COMPRESSED)
+        && format == AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM
+        && usage & 0xff == 0
+    {
+        // The two low nibbles are AHB CPU read and write access masks.
+        usage | scanout::USAGE_QCOM_UBWC
     } else {
         usage
     }
@@ -229,7 +235,7 @@ impl SlotAllocator for GrallocAllocator {
             height,
             layers: 1,
             format,
-            usage: scanout_usage(usage | DEFAULT_USAGE, modifier_override),
+            usage: scanout_usage(usage | DEFAULT_USAGE, format, modifier_override),
             stride: 0,
             rfu0: 0,
             rfu1: 0,
@@ -237,6 +243,9 @@ impl SlotAllocator for GrallocAllocator {
         let mut ahb: *mut AHardwareBuffer = std::ptr::null_mut();
         let rc = unsafe { allocate(&req, &mut ahb) };
         if rc != 0 || ahb.is_null() {
+            if req.usage & scanout::USAGE_QCOM_UBWC != 0 {
+                return self.alloc_slot(width, height, format, usage, Some(scanout::DRM_FORMAT_MOD_LINEAR));
+            }
             return Err(format!(
                 "AHardwareBuffer_allocate({width}x{height} fmt {format} usage {:#x}) failed ({rc})",
                 req.usage
@@ -262,7 +271,7 @@ impl SlotAllocator for GrallocAllocator {
         if id == 0 {
             id = anwb as usize as u64;
         }
-        let Some(modifier) = gralloc_modifier(desc.usage, handle_ubwc, modifier_override) else {
+        let Some(modifier) = gralloc_modifier(req.usage | desc.usage, handle_ubwc, modifier_override) else {
             unsafe { release(ahb) };
             if modifier_override != Some(scanout::DRM_FORMAT_MOD_LINEAR) {
                 return self.alloc_slot(width, height, format, usage, Some(scanout::DRM_FORMAT_MOD_LINEAR));
@@ -431,19 +440,20 @@ impl ScanoutWindowInner {
         } else if fence >= 0 {
             unsafe { libc::close(fence) };
         }
-        self.slot_free.notify_all();
+        // A return makes exactly one slot available. Closing still wakes everyone.
+        self.slot_free.notify_one();
     }
 }
 
-struct WindowSlotImage {
+pub(crate) struct WindowSlotImage {
     inner: *mut ScanoutWindowInner,
     idx: usize,
 }
 
 unsafe impl Send for WindowSlotImage {}
 
-impl Image for WindowSlotImage {
-    fn release(self: Box<Self>, fence: RawFd) {
+impl WindowSlotImage {
+    pub(crate) fn release(self, fence: RawFd) {
         let inner = self.inner;
         let idx = self.idx;
         unsafe {
@@ -866,7 +876,7 @@ unsafe extern "C" fn anw_queue_buffer(w: *mut RawANativeWindow, buffer: *mut c_v
     let swap_ns = inner.last_swap_ns.swap(0, Ordering::AcqRel);
     let inner_ptr = w as *mut ScanoutWindowInner;
     ScanoutWindowInner::inc_ref_ptr(inner_ptr);
-    let token = Box::new(WindowSlotImage { inner: inner_ptr, idx });
+    let token = scanout::ImageToken::Direct(WindowSlotImage { inner: inner_ptr, idx });
     if !inner.queued_once.swap(true, Ordering::AcqRel) {
         (inner.say)(&format!(
             "the scanout: first frame queued directly from Vulkan ({}x{} stride {} modifier {:#018x})",
@@ -875,7 +885,7 @@ unsafe extern "C" fn anw_queue_buffer(w: *mut RawANativeWindow, buffer: *mut c_v
     }
     inner.next_frame_id.fetch_add(1, Ordering::Relaxed);
     let transfer = if layout.fourcc == scanout::AB30 { DRAW_TRANSFER.replace(0) } else { 0 };
-    let _ = inner.scanout.present_rgb(&layout, dmabuf, acquire, token, swap_ns, transfer);
+    let _ = inner.scanout.present_token(&layout, dmabuf, acquire, token, swap_ns, transfer);
     0
 }
 
@@ -981,8 +991,12 @@ mod tests {
         assert_eq!(gralloc_modifier(DEFAULT_USAGE, Some(false), Some(ubwc)), Some(linear));
         assert_eq!(gralloc_modifier(DEFAULT_USAGE | scanout::USAGE_QCOM_UBWC, None, Some(ubwc)), None);
         assert_eq!(gralloc_modifier(DEFAULT_USAGE, Some(true), Some(linear)), None);
-        assert_eq!(scanout_usage(DEFAULT_USAGE | scanout::USAGE_QCOM_UBWC, Some(linear)), DEFAULT_USAGE | 2);
-        assert_eq!(scanout_usage(DEFAULT_USAGE, None), DEFAULT_USAGE);
+        let rgba = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+        assert_eq!(scanout_usage(DEFAULT_USAGE, rgba, Some(ubwc)), DEFAULT_USAGE | scanout::USAGE_QCOM_UBWC);
+        assert_eq!(scanout_usage(DEFAULT_USAGE | 2, rgba, Some(ubwc)), DEFAULT_USAGE | 2);
+        assert_eq!(scanout_usage(DEFAULT_USAGE, scanout::RGB10A2, Some(ubwc)), DEFAULT_USAGE);
+        assert_eq!(scanout_usage(DEFAULT_USAGE | scanout::USAGE_QCOM_UBWC, rgba, Some(linear)), DEFAULT_USAGE | 2);
+        assert_eq!(scanout_usage(DEFAULT_USAGE, rgba, None), DEFAULT_USAGE);
     }
 
     #[test]

@@ -7,7 +7,6 @@ MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-Ported unchanged from userland/metal/rt/patches/0031-schedule-after-vk-queue-submit.patch.
 
 Fire scheduled handlers and `wait_until_scheduled` strictly after `vkQueueSubmit2` succeeds
 
@@ -41,16 +40,17 @@ Fix:
 3. `tests/command.rs`:
    - Add `every_device_runs_scheduled_handlers_only_after_vk_queue_submit`.
 ---
- crates/metal2vulkan-runtime/src/command.rs    |  3 ++
- crates/metal2vulkan-runtime/src/submit.rs     | 51 ++++++++-----------
- .../metal2vulkan-runtime/src/tests/command.rs | 34 +++++++++++++
- 3 files changed, 59 insertions(+), 29 deletions(-)
+ .../crates/metal2vulkan-runtime/src/command.rs     |  3 ++
+ crates/metal2vulkan-runtime/src/submit.rs | 55 ++++++++++------------
+ .../metal2vulkan-runtime/src/tests/command.rs      | 35 ++++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs       |  1 +
+ 4 files changed, 63 insertions(+), 31 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 3a66218..6cf9445 100644
+index 2e27fadf423b7cf7a68cbb6d01ada952e39e976b..e161d0928774c6e4ab65968120dea8c67777822a 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -900,6 +900,9 @@ impl CommandBuffer {
+@@ -1153,6 +1153,9 @@ impl CommandBuffer {
      pub fn wait_until_scheduled(&self) -> Result<(), Error> {
          not_in_scheduled_handler()?;
          let own = self.on_completion_thread();
@@ -61,13 +61,13 @@ index 3a66218..6cf9445 100644
          while !(state.scheduled_ran
              || matches!(
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index eecc7c4..2173a34 100644
+index f5045d14121c52d89bcc90a6dbca0727f4ab5665..1a7023372ae97e83fd11d6f20bef98f036bcfc78 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
-@@ -2091,12 +2091,12 @@ impl WorkState {
+@@ -2492,12 +2492,12 @@ impl WorkState {
          }
      }
- 
+
 -    /// The first command buffer not yet scheduled of the FIFO at `index`, whose head waits for
 -    /// room, every wait of its met: scheduled now, as it would be in a group held, its scheduled
 -    /// handlers going to `joined`, and counted. One that presents a drawable (scheduled once
@@ -83,7 +83,7 @@ index eecc7c4..2173a34 100644
          let captured = &self.changes.captured;
          let fifo = &mut self.fifos[index];
          let Some(entry) = fifo.entries.iter_mut().find(|entry| entry.held.is_none()) else {
-@@ -2110,11 +2110,6 @@ impl WorkState {
+@@ -2511,11 +2511,6 @@ impl WorkState {
              fifo.send_through = fifo.send_through.max(entry.place);
              return;
          }
@@ -95,7 +95,7 @@ index eecc7c4..2173a34 100644
          self.holds += 1;
          entry.held = Some(self.holds);
          counters.held_for_room();
-@@ -2219,10 +2214,15 @@ impl WorkState {
+@@ -2620,10 +2615,15 @@ impl WorkState {
                  ..
              }) = fifo.entries.pop_front()
              {
@@ -115,7 +115,7 @@ index eecc7c4..2173a34 100644
                  }
                  fifo.behind_held(cb, pending, None, ended);
              }
-@@ -2365,20 +2365,12 @@ impl WorkState {
+@@ -2773,20 +2773,12 @@ impl WorkState {
          }
          let Some(Entry {
              cb,
@@ -137,7 +137,7 @@ index eecc7c4..2173a34 100644
          group.finished.push((cb, pending, None));
          group.parts_of.push(group.starts.len());
          group.partial = false;
-@@ -3469,15 +3461,16 @@ fn submit(core: &Core, value: u64, alone: Option<u64>, mut uploads: Vec<Upload>,
+@@ -4055,19 +4047,20 @@ fn submit(
      }
      match ok {
          Ok(()) => {
@@ -145,25 +145,31 @@ index eecc7c4..2173a34 100644
 -            // signals the consumer's semaphores has passed `vkQueueSubmit2`: a present made from
 -            // here, its own scheduled handlers' included, waits on a submitted signal. They run
 -            // before the completion thread learns of it below, so before its completed handlers.
+-            // One whose submission failed, or that was withdrawn from it, is not scheduled; its
+-            // scheduled handlers run as it retires.
 +            // Every non-error command buffer in the batch is scheduled strictly after
 +            // `vkQueueSubmit2` succeeds: scheduled handlers (including CoreAnimation's
 +            // IOSurface display-hold / RESOURCE_FLUSH and drawable presents) then observe the
 +            // submitted GPU work rather than the prior frame, and run before the completion
 +            // thread learns of the submission below (so always before completed handlers).
-             // One whose submission failed is not scheduled; its scheduled handlers run as it
-             // retires.
++            // One whose submission failed or was withdrawn is not scheduled; its scheduled handlers run as it
++            // retires.
              let now = times::host_time();
              for (cb, pending, error) in &mut finished {
+                 if error.is_none() && withdrawn.contains(&pending.seq) {
+                     *error = Some(CommandBufferError::OutOfMemory);
+                     core.counters.count(Metric::CommandBuffersOutOfMemory);
+                 }
 -                if error.is_none() && pending.gpu.presents() {
 +                if error.is_none() {
                      let scheduled = std::mem::take(&mut pending.handlers.scheduled);
                      cb.scheduled(now, !scheduled.is_empty());
                      if !scheduled.is_empty() {
 diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
-index 8cf997d..fefea6e 100644
+index a088ada4339be8011b6813e80ee77d965f3a135d..d39300567e0ac7d08768ec083dd671b988267cd3 100644
 --- a/crates/metal2vulkan-runtime/src/tests/command.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/command.rs
-@@ -5482,4 +5482,38 @@ pub(crate) mod on_device {
+@@ -5909,4 +5909,39 @@ pub(crate) mod on_device {
              drop((written, arena, device));
          });
      }
@@ -172,7 +178,7 @@ index 8cf997d..fefea6e 100644
 +    /// strictly after `vkQueueSubmit2` succeeds (never before submission or while held for room).
 +    #[test]
 +    fn every_device_runs_scheduled_handlers_only_after_vk_queue_submit() {
-+        each_device("command_scheduled_after_submit", |name, _, device| {
++        each_device(Label::CommandScheduledAfterSubmit, |name, _, device| {
 +            let mut arena = Arena::new(&device);
 +            let written = arena.buffer();
 +            let queue = queue(&device);
@@ -190,7 +196,8 @@ index 8cf997d..fefea6e 100644
 +            command_buffer
 +                .wait_until_scheduled()
 +                .expect("wait_until_scheduled");
-+            let observed = lock(&seen).expect("scheduled handler ran before wait_until_scheduled returned");
++            let observed =
++                lock(&seen).expect("scheduled handler ran before wait_until_scheduled returned");
 +            assert!(
 +                observed > before,
 +                "{name}: scheduled handler ran before vkQueueSubmit2 (submissions {observed} <= {before})"
@@ -202,6 +209,15 @@ index 8cf997d..fefea6e 100644
 +        });
 +    }
  }
--- 
-2.56.1
-
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index af942bd5d63c7197d9766639112c965dae4c79b4..5685861f8aee0a03aba64f656a892481530fe349 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -195,6 +195,7 @@ labels! {
+     CoherentTexels = "coherent_texels",
+     CoherentTexelsBetweenThreadgroups = "coherent_texels_between_threadgroups",
+     AdjacentPrivatePassBarriers = "adjacent_private_pass_barriers",
++    CommandScheduledAfterSubmit = "command_scheduled_after_submit",
+     CommandAbandon = "command_abandon",
+     CommandBurst = "command_burst",
+     CommandCalibration = "command_calibration",

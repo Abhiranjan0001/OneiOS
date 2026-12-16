@@ -117,6 +117,36 @@ fn receive_stream(requested: c_int, flow: usize) -> (Instant, Instant) {
 }
 
 #[test]
+fn udp_batch_send_reports_completed_prefix_and_lengths() {
+    let rx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    rx.set_nonblocking(true).unwrap();
+    let tx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    tx.connect(rx.local_addr().unwrap()).unwrap();
+    let fd = tx.as_raw_fd();
+    // SAFETY: three separate vectors and headers fit in the mapped guest page.
+    with_guest_page(0x9e0000, |page| unsafe {
+        let header = |i| page.cast::<DarwinMsghdrX>().add(i);
+        for i in 0..3 {
+            let iov = page.add(256).cast::<iovec>().add(i);
+            iov.write(iovec { iov_base: page.add(512).cast(), iov_len: i + 1 });
+            header(i).write(DarwinMsghdrX { header: DarwinMsghdr { iov, count: 1, ..zeroed() }, data_len: 99 });
+        }
+        page.add(512).write_bytes(7, 3);
+        (*header(2)).header.count = -1;
+        assert_eq!(guest(B_sendmsg_x, &[fd as u64, page as u64, 3, 0]), 2);
+        assert_eq!(((*header(0)).data_len, (*header(1)).data_len, (*header(2)).data_len), (1, 2, 99));
+        let mut bytes = [0; 4];
+        assert_eq!(rx.recv(&mut bytes).unwrap(), 1);
+        assert_eq!(rx.recv(&mut bytes).unwrap(), 2);
+        assert_eq!(&bytes[..2], &[7, 7]);
+        assert_eq!(rx.recv(&mut bytes).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(send_datagrams(fd, header(2) as u64, 1, 0), Sys::fail(d::EINVAL_));
+        assert_eq!(send_datagrams(fd, page as u64, 0, 0), Sys::fail(d::EINVAL_));
+        assert_eq!(send_datagrams(fd, vm::kGuestHi - 55, 1, 0), Sys::fail(d::EFAULT_));
+    });
+}
+
+#[test]
 fn udp_batch_lengths_truncation_and_packet_info() {
     let rx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     rx.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();

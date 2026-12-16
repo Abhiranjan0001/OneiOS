@@ -12,6 +12,27 @@ owns the DRM device and flips the panel itself with atomic KMS. The scanout link
 dma-buf file descriptors, each with its layout and an acquire fence, so xnuhost imports each buffer once as a DRM
 framebuffer and flips it with `IN_FENCE_FD`. Nothing reads, writes or copies a pixel on the CPU on either side.
 
+### Reims and guest connections
+
+[Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817)
+adds an optional `scanout_written` callback for framebuffer dirty tracking. OneiOS leaves it unset.
+The KMS link still uses the presented surfaces and fences described below.
+
+Reims batches 48-byte `RGFX_CMD_BUFFER_CREATE` records with other lifecycle commands.
+The host checks each record's type, size and context before posting any part of the batch.
+A rejected batch blocks the next synchronous pipeline creation while the guest flushes
+pending work. The [wire test](tests/wire.rs) compares each lifecycle command's accepted
+batch size with the [Reims gate](https://github.com/steelbrain/reims-vgpu/blob/35ae0d81e4ed4563c852cbee201f7913cca32817/guest/kext/src/RgfxSubmitGate.hpp),
+including the zero size for commands that must be sent separately.
+
+A guest GPU socket has its own lifetime. The [disconnect watcher](https://github.com/tiann/iDroid/pull/1829)
+wakes blocked completion and shared-event waits when that guest exits. If epoll registration or the
+watcher fails, these waits resume 200 ms peer checks and honor any earlier guest deadline.
+The host still waits for the device to finish outstanding surface imports before reclaiming blocks.
+On a texture size cache miss the host uses [the direct Reims query](https://github.com/tiann/iDroid/pull/2124)
+when available. Missing symbols, API errors and malformed answers fall back to control ring 0.
+Neither change adds a packet to the scanout link.
+
 ## The buffers
 
 The GPU library (reims-vgpu) presents into a direct Android native window or its `AImageReader` fallback. The GPU
@@ -25,11 +46,12 @@ out of the buffer's native handle (its first fd) and sends it once.
 | fourcc | `DRM_FORMAT_ABGR8888` (`"AB24"`) for gralloc RGBA8 or `DRM_FORMAT_XBGR8888` (`"XB24"`) for RGBX8, or `DRM_FORMAT_ABGR2101010` (`"AB30"`) for negotiated direct-window RGB10A2. The receiver prefers the opaque XB24 alias of AB24 on the primary plane. |
 | stride | bytes per row (gralloc's stride in pixels x 4) |
 | offset | byte offset of the first pixel in the dma-buf (0 for Qualcomm's gralloc) |
-| modifier | `DRM_FORMAT_MOD_LINEAR` (`0`), or `DRM_FORMAT_MOD_QCOM_COMPRESSED` (`0x0500000000000001`, UBWC) when the buffer's gralloc usage has Qualcomm's UBWC allocation bit (`1 << 28`, `GRALLOC_USAGE_PRIVATE_ALLOC_UBWC`); `--scanout-modifier HEX` overrides it |
+| modifier | Direct window uses `DRM_FORMAT_MOD_QCOM_COMPRESSED` (`0x0500000000000001`) only on a confirmed Qualcomm UBWC handle. The request bit and `--scanout-modifier HEX` cannot prove compression. |
 
-The modifier choice for UBWC is unverified on the phone (no boot yet): it is what Qualcomm's gralloc and DRM
-drivers use, but it has not been seen on the S24 Ultra's panel. A wrong modifier shows a garbled picture, not an
-error; the receiver should log the modifier of each buffer it imports.
+For direct 8-bit RGBA slots without CPU access, a compression request adds
+`GRALLOC_USAGE_PRIVATE_ALLOC_UBWC` (bit 28). Allocation refusal or an unknown
+handle with this bit retries linear with CPU read access. A confirmed linear
+handle uses the linear modifier. The receiver tests non-linear KMS imports.
 
 Scanout uses the format and pitch reported by the allocated buffer. The negotiated direct window
 can carry SDR and HDR in one AB30 ring. The renderer supplies the final RGB transfer per frame.
@@ -142,8 +164,18 @@ The GPU host sends no `FRAME` before the first `READY` with `SHOWING`.
 The frame `seq` (and its `buffer`) is off the screen and may be drawn into again. Every `FRAME` gets exactly one
 `RELEASED`, shown or skipped. `flags` bit 0 (`RELEASE_FENCE`): exactly one descriptor is attached, a sync_file that
 signals when the display engine has stopped reading the buffer; the GPU host's next draw into the buffer waits for
-it on the GPU. `time_ns` is when the frame reached the glass (the flip event's or out fence's timestamp of the commit
-that showed it), 0 when it was never shown.
+it on the GPU. `time_ns` is the host's monotonic timestamp just after the frame's atomic KMS commit succeeded,
+or zero for a skipped frame. This measures software commit timing. Optical latency and GPU completion require
+separate measurements.
+
+The GPU host logs compact batches of successful commits while the panel is showing. In
+`the scanout: KMS us 1000000 +8333,8334` the first stamp is absolute in monotonic microseconds.
+Adding the deltas gives 1008333 and 1016667. A single stamp has no suffix. Batches are disjoint,
+so include the gap between consecutive batches. The link reader flushes after a second of commit
+time, at 128 stamps, on a panel transition or when the link closes. Allow for the replacing frame
+and one batch of continued activity after a measured transition. A partial final batch may still
+be pending if the display stops updating. Group by the embedded times, since a log line arrives
+after the individual commits.
 
 When a frame is released: a frame on the screen is released by the commit that replaces it. The receiver sends its
 `RELEASED` either with that replacing commit's `OUT_FENCE_PTR` fence attached, as soon as the replacing commit is

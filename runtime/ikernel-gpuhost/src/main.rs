@@ -5,6 +5,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fmt::Write as _;
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 
@@ -12,6 +13,14 @@ use gpuhost::display_out::DisplayOut;
 use gpuhost::host::{say, Host, HostConfig};
 use gpuhost::rvg;
 use gpuhost::scanout;
+
+#[cfg(any(target_os = "android", test))]
+mod pressure;
+
+/// Move the accepted socket into the job. If the OS refuses the thread, dropping the job closes the peer.
+fn gpu_peer_job(peer: OwnedFd, serve: impl FnOnce(OwnedFd) + Send) -> impl FnOnce() + Send {
+    move || serve(peer)
+}
 
 /// Before the host has started (its device made, `STARTED`), a SIGTERM ends it at once, as the signal's default action
 /// did; after it has started, SIGTERM quiesces `libreims_vgpu` so its pipeline cache is flushed before exiting.
@@ -599,11 +608,14 @@ fn main() {
         ),
     };
 
+    let diagnostic_display = display.as_ref().map(Arc::downgrade);
     let host = Host::new(cli.host, say);
     if !host.start(display, cli.surface_ram_mib << 20) {
         std::process::exit(1);
     }
     STARTED.store(true, Ordering::Release);
+    #[cfg(target_os = "android")]
+    pressure::start();
 
     let dump_host = Arc::clone(&host);
     let _ = std::thread::Builder::new().name("signal-dump".into()).spawn(move || {
@@ -614,12 +626,16 @@ fn main() {
                     threads::dump_all();
                 } else {
                     dump_host.dump();
+                    if let Some(display) = diagnostic_display.as_ref().and_then(|d| d.upgrade()) {
+                        display.compare_frames();
+                    }
                 }
             }
         }
     });
 
     say(&format!("listening on {}", cli.socket));
+    let mut spawn_failed = false;
     loop {
         let fd = unsafe { libc::accept4(listener, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
         if fd < 0 {
@@ -629,14 +645,53 @@ fn main() {
             say(&format!("accept: {}", std::io::Error::last_os_error()));
             std::process::exit(1);
         }
+        // SAFETY: accept4 returned a new descriptor owned by this loop. Host::serve takes ownership on success.
+        let peer = unsafe { OwnedFd::from_raw_fd(fd) };
         let conn_host = Arc::clone(&host);
-        let _ = std::thread::spawn(move || conn_host.serve(fd));
+        let job = gpu_peer_job(peer, move |peer| conn_host.serve(peer.into_raw_fd()));
+        match std::thread::Builder::new().spawn(job) {
+            Ok(_) => spawn_failed = false,
+            Err(err) => {
+                // No formatted heap allocation here: the failure can happen under severe memory pressure.
+                if !spawn_failed {
+                    eprintln!("gpu-host: rejected new connection: cannot start worker ({err})");
+                    spawn_failed = true;
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_peer_job_closes_socket_without_running() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let (mut client, peer) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        let job = gpu_peer_job(peer.into(), |_| panic!("refused worker ran"));
+        // Builder::spawn consumes and drops the job when thread creation fails.
+        drop(job);
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn accepted_peer_job_hands_socket_to_the_worker() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (mut client, peer) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        let job = gpu_peer_job(peer.into(), |peer| UnixStream::from(peer).write_all(b"ok").unwrap());
+        std::thread::Builder::new().spawn(job).unwrap().join().unwrap();
+        let mut buf = [0; 2];
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ok");
+    }
 
     #[test]
     fn staged_shim_and_hook_locations() {

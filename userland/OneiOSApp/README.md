@@ -10,6 +10,21 @@ Expand for Live Activities in both Punch Dot and Off. The UIKit app signals the
 The updated pair is host-tested only. Use the OneOS Android app to send a diagnostic bundle or
 share opted-in session history.
 
+The native release kit includes this UIKit build. The matching phone tool installs
+it during V54 preparation and restores the two icon filenames declared in the
+app's Info.plist. A first installation updates compatible saved Home Screen
+layouts. Later updates preserve the user's icon placement. The [runtime package
+checks](../../docs/releases.md) cover the executable, plist and both icons.
+Package and migration checks ran on the host. Launch from a packaged runtime
+still needs verification on the phone.
+
+The Linux build uses the UIScene lifecycle. `UIApplicationSceneManifest` declares
+`Default Configuration` for `UIWindowSceneSessionRoleApplication`. In `LinuxUIKit/main.m`,
+`OneiOSSceneDelegate` creates the window when the scene connects. This addresses the launch
+failure reported in `____UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption`.
+The app built and signed on Linux with `oneios-tool build ikernel guest --guest-parts oneios-app`.
+Launching it on iOS 27 still needs a phone test.
+
 Both guest app builds use the mint numeral mark on a dark background. The Linux build renders
 opaque 120 and 180 px icons in `build_ikernel_guest.rs`. The Xcode asset catalog holds the
 1024 px rendering of the same mark and lets iOS derive its appearance variants.
@@ -26,6 +41,7 @@ opaque 120 and 180 px icons in `build_ikernel_guest.rs`. The Xcode asset catalog
     - Opt-in **Import Saved Wi-Fi Networks** button with confirmation alert (iOS boots cleanly unassociated by default; sends `{"action":"import_wifi"}` over `/private/var/run/oneios/control.sock` with atomic fallback to `/private/var/run/oneios/import_wifi.request`).
     - **Send Attested Tracker Report** sheet launcher.
   - Return to Android (One UI) action card with confirmation alert, communicating over `/private/var/run/oneios/control.sock` with atomic fallback to `/private/var/run/oneios/return.request`.
+  - **Privacy Display (Galaxy S26 Ultra)** switches in the Linux UIKit companion's Overview: **Privacy Display** controls the panel mode and **Maximum Privacy** selects level 1 (maximum) versus level 0 (normal), reading live state from `telemetry.json` and atomically writing `privacy_display.request`; the host writes `/sys/class/lcd/panel/screen_mode` and replies with `privacy_display.response.json`. Both switches remain disabled until the matching reply, a write error or a five-second timeout. The Display footer reports errors. A request still waiting on disk is preserved.
 - **Unified iOS + Android Tracker Report & Attestation (`ReportSheetView.swift` & `TrackerReportService.swift`)**:
   - Accessible from both Overview and Logs & Debug.
   - Wire parity with Android OneOS `OneiosTrackerReport.kt` (`https://hackios.appaiproxy.com`): `POST /api/reports/challenge`, host attestation exchange via `control.sock` (`{"action":"attest",...}`) or `/private/var/run/oneios/attest.request` -> `/private/var/run/oneios/attest.response.json`, `POST /api/reports` with exact JSON keys and field length clipping (`2000` / `120`), and `GET /api/reports/{id}` status tracking with up to 12 persisted Report IDs in `UserDefaults`.
@@ -121,6 +137,8 @@ codesign --force --sign - \
 | `/private/var/run/oneios/attest.request` | App -> Host | Atomic JSON fallback request for `oneios-tool` tracker challenge PoW attestation. |
 | `/private/var/run/oneios/attest.response.json` | Host -> App | JSON attestation response (`{ metrics, attestation, fingerprint }`) paired with `attest.request`. |
 | `/private/var/run/oneios/import_wifi.request` | App -> Host | Atomic JSON fallback trigger for opt-in saved Wi-Fi network import. |
+| `/private/var/oneios/run/privacy_display.request` | App -> Host | Atomic JSON request (`action: privacy_display`, optional `enable: true/false`, optional `level: 0/1`, optional `request_id` string) for the S26 Ultra panel privacy mode and level. |
+| `/private/var/oneios/run/privacy_display.response.json` | Host -> App | Result of the last privacy request (`ok`, `enabled`, `mode`, `level`, `message`). Echoes the supplied `request_id` on success or rejection. |
 | `/private/var/mobile/Library/Preferences/com.oneios.island.plist` | App -> SpringBoard | XML plist storing Dynamic Island mode and geometry; triggers `notify_post("org.oneios.island.changed")`. |
 
 ## Liquid Glass & SDK Compatibility

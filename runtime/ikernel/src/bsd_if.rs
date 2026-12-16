@@ -11,6 +11,7 @@ use core::mem::{size_of, zeroed};
 use core::ptr::{addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::baseband::PdpAddress;
 use crate::bsd_sysctl::read_blob;
 use crate::commpage;
 use crate::darwin as d;
@@ -575,6 +576,40 @@ fn net_interfaces() -> NetInterfaces {
     interface_snapshot(false)
 }
 
+// Darwin puts the IPv4 sockaddr at offset 16 in both ifreq (delete) and in_aliasreq (add).
+// The latter carries the netmask after the destination address. Ignore other address families.
+fn pdp_update(cmd: u32, request: &[u8]) -> Option<(u32, Option<u32>)> {
+    let inet = |offset: usize| {
+        let sa = request.get(offset..offset + 16)?;
+        (sa[..2] == [16, 2]).then(|| u32::from_ne_bytes(sa[4..8].try_into().unwrap()))
+    };
+    let addr = inet(16)?;
+    if addr == 0 {
+        return None;
+    }
+    match cmd {
+        SIOCAIFADDR => Some((addr, Some(inet(48)?))),
+        SIOCDIFADDR => Some((addr, None)),
+        _ => None,
+    }
+}
+
+// Unit 0 is bound to mux 8. A host-selected rmnet or CLAT link can belong to a different SIM.
+// Construct the entire interface afresh to avoid inheriting that link's mask, MTU or gateway.
+const PDP_DEVICE: &[u8] = b"rmnet_data7";
+fn guest_pdp(addr: u32, mask: u32, primary_ip: u32, mtu: Option<u32>) -> NetIfInfo {
+    let mut info = NetIfInfo {
+        addr,
+        mask,
+        mtu: mtu.unwrap_or(1500),
+        mac: [0; 6],
+        has_default: primary_ip == addr,
+        ..NetIfInfo::default()
+    };
+    copy_linux_name(&mut info.linux_name, PDP_DEVICE);
+    info
+}
+
 // Only interface enumeration and address-specific ioctls need all aliases.
 // Normal route and data lookups keep their allocation-free address selection.
 fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
@@ -582,6 +617,7 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
     let dest = htonl(0xc0000201);
     let primary_ip = ipv4_source(dest);
     let hint = read_uplink_hint();
+    let pdp = crate::baseband::pdp_address();
 
     let mut primary_non_cell: Option<NetIfInfo> = None;
     let mut wifi_ipv6_ll: Option<([u8; 16], [u8; 16])> = None; // (linux_name, fe80:: addr)
@@ -678,6 +714,8 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
                         out.wifi = info;
                         wifi_found = true;
                     }
+                } else if pdp != PdpAddress::Host && is_cell_linux_name(name) {
+                    continue;
                 } else if is_cell_linux_name(name) && up {
                     let clat = name.starts_with(b"v4-");
                     let better = !cell_found || addr == primary_ip || (clat && !cell_is_clat);
@@ -762,8 +800,11 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
         out.wifi_meta = hint.wifi_meta;
     }
 
-    // Fill gateway & default-route status for Cellular (pdp_ip0).
-    if cell_found {
+    // network-v4 and uplink.state describe host-owned addresses only.
+    if let PdpAddress::Guest { addr, mask } = pdp {
+        out.cell = guest_pdp(addr, mask, primary_ip, read_sysfs_mtu(PDP_DEVICE));
+        cell_found = true;
+    } else if cell_found {
         if let Some((mask, gw, has_def)) = read_network_v4_entry(out.cell.addr) {
             if mask != 0 {
                 out.cell.mask = mask;
@@ -885,6 +926,14 @@ fn link_sockaddr(ifaces: &NetInterfaces, name: &[u8]) -> Option<[u8; 16]> {
 // Keep ifconf and the routing sysctls on the same roster and address encoders.
 // In particular awdl0 has a link address and scoped IPv6, never an IPv4 entry.
 fn encode_interfaces(ifaces: &NetInterfaces, format: InterfaceList) -> Vec<u8> {
+    encode_interfaces_with_baseband(ifaces, format, crate::baseband::is_available)
+}
+
+fn encode_interfaces_with_baseband(
+    ifaces: &NetInterfaces,
+    format: InterfaceList,
+    baseband_available: impl FnOnce() -> bool,
+) -> Vec<u8> {
     let info = ifaces.wifi;
     let cell = ifaces.cell;
     let en0_powered = matches!(format, InterfaceList::Route { en0_powered: true, .. });
@@ -1040,7 +1089,7 @@ fn encode_interfaces(ifaces: &NetInterfaces, format: InterfaceList) -> Vec<u8> {
         info.mask != u32::MAX,
         info.wifi_link_local(),
     );
-    if cell.addr != 0 || crate::baseband::is_available() {
+    if cell.addr != 0 || baseband_available() {
         append_if(
             IFINDEX_CELL as u16,
             b"pdp_ip0",
@@ -1975,8 +2024,8 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             };
             true
         }
-        // The host already owns protocol attachment, address assignment, ND6 flushes, and autoconfiguration.
-        // Acknowledge configd / IPConfiguration setup & teardown requests only for our known interfaces.
+        // Acknowledge host-owned setup and teardown. For the native S25 Ultra session only,
+        // retain the guest's own pdp_ip0 address even when the host link has no IPv4 address.
         SIOCSIFFLAGS
         | SIOCDIFADDR
         | SIOCAIFADDR
@@ -2000,6 +2049,11 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             let len = ((cmd >> 16) & 0x1fff) as usize;
             let mut request = [0u8; 288];
             *out = if len <= request.len() && copy_in(request.as_mut_ptr().cast(), arg, len) {
+                if cell && matches!(cmd, SIOCAIFADDR | SIOCDIFADDR) {
+                    if let Some((addr, mask)) = pdp_update(cmd, &request[..len]) {
+                        crate::baseband::update_pdp_address(addr, mask);
+                    }
+                }
                 Sys::ok(0)
             } else {
                 Sys::fail(d::EFAULT_)
@@ -2124,6 +2178,17 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
 mod tests {
     use super::*;
 
+    fn fixture_rt_iflist(
+        ifaces: &NetInterfaces,
+        en0_powered: bool,
+        af: c_int,
+        op: c_int,
+        idx_filter: c_int,
+    ) -> Vec<u8> {
+        let format = InterfaceList::Route { en0_powered, af, op, idx_filter };
+        encode_interfaces_with_baseband(ifaces, format, || false)
+    }
+
     #[test]
     fn socket_metadata_reuses_only_exact_live_matches_within_a_burst() {
         let samples = SocketInterfaces::new();
@@ -2167,7 +2232,7 @@ mod tests {
         for (op, hdr) in [(3, 136), (6, 184)] {
             let idx = IFINDEX_WIFI as c_int;
             for af in [0, 30] {
-                let list = encode_rt_iflist(&ifaces, true, af, op, idx);
+                let list = fixture_rt_iflist(&ifaces, true, af, op, idx);
                 let start = hdr + if af == 0 { 68 } else { 0 };
                 let mut entries = list[start..].chunks_exact(76);
                 assert_eq!(entries.len(), 4);
@@ -2181,18 +2246,18 @@ mod tests {
                     assert_eq!(&a[72..], &[0; 4]);
                 }
             }
-            assert_eq!(encode_rt_iflist(&ifaces, true, 2, op, idx).len(), hdr + 68);
-            assert!(encode_rt_iflist(&ifaces, true, 30, op, IFINDEX_AWDL as c_int).is_empty());
+            assert_eq!(fixture_rt_iflist(&ifaces, true, 2, op, idx).len(), hdr + 68);
+            assert!(fixture_rt_iflist(&ifaces, true, 30, op, IFINDEX_AWDL as c_int).is_empty());
         }
         ifaces.wifi.addr = 0;
-        assert_eq!(encode_rt_iflist(&ifaces, false, 30, 3, IFINDEX_WIFI as c_int).len(), 136);
+        assert_eq!(fixture_rt_iflist(&ifaces, false, 30, 3, IFINDEX_WIFI as c_int).len(), 136);
     }
 
     #[test]
     fn awdl_iflist_contains_ethernet_identity_and_only_scoped_ipv6() {
         let idx = IFINDEX_AWDL as c_int;
         let mut ifaces = NetInterfaces::default();
-        assert!(encode_rt_iflist(&ifaces, false, 0, 6, idx).is_empty());
+        assert!(fixture_rt_iflist(&ifaces, false, 0, 6, idx).is_empty());
         let link_local = "fe80::1".parse::<std::net::Ipv6Addr>().unwrap().octets();
         ifaces.awdl = Some(AwdlIfInfo {
             mac: [2, 3, 4, 5, 6, 7],
@@ -2200,7 +2265,7 @@ mod tests {
             flags: 0x8843,
             ipv6_ll: Some((link_local, MASK_IPV6_64)),
         });
-        let list = encode_rt_iflist(&ifaces, false, 0, 6, idx);
+        let list = fixture_rt_iflist(&ifaces, false, 0, 6, idx);
         assert_eq!(list.len(), 184 + 76);
         assert_eq!(list[3], 0x12); // RTM_IFINFO2
         assert_eq!(&list[12..14], &(IFINDEX_AWDL as u16).to_ne_bytes());
@@ -2208,15 +2273,49 @@ mod tests {
         assert_eq!(&list[168..179], b"awdl0\x02\x03\x04\x05\x06\x07");
         assert_eq!(list[184 + 3], 0x0c); // RTM_NEWADDR
         assert_eq!(&list[184 + 56..184 + 60], &[0xfe, 0x80, 0, 6]); // Embedded KAME scope.
-        assert_eq!(encode_rt_iflist(&ifaces, false, 2, 6, idx).len(), 184);
+        assert_eq!(fixture_rt_iflist(&ifaces, false, 2, 6, idx).len(), 184);
         assert!(encode_rt_dump_v4(&ifaces, 0, 1, 0).is_empty());
+    }
+
+    #[test]
+    fn route_cellular_availability_is_explicit() {
+        let mut ifaces = NetInterfaces::default();
+        let route = || InterfaceList::Route { en0_powered: false, af: 0, op: 3, idx_filter: IFINDEX_CELL as c_int };
+        assert!(encode_interfaces_with_baseband(&ifaces, route(), || false).is_empty());
+        assert_eq!(encode_interfaces_with_baseband(&ifaces, route(), || true).len(), 136);
+        ifaces.cell.addr = htonl(0xc0000201);
+        let numbered = encode_interfaces_with_baseband(&ifaces, route(), || {
+            panic!("numbered cellular interface must not query baseband")
+        });
+        assert_eq!(numbered.len(), 136 + 68);
+    }
+
+    #[test]
+    fn ifconf_cellular_availability_is_explicit() {
+        let mut ifaces = NetInterfaces::default();
+        let listing = |ifaces: &NetInterfaces, available| {
+            encode_interfaces_with_baseband(ifaces, InterfaceList::Ifconf { capacity: usize::MAX }, || available)
+        };
+        let absent = listing(&ifaces, false);
+        let present = listing(&ifaces, true);
+        assert!(!absent.windows(7).any(|name| name == b"pdp_ip0"));
+        assert!(present.windows(7).any(|name| name == b"pdp_ip0"));
+        assert_eq!(present.len(), absent.len() + 36);
+
+        ifaces.cell.addr = htonl(0xc0000202);
+        let numbered = encode_interfaces_with_baseband(&ifaces, InterfaceList::Ifconf { capacity: usize::MAX }, || {
+            panic!("numbered cellular interface must not query baseband")
+        });
+        assert!(numbered.windows(7).any(|name| name == b"pdp_ip0"));
     }
 
     #[test]
     fn ifconf_exposes_only_complete_awdl_records_for_the_live_tap() {
         let mut ifaces = NetInterfaces::default();
         ifaces.wifi.addr = htonl(0xc0000201);
-        let listing = |ifaces: &NetInterfaces, capacity| encode_interfaces(ifaces, InterfaceList::Ifconf { capacity });
+        let listing = |ifaces: &NetInterfaces, capacity| {
+            encode_interfaces_with_baseband(ifaces, InterfaceList::Ifconf { capacity }, || false)
+        };
         let before = listing(&ifaces, usize::MAX);
         assert!(!before.windows(5).any(|name| name == b"awdl0"));
         assert_eq!(link_sockaddr(&ifaces, b"awdl0"), None);
@@ -2232,7 +2331,7 @@ mod tests {
         ifaces.awdl = Some(tap);
         let full = listing(&ifaces, usize::MAX);
         assert_eq!(full.len(), unnumbered.len() + 44);
-        let route = encode_rt_iflist(&ifaces, true, 0, 3, IFINDEX_AWDL as c_int);
+        let route = fixture_rt_iflist(&ifaces, true, 0, 3, IFINDEX_AWDL as c_int);
         assert_eq!(full[before.len() + 16], 20);
         assert_eq!(&full[before.len() + 17..unnumbered.len()], &route[113..132]); // same AF_LINK payload
         assert_eq!(&full[unnumbered.len() + 16..], &route[136 + 48..]); // scoped sockaddr_in6
@@ -2350,6 +2449,39 @@ mod tests {
         assert_eq!(cell.cell_flags(), 0x8051);
         assert_eq!(NetIfInfo::default().cell_flags(), 0x8010);
         assert_eq!(IFM_IEEE80211_AUTO, 0x80);
+    }
+
+    #[test]
+    fn cellular_guest_add_and_delete_use_the_requested_ipv4_address() {
+        let addr = htonl(0x0a2a0005);
+        let mask = htonl(0xfffffffc);
+        let mut req = [0u8; 64];
+        req[..7].copy_from_slice(b"pdp_ip0");
+        put_sin(&mut req[16..], addr);
+        put_sin(&mut req[48..], mask);
+        assert_eq!(pdp_update(SIOCAIFADDR, &req), Some((addr, Some(mask))));
+        assert_eq!(pdp_update(SIOCAIFADDR, &req[..32]), None);
+        assert_eq!(pdp_update(SIOCDIFADDR, &req[..32]), Some((addr, None)));
+        req[17] = 30;
+        assert_eq!(pdp_update(SIOCDIFADDR, &req[..32]), None);
+        assert_eq!(pdp_update(SIOCAIFADDR, &req), None);
+        put_sin(&mut req[16..], 0);
+        assert_eq!(pdp_update(SIOCDIFADDR, &req[..32]), None);
+        assert_eq!(pdp_update(SIOCAIFADDR, &req), None);
+    }
+
+    #[test]
+    fn guest_pdp_unit_zero_has_its_own_link_and_no_foreign_route() {
+        let addr = htonl(0x0a2a0005);
+        let mask = htonl(0xfffffffc);
+        let info = guest_pdp(addr, mask, htonl(0x0a000001), None);
+        assert_eq!(crate::global::cbuf(&info.linux_name).to_bytes(), b"rmnet_data7");
+        assert_eq!((info.addr, info.mask, info.gateway, info.mtu), (addr, mask, 0, 1500));
+        assert_eq!(info.cell_flags(), 0x8051);
+        assert!(!info.has_default);
+        let primary = guest_pdp(addr, mask, addr, Some(1420));
+        assert!(primary.has_default);
+        assert_eq!(primary.mtu, 1420);
     }
 
     #[test]

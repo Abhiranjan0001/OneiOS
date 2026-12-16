@@ -521,6 +521,17 @@ fn send_queue_wakeup(port: u32) -> bool {
 // cause init to power off the modem before it starts the new manager.
 const MANAGER_STOPPED: u64 = 3;
 
+/// How the session maps pdp_ip0. A disabled data link must not fall back to a different SIM's rmnet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PdpAddress {
+    Host,
+    Disabled,
+    Guest { addr: u32, mask: u32 },
+}
+
+// A zero address cannot be added. Reserve one such pair for data-off, distinct from host discovery (0).
+const PDP_DISABLED: u64 = 1 << 32;
+
 #[repr(C)]
 struct SharedState {
     lock: shm::Lock,
@@ -539,6 +550,11 @@ struct SharedState {
     data_enabled: AtomicU32,
     /// Counters mirroring `oneios_baseband_counts[6]`: calls, tx_bytes, tx_frames, rx_frames, rx_bytes, dropped.
     counts: [AtomicU64; 6],
+    // Internal pre-fork state, never serialized onto OBB1. CommCenter and configd can run in distinct processes.
+    s25_pdn: bool,
+    radio_on: AtomicBool,
+    data_slot: AtomicU32,
+    guest_address: AtomicU64,
 }
 
 impl SharedState {
@@ -552,6 +568,10 @@ impl SharedState {
             baseband_state: AtomicU64::new(0),
             power_owner: AtomicU64::new(0),
             data_enabled: AtomicU32::new(1),
+            s25_pdn: false,
+            radio_on: AtomicBool::new(true),
+            data_slot: AtomicU32::new(0),
+            guest_address: AtomicU64::new(0),
             counts: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -560,6 +580,70 @@ impl SharedState {
                 AtomicU64::new(0),
                 AtomicU64::new(0),
             ],
+        }
+    }
+
+    fn pdp_address(&self) -> PdpAddress {
+        if !self.s25_pdn {
+            return PdpAddress::Host;
+        }
+        // Readers see a coherent address, mask and enabled state without a lock on the socket path.
+        match self.guest_address.load(Ordering::Acquire) {
+            0 => PdpAddress::Host,
+            PDP_DISABLED => PdpAddress::Disabled,
+            pair => PdpAddress::Guest { addr: pair as u32, mask: (pair >> 32) as u32 },
+        }
+    }
+
+    // Serialize address replacement and matching deletion with acknowledgements that retire the bearer.
+    fn update_pdp_address(&self, addr: u32, mask: Option<u32>) {
+        if !self.s25_pdn || addr == 0 {
+            return;
+        }
+        let _hold = shm::Hold::new(&self.lock);
+        let current = self.pdp_address();
+        match mask {
+            Some(mask) if current != PdpAddress::Disabled => {
+                self.guest_address.store(u64::from(mask) << 32 | u64::from(addr), Ordering::Release);
+            }
+            None if matches!(current, PdpAddress::Guest { addr: active, .. } if addr == active) => {
+                self.guest_address.store(0, Ordering::Release);
+            }
+            _ => return,
+        }
+        crate::bsd_if::invalidate_socket_interfaces();
+    }
+
+    // Called under self.lock when a radio, data or SIM change retires the existing address.
+    fn reset_pdp_address(&self) {
+        let enabled = self.radio_on.load(Ordering::Relaxed) && self.data_enabled.load(Ordering::Relaxed) != 0;
+        self.guest_address.store(if enabled { 0 } else { PDP_DISABLED }, Ordering::Release);
+        crate::bsd_if::invalidate_socket_interfaces();
+    }
+
+    fn acknowledge_data(&self, enabled: u32, slot: u8) {
+        if !self.s25_pdn {
+            self.data_enabled.store(enabled, Ordering::Release);
+            return;
+        }
+        let _hold = shm::Hold::new(&self.lock);
+        let slot = u32::from(slot);
+        let switched = slot != 0 && self.data_slot.swap(slot, Ordering::Relaxed) != slot;
+        if self.data_enabled.swap(enabled, Ordering::Relaxed) != enabled || switched {
+            self.reset_pdp_address();
+        }
+    }
+
+    fn acknowledge_radio(&self, on: bool) {
+        if on && !self.s25_pdn {
+            return;
+        }
+        let _hold = shm::Hold::new(&self.lock);
+        if !on {
+            self.power_owner.store(0, Ordering::Release);
+        }
+        if self.s25_pdn && self.radio_on.swap(on, Ordering::Relaxed) != on {
+            self.reset_pdp_address();
         }
     }
 }
@@ -604,11 +688,37 @@ pub fn dt_baseband_defaults() -> DtBasebandProps {
     DT_PROPS.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_else(DtBasebandProps::default_v54ap)
 }
 
-// 24B156 BootControllerLegacy::prepare stats personalizedFirmwarePath() before it
+/// The Preboot directory and radio manager job belong to the V54 device
+/// family. The loader separately verifies the exact CommCenter cache.
+pub(crate) fn v54_build(id: &crate::identity::Identity) -> Option<&str> {
+    if id.machine() != c"iPhone18,2"
+        || !id.board().to_bytes().eq_ignore_ascii_case(b"V54AP")
+        || !id.os_version().to_bytes().starts_with(b"27.")
+    {
+        return None;
+    }
+    let build = id.os_build().to_str().ok()?;
+    let [b'2', b'4', b'A'..=b'Z', b'0'..=b'9', rest @ ..] = build.as_bytes() else {
+        return None;
+    };
+    (build.len() <= 24 && rest.iter().all(u8::is_ascii_alphanumeric)).then_some(build)
+}
+
+pub(crate) fn prepare_preboot(root: &Path, registry: &[u8], props: &DtBasebandProps) -> io::Result<[u8; 48]> {
+    prepare_guest_preboot(root, registry, props, crate::identity::get())
+}
+
+// BootControllerLegacy::prepare stats personalizedFirmwarePath() before it
 // can call PowerOnModem. MSU resolves data type 1 relative to the boot manifest.
 // The Android modem boots its own firmware. Describe that binding in the native
 // root, with no Apple ticket, downloader, or claim about the current link state.
-pub(crate) fn prepare_preboot(root: &Path, registry: &[u8], props: &DtBasebandProps) -> io::Result<[u8; 48]> {
+fn prepare_guest_preboot(
+    root: &Path,
+    registry: &[u8],
+    props: &DtBasebandProps,
+    guest: &crate::identity::Identity,
+) -> io::Result<[u8; 48]> {
+    let build = v54_build(guest).ok_or_else(|| io::Error::other("unsupported baseband guest"))?;
     // sync-v54 supplies gsm.version.baseband. Its fallback isn't a firmware observation.
     let version = props
         .firmware_version
@@ -619,7 +729,7 @@ pub(crate) fn prepare_preboot(root: &Path, registry: &[u8], props: &DtBasebandPr
         return Err(io::Error::other("missing registry or unsupported modem"));
     }
     let manifest = format!(
-        "OneiOS native boot v1\nguest=iPhone18,2/24B156\nregistry-sha384={:X}\ntransport=OBB1/QRTR\nfirmware-owner=Android\nbaseband-version={version}\n",
+        "OneiOS native boot v1\nguest=iPhone18,2/{build}\nregistry-sha384={:X}\ntransport=OBB1/QRTR\nfirmware-owner=Android\nbaseband-version={version}\n",
         Sha384::digest(registry),
     );
     let digest = Sha384::digest(manifest.as_bytes());
@@ -706,6 +816,7 @@ pub const MOBILEGESTALT_CACHE_REL: &str =
     "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
 pub const MOBILEGESTALT_MARKER_REL: &str = "private/var/oneios/mobilegestalt-baseband-identity";
 const LAUNCHD_DISABLED_PLIST_REL: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
+const RADIO_MANAGER_MARKER: &str = "private/var/oneios/wireless-radio-manager-no-baseband";
 // Keep in step with fwprep's CELLULAR_DISABLED_LABELS. The launchd job
 // definition still controls activation (CallKit listeners are on demand).
 const COMMCENTER_LABELS: [&str; 3] =
@@ -793,10 +904,50 @@ pub fn sync_mobilegestalt_cache_in_root(
     removed
 }
 
-/// Ensures CommCenter, its mobile helper and callservicesd are not disabled in an
-/// XML `private/var/db/com.apple.xpc.launchd/disabled.plist` when `baseband.sock` is available.
-/// Leaves binary plists (`bplist00`) untouched. Returns `true` if the plist was updated.
-pub fn ensure_commcenter_enabled_in_root(root: &std::path::Path) -> bool {
+/// WirelessRadioManagerd on V54AP 24B156 throws every 15 seconds without
+/// AppleBaseband. Remember ownership outside the plist because sync-v54
+/// reserializes it. Never claim a pre-existing launchctl override.
+fn sync_radio_manager(root: &Path, text: &mut String, no_bridge: bool) -> bool {
+    const KEY: &str = "<key>com.apple.WirelessRadioManager</key>";
+    let marker = root.join(RADIO_MANAGER_MARKER);
+    let owned = marker.is_file();
+    if let Some(start) = text.find(KEY) {
+        if !owned {
+            return false;
+        }
+        let value = text[start + KEY.len()..].trim_start();
+        if !value.starts_with("<true/>") {
+            // The user re-enabled it since the last boot.
+            let _ = std::fs::remove_file(marker);
+            return false;
+        }
+        if no_bridge {
+            return false;
+        }
+        let end = text.len() - value.len() + "<true/>".len();
+        let start = text[..start].strip_suffix("\n\t").map_or(start, str::len);
+        text.replace_range(start..end, "");
+        return true;
+    }
+    if !no_bridge {
+        return false;
+    }
+    let Some((_, tail)) = text.split_once("<dict>") else { return false };
+    let Some((_, end)) = tail.split_once("</dict>") else { return false };
+    if end.trim() != "</plist>" || tail.contains("<dict>") {
+        return false;
+    }
+    let at = text.len() - tail.len();
+    if !owned && !write_atomic_bytes(&marker, b"1\n") {
+        return false;
+    }
+    text.insert_str(at, &format!("\n\t{KEY}\n\t<true/>"));
+    true
+}
+
+/// Apply the cellular launch policy before launchd reads the XML overrides.
+/// Leave binary plists alone. Restore only our own radio manager override.
+fn sync_cellular_jobs(root: &Path, avail: bool, v54: bool) -> bool {
     let path = root.join(LAUNCHD_DISABLED_PLIST_REL);
     let Ok(bytes) = std::fs::read(&path) else {
         return false;
@@ -808,8 +959,10 @@ pub fn ensure_commcenter_enabled_in_root(root: &std::path::Path) -> bool {
     let Ok(mut text) = String::from_utf8(bytes) else {
         return false;
     };
-    let mut changed = false;
-    for label in COMMCENTER_LABELS {
+    let marker = root.join(RADIO_MANAGER_MARKER);
+    let previous_override = marker.is_file();
+    let mut changed = sync_radio_manager(root, &mut text, v54 && !avail);
+    for label in COMMCENTER_LABELS.into_iter().filter(|_| avail) {
         let needle = format!("<key>{label}</key>");
         let mut search_from = 0;
         while let Some(rel) = text[search_from..].find(&needle) {
@@ -825,11 +978,13 @@ pub fn ensure_commcenter_enabled_in_root(root: &std::path::Path) -> bool {
             }
         }
     }
-    if changed {
-        write_atomic_bytes(&path, text.as_bytes())
-    } else {
-        false
+    let written = changed && write_atomic_bytes(&path, text.as_bytes());
+    if (previous_override && (avail || !v54) && (!changed || written))
+        || (!previous_override && v54 && !avail && changed && !written)
+    {
+        let _ = std::fs::remove_file(marker);
     }
+    written
 }
 
 static SHARED: AtomicPtr<SharedState> = AtomicPtr::new(ptr::null_mut());
@@ -853,8 +1008,10 @@ fn shared() -> &'static SharedState {
 pub fn init() {
     let p = shm::alloc(size_of::<SharedState>()).cast::<SharedState>();
     if !p.is_null() {
+        let mut state = SharedState::new();
+        state.s25_pdn = std::env::var("ONEIOS_S25_PDN").as_deref() == Ok("1");
         // SAFETY: freshly allocated `shm` block of `size_of::<SharedState>()` bytes.
-        unsafe { p.write(SharedState::new()) };
+        unsafe { p.write(state) };
         SHARED.store(p, Ordering::Release);
     }
 
@@ -864,21 +1021,21 @@ pub fn init() {
             let root = std::path::Path::new(root_str);
             let props = load_identity_baseband_props(root);
             let avail = is_available();
-            let invalidated =
-                sync_mobilegestalt_cache_in_root(root, avail, &props, crate::identity::get().machine() == c"iPad17,3");
-            let enabled_cc = if avail { ensure_commcenter_enabled_in_root(root) } else { false };
+            let invalidated = sync_mobilegestalt_cache_in_root(root, avail, &props);
+            let v54 = v54_build(crate::identity::get()).is_some();
+            let updated_jobs = sync_cellular_jobs(root, avail, v54);
             *DT_PROPS.lock().unwrap_or_else(PoisonError::into_inner) = Some(props.clone());
             #[cfg(not(test))]
             {
                 if invalidated {
                     logf!("ikernel: baseband: invalidated stale MobileGestalt cache (bb=%u)", u32::from(avail));
                 }
-                if enabled_cc {
-                    logf!("ikernel: baseband: restored cellular jobs in launchd disabled.plist");
+                if updated_jobs {
+                    logf!("ikernel: baseband: updated launchd cellular jobs (bb=%u)", u32::from(avail));
                 }
             }
             #[cfg(test)]
-            let _ = (invalidated, enabled_cc);
+            let _ = (invalidated, updated_jobs);
         }
     }
 }
@@ -891,6 +1048,14 @@ pub fn bootstage() -> u32 {
 /// Current baseband link state (`0` = down, `1` = up).
 pub fn link_up() -> bool {
     shared().link.load(Ordering::Acquire) != OB_BB_LINK_DOWN
+}
+
+pub(crate) fn pdp_address() -> PdpAddress {
+    shared().pdp_address()
+}
+
+pub(crate) fn update_pdp_address(addr: u32, mask: Option<u32>) {
+    shared().update_pdp_address(addr, mask);
 }
 
 /// Snapshot of the six monotonic baseband counters `[calls, tx_bytes, tx_frames, rx_frames, rx_bytes, dropped]`.
@@ -1997,12 +2162,11 @@ fn request_radio_power(on: bool, timeout: Duration) -> Result<bool, i32> {
     }
     match u32::from_le_bytes(raw[8..12].try_into().unwrap()) {
         0 => {
-            let s = shared();
-            let _hold = shm::Hold::new(&s.lock);
-            s.power_owner.store(0, Ordering::Release);
+            shared().acknowledge_radio(false);
             Ok(false)
         }
         1 => {
+            shared().acknowledge_radio(true);
             let id = u32::from_le_bytes(raw[..4].try_into().unwrap());
             let mut st = state_lock();
             if on && st.proxy_power == ProxyPower::Pending(id) {
@@ -2152,6 +2316,9 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
         // OneiOS extension: 0x43 set cellular data (scalars[0]: 0/1, scalars[1]: optional slot 0..2).
         SEL_ONEIOS_SET_CELL_DATA => {
             let enable = in0 != 0;
+            if s.s25_pdn && req.scalars.get(1).is_some_and(|&slot| slot > 2) {
+                return kIOReturnBadArgument;
+            }
             let slot = req.scalars.get(1).copied().and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
             match host_rpc(
                 WIRE_BB_SET_DATA_REQ,
@@ -2170,7 +2337,7 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
                     if st != 0 {
                         return kIOReturnBadArgument;
                     }
-                    s.data_enabled.store(actual, Ordering::Release);
+                    s.acknowledge_data(actual, slot);
                     if let Some(slot) = resp.scalars.first_mut() {
                         *slot = u64::from(actual);
                     }
@@ -2711,6 +2878,19 @@ mod tests {
         format!("/tmp/oneios-ik-bb-test-{}-{}-{}-{}.sock", tag, std::process::id(), ts, n)
     }
 
+    // Callers hold TEST_SERIAL for the lifetime of the mock host. Clear the
+    // explicit override before another test acquires the process-wide state.
+    fn test_socket(name: &str) -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_socket(c"");
+            }
+        }
+        set_socket(&CString::new(name).unwrap());
+        Reset
+    }
+
     fn stop_test_proxy() {
         let wake = {
             let mut st = state_lock();
@@ -2758,6 +2938,7 @@ mod tests {
 
     #[test]
     fn ip_appender_opens_without_claiming_filter_offload() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         let specs = service_specs();
         let spec = specs.iter().find(|s| s.class == "AppleIPAppender").unwrap();
         assert_eq!(spec.planes, 1);
@@ -2875,6 +3056,44 @@ mod tests {
     }
 
     #[test]
+    fn guest_pdp_replacement_and_bearer_lifetime_are_session_scoped() {
+        let mut s = SharedState::new();
+        s.update_pdp_address(1, Some(2));
+        s.acknowledge_data(0, 1);
+        assert_eq!(s.pdp_address(), PdpAddress::Host);
+
+        s.s25_pdn = true;
+        s.acknowledge_data(1, 1);
+        s.update_pdp_address(1, Some(2));
+        s.update_pdp_address(3, Some(4));
+        s.update_pdp_address(1, None);
+        s.acknowledge_data(1, 0); // no new slot
+        s.acknowledge_data(1, 1); // same slot
+        assert_eq!(s.pdp_address(), PdpAddress::Guest { addr: 3, mask: 4 });
+        s.update_pdp_address(3, None);
+        assert_eq!(s.pdp_address(), PdpAddress::Host);
+
+        s.update_pdp_address(1, Some(2));
+        s.acknowledge_data(1, 2);
+        assert_eq!(s.pdp_address(), PdpAddress::Host);
+        s.update_pdp_address(1, Some(2));
+        s.acknowledge_data(0, 0);
+        s.update_pdp_address(3, Some(4));
+        assert_eq!(s.pdp_address(), PdpAddress::Disabled);
+        s.acknowledge_data(1, 0);
+        assert_eq!(s.pdp_address(), PdpAddress::Host);
+        s.update_pdp_address(1, Some(2));
+        s.acknowledge_radio(false);
+        s.update_pdp_address(3, Some(4));
+        assert_eq!(s.pdp_address(), PdpAddress::Disabled);
+        s.acknowledge_data(0, 0);
+        s.acknowledge_radio(true);
+        assert_eq!(s.pdp_address(), PdpAddress::Disabled);
+        s.acknowledge_data(1, 0);
+        assert_eq!(s.pdp_address(), PdpAddress::Host);
+    }
+
+    #[test]
     fn fresh_manager_is_stopped_but_task_replacement_preserves_interrupted_start() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2924,7 +3143,7 @@ mod tests {
         init_test_session();
         let name = unique_sock("managed");
         let listener = UnixListener::bind(&name).unwrap();
-        set_socket(&CString::new(name.as_str()).unwrap());
+        let _socket = test_socket(&name);
         let peer = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut framer = WireFramer::new();
@@ -3100,7 +3319,7 @@ mod tests {
         init_test_session();
         let sock = unique_sock("owner");
         let listener = UnixListener::bind(&sock).unwrap();
-        set_socket(&CString::new(sock.as_str()).unwrap());
+        let _socket = test_socket(&sock);
         let iface = OB_BB_IF_QMUX1;
         let client = || open_user_client(ServiceKind::Interface(iface), 0, 12).unwrap();
         let owner = client();
@@ -3227,7 +3446,7 @@ mod tests {
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         reset_after_fork();
         init_test_session();
-        set_socket(&CString::new(unique_sock("missing")).unwrap());
+        let _socket = test_socket(&unique_sock("missing"));
         let client = open_user_client(ServiceKind::Interface(OB_BB_IF_QMUX1), 0, 12).unwrap();
         let mut resp = MethodResponse::default();
         let open = MethodRequest { selector: 0, scalars: &[0], ..Default::default() };
@@ -3318,8 +3537,7 @@ mod tests {
             (opened, power_requests)
         });
 
-        let c_sock = CString::new(sock_str.as_str()).unwrap();
-        set_socket(&c_sock);
+        let _socket = test_socket(&sock_str);
         assert!(is_available());
 
         // 1. Platform AppleBaseband user client + interest notifications.
@@ -3633,6 +3851,7 @@ mod tests {
 
     #[test]
     fn device_node_stat_and_qmux1_open_roundtrip() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(is_device_path(kDevBaseband));
         assert!(is_device_path(kDevQmux1));
         assert!(is_device_path(kDevQmux2));
@@ -3666,8 +3885,7 @@ mod tests {
             }
         });
 
-        let c_sock = CString::new(sock_str.as_str()).unwrap();
-        set_socket(&c_sock);
+        let _socket = test_socket(&sock_str);
         let open_res = handle_device_open(kDevQmux1, 0);
         assert_eq!(open_res.err, 0);
         let fd = open_res.v0 as c_int;
@@ -3814,7 +4032,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_commcenter_enabled_updates_xml_and_skips_binary_plist() {
+    fn cellular_jobs_follow_bridge_availability_and_preserve_explicit_overrides() {
         let root = std::env::temp_dir().join(format!(
             "oneios-bb-cc-{}-{}",
             std::process::id(),
@@ -3832,22 +4050,70 @@ mod tests {
             "</dict>\n</plist>\n",
         );
         std::fs::write(&plist, xml).unwrap();
-        assert!(ensure_commcenter_enabled_in_root(&root));
+        assert!(!sync_cellular_jobs(&root, false, false));
+        assert!(sync_cellular_jobs(&root, false, true));
+        let offline = std::fs::read_to_string(&plist).unwrap();
+        assert!(offline.contains("<key>com.apple.WirelessRadioManager</key>\n\t<true/>"));
+        assert!(offline.contains("<key>com.apple.CommCenter</key>\n\t<true/>"));
+        assert!(!sync_cellular_jobs(&root, false, true));
+        assert!(sync_cellular_jobs(&root, true, true));
         let updated = std::fs::read_to_string(&plist).unwrap();
+        assert!(!updated.contains("WirelessRadioManager"));
+        assert!(!root.join(RADIO_MANAGER_MARKER).exists());
         assert!(updated.contains("<key>com.apple.CommCenter</key>\n\t<false/>"));
         assert!(updated.contains("<key>com.apple.CommCenterMobileHelper</key>\n\t<false/>"));
         assert!(updated.contains("<key>com.apple.telephonyutilities.callservicesd</key>\n\t<false/>"));
         assert!(updated.contains("<key>com.apple.nfcd</key>\n\t<true/>"));
         // Idempotent second call.
-        assert!(!ensure_commcenter_enabled_in_root(&root));
+        assert!(!sync_cellular_jobs(&root, true, true));
+        assert!(sync_cellular_jobs(&root, false, true));
+        assert!(sync_cellular_jobs(&root, false, false));
+        assert_eq!(std::fs::read_to_string(&plist).unwrap(), updated);
+        for value in ["<true/>", "<false/>"] {
+            let explicit =
+                updated.replace("</dict>", &format!("<key>com.apple.WirelessRadioManager</key>{value}</dict>"));
+            std::fs::write(&plist, &explicit).unwrap();
+            assert!(!sync_cellular_jobs(&root, false, true));
+            assert!(!sync_cellular_jobs(&root, true, true));
+            assert_eq!(std::fs::read_to_string(&plist).unwrap(), explicit);
+        }
 
         // Binary plist must never be corrupted.
         let bplist = b"bplist00\x01\x02com.apple.CommCenter";
         std::fs::write(&plist, bplist).unwrap();
-        assert!(!ensure_commcenter_enabled_in_root(&root));
+        assert!(!sync_cellular_jobs(&root, false, true));
+        assert!(!sync_cellular_jobs(&root, true, true));
         assert_eq!(std::fs::read(&plist).unwrap(), bplist);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn v54_guest(build: &[u8]) -> crate::identity::Identity {
+        let mut guest = crate::identity::Identity::new();
+        copy_cstr(&mut guest.machine, b"iPhone18,2");
+        copy_cstr(&mut guest.board, b"V54AP");
+        copy_cstr(&mut guest.os_build, build);
+        guest
+    }
+
+    #[test]
+    fn v54_preboot_identity_follows_the_guest_across_updates() {
+        let mut guest = v54_guest(b"24C69");
+        copy_cstr(&mut guest.os_version, b"27.3");
+        assert_eq!(v54_build(&guest), Some("24C69"));
+        assert_eq!(v54_build(&v54_guest(b"24D5031a")), Some("24D5031a"));
+        for bad in [b"23C69".as_slice(), b"24C", b"24C69\nextra", b"24C69/path", b"24*69"] {
+            assert_eq!(v54_build(&v54_guest(bad)), None);
+        }
+        copy_cstr(&mut guest.board, b"V68AP");
+        assert_eq!(v54_build(&guest), None);
+        copy_cstr(&mut guest.board, b"v54ap");
+        assert_eq!(v54_build(&guest), Some("24C69"));
+        copy_cstr(&mut guest.os_version, b"26.3");
+        assert_eq!(v54_build(&guest), None);
+        copy_cstr(&mut guest.os_version, b"27.3");
+        copy_cstr(&mut guest.machine, b"iPhone19,4");
+        assert_eq!(v54_build(&guest), None);
     }
 
     #[test]
@@ -3860,6 +4126,10 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let mut props = DtBasebandProps::default_v54ap();
         let registry = b"registry for first boot";
+        let guest = v54_guest(b"24B156");
+        let prepare_preboot = |root: &Path, registry: &[u8], props: &DtBasebandProps| {
+            prepare_guest_preboot(root, registry, props, &guest)
+        };
         assert!(prepare_preboot(&root, registry, &props).is_err());
         props.firmware_version = Some("1.50.01".into());
         assert!(prepare_preboot(&root, registry, &props).is_err());
@@ -3872,6 +4142,18 @@ mod tests {
         let file = dir.join("oneios-boot.manifest");
         let manifest = std::fs::read_to_string(&file).unwrap();
         assert_eq!(Sha384::digest(&manifest)[..], digest);
+        assert!(manifest.contains("guest=iPhone18,2/24B156\n"));
+        let updated = prepare_guest_preboot(&root, registry, &props, &v54_guest(b"24C69")).unwrap();
+        assert_ne!(updated, digest);
+        let updated_key = updated.iter().map(|b| format!("{b:02X}")).collect::<String>();
+        let updated_path = root
+            .join("private/preboot")
+            .join(updated_key)
+            .join("usr/local/standalone/firmware/Baseband/Mav25/oneios-boot.manifest");
+        let updated_manifest = std::fs::read_to_string(updated_path).unwrap();
+        assert_eq!(updated_manifest, manifest.replace("24B156", "24C69"));
+        assert_eq!(Sha384::digest(&updated_manifest)[..], updated);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), manifest);
         assert!(manifest.contains("firmware-owner=Android\nbaseband-version=S928BXXU4AYB1\n"));
         assert!(manifest.contains(&format!("registry-sha384={:X}", Sha384::digest(registry))));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
@@ -3899,7 +4181,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root.join("private/preboot")).unwrap();
         let mut props = DtBasebandProps::default_v54ap();
         props.firmware_version = Some("S928BXXU4AYB1".into());
-        assert!(prepare_preboot(&root, b"registry", &props).is_err());
+        assert!(prepare_guest_preboot(&root, b"registry", &props, &v54_guest(b"24C69")).is_err());
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
         std::fs::remove_dir_all(root).unwrap();
     }

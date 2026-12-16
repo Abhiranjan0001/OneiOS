@@ -43,15 +43,16 @@ T=tools/oneios-tool/target/debug/oneios-tool
 "$T" phone ikernel sync-v54
 ```
 
-The sync reads the existing cellular setting. Replacing runtime binaries alone
-cannot restore the job. When the job is absent, migration uses the stock
+The sync reads the existing cellular setting. On the default 24B156 root, an updated
+phone tool also restores missing jobs when `prepare-v54` applies a runtime update.
+When the job is absent, migration uses the stock
 `System/Library/xpc/launchd.plist.orig` and removes the old true disable flag
 only when restoring it. A later explicit disable survives subsequent syncs.
 If both job and backup are missing, prepare a new root from the matching stock
 source. No replacement listener or user identity is synthesized.
 
-Offline `fwprep job -root DIR` upgrades copies stamped v14 through v18 to
-v19. It also applies the offline defaults for cellular services. Use the
+Offline `fwprep job -root DIR` upgrades copies stamped v14 through v26 to
+v27. It also applies the offline defaults for cellular services. Use the
 native phone sync above for a configured takeover. To roll back the launchd
 policy, restore the saved cache and disabled plist together with their
 corresponding prune stamp if the offline tool changed it.

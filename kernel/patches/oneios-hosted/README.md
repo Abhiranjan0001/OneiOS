@@ -46,6 +46,10 @@ the 64 bytes every Arm core (and the S24 Ultra's) has; with `max` the first larg
 
 ## How far it boots (qemu-aarch64 -cpu cortex-a710, 8 vCPUs, 4 GiB, `kernel.kc`, the real image set)
 
+The S24 Ultra [24C69 Home Screen result](../../../docs/native-runtime.md#staged-native-273-upgrade)
+on 2026-12-16 used native iKernel. The hosted XNU kernel, image profile
+and boot results in this section are unchanged.
+
 Seen on 2026-11-11 with series 0001-0015 and a collection from `kernel/prelink` (277 original kernel functions still
 on the panic stub). In order, with the console in xnuhost's log:
 

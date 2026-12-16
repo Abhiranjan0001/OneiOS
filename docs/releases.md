@@ -1,5 +1,128 @@
 # Releases
 
+## Unreleased native runtime
+
+- **OneiOS companion.** The [native installer](https://github.com/akshaynexus/OneiOS/commit/eb4ddc12b19e1827ba70172e14ecfc2c634f3e04)
+  places the signed UIKit app in `/Applications/OneiOS.app`. The local and CI release checks require its
+  executable, Info.plist, both icons, the Ultra layout helper and the 27.3
+  firmware profile. Older runtime kits remain readable. The companion is
+  separate from the Android OneOS APK and the SAPD kit. Host-tested only.
+
+- **Storage.** Update `bin/ikernel` and `bin/oneios-tool` together for
+  [native storage reporting](native-runtime.md#native-iphone-storage-reporting).
+  The [OneOS editor](https://github.com/akshaynexus/OneOS/commit/b8792adb39c83c361e51719f2b04c5ebc84541c1)
+  and [CLI](https://github.com/akshaynexus/OneiOS/commit/4dd054da14753cee6e528ddd2e3adb939ceb01de)
+  share [automatic and custom totals](building.md#native-ios-storage)
+  on the default 24B156 iPhone root. No image rebuild is needed.
+  The v3 record splits auxiliary volume usage. iKernel exposes the containing
+  disk and answers [read-only directory size requests](https://github.com/akshaynexus/OneiOS/commit/313154ce2a1b6e6b1f268f0088772a4da6b3a9a9) on copy-backed storage.
+- **Accounts and input.** [Firmware preparation v27](https://github.com/akshaynexus/OneiOS/commit/8692df488638ac4e0a75f75dc0eab66a1482af86) retains the v24
+  [stock App Store and Music dependencies](userland.md#native-app-store-and-music-service-audit)
+  and their download and subscription wakeups. It also restores the Screen Time
+  dependency `dmd` on demand. It restores the previous native H2 policy after
+  repeated immediate exits on the S24 Ultra. Native process queries now return
+  the [executable UUID](native-runtime.md#executable-uuids-in-native-process-queries).
+  The matching host and Android tools support `phone inject text --check` and a
+  hidden terminal prompt for [`phone inject text`](https://github.com/akshaynexus/OneiOS/commit/a2fd0a1ff13c43d893d7bed82538f5aebb5c99e4).
+- **Software Update.** The native iPhone policy restores Apple's update service
+  on demand. The phone tool preserves the Automatic Updates setting. The
+  supported native firmware remains 24B156.
+- **S24 Ultra validation.** On 24B156, the account sheet opened on v22 and
+  keyboard preflight passed. On v24 the service migration and executable UUIDs
+  were verified. Software Update saw 21.39 GB free. On v25 the
+  [guest passcode state](native-runtime.md#native-iphone-passcode-state)
+  changed to no passcode and Screen Time reached `dmd`. The storage service
+  returned a 48.76 GB total and nonzero app sizes. The owner confirmed the
+  passcode prompt was gone. On v26 the owner confirmed the catalog loaded
+  and SAPD recorded eight successes. On v27, [Software Update](native-runtime.md#native-iphone-software-update)
+  completed the 27.3 download. Installation preparation failed when the
+  updater could not find `EmbeddedDeviceTypeRoot`. After the [iKernel fix](https://github.com/akshaynexus/OneiOS/commit/79709311ad52a6ce88206f6d5e98f53ae10e3f43),
+  the retry resolved the boot disk in under a millisecond. The next
+  media scan failed and the phone stayed on 24B156. Apple Account
+  verification and protected playback remain unverified.
+- **APFS metadata.** The [follow-up](https://github.com/akshaynexus/OneiOS/commit/8cb35f176e042fdfbbbdcf09004e61b9761f4e44)
+  supplies the physical store hint, container superclass and snapshot leaf
+  flag. Host tests passed with a generated 24B156 registry. On the S24 Ultra
+  the updater located Preboot and created the Update directory hierarchy.
+  Package verification failed when iKernel reported `source/` as a symlink.
+- **Native 27.3 upgrade.** The [directory lookup correction](https://github.com/akshaynexus/OneiOS/commit/d403a1c30c0af076b87f3bdf15201c1c6ee956a0) got the S24 Ultra
+  to the installed-system `pre.bom` check. The stock delta requires the
+  original system. The [separate 24C69 stage](building.md#stage-a-native-273-upgrade)
+  uses pinned firmware and a local copy of guest data. The S24 Ultra booted
+  24C69 after the [framebuffer decoder](https://github.com/akshaynexus/OneiOS/commit/a6d448a8f10e69b5d814f3fd879d949b7e033dc7) learned the larger swap record. The
+  default hosted image remains 24B156. Settings OTA installation is incomplete.
+  Preserving the [original System `/.file` entry](https://github.com/akshaynexus/OneiOS/commit/23b8f7db89611030a3481292c220f0aa5598b1cc) is host-tested only.
+- **Firmware storage.** [Staging and cleanup](https://github.com/akshaynexus/OneiOS/commit/b2a628d7ee9b961badbee90a84c52f3cd7678956)
+  remove the redundant SystemOS transfer after verifying the published
+  guest and matching firmware. The live S24 Ultra regained 2.48 GB.
+- **Hello animation.** [Swap pacing](https://github.com/akshaynexus/OneiOS/commit/436c158f52aac21b2ebd3a1e162c451882a6ec7b) and
+  [texture preflight](https://github.com/akshaynexus/OneiOS/commit/227cb5f74eabf48b37d81ab5b1c44393da91e3a0)
+  removed repeated invalid-resource failures on the S24 Ultra. The four
+  ten-second windows measured 770 screen flips in total, up from 71.
+  The owner still saw lag during Setup Assistant.
+- **Native display and heat.** The [GPU changes](port-handoff/gpu-patches.md#verification)
+  cover [packed wallpaper capture](https://github.com/akshaynexus/OneiOS/commit/78454c948ab58258cdea624928e1afb7b9d82715),
+  [fixed sampler arithmetic](https://github.com/akshaynexus/OneiOS/commit/5fcebad771ee89ce6c8eb1c6afeadb05aa8b4cdf) and
+  [completion worker waits](https://github.com/akshaynexus/OneiOS/commit/13207aa998b01a14df27065554ed0237d8e142b5). The S24 Ultra logged
+  [120 Hz Lock Screen commits](gpu.md#s24-ultra-swap-pacing) after setup.
+  Some Settings transitions still missed frames.
+- **Home Screen.** The [Ultra helper](../userland/ultra-island/README.md#home-screen-grid)
+  ships in new native guest kits, including the split CI build. Old kits
+  without it remain supported. The correction is limited to the compact
+  root icon grid on the S24 Ultra. Set `ikernel-home-grid=0` for stock layout.
+  The [layout correction](https://github.com/akshaynexus/OneiOS/commit/c148b2c1bb731526273e73c00964facbb815fccd)
+  restored the 105 px margin on the SM-S928B. The [guest kit](https://github.com/akshaynexus/OneiOS/commit/af8a44a29d1ea9337a9ce5f0b6cab6d379c0fbb8)
+  preserves manual Island settings.
+- **App switching.** The [RunningBoard memory query](https://github.com/akshaynexus/OneiOS/commit/59ffbebbf345d3f4b6418a3fb2c9f7bc104825f3)
+  stopped reporting zero on the S24 Ultra. [Measurements](https://github.com/akshaynexus/OneiOS/commit/5a1299eb575bd807ef0b4e54e7dbd8466ff4f65e)
+  still show missed frames.
+- **Cellular.** The [native modem handoff](https://github.com/akshaynexus/OneiOS/commit/a00c162851684a1a76bae3f5f22f8c71251027f1)
+  restored the Mav25 Preboot path on 24C69. Both QMUX channels exchanged
+  traffic and CommCenter marked firmware health as passing. Both slots
+  reported no SIM. Carrier registration, calls and data remain unverified.
+- **Screenshots.** The [host command](https://github.com/akshaynexus/OneiOS/commit/c10b1cbe41fbdf042d4e4d88c353f0404d50d893) checks takeover readiness and display
+  state without a separate temperature threshold. Verified in Settings on
+  the S24 Ultra. Session thermal controls are unchanged.
+- **GPU sources.** The reference, guest, package notices and [native GPU build](port-handoff/gpu-patches.md)
+  share [iDroid c554e1d0](https://github.com/tiann/iDroid/commit/c554e1d05e7e70794c91dd455c6fee82175e46c1).
+  Two replays matched at every step across 149 patches. The [PanVK change](https://github.com/tiann/iDroid/pull/2483)
+  retains the non-coherent memory fallback on the two supported Mali drivers.
+  This revision was built and host-tested only.
+  The [earlier a4b53295 pin](https://github.com/akshaynexus/OneiOS/commit/7f2009217f3fe9910d9b7879e5917f87d974d98c)
+  and [queue priorities](https://github.com/akshaynexus/OneiOS/commit/7b56d29dbcf96421fd9d626ff00a44402dea8f9b)
+  passed two 148-patch replays. The Linux guest build, signed arm64e
+  graphics bundle, Android library and shader compiler built successfully.
+  The S24 Ultra booted 24C69 with this graphics build. [CommCenter](cellular.md#native-preboot-across-ios-27-updates)
+  passed its firmware check again. [Settings transitions](gpu.md#s24-ultra-swap-pacing)
+  still showed jitter, including a 148 ms return gap in the second run.
+  The builder follows the [ordered manifests](https://github.com/tiann/iDroid/pull/2130)
+  for the [Reims and Metal2Vulkan update](https://github.com/tiann/iDroid/pull/2242).
+  Android patches remain individual commits. The packaged kernel and GPU host remain Rust binaries.
+- **Android GPU host.** Added [peer disconnect notifications](https://github.com/tiann/iDroid/pull/1829),
+  [direct heap texture queries](https://github.com/tiann/iDroid/pull/2124) and the
+  [Vulkan adapter](https://github.com/tiann/iDroid/pull/1550). The phone backup now includes
+  the compiler, loader hooks, shim, driver, notices and guest bundle metadata.
+- **S24 Ultra GPU validation.** On [24B156](port-handoff/gpu-patches.md#s24-ultra-validation),
+  a missing Reims batch command caused the camera service to abort during shader prewarming.
+  The corrected Rust host accepted 48-byte buffer creates. The phone recorded two complete
+  Control Center animation cycles and 3,099 successful GPU presents. The existing camera
+  texture-format refusal remains. The C++ GPU host and recorder were host-built only.
+- **iKernel.** The [semaphore count](https://github.com/tiann/iDroid/pull/478) and
+  [Mach handle lifetime](https://github.com/tiann/iDroid/pull/1748) fixes passed a
+  [before and after check](port-handoff/idroid-c5efe1f5.md#phone-verification) on SM-S928B.
+  The phone boot used the new Rust kernel and updated camera and audio helpers with the installed GPU stack.
+  The reference kernel and rebuilt GPU stack were host-built only.
+- **Native runtime follow-up.** The [second backport pass](port-handoff/idroid-next.md)
+  covers [queue lifetime](https://github.com/tiann/iDroid/pull/1756),
+  [Mach handoff](https://github.com/tiann/iDroid/pull/1965),
+  [memory](https://github.com/tiann/iDroid/pull/1777), sockets, workgroups, process exit,
+  [IOSurface](https://github.com/tiann/iDroid/pull/1776) and GPU transport. The new
+  `phone ikernel backportcheck` reproduced five failures on the installed SM-S928B kernel.
+  All five passed after the update. The 24B156 boot replaced only iKernel and xnuhost.
+- **Linux guest build.** With the xtool SDK, the [four Metal tests](gpu.md#native-guest-graphics-backports)
+  now build and sign without Xcode by embedding shader source for guest compilation.
+  These binaries were verified on the host only.
+
 ## Unreleased reporting changes
 
 - [OneOS app](https://github.com/akshaynexus/OneOS/commit/2f859b5b) streams verified private ZIP uploads.
@@ -100,8 +223,133 @@ phone) or host-tested only (CLAUDE.md). A release made by CI still writes the ol
 OneOS checks the OneiOS releases for app and runtime updates and shows release notes in What's New.
 In OneOS, open the iOS screen and choose Hardware options for supported switches and device defaults.
 The iKernel selection verifies both the kernel and GPU host against the staged artifact hashes.
+Starting in 0.1.85 the [first native switch](building.md#first-ikernel-switch-on-iphone182-24b156)
+can prepare a missing default iPhone18,2 24B156 root from the installed image.
+[OneOS 0.5.180](https://github.com/akshaynexus/OneOS/pull/25) adds **Repair iKernel** to
+the incomplete-installation warning. Tap it to review the cause and confirm repair in One UI.
+**What root said** shows the copyable reason. Install the [matching runtime](https://github.com/akshaynexus/OneiOS/pull/305)
+for in-place cache repair without replacing iOS user data. Host-tested only.
+
+**Native iOS 27.3 update (unreleased).** Pair the
+[updated OneOS APK](https://github.com/akshaynexus/OneOS/commit/fa6445dedcf42c6bf8b10ec2383d5a38671fd00c)
+with a [runtime containing `phone ikernel update-v54`](https://github.com/akshaynexus/OneiOS/commit/3aa7129739339a24d4611edde700b9c2984c041f).
+The app can offer
+**Update to iOS 27.3** for a prepared native iPhone18,2 installation
+on iOS 27.2.1 (24B156). If the installed tool predates this feature,
+OneOS checks for a newer runtime first. The installer fetches the pinned
+Apple firmware directly on the phone. Budget about 11.9 GB of downloads
+and 36 GiB of free space plus room for a separate copy of the guest's data.
+The old native installation and the hosted XNU image are retained.
+The [migration checks](https://github.com/akshaynexus/OneiOS/commit/159b3239cee96e29e12d5f04474aaed3aa4ac128)
+verify the signed companion, compare both copied Data volumes
+with the originals and record the system and disk exchange for recovery
+after interruption. A failed comparison blocks the switch. OneOS explains
+first-boot setup and warns that removing iOS deletes both native copies.
+After verification the user can switch to 27.3 or stay in One UI.
+See the [app protocol](../oneos/interface.md#native-ios-273-update).
+The Android debug APK and arm64 tool built successfully. Host checks
+identified both builds, rejected a mismatched device tree and stopped
+an update with insufficient storage before the download. A full update
+from OneOS has not been run on a phone.
+
+[OneiOS 0.1.92](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.92)
+pairs [OneOS 0.5.183](https://github.com/akshaynexus/OneOS/commit/8dad4d68b19357cb350dcc134ce98af99ca2cf17)
+(Android version code 312) with the [matching SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.92).
+Install the APK and update the runtime from One UI. Let OneOS prepare the
+guest if prompted. Keep the current image, data and configuration.
+
+- **S24 Ultra graphics.** The [Turnip shader cache](https://github.com/akshaynexus/OneiOS/commit/811498c0)
+  persists across sessions. [BackBoard pacing](https://github.com/akshaynexus/OneiOS/commit/a9f8cc6d)
+  limits pending work when display swaps fall behind. The experimental
+  [Reims change](https://github.com/akshaynexus/OneiOS/commit/590ae462) orders window reads
+  after accepted GPU writers. Its independent speed benefit was inconsistent.
+- **Runtime and memory.** [iKernel](https://github.com/akshaynexus/OneiOS/commit/3b818b87)
+  answers valid empty IOSurface transaction queries. The [GPU host](https://github.com/akshaynexus/OneiOS/commit/3762ebbf)
+  checks free memory without allocating under pressure. [GPU reclaim and planar texture fixes](https://github.com/akshaynexus/OneiOS/commit/ba34d34e)
+  address idle allocations and the pipeline format reported in [#319](https://github.com/akshaynexus/OneiOS/issues/319).
+- **Display and app.** [#322](https://github.com/akshaynexus/OneiOS/pull/322)
+  recovers SM8850 modesetting with an active CRTC.
+  [#321](https://github.com/akshaynexus/OneiOS/pull/321) preserves the latest session
+  when the telemetry preview lacks the engine name.
+- **Tools.** [Transition benchmarks and Metal2Vulkan](https://github.com/akshaynexus/OneiOS/commit/e3f99e25)
+  cover rapid app launches, Home and Control Center. The builder
+  [replays individual Metal patches](https://github.com/akshaynexus/OneiOS/commit/563c4f83).
+  [`phone prune`](https://github.com/akshaynexus/OneiOS/commit/8025167f)
+  previews obsolete 24B156 backups and byte-identical image copies. Removal
+  requires explicit names. Selecting `kernel.prev` discards the previous kernel fallback.
+- **S24 Ultra validation.** The published [build](https://github.com/akshaynexus/OneiOS/commit/07760262)
+  ran on SM-S928B with 24B156 on 15 December 2026. The app switch reported
+  version code 312. The [phone log](gpu.md#s24-ultra-release-check-on-15-december-2026)
+  showed `memory pressure: PSI reclaim armed`, `sapd-native: ready (image add-on)`,
+  `first flip committed` and Home. Two Control Center cycles completed.
+  The measured windows averaged 100 KMS commits/s opening and 95 closing.
+  Case and SoC peaks were 35.7 °C and 95.4 °C. One UI returned in place
+  with SELinux enforcing. Login, App Store downloads and sustained 120 FPS
+  remain unverified.
+- **Host tools after tagging.** [Refresh an existing SAPD kit](https://github.com/akshaynexus/OneiOS/commit/043e087b)
+  from the matching release and [check Control Center evidence](https://github.com/akshaynexus/OneiOS/commit/b8f7f9da)
+  even when repeated layouts are missing. Both commands were checked against this
+  installation or its logs. Build the host CLI from main to use them.
+- **Open reports.** The
+  [S25 Ultra Settings failure](https://github.com/akshaynexus/OneiOS/issues/324)
+  and [S24 Ultra sound and wallpaper report](https://github.com/akshaynexus/OneiOS/issues/325)
+  still need reproduction on the affected phones. GPU memory pressure was
+  present in the reports. Neither the audio symptom nor a device reboot
+  has been established as a consequence of that pressure.
+
+[OneiOS 0.1.91](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.91)
+pins [OneOS 0.5.182](https://github.com/akshaynexus/OneOS/commit/ed15409e076f56edc8b2eaf6260f12fc595520c5)
+at Android version code 311. The app update includes troubleshooting guidance.
+Install the runtime update while iOS is stopped to pick up the fixes. Existing
+images and settings can stay in place.
+
+- **Graphics memory.** [Turnip](https://github.com/akshaynexus/OneiOS/commit/9b014a1007c45872d8dddc247220ca1d7def6361)
+  avoids expanding large optional shader loops. [Reims](https://github.com/akshaynexus/OneiOS/commit/249d2bad9233f918b3670fac9f74b779649664e2)
+  checks available memory before the first speculative render finish and can
+  reclaim unused heap pages while compilation is still in progress.
+- **Power.** [Native boost handling](https://github.com/akshaynexus/OneiOS/commit/d93d141450a754c5e21f245447b1cd942026d4c5)
+  releases temporary CPU and GPU minimums at critical case or battery heat.
+  GPU activity alone cannot renew the boost indefinitely. Maximum clocks and
+  compiler worker counts are unchanged.
+- **Validation.** The [S24 Ultra graphics test](port-handoff/s26-compile.md)
+  ran the three graphics binaries on a development runtime and returned to One UI.
+  The [power change](port-handoff/ikernel-power.md) was host-tested separately.
+  The reporting [S25 Ultra](https://github.com/akshaynexus/OneiOS/issues/314)
+  still needs verification under memory pressure. The complete release was not phone-booted.
+
+[OneiOS 0.1.90](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.90)
+pins the [merged OneOS 0.5.181 source](https://github.com/akshaynexus/OneOS/commit/9f6ab699cd68c2a2033b746b11e3be0979363ff0)
+at Android version code 310. [OneOS #26](https://github.com/akshaynexus/OneOS/pull/26)
+adds a **Live switch log** while One UI is still running. It shows the current
+check, extraction counts and late refusals. **Copy details** and **Share**
+use a filtered summary of the current attempt. The full switch log is a
+separate option and can contain older sessions. The app defers its extra
+status check while iKernel prepares the guest. **Edit file** checks drafts
+and offers explicit values for incomplete switches such as `native-cellular`.
+The [CLI repair commands](../tools/oneios-tool/README.md) also keep a backup.
+The [configuration editor](https://github.com/akshaynexus/OneiOS/pull/313)
+also works with the 0.1.88 runtime catalog. Host tests, S24 Ultra log replay and
+APK signature and content checks passed. Phone UI verification is pending.
+
+The same runtime adds [missing launchd repair](https://github.com/akshaynexus/OneiOS/pull/309)
+for standard 24B156 installations, [shared storage reporting](https://github.com/akshaynexus/OneiOS/pull/311)
+for the native iPhone Data volume and [rear camera flashlight selection](https://github.com/akshaynexus/OneiOS/pull/310)
+on the base Galaxy S25. These changes have host coverage. The [GPU changes](https://github.com/akshaynexus/OneiOS/pull/312)
+include [S24 Ultra measurements](port-handoff/s26-compile.md) from a development build.
+The pressure threshold was never reached during that session. The [reconnect fix](port-handoff/gpu-host-reconnect.md)
+was host-tested separately.
+
+Release checks require the switch script, Android tool, V54 profile and five core guest
+files alongside the native binaries and Reims bundle. OneOS installs the matching helpers
+before native takeover on new and existing default V54 roots. No separate download is
+needed for DNS, AirPlay policy, audio, camera or GPS. SAPD remains a separate opt-in kit.
+The [S25 Ultra failure](https://github.com/akshaynexus/OneiOS/issues/299)
+was reproduced at the filesystem boundary. The repair is host-tested only.
 Users who opt in can choose to share eligible retained performance sessions as well as future
 sessions. Each retained run uses its recorded engine and version when available.
+The updated OneOS app keeps the latest session selected when the bounded preview has no engine.
+The runtime can still identify the engine from the full log during attestation. This change
+has JVM test coverage only.
 
 The runtime package:
 
@@ -146,14 +394,22 @@ enforces this on every package, and `runtime/package/test.sh` tests it:
   (`<name>.build.json`) written by `oneios-tool kernel build-record`: `builder` is `oneios-kernel`, `sha256` is the file's,
   `prelinked` and `kernelcache_kexts_added` are false, `apple_binary_inputs` is empty. A kernel collection
   (`MH_FILESET`) is refused with or without a record.
-- the other Mach-Os allowed are under `lib/guest/` only: our iOS plug-ins. Each must be a thin arm64 `MH_DYLIB` or
-  `MH_BUNDLE` (an executable, a kext, a kernel collection or a fat file is refused), signed ad hoc for iOS (Apple's
-  own code is never ad hoc signed) with an identifier that is not `com.apple.*`; a file of `NAME.bundle` must have the
+- our iOS plug-ins under `lib/guest/` must be thin arm64 `MH_DYLIB` or `MH_BUNDLE` files signed ad hoc for iOS
+  with an identifier outside `com.apple.*`. A file of `NAME.bundle` must have the
   CDHash that `NAME.build.json` beside the bundle lists for it. The Metal bundle goes whole (its `oneios-target`
   and a record of the same target), the capture plug-in only with it. On the bundle the laptop built on
   2026-11-24 (main c62f974) and on the capture plug-in the check passes; `oneios-package`'s tests and
   `runtime/package/test.sh` part 5 refuse a `com.apple.*` library that is not ad hoc, an executable, an unsigned
   library, a bundle file whose CDHash is not its record's, and a bundle without its record or target.
+- the V54 kit also permits exactly two signed arm64e executables under `lib/guest/ikernel/24B156/usr/libexec/`.
+  The packager checks the path, Mach-O type, signing identity and implementation marker of `idroid-dns`
+  and `ikernel-gpsd`. Only the OneiOS GPS bridge uses the stock service identity `com.apple.gpsd`, with
+  the `com.apple.gpsd.ikernel` dispatch marker. The audio bundle, its plist and the camera library also
+  have fixed paths. The companion under `Applications/OneiOS.app/` has one
+  signed arm64e executable with identifier `org.oneios.ControlCenter`, a matching
+  Info.plist and two PNG icons. The package uses `-2x` and `-3x` in the icon
+  names to fit the Android importer. The native installer restores `@2x` and
+  `@3x`. An incomplete kit fails packaging.
 
 A refusal ends with exit code 3 and no package. CI also refuses firmware-like names, Mach-O files and files over
 5 MiB in git (`.github/scripts/check-tracked-files.sh`), and a package with a member outside `runtime.json`,
@@ -399,7 +655,10 @@ plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files,
   `codesign --verify` on a standalone copy because the guest uses an embedded executable signature without a
   macOS bundle resource seal. It then uploads only the original executable, plist, wire marker and
   SHA-256 list as `ikernel-reims` for one day. The SDK stays on macOS. Ubuntu verifies those hashes after download
-  and again in the unpacked runtime. The pinned hosted seed excludes Reims so it cannot overwrite this build.
+  and again in the unpacked runtime. The same job publishes the audio driver and plist, ISP provider,
+  DNS and GPS executables as `ikernel-guest`. Their SHA-256 list is checked at both points too.
+  The native packager restricts the five guest paths and verifies the Mach-O types,
+  ad hoc signing identities and service markers. The pinned hosted seed excludes Reims.
 - **metal-plugin** on manual dispatch uses `xcode-27`. It fetches the pinned public sources, builds
   `NativeAdrenoMetal.bundle` and its `.gpuaddon` sidecar for the selected target, and uploads the bundle, build record,
   check report and build log as a separate artifact. It has no guest image-set input, so it accepts the absence of the
@@ -409,12 +668,16 @@ plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files,
   job. It does not publish a release or feed the runtime job.
 - **host-tests** and **runtime** run whenever non-app/non-doc paths change (or on a runtime release). Both
   cache the pinned NDK (`28.2.13676358`), `~/.rustup`, Cargo workspaces via `Swatinem/rust-cache`, and the pinned
-  `external/virglrenderer` + `external/XnuPrelink` checkouts (`scripts/setup/get-references.sh virglrenderer XnuPrelink`),
+  `external/virglrenderer`, `external/XnuPrelink` and `external/XnuPrelink-kb-fixtures`
+  checkouts (`scripts/setup/get-references.sh virglrenderer XnuPrelink`),
   and compile with `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_RELEASE_DEBUG=0`, and `-p oneios-tool` in
   `.github/scripts/setup-build.sh`. The Ubuntu 24.04 jobs resolve QEMU and Turnip build tools from Ubuntu's
   package sources so unrelated mirrors cannot block those installs. **host-tests** (`SETUP_QEMU=1`) runs `runtime/package/elf-check-test.sh`,
   `kernel/tests/host.sh`, and every executable `*/tests/host.sh` (`runtime/tests/host.sh`, `drivers/*/tests/host.sh`,
-  `userland/*/tests/host.sh`). **runtime** (`SETUP_QEMU=0`) runs `runtime/package/test.sh`, fetches the kernel
+  `userland/*/tests/host.sh`). It also checks the three pinned XnuPrelink fixtures, runs the phone benchmark
+  and [KB tests](port-handoff/kb-fixtures.md) and exercises [iKernel with eight test threads](port-handoff/awdl-test-isolation.md).
+  A separate [fileport run](port-handoff/fileport-limits.md) limits that process to 1,024 descriptors.
+  **runtime** (`SETUP_QEMU=0`) runs `runtime/package/test.sh`, fetches the kernel
   archives from every pin in `kernel/release-kernel.txt` plus the SHA-256-pinned guest plug-ins defined in
   `.github/release-guest-pin.txt`, builds the Android GPU components [as described here](building.md#native-runtime-build-ikernel-and-phone-ikernel),
   packages with `IKERNEL_DIR="$PWD/out/ikernel" oneios-tool build package --with-ikernel <version>`, verifies `drm2kgsl`,
@@ -968,6 +1231,7 @@ corecrypto symbols, releasable):
 | [`v0.1.79`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.79) | 2026-12-11 | `a742c1e9` | Published from the build laptop by `scripts/release/release.sh 0.1.79 --skip-tests` (exit 0; `runtime`, `apk`, and `kit` lanes passed). **Parallel DRM tile hashing + active-motion bypass, `24B156` `gpsd` crash-loop suppression on S24/S25 Ultra, and FairPlay relay Protobox fix** ([PR #241](https://github.com/akshaynexus/OneiOS/pull/241), [`1e0831cc`](https://github.com/akshaynexus/OneiOS/commit/1e0831cc)): `blob_tile_hashes()` fanned across 4 persistent copy-pool threads with bit-for-bit identical output plus adaptive bypass (next 24 frames go straight to parallel copy when `>= 50%` of pixels change at `< 40 ms` cadence); reversible `com.apple.gpsd` suppression extended to matched `SM-S928*`/`SM-S938*` on `24B156`; relay served through Protobox-allowed `FairPlayIOKitUserClient`. **Rebuilt kernels** `24B156` (`529782de4370`) and `24A446` (`0fe44627f0ba`) ([`a742c1e9`](https://github.com/akshaynexus/OneiOS/commit/a742c1e9)). Same OneOS `0.5.163` APK (vc 292). Runtime `oneios-runtime-0.1.79-arm64.tar.zst`, 65,125,482 bytes, SHA-256 `702c6496aeece3dc3cdf48f5d97a1d9e9e41726927432fcdf4c89b13968fa897`; `oneios-tool-0.1.79-android-arm64`, 23,076,064 bytes, SHA-256 `590e148ad4fabaea01a28efdb14cd0daf665e264d7cc789ce2059326d578ef41`; companion [`sapd-kit-0.1.79`](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.79), 1,313,375 bytes, SHA-256 `8930fea3344fb71f3be0f94662f084f79d9ae8723645ee5bd86e5d47dfc11ed2`. **Host-tested and prelink-audited only (not yet phone-booted)** |
 | [`v0.1.68`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.68) | 2026-12-08 | `1507a7f9` | Published from the build laptop by `scripts/release/release.sh 0.1.68 --runtime-only` (exit 0; `runtime` and `tests` lanes passed; plug-ins reused from `out/release-cache`). **Galaxy S26 (SM-S942U1 / `m1q` SM8850) 120 Hz thermal & daemon defaults + `boot-args-add` 4096-byte cap fix** ([`1507a7f9`](https://github.com/akshaynexus/OneiOS/commit/1507a7f9367fb837c9aa274ac22307eb1d6de169)): updated `galaxy-s26` to `gpu-level=deadline`, `gpu-anim-hold-ms=400`, `cpu-ui-hold-ms=100`, `thermal-cap-uclamp-max=320`, `thermal-cap-dwell-ms=60000`, `oneios-fault-around=8`, and 19 vetted `oneios-disable-jobs-add` daemon labels while keeping `clocks-top=hardware` (settings verified by SM-S942U1 `v0.1.66` telemetry dropping 120 Hz battery temp 51.0 °C → 43.5 °C at 2.3–5.1 ms GPU frame times, 0 dropped frames); raised `boot-args-add` max length from 512 → 4096 bytes across `xnuhost`, `oneios-switches`, and `oneios-conf` to match hosted `0130`. Also includes repo-wide Rust formatting + `rustfmt.toml` ([`82b38923`](https://github.com/akshaynexus/OneiOS/commit/82b38923144e7b9431e5668cab3472ba135f1a7c)) and CI `XnuPrelink` fix + parallelization ([`3a7a7e90`](https://github.com/akshaynexus/OneiOS/commit/3a7a7e90aa7d08c14deb60831704d2e5ebf74065)). S24 Ultra, S25 Ultra, and all other device defaults unchanged; same `v0.1.66` hosted `0130` kernels (`ecf0102bbee5`, `7822f14e94f2`) and OneOS `0.5.144` APK. Runtime `oneios-runtime-0.1.68-arm64.tar.zst`, 64,491,713 bytes (91 members), SHA-256 `b7e1cae302c2e68ba5eb1a00fa7f03f811caea3ff2ecf637958a9ca319eeb867`; `oneios-tool-0.1.68-android-arm64`, 22,044,776 bytes, SHA-256 `6bb264882b37ec358d76ec7107afeb92e94aa48b61bd23183ea39a96eb6bd0fc`. **Host-tested here (S26 settings phone-verified by community reporter on SM-S942U1 `v0.1.66`; this tarball not yet phone-booted)** |
 | [`v0.1.78`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.78) | 2026-12-11 | `22a7ea98` | Published from the build laptop by `scripts/release/release.sh 0.1.78 --skip-tests` (exit 0; `runtime`, `apk`, and `kit` lanes passed). **S24 Ultra usage-based GPU/CPU ramping + `oneios-fault-around=8` + 300 Mbps host & guest Wi-Fi + FairPlay/CoreFP `/data/app/~~` split-APK fix + Camera/Display/GPU/Metal RT fixes**: restores S24 Ultra `gpu-level=hold`, `gpu-anim-hold-ms=1200`, `cpu-ui-hold-ms=250` while keeping DRM acceleration, adds `oneios-fault-around=8`, softens case thermal cap to `640`/`30000 ms`, adds host `virtio_net::RxBatch` IRQ coalescing + 64-frame multi-batch AF_PACKET RX draining with `EINVAL` FISA retry, and ships rebuilt 256-entry NAPI Wi-Fi hosted kernels `24B156` (`02f0226a4a73`) and `24A446` (`f325dc2711b8`) ([PR #239](https://github.com/akshaynexus/OneiOS/pull/239), [`4f005c5d`](https://github.com/akshaynexus/OneiOS/commit/4f005c5d)); includes GPU worker wake ([PR #235](https://github.com/akshaynexus/OneiOS/pull/235)), Display KMS scanout ownership ([PR #236](https://github.com/akshaynexus/OneiOS/pull/236)), Camera rejected preview recovery ([PR #237](https://github.com/akshaynexus/OneiOS/pull/237)), Metal RT idle pipeline cache checkpoint ([PR #238](https://github.com/akshaynexus/OneiOS/pull/238)), and OneOS `0.5.163` (vc 292, fork [`8ba71360`](https://github.com/akshaynexus/OneOS/commit/8ba71360)) fixing FairPlay `corefp-place` on Android 11+ `/data/app/~~` paths, Play Store split APKs, and `system`-owned APKs (plus `v0.1.77`'s `finish kernel` `kernel/xnu.macho` fix). Runtime `oneios-runtime-0.1.78-arm64.tar.zst`, 65,108,134 bytes, SHA-256 `dfd45239ebfa2ad1b4d2a255a97f2b587d3036a5075190ca453d967525c43133`; `oneios-tool-0.1.78-android-arm64`, 23,076,064 bytes, SHA-256 `2aff80ea00de848880fc31f613ea51027851598cddf5d2bb951fd5dca1a04566`; APK `OneOS-oneios-0.5.163-debug.apk`, 87,209,171 bytes, SHA-256 `2108db33a33b0e43f5b2b0e446d1058fb0d2a5a28143ccc575f77bd36002c78a`; companion [`sapd-kit-0.1.78`](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.78), 1,313,380 bytes, SHA-256 `e945b75403aa81caf264738345efb86afea0af770ce23f3cd3d45f6d3c11cc88`. **Host-tested and prelink-audited only (not yet phone-booted)** |
+| [`v0.1.92`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.92) | 2026-12-15 | [`07760262`](https://github.com/akshaynexus/OneiOS/commit/07760262) | `scripts/release/release.sh 0.1.92 --skip-tests` published the runtime, Android tool, OneOS 0.5.183 (312) and [SAPD kit](https://github.com/akshaynexus/OneiOS/releases/tag/sapd-kit-0.1.92). Upload digests verified. SM-S928B reached Home on 24B156 and returned to One UI enforcing. [Measurements and limitations](gpu.md#s24-ultra-release-check-on-15-december-2026). |
 
 
 Every release **through v0.1.49** above holds the runtime package only (the old `release.yml`); the fork's APK was
@@ -1089,6 +1353,12 @@ The OneOS app files OneiOS reports (`POST /api/reports`) and the opt-in session 
 `BuildConfig.ONEIOS_TRACKER_KEY` (the fork's `app/build.gradle.kts`: `-Poneios.trackerKey`, `ONEIOS_TRACKER_KEY`, or
 `~/.oneios-tracker-key`). An APK without it only offers "Copy & open GitHub": every APK up to v0.1.80 was built that
 way, and the tracker had no report at all on 2026-12-12.
+
+**Report verification.** Check that a blank problem description keeps the draft open,
+that a report needs no optional notes or logs, and that two earlier logs can be selected
+without the latest session. Reports label installed versions separately from versions
+in the selected logs. The Android model tests exercise these cases without submitting a report.
+
 - **Build machine:** the key in `~/.oneios-tracker-key` (one line, `chmod 600`). `scripts/release/release.sh`
   passes it to Gradle and checks that the key's string is in the APK's dex. The key is optional: any other
   machine (a fork, a contributor) builds an APK without it, with a warning. Only on the owner's release machines

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use onebridges::hw::host_device::host_read;
 use xh_core::{loge, logi};
 
-use super::bridge::{Bridge, Paths};
+use super::bridge::{Bridge, Paths, TorchMode};
 use super::childlog::{self, Event};
 use super::control_link::{self, ControlLink, Display as ControlDisplay, Reports as ControlReports};
 use super::options::{self, Panel, RefreshSource, Resources, Settings};
@@ -107,6 +107,32 @@ fn set_env_var(out: &mut Vec<String>, key: &str, value: &str) {
     out.push(format!("{prefix}{value}"));
 }
 
+// Android's inherited shell home may disappear behind the session's /data bind.
+// Reims uses HOME/.cache. Android Mesa defaults its own cache off because EGL normally
+// supplies a blob cache. Native Vulkan has no EGL layer to do that work.
+fn gpu_cache_env(env: &mut Vec<String>, data: &str, usable: impl Fn(&str) -> bool) {
+    if !data.starts_with('/') || data == "/" {
+        return;
+    }
+    if !env.iter().any(|e| e.starts_with("MESA_SHADER_CACHE_DISABLE=")) {
+        env.push("MESA_SHADER_CACHE_DISABLE=false".into());
+    }
+    if !env.iter().any(|e| e.starts_with("MESA_SHADER_CACHE_DIR=") || e.starts_with("MESA_GLSL_CACHE_DIR=")) {
+        env.push(format!("MESA_SHADER_CACHE_DIR={}/.cache", data.trim_end_matches('/')));
+    }
+    if env
+        .iter()
+        .filter_map(|e| e.strip_prefix("HOME="))
+        .any(|home| home.starts_with('/') && home != "/" && usable(home))
+    {
+        return;
+    }
+    set_env_var(env, "HOME", data);
+    if !env.iter().any(|e| e.starts_with("XDG_CACHE_HOME=")) {
+        env.push(format!("XDG_CACHE_HOME={}/.cache", data.trim_end_matches('/')));
+    }
+}
+
 /// Child environment for `ikernel-gpuhost`:
 /// - prepends `<runtime>/lib` (and `<runtime>/lib/ikernel-gpu` when present) to `LD_LIBRARY_PATH` so
 ///   `libreims_vgpu.so` resolves to the staged patched library before any system path;
@@ -185,9 +211,26 @@ pub fn gpu_host_env_for_settings(
     out
 }
 
+// The eventless swap queue belongs to ikernel. Keep pacing scoped to the S24 Ultra GPU path
+// even if the supervisor inherited an override for another session.
+fn swap_pacing_env(env: &mut Vec<String>, settings: &Settings, s24_ultra: bool) {
+    if !s24_ultra || settings.gpu_host().is_none() || settings.gpu_driver().is_none() {
+        env.retain(|e| !e.starts_with("IKERNEL_SWAP_PACING="));
+    } else if settings.was_set("ikernel-swap-pacing") || !env.iter().any(|e| e.starts_with("IKERNEL_SWAP_PACING=")) {
+        set_env_var(env, "IKERNEL_SWAP_PACING", if settings.swap_pacing { "1" } else { "0" });
+    }
+}
+
 /// Child environment for `ikernel` including `IDROID_RESOLV_CONF` and 120 FPS rollback switches from `Settings`.
-pub fn ikernel_env(base_env: &[String], settings: &Settings, resolv_conf: Option<&str>) -> Vec<String> {
+pub fn ikernel_env(
+    base_env: &[String],
+    settings: &Settings,
+    resolv_conf: Option<&str>,
+    return_reserve: u64,
+) -> Vec<String> {
     let mut out = base_env.to_vec();
+    // Guest memory queries must leave the configured One UI return headroom intact.
+    set_env_var(&mut out, "ONEIOS_RETURN_RESERVE_BYTES", &return_reserve.to_string());
     if let Some(resolv) = resolv_conf
         .filter(|_| !base_env.iter().any(|v| v.strip_prefix("IDROID_RESOLV_CONF=").is_some_and(|p| !p.is_empty())))
     {
@@ -228,6 +271,10 @@ fn baseband_enabled(config: &Config, env_requested: bool) -> bool {
     config.session_mode == crate::config::SessionMode::Takeover
         && config.native_cellular != Some(false)
         && (config.native_cellular_request() == Some(true) || env_requested)
+}
+
+fn s25_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled: bool, simulated: bool) -> bool {
+    enabled && !simulated && profile == "galaxy-s25-ultra" && crate::session::native_cellular_host(profile, facts)
 }
 
 fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
@@ -307,7 +354,9 @@ pub fn main(config: &Config) -> i32 {
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
     let panel = Panel { width, height, hz };
     let host_root = if config.host_root.is_empty() { "/" } else { &config.host_root };
-    let model = host_read(&config.host_props, &config.host_root).ok().map(|facts| facts.model).unwrap_or_default();
+    let facts = host_read(&config.host_props, &config.host_root).unwrap_or_default();
+    let s25_ultra = onebridges::thermal::is_s25_ultra(&facts);
+    let model = facts.model;
     let layout = PanelLayout::new(&model, panel, s.gpu_host().is_some());
     let panel = layout.guest;
     if layout.turned() {
@@ -365,13 +414,28 @@ pub fn main(config: &Config) -> i32 {
     } else {
         String::new()
     };
+    let baseband_enabled = baseband_enabled(config, std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1"));
+    let baseband_sim = std::env::var("ONEIOS_BASEBAND_SIM").is_ok_and(|v| v == "1");
+    // Recheck the physical phone. A forced profile, saved property dump or
+    // inherited environment variable cannot enable cellular changes on the S24.
+    let s25_pdn = cfg!(target_os = "android")
+        && baseband_enabled
+        && !baseband_sim
+        && config.wifi != crate::config::Wifi::Cell
+        && !std::env::var("ONEIOS_S25_PDN").is_ok_and(|v| v == "0")
+        && config.host.as_ref().is_some_and(|host| {
+            host_read("", "")
+                .is_ok_and(|physical| s25_pdn_allowed(host.0.name, &physical, baseband_enabled, baseband_sim))
+        });
     let paths = Paths {
         bin: format!("{}/bin", config.runtime),
         scratch: s.scratch.clone(),
         root_parent,
         battery_socket: s.battery_socket(),
         torch_socket: s.torch_socket(),
+        torch_mode: TorchMode::select(&model, &std::env::var("ONEIOS_TORCH_BACKEND").unwrap_or_default()),
         s24_ultra: model.starts_with("SM-S928"),
+        s25_ultra,
         touch_wake: super::touch::WakePolicy::for_host(
             config.touch_wake_gesture && super::touch::wake_gesture_policy_from_env(),
             &model,
@@ -383,8 +447,9 @@ pub fn main(config: &Config) -> i32 {
         brightness_socket: s.brightness_socket(),
         gnss_socket: s.gnss_socket(),
         baseband_socket: s.baseband_socket(),
-        baseband_enabled: baseband_enabled(config, std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1")),
-        baseband_sim: std::env::var("ONEIOS_BASEBAND_SIM").is_ok_and(|v| v == "1"),
+        baseband_enabled,
+        baseband_sim,
+        s25_pdn,
         codec_socket: s.codec_socket(),
         carplay_enabled: s.carplay || std::env::var("ONEIOS_IKERNEL_CARPLAY").is_ok_and(|v| v == "1"),
         carplay_socket: s.carplay_socket(),
@@ -535,6 +600,19 @@ fn run_children(
             let cache = Path::new(&config.data).join("reims-cache");
             set_env_var(&mut gpu_env, "ONEIOS_GPU_CACHE_DIR", &cache.to_string_lossy());
         }
+        if bridge.is_s24_ultra() && gpu_driver.is_some() {
+            gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
+            if s.swap_pacing && !gpu_env.iter().any(|e| e.starts_with("IKERNEL_QUEUE_DISPLAY=")) {
+                gpu_env.push("IKERNEL_QUEUE_DISPLAY=1".into());
+            }
+        }
+        if bridge.is_s24_ultra()
+            && gpu_driver.is_some()
+            && s.scanout_ubwc
+            && !gpu_env.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC="))
+        {
+            gpu_env.push("IKERNEL_SCANOUT_UBWC=1".into());
+        }
         logi!("ikernel: gpu host: {}", argv.join(" "));
         // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
         // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).
@@ -566,7 +644,9 @@ fn run_children(
     }
     let argv = options::argv(s, layout.guest);
     logi!("ikernel: {}", argv.join(" "));
-    let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref());
+    let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
+    swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra());
+    set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
     if bridge.pen_stylus_active() {
@@ -628,6 +708,26 @@ mod tests {
         assert!(!PanelLayout::new("SM-S928B", p, true).turned());
         assert!(!PanelLayout::new("SM-X710", p, false).turned());
         assert!(!PanelLayout::new("SM-X710", l.guest, true).turned());
+    }
+
+    #[test]
+    fn host_pdn_is_exclusive_to_a_matched_native_s25_ultra() {
+        let mut facts = onebridges::hw::HostFacts {
+            model: "SM-S938B".into(),
+            device: "pa3q".into(),
+            soc_model: "SM8750".into(),
+            ..Default::default()
+        };
+        let profile = "galaxy-s25-ultra";
+        assert!(s25_pdn_allowed(profile, &facts, true, false));
+        assert!(!s25_pdn_allowed(profile, &facts, false, false));
+        assert!(!s25_pdn_allowed(profile, &facts, true, true));
+        assert!(!s25_pdn_allowed("galaxy-s24-ultra", &facts, true, false));
+        facts.model = "SM-S928B".into();
+        facts.device = "e3q".into();
+        facts.soc_model = "SM8650".into();
+        assert!(!s25_pdn_allowed(profile, &facts, true, false));
+        assert!(!s25_pdn_allowed("galaxy-s24-ultra", &facts, true, false));
     }
 
     #[test]
@@ -736,6 +836,41 @@ mod tests {
     }
 
     #[test]
+    fn gpu_cache_uses_private_data_when_android_home_is_hidden() {
+        for home in ["HOME=/", "HOME=", "HOME=/data/local/tmp"] {
+            let mut env = vec![home.to_owned()];
+            gpu_cache_env(&mut env, "/data/data", |_| false);
+            assert!(env.contains(&"HOME=/data/data".to_owned()));
+            assert!(env.contains(&"XDG_CACHE_HOME=/data/data/.cache".to_owned()));
+            assert!(env.contains(&"MESA_SHADER_CACHE_DISABLE=false".to_owned()));
+            assert!(env.contains(&"MESA_SHADER_CACHE_DIR=/data/data/.cache".to_owned()));
+        }
+        let mut env = vec!["HOME=/custom".to_owned(), "XDG_CACHE_HOME=/kept".to_owned()];
+        gpu_cache_env(&mut env, "/data/data", |_| true);
+        assert_eq!(&env[..2], ["HOME=/custom", "XDG_CACHE_HOME=/kept"]);
+        assert_eq!(&env[2..], ["MESA_SHADER_CACHE_DISABLE=false", "MESA_SHADER_CACHE_DIR=/data/data/.cache"]);
+        gpu_cache_env(&mut env, "/data/data", |_| false);
+        assert_eq!(env.len(), 4);
+        assert_eq!(env[0], "XDG_CACHE_HOME=/kept");
+        assert_eq!(env[3], "HOME=/data/data");
+    }
+
+    #[test]
+    fn turnip_cache_preserves_explicit_policy_and_requires_private_data() {
+        for key in ["MESA_SHADER_CACHE_DIR", "MESA_GLSL_CACHE_DIR"] {
+            let mut env = vec!["HOME=/custom".into(), "MESA_SHADER_CACHE_DISABLE=true".into(), format!("{key}=/kept")];
+            let before = env.clone();
+            gpu_cache_env(&mut env, "/data/data/", |_| true);
+            assert_eq!(env, before);
+        }
+        for path in ["", "/", "relative"] {
+            let mut env = Vec::new();
+            gpu_cache_env(&mut env, path, |_| false);
+            assert!(env.is_empty());
+        }
+    }
+
+    #[test]
     fn gpu_host_env_sets_hosted_turnip_tu_debug_default_without_overwriting() {
         let base = vec!["PATH=/system/bin".to_owned()];
         let env_turnip = gpu_host_env(&base, "/data/runtime", true, &|_| false);
@@ -754,15 +889,47 @@ mod tests {
     }
 
     #[test]
+    fn swap_pacing_requires_the_s24_ultra_gpu_path_and_honors_overrides() {
+        let mut s = Settings::default();
+        s.resolve("/rt", "/img", "/data", &|_| true);
+        let mut env = Vec::new();
+        swap_pacing_env(&mut env, &s, true);
+        assert_eq!(env, ["IKERNEL_SWAP_PACING=1"]);
+        env[0] = "IKERNEL_SWAP_PACING=0".into();
+        swap_pacing_env(&mut env, &s, true);
+        assert_eq!(env, ["IKERNEL_SWAP_PACING=0"]);
+        s.set("ikernel-swap-pacing", "1").unwrap();
+        swap_pacing_env(&mut env, &s, true);
+        assert_eq!(env, ["IKERNEL_SWAP_PACING=1"]);
+        s.set("ikernel-swap-pacing", "0").unwrap();
+        swap_pacing_env(&mut env, &s, true);
+        assert_eq!(env, ["IKERNEL_SWAP_PACING=0"]);
+
+        s.set("ikernel-swap-pacing", "1").unwrap();
+        swap_pacing_env(&mut env, &s, false);
+        assert!(env.is_empty());
+        for key in ["ikernel-gpu-host", "ikernel-gpu-driver"] {
+            let mut off = s.clone();
+            off.set(key, "off").unwrap();
+            let mut env = vec!["IKERNEL_SWAP_PACING=1".into()];
+            swap_pacing_env(&mut env, &off, true);
+            assert!(env.is_empty());
+        }
+    }
+
+    #[test]
     fn rollback_120fps_env_vars_wire_to_ikernel_and_gpuhost() {
         let base = vec!["PATH=/system/bin".to_owned()];
 
         // Defaults emit none of the rollback override variables.
         let defaults = Settings::default();
-        let ik_default = ikernel_env(&base, &defaults, Some("/tmp/resolv.conf"));
+        let ik_default = ikernel_env(&base, &defaults, Some("/tmp/resolv.conf"), 1536 << 20);
+        assert!(ik_default.contains(&"ONEIOS_RETURN_RESERVE_BYTES=1610612736".to_owned()));
         assert!(ik_default.contains(&"IDROID_RESOLV_CONF=/tmp/resolv.conf".to_owned()));
-        let explicit = vec!["IDROID_RESOLV_CONF=/local/servers".to_owned()];
-        let env = ikernel_env(&explicit, &defaults, Some("/tmp/resolv.conf"));
+        let explicit = vec!["IDROID_RESOLV_CONF=/local/servers".to_owned(), "ONEIOS_RETURN_RESERVE_BYTES=0".to_owned()];
+        let env = ikernel_env(&explicit, &defaults, Some("/tmp/resolv.conf"), 2048 << 20);
+        assert!(env.contains(&"ONEIOS_RETURN_RESERVE_BYTES=2147483648".to_owned()));
+        assert!(!env.contains(&explicit[1]));
         assert!(env.contains(&explicit[0]));
         assert_eq!(env.iter().filter(|v| v.starts_with("IDROID_RESOLV_CONF=")).count(), 1);
         assert!(!ik_default.iter().any(|e| e.starts_with("IKERNEL_VSYNC=")));
@@ -781,7 +948,7 @@ mod tests {
         rolled_back.set("ikernel-gpu-deadline-submit", "0").unwrap();
         rolled_back.set("ikernel-scanout-ubwc", "0").unwrap();
 
-        let ik_rb = ikernel_env(&base, &rolled_back, None);
+        let ik_rb = ikernel_env(&base, &rolled_back, None, 0);
         assert!(ik_rb.contains(&"IKERNEL_VSYNC=0".to_owned()));
         assert!(ik_rb.contains(&"IKERNEL_SWAP_RELEASE=0".to_owned()));
         assert!(!ik_rb.iter().any(|e| e.starts_with("IKERNEL_REFRESH_LEGACY=")));

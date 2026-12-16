@@ -600,6 +600,7 @@ pub struct BasebandConfig {
     pub socket_path: String,
     /// Run against `onebridges::baseband`'s in-process simulated QRTR endpoint (`baseband=sim`, host tests).
     pub simulated: bool,
+    pdn_scratch: Option<String>,
     /// Optional explicit IMEI override (never logged; passed to guest only when explicitly configured).
     pub imei: Option<String>,
     /// Optional explicit baseband firmware version override (falls back to `getprop gsm.version.baseband`).
@@ -608,7 +609,7 @@ pub struct BasebandConfig {
 
 impl BasebandConfig {
     pub fn new(socket_path: String, simulated: bool) -> Self {
-        Self { socket_path, simulated, imei: None, baseband_version: None }
+        Self { socket_path, simulated, pdn_scratch: None, imei: None, baseband_version: None }
     }
 }
 
@@ -649,7 +650,7 @@ pub fn probe_qrtr() -> Result<(), i32> {
 }
 
 /// Scans Linux network interfaces via `getifaddrs(3)` for an active `UP` cellular `rmnet_data*` / `v4-rmnet*` uplink.
-fn scan_active_rmnet(data_prefix: Option<&str>) -> Option<(String, String)> {
+fn scan_active_rmnet(data_prefix: Option<&str>, pdn: bool) -> Option<(String, String)> {
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs allocates a linked list freed by freeifaddrs below.
     if unsafe { libc::getifaddrs(&raw mut ifap) } != 0 || ifap.is_null() {
@@ -666,7 +667,7 @@ fn scan_active_rmnet(data_prefix: Option<&str>) -> Option<(String, String)> {
         }
         // SAFETY: ifa_name is a NUL-terminated C string.
         let Ok(name) = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_str() else { continue };
-        if kind_of(name, data_prefix) != UplinkKind::Cellular {
+        if (pdn && name != "rmnet_data7") || kind_of(name, data_prefix) != UplinkKind::Cellular {
             continue;
         }
         let up = (ifa.ifa_flags & (libc::IFF_UP as libc::c_uint)) != 0;
@@ -720,6 +721,17 @@ fn serving_slot(first: SimSlotCode, second: SimSlotCode, radio: bool) -> u8 {
     }
 }
 
+// An explicit S25 data selection may disambiguate two ready SIMs. Never
+// substitute a different ready SIM when the selected one is unavailable.
+fn selected_slot(first: SimSlotCode, second: SimSlotCode, radio: bool, selected: u8) -> u8 {
+    match selected {
+        0 => serving_slot(first, second, radio),
+        1 if radio && first == SimSlotCode::Ready => 1,
+        2 if radio && second == SimSlotCode::Ready => 2,
+        _ => 0,
+    }
+}
+
 struct NativeSession {
     backend: Option<NativeQmuxBackend>,
     radio_power_on: bool,
@@ -746,7 +758,15 @@ pub struct NativeBasebandBackend {
 
 impl NativeBasebandBackend {
     pub fn new(cfg: BasebandConfig) -> Self {
-        Self { cfg, session: Mutex::new(NativeSession::default()) }
+        let mut session = NativeSession::default();
+        if cfg.pdn_scratch.is_some() {
+            session.active_data_slot = match std::env::var("ONEIOS_CELL_SLOT").as_deref() {
+                Ok("1") => 1,
+                Ok("2") => 2,
+                _ => 0,
+            };
+        }
+        Self { cfg, session: Mutex::new(session) }
     }
 }
 
@@ -772,33 +792,41 @@ impl BasebandBackend for NativeBasebandBackend {
         if st.backend.is_some() {
             return Ok(());
         }
-        let backend = NativeQmuxBackend::start_for_native_guest(
-            self.cfg.simulated,
-            Box::new(move |_generation, kind, body| match kind {
-                OB_BB_STATE => {
-                    if let Some(s) = ObBbState::parse(body) {
-                        on_event(BackendEvent::State { link: s.link, stage: s.stage });
+        let send: onebridges::baseband::Callback = Box::new(move |_generation, kind, body| match kind {
+            OB_BB_STATE => {
+                if let Some(s) = ObBbState::parse(body) {
+                    on_event(BackendEvent::State { link: s.link, stage: s.stage });
+                }
+            }
+            OB_BB_DATA => {
+                if let Some((hdr, frame)) = body.split_at_checked(ObBbIf::SIZE) {
+                    let iface = ObBbIf::read_from(hdr).iface;
+                    if is_qmux_interface(iface) && !frame.is_empty() {
+                        on_event(BackendEvent::QmuxFrame { iface, bytes: frame.to_vec() });
                     }
                 }
-                OB_BB_DATA => {
-                    if let Some((hdr, frame)) = body.split_at_checked(ObBbIf::SIZE) {
-                        let iface = ObBbIf::read_from(hdr).iface;
-                        if is_qmux_interface(iface) && !frame.is_empty() {
-                            on_event(BackendEvent::QmuxFrame { iface, bytes: frame.to_vec() });
-                        }
+            }
+            OB_BB_PACKET => {
+                if let Some((hdr, ip)) = body.split_at_checked(ObBbPacket::SIZE) {
+                    let unit = ObBbPacket::read_from(hdr).unit;
+                    if unit < OB_BB_DATA_UNITS && !ip.is_empty() {
+                        on_event(BackendEvent::IpPacket { unit, bytes: ip.to_vec() });
                     }
                 }
-                OB_BB_PACKET => {
-                    if let Some((hdr, ip)) = body.split_at_checked(ObBbPacket::SIZE) {
-                        let unit = ObBbPacket::read_from(hdr).unit;
-                        if unit < OB_BB_DATA_UNITS && !ip.is_empty() {
-                            on_event(BackendEvent::IpPacket { unit, bytes: ip.to_vec() });
-                        }
-                    }
-                }
-                _ => {}
-            }),
-        )
+            }
+            _ => {}
+        });
+        let backend = if let Some(scratch) = &self.cfg.pdn_scratch {
+            let policy = onebridges::baseband::PdnConfig {
+                scratch: CString::new(scratch.as_str()).map_err(|_| "invalid PDN scratch path")?,
+                radio: st.radio_power_on,
+                enabled: st.data_enabled,
+                slot: st.active_data_slot,
+            };
+            NativeQmuxBackend::start_with_pdn(policy, send)
+        } else {
+            NativeQmuxBackend::start_for_native_guest(self.cfg.simulated, send)
+        }
         .map_err(|e| format!("failed to start native baseband worker: {e}"))?;
         st.backend = Some(backend);
         Ok(())
@@ -918,8 +946,13 @@ impl BasebandBackend for NativeBasebandBackend {
         let props = Props::from_getprop(&props_text);
         let sim1 = props.sim.first().map(SimSlotCode::from_sim_state).unwrap_or(SimSlotCode::NotReady);
         let sim2 = props.sim.get(1).map(SimSlotCode::from_sim_state).unwrap_or(SimSlotCode::Absent);
-        let active_slot = serving_slot(sim1, sim2, radio_power_on && !props.airplane);
-        let registered = active_slot != 0 && registration == Some(1);
+        let radio = radio_power_on && !props.airplane;
+        let selected = if self.cfg.pdn_scratch.is_some() { active_slot_pref } else { 0 };
+        let active_slot = selected_slot(sim1, sim2, radio, selected);
+        // Our serving-system observation is not subscription-specific. Never
+        // attribute a shared NAS sample to one of two ready cards.
+        let known = active_slot != 0 && active_slot == serving_slot(sim1, sim2, radio);
+        let registered = known && registration == Some(1);
         let (carrier, rat) = if registered {
             let idx = usize::from(active_slot - 1);
             (
@@ -929,10 +962,14 @@ impl BasebandBackend for NativeBasebandBackend {
         } else {
             (String::new(), RatCode::Unknown)
         };
-        let rmnet = if registered && data_enabled { scan_active_rmnet(props.data_prefix.as_deref()) } else { None };
+        let rmnet = if registered && data_enabled {
+            scan_active_rmnet(props.data_prefix.as_deref(), self.cfg.pdn_scratch.is_some())
+        } else {
+            None
+        };
 
         let mut flags = 0u32;
-        if active_slot != 0 && matches!(registration, Some(0..=3)) {
+        if known && matches!(registration, Some(0..=3)) {
             flags |= INFO_REG_KNOWN;
         }
         if probe_qrtr().is_ok() {
@@ -1003,6 +1040,13 @@ impl BasebandBackend for NativeBasebandBackend {
             return Err(-libc::EINVAL);
         }
         let mut st = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.cfg.pdn_scratch.is_some() {
+            let backend = st.backend.as_ref().ok_or(-libc::ENOTCONN)?;
+            let selected = if slot == 0 { st.active_data_slot } else { slot };
+            if !backend.try_set_native_data(enable, selected) {
+                return Err(-libc::EAGAIN);
+            }
+        }
         st.data_enabled = enable;
         if slot != 0 {
             st.active_data_slot = slot;
@@ -1092,8 +1136,16 @@ pub struct BasebandServer {
 impl BasebandServer {
     /// Probes Linux QRTR availability (unless `simulated` is true) and starts listening on `socket_path`.
     /// Returns `None` cleanly if QRTR is unavailable.
+    #[cfg(test)]
     pub fn start(socket_path: String, simulated: bool) -> Option<Self> {
-        let cfg = BasebandConfig::new(socket_path, simulated);
+        Self::start_configured(socket_path, simulated, None)
+    }
+
+    pub(super) fn start_configured(socket_path: String, simulated: bool, scratch: Option<String>) -> Option<Self> {
+        let mut cfg = BasebandConfig::new(socket_path, simulated);
+        if !simulated {
+            cfg.pdn_scratch = scratch;
+        }
         if !simulated {
             match probe_qrtr() {
                 Ok(()) => logi!("ikernel: baseband: probed AF_QIPCRTR ok (read-only)"),
@@ -1846,6 +1898,16 @@ mod tests {
         assert_eq!(serving_slot(Ready, Ready, true), 0);
         assert_eq!(serving_slot(Absent, Absent, true), 0);
         assert_eq!(serving_slot(NotReady, Locked, true), 0);
+    }
+
+    #[test]
+    fn data_preference_never_falls_back_to_another_sim() {
+        use SimSlotCode::*;
+        assert_eq!(selected_slot(Ready, Ready, true, 0), 0);
+        assert_eq!(selected_slot(Ready, Ready, true, 2), 2);
+        assert_eq!(selected_slot(Ready, Absent, true, 2), 0);
+        assert_eq!(selected_slot(Locked, Ready, true, 1), 0);
+        assert_eq!(selected_slot(Ready, Ready, false, 1), 0);
     }
 
     #[test]

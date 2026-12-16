@@ -1,5 +1,26 @@
 # iOS 27 userland for OneiOS
 
+Native iKernel firmware preparation retains the Astronomy, Weather, Emoji,
+Gradient, Kaleidoscope, Pride and Unity apps in `/Applications` for the
+Settings wallpaper gallery.
+On a V54 guest update, the installer checks known built-in providers in
+PosterBoard store 61. If every snapshot in a version 0 descriptor cache
+has just `Contents/Info.plist` and an empty `Resources` directory, it parks
+`SnapshotCache.cachedb` beside the original path with a
+`.oneios-incomplete` suffix. PosterBoard can then recreate the thumbnails.
+The installer preserves existing backups, mixed caches, personal wallpaper
+configurations and other store versions.
+On existing V54 roots, guest updates move these bundles back from
+`/private/var/staged_system_apps/.pruned` when the destination is absent
+and the parked directory contains a regular `Info.plist`. The migration clears
+the internal daemon's LaunchServices registration stores once so the next
+boot scans the restored apps. Other parked apps and saved wallpaper pairs
+remain in place. When an installed provider has an extension directory,
+its matching `System/Library/AppPlaceholders` stub moves to
+`System/Library/Posters/<app>.placeholder`. This prevents an automatic
+removal request from killing the built-in provider while it populates
+the gallery. The downloadable metadata stays in place.
+
 Owner: userland. Code: `userland/`. Date: 2026-11-11.
 
 **State: run on the real root and booted on the PC; nothing has run on the phone.** `oneios-tool build image` with
@@ -156,7 +177,7 @@ always keep stock presentation. Live Activities expand unless the user disables 
 changes compact geometry and Standard restores the stock layout.
 
 [S24 Ultra boot 40](port-handoff/island-boot39.md#boot-40-on-s24-ultra) confirmed discovery of both
-covers and exposed repeated opacity updates after charging dismissal. The mask fix is host-tested only.
+covers and exposed repeated opacity updates after charging dismissal. The [Punch Dot follow-up](../userland/ultra-island/README.md#idle-container-and-the-frame-rate-assertion-loop) kept the idle primary at stock geometry when a compact sensor cover was attached. It reduced measured post-drag SpringBoard CPU on the S24 Ultra. Off remains host-tested only.
 
 ## 4. Daemons: keep, idle, replace, disable (`userland/config/daemons.toml`)
 
@@ -172,6 +193,18 @@ The file holds every label with its reason; `roottweak daemons` prints it. Summa
 | disable: loops | 3 | aonsensed and prngseedd (respawn loops, 2026-11-22: section 11); axassetsd: it lists the speech synthesis audio units (SiriAUSP, MacinTalkAUSP, MauiAUSP, KonaSynthesizer), which were started four at a time and killed by SIGKILL 3-4 s later, still in dyld, every 8-10 s; their corpses filled the kernel's limit. Cost: Accessibility's downloadable assets. A Data store from an older seed gets it from the kernel (hosted 0053) | this phone, 2026-11-12 (`kernel/patches/oneios-hosted/README.md`, 0053) |
 | disable: telemetry (on by default since 2026-11-23) | 18 | osanalyticshelper (out of keep) and its second job osanalyticshelper.agent (its "agent-init", started by a Trial notification after the network comes up: with only the first disabled it still ran at 15-49% of a CPU, 2026-11-23 20:23; hosted 0094) and the analytics, telemetry and diagnostics uploaders of vphone's base list (analyticsagent, audio, ecosystem, geo, input and wifi analytics, wirelessinsightsd, cloud, hang, USB and SQLite telemetry, diagnosticextensionsd, diagnosticspushd, symptomsd-diag, rtcreportingd, perfpowermetricd). In the session of 2026-11-23 18:24 osanalyticshelper used 55-103 % of a CPU for minutes after the Wi-Fi join (70895 page faults in 10.4 s of its 13.7 s), every guest CPU busy. ReportCrash stays: a crash still gets its `.ips` (OSALog with a writing block does not use the helper); nothing is submitted. A Data store from an older seed gets it from the kernel (hosted 0093, 0053's list; 0092's enable list no longer has them). Both osanalyticshelper jobs, diagnosticextensionsd and symptomsd-diag are `DisableAllowed = false` (row DisableAllowed above): on the sealed root launchd ran them although disabled until hosted 0098 (osanalyticshelper at 31-85 % in the session of 2026-11-24 01:17, with 0093 and 0094 in) | this phone, 2026-11-23 (`kernel/patches/oneios-hosted/README.md`, 0093) |
 | off by default | store 2, fewest 8, bringup-26 9 | Each costs a feature or is unverified on 27; `--group NAME` | vphone; iOSPlus10 iOS 26 |
+
+On [first V54 preparation](building.md#first-ikernel-switch-on-iphone182-24b156)
+the runtime installs its Reims bundle, builds the native registry and identity,
+and applies native launchd policy before publishing the root. OneOS also updates
+existing default roots with a matching V54 DeviceTree on the next iKernel switch.
+It stages the DNS and GPS executables, the audio driver and plist, and the ISP provider
+with the DNS-SD job changes. The AirPlay clock default and Camera format only fill
+missing choices. A HAL inventory failure retains the current camera profile.
+The updater saves replaced files until the group is installed and rolls them back
+on a write error. It writes the digest of the runtime checksum list last. A matching
+digest skips the next update. An interrupted `.ikernel-guest-update` is preserved
+for inspection. The manual guest kit is still used for optional Island controls.
 
 Native iPhone roots keep `duetexpertd` and `mobileassetd` on demand for PosterBoard. The v14 launchd policy
 preserves `com.apple.proactive.FaceSuggestions.xpc` and lets the MobileAsset service prepare DuetExpertCenter's
@@ -681,7 +714,12 @@ ONEIOS16A56`; `oneios-iokit: bluetoothd[N] property "product-id" ... -> found`; 
 `crashed: bluetoothd`; About shows a Model Name and Serial Number `ONEIOS16A56`. What bluetoothd does after the chip
 (its BlueTool chip boot, the transport) is docs/hardware.md section 4.
 
-**Layout risks. None of this has been seen: no frame of SpringBoard's has been rendered at any size.**
+**Layout risks for hosted XNU.** The native guest has separate measurements.
+On the S24 Ultra, 24C69 reports `480x1040@3x 120Hz sRGB SDR`. The first
+Home icon center moved from about 69 points on 24B156 to 89 points on
+24C69. The [native grid correction](../userland/ultra-island/README.md#home-screen-grid)
+uses the observed pitch and symmetric margins. Guest preparation preserves
+the existing icon arrangement and any manually installed Ultra Island.
 
 Both scales:
 
@@ -762,6 +800,21 @@ scale (3.27 would give 440 points) is not something UIKit has. So 3 stays the de
   the software AES service, MobileGestalt cache drop, text fixups.
 
 ## 7. Guest helpers (`userland/helpers`)
+
+The [native guest build](port-handoff/idroid-guest-c5efe1f5.md) uses iDroid `c5efe1f5`
+with the V54 rear lens selector and stereo PCM bridge. The optional
+`oneios-tool build ikernel guest --guest-parts clipboard` builds the standalone
+`dev.idroid.clip` app using [OneiOS's entry point](../userland/ikernel-clipboard/Clip.m)
+and iDroid's clipboard service. The V54 guest kit ships audio, camera, DNS, GPS,
+the Ultra layout helper and the [OneiOS companion](../userland/OneiOSApp/README.md).
+The clipboard app and signed regression tests stay in build output.
+
+Native guest preparation places the signed companion in `/Applications/OneiOS.app`.
+When the bundle changes, the installer invalidates the derived LaunchServices
+registration cache. On first install it adds the icon to compatible saved Home
+Screen layouts. Later updates leave the user's placement alone. During a firmware
+upgrade the same work runs against the migrated copy of Data. The original
+installation stays available for rollback. Host-tested only.
 
 | Helper | Job |
 |---|---|
@@ -1143,10 +1196,132 @@ Phone-proof so far: 0120 and the codec edit are built but **not yet phone-booted
 
 ### Native iPhone storefront jobs
 
-Firmware preparation v16 restores stock account and store Mach services on demand.
+Firmware preparation v16 restored stock account and store Mach services on demand.
+Version 20 also keeps the stock `com.apple.adid` Mach service that `akd` calls for Anisette.
+The S24 Ultra 24B156 sign-in log on 2026-12-16 recorded 52 failed `akd` lookups for
+`com.apple.adid` (error 3), followed during sign-in by `AKAnisetteError` −8025 with
+`AKUnderlyingADIErrors` −45017. The guest cache lacked the job and its disabled flag was true.
+The SAPD listener was ready. Its readiness does not establish Apple Account sign-in.
+
+On the next S24 Ultra boot, launchd logged `Successfully spawned adid` and the missing
+lookup stopped. Sign-in still failed with `AKAuthenticationError` −7018, Anisette
+−8001/−8004 and underlying ADI −43004. The same attempt logged a missing
+`com.apple.ctkd.token-client` and reference-key creation failures (−26276).
+Opening the App Store account page logged failed lookups for
+`com.apple.xpc.amsengagementd` and `com.apple.jetpackassetd.xpc`, then
+`JetEngine.DaemonError` 1 and a generic unavailable view.
+Version 21 restores the firmware's on-demand `ctkd`, `amsengagementd` and
+`jetpackassetd` jobs. The job changes do not supply Apple hardware keys or
+establish successful authentication.
+
+On the v21 S24 Ultra boot all four jobs started. CryptoTokenKit logged
+`ACMContextCreate failed: -5` and reference key creation still failed.
+The App Store requested its account page, JetPack cached the page assets, and
+`GetAssetRequestHandler` failed with `APSPubSubErrorDomain` 100 after failed
+`com.apple.apsd` lookups. The sheet reported `JetEngine.DaemonError` 5.
+Version 22 restores the stock push service on demand, leaving its keep-alive and
+notification triggers off. This does not establish push delivery or Apple sign-in.
+
+Settings also reported `StorageShared` 4099 when requesting app sizes.
+On native iPhone the registry omits the split-user `e-apfs` property. Version 22
+removes the matching single `filesystems:e-apfs` condition from the stock
+`spaceattributiond` job only, keeping both Mach listeners and any custom filters.
+See [native volume accounting](native-runtime.md#native-iphone-storage-reporting).
+
+The S24 Ultra v22 test on 2026-12-16 confirmed that the App Store account
+sheet opened. The earlier JetPack and push-subscription errors were absent.
+Apple Account sign-in still failed. AuthKit reported −7018, Anisette
+−8001/−8004 and underlying ADI −43004. The same attempt logged failed
+reference-key creation (−26276) and a missing `com.apple.corefollowup.agent`
+lookup (4099). The storage service started but exited before serving app sizes.
+
+Version 23 restores the firmware's `followupd` account-prompt listener on demand.
+This addresses the missing lookup only. The logs do not show that it causes
+the ADI error. No authentication response, device identity or hardware key
+is supplied by this migration. The v24 boot launched `followupd`.
+
+#### Native App Store and Music service audit
+
+On 24B156 the stock cache contained 733 daemon entries. The S24 Ultra v22
+cache omitted 153 and added two OneiOS jobs. It retained the stock Music,
+StoreKit, installation and download listeners, but stripped their event
+registrations. A client could still launch a daemon over XPC while a completed
+background download could no longer wake it through its stock registration.
+
+Version 24 includes the v23 change. Compared with v22, it restores the following
+18 stock jobs on demand, with 126 Mach service names. In the captured session
+1,003 failed lookups across all processes matched those names, including retries.
+The counts below are from the old session and include lookups with flags.
+
+| Area | Stock providers restored | Evidence |
+|---|---|---|
+| Account prompts and protection | `followupd`, `cdpd` | `akd` queried both during sign-in. CoreCDP reported 4099 when fetching protection status. |
+| Identity and trust | `identityservicesd`, `transparencyd`, `devicecheckd` | 45 identity lookups including `appstored`, `itunescloudd` and `akd`. The stock transparency job exposes account and IDS support. `financed` requested DeviceCheck. |
+| Shared account data | `cloudd`, `syncdefaultsd`, `homed` | 678 CloudKit and 24 key-value lookups. Media Services requested both, plus the Home multi-user listener. |
+| Purchases, family and restrictions | `familycircled`, `askpermissiond`, `ScreenTimeAgent`, `ScreenTimeSettingsAgent`, `FamilyControlsAgent`, `ManagedSettingsAgent` | App Store queried both Screen Time agents. The firmware also registers App Store age exceptions, family age ranges and controls. |
+| Games, network and library access | `gamed`, `symptomsd`, `privacyaccountingd` | App Store requested Game Center and network status. Music widgets and library services requested privacy accounting. |
+| Protected content | `fairplayd.H2` | 93 failed lookups including `appstored`, `itunescloudd`, `atc` and App Store. The unmodified daemon still needs the underlying device support. |
+
+[Event selection](../tools/oneios-tool/crates/oneios-fwprep/src/launchd/store_events.rs)
+keeps 51 registrations across 12 jobs on this firmware. Five URL session completion
+handlers cover the App Store, iTunes Store, media accounts, managed app distribution
+and Wallet. Further registrations handle account, storefront, app installation,
+Ask to Buy, subscription, library, artwork and offline-download changes. The
+firmware supplies the full payload, including the actual notification name and
+client identifier. No periodic maintenance, unlock, boot or keep-alive triggers
+are added. Existing custom event dictionaries and replacement programs survive.
+
+Shared jobs can service other apps too. Identity registration and CloudKit requests
+can occur on demand under the guest's account settings. This policy leaves Messages,
+device backup, telemetry, NFC and Watch pairing disabled. The
+stock listeners do not supply a Secure Enclave, a license or proof of sign-in.
+The v22 trace also recorded `itunesstored` reporting ADI −43004. No successful
+Apple Account verification, Store download or protected Music playback was observed.
+
+**S24 Ultra v24, 2026-12-16.** The installed 24B156 cache matched all 126
+listeners and 51 selected events. The restored jobs had no missing lookups
+in the first 165 seconds. App Store still stalled while loading. The captured
+session contained 42,076 Screen Time connection attempts to the missing
+`com.apple.dmd` service and 112 launches of `fairplayd.H2`. Apple Account
+provisioning still logged ADI errors. See [native SAPD](sapd.md#native-ikernel).
+
+**Version 25.** The S24 Ultra boot restored three `dmd` listeners on demand
+with startup and scheduled triggers off. Screen Time connected once during
+startup, with no missing `dmd` lookup. The retry policy for `fairplayd.H2`
+had no effect. It exited 17 times with status 0 and launchd deferred each
+restart by ten seconds. The App Store configuration request stalled before
+the URL session could create a task.
+
+**Version 26.** Return the H2 service to the earlier native iPhone policy.
+Only remove a generated v24 or v25 entry matching the stock backup. Preserve
+local replacements and explicit enables. No replacement service is supplied.
+Keep the other account and media jobs, Screen Time dependency and selected
+events. For rollback restore the runtime and launchd files together.
+
+**S24 Ultra v26, 2026-12-16.** Only the phone tool and launchd cache changed
+in the 32-file backup set. The native kernel was identical. The owner saw
+the catalog load again. App Store logged two completed configuration loads
+and 12 completed URL tasks. SAPD recorded eight successes with no failures.
+There was no H2 respawn loop. Purchases, sign-in and protected playback
+remain unverified.
+
+**Version 27.** On the native iPhone, Settings could check space and select
+27.3 but `softwareupdateservicesd` failed to load the update component with
+`MobileSoftwareUpdateErrorDomain` 7. Launchd could not find
+`com.apple.mobile.softwareupdated`. Restore that stock listener on demand
+by default. Preserve the firmware's program, user and transaction settings,
+omit its boot and cleanup triggers and respect later explicit disables.
+On the [S24 Ultra](native-runtime.md#native-iphone-software-update), the
+only launchd changes from v26 were the restored job and removal of its
+disable override. The manual 27.3 request on 24B156 completed fetching
+the update. Installation preparation failed at the root media lookup.
+
+On the default V54 root, the updated phone tool restores a missing stock job during
+`oneios-tool phone ikernel prepare-v54` when the runtime manifest changes. It clears the
+old true override only on restoration. Later explicit disables survive.
 For an existing 24B156 iPhone root run `oneios-tool phone ikernel sync-v54` with iOS stopped.
 The migration reads the firmware's original launchd cache, retains local job edits and
-leaves Watch, cloud sync and SEP-dependent DRM policy unchanged. The fresh and migrated
+leaves Watch and macOS policy unchanged. The fresh and migrated
 job tests passed. An enabled local [SAPD kit](sapd.md#native-ikernel) adds a session-only
 `org.oneios.sapd` job on native iPhone takeover. The installed launchd cache stays unchanged.
 
@@ -1184,7 +1359,7 @@ line and unaccounted exits retain `ended without notice: host signal 9`.
 
 ### Native discovery and system services
 
-The iPhone v19 policy restores the stock on-demand `rapportd`, `deviceaccessd`,
+The iPhone v19 policy introduced the stock on-demand `rapportd`, `deviceaccessd`,
 `coreduetd`, `biomed`, `searchd` and [`intelligentroutingd`](port-handoff/media-routing.md)
 jobs. The latter publishes the media route service queried by `mediaremoted`.
 On 24B156, `searchd` owns
@@ -1245,7 +1420,84 @@ The preview connection from `BWDockKitNode` to `BWPreviewStitcherNode`
 then lacked a format for `SynchronizedSlaveFrame`. Graph construction
 returned `-16401` before a rear stream opened. No rear photo was saved.
 
+On 24C69 the SM-S928B reproduced this error on 240 graph builds in one session.
+The [preview adapter](../userland/ikernel-camera/preview.inc) selects single-stream
+processing for the rear preview and its zoom inset. The provider routes one physical
+sensor at a time. There is no second frame to stitch. The adapter checks the exact
+initializer signature and leaves other signatures and front-only graphs untouched.
+The ISP looks up pixel pitch, focal length and f-number by selected role, including
+the second telephoto on the shared V54 port. Aperture values describe the lens.
+
+The provider maps smooth continuous focus to the Android video mode and ordinary
+continuous focus to picture mode. An explicit near range on `AutoFocusRangeRestriction`
+selects MACRO for the next single-shot scan. Reopening a stream restores the region
+before starting a new single-shot scan. The bridge resolves unavailable modes per lens.
+These translations have host coverage. Stock Camera does not expose every mode as a button.
+
+The first single-stream run passed graph construction. At startup the shared
+buffer allocator read a missing pixel format on a rear output and rejected the
+`420f` pool. A second run resolved all eight named formats after aligning the
+rear Fig stream geometry, but still hit this exception. The ISP now fills
+missing rear preview and still configuration fields on readback, keeping the
+explicit pool, format and dimensions supplied by the graph. Matching-size
+NV12 copies use synchronous parallel strips before unlocking the pixel buffer.
+
+The rear group keeps one active source, Back. The stream selector on 24C69
+receives virtual zoom before the scaler applies its overscan adjustment.
+For the multiplexed rear stream it keeps the current source, converts zoom
+using the group's wide base, and requests the lens and remaining digital zoom
+from the host. Later scaler writes cannot override that choice. Standalone
+streams and unfamiliar selector signatures retain their original path.
+See the [phone measurements](port-handoff/rear-hal.md).
+
+When available, HAL feedback supplies the measured lens position, focus
+scan and exposure search state. The ISP uses the measured compensation
+in EV for EXIF. Before that reading it converts the requested Fig gain
+to EV. A single-shot focus rectangle also meters exposure unless the
+client set a separate exposure point. Returning to continuous autofocus
+clears only the exposure point that followed focus.
+
+### Native sensor still processing
+
+The OneiOS V54 provider asks the host for unprocessed Bayer stills. It
+receives the [RAW16 record](booter.md#native-camera-stream-changes) in
+sensor coordinates. The preview continues to use a separate NV12 stream.
+The provider writes a 4096-byte [DNG header](../userland/ikernel-camera/dng.inc)
+ahead of the samples in memory. This single-image DNG has no JPEG preview.
+It describes the sensor pattern, black and white levels, orientation,
+neutral point and color calibration. It is not saved as a second photo.
+
+The [system renderer](../userland/ikernel-camera/system_raw.inc) first
+asks Apple's [CIRAWFilter](https://developer.apple.com/documentation/coreimage/cirawfilter?language=objc)
+to develop the sensor data with its default adjustments. If no filtered
+image is available, the provider tries the operating system's CIImage
+DNG reader. Core Image frames the output for the selected zoom and Fig
+pixel buffer. A completion acknowledgement requires a successful render.
+The [guest fallback](../userland/ikernel-camera/raw.inc) uses parallel
+CPU strips with vImage or software conversion if Apple cannot render
+the DNG. These are distinct results in the host log. Devices without a
+compatible RAW configuration retain the Android YUV still path.
+
+The system Camera app still receives a processed still from the ISP and
+controls the encoded photo. This does not publish an Apple ProRAW format,
+implement an Apple sensor driver or enable Apple Neural Engine processing.
+
 ### Native cellular call services
+
+On iPhone18,2 24B156, WirelessRadioManagerd retried roughly every 15 seconds
+when AppleBaseband was absent. The S24 Ultra reports [#316](https://github.com/akshaynexus/OneiOS/issues/316)
+and [#317](https://github.com/akshaynexus/OneiOS/issues/317) recorded 10 and 13
+`Unable to communicate with AppleBaseband driver` exceptions. Before launchd starts,
+iKernel now adds a `com.apple.WirelessRadioManager` disable to the prepared XML
+`disabled.plist` only when there is no baseband socket and no existing override.
+It records ownership in `/private/var/oneios/wireless-radio-manager-no-baseband`
+and removes its own disable when the bridge returns or the guest profile changes.
+Existing explicit overrides and binary plists are left alone. On a prepared root
+this needs only the updated `bin/ikernel`. Host tests passed with
+`cd runtime/ikernel && cargo test --locked baseband::`. The S24 Ultra boot with the bridge enabled logged
+`baseband: guest QMUX iface 5 tx 256 rx 309`. The no-bridge path is host-tested only. Verify the
+repeated exception stops with cellular off, then check normal radio manager
+startup with the bridge enabled.
 
 The Boot 33 launchd cache retained CommCenter but omitted the stock 24B156
 `com.apple.telephonyutilities.callservicesd` job. This removed `com.apple.callkit.service`

@@ -37,12 +37,15 @@ pub const CAM_TAG_LENS_MINIMUM_FOCUS_DISTANCE: u32 = 0x90005;
 pub const CAM_TAG_CAPABILITIES: u32 = 0xc000c;
 pub const CAM_TAG_AVAILABLE_REQUEST_KEYS: u32 = 0xc000d;
 pub const CAM_TAG_STREAM_CONFIGURATIONS: u32 = 0xd000a;
+pub const CAM_TAG_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION: u32 = 0xd0014;
+pub const CAM_TAG_SENSOR_PIXEL_MODE: u32 = 0xe0020;
 pub const CAM_TAG_SENSOR_ORIENTATION: u32 = 0xe000e;
 pub const CAM_TAG_ACTIVE_ARRAY_SIZE: u32 = 0xf0000;
 pub const CAM_TAG_SENSITIVITY_RANGE: u32 = 0xf0001;
 pub const CAM_TAG_EXPOSURE_TIME_RANGE: u32 = 0xf0003;
 pub const CAM_TAG_PHYSICAL_SIZE: u32 = 0xf0005;
 pub const CAM_TAG_PIXEL_ARRAY_SIZE: u32 = 0xf0006;
+pub const CAM_TAG_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION: u32 = 0xf000c;
 pub const CAM_TAG_BUFFER_MANAGEMENT: u32 = 0x150002;
 pub const CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS: u32 = 0x1a0000;
 
@@ -208,9 +211,102 @@ pub fn torch_strength_level(level_milli: u32, max_level: i32) -> i32 {
     scaled.clamp(1, max)
 }
 
+/// Android characteristics retained for per-lens request selection and `camctl modes`.
+/// The two output lists are disjoint pixel modes, not a combined list of valid preview sizes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CameraModes {
+    pub capabilities: Vec<u8>,
+    pub request_keys: Vec<i32>,
+    pub ae: Vec<u8>,
+    pub awb: Vec<u8>,
+    pub ois: Vec<u8>,
+    pub video_stabilization: Vec<u8>,
+    pub noise_reduction: Vec<u8>,
+    pub edge: Vec<u8>,
+    pub aberration: Vec<u8>,
+    pub hot_pixel: Vec<u8>,
+    pub shading: Vec<u8>,
+    pub tonemap: Vec<u8>,
+    pub distortion: Vec<u8>,
+    pub apertures: Vec<f32>,
+    pub focal_lengths: Vec<f32>,
+    pub maximum_pixels: Option<(i32, i32)>,
+    /// Output stream tuples (pixel format, width, height) before transport constraints.
+    pub outputs: Vec<(i32, i32, i32)>,
+    pub maximum_outputs: Vec<(i32, i32, i32)>,
+}
+
+impl CameraModes {
+    fn read(meta: &(impl Characteristics + ?Sized)) -> Self {
+        // NDK 28 NdkCameraMetadataTags.h. Do not substitute request defaults when
+        // a physical camera omits a characteristic advertised by its parent.
+        let bytes =
+            |tag| meta.entry(tag).and_then(|e| e.of(CAM_META_BYTE, 1)).map(|e| e.data.to_vec()).unwrap_or_default();
+        let positive_floats = |tag| {
+            let Some(e) = meta.entry(tag).and_then(|e| e.of(CAM_META_FLOAT, 1)) else { return Vec::new() };
+            (0..e.count as usize).map(|i| e.f32_at(i)).filter(|v| v.is_finite() && *v > 0.0).collect()
+        };
+        let outputs = |tag| {
+            let Some(e) = meta.entry(tag).and_then(|e| e.of(CAM_META_INT32, 4)) else { return Vec::new() };
+            (0..e.count as usize / 4)
+                .filter_map(|row| {
+                    let i = row * 4;
+                    let (w, h) = (e.i32_at(i + 1), e.i32_at(i + 2));
+                    (e.i32_at(i + 3) == 0 && w > 0 && h > 0).then(|| (e.i32_at(i), w, h))
+                })
+                .collect()
+        };
+        Self {
+            capabilities: bytes(CAM_TAG_CAPABILITIES),
+            request_keys: meta
+                .entry(CAM_TAG_AVAILABLE_REQUEST_KEYS)
+                .and_then(|e| e.of(CAM_META_INT32, 1))
+                .map(|e| (0..e.count as usize).map(|i| e.i32_at(i)).collect())
+                .unwrap_or_default(),
+            ae: bytes(CAM_TAG_AE_AVAILABLE_MODES),
+            awb: bytes(0x1001b),
+            ois: bytes(0x90003),
+            video_stabilization: bytes(0x1001a),
+            noise_reduction: bytes(0xa0002),
+            edge: bytes(0x30002),
+            aberration: bytes(0x00004),
+            hot_pixel: bytes(0x60001),
+            shading: bytes(0x100002),
+            tonemap: bytes(0x130005),
+            distortion: bytes(0x1b0001),
+            apertures: positive_floats(CAM_TAG_LENS_APERTURES),
+            focal_lengths: positive_floats(CAM_TAG_FOCAL_LENGTHS),
+            maximum_pixels: meta
+                .entry(CAM_TAG_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION)
+                .and_then(|e| e.of(CAM_META_INT32, 2))
+                .map(|e| (e.i32_at(0), e.i32_at(1)))
+                .filter(|&(w, h)| w > 0 && h > 0),
+            outputs: outputs(CAM_TAG_STREAM_CONFIGURATIONS),
+            maximum_outputs: outputs(CAM_TAG_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION),
+        }
+    }
+
+    pub fn has_request_key(&self, tag: u32) -> Option<bool> {
+        (!self.request_keys.is_empty()).then(|| self.request_keys.contains(&(tag as i32)))
+    }
+}
+
+pub(crate) fn id_hex(id: &str) -> String {
+    use std::fmt::Write;
+    if id.is_empty() {
+        return "-".into();
+    }
+    let mut encoded = String::with_capacity(id.len() * 2);
+    for b in id.as_bytes() {
+        let _ = write!(encoded, "{b:02x}");
+    }
+    encoded
+}
+
 /// What the helper knows of one camera (`cam_info`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CamInfo {
+    pub modes: CameraModes,
     /// the camera's id for its back end
     pub id: String,
     /// "" or, for a physical camera that is not listed by itself, the logical camera it is opened through
@@ -315,11 +411,9 @@ impl CamInfo {
         let orientation = meta.entry(CAM_TAG_SENSOR_ORIENTATION).and_then(|e| e.of(CAM_META_INT32, 1));
         self.orientation = orientation.map_or(0, |e| e.i32_at(0));
         self.orientation_known = orientation.is_some() && matches!(self.orientation, 0 | 90 | 180 | 270);
-        self.focal_mm =
-            meta.entry(CAM_TAG_FOCAL_LENGTHS).and_then(|e| e.of(CAM_META_FLOAT, 1)).map_or(0.0, |e| e.f32_at(0));
-        self.aperture = meta.entry(CAM_TAG_LENS_APERTURES).and_then(|e| e.of(CAM_META_FLOAT, 1)).and_then(|e| {
-            (0..e.count as usize).map(|i| e.f32_at(i)).filter(|v| v.is_finite() && *v > 0.0).reduce(f32::min)
-        });
+        self.modes = CameraModes::read(meta);
+        self.focal_mm = self.modes.focal_lengths.first().copied().unwrap_or_default();
+        self.aperture = self.modes.apertures.iter().copied().reduce(f32::min);
         (self.physical_w, self.physical_h) = meta
             .entry(CAM_TAG_PHYSICAL_SIZE)
             .and_then(|e| e.of(CAM_META_FLOAT, 2))
@@ -366,15 +460,11 @@ impl CamInfo {
             .and_then(|e| e.of(CAM_META_FLOAT, 1))
             .map(|e| e.f32_at(0))
             .filter(|d| d.is_finite() && *d >= 0.0);
-        let keys = meta.entry(CAM_TAG_AVAILABLE_REQUEST_KEYS).and_then(|e| e.of(CAM_META_INT32, 1));
-        let has_key = |tag| keys.map(|e| (0..e.count as usize).any(|i| e.i32_at(i) as u32 == tag));
-        let manual_sensor = meta
-            .entry(CAM_TAG_CAPABILITIES)
-            .and_then(|e| e.of(CAM_META_BYTE, 1))
-            .map(|e| e.data.contains(&CAPABILITY_MANUAL_SENSOR));
+        let has_key = |tag| self.modes.has_request_key(tag);
+        let manual_sensor =
+            (!self.modes.capabilities.is_empty()).then(|| self.modes.capabilities.contains(&CAPABILITY_MANUAL_SENSOR));
         self.manual_focus_supported = has_key(crate::backend_hal::TAG_LENS_FOCUS_DISTANCE).or(manual_sensor);
-        let ae_off =
-            meta.entry(CAM_TAG_AE_AVAILABLE_MODES).and_then(|e| e.of(CAM_META_BYTE, 1)).map(|e| e.data.contains(&0));
+        let ae_off = (!self.modes.ae.is_empty()).then(|| self.modes.ae.contains(&0));
         let manual_keys = has_key(crate::backend_hal::TAG_SENSOR_SENSITIVITY)
             .zip(has_key(crate::backend_hal::TAG_SENSOR_EXPOSURE_TIME))
             .map(|(iso, time)| iso && time);
@@ -397,10 +487,7 @@ impl CamInfo {
             .and_then(|e| e.of(CAM_META_INT64, 2))
             .map(|e| (e.i64_at(0), e.i64_at(1)))
             .filter(|&(lo, hi)| lo > 0 && hi >= lo);
-        self.logical = meta
-            .entry(CAM_TAG_CAPABILITIES)
-            .and_then(|e| e.of(CAM_META_BYTE, 0))
-            .is_some_and(|e| e.data.contains(&CAPABILITY_LOGICAL_MULTI_CAMERA));
+        self.logical = self.modes.capabilities.contains(&CAPABILITY_LOGICAL_MULTI_CAMERA);
         // The HAL asks for its buffers itself (requestStreamBuffers) for all streams only when this says
         // HIDL_DEVICE_3_5 (0). For SESSION_CONFIGURABLE (1, AIDL v2+), HalStream.enableHalBufferManager decides.
         self.hal_buffers = meta
@@ -422,16 +509,13 @@ impl CamInfo {
             .map(|e| e.i32_at(0).clamp(1, self.flash_max_level.max(1)))
             .unwrap_or(if self.flash_available { 1 } else { 0 });
         self.sizes.clear();
-        if let Some(e) = meta.entry(CAM_TAG_STREAM_CONFIGURATIONS).and_then(|e| e.of(CAM_META_INT32, 0)) {
-            let n = e.count as usize;
-            let mut i = 0;
-            while i + 3 < n && self.sizes.len() < CAM_MAX_SIZES {
-                if e.i32_at(i) == FORMAT_YUV_420_888 && e.i32_at(i + 3) == 0 {
-                    self.sizes.push((e.i32_at(i + 1), e.i32_at(i + 2))); // YCbCr_420_888, output
-                }
-                i += 4;
-            }
-        }
+        self.sizes.extend(
+            self.modes
+                .outputs
+                .iter()
+                .filter_map(|&(fmt, w, h)| (fmt == FORMAT_YUV_420_888).then_some((w, h)))
+                .take(CAM_MAX_SIZES),
+        );
         self.fps.clear();
         if let Some(e) = meta.entry(CAM_TAG_AE_AVAILABLE_FPS_RANGES).and_then(|e| e.of(CAM_META_INT32, 0)) {
             let n = e.count as usize;
@@ -456,17 +540,6 @@ impl CamInfo {
     pub(crate) fn inventory_line(&self) -> Option<String> {
         if matches!(self.role, Role::Other | Role::None) {
             return None;
-        }
-        fn id_hex(id: &str) -> String {
-            use std::fmt::Write;
-            if id.is_empty() {
-                return "-".into();
-            }
-            let mut encoded = String::with_capacity(id.len() * 2);
-            for b in id.as_bytes() {
-                let _ = write!(encoded, "{b:02x}");
-            }
-            encoded
         }
         fn value(v: Option<impl ToString>) -> String {
             v.map_or_else(|| "-".to_owned(), |n| n.to_string())
@@ -644,31 +717,28 @@ impl CamInfo {
     }
 }
 
-/// One camera per role, the others [`Role::Other`] (`cam_assign_roles`). The first camera of each kind in the list's
-/// order has the role (Android lists the main rear and front cameras first); a plain camera is preferred to a logical
-/// one made of several, and both to a physical camera that is only reached through its logical camera (a physical
-/// stream).
+/// Keep Android's main-camera order on ties. Depth-only devices and sensors
+/// lacking a usable YUV preview must not displace a working color camera.
+/// Prefer a directly accessible camera over a physical substream. On phones
+/// with cropped and full front IDs choose the largest usable selfie stream.
 pub fn assign_roles(list: &mut [CamInfo]) {
-    let mut taken = [false; Role::Other as usize + 1];
-    for pass in 0..3 {
-        for camera in list.iter_mut() {
-            let kind = if !camera.parent.is_empty() {
-                2
-            } else if camera.logical {
-                1
-            } else {
-                0
-            };
-            if kind != pass {
-                continue;
-            }
-            let mut role = camera.natural_role();
-            if role != Role::Other && taken[role as usize] {
-                role = Role::Other;
-            }
-            taken[role as usize] = true;
-            camera.role = role;
+    let mut best = [None; Role::Other as usize + 1];
+    for (index, camera) in list.iter_mut().enumerate() {
+        let role = camera.natural_role();
+        camera.role = Role::Other;
+        if role == Role::Other {
+            continue;
         }
+        let preview = camera.pick_size(1920, 1080).is_some();
+        let selfie = if role == Role::Front { camera.pick_still_size(0, 0).map_or(0, |(w, h)| w * h) } else { 0 };
+        let score = (preview, camera.parent.is_empty(), selfie, !camera.logical);
+        let slot = &mut best[role as usize];
+        if slot.is_none_or(|(old, _, _)| score > old) {
+            *slot = Some((score, index, role));
+        }
+    }
+    for (_, index, role) in best.into_iter().flatten() {
+        list[index].role = role;
     }
 }
 
@@ -898,6 +968,27 @@ pub(crate) mod tests {
         (c.facing, c.logical, c.focal_mm, c.physical_w, c.physical_h) = (facing, logical, focal, pw, ph);
         c.finish();
         c
+    }
+
+    #[test]
+    fn prefers_full_color_selfie_over_cropped_or_depth_and_keeps_rear_main() {
+        let mut cameras = [
+            CamInfo { facing: OC_FACING_FRONT, sizes: vec![(1920, 1080), (3264, 2448)], ..Default::default() },
+            CamInfo { facing: OC_FACING_FRONT, sizes: vec![(4080, 3060)], ..Default::default() },
+            CamInfo {
+                facing: OC_FACING_FRONT,
+                logical: true,
+                sizes: vec![(1280, 720), (4000, 3000)],
+                ..Default::default()
+            },
+            CamInfo { facing: OC_FACING_BACK, ..Default::default() },
+            CamInfo { facing: OC_FACING_BACK, logical: true, sizes: vec![(1920, 1080)], ..Default::default() },
+        ];
+        assign_roles(&mut cameras);
+        assert_eq!(
+            cameras.each_ref().map(|c| c.role),
+            [Role::Other, Role::Other, Role::Front, Role::Other, Role::Wide]
+        );
     }
 
     #[test]
