@@ -2838,6 +2838,9 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if req == bsd_fs::storage::APFSIOC_ENTITLED_RESERVE && bsd_fs::storage::capacity().is_some() {
                 return bsd_fs::storage::reserve_query(num == B_ffsctl, a[0], a[2]);
             }
+            if let Some(result) = bsd_fs::attribution::request(req, num == B_ffsctl, a[0], a[2]) {
+                return result;
+            }
             let len = (req >> 16) & 0x1fff;
             ilog!(
                 kMissing,

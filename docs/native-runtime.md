@@ -116,6 +116,30 @@ and 21,710,426,112 available. Settings showed approximately 27.3 GB used of
 bytes and reported zero shared free bytes even though CacheDelete logged
 21,640,368,128 free bytes.
 
+**S24 Ultra v24.** The 24B156 CacheDelete daemon reads shared free
+space via `APFSIOC_ENTITLED_RESERVE`. Its query now reports the live shared
+pool after the One UI reserve and custom limit. Dedicated reservations are
+zero and requests to change them return `ENOTSUP`. On F2FS and ext4, where
+file clones are independent copies, the app size service can query volume roles
+and enumerate an empty clone map. Reflink filesystems do not advertise this
+map. Software Update reported 21,391,163,392 bytes of shared free space.
+`spaceattributiond` stayed up but could not locate the containing block
+device. Its app sizer reported 26,968,502,272 bytes used and zero capacity.
+It also counted host usage at Preboot and skipped directories after
+unsupported directory statistics calls. Settings remained on Sizing.
+
+**v25 follow-up.** As well as the provider and volume split, the native phone
+answers the 24B156 v3 directory statistics GET on copy-backed volumes using
+allocated blocks. Walks stay below the mount root, skip symlink targets and
+count hard links once per walk. They stop at 64 directory levels, 32,768
+entries per request or 262,144 entries per process per five-second window.
+Incomplete walks return an error. SET and persistent indexes remain unsupported.
+
+**S24 Ultra v25, 2026-12-16.** The runtime reported 48,758,226,944 bytes
+of capacity and 21,399,728,128 available at boot. The guest's app sizer
+reported the same capacity, 374,801,615 bytes for visible apps and positive
+system data in 1.29 seconds. Some paths still requested unsupported SET.
+These totals do not confirm that every app appeared in Settings.
 
 ## Native iPhone passcode state
 

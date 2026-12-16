@@ -17,6 +17,7 @@ use crate::shm;
 use crate::sys::errno;
 use crate::trap::{bsd_name, copy_in, Ctx, Sys};
 
+pub(crate) mod attribution;
 pub(crate) mod revision;
 pub(crate) mod storage;
 
@@ -1533,6 +1534,7 @@ unsafe fn do_getattrlist(
                         | 0x10000
                         | 0x20000
                         | revision::capabilities(mnt.fsid)
+                        | attribution::capabilities(mnt, &hs)
                         | if sealed { 0x02000000 } else { 0 };
                     let interfaces =
                         0x2 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x10000 | 0x40000 | 0x80000;
