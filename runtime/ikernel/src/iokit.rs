@@ -246,6 +246,45 @@ const kIOReturnNoMemory: i32 = 0xe00002bd_u32 as i32;
 const kIOReturnNoSpace: i32 = 0xe00002db_u32 as i32;
 const kWrappedKeyMagic: u32 = 0x574b4449; // 'IDKW': AppleKeyStore wrapped keys
 
+// The software guest has no passcode facility. Both read-only views must
+// describe the same guest, independently of the Android screen lock.
+const GUEST_NO_PASSCODE: u64 = 2;
+const GUEST_UNLOCKED_SINCE_BOOT: u64 = 4;
+const GUEST_LOCK_STATE: u64 = GUEST_NO_PASSCODE | GUEST_UNLOCKED_SINCE_BOOT;
+
+// Same public device-state dictionary as the hosted AppleKeyStoreState
+// driver. MobileKeyBag reads a DER set of (UTF8String, INTEGER) pairs.
+// A zero-filled output buffer is not a dictionary. Only the software
+// guest's existing passcode-free state is supported here.
+fn guest_device_state(lock_state: u64) -> Result<Vec<u8>, i32> {
+    if lock_state != (GUEST_NO_PASSCODE | GUEST_UNLOCKED_SINCE_BOOT) {
+        return Err(kIOReturnUnsupported);
+    }
+    let fields = [
+        ("bh", 0),
+        ("sb", 0),
+        ("ss", (lock_state & GUEST_UNLOCKED_SINCE_BOOT) as u8),
+        ("sas", 0),
+        ("sfa", 0),
+        ("sgs", 0),
+        ("sls", 3),
+        ("sms", 0),
+        ("sgpe", 0),
+        ("srcd", 0),
+    ];
+    // In DER order by encoded sequence. All lengths and values fit one byte.
+    let mut der = Vec::with_capacity(100);
+    der.extend_from_slice(&[0x31, 0]);
+    for (name, value) in fields {
+        let len = name.len() as u8;
+        der.extend_from_slice(&[0x30, 5 + len, 0x0c, len]);
+        der.extend_from_slice(name.as_bytes());
+        der.extend_from_slice(&[0x02, 1, value]);
+    }
+    der[1] = (der.len() - 2) as u8;
+    Ok(der)
+}
+
 // The built-in panel the framebuffer service reports: CLI --panel override or the root's device (identity.h).
 fn kPanelWidth() -> u32 {
     match g_panel_width.load(Ordering::Relaxed) {
@@ -7353,7 +7392,43 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
                 // has been unlocked since boot 4. A phone without a passcode: its keybag is open
                 // from boot on (what waits for "first unlock" goes ahead).
-                oscal[0] = 2 | 4;
+                oscal[0] = GUEST_LOCK_STATE;
+            } else if cls == b"AppleKeyStore" && matches!(selector, 17 | 35) && identity::phone() {
+                // Device state and extended device state, read-only. The
+                // native phone models just the system bag (handle zero).
+                if scalars.len() > 1 || scalar_out != 0 || !inband.is_empty() {
+                    out.ret = kIOReturnBadArgument;
+                    return true;
+                }
+                if scalars.first().is_some_and(|&handle| handle != 0) {
+                    out.ret = kIOReturnNotFound;
+                    return true;
+                }
+                let state = match guest_device_state(GUEST_LOCK_STATE) {
+                    Ok(state) => state,
+                    Err(err) => {
+                        out.ret = err;
+                        return true;
+                    }
+                };
+                if ool_out != 0 {
+                    if ool_out < state.len() as u64 {
+                        out.ret = kIOReturnNoSpace;
+                        return true;
+                    }
+                    if !crate::trap::copy_out(ool_addr, state.as_ptr().cast(), state.len()) {
+                        out.ret = kIOReturnBadArgument;
+                        return true;
+                    }
+                    ool_written = state.len() as u64;
+                    inband_out = 0;
+                } else if state.len() > inband_out as usize {
+                    out.ret = kIOReturnNoSpace;
+                    return true;
+                } else {
+                    inband_out = state.len() as u32;
+                    obytes = state;
+                }
             } else if cls == b"AppleKeyStore" && selector == 10 && !inband.is_empty() && inband.len() <= 64 {
                 // aks_wrap_key(key, class, handle) -> wrapped key, class. On the phone the keybag's
                 // class keys live in the SEP and wrap with AES; there is no SEP here, and nothing
@@ -8224,8 +8299,46 @@ mod tests {
             b
         };
 
-        // AppleKeyStore wrap (10) & unwrap (11)
         let aks_conn = conns().add(Connection::new(base, 0)) as u64;
+        let aks_query = |body: &[u8]| {
+            let rq = Request {
+                id: 2865,
+                kobj_data: aks_conn,
+                data: body.as_ptr(),
+                data_size: body.len() as u32,
+                ..Default::default()
+            };
+            let mut out = ReplySpec::default();
+            assert!(serve(Kobj::kIoConnect, &rq, &mut out));
+            out
+        };
+        let lock = aks_query(&build_method_req(7, &[0], &[], 0, 1));
+        assert_eq!(lock.ret, 0);
+        let flags = u64::from_ne_bytes(lock.payload[8..16].try_into().unwrap());
+        assert_eq!(flags, GUEST_LOCK_STATE);
+        assert_eq!(guest_device_state(flags & !GUEST_NO_PASSCODE), Err(kIOReturnUnsupported));
+        assert_eq!(guest_device_state(flags | 1), Err(kIOReturnUnsupported));
+        for selector in [17, 35] {
+            let state = aks_query(&build_method_req(selector, &[0], &[], 4096, 0));
+            assert_eq!(state.ret, 0);
+            let size = u32::from_ne_bytes(state.payload[..4].try_into().unwrap());
+            assert_eq!(size, 101);
+            let der = &state.payload[4..4 + size as usize];
+            assert_eq!(&der[..2], &[0x31, 99]);
+            assert!(der.windows(10).any(|w| w == b"\x30\x08\x0c\x03sls\x02\x01\x03"));
+            assert!(der.windows(9).any(|w| w == b"\x30\x07\x0c\x02ss\x02\x01\x04"));
+            assert_eq!(aks_query(&build_method_req(selector, &[], &[], size, 0)).payload, state.payload);
+            assert_eq!(aks_query(&build_method_req(selector, &[], &[], size - 1, 0)).ret, kIOReturnNoSpace);
+            assert_eq!(aks_query(&build_method_req(selector, &[1], &[], size, 0)).ret, kIOReturnNotFound);
+            assert_eq!(aks_query(&build_method_req(selector, &[0, 0], &[], size, 0)).ret, kIOReturnBadArgument);
+            assert_eq!(aks_query(&build_method_req(selector, &[], &[], size, 1)).ret, kIOReturnBadArgument);
+            let mut indirect = build_method_req(selector, &[0], &[], 0, 0);
+            let end = indirect.len();
+            indirect[end - 8..].copy_from_slice(&8192_u64.to_le_bytes());
+            assert_eq!(aks_query(&indirect).ret, kIOReturnBadArgument);
+        }
+
+        // AppleKeyStore wrap (10) & unwrap (11)
         let key = b"0123456789abcdef";
         let body = build_method_req(10, &[0, 4], key, 64, 1);
         let rq = Request {

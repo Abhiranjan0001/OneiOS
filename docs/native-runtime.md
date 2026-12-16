@@ -85,6 +85,23 @@ System, Preboot and snapshot sizes are not rewritten by the Data sizing rule.
 If the host capacity cannot be read, the runtime leaves the registry's
 existing size hints alone rather than writing zero.
 
+## Native iPhone passcode state
+
+The native software guest has no device passcode facility. Its read-only
+AppleKeyStore device state and extended state now report the same configuration
+as its existing lock-state query. The structured queries previously returned
+zero-filled buffers. On the S24 Ultra v24, SpringBoard reported
+`hasPasscodeSet: YES`, ManagedConfiguration could not read public passcode
+metadata and Software Update asked for a device passcode. On the 2026-12-16
+v25 boot, SpringBoard reported `hasPasscodeSet: NO` and CommCenter reported
+`isPasscodeSet:false`. The public metadata file was still absent. The owner
+confirmed the passcode prompt was gone. The owner's 27.3 download attempt
+failed while loading the update service with `MobileSoftwareUpdateErrorDomain`
+7 and an invalid XPC connection. Launchd recorded failed lookups for the
+disabled `com.apple.mobile.softwareupdated` installer. No Android lock setting, Apple Account
+verification or update authorization is changed. Use a supported OneiOS
+image for upgrades.
+
 ## First deliverable and cutover gates
 
 1. Pin the upstream source and record this boundary. This commit is that
