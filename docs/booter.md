@@ -3170,6 +3170,70 @@ startup, repeated zoom values coalesce and preview processing reuses
 parallel workers. A short socket write retains the frame and advances
 the offset without copying the unsent pixels. See [V54 camera routing](hardware.md#v54-native-camera-routing-on-the-galaxy-s24-ultra).
 
+The native link keeps the requested V54 role separate from the camera that
+actually opened. When a role is missing it prefers the closest wider lens
+on the same side and converts the guest's lens-relative zoom. A 5× request
+on a 3× lens starts at 5/3 digital zoom. A 3× request on a phone with
+wide and 5× starts on wide. Switching back resets the crop even if both
+requests use the same physical camera. The backend limits zoom to its
+supported range. Digital zoom cannot add a missing ultrawide field of view.
+
+The helper groups telephotos into two roles by 35 mm equivalent focal
+length. The native link compares each telephoto's equivalent focal length
+with the wide camera's at stream start and on lens changes. When the
+ratio differs from the nominal stop by more than 10%, it corrects the
+digital crop. A 2× lens needs 1.5× digital zoom for a 3× request and a
+4× lens needs 1.25× for 5×. A physical 6× lens cannot widen to 5×.
+It reaches 6× at its native crop and needs 1.25× digital zoom at 7.5×.
+Missing focal lengths retain the nominal stops. The rounded SM-S928B
+inventory in `out/camera16/boot10final.log` (22, 61 and 113 mm) falls
+within the tolerance, so 3× and 5× keep their native framing.
+
+The Galaxy S24 Ultra inventory in `out/session-logs/wall326/final12.log`
+reports 4080×3060 stills for wide and 5× and 4000×3000 for the other
+three roles. The first stream fixes the socket's output dimensions.
+When a later NV12 photo has a different size, parallel workers resample luma
+and chroma at pixel centres with bilinear interpolation. A change in
+aspect ratio crops the centre, including when a 16:9 preview supplies
+a 4:3 fallback photo. A preview fallback still has only preview detail.
+Matching sizes keep the existing copy or rotation path.
+
+On `camera.sock`, a provider can send the single byte 2 to request
+preview feedback. Older servers ignore it. An opted-in provider receives
+tag 2, the actual role byte and one little-endian 32-bit result before
+the first preview and whenever these values change. The record shares
+the next frame's socket write. Tags 0 and 1 keep their existing timestamp
+and NV12 layout. A lens switch replays an active single-shot focus request
+after the metering region, leaving cancelled and continuous scans alone.
+
+The provider can also send byte 3 to request sensor RAW16 stills.
+iKernel writes the camera selector before the provider's open returns,
+so the server accepts initial options for up to 40 ms after the selector,
+including helper setup. Incoming options and Stop wake it immediately.
+A late request applies on the next physical lens switch. Setting
+`ONEIOS_CAMERA_RAW=0` in the xnuhost environment before opening the
+connection keeps the NV12 still path. Lenses without a negotiated RAW
+output continue to use tag 1.
+
+Tag 3 carries a little-endian 64-bit timestamp in nanoseconds, 32-bit
+sensor width and height, 128 bytes of calibration metadata and two bytes
+per Bayer sample in original sensor order. Metadata offset 124 gives the
+clockwise rotation in degrees as a little-endian 32-bit integer. The host
+retains the original connection dimensions for NV12 outputs and sends
+the sensor payload directly from the ring snapshot. The guest processes
+the samples and returns command `0x24` with one status byte. The host logs
+`ikernel: camera: RAW16 guest render ok (Apple CIRAWFilter)` for 3 or
+`ok (Apple CIImage DNG)` for 4. Status 1 means the guest fallback used
+vImage, 2 means it used software and 0 signals a render failure. The
+host accepts one acknowledgement per RAW frame. Check the resulting
+photo in Photos separately.
+
+Host-tested with `cargo test -p xnuhost --lib ikernel_host::camera_link::`
+in `runtime/`. For phone validation check `switching active role` and
+`role … started` with the negotiated still dimensions, verify the
+helper's `ZoomRatio` on phones missing a telephoto, and compare framing
+and straight edges in saved images before and after switching lenses.
+
 For a native update, keep `xnuhost`, `oneios-camera` and `camctl` together.
 The [V54 sync](building.md#updating-native-v54-camera-support) reads available
 lens roles and geometry before building the guest profile.
