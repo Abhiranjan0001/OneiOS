@@ -499,6 +499,14 @@ reported `Set Baseband FW health status to Pass`. Startup, crash and ping
 failure counters were zero. Neither slot reported a SIM. Registration,
 calls, messaging and mobile data remain unverified.
 
+After the [graphics update](https://github.com/akshaynexus/OneiOS/commit/7b56d29dbcf96421fd9d626ff00a44402dea8f9b),
+the same phone returned from One UI to 24C69. The host prepared Preboot at
+507003.182 and opened QMUX1 and QMUX2 at 507008.488 and 507008.490.
+Interface 4 reached 256 sent and 287 received frames. The captured log
+shows only the initial send on interface 5. At 08:53:43 UTC CommCenter
+again reported `Set Baseband FW health status to Pass`, with zero startup,
+crash and ping failures. Both slots reported `kSimStateNoSim`.
+
 ### Boot 34 power-on and retries
 
 On the S24 Ultra, [the Preboot change](https://github.com/akshaynexus/OneiOS/commit/00339f0dcac2ac8fd3c43505bb1e3fca88d741f3)

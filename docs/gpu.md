@@ -3352,6 +3352,16 @@ events verified the first four complete round trips. The other two
 windows measure display commits only. These measurements used the
 earlier graphics pin and do not establish sustained 120 FPS.
 
+With [iDroid a4b53295](https://github.com/tiann/iDroid/commit/a4b532956f19be170cee739098eeb21a9b85e693)
+and [queue priorities restored](https://github.com/akshaynexus/OneiOS/commit/7b56d29dbcf96421fd9d626ff00a44402dea8f9b),
+the SM-S928B booted 24C69 again. SpringBoard reported 114 pt spacing.
+The first three Settings opens and returns averaged 62.78 and 57.22 KMS
+commits/s. The longest launch gap was 387.46 ms. The next three averaged
+96.67 and 82.78, with a 148.23 ms gap on one return. The guest log
+recorded six Settings activations and five complete returns. A screenshot
+confirmed Home after the last gesture. Case readings ranged from 37.0
+to 39.2 °C during the two runs. Jitter remains on both runs.
+
 Motion-p on SM-S928B (24B156, 2026-12-15) used the motion-m driver,
 Reims and guest files with [bounded SwapBegin waits](native-runtime.md).
 The runtime was built from [5af86cb1](https://github.com/akshaynexus/OneiOS/commit/5af86cb168bba558d92092a32f4f5e7e459336e1)

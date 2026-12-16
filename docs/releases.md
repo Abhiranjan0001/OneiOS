@@ -36,10 +36,56 @@
   verification and protected playback remain unverified.
 - **APFS metadata.** The [follow-up](https://github.com/akshaynexus/OneiOS/commit/8cb35f176e042fdfbbbdcf09004e61b9761f4e44)
   supplies the physical store hint, container superclass and snapshot leaf
-  flag. Host tests passed with a generated 24B156 registry. Phone validation
-  of this follow-up is pending.
+  flag. Host tests passed with a generated 24B156 registry. On the S24 Ultra
+  the updater located Preboot and created the Update directory hierarchy.
+  Package verification failed when iKernel reported `source/` as a symlink.
+- **Native 27.3 upgrade.** The [directory lookup correction](https://github.com/akshaynexus/OneiOS/commit/d403a1c30c0af076b87f3bdf15201c1c6ee956a0) got the S24 Ultra
+  to the installed-system `pre.bom` check. The stock delta requires the
+  original system. The [separate 24C69 stage](building.md#stage-a-native-273-upgrade)
+  uses pinned firmware and a local copy of guest data. The S24 Ultra booted
+  24C69 after the [framebuffer decoder](https://github.com/akshaynexus/OneiOS/commit/a6d448a8f10e69b5d814f3fd879d949b7e033dc7) learned the larger swap record. The
+  default hosted image remains 24B156. Settings OTA installation is incomplete.
+  Preserving the [original System `/.file` entry](https://github.com/akshaynexus/OneiOS/commit/23b8f7db89611030a3481292c220f0aa5598b1cc) is host-tested only.
+- **Firmware storage.** [Staging and cleanup](https://github.com/akshaynexus/OneiOS/commit/b2a628d7ee9b961badbee90a84c52f3cd7678956)
+  remove the redundant SystemOS transfer after verifying the published
+  guest and matching firmware. The live S24 Ultra regained 2.48 GB.
+- **Hello animation.** [Swap pacing](https://github.com/akshaynexus/OneiOS/commit/436c158f52aac21b2ebd3a1e162c451882a6ec7b) and
+  [texture preflight](https://github.com/akshaynexus/OneiOS/commit/227cb5f74eabf48b37d81ab5b1c44393da91e3a0)
+  removed repeated invalid-resource failures on the S24 Ultra. The four
+  ten-second windows measured 770 screen flips in total, up from 71.
+  The owner still saw lag during Setup Assistant.
+- **Native display and heat.** The [GPU changes](port-handoff/gpu-patches.md#verification)
+  cover [packed wallpaper capture](https://github.com/akshaynexus/OneiOS/commit/78454c948ab58258cdea624928e1afb7b9d82715),
+  [fixed sampler arithmetic](https://github.com/akshaynexus/OneiOS/commit/5fcebad771ee89ce6c8eb1c6afeadb05aa8b4cdf) and
+  [completion worker waits](https://github.com/akshaynexus/OneiOS/commit/13207aa998b01a14df27065554ed0237d8e142b5). The S24 Ultra logged
+  [120 Hz Lock Screen commits](gpu.md#s24-ultra-swap-pacing) after setup.
+  Some Settings transitions still missed frames.
+- **Home Screen.** The [Ultra helper](../userland/ultra-island/README.md#home-screen-grid)
+  ships in new native guest kits, including the split CI build. Old kits
+  without it remain supported. The correction is limited to the compact
+  root icon grid on the S24 Ultra. Set `ikernel-home-grid=0` for stock layout.
+  The [layout correction](https://github.com/akshaynexus/OneiOS/commit/c148b2c1bb731526273e73c00964facbb815fccd)
+  restored the 105 px margin on the SM-S928B. The [guest kit](https://github.com/akshaynexus/OneiOS/commit/af8a44a29d1ea9337a9ce5f0b6cab6d379c0fbb8)
+  preserves manual Island settings.
+- **App switching.** The [RunningBoard memory query](https://github.com/akshaynexus/OneiOS/commit/59ffbebbf345d3f4b6418a3fb2c9f7bc104825f3)
+  stopped reporting zero on the S24 Ultra. [Measurements](https://github.com/akshaynexus/OneiOS/commit/5a1299eb575bd807ef0b4e54e7dbd8466ff4f65e)
+  still show missed frames.
+- **Cellular.** The [native modem handoff](https://github.com/akshaynexus/OneiOS/commit/a00c162851684a1a76bae3f5f22f8c71251027f1)
+  restored the Mav25 Preboot path on 24C69. Both QMUX channels exchanged
+  traffic and CommCenter marked firmware health as passing. Both slots
+  reported no SIM. Carrier registration, calls and data remain unverified.
+- **Screenshots.** The [host command](https://github.com/akshaynexus/OneiOS/commit/c10b1cbe41fbdf042d4e4d88c353f0404d50d893) checks takeover readiness and display
+  state without a separate temperature threshold. Verified in Settings on
+  the S24 Ultra. Session thermal controls are unchanged.
 - **GPU sources.** The reference, guest, package notices and [native GPU build](port-handoff/gpu-patches.md)
-  share [iDroid c5efe1f5](https://github.com/tiann/iDroid/commit/c5efe1f58703263a01c37bf9b2a7309d6f10f957).
+  share [iDroid a4b53295](https://github.com/tiann/iDroid/commit/a4b532956f19be170cee739098eeb21a9b85e693).
+  The [new pin](https://github.com/akshaynexus/OneiOS/commit/7f2009217f3fe9910d9b7879e5917f87d974d98c)
+  and [queue priorities](https://github.com/akshaynexus/OneiOS/commit/7b56d29dbcf96421fd9d626ff00a44402dea8f9b)
+  passed two 148-patch replays. The Linux guest build, signed arm64e
+  graphics bundle, Android library and shader compiler built successfully.
+  The S24 Ultra booted 24C69 with this graphics build. [CommCenter](cellular.md#native-preboot-across-ios-27-updates)
+  passed its firmware check again. [Settings transitions](gpu.md#s24-ultra-swap-pacing)
+  still showed jitter, including a 148 ms return gap in the second run.
   The builder follows the [ordered manifests](https://github.com/tiann/iDroid/pull/2130)
   for the [Reims and Metal2Vulkan update](https://github.com/tiann/iDroid/pull/2242).
   Android patches remain individual commits. The packaged kernel and GPU host remain Rust binaries.
