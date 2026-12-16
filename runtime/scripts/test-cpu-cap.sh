@@ -336,10 +336,84 @@ contains 'S26_SOC_POLICY=0'
 cleanup
 echo 'S26 thermal test: pass (clock policy is scoped to SM-S948B iKernel)'
 
+add_gpu_nodes() {
+    mkdir -p "$FIXTURE/sys/kernel/gpu" "$FIXTURE/sys/class/kgsl/kgsl-3d0"
+    printf '/sys/kernel/gpu/gpu_max_clock 1200000000 1200000000\n' >> "$stage/control/base/clocks"
+    printf '300000000 600000000 900000000 1200000000\n' > "$FIXTURE/sys/kernel/gpu/gpu_freq_table"
+    printf '1200000000\n' > "$FIXTURE/sys/kernel/gpu/gpu_max_clock"
+    printf '/sys/class/kgsl/kgsl-3d0/max_gpuclk 1200000000 1200000000\n' >> "$stage/control/base/clocks"
+    printf '300000000 600000000 900000000 1200000000\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/gpu_available_frequencies"
+    printf '1200000000\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk"
+}
+
+# A stable 86 C must retry the same target after a failed write, even without a level transition.
+gpu_failure_fixture() {
+    new_fixture 350 300
+    add_soc_zones 27 86000
+    printf '1\n' > "$stage/control/base/s26-soc-policy"
+    printf '350 300\n350 300\n' > "$FIXTURE/thermal-next"
+    add_gpu_nodes
+}
+
+expect_gpu_return() {
+    run_cap || fail 'S26 GPU failure loop exited unsuccessfully'
+    [ ! -e "$stage/control/cpu-cap.soc-ready" ] || fail 'S26 declared ready without both GPU ceilings'
+    grep -F 'S26_SOC: GPU cap verification failed' "$stage/session/return.request" >/dev/null ||
+        fail 'S26 missing return request after three failed GPU ticks'
+}
+# A successful write with no readable ceiling is not evidence of an applied cap.
+gpu_failure_fixture
+ln -sf /dev/null "$FIXTURE/sys/kernel/gpu/gpu_max_clock"
+expect_gpu_return
+cleanup
+
+# The battery guard must still request return when the junction cap already wins.
+gpu_failure_fixture
+echo 550 > "$FIXTURE/sys/class/power_supply/battery/temp"
+run_cap || fail 'S26 battery guard failed'
+grep -F 'battery limit: cell 55.0 C' "$stage/session/return.request" >/dev/null ||
+    fail 'S26 junction cap masked the battery return'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1500000
+cleanup
+
+
+gpu_failure_fixture
+chmod 400 "$FIXTURE/sys/kernel/gpu/gpu_max_clock" "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk"
+expect_gpu_return
+equals_file "$FIXTURE/sys/kernel/gpu/gpu_max_clock" 1200000000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 1200000000
+cleanup
+
+gpu_failure_fixture
+sed '/max_gpuclk/d' "$stage/control/base/clocks" > "$FIXTURE/incomplete"
+mv "$FIXTURE/incomplete" "$stage/control/base/clocks"
+expect_gpu_return
+cleanup
+
+gpu_failure_fixture
+chmod 400 "$FIXTURE/sys/kernel/gpu/gpu_max_clock"
+cat >> "$FIXTURE/bin/sleep" <<'RESTORE_GPU'
+if [ "$s" = 1 ]; then
+    if [ -e "$t/data/local/tmp/oneios/control/cpu-cap.soc-ready" ]; then
+        touch "$t/early-ready"
+    fi
+    chmod 600 "$t/sys/kernel/gpu/gpu_max_clock"
+fi
+RESTORE_GPU
+run_cap || fail 'S26 GPU retry loop exited unsuccessfully'
+[ ! -e "$FIXTURE/early-ready" ] || fail 'S26 marked ready before GPU retry'
+equals_file "$stage/control/cpu-cap.soc-ready" 1
+equals_file "$FIXTURE/sys/kernel/gpu/gpu_max_clock" 600000000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 600000000
+[ ! -e "$stage/session/return.request" ] || fail 'S26 transient GPU failure requested return'
+cleanup
+echo 'S26 thermal test: pass (missing, denied and transient GPU ceilings)'
+
 new_fixture 350 300
 mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
 add_soc_zones 26 30000
 printf '1\n' > "$stage/control/base/s26-soc-policy"
+add_gpu_nodes
 : > "$FIXTURE/thermal-next"
 run_cap || fail 'S26 sensor-unavailable loop exited unsuccessfully'
 contains 'S26_SOC: sensor_unavailable'
@@ -354,6 +428,7 @@ new_fixture 350 300
 mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
 add_soc_zones 27 30000
 printf '1\n' > "$stage/control/base/s26-soc-policy"
+add_gpu_nodes
 : > "$FIXTURE/thermal-next"
 run_cap || fail 'S26 sensor-ready loop exited unsuccessfully'
 contains 'S26_SOC_READY: 27 sensors, 30000 mC'
@@ -367,15 +442,9 @@ new_fixture 350 300
 mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
 add_soc_zones 27 71000
 printf '1\n' > "$stage/control/base/s26-soc-policy"
+add_gpu_nodes
 printf '350 300\n350 300\n350 300\n350 300\n' > "$FIXTURE/thermal-next"
 printf '79000\n86000\n30000\n30000\n' > "$FIXTURE/soc-next"
-mkdir -p "$FIXTURE/sys/kernel/gpu" "$FIXTURE/sys/class/kgsl/kgsl-3d0"
-printf '/sys/kernel/gpu/gpu_max_clock 1200000000 1200000000\n' >> "$stage/control/base/clocks"
-printf '300000000 600000000 900000000 1200000000\n' > "$FIXTURE/sys/kernel/gpu/gpu_freq_table"
-printf '1200000000\n' > "$FIXTURE/sys/kernel/gpu/gpu_max_clock"
-printf '/sys/class/kgsl/kgsl-3d0/max_gpuclk 1200000000 1200000000\n' >> "$stage/control/base/clocks"
-printf '300000000 600000000 900000000 1200000000\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/gpu_available_frequencies"
-printf '1200000000\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk"
 run_cap || fail 'S26 threshold loop exited unsuccessfully'
 contains 'S26_SOC: 71000 mC (cpu-0-0), cap=80%'
 contains 'S26_SOC: 79000 mC (cpu-0-0), cap=60%'
@@ -397,13 +466,7 @@ new_fixture 350 300
 mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
 add_soc_zones 27 86000
 printf '1\n' > "$stage/control/base/s26-soc-policy"
-mkdir -p "$FIXTURE/sys/kernel/gpu" "$FIXTURE/sys/class/kgsl/kgsl-3d0"
-printf '/sys/kernel/gpu/gpu_max_clock 1200000000 1200000000\n' >> "$stage/control/base/clocks"
-printf '300000000 600000000 900000000 1200000000\n' > "$FIXTURE/sys/kernel/gpu/gpu_freq_table"
-printf '1200000000\n' > "$FIXTURE/sys/kernel/gpu/gpu_max_clock"
-printf '/sys/class/kgsl/kgsl-3d0/max_gpuclk 1200000000 1200000000\n' >> "$stage/control/base/clocks"
-printf '300000000 600000000 900000000 1200000000\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/gpu_available_frequencies"
-printf '1200000000\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk"
+add_gpu_nodes
 i=0
 while [ "$i" -lt 72 ]; do
     printf '350 300\n' >> "$FIXTURE/thermal-next"
@@ -432,13 +495,7 @@ new_fixture 350 300
 mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
 add_soc_zones 27 86000
 printf '1\n' > "$stage/control/base/s26-soc-policy"
-mkdir -p "$FIXTURE/sys/kernel/gpu" "$FIXTURE/sys/class/kgsl/kgsl-3d0"
-printf '/sys/kernel/gpu/gpu_max_clock 1200000000 1200000000\n' >> "$stage/control/base/clocks"
-printf '300000000 600000000 900000000 1200000000\n' > "$FIXTURE/sys/kernel/gpu/gpu_freq_table"
-printf '1200000000\n' > "$FIXTURE/sys/kernel/gpu/gpu_max_clock"
-printf '/sys/class/kgsl/kgsl-3d0/max_gpuclk 1200000000 1200000000\n' >> "$stage/control/base/clocks"
-printf '300000000 600000000 900000000 1200000000\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/gpu_available_frequencies"
-printf '1200000000\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk"
+add_gpu_nodes
 i=0
 while [ "$i" -lt 30 ]; do
     printf '350 300\n' >> "$FIXTURE/thermal-next"

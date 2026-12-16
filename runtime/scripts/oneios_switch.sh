@@ -1143,10 +1143,6 @@ soc_step() {
     fi
 }
 
-# GPU clocks saved by clocks_save, capped alongside the CPU by an S26 junction threshold.
-gpu_saved_nodes() {
-    awk '$1 == "/sys/kernel/gpu/gpu_max_clock" || $1 == "/sys/class/kgsl/kgsl-3d0/max_gpuclk" { print $1 }' "$CTL/base/clocks" 2>/dev/null
-}
 
 gpu_freq_pick() { # <node> <want>: the highest available clock <= want, else the lowest
     case "$1" in
@@ -1162,28 +1158,31 @@ gpu_freq_pick() { # <node> <want>: the highest available clock <= want, else the
 }
 
 soc_gpu_write() { # cap the S26 GPU clock nodes to SOC_PCT% of their saved top
-    nodes=$(gpu_saved_nodes)
-    [ -n "$nodes" ] || return 0
-    read -r st < "$CTL/state" 2>/dev/null || st=""
-    case "$st" in starting|running) ;; *) return 1 ;; esac
-    [ ! -e "$CTL/cpu-cap.off" ] || return 1
-    out=""
-    for node in $nodes; do
+    # Both vendor and KGSL limits must be saved for return. Never write an unsaved node.
+    out="" gpu_ok=1
+    for node in /sys/kernel/gpu/gpu_max_clock /sys/class/kgsl/kgsl-3d0/max_gpuclk; do
         top=$(awk -v n="$node" '$1 == n { print $3; exit }' "$CTL/base/clocks")
-        case "$top" in ''|*[!0-9]*) continue ;; esac
-        want=$((top / 100 * SOC_PCT))
-        [ "$SOC_PCT" != 100 ] || want=$top
-        pick=$(gpu_freq_pick "$node" "$want")
-        case "$pick" in ''|*[!0-9]*) ;; *) want=$pick ;; esac
+        case "$top" in ''|*[!0-9]*) gpu_ok=0; out="$out $node:unsaved"; continue ;; esac
+        want=$(gpu_freq_pick "$node" "$((top * SOC_PCT / 100))")
+        case "$want" in ''|*[!0-9]*) gpu_ok=0; out="$out $node:no-opp"; continue ;; esac
+        if [ "$want" -le 0 ] || [ "$want" -gt "$top" ]; then
+            gpu_ok=0; out="$out $node:invalid-opp"; continue
+        fi
+        read -r st < "$CTL/state" 2>/dev/null || st=""
+        case "$st" in starting|running) ;; *) return 1 ;; esac
+        [ ! -e "$CTL/cpu-cap.off" ] || return 1
         if echo "$want" 2>/dev/null > "$T$node"; then
             read -r got < "$T$node" 2>/dev/null || got="?"
-            out="$out $(pol_name "$node")=$got"
+            out="$out $node=$got"
+            case "$got" in ''|*[!0-9]*) gpu_ok=0 ;;
+                *) [ "$got" -gt 0 ] && [ "$got" -le "$want" ] || gpu_ok=0 ;;
+            esac
         else
-            out="$out $(pol_name "$node"):not-written"
+            gpu_ok=0; out="$out $node:not-written"
         fi
     done
-    [ -z "$out" ] || csay "S26_SOC_GPU: $SOC_PCT% of top:$out"
-    return 0
+    csay "S26_SOC_GPU: $SOC_PCT% of top:$out"
+    [ "$gpu_ok" = 1 ]
 }
 
 soc_verify_boot_clocks() {
@@ -1411,6 +1410,7 @@ case "$MODE" in
             csay "level $LEVEL ($PCT % of each policy's top; stricter cap from $CAP_SOURCE, battery level $BATTERY_LEVEL, case level $CASE_LEVEL): case $(tdeg "$CASE") ($CASE_N), cell $(tdeg "$CELL"):$out"
             return 0
         }
+        GPU_APPLIED=unknown GPU_FAILURES=0
         SOC_ON=0 SOC_PCT=100 SOC_LEVEL=0 SOC_ASKED=0 SOC_LOW=0
         if [ -s "$CTL/base/s26-soc-policy" ]; then
             SOC_ON=1
@@ -1430,7 +1430,20 @@ case "$MODE" in
             if [ "$SOC_PCT" != "$old_soc_pct" ]; then
                 csay "S26_SOC: $SOC_MAX mC ($SOC_HOT), cap=$SOC_PCT%"
                 cap_write || return 1
-                soc_gpu_write || return 1
+            fi
+            # Retry on subsequent monitor ticks even when the temperature stays in the same band.
+            if [ "$GPU_APPLIED" != "$SOC_PCT" ]; then
+                if soc_gpu_write; then
+                    GPU_APPLIED=$SOC_PCT GPU_FAILURES=0
+                else
+                    GPU_APPLIED=unknown
+                    GPU_FAILURES=$((GPU_FAILURES + 1))
+                    [ "$GPU_FAILURES" -ge 3 ] || return 0
+                    [ -e "$SESSION/return.request" ] ||
+                        echo "S26_SOC: GPU cap verification failed at $SOC_PCT%" > "$SESSION/return.request"
+                    csay "S26_SOC: GPU cap verification failed after three attempts, requesting return"
+                    return 1
+                fi
             fi
 
             if [ -n "$SOC_REASON" ] && [ "$SOC_ASKED" = 0 ]; then
