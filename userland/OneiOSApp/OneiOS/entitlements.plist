@@ -17,6 +17,7 @@
 	<key>com.apple.security.exception.files.absolute-path.read-write</key>
 	<array>
 		<string>/private/var/mobile/Library/Preferences/com.oneios.island.plist</string>
+		<string>/private/var/oneios/run/</string>
 		<string>/private/var/run/oneios/</string>
 	</array>
 	<key>com.apple.security.exception.shared-preference.read-write</key>
