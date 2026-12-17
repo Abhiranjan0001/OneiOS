@@ -1,4 +1,5 @@
 #!/system/bin/sh
+# iKernel takeover tries a temporary speaker volume handoff. ONEIOS_AUDIO_HOST_VOLUME=keep disables it.
 # The OneiOS session: One UI's framework stops and xnuhost (XNU as a process,
 # from the OneiOS runtime package) starts with the staged iOS image set.
 # docs/oneios.md; the contract with xnuhost is OneiOS's oneos/interface.md
@@ -2590,6 +2591,25 @@ bootui_begin
 for p in $(pidof system_server); do
     ls -l "/proc/$p/fd/"
 done 2>/dev/null | grep -oE '/dev/(watchdog|softdog)[^ ]*' | sort -u > "$CTL/softdog_nodes"
+# Only in iKernel takeover. Export no capability from a prior session.
+# The display dex is already staged and verified. Read only, bounded, before stopping One UI.
+unset ONEIOS_IKERNEL_SPEAKER
+if [ "$ENGINE:$SMODE" = ikernel:takeover ]; then
+    if [ -f "$STAGE/ikernel-speaker.keep" ] && root_only "$STAGE/ikernel-speaker.keep"; then
+        export ONEIOS_AUDIO_HOST_VOLUME=keep
+    fi
+    if [ "${ONEIOS_AUDIO_HOST_VOLUME:-ios}" = ios ]; then
+        export ONEIOS_AUDIO_HOST_VOLUME=ios
+        aud_pid=$(pidof audioserver 2>/dev/null)
+        if [ -n "$aud_pid" ] && snap=$(timeout 2 "$STAGE/runtime/bin/oneios-display" --speaker-snapshot 2>/dev/null) &&
+            [ "$aud_pid" = "$(pidof audioserver 2>/dev/null)" ]; then
+            export ONEIOS_IKERNEL_SPEAKER="$aud_pid:$snap"
+            echo "native speaker: Media snapshot available (unmuted speaker only)"
+        else
+            echo "native speaker: no eligible unmuted speaker or framework unavailable; keeping One UI level"
+        fi
+    fi
+fi
 # The stop lock (above): 15 s at most; a return holds it for good.
 n=0
 until mkdir "$CTL/stop.lock" 2>/dev/null; do

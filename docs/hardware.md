@@ -3352,6 +3352,36 @@ a PC boot with the null back end), the round trip through air.
 - Beside One UI: `bridgectl audio /data/local/tmp/oneios-audio 12` (the probe, the path) and `bridgectl audio-loop
   /data/local/tmp/oneios-audio 10` (the round trip); then the keyboard-click recording above, before and after.
 
+### iKernel takeover speaker handoff
+
+Tried by default in iKernel takeover on any device, for 48 kHz stereo S16. [How to turn it off](building.md#6-on-the-phone).
+Hosted XNU and other session modes are unchanged. Before Android's framework stops, the switch asks Android
+twice for an exclusively built-in Media route, its port ID and a positive, unmuted index within range. No reliable
+answer, different audioserver, changed policy, mute or unsupported route means no handoff.
+Hardware steps require an index-only AudioSystem setter. Android 16/17 builds with the newer
+mute-writing setter (including those exposing both forms) **keep software volume**. The native
+index getter cannot confirm current mute after One UI stops, so the handoff never passes an
+assumed mute value, even on restore. This can exclude a device even when iKernel itself is supported.
+
+During playback, the first valid IDVL level is a baseline, not an instruction to raise the speaker.
+Later iOS slider or button changes set the live Android MEDIA speaker index, not the saved setting.
+The helper rounds to the phone's steps from 0 to its normal maximum. A downward change never raises
+the previous ceiling. An upward change can be **much louder**. The helper does not also attenuate
+the PCM after a verified step; zero remains digitally silent. Before the first change or without a
+verified route the previous software gain applies. If rollback is uncertain the helper silences affected
+packets. IDVL reports levels, not who moved the slider. S Pen mute only silences software audio and does not
+write the hardware index.
+No software boost, mixer bypass or write to One UI settings. The first level alone never activates this.
+A stream stop, disconnect, route change observed during playback, normal exit or handled signal releases
+the index if still owned. A killed helper cannot clean up; the normal return script replaces audioserver
+before One UI reloads saved settings. A failed restore is not proof of recovery.
+
+Host mocks only; not phone-booted. On each tested device verify the original Media index and mute in Android
+after normal and forced return. Check `native speaker: iOS ... -> index ...` and `restore ... verified=true` on
+orderly exit. Repeat with mute, Bluetooth and USB routes; none should show a handoff. Before including this
+default in a tagged S24 Ultra release, verify sound and route transitions on-device and run the required
+phone A/B with `frame:`, `touch:` and `thermal:` logs.
+
 ### Volume: the Speaker's hardware volume control, the host at full scale (fix-audio-volume-haptics, 2026-11-22; host-tested and built, not on the phone)
 
 **The fault (owner, 2026-11-22):** the volume keys do nothing, iOS's level cannot be changed (keys or slider), sound

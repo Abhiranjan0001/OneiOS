@@ -173,11 +173,20 @@ impl AudioHelper {
     /// IDAU has a dedicated reader. Keep a whole packet on short helper stalls instead of
     /// silently losing a period to EAGAIN. The hosted vCPU continues to use nonblocking write().
     pub fn write_native_packet(&self, pcm: &[i16]) -> Result<(), i32> {
+        self.write_native_with_gain(pcm, None)
+    }
+
+    /// Some(gain) is raw, unscaled native stereo: the helper chooses one volume owner.
+    pub fn write_native_with_gain(&self, pcm: &[i16], gain: Option<f32>) -> Result<(), i32> {
         if pcm.is_empty() || !pcm.len().is_multiple_of(2) || pcm.len() / 2 > AU_MAX_FRAMES as usize {
             return Err(libc::EINVAL);
         }
-        let header =
-            AuHeader { kind: AU_PCM, output: 1, channels: 2, value: (pcm.len() / 2) as u32, ..Default::default() };
+        let (kind, value) = match gain {
+            Some(g) if (0.0..=1.0).contains(&g) => (super::proto::AU_NATIVE_LEVEL_PCM, g.to_bits()),
+            Some(_) => return Err(libc::EINVAL),
+            None => (AU_PCM, (pcm.len() / 2) as u32),
+        };
+        let header = AuHeader { kind, output: 1, channels: 2, value, reserved: 0 };
         match self.send(header, pcm) {
             Err(libc::EAGAIN | libc::EINTR) => self.send_bounded(header, pcm, Duration::from_millis(20)),
             result => result,
@@ -404,6 +413,13 @@ mod tests {
         let (data, len) = rx.recv(&mut buf).unwrap().unwrap();
         assert_eq!((data.kind, data.channels, data.value, data.reserved, len), (AU_PCM, 2, 3, 0, 12));
         assert!(samples(&buf[AU_HEADER..AU_HEADER + len]).eq(pcm));
+        for gain in [0.0f32, 0.5, 1.0] {
+            tx.write_native_with_gain(&pcm, Some(gain)).unwrap();
+            let (data, len) = rx.recv(&mut buf).unwrap().unwrap();
+            assert_eq!((data.kind, data.value), (super::super::proto::AU_NATIVE_LEVEL_PCM, gain.to_bits()));
+            assert!(samples(&buf[AU_HEADER..AU_HEADER + len]).eq(pcm));
+        }
+        assert_eq!(tx.write_native_with_gain(&pcm, Some(f32::NAN)), Err(libc::EINVAL));
         assert_eq!(tx.write_native_packet(&pcm[..5]), Err(libc::EINVAL));
         assert_eq!(tx.write_native_packet(&[0; AU_MAX_FRAMES as usize * 2 + 2]), Err(libc::EINVAL));
         tx.start(true, 48_000, 2).unwrap();

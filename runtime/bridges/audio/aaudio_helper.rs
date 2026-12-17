@@ -42,7 +42,8 @@
 //! fix-mic-open-thread), then reads it in periods of 240 frames (blocking AAudioStream_read) and sends each one to
 //! xnuhost. A STOP during the open closes the stream when the open returns.
 //!
-//! Native stereo keeps One UI's media volume, including mute. xnuhost already applies IDVL before passthrough.
+//! Native stereo keeps One UI's media volume unless the iKernel takeover speaker handoff verifies a live policy step.
+//! See speaker_handoff. On the fallback path xnuhost or the helper applies the iOS volume to PCM.
 //! Hosted virtio-snd: iOS's volume is applied in the guest (the Speaker's hardware volume control); the helper sets
 //! One UI's media index on the speaker to its maximum for its run and back at its end (host_volume_full below).
 //! The way back (fix-audio-volume-restore, 2026-12-12): the index is put back on normal and handled-signal exits (the
@@ -99,9 +100,13 @@
 //! are seen, target changes, a report every 10 s while a stream runs, and one at its stop: frames, underruns,
 //! overflows, slips, silence cut, the ring's fill, the level against its need, the latency.
 
+#[path = "speaker_handoff.rs"]
+mod speaker_handoff;
+use speaker_handoff::Speaker;
+
 use super::proto::{
-    AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_PCM, AU_PROBE, AU_START, AU_START_PASSTHROUGH, AU_STATE,
-    AU_STOP, AU_TOLD,
+    AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_NATIVE_LEVEL_PCM, AU_PCM, AU_PROBE, AU_START,
+    AU_START_PASSTHROUGH, AU_STATE, AU_STOP, AU_TOLD,
 };
 use crate::proto::Wire;
 use std::collections::VecDeque;
@@ -168,6 +173,10 @@ pub trait AAudio: Send + Sync {
     fn volume_max(&self) -> (i32, i32);
     /// setVolumeIndexForAttributes(media, index, [muted false,] speaker): its status. The `muted` form when there is one.
     fn set_volume_index(&self, index: i32) -> i32;
+    /// Speaker lease only: never write the independent mute flag. No generic setter fallback.
+    fn set_speaker_index_only(&self, _index: i32) -> i32 {
+        -libc::ENOTSUP
+    }
     /// initStreamVolume(STREAM_MUSIC, 0, steps), steps AudioService's (ro.config.media_vol_steps, else 15): (status,
     /// steps). Only when [`VolumeCalls::init`].
     fn init_volume(&self) -> (i32, i32);
@@ -790,6 +799,7 @@ pub struct Helper {
     /// the output latency iOS was told (AU_TOLD; 0: not known)
     told_frames: AtomicU32,
     host_volume: Mutex<HostVolume>,
+    native_speaker: Option<Mutex<Speaker>>,
     /// At most one read-only speaker policy query, including across route changes.
     volume_report: Mutex<Option<JoinHandle<()>>>,
     idle_since: Mutex<f64>,
@@ -1098,6 +1108,7 @@ impl Helper {
             reconnects_since_read: AtomicU32::new(0),
             told_frames: AtomicU32::new(0),
             host_volume: Mutex::new(HostVolume::default()),
+            native_speaker: Speaker::load().map(Mutex::new),
             volume_report: Mutex::new(None),
             idle_since: Mutex::new(0.0),
             in_sent: AtomicU64::new(0),
@@ -1151,7 +1162,7 @@ impl Helper {
         let _ = self.send(&header.to_bytes());
     }
 
-    /// IDAU carries already gain-adjusted PCM. Leave Android's independent speaker ceiling and mute alone,
+    /// IDAU carries already gain-adjusted PCM. The report never changes the speaker ceiling or mute,
     /// even on a route reopen. A read failure must never turn into a write or a guessed level on return.
     fn native_host_volume(aaudio: &dyn AAudio) {
         let calls = aaudio.volume_calls();
@@ -1533,6 +1544,11 @@ impl Helper {
         if output && prefill && !prefill_speaker(&*stream) {
             stream.close();
             return None;
+        }
+        if output && self.ring().passthrough {
+            if let Some(speaker) = &self.native_speaker {
+                locked(speaker).open(stream.device_id());
+            }
         }
         let rc = stream.request_start();
         if rc != AAUDIO_OK {
@@ -2226,7 +2242,16 @@ impl Helper {
         }
     }
 
+    fn release_speaker(&self) {
+        if let Some(speaker) = &self.native_speaker {
+            locked(speaker).close(&*self.aaudio);
+        }
+    }
+
     fn stop_dir(&self, output: bool) {
+        if output {
+            self.release_speaker();
+        }
         let d = if output {
             self.dir(true)
         } else {
@@ -2285,6 +2310,7 @@ impl Helper {
 
     /// The guest's STOP of the speaker: the stream plays silence and stays open for linger_s.
     fn pause_output(&self) {
+        self.release_speaker();
         if self.dir(true).is_none() || !self.ring().guest_on {
             return;
         }
@@ -2340,7 +2366,10 @@ impl Helper {
             return libc::EIO;
         };
         if output {
-            if !passthrough {
+            if !passthrough
+                && !(std::env::var("ONEIOS_MODE").as_deref() == Ok("ikernel")
+                    && std::env::var("ONEIOS_AUDIO_HOST_VOLUME").as_deref() == Ok("ios"))
+            {
                 self.host_volume_full();
             }
             // On hosted MMAP a new stream starts 5 ms above its floor until the writer sees on-time periods.
@@ -2757,12 +2786,38 @@ impl Helper {
                         self.stop_dir(output);
                     }
                 }
-                AU_PCM => {
-                    let frames = (((got - AU_HEADER) / 4) as u32).min(h.value);
+                AU_PCM | AU_NATIVE_LEVEL_PCM => {
+                    let available = ((got - AU_HEADER) / 4) as u32;
+                    let native = h.kind == AU_NATIVE_LEVEL_PCM;
+                    let frames = if native { available } else { available.min(h.value) };
                     if output && frames != 0 {
                         if let Some(dir) = self.dir(true) {
+                            let gain = if native {
+                                let level = f32::from_bits(h.value);
+                                let active = {
+                                    let r = self.ring();
+                                    r.passthrough && r.guest_on
+                                };
+                                if !active
+                                    || h.channels != 2
+                                    || got != AU_HEADER + frames as usize * 4
+                                    || !(0.0..=1.0).contains(&level)
+                                {
+                                    continue;
+                                }
+                                self.native_speaker.as_ref().map_or(level, |speaker| {
+                                    locked(speaker).packet(&*self.aaudio, || dir.stream.device_id(), level)
+                                })
+                            } else {
+                                1.0
+                            };
                             pcm_buf.clear();
-                            pcm_buf.extend(super::proto::samples(&packet[AU_HEADER..AU_HEADER + frames as usize * 4]));
+                            let samples = super::proto::samples(&packet[AU_HEADER..AU_HEADER + frames as usize * 4]);
+                            if gain == 1.0 {
+                                pcm_buf.extend(samples);
+                            } else {
+                                pcm_buf.extend(samples.map(|v| (f32::from(v) * gain) as i16));
+                            }
                             self.put_pcm(&dir, &pcm_buf, frames);
                         }
                     }

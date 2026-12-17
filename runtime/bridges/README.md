@@ -265,9 +265,13 @@ system_server runs`): there the volume is AudioService's.
 
 Native iKernel playback starts on the first complete IDAU frame. For 48 kHz interleaved stereo S16,
 `AU_START_PASSTHROUGH` in `AU_START.reserved` tells the helper to copy the volume-adjusted PCM to AAudio
-unchanged, including quiet samples and partial chunks. Native playback keeps One UI's speaker level,
-including mute, across opens and route changes. Hosted virtio-snd keeps its clock correction, fades
+unchanged, including quiet samples and partial chunks. Without a verified handoff, native playback keeps Android's
+speaker level, including mute, across opens and route changes. Hosted virtio-snd keeps its clock correction, fades
 and 500 ms ring.
+
+[iKernel takeover](../../docs/hardware.md#ikernel-takeover-speaker-handoff): AU_NATIVE_LEVEL_PCM carries
+unscaled stereo with IDVL f32 bits in value. Only the receive loop can take or release the temporary MEDIA index;
+the detached diagnostics worker never writes. Test with `cargo test -p onebridges --lib speaker_handoff`.
 
 Native playback targets 32 ms by default (`ONEIOS_AUDIO_TARGET_MS` overrides it). Its initial ring holds
 72,000 stereo frames (1.5 seconds) for bursts. The writer supplies silence while priming and after the

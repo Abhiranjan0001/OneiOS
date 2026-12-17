@@ -2928,6 +2928,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   starting AAudio output. Native 48 kHz stereo S16 requests PCM passthrough in `AU_START.reserved`.
   The audio thread can wait up to 20 ms for a whole packet on a busy helper socket. Mono is doubled.
   Unsupported formats are drained. The separate `IDVL` volume still scales samples below unity.
+  The [iKernel takeover speaker handoff](hardware.md#ikernel-takeover-speaker-handoff) sends unscaled stereo
+  with its exact IDVL level in AU_NATIVE_LEVEL_PCM. The helper selects hardware steps or software, never both.
+  Deploy the switch script, display dex, xnuhost and audio helper together. Old helpers drop this packet.
   The native speaker writer can start while the helper reads the Android volume index.
   A new START preserves pending MMAP recovery. See [Boot 46 audio](port-handoff/boot46-pcm.md).
   Update `bin/oneios-audio` together with xnuhost. See [audio validation](hardware.md#6-audio).
