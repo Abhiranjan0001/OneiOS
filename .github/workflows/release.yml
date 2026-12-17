@@ -421,8 +421,8 @@ jobs:
           dst="$RUNNER_TEMP/ci-linux-oneios-tool"
           mkdir -p "$dst"
           install -m 0755 tools/oneios-tool/target/release/oneios-tool "$dst/oneios-tool"
+          git rev-parse HEAD > "$dst/commit"
           cd "$dst"
-          git rev-parse HEAD > commit
           sha256sum oneios-tool > oneios-tool.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -487,8 +487,8 @@ jobs:
           mkdir -p "$dst"
           # Pass the original ELF so runtime packaging still performs its normal strip and validation.
           install -m 0755 "$CARGO_TARGET_DIR/aarch64-linux-android/release/oneios-tool" "$dst/oneios-tool"
+          git rev-parse HEAD > "$dst/commit"
           cd "$dst"
-          git rev-parse HEAD > commit
           printf '%s\n' "$VERSION" > version
           sha256sum oneios-tool > oneios-tool.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
