@@ -60,3 +60,13 @@ Android binaries. It still compiles, stages and validates real ARM64 binaries,
 exercises the same refusal checks, and requires byte-for-byte reproducibility.
 The existing production package job still builds and checks the normal
 LTO-enabled release artifacts on every applicable run.
+
+## macOS Reims host compiler
+
+The Reims workflow uses an optimized macOS-only `oneios-tool` to orchestrate
+the iPhoneOS build. It disables link-time optimization and debug line tables
+for that host command only and caches it in a separate namespace. The host
+executable is not distributed. The separate guest build, signing,
+architecture checks and artifact hashes are unchanged. Compare the timed
+host build and the complete Reims job on GitHub; a cache hit is not a
+substitute for either measurement.
