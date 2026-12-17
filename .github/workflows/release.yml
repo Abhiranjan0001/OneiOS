@@ -6,7 +6,8 @@
 #          ├── reims-cache / reims              verified native guest reuse on main, otherwise a fresh Xcode build
 #          ├── linux-tool / android-phone-tool builds current-run CLI artifacts on Linux
 #          ├── package-tests (ubuntu-24.04)      package reproducibility, manifest, and refusal tests
-#          ├── runtime-package (Ubuntu + Reims)  builds and verifies the runtime package
+#          ├── ikernel-android                  builds Android native binaries independently of Mac Reims
+#          ├── runtime-package (Ubuntu + Reims)  stages native outputs and verifies the runtime package
 #          ├── runtime                           requires both package-tests and runtime-package
 #          ├── apk          (ubuntu-24.04)       app/ at the head of the fork's branch (skipped unless app/ changed or release)
 #          ├── apk-script-tests (Ubuntu)       parallel OneOS shell tests; joined with apk-build by apk
@@ -618,9 +619,144 @@ jobs:
             runtime/target/android-static
           key: ${{ steps.package-targets.outputs.cache-primary-key }}
 
+  ikernel-android:
+    needs: [plan, linux-tool]
+    if: needs.plan.outputs.runtime == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      SETUP_QEMU: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache the pinned NDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: ci-ndk-28.2.13676358
+      - name: Cache Rust toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: ~/.rustup
+          key: ci-rustup-${{ runner.os }}-stable-v1
+      - name: Set up NDK 28.2.13676358 and Rust targets
+        env:
+          SKIP_TOOL_BUILD: '1'
+        run: .github/scripts/setup-build.sh
+      - name: Cache Cargo registry and native iKernel artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            runtime/ikernel -> ../../out/ikernel-cache/cargo/ikernel
+            runtime/ikernel-gpuhost -> ../../out/ikernel-cache/cargo/ikernel-gpuhost
+          shared-key: runtime-pkg-workspace-v1
+          cache-workspace-crates: true
+          cache-bin: false
+          env-vars: ANDROID_NDK_ROOT ImageOS
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-linux-oneios-tool
+          path: ${{ runner.temp }}/ci-linux-oneios-tool
+      - name: Verify and enable this run's Linux builder
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-linux-oneios-tool"
+          test "$(cat commit)" = "$GITHUB_SHA"
+          test "$(cat oneios-tool.sha256)" = "$(sha256sum oneios-tool)"
+          chmod 0755 oneios-tool
+          echo "ONEIOS_TOOL=$PWD/oneios-tool" >> "$GITHUB_ENV"
+      - name: Install Turnip build tools and Mesa generator dependencies
+        run: |
+          set -euo pipefail
+          # Reims selects this nightly in rust-toolchain.toml. Stable targets do not carry over.
+          rustup toolchain install nightly-2026-11-03 --profile minimal --target aarch64-linux-android --no-self-update
+          ubuntu_apt=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${ubuntu_apt[@]}" update -qq
+          sudo apt-get "${ubuntu_apt[@]}" install -y --no-install-recommends cmake ninja-build pkg-config bison flex glslang-tools
+          # The pinned Mesa requires Meson >= 1.7 and glslang >= 12.2.
+          pip install --target "$RUNNER_TEMP/mesa-tools" meson==1.7.2 mako pyyaml packaging
+          echo "$RUNNER_TEMP/mesa-tools/bin" >> "$GITHUB_PATH"
+          echo "PYTHONPATH=$RUNNER_TEMP/mesa-tools" >> "$GITHUB_ENV"
+      - name: Fingerprint the native GPU toolchain
+        id: native-gpu-toolchain
+        run: |
+          set -euo pipefail
+          key=$(
+            {
+              printf '%s\n' "$PWD" "$ANDROID_NDK_ROOT" "${ImageOS:-ubuntu24}" "${ImageVersion:-unknown}"
+              cat "$ANDROID_NDK_ROOT/source.properties"
+              rustc +nightly-2026-11-03 -vV
+              meson --version
+              ninja --version
+              cmake --version
+              glslangValidator --version
+            } | sha256sum | cut -d' ' -f1
+          )
+          printf 'key=%s\n' "$key" >> "$GITHUB_OUTPUT"
+      - name: Restore the Linux Reims and Metal build cache
+        id: native-reims-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: |
+            out/ikernel-cache/gpu/src/reims-vgpu
+            out/ikernel-cache/gpu/src/metal2vulkan
+            out/ikernel-cache/gpu/cargo-reims
+          key: ci-native-reims-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-gpu-toolchain.outputs.key }}-${{ hashFiles('tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs', 'tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs', 'runtime/ikernel-gpuhost/patches/reims-vgpu/**', 'runtime/ikernel-gpuhost/patches/metal2vulkan/**', 'userland/metal/ikernel-patches/reims-vgpu/**', 'userland/metal/ikernel-patches/metal2vulkan/**') }}
+      - name: Restore the Turnip build cache
+        id: native-turnip-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: |
+            out/ikernel-cache/gpu/src/mesa
+            out/ikernel-cache/gpu/src/libadrenotools
+            out/ikernel-cache/gpu/mesa
+            out/ikernel-cache/gpu/adrenotools
+          key: ci-native-turnip-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-gpu-toolchain.outputs.key }}-${{ hashFiles('tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs', 'tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs', 'runtime/ikernel-gpuhost/patches/mesa/**', 'runtime/ikernel-gpuhost/patches/libadrenotools/**', 'userland/metal/ikernel-patches/mesa/**', 'userland/metal/ikernel-patches/libadrenotools/**') }}
+      - name: Build native Android ports, Reims library and compiler, Vulkan shim, hooks and Turnip
+        run: '"$ONEIOS_TOOL" build ikernel rust gpuhost gpu --gpu-parts lib,driver'
+      - name: Record the native binaries' provenance and checksums
+        working-directory: out/ikernel
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD > native.commit
+          find bin gpu -type f -print0 | sort -z | xargs -0 -r sha256sum > native.sha256
+          test -s native.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-ikernel-android
+          path: |
+            out/ikernel/bin/
+            out/ikernel/gpu/
+            out/ikernel/native.commit
+            out/ikernel/native.sha256
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+      - name: Save the Linux Reims and Metal build cache
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.native-reims-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: |
+            out/ikernel-cache/gpu/src/reims-vgpu
+            out/ikernel-cache/gpu/src/metal2vulkan
+            out/ikernel-cache/gpu/cargo-reims
+          key: ${{ steps.native-reims-cache.outputs.cache-primary-key }}
+      - name: Save the Turnip build cache
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.native-turnip-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: |
+            out/ikernel-cache/gpu/src/mesa
+            out/ikernel-cache/gpu/src/libadrenotools
+            out/ikernel-cache/gpu/mesa
+            out/ikernel-cache/gpu/adrenotools
+          key: ${{ steps.native-turnip-cache.outputs.cache-primary-key }}
+
   runtime-package:
-    needs: [plan, linux-tool, android-phone-tool, reims-cache, reims]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.android-phone-tool.result == 'success' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
+    needs: [plan, linux-tool, android-phone-tool, ikernel-android, reims-cache, reims]
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -653,17 +789,6 @@ jobs:
         env:
           SKIP_TOOL_BUILD: '1'
         run: .github/scripts/setup-build.sh
-      - name: Cache Cargo registry and native iKernel artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: |
-            runtime/ikernel -> ../../out/ikernel-cache/cargo/ikernel
-            runtime/ikernel-gpuhost -> ../../out/ikernel-cache/cargo/ikernel-gpuhost
-          shared-key: runtime-pkg-workspace-v1
-          cache-workspace-crates: true
-          cache-bin: false
-          env-vars: ANDROID_NDK_ROOT ImageOS
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Fingerprint Cargo package build inputs
         id: package-cargo
         env:
@@ -720,74 +845,18 @@ jobs:
           scripts/setup/get-references.sh virglrenderer XnuPrelink
           test -f external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c || { echo "virglrenderer checkout has no drm2kgsl"; exit 1; }
           test -d external/XnuPrelink/fixtures || { echo "XnuPrelink checkout has no fixtures"; exit 1; }
-      - name: Install Turnip build tools and Mesa generator dependencies
+      - name: Download this run's Android iKernel and GPU binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-ikernel-android
+          path: out/ikernel
+      - name: Verify the same-checkout Android iKernel and GPU binaries
+        working-directory: out/ikernel
         run: |
           set -euo pipefail
-          # Reims selects this nightly in rust-toolchain.toml. Stable targets do not carry over.
-          rustup toolchain install nightly-2026-11-03 --profile minimal --target aarch64-linux-android --no-self-update
-          ubuntu_apt=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
-          sudo apt-get "${ubuntu_apt[@]}" update -qq
-          sudo apt-get "${ubuntu_apt[@]}" install -y --no-install-recommends cmake ninja-build pkg-config bison flex glslang-tools
-          # The pinned Mesa requires Meson >= 1.7 and glslang >= 12.2.
-          pip install --target "$RUNNER_TEMP/mesa-tools" meson==1.7.2 mako pyyaml packaging
-          echo "$RUNNER_TEMP/mesa-tools/bin" >> "$GITHUB_PATH"
-          echo "PYTHONPATH=$RUNNER_TEMP/mesa-tools" >> "$GITHUB_ENV"
-      - name: Fingerprint the native GPU toolchain
-        id: native-gpu-toolchain
-        run: |
-          set -euo pipefail
-          key=$(
-            {
-              printf '%s\n' "$PWD" "$ANDROID_NDK_ROOT" "${ImageOS:-ubuntu24}" "${ImageVersion:-unknown}"
-              cat "$ANDROID_NDK_ROOT/source.properties"
-              rustc +nightly-2026-11-03 -vV
-              meson --version
-              ninja --version
-              cmake --version
-              glslangValidator --version
-            } | sha256sum | cut -d' ' -f1
-          )
-          printf 'key=%s\n' "$key" >> "$GITHUB_OUTPUT"
-      - name: Restore the Linux Reims and Metal build cache
-        id: native-reims-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
-        with:
-          path: |
-            out/ikernel-cache/gpu/src/reims-vgpu
-            out/ikernel-cache/gpu/src/metal2vulkan
-            out/ikernel-cache/gpu/cargo-reims
-          key: ci-native-reims-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-gpu-toolchain.outputs.key }}-${{ hashFiles('tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs', 'tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs', 'runtime/ikernel-gpuhost/patches/reims-vgpu/**', 'runtime/ikernel-gpuhost/patches/metal2vulkan/**', 'userland/metal/ikernel-patches/reims-vgpu/**', 'userland/metal/ikernel-patches/metal2vulkan/**') }}
-      - name: Restore the Turnip build cache
-        id: native-turnip-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
-        with:
-          path: |
-            out/ikernel-cache/gpu/src/mesa
-            out/ikernel-cache/gpu/src/libadrenotools
-            out/ikernel-cache/gpu/mesa
-            out/ikernel-cache/gpu/adrenotools
-          key: ci-native-turnip-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-gpu-toolchain.outputs.key }}-${{ hashFiles('tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs', 'tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs', 'runtime/ikernel-gpuhost/patches/mesa/**', 'runtime/ikernel-gpuhost/patches/libadrenotools/**', 'userland/metal/ikernel-patches/mesa/**', 'userland/metal/ikernel-patches/libadrenotools/**') }}
-      - name: Build native Android ports, Reims library and compiler, Vulkan shim, hooks and Turnip
-        run: '"$ONEIOS_TOOL" build ikernel rust gpuhost gpu --gpu-parts lib,driver'
-      - name: Save the Linux Reims and Metal build cache
-        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.native-reims-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
-        with:
-          path: |
-            out/ikernel-cache/gpu/src/reims-vgpu
-            out/ikernel-cache/gpu/src/metal2vulkan
-            out/ikernel-cache/gpu/cargo-reims
-          key: ${{ steps.native-reims-cache.outputs.cache-primary-key }}
-      - name: Save the Turnip build cache
-        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.native-turnip-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
-        with:
-          path: |
-            out/ikernel-cache/gpu/src/mesa
-            out/ikernel-cache/gpu/src/libadrenotools
-            out/ikernel-cache/gpu/mesa
-            out/ikernel-cache/gpu/adrenotools
-          key: ${{ steps.native-turnip-cache.outputs.cache-primary-key }}
+          test "$(cat native.commit)" = "$GITHUB_SHA"
+          test -s native.sha256
+          sha256sum --strict -c native.sha256
       - name: Download verified guest files forwarded by the main cache job
         if: needs.reims.result == 'skipped'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

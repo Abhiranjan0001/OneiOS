@@ -11,11 +11,17 @@ Cargo step durations and cache restore time against the next applicable run.
 
 ## Linux Reims/Metal and Turnip
 
-The runtime job restores distinct Reims/Metal and Turnip build caches. Each key
+The `ikernel-android` job restores distinct Reims/Metal and Turnip build caches. Each key
 tracks the corresponding patch series, source pins, build recipe, compiler
 environment and absolute build paths. Changes to one overlay series do not
 evict the other cache. The builder still checks the patched source, invokes
-Cargo and Meson/Ninja, stages outputs and verifies the finished package.
+Cargo and Meson/Ninja, and stages the Android iKernel binaries, host Reims
+library and compiler, Turnip, Vulkan shim, hooks and notices. This job runs in
+parallel with macOS Reims. Packaging downloads the Android outputs from the
+same run, verifies the checkout and SHA-256 manifest, and stages them using
+`IKERNEL_DIR` alongside the separately verified signed guest outputs. The
+finished package still runs its full content, Android ELF and checksum checks.
+Compare plan-to-runtime elapsed time, including artifact transfers and queue.
 
 Neither cache stores the packaged runtime or the signed iOS guest. A cache
 miss is a normal source build, not a reason to skip a check.
