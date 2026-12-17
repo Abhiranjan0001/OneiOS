@@ -120,7 +120,9 @@ pub(super) fn staged(stage: &Path, build: &str) -> Result<Option<Target>> {
                 && oneios_image::profile_os(path.to_str().context("profile path")?)
                     .is_some_and(|os| os.build == build && os.device == "iPhone18,2")
             {
-                return load(&path).map(Some);
+                if let Ok(target) = load(&path) {
+                    return Ok(Some(target));
+                }
             }
         }
     }
