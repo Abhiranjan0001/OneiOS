@@ -1028,6 +1028,12 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     if !valid_version(version) {
         return Err(Failure { message: format!("usage: expected N.N.N or N.N.N-suffix; got '{version}'"), code: 2 });
     }
+    // Test fixtures are produced by this checkout's runtime builder and shared only within
+    // one invocation of runtime/package/test.sh. Release packages always build their runtime.
+    let test_stage = path_setting("ONEIOS_PACKAGE_TEST_STAGE");
+    if test_stage.is_some() && (version != "0.0.0-test" || with_gunyah || with_ikernel) {
+        return fail("ONEIOS_PACKAGE_TEST_STAGE is only for the default 0.0.0-test host fixture");
+    }
     require_program("zstd")?;
     require_program("git")?;
     let ndk = ndk()?;
@@ -1044,7 +1050,15 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     let epoch = source_epoch(&root)?;
 
     let workers = jobs();
-    let placeholder = if workers > 1 && setting("ONEIOS_TOOL_ANDROID").is_none() {
+    let placeholder = if let Some(source) = test_stage {
+        if !executable(&source.join("bin/xnuhost")) {
+            return fail("package test fixture needs executable bin/xnuhost");
+        }
+        println!("package: copy host-test runtime fixture");
+        copy_tree_contents(&source, &stage)?;
+        phone_tool(&root, &stage, version, &ndk, workers)?;
+        false
+    } else if workers > 1 && setting("ONEIOS_TOOL_ANDROID").is_none() {
         let runtime_workers = workers - workers / 2;
         let tool_workers = workers / 2;
         std::thread::scope(|scope| {

@@ -512,6 +512,11 @@ checks still run there.
 | `links` | `runtime/package/elf-check-test.sh`, the link rule and the check of the next section (needs the NDK) |
 | `package` | `runtime/package/test.sh` (needs the NDK) |
 
+`runtime/package/test.sh` runs two complete builds to check reproducibility, then stages one Android runtime
+for package validation cases. Each case copies that raw stage before generating or validating package contents.
+The reuse path is tested against the full package checksum and rejects release versions; Gunyah still uses the
+full build path.
+
 The standalone ARM64 machine smoke defaults to a 1 TiB guest address reservation under QEMU user-mode
 (`QEMU_RESERVED_VA=0x10000000000`). It reserves addresses, not RAM, and confines the smoke task stub’s
 inherited-address cleanup. This default is scoped to the smoke executable; native ARM64, the test-kernel
