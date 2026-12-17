@@ -4,6 +4,7 @@
 #   plan ──┬── checks       (ubuntu-24.04, ~20s) submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check
 #          ├── host-test-shards (ubuntu-24.04)  parallel host checks, then the existing host-tests verdict
 #          ├── reims-cache / reims              verified native guest reuse on main, otherwise a fresh Xcode build
+#          ├── linux-tool / android-phone-tool builds current-run CLI artifacts on Linux
 #          ├── package-tests (ubuntu-24.04)      package reproducibility, manifest, and refusal tests
 #          ├── runtime-package (Ubuntu + Reims)  builds and verifies the runtime package
 #          ├── runtime                           requires both package-tests and runtime-package
@@ -392,8 +393,127 @@ jobs:
     with:
       reims_only: true
 
-  package-tests:
+  linux-tool:
     needs: plan
+    if: needs.plan.outputs.runtime == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      SETUP_QEMU: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache the pinned NDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: ci-ndk-28.2.13676358
+      - name: Cache Rust toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: ~/.rustup
+          key: ci-rustup-${{ runner.os }}-stable-v1
+      - name: Set up NDK 28.2.13676358 and Rust targets
+        env:
+          SKIP_TOOL_BUILD: '1'
+        run: .github/scripts/setup-build.sh
+      - name: Cache Cargo workspace build inputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/oneios-tool
+          shared-key: ci-linux-tool-host-v1
+          cache-workspace-crates: true
+          cache-bin: false
+          env-vars: ANDROID_NDK_ROOT ImageOS CARGO_PROFILE_RELEASE
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Build the Linux oneios-tool once
+        run: |
+          set -euo pipefail
+          time cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          dst="$RUNNER_TEMP/ci-linux-oneios-tool"
+          mkdir -p "$dst"
+          install -m 0755 tools/oneios-tool/target/release/oneios-tool "$dst/oneios-tool"
+          git rev-parse HEAD > "$dst/commit"
+          cd "$dst"
+          sha256sum oneios-tool > oneios-tool.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-linux-oneios-tool
+          path: ${{ runner.temp }}/ci-linux-oneios-tool/
+          if-no-files-found: error
+          retention-days: 3
+
+  android-phone-tool:
+    needs: [plan, linux-tool]
+    if: needs.plan.outputs.runtime == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      SETUP_QEMU: '0'
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache the pinned NDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: ci-ndk-28.2.13676358
+      - name: Cache Rust toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: ~/.rustup
+          key: ci-rustup-${{ runner.os }}-stable-v1
+      - name: Set up NDK 28.2.13676358 and Rust targets
+        env:
+          SKIP_TOOL_BUILD: '1'
+        run: .github/scripts/setup-build.sh
+      - name: Cache Cargo workspace build inputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/oneios-tool
+          shared-key: ci-android-phone-tool-arm64-v1
+          cache-workspace-crates: true
+          cache-bin: false
+          env-vars: ANDROID_NDK_ROOT ImageOS CARGO_PROFILE_RELEASE
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-linux-oneios-tool
+          path: ${{ runner.temp }}/ci-linux-oneios-tool
+      - name: Verify and enable this run's Linux builder
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-linux-oneios-tool"
+          test "$(cat commit)" = "$GITHUB_SHA"
+          test "$(cat oneios-tool.sha256)" = "$(sha256sum oneios-tool)"
+          chmod 0755 oneios-tool
+          echo "ONEIOS_TOOL=$PWD/oneios-tool" >> "$GITHUB_ENV"
+      - name: Build and validate the release-profile Android CLI while Reims builds
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/tools/oneios-tool/target"
+          "$ONEIOS_TOOL" build package phone-tool "$VERSION" "$RUNNER_TEMP/phone-tool-stage"
+          dst="$RUNNER_TEMP/ci-android-phone-tool"
+          mkdir -p "$dst"
+          # Pass the original ELF so runtime packaging still performs its normal strip and validation.
+          install -m 0755 "$CARGO_TARGET_DIR/aarch64-linux-android/release/oneios-tool" "$dst/oneios-tool"
+          git rev-parse HEAD > "$dst/commit"
+          cd "$dst"
+          printf '%s\n' "$VERSION" > version
+          sha256sum oneios-tool > oneios-tool.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-android-phone-tool
+          path: ${{ runner.temp }}/ci-android-phone-tool/
+          if-no-files-found: error
+          retention-days: 3
+
+  package-tests:
+    needs: [plan, linux-tool]
     if: needs.plan.outputs.runtime == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -463,11 +583,18 @@ jobs:
             runtime/target/android-static
           key: ci-package-targets-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-${{ steps.package-cargo.outputs.inputs }}
           restore-keys: ci-package-targets-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-
-      # This host-side builder is not included in the Android package.
-      - name: Build the host oneios-tool without release LTO
-        env:
-          CARGO_PROFILE_RELEASE_LTO: 'off'
-        run: time cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-linux-oneios-tool
+          path: ${{ runner.temp }}/ci-linux-oneios-tool
+      - name: Verify and enable this run's Linux builder
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-linux-oneios-tool"
+          test "$(cat commit)" = "$GITHUB_SHA"
+          test "$(cat oneios-tool.sha256)" = "$(sha256sum oneios-tool)"
+          chmod 0755 oneios-tool
+          echo "ONEIOS_TOOL=$PWD/oneios-tool" >> "$GITHUB_ENV"
       - name: Pinned references (virglrenderer for drm2kgsl, XnuPrelink for prelink kb)
         # Without virglrenderer xnuhost and gpuctl build 2D-only; without XnuPrelink `build package` cannot stage lib/kb/.
         run: |
@@ -480,7 +607,6 @@ jobs:
           # This job packages throwaway 0.0.0-test binaries only. The production
           # runtime-package job still builds and checks its normal LTO artifacts.
           CARGO_PROFILE_RELEASE_LTO: 'off'
-          ONEIOS_TOOL: ${{ github.workspace }}/tools/oneios-tool/target/release/oneios-tool
         run: runtime/package/test.sh
       - name: Save package Cargo targets
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.package-targets.outputs.cache-hit != 'true' }}
@@ -493,8 +619,8 @@ jobs:
           key: ${{ steps.package-targets.outputs.cache-primary-key }}
 
   runtime-package:
-    needs: [plan, reims-cache, reims]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
+    needs: [plan, linux-tool, android-phone-tool, reims-cache, reims]
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.android-phone-tool.result == 'success' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -559,16 +685,34 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            tools/oneios-tool/target
             runtime/target/android
             runtime/target/android-static
           key: ci-package-targets-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-${{ steps.package-cargo.outputs.inputs }}
           restore-keys: ci-package-targets-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-
-      # This host-side builder is not included in the Android package.
-      - name: Build the host oneios-tool without release LTO
-        env:
-          CARGO_PROFILE_RELEASE_LTO: 'off'
-        run: time cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-linux-oneios-tool
+          path: ${{ runner.temp }}/ci-linux-oneios-tool
+      - name: Verify and enable this run's Linux builder
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-linux-oneios-tool"
+          test "$(cat commit)" = "$GITHUB_SHA"
+          test "$(cat oneios-tool.sha256)" = "$(sha256sum oneios-tool)"
+          chmod 0755 oneios-tool
+          echo "ONEIOS_TOOL=$PWD/oneios-tool" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-android-phone-tool
+          path: ${{ runner.temp }}/ci-android-phone-tool
+      - name: Verify and select this run's ARM64 Android CLI
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-android-phone-tool"
+          test "$(cat commit)" = "$GITHUB_SHA"
+          test "$(cat version)" = "$VERSION"
+          test "$(cat oneios-tool.sha256)" = "$(sha256sum oneios-tool)"
+          echo "ONEIOS_TOOL_ANDROID=$PWD/oneios-tool" >> "$GITHUB_ENV"
       - name: Pinned references (virglrenderer for drm2kgsl, XnuPrelink for prelink kb)
         # Without virglrenderer xnuhost and gpuctl build 2D-only; without XnuPrelink `build package` cannot stage lib/kb/.
         run: |
@@ -624,7 +768,7 @@ jobs:
             out/ikernel-cache/gpu/adrenotools
           key: ci-native-turnip-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-gpu-toolchain.outputs.key }}-${{ hashFiles('tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs', 'tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs', 'runtime/ikernel-gpuhost/patches/mesa/**', 'runtime/ikernel-gpuhost/patches/libadrenotools/**', 'userland/metal/ikernel-patches/mesa/**', 'userland/metal/ikernel-patches/libadrenotools/**') }}
       - name: Build native Android ports, Reims library and compiler, Vulkan shim, hooks and Turnip
-        run: tools/oneios-tool/target/release/oneios-tool build ikernel rust gpuhost gpu --gpu-parts lib,driver
+        run: '"$ONEIOS_TOOL" build ikernel rust gpuhost gpu --gpu-parts lib,driver'
       - name: Save the Linux Reims and Metal build cache
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.native-reims-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
@@ -681,7 +825,7 @@ jobs:
       - name: Package with native ikernel runtime (refuses Apple files and what Android cannot load)
         env:
           IKERNEL_DIR: ${{ github.workspace }}/out/ikernel
-        run: tools/oneios-tool/target/release/oneios-tool build package --with-ikernel "$VERSION"
+        run: '"$ONEIOS_TOOL" build package --with-ikernel "$VERSION"'
       - name: The package's xnuhost and gpuctl have drm2kgsl and include ikernel
         run: |
           set -euo pipefail
@@ -712,7 +856,6 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            tools/oneios-tool/target
             runtime/target/android
             runtime/target/android-static
           key: ${{ steps.package-targets.outputs.cache-primary-key }}
