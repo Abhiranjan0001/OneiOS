@@ -13,7 +13,43 @@ The [experimental Galaxy profiles](docs/foldables.md) cover Z Fold5–7 (iPhone 
 
 **Community:** [Official OneiOS Discord](https://discord.gg/wpWrNSDP7v)
 
-[What works](#what-works) · [Devices](#devices) · [Install and build](#install-and-build) · [Desktop GUI](#desktop-gui-optional) · [Known issues](#known-issues) · [Repository layout](#repository-layout) · [Credits](#credits) · [License](#license)
+[Galaxy S23](#galaxy-s23-this-fork) · [What works](#what-works) · [Devices](#devices) · [Install and build](#install-and-build) · [Desktop GUI](#desktop-gui-optional) · [Known issues](#known-issues) · [Repository layout](#repository-layout) · [Credits](#credits) · [License](#license)
+
+---
+
+## Galaxy S23 (this fork)
+
+This fork ([julfy-0/OneiOS-S23](https://github.com/julfy-0/OneiOS-S23), branch `s23-perf`) tunes OneiOS for the base **Galaxy S23** (`SM-S911*`, `dm1q`, Snapdragon 8 Gen 2, Adreno 740). The S23+ and S23 Ultra are not covered. Root is required. The rest of this README mostly describes upstream OneiOS and the S24 Ultra.
+
+[Tracker](https://hackios.appaiproxy.com/device/s23) · [S23 port notes and measurements](docs/s23.md) · [Host profile](profiles/host-galaxy-s23-sm8550.toml)
+
+### Status
+
+Observed on an `SM-S911U1` with iOS 27.2.1, runtime 0.1.192 (`engine=ikernel`, Alpha), 2026-12-16.
+
+| Area | Status | Notes |
+|---|---|---|
+| Boot to Home Screen | Works | |
+| GPU compositing | Works | Stable 120 fps with default icons |
+| Touch and side buttons | Works | |
+| Haptics | Works | |
+| Screen rotation | Works | |
+| Audio output | Works | May lag |
+| Wi-Fi | Works with bugs | Safari works |
+| Return to One UI | Works | Volume Up + Volume Down, or from a PC |
+| Apple account sign-in | Not working | |
+
+### Known issues
+
+- Lag with the dark, tinted, clear and Liquid Glass icon styles.
+- Apple account sign-in fails, although Wi-Fi works in Safari.
+
+### Performance changes in the `galaxy-s23` host row
+
+- `cpu-pin-core-ctl=0`: Qualcomm `core_ctl` refused the 1:1 vCPU pins (`EINVAL`), leaving vCPUs on the A510 cores. Cluster masks raised hosted XNU from about 1.5 to 14-23 guest fps.
+- `oneios-disable-jobs-add`: disables 17 background launchd jobs in the guest.
+
+The row lives in [`runtime/bridges/hw/host_device.rs`](runtime/bridges/hw/host_device.rs). Settings in `/data/local/tmp/oneios/config/xnuhost.conf` on the phone override it.
 
 ---
 
@@ -82,7 +118,7 @@ Check the **model number and chipset**, not just the phone name. A device profil
 | [Galaxy A35](docs/a35.md) (`SM-A356B`, Exynos 1380) | 16.5 | Experimental hosted-only 2D. A fork reached the lock screen; touch and return to One UI remain unverified. |
 | [Xiaomi Mi A3](docs/laurel-sprout.md) (`laurel_sprout`) | 27.0.1, 27.2.1 | Experimental standalone Treble port. First frames on both versions; Metal acceleration verified on 27.2.1. Lock Screen and a responsive UI remain unverified. |
 | [Galaxy S26 Exynos](profiles/host-galaxy-s26-exynos-s5e9965.toml) (`m1s`, Exynos 2600) | 27 target | Profile only. Defaults to 2D; no hardware boot confirmed. |
-| [Galaxy S23](docs/s23.md) (`SM-S911B`) | 27 target | Profile only (`SM-S911`, SM8550 / Adreno 740). No hardware boot confirmed; Metal acceleration via Turnip/KGSL targeted. |
+| [Galaxy S23](docs/s23.md) (`SM-S911*`) | 27.2.1 | Experimental. Boots to the Home Screen on `SM-S911U1`; see [Galaxy S23 status](#galaxy-s23-this-fork). |
 | Galaxy S23+ / S23 Ultra (`SM-S916*`, `SM-S918*`, SM8550) | 27 target | Experimental profile only (Adreno 740, `hw-backend-haptics=treble`). No hardware boot confirmed. |
 | [Galaxy S22+ (Snapdragon)](docs/s22.md) (`SM-S906*` / `g0q` / `SM8450`) | 27 target | Experimental hosted-only profile. No hardware boot confirmed; Exynos not covered. |
 | [Galaxy Z Flip6](docs/flip6.md) (`SM-F741B`) | 27 target | Profile only. Main screen targeted; no confirmed boot or cover-screen support. |
