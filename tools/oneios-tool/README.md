@@ -61,6 +61,10 @@ oneios-tool build ikernel guest --guest-parts netbench
   Android peer if no NDK is available. `build all --with-ikernel` builds the pair once. It remains
   in the output directory for `phone ikernel netbench`, outside the runtime package.
 
+CI may assemble `build package` with a verified same-checkout Hosted XNU stage
+(`ONEIOS_HOSTED_RUNTIME_STAGE`) and the separately built `IKERNEL_DIR`. Normal
+local builds require neither setting and keep the same release checks.
+
 One binary, `oneios-tool`, with a subcommand per tool. Each tool that replaces a Python script is compared with that
 script before it may replace it; the commands and the results are below. What is left: [todo_rust.md](todo_rust.md).
 

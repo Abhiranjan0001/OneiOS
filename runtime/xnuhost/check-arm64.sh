@@ -81,8 +81,8 @@ for what in "$@"; do
   [ "$what" = smoke ] || continue
   static_build --example machine-smoke
   (
-    # Isolate inherited-address cleanup only for the standalone smoke. The test kernel's trim
-    # check uses the original mmap behavior; don't export a new default to any later phase.
+    # Isolate inherited-address cleanup for the standalone smoke. The test-kernel
+    # runner sets its own default; keep the rest of this script's modes unchanged.
     if [ "$qemu_smoke" = 1 ]; then
       export QEMU_RESERVED_VA=${QEMU_RESERVED_VA-0x10000000000}
     fi

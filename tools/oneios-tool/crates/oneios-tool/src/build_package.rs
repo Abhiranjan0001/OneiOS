@@ -234,6 +234,19 @@ fn copy_tree_contents(source: &Path, dest: &Path) -> Result<()> {
 
 fn runtime_stage(root: &Path, stage: &Path, with_gunyah: bool, with_ikernel: bool, workers: usize) -> Result<bool> {
     job::step("Android runtime");
+    if let Some(source) = path_setting("ONEIOS_HOSTED_RUNTIME_STAGE") {
+        if !executable(&source.join("bin/xnuhost")) {
+            return fail("ONEIOS_HOSTED_RUNTIME_STAGE needs executable bin/xnuhost");
+        }
+        println!("package: use prebuilt Hosted XNU stage");
+        copy_tree_contents(&source, stage)?;
+        if with_ikernel {
+            let ikernel = path_setting("IKERNEL_DIR")
+                .ok_or_else(|| Failure::new("prebuilt Hosted XNU with --with-ikernel also requires IKERNEL_DIR"))?;
+            crate::build_ikernel::stage_runtime_from_dir(root, &ikernel, stage).map_err(Failure::new)?;
+        }
+        return Ok(false);
+    }
     let tool = tool()?;
     if root.join("runtime/build.sh").is_file() || root.join("runtime/Cargo.toml").is_file() {
         println!("package: build runtime");
@@ -1029,11 +1042,23 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
         return Err(Failure { message: format!("usage: expected N.N.N or N.N.N-suffix; got '{version}'"), code: 2 });
     }
     // Test fixtures are produced by this checkout's runtime builder and shared only within
-    // one invocation of runtime/package/test.sh. Release packages always build their runtime.
+    // one invocation of runtime/package/test.sh. They must never be used for release packaging.
     let test_stage = path_setting("ONEIOS_PACKAGE_TEST_STAGE");
+    if test_stage.is_some() && path_setting("ONEIOS_HOSTED_RUNTIME_STAGE").is_some() {
+        return fail("cannot combine the package test fixture and a prebuilt Hosted XNU stage");
+    }
     if test_stage.is_some() && (version != "0.0.0-test" || with_gunyah || with_ikernel) {
         return fail("ONEIOS_PACKAGE_TEST_STAGE is only for the default 0.0.0-test host fixture");
     }
+    // Narrow synthetic-test speedup; real artifacts always use the normal encoder profile.
+    let compression = if enabled("ONEIOS_PACKAGE_TEST_FAST_ZSTD") {
+        if version != "0.0.0-test" {
+            return fail("ONEIOS_PACKAGE_TEST_FAST_ZSTD is only for 0.0.0-test");
+        }
+        "-1"
+    } else {
+        "-19"
+    };
     require_program("zstd")?;
     require_program("git")?;
     let ndk = ndk()?;
@@ -1123,7 +1148,7 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     pack::archive(&stage, &list, &epoch, &tar).map_err(pack_error)?;
     let archive = out.join(format!("{name}.tar.zst"));
     checked(
-        Command::new("zstd").args(["-q", "-19", &format!("-T{workers}"), "-f", "-o"]).arg(&archive).arg(&tar),
+        Command::new("zstd").args(["-q", compression, &format!("-T{workers}"), "-f", "-o"]).arg(&archive).arg(&tar),
         "zstd runtime package",
     )?;
     let archive_hash = write_sum(&out, &format!("{name}.tar.zst"))?;

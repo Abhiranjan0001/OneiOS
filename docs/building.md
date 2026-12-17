@@ -442,6 +442,8 @@ oneios-tool build package 0.1.0-dev      # -> out/release/oneios-runtime-0.1.0-d
                                   #    METAL_BOOT_ADDON=1 (release.sh sets it): each Metal folder's NativeAdrenoMetal.gpuaddon
                                   #    also as kernel/gpuaddon, kernel/<build>/gpuaddon: xnuhost's boot addon for an older
                                   #    image of that build (gpu.md, issue #86)
+# CI can pass ONEIOS_HOSTED_RUNTIME_STAGE=DIR from the verified same-checkout
+# build runtime job; use IKERNEL_DIR too when packaging both runtimes.
 runtime/package/elf-check.sh DIR  # can Android load every library and dynamic helper under DIR? (a stage, or one file)
 runtime/host-tests.sh             # every host test of the runtime, one summary line per part (below)
 runtime/build.sh --test           # the same as runtime/host-tests.sh
@@ -517,10 +519,13 @@ for package validation cases. Each case copies that raw stage before generating 
 The reuse path is tested against the full package checksum and rejects release versions; Gunyah still uses the
 full build path.
 
-The standalone ARM64 machine smoke defaults to a 1 TiB guest address reservation under QEMU user-mode
-(`QEMU_RESERVED_VA=0x10000000000`). It reserves addresses, not RAM, and confines the smoke task stub’s
-inherited-address cleanup. This default is scoped to the smoke executable; native ARM64, the test-kernel
-checks (including idle task trimming), and phone settings are unchanged. Explicit overrides are preserved.
+The ARM64 machine smoke and synthetic test-kernel checks default to a 1 TiB guest address reservation
+under QEMU user-mode (`QEMU_RESERVED_VA=0x10000000000`). This reserves addresses, not RAM, and confines the
+task stub’s inherited-address cleanup. The test-kernel checks also set a nonzero default
+host base (`QEMU_GUEST_BASE=0x100000000000`) so re-reserving unmapped guest address zero does not hit Linux’s
+minimum mapping address. The idle-trim fixture touches sparse virtual aliases of one page
+to exceed the small page-table cutoff without relying on QEMU’s own mappings. Its trim and refault
+assertions still run. Explicit overrides, native ARM64 launch settings, and the phone runtime are unchanged.
 
 A part that ends with exit 0 but skipped something shows the first "skipped" line. The exit code is 1 when a part
 failed. `runtime/tests/host.sh` is the shorter set CI runs (CI runs every executable `*/tests/host.sh`): the

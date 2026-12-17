@@ -3,7 +3,7 @@
 #
 #   plan ──┬── checks       (ubuntu-24.04, ~20s) submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check
 #          ├── host-test-shards (ubuntu-24.04)  parallel host checks, then the existing host-tests verdict
-#          ├── reims-cache / reims              verified native guest reuse on main, otherwise a fresh Xcode build
+#          ├── reims-cache / reims              verified guest reuse on Linux, otherwise a fresh Xcode build
 #          ├── linux-tool / android-phone-tool builds current-run CLI artifacts on Linux
 #          ├── package-tests (ubuntu-24.04)      package reproducibility, manifest, and refusal tests
 #          ├── ikernel-android                  builds Android native binaries independently of Mac Reims
@@ -68,6 +68,8 @@ jobs:
       refs_key: ${{ steps.plan.outputs.refs_key }}
       guest_cache_key: ${{ steps.plan.outputs.guest_cache_key }}
       guest_toolchain: ${{ steps.plan.outputs.guest_toolchain }}
+      guest_reuse_required: ${{ steps.plan.outputs.guest_reuse_required }}
+      guest_cache_parent_key: ${{ steps.plan.outputs.guest_cache_parent_key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -125,7 +127,7 @@ jobs:
               runtime_changed=false apk_changed=false
               while IFS= read -r path; do
                 case "$path" in
-                  app|.github/scripts/check-apk.sh|.github/scripts/gradle-*.gradle|.github/scripts/apk-script-shards.mjs|.github/scripts/packages-token.sh)
+                  app|.github/scripts/check-apk.sh|.github/scripts/gradle-*.gradle|.github/scripts/apk-script-shards.mjs|.github/scripts/oneos-stage-shard.patch|.github/scripts/oneos-check-fake-watchdogs.patch|.github/scripts/packages-token.sh)
                     apk_changed=true ;;
                   .github/workflows/release.yml)
                     runtime_changed=true; apk_changed=true ;;
@@ -149,11 +151,30 @@ jobs:
             printf 'app_commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
           fi
           refs_key=$(awk '$1=="virglrenderer" || $1=="XnuPrelink" || $1=="XnuPrelink-kb-fixtures" {print $1 "-" substr($3,1,12)}' scripts/setup/get-references.sh | paste -sd- -)
-          # Never reuse signed guest files for releases or PRs.
-          if [ "$EVENT" = push ] && [ "$REF" = refs/heads/main ] && [ "$release" = false ] && [ "$runtime" = true ]; then
-            guest_key=$(bash .github/scripts/reims-guest-cache.sh key)
-            guest_toolchain=$(bash .github/scripts/reims-guest-cache.sh expected)
-            printf 'guest_cache_key=%s\nguest_toolchain=%s\n' "$guest_key" "$guest_toolchain" >> "$GITHUB_OUTPUT"
+          # Releases and forks never restore signed guest files.
+          if [ "$release" = false ] && [ "$runtime" = true ]; then
+            guest_key=
+            guest_reuse_required=false
+            if [ "$EVENT" = push ] && [ "$REF" = refs/heads/main ]; then
+              guest_key=$(bash .github/scripts/reims-guest-cache.sh key)
+              if parent_key=$(bash .github/scripts/reims-guest-ci-reuse.sh "${base:-}" "$GITHUB_SHA") && [ "$parent_key" != "$guest_key" ]; then
+                printf 'guest_cache_parent_key=%s\n' "$parent_key" >> "$GITHUB_OUTPUT"
+              fi
+            elif [ "$EVENT" = pull_request ] &&
+                 jq -e --arg repo "$REPO" '
+                   .pull_request.base.ref == "main" and .pull_request.base.repo.full_name == $repo and
+                   .pull_request.head.repo.full_name == $repo and .pull_request.user.login == .repository.owner.login
+                 ' "$GITHUB_EVENT_PATH" >/dev/null &&
+                 guest_key=$(bash .github/scripts/reims-guest-ci-reuse.sh "${base:-}" "$GITHUB_SHA"); then
+              guest_reuse_required=true
+            else
+              guest_key=
+            fi
+            if [ -n "$guest_key" ]; then
+              guest_toolchain=$(bash .github/scripts/reims-guest-cache.sh expected)
+              printf 'guest_cache_key=%s\nguest_toolchain=%s\nguest_reuse_required=%s\n' \
+                "$guest_key" "$guest_toolchain" "$guest_reuse_required" >> "$GITHUB_OUTPUT"
+            fi
           fi
           echo "release=$release publish=$publish version=$version runtime=$runtime apk=$apk refs_key=$refs_key"
           {
@@ -358,6 +379,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       available: ${{ steps.forward.outcome == 'success' }}
+      reused_parent: ${{ steps.restore-parent.outputs.cache-hit == 'true' && steps.forward.outcome == 'success' }}
     steps:
       - name: Restore guest files verified on main
         id: restore
@@ -366,9 +388,17 @@ jobs:
         with:
           path: out/ikernel/guest
           key: ${{ needs.plan.outputs.guest_cache_key }}
+      - name: Restore the exact equivalent previous main cache
+        id: restore-parent
+        if: needs.plan.outputs.guest_cache_parent_key != '' && steps.restore.outcome == 'success' && steps.restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out/ikernel/guest
+          key: ${{ needs.plan.outputs.guest_cache_parent_key }}
       - name: Verify cached guest manifests
         id: verify
-        if: steps.restore.outcome == 'success' && steps.restore.outputs.cache-hit == 'true'
+        if: (steps.restore.outcome == 'success' && steps.restore.outputs.cache-hit == 'true') || (steps.restore-parent.outcome == 'success' && steps.restore-parent.outputs.cache-hit == 'true')
         continue-on-error: true
         working-directory: out/ikernel/guest
         run: |
@@ -386,10 +416,16 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Reject missing or invalid guest artifacts on the Linux-only lane
+        if: always() && needs.plan.outputs.guest_reuse_required == 'true' && steps.forward.outcome != 'success'
+        run: |
+          echo "::error::No verified exact main guest cache. Runtime coverage is still required."
+          exit 1
+
   reims:
     needs: [plan, reims-cache]
-    # A cache miss, failing probe, or ineligible run must use the fresh Mac build.
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && (needs.reims-cache.result != 'success' || needs.reims-cache.outputs.available != 'true') }}
+    # Fresh guest builds and ordinary main cache misses still use the pinned producer.
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.plan.outputs.guest_reuse_required != 'true' && (needs.reims-cache.result != 'success' || needs.reims-cache.outputs.available != 'true') }}
     uses: ./.github/workflows/metal-plugin.yml
     with:
       reims_only: true
@@ -404,41 +440,82 @@ jobs:
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       SETUP_QEMU: '0'
       CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Cache the pinned NDK
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
-        with:
-          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
-          key: ci-ndk-28.2.13676358
       - name: Cache Rust toolchain
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: ~/.rustup
           key: ci-rustup-${{ runner.os }}-stable-v1
-      - name: Set up NDK 28.2.13676358 and Rust targets
+      - name: Set up the host Rust toolchain
         env:
           SKIP_TOOL_BUILD: '1'
+          RUST_HOST_ONLY: '1'
         run: .github/scripts/setup-build.sh
+      - name: Fingerprint the exact CI CLI
+        id: exact-cli-key
+        if: needs.plan.outputs.release != 'true'
+        run: |
+          set -euo pipefail
+          if key=$(.github/scripts/ci-cli-cache.sh key linux); then
+            echo "key=$key" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore a verified CLI from a trusted CI run
+        id: exact-cli-restore
+        if: steps.exact-cli-key.outputs.key != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ci-exact-linux-cli
+          key: ci-exact-cli-v1-linux-${{ runner.os }}-${{ runner.arch }}-${{ steps.exact-cli-key.outputs.key }}
+      - name: Verify the exact cached CLI
+        id: exact-cli
+        if: steps.exact-cli-restore.outputs.cache-hit == 'true'
+        env:
+          INPUT_KEY: ${{ steps.exact-cli-key.outputs.key }}
+        run: |
+          if .github/scripts/ci-cli-cache.sh valid "$RUNNER_TEMP/ci-exact-linux-cli" "$INPUT_KEY"; then
+            echo 'usable=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::warning::Exact CLI cache failed verification; rebuilding from source'
+          fi
       - name: Cache Cargo workspace build inputs
+        if: steps.exact-cli.outputs.usable != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: tools/oneios-tool
           shared-key: ci-linux-tool-host-v1
           cache-workspace-crates: true
           cache-bin: false
-          env-vars: ANDROID_NDK_ROOT ImageOS CARGO_PROFILE_RELEASE
+          env-vars: ImageOS CARGO_PROFILE_RELEASE
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Build the Linux oneios-tool once
+        env:
+          CACHED: ${{ steps.exact-cli.outputs.usable }}
+          INPUT_KEY: ${{ steps.exact-cli-key.outputs.key }}
         run: |
           set -euo pipefail
-          time cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          source=tools/oneios-tool/target/release/oneios-tool
+          if [ "$CACHED" = true ]; then
+            source="$RUNNER_TEMP/ci-exact-linux-cli/oneios-tool"
+          else
+            time cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+            if [ -n "$INPUT_KEY" ]; then
+              .github/scripts/ci-cli-cache.sh record "$RUNNER_TEMP/ci-exact-linux-cli" "$INPUT_KEY" "$source"
+            fi
+          fi
           dst="$RUNNER_TEMP/ci-linux-oneios-tool"
           mkdir -p "$dst"
-          install -m 0755 tools/oneios-tool/target/release/oneios-tool "$dst/oneios-tool"
+          install -m 0755 "$source" "$dst/oneios-tool"
           git rev-parse HEAD > "$dst/commit"
           cd "$dst"
           sha256sum oneios-tool > oneios-tool.sha256
+      - name: Save exact CLI on trusted main push
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.exact-cli-key.outputs.key != '' && steps.exact-cli-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ci-exact-linux-cli
+          key: ${{ steps.exact-cli-restore.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-linux-oneios-tool
@@ -472,7 +549,34 @@ jobs:
         env:
           SKIP_TOOL_BUILD: '1'
         run: .github/scripts/setup-build.sh
+      - name: Fingerprint the exact CI CLI
+        id: exact-cli-key
+        if: needs.plan.outputs.release != 'true'
+        run: |
+          set -euo pipefail
+          if key=$(.github/scripts/ci-cli-cache.sh key android); then
+            echo "key=$key" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore a verified CLI from a trusted CI run
+        id: exact-cli-restore
+        if: steps.exact-cli-key.outputs.key != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ci-exact-android-cli
+          key: ci-exact-cli-v1-android-${{ runner.os }}-${{ runner.arch }}-${{ steps.exact-cli-key.outputs.key }}
+      - name: Verify the exact cached CLI
+        id: exact-cli
+        if: steps.exact-cli-restore.outputs.cache-hit == 'true'
+        env:
+          INPUT_KEY: ${{ steps.exact-cli-key.outputs.key }}
+        run: |
+          if .github/scripts/ci-cli-cache.sh valid "$RUNNER_TEMP/ci-exact-android-cli" "$INPUT_KEY"; then
+            echo 'usable=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::warning::Exact CLI cache failed verification; rebuilding from source'
+          fi
       - name: Cache Cargo workspace build inputs
+        if: steps.exact-cli.outputs.usable != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: tools/oneios-tool
@@ -494,18 +598,35 @@ jobs:
           chmod 0755 oneios-tool
           echo "ONEIOS_TOOL=$PWD/oneios-tool" >> "$GITHUB_ENV"
       - name: Build and validate the release-profile Android CLI while Reims builds
+        env:
+          CACHED: ${{ steps.exact-cli.outputs.usable }}
+          INPUT_KEY: ${{ steps.exact-cli-key.outputs.key }}
         run: |
           set -euo pipefail
           export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/tools/oneios-tool/target"
+          source="$CARGO_TARGET_DIR/aarch64-linux-android/release/oneios-tool"
+          if [ "$CACHED" = true ]; then
+            source="$RUNNER_TEMP/ci-exact-android-cli/oneios-tool"
+            export ONEIOS_TOOL_ANDROID="$source"
+          fi
           "$ONEIOS_TOOL" build package phone-tool "$VERSION" "$RUNNER_TEMP/phone-tool-stage"
+          if [ "$CACHED" != true ] && [ -n "$INPUT_KEY" ]; then
+            .github/scripts/ci-cli-cache.sh record "$RUNNER_TEMP/ci-exact-android-cli" "$INPUT_KEY" "$source"
+          fi
           dst="$RUNNER_TEMP/ci-android-phone-tool"
           mkdir -p "$dst"
           # Pass the original ELF so runtime packaging still performs its normal strip and validation.
-          install -m 0755 "$CARGO_TARGET_DIR/aarch64-linux-android/release/oneios-tool" "$dst/oneios-tool"
+          install -m 0755 "$source" "$dst/oneios-tool"
           git rev-parse HEAD > "$dst/commit"
           cd "$dst"
           printf '%s\n' "$VERSION" > version
           sha256sum oneios-tool > oneios-tool.sha256
+      - name: Save exact CLI on trusted main push
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.exact-cli-key.outputs.key != '' && steps.exact-cli-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ci-exact-android-cli
+          key: ${{ steps.exact-cli-restore.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-android-phone-tool
@@ -667,15 +788,48 @@ jobs:
           test "$(cat oneios-tool.sha256)" = "$(sha256sum oneios-tool)"
           chmod 0755 oneios-tool
           echo "ONEIOS_TOOL=$PWD/oneios-tool" >> "$GITHUB_ENV"
-      - name: Install Turnip build tools and Mesa generator dependencies
+      - name: Fingerprint Ubuntu native build tool downloads
+        id: native-apt-key
+        run: |
+          set -euo pipefail
+          if [[ -z ${ImageOS:-} || -z ${ImageVersion:-} ]]; then
+            echo 'No runner image identity; do not reuse apt downloads.'
+            exit 0
+          fi
+          key=$(
+            {
+              printf '%s\n' "${ImageOS:?}" "${ImageVersion:?}" "$(date -u +%G-%V)"
+              sha256sum /etc/apt/sources.list.d/ubuntu.sources .github/scripts/native-gpu-apt.sh
+            } | sha256sum | cut -d' ' -f1
+          )
+          printf 'key=%s\n' "$key" >> "$GITHUB_OUTPUT"
+      - name: Restore native build tool packages
+        id: native-apt-cache
+        if: steps.native-apt-key.outputs.key != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: ${{ runner.temp }}/native-gpu-apt-cache
+          key: ci-native-apt-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-apt-key.outputs.key }}
+      - name: Install only missing Turnip system build tools
+        id: native-apt-setup
+        run: |
+          cache="$RUNNER_TEMP/native-gpu-apt-cache"
+          bash .github/scripts/native-gpu-apt.sh "$cache"
+          if [[ -s "$cache/SHA256SUMS" ]]; then
+            echo "has-downloads=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save native build tool packages from trusted main
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.native-apt-key.outputs.key != '' && steps.native-apt-cache.outputs.cache-hit != 'true' && steps.native-apt-setup.outputs.has-downloads == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: ${{ runner.temp }}/native-gpu-apt-cache
+          key: ${{ steps.native-apt-cache.outputs.cache-primary-key }}
+      - name: Set up Reims Rust and Mesa generator dependencies
         run: |
           set -euo pipefail
           # Reims selects this nightly in rust-toolchain.toml. Stable targets do not carry over.
           rustup toolchain install nightly-2026-11-03 --profile minimal --target aarch64-linux-android --no-self-update
-          ubuntu_apt=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
-          sudo apt-get "${ubuntu_apt[@]}" update -qq
-          sudo apt-get "${ubuntu_apt[@]}" install -y --no-install-recommends cmake ninja-build pkg-config bison flex glslang-tools
-          # The pinned Mesa requires Meson >= 1.7 and glslang >= 12.2.
+          # The pinned Mesa requires Meson >= 1.7.
           pip install --target "$RUNNER_TEMP/mesa-tools" meson==1.7.2 mako pyyaml packaging
           echo "$RUNNER_TEMP/mesa-tools/bin" >> "$GITHUB_PATH"
           echo "PYTHONPATH=$RUNNER_TEMP/mesa-tools" >> "$GITHUB_ENV"
@@ -754,14 +908,12 @@ jobs:
             out/ikernel-cache/gpu/adrenotools
           key: ${{ steps.native-turnip-cache.outputs.cache-primary-key }}
 
-  runtime-package:
-    needs: [plan, linux-tool, android-phone-tool, ikernel-android, reims-cache, reims]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
+  hosted-runtime:
+    needs: [plan, linux-tool]
+    if: needs.plan.outputs.runtime == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 30
     env:
-      GH_TOKEN: ${{ github.token }}
-      VERSION: ${{ needs.plan.outputs.version }}
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       SETUP_QEMU: '0'
@@ -812,8 +964,84 @@ jobs:
           path: |
             runtime/target/android
             runtime/target/android-static
-          key: ci-package-targets-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-${{ steps.package-cargo.outputs.inputs }}
-          restore-keys: ci-package-targets-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-
+          key: ci-package-targets-v1-runtime-package-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-${{ steps.package-cargo.outputs.inputs }}
+          restore-keys: ci-package-targets-v1-runtime-package-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-linux-oneios-tool
+          path: ${{ runner.temp }}/ci-linux-oneios-tool
+      - name: Verify and enable this run's Linux builder
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-linux-oneios-tool"
+          test "$(cat commit)" = "$GITHUB_SHA"
+          test "$(cat oneios-tool.sha256)" = "$(sha256sum oneios-tool)"
+          chmod 0755 oneios-tool
+          echo "ONEIOS_TOOL=$PWD/oneios-tool" >> "$GITHUB_ENV"
+      - name: Pinned references (virglrenderer for drm2kgsl, XnuPrelink for prelink kb)
+        # Without virglrenderer xnuhost and gpuctl build 2D-only; without XnuPrelink `build package` cannot stage lib/kb/.
+        run: |
+          set -euo pipefail
+          scripts/setup/get-references.sh virglrenderer XnuPrelink
+          test -f external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c || { echo "virglrenderer checkout has no drm2kgsl"; exit 1; }
+          test -d external/XnuPrelink/fixtures || { echo "XnuPrelink checkout has no fixtures"; exit 1; }
+      - name: Build the Hosted XNU stage once at release settings
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          stage="$RUNNER_TEMP/ci-hosted-runtime-stage"
+          bundle="$RUNNER_TEMP/ci-hosted-runtime"
+          mkdir -p "$stage" "$bundle"
+          "$ONEIOS_TOOL" build --progress off runtime "$stage"
+          # A tar preserves the executable modes from build runtime.
+          tar -C "$stage" -cf "$bundle/stage.tar" .
+          git rev-parse HEAD > "$bundle/commit"
+          (cd "$bundle" && sha256sum stage.tar > stage.sha256)
+      - name: Save Hosted XNU Cargo targets
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.package-targets.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            runtime/target/android
+            runtime/target/android-static
+          key: ${{ steps.package-targets.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-hosted-runtime
+          path: ${{ runner.temp }}/ci-hosted-runtime/
+          if-no-files-found: error
+          retention-days: 3
+
+  runtime-package:
+    needs: [plan, linux-tool, hosted-runtime, android-phone-tool, ikernel-android, reims-cache, reims]
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      SETUP_QEMU: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache the pinned NDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: ci-ndk-28.2.13676358
+      - name: Cache pinned references (virglrenderer, XnuPrelink)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: |
+            external/virglrenderer
+            external/XnuPrelink
+            external/XnuPrelink-kb-fixtures
+          key: ci-refs-${{ needs.plan.outputs.refs_key }}
+      - name: Set up the pinned NDK for package verification
+        env:
+          SETUP_RUST: '0'
+        run: .github/scripts/setup-build.sh
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-linux-oneios-tool
@@ -838,6 +1066,22 @@ jobs:
           test "$(cat version)" = "$VERSION"
           test "$(cat oneios-tool.sha256)" = "$(sha256sum oneios-tool)"
           echo "ONEIOS_TOOL_ANDROID=$PWD/oneios-tool" >> "$GITHUB_ENV"
+      - name: Download this run's Hosted XNU stage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-hosted-runtime
+          path: ${{ runner.temp }}/ci-hosted-runtime
+      - name: Verify and select this run's Hosted XNU stage
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-hosted-runtime"
+          test "$(cat commit)" = "$GITHUB_SHA"
+          test "$(cat stage.sha256)" = "$(sha256sum stage.tar)"
+          stage="$RUNNER_TEMP/ci-hosted-runtime-stage"
+          mkdir -p "$stage"
+          tar -xf stage.tar -C "$stage"
+          test -x "$stage/bin/xnuhost"
+          echo "ONEIOS_HOSTED_RUNTIME_STAGE=$stage" >> "$GITHUB_ENV"
       - name: Pinned references (virglrenderer for drm2kgsl, XnuPrelink for prelink kb)
         # Without virglrenderer xnuhost and gpuctl build 2D-only; without XnuPrelink `build package` cannot stage lib/kb/.
         run: |
@@ -889,6 +1133,13 @@ jobs:
         with:
           path: out/ikernel/guest
           key: ${{ needs.plan.outputs.guest_cache_key }}
+      - name: Seed the current main guest key after verified parent reuse
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.reims.result == 'skipped' && needs.reims-cache.outputs.reused_parent == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out/ikernel/guest
+          key: ${{ needs.plan.outputs.guest_cache_key }}
       - name: Stage both pinned kernels and the verified guest plug-ins
         run: .github/scripts/stage-release-runtime.sh out/ci-release-inputs
       - name: Package with native ikernel runtime (refuses Apple files and what Android cannot load)
@@ -920,14 +1171,6 @@ jobs:
           .github/scripts/check-release-runtime.sh "out/release/$pkg" "$VERSION" "$GITHUB_SHA"
       - name: The phone's oneios-tool is the package's bin/oneios-tool, stripped, with its .sha256
         run: .github/scripts/check-phone-tool.sh "$VERSION"
-      - name: Save package Cargo targets
-        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.package-targets.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            runtime/target/android
-            runtime/target/android-static
-          key: ${{ steps.package-targets.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: oneios-runtime
@@ -1124,6 +1367,21 @@ jobs:
           test "$(git -C app rev-parse HEAD)" = "$APP_COMMIT"
           branch=$(git config -f .gitmodules submodule.app.branch)
           printf 'branch=%s\ncommit=%s\n' "$branch" "$APP_COMMIT" >> "$GITHUB_OUTPUT"
+      # Carry test-only fixes until the OneOS branch contains them.
+      - name: Split Samsung staging cases and bound fake tool watchdogs
+        run: |
+          set -euo pipefail
+          for name in oneos-stage-shard.patch oneos-check-fake-watchdogs.patch; do
+            patch="$GITHUB_WORKSPACE/.github/scripts/$name"
+            test -s "$patch"
+            if git -C app apply --check "$patch"; then
+              git -C app apply "$patch"
+            elif git -C app apply --reverse --check "$patch"; then
+              echo "OneOS already includes $name"
+            else
+              echo "::notice::OneOS changed; running its own tests unchanged for $name"
+            fi
+          done
       - name: Which token reads tribalfs' packages
         env:
           RUN_TOKEN: ${{ secrets.GITHUB_TOKEN }}

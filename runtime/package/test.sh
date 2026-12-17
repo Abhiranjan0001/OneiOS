@@ -3,6 +3,7 @@
 #   runtime/package/test.sh
 # Full build and reproducibility first; package validation cases reuse one runtime build in private scratch copies.
 set -euo pipefail
+unset ONEIOS_PACKAGE_TEST_FAST_ZSTD # the two baseline builds always use the normal release compression
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
@@ -114,19 +115,42 @@ first=$(cut -d' ' -f1 "$P.sha256")
 [ "$first" = "$(cut -d' ' -f1 "$P.sha256")" ] || fail "not reproducible"
 ok "reproducible"
 
+# Later fixture variants use a fast zstd level. Compare the complete canonical
+# tar stream, not just its members: the two baseline runs above at -19 must
+# still produce the same *compressed* bytes independently.
+tar_digest() { zstd -dc "$1" | "${SHA256[@]}" | cut -d' ' -f1; }
+first_tar=$(tar_digest "$P")
+FAST_PACKAGE=(env ONEIOS_PACKAGE_TEST_FAST_ZSTD=1 "${PACKAGE[@]}")
+
 
 # Reuse the raw runtime stage, not an extracted package: catalogs, notices, guest
 # contents, manifests and the final ELF checks must still be generated and
 # validated by the packager for each variant. Each invocation gets its own stage.
 "${PACKAGE[@]}" runtime "$T/runtime-base" > "$T/log" 2>&1 || { cat "$T/log"; fail "prepare runtime test fixture"; }
 cp "$TA" "$T/phone-tool"
-FIXTURE_PACKAGE=(env "ONEIOS_PACKAGE_TEST_STAGE=$T/runtime-base" "ONEIOS_TOOL_ANDROID=$T/phone-tool" "${PACKAGE[@]}")
+FIXTURE_PACKAGE=(env "ONEIOS_PACKAGE_TEST_STAGE=$T/runtime-base" "ONEIOS_TOOL_ANDROID=$T/phone-tool" "${FAST_PACKAGE[@]}")
 "${FIXTURE_PACKAGE[@]}" "$V" > "$T/log" 2>&1 || { cat "$T/log"; fail "package from test fixture"; }
-[ "$first" = "$(cut -d' ' -f1 "$P.sha256")" ] || fail "fixture changed the baseline package"
+[ "$first_tar" = "$(tar_digest "$P")" ] || fail "fixture changed the baseline package tar"
 rc=0; "${FIXTURE_PACKAGE[@]}" 1.0.0 > "$T/log" 2>&1 || rc=$?
 [ "$rc" = 1 ] && grep -q 'only for the default 0.0.0-test host fixture' "$T/log" ||
   { cat "$T/log"; fail "test fixture accepted for a release version: exit $rc"; }
 ok "fixture package matches the full build and is refused for releases"
+
+# Exercise the release CI's separate Hosted XNU staging path with the same bare
+# stage and ARM64 CLI. The bytes must match the two packages built from source.
+PREBUILT_PACKAGE=(env "ONEIOS_HOSTED_RUNTIME_STAGE=$T/runtime-base" "ONEIOS_TOOL_ANDROID=$T/phone-tool" "${FAST_PACKAGE[@]}")
+"${PREBUILT_PACKAGE[@]}" "$V" > "$T/log" 2>&1 || { cat "$T/log"; fail "package from prebuilt Hosted XNU"; }
+[ "$first_tar" = "$(tar_digest "$P")" ] || fail "prebuilt Hosted XNU changed the baseline package tar"
+rc=0; ONEIOS_HOSTED_RUNTIME_STAGE=$T/missing ONEIOS_TOOL_ANDROID=$T/phone-tool "${PACKAGE[@]}" "$V" > "$T/log" 2>&1 || rc=$?
+[ "$rc" = 1 ] && grep -q 'needs executable bin/xnuhost' "$T/log" ||
+  { cat "$T/log"; fail "invalid prebuilt Hosted XNU stage accepted: exit $rc"; }
+rc=0; env -u IKERNEL_DIR "${PREBUILT_PACKAGE[@]}" --with-ikernel "$V" > "$T/log" 2>&1 || rc=$?
+[ "$rc" = 1 ] && grep -q 'with --with-ikernel also requires IKERNEL_DIR' "$T/log" ||
+  { cat "$T/log"; fail "prebuilt Hosted XNU accepted without iKernel inputs: exit $rc"; }
+rc=0; "${FAST_PACKAGE[@]}" 1.0.0 > "$T/log" 2>&1 || rc=$?
+[ "$rc" = 1 ] && grep -q 'ONEIOS_PACKAGE_TEST_FAST_ZSTD is only for 0.0.0-test' "$T/log" ||
+  { cat "$T/log"; fail "synthetic compression allowed on a release version: exit $rc"; }
+ok "prebuilt Hosted XNU tar matches; missing inputs and synthetic release compression are refused"
 
 # 3. Refusals: exit 3 and no package left behind for that version.
 refuse() { # NAME, then a command that fills $T/extra
@@ -357,13 +381,13 @@ fi
 # 7. Optional Gunyah runner (--with-gunyah, bin/oneios-gunyah, runtime.json "gunyah_runner").
 rm -rf "$T/extra" "$OUT_DIR"
 if [ ! -f "$ROOT/runtime/gunyah/Cargo.toml" ]; then
-  rc=0; "${PACKAGE[@]}" --with-gunyah $V > "$T/log" 2>&1 || rc=$?
+  rc=0; "${FAST_PACKAGE[@]}" --with-gunyah $V > "$T/log" 2>&1 || rc=$?
   [ "$rc" = 1 ] && grep -q 'requires bin/oneios-gunyah to be staged' "$T/log" ||
     { cat "$T/log"; fail "--with-gunyah without bin/oneios-gunyah: exit $rc"; }
-  GUNYAH_BIN=$T/x/bin/bridgectl "${PACKAGE[@]}" --with-gunyah $V > "$T/log" 2>&1 ||
+  GUNYAH_BIN=$T/x/bin/bridgectl "${FAST_PACKAGE[@]}" --with-gunyah $V > "$T/log" 2>&1 ||
     { cat "$T/log"; fail "--with-gunyah with GUNYAH_BIN"; }
 else
-  "${PACKAGE[@]}" --with-gunyah $V > "$T/log" 2>&1 ||
+  "${FAST_PACKAGE[@]}" --with-gunyah $V > "$T/log" 2>&1 ||
     { cat "$T/log"; fail "--with-gunyah with runtime/gunyah"; }
 fi
 zstd -dc "$P" | tar -xO runtime.json > "$T/m.json"
