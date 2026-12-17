@@ -310,17 +310,43 @@ jobs:
         env:
           SKIP_TOOL_BUILD: '1'
         run: .github/scripts/setup-build.sh
-      - name: Cache Cargo dependencies and artifacts
+      - name: Cache the Cargo registry
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             tools/oneios-tool
             runtime
           shared-key: package-tests-workspace-v1
-          cache-workspace-crates: true
+          cache-targets: false
           cache-bin: false
           env-vars: ANDROID_NDK_ROOT ImageOS
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Fingerprint Cargo package build inputs
+        id: package-cargo
+        env:
+          REFS_KEY: ${{ needs.plan.outputs.refs_key }}
+        run: |
+          set -euo pipefail
+          ndk=$(cat "$ANDROID_NDK_ROOT/source.properties")
+          rust=$(rustc -vV)
+          cargo=$(cargo -V)
+          compiler=$(cc --version)
+          toolchain=$(
+            printf '%s\n' "$PWD" "$ANDROID_NDK_ROOT" "${ImageOS:-ubuntu24}" "${ImageVersion:-unknown}" "$REFS_KEY" \
+              "$ndk" "$rust" "$cargo" "$compiler" | sha256sum | cut -d' ' -f1
+          )
+          inputs=$(git ls-tree HEAD -- .cargo .github/workflows/release.yml .github/scripts/setup-build.sh runtime tools/oneios-tool | sha256sum | cut -d' ' -f1)
+          printf 'toolchain=%s\ninputs=%s\n' "$toolchain" "$inputs" >> "$GITHUB_OUTPUT"
+      - name: Restore package Cargo targets
+        id: package-targets
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            tools/oneios-tool/target
+            runtime/target/android
+            runtime/target/android-static
+          key: ci-package-targets-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-${{ steps.package-cargo.outputs.inputs }}
+          restore-keys: ci-package-targets-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-
       - name: Build the host oneios-tool
         run: cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
       - name: Pinned references (virglrenderer for drm2kgsl, XnuPrelink for prelink kb)
@@ -332,6 +358,15 @@ jobs:
           test -d external/XnuPrelink/fixtures || { echo "XnuPrelink checkout has no fixtures"; exit 1; }
       - name: Package tests (Apple-file refusals, reproducibility, manifest and kb staging)
         run: runtime/package/test.sh
+      - name: Save package Cargo targets
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.package-targets.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            tools/oneios-tool/target
+            runtime/target/android
+            runtime/target/android-static
+          key: ${{ steps.package-targets.outputs.cache-primary-key }}
 
   runtime-package:
     needs: [plan, reims]
@@ -368,14 +403,10 @@ jobs:
         env:
           SKIP_TOOL_BUILD: '1'
         run: .github/scripts/setup-build.sh
-      - name: Cache Cargo dependencies and artifacts
+      - name: Cache Cargo registry and native iKernel artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
-            tools/oneios-tool
-            runtime
-            runtime/ikernel
-            runtime/ikernel-gpuhost
             runtime/ikernel -> ../../out/ikernel-cache/cargo/ikernel
             runtime/ikernel-gpuhost -> ../../out/ikernel-cache/cargo/ikernel-gpuhost
           shared-key: runtime-pkg-workspace-v1
@@ -383,6 +414,32 @@ jobs:
           cache-bin: false
           env-vars: ANDROID_NDK_ROOT ImageOS
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Fingerprint Cargo package build inputs
+        id: package-cargo
+        env:
+          REFS_KEY: ${{ needs.plan.outputs.refs_key }}
+        run: |
+          set -euo pipefail
+          ndk=$(cat "$ANDROID_NDK_ROOT/source.properties")
+          rust=$(rustc -vV)
+          cargo=$(cargo -V)
+          compiler=$(cc --version)
+          toolchain=$(
+            printf '%s\n' "$PWD" "$ANDROID_NDK_ROOT" "${ImageOS:-ubuntu24}" "${ImageVersion:-unknown}" "$REFS_KEY" \
+              "$ndk" "$rust" "$cargo" "$compiler" | sha256sum | cut -d' ' -f1
+          )
+          inputs=$(git ls-tree HEAD -- .cargo .github/workflows/release.yml .github/scripts/setup-build.sh runtime tools/oneios-tool | sha256sum | cut -d' ' -f1)
+          printf 'toolchain=%s\ninputs=%s\n' "$toolchain" "$inputs" >> "$GITHUB_OUTPUT"
+      - name: Restore package Cargo targets
+        id: package-targets
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            tools/oneios-tool/target
+            runtime/target/android
+            runtime/target/android-static
+          key: ci-package-targets-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-${{ steps.package-cargo.outputs.inputs }}
+          restore-keys: ci-package-targets-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-
       - name: Build the host oneios-tool
         run: cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
       - name: Pinned references (virglrenderer for drm2kgsl, XnuPrelink for prelink kb)
@@ -505,6 +562,15 @@ jobs:
           .github/scripts/check-release-runtime.sh "out/release/$pkg" "$VERSION" "$GITHUB_SHA"
       - name: The phone's oneios-tool is the package's bin/oneios-tool, stripped, with its .sha256
         run: .github/scripts/check-phone-tool.sh "$VERSION"
+      - name: Save package Cargo targets
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.package-targets.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            tools/oneios-tool/target
+            runtime/target/android
+            runtime/target/android-static
+          key: ${{ steps.package-targets.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: oneios-runtime

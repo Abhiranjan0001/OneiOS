@@ -28,3 +28,22 @@ separate from production packaging because the test suite builds a synthetic
 version. The existing `runtime` check passes only if both the package suite
 and the verified runtime package job pass. The release still requires that
 same check.
+
+## Packaging Cargo targets
+
+Both Linux package lanes explicitly restore the host and Android
+`tools/oneios-tool/target` and the runtime's separate dynamic and static Android
+targets. These caches retain Cargo's outputs and fingerprints, including the
+binaries, instead of relying on the workspace cache's profile cleanup.
+The base key covers the runner image, toolchain, workspace path, NDK and
+reference pins; the exact key also covers checked-in build inputs. A source
+change can restore from the compatible prefix and let Cargo rebuild stale
+inputs. Fixture builds and production builds have separate keys, and only
+successful trusted pushes to main save them. The production build still stamps
+the phone tool with the current release inputs and verifies the freshly staged
+package. No release archive, guest asset or test result is restored.
+
+When comparing warm performance, check both the restored key and the host
+oneios-tool and Android package build durations. A restore alone does not prove
+that Cargo reused every crate; link steps and changed version inputs can still
+require work.

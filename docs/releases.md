@@ -667,6 +667,7 @@ The Reims job restores compiled Cargo inputs for its macOS `oneios-tool` builder
   The target must have a checked-in hooks file before any toolchain fetch; a successful run verifies the target marker,
   arm64e binaries, Mach-O check, build record and sidecar, and uploads a SHA-256 manifest. Missing build outputs fail the
   job. It does not publish a release or feed the runtime job.
+- See [CI compile caches](ci-cache.md) for the package target paths, cache keys, and timing checks.
 - **host-tests** and **runtime** run whenever non-app/non-doc paths change (or on a runtime release). Both
   cache the pinned NDK (`28.2.13676358`), `~/.rustup`, Cargo workspaces via `Swatinem/rust-cache`, and the pinned
   `external/virglrenderer`, `external/XnuPrelink` and `external/XnuPrelink-kb-fixtures`
