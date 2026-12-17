@@ -11,6 +11,9 @@
 name: metal-plugin
 on:
   workflow_call:
+    outputs:
+      guest_toolchain:
+        value: ${{ jobs.reims.outputs.guest_toolchain }}
     inputs:
       reims_only:
         description: Build only the native iKernel guest bundle for the runtime job
@@ -34,9 +37,12 @@ jobs:
     if: inputs.reims_only
     runs-on: xcode-27
     timeout-minutes: 45
+    outputs:
+      guest_toolchain: ${{ steps.toolchain.outputs.guest_toolchain }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Select Xcode and Rust for the Reims build
+        id: toolchain
         run: |
           set -euo pipefail
           xcodebuild -version
@@ -47,6 +53,9 @@ jobs:
           sdk_build=$(xcrun --sdk iphoneos --show-sdk-build-version)
           xcode_build=$(xcodebuild -version | awk '/^Build version / { print $3 }')
           [ -n "$sdk_build" ] && [ -n "$xcode_build" ]
+          rust_build=$(rustc +stable --version | awk '{ print substr($3, 2) }')
+          [[ $rust_build =~ ^[0-9a-f]{9}$ ]]
+          echo "guest_toolchain=$xcode_build-$sdk_build-$rust_build" >> "$GITHUB_OUTPUT"
           echo "REIMS_TOOLCHAIN_KEY=$xcode_build-$sdk_build" >> "$GITHUB_ENV"
       - name: Reuse compiled Cargo inputs for the Reims builder
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

@@ -3,7 +3,7 @@
 #
 #   plan ──┬── checks       (ubuntu-24.04, ~20s) submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check
 #          ├── host-test-shards (ubuntu-24.04)  parallel host checks, then the existing host-tests verdict
-#          ├── reims        (xcode-27)           signed native guest for runtime
+#          ├── reims-cache / reims              verified native guest reuse on main, otherwise a fresh Xcode build
 #          ├── package-tests (ubuntu-24.04)      package reproducibility, manifest, and refusal tests
 #          ├── runtime-package (Ubuntu + Reims)  builds and verifies the runtime package
 #          ├── runtime                           requires both package-tests and runtime-package
@@ -58,6 +58,8 @@ jobs:
       runtime: ${{ steps.plan.outputs.runtime }}
       apk: ${{ steps.plan.outputs.apk }}
       refs_key: ${{ steps.plan.outputs.refs_key }}
+      guest_cache_key: ${{ steps.plan.outputs.guest_cache_key }}
+      guest_toolchain: ${{ steps.plan.outputs.guest_toolchain }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -131,6 +133,12 @@ jobs:
             fi
           fi
           refs_key=$(awk '$1=="virglrenderer" || $1=="XnuPrelink" || $1=="XnuPrelink-kb-fixtures" {print $1 "-" substr($3,1,12)}' scripts/setup/get-references.sh | paste -sd- -)
+          # Never reuse signed guest files for releases or PRs.
+          if [ "$EVENT" = push ] && [ "$REF" = refs/heads/main ] && [ "$release" = false ] && [ "$runtime" = true ]; then
+            guest_key=$(bash .github/scripts/reims-guest-cache.sh key)
+            guest_toolchain=$(bash .github/scripts/reims-guest-cache.sh expected)
+            printf 'guest_cache_key=%s\nguest_toolchain=%s\n' "$guest_key" "$guest_toolchain" >> "$GITHUB_OUTPUT"
+          fi
           echo "release=$release publish=$publish version=$version runtime=$runtime apk=$apk refs_key=$refs_key"
           {
             echo "release=$release"
@@ -327,9 +335,45 @@ jobs:
           SHARDS_RESULT: ${{ needs.host-test-shards.result }}
         run: test "$SHARDS_RESULT" = success
 
-  reims:
+  reims-cache:
     needs: plan
-    if: needs.plan.outputs.runtime == 'true'
+    if: needs.plan.outputs.guest_cache_key != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      available: ${{ steps.forward.outcome == 'success' }}
+    steps:
+      - name: Restore guest files verified on main
+        id: restore
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out/ikernel/guest
+          key: ${{ needs.plan.outputs.guest_cache_key }}
+      - name: Verify cached guest manifests
+        id: verify
+        if: steps.restore.outcome == 'success' && steps.restore.outputs.cache-hit == 'true'
+        continue-on-error: true
+        working-directory: out/ikernel/guest
+        run: |
+          set -euo pipefail
+          sha256sum --strict -c guest.sha256
+          (cd System/Library/Extensions && sha256sum --strict -c reims.sha256)
+      - name: Forward verified guest files into this run
+        id: forward
+        if: steps.verify.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ikernel-guest-cached
+          path: out/ikernel/guest/
+          if-no-files-found: error
+          retention-days: 1
+
+  reims:
+    needs: [plan, reims-cache]
+    # A cache miss, failing probe, or ineligible run must use the fresh Mac build.
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && (needs.reims-cache.result != 'success' || needs.reims-cache.outputs.available != 'true') }}
     uses: ./.github/workflows/metal-plugin.yml
     with:
       reims_only: true
@@ -435,8 +479,8 @@ jobs:
           key: ${{ steps.package-targets.outputs.cache-primary-key }}
 
   runtime-package:
-    needs: [plan, reims]
-    if: needs.plan.outputs.runtime == 'true'
+    needs: [plan, reims-cache, reims]
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -586,20 +630,38 @@ jobs:
             out/ikernel-cache/gpu/mesa
             out/ikernel-cache/gpu/adrenotools
           key: ${{ steps.native-turnip-cache.outputs.cache-primary-key }}
+      - name: Download verified guest files forwarded by the main cache job
+        if: needs.reims.result == 'skipped'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ikernel-guest-cached
+          path: out/ikernel/guest
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.reims.result == 'success'
         with:
           name: ikernel-reims
           path: out/ikernel/guest/System/Library/Extensions
-      - name: Verify the same-run Reims guest
-        working-directory: out/ikernel/guest/System/Library/Extensions
-        run: sha256sum --strict -c reims.sha256
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.reims.result == 'success'
         with:
           name: ikernel-guest
           path: out/ikernel/guest
-      - name: Verify the same-run native V54 guest helpers
+      - name: Verify Reims and native V54 guest helpers
         working-directory: out/ikernel/guest
-        run: sha256sum --strict -c guest.sha256
+        run: |
+          set -euo pipefail
+          sha256sum --strict -c guest.sha256
+          (cd System/Library/Extensions && sha256sum --strict -c reims.sha256)
+      - name: Explain guest cache seeding after a toolchain change
+        if: needs.plan.outputs.guest_cache_key != '' && needs.reims.result == 'success' && needs.reims.outputs.guest_toolchain != needs.plan.outputs.guest_toolchain
+        run: echo "::notice::Guest files verified; not cached because the producer toolchain differs from the cache pin."
+      - name: Save only verified guest files from a fresh main build
+        if: needs.plan.outputs.guest_cache_key != '' && needs.reims.result == 'success' && needs.reims.outputs.guest_toolchain == needs.plan.outputs.guest_toolchain
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out/ikernel/guest
+          key: ${{ needs.plan.outputs.guest_cache_key }}
       - name: Stage both pinned kernels and the verified guest plug-ins
         run: .github/scripts/stage-release-runtime.sh out/ci-release-inputs
       - name: Package with native ikernel runtime (refuses Apple files and what Android cannot load)
