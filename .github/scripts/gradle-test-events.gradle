@@ -5,6 +5,12 @@
 allprojects {
     tasks.withType(Test).configureEach {
         maxParallelForks = Math.max(2, Runtime.runtime.availableProcessors())
+        if (System.getenv('ONEOS_EXCLUDE_SCRIPT_SHARDS') == '1' && project.path == ':core:root') {
+            filter {
+                excludeTestsMatching 'com.fahadali.oneos.core.root.StageScriptTest'
+                excludeTestsMatching 'com.fahadali.oneos.core.root.OneiosScriptTest'
+            }
+        }
         testLogging {
             events 'started', 'passed', 'skipped', 'failed'
             exceptionFormat 'full'
