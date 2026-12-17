@@ -230,6 +230,10 @@ the incomplete-installation warning. Tap it to review the cause and confirm repa
 **What root said** shows the copyable reason. Install the [matching runtime](https://github.com/akshaynexus/OneiOS/pull/305)
 for in-place cache repair without replacing iOS user data. Host-tested only.
 
+**OneOS report guidance (unreleased).** The app pin includes [OneOS #31](https://github.com/akshaynexus/OneOS/pull/31):
+manual reports that mention Apple ID or FairPlay in **What’s broken?** show a known-issue warning before preview.
+The draft stays intact so the reporter can remove those details and report a separate bug.
+
 **Native iOS 27.3 update (unreleased).** Pair the
 [updated OneOS APK](https://github.com/akshaynexus/OneOS/commit/fa6445dedcf42c6bf8b10ec2383d5a38671fd00c)
 with a [runtime containing `phone ikernel update-v54`](https://github.com/akshaynexus/OneiOS/commit/3aa7129739339a24d4611edde700b9c2984c041f).
