@@ -2745,6 +2745,16 @@ On the Galaxy S26 Ultra, the native control link accepts an optional string `req
 for a decoded request. The [companion app](../userland/OneiOSApp/README.md) uses that ID to
 ignore replies from earlier updates.
 
+The native control link also accepts `pen_button.request` (`action: pen_button`, required `mapping`
+one of `none`, `action_button`, `media_play_pause`, `media_next`, `media_previous`, `volume_up`,
+`volume_down`, `mute`, optional `request_id`) and writes `pen_button.response.json` (`ok`, `mapping`,
+`message`, echoed `request_id`). The host publishes the current state as `pen_button` in
+`telemetry.json` (`available`, `action`). The mapping is kept for the current session (starts at
+`none`) and is consumed by the native pen reader: side-button `BTN_STYLUS` edges trigger the selected
+media/volume key, the press-and-hold Action Button, or the host speaker Mute/Unmute toggle. Button edges
+are delivered in order, including when one device read returns several reports. Availability requires
+both the pen reader and the button worker; ending the session releases a held action.
+
 For native sessions xnuhost passes the configured `ram-session-reserve` in bytes as
 `ONEIOS_RETURN_RESERVE_BYTES` to iKernel. The guest's `TASK_VM_INFO` and
 `os_proc_available_memory()` reports subtract that reserve from host availability.

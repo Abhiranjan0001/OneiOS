@@ -23,6 +23,8 @@ use serde::Serialize;
 use serde_json::json;
 use xh_core::{loge, logi};
 
+use super::pen_link::{self, PenButtonAction};
+
 const RUN_DIR: &str = "private/var/oneios/run";
 const REQUEST: &str = "return.request";
 const ATTEST: &str = "attest.request";
@@ -32,6 +34,8 @@ const WIFI_REPLY: &str = "import_wifi.response.json";
 const PRIVACY_DISPLAY: &str = "privacy_display.request";
 const PRIVACY_DISPLAY_REPLY: &str = "privacy_display.response.json";
 const PRIVACY_DISPLAY_NODE: &str = "sys/class/lcd/panel/screen_mode";
+const PEN_BUTTON: &str = "pen_button.request";
+const PEN_BUTTON_REPLY: &str = "pen_button.response.json";
 const RECENT_LINES: usize = 128;
 const LINE_BYTES: usize = 512;
 const REFRESH_MS: i32 = 2000;
@@ -118,6 +122,16 @@ pub struct PrivacyDisplay {
     pub level: Option<i32>,
 }
 
+#[derive(Clone, Serialize)]
+pub struct PenButton {
+    pub available: bool,
+    pub action: &'static str,
+}
+
+fn pen_button() -> PenButton {
+    PenButton { available: pen_link::button_available(), action: pen_link::button_action().as_str() }
+}
+
 #[derive(Clone, Default)]
 pub struct Reports {
     pub display: Display,
@@ -139,6 +153,7 @@ struct Snapshot<'a> {
     memory: &'a Memory,
     bridges: &'a Bridges,
     privacy_display: PrivacyDisplay,
+    pen_button: PenButton,
 }
 
 struct Policy {
@@ -578,7 +593,17 @@ fn open_and_watch_control_dir(guest_root: &Path, clean_stale: bool) -> io::Resul
     // ancestors cannot redirect host writes.
     let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
     if clean_stale {
-        for name in [REQUEST, ATTEST, ATTEST_REPLY, WIFI, WIFI_REPLY, PRIVACY_DISPLAY, PRIVACY_DISPLAY_REPLY] {
+        for name in [
+            REQUEST,
+            ATTEST,
+            ATTEST_REPLY,
+            WIFI,
+            WIFI_REPLY,
+            PRIVACY_DISPLAY,
+            PRIVACY_DISPLAY_REPLY,
+            PEN_BUTTON,
+            PEN_BUTTON_REPLY,
+        ] {
             remove_if_present(&path.join(name))?;
         }
     }
@@ -690,6 +715,7 @@ struct Requests {
     attest: bool,
     wifi: bool,
     privacy_display: bool,
+    pen_button: bool,
     watch_lost: bool,
 }
 
@@ -796,6 +822,39 @@ fn set_privacy_display(
         return Err(format!("Privacy Display did not change (mode {mode}, level {level})"));
     }
     Ok(PrivacyDisplay { available: true, enabled: mode != 0, mode: Some(mode), level: Some(level) })
+}
+
+fn pen_button_request(dir: &Path) -> io::Result<()> {
+    let Some(bytes) = read_request(&dir.join(PEN_BUTTON))? else { return Ok(()) };
+    #[derive(serde::Deserialize)]
+    struct Action {
+        action: String,
+        #[serde(alias = "button_action", alias = "pen_action")]
+        mapping: Option<String>,
+        request_id: Option<String>,
+    }
+    let request = serde_json::from_slice::<Action>(&bytes);
+    let mut reply = match &request {
+        Ok(action) if action.action == "pen_button" => match action.mapping.as_deref().and_then(PenButtonAction::parse)
+        {
+            Some(mapping) => {
+                pen_link::set_button_action(mapping);
+                logi!("ikernel: control: S Pen side button action set to {}", mapping.as_str());
+                json!({
+                    "version": 1,
+                    "ok": true,
+                    "mapping": mapping.as_str(),
+                    "message": format!("S Pen side button: {}", mapping.label()),
+                })
+            }
+            None => json!({"version": 1, "ok": false, "message": "invalid pen_button mapping"}),
+        },
+        _ => json!({"version": 1, "ok": false, "message": "invalid pen_button request"}),
+    };
+    if let Ok(Action { request_id: Some(id), .. }) = request {
+        reply["request_id"] = json!(id);
+    }
+    atomic_write(dir, PEN_BUTTON_REPLY, reply.to_string().as_bytes())
 }
 
 fn privacy_display_request(dir: &Path, host_root: &Path, device: &str) -> io::Result<()> {
@@ -1013,6 +1072,7 @@ fn request_events(events: &OwnedFd) -> io::Result<Requests> {
         requested.attest |= overflow || name == ATTEST.as_bytes();
         requested.wifi |= overflow || name == WIFI.as_bytes();
         requested.privacy_display |= overflow || name == PRIVACY_DISPLAY.as_bytes();
+        requested.pen_button |= overflow || name == PEN_BUTTON.as_bytes();
         records = &records[end..];
     }
     Ok(requested)
@@ -1153,6 +1213,7 @@ fn monitor(
                         memory: &host.memory,
                         bridges: &reports.bridges,
                         privacy_display: read_privacy_display(host_root, device),
+                        pen_button: pen_button(),
                     };
                     if let Some(bytes) = challenge {
                         if !stopped
@@ -1194,6 +1255,15 @@ fn monitor(
                         notify(&shared.wake);
                     }
                     Err(err) => loge!("ikernel: control: privacy_display request: {}", err),
+                }
+            }
+            if requests.pen_button {
+                match pen_button_request(&path) {
+                    Ok(()) => {
+                        shared.pending.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+                        notify(&shared.wake);
+                    }
+                    Err(err) => loge!("ikernel: control: pen_button request: {}", err),
                 }
             }
             if requests.returning {
@@ -1294,7 +1364,16 @@ mod tests {
         let fixture = Fixture::new();
         let dir = fixture.run_dir();
         fs::create_dir_all(&dir).unwrap();
-        let names = [ATTEST, ATTEST_REPLY, WIFI, WIFI_REPLY, PRIVACY_DISPLAY, PRIVACY_DISPLAY_REPLY];
+        let names = [
+            ATTEST,
+            ATTEST_REPLY,
+            WIFI,
+            WIFI_REPLY,
+            PRIVACY_DISPLAY,
+            PRIVACY_DISPLAY_REPLY,
+            PEN_BUTTON,
+            PEN_BUTTON_REPLY,
+        ];
         for name in names {
             fs::write(dir.join(name), "stale").unwrap();
         }
@@ -1304,7 +1383,12 @@ mod tests {
         }
         let outside = fixture.0.join("outside");
         fs::write(&outside, "untouched").unwrap();
-        for (name, reply) in [(ATTEST, ATTEST_REPLY), (WIFI, WIFI_REPLY), (PRIVACY_DISPLAY, PRIVACY_DISPLAY_REPLY)] {
+        for (name, reply) in [
+            (ATTEST, ATTEST_REPLY),
+            (WIFI, WIFI_REPLY),
+            (PRIVACY_DISPLAY, PRIVACY_DISPLAY_REPLY),
+            (PEN_BUTTON, PEN_BUTTON_REPLY),
+        ] {
             let path = dir.join(name);
             std::os::unix::fs::symlink(&outside, &path).unwrap();
             assert!(read_request(&path).unwrap().is_none());
@@ -1419,6 +1503,58 @@ mod tests {
         let reply =
             exchange(&fixture.run_dir(), PRIVACY_DISPLAY, PRIVACY_DISPLAY_REPLY, br#"{"action":"privacy_display"}"#);
         assert_eq!(reply["ok"], false);
+    }
+
+    #[test]
+    fn pen_button_request_sets_mapping_and_publishes_it() {
+        let fixture = Fixture::new();
+        let _link = fixture.start(None);
+
+        let reply = exchange(
+            &fixture.run_dir(),
+            PEN_BUTTON,
+            PEN_BUTTON_REPLY,
+            br#"{"action":"pen_button","mapping":"media_play_pause","request_id":"pen-1"}"#,
+        );
+        assert_eq!(reply["request_id"], "pen-1");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["mapping"], "media_play_pause");
+        assert_eq!(pen_link::button_action(), PenButtonAction::MediaPlayPause);
+
+        let telemetry = fixture.run_dir().join("telemetry.json");
+        let mut snapshot = Value::Null;
+        for _ in 0..200 {
+            if let Ok(bytes) = fs::read(&telemetry) {
+                if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                    if value["pen_button"]["action"] == "media_play_pause" {
+                        snapshot = value;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(snapshot["pen_button"]["action"], "media_play_pause");
+        assert!(snapshot["pen_button"]["available"].is_boolean());
+
+        let reply = exchange(
+            &fixture.run_dir(),
+            PEN_BUTTON,
+            PEN_BUTTON_REPLY,
+            br#"{"action":"pen_button","mapping":"action_button"}"#,
+        );
+        assert_eq!(reply["ok"], true);
+        assert_eq!(pen_link::button_action(), PenButtonAction::ActionButton);
+
+        let reply = exchange(
+            &fixture.run_dir(),
+            PEN_BUTTON,
+            PEN_BUTTON_REPLY,
+            br#"{"action":"pen_button","mapping":"unknown"}"#,
+        );
+        assert_eq!(reply["ok"], false);
+        assert_eq!(pen_link::button_action(), PenButtonAction::ActionButton);
+        pen_link::set_button_action(PenButtonAction::Off);
     }
 
     #[test]

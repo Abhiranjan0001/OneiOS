@@ -398,8 +398,14 @@ impl Bridge {
                 panel_height: self.paths.panel_height.max(1),
                 mode: super::touch::pen_mode_from_env(),
             };
+            let pen_volume = self.volume.clone();
+            let on_pen_mute = Box::new(move || {
+                let muted = pen_volume.toggle_muted();
+                logi!("ikernel: audio: speaker {}", if muted { "muted" } else { "unmuted" });
+                muted
+            });
             *self.pen.lock().unwrap_or_else(|e| e.into_inner()) =
-                PenReader::start(self.panel.clone(), pcfg, on_pen_touch);
+                PenReader::start(self.panel.clone(), pcfg, on_pen_touch, on_pen_mute);
         }
         if !self.paths.bt_disabled && !self.paths.bt_socket.is_empty() {
             let coex =

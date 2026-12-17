@@ -15,7 +15,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use onebridges::audio::{proto::AU_MAX_FRAMES, AudioBackend, AudioHelper};
@@ -176,20 +176,34 @@ pub fn torch_main(mut sock: UnixStream, helper_path: String) {
 // ---- audio and volume ------------------------------------------------------------------------------------------------
 
 /// The speaker's volume from the volume link, as f32 bits (1.0 until iOS says).
-pub struct Volume(AtomicU32);
+pub struct Volume {
+    level: AtomicU32,
+    muted: AtomicBool,
+}
 
 impl Default for Volume {
     fn default() -> Self {
-        Volume(AtomicU32::new(1.0f32.to_bits()))
+        Self { level: AtomicU32::new(1.0f32.to_bits()), muted: AtomicBool::new(false) }
     }
 }
 
 impl Volume {
     pub fn get(&self) -> f32 {
-        f32::from_bits(self.0.load(Ordering::Relaxed))
+        if self.muted.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            f32::from_bits(self.level.load(Ordering::Relaxed))
+        }
     }
     pub fn set(&self, v: f32) {
-        self.0.store(v.to_bits(), Ordering::Relaxed);
+        self.level.store(v.to_bits(), Ordering::Relaxed);
+    }
+    /// Toggle the host-side speaker mute (the S Pen button's Mute/Unmute action); returns the new state.
+    pub fn toggle_muted(&self) -> bool {
+        !self.muted.fetch_xor(true, Ordering::SeqCst)
+    }
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::SeqCst)
     }
 }
 
@@ -425,6 +439,14 @@ mod tests {
         assert_eq!(v.get(), 1.0);
         v.set(0.25);
         assert_eq!(v.get(), 0.25);
+        assert!(v.toggle_muted());
+        assert!(v.is_muted());
+        assert_eq!(v.get(), 0.0);
+        v.set(0.75);
+        assert_eq!(v.get(), 0.0);
+        assert!(!v.toggle_muted());
+        assert!(!v.is_muted());
+        assert_eq!(v.get(), 0.75);
     }
 
     #[test]

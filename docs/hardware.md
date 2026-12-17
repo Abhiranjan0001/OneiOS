@@ -5145,8 +5145,11 @@ had never run on the phone before that fix.
 Native iKernel uses `pen=auto` on supported images. It forwards hover, contact, pressure, height, tilt,
 barrel button and eraser through the `IDPN` digitizer service. Stationary hover height and tilt changes
 are forwarded at the same panel rate as hover motion. `ONEIOS_IKERNEL_PEN_MODE=touch` selects tip-only touch
-compatibility. Boot 23 opened `sec_e-pen` in StylusHover mode and registered the guest digitizer. Its capture
-contains no first live pen event, so the native stroke and hover path still needs a hands-on check.
+compatibility. A range-out keeps the last positive hover height in the child's Z while clearing range and
+touch, so UIKit takes its hover-exit path (`__UIEventHIDPencilMaximumPositionZForEvent` returns 0 for Z=0)
+and emits `RegionExited` to remove the hover touch. The single stylus transducer event layout and that
+hover-exit path were verified on an SM-S948B (iOS 27.2.1, 2026-12-17); see [s26.md](s26.md) "S Pen side
+button from iOS" for the side-button action path and phone proof lines.
 
 ### The phone
 
@@ -5201,7 +5204,7 @@ contains no first live pen event, so the native stroke and hover path still need
 | `IOHIDEvent::setFixedValue` is slot 26 (after getFixedValue's 25), discriminator 0x6e23 | `IOHIDEvent.h` at the pin; `__builtin_ptrauth_string_discriminator("_ZN10IOHIDEvent13setFixedValueEjij")` = 0x6e23, as the same builtin gives NativeHidInput's known 0xf637 for getFixedValue; and 24A446's kernelcache itself (`ipsw kernel cpp out/kernel-inputs/24A446/kernelcache.macho -c IOHIDEvent --methods`): slot 25 pac 0xf637, slot 26 pac 0x6e23, 37 slots | [F] |
 | The event's IOHIDDigitizerEventData is 0xa0 bytes with orientationType at +0x58 (1 = polar) | droidvm (HID.framework `+polarDigitizerEvent:`); the wrapper checks size and type before it writes and counts a mismatch | [I], checked at run time |
 | MobileGestalt `DeviceSupportsApplePencil`: not read by UIKitCore (no such string there); PencilKit, NotesSupport, Preferences, AnnotationKit read it (UI and settings). libMobileGestalt has a `supports-apple-pencil` string beside the `/product` `supports-*` names, and 24A446's iPhone device tree has no `supports-apple-pencil` | strings | [F] strings; [I] that the answer is that `/product` property and so false here. Not set by OneiOS: strokes do not need it; what Notes or PencilKit show differently with it is [U] |
-| The side button: UIKit's pencil barrel events (double tap, squeeze) are generic-gesture HID events (type 0x27) of the pencil's own service, not the digitizer's button mask | UIKitCore `_UIEventHIDIsPencilBarrelEvent` | [F]; so the S Pen's button reaches iOS as the digitizer's Barrel Switch, which no iOS code is known to act on [U] |
+| The side button: UIKit's pencil barrel events (double tap, squeeze) are generic-gesture HID events (type 0x27) of the pencil's own service, not the digitizer's button mask | UIKitCore `_UIEventHIDIsPencilBarrelEvent` | [F]. In native iKernel the host also turns `BTN_STYLUS` down/up into `IDKY` button events on the consumer-control service: the Action Button uses telephony page 0x0B usage 0x2D there (as backboardd reads it), media/volume use consumer page 0x0C, and Mute/Unmute toggles the host speaker gain ([s26.md](s26.md)); the xnu Barrel Switch path has no iOS action [U] |
 | Pairing (PencilPairingUI, `com.apple.pencil.pairing.app`) is a Bluetooth Apple Pencil's; not needed for the digitizer's touches | | [I] |
 
 ### The path
