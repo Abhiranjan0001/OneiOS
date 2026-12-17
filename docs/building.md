@@ -1141,6 +1141,9 @@ system and disk, the next normal `prepare-v54` restores the previous pair
 before boot. The read-only check reports that preparation is needed. If the
 journal or either pair cannot be verified, keep both installations stopped
 and preserve the stage. Do not delete the slot or the journal to force a retry.
+The OneOS updater also checks that the original root and disks can take part
+in this exchange before downloading firmware. If it says the original disks
+are unavailable, restore the native installation before retrying.
 
 **From a build host.** The example upgrades the same 24B156 installation.
 

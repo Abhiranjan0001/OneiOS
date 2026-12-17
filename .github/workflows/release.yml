@@ -242,8 +242,8 @@ jobs:
           test -s external/XnuPrelink-kb-fixtures/fixtures/fileset-26C5035r-symbols.json
       - name: Test boot add-on release verification
         run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-ios --lib addon::tests::release_
-      - name: Test phone benchmarks and prelink pairing records
-        run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- --test-threads=8 benchmark::tests kb::tests
+      - name: Test phone benchmarks, prelink pairing and iKernel upgrades
+        run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- --test-threads=8 benchmark::tests kb::tests ikernel::prepare_v54::upgrade
       - name: Test native ikernel and ikernel-gpuhost Rust crates
         run: |
           set -euo pipefail

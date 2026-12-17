@@ -675,8 +675,9 @@ The Reims job restores compiled Cargo inputs for its macOS `oneios-tool` builder
   `.github/scripts/setup-build.sh`. The Ubuntu 24.04 jobs resolve QEMU and Turnip build tools from Ubuntu's
   package sources so unrelated mirrors cannot block those installs. **host-tests** (`SETUP_QEMU=1`) runs `runtime/package/elf-check-test.sh`,
   `kernel/tests/host.sh`, and every executable `*/tests/host.sh` (`runtime/tests/host.sh`, `drivers/*/tests/host.sh`,
-  `userland/*/tests/host.sh`). It also checks the three pinned XnuPrelink fixtures, runs the phone benchmark
-  and [KB tests](port-handoff/kb-fixtures.md) and exercises [iKernel with eight test threads](port-handoff/awdl-test-isolation.md).
+  `userland/*/tests/host.sh`). It also checks the three pinned XnuPrelink fixtures, runs the phone benchmark,
+  [KB tests](port-handoff/kb-fixtures.md) and native upgrade tests, and exercises
+  [iKernel with eight test threads](port-handoff/awdl-test-isolation.md).
   A separate [fileport run](port-handoff/fileport-limits.md) limits that process to 1,024 descriptors.
   **runtime** (`SETUP_QEMU=0`) runs `runtime/package/test.sh`, fetches the kernel
   archives from every pin in `kernel/release-kernel.txt` plus the SHA-256-pinned guest plug-ins defined in
