@@ -4,7 +4,9 @@
 #   plan ──┬── checks       (ubuntu-24.04, ~20s) submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check
 #          ├── host-tests   (ubuntu-24.04)       kernel/runtime/drivers/userland */tests/host.sh + elf-check-test.sh
 #          ├── reims        (xcode-27)           signed native guest for runtime
-#          ├── runtime      (ubuntu-24.04)       runtime/package/test.sh, oneios-tool build package, drm2kgsl/elf/members/phone-tool checks
+#          ├── package-tests (ubuntu-24.04)      package reproducibility, manifest, and refusal tests
+#          ├── runtime-package (Ubuntu + Reims)  builds and verifies the runtime package
+#          ├── runtime                           requires both package-tests and runtime-package
 #          ├── apk          (ubuntu-24.04)       app/ at the head of the fork's branch (skipped unless app/ changed or release)
 #          ├── apk-macos    (xcode-27)           ./gradlew test on macOS (skipped unless app/ changed or release)
 #          └──────────────── release             needs checks, host-tests, runtime and apk; a tag v* or a dispatch only
@@ -213,15 +215,6 @@ jobs:
         with:
           path: ~/.rustup
           key: ci-rustup-${{ runner.os }}-stable-v1
-      - name: Cache Cargo dependencies and artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: |
-            tools/oneios-tool
-            runtime
-            runtime/ikernel
-            runtime/ikernel-gpuhost
-          shared-key: host-tests
       - name: Cache pinned references (virglrenderer, XnuPrelink)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
@@ -230,8 +223,27 @@ jobs:
             external/XnuPrelink
             external/XnuPrelink-kb-fixtures
           key: ci-refs-${{ needs.plan.outputs.refs_key }}
-      - name: NDK 28.2.13676358, Rust targets, qemu-user and oneios-tool
+      - name: Set up NDK 28.2.13676358 and Rust targets with qemu-user
+        env:
+          SKIP_TOOL_BUILD: '1'
         run: .github/scripts/setup-build.sh
+      - name: Cache Cargo dependencies and artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            tools/oneios-tool
+            runtime
+            runtime -> target/machine
+            runtime -> target/machine-static
+            runtime/ikernel
+            runtime/ikernel-gpuhost
+          shared-key: host-tests-workspace-v1
+          cache-workspace-crates: true
+          cache-bin: false
+          env-vars: ANDROID_NDK_ROOT ImageOS
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Build the host oneios-tool
+        run: cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
       - name: Pinned references (virglrenderer for drm2kgsl, XnuPrelink for prelink kb)
         run: |
           set -euo pipefail
@@ -264,7 +276,64 @@ jobs:
     with:
       reims_only: true
 
-  runtime:
+  package-tests:
+    needs: plan
+    if: needs.plan.outputs.runtime == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      SETUP_QEMU: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache the pinned NDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: ci-ndk-28.2.13676358
+      - name: Cache Rust toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: ~/.rustup
+          key: ci-rustup-${{ runner.os }}-stable-v1
+      - name: Cache pinned references (virglrenderer, XnuPrelink)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: |
+            external/virglrenderer
+            external/XnuPrelink
+            external/XnuPrelink-kb-fixtures
+          key: ci-refs-${{ needs.plan.outputs.refs_key }}
+      - name: Set up NDK 28.2.13676358 and Rust targets
+        env:
+          SKIP_TOOL_BUILD: '1'
+        run: .github/scripts/setup-build.sh
+      - name: Cache Cargo dependencies and artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            tools/oneios-tool
+            runtime
+          shared-key: package-tests-workspace-v1
+          cache-workspace-crates: true
+          cache-bin: false
+          env-vars: ANDROID_NDK_ROOT ImageOS
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Build the host oneios-tool
+        run: cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+      - name: Pinned references (virglrenderer for drm2kgsl, XnuPrelink for prelink kb)
+        # Without virglrenderer xnuhost and gpuctl build 2D-only; without XnuPrelink `build package` cannot stage lib/kb/.
+        run: |
+          set -euo pipefail
+          scripts/setup/get-references.sh virglrenderer XnuPrelink
+          test -f external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c || { echo "virglrenderer checkout has no drm2kgsl"; exit 1; }
+          test -d external/XnuPrelink/fixtures || { echo "XnuPrelink checkout has no fixtures"; exit 1; }
+      - name: Package tests (Apple-file refusals, reproducibility, manifest and kb staging)
+        run: runtime/package/test.sh
+
+  runtime-package:
     needs: [plan, reims]
     if: needs.plan.outputs.runtime == 'true'
     runs-on: ubuntu-24.04
@@ -287,15 +356,6 @@ jobs:
         with:
           path: ~/.rustup
           key: ci-rustup-${{ runner.os }}-stable-v1
-      - name: Cache Cargo dependencies and artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: |
-            tools/oneios-tool
-            runtime
-            runtime/ikernel
-            runtime/ikernel-gpuhost
-          shared-key: runtime-pkg
       - name: Cache pinned references (virglrenderer, XnuPrelink)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
@@ -304,8 +364,27 @@ jobs:
             external/XnuPrelink
             external/XnuPrelink-kb-fixtures
           key: ci-refs-${{ needs.plan.outputs.refs_key }}
-      - name: NDK 28.2.13676358, Rust targets and oneios-tool
+      - name: Set up NDK 28.2.13676358 and Rust targets
+        env:
+          SKIP_TOOL_BUILD: '1'
         run: .github/scripts/setup-build.sh
+      - name: Cache Cargo dependencies and artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            tools/oneios-tool
+            runtime
+            runtime/ikernel
+            runtime/ikernel-gpuhost
+            runtime/ikernel -> ../../out/ikernel-cache/cargo/ikernel
+            runtime/ikernel-gpuhost -> ../../out/ikernel-cache/cargo/ikernel-gpuhost
+          shared-key: runtime-pkg-workspace-v1
+          cache-workspace-crates: true
+          cache-bin: false
+          env-vars: ANDROID_NDK_ROOT ImageOS
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Build the host oneios-tool
+        run: cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
       - name: Pinned references (virglrenderer for drm2kgsl, XnuPrelink for prelink kb)
         # Without virglrenderer xnuhost and gpuctl build 2D-only; without XnuPrelink `build package` cannot stage lib/kb/.
         run: |
@@ -313,8 +392,6 @@ jobs:
           scripts/setup/get-references.sh virglrenderer XnuPrelink
           test -f external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c || { echo "virglrenderer checkout has no drm2kgsl"; exit 1; }
           test -d external/XnuPrelink/fixtures || { echo "XnuPrelink checkout has no fixtures"; exit 1; }
-      - name: Package tests (Apple-file refusals, reproducibility, manifest and kb staging)
-        run: runtime/package/test.sh
       - name: Install Turnip build tools and Mesa generator dependencies
         run: |
           set -euo pipefail
@@ -327,8 +404,62 @@ jobs:
           pip install --target "$RUNNER_TEMP/mesa-tools" meson==1.7.2 mako pyyaml packaging
           echo "$RUNNER_TEMP/mesa-tools/bin" >> "$GITHUB_PATH"
           echo "PYTHONPATH=$RUNNER_TEMP/mesa-tools" >> "$GITHUB_ENV"
+      - name: Fingerprint the native GPU toolchain
+        id: native-gpu-toolchain
+        run: |
+          set -euo pipefail
+          key=$(
+            {
+              printf '%s\n' "$PWD" "$ANDROID_NDK_ROOT" "${ImageOS:-ubuntu24}" "${ImageVersion:-unknown}"
+              cat "$ANDROID_NDK_ROOT/source.properties"
+              rustc +nightly-2026-11-03 -vV
+              meson --version
+              ninja --version
+              cmake --version
+              glslangValidator --version
+            } | sha256sum | cut -d' ' -f1
+          )
+          printf 'key=%s\n' "$key" >> "$GITHUB_OUTPUT"
+      - name: Restore the Linux Reims and Metal build cache
+        id: native-reims-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: |
+            out/ikernel-cache/gpu/src/reims-vgpu
+            out/ikernel-cache/gpu/src/metal2vulkan
+            out/ikernel-cache/gpu/cargo-reims
+          key: ci-native-reims-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-gpu-toolchain.outputs.key }}-${{ hashFiles('tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs', 'tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs', 'runtime/ikernel-gpuhost/patches/reims-vgpu/**', 'runtime/ikernel-gpuhost/patches/metal2vulkan/**', 'userland/metal/ikernel-patches/reims-vgpu/**', 'userland/metal/ikernel-patches/metal2vulkan/**') }}
+      - name: Restore the Turnip build cache
+        id: native-turnip-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: |
+            out/ikernel-cache/gpu/src/mesa
+            out/ikernel-cache/gpu/src/libadrenotools
+            out/ikernel-cache/gpu/mesa
+            out/ikernel-cache/gpu/adrenotools
+          key: ci-native-turnip-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-gpu-toolchain.outputs.key }}-${{ hashFiles('tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs', 'tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs', 'runtime/ikernel-gpuhost/patches/mesa/**', 'runtime/ikernel-gpuhost/patches/libadrenotools/**', 'userland/metal/ikernel-patches/mesa/**', 'userland/metal/ikernel-patches/libadrenotools/**') }}
       - name: Build native Android ports, Reims library and compiler, Vulkan shim, hooks and Turnip
         run: tools/oneios-tool/target/release/oneios-tool build ikernel rust gpuhost gpu --gpu-parts lib,driver
+      - name: Save the Linux Reims and Metal build cache
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.native-reims-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: |
+            out/ikernel-cache/gpu/src/reims-vgpu
+            out/ikernel-cache/gpu/src/metal2vulkan
+            out/ikernel-cache/gpu/cargo-reims
+          key: ${{ steps.native-reims-cache.outputs.cache-primary-key }}
+      - name: Save the Turnip build cache
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.native-turnip-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: |
+            out/ikernel-cache/gpu/src/mesa
+            out/ikernel-cache/gpu/src/libadrenotools
+            out/ikernel-cache/gpu/mesa
+            out/ikernel-cache/gpu/adrenotools
+          key: ${{ steps.native-turnip-cache.outputs.cache-primary-key }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ikernel-reims
@@ -384,6 +515,21 @@ jobs:
             out/release/oneios-tool-*-android-arm64
           if-no-files-found: error
           retention-days: 14
+
+  runtime:
+    needs: [plan, package-tests, runtime-package]
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require package tests and verified runtime artifacts
+        env:
+          PACKAGE_TEST_RESULT: ${{ needs.package-tests.result }}
+          RUNTIME_PACKAGE_RESULT: ${{ needs.runtime-package.result }}
+        run: |
+          set -euo pipefail
+          printf 'package tests: %s; runtime package: %s\n' "$PACKAGE_TEST_RESULT" "$RUNTIME_PACKAGE_RESULT"
+          [ "$PACKAGE_TEST_RESULT" = success ] && [ "$RUNTIME_PACKAGE_RESULT" = success ]
 
   apk:
     needs: plan
