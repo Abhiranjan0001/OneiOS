@@ -1273,7 +1273,11 @@ services are separate from manual pairing.
 The native and hosted Bluetooth paths retire connection handles when the controller
 acknowledges a successful HCI reset. The Bluetooth bridge also clears its LE scan and
 advertising state on successful reset. A rejected reset preserves live connections and
-deferred advertising changes. [Switch Bluetooth reference](https://github.com/brunostjohn/ios-on-switch-lmao/commit/ef11d78)
+deferred advertising changes. In iKernel, the guest Skywalk receive filter now also
+keeps accepting data on live connections until reset succeeds. Both guest H4 paths
+preserve the request for repeated BLE advertisements across a rejected reset.
+Host-tested only; this does not add the AirPods setup card or prove reconnection.
+[Switch Bluetooth reference](https://github.com/brunostjohn/ios-on-switch-lmao/commit/ef11d78)
 
 ### The phone [F]
 
