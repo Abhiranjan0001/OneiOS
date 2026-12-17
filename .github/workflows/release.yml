@@ -2,7 +2,7 @@
 # packaging, and the OneOS app (the fork, submodule app/) built only when app/ changes or on a release.
 #
 #   plan ──┬── checks       (ubuntu-24.04, ~20s) submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check
-#          ├── host-tests   (ubuntu-24.04)       kernel/runtime/drivers/userland */tests/host.sh + elf-check-test.sh
+#          ├── host-test-shards (ubuntu-24.04)  parallel host checks, then the existing host-tests verdict
 #          ├── reims        (xcode-27)           signed native guest for runtime
 #          ├── package-tests (ubuntu-24.04)      package reproducibility, manifest, and refusal tests
 #          ├── runtime-package (Ubuntu + Reims)  builds and verifies the runtime package
@@ -192,17 +192,41 @@ jobs:
           cargo fmt --manifest-path tools/oneios-gui/Cargo.toml --all --check
           cargo fmt --manifest-path tools/sapd/Cargo.toml --all --check
 
-  host-tests:
+  host-test-shards:
+    name: host-tests (${{ matrix.shard }})
     needs: plan
     if: needs.plan.outputs.runtime == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: tools
+            workspaces: tools/oneios-tool
+          - shard: kernel-and-scripts
+            workspaces: |
+              tools/oneios-tool
+              runtime
+          - shard: runtime-unit
+            workspaces: runtime
+          - shard: runtime-lint
+            workspaces: runtime
+          - shard: runtime-arm64
+            workspaces: |
+              runtime
+              runtime -> target/machine
+              runtime -> target/machine-static
+          - shard: ikernel
+            workspaces: |
+              runtime/ikernel
+              runtime/ikernel-gpuhost
     env:
       GH_TOKEN: ${{ github.token }}
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
-      SETUP_QEMU: '1'
+      SETUP_QEMU: ${{ matrix.shard == 'runtime-arm64' && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned NDK
@@ -216,6 +240,7 @@ jobs:
           path: ~/.rustup
           key: ci-rustup-${{ runner.os }}-stable-v1
       - name: Cache pinned references (virglrenderer, XnuPrelink)
+        if: matrix.shard != 'ikernel'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
           path: |
@@ -223,28 +248,21 @@ jobs:
             external/XnuPrelink
             external/XnuPrelink-kb-fixtures
           key: ci-refs-${{ needs.plan.outputs.refs_key }}
-      - name: Set up NDK 28.2.13676358 and Rust targets with qemu-user
+      - name: Set up NDK 28.2.13676358 and Rust targets
         env:
           SKIP_TOOL_BUILD: '1'
         run: .github/scripts/setup-build.sh
       - name: Cache Cargo dependencies and artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: |
-            tools/oneios-tool
-            runtime
-            runtime -> target/machine
-            runtime -> target/machine-static
-            runtime/ikernel
-            runtime/ikernel-gpuhost
-          shared-key: host-tests-workspace-v1
+          workspaces: ${{ matrix.workspaces }}
+          shared-key: host-tests-workspace-v2-${{ matrix.shard }}
           cache-workspace-crates: true
           cache-bin: false
           env-vars: ANDROID_NDK_ROOT ImageOS
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Build the host oneios-tool
-        run: cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
       - name: Pinned references (virglrenderer for drm2kgsl, XnuPrelink for prelink kb)
+        if: matrix.shard != 'ikernel'
         run: |
           set -euo pipefail
           scripts/setup/get-references.sh virglrenderer XnuPrelink
@@ -253,21 +271,61 @@ jobs:
           test -s external/XnuPrelink/fixtures/fileset-24A446-symbols.json
           test -s external/XnuPrelink-kb-fixtures/fixtures/fileset-26C5035r-symbols.json
       - name: Test boot add-on release verification
+        if: matrix.shard == 'tools'
         run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-ios --lib addon::tests::release_
       - name: Test phone benchmarks, prelink pairing and iKernel upgrades
+        if: matrix.shard == 'tools'
         run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- --test-threads=8 benchmark::tests kb::tests ikernel::prepare_v54::upgrade
       - name: Test native ikernel and ikernel-gpuhost Rust crates
+        if: matrix.shard == 'ikernel'
         run: |
           set -euo pipefail
           bash runtime/ikernel/test-host.sh -- --test-threads=8
           prlimit --nofile=1024:1024 -- cargo test --locked --manifest-path runtime/ikernel/Cargo.toml fileport -- --test-threads=8
           cargo test --locked --manifest-path runtime/ikernel-gpuhost/Cargo.toml
-      - name: Host tests (ELF check, kernel, runtime, drivers, userland)
+      - name: Test ELF, kernel and other driver/userland host scripts
+        if: matrix.shard == 'kernel-and-scripts'
         run: |
           set -euo pipefail
+          # The host CLI exercises the same checks without a separate release/LTO link here.
+          cargo build --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          export ONEIOS_TOOL="$GITHUB_WORKSPACE/tools/oneios-tool/target/debug/oneios-tool"
+          test -x "$ONEIOS_TOOL"
           runtime/package/elf-check-test.sh
           kernel/tests/host.sh
-          for t in $(git ls-files '*/tests/host.sh' | grep -v '^kernel/'); do echo "== $t"; "$t"; done
+          # Keep discovering new host scripts automatically; only the two sharded explicitly are excluded.
+          git ls-files -z '*/tests/host.sh' > "$RUNNER_TEMP/host-suites"
+          while IFS= read -r -d '' suite; do
+            case "$suite" in kernel/*|runtime/tests/host.sh) continue ;; esac
+            echo "== $suite"
+            "$suite"
+          done < "$RUNNER_TEMP/host-suites"
+      - name: Test hosted runtime workspace and safety scripts
+        if: matrix.shard == 'runtime-unit'
+        run: runtime/tests/host.sh unit
+      - name: Check host and Android runtime formatting and Clippy
+        if: matrix.shard == 'runtime-lint'
+        run: |
+          test -x "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
+          runtime/tests/host.sh lint
+      - name: Run existing ARM64 runtime smoke and link checks
+        if: matrix.shard == 'runtime-arm64'
+        run: |
+          test -x "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
+          command -v qemu-aarch64
+          runtime/tests/host.sh arm64
+
+  host-tests:
+    # Preserve the required check; no shard can fail or be skipped on a runtime run.
+    needs: [plan, host-test-shards]
+    if: ${{ !cancelled() && needs.plan.outputs.runtime == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every host-test shard to succeed
+        env:
+          SHARDS_RESULT: ${{ needs.host-test-shards.result }}
+        run: test "$SHARDS_RESULT" = success
 
   reims:
     needs: plan

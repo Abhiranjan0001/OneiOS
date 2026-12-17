@@ -622,7 +622,7 @@ the hosted Metal plug-in for a selected target.
 
 ```
 plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check (~20s)
-       ├── host-tests   ubuntu-24.04   elf-check-test.sh + kernel/runtime/drivers/userland */tests/host.sh
+       ├── host-test-shards ubuntu-24.04 tool/iKernel tests, ELF and host scripts, runtime units/lint/ARM64 → host-tests
        ├── reims        xcode-27       signed arm64e guest for the runtime job
        ├── runtime      ubuntu-24.04   runtime/package/test.sh, oneios-tool build package, drm2kgsl/elf/members/phone-tool checks
        ├── apk          ubuntu-24.04   the OneOS app (submodule app/) and its checks (skipped unless app/ changed or release)
@@ -630,7 +630,7 @@ plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files,
        └─────────────── release        needs checks, host-tests, runtime and apk; a tag or a dispatch only
 ```
 
-`checks`, `host-tests`, `reims`, `apk`, and `apk-macos` can start in parallel after `plan` (subject to path filtering).
+`checks`, `host-test-shards`, `reims`, `apk`, and `apk-macos` can start in parallel after `plan` (subject to path filtering).
 `runtime` requires a successful `reims` job. APK-only and docs-only runs skip both.
 The Reims job restores compiled Cargo inputs for its macOS `oneios-tool` builder, keyed by the Rust and Xcode/iPhoneOS toolchains. Only pushes to `main` save this cache. Cargo still checks for changed inputs, and every run builds, signs, verifies and hashes the guest bundle before uploading it.
 
@@ -668,19 +668,20 @@ The Reims job restores compiled Cargo inputs for its macOS `oneios-tool` builder
   arm64e binaries, Mach-O check, build record and sidecar, and uploads a SHA-256 manifest. Missing build outputs fail the
   job. It does not publish a release or feed the runtime job.
 - See [CI compile caches](ci-cache.md) for the package target paths, cache keys, and timing checks.
-- **host-tests** and **runtime** run whenever non-app/non-doc paths change (or on a runtime release). Both
-  cache the pinned NDK (`28.2.13676358`), `~/.rustup`, Cargo workspaces via `Swatinem/rust-cache`, and the pinned
-  `external/virglrenderer`, `external/XnuPrelink` and `external/XnuPrelink-kb-fixtures`
-  checkouts (`scripts/setup/get-references.sh virglrenderer XnuPrelink`),
-  and compile with `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_RELEASE_DEBUG=0`, and `-p oneios-tool` in
-  `.github/scripts/setup-build.sh`. The Ubuntu 24.04 jobs resolve QEMU and Turnip build tools from Ubuntu's
-  package sources so unrelated mirrors cannot block those installs. **host-tests** (`SETUP_QEMU=1`) runs `runtime/package/elf-check-test.sh`,
-  `kernel/tests/host.sh`, and every executable `*/tests/host.sh` (`runtime/tests/host.sh`, `drivers/*/tests/host.sh`,
-  `userland/*/tests/host.sh`). It also checks the three pinned XnuPrelink fixtures, runs the phone benchmark,
-  [KB tests](port-handoff/kb-fixtures.md) and native upgrade tests, and exercises
-  [iKernel with eight test threads](port-handoff/awdl-test-isolation.md).
-  A separate [fileport run](port-handoff/fileport-limits.md) limits that process to 1,024 descriptors.
-  **runtime** (`SETUP_QEMU=0`) runs `runtime/package/test.sh`, fetches the kernel
+- **host-tests** is the existing verdict check. On a runtime run, all six `host-test-shards` jobs must succeed;
+  a failed or skipped matrix does not pass the gate. The shards run the same focused tools and native iKernel tests,
+  ELF and kernel checks, and discover other tracked `*/tests/host.sh` scripts as before. The hosted runtime runs its
+  safety scripts and complete Rust workspace unit suite, host and Android Clippy/format checks, and ARM64 smoke/link
+  checks on separate runners. Only the ARM64 shard installs QEMU. Running `runtime/tests/host.sh` without arguments
+  still runs everything in its original order. The ELF, kernel and other shell checks use a locally built debug host
+  `oneios-tool`; the runtime release/Android build profile is unchanged. The CLI tests still validate the three pinned
+  XnuPrelink fixtures, phone benchmarks, [KB pairing](port-handoff/kb-fixtures.md) and native upgrades. The iKernel
+  shard still uses [eight test threads](port-handoff/awdl-test-isolation.md) and the separate
+  [1,024-descriptor fileport run](port-handoff/fileport-limits.md). Host shards restore separate Cargo caches and only
+  trusted main pushes save them. A cold run does not establish the warm timing.
+- **runtime** uses the pinned NDK (`28.2.13676358`), Rust and pinned reference caches. The Ubuntu 24.04 jobs resolve
+  QEMU and Turnip tools from Ubuntu's package sources so unrelated mirrors cannot block those installs.
+  The parallel `package-tests` job runs `runtime/package/test.sh`; the `runtime-package` job fetches the kernel
   archives from every pin in `kernel/release-kernel.txt` plus the SHA-256-pinned guest plug-ins defined in
   `.github/release-guest-pin.txt`, builds the Android GPU components [as described here](building.md#native-runtime-build-ikernel-and-phone-ikernel),
   packages with `IKERNEL_DIR="$PWD/out/ikernel" oneios-tool build package --with-ikernel <version>`, verifies `drm2kgsl`,
@@ -690,6 +691,8 @@ The Reims job restores compiled Cargo inputs for its macOS `oneios-tool` builder
   Both also check every native file in `scripts/release/ikernel-members.txt` against the manifest size and SHA-256.
   The local release script checks the same member list after extraction, including the empty wire marker.
   A new release is uploaded as a draft, then published after remote asset digests have been checked.
+  The `runtime` verdict still requires both jobs. A workflow edit can change their cache keys, so a cold build is
+  not a speed comparison if no compatible fallback is available.
   Dispatch with `publish=false` to verify a versioned build without creating a tag or release.
   If `docs/changelogs/v<VERSION>.md` exists, its contents are used in the release notes.
 - **apk** and **apk-macos** run when `app/`, APK CI scripts or the release workflow change, or for an APK release.
