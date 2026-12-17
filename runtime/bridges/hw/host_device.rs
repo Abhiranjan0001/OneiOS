@@ -845,7 +845,7 @@ static TABLE: [HostDevice; 22] = [
             "panel-fallback=1440x3120@120",
         ],
         env: NONE,
-        takeover: false,
+        takeover: true,
     },
 ];
 
