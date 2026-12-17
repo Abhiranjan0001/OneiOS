@@ -626,11 +626,13 @@ plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files,
        ├── reims        xcode-27       signed arm64e guest for the runtime job
        ├── runtime      ubuntu-24.04   runtime/package/test.sh, oneios-tool build package, drm2kgsl/elf/members/phone-tool checks
        ├── apk          ubuntu-24.04   the OneOS app (submodule app/) and its checks (skipped unless app/ changed or release)
-       ├── apk-macos    xcode-27       ./gradlew test of the same app on a Mac (skipped unless app/ changed or release)
+       ├── apk-script-tests ubuntu-24.04 all StageScriptTest and OneiosScriptTest cases across ten lanes
+       ├── apk-macos    xcode-27       optional manual compatibility tests
        └─────────────── release        needs checks, host-tests, runtime and apk; a tag or a dispatch only
 ```
 
-`checks`, `host-test-shards`, `reims`, `apk`, and `apk-macos` can start in parallel after `plan` (subject to path filtering).
+`checks`, `host-test-shards`, `reims`, `apk-build`, and `apk-script-tests` can start in parallel after `plan`.
+The `apk` verdict requires both the verified build and every shell-test shard.
 `runtime` requires either a successful `reims` job or verified guest files from the main cache. APK-only and docs-only runs skip both.
 The Reims Mac job restores compiled Cargo inputs for its `oneios-tool` builder. On a runtime CI push to `main`,
 an exact hit can also reuse the signed Reims bundle and guest helpers from a previous main run.
@@ -644,15 +646,15 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
 
 | Trigger | Builds | Releases |
 |---|---|---|
-| a pull request, a push to `main` | `checks` always; `host-tests` + `runtime` when non-app/non-doc paths change; `apk` + `apk-macos` only when `app/` (or APK CI scripts) change; docs-only changes run `checks` only | nothing (the runtime package and APK are Actions artifacts) |
+| a pull request, a push to `main` | `checks` always; `host-tests` + `runtime` when non-app/non-doc paths change; `apk` and its Linux jobs only when `app/` (or APK CI scripts) change; docs-only changes run `checks` only | nothing (the runtime package and APK are Actions artifacts) |
 | a tag `vN.N.N` or `vN.N.N-suffix` on `main` | all build jobs (skipped if `release.sh` already published that tag) | the runtime and the APK on the release of the tag |
-| a dispatch on `main` (Actions, "build and release", Run workflow; inputs `version` and `both` / `runtime only` / `apk only`) | `checks` plus runtime (`host-tests` + `runtime`) and/or `apk` (+ `apk-macos`) as selected | the release `v<version>`, its tag made at the dispatched commit when missing |
+| a dispatch on `main` (Actions, "build and release", Run workflow; inputs `version` and `both` / `runtime only` / `apk only`) | `checks` plus runtime (`host-tests` + `runtime`) and/or `apk` as selected (optionally run `apk-macos`) | the release `v<version>`, its tag made at the dispatched commit when missing |
 | a dispatch of `metal-plugin` (Actions; input `target`, default `iPhone18,2 24B156`) | the selected Metal plug-in on `xcode-27` | no release; a separate Actions artifact |
 
 - **plan**: decides whether the run releases, the version (`0.0.0-ci` when not), what it builds, and `refs_key` (the
   pinned `virglrenderer` + `XnuPrelink` commits for reference caching). For a pull request or a branch push, it
   path-filters both directions: docs-only (`docs/` and top-level `*.md`) skips both runtime and APK; runtime/kernel/tools
-  changes skip `apk` and `apk-macos`; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be
+  changes skip APK jobs; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be
   `N.N.N[-suffix]` and its commit on `main`. A tag whose GitHub release already exists (published from a build machine by
   `scripts/release/release.sh`, "Releasing from a build machine" below) skips the redundant duplicate tag build.
 - **checks**: lightweight ~20s gate on every run: `app/` must be an empty submodule folder; no firmware and no Python in
@@ -703,7 +705,7 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   not a speed comparison if no compatible fallback is available.
   Dispatch with `publish=false` to verify a versioned build without creating a tag or release.
   If `docs/changelogs/v<VERSION>.md` exists, its contents are used in the release notes.
-- **apk** and **apk-macos** run when `app/`, APK CI scripts or the release workflow change, or for an APK release.
+- The **Linux APK jobs** run when `app/`, APK CI scripts or the release workflow change, or for an APK release.
   Ubuntu uses the runner's Android SDK platform 37 and build-tools 37.0.0, installing missing components with
   `sdkmanager`. This avoids extracting a cache over directories owned by the runner image. Both jobs install
   `.github/scripts/gradle-central.gradle` in Gradle's `init.d` before building the guest. For the guest and host,
@@ -741,17 +743,14 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   on the phone (`53abb04`). Tested on the Linux PC: `./gradlew test` 679 tests, 0 failures, 75 skipped (the shell-script
   suites, which need dash, busybox or mksh, and one test gated on a real tool) and `assembleFullDebug`; not run on the
   phone.
-- **apk-macos**: the same checkout, token, JDK, SDK and guest app on `xcode-27`, then `./gradlew --continue test`
-  with Homebrew's folders taken off `PATH`, so that core:root's script tests use the harness's stand-ins over
-  macOS's own `stat`, `shasum`, `perl` and `awk` (a Mac without coreutils). GNU `timeout` is invoked by its absolute
-  Homebrew path, not added to the test `PATH`. Every test's start and end is in the log
-  (`--init-script .github/scripts/gradle-test-events.gradle`, failures with their whole exception); the last `STARTED`
-  event identifies a test that stalls. GNU `timeout` sends TERM to the Gradle process group after 50 minutes and KILL
-  after a 30-second grace period; the step limit is 55 minutes within the 60-minute job. This bounded process-group
-  timeout replaces the old watchdog, whose unbounded `jstack`/Gradle-stop diagnostics could themselves stall. On a
-  failure the job summary lists the failed tests; the reports and results are the artifact `oneos-tests-macos`.
-  Not a gate of the release. The macOS results are in
-  "macOS: the fork's unit tests" below.
+- **apk-script-tests**: the planner resolves one exact OneOS commit for all APK jobs. Ten Linux jobs run the
+  two slow root-script test classes; each checks Gradle's results for exactly its assigned tests, failing
+  on missing, repeated, failed or unexpectedly skipped cases. The same three fixture-gated integrations may
+  skip when their real tool or firmware profile is absent. The main Linux APK build still runs every other unit test,
+  builds and verifies the APK, and publishes only if the combined APK verdict passes.
+- **apk-macos**: select `macos_apk_tests` when manually dispatching an APK build to investigate host
+  compatibility. It is not part of normal PR/push CI and does not change the Reims Mac build.
+
 - **release**: needs runtime and apk (each a success, or skipped because the dispatch asked for the other only).
   Checks the commit is on `main` and that the tag, when it exists, is at the built commit (a tag is never moved);
   downloads the artifacts, checks their `.sha256` (the runtime's and the phone tool's; and that the APK is the file

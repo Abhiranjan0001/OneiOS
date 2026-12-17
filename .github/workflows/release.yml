@@ -8,11 +8,12 @@
 #          ├── runtime-package (Ubuntu + Reims)  builds and verifies the runtime package
 #          ├── runtime                           requires both package-tests and runtime-package
 #          ├── apk          (ubuntu-24.04)       app/ at the head of the fork's branch (skipped unless app/ changed or release)
-#          ├── apk-macos    (xcode-27)           ./gradlew test on macOS (skipped unless app/ changed or release)
+#          ├── apk-script-tests (Ubuntu)       parallel OneOS shell tests; joined with apk-build by apk
+#          ├── apk-macos    (xcode-27)           optional manual macOS compatibility tests
 #          └──────────────── release             needs checks, host-tests, runtime and apk; a tag v* or a dispatch only
 #
-# Triggers: a pull request or a push to main path-filters runtime/host-tests vs apk/apk-macos (docs-only runs checks
-# only; runtime-only skips apk/apk-macos; app/-only skips runtime/host-tests). A tag vN.N.N[-suffix] on main builds
+# Triggers: a pull request or a push to main path-filters runtime/host-tests vs APK jobs (docs-only runs checks
+# only; runtime-only skips APK jobs; app/-only skips runtime/host-tests). A tag vN.N.N[-suffix] on main builds
 # both and releases both (skipped if release.sh already published that tag). A dispatch (Actions, "build and release",
 # Run workflow) on main takes a version and "both", "runtime only" or "apk only"; uncheck publish for a dry run.
 # The runtime and host-tests jobs never check out app/: the fork's tree cannot reach the package. Nothing of Apple's,
@@ -36,6 +37,10 @@ on:
         type: choice
         options: [both, runtime only, apk only]
         default: both
+      macos_apk_tests:
+        description: Also run OneOS unit tests on macOS (diagnostic only)
+        type: boolean
+        default: false
       publish:
         description: Publish the tested artifacts (uncheck to build without creating a release)
         required: true
@@ -57,6 +62,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       runtime: ${{ steps.plan.outputs.runtime }}
       apk: ${{ steps.plan.outputs.apk }}
+      app_commit: ${{ steps.plan.outputs.app_commit }}
       refs_key: ${{ steps.plan.outputs.refs_key }}
       guest_cache_key: ${{ steps.plan.outputs.guest_cache_key }}
       guest_toolchain: ${{ steps.plan.outputs.guest_toolchain }}
@@ -99,7 +105,7 @@ jobs:
           fi
           # Path-filter PRs and branch pushes (never tags, never dispatches):
           # - docs/ and top-level *.md alone skip both runtime and apk (fast checks still run);
-          # - runtime/kernel/tools changes skip apk/apk-macos;
+          # - runtime/kernel/tools changes skip APK jobs;
           # - app/ submodule (and APK script) changes skip runtime/host-tests.
           if [ "$release" = false ] && { [ "$EVENT" = pull_request ] || { [ "$EVENT" = push ] && [[ $REF != refs/tags/* ]]; }; }; then
             base= head= range=..
@@ -117,7 +123,7 @@ jobs:
               runtime_changed=false apk_changed=false
               while IFS= read -r path; do
                 case "$path" in
-                  app|.github/scripts/check-apk.sh|.github/scripts/gradle-*.gradle|.github/scripts/packages-token.sh)
+                  app|.github/scripts/check-apk.sh|.github/scripts/gradle-*.gradle|.github/scripts/apk-script-shards.mjs|.github/scripts/packages-token.sh)
                     apk_changed=true ;;
                   .github/workflows/release.yml)
                     runtime_changed=true; apk_changed=true ;;
@@ -131,6 +137,14 @@ jobs:
               apk=$apk_changed
               echo "path filter: runtime=$runtime apk=$apk"
             fi
+          fi
+          if [ "$apk" = true ]; then
+            url=$(git config -f .gitmodules submodule.app.url)
+            branch=$(git config -f .gitmodules submodule.app.branch)
+            ref=$(git ls-remote --exit-code "$url" "refs/heads/$branch")
+            commit=$(cut -f1 <<< "$ref")
+            [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Could not resolve the OneOS branch"; exit 1; }
+            printf 'app_commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
           fi
           refs_key=$(awk '$1=="virglrenderer" || $1=="XnuPrelink" || $1=="XnuPrelink-kb-fixtures" {print $1 "-" substr($3,1,12)}' scripts/setup/get-references.sh | paste -sd- -)
           # Never reuse signed guest files for releases or PRs.
@@ -728,7 +742,7 @@ jobs:
           printf 'package tests: %s; runtime package: %s\n' "$PACKAGE_TEST_RESULT" "$RUNTIME_PACKAGE_RESULT"
           [ "$PACKAGE_TEST_RESULT" = success ] && [ "$RUNTIME_PACKAGE_RESULT" = success ]
 
-  apk:
+  apk-build:
     needs: plan
     if: needs.plan.outputs.apk == 'true'
     runs-on: ubuntu-24.04
@@ -747,16 +761,20 @@ jobs:
       signed_with: ${{ steps.apk.outputs.signed_with }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: The fork at the head of its branch (app/)
+      - name: The OneOS commit resolved by the plan (app/)
         id: fork
+        env:
+          APP_COMMIT: ${{ needs.plan.outputs.app_commit }}
         run: |
           set -euo pipefail
           git submodule update --init --remote app
+          if [ "$(git -C app rev-parse HEAD)" != "$APP_COMMIT" ]; then
+            git -C app fetch origin "$APP_COMMIT"
+            git -C app checkout --detach "$APP_COMMIT"
+          fi
+          test "$(git -C app rev-parse HEAD)" = "$APP_COMMIT"
           branch=$(git config -f .gitmodules submodule.app.branch)
-          commit=$(git -C app rev-parse HEAD)
-          pinned=$(git ls-tree HEAD app | awk '{print $3}')
-          echo "app/: $(git config -f .gitmodules submodule.app.url) branch $branch at $commit (recorded in OneiOS: $pinned)"
-          { echo "branch=$branch"; echo "commit=$commit"; } >> "$GITHUB_OUTPUT"
+          printf 'branch=%s\ncommit=%s\n' "$branch" "$APP_COMMIT" >> "$GITHUB_OUTPUT"
       - name: Which token reads tribalfs' packages
         env:
           RUN_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -816,6 +834,7 @@ jobs:
         working-directory: app/app-android
         env:
           ONEIOS_TRACKER_KEY: ${{ secrets.ONEIOS_TRACKER_KEY }}
+          ONEOS_EXCLUDE_SCRIPT_SHARDS: '1'
         run: timeout --signal=TERM --kill-after=30s 35m ./gradlew --parallel --build-cache --max-workers="$(nproc)" --console=plain --init-script "$GITHUB_WORKSPACE/.github/scripts/gradle-test-events.gradle" test assembleFullDebug
       - name: Name the APK, its version
         id: apk
@@ -865,12 +884,111 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # The owner's Mac runs `./gradlew test assembleFullDebug` (oneios-tool cycle app); this proves the `test` half on
-  # macOS. Runs only when apk == 'true' (app/ changed or release). Not a release gate: the release needs checks,
-  # host-tests, runtime and apk.
-  apk-macos:
+  apk-script-tests:
     needs: plan
     if: needs.plan.outputs.apk == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The OneOS commit resolved by the plan (app/)
+        id: fork
+        env:
+          APP_COMMIT: ${{ needs.plan.outputs.app_commit }}
+        run: |
+          set -euo pipefail
+          git submodule update --init --remote app
+          if [ "$(git -C app rev-parse HEAD)" != "$APP_COMMIT" ]; then
+            git -C app fetch origin "$APP_COMMIT"
+            git -C app checkout --detach "$APP_COMMIT"
+          fi
+          test "$(git -C app rev-parse HEAD)" = "$APP_COMMIT"
+          branch=$(git config -f .gitmodules submodule.app.branch)
+          printf 'branch=%s\ncommit=%s\n' "$branch" "$APP_COMMIT" >> "$GITHUB_OUTPUT"
+      - name: Which token reads tribalfs' packages
+        env:
+          RUN_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SECRET_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+          SECRET_USER: ${{ secrets.GH_PACKAGES_USER }}
+        run: .github/scripts/packages-token.sh
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+      # The SDK can already be installed and owned by the runner image. Restoring
+      # a tar cache over it fails to set directory modes and timestamps.
+      - name: Android SDK platform 37
+        run: |
+          if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] || [ ! -d "$ANDROID_HOME/build-tools/37.0.0" ]; then
+            sdkmanager=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -n 1)
+            yes | "$sdkmanager" --licenses > /dev/null || true
+            "$sdkmanager" "platforms;android-37.0" "build-tools;37.0.0"
+          fi
+      - name: Shell test tools
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends mksh
+          if [ ! -x /usr/bin/busybox ] && [ ! -x /bin/busybox ]; then
+            sudo apt-get install -y --no-install-recommends busybox
+          fi
+          command -v dash
+          command -v mksh
+          mkdir -p "$GRADLE_USER_HOME/init.d"
+          cp .github/scripts/gradle-central.gradle "$GRADLE_USER_HOME/init.d/"
+      - name: Run and verify shell-test shard
+        working-directory: app/app-android
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          script="$GITHUB_WORKSPACE/.github/scripts/apk-script-shards.mjs"
+          filters=$(node "$script" list "$SHARD")
+          args=()
+          while IFS= read -r test; do args+=(--tests "$test"); done <<< "$filters"
+          ./gradlew --parallel --build-cache --max-workers="$(nproc)" --console=plain \
+            --init-script "$GITHUB_WORKSPACE/.github/scripts/gradle-test-events.gradle" \
+            :core:root:testDebugUnitTest "${args[@]}"
+          node "$script" verify "$SHARD"
+
+  # Keep the existing APK verdict and release outputs. Any failed, skipped or
+  # cancelled shard makes the verdict fail.
+  apk:
+    needs: [plan, apk-build, apk-script-tests]
+    if: always() && needs.plan.outputs.apk == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      file: ${{ needs.apk-build.outputs.file }}
+      sha256: ${{ needs.apk-build.outputs.sha256 }}
+      version_name: ${{ needs.apk-build.outputs.version_name }}
+      version_code: ${{ needs.apk-build.outputs.version_code }}
+      fork_commit: ${{ needs.apk-build.outputs.fork_commit }}
+      fork_branch: ${{ needs.apk-build.outputs.fork_branch }}
+      packages_token: ${{ needs.apk-build.outputs.packages_token }}
+      signed_with: ${{ needs.apk-build.outputs.signed_with }}
+    steps:
+      - name: APK build and all shell-test shards must pass
+        env:
+          BUILD_RESULT: ${{ needs.apk-build.result }}
+          SCRIPT_RESULT: ${{ needs.apk-script-tests.result }}
+        run: |
+          echo "APK: $BUILD_RESULT; shell tests: $SCRIPT_RESULT"
+          [ "$BUILD_RESULT" = success ] && [ "$SCRIPT_RESULT" = success ]
+
+  # The optional macOS compatibility test is not a release gate.
+  apk-macos:
+    needs: plan
+    if: needs.plan.outputs.apk == 'true' && github.event_name == 'workflow_dispatch' && inputs.macos_apk_tests
     runs-on: xcode-27
     timeout-minutes: 45
     permissions:
@@ -878,11 +996,20 @@ jobs:
       packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: The fork at the head of its branch (app/)
+      - name: The OneOS commit resolved by the plan (app/)
+        id: fork
+        env:
+          APP_COMMIT: ${{ needs.plan.outputs.app_commit }}
         run: |
           set -euo pipefail
           git submodule update --init --remote app
-          echo "app/: branch $(git config -f .gitmodules submodule.app.branch) at $(git -C app rev-parse HEAD)"
+          if [ "$(git -C app rev-parse HEAD)" != "$APP_COMMIT" ]; then
+            git -C app fetch origin "$APP_COMMIT"
+            git -C app checkout --detach "$APP_COMMIT"
+          fi
+          test "$(git -C app rev-parse HEAD)" = "$APP_COMMIT"
+          branch=$(git config -f .gitmodules submodule.app.branch)
+          printf 'branch=%s\ncommit=%s\n' "$branch" "$APP_COMMIT" >> "$GITHUB_OUTPUT"
       - name: Which token reads tribalfs' packages
         env:
           RUN_TOKEN: ${{ secrets.GITHUB_TOKEN }}
