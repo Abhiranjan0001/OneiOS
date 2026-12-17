@@ -2737,8 +2737,9 @@ the guest executable and `--registry FILE` for a replacement guest registry.
 For the [OneOS upgrade](../../docs/building.md#stage-a-native-273-upgrade),
 `update-v54` requires a complete OneiOS companion kit before fetching firmware.
 An older host-assisted kit cannot replace a system that already has the app
-unless the kit supplies the companion. The tool compares copied data before
-registration. `prepare-v54 --check` reports unfinished system and disk
+unless the kit supplies the companion. Before registration the tool verifies the
+copied data and restores verified hard links split by the copy, without linking
+back to the original installation. `prepare-v54 --check` reports unfinished system and disk
 exchanges without modifying them. Normal preparation recovers the original
 pair under the stage lock.
 

@@ -1120,9 +1120,11 @@ so a retry cannot select an old copy of user data.
 updating. OneOS needs a runtime with the signed OneiOS companion. The phone tool
 checks the bundle before downloading and compares the installed executable,
 Info.plist and both icons to the runtime manifest before publishing. It reads
-back both copied Data trees before changing the Home Screen layout. A mismatch
-stops the upgrade with the original system still selected. The verification
-step can take longer for a large photo library.
+back both copied Data trees before changing the Home Screen layout. If Android's
+copy made separate files out of hard links, the tool restores those links within
+the staged copy only, after verifying file contents and metadata. Any other
+mismatch stops the upgrade with the original system still selected. Verification
+can take longer for a large photo library.
 
 After the fresh preflight passes, choose **Switch to iOS 27.3** in the normal
 safety dialog or **Later** to stay in One UI. Check the native version on the
