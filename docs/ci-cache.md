@@ -47,3 +47,16 @@ When comparing warm performance, check both the restored key and the host
 oneios-tool and Android package build durations. A restore alone does not prove
 that Cargo reused every crate; link steps and changed version inputs can still
 require work.
+
+The two Linux package jobs compile their host-only `oneios-tool` without
+link-time optimization in the host build step. The host override does not persist
+to the production package step: shipped Android runtime and phone CLI builds
+still use their normal release profiles. Cargo checks the changed host profile when
+restoring compatible older cache entries. Compare the host compile and the
+whole job elapsed time; release package contents and verification are unchanged.
+
+The fixture suite also disables LTO when building its throwaway `0.0.0-test`
+Android binaries. It still compiles, stages and validates real ARM64 binaries,
+exercises the same refusal checks, and requires byte-for-byte reproducibility.
+The existing production package job still builds and checks the normal
+LTO-enabled release artifacts on every applicable run.

@@ -405,8 +405,11 @@ jobs:
             runtime/target/android-static
           key: ci-package-targets-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-${{ steps.package-cargo.outputs.inputs }}
           restore-keys: ci-package-targets-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-
-      - name: Build the host oneios-tool
-        run: cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+      # This host-side builder is not included in the Android package.
+      - name: Build the host oneios-tool without release LTO
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+        run: time cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
       - name: Pinned references (virglrenderer for drm2kgsl, XnuPrelink for prelink kb)
         # Without virglrenderer xnuhost and gpuctl build 2D-only; without XnuPrelink `build package` cannot stage lib/kb/.
         run: |
@@ -415,6 +418,11 @@ jobs:
           test -f external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c || { echo "virglrenderer checkout has no drm2kgsl"; exit 1; }
           test -d external/XnuPrelink/fixtures || { echo "XnuPrelink checkout has no fixtures"; exit 1; }
       - name: Package tests (Apple-file refusals, reproducibility, manifest and kb staging)
+        env:
+          # This job packages throwaway 0.0.0-test binaries only. The production
+          # runtime-package job still builds and checks its normal LTO artifacts.
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          ONEIOS_TOOL: ${{ github.workspace }}/tools/oneios-tool/target/release/oneios-tool
         run: runtime/package/test.sh
       - name: Save package Cargo targets
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.package-targets.outputs.cache-hit != 'true' }}
@@ -498,8 +506,11 @@ jobs:
             runtime/target/android-static
           key: ci-package-targets-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-${{ steps.package-cargo.outputs.inputs }}
           restore-keys: ci-package-targets-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.package-cargo.outputs.toolchain }}-
-      - name: Build the host oneios-tool
-        run: cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+      # This host-side builder is not included in the Android package.
+      - name: Build the host oneios-tool without release LTO
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+        run: time cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
       - name: Pinned references (virglrenderer for drm2kgsl, XnuPrelink for prelink kb)
         # Without virglrenderer xnuhost and gpuctl build 2D-only; without XnuPrelink `build package` cannot stage lib/kb/.
         run: |
