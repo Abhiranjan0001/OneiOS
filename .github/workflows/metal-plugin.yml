@@ -36,12 +36,29 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Build and verify the signed arm64e Reims guest with Xcode
+      - name: Select Xcode and Rust for the Reims build
         run: |
           set -euo pipefail
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
           rustup toolchain install stable --profile minimal --no-self-update
+          rustup override set stable
+          # The native linker and SDK are inputs to cached host objects too.
+          sdk_build=$(xcrun --sdk iphoneos --show-sdk-build-version)
+          xcode_build=$(xcodebuild -version | awk '/^Build version / { print $3 }')
+          [ -n "$sdk_build" ] && [ -n "$xcode_build" ]
+          echo "REIMS_TOOLCHAIN_KEY=$xcode_build-$sdk_build" >> "$GITHUB_ENV"
+      - name: Reuse compiled Cargo inputs for the Reims builder
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/oneios-tool
+          shared-key: reims-host
+          key: ${{ env.REIMS_TOOLCHAIN_KEY }}
+          cache-workspace-crates: true
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Build and verify the signed arm64e Reims guest with Xcode
+        run: |
+          set -euo pipefail
           cargo +stable build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
           tools/oneios-tool/target/release/oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app
           (

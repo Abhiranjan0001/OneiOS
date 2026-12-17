@@ -632,6 +632,7 @@ plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files,
 
 `checks`, `host-tests`, `reims`, `apk`, and `apk-macos` can start in parallel after `plan` (subject to path filtering).
 `runtime` requires a successful `reims` job. APK-only and docs-only runs skip both.
+The Reims job restores compiled Cargo inputs for its macOS `oneios-tool` builder, keyed by the Rust and Xcode/iPhoneOS toolchains. Only pushes to `main` save this cache. Cargo still checks for changed inputs, and every run builds, signs, verifies and hashes the guest bundle before uploading it.
 
 | Trigger | Builds | Releases |
 |---|---|---|
