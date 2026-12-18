@@ -1,5 +1,34 @@
 # Releases
 
+## v0.1.95
+
+**Update both the OneiOS 0.1.95 runtime and [OneOS 0.5.196](https://github.com/akshaynexus/OneOS/commit/73fcc6b919129ebecfb7d93f13c2b212676c3020) (version code 325)** to use Android takeover on phones that previously blocked it. This release also bundles the Galaxy S25 Gunyah host components and addresses GPU failures reported on the Galaxy Z Fold5 and A55.
+
+### Android takeover and iKernel
+
+OneOS now offers takeover on every phone. On models without a recorded takeover test, the Switch screen asks you to acknowledge a warning before proceeding. This also applies when iKernel selects takeover automatically. **An available switch does not guarantee a successful boot or return to Android.** Older runtimes that report `takeover=no` still block the switch, including on the Fold5. [OneOS #34](https://github.com/akshaynexus/OneOS/pull/34) · [OneiOS #393](https://github.com/akshaynexus/OneiOS/pull/393) · [Fold5 report #390](https://github.com/akshaynexus/OneiOS/issues/390)
+
+### Galaxy S25 and Gunyah
+
+- **Included in the runtime** are the OneiOS Gunyah launcher and session scripts, crosvm, edk2 firmware, GKI 6.6 host modules and hugepage reservation support. OneOS now points to this integrated runtime. Gunyah remains the default engine only on the base Galaxy S25 (`SM-S931*`). [OneiOS #385](https://github.com/akshaynexus/OneiOS/pull/385) · [OneiOS #392](https://github.com/akshaynexus/OneiOS/pull/392) · [OneOS #33](https://github.com/akshaynexus/OneOS/pull/33)
+- **Still required locally** are the iOS guest images, native kernel, loaders, device tree, trust cache and boot disk. The release contains no Apple firmware. Follow the [Gunyah build and staging guide](https://github.com/akshaynexus/OneiOS/blob/v0.1.95/docs/gunyah.md#the-build-in-order) before switching.
+
+### Kernel builds
+
+The runtime packages the checksum-pinned hosted XNU builds for iOS 27.2.1 (24B156) and 27.0.1 (24A446). The hosted pins are the same as 0.1.94. The Gunyah guest kernel source adds storage integration for the guest data disk and is built locally with the guest inputs. [Kernel pins](https://github.com/akshaynexus/OneiOS/blob/v0.1.95/kernel/release-kernel.txt) · [Gunyah kernel changes](https://github.com/akshaynexus/OneiOS/pull/385)
+
+### GPU fixes
+
+- **Galaxy Z Fold5** retries GPU memory mappings when the driver temporarily holds an address range. This targets the allocation failure that could terminate `backboardd`. [Report #389](https://github.com/akshaynexus/OneiOS/issues/389) · [Fix #393](https://github.com/akshaynexus/OneiOS/pull/393)
+- **Galaxy A55** — Fixed a 0.1.94 regression where OneOS’s GPU check aborted with signal 6 before testing the Xclipse 530. [Report #391](https://github.com/akshaynexus/OneiOS/issues/391) · [Fix #393](https://github.com/akshaynexus/OneiOS/pull/393)
+
+### Validation
+
+- **Earlier phone boot** — [Cris’s Galaxy S25 test](https://github.com/akshaynexus/OneiOS/blob/v0.1.95/docs/s25.md) reached the iOS 27.0.1 Home Screen at 120 Hz on an SM-S931B and returned to One UI. Heavy blur and some animations can still stutter.
+- **Host-tested only** — the integrated Gunyah launcher, takeover changes and both GPU fixes. The 0.1.95 release skipped the standalone test lane and Gradle unit tests. This release has not been phone-booted. Gunyah remains unverified on the S25 Ultra and other models.
+
+[All OneiOS changes](https://github.com/akshaynexus/OneiOS/compare/v0.1.94...v0.1.95) · [All OneOS changes](https://github.com/akshaynexus/OneOS/compare/a22cd1d6...73fcc6b9)
+
 ## v0.1.94
 
 **OneiOS runtime 0.1.94** pairs with **OneOS 0.5.194** (Android version code 323). Update both to get the new upgrade checks and engine selection. [OneOS source](https://github.com/akshaynexus/OneOS/commit/a22cd1d6042166e85be2ac45a24e4f0bc57e6a10)
