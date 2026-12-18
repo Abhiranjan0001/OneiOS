@@ -169,12 +169,25 @@ impl PanelPower {
 /// FUTEX_WAIT compares the mode, so even a wake racing the syscall is observed.
 pub fn pace_idle_poster() {
     // SAFETY: shared state is initialized before fork, and these fields are atomic.
-    let power = unsafe { &(*shared_ptr()).power_mode };
+    let shared = unsafe { &*shared_ptr() };
+    let power = &shared.power_mode;
+    let now = monotonic_ms();
     if power.get() != DISPLAY_POWER_ON {
-        if let Some(mode) = power.poster_wait_mode(monotonic_ms()) {
+        if let Some(mode) = power.poster_wait_mode(now) {
             shm::wait(&power.mode, mode, 100_000_000, None);
         }
+        return;
     }
+    let last = shared.compositor_active_ms.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) <= 100 {
+        shm::wait(&power.mode, u32::from(DISPLAY_POWER_ON), 24_000_000, None);
+    }
+}
+
+/// Records that the compositor (`backboardd`) recently queued a swap while the display is on.
+pub fn note_compositor_active() {
+    // SAFETY: shared state is initialized before fork, and this field is atomic.
+    unsafe { &*shared_ptr() }.compositor_active_ms.store(monotonic_ms(), Ordering::Relaxed);
 }
 
 #[repr(C)]
@@ -207,6 +220,7 @@ struct Shared {
     als_millilux: u32,
     als_clear: u32,
     als_ir: u32,
+    compositor_active_ms: AtomicU64,
 }
 
 impl Shared {
@@ -243,6 +257,7 @@ impl Shared {
             als_millilux: 0,
             als_clear: 0,
             als_ir: 0,
+            compositor_active_ms: AtomicU64::new(0),
         }
     }
 

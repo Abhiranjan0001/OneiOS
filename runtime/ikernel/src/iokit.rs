@@ -3984,6 +3984,9 @@ fn swap_end(mut swap: Swap) {
         show_swap(&mut swap, false, false);
         return;
     }
+    if program_name() == b"backboardd\0" {
+        crate::brightness::note_compositor_active();
+    }
     let mut hold = swaps_lock();
     let n = &mut hold.note;
     if n.arrival_ns != 0 {
