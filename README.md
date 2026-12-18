@@ -1,5 +1,10 @@
 # OneiOS
 
+> [!WARNING]
+> **Known limitation: Apple ID sign-in and FairPlay do not work.**
+> Only basic App Store browsing while signed out works. Apple ID sign-in and verification, App Store downloads and purchases, and FairPlay-protected content are not supported.
+> **Please don't open issues for these known limitations.** Report unrelated bugs separately.
+
 [![Join the OneiOS Discord](https://img.shields.io/badge/Discord-Join%20community-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/wpWrNSDP7v)
 [![CI status on main](https://img.shields.io/github/actions/workflow/status/akshaynexus/OneiOS/release.yml?branch=main&event=push&label=CI&style=flat-square&logo=githubactions&logoColor=white)](https://github.com/akshaynexus/OneiOS/actions/workflows/release.yml?query=branch%3Amain+event%3Apush)
 [![Latest release](https://img.shields.io/github/v/release/akshaynexus/OneiOS?label=Release&style=flat-square&logo=github&color=007AFF)](https://github.com/akshaynexus/OneiOS/releases/latest)
