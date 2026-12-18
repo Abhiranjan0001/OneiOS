@@ -700,6 +700,8 @@ records the interface index, UP bit, address, netmask and MTU. It leaves an
 existing matching address in place and refuses to overwrite a different or
 dormant Android address. The worker adds the bearer address, main-table
 default route and IPv4 rule at priority 30500 with exclusive netlink requests.
+When `uplink.state` already names a Wi-Fi primary, the rule matches only
+traffic bound to `rmnet_data7`. Other traffic keeps Android's Wi-Fi route.
 Only acknowledged creations are removed. A matching pre-existing rule or
 route stays in place. Cleanup checks the link identity and preserves later
 address or MTU changes.
