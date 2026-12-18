@@ -1,0 +1,58 @@
+# OneiOS build profile: iPadOS 27.3 (24C69) for iPad17,3 (iPad Pro 13-inch M5, J820AP, T8142).
+#
+# IPSW metadata fetched on 2026-12-18 from https://api.ipsw.me/v4/device/iPad17,3?type=ipsw (signed: true).
+# Member entries (sizes, CRC-32s, BuildManifest sha384/digests) are NOT pinned yet — no IPSW has been downloaded.
+# Pin them via HTTP Range reads (no full 12 GB download) with:
+#   oneios-tool image check-ipsw profiles/ipados-27.3-iPad17,3.toml
+# Format of this file: docs/image-format.md, "Profile".
+schema = 1
+
+[os]
+name = "ipados-27.3-24C69-iPad17,3"
+family = "iPadOS"
+version = "27.3"
+build = "24C69"
+device = "iPad17,3"
+board = "j820ap"
+platform = "t8142"
+chip_id = 0x8142
+board_id = 0x0C
+arch = "arm64e"
+
+[ipsw]
+url = "https://updates.cdn-apple.com/2026FallFCS/7013b3fc-0abe-4048-b4be-ff9fa0b29a6f/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.3_24C69_Restore.ipsw"
+size = 12086780272
+sha256 = "78495ab0a7c66f19f71caf95d462f6c6dca87fb1158feab85f128a68994b6bc6"
+metadata = "https://api.ipsw.me/v4/device/iPad17,3?type=ipsw"
+variant = "Customer Erase Install (IPSW)"
+need_gib = 32
+
+# --- the image set (out/image/ipados-24C69/) ----------------------------------------------------------------
+
+[image]
+format = 1
+id = "ipados-27.3-24C69-iPad17-3"
+stage = "/data/local/tmp/oneios/image"
+archive = "OneiOS_iPadOS27.3_24C69_iPad17-3.tar.zst"
+chunk = 1048576
+seed = "data.seed"
+kernel = "kernel.kc"
+
+[image.files]
+os = "os.img"
+systemos = "systemos.img"
+app = "app.img"
+trust-static = "trust/static.trustcache"
+trust-system = "trust/system.trustcache"
+trust-app = "trust/app.trustcache"
+roothash-os = "trust/os.root_hash"
+roothash-system = "trust/system.root_hash"
+roothash-app = "trust/app.root_hash"
+
+[data]
+volume_uuid = "A7D3E1C9-4B2F-4E81-9A50-6C8D1F3B2E04"
+volume_name = "Data"
+store_gib = 16
+source = "private/var"
+# release time (2026-12-14T18:20:55Z)
+epoch = 1797272455
