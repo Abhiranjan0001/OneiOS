@@ -151,7 +151,7 @@ first: uncommitted changes are not in the worktree.
 `kernel/build-native-vm.sh --overlay-only` prepares the worktree and stops. CI runs it (`.github/workflows/gunyah.yml`)
 on every change to the overlay, the native-VM build, the Gunyah crate or the switch.
 
-**Gunyah is the default engine only on the Galaxy S25 (`SM-S931*`).** On every other phone the app offers it as an
+**Gunyah is the default engine only on the Galaxy S25 (`SM-S931*`) with a ready guest stage.** On every other phone the app offers it as an
 option marked "not tested on this phone" (OneOS: Settings, engine Gunyah). The S25 Ultra's 1440x3120 panel needs the
 split SDE plane mode and a 1440x3120 simple framebuffer; `runtime/scripts/oneios_gunyah.sh` picks both from
 `ro.product.model`. It is not tested on an S25 Ultra. `GUNYAH_OVERLAY=0` builds the plain native tree for `/dev/kvm`.
@@ -159,9 +159,15 @@ split SDE plane mode and a 1440x3120 simple framebuffer; `runtime/scripts/oneios
 The switch takes `engine=gunyah` (from the app, or `engine=gunyah` in `xnuhost.conf`). It does not start xnuhost: after
 its preflight it starts the runtime's Gunyah session, `runtime/scripts/oneios_gunyah.sh`, the same way as the KernelSU
 boot module does. That session stops One UI, runs crosvm (`lib/gunyah/crosvm`) on `/dev/gunyah` through
-`bin/oneios-gunyah` and owns the return to One UI. The switch refuses `engine=gunyah` when `/dev/gunyah`, the session,
-`bin/oneios-gunyah`, `lib/gunyah/crosvm` or the staged images are missing. xnuhost's `vm-backend` default stays
-`xnuhost`. Section 9 has the whole Galaxy S25 build.
+`bin/oneios-gunyah` and owns the return to One UI. Before stopping One UI, the switch checks `/dev/gunyah` and
+runs the session script's read-only `--check-stage`. It reports missing runtime files separately from missing or
+empty guest files. The guest stage at `/data/local/tmp/oneos-ios` needs `droidvm-disk.img`, `os.img`,
+`systemos.img`, `app.img` and `data.seed`. An absent `data.img` can be created at first launch. An existing invalid
+disk is refused to protect guest data. Section 9 describes the Galaxy S25 build and staging commands.
+
+On a base Galaxy S25, OneOS automatically selects Gunyah once those files are ready. Until then, it uses the
+configured engine. An explicit Gunyah selection shows the missing file and staging command. Installing the runtime
+tarball supplies the host components. To use Gunyah, build and stage its guest files separately.
 
 Prelink the resulting `xnu.macho` into a native VM `kernel.kc` before building the image set (see [building.md](building.md)
 section 3 and [kernel/prelink/README.md](../kernel/prelink/README.md)).

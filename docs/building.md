@@ -2290,6 +2290,9 @@ capture plug-in, built from HEAD in the runtime lane
 (`userland/metal/build.sh`, `userland/camera/build.sh`; `--metal-dir DIR` takes a built one, `--no-metal` leaves them
 out), and the Galaxy A56's GPU plug-ins (`userland/metal-amd`, or `--metal-amd-dir DIR`, `--no-metal-amd`: releases.md); CI's runtime has neither, so a phone-made image with a CI runtime composites on the CPU. It signs the APK with the debug key CI uses, `secrets/oneios-debug.keystore`, which is git-ignored (releases.md,
 "Releasing from a build machine" and "The debug key").
+The release runtime supplies the Gunyah host files. Use the [Gunyah build and staging instructions](gunyah.md#the-build-in-order)
+to put its guest images and boot disk on the phone before switching to Gunyah.
+
 `oneios-tool build package VERSION` builds the phone's `bin/oneios-tool` with `ONEIOS_VERSION=VERSION`: its `serve` hello's
 `tool` is the release's version (up to v0.1.16 every release said the crate's `0.1.0`; issue 75).
 The first release is [`v0.1.0`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.0) (2026-11-10).

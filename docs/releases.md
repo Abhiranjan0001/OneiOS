@@ -1,5 +1,10 @@
 # Releases
 
+## Unreleased
+
+- **Gunyah staging.** Preflight names missing runtime or guest files before One UI stops.
+  [Guest build and staging instructions](gunyah.md#the-build-in-order). Shell syntax checked. No phone boot.
+
 ## v0.1.95
 
 **Update both the OneiOS 0.1.95 runtime and [OneOS 0.5.196](https://github.com/akshaynexus/OneOS/commit/73fcc6b919129ebecfb7d93f13c2b212676c3020) (version code 325)** to use Android takeover on phones that previously blocked it. This release also bundles the Galaxy S25 Gunyah host components and addresses GPU failures reported on the Galaxy Z Fold5 and A55.

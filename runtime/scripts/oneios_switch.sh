@@ -709,12 +709,11 @@ GUNYAH_SESSION="$STAGE/runtime/scripts/oneios_gunyah.sh"
 gunyah_pick() {
     [ -e "$T/dev/gunyah" ] ||
         refuse "engine=gunyah (from $ENGINE_FROM): this phone has no /dev/gunyah (Gunyah is tested only on the Galaxy S25, SM-S931B)"
-    for f in "$GUNYAH_SESSION" "$STAGE/runtime/bin/oneios-gunyah" "$STAGE/runtime/lib/gunyah/crosvm"; do
-        [ -f "$f" ] && [ -x "$f" ] ||
-            refuse "engine=gunyah (from $ENGINE_FROM): the staged runtime ${R_VERSION:-?} has no Gunyah session (no ${f#"$STAGE/"}): build it with oneios-tool build package --with-gunyah"
-    done
-    [ -f "$GUNYAH_STAGE/droidvm-disk.img" ] && [ -f "$GUNYAH_STAGE/os.img" ] ||
-        refuse "engine=gunyah (from $ENGINE_FROM): the Gunyah images are not staged (no $GUNYAH_STAGE/droidvm-disk.img or os.img): stage them with oneios-tool build gunyah stage"
+    [ -f "$GUNYAH_SESSION" ] && [ -x "$GUNYAH_SESSION" ] &&
+        root_only "$STAGE/runtime/scripts" && root_only "$GUNYAH_SESSION" ||
+        refuse "engine=gunyah (from $ENGINE_FROM): the staged runtime ${R_VERSION:-?} has no Gunyah session it can run safely. Install a runtime built with --with-gunyah."
+    gunyah_reason=$(ONEIOS_RUNTIME="$STAGE/runtime" ONEIOS_GUNYAH_STAGE="$GUNYAH_STAGE" +        sh "$GUNYAH_SESSION" --check-stage 2>&1) ||
+        refuse "engine=gunyah (from $ENGINE_FROM): ${gunyah_reason:-could not check the Gunyah stage}"
     case "$(getprop ro.product.model 2>/dev/null)" in
         SM-S931*) echo "Engine: gunyah (from $ENGINE_FROM): the Galaxy S25, the phone it was tested on" ;;
         *)

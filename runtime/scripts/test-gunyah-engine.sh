@@ -44,23 +44,39 @@ if OUTPUT=$(check gunyah); then fail 'no /dev/gunyah passed'; fi
 contains 'PREFLIGHT REFUSED: engine=gunyah (from the app): this phone has no /dev/gunyah'
 : > "$FIXTURE/dev/gunyah"
 
-# /dev/gunyah, but the runtime has no Gunyah session: each of its three files is required.
+# /dev/gunyah, but the runtime has no Gunyah session or the files it needs.
 R="$FIXTURE/data/local/tmp/oneios/runtime"
 mkdir -p "$R/scripts" "$R/bin" "$R/lib/gunyah"
-for f in scripts/oneios_gunyah.sh bin/oneios-gunyah lib/gunyah/crosvm; do
+if OUTPUT=$(check gunyah); then fail 'missing Gunyah session script passed'; fi
+contains 'has no Gunyah session'
+cp "$ROOT/runtime/scripts/oneios_gunyah.sh" "$R/scripts/oneios_gunyah.sh"
+chmod 700 "$R/scripts/oneios_gunyah.sh"
+for f in bin/oneios-gunyah lib/gunyah/crosvm; do
     if OUTPUT=$(check gunyah); then fail "missing $f passed"; fi
-    contains 'has no Gunyah session'
-    contains 'oneios-tool build package --with-gunyah'
+    contains 'Gunyah runtime is incomplete'
+    contains "runtime/$f"
     printf '#!/bin/sh\n' > "$R/$f"
     chmod 700 "$R/$f"
 done
+if OUTPUT=$(check gunyah); then fail 'missing firmware passed'; fi
+contains 'Gunyah runtime is incomplete'
+contains 'edk2-gunyah.fd'
+printf x > "$R/lib/gunyah/edk2-gunyah.fd"
 
-# The runtime is staged, but the images are not.
-if OUTPUT=$(check gunyah); then fail 'missing images passed'; fi
-contains 'the Gunyah images are not staged'
-contains 'oneios-tool build gunyah stage'
-: > "$FIXTURE/data/local/tmp/oneos-ios/droidvm-disk.img"
-: > "$FIXTURE/data/local/tmp/oneos-ios/os.img"
+# Refuse a partial guest stage even after the boot disk and OS image are present.
+G="$FIXTURE/data/local/tmp/oneos-ios"
+for f in droidvm-disk.img os.img systemos.img app.img data.seed; do
+    : > "$G/$f"
+    if OUTPUT=$(check gunyah); then fail "empty $f passed"; fi
+    contains 'Gunyah guest files are not staged'
+    contains "oneos-ios/$f"
+    contains 'oneios-tool build gunyah stage'
+    printf x > "$G/$f"
+done
+: > "$G/data.img"
+if OUTPUT=$(check gunyah); then fail 'empty data.img passed'; fi
+contains 'Gunyah data disk is invalid'
+printf x > "$G/data.img"
 
 # The Galaxy S25: the tested phone, no warning, and the app's takeover toggle does not reach xnuhost's checks.
 OUTPUT=$(check gunyah) || fail 'staged Galaxy S25 was refused'

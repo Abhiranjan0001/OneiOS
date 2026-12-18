@@ -66,6 +66,7 @@ usage: oneios_gunyah.sh [options]
   --return-mode reboot|soft-reboot|fast
   --keep-zram               do not touch zram0
   --restart-ios             restart the iOS VM in place
+  --check-stage             check the runtime and guest files without starting a session
   --install-ksu-module      install the KernelSU boot module from the runtime package, then stop
 EOF
 }
@@ -120,6 +121,29 @@ if [ "${1:-}" = "--install-ksu-module" ]; then
     exit 0
 fi
 
+check_stage() {
+    for f in "$GUNYAH_BIN" "$CROSVM"; do
+        [ -f "$f" ] && [ -x "$f" ] ||
+            { echo "Gunyah runtime is incomplete: missing executable $f. Install a runtime built with --with-gunyah." >&2; return 1; }
+    done
+    [ -f "$FIRMWARE" ] && [ -s "$FIRMWARE" ] ||
+        { echo "Gunyah runtime is incomplete: missing or empty $FIRMWARE. Install a runtime built with --with-gunyah." >&2; return 1; }
+    for name in droidvm-disk.img os.img systemos.img app.img data.seed; do
+        [ -f "$STAGE/$name" ] && [ -s "$STAGE/$name" ] ||
+            { echo "Gunyah guest files are not staged: missing or empty $STAGE/$name. After building the guest, run oneios-tool build gunyah stage. Select Hosted XNU or iKernel to use an existing installation for that engine." >&2; return 1; }
+    done
+    if [ -L "$STAGE/data.img" ] ||
+        { [ -e "$STAGE/data.img" ] && { [ ! -f "$STAGE/data.img" ] || [ ! -s "$STAGE/data.img" ]; }; }; then
+        echo "Gunyah data disk is invalid: $STAGE/data.img. Restore a verified backup before switching." >&2
+        return 1
+    fi
+}
+
+if [ "${1:-}" = "--check-stage" ]; then
+    check_stage
+    exit 0
+fi
+
 RESTART_IOS=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -147,10 +171,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-for f in "${GUNYAH_BIN}" "${CROSVM}"; do
-    [ -x "$f" ] || { echo "oneios_gunyah.sh: ${f} is missing; build the runtime package with --with-gunyah" >&2; exit 1; }
-done
-[ -f "${FIRMWARE}" ] || { echo "oneios_gunyah.sh: ${FIRMWARE} is missing" >&2; exit 1; }
+check_stage
 mkdir -p "${STAGE}/logs"
 ORIG_P0_MAX="$(cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq 2>/dev/null || echo 3532800)"
 ORIG_P6_MAX="$(cat /sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq 2>/dev/null || echo 4473600)"
