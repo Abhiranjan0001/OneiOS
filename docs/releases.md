@@ -1369,7 +1369,7 @@ is there: the Metal bridge's build runs `cargo +1.98.0`, which only rustup's pro
 Options:
 - `--runtime-only` and `--apk-only` are CI's "runtime only" and "apk only"; an APK-only release is not marked
   latest.
-- `--skip-tests` leaves out the tests lane.
+- `--skip-tests` skips the host tests lane and Gradle unit tests. Package contents and APK signing checks still run.
 - By default the runtime lane builds the Metal plug-in on `metal2vulkan-rt` (`METAL_RUNTIME=rt`, the release default
   since v0.1.38; `--metal-rt` is accepted as an explicit no-op). `--metal-legacy` builds the legacy `624bab3` fallback
   instead. A release with the legacy `624bab3` runtime says so in a line of its notes. `runtime.json` names the Metal

@@ -44,7 +44,7 @@
 # then made public, which creates the tag. The tag's own CI run builds and tests again, and its release job leaves a
 # release that exists alone (the plan job's "published from a machine" check), so nothing is uploaded twice.
 # --build-only builds and checks, and publishes nothing. --runtime-only and --apk-only are CI's "runtime only" and
-# "apk only" (an APK-only release is not marked latest). --skip-tests leaves out the tests lane. By default the Metal
+# "apk only" (an APK-only release is not marked latest). --skip-tests skips host tests and APK unit tests. By default the Metal
 # plug-in is built on metal2vulkan-rt (METAL_RUNTIME=rt, userland/metal/rt; release default since v0.1.38, with real
 # XR10/YCbCr conversion in rt 0011/0012); --metal-rt is accepted as an explicit no-op. --metal-legacy selects the old
 # 624bab3 fallback; publishing a legacy 624bab3 release (via --metal-legacy or a 624bab3 --metal-dir) is refused unless
@@ -377,7 +377,8 @@ lane_runtime() {
   done < scripts/release/ikernel-members.txt
   if [ "$GUNYAH" != none ]; then
     for b in bin/oneios-gunyah lib/gunyah/crosvm lib/gunyah/edk2-gunyah.fd lib/gunyah/mods/gunyah-host-share-gki-6.6.ko \
-      lib/gunyah/mods/gh-unmovable-gki-6.6.ko lib/gunyah/mods/udmabuf-gki-6.6.ko; do
+      lib/gunyah/mods/gh-unmovable-gki-6.6.ko lib/gunyah/mods/udmabuf-gki-6.6.ko \
+      lib/gunyah/ksu/gh-hugepage-reserve/gh_hugepage_reserve.ko; do
       [ -s "$d/$b" ] || { echo "missing or empty Gunyah runtime member: $b" >&2; return 1; }
     done
     [ "$("$ONEIOS_TOOL" json get "$d/runtime.json" gunyah_runner)" = bin/oneios-gunyah ] ||
@@ -442,7 +443,9 @@ lane_apk() {
     echo "apk: no tracker key: this APK offers only Copy & open GitHub, no tracker reports or telemetry"
   fi
   local apk_workers=${JOBS:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)}
-  ( cd app/app-android && ONEIOS_TRACKER_KEY="$tracker_key" ./gradlew --no-daemon --max-workers="$apk_workers" test assembleFullDebug \
+  local apk_tasks=(assembleFullDebug)
+  [ "$TESTS" = 0 ] || apk_tasks=(test assembleFullDebug)
+  ( cd app/app-android && ONEIOS_TRACKER_KEY="$tracker_key" ./gradlew --no-daemon --max-workers="$apk_workers" "${apk_tasks[@]}" \
       -Pandroid.injected.signing.store.file="$KEYSTORE" -Pandroid.injected.signing.store.password=android \
       -Pandroid.injected.signing.key.alias=androiddebugkey -Pandroid.injected.signing.key.password=android )
   [ -s "$src" ] || { echo "no $src"; return 1; }
