@@ -1,5 +1,39 @@
 # Releases
 
+## v0.1.94
+
+**OneiOS runtime 0.1.94** pairs with **OneOS 0.5.194** (Android version code 323). Update both to get the new upgrade checks and engine selection. [OneOS source](https://github.com/akshaynexus/OneOS/commit/a22cd1d6042166e85be2ac45a24e4f0bc57e6a10)
+
+> [!IMPORTANT]
+> The App Store supports basic browsing while signed out. Apple ID sign-in and verification, App Store downloads and purchases, and FairPlay-protected playback remain unsupported. [Known limitations](https://github.com/akshaynexus/OneiOS/pull/386)
+
+### Upgrading iOS
+
+- OneOS checks prerequisites before an iKernel upgrade. The runtime checks for enough space to keep a rollback copy **before downloading** and preserves hard links when migrating data. [OneOS #27](https://github.com/akshaynexus/OneOS/pull/27) · [#356](https://github.com/akshaynexus/OneiOS/pull/356) · [#355](https://github.com/akshaynexus/OneiOS/pull/355)
+- Upgrade progress works on older Android shells. If an upgrade fails, you can opt in to a report that distinguishes copying errors from rollback failures. OneOS also flags known Apple ID and FairPlay issues before previewing a report and keeps your draft. [OneOS #28](https://github.com/akshaynexus/OneOS/pull/28) · [OneOS #27](https://github.com/akshaynexus/OneOS/pull/27) · [OneOS #31](https://github.com/akshaynexus/OneOS/pull/31)
+
+### Galaxy devices
+
+- **Galaxy S25 (SM-S931 series)** defaults to Gunyah in OneOS. The S25 Ultra and other models keep their existing defaults. Gunyah requires a separately staged launcher and is marked untested on other phones. [Setup and requirements](https://github.com/akshaynexus/OneiOS/blob/v0.1.94/docs/gunyah.md) · [#382](https://github.com/akshaynexus/OneiOS/pull/382) · [OneOS #32](https://github.com/akshaynexus/OneOS/pull/32)
+- **Galaxy S25 Ultra** keeps Wi-Fi traffic on Wi-Fi when the cellular fallback route is active. [#379](https://github.com/akshaynexus/OneiOS/pull/379)
+- **Galaxy S26 Ultra** recognizes swipes that start just inside the top or bottom edge. Still photos use processed YUV by default. S Pen fixes improve hover exit and preserve the order of side-button events. [#347](https://github.com/akshaynexus/OneiOS/pull/347) · [#352](https://github.com/akshaynexus/OneiOS/pull/352) · [#350](https://github.com/akshaynexus/OneiOS/pull/350)
+- **Galaxy A55 (experimental)** tries Xclipse 530 3D acceleration automatically and falls back to 2D if the plug-in is missing or the self-test fails. The GPU check now runs that test on the A55. [#383](https://github.com/akshaynexus/OneiOS/pull/383)
+
+### Audio, connectivity and reliability
+
+- iKernel takeover can map iOS speaker volume to verified Android media steps. The handoff checks the active route and attempts to restore the original volume on exit. [#353](https://github.com/akshaynexus/OneiOS/pull/353)
+- Bluetooth keeps existing links and scan state if a reset fails. Wi-Fi joins with a password now report WPA2 or WPA3 Personal correctly. [#351](https://github.com/akshaynexus/OneiOS/pull/351) · [#381](https://github.com/akshaynexus/OneiOS/pull/381)
+- iKernel rechecks whether a socket is ready before delivering an event. SAPD kit discovery now handles release lists sent without a content length. [#384](https://github.com/akshaynexus/OneiOS/pull/384) · [#378](https://github.com/akshaynexus/OneiOS/pull/378)
+
+### Build and validation
+- **Release validation.** This build was not booted on the S24 Ultra. The speaker handoff was covered by host mocks and still needs on-device route and restore verification.
+
+- CI runs more Android builds and tests in parallel and verifies reused artifacts before packaging. [#364](https://github.com/akshaynexus/OneiOS/pull/364) · [#368](https://github.com/akshaynexus/OneiOS/pull/368) · [#372](https://github.com/akshaynexus/OneiOS/pull/372)
+- **Earlier phone tests** on the [S26 Ultra](https://github.com/akshaynexus/OneiOS/blob/v0.1.94/docs/s26.md) covered S Pen hover, the original edge gestures and JPEG output from five camera routes. Final edge calibration and telephoto quality still need review. [Cris’s S25 test](https://github.com/akshaynexus/OneiOS/blob/v0.1.94/docs/s25.md) reached the Home Screen at 120 Hz and returned to One UI using the fork’s Gunyah launcher.
+- **Host tests only** for Bluetooth reset handling and the standalone Gunyah binary. The A55’s new graphics default still needs a phone boot. The earlier device results do not validate this exact release.
+
+[Full runtime changelog](https://github.com/akshaynexus/OneiOS/compare/v0.1.93...v0.1.94) · [Full OneOS changelog](https://github.com/akshaynexus/OneOS/compare/fa6445de...a22cd1d6)
+
 ## Unreleased native runtime
 
 - **OneiOS companion.** The [native installer](https://github.com/akshaynexus/OneiOS/commit/eb4ddc12b19e1827ba70172e14ecfc2c634f3e04)
