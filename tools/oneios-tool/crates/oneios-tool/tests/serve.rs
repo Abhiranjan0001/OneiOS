@@ -2586,11 +2586,12 @@ fn make_image_takes_the_apps_request_with_the_released_runtimes_profiles() {
         "{last}"
     );
     assert!(
-        text.contains("holds 6 iOS profiles")
+        text.contains("holds 7 iOS profiles")
             && text.contains("ios-16.5-a56.toml")
             && text.contains("ios-27.2.1-iPhone19-4.toml")
             && text.contains("ipados-27.0.1-iPad17-3.toml")
-            && text.contains("ipados-27.2.1-iPad17-3.toml"),
+            && text.contains("ipados-27.2.1-iPad17-3.toml")
+            && text.contains("ipados-27.3-iPad17-3.toml"),
         "the A56 and iPad17,3 profiles are listed: {last}"
     );
     assert!(!text.contains("host-") && !text.contains("ios-27.0.1-a56"), "only IPSW profiles are named: {last}");
