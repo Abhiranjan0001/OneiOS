@@ -114,6 +114,24 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
     }
 }
 
+/// Known firmware metadata for an explicit `(device, build)` override (e.g. `("iPad17,3", "24C69")`).
+pub fn firmware_for_build(device: &str, build: &str) -> Option<FirmwareSet> {
+    match (device, build) {
+        // Galaxy Tab S9 Wi-Fi guest test target, from profiles/ipados-27.3-iPad17,3.toml (24C69).
+        ("iPad17,3", "24C69") => Some(FirmwareSet {
+            ipsw_size: 12_086_780_272,
+            system_image: "141-81693-101.dmg.aea",
+            system_size: 8_522_825_728,
+            cryptex_image: "141-81604-109.dmg.aea",
+            cryptex_size: 2_483_027_968,
+            device_tree: "DeviceTree.j820ap.im4p",
+            device_tree_size: 65_428,
+        }),
+        (_, "") => firmware_for(device),
+        _ => None,
+    }
+}
+
 impl FirmwareSet {
     /// The ZIP members `install` reads from the firmware's IPSW, device tree first; the
     /// images are read in place, so they must be stored, not compressed.
@@ -229,6 +247,7 @@ pub fn install(args: &[String]) -> Result<()> {
     flags.string("local-ipsw-socket", "", "private Unix socket for IPSW descriptor");
     flags.bool("keep", false, "keep the images afterwards");
     flags.string("device", PHONE_DEVICE, "the device the firmware is for");
+    flags.string("build", "", "optional Apple build override (e.g. 24C69 for iPad17,3)");
     flags.parse(args)?;
 
     let firmware = flags.get_str("firmware");
@@ -238,12 +257,17 @@ pub fn install(args: &[String]) -> Result<()> {
     let socket = flags.get_str("local-ipsw-socket");
     let keep = flags.get_bool("keep");
     let device = flags.get_str("device");
+    let build = flags.get_str("build");
 
     if firmware.is_empty() || root_str.is_empty() || ikernel.is_empty() {
         return Err(Error::Usage);
     }
-    let Some(fw) = firmware_for(&device) else {
-        return Err(errorf!("no firmware known for {device}"));
+    let Some(fw) = firmware_for_build(&device, &build) else {
+        return Err(if build.is_empty() {
+            errorf!("no firmware known for {device}")
+        } else {
+            errorf!("no firmware known for {device} build {build}")
+        });
     };
 
     let firmware_dir = Path::new(&firmware);
@@ -646,6 +670,10 @@ mod tests {
         let j820 = firmware_for("iPad17,3").unwrap();
         assert_eq!(j820.ipsw_size, 11_654_176_243);
         assert_eq!(j820.device_tree, "DeviceTree.j820ap.im4p");
+        let j820_273 = firmware_for_build("iPad17,3", "24C69").unwrap();
+        assert_eq!(j820_273.ipsw_size, 12_086_780_272);
+        assert_eq!(j820_273.system_image, "141-81693-101.dmg.aea");
+        assert!(firmware_for_build("iPad17,3", "24Z99").is_none());
         assert!(firmware_for("Unknown1,1").is_none());
     }
 

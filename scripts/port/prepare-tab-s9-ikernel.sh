@@ -8,7 +8,7 @@ bundle=System/Library/Extensions/reims-graphics.bundle
 fail() { echo "$*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || fail "Run as root in One UI"
 [ "$(getprop ro.product.model)" = SM-X710 ] || fail "Expected SM-X710"
-[ "$#" = 1 ] || fail "Pass --sync, --camera, --restore-camera, --from-app or a local iPad17,3 24A446 IPSW path"
+[ "$#" = 1 ] || [ "$#" = 2 ] || fail "Pass --sync, --camera, --restore-camera, --from-app, --test-27-3 <ipsw>, or a local iPad17,3 24A446 IPSW path"
 [ -x "$R/bin/fwprep" ] && [ -x "$R/bin/ikernel" ] && [ -x "$R/lib/guest/reims-graphics.bundle/reims-graphics" ] || fail "Incomplete iKernel runtime"
 [ -d "$R/lib/guest/TabS9Services.bundle" ] || fail "Missing Tab S9 guest services"
 for proc in ikernel ikernel-gpuhost xnuhost; do
@@ -33,6 +33,37 @@ if [ "$1" = --sync ]; then
     sync_services "$dest"
     exit 0
 fi
+if [ "$1" = --test-27-3 ]; then
+    [ "$#" = 2 ] && [ -f "$2" ] || fail "Pass --test-27-3 <path-to-iPad17,3-27.3-24C69-IPSW>"
+    slot=$S/ikernel-24C69
+    [ ! -e "$slot/root" ] && [ ! -L "$slot/root" ] || fail "An ikernel-24C69/root already exists"
+    [ ! -e "$slot/disks" ] && [ ! -L "$slot/disks" ] || fail "Existing ikernel-24C69/disks, refusing to overwrite it"
+    echo "Checking iPadOS 27.3 (24C69) IPSW..."
+    exec 3< "$2"
+    sum=$(sha256sum < /proc/self/fd/3)
+    [ "${sum%% *}" = 78495ab0a7c66f19f71caf95d462f6c6dca87fb1158feab85f128a68994b6bc6 ] || fail "Wrong or incomplete iPadOS 27.3 IPSW"
+    mkdir -p "$slot"
+    work=$(mktemp -d "$slot/setup.XXXXXX")
+    mkdir "$work/root" "$work/firmware"
+    "$R/bin/fwprep" install -device iPad17,3 -build 24C69 -firmware "$work/firmware" -root "$work/root" -ikernel "$R/bin/ikernel" -local-ipsw <&3
+    mkdir -p "$work/root/System/Library/Extensions"
+    [ ! -e "$work/root/$bundle" ] || fail "Unexpected graphics bundle"
+    cp -R "$R/lib/guest/reims-graphics.bundle" "$work/root/$bundle"
+    chmod 755 "$work/root/$bundle/reims-graphics"
+    sync_services "$work/root"
+    for part in sbin/launchd .system-volume private/var/.data-volume "$bundle/reims-graphics"; do
+        [ -f "$work/root/$part" ] || fail "Missing $part"
+    done
+    [ "$(dd if="$work/disks/disk0s1" bs=1 skip=32 count=4 2>/dev/null)" = NXSB ] || fail "Missing APFS disk header"
+    mv -T "$work/disks" "$slot/disks"
+    if ! mv -T "$work/root" "$slot/root"; then
+        mv -T "$slot/disks" "$work/disks"
+        fail "Could not publish prepared 24C69 root"
+    fi
+    echo "Side-by-side iPadOS 27.3 (24C69) root prepared at $slot/root (24A446 untouched at $dest)"
+    exit 0
+fi
+[ "$#" = 1 ] || fail "Unexpected arguments"
 [ ! -e "$dest" ] && [ ! -L "$dest" ] || fail "An ikernel-root already exists"
 [ ! -e "$S/disks" ] && [ ! -L "$S/disks" ] || fail "Existing disks directory, refusing to overwrite it"
 if [ "$1" = --from-app ]; then
