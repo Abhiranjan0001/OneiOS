@@ -211,10 +211,10 @@ pub fn gpu_host_env_for_settings(
     out
 }
 
-// The eventless swap queue belongs to ikernel. Keep pacing scoped to the S24 Ultra GPU path
+// The eventless swap queue belongs to ikernel. Keep pacing scoped to the supported GPU paths
 // even if the supervisor inherited an override for another session.
-fn swap_pacing_env(env: &mut Vec<String>, settings: &Settings, s24_ultra: bool) {
-    if !s24_ultra || settings.gpu_host().is_none() || settings.gpu_driver().is_none() {
+fn swap_pacing_env(env: &mut Vec<String>, settings: &Settings, supported_panel: bool) {
+    if !supported_panel || settings.gpu_host().is_none() || settings.gpu_driver().is_none() {
         env.retain(|e| !e.starts_with("IKERNEL_SWAP_PACING="));
     } else if settings.was_set("ikernel-swap-pacing") || !env.iter().any(|e| e.starts_with("IKERNEL_SWAP_PACING=")) {
         set_env_var(env, "IKERNEL_SWAP_PACING", if settings.swap_pacing { "1" } else { "0" });
@@ -357,7 +357,7 @@ pub fn main(config: &Config) -> i32 {
     let facts = host_read(&config.host_props, &config.host_root).unwrap_or_default();
     let s25_ultra = onebridges::thermal::is_s25_ultra(&facts);
     let model = facts.model;
-    let layout = PanelLayout::new(&model, panel, s.gpu_host().is_some());
+    let layout = PanelLayout::new(&model, panel, display::drm_scanout_size(), s.gpu_host().is_some());
     let panel = layout.guest;
     if layout.turned() {
         logi!(
@@ -560,13 +560,14 @@ struct PanelLayout {
     guest: Panel,
 }
 impl PanelLayout {
-    fn new(model: &str, scanout: Panel, gpu: bool) -> Self {
-        let guest = if gpu && model == "SM-X710" && (scanout.width, scanout.height) == (2560, 1600) {
-            Panel { width: scanout.height, height: scanout.width, ..scanout }
+    fn new(model: &str, configured: Panel, physical: Option<(u32, u32)>, gpu: bool) -> Self {
+        if gpu && model == "SM-X710" && physical == Some((2560, 1600)) && configured.width > configured.height {
+            let scanout = Panel { width: 2560, height: 1600, ..configured };
+            let guest = Panel { width: configured.height, height: configured.width, ..configured };
+            Self { scanout, guest }
         } else {
-            scanout
-        };
-        Self { scanout, guest }
+            Self { scanout: configured, guest: configured }
+        }
     }
     fn turned(self) -> bool {
         self.guest != self.scanout
@@ -590,7 +591,10 @@ fn run_children(
     let mut gpu_pid: Option<libc::pid_t> = None;
     if let Some(path) = s.gpu_host() {
         let gpu_driver = s.gpu_driver();
-        let argv = gpu_host_argv(path, layout.scanout, gpu_driver);
+        let mut argv = gpu_host_argv(path, layout.scanout, gpu_driver);
+        if s.gpu_trace_draws {
+            argv.insert(1, "--trace-draws".into());
+        }
         let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
             std::path::Path::new(d).is_dir()
         });
@@ -645,7 +649,7 @@ fn run_children(
     let argv = options::argv(s, layout.guest);
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
-    swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra());
+    swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra() || layout.turned());
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
@@ -701,13 +705,19 @@ mod tests {
     #[test]
     fn x710_turns_only_the_guest_frame() {
         let p = Panel { width: 2560, height: 1600, hz: 60 };
-        let l = PanelLayout::new("SM-X710", p, true);
+        let physical = Some((2560, 1600));
+        let l = PanelLayout::new("SM-X710", p, physical, true);
         assert!(l.turned());
         assert_eq!(l.scanout, p);
         assert_eq!(l.guest, Panel { width: 1600, height: 2560, hz: 60 });
-        assert!(!PanelLayout::new("SM-S928B", p, true).turned());
-        assert!(!PanelLayout::new("SM-X710", p, false).turned());
-        assert!(!PanelLayout::new("SM-X710", l.guest, true).turned());
+        let scaled = Panel { width: 2048, height: 1280, ..p };
+        let l = PanelLayout::new("SM-X710", scaled, physical, true);
+        assert!(l.turned());
+        assert_eq!(l.scanout, p);
+        assert_eq!(l.guest, Panel { width: 1280, height: 2048, hz: 60 });
+        assert!(!PanelLayout::new("SM-S928B", p, physical, true).turned());
+        assert!(!PanelLayout::new("SM-X710", p, physical, false).turned());
+        assert!(!PanelLayout::new("SM-X710", p, None, true).turned());
     }
 
     #[test]

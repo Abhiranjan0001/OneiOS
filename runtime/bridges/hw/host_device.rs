@@ -847,7 +847,6 @@ static TABLE: [HostDevice; 22] = [
             "touch-rotate=270",
             "pen-rotate=270",
             "display-present=window",
-            "display-format=rgba16f",
             "gpu=auto",
             "gpu-level=deadline",
             "gpu-anim-hold-ms=2500",

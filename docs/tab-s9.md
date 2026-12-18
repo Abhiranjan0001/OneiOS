@@ -29,7 +29,7 @@ This target pairs the **Samsung Galaxy Tab S9 Wi-Fi** (`SM-X710`, codename `gts9
 
 ## Current Tab S9 defaults and known limits
 
-- `panel-fallback=2560x1600@60`, `scale=2`, `display-present=window`, and `display-format=rgba16f`. The 60 Hz guest default reduces display work during bring-up. Set `hz=120` in the session configuration to restore 120 Hz. The display helper rotates the landscape guest onto Android's portrait layer space; `touch-rotate=270` and `pen-rotate=270` apply the inverse input mapping.
+- `panel-fallback=2560x1600@60`, `scale=2`, `display-present=window`, and the default display format. The 60 Hz guest default reduces display work during bring-up. Set `hz=120` in the session configuration to restore 120 Hz. The display helper rotates the landscape guest onto Android's portrait layer space; `touch-rotate=270` and `pen-rotate=270` apply the inverse input mapping.
 - Session 8 (d34b477a) reached 2048 MiB guest RAM with 896 MiB reserved for GPU sizing. This estimate is not a cap.
   KGSL reported 1058 MiB held and host MemAvailable reached a low of 1753 MiB. Keep automatic sizing and host headroom.
 - Since session 9 the guest renders 2048x1280 at 60 Hz and scales to the panel, reducing each full RGBA16F frame from 31.25 to
@@ -220,3 +220,11 @@ For a fresh install without local inputs, download the [pinned iPadOS 27.0.1 IPS
     sh /data/local/tmp/oneios/runtime/bin/prepare-tab-s9-ikernel /sdcard/Download/24A446.ipsw
 
 The script checks the SHA-256 and refuses to replace an existing root. Failed installations leave the printed staging directory for inspection. After success select the iKernel engine with DRM display. The native engine uses Reims and Turnip. The hosted Metal add-on only applies to XNU sessions.
+
+### Tab S9 display tuning in 0.99.20
+
+The native runtime uses the configured 2048×1280 size for a 1280×2048 portrait guest and keeps the physical scanout at 2560×1600. That renders 36% fewer guest pixels per frame. Set width=2560 and height=1600 to compare at native resolution. Swap pacing defaults to enabled with the staged GPU driver. Use ikernel-swap-pacing=0 to compare against unpaced submission.
+
+In the 0.99.19 120 Hz capture, BackBoard reported 766–790 ms of GPU work in one-second windows. Mercury reported about 225–231 ms in nearby windows. The StyleEngine::Apply pipeline was refused before drawing in cameracaptured. Its refusal does not explain the BackBoard time. The GPU scheduler gives BackBoard priority while allowing poster work needed by a compositor fence.
+
+Compare hz=60 and hz=120 with the same wallpaper, resolution and Notification Center gesture. Compare SwapEnd gaps, paced swaps, present waits and GPU time by client. Use ikernel-gpu-trace-draws=1 in a separate short session to record command buffer timings and shader names. At 60 Hz a frame is 16.7 ms, so interpret the 12.5 ms counter alongside the raw timings. Run a separate comparison with gpu-level=hold after measuring the refresh-rate baseline.

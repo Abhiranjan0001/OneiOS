@@ -64,7 +64,7 @@ pub struct Settings {
     pub vsync: bool,
     /// ikernel-swap-release=1|0 (1): swap-release pacing in `ikernel` (`0` sets `IKERNEL_SWAP_RELEASE=0`)
     pub swap_release: bool,
-    /// ikernel-swap-pacing=1|0 (1): limit compositor lead on the S24 Ultra with the staged GPU driver.
+    /// ikernel-swap-pacing=1|0 (1): limit compositor lead on the S24 Ultra and Tab S9 with the staged GPU driver.
     pub swap_pacing: bool,
     /// ikernel-home-grid=1|0 (1): consumed by V54 guest preparation before takeover.
     pub home_grid: bool,
@@ -72,6 +72,8 @@ pub struct Settings {
     pub refresh_source: RefreshSource,
     /// ikernel-gpu-deadline-submit=1|0 (1): deadline-paced GPU submission in `ikernel-gpuhost` (`0` sets `IKERNEL_GPU_DEADLINE_SUBMIT=0`)
     pub gpu_deadline_submit: bool,
+    /// ikernel-gpu-trace-draws=1 enables per-command-buffer timing and shader names.
+    pub gpu_trace_draws: bool,
     /// ikernel-scanout-ubwc=1|0 (1): UBWC scanout in `ikernel-gpuhost` (`0` sets `IKERNEL_SCANOUT_UBWC=0`)
     pub scanout_ubwc: bool,
     /// ikernel-hdr=1 enables negotiated BT.2020 scanout on supported DRM connectors.
@@ -103,6 +105,7 @@ const KEYS: &[&str] = &[
     "ikernel-home-grid",
     "ikernel-refresh-source",
     "ikernel-gpu-deadline-submit",
+    "ikernel-gpu-trace-draws",
     "ikernel-scanout-ubwc",
     "ikernel-hdr",
     "ikernel-jailbreak",
@@ -131,6 +134,7 @@ impl Default for Settings {
             home_grid: true,
             refresh_source: RefreshSource::Kms,
             gpu_deadline_submit: true,
+            gpu_trace_draws: false,
             scanout_ubwc: true,
             hdr: false,
             jailbreak: false,
@@ -212,6 +216,7 @@ impl Settings {
                 }
             }
             "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = parse_bool(value)?,
+            "ikernel-gpu-trace-draws" => self.gpu_trace_draws = parse_bool(value)?,
             "ikernel-hdr" => self.hdr = parse_bool(value)?,
             "ikernel-scanout-ubwc" => self.scanout_ubwc = parse_bool(value)?,
             "ikernel-jailbreak" => self.jailbreak = parse_bool(value)?,
@@ -257,6 +262,7 @@ impl Settings {
                 "ikernel-home-grid" => self.home_grid = lower.home_grid,
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
                 "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = lower.gpu_deadline_submit,
+                "ikernel-gpu-trace-draws" => self.gpu_trace_draws = lower.gpu_trace_draws,
                 "ikernel-hdr" => self.hdr = lower.hdr,
                 "ikernel-scanout-ubwc" => self.scanout_ubwc = lower.scanout_ubwc,
                 "ikernel-jailbreak" => self.jailbreak = lower.jailbreak,

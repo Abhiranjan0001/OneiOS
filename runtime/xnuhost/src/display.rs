@@ -5298,6 +5298,12 @@ fn resolve_in_fence_props(raw: RawFd, target: kms::AtomicTarget) -> (Option<u32>
     props
 }
 
+/// Physical scanout size, independent of the dimensions configured for the guest.
+pub(crate) fn drm_scanout_size() -> Option<(u32, u32)> {
+    let drm = lock_drm(DISPLAY.get()?.drm.as_ref()?);
+    (!drm.closed).then_some((drm.w, drm.h))
+}
+
 /// True when the DRM backend is open, active, and supports atomic flips (for zero-copy DMA-BUF scanout).
 pub fn drm_atomic_ready() -> bool {
     let Some(d) = DISPLAY.get() else { return false };
