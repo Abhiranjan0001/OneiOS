@@ -2612,6 +2612,7 @@ fn make_image_takes_the_apps_request_with_the_released_runtimes_profiles() {
         "ios-27.2.1-iPhone19-4.toml",
         "ipados-27.0.1-iPad17-3.toml",
         "ipados-27.2.1-iPad17-3.toml",
+        "ipados-27.3-iPad17-3.toml",
     ] {
         std::fs::remove_file(b.stage(&format!("runtime/lib/profiles/{name}"))).unwrap();
     }
