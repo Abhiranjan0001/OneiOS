@@ -712,7 +712,10 @@ gunyah_pick() {
     [ -f "$GUNYAH_SESSION" ] && [ -x "$GUNYAH_SESSION" ] &&
         root_only "$STAGE/runtime/scripts" && root_only "$GUNYAH_SESSION" ||
         refuse "engine=gunyah (from $ENGINE_FROM): the staged runtime ${R_VERSION:-?} has no Gunyah session it can run safely. Install a runtime built with --with-gunyah."
-    gunyah_reason=$(ONEIOS_RUNTIME="$STAGE/runtime" ONEIOS_GUNYAH_STAGE="$GUNYAH_STAGE" +        sh "$GUNYAH_SESSION" --check-stage 2>&1) ||
+    gunyah_reason=$(
+        export ONEIOS_RUNTIME="$STAGE/runtime" ONEIOS_GUNYAH_STAGE="$GUNYAH_STAGE"
+        sh "$GUNYAH_SESSION" --check-stage 2>&1
+    ) ||
         refuse "engine=gunyah (from $ENGINE_FROM): ${gunyah_reason:-could not check the Gunyah stage}"
     case "$(getprop ro.product.model 2>/dev/null)" in
         SM-S931*) echo "Engine: gunyah (from $ENGINE_FROM): the Galaxy S25, the phone it was tested on" ;;
