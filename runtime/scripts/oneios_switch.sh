@@ -675,9 +675,10 @@ clocks_tops() {
 # --- THE SESSION MODE: hosted (the default) or the Android takeover ------------
 # session-mode= comes from the app (root's switch verb passes ONEIOS_SESSION_MODE when its toggle is on), else from
 # the xnuhost.conf files (the last session-mode= line, as xnuhost reads them: image/xnuhost.conf, then
-# image/overlay/userland/xnuhost.conf, then config/xnuhost.conf), else hosted. takeover is refused, before anything
-# changes, where the phone's row of OneiOS's host table does not allow it (xnuhost --host-info: takeover=yes), where
-# the runtime's xnuhost is too old to say, and where there is no CPU policy for its cap. hosted adds no line and no step.
+# image/overlay/userland/xnuhost.conf, then config/xnuhost.conf), else hosted. takeover runs on every phone: where
+# OneiOS's host table has not tested it (xnuhost --host-info: takeover=untested) the preflight warns. It is refused,
+# before anything changes, where the runtime's xnuhost is too old (no --host-info, or takeover=no), and where there is
+# no CPU policy for its cap. hosted adds no line and no step.
 ENGINE=xnu ENGINE_FROM=default
 engine_pick() {
     if [ -n "${ONEIOS_ENGINE:-}" ]; then
@@ -1040,9 +1041,13 @@ takeover_checks() { # <xnuhost to ask>
     info=$(printf '%s\n' "$info" | grep -m1 '^host-info: ')
     [ $rc = 0 ] && [ -n "$info" ] ||
         refuse "session-mode=takeover (from $SMODE_FROM): the runtime ${R_VERSION:-?}'s xnuhost does not answer --host-info (a runtime from before the Android takeover): get a newer runtime, or switch without the takeover"
+    # takeover=yes: tested on this phone. takeover=untested (2026-12-18): any other phone; it runs, with a warning.
+    # takeover=no: a runtime up to 0.1.94, whose xnuhost refuses session-mode=takeover on this phone.
     case "$info" in
         *" takeover=yes "*) ;;
-        *) refuse "session-mode=takeover (from $SMODE_FROM) is not supported on this phone (${info#host-info: }): switch without the Android takeover" ;;
+        *" takeover=untested "*)
+            echo "Warning: Android takeover is not tested on this phone (${info#host-info: }): it runs, but the touchscreen grab, the service stops and the way back may not work as on the tested phones" ;;
+        *) refuse "session-mode=takeover (from $SMODE_FROM) is not supported on this phone (${info#host-info: }): the runtime ${R_VERSION:-?} is older than the takeover on every phone: get a newer runtime, or switch without the Android takeover" ;;
     esac
     if [ "$ENGINE" = ikernel ]; then
         if [ "$DISPLAY_EXPLICIT" = 1 ] && [ "$DISPLAY_BACK" != drm ]; then

@@ -2181,22 +2181,13 @@ impl Config {
                 "touch-exclusive=1 requires session-mode=takeover, or mode=bench, display=shm, input=1, bridges=0",
             ));
         }
-        // session-mode=takeover (docs/booter.md 2.9d): only in the OneOS session, only where the host table allows it (the
-        // switch asked --host-info before it stopped One UI; this is the same rule, for a command line that did not), and
-        // with input: it turns the native touchscreen's grab on unless touch-exclusive= was given.
+        // session-mode=takeover (docs/booter.md 2.9d): only in the OneOS session and with input: it turns the native
+        // touchscreen's grab on unless touch-exclusive= was given. Every phone may run it. The host table says only where
+        // it was tested (takeover: true); on any other phone (or one with no row) the session logs a warning
+        // (takeover_untested_warning) and goes on.
         if takeover_mode {
             if self.mode != Mode::Takeover {
                 return Err(ConfigError::new("session-mode=takeover needs mode=takeover (the OneOS session)"));
-            }
-            match self.host {
-                Some(h) if h.0.takeover => {}
-                _ => {
-                    return Err(ConfigError::new(format!(
-                        "session-mode=takeover is not supported on this phone ({}): the host table \
-                         (runtime/bridges/hw/host_device.rs) does not allow it; session-mode=hosted is the session as before",
-                        self.host.map_or("no row of the host table", |h| h.0.name)
-                    )))
-                }
             }
             if !self.input {
                 return Err(ConfigError::new("session-mode=takeover needs input=1 (its touchscreen grab)"));
@@ -2957,7 +2948,9 @@ impl Config {
 
     /// --host-info (session::main): the host table's row for this phone, the one line (without its line break) for the
     /// OneOS switch's preflight (oneos/interface.md 4a): "host-info: device=galaxy-s24-ultra takeover=yes (matched by
-    /// ro.product.model=SM-S928B)", or "host-info: device=none takeover=no (unknown phone; read: ...)". It reads what
+    /// ro.product.model=SM-S928B)", or "host-info: device=none takeover=untested (unknown phone; read: ...)". takeover=yes:
+    /// the takeover was tested on this phone; takeover=untested: it may run, not tested (the switch warns). Runtimes
+    /// up to 0.1.94 printed takeover=no there and refused it. It reads what
     /// the finish's host layer reads (the properties, three sysfs and proc files; host-device=, host-props=, host-root=
     /// from the command line or a --config file) and needs no image. Err: a property file that cannot be read (a
     /// host-device= that names no row is refused when it is set).
@@ -2995,11 +2988,11 @@ impl Config {
                 format!(
                     "host-info: device={} takeover={}{}{takeover_display}{profile} ({why})",
                     e.name,
-                    if e.takeover { "yes" } else { "no" },
+                    if e.takeover { "yes" } else { "untested" },
                     if oneui { " clocks-top=oneui" } else { "" }
                 )
             }
-            None => format!("host-info: device=none takeover=no ({why}; read: {})", bhw::host_describe(&facts)),
+            None => format!("host-info: device=none takeover=untested ({why}; read: {})", bhw::host_describe(&facts)),
         })
     }
 
@@ -3048,6 +3041,19 @@ impl Config {
 
     /// The session's line in the opt-in mode only (None in session-mode=hosted: its log has no such line;
     /// docs/booter.md 2.9d).
+    /// session-mode=takeover on a phone whose row of the host table was not tested in it (takeover: false), or a phone
+    /// with no row: the warning line xnuhost logs at its start. None in hosted, and on a tested phone.
+    pub fn takeover_untested_warning(&self) -> Option<String> {
+        if self.session_mode != SessionMode::Takeover || self.host.is_some_and(|h| h.0.takeover) {
+            return None;
+        }
+        Some(format!(
+            "warning: session-mode=takeover is not tested on this phone ({}): it runs, but the touchscreen grab, the \
+             switch's stops and the way back may not work as on the tested phones (runtime/bridges/hw/host_device.rs)",
+            self.host.map_or("no row of the host table", |h| h.0.name)
+        ))
+    }
+
     pub fn takeover_line(&self) -> Option<String> {
         (self.session_mode == SessionMode::Takeover).then(|| {
             // The switch's memory steps, named only when they are not the default (takeover-reclaim=1, keep).
@@ -3059,8 +3065,12 @@ impl Config {
                 memory.push_str(&format!("; takeover-swappiness={n} (vm.swappiness for the session, put back by the return)"));
             }
             format!(
-                "session: Android takeover (session-mode=takeover; {} allows it): the native touchscreen is grabbed for iOS{}; the side keys are read, never grabbed; Android's services stopped by the switch: takeover-stops={}{}; the switch's CPU cap, its stops and the way back are the OneOS fork's",
-                self.host.map_or("?", |h| h.0.name),
+                "session: Android takeover (session-mode=takeover; {}): the native touchscreen is grabbed for iOS{}; the side keys are read, never grabbed; Android's services stopped by the switch: takeover-stops={}{}; the switch's CPU cap, its stops and the way back are the OneOS fork's",
+                match self.host {
+                    Some(h) if h.0.takeover => format!("{} allows it", h.0.name),
+                    Some(h) => format!("{} runs it untested", h.0.name),
+                    None => "no row of the host table: untested".to_owned(),
+                },
                 if self.touch_exclusive { "" } else { " (not: touch-exclusive=0 was given)" },
                 if self.takeover_stops.is_empty() { "default" } else { &self.takeover_stops },
                 memory

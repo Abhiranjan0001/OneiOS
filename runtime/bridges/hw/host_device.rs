@@ -46,9 +46,10 @@ pub struct HostDevice {
     pub config: &'static [&'static str],
     /// environment defaults NAME=VALUE for the bridges (a variable already set wins)
     pub env: &'static [&'static str],
-    /// session-mode=takeover (the opt-in "Android takeover" session, docs/booter.md 2.9d) is allowed on this phone.
-    /// false: xnuhost refuses that mode at its start (exit 2) and `xnuhost --host-info` says takeover=no, which the
-    /// OneOS switch reads before it stops anything. The default session (session-mode=hosted) never reads this.
+    /// session-mode=takeover (the opt-in "Android takeover" session, docs/booter.md 2.9d) was tested on this phone.
+    /// false: the takeover still runs, untested: `xnuhost --host-info` says takeover=untested, the OneOS switch and
+    /// the session log a warning, and the OneOS app warns before the switch. The default session (session-mode=hosted)
+    /// never reads this.
     pub takeover: bool,
 }
 

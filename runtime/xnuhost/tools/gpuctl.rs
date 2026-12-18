@@ -1311,6 +1311,20 @@ fn host_row() -> Option<&'static [&'static str]> {
     onebridges::hw::host_match(&facts).map(|(row, _)| row.config)
 }
 
+/// The arguments of `gpuctl amdgpu` for a whole run on a phone without KGSL: the words after the first one, -v when
+/// the run is verbose, and --heap when the host row asks for it. The OneOS app's GPU check runs gpuctl with no argument
+/// at all, so there may be no words after the first (issue 391: `args[2..]` there ended gpuctl with SIGABRT).
+fn whole_run_amdgpu_args(args: &[String], verbose: bool, heap: bool) -> Vec<String> {
+    let mut rest: Vec<String> = args.get(2..).unwrap_or_default().to_vec();
+    if verbose && !rest.iter().any(|a| a == "-v") {
+        rest.push("-v".to_owned());
+    }
+    if heap {
+        rest.push("--heap".to_owned());
+    }
+    rest
+}
+
 /// `gpuctl amdgpu [NODE] [--heap] [-v]`: the amdgpu self-test xnuhost runs at the start; the exit status.
 fn amdgpu(args: &[String]) -> i32 {
     use xnuhost::gpu3d_amdgpu as amd;
@@ -1397,11 +1411,7 @@ fn main() {
         match no_kgsl(&xnuhost::gpu3d_amdgpu::System, host_row(), heap_node) {
             NoKgsl::Amdgpu { heap, why } => {
                 println!("{KGSL_NODE}: missing (no Adreno GPU); testing the amdgpu render node instead ({why})");
-                let mut rest: Vec<String> = args[2..].to_vec();
-                if heap {
-                    rest.push("--heap".to_owned());
-                }
-                std::process::exit(amdgpu(&rest));
+                std::process::exit(amdgpu(&whole_run_amdgpu_args(&args, VERBOSE.load(Ordering::Relaxed), heap)));
             }
             NoKgsl::Line(line) => {
                 println!("{line}");
@@ -1459,6 +1469,17 @@ mod tests {
         assert!(line.contains("No amdgpu render node either (/dev/dri/renderD128: "), "{line}");
         assert!(line.ends_with("hardware 3D is not available, and 2D still works"), "{line}");
         assert_eq!(line.lines().count(), 1);
+    }
+
+    /// Issue 391: the OneOS app runs `gpuctl` with no argument, so the whole run must not index past argv[0].
+    #[test]
+    fn a_whole_run_with_no_argument_gets_the_amdgpu_arguments() {
+        let words = |w: &[&str]| w.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(whole_run_amdgpu_args(&words(&["gpuctl"]), false, true), words(&["--heap"]));
+        assert_eq!(whole_run_amdgpu_args(&words(&["gpuctl"]), false, false), Vec::<String>::new());
+        assert_eq!(whole_run_amdgpu_args(&[], false, false), Vec::<String>::new());
+        assert_eq!(whole_run_amdgpu_args(&words(&["gpuctl", "-v"]), true, true), words(&["-v", "--heap"]));
+        assert_eq!(whole_run_amdgpu_args(&words(&["gpuctl", "all", "-v"]), true, false), words(&["-v"]));
     }
 
     #[test]

@@ -36,6 +36,21 @@
 
 ## Unreleased native runtime
 
+- **GPU check on the A55.** The OneOS GPU check runs `gpuctl` with no argument. On a phone without KGSL,
+  0.1.94's whole run read the words after the first one with `args[2..]`, which panicked there, so
+  `gpuctl` ended with signal 6 before any GPU work (issue 391). The run now reads them safely and still adds
+  `--heap` on the A55. Host-tested only.
+
+- **GPU maps on the Fold5.** A BO's GPU map now tries again when KGSL answers `ENOMEM` for a range it
+  still holds, as it did for `EEXIST`, with the flush of every context and four short waits
+  ([gpu.md](gpu.md)). This is for the Fold5 report of issue 389 (backboardd ends after GPU page faults
+  and "has no GPU memory"). Host-tested only.
+
+- **Takeover on every phone.** The host table no longer refuses `session-mode=takeover` (and so iKernel) on a
+  phone. `xnuhost --host-info` prints `takeover=untested` for a phone where it was not tested, the switch and
+  the session log a warning, and the switch still refuses the `takeover=no` of a runtime up to 0.1.94. The
+  Galaxy Fold5 report of issue 390 was this refusal. Host-tested only ([booter.md](booter.md) 2.9d).
+
 - **OneiOS companion.** The [native installer](https://github.com/akshaynexus/OneiOS/commit/eb4ddc12b19e1827ba70172e14ecfc2c634f3e04)
   places the signed UIKit app in `/Applications/OneiOS.app`. The local and CI release checks require its
   executable, Info.plist, both icons, the Ultra layout helper and the 27.3

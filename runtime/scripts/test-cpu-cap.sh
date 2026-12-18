@@ -247,8 +247,28 @@ no_drm_default
 printf 'host-info: device=galaxy-s24-ultra takeover=yes (old runtime)\n' > "$FIXTURE/host-info"
 OUTPUT=$(mode_check takeover)
 no_drm_default
+# Takeover on every phone (2026-12-18): an untested row or an unknown phone runs with a warning; a runtime up
+# to 0.1.94 (takeover=no) is still refused, because its xnuhost refuses the session there.
+printf 'host-info: device=galaxy-fold5 takeover=untested ipsw-profile=24B91034 (matched by ro.product.model=SM-F946B)\n' > "$FIXTURE/host-info"
+OUTPUT=$(mode_check takeover)
+contains 'Warning: Android takeover is not tested on this phone (device=galaxy-fold5 takeover=untested'
+contains 'MODE OK takeover'
+printf 'host-info: device=none takeover=untested (unknown phone; read: ro.product.model=SM-A556B)\n' > "$FIXTURE/host-info"
+OUTPUT=$(mode_check takeover)
+contains 'Warning: Android takeover is not tested on this phone (device=none'
+contains 'MODE OK takeover'
+printf 'host-info: device=galaxy-fold5 takeover=no (old runtime)\n' > "$FIXTURE/host-info"
+if OUTPUT=$(mode_check takeover 2>&1); then
+    fail 'takeover=no was not refused'
+fi
+contains 'is older than the takeover on every phone'
+printf 'host-info: device=galaxy-s24-ultra takeover=yes (matched)\n' > "$FIXTURE/host-info"
+OUTPUT=$(mode_check takeover)
+if printf '%s\n' "$OUTPUT" | grep -q 'not tested on this phone'; then
+    fail 'tested phone warned'
+fi
 cleanup
-echo 'takeover preflight test: pass (DRM profile requires matching runtime and card, respects overrides)'
+echo 'takeover preflight test: pass (DRM profile requires matching runtime and card, respects overrides; untested phones warn, old runtimes refused)'
 
 # A hosted image on its own passed the old native check. Exercise the same
 # read-only decision as the app without ever invoking a real phone session.
