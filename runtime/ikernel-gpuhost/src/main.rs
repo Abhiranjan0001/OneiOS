@@ -543,8 +543,23 @@ fn bind_listener(path: &str) -> Result<c_int, i32> {
 }
 
 fn main() {
-    exit_on_sigterm();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let [option, path] = raw_args.as_slice() {
+        if option == "--check-native-adreno-submit" {
+            let result = std::fs::File::open(path).and_then(gpuhost::native_adreno::check_manifest_flex);
+            match result {
+                Ok(shape) => {
+                    println!("Method 21 framing valid ({} buffers, {} accesses)", shape.buffers, shape.accesses)
+                }
+                Err(err) => {
+                    eprintln!("Method 21 validation failed: {err}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
+    }
+    exit_on_sigterm();
     let cli = match parse_args(&raw_args) {
         Ok(c) => c,
         Err(ParseError::Usage) => {

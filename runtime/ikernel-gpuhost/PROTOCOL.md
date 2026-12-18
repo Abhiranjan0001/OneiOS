@@ -208,3 +208,10 @@ ikernel-gpuhost [-v] --scanout SOCKET [--mode WxH] [--scanout-images N] [--scano
 `--display RELAY` (iDroid's Android app link) stays available; `--scanout` and `--display` are exclusive. The
 GPU host's log lines for the link start with `the scanout:`; once a second while frames flow:
 `the scanout: N frames to the panel in T s (P presents asked, R released, D dropped, W waits for release, H held)`.
+## NativeAdreno ABI bring-up
+
+`ikernel-gpuhost --check-native-adreno-submit FILE` validates the raw
+NativeAdreno ABI v2 Method 21 request body against the pinned Adreno740
+header. Supply the body without the IOKit envelope. The command checks the
+header, counts and record lengths without opening a GPU device. Buffer
+ownership, mappings, fences and submission still require a host backend.
