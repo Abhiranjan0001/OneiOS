@@ -176,11 +176,13 @@ Full documentation and keyboard shortcuts: [tools/oneios-gui/README.md](tools/on
 | Area | Current status | Details |
 |---|---|---|
 | **Camera** | Working for still photos on the S24 Ultra, iOS 27.3. All four rear cameras and the front saved JPEGs. Apple RAW development was verified on wide and ultrawide. | [Phone evidence](docs/port-handoff/rear-hal.md) and [remaining checks](docs/camera-todo.md) |
-| **App Store / Apple ID** | FairPlay bridge active & App Store launches; compat shims + activation guard in [PR #140](https://github.com/akshaynexus/OneiOS/pull/140) pending phone test | [docs/userland.md](docs/userland.md) |
+| **App Store, Apple ID, and FairPlay** | Only basic App Store browsing while signed out works. Apple ID (Apple Account) sign-in and verification do not work yet. FairPlay is not fully working; App Store downloads, purchases, and protected content are not supported. | [docs/userland.md](docs/userland.md) |
 | **Audio & Safari video** | Speaker, volume keys, and HEVC encode work; slight audio crackles and Safari YouTube preroll stalls still being tuned | [docs/hardware.md](docs/hardware.md) §6 |
 | **Motion sensors** | Auto-brightness & flashlight work; general motion sensors bridge is still WIP | [docs/hardware.md](docs/hardware.md) §7 |
 | **Galaxy A56 GPU (`AMFI`)** | Boots iOS 16.5 to Lock Screen/SpringBoard; `OneiOSRadeonGL` `AMFI ns25/0xdd` fix tracked in [#98](https://github.com/akshaynexus/OneiOS/issues/98) | [docs/a56.md](docs/a56.md) |
 | **Out of scope** | Face ID, Apple Wallet / Apple Pay, and native cellular calls/SMS are not planned | — |
+
+Apple ID sign-in and verification, App Store downloads and purchases, and FairPlay failures are known limitations. Please do not open issues for them. If you encounter a separate bug, report it on its own without the known Apple ID, App Store, or FairPlay symptoms.
 
 Resolved historical bringup issues and per-release test notes are tracked in [docs/releases.md](docs/releases.md) and [docs/hardware.md](docs/hardware.md).
 
