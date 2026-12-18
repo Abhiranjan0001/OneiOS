@@ -64,8 +64,6 @@ const APPLE_NAMES: [&str; 19] = [
     "*.kext",
     "*.dext",
 ];
-/// Linux kernel modules (e.g. GPL out-of-tree Gunyah host modules) never belong in the MIT runtime package.
-const KERNEL_MODULE_NAMES: [&str; 4] = ["*.ko", "*.ko.gz", "*.ko.xz", "*.ko.zst"];
 /// Optional opt-in Gunyah/crosvm runner binary (emitted as "gunyah_runner" in runtime.json only when staged).
 pub const GUNYAH_RUNNER: &str = "bin/oneios-gunyah";
 /// Thin (both widths, both byte orders) and fat (both widths, both byte orders).
@@ -851,11 +849,6 @@ fn checked(stage: &Path) -> Result<Checked> {
         }
         if let Some(pattern) = APPLE_NAMES.iter().find(|pattern| name_matches(&name, pattern)) {
             return refused(format!("{relative}: the name matches {pattern} (Apple firmware)"));
-        }
-        if let Some(pattern) = KERNEL_MODULE_NAMES.iter().find(|pattern| name_matches(&name, pattern)) {
-            return refused(format!(
-                "{relative}: the name matches {pattern} (Linux kernel module; not permitted in runtime package)"
-            ));
         }
     }
     if native {

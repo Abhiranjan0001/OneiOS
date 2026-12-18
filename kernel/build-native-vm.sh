@@ -166,6 +166,15 @@ prepare_gunyah_tree() {
     echo "build-native-vm: gunyah overlay: applying ${p#"$ROOT"/}"
     patch -d "$tree" -tNp1 --no-backup-if-mismatch -s < "$p" || die "${p#"$ROOT"/} does not apply to $(git -C "$ROOT" rev-parse --short HEAD)"
   done
+  # Cris's 0006 runs his Python storage generator. OneiOS ports it to `oneios-tool kernel gen gunyah-storage`
+  # (oneios-kernel build_gunyah_storage.rs), so the board runs that command. The patch stays as Cris wrote it.
+  sed -i 's#"python3 /repo/ios/scripts/build-droidvm-storage-linux.py \."#"oneios-tool kernel gen gunyah-storage"#' \
+    "$tree/kernel/device/board.toml"
+  grep -q '"oneios-tool kernel gen gunyah-storage"' "$tree/kernel/device/board.toml" \
+    || die "the Gunyah overlay's board.toml has no storage archive line to replace"
+  # The owner's key of the verified root (oneios-tool build gunyah policies) comes from this checkout: the
+  # worktree's out/ is empty.
+  export ONEIOS_GUNYAH_ANCHOR="${ONEIOS_GUNYAH_ANCHOR:-$ROOT/out/gunyah/verified-root/RootAnchor.c}"
   EXTERNAL_DIR=$tree/external "$tree/kernel/fetch.sh"
   for p in $(gunyah_patches unixnu-droidvm '*.patch'); do
     echo "build-native-vm: gunyah overlay: applying ${p#"$ROOT"/} to external/UniXNU-droidvm"

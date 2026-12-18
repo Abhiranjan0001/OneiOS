@@ -35,6 +35,17 @@ fn main() {
 }
 
 fn run_cli(argv: &[String]) -> i32 {
+    // The Galaxy S25 session's helpers (runtime/scripts/oneios_gunyah.sh starts them beside crosvm).
+    let rest = || argv.iter().skip(2).cloned().collect::<Vec<_>>();
+    match argv.get(1).map(String::as_str) {
+        Some("hw-bridge") => return oneios_gunyah::hw_bridge::run(rest()),
+        Some("wifi-bridge") => return oneios_gunyah::wifi_bridge::run(rest()),
+        Some("kms-sentinel") => return oneios_gunyah::kms_sentinel::run(rest()),
+        Some("launch") => return oneios_gunyah::s25::run_launch(rest()),
+        Some("profile") => return oneios_gunyah::s25::run_profile(rest()),
+        Some("input-config") => return input_config(argv.get(2).map(String::as_str)),
+        _ => {}
+    }
     let cmd = match parse_cli(argv, |k| std::env::var(k).ok()) {
         Ok(c) => c,
         Err(e) => {
@@ -139,4 +150,20 @@ fn run_cli(argv: &[String]) -> i32 {
             }
         }
     }
+}
+
+/// `oneios-gunyah input-config DIR`: writes crosvm's input descriptions of the side keys and motion sensors into DIR.
+fn input_config(dir: Option<&str>) -> i32 {
+    let Some(dir) = dir else {
+        eprintln!("usage: oneios-gunyah input-config DIR");
+        return EXIT_REFUSED;
+    };
+    for (name, text) in oneios_gunyah::INPUT_CONFIGS {
+        let path = Path::new(dir).join(name);
+        if let Err(e) = session::write_atomic(&path, text.as_bytes()) {
+            eprintln!("oneios-gunyah: {}: {e}", path.display());
+            return EXIT_ERROR;
+        }
+    }
+    EXIT_OK
 }

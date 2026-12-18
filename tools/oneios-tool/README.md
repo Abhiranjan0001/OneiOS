@@ -214,6 +214,29 @@ source archive, with a separate extraction for each target. Supply a local archi
 `out/unicorn-src`. iOS patches `DIR/unicorn-2.1.4` and macOS uses `DIR/macos/unicorn-2.1.4` unchanged.
 See [the SAPD build](../../docs/sapd.md#the-build) for the complete kit.
 
+## build gunyah: the Galaxy S25 Gunyah runtime's host side (2026-12-18)
+
+`oneios-tool build gunyah [--build BUILD] [--images DIR] [--kernel-kc FILE] [--addon FILE] [--serial SERIAL]
+[--data-gb N] [--force] COMPONENT...` builds what the Gunyah runtime needs beside the runtime package. It is Cris's
+(crisazas) build scripts, ported to Rust (Apache-2.0, `src/build_gunyah/`). Each pinned project is fetched into
+`out/gunyah/src` at its commit, with the patches of `runtime/gunyah/patches/` applied, and built with its own tools.
+
+| Component | Output | Needs |
+|---|---|---|
+| `crosvm` | `out/gunyah/host/crosvm` | the NDK, Rust 1.85.1, meson, libclang |
+| `edk2` | `out/gunyah/host/edk2-gunyah.fd` | gcc-aarch64-linux-gnu, nasm, iasl, uuid-dev |
+| `host-mods` | `out/gunyah/host/mods/*.ko` | Docker (the pinned DDK image) |
+| `hugepage` | `out/gunyah/host/ksu/gh-hugepage-reserve` | Docker |
+| `loaders` | `out/gunyah/efi/UniXNU.efi`, `DarwinBoot.efi` | Clang, `external/Droid-VM-UniXNU` |
+| `policies` | `out/gunyah/verified-root/` (owner key, `RootAnchor.c`, `root-policies.bin`) | openssl, the image set |
+| `adt` | `out/gunyah/efi/kernel.kc.adt`, `kernel.kc.trustcache` | `external/UniXNU-droidvm`, the kernel inputs |
+| `disk` | `out/gunyah/droidvm-disk.img` | dosfstools, mtools, the prelinked kernel |
+| `stage` | the images and the disk in `/data/local/tmp/oneos-ios` on the phone | adb, root |
+
+`host` is `crosvm edk2 host-mods hugepage`. `all` is `host loaders policies adt disk`. `stage` runs only when named.
+`build package --with-gunyah` puts `out/gunyah/host` in the package's `lib/gunyah`. docs/gunyah.md section 9 gives the
+order of the whole build. Exit status: 0; 1 for a failed component (`build gunyah: WHY`); 2 for a wrong command line.
+
 ## build kit: the SAPD kit release archive (2026-12-10)
 
 `oneios-tool build kit VERSION [--out DIR] [--work DIR] [--sapd DIR] [--helpers DIR] [--jobs N]` builds, checks and

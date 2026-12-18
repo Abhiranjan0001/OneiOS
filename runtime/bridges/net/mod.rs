@@ -5,6 +5,8 @@
 pub mod kind; // what a guest frame is, for the bridge's `net: 60 s:` counters
 #[allow(clippy::module_inception)] // one C file, one module: net/net.c
 pub mod net;
+/// The TAP netdev of the Gunyah session's Wi-Fi bridge (Apache-2.0, from Cris's OneOS ios/net).
+pub mod tap;
 
 pub use net::{dhcp_reply, on_minute, set_dns_gateway, Net, NetBackend, NetConfig, NetOpen, RxFn, FRAME_MAX};
 

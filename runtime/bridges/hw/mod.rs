@@ -8,6 +8,7 @@ pub mod gunyah; // read-only Gunyah / crosvm hypervisor readiness probe
 pub mod host_device; // hw/host_device.c: the host phone and its defaults
 pub mod hw_backend; // hw/hw_backend.c: the settings and the choice (pure)
 pub mod hw_log; // hw/hw_log.c: the `hw: <bridge>: backend ...` and `... treble: missing: ...` lines
+pub mod keys; // side keys to crosvm virtio-input (the Gunyah session; Apache-2.0, from Cris's OneOS ios/hw)
 pub mod treble; // Project Treble / GSI VINTF manifest parser, sysfs/DRM/GPU discovery and classifiers
 pub mod treble_hal; // Project Treble full HAL readiness matrix and host HAL verdict for iOS
 pub mod treble_input; // Project Treble generic evdev capability classifier (never_grab side keys)

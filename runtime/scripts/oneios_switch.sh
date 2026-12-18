@@ -697,17 +697,23 @@ engine_pick() {
     fi
     [ "$ENGINE" != gunyah ] || gunyah_pick
 }
-# engine=gunyah: iOS 27 in native EL1 on Gunyah, from the Galaxy S25 stack by Cris (crisazas/OneOS branch ios; OneOS
-# ios/; docs/gunyah.md section 5). The switch does not start xnuhost for it: after the preflight it hands the session
-# to OneOS ios/'s own launcher (run-kms.sh, staged by ios/scripts/install-ksu-module.sh, started as the KernelSU
-# module's action button starts it). That session stops One UI, runs crosvm on /dev/gunyah and returns to One UI itself.
-# Tested only on the Galaxy S25 (SM-S931B), where the app picks it by default; any other phone is told so.
+# engine=gunyah: iOS 27 in native EL1 on Gunyah, from the Galaxy S25 stack by Cris (crisazas/OneOS branch ios;
+# docs/gunyah.md sections 5 and 9). The switch does not start xnuhost for it: after the preflight it hands the session to the
+# runtime's runtime/scripts/oneios_gunyah.sh, which the KernelSU boot module also starts. That session stops One UI,
+# runs crosvm (lib/gunyah/crosvm) on /dev/gunyah through bin/oneios-gunyah and returns to One UI itself. Its images
+# and disks are in GUNYAH_STAGE (oneios-tool build gunyah stage). Tested only on the Galaxy S25 (SM-S931B), where the
+# app picks it by default; any other phone is told so.
 GUNYAH_STAGE="$T/data/local/tmp/oneos-ios"
+GUNYAH_SESSION="$STAGE/runtime/scripts/oneios_gunyah.sh"
 gunyah_pick() {
     [ -e "$T/dev/gunyah" ] ||
         refuse "engine=gunyah (from $ENGINE_FROM): this phone has no /dev/gunyah (Gunyah is tested only on the Galaxy S25, SM-S931B)"
-    [ -f "$GUNYAH_STAGE/run-kms.sh" ] && [ -x "$GUNYAH_STAGE/run-kms.sh" ] && [ -f "$GUNYAH_STAGE/crosvm" ] && [ -x "$GUNYAH_STAGE/crosvm" ] ||
-        refuse "engine=gunyah (from $ENGINE_FROM): the Gunyah session is not staged (no $GUNYAH_STAGE/run-kms.sh or crosvm): install it with OneOS ios/scripts/install-ksu-module.sh"
+    for f in "$GUNYAH_SESSION" "$STAGE/runtime/bin/oneios-gunyah" "$STAGE/runtime/lib/gunyah/crosvm"; do
+        [ -f "$f" ] && [ -x "$f" ] ||
+            refuse "engine=gunyah (from $ENGINE_FROM): the staged runtime ${R_VERSION:-?} has no Gunyah session (no ${f#"$STAGE/"}): build it with oneios-tool build package --with-gunyah"
+    done
+    [ -f "$GUNYAH_STAGE/droidvm-disk.img" ] && [ -f "$GUNYAH_STAGE/os.img" ] ||
+        refuse "engine=gunyah (from $ENGINE_FROM): the Gunyah images are not staged (no $GUNYAH_STAGE/droidvm-disk.img or os.img): stage them with oneios-tool build gunyah stage"
     case "$(getprop ro.product.model 2>/dev/null)" in
         SM-S931*) echo "Engine: gunyah (from $ENGINE_FROM): the Galaxy S25, the phone it was tested on" ;;
         *)
@@ -2480,11 +2486,12 @@ fi
 # the app dies, and a switch killed half way leaves One UI stopped.
 echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
 if [ "$ENGINE" = gunyah ]; then
-    # engine=gunyah (gunyah_pick above): OneOS ios/'s launcher owns the session and the return to One UI.
+    # engine=gunyah (gunyah_pick above): oneios_gunyah.sh owns the session and the return to One UI.
     export PATH="/data/adb/ksu/bin:/system/bin:/vendor/bin:/sbin:$PATH"
     mkdir -p "$GUNYAH_STAGE/logs"
-    echo "Gunyah: starting $GUNYAH_STAGE/run-kms.sh (log $GUNYAH_STAGE/logs/kms-session.log); it stops One UI, runs crosvm on /dev/gunyah and returns to One UI itself"
-    ONEOS_LOAD_KSU_CONF=1 "$BB" setsid /system/bin/sh "$GUNYAH_STAGE/run-kms.sh" >"$GUNYAH_STAGE/logs/kms-session.log" 2>&1 </dev/null &
+    echo "Gunyah: starting $GUNYAH_SESSION (log $GUNYAH_STAGE/logs/kms-session.log); it stops One UI, runs crosvm on /dev/gunyah and returns to One UI itself"
+    ONEIOS_RUNTIME="$STAGE/runtime" ONEIOS_GUNYAH_STAGE="$GUNYAH_STAGE" ONEOS_LOAD_KSU_CONF=1 \
+        "$BB" setsid /system/bin/sh "$GUNYAH_SESSION" >"$GUNYAH_STAGE/logs/kms-session.log" 2>&1 </dev/null &
     echo "Gunyah session started (pid $!)"
     exit 0
 fi

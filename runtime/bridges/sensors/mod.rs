@@ -24,6 +24,8 @@ pub mod pb;
 pub mod qrtr;
 mod raw_motion;
 pub mod sns;
+/// The sensor hub to crosvm virtio-input (the Gunyah session; Apache-2.0, from Cris's OneOS ios/hw).
+pub mod virtio_motion;
 pub use motion_handoff::{MotionChannels, MotionHandoff};
 pub use motion_source::MotionSource;
 pub use raw_motion::{MotionSampleTime, RawMotionAxes, RawMotionFn, RawMotionSample};

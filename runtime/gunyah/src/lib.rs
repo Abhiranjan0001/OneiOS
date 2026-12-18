@@ -8,8 +8,16 @@
 
 pub mod config;
 pub mod crosvm;
+/// The host hardware bridge of the Galaxy S25 session (`oneios-gunyah hw-bridge`; Apache-2.0, from Cris's OneOS ios/hw).
+pub mod hw_bridge;
 pub mod imageset;
+/// The display guard of the Galaxy S25 session (`oneios-gunyah kms-sentinel`; Apache-2.0, from Cris's OneOS ios/display).
+pub mod kms_sentinel;
+/// The Galaxy S25 session's crosvm launch (`oneios-gunyah launch`, `profile`; Apache-2.0, from Cris's OneOS ios/scripts).
+pub mod s25;
 pub mod session;
+/// The Wi-Fi bridge of the Galaxy S25 session (`oneios-gunyah wifi-bridge`; Apache-2.0, from Cris's OneOS ios/net).
+pub mod wifi_bridge;
 
 #[cfg(test)]
 mod tests;
@@ -22,3 +30,10 @@ pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_REFUSED: i32 = 2;
 /// Guest/hypervisor child exited with non-zero status.
 pub const EXIT_GUEST_FAIL: i32 = 4;
+
+/// crosvm's `--input custom[...,config-path=FILE]` descriptions of the side keys and the motion sensors (Cris's OneOS
+/// `ios/hw`), written into the session directory by `oneios-gunyah input-config DIR`.
+pub const INPUT_CONFIGS: [(&str, &str); 2] = [
+    ("buttons-input.json", include_str!("../input/buttons-input.json")),
+    ("motion-input.json", include_str!("../input/motion-input.json")),
+];

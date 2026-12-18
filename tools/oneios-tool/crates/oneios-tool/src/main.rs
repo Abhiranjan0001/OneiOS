@@ -12,6 +12,7 @@ use std::io::IsTerminal;
 mod build_all;
 mod build_bars;
 mod build_guest;
+mod build_gunyah;
 mod build_helpers;
 mod build_ikernel;
 mod build_ikernel_gpu;
@@ -38,6 +39,8 @@ enum BuildCommand {
     Ikernel(build_ikernel::Args),
     /// Build the guest Metal and camera plugins or pack a boot addon
     Guest,
+    /// Build the Gunyah native-VM host stack (crosvm, firmware, modules), boot disk and policies, or stage them
+    Gunyah,
     /// Assemble and verify an iOS image set
     Image,
     /// Assemble a runtime stage or release package
@@ -248,6 +251,13 @@ fn main() {
                 Ok(root) => build_guest::run(&root, &args[3..]),
                 Err(error) => {
                     eprintln!("build guest: {error}");
+                    2
+                }
+            }),
+            Some("gunyah") => std::process::exit(match build_root() {
+                Ok(root) => build_gunyah::run(&root, &args[3..]),
+                Err(error) => {
+                    eprintln!("build gunyah: {error}");
                     2
                 }
             }),

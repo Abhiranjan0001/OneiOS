@@ -25,6 +25,7 @@
 //! and writes the same files (tools/oneios-tool/README.md "kernel"). A failure ends as the scripts' did: the
 //! message on stderr and status 1.
 
+pub mod build_gunyah_storage;
 pub mod build_oneios_aes;
 pub mod build_oneios_audio;
 pub mod build_oneios_baseband;
@@ -87,6 +88,8 @@ pub enum Archive {
     Gpu,
     /// The display (libNativeLegacyDisplay.late.a)
     Display,
+    /// The native-VM (Gunyah) kernel's disks and verified root (libDroidVMSourceStorage.a)
+    GunyahStorage,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -209,6 +212,7 @@ pub fn main(command: Command) -> i32 {
             Archive::Baseband => build_oneios_baseband::main(),
             Archive::Gpu => build_oneios_gpu::main(),
             Archive::Display => build_oneios_display::main(),
+            Archive::GunyahStorage => build_gunyah_storage::main(),
         }
         .map(|()| 0),
         Command::BuildRecord(args) => build_record::main(args),

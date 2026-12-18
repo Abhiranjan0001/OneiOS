@@ -424,9 +424,8 @@ builds on their own machine from Apple's restore files (`scripts/image/`), and w
 enforces this on every package, and `runtime/package/test.sh` tests it:
 
 - by name: `kernelcache*`, `*cryptex*`, `.ipsw`, `.dmg`, `.aea`, `.img`, `.im4p`, `.img4`, `.kc`, `.trustcache`,
-  `BuildManifest.plist` and the rest of `.gitignore`'s firmware names; plus Linux kernel modules (`*.ko`, `*.ko.gz`,
-  `*.ko.xz`, `*.ko.zst`), so out-of-tree GPL host modules (such as Gunyah helper modules, [gunyah.md](gunyah.md)) can
-  never be bundled into the MIT runtime package;
+  `BuildManifest.plist` and the rest of `.gitignore`'s firmware names. Linux kernel modules (`*.ko`) are allowed: the
+  Galaxy S25 Gunyah host modules go in `lib/gunyah` ([gunyah.md](gunyah.md) section 9);
 - by content: IMG4/IM4P containers, AEA archives, disk images, dyld caches, and **every Mach-O**;
 - the one Mach-O allowed is our own XNU: an arm64 `MH_EXECUTE` with a build record next to it
   (`<name>.build.json`) written by `oneios-tool kernel build-record`: `builder` is `oneios-kernel`, `sha256` is the file's,

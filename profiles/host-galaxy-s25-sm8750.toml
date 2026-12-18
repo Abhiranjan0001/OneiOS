@@ -86,13 +86,13 @@ session_abi = 1
 [native_vm]
 # The default native target of kernel/build-native-vm.sh (GUNYAH_OVERLAY=1) and the one phone where the app picks the
 # Gunyah engine by default: iOS 27 in native EL1 on Gunyah, from the Galaxy S25 stack by Cris (crisazas/OneOS branch
-# ios; kernel/native-vm/gunyah; OneOS ios/). Cris booted it on this phone (SM-S931B, pa1q). Every other phone gets
+# ios; kernel/native-vm/gunyah; runtime/gunyah). Cris booted it on this phone (SM-S931B, pa1q). Every other phone gets
 # Gunyah only as an option, marked not tested. xnuhost's own vm-backend default stays xnuhost.
 vm_backend_default = "gunyah"
 gunyah = "default"
 status = "tested_by_cris_on_sm_s931b"
 gunyah_device = "/dev/gunyah"
-kms_planes = "single"           # 1080x2340 fits one SDE pipe (OneOS ios/scripts/oneos-ios-kms.sh PLANES=auto)
-simplefb = "1080x2340"          # OneOS ios/scripts/boot-s25-gunyah.sh PANEL_SIZE for SM-S931*
+kms_planes = "single"           # 1080x2340 fits one SDE pipe (runtime/scripts/oneios_gunyah.sh, --planes auto)
+simplefb = "1080x2340"          # runtime/scripts/oneios_gunyah.sh panel size for SM-S931*
 guest_resolution = "1179x2556"
 

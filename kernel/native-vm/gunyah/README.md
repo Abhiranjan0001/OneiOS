@@ -10,4 +10,9 @@ Cris made them for OneiOS `c801314e` and booted iOS 27 in native EL1 on a Galaxy
 apply to this tree as it is. `kernel/build-native-vm.sh` applies them in an isolated worktree (`GUNYAH_OVERLAY=1`, the
 default), so the hosted kernel never sees them. See [docs/gunyah.md](../../../docs/gunyah.md) section 5.
 
+`storage/GunyahDataBlock.cpp` and `efi/unixnu.toml` are Cris's too, also unchanged. The build turns the storage
+driver into the kernel's source with `oneios-tool kernel gen gunyah-storage`, and `oneios-tool build gunyah disk` puts
+`unixnu.toml` on the boot disk. The rest of Cris's stack is the Gunyah runtime: `runtime/gunyah/`,
+`runtime/scripts/oneios_gunyah.sh` and `oneios-tool build gunyah` (docs/gunyah.md section 9).
+
 Do not edit the patch files here. Take a new copy from Cris's branch instead, so that they stay the same as the ones Cris published.

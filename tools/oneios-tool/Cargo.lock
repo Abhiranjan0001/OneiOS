@@ -1645,6 +1645,7 @@ dependencies = [
  "rayon",
  "serde_json",
  "sha2 0.10.9",
+ "xnuloader",
 ]
 
 [[package]]
@@ -2822,6 +2823,25 @@ dependencies = [
  "der 0.8.3",
  "spki 0.8.1",
  "tls_codec",
+]
+
+[[package]]
+name = "xh-core"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "xnuhost-abi"
+version = "0.1.0"
+
+[[package]]
+name = "xnuloader"
+version = "0.1.0"
+dependencies = [
+ "xh-core",
+ "xnuhost-abi",
 ]
 
 [[package]]

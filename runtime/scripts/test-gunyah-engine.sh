@@ -1,6 +1,6 @@
 #!/bin/sh
 # engine=gunyah in the switch's preflight, against a fake phone (no root, no phone, nothing started): the engine word is
-# taken, /dev/gunyah and OneOS ios/'s staged launcher are required, the Galaxy S25 (SM-S931B) is the tested phone and
+# taken, /dev/gunyah and the runtime's Gunyah session and the staged images are required, the Galaxy S25 (SM-S931B) is the tested phone and
 # every other phone is warned, and xnuhost's takeover checks are not asked. docs/gunyah.md section 5.
 set -eu
 
@@ -44,16 +44,23 @@ if OUTPUT=$(check gunyah); then fail 'no /dev/gunyah passed'; fi
 contains 'PREFLIGHT REFUSED: engine=gunyah (from the app): this phone has no /dev/gunyah'
 : > "$FIXTURE/dev/gunyah"
 
-# /dev/gunyah, but OneOS ios/ is not staged.
-if OUTPUT=$(check gunyah); then fail 'missing run-kms.sh passed'; fi
-contains 'the Gunyah session is not staged'
-contains 'ios/scripts/install-ksu-module.sh'
-printf '#!/bin/sh\n' > "$FIXTURE/data/local/tmp/oneos-ios/run-kms.sh"
-chmod 700 "$FIXTURE/data/local/tmp/oneos-ios/run-kms.sh"
-if OUTPUT=$(check gunyah); then fail 'missing crosvm passed'; fi
-contains 'the Gunyah session is not staged'
-printf '#!/bin/sh\n' > "$FIXTURE/data/local/tmp/oneos-ios/crosvm"
-chmod 700 "$FIXTURE/data/local/tmp/oneos-ios/crosvm"
+# /dev/gunyah, but the runtime has no Gunyah session: each of its three files is required.
+R="$FIXTURE/data/local/tmp/oneios/runtime"
+mkdir -p "$R/scripts" "$R/bin" "$R/lib/gunyah"
+for f in scripts/oneios_gunyah.sh bin/oneios-gunyah lib/gunyah/crosvm; do
+    if OUTPUT=$(check gunyah); then fail "missing $f passed"; fi
+    contains 'has no Gunyah session'
+    contains 'oneios-tool build package --with-gunyah'
+    printf '#!/bin/sh\n' > "$R/$f"
+    chmod 700 "$R/$f"
+done
+
+# The runtime is staged, but the images are not.
+if OUTPUT=$(check gunyah); then fail 'missing images passed'; fi
+contains 'the Gunyah images are not staged'
+contains 'oneios-tool build gunyah stage'
+: > "$FIXTURE/data/local/tmp/oneos-ios/droidvm-disk.img"
+: > "$FIXTURE/data/local/tmp/oneos-ios/os.img"
 
 # The Galaxy S25: the tested phone, no warning, and the app's takeover toggle does not reach xnuhost's checks.
 OUTPUT=$(check gunyah) || fail 'staged Galaxy S25 was refused'
@@ -80,4 +87,4 @@ contains 'engine=gunyah (from xnuhost.conf)'
 if OUTPUT=$(check kvm); then fail 'engine=kvm passed'; fi
 contains "PREFLIGHT REFUSED: engine 'kvm' (from the app) is not xnu, ikernel or gunyah"
 
-echo 'gunyah engine test: pass (needs /dev/gunyah and the staged launcher, S25 tested, others warned, no xnuhost takeover checks)'
+echo 'gunyah engine test: pass (needs /dev/gunyah, the Gunyah runtime files and the images, S25 tested, others warned, no xnuhost takeover checks)'

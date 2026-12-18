@@ -974,6 +974,49 @@ fn validate_binaries(stage: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The Galaxy S25 Gunyah session's host files, in lib/gunyah (docs/gunyah.md): crosvm, the UEFI image and the three
+/// host modules from `oneios-tool build gunyah` (GUNYAH_HOST_DIR, default out/gunyah/host), the KernelSU boot module
+/// from runtime/gunyah/ksu and the Apache-2.0 licence of Cris's code. The session script is runtime/scripts/oneios_gunyah.sh,
+/// which `scripts` packs with the others. The EFI disk (kernel collection, ADT, trust caches) holds Apple-derived files,
+/// so it is staged on the phone with the image set and never enters this package.
+pub(crate) const GUNYAH_HOST_FILES: [&str; 5] = [
+    "crosvm",
+    "edk2-gunyah.fd",
+    "mods/gunyah-host-share-gki-6.6.ko",
+    "mods/gh-unmovable-gki-6.6.ko",
+    "mods/udmabuf-gki-6.6.ko",
+];
+
+fn gunyah_lib(root: &Path, stage: &Path, with_gunyah: bool) -> Result<()> {
+    if !with_gunyah {
+        return Ok(());
+    }
+    job::step("Gunyah host files");
+    let host = path_setting("GUNYAH_HOST_DIR").unwrap_or_else(|| root.join("out/gunyah/host"));
+    let lib = stage.join("lib/gunyah");
+    for name in GUNYAH_HOST_FILES {
+        let source = host.join(name);
+        if !source.is_file() {
+            return fail(format!(
+                "--with-gunyah requires {} (oneios-tool build gunyah host, or GUNYAH_HOST_DIR)",
+                source.display()
+            ));
+        }
+        copy_file(&source, &lib.join(name))?;
+        mode(&lib.join(name), if name == "crosvm" { 0o755 } else { 0o644 })?;
+    }
+    let ksu = root.join("runtime/gunyah/ksu/oneios-gunyah-boot");
+    copy_tree(&ksu, &lib.join("ksu/oneios-gunyah-boot"))?;
+    // Cris's gh-hugepage-reserve KernelSU module (`build gunyah hugepage`): optional, the session runs without it
+    // with less unfragmented RAM. `oneios_gunyah.sh --install-ksu-module` installs it.
+    let hugepage = host.join("ksu/gh-hugepage-reserve");
+    if hugepage.is_dir() {
+        copy_tree(&hugepage, &lib.join("ksu/gh-hugepage-reserve"))?;
+    }
+    copy_file(&root.join("runtime/gunyah/LICENSE.Apache-2.0"), &lib.join("LICENSE.Apache-2.0"))?;
+    Ok(())
+}
+
 fn validate_gunyah(stage: &Path, with_gunyah: bool) -> Result<()> {
     if with_gunyah && !executable(&stage.join("bin/oneios-gunyah")) {
         return fail(
@@ -1108,6 +1151,7 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     validate_binaries(&stage)?;
     catalogs(&root, &stage)?;
     scripts(&root, &stage)?;
+    gunyah_lib(&root, &stage, with_gunyah)?;
     let have_kernel = kernel(&root, &stage)?;
     let have_metal = guests(&root, &stage, have_kernel)?;
     notices(&root, &stage, version, have_metal, have_kernel, with_ikernel)?;
