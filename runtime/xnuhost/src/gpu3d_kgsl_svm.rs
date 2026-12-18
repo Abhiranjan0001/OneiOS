@@ -1920,41 +1920,52 @@ impl KgslSvm {
             err!(self, "gpu: kgsl-svm: context {ctx_id} mmap_svm failed at 0x{iova:x}, {mmapsize} bytes: {e}");
         };
         let retry_oom = self.probe.chip_id == ADRENO_740_CHIP_ID;
-        let ptr = match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
-            Ok(p) => p,
-            Err(Errno(code)) if code == libc::EEXIST || (code == libc::ENOMEM && retry_oom) => {
-                // The X710's 8 KiB backboardd mapping failed even after retrying the same KGSL ID.
-                // On ENOMEM release that ID and retry once with a fresh object at the exact same VA.
-                self.flush_ctx(ctx_id);
-                if code == libc::ENOMEM {
-                    self.dev.free_id(alloc.id);
-                    lock(&self.room).checked_us = 0;
-                    self.check_room(alloc_size)?;
-                    alloc = self.dev.alloc_svm(alloc_size, flags).inspect_err(|e| {
-                        err!(self, "gpu: kgsl-svm: context {ctx_id} replacement alloc failed at 0x{iova:x}: {e}");
-                    })?;
-                    if alloc.mmapsize.max(alloc_size) != mmapsize {
+        let ptr = if retry_oom {
+            match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
+                Ok(p) => p,
+                Err(Errno(code)) if code == libc::EEXIST || code == libc::ENOMEM => {
+                    // The X710's 8 KiB backboardd mapping failed even after retrying the same KGSL ID.
+                    // On ENOMEM release that ID and retry once with a fresh object at the exact same VA.
+                    self.flush_ctx(ctx_id);
+                    if code == libc::ENOMEM {
                         self.dev.free_id(alloc.id);
-                        return Err(Errno(libc::ERANGE));
+                        lock(&self.room).checked_us = 0;
+                        self.check_room(alloc_size)?;
+                        alloc = self.dev.alloc_svm(alloc_size, flags).inspect_err(|e| {
+                            err!(self, "gpu: kgsl-svm: context {ctx_id} replacement alloc failed at 0x{iova:x}: {e}");
+                        })?;
+                        if alloc.mmapsize.max(alloc_size) != mmapsize {
+                            self.dev.free_id(alloc.id);
+                            return Err(Errno(libc::ERANGE));
+                        }
+                    }
+                    match self.dev.mmap_svm(alloc.id, iova, mmapsize).inspect_err(map_error) {
+                        Ok(p) => {
+                            if code == libc::ENOMEM {
+                                (self.log)(1, &format!("gpu: kgsl-svm: context {ctx_id} recovered mmap at 0x{iova:x}"));
+                            }
+                            p
+                        }
+                        Err(e) => {
+                            self.dev.free_id(alloc.id);
+                            return Err(e);
+                        }
                     }
                 }
-                match self.dev.mmap_svm(alloc.id, iova, mmapsize).inspect_err(map_error) {
-                    Ok(p) => {
-                        if code == libc::ENOMEM {
-                            (self.log)(1, &format!("gpu: kgsl-svm: context {ctx_id} recovered mmap at 0x{iova:x}"));
-                        }
-                        p
-                    }
-                    Err(e) => {
-                        self.dev.free_id(alloc.id);
-                        return Err(e);
-                    }
+                Err(e) => {
+                    map_error(&e);
+                    self.dev.free_id(alloc.id);
+                    return Err(e);
                 }
             }
-            Err(e) => {
-                map_error(&e);
-                self.dev.free_id(alloc.id);
-                return Err(e);
+        } else {
+            match self.mmap_svm_retrying(ctx_id, alloc.id, iova, mmapsize) {
+                Ok(p) => p,
+                Err(e) => {
+                    map_error(&e);
+                    self.dev.free_id(alloc.id);
+                    return Err(e);
+                }
             }
         };
 
