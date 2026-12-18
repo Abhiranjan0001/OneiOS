@@ -471,14 +471,18 @@ fn virglrenderer(ndk: &Ndk, root: &Path, src: &Path, deps: &Path) -> Result<()> 
     flags.push(include(&ndk.sysroot.join("usr/include/drm")));
 
     // u_format_table.c from the pinned u_format.csv, by virglrenderer's own generator (pinned code of that project,
-    // run isolated: CLAUDE.md allows other projects' pinned Python in their own build).
+    // CLAUDE.md allows other projects' pinned Python in their own build). Not -I: it drops the script's own folder
+    // from sys.path, and the generator imports its sibling u_format_parse. -E and -s still ignore PYTHON* and the
+    // user site, -B writes no .pyc into the pinned tree, and the working folder is the generator's own.
     let table = build.join("u_format_table.c");
     let out = fs::File::create(&table).map_err(|e| format!("{}: {e}", table.display()))?;
+    let util = src.join("src/gallium/auxiliary/util");
     checked(
         Command::new("python3")
-            .arg("-I")
-            .arg(src.join("src/gallium/auxiliary/util/u_format_table.py"))
-            .arg(src.join("src/gallium/auxiliary/util/u_format.csv"))
+            .args(["-E", "-s", "-B"])
+            .current_dir(&util)
+            .arg(util.join("u_format_table.py"))
+            .arg(util.join("u_format.csv"))
             .stdout(out),
         "u_format_table.py",
     )?;

@@ -439,6 +439,7 @@ oneios-tool build package 0.1.0-dev      # -> out/release/oneios-runtime-0.1.0-d
                                   #    --with-gunyah (or WITH_GUNYAH=1, optional GUNYAH_BIN=PATH) requires bin/oneios-gunyah
                                   #    and lib/gunyah's crosvm, firmware and host modules (oneios-tool build gunyah host),
                                   #    and emits "gunyah_runner": "bin/oneios-gunyah" in runtime.json (omitted when absent);
+                                  #    CI and scripts/release/release.sh package with --with-gunyah by default;
                                   #    OUT_DIR=DIR KERNEL_DIR=DIR for another output and kernel (relative: from the current folder)
                                   #    METAL_DIR=DIR (userland/metal/build.sh's output) CAMERA_DIR=DIR (userland/camera/build.sh's):
                                   #    the iOS plug-ins as lib/guest/, which the phone's Make iOS image seeds (releases.md)

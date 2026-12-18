@@ -391,10 +391,18 @@ the boot module on the phone with `oneios_gunyah.sh --install-ksu-module` from t
 `gh-hugepage-reserve` module when the package carries it. Then pick the Gunyah engine in the app, or run the session
 from the KernelSU module's action button.
 
+Every runtime package of CI and of `scripts/release/release.sh` carries the Gunyah runtime by default. The
+`gunyah-host` job of `.github/workflows/release.yml` runs step 6's `oneios-tool build gunyah host` (the NDK, Rust 1.85.1,
+edk2's tools and the DDK container). A main build caches its output by the inputs (`runtime/gunyah`,
+`src/build_gunyah`). The `runtime-package` job then runs `build package --with-ikernel --with-gunyah`, and
+`.github/scripts/check-release-runtime.sh` refuses a package without `bin/oneios-gunyah` and `lib/gunyah`. The release
+script does the same and keeps the host files in `out/release-cache` (`--gunyah-host-dir DIR` takes a folder built
+before, `--no-gunyah` leaves the Gunyah runtime out). `.github/workflows/gunyah.yml` still tests the Rust parts, the
+switch preflight and the kernel overlay on each Gunyah change. The kernel compile and the boot disk stay manual,
+because they need Apple files.
+
 ### Not yet done
 
 - Heavy blur and modal animations (Shortcuts, Photos) stutter: many small GPU allocations cross Gunyah and crosvm.
 - The base S25 has no UWB, so Precision Finding does not work. AirPods pairing and AirTag discovery use BLE and work.
 - The S25 Ultra and every phone other than the base S25 are not tested.
-- CI builds and tests the Rust parts and the kernel overlay (`.github/workflows/gunyah.yml`). It does not build crosvm,
-  the firmware or the host modules, because they need the NDK, edk2's tools and the DDK container.

@@ -2,7 +2,7 @@
 # Build, check and publish a OneiOS release from this machine, without waiting for GitHub Actions: the runtime
 # package, the phone's oneios-tool and the OneOS APK, the same files and checks as .github/workflows/release.yml.
 #   scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal]
-#            [--metal-amd-dir DIR | --no-metal-amd] [--no-kit]
+#            [--metal-amd-dir DIR | --no-metal-amd] [--gunyah-host-dir DIR | --no-gunyah] [--no-kit]
 #   scripts/bg.sh release scripts/release/release.sh 0.1.14     (it takes 10-20 minutes: run it in tmux)
 # VERSION is N.N.N or N.N.N-suffix; the release is the tag vVERSION, made at HEAD (which must be on origin/main).
 # Four lanes run at the same time, each with its log in out/release-local/VERSION/logs/:
@@ -58,6 +58,12 @@
 # OneiOSRadeonMetal.bundle, gl/OneiOSRadeonGL.bundle, libdrm-2.4.133/) instead of building them; --no-metal-amd leaves
 # them out (an A56 then stays on the 2D path: docs/a56-gpu.md 6). Their build needs out/ios16-tbd (docs/building.md,
 # "iOS 16.5 stubs"), external/mesa-droidvm and external/Jesvi-iOS.
+# The Galaxy S25 Gunyah runtime is in every runtime by default (docs/gunyah.md section 9): `oneios-tool build gunyah
+# host` (crosvm, the edk2 firmware, the GKI 6.6 host modules and gh-hugepage-reserve, kept in out/release-cache as the
+# plug-ins are), then `build package --with-gunyah` (bin/oneios-gunyah and lib/gunyah). That build needs the NDK, Rust
+# 1.85.1 with aarch64-linux-android and aarch64-unknown-none-softfloat, meson, libclang, gcc-aarch64-linux-gnu, nasm,
+# iasl, uuid-dev and Docker. --gunyah-host-dir DIR takes host files built before (out/gunyah/host); --no-gunyah leaves
+# the Gunyah runtime out of the package.
 # The debug key: secrets/oneios-debug.keystore (git-ignored; store and key password "android", alias
 # androiddebugkey), the same key as the secret ONEIOS_DEBUG_KEYSTORE_B64 of akshaynexus/OneiOS and akshaynexus/OneOS,
 # so an APK from here and one from CI install over each other (docs/releases.md, "The debug key").
@@ -74,14 +80,16 @@ KEYSTORE=$ROOT/secrets/oneios-debug.keystore
 die() { echo "release: $*" >&2; exit 1; }
 
 VERSION= PUBLISH=1 RUNTIME=1 APK=1 TESTS=1 KIT=1 METAL=build METAL_RT=rt METAL_FROM= METAL_MORE_FROM= METAL_AMD=build METAL_AMD_FROM=
+GUNYAH=build GUNYAH_FROM=
 # The iOS builds the Metal plug-in is built for: the default first (lib/guest/), then each other (lib/guest/<build>/;
 # userland/metal/hooks/<device>-<build>.json).
 METAL_TARGETS=("iPhone18,2 24B156" "iPhone18,2 24A446")
-want_dir=0 want_amd=0
+want_dir=0 want_amd=0 want_gunyah=0
 for a in "$@"; do
   if [ "$want_dir" = 1 ]; then METAL=dir METAL_FROM=$a want_dir=0; continue; fi
   if [ "$want_dir" = 2 ]; then METAL_MORE_FROM="$METAL_MORE_FROM $a" want_dir=0; continue; fi
   if [ "$want_amd" = 1 ]; then METAL_AMD=dir METAL_AMD_FROM=$a want_amd=0; continue; fi
+  if [ "$want_gunyah" = 1 ]; then GUNYAH=dir GUNYAH_FROM=$a want_gunyah=0; continue; fi
   case $a in
   --metal-dir) want_dir=1 ;;
   --metal-more-dir) want_dir=2 ;;
@@ -90,6 +98,8 @@ for a in "$@"; do
   --no-metal) METAL=none ;;
   --metal-amd-dir) want_amd=1 ;;
   --no-metal-amd) METAL_AMD=none ;;
+  --gunyah-host-dir) want_gunyah=1 ;;
+  --no-gunyah) GUNYAH=none ;;
   --build-only) PUBLISH=0 ;;
   --runtime-only) APK=0 ;;
   --apk-only) RUNTIME=0 ;;
@@ -101,6 +111,7 @@ for a in "$@"; do
 done
 [ "$want_dir" = 0 ] || die "--metal-dir and --metal-more-dir need a folder"
 [ "$want_amd" = 0 ] || die "--metal-amd-dir needs a folder"
+[ "$want_gunyah" = 0 ] || die "--gunyah-host-dir needs a folder"
 [ -z "$METAL_MORE_FROM" ] || [ "$METAL" = dir ] || die "--metal-more-dir goes with --metal-dir"
 more=""
 for a in $METAL_MORE_FROM; do
@@ -114,12 +125,17 @@ if [ "$METAL_AMD" = dir ]; then
   [ -f "$METAL_AMD_FROM/OneiOSRadeonMetal.bundle/OneiOSRadeonMetal" ] && [ -f "$METAL_AMD_FROM/gl/OneiOSRadeonGL.bundle/OneiOSRadeonGL" ] \
     || die "--metal-amd-dir $METAL_AMD_FROM holds no OneiOSRadeonMetal.bundle and gl/OneiOSRadeonGL.bundle"
 fi
+if [ "$GUNYAH" = dir ]; then
+  GUNYAH_FROM=$(cd "$GUNYAH_FROM" 2>/dev/null && pwd) || die "--gunyah-host-dir: no such folder"
+  [ -x "$GUNYAH_FROM/crosvm" ] && [ -f "$GUNYAH_FROM/edk2-gunyah.fd" ] \
+    || die "--gunyah-host-dir $GUNYAH_FROM holds no crosvm and edk2-gunyah.fd (oneios-tool build gunyah host: out/gunyah/host)"
+fi
 if [ "$METAL" = dir ]; then
   METAL_FROM=$(cd "$METAL_FROM" 2>/dev/null && pwd) || die "--metal-dir: no such folder"
   [ -f "$METAL_FROM/NativeAdrenoMetal.bundle/NativeAdrenoMetal" ] || die "--metal-dir $METAL_FROM holds no NativeAdrenoMetal.bundle"
 fi
 [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.]*)?$ ]] \
-  || die "usage: scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal] [--metal-amd-dir DIR | --no-metal-amd] [--no-kit]"
+  || die "usage: scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal] [--metal-amd-dir DIR | --no-metal-amd] [--gunyah-host-dir DIR | --no-gunyah] [--no-kit]"
 [ "$RUNTIME$APK" != 00 ] || die "--runtime-only and --apk-only together build nothing"
 [ "$RUNTIME" != 0 ] || echo "auth add-on: SKIPPED runtime shims and kernel patches (--apk-only explicitly selected)"
 # Refuse silent downgrades from metal2vulkan-rt back to legacy 624bab3 (default since v0.1.38; v0.1.37 downgraded by mistake).
@@ -243,6 +259,12 @@ a56_build() { # OUT
   . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
   "$ONEIOS_TOOL" build guest radeon --out "$1"
 }
+gunyah_host_build() { # OUT: the Galaxy S25 Gunyah runtime's host files (out/gunyah/host), copied to OUT
+  . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
+  "$ONEIOS_TOOL" build gunyah host
+  rm -rf "$1"; mkdir -p "$(dirname "$1")"
+  cp -a out/gunyah/host "$1"
+}
 
 lane_runtime() {
   local k=$ROOT/out/release-local/kernel
@@ -332,8 +354,18 @@ lane_runtime() {
     dir) guest+=(METAL_AMD_DIR="$METAL_AMD_FROM" REQUIRE_METAL_AMD=1) ;;
     none) echo "--no-metal-amd: no A56 GPU plug-ins in this runtime" ;;
   esac
+  # the Galaxy S25 Gunyah runtime (docs/gunyah.md section 9): bin/oneios-gunyah from runtime/gunyah, and lib/gunyah's
+  # crosvm, firmware and host modules built from HEAD, or --gunyah-host-dir's
+  local gh=$OUT/gunyah-host gunyah=()
+  case $GUNYAH in
+    build)
+      cached_build gunyah-host "$(plugin_key gunyah-host runtime/gunyah tools/oneios-tool/crates/oneios-tool/src/build_gunyah tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs)" "$gh" gunyah_host_build "$gh"
+      guest+=(GUNYAH_HOST_DIR="$gh"); gunyah=(--with-gunyah) ;;
+    dir) guest+=(GUNYAH_HOST_DIR="$GUNYAH_FROM"); gunyah=(--with-gunyah) ;;
+    none) echo "--no-gunyah: no Gunyah runtime in this package" ;;
+  esac
   . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
-  env ${guest[@]+"${guest[@]}"} METAL_MORE_DIRS="$more_metal" KERNEL_MORE_DIRS="$more_kernels" OUT_DIR="$OUT/files" KERNEL_DIR="$KERNEL_DIR" "$ONEIOS_TOOL" build package --with-ikernel "$VERSION"
+  env ${guest[@]+"${guest[@]}"} METAL_MORE_DIRS="$more_metal" KERNEL_MORE_DIRS="$more_kernels" OUT_DIR="$OUT/files" KERNEL_DIR="$KERNEL_DIR" "$ONEIOS_TOOL" build package --with-ikernel ${gunyah[@]+"${gunyah[@]}"} "$VERSION"
   local a=$OUT/files/oneios-runtime-$VERSION-arm64.tar.zst d=$OUT/runtime-unpacked b
   rm -rf "$d"; mkdir -p "$d"; zstd -dc "$a" | tar -x -C "$d"
   for b in bin/xnuhost bin/gpuctl; do
@@ -343,6 +375,14 @@ lane_runtime() {
     [ -f "$d/$b" ] && { [ -s "$d/$b" ] || [[ $b == */wire-version-3 ]]; } ||
       { echo "missing or empty native runtime member: $b" >&2; return 1; }
   done < scripts/release/ikernel-members.txt
+  if [ "$GUNYAH" != none ]; then
+    for b in bin/oneios-gunyah lib/gunyah/crosvm lib/gunyah/edk2-gunyah.fd lib/gunyah/mods/gunyah-host-share-gki-6.6.ko \
+      lib/gunyah/mods/gh-unmovable-gki-6.6.ko lib/gunyah/mods/udmabuf-gki-6.6.ko; do
+      [ -s "$d/$b" ] || { echo "missing or empty Gunyah runtime member: $b" >&2; return 1; }
+    done
+    [ "$("$ONEIOS_TOOL" json get "$d/runtime.json" gunyah_runner)" = bin/oneios-gunyah ] ||
+      { echo "runtime.json names no Gunyah runner" >&2; return 1; }
+  fi
   runtime/package/elf-check.sh "$d"
   zstd -dc "$a" | tar -t > "$OUT/members.txt"
   if grep -Ev '^(runtime\.json|NOTICE|LICENSE(\.ikernel)?|(bin|lib|scripts)/[^/].*|kernel/([0-9A-Z]+/)?(xnu\.macho(\.build\.json)?|gpuaddon(\.cdhashes)?))$' "$OUT/members.txt"; then
