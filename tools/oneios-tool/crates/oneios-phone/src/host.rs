@@ -270,7 +270,7 @@ pub const TABLE: &[HostDevice] = &[
         socs: &["s5e8845"],
         platforms: &["s5e8845"],
         config: &[
-            "gpu=2d",
+            "gpu=auto",
             "panel-fallback=1080x2340@120",
             "width=720",
             "height=1560",
@@ -757,7 +757,7 @@ mod tests {
         let f = parse("ro.product.model=SM-A566E\nro.soc.model=s5e8855\n");
         assert_eq!(line(&f), "host: galaxy-a56 (Galaxy A56 (SM-A566, Exynos 1580)), matched by ro.product.model=SM-A566E; defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend-haptics=treble, hw-backend-fallback=1");
         let f = parse("ro.product.model=SM-A556B\nro.soc.model=s5e8845\n");
-        assert_eq!(line(&f), "host: galaxy-a55 (Galaxy A55 (SM-A556, Exynos 1480)), matched by ro.product.model=SM-A556B; defaults: gpu=2d, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, ios16-serial=ONEIOS16A55, ram-heap=1");
+        assert_eq!(line(&f), "host: galaxy-a55 (Galaxy A55 (SM-A556, Exynos 1480)), matched by ro.product.model=SM-A556B; defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, ios16-serial=ONEIOS16A55, ram-heap=1");
         let f = parse(
             "ro.product.model=Mi A3\nro.product.device=laurel_sprout\nro.board.platform=trinket\nro.soc.model=\n",
         );

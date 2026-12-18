@@ -242,10 +242,11 @@ fn host_device() {
         let (got, why) = detect(&p, &empty);
         assert!(got == want && (want == "unknown" || why.contains(model)), "{name}: {got} {why}");
     }
-    // The Galaxy A55: the A56's frame and fallback, 2D first (the Xclipse 530's 3D is untested), evdev haptics
-    // (sec_vibrator_inputff is a force-feedback device, so no treble haptics as on the A56).
+    // The Galaxy A55: the A56's frame and fallback, gpu=auto on the ram-heap RAM (the Xclipse 530 tries 3D and falls
+    // back to 2D), evdev haptics (sec_vibrator_inputff is a force-feedback device, so no treble haptics as on the A56).
     let a55 = host_find("galaxy-a55").unwrap();
-    assert!(a55.config.contains(&"gpu=2d") && a55.config.contains(&"panel-fallback=1080x2340@120"));
+    assert!(a55.config.contains(&"gpu=auto") && a55.config.contains(&"ram-heap=1"));
+    assert!(a55.config.contains(&"panel-fallback=1080x2340@120"));
     assert!(
         a55.config.contains(&"width=720") && a55.config.contains(&"height=1560") && a55.config.contains(&"scale=2")
     );

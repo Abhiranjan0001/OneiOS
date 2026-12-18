@@ -487,9 +487,12 @@ static TABLE: [HostDevice; 21] = [
     // sec_touchscreen, composer3). [F] the DRM facts: /dev/dri/renderD128 reports the amdgpu UAPI, version 3.42.0,
     // device 0x73a0, family 147 (AMDGPU_FAMILY_XCLIPSE), 2 CUs, 1 shader engine; /dev/udmabuf 64 MiB / 1024 runs.
     // The panel: the DRM connector's modes 1080x2340@120/60 [F]. No KGSL (Xclipse 530 on sgpu/amdgpu).
-    // gpu=2d [I] (2026-12-05, the first path): the 3D renderer is the A56's Xclipse 540 (GFX11) plug-in, untested on
-    // this older GFX10.3 part, so the first A55 boot composites on the CPU. gpu=auto (or the image's xnuhost.conf)
-    // can try the renderer later, once a phone has run its self-test.
+    // gpu=auto (2026-12-18, #377; gpu=2d before): the session tries the Xclipse 530 (GFX10.3) with the radeonsi Metal
+    // plug-in the runtime ships for 20F66 (Mesa 0007 maps an Xclipse GFX 10 to GFX10_3; the contributor ran Metal on
+    // this GPU in the 0.3.2 fork build). The start-time self-test runs on the ram-heap dma-bufs (never a udmabuf, which
+    // this sgpu faults on), and xnuhost lays the session out as 2D when the plug-in is missing or the self-test fails
+    // (gpu3d_amdgpu::early_2d, docs/a56-gpu.md 2). Not yet booted on an A55 with this default [U]; gpu=2d in the
+    // image's xnuhost.conf or on the command line keeps it 2D.
     // The guest frame 720x1560 @2x at 60 Hz [I]: the A56's (the same 360x780 points as 1080x2340 @3x, 2.25x fewer
     // pixels for the CPU compositor; the display helper scales it to the panel). return-graceful-ms=4000 [I] (the
     // same hosted kernel 0106 window as the A56's); astc=0 (as the A56: ASTC was measured on an Adreno phone only).
@@ -510,7 +513,7 @@ static TABLE: [HostDevice; 21] = [
         socs: &["s5e8845"],
         platforms: &["s5e8845"],
         config: &[
-            "gpu=2d",
+            "gpu=auto",
             "panel-fallback=1080x2340@120",
             "width=720",
             "height=1560",
