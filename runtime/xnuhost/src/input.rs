@@ -835,6 +835,7 @@ fn reader_main(mut devices: Devices, stop: Arc<OwnedFd>) {
 /// bench+SHM preview, or session-mode=takeover); `read_keys` false (the bench preview only,
 /// [`crate::config::Config::reads_side_keys`]) leaves every side-key device to Android. Err: touch-exclusive could not
 /// take sec_touchscreen, or no thread.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     dev: &InputDev,
     pen: Option<InputPen>,

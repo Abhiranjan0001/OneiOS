@@ -324,7 +324,9 @@ jobs:
           test -x "$d/bin/prepare-tab-s9-ikernel"
           cmp "$d/kernel/gpuaddon" "$d/kernel/24A446/gpuaddon"
           test -x "$d/bin/ikernel-gpuhost"
-          grep -aFq -- --check-native-adreno-submit "$d/bin/ikernel-gpuhost"
+          # LLVM can inline fixed-length `option == "--check-native-adreno-submit"` compares out of .rodata;
+          # check the branch's format string instead.
+          grep -aFq "Method 21 framing valid" "$d/bin/ikernel-gpuhost"
           # A portrait guest must never ship with an unrotated presentation library.
           grep -aFq ONEIOS_X710_PORTRAIT "$d/bin/xnuhost"
           grep -aFq ONEIOS_X710_PORTRAIT "$d/lib/libreims_vgpu.so"
