@@ -1840,17 +1840,18 @@ fn host_device() {
     c.hw = HwSettings::default();
     assert_eq!(c, off);
     // Galaxy Tab S9 Wi-Fi: landscape 2048x1280@60 @2x with 270 deg touch/pen rotation, window present,
-    // half-float frames for iPad17,3 RGhA swaps, and task-aware fit terms with 896M GPU reserve.
+    // default BGRX frames, and task-aware fit terms with 896M GPU reserve.
     let tabs9_props = host_props(&dir, "tabs9", "SM-X710", "SM8550");
     let tabs9 = rig.finish(Some(&tabs9_props), None, None).unwrap();
     assert!(tabs9.host == find("galaxy-tab-s9-wifi"));
-    assert!(!tabs9.display_present_ahb && tabs9.display_format == DisplayFormat::Rgba16f);
+    assert!(!tabs9.display_present_ahb && tabs9.display_format == DisplayFormat::Bgrx8);
     let drm = rig.finish_sets(Some(&tabs9_props), None, &["display=drm"]).unwrap();
     assert_eq!(drm.display_format, DisplayFormat::Bgrx8);
     let incompatible = rig.finish_sets(Some(&tabs9_props), None, &["display=drm", "display-format=rgba16f"]);
     assert_eq!(incompatible.unwrap_err().lines, ["display-format=rgba16f needs --display shm"]);
     assert!(!tabs9.ram_fit_terms_old && tabs9.ram_gpu_reserve == 896 << 20);
     assert_eq!(tabs9.ram_task_cost, 3 << 20);
+    assert!(tabs9.boot_args.split_whitespace().any(|arg| arg == "oneios-prewarm-max=256"));
     // Replay the X710's 5412 MiB after display connect with the recorded locked-session settings.
     let terms = FitTerms { reserve: 1536 << 20, awake: 150, ..tabs9.fit_terms() };
     let fit = ram_fit(5412 << 20, &terms);
