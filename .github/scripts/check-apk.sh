@@ -2,6 +2,7 @@
 # The OneOS APK that a OneiOS release carries holds no package set, no image and no firmware: nothing of Apple's,
 # Samsung's, Google's or OPPO's (docs/releases.md, "What is never in a release").
 #   .github/scripts/check-apk.sh APK PACKAGES_DIR
+# JOBS limits parallel content scans (default: available CPUs). Reports stay in entry order on each stream.
 # PACKAGES_DIR is the fork's app-android/packages: its <set>.sha256 lists name every file of every Android package
 # set (the OEM files: jars, apks, images, Samsung's camera tar). The build packs them only with
 # -Poneos.packSets=true; the release build never passes it. The APK keeps its files content-addressed
@@ -71,7 +72,8 @@ name_rule() { # <entry> <lower-case name> <SHA-256>
 }
 echo "assets of $(basename "$apk") (bytes, path, the name of a content-addressed file):"
 ( cd "$W/x" && find . -type f | sed 's|^\./||' | LC_ALL=C sort ) > "$W/entries"
-while IFS= read -r e; do
+scan_entry() {
+  local e=$1 f size sum known k
   f=$W/x/$e
   size=$(wc -c < "$f" | tr -d ' ')
   sum=$(sha256sum "$f" | cut -d' ' -f1)
@@ -101,7 +103,48 @@ while IFS= read -r e; do
   if grep -qx "$sum" "$W/set-hashes"; then
     refuse "$e" "a package set's file ($sum, $(grep -l "^$sum " "${sets[@]}" | xargs -n1 basename | paste -sd, -))"
   fi
-done < "$W/entries"
+}
+
+# Give each worker a contiguous part of the sorted list. A normal refusal
+# finishes the whole part. An aborted worker leaves no valid verdict.
+scan_part() {
+  local part=$1 e bad=0
+  while IFS= read -r e; do
+    scan_entry "$e"
+  done < "$part"
+  printf '%s\n' "$bad" > "$part.verdict"
+}
+jobs=${JOBS:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || { echo "check-apk: JOBS must be a positive integer" >&2; exit 2; }
+count=$(wc -l < "$W/entries")
+if (( count > 0 )); then
+  # More workers than entries cannot help, and a very large JOBS can overflow Bash arithmetic.
+  if (( ${#jobs} > ${#count} )) || (( jobs > count )); then jobs=$count; fi
+  split -a 6 -l "$(( (count - 1) / jobs + 1 ))" "$W/entries" "$W/part-"
+  parts=("$W"/part-*)
+  pids=()
+  for part in "${parts[@]}"; do
+    ( trap - EXIT; scan_part "$part" ) > "$part.out" 2> "$part.err" &
+    pids+=("$!")
+  done
+  failed=0
+  for i in "${!parts[@]}"; do
+    part=${parts[i]}
+    if wait "${pids[i]}"; then
+      verdict=$(cat "$part.verdict" 2>/dev/null || true)
+    else
+      verdict=
+    fi
+    cat "$part.out"
+    cat "$part.err" >&2
+    case $verdict in
+      0) ;;
+      1) bad=1 ;;
+      *) echo "check-apk: scan failed for ${part##*/}" >&2; failed=1 ;;
+    esac
+  done
+  [ "$failed" = 0 ] || exit 1
+fi
 if [ "$bad" = 1 ]; then
   echo "check-apk: $(basename "$apk") refused: a OneiOS release carries no package set, image or firmware (docs/releases.md)" >&2
   exit 3

@@ -1374,7 +1374,8 @@ runners. It runs three lanes in parallel, each with its log in `out/release-loca
   package checks (drm2kgsl, `elf-check.sh`, the members, `check-phone-tool.sh`) and the bundle in runtime.json
   (its target and CDHashes are in `runtime.json`);
 - **apk**: `app/` as it is checked out, signed with the debug key below, then `check-apk.sh`, plus a check that
-  the APK's signer is that key and that it carries the tracker key ("The tracker key" below);
+  the APK's signer is that key and that it carries the tracker key ("The tracker key" below). The content scan
+  checks every entry across the available CPUs. Set `JOBS` to limit the scan and Gradle workers;
 - **tests**: `check-tracked-files.sh`, `check-invariants.sh`, `bash -n`, shellcheck when it is installed, and the host tests.
 
 When all three pass, it checks every `.sha256` and writes the notes: the changelog since the last `v` tag, see the top
