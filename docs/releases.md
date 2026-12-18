@@ -1,11 +1,29 @@
 # Releases
 
-## Unreleased
+## v0.1.96
 
-- **Gunyah staging.** On the base Galaxy S25, automatic engine selection waits for the Gunyah runtime and
-  guest files. The configured engine is available while the guest is being prepared. Gunyah preflight names
-  missing runtime or guest files before One UI stops. The runtime tarball contains the host files.
-  [Guest build and staging instructions](gunyah.md#the-build-in-order). Shell syntax checked. No phone boot.
+**Update both the OneOS 0.5.197 APK (version code 326) and the OneiOS 0.1.96 runtime.** On a base Galaxy S25, you can now keep using your configured engine while preparing the separate Gunyah guest.
+
+### Galaxy S25 engine selection
+
+- **Automatic selection** now waits for OneOS to confirm that `/dev/gunyah`, the runtime components and the guest files are present on an SM-S931 series phone. If the check is incomplete or unavailable, OneOS uses the configured Hosted XNU or iKernel engine. Other models keep their existing defaults. [OneOS change](https://github.com/akshaynexus/OneOS/commit/4fe0b42d65b750b6591c0b85f47ce9288771b972) · [App update](https://github.com/akshaynexus/OneiOS/commit/22d94e4682c21a4fb05bed4a1e4cc3e612378767)
+- **Manual choices take priority.** If you select Gunyah and a required file is missing, the runtime stops before shutting down One UI, names the missing component and explains how to proceed. First boot can still create `data.img`. If an existing data disk is invalid, restore a verified backup before switching. [Runtime checks](https://github.com/akshaynexus/OneiOS/commit/eb24106f12300d510f9233065d5d9f71cb09782f) · [Switch preflight](https://github.com/akshaynexus/OneiOS/commit/467b9812b8c9c6d20cb8e6a15d260c50eb39f448)
+
+### What you need for Gunyah
+
+The runtime includes the host components. You still need to build the iOS guest locally and run `oneios-tool build gunyah stage` to install the guest files under `/data/local/tmp/oneos-ios`. No Apple firmware is bundled. [Build and staging guide](https://github.com/akshaynexus/OneiOS/blob/v0.1.96/docs/gunyah.md#the-build-in-order)
+
+### Release builds
+
+- [APK content checks](https://github.com/akshaynexus/OneiOS/commit/2a2c220bccc8e5de8c9d0be020730c7e951cd6df) now scan entries in parallel and keep diagnostics in entry order. Set `JOBS` to limit concurrency.
+- [The release script](https://github.com/akshaynexus/OneiOS/commit/396c8e78b4c609675e8ecdd4a18f89fe921fc5e9) starts the APK build while preparing the host `oneios-tool` once for the runtime and SAPD kit. The Android CLI still builds separately.
+- This release reuses the [hosted kernel pins](https://github.com/akshaynexus/OneiOS/blob/v0.1.96/kernel/release-kernel.txt) for 24A446 and 24B156 and the Gunyah host bundle from v0.1.95. The host build inputs are unchanged.
+
+### Validation
+
+No automated test suites or phone boots were run for this release. The [earlier Galaxy S25 boot](https://github.com/akshaynexus/OneiOS/blob/v0.1.96/docs/s25.md) predates these changes.
+
+[All OneiOS changes](https://github.com/akshaynexus/OneiOS/compare/v0.1.95...v0.1.96) · [All OneOS changes](https://github.com/akshaynexus/OneOS/compare/73fcc6b9...4fe0b42d)
 
 ## v0.1.95
 
