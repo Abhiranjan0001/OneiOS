@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- **Gunyah staging.** Preflight names missing runtime or guest files before One UI stops.
+- **Gunyah staging.** On the base Galaxy S25, automatic engine selection waits for the Gunyah runtime and
+  guest files. The configured engine is available while the guest is being prepared. Gunyah preflight names
+  missing runtime or guest files before One UI stops. The runtime tarball contains the host files.
   [Guest build and staging instructions](gunyah.md#the-build-in-order). Shell syntax checked. No phone boot.
 
 ## v0.1.95

@@ -380,6 +380,13 @@ is unchanged. See [first switch](../docs/building.md#first-ikernel-switch-on-iph
   rollback), keeps its return guard thread at `SCHED_FIFO` 50 when granted, never grabs side keys, and kills and reaps
   every descendant on exit or stop before restoring the panel.
 
+## 4c. Gunyah readiness
+
+OneOS root status emits `@@RESULT gunyah 1` when it finds `/dev/gunyah`, the Gunyah runtime components and
+the guest files in `/data/local/tmp/oneos-ios`. A missing result or `@@RESULT gunyah 0` keeps the configured
+engine as the automatic choice. An explicit Gunyah selection still passes `gunyah` to the switch so its
+preflight can report missing inputs before stopping One UI. See [Gunyah setup](../docs/gunyah.md#the-build-in-order).
+
 ## 5. What xnuhost must do for the switch
 
 - **Stay in its mount namespace**, with every process it starts (iOS task processes included). The return
