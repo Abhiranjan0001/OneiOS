@@ -312,6 +312,16 @@ mod ndk {
             let rc = unsafe { std::mem::transmute::<usize, InitStream>(volume().init)(STREAM_MUSIC, 0, steps) };
             (rc, steps)
         }
+        fn set_speaker_index_only(&self, index: i32) -> i32 {
+            let v = volume();
+            // No live mute getter once One UI stops. Even a compatibility overload on
+            // a newer device might forward an implicit false, so refuse mixed exports.
+            if v.set == 0 || v.set_muted != 0 {
+                return -libc::ENOTSUP;
+            }
+            // SAFETY: the non-null three-argument symbol above names this exact signature.
+            unsafe { std::mem::transmute::<usize, SetIndex>(v.set)(&MEDIA, index, DEVICE_OUT_SPEAKER) }
+        }
         fn set_volume_index(&self, index: i32) -> i32 {
             let v = volume();
             // SAFETY: as above; the `muted` form (Android 16 and later) when there is one.

@@ -10,6 +10,7 @@
 #include <linux/fib_rules.h>
 #include <net/if.h>
 #include <poll.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +42,9 @@ struct br_pdn_state {
     uint8_t prefix;
     int changed_mtu;
     bool raised, address_added, route_added, rule_added;
+    // Wi-Fi was primary when the rule was added: the rule matches only
+    // traffic bound to the PDN interface. Delete with the same selector.
+    bool rule_oif;
     char *scratch;
     struct pdn_file uplink, resolv;
 };
@@ -125,12 +129,40 @@ static int rule(struct br_pdn_state *p, bool add) {
         struct fib_rule_hdr r;
         struct attr32 priority;
         struct { struct rtattr attr; uint8_t protocol, pad[3]; } proto;
+        struct { struct rtattr attr; char name[RTA_ALIGN(sizeof PDN_NETDEV)]; } oif;
     } msg = {
         .r = { .family = AF_INET, .table = RT_TABLE_MAIN, .action = FR_ACT_TO_TBL },
         .priority = { { RTA_LENGTH(4), FRA_PRIORITY }, PDN_RULE_PREF },
         .proto = { { RTA_LENGTH(1), FRA_PROTOCOL }, RTPROT_STATIC, { 0 } },
+        .oif = { { RTA_LENGTH(sizeof PDN_NETDEV), FRA_OIFNAME }, PDN_NETDEV },
     };
-    return transact(&msg.h, sizeof msg, add ? RTM_NEWRULE : RTM_DELRULE, add, &p->rule_added);
+    // Without the interface selector the rule sends all unmarked traffic to
+    // the main table, whose default route is the PDN.
+    size_t len = p->rule_oif ? sizeof msg : offsetof(__typeof__(msg), oif);
+    return transact(&msg.h, len, add ? RTM_NEWRULE : RTM_DELRULE, add, &p->rule_added);
+}
+
+// True when uplink.state names a primary interface other than the PDN, as
+// publish_uplink() reads it. A missing or unreadable file means no Wi-Fi.
+static bool wifi_primary(const char *scratch) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/uplink.state", scratch);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char *text = malloc(PDN_FILE_LIMIT + 1);
+    ssize_t n = text ? read(fd, text, PDN_FILE_LIMIT) : -1;
+    close(fd);
+    bool wifi = false;
+    if (n > 0) {
+        text[n] = 0;
+        for (const char *line = text; line && *line; ) {
+            const char *end = strchr(line, '\n');
+            if (!strncmp(line, "primary=", 8) && strncmp(line + 8, "rmnet_", 6)) wifi = true;
+            line = end ? end + 1 : NULL;
+        }
+    }
+    free(text);
+    return wifi;
 }
 
 static int snapshot(int fd, struct link_state *link) {
@@ -383,7 +415,11 @@ static int apply(struct br_pdn_net *net, const qmi_wds_settings *s, const char *
     int rc = configure_link(fd, p, s);
     close(fd);
     if (rc) goto failed;
-    if (s && (route(p, true) || rule(p, true) || publish_uplink(p, s, mask))) goto failed;
+    if (s) {
+        p->rule_oif = wifi_primary(scratch);
+        if (p->rule_oif) fprintf(stderr, "pdn: Wi-Fi is primary, policy rule limited to %s\n", PDN_NETDEV);
+        if (route(p, true) || rule(p, true) || publish_uplink(p, s, mask)) goto failed;
+    }
     return 0;
 failed:
     {

@@ -1,6 +1,10 @@
 # Native XNU Kernel + Project Treble VM Acceleration (`/dev/kvm` Primary, `/dev/gunyah` Workaround)
 
-> **Status: Host-tested only — not yet booted on a phone.**
+> **Status:** `/dev/kvm` and `bin/oneios-gunyah` remain **host-tested only**. The `/dev/gunyah` native-EL1 XNU path
+> (`24A446`, `oneios_defconfig` without `CONFIG_XNU_HOSTED=y`) has been **booted on a real phone** on a
+> locked-bootloader Galaxy S25 (`SM-S931B`, `SM8750`, GKI `6.6.127`) via `Droid-VM/crosvm` to Home Screen at 120 Hz
+> with Adreno 830 Metal 3D, 8-core CLPC, 6.5 GB 2 MiB hugepages, and clean in-place return to One UI (see
+> [s25.md](s25.md) "Base S25 (`SM-S931B`): Native-EL1 Gunyah bring-up (2026-12-13)").
 > **Galaxy S24 Ultra default is unchanged:** `vm-backend=xnuhost` remains the default, `oneios-tool build image PROFILE`
 > without `--vm-backend` is byte-for-byte unchanged, and `kernel/build-hosted.sh` / `oneios_hosted_defconfig` are
 > untouched. `xnuhost`'s `switches:` log line is byte-for-byte unchanged (`line: false` on all VM backend switches).
@@ -43,7 +47,7 @@ translation:
 | Path | Target devices | Kernel build | Hypervisor / runner | Host HAL bridge | `vm-backend` | Status |
 |---|---|---|---|---|---|---|
 | **Primary native VM (`/dev/kvm`)** | Most unlocked Android phones (AOSP / MediaTek / Exynos / Pixel / KVM-enabled Snapdragon) | `kernel/build-native-vm.sh` (`oneios_defconfig`, no `CONFIG_XNU_HOSTED=y`) | `/dev/kvm` via `crosvm` (`--hypervisor kvm`, no Gunyah needed) | Project Treble (`hw-backend=auto\|treble`) | `kvm` or `auto` | **Host-tested only — not yet booted on a phone** |
-| **Qualcomm / Samsung unlocked workaround (`/dev/gunyah`)** | Unlocked / permissive Snapdragon devices exposing `/dev/gunyah` instead of `/dev/kvm` | `kernel/build-native-vm.sh` (`oneios_defconfig`, no `CONFIG_XNU_HOSTED=y`) | `/dev/gunyah` via `crosvm` (`--hypervisor gunyah`) + out-of-tree GPL-2.0 `.ko` modules | Project Treble (`hw-backend=auto\|treble`) | `gunyah` or `auto` | **Host-tested only — not yet booted on a phone** |
+| **Qualcomm / Samsung Gunyah path (`/dev/gunyah`)** | Permissive / unlocked Snapdragon devices exposing `/dev/gunyah` instead of `/dev/kvm` (including locked-bootloader SM8750 Galaxy S25 `SM-S931B` on GKI 6.6) | `kernel/build-native-vm.sh` (`oneios_defconfig`, no `CONFIG_XNU_HOSTED=y`) | `/dev/gunyah` via `crosvm` (`--hypervisor gunyah`) + out-of-tree GPL-2.0 `.ko` modules | Project Treble or direct SDE KMS + `evdev` | `gunyah` or `auto` | **Phone-verified on `SM-S931B` (`crosvm` + `24A446`, 120 Hz Metal 3D, 6.5 GB); `bin/oneios-gunyah` host-tested only** |
 | **Locked-bootloader / temp-root default (`xnuhost`)** | Galaxy S24 Ultra (`SM-S928*`, locked bootloader, KernelSU) and any host without `/dev/kvm` or unsigned Gunyah | `kernel/build-hosted.sh` (`oneios_hosted_defconfig`, `CONFIG_XNU_HOSTED=y`) | Hosted Linux process (`bin/xnuhost`, no hypervisor) | `samsung` (S24 Ultra default) or `treble` | `xnuhost` (**default**) | Active S24 Ultra default |
 
 ---
@@ -99,9 +103,8 @@ an unlocked SM8750 device or a custom-kernel SM8650 build where unsigned Gunyah 
    - `gunyah_kvcalloc` (SM8650 large-table allocation workaround),
    - `gh_unmovable` (unmovable Gunyah CMA/guest pages),
    - `udmabuf` (on GKI 6.1 kernels that do not build `CONFIG_UDMABUF=y` in; stock S24 Ultra already has `/dev/udmabuf`).
-   - **Licensing boundary:** these kernel modules are GPL-2.0 (see [references.md](references.md), `Droid-VM/gunyah_host_mod`)
-     and are **never** bundled in OneiOS's MIT runtime package. `oneios-tool package` explicitly refuses any `*.ko`
-     (including `*.ko.gz`, `*.ko.xz`, `*.ko.zst`) placed in a runtime staging directory.
+   - These kernel modules are GPL-2.0 (see [references.md](references.md), `Droid-VM/gunyah_host_mod`). For the
+     Galaxy S25, `oneios-tool build package --with-gunyah` puts them in the runtime package's `lib/gunyah`, beside crosvm.
 4. **2 MiB hugepage / CMA pool vs One UI way-back cost:**
    - Gunyah requires contiguous guest memory backed by 2 MiB hugepages / CMA (`gunyah-mem-mib`).
    - Reserving a large hugepage pool removes that RAM from Android's reclaimable pool while active. `gunyah-mem-mib=0`
@@ -130,6 +133,35 @@ scripts/bg.sh kernel-native-vm kernel/build-native-vm.sh
 # -> out/kernel-native-vm/builds/<build id>/{xnu.macho, xnu.macho.build.json, series.txt}
 # -> linked as out/kernel-native-vm/current
 ```
+
+#### Galaxy S25 Gunyah default (patches by Cris)
+
+By default (`GUNYAH_OVERLAY=1`) the script builds for **iOS 27 on Gunyah on the Galaxy S25** (`SM-S931B`, `pa1q`), the
+phone where [Cris](https://github.com/crisazas) booted it. It applies the Galaxy S25 patches by Cris from
+`kernel/native-vm/gunyah/`, copied verbatim from the `ios` branch of `crisazas/OneOS` (Apache-2.0; the upstream parts
+keep their own licenses, see `kernel/native-vm/gunyah/README.md`). The patches change files that the hosted kernel
+also uses, so the script applies them only in a git worktree under `$KERNEL_OUT/src`, never in this checkout. Commit
+first: uncommitted changes are not in the worktree.
+
+- `oneios/0*.patch`: applied to the worktree (series, `board.toml`, defconfig, prelink pairs, drivers).
+- `oneios/oneos-gunyah-*.patch`: copied into `kernel/device/patches/xnu-12377/` of the worktree.
+- `armcpu/*.patch`: copied into `kernel/patches/armcpu/` of the worktree.
+- `unixnu-droidvm/*.patch`: applied to the worktree's `external/UniXNU-droidvm` after `kernel/fetch.sh`.
+
+`kernel/build-native-vm.sh --overlay-only` prepares the worktree and stops. CI runs it (`.github/workflows/gunyah.yml`)
+on every change to the overlay, the native-VM build, the Gunyah crate or the switch.
+
+**Gunyah is the default engine only on the Galaxy S25 (`SM-S931*`).** On every other phone the app offers it as an
+option marked "not tested on this phone" (OneOS: Settings, engine Gunyah). The S25 Ultra's 1440x3120 panel needs the
+split SDE plane mode and a 1440x3120 simple framebuffer; `runtime/scripts/oneios_gunyah.sh` picks both from
+`ro.product.model`. It is not tested on an S25 Ultra. `GUNYAH_OVERLAY=0` builds the plain native tree for `/dev/kvm`.
+
+The switch takes `engine=gunyah` (from the app, or `engine=gunyah` in `xnuhost.conf`). It does not start xnuhost: after
+its preflight it starts the runtime's Gunyah session, `runtime/scripts/oneios_gunyah.sh`, the same way as the KernelSU
+boot module does. That session stops One UI, runs crosvm (`lib/gunyah/crosvm`) on `/dev/gunyah` through
+`bin/oneios-gunyah` and owns the return to One UI. The switch refuses `engine=gunyah` when `/dev/gunyah`, the session,
+`bin/oneios-gunyah`, `lib/gunyah/crosvm` or the staged images are missing. xnuhost's `vm-backend` default stays
+`xnuhost`. Section 9 has the whole Galaxy S25 build.
 
 Prelink the resulting `xnu.macho` into a native VM `kernel.kc` before building the image set (see [building.md](building.md)
 section 3 and [kernel/prelink/README.md](../kernel/prelink/README.md)).
@@ -265,15 +297,112 @@ KVM is a separate hypervisor and remains uncategorized in the current telemetry 
 
 ## 8. Verification status
 
-- **Host-tested only — not yet booted on a phone.**
-- Verified on the build host:
+- **Phone-verified (`/dev/gunyah` native-EL1 XNU on Galaxy S25 `SM-S931B`, 2026-12-13):**
+  - Locked-bootloader `SM-S931B` (`S931BXXUCDZIF`, SM8750, GKI `6.6.127`, Diabl0w RAM temp-root) booted native-EL1 iOS
+    27.0.1 (`24A446`) via `Droid-VM/crosvm` (`--protected-vm-pseudo-unprotected`, `DROIDVM_SHIM_PARCEL_MB=1024`,
+    `--virt-cpufreq-upstream`, `--kms-display`, `refresh-rate=120`) + `udmabuf msm_prime` (kCFI-checked) +
+    `gh_hugepage_reserve` v11 to Lock Screen, Home Screen, Settings, and stock apps (`owner-staged-apps=1`) at
+    `120..120 Hz (fixed)` with Adreno 830 Metal 3D (`2.5–4.5 ms/frame`), 6,528 MiB 2 MiB hugepages, direct `evdev`
+    multitouch, and clean in-place return to One UI. See [s25.md](s25.md) and
+    [`crisazas/OneOS`](https://github.com/crisazas/OneOS/tree/ios) (`ios` branch).
+- **Host-tested only (`/dev/kvm` and `bin/oneios-gunyah`):**
   - Native VM kernel preflight and image-builder `--vm-backend` flag validation, hosted-kernel build-record refusal,
     `--allow-hosted-kernel` escape hatch, and `overlay/userland/xnuhost.conf` emission
     (`bash scripts/image/test-vm-backend.sh` and `kernel/build-native-vm.sh --check`).
   - Switch catalog + `xnuhost` config parsing, validation, error messages, precedence, and unchanged `switches:` line
     (`cargo test -p oneios-switches -p xnuhost --lib`).
-  - `oneios-package` manifest emission with/without `bin/oneios-gunyah` and `.ko` kernel-module refusal
+  - `oneios-package` manifest emission with/without `bin/oneios-gunyah`, and `.ko` host modules packed
     (`cargo test -p oneios-package`).
-  - `oneios-tool build package --with-gunyah` staging, `gunyah_runner` manifest field, default-absent manifest check, and `.ko`
-    refusal (`runtime/package/test.sh`).
+  - `oneios-tool build package --with-gunyah` staging, `gunyah_runner` manifest field, default-absent manifest check, and
+    `lib/gunyah` (crosvm and the host modules) (`runtime/package/test.sh`).
   - Static repository invariants (`.github/scripts/check-tracked-files.sh && .github/scripts/check-invariants.sh`).
+
+---
+
+## 9. The Galaxy S25 Gunyah runtime (by Cris)
+
+[Cris (crisazas)](https://github.com/crisazas) booted iOS 27 (`24A446`) in native EL1 on a locked-bootloader Galaxy S25
+(`SM-S931B`, `pa1q`) over Qualcomm's Gunyah, with no unlocked bootloader and no flashed partition. OneiOS carries his
+stack as its Gunyah runtime, beside xnuhost and ikernel, under the Apache License 2.0
+([CREDITS.md](../CREDITS.md) lists what came from where). Cris tested it on the base S25 only.
+
+<p align="center">
+  <img src="images/gunyah/lockscreen-s25-gunyah.jpg" alt="iOS 27 Lock Screen in native EL1 on a Galaxy S25" width="270" />
+  &nbsp;&nbsp;
+  <img src="images/gunyah/homescreen-s25-gunyah.jpg" alt="iOS 27 Home Screen in native EL1 on a Galaxy S25" width="270" />
+</p>
+
+Cris measured these results on his S25: 120 Hz direct KMS scanout of a 1179x2556 frame buffer, Adreno 830 Metal at
+1.5 to 4.2 ms a frame, all 8 Oryon cores with XNU's CLPC, native `en0` Wi-Fi and AirDrop, Bluetooth and AirPods, audio,
+haptics, sensors and the hardware video codecs with no Android HAL, about 7.1 to 7.4 GiB of guest RAM, and about 3 to
+8 % idle CPU. Hold Vol+ and Vol- for 1.5 s to return to One UI.
+
+### Where the parts are
+
+| Part | Where | Built by |
+|---|---|---|
+| kernel patches, storage driver, `unixnu.toml` | `kernel/native-vm/gunyah/` | `kernel/build-native-vm.sh` (`GUNYAH_OVERLAY=1`) |
+| the launch plan, KMS sentinel, Wi-Fi and hardware bridges | `runtime/gunyah/` (`bin/oneios-gunyah`), `runtime/bridges/` | `oneios-tool build runtime` |
+| the session (stops One UI, starts crosvm, returns) | `runtime/scripts/oneios_gunyah.sh` | packed by `build package --with-gunyah` |
+| the KernelSU boot module | `runtime/gunyah/ksu/oneios-gunyah-boot` | packed by `build package --with-gunyah` |
+| crosvm, edk2, host modules, hugepage module | patches in `runtime/gunyah/patches/`, shims in `runtime/gunyah/shim/` | `oneios-tool build gunyah host` |
+| UniXNU.efi, DarwinBoot.efi, verified root, ADT, trust cache, boot disk | `out/gunyah/` | `oneios-tool build gunyah loaders policies adt disk` |
+
+`oneios-tool build gunyah` fetches each pinned project into `out/gunyah/src` at its commit and applies the patches. The
+pins are Rust constants in `tools/oneios-tool/crates/oneios-tool/src/build_gunyah/mod.rs`. The host modules build in the
+pinned Android DDK container, so the host needs Docker for `host-mods` and `hugepage`. crosvm needs the Android NDK
+(`ANDROID_NDK_HOME`), Rust 1.85.1 (`rustup toolchain install 1.85.1`), meson and libclang. The firmware needs edk2's
+usual tools (gcc-aarch64-linux-gnu, nasm, iasl, uuid-dev) and Clang. The disk needs dosfstools and mtools.
+
+### The build, in order
+
+```sh
+B=24A446
+P='profiles/ios-27.0.1-iPhone18,2.toml'
+
+# 1. The kernel inputs (the iPhone identity tree), and the image set (os.img, systemos.img, app.img, data.seed)
+scripts/image/kernel-inputs.sh "$P"
+oneios-tool build image "$P" --repo . --vm-backend gunyah --no-kernel --out out/image-gunyah/$B
+
+# 2. The owner key and the verified root of the three images (writes out/gunyah/verified-root/RootAnchor.c)
+oneios-tool build gunyah policies
+
+# 3. The native-EL1 kernel with Cris's patches (reads RootAnchor.c), then its prelink into
+#    out/kernel-native-vm/$B/kernel.kc (section 5, step 1)
+kernel/build-native-vm.sh
+
+# 4. The Adreno 830 Metal add-on
+oneios-tool build guest
+
+# 5. The firmware loaders, the ADT and trust cache, and the boot disk
+oneios-tool build gunyah loaders adt disk
+
+# 6. crosvm, edk2 and the host modules, then the runtime package that carries them in lib/gunyah
+oneios-tool build gunyah host
+oneios-tool build runtime
+oneios-tool build package --with-gunyah
+
+# 7. On the phone: the package (as for every engine), then the images and the disk
+oneios-tool build gunyah stage
+```
+
+`oneios-tool build gunyah all` runs steps 2, 5 and 6's `host` in one command once steps 1, 3 and 4 are done. Install
+the boot module on the phone with `oneios_gunyah.sh --install-ksu-module` from the staged runtime. It also installs the
+`gh-hugepage-reserve` module when the package carries it. Then pick the Gunyah engine in the app, or run the session
+from the KernelSU module's action button.
+
+Every runtime package of CI and of `scripts/release/release.sh` carries the Gunyah runtime by default. The
+`gunyah-host` job of `.github/workflows/release.yml` runs step 6's `oneios-tool build gunyah host` (the NDK, Rust 1.85.1,
+edk2's tools and the DDK container). A main build caches its output by the inputs (`runtime/gunyah`,
+`src/build_gunyah`). The `runtime-package` job then runs `build package --with-ikernel --with-gunyah`, and
+`.github/scripts/check-release-runtime.sh` refuses a package without `bin/oneios-gunyah` and `lib/gunyah`. The release
+script does the same and keeps the host files in `out/release-cache` (`--gunyah-host-dir DIR` takes a folder built
+before, `--no-gunyah` leaves the Gunyah runtime out). `.github/workflows/gunyah.yml` still tests the Rust parts, the
+switch preflight and the kernel overlay on each Gunyah change. The kernel compile and the boot disk stay manual,
+because they need Apple files.
+
+### Not yet done
+
+- Heavy blur and modal animations (Shortcuts, Photos) stutter: many small GPU allocations cross Gunyah and crosvm.
+- The base S25 has no UWB, so Precision Finding does not work. AirPods pairing and AirTag discovery use BLE and work.
+- The S25 Ultra and every phone other than the base S25 are not tested.

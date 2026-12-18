@@ -1,5 +1,10 @@
 # OneiOS
 
+> [!WARNING]
+> **Known limitation: Apple ID sign-in and FairPlay do not work.**
+> Only basic App Store browsing while signed out works. Apple ID sign-in and verification, App Store downloads and purchases, and FairPlay-protected content are not supported.
+> **Please don't open issues for these known limitations.** Report unrelated bugs separately.
+
 [![Join the OneiOS Discord](https://img.shields.io/badge/Discord-Join%20community-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/wpWrNSDP7v)
 [![CI status on main](https://img.shields.io/github/actions/workflow/status/akshaynexus/OneiOS/release.yml?branch=main&event=push&label=CI&style=flat-square&logo=githubactions&logoColor=white)](https://github.com/akshaynexus/OneiOS/actions/workflows/release.yml?query=branch%3Amain+event%3Apush)
 [![Latest release](https://img.shields.io/github/v/release/akshaynexus/OneiOS?label=Release&style=flat-square&logo=github&color=007AFF)](https://github.com/akshaynexus/OneiOS/releases/latest)
@@ -88,7 +93,7 @@ Check the **model number and chipset**, not just the phone name. A device profil
 | [Galaxy S25+](docs/s25.md) (`SM-S936B`) | 27.2.1 | Experimental. On-device sessions are documented; heat and graphics have been reported as problems. |
 | [Galaxy S26 Ultra](docs/s26.md) (`SM-S948B`) | 27 | Experimental. A fork reached the first frame with 3D acceleration; return to One UI is unverified. |
 | [Galaxy A56](docs/a56.md) (`SM-A566E`, Exynos 1580) | 16.5 | Experimental. Reached past the Lock Screen with touch on v0.1.24; stability is still limited. |
-| [Galaxy A55](docs/a55.md) (`SM-A556E`, Exynos 1480) | 16.5 | Experimental. A fork reached SpringBoard. The merged build defaults to 2D and still needs an on-device retest. |
+| [Galaxy A55](docs/a55.md) (`SM-A556E`, Exynos 1480) | 16.5 | Experimental. A fork reached SpringBoard. The merged build tries Xclipse 3D by default (`gpu=auto`) and falls back to 2D; it still needs an on-device retest. |
 | [Galaxy A35](docs/a35.md) (`SM-A356B`, Exynos 1380) | 16.5 | Experimental hosted-only 2D. A fork reached the lock screen; touch and return to One UI remain unverified. |
 | [Xiaomi Mi A3](docs/laurel-sprout.md) (`laurel_sprout`) | 27.0.1, 27.2.1 | Experimental standalone Treble port. First frames on both versions; Metal acceleration verified on 27.2.1. Lock Screen and a responsive UI remain unverified. |
 | [Galaxy S26 Exynos](profiles/host-galaxy-s26-exynos-s5e9965.toml) (`m1s`, Exynos 2600) | 27 target | Profile only. Defaults to 2D; no hardware boot confirmed. |
@@ -177,11 +182,13 @@ Full documentation and keyboard shortcuts: [tools/oneios-gui/README.md](tools/on
 | Area | Current status | Details |
 |---|---|---|
 | **Camera** | Working for still photos on the S24 Ultra, iOS 27.3. All four rear cameras and the front saved JPEGs. Apple RAW development was verified on wide and ultrawide. | [Phone evidence](docs/port-handoff/rear-hal.md) and [remaining checks](docs/camera-todo.md) |
-| **App Store / Apple ID** | FairPlay bridge active & App Store launches; compat shims + activation guard in [PR #140](https://github.com/akshaynexus/OneiOS/pull/140) pending phone test | [docs/userland.md](docs/userland.md) |
+| **App Store, Apple ID, and FairPlay** | Only basic App Store browsing while signed out works. Apple ID (Apple Account) sign-in and verification do not work yet. FairPlay is not fully working; App Store downloads, purchases, and protected content are not supported. | [docs/userland.md](docs/userland.md) |
 | **Audio & Safari video** | Speaker, volume keys, and HEVC encode work; slight audio crackles and Safari YouTube preroll stalls still being tuned | [docs/hardware.md](docs/hardware.md) §6 |
 | **Motion sensors** | Auto-brightness & flashlight work; general motion sensors bridge is still WIP | [docs/hardware.md](docs/hardware.md) §7 |
 | **Galaxy A56 GPU (`AMFI`)** | Boots iOS 16.5 to Lock Screen/SpringBoard; `OneiOSRadeonGL` `AMFI ns25/0xdd` fix tracked in [#98](https://github.com/akshaynexus/OneiOS/issues/98) | [docs/a56.md](docs/a56.md) |
 | **Out of scope** | Face ID, Apple Wallet / Apple Pay, and native cellular calls/SMS are not planned | — |
+
+Apple ID sign-in and verification, App Store downloads and purchases, and FairPlay failures are known limitations. Please do not open issues for them. If you encounter a separate bug, report it on its own without the known Apple ID, App Store, or FairPlay symptoms.
 
 Resolved historical bringup issues and per-release test notes are tracked in [docs/releases.md](docs/releases.md) and [docs/hardware.md](docs/hardware.md).
 

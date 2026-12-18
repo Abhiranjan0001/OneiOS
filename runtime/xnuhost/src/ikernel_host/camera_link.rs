@@ -1315,6 +1315,13 @@ fn close_helper(helper: &mut Option<HelperSession>) {
     }
 }
 
+fn raw_camera_allowed(setting: Option<&std::ffi::OsStr>, is_s26: bool) -> bool {
+    match setting {
+        Some(value) => value != std::ffi::OsStr::new("0"),
+        None => !is_s26,
+    }
+}
+
 fn stream_peer(
     peer: OwnedFd,
     incoming: &mut Incoming,
@@ -1330,7 +1337,12 @@ fn stream_peer(
         return;
     };
     let opened = Instant::now();
-    let raw_allowed = std::env::var_os("ONEIOS_CAMERA_RAW").as_deref() != Some(std::ffi::OsStr::new("0"));
+    // Native iKernel does not run the hosted session's host_env_apply. Detect the
+    // physical S26 when no override is supplied; other devices keep RAW by default.
+    let raw_setting = std::env::var_os("ONEIOS_CAMERA_RAW");
+    let is_s26 = raw_setting.is_none()
+        && onebridges::hw::host_read("", "").is_ok_and(|facts| facts.model.starts_with("SM-S948"));
+    let raw_allowed = raw_camera_allowed(raw_setting.as_deref(), is_s26);
 
     if helper.as_ref().is_some_and(|h| h.camera.is_gone()) {
         logi!("ikernel: camera: previous helper exited; respawning");
@@ -2000,6 +2012,15 @@ mod tests {
         parser.feed(&[OP_RAW_RENDERED, 1, 3, OP_RAW_RENDERED, 1, 4], &mut commands).unwrap();
         assert_eq!(&commands[3..], &[GuestCommand::RawRendered(3), GuestCommand::RawRendered(4)]);
         assert!(parser.feed(&[OP_RAW_RENDERED, 1, 5], &mut commands).is_err());
+    }
+
+    #[test]
+    fn raw_camera_default_is_scoped_and_explicit_setting_wins() {
+        use std::ffi::OsStr;
+        assert!(!raw_camera_allowed(None, true));
+        assert!(raw_camera_allowed(None, false));
+        assert!(raw_camera_allowed(Some(OsStr::new("1")), true));
+        assert!(!raw_camera_allowed(Some(OsStr::new("0")), false));
     }
 
     #[test]

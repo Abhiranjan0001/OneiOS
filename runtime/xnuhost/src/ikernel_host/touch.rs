@@ -86,19 +86,62 @@ impl Axis {
     }
 }
 
+/// Host-side rim snap for the start of a gesture (iDroid `PanelView.RIM_MM`): iOS only
+/// recognizes status-bar, Control Center and Home swipes when the contact begins at the
+/// screen edge, while Samsung panels often report the first touch a few millimetres inside.
+/// MOVE is raw; UP repeats the last delivered position.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rim {
+    /// Height of each snap band as a fraction of the panel (0..=0.25).
+    pub band_y: f32,
+}
+
+/// Physical active panel height, calibrated from the S26 Ultra's 3120 rows at about 505 yPPI.
+/// Do not derive this from guest DPI or from a selected display mode.
+pub fn physical_panel_height_mm(model: &str) -> u32 {
+    if model.starts_with("SM-S948") {
+        157
+    } else {
+        0
+    }
+}
+
+impl Rim {
+    /// The top/bottom band for `mm` millimetres on a calibrated panel.
+    /// `None` disables snapping when the setting is off or the geometry is unknown.
+    pub fn from_mm(mm: u32, physical_height_mm: u32) -> Option<Self> {
+        if mm == 0 || physical_height_mm == 0 {
+            return None;
+        }
+        let band_y = (mm as f32 / physical_height_mm as f32).clamp(0.0, 0.25);
+        Some(Self { band_y })
+    }
+
+    pub fn snap_y(self, y: f32) -> f32 {
+        if y <= self.band_y {
+            0.0
+        } else if y >= 1.0 - self.band_y {
+            1.0
+        } else {
+            y
+        }
+    }
+}
+
 /// A slot as the device says it and as ikernel was last told.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Slot {
     id: i32,
     x: i32,
     y: i32,
     sent_id: i32,
     sent: (i32, i32),
+    sent_y: f32,
 }
 
 impl Default for Slot {
     fn default() -> Self {
-        Slot { id: -1, x: 0, y: 0, sent_id: -1, sent: (0, 0) }
+        Slot { id: -1, x: 0, y: 0, sent_id: -1, sent: (0, 0), sent_y: 0.0 }
     }
 }
 
@@ -107,6 +150,7 @@ pub struct Touch {
     pub ax: Axis,
     rotate: u32,
     pub ay: Axis,
+    rim: Option<Rim>,
     slots: [Slot; SLOTS],
     cur: usize,
     dropping: bool,
@@ -115,10 +159,15 @@ pub struct Touch {
 
 impl Touch {
     pub fn new(ax: Axis, ay: Axis) -> Touch {
+        Self::with_rim(ax, ay, None)
+    }
+
+    pub fn with_rim(ax: Axis, ay: Axis, rim: Option<Rim>) -> Touch {
         Touch {
             rotate: 0,
             ax,
             ay,
+            rim,
             slots: [Slot::default(); SLOTS],
             cur: 0,
             dropping: false,
@@ -176,8 +225,8 @@ impl Touch {
                     out.extend_from_slice(&wire::time(ns));
                 }
                 // a new contact in the same slot within one frame: the old one lifts first
-                let (x, y) = point(s.sent.0, s.sent.1);
-                out.extend_from_slice(&wire::touch(i as u32, Phase::Up, x, y));
+                let (x, _) = point(s.sent.0, s.sent.1);
+                out.extend_from_slice(&wire::touch(i as u32, Phase::Up, x, s.sent_y));
                 Phase::Down
             } else if s.sent_id < 0 && s.id >= 0 {
                 Phase::Down
@@ -190,10 +239,17 @@ impl Touch {
                 out.extend_from_slice(&wire::time(ns));
             }
             let (x, y) = if phase == Phase::Up { s.sent } else { (s.x, s.y) };
-            let (x, y) = point(x, y);
-            out.extend_from_slice(&wire::touch(i as u32, phase, x, y));
+            let (px, py) = point(x, y);
+            let mut y = if phase == Phase::Up { s.sent_y } else { py };
+            if phase == Phase::Down {
+                if let Some(rim) = self.rim {
+                    y = rim.snap_y(y);
+                }
+            }
+            out.extend_from_slice(&wire::touch(i as u32, phase, px, y));
             s.sent_id = s.id;
             s.sent = (s.x, s.y);
+            s.sent_y = y;
         }
         out
     }
@@ -460,7 +516,7 @@ fn native_touch_present() -> bool {
     })
 }
 
-fn open_devices(rotate: u32, policy: WakePolicy) -> Vec<Device> {
+fn open_devices(rotate: u32, policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
     let mut out: Vec<Device> = Vec::new();
     let mut have_touch = false;
     let native_touch = native_touch_present();
@@ -503,7 +559,10 @@ fn open_devices(rotate: u32, policy: WakePolicy) -> Vec<Device> {
                     policy == WakePolicy::FirmwareAndAodTaps
                 );
             }
-            Some(Touch { rotate, ..Touch::new(ax, ay) })
+            if let Some(rim) = rim {
+                logi!("ikernel: input: rim snap band {:.2}% of panel height at top and bottom", rim.band_y * 100.0);
+            }
+            Some(Touch { rotate, ..Touch::with_rim(ax, ay, rim) })
         } else {
             logi!("ikernel: input {} \"{}\" keys, not grabbed", path, name);
             None
@@ -528,8 +587,9 @@ impl Reader {
         boost: Option<Arc<KgslBoost>>,
         rotate: u32,
         policy: WakePolicy,
+        rim: Option<Rim>,
     ) -> Option<Reader> {
-        let devices = open_devices(rotate, policy);
+        let devices = open_devices(rotate, policy, rim);
         if devices.is_empty() {
             logi!("ikernel: input: no touchscreen or side key under /dev/input");
             return None;
@@ -943,6 +1003,73 @@ mod tests {
         t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), &mut none);
         let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
         assert_eq!(r[1], wire::ClientMsg::Touch { finger: 1, phase: Phase::Up as u32, x: 0.25, y: 0.0 });
+    }
+
+    #[test]
+    fn rim_snaps_down_at_top_and_bottom_but_not_move_or_middle() {
+        let physical_height = physical_panel_height_mm("SM-S948B");
+        let rim = Rim::from_mm(5, physical_height).unwrap();
+        assert!((rim.band_y - 5.0 / 157.0).abs() < 1e-6);
+        assert!(Rim::from_mm(0, physical_height).is_none());
+        assert!(Rim::from_mm(5, physical_panel_height_mm("SM-S942B")).is_none());
+
+        let mut t = Touch::with_rim(Axis { min: 0, max: 4095 }, Axis { min: 0, max: 4095 }, Some(rim));
+        let mut none = || None;
+        // 50/4095 is inside the 5 mm top band (~130 axis units): DOWN snaps to 0.
+        t.event(&ev(EV_ABS, ABS_MT_SLOT, 0), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 7), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 1000), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 50), &mut none);
+        let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(r[1], wire::ClientMsg::Touch { finger: 0, phase: Phase::Down as u32, x: 1000.0 / 4095.0, y: 0.0 });
+
+        // MOVE stays at the digitizer's coordinate, even inside the same band.
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 60), &mut none);
+        let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(
+            r[1],
+            wire::ClientMsg::Touch { finger: 0, phase: Phase::Move as u32, x: 1000.0 / 4095.0, y: 60.0 / 4095.0 }
+        );
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), &mut none);
+        t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none);
+
+        // Middle of the panel is untouched.
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 8), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 2000), &mut none);
+        let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(
+            r[1],
+            wire::ClientMsg::Touch { finger: 0, phase: Phase::Down as u32, x: 1000.0 / 4095.0, y: 2000.0 / 4095.0 }
+        );
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), &mut none);
+        t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none);
+
+        // 4050/4095 is inside the bottom band: DOWN snaps to 1.0.
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 9), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 4050), &mut none);
+        let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(r[1], wire::ClientMsg::Touch { finger: 0, phase: Phase::Down as u32, x: 1000.0 / 4095.0, y: 1.0 });
+    }
+
+    #[test]
+    fn stationary_edge_tap_and_slot_replacement_do_not_jump() {
+        let axis = Axis { min: 0, max: 1000 };
+        let mut t = Touch::with_rim(axis, axis, Rim::from_mm(5, 157));
+        let mut none = || None;
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 7), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 20), &mut none);
+        let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(r[1], wire::ClientMsg::Touch { finger: 0, phase: Phase::Down as u32, x: 0.0, y: 0.0 });
+
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 8), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 980), &mut none);
+        let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(r[1], wire::ClientMsg::Touch { finger: 0, phase: Phase::Up as u32, x: 0.0, y: 0.0 });
+        assert_eq!(r[2], wire::ClientMsg::Touch { finger: 0, phase: Phase::Down as u32, x: 0.0, y: 1.0 });
+
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), &mut none);
+        let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        assert_eq!(r[1], wire::ClientMsg::Touch { finger: 0, phase: Phase::Up as u32, x: 0.0, y: 1.0 });
     }
 
     #[test]

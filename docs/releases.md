@@ -1,6 +1,55 @@
 # Releases
 
+## v0.1.94
+
+**OneiOS runtime 0.1.94** pairs with **OneOS 0.5.194** (Android version code 323). Update both to get the new upgrade checks and engine selection. [OneOS source](https://github.com/akshaynexus/OneOS/commit/a22cd1d6042166e85be2ac45a24e4f0bc57e6a10)
+
+> [!IMPORTANT]
+> The App Store supports basic browsing while signed out. Apple ID sign-in and verification, App Store downloads and purchases, and FairPlay-protected playback remain unsupported. [Known limitations](https://github.com/akshaynexus/OneiOS/pull/386)
+
+### Upgrading iOS
+
+- OneOS checks prerequisites before an iKernel upgrade. The runtime checks for enough space to keep a rollback copy **before downloading** and preserves hard links when migrating data. [OneOS #27](https://github.com/akshaynexus/OneOS/pull/27) · [#356](https://github.com/akshaynexus/OneiOS/pull/356) · [#355](https://github.com/akshaynexus/OneiOS/pull/355)
+- Upgrade progress works on older Android shells. If an upgrade fails, you can opt in to a report that distinguishes copying errors from rollback failures. OneOS also flags known Apple ID and FairPlay issues before previewing a report and keeps your draft. [OneOS #28](https://github.com/akshaynexus/OneOS/pull/28) · [OneOS #27](https://github.com/akshaynexus/OneOS/pull/27) · [OneOS #31](https://github.com/akshaynexus/OneOS/pull/31)
+
+### Galaxy devices
+
+- **Galaxy S25 (SM-S931 series)** defaults to Gunyah in OneOS. The S25 Ultra and other models keep their existing defaults. Gunyah requires a separately staged launcher and is marked untested on other phones. [Setup and requirements](https://github.com/akshaynexus/OneiOS/blob/v0.1.94/docs/gunyah.md) · [#382](https://github.com/akshaynexus/OneiOS/pull/382) · [OneOS #32](https://github.com/akshaynexus/OneOS/pull/32)
+- **Galaxy S25 Ultra** keeps Wi-Fi traffic on Wi-Fi when the cellular fallback route is active. [#379](https://github.com/akshaynexus/OneiOS/pull/379)
+- **Galaxy S26 Ultra** recognizes swipes that start just inside the top or bottom edge. Still photos use processed YUV by default. S Pen fixes improve hover exit and preserve the order of side-button events. [#347](https://github.com/akshaynexus/OneiOS/pull/347) · [#352](https://github.com/akshaynexus/OneiOS/pull/352) · [#350](https://github.com/akshaynexus/OneiOS/pull/350)
+- **Galaxy A55 (experimental)** tries Xclipse 530 3D acceleration automatically and falls back to 2D if the plug-in is missing or the self-test fails. The GPU check now runs that test on the A55. [#383](https://github.com/akshaynexus/OneiOS/pull/383)
+
+### Audio, connectivity and reliability
+
+- iKernel takeover can map iOS speaker volume to verified Android media steps. The handoff checks the active route and attempts to restore the original volume on exit. [#353](https://github.com/akshaynexus/OneiOS/pull/353)
+- Bluetooth keeps existing links and scan state if a reset fails. Wi-Fi joins with a password now report WPA2 or WPA3 Personal correctly. [#351](https://github.com/akshaynexus/OneiOS/pull/351) · [#381](https://github.com/akshaynexus/OneiOS/pull/381)
+- iKernel rechecks whether a socket is ready before delivering an event. SAPD kit discovery now handles release lists sent without a content length. [#384](https://github.com/akshaynexus/OneiOS/pull/384) · [#378](https://github.com/akshaynexus/OneiOS/pull/378)
+
+### Build and validation
+- **Release validation.** This build was not booted on the S24 Ultra. The speaker handoff was covered by host mocks and still needs on-device route and restore verification.
+
+- CI runs more Android builds and tests in parallel and verifies reused artifacts before packaging. [#364](https://github.com/akshaynexus/OneiOS/pull/364) · [#368](https://github.com/akshaynexus/OneiOS/pull/368) · [#372](https://github.com/akshaynexus/OneiOS/pull/372)
+- **Earlier phone tests** on the [S26 Ultra](https://github.com/akshaynexus/OneiOS/blob/v0.1.94/docs/s26.md) covered S Pen hover, the original edge gestures and JPEG output from five camera routes. Final edge calibration and telephoto quality still need review. [Cris’s S25 test](https://github.com/akshaynexus/OneiOS/blob/v0.1.94/docs/s25.md) reached the Home Screen at 120 Hz and returned to One UI using the fork’s Gunyah launcher.
+- **Host tests only** for Bluetooth reset handling and the standalone Gunyah binary. The A55’s new graphics default still needs a phone boot. The earlier device results do not validate this exact release.
+
+[Full runtime changelog](https://github.com/akshaynexus/OneiOS/compare/v0.1.93...v0.1.94) · [Full OneOS changelog](https://github.com/akshaynexus/OneOS/compare/fa6445de...a22cd1d6)
+
 ## Unreleased native runtime
+
+- **GPU check on the A55.** The OneOS GPU check runs `gpuctl` with no argument. On a phone without KGSL,
+  0.1.94's whole run read the words after the first one with `args[2..]`, which panicked there, so
+  `gpuctl` ended with signal 6 before any GPU work (issue 391). The run now reads them safely and still adds
+  `--heap` on the A55. Host-tested only.
+
+- **GPU maps on the Fold5.** A BO's GPU map now tries again when KGSL answers `ENOMEM` for a range it
+  still holds, as it did for `EEXIST`, with the flush of every context and four short waits
+  ([gpu.md](gpu.md)). This is for the Fold5 report of issue 389 (backboardd ends after GPU page faults
+  and "has no GPU memory"). Host-tested only.
+
+- **Takeover on every phone.** The host table no longer refuses `session-mode=takeover` (and so iKernel) on a
+  phone. `xnuhost --host-info` prints `takeover=untested` for a phone where it was not tested, the switch and
+  the session log a warning, and the switch still refuses the `takeover=no` of a runtime up to 0.1.94. The
+  Galaxy Fold5 report of issue 390 was this refusal. Host-tested only ([booter.md](booter.md) 2.9d).
 
 - **OneiOS companion.** The [native installer](https://github.com/akshaynexus/OneiOS/commit/eb4ddc12b19e1827ba70172e14ecfc2c634f3e04)
   places the signed UIKit app in `/Applications/OneiOS.app`. The local and CI release checks require its
@@ -230,6 +279,10 @@ the incomplete-installation warning. Tap it to review the cause and confirm repa
 **What root said** shows the copyable reason. Install the [matching runtime](https://github.com/akshaynexus/OneiOS/pull/305)
 for in-place cache repair without replacing iOS user data. Host-tested only.
 
+**OneOS report guidance (unreleased).** The app pin includes [OneOS #31](https://github.com/akshaynexus/OneOS/pull/31):
+manual reports that mention Apple ID or FairPlay in **What’s broken?** show a known-issue warning before preview.
+The draft stays intact so the reporter can remove those details and report a separate bug.
+
 **Native iOS 27.3 update (unreleased).** Pair the
 [updated OneOS APK](https://github.com/akshaynexus/OneOS/commit/fa6445dedcf42c6bf8b10ec2383d5a38671fd00c)
 with a [runtime containing `phone ikernel update-v54`](https://github.com/akshaynexus/OneiOS/commit/3aa7129739339a24d4611edde700b9c2984c041f).
@@ -360,7 +413,7 @@ window) around a ustar archive of regular files, `runtime.json` first, no top fo
 |---|---|
 | `runtime.json` | manifest, below |
 | iKernel GPU files in `bin/`, `lib/`, and `lib/guest/reims-graphics.bundle/` | With `--with-ikernel`, required Reims host library and shader compiler, Turnip, the Vulkan shim and four hooks, and the signed guest graphics bundle. Packaging checks the architecture and guest wire version and rejects an incomplete stack. Non-Adreno hosts use their vendor Vulkan driver. |
-| `bin/xnuhost`, `bin/ikernel`, `bin/ikernel-gpuhost`, other `bin/*` | the booter, native `ikernel` runtime binaries (GPL-3.0-or-later ports of `tiann/iDroid`, built and staged by default in `.github/workflows/release.yml` and `scripts/release/release.sh` via `oneios-tool build package --with-ikernel`), and helpers, arm64 Android, built from `runtime/Cargo.toml`, `runtime/ikernel/Cargo.toml`, and `runtime/ikernel-gpuhost/Cargo.toml` by `oneios-tool build runtime --with-ikernel` (cargo, linked by NDK 28.2.13676358's clang; [runtime/RUST.md](../runtime/RUST.md)). Without a runtime workspace: a placeholder (`runtime/package/placeholder-xnuhost.rs`, built by rustc alone, 1104 bytes; the C one was 968) that prints `xnuhost: not built yet ...` and exits 2. Optional `bin/oneios-gunyah` (static, built when `runtime/gunyah/Cargo.toml` is present or required with `oneios-tool build package --with-gunyah`, [gunyah.md](gunyah.md)) is included when staged and recorded as `"gunyah_runner": "bin/oneios-gunyah"` in `runtime.json` (omitted when absent) |
+| `bin/xnuhost`, `bin/ikernel`, `bin/ikernel-gpuhost`, other `bin/*` | the booter, native `ikernel` runtime binaries (GPL-3.0-or-later ports of `tiann/iDroid`, built and staged by default in `.github/workflows/release.yml` and `scripts/release/release.sh` via `oneios-tool build package --with-ikernel`), and helpers, arm64 Android, built from `runtime/Cargo.toml`, `runtime/ikernel/Cargo.toml`, and `runtime/ikernel-gpuhost/Cargo.toml` by `oneios-tool build runtime --with-ikernel` (cargo, linked by NDK 28.2.13676358's clang; [runtime/RUST.md](../runtime/RUST.md)). Without a runtime workspace: a placeholder (`runtime/package/placeholder-xnuhost.rs`, built by rustc alone, 1104 bytes; the C one was 968) that prints `xnuhost: not built yet ...` and exits 2. `bin/oneios-gunyah` (static, built when `runtime/gunyah/Cargo.toml` is present or required with `oneios-tool build package --with-gunyah`, which `.github/workflows/release.yml` and `scripts/release/release.sh` use by default, [gunyah.md](gunyah.md)) is included when staged and recorded as `"gunyah_runner": "bin/oneios-gunyah"` in `runtime.json` (omitted when absent) |
 | `bin/gpuctl`, `bin/bridgectl`, `bin/wifictl`, `bin/brightctl`, `bin/batteryctl`, `bin/thermalctl`, `bin/sensorctl`, `bin/displayctl, `bin/camctl`, `bin/encctl` | the phone checks, each a tool of its own that runs as root with One UI up (`docs/gpu.md`, `runtime/bridges/README.md`, `runtime/bridges/brightness/README.md`, `runtime/bridges/battery/README.md`, `runtime/bridges/thermal/README.md`, `runtime/bridges/sensors/README.md`, `runtime/display/README.md`, `runtime/bridges/camera/README.md`, `runtime/bridges/encoder/README.md`). The fork's **Hardware checks** screen runs them from the staged runtime (`oneios_root.sh check <id>`, the fork's `docs/oneios.md`) |
 | `bin/oneios-tool` | the Rust tools (`tools/oneios-tool`) for `aarch64-linux-android`, linked for API 30 by the NDK's clang and stripped (`oneios-tool build package` step 1b, [building.md](building.md) section 4). The OneOS app runs it as root from the staged runtime, one `oneios-tool serve` per flow (`oneios_root.sh tool`, [../oneos/interface.md](../oneos/interface.md) section 9) |
 | `lib/profiles/*.toml` | this repository's IPSW profiles (`profiles/`: the members' names, sizes and hashes, no Apple file), and its host records (`profiles/host-*.toml`: what is known of each host phone, read by no code; the S24 Ultra's names every model number, the SM-S928W too), for the phone's `oneios-tool serve` `fetch`: the OneOS app's Make iOS image fetches the IPSW's members with `$STAGE/runtime/lib/profiles/ios-27.2.1-iPhone18-2.toml` by default (27.0.1 remains selectable), and on a Galaxy A56 with `ios-16.5-a56.toml` (iOS 16.5 20F66, Apple's pins since 2026-11-23; docs/a56.md; `runtime/package/test.sh` checks it is packed) (a package path has no comma; `oneios-tool build package` step 1c) |
@@ -386,9 +439,8 @@ builds on their own machine from Apple's restore files (`scripts/image/`), and w
 enforces this on every package, and `runtime/package/test.sh` tests it:
 
 - by name: `kernelcache*`, `*cryptex*`, `.ipsw`, `.dmg`, `.aea`, `.img`, `.im4p`, `.img4`, `.kc`, `.trustcache`,
-  `BuildManifest.plist` and the rest of `.gitignore`'s firmware names; plus Linux kernel modules (`*.ko`, `*.ko.gz`,
-  `*.ko.xz`, `*.ko.zst`), so out-of-tree GPL host modules (such as Gunyah helper modules, [gunyah.md](gunyah.md)) can
-  never be bundled into the MIT runtime package;
+  `BuildManifest.plist` and the rest of `.gitignore`'s firmware names. Linux kernel modules (`*.ko`) are allowed: the
+  Galaxy S25 Gunyah host modules go in `lib/gunyah` ([gunyah.md](gunyah.md) section 9);
 - by content: IMG4/IM4P containers, AEA archives, disk images, dyld caches, and **every Mach-O**;
 - the one Mach-O allowed is our own XNU: an arm64 `MH_EXECUTE` with a build record next to it
   (`<name>.build.json`) written by `oneios-tool kernel build-record`: `builder` is `oneios-kernel`, `sha256` is the file's,
@@ -622,28 +674,39 @@ the hosted Metal plug-in for a selected target.
 
 ```
 plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check (~20s)
-       ├── host-tests   ubuntu-24.04   elf-check-test.sh + kernel/runtime/drivers/userland */tests/host.sh
+       ├── host-test-shards ubuntu-24.04 tool/iKernel tests, ELF and host scripts, runtime units/lint/ARM64 → host-tests
        ├── reims        xcode-27       signed arm64e guest for the runtime job
        ├── runtime      ubuntu-24.04   runtime/package/test.sh, oneios-tool build package, drm2kgsl/elf/members/phone-tool checks
        ├── apk          ubuntu-24.04   the OneOS app (submodule app/) and its checks (skipped unless app/ changed or release)
-       ├── apk-macos    xcode-27       ./gradlew test of the same app on a Mac (skipped unless app/ changed or release)
+       ├── apk-script-tests ubuntu-24.04 all StageScriptTest and OneiosScriptTest cases across ten lanes
+       ├── apk-macos    xcode-27       optional manual compatibility tests
        └─────────────── release        needs checks, host-tests, runtime and apk; a tag or a dispatch only
 ```
 
-`checks`, `host-tests`, `reims`, `apk`, and `apk-macos` can start in parallel after `plan` (subject to path filtering).
-`runtime` requires a successful `reims` job. APK-only and docs-only runs skip both.
+`checks`, `host-test-shards`, `reims`, `apk-build`, and `apk-script-tests` can start in parallel after `plan`.
+The `apk` verdict requires both the verified build and every shell-test shard.
+`runtime` requires either a successful `reims` job or verified guest files from the main cache. APK-only and docs-only runs skip both.
+The Reims Mac job restores compiled Cargo inputs for its `oneios-tool` builder. On a runtime CI push to `main`,
+an exact hit can also reuse the signed Reims bundle and guest helpers from a previous main run.
+`.github/scripts/reims-guest-cache.sh` hashes the guest producer and its source and signing inputs, including the
+shared Rust CLI and the pinned iKernel source. Unrelated Android host runtime edits do not change the key.
+Only a fresh build whose Xcode, iPhoneOS SDK and Rust build IDs match the script's pin can seed the cache. If the
+runner image updates, verify the new toolchain in a fresh build before updating the pin. The Linux
+cache job verifies both SHA-256 manifests before forwarding the files as an artifact in the current run. Runtime
+packaging verifies the manifests again and still runs all package checks. A miss or unusable cache falls back to
+Xcode. Pull requests, release tags and manual release runs still require freshly built guest files.
 
 | Trigger | Builds | Releases |
 |---|---|---|
-| a pull request, a push to `main` | `checks` always; `host-tests` + `runtime` when non-app/non-doc paths change; `apk` + `apk-macos` only when `app/` (or APK CI scripts) change; docs-only changes run `checks` only | nothing (the runtime package and APK are Actions artifacts) |
+| a pull request, a push to `main` | `checks` always; `host-tests` + `runtime` when non-app/non-doc paths change; `apk` and its Linux jobs only when `app/` (or APK CI scripts) change; docs-only changes run `checks` only | nothing (the runtime package and APK are Actions artifacts) |
 | a tag `vN.N.N` or `vN.N.N-suffix` on `main` | all build jobs (skipped if `release.sh` already published that tag) | the runtime and the APK on the release of the tag |
-| a dispatch on `main` (Actions, "build and release", Run workflow; inputs `version` and `both` / `runtime only` / `apk only`) | `checks` plus runtime (`host-tests` + `runtime`) and/or `apk` (+ `apk-macos`) as selected | the release `v<version>`, its tag made at the dispatched commit when missing |
+| a dispatch on `main` (Actions, "build and release", Run workflow; inputs `version` and `both` / `runtime only` / `apk only`) | `checks` plus runtime (`host-tests` + `runtime`) and/or `apk` as selected (optionally run `apk-macos`) | the release `v<version>`, its tag made at the dispatched commit when missing |
 | a dispatch of `metal-plugin` (Actions; input `target`, default `iPhone18,2 24B156`) | the selected Metal plug-in on `xcode-27` | no release; a separate Actions artifact |
 
 - **plan**: decides whether the run releases, the version (`0.0.0-ci` when not), what it builds, and `refs_key` (the
   pinned `virglrenderer` + `XnuPrelink` commits for reference caching). For a pull request or a branch push, it
   path-filters both directions: docs-only (`docs/` and top-level `*.md`) skips both runtime and APK; runtime/kernel/tools
-  changes skip `apk` and `apk-macos`; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be
+  changes skip APK jobs; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be
   `N.N.N[-suffix]` and its commit on `main`. A tag whose GitHub release already exists (published from a build machine by
   `scripts/release/release.sh`, "Releasing from a build machine" below) skips the redundant duplicate tag build.
 - **checks**: lightweight ~20s gate on every run: `app/` must be an empty submodule folder; no firmware and no Python in
@@ -666,30 +729,45 @@ plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files,
   The target must have a checked-in hooks file before any toolchain fetch; a successful run verifies the target marker,
   arm64e binaries, Mach-O check, build record and sidecar, and uploads a SHA-256 manifest. Missing build outputs fail the
   job. It does not publish a release or feed the runtime job.
-- **host-tests** and **runtime** run whenever non-app/non-doc paths change (or on a runtime release). Both
-  cache the pinned NDK (`28.2.13676358`), `~/.rustup`, Cargo workspaces via `Swatinem/rust-cache`, and the pinned
-  `external/virglrenderer`, `external/XnuPrelink` and `external/XnuPrelink-kb-fixtures`
-  checkouts (`scripts/setup/get-references.sh virglrenderer XnuPrelink`),
-  and compile with `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_RELEASE_DEBUG=0`, and `-p oneios-tool` in
-  `.github/scripts/setup-build.sh`. The Ubuntu 24.04 jobs resolve QEMU and Turnip build tools from Ubuntu's
-  package sources so unrelated mirrors cannot block those installs. **host-tests** (`SETUP_QEMU=1`) runs `runtime/package/elf-check-test.sh`,
-  `kernel/tests/host.sh`, and every executable `*/tests/host.sh` (`runtime/tests/host.sh`, `drivers/*/tests/host.sh`,
-  `userland/*/tests/host.sh`). It also checks the three pinned XnuPrelink fixtures, runs the phone benchmark
-  and [KB tests](port-handoff/kb-fixtures.md) and exercises [iKernel with eight test threads](port-handoff/awdl-test-isolation.md).
-  A separate [fileport run](port-handoff/fileport-limits.md) limits that process to 1,024 descriptors.
-  **runtime** (`SETUP_QEMU=0`) runs `runtime/package/test.sh`, fetches the kernel
+- A repository-owner PR with equivalent guest inputs can assemble the runtime on Linux using verified signed guest outputs from main. It still runs the full package and runtime checks. Fork PRs and releases retain fresh guest builds.
+- See [CI compile caches](ci-cache.md) for the package target paths, cache keys, and timing checks.
+- **host-tests** is the existing verdict check. On a runtime run, all six `host-test-shards` jobs must succeed;
+  a failed or skipped matrix does not pass the gate. The shards run the same focused tools and native iKernel tests,
+  ELF and kernel checks, and discover other tracked `*/tests/host.sh` scripts as before. The hosted runtime runs its
+  safety scripts and complete Rust workspace unit suite, host and Android Clippy/format checks, and ARM64 smoke/link
+  checks on separate runners. Only the ARM64 shard installs QEMU. Running `runtime/tests/host.sh` without arguments
+  still runs everything in its original order. The ELF, kernel and other shell checks use a locally built debug host
+  `oneios-tool`; the runtime release/Android build profile is unchanged. The CLI tests still validate the three pinned
+  XnuPrelink fixtures, phone benchmarks, [KB pairing](port-handoff/kb-fixtures.md) and native upgrades. The iKernel
+  shard still uses [eight test threads](port-handoff/awdl-test-isolation.md) and the separate
+  [1,024-descriptor fileport run](port-handoff/fileport-limits.md). Host shards restore separate Cargo caches and only
+  trusted main pushes save them. A cold run does not establish the warm timing.
+- **runtime** uses the pinned NDK (`28.2.13676358`), Rust and pinned reference caches. The Ubuntu 24.04 jobs resolve
+  QEMU and Turnip tools from Ubuntu's package sources so unrelated mirrors cannot block those installs.
+  `linux-tool` compiles the non-LTO Linux builder once. The package jobs, Hosted XNU and the Android CLI producer use the
+  same-run artifact after checking its checksum and commit. The Android CLI producer cross-compiles with the normal
+  release profile as soon as that builder is ready, independently of the Reims Mac job. Runtime packaging verifies
+  the Android artifact's checksum, commit and requested version, then applies its usual strip and ELF checks. The
+  package test lane still builds its own non-LTO throwaway Android fixtures. The host Rust test and Mac builds still
+  compile for their own profiles or platforms.
+  The parallel `package-tests` job runs `runtime/package/test.sh`; the `runtime-package` job fetches the kernel
   archives from every pin in `kernel/release-kernel.txt` plus the SHA-256-pinned guest plug-ins defined in
-  `.github/release-guest-pin.txt`, builds the Android GPU components [as described here](building.md#native-runtime-build-ikernel-and-phone-ikernel),
-  packages with `IKERNEL_DIR="$PWD/out/ikernel" oneios-tool build package --with-ikernel <version>`, verifies `drm2kgsl`,
+  `.github/release-guest-pin.txt`, verifies the same-run Hosted XNU stage and Android GPU components [as described here](building.md#native-runtime-build-ikernel-and-phone-ikernel),
+  built in parallel, and the same-run Galaxy S25 Gunyah host files of the `gunyah-host` job (`oneios-tool build gunyah
+  host`: crosvm, the edk2 firmware, the GKI 6.6 host modules and gh-hugepage-reserve; a main build caches them by their
+  inputs), then packages with `IKERNEL_DIR="$PWD/out/ikernel" GUNYAH_HOST_DIR=... oneios-tool build package --with-ikernel --with-gunyah <version>`, verifies `drm2kgsl`,
   `runtime/package/elf-check.sh`, archive members, and `.github/scripts/check-phone-tool.sh <version>`, and uploads the
   `oneios-runtime` artifact (`.tar.zst`, `.sha256`, `.runtime.json`, `oneios-tool-<version>-android-arm64`).
-  Both the runtime job and publish job reject missing kernels, Adreno/camera bundles, GPU addons, and A56 Metal/GL.
+  Both the runtime job and publish job reject missing kernels, Adreno/camera bundles, GPU addons, A56 Metal/GL, and
+  the Gunyah runtime (`bin/oneios-gunyah`, `"gunyah_runner"`, `lib/gunyah`'s crosvm, firmware and host modules).
   Both also check every native file in `scripts/release/ikernel-members.txt` against the manifest size and SHA-256.
   The local release script checks the same member list after extraction, including the empty wire marker.
   A new release is uploaded as a draft, then published after remote asset digests have been checked.
+  The `runtime` verdict still requires both jobs. A workflow edit can change their cache keys, so a cold build is
+  not a speed comparison if no compatible fallback is available.
   Dispatch with `publish=false` to verify a versioned build without creating a tag or release.
   If `docs/changelogs/v<VERSION>.md` exists, its contents are used in the release notes.
-- **apk** and **apk-macos** run when `app/`, APK CI scripts or the release workflow change, or for an APK release.
+- The **Linux APK jobs** run when `app/`, APK CI scripts or the release workflow change, or for an APK release.
   Ubuntu uses the runner's Android SDK platform 37 and build-tools 37.0.0, installing missing components with
   `sdkmanager`. This avoids extracting a cache over directories owned by the runner image. Both jobs install
   `.github/scripts/gradle-central.gradle` in Gradle's `init.d` before building the guest. For the guest and host,
@@ -727,17 +805,14 @@ plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files,
   on the phone (`53abb04`). Tested on the Linux PC: `./gradlew test` 679 tests, 0 failures, 75 skipped (the shell-script
   suites, which need dash, busybox or mksh, and one test gated on a real tool) and `assembleFullDebug`; not run on the
   phone.
-- **apk-macos**: the same checkout, token, JDK, SDK and guest app on `xcode-27`, then `./gradlew --continue test`
-  with Homebrew's folders taken off `PATH`, so that core:root's script tests use the harness's stand-ins over
-  macOS's own `stat`, `shasum`, `perl` and `awk` (a Mac without coreutils). GNU `timeout` is invoked by its absolute
-  Homebrew path, not added to the test `PATH`. Every test's start and end is in the log
-  (`--init-script .github/scripts/gradle-test-events.gradle`, failures with their whole exception); the last `STARTED`
-  event identifies a test that stalls. GNU `timeout` sends TERM to the Gradle process group after 50 minutes and KILL
-  after a 30-second grace period; the step limit is 55 minutes within the 60-minute job. This bounded process-group
-  timeout replaces the old watchdog, whose unbounded `jstack`/Gradle-stop diagnostics could themselves stall. On a
-  failure the job summary lists the failed tests; the reports and results are the artifact `oneos-tests-macos`.
-  Not a gate of the release. The macOS results are in
-  "macOS: the fork's unit tests" below.
+- **apk-script-tests**: the planner resolves one exact OneOS commit for all APK jobs. Ten Linux jobs run the
+  two slow root-script test classes; each checks Gradle's results for exactly its assigned tests, failing
+  on missing, repeated, failed or unexpectedly skipped cases. The same three fixture-gated integrations may
+  skip when their real tool or firmware profile is absent. The main Linux APK build still runs every other unit test,
+  builds and verifies the APK, and publishes only if the combined APK verdict passes.
+- **apk-macos**: select `macos_apk_tests` when manually dispatching an APK build to investigate host
+  compatibility. It is not part of normal PR/push CI and does not change the Reims Mac build.
+
 - **release**: needs runtime and apk (each a success, or skipped because the dispatch asked for the other only).
   Checks the commit is on `main` and that the tag, when it exists, is at the built commit (a tag is never moved);
   downloads the artifacts, checks their `.sha256` (the runtime's and the phone tool's; and that the APK is the file

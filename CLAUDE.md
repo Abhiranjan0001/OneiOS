@@ -54,6 +54,12 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > changes, and report the devices and validation level. Scope device-specific changes to the appropriate profile.
 > Keep the S24 Ultra phone-validation rule above and do not relax thermal or recovery safeguards.
 
+> **Keep the battery safeguard on by default (2026-12-16).** In Android takeover, a battery reading at or above
+> 55 C must request return to One UI on every device and hold the 60% CPU ceiling (or a stricter cap) until
+> return. Never remove it or disable it in device defaults. Any future exception must require an explicit
+> user-set argument or config opt-out and preserve the default. Keep a regression test for the default return
+> and latched cap, including when the case is cool or another cap is already active.
+
 > **Owner approval before disabling capabilities or downgrading backends (2026-11-29).** Never disable a working
 > capability flag (`supportsExtendedXR10Formats`, etc.) or revert a release backend (`metal2vulkan-rt` -> legacy
 > `624bab3`) as a stopgap without asking the owner first. `scripts/release/release.sh` defaults to `metal2vulkan-rt` and

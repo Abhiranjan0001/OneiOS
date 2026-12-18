@@ -130,8 +130,16 @@ done
 echo "thermal-cap test: pass (invalid and missing samples break the cooling streak)"
 
 # Battery level 3 at 55 C must request return even with the case at 35 C, preserving its 60% cap.
+new_fixture 350 549
+printf '350 549\n' > "$FIXTURE/thermal-next"
+run_cap || fail "below-limit battery CPU cap loop exited unsuccessfully"
+[ ! -e "$FIXTURE/data/local/tmp/oneios/session/return.request" ] || fail "54.9 C unexpectedly requested return"
+equals_file "$FIXTURE/data/local/tmp/oneios/control/cpu-cap.level" 2
+cleanup
+
 new_fixture 350 550
-: > "$FIXTURE/thermal-next"
+# Even after more than the normal recovery dwell, a pending return must keep level 3.
+printf '350 500\n350 500\n350 500\n350 500\n' > "$FIXTURE/thermal-next"
 run_cap || fail "battery CPU cap loop exited unsuccessfully"
 contains "level 3 (60 % of each policy's top; stricter cap from battery"
 contains "battery level 3: a return to One UI is asked"
@@ -140,7 +148,7 @@ equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1
 grep -F "battery limit: cell 55.0 C" "$FIXTURE/data/local/tmp/oneios/session/return.request" >/dev/null ||
     fail "battery level 3 did not record the return reason"
 cleanup
-echo "thermal-cap test: pass (battery level 3 requests return with a cool case)"
+echo "thermal-cap test: pass (battery return starts at 55 C and holds its cap even after cooling)"
 
 s25_fixture() {
     cat > "$FIXTURE/bin/getprop" <<'GETPROP'
@@ -239,8 +247,28 @@ no_drm_default
 printf 'host-info: device=galaxy-s24-ultra takeover=yes (old runtime)\n' > "$FIXTURE/host-info"
 OUTPUT=$(mode_check takeover)
 no_drm_default
+# Takeover on every phone (2026-12-18): an untested row or an unknown phone runs with a warning; a runtime up
+# to 0.1.94 (takeover=no) is still refused, because its xnuhost refuses the session there.
+printf 'host-info: device=galaxy-fold5 takeover=untested ipsw-profile=24B91034 (matched by ro.product.model=SM-F946B)\n' > "$FIXTURE/host-info"
+OUTPUT=$(mode_check takeover)
+contains 'Warning: Android takeover is not tested on this phone (device=galaxy-fold5 takeover=untested'
+contains 'MODE OK takeover'
+printf 'host-info: device=none takeover=untested (unknown phone; read: ro.product.model=SM-A556B)\n' > "$FIXTURE/host-info"
+OUTPUT=$(mode_check takeover)
+contains 'Warning: Android takeover is not tested on this phone (device=none'
+contains 'MODE OK takeover'
+printf 'host-info: device=galaxy-fold5 takeover=no (old runtime)\n' > "$FIXTURE/host-info"
+if OUTPUT=$(mode_check takeover 2>&1); then
+    fail 'takeover=no was not refused'
+fi
+contains 'is older than the takeover on every phone'
+printf 'host-info: device=galaxy-s24-ultra takeover=yes (matched)\n' > "$FIXTURE/host-info"
+OUTPUT=$(mode_check takeover)
+if printf '%s\n' "$OUTPUT" | grep -q 'not tested on this phone'; then
+    fail 'tested phone warned'
+fi
 cleanup
-echo 'takeover preflight test: pass (DRM profile requires matching runtime and card, respects overrides)'
+echo 'takeover preflight test: pass (DRM profile requires matching runtime and card, respects overrides; untested phones warn, old runtimes refused)'
 
 # A hosted image on its own passed the old native check. Exercise the same
 # read-only decision as the app without ever invoking a real phone session.

@@ -154,7 +154,7 @@ does not establish scanout or a safe return.
 - **Boot.** Stage the matching runtime and verified 24B156 set with rollback copies. Check
   `phone sums`, `phone image-check`, `phone conf show` and [`xnuhost --selftest`](../../runtime/xnuhost/src/session/host.rs)
   (executable shared memfd, seccomp and `selftest: this host can run xnuhost`). Require unforced
-  `xnuhost --host-info` to report `device=galaxy-s25-fe takeover=no`. Confirm the effective `host:`
+  `xnuhost --host-info` to report `device=galaxy-s25-fe takeover=untested`. Confirm the effective `host:`
   line at launch. Verify `ram=auto`, `ram-giveback=0`, full prefault and `mlock` in `memory:`, no swapping
   and adequate return reserve. Keep thermal limits and recovery armed. Capture `phone log --follow --markers`
   and the complete session log. Check XNU, launchd, backboardd, SpringBoard, `gpu: 2D:`,

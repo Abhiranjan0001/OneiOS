@@ -273,8 +273,9 @@ Another word is refused by the preflight (`session-mode 'X' ... is not hosted or
 **`takeover`, before anything changes** (the switch's preflight; each a `PREFLIGHT REFUSED` line, One UI untouched):
 the stop list `takeover-stops=` of the image's `xnuhost.conf` (below) must be `default`, `none` or names of the list,
 each once; xnuhost of the staged runtime is asked, `runtime/bin/xnuhost --host-info [--config <each image xnuhost.conf>]`
-([docs/booter.md](../docs/booter.md) 2.9d); its line must say `takeover=yes` (the host table's S24 Ultra and S26 Ultra
-rows); a runtime without `--host-info` (from before 2026-11-23) is refused, and so is one from before `takeover-stops=`
+([docs/booter.md](../docs/booter.md) 2.9d); its line must say `takeover=yes` (a row of the host table where the takeover was tested) or `takeover=untested` (any
+other phone, since 2026-12-18: the preflight goes on and prints `Warning: Android takeover is not tested on this phone
+(...)`); `takeover=no` (a runtime up to 0.1.94, whose xnuhost refuses the session there) is refused; a runtime without `--host-info` (from before 2026-11-23) is refused, and so is one from before `takeover-stops=`
 when the image names it (xnuhost then refuses the conf); at least one cpufreq policy and the cell's temperature must be
 readable. The preflight then prints `Session mode: Android takeover (session-mode=takeover, from the app|the image's
 xnuhost.conf; host-info's line): iOS gets the touchscreen alone; Android's services stopped for the session: NAMES

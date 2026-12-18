@@ -47,13 +47,14 @@ swap_gb = 6
 [gpu]
 # [F] no KGSL. The Xclipse 530 is on `sgpu`, which speaks the amdgpu UAPI: /dev/dri/renderD128 version 3.42.0,
 #      device 0x73a0, family 147 (AMDGPU_FAMILY_XCLIPSE), 2 CUs, 1 shader engine; /dev/udmabuf 64 MiB / 1024 runs.
-# gpu=2d [I] for the first path: xnuhost's amdgpu 3D renderer carries the A56's Xclipse 540 (GFX11) Metal plug-in,
-#      untested on this older GFX10.3 part. `gpu=auto` can try it later once a phone passes its self-test.
+# gpu=auto (2026-12-18, #377; gpu=2d before): the session tries the shipped 20F66 radeonsi Metal plug-in (Mesa 0007
+#      maps an Xclipse GFX 10 to GFX10_3) after the self-test on the ram-heap RAM, and falls back to 2D when either
+#      fails. Not yet booted on an A55 with this default.
 chip_name = "Xclipse 530 (GFX10.3)"
 kgsl_device = "none"
 dri_device = "/dev/dri/renderD128"
 udmabuf = "[F] /dev/udmabuf, size_limit 64 MiB, list_limit 1024"
-backend = "2d"
+backend = "auto"
 
 [panel]
 # [F] the DRM connector's modes: 1080x2340@120hs, 1080x2340@60hs, 1080x2340@60phs. backlight `panel`, max 761.

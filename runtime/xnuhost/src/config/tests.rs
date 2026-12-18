@@ -1575,7 +1575,9 @@ fn a35_host_profile_allows_only_hosted_2d() {
     assert_eq!(c.session_mode, SessionMode::Hosted);
     assert_eq!(c.gpu, Gpu::TwoD);
     assert!(rig.finish(None, Some("galaxy-a35"), Some("gpu=3d")).is_err());
-    assert!(rig.finish(None, Some("galaxy-a35"), Some("session-mode=takeover")).is_err());
+    // The takeover runs on every phone (2026-12-18): untested here, so it warns, and it stays 2D.
+    let c = rig.finish(None, Some("galaxy-a35"), Some("session-mode=takeover")).unwrap();
+    assert!(c.session_mode == SessionMode::Takeover && c.gpu == Gpu::TwoD && c.takeover_untested_warning().is_some());
     fs::remove_dir_all(dir).ok();
 }
 
@@ -1876,6 +1878,7 @@ fn host_device() {
     assert_eq!(c.session_mode, SessionMode::Takeover);
     assert!(c.touch_exclusive);
     assert_eq!(c.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Treble);
+    assert_eq!(c.touch_rim_mm, 5);
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms, c.sensors_hz), (Some(448), 120_000, 20));
     // hz=60 and One UI's CPU ceilings (YMGPwcca/OneiOS integration/sm8850-upstream, the SM-S948B sessions of 2026-12-07).
     assert!(c.hz == 60 && c.clocks_top_oneui);
@@ -1889,6 +1892,7 @@ fn host_device() {
     assert!(
         c.host_line.contains("thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, hz=60, clocks-top=oneui")
             && c.host_line.contains("hw-backend-haptics=treble")
+            && c.host_line.contains("touch-rim-mm=5")
             && c.host_line.contains("ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"),
         "{}",
         c.host_line
@@ -1910,6 +1914,7 @@ fn host_device() {
     c.clocks_top_oneui = false;
     c.thermal_cap_uclamp_max = None;
     c.thermal_cap_dwell_ms = 0;
+    c.touch_rim_mm = 0;
     c.boot_args = off.boot_args.clone();
     c.hw = HwSettings::default();
     assert_eq!(c, off);
@@ -2239,7 +2244,8 @@ fn session_mode() {
     assert_eq!(c.host, find("galaxy-s22-plus"));
     assert_eq!((c.scale, c.corner_radius), (3, 34));
     assert!(c.session_mode == SessionMode::Hosted && !c.touch_exclusive);
-    assert!(mode_finish(&rig, s22, &["--set", "session-mode=takeover"]).is_err());
+    // An untested row runs the takeover when it is asked for (2026-12-18), with a warning.
+    assert!(mode_finish(&rig, s22, &["--set", "session-mode=takeover"]).unwrap().takeover_untested_warning().is_some());
     let mut c = Config::new();
     assert!(c.set("session-mode", "android").is_err() && c.set("session-mode", "").is_err());
     assert!(c.session_mode == SessionMode::Hosted && !c.given("session-mode"));
@@ -2294,17 +2300,28 @@ fn session_mode() {
     assert!(c.takeover_line().unwrap().contains("grabbed for iOS (not: touch-exclusive=0 was given); the side keys"));
     let c = mode_finish(&rig, &s24, &["--set", "session-mode=takeover", "--set", "touch-exclusive=0"]).unwrap();
     assert!(c.session_mode == SessionMode::Takeover && !c.touch_exclusive);
-    // Refused: a phone whose row does not allow it, an unknown phone, detection off, explicit takeover in bench/no-input.
-    let e = mode_finish(&rig, &a56, &takeover).unwrap_err();
+    // A tested phone has no warning. An untested row, an unknown phone and detection off run it with a warning.
+    assert!(mode_finish(&rig, &s24, &takeover).unwrap().takeover_untested_warning().is_none());
+    let c = mode_finish(&rig, &a56, &takeover).unwrap();
+    assert!(c.session_mode == SessionMode::Takeover && c.touch_exclusive && c.host == find("galaxy-a56"));
     assert_eq!(
-        e.to_string(),
-        "session-mode=takeover is not supported on this phone (galaxy-a56): the host table (runtime/bridges/hw/host_device.rs) does not allow it; session-mode=hosted is the session as before"
+        c.takeover_untested_warning().unwrap(),
+        "warning: session-mode=takeover is not tested on this phone (galaxy-a56): it runs, but the touchscreen grab, the switch's stops and the way back may not work as on the tested phones (runtime/bridges/hw/host_device.rs)"
     );
-    let e = mode_finish(&rig, &mia3, &takeover).unwrap_err();
-    assert!(e.to_string().contains("not supported on this phone (xiaomi-mi-a3)"));
-    let e = mode_finish(&rig, &pixel, &takeover).unwrap_err();
-    assert!(e.to_string().contains("not supported on this phone (no row of the host table)"));
-    assert!(mode_finish(&rig, &s24, &["--set", "session-mode=takeover", "--set", "host-device=none"]).is_err());
+    assert!(c
+        .takeover_line()
+        .unwrap()
+        .starts_with("session: Android takeover (session-mode=takeover; galaxy-a56 runs it untested): "));
+    let c = mode_finish(&rig, &mia3, &takeover).unwrap();
+    assert!(c.takeover_untested_warning().unwrap().contains("not tested on this phone (xiaomi-mi-a3)"));
+    let c = mode_finish(&rig, &pixel, &takeover).unwrap();
+    assert!(c.takeover_untested_warning().unwrap().contains("not tested on this phone (no row of the host table)"));
+    assert!(c.takeover_line().unwrap().contains("(session-mode=takeover; no row of the host table: untested)"));
+    let c = mode_finish(&rig, &s24, &["--set", "session-mode=takeover", "--set", "host-device=none"]).unwrap();
+    assert!(c.host.is_none() && c.takeover_untested_warning().is_some());
+    // Hosted has no takeover warning on any phone.
+    assert!(mode_finish(&rig, &a56, &[]).unwrap().takeover_untested_warning().is_none());
+    // Refused: explicit takeover in bench/no-input.
     let forced = ["--set", "session-mode=takeover", "--set", "host-device=galaxy-s24-ultra"];
     assert!(mode_finish(&rig, &pixel, &forced).unwrap().touch_exclusive); // a forced row is that row
     let e = mode_finish(&rig, &s24, &["--set", "session-mode=takeover", "--mode", "bench"]).unwrap_err();
@@ -2349,7 +2366,9 @@ fn session_mode() {
     assert!(c.session_mode == SessionMode::Takeover && c.touch_exclusive);
     let c = mode_finish(&rig, &s24, &["--set", "session-mode=hosted"]).unwrap();
     assert!(c.session_mode == SessionMode::Hosted && !c.touch_exclusive);
-    assert!(mode_finish(&rig, &a56, &[]).is_err());
+    // The image set's takeover on an untested phone runs, with a warning (refused until 2026-12-18).
+    let c = mode_finish(&rig, &a56, &[]).unwrap();
+    assert!(c.session_mode == SessionMode::Takeover && c.takeover_untested_warning().is_some());
     fs::remove_file(&conf).unwrap();
 
     // takeover-stops=: the switch's stop list, checked here (default, none, or names of TAKEOVER_STOPPABLE, each once),
@@ -2432,12 +2451,12 @@ fn session_mode() {
     );
     assert_eq!(
         host_info_line(&rig, &a56, None),
-        "host-info: device=galaxy-a56 takeover=no (matched by ro.product.model=SM-A566E)"
+        "host-info: device=galaxy-a56 takeover=untested (matched by ro.product.model=SM-A566E)"
     );
     assert!(host_info_line(&rig, &pixel, None)
-        .starts_with("host-info: device=none takeover=no (unknown phone; read: ro.product.model=Pixel 11 Pro "));
+        .starts_with("host-info: device=none takeover=untested (unknown phone; read: ro.product.model=Pixel 11 Pro "));
     assert!(host_info_line(&rig, &s24, Some("none"))
-        .starts_with("host-info: device=none takeover=no (host-device=none: detection off; read: "));
+        .starts_with("host-info: device=none takeover=untested (host-device=none: detection off; read: "));
     assert_eq!(
         host_info_line(&rig, &pixel, Some("galaxy-s26-ultra")),
         "host-info: device=galaxy-s26-ultra takeover=yes clocks-top=oneui (host-device=galaxy-s26-ultra (forced))"

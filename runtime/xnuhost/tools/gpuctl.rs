@@ -1268,6 +1268,63 @@ fn large(g: &mut Gpu) -> Result<(), Failed> {
     Ok(())
 }
 
+const KGSL_NODE: &str = "/dev/kgsl-3d0";
+
+/// A whole run on a phone without KGSL (no Adreno GPU), as the OneOS app's GPU check starts it: the amdgpu render
+/// node's self-test (`gpuctl amdgpu`) when there is one, else the one line that says 3D is not available.
+enum NoKgsl {
+    /// Run `gpuctl amdgpu` with these arguments (the render node's driver is the first line).
+    Amdgpu { heap: bool, why: &'static str },
+    /// The last line, and the exit status 1.
+    Line(String),
+}
+
+/// The self-test's RAM on this phone: a dma-heap dma-buf when the host row sets ram-heap=1 (the Galaxy A55, whose sgpu
+/// faults on a udmabuf import: docs/a55.md), a udmabuf when a known row does not (the Galaxy A56, the session's own
+/// path), and a dma-heap dma-buf on a phone no row knows (a heap import cannot hit that fault; a udmabuf could).
+fn heap_for(row: Option<&[&str]>, heap_node: bool) -> (bool, &'static str) {
+    match row {
+        Some(config) if config.contains(&"ram-heap=1") => (true, "the host row sets ram-heap=1"),
+        Some(_) => (false, "the host row keeps the guest RAM in udmabufs"),
+        None if heap_node => (true, "no host row: a dma-heap buffer, which every amdgpu kernel imports"),
+        None => (false, "no host row and no /dev/dma_heap/system"),
+    }
+}
+
+fn no_kgsl(dev: &dyn xnuhost::gpu3d_amdgpu::Dev, row: Option<&[&str]>, heap_node: bool) -> NoKgsl {
+    use xnuhost::gpu3d_amdgpu as amd;
+    match amd::node_check(dev, amd::DEFAULT_NODE) {
+        Ok(_) => {
+            let (heap, why) = heap_for(row, heap_node);
+            NoKgsl::Amdgpu { heap, why }
+        }
+        Err(why) => NoKgsl::Line(format!(
+            "FAILED at: the device nodes: {KGSL_NODE} is missing, so this phone has no Adreno GPU for this run. \
+             No amdgpu render node either ({why}): hardware 3D is not available, and 2D still works"
+        )),
+    }
+}
+
+/// This phone's host row's settings (runtime/bridges/hw/host_device.rs), if a row matches it.
+fn host_row() -> Option<&'static [&'static str]> {
+    let facts = onebridges::hw::host_read("", "").ok()?;
+    onebridges::hw::host_match(&facts).map(|(row, _)| row.config)
+}
+
+/// The arguments of `gpuctl amdgpu` for a whole run on a phone without KGSL: the words after the first one, -v when
+/// the run is verbose, and --heap when the host row asks for it. The OneOS app's GPU check runs gpuctl with no argument
+/// at all, so there may be no words after the first (issue 391: `args[2..]` there ended gpuctl with SIGABRT).
+fn whole_run_amdgpu_args(args: &[String], verbose: bool, heap: bool) -> Vec<String> {
+    let mut rest: Vec<String> = args.get(2..).unwrap_or_default().to_vec();
+    if verbose && !rest.iter().any(|a| a == "-v") {
+        rest.push("-v".to_owned());
+    }
+    if heap {
+        rest.push("--heap".to_owned());
+    }
+    rest
+}
+
 /// `gpuctl amdgpu [NODE] [--heap] [-v]`: the amdgpu self-test xnuhost runs at the start; the exit status.
 fn amdgpu(args: &[String]) -> i32 {
     use xnuhost::gpu3d_amdgpu as amd;
@@ -1346,6 +1403,22 @@ fn main() {
         eprintln!("usage: gpuctl [nodes|routes|probe|submit|large] [-v]\n       gpuctl amdgpu [NODE] [--heap] [-v]\n       gpuctl addon FILE [BUILD]");
         std::process::exit(2);
     }
+    // The whole run is KGSL's. Without /dev/kgsl-3d0 every step after `nodes` fails on the same missing node, so the
+    // run tests the GPU the phone has instead: an amdgpu render node's self-test (the Galaxy A55 and A56, Xclipse), with
+    // the RAM the host row's session uses, or one line that says 3D is not available.
+    if all && !std::path::Path::new(KGSL_NODE).exists() {
+        let heap_node = std::path::Path::new("/dev/dma_heap/system").exists();
+        match no_kgsl(&xnuhost::gpu3d_amdgpu::System, host_row(), heap_node) {
+            NoKgsl::Amdgpu { heap, why } => {
+                println!("{KGSL_NODE}: missing (no Adreno GPU); testing the amdgpu render node instead ({why})");
+                std::process::exit(amdgpu(&whole_run_amdgpu_args(&args, VERBOSE.load(Ordering::Relaxed), heap)));
+            }
+            NoKgsl::Line(line) => {
+                println!("{line}");
+                std::process::exit(1);
+            }
+        }
+    }
     if all || what == "nodes" {
         let bad = nodes();
         if !all {
@@ -1377,6 +1450,51 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NoNode;
+
+    impl xnuhost::gpu3d_amdgpu::Dev for NoNode {
+        fn open(&self, _: &str) -> Result<OwnedFd, gpu3d::Errno> {
+            Err(gpu3d::Errno(libc::ENOENT))
+        }
+        unsafe fn ioctl(&self, _: RawFd, _: u32, _: *mut libc::c_void) -> Result<(), gpu3d::Errno> {
+            unreachable!("nothing opened")
+        }
+    }
+
+    #[test]
+    fn a_phone_without_kgsl_or_amdgpu_gets_one_clear_line() {
+        let NoKgsl::Line(line) = no_kgsl(&NoNode, None, true) else { panic!("no render node: no self-test") };
+        assert!(line.starts_with("FAILED at: the device nodes: /dev/kgsl-3d0 is missing"), "{line}");
+        assert!(line.contains("No amdgpu render node either (/dev/dri/renderD128: "), "{line}");
+        assert!(line.ends_with("hardware 3D is not available, and 2D still works"), "{line}");
+        assert_eq!(line.lines().count(), 1);
+    }
+
+    /// Issue 391: the OneOS app runs `gpuctl` with no argument, so the whole run must not index past argv[0].
+    #[test]
+    fn a_whole_run_with_no_argument_gets_the_amdgpu_arguments() {
+        let words = |w: &[&str]| w.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(whole_run_amdgpu_args(&words(&["gpuctl"]), false, true), words(&["--heap"]));
+        assert_eq!(whole_run_amdgpu_args(&words(&["gpuctl"]), false, false), Vec::<String>::new());
+        assert_eq!(whole_run_amdgpu_args(&[], false, false), Vec::<String>::new());
+        assert_eq!(whole_run_amdgpu_args(&words(&["gpuctl", "-v"]), true, true), words(&["-v", "--heap"]));
+        assert_eq!(whole_run_amdgpu_args(&words(&["gpuctl", "all", "-v"]), true, false), words(&["-v"]));
+    }
+
+    #[test]
+    fn the_self_test_uses_the_ram_of_the_host_rows_session() {
+        let a55 = onebridges::hw::host_find("galaxy-a55").unwrap().config;
+        let a56 = onebridges::hw::host_find("galaxy-a56").unwrap().config;
+        // The A55's sgpu faults on a udmabuf import: never a udmabuf there, with or without the heap node.
+        assert!(heap_for(Some(a55), true).0);
+        assert!(heap_for(Some(a55), false).0);
+        // The A56's session imports udmabufs, so its check does too.
+        assert!(!heap_for(Some(a56), true).0);
+        // A phone no row knows: the heap where there is one.
+        assert!(heap_for(None, true).0);
+        assert!(!heap_for(None, false).0);
+    }
 
     #[test]
     fn rsp_bounds_reject_out_of_range() {

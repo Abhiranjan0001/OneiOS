@@ -795,12 +795,18 @@ the guest had already chosen that GPU address (`GEM_NEW`) and kept naming it in 
 - A fence wait retries `ETIMEDOUT` up to 12 x 5 s (`fences::wait_retired`); a timestamp still not proven retired keeps
   that submit's buffers, and the context's retired ones, mapped for the rest of the session (the quarantine) and skips
   their download. The parked-submit flush (`ctx_destroy`, `SUBMITQUEUE_CLOSE`, VA reuse) does the same.
+- A BO's map at its fixed GPU address (`mmap_svm_retrying`, 2026-12-18, issue 389): KGSL refuses a range it still
+  holds with `EEXIST`, or with `ENOMEM` on some kernels (`kgsl_iommu_set_svm_region`, seen on the Galaxy Fold5's SM8550).
+  On either errno the map flushes the context and tries again, then flushes every context, then waits 1, 2, 4 and 8 ms
+  between four more tries. Only the last refusal makes the blob `has no GPU memory`. A map that needed the flush of
+  every context or a wait logs `gpu: kgsl-svm: context N: 0x.. + K KiB mapped after T more tries (E)`. Before, only
+  `EEXIST` had one try after the context's flush.
 - Lasting log lines: `gpu: kgsl-svm: context N (name): blob R at 0x.. + K KiB has no GPU memory (E); its submits are
   refused until the guest drops it`, `gpu: kgsl-svm: context N (name): submit K refused: ...` (the 1st and every 100th),
   `gpu: kgsl-svm: host MemAvailable X MiB: a K KiB GPU buffer refused ...`, `gpu: kgsl-svm: context N: timestamp T
   of draw context D not retired ...; B buffers (M MiB) stay mapped`, and the 10 s line now ends with `kgsl M MiB held;
   unbacked BOs U, submits refused R, not retired W (Q MiB kept mapped), buffers refused for host memory F`.
-Host tests: `a_blob_the_host_cannot_back_keeps_the_context_off_the_gpu`,
+Host tests: `a_blob_the_host_cannot_back_keeps_the_context_off_the_gpu`, `held_va_is_mapped_after_retries`,
 `a_failed_set_iova_refuses_submits_until_the_guest_drops_the_address`,
 `buffers_of_a_submit_that_never_retires_stay_mapped`, `fences::tests::wait_retired_retries_timeouts_and_reports_the_rest`,
 `fences::tests::a_job_that_never_retires_runs_on_done_false`. The phone's proof: no `GPU PAGE FAULT` in `dmesg` and no

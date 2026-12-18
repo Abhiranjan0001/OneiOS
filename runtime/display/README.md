@@ -13,6 +13,10 @@ What the guest shows comes from its framebuffer driver (`kernel/patches/oneios-h
 console until `backboardd`'s first frame, then iOS. On the PC, `oneios-tool kernel display-capture` (tools/oneios-tool) is a
 client of `display.sock` in this helper's place: it says when the picture changed and writes it as PNGs.
 
+Before an iKernel takeover, `oneios-display --speaker-snapshot` only reads Media mute, index,
+maximum and the built-in speaker port through AudioManager. It creates no display layer or socket.
+No stable, positive, unmuted speaker snapshot means a nonzero exit. See [audio](../../docs/hardware.md#ikernel-takeover-speaker-handoff).
+
 The helper is Rust, the crate `oneios-display` of the runtime's workspace ([runtime/RUST.md](../RUST.md)), ported 1:1
 from C on 2026-11-23 (every log line, default and protocol layout). **The Rust helper first ran on the phone on
 2026-11-23** (iOS's frames on the screen, the session's `oneios-display:` lines; docs/booter.md 2.6a); every other

@@ -61,6 +61,10 @@ oneios-tool build ikernel guest --guest-parts netbench
   Android peer if no NDK is available. `build all --with-ikernel` builds the pair once. It remains
   in the output directory for `phone ikernel netbench`, outside the runtime package.
 
+CI may assemble `build package` with a verified same-checkout Hosted XNU stage
+(`ONEIOS_HOSTED_RUNTIME_STAGE`) and the separately built `IKERNEL_DIR`. Normal
+local builds require neither setting and keep the same release checks.
+
 One binary, `oneios-tool`, with a subcommand per tool. Each tool that replaces a Python script is compared with that
 script before it may replace it; the commands and the results are below. What is left: [todo_rust.md](todo_rust.md).
 
@@ -209,6 +213,29 @@ source archive, with a separate extraction for each target. Supply a local archi
 `--unicorn-tarball FILE` or `UNICORN_TARBALL`. Set `--unicorn-src DIR` or `UNICORN_SRC` to override
 `out/unicorn-src`. iOS patches `DIR/unicorn-2.1.4` and macOS uses `DIR/macos/unicorn-2.1.4` unchanged.
 See [the SAPD build](../../docs/sapd.md#the-build) for the complete kit.
+
+## build gunyah: the Galaxy S25 Gunyah runtime's host side (2026-12-18)
+
+`oneios-tool build gunyah [--build BUILD] [--images DIR] [--kernel-kc FILE] [--addon FILE] [--serial SERIAL]
+[--data-gb N] [--force] COMPONENT...` builds what the Gunyah runtime needs beside the runtime package. It is Cris's
+(crisazas) build scripts, ported to Rust (Apache-2.0, `src/build_gunyah/`). Each pinned project is fetched into
+`out/gunyah/src` at its commit, with the patches of `runtime/gunyah/patches/` applied, and built with its own tools.
+
+| Component | Output | Needs |
+|---|---|---|
+| `crosvm` | `out/gunyah/host/crosvm` | the NDK, Rust 1.85.1, meson, libclang |
+| `edk2` | `out/gunyah/host/edk2-gunyah.fd` | gcc-aarch64-linux-gnu, nasm, iasl, uuid-dev |
+| `host-mods` | `out/gunyah/host/mods/*.ko` | Docker (the pinned DDK image) |
+| `hugepage` | `out/gunyah/host/ksu/gh-hugepage-reserve` | Docker |
+| `loaders` | `out/gunyah/efi/UniXNU.efi`, `DarwinBoot.efi` | Clang, `external/Droid-VM-UniXNU` |
+| `policies` | `out/gunyah/verified-root/` (owner key, `RootAnchor.c`, `root-policies.bin`) | openssl, the image set |
+| `adt` | `out/gunyah/efi/kernel.kc.adt`, `kernel.kc.trustcache` | `external/UniXNU-droidvm`, the kernel inputs |
+| `disk` | `out/gunyah/droidvm-disk.img` | dosfstools, mtools, the prelinked kernel |
+| `stage` | the images and the disk in `/data/local/tmp/oneos-ios` on the phone | adb, root |
+
+`host` is `crosvm edk2 host-mods hugepage`. `all` is `host loaders policies adt disk`. `stage` runs only when named.
+`build package --with-gunyah` puts `out/gunyah/host` in the package's `lib/gunyah`. docs/gunyah.md section 9 gives the
+order of the whole build. Exit status: 0; 1 for a failed component (`build gunyah: WHY`); 2 for a wrong command line.
 
 ## build kit: the SAPD kit release archive (2026-12-10)
 
@@ -2737,8 +2764,9 @@ the guest executable and `--registry FILE` for a replacement guest registry.
 For the [OneOS upgrade](../../docs/building.md#stage-a-native-273-upgrade),
 `update-v54` requires a complete OneiOS companion kit before fetching firmware.
 An older host-assisted kit cannot replace a system that already has the app
-unless the kit supplies the companion. The tool compares copied data before
-registration. `prepare-v54 --check` reports unfinished system and disk
+unless the kit supplies the companion. Before registration the tool verifies the
+copied data and restores verified hard links split by the copy, without linking
+back to the original installation. `prepare-v54 --check` reports unfinished system and disk
 exchanges without modifying them. Normal preparation recovers the original
 pair under the stage lock.
 
@@ -2846,6 +2874,7 @@ oneios-tool phone ikernel firmware-offload --archive FILE.tar.zst # removes veri
 oneios-tool phone ikernel firmware-offload --archive FILE.tar.zst --restore # restore those trees to their original slot
 oneios-tool phone ikernel update-v54 --local /data/local/tmp/oneios --check # on device, identify the native build offline
 oneios-tool phone ikernel update-v54 --local /data/local/tmp/oneios # on device, fetch verified 24C69, migrate stopped 24B156 and select without booting
+                                              # the original iKernel root and disks must be on the stage filesystem
 oneios-tool phone ikernel upgrade-v54 --firmware inputs/24C69 # stage an independent guest and disk
 oneios-tool phone ikernel clean-v54 --firmware inputs/24C69 --check # verify leftover SystemOS transfer against the host copy
 oneios-tool phone ikernel clean-v54 --firmware inputs/24C69 # reclaim that duplicate only, safe during a live session
@@ -2972,7 +3001,7 @@ oneios-tool phone sparse-write OUT [--gunzip] [--expect-size N]   # stdin to OUT
 
 **The host phone in `status` (2026-11-21).** After `root: yes`, one line: `host: galaxy-s24-ultra (Galaxy S24 Ultra
 (SM-S928, SM8650)), matched by ro.product.model=SM-S928B; defaults: pen=auto, encoder=auto` (xnuhost's table's S24 Ultra row since 7c70ef93; this mirror followed on 2026-11-28), or for another known phone its
-defaults (`galaxy-s26-ultra ... defaults: ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1`, `galaxy-a56 ... defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend-haptics=treble, hw-backend-fallback=1`, `galaxy-a55 ... defaults: gpu=2d, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0`), or `host: unknown
+defaults (`galaxy-s26-ultra ... defaults: ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1`, `galaxy-a56 ... defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend-haptics=treble, hw-backend-fallback=1`, `galaxy-a55 ... defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0`), or `host: unknown
 phone (ro.product.model=... ...): xnuhost keeps today's defaults (host-device=NAME forces one)`. One `adb shell` call as
 the shell user: `getprop` of `ro.product.model`, `ro.product.device`, `ro.board.platform`, `ro.soc.model`,
 `ro.soc.manufacturer`, and `/sys/devices/soc0/{machine,soc_id}`, `/proc/device-tree/compatible`; matched in xnuhost's

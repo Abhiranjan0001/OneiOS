@@ -33,7 +33,7 @@ static ssize_t fake_reply(int fd, void *reply, size_t n, struct sockaddr *peer);
 static struct {
     int index, flags, mtu;
     uint32_t ip, mask;
-    bool route, rule, race_address;
+    bool route, rule, rule_oif, race_address;
     unsigned adds, deletes, changes;
     unsigned fail;
     struct nlmsghdr sent;
@@ -114,8 +114,18 @@ static ssize_t fake_send(int fd, const void *data, size_t n) {
         struct fib_rule_hdr *r = NLMSG_DATA(h);
         assert(r->family == AF_INET && r->table == RT_TABLE_MAIN && r->action == FR_ACT_TO_TBL);
         assert(attr((struct rtattr *)(r + 1), FRA_PRIORITY) == PDN_RULE_PREF);
+        // An optional output interface selector follows the protocol.
+        size_t base = NLMSG_LENGTH(sizeof *r) + RTA_SPACE(4) + RTA_SPACE(1);
+        bool oif = h->nlmsg_len > base;
+        if (oif) {
+            const struct rtattr *a = (const void *)((const char *)h + base);
+            assert(a->rta_type == FRA_OIFNAME && h->nlmsg_len == base + RTA_ALIGN(a->rta_len));
+            assert(!strcmp(RTA_DATA(a), PDN_NETDEV));
+        }
+        if (!add) assert(oif == sim.rule_oif);
         if (add && sim.rule) { sim.err = EEXIST; break; }
         sim.rule = add;
+        sim.rule_oif = add && oif;
         break;
     }
     default: assert(0 && "unexpected netlink request");
@@ -240,6 +250,27 @@ static void restore_files(void) {
     assert(!unlink("uplink.state") && !unlink("resolv.conf"));
 }
 
+static void wifi_primary_rule(void) {
+    struct br_pdn_net net = {0};
+    const char *states[] = {"primary=wlan0\n", "keep=1\nprimary=rmnet_data0\n", "keep=1\n"};
+    for (unsigned i = 0; i < 3; i++) {
+        reset();
+        replace("uplink.state", states[i]);
+        assert(!br_pdn_net_apply(&net, &cell, "."));
+        // Only a Wi-Fi primary limits the rule to the PDN interface.
+        assert(sim.rule && sim.route && sim.rule_oif == (i == 0));
+        br_pdn_net_restore(&net);
+        assert(!sim.rule && !sim.route && sim.adds == sim.deletes);
+        contains("uplink.state", states[i]);
+        assert(!unlink("uplink.state"));
+    }
+    reset();
+    assert(!br_pdn_net_apply(&net, &cell, "."));
+    assert(sim.rule && !sim.rule_oif);
+    br_pdn_net_restore(&net);
+    assert(!sim.rule);
+}
+
 static void replace_link(void) {
     reset();
     struct br_pdn_net net = {0};
@@ -286,6 +317,7 @@ int main(void) {
     existing_network();
     rollback();
     restore_files();
+    wifi_primary_rule();
     replace_link();
     guest_link();
     assert(!chdir("/") && !rmdir(dir));

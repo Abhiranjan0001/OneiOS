@@ -1730,6 +1730,37 @@ fn wl_state_stale(c: &Kev, cur: u64) -> bool {
     (cur & mask) != (c.ext[3] & mask)
 }
 
+/// For EVFILT_READ or EVFILT_WRITE on a socket or a pipe: whether a zero-timeout
+/// poll still sees the descriptor ready (EOF and errors count as ready). Other
+/// descriptors (kqueues, files, devices) keep the activation as it is.
+fn ready_now(fd: c_int, filter: i16) -> bool {
+    if fd < 0 || kq_from_fd(fd) >= 0 {
+        return true;
+    }
+    // SAFETY: fstat writes one stat; poll gets one local pollfd and a zero timeout.
+    unsafe {
+        let mut sb: libc::stat = core::mem::zeroed();
+        if libc::fstat(fd, &mut sb) != 0 {
+            return true;
+        }
+        let kind = sb.st_mode & libc::S_IFMT;
+        if kind != libc::S_IFSOCK && kind != libc::S_IFIFO {
+            return true;
+        }
+        let want = if filter == EVFILT_READ { libc::POLLIN | libc::POLLRDHUP } else { libc::POLLOUT };
+        let mut pfd = libc::pollfd { fd, events: want, revents: 0 };
+        loop {
+            let r = libc::poll(&mut pfd, 1, 0);
+            if r >= 0 {
+                return r > 0 && pfd.revents & (want | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
+            }
+            if errno() != libc::EINTR {
+                return true;
+            }
+        }
+    }
+}
+
 // Linux includes bookkeeping in SO_SNDBUF. XNU reports the available payload
 // bytes, with at least one byte of space when the socket is reported writable.
 fn send_space(fd: c_int) -> c_int {
@@ -1779,9 +1810,11 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
                 return false;
             }
             let mut avail = if k.kev.filter == EVFILT_WRITE { send_space(fd) } else { 0 };
+            let mut counted = k.kev.filter == EVFILT_READ;
             // SAFETY: FIONREAD writes an int; getsockopt writes at most len bytes.
             unsafe {
                 if k.kev.filter == EVFILT_READ && libc::ioctl(fd, libc::FIONREAD, &mut avail) != 0 {
+                    counted = false;
                     // A listening socket: the data is its queue's length in XNU, which Linux does not
                     // tell. One at least, or it would not be readable.
                     let mut listening: c_int = 0;
@@ -1801,21 +1834,19 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
                     };
                 }
             }
-            // A dispatch source can rearm while its previous callback is draining
-            // the last kernel event. Do not deliver stale readability as a second
-            // message. A new event between this check and rearm stays queued.
-            if k.kev.filter == EVFILT_READ
-                && k.kev.flags & EV_EOF == 0
-                && avail == 0
-                && crate::wifi::is_event_socket(fd)
-            {
-                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                // SAFETY: one local pollfd and a zero timeout. Preserve EOF/errors.
-                if unsafe { libc::poll(&mut pfd, 1, 0) } == 0 {
-                    k.active = false;
-                    epoll_arm(i);
-                    return false;
-                }
+            // The activation came from an earlier epoll wakeup. Another thread can
+            // drain the descriptor (or fill its send buffer) before this delivery,
+            // and a re-registration re-polls a shared one-shot watch. XNU's
+            // filt_soread and filt_sowrite look at the socket at delivery time, so
+            // do the same: a descriptor that is no longer ready is not reported.
+            // getaddrinfo's mdns module checks its shared mDNSResponder connection
+            // with a zero-timeout kevent and then blocks in read(): a stale
+            // EVFILT_READ there costs a 30 s DNS timeout per lookup.
+            // A new event between this check and the rearm stays queued.
+            if k.kev.flags & EV_EOF == 0 && !(counted && avail > 0) && !ready_now(fd, k.kev.filter) {
+                k.active = false;
+                epoll_arm(i);
+                return false;
             }
             out.data = avail as i64;
             k.active = false;
@@ -1980,46 +2011,58 @@ fn collect(
     stack_data: bool,
     manager: c_int,
 ) -> c_int {
-    let mut cands = [0 as c_int; 128];
-    let mut nc = 0usize;
-    let mut cur = kqp(kq).knote_head;
-    while cur != 0 && nc < 128 {
-        let i = cur as c_int - 1;
-        let k = kn(i);
-        cur = k.kq_next;
-        if !k.enabled || !k.active || k.busy {
-            continue;
-        }
-        if manager >= 0 && is_manager(k.kev.qos) != (manager == 1) {
-            continue;
-        }
-        cands[nc] = i;
-        nc += 1;
-    }
     let mut n: c_int = 0;
-    let mut ci = 0;
-    while ci < nc && n < max {
-        let i = cands[ci];
-        ci += 1;
-        let k = kn(i);
-        if !k.used || k.kq != kq || !k.enabled || !k.active || k.busy {
-            continue;
+    // Knotes already offered in this call. Only kept when a full batch delivered
+    // nothing to the caller's last slot: produce can now drop a whole batch of
+    // drained descriptors, and knotes past it must still be collected.
+    let mut seen: Vec<c_int> = Vec::new();
+    loop {
+        let mut cands = [0 as c_int; 128];
+        let mut nc = 0usize;
+        let mut cur = kqp(kq).knote_head;
+        while cur != 0 && nc < 128 {
+            let i = cur as c_int - 1;
+            let k = kn(i);
+            cur = k.kq_next;
+            if !k.enabled || !k.active || k.busy {
+                continue;
+            }
+            if manager >= 0 && is_manager(k.kev.qos) != (manager == 1) {
+                continue;
+            }
+            if !seen.is_empty() && seen.contains(&i) {
+                continue;
+            }
+            cands[nc] = i;
+            nc += 1;
         }
-        if manager >= 0 && is_manager(k.kev.qos) != (manager == 1) {
-            continue;
+        let mut ci = 0;
+        while ci < nc && n < max {
+            let i = cands[ci];
+            ci += 1;
+            let k = kn(i);
+            if !k.used || k.kq != kq || !k.enabled || !k.active || k.busy {
+                continue;
+            }
+            if manager >= 0 && is_manager(k.kev.qos) != (manager == 1) {
+                continue;
+            }
+            // Busy while produced: produce may drop g_lock (to receive a message), and the knote
+            // must not be delivered twice or deleted under it.
+            k.busy = true;
+            let got = produce(i, &mut out[n as usize], data_top.as_deref_mut(), data_bottom, stack_data);
+            if got {
+                kn(i).delivered = kn(i).delivered.wrapping_add(1);
+                record(b'E', kq, &out[n as usize], 0);
+                n += 1;
+            }
+            finish_busy(i);
         }
-        // Busy while produced: produce may drop g_lock (to receive a message), and the knote
-        // must not be delivered twice or deleted under it.
-        k.busy = true;
-        let got = produce(i, &mut out[n as usize], data_top.as_deref_mut(), data_bottom, stack_data);
-        if got {
-            kn(i).delivered = kn(i).delivered.wrapping_add(1);
-            record(b'E', kq, &out[n as usize], 0);
-            n += 1;
+        if nc < 128 || n >= max {
+            return n;
         }
-        finish_busy(i);
+        seen.extend_from_slice(&cands[..nc]);
     }
-    n
 }
 
 fn kq_from_fd(fd: c_int) -> c_int {
@@ -4215,6 +4258,90 @@ mod tests {
             libc::close(alias);
             libc::close(kq);
         }
+    }
+
+    fn wait_active(fd: c_int, filter: i16) {
+        for _ in 0..200 {
+            {
+                kev_hold!();
+                let s = st();
+                if s.knotes[..s.knote_end as usize]
+                    .iter()
+                    .any(|k| k.used && k.kev.ident == fd as u64 && k.kev.filter == filter && k.active)
+                {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("knote for fd {fd} never became active");
+    }
+
+    #[test]
+    fn drained_socket_is_not_reported_readable() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        let (kq, mut client, mut server) = sock_pair();
+        let fd = server.as_raw_fd();
+        let read = Kev { ident: fd as u64, filter: EVFILT_READ, flags: EV_ADD, ..Kev::ZERO };
+        let mut ev = [Kev::ZERO];
+        assert_eq!(kevent_call(kq, &[read], &mut ev, 0), Sys::ok(0));
+        client.write_all(&[1]).unwrap();
+        wait_active(fd, EVFILT_READ);
+        // Another thread drains the socket after epoll activated the knote.
+        let mut b = [0u8; 1];
+        assert_eq!(server.read(&mut b).unwrap(), 1);
+        // XNU looks at the socket at delivery time: nothing to report.
+        assert_eq!(kevent_call(kq, &[], &mut ev, 0), Sys::ok(0));
+        // The knote stays armed: the next byte is reported.
+        client.write_all(&[2]).unwrap();
+        assert_eq!(kevent_call(kq, &[], &mut ev, 1000), Sys::ok(1));
+        assert_eq!((ev[0].ident, ev[0].filter, ev[0].data), (fd as u64, EVFILT_READ, 1));
+        assert_eq!(fd_closed(fd), 0);
+        assert_eq!(fd_closed(kq), 0);
+        unsafe { libc::close(kq) };
+    }
+
+    #[test]
+    fn a_full_batch_of_drained_sockets_does_not_hide_a_ready_one() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        if limit.rlim_cur < 1024 {
+            return;
+        }
+        test_ensure_epoll();
+        let q = kqueue_create();
+        assert_eq!(q.err, 0);
+        let kq = q.v0 as c_int;
+        let mut pairs = Vec::new();
+        for _ in 0..140 {
+            pairs.push(std::os::unix::net::UnixStream::pair().unwrap());
+        }
+        let adds: Vec<Kev> = pairs
+            .iter()
+            .map(|(a, _)| Kev { ident: a.as_raw_fd() as u64, filter: EVFILT_READ, flags: EV_ADD, ..Kev::ZERO })
+            .collect();
+        let mut ev = [Kev::ZERO; 4];
+        assert_eq!(kevent_call(kq, &adds, &mut ev, 0), Sys::ok(0));
+        // 139 become readable and are drained again; the last one stays readable.
+        for (a, b) in &mut pairs {
+            b.write_all(&[1]).unwrap();
+            wait_active(a.as_raw_fd(), EVFILT_READ);
+        }
+        let last = pairs.len() - 1;
+        for (a, _) in &mut pairs[..last] {
+            let mut x = [0u8; 1];
+            assert_eq!(a.read(&mut x).unwrap(), 1);
+        }
+        assert_eq!(kevent_call(kq, &[], &mut ev, 0), Sys::ok(1));
+        assert_eq!(ev[0].ident, pairs[last].0.as_raw_fd() as u64);
+        for (a, _) in &pairs {
+            assert_eq!(fd_closed(a.as_raw_fd()), 0);
+        }
+        assert_eq!(fd_closed(kq), 0);
+        unsafe { libc::close(kq) };
     }
 
     #[test]

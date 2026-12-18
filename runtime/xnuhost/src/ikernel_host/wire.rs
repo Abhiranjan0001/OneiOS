@@ -73,9 +73,14 @@ impl Sensor {
 
 /// HID usage pages and usages of the phone's buttons ('IDKY').
 pub const PAGE_CONSUMER: u32 = 0x0c;
+pub const PAGE_TELEPHONY: u32 = 0x0b;
 pub const USAGE_POWER: u32 = 0x30;
 pub const USAGE_VOLUME_UP: u32 = 0xe9;
 pub const USAGE_VOLUME_DOWN: u32 = 0xea;
+pub const USAGE_PLAY_PAUSE: u32 = 0xcd;
+pub const USAGE_NEXT_TRACK: u32 = 0xb5;
+pub const USAGE_PREVIOUS_TRACK: u32 = 0xb6;
+pub const USAGE_ACTION_BUTTON: u32 = 0x2d;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireError {

@@ -747,5 +747,12 @@ pub fn usage() -> &'static str {
      oneios-gunyah probe [--json] [--host-device NAME] [--host-props FILE] [--host-root DIR] [--runtime DIR]\n  \
      oneios-gunyah check --image DIR [--runtime DIR] [--data DIR] [--session DIR] [--set KEY=VAL]...\n  \
      oneios-gunyah run --image DIR --session DIR [--runtime DIR] [--data DIR] [--dry-run] [--set KEY=VAL]...\n  \
-     oneios-gunyah --session-abi 1 --mode <hosted|takeover|gunyah> --runtime DIR --image DIR --data DIR --session DIR [--set KEY=VAL]...\n"
+     oneios-gunyah --session-abi 1 --mode <hosted|takeover|gunyah> --runtime DIR --image DIR --data DIR --session DIR [--set KEY=VAL]...\n\n\
+     Galaxy S25 session helpers (started by runtime/scripts/oneios_gunyah.sh):\n  \
+     oneios-gunyah launch --stage DIR [--crosvm FILE] [--firmware FILE] [--mem MIB] [--cpus N] [--thermal auto|cool|max] [--dry-run] ...\n  \
+     oneios-gunyah profile THERMAL VCPUS\n  \
+     oneios-gunyah input-config DIR\n  \
+     oneios-gunyah kms-sentinel [--drm DEV] [--lock FILE] [--ready-file FILE] [--pid-file FILE] [--stop-cmd CMD]\n  \
+     oneios-gunyah hw-bridge --socket FILE [--buttons-socket FILE] [--motion-socket FILE] [--audio-socket FILE] [--ready-file FILE]\n  \
+     oneios-gunyah wifi-bridge [--tap oneos0] [--wlan wlan0] [--state-dir DIR] [--mac-file FILE] [--ready-file FILE]\n"
 }

@@ -36,7 +36,51 @@ public final class OneiOSDisplay {
     /** As many reconnections as xnuhost restarts the guest in place (XNUHOST_RESTARTS, session.rs guest_restart). */
     static final int RECONNECTS = 8;
 
+    // Only while One UI is still up. AudioManager knows both route and mute; the native
+    // AudioSystem speaker index alone cannot distinguish mute on Android 16+.
+    static String speakerSnapshot(Object audio, Object attrs) throws ReflectiveOperationException {
+        Class<?> m = audio.getClass();
+        final int music = 3; // AudioManager.STREAM_MUSIC
+        Method mute = m.getMethod("isStreamMute", int.class);
+        Method volume = m.getMethod("getStreamVolume", int.class);
+        Method max = m.getMethod("getStreamMaxVolume", int.class);
+        Method devices = m.getMethod("getAudioDevicesForAttributes", attrs.getClass());
+        if ((boolean) mute.invoke(audio, music)) return null;
+        int index = (int) volume.invoke(audio, music);
+        int top = (int) max.invoke(audio, music);
+        if (index <= 0 || index > top) return null;
+        java.util.List<?> outputs = (java.util.List<?>) devices.invoke(audio, attrs);
+        if (outputs.size() != 1) return null;
+        Object sink = outputs.get(0);
+        Class<?> d = sink.getClass();
+        if ((int) d.getMethod("getType").invoke(sink) != 2) return null; // TYPE_BUILTIN_SPEAKER
+        int port = (int) d.getMethod("getId").invoke(sink);
+        if (port <= 0 || (boolean) mute.invoke(audio, music) || index != (int) volume.invoke(audio, music)) return null;
+        return "speaker:unmuted:" + port + ":" + index + ":" + top;
+    }
+
+    private static int speakerSnapshot() {
+        try {
+            Object audio = Class.forName("android.media.AudioManager").getConstructor().newInstance();
+            Class<?> builder = Class.forName("android.media.AudioAttributes$Builder");
+            Object b = builder.getConstructor().newInstance();
+            builder.getMethod("setUsage", int.class).invoke(b, 1); // USAGE_MEDIA
+            Object attrs = builder.getMethod("build").invoke(b);
+            String first = speakerSnapshot(audio, attrs);
+            if (first != null && first.equals(speakerSnapshot(audio, attrs))) {
+                System.out.println(first);
+                return 0;
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+            // An unsupported framework or missing service is not permission to write.
+        }
+        return 1;
+    }
+
     public static void main(String[] args) {
+        if (args.length == 3 && "--lib".equals(args[0]) && "--speaker-snapshot".equals(args[2])) {
+            System.exit(speakerSnapshot());
+        }
         int code;
         try {
             // A guest restart in place (iOS restarting itself, or its kernel starting the Data store over for a new

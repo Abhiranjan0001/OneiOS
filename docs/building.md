@@ -432,16 +432,22 @@ runtime/build.sh STAGE            # -> STAGE/bin/xnuhost (static, the task stub 
 runtime/build.sh --with-gunyah STAGE  # same as above, requiring static bin/oneios-gunyah (also built automatically when
                                   #    runtime/gunyah/Cargo.toml is present, or WITH_GUNYAH=1; docs/gunyah.md)
 runtime/build.sh gunyah [OUT]     # build only static bin/oneios-gunyah into OUT/bin/oneios-gunyah (default out/gunyah)
+oneios-tool build gunyah all       # the Galaxy S25 Gunyah runtime's host side, firmware, verified root and boot disk
+                                  #    in out/gunyah; `build gunyah stage` pushes the images and the disk (docs/gunyah.md section 9)
 oneios-tool build package 0.1.0-dev      # -> out/release/oneios-runtime-0.1.0-dev-arm64.tar.zst + .sha256 + runtime.json,
                                   #    with bin/oneios-tool (below), and oneios-tool-0.1.0-dev-android-arm64 + .sha256;
                                   #    --with-gunyah (or WITH_GUNYAH=1, optional GUNYAH_BIN=PATH) requires bin/oneios-gunyah
+                                  #    and lib/gunyah's crosvm, firmware and host modules (oneios-tool build gunyah host),
                                   #    and emits "gunyah_runner": "bin/oneios-gunyah" in runtime.json (omitted when absent);
+                                  #    CI and scripts/release/release.sh package with --with-gunyah by default;
                                   #    OUT_DIR=DIR KERNEL_DIR=DIR for another output and kernel (relative: from the current folder)
                                   #    METAL_DIR=DIR (userland/metal/build.sh's output) CAMERA_DIR=DIR (userland/camera/build.sh's):
                                   #    the iOS plug-ins as lib/guest/, which the phone's Make iOS image seeds (releases.md)
                                   #    METAL_BOOT_ADDON=1 (release.sh sets it): each Metal folder's NativeAdrenoMetal.gpuaddon
                                   #    also as kernel/gpuaddon, kernel/<build>/gpuaddon: xnuhost's boot addon for an older
                                   #    image of that build (gpu.md, issue #86)
+# CI can pass ONEIOS_HOSTED_RUNTIME_STAGE=DIR from the verified same-checkout
+# build runtime job; use IKERNEL_DIR too when packaging both runtimes.
 runtime/package/elf-check.sh DIR  # can Android load every library and dynamic helper under DIR? (a stage, or one file)
 runtime/host-tests.sh             # every host test of the runtime, one summary line per part (below)
 runtime/build.sh --test           # the same as runtime/host-tests.sh
@@ -511,6 +517,19 @@ checks still run there.
 | `metal-amd` | only with `METAL_AMD=1`, on Linux (a Mesa build of several minutes): `userland/metal-amd/host-test.sh`, the A56's guest Mesa (section 9, "The A56's guest Mesa"); then `metal-amd-air` (`userland/metal-amd/air/host-test.sh`) and `metal-amd-gl` (`userland/metal-amd/gl/host-test.sh`, the A56's OpenGL ES: section 9). It is not a `tests/host.sh`, so CI does not run it |
 | `links` | `runtime/package/elf-check-test.sh`, the link rule and the check of the next section (needs the NDK) |
 | `package` | `runtime/package/test.sh` (needs the NDK) |
+
+`runtime/package/test.sh` runs two complete builds to check reproducibility, then stages one Android runtime
+for package validation cases. Each case copies that raw stage before generating or validating package contents.
+The reuse path is tested against the full package checksum and rejects release versions; Gunyah still uses the
+full build path.
+
+The ARM64 machine smoke and synthetic test-kernel checks default to a 1 TiB guest address reservation
+under QEMU user-mode (`QEMU_RESERVED_VA=0x10000000000`). This reserves addresses, not RAM, and confines the
+task stub’s inherited-address cleanup. The test-kernel checks also set a nonzero default
+host base (`QEMU_GUEST_BASE=0x100000000000`) so re-reserving unmapped guest address zero does not hit Linux’s
+minimum mapping address. The idle-trim fixture touches sparse virtual aliases of one page
+to exceed the small page-table cutoff without relying on QEMU’s own mappings. Its trim and refault
+assertions still run. Explicit overrides, native ARM64 launch settings, and the phone runtime are unchanged.
 
 A part that ends with exit 0 but skipped something shows the first "skipped" line. The exit code is 1 when a part
 failed. `runtime/tests/host.sh` is the shorter set CI runs (CI runs every executable `*/tests/host.sh`): the
@@ -1115,9 +1134,11 @@ so a retry cannot select an old copy of user data.
 updating. OneOS needs a runtime with the signed OneiOS companion. The phone tool
 checks the bundle before downloading and compares the installed executable,
 Info.plist and both icons to the runtime manifest before publishing. It reads
-back both copied Data trees before changing the Home Screen layout. A mismatch
-stops the upgrade with the original system still selected. The verification
-step can take longer for a large photo library.
+back both copied Data trees before changing the Home Screen layout. If Android's
+copy made separate files out of hard links, the tool restores those links within
+the staged copy only, after verifying file contents and metadata. Any other
+mismatch stops the upgrade with the original system still selected. Verification
+can take longer for a large photo library.
 
 After the fresh preflight passes, choose **Switch to iOS 27.3** in the normal
 safety dialog or **Later** to stay in One UI. Check the native version on the
@@ -1134,6 +1155,9 @@ system and disk, the next normal `prepare-v54` restores the previous pair
 before boot. The read-only check reports that preparation is needed. If the
 journal or either pair cannot be verified, keep both installations stopped
 and preserve the stage. Do not delete the slot or the journal to force a retry.
+The OneOS updater also checks that the original root and disks can take part
+in this exchange before downloading firmware. If it says the original disks
+are unavailable, restore the native installation before retrying.
 
 **From a build host.** The example upgrades the same 24B156 installation.
 
@@ -1672,6 +1696,14 @@ at the start. Edit session settings on the phone in the separate mutable config 
 with `oneios-tool phone conf set KEY=VALUE` / `phone conf push FILE` (outside `image/` and `manifest.json`: never needs
 `phone manifest --stage` and never invalidates the image set). Legacy `image/overlay/userland/xnuhost.conf` is still read
 as a lower-precedence fallback and ignored by manifest verification.
+
+**iKernel takeover speaker volume.** The handoff is tried by default and keeps software volume
+when the device's Android audio policy cannot safely hand over the built-in speaker.
+To keep Android's speaker level for a direct switch, pass `ONEIOS_AUDIO_HOST_VOLUME=keep` to
+`oneios_switch.sh`. For switches from OneOS, create the empty, root-owned
+`/data/local/tmp/oneios/ikernel-speaker.keep` file from a root shell. Delete it to go back to the default.
+The old `ikernel-speaker.ios` draft opt-in file has no effect. This is not an xnuhost.conf key.
+See [speaker handoff](hardware.md#ikernel-takeover-speaker-handoff) before testing full volume.
 
 With One UI running, `oneios-tool phone pull-kernel NEW_DIR` saves the current `kernel.kc` and
 `kernel.kc.hashes` before a test boot. It verifies the bytes against the phone's image manifest.

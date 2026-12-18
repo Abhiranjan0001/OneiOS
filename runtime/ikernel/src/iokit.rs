@@ -5016,51 +5016,52 @@ fn build_stylus_queue_entry(
     const kOptDisplayIntegrated: u32 = 1 << 19;
     const kDigitizer: u32 = 11;
     const kStylus: u32 = 0;
-    const kHand: u32 = 3;
     const kOrientationPolar: u32 = 1;
 
-    let base_opts = kHidOptAbsolute
-        | if sample.in_range { kOptRange } else { 0 }
-        | if sample.touch { kOptTouch } else { 0 }
-        | if sample.eraser { kOptInvert } else { 0 };
+    // A single stylus transducer, as IOHIDEventDriver emits one (iDroid kernel/iokit.cpp's
+    // stylus_from_host, verified on iOS 27.2.1): the collection and child are both stylus,
+    // with child identity 1. The range/touch options follow the current state; eraser is
+    // the invert option on the child only, as IOHIDEvent::digitizerEvent stores it.
+    let head_opts =
+        kHidOptAbsolute | if sample.in_range { kOptRange } else { 0 } | if sample.touch { kOptTouch } else { 0 };
+    let tip_opts = head_opts | if sample.eraser { kOptInvert } else { 0 };
     let buttons = sample.button_mask();
 
-    let parent_h = HidEventHeader { timestamp: ts, sender, options: base_opts, attribute_length: 0, event_count: 2 };
+    let parent_h = HidEventHeader { timestamp: ts, sender, options: head_opts, attribute_length: 0, event_count: 2 };
     let parent = HidDigitizerEventData {
         size: core::mem::size_of::<HidDigitizerEventData>() as u32,
         type_: kDigitizer,
-        options: base_opts | kOptDisplayIntegrated,
+        options: head_opts | kOptDisplayIntegrated,
         x: sample.x,
         y: sample.y,
-        transducer_type: kHand,
+        transducer_type: kStylus,
         event_mask,
         child_event_mask: event_mask,
-        button_mask: buttons,
         ..Default::default()
     };
-    let child_h = HidEventHeader { timestamp: ts, sender, options: base_opts, attribute_length: 0, event_count: 2 };
+    let child_h = HidEventHeader { timestamp: ts, sender, options: tip_opts, attribute_length: 0, event_count: 2 };
     let child = HidDigitizerEventData {
         size: core::mem::size_of::<HidDigitizerEventData>() as u32,
         type_: kDigitizer,
-        options: base_opts,
+        options: tip_opts,
         depth: 1,
         x: sample.x,
         y: sample.y,
         z: sample.z,
         transducer_index: 1,
         transducer_type: kStylus,
-        identity: 0,
+        identity: 1,
         event_mask,
         button_mask: buttons,
         tip_pressure: sample.pressure,
+        barrel_pressure: if sample.barrel { 1.0 } else { 0.0 },
         orientation_type: kOrientationPolar,
         // Polar union slots (+0x60..+0x88) verified against 24B156 +[HIDEvent polarDigitizerEvent:]:
         quality: sample.altitude, // +0x60: orientation.polar.altitude (rad from surface normal)
         density: sample.azimuth,  // +0x68: orientation.polar.azimuth (rad, y-up)
         irregularity: 1.0,        // +0x70: orientation.polar.quality
-        major_radius: 1.0,        // +0x78: orientation.polar.density
-        minor_radius: 3.0,        // +0x80: orientation.polar.majorRadius
-        accuracy: 3.0,            // +0x88: orientation.polar.minorRadius
+        major_radius: 0.5,        // +0x78: orientation.polar.density
+        minor_radius: 0.5,        // +0x80: orientation.polar.majorRadius
         ..Default::default()
     };
 
@@ -5092,6 +5093,7 @@ fn stylus_from_host(
     const kRange: u32 = 1;
     const kTouch: u32 = 2;
     const kPosition: u32 = 4;
+    const kAttribute: u32 = 1 << 6;
     const kCancel: u32 = 1 << 7;
 
     let prev = st.stylus;
@@ -5102,7 +5104,11 @@ fn stylus_from_host(
     if !sample.in_range {
         sample.x = prev.x;
         sample.y = prev.y;
-        sample.z = 0.0;
+        // UIKit only takes the hover path (and so ends a hover touch with phase RegionExited) when the
+        // stylus child's Z stays non-zero: __UIEventHIDPencilMaximumPositionZForEvent returns 0 for a
+        // zero Z, which makes __dispatchPreprocessedEventFromEventQueue skip _hoverEventForWindow:.
+        // Keep the last hover height on range-out instead of reporting Z=0 with range=0.
+        sample.z = if prev.z > 0.0 { prev.z } else { environment_hid::PEN_MIN_HOVER_Z };
         sample.pressure = 0.0;
         sample.touch = false;
         sample.barrel = false;
@@ -5123,7 +5129,7 @@ fn stylus_from_host(
     }
     if sample.in_range && change == 0 {
         // Pressure-, tilt-, or barrel-only update while stationary: still notify UIKit/PencilKit.
-        change |= kPosition;
+        change |= kPosition | kAttribute;
     }
 
     st.stylus.in_range = sample.in_range;
@@ -5667,6 +5673,10 @@ fn input_from_host(in_: &hostlink::Input) {
     } else if in_.kind == hostlink::input::kKey {
         let page = in_.a >> 16;
         let usage = in_.a & 0xffff;
+        // All non-keyboard buttons, including the telephony-page Action Button (0x0b/0x2d),
+        // go through the consumer-control service: backboardd's button processor reads its
+        // event queue and routes the Action usage from there. The telephony Ringer service
+        // is only polled through copyEvent, not read as an event queue.
         let mut d_idx = if page == kUsagePageKeyboard {
             hid_service_for_idx(&st, kUsagePageGenericDesktop, kUsageKeyboard)
         } else {

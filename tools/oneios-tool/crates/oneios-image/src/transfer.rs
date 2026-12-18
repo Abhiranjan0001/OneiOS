@@ -641,8 +641,57 @@ impl Shared {
 }
 
 impl Source {
-    fn unprobed(spec: &str) -> Source {
+    pub fn open(spec: &str) -> Result<Source> {
         let remote = spec.starts_with("http://") || spec.starts_with("https://");
+        let mut source = Source::without_size(spec, remote);
+        if source.remote {
+            let answer = source.retried(|| source.call("HEAD", None)).map_err(|e| format!("{spec}: {e}"))?;
+            let header = |name: &str| answer.header(name).map(str::to_string);
+            let size = header("Content-Length")
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| format!("{spec}: no Content-Length"))?;
+            (source.size, source.etag, source.last_modified) = (size, header("ETag"), header("Last-Modified"));
+        } else {
+            let meta = std::fs::metadata(spec).map_err(|e| format!("{spec}: {e}"))?;
+            source.size = meta.len();
+            source.last_modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|t| t.as_nanos().to_string());
+        }
+        Ok(source)
+    }
+
+    /// The whole answer to one GET of `spec`, at most `limit` bytes, with the same resolver, stall limits and
+    /// retries as every other request. For a small generated answer (an API's JSON list) that has no size up
+    /// front: its HEAD can come without a Content-Length (a chunked or compressed answer), which [`Source::open`]
+    /// needs and refuses. A local path is read as a file.
+    pub fn get_whole(spec: &str, limit: u64) -> Result<Vec<u8>> {
+        let remote = spec.starts_with("http://") || spec.starts_with("https://");
+        if !remote {
+            let data = std::fs::read(spec).map_err(|e| format!("{spec}: {e}"))?;
+            if data.len() as u64 > limit {
+                return Err(format!("{spec}: more than {limit} bytes"));
+            }
+            return Ok(data);
+        }
+        let source = Source::without_size(spec, remote);
+        source
+            .retried(|| {
+                let answer = source.call("GET", None)?;
+                let mut data = Vec::new();
+                answer.into_reader().take(limit + 1).read_to_end(&mut data).map_err(|e| io_trouble(&e))?;
+                if data.len() as u64 > limit {
+                    return Err(Trouble::Final(format!("more than {limit} bytes")));
+                }
+                Ok(data)
+            })
+            .map_err(|e| format!("{spec}: {e}"))
+    }
+
+    /// A source with its agent and no size yet (`open` asks for the size, `get_whole` needs none).
+    fn without_size(spec: &str, remote: bool) -> Source {
         // ureq's connect timeout starts before the resolver's tries and must not end the request while they run:
         // it is three tries long (an address family that failed is tried last from then on, so the tries before
         // the good address are few). The resolver hands over an address that has just answered, or one that
@@ -670,27 +719,6 @@ impl Source {
             health: Health::new(),
             ranges: OnceLock::new(),
         }
-    }
-
-    pub fn open(spec: &str) -> Result<Source> {
-        let mut source = Self::unprobed(spec);
-        if source.remote {
-            let answer = source.retried(|| source.call("HEAD", None)).map_err(|e| format!("{spec}: {e}"))?;
-            let header = |name: &str| answer.header(name).map(str::to_string);
-            let size = header("Content-Length")
-                .and_then(|v| v.parse().ok())
-                .ok_or_else(|| format!("{spec}: no Content-Length"))?;
-            (source.size, source.etag, source.last_modified) = (size, header("ETag"), header("Last-Modified"));
-        } else {
-            let meta = std::fs::metadata(spec).map_err(|e| format!("{spec}: {e}"))?;
-            source.size = meta.len();
-            source.last_modified = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|t| t.as_nanos().to_string());
-        }
-        Ok(source)
     }
 
     /// Tries that failed and were repeated, so far.
@@ -1189,7 +1217,8 @@ pub fn download(
 /// Stream an HTTP/HTTPS GET response without requiring `Content-Length` into `part` (used for chunked API JSON
 /// responses such as GitHub releases).
 pub fn get_to_part(spec: &str, part: &str) -> Result<u64> {
-    let source = Source::unprobed(spec);
+    let remote = spec.starts_with("http://") || spec.starts_with("https://");
+    let source = Source::without_size(spec, remote);
     if !source.remote {
         return std::fs::copy(spec, part).map_err(|e| format!("{spec}: {e}"));
     }

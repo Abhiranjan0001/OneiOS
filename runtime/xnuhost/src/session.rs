@@ -746,6 +746,9 @@ pub fn main() -> i32 {
     if let Some(line) = config.takeover_line() {
         logi!("{}", line);
     }
+    if let Some(line) = config.takeover_untested_warning() {
+        logi!("{}", line);
+    }
     if let Some(h) = config.host {
         onebridges::hw::host_env_apply(h.0);
     }

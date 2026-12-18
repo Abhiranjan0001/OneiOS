@@ -1,4 +1,5 @@
 #!/system/bin/sh
+# iKernel takeover tries a temporary speaker volume handoff. ONEIOS_AUDIO_HOST_VOLUME=keep disables it.
 # The OneiOS session: One UI's framework stops and xnuhost (XNU as a process,
 # from the OneiOS runtime package) starts with the staged iOS image set.
 # docs/oneios.md; the contract with xnuhost is OneiOS's oneos/interface.md
@@ -674,9 +675,10 @@ clocks_tops() {
 # --- THE SESSION MODE: hosted (the default) or the Android takeover ------------
 # session-mode= comes from the app (root's switch verb passes ONEIOS_SESSION_MODE when its toggle is on), else from
 # the xnuhost.conf files (the last session-mode= line, as xnuhost reads them: image/xnuhost.conf, then
-# image/overlay/userland/xnuhost.conf, then config/xnuhost.conf), else hosted. takeover is refused, before anything
-# changes, where the phone's row of OneiOS's host table does not allow it (xnuhost --host-info: takeover=yes), where
-# the runtime's xnuhost is too old to say, and where there is no CPU policy for its cap. hosted adds no line and no step.
+# image/overlay/userland/xnuhost.conf, then config/xnuhost.conf), else hosted. takeover runs on every phone: where
+# OneiOS's host table has not tested it (xnuhost --host-info: takeover=untested) the preflight warns. It is refused,
+# before anything changes, where the runtime's xnuhost is too old (no --host-info, or takeover=no), and where there is
+# no CPU policy for its cap. hosted adds no line and no step.
 ENGINE=xnu ENGINE_FROM=default
 engine_pick() {
     if [ -n "${ONEIOS_ENGINE:-}" ]; then
@@ -687,13 +689,38 @@ engine_pick() {
         [ -z "$v" ] || ENGINE=$v ENGINE_FROM="xnuhost.conf"
     fi
     case "$ENGINE" in
-        xnu|ikernel) ;;
-        *) refuse "engine '$ENGINE' (from $ENGINE_FROM) is not xnu or ikernel" ;;
+        xnu|ikernel|gunyah) ;;
+        *) refuse "engine '$ENGINE' (from $ENGINE_FROM) is not xnu, ikernel or gunyah" ;;
     esac
     if [ "$ENGINE" = ikernel ]; then
         [ -f "$STAGE/runtime/bin/ikernel" ] && [ -x "$STAGE/runtime/bin/ikernel" ] ||
             refuse "engine=ikernel (from $ENGINE_FROM): the staged runtime ${R_VERSION:-?} lacks bin/ikernel"
     fi
+    [ "$ENGINE" != gunyah ] || gunyah_pick
+}
+# engine=gunyah: iOS 27 in native EL1 on Gunyah, from the Galaxy S25 stack by Cris (crisazas/OneOS branch ios;
+# docs/gunyah.md sections 5 and 9). The switch does not start xnuhost for it: after the preflight it hands the session to the
+# runtime's runtime/scripts/oneios_gunyah.sh, which the KernelSU boot module also starts. That session stops One UI,
+# runs crosvm (lib/gunyah/crosvm) on /dev/gunyah through bin/oneios-gunyah and returns to One UI itself. Its images
+# and disks are in GUNYAH_STAGE (oneios-tool build gunyah stage). Tested only on the Galaxy S25 (SM-S931B), where the
+# app picks it by default; any other phone is told so.
+GUNYAH_STAGE="$T/data/local/tmp/oneos-ios"
+GUNYAH_SESSION="$STAGE/runtime/scripts/oneios_gunyah.sh"
+gunyah_pick() {
+    [ -e "$T/dev/gunyah" ] ||
+        refuse "engine=gunyah (from $ENGINE_FROM): this phone has no /dev/gunyah (Gunyah is tested only on the Galaxy S25, SM-S931B)"
+    for f in "$GUNYAH_SESSION" "$STAGE/runtime/bin/oneios-gunyah" "$STAGE/runtime/lib/gunyah/crosvm"; do
+        [ -f "$f" ] && [ -x "$f" ] ||
+            refuse "engine=gunyah (from $ENGINE_FROM): the staged runtime ${R_VERSION:-?} has no Gunyah session (no ${f#"$STAGE/"}): build it with oneios-tool build package --with-gunyah"
+    done
+    [ -f "$GUNYAH_STAGE/droidvm-disk.img" ] && [ -f "$GUNYAH_STAGE/os.img" ] ||
+        refuse "engine=gunyah (from $ENGINE_FROM): the Gunyah images are not staged (no $GUNYAH_STAGE/droidvm-disk.img or os.img): stage them with oneios-tool build gunyah stage"
+    case "$(getprop ro.product.model 2>/dev/null)" in
+        SM-S931*) echo "Engine: gunyah (from $ENGINE_FROM): the Galaxy S25, the phone it was tested on" ;;
+        *)
+            echo "WARNING: engine=gunyah (from $ENGINE_FROM) is not tested on this phone ($(getprop ro.product.model 2>/dev/null || echo unknown))."
+            echo "WARNING: It was tested only on the Galaxy S25 (SM-S931B). It may not boot or draw. Going on because you chose it." ;;
+    esac
 }
 # OneOS consumes one PREFLIGHT REFUSED line, at most 400 characters. Preserve
 # the tool's reason and nested loader error, even if advice follows on a new
@@ -751,6 +778,11 @@ session_mode_pick() {
     engine_pick
     if [ "$ENGINE" = ikernel ]; then
         SMODE=takeover SMODE_FROM="engine=ikernel ($ENGINE_FROM)"
+        return 0
+    fi
+    if [ "$ENGINE" = gunyah ]; then
+        # The Gunyah session stops One UI itself; xnuhost's takeover checks do not apply to it.
+        SMODE=hosted SMODE_FROM="engine=gunyah ($ENGINE_FROM): the Gunyah session handles One UI"
         return 0
     fi
     if [ -n "${ONEIOS_SESSION_MODE:-}" ]; then
@@ -1013,9 +1045,13 @@ takeover_checks() { # <xnuhost to ask>
     info=$(printf '%s\n' "$info" | grep -m1 '^host-info: ')
     [ $rc = 0 ] && [ -n "$info" ] ||
         refuse "session-mode=takeover (from $SMODE_FROM): the runtime ${R_VERSION:-?}'s xnuhost does not answer --host-info (a runtime from before the Android takeover): get a newer runtime, or switch without the takeover"
+    # takeover=yes: tested on this phone. takeover=untested (2026-12-18): any other phone; it runs, with a warning.
+    # takeover=no: a runtime up to 0.1.94, whose xnuhost refuses session-mode=takeover on this phone.
     case "$info" in
         *" takeover=yes "*) ;;
-        *) refuse "session-mode=takeover (from $SMODE_FROM) is not supported on this phone (${info#host-info: }): switch without the Android takeover" ;;
+        *" takeover=untested "*)
+            echo "Warning: Android takeover is not tested on this phone (${info#host-info: }): it runs, but the touchscreen grab, the service stops and the way back may not work as on the tested phones" ;;
+        *) refuse "session-mode=takeover (from $SMODE_FROM) is not supported on this phone (${info#host-info: }): the runtime ${R_VERSION:-?} is older than the takeover on every phone: get a newer runtime, or switch without the Android takeover" ;;
     esac
     if [ "$ENGINE" = ikernel ]; then
         case "$info" in
@@ -2484,6 +2520,16 @@ fi
 # from the OOM killer first: ActivityManager kills an app's whole cgroup when
 # the app dies, and a switch killed half way leaves One UI stopped.
 echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
+if [ "$ENGINE" = gunyah ]; then
+    # engine=gunyah (gunyah_pick above): oneios_gunyah.sh owns the session and the return to One UI.
+    export PATH="/data/adb/ksu/bin:/system/bin:/vendor/bin:/sbin:$PATH"
+    mkdir -p "$GUNYAH_STAGE/logs"
+    echo "Gunyah: starting $GUNYAH_SESSION (log $GUNYAH_STAGE/logs/kms-session.log); it stops One UI, runs crosvm on /dev/gunyah and returns to One UI itself"
+    ONEIOS_RUNTIME="$STAGE/runtime" ONEIOS_GUNYAH_STAGE="$GUNYAH_STAGE" ONEOS_LOAD_KSU_CONF=1 \
+        "$BB" setsid /system/bin/sh "$GUNYAH_SESSION" >"$GUNYAH_STAGE/logs/kms-session.log" 2>&1 </dev/null &
+    echo "Gunyah session started (pid $!)"
+    exit 0
+fi
 echo -1000 > /proc/$$/oom_score_adj 2>/dev/null
 trap '' HUP PIPE
 export BB
@@ -2620,6 +2666,25 @@ bootui_begin
 for p in $(pidof system_server); do
     ls -l "/proc/$p/fd/"
 done 2>/dev/null | grep -oE '/dev/(watchdog|softdog)[^ ]*' | sort -u > "$CTL/softdog_nodes"
+# Only in iKernel takeover. Export no capability from a prior session.
+# The display dex is already staged and verified. Read only, bounded, before stopping One UI.
+unset ONEIOS_IKERNEL_SPEAKER
+if [ "$ENGINE:$SMODE" = ikernel:takeover ]; then
+    if [ -f "$STAGE/ikernel-speaker.keep" ] && root_only "$STAGE/ikernel-speaker.keep"; then
+        export ONEIOS_AUDIO_HOST_VOLUME=keep
+    fi
+    if [ "${ONEIOS_AUDIO_HOST_VOLUME:-ios}" = ios ]; then
+        export ONEIOS_AUDIO_HOST_VOLUME=ios
+        aud_pid=$(pidof audioserver 2>/dev/null)
+        if [ -n "$aud_pid" ] && snap=$(timeout 2 "$STAGE/runtime/bin/oneios-display" --speaker-snapshot 2>/dev/null) &&
+            [ "$aud_pid" = "$(pidof audioserver 2>/dev/null)" ]; then
+            export ONEIOS_IKERNEL_SPEAKER="$aud_pid:$snap"
+            echo "native speaker: Media snapshot available (unmuted speaker only)"
+        else
+            echo "native speaker: no eligible unmuted speaker or framework unavailable; keeping One UI level"
+        fi
+    fi
+fi
 # The stop lock (above): 15 s at most; a return holds it for good.
 n=0
 until mkdir "$CTL/stop.lock" 2>/dev/null; do

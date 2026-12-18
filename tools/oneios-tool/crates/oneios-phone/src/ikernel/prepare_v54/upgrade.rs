@@ -271,7 +271,8 @@ fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
     println!("iKernel: preserving native data in the separate {build} root");
     copy_data(&old, &root, &work)?;
     println!("iKernel: checking copied iOS data");
-    data_check::verify(&old, &root).context("could not verify the iOS data copy. Original installation kept")?;
+    data_check::verify_and_restore_links(&old, &root)
+        .context("could not verify the iOS data copy. Original installation kept")?;
     payload.verify_migrated_companion(stage, &old, &root)?;
     guest::register_migrated_companion(&old, &root, &work)?;
     storage::prepare(&root)?;

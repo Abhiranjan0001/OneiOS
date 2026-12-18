@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn attributes(path: &Path, names: &mut [u8]) -> Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>> {
@@ -55,12 +55,23 @@ fn files_match(left: &Path, right: &Path, mut remaining: u64, buffers: &mut [u8]
     Ok(a.read(&mut x[..1])? == 0 && b.read(&mut y[..1])? == 0)
 }
 
+pub(super) fn verify_and_restore_links(old: &Path, root: &Path) -> Result<()> {
+    check(old, root, true)
+}
+
+#[cfg(test)]
 pub(super) fn verify(old: &Path, root: &Path) -> Result<()> {
+    check(old, root, false)
+}
+
+fn check(old: &Path, root: &Path, restore_links: bool) -> Result<()> {
     let dev = directory(old)?.dev();
     ensure!(directory(root)?.dev() == dev, "unexpected migration volume");
     let mut buffers = vec![0u8; 512 * 1024];
     let mut pending = Vec::new();
-    let mut links = HashMap::new();
+    let mut source_links: HashMap<u64, (u64, PathBuf)> = HashMap::new();
+    let mut copied_links = HashMap::new();
+    let mut split_links = Vec::new();
     for name in DATA {
         directory(&old.join(name))?;
         directory(&root.join(name))?;
@@ -86,9 +97,14 @@ pub(super) fn verify(old: &Path, root: &Path) -> Result<()> {
         } else if a.is_file() {
             ensure!(a.len() == b.len(), "guest file length changed");
             if a.nlink() > 1 || b.nlink() > 1 {
-                let (inode, count, expected) = links.entry(a.ino()).or_insert((b.ino(), 0u64, b.nlink()));
-                ensure!(*inode == b.ino() && *expected == b.nlink(), "guest hard links changed");
+                let (source, count, expected) = copied_links.entry(b.ino()).or_insert((a.ino(), 0u64, b.nlink()));
+                ensure!(*source == a.ino() && *expected == b.nlink(), "guest hard links changed");
                 *count += 1;
+                let (inode, first) = source_links.entry(a.ino()).or_insert_with(|| (b.ino(), dst.clone()));
+                if *inode != b.ino() {
+                    ensure!(restore_links, "guest hard links changed");
+                    split_links.push((first.clone(), dst.clone()));
+                }
                 if *count > 1 {
                     continue;
                 }
@@ -98,7 +114,15 @@ pub(super) fn verify(old: &Path, root: &Path) -> Result<()> {
             ensure!(a.rdev() == b.rdev(), "guest special file changed");
         }
     }
-    ensure!(links.values().all(|(_, count, expected)| count == expected), "copied data has external links");
+    ensure!(copied_links.values().all(|(_, count, expected)| count == expected), "copied data has external links");
+    // Android's cp -a may copy aliases as separate files. Only reconstruct
+    // them after every file and its metadata passed verification. Both ends
+    // are in the disposable staging root, never in the original installation.
+    for (first, alias) in split_links {
+        fs::remove_file(&alias)
+            .and_then(|()| fs::hard_link(first, alias))
+            .context("could not restore guest hard links")?;
+    }
     Ok(())
 }
 
@@ -176,6 +200,44 @@ mod tests {
             fs::remove_file(&link).unwrap();
             symlink("../different", link).unwrap();
             assert!(verify(old, new).is_err());
+        });
+    }
+
+    #[test]
+    fn restores_independent_hard_links_split_by_the_copy() {
+        migration(|old, new| {
+            let cross_tree = "private/xarts/app-record";
+            fs::hard_link(old.join(APP), old.join(cross_tree)).unwrap();
+            let alias = new.join("private/var/alias");
+            fs::remove_file(&alias).unwrap();
+            fs::copy(old.join(APP), &alias).unwrap();
+            fs::copy(old.join(APP), new.join(cross_tree)).unwrap();
+            assert_eq!(verify(old, new).unwrap_err().to_string(), "guest hard links changed");
+            verify_and_restore_links(old, new).unwrap();
+            verify(old, new).unwrap();
+            let inode = fs::metadata(new.join(APP)).unwrap().ino();
+            assert_ne!(fs::metadata(old.join(APP)).unwrap().ino(), inode);
+            assert_eq!(fs::metadata(alias).unwrap().ino(), inode);
+            assert_eq!(fs::metadata(new.join(cross_tree)).unwrap().ino(), inode);
+        });
+    }
+
+    #[test]
+    fn split_link_repair_still_rejects_corruption_and_external_links() {
+        migration(|old, new| {
+            let alias = new.join("private/var/alias");
+            fs::remove_file(&alias).unwrap();
+            fs::copy(old.join(APP), &alias).unwrap();
+            fs::write(&alias, b"modified").unwrap();
+            assert_eq!(verify_and_restore_links(old, new).unwrap_err().to_string(), "guest file contents changed");
+            assert_eq!(fs::read(&alias).unwrap(), b"modified");
+            fs::copy(old.join(APP), &alias).unwrap();
+            fs::hard_link(&alias, new.join("outside-data")).unwrap();
+            assert_eq!(verify_and_restore_links(old, new).unwrap_err().to_string(), "copied data has external links");
+            fs::remove_file(new.join("outside-data")).unwrap();
+            fs::remove_file(new.join(PREFS)).unwrap();
+            fs::hard_link(&alias, new.join(PREFS)).unwrap();
+            assert_eq!(verify_and_restore_links(old, new).unwrap_err().to_string(), "guest hard links changed");
         });
     }
 
