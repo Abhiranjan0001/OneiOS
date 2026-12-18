@@ -688,13 +688,32 @@ engine_pick() {
         [ -z "$v" ] || ENGINE=$v ENGINE_FROM="xnuhost.conf"
     fi
     case "$ENGINE" in
-        xnu|ikernel) ;;
-        *) refuse "engine '$ENGINE' (from $ENGINE_FROM) is not xnu or ikernel" ;;
+        xnu|ikernel|gunyah) ;;
+        *) refuse "engine '$ENGINE' (from $ENGINE_FROM) is not xnu, ikernel or gunyah" ;;
     esac
     if [ "$ENGINE" = ikernel ]; then
         [ -f "$STAGE/runtime/bin/ikernel" ] && [ -x "$STAGE/runtime/bin/ikernel" ] ||
             refuse "engine=ikernel (from $ENGINE_FROM): the staged runtime ${R_VERSION:-?} lacks bin/ikernel"
     fi
+    [ "$ENGINE" != gunyah ] || gunyah_pick
+}
+# engine=gunyah: iOS 27 in native EL1 on Gunyah, from the Galaxy S25 stack by Cris (crisazas/OneOS branch ios; OneOS
+# ios/; docs/gunyah.md section 5). The switch does not start xnuhost for it: after the preflight it hands the session
+# to OneOS ios/'s own launcher (run-kms.sh, staged by ios/scripts/install-ksu-module.sh, started as the KernelSU
+# module's action button starts it). That session stops One UI, runs crosvm on /dev/gunyah and returns to One UI itself.
+# Tested only on the Galaxy S25 (SM-S931B), where the app picks it by default; any other phone is told so.
+GUNYAH_STAGE="$T/data/local/tmp/oneos-ios"
+gunyah_pick() {
+    [ -e "$T/dev/gunyah" ] ||
+        refuse "engine=gunyah (from $ENGINE_FROM): this phone has no /dev/gunyah (Gunyah is tested only on the Galaxy S25, SM-S931B)"
+    [ -f "$GUNYAH_STAGE/run-kms.sh" ] && [ -x "$GUNYAH_STAGE/run-kms.sh" ] && [ -f "$GUNYAH_STAGE/crosvm" ] && [ -x "$GUNYAH_STAGE/crosvm" ] ||
+        refuse "engine=gunyah (from $ENGINE_FROM): the Gunyah session is not staged (no $GUNYAH_STAGE/run-kms.sh or crosvm): install it with OneOS ios/scripts/install-ksu-module.sh"
+    case "$(getprop ro.product.model 2>/dev/null)" in
+        SM-S931*) echo "Engine: gunyah (from $ENGINE_FROM): the Galaxy S25, the phone it was tested on" ;;
+        *)
+            echo "WARNING: engine=gunyah (from $ENGINE_FROM) is not tested on this phone ($(getprop ro.product.model 2>/dev/null || echo unknown))."
+            echo "WARNING: It was tested only on the Galaxy S25 (SM-S931B). It may not boot or draw. Going on because you chose it." ;;
+    esac
 }
 # OneOS consumes one PREFLIGHT REFUSED line, at most 400 characters. Preserve
 # the tool's reason and nested loader error, even if advice follows on a new
@@ -752,6 +771,11 @@ session_mode_pick() {
     engine_pick
     if [ "$ENGINE" = ikernel ]; then
         SMODE=takeover SMODE_FROM="engine=ikernel ($ENGINE_FROM)"
+        return 0
+    fi
+    if [ "$ENGINE" = gunyah ]; then
+        # The Gunyah session stops One UI itself; xnuhost's takeover checks do not apply to it.
+        SMODE=hosted SMODE_FROM="engine=gunyah ($ENGINE_FROM): the Gunyah session handles One UI"
         return 0
     fi
     if [ -n "${ONEIOS_SESSION_MODE:-}" ]; then
@@ -2455,6 +2479,15 @@ fi
 # from the OOM killer first: ActivityManager kills an app's whole cgroup when
 # the app dies, and a switch killed half way leaves One UI stopped.
 echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null
+if [ "$ENGINE" = gunyah ]; then
+    # engine=gunyah (gunyah_pick above): OneOS ios/'s launcher owns the session and the return to One UI.
+    export PATH="/data/adb/ksu/bin:/system/bin:/vendor/bin:/sbin:$PATH"
+    mkdir -p "$GUNYAH_STAGE/logs"
+    echo "Gunyah: starting $GUNYAH_STAGE/run-kms.sh (log $GUNYAH_STAGE/logs/kms-session.log); it stops One UI, runs crosvm on /dev/gunyah and returns to One UI itself"
+    ONEOS_LOAD_KSU_CONF=1 "$BB" setsid /system/bin/sh "$GUNYAH_STAGE/run-kms.sh" >"$GUNYAH_STAGE/logs/kms-session.log" 2>&1 </dev/null &
+    echo "Gunyah session started (pid $!)"
+    exit 0
+fi
 echo -1000 > /proc/$$/oom_score_adj 2>/dev/null
 trap '' HUP PIPE
 export BB

@@ -28,6 +28,8 @@ if [ "$mode" = all ] || [ "$mode" = unit ]; then
   sh tests/pdn.sh
   # Keep the 55 C battery return covered by GitHub CI as well as the standalone suite.
   sh scripts/test-cpu-cap.sh
+  # engine=gunyah in the switch preflight (docs/gunyah.md section 5).
+  sh scripts/test-gunyah-engine.sh
   # Exercise the native eUICC command framing and cleanup without a modem.
   tmp_euicc=$(mktemp -d)
   trap 'rm -rf "$tmp_euicc"' EXIT

@@ -1,0 +1,13 @@
+# Galaxy S25 Gunyah patches, by Cris
+
+<https://github.com/crisazas>. The patches in `oneios/`, `armcpu/` and `unixnu-droidvm/` are copied verbatim from the
+`ios` branch of [crisazas/OneOS](https://github.com/crisazas/OneOS/tree/ios) (commit `f7d1d9a7`, folders
+`ios/patches/oneios`, `ios/patches/droid-vm-unixnu` and `ios/patches/unixnu-droidvm`). Cris contributed them under the
+Apache License 2.0. The code that they change keeps its own license: this repository's MIT parts, UniXNU and
+UniXNU-droidvm (APSL-2.0 / BSD-2-Clause-Patent) and Apple's open-source XNU (APSL-2.0).
+
+Cris made them for OneiOS `c801314e` and booted iOS 27 in native EL1 on a Galaxy S25 (`SM-S931B`) with them. They
+apply to this tree as it is. `kernel/build-native-vm.sh` applies them in an isolated worktree (`GUNYAH_OVERLAY=1`, the
+default), so the hosted kernel never sees them. See [docs/gunyah.md](../../../docs/gunyah.md) section 5.
+
+Do not edit the patch files here. Take a new copy from Cris's branch instead, so that they stay the same as the ones Cris published.
