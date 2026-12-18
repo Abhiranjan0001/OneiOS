@@ -278,13 +278,16 @@ pub fn sign(path: &str, identifier: &str, entitlements: Option<&[u8]>, allocate:
             bail!("{} exited with {status}", allocate.display());
         }
         out = std::fs::read(&tmp)?;
-        let m = MachO::parse(&out)?;
+        let (cputype, cpusubtype, sig_loc) = {
+            let m = MachO::parse(&out)?;
+            (m.cputype, m.cpusubtype, m.signature())
+        };
         // Linux ld64 emits cpusubtype 2 (without CPU_SUBTYPE_PTRAUTH_ABI 0x80000000) for -arch arm64e,
         // which iPadOS 27 dyld rejects; normalize to 0x80000002 before hashing pages.
-        if m.cputype == 0x0100_000C && m.cpusubtype == 2 {
+        if cputype == 0x0100_000C && cpusubtype == 2 {
             out[8..12].copy_from_slice(&0x8000_0002u32.to_le_bytes());
         }
-        let (offset, size) = m.signature().ok_or_else(|| anyhow!("codesign_allocate made no LC_CODE_SIGNATURE"))?;
+        let (offset, size) = sig_loc.ok_or_else(|| anyhow!("codesign_allocate made no LC_CODE_SIGNATURE"))?;
         let (sig, cd) = signature(&out, identifier, entitlements)?;
         cdhash = cd;
         let (offset, size) = (offset as usize, size as usize);
