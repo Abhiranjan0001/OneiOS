@@ -1,9 +1,10 @@
 # OneiOS build profile: iPadOS 27.3 (24C69) for iPad17,3 (iPad Pro 13-inch M5, J820AP, T8142).
 #
-# IPSW metadata fetched on 2026-12-18 from https://api.ipsw.me/v4/device/iPad17,3?type=ipsw (signed: true).
-# Member entries (sizes, CRC-32s, BuildManifest sha384/digests) are NOT pinned yet — no IPSW has been downloaded.
-# Pin them via HTTP Range reads (no full 12 GB download) with:
-#   oneios-tool image check-ipsw profiles/ipados-27.3-iPad17,3.toml
+# Every pin below was read on 2026-12-19 from Apple's own data without downloading the restore file:
+#   - IPSW URL, size and SHA-256: https://api.ipsw.me/v4/device/iPad17,3?type=ipsw
+#   - member names, sizes and CRC-32: the IPSW's ZIP64 directory (162 entries)
+#   - component -> member and sha384: BuildManifest.plist, identity "Customer Erase Install (IPSW)" of j820ap.
+# AEA encrypted/decrypted member SHA-256s (sha256 / plain_sha256) are pinned after the first fetch + aea-decrypt.
 # Format of this file: docs/image-format.md, "Profile".
 schema = 1
 
@@ -26,6 +27,113 @@ sha256 = "78495ab0a7c66f19f71caf95d462f6c6dca87fb1158feab85f128a68994b6bc6"
 metadata = "https://api.ipsw.me/v4/device/iPad17,3?type=ipsw"
 variant = "Customer Erase Install (IPSW)"
 need_gib = 32
+
+# --- members: 13 of the IPSW's 162 ---------------------------------------------------------------------------
+
+[[member]]
+role = "os"
+component = "OS"
+path = "141-81693-101.dmg.aea"
+size = 8522825728
+crc32 = "22513ec8"
+aea = true
+buildmanifest_digest = "e9e37129c0b3f6d53c2e7e1f821d106a126ccd6eaf86f4a865562d30bb972f1d47a80e9102b73a816410f9c48679b854"
+
+[[member]]
+role = "systemos"
+component = "Cryptex1,SystemOS"
+path = "141-81604-109.dmg.aea"
+size = 2483027968
+crc32 = "8c37ee21"
+aea = true
+buildmanifest_digest = "3dd89cd1127f2f6b4e1c3474a82d36d2f49c0376bebfca389610688c953007d11520ff8b87039d0066b5636567b099f0"
+
+[[member]]
+role = "app"
+component = "Cryptex1,AppOS"
+path = "141-82350-110.dmg"
+size = 18874368
+crc32 = "9b6eb7a2"
+sha384 = "7115960030f99f40b9d0b9b0bceb82fd78506ca3a1584f0a899d55c6c190839b2a6c52c6f8ef05f3692141f8e49303cb"
+
+[[member]]
+role = "trust-static"
+component = "StaticTrustCache"
+path = "Firmware/141-81693-101.dmg.aea.trustcache"
+size = 87577
+crc32 = "1af3668d"
+sha384 = "7f83ea1997eeb2ad0af36f67e9f67f66bac1bed79086d1f152f3021afddd6f852a26292f1442e3b97d9bf2a2ea9c2aa1"
+
+[[member]]
+role = "trust-system"
+component = "Cryptex1,SystemTrustCache"
+path = "Firmware/141-81604-109.dmg.aea.trustcache"
+size = 3287
+crc32 = "e78db0bf"
+sha384 = "7a53ba96a7f4cc8dd96380736d286e899f979daaebae7a62c2f39bcd6af4f164b7293f4a5cdee4e6b272e3291b3ca254"
+
+[[member]]
+role = "trust-app"
+component = "Cryptex1,AppTrustCache"
+path = "Firmware/141-82350-110.dmg.trustcache"
+size = 863
+crc32 = "88297e9c"
+sha384 = "3a6a89e7f85eb0310d721e3817e53a5025b2ac2ff3951d8cd5f248857b789d9dda3954f85777806bc692f1c9b4f26e6c"
+
+[[member]]
+role = "roothash-os"
+component = "SystemVolume"
+path = "Firmware/141-81693-101.dmg.aea.root_hash"
+size = 229
+crc32 = "6e8e6923"
+sha384 = "86b5806cb49b9c2f19138b59b1ec5c04e952aeabfe3255238eb65ffa7867629d052f3f05e10cd22e1af933e544fd523d"
+
+[[member]]
+role = "roothash-system"
+component = "Cryptex1,SystemVolume"
+path = "Firmware/141-81604-109.dmg.aea.root_hash"
+size = 229
+crc32 = "05b59180"
+sha384 = "e224dd1c2c16687395e38ca15c71a02c276e8cf6fc65698d2670269ecacc56fb242cec65f2397d6e120ddc660f8c45e4"
+
+[[member]]
+role = "roothash-app"
+component = "Cryptex1,AppVolume"
+path = "Firmware/141-82350-110.dmg.root_hash"
+size = 229
+crc32 = "87b74077"
+sha384 = "a9b4c2fd731ae7e225bd023f64d15e7fc9bcbe9f60f7514cf6fe03ef5b69bb93740f3fcd113b902b655006dedd70da37"
+
+# Build inputs for the kernel and the booter. They stay in inputs/ and are not part of the image set.
+[[member]]
+role = "kernelcache"
+component = "KernelCache"
+path = "kernelcache.release.ipad17"
+size = 24292331
+crc32 = "187f1fbf"
+sha384 = "3647ac1b2251ed021c84c3323ecaa9ace1cc671c557faf7d2fffac4bd537c5a0a2e81ce83948fa1705033a9c0494a80a"
+
+[[member]]
+role = "devicetree"
+component = "DeviceTree"
+path = "Firmware/all_flash/DeviceTree.j820ap.im4p"
+size = 65428
+crc32 = "5186a1ea"
+sha384 = "45422467c0ecbf7450490fa2e80ea80280fa772f12ec7cb22c1fd323dff63888ed1aba3c92092e83accb67943fb40b9d"
+
+[[member]]
+role = "buildmanifest"
+path = "BuildManifest.plist"
+size = 3017458
+crc32 = "f073e589"
+sha256 = "baaca9786edf9c327dbd00dbfec71f93d397a1eebe83c2098c2440a975adf224"
+
+[[member]]
+role = "restore"
+path = "Restore.plist"
+size = 2258
+crc32 = "b05c9b15"
+sha256 = "4a7bfda4fa3d5b1b2ae8f00635981a8d322b6ccf4600ce5563d15151d3546ff0"
 
 # --- the image set (out/image/ipados-24C69/) ----------------------------------------------------------------
 

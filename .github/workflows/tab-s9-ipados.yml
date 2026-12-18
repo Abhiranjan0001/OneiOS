@@ -95,8 +95,10 @@ jobs:
           TOOL=tools/oneios-tool/target/release/oneios-tool
           "$TOOL" image profile profiles/ipados-27.0.1-iPad17,3.toml > /tmp/p24A446.json
           "$TOOL" image profile profiles/ipados-27.2.1-iPad17,3.toml > /tmp/p24B156.json
+          "$TOOL" image profile profiles/ipados-27.3-iPad17,3.toml > /tmp/p24C69.json
           jq -e '.os.device == "iPad17,3" and .os.build == "24A446"' /tmp/p24A446.json
           jq -e '.os.device == "iPad17,3" and .os.build == "24B156"' /tmp/p24B156.json
+          jq -e '.os.device == "iPad17,3" and .os.build == "24C69"' /tmp/p24C69.json
       - name: Run unit tests for modified crates and runtime
         run: |
           set -euo pipefail
