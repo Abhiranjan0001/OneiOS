@@ -1268,6 +1268,22 @@ fn large(g: &mut Gpu) -> Result<(), Failed> {
     Ok(())
 }
 
+const KGSL_NODE: &str = "/dev/kgsl-3d0";
+
+/// The last line of a whole run on a phone without KGSL (no Adreno GPU): whether an amdgpu render node is there.
+fn no_kgsl(dev: &dyn xnuhost::gpu3d_amdgpu::Dev) -> String {
+    use xnuhost::gpu3d_amdgpu as amd;
+    let head =
+        format!("FAILED at: the device nodes: {KGSL_NODE} is missing, so this phone has no Adreno GPU for this run");
+    match amd::node_check(dev, amd::DEFAULT_NODE) {
+        Ok(driver) => format!(
+            "{head}. {} is {driver}: test that GPU with `gpuctl amdgpu` (add --heap where the host profile sets ram-heap=1)",
+            amd::DEFAULT_NODE
+        ),
+        Err(why) => format!("{head}. No amdgpu render node either ({why}): hardware 3D is not available, and 2D still works"),
+    }
+}
+
 /// `gpuctl amdgpu [NODE] [--heap] [-v]`: the amdgpu self-test xnuhost runs at the start; the exit status.
 fn amdgpu(args: &[String]) -> i32 {
     use xnuhost::gpu3d_amdgpu as amd;
@@ -1346,6 +1362,12 @@ fn main() {
         eprintln!("usage: gpuctl [nodes|routes|probe|submit|large] [-v]\n       gpuctl amdgpu [NODE] [--heap] [-v]\n       gpuctl addon FILE [BUILD]");
         std::process::exit(2);
     }
+    // The whole run is KGSL's. Without /dev/kgsl-3d0 every step after `nodes` fails on the same missing node, so say
+    // what the phone has instead and stop. The amdgpu self-test is not started here: on some kernels it needs --heap.
+    if all && !std::path::Path::new(KGSL_NODE).exists() {
+        println!("{}", no_kgsl(&xnuhost::gpu3d_amdgpu::System));
+        std::process::exit(1);
+    }
     if all || what == "nodes" {
         let bad = nodes();
         if !all {
@@ -1377,6 +1399,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NoNode;
+
+    impl xnuhost::gpu3d_amdgpu::Dev for NoNode {
+        fn open(&self, _: &str) -> Result<OwnedFd, gpu3d::Errno> {
+            Err(gpu3d::Errno(libc::ENOENT))
+        }
+        unsafe fn ioctl(&self, _: RawFd, _: u32, _: *mut libc::c_void) -> Result<(), gpu3d::Errno> {
+            unreachable!("nothing opened")
+        }
+    }
+
+    #[test]
+    fn a_phone_without_kgsl_or_amdgpu_gets_one_clear_line() {
+        let line = no_kgsl(&NoNode);
+        assert!(line.starts_with("FAILED at: the device nodes: /dev/kgsl-3d0 is missing"), "{line}");
+        assert!(line.contains("No amdgpu render node either (/dev/dri/renderD128: "), "{line}");
+        assert!(line.ends_with("hardware 3D is not available, and 2D still works"), "{line}");
+        assert_eq!(line.lines().count(), 1);
+    }
 
     #[test]
     fn rsp_bounds_reject_out_of_range() {
