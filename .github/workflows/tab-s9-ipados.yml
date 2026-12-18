@@ -213,7 +213,7 @@ jobs:
     timeout-minutes: 75
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: '0.99.20-tabs9ikernel'
+      VERSION: '0.99.21-tabs9ikernel'
       ONEIOS_TAB_S9_GPU: '1'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
@@ -324,6 +324,7 @@ jobs:
           test -x "$d/bin/prepare-tab-s9-ikernel"
           cmp "$d/kernel/gpuaddon" "$d/kernel/24A446/gpuaddon"
           test -x "$d/bin/ikernel-gpuhost"
+          grep -aFq -- --check-native-adreno-submit "$d/bin/ikernel-gpuhost"
           # A portrait guest must never ship with an unrotated presentation library.
           grep -aFq ONEIOS_X710_PORTRAIT "$d/bin/xnuhost"
           grep -aFq ONEIOS_X710_PORTRAIT "$d/lib/libreims_vgpu.so"
