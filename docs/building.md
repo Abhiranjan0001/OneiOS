@@ -2283,9 +2283,10 @@ plug-ins occupy `kernel/` and `lib/guest/`; 24A446 occupies their `24A446/` subd
 not skip the package checks. The stricter local SAPD preflight rejects incomplete kits; see
 [the SAPD build notes](sapd.md) for which files are checked.
 
-`scripts/release/release.sh VERSION [--build-only]` (run under `scripts/bg.sh`) builds the same files on the build
-machine, runs CI's checks and the host tests in parallel, and publishes the release without waiting for the
-runners. Its runtime carries the Metal plug-in and the capture plug-in, built from HEAD in the runtime lane
+`scripts/release/release.sh VERSION --skip-tests [--build-only]` (run under `scripts/bg.sh`) builds the same files on
+the build machine and runs package and signing checks before publishing. The APK starts while the host
+`oneios-tool` is prepared once for the runtime and SAPD kit lanes. The runtime carries the Metal plug-in and the
+capture plug-in, built from HEAD in the runtime lane
 (`userland/metal/build.sh`, `userland/camera/build.sh`; `--metal-dir DIR` takes a built one, `--no-metal` leaves them
 out), and the Galaxy A56's GPU plug-ins (`userland/metal-amd`, or `--metal-amd-dir DIR`, `--no-metal-amd`: releases.md); CI's runtime has neither, so a phone-made image with a CI runtime composites on the CPU. It signs the APK with the debug key CI uses, `secrets/oneios-debug.keystore`, which is git-ignored (releases.md,
 "Releasing from a build machine" and "The debug key").

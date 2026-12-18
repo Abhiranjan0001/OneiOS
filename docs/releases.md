@@ -1366,7 +1366,9 @@ fork may have downloaded it (the workflow refuses to: an asset with other bytes 
 ### Releasing from a build machine
 
 `scripts/release/release.sh` builds the same files on this machine and publishes them, without waiting for the
-runners. It runs three lanes in parallel, each with its log in `out/release-local/VERSION/logs/`:
+runners. Each enabled lane logs to `out/release-local/VERSION/logs/`. The APK lane starts while the release
+prepares the host `oneios-tool` once. The runtime and kit lanes reuse that executable. The runtime package still
+builds the separate Android version of the tool.
 - **runtime**: the Metal plug-in and the capture plug-in built from HEAD (`userland/metal/build.sh` with
   `METAL_OUT=out/release-local/VERSION/guest`, its work in `out/metal`; `userland/camera/build.sh`), then
   `oneios-tool build package` with them (`METAL_DIR`, `CAMERA_DIR`, `REQUIRE_METAL=1`) and the kernel pinned in
@@ -1375,10 +1377,11 @@ runners. It runs three lanes in parallel, each with its log in `out/release-loca
   (its target and CDHashes are in `runtime.json`);
 - **apk**: `app/` as it is checked out, signed with the debug key below, then `check-apk.sh`, plus a check that
   the APK's signer is that key and that it carries the tracker key ("The tracker key" below). The content scan
-  checks every entry across the available CPUs. Set `JOBS` to limit the scan and Gradle workers;
+  checks every entry across the available CPUs. Set `JOBS` to limit the scan and Gradle workers.
+- **kit**: builds and verifies the SAPD kit.
 - **tests**: `check-tracked-files.sh`, `check-invariants.sh`, `bash -n`, shellcheck when it is installed, and the host tests.
 
-When all three pass, it checks every `.sha256` and writes the notes: the changelog since the last `v` tag, see the top
+When all enabled lanes pass, it checks every `.sha256` and writes the changelog since the last `v` tag. See the top
 of this file. It then creates the release as a
 draft with every asset and makes it public, which creates the tag at HEAD. The tag's CI run sees the release
 already exists (plan job), so it builds and tests again and uploads nothing.

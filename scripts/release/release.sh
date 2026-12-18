@@ -5,7 +5,8 @@
 #            [--metal-amd-dir DIR | --no-metal-amd] [--gunyah-host-dir DIR | --no-gunyah] [--no-kit]
 #   scripts/bg.sh release scripts/release/release.sh 0.1.14     (it takes 10-20 minutes: run it in tmux)
 # VERSION is N.N.N or N.N.N-suffix; the release is the tag vVERSION, made at HEAD (which must be on origin/main).
-# Four lanes run at the same time, each with its log in out/release-local/VERSION/logs/:
+# Enabled lanes run in parallel, each with its log in out/release-local/VERSION/logs/.
+# The APK starts while the host oneios-tool is prepared once for the lanes that use it.
 #   runtime  the Metal plug-in, the capture plug-in, and the four compatibility dylibs built from HEAD (`oneios-tool build guest
 #            metal|camera|compat` with output in OUT/guest, its work in out/metal, about 7 minutes after the first),
 #            and again for each other iOS build of METAL_TARGETS (iPhone18,2 24A446: OUT/guest-24A446, the same capture
@@ -256,11 +257,9 @@ cached_build() { # NAME KEY OUT COMMAND...
   echo "$name: built; kept as out/release-cache/$name/$key"
 }
 a56_build() { # OUT
-  . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
   "$ONEIOS_TOOL" build guest radeon --out "$1"
 }
 gunyah_host_build() { # OUT: the Galaxy S25 Gunyah runtime's host files (out/gunyah/host), copied to OUT
-  . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
   "$ONEIOS_TOOL" build gunyah host
   rm -rf "$1"; mkdir -p "$(dirname "$1")"
   cp -a out/gunyah/host "$1"
@@ -318,7 +317,6 @@ lane_runtime() {
     ext:Droid-VM-UniXNU ext:NativeAdreno ext:AdrenoPM4 ext:NativeMobileDisplay)
   case $METAL in
     build)
-      . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
       local rt_args=()
       [ "$METAL_RT" = rt ] || rt_args=(--no-metal-rt)
       cached_build "metal-${METAL_RT:-default}-${METAL_TARGETS[0]#* }" "$(plugin_key "${METAL_TARGETS[0]}" "$METAL_RT" "${metal_in[@]}")" "$g" \
@@ -364,7 +362,6 @@ lane_runtime() {
     dir) guest+=(GUNYAH_HOST_DIR="$GUNYAH_FROM"); gunyah=(--with-gunyah) ;;
     none) echo "--no-gunyah: no Gunyah runtime in this package" ;;
   esac
-  . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
   env ${guest[@]+"${guest[@]}"} METAL_MORE_DIRS="$more_metal" KERNEL_MORE_DIRS="$more_kernels" OUT_DIR="$OUT/files" KERNEL_DIR="$KERNEL_DIR" "$ONEIOS_TOOL" build package --with-ikernel ${gunyah[@]+"${gunyah[@]}"} "$VERSION"
   local a=$OUT/files/oneios-runtime-$VERSION-arm64.tar.zst d=$OUT/runtime-unpacked b
   rm -rf "$d"; mkdir -p "$d"; zstd -dc "$a" | tar -x -C "$d"
@@ -396,7 +393,6 @@ lane_runtime() {
   fi
   # the Metal bundle as runtime.json names it (`package manifest` checked its files against its record): for the notes
   if [ "$METAL" != none ]; then
-    . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
     "$ONEIOS_TOOL" json get "$d/runtime.json" metal.target > "$OUT/metal.txt" \
       || { echo "runtime.json names no Metal plug-in"; return 1; }
     "$ONEIOS_TOOL" json get "$d/runtime.json" metal.cdhashes >> "$OUT/metal.txt"
@@ -409,7 +405,6 @@ lane_runtime() {
     echo "runtime: Metal plug-in ($(sed -n 4p "$OUT/metal.txt")) for $(head -n 1 "$OUT/metal.txt"), capture plug-in $(sed -n 3p "$OUT/metal.txt")"
   fi
   if [ "$METAL_AMD" != none ]; then
-    . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
     "$ONEIOS_TOOL" json get "$d/runtime.json" metal_a56.target > "$OUT/metal-a56.txt" \
       || { echo "runtime.json names no A56 GPU plug-ins (metal_a56)"; return 1; }
     "$ONEIOS_TOOL" json get "$d/runtime.json" metal_a56.cdhashes >> "$OUT/metal-a56.txt"
@@ -495,7 +490,6 @@ lane_tests() {
 lane_kit() {
   local k=$OUT/kit
   rm -rf "$k"
-  . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
   # The whole kit build is `oneios-tool build kit`: the two builders it runs, the stage, the checks, the archive
   # and its .sha256, and the check that the archive holds the stage's files. It ends with
   # "kit: sapd-kit-VERSION.tar.zst, N files, SHA-256 ...". Publishing stays in this script.
@@ -517,12 +511,26 @@ start() {
   set +m
   echo "release: $n started (log $LOGS/$n.log)"
 }
-[ "$RUNTIME" = 0 ] || start runtime
-[ "$APK" = 0 ] || start apk
-[ "$TESTS" = 0 ] || start tests
-[ "$KIT" = 0 ] || start kit
 trap 'kill "${PIDS[@]}" 2>/dev/null || true' INT TERM
 failed=()
+[ "$APK" = 0 ] || start apk
+if [ "$RUNTIME" = 1 ] || [ "$TESTS" = 1 ] || [ "$KIT" = 1 ]; then
+  . scripts/lib/oneios-tool.sh
+  echo "release: preparing host oneios-tool (log $LOGS/oneios-tool.log)"
+  if oneios_tool "$ROOT" > "$LOGS/oneios-tool.log" 2>&1; then
+    # The package checks and nested builders can change directory.
+    case $ONEIOS_TOOL in /*) ;; *) ONEIOS_TOOL=$ROOT/$ONEIOS_TOOL ;; esac
+    echo "release: using $ONEIOS_TOOL"
+  else
+    failed+=(oneios-tool)
+    tail -n 25 "$LOGS/oneios-tool.log" >&2
+  fi
+fi
+if [ ${#failed[@]} = 0 ]; then
+  [ "$RUNTIME" = 0 ] || start runtime
+  [ "$TESTS" = 0 ] || start tests
+  [ "$KIT" = 0 ] || start kit
+fi
 for n in "${!PIDS[@]}"; do
   if wait "${PIDS[$n]}"; then echo "release: $n ok"; else failed+=("$n"); echo "release: $n FAILED, the end of $LOGS/$n.log:"; tail -n 25 "$LOGS/$n.log" | sed 's/^/    /'; fi
 done
