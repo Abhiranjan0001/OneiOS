@@ -176,6 +176,9 @@ pub fn check(
     if file_arch != arch {
         writeln!(out, "FAIL {file_arch}, not {arch}")?;
         ok = false;
+    } else if file_arch == "arm64e" && m.cpusubtype & 0x8000_0000 == 0 {
+        writeln!(out, "FAIL arm64e cpusubtype {:#x} lacks ptrauth ABI bit (want 0x80000002)", m.cpusubtype)?;
+        ok = false;
     }
     if platform != Some(2) {
         writeln!(out, "FAIL not built for iOS (LC_BUILD_VERSION platform 2)")?;
