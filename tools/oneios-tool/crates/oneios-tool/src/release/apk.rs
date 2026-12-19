@@ -26,6 +26,30 @@ fn normalize_digest(digest: &str) -> Option<String> {
     (digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| digest.to_ascii_lowercase())
 }
 
+// Build Tools can report a single certificate per scheme rather than a numbered signer.
+fn verify_signers(certs: &str, expected: &str) -> Result<(), String> {
+    let mut found = false;
+    for line in certs.lines() {
+        let Some((label, fingerprint)) = line.trim().split_once(" certificate SHA-256 digest: ") else {
+            continue;
+        };
+        let numbered =
+            label.strip_prefix("Signer #").is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+        let scheme = label.strip_prefix('V').and_then(|label| label.strip_suffix(" Signer:"));
+        if !numbered && !matches!(scheme, Some("1" | "2" | "3" | "3.1" | "4")) {
+            continue;
+        }
+        if normalize_digest(fingerprint).as_deref() != Some(expected) {
+            return Err("APK signer does not match the release debug keystore".into());
+        }
+        found = true;
+    }
+    if !found {
+        return Err("APK verification did not report a signer certificate SHA-256 digest".into());
+    }
+    Ok(())
+}
+
 fn property<'a>(badging: &'a str, field: &str) -> Option<&'a str> {
     badging.split_once(&format!(" {field}='"))?.1.split_once('\'').map(|(value, _)| value)
 }
@@ -199,17 +223,7 @@ pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
     let (name, code) = apk_version(&badging)?;
     let mut cert = std::process::Command::new(bt.join("apksigner"));
     let certs = lane.capture(cert.args(["verify", "--print-certs"]).arg(&src))?;
-    let mut signers = certs
-        .lines()
-        .filter(|line| line.starts_with("Signer #"))
-        .filter_map(|line| line.split_once(" certificate SHA-256 digest: "))
-        .filter_map(|(_, signer)| normalize_digest(signer))
-        .collect::<Vec<_>>();
-    signers.sort();
-    signers.dedup();
-    if signers.as_slice() != [digest] {
-        return Err("APK signer does not match the release debug keystore".into());
-    }
+    verify_signers(&certs, &digest)?;
 
     let filename = format!("OneOS-oneios-{name}-debug.apk");
     let path = lane.ctx.files.join(&filename);
@@ -290,6 +304,27 @@ mod tests {
         bytes.extend_from_slice(b"example");
         assert!(contains_bytes(bytes.as_slice(), b"example").unwrap());
         assert!(!contains_bytes(bytes.as_slice(), b"absent").unwrap());
+    }
+
+    #[test]
+    fn accepts_numbered_and_scheme_signers_but_rejects_ambiguous_certificates() {
+        let expected = "8b3be966893342e8ca63cbb9b2097e038cfb30c7bccb1296c2baa25654217599";
+        let numbered = format!("Signer #1 certificate SHA-256 digest: {expected}");
+        let v2 = format!("V2 Signer: certificate SHA-256 digest: {expected}");
+        assert!(verify_signers(&numbered, expected).is_ok());
+        assert!(verify_signers(&v2, expected).is_ok());
+        assert!(verify_signers(&format!("{numbered}\n{v2}"), expected).is_ok());
+        for line in [
+            format!("V2 Signer: certificate SHA-256 digest: {}", "00".repeat(32)),
+            "Signer #2 certificate SHA-256 digest: malformed".into(),
+        ] {
+            assert!(verify_signers(&line, expected).is_err());
+            assert!(verify_signers(&format!("{numbered}\n{line}"), expected).is_err());
+        }
+        assert!(
+            verify_signers(&format!("Source Stamp Signer certificate SHA-256 digest: {expected}"), expected).is_err()
+        );
+        assert!(verify_signers("", expected).is_err());
     }
 
     #[test]

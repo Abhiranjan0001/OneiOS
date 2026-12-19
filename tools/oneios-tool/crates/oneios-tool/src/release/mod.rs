@@ -377,6 +377,47 @@ fn gh_release_absent(tag: &str) -> Result<()> {
     }
 }
 
+const GUNYAH_TARGETS: &[&str] = &["aarch64-linux-android", "aarch64-unknown-none-softfloat"];
+
+fn needs_gunyah_build(args: &Args) -> bool {
+    !args.apk_only && !args.no_gunyah && args.gunyah_host_dir.is_none()
+}
+
+fn missing_gunyah_targets(installed: &str) -> Vec<&'static str> {
+    GUNYAH_TARGETS.iter().copied().filter(|target| !installed.lines().any(|line| line.trim() == *target)).collect()
+}
+
+fn check_gunyah_rust(path: Option<&std::ffi::OsStr>) -> Result<()> {
+    use crate::build_gunyah::CROSVM_RUST;
+
+    let rustup = || {
+        let mut command = Command::new("rustup");
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        command
+    };
+    let install_hint = |error| {
+        format!(
+        "cannot check Gunyah Rust {CROSVM_RUST}: {error}; install rustup if needed, then run: rustup toolchain install {CROSVM_RUST} --profile minimal --target {}",
+        GUNYAH_TARGETS.join(",")
+    )
+    };
+    // Unlike `target list`, `rustup run` without --install does not provision a missing toolchain.
+    checked_output(rustup().args(["run", CROSVM_RUST, "rustc", "--version"])).map_err(install_hint)?;
+    let installed = checked_output(rustup().args(["target", "list", "--installed", "--toolchain", CROSVM_RUST]))
+        .map_err(install_hint)?;
+    let missing = missing_gunyah_targets(&installed);
+    if !missing.is_empty() {
+        return Err(format!(
+            "Gunyah Rust {CROSVM_RUST} is missing {}; run: rustup target add --toolchain {CROSVM_RUST} {}",
+            missing.join(", "),
+            missing.join(" ")
+        ));
+    }
+    Ok(())
+}
+
 fn preflight(root: &Path, args: &Args) -> Result<Context> {
     if !args.apk_only {
         runtime::validate(root, args)?;
@@ -421,6 +462,9 @@ fn preflight(root: &Path, args: &Args) -> Result<Context> {
     let path = home.map(|home| home.join(".cargo/bin")).filter(|dir| dir.join("rustup").is_file()).and_then(|dir| {
         env::join_paths(std::iter::once(dir).chain(env::split_paths(&env::var_os("PATH").unwrap_or_default()))).ok()
     });
+    if needs_gunyah_build(args) {
+        check_gunyah_rust(path.as_deref())?;
+    }
     let out = root.join("out/release-local").join(&args.version);
     let files = out.join("files");
     Ok(Context {
@@ -643,6 +687,25 @@ mod tests {
         for invalid in ["", "../0.1.97", "0.1.97/", "0.1.97-../tmp", "0.1.97--rc", "0.1", "0.1.2.3"] {
             assert!(parse_version(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn gunyah_rust_preflight_checks_both_pinned_targets_only_for_local_builds() {
+        let args = |flags: &[&str]| {
+            Cli::try_parse_from(["release", "0.1.97", "--build-only"].into_iter().chain(flags.iter().copied()))
+                .unwrap()
+                .release
+        };
+        assert!(needs_gunyah_build(&args(&[])));
+        assert!(needs_gunyah_build(&args(&["--gunyah-guest-kit"])));
+        for flags in [&["--apk-only"][..], &["--no-gunyah"][..], &["--gunyah-host-dir", "prebuilt"][..]] {
+            assert!(!needs_gunyah_build(&args(flags)));
+        }
+        assert_eq!(
+            missing_gunyah_targets("aarch64-linux-android\naarch64-unknown-none\n"),
+            ["aarch64-unknown-none-softfloat"]
+        );
+        assert!(missing_gunyah_targets("aarch64-linux-android\naarch64-unknown-none-softfloat").is_empty());
     }
 
     #[test]

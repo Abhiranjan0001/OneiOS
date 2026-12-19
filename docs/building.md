@@ -2298,6 +2298,15 @@ capture plug-in, built from HEAD in the runtime lane
 (`userland/metal/build.sh`, `userland/camera/build.sh`; `--metal-dir DIR` takes a built one, `--no-metal` leaves them
 out), and the Galaxy A56's GPU plug-ins (`userland/metal-amd`, or `--metal-amd-dir DIR`, `--no-metal-amd`: releases.md); CI's runtime has neither, so a phone-made image with a CI runtime composites on the CPU. It signs the APK with the debug key CI uses, `secrets/oneios-debug.keystore`, which is git-ignored (releases.md,
 "Releasing from a build machine" and "The debug key").
+For a local Gunyah host build, install the pinned Rust toolchain and targets before the first release:
+
+```sh
+rustup toolchain install 1.85.1 --profile minimal --target aarch64-linux-android,aarch64-unknown-none-softfloat
+```
+
+Release preflight checks these targets before starting any build lanes. It does not install them automatically.
+An APK-only release, an explicit prebuilt Gunyah host, or a release without Gunyah does not require this preflight.
+
 The release runtime supplies the Gunyah host files. `oneios-tool build all --profile 24A446 --with-gunyah-guest-kit`
 also builds the native template and EFI loaders for [on-phone guest setup](gunyah.md#on-phone-setup-with-the-guest-kit).
 Without the guest kit, use the [manual Gunyah staging instructions](gunyah.md#the-build-in-order).
