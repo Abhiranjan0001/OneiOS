@@ -52,6 +52,7 @@ proven. A review of the `v0.1.96..v0.1.97` changes in `runtime/ikernel`, the iKe
 ### Galaxy Z Fold5 ([#416](https://github.com/akshaynexus/OneiOS/issues/416), runtime 0.1.98)
 
 - [ ] Boot the sound fix: look for `did not start: opened again as a mixer track`, then sound.
+- [ ] Boot the flashlight change: `torch link: connected (backend camera-helper` and a lit LED.
 - [ ] Rear camera: `role 1 start timed out after 8000 ms (helper wedged)`, twice. The front camera opens.
 - [ ] Heat and stutter: `cpufreq_max_limit` goes back to 1843200 and the clocks stay low. Who writes it is not known.
 - AirDrop cannot work there: the phone has no Wonder radio (`awdl: no Wonder radio found`).

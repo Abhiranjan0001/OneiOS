@@ -943,9 +943,9 @@ pub enum TorchMode {
 
 impl TorchMode {
     pub(super) fn select(model: &str, backend: &str) -> Self {
-        // On the S24 Ultra and base S25 (#308), accepting a write to the first
+        // On the S24 Ultra, base S25 (#308) and Z Fold5 (#416), accepting a write to the first
         // Qualcomm switch does not prove that it controls the rear LED.
-        let prefer_helper = model.starts_with("SM-S928") || model.starts_with("SM-S931");
+        let prefer_helper = ["SM-S928", "SM-S931", "SM-F946"].iter().any(|m| model.starts_with(m));
         if backend.eq_ignore_ascii_case("helper") {
             Self::HelperOnly
         } else if prefer_helper && !backend.eq_ignore_ascii_case("sysfs") {
@@ -1369,7 +1369,7 @@ mod tests {
 
     #[test]
     fn torch_camera_preference_is_model_scoped_and_overridable() {
-        for model in ["SM-S931U", "SM-S931B", "SM-S928B"] {
+        for model in ["SM-S931U", "SM-F946B", "SM-S931B", "SM-S928B"] {
             assert_eq!(TorchMode::select(model, ""), TorchMode::HelperFirst, "{model}");
             assert_eq!(TorchMode::select(model, "sysfs"), TorchMode::SysfsFirst);
             assert_eq!(TorchMode::select(model, "helper"), TorchMode::HelperOnly);
