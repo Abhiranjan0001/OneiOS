@@ -1,5 +1,32 @@
 # Releases
 
+## v0.1.99
+
+**Update both the OneOS APK and the OneiOS 0.1.99 runtime.** Host-tested only: nothing new here was booted on a phone.
+
+### iOS on iKernel
+
+- **Microphone, Voice Memos and Siri.** iOS's input device had no volume range, so its audio server dropped it and recordings stopped at once. The service that records for Siri and dictation was also disabled. Both are fixed, and the services the newer Siri asks for start on demand again. Siri's on-device AI models still need a Neural Engine, which these phones do not have. ([2bcd9dc1](https://github.com/akshaynexus/OneiOS/commit/2bcd9dc1), [#415](https://github.com/akshaynexus/OneiOS/issues/415), [details](hardware.md))
+- **Galaxy S23 stuck on the Apple logo.** iOS's `backboardd` hung before it opened its input devices. iKernel now logs its stacks and restarts it once, and a stack limit change from 0.1.97 is undone. The cause inside `backboardd` is not proven, so this may not fix every case. If it still stops at the logo, send a report from OneOS and use the 0.1.96 runtime, which booted on that phone. ([3a580453](https://github.com/akshaynexus/OneiOS/commit/3a580453), [#414](https://github.com/akshaynexus/OneiOS/issues/414), [details](native-runtime.md))
+
+### Galaxy S23 on Hosted XNU
+
+From [julfy-0](https://github.com/julfy-0)'s [#402](https://github.com/akshaynexus/OneiOS/pull/402), which booted these on an S23. The merge here is host-tested only. They do not change iKernel.
+
+- **CPU placement and frame rate.** Virtual CPUs fall back to their cluster when the phone refuses a single core (about 1.5 to 20 fps in the contributor's log). ([4072e063](https://github.com/akshaynexus/OneiOS/commit/4072e063), [9bd94445](https://github.com/akshaynexus/OneiOS/commit/9bd94445), [86cdde6d](https://github.com/akshaynexus/OneiOS/commit/86cdde6d), [d501b08c](https://github.com/akshaynexus/OneiOS/commit/d501b08c))
+- **GPU memory.** A reused GPU address is unmapped first. ([617936fd](https://github.com/akshaynexus/OneiOS/commit/617936fd))
+- **Less idle work.** More background jobs are off on the S23. Siri's services stay on. ([9f16a785](https://github.com/akshaynexus/OneiOS/commit/9f16a785), [11d57f59](https://github.com/akshaynexus/OneiOS/commit/11d57f59), [15ed4bb0](https://github.com/akshaynexus/OneiOS/commit/15ed4bb0))
+
+### OneOS app
+
+- **iOS 27.3 is the first choice for a new install.** It makes iOS 27.2.1, selects iKernel and updates to 27.3. Existing installs are not moved. iOS 27.3 has booted only on the Galaxy S24 Ultra. ([a6e537ed](https://github.com/akshaynexus/OneOS/commit/a6e537ed))
+- **Delete the old iOS 27.2.1 copy** after updating to 27.3, from the iOS page. ([656a1fd4](https://github.com/akshaynexus/OneiOS/commit/656a1fd4), [a6e537ed](https://github.com/akshaynexus/OneOS/commit/a6e537ed))
+- **Gunyah's text is clear.** Gunyah runs its own separate iOS 27.0.1 test guest. It does not change or downgrade the iOS you use with iKernel or Hosted XNU. ([a6e537ed](https://github.com/akshaynexus/OneOS/commit/a6e537ed))
+
+### Known issues
+
+- AirDrop receiving and the share sheet on the Galaxy S24 Ultra are not fixed ([#415](https://github.com/akshaynexus/OneiOS/issues/415)).
+
 ## v0.1.98
 
 **Update both the OneOS APK and the OneiOS 0.1.98 runtime.**
