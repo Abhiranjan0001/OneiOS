@@ -1101,6 +1101,7 @@ fn validate_gunyah(stage: &Path, with_gunyah: bool) -> Result<()> {
             "--with-gunyah requires bin/oneios-gunyah to be staged (missing runtime/gunyah/Cargo.toml or GUNYAH_BIN)",
         );
     }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if with_gunyah && stage.join("lib/gunyah/kernel-seed/manifest.json").is_file() {
         let kit = stage.join("lib/gunyah/kernel-seed");
         for (ios, _) in crate::build_gunyah::seed::seeds(&kit).map_err(Failure::refused)? {
