@@ -206,13 +206,7 @@ if [ "$check_only" = 1 ]; then
   echo "build-native-vm: defconfig=$CONFIG_NAME (verified: no CONFIG_XNU_HOSTED=y)"
   echo "build-native-vm: out=$OUT_DIR (isolated from out/kernel and out/kernel-hosted*)"
   if [ "$HOST" = Linux ]; then
-    if [ -x /usr/bin/xcrun ] && [ -x /usr/bin/plutil ] && [ -x /usr/bin/codesign ] && [ -x /bin/csh ]; then
-      echo "build-native-vm: linux-shims: installed in /usr/bin"
-    elif command -v bwrap >/dev/null 2>&1; then
-      echo "build-native-vm: linux-shims: bubblewrap (bwrap) available for temporary /usr/bin shims"
-    else
-      echo "build-native-vm: linux-shims: warning: neither /usr/bin/{xcrun,plutil,codesign,csh} nor bwrap found (install bubblewrap before building)"
-    fi
+    echo "build-native-vm: linux-shims: staged in the local UniXNU toolchain during build"
   fi
   report_gunyah_compat
   if [ "$GUNYAH_OVERLAY" = 1 ]; then

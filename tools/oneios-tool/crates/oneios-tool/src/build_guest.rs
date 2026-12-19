@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use oneios_common::job;
@@ -414,6 +414,32 @@ fn build_jobs() -> usize {
     }
 }
 
+fn default_linux_clang(candidates: [&Path; 2]) -> Result<PathBuf> {
+    for clang in candidates {
+        if Command::new(clang)
+            .args([
+                "-target",
+                "arm64e-apple-ios27.0",
+                "-Werror",
+                "-fno-objc-msgsend-selector-stubs",
+                "-x",
+                "objective-c",
+                "-c",
+                "/dev/null",
+                "-o",
+                "/dev/null",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return Ok(clang.to_path_buf());
+        }
+    }
+    Err("ios toolchain: no clang supports -fno-objc-msgsend-selector-stubs for arm64e iOS (install a compatible system clang or set IOS_CLANG)".into())
+}
+
 /// Rust form of scripts/ios/env.sh. The compiler wrappers still use that file;
 /// build orchestration gets the same values without a shell configuration pass.
 pub(super) struct IosEnv {
@@ -545,6 +571,7 @@ impl IosEnv {
                 Command::new("xcrun").args(["--sdk", "iphoneos", "--find", "clang"]),
                 "find the iPhoneOS clang",
             )?),
+            None if host == "Linux" => default_linux_clang([Path::new("/usr/bin/clang"), Path::new("clang")])?,
             None => PathBuf::from("clang"),
         };
         Ok(Self { host, sdk, sdk_version, ld, ld_version, cctools, tbd, min, target, clang, dir, repo })
@@ -690,5 +717,33 @@ fn build_camera(root: &Path, out: &Path) -> Result<()> {
 fn duo_profile() {
     for spec in ["duo", "24B91034"] {
         assert_eq!(Build::from_str(spec, false).unwrap().target(), "iPhone19,4 24B91034");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_clang_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn guest_clang_checks_the_flag_and_prefers_the_system_compiler() {
+        let dir = std::env::temp_dir().join(format!("oneios-guest-clang-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let stub = |name, script| {
+            let path = dir.join(name);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let incompatible = stub("swiftly-clang", "#!/bin/sh\nexit 1\n");
+        let script = "#!/bin/sh\n[ \"$*\" = '-target arm64e-apple-ios27.0 -Werror -fno-objc-msgsend-selector-stubs -x objective-c -c /dev/null -o /dev/null' ]\n";
+        let system = stub("system-clang", script);
+        let path = stub("path-clang", script);
+
+        assert_eq!(default_linux_clang([&system, &path]).unwrap(), system);
+        assert_eq!(default_linux_clang([&system, &incompatible]).unwrap(), system);
+        assert_eq!(default_linux_clang([&incompatible, &path]).unwrap(), path);
+        assert!(default_linux_clang([&incompatible, &dir.join("missing")]).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

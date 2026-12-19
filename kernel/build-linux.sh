@@ -25,55 +25,26 @@ T0=$(date +%s)
 
 "$ROOT/kernel/fetch.sh"
 "$ROOT/kernel/linux/setup-toolchain.sh"
-[ -x "$TOOLCHAIN/unixnu/CommandLineTools/usr/bin/xnu-host-cc" ] && [ "$TOOLCHAIN/unixnu" -nt "$ROOT/kernel/linux/unixnu-layout.sh" ] \
+[ -x "$TOOLCHAIN/unixnu/bin/xcrun" ] && [ -x "$TOOLCHAIN/unixnu/CommandLineTools/usr/bin/xnu-host-cc" ] && [ "$TOOLCHAIN/unixnu" -nt "$ROOT/kernel/linux/unixnu-layout.sh" ] \
   && [ "$TOOLCHAIN/unixnu" -nt "$ROOT/kernel/linux/clang-wrapper" ] || "$ROOT/kernel/linux/unixnu-layout.sh"
 stage_sources
 stage_tool
 [ "${CLEAN:-0}" = 1 ] && rm -rf "${UNIXNU_OUT_DIR:?}/oneios"
 
-# xnu's makefiles call /usr/bin/xcrun, /usr/bin/plutil and /usr/bin/codesign by their full paths, and UniXNU's driver
-# checks for xcrun there; doconf wants /bin/csh. UniXNU's installer writes the three as root and installs tcsh; here
-# the build runs in a mount namespace where /usr/bin has those files (bubblewrap: a temporary read-only bind of a
-# symlink tree, no overlayfs and nothing on disk changes). A machine that already has the shims there (CI: sudo
-# install) needs no namespace.
-run_build() {
-  if [ -x /usr/bin/xcrun ] && [ -x /usr/bin/plutil ] && [ -x /usr/bin/codesign ] && [ -x /bin/csh ]; then "$@"; return; fi
-  [ "$(readlink -f /bin)" = /usr/bin ] || [ -x /bin/csh ] || { echo "build-linux: /bin is not /usr/bin here and there is no /bin/csh: install tcsh" >&2; return 1; }
-  command -v bwrap >/dev/null || { echo "build-linux: /usr/bin has no xcrun, plutil, codesign and there is no bubblewrap (install bubblewrap, or as root: install -m755 $TOOLCHAIN/unixnu/usrbin/* /usr/bin/)" >&2; return 1; }
-  local work fake real shim entry name rc=0
-  work=$(mktemp -d "${TMPDIR:-/tmp}/oneios-usrbin.XXXXXX")
-  case $work in /*) ;; *) work=$PWD/$work ;; esac
-  fake=$work/fake real=$work/real
-  mkdir -p "$fake" "$real"
-  # A temporary /usr/bin without overlayfs (some host kernels have none): symlinks to the original files, bound at
-  # $real, plus the shims missing from the host. The symlinks point at $work/real, not /usr/bin, which is overmounted.
-  for entry in /usr/bin/*; do
-    name=${entry##*/}
-    ln -s "$real/$name" "$fake/$name"
-  done
-  for shim in xcrun plutil codesign csh; do
-    [ -e "/usr/bin/$shim" ] || ln -s "$(readlink -f "$TOOLCHAIN/unixnu/usrbin/$shim")" "$fake/$shim"
-  done
-  bwrap --dev-bind / / --ro-bind /usr/bin "$real" --ro-bind "$fake" /usr/bin -- "$@" || rc=$?
-  rm -rf "$work"
-  return "$rc"
-}
 export UNIXNU_TOOLCHAIN=$TOOLCHAIN/unixnu ONEIOS_IOS_VERSION=27.0 JOBS
 export PATH=$TOOLCHAIN/unixnu/hostbin:$PATH
 # The driver replays compile commands for the driver archives with -Werror; xnu-linux-toolchain's list of the
 # diagnostics stock clang adds on the existing sources stays a warning (its README section 3).
 export UNIXNU_OUT=$UNIXNU_OUT_DIR
 
-export -f unixnu
-export UNIXNU DEVICE UNIXNU_OUT_DIR
 unixnu defconfig "$CONFIG_NAME"
 if [ "${STAGE:-build}" = prepare ]; then
-  run_build bash -c 'unixnu tree'
+  unixnu tree
   echo "build-linux: prepared $TREE ($(( $(date +%s) - T0 )) s)"
   exit 0
 fi
 rc=0
-run_build bash -c "unixnu build kernel --skip-prelink -j $JOBS" || rc=$?
+unixnu build kernel --skip-prelink -j "$JOBS" || rc=$?
 LOGS=$UNIXNU_OUT_DIR/oneios/$OS_PROFILE/${CONFIG_NAME%_defconfig}/logs
 if [ "$rc" != 0 ]; then
   echo "build-linux: FAILED (exit $rc). Logs: $LOGS" >&2

@@ -290,7 +290,9 @@ scripts/bg.sh kernel-hosted env HOSTED_OUT=me kernel/build-hosted.sh
 ```
 
 - **Linux** (x86_64 or arm64): stock clang plus xnu-linux-toolchain's ld64, mig and iig, set up by the script into
-  `out/toolchain` (no root; bubblewrap for the `/usr/bin` shims). Packages: [kernel/README.md](../kernel/README.md).
+  `out/toolchain` (no root; host shims on the local toolchain PATH). Packages: [kernel/README.md](../kernel/README.md).
+  For Linux iOS user-space builds, the default compiler is the first of `/usr/bin/clang` or `clang` on PATH
+  that accepts `-fno-objc-msgsend-selector-stubs` for arm64e iOS. Set `IOS_CLANG` to override it.
 - **macOS 27**: Xcode's clang and iphoneos SDK at `/Applications/Xcode.app` (`XCODE_APP=` for another place) and
   Homebrew's `cmake ninja unifdef llvm lld` (installed when missing). The pin is Xcode 27.2 (the Mac build host since 2026-11-12); `ALLOW_XCODE=1` builds
   with another. No container, no Linux toolchain.
