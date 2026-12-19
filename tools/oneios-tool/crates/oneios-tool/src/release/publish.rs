@@ -216,7 +216,12 @@ pub(super) fn finish(lane: &mut Lane, args: &Args) -> Result<(), String> {
 
     if args.build_only {
         lane.phase("Built and checked (nothing published)");
-        println!("release: files in {}; notes in {}", files.display(), notes_path.display());
+        let summary = format!("files in {}; notes in {}", files.display(), notes_path.display());
+        if lane.ctx.mode == super::Mode::Bars {
+            crate::build_bars::shared().line("release", false, &summary);
+        } else {
+            println!("release: {summary}");
+        }
         return Ok(());
     }
 

@@ -2287,8 +2287,12 @@ not skip the package checks. The stricter local SAPD preflight rejects incomplet
 
 `oneios-tool release VERSION --skip-tests [--build-only]` builds the release on the build machine and runs
 package and signing checks. The APK, runtime, and SAPD kit lanes run concurrently and reuse the host CLI.
-A foreground terminal shows the per-lane progress bars; for a background job use `scripts/bg.sh` and plain-text
-logs. Use `--build-only` to generate the assets and linked release notes without uploading them. The runtime
+A foreground terminal shows a live summary and one row per lane. The rows shorten to the terminal width, so a
+portrait SSH session can show the current stage, known percent, elapsed time, and failures without wrapping.
+Failures show a short reason and block release finalization; independent lanes can finish.
+Full compiler output stays in `out/release-local/VERSION/logs/`; use `--progress text` to stream it instead.
+For a background job, use `scripts/bg.sh` and plain-text logs. Use `--build-only` to generate the assets and
+linked release notes without uploading them. The runtime
 carries the Metal plug-in and the
 capture plug-in, built from HEAD in the runtime lane
 (`userland/metal/build.sh`, `userland/camera/build.sh`; `--metal-dir DIR` takes a built one, `--no-metal` leaves them

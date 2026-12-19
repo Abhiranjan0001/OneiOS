@@ -190,6 +190,14 @@ impl Lane {
         self.progress(&json!({"lane": self.name, "phase": label}));
     }
 
+    fn complete(&self) {
+        if self.ctx.mode == Mode::Bars {
+            crate::build_bars::shared().finish(self.name);
+        } else {
+            self.phase("Passed");
+        }
+    }
+
     fn line(&self, stderr: bool, line: &str) -> Result<()> {
         writeln!(self.log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()), "{line}")
             .map_err(|e| format!("{} log: {e}", self.name))?;
@@ -200,9 +208,16 @@ impl Lane {
                 return Ok(());
             }
         }
+        // A real terminal gets a stable dashboard. Unabridged child output
+        // stays in the lane log; pipes and --progress text still stream it.
         if self.ctx.mode == Mode::Bars {
-            crate::build_bars::shared().line(self.name, stderr, line);
-        } else if stderr {
+            let bars = crate::build_bars::shared();
+            if bars.is_interactive() {
+                bars.refresh();
+                return Ok(());
+            }
+        }
+        if stderr {
             eprintln!("[{}] {line}", self.name);
         } else {
             println!("[{}] {line}", self.name);
@@ -227,20 +242,26 @@ impl Lane {
             let err = scope.spawn(|| self.stream(stderr, true, secret));
             (child.wait(), out.join(), err.join())
         });
-        out.map_err(|_| format!("{name}: stdout reader failed"))??;
-        err.map_err(|_| format!("{name}: stderr reader failed"))??;
+        let out = out.map_err(|_| format!("{name}: stdout reader failed"))??;
+        let err = err.map_err(|_| format!("{name}: stderr reader failed"))??;
         let status = status.map_err(|e| format!("{name}: {e}"))?;
         if status.success() {
             Ok(())
         } else {
-            Err(format!("{name} exited with {status}"))
+            let reason = out.into_iter().chain(err).max_by_key(|(priority, _)| *priority);
+            Err(match reason {
+                Some((_, message)) => format!("{message} ({name}: {status})"),
+                None => format!("{name} exited with {status}"),
+            })
         }
     }
 
-    fn stream(&self, pipe: impl std::io::Read, stderr: bool, secret: &str) -> Result<()> {
+    fn stream(&self, pipe: impl std::io::Read, stderr: bool, secret: &str) -> Result<Option<(u8, String)>> {
         let mut pipe = BufReader::new(pipe);
         let mut bytes = Vec::new();
         let mut first_error = None;
+        let mut diagnostic: Option<(u8, String)> = None;
+        let mut gradle_reason = false;
         loop {
             bytes.clear();
             if pipe.read_until(b'\n', &mut bytes).map_err(|e| format!("read build output: {e}"))? == 0 {
@@ -248,16 +269,71 @@ impl Lane {
             }
             let line = String::from_utf8_lossy(&bytes);
             let line = if secret.is_empty() { line } else { line.replace(secret, "[redacted]").into() };
-            if let Err(error) = self.line(stderr, line.trim_end_matches(['\r', '\n'])) {
+            let line = line.trim_end_matches(['\r', '\n']);
+            if let Some((priority, message)) = failure_diagnostic(line, &mut gradle_reason) {
+                if diagnostic.as_ref().is_none_or(|(previous, _)| priority > *previous) {
+                    diagnostic = Some((priority, message));
+                }
+            }
+            if let Err(error) = self.line(stderr, line) {
                 // Drain both streams even if the disk filling prevents keeping a log.
                 first_error.get_or_insert(error);
             }
         }
-        first_error.map_or(Ok(()), Err)
+        first_error.map_or(Ok(diagnostic), Err)
     }
 
     fn capture(&self, command: &mut Command) -> Result<String> {
         checked_output(command)
+    }
+}
+
+// Pick a useful reason from already redacted child output. Keep only the
+// first diagnostic at each priority; generic build trailers must not replace it.
+fn failure_diagnostic(line: &str, gradle_reason: &mut bool) -> Option<(u8, String)> {
+    let trimmed = line.trim();
+    let priority = if let Some(heading) = trimmed.strip_prefix("* ") {
+        *gradle_reason = heading == "What went wrong:";
+        return None;
+    } else if *gradle_reason && trimmed.starts_with("> ") {
+        4
+    } else if trimmed.starts_with("error:") || trimmed.starts_with("error[") || trimmed.starts_with("fatal:") {
+        3
+    } else if *gradle_reason && !trimmed.is_empty() {
+        2
+    } else if trimmed.starts_with("FAILURE:") {
+        1
+    } else {
+        return None;
+    };
+    let message = trimmed.chars().filter(|ch| !ch.is_control()).take(240).collect::<String>();
+    Some((priority, message))
+}
+
+fn report_lane_failure(mode: Mode, lane: &str, error: &str, block_release: bool) {
+    let message = error.lines().next().unwrap_or("failed");
+    if mode == Mode::Bars {
+        let bars = crate::build_bars::shared();
+        bars.fail(lane);
+        if block_release {
+            bars.block("release");
+        }
+        bars.notice(lane, &format!("{message} (see {lane}.log)"));
+    } else if mode == Mode::Json {
+        eprintln!("{PREFIX}{}", json!({"lane": lane, "phase": "Failed", "reason": message}));
+        if block_release {
+            eprintln!("{PREFIX}{}", json!({"lane": "release", "phase": "Blocked", "dependency": lane}));
+        }
+    } else {
+        eprintln!("[{lane}] {message} (see {lane}.log)");
+    }
+}
+
+fn after_prerequisites<T>(errors: Vec<String>, out: &Path, finalize: impl FnOnce() -> Result<T>) -> Result<T> {
+    if errors.is_empty() {
+        finalize()
+    } else {
+        Err(format!("{}; see {}/logs; nothing was published", errors.join("; "), out.display()))
     }
 }
 
@@ -418,12 +494,15 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
                 (
                     name,
                     scope.spawn(move || {
-                        let mut lane = Lane::new(ctx, name)?;
-                        lane.phase("Starting");
-                        let result = run(&mut lane, args);
-                        lane.phase(if result.is_ok() { "Passed" } else { "Failed" });
-                        if lane.ctx.mode == Mode::Bars && result.is_ok() {
-                            crate::build_bars::shared().finish(name);
+                        let mode = ctx.mode;
+                        let result = Lane::new(ctx, name).and_then(|mut lane| {
+                            lane.phase("Starting");
+                            run(&mut lane, args)?;
+                            lane.complete();
+                            Ok(())
+                        });
+                        if let Err(error) = &result {
+                            report_lane_failure(mode, name, error, true);
                         }
                         result
                     }),
@@ -435,27 +514,26 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
             .filter_map(|(name, worker)| match worker.join() {
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => Some(format!("{name}: {error}")),
-                Err(_) => Some(format!("{name}: worker panicked")),
+                Err(_) => {
+                    report_lane_failure(ctx.mode, name, "worker panicked", true);
+                    Some(format!("{name}: worker panicked"))
+                }
             })
             .collect::<Vec<_>>()
     });
-    if !errors.is_empty() {
-        return Err(format!("{}; see {}/logs; nothing was published", errors.join("; "), ctx.out.display()));
-    }
-    let mut lane = Lane::new(ctx, "release")?;
-    let result = publish::finish(&mut lane, args);
-    match result {
-        Ok(()) => {
-            if lane.ctx.mode == Mode::Bars {
-                crate::build_bars::shared().finish("release");
+    after_prerequisites(errors, &ctx.out, || {
+        let mut lane = Lane::new(ctx.clone(), "release")?;
+        match publish::finish(&mut lane, args) {
+            Ok(()) => {
+                lane.complete();
+                Ok(())
             }
-            Ok(())
+            Err(error) => {
+                report_lane_failure(ctx.mode, "release", &error, false);
+                Err(format!("{error}; see {}/logs/release.log", lane.ctx.out.display()))
+            }
         }
-        Err(error) => {
-            lane.phase("Failed");
-            Err(format!("{error}; see {}/logs/release.log", lane.ctx.out.display()))
-        }
-    }
+    })
 }
 
 pub fn main(args: Args, root: &Path) -> i32 {
@@ -536,15 +614,27 @@ mod tests {
         };
         let lane = Lane::new(Arc::new(context), "apk").unwrap();
         let status = lane.run_redacted(
-            &mut lane.exec("sh", &["-c", "echo out; echo secret-fixture >&2; exit 17"]),
+            &mut lane.exec("sh", &["-c", "echo out; printf '%s\n' 'FAILURE: build failed' '* What went wrong:' 'Task failed' '> SDK not found: secret-fixture' '* Try:' >&2; exit 17"]),
             "secret-fixture",
         );
         let log = fs::read_to_string(dir.join("logs/apk.log")).unwrap();
         fs::remove_dir_all(dir).unwrap();
-        assert!(status.unwrap_err().contains("17"));
+        let error = status.unwrap_err();
+        assert!(error.contains("17"));
+        assert!(error.contains("SDK not found: [redacted]"), "{error}");
+        assert!(!error.contains("secret-fixture"));
         assert!(log.contains("out"));
         assert!(log.contains("[redacted]"));
         assert!(!log.contains("secret-fixture"));
+    }
+
+    #[test]
+    fn failed_prerequisite_never_starts_release_finalization() {
+        let result = after_prerequisites::<()>(vec!["apk: missing SDK".into()], Path::new("out"), || {
+            panic!("a failed APK lane must block finalization");
+        });
+        assert!(result.unwrap_err().contains("apk: missing SDK"));
+        assert_eq!(after_prerequisites(Vec::new(), Path::new("out"), || Ok(42)), Ok(42));
     }
 
     #[test]
