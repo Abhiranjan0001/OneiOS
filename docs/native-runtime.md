@@ -610,6 +610,21 @@ On wake, check for `AOTEnable -> display power ON` and the normal 120 Hz request
 Compare the panel driver's refresh and accepted flips when validating its physical rate.
 With AOD disabled, check for panel off. Confirm lock and wake preserve both processes.
 
+An off request (`RequestPowerChange(0)`) while AOD shows no longer turns the panel off.
+Users reported that a lock entered AOD and then powered the whole panel off. With
+`AOTEnable` (or parameter 20) armed and the panel in AOD, iKernel now keeps the panel in
+AOD at 1 Hz until the next wake request. iOS lowers its brightness to the floor before
+that off request, so the hold sends the level from AOD entry again, and the host caps it
+to the OLED dim level. While the hold is active, iOS's brightness changes stay in iKernel,
+and an `AOTEnable` clear cannot wake the panel to 120 Hz. A wake request ends the hold.
+With AOD off in Settings, iOS sets no `AOTEnable`, so the same off request still turns the
+panel off. The host test `display_off_during_aod_holds_the_panel_in_aod_until_wake` covers
+the frames in order. Not yet booted. On a phone, check for
+`display off asked during AOD -> panel stays in AOD` after the lock, then the panel at
+1 Hz until a power-key wake. Also check whether the lock-screen clock continues to update
+during the hold. iOS believes the display is off then and can stop drawing AOD frames.
+The hold also ignores iOS's own reasons to turn AOD off, for example a face-down phone.
+
 ### Zero-copy DMA-BUF KMS scanout (`scanout_link.rs`, `display.rs`)
 
 After Reims acknowledges a context close and drops its surface holds, the GPU host makes the
