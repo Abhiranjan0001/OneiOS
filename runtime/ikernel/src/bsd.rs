@@ -1941,6 +1941,7 @@ unsafe fn do_ulock_wake(op: u32, addr: u64) -> Sys {
 
 fn do_exit(status: c_int) -> ! {
     ilog!(kTrap, "exit(%d)", status);
+    crate::appleid::note_exit(status);
     proc::on_exit(status << 8);
     unsafe { _exit(status) }
 }

@@ -6204,6 +6204,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             }
             let found = match_all(&m);
             note_pci_match(&m, found.len(), false);
+            if found.is_empty() {
+                crate::appleid::note_iokit_miss(|| describe(&m));
+            }
             if log_on(Log::kMissing) {
                 let desc = nul_terminated(&describe(&m));
                 logf!("IOKit match %s -> %zu", desc.as_ptr() as *const c_char, found.len());

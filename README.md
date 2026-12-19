@@ -187,7 +187,7 @@ Full documentation and keyboard shortcuts: [tools/oneios-gui/README.md](tools/on
 | **Galaxy A56 GPU (`AMFI`)** | Boots iOS 16.5 to Lock Screen/SpringBoard; `OneiOSRadeonGL` `AMFI ns25/0xdd` fix tracked in [#98](https://github.com/akshaynexus/OneiOS/issues/98) | [docs/a56.md](docs/a56.md) |
 | **Out of scope** | Face ID, Apple Wallet / Apple Pay, and native cellular calls/SMS are not planned | — |
 
-Apple ID sign-in and verification, App Store downloads and purchases, and FairPlay failures are known limitations. Please do not open issues for them. If you encounter a separate bug, report it on its own without the known Apple ID, App Store, or FairPlay symptoms.
+Apple ID sign-in and verification, App Store downloads and purchases, and FairPlay failures are known limitations. Please do not open issues for them. If you encounter a separate bug, report it on its own without the known Apple ID, App Store, or FairPlay symptoms. To see where an Apple ID sign-in stops and its error codes, run `oneios-tool phone pull-log DIR` and read `DIR/ioslog-appleid.txt` ([docs/userland.md](docs/userland.md) 4d).
 
 Resolved historical bringup issues and per-release test notes are tracked in [docs/releases.md](docs/releases.md) and [docs/hardware.md](docs/hardware.md).
 

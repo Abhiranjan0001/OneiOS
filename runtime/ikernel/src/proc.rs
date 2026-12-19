@@ -729,6 +729,12 @@ pub fn self_pid() -> i32 {
     unsafe { (*self_ptr()).pid }
 }
 
+/// This process's p_comm (the executable's name, cut at 16 bytes, NUL-terminated).
+pub fn self_comm() -> [u8; 17] {
+    // SAFETY: init_first initialized g and self_ptr().
+    unsafe { (*self_ptr()).comm }
+}
+
 /// EVFILT_PROC: a shared word bumped (and futex-woken) on every exec, fork and exit, and a
 /// process's counters. False if there is no such process.
 pub fn events_word() -> &'static AtomicU32 {

@@ -1201,6 +1201,10 @@ oneios-tool ioslog keyboard [SOURCE] [the same options as health]
 oneios-tool ioslog haptics [SOURCE] [the same options as health]
                                                       # the path of a haptic, step by step: feedbacks asked, the engine,
                                                       # the server, the Actuator's chain, level and device ("haptics" below)
+oneios-tool ioslog appleid [SOURCE...] [--json] [--detail] [-o FILE] [--boot last|all|UUID] [--stage DIR]
+                                                      # where an Apple ID sign-in or verification stopped: the steps in
+                                                      # order, every error's code chain and meaning, the kernel's
+                                                      # `ikernel: appleid:` lines; SOURCEs read together ("appleid" below)
 oneios-tool ioslog save SOURCE NAME.logarchive        # the copy the manual steps made, for other tools
 # every subcommand: [--volume N|NAME] [--block0 | --checkpoint XID] [--apfs own|fuse|auto] [-v]
 ```
@@ -1458,6 +1462,43 @@ synth and the device (the DSP chain).
 ```sh
 oneios-tool ioslog haptics data.img                        # the last boot of a copy of the Data store
 oneios-tool ioslog haptics ioslog.txt --detail -o h.txt    # a text file that `ioslog show -o` wrote; details in h.txt
+```
+
+`ioslog appleid` (2026-12-19, issue #373) says where an Apple ID sign-in or verification stopped
+(`crates/oneios-ioslog/src/appleid.rs`). It reads several logs together: iOS's own log (`phone pull-log`'s
+`ioslog.txt`, the live `session/ioslog.log`, a Data store image or a `.logarchive`) and the session's `xnuhost.log`,
+whose `ikernel: appleid:` lines (native iKernel, `runtime/ikernel/src/appleid.rs`) name what iOS does not log: an
+IOKit service an account daemon asked for and that the kernel does not have, and every exit of an account daemon.
+`phone pull-log` (and `--native`) writes it as `ioslog-appleid.txt` and `ioslog-appleid.json` and prints its
+`stopped at` line.
+
+| Step | Failed when | Whose |
+|---|---|---|
+| `adid` | akd's `com.apple.adid` lookups fail, ADI -45017 | ours: the launchd cache's adid job |
+| `containers` | `no system container path found for ID "com.apple.akd"` (or adid, the store daemons) | ours |
+| `fairplay` | `ikernel: appleid: adid[PID] IOKit lookup failed: no service: ...FairPlay...` | ours: native iKernel has no FairPlayIOKit |
+| `network` | `NSURLErrorDomain` in akd or the account daemons | not known |
+| `anisette-start` | Apple's provisioning start answers anything but 200 (503: a rate limit after a retry storm) | Apple's server |
+| `anisette-end` | `ADIProvisioningEnd failed` (-43004), `No Anisette for you today` | ours: the device side of ADI |
+| `keychain` | `ACMContextCreate failed`, `NSOSStatusErrorDomain` -26276 | ours: no Secure Enclave |
+| `sign-in` | `AKAuthenticationError` | read the chain under it |
+| `store-account` | `AMSErrorDomain` 7, "doesn't have a storefront" | not known |
+
+The first step that failed and never succeeded is the `stopped at` line, with what to check next. Under it, every
+error is one line per code chain, outermost first (`AKAuthenticationError -7018 < AKAnisetteError -8004 <
+AKUnderlyingADIErrors -43004`), with its count, first and last time, processes and the meaning of its cause
+(`--detail`: every code's meaning and one example line). adid's unsigned codes are shown as the OSStatus they are
+(`4294922244` is -45052). `--json` prints the same as one object, `"schema": "oneios-appleid/1"`: `stopped`,
+`steps[]` (`step`, `state`, `ok`, `failed`, `first_failed`, `last_failed`, `whose`, `example`), `errors[]` (`key`,
+`count`, `first`, `last`, `processes`, `chain[]` of `domain`, `code`, `meaning`, `whose`, and `example`) and
+`kernel[]`. Examples are one line cut to 400 bytes, with e-mail addresses, phone numbers and long tokens replaced
+(`<email>`, `<phone>`, `<token>`).
+
+```sh
+oneios-tool phone pull-log out/boot                                  # writes out/boot/ioslog-appleid.{txt,json}
+oneios-tool phone log --save out/boot/xnuhost.log                    # the session's log, for its `ikernel: appleid:` lines
+oneios-tool ioslog appleid out/boot/ioslog.txt out/boot/xnuhost.log  # iOS's log and the session's together
+oneios-tool ioslog appleid out/boot/ioslog.txt --json | jq .stopped  # for a script or the app
 ```
 
 

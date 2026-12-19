@@ -550,6 +550,36 @@ then are the next fix. Host-tested: `cargo test -p oneios-switches -p xnuloader`
 Data store's ECID on 2026-12-05 (read only).
 
 
+### 4d. Reading an Apple ID failure (`oneios-tool ioslog appleid`, `ikernel: appleid:`; 2026-12-19)
+
+**Why.** Issue #373 (S24 Ultra, 0.1.93, native iKernel takeover): Apple ID sign-in and verification fail, and the
+report's `xnuhost.log` has no line about it. iOS logs the codes of a sign-in only in its unified log, which the
+tracker's bundle does not carry, and native iKernel wrote nothing of the chain.
+
+**What now records it.**
+- The kernel (`runtime/ikernel/src/appleid.rs`, always on, one line per event): `ikernel: appleid: NAME[PID] IOKit
+  lookup failed: no service: MATCHING` once per account process and matching dictionary, and `ikernel: appleid:
+  NAME[PID] exit(STATUS)` at every exit of an account daemon. The account programs are akd, adid, accountsd,
+  appleaccountd, appleidsetupd, amsaccountsd, fairplayd.H2, fairplaydeviceidentityd, mobileactivationd, ctkd,
+  cdpd, followupd, itunesstored, appstored, AuthKitUIService, AppleIDSetupUIService, Preferences and Setup.
+  `oneios-tool log summary` counts these lines as the `appleid` part, so the tracker bundle's summary shows them.
+- `oneios-tool ioslog appleid` (tools/oneios-tool/README.md "appleid") reads iOS's log and `xnuhost.log` together
+  and prints the step where the sign-in stopped, whose it is, what to check next, and every error's whole code
+  chain with its meaning; `--json` for the app and scripts. `phone pull-log` writes it beside the other reports.
+
+**What the evidence says, and what is not fixed.** On every recorded 24B156 sign-in (4c above, "Native iPhone
+storefront jobs" below) Apple's server accepts Anisette provisioning start (HTTP 200), and CoreADI's
+`ADIProvisioningEnd` then fails on the device with -43004, so AuthKit ends with `AKAuthenticationError` -7018 over
+`AKAnisetteError` -8004. Provisioning end is where the device's FairPlay part of ADI runs. On hosted XNU adid opens
+the 0118 software FairPlayIOKit bridge (selector 100). Native iKernel has no FairPlayIOKit service at all
+(`runtime/ikernel/src/iokit.rs` registers none), so on native adid's lookup fails, which the new `fairplay` step
+shows as the first stop. The bridge's answers are self-signed: they are not the FairPlay key operations that
+Apple's provisioning answer is sealed for, so neither engine is expected to pass -43004 with them [U]. The keychain
+step (`ACMContextCreate failed: -5`, -26276) needs the Secure Enclave and fails after it. No change here supplies
+Apple's device keys, and sign-in still fails; the report makes the stopping step and its codes readable in one
+command. Not phone-booted: host tests only (`cargo test` in runtime/ikernel `appleid`, tools/oneios-tool
+`-p oneios-ioslog appleid`).
+
 ## 5. iPadOS to iOS: what differs from UniXNU and droidvm
 
 Everything they publish at 27.0.1 is iPad17,3 (J820AP). Checked against the iPhone18,2 device tree of the

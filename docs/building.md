@@ -2809,6 +2809,9 @@ oneios-tool ioslog keyboard data.img [--detail] [-o FILE]           # the keyboa
 oneios-tool ioslog haptics data.img [--detail] [-o FILE]            # the path of a haptic, step by step (feedbacks asked, the engine,
                                                                     #   the server, the Actuator's chain, level and device): the first
                                                                     #   step with a 0 is where it stops (README.md "haptics")
+oneios-tool ioslog appleid ioslog.txt xnuhost.log [--json] [--detail]  # where an Apple ID sign-in stopped: the steps in order,
+                                                                    #   every error's code chain and meaning, the kernel's
+                                                                    #   `ikernel: appleid:` lines (README.md "appleid")
 oneios-tool ioslog save data.img out/session.logarchive             # the .logarchive the manual steps made
 oneios-tool image apfs-checkpoints data.img                         # the store's checkpoints: which pass the checks, and why the others do not
 oneios-tool image apfs-check out/image/20F66/os.img [PATH] [-v]       # every compressed file as iOS reads it: exit 1 names the ones it cannot

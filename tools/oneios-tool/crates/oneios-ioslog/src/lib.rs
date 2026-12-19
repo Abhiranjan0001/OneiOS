@@ -7,6 +7,7 @@
 //! Hand-written here: the choice of the files in the image (`source.rs`), the filters, the text output, the
 //! checks and the health counts (`health.rs`). Everything that decodes a log file is the library's.
 
+pub mod appleid;
 mod checks;
 mod dyld;
 pub mod haptics;
@@ -83,6 +84,10 @@ pub enum Command {
     /// mode, the app's Core Haptics engine, audiomxd's haptic server, the Actuator's DSP chain and level, the guest's
     /// Actuator device, system sounds with vibration. The first step with a 0 is where the haptic stops
     Haptics(Box<haptics::Args>),
+    /// Where an Apple ID sign-in or verification stopped: the steps in order (adid, containers, FairPlay, network,
+    /// Anisette start and end, keychain, sign-in, store account), every error with its code chain and meaning, and the
+    /// kernel's `ikernel: appleid:` lines; reads iOS's log and xnuhost.log together; --json for tools
+    Appleid(Box<appleid::Args>),
 }
 
 #[derive(Args)]
@@ -206,6 +211,7 @@ pub fn main(command: Command) -> i32 {
         Command::Health(args) => health::run(*args),
         Command::Keyboard(args) => keyboard::run(*args),
         Command::Haptics(args) => haptics::run(*args),
+        Command::Appleid(args) => appleid::run(*args),
     };
     match result {
         Ok(()) => 0,

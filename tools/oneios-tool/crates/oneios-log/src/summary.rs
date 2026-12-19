@@ -115,6 +115,9 @@ pub const PARTS: &[Part] = &[
     Part { name: "ios hid", host: &[], guest: &["oneios-hid:"], raw: &[] },
     Part { name: "ios wifi", host: &[], guest: &["ONEIOS WIFI:"], raw: &[] },
     Part { name: "ios iokit", host: &[], guest: &["oneios-iobusy:", "oneios-iokit:", "oneios-keystore:"], raw: &[] },
+    // native iKernel's Apple ID chain (runtime/ikernel/src/appleid.rs): an IOKit service an account daemon asked for and
+    // the kernel does not have, an account daemon's exits; `oneios-tool ioslog appleid` reads these with iOS's log
+    Part { name: "appleid", host: &["ikernel: appleid:"], guest: &[], raw: &[] },
 ];
 
 /// The part a record belongs to (an index into PARTS), None for the guest's other lines (Apple's own).
@@ -213,6 +216,7 @@ pub fn part_of(r: &Rec) -> Option<usize> {
             b'i' if t.starts_with("ikernel: jetsam:") => Some(1),
             b'i' if t.starts_with("ikernel: gpu-host (") => Some(9),
             b'i' if t.starts_with("ikernel: end:") => Some(20),
+            b'i' if t.starts_with("ikernel: appleid:") => Some(29),
             b'b' => {
                 if t.starts_with("brightness:") {
                     Some(11)
@@ -871,6 +875,26 @@ mod tests {
             let r = Rec { line: 1, time: None, src: Src::Host('I'), text: text.into(), appended: false, head_cut: false, tail_cut: false };
             assert_eq!(part_of(&r).map(|p| PARTS[p].name), Some("encoder"), "{text}");
         }
+    }
+
+    #[test]
+    fn the_kernels_apple_id_lines_are_their_own_part() {
+        let miss = "ikernel: appleid: adid[228] IOKit lookup failed: no service: <dict><key>IOProviderClass</key><string>FairPlayIOKit</string></dict>";
+        let exit = "ikernel: appleid: fairplayd.H2[230] exit(0)";
+        for text in [miss, exit] {
+            let r = Rec {
+                line: 1,
+                time: None,
+                src: Src::Host('I'),
+                text: text.into(),
+                appended: false,
+                head_cut: false,
+                tail_cut: false,
+            };
+            assert_eq!(part_of(&r).map(|p| PARTS[p].name), Some("appleid"), "{text}");
+        }
+        assert!(problem(miss));
+        assert!(!problem(exit));
     }
 
     #[test]
