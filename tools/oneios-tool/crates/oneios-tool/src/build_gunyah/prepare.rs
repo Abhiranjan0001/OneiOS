@@ -156,6 +156,8 @@ fn prepare(runtime: &Path, destination: &Path, source: Option<&str>) -> Result<(
             .filter_map(|line| line.split_once('\t').and_then(|(name, tail)| (name == role).then_some(tail)))
             .filter_map(|tail| tail.split('\t').next())
             .next()
+            // (`image fetch` keeps a member under its file name, not its path in the IPSW)
+            .and_then(|path| path.rsplit('/').next())
             .map(|name| indir.join(name))
             .ok_or_else(|| format!("IPSW profile has no {role} member"))
     };
