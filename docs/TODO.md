@@ -54,6 +54,23 @@ proven. A review of the `v0.1.96..v0.1.97` changes in `runtime/ikernel`, the iKe
   - `opened` but no `ikernel: mic: iOS started recording`: iOS refuses the route; read audiomxd and VoiceMemos with
     `oneios-tool phone pull-log`.
   - both lines: the capture helper; read `oneios-audio: microphone:` and its `mic PCM peak`.
+- [ ] The S Pen's side button and the Action Button do nothing in iKernel (the owner, 2026-12-19). In the owner's 0.1.97 log
+  the side button was set to Volume Up and the pen taken out of its slot 0.2 s later. For the 10 s until it was set back
+  to none there is no `ikernel: pen: side button` line. Either no `BTN_STYLUS` edge came from `sec_e-pen`, or its key
+  did not reach the guest: the log cannot tell, because only a key that was sent is logged
+  (`runtime/xnuhost/src/ikernel_host/pen_link.rs`, `button_main`). Check that the reader gets the edge with the pen hovering
+  and away from the screen (there the button is a Bluetooth event, which we do not read). The choice also goes back to
+  `none` at each session start: keep it. For the Action Button, Settings must list it, and its key (page 0x0B, usage
+  0x2D) must arrive in iOS; on an S26 Ultra it did on 2026-12-17 ([s26.md](s26.md)).
+
+### Galaxy S26 Ultra ([#417](https://github.com/akshaynexus/OneiOS/issues/417), runtime 0.1.99)
+
+- [ ] Boot 0.1.101 and confirm the lag is gone. The report's GPU ran at 160 MHz, its lowest clock: the takeover's cap
+  overflowed 32-bit arithmetic in Android's shell (`max_gpuclk=160000000` at "100% of top" in its return log), so every
+  frame took 20-28 ms. Fixed by [#419](https://github.com/akshaynexus/OneiOS/pull/419). Proof: `S26_SOC_GPU: 100% of top: ...
+  max_gpuclk=1300000000`, then `frame:` lines under 16 ms.
+- [ ] 334 background processes were ended for memory when the Camera opened in the same report. Read the memory lines of
+  a 0.1.101 log first: the slow GPU held the frames longer.
 
 ### Galaxy Z Fold5 ([#416](https://github.com/akshaynexus/OneiOS/issues/416), runtime 0.1.98)
 
