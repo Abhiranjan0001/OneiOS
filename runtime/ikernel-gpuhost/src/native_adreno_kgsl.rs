@@ -263,14 +263,15 @@ impl RealKgslBackend {
         let mut ctx = KgslDrawctxtCreate { flags: DEFAULT_CTX_FLAGS, drawctxt_id: 0 };
         kgsl_ioctl(&fd, IOCTL_KGSL_DRAWCTXT_CREATE, &mut ctx)?;
         let default_ctx = ctx.drawctxt_id;
+        let (va_start, va_size) = probe_svm_range(&fd).unwrap_or((DEFAULT_VA_START, DEFAULT_VA_SIZE));
 
         let info = AbiDeviceInfo {
             chip_id: dev.chip_id,
             gmem_bytes: dev.gmem_sizebytes.min(u32::MAX as usize) as u32,
             gmem_base,
             uche_trap_base,
-            va_start: DEFAULT_VA_START,
-            va_size: DEFAULT_VA_SIZE,
+            va_start,
+            va_size,
             highest_bank_bit,
             ubwc_swizzle: 0x7,
             macrotile_mode: 1,
@@ -379,17 +380,70 @@ fn alloc_system_dmabuf(bytes: u64) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(alloc.fd as RawFd) })
 }
 
+fn probe_svm_range(fd: &OwnedFd) -> io::Result<(u64, u64)> {
+    let mut alloc = KgslGpumemAllocId {
+        id: 0,
+        flags: KGSL_MEMFLAGS_USE_CPU_MAP | KGSL_CACHEMODE_WRITECOMBINE,
+        size: 4096,
+        mmapsize: 0,
+        gpuaddr: 0,
+        pad: [0; 2],
+    };
+    kgsl_ioctl(fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, &mut alloc)?;
+    let off = (i64::from(alloc.id)) << 12;
+    let map_hint = |hint: usize| -> io::Result<u64> {
+        // SAFETY: Valid KGSL fd and freshly allocated BO offset with non-FIXED hint.
+        let p = unsafe {
+            libc::mmap(
+                hint as *mut c_void,
+                alloc.mmapsize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                off,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let addr = p as u64;
+        // SAFETY: Unmapping the temporary probe mapping created above.
+        unsafe { libc::munmap(p, alloc.mmapsize) };
+        Ok(addr)
+    };
+    let lo = map_hint(0x1000);
+    let hi = map_hint(0x7f_0000_0000);
+    let mut free = KgslGpumemFreeId { id: alloc.id, pad: 0 };
+    let _ = kgsl_ioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &mut free);
+    let lo = lo?;
+    let hi_end = hi?.checked_add(alloc.mmapsize as u64).ok_or_else(|| io::Error::other("SVM high overflow"))?;
+    if hi_end <= lo {
+        return Err(io::Error::other("invalid probed SVM range"));
+    }
+    Ok((lo, hi_end - lo))
+}
+
+fn step_err(step: &str, err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), format!("{step}: {err}"))
+}
+
 /// Run a live `/dev/kgsl-3d0` self-test: alloc + map BO, submit a fenced `CP_NOP` IB,
 /// wait the fence, import a `/dev/dma_heap/system` `dma-buf`, and free both BOs.
 pub fn selftest_native_adreno() -> io::Result<String> {
-    let (backend, default_q) = RealKgslBackend::open()?;
+    let (backend, default_q) = RealKgslBackend::open().map_err(|e| step_err("open", e))?;
     let info = backend.device_info();
     let mut session = NativeAdrenoSession::new(backend, default_q);
 
-    let bo = session.bo_alloc(AbiBoAlloc { bytes: 4096, align_log2: 12, contiguous: 0 })?;
+    let bo = session
+        .bo_alloc(AbiBoAlloc { bytes: 4096, align_log2: 12, contiguous: 0 })
+        .map_err(|e| step_err("bo_alloc", e))?;
     let mut mapped_iova = None;
-    for step in [0x1000_0000u64, 0x2000_0000, 0x3000_0000, 0x0] {
+    let mut last_map_err = None;
+    for step in [0x0u64, 0x0100_0000, 0x1000_0000, 0x2000_0000] {
         let candidate = info.va_start.saturating_add(step);
+        if candidate.saturating_add(4096) > info.va_start.saturating_add(info.va_size) {
+            continue;
+        }
         match session.bo_map(AbiBoMap {
             handle: bo,
             iova: candidate,
@@ -402,11 +456,14 @@ pub fn selftest_native_adreno() -> io::Result<String> {
                 mapped_iova = Some(addr);
                 break;
             }
-            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => continue,
-            Err(e) => return Err(e),
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => last_map_err = Some(e),
+            Err(e) => return Err(step_err(&format!("bo_map({candidate:#x})"), e)),
         }
     }
-    let ib_iova = mapped_iova.ok_or_else(|| io::Error::new(io::ErrorKind::AddrInUse, "no free test IOVA slot"))?;
+    let ib_iova = mapped_iova.ok_or_else(|| {
+        let e = last_map_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrInUse, "no free test IOVA slot"));
+        step_err(&format!("bo_map(va={:#x}+{:#x})", info.va_start, info.va_size), e)
+    })?;
 
     let ptr = session
         .backend()
@@ -425,21 +482,25 @@ pub fn selftest_native_adreno() -> io::Result<String> {
     m21[48..56].copy_from_slice(&bo.to_le_bytes());
     m21[56..64].copy_from_slice(&ib_iova.to_le_bytes());
     m21[64..72].copy_from_slice(&4u64.to_le_bytes());
-    let fence = session.submit_method_21(&m21)?;
-    let retired = session.wait_fence(AbiWaitFence { fence, timeout_ns: 2_000_000_000 })?;
+    let fence = session.submit_method_21(&m21).map_err(|e| step_err("submit_method_21", e))?;
+    let retired = session
+        .wait_fence(AbiWaitFence { fence, timeout_ns: 2_000_000_000 })
+        .map_err(|e| step_err("wait_fence", e))?;
     if !retired {
         return Err(io::Error::new(io::ErrorKind::TimedOut, "CP_NOP fence wait timed out"));
     }
 
-    let dmabuf = alloc_system_dmabuf(4096)?;
-    let (imp_bo, imp_gpuaddr) = session.bo_import_fd(dmabuf.as_raw_fd(), AbiBoImport { address: 0, bytes: 4096 })?;
+    let dmabuf = alloc_system_dmabuf(4096).map_err(|e| step_err("alloc_system_dmabuf", e))?;
+    let (imp_bo, imp_gpuaddr) = session
+        .bo_import_fd(dmabuf.as_raw_fd(), AbiBoImport { address: 0, bytes: 4096 })
+        .map_err(|e| step_err("bo_import_fd", e))?;
     drop(dmabuf);
     let faults = session.backend().status().faults;
-    session.bo_free(imp_bo)?;
-    session.bo_free(bo)?;
+    session.bo_free(imp_bo).map_err(|e| step_err("bo_free(import)", e))?;
+    session.bo_free(bo).map_err(|e| step_err("bo_free(ib)", e))?;
     Ok(format!(
-        "NativeAdreno selftest OK: chip_id={:#x} ib_fence={} retired={} dmabuf_gpuaddr={:#x} faults={}",
-        info.chip_id, fence, retired, imp_gpuaddr, faults
+        "NativeAdreno selftest OK: chip_id={:#x} va={:#x}+{:#x} ib_fence={} retired={} dmabuf_gpuaddr={:#x} faults={}",
+        info.chip_id, info.va_start, info.va_size, fence, retired, imp_gpuaddr, faults
     ))
 }
 
