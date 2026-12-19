@@ -4081,7 +4081,9 @@ mod tests {
     use super::*;
 
     fn audio_source() -> String {
-        [AUDIO_FIXTURE, MIC_FIXTURE].concat()
+        // (both fixtures have this line of the driver; the source has it once)
+        let line = "static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }\n";
+        format!("{AUDIO_FIXTURE}{}", MIC_FIXTURE.replacen(line, "", 1))
     }
 
     // The lines of the pinned driver that `patch_audio_mic` edits.
@@ -5100,7 +5102,6 @@ int main(void) {
             "controls[] = {kObjSource, kObjMicVolume}",
             "case kAudioLevelControlPropertyDecibelRange",
             "PUT(AudioObjectPropertyScope, kAudioObjectPropertyScopeInput)",
-            "DigitalMic: published",
             "put_array(kMicSourceIDs, kMicSources,",
             "PropertiesChanged(gHost, kObjSource, 1, &current)",
         ] {

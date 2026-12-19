@@ -853,8 +853,11 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
             fs::remove_dir(&stale).map_err(|e| format!("{}: {e}", stale.display()))?;
         }
     }
-    if !source.join(pack::IKERNEL_ISLAND).is_file() {
-        let stale = dest.join(pack::IKERNEL_ISLAND);
+    for optional in [pack::IKERNEL_ISLAND, pack::IKERNEL_CAMERA_ZOOM] {
+        if source.join(optional).is_file() {
+            continue;
+        }
+        let stale = dest.join(optional);
         if let Err(e) = fs::remove_file(&stale) {
             if e.kind() != io::ErrorKind::NotFound {
                 return Err(format!("{}: {e}", stale.display()));
@@ -1528,6 +1531,7 @@ mod tests {
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).join("OneiOS").is_file());
         fs::remove_dir_all(src.join("guest").join(pack::IKERNEL_APP)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_ISLAND)).unwrap();
+        fs::remove_file(src.join("guest").join(pack::IKERNEL_CAMERA_ZOOM)).unwrap();
         stage_runtime_from_dir(&dir, &src, &dst).unwrap();
         assert_eq!(pack::files_of(&kit).unwrap().len(), 5);
         assert!(!kit.join(pack::IKERNEL_ISLAND).exists());
