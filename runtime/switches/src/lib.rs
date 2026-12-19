@@ -1056,6 +1056,7 @@ pub const KEYS: &[Key] = &[
     atoi("height"),
     Key { also: &["0"], ..int("hz", 24, 240) },
     key("panel-fallback", Kind::Text { max_len: 0 }),
+    key("panel-rotate", Kind::Choice(&["auto", "0", "90", "270"])),
     key("scale", Kind::Choice(&["2", "3"])),
     flag("scale-fixup"),
     int("corner-radius", 0, 200),

@@ -81,7 +81,10 @@ pub fn claim_all_cpus() -> Vec<usize> {
 /// The GPU host's command line: Vulkan for iOS on `GPU_SOCKET`, its frames to xnuhost's scanout link at the panel's
 /// mode (runtime/ikernel-gpuhost/PROTOCOL.md), plus `--driver DIR` when a custom Vulkan driver (Mesa Turnip) is
 /// staged or configured.
-pub fn gpu_host_argv(path: &str, panel: Panel, driver: Option<&str>) -> Vec<String> {
+///
+/// `panel` is the guest's display. With `turn` (90 or 270 degrees clockwise) the GPU host draws it turned into a window
+/// of the panel's own KMS mode, whose sides are the other way round.
+pub fn gpu_host_argv(path: &str, panel: Panel, turn: u32, driver: Option<&str>) -> Vec<String> {
     let mut argv = vec![
         path.to_owned(),
         "--scanout".into(),
@@ -90,12 +93,25 @@ pub fn gpu_host_argv(path: &str, panel: Panel, driver: Option<&str>) -> Vec<Stri
         format!("{}x{}", panel.width, panel.height),
         "--no-frame-hint".into(),
     ];
+    if turn != 0 {
+        argv.push("--scanout-turn".into());
+        argv.push(turn.to_string());
+    }
     if let Some(dir) = driver.filter(|d| !d.is_empty()) {
         argv.push("--driver".into());
         argv.push(dir.to_owned());
     }
     argv.push(options::GPU_SOCKET.into());
     argv
+}
+
+/// The display iOS gets on a panel of KMS mode `mode`, and the clockwise turn its picture takes there. Touch, the pen and
+/// every report use the turned size: the digitizers already follow the upright phone.
+fn guest_panel(mode: Panel, rotate: crate::config::PanelRotate) -> (Panel, u32) {
+    match rotate.turn(mode.width, mode.height) {
+        0 => (mode, 0),
+        turn => (Panel { width: mode.height, height: mode.width, hz: mode.hz }, turn),
+    }
 }
 
 /// Default `TU_DEBUG` for staged Mesa Turnip (`ikernel-gpu-driver`) on Adreno 750, matching hosted
@@ -348,7 +364,17 @@ pub fn main(config: &Config) -> i32 {
     configure_hw_backends(&config.hw);
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
-    let panel = Panel { width, height, hz };
+    let (panel, turn) = guest_panel(Panel { width, height, hz }, config.panel_rotate);
+    if turn != 0 {
+        logi!(
+            "ikernel: panel-rotate: iOS draws {}x{}, turned {} degrees clockwise onto the panel's {}x{}",
+            panel.width,
+            panel.height,
+            turn,
+            width,
+            height
+        );
+    }
     let host_root = if config.host_root.is_empty() { "/" } else { &config.host_root };
     let facts = host_read(&config.host_props, &config.host_root).unwrap_or_default();
     let s25_ultra = onebridges::thermal::is_s25_ultra(&facts);
@@ -470,7 +496,7 @@ pub fn main(config: &Config) -> i32 {
     let usb_mux = super::usb_mux::start(config);
     let b = bridge.clone();
     let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |e| b.on_event(e));
-    let code = run_children(config, &policy, &signals, panel, on_event, &bridge, sapd.is_some());
+    let code = run_children(config, &policy, &signals, panel, turn, on_event, &bridge, sapd.is_some());
     drop(usb_mux);
     bridge.stop();
     if let Some(link) = control.as_mut() {
@@ -547,6 +573,7 @@ fn run_children(
     policy: &Policy,
     signals: &std::os::fd::OwnedFd,
     panel: Panel,
+    turn: u32,
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
     bridge: &Bridge,
     sapd: bool,
@@ -559,7 +586,7 @@ fn run_children(
     let mut gpu_pid: Option<libc::pid_t> = None;
     if let Some(path) = s.gpu_host() {
         let gpu_driver = s.gpu_driver();
-        let argv = gpu_host_argv(path, panel, gpu_driver);
+        let argv = gpu_host_argv(path, panel, turn, gpu_driver);
         let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
             std::path::Path::new(d).is_dir()
         });
@@ -752,15 +779,35 @@ mod tests {
         }
     }
 
+    /// Issue 396: the Fold5's inner panel scans 2176x1812, and its touchscreen follows the upright phone.
+    #[test]
+    fn a_sideways_panel_gives_ios_the_upright_size() {
+        use crate::config::PanelRotate;
+        let size = |(p, turn): (Panel, u32)| (p.width, p.height, p.hz, turn);
+        let fold = Panel { width: 2176, height: 1812, hz: 120 };
+        let cover = Panel { width: 904, height: 2316, hz: 120 };
+        let s24 = Panel { width: 1440, height: 3120, hz: 120 };
+        assert_eq!(size(guest_panel(fold, PanelRotate::R270)), (1812, 2176, 120, 270));
+        assert_eq!(size(guest_panel(fold, PanelRotate::R90)), (1812, 2176, 120, 90));
+        assert_eq!(size(guest_panel(fold, PanelRotate::R0)), (2176, 1812, 120, 0));
+        assert_eq!(size(guest_panel(cover, PanelRotate::R270)), (904, 2316, 120, 0));
+        for rotate in PanelRotate::ALL {
+            assert_eq!(size(guest_panel(s24, *rotate)), (1440, 3120, 120, 0));
+        }
+        let (panel, turn) = guest_panel(fold, PanelRotate::R270);
+        let argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, turn, None).join(" ");
+        assert!(argv.contains("--mode 1812x2176 --no-frame-hint --scanout-turn 270 "), "{argv}");
+    }
+
     #[test]
     fn gpu_host_command_line() {
         let panel = Panel { width: 1440, height: 3120, hz: 120 };
-        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, None);
+        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None);
         assert_eq!(
             a.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint @oneios-ikernel-gpu"
         );
-        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, Some("/rt/lib"));
+        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"));
         assert_eq!(
             with_driver.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint --driver /rt/lib @oneios-ikernel-gpu"

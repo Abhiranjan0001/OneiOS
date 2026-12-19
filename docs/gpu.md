@@ -3437,3 +3437,27 @@ The owner preferred this build in use. The measurements do not establish
 a consistent gain over pacing alone, sustained 120 FPS or blur correctness.
 One UI and the original files were restored. All 40 runtime hashes matched
 on rebuild and 41 Reims presentation tests passed serially.
+
+### Upright display on a sideways panel (Galaxy Z Fold5 inner screen, issue 396)
+
+The Fold5's inner panel scans 2176x1812 while the phone is upright at 1812x2176,
+so an unturned iKernel picture is rotated 90 degrees against the touchscreen.
+`panel-rotate=auto|0|90|270` (xnuhost.conf / `--set`, see [booter](booter.md))
+names the clockwise turn of iOS's picture on a panel whose KMS mode is wider than
+tall; a portrait mode is never turned. `auto` leaves a phone's own value, and the
+`galaxy-fold5` row sets `panel-rotate=270` (90 degrees counter-clockwise; the
+cover screen stays unturned).
+
+xnuhost gives iOS the upright panel size (the scanout link still carries the
+panel's own KMS mode) and starts `ikernel-gpuhost` with `--scanout-turn 270`.
+`ikernel-gpuhost` passes the turn to Reims overlay
+[0025](../runtime/ikernel-gpuhost/patches/reims-vgpu/0025-android-turn-the-direct-window.patch)
+through `rvg_android_set_panel_turn` before it creates the graphics device. The
+present pass then uses turned texture coordinates in the one full-viewport draw,
+so there is no extra pass, copy or CPU work; the window layout and the mode
+offered the guest exchange their sides. Without a turn every path is unchanged.
+
+Host-tested only (unit tests for the size, command line and corner coordinates
+pass; the runtime and the Reims patch are built by the release): not yet
+phone-booted on the Fold5, so the Fold5 default is pending a boot A/B of
+`frame:`, touch and `thermal:` lines.

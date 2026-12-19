@@ -4,7 +4,7 @@
 [Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817).
 The GPU builder rewrites 286 Linux configuration sites for Android, applies all 54 patches
 in [iDroid manifest order](https://github.com/tiann/iDroid/blob/ab9709aa20dbaf95ee869b212f636d0078855cc0/gpu/patches/reims-vgpu/series),
-then the 21 numbered patches here, then the three
+then the 22 numbered patches here, then the three
 [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
 The gaps in the numbering keep earlier patch references stable.
 
@@ -42,6 +42,13 @@ still the source. A failed pipeline creation leaves the original refusal intact.
 Patch [0024](0024-apply-queue-policy-after-decoder-hints.patch) keeps the
 upstream decoder priority hint for untagged work. Tagged lanes apply the
 queue priorities from 0007 after the hint, including on worker restart.
+
+Patch [0025](0025-android-turn-the-direct-window.patch) turns the guest's
+picture 90 or 270 degrees clockwise in the direct window's existing
+full-viewport pass with turned texture coordinates, adding no pass, copy or CPU
+work. The host sets the turn with `rvg_android_set_panel_turn` before it
+creates the device, and the window's layout and the mode offered the guest
+exchange their sides. Without a turn every path is as before.
 
 Patch 0003 of the [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu) keeps one
 OneiOS choice on top of [iDroid #3422](https://github.com/tiann/iDroid/pull/3422). Upstream shows a

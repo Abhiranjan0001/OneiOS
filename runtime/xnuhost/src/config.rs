@@ -272,6 +272,11 @@ named!(
     PenRotate { Auto = "auto", R0 = "0", R90 = "90", R180 = "180", R270 = "270" }
 );
 named!(
+    /// panel-rotate=: iKernel's picture turned clockwise on a panel whose KMS mode is wider than tall (issue 396: the
+    /// Galaxy Z Fold5's inner panel scans 2176x1812 and stands upright at 1812x2176); auto: the host phone's, else 0.
+    PanelRotate { Auto = "auto", R0 = "0", R90 = "90", R270 = "270" }
+);
+named!(
     /// encoder=: off (the default until a phone session proves it) | auto: the video encoder bridge
     /// (runtime/bridges/encoder), /arm-io/virtio-media-0 with a media-host-pool: the phone's MediaCodec through the
     /// oneios-encoder helper in a session (the bridges on), the stand-in encoder inside xnuhost with the bridges off (a
@@ -412,6 +417,18 @@ impl DisplayFormat {
         match self {
             DisplayFormat::Bgrx8 => 1,
             DisplayFormat::Rgba16f => 2,
+        }
+    }
+}
+
+impl PanelRotate {
+    /// The turn in degrees for a panel of `width` x `height`. A portrait mode (a foldable's cover screen, every slab
+    /// phone) is already upright and is never turned.
+    pub fn turn(self, width: u32, height: u32) -> u32 {
+        match self {
+            PanelRotate::R90 if width > height => 90,
+            PanelRotate::R270 if width > height => 270,
+            _ => 0,
         }
     }
 }
@@ -661,6 +678,7 @@ const GIVEN_KEYS: &[&str] = &[
     "takeover-swappiness",
     "pen",
     "pen-rotate",
+    "panel-rotate",
     "pen-mirror",
     "sensors",
     "sensors-hz",
@@ -928,6 +946,7 @@ pub struct Config {
     pub input_script: String,
     pub pen: Pen,
     pub pen_rotate: PenRotate,
+    pub panel_rotate: PanelRotate,
     /// pen-mirror=1: then mirrored left to right
     pub pen_mirror: bool,
     pub sensors: Sensors,
@@ -1466,6 +1485,7 @@ impl Config {
             input_script: String::new(),
             pen: Pen::Off,
             pen_rotate: PenRotate::Auto,
+            panel_rotate: PanelRotate::Auto,
             pen_mirror: false,
             sensors: Sensors::Auto, // on by default since 2026-11-25 (the owner: every new fix on); off: no socket opened
             sensors_hz: 50,
@@ -1744,6 +1764,7 @@ impl Config {
             "touch-sleep" => self.touch_sleep = flag(value)?,
             "pen" => self.pen = named(Pen::parse(value))?,
             "pen-rotate" => self.pen_rotate = named(PenRotate::parse(value))?,
+            "panel-rotate" => self.panel_rotate = named(PanelRotate::parse(value))?,
             "pen-mirror" => self.pen_mirror = flag(value)?,
             "sensors" => self.sensors = named(Sensors::parse(value))?,
             "sensors-hz" => self.sensors_hz = number(value, 5, 200)?,
@@ -2379,6 +2400,11 @@ impl Config {
         }
         // panel-fallback: the command line's, else the image set's, else the host phone's
         self.panel_fallback = self.panel_fallback.or(image.panel_fallback).or(device.panel_fallback);
+        // panel-rotate: the same order. auto leaves the host phone's.
+        take!(self, image, "panel-rotate", panel_rotate);
+        if self.panel_rotate == PanelRotate::Auto {
+            self.panel_rotate = device.panel_rotate;
+        }
         self.ipsw_profile = self.ipsw_profile.take().or(image.ipsw_profile.clone()).or(device.ipsw_profile.clone());
         take!(self, image, "display-direct", display_direct);
         take!(self, image, "display-format", display_format);
@@ -3083,6 +3109,10 @@ impl Config {
         match key {
             "gpu" => self.given("gpu") || image.given("gpu"),
             "panel-fallback" => self.panel_fallback.is_some() || image.panel_fallback.is_some(),
+            "panel-rotate" => {
+                let set = if self.given(key) { self.panel_rotate } else { image.panel_rotate };
+                set != PanelRotate::Auto
+            }
             "ipsw-profile" => self.ipsw_profile.is_some() || image.ipsw_profile.is_some(),
             "hz" => {
                 self.hz != 0
@@ -3260,6 +3290,7 @@ fn device_key(key: &str) -> bool {
         key,
         "gpu"
             | "panel-fallback"
+            | "panel-rotate"
             | "ipsw-profile"
             | "corner-radius"
             | "artwork-subtype"

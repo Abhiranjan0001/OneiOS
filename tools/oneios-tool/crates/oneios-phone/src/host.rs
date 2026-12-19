@@ -476,6 +476,8 @@ pub const TABLE: &[HostDevice] = &[
         config: &[
             "ipsw-profile=24B91034",
             "panel-fallback=1812x2176@120",
+            // The inner panel's KMS mode is 2176x1812: its top is the upright phone's right side (issue 396).
+            "panel-rotate=270",
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
             "gpu-level=hold",

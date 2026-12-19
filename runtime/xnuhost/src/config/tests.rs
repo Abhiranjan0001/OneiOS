@@ -2032,6 +2032,7 @@ fn host_device() {
             match key {
                 "gpu" => assert_eq!(c.gpu, want.gpu),
                 "panel-fallback" => assert_eq!(c.panel_fallback, want.panel_fallback),
+                "panel-rotate" => assert_eq!(c.panel_rotate, want.panel_rotate),
                 "hz" => assert_eq!(c.hz, want.hz),
                 "width" => assert_eq!(c.width, want.width),
                 "height" => assert_eq!(c.height, want.height),
@@ -2939,6 +2940,7 @@ fn the_catalog() {
         ("wifi", Wifi::ALL.iter().map(|v| v.as_str()).collect()),
         ("pen", Pen::ALL.iter().map(|v| v.as_str()).collect()),
         ("pen-rotate", PenRotate::ALL.iter().map(|v| v.as_str()).collect()),
+        ("panel-rotate", PanelRotate::ALL.iter().map(|v| v.as_str()).collect()),
         ("encoder", Encoder::ALL.iter().map(|v| v.as_str()).collect()),
         ("camera-vm", CameraVm::ALL.iter().map(|v| v.as_str()).collect()),
         ("non-pac-emu", NonPacEmu::ALL.iter().map(|v| v.as_str()).collect()),

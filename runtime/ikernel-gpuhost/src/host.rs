@@ -176,7 +176,7 @@ fn native_queue_priority(enabled: bool, compositor: bool, draws_poster: bool, na
 }
 
 #[cfg(target_os = "android")]
-fn configure_reims(rvg: &Rvg, refresh_mhz: u32, caps: u32, enabled: &AtomicU32) -> bool {
+fn configure_reims(rvg: &Rvg, refresh_mhz: u32, caps: u32, turn: u32, enabled: &AtomicU32) -> bool {
     // The loader uses RTLD_LOCAL. Resolve the optional entry point from the exact DSO it opened.
     unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();
@@ -191,6 +191,20 @@ fn configure_reims(rvg: &Rvg, refresh_mhz: u32, caps: u32, enabled: &AtomicU32) 
         if !setter.is_null() {
             let set_refresh: unsafe extern "C" fn(u32) = std::mem::transmute(setter);
             set_refresh(refresh_mhz);
+        }
+        // The direct window's turn (issue 396): a sideways panel's drawable is the panel's KMS mode, and the
+        // guest's picture is drawn turned into it. Only a phone that needs the turn requires the entry point.
+        if turn != 0 {
+            let turner = libc::dlsym(handle, c"rvg_android_set_panel_turn".as_ptr());
+            if turner.is_null() {
+                libc::dlclose(handle);
+                return false;
+            }
+            let set_turn: unsafe extern "C" fn(u32) -> bool = std::mem::transmute(turner);
+            if !set_turn(turn) {
+                libc::dlclose(handle);
+                return false;
+            }
         }
         if caps != 0 {
             let callback = libc::dlsym(handle, c"rvg_android_set_kms_draw".as_ptr());
@@ -247,11 +261,13 @@ pub struct HostConfig {
     pub trace_draws: bool,
     pub batch: bool,
     pub frame_hint: bool,
+    /// Degrees clockwise the picture is turned in the scanout's window (0, 90, 270).
+    pub scanout_turn: u32,
 }
 
 impl Default for HostConfig {
     fn default() -> Self {
-        Self { verbose: false, trace: false, trace_draws: false, batch: true, frame_hint: true }
+        Self { verbose: false, trace: false, trace_draws: false, batch: true, frame_hint: true, scanout_turn: 0 }
     }
 }
 
@@ -1169,6 +1185,7 @@ impl Host {
             rvg,
             display.as_ref().map_or(0, |d| d.startup_refresh_mhz()),
             display.as_ref().map_or(0, |d| d.direct_hdr_caps()),
+            display.as_ref().map_or(0, |_| self.config.scanout_turn),
             &self.kms_transfers,
         ) {
             self.say(
@@ -1185,8 +1202,10 @@ impl Host {
         let mut config =
             RvgGraphicsDeviceConfig { callbacks: &cb, guest_arch: RVG_GUEST_ARCH_ARM64, ..Default::default() };
         if let Some(ref d) = display {
-            window.mode_width = d.width() as u16;
-            window.mode_height = d.height() as u16;
+            let (width, height) =
+                if self.config.scanout_turn == 0 { (d.width(), d.height()) } else { (d.height(), d.width()) };
+            window.mode_width = width as u16;
+            window.mode_height = height as u16;
             if let Some(set_win) = rvg.android_set_native_window {
                 unsafe { set_win(d.window()) };
             }

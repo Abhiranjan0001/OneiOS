@@ -327,6 +327,8 @@ struct CliArgs {
     display: DisplayMode,
     mode_width: u32,
     mode_height: u32,
+    /// Degrees clockwise the guest's picture is turned on the panel (0, 90, 270).
+    scanout_turn: u32,
     scanout_images: usize,
     scanout_modifier: Option<u64>,
     surface_ram_mib: u64,
@@ -374,6 +376,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
     let mut scanout_modifier: Option<u64> = None;
     let mut mode_width = 1170u32;
     let mut mode_height = 2532u32;
+    let mut scanout_turn = 0u32;
     let mut surface_ram_mib = 1024u64;
     let mut driver: Option<String> = None;
     let mut envs = Vec::new();
@@ -411,6 +414,15 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
                     return Err(ParseError::Message(format!("invalid --scanout-modifier hex: {}", args[i])));
                 };
                 scanout_modifier = Some(m);
+            }
+            "--scanout-turn" if i + 1 < args.len() => {
+                i += 1;
+                scanout_turn = match args[i].as_str() {
+                    "0" => 0,
+                    "90" => 90,
+                    "270" => 270,
+                    _ => return Err(ParseError::Message("--scanout-turn takes 0, 90 or 270".into())),
+                };
             }
             "--mode" if i + 1 < args.len() => {
                 let Some((w, h)) = parse_mode(&args[i + 1]) else {
@@ -475,6 +487,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
         display,
         mode_width,
         mode_height,
+        scanout_turn,
         scanout_images,
         scanout_modifier,
         surface_ram_mib,
@@ -592,14 +605,17 @@ fn main() {
     }
     threads::install();
 
+    // The scanout's buffers are the panel's mode. Its sides are the guest's exchanged where the picture is turned.
+    let (panel_width, panel_height) =
+        if cli.scanout_turn == 0 { (cli.mode_width, cli.mode_height) } else { (cli.mode_height, cli.mode_width) };
     let display: Option<Arc<DisplayOut>> = match cli.display {
         DisplayMode::None => None,
         DisplayMode::Relay(relay) => DisplayOut::start_relay(cli.mode_width, cli.mode_height, relay, say),
         DisplayMode::Scanout(address) => DisplayOut::start_scanout(
             scanout::Config {
                 address,
-                width: cli.mode_width,
-                height: cli.mode_height,
+                width: panel_width,
+                height: panel_height,
                 refresh_mhz: 0,
                 images: cli.scanout_images,
                 modifier: cli.scanout_modifier,
@@ -609,7 +625,7 @@ fn main() {
     };
 
     let diagnostic_display = display.as_ref().map(Arc::downgrade);
-    let host = Host::new(cli.host, say);
+    let host = Host::new(HostConfig { scanout_turn: cli.scanout_turn, ..cli.host }, say);
     if !host.start(display, cli.surface_ram_mib << 20) {
         std::process::exit(1);
     }

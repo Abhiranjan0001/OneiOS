@@ -62,6 +62,7 @@ fn host_device() {
                 key,
                 "gpu"
                     | "panel-fallback"
+                    | "panel-rotate"
                     | "corner-radius"
                     | "artwork-subtype"
                     | "boot-args-add"
