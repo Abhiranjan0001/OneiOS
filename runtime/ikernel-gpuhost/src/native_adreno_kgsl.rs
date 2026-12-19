@@ -372,12 +372,8 @@ fn alloc_system_dmabuf(bytes: u64) -> io::Result<OwnedFd> {
     }
     // SAFETY: Freshly opened descriptor owned here.
     let heap = unsafe { OwnedFd::from_raw_fd(heap_fd) };
-    let mut alloc = DmaHeapAllocationData {
-        len: bytes,
-        fd: 0,
-        fd_flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32,
-        heap_flags: 0,
-    };
+    let mut alloc =
+        DmaHeapAllocationData { len: bytes, fd: 0, fd_flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32, heap_flags: 0 };
     kgsl_ioctl(&heap, IOCTL_DMA_HEAP_ALLOC, &mut alloc)?;
     // SAFETY: Kernel returned a fresh owned dma-buf fd on success.
     Ok(unsafe { OwnedFd::from_raw_fd(alloc.fd as RawFd) })
