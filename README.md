@@ -1,4 +1,4 @@
-# OneiOS (S23 / Pixel / Redmi Pad fork)
+# OneiOS
 
 > [!WARNING]
 > **Known limitation: Apple ID sign-in and FairPlay do not work.**
