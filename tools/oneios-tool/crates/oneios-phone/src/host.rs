@@ -181,6 +181,7 @@ pub const TABLE: &[HostDevice] = &[
         env: &[
             "ONEIOS_BRIGHT_MAX=2300",
             "ONEIOS_AUDIO_PROBE_PREFILL=1",
+            "ONEIOS_CAMERA_RAW=0",
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
         ],
@@ -781,7 +782,8 @@ mod tests {
         assert!(line(&f).contains("hw-backend-haptics=treble"));
         assert!(line(&f).contains("touch-rim-mm=5"));
         assert!(line(&f).ends_with(
-            "ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"
+            "ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CAMERA_RAW=0, \
+             ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"
         ));
         let f =
             parse("ro.product.model=SM-S911B\nro.product.device=dm1q\nro.board.platform=kalama\nro.soc.model=SM8550\n");
