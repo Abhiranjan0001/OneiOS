@@ -65,7 +65,11 @@ fn jobs() -> usize {
     if job::jobs_given() {
         job::jobs()
     } else {
-        std::thread::available_parallelism().map_or(1, usize::from)
+        std::env::var("JOBS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
     }
 }
 

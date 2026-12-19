@@ -380,7 +380,40 @@ fn allowed_member(name: &str) -> bool {
     matches!(file, "xnu.macho" | "xnu.macho.build.json" | "gpuaddon" | "gpuaddon.cdhashes")
 }
 
-pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
+pub(super) fn prepare_gunyah(lane: &mut Lane, args: &Args) -> Result<(), String> {
+    let gunyah = lane.ctx.root.join("out/gunyah");
+    if args.gunyah_host_dir.is_none() {
+        let dir = lane.ctx.out.join("gunyah-host");
+        let inputs = [
+            "gunyah-host",
+            "runtime/gunyah",
+            "tools/oneios-tool/crates/oneios-tool/src/build_gunyah",
+            "tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs",
+        ];
+        cached(lane, "gunyah-host", &inputs, &dir, |l| {
+            l.run(l.tool(&["build", "gunyah", "host"]).env("ONEIOS_GUNYAH_OUT", &gunyah))?;
+            copy_tree(l, &gunyah.join("host"), &dir)
+        })?;
+    }
+    if args.gunyah_loaders || args.gunyah_guest_kit {
+        let target = if args.gunyah_guest_kit { "guest-kit" } else { "loaders" };
+        lane.run(lane.tool(&["build", "gunyah", target]).env("ONEIOS_GUNYAH_OUT", &gunyah))?;
+    }
+    Ok(())
+}
+
+fn await_gunyah(ready: std::sync::mpsc::Receiver<Result<(), String>>) -> Result<(), String> {
+    ready
+        .recv()
+        .map_err(|_| format!("{}: no result", super::GUNYAH_BLOCKED))?
+        .map_err(|error| format!("{}: {error}", super::GUNYAH_BLOCKED))
+}
+
+pub(super) fn run(
+    lane: &mut Lane,
+    args: &Args,
+    gunyah_ready: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+) -> Result<(), String> {
     let root = lane.ctx.root.clone();
     let out = lane.ctx.out.clone();
     let files = lane.ctx.files.clone();
@@ -392,25 +425,17 @@ pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
     verify_file(&root, "external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c", true)
         .map_err(|e| format!("{e}; run scripts/setup/get-references.sh virglrenderer"))?;
 
-    let mut package = lane.tool(&["build", "package", "--with-ikernel"]);
-    package
-        .env("OUT_DIR", &files)
-        .env("KERNEL_DIR", &kernel)
-        .env("KERNEL_MORE_DIRS", space_list(&more_kernels)?)
-        .env_remove("WITH_GUNYAH")
-        .env_remove("GUNYAH_LOADERS_DIR")
-        .env_remove("GUNYAH_KERNEL_SEED_DIR");
+    let mut package_args = Vec::<(&str, PathBuf)>::new();
     let mut more_metal = Vec::new();
     if !args.no_metal {
-        package.env("REQUIRE_METAL", "1");
         if let Some(path) = &args.metal_dir {
             let guest = absolute(&root, path)?;
-            package.env("METAL_DIR", &guest);
+            package_args.push(("METAL_DIR", guest.clone()));
             if guest.join("camera/H9ISP.mediacapture").is_file() {
-                package.env("CAMERA_DIR", guest.join("camera"));
+                package_args.push(("CAMERA_DIR", guest.join("camera")));
             }
             if guest.join("NativeAdrenoMetal.gpuaddon").is_file() {
-                package.env("METAL_BOOT_ADDON", "1");
+                package_args.push(("METAL_BOOT_ADDON", "1".into()));
             }
             more_metal = args.metal_more_dir.iter().map(|p| absolute(&root, p)).collect::<Result<_, _>>()?;
         } else {
@@ -463,10 +488,13 @@ pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
                 }
                 addon(lane, &dir, &compat)?;
             }
-            package.env("METAL_DIR", &guest).env("CAMERA_DIR", guest.join("camera")).env("METAL_BOOT_ADDON", "1");
+            package_args.extend([
+                ("CAMERA_DIR", guest.join("camera")),
+                ("METAL_DIR", guest),
+                ("METAL_BOOT_ADDON", "1".into()),
+            ]);
         }
     }
-    package.env("METAL_MORE_DIRS", space_list(&more_metal)?);
     if amd_enabled {
         let dir = if let Some(d) = &args.metal_amd_dir {
             absolute(&root, d)?
@@ -481,31 +509,34 @@ pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
             })?;
             dir
         };
-        package.env("METAL_AMD_DIR", dir).env("REQUIRE_METAL_AMD", "1");
+        package_args.push(("METAL_AMD_DIR", dir));
     }
     let gunyah = root.join("out/gunyah");
+    if let Some(ready) = gunyah_ready {
+        lane.phase("Waiting for Gunyah outputs");
+        await_gunyah(ready)?;
+    }
+    // Construct the command after its producers finish so it gets the current CPU share.
+    let mut package = lane.tool(&["build", "package", "--with-ikernel"]);
+    package
+        .env("OUT_DIR", &files)
+        .env("KERNEL_DIR", &kernel)
+        .env("KERNEL_MORE_DIRS", space_list(&more_kernels)?)
+        .env("METAL_MORE_DIRS", space_list(&more_metal)?)
+        .env_remove("WITH_GUNYAH")
+        .env_remove("GUNYAH_LOADERS_DIR")
+        .env_remove("GUNYAH_KERNEL_SEED_DIR")
+        .envs(package_args);
+    if !args.no_metal {
+        package.env("REQUIRE_METAL", "1");
+    }
+    if amd_enabled {
+        package.env("REQUIRE_METAL_AMD", "1");
+    }
     if gunyah_enabled {
-        let dir = if let Some(d) = &args.gunyah_host_dir {
-            absolute(&root, d)?
-        } else {
-            let dir = out.join("gunyah-host");
-            let inputs = [
-                "gunyah-host",
-                "runtime/gunyah",
-                "tools/oneios-tool/crates/oneios-tool/src/build_gunyah",
-                "tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs",
-            ];
-            cached(lane, "gunyah-host", &inputs, &dir, |l| {
-                l.run(l.tool(&["build", "gunyah", "host"]).env("ONEIOS_GUNYAH_OUT", &gunyah))?;
-                copy_tree(l, &gunyah.join("host"), &dir)
-            })?;
-            dir
-        };
+        let dir = if let Some(d) = &args.gunyah_host_dir { absolute(&root, d)? } else { out.join("gunyah-host") };
         package.arg("--with-gunyah").env("GUNYAH_HOST_DIR", dir);
         if loaders_enabled {
-            lane.phase("Building Gunyah loaders");
-            let target = if args.gunyah_guest_kit { "guest-kit" } else { "loaders" };
-            lane.run(lane.tool(&["build", "gunyah", target]).env("ONEIOS_GUNYAH_OUT", &gunyah))?;
             package.env("GUNYAH_LOADERS_DIR", gunyah.join("loaders"));
             if args.gunyah_guest_kit {
                 package.env("GUNYAH_KERNEL_SEED_DIR", gunyah.join("kernel-seed"));
@@ -602,6 +633,20 @@ fn check_package(lane: &mut Lane, args: &Args, gunyah: &Path, loaders_enabled: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gunyah_failure_or_missing_result_blocks_packaging() {
+        use std::sync::mpsc;
+        for result in [Some(Ok(())), Some(Err("firmware failed".into())), None] {
+            let (send, receive) = mpsc::channel();
+            let expected = matches!(&result, Some(Ok(())));
+            if let Some(result) = result {
+                send.send(result).unwrap();
+            }
+            drop(send);
+            assert_eq!(await_gunyah(receive).is_ok(), expected);
+        }
+    }
 
     #[test]
     fn checks_package_member_allowlist_before_unpacking() {

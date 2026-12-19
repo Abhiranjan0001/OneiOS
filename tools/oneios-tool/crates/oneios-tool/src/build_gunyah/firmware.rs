@@ -15,7 +15,7 @@ use std::process::Command;
 /// edk2's environment script wants no arguments and unset variables; the build then runs in the same shell.
 const EDK2_BUILD: &str = r#"set +u; set --; . "$EDK2_DIR/edksetup.sh"; set -u
 mkdir -p "$WORKSPACE"
-make -C "$EDK_TOOLS_PATH" -j1 >/dev/null
+make -C "$EDK_TOOLS_PATH" -j "$JOBS"
 build -n "$JOBS" -t GCC -a AARCH64 -b RELEASE -D DISABLE_NEW_DEPRECATED_INTERFACES=TRUE -D PCI_CAM_MODE=FALSE \
   -p GunyahPkg/GunyahKernel.dsc"#;
 
@@ -42,14 +42,50 @@ fn apply_once(dir: &Path, file: &Path) -> Result<()> {
     )
 }
 
+fn submodule_command(repo: &Path, jobs: usize, recursive: bool, paths: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(repo)
+        .args(["submodule", "update", "--init", "--depth", "1", "--progress", "--jobs"])
+        .arg(jobs.to_string());
+    if recursive {
+        command.arg("--recursive");
+    }
+    command.arg("--").args(paths);
+    command
+}
+
+fn submodule_progress(line: &str) -> Option<(&'static str, &str)> {
+    if let Some(path) = line.strip_prefix("Cloning into '").and_then(|line| line.strip_suffix("'...")) {
+        Some(("fetch", Path::new(path).file_name()?.to_str()?))
+    } else {
+        let (path, _) = line.strip_prefix("Submodule path '")?.split_once("': checked out '")?;
+        Some(("ready", Path::new(path).file_name()?.to_str()?))
+    }
+}
+
+fn submodules(ctx: &Ctx, repo: &Path, name: &str, recursive: bool, paths: &[&str]) -> Result<()> {
+    let phase = format!("{name} submodules");
+    job::step(&phase);
+    crate::build_ikernel::logged(
+        &mut submodule_command(repo, ctx.jobs, recursive, paths),
+        &ctx.log(&format!("{name}-submodules")),
+        &phase,
+        |line| {
+            if let Some((status, path)) = submodule_progress(line) {
+                job::step(&format!("{name} {status} {path}"));
+            }
+        },
+    )
+}
+
 pub(crate) fn edk2(ctx: &Ctx) -> Result<()> {
     let src = ctx.out.join("src/edk2-gunyah");
     fetch(&pin("edk2-gunyah"), &src, &ctx.log("fetch-edk2-gunyah"))?;
     let edk2 = src.join("edk2");
-    if !edk2.join("edksetup.sh").is_file() {
-        job::step("edk2-gunyah submodules");
-        git(&src, &["submodule", "update", "--init", "--recursive", "--depth", "1"])?;
-    }
+    // The outer checkout can exist after Ctrl-C while one of its nested submodules is still missing.
+    // A pinned submodule update is a local no-op for a warm, complete checkout.
+    submodules(ctx, &src, "edk2-gunyah", true, &[])?;
     match git_head(&edk2) {
         Some(head) if head == EDK2_SUBMODULE => {}
         head => return Err(format!("edk2-gunyah's edk2 is at {head:?}, the pin is {EDK2_SUBMODULE}")),
@@ -207,24 +243,17 @@ pub(crate) fn loaders(ctx: &Ctx) -> Result<()> {
     git(&unixnu, &["diff", "--quiet", "HEAD", "--", "package", "LICENSE"])?;
     let mu = ctx.out.join("src/Mu_Basecore");
     fetch(&pin("Mu_Basecore"), &mu, &ctx.log("fetch-Mu_Basecore"))?;
-    if !mu.join("MdePkg/Library/BaseFdtLib/libfdt/libfdt/fdt.c").is_file()
-        || !mu.join("MdePkg/Library/MipiSysTLib/mipisyst/library/include").is_dir()
-    {
-        job::step("Mu_Basecore submodules");
-        git(
-            &mu,
-            &[
-                "submodule",
-                "update",
-                "--init",
-                "--depth",
-                "1",
-                "MdePkg/Library/BaseFdtLib/libfdt",
-                "MdePkg/Library/MipiSysTLib/mipisyst",
-                "BaseTools/Source/C/BrotliCompress/brotli",
-            ],
-        )?;
-    }
+    submodules(
+        ctx,
+        &mu,
+        "Mu_Basecore",
+        false,
+        &[
+            "MdePkg/Library/BaseFdtLib/libfdt",
+            "MdePkg/Library/MipiSysTLib/mipisyst",
+            "BaseTools/Source/C/BrotliCompress/brotli",
+        ],
+    )?;
     let darwinboot = ctx.source("DarwinBoot", &["darwinboot"])?;
     let notices = loader_notices(&[("UniXNU", &unixnu), ("DarwinBoot", &darwinboot), ("Mu_Basecore", &mu)])?;
     let build = ctx.work("efi");
@@ -333,4 +362,37 @@ pub(super) fn disk_with_config(ctx: &Ctx, config: &Path) -> Result<()> {
     result?;
     println!("disk: {}", disk.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{submodule_command, submodule_progress};
+    use std::path::Path;
+
+    #[test]
+    fn submodule_update_keeps_pins_and_passes_budget_to_git() {
+        let edk2 = submodule_command(Path::new("edk2-gunyah"), 8, true, &[]);
+        let args = edk2.get_args().map(|arg| arg.to_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            ["submodule", "update", "--init", "--depth", "1", "--progress", "--jobs", "8", "--recursive", "--"]
+        );
+
+        let mu = submodule_command(Path::new("Mu_Basecore"), 3, false, &["libfdt", "brotli"]);
+        let args = mu.get_args().map(|arg| arg.to_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            ["submodule", "update", "--init", "--depth", "1", "--progress", "--jobs", "3", "--", "libfdt", "brotli"]
+        );
+    }
+
+    #[test]
+    fn submodule_progress_reports_stages_without_guessing_a_total() {
+        assert_eq!(submodule_progress("Cloning into '/tmp/edk2/MdePkg/Library/libfdt'..."), Some(("fetch", "libfdt")));
+        assert_eq!(
+            submodule_progress("Submodule path 'edk2/libfdt': checked out 'deadbeef'"),
+            Some(("ready", "libfdt"))
+        );
+        assert_eq!(submodule_progress("remote: Enumerating objects: 100% (10/10)"), None);
+    }
 }

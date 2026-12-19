@@ -425,7 +425,7 @@ fn epoxy(ctx: &Ctx, ndk: &Ndk, src: &Path, deps: &Path) -> Result<()> {
         |_| {},
     )?;
     crate::build_ikernel::logged(
-        Command::new("ninja").arg("-C").arg(build.join("build")).arg("install"),
+        Command::new("ninja").arg("-j").arg(ctx.jobs.to_string()).arg("-C").arg(build.join("build")).arg("install"),
         &ctx.log("epoxy-ninja"),
         "libepoxy ninja",
         crate::build_ikernel::ninja_progress("libepoxy"),
@@ -536,6 +536,8 @@ pub(crate) fn build(ctx: &Ctx) -> Result<()> {
         crate::build_ikernel::logged(
             Command::new("cargo")
                 .args(["build", "--release", "--bin", "droidvm-shim", "--target", "aarch64-unknown-none-softfloat"])
+                .arg("--jobs")
+                .arg(ctx.jobs.to_string())
                 .current_dir(crosvm.join("droidvm-shim"))
                 .env("RUSTUP_TOOLCHAIN", CROSVM_RUST)
                 .env("CARGO_TARGET_DIR", target.join("shim")),
@@ -562,6 +564,8 @@ pub(crate) fn build(ctx: &Ctx) -> Result<()> {
     crate::build_ikernel::logged(
         Command::new("cargo")
             .args(["build", "--release", "--target", "aarch64-linux-android", "--no-default-features"])
+            .arg("--jobs")
+            .arg(ctx.jobs.to_string())
             .args(["--features", FEATURES, "--config"])
             .arg(format!("patch.crates-io.v4l2r.path=\"{}\"", v4l2r.join("lib").display()))
             .current_dir(&crosvm)

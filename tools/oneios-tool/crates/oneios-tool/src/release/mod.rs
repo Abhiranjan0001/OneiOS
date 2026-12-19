@@ -10,7 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 use crate::build_progress::{Mode, PREFIX};
@@ -38,6 +38,9 @@ pub struct Args {
     /// Exclude the separate SAPD companion archive
     #[arg(long)]
     no_kit: bool,
+    /// Total concurrent build workers (default: all available CPU cores)
+    #[arg(long, value_parser = positive_jobs)]
+    jobs: Option<usize>,
     /// Progress display (default: bars on a terminal, text otherwise)
     #[arg(long, value_enum)]
     progress: Option<Mode>,
@@ -76,6 +79,40 @@ pub struct Args {
     gunyah_guest_kit: bool,
 }
 
+fn positive_jobs(value: &str) -> Result<usize> {
+    value.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| "jobs must be a positive integer".into())
+}
+
+fn release_jobs(args: &Args) -> Result<usize> {
+    if let Some(jobs) = args.jobs.or_else(|| oneios_common::job::jobs_given().then(oneios_common::job::jobs)) {
+        return Ok(jobs);
+    }
+    match env::var("JOBS") {
+        Ok(value) => positive_jobs(&value).map_err(|error| format!("JOBS: {error}")),
+        Err(env::VarError::NotPresent) => Ok(thread::available_parallelism().map_or(1, usize::from)),
+        Err(error) => Err(format!("JOBS: {error}")),
+    }
+}
+
+/// All runnable lanes register together before starting. Later commands can take over slots
+/// returned by finished lanes; a command already running keeps the budget it started with.
+struct Budget {
+    total: usize,
+    active: Mutex<Vec<&'static str>>,
+}
+
+impl Budget {
+    fn share(&self, lane: &str) -> usize {
+        let active = self.active.lock().unwrap();
+        let index = active.iter().position(|&name| name == lane).expect("lane registered before starting");
+        self.total / active.len() + usize::from(index < self.total % active.len())
+    }
+
+    fn finish(&self, lane: &str) {
+        self.active.lock().unwrap().retain(|&name| name != lane);
+    }
+}
+
 fn default_mode() -> Mode {
     if std::io::stderr().is_terminal() {
         Mode::Bars
@@ -111,6 +148,7 @@ struct Context {
     sha: String,
     tag: String,
     mode: Mode,
+    jobs: usize,
     sdk: Option<PathBuf>,
     ndk: Option<PathBuf>,
     path: Option<std::ffi::OsString>,
@@ -121,9 +159,6 @@ impl Context {
         let mut command = Command::new(program);
         command.current_dir(&self.root).stdin(Stdio::null());
         command.env("ONEIOS_TOOL", &self.tool);
-        if oneios_common::job::jobs_given() {
-            command.env("JOBS", oneios_common::job::jobs().to_string());
-        }
         if let Some(sdk) = &self.sdk {
             command.env("ANDROID_HOME", sdk);
         }
@@ -141,23 +176,35 @@ struct Lane {
     ctx: Arc<Context>,
     name: &'static str,
     log: Mutex<File>,
+    budget: Option<Arc<Budget>>,
 }
 
 impl Lane {
     fn new(ctx: Arc<Context>, name: &'static str) -> Result<Self> {
         let log =
             File::create(ctx.out.join("logs").join(format!("{name}.log"))).map_err(|e| format!("{name} log: {e}"))?;
-        Ok(Self { ctx, name, log: Mutex::new(log) })
+        Ok(Self { ctx, name, log: Mutex::new(log), budget: None })
+    }
+
+    fn jobs(&self) -> usize {
+        self.budget.as_ref().map_or(self.ctx.jobs, |budget| budget.share(self.name))
+    }
+
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut command = self.ctx.command(program);
+        let jobs = self.jobs().to_string();
+        command.env("JOBS", &jobs).env("CARGO_BUILD_JOBS", &jobs).env("RAYON_NUM_THREADS", jobs);
+        command
     }
 
     fn exec(&self, program: &str, args: &[&str]) -> Command {
-        let mut command = self.ctx.command(program);
+        let mut command = self.command(program);
         command.args(args);
         command
     }
 
     fn tool(&self, args: &[&str]) -> Command {
-        let mut command = self.ctx.command(&self.ctx.tool);
+        let mut command = self.command(&self.ctx.tool);
         if args.first() == Some(&"build") {
             command.arg("build").args(["--progress", "json"]).args(&args[1..]);
         } else {
@@ -310,17 +357,25 @@ fn failure_diagnostic(line: &str, gradle_reason: &mut bool) -> Option<(u8, Strin
     Some((priority, message))
 }
 
+const GUNYAH_BLOCKED: &str = "runtime package blocked by Gunyah";
+
 fn report_lane_failure(mode: Mode, lane: &str, error: &str, block_release: bool) {
     let message = error.lines().next().unwrap_or("failed");
+    let blocked = lane == "runtime" && message.starts_with(GUNYAH_BLOCKED);
     if mode == Mode::Bars {
         let bars = crate::build_bars::shared();
-        bars.fail(lane);
+        if blocked {
+            bars.block(lane);
+        } else {
+            bars.fail(lane);
+        }
         if block_release {
             bars.block("release");
         }
         bars.notice(lane, &format!("{message} (see {lane}.log)"));
     } else if mode == Mode::Json {
-        eprintln!("{PREFIX}{}", json!({"lane": lane, "phase": "Failed", "reason": message}));
+        let phase = if blocked { "Blocked" } else { "Failed" };
+        eprintln!("{PREFIX}{}", json!({"lane": lane, "phase": phase, "reason": message}));
         if block_release {
             eprintln!("{PREFIX}{}", json!({"lane": "release", "phase": "Blocked", "dependency": lane}));
         }
@@ -476,6 +531,7 @@ fn preflight(root: &Path, args: &Args) -> Result<Context> {
         sha,
         tag,
         mode: args.progress.unwrap_or_else(default_mode),
+        jobs: release_jobs(args)?,
         sdk,
         ndk,
         path,
@@ -521,50 +577,82 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
     fs::create_dir_all(&ctx.files)
         .and_then(|()| fs::create_dir_all(ctx.out.join("logs")))
         .map_err(|e| e.to_string())?;
-    eprintln!("release {} at {}; logs in {}", ctx.tag, ctx.sha, ctx.out.join("logs").display());
-    type Run = fn(&mut Lane, &Args) -> Result<()>;
-    let lanes: [(&str, bool, Run); 4] = [
-        ("apk", !args.runtime_only, apk::run),
-        ("runtime", !args.apk_only, runtime::run),
-        ("tests", !args.skip_tests, |lane, _| apk::tests(lane)),
-        ("kit", !args.no_kit, kit),
-    ];
-    let errors = thread::scope(|scope| {
-        let workers: Vec<_> = lanes
-            .into_iter()
-            .filter(|(_, enabled, _)| *enabled)
-            .map(|(name, _, run)| {
-                let ctx = ctx.clone();
-                (
-                    name,
-                    scope.spawn(move || {
-                        let mode = ctx.mode;
-                        let result = Lane::new(ctx, name).and_then(|mut lane| {
-                            lane.phase("Starting");
-                            run(&mut lane, args)?;
-                            lane.complete();
-                            Ok(())
-                        });
-                        if let Err(error) = &result {
-                            report_lane_failure(mode, name, error, true);
-                        }
-                        result
-                    }),
-                )
-            })
-            .collect();
-        workers
-            .into_iter()
-            .filter_map(|(name, worker)| match worker.join() {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(format!("{name}: {error}")),
-                Err(_) => {
-                    report_lane_failure(ctx.mode, name, "worker panicked", true);
-                    Some(format!("{name}: worker panicked"))
-                }
-            })
-            .collect::<Vec<_>>()
-    });
+    eprintln!(
+        "release {} at {}; {} build jobs; logs in {}",
+        ctx.tag,
+        ctx.sha,
+        ctx.jobs,
+        ctx.out.join("logs").display()
+    );
+    let use_gunyah = !args.apk_only
+        && !args.no_gunyah
+        && (args.gunyah_host_dir.is_none() || args.gunyah_loaders || args.gunyah_guest_kit);
+    let lanes: Vec<_> = [
+        ("gunyah", use_gunyah),
+        ("runtime", !args.apk_only),
+        ("apk", !args.runtime_only),
+        ("kit", !args.no_kit),
+        ("tests", !args.skip_tests),
+    ]
+    .into_iter()
+    .filter_map(|(name, enabled)| enabled.then_some(name))
+    .collect();
+    let (sender, receiver) = mpsc::sync_channel::<Result<()>>(1);
+    let (mut sender, mut receiver) = (Some(sender), Some(receiver));
+    let mut errors = Vec::new();
+    for wave in lanes.chunks(ctx.jobs) {
+        let budget = Arc::new(Budget { total: ctx.jobs, active: Mutex::new(wave.to_vec()) });
+        let mut wave_errors = thread::scope(|scope| {
+            let workers: Vec<_> = wave
+                .iter()
+                .map(|&name| {
+                    let ctx = ctx.clone();
+                    let budget = budget.clone();
+                    let ready = if name == "gunyah" { sender.take() } else { None };
+                    let prerequisite = if name == "runtime" && use_gunyah { receiver.take() } else { None };
+                    (
+                        name,
+                        scope.spawn(move || {
+                            let mode = ctx.mode;
+                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let mut lane = Lane::new(ctx, name)?;
+                                lane.budget = Some(budget.clone());
+                                lane.phase("Starting");
+                                match name {
+                                    "gunyah" => runtime::prepare_gunyah(&mut lane, args),
+                                    "runtime" => runtime::run(&mut lane, args, prerequisite),
+                                    "apk" => apk::run(&mut lane, args),
+                                    "kit" => kit(&mut lane, args),
+                                    "tests" => apk::tests(&mut lane),
+                                    _ => unreachable!("unregistered release lane"),
+                                }?;
+                                lane.complete();
+                                Ok(())
+                            }))
+                            .unwrap_or_else(|_| Err("worker panicked".into()));
+                            budget.finish(name);
+                            if let Some(ready) = ready {
+                                let _ = ready.send(result.clone());
+                            }
+                            if let Err(error) = &result {
+                                report_lane_failure(mode, name, error, true);
+                            }
+                            result
+                        }),
+                    )
+                })
+                .collect();
+            workers
+                .into_iter()
+                .filter_map(|(name, worker)| match worker.join() {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(format!("{name}: {error}")),
+                    Err(_) => Some(format!("{name}: worker panicked")),
+                })
+                .collect::<Vec<_>>()
+        });
+        errors.append(&mut wave_errors);
+    }
     after_prerequisites(errors, &ctx.out, || {
         let mut lane = Lane::new(ctx.clone(), "release")?;
         match publish::finish(&mut lane, args) {
@@ -652,6 +740,7 @@ mod tests {
             sha: "test".into(),
             tag: "v0.1.97".into(),
             mode: Mode::Off,
+            jobs: 1,
             sdk: None,
             ndk: None,
             path: None,
@@ -706,6 +795,27 @@ mod tests {
             ["aarch64-unknown-none-softfloat"]
         );
         assert!(missing_gunyah_targets("aarch64-linux-android\naarch64-unknown-none-softfloat").is_empty());
+    }
+
+    #[test]
+    fn release_budget_balances_lanes_and_returns_cores_to_the_remaining_producer() {
+        let budget = Budget { total: 10, active: Mutex::new(vec!["gunyah", "runtime", "apk", "kit"]) };
+        assert_eq!(
+            [budget.share("gunyah"), budget.share("runtime"), budget.share("apk"), budget.share("kit")],
+            [3, 3, 2, 2]
+        );
+        budget.finish("apk");
+        budget.finish("kit");
+        assert_eq!(budget.share("runtime"), 5);
+        budget.finish("gunyah");
+        assert_eq!(budget.share("runtime"), 10);
+    }
+
+    #[test]
+    fn jobs_flag_accepts_a_positive_worker_limit() {
+        let args = Cli::try_parse_from(["release", "0.1.97", "--jobs", "8"]).unwrap().release;
+        assert_eq!(release_jobs(&args).unwrap(), 8);
+        assert!(Cli::try_parse_from(["release", "0.1.97", "--jobs", "0"]).is_err());
     }
 
     #[test]

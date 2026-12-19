@@ -165,15 +165,7 @@ pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
     }
 
     lane.phase("Assemble signed APK");
-    let workers = if oneios_common::job::jobs_given() {
-        oneios_common::job::jobs()
-    } else {
-        env::var("JOBS")
-            .ok()
-            .and_then(|n| n.parse().ok())
-            .filter(|n: &usize| *n > 0)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
-    };
+    let workers = lane.jobs();
     let mut gradle = lane.exec("./gradlew", &["--no-daemon"]);
     gradle
         .current_dir(lane.ctx.root.join("app/app-android"))

@@ -2286,7 +2286,11 @@ not skip the package checks. The stricter local SAPD preflight rejects incomplet
 [the SAPD build notes](sapd.md) for which files are checked.
 
 `oneios-tool release VERSION --skip-tests [--build-only]` builds the release on the build machine and runs
-package and signing checks. The APK, runtime, and SAPD kit lanes run concurrently and reuse the host CLI.
+package and signing checks. The APK, runtime preparation, SAPD kit, and Gunyah build lanes run concurrently
+and reuse the host CLI. Packaging waits for Gunyah where required and does not run if its build fails.
+Release defaults to the available CPU count; use `--jobs N` to limit build workers. Concurrent lanes split
+the budget, and newly-started commands reuse the capacity of finished lanes. A running command keeps the
+budget it started with. Gunyah's crosvm, EDK2, and host modules build in separate work directories.
 A foreground terminal shows a live summary and one row per lane. The rows shorten to the terminal width, so a
 portrait SSH session can show the current stage, known percent, elapsed time, and failures without wrapping.
 Failures show a short reason and block release finalization; independent lanes can finish.
@@ -2306,6 +2310,9 @@ rustup toolchain install 1.85.1 --profile minimal --target aarch64-linux-android
 
 Release preflight checks these targets before starting any build lanes. It does not install them automatically.
 An APK-only release, an explicit prebuilt Gunyah host, or a release without Gunyah does not require this preflight.
+
+The firmware build parallelizes submodule fetches and BaseTools within its job budget. See [Gunyah build
+logs](gunyah.md#the-build-in-order) if a checkout is slow or interrupted.
 
 The release runtime supplies the Gunyah host files. `oneios-tool build all --profile 24A446 --with-gunyah-guest-kit`
 also builds the native template and EFI loaders for [on-phone guest setup](gunyah.md#on-phone-setup-with-the-guest-kit).

@@ -354,6 +354,11 @@ haptics, sensors and the hardware video codecs with no Android HAL, about 7.1 to
 | crosvm, edk2, host modules, hugepage module | patches in `runtime/gunyah/patches/`, shims in `runtime/gunyah/shim/` | `oneios-tool build gunyah host` |
 | UniXNU.efi, DarwinBoot.efi, verified root, ADT, trust cache, boot disk | `out/gunyah/` | `oneios-tool build gunyah loaders policies adt disk` |
 
+Firmware submodule fetches use the build job budget (`--jobs` or `JOBS`), and retries check out missing nested submodules
+instead of assuming the existing EDK2 directory is complete. The dashboard shows clone and checkout stages; Git output
+is recorded as `out/gunyah/logs/edk2-gunyah-submodules.log` or `out/gunyah/logs/Mu_Basecore-submodules.log`.
+EDK2 BaseTools and the firmware compile also use that build job budget.
+
 `oneios-tool build gunyah` fetches each pinned project into `out/gunyah/src` at its commit and applies the patches. The
 pins are Rust constants in `tools/oneios-tool/crates/oneios-tool/src/build_gunyah/mod.rs`. The host modules build in the
 pinned Android DDK container, so the host needs Docker for `host-mods` and `hugepage`. crosvm needs the Android NDK

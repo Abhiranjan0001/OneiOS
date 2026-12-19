@@ -427,7 +427,11 @@ fn workers() -> usize {
     if job::jobs_given() {
         job::jobs()
     } else {
-        std::thread::available_parallelism().map_or(1, usize::from)
+        std::env::var("JOBS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
     }
 }
 
@@ -450,6 +454,56 @@ fn execute(ctx: &Ctx, component: Component) -> Result<()> {
         Component::Disk => firmware::disk(ctx),
         Component::Stage => stage::push(ctx),
     }
+}
+
+/// Only these groups are known to have disjoint source, build, and output
+/// directories. Each child also has its own build-progress state.
+fn build_independent(ctx: &Ctx, names: &[&str]) -> Result<()> {
+    let tool = env::current_exe().map_err(|e| format!("locate oneios-tool: {e}"))?;
+    use crate::build_progress::Mode;
+    let progress = match crate::build_progress::mode() {
+        Mode::Json => "json",
+        Mode::Off => "off",
+        Mode::Text | Mode::Bars => "text",
+    };
+    for wave in names.chunks(ctx.jobs) {
+        let results = std::thread::scope(|scope| {
+            wave.iter()
+                .enumerate()
+                .map(|(i, &name)| {
+                    let tool = &tool;
+                    scope.spawn(move || {
+                        let jobs = (ctx.jobs / wave.len() + usize::from(i < ctx.jobs % wave.len())).to_string();
+                        let mut command = Command::new(tool);
+                        command
+                            .current_dir(&ctx.root)
+                            .args(["build", "--progress", progress, "gunyah", name, "--build", &ctx.build])
+                            .arg("--images")
+                            .arg(&ctx.images)
+                            .arg("--kernel-kc")
+                            .arg(&ctx.kernel_kc)
+                            .arg("--addon")
+                            .arg(&ctx.addon)
+                            .env("ONEIOS_GUNYAH_OUT", &ctx.out)
+                            .env("JOBS", &jobs)
+                            .env("CARGO_BUILD_JOBS", &jobs)
+                            .env("RAYON_NUM_THREADS", &jobs);
+                        if ctx.force {
+                            command.arg("--force");
+                        }
+                        checked(&mut command, &format!("Gunyah {name}"))
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|worker| worker.join().unwrap_or_else(|_| Err("Gunyah build worker panicked".into())))
+                .collect::<Vec<_>>()
+        });
+        for result in results {
+            result?;
+        }
+    }
+    Ok(())
 }
 
 pub fn run(root: &Path, args: &[String]) -> i32 {
@@ -530,6 +584,15 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         force,
         jobs: workers(),
     };
+    if ctx.jobs > 1 && args.first().is_some_and(|arg| arg == "host") && chosen == components("host").unwrap() {
+        return match build_independent(&ctx, &["crosvm", "edk2", "host-mods", "hugepage"]) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("build gunyah: {error}");
+                1
+            }
+        };
+    }
     for component in chosen {
         if let Err(error) = execute(&ctx, component) {
             eprintln!("build gunyah: {error}");

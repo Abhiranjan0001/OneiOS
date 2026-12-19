@@ -29,7 +29,7 @@ B=/tmp/build; mkdir -p "$B"
 cp "/src/${SRCFILE}" "$B/${MOD}.c"
 cp /src/*.h "$B/" 2>/dev/null || true
 printf "obj-m += %s.o\n" "$MOD" > "$B/Makefile"
-make -C "$K" -j"$(nproc)" M="$B" ARCH=arm64 LLVM=1 LLVM_IAS=1 modules
+make -C "$K" -j"$JOBS" M="$B" ARCH=arm64 LLVM=1 LLVM_IAS=1 modules
 llvm-strip -d "$B/${MOD}.ko"
 cp "$B/${MOD}.ko" "/out/${MOD}.ko""#;
 
@@ -65,7 +65,9 @@ pub(crate) fn host_mods(ctx: &Ctx) -> Result<()> {
         job::step(&format!("{module}.ko ({DDK_KMI} DDK)"));
         crate::build_ikernel::logged(
             docker()
-                .args(["run", "--rm", "-v"])
+                .args(["run", "--rm", "--cpus"])
+                .arg(ctx.jobs.to_string())
+                .args(["-e", &format!("JOBS={}", ctx.jobs), "-v"])
                 .arg(volume(&src.join(dir), "/src", true))
                 .arg("-v")
                 .arg(volume(&out, "/out", false))
@@ -118,7 +120,9 @@ pub(crate) fn hugepage(ctx: &Ctx) -> Result<()> {
     job::step(&format!("gh_hugepage_reserve.ko ({DDK_KMI} DDK)"));
     crate::build_ikernel::logged(
         docker()
-            .args(["run", "--rm", "-v"])
+            .args(["run", "--rm", "--cpus"])
+            .arg(ctx.jobs.to_string())
+            .arg("-v")
             .arg(volume(&src, "/src", true))
             .arg("-v")
             .arg(volume(&ko_dir, "/out_gh_hugepage_reserve", false))
