@@ -12,7 +12,7 @@ use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use crate::native_adreno::{
-    ABI_VERSION, AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, DEVICE_CLIENT_IOVA, Ib,
+    AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, Ib, ABI_VERSION, DEVICE_CLIENT_IOVA,
     PARAMS_STATUS_PAGE, PARAMS_SUBMIT_MANIFEST_FLEX,
 };
 use crate::native_adreno_backend::{BackendStatus, KgslBackend};
@@ -214,7 +214,11 @@ fn pack_command_objects(ibs: &[Ib]) -> Vec<KgslCommandObject> {
 fn kgsl_ioctl<T>(fd: &OwnedFd, req: u32, arg: &mut T) -> io::Result<()> {
     // SAFETY: Caller passes a matching KGSL UAPI struct pointer for `req`.
     let rc = unsafe { libc::ioctl(fd.as_raw_fd(), req as _, arg as *mut T) };
-    if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn get_property<T: Default>(fd: &OwnedFd, kind: u32) -> io::Result<T> {
@@ -339,6 +343,53 @@ impl RealKgslBackend {
     }
 }
 
+/// Receive a datagram/packet together with an optional `SCM_RIGHTS` fd (closing any extra fds).
+pub fn recv_fd_msg(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
+    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+    // Room for up to 4 fds in ancillary data so extras can be safely closed.
+    let mut cmsg_buf = [0u64; 16];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+    msg.msg_controllen = size_of::<[u64; 16]>() as _;
+    // SAFETY: Valid socket fd, iovec, and zeroed control buffer.
+    let n = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut received: Option<OwnedFd> = None;
+    // SAFETY: Walking kernel-populated ancillary control messages inside `cmsg_buf`.
+    unsafe {
+        let mut c = libc::CMSG_FIRSTHDR(&msg);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                let hdr_len = libc::CMSG_LEN(0) as usize;
+                let data_len = ((*c).cmsg_len as usize).saturating_sub(hdr_len);
+                let data = libc::CMSG_DATA(c);
+                let count = data_len / size_of::<RawFd>();
+                for i in 0..count {
+                    let mut fd: RawFd = -1;
+                    std::ptr::copy_nonoverlapping(
+                        data.add(i * size_of::<RawFd>()),
+                        (&mut fd as *mut RawFd).cast(),
+                        size_of::<RawFd>(),
+                    );
+                    if fd >= 0 {
+                        if received.is_none() {
+                            received = Some(OwnedFd::from_raw_fd(fd));
+                        } else {
+                            libc::close(fd);
+                        }
+                    }
+                }
+            }
+            c = libc::CMSG_NXTHDR(&msg, c);
+        }
+    }
+    Ok((n as usize, received))
+}
+
 impl KgslBackend for RealKgslBackend {
     fn device_info(&self) -> AbiDeviceInfo {
         self.info
@@ -370,6 +421,11 @@ impl KgslBackend for RealKgslBackend {
             io::ErrorKind::Unsupported,
             "host BO import requires dma-buf fd passing via KGSL_GPUOBJ_IMPORT",
         ))
+    }
+
+    fn import_dmabuf_fd(&mut self, fd: RawFd, req: AbiBoImport) -> io::Result<(u64, u64)> {
+        let _ = req;
+        RealKgslBackend::import_dmabuf_fd(self, fd, true)
     }
 
     fn map_bo(&mut self, backend_handle: u64, req: AbiBoMap) -> io::Result<u64> {
@@ -461,15 +517,9 @@ impl KgslBackend for RealKgslBackend {
     }
 
     fn wait_fence(&mut self, fence: u64, timeout_ns: u64) -> io::Result<bool> {
-        let &(context_id, timestamp) = self
-            .fences
-            .get(&fence)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown fence"))?;
-        let mut wait = KgslDeviceWaittimestampCtxtid {
-            context_id,
-            timestamp,
-            timeout: timeout_ns_to_ms(timeout_ns),
-        };
+        let &(context_id, timestamp) =
+            self.fences.get(&fence).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown fence"))?;
+        let mut wait = KgslDeviceWaittimestampCtxtid { context_id, timestamp, timeout: timeout_ns_to_ms(timeout_ns) };
         match kgsl_ioctl(&self.fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &mut wait) {
             Ok(()) => {
                 self.fences.remove(&fence);
@@ -557,5 +607,53 @@ mod tests {
         assert_eq!(IOCTL_KGSL_GPUOBJ_INFO & 0xff, 0x47);
         assert_eq!((IOCTL_KGSL_GPUOBJ_FREE >> 30) & 3, 1);
         assert_eq!(IOCTL_KGSL_GPUOBJ_FREE & 0xff, 0x46);
+    }
+
+    #[test]
+    fn recv_fd_msg_receives_payload_and_scm_rights_fd() {
+        let mut socks = [-1 as RawFd; 2];
+        // SAFETY: Valid 2-element fd array.
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, socks.as_mut_ptr()) }, 0);
+        // SAFETY: Fresh fds owned by this test.
+        let (tx, rx) = unsafe { (OwnedFd::from_raw_fd(socks[0]), OwnedFd::from_raw_fd(socks[1])) };
+
+        let mut pipe_fds = [-1 as RawFd; 2];
+        // SAFETY: Valid 2-element fd array.
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        // SAFETY: Fresh fds owned by this test.
+        let (p_read, p_write) = unsafe { (OwnedFd::from_raw_fd(pipe_fds[0]), OwnedFd::from_raw_fd(pipe_fds[1])) };
+
+        let payload = b"dmabuf";
+        let mut iov = libc::iovec { iov_base: payload.as_ptr() as *mut _, iov_len: payload.len() };
+        let mut cmsg_buf = [0u64; 8];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        // SAFETY: Valid control buffer length calculation for one RawFd.
+        msg.msg_controllen = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) } as _;
+        // SAFETY: Control buffer is large enough and properly aligned (`[u64; 8]`).
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as _;
+            let wfd = p_write.as_raw_fd();
+            std::ptr::copy_nonoverlapping(&wfd as *const RawFd as *const u8, libc::CMSG_DATA(cmsg), size_of::<RawFd>());
+            assert_eq!(libc::sendmsg(tx.as_raw_fd(), &msg, 0), payload.len() as isize);
+        }
+
+        let mut buf = [0u8; 16];
+        let (n, got_fd) = recv_fd_msg(rx.as_raw_fd(), &mut buf).unwrap();
+        assert_eq!(&buf[..n], payload);
+        let dup_write = got_fd.expect("expected SCM_RIGHTS fd");
+        let ping = b"ok";
+        // SAFETY: Valid owned pipe fds and slice buffers.
+        unsafe {
+            assert_eq!(libc::write(dup_write.as_raw_fd(), ping.as_ptr().cast(), ping.len()), 2);
+            let mut out = [0u8; 2];
+            assert_eq!(libc::read(p_read.as_raw_fd(), out.as_mut_ptr().cast(), out.len()), 2);
+            assert_eq!(&out, ping);
+        }
     }
 }

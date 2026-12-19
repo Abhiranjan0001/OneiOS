@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::os::fd::RawFd;
 
 use crate::native_adreno::{
     self, AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, AbiWaitFence, Access, Ib, ScopedImport,
@@ -30,6 +31,10 @@ pub trait KgslBackend {
     fn params(&self) -> AbiParams;
     fn alloc_bo(&mut self, req: AbiBoAlloc) -> io::Result<u64>;
     fn import_bo(&mut self, req: AbiBoImport) -> io::Result<u64>;
+    /// Import an Android `dma-buf` fd received over `SCM_RIGHTS`, returning `(backend_handle, gpuaddr)`.
+    fn import_dmabuf_fd(&mut self, _fd: RawFd, _req: AbiBoImport) -> io::Result<(u64, u64)> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "dma-buf fd import not supported by backend"))
+    }
     fn map_bo(&mut self, backend_handle: u64, req: AbiBoMap) -> io::Result<u64>;
     fn free_bo(&mut self, backend_handle: u64) -> io::Result<()>;
     fn create_queue(&mut self) -> io::Result<u64>;
@@ -147,6 +152,24 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
         }
         let backend_handle = self.backend.import_bo(req)?;
         Ok(self.insert_bo(backend_handle, req.bytes, true))
+    }
+
+    pub fn bo_import_fd(&mut self, fd: RawFd, req: AbiBoImport) -> io::Result<(u64, u64)> {
+        let max_bytes = self.backend.params().max_bo_bytes;
+        if fd < 0 {
+            return Err(invalid("invalid dma-buf fd"));
+        }
+        if req.bytes == 0 || req.bytes & (PAGE_BYTES - 1) != 0 || req.bytes > max_bytes {
+            return Err(invalid("invalid BO import size"));
+        }
+        let (backend_handle, gpuaddr) = self.backend.import_dmabuf_fd(fd, req)?;
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.bos.insert(
+            handle,
+            BoEntry { backend_handle, bytes: req.bytes, mapped_iova: Some(gpuaddr), is_import: true, last_fence: 0 },
+        );
+        Ok((handle, gpuaddr))
     }
 
     fn insert_bo(&mut self, backend_handle: u64, bytes: u64, is_import: bool) -> u64 {
@@ -371,6 +394,12 @@ mod tests {
             Ok(h)
         }
 
+        fn import_dmabuf_fd(&mut self, _fd: RawFd, _req: AbiBoImport) -> io::Result<(u64, u64)> {
+            let h = self.next_bo;
+            self.next_bo += 1;
+            Ok((h, 0x1_0002_0000))
+        }
+
         fn map_bo(&mut self, _backend_handle: u64, req: AbiBoMap) -> io::Result<u64> {
             Ok(req.iova)
         }
@@ -533,5 +562,19 @@ mod tests {
         // Double free rejected
         s.bo_free(bo).unwrap();
         assert!(s.bo_free(bo).is_err());
+    }
+
+    #[test]
+    fn bo_import_fd_validates_and_records_mapping() {
+        let mut s = NativeAdrenoSession::new(MockKgsl::default(), 9);
+        assert!(s.bo_import_fd(-1, AbiBoImport { address: 0, bytes: 4096 }).is_err());
+        assert!(s.bo_import_fd(3, AbiBoImport { address: 0, bytes: 0 }).is_err());
+        assert!(s.bo_import_fd(3, AbiBoImport { address: 0, bytes: 5000 }).is_err());
+        assert!(s.bo_import_fd(3, AbiBoImport { address: 0, bytes: 512 << 20 }).is_err());
+
+        let (handle, gpuaddr) = s.bo_import_fd(3, AbiBoImport { address: 0, bytes: 8192 }).unwrap();
+        assert_eq!(gpuaddr, 0x1_0002_0000);
+        s.bo_free(handle).unwrap();
+        assert_eq!(s.backend().freed, vec![100]);
     }
 }
