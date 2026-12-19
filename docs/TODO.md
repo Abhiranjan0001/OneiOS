@@ -6,7 +6,7 @@ short: an item here has a one-line what and why, and points at the file or doc t
 
 ## After 0.1.99: open work (2026-12-19)
 
-Nothing new in 0.1.99 was booted on a phone. Release notes: [releases.md](releases.md).
+The owner ran 0.1.99 on the S24 Ultra on 2026-12-19: the microphone, share sheet and AirDrop still fail. Release notes: [releases.md](releases.md).
 
 ### Galaxy S23 stuck on the Apple logo with iKernel ([#414](https://github.com/akshaynexus/OneiOS/issues/414))
 
@@ -38,8 +38,15 @@ proven. A review of the `v0.1.96..v0.1.97` changes in `runtime/ikernel`, the iKe
   log has no stack. The next runtime logs it: share from Photos, wait for the app to close, and read the lines after
   `hangs, iOS's watchdog ends it` ([native-runtime.md](native-runtime.md), "An app that iOS's watchdog ends"). Fix what
   the main thread waits for.
-- [ ] Boot the microphone fix (`2bcd9dc1`): Voice Memos, dictation and Siri. Proof lines: `ikernel: mic: audiomxd: pcm
-  opened` and `DigitalMic: published`.
+- [ ] The microphone still does not record on 0.1.99 (the owner's S24 Ultra, 2026-12-19). Voice Memos starts and stops
+  at once. Siri now stays open but hears nothing, so `2bcd9dc1` did not fix it. The same driver without our volume
+  control records in Voice Memos on this iOS build upstream
+  ([iDroid #609](https://github.com/tiann/iDroid/pull/609)), so the missing control was not the cause. Read a 0.1.99 log
+  of one Voice Memos try, in this order:
+  - no `ikernel: mic: audiomxd: pcm opened`: iOS has no input; look at the FIFOs and the installed driver.
+  - `opened` but no `ikernel: mic: iOS started recording`: iOS refuses the route; read audiomxd and VoiceMemos with
+    `oneios-tool phone pull-log`.
+  - both lines: the capture helper; read `oneios-audio: microphone:` and its `mic PCM peak`.
 
 ### OneOS app ([a6e537ed](https://github.com/akshaynexus/OneOS/commit/a6e537ed))
 

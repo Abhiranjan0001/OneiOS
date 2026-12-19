@@ -3924,7 +3924,11 @@ back; after it, `recording ended ... iOS cycle N frames` with `read away` small 
 gets no sound while system_server is stopped (takeover), its `mic PCM peak` line says so ([U] the record app-op for
 uid 0, section 6 "Missing, unknown").
 
-### iKernel: the microphone is there but iOS never records (fix-ikernel-mic-route, 2026-12-19; host-tested, not booted)
+### iKernel: the microphone is there but iOS never records (fix-ikernel-mic-route, 2026-12-19; booted, not fixed)
+
+**Phone result (S24 Ultra, runtime 0.1.99, 2026-12-19, reported by the owner, no log yet):** not fixed. Voice Memos
+still starts and stops at once. Siri no longer exits, but hears nothing. Cause 1 below was an inference and is not the
+cause: the same driver without the volume control records in Voice Memos on 24B156 upstream (iDroid #609).
 
 **The fault** (S24 Ultra, runtime 0.1.97, [#415](https://github.com/akshaynexus/OneiOS/issues/415)): the session has
 `ikernel: mic: on: ...` and Siri opens, but there is no `ikernel: mic: iOS started recording` line. iOS never ran the
