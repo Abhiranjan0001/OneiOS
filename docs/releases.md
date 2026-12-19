@@ -1,5 +1,35 @@
 # Releases
 
+## v0.1.100
+
+**Update both the OneOS APK and the OneiOS 0.1.100 runtime.** Host-tested only: nothing new here was booted on a phone.
+
+### iOS on iKernel
+
+- **Microphone, Voice Memos and Siri: second fix.** 0.1.99 did not fix recording on the Galaxy S24 Ultra. Before it records, iOS writes its list of microphone sources to the audio driver and waits for the change. Our driver refused that list. It now has the sources of an iPhone's microphone, takes any list and reports the change. That this is the cause is inferred from iOS's own audio plug-in, so please try Voice Memos and send a report if it still stops. ([1c948918](https://github.com/akshaynexus/OneiOS/commit/1c948918), [#415](https://github.com/akshaynexus/OneiOS/issues/415))
+- **Apps that hang.** When iOS ends an app that stopped answering, the log now says why and where it hung. This is for the share sheet on the Galaxy S24 Ultra, which is not fixed. ([94f47386](https://github.com/akshaynexus/OneiOS/commit/94f47386))
+
+### Galaxy Z Fold5 ([#416](https://github.com/akshaynexus/OneiOS/issues/416))
+
+- **Sound.** When the phone's fast audio path does not start, sound plays through the normal one. ([8012a504](https://github.com/akshaynexus/OneiOS/commit/8012a504))
+- **Rear camera.** It no longer asks for RAW photos, the step where it appears to hang. On any phone, a camera start with RAW that hangs turns RAW off for that session. ([4f1f61e2](https://github.com/akshaynexus/OneiOS/commit/4f1f61e2), [e46aa59d](https://github.com/akshaynexus/OneiOS/commit/e46aa59d))
+- **Flashlight.** It uses the camera helper first, as on the Galaxy S24 Ultra. ([7cc60326](https://github.com/akshaynexus/OneiOS/commit/7cc60326))
+
+### Gunyah guest setup
+
+- **Setup no longer ends with "root did not answer in time".** It downloads several gigabytes and said nothing while it did, so OneOS stopped it. It now shows the share done and the time left. ([798249a5](https://github.com/akshaynexus/OneiOS/commit/798249a5))
+- **Trying again works.** Setup refused a folder that already had a Gunyah guest in it. A complete guest is now taken as ready, and an incomplete one is finished. Your iOS data disk is kept. ([798249a5](https://github.com/akshaynexus/OneiOS/commit/798249a5))
+- **Clearer message.** A step that stops responding is no longer shown as missing root access. ([721bd323](https://github.com/akshaynexus/OneOS/commit/721bd323))
+
+### Galaxy S23 on Hosted XNU
+
+- **Heat limits** now match the Galaxy S24 Ultra's, from [julfy-0](https://github.com/julfy-0)'s [#402](https://github.com/akshaynexus/OneiOS/pull/402). The return to One UI at a 55 C battery and its 60% limit are unchanged. ([96dcc7df](https://github.com/akshaynexus/OneiOS/commit/96dcc7df))
+
+### Known issues
+
+- Receiving AirDrop and the share sheet on the Galaxy S24 Ultra ([#415](https://github.com/akshaynexus/OneiOS/issues/415)).
+- A Galaxy S23 can still stop at the Apple logo with iKernel. Use the 0.1.96 runtime there and send a report ([#414](https://github.com/akshaynexus/OneiOS/issues/414)).
+
 ## v0.1.99
 
 **Update both the OneOS APK and the OneiOS 0.1.99 runtime.** Host-tested only: nothing new here was booted on a phone.

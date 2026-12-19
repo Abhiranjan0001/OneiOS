@@ -4,9 +4,10 @@ Work that is known and wanted but not on the critical path to a first phone boot
 blockers live in the board, [agents.md](agents.md), and the status in [../README.md](../README.md). Keep this list
 short: an item here has a one-line what and why, and points at the file or doc that describes it.
 
-## After 0.1.99: open work (2026-12-19)
+## After 0.1.100: open work (2026-12-19)
 
-The owner ran 0.1.99 on the S24 Ultra on 2026-12-19: the microphone, share sheet and AirDrop still fail. Release notes: [releases.md](releases.md).
+The owner ran 0.1.99 on the S24 Ultra on 2026-12-19: the microphone, share sheet and AirDrop still fail. 0.1.100 has a second
+microphone fix. Release notes: [releases.md](releases.md).
 
 ### Galaxy S23 stuck on the Apple logo with iKernel ([#414](https://github.com/akshaynexus/OneiOS/issues/414))
 
@@ -71,6 +72,8 @@ proven. A review of the `v0.1.96..v0.1.97` changes in `runtime/ikernel`, the iKe
 
 ### Gunyah
 
+- [ ] Run **Prepare Gunyah guest** on a phone with 0.1.100: the step must show its percentage, and a retry over the
+  existing `/data/local/tmp/oneos-ios` must end with "ready" and keep `data.img` (host-tested only).
 - [ ] Its guest is iOS 27.0.1 (24A446) only, because the native XNU seed is prelinked with that build's kexts. 27.2.1
   (24B156) needs a new seed and a phone boot. 27.3 (24C69) has no pairing files yet ([gunyah.md](gunyah.md)).
 
