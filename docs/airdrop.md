@@ -92,6 +92,30 @@ these channels. The scheduler still visits the station's channel, and the
 existing fallback to the station channel remains when a same-band start is
 refused.
 
+### The radio was always 50 ms late
+
+AWDL changes channel in fixed slots of 65.5 ms. The bridge asked Wonder for each change when the slot began, as a
+schedule with one entry. Wonder 1.6 starts a schedule at the radio's clock plus the driver's
+`maximum_channel_switch_time_us`, and Qualcomm's driver reports 50000
+([Wonder](https://android.googlesource.com/kernel/common-modules/wonder/+/refs/heads/android14-6.1/nl80211_ven_cmd.c),
+[`wlan_hdd_wondertap.c`](https://github.com/LineageOS/android_kernel_qcom_sm8850-modules/blob/lineage-24.0/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c)).
+So the radio sat on the previous channel for most of every slot. We sent on the wrong channel and heard almost nothing.
+The S24 Ultra in report #415 heard 3 frames in 60 s and sent 1586, with no error. Those two sources are public
+relatives of the phone's own driver, not its exact source.
+
+The bridge now gives the firmware the whole sequence of 16 slots, with the radio time at which the next slot begins
+(`follow_sequence` in `runtime/bridges/wifi/awdl.rs`). Google's own test tool builds its request the same way. The
+firmware then changes channel by itself. A new request goes out only when the sequence changes, when its phase moves by
+more than 3 ms, and every 30 s for clock drift. Slots without AWDL are marked as the station's. When Wi-Fi is on an AWDL
+channel itself, slots 4 to 7 and 12 to 15 are also the station's, so Wi-Fi keeps half of the air time.
+
+A radio without schedules or without a readable clock is tuned slot by slot as before. So is a session whose request
+fails; it logs `the radio is tuned slot by slot`. Wonder's handler drops the driver's own result, so a refusal by the
+firmware shows only as an `rx act` count that stays near zero.
+
+Host-tested only. It needs a new `xnuhost` and no image or settings change. On a phone, look for
+`awdl: the radio follows the whole sequence: N of 16 slots AWDL`, then a growing `rx act` in the `awdl: 60 s` line.
+
 ## AirPlay discovery
 
 Boot 35 recorded Wi-Fi scans and the `wifip2pd` query. Boot 36 on 2026-12-14

@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use onebridges::proto::wire::Wire;
-use onebridges::wifi::awdl::{awdl_data_token, tx_outcome, AwdlSession};
+use onebridges::wifi::awdl::{awdl_data_token, tx_outcome, AwdlSession, SEQ_SLOTS};
 use onebridges::wifi::proto::{OwAwdlEnable, OwAwdlRx, OwAwdlTx, OW_AWDL_RX, OW_AWDL_RX_HAS_TSF};
 use onebridges::wifi::wlan::PhoneWonder;
 use onebridges::wifi::wonder::freq_ok;
@@ -223,6 +223,15 @@ unsafe extern "C" fn native_awdl_tune(ctx: *mut Radio, freq: u16, dwell_us: u32)
     if freq_ok(u32::from(freq)) && freq != radio.wonder.active_freq() {
         let _ = radio.wonder.set_channel_with_dwell(freq, dwell_us);
     }
+}
+
+/// Hand the radio the whole channel sequence. 0: it has no channel schedules and is tuned slot by slot.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn native_awdl_follow(ctx: *mut Radio, slots: *const [u16; SEQ_SLOTS], into_us: u64) -> i32 {
+    // SAFETY: The worker calls the timer with no outstanding borrows of its boxed radio, and slots is the
+    // timer's own initialized array.
+    let (radio, slots) = unsafe { (&mut *ctx, &*slots) };
+    i32::from(radio.wonder.follow_sequence(slots, into_us, radio.infra))
 }
 
 #[unsafe(no_mangle)]

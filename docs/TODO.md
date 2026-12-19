@@ -30,11 +30,12 @@ proven. A review of the `v0.1.96..v0.1.97` changes in `runtime/ikernel`, the iKe
 
 ### Galaxy S24 Ultra ([#415](https://github.com/akshaynexus/OneiOS/issues/415))
 
-- [ ] AirDrop receives nothing: the Wonder radio hears almost no frames ([airdrop.md](airdrop.md)). In the report
-  (0.1.97, station on 5220 MHz) it heard 3 frames in 60 s while it sent 1586. One peer was `reachable` at -18 dBm, then
-  lost after 22 s, and the next two sessions heard none. The slot schedule in the log is the intended one, so check on
-  the phone whether the radio follows `SET_CHANNEL_SCHEDULE_REQ`: compare `oneios-tool phone wifi wonder --freq 5745`
-  with the session's `awdl: 60 s` line beside the same iPhone.
+- [ ] Boot the AirDrop fix ([airdrop.md](airdrop.md), "The radio was always 50 ms late"). The owner's 0.1.97 log (station on
+  5220 MHz) heard 3 frames in 60 s while it sent 1586: each channel change was asked for at the start of a 65 ms slot and
+  the driver starts it 50 ms later. Proof: `awdl: the radio follows the whole sequence`, `rx act` in the `awdl: 60 s`
+  line growing beside an iPhone, then a file in each direction. Compare Wi-Fi speed while the share sheet is open.
+- [ ] Hosted XNU still asks for one channel per slot (`OW_AWDL_CHANNEL`), so it has the same delay. Send it the sequence
+  once the iKernel path is proven on a phone.
 - [ ] The share sheet hangs and iOS's watchdog ends Photos (twice in the report, 0.1.97). The cause is not known: that
   log has no stack. The next runtime logs it: share from Photos, wait for the app to close, and read the lines after
   `hangs, iOS's watchdog ends it` ([native-runtime.md](native-runtime.md), "An app that iOS's watchdog ends"). Fix what
