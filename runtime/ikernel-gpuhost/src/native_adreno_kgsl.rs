@@ -415,11 +415,87 @@ fn probe_svm_bound(fd: &OwnedFd, hint: usize) -> io::Result<(u64, u64)> {
     res
 }
 
+fn svm_addr_pins(fd: &OwnedFd, addr: u64) -> bool {
+    let mut alloc = KgslGpumemAllocId {
+        id: 0,
+        flags: KGSL_MEMFLAGS_USE_CPU_MAP | KGSL_CACHEMODE_WRITECOMBINE,
+        size: 4096,
+        mmapsize: 0,
+        gpuaddr: 0,
+        pad: [0; 2],
+    };
+    if kgsl_ioctl(fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, &mut alloc).is_err() {
+        return false;
+    }
+    let off = (i64::from(alloc.id)) << 12;
+    // SAFETY: Valid KGSL fd and freshly allocated BO offset pinned with MAP_FIXED_NOREPLACE.
+    let p = unsafe {
+        libc::mmap(
+            addr as *mut c_void,
+            alloc.mmapsize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | MAP_FIXED_NOREPLACE,
+            fd.as_raw_fd(),
+            off,
+        )
+    };
+    let pinned = if p == libc::MAP_FAILED {
+        false
+    } else {
+        let ok = p as u64 == addr;
+        // SAFETY: Unmapping the temporary probe mapping created above.
+        unsafe { libc::munmap(p, alloc.mmapsize) };
+        ok
+    };
+    let mut free = KgslGpumemFreeId { id: alloc.id, pad: 0 };
+    let _ = kgsl_ioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &mut free);
+    pinned
+}
+
+/// Walk down from `hi` in doubling steps for SM8550 kernels where `mmap(0x1000)` returns the top page.
+fn find_svm_low_from_top(fd: &OwnedFd, hi: u64) -> Option<u64> {
+    const PAGE: u64 = 4096;
+    let mut good = hi.checked_sub(PAGE)?;
+    if !svm_addr_pins(fd, good) {
+        return None;
+    }
+    let mut step = PAGE;
+    let mut bad = loop {
+        step = step.saturating_mul(2);
+        if step >= hi {
+            break 0;
+        }
+        let addr = hi - step;
+        if svm_addr_pins(fd, addr) {
+            good = addr;
+        } else {
+            break addr;
+        }
+    };
+    while good - bad > PAGE {
+        let mid = bad + (((good - bad) / 2) & !(PAGE - 1));
+        if mid <= bad || mid >= good {
+            break;
+        }
+        if svm_addr_pins(fd, mid) {
+            good = mid;
+        } else {
+            bad = mid;
+        }
+    }
+    Some(good)
+}
+
 fn probe_svm_range(fd: &OwnedFd) -> io::Result<(u64, u64)> {
     // Use a fresh KGSL BO for each bound: KGSL rejects re-mapping a USE_CPU_MAP BO after munmap.
-    let (lo, _) = probe_svm_bound(fd, 0x1000)?;
+    let (lo_hint, _) = probe_svm_bound(fd, 0x1000)?;
     let (hi, hi_len) = probe_svm_bound(fd, 0x7f_0000_0000)?;
     let hi_end = hi.checked_add(hi_len).ok_or_else(|| io::Error::other("SVM high overflow"))?;
+    let lo = if lo_hint.saturating_add(hi_len) >= hi_end {
+        find_svm_low_from_top(fd, hi_end).unwrap_or(lo_hint)
+    } else {
+        lo_hint
+    };
     if hi_end <= lo {
         return Err(io::Error::other("invalid probed SVM range"));
     }
