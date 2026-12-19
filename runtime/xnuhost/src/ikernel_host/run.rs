@@ -572,10 +572,10 @@ fn run_children(
     signals: &std::os::fd::OwnedFd,
     panel: Panel,
     turn: u32,
-    bridge: &Bridge,
+    bridge: &Arc<Bridge>,
     sapd: bool,
 ) -> i32 {
-    let b = bridge.clone();
+    let b = Arc::clone(bridge);
     let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |e| b.on_event(e));
     let s = &config.ikernel;
     let env = env();
