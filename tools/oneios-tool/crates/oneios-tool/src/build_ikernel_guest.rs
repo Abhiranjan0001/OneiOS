@@ -2345,7 +2345,32 @@ static void mic_gain(int16_t* pcm, size_t samples) {
 }
 "#;
 
-/// Gives `DigitalMic` the input volume control and the settable data source that iOS's recording route needs, and says
+/// `DigitalMic`'s data sources. C of its own, as above. `gLock` guards the selection.
+const MIC_SOURCES_C: &str = r#"
+// OneiOS: DigitalMic's data sources, the four of an iPhone's built-in microphone. Before it records, VirtualAudio
+// writes the sources its route wants ('ssrc' on 'inpt': a list, not one ID), waits for the change, and gives up the
+// route on an error. All of them are the one capture here, so every list is taken.
+enum { kMicSources = 4 };
+static const uint32_t kMicSourceIDs[kMicSources] = {0x6d633031, 0x6d633032, 0x6d633033, 0x6d633034};  // 'mc01'..'mc04'
+static uint32_t gMicSelected[kMicSources] = {0x6d633031};
+static uint32_t gMicSelectedCount = 1;
+
+// Takes the list (its first four). True when the selection is another one than before.
+static bool mic_select(const uint32_t* ids, uint32_t count) {
+  if (count > kMicSources) count = kMicSources;
+  const bool changed = count != gMicSelectedCount || memcmp(ids, gMicSelected, count * sizeof *ids);
+  memcpy(gMicSelected, ids, count * sizeof *ids);
+  gMicSelectedCount = count;
+  return changed;
+}
+static int mic_source_index(const void* id, uint32_t size) {
+  for (int i = 0; id && size == sizeof(uint32_t) && i < kMicSources; ++i)
+    if (*(const uint32_t*)id == kMicSourceIDs[i]) return i;
+  return 0;
+}
+"#;
+
+/// Gives `DigitalMic` the input volume control and the data sources that iOS's recording route needs, and says
 /// in both logs whether the microphone is there.
 fn patch_audio_mic(source: &str) -> Result<String> {
     let mut out = source.to_owned();
@@ -2400,6 +2425,28 @@ fn patch_audio_mic(source: &str) -> Result<String> {
       switch (a->mSelector) {"#,
         ),
         (
+            "mic data sources",
+            r#"        case kAudioSelectorControlPropertyCurrentItem:
+        case kAudioSelectorControlPropertyAvailableItems: PUT(UInt32, 1);
+        case kAudioSelectorControlPropertyItemName: PUT(CFStringRef, CFSTR("Bottom"));
+"#,
+            r#"        case kAudioSelectorControlPropertyCurrentItem: {
+          UInt32 selected[kMicSources];
+          pthread_mutex_lock(&gLock);
+          const UInt32 n = gMicSelectedCount;
+          memcpy(selected, gMicSelected, sizeof selected);
+          pthread_mutex_unlock(&gLock);
+          return put_array(selected, n, sizeof(UInt32), inSize, outSize, out);
+        }
+        case kAudioSelectorControlPropertyAvailableItems:
+          return put_array(kMicSourceIDs, kMicSources, sizeof(UInt32), inSize, outSize, out);
+        case kAudioSelectorControlPropertyItemName: {
+          static const CFStringRef names[kMicSources] = {CFSTR("Bottom"), CFSTR("Front"), CFSTR("Back"), CFSTR("Bottom 2")};
+          PUT(CFStringRef, names[mic_source_index(qualifier, qualifierSize)]);
+        }
+"#,
+        ),
+        (
             "mic settable",
             "  if ((object == kObjInput || object == kObjMic) && !mic_available()) return false;\n",
             r#"  if ((object == kObjInput || object == kObjMic || object == kObjSource || object == kObjMicVolume) && !mic_available())
@@ -2415,9 +2462,21 @@ fn patch_audio_mic(source: &str) -> Result<String> {
             r#"    case kAudioStreamPropertyIsActive:
       return kAudioHardwareNoError;
 #if !IDROID_AUDIO_MAC
-    case kAudioSelectorControlPropertyCurrentItem:  // one data source, "Bottom"
-      if (inDataSize != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-      return *(const UInt32*)inData == 1 ? kAudioHardwareNoError : kAudioHardwareIllegalOperationError;
+    case kAudioSelectorControlPropertyCurrentItem: {
+      if (!inDataSize || inDataSize % sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+      const UInt32 wanted = inDataSize / sizeof(UInt32);
+      pthread_mutex_lock(&gLock);
+      const bool changed = mic_select(inData, wanted);
+      pthread_mutex_unlock(&gLock);
+      if (changed && gHost) {
+        static const AudioObjectPropertyAddress current = {
+            kAudioSelectorControlPropertyCurrentItem, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        gHost->PropertiesChanged(gHost, kObjSource, 1, &current);
+        os_log(gLog, "DigitalMic: %u data source(s) selected, first '%{public}s'", wanted,
+               fourcc(*(const UInt32*)inData, sel));
+      }
+      return kAudioHardwareNoError;
+    }
     case kAudioLevelControlPropertyScalarValue:
     case kAudioLevelControlPropertyDecibelValue: {
       if (inDataSize != sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
@@ -2450,11 +2509,16 @@ fn patch_audio_mic(source: &str) -> Result<String> {
         (
             "mic gain helper",
             "static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }\n",
-            concat!("static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }\n", "@MIC_GAIN@"),
+            concat!("static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }\n", "@MIC_GAIN@", "@MIC_SOURCES@"),
         ),
     ];
     for (what, from, to) in edits {
-        out = replace_once(&out, from, &to.replace("@MIC_GAIN@", MIC_GAIN_C), what)?;
+        out = replace_once(
+            &out,
+            from,
+            &to.replace("@MIC_GAIN@", MIC_GAIN_C).replace("@MIC_SOURCES@", MIC_SOURCES_C),
+            what,
+        )?;
     }
     Ok(out)
 }
@@ -3547,6 +3611,9 @@ static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }
   const bool input = object == kObjInput || object == kObjMic || object == kObjSource;
     case kObjSource:
       switch (a->mSelector) {
+        case kAudioSelectorControlPropertyCurrentItem:
+        case kAudioSelectorControlPropertyAvailableItems: PUT(UInt32, 1);
+        case kAudioSelectorControlPropertyItemName: PUT(CFStringRef, CFSTR("Bottom"));
             static const AudioObjectID children[] = {kObjMic, kObjSource};
             return put_array(children, present ? 2 : 0, sizeof(AudioObjectID), inSize, outSize, out);
           static const AudioObjectID source = kObjSource;
@@ -4476,6 +4543,8 @@ int main(void) {
             "case kAudioLevelControlPropertyDecibelRange",
             "PUT(AudioObjectPropertyScope, kAudioObjectPropertyScopeInput)",
             "DigitalMic: published",
+            "put_array(kMicSourceIDs, kMicSources,",
+            "PropertiesChanged(gHost, kObjSource, 1, &current)",
         ] {
             assert!(patched.contains(part), "{part}");
         }
@@ -4483,8 +4552,9 @@ int main(void) {
         let dir = std::env::temp_dir().join(format!("oneios-mic-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let source = [
-            "#include <assert.h>\n#include <math.h>\n#include <stdatomic.h>\n#include <stdint.h>\n#include <stddef.h>\n",
+            "#include <assert.h>\n#include <math.h>\n#include <stdatomic.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stddef.h>\n#include <string.h>\n",
             MIC_GAIN_C,
+            MIC_SOURCES_C,
             r#"
 int main(void) {
   int16_t pcm[4] = {-32768, 32767, 1000, 0};
@@ -4498,6 +4568,12 @@ int main(void) {
   atomic_store(&gMicScalar, 0.0f);
   mic_gain(pcm, 4);
   assert(!pcm[0] && !pcm[1] && !pcm[2]);
+  // VirtualAudio's writes: a list, IDs of its own, more than there are. Never refused.
+  const uint32_t two[2] = {kMicSourceIDs[1], kMicSourceIDs[0]}, own = 0x696d6963, many[6] = {1, 2, 3, 4, 5, 6};
+  assert(!mic_select(kMicSourceIDs, 1) && mic_select(two, 2) && !mic_select(two, 2) && gMicSelectedCount == 2);
+  assert(mic_select(&own, 1) && gMicSelected[0] == own && gMicSelectedCount == 1);
+  assert(mic_select(many, 6) && gMicSelectedCount == kMicSources && gMicSelected[3] == 4);
+  assert(mic_source_index(&kMicSourceIDs[2], 4) == 2 && mic_source_index(&own, 4) == 0 && mic_source_index(0, 0) == 0);
 }
 "#,
         ]

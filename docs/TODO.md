@@ -38,6 +38,10 @@ proven. A review of the `v0.1.96..v0.1.97` changes in `runtime/ikernel`, the iKe
   log has no stack. The next runtime logs it: share from Photos, wait for the app to close, and read the lines after
   `hangs, iOS's watchdog ends it` ([native-runtime.md](native-runtime.md), "An app that iOS's watchdog ends"). Fix what
   the main thread waits for.
+- [ ] Boot the microphone fix (`fix-ikernel-mic-sources`, 2026-12-19, host-tested only). On 0.1.99 our audio driver refused
+  the list of data sources that VirtualAudio writes before it records ([hardware.md](hardware.md), "VirtualAudio's
+  sources are refused"). It needs the new guest kit. Proof: `ikernel: mic: iOS started recording`, then a Voice Memos
+  recording that plays back, then Siri. If it still fails, read the log as in the next item.
 - [ ] The microphone still does not record on 0.1.99 (the owner's S24 Ultra, 2026-12-19). Voice Memos starts and stops
   at once. Siri now stays open but hears nothing, so `2bcd9dc1` did not fix it. The same driver without our volume
   control records in Voice Memos on this iOS build upstream
