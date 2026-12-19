@@ -1,14 +1,21 @@
 # Releases
 
-## Next release
+## v0.1.98
+
+**Update both the OneOS APK and the OneiOS 0.1.98 runtime.**
+
+### Known issue
+
+- **A Galaxy S23 was reported stuck on the Apple logo after updating.** The cause is not confirmed: there is no log from that phone yet. The main suspect is the iKernel graphics and iDroid update that 0.1.97 brought in ([#394](https://github.com/akshaynexus/OneiOS/pull/394)), which no phone had run. This release still contains it. If iOS stops at the logo, return to One UI, send a report from OneOS and install the 0.1.96 runtime.
 
 ### Gunyah (alpha) on every phone
 
 - **Any phone with `/dev/gunyah` can pick Gunyah.** OneOS marks the engine Alpha and shows one disclaimer, once, that it is not tested on that phone. It replaces the tick on every switch. The Galaxy S25 (SM-S931B) is still the only phone it was tested on and the only one that selects it by itself. A phone without `/dev/gunyah` is told so in the picker.
 - **Host modules for 6.1 and 6.12 kernels.** The runtime carried only the Galaxy S25's 6.6 modules, so a phone on another kernel could not start the VM. It now carries all three and loads the phone's own. An unsupported kernel is refused before One UI stops.
+- **A probe stops phones that cannot run it.** Before One UI stops, and before the guest download, the runtime checks the phone without starting a VM. Locked Samsung SM8650 firmware (Galaxy S24 series, Fold6, Flip6) is blocked, because it refuses these VMs and one attempt reset a Galaxy S24 Ultra. On any other untested phone, a start that is refused or restarts the phone turns Gunyah off there until a firmware update. The first start on an untested phone can still fail. [Details](gunyah.md#5-building-the-native-vm-xnu-kernel-and-format-1-image-set)
 - **The thermal guard works on other chips.** CPU caps follow each phone's own clusters, and the battery temperature falls back to the power supply's reading. A session that cannot read the battery does not start. [Details](gunyah.md#5-building-the-native-vm-xnu-kernel-and-format-1-image-set)
 
-Host-tested only. Nothing here was booted on a phone, and a locked Galaxy S24 Ultra has refused unsigned Gunyah VMs before.
+Host-tested only. Nothing here was booted on a phone, including the probe.
 
 ## v0.1.97
 
