@@ -2325,6 +2325,140 @@ static UInt64 gStoppedHostTime[kDeviceCount];  // final client's stop, guarded b
     replace_once(&source, "*outSeed = 1;", "*outSeed = gClockSeed[i];", "audio clock seed")
 }
 
+/// `DigitalMic`'s input volume: the samples' gain and the scalar/decibel conversions. C of its own, so that the host
+/// tests can compile it without Apple's headers.
+const MIC_GAIN_C: &str = r#"
+// OneiOS: DigitalMic's input volume. VirtualAudio reads the input scope's volume range when a device appears
+// ("Device Mic does not support hardware volume range property [inpt/0]") and drops the controls of one without,
+// so nothing ever starts its IO. 0 dB is unity: a guest that never sets it changes nothing.
+#define kMicMinDB (-64.0f)
+static _Atomic float gMicScalar = 1.0f;
+
+static float mic_clamp(float s) { return s > 0.0f ? (s < 1.0f ? s : 1.0f) : 0.0f; }
+static float mic_db(float s) { return kMicMinDB * (1.0f - mic_clamp(s)); }
+static float mic_scalar(float db) { return mic_clamp(1.0f - db / kMicMinDB); }
+static void mic_gain(int16_t* pcm, size_t samples) {
+  const float s = atomic_load_explicit(&gMicScalar, memory_order_relaxed);
+  if (s >= 1.0f) return;
+  const float gain = s <= 0.0f ? 0.0f : powf(10.0f, mic_db(s) / 20.0f);
+  for (size_t i = 0; i < samples; ++i) pcm[i] = (int16_t)((float)pcm[i] * gain);
+}
+"#;
+
+/// Gives `DigitalMic` the input volume control and the settable data source that iOS's recording route needs, and says
+/// in both logs whether the microphone is there.
+fn patch_audio_mic(source: &str) -> Result<String> {
+    let mut out = source.to_owned();
+    let edits: &[(&str, &str, &str)] = &[
+        ("mic volume id", "kObjMic, kObjInput, kObjSource\n};", "kObjMic, kObjInput, kObjSource, kObjMicVolume\n};"),
+        ("mic headers", "#include <stdatomic.h>\n", "#include <math.h>\n#include <stdatomic.h>\n"),
+        (
+            "mic volume scope",
+            "object == kObjInput || object == kObjMic || object == kObjSource;",
+            "object == kObjInput || object == kObjMic || object == kObjSource || object == kObjMicVolume;",
+        ),
+        (
+            "mic owned objects",
+            "children[] = {kObjMic, kObjSource};\n            return put_array(children, present ? 2 : 0,",
+            "children[] = {kObjMic, kObjSource, kObjMicVolume};\n            return put_array(children, present ? 3 : 0,",
+        ),
+        (
+            "mic control list",
+            "static const AudioObjectID source = kObjSource;\n          return put_array(&source, input && present,",
+            "static const AudioObjectID controls[] = {kObjSource, kObjMicVolume};\n          return put_array(controls, input && present ? 2 : 0,",
+        ),
+        (
+            "mic volume properties",
+            "    case kObjSource:\n      switch (a->mSelector) {",
+            r#"    case kObjMicVolume:
+      switch (a->mSelector) {
+        case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioLevelControlClassID);
+        case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioVolumeControlClassID);
+        case kAudioObjectPropertyOwner: PUT(AudioObjectID, kObjInput);
+        case kAudioObjectPropertyOwnedObjects: return put_array(stream, 0, sizeof(AudioObjectID), inSize, outSize, out);
+        case kAudioControlPropertyScope: PUT(AudioObjectPropertyScope, kAudioObjectPropertyScopeInput);
+        case kAudioControlPropertyElement: PUT(AudioObjectPropertyElement, 0);
+        case kAudioLevelControlPropertyScalarValue: PUT(Float32, atomic_load(&gMicScalar));
+        case kAudioLevelControlPropertyDecibelValue: PUT(Float32, mic_db(atomic_load(&gMicScalar)));
+        case kAudioLevelControlPropertyDecibelRange: {
+          static const AudioValueRange kRange = {kMicMinDB, 0};
+          PUT(AudioValueRange, kRange);
+        }
+        case kAudioLevelControlPropertyConvertScalarToDecibels:
+        case kAudioLevelControlPropertyConvertDecibelsToScalar:
+          *outSize = sizeof(Float32);
+          if (out) {
+            if (inSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
+            const Float32 v = *(const Float32*)out;
+            *(Float32*)out =
+                a->mSelector == kAudioLevelControlPropertyConvertScalarToDecibels ? mic_db(v) : mic_scalar(v);
+          }
+          return kAudioHardwareNoError;
+      }
+      break;
+    case kObjSource:
+      switch (a->mSelector) {"#,
+        ),
+        (
+            "mic settable",
+            "  if ((object == kObjInput || object == kObjMic) && !mic_available()) return false;\n",
+            r#"  if ((object == kObjInput || object == kObjMic || object == kObjSource || object == kObjMicVolume) && !mic_available())
+    return false;
+  if (object == kObjMicVolume)
+    return selector == kAudioLevelControlPropertyScalarValue || selector == kAudioLevelControlPropertyDecibelValue;
+  if (object == kObjSource) return selector == kAudioSelectorControlPropertyCurrentItem;
+"#,
+        ),
+        (
+            "mic set property",
+            "    case kAudioStreamPropertyIsActive:\n      return kAudioHardwareNoError;\n#if IDROID_AUDIO_MAC\n",
+            r#"    case kAudioStreamPropertyIsActive:
+      return kAudioHardwareNoError;
+#if !IDROID_AUDIO_MAC
+    case kAudioSelectorControlPropertyCurrentItem:  // one data source, "Bottom"
+      if (inDataSize != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+      return *(const UInt32*)inData == 1 ? kAudioHardwareNoError : kAudioHardwareIllegalOperationError;
+    case kAudioLevelControlPropertyScalarValue:
+    case kAudioLevelControlPropertyDecibelValue: {
+      if (inDataSize != sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
+      const Float32 raw = *(const Float32*)inData;
+      const float v = address->mSelector == kAudioLevelControlPropertyScalarValue ? mic_clamp(raw) : mic_scalar(raw);
+      if (atomic_exchange(&gMicScalar, v) != v && gHost) {
+        static const AudioObjectPropertyAddress changed[2] = {
+            {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+            {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+        };
+        gHost->PropertiesChanged(gHost, kObjMicVolume, 2, changed);
+        os_log(gLog, "DigitalMic: input volume %.2f (%.1f dB)", v, mic_db(v));
+      }
+      return kAudioHardwareNoError;
+    }
+#endif
+#if IDROID_AUDIO_MAC
+"#,
+        ),
+        (
+            "mic samples",
+            "      read(gMic, mainBuffer, size);\n",
+            "      const ssize_t got = read(gMic, mainBuffer, size);\n      if (got > 0) mic_gain((int16_t*)mainBuffer, (size_t)got / sizeof(int16_t));\n",
+        ),
+        (
+            "mic open report",
+            "      close(gMic);\n      gMic = -1;\n    }\n  }\n#endif\n",
+            "      close(gMic);\n      gMic = -1;\n    }\n  }\n  if (mic_available()) os_log(gLog, \"DigitalMic: published\");\n  else os_log_error(gLog, \"DigitalMic: no microphone from the host: %{public}s\", strerror(errno));\n#endif\n",
+        ),
+        (
+            "mic gain helper",
+            "static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }\n",
+            concat!("static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }\n", "@MIC_GAIN@"),
+        ),
+    ];
+    for (what, from, to) in edits {
+        out = replace_once(&out, from, &to.replace("@MIC_GAIN@", MIC_GAIN_C), what)?;
+    }
+    Ok(out)
+}
+
 // Keep the pinned helper's UDP server and lease reader. Only stock mDNSResponder
 // can serve the full scoped DNS-SD API, including results from its multicast cache.
 fn patch_dns_bridge(src: &str) -> Result<String> {
@@ -2456,7 +2590,7 @@ fn prepare_dns_bridge(cache: &Path, src: &Path) -> Result<PathBuf> {
 
 fn prepare_audio_driver(cache: &Path, src: &Path) -> Result<PathBuf> {
     let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    let patched = patch_audio_driver(&raw)?;
+    let patched = patch_audio_mic(&patch_audio_driver(&raw)?)?;
     let dir = cache.join("guest/audio");
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let dst = dir.join("idroid_audio.c");
@@ -3399,6 +3533,36 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
 mod tests {
     use super::*;
 
+    fn audio_source() -> String {
+        [AUDIO_FIXTURE, MIC_FIXTURE].concat()
+    }
+
+    // The lines of the pinned driver that `patch_audio_mic` edits.
+    const MIC_FIXTURE: &str = r#"
+#include <stdatomic.h>
+enum {
+  kObjMic, kObjInput, kObjSource
+};
+static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }
+  const bool input = object == kObjInput || object == kObjMic || object == kObjSource;
+    case kObjSource:
+      switch (a->mSelector) {
+            static const AudioObjectID children[] = {kObjMic, kObjSource};
+            return put_array(children, present ? 2 : 0, sizeof(AudioObjectID), inSize, outSize, out);
+          static const AudioObjectID source = kObjSource;
+          return put_array(&source, input && present, sizeof(AudioObjectID), inSize, outSize, out);
+  if ((object == kObjInput || object == kObjMic) && !mic_available()) return false;
+    case kAudioStreamPropertyIsActive:
+      return kAudioHardwareNoError;
+#if IDROID_AUDIO_MAC
+      close(gMic);
+      gMic = -1;
+    }
+  }
+#endif
+      read(gMic, mainBuffer, size);
+"#;
+
     const AUDIO_FIXTURE: &str = r#"
 static int gSpeaker = -1;
 static void start(void) {
@@ -3571,7 +3735,7 @@ int main(void) {
 
     fn write_fixture_idroid(root: &Path) {
         for (rel, content) in [
-            ("guest/audio/idroid_audio.c", AUDIO_FIXTURE),
+            ("guest/audio/idroid_audio.c", audio_source().as_str()),
             (
                 "guest/audio/Info.plist",
                 "<plist><dict><key>CFBundleIdentifier</key><string>dev.idroid.audio</string></dict></plist>",
@@ -4007,8 +4171,11 @@ dispatch_data_t data = dispatch_data_create(lib, size, NULL, DISPATCH_DATA_DESTR
         assert!(app.entitlements.is_some());
         let audio = by_key("audio");
         assert_eq!(audio.sources, [cache.join("guest/audio/idroid_audio.c")]);
-        assert_eq!(fs::read_to_string(&audio.sources[0]).unwrap(), patch_audio_driver(AUDIO_FIXTURE).unwrap());
-        assert_eq!(fs::read_to_string(dir.join("guest/audio/idroid_audio.c")).unwrap(), AUDIO_FIXTURE);
+        assert_eq!(
+            fs::read_to_string(&audio.sources[0]).unwrap(),
+            patch_audio_mic(&patch_audio_driver(&audio_source()).unwrap()).unwrap()
+        );
+        assert_eq!(fs::read_to_string(dir.join("guest/audio/idroid_audio.c")).unwrap(), audio_source());
         assert_eq!(audio.expected_arch, "arm64e");
         assert_eq!(audio.target, "arm64e-apple-ios27.0");
         assert_eq!(audio.sign_id, "dev.idroid.audio");
@@ -4298,6 +4465,49 @@ int main(void) {
         let status = Command::new(&binary).current_dir(&dir).status().unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert!(status.success());
+    }
+
+    #[test]
+    fn digital_mic_has_an_input_volume_range_and_unity_gain_by_default() {
+        let patched = patch_audio_mic(MIC_FIXTURE).unwrap();
+        for part in [
+            "children[] = {kObjMic, kObjSource, kObjMicVolume}",
+            "controls[] = {kObjSource, kObjMicVolume}",
+            "case kAudioLevelControlPropertyDecibelRange",
+            "PUT(AudioObjectPropertyScope, kAudioObjectPropertyScopeInput)",
+            "DigitalMic: published",
+        ] {
+            assert!(patched.contains(part), "{part}");
+        }
+        assert!(patch_audio_mic(AUDIO_FIXTURE).is_err());
+        let dir = std::env::temp_dir().join(format!("oneios-mic-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = [
+            "#include <assert.h>\n#include <math.h>\n#include <stdatomic.h>\n#include <stdint.h>\n#include <stddef.h>\n",
+            MIC_GAIN_C,
+            r#"
+int main(void) {
+  int16_t pcm[4] = {-32768, 32767, 1000, 0};
+  mic_gain(pcm, 4);
+  assert(pcm[0] == -32768 && pcm[1] == 32767 && pcm[2] == 1000);
+  assert(mic_db(1) == 0 && mic_db(0) == -64 && mic_scalar(-32) == 0.5f && mic_scalar(6) == 1 && mic_scalar(-99) == 0);
+  assert(mic_clamp(NAN) == 0);
+  atomic_store(&gMicScalar, mic_scalar(-6.0206f));
+  mic_gain(pcm, 4);
+  assert(pcm[0] < -16300 && pcm[0] > -16450 && pcm[2] >= 498 && pcm[2] <= 501);
+  atomic_store(&gMicScalar, 0.0f);
+  mic_gain(pcm, 4);
+  assert(!pcm[0] && !pcm[1] && !pcm[2]);
+}
+"#,
+        ]
+        .concat();
+        fs::write(dir.join("mic.c"), source).unwrap();
+        let built =
+            Command::new("cc").current_dir(&dir).args(["-std=c11", "mic.c", "-o", "mic", "-lm"]).status().unwrap();
+        let ran = built.success() && Command::new(dir.join("mic")).status().unwrap().success();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(ran);
     }
 
     #[test]

@@ -3924,6 +3924,36 @@ back; after it, `recording ended ... iOS cycle N frames` with `read away` small 
 gets no sound while system_server is stopped (takeover), its `mic PCM peak` line says so ([U] the record app-op for
 uid 0, section 6 "Missing, unknown").
 
+### iKernel: the microphone is there but iOS never records (fix-ikernel-mic-route, 2026-12-19; host-tested, not booted)
+
+**The fault** (S24 Ultra, runtime 0.1.97, [#415](https://github.com/akshaynexus/OneiOS/issues/415)): the session has
+`ikernel: mic: on: ...` and Siri opens, but there is no `ikernel: mic: iOS started recording` line. iOS never ran the
+input. Voice Memos starts and stops at once, and Siri and dictation hear nothing. Two causes:
+
+1. `DigitalMic` had a data source but no input volume control. VirtualAudio reads the input scope's volume range when a
+   device appears and deletes the controls of one without (`VolumeControl.cpp:79`, the same fault as the hosted
+   kernel's "The Mic's input volume control" above, where adding the range made the Mic's IO start). That iKernel's
+   device is refused for the same reason is inferred from the same symptom: the report has no audiomxd log.
+2. `com.apple.corespeechd` was disabled in the iKernel launchd policy. Siri and dictation record through it.
+   Upstream restored it in iDroid #3001.
+
+**Fix:**
+- `build_ikernel_guest.rs` `patch_audio_mic`: `DigitalMic` gets a settable `'vlme'` control on the input scope
+  (-64..0 dB, 0 dB by default, applied to the samples) and its data source can be set.
+- `oneios-fwprep` `launchd.rs`: `corespeechd` starts on demand, and so do the services the newer Siri asks for:
+  `sirittsd`, `siriappintentsd`, `siriknowledged`, `generativeexperiencesd`, `modelcatalogd` and `modelmanagerd`. They
+  already run on the hosted kernel on this phone. Existing installs get them on the next switch after the update. A
+  choice made with `launchctl` afterwards is kept. `aned` stays off: there is no Neural Engine, so Siri's on-device
+  models are not expected to run.
+
+**Lasting lines:** `ikernel: mic: audiomxd: pcm|demand opened` or `REFUSED: iOS has no microphone (errno N)`; in iOS's
+log `DigitalMic: published` and `DigitalMic: input volume N (N dB)`.
+
+**Tested (host):** `cargo test -p oneios-fwprep` (the upgrade from every older policy, for each service), `cargo test -p
+oneios-tool build_ikernel_guest` (the control, the conversions, unity gain at 0 dB), and the arm64e driver compiled.
+**Phone proof (not booted):** both `opened` lines, `ikernel: mic: iOS started recording` in Voice Memos and with Siri,
+and a Voice Memos recording that plays back.
+
 ### Missing, unknown
 
 - **Confirmed broken in Batch 12 (2026-12-03):** do NOT add `audiomxd` or `mediaplaybackd` to `owner-hide-vmm`

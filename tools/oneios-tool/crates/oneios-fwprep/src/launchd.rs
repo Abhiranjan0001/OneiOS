@@ -13,8 +13,8 @@ use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write
 
 mod store_events;
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v27\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v26\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v28\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v27\n";
 const DUETEXPERTD: &str = "com.apple.duetexpertd";
 const MOBILEASSETD: &str = "com.apple.mobileassetd";
 const WIFIP2PD: &str = "com.apple.wifip2pd";
@@ -56,6 +56,20 @@ const SPACE_ATTRIBUTION: &str = "com.apple.spaceattributiond";
 // the update brain without this separate stock Mach service (MSU error 7).
 // Keep the listener on demand. Leave scheduling and authorization to iOS.
 const MOBILE_SOFTWARE_UPDATED: &str = "com.apple.mobile.softwareupdated";
+// Siri and dictation record through corespeechd. While it was disabled they opened but never asked for an
+// input (issue #415, iDroid #2861). Stock Mach services only; no trigger at boot.
+const CORESPEECHD: &str = "com.apple.corespeechd";
+// What Siri asks for while it answers: its voice, its App Intents, its knowledge of the user and the model
+// services of the newer Siri. The model daemons choose what the device can run: there is no Neural Engine here
+// (aned stays off), so they may report the on-device models as unavailable.
+const SIRI_SERVICES: &[&str] = &[
+    "com.apple.sirittsd",
+    "com.apple.siriappintentsd",
+    "com.apple.siriknowledged",
+    "com.apple.generativeexperiencesd",
+    "com.apple.modelcatalogd",
+    "com.apple.modelmanagerd",
+];
 const RESTORE_ONCE: &[&str] = &[
     RAPPORTD,
     DEVICEACCESSD,
@@ -71,6 +85,7 @@ const RESTORE_ONCE: &[&str] = &[
     FOLLOWUPD,
     CDPD,
     MOBILE_SOFTWARE_UPDATED,
+    CORESPEECHD,
 ];
 const PASSD: &str = "com.apple.passd";
 const FINANCED: &str = "com.apple.financed";
@@ -110,6 +125,7 @@ fn native_on_demand_services() -> Vec<&'static str> {
         .into_iter()
         .chain(RESTORE_ONCE.iter().copied())
         .chain(STOREFRONT.iter().copied())
+        .chain(SIRI_SERVICES.iter().copied())
         .collect()
 }
 const COMMCENTER: &str = "com.apple.CommCenter";
@@ -199,9 +215,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     // Background Duet / proactive / AI / Fitness+ schedulers that trigger boot storms.
     "com.apple.contextstored",
     "com.apple.suggestd",
-    "com.apple.siriknowledged",
-    "com.apple.modelcatalogd",
-    "com.apple.modelmanagerd",
     "com.apple.visualintelligenced",
     "com.apple.spotlightknowledged",
     "com.apple.spotlightknowledged.updater",
@@ -214,9 +227,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     // Thread.
     "com.apple.ThreadCommissionerService",
     // Siri / Speech / AI / MicroLocation / AppIntents.
-    "com.apple.sirittsd",
-    "com.apple.corespeechd",
-    "com.apple.generativeexperiencesd",
     "com.apple.ospredictiond",
     "com.apple.milod",
     // Cellular / Telephony / FaceTime / iMessage / Voicemail.
@@ -269,7 +279,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.accessibility.axassetsd",
     "com.apple.corespotlightservice",
     "com.apple.spotlight.IndexAgent",
-    "com.apple.siriappintentsd",
     "com.apple.remoteappintentsd",
     "com.apple.contacts.postersyncd",
     "com.apple.contacts.donation-agent",
@@ -392,6 +401,7 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                 if matches!(
                     stamp.as_slice(),
                     LAUNCHD_PREVIOUS_VERSION
+                        | b"p1-2-v26\n"
                         | b"p1-2-v25\n"
                         | b"p1-2-v24\n"
                         | b"p1-2-v23\n"
@@ -464,6 +474,7 @@ pub fn disabled_labels(watch: bool) -> Vec<&'static str> {
         .chain(WATCH_DISABLED_LABELS.iter().copied())
         .chain(RESTORE_ONCE.iter().copied())
         .chain(STOREFRONT.iter().copied())
+        .chain(SIRI_SERVICES.iter().copied())
         .collect()
 }
 
@@ -549,7 +560,8 @@ pub fn restore_pruned_jobs(root: &Path, native_cellular: bool) -> Result<()> {
                 }
                 continue;
             }
-            let old_override = RESTORE_ONCE.iter().chain(STOREFRONT).copied().find(|&old| old == label);
+            let old_override =
+                RESTORE_ONCE.iter().chain(STOREFRONT).chain(SIRI_SERVICES).copied().find(|&old| old == label);
             // Leave the radio's normal boot triggers intact. CallKit only needs
             // the stock Mach listeners when a client asks for a call service.
             if on_demand.contains(&label)
@@ -1052,6 +1064,18 @@ mod tests {
     }
 
     #[test]
+    fn siri_and_dictation_keep_their_recording_service_on_fresh_and_upgraded_roots() {
+        // No Neural Engine: its daemon must stay off.
+        assert!(disabled_labels(false).contains(&"com.apple.aned"));
+        for version in 14..=27 {
+            check_on_demand_migration(CORESPEECHD, CORESPEECHD, format!("p1-2-v{version}\n").as_bytes());
+            for label in SIRI_SERVICES {
+                check_on_demand_migration(label, "com.example.siri", format!("p1-2-v{version}\n").as_bytes());
+            }
+        }
+    }
+
+    #[test]
     fn screen_time_policy_listener_survives_fresh_and_upgraded_iphone_roots() {
         for version in 14..=26 {
             check_on_demand_migration("com.apple.dmd", "com.apple.dmd", format!("p1-2-v{version}\n").as_bytes());
@@ -1327,7 +1351,7 @@ mod tests {
             assert_eq!(jobs.get(job), Some(&expected));
             assert_eq!(jobs.get("local"), Some(&local));
             let migrated = unmarshal(&fs::read(&disabled).unwrap()).unwrap().into_dictionary().unwrap();
-            assert!(!migrated.contains_key(label));
+            assert!(!migrated.contains_key(label), "{label}");
             assert_eq!(migrated.get("com.example.disabled"), Some(&b(true)));
 
             write_plist(&disabled, &flags).unwrap();

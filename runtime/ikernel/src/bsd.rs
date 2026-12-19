@@ -293,6 +293,18 @@ fn open_haptic(flags: c_int) -> Sys {
 /// its Initialize, and publishes the `DigitalMic` input device only when both opened. Guest processes share the host
 /// uid, so only the audio server (audiomxd) of an iPhone gets them, read-only PCM and read-write demand, non-blocking.
 fn open_microphone(flags: c_int, demand: bool) -> Sys {
+    let r = open_microphone_fifo(flags, demand);
+    // The driver looks once per boot and only says so in iOS's own log: one line here for each end.
+    let exe = unsafe { cbuf(&*crate::g_exe_path.get()) };
+    if exe == c"/usr/libexec/audiomxd" {
+        let end = if demand { c"demand" } else { c"pcm" };
+        let state = if r.err == 0 { c"opened" } else { c"REFUSED: iOS has no microphone" };
+        logf!("ikernel: mic: audiomxd: %s %s (errno %d)", end.as_ptr(), state.as_ptr(), r.err as c_int);
+    }
+    r
+}
+
+fn open_microphone_fifo(flags: c_int, demand: bool) -> Sys {
     let mode = if demand { O_RDWR } else { O_RDONLY };
     unsafe {
         if !crate::identity::phone()
