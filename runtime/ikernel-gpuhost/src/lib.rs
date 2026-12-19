@@ -10,6 +10,7 @@ pub mod gpulink;
 pub mod host;
 pub mod native_adreno;
 pub mod native_adreno_backend;
+pub mod native_adreno_kgsl;
 pub mod ndk;
 pub mod rgfx;
 pub mod rvg;

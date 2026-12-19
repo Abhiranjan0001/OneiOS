@@ -544,6 +544,30 @@ fn bind_listener(path: &str) -> Result<c_int, i32> {
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let [option] = raw_args.as_slice() {
+        if option == "--probe-native-adreno" {
+            use gpuhost::native_adreno_backend::KgslBackend;
+            match gpuhost::native_adreno_kgsl::RealKgslBackend::open() {
+                Ok((backend, _)) => {
+                    let info = backend.device_info();
+                    let params = backend.params();
+                    println!(
+                        "KGSL NativeAdreno ready: chip_id={:#x} gmem={} KiB va={:#x}+{:#x} abi={}",
+                        info.chip_id,
+                        info.gmem_bytes / 1024,
+                        info.va_start,
+                        info.va_size,
+                        params.abi_version
+                    );
+                }
+                Err(err) => {
+                    eprintln!("KGSL NativeAdreno probe failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+    }
     if let [option, path] = raw_args.as_slice() {
         if option == "--check-native-adreno-submit" {
             let result = std::fs::File::open(path).and_then(gpuhost::native_adreno::check_manifest_flex);

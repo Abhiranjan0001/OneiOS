@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Real Android `/dev/kgsl-3d0` implementation of [`KgslBackend`].
+//!
+//! Uses the same Qualcomm KGSL ioctl ABI verified in `xnuhost`'s
+//! `gpu3d_kgsl_svm::uapi` module without adding external crate dependencies.
+
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::io;
+use std::mem::size_of;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+use crate::native_adreno::{
+    ABI_VERSION, AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, DEVICE_CLIENT_IOVA, Ib,
+    PARAMS_STATUS_PAGE, PARAMS_SUBMIT_MANIFEST_FLEX,
+};
+use crate::native_adreno_backend::{BackendStatus, KgslBackend};
+
+const KGSL_DEVICE_NODE: &std::ffi::CStr = c"/dev/kgsl-3d0";
+const KGSL_IOC_TYPE: u32 = 0x09;
+
+const KGSL_PROP_DEVICE_INFO: u32 = 0x01;
+const KGSL_PROP_GPU_RESET_STAT: u32 = 0x09;
+const KGSL_PROP_UCHE_GMEM_VADDR: u32 = 0x13;
+const KGSL_PROP_HIGHEST_BANK_BIT: u32 = 0x17;
+const KGSL_PROP_UCHE_TRAP_BASE: u32 = 0x2f;
+
+const KGSL_CACHEMODE_WRITECOMBINE: u32 = 0 << 26;
+const KGSL_CACHEMODE_WRITEBACK: u32 = 3 << 26;
+const KGSL_MEMFLAGS_USE_CPU_MAP: u32 = 1 << 28;
+const KGSL_CMDLIST_IB: u32 = 1 << 0;
+const KGSL_CMDBATCH_SUBMIT_IB_LIST: u64 = 0x004;
+
+const KGSL_CONTEXT_SAVE_GMEM: u32 = 0x01;
+const KGSL_CONTEXT_NO_GMEM_ALLOC: u32 = 0x02;
+const KGSL_CONTEXT_PREAMBLE: u32 = 0x10;
+const DEFAULT_CTX_FLAGS: u32 = KGSL_CONTEXT_SAVE_GMEM | KGSL_CONTEXT_NO_GMEM_ALLOC | KGSL_CONTEXT_PREAMBLE;
+
+const FALLBACK_UCHE_TRAP_BASE: u64 = 0x0001_ffff_ffff_f000;
+const DEFAULT_VA_START: u64 = 0x1_0000_0000;
+const DEFAULT_VA_SIZE: u64 = 0x1_0000_0000;
+const DEFAULT_MAX_BO_BYTES: u64 = 512 << 20;
+const MAP_FIXED_NOREPLACE: libc::c_int = 0x10_0000;
+
+const fn ioc(dir: u32, kind: u32, nr: u32, size: usize) -> u32 {
+    (dir << 30) | ((size as u32) << 16) | (kind << 8) | nr
+}
+
+const fn iow(kind: u32, nr: u32, size: usize) -> u32 {
+    ioc(1, kind, nr, size)
+}
+
+const fn iowr(kind: u32, nr: u32, size: usize) -> u32 {
+    ioc(3, kind, nr, size)
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslDeviceGetproperty {
+    kind: u32,
+    value: *mut c_void,
+    sizebytes: usize,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslDevinfo {
+    device_id: u32,
+    chip_id: u32,
+    mmu_enabled: u32,
+    gmem_gpubaseaddr: libc::c_ulong,
+    gpu_id: u32,
+    gmem_sizebytes: usize,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslGpumemAllocId {
+    id: u32,
+    flags: u32,
+    size: usize,
+    mmapsize: usize,
+    gpuaddr: libc::c_ulong,
+    pad: [libc::c_ulong; 2],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslGpumemFreeId {
+    id: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslDrawctxtCreate {
+    flags: u32,
+    drawctxt_id: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslDrawctxtDestroy {
+    drawctxt_id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct KgslCommandObject {
+    offset: u64,
+    gpuaddr: u64,
+    size: u64,
+    flags: u32,
+    id: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslGpuCommand {
+    flags: u64,
+    cmdlist: u64,
+    cmdsize: u32,
+    numcmds: u32,
+    objlist: u64,
+    objsize: u32,
+    numobjs: u32,
+    synclist: u64,
+    syncsize: u32,
+    numsyncs: u32,
+    context_id: u32,
+    timestamp: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslDeviceWaittimestampCtxtid {
+    context_id: u32,
+    timestamp: u32,
+    timeout: u32,
+}
+
+const IOCTL_KGSL_DEVICE_GETPROPERTY: u32 = iowr(KGSL_IOC_TYPE, 0x02, size_of::<KgslDeviceGetproperty>());
+const IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID: u32 =
+    iow(KGSL_IOC_TYPE, 0x07, size_of::<KgslDeviceWaittimestampCtxtid>());
+const IOCTL_KGSL_DRAWCTXT_CREATE: u32 = iowr(KGSL_IOC_TYPE, 0x13, size_of::<KgslDrawctxtCreate>());
+const IOCTL_KGSL_DRAWCTXT_DESTROY: u32 = iow(KGSL_IOC_TYPE, 0x14, size_of::<KgslDrawctxtDestroy>());
+const IOCTL_KGSL_GPUMEM_ALLOC_ID: u32 = iowr(KGSL_IOC_TYPE, 0x34, size_of::<KgslGpumemAllocId>());
+const IOCTL_KGSL_GPUMEM_FREE_ID: u32 = iowr(KGSL_IOC_TYPE, 0x35, size_of::<KgslGpumemFreeId>());
+const IOCTL_KGSL_GPU_COMMAND: u32 = iowr(KGSL_IOC_TYPE, 0x4a, size_of::<KgslGpuCommand>());
+
+struct KgslBo {
+    id: u32,
+    mmapsize: usize,
+    mapped_ptr: Option<*mut c_void>,
+    gpuaddr: Option<u64>,
+}
+
+// SAFETY: RealKgslBackend holds exclusive ownership of the device fd and mappings via &mut self.
+unsafe impl Send for KgslBo {}
+
+/// Convert nanoseconds to KGSL's millisecond wait timeout, rounding up nonzero waits.
+pub fn timeout_ns_to_ms(timeout_ns: u64) -> u32 {
+    if timeout_ns == 0 {
+        0
+    } else {
+        timeout_ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32
+    }
+}
+
+fn pack_command_objects(ibs: &[Ib]) -> Vec<KgslCommandObject> {
+    ibs.iter()
+        .map(|ib| KgslCommandObject { offset: 0, gpuaddr: ib.iova, size: ib.bytes, flags: KGSL_CMDLIST_IB, id: 0 })
+        .collect()
+}
+
+fn kgsl_ioctl<T>(fd: &OwnedFd, req: u32, arg: &mut T) -> io::Result<()> {
+    // SAFETY: Caller passes a matching KGSL UAPI struct pointer for `req`.
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), req as _, arg as *mut T) };
+    if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+fn get_property<T: Default>(fd: &OwnedFd, kind: u32) -> io::Result<T> {
+    let mut val = T::default();
+    let mut prop = KgslDeviceGetproperty { kind, value: (&mut val as *mut T).cast(), sizebytes: size_of::<T>() };
+    kgsl_ioctl(fd, IOCTL_KGSL_DEVICE_GETPROPERTY, &mut prop)?;
+    Ok(val)
+}
+
+/// Real `/dev/kgsl-3d0` backend for [`NativeAdrenoSession`](crate::native_adreno_backend::NativeAdrenoSession).
+pub struct RealKgslBackend {
+    fd: OwnedFd,
+    info: AbiDeviceInfo,
+    params: AbiParams,
+    default_ctx: u32,
+    contexts: Vec<u32>,
+    bos: BTreeMap<u64, KgslBo>,
+    next_fence: u64,
+    fences: BTreeMap<u64, (u32, u32)>,
+    faults: u64,
+    fault_epoch: u32,
+}
+
+impl RealKgslBackend {
+    /// Open `/dev/kgsl-3d0`, query device properties, and create the default draw context.
+    pub fn open() -> io::Result<(Self, u64)> {
+        // SAFETY: Valid NUL-terminated path and flags.
+        let raw_fd = unsafe { libc::open(KGSL_DEVICE_NODE.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if raw_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw_fd` was just returned by `open`.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let dev: KgslDevinfo = get_property(&fd, KGSL_PROP_DEVICE_INFO)?;
+        let gmem_base: u64 = get_property(&fd, KGSL_PROP_UCHE_GMEM_VADDR).unwrap_or(dev.gmem_gpubaseaddr as u64);
+        let highest_bank_bit: u32 = get_property(&fd, KGSL_PROP_HIGHEST_BANK_BIT).unwrap_or(15);
+        let uche_trap_base: u64 = get_property(&fd, KGSL_PROP_UCHE_TRAP_BASE).unwrap_or(FALLBACK_UCHE_TRAP_BASE);
+
+        let mut ctx = KgslDrawctxtCreate { flags: DEFAULT_CTX_FLAGS, drawctxt_id: 0 };
+        kgsl_ioctl(&fd, IOCTL_KGSL_DRAWCTXT_CREATE, &mut ctx)?;
+        let default_ctx = ctx.drawctxt_id;
+
+        let info = AbiDeviceInfo {
+            chip_id: dev.chip_id,
+            gmem_bytes: dev.gmem_sizebytes.min(u32::MAX as usize) as u32,
+            gmem_base,
+            uche_trap_base,
+            va_start: DEFAULT_VA_START,
+            va_size: DEFAULT_VA_SIZE,
+            highest_bank_bit,
+            ubwc_swizzle: 0x7,
+            macrotile_mode: 1,
+            ubwc_version: 4,
+            flags: DEVICE_CLIENT_IOVA,
+            reserved: 0,
+        };
+        let params = AbiParams {
+            abi_version: ABI_VERSION,
+            input_bits: 33,
+            output_bits: 36,
+            flags: PARAMS_STATUS_PAGE | PARAMS_SUBMIT_MANIFEST_FLEX,
+            max_bo_bytes: DEFAULT_MAX_BO_BYTES,
+        };
+        let backend = Self {
+            fd,
+            info,
+            params,
+            default_ctx,
+            contexts: vec![default_ctx],
+            bos: BTreeMap::new(),
+            next_fence: 1,
+            fences: BTreeMap::new(),
+            faults: 0,
+            fault_epoch: 0,
+        };
+        Ok((backend, u64::from(default_ctx)))
+    }
+
+    fn poll_reset_stat(&mut self) {
+        let mut stat: u32 = self.default_ctx;
+        let mut prop = KgslDeviceGetproperty {
+            kind: KGSL_PROP_GPU_RESET_STAT,
+            value: (&mut stat as *mut u32).cast(),
+            sizebytes: size_of::<u32>(),
+        };
+        if kgsl_ioctl(&self.fd, IOCTL_KGSL_DEVICE_GETPROPERTY, &mut prop).is_ok() && stat != 0 {
+            self.faults += 1;
+            self.fault_epoch = self.fault_epoch.wrapping_add(1);
+        }
+    }
+}
+
+impl KgslBackend for RealKgslBackend {
+    fn device_info(&self) -> AbiDeviceInfo {
+        self.info
+    }
+
+    fn params(&self) -> AbiParams {
+        self.params
+    }
+
+    fn alloc_bo(&mut self, req: AbiBoAlloc) -> io::Result<u64> {
+        let mut alloc = KgslGpumemAllocId {
+            id: 0,
+            flags: KGSL_MEMFLAGS_USE_CPU_MAP | KGSL_CACHEMODE_WRITECOMBINE,
+            size: req.bytes as usize,
+            mmapsize: 0,
+            gpuaddr: 0,
+            pad: [0; 2],
+        };
+        kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, &mut alloc)?;
+        let id = alloc.id;
+        let handle = u64::from(id);
+        self.bos.insert(handle, KgslBo { id, mmapsize: alloc.mmapsize, mapped_ptr: None, gpuaddr: None });
+        Ok(handle)
+    }
+
+    fn import_bo(&mut self, _req: AbiBoImport) -> io::Result<u64> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host BO import requires dma-buf fd passing via KGSL_GPUOBJ_IMPORT",
+        ))
+    }
+
+    fn map_bo(&mut self, backend_handle: u64, req: AbiBoMap) -> io::Result<u64> {
+        let bo = self
+            .bos
+            .get_mut(&backend_handle)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown KGSL BO"))?;
+        if let Some(addr) = bo.gpuaddr {
+            return Ok(addr);
+        }
+        let cache = if req.writeback != 0 { KGSL_CACHEMODE_WRITEBACK } else { KGSL_CACHEMODE_WRITECOMBINE };
+        let _ = cache;
+        let offset = (i64::from(bo.id)) << 12;
+        // SAFETY: `fd` is an open KGSL device and `offset` encodes the live BO id.
+        let ptr = unsafe {
+            libc::mmap(
+                req.iova as *mut c_void,
+                bo.mmapsize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | MAP_FIXED_NOREPLACE,
+                self.fd.as_raw_fd(),
+                offset,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let mapped = ptr as u64;
+        bo.mapped_ptr = Some(ptr);
+        bo.gpuaddr = Some(mapped);
+        Ok(mapped)
+    }
+
+    fn free_bo(&mut self, backend_handle: u64) -> io::Result<()> {
+        let bo = self
+            .bos
+            .remove(&backend_handle)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown KGSL BO"))?;
+        if let Some(ptr) = bo.mapped_ptr {
+            // SAFETY: `ptr` and `bo.mmapsize` come from a matching `mmap`.
+            unsafe { libc::munmap(ptr, bo.mmapsize) };
+        }
+        let mut free = KgslGpumemFreeId { id: bo.id, pad: 0 };
+        kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUMEM_FREE_ID, &mut free)
+    }
+
+    fn create_queue(&mut self) -> io::Result<u64> {
+        let mut ctx = KgslDrawctxtCreate { flags: DEFAULT_CTX_FLAGS, drawctxt_id: 0 };
+        kgsl_ioctl(&self.fd, IOCTL_KGSL_DRAWCTXT_CREATE, &mut ctx)?;
+        self.contexts.push(ctx.drawctxt_id);
+        Ok(u64::from(ctx.drawctxt_id))
+    }
+
+    fn close_queue(&mut self, backend_queue: u64) -> io::Result<()> {
+        let ctx_id = backend_queue as u32;
+        let mut destroy = KgslDrawctxtDestroy { drawctxt_id: ctx_id };
+        kgsl_ioctl(&self.fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &mut destroy)?;
+        self.contexts.retain(|&id| id != ctx_id);
+        Ok(())
+    }
+
+    fn submit_ibs(&mut self, backend_queue: u64, ibs: &[Ib], _wait_fence: u64) -> io::Result<u64> {
+        let cmds = pack_command_objects(ibs);
+        let ctx_id = backend_queue as u32;
+        let mut cmd = KgslGpuCommand {
+            flags: KGSL_CMDBATCH_SUBMIT_IB_LIST,
+            cmdlist: cmds.as_ptr() as u64,
+            cmdsize: size_of::<KgslCommandObject>() as u32,
+            numcmds: cmds.len() as u32,
+            objlist: 0,
+            objsize: 0,
+            numobjs: 0,
+            synclist: 0,
+            syncsize: 0,
+            numsyncs: 0,
+            context_id: ctx_id,
+            timestamp: 0,
+        };
+        kgsl_ioctl(&self.fd, IOCTL_KGSL_GPU_COMMAND, &mut cmd)?;
+        let fence = self.next_fence;
+        self.next_fence += 1;
+        self.fences.insert(fence, (ctx_id, cmd.timestamp));
+        Ok(fence)
+    }
+
+    fn wait_fence(&mut self, fence: u64, timeout_ns: u64) -> io::Result<bool> {
+        let &(context_id, timestamp) = self
+            .fences
+            .get(&fence)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown fence"))?;
+        let mut wait = KgslDeviceWaittimestampCtxtid {
+            context_id,
+            timestamp,
+            timeout: timeout_ns_to_ms(timeout_ns),
+        };
+        match kgsl_ioctl(&self.fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &mut wait) {
+            Ok(()) => {
+                self.fences.remove(&fence);
+                Ok(true)
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ETIMEDOUT) => Ok(false),
+            Err(e) => {
+                self.poll_reset_stat();
+                Err(e)
+            }
+        }
+    }
+
+    fn timestamp(&self) -> io::Result<u64> {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: Valid mutable timespec pointer.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64))
+    }
+
+    fn status(&self) -> BackendStatus {
+        BackendStatus { faults: self.faults, fault_epoch: self.fault_epoch, ..Default::default() }
+    }
+}
+
+impl Drop for RealKgslBackend {
+    fn drop(&mut self) {
+        let bo_ids: Vec<KgslBo> = std::mem::take(&mut self.bos).into_values().collect();
+        for bo in bo_ids {
+            if let Some(ptr) = bo.mapped_ptr {
+                // SAFETY: Matching `mmap` owned by this backend.
+                unsafe { libc::munmap(ptr, bo.mmapsize) };
+            }
+            let mut free = KgslGpumemFreeId { id: bo.id, pad: 0 };
+            let _ = kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUMEM_FREE_ID, &mut free);
+        }
+        for ctx_id in std::mem::take(&mut self.contexts) {
+            let mut destroy = KgslDrawctxtDestroy { drawctxt_id: ctx_id };
+            let _ = kgsl_ioctl(&self.fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &mut destroy);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_conversion_rounds_up_nonzero_waits() {
+        assert_eq!(timeout_ns_to_ms(0), 0);
+        assert_eq!(timeout_ns_to_ms(1), 1);
+        assert_eq!(timeout_ns_to_ms(1_000_000), 1);
+        assert_eq!(timeout_ns_to_ms(1_000_001), 2);
+        assert_eq!(timeout_ns_to_ms(u64::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn command_object_packing_preserves_ib_fields() {
+        let ibs = [Ib { handle: 5, iova: 0x1_0000_2000, bytes: 128 }];
+        let objs = pack_command_objects(&ibs);
+        assert_eq!(
+            objs,
+            vec![KgslCommandObject { offset: 0, gpuaddr: 0x1_0000_2000, size: 128, flags: KGSL_CMDLIST_IB, id: 0 }]
+        );
+    }
+
+    #[test]
+    fn ioctl_numbers_encode_direction_type_and_nr() {
+        assert_eq!((IOCTL_KGSL_GPU_COMMAND >> 30) & 3, 3);
+        assert_eq!((IOCTL_KGSL_GPU_COMMAND >> 8) & 0xff, KGSL_IOC_TYPE);
+        assert_eq!(IOCTL_KGSL_GPU_COMMAND & 0xff, 0x4a);
+        assert_eq!((IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID >> 30) & 3, 1);
+        assert_eq!(IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID & 0xff, 0x07);
+    }
+}

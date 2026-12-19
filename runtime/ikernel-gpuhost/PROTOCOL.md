@@ -220,6 +220,10 @@ decoders (`decode_submit` for Method 5 / scoped imports and
 compile-time size checks for the ABI v2 control structs.
 `gpuhost::native_adreno_backend` provides the stateful `NativeAdrenoSession`
 and `KgslBackend` trait enforcing per-client BO ownership, aperture bounds,
-queue lifetimes, fence ordering, and `SharedStatus` seqlock updates. Wiring
-it to a real `/dev/kgsl-3d0` `KgslBackend` implementation and guest bundle
-routing remains to be done.
+queue lifetimes, fence ordering, and `SharedStatus` seqlock updates.
+`gpuhost::native_adreno_kgsl::RealKgslBackend` implements `KgslBackend` over
+`/dev/kgsl-3d0` (context create/destroy, BO alloc/map/free, IB command
+submission, timestamp fence waits). `ikernel-gpuhost --probe-native-adreno`
+opens `/dev/kgsl-3d0` and prints the queried `AbiDeviceInfo` without starting
+a session. Cross-process `dma-buf` import (`KGSL_GPUOBJ_IMPORT`) and guest
+Metal bundle routing remain to be done.
