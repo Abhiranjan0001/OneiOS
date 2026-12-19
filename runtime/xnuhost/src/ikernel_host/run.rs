@@ -494,9 +494,7 @@ pub fn main(config: &Config) -> i32 {
     let bridge = Bridge::new_with_control(cpus.len(), paths, control.as_ref().map(ControlLink::reporter));
     bridge.start_devices();
     let usb_mux = super::usb_mux::start(config);
-    let b = bridge.clone();
-    let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |e| b.on_event(e));
-    let code = run_children(config, &policy, &signals, panel, turn, on_event, &bridge, sapd.is_some());
+    let code = run_children(config, &policy, &signals, panel, turn, &bridge, sapd.is_some());
     drop(usb_mux);
     bridge.stop();
     if let Some(link) = control.as_mut() {
@@ -574,10 +572,11 @@ fn run_children(
     signals: &std::os::fd::OwnedFd,
     panel: Panel,
     turn: u32,
-    on_event: Arc<dyn Fn(Event) + Send + Sync>,
     bridge: &Bridge,
     sapd: bool,
 ) -> i32 {
+    let b = bridge.clone();
+    let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |e| b.on_event(e));
     let s = &config.ikernel;
     let env = env();
     bridge.panel.set_scanout_owner(super::scanout_link::drm_kms_owner());
