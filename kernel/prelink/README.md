@@ -629,3 +629,18 @@ How the 24B156 files were made, and how to make them for a next build:
 - `prelink record` fails when `OUT` resolves outside the repository it runs from (a worktree with `out` as a symbolic
   link): `work/kernel.kc` is complete by then.
 - The phone run of the Mac collection: "On the phone (2026-11-12, prelink)" above.
+
+## Another build: iOS 27.3 (24C69), 2026-12-19
+
+24C69's kernelcache (`out/kernel-inputs/24C69/kernelcache.macho`, xnu-13432.62.1) has the same 301 fileset entries.
+Its records were made from 24B156's with the steps above. They are for the Gunyah guest's native kernel
+(`oneios-tool build gunyah kernel-seed`); no session kernel is packaged for 24C69.
+
+- **Ported** (`prelink port`, 213,618 functions paired by shape): `pairs` (2712), `stubs` (98), `reviewed` (653),
+  `lead/reviewed-lead` (308) and `user/reviewed-user` (4). Three records had no safe place and are left out: one pair
+  (`vnop_default_desc`) and two stubs. The collection's audit says whether a kext still imports them.
+- **Read again from 24C69:** the class records, `IOAESAccelerator`, `IOAcceleratorES`, `IOHIDDevice` and
+  `IONetworking`. Sizes, slot counts and diversities are the same as 24B156's, only the addresses differ.
+- **The display record:** the legacy framebuffer class grew from `0x1de0` to `0x23a0` bytes and its request fields
+  moved. No instruction of 24C69 reads `request.options` directly, so its offset (1156) is **inferred** from its
+  neighbours (the field that follows the masks), not voted from code. Not booted.
