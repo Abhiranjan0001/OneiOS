@@ -604,9 +604,13 @@ fn rlimit_resource(r: u64) -> Option<RlimitResource> {
 /// guest must read Darwin's value: V8 checks that RLIMIT_DATA's is not -1 (iDroid #3328).
 const DARWIN_RLIM_INFINITY: u64 = i64::MAX as u64;
 
-/// A Darwin limit as the host's: Darwin's infinity, and anything above it, is unlimited.
-fn rlimit_to_host(v: u64) -> u64 {
-    if v >= DARWIN_RLIM_INFINITY {
+/// A Darwin limit as the host's: Darwin's infinity, and anything above it, is unlimited. The stack's stays finite
+/// (INT64_MAX, no limit in practice): Linux gives every program started under an unlimited stack the legacy bottom-up
+/// mmap layout, so each guest process's host mappings would move.
+fn rlimit_to_host(r: RlimitResource, v: u64) -> u64 {
+    if r == RLIMIT_STACK {
+        v.min(DARWIN_RLIM_INFINITY)
+    } else if v >= DARWIN_RLIM_INFINITY {
         libc::RLIM_INFINITY
     } else {
         v
@@ -635,8 +639,8 @@ unsafe fn do_rlimit(n: c_int, a: &[u64]) -> Sys {
                 NOFILE_CUR.store(rl.rlim_cur, Ordering::Relaxed);
                 NOFILE_MAX.store(rl.rlim_max, Ordering::Relaxed);
             } else {
-                rl.rlim_cur = rlimit_to_host(rl.rlim_cur);
-                rl.rlim_max = rlimit_to_host(rl.rlim_max);
+                rl.rlim_cur = rlimit_to_host(r, rl.rlim_cur);
+                rl.rlim_max = rlimit_to_host(r, rl.rlim_max);
                 setrlimit(r, &rl); // best effort
             }
             return Sys::ok(0);
@@ -3033,9 +3037,12 @@ mod tests {
 
     #[test]
     fn rlimit_infinity_converts_between_darwin_and_the_host() {
-        assert_eq!(rlimit_to_host(DARWIN_RLIM_INFINITY), libc::RLIM_INFINITY);
-        assert_eq!(rlimit_to_host(u64::MAX), libc::RLIM_INFINITY);
-        assert_eq!(rlimit_to_host(4096), 4096);
+        assert_eq!(rlimit_to_host(RLIMIT_DATA, DARWIN_RLIM_INFINITY), libc::RLIM_INFINITY);
+        assert_eq!(rlimit_to_host(RLIMIT_DATA, u64::MAX), libc::RLIM_INFINITY);
+        assert_eq!(rlimit_to_host(RLIMIT_DATA, 4096), 4096);
+        // An unlimited stack would move every later program to the legacy mmap layout.
+        assert_eq!(rlimit_to_host(RLIMIT_STACK, u64::MAX), DARWIN_RLIM_INFINITY);
+        assert_eq!(rlimit_to_host(RLIMIT_STACK, 8 << 20), 8 << 20);
         assert_eq!(rlimit_to_darwin(libc::RLIM_INFINITY), DARWIN_RLIM_INFINITY);
         assert_eq!(rlimit_to_darwin(4096), 4096);
     }

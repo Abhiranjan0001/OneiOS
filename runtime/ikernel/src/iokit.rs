@@ -7014,6 +7014,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         st.button_reader = pid;
                     }
                 }
+                crate::proc::backboard_input_started();
                 hostlink::set_input_sink(input_from_host);
                 hostlink::start();
             }
