@@ -479,3 +479,10 @@ use the manual build. When the kit is present, the phone assembles the final boo
 - The base S25 has no UWB, so Precision Finding does not work. AirPods pairing and AirTag discovery use BLE and work.
 - The S25 Ultra and every phone other than the base S25 are not tested. The 6.1 and 6.12 host modules are compiled, not
   loaded on a phone.
+
+## Logs in a report
+
+A log bundle from the OneOS app or `oneios-tool log bundle` holds the last Gunyah session's logs as
+`gunyah-session.log`, `gunyah-crosvm.log`, `gunyah-console.log` and `gunyah-bridge.log` (2026-12-19, host-tested only).
+Before that a report of a black screen held only `switch.log`
+([#420](https://github.com/akshaynexus/OneiOS/issues/420)).

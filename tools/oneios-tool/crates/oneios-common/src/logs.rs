@@ -53,6 +53,15 @@ pub const IKERNEL_FILES: [(&str, &str, &str); 4] = [
     ("ikernel-prepare", "ikernel/logs/prepare-root.log", "phone ikernel prepare-root: the download and fwprep install"),
 ];
 
+/// The last Gunyah session's logs. Its stage (`oneos-ios`) is beside iOS's, so the paths leave the stage by one step.
+/// Not in [`FILES`]: a phone that never ran Gunyah has none.
+pub const GUNYAH_FILES: [(&str, &str, &str); 4] = [
+    ("gunyah-session", "../oneos-ios/logs/kms-session.log", "the Gunyah session's script"),
+    ("gunyah-crosvm", "../oneos-ios/logs/crosvm.log", "the Gunyah virtual machine"),
+    ("gunyah-console", "../oneos-ios/logs/console.log", "the Gunyah guest's console"),
+    ("gunyah-bridge", "../oneos-ios/logs/hw-bridge.log", "the Gunyah hardware bridge"),
+];
+
 /// Named previous-boot / Treble logs accepted explicitly under `logs/`.
 pub const EXTRA_TREBLE_LOGS: [&str; 8] = [
     "logs/xnuhost.log",
@@ -76,6 +85,9 @@ pub fn rel_path_of(name: &str) -> Result<String> {
         return Ok(path.to_string());
     }
     if let Some((_, path, _)) = IKERNEL_FILES.iter().find(|(n, _, _)| *n == name) {
+        return Ok(path.to_string());
+    }
+    if let Some((_, path, _)) = GUNYAH_FILES.iter().find(|(n, _, _)| *n == name) {
         return Ok(path.to_string());
     }
     if EXTRA_TREBLE_LOGS.contains(&name) {
