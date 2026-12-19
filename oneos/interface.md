@@ -389,7 +389,10 @@ preflight can report missing inputs before stopping One UI. See [Gunyah setup](.
 
 `@@RESULT gunyah-prepare 1` means the runtime lists both guest kit manifests and the phone has `/dev/gunyah`.
 The `gunyah-prepare` verb verifies the staged tool and manifests before running the phone's
-`oneios-tool build gunyah prepare`. Preparation keeps One UI running. The separate switch verifies runtime
+`oneios-tool build gunyah prepare`. Preparation keeps One UI running. It first ends a setup that an earlier
+try left running (the phone tool's `build gunyah prepare` processes only). `gunyah-reset` deletes
+`/data/local/tmp/oneos-ios` and `.oneos-ios.prepare`; it refuses during a session and while one of them is mounted.
+`@@RESULT gunyah-files 1` says there is something to reset. The separate switch verifies runtime
 integrity and the return safeguards before launch and uses the Gunyah stage instead of the hosted image.
 
 ## 5. What xnuhost must do for the switch
