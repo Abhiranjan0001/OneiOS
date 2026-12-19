@@ -217,5 +217,9 @@ the IOKit envelope. The command checks the header, counts and record lengths
 without opening a GPU device. `gpuhost::native_adreno` also provides full
 decoders (`decode_submit` for Method 5 / scoped imports and
 `decode_manifest_flex` for Method 21 IBs, accesses, and `cpu_tag` flags) plus
-compile-time size checks for the ABI v2 control structs. Buffer ownership,
-mappings, fences and submission still require a host KGSL backend.
+compile-time size checks for the ABI v2 control structs.
+`gpuhost::native_adreno_backend` provides the stateful `NativeAdrenoSession`
+and `KgslBackend` trait enforcing per-client BO ownership, aperture bounds,
+queue lifetimes, fence ordering, and `SharedStatus` seqlock updates. Wiring
+it to a real `/dev/kgsl-3d0` `KgslBackend` implementation and guest bundle
+routing remains to be done.

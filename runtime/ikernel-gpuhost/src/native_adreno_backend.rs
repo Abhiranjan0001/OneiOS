@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Stateful `NativeAdreno ABI v2` session adapter over a [`KgslBackend`].
+//!
+//! Enforces per-client BO ownership, aperture/bounds validation, queue lifetimes,
+//! fence ordering, and `SharedStatus` seqlock updates before forwarding decoded
+//! Method 5 (`Submit` / `SubmitScoped`) and Method 21 (`SubmitManifestFlex`)
+//! payloads to a KGSL device implementation.
+
+use std::collections::BTreeMap;
+use std::io;
+
+use crate::native_adreno::{
+    self, AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, AbiWaitFence, Access, Ib, ScopedImport,
+    SharedStatus, Submit, MAP_FLAG_REQUIRE_UNCACHED, PAGE_BYTES, STATUS_PAGE_MAGIC, STATUS_PAGE_VERSION,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackendStatus {
+    pub faults: u64,
+    pub suspends: u64,
+    pub fault_epoch: u32,
+    pub recovery_epoch: u32,
+    pub flags: u32,
+}
+
+/// Host KGSL operations backing a [`NativeAdrenoSession`].
+pub trait KgslBackend {
+    fn device_info(&self) -> AbiDeviceInfo;
+    fn params(&self) -> AbiParams;
+    fn alloc_bo(&mut self, req: AbiBoAlloc) -> io::Result<u64>;
+    fn import_bo(&mut self, req: AbiBoImport) -> io::Result<u64>;
+    fn map_bo(&mut self, backend_handle: u64, req: AbiBoMap) -> io::Result<u64>;
+    fn free_bo(&mut self, backend_handle: u64) -> io::Result<()>;
+    fn create_queue(&mut self) -> io::Result<u64>;
+    fn close_queue(&mut self, backend_queue: u64) -> io::Result<()>;
+    fn submit_ibs(&mut self, backend_queue: u64, ibs: &[Ib], wait_fence: u64) -> io::Result<u64>;
+    fn wait_fence(&mut self, fence: u64, timeout_ns: u64) -> io::Result<bool>;
+    fn timestamp(&self) -> io::Result<u64>;
+    fn status(&self) -> BackendStatus;
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BoEntry {
+    backend_handle: u64,
+    bytes: u64,
+    mapped_iova: Option<u64>,
+    is_import: bool,
+    last_fence: u64,
+}
+
+/// Per-client `NativeAdreno ABI v2` state machine validating requests before calling [`KgslBackend`].
+pub struct NativeAdrenoSession<B: KgslBackend> {
+    backend: B,
+    next_handle: u64,
+    next_queue: u64,
+    bos: BTreeMap<u64, BoEntry>,
+    /// Client queue ID -> backend queue ID. Queue 0 is the implicit default queue opened with the session.
+    queues: BTreeMap<u64, u64>,
+    last_fence: u64,
+    retired_fence: u64,
+    shared_status: SharedStatus,
+}
+
+fn invalid(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+fn not_found(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, msg)
+}
+
+impl<B: KgslBackend> NativeAdrenoSession<B> {
+    /// Open a new session with default queue `0` bound to `default_backend_queue`.
+    pub fn new(backend: B, default_backend_queue: u64) -> Self {
+        let mut queues = BTreeMap::new();
+        queues.insert(0, default_backend_queue);
+        let st = backend.status();
+        let shared_status = SharedStatus {
+            magic: STATUS_PAGE_MAGIC,
+            version: STATUS_PAGE_VERSION,
+            seq: 0,
+            flags: st.flags,
+            submitted: 0,
+            global_retired: 0,
+            ring_retired: [0, 0],
+            fault_epoch: st.fault_epoch,
+            suspends: st.suspends as u32,
+            recovery_epoch: st.recovery_epoch,
+            reserved: [0; 5],
+        };
+        Self {
+            backend,
+            next_handle: 1,
+            next_queue: 1,
+            bos: BTreeMap::new(),
+            queues,
+            last_fence: 0,
+            retired_fence: 0,
+            shared_status,
+        }
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    pub fn query_params(&self) -> AbiParams {
+        self.backend.params()
+    }
+
+    pub fn device_info(&self) -> AbiDeviceInfo {
+        self.backend.device_info()
+    }
+
+    pub fn shared_status(&self) -> SharedStatus {
+        self.shared_status
+    }
+
+    pub fn timestamp(&self) -> io::Result<u64> {
+        self.backend.timestamp()
+    }
+
+    pub fn bo_alloc(&mut self, req: AbiBoAlloc) -> io::Result<u64> {
+        let max_bytes = self.backend.params().max_bo_bytes;
+        if req.bytes == 0 || req.bytes & (PAGE_BYTES - 1) != 0 || req.bytes > max_bytes {
+            return Err(invalid("invalid BO alloc size"));
+        }
+        if !(12..=24).contains(&req.align_log2) || req.contiguous > 1 {
+            return Err(invalid("invalid BO alloc alignment or contiguous flag"));
+        }
+        let backend_handle = self.backend.alloc_bo(req)?;
+        Ok(self.insert_bo(backend_handle, req.bytes, false))
+    }
+
+    pub fn bo_import(&mut self, req: AbiBoImport) -> io::Result<u64> {
+        let max_bytes = self.backend.params().max_bo_bytes;
+        if req.address == 0 || req.address & (PAGE_BYTES - 1) != 0 {
+            return Err(invalid("invalid BO import address"));
+        }
+        if req.bytes == 0 || req.bytes & (PAGE_BYTES - 1) != 0 || req.bytes > max_bytes {
+            return Err(invalid("invalid BO import size"));
+        }
+        let backend_handle = self.backend.import_bo(req)?;
+        Ok(self.insert_bo(backend_handle, req.bytes, true))
+    }
+
+    fn insert_bo(&mut self, backend_handle: u64, bytes: u64, is_import: bool) -> u64 {
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.bos.insert(handle, BoEntry { backend_handle, bytes, mapped_iova: None, is_import, last_fence: 0 });
+        handle
+    }
+
+    pub fn bo_map(&mut self, req: AbiBoMap) -> io::Result<u64> {
+        let info = self.backend.device_info();
+        if req.permissions & 1 == 0 || req.permissions & !3 != 0 {
+            return Err(invalid("BO map requires read permission and no unknown bits"));
+        }
+        if req.writeback > 1 || !(2..=3).contains(&req.shareability) {
+            return Err(invalid("invalid BO map cacheability or shareability"));
+        }
+        if req.reserved != 0 && req.reserved != MAP_FLAG_REQUIRE_UNCACHED {
+            return Err(invalid("unknown BO map reserved flag"));
+        }
+        if req.iova & (PAGE_BYTES - 1) != 0 {
+            return Err(invalid("BO map IOVA must be 4 KiB aligned"));
+        }
+        let entry = self.bos.get_mut(&req.handle).ok_or_else(|| not_found("unknown BO handle"))?;
+        let end = req.iova.checked_add(entry.bytes).ok_or_else(|| invalid("BO map IOVA overflows"))?;
+        let va_end = info.va_start.checked_add(info.va_size).ok_or_else(|| invalid("aperture overflows"))?;
+        if req.iova < info.va_start || end > va_end {
+            return Err(invalid("BO map range lies outside GPU aperture"));
+        }
+        let iova = self.backend.map_bo(entry.backend_handle, req)?;
+        entry.mapped_iova = Some(iova);
+        Ok(iova)
+    }
+
+    pub fn bo_free(&mut self, handle: u64) -> io::Result<()> {
+        let entry = self.bos.remove(&handle).ok_or_else(|| not_found("unknown BO handle"))?;
+        let _ = (entry.is_import, entry.last_fence);
+        self.backend.free_bo(entry.backend_handle)
+    }
+
+    pub fn create_queue(&mut self) -> io::Result<u64> {
+        let backend_queue = self.backend.create_queue()?;
+        let id = self.next_queue;
+        self.next_queue += 1;
+        self.queues.insert(id, backend_queue);
+        Ok(id)
+    }
+
+    pub fn close_queue(&mut self, queue: u64) -> io::Result<()> {
+        if queue == 0 {
+            return Err(invalid("cannot close default queue 0"));
+        }
+        let backend_queue = self.queues.remove(&queue).ok_or_else(|| not_found("unknown queue"))?;
+        self.backend.close_queue(backend_queue)
+    }
+
+    /// Decode and submit a Method 5 (`Submit` / `SubmitScoped`) record.
+    pub fn submit_method_5(&mut self, body: &[u8]) -> io::Result<u64> {
+        let submit = native_adreno::decode_submit(body)?;
+        self.dispatch_submit(&submit)
+    }
+
+    /// Decode and submit a Method 21 (`SubmitManifestFlex`) record.
+    pub fn submit_method_21(&mut self, body: &[u8]) -> io::Result<u64> {
+        let submit = native_adreno::decode_manifest_flex(body)?;
+        self.dispatch_submit(&submit)
+    }
+
+    pub fn wait_fence(&mut self, req: AbiWaitFence) -> io::Result<bool> {
+        if req.fence == 0 || req.fence > self.last_fence {
+            return Err(invalid("unknown or future fence"));
+        }
+        let done = self.backend.wait_fence(req.fence, req.timeout_ns)?;
+        if done && req.fence > self.retired_fence {
+            self.retired_fence = req.fence;
+            self.refresh_status();
+        }
+        Ok(done)
+    }
+
+    fn dispatch_submit(&mut self, submit: &Submit) -> io::Result<u64> {
+        let backend_queue = *self.queues.get(&submit.queue).ok_or_else(|| not_found("unknown queue"))?;
+        if submit.wait_fence > self.last_fence {
+            return Err(invalid("wait_fence refers to an unissued fence"));
+        }
+        let mut resolved_ibs = Vec::with_capacity(submit.buffers.len());
+        for ib in &submit.buffers {
+            let entry = self.bos.get(&ib.handle).ok_or_else(|| not_found("IB references unknown BO"))?;
+            let base = entry.mapped_iova.ok_or_else(|| invalid("IB references unmapped BO"))?;
+            if ib.iova < base {
+                return Err(invalid("IB IOVA below BO mapping base"));
+            }
+            let off = ib.iova - base;
+            let end = off.checked_add(ib.bytes).ok_or_else(|| invalid("IB range overflows"))?;
+            if end > entry.bytes {
+                return Err(invalid("IB range exceeds BO size"));
+            }
+            resolved_ibs.push(Ib { handle: entry.backend_handle, iova: ib.iova, bytes: ib.bytes });
+        }
+        self.validate_scoped(&submit.scoped)?;
+        self.validate_accesses(&submit.accesses)?;
+
+        let fence = self.backend.submit_ibs(backend_queue, &resolved_ibs, submit.wait_fence)?;
+        if fence == 0 {
+            return Err(io::Error::other("backend returned zero fence"));
+        }
+        self.last_fence = self.last_fence.max(fence);
+        for ib in &submit.buffers {
+            if let Some(entry) = self.bos.get_mut(&ib.handle) {
+                entry.last_fence = fence;
+            }
+        }
+        for s in &submit.scoped {
+            if let Some(entry) = self.bos.get_mut(&s.handle) {
+                entry.last_fence = fence;
+            }
+        }
+        for a in &submit.accesses {
+            if let Some(entry) = self.bos.get_mut(&a.handle) {
+                entry.last_fence = fence;
+            }
+        }
+        self.refresh_status();
+        Ok(fence)
+    }
+
+    fn validate_scoped(&self, scoped: &[ScopedImport]) -> io::Result<()> {
+        for s in scoped {
+            let entry = self.bos.get(&s.handle).ok_or_else(|| not_found("scoped import references unknown BO"))?;
+            let base = entry.mapped_iova.ok_or_else(|| invalid("scoped import references unmapped BO"))?;
+            if s.iova != base {
+                return Err(invalid("scoped import IOVA does not match BO mapping base"));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_accesses(&self, accesses: &[Access]) -> io::Result<()> {
+        for a in accesses {
+            let entry = self.bos.get(&a.handle).ok_or_else(|| not_found("manifest access references unknown BO"))?;
+            let end = a.offset.checked_add(a.bytes).ok_or_else(|| invalid("manifest access overflows"))?;
+            if end > entry.bytes {
+                return Err(invalid("manifest access exceeds BO size"));
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_status(&mut self) {
+        let st = self.backend.status();
+        self.shared_status.seq = self.shared_status.seq.wrapping_add(1);
+        self.shared_status.flags = st.flags;
+        self.shared_status.submitted = self.last_fence as u32;
+        self.shared_status.global_retired = self.retired_fence as u32;
+        self.shared_status.fault_epoch = st.fault_epoch;
+        self.shared_status.suspends = st.suspends as u32;
+        self.shared_status.recovery_epoch = st.recovery_epoch;
+        self.shared_status.seq = self.shared_status.seq.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_adreno::{
+        ABI_VERSION, ACCESS_FLAG_READ, ACCESS_FLAG_WRITE, ENTRY_BYTES, FLEX_HEADER_BYTES, MANIFEST_FLAG_COMPLETE,
+        MANIFEST_FLAG_HAS_MANIFEST, PARAMS_HOST_IMPORT, PARAMS_STATUS_PAGE, PARAMS_SUBMIT_MANIFEST_FLEX,
+        SCOPED_IMPORTS_FLAG, SCOPED_IMPORT_READ_WRITE, SUBMIT_SCOPED_BYTES,
+    };
+
+    struct MockKgsl {
+        next_bo: u64,
+        next_q: u64,
+        next_fence: u64,
+        freed: Vec<u64>,
+        closed_queues: Vec<u64>,
+        submitted: Vec<(u64, usize, u64)>,
+    }
+
+    impl Default for MockKgsl {
+        fn default() -> Self {
+            Self {
+                next_bo: 100,
+                next_q: 10,
+                next_fence: 1,
+                freed: Vec::new(),
+                closed_queues: Vec::new(),
+                submitted: Vec::new(),
+            }
+        }
+    }
+
+    impl KgslBackend for MockKgsl {
+        fn device_info(&self) -> AbiDeviceInfo {
+            AbiDeviceInfo {
+                chip_id: 0x4305_0a01,
+                va_start: 0x1_0000_0000,
+                va_size: 0x1_0000_0000,
+                ..Default::default()
+            }
+        }
+
+        fn params(&self) -> AbiParams {
+            AbiParams {
+                abi_version: ABI_VERSION,
+                input_bits: 33,
+                output_bits: 36,
+                flags: PARAMS_HOST_IMPORT | PARAMS_STATUS_PAGE | PARAMS_SUBMIT_MANIFEST_FLEX,
+                max_bo_bytes: 256 << 20,
+            }
+        }
+
+        fn alloc_bo(&mut self, _req: AbiBoAlloc) -> io::Result<u64> {
+            let h = self.next_bo;
+            self.next_bo += 1;
+            Ok(h)
+        }
+
+        fn import_bo(&mut self, _req: AbiBoImport) -> io::Result<u64> {
+            let h = self.next_bo;
+            self.next_bo += 1;
+            Ok(h)
+        }
+
+        fn map_bo(&mut self, _backend_handle: u64, req: AbiBoMap) -> io::Result<u64> {
+            Ok(req.iova)
+        }
+
+        fn free_bo(&mut self, backend_handle: u64) -> io::Result<()> {
+            self.freed.push(backend_handle);
+            Ok(())
+        }
+
+        fn create_queue(&mut self) -> io::Result<u64> {
+            let q = self.next_q;
+            self.next_q += 1;
+            Ok(q)
+        }
+
+        fn close_queue(&mut self, backend_queue: u64) -> io::Result<()> {
+            self.closed_queues.push(backend_queue);
+            Ok(())
+        }
+
+        fn submit_ibs(&mut self, backend_queue: u64, ibs: &[Ib], wait_fence: u64) -> io::Result<u64> {
+            let f = self.next_fence;
+            self.next_fence += 1;
+            self.submitted.push((backend_queue, ibs.len(), wait_fence));
+            Ok(f)
+        }
+
+        fn wait_fence(&mut self, _fence: u64, _timeout_ns: u64) -> io::Result<bool> {
+            Ok(true)
+        }
+
+        fn timestamp(&self) -> io::Result<u64> {
+            Ok(123_456)
+        }
+
+        fn status(&self) -> BackendStatus {
+            BackendStatus { fault_epoch: 1, recovery_epoch: 2, ..Default::default() }
+        }
+    }
+
+    fn write_ib(buf: &mut [u8], handle: u64, iova: u64, bytes: u64) {
+        buf[0..8].copy_from_slice(&handle.to_le_bytes());
+        buf[8..16].copy_from_slice(&iova.to_le_bytes());
+        buf[16..24].copy_from_slice(&bytes.to_le_bytes());
+    }
+
+    fn write_access(buf: &mut [u8], handle: u64, offset_pages: u32, pages_and_flags: u32, cpu_tag: u64) {
+        buf[0..8].copy_from_slice(&handle.to_le_bytes());
+        buf[8..12].copy_from_slice(&offset_pages.to_le_bytes());
+        buf[12..16].copy_from_slice(&pages_and_flags.to_le_bytes());
+        buf[16..24].copy_from_slice(&cpu_tag.to_le_bytes());
+    }
+
+    #[test]
+    fn full_session_lifecycle_validates_and_tracks_fences() {
+        let mut s = NativeAdrenoSession::new(MockKgsl::default(), 9);
+        let q = s.create_queue().unwrap();
+        let ib_bo = s.bo_alloc(AbiBoAlloc { bytes: 8192, align_log2: 12, contiguous: 0 }).unwrap();
+        let tex_bo = s.bo_import(AbiBoImport { address: 0x2000_0000, bytes: 16384 }).unwrap();
+        let ib_iova = s
+            .bo_map(AbiBoMap {
+                handle: ib_bo,
+                iova: 0x1_0000_0000,
+                permissions: 1,
+                writeback: 0,
+                shareability: 2,
+                reserved: 0,
+            })
+            .unwrap();
+        let tex_iova = s
+            .bo_map(AbiBoMap {
+                handle: tex_bo,
+                iova: 0x1_0001_0000,
+                permissions: 3,
+                writeback: 0,
+                shareability: 2,
+                reserved: 0,
+            })
+            .unwrap();
+
+        // Method 5 scoped submit
+        let mut m5 = vec![0u8; SUBMIT_SCOPED_BYTES];
+        m5[0..4].copy_from_slice(&1u32.to_le_bytes());
+        m5[4..8].copy_from_slice(&(SCOPED_IMPORTS_FLAG | 1).to_le_bytes());
+        m5[8..16].copy_from_slice(&q.to_le_bytes());
+        write_ib(&mut m5[32..56], ib_bo, ib_iova + 64, 128);
+        write_ib(&mut m5[56..80], tex_bo, tex_iova, SCOPED_IMPORT_READ_WRITE);
+        let f1 = s.submit_method_5(&m5).unwrap();
+        assert_eq!(f1, 1);
+
+        // Method 21 flex submit referencing f1
+        let mut m21 = vec![0u8; FLEX_HEADER_BYTES + 2 * ENTRY_BYTES];
+        m21[0..4].copy_from_slice(&1u32.to_le_bytes());
+        m21[4..8].copy_from_slice(&1u32.to_le_bytes());
+        m21[8..12].copy_from_slice(&(MANIFEST_FLAG_HAS_MANIFEST | MANIFEST_FLAG_COMPLETE).to_le_bytes());
+        m21[16..24].copy_from_slice(&0u64.to_le_bytes()); // default queue 0
+        m21[24..32].copy_from_slice(&f1.to_le_bytes());
+        write_ib(&mut m21[48..72], ib_bo, ib_iova, 64);
+        write_access(&mut m21[72..96], tex_bo, 1, 2 | ACCESS_FLAG_READ | ACCESS_FLAG_WRITE, 0);
+        let f2 = s.submit_method_21(&m21).unwrap();
+        assert_eq!(f2, 2);
+
+        assert!(s.wait_fence(AbiWaitFence { fence: f2, timeout_ns: 0 }).unwrap());
+        let st = s.shared_status();
+        assert_eq!(st.magic, STATUS_PAGE_MAGIC);
+        assert_eq!(st.seq & 1, 0);
+        assert_eq!((st.submitted, st.global_retired), (2, 2));
+
+        s.bo_free(tex_bo).unwrap();
+        s.bo_free(ib_bo).unwrap();
+        s.close_queue(q).unwrap();
+        assert_eq!(s.backend().freed, vec![101, 100]);
+        assert_eq!(s.backend().closed_queues, vec![10]);
+        assert_eq!(s.backend().submitted, vec![(10, 1, 0), (9, 1, 1)]);
+    }
+
+    #[test]
+    fn rejects_ownership_bounds_and_queue_violations() {
+        let mut s = NativeAdrenoSession::new(MockKgsl::default(), 9);
+        assert!(s.close_queue(0).is_err());
+        assert!(s.bo_free(999).is_err());
+        assert!(s.wait_fence(AbiWaitFence { fence: 1, timeout_ns: 0 }).is_err());
+
+        let bo = s.bo_alloc(AbiBoAlloc { bytes: 4096, align_log2: 12, contiguous: 0 }).unwrap();
+        // Outside GPU aperture
+        assert!(s
+            .bo_map(AbiBoMap { handle: bo, iova: 0x1000, permissions: 1, writeback: 0, shareability: 2, reserved: 0 })
+            .is_err());
+        // Missing read permission
+        assert!(s
+            .bo_map(AbiBoMap {
+                handle: bo,
+                iova: 0x1_0000_0000,
+                permissions: 2,
+                writeback: 0,
+                shareability: 2,
+                reserved: 0
+            })
+            .is_err());
+
+        // Submit with unmapped BO fails
+        let mut m21 = vec![0u8; FLEX_HEADER_BYTES + ENTRY_BYTES];
+        m21[0..4].copy_from_slice(&1u32.to_le_bytes());
+        write_ib(&mut m21[48..72], bo, 0x1_0000_0000, 64);
+        assert!(s.submit_method_21(&m21).is_err());
+
+        // Map then exceed BO size
+        s.bo_map(AbiBoMap {
+            handle: bo,
+            iova: 0x1_0000_0000,
+            permissions: 1,
+            writeback: 0,
+            shareability: 2,
+            reserved: 0,
+        })
+        .unwrap();
+        write_ib(&mut m21[48..72], bo, 0x1_0000_0ff0, 32);
+        assert!(s.submit_method_21(&m21).is_err());
+
+        // Double free rejected
+        s.bo_free(bo).unwrap();
+        assert!(s.bo_free(bo).is_err());
+    }
+}
