@@ -10,9 +10,10 @@ Check the lengths and bare variant before supplying either address.
 
 ---
 diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 6acdaa0f8785c5913b6c3b8868e409b585cc4e47..af8a3f2862e225d12abd7116f86a2c9292124252 100644
 --- a/crates/metal2vulkan-runtime/src/encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/encoder.rs
-@@ -2277,6 +2277,7 @@
+@@ -2306,6 +2306,7 @@ impl Parameters {
                  }
                  // A compute content has none of these (`pipeline::interface`).
                  FieldValue::Word(_)
@@ -21,9 +22,10 @@ diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-ru
                  | FieldValue::TessellationFactors
                  | FieldValue::PatchIndices
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index d911dcf1041bf22fcdaf7698c4bcab6505d79790..7ce38f15a2757297e84a933ee572a85afb91a683 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
-@@ -1029,6 +1029,8 @@
+@@ -1029,6 +1029,8 @@ pub(crate) enum FieldValue {
      /// A `u64`: the address of the ring's zero range (`Ring::zero`), where a checked load outside
      /// its buffer reads (the translator's `PushField::ZeroAddress`).
      ZeroAddress,
@@ -33,19 +35,20 @@ diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-r
      TextureId(u32),
      /// A `u64`: the `gpuResourceID` of the sampler state bound at the slot, 0 where none is.
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index f5acb3601531c2554f842d5b0b44c2b82e5a0513..12492c664b7c907d1deee8e407670dbad3c8f109 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -130,7 +130,7 @@
-     specialize, Axis, BufferKind, CombinedSampler, MeshPipelineDescriptor, NumberedSampler,
-     PrecisionNote, PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor,
+@@ -131,7 +131,7 @@ use metal2vulkan::pipeline::{
+     MeshPipelineDescriptor,
+     NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor,
      RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey, Stage,
 -    StageEntries, StageSource, VertexStride,
 +    StageEntries, StageSource, VertexStride, RENDER_CONSTANT_MAX, RENDER_CONSTANT_MIN,
  };
  use metal2vulkan::Budget;
  use std::ffi::CString;
-@@ -231,7 +231,7 @@
-
+@@ -242,7 +242,7 @@ pub(crate) const TABLES: usize = 4;
+ 
  /// Where a draw's field goes: a byte offset of the push range, or of a function's parameter block
  /// (its table's), which a draw writes into the parameter ring.
 -#[derive(Clone, Copy)]
@@ -53,10 +56,10 @@ diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-run
  pub(crate) enum DrawPlace {
      Push(u32),
      Block(usize, u32),
-@@ -503,10 +503,93 @@
+@@ -529,10 +529,93 @@ const DYNAMIC: [vk::DynamicState; 17] = [
      vk::DynamicState::BLEND_CONSTANTS,
  ];
-
+ 
 +/// Byte length and device address, indexed by the vertex and fragment tables. Device addresses
 +/// are resolved once per compiled content. Neither the translator nor its cache sees an address.
 +type ConstantAddresses = [Option<(u32, u64)>; 2];
@@ -147,7 +150,7 @@ diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-run
      /// On a device without the attachment feedback loop, the render pass object of the own inputs
      /// form of the content's attachment formats and samples that its `VkPipeline`s of
      /// [`cells`](Self::cells) are made against (`crate::render_pass`), held while they live; `None`
-@@ -922,6 +1005,7 @@
+@@ -950,6 +1033,7 @@ impl Bare {
          core: &Core,
          bare: &RenderPipeline,
          own: &Draws,
@@ -155,7 +158,7 @@ diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-run
          (window, twin): ((bool, u32), bool),
          content: &Content,
      ) -> Result<(Vec<Module>, Vec<Module>), Error> {
-@@ -932,12 +1016,29 @@
+@@ -960,12 +1044,29 @@ impl Bare {
              .enabled()
              .features
              .contains(&metal2vulkan::device::VkFeature::NullDescriptor);
@@ -186,7 +189,7 @@ diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-run
              && of_bare.blocks == own.blocks
              && of_bare.own_pixel == own.own_pixel
              && of_bare.fetched == own.fetched;
-@@ -1562,6 +1663,7 @@
+@@ -1610,6 +1711,7 @@ fn draws(
      arrays: u8,
      mesh: bool,
      occupancy: bool,
@@ -194,7 +197,7 @@ diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-run
  ) -> Result<(Draws, Numbering), Error> {
      let translated = &pipeline.interface;
      if !pipeline
-@@ -1832,6 +1934,9 @@
+@@ -1880,6 +1982,9 @@ fn draws(
                      continue;
                  }
                  PushField::ZeroAddress => FieldValue::ZeroAddress,
@@ -204,7 +207,7 @@ diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-run
                  PushField::TessellationFactorAddress => FieldValue::TessellationFactors,
                  PushField::PatchIndexAddress => FieldValue::PatchIndices,
                  PushField::ControlPointIndexAddress => FieldValue::ControlPointIndices,
-@@ -1900,6 +2005,9 @@
+@@ -1948,6 +2053,9 @@ fn draws(
              _ => return Err(draw_input(DrawInputCause::ArgumentBlockAddress)),
          }
      }
@@ -214,7 +217,7 @@ diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-run
      if push_len > window {
          return Err(draw_input(DrawInputCause::PushBytes));
      }
-@@ -2549,12 +2657,14 @@
+@@ -2708,12 +2816,14 @@ impl RenderCompiled {
              .enabled()
              .features
              .contains(&metal2vulkan::device::VkFeature::NullDescriptor);
@@ -229,15 +232,15 @@ diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-run
          )?;
          // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
          // makes such a texture.
-@@ -2649,6 +2759,7 @@
-                             core,
-                             bare_pipe,
-                             &draws,
-+                            addresses,
-                             (window, twin),
-                             &content,
-                         )?),
-@@ -2676,6 +2787,7 @@
+@@ -2809,6 +2919,7 @@ impl RenderCompiled {
+                                 core,
+                                 bare_pipe,
+                                 &draws,
++                                addresses,
+                                 (window, twin),
+                                 &content,
+                             )?),
+@@ -2839,6 +2950,7 @@ impl RenderCompiled {
          };
          Ok(RenderCompiled {
              core: Arc::clone(core),
@@ -245,10 +248,10 @@ diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-run
              pass,
              stages,
              fixed,
-@@ -3570,6 +3682,24 @@
+@@ -3794,6 +3906,24 @@ fn compile_render<T>(
  mod large_render_tests {
      use super::*;
-
+ 
 +    #[test]
 +    fn render_constants_match_exactly_one_field_per_stage() {
 +        let size = RENDER_CONSTANT_MIN as u32;
@@ -271,9 +274,10 @@ diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-run
          Error::Vulkan {
              call: "vkCreateGraphicsPipelines",
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 30f9e867c0dcb6e09c06817412f890de919ae689..f06c40461d24a60ae9f026c590cccfc643ce2268 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -6979,6 +6979,9 @@
+@@ -7531,6 +7531,9 @@ fn fill_push(
                  bytes[at..at + 8].copy_from_slice(&tables.bounds(slot));
              }
              FieldValue::ZeroAddress => bytes[at..at + 8].copy_from_slice(&zero.to_le_bytes()),
@@ -284,6 +288,7 @@ diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vu
                  let id = (tables.texture(slot)).map_or(0, |t| {
                      // An in-place slot's word: bit 31, its colour, and its own element's index,
 diff --git a/crates/metal2vulkan-runtime/src/ring.rs b/crates/metal2vulkan-runtime/src/ring.rs
+index 8eb8bbc1da4c2b2bba7d958890b8a8808eceb278..dcf86f237fb4a892fb0c0fa05bf9e48520757afb 100644
 --- a/crates/metal2vulkan-runtime/src/ring.rs
 +++ b/crates/metal2vulkan-runtime/src/ring.rs
 @@ -2,6 +2,8 @@
@@ -295,19 +300,19 @@ diff --git a/crates/metal2vulkan-runtime/src/ring.rs b/crates/metal2vulkan-runti
  //!
  //! The ring is made of 2 MiB blocks, each split into chunks of 64 KiB, each chunk at a multiple of
  //! the ring's alignment (at least 16) in the device address space: 32 where Vulkan places the
-@@ -705,7 +707,7 @@
+@@ -705,7 +707,7 @@ pub(crate) fn copy_unit(core: &Core) -> u64 {
      limits.robust_storage_buffer_access_size_alignment.max(4)
  }
-
+ 
 -/// A command buffer's part of the ring: the chunks it took, the last one being written, and the
 +/// A command buffer or render content's part of the ring: the chunks it took, the last one being written, and the
  /// blocks of its own its writes longer than a chunk took.
  #[derive(Default)]
  pub(crate) struct Writes {
-@@ -726,6 +728,19 @@
+@@ -726,6 +728,19 @@ impl Writes {
          self.write_at(core, bytes, core.ring.align, (0, 0))
      }
-
+ 
 +    /// A shader's immutable table. Keep its last vector in the allocation and clear its unused
 +    /// bytes, including where a large table takes a block of its own. The ring type is coherent
 +    /// even on devices where the consumer's imported pages are not.
@@ -324,7 +329,7 @@ diff --git a/crates/metal2vulkan-runtime/src/ring.rs b/crates/metal2vulkan-runti
      /// Copies `bytes`, a `set_bytes` copy of a compute encoder, into the ring as [`write`]
      /// does, with its tail zeroed up to its bound ([`copy_unit`]), within its chunk or its block
      /// of its own: a view of it, whose range is that bound (`crate::bound`), and a kernel that
-@@ -778,9 +793,8 @@
+@@ -778,9 +793,8 @@ impl Writes {
              return self.write_own(core, bytes, align, own);
          }
          let (chunk, offset) = self.take(core, len + tail, align)?;
@@ -336,7 +341,7 @@ diff --git a/crates/metal2vulkan-runtime/src/ring.rs b/crates/metal2vulkan-runti
          unsafe {
              std::ptr::copy_nonoverlapping(
                  bytes.as_ptr(),
-@@ -825,7 +839,7 @@
+@@ -825,7 +839,7 @@ impl Writes {
          tail: u64,
      ) -> Result<Placed, Error> {
          // A slice is at most `isize::MAX` bytes, `align` at most 256 and `tail` less than a copy's
@@ -345,7 +350,7 @@ diff --git a/crates/metal2vulkan-runtime/src/ring.rs b/crates/metal2vulkan-runti
          let len = bytes.len() as u64 + (align - 1) + tail;
          if len > core.max_block_len {
              return Err(Error::Limit(Limit::BlockLen {
-@@ -835,7 +849,7 @@
+@@ -835,7 +849,7 @@ impl Writes {
          }
          let (made, address, host) = make(core, len)?;
          let skew = address.next_multiple_of(align) - address;
@@ -355,9 +360,10 @@ diff --git a/crates/metal2vulkan-runtime/src/ring.rs b/crates/metal2vulkan-runti
          unsafe {
              std::ptr::copy_nonoverlapping(bytes.as_ptr(), host.at(skew).as_ptr(), bytes.len());
 diff --git a/crates/metal2vulkan-runtime/src/tests/translator_fields.rs b/crates/metal2vulkan-runtime/src/tests/translator_fields.rs
+index 4be5f22b9f52b5ea9198fe64ff9006481e189b86..d59479fd8309e9ee36401abe048cd6705414422c 100644
 --- a/crates/metal2vulkan-runtime/src/tests/translator_fields.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/translator_fields.rs
-@@ -125,6 +125,7 @@
+@@ -125,6 +125,7 @@ const STAGE_MODULE: &[(&str, Verdict)] = &[
      ("stage", Applied),
      ("entry_point", Applied),
      ("spirv", Applied),
@@ -365,6 +371,3 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/translator_fields.rs b/crates
      ("specialization", Applied),
      ("required_subgroup_size", Applied),
      ("stage_flags", Applied),
-
---
-2.51.0

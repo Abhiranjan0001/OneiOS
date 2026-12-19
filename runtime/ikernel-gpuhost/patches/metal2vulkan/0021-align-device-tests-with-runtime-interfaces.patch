@@ -9,10 +9,11 @@ cases with the test matrix and pass the expected Core reference.
 
 ---
 diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index 095c5446f4c7069f7658437c73661fa4a177c366..c695c27aaa41fa26e7ef4159549044fd38df25f4 100644
 --- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-@@ -43,11 +43,14 @@
-
+@@ -46,11 +46,14 @@ pub(crate) mod on_device {
+ 
      #[test]
      fn fetch_two_plane_codes_reads_the_render_target() {
 -        for format in [PixelFormat::RGB84442P, PixelFormat::RGB84202P] {
@@ -29,9 +30,10 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulka
                      return;
                  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 37fe2f4b05487438e27ac1ef733771552ec242df..f7665d9cf7271eecda9513ea157757186dd162e7 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -492,6 +492,8 @@
+@@ -501,6 +501,8 @@ labels! {
      FetchA8 = "fetch_a8",
      FetchArray = "fetch_array",
      FetchModifierPlane = "fetch_modifier_plane",
@@ -39,11 +41,12 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulk
 +    FetchTwoPlane444 = "fetch_two_plane_444",
      FetchOrdered = "fetch_ordered",
      FetchOverlapping = "overlapping_fetch",
-     FetchMixed = "mixed_fetch",
+     FetchOverlappingInstances = "overlapping_instances_fetch",
 diff --git a/crates/metal2vulkan-runtime/src/tests/present.rs b/crates/metal2vulkan-runtime/src/tests/present.rs
+index a303193c1b54136aabedc834111206ab1cebac56..4ceb8aca2b9d2f0676b4dd2134744ac0aa10fd46 100644
 --- a/crates/metal2vulkan-runtime/src/tests/present.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/present.rs
-@@ -503,7 +503,7 @@
+@@ -503,7 +503,7 @@ mod on_device {
                      ] {
                          check.color_attachments[0].load_action = action;
                          check.render_target_width = width;
@@ -52,6 +55,3 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/present.rs b/crates/metal2vul
                          assert!(mapped.colors[0].as_ref().unwrap().load == expected);
                      }
                      drop(check);
-
---
-2.51.0

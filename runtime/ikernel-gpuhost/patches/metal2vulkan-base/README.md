@@ -1,7 +1,7 @@
 # Metal2Vulkan patch mapping
 
 The native GPU build uses [Metal2Vulkan 13d88d6e](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec)
-with the 47 patches in [iDroid c554e1d0 manifest order](https://github.com/tiann/iDroid/blob/c554e1d05e7e70794c91dd455c6fee82175e46c1/gpu/patches/metal2vulkan/series).
+with the 98 patches in [iDroid ab9709aa manifest order](https://github.com/tiann/iDroid/blob/ab9709aa20dbaf95ee869b212f636d0078855cc0/gpu/patches/metal2vulkan/series).
 Every manifest entry applies in full. The builder then applies the individual
 [runtime overlays](../metal2vulkan) and [rendering overlays](../../../../userland/metal/ikernel-patches/metal2vulkan)
 in filename order within each directory. This directory records the migration only.
@@ -42,8 +42,29 @@ prefix. The table pairs old file numbers with one-based manifest positions.
   descriptions. Runtime 0018 keeps the new texture-row symbols and gives
   render constants distinct cache versions. With the two additional
   upstream patches the cache version reaches 2478 before the local
-  changes. Runtime 0018 advances to 2479 and 0025 to 2480. The XR
-  shader change therefore cannot reuse an earlier lowering.
+  changes. At iDroid ab9709aa, runtime 0018 sets the cache semantics version to 2490 and
+  the artifact format to 637 over the upstream values.
 * Rendering 0001 preserves the upstream ordered-subpass test for pipelines
   reading inputs and handles dynamic colour fetch. Rendering 0003 tracks
   cross-pixel barriers alongside position 38's split-fetch state.
+
+## iDroid ab9709aa update (December 18)
+
+The manifest grew from 47 to 98 entries. Every entry still applies in full.
+Source preparation produced tree `979e71830a4a2a0dbde3b228b7f18751665f3289` after the
+manifest and `89244936f8553e519bf6a01c3403b858cc84c2e2` after all 129 patches.
+
+| OneiOS patch | Change at this pin |
+| --- | --- |
+| Runtime 0025 | Removed. Upstream "A site calls the extended-range decode in a branch" skips the inactive XR filter arithmetic. |
+| Runtime 0000-1, 0000-2 | Kept beside the new upstream Mali rows. The Mali driver tests now expect `NonCoherentHostImports`. |
+| Runtime 0004 | Rebased onto the upstream render-pass barrier changes. |
+| Runtime 0005 | A command buffer with no GPU work that joins an open group defers its new upstream submitted handlers with its scheduled ones. |
+| Runtime 0008 | Kept beside upstream's check that rejects a GPU calibration older than command submission. Its floor still bounds every placement. |
+| Runtime 0009, 0015, 0019, 0021 | Rebased onto new imports, bindings and labels. |
+| Runtime 0018 | Rebased onto the new cache versions (2490 and 637). |
+| Rendering 0001 | Upstream now turns on rasterization order with the feedback loop. Only the dynamic-rendering blend flag remains. |
+| Rendering 0003 | The pre-move runs before `begin()` walks the attachments. Upstream no longer defers in `Recording`. |
+| Rendering 0005 | Upstream allows render-target usage with a swizzle. The swizzle check refuses shader writes only. |
+
+The other patches applied with new context only.

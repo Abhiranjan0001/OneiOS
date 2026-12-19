@@ -1,8 +1,35 @@
 # iDroid GPU patch inventory
 
+## GPU compatibility at the December 18 iDroid update
+
+`oneios-tool build ikernel gpu` reads the [iDroid ab9709aa source lock](https://github.com/tiann/iDroid/blob/ab9709aa20dbaf95ee869b212f636d0078855cc0/gpu/sources.lock).
+The pinned Reims, Metal2Vulkan and Mesa commits are the same as at `c554e1d0`. The lock adds a
+`panvk` line that has no patch series. The [port notes](idroid-ab9709aa.md) list each changed patch.
+
+| Component | Upstream base | iDroid | Runtime | Userland | Total |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Reims](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817) | `35ae0d81` | 54 | 21 | 3 | 78 |
+| [Metal2Vulkan](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec) | `13d88d6e` | 98 | 26 | 5 | 129 |
+| [Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa/-/commit/fe24cbaefe403aad62f8f4705612a68cbf68cc9a) | `fe24cbae` | 1 | 11 | 0 | 12 |
+
+- **Reims.** The [Reims mapping](../../runtime/ikernel-gpuhost/patches/reims-vgpu/README.md)
+  records the three rebased patches and the new userland 0003. That patch keeps
+  [iDroid #3422](https://github.com/tiann/iDroid/pull/3422)'s submission-time presents behind
+  `IKERNEL_QUEUE_DISPLAY=1` on Android.
+- **Metal2Vulkan.** The [migration table](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md)
+  records the 13 reworked patches and runtime 0025, which upstream replaced.
+
+### Verification
+
+A clean replay of `ab9709aa` applied all 207 Reims and Metal2Vulkan patches with no skipped
+entries. Reims ended at tree `da97ad8c` and Metal2Vulkan at `89244936`. The Mesa fetch was not
+replayed here, and its series did not change. Host checks passed for the Metal2Vulkan runtime
+and translator test builds and for 85 runtime unit tests. The Reims library passed an
+`aarch64-linux-android` check. No Android library was linked and no phone ran this revision.
+
 ## GPU compatibility at the December 16 iDroid update
 
-`oneios-tool build ikernel gpu` reads the [iDroid c554e1d0 source lock](https://github.com/tiann/iDroid/blob/c554e1d05e7e70794c91dd455c6fee82175e46c1/gpu/sources.lock).
+At that update, `oneios-tool build ikernel gpu` read the [iDroid c554e1d0 source lock](https://github.com/tiann/iDroid/blob/c554e1d05e7e70794c91dd455c6fee82175e46c1/gpu/sources.lock).
 The host, recorder, Vulkan shim and bundle headers use that same checkout.
 The [manifest format](https://github.com/tiann/iDroid/pull/2130) defines upstream order.
 Sorting the upstream filenames would change it. Each entry applies as its own

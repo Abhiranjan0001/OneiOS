@@ -12,9 +12,11 @@ Port OneiOS's texture descriptor and view-cast fixes onto metal2vulkan a8ff25327
    TextureSwizzleWithWrites.
 2. view_type_check() (rt 0035): allow Metal's 1D <-> 1DArray and 2DMultisample <->
    2DMultisampleArray view casts and 2DMultisampleArray slice subranges.
+Rebased onto iDroid ab9709aa: upstream allows render-target usage with a swizzle, so swizzle_check refuses shader writes alone.
+
 ---
 diff --git a/crates/metal2vulkan-runtime/src/tests/cube_views.rs b/crates/metal2vulkan-runtime/src/tests/cube_views.rs
-index 2a0458c..4ff2777 100644
+index 2a0458cc6e492d3f10a9394eb38f02fbee7d6373..4ff2777cd65913e57da6d4110b41924a4c7c67c4 100644
 --- a/crates/metal2vulkan-runtime/src/tests/cube_views.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/cube_views.rs
 @@ -604,3 +604,44 @@ mod on_device {
@@ -63,10 +65,10 @@ index 2a0458c..4ff2777 100644
 +    ));
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
-index 6ea0f81..ec1dd4e 100644
+index c1a7a5b66f2d8b5a8fd2e8fedf095a18764f9c21..1cc93952eb94e0dd09b1811200dc2eeabddb79d9 100644
 --- a/crates/metal2vulkan-runtime/src/tests/mod.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
-@@ -231,6 +231,7 @@ mod surface_modifiers;
+@@ -232,6 +232,7 @@ mod surface_modifiers;
  mod surface_release;
  mod suspend;
  mod swizzle;
@@ -76,10 +78,10 @@ index 6ea0f81..ec1dd4e 100644
  mod texture_accesses;
 diff --git a/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs b/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs
 new file mode 100644
-index 0000000..8b17c7a
+index 0000000000000000000000000000000000000000..ae3de885315bacfc138f42400eb06fb2f317f479
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,52 @@
 +//! A swizzle and Metal's unknown usage (`MTLTextureUsageUnknown`, 0): the usage a texture's own
 +//! descriptor takes is read usage alone where it is swizzled, so it is not refused as a swizzle
 +//! with writes.
@@ -124,29 +126,30 @@ index 0000000..8b17c7a
 +    let read = descriptor(TextureUsage::SHADER_READ, SWAP);
 +    assert_eq!(own_usage(&read), TextureUsage::SHADER_READ);
 +    assert!(swizzle_check(&read, own_usage(&read)).is_ok());
-+    for writes in [TextureUsage::SHADER_WRITE, TextureUsage::RENDER_TARGET] {
-+        let d = descriptor(TextureUsage::SHADER_READ.union(writes), SWAP);
-+        assert!(refused_with_writes(swizzle_check(&d, own_usage(&d))), "{writes:?}");
-+    }
++    let d = descriptor(TextureUsage::SHADER_READ.union(TextureUsage::SHADER_WRITE), SWAP);
++    assert!(refused_with_writes(swizzle_check(&d, own_usage(&d))));
++    // Render targets store unswizzled through identity attachment views.
++    let d = descriptor(TextureUsage::SHADER_READ.union(TextureUsage::RENDER_TARGET), SWAP);
++    assert!(swizzle_check(&d, own_usage(&d)).is_ok());
 +    let plain = descriptor(ALL, TextureSwizzleChannels::DEFAULT);
 +    assert!(swizzle_check(&plain, own_usage(&plain)).is_ok());
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index eddecf7..1f31e7f 100644
+index eef0657c173bcdecd7b32511ac30999442b40d80..86fc55d6675f88e01283e85bceb38194231dab3a 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -3965,15 +3965,34 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
+@@ -4120,13 +4120,32 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
      }
  }
  
--/// The checks a texture's own descriptor takes, Metal's: [`checked`]'s, and a swizzle only of
--/// read usage. With the shape and the usage taken.
+-/// The checks a texture's own descriptor takes: [`checked`]'s, and no shader-write usage with a
+-/// swizzle (render targets store unswizzled through identity attachment views).
 -fn own_checks(d: &TextureDescriptor) -> Result<(Shape, TextureUsage), Error> {
 -    let (shape, usage) = checked(d)?;
 +/// The usage a texture's own descriptor takes ([`usage_taken`]), but read usage alone for Metal's
 +/// unknown usage with a swizzle: shaders read and sample it and its views take other formats,
-+/// and nothing writes or renders into it, whose swizzle Metal applies to reads alone (a texture's
-+/// own swizzle with writes is Metal's [`Refusal::TextureSwizzleWithWrites`]).
++/// and nothing writes into it, whose swizzle Metal applies to reads alone (a texture's own
++/// swizzle with shader writes is Metal's [`Refusal::TextureSwizzleWithWrites`]).
 +pub(crate) fn own_usage(d: &TextureDescriptor) -> TextureUsage {
 +    match d.usage.is_empty() && d.swizzle != TextureSwizzleChannels::DEFAULT {
 +        true => TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW,
@@ -154,19 +157,17 @@ index eddecf7..1f31e7f 100644
 +    }
 +}
 +
-+/// Metal's check of a texture's own descriptor `d` of `usage` ([`own_usage`]): a swizzle only of
-+/// read usage.
++/// Metal's check of a texture's own descriptor `d` of `usage` ([`own_usage`]): no shader-write
++/// usage with a swizzle (render targets store unswizzled through identity attachment views).
 +pub(crate) fn swizzle_check(d: &TextureDescriptor, usage: TextureUsage) -> Result<(), Error> {
-     if d.swizzle != TextureSwizzleChannels::DEFAULT
-         && usage.intersects(TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET)
-     {
+     if d.swizzle != TextureSwizzleChannels::DEFAULT && usage.contains(TextureUsage::SHADER_WRITE) {
          return Err(Error::Refused(Refusal::TextureSwizzleWithWrites));
      }
 +    Ok(())
 +}
 +
-+/// The checks a texture's own descriptor takes, Metal's: [`checked`]'s, and a swizzle only of
-+/// read usage ([`swizzle_check`]). With the shape and the usage taken ([`own_usage`]).
++/// The checks a texture's own descriptor takes: [`checked`]'s, and [`swizzle_check`]'s. With the
++/// shape and the usage taken ([`own_usage`]).
 +fn own_checks(d: &TextureDescriptor) -> Result<(Shape, TextureUsage), Error> {
 +    let (shape, _) = checked(d)?;
 +    let usage = own_usage(d);
@@ -174,7 +175,7 @@ index eddecf7..1f31e7f 100644
      Ok((shape, usage))
  }
  
-@@ -7113,39 +7132,19 @@ impl Texture {
+@@ -7554,39 +7573,19 @@ impl Texture {
          }
          let own_format_only =
              !flagged && !formats::views_without_usage(p.pixel_format, pixel_format);
@@ -226,7 +227,7 @@ index eddecf7..1f31e7f 100644
          d.texture_type = texture_type;
          [d.width, d.height, d.depth] =
              [p.width, p.height, p.depth].map(|extent| (extent >> levels.start).max(1));
-@@ -9727,7 +9726,7 @@ impl Buffer {
+@@ -10278,7 +10277,7 @@ impl Buffer {
          index: Option<u32>,
          planes: [(u64, u64); 2],
      ) -> Result<Texture, Error> {
@@ -235,7 +236,7 @@ index eddecf7..1f31e7f 100644
          if taken.contains(TextureUsage::SHADER_WRITE)
              || d.texture_type != TextureType::Type2D
              || d.mipmap_level_count != 1
-@@ -10031,7 +10030,7 @@ fn texel_shape(d: &TextureDescriptor) -> Result<TextureUsage, Error> {
+@@ -10583,7 +10582,7 @@ fn texel_shape(d: &TextureDescriptor) -> Result<TextureUsage, Error> {
              max: 1,
          });
      }
@@ -244,10 +245,10 @@ index eddecf7..1f31e7f 100644
      if d.swizzle != TextureSwizzleChannels::DEFAULT
          && usage.intersects(TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET)
      {
-@@ -10697,3 +10696,52 @@ mod listed_tests;
- #[cfg(test)]
- #[path = "tests/sampled_view.rs"]
- mod sampled_view_tests;
+@@ -11372,3 +11371,52 @@ mod explicit_in_block_tests {
+         ));
+     }
+ }
 +
 +/// Checks whether a texture of type `from` (`total_slices` slices, `cube` when cube-compatible)
 +/// can be viewed as `to` over `slice_count` slices, matching Metal's

@@ -1922,12 +1922,25 @@ fn copyin(name: u32, disposition: u32, id_out: &mut u32, right_out: &mut u8) -> 
             if unsafe { (*e).send_urefs == 0 } {
                 return false;
             }
-            let free = unsafe {
-                (*e).send_urefs -= 1;
-                (*e).send_urefs == 0 && !(*e).recv && (*e).sonce == 0
+            let own_task = unsafe {
+                (*e).send_urefs == 1
+                    && (*p).kind == Kind::kKobj
+                    && (*p).kobj == Kobj::kTask
+                    && (*p).kobj_data == cur_task() as u64
             };
-            if free {
-                free_name(name);
+            if own_task {
+                // The task's own port is pinned, as XNU pins task self: its last reference moves as a copy, and
+                // the name stays (iDroid #3324). Chromium's helpers send mach_task_self() with MOVE_SEND. Without
+                // the name, every later MIG call to it failed with MACH_SEND_INVALID_DEST.
+                unsafe { (*p).srights += 1 };
+            } else {
+                let free = unsafe {
+                    (*e).send_urefs -= 1;
+                    (*e).send_urefs == 0 && !(*e).recv && (*e).sonce == 0
+                };
+                if free {
+                    free_name(name);
+                }
             }
             *right_out = R_SEND;
         }

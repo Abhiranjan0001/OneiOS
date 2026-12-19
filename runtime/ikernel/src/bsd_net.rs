@@ -3309,6 +3309,35 @@ fn socket_linger(fd: c_int, a: &[u64], get: bool, ticks: bool) -> Sys {
     }
 }
 
+// XNU getsockopt / sogetoptlock: read the length before SO_ERROR is consumed, even though the copyout of the
+// value may be short, empty or fail. Translate the full host errno, then return the requested prefix
+// (iDroid #2571). Network.framework checks SO_ERROR after a nonblocking connect, so a zero error probes the
+// NECP path as before. A zero error alone does not establish a connected TCP peer.
+fn socket_error(fd: c_int, a: &[u64]) -> Sys {
+    use crate::bsd_sysctl::{copy_in, copy_out};
+    let mut n: socklen_t = 0;
+    if a[3] != 0 && !copy_in(ptr::from_mut(&mut n).cast(), a[4], size_of::<socklen_t>()) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let mut value: c_int = 0;
+    let mut size = size_of::<c_int>() as socklen_t;
+    // SAFETY: getsockopt writes at most size bytes to the live value.
+    if unsafe { getsockopt(fd, SOL_SOCKET, SO_ERROR, ptr::from_mut(&mut value).cast(), &mut size) } < 0 {
+        return Sys::fail(d::err(errno()));
+    }
+    let value = if value != 0 { d::err(value) } else { 0 };
+    if value == 0 {
+        necp_socket_path(fd, SocketCheck::StreamReady);
+    }
+    let n = n.min(size_of::<c_int>() as socklen_t);
+    if (n != 0 && !copy_out(a[3], ptr::from_ref(&value).cast(), n as usize))
+        || !copy_out(a[4], ptr::from_ref(&n).cast(), size_of::<socklen_t>())
+    {
+        return Sys::fail(d::EFAULT_);
+    }
+    Sys::ok(0)
+}
+
 // CoreUtils sets TCP_RXT_MINIMUM_TIMEOUT (0x215) first and proceeds even if it fails.
 // Linux has no matching floor. Only TCP_RXT_CONNDROPTIME sets a drop deadline.
 fn tcp_drop_timeout(fd: c_int, a: &[u64], get: bool) -> Sys {
@@ -3740,11 +3769,14 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
             }
             return host(r);
         }
+        if level == SOL_SOCKET && opt == SO_ERROR {
+            return socket_error(fd, a);
+        }
         if !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
             return Sys::fail(d::EFAULT_);
         }
         let len_ptr = gp::<socklen_t>(a[4]);
-        if out_if || dontfrag || nosigpipe || policy || (level == SOL_SOCKET && opt == SO_ERROR) {
+        if out_if || dontfrag || nosigpipe || policy {
             if !vm::range_in_guest(a[3], size_of::<c_int>() as u64) {
                 return Sys::fail(d::EFAULT_);
             }
@@ -3775,10 +3807,8 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                     value = d::err(value);
                 }
             }
-            // Network.framework checks SO_ERROR and IP_OUT_IF after a
-            // nonblocking connect. SO_ERROR is consumed only by the guest.
-            // A zero error alone does not establish a connected TCP peer.
-            if (out_if && value != 0) || (level == SOL_SOCKET && opt == SO_ERROR && value == 0) {
+            // Network.framework checks IP_OUT_IF after a nonblocking connect.
+            if out_if && value != 0 {
                 necp_socket_path(fd, SocketCheck::StreamReady);
             }
             gp::<c_int>(a[3]).write_unaligned(value);
@@ -5081,6 +5111,48 @@ mod tests {
                     assert_eq!((val.read(), len.read()), (enabled, 4));
                 }
             }
+        });
+    }
+
+    #[test]
+    fn so_error_reads_the_length_first_and_is_consumed_once() {
+        use std::net::TcpListener;
+        // A refused loopback connect leaves ECONNREFUSED pending (iDroid #2571).
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        // SAFETY: the value and socklen_t occupy separate words of this mapped guest page.
+        with_guest_page(0xa50000, |page| unsafe {
+            let fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            assert!(fd >= 0);
+            let mut addr: sockaddr_in = zeroed();
+            addr.sin_family = AF_INET as _;
+            addr.sin_port = port.to_be();
+            addr.sin_addr.s_addr = u32::from(Ipv4Addr::LOCALHOST).to_be();
+            connect(fd, ptr::from_ref(&addr).cast(), size_of::<sockaddr_in>() as socklen_t);
+            let mut pfd = pollfd { fd, events: POLLOUT, revents: 0 };
+            assert_eq!(poll(&mut pfd, 1, 5000), 1);
+            let value = page.cast::<c_int>();
+            let len = page.add(8).cast::<socklen_t>();
+            let get = || {
+                let mut result = Sys::default();
+                assert!(net_call(B_getsockopt, &[fd as u64, 0xffff, 0x1007, value as u64, len as u64], &mut result));
+                result
+            };
+            // A short buffer takes the prefix of Darwin's errno, with no EINVAL.
+            value.write(-1);
+            len.write(2);
+            assert_eq!(get(), Sys::ok(0));
+            assert_eq!(len.read(), 2);
+            assert_eq!(value.read() & 0xffff, d::ECONNREFUSED_ & 0xffff);
+            // The read consumed the error.
+            len.write(4);
+            assert_eq!(get(), Sys::ok(0));
+            assert_eq!((len.read(), value.read()), (4, 0));
+            // A zero length is allowed and copies nothing.
+            value.write(-1);
+            len.write(0);
+            assert_eq!(get(), Sys::ok(0));
+            assert_eq!((len.read(), value.read()), (0, -1));
+            close(fd);
         });
     }
 

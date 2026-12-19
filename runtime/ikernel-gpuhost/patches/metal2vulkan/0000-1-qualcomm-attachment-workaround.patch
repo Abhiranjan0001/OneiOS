@@ -7,12 +7,14 @@ Keep iDroid's two-subpass and array-rebind workarounds on Qualcomm's
 proprietary driver across all versions. Test each driver's rows separately
 so the open-source Turnip path stays independent.
 
+Rebased onto iDroid ab9709aa: the driver table also holds upstream's Mali rows.
+
 ---
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index fe1bdb08..7342b42b 100644
+index e7b7610b3e31e67009d38ce9afc969ccd5c09c2a..566d41d57d4c2230b2c7ebe5dbbc426789ba2d5b 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -1187,7 +1187,9 @@ impl Device {
+@@ -1209,7 +1209,9 @@ impl Device {
              max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
              max_vertex_stride: limits.max_vertex_input_binding_stride,
          };
@@ -22,14 +24,14 @@ index fe1bdb08..7342b42b 100644
 +            .contains(&crate::floor::DriverBug::StaleAttachmentReads);
          let adreno_two_subpasses = qualcomm;
          let rebinds_arrays = qualcomm;
-         let driver_id = vulkan12.driver_id.as_raw();
+         let adreno_drain_compute_bda = qualcomm;
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index 39590ace..ce506514 100644
+index dbd790da77c83f6f774289caa7c8501bbe8972e8..22ec2d29ddc35130bb542ae06abd088e8f50cfc7 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-@@ -69,6 +69,12 @@ const ROWS: &[Row] = rows! {
-         versions: 0..,
-         repro: "crates/metal2vulkan-devtools/examples/pipeline_library_repro/main.rs",
+@@ -93,6 +93,12 @@ const ROWS: &[Row] = rows! {
+         repro: "https://github.com/tiann/iDroid/pull/2258",
+         dies: "mali_declared_shared_heap_coherence_bug_range",
      },
 +    DriverBug {
 +        bug: DriverBug::StaleAttachmentReads,
@@ -38,26 +40,26 @@ index 39590ace..ce506514 100644
 +        repro: "crates/metal2vulkan-runtime/src/tests/fetch.rs",
 +    },
  };
-
+ 
  /// The bugs of the rows that apply to a driver of ID `driver` at version `version`, in the table's
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 7f0d461b..2eecb907 100644
+index db98fca6860abde682c437b76edd390149323b6d..882627a408d37b808440f8ee6a2a95a97c7344af 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1330,6 +1330,8 @@ pub enum DriverBug {
-     /// [`Capabilities::pipeline_libraries`] is false and device creation enables neither
-     /// extension of [`PIPELINE_LIBRARY_EXTENSIONS`].
-     PipelineLibraries,
+@@ -1346,6 +1346,8 @@ pub enum DriverBug {
+     /// maintenance during rapid compositing/scrolling; direct host-pointer imports keep
+     /// declaration tracking unchanged.
+     DeclaredSharedHeapCoherence,
 +    /// Split the first attachment read and rebind descriptor arrays after updates.
 +    StaleAttachmentReads,
  }
-
+ 
  /// No Metal counterpart: one item of the floor that a device lacks.
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index 34fac806..46d73ebd 100644
+index 8ec2983f72453c07dfb83befd601d5e5cf73682d..2247c287680967c7866b793ec2b24c80237e1395 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-@@ -42,16 +42,19 @@ fn the_pipeline_library_row_applies_to_amdvlk_alone() {
+@@ -42,10 +42,12 @@ fn the_pipeline_library_row_applies_to_amdvlk_alone() {
          for driver in (0..=64).map(vk::DriverId::from_raw) {
              let bugs = applying_to(driver, version);
              let id = driver.as_raw();
@@ -74,7 +76,9 @@ index 34fac806..46d73ebd 100644
          }
      }
  }
-
+@@ -79,7 +81,8 @@ fn mali_declared_shared_heap_coherence_bug_range() {
+ }
+ 
  /// Every device of the cfg's kind holds the rows of its driver: the pipeline-library row and no
 -/// graphics pipeline libraries where Vulkan names AMD's open-source driver, and no row elsewhere.
 +/// graphics pipeline libraries where Vulkan names AMD's open-source driver, and the
@@ -82,7 +86,7 @@ index 34fac806..46d73ebd 100644
  /// Its capabilities line is printed, for the leg's log.
  #[cfg(any(m2v_gpu, m2v_cpu_icd))]
  #[test]
-@@ -75,11 +78,7 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+@@ -103,11 +106,7 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
              .unwrap_or_else(|below| panic!("{name}: {below}"));
          println!("capabilities: {name}: {capabilities:?}");
          let amdvlk = driver.driver_id == vk::DriverId::AMD_OPEN_SOURCE;

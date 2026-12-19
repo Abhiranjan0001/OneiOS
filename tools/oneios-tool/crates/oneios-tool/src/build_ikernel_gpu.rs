@@ -1604,10 +1604,10 @@ int main() {}
             [
                 "0001-OneiOS-map-nil-MTLStencilDescriptor-to-Always-instea.patch",
                 "0002-OneiOS-route-MTLBarrierScopeRenderTargets-to-RenderC.patch",
-                "0003-queue-display-after-accepted-writers.patch",
+                "0003-gate-submission-time-presents.patch",
             ]
         );
-        for (patch, marker) in rvg.iter().zip(["MTLCompareFunctionAlways", "texture_barrier", "ordered_window_read"]) {
+        for (patch, marker) in rvg.iter().zip(["MTLCompareFunctionAlways", "texture_barrier", "submission_presents"]) {
             let body = fs::read_to_string(patch).unwrap();
             assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());
             assert!(body.contains(marker), "{}: {marker}", patch.display());

@@ -3075,7 +3075,15 @@ pub fn terminate_with_payload(pid: i32, namespace: u32, code: u64, flags: u64) -
 pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
     let t = table_ptr();
     let gpid = a[0] as i32;
-    let sig = darwin_signal_to_linux(a[1] as c_int);
+    let dsig = a[1] as c_int;
+    // Signal numbers are 0..31. Anything else is refused before the target is looked at, so
+    // a missing process with a bad number is EINVAL, and no number outside the guest's range
+    // (a real-time signal, or the kernel's own suspend signal) reaches the host
+    // (iDroid #3246).
+    if dsig as u32 >= 32 {
+        return Sys::fail(d::EINVAL_);
+    }
+    let sig = darwin_signal_to_linux(dsig);
     if gpid == -1 {
         ilog!(kMissing, "kill to all processes (-1)");
         return Sys::ok(0);
@@ -3261,6 +3269,17 @@ pub fn task_suspend_resume(task: c_int, suspend: bool) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kill_refuses_signal_numbers_outside_the_guest_range() {
+        // iDroid #3246: the number is checked before the target, so even a missing process
+        // reports EINVAL, and no real-time or host-only signal reaches the host.
+        let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+        for sig in [32u64, 33, 64, u64::from(u32::MAX), u64::MAX] {
+            assert_eq!(kill(&mut ctx, &[0x7fff_fff0, sig, 0]), Sys::fail(d::EINVAL_), "signal {sig}");
+            assert_eq!(kill(&mut ctx, &[(-1i32) as u64, sig, 0]), Sys::fail(d::EINVAL_), "signal {sig}");
+        }
+    }
 
     #[test]
     fn webkit_helpers_follow_restartable_extensions_and_respect_return_reserve() {

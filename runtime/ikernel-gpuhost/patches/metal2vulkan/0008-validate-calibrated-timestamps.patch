@@ -22,6 +22,8 @@ completion. Spans stay the ticks' own; a sound calibration is not moved.
 Test: tests::times::a_calibration_182695_s_behind_places_times_from_the_commit (the Boot #5
 offset, a following pair placed within its own bounds, a commit after the completion, and a
 sound calibration left alone). cargo test -p metal2vulkan-runtime --lib tests::times: 6 passed.
+Rebased onto iDroid ab9709aa: kept beside upstream's calibration check ("Runtime: reject GPU calibration that predates command submission"), which corrects a bad reading once; this floor still bounds every placement.
+
 ---
  .../crates/metal2vulkan-runtime/src/command.rs     |  7 +++
  .../crates/metal2vulkan-runtime/src/complete.rs    | 14 +++++-
@@ -30,10 +32,10 @@ sound calibration left alone). cargo test -p metal2vulkan-runtime --lib tests::t
  4 files changed, 80 insertions(+), 6 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index e161d0928774c6e4ab65968120dea8c67777822a..501a457de401497840104db0a4903fa0ea6c4050 100644
+index 2a12a82839b61922899ae1a88ab18fb3588dcf1f..c73b75c4d0fda2c0747ce82fd6d065e73a76f99a 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -1074,6 +1074,7 @@ impl CommandBuffer {
+@@ -1114,6 +1114,7 @@ impl CommandBuffer {
          if let Some(trace) = &mut gpu.trace {
              trace.committed = state.times.kernel_start;
          }
@@ -41,10 +43,10 @@ index e161d0928774c6e4ab65968120dea8c67777822a..501a457de401497840104db0a4903fa0
          state.stamps = stamps;
          // Its drawables are presented: the presentation engine's once it has run.
          for (drawable, _) in &presents {
-@@ -2857,6 +2858,12 @@ impl CbInner {
+@@ -3094,6 +3095,12 @@ impl CbInner {
          lock(&self.state).ended = Some(error);
      }
-
+ 
 +    /// The host time of its commit, which none of its GPU work precedes (`Times::committed`): 0
 +    /// before the commit.
 +    pub(crate) fn committed_at(&self) -> u64 {
@@ -53,15 +55,15 @@ index e161d0928774c6e4ab65968120dea8c67777822a..501a457de401497840104db0a4903fa0
 +
      /// Its start and end timestamps, once its submission signalled having recorded both: none
      /// where it took no pair, or where its pair reads as not available ([`Pair::times`]).
-     pub(crate) fn stamps(&self, core: &Core) -> Option<(u64, u64)> {
+     pub(crate) fn stamps(&self, core: &Core) -> Option<((u64, u64), u64)> {
 diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
-index 89a1502f5cb3da5678ca1896927cc0d075747389..f5b793e9a265e0f83e10318ff1414d6d4433c8a5 100644
+index 1a07c61e2672f75db64fe4c5441d155dc7e84c19..002bfacc3a83ce6289f36d50a98197d510d18b83 100644
 --- a/crates/metal2vulkan-runtime/src/complete.rs
 +++ b/crates/metal2vulkan-runtime/src/complete.rs
-@@ -690,6 +690,14 @@ impl Retiree {
+@@ -953,6 +953,14 @@ impl Retiree {
          }
      }
-
+ 
 +    /// The host time no GPU work of it precedes: a command buffer's commit, 0 for anything else.
 +    fn floor(&self) -> u64 {
 +        match &self.item {
@@ -72,8 +74,8 @@ index 89a1502f5cb3da5678ca1896927cc0d075747389..f5b793e9a265e0f83e10318ff1414d6d
 +
      /// A completed command buffer's two timestamps, where it recorded both: the read does not
      /// wait (`readback::timestamps`), so a pair a cancelled submission never wrote reads as none.
-     fn stamps(&self, core: &Core) -> Option<(u64, u64)> {
-@@ -962,6 +970,7 @@ pub(crate) fn run(core: Arc<Core>) {
+     fn stamps(&self, core: &Core) -> Option<((u64, u64), u64)> {
+@@ -1236,6 +1244,7 @@ pub(crate) fn run(core: Arc<Core>) {
              // Each completed command buffer's timestamps are placed on the host clock by the
              // last pairing, taken again first where the period has passed since it, and moved
              // earlier where it would place an end after the host time the thread saw it complete.
@@ -81,7 +83,7 @@ index 89a1502f5cb3da5678ca1896927cc0d075747389..f5b793e9a265e0f83e10318ff1414d6d
              // A device with clock calibration reads both clocks; one without pairs the round's
              // latest end with that host time, so the round's own command buffers are placed by
              // it, the device's first included. The round's steps are timed by clock reads around
-@@ -1013,9 +1022,12 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -1309,9 +1318,12 @@ pub(crate) fn run(core: Arc<Core>) {
                          last_end = Some(end);
                      }
                  }
@@ -96,7 +98,7 @@ index 89a1502f5cb3da5678ca1896927cc0d075747389..f5b793e9a265e0f83e10318ff1414d6d
                  let early = retiree.value < retiree.last;
                  if !early {
 diff --git a/crates/metal2vulkan-runtime/src/tests/times.rs b/crates/metal2vulkan-runtime/src/tests/times.rs
-index 574ebfcc118027aae21f161939380115cd50e767..03ec95e5d8331c30f87bd795a9b20eb7b5dfaf46 100644
+index 60847e5f966c4709d5394d12b9ef65b18ad004e3..11f39d551096af5c0914f5024940ae05ce93638c 100644
 --- a/crates/metal2vulkan-runtime/src/tests/times.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/times.rs
 @@ -48,7 +48,10 @@ fn a_calibration_places_timestamps_on_the_hosts_clock_either_side_of_it() {
@@ -109,7 +111,7 @@ index 574ebfcc118027aae21f161939380115cd50e767..03ec95e5d8331c30f87bd795a9b20eb7
 +        (10_050, 10_300)
 +    );
  }
-
+ 
  /// A calibration 65 s off, as a Radeon 780M's after two MODE2 resets (the device's timestamps run
 @@ -63,7 +66,7 @@ fn a_calibration_65_s_ahead_places_times_by_the_completion() {
      let ahead = 65_152_099_677;
@@ -120,7 +122,29 @@ index 574ebfcc118027aae21f161939380115cd50e767..03ec95e5d8331c30f87bd795a9b20eb7
          (2_001_000, 2_002_000)
      );
  }
-@@ -84,7 +87,7 @@ fn completion_pairings_overlap_two_command_buffers_by_at_most_their_latencies_di
+@@ -77,10 +80,10 @@ fn a_device_clock_ahead_of_its_queries_pairs_by_the_latest_end_in_the_round() {
+     assert!(pair.at(&ticks, first.1) < 13_000_000_000);
+     pair.check_end(&ticks, first.1, 30_000_000_000, seen, [last.1, first.1]);
+     assert_eq!(
+-        pair.place(&ticks, first, seen),
++        pair.place(&ticks, first, 0, seen),
+         (seen - 15_000, seen - 10_000)
+     );
+-    assert_eq!(pair.place(&ticks, last, seen), (seen - 5_000, seen));
++    assert_eq!(pair.place(&ticks, last, 0, seen), (seen - 5_000, seen));
+ }
+ 
+ #[test]
+@@ -103,7 +106,7 @@ fn an_early_pairing_keeps_the_latest_end_across_tick_wrap() {
+     let seen = 5_001_000_000;
+     let before = u64::from(u32::MAX) - 7;
+     pair.check_end(&ticks, 6, 5_000_000_000, seen, [6, before]);
+-    assert_eq!(pair.place(&ticks, (before, 6), seen), (seen - 14, seen));
++    assert_eq!(pair.place(&ticks, (before, 6), 0, seen), (seen - 14, seen));
+ }
+ 
+ /// A device without clock calibration pairs its clocks at completions (`Calibration::seen`): the
+@@ -122,7 +125,7 @@ fn completion_pairings_overlap_two_command_buffers_by_at_most_their_latencies_di
      let (first, first_late) = ((1_000, 2_000), 200_000);
      let first_seen = first.1 + TRUE + first_late;
      let mut pairing = calibration(first.1, first_seen);
@@ -129,7 +153,7 @@ index 574ebfcc118027aae21f161939380115cd50e767..03ec95e5d8331c30f87bd795a9b20eb7
      assert_eq!(placed_first, (first.0 + TRUE + first_late, first_seen));
      for gap in [0, 50_000, 180_000, 300_000] {
          let mut pairing = pairing;
-@@ -93,7 +96,7 @@ fn completion_pairings_overlap_two_command_buffers_by_at_most_their_latencies_di
+@@ -131,7 +134,7 @@ fn completion_pairings_overlap_two_command_buffers_by_at_most_their_latencies_di
          let second = (first.1 + gap, first.1 + gap + 3_000);
          let second_late = 20_000;
          let second_seen = second.1 + TRUE + second_late;
@@ -138,10 +162,10 @@ index 574ebfcc118027aae21f161939380115cd50e767..03ec95e5d8331c30f87bd795a9b20eb7
          assert_eq!(end - start, 3_000, "gap {gap}: the span");
          assert!(
              end <= second_seen,
-@@ -112,6 +115,47 @@ fn completion_pairings_overlap_two_command_buffers_by_at_most_their_latencies_di
+@@ -150,6 +153,47 @@ fn completion_pairings_overlap_two_command_buffers_by_at_most_their_latencies_di
      }
  }
-
+ 
 +/// A calibration whose device tick is 182,695.68 s ahead of the clock the timestamp queries count
 +/// (Turnip on KGSL on the Adreno 750, Boot #5 of the ikernel runtime: every delivery line read
 +/// 182695681 ms) would place the times that far before the completion: they are placed from the
@@ -187,7 +211,7 @@ index 574ebfcc118027aae21f161939380115cd50e767..03ec95e5d8331c30f87bd795a9b20eb7
  fn the_host_time_rises() {
      let first = crate::host_time();
 diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
-index d27eee5b0509f858a02d818cfff6f5ccdc3c56a9..233a7d29463ab276a479b3f0b11dfbe86f45c728 100644
+index d2315670491c1ab79303b9df74509f2b4525890a..f8b2b3c93c6105710bbcc76caab5963c570fc644 100644
 --- a/crates/metal2vulkan-runtime/src/times.rs
 +++ b/crates/metal2vulkan-runtime/src/times.rs
 @@ -11,7 +11,8 @@
@@ -200,7 +224,7 @@ index d27eee5b0509f858a02d818cfff6f5ccdc3c56a9..233a7d29463ab276a479b3f0b11dfbe8
  //! clock calibration (`VK_KHR_calibrated_timestamps`, else `VK_EXT_calibrated_timestamps`, whose
  //! time domains hold both of [`TIME_DOMAINS`](crate::floor::TIME_DOMAINS)) pairs by reading both
  //! clocks together: as the device starts, then at a completion once [`CALIBRATION_PERIOD`] has
-@@ -120,6 +121,9 @@ pub(crate) const CALIBRATION_PERIOD: u64 = 100_000_000;
+@@ -121,6 +122,9 @@ pub(crate) const CALIBRATION_PERIOD: u64 = 100_000_000;
  /// A command buffer's times in nanoseconds of [`host_time`], each 0 until known.
  #[derive(Clone, Copy, Default)]
  pub(crate) struct Times {
@@ -210,7 +234,7 @@ index d27eee5b0509f858a02d818cfff6f5ccdc3c56a9..233a7d29463ab276a479b3f0b11dfbe8
      pub(crate) kernel_start: u64,
      pub(crate) kernel_end: u64,
      pub(crate) gpu_start: u64,
-@@ -310,10 +314,13 @@ impl Calibration {
+@@ -336,10 +340,13 @@ impl Calibration {
      /// it toward the moment of the tick. A command buffer placed before a move keeps its times:
      /// one placed after a move of more than the gap between the two starts before the earlier
      /// one's end. A float-to-integer cast saturates at 0.
@@ -224,7 +248,7 @@ index d27eee5b0509f858a02d818cfff6f5ccdc3c56a9..233a7d29463ab276a479b3f0b11dfbe8
          seen: u64,
      ) -> (u64, u64) {
          let span = ticks.span(start, end);
-@@ -321,6 +328,10 @@ impl Calibration {
+@@ -347,6 +354,10 @@ impl Calibration {
          let excess = (start + span).saturating_sub(seen);
          self.host = self.host.saturating_sub(excess);
          let start = start.saturating_sub(excess);
@@ -234,4 +258,4 @@ index d27eee5b0509f858a02d818cfff6f5ccdc3c56a9..233a7d29463ab276a479b3f0b11dfbe8
 +        let start = start + short;
          (start, start + span)
      }
-
+ 

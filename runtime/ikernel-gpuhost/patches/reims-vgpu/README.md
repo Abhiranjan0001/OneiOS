@@ -2,8 +2,8 @@
 
 [iDroid PR 2242](https://github.com/tiann/iDroid/pull/2242) pins
 [Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817).
-The GPU builder rewrites 286 Linux configuration sites for Android, applies all 35 patches
-in [iDroid manifest order](https://github.com/tiann/iDroid/blob/c554e1d05e7e70794c91dd455c6fee82175e46c1/gpu/patches/reims-vgpu/series),
+The GPU builder rewrites 286 Linux configuration sites for Android, applies all 54 patches
+in [iDroid manifest order](https://github.com/tiann/iDroid/blob/ab9709aa20dbaf95ee869b212f636d0078855cc0/gpu/patches/reims-vgpu/series),
 then the 21 numbered patches here, then the three
 [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
 The gaps in the numbering keep earlier patch references stable.
@@ -43,7 +43,16 @@ Patch [0024](0024-apply-queue-policy-after-decoder-hints.patch) keeps the
 upstream decoder priority hint for untagged work. Tagged lanes apply the
 queue priorities from 0007 after the hint, including on worker restart.
 
-Source preparation from the pin produced tree `9603f21cf0fdf658b0c17cb6c9d952e1905c0972`
-after the manifest and `ddf60149ccf92cbb41b69a2b656aff42302804d6` after all 59 patches.
+Patch 0003 of the [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu) keeps one
+OneiOS choice on top of [iDroid #3422](https://github.com/tiann/iDroid/pull/3422). Upstream shows a
+present once its writers are submitted to the GPU on every device. On Android, OneiOS does so
+only where xnuhost sets `IKERNEL_QUEUE_DISPLAY=1`, which it does for the S24 Ultra with swap
+pacing. The upstream change replaces the earlier OneiOS 0003, which queued window reads behind
+accepted GPU writers. The Rust GPU host sends no frame signal (`RgfxPresentSurfaceWait`), so
+the new signal wait stays unused. Patches 0013, 0016 and 0018 were rebased onto the 19 new
+manifest entries, and 0017 merges one import line. The others needed fresh context only.
+
+Source preparation from the iDroid ab9709aa pin produced tree `360128a9dc36742aa85f364e3ad8c3daf0426d2a`
+after the manifest and `da97ad8c9d8fab8f788aee65d82845512cf8026b` after all 78 patches.
 The replay checks source preparation only. See [GPU validation](../../../../docs/gpu.md)
 for device results.

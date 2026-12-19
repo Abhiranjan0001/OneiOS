@@ -44,11 +44,14 @@ const DEFAULT_PARTS: [GuestPart; 10] = [
 
 const SHADER_TESTS: [&str; 4] = ["metaltri", "metalsurf", "metalblur", "metalfetch"];
 
-const INSTALLER_HEADERS: [&str; 4] = [
+const INSTALLER_HEADERS: [&str; 7] = [
     "guest/installer/adhoc_sign.h",
+    "guest/installer/clipboard_restore.h",
     "guest/installer/install_registration.h",
     "guest/installer/install_transaction.h",
+    "guest/installer/jb_sync.h",
     "guest/installer/network_check.h",
+    "guest/installer/pkg_spawn.h",
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -163,6 +166,21 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
     // lenses on its existing back stream with ONEIOS_OP_SELECT_ROLE. Keep
     // the two-device --src layout as well as the current port-aware one.
     let multiport = source.contains("  CFStringRef unique;");
+    // iDroid #2746 links guest/camera/encoder.m, which opens /dev/idroid-camera-encoder.
+    // The Rust iKernel has no such device, so the camera unit leaves the encoder out.
+    let encoder_hook = "extern bool cameraEncoderStarting(void);";
+    let without_encoder;
+    let source = if source.contains(encoder_hook) {
+        without_encoder = replace_once(
+            source,
+            encoder_hook,
+            "static bool cameraEncoderStarting(void) { return false; }",
+            "camera encoder startup hook",
+        )?;
+        without_encoder.as_str()
+    } else {
+        source
+    };
     let mut out = replace_once(
         source,
         "#import <Foundation/Foundation.h>",
@@ -891,15 +909,15 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
     if multiport {
         out = replace_once(
             &out,
-            "  NSDictionary *props = state->properties;\n  NSMutableArray *outputs = [NSMutableArray array];",
+            "  bool hasStillOutput;\n  if (!stream_outputs(state->properties, &hasStillOutput, true).count) {",
             r#"  // Fig starts even the two rear ports whose StreamingOutputsEnabled is false.
   // The group has one transport. Opening a standby socket would preempt its primary.
   if (state->standbyPort) {
     pthread_mutex_unlock(&state->lock);
     return 0;
   }
-  NSDictionary *props = state->properties;
-  NSMutableArray *outputs = [NSMutableArray array];"#,
+  bool hasStillOutput;
+  if (!stream_outputs(state->properties, &hasStillOutput, true).count) {"#,
             "single rear group transport",
         )?;
         out = replace_once(
@@ -940,16 +958,40 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         &concat!(
             "    int64_t first = 0;\n",
             "    CMTime base = kCMTimeInvalid;\n",
-            "    while (buf) {\n",
+            "    // The viewfinder and recorder both retain buffers from this continuous output.\n",
+            "    // Bound the backlog without limiting individual still requests.\n",
+            "    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @6};\n",
+            "    // VT holds source buffers while MediaCodec starts and returns its parameter sets.\n",
+            "    // Allow up to 400 ms more at 30 fps, including the first replies after setup.\n",
+            "    NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};\n",
+            "    int drainFrames = 0;\n",
+            "    while (buf && active) {\n",
             "      uint8_t tag = 0;\n",
             "      if (!read_all(fd, &tag, 1) || tag > 1) break;\n",
             "      int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;\n",
             "      if (!read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;\n",
-            "      pthread_mutex_lock(&state->lock);\n",
-            "      active = (state->session == session && state->control != 0);\n",
-            "      pthread_mutex_unlock(&state->lock);\n",
-            "      if (!active) break;\n",
             "      @autoreleasepool {\n",
+            "        NSArray *previous = nil;\n",
+            "        pthread_mutex_lock(&state->lock);\n",
+            "        active = (state->session == session && state->control != 0);\n",
+            "        if (active && (!outputs || state->outputsChanged)) {\n",
+            "          previous = outputs;\n",
+            "          outputs = [stream_outputs(state->properties, &state->hasStillOutput, false) retain];\n",
+            "          state->outputsChanged = false;\n",
+            "        }\n",
+            "        pthread_mutex_unlock(&state->lock);\n",
+            "        [previous release];\n",
+            "        if (!active) break;\n",
+            "        NSDictionary *limits = captureLimits;\n",
+            "        if (tag == 0) {\n",
+            "          if (cameraEncoderStarting()) {\n",
+            "            drainFrames = 3;\n",
+            "            limits = startupLimits;\n",
+            "          } else if (drainFrames) {\n",
+            "            --drainFrames;\n",
+            "            limits = startupLimits;\n",
+            "          }\n",
+            "        }\n",
             "        for (NSDictionary *output in outputs) {\n",
             "          BOOL still = [output[@\"StillImage\"] boolValue];\n",
             "          if (still != (tag == 1))\n",
@@ -957,9 +999,13 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@\"BufferPool\"];\n",
             "          FrameHandler emit = output[@\"PixelBufferHandler\"];\n",
             "          CVPixelBufferRef pixel = NULL;\n",
-            "          if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pixel))\n",
-            "            break;\n",
-            "          if (!fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
+            "          if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(\n",
+            "                  NULL, pool, still ? NULL : (CFDictionaryRef)limits, &pixel))\n",
+            "            continue;  // a busy pool must not starve the other consumers\n",
+            "          OSType format = CVPixelBufferGetPixelFormatType(pixel);\n",
+            "          if ((format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&\n",
+            "               format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||\n",
+            "              !fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
             "            CVPixelBufferRelease(pixel);\n",
             "            continue;\n",
             "          }\n",
@@ -980,6 +1026,13 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          if (output == outputs.firstObject)\n",
             "            count++;\n",
             "          CVPixelBufferRelease(pixel);\n",
+            "          // A handler can stop its own stream without waiting for the pump.\n",
+            "          if (output != outputs.lastObject) {\n",
+            "            pthread_mutex_lock(&state->lock);\n",
+            "            active = state->session == session && state->control != 0;\n",
+            "            pthread_mutex_unlock(&state->lock);\n",
+            "            if (!active) break;\n",
+            "          }\n",
             "        }\n",
             "      }\n",
             "    }"
@@ -996,7 +1049,13 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    NSDictionary *crop[2] = {nil, nil};\n",
             "    float cropZoom[2] = {0, 0};\n",
             "    uint32_t captureID = 0;\n",
-            "    while (buf) {\n",
+            "    // The viewfinder and recorder both retain buffers from this continuous output.\n",
+            "    // Bound the backlog without limiting individual still requests.\n",
+            "    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @6};\n",
+            "    // VT holds source buffers while MediaCodec starts and returns its parameter sets.\n",
+            "    NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};\n",
+            "    int drainFrames = 0;\n",
+            "    while (buf && active) {\n",
             "      uint8_t tag = 0;\n",
             "      if (!read_all(fd, &tag, 1)) break;\n",
             "      if (tag == 2) {\n",
@@ -1028,8 +1087,17 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      if (tag > 1) break;\n",
             "      int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;\n",
             "      if (!sensor && !read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;\n",
+            "      NSArray *previous = nil;\n",
             "      pthread_mutex_lock(&state->lock);\n",
             "      active = (state->session == session && state->control != 0);\n",
+            "      // Fig can enable a video-data output or swap a pool while preview runs.\n",
+            "      if (active && (!outputs || state->outputsChanged)) {\n",
+            "        previous = outputs;\n",
+            "        @autoreleasepool {\n",
+            "          outputs = [stream_outputs(state->properties, &state->hasStillOutput, false) retain];\n",
+            "        }\n",
+            "        state->outputsChanged = false;\n",
+            "      }\n",
             "      uint32_t feedback = state->previewFeedback;\n",
             "      int frameFocusPosition = (feedback & 0x100) ? (int)(feedback & 255) :\n",
             "          (state->hasFocusPosition ? (int)lroundf(state->focusPosition * 255.0f) : -1);\n",
@@ -1039,6 +1107,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      float frameZoom = fmaxf(1.0f, state->zoomFactor);\n",
             "      uint8_t frameRole = state->feedbackRole ?: state->role;\n",
             "      pthread_mutex_unlock(&state->lock);\n",
+            "      [previous release];\n",
             "      if (!active) break;\n",
             "      @autoreleasepool {\n",
             "        NSData *mosaic = nil;\n",
@@ -1064,6 +1133,16 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          pts = CMTimeAdd(lastPts[tag], CMTimeMake(1, 1000000000));\n",
             "        }\n",
             "        lastPts[tag] = pts;\n",
+            "        NSDictionary *limits = captureLimits;\n",
+            "        if (tag == 0) {\n",
+            "          if (cameraEncoderStarting()) {\n",
+            "            drainFrames = 3;\n",
+            "            limits = startupLimits;\n",
+            "          } else if (drainFrames) {\n",
+            "            --drainFrames;\n",
+            "            limits = startupLimits;\n",
+            "          }\n",
+            "        }\n",
             "        for (NSDictionary *output in outputs) {\n",
             "          BOOL still = [output[@\"StillImage\"] boolValue];\n",
             "          if (still != (tag == 1))\n",
@@ -1071,8 +1150,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@\"BufferPool\"];\n",
             "          FrameHandler emit = output[@\"PixelBufferHandler\"];\n",
             "          CVPixelBufferRef pixel = NULL;\n",
-            "          if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pixel))\n",
-            "            continue;\n",
+            "          if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(\n",
+            "                  NULL, pool, still ? NULL : (CFDictionaryRef)limits, &pixel))\n",
+            "            continue;  // a busy pool must not starve the other consumers\n",
             "          if (mosaic) {\n",
             "            uint8_t rendered = 0;\n",
             "            if (hasDNG) rendered = oneios_system_render(mosaic, sensorMetadata, pixel);\n",
@@ -1084,7 +1164,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "            if (state->session == session && state->control) oneios_send_u8_ctrl(fd, 0x24u, rendered);\n",
             "            pthread_mutex_unlock(&state->lock);\n",
             "            if (!rendered) { CVPixelBufferRelease(pixel); continue; }\n",
-            "          } else if (!fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
+            "          } else if ((CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&\n",
+            "                      CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||\n",
+            "                     !fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
             "            CVPixelBufferRelease(pixel);\n",
             "            continue;\n",
             "          }\n",
@@ -1140,6 +1222,13 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          if (output == outputs.firstObject)\n",
             "            count++;\n",
             "          CVPixelBufferRelease(pixel);\n",
+            "          // A handler can stop its own stream without waiting for the pump.\n",
+            "          if (output != outputs.lastObject) {\n",
+            "            pthread_mutex_lock(&state->lock);\n",
+            "            active = state->session == session && state->control != 0;\n",
+            "            pthread_mutex_unlock(&state->lock);\n",
+            "            if (!active) break;\n",
+            "          }\n",
             "        }\n",
             "      }\n",
             "    }\n",
@@ -2245,7 +2334,7 @@ fn patch_dns_bridge(src: &str) -> Result<String> {
         return Err("unexpected iDroid DNS transports".into());
     }
     let (udp, publisher) = udp.split_once("// Sets en0's service (lease)").ok_or("missing DNS service publisher")?;
-    if !publisher.contains("static void publish_service(void) {") || !publisher.contains("still_published(store)") {
+    if !publisher.contains("static void publish_service(void) {") || !publisher.contains("still_published(store") {
         return Err("unexpected iDroid DNS publisher".into());
     }
     // Drop the obsolete two-transport description while retaining the license and includes.
@@ -2256,14 +2345,28 @@ fn patch_dns_bridge(src: &str) -> Result<String> {
         }
         None => headers.to_owned(),
     };
+    // iDroid #3358 moved the recheck period out of the UDP part. lease.inc still uses it.
+    let recheck = if udp.contains("enum { kRecheckSeconds") { "" } else { "enum { kRecheckSeconds = 10 };\n" };
     let mut out = format!(
         r#"{headers}#include <strings.h>
 
 static int serve_queries(void);
 static void publish_service(void);
+{recheck}
+static void start_udp(void* unused) {{
+  (void)unused;
+  // en0's service names this daemon's server, so only once the server is there.
+  if (serve_queries()) {{
+    publish_service();
+    return;
+  }}
+  // iDroid #2565: retry a transient bind failure instead of leaving no resolver.
+  dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, kRecheckSeconds * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), NULL, start_udp);
+}}
+
 int main(void) {{
-  if (!serve_queries()) return 1;
-  publish_service();
+  start_udp(NULL);
   dispatch_main();
 }}
 
@@ -2324,6 +2427,17 @@ enum {{ kDnsHeader{udp}"#
         r#"if_nametoindex(lease->cellular ? "pdp_ip0" : "en0")"#,
         "DNS gateway",
     )?;
+    // iDroid #2317 publishes the host's IPv4 resolvers from net.idroid.dns4. The Rust
+    // iKernel has no such sysctl, and lease.inc publishes the loopback bridge alone.
+    for (start, end) in [
+        ("struct DnsServers {", "// 1 for a complete lease"),
+        ("static CFArrayRef server_addresses(", "static CFDictionaryRef dictionary("),
+    ] {
+        if let Some(from) = out.find(start) {
+            let to = out[from..].find(end).ok_or("missing end of an unused iDroid DNS helper")?;
+            out.replace_range(from..from + to, "");
+        }
+    }
     out.push_str(include_str!("../../../../../userland/ikernel-dns/lease.inc"));
     Ok(out)
 }
@@ -2361,6 +2475,15 @@ fn prepare_camera_provider(cache: &Path, src: &Path) -> Result<PathBuf> {
     }
     if fs::read_to_string(&dst).ok().as_deref() != Some(patched.as_str()) {
         fs::write(&dst, &patched).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
+    // Since iDroid #2746 the provider includes the CMBaseObject layout from base.h.
+    let header = src.with_file_name("base.h");
+    if header.is_file() {
+        let copy = dst.with_file_name("base.h");
+        let bytes = fs::read(&header).map_err(|e| format!("{}: {e}", header.display()))?;
+        if fs::read(&copy).ok().as_deref() != Some(bytes.as_slice()) {
+            fs::write(&copy, &bytes).map_err(|e| format!("{}: {e}", copy.display()))?;
+        }
     }
     Ok(dst)
 }
@@ -2441,7 +2564,9 @@ pub(crate) fn plan_units(
                     cache_key: "camera".into(),
                     label: "ISP.mediacapture".into(),
                     sources: vec![provider, preview],
-                    extra_inputs: vec![upstream_provider],
+                    extra_inputs: std::iter::once(upstream_provider.clone())
+                        .chain(Some(upstream_provider.with_file_name("base.h")).filter(|h| h.is_file()))
+                        .collect(),
                     entitlements: None,
                     plist_copy: None,
                     dest_rel: PathBuf::from("guest/System/Library/MediaCapture/ISP.mediacapture"),
@@ -3500,16 +3625,40 @@ int main(void) {
                     "      staleControl = state->control - 1;\n",
                     "    int64_t first = 0;\n",
                     "    CMTime base = kCMTimeInvalid;\n",
-                    "    while (buf) {\n",
+                    "    // The viewfinder and recorder both retain buffers from this continuous output.\n",
+                    "    // Bound the backlog without limiting individual still requests.\n",
+                    "    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @6};\n",
+                    "    // VT holds source buffers while MediaCodec starts and returns its parameter sets.\n",
+                    "    // Allow up to 400 ms more at 30 fps, including the first replies after setup.\n",
+                    "    NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};\n",
+                    "    int drainFrames = 0;\n",
+                    "    while (buf && active) {\n",
                     "      uint8_t tag = 0;\n",
                     "      if (!read_all(fd, &tag, 1) || tag > 1) break;\n",
                     "      int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;\n",
                     "      if (!read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;\n",
-                    "      pthread_mutex_lock(&state->lock);\n",
-                    "      active = (state->session == session && state->control != 0);\n",
-                    "      pthread_mutex_unlock(&state->lock);\n",
-                    "      if (!active) break;\n",
                     "      @autoreleasepool {\n",
+                    "        NSArray *previous = nil;\n",
+                    "        pthread_mutex_lock(&state->lock);\n",
+                    "        active = (state->session == session && state->control != 0);\n",
+                    "        if (active && (!outputs || state->outputsChanged)) {\n",
+                    "          previous = outputs;\n",
+                    "          outputs = [stream_outputs(state->properties, &state->hasStillOutput, false) retain];\n",
+                    "          state->outputsChanged = false;\n",
+                    "        }\n",
+                    "        pthread_mutex_unlock(&state->lock);\n",
+                    "        [previous release];\n",
+                    "        if (!active) break;\n",
+                    "        NSDictionary *limits = captureLimits;\n",
+                    "        if (tag == 0) {\n",
+                    "          if (cameraEncoderStarting()) {\n",
+                    "            drainFrames = 3;\n",
+                    "            limits = startupLimits;\n",
+                    "          } else if (drainFrames) {\n",
+                    "            --drainFrames;\n",
+                    "            limits = startupLimits;\n",
+                    "          }\n",
+                    "        }\n",
                     "        for (NSDictionary *output in outputs) {\n",
                     "          BOOL still = [output[@\"StillImage\"] boolValue];\n",
                     "          if (still != (tag == 1))\n",
@@ -3517,9 +3666,13 @@ int main(void) {
                     "          CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@\"BufferPool\"];\n",
                     "          FrameHandler emit = output[@\"PixelBufferHandler\"];\n",
                     "          CVPixelBufferRef pixel = NULL;\n",
-                    "          if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pixel))\n",
-                    "            break;\n",
-                    "          if (!fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
+                    "          if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(\n",
+                    "                  NULL, pool, still ? NULL : (CFDictionaryRef)limits, &pixel))\n",
+                    "            continue;  // a busy pool must not starve the other consumers\n",
+                    "          OSType format = CVPixelBufferGetPixelFormatType(pixel);\n",
+                    "          if ((format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&\n",
+                    "               format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||\n",
+                    "              !fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
                     "            CVPixelBufferRelease(pixel);\n",
                     "            continue;\n",
                     "          }\n",
@@ -3540,6 +3693,13 @@ int main(void) {
                     "          if (output == outputs.firstObject)\n",
                     "            count++;\n",
                     "          CVPixelBufferRelease(pixel);\n",
+                    "          // A handler can stop its own stream without waiting for the pump.\n",
+                    "          if (output != outputs.lastObject) {\n",
+                    "            pthread_mutex_lock(&state->lock);\n",
+                    "            active = state->session == session && state->control != 0;\n",
+                    "            pthread_mutex_unlock(&state->lock);\n",
+                    "            if (!active) break;\n",
+                    "          }\n",
                     "        }\n",
                     "      }\n",
                     "    }\n",

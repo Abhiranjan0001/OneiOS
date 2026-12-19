@@ -90,6 +90,13 @@ The runtime packages the checksum-pinned hosted XNU builds for iOS 27.2.1 (24B15
 
 ## Unreleased native runtime
 
+- **iDroid ab9709aa.** The reference, guest sources and [native GPU build](port-handoff/gpu-patches.md)
+  move to [iDroid ab9709aa](https://github.com/tiann/iDroid/commit/ab9709aa20dbaf95ee869b212f636d0078855cc0).
+  The Rust kernel takes eight upstream fixes: `kill` signal range, Darwin `RLIM_INFINITY`, NULL paths,
+  fcntl lock types and timeouts, the task's own port on `MOVE_SEND`, `SO_ERROR` and `mprotect` alignment.
+  On Android, presents at their writers' submission stay behind the S24 Ultra opt-in.
+  [Port notes](port-handoff/idroid-ab9709aa.md). Host-tested only.
+
 - **GPU check on the A55.** The OneOS GPU check runs `gpuctl` with no argument. On a phone without KGSL,
   0.1.94's whole run read the words after the first one with `args[2..]`, which panicked there, so
   `gpuctl` ended with signal 6 before any GPU work (issue 391). The run now reads them safely and still adds

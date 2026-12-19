@@ -49,6 +49,16 @@ pub fn range_in_guest(a: u64, len: u64) -> bool {
     a >= kGuestLo && a <= kGuestHi && len <= kGuestHi - a
 }
 
+/// BSD mprotect(addr, size) bounds at the guest's 16 KiB page size (iDroid #2999). XNU refuses an unaligned start
+/// and a size that wraps with EINVAL, and rounds a non-zero size at an aligned start up to kPage.
+pub fn mprotect_range(addr: u64, size: u64) -> Option<u64> {
+    if addr & (kPage - 1) != 0 || size > u64::MAX - (kPage - 1) {
+        return None;
+    }
+    let len = round_up(size);
+    range_in_guest(addr, len).then_some(len)
+}
+
 /// Page-aligned [lo, hi).
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -866,5 +876,15 @@ mod tests {
         assert!(any_used(b, b + kPage));
         assert_eq!(first_used_in_range((b - kGuestLo) / kPage - 70, 140), (b - kGuestLo) / kPage);
         mark(b, kPage, false);
+    }
+
+    #[test]
+    fn mprotect_range_follows_the_guest_page() {
+        let base = kGuestLo;
+        assert_eq!(mprotect_range(base, 1), Some(kPage));
+        assert_eq!(mprotect_range(base, 0), Some(0));
+        assert_eq!(mprotect_range(base + 0x1000, kPage), None);
+        assert_eq!(mprotect_range(base, u64::MAX), None);
+        assert_eq!(mprotect_range(base, kGuestHi), None);
     }
 }

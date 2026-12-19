@@ -13,13 +13,14 @@ hosted build remains unchanged. It is removed only after the replacement is
 phone-validated with the required hardware features and safe return.
 
 The original [Rust port baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
-predates the [current guest build pin](https://github.com/tiann/iDroid/tree/c554e1d05e7e70794c91dd455c6fee82175e46c1).
-The GPL-3.0-or-later submodule, C++ reference and guest builder use `c554e1d0`.
+predates the [current guest build pin](https://github.com/tiann/iDroid/tree/ab9709aa20dbaf95ee869b212f636d0078855cc0).
+The GPL-3.0-or-later submodule, C++ reference and guest builder use `ab9709aa`.
 The [native GPU stack](port-handoff/gpu-patches.md) now uses that same revision for its lock, manifests, headers and Vulkan shim.
-The [December 16 reference update](https://github.com/tiann/iDroid/compare/c5efe1f58703263a01c37bf9b2a7309d6f10f957...c554e1d05e7e70794c91dd455c6fee82175e46c1)
-brings in the newer guest utilities and GPU patches. The Rust kernel
-remains separately maintained. The reference update alone does not port
-the C++ syscall changes.
+The [December 18 reference update](https://github.com/tiann/iDroid/compare/c554e1d05e7e70794c91dd455c6fee82175e46c1...ab9709aa20dbaf95ee869b212f636d0078855cc0)
+follows the [December 16 update](https://github.com/tiann/iDroid/compare/c5efe1f58703263a01c37bf9b2a7309d6f10f957...c554e1d05e7e70794c91dd455c6fee82175e46c1).
+It also ports eight upstream C++ syscall fixes to the Rust kernel. The
+[port notes](port-handoff/idroid-ab9709aa.md) list them and the fixes not ported.
+The Rust kernel remains separately maintained.
 The upstream C++ runtime provides a comparison target. A Rust
 translation or other derivative of that implementation belongs in a
 separately licensed GPL project and runs as an independent executable.
@@ -721,6 +722,9 @@ The [second pass](port-handoff/idroid-next.md) covers kqueue teardown, socket
 readiness, VM and memory accounting, Mach semaphore and process exit ordering,
 workgroup sizes, one-time initialization, IOSurface values and GPU transport.
 Run `oneios-tool phone ikernel backportcheck` with the takeover root stopped.
+
+The [December 18 update](port-handoff/idroid-ab9709aa.md) moves the reference to `ab9709aa`.
+It ports eight kernel fixes and rebases the GPU patches. None of it ran on a phone yet.
 
 The [December 15 review](port-handoff/idroid-c5efe1f5.md) covers the update to
 `c5efe1f5`, the named-semaphore and Mach handle fixes verified on the S24 Ultra,
