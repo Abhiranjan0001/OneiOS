@@ -1,6 +1,6 @@
 #!/bin/bash
 # Fast static regression checks for key OneiOS runtime, kernel, Metal, and release invariants (no toolchain, no network).
-# Run by CI (.github/workflows/release.yml) and scripts/release/release.sh.
+# Run by CI (.github/workflows/release.yml) and oneios-tool release.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$ROOT"
@@ -72,11 +72,10 @@ for sym in 'fn next_flip_seq(' 'fn accept_flip_event(' 'const BUSY_RETRY_MS:' 'f
     || fail "runtime/xnuhost/src/display.rs is missing DRM invariant: $sym"
 done
 
-# H-4: Release script defaults to metal2vulkan-rt and gates publishing legacy 624bab3 behind ONEIOS_ALLOW_LEGACY_METAL=1.
-grep -qE 'METAL_RT=rt([[:space:]]|$)' scripts/release/release.sh \
-  || fail "scripts/release/release.sh must default METAL_RT=rt"
-grep -qF 'ONEIOS_ALLOW_LEGACY_METAL' scripts/release/release.sh \
-  || fail "scripts/release/release.sh must gate legacy 624bab3 publishing behind ONEIOS_ALLOW_LEGACY_METAL=1"
+# H-4: The Rust release policy is tested by the tools CI lane (release::runtime::tests).
+release_policy=tools/oneios-tool/crates/oneios-tool/src/release/runtime.rs
+grep -qF ONEIOS_ALLOW_LEGACY_METAL "$release_policy" \
+  || fail "oneios-tool release must gate legacy 624bab3 publishing behind ONEIOS_ALLOW_LEGACY_METAL=1"
 
 # M-1: Fixed, locked RAM default (ram-giveback=0, ram-ondemand=0) and Python refusal intact.
 grep -qE '^[[:space:]]*ram_giveback:[[:space:]]*false,' runtime/xnuhost/src/config.rs \

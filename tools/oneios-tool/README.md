@@ -19,11 +19,20 @@ require a handset or iOS SDK.
 
 See [Building and testing OneiOS](../../docs/building.md#build-from-one-cli).
 
+### Local releases
+
+`oneios-tool release VERSION --build-only` builds and verifies the runtime, OneOS APK and SAPD kit, runs
+the host tests and writes linked release notes to `out/release-local/VERSION/`. The runtime includes Hosted
+XNU, iKernel, Gunyah host files, the pinned kernels and guest plug-ins by default. Add `--gunyah-guest-kit`
+for the optional guest seed. The same command without `--build-only` publishes; see
+[releasing from a build machine](../../docs/releases.md#releasing-from-a-build-machine).
+The terminal shows live per-lane progress. Each lane also writes a log.
+
 ### Native Rust ikernel build (Alpha)
 
 `oneios-tool build ikernel [--out DIR]` builds the native Rust iOS runtime (`runtime/ikernel` -> `bin/ikernel`,
 `runtime/ikernel-gpuhost` -> `bin/ikernel-gpuhost`, GPL-3.0-or-later ports of `tiann/iDroid`) for Android ARM64 with
-the runtime's pinned NDK. Both `.github/workflows/release.yml` and `scripts/release/release.sh` now pass
+the runtime's pinned NDK. Both `.github/workflows/release.yml` and `oneios-tool release` now pass
 `--with-ikernel` to `oneios-tool build package`. The archive includes both iKernel programs, Reims, Turnip,
 the Vulkan shim and hooks, the signed guest graphics bundle, and licenses. `IKERNEL_DIR` can supply the
 complete prebuilt stack. The package build fails if a required file or matching graphics wire version is missing.
@@ -291,7 +300,7 @@ Exit status: 0; 1 for anything that stopped it (`build kit: WHY` on standard err
 beside the package lane) and takes `--package-version` as its version: it packs what the guest lane built into
 `out/sapd` and what the helpers lane built into `out/userland/helpers`, and builds nothing again. The archive goes
 to `out/kit/<version>/`. `--no-kit` leaves the lane out (a machine without the iOS cross toolchain, ldid and
-codesign_allocate); `--no-sapd` leaves it out too, since there is nothing to pack. `scripts/release/release.sh`'s
+codesign_allocate); `--no-sapd` leaves it out too, since there is nothing to pack. `oneios-tool release`'s
 kit lane is this command (`--out` its files folder, `--work` its kit folder) plus the upload: the kit release is
 published with the same linked changelog as the main release and a line saying the kit is host-tested only.
 

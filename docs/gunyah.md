@@ -293,7 +293,7 @@ GUNYAH_BIN=out/gunyah/bin/oneios-gunyah oneios-tool build package --with-gunyah 
 
 When `bin/oneios-gunyah` is staged and executable, `oneios-tool package manifest` includes it in `files` (`0755`) and
 adds `"gunyah_runner": "bin/oneios-gunyah"` to `runtime.json`. When absent, `"gunyah_runner"` is omitted so existing
-manifests remain byte-for-byte backward-compatible. Standard `scripts/release/release.sh` defaults are untouched.
+manifests remain byte-for-byte backward-compatible. Standard `oneios-tool release` defaults are untouched.
 
 Actual runner sessions record the runtime package version and the hypervisor selected by the launch plan at
 startup and shutdown. A dry run only shows the plan. Retained telemetry uses `gunyah` when the runner chose Gunyah.
@@ -364,7 +364,7 @@ usual tools (gcc-aarch64-linux-gnu, nasm, iasl, uuid-dev) and Clang. The disk ne
 
 On Linux, `oneios-tool build gunyah guest-kit` builds the EFI loaders, a virtual hardware template and a
 source-built native kernel seed for iOS 27.0.1 (24A446). A release build includes the kit with
-`scripts/release/release.sh VERSION --skip-tests --gunyah-guest-kit`. The package checks the seed build record
+`oneios-tool release VERSION --skip-tests --gunyah-guest-kit`. The package checks the seed build record
 and file hashes. The kit carries no finished boot disk or files extracted from Apple firmware.
 
 With a matching OneOS app and staged runtime, choose **Prepare Gunyah guest**. This runs
@@ -414,7 +414,7 @@ the boot module on the phone with `oneios_gunyah.sh --install-ksu-module` from t
 `gh-hugepage-reserve` module when the package carries it. Then pick the Gunyah engine in the app, or run the session
 from the KernelSU module's action button.
 
-Every runtime package of CI and of `scripts/release/release.sh` carries the Gunyah runtime by default. The
+Every runtime package of CI and of `oneios-tool release` carries the Gunyah runtime by default. The
 `gunyah-host` job of `.github/workflows/release.yml` runs step 6's `oneios-tool build gunyah host` (the NDK, Rust 1.85.1,
 edk2's tools and the DDK container). A main build caches its output by the inputs (`runtime/gunyah`,
 `src/build_gunyah`). The `runtime-package` job then runs `build package --with-ikernel --with-gunyah`, and

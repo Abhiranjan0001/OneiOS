@@ -9,6 +9,7 @@ name = "oneios-tool"
 path = "src/main.rs"
 
 [dependencies]
+libc.workspace = true
 clap.workspace = true
 oneios-sym.workspace = true
 oneios-ksym.workspace = true
@@ -41,10 +42,7 @@ rand_core = { version = "0.6.4", features = ["getrandom"] }
 # for Linux and Android only, so the command is there only (the Gunyah build needs Linux anyway: the DDK container).
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 xnuloader.workspace = true
-libc.workspace = true
 
 [dev-dependencies]
-# tests/serve.rs: the lines of `serve`, and SIGTERM to it
-libc.workspace = true
 # the log-bundle test un-base64s the streamed zip
 base64 = "0.22"

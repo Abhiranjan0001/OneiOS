@@ -32,7 +32,7 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > Read the result and exit status before reporting success or failure.
 
 > **Always skip the tests lane in releases (2026-12-11).** Build releases with
-> `scripts/release/release.sh VERSION --skip-tests`: host tests are run and fixed separately before the release,
+> `oneios-tool release VERSION --skip-tests`: host tests are run and fixed separately before the release,
 > never as a release lane. The runtime lane's own package and auth add-on checks still run.
 
 > **No qemu boots: test on the phone (2026-11-24).** Do not boot the kernel or the runtime under qemu (the 25-minute
@@ -62,7 +62,7 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 
 > **Owner approval before disabling capabilities or downgrading backends (2026-11-29).** Never disable a working
 > capability flag (`supportsExtendedXR10Formats`, etc.) or revert a release backend (`metal2vulkan-rt` -> legacy
-> `624bab3`) as a stopgap without asking the owner first. `scripts/release/release.sh` defaults to `metal2vulkan-rt` and
+> `624bab3`) as a stopgap without asking the owner first. `oneios-tool release` defaults to `metal2vulkan-rt` and
 > refuses publishing legacy `624bab3` without `ONEIOS_ALLOW_LEGACY_METAL=1`.
 
 > **Always include a changelog with commit/PR links on updates (2026-11-29).** Every release, GitHub release note,

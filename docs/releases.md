@@ -279,7 +279,7 @@ asset caches are not public runtime release contents. See [the guest build guide
 
 The gate is one implementation, `oneios-tool ios check-release-addons DIR --source REPO`
 (`tools/oneios-tool/crates/oneios-ios/src/addon.rs`), called by both `check-release-runtime.sh` in CI
-and `scripts/release/release.sh` locally, so its result is the same on both paths. For each kernel
+and `oneios-tool release` locally, so its result is the same on both paths. For each kernel
 (24A446, 24B156) it reads the build record and requires hosted `0118-fairplayiokit.patch` and
 `0124-sapd-dyld-inject.patch` at the exact SHA-256 of the patch in the checkout (a record built before
 a patch changed is stale), and it unpacks the boot addon to confirm it really carries
@@ -342,7 +342,7 @@ OneOS-oneios-<versionName>-debug.apk.sha256        one sha256sum line
 A tag push releases both. A dispatch can release the runtime only or the APK only; a release without the runtime is
 never marked latest, because the app's runtime download reads `releases/latest` and refuses a release that has no
 `oneios-runtime-*-arm64.tar.zst` (the fork's `OneiosReleases.parse`). The APK's names match none of the app's
-runtime patterns, so the app ignores them. A release from `scripts/release/release.sh` (since 2026-12-01) has
+runtime patterns, so the app ignores them. A local OneiOS release has
 only a changelog in its notes: every commit since the last `v` tag, each linked, plus the full-diff link. A line is
 added only when the release is unusual: no runtime, no APK, no Metal plug-in, or the legacy `624bab3` Metal runtime.
 The asset descriptions, CDHashes and the APK's SHA-256 and signing key are no longer repeated there: GitHub lists
@@ -494,7 +494,7 @@ window) around a ustar archive of regular files, `runtime.json` first, no top fo
 |---|---|
 | `runtime.json` | manifest, below |
 | iKernel GPU files in `bin/`, `lib/`, and `lib/guest/reims-graphics.bundle/` | With `--with-ikernel`, required Reims host library and shader compiler, Turnip, the Vulkan shim and four hooks, and the signed guest graphics bundle. Packaging checks the architecture and guest wire version and rejects an incomplete stack. Non-Adreno hosts use their vendor Vulkan driver. |
-| `bin/xnuhost`, `bin/ikernel`, `bin/ikernel-gpuhost`, other `bin/*` | the booter, native `ikernel` runtime binaries (GPL-3.0-or-later ports of `tiann/iDroid`, built and staged by default in `.github/workflows/release.yml` and `scripts/release/release.sh` via `oneios-tool build package --with-ikernel`), and helpers, arm64 Android, built from `runtime/Cargo.toml`, `runtime/ikernel/Cargo.toml`, and `runtime/ikernel-gpuhost/Cargo.toml` by `oneios-tool build runtime --with-ikernel` (cargo, linked by NDK 28.2.13676358's clang; [runtime/RUST.md](../runtime/RUST.md)). Without a runtime workspace: a placeholder (`runtime/package/placeholder-xnuhost.rs`, built by rustc alone, 1104 bytes; the C one was 968) that prints `xnuhost: not built yet ...` and exits 2. `bin/oneios-gunyah` (static, built when `runtime/gunyah/Cargo.toml` is present or required with `oneios-tool build package --with-gunyah`, which `.github/workflows/release.yml` and `scripts/release/release.sh` use by default, [gunyah.md](gunyah.md)) is included when staged and recorded as `"gunyah_runner": "bin/oneios-gunyah"` in `runtime.json` (omitted when absent) |
+| `bin/xnuhost`, `bin/ikernel`, `bin/ikernel-gpuhost`, other `bin/*` | the booter, native `ikernel` runtime binaries (GPL-3.0-or-later ports of `tiann/iDroid`, built and staged by default in `.github/workflows/release.yml` and `oneios-tool release` via `oneios-tool build package --with-ikernel`), and helpers, arm64 Android, built from `runtime/Cargo.toml`, `runtime/ikernel/Cargo.toml`, and `runtime/ikernel-gpuhost/Cargo.toml` by `oneios-tool build runtime --with-ikernel` (cargo, linked by NDK 28.2.13676358's clang; [runtime/RUST.md](../runtime/RUST.md)). Without a runtime workspace: a placeholder (`runtime/package/placeholder-xnuhost.rs`, built by rustc alone, 1104 bytes; the C one was 968) that prints `xnuhost: not built yet ...` and exits 2. `bin/oneios-gunyah` (static, built when `runtime/gunyah/Cargo.toml` is present or required with `oneios-tool build package --with-gunyah`, which `.github/workflows/release.yml` and `oneios-tool release` use by default, [gunyah.md](gunyah.md)) is included when staged and recorded as `"gunyah_runner": "bin/oneios-gunyah"` in `runtime.json` (omitted when absent) |
 | `bin/gpuctl`, `bin/bridgectl`, `bin/wifictl`, `bin/brightctl`, `bin/batteryctl`, `bin/thermalctl`, `bin/sensorctl`, `bin/displayctl, `bin/camctl`, `bin/encctl` | the phone checks, each a tool of its own that runs as root with One UI up (`docs/gpu.md`, `runtime/bridges/README.md`, `runtime/bridges/brightness/README.md`, `runtime/bridges/battery/README.md`, `runtime/bridges/thermal/README.md`, `runtime/bridges/sensors/README.md`, `runtime/display/README.md`, `runtime/bridges/camera/README.md`, `runtime/bridges/encoder/README.md`). The fork's **Hardware checks** screen runs them from the staged runtime (`oneios_root.sh check <id>`, the fork's `docs/oneios.md`) |
 | `bin/oneios-tool` | the Rust tools (`tools/oneios-tool`) for `aarch64-linux-android`, linked for API 30 by the NDK's clang and stripped (`oneios-tool build package` step 1b, [building.md](building.md) section 4). The OneOS app runs it as root from the staged runtime, one `oneios-tool serve` per flow (`oneios_root.sh tool`, [../oneos/interface.md](../oneos/interface.md) section 9) |
 | `lib/profiles/*.toml` | this repository's IPSW profiles (`profiles/`: the members' names, sizes and hashes, no Apple file), and its host records (`profiles/host-*.toml`: what is known of each host phone, read by no code; the S24 Ultra's names every model number, the SM-S928W too), for the phone's `oneios-tool serve` `fetch`: the OneOS app's Make iOS image fetches the IPSW's members with `$STAGE/runtime/lib/profiles/ios-27.2.1-iPhone18-2.toml` by default (27.0.1 remains selectable), and on a Galaxy A56 with `ios-16.5-a56.toml` (iOS 16.5 20F66, Apple's pins since 2026-11-23; docs/a56.md; `runtime/package/test.sh` checks it is packed) (a package path has no comma; `oneios-tool build package` step 1c) |
@@ -504,9 +504,9 @@ window) around a ustar archive of regular files, `runtime.json` first, no top fo
 | `lib/kb/<build>/*` | (since 2026-12-07) prelink pairing files (`kb.json`, `profile.toml`, `reviewed.json`, `pairs.json`, `stubs.json`, `lead.json`, `user.json`, `match/fixtures/*`) for each supported Apple build (`24A446`, `24B156`), indexed in `runtime.json` under `"kbs"`. Replaces the ~42k lines previously bundled inside the OneOS APK (`assets/kb*`) so runtime updates carry their own pairing updates |
 | `scripts/*` | `runtime/scripts/*` (`scripts/oneios_switch.sh` and `scripts/oneios_return.sh`, mode `0755`), installed atomically into `$STAGE/` by `oneios_root.sh` on runtime staging/switch |
 | `kernel/xnu.macho`, `kernel/xnu.macho.build.json` | the XNU that `kernel/` builds from Apple's open source, and its build record. Only when a kernel was built |
-| `kernel/gpuaddon`, `kernel/<build>/gpuaddon` and their `.cdhashes` | (since 2026-11-28, issue #86; `METAL_BOOT_ADDON=1` given to `oneios-tool build package`, which `scripts/release/release.sh` sets) each Metal plug-in of `lib/guest/` plus `camera/H9ISP.mediacapture` plus the three in-tree `BSD-2-Clause-Patent` compatibility shims and FairPlay companion (`addons/liboneios-appleid.dylib`, `addons/liboneios-activation.dylib`, `addons/liboneios-location.dylib`, `addons/liboneios-fairplay.dylib`, built via `oneios-tool build guest compat` and signed with `oneios-tool ios sign`) as a boot addon (`oneios-tool ios addon --metal ... --camera ... --compat ...`, NGPUADD2, about 9.7 MB) with its `.cdhashes` list (including all four companion CDHashes): xnuhost hands the one for the image set's build to the kernel when the set has no `kernel.kc.gpuaddon` and trusts all listed CDHashes automatically, so a runtime update replaces the Metal plug-in, capture plug-in, and compatibility shims atomically ([gpu.md](gpu.md), "A runtime update brings its plug-in"; hosted `0031`, `0090`) |
-| `lib/guest/NativeAdrenoMetal.bundle/*`, `lib/guest/NativeAdrenoMetal.build.json`, `lib/guest/camera/H9ISP.mediacapture`, `lib/guest/NOTICE` | the guest's own iOS plug-ins (since 2026-11-24, when `oneios-tool build package` is given `METAL_DIR` and `CAMERA_DIR`; `scripts/release/release.sh` builds them from HEAD): the Metal plug-in as `userland/metal/build.sh` leaves it, with its build record (target, CDHashes, the sources' pins), and the capture plug-in. Our builds from source, linked against stubs of the SDK, signed ad hoc; no Apple code (the check below). The phone's Make iOS image seeds them into the image it makes when the bundle's `oneios-target` is that image's ([image-format.md](image-format.md), "The Metal plug-in of an image made on the phone"). `lib/guest/NOTICE`: the licences of the sources (metal2vulkan GPL-2.0-or-later or LGPL-3.0-or-later, Mesa MIT and the rest of its LICENSING.md, NativeMetal, NativeAdreno, AdrenoPM4 MIT, Droid-VM-UniXNU, NativeMobileDisplay BSD-2-Clause-Patent; their texts from `external/`) and where their source is (URL and commit). About 36 MB unpacked |
-| `lib/guest/OneiOSRadeonMetal.bundle/*`, `lib/guest/OneiOSRadeonGL.bundle/*` and their `.build.json` | the Galaxy A56's GPU plug-ins for iOS 16.5 (since 2026-11-25, when `oneios-tool build package` is given `METAL_AMD_DIR`, step 3c; `scripts/release/release.sh` builds them from HEAD, or `--metal-amd-dir DIR`, or leaves them out with `--no-metal-amd`): the Metal layer of Jesvi-iOS on Mesa radeonsi and the OpenGL ES layer (iOSPlus10's NegroniGL), each with its build record (`oneios-tool ios bundle-record`: target `iPhone10,3 20F66`, the CDHash of each Mach-O, the sources' pins). Beside the Adreno plug-in, never instead of it; checked by the same rule (our own ad hoc signed iOS code only, each file the CDHash its record lists). `lib/guest/NOTICE` adds Mesa's, Jesvi-iOS's (MIT), iOSPlus10's NegroniGL (MIT) and libdrm 2.4.133's (MIT) notices and sources. On the phone, Update the kernel (and Make iOS image) puts them into an iOS 16.5 set as `kernel.kc.gpuaddon` with their CDHashes in its `owner-trust.json` ([a56-gpu.md](a56-gpu.md) 6). About 37 MB unpacked |
+| `kernel/gpuaddon`, `kernel/<build>/gpuaddon` and their `.cdhashes` | (since 2026-11-28, issue #86; `METAL_BOOT_ADDON=1` given to `oneios-tool build package`, which `oneios-tool release` sets) each Metal plug-in of `lib/guest/` plus `camera/H9ISP.mediacapture` plus the three in-tree `BSD-2-Clause-Patent` compatibility shims and FairPlay companion (`addons/liboneios-appleid.dylib`, `addons/liboneios-activation.dylib`, `addons/liboneios-location.dylib`, `addons/liboneios-fairplay.dylib`, built via `oneios-tool build guest compat` and signed with `oneios-tool ios sign`) as a boot addon (`oneios-tool ios addon --metal ... --camera ... --compat ...`, NGPUADD2, about 9.7 MB) with its `.cdhashes` list (including all four companion CDHashes): xnuhost hands the one for the image set's build to the kernel when the set has no `kernel.kc.gpuaddon` and trusts all listed CDHashes automatically, so a runtime update replaces the Metal plug-in, capture plug-in, and compatibility shims atomically ([gpu.md](gpu.md), "A runtime update brings its plug-in"; hosted `0031`, `0090`) |
+| `lib/guest/NativeAdrenoMetal.bundle/*`, `lib/guest/NativeAdrenoMetal.build.json`, `lib/guest/camera/H9ISP.mediacapture`, `lib/guest/NOTICE` | the guest's own iOS plug-ins (since 2026-11-24, when `oneios-tool build package` is given `METAL_DIR` and `CAMERA_DIR`; `oneios-tool release` builds them from HEAD): the Metal plug-in as `userland/metal/build.sh` leaves it, with its build record (target, CDHashes, the sources' pins), and the capture plug-in. Our builds from source, linked against stubs of the SDK, signed ad hoc; no Apple code (the check below). The phone's Make iOS image seeds them into the image it makes when the bundle's `oneios-target` is that image's ([image-format.md](image-format.md), "The Metal plug-in of an image made on the phone"). `lib/guest/NOTICE`: the licences of the sources (metal2vulkan GPL-2.0-or-later or LGPL-3.0-or-later, Mesa MIT and the rest of its LICENSING.md, NativeMetal, NativeAdreno, AdrenoPM4 MIT, Droid-VM-UniXNU, NativeMobileDisplay BSD-2-Clause-Patent; their texts from `external/`) and where their source is (URL and commit). About 36 MB unpacked |
+| `lib/guest/OneiOSRadeonMetal.bundle/*`, `lib/guest/OneiOSRadeonGL.bundle/*` and their `.build.json` | the Galaxy A56's GPU plug-ins for iOS 16.5 (since 2026-11-25, when `oneios-tool build package` is given `METAL_AMD_DIR`, step 3c; `oneios-tool release` builds them from HEAD, or `--metal-amd-dir DIR`, or leaves them out with `--no-metal-amd`): the Metal layer of Jesvi-iOS on Mesa radeonsi and the OpenGL ES layer (iOSPlus10's NegroniGL), each with its build record (`oneios-tool ios bundle-record`: target `iPhone10,3 20F66`, the CDHash of each Mach-O, the sources' pins). Beside the Adreno plug-in, never instead of it; checked by the same rule (our own ad hoc signed iOS code only, each file the CDHash its record lists). `lib/guest/NOTICE` adds Mesa's, Jesvi-iOS's (MIT), iOSPlus10's NegroniGL (MIT) and libdrm 2.4.133's (MIT) notices and sources. On the phone, Update the kernel (and Make iOS image) puts them into an iOS 16.5 set as `kernel.kc.gpuaddon` with their CDHashes in its `owner-trust.json` ([a56-gpu.md](a56-gpu.md) 6). About 37 MB unpacked |
 | `NOTICE`, `LICENSE`, `LICENSE.ikernel` | licences (`LICENSE.ikernel` carries the GPL-3.0-or-later text for `bin/ikernel` and `bin/ikernel-gpuhost` when packaged with `--with-ikernel`); with a kernel, the APSL notice (`kernel/NOTICE.kernel`) |
 
 ## What is never in a release
@@ -597,7 +597,7 @@ Why it is separate:
 - **The existing rule.** Standalone SAPD is not a public runtime release content (the top of this file); the kit is
   how a phone gets it, on request, instead of every runtime user carrying it.
 
-What the archive holds. `scripts/release/release.sh`'s kit lane calls `oneios-tool build kit VERSION`, which runs
+What the archive holds. `oneios-tool release`'s kit lane calls `oneios-tool build kit VERSION`, which runs
 the existing builders (`oneios-tool build guest sapd --component ios,inject` for the phone signer and the inject
 and compatibility dylibs; no host binary and no asset component; then `oneios-tool build helpers core` for the
 signed arm64e service manager), stages the members, checks them, packs the stage with the Rust archive helper and
@@ -693,7 +693,7 @@ first, each the `kernel` object plus `build`. In the current layout this is
 with its bundle's `target`. `kernel`, `metal` and `camera` name the default (24B156); consumers must
 read these records instead of assuming the older 24A446-default layout. Selecting 20F66 preserves
 its 24A446 kernel and pairing files. `oneios-tool build package` takes the others
-from `KERNEL_MORE_DIRS` and `METAL_MORE_DIRS` (its header); `scripts/release/release.sh` passes them (below).
+from `KERNEL_MORE_DIRS` and `METAL_MORE_DIRS` (its header); `oneios-tool release` passes them (below).
 
 ## Versions
 
@@ -789,7 +789,7 @@ Xcode. Pull requests, release tags and manual release runs still require freshly
   path-filters both directions: docs-only (`docs/` and top-level `*.md`) skips both runtime and APK; runtime/kernel/tools
   changes skip APK jobs; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be
   `N.N.N[-suffix]` and its commit on `main`. A tag whose GitHub release already exists (published from a build machine by
-  `scripts/release/release.sh`, "Releasing from a build machine" below) skips the redundant duplicate tag build.
+  `oneios-tool release`, "Releasing from a build machine" below) skips the redundant duplicate tag build.
 - **checks**: lightweight ~20s gate on every run: `app/` must be an empty submodule folder; no firmware and no Python in
   git (`check-tracked-files.sh`); key runtime, kernel, Metal, and release invariants (`.github/scripts/check-invariants.sh`);
   `bash -n` and `shellcheck -S error`; and `cargo fmt --all --check` across `runtime`, `tools/oneios-tool`,
@@ -1057,7 +1057,7 @@ The kernel is not built in CI. A build machine builds it (`kernel/README.md`), a
    the script still called the deleted `runtime/package/pack.py`, so it could not pack anything.
 2. `kernel/release-kernel.txt` gets one line, `kernel-<build id> <sha256 of the archive>`, in a commit. Since 2026-11-25
    each line after the first is another iOS build's kernel (currently iOS 27.0.1: `kernel-xnu-12377.121.6-ios-27.0.1-24A446-...`):
-   `scripts/release/release.sh` downloads and checks each and packs it as `kernel/<build>/` (`KERNEL_MORE_DIRS`), and
+   `oneios-tool release` downloads and checks each and packs it as `kernel/<build>/` (`KERNEL_MORE_DIRS`), and
    builds the Metal plug-in for every target of its `METAL_TARGETS` (`lib/guest/<build>/`). The CI runtime staging also reads every pinned kernel and requires matching guest files from its verified seed.
 3. The runtime job (of every build, not only a release) downloads that archive (from the release of that tag in the
    repository the workflow runs in; a fork whose CI keeps our `kernel/release-kernel.txt` and has no such release takes it
@@ -1417,10 +1417,10 @@ fork may have downloaded it (the workflow refuses to: an asset with other bytes 
 
 ### Releasing from a build machine
 
-`scripts/release/release.sh` builds the same files on this machine and publishes them, without waiting for the
-runners. Each enabled lane logs to `out/release-local/VERSION/logs/`. The APK lane starts while the release
-prepares the host `oneios-tool` once. The runtime and kit lanes reuse that executable. The runtime package still
-builds the separate Android version of the tool.
+`oneios-tool release` builds the same files on this machine and publishes them, without waiting for the
+runners. The runtime, APK, SAPD kit and tests run concurrently. Each lane logs to
+`out/release-local/VERSION/logs/` and streams progress (bars on a terminal, plain text otherwise). The lanes
+reuse the host CLI you invoked. The runtime package still builds the separate Android version of the tool.
 - **runtime**: the Metal plug-in and the capture plug-in built from HEAD (`userland/metal/build.sh` with
   `METAL_OUT=out/release-local/VERSION/guest`, its work in `out/metal`; `userland/camera/build.sh`), then
   `oneios-tool build package` with them (`METAL_DIR`, `CAMERA_DIR`, `REQUIRE_METAL=1`) and the kernel pinned in
@@ -1435,17 +1435,20 @@ builds the separate Android version of the tool.
 
 When all enabled lanes pass, it checks every `.sha256` and writes the changelog since the last `v` tag. See the top
 of this file. It then creates the release as a
-draft with every asset and makes it public, which creates the tag at HEAD. The tag's CI run sees the release
+draft with every asset and verifies the remote checksums before making it public at HEAD. The SAPD kit has
+a separate draft and tag. If publishing fails after draft creation, inspect the drafts before retrying. The tag's CI run sees the release
 already exists (plan job), so it builds and tests again and uploads nothing.
 
 ```sh
-git pull --rebase origin main            # HEAD must be on origin/main, and app/'s commit on the fork's origin/oneios
-scripts/bg.sh release scripts/release/release.sh 0.1.14 --build-only   # build and check only: out/release-local/0.1.14/files
-scripts/bg.sh release scripts/release/release.sh 0.1.14                # build, check and publish v0.1.14
-scripts/bg.sh -s release                                               # its state and log (logs/release.log)
+git pull --ff-only --tags origin main
+git submodule update --init --recursive
+cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+tools/oneios-tool/target/release/oneios-tool release VERSION --skip-tests --build-only
+# To publish after the separate host tests pass, omit --build-only.
+# Add --gunyah-guest-kit if the optional Gunyah guest kernel seed is needed.
 ```
 
-The script exports `ANDROID_HOME` as the SDK it found, `~/Android/Sdk` included. Gradle reads the SDK from that
+The CLI exports `ANDROID_HOME` as the SDK it found, `~/Android/Sdk` included. Gradle reads the SDK from that
 variable or from `local.properties` only. A run under tmux started from ssh had neither, and v0.1.21's first run
 failed in the guest's build with "SDK location not found". It also puts `~/.cargo/bin` first in `PATH` when rustup
 is there: the Metal bridge's build runs `cargo +1.98.0`, which only rustup's proxy takes, and under tmux from ssh
@@ -1462,8 +1465,8 @@ Options:
 - `--metal-dir DIR` packs a Metal plug-in built before (`userland/metal/build.sh`'s output folder; `DIR/camera/` with
   `H9ISP.mediacapture` packs the capture plug-in too) instead of building one; `--metal-more-dir DIR` (with `--metal-dir`,
   repeatable) adds another iOS build's (`lib/guest/<build>/`); without `--metal-dir` the runtime lane builds every target
-  of `METAL_TARGETS` (iPhone18,2 24B156, then 24A446) itself; `--no-metal` makes a runtime without
-  them, and the notes say that an image made on the phone with it composites on the CPU. The Metal build needs the
+  of `METAL_TARGETS` (iPhone18,2 24B156, then 24A446) itself; `--no-metal` makes a local-only runtime without
+  them (requires `--build-only`). The Metal build needs the
   iOS cross toolchain and the guest's stubs ([building.md](building.md) section 9: `scripts/setup/ios-toolchain.sh`
   says "ok"); on the build laptop it took 7 minutes on 2026-11-24 with `out/metal` from an earlier build. A runtime
   that CI builds (`release.yml`) takes its hosted guest files and GPU sidecars from the maintainer-built,
@@ -1480,9 +1483,10 @@ Options:
   name its target and CDHashes. Not run as a whole release yet: the package with them is tested by
   `runtime/package/test.sh` (part 6, made-up signed Mach-Os), and `--metal-amd-dir out/metal-amd` is the tested path.
 
-The script refuses:
+The CLI refuses:
 - uncommitted changes to tracked files, in OneiOS or in `app/`;
-- a HEAD that is not on `origin/main`, or an `app/` commit that is not on the fork's `origin/oneios`;
+- publishing a HEAD that is not on `origin/main`; `--build-only` can test a clean, committed PR branch;
+- an `app/` commit that is not on the fork's `origin/oneios`;
 - a tag or release that already exists;
 - publishing a legacy `624bab3` Metal plug-in (via `--metal-legacy` or a `--metal-dir` whose `NativeAdrenoMetal.runtime`
   is `624bab3`) unless `ONEIOS_ALLOW_LEGACY_METAL=1` is explicitly set (prevents silent downgrades from
@@ -1493,14 +1497,9 @@ The script refuses:
 
 Notes on the build:
 - Unlike CI, the APK is built from the commit checked out in `app/`, not from the head of `oneios`. `git -C app
-  pull` first if you want the branch head.
-- The lanes start with job control on (`set -m`) and stdin from `/dev/null`. A plain background command of a script
-  has SIGINT and SIGQUIT ignored, and every process of the lane inherits that. The first v0.1.20 run (2026-11-23)
-  failed its apk lane on that: the fork's `OneiosScriptTest.theInnerShellWaitsForXnuhostAndRecordsHowItEnded` (since
-  fork `bd4bbf2`) checks that xnuhost's stand-in does not ignore them, and it saw `SigIgn 0x2`. The same test passes
-  in a foreground `./gradlew test` and in CI. The apk lane's Gradle runs with `--no-daemon` too: the second v0.1.20
-  run (with `set -m`) failed the same way, because it reused the Gradle daemon the first run had started with SIGINT
-  ignored (pid 732505, `SigIgn 0x2`), and a daemon's test workers inherit its ignored signals.
+  pull` first if you want the branch head. The APK lane records the exact OneOS commit in its log.
+- Run in the foreground for live bars and Ctrl+C. Gradle stays in `--no-daemon` mode. Use
+  `--progress text` or `--progress json` for captured output.
 - Tested on the Linux PC (20 cores) on 2026-11-22 with `scripts/release/release.sh 0.1.14 --build-only` at `e1b55be`,
   `app/` at `5ffc71c`. All three lanes passed in 240 s, with Gradle's and cargo's caches warm. The files: the runtime
   package (12,938,612 bytes, 26 members, kernel in), `oneios-tool-0.1.14-android-arm64`, and
@@ -1519,7 +1518,7 @@ that a report needs no optional notes or logs, and that two earlier logs can be 
 without the latest session. Reports label installed versions separately from versions
 in the selected logs. The Android model tests exercise these cases without submitting a report.
 
-- **Build machine:** the key in `~/.oneios-tracker-key` (one line, `chmod 600`). `scripts/release/release.sh`
+- **Build machine:** the key in `~/.oneios-tracker-key` (one line, `chmod 600`). `oneios-tool release`
   passes it to Gradle and checks that the key's string is in the APK's dex. The key is optional: any other
   machine (a fork, a contributor) builds an APK without it, with a warning. Only on the owner's release machines
   (hostname `rogstrixlaptop` or `Akshays-MacBook-Air`) does it refuse to build the APK without one, unless
@@ -1542,7 +1541,7 @@ had keys of their own), the fork's `docs/oneios.md` "CI".
 - **Where it lives:**
   - `secrets/` is git-ignored, so the key is never committed.
   - The same bytes, base64, are the secret `ONEIOS_DEBUG_KEYSTORE_B64` of akshaynexus/OneiOS and akshaynexus/OneOS.
-  - CI writes the secret to `~/.android/debug.keystore`. `scripts/release/release.sh` passes the file to Gradle
+  - CI writes the secret to `~/.android/debug.keystore`. `oneios-tool release` passes the file to Gradle
     (`-Pandroid.injected.signing.*`). Since fork `bc837b4` every debug build in this checkout (`./gradlew assembleFullDebug`,
     `oneios-tool app build`, `cycle`) signs with it too: the fork's `app/build.gradle.kts` takes the file when it is there.
 - **What it gives:** an APK from CI and one from the build machine install over each other.

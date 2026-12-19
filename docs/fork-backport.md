@@ -220,7 +220,7 @@ Every PR passes all of these before it merges. A candidate that cannot pass is D
   an unguarded call's arguments). `kernel/tests/host.sh` and `.github/scripts/check-invariants.sh` enforce it.
 - **No backend downgrade, no capability off, without the owner.** Never `metal2vulkan-rt` -> legacy `624bab3`, never
   a working capability flag (`supportsExtendedXR10Formats`, ...) turned off as a stopgap; ask the owner first
-  (`scripts/release/release.sh` refuses a legacy release without `ONEIOS_ALLOW_LEGACY_METAL=1`).
+  (`oneios-tool release` refuses a legacy release without `ONEIOS_ALLOW_LEGACY_METAL=1`).
 - **Never copied:** `vm_compressor=4` or anything that lets iOS's RAM swap (the no-swap rule: fixed, locked RAM);
   Framework-takeover, CFS or freezer tuning, PerfLock or thermal-admission stacks (the way back to One UI: no
   realtime threads, no cgroup or OOM changes, nothing under `/sys/power`); Python scripts of any kind; a fork's
@@ -290,7 +290,7 @@ git diff origin/main...HEAD | grep -nE '^\+.*(vm_compressor|python3|SCHED_FIFO|/
 7. **The release**, from the build laptop at a `main` commit that is on `origin/main`:
 
    ```sh
-   scripts/bg.sh release scripts/release/release.sh VERSION --skip-tests   # the tests ran in step 6
+   scripts/bg.sh release oneios-tool release VERSION --skip-tests   # the tests ran in step 6
    ```
 
    (`--skip-tests` only because step 6 ran them on this commit.) Then the changelog: a row in `docs/releases.md`

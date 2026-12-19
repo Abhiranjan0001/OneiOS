@@ -100,7 +100,7 @@ node cli.mjs post-add --title "..." --link "https://www.reddit.com/r/..." [--not
   fault it found or fixed (`gpu-issue-add` / `gpu-issue-set`). The source is a pushed commit or doc that records the
   boot (`docs/releases.md`'s row of that release says what it showed), at a commit (`blob/<sha>/...`), so the link
   keeps saying what the detail says.
-- **A release** (`scripts/release/release.sh` published it): `update s24-ultra --text "OneiOS vX.Y.Z: <its fixes>
+- **A release** (`oneios-tool release` published it): `update s24-ultra --text "OneiOS vX.Y.Z: <its fixes>
   (<the release page>)"` once, after its row in `docs/releases.md` is pushed (use `post-add` only for Reddit posts).
   A release that was not booted changes no state; its update says "not booted on a phone yet".
 - **A new best result** on the phone (the Home Screen on a new iOS build, a new area working): `fork-sync --repo

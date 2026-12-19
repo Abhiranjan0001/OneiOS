@@ -24,6 +24,7 @@ mod build_progress;
 mod build_runtime;
 #[allow(dead_code)]
 mod jailbreak;
+mod release;
 
 #[derive(Subcommand)]
 enum BuildCommand {
@@ -79,6 +80,8 @@ enum Tool {
     /// Name user addresses of a boot log in the image's dyld shared cache (scripts/debug/dsc.py); `sym kernel`
     /// names the kernel addresses of a panic in kernel.kc and xnu.macho (`oneios-tool sym kernel --help`)
     Sym(oneios_sym::Cli),
+    /// Build, verify, and optionally publish a full OneiOS release
+    Release(release::Args),
     /// Read an xnuhost session log: stacks, timeline, diff, gpu, cpu, display, perf
     Log {
         #[command(subcommand)]
@@ -376,6 +379,13 @@ fn main() {
                 }
             },
             Tool::Build { .. } => unreachable!("build commands were dispatched before parsing"),
+            Tool::Release(args) => match build_root() {
+                Ok(root) => release::main(args, &root),
+                Err(error) => {
+                    eprintln!("release: {error}");
+                    2
+                }
+            },
             Tool::Sym(cli) => oneios_sym::main(cli),
             Tool::Log { command } => oneios_log::main(command),
             Tool::Prelink { command } => oneios_prelink::main(command),

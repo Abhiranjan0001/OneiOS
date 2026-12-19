@@ -441,7 +441,7 @@ oneios-tool build package 0.1.0-dev      # -> out/release/oneios-runtime-0.1.0-d
                                   #    --with-gunyah (or WITH_GUNYAH=1, optional GUNYAH_BIN=PATH) requires bin/oneios-gunyah
                                   #    and lib/gunyah's crosvm, firmware and host modules (oneios-tool build gunyah host),
                                   #    and emits "gunyah_runner": "bin/oneios-gunyah" in runtime.json (omitted when absent);
-                                  #    CI and scripts/release/release.sh package with --with-gunyah by default;
+                                  #    CI and oneios-tool release package with --with-gunyah by default;
                                   #    OUT_DIR=DIR KERNEL_DIR=DIR for another output and kernel (relative: from the current folder)
                                   #    METAL_DIR=DIR (userland/metal/build.sh's output) CAMERA_DIR=DIR (userland/camera/build.sh's):
                                   #    the iOS plug-ins as lib/guest/, which the phone's Make iOS image seeds (releases.md)
@@ -640,7 +640,7 @@ in addition to the stable targets. On Linux run
 pkg-config, Bison, Flex, glslangValidator >= 12.2, Meson >= 1.7, and Mesa's Mako, PyYAML and packaging
 dependencies. Then run `IKERNEL_DIR="$PWD/out/ikernel" oneios-tool build package --with-ikernel VERSION`.
 [Release CI](releases.md#ci-and-releases) verifies the guest checksums across that transfer. A local
-`scripts/release/release.sh VERSION --skip-tests --build-only` also needs the native GPU prerequisites
+`oneios-tool release VERSION --skip-tests --build-only` also needs the native GPU prerequisites
 unless given a complete `IKERNEL_DIR`. The hosted plug-ins have their own prerequisites in section 9.
 
 For a **standalone, headless** run beside One UI, use `phone ikernel stage` and `prepare-root`.
@@ -2285,9 +2285,11 @@ plug-ins occupy `kernel/` and `lib/guest/`; 24A446 occupies their `24A446/` subd
 not skip the package checks. The stricter local SAPD preflight rejects incomplete kits; see
 [the SAPD build notes](sapd.md) for which files are checked.
 
-`scripts/release/release.sh VERSION --skip-tests [--build-only]` (run under `scripts/bg.sh`) builds the same files on
-the build machine and runs package and signing checks before publishing. The APK starts while the host
-`oneios-tool` is prepared once for the runtime and SAPD kit lanes. The runtime carries the Metal plug-in and the
+`oneios-tool release VERSION --skip-tests [--build-only]` builds the release on the build machine and runs
+package and signing checks. The APK, runtime, and SAPD kit lanes run concurrently and reuse the host CLI.
+A foreground terminal shows the per-lane progress bars; for a background job use `scripts/bg.sh` and plain-text
+logs. Use `--build-only` to generate the assets and linked release notes without uploading them. The runtime
+carries the Metal plug-in and the
 capture plug-in, built from HEAD in the runtime lane
 (`userland/metal/build.sh`, `userland/camera/build.sh`; `--metal-dir DIR` takes a built one, `--no-metal` leaves them
 out), and the Galaxy A56's GPU plug-ins (`userland/metal-amd`, or `--metal-amd-dir DIR`, `--no-metal-amd`: releases.md); CI's runtime has neither, so a phone-made image with a CI runtime composites on the CPU. It signs the APK with the debug key CI uses, `secrets/oneios-debug.keystore`, which is git-ignored (releases.md,
@@ -2300,7 +2302,7 @@ Without the guest kit, use the [manual Gunyah staging instructions](gunyah.md#th
 `tool` is the release's version (up to v0.1.16 every release said the crate's `0.1.0`; issue 75).
 The first release is [`v0.1.0`](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.0) (2026-11-10).
 
-**The SAPD kit lane.** `scripts/release/release.sh VERSION` also builds and publishes the SAPD kit the phone fetches
+**The SAPD kit lane.** `oneios-tool release VERSION` also builds and publishes the SAPD kit the phone fetches
 without a PC, as a lane of its own with its log in `out/release-local/VERSION/logs/kit.log`. The lane calls
 `oneios-tool build kit VERSION --out out/release-local/VERSION/files --work out/release-local/VERSION/kit`, which
 runs the existing builders (`build guest sapd --component ios,inject` for the phone signer and the inject and

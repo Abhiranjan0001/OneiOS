@@ -101,7 +101,7 @@ jobs:
             [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.]*)?$ ]] || { echo "::error::version '$version' is not N.N.N[-suffix]"; exit 1; }
             git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$GITHUB_SHA is not on main"; exit 1; }
           fi
-          # A release that scripts/release/release.sh published from a build machine already tested and published that
+          # A release that oneios-tool release published from a build machine already tested and published that
           # commit (and the push to main triggers CI on the same commit); skip the redundant duplicate tag run.
           if [ "$release" = true ] && [ "$EVENT" = push ] && gh release view "$REF_NAME" --repo "$REPO" > /dev/null 2>&1; then
             echo "release $REF_NAME exists already (published from a machine): skipping duplicate tag build"
@@ -315,6 +315,9 @@ jobs:
           test -s external/XnuPrelink/fixtures/fileset-23F84-symbols.json
           test -s external/XnuPrelink/fixtures/fileset-24A446-symbols.json
           test -s external/XnuPrelink-kb-fixtures/fixtures/fileset-26C5035r-symbols.json
+      - name: Test local release orchestration
+        if: matrix.shard == 'tools'
+        run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool --bin oneios-tool release::
       - name: Test boot add-on release verification
         if: matrix.shard == 'tools'
         run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-ios --lib addon::tests::release_
@@ -1380,7 +1383,7 @@ jobs:
             "$sdkmanager" "platforms;android-37.0" "build-tools;37.0.0"
           fi
       # One debug key for every run (the secret is set here and on the fork since 2026-11-22: secrets/oneios-debug.keystore of
-      # the build machine, which scripts/release/release.sh signs with too), so a new APK installs over the last one, whoever
+      # the build machine, which oneios-tool release signs with too), so a new APK installs over the last one, whoever
       # built it. Without the secret each run signs with a key of its own.
       - name: Debug key
         env:
@@ -1403,7 +1406,7 @@ jobs:
       - name: mksh for the script tests
         run: sudo apt-get install -y --no-install-recommends mksh || echo "::warning::mksh could not be installed; the script tests run under dash only"
       # The iOSOnAnd tracker key (report:write): without it the APK only offers "copy and open GitHub" and no report
-      # or opt-in telemetry reaches the tracker (scripts/release/release.sh refuses a keyless APK; CI warns).
+      # or opt-in telemetry reaches the tracker (oneios-tool release refuses a keyless APK; CI warns).
       - name: Tracker key
         env:
           ONEIOS_TRACKER_KEY: ${{ secrets.ONEIOS_TRACKER_KEY }}

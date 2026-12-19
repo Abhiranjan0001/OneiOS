@@ -28,7 +28,7 @@ NGPUADD2 addon with CDHashes. Target/runtime marker mismatches are errors.
 
 `build guest all` uses this RT path and also requires camera, the complete sapd kit, and the local
 FairPlay/CoreFP materials unless `--no-camera`, `--no-sapd`, or `--no-fairplay` is explicit. Kernel and
-image FairPlay wiring remain in their own build commands. `scripts/release/release.sh` continues to control
+image FairPlay wiring remain in their own build commands. `oneios-tool release` continues to control
 publication policy; this module never publishes a legacy addon.
 
 The old `userland/metal/build.sh` and `userland/metal/rt/build.sh` entry points are compatibility

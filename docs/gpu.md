@@ -1607,7 +1607,7 @@ leaves the seed's Metal plug-in in place; `oneios-camera-addon: boot addon: N fi
 **An image made on the phone gets the Metal plug-in from the runtime (2026-11-24).** Before this, the phone's Make
 iOS image (`serve make-image`) placed no plug-in (the app gives none, the runtime carried none), and iOS composited
 on the CPU unless a developer staged the boot add-on from the Mac. Now a release's runtime carries the bundle and
-the capture plug-in in `lib/guest/` (`scripts/release/release.sh` builds them from HEAD; `runtime/package.sh`
+the capture plug-in in `lib/guest/` (`oneios-tool release` builds them from HEAD; `runtime/package.sh`
 `METAL_DIR`, `CAMERA_DIR`; [releases.md](releases.md)), and `make-image` seeds the staged runtime's into the image
 when the bundle's `oneios-target` is the image's, with their CDHashes in `owner-trust.json`
 ([image-format.md](image-format.md), "The Metal plug-in of an image made on the phone"). The same log lines as
@@ -1621,7 +1621,7 @@ metal2vulkan-rt plug-in refused the blur over `BGR10_XR`, issue #81) and booted 
 fix) still ran v0.1.36's plug-in (`oneios-gpu-addon: boot addon: -1 files (-1 none)`: nothing replaced the seed's;
 the same seed and a Data store carried on from the #81 boots), and backboardd aborted three times with `Metal failed
 to build render pipeline`. xnuhost had a fallback to the runtime's `kernel/gpuaddon` (v0.1.39), but no release
-carried one. Now `scripts/release/release.sh` packs each plug-in it builds also as the runtime's boot addon
+carried one. Now `oneios-tool release` packs each plug-in it builds also as the runtime's boot addon
 (`runtime/package.sh` `METAL_BOOT_ADDON=1`: the default build's `NativeAdrenoMetal.gpuaddon` as `kernel/gpuaddon`,
 24A446's as `kernel/24A446/gpuaddon`, each with its `.cdhashes`; about 9.5 MB each), and xnuhost, when the image set
 has no `kernel.kc.gpuaddon`, takes `kernel/<the set's build>/gpuaddon`, else `kernel/gpuaddon`, only when every
