@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use crate::native_adreno::{
     ABI_VERSION, AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, DEVICE_CLIENT_IOVA, Ib,
@@ -29,6 +29,8 @@ const KGSL_PROP_UCHE_TRAP_BASE: u32 = 0x2f;
 const KGSL_CACHEMODE_WRITECOMBINE: u32 = 0 << 26;
 const KGSL_CACHEMODE_WRITEBACK: u32 = 3 << 26;
 const KGSL_MEMFLAGS_USE_CPU_MAP: u32 = 1 << 28;
+const KGSL_MEMFLAGS_IOCOHERENT: u64 = 1 << 31;
+const KGSL_USER_MEM_TYPE_DMABUF: u32 = 3;
 const KGSL_CMDLIST_IB: u32 = 1 << 0;
 const KGSL_CMDBATCH_SUBMIT_IB_LIST: u64 = 0x004;
 
@@ -94,6 +96,37 @@ struct KgslGpumemFreeId {
 
 #[repr(C)]
 #[derive(Default)]
+struct KgslGpuobjFree {
+    flags: u64,
+    private: u64,
+    id: u32,
+    kind: u32,
+    len: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslGpuobjInfo {
+    gpuaddr: u64,
+    flags: u64,
+    size: u64,
+    va_len: u64,
+    va_addr: u64,
+    id: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslGpuobjImport {
+    private: u64,
+    priv_len: u64,
+    flags: u64,
+    kind: u32,
+    id: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct KgslDrawctxtCreate {
     flags: u32,
     drawctxt_id: u32,
@@ -147,6 +180,9 @@ const IOCTL_KGSL_DRAWCTXT_CREATE: u32 = iowr(KGSL_IOC_TYPE, 0x13, size_of::<Kgsl
 const IOCTL_KGSL_DRAWCTXT_DESTROY: u32 = iow(KGSL_IOC_TYPE, 0x14, size_of::<KgslDrawctxtDestroy>());
 const IOCTL_KGSL_GPUMEM_ALLOC_ID: u32 = iowr(KGSL_IOC_TYPE, 0x34, size_of::<KgslGpumemAllocId>());
 const IOCTL_KGSL_GPUMEM_FREE_ID: u32 = iowr(KGSL_IOC_TYPE, 0x35, size_of::<KgslGpumemFreeId>());
+const IOCTL_KGSL_GPUOBJ_FREE: u32 = iow(KGSL_IOC_TYPE, 0x46, size_of::<KgslGpuobjFree>());
+const IOCTL_KGSL_GPUOBJ_INFO: u32 = iowr(KGSL_IOC_TYPE, 0x47, size_of::<KgslGpuobjInfo>());
+const IOCTL_KGSL_GPUOBJ_IMPORT: u32 = iowr(KGSL_IOC_TYPE, 0x48, size_of::<KgslGpuobjImport>());
 const IOCTL_KGSL_GPU_COMMAND: u32 = iowr(KGSL_IOC_TYPE, 0x4a, size_of::<KgslGpuCommand>());
 
 struct KgslBo {
@@ -154,6 +190,7 @@ struct KgslBo {
     mmapsize: usize,
     mapped_ptr: Option<*mut c_void>,
     gpuaddr: Option<u64>,
+    is_gpuobj: bool,
 }
 
 // SAFETY: RealKgslBackend holds exclusive ownership of the device fd and mappings via &mut self.
@@ -256,6 +293,42 @@ impl RealKgslBackend {
         Ok((backend, u64::from(default_ctx)))
     }
 
+    /// Import an existing Android `dma-buf` fd via `IOCTL_KGSL_GPUOBJ_IMPORT` and return `(handle, gpuaddr)`.
+    pub fn import_dmabuf_fd(
+        &mut self,
+        dmabuf_fd: RawFd,
+        io_coherent: bool,
+    ) -> io::Result<(u64, u64)> {
+        let fd = dmabuf_fd;
+        let flags = if io_coherent { KGSL_MEMFLAGS_IOCOHERENT } else { 0 };
+        let mut req = KgslGpuobjImport {
+            private: (&fd as *const RawFd) as u64,
+            priv_len: size_of::<RawFd>() as u64,
+            flags,
+            kind: KGSL_USER_MEM_TYPE_DMABUF,
+            id: 0,
+        };
+        kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUOBJ_IMPORT, &mut req)?;
+        let mut info = KgslGpuobjInfo { id: req.id, ..Default::default() };
+        if let Err(err) = kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUOBJ_INFO, &mut info) {
+            let mut free = KgslGpuobjFree { id: req.id, ..Default::default() };
+            let _ = kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUOBJ_FREE, &mut free);
+            return Err(err);
+        }
+        let handle = u64::from(req.id);
+        self.bos.insert(
+            handle,
+            KgslBo {
+                id: req.id,
+                mmapsize: info.size as usize,
+                mapped_ptr: None,
+                gpuaddr: Some(info.gpuaddr),
+                is_gpuobj: true,
+            },
+        );
+        Ok((handle, info.gpuaddr))
+    }
+
     fn poll_reset_stat(&mut self) {
         let mut stat: u32 = self.default_ctx;
         let mut prop = KgslDeviceGetproperty {
@@ -291,7 +364,8 @@ impl KgslBackend for RealKgslBackend {
         kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, &mut alloc)?;
         let id = alloc.id;
         let handle = u64::from(id);
-        self.bos.insert(handle, KgslBo { id, mmapsize: alloc.mmapsize, mapped_ptr: None, gpuaddr: None });
+        self.bos
+            .insert(handle, KgslBo { id, mmapsize: alloc.mmapsize, mapped_ptr: None, gpuaddr: None, is_gpuobj: false });
         Ok(handle)
     }
 
@@ -342,8 +416,13 @@ impl KgslBackend for RealKgslBackend {
             // SAFETY: `ptr` and `bo.mmapsize` come from a matching `mmap`.
             unsafe { libc::munmap(ptr, bo.mmapsize) };
         }
-        let mut free = KgslGpumemFreeId { id: bo.id, pad: 0 };
-        kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUMEM_FREE_ID, &mut free)
+        if bo.is_gpuobj {
+            let mut free = KgslGpuobjFree { id: bo.id, ..Default::default() };
+            kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUOBJ_FREE, &mut free)
+        } else {
+            let mut free = KgslGpumemFreeId { id: bo.id, pad: 0 };
+            kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUMEM_FREE_ID, &mut free)
+        }
     }
 
     fn create_queue(&mut self) -> io::Result<u64> {
@@ -430,8 +509,13 @@ impl Drop for RealKgslBackend {
                 // SAFETY: Matching `mmap` owned by this backend.
                 unsafe { libc::munmap(ptr, bo.mmapsize) };
             }
-            let mut free = KgslGpumemFreeId { id: bo.id, pad: 0 };
-            let _ = kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUMEM_FREE_ID, &mut free);
+            if bo.is_gpuobj {
+                let mut free = KgslGpuobjFree { id: bo.id, ..Default::default() };
+                let _ = kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUOBJ_FREE, &mut free);
+            } else {
+                let mut free = KgslGpumemFreeId { id: bo.id, pad: 0 };
+                let _ = kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUMEM_FREE_ID, &mut free);
+            }
         }
         for ctx_id in std::mem::take(&mut self.contexts) {
             let mut destroy = KgslDrawctxtDestroy { drawctxt_id: ctx_id };
@@ -470,5 +554,12 @@ mod tests {
         assert_eq!(IOCTL_KGSL_GPU_COMMAND & 0xff, 0x4a);
         assert_eq!((IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID >> 30) & 3, 1);
         assert_eq!(IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID & 0xff, 0x07);
+        assert_eq!(size_of::<KgslGpuobjImport>(), 32);
+        assert_eq!((IOCTL_KGSL_GPUOBJ_IMPORT >> 30) & 3, 3);
+        assert_eq!(IOCTL_KGSL_GPUOBJ_IMPORT & 0xff, 0x48);
+        assert_eq!((IOCTL_KGSL_GPUOBJ_INFO >> 30) & 3, 3);
+        assert_eq!(IOCTL_KGSL_GPUOBJ_INFO & 0xff, 0x47);
+        assert_eq!((IOCTL_KGSL_GPUOBJ_FREE >> 30) & 3, 1);
+        assert_eq!(IOCTL_KGSL_GPUOBJ_FREE & 0xff, 0x46);
     }
 }
