@@ -485,25 +485,40 @@ stage_checks() {
     check_list runtime full
 
     # The image set: its format must be one this runtime boots.
-    checking "Checking staged iOS image…"
+    # For engine=ikernel without a hosted image set, read identity from ikernel-root instead.
     IC="$STAGE/image.conf"
-    [ -f "$IC" ] && [ -d "$STAGE/image" ] && [ ! -L "$STAGE/image" ] ||
-        refuse "no iOS image set is staged: import the one you built with OneiOS's scripts in the OneOS app"
-    root_only "$IC" && root_only "$STAGE/image" || refuse "the staged image set is not root's"
-    I_FORMAT=$(conf "$IC" format)
-    I_VERSION=$(conf "$IC" version)
-    I_BUILD=$(conf "$IC" build)
-    case "$I_FORMAT" in ''|*[!0-9]*) refuse "the image set has no format number (image.conf)" ;; esac
-    case ",$R_FORMATS," in
-        *",$I_FORMAT,"*) ;;
-        *) refuse "the image set is format $I_FORMAT, the runtime ${R_VERSION:-?} boots format(s) ${R_FORMATS:-none}: build the image again or take a matching runtime" ;;
-    esac
-    if [ "$QUICK" = 1 ]; then
-        checking "Checking staged iOS image list…"
-    else
-        checking "Verifying iOS image hashes…"
+    IK_ID="$STAGE/ikernel-root/System/Library/Caches/idroid/identity"
+    IK_ONLY=0
+    _eng=${ONEIOS_ENGINE:-}
+    if [ -z "$_eng" ] && [ -f "$STAGE/conf/xnuhost.conf" ]; then
+        _eng=$(grep -E '^[[:space:]]*engine=' "$STAGE/conf/xnuhost.conf" 2>/dev/null | tail -n 1 | sed 's/^[[:space:]]*engine=//' | tr -d ' \t\r')
     fi
-    check_list image ids
+    if [ "$_eng" = ikernel ] && [ ! -f "$IC" ] && [ -f "$IK_ID" ]; then
+        IK_ONLY=1
+        I_FORMAT=1
+        I_VERSION=$(sed -n 's/^os_version=//p' "$IK_ID" | head -n 1)
+        I_BUILD=$(sed -n 's/^os_build=//p' "$IK_ID" | head -n 1)
+        echo "iOS image: skipped hosted image/ check (engine=ikernel root ${I_VERSION:-?} ${I_BUILD:-?})"
+    else
+        checking "Checking staged iOS image…"
+        [ -f "$IC" ] && [ -d "$STAGE/image" ] && [ ! -L "$STAGE/image" ] ||
+            refuse "no iOS image set is staged: import the one you built with OneiOS's scripts in the OneOS app"
+        root_only "$IC" && root_only "$STAGE/image" || refuse "the staged image set is not root's"
+        I_FORMAT=$(conf "$IC" format)
+        I_VERSION=$(conf "$IC" version)
+        I_BUILD=$(conf "$IC" build)
+        case "$I_FORMAT" in ''|*[!0-9]*) refuse "the image set has no format number (image.conf)" ;; esac
+        case ",$R_FORMATS," in
+            *",$I_FORMAT,"*) ;;
+            *) refuse "the image set is format $I_FORMAT, the runtime ${R_VERSION:-?} boots format(s) ${R_FORMATS:-none}: build the image again or take a matching runtime" ;;
+        esac
+        if [ "$QUICK" = 1 ]; then
+            checking "Checking staged iOS image list…"
+        else
+            checking "Verifying iOS image hashes…"
+        fi
+        check_list image ids
+    fi
 }
 # <runtime|image> <full|ids>: $STAGE/<kind>.sha256 lists exactly the files of
 # $STAGE/<kind>, each root's. full: every SHA-256 again (the runtime is small).
@@ -2501,7 +2516,7 @@ native_root_check
 # after the runtime hashes, profile, offline root and free space have passed.
 # This still runs before any One UI service is stopped.
 services="$STAGE/runtime/lib/guest/TabS9Services.bundle"
-if [ "$P_MODEL:$ENGINE:$I_BUILD" = "SM-X710:ikernel:24A446" ]; then
+if [ "$P_MODEL:$ENGINE:$I_BUILD" = "SM-X710:ikernel:24A446" ] || [ "$P_MODEL:$ENGINE:$I_BUILD" = "SM-X710:ikernel:24C69" ]; then
     [ -d "$services" ] && [ -x "$STAGE/runtime/bin/fwprep" ] ||
         refuse "Missing Tab S9 guest services or fwprep. Reimport the complete X710 runtime."
     set -- tab-s9-services -root "$STAGE/ikernel-root" -guest "$services"
