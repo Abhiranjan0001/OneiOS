@@ -3040,6 +3040,11 @@ yet: the audio test cycle adds it (below).
     system_server runs (audioserver's endpoint thread registers itself through `scheduling_policy` and would wait
     for it forever in a session), else a mixer track (MMAP refused, LOW_LATENCY: what the rest of this bullet
     describes). `ONEIOS_AUDIO_MMAP=exclusive|shared|off`, `ONEIOS_AUDIO_PERF=none` (the path before 2026-11-15).
+  - **An MMAP stream that opens but does not start (2026-12-19, host-tested, not booted):** on a Galaxy Z Fold5
+    ([#416](https://github.com/akshaynexus/OneiOS/issues/416)) `requestStart` returns `AAUDIO_ERROR_DISCONNECTED`, as
+    its HAL has no route for MMAP playback, and iOS had no sound. The helper now opens a mixer track at once and asks
+    for no MMAP again in that run. Proof: `speaker: MMAP exclusive... did not start: opened again as a mixer track`,
+    then `speaker running` with `played` going up.
   - **Performance mode before 2026-11-15: NONE by default; LOW_LATENCY opt-in since 2026-11-13** (`ONEIOS_AUDIO_PERF=low`, not run on the phone), asked only when the MMAP
     refusal worked (AAudio tries MMAP only for LOW_LATENCY; a stream that says `AAudioStream_isMMapUsed` anyway is
     closed and opened again with NONE). What it gives a blocking writer, read in AOSP `main` (2026-11-13; not read

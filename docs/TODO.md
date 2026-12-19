@@ -42,11 +42,19 @@ proven. A review of the `v0.1.96..v0.1.97` changes in `runtime/ikernel`, the iKe
   at once. Siri now stays open but hears nothing, so `2bcd9dc1` did not fix it. The same driver without our volume
   control records in Voice Memos on this iOS build upstream
   ([iDroid #609](https://github.com/tiann/iDroid/pull/609)), so the missing control was not the cause. Read a 0.1.99 log
-  of one Voice Memos try, in this order:
+  of one Voice Memos try, in this order. Report #416 has the same fault on
+  a Z Fold5 (0.1.98): its log has `mic: on` and no `iOS started recording`, so iOS never asks for input there:
   - no `ikernel: mic: audiomxd: pcm opened`: iOS has no input; look at the FIFOs and the installed driver.
   - `opened` but no `ikernel: mic: iOS started recording`: iOS refuses the route; read audiomxd and VoiceMemos with
     `oneios-tool phone pull-log`.
   - both lines: the capture helper; read `oneios-audio: microphone:` and its `mic PCM peak`.
+
+### Galaxy Z Fold5 ([#416](https://github.com/akshaynexus/OneiOS/issues/416), runtime 0.1.98)
+
+- [ ] Boot the sound fix: look for `did not start: opened again as a mixer track`, then sound.
+- [ ] Rear camera: `role 1 start timed out after 8000 ms (helper wedged)`, twice. The front camera opens.
+- [ ] Heat and stutter: `cpufreq_max_limit` goes back to 1843200 and the clocks stay low. Who writes it is not known.
+- AirDrop cannot work there: the phone has no Wonder radio (`awdl: no Wonder radio found`).
 
 ### OneOS app ([a6e537ed](https://github.com/akshaynexus/OneOS/commit/a6e537ed))
 
