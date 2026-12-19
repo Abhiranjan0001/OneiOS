@@ -98,6 +98,7 @@ fn host_device() {
                     | "clocks-top"
                     | "task-trim-idle"
                     | "cpu-pin"
+                    | "cpu-pin-core-ctl"
                     | "wifi-cell-if-no-wifi"
                     | "cell-iradio"
                     | "ipsw-profile"
