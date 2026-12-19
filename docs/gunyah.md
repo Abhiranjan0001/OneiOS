@@ -405,7 +405,10 @@ With a matching OneOS app and staged runtime, choose **Prepare Gunyah guest**. T
 fetches and verifies the pinned IPSW members, builds the guest images, signs their verified-root policies
 with a local owner key, prelinks the native kernel, and assembles the EFI disk. It publishes the complete
 stage at `/data/local/tmp/oneos-ios` only after assembly succeeds. The private sibling preparation directory
-holds resumable downloads. Setup refuses a populated stage and preserves any existing data disk.
+holds resumable downloads. While it works, setup says the running step with its share of the bytes and the time
+left, and repeats a step without numbers every 30 s: the app stops a setup that says nothing for 30 minutes. Run it
+again after it stopped: a complete stage is ready at once, an incomplete one gets its five guest files replaced
+together, and `data.img` and everything else in the stage stay. Two setups cannot run at once.
 Switching to iOS is a separate action.
 
 The on-phone setup flow is experimental. Use the manual flow below for runtime packages without the kit.

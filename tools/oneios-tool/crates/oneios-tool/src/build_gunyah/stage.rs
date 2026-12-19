@@ -16,27 +16,30 @@ pub(crate) const STAGE: &str = "/data/local/tmp/oneos-ios";
 /// The image set's files the session opens, in the order they are pushed.
 const IMAGES: [&str; 4] = ["os.img", "systemos.img", "app.img", "data.seed"];
 
+/// The boot disk's name in the session's folder.
+const DISK: &str = "droidvm-disk.img";
+
 /// What goes to the phone: (local file, its name in the session's folder).
 fn files(ctx: &Ctx) -> Vec<(PathBuf, String)> {
     let mut list: Vec<(PathBuf, String)> = IMAGES.iter().map(|n| (ctx.images.join(n), (*n).to_owned())).collect();
-    list.push((ctx.disk(), "droidvm-disk.img".to_owned()));
+    list.push((ctx.disk(), DISK.to_owned()));
     list
 }
 
-/// The phone installer only creates a fresh stage, so a retry cannot overwrite a user's data disk.
+/// The guest's own files. The disk is last: without it the stage is not complete.
+const GUEST: [&str; 5] = [IMAGES[0], IMAGES[1], IMAGES[2], IMAGES[3], DISK];
+
+/// Whether `destination` has every guest file (metadata only, as the root script's `gunyah_ready`).
+pub(super) fn complete(destination: &Path) -> bool {
+    GUEST.iter().all(|n| destination.join(n).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
+}
+
+/// The stage is absent or a real directory. What is in it stays, the user's `data.img` first of all.
 pub(super) fn check_destination(destination: &Path) -> Result<()> {
     match destination.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("{}: {e}", destination.display())),
-        Ok(meta) if meta.is_dir() => {
-            match fs::read_dir(destination).map_err(|e| format!("{}: {e}", destination.display()))?.next() {
-                None => Ok(()),
-                Some(_) => Err(format!(
-                    "{} already contains a Gunyah stage. Existing data was preserved.",
-                    destination.display()
-                )),
-            }
-        }
+        Ok(meta) if meta.is_dir() => Ok(()),
         Ok(_) => Err(format!("{} is not a real directory", destination.display())),
     }
 }
@@ -60,10 +63,31 @@ pub(super) fn place(ctx: &Ctx, destination: &Path) -> Result<()> {
     }
     fs::File::open(temp.path()).and_then(|f| f.sync_all()).map_err(|e| format!("sync Gunyah stage: {e}"))?;
     check_destination(destination)?;
-    // POSIX rename cannot replace a nonempty destination directory, including one created by another installer.
-    fs::rename(temp.path(), destination).map_err(|e| format!("{}: {e}", destination.display()))?;
-    temp.keep();
-    Ok(())
+    // POSIX rename cannot replace a nonempty directory: a stage with something in it gets the guest's files one by one.
+    if fs::rename(temp.path(), destination).is_ok() {
+        temp.keep();
+        return Ok(());
+    }
+    fill(temp.path(), destination)
+}
+
+/// Puts the guest's files of `from` into a stage left incomplete. The five belong together, so all of them are
+/// replaced: the old disk goes first and the new one comes last, and a fill cut short stays incomplete. Nothing else
+/// in the stage is touched.
+fn fill(from: &Path, destination: &Path) -> Result<()> {
+    let disk = destination.join(DISK);
+    match fs::remove_file(&disk) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", disk.display())),
+        _ => {}
+    }
+    for name in GUEST {
+        let to = destination.join(name);
+        fs::rename(from.join(name), &to).map_err(|e| format!("{}: {e}", to.display()))?;
+    }
+    for name in ["logs", "mods"] {
+        fs::create_dir_all(destination.join(name)).map_err(|e| format!("create Gunyah {name}: {e}"))?;
+    }
+    fs::File::open(destination).and_then(|f| f.sync_all()).map_err(|e| format!("sync Gunyah stage: {e}"))
 }
 
 pub(crate) fn push(ctx: &Ctx) -> Result<()> {
@@ -123,6 +147,49 @@ mod tests {
         assert!(!matches(&out, 1025, &sha));
         assert!(!matches(&out, 1024, &"cd".repeat(32)));
         assert!(!matches("", 1024, &sha));
+    }
+
+    #[test]
+    fn a_stage_left_incomplete_is_filled_and_its_data_disk_kept() {
+        let root = std::env::temp_dir().join(format!("oneios-gunyah-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (work, to) = (root.join("work"), root.join("stage"));
+        fs::create_dir_all(work.join("images")).unwrap();
+        fs::create_dir_all(to.join("logs")).unwrap();
+        let ctx = Ctx {
+            root: root.clone(),
+            out: work.clone(),
+            build: super::super::IOS_BUILD.to_owned(),
+            images: work.join("images"),
+            kernel_kc: work.join("kernel.kc"),
+            addon: work.join("addon"),
+            serial: None,
+            data_gb: 16,
+            force: false,
+            jobs: 1,
+        };
+        for (path, name) in files(&ctx) {
+            fs::write(path, format!("new {name}")).unwrap();
+        }
+        for (name, text) in [("data.img", "mine"), ("os.img", "old"), (DISK, "old"), ("logs/console.log", "log")] {
+            fs::write(to.join(name), text).unwrap();
+        }
+        assert!(!complete(&to));
+        place(&ctx, &to).unwrap();
+        assert!(complete(&to));
+        for name in GUEST {
+            assert_eq!(fs::read_to_string(to.join(name)).unwrap(), format!("new {name}"));
+        }
+        assert_eq!(fs::read_to_string(to.join("data.img")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(to.join("logs/console.log")).unwrap(), "log");
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 2, "no partial stage stays");
+        // A first installation is one rename.
+        place(&ctx, &root.join("fresh")).unwrap();
+        assert!(complete(&root.join("fresh")) && root.join("fresh/mods").is_dir());
+        // Not a directory, or a link to one: refused.
+        std::os::unix::fs::symlink(&to, root.join("link")).unwrap();
+        assert!(place(&ctx, &root.join("link")).is_err() && place(&ctx, &to.join("os.img")).is_err());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

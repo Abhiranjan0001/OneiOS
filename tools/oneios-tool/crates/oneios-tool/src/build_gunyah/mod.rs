@@ -33,6 +33,8 @@ mod policies;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod prepare;
 #[cfg(any(target_os = "linux", target_os = "android"))]
+mod says;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) mod seed;
 mod stage;
 

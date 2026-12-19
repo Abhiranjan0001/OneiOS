@@ -1,6 +1,6 @@
 //! Prepare a first Gunyah installation using the release's assembly kit and a pinned IPSW.
 
-use super::{adt, firmware, need, policies, seed, sha256_file, stage, workers, Ctx, Result, IOS_BUILD};
+use super::{adt, firmware, need, policies, says::Says, seed, sha256_file, stage, workers, Ctx, Result, IOS_BUILD};
 use oneios_common::job;
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
@@ -38,10 +38,6 @@ fn verify_loaders(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn progress(message: &str) {
-    println!("gunyah prepare: {message}");
-}
-
 fn lock_workspace(dir: &Path) -> Result<File> {
     let mut builder = fs::DirBuilder::new();
     builder.mode(0o700);
@@ -64,7 +60,11 @@ fn lock_workspace(dir: &Path) -> Result<File> {
         .open(dir.join("prepare.lock"))
         .map_err(|e| format!("{}: {e}", dir.display()))?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(format!("could not lock {}: {}", dir.display(), std::io::Error::last_os_error()));
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            return Err("Gunyah setup is already running on this phone. Wait for it to finish, then check again".into());
+        }
+        return Err(format!("could not lock {}: {error}", dir.display()));
     }
     Ok(lock)
 }
@@ -75,8 +75,14 @@ fn prepare(runtime: &Path, destination: &Path, source: Option<&str>) -> Result<(
     let work = parent.join(format!(".{stage_name}.prepare"));
     let _lock = lock_workspace(&work)?;
     stage::check_destination(destination)?;
+    let says = Says::start("Checking the Gunyah setup kit");
+    let progress = |message: &str| says.step(message);
+    // A setup the app stopped listening to may have finished by itself.
+    if stage::complete(destination) {
+        progress("Gunyah guest is ready");
+        return Ok(());
+    }
 
-    progress("Checking the Gunyah setup kit");
     let loaders = runtime.join("lib/gunyah/loaders");
     let kernel = runtime.join("lib/gunyah/kernel-seed");
     let profile = runtime.join(IPSW_PROFILE);
