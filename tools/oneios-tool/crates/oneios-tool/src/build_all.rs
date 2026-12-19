@@ -283,8 +283,12 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
     let mut lanes = vec![kernel, guest, helpers];
     if plan.options.with_gunyah_guest_kit {
         lanes.push(
-            Lane::new("gunyah", jobs, vec!["gunyah".into(), "host".into(), "guest-kit".into()])
-                .env("ONEIOS_GUNYAH_OUT", text(&plan.gunyah)),
+            Lane::new(
+                "gunyah",
+                jobs,
+                vec!["gunyah".into(), "host".into(), "guest-kit".into(), "--build".into(), build.into()],
+            )
+            .env("ONEIOS_GUNYAH_OUT", text(&plan.gunyah)),
         );
     }
     if plan.options.with_radeon {
@@ -739,8 +743,8 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         eprintln!("build all: --package-version must not be empty");
         return 2;
     }
-    if options.with_gunyah_guest_kit && options.profile != Profile::A446 {
-        eprintln!("build all: --with-gunyah-guest-kit requires --profile 24A446");
+    if options.with_gunyah_guest_kit && crate::build_gunyah::ios_build(options.profile.build()).is_none() {
+        eprintln!("build all: the Gunyah guest kit has no kernel for this profile");
         return 2;
     }
     if options.with_gunyah_guest_kit {

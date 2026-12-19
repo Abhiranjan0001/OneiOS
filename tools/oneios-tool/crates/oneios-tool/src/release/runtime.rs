@@ -10,6 +10,8 @@ use std::{
 
 const REPO: &str = "akshaynexus/OneiOS";
 const PROFILES: [&str; 2] = ["24B156", "24A446"];
+/// Builds that only the Gunyah guest kit carries: a native kernel and this GPU boot add-on, no session kernel.
+const GUNYAH_ONLY: [&str; 1] = ["24C69"];
 const GUEST_TOOLS: &[&str] = &[
     "scripts/ios",
     "scripts/lib/oneios-tool.sh",
@@ -465,7 +467,8 @@ pub(super) fn run(
             let compat = guest.join("compat");
             let rt = if args.metal_legacy { "" } else { "rt" };
             let dir_flavor = if args.metal_legacy { "default" } else { "rt" };
-            for (index, target) in PROFILES.into_iter().enumerate() {
+            let gunyah_only = if args.gunyah_guest_kit { &GUNYAH_ONLY[..] } else { &[] };
+            for (index, target) in PROFILES.iter().chain(gunyah_only).copied().enumerate() {
                 let dir = if index == 0 { guest.clone() } else { out.join(format!("guest-{target}")) };
                 let key_target = format!("iPhone18,2 {target}");
                 let mut inputs = vec![key_target.as_str(), rt, "userland/metal", "drivers/brightness"];
@@ -506,9 +509,20 @@ pub(super) fn run(
                 } else {
                     clear(&dir.join("camera"))?;
                     copy_tree(lane, &guest.join("camera"), &dir.join("camera"))?;
-                    more_metal.push(dir.clone());
+                    if index < PROFILES.len() {
+                        more_metal.push(dir.clone());
+                    }
                 }
                 addon(lane, &dir, &compat)?;
+                if index >= PROFILES.len() {
+                    let to = out.join("gunyah-addon").join(target);
+                    clear(&to)?;
+                    fs::create_dir_all(&to).map_err(|e| path_error(&to, e))?;
+                    for suffix in ["", ".cdhashes"] {
+                        let from = dir.join(format!("NativeAdrenoMetal.gpuaddon{suffix}"));
+                        fs::copy(&from, to.join(format!("gpuaddon{suffix}"))).map_err(|e| path_error(&from, e))?;
+                    }
+                }
             }
             package_args.extend([
                 ("CAMERA_DIR", guest.join("camera")),
@@ -548,6 +562,7 @@ pub(super) fn run(
         .env_remove("WITH_GUNYAH")
         .env_remove("GUNYAH_LOADERS_DIR")
         .env_remove("GUNYAH_KERNEL_SEED_DIR")
+        .env_remove("GUNYAH_ADDON_DIR")
         .envs(package_args);
     if !args.no_metal {
         package.env("REQUIRE_METAL", "1");
@@ -562,6 +577,7 @@ pub(super) fn run(
             package.env("GUNYAH_LOADERS_DIR", gunyah.join("loaders"));
             if args.gunyah_guest_kit {
                 package.env("GUNYAH_KERNEL_SEED_DIR", gunyah.join("kernel-seed"));
+                package.env("GUNYAH_ADDON_DIR", out.join("gunyah-addon"));
             }
         }
     }

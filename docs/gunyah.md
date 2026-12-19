@@ -395,23 +395,36 @@ usual tools (gcc-aarch64-linux-gnu, nasm, iasl, uuid-dev) and Clang. The disk ne
 
 ### On-phone setup with the guest kit
 
-On Linux, `oneios-tool build gunyah guest-kit` builds the EFI loaders, a virtual hardware template and a
-source-built native kernel seed for iOS 27.0.1 (24A446). A release build includes the kit with
+On Linux, `oneios-tool build gunyah guest-kit` builds the EFI loaders, a virtual hardware template and one
+source-built native kernel seed per iOS build: 27.3 (24C69), 27.2.1 (24B156) and 27.0.1 (24A446). Each is in
+`kernel-seed/<BUILD>/`, and `kernel-seed/manifest.json` names them (`--build BUILD` makes one only). A release build includes the kit with
 `oneios-tool release VERSION --skip-tests --gunyah-guest-kit`. The package checks the seed build record
-and file hashes. The kit carries no finished boot disk or files extracted from Apple firmware.
+and file hashes. It also wants a GPU boot add-on for each seed: the one beside that build's session kernel, or the kit's own
+in `lib/gunyah/addon/<BUILD>` (27.3, which has no session kernel; `GUNYAH_ADDON_DIR`). The kit carries no finished boot disk or files extracted from Apple firmware.
 
 With a matching OneOS app and staged runtime, choose **Prepare Gunyah guest**. This runs
-`oneios-tool build gunyah prepare --runtime /data/local/tmp/oneios/runtime` on the phone. The tool
-fetches and verifies the pinned IPSW members, builds the guest images, signs their verified-root policies
-with a local owner key, prelinks the native kernel, and assembles the EFI disk. It publishes the complete
-stage at `/data/local/tmp/oneos-ios` only after assembly succeeds. The private sibling preparation directory
-holds resumable downloads. While it works, setup says the running step with its share of the bytes and the time
+`oneios-tool build gunyah prepare --runtime /data/local/tmp/oneios/runtime` on the phone. The setup
+uses **the iOS image that is already installed** (`--images DIR`, default `image/` beside the runtime): the guest's
+`os.img`, `systemos.img`, `app.img` and `data.seed` are hard links to its files, so they take no more room and nothing
+is downloaded. The guest then runs that image's iOS version. Only without an installed image, or for a build the kit
+has no kernel for, the tool fetches the newest iOS of the kit (27.3) from Apple and builds an image. It signs the
+verified-root policies of the three volumes with a local owner key, prelinks the native kernel, and assembles the EFI disk. It publishes the complete
+stage at `/data/local/tmp/oneos-ios` only after assembly succeeds. The private sibling
+directory `.oneos-ios.prepare` holds resumable downloads while it works; a finished setup leaves only the owner key
+there, and the next setup deletes what a stopped one left. While it works, setup says the running step with its share of the bytes and the time
 left, and repeats a step without numbers every 30 s: the app stops a setup that says nothing for 30 minutes. Run it
 again after it stopped: a complete stage is ready at once, an incomplete one gets its five guest files replaced
-together, and `data.img` and everything else in the stage stay. Two setups cannot run at once.
+together, and `data.img` and everything else in the stage stay. Starting a setup in the app ends one that an earlier try
+left running. **Reset Gunyah setup** in the app (`gunyah-reset`) deletes the stage and the preparation folder, the
+guest's own data too; the installed iOS image stays.
 Switching to iOS is a separate action.
 
-The on-phone setup flow is experimental. Use the manual flow below for runtime packages without the kit.
+iKernel's own 27.3 is an unpacked root folder, not an image set, so Gunyah cannot use it: on such a phone the guest is
+the version of `image/`. A stage with a `data.img` keeps its images, so it never mixes one iOS version's data with
+another's system; delete `/data/local/tmp/oneos-ios` to move the guest to a newer image (its data goes too).
+
+The on-phone setup flow is experimental. The reuse of the installed image and the 27.2.1 and 27.3 kernels are built
+and host-tested, not booted on a phone. Use the manual flow below for runtime packages without the kit.
 
 ### The build, in order
 
@@ -424,17 +437,17 @@ scripts/image/kernel-inputs.sh "$P"
 oneios-tool build image "$P" --repo . --vm-backend gunyah --no-kernel --out out/image-gunyah/$B
 
 # 2. The owner key and the verified root of the three images (writes out/gunyah/verified-root/RootAnchor.c)
-oneios-tool build gunyah policies
+oneios-tool build gunyah policies --build $B
 
 # 3. The native-EL1 kernel with Cris's patches (reads RootAnchor.c), then its prelink into
 #    out/kernel-native-vm/$B/kernel.kc (section 5, step 1)
-kernel/build-native-vm.sh
+ONEIOS_OS_PROFILE=ios-27.0.1-$B kernel/build-native-vm.sh
 
 # 4. The Adreno 830 Metal add-on
-oneios-tool build guest
+oneios-tool build guest all --build $B
 
 # 5. The firmware loaders, the ADT and trust cache, and the boot disk
-oneios-tool build gunyah loaders adt disk
+oneios-tool build gunyah loaders adt disk --build $B
 
 # 6. crosvm, edk2 and the host modules, then the runtime package that carries them in lib/gunyah
 oneios-tool build gunyah host
@@ -442,7 +455,7 @@ oneios-tool build runtime
 oneios-tool build package --with-gunyah
 
 # 7. On the phone: the package (as for every engine), then the images and the disk
-oneios-tool build gunyah stage
+oneios-tool build gunyah stage --build $B
 ```
 
 `oneios-tool build gunyah all` runs steps 2, 5 and 6's `host` in one command once steps 1, 3 and 4 are done. Install

@@ -28,6 +28,7 @@ mod crosvm;
 mod deps;
 mod disk;
 pub(crate) mod firmware;
+pub(crate) mod ios_builds;
 mod modules;
 mod policies;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -52,16 +53,16 @@ const USAGE: &str = "usage: oneios-tool build gunyah [--build BUILD] [--images D
                                 [--serial SERIAL] [--data-gb N] [--force] COMPONENT...
   COMPONENT: host (crosvm edk2 host-mods hugepage), crosvm, edk2, host-mods, hugepage, loaders, policies, adt, disk,
              stage, kernel-seed, guest-kit (loaders kernel-seed), all (host loaders policies adt disk)
-  oneios-tool build gunyah prepare --runtime DIR [--source IPSW] [--stage DIR]
-  --build      the iOS build (24A446)
+  oneios-tool build gunyah prepare --runtime DIR [--images DIR] [--source IPSW] [--stage DIR]
+  --build      the iOS build: 24C69 (27.3, the default), 24B156 (27.2.1) or 24A446 (27.0.1); kernel-seed without it makes all
   --images     the image set (out/image-gunyah/BUILD): os.img, systemos.img, app.img, data.seed, manifest.json, trust/
   --kernel-kc  the prelinked native-VM kernel (out/kernel-native-vm/BUILD/kernel.kc)
   --addon      the GPU boot add-on of `build guest` (out/guest-BUILD/kernel.kc.gpuaddon), optional
   stage only: --serial, --data-gb (16), --force (push even when the phone's copy matches)
 Outputs: out/gunyah/{host,efi,verified-root}, out/gunyah/droidvm-disk.img. docs/gunyah.md section 9.";
 
-/// The iOS build Cris's S25 runtime is made for.
-pub(crate) const IOS_BUILD: &str = "24A446";
+pub(crate) use ios_builds::{ios_build, IosBuild, BUILDS};
+
 /// The Rust release crosvm's pin builds with (Cris's RUST_VERSION).
 pub(crate) const CROSVM_RUST: &str = "1.85.1";
 /// The Android API level of the host binaries.
@@ -231,6 +232,8 @@ pub(crate) struct Ctx {
     pub root: PathBuf,
     pub out: PathBuf,
     pub build: String,
+    /// What `kernel-seed` makes: the build asked for, or every one.
+    pub seeds: Vec<&'static IosBuild>,
     pub images: PathBuf,
     pub kernel_kc: PathBuf,
     pub addon: PathBuf,
@@ -547,7 +550,7 @@ pub(crate) fn ensure_build_dependencies(host: bool, loaders: bool, seed: bool) -
 }
 
 pub fn run(root: &Path, args: &[String]) -> i32 {
-    let mut build = IOS_BUILD.to_owned();
+    let mut build = None;
     let (mut images, mut kernel_kc, mut addon) = (None, None, None);
     let (mut serial, mut data_gb, mut force) = (None, 16u32, false);
     let mut chosen: Vec<Component> = Vec::new();
@@ -564,7 +567,7 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
                 println!("{USAGE}");
                 return 0;
             }
-            "--build" => value("--build").map(|v| build = v),
+            "--build" => value("--build").map(|v| build = Some(v)),
             "--images" => value("--images").map(|v| images = Some(PathBuf::from(v))),
             "--kernel-kc" => value("--kernel-kc").map(|v| kernel_kc = Some(PathBuf::from(v))),
             "--addon" => value("--addon").map(|v| addon = Some(PathBuf::from(v))),
@@ -607,6 +610,11 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         eprintln!("{USAGE}");
         return 2;
     }
+    let seeds = match build.as_deref().map(ios_build) {
+        Some(Some(one)) => vec![one],
+        _ => BUILDS.iter().filter(|b| b.kit).collect(),
+    };
+    let build = build.unwrap_or_else(|| ios_builds::default_build().id.to_owned());
     if build.len() < 5 || !build.chars().all(|c| c.is_ascii_alphanumeric()) {
         eprintln!("build gunyah: --build {build}: not an iOS build");
         return 2;
@@ -622,6 +630,7 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         kernel_kc: kernel_kc.unwrap_or_else(|| root.join("out/kernel-native-vm").join(&build).join("kernel.kc")),
         addon: addon.unwrap_or_else(|| root.join("out").join(format!("guest-{build}")).join("kernel.kc.gpuaddon")),
         build,
+        seeds,
         out,
         serial,
         data_gb,

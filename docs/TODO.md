@@ -74,8 +74,10 @@ proven. A review of the `v0.1.96..v0.1.97` changes in `runtime/ikernel`, the iKe
 
 - [ ] Run **Prepare Gunyah guest** on a phone with 0.1.100: the step must show its percentage, and a retry over the
   existing `/data/local/tmp/oneos-ios` must end with "ready" and keep `data.img` (host-tested only).
-- [ ] Its guest is iOS 27.0.1 (24A446) only, because the native XNU seed is prelinked with that build's kexts. 27.2.1
-  (24B156) needs a new seed and a phone boot. 27.3 (24C69) has no pairing files yet ([gunyah.md](gunyah.md)).
+- [ ] On a phone: **Prepare Gunyah guest** over an installed iOS image (27.2.1, and 27.3): no download, the guest's images
+  are hard links to the installed ones, and the 27.2.1 and 27.3 native kernels boot. Built and host-tested only.
+- [ ] iKernel's 27.3 is an unpacked root, not an image set, so Gunyah there still runs the version of `image/`
+  ([gunyah.md](gunyah.md)).
 
 ## Camera
 

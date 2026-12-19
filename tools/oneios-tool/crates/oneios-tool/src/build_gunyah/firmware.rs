@@ -5,7 +5,7 @@
 //! Apache-2.0). edk2's own `build` and UniXNU's package/build.sh do the work; this module puts their sources at the
 //! pins, applies runtime/gunyah/patches/{edk2,darwinboot} and checks the outputs.
 
-use super::{checked, copy, fetch, git, git_head, need, patch_files, pin, Ctx, Result, EDK2_SUBMODULE};
+use super::{checked, copy, fetch, git, git_head, need, patch_files, pin, Ctx, IosBuild, Result, EDK2_SUBMODULE};
 use oneios_common::job;
 use serde_json::{json, Value};
 use std::fs;
@@ -143,22 +143,27 @@ pub(super) fn clang_dir() -> Result<String> {
 /// efi/ folder can also hold a device tree and trust cache, so never copy it.
 pub(crate) const LOADER_FILES: [&str; 4] = ["UniXNU.efi", "DarwinBoot.efi", "unixnu.toml", "LICENSES.txt"];
 
-/// Use the matching add-on whether 24A446 is the only kernel or a secondary kernel.
-pub(crate) fn guest_addon(runtime: &Path) -> Result<PathBuf> {
-    for relative in ["kernel/24A446", "kernel"] {
-        let dir = runtime.join(relative);
+/// The GPU boot add-on of one iOS build: the seed's own (a build no session kernel is packaged for), else the one beside
+/// that build's session kernel, which is the runtime's only kernel or a secondary one.
+pub(crate) fn guest_addon(runtime: &Path, ios: &IosBuild) -> Result<PathBuf> {
+    let pair = |dir: &Path| {
         let addon = dir.join("gpuaddon");
+        (addon.is_file() && dir.join("gpuaddon.cdhashes").is_file()).then_some(addon)
+    };
+    if let Some(addon) = pair(&runtime.join("lib/gunyah/addon").join(ios.id)) {
+        return Ok(addon);
+    }
+    for dir in [runtime.join("kernel").join(ios.id), runtime.join("kernel")] {
         let record = fs::read(dir.join("xnu.macho.build.json"))
             .ok()
             .and_then(|data| serde_json::from_slice::<Value>(&data).ok());
-        if record.is_some_and(|doc| doc["profile"] == "ios-27.0.1-24A446")
-            && addon.is_file()
-            && dir.join("gpuaddon.cdhashes").is_file()
-        {
-            return Ok(addon);
+        if record.is_some_and(|doc| doc["profile"] == ios.os_profile) {
+            if let Some(addon) = pair(&dir) {
+                return Ok(addon);
+            }
         }
     }
-    Err("the Gunyah guest setup kit requires a recorded 24A446 kernel and matching GPU boot add-on".into())
+    Err(format!("the runtime has no GPU boot add-on for iOS {} ({}). Reinstall the runtime", ios.version, ios.id))
 }
 
 fn unixnu_pin(root: &Path) -> Result<String> {

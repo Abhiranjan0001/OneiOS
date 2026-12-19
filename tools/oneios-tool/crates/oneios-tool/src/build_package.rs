@@ -1066,12 +1066,25 @@ fn gunyah_lib(root: &Path, stage: &Path, with_gunyah: bool) -> Result<()> {
             }
             job::step("Gunyah native kernel seed");
             let destination = lib.join("kernel-seed");
-            let files = seed::verify(&source).map_err(Failure::refused)?;
+            let files = seed::verify_kit(&source).map_err(Failure::refused)?;
             for name in files {
                 copy_file(&source.join(&name), &destination.join(&name))?;
                 mode(&destination.join(&name), 0o644)?;
             }
-            seed::verify(&destination).map_err(Failure::refused)?;
+            seed::verify_kit(&destination).map_err(Failure::refused)?;
+            // The GPU boot add-ons of the iOS builds this package has no session kernel for.
+            if let Some(addons) = path_setting("GUNYAH_ADDON_DIR") {
+                for (ios, _) in seed::seeds(&destination).map_err(Failure::refused)? {
+                    let from = addons.join(ios.id);
+                    if from.is_dir() {
+                        for name in ["gpuaddon", "gpuaddon.cdhashes"] {
+                            let to = lib.join("addon").join(ios.id).join(name);
+                            copy_file(&from.join(name), &to)?;
+                            mode(&to, 0o644)?;
+                        }
+                    }
+                }
+            }
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
@@ -1089,7 +1102,10 @@ fn validate_gunyah(stage: &Path, with_gunyah: bool) -> Result<()> {
         );
     }
     if with_gunyah && stage.join("lib/gunyah/kernel-seed/manifest.json").is_file() {
-        crate::build_gunyah::firmware::guest_addon(stage).map_err(Failure::refused)?;
+        let kit = stage.join("lib/gunyah/kernel-seed");
+        for (ios, _) in crate::build_gunyah::seed::seeds(&kit).map_err(Failure::refused)? {
+            crate::build_gunyah::firmware::guest_addon(stage, ios).map_err(Failure::refused)?;
+        }
     }
     Ok(())
 }

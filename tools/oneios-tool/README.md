@@ -225,10 +225,12 @@ See [the SAPD build](../../docs/sapd.md#the-build) for the complete kit.
 
 ## build gunyah: Galaxy S25 host runtime and guest setup
 
-`oneios-tool build gunyah guest-kit` builds the reusable EFI loaders and native kernel seed. To include them
-through the complete builder, use `oneios-tool build all --profile 24A446 --with-gunyah-guest-kit`.
-On the phone, `oneios-tool build gunyah prepare --runtime /data/local/tmp/oneios/runtime` verifies the kit,
-downloads the pinned IPSW members, and assembles and stages a fresh guest. [Gunyah setup](../../docs/gunyah.md#on-phone-setup-with-the-guest-kit)
+`oneios-tool build gunyah guest-kit` builds the reusable EFI loaders and a native kernel seed for each of iOS 27.3, 27.2.1 and 27.0.1
+(`--build BUILD`: one only). To include them
+through the complete builder, use `oneios-tool build all --profile BUILD --with-gunyah-guest-kit`.
+On the phone, `oneios-tool build gunyah prepare --runtime /data/local/tmp/oneios/runtime` verifies the kit and
+assembles and stages a guest over the installed iOS image (`--images DIR`, default `image/` beside the runtime), with
+hard links and no download. It fetches iOS 27.3 only when no image is installed. [Gunyah setup](../../docs/gunyah.md#on-phone-setup-with-the-guest-kit)
 
 `oneios-tool build gunyah [--build BUILD] [--images DIR] [--kernel-kc FILE] [--addon FILE] [--serial SERIAL]
 [--data-gb N] [--force] COMPONENT...` builds what the Gunyah runtime needs beside the runtime package. It is Cris's

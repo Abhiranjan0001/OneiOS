@@ -33,6 +33,9 @@ enum Build {
     A446,
     #[value(name = "24B156")]
     B156,
+    /// iOS 27.3: the Gunyah guest's GPU boot add-on.
+    #[value(name = "24C69")]
+    C69,
     #[value(name = "24B91034", alias = "duo")]
     B91034,
 }
@@ -42,6 +45,7 @@ impl Build {
         match self {
             Self::A446 => "24A446",
             Self::B156 => "24B156",
+            Self::C69 => "24C69",
             Self::B91034 => "24B91034",
         }
     }
@@ -49,7 +53,7 @@ impl Build {
     fn device(self) -> &'static str {
         match self {
             Self::B91034 => "iPhone19,4",
-            Self::A446 | Self::B156 => "iPhone18,2",
+            Self::A446 | Self::B156 | Self::C69 => "iPhone18,2",
         }
     }
 

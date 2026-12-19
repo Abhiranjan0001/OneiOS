@@ -243,10 +243,10 @@ fn every_macho_but_our_kernel_is_refused() {
 }
 
 #[test]
-fn the_gunyah_seed_kernel_is_accepted_only_as_a_native_24a446_template() {
+fn a_gunyah_seed_kernel_is_accepted_only_as_a_native_template_of_its_folder_s_build() {
     let kernel = macho(LE64, 0x0100_000c, 2);
-    let seed = "lib/gunyah/kernel-seed/xnu.macho";
-    let seed_record = "lib/gunyah/kernel-seed/xnu.macho.build.json";
+    let seed = "lib/gunyah/kernel-seed/24A446/xnu.macho";
+    let seed_record = "lib/gunyah/kernel-seed/24A446/xnu.macho.build.json";
     let session = record(&kernel, |text| text);
     let with =
         |fields: &str| record(&kernel, |text| text.replacen("\"build_id\"", &format!("{fields}\"build_id\""), 1));
@@ -263,7 +263,7 @@ fn the_gunyah_seed_kernel_is_accepted_only_as_a_native_24a446_template() {
     };
     let native = "\"profile\": \"ios-27.0.1-24A446\", \"config\": {\"XNU_DEBUG\": \"n\"}, ";
     assert_eq!(check("seed", &with(native)), "");
-    assert!(check("seed-profile", &with(&native.replace("24A446", "24B156"))).contains("must be a ios-27.0.1-24A446"));
+    assert!(check("seed-profile", &with(&native.replace("24A446", "24B156"))).contains("its folder names build 24A446"));
     assert!(check("seed-hosted", &with(&native.replace("XNU_DEBUG\": \"n", "XNU_HOSTED\": \"y")))
         .contains("not a hosted one"));
     // The same provenance rules as every other kernel.

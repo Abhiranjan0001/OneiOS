@@ -14,6 +14,7 @@ const EVERY: Duration = Duration::from_secs(3);
 const QUIET: Duration = Duration::from_secs(30);
 
 struct State {
+    version: &'static str,
     message: String,
     since: Instant,
     said: Instant,
@@ -28,7 +29,9 @@ impl Lines {
 
     fn begin(&self, message: &str) {
         let now = Instant::now();
-        *self.state() = State { message: message.to_owned(), since: now, said: now };
+        let mut state = self.state();
+        *state = State { version: state.version, message: message.to_owned(), since: now, said: now };
+        drop(state);
         say(message);
     }
 }
@@ -41,7 +44,7 @@ impl Sink for Lines {
         if snapshot.done == 0 || state.said.elapsed() < EVERY {
             return;
         }
-        if let Some(text) = numbers(snapshot) {
+        if let Some(text) = numbers(snapshot, state.version) {
             state.said = Instant::now();
             say(&text);
         }
@@ -58,22 +61,23 @@ fn say(message: &str) {
 }
 
 /// The work of a step in plain words.
-fn work(step: &str) -> &'static str {
+fn work(step: &str, version: &str) -> String {
     match step {
-        "download" => "Downloading iOS 27.0.1",
-        "decrypt" => "Unpacking iOS 27.0.1",
-        "copy" | "data" => "Copying files",
-        _ => "Checking files",
+        "download" => format!("Downloading iOS {version}"),
+        "decrypt" => format!("Unpacking iOS {version}"),
+        "copy" | "data" => "Copying files".into(),
+        _ => "Checking files".into(),
     }
 }
 
-fn numbers(s: &Snapshot) -> Option<String> {
+fn numbers(s: &Snapshot, version: &str) -> Option<String> {
     if s.unit != "bytes" || s.total == 0 {
         return None;
     }
     let gb = |bytes: u64| bytes as f64 / 1e9;
     let percent = s.done.min(s.total) as u128 * 100 / s.total as u128;
-    let mut text = format!("{}: {percent}% ({:.1} of {:.1} GB)", work(&s.step), gb(s.done.min(s.total)), gb(s.total));
+    let mut text =
+        format!("{}: {percent}% ({:.1} of {:.1} GB)", work(&s.step, version), gb(s.done.min(s.total)), gb(s.total));
     if let Some(left) = s.eta.filter(|left| *left >= 60) {
         text.push_str(&format!(", about {} min left", left.div_ceil(60)));
     }
@@ -89,7 +93,8 @@ pub(super) struct Says {
 impl Says {
     pub(super) fn start(message: &str) -> Self {
         let now = Instant::now();
-        let lines = Arc::new(Lines(Mutex::new(State { message: message.to_owned(), since: now, said: now })));
+        let lines =
+            Arc::new(Lines(Mutex::new(State { version: "27", message: message.to_owned(), since: now, said: now })));
         lines.begin(message);
         job::set_sink(Some(lines.clone()));
         let (stop, stopped) = channel::<()>();
@@ -104,6 +109,11 @@ impl Says {
             }
         });
         Says { lines, stop: Some(stop), again: Some(again) }
+    }
+
+    /// The iOS version the download and unpack lines name.
+    pub(super) fn version(&self, version: &'static str) {
+        self.lines.state().version = version;
     }
 
     pub(super) fn step(&self, message: &str) {
@@ -137,10 +147,10 @@ mod tests {
             rate: Some(9e6),
             eta: Some(733),
         };
-        assert_eq!(numbers(&s).unwrap(), "Downloading iOS 27.0.1: 34% (3.4 of 10.0 GB), about 13 min left");
+        assert_eq!(numbers(&s, "27.3").unwrap(), "Downloading iOS 27.3: 34% (3.4 of 10.0 GB), about 13 min left");
         (s.step, s.eta, s.done) = ("verify".into(), Some(5), 11_000_000_000);
-        assert_eq!(numbers(&s).unwrap(), "Checking files: 100% (10.0 of 10.0 GB)");
+        assert_eq!(numbers(&s, "27.3").unwrap(), "Checking files: 100% (10.0 of 10.0 GB)");
         s.total = 0;
-        assert_eq!(numbers(&s), None);
+        assert_eq!(numbers(&s, "27.3"), None);
     }
 }

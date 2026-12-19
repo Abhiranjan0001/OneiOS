@@ -29,6 +29,19 @@ fn files(ctx: &Ctx) -> Vec<(PathBuf, String)> {
 /// The guest's own files. The disk is last: without it the stage is not complete.
 const GUEST: [&str; 5] = [IMAGES[0], IMAGES[1], IMAGES[2], IMAGES[3], DISK];
 
+/// The CDHashes of the code the image's root tweaks put into its data seed, in an image set.
+pub(super) const OWNER_TRUST: &str = "overlay/userland/owner-trust.json";
+
+/// Whether a complete stage may be made again from `set`, the installed image: no iOS data was made on it yet, and its
+/// system volume is not the installed image's. Data goes with the iOS version it was made on, so a stage with data stays.
+pub(super) fn replaceable(destination: &Path, set: Option<&Path>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let inode = |dir: &Path| dir.join(IMAGES[0]).symlink_metadata().ok().map(|m| (m.dev(), m.ino()));
+    let data = destination.join("data.img").symlink_metadata();
+    data.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && set.is_some_and(|set| inode(set).is_some() && inode(set) != inode(destination))
+}
+
 /// Whether `destination` has every guest file (metadata only, as the root script's `gunyah_ready`).
 pub(super) fn complete(destination: &Path) -> bool {
     GUEST.iter().all(|n| destination.join(n).symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
@@ -159,7 +172,8 @@ mod tests {
         let ctx = Ctx {
             root: root.clone(),
             out: work.clone(),
-            build: super::super::IOS_BUILD.to_owned(),
+            build: "24B156".into(),
+            seeds: Vec::new(),
             images: work.join("images"),
             kernel_kc: work.join("kernel.kc"),
             addon: work.join("addon"),
@@ -186,6 +200,13 @@ mod tests {
         // A first installation is one rename.
         place(&ctx, &root.join("fresh")).unwrap();
         assert!(complete(&root.join("fresh")) && root.join("fresh/mods").is_dir());
+        // The installed image's own files stay as they are, and share their blocks with the stage.
+        let set = work.join("images");
+        assert!(!replaceable(&root.join("fresh"), Some(&set)) && !replaceable(&root.join("fresh"), None));
+        fs::remove_file(set.join("os.img")).unwrap();
+        fs::write(set.join("os.img"), "newer iOS").unwrap();
+        assert!(replaceable(&root.join("fresh"), Some(&set)));
+        assert!(!replaceable(&to, Some(&set)), "a stage with data stays");
         // Not a directory, or a link to one: refused.
         std::os::unix::fs::symlink(&to, root.join("link")).unwrap();
         assert!(place(&ctx, &root.join("link")).is_err() && place(&ctx, &to.join("os.img")).is_err());

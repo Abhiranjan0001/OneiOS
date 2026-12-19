@@ -346,7 +346,7 @@ pub(crate) fn build_local(ctx: &Ctx, template: &Path, identity: &Path) -> Result
 
 pub(crate) fn build(ctx: &Ctx) -> Result<()> {
     let identity = ctx.root.join("out/kernel-inputs").join(&ctx.build).join("devicetree.bin");
-    need(&identity, "scripts/image/kernel-inputs.sh profiles/ios-27.0.1-iPhone18,2.toml")?;
+    need(&identity, "scripts/image/kernel-inputs.sh PROFILE")?;
     job::step("kernel.kc.adt (UniXNU-droidvm generator)");
     let tree = generate(ctx, &ctx.efi().join("kernel.kc.adt"), Some(&identity))?;
     write_outputs(ctx, tree)
@@ -371,13 +371,17 @@ fn write_outputs(ctx: &Ctx, mut tree: Node) -> Result<()> {
         fs::write(&raw, &module).map_err(|e| format!("{}: {e}", raw.display()))?;
         modules.push(module);
     }
-    let owner =
+    // The owner's code: the GPU add-on's, and what the image's root tweaks put into the data seed.
+    let addon =
         ctx.addon.with_file_name(format!("{}.cdhashes", ctx.addon.file_name().unwrap_or_default().to_string_lossy()));
-    if owner.is_file() {
-        let hashes = cdhashes(&owner)?;
-        if !hashes.is_empty() {
-            modules.push(owner_trust_cache(&hashes));
+    let mut hashes = BTreeSet::new();
+    for list in [addon, ctx.images.join(super::stage::OWNER_TRUST)] {
+        if list.is_file() {
+            hashes.extend(cdhashes(&list)?);
         }
+    }
+    if !hashes.is_empty() {
+        modules.push(owner_trust_cache(&hashes));
     }
     let path = efi.join("kernel.kc.trustcache");
     fs::write(&path, multi_trust_cache(&modules)).map_err(|e| format!("{}: {e}", path.display()))?;

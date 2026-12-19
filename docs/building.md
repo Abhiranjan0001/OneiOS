@@ -2335,8 +2335,8 @@ The CLI checks this but does not start the service or grant Docker permissions.
 The firmware build parallelizes submodule fetches and BaseTools within its job budget. See [Gunyah build
 logs](gunyah.md#the-build-in-order) if a checkout is slow or interrupted.
 
-The release runtime supplies the Gunyah host files. `oneios-tool build all --profile 24A446 --with-gunyah-guest-kit`
-also builds the native template and EFI loaders for [on-phone guest setup](gunyah.md#on-phone-setup-with-the-guest-kit).
+The release runtime supplies the Gunyah host files. `oneios-tool build all --profile BUILD --with-gunyah-guest-kit`
+also builds that build's native template and the EFI loaders for [on-phone guest setup](gunyah.md#on-phone-setup-with-the-guest-kit).
 Without the guest kit, use the [manual Gunyah staging instructions](gunyah.md#the-build-in-order).
 
 `oneios-tool build package VERSION` builds the phone's `bin/oneios-tool` with `ONEIOS_VERSION=VERSION`: its `serve` hello's
