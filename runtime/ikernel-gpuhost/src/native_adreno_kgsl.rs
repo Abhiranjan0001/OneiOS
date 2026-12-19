@@ -294,11 +294,7 @@ impl RealKgslBackend {
     }
 
     /// Import an existing Android `dma-buf` fd via `IOCTL_KGSL_GPUOBJ_IMPORT` and return `(handle, gpuaddr)`.
-    pub fn import_dmabuf_fd(
-        &mut self,
-        dmabuf_fd: RawFd,
-        io_coherent: bool,
-    ) -> io::Result<(u64, u64)> {
+    pub fn import_dmabuf_fd(&mut self, dmabuf_fd: RawFd, io_coherent: bool) -> io::Result<(u64, u64)> {
         let fd = dmabuf_fd;
         let flags = if io_coherent { KGSL_MEMFLAGS_IOCOHERENT } else { 0 };
         let mut req = KgslGpuobjImport {
