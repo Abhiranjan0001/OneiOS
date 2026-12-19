@@ -2855,6 +2855,48 @@ Not done here: a boot on the PC with a scripted long press (`haptics=sim`, 2026-
 word before SpringBoard had made its engine (a first boot on a new Data store: 38 minutes, audiomxd had opened the
 Actuator, `server: up 1`, `chain: made 1`, no feedback asked yet).
 
+### The haptic router (haptics-router, 2026-12-18; host-tested, not booted)
+
+**What felt cheap:** in the iKernel runtime iOS's actuator waveform (Core Haptics and UIKit's feedback generators,
+through `/dev/idroid-haptic`) became taps and sustains in xnuhost's detector, and every tap left as the same 18 ms
+sine at the guessed 166 Hz resonance; only its level changed, on a linear scale that crowded light taps near the floor.
+A selection tick, a keyboard click and a heavy impact felt alike. A sustain was a 1.2 s effect uploaded again at every
+intensity change, so a swelling pattern restarted the motor many times a second. The HAL path ignored the sharpness.
+
+**The router** (`runtime/bridges/haptics/router.rs`, on the bridge's one worker; `Haptic::transient`, `sustain`,
+`level`) keeps iOS's two numbers, Core Haptics' intensity and sharpness (0..1). The detector's taps take their
+sharpness from the waveform's pitch (logarithmic, 80 Hz soft to 230 Hz sharp [I]).
+- **Transient on a HAL that composes** (`IVibrator` `CAP_COMPOSE_EFFECTS`, `getSupportedPrimitives`): the vendor's
+  calibrated primitive that fits: sharp and light `LIGHT_TICK`, sharp `CLICK`, soft `THUD` or `LOW_TICK`, falling
+  back to the ones the HAL has; scale = intensity^0.8 (at least 0.05). It ends by itself, like a native impact, so no
+  late `off()` interrupts One UI. After 3 failed compositions the session plays sine shapes.
+- **Transient on the evdev sine** (the S24 Ultra's default, `sec_vibrator_inputff`) or a HAL without composition:
+  length 9 ms (sharp) to 24 ms (soft), times 0.8..1.2 with the intensity; period 5 ms (200 Hz) sharp to 8 ms
+  (125 Hz) soft; level 40 + 215 x intensity^0.65.
+- **Continuous events:** started once at full scale and given their level through `FF_GAIN` (evdev) or `setAmplitude`
+  (HAL); a later level only re-levels the running effect (`HapticBackend::amplitude`). The next upload sets `FF_GAIN`
+  back to 10000. xnuhost's sink re-arms the 3 s event every 1.5 s while iOS keeps it going; the detector's end (100 ms
+  of silence) stops it.
+- The hosted and Gunyah guests' `vib(on_ms, intensity, frequency)` requests are unchanged.
+- `ONEIOS_HAPTIC_ROUTER=legacy` restores the earlier mapping (18 ms taps, 1.2 s sustains, a restart per change).
+
+**Lasting lines:** `haptics: router: transients as composed primitives (CLICK, LIGHT_TICK, ...)` at the HAL's open;
+`haptics: transient N played on ...: LIGHT_TICK at scale 0.38, 9 ms (intensity 300, sharpness 900)`; `haptics: effect N
+played on ...: 9 ms, period 5 ms, level 177 (Transient: intensity 500, 0 Hz asked, sharpness 1000)`; the counter line
+now ends `(N discrete impacts, N re-levels)`.
+
+**Tested (host):** `cargo test -p onebridges --lib -- haptics::` (the mapping functions; the worker on a fake motor:
+crisp and dull taps, a sustain uploaded once and re-levelled without a restart, composed primitives, the fallback
+after failed compositions), `cargo test -p xnuhost --lib -- ikernel_host::haptic` (taps and a swelling vibration
+through the detector and the sink), and `tests/hal_binder.rs` against the fake vibrator HAL (`compose` parcels,
+`setAmplitude` with no second `on()`).
+
+**Phone proof (not booted; stage `bin/xnuhost`):** on the S24 Ultra, keyboard taps, toggles and picker ticks feel
+short and crisp, heavy impacts and soft notifications longer and duller; `haptics: effect N played ... (Transient: ...
+sharpness N)` lines with lengths and periods that vary; during a ringtone or a Core Haptics pattern the counter line's
+`re-levels` climbs while `effects played` stays small. With `hw-backend-haptics=treble`, `haptics: router: transients
+as composed primitives` names what Samsung's HAL composes ([U] whether it advertises composition).
+
 ### The bridge (`runtime/bridges/haptics/haptic.rs`)
 
 - Two backends since 2026-11-15 (section 7e): samsung, the evdev device below (the default, unchanged); treble, the
@@ -2880,7 +2922,7 @@ Actuator, `server: up 1`, `chain: made 1`, no feedback asked yet).
 |---|---|
 | Ringtone, alert and system-sound patterns (`hertz_millisecs`) | on steps as sine effects at the step's intensity; off steps as silence |
 | Core Haptics continuous events (through the Actuator device) | sine effects following the stream's level and frequency, renewed every 30-40 ms |
-| Core Haptics transients, UI and keyboard taps (Actuator device, 3-20 ms bursts) | a 20 ms sine burst at the tap's peak. [U] how sharp it feels; the ROM "click" waveforms (`FF_CUSTOM` `[1, index]`) are the better fit and are not used yet |
+| Core Haptics transients, UI and keyboard taps (Actuator device, 3-20 ms bursts) | hosted: a 20 ms sine burst at the tap's peak; iKernel: the haptic router (above): a composed primitive, or a 9..24 ms sine shaped by sharpness and intensity. [U] how sharp it feels; the ROM "click" waveforms (`FF_CUSTOM` `[1, index]`) are not used yet |
 | Sharpness | frequency, within 100..250 Hz |
 
 ### Missing, unknown
@@ -2895,8 +2937,8 @@ Actuator, `server: up 1`, `chain: made 1`, no feedback asked yet).
 - [U] iOS 27: `hertz_millisecs` is still in the iOS 26.5 MediaExperience [F iOSPlus10]; that MobileGestalt's
   closed-loop answer still comes from `/product/haptics` is [V] for iOS 16 only.
 - The key stop (`oneios_vibrator_key`) is not wired: the HID input driver must call it on power and volume presses.
-- The AIDL vibrator HAL is the second route (`IVibrator.compose`, `perform`): it needs a binder client for the AIDL
-  binder (`/dev/binder`, another parcel format than `bt/hidl_parcel.c`). Not written; evdev as root is the first.
+- The AIDL vibrator HAL is the second route: `perform` (native impacts, opt-in) and, since the haptic router
+  (2026-12-18), `compose` for transients where the HAL advertises it. Not booted; evdev as root stays the default.
 
 ## 6. Audio
 
