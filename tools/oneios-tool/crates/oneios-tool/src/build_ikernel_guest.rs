@@ -29,13 +29,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-const DEFAULT_PARTS: [GuestPart; 10] = [
+const DEFAULT_PARTS: [GuestPart; 11] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
     GuestPart::Dns,
     GuestPart::Gpsd,
     GuestPart::UltraIsland,
+    GuestPart::CameraZoom,
     GuestPart::OneiosApp,
     GuestPart::Installer,
     GuestPart::Tests,
@@ -186,7 +187,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         "#import <Foundation/Foundation.h>",
         concat!(
             "#import <Foundation/Foundation.h>\n",
+            "#import <CoreMedia/CoreMedia.h>\n",
             "#import <objc/runtime.h>\n",
+            "#import <os/log.h>\n",
             "#include <Block.h>\n",
             "#include <dispatch/dispatch.h>\n",
             "#include <stdlib.h>\n",
@@ -203,6 +206,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "#define ONEIOS_ROLE_ULTRAWIDE 3u\n",
             "#define ONEIOS_ROLE_TELE3 4u\n",
             "#define ONEIOS_ROLE_TELE5 5u\n",
+            "// CameraUI's front '1x' on iPhone17,2 requests 1.585x; S26 has no front ultra-wide.\n",
+            "#define ONEIOS_FRONT_UI_BASE_ZOOM 1.585f\n",
             "\n",
             "#define ONEIOS_OP_SELECT_ROLE 0x10u\n",
             "#define ONEIOS_OP_AF_MODE 0x14u\n",
@@ -220,12 +225,15 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "#define ONEIOS_OP_RESET_CONTROLS 0x21u\n",
             "#define ONEIOS_OP_FOCUS_POSITION 0x23u\n",
             "#define ONEIOS_OP_SET_SIZE 0x22u\n",
+            "#define ONEIOS_OP_SET_FPS 0x25u\n",
             "#include <objc/message.h>\n",
             "#include <pthread.h>\n",
             "static NSString *const oneiosSecondaryConfig = @\"SynchronizedStreamsSecondaryStreamConfiguration\";\n",
             "struct StreamState;\n",
             "static pthread_mutex_t g_oneios_active_lock = PTHREAD_MUTEX_INITIALIZER;\n",
             "static struct StreamState *g_oneios_active_stream = NULL;\n",
+            "// Physical role of the current multiplexed rear frame, read by the camera graph.\n",
+            "static uint32_t g_oneios_mux_frame_role = 0;\n",
             "static struct StreamState *oneios_lock_active_stream(int *outFd);\n",
             "static void oneios_unlock_active_stream(struct StreamState *st);\n",
             "extern const void *FigCaptureSynchronizedStreamsGroupGetClassID(void);"
@@ -258,6 +266,12 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  NSString *portType;\n",
             "  NSString *uniqueID;\n",
             "  uint32_t sensorID;\n",
+            "  NSArray *supportedFormats;\n",
+            "  NSSet *videoFormatNames;\n",
+            "  int fallbackVideoWidth, fallbackVideoHeight, fallbackVideoFPS;\n",
+            "  int formatIndex, videoWidth, videoHeight, videoFPS;\n",
+            "  uint32_t pendingFormatIndexPlusOne;\n",
+            "  bool formatStopPending;\n",
             "  float zoomFactor;\n",
             "  float groupWideBase, clientZoom;\n",
             "  uint16_t exposureBiasQ8; // Fig linear gain, zero means unset.\n",
@@ -287,6 +301,26 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         &out,
         "static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,\n                       CFTypeRef *out) {",
         concat!(
+            include_str!("../../../../../userland/ikernel-camera/formats.inc"),
+            "\n",
+            "static int stop_stream(CFTypeRef stream);\n",
+            "static void oneios_stop_for_format(CFTypeRef stream) {\n",
+            "  CFRetain(stream);\n",
+            "  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{\n",
+            "    struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);\n",
+            "    os_log(OS_LOG_DEFAULT, \"oneios-mode: stop worker entered role=%{public}u\", state->role);\n",
+            "    stop_stream(stream);\n",
+            "    pthread_mutex_lock(&state->lock);\n",
+            "    int index = (int)state->pendingFormatIndexPlusOne - 1;\n",
+            "    state->pendingFormatIndexPlusOne = 0;\n",
+            "    BOOL selected = index >= 0 && oneios_select_format_locked(state, index);\n",
+            "    state->formatStopPending = false;\n",
+            "    pthread_cond_broadcast(&state->done);\n",
+            "    pthread_mutex_unlock(&state->lock);\n",
+            "    os_log(OS_LOG_DEFAULT, \"oneios-mode: stopped for index=%{public}d selected=%{public}d\", index, selected);\n",
+            "    CFRelease(stream);\n",
+            "  });\n",
+            "}\n",
             "static void oneios_send_ctrl(int fd, uint8_t opcode, const void *payload, uint8_t len) {\n",
             "  if (fd < 0 || len > 64) return;\n",
             "  uint8_t pkt[66];\n",
@@ -314,6 +348,27 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "static void oneios_send_size_ctrl(int fd, uint32_t w, uint32_t h) {\n",
             "  uint32_t dims[2] = {w, h};\n",
             "  oneios_send_ctrl(fd, ONEIOS_OP_SET_SIZE, dims, 8);\n",
+            "}\n",
+            "static bool oneios_positive_u32(id value, uint32_t *out) {\n",
+            "  if (![value isKindOfClass:[NSNumber class]]) return false;\n",
+            "  double number = [(NSNumber *)value doubleValue];\n",
+            "  if (!isfinite(number) || number < 1.0 || number > UINT32_MAX || floor(number) != number) return false;\n",
+            "  *out = (uint32_t)number;\n",
+            "  return true;\n",
+            "}\n",
+            "static void oneios_send_requested_modes_locked(struct StreamState *state, int fd) {\n",
+            "  id outputValue = state->properties[@\"VideoOutputConfigurations\"];\n",
+            "  NSDictionary *outputs = [outputValue isKindOfClass:[NSDictionary class]] ? outputValue : nil;\n",
+            "  id primaryValue = outputs[@\"PrimaryScaler\"];\n",
+            "  NSDictionary *primary = [primaryValue isKindOfClass:[NSDictionary class]] ? primaryValue : nil;\n",
+            "  uint32_t width, height;\n",
+            "  if (oneios_positive_u32(primary[@\"Width\"], &width) &&\n",
+            "      oneios_positive_u32(primary[@\"Height\"], &height))\n",
+            "    oneios_send_size_ctrl(fd, width, height);\n",
+            "  uint32_t minFps, maxFps;\n",
+            "  if (oneios_positive_u32(state->properties[@\"MinimumFrameRate\"], &minFps) &&\n",
+            "      oneios_positive_u32(state->properties[@\"MaximumFrameRate\"], &maxFps) && minFps == maxFps)\n",
+            "    oneios_send_u32_ctrl(fd, ONEIOS_OP_SET_FPS, maxFps);\n",
             "}\n",
             "static void oneios_send_f32_ctrl(int fd, uint8_t op, float v) {\n",
             "  oneios_send_ctrl(fd, op, &v, 4);\n",
@@ -482,10 +537,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  if (state->iso > 0) oneios_send_i32_ctrl(fd, ONEIOS_OP_ISO, state->iso);\n",
             "  if (state->exposureDurationNs > 0)\n",
             "    oneios_send_i64_ctrl(fd, ONEIOS_OP_EXPOSURE_DURATION, state->exposureDurationNs);\n",
-            "  if (state->zoomFactor > 0.0f && fabsf(state->zoomFactor - 1.0f) > 0.001f) {\n",
-            "    uint32_t zm = (uint32_t)lroundf(state->zoomFactor * 1000.0f);\n",
-            "    oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, zm < 500u ? 500u : zm);\n",
-            "  }\n",
+            "  // The camera graph applies digital zoom relative to the selected lens. Keep the\n",
+            "  // HAL at its native field so preview and stills are not cropped twice.\n",
+            "  oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, 1000u);\n",
             "  if (state->hasFlashMode) oneios_send_u8_ctrl(fd, ONEIOS_OP_FLASH_MODE, state->flashMode);\n",
             "  if (state->torchLevel > 0.0f) {\n",
             "    uint32_t tm = (uint32_t)lroundf(state->torchLevel * 1000.0f);\n",
@@ -502,7 +556,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    if (!state->clientZoom && oneios_num_double((id)v, &d) && d > 0.0) {\n",
             "      float z = (float)(d < 0.5 ? 0.5 : (d > 100.0 ? 100.0 : d));\n",
             "      state->zoomFactor = z;\n",
-            "      oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, (uint32_t)lroundf(z * 1000.0f));\n",
+            "      oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, 1000u);\n",
             "    }\n",
             "  } else if (CFEqual(k, CFSTR(\"AutoFocusRangeRestriction\"))) {\n",
             "    if (oneios_num_double((id)v, &d) && (d == 0 || d == 1 || d == 2)) state->nearFocus = d == 1;\n",
@@ -644,7 +698,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  if (state->front || (wideBase <= 0 && state->physicalRole != ONEIOS_ROLE_WIDE)) {\n",
             "    float z = totalZoom < 1.0f ? 1.0f : (totalZoom > 10.0f ? 10.0f : totalZoom);\n",
             "    state->zoomFactor = z;\n",
-            "    oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, (uint32_t)lroundf(z * 1000.0f));\n",
+            "    oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, 1000u);\n",
             "    return;\n",
             "  }\n",
             "  float optical = wideBase > 0 ? totalZoom / wideBase : totalZoom;\n",
@@ -671,7 +725,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    oneios_send_u8_ctrl(fd, ONEIOS_OP_SELECT_ROLE, targetRole);\n",
             "  }\n",
             "  state->zoomFactor = lensZoom;\n",
-            "  oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, (uint32_t)lroundf(lensZoom * 1000.0f));\n",
+            "  // Let the camera graph crop the native lens frame; sending lensZoom to the\n",
+            "  // HAL as well double-crops stills (and works differently per physical sensor).\n",
+            "  oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, 1000u);\n",
             "}\n",
             "static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,\n",
             "                       CFTypeRef *out) {"
@@ -693,8 +749,10 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "        @{@\"PrimaryScaler\" : configuration, @\"StillImage\" : configuration},"
         ),
         concat!(
-            "  int prevW = state->width > 1920 ? 1920 : state->width;\n",
-            "  int prevH = state->height > 1080 ? 1080 : state->height;\n",
+            "  pthread_mutex_lock(&state->lock);\n",
+            "  int prevW = state->videoWidth > 0 ? state->videoWidth : (state->width > 1920 ? 1920 : state->width);\n",
+            "  int prevH = state->videoHeight > 0 ? state->videoHeight : (state->height > 1080 ? 1080 : state->height);\n",
+            "  pthread_mutex_unlock(&state->lock);\n",
             "  // BWFigVideoCaptureStream.m:543 reads each active port before the group has a primary.\n",
             "  // All rear ports share the same cadence. Only the selected lens feeds the NV12 socket.\n",
             "  if (!state->front && [oneiosSecondaryConfig isEqualToString:(NSString *)k]) {\n",
@@ -705,6 +763,18 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      @\"PrimaryToSecondaryFrameRateRatio\": @1, @\"FrameSkippingEnabled\": @0,\n",
             "      @\"StreamingOutputsEnabled\": @NO, @\"TimeMachineEnabled\": @NO\n",
             "    });\n",
+            "    return 0;\n",
+            "  }\n",
+            "  if (CFEqual(k, CFSTR(\"SupportedFormatsArray\"))) {\n",
+            "    pthread_mutex_lock(&state->lock);\n",
+            "    *out = CFRetain((CFTypeRef)state->supportedFormats);\n",
+            "    pthread_mutex_unlock(&state->lock);\n",
+            "    return 0;\n",
+            "  }\n",
+            "  if (CFEqual(k, CFSTR(\"FormatIndex\"))) {\n",
+            "    pthread_mutex_lock(&state->lock);\n",
+            "    *out = CFRetain((CFTypeRef)@(state->formatIndex));\n",
+            "    pthread_mutex_unlock(&state->lock);\n",
             "    return 0;\n",
             "  }\n",
             "  if (oneios_focus_position_key(k)) {\n",
@@ -725,8 +795,10 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  // A logical stream keeps its Fig identity when the HAL changes physical lenses.\n",
             "  NSDictionary *lens = state->lensByRole[@(state->role)];\n",
             "  if (lens && (CFEqual(k, CFSTR(\"LensFNumber\")) || CFEqual(k, CFSTR(\"FocalLength\")) ||\n",
-            "               CFEqual(k, CFSTR(\"PixelSize\")))) {\n",
-            "    id value = lens[(NSString *)k];\n",
+            "               CFEqual(k, CFSTR(\"PixelSize\")) || CFEqual(k, CFSTR(\"FocalLengthIn35mmFilm\")) ||\n",
+            "               CFEqual(k, CFSTR(\"FocalLenIn35mmFilm\")) || CFEqual(k, CFSTR(\"NominalFocalLengthIn35mmFilm\")))) {\n",
+            "    NSString *lensKey = CFEqual(k, CFSTR(\"NominalFocalLengthIn35mmFilm\")) ? @\"FocalLengthIn35mmFilm\" : (NSString *)k;\n",
+            "    id value = lens[lensKey];\n",
             "    if (value) *out = CFRetain((CFTypeRef)value);\n",
             "    pthread_mutex_unlock(&state->lock);\n",
             "    return value ? 0 : -12784;\n",
@@ -740,9 +812,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      @{@\"Width\" : @(state->width),\n",
             "        @\"Height\" : @(state->height),\n",
             "        @\"PixelFormat\" : @0x34323066};\n",
-            // A rear standby port can receive a partial set (including an empty dictionary).
-            // Pool allocation reads every shared output before any stream starts.
-            "  if (!state->front && CFEqual(k, CFSTR(\"VideoOutputConfigurations\"))) {\n",
+            // Streams can receive partial configurations. Merge with profile defaults so format
+            // selection and caller settings remain readable across starts.
+            "  if (CFEqual(k, CFSTR(\"VideoOutputConfigurations\"))) {\n",
             "    pthread_mutex_lock(&state->lock);\n",
             "    id saved = [state->properties[@\"VideoOutputConfigurations\"] retain];\n",
             "    pthread_mutex_unlock(&state->lock);\n",
@@ -860,6 +932,20 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
     out = replace_once(
         &out,
         concat!(
+            "    for (NSString *name in @[@\"PixelSize\", @\"FocalLength\", @\"LensFNumber\"])\n",
+            "      if (state->properties[name]) props[name] = empty;\n"
+        ),
+        concat!(
+            "    for (NSString *name in @[@\"PixelSize\", @\"FocalLength\", @\"LensFNumber\", @\"FocalLengthIn35mmFilm\",\n",
+            "                             @\"FocalLenIn35mmFilm\", @\"NominalFocalLengthIn35mmFilm\"])\n",
+            "      if (state->properties[name] || [name isEqualToString:@\"NominalFocalLengthIn35mmFilm\"] && state->properties[@\"FocalLengthIn35mmFilm\"])\n",
+            "        props[name] = empty;\n"
+        ),
+        "SupportedPropertiesDictionary lens optics",
+    )?;
+    out = replace_once(
+        &out,
+        concat!(
             "static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {\n",
             "  if (CFEqual(k, CFSTR(\"FormatIndex\")))\n",
             "    return [(NSNumber *)v intValue] == 0 ? 0 : -12784;\n",
@@ -872,9 +958,33 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  if (!k) return -12780;\n",
             "  if (CFEqual(k, CFSTR(\"FormatIndex\"))) {\n",
             "    if (!v || ![(id)v isKindOfClass:[NSNumber class]]) return -12780;\n",
-            "    return [(NSNumber *)v intValue] == 0 ? 0 : -12784;\n",
+            "    int wanted = [(NSNumber *)v intValue];\n",
+            "    struct StreamState *state = CMBaseObjectGetDerivedStorage(o);\n",
+            "    pthread_mutex_lock(&state->lock);\n",
+            "    static unsigned formatLogCount;\n",
+            "    if (__atomic_fetch_add(&formatLogCount, 1u, __ATOMIC_RELAXED) < 100u)\n",
+            "      os_log(OS_LOG_DEFAULT, \"oneios-mode: role=%{public}u wanted=%{public}d count=%{public}lu current=%{public}d control=%{public}d pumping=%{public}d pending=%{public}d\", state->role, wanted, (unsigned long)state->supportedFormats.count, state->formatIndex, state->control, state->pumping, state->formatStopPending);\n",
+            "    if (wanted < 0 || (NSUInteger)wanted >= state->supportedFormats.count) {\n",
+            "      pthread_mutex_unlock(&state->lock);\n",
+            "      return -12784;\n",
+            "    }\n",
+            "    if (state->formatStopPending || !oneios_format_change_allowed_locked(state, wanted)) {\n",
+            "      BOOL schedule = !state->formatStopPending;\n",
+            "      state->pendingFormatIndexPlusOne = (uint32_t)wanted + 1;\n",
+            "      state->formatStopPending = true;\n",
+            "      pthread_mutex_unlock(&state->lock);\n",
+            "      if (schedule) oneios_stop_for_format(o);\n",
+            "      return -12782;\n",
+            "    }\n",
+            "    BOOL selected = oneios_select_format_locked(state, wanted);\n",
+            "    pthread_mutex_unlock(&state->lock);\n",
+            "    return selected ? 0 : -12784;\n",
             "  }\n",
             "  struct StreamState *state = CMBaseObjectGetDerivedStorage(o);\n",
+            "  if (CFEqual(k, CFSTR(\"VideoOutputConfigurations\")) ||\n",
+            "      CFEqual(k, CFSTR(\"VideoOutputsEnabled\")) ||\n",
+            "      CFEqual(k, CFSTR(\"MinimumFrameRate\")) || CFEqual(k, CFSTR(\"MaximumFrameRate\")))\n",
+            "    os_log(OS_LOG_DEFAULT, \"oneios-mode: %{public}@=%{public}@\", (NSString *)k, (id)v);\n",
             "  if (!state->front && [oneiosSecondaryConfig isEqualToString:(NSString *)k]) {\n",
             "    // setMasterStream:allStreams: can write the per-port dictionary directly.\n",
             "    if ((id)v == [NSNull null]) v = NULL;\n",
@@ -906,6 +1016,20 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         ),
         "set() controls and TorchLevel",
     )?;
+    let start_guard = "static int start_stream(CFTypeRef stream) {\n  struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);\n  pthread_mutex_lock(&state->lock);\n";
+    if multiport {
+        out = replace_once(
+            &out,
+            start_guard,
+            concat!(
+                "static int start_stream(CFTypeRef stream) {\n",
+                "  struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);\n",
+                "  pthread_mutex_lock(&state->lock);\n",
+                "  if (state->formatStopPending) { pthread_mutex_unlock(&state->lock); return -12782; }\n"
+            ),
+            "start_stream format change guard",
+        )?;
+    }
     if multiport {
         out = replace_once(
             &out,
@@ -1066,6 +1190,13 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "        if (state->session == session) {\n",
             "          state->feedbackRole = record[0];\n",
             "          memcpy(&state->previewFeedback, record + 1, 4);\n",
+            "          pthread_mutex_lock(&g_oneios_active_lock);\n",
+            "          if (g_oneios_active_stream == state) {\n",
+            "            uint32_t role = state->physicalRole == ONEIOS_ROLE_WIDE && state->groupWideBase > 0\n",
+            "                ? state->feedbackRole : 0;\n",
+            "            __atomic_store_n(&g_oneios_mux_frame_role, role, __ATOMIC_RELAXED);\n",
+            "          }\n",
+            "          pthread_mutex_unlock(&g_oneios_active_lock);\n",
             "        }\n",
             "        pthread_mutex_unlock(&state->lock);\n",
             "        continue;\n",
@@ -1105,6 +1236,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      double frameExposureBias = (feedback & 0x800) ? (int16_t)(feedback >> 16) / 1000.0 :\n",
             "          log2((state->exposureBiasQ8 ?: 256u) / 256.0);\n",
             "      float frameZoom = fmaxf(1.0f, state->zoomFactor);\n",
+            "      if (state->front) frameZoom = fmaxf(1.0f, frameZoom / ONEIOS_FRONT_UI_BASE_ZOOM);\n",
             "      uint8_t frameRole = state->feedbackRole ?: state->role;\n",
             "      pthread_mutex_unlock(&state->lock);\n",
             "      [previous release];\n",
@@ -1180,6 +1312,12 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "                                kCVImageBufferTransferFunction_ITU_R_709_2,\n",
             "                                kCVAttachmentMode_ShouldPropagate);\n",
             "          NSString *metaPort = $PORT;\n",
+            "          if (frameRole == ONEIOS_ROLE_TELE3 || frameRole == ONEIOS_ROLE_TELE5)\n",
+            "            metaPort = @\"PortTypeBackTelephoto\";\n",
+            "          else if (frameRole == ONEIOS_ROLE_ULTRAWIDE)\n",
+            "            metaPort = @\"PortTypeBackSuperWide\";\n",
+            "          else if (frameRole == ONEIOS_ROLE_WIDE)\n",
+            "            metaPort = @\"PortTypeBack\";\n",
             "          if (cropZoom[tag] != frameZoom) {\n",
             "            double sw = state->width, sh = state->height;\n",
             "            double factor = fmin(sw / frameWidth, sh / frameHeight) / frameZoom;\n",
@@ -1199,6 +1337,18 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          NSDictionary *lens = state->lensByRole[@(frameRole)];\n",
             "          if (lens[@\"LensFNumber\"]) metadata[@\"Fnumber\"] = lens[@\"LensFNumber\"];\n",
             "          if (lens[@\"FocalLength\"]) metadata[@\"FocalLength\"] = lens[@\"FocalLength\"];\n",
+            "          // BW applies the stream's relative zoom to the still; publish a neutral\n",
+            "          // provider ratio so EXIF does not multiply the same zoom a second time.\n",
+            "          metadata[@\"DigitalZoomRatio\"] = @1.0;\n",
+            "          if (lens[@\"FocalLengthIn35mmFilm\"]) {\n",
+            "            metadata[@\"FocalLengthIn35mmFilm\"] = lens[@\"FocalLengthIn35mmFilm\"];\n",
+            "            metadata[@\"FocalLenIn35mmFilm\"] = lens[@\"FocalLengthIn35mmFilm\"];\n",
+            "            metadata[@\"FocalLengthIn35mmFormat\"] = lens[@\"FocalLengthIn35mmFilm\"];\n",
+            "            metadata[@\"NominalFocalLengthIn35mmFilm\"] = lens[@\"FocalLengthIn35mmFilm\"];\n",
+            "          }\n",
+            "          if (lens[@\"FocalLength\"] && lens[@\"LensFNumber\"])\n",
+            "            metadata[@\"LensSpecification\"] = @[lens[@\"FocalLength\"], lens[@\"FocalLength\"],\n",
+            "                                                 lens[@\"LensFNumber\"], lens[@\"LensFNumber\"]];\n",
             "          if (!state->front) {\n",
             "            metadata[@\"SynchronizedStreamsIsPrimaryStream\"] = @YES;\n",
             "            metadata[@\"SynchronizedStreamsCaptureID\"] = @(++captureID);\n",
@@ -1256,6 +1406,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  }\n",
             "  int nosig = 1;\n",
             "  (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));\n",
+            "  pthread_mutex_lock(&state->lock);\n",
+            "  oneios_send_requested_modes_locked(state, fd);\n",
+            "  pthread_mutex_unlock(&state->lock);\n",
             "  const uint8_t requestFeatures[] = {3, 2}; // sensor RAW stills, then preview feedback\n",
             "  (void)send(fd, requestFeatures, sizeof(requestFeatures), MSG_DONTWAIT);\n",
             "  int control = fcntl(fd, F_DUPFD_CLOEXEC, 0);\n",
@@ -1279,6 +1432,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  state->control = control + 1;\n",
             "  pthread_mutex_lock(&g_oneios_active_lock);\n",
             "  g_oneios_active_stream = state;\n",
+            "  __atomic_store_n(&g_oneios_mux_frame_role, 0, __ATOMIC_RELAXED);\n",
             "  pthread_mutex_unlock(&g_oneios_active_lock);\n",
             "  oneios_replay_controls_locked(state, control);\n",
             "  state->pumping = true;"
@@ -1298,7 +1452,10 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    state->zoomFactor = 1.0f;\n",
             "  }\n",
             "  pthread_mutex_lock(&g_oneios_active_lock);\n",
-            "  if (g_oneios_active_stream == state) g_oneios_active_stream = NULL;\n",
+            "  if (g_oneios_active_stream == state) {\n",
+            "    g_oneios_active_stream = NULL;\n",
+            "    __atomic_store_n(&g_oneios_mux_frame_role, 0, __ATOMIC_RELAXED);\n",
+            "  }\n",
             "  pthread_mutex_unlock(&g_oneios_active_lock);"
         ),
         "stop_stream clear active stream",
@@ -1308,7 +1465,10 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         "      staleControl = state->control - 1;",
         concat!(
             "      pthread_mutex_lock(&g_oneios_active_lock);\n",
-            "      if (g_oneios_active_stream == state) g_oneios_active_stream = NULL;\n",
+            "      if (g_oneios_active_stream == state) {\n",
+            "        g_oneios_active_stream = NULL;\n",
+            "        __atomic_store_n(&g_oneios_mux_frame_role, 0, __ATOMIC_RELAXED);\n",
+            "      }\n",
             "      pthread_mutex_unlock(&g_oneios_active_lock);\n",
             "      staleControl = state->control - 1;"
         ),
@@ -1329,6 +1489,10 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         concat!(
             "  [state->properties release];\n",
             "  state->properties = nil;\n",
+            "  [state->supportedFormats release];\n",
+            "  state->supportedFormats = nil;\n",
+            "  [state->videoFormatNames release];\n",
+            "  state->videoFormatNames = nil;\n",
             "  [state->portType release];\n",
             "  [state->lensByRole release];\n",
             "  state->lensByRole = nil;\n",
@@ -1506,6 +1670,12 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "          float base = grouped ? [sg->props[@\"BaseZoomFactorsByPortType\"][@\"PortTypeBack\"] floatValue] : 0;\n",
             "          if (port->groupWideBase != base) port->clientZoom = 0;\n",
             "          port->groupWideBase = base;\n",
+            "          pthread_mutex_lock(&g_oneios_active_lock);\n",
+            "          if (g_oneios_active_stream == port) {\n",
+            "            uint32_t role = base > 0 && port->physicalRole == ONEIOS_ROLE_WIDE ? port->feedbackRole : 0;\n",
+            "            __atomic_store_n(&g_oneios_mux_frame_role, role, __ATOMIC_RELAXED);\n",
+            "          }\n",
+            "          pthread_mutex_unlock(&g_oneios_active_lock);\n",
             "        }\n",
             "        port->standbyPort = grouped && member != (id)sg->masterStream &&\n",
             "            (!ports.count || [ports indexOfObjectIdenticalTo:member] != NSNotFound);\n",
@@ -2178,6 +2348,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    state->lockInit = true;\n",
             "    state->width = [format[@\"SensorWidth\"] intValue];\n",
             "    state->height = [format[@\"SensorHeight\"] intValue];\n",
+            "    state->videoWidth = state->width > 1920 ? 1920 : state->width;\n",
+            "    state->videoHeight = state->height > 1080 ? 1080 : state->height;\n",
             "    state->front = front;\n",
             "    state->role = role;\n",
             "    state->physicalRole = role;\n",
@@ -2197,6 +2369,15 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    state->sensorID = oneios_default_sensor_id(modelDir, state->portType, role);\n",
             "    state->properties = [device[@\"iDroidLensProperties\"] isKindOfClass:[NSDictionary class]]\n",
             "        ? [device[@\"iDroidLensProperties\"] mutableCopy] : [[NSMutableDictionary alloc] init];\n",
+            "    state->supportedFormats = [oneios_supported_formats(formats, ms[@\"AVCaptureDeviceFormats\"],\n",
+            "        ms[@\"AVCaptureSessionPresets\"], state->width, state->height, &state->videoFormatNames,\n",
+            "        &state->fallbackVideoWidth, &state->fallbackVideoHeight, &state->fallbackVideoFPS) retain];\n",
+            "    if (state->supportedFormats.count > 0) {\n",
+            "      pthread_mutex_lock(&state->lock);\n",
+            "      int initialIndex = oneios_default_format_index(state->supportedFormats, state->videoFormatNames);\n",
+            "      if (initialIndex >= 0) (void)oneios_select_format_locked(state, initialIndex);\n",
+            "      pthread_mutex_unlock(&state->lock);\n",
+            "    }\n",
             "    [streams addObject:(id)stream];\n",
             "    CFRelease(stream);\n",
             "  }"
@@ -2252,6 +2433,241 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         ),
         "ISPCaptureDeviceCreate DeviceStorage and syncGroups",
     )?;
+    out = out.replace("return -12780;", "return oneios_fail_12780(__LINE__, __func__);");
+    out = replace_once(
+        &out,
+        "#import <os/log.h>",
+        "#import <os/log.h>\nstatic int oneios_fail_12780(int line, const char *func) {\n  os_log(OS_LOG_DEFAULT, \"oneios-fail: -12780 at %{public}s:%{public}d\", func, line);\n  return -12780;\n}",
+        "provider -12780 trace helper",
+    )?;
+    out = out.replace(
+        "static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,\n                       CFTypeRef *out) {",
+        "static int oneios_stream_copy_impl(CFTypeRef o, CFStringRef k, CFAllocatorRef a,\n                       CFTypeRef *out) {",
+    );
+    out = out.replace(
+        "static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {",
+        "static int oneios_set_impl(CFTypeRef o, CFStringRef k, CFTypeRef v) {",
+    );
+    out = replace_once(
+        &out,
+        "static int oneios_set_impl(CFTypeRef o, CFStringRef k, CFTypeRef v) {",
+        concat!(
+            "static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a, CFTypeRef *out) {\n",
+            "  static unsigned traceCount, formatListCount, configKeysCount;\n",
+            "  int err = oneios_stream_copy_impl(o, k, a, out);\n",
+            "  if (__atomic_fetch_add(&traceCount, 1u, __ATOMIC_RELAXED) < 2000u)\n",
+            "    os_log(OS_LOG_DEFAULT, \"oneios-trace: copy %{public}@ -> %{public}d nonnull=%{public}d\", k ? (NSString *)k : @\"(null)\", err, out && *out ? 1 : 0);\n",
+            "  if (err == 0 && k && CFEqual(k, CFSTR(\"VideoOutputConfigurations\")) && out && *out &&\n",
+            "      [*out isKindOfClass:[NSDictionary class]] &&\n",
+            "      __atomic_fetch_add(&configKeysCount, 1u, __ATOMIC_RELAXED) < 20u) {\n",
+            "    NSArray *keys = [[(NSDictionary *)*out allKeys] sortedArrayUsingSelector:@selector(compare:)];\n",
+            "    os_log(OS_LOG_DEFAULT, \"oneios-out: config keys %{public}@\", keys);\n",
+            "  }\n",
+            "  if (err == 0 && out && *out && k && CFEqual(k, CFSTR(\"SupportedFormatsArray\")) &&\n",
+            "      __atomic_fetch_add(&formatListCount, 1u, __ATOMIC_RELAXED) < 12u) {\n",
+            "    struct StreamState *st = o ? CMBaseObjectGetDerivedStorage(o) : NULL;\n",
+            "    NSArray *fmts = (NSArray *)*out;\n",
+            "    os_log(OS_LOG_DEFAULT, \"oneios-fmt: role=%{public}u count=%{public}lu\", st ? (unsigned)st->role : 0u, (unsigned long)fmts.count);\n",
+            "    for (NSUInteger i = 0; i < fmts.count && i < 12; ++i) {\n",
+            "      NSDictionary *f = [fmts[i] isKindOfClass:[NSDictionary class]] ? fmts[i] : nil;\n",
+            "      id primary = [f[@\"SupportedOutputs\"] isKindOfClass:[NSDictionary class]] ? f[@\"SupportedOutputs\"][@\"PrimaryScaler\"] : nil;\n",
+            "      os_log(OS_LOG_DEFAULT, \"oneios-fmt: role=%{public}u idx=%{public}lu name=%{public}@ sensor=%{public}@x%{public}@ maxfps=%{public}@ primary=%{public}@\", st ? (unsigned)st->role : 0u, (unsigned long)i, f[@\"FormatName\"], f[@\"SensorWidth\"], f[@\"SensorHeight\"], f[@\"VideoMaxFrameRate\"], primary);\n",
+            "    }\n",
+            "  }\n",
+            "  return err;\n",
+            "}\n",
+            "static int oneios_set_impl(CFTypeRef o, CFStringRef k, CFTypeRef v) {"
+        ),
+        "provider stream_copy trace wrapper",
+    )?;
+    out = replace_once(
+        &out,
+        "static int stop_stream(CFTypeRef stream) {",
+        concat!(
+            "static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {\n",
+            "  static unsigned traceCount;\n",
+            "  int err = oneios_set_impl(o, k, v);\n",
+            "  if (__atomic_fetch_add(&traceCount, 1u, __ATOMIC_RELAXED) < 2000u)\n",
+            "    os_log(OS_LOG_DEFAULT, \"oneios-trace: set %{public}@ -> %{public}d\", k ? (NSString *)k : @\"(null)\", err);\n",
+            "  if (err == 0 && k && CFEqual(k, CFSTR(\"FormatIndex\"))) {\n",
+            "    struct StreamState *st = o ? CMBaseObjectGetDerivedStorage(o) : NULL;\n",
+            "    if (st) os_log(OS_LOG_DEFAULT, \"oneios-fmt: selected role=%{public}u index=%{public}d dims=%{public}dx%{public}d fps=%{public}d videoNames=%{public}@\", (unsigned)st->role, st->formatIndex, st->videoWidth, st->videoHeight, st->videoFPS, st->videoFormatNames);\n",
+            "  }\n",
+            "  if (err == 0 && k && v && CFEqual(k, CFSTR(\"VideoOutputHandlers\")) && [v isKindOfClass:[NSDictionary class]]) {\n",
+            "    static unsigned handlerKeysCount;\n",
+            "    if (__atomic_fetch_add(&handlerKeysCount, 1u, __ATOMIC_RELAXED) < 20u) {\n",
+            "      struct StreamState *st = o ? CMBaseObjectGetDerivedStorage(o) : NULL;\n",
+            "      NSArray *keys = [[(NSDictionary *)v allKeys] sortedArrayUsingSelector:@selector(compare:)];\n",
+            "      os_log(OS_LOG_DEFAULT, \"oneios-out: role=%{public}u handlers %{public}@\", st ? (unsigned)st->role : 0u, keys);\n",
+            "    }\n",
+            "  }\n",
+            "  return err;\n",
+            "}\n",
+            "static int stop_stream(CFTypeRef stream) {"
+        ),
+        "provider set trace wrapper",
+    )?;
+    out = out.replace(
+        "static int sync_group_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a, CFTypeRef *out) {",
+        "static int oneios_sync_group_copy_impl(CFTypeRef o, CFStringRef k, CFAllocatorRef a, CFTypeRef *out) {",
+    );
+    out = out.replace(
+        "static int sync_group_set(CFTypeRef o, CFStringRef k, CFTypeRef v) {",
+        "static int oneios_sync_group_set_impl(CFTypeRef o, CFStringRef k, CFTypeRef v) {",
+    );
+    out = out.replace(
+        "static int device_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,\n                       CFTypeRef *out) {",
+        "static int oneios_device_copy_impl(CFTypeRef o, CFStringRef k, CFAllocatorRef a,\n                       CFTypeRef *out) {",
+    );
+    out = replace_once(
+        &out,
+        "static int oneios_sync_group_copy_impl(CFTypeRef o, CFStringRef k, CFAllocatorRef a, CFTypeRef *out) {",
+        concat!(
+            "static int oneios_sync_group_copy_impl(CFTypeRef o, CFStringRef k, CFAllocatorRef a, CFTypeRef *out);\n",
+            "static int sync_group_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a, CFTypeRef *out) {\n",
+            "  static unsigned traceCount;\n",
+            "  int err = oneios_sync_group_copy_impl(o, k, a, out);\n",
+            "  if (__atomic_fetch_add(&traceCount, 1u, __ATOMIC_RELAXED) < 2000u)\n",
+            "    os_log(OS_LOG_DEFAULT, \"oneios-trace: syncCopy %{public}@ -> %{public}d nonnull=%{public}d\", k ? (NSString *)k : @\"(null)\", err, out && *out ? 1 : 0);\n",
+            "  return err;\n",
+            "}\n",
+            "static int oneios_sync_group_set_impl(CFTypeRef o, CFStringRef k, CFTypeRef v);\n",
+            "static int sync_group_set(CFTypeRef o, CFStringRef k, CFTypeRef v) {\n",
+            "  static unsigned traceCount;\n",
+            "  int err = oneios_sync_group_set_impl(o, k, v);\n",
+            "  if (__atomic_fetch_add(&traceCount, 1u, __ATOMIC_RELAXED) < 2000u)\n",
+            "    os_log(OS_LOG_DEFAULT, \"oneios-trace: syncSet %{public}@ -> %{public}d\", k ? (NSString *)k : @\"(null)\", err);\n",
+            "  return err;\n",
+            "}\n",
+            "static int oneios_sync_group_copy_impl(CFTypeRef o, CFStringRef k, CFAllocatorRef a, CFTypeRef *out) {"
+        ),
+        "provider sync group trace wrappers",
+    )?;
+    out = replace_once(
+        &out,
+        "static int oneios_device_copy_impl(CFTypeRef o, CFStringRef k, CFAllocatorRef a,\n                       CFTypeRef *out) {",
+        concat!(
+            "static int oneios_device_copy_impl(CFTypeRef o, CFStringRef k, CFAllocatorRef a,\n                       CFTypeRef *out);\n",
+            "static int device_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a, CFTypeRef *out) {\n",
+            "  static unsigned traceCount;\n",
+            "  int err = oneios_device_copy_impl(o, k, a, out);\n",
+            "  if (__atomic_fetch_add(&traceCount, 1u, __ATOMIC_RELAXED) < 2000u)\n",
+            "    os_log(OS_LOG_DEFAULT, \"oneios-trace: devCopy %{public}@ -> %{public}d nonnull=%{public}d\", k ? (NSString *)k : @\"(null)\", err, out && *out ? 1 : 0);\n",
+            "  return err;\n",
+            "}\n",
+            "static int oneios_device_copy_impl(CFTypeRef o, CFStringRef k, CFAllocatorRef a,\n                       CFTypeRef *out) {"
+        ),
+        "provider device copy trace wrapper",
+    )?;
+    out = replace_once(
+        &out,
+        "    CFTypeRef master = (CFTypeRef)selected;\n    struct StreamState *ms = CMBaseObjectGetDerivedStorage(master);",
+        concat!(
+            "    CFTypeRef master = (CFTypeRef)selected;\n",
+            "    struct StreamState *ms = CMBaseObjectGetDerivedStorage(master);\n",
+            "    {\n",
+            "      struct StreamState *act = g_oneios_active_stream;\n",
+            "      os_log(OS_LOG_DEFAULT, \"oneios-sync: key=%{public}@ activeCount=%{public}lu selectedRole=%{public}u activeRole=%{public}u activePumping=%{public}d\", key, (unsigned long)[(NSArray *)sg->props[@\"ActiveStreams\"] count], ms ? (unsigned)ms->role : 0u, act ? (unsigned)act->role : 0u, act && act->pumping);\n",
+            "      for (id m in members) {\n",
+            "        struct StreamState *p = CMBaseObjectGetDerivedStorage((CFTypeRef)m);\n",
+            "        if (p) os_log(OS_LOG_DEFAULT, \"oneios-sync: member role=%{public}u phys=%{public}u standby=%{public}d control=%{public}d\", (unsigned)p->role, (unsigned)p->physicalRole, p->standbyPort, p->control);\n",
+            "      }\n",
+            "    }"
+        ),
+        "provider sync primary trace",
+    )?;
+    // Diagnostics must never break a provider that lacks this exact function.
+    out = out.replace(
+        "static int start_stream(CFTypeRef stream) {",
+        concat!(
+            "static int oneios_start_stream_impl(CFTypeRef stream);\n",
+            "static int start_stream(CFTypeRef stream) {\n",
+            "  struct StreamState *st = CMBaseObjectGetDerivedStorage(stream);\n",
+            "  os_log(OS_LOG_DEFAULT, \"oneios-start: enter role=%{public}u control=%{public}d pumping=%{public}d standby=%{public}d pending=%{public}d front=%{public}d\", st ? (unsigned)st->role : 0u, st ? st->control : 0, st && st->pumping, st && st->standbyPort, st && st->formatStopPending, st && st->front);\n",
+            "  int err = oneios_start_stream_impl(stream);\n",
+            "  os_log(OS_LOG_DEFAULT, \"oneios-start: return role=%{public}u err=%{public}d control=%{public}d pumping=%{public}d pending=%{public}d\", st ? (unsigned)st->role : 0u, err, st ? st->control : 0, st && st->pumping, st && st->formatStopPending);\n",
+            "  return err;\n",
+            "}\n",
+            "static int oneios_start_stream_impl(CFTypeRef stream) {"
+        ),
+    );
+    out = out.replace(
+        "static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, CFStringRef port) {",
+        concat!(
+            "static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, CFStringRef port) {\n",
+            "  { struct StreamState *st = CMBaseObjectGetDerivedStorage(stream);\n",
+            "    os_log(OS_LOG_DEFAULT, \"oneios-start: pump enter role=%{public}u outputs=%{public}lu front=%{public}d\", st ? (unsigned)st->role : 0u, (unsigned long)outputs.count, st && st->front); }\n"
+        ),
+    );
+    out = replace_once(
+        &out,
+        "  if (CFEqual(k, CFSTR(\"VideoOutputConfigurations\"))) {",
+        concat!(
+            "  if (CFEqual(k, CFSTR(\"SensorRawOutputBufferPoolRequirements\")) ||\n",
+            "      CFEqual(k, CFSTR(\"ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements\"))) {\n",
+            "    int rw = state->width > 0 ? state->width : 4000;\n",
+            "    int rh = state->height > 0 ? state->height : 3000;\n",
+            "    *out = CFRetain((CFTypeRef) @{\n",
+            "      @\"MinimumBufferCount\" : @3,\n",
+            "      @\"Width\" : @(rw), @\"Height\" : @(rh),\n",
+            "      @\"BytesPerRowAlignment\" : @64,\n",
+            "      @\"PlaneAlignment\" : @64,\n",
+            "      @\"PixelFormatType\" : @0x62766338,\n",
+            "      @\"IOSurfaceProperties\" : @{}\n",
+            "    });\n",
+            "    return 0;\n",
+            "  }\n",
+            "  if (CFEqual(k, CFSTR(\"VideoOutputConfigurations\"))) {"
+        ),
+        "provider raw pool requirements",
+    )?;
+    for (old, new) in [
+        (
+            "@{@\"PrimaryScaler\" : empty, @\"StillImage\" : empty}",
+            concat!(
+                "@{@\"PrimaryScaler\" : empty, @\"SecondaryScaler\" : empty, @\"IntermediateTap\" : empty, @\"Depth\" : empty, ",
+                "@\"StillImage\" : empty, @\"StillImageRaw\" : empty, @\"Raw\" : empty, @\"StillImageQuadra\" : empty, ",
+                "@\"StillImageIntermediateTap\" : empty, @\"HueMap\" : empty, @\"FrontEndPyramidScale0\" : empty, ",
+                "@\"FrontEndPyramidScale1\" : empty, @\"SecureSurfaces\" : empty}"
+            ),
+        ),
+        (
+            "@{@\"PrimaryScaler\" : prevConfig, @\"StillImage\" : stillConfig}",
+            concat!(
+                "@{@\"PrimaryScaler\" : prevConfig, @\"SecondaryScaler\" : prevConfig, @\"IntermediateTap\" : prevConfig, @\"Depth\" : prevConfig, ",
+                "@\"StillImage\" : stillConfig, @\"StillImageRaw\" : stillConfig, @\"Raw\" : prevConfig, @\"StillImageQuadra\" : stillConfig, ",
+                "@\"StillImageIntermediateTap\" : stillConfig, @\"HueMap\" : prevConfig, @\"FrontEndPyramidScale0\" : prevConfig, ",
+                "@\"FrontEndPyramidScale1\" : prevConfig, @\"SecureSurfaces\" : prevConfig}"
+            ),
+        ),
+        (
+            "@{@\"PrimaryScaler\" : prevOut, @\"StillImage\" : stillOut}",
+            concat!(
+                "@{@\"PrimaryScaler\" : prevOut, @\"SecondaryScaler\" : prevOut, @\"IntermediateTap\" : prevOut, @\"Depth\" : prevOut, ",
+                "@\"StillImage\" : stillOut, @\"StillImageRaw\" : stillOut, @\"Raw\" : prevOut, @\"StillImageQuadra\" : stillOut, ",
+                "@\"StillImageIntermediateTap\" : stillOut, @\"HueMap\" : prevOut, @\"FrontEndPyramidScale0\" : prevOut, ",
+                "@\"FrontEndPyramidScale1\" : prevOut, @\"SecureSurfaces\" : prevOut}"
+            ),
+        ),
+        (
+            "for (NSString *key in @[@\"PrimaryScaler\", @\"StillImage\"])",
+            concat!(
+                "for (NSString *key in @[@\"PrimaryScaler\", @\"SecondaryScaler\", @\"IntermediateTap\", @\"Depth\", ",
+                "@\"StillImage\", @\"StillImageRaw\", @\"Raw\", @\"StillImageQuadra\", @\"StillImageIntermediateTap\", ",
+                "@\"HueMap\", @\"FrontEndPyramidScale0\", @\"FrontEndPyramidScale1\", @\"SecureSurfaces\"])"
+            ),
+        ),
+        (
+            "for (NSString *name in @[ @\"PrimaryScaler\", @\"StillImage\" ])",
+            "for (NSString *name in @[ @\"PrimaryScaler\", @\"SecondaryScaler\", @\"IntermediateTap\", @\"StillImage\" ])",
+        ),
+        (
+            "NSDictionary *base = [key isEqualToString:@\"StillImage\"] ? stillConfig : prevConfig;",
+            "BOOL stillKey = [key isEqualToString:@\"StillImage\"] || [key isEqualToString:@\"StillImageRaw\"] || [key isEqualToString:@\"StillImageQuadra\"] || [key isEqualToString:@\"StillImageIntermediateTap\"]; NSDictionary *base = stillKey ? stillConfig : prevConfig;",
+        ),
+    ] {
+        out = out.replace(old, new);
+    }
     Ok(out)
 }
 
@@ -2262,7 +2678,10 @@ fn patch_audio_driver(source: &str) -> Result<String> {
     let source = replace_once(
         source,
         "static int gSpeaker = -1;",
-        r#"static bool speaker_record(int fd, const void *data, size_t size) {
+        r#"static void mic_open_failed(const char *endpoint, int error) {
+  os_log(gLog, "device 'DigitalMic': %{public}s endpoint open failed (errno %d)", endpoint, error);
+}
+static bool speaker_record(int fd, const void *data, size_t size) {
   if (!data || !size || fd < 0) return false;
   ssize_t n = write(fd, data, size);
   if (n < 0 && errno == EINTR) n = write(fd, data, size);
@@ -2270,6 +2689,34 @@ fn patch_audio_driver(source: &str) -> Result<String> {
 }
 static int gSpeaker = -1;"#,
         "speaker descriptor",
+    )?;
+    // Report which endpoint failed without recording audio content or exposing
+    // microphone access to other processes.
+    let source = replace_once(
+        &source,
+        r#"  gMic = open("/dev/idroid-mic-pcm", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (gMic >= 0) {
+    gDemand = open("/dev/idroid-mic-demand", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (gDemand < 0) {
+      close(gMic);
+      gMic = -1;
+    }
+  }"#,
+        r#"  gMic = open("/dev/idroid-mic-pcm", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (gMic < 0) {
+    mic_open_failed("PCM", errno);
+  } else {
+    gDemand = open("/dev/idroid-mic-demand", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (gDemand < 0) {
+      const int error = errno;
+      close(gMic);
+      gMic = -1;
+      mic_open_failed("demand", error);
+    }
+  }
+  os_log(gLog, "device 'DigitalMic': %{public}s",
+         mic_available() ? "input ready for publication (device 7, stream 6)" : "input not published");"#,
+        "microphone endpoints",
     )?;
     let source = replace_once(
         &source,
@@ -2500,11 +2947,6 @@ fn patch_audio_mic(source: &str) -> Result<String> {
             "mic samples",
             "      read(gMic, mainBuffer, size);\n",
             "      const ssize_t got = read(gMic, mainBuffer, size);\n      if (got > 0) mic_gain((int16_t*)mainBuffer, (size_t)got / sizeof(int16_t));\n",
-        ),
-        (
-            "mic open report",
-            "      close(gMic);\n      gMic = -1;\n    }\n  }\n#endif\n",
-            "      close(gMic);\n      gMic = -1;\n    }\n  }\n  if (mic_available()) os_log(gLog, \"DigitalMic: published\");\n  else os_log_error(gLog, \"DigitalMic: no microphone from the host: %{public}s\", strerror(errno));\n#endif\n",
         ),
         (
             "mic gain helper",
@@ -2956,6 +3398,40 @@ pub(crate) fn plan_units(
                     .map(str::to_owned)
                     .collect(),
                     sign_id: "org.oneios.UltraIsland".into(),
+                });
+            }
+            GuestPart::CameraZoom => {
+                let dir = repo_root.join("userland/camera-zoom");
+                units.push(GuestUnit {
+                    cache_key: "camera-zoom".into(),
+                    label: "Camera zoom stops".into(),
+                    sources: vec![
+                        require_file(&dir.join("CameraZoom.m"))?,
+                        require_file(&dir.join("camera_zoom_mapping.c"))?,
+                    ],
+                    extra_inputs: vec![require_file(&dir.join("camera_zoom_mapping.h"))?],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: PathBuf::from("guest/usr/local/lib/liboneios-camera-zoom.dylib"),
+                    expected_arch: "arm64e",
+                    min_ios: ios_min.to_owned(),
+                    target: target27.clone(),
+                    flags: [
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-fobjc-arc",
+                        "-dynamiclib",
+                        "-install_name",
+                        "/usr/local/lib/liboneios-camera-zoom.dylib",
+                        "-framework",
+                        "Foundation",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    sign_id: "org.oneios.CameraZoom".into(),
                 });
             }
             GuestPart::OneiosApp => {
@@ -3532,9 +4008,16 @@ fn android_netbench(ctx: &Ctx, unit: &GuestUnit) -> Result<PathBuf> {
 
 pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     let parts = resolve_parts(&ctx.guest_parts);
-    let needs_idroid = parts
-        .iter()
-        .any(|p| !matches!(p, GuestPart::Gpsd | GuestPart::UltraIsland | GuestPart::OneiosApp | GuestPart::Netbench));
+    let needs_idroid = parts.iter().any(|p| {
+        !matches!(
+            p,
+            GuestPart::Gpsd
+                | GuestPart::UltraIsland
+                | GuestPart::CameraZoom
+                | GuestPart::OneiosApp
+                | GuestPart::Netbench
+        )
+    });
     let idroid_src = if needs_idroid { ctx.source()? } else { ctx.root.clone() };
     let clang = ctx.root.join("scripts/ios/ios-clang");
     if !oneios_ios::is_executable(&clang) {
@@ -3632,6 +4115,19 @@ static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }
 
     const AUDIO_FIXTURE: &str = r#"
 static int gSpeaker = -1;
+static int gMic = -1, gDemand = -1;
+static int gLog;
+static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }
+static void initialize_microphone(void) {
+  gMic = open("/dev/idroid-mic-pcm", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (gMic >= 0) {
+    gDemand = open("/dev/idroid-mic-demand", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (gDemand < 0) {
+      close(gMic);
+      gMic = -1;
+    }
+  }
+}
 static void start(void) {
   const uint32_t format[4] = {0x55414449, 48000, 2, 16};
   if (gSpeaker >= 0) write(gSpeaker, format, sizeof format);
@@ -3832,6 +4328,8 @@ int main(void) {
                     "    @\"PortType\" : state->front ? @\"PortTypeFront\" : @\"PortTypeBack\",\n",
                     "    @\"UniqueID\" : state->front ? @\"Front Camera\" : @\"Back Camera\"\n",
                     "  };\n",
+                    "    for (NSString *name in @[@\"PixelSize\", @\"FocalLength\", @\"LensFNumber\"])\n",
+                    "      if (state->properties[name]) props[name] = empty;\n",
                     "    props[@\"SupportedFormatsArray\"] = [NSDictionary dictionary];\n",
                     "    NSDictionary *output = @{\n",
                     "      @\"NativeWidth\" : @(state->width),\n",
@@ -4051,6 +4549,9 @@ int main(void) {
             ("userland/ultra-island/UltraIslandTweak.m", ""),
             ("userland/ultra-island/ultra_island_geometry.h", ""),
             ("userland/ultra-island/ultra_island_targets.h", ""),
+            ("userland/camera-zoom/CameraZoom.m", ""),
+            ("userland/camera-zoom/camera_zoom_mapping.c", ""),
+            ("userland/camera-zoom/camera_zoom_mapping.h", ""),
             ("runtime/ikernel/tests/netbench.c", ""),
             ("runtime/ikernel/tests/clockcheck.c", ""),
             ("runtime/ikernel/tests/aiocheck.c", ""),
@@ -4104,6 +4605,12 @@ dispatch_data_t data = dispatch_data_create(lib, size, NULL, DISPATCH_DATA_DESTR
     fn ultra_island_is_default_and_selectable() {
         assert!(resolve_parts(&[]).contains(&GuestPart::UltraIsland));
         assert_eq!(resolve_parts(&[GuestPart::UltraIsland]), [GuestPart::UltraIsland]);
+    }
+
+    #[test]
+    fn camera_zoom_is_default_and_selectable() {
+        assert!(resolve_parts(&[]).contains(&GuestPart::CameraZoom));
+        assert_eq!(resolve_parts(&[GuestPart::CameraZoom]), [GuestPart::CameraZoom]);
     }
 
     #[test]
@@ -4227,6 +4734,21 @@ dispatch_data_t data = dispatch_data_create(lib, size, NULL, DISPATCH_DATA_DESTR
         );
 
         let app = by_key("oneios-app");
+        let (camera_zoom_units, camera_zoom_skipped) =
+            plan_units(&dir, &dir, &cache, &[GuestPart::CameraZoom], "27.0", None, false).unwrap();
+        assert!(camera_zoom_skipped.is_empty());
+        let camera_zoom = &camera_zoom_units[0];
+        assert_eq!(camera_zoom.cache_key, "camera-zoom");
+        assert_eq!(camera_zoom.expected_arch, "arm64e");
+        assert_eq!(camera_zoom.sign_id, "org.oneios.CameraZoom");
+        assert_eq!(camera_zoom.dest_rel, Path::new("guest/usr/local/lib/liboneios-camera-zoom.dylib"));
+        assert_eq!(
+            camera_zoom.sources,
+            [dir.join("userland/camera-zoom/CameraZoom.m"), dir.join("userland/camera-zoom/camera_zoom_mapping.c"),]
+        );
+        assert_eq!(camera_zoom.extra_inputs, [dir.join("userland/camera-zoom/camera_zoom_mapping.h")]);
+        assert!(camera_zoom.entitlements.is_none());
+
         assert_eq!(app.expected_arch, "arm64e");
         assert_eq!(app.target, "arm64e-apple-ios27.0");
         assert_eq!(app.sign_id, "org.oneios.ControlCenter");
@@ -4382,6 +4904,23 @@ dispatch_data_t data = dispatch_data_create(lib, size, NULL, DISPATCH_DATA_DESTR
         assert!(status.success());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn camera_provider_selects_profile_named_formats() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
+        let exe = std::env::temp_dir().join(format!("oneios-camera-formats-{}", std::process::id()));
+        let output = std::process::Command::new("clang")
+            .current_dir(dir)
+            .args(["formats_test.m", "-framework", "Foundation", "-framework", "CoreMedia", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let status = std::process::Command::new(&exe).status().unwrap();
+        let _ = fs::remove_file(exe);
+        assert!(status.success());
+    }
+
     #[cfg(unix)]
     #[test]
     fn camera_provider_translates_fig_gain_and_coalesces_continuous_controls() {
@@ -4418,7 +4957,8 @@ static void record(int fd, int op, int value) { sends[op]++; last[op] = value; }
 "#,
             section("#define ONEIOS_ROLE_WIDE", "#include <objc/message.h>"),
             section("static int32_t oneios_bias_milli_ev", "static void oneios_replay_controls_locked"),
-            section("static void oneios_apply_rear_zoom_and_lens_locked", "static int stream_copy"),
+            section("static void oneios_apply_rear_zoom_and_lens_locked", "static int oneios_stream_copy_impl"),
+            section("static float oneios_mux_camera_base_zoom", "typedef float (*OneIOSStreamBaseZoom)"),
             section("enum { STILL_WIDE", "static unsigned oneios_still_port(id"),
             r#"
 int main(void) {
@@ -4436,6 +4976,19 @@ int main(void) {
       assert(oneios_still_port_mask(mask | 8, base, 0) == (mask | 8));
     }
   }
+  // BW receives the physical image on the logical wide port. Its base must
+  // follow the delivered lens or a 3x/5x photo is cropped a second time.
+  assert(oneios_mux_camera_base_zoom(2, 0) == 2);
+  assert(fabsf(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_FRONT) - 2 * ONEIOS_FRONT_UI_BASE_ZOOM) < 1e-5f);
+  assert(fabsf(ONEIOS_FRONT_UI_BASE_ZOOM / oneios_mux_camera_base_zoom(1, ONEIOS_ROLE_FRONT) - 1) < 1e-5f);
+  assert(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_ULTRAWIDE) == 2);
+  assert(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_WIDE) == 2);
+  assert(4 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_WIDE) == 2);
+  assert(6 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_TELE3) == 1);
+  assert(10 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_TELE5) == 1);
+  assert(20 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_TELE5) == 2);
+  assert(9 / oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_TELE3) == 1.5f);
+  assert(3 / oneios_mux_camera_base_zoom(1, ONEIOS_ROLE_TELE3) == 1);
   struct StreamState s = { .front = true };
   int32_t region[] = {4600, 4467, 5400, 5533, 1000};
   for (int i = 0; i < 23; ++i) {
@@ -4478,19 +5031,24 @@ int main(void) {
   oneios_auto_focus_locked(&s, 1, false, region);
   assert(s.afMode == 1 && sends[ONEIOS_OP_AF_TRIGGER] == 5);
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 6, 2);
-  assert(!sends[ONEIOS_OP_SELECT_ROLE]);
+  assert(s.zoomFactor == 6 && last[ONEIOS_OP_ZOOM] == 1000 && !sends[ONEIOS_OP_SELECT_ROLE]);
   s.front = false;
   s.physicalRole = ONEIOS_ROLE_WIDE;
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1, 2);
   assert(s.role == ONEIOS_ROLE_ULTRAWIDE);
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1.5f, 2);
-  assert(last[ONEIOS_OP_ZOOM] == 1500);
+  assert(last[ONEIOS_OP_ZOOM] == 1000 && s.zoomFactor == 1.5f);
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 2, 2);
-  assert(s.role == ONEIOS_ROLE_WIDE);
+  assert(s.role == ONEIOS_ROLE_WIDE && s.zoomFactor == 1 && last[ONEIOS_OP_ZOOM] == 1000);
+  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 4, 2);
+  assert(s.role == ONEIOS_ROLE_WIDE && s.zoomFactor == 2 && last[ONEIOS_OP_ZOOM] == 1000);
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 6, 2);
   assert(s.role == ONEIOS_ROLE_TELE3);
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 10, 2);
-  assert(s.role == ONEIOS_ROLE_TELE5 && sends[ONEIOS_OP_SELECT_ROLE] == 4);
+  assert(s.role == ONEIOS_ROLE_TELE5 && s.zoomFactor == 1 && last[ONEIOS_OP_ZOOM] == 1000 &&
+         sends[ONEIOS_OP_SELECT_ROLE] == 4);
+  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 20, 2);
+  assert(s.role == ONEIOS_ROLE_TELE5 && s.zoomFactor == 2 && last[ONEIOS_OP_ZOOM] == 1000);
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1, 1);
   assert(s.role == ONEIOS_ROLE_WIDE);
   oneios_apply_rear_zoom_and_lens_locked(&s, 1, 3, 1);
@@ -4596,11 +5154,18 @@ int main(void) {
             r#"
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 02000000
+#endif
 #include <unistd.h>
-enum { kSpeaker, kActuator, kDeviceCount, kObjStream = 3, kBytesPerFrame = 4, kPeriodFrames = 4800 };
+enum { kSpeaker, kActuator, kDeviceCount, kObjStream = 3, kObjMic = 6, kObjInput = 7,
+       kBytesPerFrame = 4, kPeriodFrames = 4800 };
 typedef uint32_t UInt32;
 typedef uint64_t UInt64;
 typedef double Float64;
@@ -4610,7 +5175,60 @@ typedef struct { unsigned mBitsPerChannel, mBytesPerFrame, mFramesPerPacket, mBy
 static unsigned calls;
 static unsigned closes;
 static int error;
+static int gLog;
+static void mic_log(int log, const char *format, ...);
+#define os_log mic_log
 static unsigned char record[2048];
+static int mic_open_calls, mic_close_calls, mic_results[2], mic_errors[2];
+static char mic_logs[512];
+static int mic_open(const char *path, int flags) {
+  int n = mic_open_calls++;
+  assert(n < 2);
+  if (n == 0) assert(!strcmp(path, "/dev/idroid-mic-pcm") && flags == (O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+  else assert(!strcmp(path, "/dev/idroid-mic-demand") && flags == (O_RDWR | O_NONBLOCK | O_CLOEXEC));
+  if (mic_results[n] < 0) errno = mic_errors[n];
+  return mic_results[n];
+}
+static int mic_close(int fd) {
+  if (fd == 42) {
+    closes++;
+    return 0;
+  }
+  assert(fd == 41);
+  mic_close_calls++;
+  errno = EINTR;  // ensure diagnostic uses open's errno, not errno after cleanup
+  return 0;
+}
+static void mic_log(int log, const char *format, ...) {
+  (void)log;
+  const char *kind = strstr(format, "endpoint") ? "endpoint" : "state";
+  size_t used = strlen(mic_logs);
+  snprintf(mic_logs + used, sizeof mic_logs - used, "%s: ", kind);
+  used = strlen(mic_logs);
+  if (strstr(format, "%{public}s endpoint open failed (errno %d)")) {
+    const char *endpoint = "";
+    int error = 0;
+    va_list ap;
+    va_start(ap, format);
+    endpoint = va_arg(ap, const char *);
+    error = va_arg(ap, int);
+    va_end(ap);
+    snprintf(mic_logs + used, sizeof mic_logs - used, "%s endpoint open failed (errno %d)", endpoint, error);
+  } else if (strstr(format, "%{public}s")) {
+    const char *state = "";
+    va_list ap;
+    va_start(ap, format);
+    state = va_arg(ap, const char *);
+    va_end(ap);
+    snprintf(mic_logs + used, sizeof mic_logs - used, "%s", state);
+  } else {
+    va_list ap;
+    va_start(ap, format);
+    vsnprintf(mic_logs + used, sizeof mic_logs - used, format, ap);
+    va_end(ap);
+  }
+  strncat(mic_logs, "\n", sizeof mic_logs - strlen(mic_logs) - 1);
+}
 static int close_speaker(int fd) {
   assert(fd == 42);
   closes++;
@@ -4623,8 +5241,9 @@ static ssize_t capture(int fd, const void *src, size_t n) {
   memcpy(record, src, n);
   return n;
 }
+#define open mic_open
+#define close mic_close
 #define write capture
-#define close close_speaker
 "#,
             &patch_audio_driver(AUDIO_FIXTURE).unwrap(),
             r#"
@@ -4664,7 +5283,41 @@ static void check_clock(int i, UInt32 numer, UInt32 denom, UInt64 period) {
   assert(check_stamp(i, 0, tick) != second);
   stop_clock(i);
 }
+static void check_microphone_initialization(void) {
+  mic_open_calls = mic_close_calls = 0;
+  memset(mic_results, 0, sizeof mic_results);
+  memset(mic_errors, 0, sizeof mic_errors);
+  mic_logs[0] = 0;
+  gMic = gDemand = -1;
+  mic_results[0] = -1;
+  mic_errors[0] = ENOENT;
+  initialize_microphone();
+  assert(mic_open_calls == 1 && mic_close_calls == 0 && !mic_available());
+  assert(strstr(mic_logs, "PCM endpoint open failed (errno 2)"));
+  assert(strstr(mic_logs, "input not published"));
+
+  mic_open_calls = mic_close_calls = 0;
+  mic_logs[0] = 0;
+  gMic = gDemand = -1;
+  mic_results[0] = 41;
+  mic_results[1] = -1;
+  mic_errors[1] = EACCES;
+  initialize_microphone();
+  assert(mic_open_calls == 2 && mic_close_calls == 1 && !mic_available());
+  assert(strstr(mic_logs, "demand endpoint open failed (errno 13)"));
+  assert(strstr(mic_logs, "input not published"));
+
+  mic_open_calls = mic_close_calls = 0;
+  mic_logs[0] = 0;
+  gMic = gDemand = -1;
+  mic_results[0] = 41;
+  mic_results[1] = 42;
+  initialize_microphone();
+  assert(mic_open_calls == 2 && mic_close_calls == 0 && mic_available());
+  assert(strstr(mic_logs, "input ready for publication (device 7, stream 6)"));
+}
 int main(void) {
+  check_microphone_initialization();
   const Format fmt = {16, 4, 1, 4};
   Format padded = fmt;
   padded.mBytesPerFrame = 8;
@@ -4752,8 +5405,8 @@ int main(void) {
             assert!(patched.contains("VideoMaxIntegrationTime"));
         }
         // Boot 39 failed on the first Back stream, before the group received a port map.
-        let stream = patched.split_once("static int stream_copy(").unwrap().1;
-        let (read, write) = stream.split_once("static int set(").unwrap();
+        let stream = patched.split_once("static int oneios_stream_copy_impl(").unwrap().1;
+        let (read, write) = stream.split_once("static int oneios_set_impl(").unwrap();
         assert!(patched.contains(r#"oneiosSecondaryConfig = @"SynchronizedStreamsSecondaryStreamConfiguration";"#));
         assert!(read.contains("if (!state->front) props[oneiosSecondaryConfig]"));
         let check = "if (!state->front && [oneiosSecondaryConfig isEqualToString:(NSString *)k])";
@@ -4765,8 +5418,13 @@ int main(void) {
         assert!(put.contains("if ((id)v == [NSNull null]) v = NULL;"));
         // BW checks the property list *before* calling copyProperty. Both steps must
         // work for the V54 group, even when no pair of cameras has a measured pose.
-        let group = patched.split_once("static int sync_group_copy(").unwrap().1;
-        let (copy, set) = group.split_once("static int sync_group_set(").unwrap();
+        let group = patched
+            .split_once("static int oneios_sync_group_copy_impl(CFTypeRef o, CFStringRef k, CFAllocatorRef a, CFTypeRef *out) {")
+            .unwrap()
+            .1;
+        let (copy, set) = group
+            .split_once("static int oneios_sync_group_set_impl(CFTypeRef o, CFStringRef k, CFTypeRef v) {")
+            .unwrap();
         let (supported, reads) = copy.split_once("} else if").unwrap();
         assert!(supported.contains("@\"Extrinsics\": ro"));
         let extrinsics = reads.split_once("CFSTR(\"Extrinsics\")").unwrap().1.split_once("} else").unwrap().0;
@@ -4844,6 +5502,8 @@ int main(void) {
             "if (multiplex) return current;",
             "SynchronizedStreamsIsPrimaryStream",
             "TotalSensorCropRect",
+            "FocalLengthIn35mmFilm",
+            "FocalLenIn35mmFilm",
             "config[@\"PixelFormat\"] = base[@\"PixelFormat\"]",
             "multiCameraStitchingEnabled:sensorBinningFactor:",
             "lensByRole[@(ONEIOS_ROLE_TELE5)] = tele5",

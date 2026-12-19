@@ -246,7 +246,8 @@ fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
     }
     let kernel = stage.join("runtime/bin/ikernel");
     regular(&kernel)?;
-    let payload = guest::Payload::load(stage, &config)?;
+    let model = guest::android_model()?;
+    let payload = guest::Payload::load(stage, &config, &model, build)?;
     payload.check_upgrade_kit(stage, &old)?;
     let firmware = slot.join("firmware");
     disk_space(&lock.0, 24)?;

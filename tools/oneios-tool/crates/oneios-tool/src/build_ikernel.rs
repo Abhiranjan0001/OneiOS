@@ -70,18 +70,20 @@ pub enum GuestPart {
     Dns,
     Gpsd,
     UltraIsland,
+    CameraZoom,
     OneiosApp,
     Installer,
     Tests,
     Netbench,
 }
 
-const V54_PARTS: [GuestPart; 6] = [
+const V54_PARTS: [GuestPart; 7] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Dns,
     GuestPart::Gpsd,
     GuestPart::UltraIsland,
+    GuestPart::CameraZoom,
     GuestPart::OneiosApp,
 ];
 
@@ -101,7 +103,7 @@ pub struct Args {
     /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle; default: all)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
-    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,oneios-app,installer,tests,netbench; default: all)
+    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench; default: all)
     #[arg(long, value_enum, value_delimiter = ',')]
     guest_parts: Vec<GuestPart>,
     /// Build iDroid's pinned Go `tools/fwprep` instead of the default Rust `oneios-fwprep` crate
@@ -812,7 +814,7 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
         let ctx =
             Ctx::new(root, root.join("out/ikernel-cache/runtime"), jobs()?, None, vec![], V54_PARTS.to_vec(), false);
         crate::build_ikernel_guest::build(&ctx).map_err(|e| {
-            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app` outputs)", dir.display())
+            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,camera-zoom,oneios-app` outputs)", dir.display())
         })?;
         source = ctx.out.join("guest");
         raw = true;
@@ -1198,6 +1200,7 @@ pub(crate) fn write_test_guest(guest: &Path, raw: bool) {
         ("usr/libexec/idroid-dns", "idroid-dns", 2, oneios_phone::ikernel::DNS_UDP_MARKER),
         ("usr/libexec/ikernel-gpsd", "com.apple.gpsd", 2, "com.apple.gpsd.ikernel"),
         (pack::IKERNEL_ISLAND, "org.oneios.UltraIsland", 6, "layout"),
+        (pack::IKERNEL_CAMERA_ZOOM, "org.oneios.CameraZoom", 6, "camera zoom"),
         ("Applications/OneiOS.app/OneiOS", "org.oneios.ControlCenter", 2, "app"),
     ] {
         let path = guest.join(name);
@@ -1252,7 +1255,7 @@ mod tests {
             "--skip",
             "gpu",
             "--guest-parts",
-            "audio,dns,oneios-app",
+            "audio,dns,camera-zoom,oneios-app",
             "--fwprep-ref",
             "--out",
             "o",
@@ -1261,7 +1264,7 @@ mod tests {
         .unwrap();
         assert_eq!(t.a.targets, [Target::Ref, Target::Rust]);
         assert_eq!(t.a.skip, [Target::Gpu]);
-        assert_eq!(t.a.guest_parts, [GuestPart::Audio, GuestPart::Dns, GuestPart::OneiosApp]);
+        assert_eq!(t.a.guest_parts, [GuestPart::Audio, GuestPart::Dns, GuestPart::CameraZoom, GuestPart::OneiosApp]);
         assert!(t.a.fwprep_ref);
         assert_eq!(t.a.out.as_deref(), Some(Path::new("o")));
         assert!(t.a.rust_optional);
@@ -1497,6 +1500,7 @@ mod tests {
             ("lib/guest/reims-graphics.bundle/wire-version-3", 0o644),
             ("lib/guest/ikernel/24B156/usr/libexec/idroid-dns", 0o755),
             ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-ultra-island.dylib", 0o755),
+            ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-camera-zoom.dylib", 0o755),
             ("lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist", 0o644),
             ("lib/LICENSES.ikernel-gpu.txt", 0o644),
         ] {
@@ -1506,7 +1510,7 @@ mod tests {
         }
 
         let kit = dst.join(pack::IKERNEL_GUEST);
-        assert_eq!(pack::files_of(&kit).unwrap().len(), 10);
+        assert_eq!(pack::files_of(&kit).unwrap().len(), 11);
         for (name, mode) in pack::IKERNEL_APP_FILES {
             let staged = kit.join(name);
             assert_eq!(

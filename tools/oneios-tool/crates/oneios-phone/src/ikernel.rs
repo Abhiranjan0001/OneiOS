@@ -1340,6 +1340,7 @@ pub fn collect_update_items(
         use oneios_package::pack;
         let guest_executable = Path::new(rel).strip_prefix(pack::IKERNEL_GUEST).is_ok_and(|path| {
             path == Path::new(pack::IKERNEL_ISLAND)
+                || path == Path::new(pack::IKERNEL_CAMERA_ZOOM)
                 || pack::ikernel_guest_files()
                     .chain(pack::IKERNEL_APP_FILES)
                     .any(|(file, mode)| path == Path::new(file) && mode & 0o111 != 0)
@@ -2809,13 +2810,16 @@ fn camera_lens_map(
         return Ok(oneios_fwprep::camera::s24_ultra_default_lenses());
     }
     let records = inventory.context("stage a matching runtime/bin/camctl with HAL inventory support first")?;
-    let lenses = oneios_fwprep::camera_inventory::parse_inventory(records)
+    let mut lenses = oneios_fwprep::camera_inventory::parse_inventory(records)
         .map_err(|e| anyhow!("invalid HAL camera inventory: {e}"))?;
     // A busy or partially enumerated logical group must not quietly remove a
     // real S24 lens. Other Samsung models can have fewer physical cameras.
     let roles: Vec<_> = records.split_whitespace().filter_map(|v| v.strip_prefix("role=")).collect();
     if s24 && !["ultrawide", "tele3", "tele5"].iter().all(|r| roles.contains(r)) {
         bail!("incomplete SM-S928 camera inventory, preserve the current profile or use --camera-lenses s24");
+    }
+    if model.starts_with("SM-S948") {
+        oneios_fwprep::camera::normalize_s26_ultra_stills(&mut lenses);
     }
     eprintln!("sync-v54 camera: HAL roles {}", roles.join(", "));
     Ok(lenses)
@@ -2835,7 +2839,7 @@ fn camera_profile_item(adb: &Adb, camera_lenses: CameraLenses, source: &[u8], wo
         (result.out.trim() != "@@NO_INVENTORY").then_some(result.out)
     };
     let lenses = camera_lens_map(model.trim(), camera_lenses, raw.as_deref())?;
-    let patched = oneios_fwprep::camera::configure_camera_profile(source, &lenses)
+    let patched = oneios_fwprep::camera::configure_camera_profile(source, &lenses, model.trim())
         .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
     let cam_out = work.join("AVCaptureSession.patched.plist");
     fs::write(&cam_out, &patched)?;
@@ -3123,6 +3127,10 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         fs::write(&launchd_local, inject_island(&fs::read(&launchd_local)?, model)?)?;
     }
     oneios_fwprep::camera::default_camera_encoding(&root_tmp).map_err(|e| anyhow!("default_camera_encoding: {e}"))?;
+    if adb.root_ok("getprop ro.product.model", "reading camera model")?.trim().starts_with("SM-S948") {
+        oneios_fwprep::camera::disable_s26_smart_framing(&root_tmp)
+            .map_err(|e| anyhow!("disable_s26_smart_framing: {e}"))?;
+    }
 
     // 3. Stage all updated files into ikernel-root atomically with SHA-256 verification.
     let mut items = vec![
@@ -4136,6 +4144,11 @@ mod tests {
         let lenses = camera_lens_map("SM-S918", CameraLenses::Auto, Some(pair)).unwrap();
         assert_eq!(lenses.len(), 2);
         assert_eq!(lenses["Back Camera"].width, 4080);
+        assert_eq!(lenses["Back Camera"].equiv35_mm, Some(22.0));
+        let s26 = camera_lens_map("SM-S948B", CameraLenses::Auto, Some(pair)).unwrap();
+        assert_eq!((s26["Back Camera"].width, s26["Back Camera"].height), (4000, 3000));
+        assert_eq!(s26["Back Camera"].equiv35_mm, Some(23.0));
+        assert_eq!((s26["Front Camera"].width, s26["Front Camera"].height), (4000, 3000));
     }
 
     #[test]

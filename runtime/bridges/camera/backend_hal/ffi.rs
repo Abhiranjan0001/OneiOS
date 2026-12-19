@@ -1909,6 +1909,22 @@ impl HalBackend {
                 still_settings = upgraded;
             }
         }
+        // A supported lower AE range can permit longer still exposures without
+        // changing preview FPS. Actual AE convergence remains HAL-dependent.
+        let still_fps = if raw_sensor.is_none() && negotiated_still.is_some() && !still_settings.is_empty() {
+            still_fps_range(&camera.fps)
+        } else {
+            None
+        };
+        if let Some((lo, hi)) = still_fps {
+            let fps = [lo, hi];
+            if let Some(patched) =
+                patch_camera_metadata(&still_settings, &[MetaOverride::i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &fps)])
+            {
+                still_settings = patched;
+                cam_log!("hal: still request frame rate range {lo}-{hi}");
+            }
+        }
         let mut st = stream();
         st.still_settings = still_settings;
         st.raw_sensor = raw_sensor;

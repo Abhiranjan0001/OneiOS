@@ -1590,6 +1590,19 @@ pub(crate) fn build_settings_for_capture(
     patch_camera_metadata(base, &overrides)
 }
 
+/// Prefer a supported AE range that permits a longer still exposure.
+/// No advertised range means leaving the HAL's still template unchanged.
+#[cfg(any(target_os = "android", test))]
+fn still_fps_range(ranges: &[(i32, i32)]) -> Option<(i32, i32)> {
+    ranges.iter().copied().find(|&r| r == (15, 30)).or_else(|| {
+        ranges
+            .iter()
+            .copied()
+            .filter(|&(lo, hi)| lo > 0 && hi >= lo)
+            .min_by_key(|&(lo, hi)| (lo, std::cmp::Reverse(hi)))
+    })
+}
+
 /// Camera3 reuses the preceding settings for an empty request. Always pair a shutter request
 /// with an explicit preview restore, preserving the selected lens, exposure and focus.
 #[cfg(any(target_os = "android", test))]
@@ -3373,5 +3386,13 @@ pub(crate) mod tests {
         let ff_buf = build_control_settings_with_caps(&base, &ff_st, 0, &ff_caps, false).expect("fixed focus");
         assert_eq!(find(&ff_buf, TAG_CONTROL_AF_MODE).unwrap().data[0], 0);
         assert!(find(&ff_buf, TAG_CONTROL_AF_REGIONS).is_err());
+    }
+
+    #[test]
+    fn still_fps_range_prefers_long_exposure() {
+        assert_eq!(still_fps_range(&[(60, 60), (30, 30), (15, 30)]), Some((15, 30)));
+        assert_eq!(still_fps_range(&[(30, 30), (15, 24)]), Some((15, 24)));
+        assert_eq!(still_fps_range(&[]), None);
+        assert_eq!(still_fps_range(&[(0, 30), (60, 30), (-1, 30)]), None);
     }
 }

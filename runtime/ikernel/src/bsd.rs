@@ -399,6 +399,8 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
                 }
                 return host(open(fifo.as_ptr(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (lflags & O_NONBLOCK)));
             }
+            b"/dev/idroid-mic-pcm" => return open_microphone(dflags, false),
+            b"/dev/idroid-mic-demand" => return open_microphone(dflags, true),
             b"/dev/idroid-camera-stream" => return open_camera(lflags, 5),
             b"/dev/idroid-camera-front-stream" => return open_camera(lflags, 7),
             b"/dev/idroid-haptic" => return open_haptic(lflags),

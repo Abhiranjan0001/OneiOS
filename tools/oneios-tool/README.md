@@ -50,7 +50,7 @@ uses the host CLI for sync and needs no separate fwprep installation.
 
 ```sh
 oneios-tool build ikernel fwprep
-oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,oneios-app
+oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,camera-zoom,oneios-app
 oneios-tool build ikernel guest --guest-parts netbench
 ```
 
@@ -60,8 +60,8 @@ oneios-tool build ikernel guest --guest-parts netbench
   reference pair, pass `--fwprep-ref` to both `fwprep` and `guest` builds, or run
   `oneios-tool build ikernel fwprep guest --guest-parts dns --fwprep-ref --out out/ikernel-ref`.
   The reference helper needs its original Mach listener. See [DNS routing](../../docs/port-handoff/airplay-resolver.md).
-- **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,oneios-app,installer,tests,netbench`
-  or omit `--guest-parts` for the full set. The [camera provider](../../docs/port-handoff/boot39-camera.md)
+- **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench`
+or omit `--guest-parts` for the full set. `camera-zoom` is a signed Camera.app-only zoom-stop shim; V54 preparation installs it only after reading a matching `SM-S948*` Android model on 24B156, and skips it on other models or builds. The [camera provider](../../docs/port-handoff/boot39-camera.md)
   supplies the per-stream rear configuration. Build the [Island dylib and companion](../../docs/port-handoff/island-boot39.md)
   together when updating layout controls.
 - **TCP comparison.** `netbench` compiles the [same source](../../runtime/ikernel/tests/netbench.c)
@@ -2681,10 +2681,10 @@ both kernel rollback files and verify them against the staged manifest.
 ### Native V54 update and rollback files
 
 OneOS handles ordinary updates on the next iKernel switch. `build package --with-ikernel`
-includes the signed DNS, audio, camera, GPS, Ultra layout and OneiOS companion files under `lib/guest/ikernel/24B156/`.
+includes the signed DNS, audio, camera, GPS, Ultra layout, Camera zoom and OneiOS companion files under `lib/guest/ikernel/24B156/`.
 For prebuilt inputs, supply the guest files from
-`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app`.
-Older kits can omit the Ultra helper or the companion. New releases require both.
+`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,camera-zoom,oneios-app`.
+The Camera zoom shim is prepared automatically only on verified `SM-S948*` devices; unsupported models do not receive it. Older kits can omit the Ultra helper or the companion. New releases require both.
 On SM-S928 the optional helper
 corrects the compact Home grid without changing Island preferences.
 Use `oneios-tool phone conf set ikernel-home-grid=0` to opt out or

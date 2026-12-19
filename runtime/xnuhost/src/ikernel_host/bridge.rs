@@ -199,8 +199,8 @@ pub struct Bridge {
     battery: Arc<Mutex<Battery>>,
     volume: Arc<Volume>,
     audio: Arc<Mutex<Option<AudioHelper>>>,
-    haptic: Mutex<Option<HapticServer>>,
     mic: Mutex<Option<MicLink>>,
+    haptic: Mutex<Option<HapticServer>>,
     camera: Mutex<Option<CameraServer>>,
     scanout: Mutex<Option<ScanoutReceiver>>,
     torch: Arc<Mutex<Option<TorchHandle>>>,
@@ -305,8 +305,8 @@ impl Bridge {
             battery: Arc::new(Mutex::new(Battery::open())),
             volume: Arc::new(Volume::default()),
             audio: Arc::new(Mutex::new(None)),
-            haptic: Mutex::new(None),
             mic: Mutex::new(None),
+            haptic: Mutex::new(None),
             camera: Mutex::new(None),
             scanout: Mutex::new(None),
             torch: Arc::new(Mutex::new(None)),
@@ -333,6 +333,14 @@ impl Bridge {
     /// scanout listener (`@oneios-scanout`, bound before the GPU host starts), and the watch on the scratch folder.
     /// Before ikernel and the GPU host start, so their sockets are not missed.
     pub fn start_devices(&self) {
+        if !self.paths.mic_dir.is_empty() {
+            // Its own helper process: the speaker's never waits on the microphone's reads, nor the other way round.
+            let helper = format!("{}/oneios-audio", self.paths.bin);
+            let open: mic_link::OpenBackend =
+                Box::new(move || AudioHelper::spawn(&helper).map(|h| Arc::new(h) as Arc<dyn AudioBackend>));
+            *self.mic.lock().unwrap_or_else(|e| e.into_inner()) =
+                MicLink::start(self.paths.mic_dir.clone().into(), self.paths.mic_headroom_db, open);
+        }
         if !self.paths.scratch.is_empty() {
             let root_parent = (!self.paths.root_parent.is_empty()).then_some(self.paths.root_parent.as_str());
             *self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -654,6 +662,9 @@ impl Bridge {
     /// The readers stopped and the links closed (the end, before the children are killed). Twice is harmless.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        if let Some(mut mic) = self.mic.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            mic.stop();
+        }
         if let Some(mut cell) = self.cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
             cell.stop();
         }

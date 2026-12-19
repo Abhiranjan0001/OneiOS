@@ -51,7 +51,8 @@
 //! u32 channels, u32 bits per sample), then interleaved PCM, one write per IO cycle while
 //! there is sound. The process that opens the device (audiomxd) serves the socket: a client
 //! gets the 16 bytes, then the samples as they are played. One that does not keep up loses
-//! whole cycles, never part of one.
+//! whole cycles, never part of one. Native microphone input is a separate, demand-driven
+//! FIFO link managed by xnuhost; this TCP speaker link never opens the microphone.
 //!
 //! The battery's fuel gauge uses a Unix socket in the Android app's private directory.
 //! The host's battery (Android's BatteryManager) is the phone's. The client writes one 40-byte

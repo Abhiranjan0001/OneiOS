@@ -114,6 +114,14 @@ impl AudioHelper {
         self.pid
     }
 
+    /// A second handle to the same helper socket for the independent microphone receive path.
+    pub fn try_clone(&self) -> Result<AudioHelper, i32> {
+        self.fd
+            .try_clone()
+            .map(|fd| AudioHelper { fd, pid: self.pid })
+            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
+    }
+
     fn send(&self, header: AuHeader, pcm: &[i16]) -> Result<(), i32> {
         let hdr = header.to_bytes();
         let max_samples = AU_MAX_FRAMES as usize * 2;
@@ -349,6 +357,9 @@ impl AudioBackend for AudioHelper {
             if header.kind == AU_STATE {
                 if header.value != 0 {
                     AudioHelper::state_line(&header);
+                    if header.output == 0 {
+                        return -(header.value.min(i32::MAX as u32) as i32).max(1);
+                    }
                 }
                 continue;
             }
@@ -488,5 +499,17 @@ mod tests {
         drop(tx);
         let kinds = reader.join().unwrap();
         assert_eq!(kinds.last(), Some(&(AU_STOP, 0)));
+    }
+
+    #[test]
+    fn microphone_state_error_reaches_the_native_reader() {
+        let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let reader = AudioHelper::from_fd(a);
+        let duplicate = reader.try_clone().unwrap();
+        let writer = AudioHelper::from_fd(b);
+        writer
+            .send(AuHeader { kind: AU_STATE, output: 0, value: libc::EIO as u32, ..Default::default() }, &[])
+            .unwrap();
+        assert_eq!(duplicate.read(&mut [0i16; 240]), -libc::EIO);
     }
 }

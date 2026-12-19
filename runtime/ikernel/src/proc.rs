@@ -452,6 +452,8 @@ fn wants_ca_disable_apt(path: &[u8], vsync_on: bool) -> bool {
 // /usr/local/lib/liboneios-ultra-island.dylib. Inject it cleanly at spawn/exec time whenever the
 // dylib is present in the guest root (ikernel's AMFI policy already allows library insertion).
 const kUltraIslandDylibPath: &CStr = c"/usr/local/lib/liboneios-ultra-island.dylib";
+// Managed Camera.app zoom shim; only supported-model preparation installs this file.
+const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
 static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
 
@@ -491,6 +493,10 @@ fn service_dylib(program: &CStr) -> Option<&'static [u8]> {
         logf!("ikernel: sapd: Mescal client requested for %s", program.as_ptr());
         return Some(MESCAL);
     }
+    let camera_zoom = wants_camera_zoom(path, true);
+    if camera_zoom.is_some() && camera_zoom_dylib_exists() {
+        return camera_zoom;
+    }
     wants_ultra_island_dylib(path, is_program_base(path, b"SpringBoard") && ultra_island_dylib_exists())
 }
 
@@ -510,6 +516,27 @@ fn ultra_island_dylib_exists() -> bool {
 
 fn wants_ultra_island_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
     (exists && is_program_base(path, b"SpringBoard")).then_some(kUltraIslandDylibPath.to_bytes())
+}
+fn camera_zoom_dylib_exists() -> bool {
+    let mut hp = [0u8; path::kMax];
+    if path::resolve(kCameraZoomDylibPath, true, &mut hp, None, None) != 0 {
+        return false;
+    }
+    // SAFETY: hp is NUL-terminated by path::resolve.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    unsafe {
+        libc::stat(hp.as_ptr().cast(), &mut st) == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && libc::access(hp.as_ptr().cast(), libc::R_OK) == 0
+    }
+}
+
+fn wants_camera_zoom(path: &[u8], exists: bool) -> Option<&'static [u8]> {
+    let normalized = path
+        .strip_prefix(b"/private/preboot/Cryptexes/OS")
+        .or_else(|| path.strip_prefix(b"/System/Cryptexes/OS"))
+        .unwrap_or(path);
+    (exists && normalized == b"/Applications/Camera.app/Camera").then_some(kCameraZoomDylibPath.to_bytes())
 }
 
 /// Builds a NUL-terminated `DYLD_INSERT_LIBRARIES=<merged>` entry without duplicating `dylib`.
@@ -3641,6 +3668,20 @@ mod tests {
         assert_eq!(kCaDisableAptEnv.to_bytes(), b"CA_DISABLE_APT=1");
     }
 
+    #[test]
+    fn camera_zoom_is_confined_to_the_camera_app_and_installed_file() {
+        let camera = b"/Applications/Camera.app/Camera";
+        let normalized_camera = b"/System/Cryptexes/OS/Applications/Camera.app/Camera";
+        let expected = Some(kCameraZoomDylibPath.to_bytes());
+        assert_eq!(wants_camera_zoom(camera, true), expected);
+        assert_eq!(wants_camera_zoom(normalized_camera, true), expected);
+        assert_eq!(wants_camera_zoom(b"/private/preboot/Cryptexes/OS/Applications/Camera.app/Camera", true), expected);
+        assert_eq!(wants_camera_zoom(camera, false), None);
+        assert_eq!(wants_camera_zoom(b"/Applications/Camera.app/CameraHelper", true), None);
+        assert_eq!(wants_camera_zoom(b"/Applications/Other.app/Camera", true), None);
+        assert_eq!(wants_camera_zoom(b"/Applications/Camera.app/PlugIns/CameraWidget.appex/CameraWidget", true), None);
+        assert_eq!(wants_camera_zoom(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true), None);
+    }
     #[test]
     fn springboard_gets_ultra_island_dylib_merged_cleanly_when_present() {
         if !isolated_guest_root("proc::tests::springboard_gets_ultra_island_dylib_merged_cleanly_when_present") {

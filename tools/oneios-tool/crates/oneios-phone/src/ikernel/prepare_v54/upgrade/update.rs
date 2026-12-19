@@ -89,7 +89,8 @@ pub(in crate::ikernel) fn update(stage: &Path, check: bool) -> Result<()> {
             "original iKernel system and disks must be on the OneiOS stage filesystem"
         );
         verify_root(&stage.join("runtime/bin/ikernel"), &root)?;
-        let payload = guest::Payload::load(stage, &config)?;
+        let model = guest::android_model()?;
+        let payload = guest::Payload::load(stage, &config, &model, BUILD)?;
         payload.require_companion(stage)?;
         let inputs = download_dir(stage)?;
         let manifest = inputs.join("profile.toml");

@@ -339,6 +339,9 @@ static TABLE: [HostDevice; 21] = [
     // switch lifts One UI's caps) would run this phone hotter than any session it has had. hz=120 or
     // clocks-top=hardware in xnuhost.conf take them back. The fork's 80% ceiling has no key here (clocks-top=oneui
     // keeps One UI's, never under 60% of the top).
+    // ONEIOS_CAMERA_RAW=0: this profile's RAW16 stills are only an internal input (the Apple profile disables ProRAW);
+    // the Dec 17 S26 Ultra capture log shows guest RAW16 render completion about 2.5 s and 1.7 s after HAL submission.
+    // Select processed YUV by default; the host environment can explicitly opt back into RAW with ONEIOS_CAMERA_RAW=1.
     HostDevice {
         name: "galaxy-s26-ultra",
         label: "Galaxy S26 Ultra (SM-S948, SM8850)",
@@ -368,6 +371,7 @@ static TABLE: [HostDevice; 21] = [
         env: &[
             "ONEIOS_BRIGHT_MAX=2300",
             "ONEIOS_AUDIO_PROBE_PREFILL=1",
+            "ONEIOS_CAMERA_RAW=0",
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
         ],
