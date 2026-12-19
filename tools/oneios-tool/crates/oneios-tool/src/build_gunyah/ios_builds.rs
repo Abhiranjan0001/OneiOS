@@ -65,7 +65,10 @@ mod tests {
             let ipsw = root.join("profiles").join(b.ipsw_profile.replace("iPhone18-2", "iPhone18,2"));
             let os = oneios_image::profile_os(ipsw.to_str().unwrap()).unwrap();
             assert_eq!((os.build.as_str(), os.device.as_str()), (b.id, "iPhone18,2"));
-            assert!(oneios_phone::kb::sources(&root, b.id).is_ok_and(|s| s.len() > 6), "{}: kb", b.id);
+            // (the matcher's fixtures are a source scripts/setup/get-references.sh fetches: not in every checkout)
+            if root.join("external/XnuPrelink/fixtures").is_dir() {
+                assert!(oneios_phone::kb::sources(&root, b.id).is_ok_and(|s| s.len() > 6), "{}: kb", b.id);
+            }
         }
     }
 }
