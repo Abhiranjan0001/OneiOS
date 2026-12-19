@@ -93,6 +93,11 @@ struct Active {
     rx_data: u64,
     rx_unicast_data: u64,
     rx_dropped: u64,
+    // Every AF_PACKET frame, our own echoed transmissions, and other 802.11 traffic: zero frames beyond the echoes
+    // means Wonder's receive path gave nothing at all; other frames without AWDL mean no AWDL peer on that channel.
+    rx_frames: u64,
+    rx_own: u64,
+    rx_other: u64,
     retunes: u64,
     retune_errors: u64,
     last_stats_at: Instant,
@@ -470,6 +475,9 @@ impl<O: WonderOps> AwdlSession<O> {
                 rx_data: 0,
                 rx_unicast_data: 0,
                 rx_dropped: 0,
+                rx_frames: 0,
+                rx_own: 0,
+                rx_other: 0,
                 retunes: 0,
                 retune_errors: 0,
                 last_stats_at: Instant::now(),
@@ -604,7 +612,7 @@ impl<O: WonderOps> AwdlSession<O> {
         a.last_stats_rx_data = a.rx_data;
         a.last_stats_rx_unicast_data = a.rx_unicast_data;
         br_info!(
-            "awdl: 60 s: freq {} MHz, tx act {} data {} (total {}/{}, err {}), rx act {} data {} unicast {} (total {}/{}/{}, drop {}), retunes {} (err {})",
+            "awdl: 60 s: freq {} MHz, tx act {} data {} (total {}/{}, err {}), rx act {} data {} unicast {} (total {}/{}/{}, drop {}), frames {} (own {}, other {}), retunes {} (err {})",
             a.freq_mhz,
             dtx_act,
             dtx_data,
@@ -618,6 +626,9 @@ impl<O: WonderOps> AwdlSession<O> {
             a.rx_data,
             a.rx_unicast_data,
             a.rx_dropped,
+            a.rx_frames,
+            a.rx_own,
+            a.rx_other,
             a.retunes,
             a.retune_errors
         );
@@ -691,18 +702,24 @@ impl<O: WonderOps> AwdlSession<O> {
     /// returning `None` for non-AWDL, malformed, bad-FCS, oversized, or self-echoed frames.
     pub fn filter_rx(&mut self, raw: &[u8]) -> Option<Vec<u8>> {
         let a = self.active.as_mut()?;
-        let rx = radiotap_rx(raw)?;
+        a.rx_frames += 1;
+        let Some(rx) = radiotap_rx(raw) else {
+            a.rx_other += 1;
+            return None;
+        };
         if rx.bad_fcs {
             a.rx_dropped += 1;
-            return None;
-        }
-        if !matches!(rx.frame.kind, AwdlKind::Action | AwdlKind::Data) {
             return None;
         }
         if (a.vdev_mac != [0; 6] && rx.frame.source == a.vdev_mac)
             || (a.guest_awdl_mac != [0; 6] && rx.frame.source == a.guest_awdl_mac)
         {
+            a.rx_own += 1;
             return None; // drop our own echoed transmissions
+        }
+        if !matches!(rx.frame.kind, AwdlKind::Action | AwdlKind::Data) {
+            a.rx_other += 1;
+            return None;
         }
         if rx.mpdu.len() > OW_AWDL_MAX_FRAME {
             a.rx_dropped += 1;
@@ -762,7 +779,7 @@ impl<O: WonderOps> AwdlSession<O> {
             }
             let _ = self.ops.del_iface(a.ifindex);
             br_info!(
-                "awdl: Wonder {} closed (tx act {} data {} err {}, rx act {} data {} unicast {} drop {}, retunes {} err {})",
+                "awdl: Wonder {} closed (tx act {} data {} err {}, rx act {} data {} unicast {} drop {}, frames {} own {} other {}, retunes {} err {})",
                 self.name,
                 a.tx_action,
                 a.tx_data,
@@ -771,6 +788,9 @@ impl<O: WonderOps> AwdlSession<O> {
                 a.rx_data,
                 a.rx_unicast_data,
                 a.rx_dropped,
+                a.rx_frames,
+                a.rx_own,
+                a.rx_other,
                 a.retunes,
                 a.retune_errors
             );
@@ -1558,9 +1578,19 @@ mod tests {
         for _ in 0..3 {
             assert!(s.recv_once(0, &mut buf).unwrap().is_some());
         }
+        // Our own echoed action frame and a public action frame from the peer reach no guest but are counted.
+        s.ops_mut().rx_queue.push_back(make_radiotap_awdl(4000, 5745, -50, false, guest_awdl_mac, false));
+        let mut public = make_radiotap_awdl(5000, 5745, -50, false, peer_mac, false);
+        public[24 + 24] = 4;
+        s.ops_mut().rx_queue.push_back(public);
+        s.ops_mut().rx_queue.push_back(vec![1, 2, 3]);
+        for _ in 0..3 {
+            assert!(s.recv_once(0, &mut buf).unwrap().is_none());
+        }
         let a = s.active.as_ref().unwrap();
         assert_eq!((a.tx_action, a.tx_data), (1, 1));
         assert_eq!((a.rx_action, a.rx_data, a.rx_unicast_data), (1, 2, 1));
+        assert_eq!((a.rx_frames, a.rx_own, a.rx_other), (6, 1, 2));
     }
 
     #[test]

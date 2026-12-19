@@ -508,8 +508,11 @@ mod tests {
     fn sink_routes_taps_and_relevels_a_sustain() {
         let haptic = Arc::new(Haptic::open_sim().unwrap());
         let mut det = HapticDetector::new(RATE, BridgeSink::new(haptic.clone()));
+        // The PCM arrives far faster than real time here. The bridge lets the newest request replace one that has not
+        // started, so wait for the first tap to play before the second, as the 15 ms gap does on the phone.
         det.feed(&sine_pcm(220.0, 20_000.0, 8));
         det.feed(&vec![0u8; (RATE as usize * 15 / 1000) * 2]);
+        haptic.flush();
         det.feed(&sine_pcm(90.0, 20_000.0, 12));
         det.feed(&vec![0u8; (RATE as usize * 15 / 1000) * 2]);
         haptic.flush();
