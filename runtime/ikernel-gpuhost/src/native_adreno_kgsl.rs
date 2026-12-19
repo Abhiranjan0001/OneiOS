@@ -483,9 +483,8 @@ pub fn selftest_native_adreno() -> io::Result<String> {
     m21[56..64].copy_from_slice(&ib_iova.to_le_bytes());
     m21[64..72].copy_from_slice(&4u64.to_le_bytes());
     let fence = session.submit_method_21(&m21).map_err(|e| step_err("submit_method_21", e))?;
-    let retired = session
-        .wait_fence(AbiWaitFence { fence, timeout_ns: 2_000_000_000 })
-        .map_err(|e| step_err("wait_fence", e))?;
+    let retired =
+        session.wait_fence(AbiWaitFence { fence, timeout_ns: 2_000_000_000 }).map_err(|e| step_err("wait_fence", e))?;
     if !retired {
         return Err(io::Error::new(io::ErrorKind::TimedOut, "CP_NOP fence wait timed out"));
     }
