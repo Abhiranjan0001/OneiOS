@@ -543,6 +543,22 @@ ClockPoster identifiers persisted. The panel returned from AOD to ON in 8 ms
 and 2 ms respectively, so these cycles do not establish sustained AOD.
 PassbookWidgetsExtension-iPhone still ended twice by host signal 9.
 
+### BackBoard that never opens its input devices
+
+Report [#414](https://github.com/akshaynexus/OneiOS/issues/414) (Galaxy S23, 24B156, runtime 0.1.97) stayed on the
+Apple logo: backboardd started, then opened neither the HID services nor the display, crashed nothing and left the
+CPU idle. SpringBoard, audio and Bluetooth setup waited behind it. The cause inside backboardd is not proven: that
+log holds no stack of it.
+
+When `chronod startup: bounded fallback` fires and backboardd has not opened any HID service, iKernel now ends that
+backboardd once per session so launchd starts it again. It first asks for the guest stacks with a SIGSEGV, then uses
+SIGKILL half a second later. chronod waits again for the new one's swaps. A backboardd that opened its input devices
+is never touched. `getrlimit`/`setrlimit` for the stack also stay finite (`INT64_MAX`, not the host's unlimited value).
+
+Host-tested only, not booted. Proof lines: `panel link on` without a restart on a good boot, or
+`ikernel: backboardd pid N hangs before it opened the HID services` with the guest stacks, then
+`ikernel: backboardd restart: swaps ready` (`no swap` when the second one hangs too).
+
 ### Call services and BackBoard startup
 
 On S24 Ultra Boot 36 (24B156), the first BackBoard process exited with host signal 6
