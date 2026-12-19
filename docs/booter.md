@@ -2942,6 +2942,12 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   The native speaker writer can start while the helper reads the Android volume index.
   A new START preserves pending MMAP recovery. See [Boot 46 audio](port-handoff/boot46-pcm.md).
   Update `bin/oneios-audio` together with xnuhost. See [audio validation](hardware.md#6-audio).
+- The microphone (`mic_link.rs`, 2026-12-18): with the device readers, before ikernel starts, xnuhost makes
+  `mic-pcm.fifo` and `mic-demand.fifo` (0600) beside `ikernel-root`; ikernel gives them to audiomxd as
+  `/dev/idroid-mic-pcm` and `/dev/idroid-mic-demand`. A request on the demand FIFO starts a second `bin/oneios-audio`
+  capture (5 ms mono periods), written as stereo S16LE with at most two iOS input cycles queued; 200 ms without a
+  request stops it. `ONEIOS_IKERNEL_MIC=0` makes no FIFOs (iOS then has no input);
+  `ONEIOS_IKERNEL_MIC_HEADROOM_DB` (default 18) sets the headroom. The FIFOs are removed at the end of the session.
 - Zero-copy GPU scanout link (`scanout_link.rs`, `runtime/ikernel-gpuhost/PROTOCOL.md`): bound and listening on
   `@oneios-scanout` (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte packets + `SCM_RIGHTS`) before `ikernel-gpuhost` starts.
   With `ikernel-hdr=1`, [native HDR presentation](hdr.md) negotiates AB30 and tests a disposable

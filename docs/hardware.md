@@ -3837,6 +3837,51 @@ with `sent` going up; the guest's `ONEIOS AUDIO: ... N captured; virtio-snd ... 
 stopped: ...` and `virtio-snd: microphone capture ended (the guest stopped it) after N s: N periods to the guest`. If the
 guest still gets 0 periods, the capture line's `reads from the helper` and `no free buffer` counts say which side to fix.
 
+### iKernel: no microphone at all (fix-ikernel-mic, 2026-12-18; host-tested, not booted)
+
+**The fault (every iKernel boot, the S24 Ultra included):** iOS had no input device. The native
+`iDroidAudio.driver` (iDroid `guest/audio/idroid_audio.c`, the same file at the c554e1d0 and ab9709aa pins) opens
+`/dev/idroid-mic-pcm` and `/dev/idroid-mic-demand` once, at its `Initialize`, and publishes its `DigitalMic` input only
+when both open (`mic_available()`). Upstream's C++ kernel maps them onto two FIFOs beside the root
+(`kernel/bsd.cpp` `open_microphone`), which iDroid's Android app makes and feeds (`MicLink.java`). The Rust iKernel
+port had neither the two device nodes nor a host side, so the opens failed, the driver published Speaker and
+Actuator only, and Voice Memos, dictation, Camera video and every recording app found no microphone.
+
+**Fix (one capture path for every runtime):**
+- `runtime/ikernel/src/bsd.rs` `open_microphone`: the port of upstream's. `/dev/idroid-mic-pcm` (read-only) and
+  `/dev/idroid-mic-demand` (read-write) open `mic-pcm.fifo` and `mic-demand.fifo` beside `ikernel-root`, only for
+  `audiomxd` on an iPhone identity, non-blocking, and only when the FIFO is ours, 0600 and has one link.
+- `runtime/xnuhost/src/ikernel_host/mic_link.rs` (started with the device readers, before ikernel): makes the two FIFOs,
+  waits on the demand FIFO with no timer, starts the capture at iOS's first request and stops it 200 ms after the last.
+  It records through the same `onebridges::audio::AudioBackend` as the hosted virtio-snd card: a second
+  `bin/oneios-audio` process of its own (AAudio MMAP exclusive / LOW_LATENCY, VOICE_RECOGNITION first, 5 ms periods),
+  so the speaker's helper never waits on the microphone and the other way round. Each 5 ms period goes into the FIFO
+  at once: mono doubled to stereo S16LE, iDroid's -18 dB headroom (the guest applies its own input gain;
+  `ONEIOS_IKERNEL_MIC_HEADROOM_DB` changes it), a 1 ms fade-in, and 10 ms of silence ahead of a recording's first period.
+- Latency is bounded, not left to grow: the FIFO never holds more than two of iOS's input cycles (measured from the
+  request rate, 10..100 ms). When iOS reads late, the oldest frames are read away first; every write and every read is
+  whole frames, so the stream stays aligned. A late reader costs dropped frames, never delay.
+- On by default; `ONEIOS_IKERNEL_MIC=0` is the rollback (no FIFOs: iOS then has no input, as before).
+
+**Lasting lines:** `ikernel: mic: on: mic-pcm.fifo and mic-demand.fifo in DIR (headroom 18 dB)`,
+`ikernel: mic: iOS started recording: capture asked in N ms`, and at the end of each recording
+`ikernel: mic: recording ended after N s: N frames to iOS, N read away (latency bound N frames, iOS cycle N frames),
+N lost to a full FIFO, N empty helper reads`, beside the helper's own `oneios-audio: microphone: opened and started in
+N ms` and `microphone running: ... N periods sent, 0 lost`.
+
+**Tested (host):** `cargo test -p xnuhost --lib -- ikernel_host::mic_link`: the FIFOs are made private and a regular
+file in their place is refused; mono becomes stereo with the lead, the fade and the headroom; a reader that stops for
+1 s leaves at most the bound queued, frame-aligned, newest last; the bound follows the request rate; and the whole link
+with a fake capture backend in iOS's order (no capture without a request, one start for 30 cycles of 10 ms, a stop
+200 ms after the last request, a second recording on the same helper, the FIFOs removed at the end).
+
+**Phone proof (not booted; stage `bin/ikernel` and `bin/xnuhost`, no guest rebuild):** `ikernel: mic: on: ...` at the
+start; in iOS's log, audiomxd lists the `DigitalMic` device; while Voice Memos records, `ikernel: mic: iOS started
+recording` and the helper's `microphone running: ... 0 lost`, a waveform in Voice Memos and a recording that plays
+back; after it, `recording ended ... iOS cycle N frames` with `read away` small next to `frames to iOS`. If the helper
+gets no sound while system_server is stopped (takeover), its `mic PCM peak` line says so ([U] the record app-op for
+uid 0, section 6 "Missing, unknown").
+
 ### Missing, unknown
 
 - **Confirmed broken in Batch 12 (2026-12-03):** do NOT add `audiomxd` or `mediaplaybackd` to `owner-hide-vmm`

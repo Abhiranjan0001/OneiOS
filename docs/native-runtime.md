@@ -477,6 +477,13 @@ must reuse the root without extracting the image again.
   shared mixer reported 37 underruns, 2,848 frames dropped and `slips +14794/-815`. Host tests verified
   opposite-channel ramps byte for byte through the generated driver code and, separately, through real sockets
   on connect and reconnect. Playback quality remains unverified on the phone.
+  **Microphone (2026-12-18, host-tested, not booted):** the driver's `DigitalMic` input opens
+  `/dev/idroid-mic-pcm` and `/dev/idroid-mic-demand` at its start and is published only when both open. iKernel
+  (`bsd.rs` `open_microphone`) maps them, for `audiomxd` only, onto `mic-pcm.fifo` and `mic-demand.fifo` beside the
+  root. `xnuhost`'s mic link (`ikernel_host/mic_link.rs`) makes the FIFOs before ikernel starts and records through
+  its own `bin/oneios-audio` only while iOS asks: 5 ms periods, stereo S16LE, at most two of iOS's input cycles
+  queued (older frames are dropped first). Before this no iKernel boot had a microphone. `ONEIOS_IKERNEL_MIC=0`
+  turns it off; [docs/hardware.md](hardware.md) section 6, "iKernel: no microphone at all".
   Rebuild with `oneios-tool build ikernel rust guest --guest-parts audio`. While iOS is stopped, stage the
   rebuilt iKernel and install the driver with
   `oneios-tool phone ikernel sync-v54 --audio-driver out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver`.
