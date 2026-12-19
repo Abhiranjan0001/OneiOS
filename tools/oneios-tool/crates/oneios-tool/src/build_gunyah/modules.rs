@@ -43,7 +43,7 @@ strip /out/kapi_check"#;
 /// Cris's settings for the S25: 768 MiB kept for Android, One UI's CMA capped at 2 GiB.
 const HUGEPAGE_SETTINGS: &str = "system_reserve_mb=768\npool_want_with_cma=2048\ncma_reservoir_floor_mb=1536\n";
 
-fn docker() -> Command {
+pub(super) fn docker() -> Command {
     Command::new(std::env::var_os("DOCKER").unwrap_or_else(|| "docker".into()))
 }
 

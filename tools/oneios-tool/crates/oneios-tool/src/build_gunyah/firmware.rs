@@ -120,11 +120,12 @@ pub(crate) fn edk2(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-fn clang_dir() -> Result<String> {
+pub(super) fn clang_dir() -> Result<String> {
     let out = Command::new("sh").args(["-c", "command -v clang"]).output().map_err(|e| format!("sh: {e}"))?;
     let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let usable =
-        |dir: &Path| ["clang", "llvm-lib", "lld-link", "llvm-rc"].into_iter().all(|tool| dir.join(tool).is_file());
+    let usable = |dir: &Path| {
+        ["clang", "llvm-lib", "lld-link", "llvm-rc"].into_iter().all(|tool| oneios_ios::is_executable(&dir.join(tool)))
+    };
     if let Some(dir) = std::env::var_os("CLANG_BIN").map(PathBuf::from) {
         return usable(&dir)
             .then(|| format!("{}/", dir.display()))

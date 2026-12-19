@@ -2311,6 +2311,14 @@ rustup toolchain install 1.85.1 --profile minimal --target aarch64-linux-android
 Release preflight checks these targets before starting any build lanes. It does not install them automatically.
 An APK-only release, an explicit prebuilt Gunyah host, or a release without Gunyah does not require this preflight.
 
+On Arch Linux and derivatives such as CachyOS, the CLI checks the selected Gunyah build tools before starting.
+For a local firmware, host-module, or guest-kit build it lists the missing packages and asks before running
+`sudo pacman -S --needed`. CI and non-interactive shells get the manual command instead; the CLI never installs
+packages without confirmation. A cached or prebuilt Gunyah host skips the host dependencies, but not checks for
+explicitly requested EFI loaders or a native kernel seed. A custom `CLANG_BIN` must already contain the full
+CLANGPDB toolchain. When building host modules, Docker must also be running and accessible to the current user.
+The CLI checks this but does not start the service or grant Docker permissions.
+
 The firmware build parallelizes submodule fetches and BaseTools within its job budget. See [Gunyah build
 logs](gunyah.md#the-build-in-order) if a checkout is slow or interrupted.
 

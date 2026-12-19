@@ -25,6 +25,7 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod adt;
 mod crosvm;
+mod deps;
 mod disk;
 pub(crate) mod firmware;
 mod modules;
@@ -506,6 +507,20 @@ fn build_independent(ctx: &Ctx, names: &[&str]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn ensure_build_dependencies(host: bool, loaders: bool, seed: bool) -> Result<()> {
+    let components: Vec<_> = [
+        host.then_some(Component::Crosvm),
+        host.then_some(Component::Edk2),
+        host.then_some(Component::HostMods),
+        loaders.then_some(Component::Loaders),
+        seed.then_some(Component::KernelSeed),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    deps::ensure(&components)
+}
+
 pub fn run(root: &Path, args: &[String]) -> i32 {
     let mut build = IOS_BUILD.to_owned();
     let (mut images, mut kernel_kc, mut addon) = (None, None, None);
@@ -570,6 +585,10 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
     if build.len() < 5 || !build.chars().all(|c| c.is_ascii_alphanumeric()) {
         eprintln!("build gunyah: --build {build}: not an iOS build");
         return 2;
+    }
+    if let Err(error) = deps::ensure(&chosen) {
+        eprintln!("build gunyah: {error}");
+        return 1;
     }
     let out = env::var_os("ONEIOS_GUNYAH_OUT").map(PathBuf::from).unwrap_or_else(|| root.join("out/gunyah"));
     let ctx = Ctx {

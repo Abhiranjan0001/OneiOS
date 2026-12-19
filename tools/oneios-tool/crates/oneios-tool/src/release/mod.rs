@@ -152,6 +152,7 @@ struct Context {
     sdk: Option<PathBuf>,
     ndk: Option<PathBuf>,
     path: Option<std::ffi::OsString>,
+    gunyah_host_cache_key: Option<String>,
 }
 
 impl Context {
@@ -517,12 +518,9 @@ fn preflight(root: &Path, args: &Args) -> Result<Context> {
     let path = home.map(|home| home.join(".cargo/bin")).filter(|dir| dir.join("rustup").is_file()).and_then(|dir| {
         env::join_paths(std::iter::once(dir).chain(env::split_paths(&env::var_os("PATH").unwrap_or_default()))).ok()
     });
-    if needs_gunyah_build(args) {
-        check_gunyah_rust(path.as_deref())?;
-    }
     let out = root.join("out/release-local").join(&args.version);
     let files = out.join("files");
-    Ok(Context {
+    let mut ctx = Context {
         root: root.to_owned(),
         out,
         files,
@@ -535,7 +533,22 @@ fn preflight(root: &Path, args: &Args) -> Result<Context> {
         sdk,
         ndk,
         path,
-    })
+        gunyah_host_cache_key: None,
+    };
+    let host = needs_gunyah_build(args);
+    if host {
+        ctx.gunyah_host_cache_key = runtime::warm_gunyah_host_key(&ctx);
+    }
+    let build_host = host && ctx.gunyah_host_cache_key.is_none();
+    if build_host {
+        check_gunyah_rust(ctx.path.as_deref())?;
+    }
+    crate::build_gunyah::ensure_build_dependencies(
+        build_host,
+        args.gunyah_loaders || args.gunyah_guest_kit,
+        args.gunyah_guest_kit,
+    )?;
+    Ok(ctx)
 }
 
 #[cfg(unix)]
@@ -744,6 +757,7 @@ mod tests {
             sdk: None,
             ndk: None,
             path: None,
+            gunyah_host_cache_key: None,
         };
         let lane = Lane::new(Arc::new(context), "apk").unwrap();
         let status = lane.run_redacted(

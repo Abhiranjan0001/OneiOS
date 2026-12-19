@@ -236,23 +236,28 @@ fn kernel_inputs(lane: &mut Lane) -> Result<(PathBuf, Vec<PathBuf>), String> {
 }
 
 // Preserve the shell driver's cache keys so existing release caches remain useful.
-fn plugin_key(lane: &mut Lane, inputs: &[&str]) -> String {
+fn plugin_key(ctx: &super::Context, inputs: &[&str]) -> String {
+    let exec = |program: &str, args: &[&str]| {
+        let mut command = ctx.command(program);
+        command.args(args);
+        command
+    };
     let mut data = String::new();
     for p in inputs {
         if let Some(ext) = p.strip_prefix("ext:") {
             let dir = format!("external/{ext}");
-            let sha = raw(lane.exec("git", &["-C", &dir, "rev-parse", "HEAD"]));
-            let dirty = raw(lane.exec("git", &["-C", &dir, "status", "--porcelain"])).lines().count();
+            let sha = raw(exec("git", &["-C", &dir, "rev-parse", "HEAD"]));
+            let dirty = raw(exec("git", &["-C", &dir, "status", "--porcelain"])).lines().count();
             data.push_str(&format!("{ext} {} {dirty}\n", sha.trim_end()));
         } else if p.contains(['/', '.']) {
-            let sha = raw(lane.exec("git", &["rev-parse", &format!("HEAD:{p}")]));
+            let sha = raw(exec("git", &["rev-parse", &format!("HEAD:{p}")]));
             data.push_str(&format!("{p} {}\n", sha.trim_end()));
         } else {
             data.push_str(&format!("{p}\n"));
         }
     }
-    data.push_str(&raw(lane.exec("rustc", &["+1.98.0", "--version"])));
-    if let Some(first) = raw(lane.exec("clang", &["--version"])).lines().next() {
+    data.push_str(&raw(exec("rustc", &["+1.98.0", "--version"])));
+    if let Some(first) = raw(exec("clang", &["--version"])).lines().next() {
         data.push_str(first);
         data.push('\n');
     }
@@ -297,9 +302,19 @@ fn cached(
     dest: &Path,
     build: impl FnOnce(&mut Lane) -> Result<(), String>,
 ) -> Result<(), String> {
-    let key = plugin_key(lane, inputs);
+    let key = plugin_key(&lane.ctx, inputs);
+    cached_with_key(lane, name, &key, dest, build)
+}
+
+fn cached_with_key(
+    lane: &mut Lane,
+    name: &str,
+    key: &str,
+    dest: &Path,
+    build: impl FnOnce(&mut Lane) -> Result<(), String>,
+) -> Result<(), String> {
     let dir = lane.ctx.root.join("out/release-cache").join(name);
-    let entry = dir.join(&key);
+    let entry = dir.join(key);
     if entry.is_dir() {
         lane.phase(&format!("{name}: cached ({key})"));
         clear(dest)?;
@@ -380,17 +395,24 @@ fn allowed_member(name: &str) -> bool {
     matches!(file, "xnu.macho" | "xnu.macho.build.json" | "gpuaddon" | "gpuaddon.cdhashes")
 }
 
+const GUNYAH_HOST_INPUTS: &[&str] = &[
+    "gunyah-host",
+    "runtime/gunyah",
+    "tools/oneios-tool/crates/oneios-tool/src/build_gunyah",
+    "tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs",
+];
+
+pub(super) fn warm_gunyah_host_key(ctx: &super::Context) -> Option<String> {
+    let key = plugin_key(ctx, GUNYAH_HOST_INPUTS);
+    ctx.root.join("out/release-cache/gunyah-host").join(&key).is_dir().then_some(key)
+}
+
 pub(super) fn prepare_gunyah(lane: &mut Lane, args: &Args) -> Result<(), String> {
     let gunyah = lane.ctx.root.join("out/gunyah");
     if args.gunyah_host_dir.is_none() {
         let dir = lane.ctx.out.join("gunyah-host");
-        let inputs = [
-            "gunyah-host",
-            "runtime/gunyah",
-            "tools/oneios-tool/crates/oneios-tool/src/build_gunyah",
-            "tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs",
-        ];
-        cached(lane, "gunyah-host", &inputs, &dir, |l| {
+        let key = lane.ctx.gunyah_host_cache_key.clone().unwrap_or_else(|| plugin_key(&lane.ctx, GUNYAH_HOST_INPUTS));
+        cached_with_key(lane, "gunyah-host", &key, &dir, |l| {
             l.run(l.tool(&["build", "gunyah", "host"]).env("ONEIOS_GUNYAH_OUT", &gunyah))?;
             copy_tree(l, &gunyah.join("host"), &dir)
         })?;

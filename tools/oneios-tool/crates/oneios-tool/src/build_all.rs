@@ -743,6 +743,12 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         eprintln!("build all: --with-gunyah-guest-kit requires --profile 24A446");
         return 2;
     }
+    if options.with_gunyah_guest_kit {
+        if let Err(error) = crate::build_gunyah::ensure_build_dependencies(true, true, true) {
+            eprintln!("build all: {error}");
+            return 1;
+        }
+    }
     let top_level = job::jobs_given().then(job::jobs);
     let jobs = match resolve_jobs(
         options.jobs,
