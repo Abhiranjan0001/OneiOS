@@ -122,7 +122,8 @@ projects' scripts the build runs as they are (UniXNU's `./unixnu` driver and its
   implies them for the arm64e triple (the cc1 line is the same with or without them), an older clang [I] may not;
   `kernel/tests/host.sh` checks that they reach cc1.
 - xnu's makefiles call `/usr/bin/xcrun`, `/usr/bin/plutil`, `/usr/bin/codesign` and `/bin/csh`. The build runs inside
-  bubblewrap with a temporary overlay on `/usr/bin` that has them; nothing on disk changes.
+  bubblewrap with a temporary read-only bind of a symlink tree over `/usr/bin` that has them (no overlayfs needed);
+  nothing on disk changes.
 
 What differs from a build with Apple's clang (recorded in the build record's `host`):
 

@@ -12,6 +12,10 @@ The runtime can now carry a Gunyah guest setup kit: source-built EFI loaders and
 
 - **Upright inner display (issue 396).** A new `panel-rotate` setting turns iKernel's picture in the GPU host's existing direct-window pass when a panel's KMS mode is sideways. The Galaxy Z Fold5 profile defaults to `270` degrees (90 degrees counter-clockwise); the cover screen and portrait panels stay unturned. Host-tested only; the Fold5 default awaits a phone boot A/B. [Details](gpu.md#upright-display-on-a-sideways-panel-galaxy-z-fold5-inner-screen-issue-396)
 
+### Kernel builds
+
+- **Linux shims without overlayfs.** The hosted and Gunyah kernel builds now provide the temporary `/usr/bin` shims through a read-only bubblewrap bind of a symlink tree instead of an overlay mount, so build hosts whose kernel has no overlayfs can compile them.
+
 ### Validation
 
 Host-tested only. The kit build, packaging and preparation flow and the panel-rotate unit tests passed on the host; neither this release nor the on-phone setup was booted on a phone.

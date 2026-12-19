@@ -209,7 +209,7 @@ if [ "$check_only" = 1 ]; then
     if [ -x /usr/bin/xcrun ] && [ -x /usr/bin/plutil ] && [ -x /usr/bin/codesign ] && [ -x /bin/csh ]; then
       echo "build-native-vm: linux-shims: installed in /usr/bin"
     elif command -v bwrap >/dev/null 2>&1; then
-      echo "build-native-vm: linux-shims: bubblewrap (bwrap) available for temporary /usr/bin overlay"
+      echo "build-native-vm: linux-shims: bubblewrap (bwrap) available for temporary /usr/bin shims"
     else
       echo "build-native-vm: linux-shims: warning: neither /usr/bin/{xcrun,plutil,codesign,csh} nor bwrap found (install bubblewrap before building)"
     fi

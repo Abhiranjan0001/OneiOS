@@ -317,23 +317,41 @@ impl Driver<'_> {
         command
     }
 
-    fn wrapped_build(&self, toolchain: &Path, arguments: &[OsString]) -> Command {
+    fn wrapped_build(&self, toolchain: &Path, arguments: &[OsString]) -> Result<Command> {
         if cfg!(target_os = "macos")
             || (executable(Path::new("/usr/bin/xcrun"))
                 && executable(Path::new("/usr/bin/plutil"))
                 && executable(Path::new("/usr/bin/codesign"))
                 && executable(Path::new("/bin/csh")))
         {
-            return self.command(arguments);
+            return Ok(self.command(arguments));
         }
-        let mut command = Command::new("bwrap");
-        command.args(["--dev-bind", "/", "/", "--overlay-src", "/usr/bin", "--tmp-overlay", "/usr/bin"]);
+        // No overlayfs needed (some host kernels lack it): bind the original /usr/bin at `real`, then bind a symlink
+        // tree at /usr/bin whose links resolve through `real` and that carries the shims missing from the host.
+        let base = self.out.join("bwrap-usrbin");
+        let real = base.join("real");
+        let fake = base.join("fake");
+        for dir in [&real, &fake] {
+            if dir.exists() {
+                std::fs::remove_dir_all(dir).with_context(|| dir.display().to_string())?;
+            }
+            std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+        }
+        for entry in std::fs::read_dir("/usr/bin").context("read /usr/bin")? {
+            let name = entry.context("read /usr/bin entry")?.file_name();
+            std::os::unix::fs::symlink(real.join(&name), fake.join(&name))
+                .with_context(|| format!("/usr/bin/{}", name.to_string_lossy()))?;
+        }
         for shim in ["xcrun", "plutil", "codesign", "csh"] {
-            let target = Path::new("/usr/bin").join(shim);
-            if !target.exists() {
-                command.arg("--ro-bind").arg(toolchain.join("unixnu/usrbin").join(shim)).arg(target);
+            if !Path::new("/usr/bin").join(shim).exists() {
+                let source = toolchain.join("unixnu/usrbin").join(shim);
+                std::os::unix::fs::symlink(&source, fake.join(shim)).with_context(|| source.display().to_string())?;
             }
         }
+        let mut command = Command::new("bwrap");
+        command.arg("--dev-bind").arg("/").arg("/");
+        command.arg("--ro-bind").arg("/usr/bin").arg(&real);
+        command.arg("--ro-bind").arg(&fake).arg("/usr/bin");
         command.arg("--").arg("python3").arg("./unixnu").args(arguments);
         command
             .arg("-D")
@@ -342,7 +360,7 @@ impl Driver<'_> {
             .arg(self.out)
             .current_dir(self.unixnu)
             .envs(self.environment.iter().cloned());
-        command
+        Ok(command)
     }
 }
 
@@ -451,7 +469,7 @@ fn build(config: &Config<'_>) -> Result<PathBuf> {
         OsString::from("-j"),
         OsString::from(config.jobs.to_string()),
     ];
-    if let Err(error) = run_command(&mut driver.wrapped_build(&toolchain, &build_args), "UniXNU hosted kernel build") {
+    if let Err(error) = run_command(&mut driver.wrapped_build(&toolchain, &build_args)?, "UniXNU hosted kernel build") {
         eprintln!("build-hosted: FAILED. Logs: {}/logs", work.display());
         if let Ok(log) = std::fs::read_to_string(work.join("logs/kernel.log")) {
             for line in log
