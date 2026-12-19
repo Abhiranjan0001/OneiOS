@@ -5346,12 +5346,17 @@ mod tests {
         w_frm.s64(cc(b",frm"), 101);
         w_frm.para(cc(b",sbf"), cc(b"=sbf"), &sbuf.buf);
         send_guest_msg(handle, send_addr, &w_frm.into_bytes(), &[]);
-        let r_frm = dequeue_guest(queue_addr);
+        // The worker can request a buffer as soon as the host processes FEED,
+        // independently of when the request handler queues the frame reply.
+        let mut r_frm = dequeue_guest(queue_addr);
+        let mut dbuf = dequeue_guest(queue_addr);
+        if parse_vt_header(&r_frm).unwrap().msg_type == cc(b"Dbuf") {
+            std::mem::swap(&mut r_frm, &mut dbuf);
+        }
         assert_eq!(parse_vt_header(&r_frm).unwrap().msg_type, cc(b"dfrm"));
         assert_eq!(param_s32(&r_frm, cc(b",err")), Some(0));
 
         // Worker asks `Dbuf` -> guest replies with IOSurface 9001 -> worker copies NV12 & sends `Demt`.
-        let dbuf = dequeue_guest(queue_addr);
         let h_dbuf = parse_vt_header(&dbuf).unwrap();
         assert_eq!(h_dbuf.msg_type, cc(b"Dbuf"));
         let mut r_dbuf = VtWriter::new(cc(b"Dbuf"), FLAG_GUEST_REPLY, &uuid, h_dbuf.request);
