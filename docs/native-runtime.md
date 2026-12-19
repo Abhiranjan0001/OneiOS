@@ -559,6 +559,16 @@ Host-tested only, not booted. Proof lines: `panel link on` without a restart on 
 `ikernel: backboardd pid N hangs before it opened the HID services` with the guest stacks, then
 `ikernel: backboardd restart: swaps ready` (`no swap` when the second one hangs too).
 
+### An app that iOS's watchdog ends
+
+FrontBoard and RunningBoard end an app with code `0x8badf00d` when its main thread does not answer in time. iKernel
+now logs the watchdog's own reason and the stack of that main thread before the kill, in every session. A report
+then shows where the app hung without iOS's log. It asks the one thread with `kDumpSignal` and waits for its lines for
+at most 200 ms. Other kills are unchanged. The addresses are those of the shared cache without a slide.
+
+Host-tested only, not booted. Proof lines: `ikernel: pid N (PATH) hangs, iOS's watchdog ends it: REASON`, then
+`ikernel: thread N (PATH pid N): in a call pc ...` and its `frame` lines.
+
 ### Call services and BackBoard startup
 
 On S24 Ultra Boot 36 (24B156), the first BackBoard process exited with host signal 6

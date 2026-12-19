@@ -186,6 +186,7 @@ struct Table {
     lock: shm::Lock,
     display_starts: [DisplayStart; DISPLAY_CLIENTS.len()],
     backboard_input: AtomicU32, // 1 once backboardd opened a HID service
+    stack_logs: AtomicU32,      // bumped when a thread asked for its stack has logged it
     events: AtomicU32,          // bumped on every exec, fork and exit (EVFILT_PROC)
     slots: [*mut c_void; 8],    // shared kernel objects other modules keep (by name below)
     next_pid: i32,
@@ -3128,9 +3129,50 @@ fn send_kill(pid: i32, snapshot: Option<libc::pid_t>, mut request: KillRequest) 
     Ok(())
 }
 
-pub fn terminate_with_payload(pid: i32, namespace: u32, code: u64, flags: u64) -> Sys {
+/// FrontBoard's and RunningBoard's exit code for an app that did not answer in time.
+const WATCHDOG_CODE: u64 = 0x8bad_f00d;
+/// How long a watchdog's kill waits for the hung main thread to log its stack.
+const STACK_LOG_WAIT_NS: i64 = 200_000_000;
+
+/// The signal handler logged the stack of the thread that was asked.
+pub(crate) fn stack_logged() {
+    let t = table_ptr();
+    if !t.is_null() {
+        // SAFETY: the table stays mapped and is shared across fork.
+        unsafe { shm::wake_all(&(*t).stack_logs) };
+    }
+}
+
+/// iOS's watchdog ends a process because its main thread hangs: log where that thread is, while it still exists.
+/// Only the main thread is asked (tgkill), so this costs one stack and one bounded wait.
+fn log_hung_main_thread(pid: i32, reason: &CStr) {
+    let t = table_ptr();
+    // SAFETY: the lock guards the slot. A live child keeps its host pid until it is reaped under the same lock.
+    let before = unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if p.is_null() || (*p).exited || (*p).host_pid <= 0 || p == self_ptr() {
+            return;
+        }
+        let path = (*p).path;
+        logf!("ikernel: pid %d (%s) hangs, iOS's watchdog ends it: %s", pid, path.as_ptr(), reason.as_ptr());
+        let before = (*t).stack_logs.load(Ordering::Acquire);
+        let host = (*p).host_pid;
+        if libc::syscall(libc::SYS_tgkill, host, host, crate::signals::kDumpSignal) != 0 {
+            return;
+        }
+        before
+    };
+    // SAFETY: as above, without the lock.
+    unsafe { shm::wait(&(*t).stack_logs, before, STACK_LOG_WAIT_NS, None) };
+}
+
+pub fn terminate_with_payload(pid: i32, namespace: u32, code: u64, flags: u64, reason: &CStr) -> Sys {
     if pid <= 0 {
         return Sys::fail(d::EINVAL_);
+    }
+    if code == WATCHDOG_CODE {
+        log_hung_main_thread(pid, reason);
     }
     // XNU build_userspace_exit_reason: filter user flags, clear ABORT for a
     // different target, set FROM_USERSPACE and default to GENERATE_CRASH_REPORT.
@@ -3746,8 +3788,8 @@ mod tests {
         let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
         let mut status = 0i32;
         let code = 0x123456788badf00du64;
-        assert_eq!(terminate_with_payload(0, 15, code, 0), Sys::fail(d::EINVAL_));
-        assert_eq!(terminate_with_payload(-2, 15, code, 0), Sys::fail(d::EINVAL_));
+        assert_eq!(terminate_with_payload(0, 15, code, 0, c""), Sys::fail(d::EINVAL_));
+        assert_eq!(terminate_with_payload(-2, 15, code, 0, c""), Sys::fail(d::EINVAL_));
         assert_eq!(child_exit_reason(42), Err(d::EACCES_));
         // SAFETY: isolated fixture, fresh table. Use a guest-range mapping
         // without MAP_FIXED so an occupied address is never overwritten.
@@ -3829,6 +3871,52 @@ mod tests {
         }
         // SAFETY: release the mapping acquired above.
         unsafe { libc::munmap(buf, 4096) };
+    }
+
+    #[test]
+    fn a_watchdog_kill_asks_the_hung_main_thread_before_it_ends_it() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(42);
+        // A stand-in for the hung app: it says that it was asked, and stays alive.
+        let mut child = Command::new("sh")
+            .args(["-c", "trap 'echo asked' PWR; echo up; while :; do read x; done"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(out.next().unwrap().unwrap(), "up");
+        // SAFETY: this test owns a fresh process table.
+        unsafe {
+            let p = addr_of_mut!((*table_ptr()).procs[1]);
+            ptr::write_bytes(p, 0, 1);
+            (*p).used = true;
+            (*p).pid = 133;
+            (*p).ppid = 42;
+            (*p).task_gone = true;
+            (*p).host_pid = child.id() as i32;
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(terminate_with_payload(133, 10, WATCHDOG_CODE, 0, c"scene-update"), Sys::ok(0));
+        // No handler answered here, so the wait ran out and the kill went ahead.
+        assert!(started.elapsed() >= std::time::Duration::from_nanos(STACK_LOG_WAIT_NS as u64));
+        assert_eq!(out.next().unwrap().unwrap(), "asked");
+        // SAFETY: wait for this test's child, leaving it for the guest reaper.
+        unsafe {
+            let mut si = core::mem::zeroed();
+            assert_eq!(libc::waitid(libc::P_PID, child.id(), &mut si, libc::WEXITED | libc::WNOWAIT), 0);
+        }
+        assert!(!poll_children());
+        assert_eq!(child_exit_reason(133).map(|r| (r.namespace, r.code)), Ok((10, WATCHDOG_CODE)));
+        let before = unsafe { (*table_ptr()).stack_logs.load(Ordering::SeqCst) };
+        stack_logged();
+        // SAFETY: as above.
+        assert_ne!(unsafe { (*table_ptr()).stack_logs.load(Ordering::SeqCst) }, before);
+        child.wait().unwrap();
     }
 
     #[test]

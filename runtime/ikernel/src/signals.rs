@@ -1605,6 +1605,7 @@ fn dump_guest_threads(si: *mut libc::siginfo_t, uc: *mut ucontext_t) {
         );
         log_guest_frames(m.regs[29]);
     }
+    proc::stack_logged();
     set_errno(saved);
 }
 

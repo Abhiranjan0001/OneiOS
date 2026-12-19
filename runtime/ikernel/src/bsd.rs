@@ -2908,7 +2908,8 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_kdebug_trace64 | B_kdebug_trace | B_kdebug_trace_string => Sys::ok(0),
         B_kdebug_typefilter => Sys::fail(d::EINVAL_),
         B_terminate_with_payload if a[0] as i32 != proc::self_pid() => {
-            proc::terminate_with_payload(a[0] as i32, a[1] as u32, a[2], a[6])
+            let reason = if a[5] != 0 { unsafe { gstr(a[5]) } } else { c"" };
+            proc::terminate_with_payload(a[0] as i32, a[1] as u32, a[2], a[6], reason)
         }
         B_terminate_with_payload | B_abort_with_payload => unsafe {
             // abort_with_payload(reason_namespace, reason_code, payload, size, reason_string, flags)
