@@ -212,6 +212,10 @@ GPU host's log lines for the link start with `the scanout:`; once a second while
 
 `ikernel-gpuhost --check-native-adreno-submit FILE` validates the raw
 NativeAdreno ABI v2 Method 21 request body against the pinned Adreno740
-header. Supply the body without the IOKit envelope. The command checks the
-header, counts and record lengths without opening a GPU device. Buffer
-ownership, mappings, fences and submission still require a host backend.
+header (`0bd6c5e4528833401bd635224862c3f111587866`). Supply the body without
+the IOKit envelope. The command checks the header, counts and record lengths
+without opening a GPU device. `gpuhost::native_adreno` also provides full
+decoders (`decode_submit` for Method 5 / scoped imports and
+`decode_manifest_flex` for Method 21 IBs, accesses, and `cpu_tag` flags) plus
+compile-time size checks for the ABI v2 control structs. Buffer ownership,
+mappings, fences and submission still require a host KGSL backend.
