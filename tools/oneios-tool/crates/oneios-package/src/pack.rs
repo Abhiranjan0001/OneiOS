@@ -66,6 +66,9 @@ const APPLE_NAMES: [&str; 19] = [
 ];
 /// Optional opt-in Gunyah/crosvm runner binary (emitted as "gunyah_runner" in runtime.json only when staged).
 pub const GUNYAH_RUNNER: &str = "bin/oneios-gunyah";
+/// The guest kit's native kernel template (`build gunyah kernel-seed`), beside the session kernels.
+const GUNYAH_SEED: &str = "lib/gunyah/kernel-seed/xnu.macho";
+const GUNYAH_SEED_PROFILE: &str = "ios-27.0.1-24A446";
 /// Thin (both widths, both byte orders) and fat (both widths, both byte orders).
 const MACHO_MAGICS: [[u8; 4]; 8] = [
     [0xcf, 0xfa, 0xed, 0xfe],
@@ -774,6 +777,18 @@ fn kb_entries(stage: &Path) -> Result<Value> {
     Ok(out)
 }
 
+/// The Gunyah guest kit's native kernel template. The phone prelinks it into its own guest, and no session boots it
+/// from the package, so it is never runtime.json's "kernel". `own_kernel` has already checked its provenance.
+fn gunyah_seed(record: &Value) -> Result<()> {
+    if record.get("profile").and_then(Value::as_str) != Some(GUNYAH_SEED_PROFILE) {
+        return refused(format!("{GUNYAH_SEED}: the Gunyah seed must be a {GUNYAH_SEED_PROFILE} kernel"));
+    }
+    match record.get("config") {
+        Some(config @ Value::Dict(_)) if config.get("XNU_HOSTED").and_then(Value::as_str) != Some("y") => Ok(()),
+        _ => refused(format!("{GUNYAH_SEED}: the Gunyah seed must be a native kernel, not a hosted one")),
+    }
+}
+
 /// What the check found: the kernel's build record (with "path" set to the kernel's), and runtime.json's "metal"
 /// and "camera" (lib/guest/; null without them).
 struct Checked {
@@ -816,6 +831,10 @@ fn checked(stage: &Path) -> Result<Checked> {
             Some("Mach-O") => {
                 let mut record = own_kernel(&path, &relative)?;
                 record.set("path", relative.as_str());
+                if relative == GUNYAH_SEED {
+                    gunyah_seed(&record)?;
+                    continue;
+                }
                 // kernel/<build>/xnu.macho: another iOS build's kernel, the build its record's profile names
                 if let Some(build) = relative
                     .strip_prefix("kernel/")

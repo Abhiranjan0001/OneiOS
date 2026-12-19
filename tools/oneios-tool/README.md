@@ -214,7 +214,12 @@ source archive, with a separate extraction for each target. Supply a local archi
 `out/unicorn-src`. iOS patches `DIR/unicorn-2.1.4` and macOS uses `DIR/macos/unicorn-2.1.4` unchanged.
 See [the SAPD build](../../docs/sapd.md#the-build) for the complete kit.
 
-## build gunyah: the Galaxy S25 Gunyah runtime's host side (2026-12-18)
+## build gunyah: Galaxy S25 host runtime and guest setup
+
+`oneios-tool build gunyah guest-kit` builds the reusable EFI loaders and native kernel seed. To include them
+through the complete builder, use `oneios-tool build all --profile 24A446 --with-gunyah-guest-kit`.
+On the phone, `oneios-tool build gunyah prepare --runtime /data/local/tmp/oneios/runtime` verifies the kit,
+downloads the pinned IPSW members, and assembles and stages a fresh guest. [Gunyah setup](../../docs/gunyah.md#on-phone-setup-with-the-guest-kit)
 
 `oneios-tool build gunyah [--build BUILD] [--images DIR] [--kernel-kc FILE] [--addon FILE] [--serial SERIAL]
 [--data-gb N] [--force] COMPONENT...` builds what the Gunyah runtime needs beside the runtime package. It is Cris's

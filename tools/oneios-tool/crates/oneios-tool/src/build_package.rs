@@ -987,8 +987,36 @@ pub(crate) const GUNYAH_HOST_FILES: [&str; 5] = [
     "mods/udmabuf-gki-6.6.ko",
 ];
 
+/// GUNYAH_LOADERS_DIR is an explicit, separately built EFI bundle. Never
+/// recurse into it or accept disk payloads named by an input manifest.
+fn gunyah_loaders(root: &Path, source: &Path, dest: &Path) -> Result<()> {
+    use crate::build_gunyah::firmware::{loader_manifest, LOADER_FILES};
+
+    let record = source.join("manifest.json");
+    let meta = record.symlink_metadata().map_err(|e| Failure::new(format!("{}: {e}", record.display())))?;
+    if !meta.is_file() || meta.len() > 65536 {
+        return Err(Failure::refused("invalid Gunyah loader manifest"));
+    }
+    let manifest = read_json(&record)?;
+    if manifest != loader_manifest(root, source).map_err(Failure::refused)? {
+        return Err(Failure::refused("Gunyah loader sources or hashes changed: run oneios-tool build gunyah loaders"));
+    }
+    for name in LOADER_FILES {
+        copy_file(&source.join(name), &dest.join(name))?;
+        mode(&dest.join(name), 0o644)?;
+    }
+    if manifest != loader_manifest(root, dest).map_err(Failure::refused)? {
+        return Err(Failure::refused("Gunyah loader bundle changed during staging"));
+    }
+    fs::write(dest.join("manifest.json"), format!("{manifest:#}\n"))?;
+    mode(&dest.join("manifest.json"), 0o644)
+}
+
 fn gunyah_lib(root: &Path, stage: &Path, with_gunyah: bool) -> Result<()> {
     if !with_gunyah {
+        if setting("GUNYAH_LOADERS_DIR").is_some() || setting("GUNYAH_KERNEL_SEED_DIR").is_some() {
+            return fail("Gunyah guest kit inputs require --with-gunyah");
+        }
         return Ok(());
     }
     job::step("Gunyah host files");
@@ -1014,6 +1042,32 @@ fn gunyah_lib(root: &Path, stage: &Path, with_gunyah: bool) -> Result<()> {
         copy_tree(&hugepage, &lib.join("ksu/gh-hugepage-reserve"))?;
     }
     copy_file(&root.join("runtime/gunyah/LICENSE.Apache-2.0"), &lib.join("LICENSE.Apache-2.0"))?;
+    if let Some(source) = path_setting("GUNYAH_LOADERS_DIR") {
+        job::step("Gunyah EFI loaders and configuration");
+        gunyah_loaders(root, &source, &lib.join("loaders"))?;
+    }
+    if let Some(source) = path_setting("GUNYAH_KERNEL_SEED_DIR") {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use crate::build_gunyah::seed;
+            if !lib.join("loaders/manifest.json").is_file() {
+                return fail("GUNYAH_KERNEL_SEED_DIR also requires GUNYAH_LOADERS_DIR");
+            }
+            job::step("Gunyah native kernel seed");
+            let destination = lib.join("kernel-seed");
+            let files = seed::verify(&source).map_err(Failure::refused)?;
+            for name in files {
+                copy_file(&source.join(&name), &destination.join(&name))?;
+                mode(&destination.join(&name), 0o644)?;
+            }
+            seed::verify(&destination).map_err(Failure::refused)?;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = source;
+            return fail("packaging a Gunyah kernel seed requires Linux");
+        }
+    }
     Ok(())
 }
 
@@ -1022,6 +1076,9 @@ fn validate_gunyah(stage: &Path, with_gunyah: bool) -> Result<()> {
         return fail(
             "--with-gunyah requires bin/oneios-gunyah to be staged (missing runtime/gunyah/Cargo.toml or GUNYAH_BIN)",
         );
+    }
+    if with_gunyah && stage.join("lib/gunyah/kernel-seed/manifest.json").is_file() {
+        crate::build_gunyah::firmware::guest_addon(stage).map_err(Failure::refused)?;
     }
     Ok(())
 }

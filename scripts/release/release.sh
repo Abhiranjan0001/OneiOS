@@ -2,7 +2,7 @@
 # Build, check and publish a OneiOS release from this machine, without waiting for GitHub Actions: the runtime
 # package, the phone's oneios-tool and the OneOS APK, the same files and checks as .github/workflows/release.yml.
 #   scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal]
-#            [--metal-amd-dir DIR | --no-metal-amd] [--gunyah-host-dir DIR | --no-gunyah] [--no-kit]
+#            [--metal-amd-dir DIR | --no-metal-amd] [--gunyah-host-dir DIR | --no-gunyah] [--gunyah-loaders | --gunyah-guest-kit] [--no-kit]
 #   scripts/bg.sh release scripts/release/release.sh 0.1.14     (it takes 10-20 minutes: run it in tmux)
 # VERSION is N.N.N or N.N.N-suffix; the release is the tag vVERSION, made at HEAD (which must be on origin/main).
 # Enabled lanes run in parallel, each with its log in out/release-local/VERSION/logs/.
@@ -64,7 +64,9 @@
 # plug-ins are), then `build package --with-gunyah` (bin/oneios-gunyah and lib/gunyah). That build needs the NDK, Rust
 # 1.85.1 with aarch64-linux-android and aarch64-unknown-none-softfloat, meson, libclang, gcc-aarch64-linux-gnu, nasm,
 # iasl, uuid-dev and Docker. --gunyah-host-dir DIR takes host files built before (out/gunyah/host); --no-gunyah leaves
-# the Gunyah runtime out of the package.
+# the Gunyah runtime out of the package. --gunyah-loaders also builds and checks the distributable EFI loaders
+# and configuration. --gunyah-guest-kit adds a source-built native kernel seed so OneOS can prepare
+# the guest on the phone. Both options need the complete LLVM EFI toolchain. Guest disks stay local.
 # The debug key: secrets/oneios-debug.keystore (git-ignored; store and key password "android", alias
 # androiddebugkey), the same key as the secret ONEIOS_DEBUG_KEYSTORE_B64 of akshaynexus/OneiOS and akshaynexus/OneOS,
 # so an APK from here and one from CI install over each other (docs/releases.md, "The debug key").
@@ -81,7 +83,8 @@ KEYSTORE=$ROOT/secrets/oneios-debug.keystore
 die() { echo "release: $*" >&2; exit 1; }
 
 VERSION= PUBLISH=1 RUNTIME=1 APK=1 TESTS=1 KIT=1 METAL=build METAL_RT=rt METAL_FROM= METAL_MORE_FROM= METAL_AMD=build METAL_AMD_FROM=
-GUNYAH=build GUNYAH_FROM=
+GUNYAH=build GUNYAH_FROM= GUNYAH_LOADERS=0 GUNYAH_GUEST_KIT=0
+unset GUNYAH_LOADERS_DIR GUNYAH_KERNEL_SEED_DIR
 # The iOS builds the Metal plug-in is built for: the default first (lib/guest/), then each other (lib/guest/<build>/;
 # userland/metal/hooks/<device>-<build>.json).
 METAL_TARGETS=("iPhone18,2 24B156" "iPhone18,2 24A446")
@@ -100,6 +103,8 @@ for a in "$@"; do
   --metal-amd-dir) want_amd=1 ;;
   --no-metal-amd) METAL_AMD=none ;;
   --gunyah-host-dir) want_gunyah=1 ;;
+  --gunyah-loaders) GUNYAH_LOADERS=1 ;;
+  --gunyah-guest-kit) GUNYAH_LOADERS=1; GUNYAH_GUEST_KIT=1 ;;
   --no-gunyah) GUNYAH=none ;;
   --build-only) PUBLISH=0 ;;
   --runtime-only) APK=0 ;;
@@ -113,6 +118,9 @@ done
 [ "$want_dir" = 0 ] || die "--metal-dir and --metal-more-dir need a folder"
 [ "$want_amd" = 0 ] || die "--metal-amd-dir needs a folder"
 [ "$want_gunyah" = 0 ] || die "--gunyah-host-dir needs a folder"
+if [ "$GUNYAH_LOADERS" = 1 ]; then
+  [ "$RUNTIME" = 1 ] && [ "$GUNYAH" != none ] || die "--gunyah-loaders requires a runtime with Gunyah"
+fi
 [ -z "$METAL_MORE_FROM" ] || [ "$METAL" = dir ] || die "--metal-more-dir goes with --metal-dir"
 more=""
 for a in $METAL_MORE_FROM; do
@@ -136,7 +144,7 @@ if [ "$METAL" = dir ]; then
   [ -f "$METAL_FROM/NativeAdrenoMetal.bundle/NativeAdrenoMetal" ] || die "--metal-dir $METAL_FROM holds no NativeAdrenoMetal.bundle"
 fi
 [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.]*)?$ ]] \
-  || die "usage: scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal] [--metal-amd-dir DIR | --no-metal-amd] [--gunyah-host-dir DIR | --no-gunyah] [--no-kit]"
+  || die "usage: scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal] [--metal-amd-dir DIR | --no-metal-amd] [--gunyah-host-dir DIR | --no-gunyah] [--gunyah-loaders | --gunyah-guest-kit] [--no-kit]"
 [ "$RUNTIME$APK" != 00 ] || die "--runtime-only and --apk-only together build nothing"
 [ "$RUNTIME" != 0 ] || echo "auth add-on: SKIPPED runtime shims and kernel patches (--apk-only explicitly selected)"
 # Refuse silent downgrades from metal2vulkan-rt back to legacy 624bab3 (default since v0.1.38; v0.1.37 downgraded by mistake).
@@ -362,6 +370,15 @@ lane_runtime() {
     dir) guest+=(GUNYAH_HOST_DIR="$GUNYAH_FROM"); gunyah=(--with-gunyah) ;;
     none) echo "--no-gunyah: no Gunyah runtime in this package" ;;
   esac
+  if [ "$GUNYAH_LOADERS" = 1 ]; then
+    local loader_target=loaders
+    if [ "$GUNYAH_GUEST_KIT" = 1 ]; then loader_target=guest-kit; fi
+    ONEIOS_GUNYAH_OUT="$ROOT/out/gunyah" "$ONEIOS_TOOL" build gunyah "$loader_target" || return 1
+    guest+=(GUNYAH_LOADERS_DIR="$ROOT/out/gunyah/loaders")
+    if [ "$GUNYAH_GUEST_KIT" = 1 ]; then
+      guest+=(GUNYAH_KERNEL_SEED_DIR="$ROOT/out/gunyah/kernel-seed")
+    fi
+  fi
   env ${guest[@]+"${guest[@]}"} METAL_MORE_DIRS="$more_metal" KERNEL_MORE_DIRS="$more_kernels" OUT_DIR="$OUT/files" KERNEL_DIR="$KERNEL_DIR" "$ONEIOS_TOOL" build package --with-ikernel ${gunyah[@]+"${gunyah[@]}"} "$VERSION"
   local a=$OUT/files/oneios-runtime-$VERSION-arm64.tar.zst d=$OUT/runtime-unpacked b
   rm -rf "$d"; mkdir -p "$d"; zstd -dc "$a" | tar -x -C "$d"
@@ -380,6 +397,16 @@ lane_runtime() {
     done
     [ "$("$ONEIOS_TOOL" json get "$d/runtime.json" gunyah_runner)" = bin/oneios-gunyah ] ||
       { echo "runtime.json names no Gunyah runner" >&2; return 1; }
+    if [ "$GUNYAH_LOADERS" = 1 ]; then
+      for b in UniXNU.efi DarwinBoot.efi unixnu.toml LICENSES.txt manifest.json; do
+        cmp "$ROOT/out/gunyah/loaders/$b" "$d/lib/gunyah/loaders/$b" ||
+          { echo "missing or changed Gunyah loader member: $b" >&2; return 1; }
+      done
+    fi
+    if [ "$GUNYAH_GUEST_KIT" = 1 ]; then
+      cmp "$ROOT/out/gunyah/kernel-seed/manifest.json" "$d/lib/gunyah/kernel-seed/manifest.json" ||
+        { echo "missing or changed Gunyah kernel seed manifest" >&2; return 1; }
+    fi
   fi
   runtime/package/elf-check.sh "$d"
   zstd -dc "$a" | tar -t > "$OUT/members.txt"

@@ -2746,6 +2746,9 @@ launchd job that exits, crashes or is disabled (launchd writes those to logd, no
 backboardd and SpringBoard are spawned and when they exit; today the summary finds them by the first guest line
 that names them, and `oneios-tool ioslog` reads the job states from the Data store after the session.
 
+The Gunyah switch verifies the staged runtime and checks its separate guest folder before stopping
+One UI. A hosted image is unnecessary for this engine. See [Gunyah setup](gunyah.md#on-phone-setup-with-the-guest-kit).
+
 ### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`)
 
 On the Galaxy S26 Ultra, the native control link accepts an optional string `request_id` in

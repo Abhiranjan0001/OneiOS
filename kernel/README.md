@@ -1,5 +1,10 @@
 # kernel/: the OneiOS XNU
 
+The optional Galaxy S25 Gunyah guest kit uses `oneios-tool build gunyah kernel-seed`. It builds the native
+24A446 kernel with the pinned storage submodules, requires a distributable kernel build record, and stages
+the matching native prelink inputs. The phone assembles the final guest collection. See the
+[Gunyah setup guide](../docs/gunyah.md#on-phone-setup-with-the-guest-kit).
+
 Owner: release-kernel. The XNU that xnuhost runs: **xnu-12377.121.6, arm64e with PAC, 4 KiB pages, iOS 27.0.1 /
 iPhone18,2 profile**, built from Apple's open source with UniXNU's and Droid-VM's patches.
 

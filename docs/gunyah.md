@@ -167,7 +167,7 @@ disk is refused to protect guest data. Section 9 describes the Galaxy S25 build 
 
 On a base Galaxy S25, OneOS automatically selects Gunyah once those files are ready. Until then, it uses the
 configured engine. An explicit Gunyah selection shows the missing file and staging command. Installing the runtime
-tarball supplies the host components. To use Gunyah, build and stage its guest files separately.
+tarball supplies the host components. A runtime with the guest setup kit can prepare its Gunyah guest on the phone.
 
 Prelink the resulting `xnu.macho` into a native VM `kernel.kc` before building the image set (see [building.md](building.md)
 section 3 and [kernel/prelink/README.md](../kernel/prelink/README.md)).
@@ -360,6 +360,23 @@ pinned Android DDK container, so the host needs Docker for `host-mods` and `huge
 (`ANDROID_NDK_HOME`), Rust 1.85.1 (`rustup toolchain install 1.85.1`), meson and libclang. The firmware needs edk2's
 usual tools (gcc-aarch64-linux-gnu, nasm, iasl, uuid-dev) and Clang. The disk needs dosfstools and mtools.
 
+### On-phone setup with the guest kit
+
+On Linux, `oneios-tool build gunyah guest-kit` builds the EFI loaders, a virtual hardware template and a
+source-built native kernel seed for iOS 27.0.1 (24A446). A release build includes the kit with
+`scripts/release/release.sh VERSION --skip-tests --gunyah-guest-kit`. The package checks the seed build record
+and file hashes. The kit carries no finished boot disk or files extracted from Apple firmware.
+
+With a matching OneOS app and staged runtime, choose **Prepare Gunyah guest**. This runs
+`oneios-tool build gunyah prepare --runtime /data/local/tmp/oneios/runtime` on the phone. The tool
+fetches and verifies the pinned IPSW members, builds the guest images, signs their verified-root policies
+with a local owner key, prelinks the native kernel, and assembles the EFI disk. It publishes the complete
+stage at `/data/local/tmp/oneos-ios` only after assembly succeeds. The private sibling preparation directory
+holds resumable downloads. Setup refuses a populated stage and preserves any existing data disk.
+Switching to iOS is a separate action.
+
+The on-phone setup flow is experimental. Use the manual flow below for runtime packages without the kit.
+
 ### The build, in order
 
 ```sh
@@ -404,8 +421,8 @@ edk2's tools and the DDK container). A main build caches its output by the input
 `.github/scripts/check-release-runtime.sh` refuses a package without `bin/oneios-gunyah` and `lib/gunyah`. The release
 script does the same and keeps the host files in `out/release-cache` (`--gunyah-host-dir DIR` takes a folder built
 before, `--no-gunyah` leaves the Gunyah runtime out). `.github/workflows/gunyah.yml` still tests the Rust parts, the
-switch preflight and the kernel overlay on each Gunyah change. The kernel compile and the boot disk stay manual,
-because they need Apple files.
+switch preflight and the kernel overlay on each Gunyah change. Runtime packages without the guest kit
+use the manual build. When the kit is present, the phone assembles the final boot disk from its local inputs.
 
 ### Not yet done
 

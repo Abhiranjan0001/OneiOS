@@ -1,5 +1,17 @@
 # Releases
 
+## v0.1.97
+
+**Update both the OneOS APK and the OneiOS 0.1.97 runtime.** With both in place, OneOS can prepare the separate Gunyah guest on the phone.
+
+### Gunyah guest setup kit
+
+The runtime can now carry a Gunyah guest setup kit: source-built EFI loaders and a native XNU seed for iOS 27.0.1 (24A446). It contains no finished boot disk and nothing extracted from Apple firmware. The optional `--gunyah-guest-kit` release lane builds it, and the package checks the seed build record and file hashes before publication. With a matching OneOS app, **Prepare Gunyah guest** runs `oneios-tool build gunyah prepare` on the phone, which fetches and verifies the pinned IPSW members, builds and signs the guest images, prelinks the native kernel and publishes the stage under `/data/local/tmp/oneos-ios` only after assembly succeeds. [Setup and validation](gunyah.md#on-phone-setup-with-the-guest-kit)
+
+### Validation
+
+Host-tested only. The kit build, packaging and preparation flow passed host tests; neither this release nor the on-phone setup was booted on a phone.
+
 ## v0.1.96
 
 **Update both the OneOS 0.5.197 APK (version code 326) and the OneiOS 0.1.96 runtime.** On a base Galaxy S25, you can now keep using your configured engine while preparing the separate Gunyah guest.

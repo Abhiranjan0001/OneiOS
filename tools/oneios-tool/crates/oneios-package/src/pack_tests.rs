@@ -231,6 +231,37 @@ fn every_macho_but_our_kernel_is_refused() {
 }
 
 #[test]
+fn the_gunyah_seed_kernel_is_accepted_only_as_a_native_24a446_template() {
+    let kernel = macho(LE64, 0x0100_000c, 2);
+    let seed = "lib/gunyah/kernel-seed/xnu.macho";
+    let seed_record = "lib/gunyah/kernel-seed/xnu.macho.build.json";
+    let session = record(&kernel, |text| text);
+    let with =
+        |fields: &str| record(&kernel, |text| text.replacen("\"build_id\"", &format!("{fields}\"build_id\""), 1));
+    let check = |name: &str, json: &[u8]| {
+        refusal(
+            name,
+            &[
+                ("kernel/xnu.macho", &kernel),
+                ("kernel/xnu.macho.build.json", &session),
+                (seed, &kernel),
+                (seed_record, json),
+            ],
+        )
+    };
+    let native = "\"profile\": \"ios-27.0.1-24A446\", \"config\": {\"XNU_DEBUG\": \"n\"}, ";
+    assert_eq!(check("seed", &with(native)), "");
+    assert!(check("seed-profile", &with(&native.replace("24A446", "24B156"))).contains("must be a ios-27.0.1-24A446"));
+    assert!(check("seed-hosted", &with(&native.replace("XNU_DEBUG\": \"n", "XNU_HOSTED\": \"y")))
+        .contains("not a hosted one"));
+    // The same provenance rules as every other kernel.
+    let restricted = record(&kernel, |text| {
+        text.replacen("\"restricted_sources\": []", "\"restricted_sources\": [\"corecrypto-2023\"]", 1)
+    });
+    assert!(check("seed-restricted", &restricted).contains("may not be redistributed"));
+}
+
+#[test]
 fn paths_links_and_special_files_are_refused() {
     for (path, refused_at, segment) in [
         ("notes,v2.txt", "notes,v2.txt", "notes,v2.txt"),

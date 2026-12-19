@@ -254,6 +254,9 @@ fn main() {
                     2
                 }
             }),
+            Some("gunyah") if args.get(3).map(String::as_str) == Some("prepare") => {
+                std::process::exit(build_gunyah::prepare(&args[4..]))
+            }
             Some("gunyah") => std::process::exit(match build_root() {
                 Ok(root) => build_gunyah::run(&root, &args[3..]),
                 Err(error) => {

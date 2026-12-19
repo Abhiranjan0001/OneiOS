@@ -213,52 +213,163 @@ pub(crate) fn multi_trust_cache(modules: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-pub(crate) fn build(ctx: &Ctx) -> Result<()> {
+/// No guest inputs are read when building the distributable template. Audit
+/// both inputs against UniXNU-droidvm f9121cdc, including the FDT crosvm
+/// generated. A generator update needs a new review of its input paths.
+const GENERATOR_SHA256: &str = "9de5276a047b3feb33c006220a80997759f757a1614c5f7d6cff51985a840b53";
+const FDT_SHA256: &str = "f148407dd749aaf015bcf66c7f9e89c7836e4ca5a30b4faefa3bcf71a24f4773";
+
+fn generate(ctx: &Ctx, output: &Path, identity: Option<&Path>) -> Result<Node> {
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
     let droidvm = ctx.external("UniXNU-droidvm")?;
     let generator = droidvm.join("scripts/make-droidvm-adt.py");
     let fdt = droidvm.join("package/crosvm-gunyah.dtb");
-    let identity = ctx.root.join("out/kernel-inputs").join(&ctx.build).join("devicetree.bin");
-    let trust = ctx.images.join("trust");
     need(&generator, "kernel/fetch.sh")?;
-    need(&identity, "scripts/image/kernel-inputs.sh profiles/ios-27.0.1-iPhone18,2.toml")?;
-    for n in ["static", "system", "app"] {
-        need(&trust.join(format!("{n}.trustcache")), "oneios-tool build image ... --vm-backend gunyah")?;
+    let mut command = Command::new("python3");
+    command.arg("-I").arg(&generator).arg("--fdt").arg(&fdt).args(GENERATOR_ARGS);
+    if let Some(identity) = identity {
+        command.arg("--identity-tree").arg(identity);
+    } else {
+        for (file, expected) in [(&generator, GENERATOR_SHA256), (&fdt, FDT_SHA256)] {
+            if super::sha256_file(file)? != expected {
+                return Err(format!("{} differs from the audited UniXNU-droidvm input", file.display()));
+            }
+        }
     }
+    checked(command.arg("--output").arg(output), "make-droidvm-adt.py")?;
+    let flat = fs::read(output).map_err(|e| format!("{}: {e}", output.display()))?;
+    Node::parse(&flat).map_err(|e| format!("{}: {e:?}", output.display()))
+}
+
+/// Publish only the virtual hardware description. Strip the generator's
+/// fallback iPad profile and per-installation values, keeping property order.
+pub(crate) fn template(ctx: &Ctx, output: &Path) -> Result<()> {
+    job::step("Gunyah virtual hardware template");
+    let raw = job::temp(ctx.work("adt").join("synthetic.adt"));
+    let mut tree = generate(ctx, raw.path(), None)?;
+    for (key, fallback) in [("model", "iPad7,1"), ("target-type", "J120"), ("compatible", "J120AP")] {
+        if tree.get(key).and_then(|p| p.str()) != Some(fallback) {
+            return Err(format!("unexpected synthetic ADT {key}"));
+        }
+        set(&mut tree, key, &[])?;
+    }
+    let product = tree.child_mut("product").ok_or("synthetic ADT lacks /product")?;
+    product.props.retain(|p| p.name == b"name");
+    let chosen = tree.child_mut("chosen").ok_or("synthetic ADT lacks /chosen")?;
+    for key in ["root-matching", "random-seed"] {
+        set(chosen, key, &[])?;
+    }
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    fs::write(output, tree.flatten()).map_err(|e| format!("{}: {e}", output.display()))
+}
+
+/// Mirror identity_of and featuresets in make-droidvm-adt.py. The original
+/// device peripherals never replace the virtual devices in the template.
+fn apply_identity(tree: &mut Node, identity: &Node) -> Result<()> {
+    for key in ["model", "target-type"] {
+        let prop = identity.get(key).ok_or_else(|| format!("identity ADT has no {key}"))?;
+        set(tree, key, &prop.value)?;
+    }
+    let mut compatible = identity
+        .get("compatible")
+        .map(|p| p.value.split(|b| *b == 0).next().unwrap_or_default().to_vec())
+        .unwrap_or_default();
+    compatible.extend_from_slice(b"\0droidvm,crosvm-gunyah\0");
+    set(tree, "compatible", &compatible)?;
+    let source = identity.child("product").ok_or("identity ADT has no /product")?;
+    let product = tree.child_mut("product").ok_or("template has no /product")?;
+    product.props.retain(|p| p.name == b"name");
+    for prop in &source.props {
+        let key = std::str::from_utf8(&prop.name).map_err(|_| "invalid identity product key")?;
+        match key {
+            "name" | "AAPL,phandle" | "exclaves-enabled" | "has-exclaves" | "artwork-display-gamut" => continue,
+            "graphics-featureset-fallbacks" => {
+                let end = prop.value.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+                let mut kept = prop.value[..end]
+                    .split(|b| *b == b':')
+                    .filter(|s| *s != b"APPLE2" && *s != b"MTL2,2")
+                    .collect::<Vec<_>>()
+                    .join(&b':');
+                kept.push(0);
+                set(product, key, &kept)?;
+            }
+            _ => set(product, key, &prop.value)?,
+        }
+    }
+    set(product, "artwork-display-gamut", b"P3\0")?;
+    set(product, "model", b"droidvm,crosvm-gunyah\0")?;
+    if let Some(acoustic) = source.child("audio").and_then(|a| a.get("acoustic-id")) {
+        let audio = product.child_mut("audio").ok_or("template has no /product/audio")?;
+        set(audio, "acoustic-id", &acoustic.value)?;
+    }
+    Ok(())
+}
+
+fn root_matching(images: &Path) -> Result<Vec<u8>> {
+    let path = images.join("manifest.json");
+    let manifest = serde_json::from_slice(&fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    // Use exactly the same OS volume as the verified-root policy.
+    let roots = super::policies::images(&manifest)?;
+    let hex = oneios_common::hex(&roots[0].volume_uuid).to_ascii_uppercase();
+    let uuid = format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+    Ok(cstr(&format!("<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key><dict><key>UUID</key><string>{uuid}</string></dict></dict>")))
+}
+
+/// All identity, entropy and Apple trust-cache inputs stay on this phone.
+pub(crate) fn build_local(ctx: &Ctx, template: &Path, identity: &Path) -> Result<()> {
+    use rand_core::{OsRng, RngCore};
+    job::step("Gunyah device identity and OS volume");
+    let read = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let mut tree = Node::parse(&read(template)?).map_err(|e| format!("{}: {e:?}", template.display()))?;
+    let data = read(identity)?;
+    let identity_tree = match Node::parse(&data) {
+        Ok(tree) => tree,
+        Err(_) if data.first() == Some(&0x30) => {
+            let (_, decoded) = oneios_image::im4p::decode(&data).map_err(|e| format!("{}: {e}", identity.display()))?;
+            Node::parse(&decoded).map_err(|e| format!("{}: {e:?}", identity.display()))?
+        }
+        Err(e) => return Err(format!("{}: {e:?}", identity.display())),
+    };
+    apply_identity(&mut tree, &identity_tree)?;
+    let chosen = tree.child_mut("chosen").ok_or("template has no /chosen")?;
+    let mut seed = [0u8; 256];
+    OsRng.try_fill_bytes(&mut seed).map_err(|e| format!("Gunyah random seed: {e}"))?;
+    set(chosen, "random-seed", &seed)?;
+    set(chosen, "root-matching", &root_matching(&ctx.images)?)?;
+    write_outputs(ctx, tree)
+}
+
+pub(crate) fn build(ctx: &Ctx) -> Result<()> {
+    let identity = ctx.root.join("out/kernel-inputs").join(&ctx.build).join("devicetree.bin");
+    need(&identity, "scripts/image/kernel-inputs.sh profiles/ios-27.0.1-iPhone18,2.toml")?;
+    job::step("kernel.kc.adt (UniXNU-droidvm generator)");
+    let tree = generate(ctx, &ctx.efi().join("kernel.kc.adt"), Some(&identity))?;
+    write_outputs(ctx, tree)
+}
+
+fn write_outputs(ctx: &Ctx, mut tree: Node) -> Result<()> {
+    let trust = ctx.images.join("trust");
     let efi = ctx.efi();
     fs::create_dir_all(&efi).map_err(|e| format!("{}: {e}", efi.display()))?;
     let adt = efi.join("kernel.kc.adt");
-
-    job::step("kernel.kc.adt (UniXNU-droidvm generator)");
-    // Pinned code of UniXNU-droidvm, run in its own isolated mode (CLAUDE.md: other projects' pinned Python only).
-    checked(
-        Command::new("python3")
-            .arg("-I")
-            .arg(&generator)
-            .arg("--fdt")
-            .arg(&fdt)
-            .args(GENERATOR_ARGS)
-            .arg("--identity-tree")
-            .arg(&identity)
-            .arg("--output")
-            .arg(&adt),
-        "make-droidvm-adt.py",
-    )?;
-    let flat = fs::read(&adt).map_err(|e| format!("{}: {e}", adt.display()))?;
-    let mut tree = Node::parse(&flat).map_err(|e| format!("{}: {e:?}", adt.display()))?;
-    if patch_adt(&mut tree, &IPHONE_15_PRO)? {
-        fs::write(&adt, tree.flatten()).map_err(|e| format!("{}: {e}", adt.display()))?;
-    }
+    patch_adt(&mut tree, &IPHONE_15_PRO)?;
+    fs::write(&adt, tree.flatten()).map_err(|e| format!("{}: {e}", adt.display()))?;
 
     job::step("kernel.kc.trustcache");
-    let exe = std::env::current_exe().map_err(|e| format!("oneios-tool: {e}"))?;
     let mut modules = Vec::new();
     for n in ["static", "system", "app"] {
+        let input = trust.join(format!("{n}.trustcache"));
+        need(&input, "oneios-tool build image ... --vm-backend gunyah")?;
+        let bytes = fs::read(&input).map_err(|e| format!("{}: {e}", input.display()))?;
+        let (_, module) = oneios_image::im4p::decode(&bytes).map_err(|e| format!("{}: {e}", input.display()))?;
         let raw = efi.join(format!("{n}.raw.tc"));
-        checked(
-            Command::new(&exe).args(["image", "im4p"]).arg(trust.join(format!("{n}.trustcache"))).arg(&raw),
-            "image im4p",
-        )?;
-        modules.push(fs::read(&raw).map_err(|e| format!("{}: {e}", raw.display()))?);
+        fs::write(&raw, &module).map_err(|e| format!("{}: {e}", raw.display()))?;
+        modules.push(module);
     }
     let owner =
         ctx.addon.with_file_name(format!("{}.cdhashes", ctx.addon.file_name().unwrap_or_default().to_string_lossy()));

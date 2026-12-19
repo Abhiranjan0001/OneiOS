@@ -7,7 +7,8 @@
 use super::{need, sha256_file, Ctx, Result};
 use oneios_common::job;
 use oneios_phone::adb::Adb;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// The Gunyah session's folder on the phone (runtime/scripts/oneios_gunyah.sh, ONEIOS_GUNYAH_STAGE).
 pub(crate) const STAGE: &str = "/data/local/tmp/oneos-ios";
@@ -20,6 +21,49 @@ fn files(ctx: &Ctx) -> Vec<(PathBuf, String)> {
     let mut list: Vec<(PathBuf, String)> = IMAGES.iter().map(|n| (ctx.images.join(n), (*n).to_owned())).collect();
     list.push((ctx.disk(), "droidvm-disk.img".to_owned()));
     list
+}
+
+/// The phone installer only creates a fresh stage, so a retry cannot overwrite a user's data disk.
+pub(super) fn check_destination(destination: &Path) -> Result<()> {
+    match destination.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", destination.display())),
+        Ok(meta) if meta.is_dir() => {
+            match fs::read_dir(destination).map_err(|e| format!("{}: {e}", destination.display()))?.next() {
+                None => Ok(()),
+                Some(_) => Err(format!(
+                    "{} already contains a Gunyah stage. Existing data was preserved.",
+                    destination.display()
+                )),
+            }
+        }
+        Ok(_) => Err(format!("{} is not a real directory", destination.display())),
+    }
+}
+
+pub(super) fn place(ctx: &Ctx, destination: &Path) -> Result<()> {
+    check_destination(destination)?;
+    let dir = ctx.out.join(format!("stage.{}.partial", std::process::id()));
+    fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let temp = job::temp(dir);
+    for (source, name) in files(ctx) {
+        let meta = source.symlink_metadata().map_err(|e| format!("{}: {e}", source.display()))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(format!("{} is empty or not a real file", source.display()));
+        }
+        let file = temp.path().join(name);
+        fs::hard_link(&source, &file).map_err(|e| format!("{}: {e}", file.display()))?;
+        fs::File::open(&file).and_then(|f| f.sync_all()).map_err(|e| format!("{}: {e}", file.display()))?;
+    }
+    for name in ["logs", "mods"] {
+        fs::create_dir(temp.path().join(name)).map_err(|e| format!("create Gunyah {name}: {e}"))?;
+    }
+    fs::File::open(temp.path()).and_then(|f| f.sync_all()).map_err(|e| format!("sync Gunyah stage: {e}"))?;
+    check_destination(destination)?;
+    // POSIX rename cannot replace a nonempty destination directory, including one created by another installer.
+    fs::rename(temp.path(), destination).map_err(|e| format!("{}: {e}", destination.display()))?;
+    temp.keep();
+    Ok(())
 }
 
 pub(crate) fn push(ctx: &Ctx) -> Result<()> {

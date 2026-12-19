@@ -484,6 +484,13 @@ stage_checks() {
     fi
     check_list runtime full
 
+    engine_select
+    if [ "$ENGINE" = gunyah ]; then
+        # Gunyah boots a separate guest disk with its own local preparation.
+        I_FORMAT=gunyah I_VERSION=27.0.1 I_BUILD=24A446
+        return 0
+    fi
+
     # The image set: its format must be one this runtime boots.
     checking "Checking staged iOS image…"
     IC="$STAGE/image.conf"
@@ -680,7 +687,7 @@ clocks_tops() {
 # before anything changes, where the runtime's xnuhost is too old (no --host-info, or takeover=no), and where there is
 # no CPU policy for its cap. hosted adds no line and no step.
 ENGINE=xnu ENGINE_FROM=default
-engine_pick() {
+engine_select() {
     if [ -n "${ONEIOS_ENGINE:-}" ]; then
         ENGINE=$ONEIOS_ENGINE ENGINE_FROM="the app"
     else
@@ -692,6 +699,9 @@ engine_pick() {
         xnu|ikernel|gunyah) ;;
         *) refuse "engine '$ENGINE' (from $ENGINE_FROM) is not xnu, ikernel or gunyah" ;;
     esac
+}
+engine_pick() {
+    engine_select
     if [ "$ENGINE" = ikernel ]; then
         [ -f "$STAGE/runtime/bin/ikernel" ] && [ -x "$STAGE/runtime/bin/ikernel" ] ||
             refuse "engine=ikernel (from $ENGINE_FROM): the staged runtime ${R_VERSION:-?} lacks bin/ikernel"
@@ -2478,7 +2488,7 @@ set -- $(stat -f -c '%a %S' /data 2>/dev/null)
 session_mode_pick
 [ "$SMODE" = hosted ] || takeover_checks "$X"
 # The CPU clock ceiling (clocks-top=, "ONE UI'S CLOCK CAPS" above): the staged xnuhost's answer, in both modes.
-clocks_top_pick "$X"
+[ "$ENGINE" = gunyah ] || clocks_top_pick "$X"
 native_root_check
 
 echo "Preflight passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image iOS $I_VERSION $I_BUILD format $I_FORMAT, busybox $BB, SELinux $(getenforce 2>/dev/null))"

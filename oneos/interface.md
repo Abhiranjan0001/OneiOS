@@ -387,6 +387,11 @@ the guest files in `/data/local/tmp/oneos-ios`. A missing result or `@@RESULT gu
 engine as the automatic choice. An explicit Gunyah selection still passes `gunyah` to the switch so its
 preflight can report missing inputs before stopping One UI. See [Gunyah setup](../docs/gunyah.md#the-build-in-order).
 
+`@@RESULT gunyah-prepare 1` means the runtime lists both guest kit manifests and the phone has `/dev/gunyah`.
+The `gunyah-prepare` verb verifies the staged tool and manifests before running the phone's
+`oneios-tool build gunyah prepare`. Preparation keeps One UI running. The separate switch verifies runtime
+integrity and the return safeguards before launch and uses the Gunyah stage instead of the hosted image.
+
 ## 5. What xnuhost must do for the switch
 
 - **Stay in its mount namespace**, with every process it starts (iOS task processes included). The return

@@ -92,6 +92,9 @@ struct Options {
     /// Build and stage both Rust iKernel ports, the GPU stack and 24B156 native guest services.
     #[arg(long)]
     with_ikernel: bool,
+    /// Include the Gunyah host stack and phone setup kit in a 24A446 runtime package.
+    #[arg(long, requires = "profile", conflicts_with = "no_package")]
+    with_gunyah_guest_kit: bool,
     /// Omit the camera plugin from the guest kit and image.
     #[arg(long)]
     no_camera: bool,
@@ -121,6 +124,7 @@ struct Plan {
     kit: PathBuf,
     radeon: PathBuf,
     ikernel: PathBuf,
+    gunyah: PathBuf,
     image_out: PathBuf,
     runtime_stage: PathBuf,
 }
@@ -143,6 +147,7 @@ impl Plan {
             kit: root.join("out/kit").join(&options.package_version),
             radeon: root.join("out/metal-amd"),
             ikernel: root.join("out/ikernel"),
+            gunyah: root.join("out/gunyah"),
             image_out,
             runtime_stage,
             options,
@@ -245,6 +250,9 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
         if plan.options.with_ikernel {
             package_args.push("--with-ikernel".into());
         }
+        if plan.options.with_gunyah_guest_kit {
+            package_args.push("--with-gunyah".into());
+        }
         package_args.extend(["all".into(), plan.options.package_version.clone()]);
         let mut package = Lane::new("package", jobs, package_args)
             .env("KERNEL_DIR", text(&plan.hosted_kernel))
@@ -264,9 +272,21 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
         if plan.options.with_ikernel {
             package = package.env("IKERNEL_DIR", text(&plan.ikernel));
         }
+        if plan.options.with_gunyah_guest_kit {
+            package = package
+                .env("GUNYAH_HOST_DIR", text(&plan.gunyah.join("host")))
+                .env("GUNYAH_LOADERS_DIR", text(&plan.gunyah.join("loaders")))
+                .env("GUNYAH_KERNEL_SEED_DIR", text(&plan.gunyah.join("kernel-seed")));
+        }
         package
     };
     let mut lanes = vec![kernel, guest, helpers];
+    if plan.options.with_gunyah_guest_kit {
+        lanes.push(
+            Lane::new("gunyah", jobs, vec!["gunyah".into(), "host".into(), "guest-kit".into()])
+                .env("ONEIOS_GUNYAH_OUT", text(&plan.gunyah)),
+        );
+    }
     if plan.options.with_radeon {
         lanes.push(Lane::new(
             "radeon",
@@ -717,6 +737,10 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
     }
     if options.package_version.is_empty() {
         eprintln!("build all: --package-version must not be empty");
+        return 2;
+    }
+    if options.with_gunyah_guest_kit && options.profile != Profile::A446 {
+        eprintln!("build all: --with-gunyah-guest-kit requires --profile 24A446");
         return 2;
     }
     let top_level = job::jobs_given().then(job::jobs);

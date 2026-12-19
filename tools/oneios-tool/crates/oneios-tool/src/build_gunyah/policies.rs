@@ -3,22 +3,27 @@
 //!
 //! Ported from Cris's build-root-policies.py (crisazas/OneOS 732c97e, Apache-2.0) and VerifiedRoot's
 //! tools/manifest.py (external/Droid-VM-UniXNU/kits/VerifiedRoot, BSD-2-Clause-Patent, VerifiedRoot contributors):
-//! the same keys, anchor, manifests and bundle, byte for byte. openssl makes the key and the signature, as there.
+//! the same key, anchor, manifests and bundle, with signing available directly on Android.
 //!
 //! out/gunyah/verified-root:
-//!   keys/owner.pem, keys/owner-public.pem   the owner's RSA-3072 key (made once, kept)
+//!   keys/owner.pem                         the owner's RSA-3072 key (made once, kept)
 //!   RootAnchor.c                           the public key the kernel trusts (kernel/build-native-vm.sh reads it)
 //!   BUILD/{OS,SystemOS,App}/manifest.bin   each image's signed block hashes
 //!   root-policies.bin                      the three manifests in one bundle (the boot disk's kernel.kc.vroot)
 
 use super::{need, Ctx, Result};
 use oneios_common::job;
+use rand_core::OsRng;
 use rayon::prelude::*;
+use rsa::pkcs1::DecodeRsaPrivateKey;
+use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
+use rsa::traits::PublicKeyParts;
+use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::Command;
 
 /// VerifiedRoot's block: one SHA-256 per 4 KiB of the image.
 const BLOCK: usize = 4096;
@@ -34,31 +39,49 @@ pub(crate) struct Image {
     pub volume_uuid: [u8; 16],
 }
 
-fn openssl(args: &[&str], what: &str) -> Result<Vec<u8>> {
-    let out = Command::new("openssl").args(args).output().map_err(|e| format!("openssl: {e}"))?;
-    if out.status.success() {
-        Ok(out.stdout)
-    } else {
-        Err(format!("{what}: openssl {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
+fn owner_key(dir: &Path) -> Result<RsaPrivateKey> {
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join("owner.pem");
+    let decode = |pem: &str| {
+        RsaPrivateKey::from_pkcs8_pem(pem)
+            .or_else(|_| RsaPrivateKey::from_pkcs1_pem(pem))
+            .map_err(|e| format!("{}: {e}", path.display()))
+    };
+    match fs::read_to_string(&path) {
+        Ok(pem) => return decode(&pem),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    job::step("owner key (RSA-3072)");
+    let key = RsaPrivateKey::new(&mut OsRng, 3072).map_err(|e| format!("generate owner key: {e}"))?;
+    let pem = key.to_pkcs8_pem(LineEnding::LF).map_err(|e| format!("encode owner key: {e}"))?;
+    let temp = job::temp(dir.join(format!("owner.{}.partial", std::process::id())));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temp.path())
+        .map_err(|e| format!("{}: {e}", temp.path().display()))?;
+    file.write_all(pem.as_bytes()).and_then(|_| file.sync_all()).map_err(|e| format!("write owner key: {e}"))?;
+    match fs::hard_link(temp.path(), &path) {
+        Ok(()) => Ok(key),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            decode(&fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?)
+        }
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
 /// manifest.py's public_anchor: "VROOTKEY", the 384-byte modulus, then the exponent 65537 (3 bytes).
-pub(crate) fn anchor_from(modulus_line: &str, text: &str) -> Result<Vec<u8>> {
-    let exponent_ok = text.lines().any(|line| {
-        let line = line.trim().to_ascii_lowercase();
-        line.strip_prefix("exponent: 65537").is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
-    });
-    if !exponent_ok {
+fn anchor_from(modulus: &[u8], exponent: &[u8]) -> Result<Vec<u8>> {
+    if exponent != [1, 0, 1] {
         return Err("the owner key's exponent is not 65537".into());
     }
-    let hex = modulus_line.trim().split_once('=').map(|(_, h)| h).ok_or("openssl printed no modulus")?;
-    let modulus = decode_hex(hex)?;
     if modulus.len() != 384 || modulus[0] & 0x80 == 0 || modulus[383] & 1 == 0 {
         return Err("the owner key is not a 3072-bit RSA key".into());
     }
     let mut anchor = b"VROOTKEY".to_vec();
-    anchor.extend_from_slice(&modulus);
+    anchor.extend_from_slice(modulus);
     anchor.extend_from_slice(&[1, 0, 1]);
     Ok(anchor)
 }
@@ -75,6 +98,38 @@ pub(crate) fn decode_hex(text: &str) -> Result<Vec<u8>> {
 pub(crate) fn anchor_c(anchor: &[u8]) -> String {
     let bytes: Vec<String> = anchor.iter().map(u8::to_string).collect();
     format!("#include <stdint.h>\nconst uint8_t verified_root_key[{}] = {{{}}};\n", anchor.len(), bytes.join(","))
+}
+
+/// An intentionally invalid key slot for the distributable, source-built kernel.
+/// Provisioning replaces the complete slot with the installation's public key.
+pub(crate) fn template_anchor() -> [u8; 395] {
+    let mut anchor = [0u8; 395];
+    anchor[..8].copy_from_slice(b"VROOTKEY");
+    for (index, chunk) in anchor[8..392].chunks_exact_mut(32).enumerate() {
+        let mut hash = Sha256::new();
+        hash.update(b"OneiOS Gunyah owner key placeholder v1");
+        hash.update([index as u8]);
+        chunk.copy_from_slice(&hash.finalize());
+    }
+    anchor
+}
+
+pub(super) fn bind_kernel(template: &[u8], owner: &[u8]) -> Result<Vec<u8>> {
+    let placeholder = template_anchor();
+    if owner.len() != placeholder.len() || &owner[..8] != b"VROOTKEY" {
+        return Err("invalid Gunyah owner public key".into());
+    }
+    let mut offsets = template
+        .windows(placeholder.len())
+        .enumerate()
+        .filter_map(|(i, bytes)| (bytes[0] == placeholder[0] && bytes == placeholder).then_some(i));
+    let offset = offsets.next().ok_or("Gunyah kernel has no owner key placeholder")?;
+    if offsets.next().is_some() {
+        return Err("Gunyah kernel has multiple owner key placeholders".into());
+    }
+    let mut bound = template.to_vec();
+    bound[offset..offset + owner.len()].copy_from_slice(owner);
+    Ok(bound)
 }
 
 fn parse_uuid(text: &str) -> Result<[u8; 16]> {
@@ -174,7 +229,7 @@ fn hash_blocks(path: &Path, image: &Image, name: &str) -> Result<(Vec<u8>, Vec<u
 }
 
 /// manifest.py's make: the signed header, the signature and the block hashes in manifest.bin; trusted-key.bin.
-fn sign(ctx: &Ctx, image: &Image, name: &str, anchor: &[u8], keys: (&Path, &Path)) -> Result<Vec<u8>> {
+fn sign(ctx: &Ctx, image: &Image, name: &str, anchor: &[u8], key: &RsaPrivateKey) -> Result<Vec<u8>> {
     let path = ctx.images.join(&image.path);
     let (table, image_hash, table_hash) = hash_blocks(&path, image, name)?;
     let hex: String = image_hash.iter().map(|b| format!("{b:02x}")).collect();
@@ -184,21 +239,13 @@ fn sign(ctx: &Ctx, image: &Image, name: &str, anchor: &[u8], keys: (&Path, &Path
     let dir = ctx.verified_root().join(&ctx.build).join(name);
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let head = header(image, (table.len() / 32) as u64, &image_hash, &table_hash, anchor);
-    let (header_path, signature_path) = (dir.join("header.bin"), dir.join("signature.bin"));
-    fs::write(&header_path, &head).map_err(|e| format!("{}: {e}", header_path.display()))?;
-    let (key, public) = keys;
-    let (h, s, k, p) = (
-        header_path.to_string_lossy().into_owned(),
-        signature_path.to_string_lossy().into_owned(),
-        key.to_string_lossy().into_owned(),
-        public.to_string_lossy().into_owned(),
-    );
-    openssl(&["dgst", "-sha256", "-sign", &k, "-out", &s, &h], "sign")?;
-    let signature = fs::read(&signature_path).map_err(|e| format!("{s}: {e}"))?;
-    if signature.len() != 384 {
-        return Err(format!("{name}: the signature is {} bytes, not 384", signature.len()));
-    }
-    openssl(&["dgst", "-sha256", "-verify", &p, "-signature", &s, &h], "verify")?;
+    let digest = Sha256::digest(&head);
+    let signature = key
+        .sign_with_rng(&mut OsRng, Pkcs1v15Sign::new::<Sha256>(), &digest)
+        .map_err(|e| format!("{name}: sign header: {e}"))?;
+    RsaPublicKey::from(key)
+        .verify(Pkcs1v15Sign::new::<Sha256>(), &digest, &signature)
+        .map_err(|e| format!("{name}: verify header: {e}"))?;
     let mut manifest = head;
     manifest.extend_from_slice(&signature);
     manifest.extend_from_slice(&table);
@@ -219,21 +266,12 @@ pub(crate) fn build(ctx: &Ctx) -> Result<()> {
     let list = images(&manifest)?;
 
     let out = ctx.verified_root();
-    let keys = out.join("keys");
-    fs::create_dir_all(&keys).map_err(|e| format!("{}: {e}", keys.display()))?;
-    let (key, public) = (keys.join("owner.pem"), keys.join("owner-public.pem"));
-    let (k, p) = (key.to_string_lossy().into_owned(), public.to_string_lossy().into_owned());
-    if !key.is_file() || !public.is_file() {
-        job::step("owner key (RSA-3072)");
-        openssl(&["genrsa", "-out", &k, "3072"], "owner key")?;
-        openssl(&["rsa", "-in", &k, "-pubout", "-out", &p], "owner public key")?;
-    }
-    let text = String::from_utf8_lossy(&openssl(&["rsa", "-pubin", "-in", &p, "-text", "-noout"], "key")?).into_owned();
-    let modulus =
-        String::from_utf8_lossy(&openssl(&["rsa", "-pubin", "-in", &p, "-modulus", "-noout"], "key")?).into_owned();
-    let anchor = anchor_from(&modulus, &text)?;
+    let key = owner_key(&out.join("keys"))?;
+    let anchor = anchor_from(&key.n().to_bytes_be(), &key.e().to_bytes_be())?;
     let anchor_path = out.join("RootAnchor.c");
     fs::write(&anchor_path, anchor_c(&anchor)).map_err(|e| format!("{}: {e}", anchor_path.display()))?;
+    let anchor_binary = out.join("trusted-key.bin");
+    fs::write(&anchor_binary, &anchor).map_err(|e| format!("{}: {e}", anchor_binary.display()))?;
 
     let mut manifests = Vec::new();
     for (image, (_, name)) in list.iter().zip(ROLES) {
@@ -248,7 +286,7 @@ pub(crate) fn build(ctx: &Ctx) -> Result<()> {
             {
                 manifests.push(data)
             }
-            _ => manifests.push(sign(ctx, image, name, &anchor, (&key, &public))?),
+            _ => manifests.push(sign(ctx, image, name, &anchor, &key)?),
         }
     }
     let path = out.join("root-policies.bin");
@@ -261,24 +299,22 @@ pub(crate) fn build(ctx: &Ctx) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn modulus() -> String {
+    fn modulus() -> Vec<u8> {
         let mut m = vec![0x5au8; 384];
         m[0] = 0xc1;
         m[383] = 0x0f;
-        format!("Modulus={}\n", m.iter().map(|b| format!("{b:02X}")).collect::<String>())
+        m
     }
 
     #[test]
     fn the_anchor_is_verified_roots() {
-        let anchor =
-            anchor_from(&modulus(), "Public-Key: (3072 bit)\nModulus:\n ...\nExponent: 65537 (0x10001)\n").unwrap();
+        let anchor = anchor_from(&modulus(), &[1, 0, 1]).unwrap();
         assert_eq!(anchor.len(), 395);
         assert_eq!(&anchor[..8], b"VROOTKEY");
         assert_eq!(anchor[8], 0xc1);
         assert_eq!(&anchor[392..], &[1, 0, 1]);
-        assert!(anchor_from(&modulus(), "Exponent: 3 (0x3)").is_err());
-        assert!(anchor_from(&modulus(), "Exponent: 655370").is_err());
-        assert!(anchor_from("Modulus=C1", "Exponent: 65537").is_err());
+        assert!(anchor_from(&modulus(), &[3]).is_err());
+        assert!(anchor_from(&[0xc1], &[1, 0, 1]).is_err());
     }
 
     #[test]

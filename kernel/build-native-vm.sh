@@ -175,7 +175,24 @@ prepare_gunyah_tree() {
   # The owner's key of the verified root (oneios-tool build gunyah policies) comes from this checkout: the
   # worktree's out/ is empty.
   export ONEIOS_GUNYAH_ANCHOR="${ONEIOS_GUNYAH_ANCHOR:-$ROOT/out/gunyah/verified-root/RootAnchor.c}"
+  if [ "${ONEIOS_GUNYAH_SEED:-0}" = 1 ]; then
+    # Seed kernels take the provider from the boot collection the phone builds.
+    # Never ship the restricted source fallback linked into a development kernel.
+    cp "$GUNYAH_DIR/seed/original-corecrypto.patch" "$tree/kernel/device/patches/xnu-12377/"
+    printf '\n%s\n' original-corecrypto.patch >> "$tree/kernel/device/patches/xnu-12377/series"
+    # No source-provider code is present to seal. Kernel seed verification
+    # requires the build record to confirm no restricted archive was linked.
+    export ONEIOS_SKIP_SOURCE_SEAL=1
+  fi
   EXTERNAL_DIR=$tree/external "$tree/kernel/fetch.sh"
+  # The native storage archive uses these two pinned submodules. The general
+  # source fetch initializes only ArmCpu, ArmDTPlatform and the matcher kit.
+  if [ "$overlay_only" = 0 ]; then
+    git -C "$tree/external/Droid-VM-UniXNU" submodule update --init --depth 1 -- \
+      drivers/VirtioMmioBlock kits/VerifiedRoot
+    REF_DIR="$tree/external" "$ROOT/scripts/setup/get-references.sh" \
+      NativeHidInput NativeAdreno NativeMetal NativeMobileDisplay AdrenoPM4 ArmSmmu4K
+  fi
   for p in $(gunyah_patches unixnu-droidvm '*.patch'); do
     echo "build-native-vm: gunyah overlay: applying ${p#"$ROOT"/} to external/UniXNU-droidvm"
     patch -d "$tree/external/UniXNU-droidvm" -tNp1 --no-backup-if-mismatch -s < "$p" \

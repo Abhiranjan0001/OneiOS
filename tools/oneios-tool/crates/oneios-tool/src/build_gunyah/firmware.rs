@@ -7,6 +7,7 @@
 
 use super::{checked, copy, fetch, git, git_head, need, patch_files, pin, Ctx, Result, EDK2_SUBMODULE};
 use oneios_common::job;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -86,15 +87,124 @@ pub(crate) fn edk2(ctx: &Ctx) -> Result<()> {
 fn clang_dir() -> Result<String> {
     let out = Command::new("sh").args(["-c", "command -v clang"]).output().map_err(|e| format!("sh: {e}"))?;
     let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let dir = path.parent().filter(|_| out.status.success()).ok_or("no clang on PATH (the loaders use CLANGPDB)")?;
+    let usable =
+        |dir: &Path| ["clang", "llvm-lib", "lld-link", "llvm-rc"].into_iter().all(|tool| dir.join(tool).is_file());
+    if let Some(dir) = std::env::var_os("CLANG_BIN").map(PathBuf::from) {
+        return usable(&dir)
+            .then(|| format!("{}/", dir.display()))
+            .ok_or_else(|| format!("{} does not contain the complete CLANGPDB toolchain", dir.display()));
+    }
+    let dir = path
+        .parent()
+        .filter(|dir| out.status.success() && usable(dir))
+        .or_else(|| Some(Path::new("/usr/bin")).filter(|dir| usable(dir)))
+        .ok_or("CLANGPDB needs clang, llvm-lib, lld-link and llvm-rc in one directory; set CLANG_BIN")?;
     Ok(format!("{}/", dir.display()))
 }
 
-/// UniXNU.efi and DarwinBoot.efi, in out/gunyah/efi.
+/// Only these independent EFI build products can enter a release. The local
+/// efi/ folder can also hold a device tree and trust cache, so never copy it.
+pub(crate) const LOADER_FILES: [&str; 4] = ["UniXNU.efi", "DarwinBoot.efi", "unixnu.toml", "LICENSES.txt"];
+
+/// Use the matching add-on whether 24A446 is the only kernel or a secondary kernel.
+pub(crate) fn guest_addon(runtime: &Path) -> Result<PathBuf> {
+    for relative in ["kernel/24A446", "kernel"] {
+        let dir = runtime.join(relative);
+        let addon = dir.join("gpuaddon");
+        let record = fs::read(dir.join("xnu.macho.build.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Value>(&data).ok());
+        if record.is_some_and(|doc| doc["profile"] == "ios-27.0.1-24A446")
+            && addon.is_file()
+            && dir.join("gpuaddon.cdhashes").is_file()
+        {
+            return Ok(addon);
+        }
+    }
+    Err("the Gunyah guest setup kit requires a recorded 24A446 kernel and matching GPU boot add-on".into())
+}
+
+fn unixnu_pin(root: &Path) -> Result<String> {
+    fs::read_to_string(root.join("kernel/pins.sh"))
+        .map_err(|e| format!("kernel/pins.sh: {e}"))?
+        .lines()
+        .map(str::split_whitespace)
+        .find(|row| row.clone().next() == Some("Droid-VM-UniXNU"))
+        .and_then(|mut row| row.nth(2))
+        .filter(|id| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or_else(|| "kernel/pins.sh: missing Droid-VM-UniXNU pin".to_owned())
+}
+
+// PE32+ for AArch64, EFI application or boot service driver.
+fn check_efi(path: &Path) -> Result<()> {
+    let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let header = data
+        .get(60..64)
+        .filter(|_| data.starts_with(b"MZ"))
+        .map(|offset| u32::from_le_bytes(offset.try_into().unwrap()) as usize)
+        .and_then(|offset| data.get(offset..))
+        .filter(|pe| pe.len() >= 94 && pe.starts_with(b"PE\0\0\x64\xaa") && pe[24..26] == [0x0b, 0x02]);
+    if !header.is_some_and(|pe| matches!(&pe[92..94], [10 | 11, 0])) {
+        return Err(format!("{}: expected an AArch64 EFI loader", path.display()));
+    }
+    Ok(())
+}
+
+/// Recompute from the staged bytes and checkout pins, including the ordered
+/// DarwinBoot patch series. Never trust paths or source IDs from a supplied manifest.
+pub(crate) fn loader_manifest(root: &Path, dir: &Path) -> Result<Value> {
+    let mut files = serde_json::Map::new();
+    for name in LOADER_FILES {
+        let path = dir.join(name);
+        let meta = path.symlink_metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 32 << 20 {
+            return Err(format!("{}: invalid loader bundle member", path.display()));
+        }
+        if name.ends_with(".efi") {
+            check_efi(&path)?;
+        }
+        let digest = super::sha256_file(&path)?;
+        if name == "unixnu.toml" && digest != super::sha256_file(&root.join("kernel/native-vm/gunyah/efi/unixnu.toml"))?
+        {
+            return Err("Gunyah loader configuration differs from the checked-out unixnu.toml".into());
+        }
+        files.insert(name.into(), Value::String(digest));
+    }
+    let darwin = pin("DarwinBoot").commit;
+    let patches = super::patch_signature(darwin, &patch_files(root, &["darwinboot"])?)?;
+    Ok(json!({
+        "format": 1, "architecture": "aarch64",
+        "sources": {"Droid-VM-UniXNU": unixnu_pin(root)?, "DarwinBoot": darwin, "Mu_Basecore": pin("Mu_Basecore").commit},
+        "darwinboot_patches": patches.lines().skip(1).collect::<Vec<_>>(),
+        "files": files,
+    }))
+}
+
+fn loader_notices(sources: &[(&str, &Path)]) -> Result<String> {
+    let mut notices = String::new();
+    for (name, dir) in sources {
+        let license = ["LICENSE", "LICENSE.txt", "License.txt", "LICENSE.md", "License.md", "COPYING"]
+            .iter()
+            .map(|file| dir.join(file))
+            .find(|file| file.is_file())
+            .ok_or_else(|| format!("no licence notice for {name} in {}", dir.display()))?;
+        let text = fs::read_to_string(&license).map_err(|e| format!("{}: {e}", license.display()))?;
+        notices.push_str(&format!("{name}\n\n{text}\n\n"));
+    }
+    Ok(notices)
+}
+
+/// Build the loaders for local disk assembly and a separate redistributable bundle.
 pub(crate) fn loaders(ctx: &Ctx) -> Result<()> {
     // The kernel's pin of UniXNU (kernel/pins.sh): the same commit as Cris's UNIXNU_COMMIT.
     let unixnu = ctx.external("Droid-VM-UniXNU")?;
     need(&unixnu.join("package/build.sh"), "kernel/fetch.sh")?;
+    let expected = unixnu_pin(&ctx.root)?;
+    if git_head(&unixnu).as_deref() != Some(expected.as_str()) {
+        return Err(format!("Droid-VM-UniXNU: expected {expected} from kernel/pins.sh"));
+    }
+    git(&unixnu, &["diff", "--quiet", "HEAD", "--", "package", "LICENSE"])?;
     let mu = ctx.out.join("src/Mu_Basecore");
     fetch(&pin("Mu_Basecore"), &mu, &ctx.log("fetch-Mu_Basecore"))?;
     if !mu.join("MdePkg/Library/BaseFdtLib/libfdt/libfdt/fdt.c").is_file()
@@ -116,6 +226,7 @@ pub(crate) fn loaders(ctx: &Ctx) -> Result<()> {
         )?;
     }
     let darwinboot = ctx.source("DarwinBoot", &["darwinboot"])?;
+    let notices = loader_notices(&[("UniXNU", &unixnu), ("DarwinBoot", &darwinboot), ("Mu_Basecore", &mu)])?;
     let build = ctx.work("efi");
     fs::create_dir_all(&build).map_err(|e| format!("{}: {e}", build.display()))?;
 
@@ -126,6 +237,7 @@ pub(crate) fn loaders(ctx: &Ctx) -> Result<()> {
             .args(["-b", "RELEASE", "-t", "CLANGPDB"])
             .env("UNIXNU_EDK2", &mu)
             .env("UNIXNU_BUILD_DIR", &build)
+            .env("CLANG_BIN", clang_dir()?)
             .env("JOBS", ctx.jobs.to_string()),
         &ctx.log("unixnu"),
         "UniXNU package/build.sh",
@@ -160,39 +272,31 @@ pub(crate) fn loaders(ctx: &Ctx) -> Result<()> {
         |_| {},
     )?;
     let out = build.join("Build/Out/AARCH64-RELEASE");
-    let darwin = find(&build.join("Build"), "DarwinBoot.efi", "RELEASE_CLANGPDB")
+    let darwin = ["build", "Build"]
+        .iter()
+        .map(|base| build.join(base).join("DarwinBoot/RELEASE_CLANGPDB/AARCH64/DarwinBoot.efi"))
+        .find(|path| path.is_file())
         .ok_or_else(|| format!("no DarwinBoot.efi under {}", build.display()))?;
-    copy(&out.join("UniXNU.efi"), &ctx.efi().join("UniXNU.efi"))?;
-    copy(&darwin, &ctx.efi().join("DarwinBoot.efi"))?;
-    println!("loaders: {}", ctx.efi().display());
+    let bundle = ctx.out.join("loaders");
+    copy(&out.join("UniXNU.efi"), &bundle.join("UniXNU.efi"))?;
+    copy(&darwin, &bundle.join("DarwinBoot.efi"))?;
+    copy(&ctx.root.join("kernel/native-vm/gunyah/efi/unixnu.toml"), &bundle.join("unixnu.toml"))?;
+    fs::write(bundle.join("LICENSES.txt"), notices).map_err(|e| format!("loader notices: {e}"))?;
+    let manifest = loader_manifest(&ctx.root, &bundle)?;
+    fs::write(bundle.join("manifest.json"), format!("{manifest:#}\n")).map_err(|e| format!("loader manifest: {e}"))?;
+    for name in ["UniXNU.efi", "DarwinBoot.efi"] {
+        copy(&bundle.join(name), &ctx.efi().join(name))?;
+    }
+    println!("loaders: {} (package with GUNYAH_LOADERS_DIR={})", ctx.efi().display(), bundle.display());
     Ok(())
 }
 
-/// The first FILE under DIR whose path holds PART (Cris's `find -path */DarwinBoot/RELEASE_*/AARCH64/...`).
-fn find(dir: &Path, file: &str, part: &str) -> Option<PathBuf> {
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for entry in fs::read_dir(&d).ok()?.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.file_name().is_some_and(|n| n == file)
-                && path.to_string_lossy().contains(part)
-                && path.to_string_lossy().contains("/AARCH64/")
-            {
-                return Some(path);
-            }
-        }
-    }
-    None
-}
-
 /// The files of the boot disk: where each comes from and where it goes.
-pub(crate) fn disk_files(ctx: &Ctx) -> Vec<(PathBuf, &'static str, bool)> {
+fn disk_files(ctx: &Ctx, config: &Path) -> Vec<(PathBuf, &'static str, bool)> {
     let efi = ctx.efi();
     vec![
         (efi.join("UniXNU.efi"), "::/EFI/BOOT/BOOTAA64.EFI", true),
-        (ctx.root.join("kernel/native-vm/gunyah/efi/unixnu.toml"), "::/EFI/UniXNU/unixnu.toml", true),
+        (config.to_owned(), "::/EFI/UniXNU/unixnu.toml", true),
         (efi.join("DarwinBoot.efi"), "::/EFI/UniXNU/Payloads/DarwinBoot.efi", true),
         (ctx.kernel_kc.clone(), "::/EFI/UniXNU/Payloads/kernel.kc", true),
         (efi.join("kernel.kc.adt"), "::/EFI/UniXNU/Payloads/kernel.kc.adt", true),
@@ -202,9 +306,13 @@ pub(crate) fn disk_files(ctx: &Ctx) -> Vec<(PathBuf, &'static str, bool)> {
     ]
 }
 
-/// droidvm-disk.img: 320 MiB FAT32 named UNIXNU (mtools, as Cris's script).
+/// droidvm-disk.img: 320 MiB FAT32 named UNIXNU.
 pub(crate) fn disk(ctx: &Ctx) -> Result<()> {
-    let files = disk_files(ctx);
+    disk_with_config(ctx, &ctx.root.join("kernel/native-vm/gunyah/efi/unixnu.toml"))
+}
+
+pub(super) fn disk_with_config(ctx: &Ctx, config: &Path) -> Result<()> {
+    let files = disk_files(ctx, config);
     for (path, _, required) in &files {
         if *required {
             need(path, "oneios-tool build gunyah loaders policies adt, and the native-VM kernel")?;
@@ -215,24 +323,8 @@ pub(crate) fn disk(ctx: &Ctx) -> Result<()> {
     let temp = disk.with_extension("img.tmp");
     let _ = fs::remove_file(&temp);
     let result = (|| {
-        let file = fs::File::create(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
-        file.set_len(320 << 20).map_err(|e| format!("{}: {e}", temp.display()))?;
-        drop(file);
-        checked(Command::new("mkfs.vfat").args(["-F", "32", "-n", "UNIXNU"]).arg(&temp), "mkfs.vfat")?;
-        checked(
-            Command::new("mmd").arg("-i").arg(&temp).args([
-                "::/EFI",
-                "::/EFI/BOOT",
-                "::/EFI/UniXNU",
-                "::/EFI/UniXNU/Payloads",
-            ]),
-            "mmd",
-        )?;
-        for (path, target, _) in &files {
-            if path.is_file() {
-                checked(Command::new("mcopy").arg("-i").arg(&temp).arg(path).arg(target), "mcopy")?;
-            }
-        }
+        fs::create_dir_all(&ctx.out).map_err(|e| format!("{}: {e}", ctx.out.display()))?;
+        super::disk::write(&temp, &files)?;
         fs::rename(&temp, &disk).map_err(|e| format!("{}: {e}", disk.display()))
     })();
     if result.is_err() {

@@ -165,6 +165,15 @@ pub fn pinned(profile: &str) -> Result<String> {
 /// `kernel.kc.prelink.json` and `kernel.kc.binds.json` are put into `OUT` only after the audit and the stub check
 /// passed.
 pub fn build(args: &Args) -> Result<Built> {
+    build_for_el1(args, false)
+}
+
+/// Preserve EL1 instructions when pairing a source-built Gunyah XNU template.
+pub fn build_native(args: &Args) -> Result<Built> {
+    build_for_el1(args, true)
+}
+
+fn build_for_el1(args: &Args, native_el1: bool) -> Result<Built> {
     job::step("check");
     let mut needed = vec![&args.kernel, &args.kernelcache, &args.profile, &args.reviewed, &args.pairs, &args.stubs];
     needed.extend(args.more_reviewed.iter());
@@ -231,6 +240,9 @@ pub fn build(args: &Args) -> Result<Built> {
         || -> Result<String> {
             job::step("roots");
             step("roots", vec![cache.to_string(), w("select.json"), args.profile.clone()])?;
+            if native_el1 {
+                return Ok(cache.to_string());
+            }
             job::step("hosted");
             let hosted = w("kernelcache.hosted.macho");
             let _ = std::fs::remove_file(&hosted);

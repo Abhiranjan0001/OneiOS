@@ -25,9 +25,14 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod adt;
 mod crosvm;
-mod firmware;
+mod disk;
+pub(crate) mod firmware;
 mod modules;
 mod policies;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod prepare;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) mod seed;
 mod stage;
 
 use std::env;
@@ -43,7 +48,8 @@ pub(crate) type Result<T> = std::result::Result<T, String>;
 const USAGE: &str = "usage: oneios-tool build gunyah [--build BUILD] [--images DIR] [--kernel-kc FILE] [--addon FILE]
                                 [--serial SERIAL] [--data-gb N] [--force] COMPONENT...
   COMPONENT: host (crosvm edk2 host-mods hugepage), crosvm, edk2, host-mods, hugepage, loaders, policies, adt, disk,
-             stage, all (host loaders policies adt disk)
+             stage, kernel-seed, guest-kit (loaders kernel-seed), all (host loaders policies adt disk)
+  oneios-tool build gunyah prepare --runtime DIR [--source IPSW] [--stage DIR]
   --build      the iOS build (24A446)
   --images     the image set (out/image-gunyah/BUILD): os.img, systemos.img, app.img, data.seed, manifest.json, trust/
   --kernel-kc  the prelinked native-VM kernel (out/kernel-native-vm/BUILD/kernel.kc)
@@ -167,6 +173,7 @@ enum Component {
     HostMods,
     Hugepage,
     Loaders,
+    KernelSeed,
     Policies,
     Adt,
     Disk,
@@ -177,12 +184,14 @@ fn components(word: &str) -> Option<&'static [Component]> {
     use Component::*;
     Some(match word {
         "host" => &[Crosvm, Edk2, HostMods, Hugepage],
+        "guest-kit" => &[Loaders, KernelSeed],
         "all" => &[Crosvm, Edk2, HostMods, Hugepage, Loaders, Policies, Adt, Disk],
         "crosvm" => &[Crosvm],
         "edk2" => &[Edk2],
         "host-mods" => &[HostMods],
         "hugepage" => &[Hugepage],
         "loaders" => &[Loaders],
+        "kernel-seed" => &[KernelSeed],
         "policies" => &[Policies],
         "adt" => &[Adt],
         "disk" => &[Disk],
@@ -429,6 +438,10 @@ fn execute(ctx: &Ctx, component: Component) -> Result<()> {
         Component::HostMods => modules::host_mods(ctx),
         Component::Hugepage => modules::hugepage(ctx),
         Component::Loaders => firmware::loaders(ctx),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Component::KernelSeed => seed::build(ctx),
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        Component::KernelSeed => Err("build gunyah kernel-seed requires a Linux build host".to_owned()),
         Component::Policies => policies::build(ctx),
         #[cfg(any(target_os = "linux", target_os = "android"))]
         Component::Adt => adt::build(ctx),
@@ -524,6 +537,23 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         }
     }
     0
+}
+
+pub(crate) fn prepare(args: &[String]) -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let result = prepare::run(args);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let result: Result<()> = Err({
+        let _ = args;
+        "build gunyah prepare requires Android or Linux".to_owned()
+    });
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("gunyah prepare failed: {error}");
+            1
+        }
+    }
 }
 
 #[cfg(test)]
