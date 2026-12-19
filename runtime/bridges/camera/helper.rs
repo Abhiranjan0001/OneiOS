@@ -231,7 +231,14 @@ pub fn main() -> i32 {
             Some(Kind::Start) => {
                 let still = msg::unpack_dims(message.status).map(|(w, h)| (w as i32, h as i32));
                 let rc = match core.by_role(message.a) {
-                    Some(i) => core.start_with_still(i, message.b as i32, message.c as i32, message.d as i32, still),
+                    Some(i) => core.start_with_raw_still(
+                        i,
+                        message.b as i32,
+                        message.c as i32,
+                        message.d as i32,
+                        still,
+                        message.seq == 1,
+                    ),
                     None => Err(libc::ENODEV),
                 };
                 send_state(channel, &core, rc.err().unwrap_or(0));

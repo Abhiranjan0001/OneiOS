@@ -12,7 +12,7 @@
 #   SM-S906* g0q  SM8450   Galaxy S22+ (docs/s22.md)                Adreno 730, KGSL (kernel 5.10, no udmabuf)
 #   SM-A566* a56x s5e8855  Galaxy A56 (docs/a56.md)                      Xclipse 540, amdgpu
 #   SM-A356B a35x s5e8835 Galaxy A35 5G (docs/a35.md)                   Mali-G68 (2D)
-#   SM-A556* a55x s5e8845  Galaxy A55 (docs/a55.md)                      Xclipse 530, sgpu/amdgpu (2D)
+#   SM-A556* a55x s5e8845  Galaxy A55 (docs/a55.md)                      Xclipse 530, sgpu/amdgpu (gpu=auto)
 #   Mi A3    laurel_sprout SM6125/trinket Xiaomi Mi A3 (docs/laurel-sprout.md) Adreno 610, KGSL (4.14 often lacks udmabuf -> 2D)
 # Stand-in (host tests, scripts/port/test-verify-host.sh): VERIFY_HOST_GETPROP names the getprop to run,
 # VERIFY_HOST_ROOT is prefixed to every /sys and /dev path.
@@ -67,7 +67,7 @@ if [ -r "$R/sys/class/kgsl/kgsl-3d0/device/chipid" ]; then
   cat "$R/sys/class/kgsl/kgsl-3d0/device/chipid" 2>/dev/null || true
 elif [ "$HOST" = a56 ] || [ "$HOST" = a55 ]; then
   # Xclipse (sgpu, the amdgpu UAPI): the render node the A56's fork opened and xnuhost's gpu3d_amdgpu serves when
-  # the session asks for 3D. On the A55 the host row keeps gpu=2d (docs/a55.md).
+  # the session asks for 3D. The A55 tries it with gpu=auto on dma-heap RAM (ram-heap=1, docs/a55.md).
   if [ -e "$R/dev/dri/renderD128" ]; then
     echo "amdgpu render node: /dev/dri/renderD128"
     drv=$(sed -n 's/^DRIVER=//p' "$R/sys/class/drm/renderD128/device/uevent" 2>/dev/null)

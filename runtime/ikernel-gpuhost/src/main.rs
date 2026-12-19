@@ -14,6 +14,9 @@ use gpuhost::host::{say, Host, HostConfig};
 use gpuhost::rvg;
 use gpuhost::scanout;
 
+#[cfg(any(target_os = "android", test))]
+mod pressure;
+
 /// Move the accepted socket into the job. If the OS refuses the thread, dropping the job closes the peer.
 fn gpu_peer_job(peer: OwnedFd, serve: impl FnOnce(OwnedFd) + Send) -> impl FnOnce() + Send {
     move || serve(peer)
@@ -605,11 +608,14 @@ fn main() {
         ),
     };
 
+    let diagnostic_display = display.as_ref().map(Arc::downgrade);
     let host = Host::new(cli.host, say);
     if !host.start(display, cli.surface_ram_mib << 20) {
         std::process::exit(1);
     }
     STARTED.store(true, Ordering::Release);
+    #[cfg(target_os = "android")]
+    pressure::start();
 
     let dump_host = Arc::clone(&host);
     let _ = std::thread::Builder::new().name("signal-dump".into()).spawn(move || {
@@ -620,6 +626,9 @@ fn main() {
                     threads::dump_all();
                 } else {
                     dump_host.dump();
+                    if let Some(display) = diagnostic_display.as_ref().and_then(|d| d.upgrade()) {
+                        display.compare_frames();
+                    }
                 }
             }
         }

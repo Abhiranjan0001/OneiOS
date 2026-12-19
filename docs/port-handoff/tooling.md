@@ -18,8 +18,8 @@
   `tests/abi` using OneiOS's iOS toolchain (`scripts/ios/ios-clang` + `oneios_ios::sign`), preserving each helper's
   architecture (`arm64e` / `arm64`), minimum iOS version (`27.0` / `16.0` / `15.0`), entitlements (`idroid-dns`,
   `idroid-installd`), bundle plists, and root layout under `guest/`. Shares SHA-256 stamped build caches under
-  `out/ikernel-cache/guest`, honors `--jobs` (all CPUs by default), supports `--guest-parts`, and skips the four
-  Metal-shader tests cleanly on Linux when neither macOS Xcode nor `IOS_METALLIB` is present.
+  `out/ikernel-cache/guest`, honors `--jobs` (all CPUs by default), supports `--guest-parts`, and embeds
+  shader source for guest compilation on Linux when `IOS_METALLIB` is absent.
 - Wired `oneios-tool build ikernel fwprep` to default to the Rust `oneios-fwprep` crate (building standalone
   GPL-3.0-or-later Android `bin/fwprep` and host `host/fwprep` binaries via a cached wrapper seeded from
   `tools/oneios-tool/Cargo.lock`, or directly from the workspace if `oneios-fwprep` declares a `fwprep` binary), with

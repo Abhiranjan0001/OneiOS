@@ -69,7 +69,7 @@ pub const PARTS: &[Part] = &[
         guest: &[],
         raw: &["oneios inner:"],
     },
-    Part { name: "memory", host: &["memory:"], guest: &[], raw: &[] },
+    Part { name: "memory", host: &["memory:", "ikernel: jetsam:"], guest: &[], raw: &[] },
     Part { name: "disks", host: &["disk "], guest: &[], raw: &[] },
     Part { name: "virtio", host: &["virtio"], guest: &[], raw: &[] },
     Part { name: "tasks", host: &["tasks:", "thread "], guest: &[], raw: &[] },
@@ -77,7 +77,7 @@ pub const PARTS: &[Part] = &[
     Part { name: "perf", host: &["perf:", "emulated:"], guest: &[], raw: &[] },
     Part { name: "thermal", host: &["thermal:"], guest: &[], raw: &[] },
     Part { name: "display", host: &["display:", "guest ready"], guest: &[], raw: &[] },
-    Part { name: "gpu", host: &["gpu:", "drm2kgsl:"], guest: &[], raw: &[] },
+    Part { name: "gpu", host: &["gpu:", "drm2kgsl:", "gpu-host:", "ikernel: gpu-host ("], guest: &[], raw: &[] },
     Part { name: "input", host: &["input:"], guest: &[], raw: &[] },
     Part { name: "brightness", host: &["brightness:"], guest: &[], raw: &[] },
     Part { name: "haptics", host: &["haptics:"], guest: &[], raw: &[] },
@@ -96,7 +96,14 @@ pub const PARTS: &[Part] = &[
     Part { name: "usb", host: &["usb:"], guest: &[], raw: &[] },
     Part {
         name: "return",
-        host: &["stopping:", "return:", "exit ", "the guest asked for a restart", "the guest restarted"],
+        host: &[
+            "stopping:",
+            "return:",
+            "exit ",
+            "the guest asked for a restart",
+            "the guest restarted",
+            "ikernel: end:",
+        ],
         guest: &[],
         raw: &[],
     },
@@ -196,13 +203,16 @@ pub fn part_of(r: &Rec) -> Option<usize> {
             b'g' => {
                 if t.starts_with("guest ready") {
                     Some(8)
-                } else if t.starts_with("gpu:") {
+                } else if t.starts_with("gpu:") || t.starts_with("gpu-host:") {
                     Some(9)
                 } else {
                     None
                 }
             }
             b'i' if t.starts_with("input:") => Some(10),
+            b'i' if t.starts_with("ikernel: jetsam:") => Some(1),
+            b'i' if t.starts_with("ikernel: gpu-host (") => Some(9),
+            b'i' if t.starts_with("ikernel: end:") => Some(20),
             b'b' => {
                 if t.starts_with("brightness:") {
                     Some(11)
@@ -341,9 +351,34 @@ fn is_zero_word(w: Option<&str>) -> bool {
     matches!(w.map(|w| w.trim_end_matches([':', '.'])), Some("0") | Some("+0") | Some("0.0"))
 }
 
-/// Whether a line names a problem: one of PROBLEM_WORDS in a clause (split at `,;()`) that is not a zero count
+/// iKernel logs this only after sending the kill. A guest SIGKILL request or the
+/// count of processes stopped on return says nothing about memory pressure.
+pub(crate) fn ikernel_jetsam(text: &str) -> bool {
+    text.starts_with("ikernel: jetsam: pid ") && text.contains(" shed at memory level ")
+}
+
+pub(crate) fn gpu_host_oom(text: &str) -> bool {
+    text.starts_with("gpu-host: ")
+        && (text.contains("Out of memory")
+            || (text.contains("memory allocation of ") && text.contains(" bytes failed")))
+}
+
+// The Objective-C selector ends in ':error:' for successful compilations too.
+fn reims_detail(text: &str) -> Option<&str> {
+    let msg = text.strip_prefix("gpu-host: reims-vgpu: ")?;
+    Some(msg.split_once(":error:: ")?.1)
+}
+
+/// Whether a line names a problem: a native failure or one of PROBLEM_WORDS in a clause (split at `,;()`) that is not a zero count
 /// (`0 failed`, `+0 dropped`, `0 of the guest's refused`, `failed 0`).
 pub fn problem(text: &str) -> bool {
+    if ikernel_jetsam(text)
+        || gpu_host_oom(text)
+        || (text.starts_with("gpu-host: metal2vulkan: the driver ended ") && text.contains(" with signal "))
+    {
+        return true;
+    }
+    let text = reims_detail(text).unwrap_or(text);
     let mask = problem_word_mask(text);
     if mask == 0 {
         return false;
@@ -391,6 +426,20 @@ fn short(text: &str, max: usize) -> String {
         let cut: String = text.chars().take(max.saturating_sub(3)).collect();
         format!("{cut}...")
     }
+}
+
+/// Keep the memory level or pipeline error visible even with a long executable
+/// path or Objective-C selector. The line number points to the full message.
+fn part_detail(text: &str, max: usize) -> String {
+    if ikernel_jetsam(text) {
+        if let (Some((pid, _)), Some((_, level))) = (text.split_once(" ("), text.rsplit_once(") shed at ")) {
+            return short(&format!("{pid} shed at {level}"), max);
+        }
+    }
+    if let Some(detail) = reims_detail(text) {
+        return short(&format!("gpu-host: reims-vgpu: {detail}"), max);
+    }
+    short(text, max)
 }
 
 /// One stage of a boot: its name and the first record that shows it.
@@ -485,7 +534,10 @@ fn ending(recs: &[Rec]) -> Option<(&Rec, String)> {
         let t = r.text.as_str();
         match r.src {
             Src::Host(_) => {
-                t.starts_with("exit ") || t.starts_with("stopping: ") || t.starts_with("the guest asked for a restart")
+                t.starts_with("exit ")
+                    || t.starts_with("ikernel: end: ")
+                    || t.starts_with("stopping: ")
+                    || t.starts_with("the guest asked for a restart")
             }
             Src::Guest => t.starts_with("panic(") || oneios_common::panic_head(t).is_some(),
             Src::Raw => signal(r),
@@ -519,6 +571,7 @@ struct BootTally<'a> {
     stats: [PartStats<'a>; PARTS.len()],
     errors: usize,
     first_error: Option<&'a Rec>,
+    first_gpu_oom: Option<&'a Rec>,
     panics: usize,
     exceptions: usize,
     traps: usize,
@@ -535,6 +588,7 @@ impl<'a> Default for BootTally<'a> {
             stats: [PartStats::default(); PARTS.len()],
             errors: 0,
             first_error: None,
+            first_gpu_oom: None,
             panics: 0,
             exceptions: 0,
             traps: 0,
@@ -566,6 +620,8 @@ impl<'a> BootTally<'a> {
                 Src::Guest if t.starts_with("memorystatus: ") && (t.contains("SIGKILL") || t.contains("killing")) => {
                     acc.jetsam += 1
                 }
+                Src::Host(_) if ikernel_jetsam(t) => acc.jetsam += 1,
+                Src::Host(_) if acc.first_gpu_oom.is_none() && gpu_host_oom(t) => acc.first_gpu_oom = Some(r),
                 Src::Host(_) if t.starts_with("tasks: pid ") && t.contains(" trap kind ") => acc.traps += 1,
                 Src::Host(_) if t.starts_with("tasks: pid ") && t.contains(" died on its own") => acc.died += 1,
                 Src::Host(_) if t.starts_with("virtio ") && t.contains(" none returned in ") => acc.held += 1,
@@ -605,6 +661,7 @@ impl<'a> BootTally<'a> {
             }
         }
         self.errors += other.errors;
+        self.first_gpu_oom = self.first_gpu_oom.or(other.first_gpu_oom);
         if self.first_error.is_none() {
             self.first_error = other.first_error;
         }
@@ -753,7 +810,7 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
                 s.lines,
                 problems,
                 at(last.time),
-                short(&last.text, 100)
+                part_detail(&last.text, 100)
             );
             if let Some(f) = s.first_problem {
                 let _ = writeln!(
@@ -762,7 +819,7 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
                     "",
                     "",
                     at(f.time),
-                    short(&f.text, 90),
+                    part_detail(&f.text, 90),
                     f.line
                 );
             }
@@ -771,6 +828,10 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
             out,
             "crashes and kills: {panics} panic(s), {exceptions} exception(s) (sheng-exc), {traps} fatal trap line(s) of tasks, {died} task(s) died on their own, {jetsam} jetsam kill(s); {held} virtio queue(s) held chains"
         );
+        if let Some(r) = tally.first_gpu_oom {
+            let _ =
+                writeln!(out, "GPU host out of memory at {} (line {}): {}", at(r.time), r.line, short(&r.text, 120));
+        }
         if gestures > 0 {
             let _ = writeln!(
                 out,

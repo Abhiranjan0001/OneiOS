@@ -64,6 +64,10 @@ pub struct Settings {
     pub vsync: bool,
     /// ikernel-swap-release=1|0 (1): swap-release pacing in `ikernel` (`0` sets `IKERNEL_SWAP_RELEASE=0`)
     pub swap_release: bool,
+    /// ikernel-swap-pacing=1|0 (1): limit compositor lead on the S24 Ultra with the staged GPU driver.
+    pub swap_pacing: bool,
+    /// ikernel-home-grid=1|0 (1): consumed by V54 guest preparation before takeover.
+    pub home_grid: bool,
     /// ikernel-refresh-source=kms|legacy (kms): refresh cadence source in `ikernel-gpuhost` (`legacy` sets `IKERNEL_REFRESH_LEGACY=1`)
     pub refresh_source: RefreshSource,
     /// ikernel-gpu-deadline-submit=1|0 (1): deadline-paced GPU submission in `ikernel-gpuhost` (`0` sets `IKERNEL_GPU_DEADLINE_SUBMIT=0`)
@@ -95,6 +99,8 @@ const KEYS: &[&str] = &[
     "ikernel-log",
     "ikernel-vsync",
     "ikernel-swap-release",
+    "ikernel-swap-pacing",
+    "ikernel-home-grid",
     "ikernel-refresh-source",
     "ikernel-gpu-deadline-submit",
     "ikernel-scanout-ubwc",
@@ -121,6 +127,8 @@ impl Default for Settings {
             log: String::new(),
             vsync: true,
             swap_release: true,
+            swap_pacing: true,
+            home_grid: true,
             refresh_source: RefreshSource::Kms,
             gpu_deadline_submit: true,
             scanout_ubwc: true,
@@ -194,6 +202,8 @@ impl Settings {
             }
             "ikernel-vsync" => self.vsync = parse_bool(value)?,
             "ikernel-swap-release" => self.swap_release = parse_bool(value)?,
+            "ikernel-swap-pacing" => self.swap_pacing = parse_bool(value)?,
+            "ikernel-home-grid" => self.home_grid = parse_bool(value)?,
             "ikernel-refresh-source" => {
                 self.refresh_source = match value {
                     "kms" => RefreshSource::Kms,
@@ -243,6 +253,8 @@ impl Settings {
                 "ikernel-log" => self.log.clone_from(&lower.log),
                 "ikernel-vsync" => self.vsync = lower.vsync,
                 "ikernel-swap-release" => self.swap_release = lower.swap_release,
+                "ikernel-swap-pacing" => self.swap_pacing = lower.swap_pacing,
+                "ikernel-home-grid" => self.home_grid = lower.home_grid,
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
                 "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = lower.gpu_deadline_submit,
                 "ikernel-hdr" => self.hdr = lower.hdr,
@@ -623,6 +635,8 @@ mod tests {
         let mut s = Settings::default();
         assert!(s.vsync);
         assert!(s.swap_release);
+        assert!(s.swap_pacing);
+        assert!(s.home_grid);
         assert_eq!(s.refresh_source, RefreshSource::Kms);
         assert!(s.gpu_deadline_submit);
         assert!(s.scanout_ubwc);
@@ -632,6 +646,8 @@ mod tests {
         // Invalid values are rejected without mutating defaults.
         assert_eq!(s.set("ikernel-vsync", "2"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-swap-release", "maybe"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-swap-pacing", "2"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-home-grid", "2"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-refresh-source", "vrr"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-gpu-deadline-submit", ""), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-scanout-ubwc", "auto"), Err(KeyError::Bad));
@@ -646,6 +662,8 @@ mod tests {
         let mut lower = Settings::default();
         lower.set("ikernel-vsync", "1").unwrap();
         lower.set("ikernel-swap-release", "0").unwrap();
+        lower.set("ikernel-swap-pacing", "0").unwrap();
+        lower.set("ikernel-home-grid", "0").unwrap();
         lower.set("ikernel-refresh-source", "kms").unwrap();
         lower.set("ikernel-gpu-deadline-submit", "0").unwrap();
         lower.set("ikernel-hdr", "1").unwrap();
@@ -654,6 +672,8 @@ mod tests {
         s.merge_under(&lower);
         assert!(!s.vsync, "higher layer vsync=0 wins");
         assert!(!s.swap_release, "lower layer swap-release=0 fills unset higher key");
+        assert!(!s.swap_pacing && s.was_set("ikernel-swap-pacing"));
+        assert!(!s.home_grid && s.was_set("ikernel-home-grid"));
         assert_eq!(s.refresh_source, RefreshSource::Legacy, "higher layer refresh-source=legacy wins");
         assert!(!s.gpu_deadline_submit, "lower layer gpu-deadline-submit=0 fills unset higher key");
         assert!(!s.hdr);

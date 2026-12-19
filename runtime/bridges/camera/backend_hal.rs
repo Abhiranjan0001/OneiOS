@@ -420,20 +420,21 @@ pub fn configure_stream_plan(
     plan
 }
 
-fn put_yuv_output_stream(
+fn put_output_stream(
     p: &mut impl Parcel,
     id: i32,
     width: i32,
     height: i32,
     physical_camera_id: &str,
     dataspace: i32,
+    format: i32,
 ) {
     let stream = put_begin(p); //   Stream
     p.write_i32(id); //     id
     p.write_i32(0); //     streamType OUTPUT
     p.write_i32(width);
     p.write_i32(height);
-    p.write_i32(FORMAT_YCBCR_420_888);
+    p.write_i32(format);
     p.write_i64(USAGE_CPU_READ_OFTEN); //     usage: the consumer's
     p.write_i32(dataspace);
     p.write_i32(0); //     rotation 0
@@ -450,11 +451,17 @@ fn put_yuv_output_stream(
 /// Writes an AIDL `StreamConfiguration` parcelable for one YCbCr_420_888 CPU-readable preview stream
 /// and an optional second YCbCr_420_888 still stream (`STILL_STREAM`).
 pub fn write_stream_configuration(p: &mut impl Parcel, spec: &StreamConfigSpec<'_>) {
+    write_configuration_with_still_format(p, spec, FORMAT_YCBCR_420_888);
+}
+
+fn write_configuration_with_still_format(p: &mut impl Parcel, spec: &StreamConfigSpec<'_>, format: i32) {
     let config = put_begin(p); // StreamConfiguration
     p.write_i32(if spec.still.is_some() { 2 } else { 1 }); //   streams
-    put_yuv_output_stream(p, 0, spec.width, spec.height, spec.physical_camera_id, spec.dataspace);
+    put_output_stream(p, 0, spec.width, spec.height, spec.physical_camera_id, spec.dataspace, FORMAT_YCBCR_420_888);
     if let Some((sw, sh)) = spec.still {
-        put_yuv_output_stream(p, STILL_STREAM, sw, sh, spec.physical_camera_id, spec.dataspace);
+        // Camera3 requires HAL_DATASPACE_ARBITRARY for raw sensor data.
+        let dataspace = if format == FORMAT_YCBCR_420_888 { spec.dataspace } else { 1 };
+        put_output_stream(p, STILL_STREAM, sw, sh, spec.physical_camera_id, dataspace, format);
     }
     p.write_i32(0); //   operationMode NORMAL_MODE
     put_metadata(p, spec.session_params); //   sessionParams
@@ -636,6 +643,26 @@ pub fn read_results_with_meta(
     on_meta: &mut impl FnMut(u32, i64, &[u8]),
     done: &mut impl FnMut(Returned),
 ) {
+    read_results_with_physical(
+        p,
+        want_meta,
+        &mut |frame, physical, size, bytes| {
+            if physical.is_none() {
+                on_meta(frame, size, bytes);
+            }
+        },
+        done,
+    );
+}
+
+/// Physical sensor results share the logical result's FIFO. Even sensors we
+/// do not display must be consumed before reading the next logical frame.
+fn read_results_with_physical(
+    p: &mut impl Parcel,
+    want_meta: bool,
+    on_meta: &mut impl FnMut(u32, Option<&str>, i64, &[u8]),
+    done: &mut impl FnMut(Returned),
+) {
     let Some(count) = p.read_i32() else { return };
     for _ in 0..count.max(0) {
         let Some(end) = get_begin(p) else { return };
@@ -645,17 +672,59 @@ pub fn read_results_with_meta(
             let fmq_size = p.read_i64()?;
             if want_meta {
                 let meta = get_metadata(p)?;
-                on_meta(frame as u32, fmq_size, &meta);
+                on_meta(frame as u32, None, fmq_size, &meta);
             } else {
                 skip_parcelable(p).then_some(())?;
             }
             Some((frame, p.read_i32()?))
         })();
         let Some((frame, buffers)) = head else { return };
-        for _ in 0..buffers.max(0) {
-            if !take_stream_buffer(p, frame as u32, true, done) {
+        // A physical camera's color calibration follows the buffers on the
+        // wire. Apply it before handing the associated RAW image to the sink.
+        let mut pending = [None; 2];
+        for slot in 0..buffers.max(0) {
+            if !take_stream_buffer(p, frame as u32, true, &mut |r| {
+                if let Some(entry) = pending.get_mut(slot as usize) {
+                    *entry = Some(r);
+                } else {
+                    done(r);
+                }
+            }) {
+                for r in pending.into_iter().flatten() {
+                    done(r);
+                }
                 return;
             }
+        }
+        if want_meta && p.position() < end {
+            // inputBuffer, partialResult, PhysicalCameraMetadata[]
+            let tail = (|| {
+                skip_parcelable(p).then_some(())?;
+                p.read_i32()?;
+                if p.position() == end {
+                    return Some(());
+                }
+                let count = p.read_i32()?;
+                (0..=crate::meta::CAM_MAX_LIST as i32).contains(&count).then_some(())?;
+                for _ in 0..count {
+                    let limit = get_begin(p)?;
+                    (limit <= end).then_some(())?;
+                    let size = p.read_i64()?;
+                    let id = p.read_string()?;
+                    let meta = get_metadata(p)?;
+                    (p.position() <= limit && p.set_position(limit)).then_some(())?;
+                    on_meta(frame as u32, Some(&id), size, &meta);
+                }
+                Some(())
+            })();
+            if tail.is_none() {
+                // The next queue offset is unknowable. Retire the queue
+                // but continue returning buffers and inline metadata.
+                on_meta(frame as u32, Some(""), -1, &[]);
+            }
+        }
+        for r in pending.into_iter().flatten() {
+            done(r);
         }
         if !p.set_position(end) {
             return;
@@ -988,6 +1057,11 @@ pub fn discover_provider_instances(root: &str, env_override: Option<&str>) -> Ve
 }
 
 // ---- Camera2 capture-request metadata tags (verified against Android NDK 28 NdkCameraMetadataTags.h) ------------
+#[cfg(any(target_os = "android", test))]
+mod fmq;
+pub mod quality;
+#[cfg(any(target_os = "android", test))]
+mod raw;
 pub const TAG_CONTROL_AE_EXPOSURE_COMPENSATION: u32 = 0x0001_0001; // int32
 pub const TAG_CONTROL_AE_LOCK: u32 = 0x0001_0002; // byte (0=OFF, 1=ON)
 pub const TAG_CONTROL_AE_MODE: u32 = 0x0001_0003; // byte (0=OFF, 1=ON, 2=ON_AUTO_FLASH, 3=ON_ALWAYS_FLASH)
@@ -1004,6 +1078,7 @@ pub const TAG_CONTROL_AF_STATE: u32 = 0x0001_0020; // byte
 pub const TAG_CONTROL_ZOOM_RATIO: u32 = 0x0001_002f; // float
 pub const TAG_FLASH_MODE: u32 = 0x0004_0002; // byte (0=OFF, 1=SINGLE, 2=TORCH)
 pub const TAG_LENS_FOCUS_DISTANCE: u32 = 0x0008_0003; // float (diopters)
+pub const TAG_LENS_STATE: u32 = 0x0008_0009; // byte (0=STATIONARY, 1=MOVING)
 pub const TAG_SCALER_CROP_REGION: u32 = 0x000d_0000; // int32[4] ([x, y, width, height])
 pub const TAG_SENSOR_EXPOSURE_TIME: u32 = 0x000e_0000; // int64 (nanoseconds)
 pub const TAG_SENSOR_SENSITIVITY: u32 = 0x000e_0002; // int32 (ISO)
@@ -1162,6 +1237,7 @@ pub fn patch_camera_metadata(base: &[u8], overrides: &[MetaOverride]) -> Option<
 /// active sensor's exact active-array coordinates, EV step/range, AF modes, focus diopter range, and zoom limits.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ControlCaps {
+    pub still_quality_keys: Vec<u32>,
     /// `ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE` `[left, top, width, height]`.
     pub active_array: [i32; 4],
     /// Actual preview dimensions in sensor orientation, before guest rotation.
@@ -1187,6 +1263,7 @@ pub struct ControlCaps {
 impl ControlCaps {
     pub const fn empty() -> Self {
         Self {
+            still_quality_keys: Vec::new(),
             active_array: [0, 0, 0, 0],
             preview_size: [0, 0],
             ae_comp_step: (1, 3),
@@ -1220,6 +1297,7 @@ impl ControlCaps {
         let ae_comp_step = if cam.ae_comp_step.0 > 0 && cam.ae_comp_step.1 > 0 { cam.ae_comp_step } else { (1, 3) };
         let ae_comp_range = if cam.ae_comp_range[0] <= cam.ae_comp_range[1] { cam.ae_comp_range } else { [-12, 12] };
         Self {
+            still_quality_keys: quality::supported(&cam.modes),
             active_array,
             preview_size: [fallback_w, fallback_h],
             ae_comp_step,
@@ -1274,13 +1352,48 @@ impl ControlCaps {
             return requested;
         }
         let fallback_order: &[u8] = match requested {
-            4 => &[3, 1, 0],
-            3 => &[4, 1, 0],
+            4 => &[3, 1, 2, 0],
+            3 => &[4, 1, 2, 0],
             1 => &[2, 4, 3, 0],
-            2 => &[1, 4, 0],
-            _ => &[0, 4, 1],
+            2 => &[1, 4, 3, 0],
+            5 => &[4, 3, 1, 2, 0],
+            _ => &[0, 4, 3, 1, 2],
         };
         fallback_order.iter().copied().find(|m| self.af_modes.contains(m)).unwrap_or(self.af_modes[0])
+    }
+
+    /// Keep the guest's requested AF mode so a lens switch can restore it. If
+    /// continuous AF resolves to AUTO/MACRO, that mode needs an explicit START
+    /// on entry and on each new metering point. Conversely, START locks a
+    /// continuous-only lens until CANCEL, even after we send IDLE.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn apply_control(
+        &self,
+        state: &mut crate::msg::ControlState,
+        command: crate::msg::CameraControl,
+    ) -> bool {
+        use crate::msg::CameraControl;
+        let previous = *state;
+        let armed = state.apply(command);
+        let Some(mode) = state.af_mode else { return armed };
+        let resolved = self.resolve_af_mode(mode);
+        if matches!(mode, 3 | 4) {
+            if matches!(resolved, 1 | 2) && (previous.af_mode != state.af_mode || previous.af_region != state.af_region)
+            {
+                return state.apply(CameraControl::AfTrigger(1));
+            }
+            if matches!(resolved, 3 | 4)
+                && matches!(previous.af_mode, Some(1 | 2))
+                && previous.af_mode.map(|m| self.resolve_af_mode(m)) == Some(resolved)
+            {
+                return state.apply(CameraControl::AfTrigger(2));
+            }
+        }
+        if armed && matches!(resolved, 0 | 5) {
+            state.af_trigger = 0;
+            return false;
+        }
+        armed
     }
 
     /// Don't turn AE off on lenses that cannot honor the manual sensor requests.
@@ -1525,7 +1638,14 @@ pub struct ResultAe {
     pub zoom_ratio: f32,
     pub ae_state: u8,
     pub af_state: u8,
+    /// Partial results can deliver AF and AE separately. A new timestamp
+    /// or ISO reading does not make an older convergence state current.
+    pub ae_state_frame: Option<u32>,
+    pub af_state_frame: Option<u32>,
+    /// Independent of AF. A manual distance change can also move the lens.
+    pub lens_motion: Option<(u32, bool)>,
     pub ae_comp: i32,
+    pub has_ae_comp: bool,
     /// Zero is a real infinity reading, distinct from no lens result yet.
     pub focus_distance: Option<f32>,
 }
@@ -1539,9 +1659,37 @@ impl ResultAe {
             zoom_ratio: 0.0,
             ae_state: 0,
             af_state: 0,
+            ae_state_frame: None,
+            af_state_frame: None,
+            lens_motion: None,
             ae_comp: 0,
+            has_ae_comp: false,
             focus_distance: None,
         }
+    }
+
+    /// Latest preview results, reset on camera open. The low byte is the
+    /// inverse of the manual position mapping. A missing reading must not
+    /// turn into a claim that the lens is at infinity.
+    pub fn preview_feedback(&self, caps: &ControlCaps) -> u32 {
+        let mut word = 0;
+        if let (Some(distance), Some(max)) = (self.focus_distance, caps.min_focus_distance) {
+            if max.is_finite() && max > 0.0 && distance.is_finite() && distance >= 0.0 {
+                word |= 0x100 | ((1.0 - distance / max).clamp(0.0, 1.0) * 255.0).round() as u32;
+            }
+        }
+        if matches!(self.af_state, 1 | 3) {
+            word |= 0x200; // passive or active scan
+        }
+        if matches!(self.ae_state, 1 | 5) {
+            word |= 0x400; // searching or precapture
+        }
+        let (n, d) = caps.ae_comp_step;
+        if self.has_ae_comp && n > 0 && d > 0 {
+            let milli = (1000.0 * self.ae_comp as f64 * n as f64 / d as f64).round() as i16;
+            word |= 0x800 | ((milli as u32) << 16);
+        }
+        word
     }
 
     #[cfg(any(target_os = "android", test))]
@@ -1555,6 +1703,36 @@ impl ResultAe {
         }
     }
 
+    /// A lens switch can replay a lock while the first results are still in
+    /// flight. Only fill missing fields. Later samples must never move a lock.
+    #[cfg(any(target_os = "android", test))]
+    fn complete_locks(&mut self, live: &Self, controls: crate::msg::ControlState) -> bool {
+        let mut changed = false;
+        if controls.af_mode == Some(0)
+            && controls.manual_focus.is_none()
+            && self.focus_distance.is_none()
+            && live.focus_distance.is_some()
+        {
+            self.focus_distance = live.focus_distance;
+            changed = true;
+        }
+        if controls.ae_mode == Some(0)
+            && ((controls.iso.is_none() && self.iso == 0)
+                || (controls.exposure_duration_ns.is_none() && self.exposure_ns == 0))
+            && (controls.iso.is_some() || self.iso > 0 || live.iso > 0)
+            && (controls.exposure_duration_ns.is_some() || self.exposure_ns > 0 || live.exposure_ns > 0)
+        {
+            if self.iso == 0 {
+                self.iso = live.iso;
+            }
+            if self.exposure_ns == 0 {
+                self.exposure_ns = live.exposure_ns;
+            }
+            changed = true;
+        }
+        changed
+    }
+
     /// The preview template can contain infinity and a default ISO/time unrelated to
     /// the current scene. Snapshot the live values on lock or a partial manual request.
     /// Keep these defaults separate from guest controls so clearing ISO or duration
@@ -1563,6 +1741,9 @@ impl ResultAe {
     fn manual_defaults(&self, mut controls: crate::msg::ControlState) -> crate::msg::ControlState {
         if controls.af_mode == Some(0) && controls.manual_focus.is_none() {
             controls.manual_focus = self.focus_distance.map(crate::msg::ManualFocus::Distance);
+            if controls.manual_focus.is_none() {
+                controls.af_mode = None;
+            }
         }
         if controls.ae_mode == Some(0) {
             if self.iso > 0 {
@@ -1570,6 +1751,11 @@ impl ResultAe {
             }
             if self.exposure_ns > 0 {
                 controls.exposure_duration_ns.get_or_insert(self.exposure_ns);
+            }
+            if controls.iso.is_none() || controls.exposure_duration_ns.is_none() {
+                controls.ae_mode = Some(1);
+                controls.iso = None;
+                controls.exposure_duration_ns = None;
             }
         }
         controls
@@ -1609,21 +1795,33 @@ impl ResultAe {
             }
         }
         if let Ok(e) = find(meta, TAG_CONTROL_AE_STATE) {
-            if e.ty == CAM_META_BYTE && e.count >= 1 {
+            if e.ty == CAM_META_BYTE && e.count >= 1 && self.ae_state_frame.is_none_or(|last| frame >= last) {
                 self.ae_state = e.data[0];
+                self.ae_state_frame = Some(frame);
                 self.frame = frame;
             }
         }
         if let Ok(e) = find(meta, TAG_CONTROL_AF_STATE) {
-            if e.ty == CAM_META_BYTE && e.count >= 1 {
+            if e.ty == CAM_META_BYTE && e.count >= 1 && self.af_state_frame.is_none_or(|last| frame >= last) {
                 self.af_state = e.data[0];
+                self.af_state_frame = Some(frame);
                 self.frame = frame;
             }
         }
         if let Ok(e) = find(meta, TAG_CONTROL_AE_EXPOSURE_COMPENSATION) {
             if e.ty == CAM_META_INT32 && e.count >= 1 {
                 self.ae_comp = e.i32_at(0);
+                self.has_ae_comp = true;
                 self.frame = frame;
+            }
+        }
+        if let Ok(e) = find(meta, TAG_LENS_STATE) {
+            if e.ty == CAM_META_BYTE
+                && e.count == 1
+                && e.data[0] <= 1
+                && self.lens_motion.is_none_or(|(f, _)| frame >= f)
+            {
+                self.lens_motion = Some((frame, e.data[0] == 1));
             }
         }
         if let Ok(e) = find(meta, TAG_LENS_FOCUS_DISTANCE) {
@@ -1638,17 +1836,35 @@ impl ResultAe {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct StillAsk {
+    shot: (i32, u32),
+    queued: std::time::Instant,
+    retried: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Shutter {
+    Preview,
+    Refocus,
+    Ready,
+    FailedLock,
+    Deadline,
+}
+
 /// Tracks queued and in-flight still capture requests on `STILL_STREAM` (adapted from PR #291 `StillPlan`).
 #[derive(Debug, Default)]
 pub struct StillPlan {
-    asks: std::collections::VecDeque<(i32, u32)>,
-    armed: Option<(i32, u32)>,
-    inflight: Vec<(u32, i32, u32)>,
+    asks: std::collections::VecDeque<StillAsk>,
+    armed: Option<StillAsk>,
+    inflight: Vec<(u32, StillAsk)>,
+    /// First request that can reflect the current control settings.
+    metering_from: u32,
 }
 
 impl StillPlan {
     pub const fn new() -> Self {
-        Self { asks: std::collections::VecDeque::new(), armed: None, inflight: Vec::new() }
+        Self { asks: std::collections::VecDeque::new(), armed: None, inflight: Vec::new(), metering_from: 0 }
     }
 
     /// Enqueues a still request `(bias_milli, tag)`, keeping at most [`STILL_ASKS_MAX`] pending asks.
@@ -1656,7 +1872,53 @@ impl StillPlan {
         if self.asks.len() >= STILL_ASKS_MAX {
             self.asks.pop_front();
         }
-        self.asks.push_back((bias_milli, tag));
+        self.asks.push_back(StillAsk { shot: (bias_milli, tag), queued: std::time::Instant::now(), retried: false });
+    }
+
+    /// Called only when a preview request is about to be submitted. Keep
+    /// streaming while the camera meters, including during cold startup
+    /// where initial results may be FMQ-only. Each shutter has its own
+    /// deadline, independent of subsequent slider changes and AF retries.
+    pub fn shutter(&mut self, now: std::time::Instant, result: &ResultAe, af: u8, auto_exposure: bool) -> Shutter {
+        use std::time::Duration;
+        let Some(ask) = self.asks.front_mut() else { return Shutter::Preview };
+        let age = now.saturating_duration_since(ask.queued);
+        let ae_ready = !auto_exposure
+            || (result.ae_state_frame.is_some_and(|f| f >= self.metering_from) && matches!(result.ae_state, 2..=4)); // converged, locked, flash required
+        let af_frame = result.af_state_frame.filter(|&f| f >= self.metering_from);
+        let af_ready = match af {
+            1 | 2 => af_frame.is_some() && result.af_state == 4,
+            3 | 4 => af_frame.is_some() && matches!(result.af_state, 2 | 4),
+            _ => true, // manual, fixed or EDOF
+        };
+        let moving = result.lens_motion.is_some_and(|(f, moving)| f >= self.metering_from && moving);
+        if ae_ready && af_ready && !moving {
+            return Shutter::Ready;
+        }
+        let single = matches!(af, 1 | 2) && af_frame.is_some();
+        let retry_window = Duration::from_millis(600);
+        if ae_ready && single && !moving && (ask.retried || age >= retry_window) && result.af_state == 5 {
+            return Shutter::FailedLock;
+        }
+        // Both S24 Ultra teles were still actively scanning at 850 ms on a
+        // low-contrast wall. Only extend an actual scan or lens movement,
+        // never a missing reading, passive search or unmetered exposure.
+        let deadline_ms = if ae_ready && (moving || (single && result.af_state == 3)) { 1700 } else { 850 };
+        if age >= Duration::from_millis(deadline_ms) {
+            return Shutter::Deadline;
+        }
+        // AUTO/MACRO may report NOT_FOCUSED_LOCKED or stay INACTIVE
+        // after a lens switch. Give one new scan time to complete.
+        if single
+            && !moving
+            && !ask.retried
+            && age < retry_window
+            && af_frame.is_some_and(|f| result.af_state == 5 || (result.af_state == 0 && f - self.metering_from >= 3))
+        {
+            ask.retried = true;
+            return Shutter::Refocus;
+        }
+        Shutter::Preview
     }
 
     /// Arms the oldest queued still when none is armed and a still buffer is free.
@@ -1665,30 +1927,29 @@ impl StillPlan {
             return None;
         }
         self.armed = self.asks.pop_front();
-        self.armed
+        self.armed.map(|a| a.shot)
     }
 
     /// Binds the armed still to capture request `frame` and returns `(bias_milli, tag)`.
     pub fn attach(&mut self, frame: u32) -> Option<(i32, u32)> {
-        let (bias, tag) = self.armed.take()?;
-        self.inflight.retain(|&(f, _, _)| (frame.wrapping_sub(f) as i32) < 64);
-        self.inflight.push((frame, bias, tag));
-        Some((bias, tag))
+        let ask = self.armed.take()?;
+        self.inflight.retain(|&(f, _)| (frame.wrapping_sub(f) as i32) < 64);
+        self.inflight.push((frame, ask));
+        Some(ask.shot)
     }
 
     /// Re-queues an in-flight still at the front if `processCaptureRequest` failed to send `frame`.
     pub fn unsent(&mut self, frame: u32) {
-        if let Some(i) = self.inflight.iter().position(|&(f, _, _)| f == frame) {
-            let (_, bias, tag) = self.inflight.swap_remove(i);
-            self.asks.push_front((bias, tag));
+        if let Some(i) = self.inflight.iter().position(|&(f, _)| f == frame) {
+            let (_, ask) = self.inflight.swap_remove(i);
+            self.asks.push_front(ask);
         }
     }
 
     /// Completes the still bound to `frame`, returning `(bias_milli, tag)`.
     pub fn done(&mut self, frame: u32) -> Option<(i32, u32)> {
-        let i = self.inflight.iter().position(|&(f, _, _)| f == frame)?;
-        let (_, bias, tag) = self.inflight.swap_remove(i);
-        Some((bias, tag))
+        let i = self.inflight.iter().position(|&(f, _)| f == frame)?;
+        Some(self.inflight.swap_remove(i).1.shot)
     }
 
     /// Number of in-flight still requests awaiting completion from the HAL.
@@ -2442,6 +2703,151 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn still_waits_for_fresh_af_and_ae_from_split_or_reordered_results() {
+        use crate::meta::tests::Builder;
+        let mut plan = StillPlan::new();
+        plan.ask(-500, 42);
+        let now = plan.asks[0].queued;
+        let mut result = ResultAe::new();
+        let focused = Builder::new().bytes(TAG_CONTROL_AF_STATE, &[4]).finish();
+        let converged = Builder::new().bytes(TAG_CONTROL_AE_STATE, &[2]).finish();
+        // A cold open, then a metering change while earlier requests are in flight.
+        assert_eq!(plan.shutter(now, &result, 1, true), Shutter::Preview);
+        result.update_from_metadata(20, &focused);
+        result.update_from_metadata(20, &converged);
+        plan.metering_from = 21;
+        result.update_from_metadata(21, &Builder::new().i32s(TAG_SENSOR_SENSITIVITY, &[492]).finish());
+        assert_eq!(plan.shutter(now, &result, 1, true), Shutter::Preview);
+        result.update_from_metadata(22, &Builder::new().bytes(TAG_CONTROL_AF_STATE, &[3]).finish());
+        result.update_from_metadata(21, &focused);
+        assert_eq!(result.af_state, 3);
+        assert_eq!(plan.shutter(now, &result, 1, true), Shutter::Preview);
+        result.update_from_metadata(23, &focused);
+        assert_eq!(plan.shutter(now, &result, 1, true), Shutter::Preview);
+        result.update_from_metadata(23, &Builder::new().bytes(TAG_CONTROL_AE_STATE, &[1]).finish());
+        assert_eq!(plan.shutter(now, &result, 1, true), Shutter::Preview);
+        result.update_from_metadata(24, &converged);
+        assert_eq!(plan.shutter(now, &result, 1, true), Shutter::Ready);
+        assert_eq!(plan.arm(true), Some((-500, 42)));
+        assert_eq!(plan.attach(32), Some((-500, 42)));
+        assert_eq!(plan.shutter(now, &result, 1, true), Shutter::Preview);
+    }
+
+    #[test]
+    fn still_refocuses_once_after_a_failed_single_scan_and_keeps_the_original_deadline() {
+        use crate::meta::tests::Builder;
+        use std::time::Duration;
+        let mut plan = StillPlan::new();
+        plan.ask(0, 5);
+        let now = plan.asks[0].queued;
+        let mut result = ResultAe::new();
+        let failed = Builder::new().bytes(TAG_CONTROL_AF_STATE, &[5]).bytes(TAG_CONTROL_AE_STATE, &[3]).finish();
+        result.update_from_metadata(449, &failed);
+        assert_eq!(plan.shutter(now, &result, 1, true), Shutter::Refocus);
+        plan.metering_from = 457;
+        assert_eq!(plan.shutter(now, &result, 1, true), Shutter::Preview);
+        result.update_from_metadata(457, &failed);
+        assert_eq!(plan.shutter(now, &result, 1, true), Shutter::FailedLock);
+        plan.metering_from = 458;
+        assert_eq!(plan.shutter(now + Duration::from_millis(849), &result, 1, true), Shutter::Preview);
+        assert_eq!(plan.shutter(now + Duration::from_millis(850), &result, 1, true), Shutter::Deadline);
+        plan.arm(true);
+        plan.attach(470);
+        plan.unsent(470);
+        assert_eq!(plan.shutter(now + Duration::from_secs(1), &result, 1, true), Shutter::Deadline);
+    }
+
+    #[test]
+    fn still_allows_active_scan_to_settle_but_never_waits_forever_for_the_actuator() {
+        use crate::meta::tests::Builder;
+        use std::time::Duration;
+        let mut plan = StillPlan::new();
+        plan.ask(0, 5);
+        let at = |ms| Duration::from_millis(ms);
+        let now = plan.asks[0].queued;
+        plan.metering_from = 7;
+        let mut result = ResultAe::new();
+        result.update_from_metadata(71, &Builder::new().bytes(TAG_CONTROL_AF_STATE, &[3]).finish());
+        assert_eq!(plan.shutter(now + at(850), &result, 1, true), Shutter::Deadline);
+        result.update_from_metadata(71, &Builder::new().bytes(TAG_CONTROL_AE_STATE, &[2]).finish());
+        assert_eq!(plan.shutter(now + at(850), &result, 1, true), Shutter::Preview);
+        assert_eq!(plan.shutter(now + at(1700), &result, 1, true), Shutter::Deadline);
+        result.update_from_metadata(
+            72,
+            &Builder::new().bytes(TAG_CONTROL_AF_STATE, &[4]).bytes(TAG_LENS_STATE, &[1]).finish(),
+        );
+        result.update_from_metadata(71, &Builder::new().bytes(TAG_LENS_STATE, &[0]).finish());
+        assert_eq!(plan.shutter(now + at(1000), &result, 1, true), Shutter::Preview);
+        assert_eq!(plan.shutter(now + at(1000), &result, 0, false), Shutter::Preview);
+        assert_eq!(plan.shutter(now + at(1700), &result, 0, false), Shutter::Deadline);
+        result.update_from_metadata(73, &Builder::new().bytes(TAG_LENS_STATE, &[0]).finish());
+        assert_eq!(plan.shutter(now + at(1100), &result, 1, true), Shutter::Ready);
+        assert_eq!(plan.shutter(now + at(1100), &result, 0, false), Shutter::Ready);
+    }
+
+    #[test]
+    fn still_respects_manual_fixed_edof_and_continuous_modes() {
+        use crate::meta::tests::Builder;
+        let mut plan = StillPlan::new();
+        plan.ask(0, 1);
+        let now = plan.asks[0].queued;
+        let mut result = ResultAe::new();
+        assert_eq!(plan.shutter(now, &result, 0, false), Shutter::Ready);
+        assert_eq!(plan.shutter(now, &result, 0, true), Shutter::Preview);
+        result.update_from_metadata(
+            1,
+            &Builder::new().bytes(TAG_CONTROL_AE_STATE, &[4]).bytes(TAG_CONTROL_AF_STATE, &[1]).finish(),
+        );
+        assert_eq!(plan.shutter(now, &result, 0, true), Shutter::Ready);
+        assert_eq!(plan.shutter(now, &result, 5, true), Shutter::Ready);
+        assert_eq!(plan.shutter(now, &result, 4, true), Shutter::Preview);
+        result.update_from_metadata(2, &Builder::new().bytes(TAG_CONTROL_AF_STATE, &[2]).finish());
+        assert_eq!(plan.shutter(now, &result, 3, true), Shutter::Ready);
+        result.update_from_metadata(3, &Builder::new().bytes(TAG_CONTROL_AF_STATE, &[0]).finish());
+        assert_eq!(plan.shutter(now, &result, 4, true), Shutter::Preview);
+        assert_eq!(plan.shutter(now, &result, 2, true), Shutter::Refocus);
+    }
+
+    #[test]
+    fn result_fmq_keeps_logical_and_physical_records_in_order() {
+        let mut p = Fake::default();
+        p.write_i32(2);
+        for frame in [5, 6] {
+            let s = put_begin(&mut p);
+            p.write_i32(frame);
+            p.write_i64(1500);
+            put_metadata(&mut p, &[]);
+            p.write_i32(1);
+            returned_buffer(&mut p, 1, 0);
+            put_stream_buffer(&mut p, -1, 0, None);
+            p.write_i32(1);
+            p.write_i32(if frame == 5 { 2 } else { 0 });
+            if frame == 5 {
+                for (id, size) in [("5", 800), ("7", 650)] {
+                    let phys = put_begin(&mut p);
+                    p.write_i64(size);
+                    p.write_string(id);
+                    put_metadata(&mut p, &[]);
+                    put_end(&mut p, phys);
+                }
+            }
+            put_end(&mut p, s);
+        }
+        let mut results = Vec::new();
+        let mut buffers = Vec::new();
+        read_results_with_physical(
+            p.rewind(),
+            true,
+            &mut |frame, id, size, _| {
+                results.push((frame, id.map(str::to_owned), size));
+            },
+            &mut |r| buffers.push(r.frame),
+        );
+        assert_eq!(results, [(5, None, 1500), (5, Some("5".into()), 800), (5, Some("7".into()), 650), (6, None, 1500)]);
+        assert_eq!(buffers, [5, 6]);
+    }
+
+    #[test]
     fn result_ae_tracks_continuous_inline_metadata() {
         use crate::meta::tests::Builder;
         let meta = Builder::new().i32s(TAG_SENSOR_SENSITIVITY, &[400]).finish();
@@ -2687,6 +3093,82 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn af_fallback_scans_on_entry_and_region_change_and_unlocks_continuous_lenses() {
+        use crate::msg::{CameraControl::*, ControlState, MeteringRegion};
+
+        let point = MeteringRegion { x0: 4600, y0: 4467, x1: 5400, y1: 5533, weight: 1000 };
+        for single in [1, 2] {
+            let caps = ControlCaps { af_modes: vec![0, single], ..Default::default() };
+            let mut controls = ControlState::default();
+            assert!(caps.apply_control(&mut controls, AfMode(4)));
+            assert_eq!(controls.af_mode, Some(4));
+            assert_eq!(caps.focus_settings(&controls), (Some(single), None));
+            assert_eq!(controls.af_trigger, 1);
+            controls.af_trigger = 0;
+            assert!(caps.apply_control(&mut controls, AfRegion(point)));
+            assert_eq!(controls.af_trigger, 1);
+            controls.af_trigger = 0;
+            assert!(!caps.apply_control(&mut controls, AfRegion(point)));
+            assert!(!caps.apply_control(&mut controls, AeBiasMilliEv(500)));
+            assert_eq!(controls.af_trigger, 0);
+        }
+        for continuous in [3, 4] {
+            let caps = ControlCaps { af_modes: vec![0, continuous], ..Default::default() };
+            let mut controls = ControlState::default();
+            assert!(!caps.apply_control(&mut controls, AfMode(1)));
+            assert!(caps.apply_control(&mut controls, AfTrigger(1)));
+            assert!(caps.apply_control(&mut controls, AfMode(4)));
+            assert_eq!(controls.af_trigger, 2);
+            assert_eq!(caps.resolve_af_mode(2), continuous);
+            assert_eq!(caps.resolve_af_mode(5), continuous);
+        }
+        let fixed = ControlCaps { af_modes: vec![0], ..Default::default() };
+        let mut controls = ControlState::default();
+        assert!(!fixed.apply_control(&mut controls, AfMode(1)));
+        assert!(!fixed.apply_control(&mut controls, AfTrigger(1)));
+        assert!(!fixed.apply_control(&mut controls, AfMode(4)));
+        assert_eq!(controls.af_trigger, 0);
+    }
+
+    #[test]
+    fn early_lock_waits_for_sensor_values_and_preserves_explicit_settings() {
+        use crate::msg::{CameraControl::*, ControlState, ManualFocus};
+        let mut controls = ControlState::default();
+        controls.apply(AfMode(0));
+        controls.apply(Iso(100));
+        let mut locked = ResultAe::new();
+        let mut live = ResultAe::new();
+        locked.capture_locks(&live, &ControlState::default(), &controls);
+        let pending = locked.manual_defaults(controls);
+        assert_eq!((pending.af_mode, pending.ae_mode, pending.iso), (None, Some(1), None));
+        assert!(!locked.complete_locks(&live, controls));
+
+        live.focus_distance = Some(4.12);
+        assert!(locked.complete_locks(&live, controls));
+        let focused = locked.manual_defaults(controls);
+        assert_eq!(focused.manual_focus, Some(ManualFocus::Distance(4.12)));
+        assert_eq!(focused.ae_mode, Some(1));
+        live.focus_distance = Some(0.0);
+        live.iso = 3215;
+        live.exposure_ns = 29_994_000;
+        assert!(locked.complete_locks(&live, controls));
+        let frozen = locked.manual_defaults(controls);
+        assert_eq!(frozen.manual_focus, focused.manual_focus);
+        assert_eq!((frozen.ae_mode, frozen.iso, frozen.exposure_duration_ns), (Some(0), Some(100), Some(29_994_000)));
+        live.exposure_ns = 7_000_000;
+        assert!(!locked.complete_locks(&live, controls));
+        assert_eq!(locked.manual_defaults(controls), frozen);
+
+        let mut locked = ResultAe::new();
+        controls.apply(FocusPosition(0.1));
+        controls.apply(ExposureDurationNs(500_000));
+        assert_eq!(locked.manual_defaults(controls), controls);
+        assert!(!locked.complete_locks(&live, controls));
+        controls.apply(Reset);
+        assert!(!locked.complete_locks(&live, controls));
+    }
+
+    #[test]
     fn switching_to_continuous_or_manual_drops_unsent_tap_and_lock_holds_live_distance() {
         use crate::meta::{find, tests::Builder};
         use crate::msg::{CameraControl, ControlState};
@@ -2772,6 +3254,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn preview_feedback_uses_lens_calibration_scan_states_and_signed_ev() {
+        let caps = ControlCaps { min_focus_distance: Some(5.0), ae_comp_step: (1, 10), ..Default::default() };
+        let mut live = ResultAe::new();
+        assert_eq!(live.preview_feedback(&caps), 0);
+        live.focus_distance = Some(0.0);
+        assert_eq!(live.preview_feedback(&caps), 0x1ff);
+        live.focus_distance = Some(2.5);
+        live.af_state = 3;
+        live.ae_state = 1;
+        live.has_ae_comp = true;
+        live.ae_comp = -4;
+        let word = live.preview_feedback(&caps);
+        assert_eq!(word & 0xffff, 0xf80);
+        assert_eq!((word >> 16) as i16, -400);
+        let fixed = ControlCaps { min_focus_distance: Some(0.0), ..caps };
+        assert_eq!(live.preview_feedback(&fixed) & 0x1ff, 0);
+    }
+
+    #[test]
     fn normalized_focus_uses_each_lens_range_and_checks_manual_support() {
         use crate::meta::{find, tests::Builder};
         use crate::msg::{CameraControl, ControlState, ManualFocus};
@@ -2817,6 +3318,7 @@ pub(crate) mod tests {
 
         let base = Builder::new().bytes(TAG_CONTROL_AF_MODE, &[4]).bytes(TAG_CONTROL_AE_MODE, &[1]).finish();
         let caps = ControlCaps {
+            still_quality_keys: Vec::new(),
             active_array: [16, 12, 4000, 3000],
             preview_size: [1440, 1080],
             ae_comp_step: (1, 10), // Samsung 0.1 EV per step

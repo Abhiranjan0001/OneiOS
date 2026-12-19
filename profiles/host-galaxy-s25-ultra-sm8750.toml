@@ -103,3 +103,15 @@ hals = "AIDL: health, thermal, power (v5), vibrator (+ VibratorManager), lights,
 [switch]
 stage = "/data/local/tmp/oneios"
 session_abi = 1
+
+[native_vm]
+# iOS 27 in native EL1 on Gunyah, from the Galaxy S25 stack by Cris (crisazas/OneOS branch ios; docs/gunyah.md section 9;
+# runtime/gunyah). Cris verified it on the base S25 (SM-S931B, pa1q) only. On the S25 Ultra it is an option to try, not the
+# default: the app offers the Gunyah engine marked "not tested on this phone". The S25 Ultra shares the SoC, kernel line
+# and Gunyah host modules [I]; its panel differs. Not booted on an S25 Ultra yet.
+vm_backend_default = "xnuhost"
+gunyah = "option_untested"
+gunyah_device = "/dev/gunyah"   # [I] from SM-S931B; no S25 Ultra probe of /dev/gunyah yet
+kms_planes = "split"            # 1440x3120 QHD+ needs two SDE pipes (runtime/scripts/oneios_gunyah.sh, --planes auto)
+simplefb = "1440x3120"          # runtime/scripts/oneios_gunyah.sh panel size for SM-S938*
+guest_resolution = "1179x2556"  # the same @3x iOS framebuffer as on the base S25, scaled by the SDE planes

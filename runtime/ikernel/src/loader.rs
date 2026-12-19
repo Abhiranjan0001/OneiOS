@@ -62,12 +62,24 @@ pub struct Image {
     pub entry: u64, // LC_UNIXTHREAD pc (dyld), slid
     pub dev: u64,
     pub ino: u64,
-    pub platform: u32, // LC_BUILD_VERSION platform (default PLATFORM_IOS)
+    pub platform: u32,  // LC_BUILD_VERSION platform (default PLATFORM_IOS)
+    pub uuid: [u8; 16], // LC_UUID of the selected Mach-O slice, zero if absent
 }
 
 impl Default for Image {
     fn default() -> Self {
-        Self { mh: 0, entry: 0, dev: 0, ino: 0, platform: 2 }
+        Self { mh: 0, entry: 0, dev: 0, ino: 0, platform: 2, uuid: [0; 16] }
+    }
+}
+
+impl Image {
+    /// The caller bounds the slice to this command's declared cmdsize.
+    fn read_metadata(&mut self, cmd: u32, command: &[u8]) {
+        match cmd {
+            0x1b if command.len() == 24 => self.uuid.copy_from_slice(&command[8..]), // LC_UUID
+            0x32 if command.len() >= 12 => self.platform = rd_u32(&command[8..]),    // LC_BUILD_VERSION
+            _ => {}
+        }
     }
 }
 
@@ -422,12 +434,19 @@ fn make_dynamic_region(guest_dir: &CStr) {
     register_file(cache.dev, cache.ino, cgp);
 }
 
+// Match fwprep's cache::patch_installed_cache. A newer cache starts with
+// the stock compositor and may not even map the old addresses.
+fn needs_compositor_restore(uuid: [u8; 16], machine: &CStr, build: &CStr) -> bool {
+    uuid == 0x78b55cff20f43a3981afb6530b7e9789_u128.to_be_bytes()
+        || ((machine == c"iPhone14,7" || machine == c"iPad14,1") && build == c"24B156")
+}
+
 // Where there is a GPU, the window server composites with Metal as it does on a phone:
 // the two functions of QuartzCore that fwprep turned to the CPU renderer in the cache's
-// file (codePatches in tools/fwprep/cache.go) get their first instructions back, in this
+// file get their first instructions back, in this
 // process's copy of the pages. A word that is neither the patch's nor the original's is
 // another cache: left alone.
-fn restore_metal_compositor() {
+fn restore_metal_compositor(ro: &[vm::Range]) {
     struct Word {
         addr: u64,
         patched: u32,
@@ -439,7 +458,7 @@ fn restore_metal_compositor() {
         Word { addr: 0x1846BA544, patched: 0xD65F03C0, original: 0xA9BE4FF4 }, //   ret / stp x20, x19, [sp, #-0x20]!
     ];
     for w in &kWords {
-        if !vm::range_in_guest(w.addr, 4) {
+        if !ro.iter().any(|r| r.lo <= w.addr && r.hi >= w.addr + 4) {
             logf!("ikernel: the cache's QuartzCore is not the one known: the window server stays on the CPU");
             return;
         }
@@ -1004,10 +1023,16 @@ pub fn map_shared_cache(guest_dir: &CStr) {
     // SAFETY: closes DIR* owned by this function.
     unsafe { libc::closedir(d) };
     if gpu::present() {
-        // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
-        // looks before it writes). macOS has no CPU-only QuartzCore patches to undo.
+        // macOS has no CPU-only QuartzCore patches to undo.
         if identity::ios() {
-            restore_metal_compositor();
+            let id = identity::get();
+            // SAFETY: the header and mapped ranges were populated above, before guest threads start.
+            let uuid = unsafe { (*g_cache.get()).uuid };
+            if needs_compositor_restore(uuid, id.machine(), id.os_build()) {
+                // SAFETY: the ranges remain immutable until cache finalization below.
+                let ro = unsafe { &(&*g_ro_ranges.get())[..*g_nro_ranges.get()] };
+                restore_metal_compositor(ro);
+            }
         } else if !identity::mac() {
             restore_replaced_words(host);
         }
@@ -1270,7 +1295,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     }
     let mut mh: u64 = 0;
     let mut entry: u64 = 0;
-    let mut platform: u32 = 2;
+    let mut image = Image::default();
     // SAFETY: plain sysconf query.
     let host_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
     // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
@@ -1317,11 +1342,8 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
             unsafe { libc::close(fd) };
             return 8;
         }
-        let c = &cmds[off as usize..];
-        if cmd == 0x32 && size >= 12 {
-            // LC_BUILD_VERSION
-            platform = rd_u32(&c[8..]);
-        }
+        let c = &cmds[off as usize..(off + size) as usize];
+        image.read_metadata(cmd, c);
         if cmd == 0x5 && size >= 16 + 34 * 8 && rd_u32(&c[8..]) == 6 {
             // LC_UNIXTHREAD: flavor, count, ARM_THREAD_STATE64
             entry = rd_u64(&c[16 + 32 * 8..]).wrapping_add(slide); // pc after x0..x28, fp, lr, sp
@@ -1454,16 +1476,12 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     if mh == 0 {
         return 8;
     }
-    out.mh = mh;
-    out.entry = entry;
-    out.platform = platform;
-    if filetype == 2 && platform != 0 {
-        g_platform.store(platform, Ordering::Relaxed);
+    if filetype == 2 && image.platform != 0 {
+        g_platform.store(image.platform, Ordering::Relaxed);
     }
     let dev = trap::volume_dev(cbuf(&host)) as u32;
     register_file(u64::from(dev), st.st_ino as u64, guest_path);
-    out.dev = u64::from(dev);
-    out.ino = st.st_ino as u64;
+    *out = Image { mh, entry, dev: u64::from(dev), ino: st.st_ino as u64, ..image };
     0
 }
 
@@ -1637,6 +1655,37 @@ pub fn build_stack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compositor_restore_matches_only_the_layouts_patched_by_fwprep() {
+        let known = 0x78b55cff20f43a3981afb6530b7e9789_u128.to_be_bytes();
+        let unknown = [0x99; 16];
+        assert!(needs_compositor_restore(known, c"iPhone18,2", c"24B156"));
+        assert!(!needs_compositor_restore(unknown, c"iPhone18,2", c"24B156"));
+        assert!(!needs_compositor_restore(unknown, c"iPhone18,2", c"99Z123"));
+        for legacy in [c"iPhone14,7", c"iPad14,1"] {
+            assert!(needs_compositor_restore(unknown, legacy, c"24B156"));
+            assert!(!needs_compositor_restore(unknown, legacy, c"99Z123"));
+        }
+    }
+
+    #[test]
+    fn executable_uuid_respects_command_bounds_and_byte_order() {
+        let mut image = Image::default();
+        let mut cmds = [0u8; 32];
+        cmds[..4].copy_from_slice(&0x1bu32.to_le_bytes());
+        cmds[8..24].copy_from_slice(b"0123456789abcdef");
+        for size in [8u32, 16, 32, 24] {
+            cmds[4..8].copy_from_slice(&size.to_le_bytes());
+            let mut cmd = 0;
+            let len = macho::command_at(&cmds, cmds.len() as u32, 0, &mut cmd);
+            image.read_metadata(cmd, &cmds[..len as usize]);
+            assert_eq!(image.uuid, if size == 24 { *b"0123456789abcdef" } else { [0; 16] });
+        }
+        let mut next = Image::default();
+        next.read_metadata(0x32, &[0; 24]);
+        assert_eq!(next.uuid, [0; 16]);
+    }
 
     #[test]
     fn cache_file_filter() {

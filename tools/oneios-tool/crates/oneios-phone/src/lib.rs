@@ -24,14 +24,17 @@ mod media_sample;
 mod media_wait;
 pub mod phone;
 pub mod procs;
+mod prune;
 pub mod pull;
 pub mod pulllog;
 pub mod qrtr;
+mod refresh_addons;
 pub mod screenshot;
 pub mod session;
 pub mod sim;
 pub mod sparse;
 pub mod standby;
+mod typing;
 pub mod wifi;
 
 pub use checks::{checks_main, ChecksCli};
@@ -175,8 +178,15 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         save: Option<String>,
     },
-    /// One read-only snapshot of native media daemons, their I/O counters and grouped thread waits
-    MediaWaits,
+    /// One snapshot of native media daemons, their I/O counters and grouped thread waits
+    MediaWaits {
+        /// Also request mediaplaybackd guest stacks in the private xnuhost log
+        #[arg(long)]
+        stacks: bool,
+        /// Request clocksyncd guest stacks when investigating a synchronous TimeSync wait
+        #[arg(long, conflicts_with = "stacks")]
+        clock_stacks: bool,
+    },
     /// Offer a quiet generated WAV on a temporary adb loopback URL for a direct Safari playback check
     MediaSample,
     /// Every process with its CPU share and RAM, read only, with or without a session: the session's own processes,
@@ -208,8 +218,7 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         from: Option<String>,
     },
-    /// Only during a session: a touch written into the touch screen's evdev node (sendevent), as a finger would give
-    /// it: tap X Y or swipe X1 Y1 X2 Y2, in percent of the screen (x across, y down). For driving iOS from the computer
+    /// Drive a live iOS session with touches, power or native iKernel keyboard input
     Inject {
         #[command(subcommand)]
         command: InjectCommand,
@@ -219,6 +228,12 @@ pub enum Command {
         /// A new PNG output path on this computer.
         #[arg(long)]
         out: std::path::PathBuf,
+    },
+    /// List the installed camctl's advertised sensor modes and controls while One UI is active.
+    CameraModes {
+        /// Camera provider to enumerate. No stream is opened.
+        #[arg(long, value_parser = ["hal", "ndk"], default_value = "hal")]
+        backend: String,
     },
     /// With Camera open in native iOS, tap the shutter once and copy the one new photo privately.
     CameraPhoto {
@@ -240,6 +255,21 @@ pub enum Command {
         kind: String,
         /// An unpacked runtime package, or files of an image set at their paths
         dir: String,
+    },
+    /// Update the installed image's runtime plug-ins and existing SAPD kit through OneOS with iOS stopped.
+    RefreshAddons {
+        /// Trusted unpacked SAPD kit for the staged release. Private assets stay on the phone.
+        #[arg(long)]
+        sapd_kit: String,
+    },
+    /// Preview obsolete OneOS stage files. Removing kernel.prev discards Restore kernel's fallback.
+    Prune {
+        /// Delete only the exact names specified, after checking the live installation
+        #[arg(long, requires = "names")]
+        apply: bool,
+        /// Stage-relative names printed by the preview
+        #[arg(value_name = "NAME", value_parser = prune::parse_name)]
+        names: Vec<String>,
     },
     /// The sha256 of the staged kernel.kc, its hash list, manifest.json, data.seed's line, xnuhost.conf and the runtime
     Sums,
@@ -339,6 +369,9 @@ pub enum Command {
         /// Read only the live iKernel takeover traces newer than session/xnuhost.pid and decode locally
         #[arg(long, conflicts_with_all = ["boot", "live"])]
         native: bool,
+        /// Read the last terminated native takeover before another switch replaces its session files
+        #[arg(long, requires = "native")]
+        stopped: bool,
         /// Use the matching local dyld_shared_cache_arm64e and its siblings to recover missing strings
         #[arg(long, requires = "native", value_name = "MAIN")]
         dyld_cache: Option<std::path::PathBuf>,
@@ -526,6 +559,16 @@ pub enum SimCommand {
 
 #[derive(clap::Subcommand)]
 pub enum InjectCommand {
+    /// Type one hidden line into the focused native iOS field (US ASCII). Never sends Return.
+    /// Check focus and try harmless text first. The tool cannot identify a password field.
+    Text {
+        /// Verify the live iKernel keyboard path without prompting or typing
+        #[arg(long)]
+        check: bool,
+        /// Internal receiver in the installed phone tool
+        #[arg(long, hide = true)]
+        local: bool,
+    },
     /// Press and release the guest's power key once (takeover only).
     Power,
     /// One tap at X Y (percent of the screen)
@@ -685,6 +728,19 @@ fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
     log::log(&adb, &log::Options { file: a.file, tail: a.tail, follow: a.follow, save, analyze: a.analyze }, filter)
 }
 
+fn camera_modes_script(backend: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(matches!(backend, "hal" | "ndk"), "unsupported camera backend");
+    Ok(format!(
+        r#"
+if pidof xnuhost ikernel >/dev/null 2>&1; then echo "return to One UI first" >&2; exit 2; fi
+ctl={}/runtime/bin/camctl
+if [ ! -x "$ctl" ] || [ -L "$ctl" ]; then echo "missing staged camctl" >&2; exit 2; fi
+exec toybox timeout -k 1 15 "$ctl" --backend {backend} modes
+"#,
+        adb::STAGE
+    ))
+}
+
 /// Run a parsed command; the exit status.
 pub fn main(cli: Cli) -> i32 {
     let Cli { serial: named, command } = cli;
@@ -776,7 +832,7 @@ pub fn main(cli: Cli) -> i32 {
         Command::Qrtr { sensors, binary, save } => {
             Adb::connect(serial).and_then(|adb| qrtr::qrtr(&adb, sensors, binary.as_deref(), &save))
         }
-        Command::MediaWaits => media_wait::run(serial),
+        Command::MediaWaits { stacks, clock_stacks } => media_wait::run(serial, stacks, clock_stacks),
         Command::MediaSample => media_sample::run(serial),
         Command::Procs { seconds, top, threads: Some(pid), sample, .. } => {
             Adb::connect(serial).and_then(|adb| procs::threads(&adb, pid, seconds, top, sample))
@@ -789,6 +845,7 @@ pub fn main(cli: Cli) -> i32 {
                 Adb::connect(serial).and_then(|adb| procs::procs(Some(&adb), &o))
             }
         }
+        Command::Inject { command: InjectCommand::Text { check, local } } => typing::run(serial, check, local),
         Command::Inject { command: InjectCommand::Power } => {
             Adb::connect(serial).and_then(|adb| session::inject_power(&adb))
         }
@@ -797,7 +854,9 @@ pub fn main(cli: Cli) -> i32 {
         }
         Command::Inject { command } => {
             let g = match command {
-                InjectCommand::Power | InjectCommand::Seq { .. } => unreachable!("handled above"),
+                InjectCommand::Text { .. } | InjectCommand::Power | InjectCommand::Seq { .. } => {
+                    unreachable!("handled above")
+                }
                 InjectCommand::Tap { x, y } => session::Gesture::Tap { x, y },
                 InjectCommand::Swipe { x1, y1, x2, y2, steps, ms } => {
                     session::Gesture::Swipe { x1, y1, x2, y2, steps, ms }
@@ -806,6 +865,16 @@ pub fn main(cli: Cli) -> i32 {
             Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
         }
         Command::Screenshot { out } => Adb::connect(serial).and_then(|adb| screenshot::run(&adb, &out)),
+        Command::CameraModes { backend } => Adb::connect(serial).and_then(|adb| {
+            let script = camera_modes_script(&backend)?;
+            let report = adb.root_ok(&script, "reading the staged camera modes")?;
+            anyhow::ensure!(
+                report.lines().any(|s| s.starts_with("oneios-camera-modes-v1 ")),
+                "no camera modes returned, stage an updated runtime/bin/camctl"
+            );
+            print!("{report}");
+            Ok(())
+        }),
         Command::CameraPhoto { output_base, tap } => {
             Adb::connect(serial).and_then(|adb| screenshot::camera_photo(&adb, &output_base, tap[0], tap[1]))
         }
@@ -816,6 +885,10 @@ pub fn main(cli: Cli) -> i32 {
             Adb::connect(serial).and_then(|adb| session::backlight_set(&adb, level))
         }
         Command::Stage { kind, dir } => Adb::connect(serial).and_then(|adb| phone::stage(&adb, &kind, &dir)),
+        Command::RefreshAddons { sapd_kit } => {
+            Adb::connect(serial).and_then(|adb| refresh_addons::refresh(&adb, &sapd_kit))
+        }
+        Command::Prune { names, apply } => Adb::connect(serial).and_then(|adb| prune::run(&adb, &names, apply)),
         Command::Sums => Adb::connect(serial).and_then(|adb| phone::sums_text(&adb).map(|text| print!("{text}"))),
         Command::PullKernel { dir } => Adb::connect(serial).and_then(|adb| phone::pull_kernel(&adb, &dir)),
         Command::ImageCheck => Adb::connect(serial).and_then(|adb| {
@@ -859,8 +932,8 @@ pub fn main(cli: Cli) -> i32 {
                 (false, None, None) => Err(anyhow::anyhow!("phone addon FILE, --backup DIR or --remove")),
             })
         }
-        Command::PullLog { out_dir, native: true, keep, dyld_cache, .. } => {
-            pulllog::pull_native(serial, std::path::Path::new(&out_dir), keep, dyld_cache.as_deref())
+        Command::PullLog { out_dir, native: true, stopped, keep, dyld_cache, .. } => {
+            pulllog::pull_native(serial, std::path::Path::new(&out_dir), keep, dyld_cache.as_deref(), stopped)
         }
         Command::PullLog { out_dir, boot, keep, live, .. } => {
             Adb::connect(serial).and_then(|adb| pulllog::pull_log(&adb, &out_dir, &boot, keep, live))
@@ -986,7 +1059,11 @@ mod cli_tests {
     #[test]
     fn media_waits_is_one_snapshot_without_raw_output() {
         let cli = TestPhoneCli::try_parse_from(["phone", "--serial", "TEST", "media-waits"]).unwrap();
-        assert!(matches!(cli.cli.command, Command::MediaWaits));
+        assert!(matches!(cli.cli.command, Command::MediaWaits { stacks: false, clock_stacks: false }));
+        let cli = TestPhoneCli::try_parse_from(["phone", "media-waits", "--stacks"]).unwrap();
+        assert!(matches!(cli.cli.command, Command::MediaWaits { stacks: true, clock_stacks: false }));
+        assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--clock-stacks"]).is_ok());
+        assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--stacks", "--clock-stacks"]).is_err());
         assert!(TestPhoneCli::try_parse_from(["phone", "media-waits", "--raw"]).is_err());
     }
 
@@ -1049,7 +1126,8 @@ mod cli_tests {
 
         let pull_live = TestPhoneCli::try_parse_from(["phone", "pull-log", "out/live", "--live", "--keep"]).unwrap();
         match pull_live.cli.command {
-            Command::PullLog { out_dir, boot, keep, live, native, dyld_cache } => {
+            Command::PullLog { out_dir, boot, keep, live, native, dyld_cache, stopped } => {
+                assert!(!stopped);
                 assert_eq!(out_dir, "out/live");
                 assert!(!native && dyld_cache.is_none());
                 assert_eq!(boot, "last");
@@ -1058,6 +1136,18 @@ mod cli_tests {
             }
             _ => panic!("expected Command::PullLog"),
         }
+    }
+
+    #[test]
+    fn camera_modes_only_accepts_read_only_device_backends() {
+        for backend in ["hal", "ndk"] {
+            let script = camera_modes_script(backend).unwrap();
+            assert!(script.contains("pidof xnuhost ikernel"));
+            assert!(script.contains(&format!("--backend {backend} modes")));
+            assert!(TestPhoneCli::try_parse_from(["phone", "camera-modes", "--backend", backend]).is_ok());
+        }
+        assert!(camera_modes_script("test").is_err());
+        assert!(TestPhoneCli::try_parse_from(["phone", "camera-modes", "--backend", "test"]).is_err());
     }
 
     #[test]
@@ -1083,6 +1173,8 @@ mod cli_tests {
             matches!(cli.cli.command, Command::PullLog { native: true, keep: true, dyld_cache: Some(p), .. } if p == std::path::Path::new("cache"))
         );
         assert!(parse(&["--native"]).is_ok());
+        assert!(parse(&["--native", "--stopped"]).is_ok());
+        assert!(parse(&["--stopped"]).is_err());
         assert!(parse(&["--dyld-cache", "cache"]).is_err());
         assert!(parse(&["--native", "--boot", "last"]).is_err());
         assert!(parse(&["--native", "--live"]).is_err());

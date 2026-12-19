@@ -1065,8 +1065,36 @@ fn parse_maps_line(s: &[u8]) -> Option<(u64, u64, [u8; 8], u64, &[u8])> {
     Some((lo, hi, perms, off, &s[i..]))
 }
 
-// Streams host mappings from the first one intersecting or following addr.
-fn visit_maps<V: FnMut(u64, u64, u64, c_int, bool, &[u8]) -> bool>(addr: u64, mut visit: V) {
+// Linux emits VMAs in address order. In a buffer of complete lines, discard
+// everything through the last VMA ending at or before addr. Most reads before
+// the requested mapping need just one address check. No VMA survives this read.
+fn maps_suffix(lines: &[u8], addr: u64) -> &[u8] {
+    let mut start = 0;
+    let mut end = lines.len();
+    let mut pivot = end;
+    while start < end {
+        // pivot is immediately after a newline. Find the start of its record.
+        let before = &lines[start..pivot - 1];
+        let row = before.iter().rposition(|&b| b == b'\n').map_or(start, |i| start + i + 1);
+        let Some((_, hi, ..)) = parse_maps_line(&lines[row..pivot - 1]) else { break };
+        if hi <= addr {
+            start = pivot;
+        } else {
+            end = row;
+        }
+        if start == end {
+            break;
+        }
+        let mid = start + (end - start) / 2;
+        pivot = lines[mid..end].iter().position(|&b| b == b'\n').map_or(end, |i| mid + i + 1);
+    }
+    &lines[start..]
+}
+
+/// Streams host mappings from the first one intersecting or following addr.
+/// Return false to stop. Callbacks can query logical_prot, but must not
+/// recursively walk maps while the thread's read buffer is borrowed.
+pub(crate) fn visit_maps<V: FnMut(u64, u64, u64, c_int, bool, &[u8]) -> bool>(addr: u64, mut visit: V) {
     // SAFETY: a NUL-terminated path.
     let fd = unsafe { libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
     if fd < 0 {
@@ -1094,7 +1122,19 @@ fn visit_maps<V: FnMut(u64, u64, u64, c_int, bool, &[u8]) -> bool>(addr: u64, mu
                 if got <= 0 {
                     break;
                 }
-                for &ch in &chunk[..got as usize] {
+                let bytes = &chunk[..got as usize];
+                if ll == 0 && bytes.ends_with(b"\n") {
+                    // Parse whole records in place. Retain the original limit on long paths.
+                    for row in maps_suffix(bytes, addr).split(|&b| b == b'\n') {
+                        parse_line(&row[..row.len().min(line.len() - 1)], &mut done);
+                        if done {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                // Short reads can split a record at any byte. Reassemble as before.
+                for &ch in bytes {
                     if done {
                         break;
                     }
@@ -1475,6 +1515,14 @@ fn zero_mappings(lo: u64, hi: u64) -> c_int {
     kr
 }
 
+// Reuse faulted-in pages for common image copies. Contention and larger
+// transfers get a private mapping, so no copy waits on another thread.
+const COPY_STAGE_SIZE: usize = 512 << 10;
+#[repr(C, align(4096))]
+struct CopyStage([u8; COPY_STAGE_SIZE]);
+static COPY_STAGE: Global<CopyStage> = Global::new(CopyStage([0; COPY_STAGE_SIZE]));
+static COPY_BUSY: AtomicBool = AtomicBool::new(false);
+
 // Copies through a staging buffer: the whole source is read before any destination byte is
 // written, since it may overlap or alias the destination, or fault. A destination the caller
 // has not checked is checked here once the source is known to be good, unless it lies in one
@@ -1484,9 +1532,16 @@ fn copy_bytes(src: u64, size: u64, dst: u64, dst_checked: bool) -> c_int {
     const kStackStage: u64 = 16 << 10;
     #[repr(C, align(16))]
     struct Stage([u8; kStackStage as usize]);
-    let mut on_stack = Stage([0; kStackStage as usize]);
-    let mut bytes: *mut u8 = on_stack.0.as_mut_ptr();
-    if size > kStackStage {
+    // stage_source initializes every byte before a successful copy.
+    let mut on_stack = core::mem::MaybeUninit::<Stage>::uninit();
+    let bytes: *mut u8;
+    if size <= kStackStage {
+        bytes = on_stack.as_mut_ptr().cast();
+    } else if size <= COPY_STAGE_SIZE as u64
+        && COPY_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    {
+        bytes = COPY_STAGE.get().cast();
+    } else {
         // SAFETY: a fresh private mapping.
         let m = unsafe {
             libc::mmap(
@@ -1516,7 +1571,9 @@ fn copy_bytes(src: u64, size: u64, dst: u64, dst_checked: bool) -> c_int {
     if kr == 0 {
         kr = write_guest_bytes(dst, bytes.cast(), size);
     }
-    if bytes != on_stack.0.as_mut_ptr() {
+    if bytes == COPY_STAGE.get().cast() {
+        COPY_BUSY.store(false, Ordering::Release);
+    } else if size > kStackStage {
         // SAFETY: the mapping made above.
         unsafe { libc::munmap(bytes.cast(), size as usize) };
     }
@@ -1822,6 +1879,7 @@ fn clear_completed() {
 pub fn reset_local() {
     // Called during exec (single-threaded after fork): clear the spinlocks directly in case
     // another parent thread held them at the moment of fork(), matching vm::reset().
+    COPY_BUSY.store(false, Ordering::Relaxed);
     g_local_lock.store(false, Ordering::Relaxed);
     // SAFETY: single-threaded at exec (and tests).
     unsafe {
@@ -1835,6 +1893,7 @@ pub fn reset_local() {
 }
 
 pub fn reset_lock_after_fork() {
+    COPY_BUSY.store(false, Ordering::Relaxed);
     g_local_lock.store(false, Ordering::Relaxed);
     g_completed_lock.store(false, Ordering::Relaxed);
     clear_completed();
@@ -2834,6 +2893,61 @@ mod tests {
 
     // Tests share the process-global LocalMap and CompletedRemote tables; serialize them under default `cargo test`.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn staging_handles_overlap_faults_and_concurrent_copies() {
+        let _t = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let overlap = |len: usize, seed: u8| {
+            let mut data: Vec<u8> = (0..len + 31).map(|i| seed.wrapping_add(i as u8)).collect();
+            let mut expected = data.clone();
+            expected.copy_within(..len, 31);
+            let p = data.as_mut_ptr() as u64;
+            assert_eq!(copy_bytes(p, len as u64, p + 31, true), 0);
+            assert_eq!(data, expected);
+        };
+        overlap(16 << 10, 1);
+        overlap(COPY_STAGE_SIZE, 2);
+        overlap(COPY_STAGE_SIZE + 1, 3);
+        let mut dst = vec![42u8; 32 << 10];
+        assert_eq!(copy_bytes(0, dst.len() as u64, dst.as_mut_ptr() as u64, true), kKernInvalidAddress);
+        assert!(dst.iter().all(|&v| v == 42));
+        assert!(!COPY_BUSY.swap(true, Ordering::Acquire));
+        // A contending copy must leave the original caller's buffer claimed.
+        overlap(32 << 10, 4);
+        assert!(COPY_BUSY.load(Ordering::Relaxed));
+        reset_lock_after_fork();
+        assert!(!COPY_BUSY.load(Ordering::Relaxed));
+        std::thread::scope(|scope| {
+            scope.spawn(|| overlap(COPY_STAGE_SIZE, 5));
+            overlap(COPY_STAGE_SIZE, 6);
+        });
+        assert!(!COPY_BUSY.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn maps_suffix_boundaries_and_holes() {
+        let mut bytes = Vec::new();
+        let mut ends = Vec::new();
+        for i in 1..=350 {
+            let lo = 0x100000000u64 + i * 8192;
+            let hi = lo + 4096;
+            bytes.extend_from_slice(
+                format!("{lo:x}-{hi:x} r--p 00000000 00:00 0  /{}\n", "x".repeat(i as usize % 71)).as_bytes(),
+            );
+            ends.push((hi, bytes.len()));
+        }
+        let mut offset = 0;
+        for (hi, next) in ends {
+            for addr in [hi - 4097, hi - 4096, hi - 1] {
+                assert_eq!(maps_suffix(&bytes, addr).len(), bytes.len() - offset);
+            }
+            assert_eq!(maps_suffix(&bytes, hi).len(), bytes.len() - next);
+            offset = next;
+        }
+        assert_eq!(maps_suffix(&bytes, u64::MAX), b"");
+        bytes.extend_from_slice(b"malformed\n");
+        assert_eq!(maps_suffix(&bytes, u64::MAX), &bytes);
+    }
 
     #[test]
     fn maps_line() {

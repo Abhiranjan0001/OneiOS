@@ -12,11 +12,17 @@ Check held work using submission state and counters. Since patch 0005,
 a held command stays committed until the actual Vulkan submission.
 
 ---
+ crates/metal2vulkan-runtime/src/submit.rs | 171 ++++++++++++++++-----
+ .../metal2vulkan-runtime/src/tests/command.rs      |  50 +++++-
+ .../crates/metal2vulkan-runtime/src/tests/fence.rs |  24 ++-
+ .../metal2vulkan-runtime/src/tests/labels.rs       |   1 +
+ 4 files changed, 191 insertions(+), 55 deletions(-)
+
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index 2f909cd3bb87..ad1cefd2008f 100644
+index 540f0abe9aebb3521ffda856c1d75e8e976b7363..17aa9160fb8d905936cae4db582985381b464096 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
-@@ -2061,28 +2061,25 @@
+@@ -2462,29 +2462,25 @@ impl WorkState {
                  continue;
              };
              for (wait_ev, wait_val) in &segment.waits {
@@ -26,16 +32,13 @@ index 2f909cd3bb87..ad1cefd2008f 100644
 -                if met {
 -                    continue;
 -                }
--                if all_signals.clone().any(|(sig_ev, sig_val)| {
--                    Arc::ptr_eq(sig_ev, wait_ev) && *sig_val >= *wait_val
--                }) {
--                    return true;
 +                // The work mutex is held here. Only take an event mutex if this
 +                // producer can actually satisfy the wait.
-+                if all_signals
-+                    .clone()
-+                    .any(|(sig_ev, sig_val)| Arc::ptr_eq(sig_ev, wait_ev) && *sig_val >= *wait_val)
-+                {
+                 if all_signals
+                     .clone()
+                     .any(|(sig_ev, sig_val)| Arc::ptr_eq(sig_ev, wait_ev) && *sig_val >= *wait_val)
+                 {
+-                    return true;
 +                    let state = lock(&wait_ev.state);
 +                    if state.floor < *wait_val && state.submitted < *wait_val {
 +                        return true;
@@ -58,7 +61,7 @@ index 2f909cd3bb87..ad1cefd2008f 100644
      fn next_ready(&self) -> Option<(usize, bool)> {
          let mut held: Option<(QueuePriority, u64, usize)> = None;
          let mut best: Option<(QueuePriority, usize, bool, u64)> = None;
-@@ -2133,8 +2130,13 @@
+@@ -2535,8 +2531,13 @@ impl WorkState {
                  best = Some((eff_prio, index, waits, pending.seq));
              }
          }
@@ -74,7 +77,7 @@ index 2f909cd3bb87..ad1cefd2008f 100644
      }
 
      /// Whether the head of `fifo` waits in its list, not staged, for room: committed, with
-@@ -2241,12 +2243,8 @@
+@@ -2647,12 +2648,8 @@ impl WorkState {
          });
      }
 
@@ -89,7 +92,7 @@ index 2f909cd3bb87..ad1cefd2008f 100644
      fn step(
          &mut self,
          now: u64,
-@@ -2255,7 +2253,7 @@
+@@ -2661,7 +2658,7 @@ impl WorkState {
          ended: &mut Vec<Ended>,
      ) -> Step {
          let counters = &core.counters;
@@ -98,7 +101,7 @@ index 2f909cd3bb87..ad1cefd2008f 100644
              return Step::Idle;
          };
          if waits {
-@@ -2263,24 +2261,30 @@
+@@ -2669,24 +2666,30 @@ impl WorkState {
              return Step::Staged;
          }
          let stop = self.stop;
@@ -146,106 +149,127 @@ index 2f909cd3bb87..ad1cefd2008f 100644
          }
          // If a higher-priority queue is waiting on an event that this lower-priority head signals,
          // flush any earlier group held ahead of it immediately so the interactive waiter is not delayed.
-@@ -3648,4 +3652,95 @@
+@@ -4439,7 +4442,7 @@ impl Upload {
+ }
+
+ #[cfg(test)]
+-mod priority_tests {
++pub(crate) mod priority_tests {
+     use super::*;
+
+     #[test]
+@@ -4458,4 +4461,92 @@ mod priority_tests {
          assert!(QueuePriority::High > QueuePriority::Normal);
          assert!(QueuePriority::Normal > QueuePriority::Background);
      }
 +
 +    #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-+    #[test]
-+    fn ready_display_passes_a_held_poster_unless_it_needs_its_fence() {
-+        use crate::tests::command::on_device::{each_device, finished, Arena, Release};
++    pub(crate) fn check_held_poster(name: &str, device: crate::Device) {
++        use crate::tests::command::on_device::{finished, Arena, Release};
 +        use std::sync::Barrier;
 +
-+        each_device("held poster", |name, _, device| {
-+            let mut arena = Arena::new(&device);
-+            let poster = device
-+                .new_command_queue_with_priority(4, QueuePriority::Background)
++        let mut arena = Arena::new(&device);
++        let poster = device
++            .new_command_queue_with_priority(4, QueuePriority::Background)
++            .unwrap();
++        let display = device
++            .new_command_queue_with_priority(4, QueuePriority::High)
++            .unwrap();
++        let fence = device.new_fence();
++        let source = arena.buffer();
++        let target = arena.buffer();
++        for (dependent, both_held) in [(false, false), (true, false), (true, true)] {
++            // Commit both candidates before the submit thread starts its next pass.
++            let park = Arc::new(Barrier::new(2));
++            let parked = Arc::clone(&park);
++            let gate = display.command_buffer().unwrap();
++            gate.add_scheduled_handler(move |_| {
++                parked.wait();
++                parked.wait();
++            })
++            .unwrap();
++            gate.commit().unwrap();
++            park.wait();
++            let mut release = Release::of(&park);
++            let order = Arc::new(Mutex::new(Vec::new()));
++            let writer = poster.command_buffer().unwrap();
++            let mut blit = writer.blit_command_encoder().unwrap();
++            blit.fill_buffer(&source, 0..64, 1).unwrap();
++            blit.update_fence(&fence).unwrap();
++            blit.end_encoding();
++            let seen = Arc::clone(&order);
++            writer
++                .add_scheduled_handler(move |_| lock(&seen).push("poster"))
 +                .unwrap();
-+            let display = device
-+                .new_command_queue_with_priority(4, QueuePriority::High)
-+                .unwrap();
-+            let fence = device.new_fence();
-+            let source = arena.buffer();
-+            let target = arena.buffer();
-+            for (dependent, both_held) in [(false, false), (true, false), (true, true)] {
-+                // Commit both candidates before the submit thread starts its next pass.
-+                let park = Arc::new(Barrier::new(2));
-+                let parked = Arc::clone(&park);
-+                let gate = display.command_buffer().unwrap();
-+                gate.add_scheduled_handler(move |_| {
-+                    parked.wait();
-+                    parked.wait();
-+                })
-+                .unwrap();
-+                gate.commit().unwrap();
-+                park.wait();
-+                let mut release = Release::of(&park);
-+                let order = Arc::new(Mutex::new(Vec::new()));
-+                let writer = poster.command_buffer().unwrap();
-+                let mut blit = writer.blit_command_encoder().unwrap();
-+                blit.fill_buffer(&source, 0..64, 1).unwrap();
-+                blit.update_fence(&fence).unwrap();
-+                blit.end_encoding();
-+                let seen = Arc::clone(&order);
-+                writer
-+                    .add_scheduled_handler(move |_| lock(&seen).push("poster"))
++            writer.commit().unwrap();
++            let draw = display.command_buffer().unwrap();
++            let mut blit = draw.blit_command_encoder().unwrap();
++            if dependent {
++                blit.wait_for_fence(&fence).unwrap();
++                blit.copy_from_buffer_to_buffer(&source, 0, &target, 0, 64)
 +                    .unwrap();
-+                writer.commit().unwrap();
-+                let draw = display.command_buffer().unwrap();
-+                let mut blit = draw.blit_command_encoder().unwrap();
-+                if dependent {
-+                    blit.wait_for_fence(&fence).unwrap();
-+                    blit.copy_from_buffer_to_buffer(&source, 0, &target, 0, 64)
-+                        .unwrap();
-+                } else {
-+                    blit.fill_buffer(&target, 0..64, 2).unwrap();
-+                }
-+                blit.end_encoding();
-+                let seen = Arc::clone(&order);
-+                draw.add_scheduled_handler(move |_| lock(&seen).push("display"))
-+                    .unwrap();
-+                draw.commit().unwrap();
-+                {
-+                    // Reproduce the first pass after a completion freed room.
-+                    let core = device.core();
-+                    let mut state = core.work.lock();
-+                    let mut hold = |priority| {
-+                        let index = state
-+                            .fifos
-+                            .iter()
-+                            .position(|f| f.queue.priority == priority)
-+                            .unwrap();
-+                        state.hold(index, 0, &core.counters, &mut Vec::new());
-+                        assert!(state.fifos[index].entries[0].held.is_some());
-+                    };
-+                    hold(QueuePriority::Background);
-+                    if both_held {
-+                        hold(QueuePriority::High);
-+                    }
-+                }
-+                release.now();
-+                finished(name, &writer);
-+                finished(name, &draw);
-+                finished(name, &gate);
-+                let expected = if dependent {
-+                    ["poster", "display"]
-+                } else {
-+                    ["display", "poster"]
-+                };
-+                assert_eq!(
-+                    *lock(&order),
-+                    expected,
-+                    "{name}: dependent={dependent} both_held={both_held}"
-+                );
++            } else {
++                blit.fill_buffer(&target, 0..64, 2).unwrap();
 +            }
-+        });
++            blit.end_encoding();
++            let seen = Arc::clone(&order);
++            draw.add_scheduled_handler(move |_| lock(&seen).push("display"))
++                .unwrap();
++            draw.commit().unwrap();
++            {
++                // Reproduce the first pass after a completion freed room.
++                let core = device.core();
++                let mut state = core.work.lock();
++                let mut hold = |priority| {
++                    let index = state
++                        .fifos
++                        .iter()
++                        .position(|f| f.queue.priority == priority)
++                        .unwrap();
++                    state.hold(index, 0, &core.counters, &mut Vec::new());
++                    assert!(state.fifos[index].entries[0].held.is_some());
++                };
++                hold(QueuePriority::Background);
++                if both_held {
++                    hold(QueuePriority::High);
++                }
++            }
++            release.now();
++            finished(name, &writer);
++            finished(name, &draw);
++            finished(name, &gate);
++            let expected = if dependent {
++                ["poster", "display"]
++            } else {
++                ["display", "poster"]
++            };
++            assert_eq!(
++                *lock(&order),
++                expected,
++                "{name}: dependent={dependent} both_held={both_held}"
++            );
++        }
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index d39300567e0ac7d08768ec083dd671b988267cd3..10e521cda0de3d1b9e619f66ce11047fc2feea9a 100644
 --- a/crates/metal2vulkan-runtime/src/tests/command.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/command.rs
-@@ -1480,7 +1480,7 @@
+@@ -249,6 +249,13 @@ pub(crate) mod on_device {
+     use std::thread;
+     use std::time::{Duration, Instant};
+
++    #[test]
++    fn ready_display_passes_a_held_poster_unless_it_needs_its_fence() {
++        each_device(Label::HeldPoster, |name, _, device| {
++            crate::submit::priority_tests::check_held_poster(name, device);
++        });
++    }
++
+     /// How long a test waits for what must happen.
+     pub(crate) const PATIENCE: Duration = Duration::from_secs(60);
+
+@@ -1700,7 +1707,7 @@ pub(crate) mod on_device {
      }
 
      /// An event's signal on a queue with three submissions running waits for room with the group
@@ -254,7 +278,7 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vul
      /// another queue that the submit thread holds for that value waits with it: nothing more goes
      /// before the busy work ends. Then the group, the signaller and the waiter go, and the waiter
      /// ends after the signaller. For a plain event's value and for a shared event's alike; the
-@@ -1506,7 +1506,13 @@
+@@ -1726,7 +1733,13 @@ pub(crate) mod on_device {
                      // waiter's value neither set nor promised: held in a group behind the busy
                      // work.
                      let held = queue_fill(&signaller_queue, &grouped, 1);
@@ -269,7 +293,7 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vul
                      assert_eq!(
                          (waiter.status(), sent()),
                          (CommandBufferStatus::Committed, AHEAD),
-@@ -1517,12 +1523,12 @@
+@@ -1737,12 +1750,12 @@ pub(crate) mod on_device {
                      (signaller.encode_signal_event(event, 1)).expect("a signal");
                      signaller.commit().expect("a commit");
                      within(name, || {
@@ -284,7 +308,7 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vul
                              CommandBufferStatus::Committed,
                              AHEAD
                          ),
-@@ -2222,7 +2228,7 @@
+@@ -2558,7 +2571,7 @@ pub(crate) mod on_device {
      /// the cursor with its number, 1 to 5 for A's and 6 for B's, so the log names the command
      /// buffer that ran just before each (0 for none). `encode(number, command_buffer, after)`
      /// encodes before (`after` false) and after that copy and fill. A's held work is checked
@@ -293,7 +317,7 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vul
      /// scheduled handler run, `held` saying whether A holds a group and how many A holds for room,
      /// not yet in a group (`Metrics::held_for_room`): A3 in a group and A4 and A5 for room, or,
      /// where A3 signals an event, A3 to A5 for room. B's is staged, or held for an event's value,
-@@ -2266,12 +2272,28 @@
+@@ -2602,12 +2615,28 @@ pub(crate) mod on_device {
          let (group, held_for_room) = held;
          let held = device.counters().metrics().held_for_room;
          let a_work: Vec<CommandBuffer> = (1..=5).map(|number| logged(&a, number)).collect();
@@ -325,7 +349,7 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vul
          );
          let counted = device.counters().metrics().held_for_room - held;
          assert_eq!(counted, held_for_room, "{name}: A's held for room");
-@@ -2285,6 +2307,11 @@
+@@ -2621,6 +2650,11 @@ pub(crate) mod on_device {
              finished(name, command_buffer);
              assert_eq!(command_buffer.error(), None, "{name}");
          }
@@ -338,9 +362,10 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vul
          // SAFETY: the buffer is alive and 256 bytes long, and no command writes it now.
          let words = |at: usize| unsafe { contents.cast::<u32>().as_ptr().add(at).read_volatile() };
 diff --git a/crates/metal2vulkan-runtime/src/tests/fence.rs b/crates/metal2vulkan-runtime/src/tests/fence.rs
+index bf06d578d68f65ea1c6ff6d3aba08e55f07379d3..2a69a7cb4eee9a91c4802adfebf119ea08b4b5ce 100644
 --- a/crates/metal2vulkan-runtime/src/tests/fence.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/fence.rs
-@@ -207,7 +207,17 @@
+@@ -228,7 +228,17 @@ mod on_device {
          command_buffer
      }
 
@@ -359,7 +384,7 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/fence.rs b/crates/metal2vulka
      fn staged(name: &str, command_buffer: &CommandBuffer) {
          within(name, || {
              command_buffer.status() != CommandBufferStatus::Committed
-@@ -249,7 +259,7 @@
+@@ -270,7 +280,7 @@ mod on_device {
              let fence = device.new_fence();
              behind_held_update(name, &device, |a, b| {
                  let updater = update(a, &written, &fence);
@@ -368,7 +393,7 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/fence.rs b/crates/metal2vulka
                  let waiter = wait(b, &written, &copy, &fence, None);
                  waiter.commit().expect("a commit");
                  staged(name, &waiter);
-@@ -273,7 +283,7 @@
+@@ -294,7 +304,7 @@ mod on_device {
                  let waiter = wait(b, &written, &copy, &fence, Some(&event));
                  waiter.commit().expect("a commit");
                  let updater = update(a, &written, &fence);
@@ -377,7 +402,7 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/fence.rs b/crates/metal2vulka
                  event.set_signaled_value(1);
                  staged(name, &waiter);
                  (updater, waiter)
-@@ -298,7 +308,7 @@
+@@ -319,7 +329,7 @@ mod on_device {
              );
              behind_held_update(name, &device, |a, b| {
                  let updater = update(a, &written, &fence);
@@ -386,7 +411,7 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/fence.rs b/crates/metal2vulka
                  let waiter = b.command_buffer().expect("a command buffer");
                  let mut render =
                      (waiter.render_command_encoder(&pass(&color, None))).expect("an encoder");
-@@ -315,7 +325,7 @@
+@@ -336,7 +346,7 @@ mod on_device {
          });
      }
 
@@ -395,7 +420,7 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/fence.rs b/crates/metal2vulka
      /// which Metal would have submitted at its commit: a wait on queue B committed after it, B
      /// having nothing in flight, has A go through to the update first, so the wait runs after it
      /// (`two_queues`: A4 updates, B1 waits). Without that, B1 runs after A2.
-@@ -358,7 +368,7 @@
+@@ -379,7 +389,7 @@ mod on_device {
              behind_busy(name, &device, &a, |busy, _, _| {
                  let work = &device.core().work;
                  let updater = update(&a, &written, &updated);
@@ -404,7 +429,7 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/fence.rs b/crates/metal2vulka
                  let waiter = wait(&b, &written, &copy, &never, None);
                  assert_eq!(
                      (
-@@ -414,7 +424,7 @@
+@@ -435,7 +445,7 @@ mod on_device {
              let fence = device.new_fence();
              behind_held_update(name, &device, |a, b| {
                  let updater = update(a, &written, &fence);
@@ -413,3 +438,15 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/fence.rs b/crates/metal2vulka
                  let waiter = b.command_buffer().expect("a command buffer");
                  let mut compute =
                      (waiter.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 5685861f8aee0a03aba64f656a892481530fe349..54ceac827fc8984964a049abae86525617e5868c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -196,6 +196,7 @@ labels! {
+     CoherentTexelsBetweenThreadgroups = "coherent_texels_between_threadgroups",
+     AdjacentPrivatePassBarriers = "adjacent_private_pass_barriers",
+     CommandScheduledAfterSubmit = "command_scheduled_after_submit",
++    HeldPoster = "held_poster",
+     CommandAbandon = "command_abandon",
+     CommandBurst = "command_burst",
+     CommandCalibration = "command_calibration",

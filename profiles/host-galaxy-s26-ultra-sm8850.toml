@@ -49,14 +49,17 @@ oneios_display = "oneios-display + surfaceflinger layer (displayctl test: PASS o
 [input]
 # [F] evdev on the fork's phone. xnuhost never grabs a key device on any phone (input.c); the touch screen is chosen by
 # INPUT_PROP_DIRECT and the sec_touchscreen name (a wearable's virtual direct touchscreen is not taken).
-touch = "sec_touchscreen (event8, direct, 10 slots, MT 0..4095)"
+touch = "sec_touchscreen (event8, direct, 10 slots, MT 0..4095); host rim snap touch-rim-mm=5 snaps DOWN within 5 mm of top/bottom to 0/1 (iDroid RIM_MM)"
 touchpad = "sec_touchpad (event9, MT, not direct: not taken)"
 pen = "sec_e-pen (event12): 0x140 (getevent's BTN_DIGI, the kernel's BTN_TOOL_PEN), BTN_TOUCH, BTN_STYLUS, x 0..7330, y 0..15881, pressure 0..4095, distance 0..255, tilt -63..63"
 volume_up = "gpio-keys (event0)"
 power = "pmic_pwrkey (event4)"
 volume_down = "pmic_resin (event5)"
-haptics = "sec_vibrator_inputff (event7: FF periodic, sine, custom, gain; no rumble), a cs40l26 at I2C 53-0040"
+haptics = "sec_vibrator_inputff (event6: FF periodic, sine, custom, gain; no rumble), a cs40l26 at I2C 53-0040; evdev EVIOCSFF returns EINVAL on 6.12, host default is the AIDL IVibrator HAL (hw-backend-haptics=treble)"
 wearable = "a paired band showed a direct virtual touchscreen (event14) and a consumer-control device with volume keys (event13)"
+
+[haptics]
+hw_backend_haptics = "treble"
 
 [sensors]
 battery = "samsung backend: PASS (batteryctl, read only)"

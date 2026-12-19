@@ -1,4 +1,4 @@
-//! Exercise the signed clock and asynchronous media I/O guests in a stopped takeover root without staging standalone iOS.
+//! Exercise signed native regressions in a stopped takeover root.
 use super::{cgroup_lines, in_cgroup, refuse_running, validate_oneios_app_header, CGROUP};
 use crate::adb::{Adb, STAGE};
 use anyhow::{ensure, Context, Result};
@@ -9,6 +9,12 @@ use std::{fs, path::Path};
 pub(super) enum Check {
     Clock,
     Aio,
+    Ipc,
+    Backport,
+    Workgroup,
+    Once,
+    KqClear,
+    ExitQuiet,
 }
 
 impl Check {
@@ -16,6 +22,12 @@ impl Check {
         match self {
             Self::Clock => "clockcheck",
             Self::Aio => "aiocheck",
+            Self::Ipc => "ipccheck",
+            Self::Backport => "backportcheck",
+            Self::Workgroup => "workgroup",
+            Self::Once => "once",
+            Self::KqClear => "kqclear",
+            Self::ExitQuiet => "exitquiet",
         }
     }
 
@@ -62,10 +74,30 @@ timeout -s KILL 30 {run} </dev/null
 
 fn report(check: Check, text: &str) -> Result<&str> {
     let name = check.name();
+    if matches!(check, Check::Workgroup | Check::Once | Check::KqClear | Check::ExitQuiet) {
+        // Upstream workgroup returns zero on failure too. Require the
+        // success marker and reject partial reports or individual failures.
+        ensure!(
+            text.lines().filter(|s| *s == "done").count() == 1 && !text.contains("WRONG") && !text.contains("FAIL"),
+            "{name} did not complete successfully"
+        );
+        if matches!(check, Check::Workgroup) {
+            ensure!(text.contains("max parallel threads: ok"), "missing parallelism check");
+        }
+        return Ok(name);
+    }
     let prefix = format!("{name} ");
     let mut found = text.lines().filter(|l| l.starts_with(&prefix));
     let line = found.next().with_context(|| format!("no {name} result"))?;
     ensure!(found.next().is_none(), "ambiguous {name} result");
+    if matches!(check, Check::Backport) {
+        ensure!(line == "backportcheck ok handoff=1 alignment=1 memory=1 udp=1 queues=1", "incomplete backport check");
+        return Ok(line);
+    }
+    if matches!(check, Check::Ipc) {
+        ensure!(line == "ipccheck ok permits=1 work_interval=retired audit_session=retired", "incomplete IPC check");
+        return Ok(line);
+    }
     if matches!(check, Check::Aio) {
         ensure!(line == "aiocheck ok writes=2 reads=2 wait_ms=10 reuse=2", "incomplete asynchronous I/O check");
         return Ok(line);
@@ -80,6 +112,13 @@ fn report(check: Check, text: &str) -> Result<&str> {
     }
     ensure!(parts.eq(["uuid_stable=1", "local_clocks=2"]), "clock metadata missing");
     Ok(line)
+}
+
+pub(super) fn backports(adb: &Adb, from: &Path) -> Result<()> {
+    for check in [Check::Backport, Check::Workgroup, Check::Once, Check::KqClear, Check::ExitQuiet] {
+        run(adb, from, check)?;
+    }
+    Ok(())
 }
 
 pub(super) fn run(adb: &Adb, from: &Path, check: Check) -> Result<()> {
@@ -113,13 +152,30 @@ pub(super) fn run(adb: &Adb, from: &Path, check: Check) -> Result<()> {
         .find(|s| s.starts_with(&failure) || s.starts_with("@@REFUSED "))
         .unwrap_or("no final result");
     ensure!(result.ok(), "{name} exited {} ({reason})", result.status);
-    println!("{}", report(check, &result.out)?);
+    let line = report(check, &result.out)?;
+    if line == name {
+        println!("{name} ok");
+    } else {
+        println!("{line}");
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backports_require_positive_guest_results_even_on_zero_exit() {
+        let ok = "backportcheck ok handoff=1 alignment=1 memory=1 udp=1 queues=1";
+        assert!(report(Check::Backport, ok).is_ok());
+        assert!(report(Check::Backport, &ok.replace("udp=1", "udp=0")).is_err());
+        assert!(report(Check::Workgroup, "max parallel threads: ok\ndone\n").is_ok());
+        assert!(report(Check::Workgroup, "done\n").is_err());
+        assert!(report(Check::Workgroup, "max parallel threads: WRONG\nFAILED\n").is_err());
+        assert!(report(Check::ExitQuiet, "FAIL 12 of 240 waits were begun\ndone").is_err());
+        assert!(report(Check::Once, "undone").is_err());
+        assert!(report(Check::KqClear, "done\ndone").is_err());
+    }
     #[test]
     fn stopped_root_only_and_upload_cannot_inject() {
         let hash = "f".repeat(64);
@@ -129,6 +185,16 @@ mod tests {
         assert!(cmd.contains("trap 'rm -f") && !cmd.contains("fwprep") && !cmd.contains("switch"));
         assert!(script(Check::Clock, &format!("{}aB34;678", Check::Clock.prefix()), &hash).is_err());
     }
+    #[test]
+    fn ipc_requires_one_permit_and_both_handle_types() {
+        let line = "ipccheck ok permits=1 work_interval=retired audit_session=retired";
+        assert_eq!(report(Check::Ipc, line).unwrap(), line);
+        assert!(report(Check::Ipc, &line.replace("permits=1", "permits=2")).is_err());
+        assert!(report(Check::Ipc, &line.replace(" audit_session=retired", "")).is_err());
+        assert!(report(Check::Ipc, &format!("{line}\n{line}")).is_err());
+        assert!(report(Check::Aio, line).is_err());
+    }
+
     #[test]
     fn aio_requires_the_expected_signature_name_and_complete_result() {
         let line = "aiocheck ok writes=2 reads=2 wait_ms=10 reuse=2";

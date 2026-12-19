@@ -636,6 +636,12 @@ sent. A camera recording's HEVC (a video size, no bitrate from the guest) is ask
 `camera_hevc_bitrate` (5/4 of the streaming default: 10.4 Mbit/s at 1080p30, 41.5 at 4K30, 4.6 at 720p30); H.264 and
 other sizes (AirPlay, screen recording) keep the streaming default. A bitrate the guest sets still wins.
 
+For native iKernel, the [AirPlay sender](../../../docs/port-handoff/airplay-codec.md)
+can request CBR pacing and adapt the AVC bitrate within the guest's average
+rate when the virtual display discards reference pictures. This is scoped
+to `airplayd`. Camera recording and explicit constant-rate sessions retain
+their configured rates.
+
 **The line.** `encoder: session N: 10 s: ...` now ends with what the window made and what was asked, and the window's
 pictures: `; coded 10.4 Mbit/s, asked VBR 10.4 Mbit/s at 30 fps; input Y 42 Cb 147 Cr 130 (300 sampled),
 black-bordered 0, all-zero 0`. `black-bordered` counts pictures with a black band (luma at or under 24 at every one
@@ -667,6 +673,24 @@ next message with poll(2) for 2 ms instead of blocking. When no message comes in
 sessions' units. Each look that finds none doubles the wait, up to 64 ms. A drain clears the count, since it takes
 every unit there was. With no frames waiting, the helper blocks in its read as before. In-process backends were never
 affected, because the device's worker polls each streaming session itself.
+
+### Standalone codec headers (2026-12-16)
+
+The S24 Ultra AirPlay capture in `out/airplay16/current.log` had 324 inputs and 325 coded packets
+for session 13, then 414 inputs and 415 packets for session 15. MediaCodec can return its setup
+packet before the first picture. Counting that packet as the picture could make the helper block
+for a new feed while VideoToolbox waited for the first picture. The repeated drains in that capture
+could mask this issue.
+
+`Session::poll_with_config` preserves the distinction inside the helper. A packet carrying
+`BUFFER_FLAG_CODEC_CONFIG` alone still goes to the client and leaves the picture outstanding.
+A keyframe carrying headers completes a picture. The helper wire format is unchanged.
+The test `standalone_headers_leave_the_first_picture_outstanding` exercises both cases and an
+ordinary inter frame over a local socket. Run `cargo test --locked -p oneencoder` from `runtime`.
+On the S24 Ultra the helper delivered 3,108 pictures on the first retest.
+The TV still froze until the separate [AVC reference changes](../../../docs/port-handoff/airplay-codec.md).
+
+### Delayed picture test
 
 **Test.** `tests/late_output.rs` (its own binary). The stand-in codes each frame 150 ms after its feed
 (`ONEIOS_ENCODER_STUB_LATE_MS`, which only the helper's environment sets). Three feeds, then none; all three units must

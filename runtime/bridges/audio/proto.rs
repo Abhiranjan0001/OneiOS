@@ -14,6 +14,9 @@ pub const AU_START: u8 = 1;
 pub const AU_START_PASSTHROUGH: u8 = 1;
 pub const AU_STOP: u8 = 2;
 pub const AU_PCM: u8 = 3;
+/// Opt-in native stereo: unscaled S16LE, value = IDVL f32 bits; frame count from packet size.
+/// A distinct type prevents an older helper from playing raw samples at full scale.
+pub const AU_NATIVE_LEVEL_PCM: u8 = 16;
 pub const AU_STATE: u8 = 4;
 pub const AU_PROBE: u8 = 5;
 pub const AU_LATENCY: u8 = 6;

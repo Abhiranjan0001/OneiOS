@@ -7,6 +7,7 @@
 
 mod board;
 mod bridges;
+pub(crate) use bridges::native_cellular_host;
 mod host;
 mod keystore;
 mod memory;
@@ -743,6 +744,9 @@ pub fn main() -> i32 {
     }
     // Only in the opt-in mode: the default session's log has no such line (docs/booter.md 2.9d).
     if let Some(line) = config.takeover_line() {
+        logi!("{}", line);
+    }
+    if let Some(line) = config.takeover_untested_warning() {
         logi!("{}", line);
     }
     if let Some(h) = config.host {

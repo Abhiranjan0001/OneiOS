@@ -2113,6 +2113,65 @@ fn the_log_bundle_collects_redacts_and_packs() {
 }
 
 #[test]
+fn log_bundle_packs_only_the_selected_sessions_locally_and_for_the_tracker() {
+    let b = Box::new("selected-sessions");
+    b.put("stage/session/xnuhost.log", b"[    1.000] baseband: IMEI 490154203237518\n");
+    b.put("stage/switch.log", b"not a selected session\n");
+    for epoch in [1794000001, 1794000002, 1794000003] {
+        b.put(&format!("stage/logs/xnuhost-{epoch}.log"), b"[    1.000] identity: serial=F2LX9K7QWGTH\n");
+    }
+    let mut s = Serve::start(&b, &[]);
+    s.send(json!({"id":"list", "cmd":"log-list"}));
+    let listing = s.request("list");
+    let names: Vec<_> = listing
+        .iter()
+        .filter(|v| v["kind"] == "log" && v["bytes"].is_number())
+        .filter_map(|v| v["name"].as_str())
+        .filter(|n| n.contains("xnuhost"))
+        .collect();
+    assert_eq!(
+        names,
+        ["xnuhost", "logs/xnuhost-1794000003.log", "logs/xnuhost-1794000002.log", "logs/xnuhost-1794000001.log"]
+    );
+
+    for (id, latest, tracker) in
+        [("past", false, false), ("mixed", true, false), ("past-tracker", false, true), ("mixed-tracker", true, true)]
+    {
+        let mut include = vec![names[1], names[3]];
+        let mut expected = vec!["xnuhost-1794000003.log", "xnuhost-1794000001.log"];
+        if latest {
+            include.insert(0, names[0]);
+            expected.insert(0, "xnuhost-session.log");
+        }
+        let mut request = json!({"id": id, "cmd": "log-bundle", "include": include, "include_metrics": false});
+        if tracker {
+            request["challenge_nonce"] = json!("test-nonce");
+            request["challenge_sig"] = json!("test-signature");
+            request["challenge_expires"] = json!("2030-01-01T00:00:00Z");
+            request["challenge_difficulty"] = json!(0);
+        }
+        let ok = s.ask(request);
+        assert_eq!(ok["ev"], "ok", "{ok}");
+        let files: Vec<_> = ok["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(files, expected);
+        assert_eq!(ok["redactions"]["serial"], 2);
+        assert_eq!(ok["redactions"]["imei"].as_u64().unwrap_or(0), u64::from(latest));
+        assert_eq!(ok["summary"].is_string(), latest);
+        assert!(ok["metrics"].is_null() && ok["missing"].is_null());
+        if tracker {
+            assert_eq!(ok["attestation"]["bundle_sha256"], ok["sha256"]);
+        }
+    }
+    for (id, include) in [("empty", json!([])), ("invalid", json!(["xnuhost", "logs/xnuhost-../other.log"]))] {
+        s.send(json!({"id": id, "cmd": "log-bundle", "include": include}));
+        let events = s.request(id);
+        assert!(!events.iter().any(|v| v["kind"] == "b64"));
+        assert_eq!(events.last().unwrap()["code"], "usage");
+    }
+    s.end(true);
+}
+
+#[test]
 fn challenged_log_bundle_keeps_the_full_log() {
     let b = Box::new("tracker-log-bundle");
     b.put("stage/session/xnuhost.log", b"[    1.000] versions: runtime v0.1.81\n");
@@ -2512,7 +2571,9 @@ fn make_image_takes_the_apps_request_with_the_released_runtimes_profiles() {
             iphone.replace("device = \"iPhone18,2\"", &format!("device = \"{}\"", other.replace('-', ","))).as_bytes(),
         );
     }
-    for name in ["ios-27.0.1-iPhone18-2.toml", "ios-27.2.1-iPhone18-2.toml"] {
+    // Include the native upgrade profile and any future V54 firmware in
+    // this fixture's removal of every iPhone18,2 candidate.
+    for name in names.iter().filter(|name| name.ends_with("-iPhone18-2.toml")) {
         std::fs::remove_file(b.stage(&format!("runtime/lib/profiles/{name}"))).unwrap();
     }
     let last = s.ask(app.clone());

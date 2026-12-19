@@ -7,6 +7,8 @@
 #include "ultra_island_geometry.h"
 
 typedef unsigned long NSUInteger;
+typedef struct CGSize { double width, height; } CGSize;
+typedef struct UIEdgeInsets { double top, left, bottom, right; } UIEdgeInsets;
 
 __attribute__((objc_root_class))
 @interface IslandObject {
@@ -137,6 +139,49 @@ static CGRect CGRectMake(double x, double y, double width, double height)
 
 #include "ultra_island_targets.h"
 
+@interface HomeList : IslandObject
+- (id)layoutMetrics;
+- (id)iconLocation;
+@end
+@implementation HomeList
+- (id)layoutMetrics { return nil; }
+- (id)iconLocation { return nil; }
+@end
+
+@interface HomeMetrics : IslandObject {
+    CGSize _spacing;
+    UIEdgeInsets _insets;
+}
+@property(nonatomic) CGSize iconSpacing;
+@property(nonatomic) UIEdgeInsets iconInsets;
+@end
+@implementation HomeMetrics
+@synthesize iconSpacing = _spacing, iconInsets = _insets;
+- (NSUInteger)columns { return 4; }
+- (NSUInteger)rows { return 7; }
+- (CGSize)iconSize { return (CGSize){60, 60}; }
+@end
+
+/* A struct of the wrong return width must leave the whole grid untouched. */
+@interface WrongMetrics : HomeMetrics
+@end
+@implementation WrongMetrics
+@end
+
+static void checkGridABI(void)
+{
+    Class list = objc_getClass("HomeList"), metrics = objc_getClass("HomeMetrics");
+    assert(homeGridMethods(list, metrics));
+    assert(!homeGridMethods(Nil, metrics));
+    assert(!homeGridMethods(list, Nil));
+    assert(!homeGridMethods(objc_getClass("UIView"), metrics));
+    Class wrong = objc_getClass("WrongMetrics");
+    SEL selector = sel_registerName("iconSize");
+    Method method = class_getInstanceMethod(metrics, selector);
+    assert(class_addMethod(wrong, selector, method_getImplementation(method), "d@:"));
+    assert(!homeGridMethods(list, wrong));
+}
+
 static void checkLayout(OneiOSIslandContent content, BOOL hasElement, BOOL hideActive,
     ultra_island_mode mode, double expectedAlpha, double expectedTop)
 {
@@ -191,6 +236,7 @@ static void checkIdleTransition(UIView *view)
 
 int main(void)
 {
+    checkGridABI();
     // Boot 39 created both windows about 2.7 s before the hook was installed.
     // No future viewWillLayoutSubviews or setFrame: is part of this fixture.
     SBSystemApertureViewController *owner = [SBSystemApertureViewController new];
@@ -219,6 +265,12 @@ int main(void)
     SBSAPreferences *prefs = [SBSAPreferences new];
     prefs->elements = [NSArray new];
     assert(islandContent(targets, prefs) == IslandIdle);
+    assert(islandCoverOwnsIdleShape(IslandIdle, NO, YES));
+    assert(!islandCoverOwnsIdleShape(IslandIdle, NO, NO));
+    assert(!islandCoverOwnsIdleShape(IslandIdle, YES, YES));
+    assert(!islandCoverOwnsIdleShape(IslandActivity, NO, YES));
+    assert(!islandCoverOwnsIdleShape(IslandIndicator, NO, YES));
+    assert(!islandCoverOwnsIdleShape(IslandUnknown, NO, YES));
     checkLayout(IslandIdle, NO, NO, ULTRA_ISLAND_OFF, 0, 11);
     checkLayout(IslandIdle, NO, NO, ULTRA_ISLAND_PUNCH_DOT, 0.7, 11.0 - 10.9);
     checkLayout(IslandIdle, YES, NO, ULTRA_ISLAND_OFF, 0, 11); // dismissed controller still alive

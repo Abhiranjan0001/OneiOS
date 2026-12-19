@@ -20,6 +20,7 @@ jq -e --arg v "$version" --arg commit "$commit" '
   and (([.metals[].target] | sort) == ["iPhone18,2 24A446", "iPhone18,2 24B156"])
   and (([.cameras[].target] | sort) == ["iPhone18,2 24A446", "iPhone18,2 24B156"])
   and .metal_a56.target == "iPhone10,3 20F66"
+  and .gunyah_runner == "bin/oneios-gunyah"
 ' "$dir/runtime.json" >/dev/null || { echo "release manifest is incomplete or has wrong provenance" >&2; exit 1; }
 # The default build's files sit at the archive's root (kernel/, lib/guest/); the other build's under kernel/<build>/
 # and lib/guest/<build>/. Which build is the default is the package's to say (kernel/release-kernel.txt's first line,
@@ -49,7 +50,10 @@ files=(
   lib/guest/camera/H9ISP.mediacapture
   "lib/guest/$other_build/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
   "lib/guest/$other_build/NativeAdrenoMetal.build.json" "lib/guest/$other_build/camera/H9ISP.mediacapture"
-  lib/guest/NOTICE lib/guest/OneiOSRadeonMetal.bundle/OneiOSRadeonMetal lib/guest/OneiOSRadeonGL.bundle/OneiOSRadeonGL)
+  lib/guest/NOTICE lib/guest/OneiOSRadeonMetal.bundle/OneiOSRadeonMetal lib/guest/OneiOSRadeonGL.bundle/OneiOSRadeonGL
+  bin/oneios-gunyah lib/gunyah/crosvm lib/gunyah/edk2-gunyah.fd lib/gunyah/mods/gunyah-host-share-gki-6.6.ko
+  lib/gunyah/mods/gh-unmovable-gki-6.6.ko lib/gunyah/mods/udmabuf-gki-6.6.ko
+  lib/gunyah/ksu/gh-hugepage-reserve/gh_hugepage_reserve.ko lib/gunyah/LICENSE.Apache-2.0)
 for f in "${files[@]}"; do
   grep -Fxq "$f" "$dir/list" || { echo "release is missing $f" >&2; exit 1; }
   jq -e --arg f "$f" 'any(.files[]; .path == $f and .size > 0)' "$dir/runtime.json" >/dev/null ||
@@ -67,4 +71,4 @@ if ! "$ONEIOS_TOOL" ios check-release-addons "$dir" --source "$root"; then
   fi
   echo "::warning::Auth add-on incomplete: this CI artifact is not publishable as a complete release."
 fi
-echo "Verified runtime structure: native iKernel GPU stack, both kernels, both Adreno/camera sets and boot addons, plus A56 Metal/GL"
+echo "Verified runtime structure: native iKernel GPU stack, both kernels, both Adreno/camera sets and boot addons, A56 Metal/GL, plus the Galaxy S25 Gunyah runtime"

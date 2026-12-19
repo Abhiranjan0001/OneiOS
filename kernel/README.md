@@ -12,8 +12,9 @@ scripts/bg.sh kernel kernel/build-linux.sh       # Linux, no Mac. Or: kernel/bui
 scripts/bg.sh -s kernel                          # state; log in logs/kernel.log
 ```
 
-For unlocked Android devices using the opt-in native-EL1 VM path (`/dev/kvm` primary generic path, or `/dev/gunyah`
-Qualcomm/Samsung workaround; [docs/gunyah.md](../docs/gunyah.md), **host-tested only — not yet booted on a phone**),
+For Android devices using the opt-in native-EL1 VM path (`/dev/kvm` primary generic path, host-tested only; or
+`/dev/gunyah` Qualcomm/Samsung path, phone-verified on Galaxy S25 `SM-S931B` via `crosvm` — see
+[docs/gunyah.md](../docs/gunyah.md) and [docs/s25.md](../docs/s25.md)),
 `kernel/build-native-vm.sh` wraps the non-hosted virtio build (`KERNEL_DEFCONFIG=oneios_defconfig`, strictly without
 `CONFIG_XNU_HOSTED=y`) into its own isolated output tree (`out/kernel-native-vm/`, never clobbering `out/kernel` or
 `out/kernel-hosted*`):

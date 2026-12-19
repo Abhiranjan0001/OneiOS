@@ -2,6 +2,7 @@
 // QMUX proxy: iOS's CommCenter on one side (QMUX frames), the real modem on the other (QMI over QRTR). See qmux_proxy.h.
 #define _GNU_SOURCE
 #include "qmux_proxy.h"
+#include "../baseband/pdn.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -73,7 +74,9 @@ typedef struct client {
   // to the owner and to all that share it. Clients are grouped by the subscription they are bound to (bindval, -1: not set).
   struct client *via;
   int bindval;
-  struct { uint16_t up, guest; struct client *c; uint8_t uim_slot, uim_ch, uim_flags; } map[4 * MAX_PENDING];
+  int wds_sub;                     // only an acknowledged bind can supply an attach APN
+  uint8_t wds_mux;
+  struct { uint16_t up, guest; struct client *c; uint8_t uim_slot, uim_ch, uim_flags, mux; int8_t sub; } map[4 * MAX_PENDING];
   unsigned nmap;
   uint16_t next_txn;
   struct client *next;
@@ -94,6 +97,8 @@ struct qmux_proxy {
   unsigned nservers;
   client *clients;
   unsigned nclients;
+  unsigned slot_for_sub[2];       // physical slot, zero when unknown or not ready
+  bool single_card;
   int bind;                       // resolved: -1 none, 0, 1
   uint8_t rx[2 * MAX_FRAME];
   size_t rxn;
@@ -367,7 +372,11 @@ static void send_bind(qmux_proxy *p, client *c)
   if (p->bind < 0 || msg < 0 || c->fake || !c->up || c->via) return;
   qmi_buf b;
   qmi_msg_begin(&b, QMI_REQUEST, QMUX_BIND_TXN, (uint16_t)msg);
-  if (c->service == QMI_SVC_WDS) qmi_tlv_u32(&b, 0x01, (uint32_t)p->bind); else qmi_tlv_u8(&b, 0x01, (uint8_t)p->bind);
+  if (c->service == QMI_SVC_WDS) {
+    int id = p->cfg.pdn ? qmi_wds_subscription_id(p->bind) : p->bind;
+    if (id < 0) return;
+    qmi_tlv_u32(&b, 0x01, (uint32_t)id);
+  } else qmi_tlv_u8(&b, 0x01, (uint8_t)p->bind);
   qmi_msg_end(&b);
   c->t->send(c->t, c->srv.node, c->srv.port, b.data, b.size);
   uint8_t f[QMI_BUF + 16];
@@ -935,6 +944,10 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
       size_t len = 5 + sdu;
       f[0] = 1; f[1] = (uint8_t)len; f[2] = (uint8_t)(len >> 8); f[3] = 0x80; f[4] = c->service; f[5] = c->cid;
       memcpy(f + 6, d, sdu);
+      if (p->cfg.pdn && c->service == QMI_SVC_WDS) {
+        uint16_t res, err;
+        c->wds_sub = qmi_result(&m, &res, &err) && !res ? p->bind : -1;
+      }
       trace_frame(p, '<', f, sdu + 6, "proxy bind, not forwarded");
       return;
     }
@@ -942,6 +955,8 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
       if (c->map[i].up != m.txn) continue;
       client *to = c->map[i].c;
       uint16_t guest = c->map[i].guest;
+      int sub = c->map[i].sub;
+      uint8_t mux = c->map[i].mux;
       uint8_t uim_slot = c->map[i].uim_slot;
       uint8_t uim_ch = c->map[i].uim_ch;
       uint8_t uim_flags = c->map[i].uim_flags;
@@ -971,12 +986,30 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
         const char *vonr = vonr_ims_note(c->service, out, sdu);
         if (vonr) note = vonr;
       }
+      if (p->cfg.pdn && c->service == QMI_SVC_WDS) {
+        uint16_t res = 1, err = 0;
+        bool ok = qmi_result(&m, &res, &err) && !res;
+        if ((int)m.msg == bind_msg(p, QMI_SVC_WDS)) to->wds_sub = ok ? sub : -1;
+        if (m.msg == WDS_BIND_MUX_DATA_PORT && ok) to->wds_mux = mux;
+        if (ok && to->wds_mux == DATA_MUX_BASE + 1 &&
+            (m.msg == WDS_START_NETWORK_INTERFACE || m.msg == 0x21))
+          br_pdn_guest_link(p->cfg.pdn, m.msg == WDS_START_NETWORK_INTERFACE);
+        // Raw frames are available only through the explicit, private trace_path.
+        if (!ok || m.msg == WDS_START_NETWORK_INTERFACE || m.msg == 0x21)
+          fprintf(stderr, "qmux: WDS msg=0x%04x result=%u error=0x%04x\n", m.msg, res, err);
+      }
       emit(p, to->service, to->cid, out, sdu, note);
       return;
     }
     return;                                    // nobody asked (a client released meanwhile)
   } else if (m.type != QMI_INDICATION) return;
   if (c->service == QMI_SVC_VOICE && m.msg == QMUX_VOICE_ALL_CALL_STATUS && p->cfg.calls) report_calls(p, c, &m);
+  if (p->cfg.pdn && c->service == QMI_SVC_WDS && m.msg == 0xa5 &&
+      c->wds_sub >= 0 && c->wds_sub < 2) {
+    size_t len = 0;
+    const uint8_t *apn = qmi_find(&m, 0x10, &len);
+    br_pdn_note_attach(p->cfg.pdn, c->wds_sub, p->slot_for_sub[c->wds_sub], p->single_card, apn, len);
+  }
   uint8_t ind[QMI_BUF];
   if (c->service == SVC_UIM) {
     if (sdu > sizeof ind) return;
@@ -1072,6 +1105,7 @@ static void ctl_handle(qmux_proxy *p, const uint8_t *sdu, size_t n)
     if (!c) { ctl_reply(p, txn, msg, 2, NULL, 0); break; }
     c->service = (uint8_t)svc; c->cid = (uint8_t)cid; c->fake = fake;
     c->bindval = p->bind;
+    c->wds_sub = -1;
     if (!fake && svc == QMI_SVC_NAS) {
       unsigned owners = 0;
       client *o = NULL;
@@ -1187,12 +1221,18 @@ static void bsp_digits(uint8_t *out, const uint8_t *ef, size_t n, unsigned skip)
   }
 }
 
+static bool have_card_identities(const qmux_proxy *p);
+static void refresh_card_identities(qmux_proxy *p);
+
 static bool bsp_handle(qmux_proxy *p, client *c, const qmi_msg *m)
 {
   qmi_buf b;
   switch (m->msg) {
   case BSP_ACTIVATION_REGISTER:
     reply_svc(p, c->service, c->cid, m->txn, m->msg, 0, 0, NULL, 0, "bsp");
+    // A SIM that became ready after the session opened leaves no identities: refresh once here, exactly when
+    // CommCenter asks, instead of reporting an empty slot (which it reads as "no SIM" and never retries).
+    if (p->cfg.pdn && !have_card_identities(p)) refresh_card_identities(p);
     qmi_msg_begin(&b, QMI_INDICATION, 0, BSP_ACTIVATION_REGISTER);
     qmi_tlv_u8(&b, 0x01, 0);
     qmi_tlv_u8(&b, 0x52, 0);
@@ -1407,6 +1447,13 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
   client *o = c->via ? c->via : c;
   if (!o->up) { reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "modem endpoint down"); return; }
   if (o->nmap == sizeof o->map / sizeof *o->map) { reply_svc(p, service, cid, m.txn, m.msg, 1, 2, NULL, 0, "too many requests in flight"); return; }
+  // The PDN worker never takes a proxy lock. It restores the host link and
+  // stops its call on its own client before we forward the guest request.
+  if (p->cfg.pdn && service == QMI_SVC_WDS && m.msg == WDS_START_NETWORK_INTERFACE &&
+      (!c->wds_mux || c->wds_mux == DATA_MUX_BASE + 1) && !br_pdn_guest_start(p->cfg.pdn)) {
+    reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "data disabled or host bearer busy");
+    return;
+  }
   uint8_t out[QMI_BUF];
   if (sn > sizeof out) return;
   memcpy(out, sdu, sn);
@@ -1421,6 +1468,24 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
     return;
   }
   o->map[o->nmap].up = up; o->map[o->nmap].guest = m.txn; o->map[o->nmap].c = c;
+  o->map[o->nmap].sub = -1;
+  o->map[o->nmap].mux = 0;
+  if (p->cfg.pdn && service == QMI_SVC_WDS) {
+    size_t len = 0;
+    if ((int)m.msg == bind_msg(p, service)) {
+      const uint8_t *v = qmi_find(&m, 0x01, &len);
+      if (v && len == 4 && !v[1] && !v[2] && !v[3]) {
+        if (v[0] == 1 || v[0] == 2) o->map[o->nmap].sub = (int8_t)(v[0] - 1);
+        else if (!v[0] && p->single_card && p->bind >= 0 && p->bind < 2 && p->slot_for_sub[p->bind])
+          o->map[o->nmap].sub = (int8_t)p->bind;
+      }
+      c->wds_sub = -1;
+    } else if (m.msg == WDS_BIND_MUX_DATA_PORT) {
+      qmi_msg mapped;
+      const uint8_t *v = qmi_parse(out, sn, &mapped) ? qmi_find(&mapped, 0x11, &len) : NULL;
+      if (v && len == 1) o->map[o->nmap].mux = v[0];
+    }
+  }
   o->map[o->nmap].uim_slot = 0; o->map[o->nmap].uim_ch = 0; o->map[o->nmap].uim_flags = 0;
   if (service == SVC_UIM && (m.msg == UIM_OPEN_LOGICAL_CHANNEL || m.msg == UIM_LOGICAL_CHANNEL)) {
     size_t sl = 0, al = 0, cl = 0;
@@ -1484,6 +1549,57 @@ static qmi_transport *open_t(qmux_proxy *p) { return p->cfg.open_transport ? p->
 
 // The card status: the subscription whose GW application is ready (-1: none, or no answer), and the ICCID and IMSI of each
 // subscription's card for the BSP indication (read through that subscription's provisioning session: nothing is bound).
+//
+// read_cards runs once per proxy right when the modem session opens — often before the SIM application is ready (the
+// guest powers the radio on after the session starts). Without identities the BSP indication reports the slot as
+// unavailable, which CommCenter reads as "BB activated, but there is no SIM": no SubscriberSim, no serving network,
+// no data attach, ever. So: retry while a card is present but no subscription is usable yet (bounded; a missing card
+// or an unreachable modem returns at once), and refresh once more when CommCenter registers for BSP activation.
+enum { CARD_IDENTITY_TRIES = 6, CARD_IDENTITY_WAIT_MS = 1000 };
+
+static bool card_present_now(const qmi_uim_status *st)
+{
+  for (int i = 0; i < st->ncards && i < MAX_CARDS; i++)
+    if (st->cards[i].card_state == 1) return true;      // 0 absent, 1 present, 2 error
+  return false;
+}
+
+static bool have_card_identities(const qmux_proxy *p)
+{
+  return p->cards[0].have_iccid || p->cards[0].have_imsi || p->cards[1].have_iccid || p->cards[1].have_imsi;
+}
+
+// Card-off flags and the ICCID/IMSI reads for one card status. Idempotent: only sets flags and fills identities.
+static int read_identities(qmux_proxy *p, qmi_client *c, const qmi_uim_status *st)
+{
+  unsigned present = 0;
+  for (int i = 0; i < st->ncards && i < MAX_CARDS; i++) {       // as card_status_map says it: a slot status can come ahead of the guest's first card status
+    const qmi_uim_card *k = &st->cards[i];
+    if (k->card_state == 1) present++;
+    bool live = false;
+    for (int a = 0; a < k->napps; a++) if (k->apps[a].state > 1) live = true;
+    p->card_off[i] = k->card_state == 1 && k->napps && !live && i != st->gw_primary_card && i != st->gw_secondary_card;
+  }
+  p->single_card = present == 1 && (st->gw_primary_card == 0xff || st->gw_secondary_card == 0xff);
+  static const uint8_t mf[] = { 0x00, 0x3f }, adf[] = { 0x00, 0x3f, 0xff, 0x7f };      // little-endian words, as qmictl sends them
+  uint16_t qe = 0;
+  for (int sub = 0; sub < 2; sub++) {
+    int card = sub ? st->gw_secondary_card : st->gw_primary_card, session = sub ? 2 : 0, sw = 0;
+    p->slot_for_sub[sub] = 0;
+    if (card < 0 || card > 1 || card >= st->ncards) continue;
+    int app = sub ? st->gw_secondary_app : st->gw_primary_app;
+    if (st->cards[card].card_state == 1 && app >= 0 && app < st->cards[card].napps &&
+        st->cards[card].apps[app].state == 7) p->slot_for_sub[sub] = (unsigned)card + 1;
+    bsp_card *k = &p->cards[card];
+    uint8_t ef[32];
+    size_t n = 0;
+    if (!qmi_uim_read_transparent(c, session, 0x2fe2, mf, sizeof mf, ef, sizeof ef, &n, &sw, &qe) && n >= sizeof k->iccid) { memcpy(k->iccid, ef, sizeof k->iccid); k->have_iccid = true; }
+    n = 0;
+    if (!qmi_uim_read_transparent(c, session, 0x6f07, adf, sizeof adf, ef, sizeof ef, &n, &sw, &qe) && n >= 1 + sizeof k->imsi) { memcpy(k->imsi, ef + 1, sizeof k->imsi); k->have_imsi = true; }
+  }
+  return qmi_uim_ready_subscription(st);
+}
+
 static int read_cards(qmux_proxy *p)
 {
   qmi_transport *t = open_t(p);
@@ -1491,30 +1607,39 @@ static int read_cards(qmux_proxy *p)
   int err = 0;
   qmi_client *c = qmi_client_open(t, QMI_SVC_UIM, 1000, &err);
   if (!c) return -1;
-  qmi_uim_status st;
-  uint16_t qe = 0;
-  int rc = qmi_uim_get_card_status(c, &st, &qe);
-  if (!rc) {
-    for (int i = 0; i < st.ncards && i < MAX_CARDS; i++) {       // as card_status_map says it: a slot status can come ahead of the guest's first card status
-      const qmi_uim_card *k = &st.cards[i];
-      bool live = false;
-      for (int a = 0; a < k->napps; a++) if (k->apps[a].state > 1) live = true;
-      p->card_off[i] = k->card_state == 1 && k->napps && !live && i != st.gw_primary_card && i != st.gw_secondary_card;
-    }
-    static const uint8_t mf[] = { 0x00, 0x3f }, adf[] = { 0x00, 0x3f, 0xff, 0x7f };      // little-endian words, as qmictl sends them
-    for (int sub = 0; sub < 2; sub++) {
-      int card = sub ? st.gw_secondary_card : st.gw_primary_card, session = sub ? 2 : 0, sw = 0;
-      if (card < 0 || card > 1) continue;
-      bsp_card *k = &p->cards[card];
-      uint8_t ef[32];
-      size_t n = 0;
-      if (!qmi_uim_read_transparent(c, session, 0x2fe2, mf, sizeof mf, ef, sizeof ef, &n, &sw, &qe) && n >= sizeof k->iccid) { memcpy(k->iccid, ef, sizeof k->iccid); k->have_iccid = true; }
-      n = 0;
-      if (!qmi_uim_read_transparent(c, session, 0x6f07, adf, sizeof adf, ef, sizeof ef, &n, &sw, &qe) && n >= 1 + sizeof k->imsi) { memcpy(k->imsi, ef + 1, sizeof k->imsi); k->have_imsi = true; }
-    }
+  int ready = -1;
+  int attempts = 0;
+  for (attempts = 0; ; attempts++) {
+    qmi_uim_status st;
+    uint16_t qe = 0;
+    if (qmi_uim_get_card_status(c, &st, &qe)) break;     // modem unreachable: nothing to wait for
+    ready = read_identities(p, c, &st);
+    if (!p->cfg.pdn || (ready >= 0 && have_card_identities(p)) || !card_present_now(&st)) break;
+    if (attempts + 1 >= CARD_IDENTITY_TRIES) break;      // present but never usable: stop waiting
+    usleep((useconds_t)CARD_IDENTITY_WAIT_MS * 1000);
   }
   qmi_client_close(c);
-  return rc ? -1 : qmi_uim_ready_subscription(&st);
+  if (p->cfg.pdn) fprintf(stderr, "qmux: SIM identity reads=%d ready=%d\n", attempts + 1, ready);
+  return ready;
+}
+
+// One fresh card-status + identity pass, no waiting: for a BSP registration that arrives after the SIM became ready
+// (late SIM init, radio power cycle). Runs on the guest thread with the proxy lock held; opens its own transport, so
+// no lock ordering issue — it just briefly blocks that thread's request handling.
+static void refresh_card_identities(qmux_proxy *p)
+{
+  qmi_transport *t = open_t(p);
+  if (!t) return;
+  int err = 0;
+  qmi_client *c = qmi_client_open(t, QMI_SVC_UIM, 1000, &err);
+  if (!c) return;
+  qmi_uim_status st;
+  uint16_t qe = 0;
+  if (!qmi_uim_get_card_status(c, &st, &qe)) {
+    int ready = read_identities(p, c, &st);
+    if (p->bind < 0 && ready >= 0) p->bind = p->cfg.bind_subscription == QMUX_BIND_OTHER ? 1 - ready : ready;
+  }
+  qmi_client_close(c);
 }
 
 qmux_proxy *qmux_proxy_create(const qmux_proxy_config *cfg, void (*to_guest)(void *ctx, const uint8_t *frame, size_t len), void *ctx)

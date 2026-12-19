@@ -18,6 +18,8 @@ pub struct RvgGraphicsDevice {
 
 pub type RvgDestroyFn = unsafe extern "C" fn(ctx: *mut c_void);
 pub type RvgGraphicsRaiseFn = unsafe extern "C" fn(ctx: *mut c_void, vector: u32);
+pub type RvgGraphicsScanoutWrittenFn =
+    unsafe extern "C" fn(ctx: *mut c_void, display: u32, bar: u32, offset: u64, length: u64) -> bool;
 
 #[repr(C)]
 pub struct RvgGraphicsCallbacks {
@@ -35,6 +37,7 @@ pub struct RvgGraphicsCallbacks {
     pub cursor_move_at: *const c_void,
     pub pool_add: *const c_void,
     pub pool_remove: *const c_void,
+    pub scanout_written: Option<RvgGraphicsScanoutWrittenFn>,
 }
 
 impl Default for RvgGraphicsCallbacks {
@@ -54,6 +57,8 @@ impl Default for RvgGraphicsCallbacks {
             cursor_move_at: std::ptr::null(),
             pool_add: std::ptr::null(),
             pool_remove: std::ptr::null(),
+            // KMS presents surfaces. We have no dirty-page log for the fallback framebuffer.
+            scanout_written: None,
         }
     }
 }
@@ -146,6 +151,13 @@ pub type CreateFn =
 pub type RegionFn = unsafe extern "C" fn(device: *const RvgGraphicsDevice, size: *mut u64) -> *mut c_void;
 pub type MmioReadFn = unsafe extern "C" fn(device: *mut RvgGraphicsDevice, offset: u64) -> u32;
 pub type MmioWriteTakingFn = unsafe extern "C" fn(device: *mut RvgGraphicsDevice, offset: u64, value: u32);
+pub type HeapTextureSizeFn = unsafe extern "C" fn(
+    device: *const RvgGraphicsDevice,
+    msg: *const u8,
+    msg_len: usize,
+    answer_out: *mut u8,
+    answer_cap: usize,
+) -> RvgStatus;
 pub type SetNativeWindowFn = unsafe extern "C" fn(a_native_window: *mut c_void);
 pub type ReplaceNativeWindowFn = unsafe extern "C" fn(a_native_window: *mut c_void) -> bool;
 pub type QuiesceForExitFn = unsafe extern "C" fn(timeout_ms: u64) -> bool;
@@ -156,6 +168,7 @@ pub struct Rvg {
     pub graphics_device_region: RegionFn,
     pub graphics_device_mmio_read: MmioReadFn,
     pub graphics_device_mmio_write_taking: MmioWriteTakingFn,
+    pub graphics_device_heap_texture_size: Option<HeapTextureSizeFn>,
     pub android_set_native_window: Option<SetNativeWindowFn>,
     pub android_replace_native_window: Option<ReplaceNativeWindowFn>,
     pub quiesce_for_exit: Option<QuiesceForExitFn>,
@@ -227,6 +240,7 @@ fn load_table() -> Result<Rvg, String> {
             graphics_device_region: req!(c"rvg_graphics_device_region", RegionFn),
             graphics_device_mmio_read: req!(c"rvg_graphics_device_mmio_read", MmioReadFn),
             graphics_device_mmio_write_taking: req!(c"rvg_graphics_device_mmio_write_taking", MmioWriteTakingFn),
+            graphics_device_heap_texture_size: opt!(c"rvg_graphics_device_heap_texture_size", HeapTextureSizeFn),
             android_set_native_window: opt!(c"rvg_android_set_native_window", SetNativeWindowFn),
             android_replace_native_window: opt!(c"rvg_android_replace_native_window", ReplaceNativeWindowFn),
             quiesce_for_exit: opt!(c"rvg_quiesce_for_exit", QuiesceForExitFn),
@@ -255,6 +269,8 @@ mod tests {
         assert_eq!(size_of::<RvgGraphicsCallbacks>(), SIZEOF_RvgGraphicsCallbacks);
         assert_eq!(offset_of!(RvgGraphicsCallbacks, ctx), RvgGraphicsCallbacks_ctx.0);
         assert_eq!(offset_of!(RvgGraphicsCallbacks, raise_interrupt), RvgGraphicsCallbacks_raise_interrupt.0);
+        assert_eq!(offset_of!(RvgGraphicsCallbacks, scanout_written), RvgGraphicsCallbacks_scanout_written.0);
+        assert!(RvgGraphicsCallbacks::default().scanout_written.is_none());
 
         assert_eq!(size_of::<RvgGraphicsDeviceConfig>(), SIZEOF_RvgGraphicsDeviceConfig);
         assert_eq!(offset_of!(RvgGraphicsDeviceConfig, callbacks), RvgGraphicsDeviceConfig_callbacks.0);

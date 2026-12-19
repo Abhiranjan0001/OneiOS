@@ -30,6 +30,50 @@ convert the same real counter. They report no external synchronization.
 Unsupported network clock operations return an error. The implementation
 does not make up a grandmaster, assert peer lock or change Apple binaries.
 
+## Native 24C69 clock daemon
+
+On 2026-12-16 the S24 Ultra still reproduced a CoreMedia watchdog after
+the [workloop correction](airplay-workloop.md). Two guest stack snapshots
+18.8 seconds apart showed the same route-change thread in
+`FigBufferedAirPlayOutputCreate`, waiting for the clock daemon's synchronous
+reply while the renderer waited for the routing queue. A second playback
+process had shown the same wait earlier. The daemon itself had one parked
+worker. Its main thread was waiting on the initial service-match semaphore
+before starting the listener for `com.apple.timesync.expositor`.
+
+The iPhone registry now publishes `IOTimeSyncDaemonService` and
+`IOTimeSyncgPTPManager` alongside the local clock manager. The daemon checks
+all three at startup. The daemon user client registers processes, opens
+local clock clients by registry entry ID and forwards their scalar calls to
+the same Mach clock implementation as direct clients. Handles belong to one
+connection. Closing a client or unregistering its process retires the handles.
+The port manager exposes no external domain or network ports. Local clock
+rates and lock state stay constant, so no state-change notification is sent.
+
+Five TimeSync host tests passed. The extended [guest test](clockcheck.md)
+built and passed signing, Mach-O and stopped-root checks on the S24 Ultra.
+On the next boot
+the daemon matched its service at 12:07:44.765 UTC, the clock manager at
+12:07:44.766 and the port manager at 12:07:44.772. Its XPC listener started
+at 12:07:44.798. This run also exposed failed clock subscriptions, service
+acquisitions and audio domain mappings.
+
+The subsequent fix counts manager acquisitions and releases (selectors
+5 and 6) per handle. Selectors 3 and 4 map and release the two local clocks
+in one CoreAudio domain because both use the same counter. Clock clients
+of type 42 use selectors 6 and 7 for notifications. Sync clients of type 24
+use selectors 0 and 1. The port manager's periodic interface statistics
+request remains unsupported because it has no gPTP interface.
+
+Seven TimeSync host tests passed. The expanded guest test built and passed
+signing, Mach-O and stopped-root checks. During the first live test the
+receiver started buffered audio at 12:14:10.873 UTC, about 330 ms after
+preroll began. Safari's video was still decoded locally. Sustained playback
+past the 100-second watchdog and a remote track change are separate checks.
+The final 24C69 phone log contained only the unsupported statistics call
+(selector 9) among daemon client method errors. It showed no recurrence
+of the earlier subscription or mapping failures.
+
 ## Verification on the S24 Ultra
 
 The [clockcheck fixture](clockcheck.md) failed on the old Mach ports and

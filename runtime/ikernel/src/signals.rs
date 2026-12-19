@@ -774,7 +774,7 @@ fn deliver_guest_signal_frame(
 
 #[inline(never)]
 fn deliver_pending_guest_signal(th: *mut ThreadHost, uc: *mut ucontext_t) {
-    if g_need_reap_children.swap(false, Ordering::AcqRel)
+    if (g_need_reap_children.load(Ordering::Acquire) && g_need_reap_children.swap(false, Ordering::AcqRel))
         || (g_sigchld_autoreap.load(Ordering::Acquire)
             && !g_sigchld_caught.load(Ordering::Acquire)
             && proc::take_child_exited())
@@ -1890,7 +1890,7 @@ pub fn guest_sigsuspend(th: *mut ThreadHost, mut dmask: u32) -> c_int {
         apply_darwin_mask_to_sigset(dmask, &mut lmask);
 
         loop {
-            if g_need_reap_children.swap(false, Ordering::AcqRel)
+            if (g_need_reap_children.load(Ordering::Acquire) && g_need_reap_children.swap(false, Ordering::AcqRel))
                 || (g_sigchld_autoreap.load(Ordering::Acquire)
                     && !g_sigchld_caught.load(Ordering::Acquire)
                     && proc::take_child_exited())
@@ -2383,6 +2383,8 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
         unsafe { libc::signal(sig, libc::SIG_DFL) };
         return;
     }
+    // A second guest fault during teardown must not replace the original exit.
+    proc::stay_if_ending();
     match sig {
         libc::SIGSYS => {
             let th = current_thread();

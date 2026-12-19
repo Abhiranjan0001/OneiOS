@@ -67,7 +67,89 @@ link tests and 60 shared encoder tests passed. Library Clippy passed with
 warnings. Including xnuhost tests in Clippy hits an unrelated redundant
 comparison in `ikernel_host/touch.rs` at line 910.
 
-## Phone proof still needed
+## S24 Ultra on 24C69, 2026-12-16
+
+In the failed session, iOS activated the receiver and reported 23,378 bytes
+in the second one-second window. In the next two windows it dropped 24 of 24
+and 25 of 25 encodes with zero bytes sent. The helper saw a sync request for
+every picture, 324 at 498×1080 and 414 at 1920×886. A later GPU host exit
+occurred after the freeze.
+
+VideoToolbox can request completion after each frame. iKernel now lets pending
+pictures finish in order without immediately ending the stream and forcing a
+fresh keyframe. It waits up to 128 ms for normal output before draining within
+the existing two-second deadline. Tiles and all-intra streams still drain
+immediately. Session summaries use the reserved runtime log descriptor even
+when a daemon redirects stderr.
+
+### First retest
+
+The session opened at 498×1080, 8 Mbit/s and 60 fps. The bridge delivered
+3,108 pictures with three IDRs, three sync requests and no failed guest
+acknowledgments. The receiver still froze. In the first 19 seconds,
+`fvdp_statsReport` recorded 567 encodes and 565 encoder drops. Only the
+first interval sent bytes. No sink or queue drops were reported.
+
+### H.264 reference information
+
+On 24C69 the outer encoder uses the legacy H.264 path. Its completion
+handler compares the decoded-picture buffer with the previous snapshot
+and can mark a frame dropped if the two match. Previously every sample
+lacked the `DecodedPictureBuffer` attachment.
+
+The [AVC parser](../../runtime/ikernel/src/codec/avc.rs) reads the parameter
+sets and first slice header of each low-delay picture. It tracks short-
+and long-term references, frame number wrap and reference marking. The
+sample carries the current picture and its prior references with their
+timestamps. No guest surface ID is invented for MediaCodec's private
+buffers. An incomplete or unsupported sequence omits the attachment
+until a valid IDR. The parser never decodes pixels.
+
+The AVC sample also carries decode time equal to presentation time for
+this no-reordering stream. Its format description persists until the
+parameter sets change. The timing, reference tracking and wire dictionary
+tests run with `cargo test --locked` in `runtime/ikernel`. The host run
+passed 450 tests with five ignored. The Android arm64 build passed.
+
+### Second retest and recovery
+
+With the reference information, the S24 Ultra delivered 128 pictures
+in the first connection before writes stalled. On reconnect, bytes kept
+moving and the TV showed Control Center. The owner saw severe block
+corruption. During motion, one interval had 50 encodes and 25 encoder
+drops. A subsequent inter picture can depend on a picture the receiver
+never got. An empty [TCP queue](media-waits.md#airplay-tcp-queues) alone
+does not establish usable mirroring.
+
+For AVC, a valid per-frame `SetDPB` dictionary requests recovery from
+an older reference set. MediaCodec cannot reload those pictures. The
+bridge requests an IDR, coalesces outstanding restore requests until
+output and retries if the output is still predicted. A per-frame
+`AverageBitRate` can also adjust the stream within session rate limits.
+
+### Third retest and pacing
+
+After recovery was added, the owner saw a clear image with severe lag.
+The session closed with 805 delivered pictures, 450 IDRs, 448 restores
+and zero failed submissions. The virtual display still reported encoder
+drops during motion and separate sink overflows. Sending an IDR in
+response to each discarded picture can itself exceed the frame budget.
+
+The next build asks MediaCodec for CBR pacing on `airplayd` AVC streams
+with an average bitrate. A session with at least three restore requests
+in a window of 24 to 120 pictures lowers its target by a quarter, down to
+one quarter of the guest rate or the encoder minimum. Each clean window
+of 120 pictures regains one sixteenth of the guest rate. The controller
+obeys lower guest limits immediately. It skips explicit constant bitrate,
+all-intra, HEVC and other senders. The vendor can fall back to VBR.
+The regression test is `mirror_rate_backs_off_on_repeated_restores_and_recovers_gradually`.
+The build booted on the S24 Ultra and ran Safari. Its effect on mirroring
+latency still needs a receiver test.
+
+For rollback use the matching pre-test iKernel and encoder from
+`phone ikernel backup`. Keep the active image and guest data intact.
+
+## Phone verification
 
 Stage the rebuilt native runtime with matching `bin/ikernel`,
 `bin/xnuhost` and `bin/oneios-encoder`. No guest image change is required.

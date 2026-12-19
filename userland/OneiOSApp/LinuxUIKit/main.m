@@ -41,6 +41,8 @@ static NSString *const kOneiOSControlSockFile = @"control.sock";
 static NSString *const kOneiOSReturnReqFile = @"return.request";
 static NSString *const kOneiOSImportWifiReqFile = @"import_wifi.request";
 static NSString *const kOneiOSImportWifiRespFile = @"import_wifi.response.json";
+static NSString *const kOneiOSPrivacyDisplayReqFile = @"privacy_display.request";
+static NSString *const kOneiOSPenButtonReqFile = @"pen_button.request";
 static NSString *const kOneiOSRecentLogFile = @"recent.log";
 
 /* Exact path, keys, and Darwin notification read by userland/ultra-island/UltraIslandTweak.m */
@@ -376,6 +378,80 @@ static NSString *oneios_trigger_import_wifi(void) {
                                       fileErr ?: @"no active OneiOS session"];
 }
 
+static NSString *oneios_trigger_pen_button(NSString *mapping, NSString *requestID) {
+    NSMutableDictionary *request = [@{
+        @"action": @"pen_button",
+        @"mapping": mapping ?: @"none",
+        @"request_id": requestID ?: @"",
+        @"source": @"org.oneios.ControlCenter",
+        @"version": @1,
+    } mutableCopy];
+    NSError *jsonError = nil;
+    NSData *payload = [NSJSONSerialization dataWithJSONObject:request options:0 error:&jsonError];
+    if (!payload) {
+        return [NSString stringWithFormat:@"S Pen action request failed (%@).",
+                                          jsonError.localizedDescription ?: @"JSON error"];
+    }
+    NSString *reqPath = [oneios_active_run_dir() stringByAppendingPathComponent:kOneiOSPenButtonReqFile];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:reqPath]) {
+        return @"Host has not collected the previous S Pen action request.";
+    }
+    NSString *fileErr = nil;
+    if (!oneios_atomic_write_data(reqPath, payload, &fileErr)) {
+        return [NSString stringWithFormat:@"Host control bridge unavailable (%@).",
+                                          fileErr ?: @"no active OneiOS session"];
+    }
+    return nil;
+}
+
+static NSString *oneios_pen_action_label(NSString *action) {
+    NSString *value = action.length ? action.lowercaseString : @"none";
+    if ([value isEqualToString:@"action_button"]) return @"Action Button";
+    if ([value isEqualToString:@"media_play_pause"]) return @"Play/Pause";
+    if ([value isEqualToString:@"media_next"]) return @"Next Track";
+    if ([value isEqualToString:@"media_previous"]) return @"Previous Track";
+    if ([value isEqualToString:@"volume_up"]) return @"Volume Up";
+    if ([value isEqualToString:@"volume_down"]) return @"Volume Down";
+    if ([value isEqualToString:@"mute"]) return @"Mute/Unmute";
+    return @"Off";
+}
+
+static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *level, NSString *requestID) {
+    NSMutableDictionary *request = [@{
+        @"action": @"privacy_display",
+        @"request_id": requestID,
+        @"source": @"org.oneios.ControlCenter",
+        @"version": @1,
+    } mutableCopy];
+    if (enable) request[@"enable"] = enable;
+    if (level) request[@"level"] = level;
+    if (level) {
+        request[@"reason"] = [level boolValue]
+            ? @"user enabled Maximum Privacy from OneiOS app"
+            : @"user disabled Maximum Privacy from OneiOS app";
+    } else {
+        request[@"reason"] = [enable boolValue]
+            ? @"user enabled Privacy Display from OneiOS app"
+            : @"user disabled Privacy Display from OneiOS app";
+    }
+    NSError *jsonError = nil;
+    NSData *payload = [NSJSONSerialization dataWithJSONObject:request options:0 error:&jsonError];
+    if (!payload) {
+        return [NSString stringWithFormat:@"Privacy Display request failed (%@).",
+                                          jsonError.localizedDescription ?: @"JSON error"];
+    }
+    NSString *reqPath = [oneios_active_run_dir() stringByAppendingPathComponent:kOneiOSPrivacyDisplayReqFile];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:reqPath]) {
+        return @"Host has not collected the previous Privacy Display request.";
+    }
+    NSString *fileErr = nil;
+    if (!oneios_atomic_write_data(reqPath, payload, &fileErr)) {
+        return [NSString stringWithFormat:@"Host control bridge unavailable (%@).",
+                                          fileErr ?: @"no active OneiOS session"];
+    }
+    return nil;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Telemetry Store (1s NSTimer polling /private/var/oneios/run/telemetry.json)*/
 /* -------------------------------------------------------------------------- */
@@ -539,6 +615,15 @@ static NSString *oneios_trigger_import_wifi(void) {
     UILabel *_heroFpsValue;
     NSArray<NSArray<NSString *> *> *_bridgeDefs;
     NSString *_actionStatusText;
+    NSString *_privacyRequestID;
+    NSString *_privacyError;
+    BOOL _privacyEnablePending;
+    BOOL _privacyEnableValue;
+    BOOL _privacyLevelPending;
+    BOOL _privacyLevelValue;
+    NSString *_penRequestID;
+    NSString *_penError;
+    NSString *_penPendingAction;
 }
 
 - (instancetype)init {
@@ -770,6 +855,8 @@ static NSString *oneios_trigger_import_wifi(void) {
 
 - (void)onTelemetryUpdated {
     [self updateHeaderMetrics];
+    if (_privacyRequestID) [self checkPrivacyReply];
+    if (_penRequestID) [self checkPenReply];
     if (!self.tableView.isDragging && !self.tableView.isDecelerating) {
         [self.tableView reloadData];
     }
@@ -779,7 +866,7 @@ static NSString *oneios_trigger_import_wifi(void) {
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     (void)tableView;
-    return 3;
+    return 5;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -787,7 +874,9 @@ static NSString *oneios_trigger_import_wifi(void) {
     switch (section) {
         case 0: return 7; /* Live Telemetry */
         case 1: return (NSInteger)_bridgeDefs.count; /* Hardware Bridges */
-        case 2: return 2; /* Session Actions */
+        case 2: return 2; /* Display */
+        case 3: return 1; /* S Pen */
+        case 4: return 2; /* Session Actions */
         default: return 0;
     }
 }
@@ -797,16 +886,18 @@ static NSString *oneios_trigger_import_wifi(void) {
     switch (section) {
         case 0: return @"Live Telemetry";
         case 1: return @"Hardware Bridges";
-        case 2: return @"Session Actions";
+        case 2: return @"Display";
+        case 3: return @"S Pen";
+        case 4: return @"Session Actions";
         default: return nil;
     }
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
-    if (section == 2) {
-        return _actionStatusText;
-    }
+    if (section == 2) return _privacyError ?: @"S26 Ultra panel privacy control.";
+    if (section == 3) return _penError ?: @"Action Button follows the side button's press-and-hold; other actions trigger on press.";
+    if (section == 4) return _actionStatusText;
     return nil;
 }
 
@@ -971,7 +1062,116 @@ static NSString *oneios_trigger_import_wifi(void) {
         return cell;
     }
 
-    /* Section 2: Session Actions */
+    if (indexPath.section == 2) {
+        NSDictionary *privacy = as_dict(snap[@"privacy_display"]);
+        BOOL available = connected && privacy != nil && [as_number(privacy[@"available"]) boolValue];
+        BOOL enabled = _privacyEnablePending ? _privacyEnableValue
+                                             : (available && [as_number(privacy[@"enabled"]) boolValue]);
+        BOOL maximum = _privacyLevelPending ? _privacyLevelValue
+                                            : (available && [as_number(privacy[@"level"]) integerValue] != 0);
+        if (indexPath.row == 0) {
+            static NSString *const kPrivacyEnableId = @"PrivacyEnableCell";
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kPrivacyEnableId];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:kPrivacyEnableId];
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+                cell.textLabel.font = oneios_font(UIFontTextStyleBody);
+                cell.textLabel.adjustsFontForContentSizeCategory = YES;
+                cell.detailTextLabel.font = oneios_font(UIFontTextStyleSubheadline);
+                cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+                UISwitch *toggle = [[UISwitch alloc] init];
+                toggle.accessibilityLabel = @"Privacy Display";
+                [toggle addTarget:self action:@selector(onPrivacyEnableChanged:) forControlEvents:UIControlEventValueChanged];
+                cell.accessoryView = toggle;
+            }
+            UISwitch *toggle = (UISwitch *)cell.accessoryView;
+            cell.textLabel.text = @"Privacy Display";
+            cell.imageView.image = oneios_symbol(@"eye.slash.fill", UIImageSymbolScaleMedium);
+            cell.imageView.tintColor = UIColor.systemIndigoColor;
+            if (!connected) {
+                cell.detailTextLabel.text = @"Waiting for host";
+                cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+            } else if (!available) {
+                cell.detailTextLabel.text = @"Unavailable";
+                cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+            } else {
+                cell.detailTextLabel.text = enabled ? @"On" : @"Off";
+                cell.detailTextLabel.textColor = enabled ? UIColor.systemIndigoColor : UIColor.secondaryLabelColor;
+            }
+            toggle.on = enabled;
+            toggle.enabled = available && !_privacyRequestID;
+            return cell;
+        }
+        static NSString *const kPrivacyLevelId = @"PrivacyMaximumCell";
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kPrivacyLevelId];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:kPrivacyLevelId];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.font = oneios_font(UIFontTextStyleBody);
+            cell.textLabel.adjustsFontForContentSizeCategory = YES;
+            cell.detailTextLabel.font = oneios_font(UIFontTextStyleSubheadline);
+            cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+            UISwitch *toggle = [[UISwitch alloc] init];
+            toggle.accessibilityLabel = @"Maximum Privacy";
+            [toggle addTarget:self action:@selector(onPrivacyMaximumChanged:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+        }
+        UISwitch *toggle = (UISwitch *)cell.accessoryView;
+        cell.textLabel.text = @"Maximum Privacy";
+        cell.imageView.image = oneios_symbol(@"eye.fill", UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = UIColor.systemPurpleColor;
+        if (!connected) {
+            cell.detailTextLabel.text = @"Waiting for host";
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else if (!available) {
+            cell.detailTextLabel.text = @"Unavailable";
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else {
+            cell.detailTextLabel.text = maximum ? @"On" : @"Off";
+            cell.detailTextLabel.textColor = maximum ? UIColor.systemPurpleColor : UIColor.secondaryLabelColor;
+        }
+        toggle.on = maximum;
+        toggle.enabled = available && !_privacyRequestID;
+        return cell;
+    }
+
+    if (indexPath.section == 3) {
+        static NSString *const kPenActionId = @"PenActionCell";
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kPenActionId];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:kPenActionId];
+            cell.textLabel.font = oneios_font(UIFontTextStyleBody);
+            cell.textLabel.adjustsFontForContentSizeCategory = YES;
+            cell.detailTextLabel.font = oneios_font(UIFontTextStyleSubheadline);
+            cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        }
+        NSDictionary *pen = as_dict(snap[@"pen_button"]);
+        BOOL available = connected && pen != nil && [as_number(pen[@"available"]) boolValue];
+        NSString *action = _penPendingAction;
+        if (!action.length) {
+            action = available ? (as_string(pen[@"action"]) ?: @"none") : @"none";
+        }
+        cell.textLabel.text = @"Side Button Action";
+        cell.imageView.image = oneios_symbol(@"pencil.tip", UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = UIColor.systemTealColor;
+        if (!connected) {
+            cell.detailTextLabel.text = @"Waiting for host";
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else if (!available) {
+            cell.detailTextLabel.text = @"Unavailable";
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else {
+            cell.detailTextLabel.text = oneios_pen_action_label(action);
+            cell.detailTextLabel.textColor = [action isEqualToString:@"none"]
+                ? UIColor.secondaryLabelColor : UIColor.systemTealColor;
+        }
+        cell.selectionStyle = (available && !_penRequestID)
+            ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+
+    /* Section 4: Session Actions */
     static NSString *const kActionId = @"ActionCell";
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kActionId];
     if (!cell) {
@@ -995,7 +1195,7 @@ static NSString *oneios_trigger_import_wifi(void) {
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView;
-    if (indexPath.section == 2) return 50.0;
+    if (indexPath.section == 2 || indexPath.section == 3 || indexPath.section == 4) return 50.0;
     return UITableViewAutomaticDimension;
 }
 
@@ -1003,7 +1203,17 @@ static NSString *oneios_trigger_import_wifi(void) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section != 2) return;
+    if (indexPath.section == 3) {
+        NSDictionary *snap = [OneiOSTelemetryStore sharedStore].snapshot;
+        BOOL connected = [OneiOSTelemetryStore sharedStore].hostConnected && snap != nil;
+        NSDictionary *pen = as_dict(snap[@"pen_button"]);
+        BOOL available = connected && pen != nil && [as_number(pen[@"available"]) boolValue];
+        if (!available || _penRequestID) return;
+        UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
+        [self promptPenButtonActionFromCell:cell];
+        return;
+    }
+    if (indexPath.section != 4) return;
     if (indexPath.row == 0) {
         [self promptReturnToOneUI];
     } else if (indexPath.row == 1) {
@@ -1013,8 +1223,193 @@ static NSString *oneios_trigger_import_wifi(void) {
 
 - (void)updateActionFooter:(NSString *)msg {
     _actionStatusText = msg ?: @"";
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:4]
                   withRowAnimation:UITableViewRowAnimationNone];
+}
+
+- (void)updateVisiblePrivacyCells {
+    NSDictionary *snap = [OneiOSTelemetryStore sharedStore].snapshot;
+    BOOL connected = [OneiOSTelemetryStore sharedStore].hostConnected && snap != nil;
+    NSDictionary *privacy = as_dict(snap[@"privacy_display"]);
+    BOOL available = connected && privacy != nil && [as_number(privacy[@"available"]) boolValue];
+    BOOL enabled = _privacyEnablePending ? _privacyEnableValue
+                                         : (available && [as_number(privacy[@"enabled"]) boolValue]);
+    BOOL maximum = _privacyLevelPending ? _privacyLevelValue
+                                        : (available && [as_number(privacy[@"level"]) integerValue] != 0);
+
+    UITableViewCell *enableCell = [self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:2]];
+    if (enableCell) {
+        UISwitch *toggle = (UISwitch *)enableCell.accessoryView;
+        toggle.on = enabled;
+        toggle.enabled = available && !_privacyRequestID;
+        if (!connected) {
+            enableCell.detailTextLabel.text = @"Waiting for host";
+            enableCell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else if (!available) {
+            enableCell.detailTextLabel.text = @"Unavailable";
+            enableCell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else {
+            enableCell.detailTextLabel.text = enabled ? @"On" : @"Off";
+            enableCell.detailTextLabel.textColor = enabled ? UIColor.systemIndigoColor : UIColor.secondaryLabelColor;
+        }
+    }
+
+    UITableViewCell *levelCell = [self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:2]];
+    if (levelCell) {
+        UISwitch *toggle = (UISwitch *)levelCell.accessoryView;
+        toggle.on = maximum;
+        toggle.enabled = available && !_privacyRequestID;
+        if (!connected) {
+            levelCell.detailTextLabel.text = @"Waiting for host";
+            levelCell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else if (!available) {
+            levelCell.detailTextLabel.text = @"Unavailable";
+            levelCell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        } else {
+            levelCell.detailTextLabel.text = maximum ? @"On" : @"Off";
+            levelCell.detailTextLabel.textColor = maximum ? UIColor.systemPurpleColor : UIColor.secondaryLabelColor;
+        }
+    }
+}
+
+- (void)finishPrivacyRequest:(NSString *)requestID error:(NSString *)error {
+    if (![_privacyRequestID isEqualToString:requestID]) return;
+    _privacyRequestID = nil;
+    _privacyEnablePending = NO;
+    _privacyLevelPending = NO;
+    _privacyError = error;
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+    [[OneiOSTelemetryStore sharedStore] refreshNow];
+}
+
+// Reuse the telemetry tick while a request is outstanding. A previous reply can
+// remain on disk even after the next request has been delivered.
+- (void)checkPrivacyReply {
+    NSString *requestID = _privacyRequestID;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *path = [oneios_active_run_dir() stringByAppendingPathComponent:@"privacy_display.response.json"];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data.length) return;
+        NSDictionary *reply = as_dict([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]);
+        if (![requestID isEqualToString:as_string(reply[@"request_id"])]) return;
+        NSString *error = [as_number(reply[@"ok"]) boolValue] ? nil :
+            (as_string(reply[@"message"]) ?: @"Privacy Display update failed.");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self finishPrivacyRequest:requestID error:error];
+        });
+    });
+}
+
+- (void)sendPrivacyRequestWithEnable:(NSNumber *)enable level:(NSNumber *)level {
+    if (_privacyRequestID) return;
+    NSString *requestID = NSUUID.UUID.UUIDString;
+    _privacyRequestID = requestID;
+    _privacyError = nil;
+    _privacyEnablePending = enable != nil;
+    _privacyEnableValue = enable.boolValue;
+    _privacyLevelPending = level != nil;
+    _privacyLevelValue = level.boolValue;
+    [self updateVisiblePrivacyCells];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *error = oneios_trigger_privacy_display(enable, level, requestID);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (error) {
+                [self finishPrivacyRequest:requestID error:error];
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                [self finishPrivacyRequest:requestID error:@"Host did not confirm the Privacy Display update."];
+            });
+        });
+    });
+}
+
+- (void)onPrivacyEnableChanged:(UISwitch *)sender {
+    [self sendPrivacyRequestWithEnable:@(sender.on) level:nil];
+}
+
+- (void)onPrivacyMaximumChanged:(UISwitch *)sender {
+    [self sendPrivacyRequestWithEnable:nil level:@(sender.on ? 1 : 0)];
+}
+
+- (void)finishPenRequest:(NSString *)requestID error:(NSString *)error {
+    if (![_penRequestID isEqualToString:requestID]) return;
+    _penRequestID = nil;
+    _penPendingAction = nil;
+    _penError = error;
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:3] withRowAnimation:UITableViewRowAnimationNone];
+    [[OneiOSTelemetryStore sharedStore] refreshNow];
+}
+
+- (void)checkPenReply {
+    NSString *requestID = _penRequestID;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *path = [oneios_active_run_dir() stringByAppendingPathComponent:@"pen_button.response.json"];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data.length) return;
+        NSDictionary *reply = as_dict([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]);
+        if (![requestID isEqualToString:as_string(reply[@"request_id"])]) return;
+        NSString *error = [as_number(reply[@"ok"]) boolValue] ? nil :
+            (as_string(reply[@"message"]) ?: @"S Pen action update failed.");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self finishPenRequest:requestID error:error];
+        });
+    });
+}
+
+- (void)sendPenButtonRequest:(NSString *)mapping {
+    if (_penRequestID || !mapping.length) return;
+    NSString *requestID = NSUUID.UUID.UUIDString;
+    _penRequestID = requestID;
+    _penPendingAction = mapping;
+    _penError = nil;
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:3] withRowAnimation:UITableViewRowAnimationNone];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *error = oneios_trigger_pen_button(mapping, requestID);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (error) {
+                [self finishPenRequest:requestID error:error];
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                [self finishPenRequest:requestID error:@"Host did not confirm the S Pen action update."];
+            });
+        });
+    });
+}
+
+- (void)promptPenButtonActionFromCell:(UITableViewCell *)sourceCell {
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"S Pen Side Button"
+                         message:@"Choose what pressing the S Pen side button does in iOS."
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSArray<NSString *> *> *choices = @[
+        @[ @"none", @"Off" ],
+        @[ @"action_button", @"Action Button" ],
+        @[ @"media_play_pause", @"Play/Pause" ],
+        @[ @"media_next", @"Next Track" ],
+        @[ @"media_previous", @"Previous Track" ],
+        @[ @"volume_up", @"Volume Up" ],
+        @[ @"volume_down", @"Volume Down" ],
+        @[ @"mute", @"Mute/Unmute" ],
+    ];
+    __weak typeof(self) weakSelf = self;
+    for (NSArray<NSString *> *choice in choices) {
+        NSString *mapping = choice[0];
+        [sheet addAction:[UIAlertAction actionWithTitle:choice[1]
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            (void)action;
+            [weakSelf sendPenButtonRequest:mapping];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    UIPopoverPresentationController *popover = sheet.popoverPresentationController;
+    if (popover) {
+        popover.sourceView = sourceCell ?: self.view;
+        popover.sourceRect = sourceCell ? sourceCell.bounds : self.view.bounds;
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)promptReturnToOneUI {
@@ -2554,14 +2949,21 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 @end
 
 /* -------------------------------------------------------------------------- */
-/* AppDelegate & Main Entry Point                                             */
+/* AppDelegate & Scene Delegate Entry Points                                  */
 /* -------------------------------------------------------------------------- */
+/* iOS 27 requires SDK 27 apps to adopt the UIScene lifecycle: without a      */
+/* UIApplicationSceneManifest, UIKit deliberately traps at launch in          */
+/* ____UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption. The      */
+/* window therefore belongs to OneiOSSceneDelegate, not the app delegate.     */
 
 @interface OneiOSAppDelegate : UIResponder <UIApplicationDelegate>
+@end
+
+@interface OneiOSSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property(nonatomic, strong) UIWindow *window;
 @end
 
-@implementation OneiOSAppDelegate
+@implementation OneiOSSceneDelegate
 
 - (UINavigationController *)wrapTab:(UIViewController *)vc
                               title:(NSString *)tabTitle
@@ -2574,11 +2976,13 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     return nav;
 }
 
-- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    (void)launchOptions;
-    signal(SIGPIPE, SIG_IGN);
+- (void)scene:(UIScene *)scene
+    willConnectToSession:(UISceneSession *)session
+                 options:(UISceneConnectionOptions *)connectionOptions {
+    (void)session;
+    (void)connectionOptions;
 
-    [[OneiOSTelemetryStore sharedStore] start];
+    UIWindowScene *windowScene = (UIWindowScene *)scene;
 
     UINavigationController *overviewNav = [self wrapTab:[[OneiOSOverviewViewController alloc] init]
                                                   title:@"Overview"
@@ -2600,26 +3004,36 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     UITabBarController *tabs = [[UITabBarController alloc] init];
     tabs.viewControllers = @[ overviewNav, thermalsNav, islandNav, logsNav ];
 
-    UIWindowScene *activeScene = nil;
-    for (UIScene *scene in application.connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]]) {
-            activeScene = (UIWindowScene *)scene;
-            break;
-        }
-    }
-    if (activeScene) {
-        self.window = [[UIWindow alloc] initWithWindowScene:activeScene];
-    } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        CGRect bounds = UIScreen.mainScreen.bounds;
-        self.window = [[UIWindow alloc] initWithFrame:bounds];
-#pragma clang diagnostic pop
-    }
+    self.window = [[UIWindow alloc] initWithWindowScene:windowScene];
     self.window.tintColor = UIColor.systemBlueColor;
     self.window.rootViewController = tabs;
     [self.window makeKeyAndVisible];
+}
+
+@end
+
+@implementation OneiOSAppDelegate
+
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    (void)application;
+    (void)launchOptions;
+    signal(SIGPIPE, SIG_IGN);
+
+    [[OneiOSTelemetryStore sharedStore] start];
+
     return YES;
+}
+
+- (UISceneConfiguration *)application:(UIApplication *)application
+    configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
+                                   options:(UISceneConnectionOptions *)options {
+    (void)application;
+    (void)options;
+    UISceneConfiguration *config = [[UISceneConfiguration alloc]
+        initWithName:@"Default Configuration"
+         sessionRole:connectingSceneSession.role];
+    config.delegateClass = [OneiOSSceneDelegate class];
+    return config;
 }
 
 @end

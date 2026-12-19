@@ -60,10 +60,28 @@ tail can omit earlier events. A refreshed native kit uses iKernel resolution at 
 home and skips the hosted mDNS wait. Verify the updated kit with a live ready reply, successful
 signature counts and visible catalog results.
 
+**S24 Ultra v24, 2026-12-16.** The live listener reported ready. Its log tail
+contained one warm-up warning, zero successful signatures, zero failed requests
+and zero DNS errors. App Store began loading its network configuration. Both
+HTTPS refusals with `NSURLErrorDomain` −1004 in the captured launches were
+reported by `ADSearchAdsSettings`. They do not establish a failure of the
+local listener or explain the catalog stall. A ready reply alone does not
+verify a completed request.
+
+**S24 Ultra v26, 2026-12-16.** With the same kernel and SAPD kit as v25
+and the earlier H2 service policy, the owner confirmed visible catalog
+results. The live log tail reported eight successes, zero deferred requests,
+zero failures, one warm-up warning and zero DNS errors. The App Store
+configuration request completed. The search ads refusal remained.
+
 Native iPhone preparation and `phone ikernel sync-v54` now retain or restore the stock
-`appleaccountd`, `appleidsetupd`, `akd`, `amsaccountsd`, `appstored` and `itunesstored`
+`appleaccountd`, `appleidsetupd`, `akd`, [`adid`](userland.md#native-iphone-storefront-jobs),
+`ctkd`, `amsaccountsd`, `amsengagementd`, `jetpackassetd`, `apsd`, `followupd`, `appstored` and `itunesstored`
 Mach services on demand. Existing roots need the original launchd cache for missing definitions.
-The Watch policy is unchanged. The SEP-dependent FairPlay job remains unavailable.
+The [native Store and Music policy](userland.md#native-app-store-and-music-service-audit)
+also restores shared Identity Services and CloudKit on request. The v26 native
+policy omits the H2 job that repeatedly exited on the S24 Ultra. Hardware-backed
+operations remain unverified. Watch policy is unchanged.
 These stock jobs are independent of SAPD. Native catalog loading, Weather, authentication and
 protected media still need independent verification. The hosted XNU results below apply only to
 that engine.
@@ -151,8 +169,12 @@ bounds compile lanes. Independent host, iOS and injection lanes split that budge
 is `host,assets`. `build guest all` requires the **complete** kit (`host,ios,assets,inject`) unless
 `--no-sapd` is explicit. Normal builds do not run test suites.
 
-1. **Unicorn 2.1.4** — the pinned, SHA-256-verified host wheel; for iOS, the pinned tarball with
-   ipatool's iOS patch (`tools/sapd/patches/unicorn-ios.patch`, MIT), built by cmake into `libunicorn.a`.
+1. **Unicorn 2.1.4** — Linux x86-64 uses the verified host wheel. On macOS, CMake and Ninja build
+   `out/unicorn/host/libunicorn.a` against the macOS SDK. Both macOS and iOS read one SHA-256-verified
+   archive (`out/unicorn.tar.gz`, or a read-only input from `--unicorn-tarball` / `UNICORN_TARBALL`).
+   iOS extracts into `out/unicorn-src/unicorn-2.1.4` and macOS uses `out/unicorn-src/macos/unicorn-2.1.4`.
+   Override `out/unicorn-src` with `--unicorn-src` or `UNICORN_SRC`. Only the iOS copy receives ipatool's patch
+   (`tools/sapd/patches/unicorn-ios.patch`, MIT). Its archive is `out/unicorn/ios/libunicorn.a`.
 2. **The Rust crate** — `cargo build` for the host and/or `--target aarch64-apple-ios` for the phone; the
    iOS binary is signed with ldid + `tools/sapd/sapd-ent.plist` when ldid is available. The complete
    default kit also requires ldid for its injection libraries and fails clearly when it is absent.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Host tests of the thermal bridge (test_thermal.c): the limits parser, the rules and their hysteresis, the step's
-//! CPUs on the S24 Ultra's topology, the sysfs reader on a fake tree, the worker's two listeners, the load line, and
+//! CPUs on the S24 Ultra's topology, the sysfs reader on a fake tree, the worker's listeners, the load line, and
 //! the HAL's temperatures as a reading.
 
 use super::*;
@@ -458,6 +458,29 @@ fn s25_sensors() {
     b.put("/sys/class/sec/sec-ap-thermistor/temperature", "cold\n");
     b.put("/sys/class/power_supply/battery/temp", "-2730\n");
     assert!(Sensors::find(&b.0).is_none());
+}
+
+#[test]
+fn samples_at_steady_pressure_are_separate_from_guest_reports() {
+    let _hw = crate::hw::settings_lock();
+    let b = Base::new("steady");
+    b.put("/sys/class/power_supply/battery/lrp", "443\n");
+    let o = Options { root: Some(b.0.clone()), poll_ms: 20, ..Options::default() };
+    let t = Thermal::open(&o).unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    let reports = Arc::new(AtomicUsize::new(0));
+    let sent = reports.clone();
+    t.on_report(Some(Arc::new(move |_| {
+        sent.fetch_add(1, Ordering::Relaxed);
+    })));
+    t.on_sample(Some(Arc::new(move |s| {
+        let _ = send.send(s.level);
+    })));
+    assert_eq!(recv.recv_timeout(Duration::from_secs(2)), Ok(HEAVY));
+    assert_eq!(recv.recv_timeout(Duration::from_secs(2)), Ok(HEAVY));
+    t.on_sample(None);
+    t.close();
+    assert_eq!(reports.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -930,12 +953,12 @@ fn exynos_sysfs_cluster_and_memory_temperatures() {
 #[test]
 fn detailed_load_requires_ultra_identity() {
     let mut facts = crate::hw::HostFacts { soc_model: "SM8750".into(), ..Default::default() };
-    assert!(!session::detailed_load(&facts));
+    assert!(!is_s25_ultra(&facts));
     for model in ["SM-S928B", "SM-S931B", "SM-S938B", "SM-S938U"] {
         facts.model = model.into();
-        assert_eq!(session::detailed_load(&facts), model.starts_with("SM-S938"));
+        assert_eq!(is_s25_ultra(&facts), model.starts_with("SM-S938"));
     }
     facts.model.clear();
     facts.device = "pa3q".into();
-    assert!(session::detailed_load(&facts));
+    assert!(is_s25_ultra(&facts));
 }

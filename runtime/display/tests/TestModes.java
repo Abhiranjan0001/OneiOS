@@ -118,7 +118,41 @@ public final class TestModes {
             "always synchronize size and projection to the confirmed panel dimensions");
     }
 
-    public static void main(String[] args) {
+    public static final class FakeAudio {
+        int route = 2, volume = 6, port = 99;
+        boolean mute, dual;
+        public boolean isStreamMute(int stream) { return mute; }
+        public int getStreamVolume(int stream) { return volume; }
+        public int getStreamMaxVolume(int stream) { return 15; }
+        public int getType() { return route; }
+        public int getId() { return port; }
+        public java.util.List<FakeAudio> getAudioDevicesForAttributes(Object attrs) {
+            return dual ? java.util.List.of(this, this) : java.util.List.of(this);
+        }
+    }
+
+    private static void checkSpeaker() throws Exception {
+        FakeAudio a = new FakeAudio();
+        Object attrs = new Object();
+        check("speaker:unmuted:99:6:15".equals(OneiOSDisplay.speakerSnapshot(a, attrs)), "exact media state");
+        a.mute = true;
+        check(OneiOSDisplay.speakerSnapshot(a, attrs) == null, "mute independent of positive index");
+        a.mute = false;
+        a.volume = 0;
+        check(OneiOSDisplay.speakerSnapshot(a, attrs) == null, "zero");
+        a.volume = 7;
+        a.route = 8;
+        check(OneiOSDisplay.speakerSnapshot(a, attrs) == null, "wireless");
+        a.route = 2;
+        a.dual = true;
+        check(OneiOSDisplay.speakerSnapshot(a, attrs) == null, "not exclusively the speaker");
+        a.dual = false;
+        a.port = 0;
+        check(OneiOSDisplay.speakerSnapshot(a, attrs) == null, "unknown port");
+    }
+
+    public static void main(String[] args) throws Exception {
+        checkSpeaker();
         // the S24 Ultra's kind of list: three sizes, several rates each; One UI at FHD+ (id 5)
         int[] ids = {1, 2, 3, 4, 5, 6, 7}, w = {1440, 1440, 1440, 1080, 1080, 720, 1080}, h = {3120, 3120, 3120, 2340, 2340, 1560, 2340},
               hz = {60, 120, 24, 60, 120, 120, 24};

@@ -23,12 +23,19 @@ use serde::Serialize;
 use serde_json::json;
 use xh_core::{loge, logi};
 
+use super::pen_link::{self, PenButtonAction};
+
 const RUN_DIR: &str = "private/var/oneios/run";
 const REQUEST: &str = "return.request";
 const ATTEST: &str = "attest.request";
 const ATTEST_REPLY: &str = "attest.response.json";
 const WIFI: &str = "import_wifi.request";
 const WIFI_REPLY: &str = "import_wifi.response.json";
+const PRIVACY_DISPLAY: &str = "privacy_display.request";
+const PRIVACY_DISPLAY_REPLY: &str = "privacy_display.response.json";
+const PRIVACY_DISPLAY_NODE: &str = "sys/class/lcd/panel/screen_mode";
+const PEN_BUTTON: &str = "pen_button.request";
+const PEN_BUTTON_REPLY: &str = "pen_button.response.json";
 const RECENT_LINES: usize = 128;
 const LINE_BYTES: usize = 512;
 const REFRESH_MS: i32 = 2000;
@@ -107,6 +114,24 @@ pub struct Bridges {
     pub haptics: BridgeState,
 }
 
+#[derive(Clone, Default, Serialize)]
+pub struct PrivacyDisplay {
+    pub available: bool,
+    pub enabled: bool,
+    pub mode: Option<i32>,
+    pub level: Option<i32>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct PenButton {
+    pub available: bool,
+    pub action: &'static str,
+}
+
+fn pen_button() -> PenButton {
+    PenButton { available: pen_link::button_available(), action: pen_link::button_action().as_str() }
+}
+
 #[derive(Clone, Default)]
 pub struct Reports {
     pub display: Display,
@@ -127,6 +152,8 @@ struct Snapshot<'a> {
     gpu: &'a Gpu,
     memory: &'a Memory,
     bridges: &'a Bridges,
+    privacy_display: PrivacyDisplay,
+    pen_button: PenButton,
 }
 
 struct Policy {
@@ -566,7 +593,17 @@ fn open_and_watch_control_dir(guest_root: &Path, clean_stale: bool) -> io::Resul
     // ancestors cannot redirect host writes.
     let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
     if clean_stale {
-        for name in [REQUEST, ATTEST, ATTEST_REPLY, WIFI, WIFI_REPLY] {
+        for name in [
+            REQUEST,
+            ATTEST,
+            ATTEST_REPLY,
+            WIFI,
+            WIFI_REPLY,
+            PRIVACY_DISPLAY,
+            PRIVACY_DISPLAY_REPLY,
+            PEN_BUTTON,
+            PEN_BUTTON_REPLY,
+        ] {
             remove_if_present(&path.join(name))?;
         }
     }
@@ -677,6 +714,8 @@ struct Requests {
     returning: bool,
     attest: bool,
     wifi: bool,
+    privacy_display: bool,
+    pen_button: bool,
     watch_lost: bool,
 }
 
@@ -718,6 +757,146 @@ fn wifi_request(dir: &Path) -> io::Result<()> {
         "invalid import_wifi request"
     };
     atomic_write(dir, WIFI_REPLY, json!({"version":1,"ok":false,"message":message}).to_string().as_bytes())
+}
+
+fn privacy_display_supported(device: &str) -> bool {
+    device.contains("SM-S948") || device.contains("Galaxy S26 Ultra")
+}
+
+fn privacy_display_path(host_root: &Path) -> PathBuf {
+    host_root.join(PRIVACY_DISPLAY_NODE)
+}
+
+/// The S26 Ultra panel exposes its privacy mode through `/sys/class/lcd/panel/screen_mode`:
+/// two integers, `mode level`, where mode 0 is off, 1 is full privacy, and 2..5 are partial modes.
+fn parse_privacy_display(text: &str) -> Option<(i32, i32)> {
+    let mut fields = text.split_whitespace();
+    let mode = fields.next()?.parse::<i32>().ok()?;
+    let level = fields.next()?.parse::<i32>().ok()?;
+    ((0..=5).contains(&mode) && (0..=9).contains(&level)).then_some((mode, level))
+}
+
+fn read_privacy_display(host_root: &Path, device: &str) -> PrivacyDisplay {
+    if !privacy_display_supported(device) {
+        return PrivacyDisplay::default();
+    }
+    let Ok(text) = fs::read_to_string(privacy_display_path(host_root)) else { return PrivacyDisplay::default() };
+    let Some((mode, level)) = parse_privacy_display(&text) else { return PrivacyDisplay::default() };
+    PrivacyDisplay { available: true, enabled: mode != 0, mode: Some(mode), level: Some(level) }
+}
+
+fn set_privacy_display(
+    host_root: &Path,
+    device: &str,
+    enable: Option<bool>,
+    level: Option<i32>,
+) -> Result<PrivacyDisplay, String> {
+    if !privacy_display_supported(device) {
+        return Err("Privacy Display is only supported on Galaxy S26 Ultra".into());
+    }
+    let path = privacy_display_path(host_root);
+    let current = fs::read_to_string(&path).map_err(|e| format!("cannot read Privacy Display node: {e}"))?;
+    let Some((current_mode, current_level)) = parse_privacy_display(&current) else {
+        return Err("unexpected Privacy Display node contents".into());
+    };
+    if let Some(value) = level {
+        if !(0..=1).contains(&value) {
+            return Err("Privacy Display level must be 0 or 1".into());
+        }
+    }
+    let target_mode = match enable {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => current_mode,
+    };
+    let target_level = level.unwrap_or(current_level);
+    if current_mode != target_mode || current_level != target_level {
+        fs::write(&path, format!("{target_mode} {target_level}\n"))
+            .map_err(|e| format!("cannot write Privacy Display node: {e}"))?;
+    }
+    let after = fs::read_to_string(&path).map_err(|e| format!("cannot read Privacy Display node: {e}"))?;
+    let Some((mode, level)) = parse_privacy_display(&after) else {
+        return Err("Privacy Display node readback is invalid".into());
+    };
+    if mode != target_mode || level != target_level {
+        return Err(format!("Privacy Display did not change (mode {mode}, level {level})"));
+    }
+    Ok(PrivacyDisplay { available: true, enabled: mode != 0, mode: Some(mode), level: Some(level) })
+}
+
+fn pen_button_request(dir: &Path) -> io::Result<()> {
+    let Some(bytes) = read_request(&dir.join(PEN_BUTTON))? else { return Ok(()) };
+    #[derive(serde::Deserialize)]
+    struct Action {
+        action: String,
+        #[serde(alias = "button_action", alias = "pen_action")]
+        mapping: Option<String>,
+        request_id: Option<String>,
+    }
+    let request = serde_json::from_slice::<Action>(&bytes);
+    let mut reply = match &request {
+        Ok(action) if action.action == "pen_button" => match action.mapping.as_deref().and_then(PenButtonAction::parse)
+        {
+            Some(mapping) => {
+                pen_link::set_button_action(mapping);
+                logi!("ikernel: control: S Pen side button action set to {}", mapping.as_str());
+                json!({
+                    "version": 1,
+                    "ok": true,
+                    "mapping": mapping.as_str(),
+                    "message": format!("S Pen side button: {}", mapping.label()),
+                })
+            }
+            None => json!({"version": 1, "ok": false, "message": "invalid pen_button mapping"}),
+        },
+        _ => json!({"version": 1, "ok": false, "message": "invalid pen_button request"}),
+    };
+    if let Ok(Action { request_id: Some(id), .. }) = request {
+        reply["request_id"] = json!(id);
+    }
+    atomic_write(dir, PEN_BUTTON_REPLY, reply.to_string().as_bytes())
+}
+
+fn privacy_display_request(dir: &Path, host_root: &Path, device: &str) -> io::Result<()> {
+    let Some(bytes) = read_request(&dir.join(PRIVACY_DISPLAY))? else { return Ok(()) };
+    #[derive(serde::Deserialize)]
+    struct Action {
+        action: String,
+        request_id: Option<String>,
+        #[serde(alias = "enabled")]
+        enable: Option<bool>,
+        level: Option<i32>,
+    }
+    let request = serde_json::from_slice::<Action>(&bytes);
+    let mut reply = match &request {
+        Ok(action) if action.action == "privacy_display" && (action.enable.is_some() || action.level.is_some()) => {
+            match set_privacy_display(host_root, device, action.enable, action.level) {
+                Ok(state) => {
+                    let message = match (state.enabled, state.level) {
+                        (true, Some(1)) => "Privacy Display on (maximum)",
+                        (true, _) => "Privacy Display on",
+                        (false, _) => "Privacy Display off",
+                    };
+                    logi!(
+                        "ikernel: control: {} (mode {}, level {})",
+                        message,
+                        state.mode.unwrap_or(-1),
+                        state.level.unwrap_or(-1)
+                    );
+                    json!({"version":1,"ok":true,"enabled":state.enabled,"mode":state.mode,"level":state.level,"message":message})
+                }
+                Err(err) => {
+                    loge!("ikernel: control: Privacy Display request: {}", err);
+                    json!({"version":1,"ok":false,"message":err})
+                }
+            }
+        }
+        _ => json!({"version":1,"ok":false,"message":"invalid privacy_display request"}),
+    };
+    if let Ok(Action { request_id: Some(id), .. }) = request {
+        reply["request_id"] = json!(id);
+    }
+    atomic_write(dir, PRIVACY_DISPLAY_REPLY, reply.to_string().as_bytes())
 }
 
 // SHA-256 with reusable full prefix blocks. Only the suffix and decimal counter
@@ -892,6 +1071,8 @@ fn request_events(events: &OwnedFd) -> io::Result<Requests> {
         requested.returning |= overflow || name == REQUEST.as_bytes();
         requested.attest |= overflow || name == ATTEST.as_bytes();
         requested.wifi |= overflow || name == WIFI.as_bytes();
+        requested.privacy_display |= overflow || name == PRIVACY_DISPLAY.as_bytes();
+        requested.pen_button |= overflow || name == PEN_BUTTON.as_bytes();
         records = &records[end..];
     }
     Ok(requested)
@@ -1031,6 +1212,8 @@ fn monitor(
                         gpu: &host.gpu,
                         memory: &host.memory,
                         bridges: &reports.bridges,
+                        privacy_display: read_privacy_display(host_root, device),
+                        pen_button: pen_button(),
                     };
                     if let Some(bytes) = challenge {
                         if !stopped
@@ -1063,6 +1246,24 @@ fn monitor(
             if requests.wifi {
                 if let Err(err) = wifi_request(&path) {
                     loge!("ikernel: control: import_wifi request: {}", err);
+                }
+            }
+            if requests.privacy_display {
+                match privacy_display_request(&path, host_root, device) {
+                    Ok(()) => {
+                        shared.pending.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+                        notify(&shared.wake);
+                    }
+                    Err(err) => loge!("ikernel: control: privacy_display request: {}", err),
+                }
+            }
+            if requests.pen_button {
+                match pen_button_request(&path) {
+                    Ok(()) => {
+                        shared.pending.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+                        notify(&shared.wake);
+                    }
+                    Err(err) => loge!("ikernel: control: pen_button request: {}", err),
                 }
             }
             if requests.returning {
@@ -1163,7 +1364,16 @@ mod tests {
         let fixture = Fixture::new();
         let dir = fixture.run_dir();
         fs::create_dir_all(&dir).unwrap();
-        let names = [ATTEST, ATTEST_REPLY, WIFI, WIFI_REPLY];
+        let names = [
+            ATTEST,
+            ATTEST_REPLY,
+            WIFI,
+            WIFI_REPLY,
+            PRIVACY_DISPLAY,
+            PRIVACY_DISPLAY_REPLY,
+            PEN_BUTTON,
+            PEN_BUTTON_REPLY,
+        ];
         for name in names {
             fs::write(dir.join(name), "stale").unwrap();
         }
@@ -1173,7 +1383,12 @@ mod tests {
         }
         let outside = fixture.0.join("outside");
         fs::write(&outside, "untouched").unwrap();
-        for (name, reply) in [(ATTEST, ATTEST_REPLY), (WIFI, WIFI_REPLY)] {
+        for (name, reply) in [
+            (ATTEST, ATTEST_REPLY),
+            (WIFI, WIFI_REPLY),
+            (PRIVACY_DISPLAY, PRIVACY_DISPLAY_REPLY),
+            (PEN_BUTTON, PEN_BUTTON_REPLY),
+        ] {
             let path = dir.join(name);
             std::os::unix::fs::symlink(&outside, &path).unwrap();
             assert!(read_request(&path).unwrap().is_none());
@@ -1190,6 +1405,175 @@ mod tests {
         assert_eq!(reply["ok"], false);
         assert!(reply["message"].as_str().unwrap().contains("not staged"));
         assert_eq!(fs::read_to_string(outside).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn privacy_display_toggles_s26_panel_node_and_reports_state() {
+        let fixture = Fixture::new();
+        let node = fixture.0.join(PRIVACY_DISPLAY_NODE);
+        fs::create_dir_all(node.parent().unwrap()).unwrap();
+        fs::write(&node, "0 1\n").unwrap();
+        let _link = fixture.start_for("Galaxy S26 Ultra (SM-S948B)", None);
+
+        let reply = exchange(
+            &fixture.run_dir(),
+            PRIVACY_DISPLAY,
+            PRIVACY_DISPLAY_REPLY,
+            br#"{"action":"privacy_display","enable":true,"request_id":"enable-1"}"#,
+        );
+        assert_eq!(reply["request_id"], "enable-1");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["enabled"], true);
+        assert_eq!(reply["mode"], 1);
+        assert_eq!(reply["level"], 1);
+        assert_eq!(fs::read_to_string(&node).unwrap(), "1 1\n");
+
+        let telemetry = fixture.run_dir().join("telemetry.json");
+        let mut snapshot = Value::Null;
+        for _ in 0..200 {
+            if let Ok(bytes) = fs::read(&telemetry) {
+                if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                    if value["privacy_display"]["enabled"] == true {
+                        snapshot = value;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(snapshot["privacy_display"]["available"], true);
+        assert_eq!(snapshot["privacy_display"]["enabled"], true);
+        assert_eq!(snapshot["privacy_display"]["mode"], 1);
+        assert_eq!(snapshot["privacy_display"]["level"], 1);
+
+        let reply = exchange(
+            &fixture.run_dir(),
+            PRIVACY_DISPLAY,
+            PRIVACY_DISPLAY_REPLY,
+            br#"{"action":"privacy_display","level":0}"#,
+        );
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["enabled"], true);
+        assert_eq!(reply["mode"], 1);
+        assert_eq!(reply["level"], 0);
+        assert_eq!(fs::read_to_string(&node).unwrap(), "1 0\n");
+
+        let reply = exchange(
+            &fixture.run_dir(),
+            PRIVACY_DISPLAY,
+            PRIVACY_DISPLAY_REPLY,
+            br#"{"action":"privacy_display","enable":false}"#,
+        );
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["enabled"], false);
+        assert_eq!(reply["level"], 0);
+        assert_eq!(fs::read_to_string(&node).unwrap(), "0 0\n");
+
+        let reply = exchange(
+            &fixture.run_dir(),
+            PRIVACY_DISPLAY,
+            PRIVACY_DISPLAY_REPLY,
+            br#"{"action":"privacy_display","enable":true}"#,
+        );
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["level"], 0);
+        assert_eq!(fs::read_to_string(&node).unwrap(), "1 0\n");
+
+        let reply = exchange(
+            &fixture.run_dir(),
+            PRIVACY_DISPLAY,
+            PRIVACY_DISPLAY_REPLY,
+            br#"{"action":"privacy_display","level":1}"#,
+        );
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["mode"], 1);
+        assert_eq!(reply["level"], 1);
+        assert_eq!(fs::read_to_string(&node).unwrap(), "1 1\n");
+
+        let reply = exchange(
+            &fixture.run_dir(),
+            PRIVACY_DISPLAY,
+            PRIVACY_DISPLAY_REPLY,
+            br#"{"action":"privacy_display","level":2,"request_id":"bad-level"}"#,
+        );
+        assert_eq!(reply["request_id"], "bad-level");
+        assert_eq!(reply["ok"], false);
+        assert_eq!(fs::read_to_string(&node).unwrap(), "1 1\n");
+
+        let reply =
+            exchange(&fixture.run_dir(), PRIVACY_DISPLAY, PRIVACY_DISPLAY_REPLY, br#"{"action":"privacy_display"}"#);
+        assert_eq!(reply["ok"], false);
+    }
+
+    #[test]
+    fn pen_button_request_sets_mapping_and_publishes_it() {
+        let fixture = Fixture::new();
+        let _link = fixture.start(None);
+
+        let reply = exchange(
+            &fixture.run_dir(),
+            PEN_BUTTON,
+            PEN_BUTTON_REPLY,
+            br#"{"action":"pen_button","mapping":"media_play_pause","request_id":"pen-1"}"#,
+        );
+        assert_eq!(reply["request_id"], "pen-1");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["mapping"], "media_play_pause");
+        assert_eq!(pen_link::button_action(), PenButtonAction::MediaPlayPause);
+
+        let telemetry = fixture.run_dir().join("telemetry.json");
+        let mut snapshot = Value::Null;
+        for _ in 0..200 {
+            if let Ok(bytes) = fs::read(&telemetry) {
+                if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                    if value["pen_button"]["action"] == "media_play_pause" {
+                        snapshot = value;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(snapshot["pen_button"]["action"], "media_play_pause");
+        assert!(snapshot["pen_button"]["available"].is_boolean());
+
+        let reply = exchange(
+            &fixture.run_dir(),
+            PEN_BUTTON,
+            PEN_BUTTON_REPLY,
+            br#"{"action":"pen_button","mapping":"action_button"}"#,
+        );
+        assert_eq!(reply["ok"], true);
+        assert_eq!(pen_link::button_action(), PenButtonAction::ActionButton);
+
+        let reply = exchange(
+            &fixture.run_dir(),
+            PEN_BUTTON,
+            PEN_BUTTON_REPLY,
+            br#"{"action":"pen_button","mapping":"unknown"}"#,
+        );
+        assert_eq!(reply["ok"], false);
+        assert_eq!(pen_link::button_action(), PenButtonAction::ActionButton);
+        pen_link::set_button_action(PenButtonAction::Off);
+    }
+
+    #[test]
+    fn privacy_display_request_is_refused_on_other_models() {
+        let fixture = Fixture::new();
+        let node = fixture.0.join(PRIVACY_DISPLAY_NODE);
+        fs::create_dir_all(node.parent().unwrap()).unwrap();
+        fs::write(&node, "0 1\n").unwrap();
+        let _link = fixture.start(None);
+
+        let reply = exchange(
+            &fixture.run_dir(),
+            PRIVACY_DISPLAY,
+            PRIVACY_DISPLAY_REPLY,
+            br#"{"action":"privacy_display","enable":true}"#,
+        );
+        assert_eq!(reply["ok"], false);
+        assert!(reply["message"].as_str().unwrap().contains("S26 Ultra"));
+        assert_eq!(fs::read_to_string(&node).unwrap(), "0 1\n");
     }
 
     static NEXT_ROOT: AtomicUsize = AtomicUsize::new(0);
@@ -1212,6 +1596,10 @@ mod tests {
         }
 
         fn start(&self, on_return: Option<Box<dyn Fn() -> io::Result<()> + Send>>) -> ControlLink {
+            self.start_for("Galaxy \"S24\" Ultra (SM-S928B)", on_return)
+        }
+
+        fn start_for(&self, device: &str, on_return: Option<Box<dyn Fn() -> io::Result<()> + Send>>) -> ControlLink {
             let initial = Reports {
                 display: Display {
                     width: 1440,
@@ -1226,7 +1614,7 @@ mod tests {
                 thermal: Thermal { state: Some("nominal"), soc_c: Some(48.2), ..Thermal::default() },
                 bridges: Bridges { bt: BridgeState::Ready, wifi: BridgeState::Idle, ..Bridges::default() },
             };
-            ControlLink::start(&self.0, &self.0, "Galaxy \"S24\" Ultra (SM-S928B)".into(), initial, on_return).unwrap()
+            ControlLink::start(&self.0, &self.0, device.to_string(), initial, on_return).unwrap()
         }
     }
 

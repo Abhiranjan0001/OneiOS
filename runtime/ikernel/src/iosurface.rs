@@ -19,6 +19,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::collections::BTreeMap;
 
 use crate::global::{cbuf, Global};
+use crate::iokit::SurfaceValues;
 use crate::lock::{Hold, Lock};
 use crate::mig::Kobj;
 use crate::sys::errno;
@@ -81,6 +82,9 @@ const kState2: u64 = 0x2000; // the second shared block (timestamps, ...)
 const kStRegistryId: u64 = 0x0;
 const kStSeed: u64 = 0xc;
 const kStUseCount: u64 = 0x18;
+const kStAttachSeed: u64 = 0x20;
+const kStAttachSize: u64 = 0x28;
+const kMaxAttachments: usize = 4 << 20;
 const kStDisplayable: u64 = 0x2d;
 // IOSurfaceColorAndSpatialKeys (132 bytes) read directly from state_page + 0x34 by
 // IOSurfaceClientGetBulkAttachments and updated/cleared via selector 27 / trap 9.
@@ -137,6 +141,10 @@ struct Surface {
     on_gpu: bool, // the GPU was asked to work on it in place
     ram_at: u64,
     ram_len: u64,
+    // Canonical OSSerializeBinary dictionary, owned by the surface in the shared arena.
+    attachments: *mut u8,
+    attachment_len: u32,
+    attachment_seed: u32,
 }
 
 #[repr(C)]
@@ -166,6 +174,82 @@ struct TableData {
 struct Table {
     lock: shm::Lock,
     data: TableData,
+    clients: Clients,
+}
+
+// The process-local VM map disappears on SIGKILL. Keep the matching client
+// counts under the same shared lock as Surface::refs, so the reaper can
+// release them even then. Each row is demand-paged only for tasks with a
+// mapping. Mach send rights are separate references owned by IPC.
+#[repr(C)]
+struct Clients {
+    high: [usize; ipc::kMaxTasks as usize],
+    refs: [[i32; kMaxSurfaces]; ipc::kMaxTasks as usize],
+}
+
+impl Clients {
+    fn add(&mut self, task: c_int, slot: usize, count: i32) {
+        let t = task as usize;
+        self.high[t] = self.high[t].max(slot + 1);
+        self.refs[t][slot] += count;
+    }
+
+    fn remove(&mut self, task: c_int, slot: usize) -> bool {
+        let count = &mut self.refs[task as usize][slot];
+        if *count == 0 {
+            return false;
+        }
+        *count -= 1;
+        true
+    }
+
+    fn drain(&mut self, task: c_int, data: &mut TableData, mut defer: impl FnMut(u32)) {
+        let t = task as usize;
+        let end = core::mem::take(&mut self.high[t]);
+        for (slot, n) in self.refs[t][..end].iter_mut().enumerate() {
+            let count = core::mem::take(n);
+            if count == 0 {
+                continue;
+            }
+            let s = &mut data.s[slot];
+            // Leave the last drop to the ordinary GPU-safe release path
+            // after both the IOSurface and IPC locks have been released.
+            if s.refs == count {
+                s.refs = 1;
+                defer(s.id);
+            } else {
+                s.refs -= count;
+            }
+        }
+    }
+}
+
+/// Called before a dead task slot can be reused. The callback only queues ids.
+pub fn task_gone(task: c_int, defer: impl FnMut(u32)) {
+    // SAFETY: IPC can be initialized without a surface table in host tests.
+    if unsafe { (*g.get()).is_null() } || !(0..ipc::kMaxTasks).contains(&task) {
+        return;
+    }
+    let t = table();
+    let _h = shm::Hold::new(&t.lock);
+    t.clients.drain(task, &mut t.data, defer);
+}
+
+/// A real fork copies the caller's local mappings. Pin them for the child
+/// before the parent can release them. A failed fork destroys the child task.
+pub fn inherit_for_fork(child: c_int) -> Hold<'static> {
+    let guard = local_hold();
+    if !locals().is_empty() {
+        let t = table();
+        let _h = shm::Hold::new(&t.lock);
+        for l in locals().values() {
+            if let Some(slot) = find_slot(&t.data, l.id) {
+                t.clients.add(child, slot, l.refs);
+                t.data.s[slot].refs += l.refs;
+            }
+        }
+    }
+    guard
 }
 
 static g: Global<*mut Table> = Global::new(core::ptr::null_mut());
@@ -597,6 +681,7 @@ fn layout_at(p: &mut Props, row_align: u64) -> bool {
                 0x32433066 | 0x52476841 => 8,              // 2C0f RGhA
                 0x52476641 => 16,                          // RGfA
                 0x42475241 | 0x52474241 | 0x77333072 => 4, // BGRA RGBA w30r
+                0x32433068 => 4,                           // 2C0h, Reims RG16Float (two half components)
                 _ => {
                     bytes_known = false;
                     4
@@ -660,6 +745,7 @@ fn linear_format(format: u32) -> Option<u32> {
     Some(match &format.to_be_bytes() {
         b"&BGA" => u32::from_be_bytes(*b"BGRA"),
         b"&RhA" => u32::from_be_bytes(*b"RGhA"),
+        b"&20h" => u32::from_be_bytes(*b"2C0h"),
         b"&w3r" => u32::from_be_bytes(*b"w30r"),
         b"&b38" => u32::from_be_bytes(*b"b3a8"),
         b"&8f0" => u32::from_be_bytes(*b"420f"),
@@ -838,22 +924,23 @@ fn attach(id: u32, alloc_size: u64, create: bool, out: &mut Local, in_ram: bool,
     true
 }
 
-fn detach(id: u32) {
+fn detach(id: u32) -> bool {
     let release = {
         let _hold = local_hold();
         let map = locals();
         let Some(entry) = map.get_mut(&id) else {
-            return;
+            return false;
         };
         entry.refs -= 1;
         if entry.refs > 0 {
-            return;
+            return true;
         }
         let l = map.remove(&id).unwrap();
         (l.addr, l.len)
     };
     // Release VA / PROT_NONE outside g_local_lock so concurrent swaps and traps never block on TLB shootdown.
     vm::release(release.0, release.1);
+    true
 }
 
 fn punch_surface_hole(fd: c_int, ram_at: u64, ram_len: u64) {
@@ -892,6 +979,10 @@ fn punch_surface_hole(fd: c_int, ram_at: u64, ram_len: u64) {
 }
 
 fn drop_global(id: u32) {
+    release_ref(id, Some(ipc::current_task()));
+}
+
+fn release_ref(id: u32, client: Option<c_int>) {
     let mut gone = false;
     let mut in_ram = false;
     let mut on_gpu = false;
@@ -901,9 +992,15 @@ fn drop_global(id: u32) {
         let t = table();
         let _h = shm::Hold::new(&t.lock);
         if let Some(slot) = find_slot(&t.data, id) {
+            if client.is_some_and(|task| !t.clients.remove(task, slot)) {
+                return;
+            }
             let s = &mut t.data.s[slot];
             s.refs -= 1;
             if s.refs <= 0 {
+                shm::free(core::mem::replace(&mut s.attachments, core::ptr::null_mut()).cast());
+                s.attachment_len = 0;
+                s.attachment_seed = 0;
                 gone = true;
                 in_ram = s.in_ram;
                 on_gpu = s.on_gpu;
@@ -1030,6 +1127,80 @@ fn apply_bulk_attachments(base: u64, src: Option<&[u8]>, size: usize, mask: u64)
     core::sync::atomic::fence(Ordering::Release);
 }
 
+// IOSurfaceValueArgs is id, padding, flags, followed by the binary value or a key.
+// Pin the mapping while publishing the state words, in the same lock order as fork.
+fn keyed_attachments(selector: u32, input: &[u8], out: &mut Vec<u8>) -> i32 {
+    if input.len() < 13 || input.len() > 12 + kMaxAttachments {
+        return kIOReturnBadArgument;
+    }
+    let id = u32::from_le_bytes(input[..4].try_into().unwrap());
+    let payload = &input[12..];
+    let updates = if selector == 9 {
+        let Some(updates) = SurfaceValues::parse(payload) else {
+            return kIOReturnBadArgument;
+        };
+        Some(updates)
+    } else {
+        None
+    };
+    let key = payload.split(|&b| b == 0).next().unwrap();
+    let _local = local_hold();
+    let t = table();
+    let _hold = shm::Hold::new(&t.lock);
+    let Some(s) = find(&mut t.data, id) else {
+        return kIOReturnNotFound;
+    };
+    let mut values = if s.attachment_len == 0 {
+        SurfaceValues::empty()
+    } else {
+        // SAFETY: the surface owns this arena allocation until replacement or last
+        // release, both serialized by the shared table lock.
+        let bytes = unsafe { core::slice::from_raw_parts(s.attachments, s.attachment_len as usize) };
+        let Some(values) = SurfaceValues::parse(bytes) else {
+            return kIOReturnNoMemory;
+        };
+        values
+    };
+    out.clear();
+    if selector == 10 {
+        if let Some(value) = values.get(key) {
+            let seed = s.attachment_seed.max(3);
+            out.extend_from_slice(&seed.to_le_bytes());
+            out.extend_from_slice(&seed.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&value);
+        }
+        return 0;
+    }
+    if let Some(updates) = updates {
+        values.merge(updates);
+    } else {
+        values.remove(key);
+    }
+    let Some(blob) = values.store().filter(|b| b.len() <= kMaxAttachments) else {
+        return kIOReturnNoMemory;
+    };
+    let next = if blob.is_empty() {
+        core::ptr::null_mut()
+    } else {
+        let dst = shm::alloc_raw(blob.len()).cast::<u8>();
+        // SAFETY: fresh shared storage, fully initialized before publication.
+        unsafe {
+            core::ptr::copy_nonoverlapping(blob.as_ptr(), dst, blob.len());
+        }
+        dst
+    };
+    shm::free(core::mem::replace(&mut s.attachments, next).cast());
+    s.attachment_len = blob.len() as u32;
+    s.attachment_seed = (s.attachment_seed | 1).wrapping_add(2);
+    if let Some(l) = locals().get(&id) {
+        word(l, kStAttachSize).store(s.attachment_len, Ordering::Release);
+        word(l, kStAttachSeed).store(s.attachment_seed, Ordering::Release);
+    }
+    out.extend_from_slice(&s.attachment_seed.to_le_bytes());
+    0
+}
+
 fn lookup(id: u32, out: &mut Vec<u8>) -> i32 {
     let p;
     let in_ram;
@@ -1037,7 +1208,9 @@ fn lookup(id: u32, out: &mut Vec<u8>) -> i32 {
     {
         let t = table();
         let _h = shm::Hold::new(&t.lock);
-        let Some(s) = find(&mut t.data, id) else { return kIOReturnNotFound };
+        let Some(slot) = find_slot(&t.data, id) else { return kIOReturnNotFound };
+        t.clients.add(ipc::current_task(), slot, 1);
+        let s = &mut t.data.s[slot];
         s.refs += 1;
         p = s.p;
         in_ram = s.in_ram;
@@ -1053,7 +1226,7 @@ fn lookup(id: u32, out: &mut Vec<u8>) -> i32 {
 }
 
 pub fn port_gone(id: u32) {
-    drop_global(id);
+    release_ref(id, None);
 }
 
 /// Creates the shared table (first process, before any fork).
@@ -1082,6 +1255,11 @@ pub fn reset() {
         g_local_lock.get().write(Lock::new());
     }
     locals().clear();
+    let mut pending = Vec::new();
+    task_gone(ipc::current_task(), |id| pending.push(id));
+    for id in pending {
+        release_ref(id, None);
+    }
     g_fails_logged.store(0, Ordering::Relaxed);
     g_fallbacks_logged.store(0, Ordering::Relaxed);
 }
@@ -1184,9 +1362,22 @@ pub fn method(
                     if t.data.next_id == 0 {
                         t.data.next_id = 1;
                     }
-                    t.data.s[slot] =
-                        Surface { used: true, id, refs: 1, p, in_ram, dying: false, on_gpu: false, ram_at, ram_len };
+                    t.data.s[slot] = Surface {
+                        used: true,
+                        id,
+                        refs: 1,
+                        p,
+                        in_ram,
+                        dying: false,
+                        on_gpu: false,
+                        ram_at,
+                        ram_len,
+                        attachments: core::ptr::null_mut(),
+                        attachment_len: 0,
+                        attachment_seed: 0,
+                    };
                     hash_insert(&mut t.data, id, slot);
+                    t.clients.add(ipc::current_task(), slot, 1);
                 }
             }
             if id == 0 {
@@ -1206,6 +1397,8 @@ pub fn method(
                 core::ptr::write_unaligned((l.addr + kStRegistryId) as *mut u64, rid);
                 (*((l.addr + kStUseCount) as *const AtomicU64)).store(0, Ordering::Release);
                 word(&l, kStOnGpu).store(0, Ordering::Release);
+                word(&l, kStAttachSeed).store(0, Ordering::Release);
+                word(&l, kStAttachSize).store(0, Ordering::Release);
                 (*((l.addr + kStDisplayable) as *const AtomicU8)).store(1, Ordering::Release);
                 core::ptr::write_bytes((l.addr + kStBulkAttachments) as *mut u8, 0, kBulkAttachmentsSize);
             }
@@ -1273,9 +1466,15 @@ pub fn method(
             if out.is_empty() {
                 out.resize(1, 0);
             }
-            out[0] = ipc::kobject_port(Kobj::kIoSurface, in_[0]) as u64;
+            let name = ipc::kobject_port(Kobj::kIoSurface, in_[0]);
+            if name == 0 {
+                port_gone(in_[0] as u32);
+                return kIOReturnNoMemory;
+            }
+            out[0] = name as u64;
             0
         }
+        9..=11 => keyed_attachments(selector, struct_in, struct_out),
         27 => {
             // IOSurfaceClientSetBulkAttachments: masked write into state_page + 0x34 (132 bytes).
             if struct_in.len() < kBulkSetStructMin {
@@ -1294,9 +1493,26 @@ pub fn method(
             apply_bulk_attachments(l.addr, Some(&struct_in[..size]), size, mask);
             0
         }
+        58 => {
+            // 24B156 IOSurfaceClientQueryTransactionList passes a 24-byte record array by
+            // address. The append and prune traps (11 and 12) are unsupported, so a live
+            // client's list is empty. No record is copied and no GPU event is signalled.
+            let &[id, records, capacity, _, _] = in_ else { return kIOReturnBadArgument };
+            let Ok(id) = u32::try_from(id) else { return kIOReturnBadArgument };
+            let Some(bytes) = capacity.checked_mul(24) else { return kIOReturnBadArgument };
+            if id == 0 || bytes == 0 || !vm::range_in_guest(records, bytes) || !struct_in.is_empty() || out.len() != 3 {
+                return kIOReturnBadArgument;
+            }
+            let _hold = local_hold();
+            if !locals().contains_key(&id) {
+                return kIOReturnNotFound;
+            }
+            out.fill(0);
+            0
+        }
         // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
         // state, ownership, timestamps, accelerator binding, notifications.
-        5 | 9 | 11 | 12 | 17 | 18 | 19 | 20 | 21 | 22 | 24 | 31 | 33 | 43 | 44 | 50 | 52 | 54 => 0,
+        5 | 12 | 17 | 18 | 19 | 20 | 21 | 22 | 24 | 31 | 33 | 43 | 44 | 50 | 52 | 54 => 0,
         _ => kIOReturnUnsupported,
     }
 }
@@ -1379,11 +1595,9 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
             // Lets go of one reference (id): the one a create or a lookup gave. The framework
             // keeps one client a surface in a process, and calls this for each lookup that found
             // the client it already had, and once more as that client ends.
-            let mut l = Local::default();
-            if !local(id, &mut l) {
+            if !detach(id) {
                 return not_found;
             }
-            detach(id);
             drop_global(id);
             0
         }
@@ -1442,7 +1656,9 @@ fn hold_inner(id: u32, layout_out: &mut Props, base: &mut *mut libc::c_void, tra
     {
         let t = table();
         let _h = shm::Hold::new(&t.lock);
-        let Some(s) = find(&mut t.data, id) else { return false };
+        let Some(slot) = find_slot(&t.data, id) else { return false };
+        t.clients.add(ipc::current_task(), slot, 1);
+        let s = &mut t.data.s[slot];
         p = s.p;
         s.refs += 1;
         in_ram = s.in_ram;
@@ -1466,8 +1682,9 @@ fn hold_inner(id: u32, layout_out: &mut Props, base: &mut *mut libc::c_void, tra
 }
 
 pub fn unhold(id: u32) {
-    detach(id);
-    drop_global(id);
+    if detach(id) {
+        drop_global(id);
+    }
 }
 
 /// For the GPU (the bundle's ask for a surface's block in place): where the pixels of surface
@@ -1510,6 +1727,7 @@ mod tests {
         for (source, target, width, height, bytes, estimate, alignment, stride) in [
             (*b"&BGA", *b"BGRA", 1088, 1984, 4, 0x85cf40, 64, 4352),
             (*b"&RhA", *b"RGhA", 576, 2048, 8, 0x910040, 64, 4608),
+            (*b"&20h", *b"2C0h", 1024, 1536, 4, 0x610900, 256, 4096),
             (*b"&w3r", *b"w30r", 1536, 1536, 4, 9584640, 64, 6144),
             (*b"&w3r", *b"w30r", 1488, 2266, 4, 0xd25d28, 64, 5952),
             (*b"&w3r", *b"w30r", 1488, 2266, 4, 0xd25d28, 256, 6144),
@@ -2040,6 +2258,175 @@ mod tests {
     }
 
     #[test]
+    fn reaper_reclaims_dead_client_mappings_but_preserves_other_clients_and_ports() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        init();
+        let parent = ipc::current_task();
+        let child = ipc::task_create_for_spawn(2, parent);
+        assert!(child >= 0);
+        let total = 4 * vm::kPage;
+        let id = 0x77;
+        let slot = {
+            let t = table();
+            let _h = shm::Hold::new(&t.lock);
+            let slot = table_alloc_slot(&mut t.data).unwrap();
+            let mut at = 0;
+            assert!(ram_take(&mut t.data, total, total, &mut at));
+            let s = &mut t.data.s[slot];
+            s.used = true;
+            s.in_ram = true;
+            s.id = id;
+            s.ram_len = total;
+            s.refs = 4; // two lookups in the victim, one survivor and one Mach port
+            hash_insert(&mut t.data, id, slot);
+            t.clients.add(child, slot, 2);
+            t.clients.add(parent, slot, 1);
+            slot
+        };
+        ipc::task_destroy(child, 2);
+        assert_eq!(table().data.s[slot].refs, 2);
+        drop_global(id);
+        drop_global(id); // duplicate drops must not consume a Mach port
+        assert_eq!(table().data.s[slot].refs, 1);
+        assert_eq!(table().data.ram_holes_len, 0);
+        let next = ipc::task_create_for_spawn(3, parent);
+        assert_eq!(next, child);
+        table().clients.add(next, slot, 1);
+        table().data.s[slot].refs += 1;
+        ipc::task_destroy(child, 2); // stale reaper
+        port_gone(id);
+        assert_eq!(table().data.s[slot].refs, 1);
+        ipc::task_destroy(next, 3);
+        assert!(find_slot(&table().data, id).is_none());
+        assert_eq!(table().data.ram_holes[0], RamHole { start: 0, len: total });
+    }
+
+    fn fixture(id: u32, refs: i32, addr: u64) -> usize {
+        let slot = table_alloc_slot(&mut table().data).unwrap();
+        let s = &mut table().data.s[slot];
+        s.id = id;
+        s.used = true;
+        s.in_ram = true;
+        s.refs = refs;
+        hash_insert(&mut table().data, id, slot);
+        table().clients.add(ipc::current_task(), slot, refs);
+        let _hold = local_hold();
+        locals().insert(id, Local { id, addr, refs: 1, ..Default::default() });
+        slot
+    }
+
+    #[test]
+    fn release_cannot_steal_a_lookup_in_progress() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        init();
+        let id = 0x7fff_ff04;
+        // One mapping, one lookup between the table increment and attach(), one Mach port.
+        let slot = fixture(id, 2, vm::kHeapRangeLo);
+        table().data.s[slot].refs += 1;
+        let barrier = std::sync::Barrier::new(8);
+        let wins = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        trap(5, &[u64::from(id)]) == 0
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|job| job.join().unwrap() as usize).sum::<usize>()
+        });
+        unhold(id);
+        let remaining = table().data.s[slot].refs;
+        drop_global(id);
+        port_gone(id);
+        assert_eq!((wins, remaining), (1, 2));
+    }
+
+    #[test]
+    fn keyed_attachments_survive_fork_and_are_independent_of_bulk() {
+        // Isolate fork from concurrent tests using the shared tables.
+        const CHILD: &str = "IKERNEL_TEST_SURFACE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let current = std::thread::current();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", current.name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && stderr.contains("attachments checked"), "{stderr} {:?}", output.status);
+            return;
+        }
+        shm::init();
+        ipc::init(1);
+        init();
+        let child = ipc::task_create_for_spawn(2, ipc::current_task());
+        assert!(child >= 0);
+        let id = 123u32;
+        let page = shm::alloc(kStatePage as usize);
+        fixture(id, 1, page as u64);
+        let l = Local { id, addr: page as u64, refs: 1, ..Default::default() };
+        word(&l, kStBulkAttachments).store(77, Ordering::Release);
+        let call = |selector, bytes: &[u8]| {
+            let mut args = vec![0; 12];
+            args[..4].copy_from_slice(&id.to_le_bytes());
+            args.extend_from_slice(bytes);
+            let mut out = Vec::new();
+            let r = method(selector, &[], &args, None, &mut Vec::new(), &mut out);
+            if r == 0 {
+                Ok(out)
+            } else {
+                Err(r)
+            }
+        };
+        let words = |v: &[u32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let pair = words(&[0xd3, 0x82000002, 0x0b000001, 0x88000002, 65]);
+        assert_eq!(call(9, &pair), Ok(words(&[3])));
+        assert_eq!(call(9, &pair[..12]), Err(kIOReturnBadArgument));
+        assert_eq!(call(10, b"A\0"), Ok(words(&[3, 3, 0, 0xd3, 0x8b000001])));
+        drop(inherit_for_fork(child));
+        // SAFETY: this isolated process owns the fixture. The child exits without running destructors.
+        unsafe {
+            libc::alarm(5);
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                libc::alarm(3);
+                ipc::become_task(child);
+                reset_after_fork();
+                // Replace A and store B by reference to A's object in the original stream.
+                let dict = words(&[0xd3, 0x81000002, 0x08000002, 65, 0x09000003, 0x636261, 0x08000002, 66, 0x8c000002]);
+                let ok = call(10, b"A\0") == Ok(words(&[3, 3, 0, 0xd3, 0x8b000001]))
+                    && call(9, &dict) == Ok(words(&[5]))
+                    && call(11, b"A\0") == Ok(words(&[7]));
+                libc::_exit(if ok { 0 } else { 1 });
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+        }
+        ipc::task_destroy(child, 2);
+        assert_eq!(call(10, b"A\0"), Ok(Vec::new()));
+        assert_eq!(call(10, b"B\0"), Ok(words(&[7, 7, 0, 0xd3, 0x89000003, 0x636261])));
+        crate::iokit::check_surface_output(id, &call(10, b"B\0").unwrap());
+        let all = call(10, b"\0").unwrap();
+        assert_eq!(word(&l, 0x28).load(Ordering::Acquire) as usize, all.len() - 12);
+        assert_eq!(word(&l, 0x20).load(Ordering::Acquire), 7);
+        assert_eq!(call(11, b"\0"), Ok(words(&[9])));
+        assert_eq!(word(&l, 0x28).load(Ordering::Acquire), 0);
+        assert_eq!(word(&l, kStBulkAttachments).load(Ordering::Acquire), 77);
+        assert_eq!(call(9, &pair), Ok(words(&[11])));
+        reset();
+        assert_eq!(call(10, b"A\0"), Err(kIOReturnNotFound));
+        shm::free(page);
+        eprintln!("attachments checked");
+    }
+
+    #[test]
     fn table_hash_and_free_list_round_trip() {
         let mut t = zeroed_test_table();
         t.next_id = 1;
@@ -2114,6 +2501,50 @@ mod tests {
         ram_give(&mut t, d, 6 * vm::kPage);
         assert_eq!(t.ram_holes_len, 1);
         assert_eq!(t.ram_holes[0], RamHole { start: 0, len: ram_size });
+    }
+
+    #[test]
+    fn query_transaction_list_only_reports_an_empty_list_for_a_local_surface() {
+        let id = 0x7fff_ff03;
+        let input = [u64::from(id), vm::kHeapRangeLo, 4, 0, 0];
+        let mut out = vec![u64::MAX; 3];
+        let mut bytes = Vec::new();
+        {
+            let _hold = local_hold();
+            locals().insert(id, Local { id, refs: 1, ..Default::default() });
+        }
+        // The destination need not be touched when no record exists.
+        assert_eq!(method(58, &input, &[], None, &mut out, &mut bytes), 0);
+        assert_eq!(out, [0, 0, 0]);
+        assert!(bytes.is_empty());
+        // A future transaction producer must also implement enumeration.
+        for index in [11, 12] {
+            assert_eq!(trap(index, &[input[0], 0, 0, 0]), kIOReturnUnsupported as u32 as u64);
+        }
+        {
+            let _hold = local_hold();
+            locals().remove(&id);
+        }
+        assert_eq!(method(58, &input, &[], None, &mut out, &mut bytes), kIOReturnNotFound);
+    }
+
+    #[test]
+    fn query_transaction_list_rejects_malformed_buffers_and_counts() {
+        let input = [7, vm::kHeapRangeLo, 1, 0, 0];
+        let check = |scalars: &[u64], data: &[u8], count| {
+            let mut out = vec![42; count];
+            assert_eq!(method(58, scalars, data, None, &mut out, &mut Vec::new()), kIOReturnBadArgument);
+            assert_eq!(out, vec![42; count]);
+        };
+        check(&input[..4], &[], 3);
+        check(&input, &[1], 3);
+        check(&input, &[], 2);
+        check(&input, &[], 4);
+        for (slot, value) in [(0, 0), (0, 1 << 32), (1, 0), (1, vm::kGuestHi - 23), (2, 0), (2, u64::MAX)] {
+            let mut bad = input;
+            bad[slot] = value;
+            check(&bad, &[], 3);
+        }
     }
 
     #[test]

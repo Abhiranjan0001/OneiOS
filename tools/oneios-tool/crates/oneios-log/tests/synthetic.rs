@@ -780,6 +780,48 @@ fn summary_log() -> String {
 }
 
 #[test]
+fn summary_of_ikernel_gpu_abort_under_pressure() {
+    let f = Fixture::new("summary-native");
+    let text = "\
+[1.000] xnuhost I xnuhost: session ABI 1, mode ikernel
+[2.000] xnuhost I guest ready: first frame (it has content)
+[3.000] xnuhost I gpu-host: reims-vgpu: newRenderPipelineStateWithDescriptor:error:: made it with a precision note
+[4.000] xnuhost I ikernel: jetsam: pid 12 (Example, host 34) shed at memory level 6 (available 60 of 1000 kB)
+[5.000] xnuhost I ikernel: pid 13 (Other, host 35) SIGKILL requested by guest pid 26
+[6.000] xnuhost I gpu-host: metal2vulkan: the driver ended vkCreateGraphicsPipelines with signal 6: the pipeline is not made
+[7.000] xnuhost I gpu-host: mprotect failed on atexit array: Out of memory
+[8.000] xnuhost I gpu-host: memory allocation of 4096 bytes failed
+[9.000] xnuhost I gpu-host: fatal runtime error: Rust cannot catch foreign exceptions, aborting
+[10.000] xnuhost E ikernel: gpu-host (pid 90) ended (signal 6): returning to One UI
+[11.000] xnuhost I ikernel: end: 50 process(es) killed, exit 4
+";
+    let path = f.log("ikernel.log", text);
+    let out = f.run(&["summary", &path]);
+    assert!(out.contains("1 jetsam kill(s)"), "{out}");
+    assert!(out.contains("first: ikernel: jetsam: pid 12 shed at memory level 6 (available 60 of 1000 kB)"), "{out}");
+    assert!(out.lines().any(|l| l.starts_with("  gpu ") && l.contains("    6  5 (1 E)")), "{out}");
+    assert!(out.contains("first: gpu-host: metal2vulkan: the driver ended"), "{out}");
+    assert!(out.contains("GPU host out of memory at +6.0 s (line 7): gpu-host: mprotect failed"), "{out}");
+    assert!(out.lines().any(|l| l.starts_with("  the end ") && l.contains("ikernel: end:")), "{out}");
+    let alloc = f.run(&["summary", &path, "--since", "+7"]);
+    assert!(alloc.contains("GPU host out of memory at +7.0 s (line 8)"), "{alloc}");
+    let tail = f.run(&["summary", &path, "--since", "+8"]);
+    assert!(tail.contains("0 jetsam kill(s)") && !tail.contains("GPU host out of memory"), "{tail}");
+
+    let telem = oneios_log::telemetry::extract(text);
+    assert_eq!(telem.jetsam, 1);
+    assert!(telem.failed.iter().any(|(part, reason)| part == "gpu" && reason.contains("the driver ended")));
+    let json: serde_json::Value = serde_json::from_str(&f.run(&["summary", &path, "--json"])).unwrap();
+    let end = &json["end"];
+    assert_eq!(end["kind"], "HOST_FAULT");
+    assert_eq!(end["exit_code"], 4);
+    assert!(end["signal"].is_null());
+    assert_eq!(end["short"], "exit 4 · GPU host ended (signal 6)");
+    assert!(end["text"].as_str().unwrap().contains("out-of-memory"));
+    assert!(!end["text"].as_str().unwrap().contains("kernel panic"));
+}
+
+#[test]
 fn summary_of_a_boot() {
     let f = Fixture::new("summary");
     let path = f.log("s.log", &summary_log());

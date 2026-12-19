@@ -32,6 +32,9 @@ use crate::gpu3d::{self, Entry, Errno, Gpu3d, LogFn, Pool, Retire, POOL_GUARD};
 use fences::{WaitJob, Waiter};
 use uapi::*;
 
+/// Short waits (1, 2, 4, 8 ms) after the flushes, for a VA range that KGSL still holds (EEXIST or ENOMEM; issue 389).
+const SVM_MAP_WAITS: u32 = 4;
+
 const PAGE_SIZE: u64 = 4096;
 const HDR: usize = 16; // sizeof(struct vdrm_ccmd_req)
 const PENDING_MAX: usize = 1 << 16;
@@ -46,8 +49,6 @@ const SYNC_CHUNK: usize = 4096;
 const SYNC_WORKERS: usize = 4;
 const CHUNK_BYTES: u64 = 1 << 20;
 const COALESCE_GAP: u64 = 64 << 10;
-/// Pauses before each repeat of an SVM `mmap` that answered `ENOMEM` (31 ms in all).
-const ENOMEM_RETRY_MS: [u64; 5] = [1, 2, 4, 8, 16];
 const MSM_PREP_NOSYNC: u32 = 0x04;
 /// Host `MemAvailable` kept free of SVM buffers: an allocation that would leave less is refused (`ENOMEM`) so the
 /// guest's client loses its GPU device instead of the host running out of memory (`docs/gpu.md` 2.4e).
@@ -1935,27 +1936,8 @@ impl KgslSvm {
             self.clear_overlapping_va(ctx_id, iova, mmapsize);
         }
 
-        let ptr = match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
+        let ptr = match self.mmap_svm_retrying(ctx_id, alloc.id, iova, mmapsize) {
             Ok(p) => p,
-            Err(Errno(libc::EEXIST)) => {
-                // Flush any remaining in-flight submits / retired mappings on this context and retry once.
-                self.flush_ctx(ctx_id);
-                match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.dev.free_id(alloc.id);
-                        return Err(e);
-                    }
-                }
-            }
-            // KGSL answers ENOMEM for a GPU address it still holds, which the guest may have freed a moment ago.
-            Err(Errno(libc::ENOMEM)) => match self.retry_mmap_svm(ctx_id, alloc.id, iova, mmapsize) {
-                Ok(p) => p,
-                Err(e) => {
-                    self.dev.free_id(alloc.id);
-                    return Err(e);
-                }
-            },
             Err(e) => {
                 self.dev.free_id(alloc.id);
                 return Err(e);
@@ -1981,32 +1963,43 @@ impl KgslSvm {
         }))
     }
 
-    /// Flushes `ctx_id` and repeats an `ENOMEM` `mmap` after each of [`ENOMEM_RETRY_MS`], logging how it ended.
-    fn retry_mmap_svm(&self, ctx_id: u32, id: u32, iova: u64, mmapsize: u64) -> Result<*mut u8, Errno> {
-        self.flush_ctx(ctx_id);
-        let mut waited = 0;
-        let mut tries = 0;
-        let mut result = Err(Errno(libc::ENOMEM));
-        for ms in ENOMEM_RETRY_MS {
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-            waited += ms;
-            tries += 1;
-            result = self.dev.mmap_svm(id, iova, mmapsize);
-            if !matches!(result, Err(Errno(libc::ENOMEM))) {
-                break;
+    /// Maps `id` at exact `iova`. KGSL refuses a range that is still held with EEXIST, or with ENOMEM on some kernels
+    /// (`kgsl_iommu_set_svm_region`; the Galaxy Fold5's SM8550 kernel of issue 389). The range is held by a mapping of
+    /// ours that waits on a submit, or by the kernel's deferred free of one that was dropped. So on either errno: flush
+    /// this context and try again, then every context, then up to [`SVM_MAP_WAITS`] short waits. Any other errno, and
+    /// the last EEXIST or ENOMEM, goes back to the caller. Must be called WITHOUT holding `self.st`.
+    fn mmap_svm_retrying(&self, ctx_id: u32, id: u32, iova: u64, mmapsize: u64) -> Result<*mut u8, Errno> {
+        let held = |e: &Errno| matches!(e.0, libc::EEXIST | libc::ENOMEM);
+        let mut err = match self.dev.mmap_svm(id, iova, mmapsize) {
+            Ok(p) => return Ok(p),
+            Err(e) if held(&e) => e,
+            Err(e) => return Err(e),
+        };
+        for attempt in 0..2 + SVM_MAP_WAITS {
+            match attempt {
+                0 => self.flush_ctx(ctx_id),
+                1 => self.flush_everything(),
+                n => std::thread::sleep(std::time::Duration::from_millis(1 << (n - 2).min(3))),
+            }
+            match self.dev.mmap_svm(id, iova, mmapsize) {
+                Ok(p) => {
+                    if attempt > 0 {
+                        (self.log)(
+                            1,
+                            &format!(
+                                "gpu: kgsl-svm: context {ctx_id}: 0x{iova:x} + {} KiB mapped after {} more tries ({err})",
+                                mmapsize >> 10,
+                                attempt + 1
+                            ),
+                        );
+                    }
+                    return Ok(p);
+                }
+                Err(e) if held(&e) => err = e,
+                Err(e) => return Err(e),
             }
         }
-        let end = match &result {
-            Ok(_) => "succeeded".to_string(),
-            Err(e) => format!("failed ({e})"),
-        };
-        err!(
-            self,
-            "gpu: kgsl-svm: context {ctx_id}: mmap ENOMEM at 0x{iova:x} + {} KiB: retry {tries} {end} after {waited} ms, {} MiB of SVM buffers live",
-            mmapsize >> 10,
-            self.live_bytes.load(Ordering::Relaxed) >> 20
-        );
-        result
+        Err(err)
     }
 
     /// Maps a guard at each [`KNOWN_FAULT_VAS`] address that neither a guard nor a BO covers (real devices only: the
@@ -3535,6 +3528,9 @@ mod tests {
         avail: AtomicU64,
         /// Errno every `wait_timestamp` returns (0: retired).
         wait_err: std::sync::atomic::AtomicI32,
+        /// The next this many `mmap_svm` calls fail with `held_errno` (a range the kernel still holds, issue 389).
+        held_maps: StdAtomicU32,
+        held_errno: std::sync::atomic::AtomicI32,
     }
 
     struct MockAlloc {
@@ -3554,8 +3550,6 @@ mod tests {
         submits: Vec<(u32, u32, Vec<CmdIb>)>,
         /// Optional hook executed during `gpu_command`: receives `(cmds, &mut allocs)` to simulate GPU shader writes.
         on_submit: Option<SubmitHook>,
-        /// The next this many `mmap_svm` calls answer `ENOMEM`.
-        mmap_enomem: u32,
     }
 
     impl MockKgsl {
@@ -3574,6 +3568,8 @@ mod tests {
                 gate: None,
                 avail: AtomicU64::new(8 << 30),
                 wait_err: std::sync::atomic::AtomicI32::new(0),
+                held_maps: StdAtomicU32::new(0),
+                held_errno: std::sync::atomic::AtomicI32::new(libc::ENOMEM),
             })
         }
 
@@ -3612,6 +3608,8 @@ mod tests {
                 gate,
                 avail: AtomicU64::new(8 << 30),
                 wait_err: std::sync::atomic::AtomicI32::new(0),
+                held_maps: StdAtomicU32::new(0),
+                held_errno: std::sync::atomic::AtomicI32::new(libc::ENOMEM),
             })
         }
 
@@ -3635,9 +3633,8 @@ mod tests {
 
         fn mmap_svm(&self, id: u32, iova: u64, mmapsize: u64) -> Result<*mut u8, Errno> {
             let mut g = self.inner.lock().unwrap();
-            if g.mmap_enomem > 0 {
-                g.mmap_enomem -= 1;
-                return Err(Errno(libc::ENOMEM));
+            if self.held_maps.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+                return Err(Errno(self.held_errno.load(Ordering::Relaxed)));
             }
             if g.mapped_vas.iter().any(|&(_, a, l)| ranges_overlap(a, l, iova, mmapsize)) {
                 return Err(Errno(libc::EEXIST));
@@ -4058,6 +4055,48 @@ mod tests {
 
         assert!(ctx2_saw_pixel.load(Ordering::SeqCst), "ctx 2 must observe pixels written by ctx 1");
         assert_eq!(le::u32(h.guest_slice(surf_guest_off, 4), 0), 0xa1b2_c3d4);
+    }
+
+    /// Issue 389: KGSL answers ENOMEM (or EEXIST) for a range it still holds. The map is tried again after the
+    /// flushes and the short waits; a range that stays held fails, and its allocation is freed.
+    #[test]
+    fn held_va_is_mapped_after_retries() {
+        for (held, errno, ok) in [
+            (1, libc::ENOMEM, true),
+            (1, libc::EEXIST, true),
+            (2 + SVM_MAP_WAITS, libc::ENOMEM, true),
+            (3 + SVM_MAP_WAITS, libc::ENOMEM, false),
+            (1, libc::EINVAL, false),
+        ] {
+            let dev = MockKgsl::new();
+            let mut h = Harness::new(dev.clone());
+            let sh = h.open_ctx(1, 10);
+            let va = h.get_param(1, sh, 1, MSM_PARAM_VA_START) + 0x50000;
+            h.gem_new(1, 3, va, 4096, MSM_BO_CACHED_COHERENT, 1);
+            let allocs = dev.inner.lock().unwrap().allocs.len();
+            dev.held_errno.store(errno, Ordering::Relaxed);
+            dev.held_maps.store(held, Ordering::Relaxed);
+            let r = h.gpu.create_blob(
+                1,
+                11,
+                gpu3d::BLOB_HOST3D_GUEST,
+                gpu3d::BLOB_FLAG_MAPPABLE,
+                1,
+                4096,
+                &[Entry::new(TEST_RAM_PHYS + 0x50000, 4096)],
+            );
+            let g = dev.inner.lock().unwrap();
+            if ok {
+                assert!(r.is_ok(), "held {held} errno {errno}: {r:?}");
+                assert_eq!(g.mapped_vas.iter().filter(|&&(_, a, _)| a == va).count(), 1);
+            } else {
+                assert!(
+                    r.is_err() && g.mapped_vas.iter().all(|&(_, a, _)| a != va),
+                    "held {held} errno {errno}: mapped"
+                );
+                assert_eq!(g.allocs.len(), allocs, "held {held} errno {errno}: allocation not freed");
+            }
+        }
     }
 
     #[test]
@@ -4795,36 +4834,6 @@ mod tests {
         retired
     }
 
-    #[test]
-    fn an_enomem_mmap_is_repeated_and_given_up_without_leaking() {
-        let dev = MockKgsl::new();
-        let mut h = Harness::new(dev.clone());
-        let (_sh, va, _q) = ctx_with_cmd_bo(&mut h);
-        let blob = |res: u32, blob_id: u32, off: u64| {
-            h.gem_new(1, 3 + blob_id, va + off, 4096, MSM_BO_CACHED_COHERENT, blob_id);
-            h.gpu.create_blob(
-                1,
-                res,
-                gpu3d::BLOB_HOST3D_GUEST,
-                gpu3d::BLOB_FLAG_MAPPABLE,
-                u64::from(blob_id),
-                4096,
-                &[Entry::new(TEST_RAM_PHYS + off, 4096)],
-            )
-        };
-
-        // The address is free again by the third try.
-        dev.inner.lock().unwrap().mmap_enomem = 2;
-        assert_eq!(blob(12, 2, 0x20000), Ok(()));
-        assert_eq!(dev.inner.lock().unwrap().allocs.len(), 2);
-
-        // It never frees up: the same refusal as before, and the KGSL object is released.
-        dev.inner.lock().unwrap().mmap_enomem = u32::MAX;
-        assert_eq!(blob(13, 3, 0x30000), Err(Errno(libc::ENOMEM)));
-        let g = dev.inner.lock().unwrap();
-        assert_eq!(g.allocs.len(), 2);
-        assert_eq!(u32::MAX - g.mmap_enomem, 1 + ENOMEM_RETRY_MS.len() as u32);
-    }
 
     #[test]
     fn a_blob_the_host_cannot_back_keeps_the_context_off_the_gpu() {

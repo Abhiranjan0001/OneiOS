@@ -16,7 +16,7 @@
 
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::mem::size_of;
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::collections::BTreeMap;
 
 use crate::global::{cbuf, copy_cstr, Global};
@@ -227,6 +227,8 @@ const kIOGPUConfigSharedMemory: usize = 0x20; // u64: the shared memory's size
 // wire's version 3 in crates/reims-vgpu-graphics/include/reims_graphics_wire.h).
 const kRgfxClient: u32 = 0x52474658; // 'RGFX'
 const kRgfxSelectorMap: u32 = 1;
+const kRgfxSelDoorbell: u32 = 0;
+const kRgfxSelSubmitBatch: u32 = 5;
 const kRgfxSelFeatures: u32 = 3;
 const kRgfxSelOpenContext: u32 = 0x100;
 const kRgfxSelFree: u32 = 0x102;
@@ -444,18 +446,22 @@ const kSunPath: usize = 108; // sizeof(sockaddr_un{}.sun_path)
 static g_host: Global<[u8; kSunPath]> = Global::new([0; kSunPath]);
 
 fn host_empty() -> bool {
-    g!(g_host)[0] == 0
+    // SAFETY: only use_host writes the path, before the first fork.
+    unsafe { (*g_host.get())[0] == 0 }
 }
 
 fn host_cstr() -> &'static CStr {
-    cbuf(&g!(g_host)[..])
+    // SAFETY: the path is fixed before the first fork and shared by concurrent callers.
+    cbuf(unsafe { &*g_host.get() })
 }
 
 // Connections of no client's, for the calls any thread makes (a surface's lock): one a call in
 // flight, kept for the next. A fork's child has none of its parent's.
 static g_plain_lock: Mutex = Mutex::new();
 static g_plain: Global<Vec<c_int>> = Global::new(Vec::new());
-static g_plain_pid: Global<i32> = Global::new(0);
+// Includes connections being established and requests awaiting their reply.
+static g_plain_all: Global<Vec<c_int>> = Global::new(Vec::new());
+const PLAIN_PRIVATE_FD: c_int = 2000; // above spawn's CLOEXEC_DEFAULT sweep, like fileports
 
 // The surface RAM's file here: -1 before the first ask, -2 where the host explicitly answered
 // kIOReturnUnsupported, >= 0 once opened. Atomic fast path avoids locking g_ram_lock per surface.
@@ -479,17 +485,107 @@ static g_blocks: Global<BTreeMap<u64, u64>> = Global::new(BTreeMap::new());
 // Number of open 'RGFX' user-client connections in this process; mutated under g_mem_lock,
 // checked lock-free on the hot method/event entry paths.
 static g_opens: AtomicI32 = AtomicI32::new(0);
+static g_poster: AtomicBool = AtomicBool::new(false);
 
-fn dial() -> c_int {
+fn is_wallpaper_producer(path: &[u8]) -> bool {
+    let Some((name, bundle)) = path.rsplit(|&b| b == b'/').next().zip(path.rsplit(|&b| b == b'/').nth(1)) else {
+        return false;
+    };
+    (path.starts_with(b"/Applications/") || path.starts_with(b"/System/Library/"))
+        && bundle.ends_with(b".appex")
+        && (name.ends_with(b"Poster") || name.ends_with(b"PosterExtension"))
+}
+
+fn published_queue(selector: u32, input: &[u64], output: &[u64]) -> bool {
+    match selector {
+        kRgfxSelDoorbell => matches!(input, [ring] if *ring != 0),
+        kRgfxSelSubmitBatch => input.len() == 3 && matches!(output, [_, 1]),
+        _ => false,
+    }
+}
+
+// All guest processes use the same listener. After it disappears, even releasing a single
+// client's resources can otherwise cause hundreds of socket/connect/close calls during return.
+static g_retry_at_ms: AtomicPtr<AtomicU64> = AtomicPtr::new(core::ptr::null_mut());
+const kRefusedRetryMs: u64 = 100;
+
+/// None means another caller already saw the refusal. Only a new socket goes through here.
+/// Healthy callers dial in parallel without reading the clock. The retry reservation expires
+/// even if its process dies, and a late reply cannot clear a newer reservation.
+fn dial_if_ready(
+    retry_at: &AtomicU64,
+    now_ms: impl Fn() -> u64,
+    connect: impl FnOnce() -> Result<c_int, c_int>,
+) -> Option<Result<c_int, c_int>> {
+    let mut deadline = retry_at.load(Ordering::Relaxed);
+    if deadline != 0 {
+        let now = now_ms();
+        if now < deadline {
+            return None;
+        }
+        let next = now + kRefusedRetryMs;
+        retry_at.compare_exchange(deadline, next, Ordering::Relaxed, Ordering::Relaxed).ok()?;
+        deadline = next;
+    }
+    let result = connect();
+    if result == Err(libc::ECONNREFUSED) {
+        if deadline == 0 {
+            // Calls already in flight when the listener vanished may fail together.
+            retry_at.compare_exchange(0, now_ms() + kRefusedRetryMs, Ordering::Relaxed, Ordering::Relaxed).ok()?;
+        }
+    } else if deadline != 0 {
+        let _ = retry_at.compare_exchange(deadline, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    Some(result)
+}
+
+// Report a refused listener whichever caller discovers it. As before, only client
+// opens and attaches report process-local errors (e.g. a full descriptor table).
+fn dial(report_local_error: bool) -> c_int {
+    dial_with(report_local_error, || dial_socket(host_cstr()))
+}
+
+fn dial_with(report_local_error: bool, connect: impl FnOnce() -> Result<c_int, c_int>) -> c_int {
+    // SAFETY: use_host installs this zeroed arena word before forking. It lives for the session.
+    let Some(retry_at) = (unsafe { g_retry_at_ms.load(Ordering::Acquire).as_ref() }) else { return -1 };
+    let now_ms = || {
+        let t = monotonic();
+        t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000
+    };
+    match dial_if_ready(retry_at, now_ms, connect) {
+        Some(Ok(fd)) => fd,
+        Some(Err(error)) if report_local_error || error == libc::ECONNREFUSED => {
+            logf!("ikernel: the GPU's host at %s is gone (errno %d)", host_cstr().as_ptr(), error);
+            -1
+        }
+        Some(Err(_)) | None => -1,
+    }
+}
+
+fn dial_socket(path: &CStr) -> Result<c_int, c_int> {
+    let fd = new_socket()?;
+    if let Err(error) = connect_host(fd, path) {
+        close_fd(fd);
+        return Err(error);
+    }
+    Ok(fd)
+}
+
+fn new_socket() -> Result<c_int, c_int> {
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        Err(errno())
+    } else {
+        Ok(fd)
+    }
+}
+
+fn connect_host(fd: c_int, path: &CStr) -> Result<(), c_int> {
     // SAFETY: plain socket calls on a local sockaddr_un.
     unsafe {
-        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
-        if fd < 0 {
-            return -1;
-        }
         let mut addr: libc::sockaddr_un = core::mem::zeroed();
         addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        let host = host_cstr().to_bytes();
+        let host = path.to_bytes();
         let len = host.len();
         for (i, &b) in host.iter().enumerate() {
             addr.sun_path[i] = b as c_char;
@@ -499,10 +595,9 @@ fn dial() -> c_int {
         }
         let path_off = core::mem::offset_of!(libc::sockaddr_un, sun_path);
         if libc::connect(fd, (&addr as *const libc::sockaddr_un).cast(), (path_off + len) as libc::socklen_t) != 0 {
-            libc::close(fd);
-            return -1;
+            return Err(errno());
         }
-        fd
+        Ok(())
     }
 }
 
@@ -510,6 +605,11 @@ const SMALL_REPLY_MAX: usize = 4096;
 
 #[repr(C, align(8))]
 struct SmallBuf([u8; size_of::<gpulink::Reply>() + SMALL_REPLY_MAX]);
+
+thread_local! {
+    // A nested call can take its own allocation without aliasing an in-flight recvmsg.
+    static LARGE_REPLY: core::cell::Cell<Vec<u8>> = const { core::cell::Cell::new(Vec::new()) };
+}
 
 fn reply_recv_cap(op: gpulink::Op, struct_out_max: u64) -> usize {
     let rp_size = size_of::<gpulink::Reply>();
@@ -553,12 +653,15 @@ fn exchange(
         }
         let need_cap = reply_recv_cap(rq.op, rq.struct_out_max);
         let mut small_buf = core::mem::MaybeUninit::<SmallBuf>::uninit();
-        let mut large_buf: Vec<u8> = Vec::new();
+        let mut large_buf = Vec::new();
         let (recv_buf, recv_cap) = if need_cap <= size_of::<SmallBuf>() {
             (small_buf.as_mut_ptr().cast::<u8>(), size_of::<SmallBuf>())
         } else {
-            large_buf.resize(need_cap, 0);
-            (large_buf.as_mut_ptr(), large_buf.len())
+            large_buf = LARGE_REPLY.take();
+            // recvmsg initializes only the returned prefix. Keep the vector length
+            // zero, even if we previously received a much larger reply here.
+            large_buf.reserve(need_cap);
+            (large_buf.as_mut_ptr(), need_cap)
         };
         let mut in_ = libc::iovec { iov_base: recv_buf.cast(), iov_len: recv_cap };
         let mut control = [0u64; 4];
@@ -572,6 +675,9 @@ fn exchange(
             if !(n < 0 && errno() == libc::EINTR) {
                 break;
             }
+        }
+        if n < 0 {
+            return false;
         }
         let mut got: c_int = -1;
         let mut cm = libc::CMSG_FIRSTHDR(&reply);
@@ -593,6 +699,9 @@ fn exchange(
             } else {
                 bytes.clear();
             }
+        }
+        if need_cap > size_of::<SmallBuf>() {
+            LARGE_REPLY.set(large_buf);
         }
         match passed {
             Some(p) if ok => *p = got,
@@ -675,9 +784,8 @@ fn take_connection(prefer_wait: bool, generation: &mut u32) -> c_int {
         if *g!(g_client) == 0 {
             // Initial client open: keep g_conn_lock held so only one thread performs kOpen and
             // records g_client/g_key/g_region_fd.
-            let fd = dial();
+            let fd = dial(true);
             if fd < 0 {
-                logf!("ikernel: the GPU's host at %s is gone (errno %d)", host_cstr().as_ptr(), errno());
                 return -1;
             }
             let rq = gpulink::Request { magic: gpulink::kMagic, op: gpulink::kOpen, ..Default::default() };
@@ -710,9 +818,8 @@ fn take_connection(prefer_wait: bool, generation: &mut u32) -> c_int {
 
     // Additional concurrent connection for an already-open client: perform dial() + kAttach
     // outside g_conn_lock so parallel Metal submit/completion threads never stall behind socket I/O.
-    let fd = dial();
+    let fd = dial(true);
     if fd < 0 {
-        logf!("ikernel: the GPU's host at %s is gone (errno %d)", host_cstr().as_ptr(), errno());
         return -1;
     }
     let rq = gpulink::Request { magic: gpulink::kMagic, op: gpulink::kAttach, client, key, ..Default::default() };
@@ -986,6 +1093,11 @@ fn host_method(
     if rp.result != 0 {
         return rp.result;
     }
+    // The host has accepted the work and the connection is back in the pool.
+    // Pace only the producer, never events, completion reads or control batches.
+    if op == gpulink::kMethod && g_poster.load(Ordering::Relaxed) && published_queue(selector, in_, out) {
+        crate::brightness::pace_idle_poster();
+    }
     if selector != kRgfxSelOpenContext && rp.map_size == 0 {
         return 0;
     }
@@ -1083,25 +1195,27 @@ pub fn use_host(socket_path: &CStr) -> bool {
         g!(g_host)[0] = 0;
         return false;
     }
-    copy_cstr(&mut g!(g_host)[..], path);
-    let fd = dial();
-    if fd < 0 {
-        logf!("ikernel: --gpu %s: no host there (errno %d)", socket_path.as_ptr(), errno());
-        g!(g_host)[0] = 0;
-        return false;
-    }
+    let fd = match dial_socket(socket_path) {
+        Ok(fd) => fd,
+        Err(error) => {
+            logf!("ikernel: --gpu %s: no host there (errno %d)", socket_path.as_ptr(), error);
+            g!(g_host)[0] = 0;
+            return false;
+        }
+    };
     let rq = gpulink::Request { magic: gpulink::kMagic, op: gpulink::kHello, ..Default::default() };
     let mut rp = gpulink::Reply::default();
     let mut bytes = Vec::new();
     let ok =
         exchange(fd, &rq, core::ptr::null(), &mut rp, &mut bytes, None) && rp.result == 0 && adopt(socket_path, &bytes);
     close_fd(fd);
-    if !ok {
+    if ok {
+        copy_cstr(&mut g!(g_host)[..], path);
+        g_retry_at_ms.store(shm::make::<AtomicU64>(1), Ordering::Release);
+        *g!(g_gone) = shm::make::<GonePorts>(1);
+    } else {
         logf!("ikernel: --gpu %s: the host gave no device", socket_path.as_ptr());
         g!(g_host)[0] = 0;
-    }
-    if ok {
-        *g!(g_gone) = shm::make::<GonePorts>(1);
     }
     ok
 }
@@ -1301,6 +1415,7 @@ pub fn close(type_: u32) {
 
 /// Forgets this process's context (exec: the address space is gone).
 pub fn reset() {
+    g_poster.store(is_wallpaper_producer(cbuf(&g!(g_exe_path)[..]).to_bytes()), Ordering::Relaxed);
     let _hold = g_mem_lock.hold();
     g_opens.store(0, Ordering::Release);
     *g!(g_window) = 0; // vm::reset dropped it
@@ -1343,11 +1458,7 @@ pub fn reset_after_fork() {
         *g!(g_client) = 0;
         *g!(g_key) = 0;
         g!(g_blocks).clear();
-        for &fd in g!(g_plain).iter() {
-            close_fd(fd);
-        }
-        g!(g_plain).clear();
-        *g!(g_plain_pid) = 0;
+        close_plain();
         if *g!(g_display_fd) >= 0 {
             close_fd(*g!(g_display_fd));
         }
@@ -1652,7 +1763,7 @@ fn display_call(op: gpulink::Op, in_: &[u64], out0: Option<&mut u64>) -> i32 {
         *g!(g_display_pid) = getpid();
     }
     if *g!(g_display_fd) < 0 {
-        *g!(g_display_fd) = dial();
+        *g!(g_display_fd) = dial(false);
     }
     if *g!(g_display_fd) < 0 {
         return kIOReturnNotReady;
@@ -1699,36 +1810,64 @@ pub fn present_rgb(surface: u32, copied: Option<&mut bool>, since_ns: u64, perio
     shown
 }
 
+fn close_plain() {
+    for fd in g!(g_plain_all).drain(..) {
+        close_fd(fd);
+    }
+    g!(g_plain).clear();
+}
+
+pub(crate) fn before_fork() -> Hold<'static> {
+    g_plain_lock.hold()
+}
+
+pub(crate) fn after_fork(guard: Hold<'static>, child: bool) {
+    if child {
+        close_plain();
+    }
+    drop(guard);
+}
+
 fn take_plain_fd() -> c_int {
-    let mut fd: c_int = -1;
     {
         let _hold = g_plain_lock.hold();
-        if *g!(g_plain_pid) != getpid() {
-            for &old in g!(g_plain).iter() {
-                close_fd(old);
+        if let Some(fd) = g!(g_plain).pop() {
+            return fd;
+        }
+    }
+    dial_with(false, || {
+        let fd = {
+            // Fork must see even a socket that has not connected yet. Never
+            // hold this lock across connect, sendmsg or recvmsg.
+            let _hold = g_plain_lock.hold();
+            let mut fd = new_socket()?;
+            if fd < PLAIN_PRIVATE_FD {
+                let high = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, PLAIN_PRIVATE_FD) };
+                if high >= 0 {
+                    close_fd(fd);
+                    fd = high;
+                }
             }
-            g!(g_plain).clear();
-            *g!(g_plain_pid) = getpid();
+            g!(g_plain_all).push(fd);
+            fd
+        };
+        if let Err(error) = connect_host(fd, host_cstr()) {
+            give_plain_fd(fd, false);
+            return Err(error);
         }
-        if let Some(f) = g!(g_plain).pop() {
-            fd = f;
-        }
-    }
-    if fd < 0 {
-        fd = dial();
-    }
-    fd
+        Ok(fd)
+    })
 }
 
 fn give_plain_fd(fd: c_int, good: bool) {
-    if !good {
-        close_fd(fd);
-        return;
-    }
     let _hold = g_plain_lock.hold();
-    if *g!(g_plain_pid) == getpid() && g!(g_plain).len() < 8 {
+    if good && fd >= PLAIN_PRIVATE_FD && g!(g_plain).len() < 8 {
         g!(g_plain).push(fd);
     } else {
+        let all = g!(g_plain_all);
+        if let Some(i) = all.iter().position(|&v| v == fd) {
+            all.swap_remove(i);
+        }
         close_fd(fd);
     }
 }
@@ -1753,6 +1892,18 @@ fn any_call(op: gpulink::Op, in_: &[u64]) -> i32 {
 // bundle's ask for the surface's block in place carries where the surface lies in it, and the
 // host's device keeps a copy of the surface in the GPU's memory, which meets the pages at a
 // CPU's lock of the surface.
+
+/// A parent can have opened surface RAM just by reaping a dead graphics client.
+/// A spawn inherits both the descriptor and its cache. Drop our copy before
+/// file actions can close it or reuse its number for an unrelated file.
+pub fn release_spawn_surface_ram() {
+    let _hold = g_ram_lock.hold();
+    let fd = g_ram_fd.swap(-1, Ordering::AcqRel);
+    g_ram_size.store(0, Ordering::Relaxed);
+    if fd >= 0 {
+        close_fd(fd);
+    }
+}
 
 /// The surface RAM's file, open in this process, and its size: false where the host has none.
 pub fn surface_ram(fd: &mut c_int, size: &mut u64) -> bool {
@@ -1779,7 +1930,7 @@ pub fn surface_ram(fd: &mut c_int, size: &mut u64) -> bool {
     if cur == -2 {
         return false;
     }
-    let link = dial();
+    let link = dial(false);
     if link >= 0 {
         let rq = gpulink::Request { magic: gpulink::kMagic, op: gpulink::kSurfaceRam, ..Default::default() };
         let mut rp = gpulink::Reply::default();
@@ -1821,6 +1972,117 @@ pub fn surface_gone(id: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_system_wallpaper_extensions_and_accepted_queue_publishes_are_paced() {
+        assert!(is_wallpaper_producer(
+            b"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/MercuryPosterExtension"
+        ));
+        assert!(is_wallpaper_producer(b"/Applications/WeatherPosterApp.app/PlugIns/WeatherPoster.appex/WeatherPoster"));
+        assert!(!is_wallpaper_producer(b"/Applications/PosterBoard.app/PosterBoard"));
+        assert!(!is_wallpaper_producer(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard"));
+        assert!(!is_wallpaper_producer(b"/usr/libexec/backboardd"));
+        assert!(!is_wallpaper_producer(b"/var/containers/Bundle/Application/App.app/PlugIns/Poster.appex/Poster"));
+        assert!(published_queue(kRgfxSelDoorbell, &[1024], &[]));
+        assert!(!published_queue(kRgfxSelDoorbell, &[0], &[]));
+        assert!(published_queue(kRgfxSelSubmitBatch, &[1, 2, 3], &[4, 1]));
+        assert!(!published_queue(kRgfxSelSubmitBatch, &[1, 2, 3], &[4, 0]));
+        assert!(!published_queue(kRgfxSelSubmitBatch, &[], &[4]));
+        assert!(!published_queue(kRgfxSelWaitCompletions, &[1], &[2]));
+    }
+
+    #[test]
+    fn spawn_releases_inherited_surface_ram_before_descriptor_reuse() {
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (parent, peer) = UnixStream::pair().unwrap();
+        let inherited = parent.try_clone().unwrap().into_raw_fd();
+        g_ram_size.store(1 << 30, Ordering::Relaxed);
+        g_ram_fd.store(inherited, Ordering::Release);
+        release_spawn_surface_ram();
+        assert_eq!(g_ram_fd.load(Ordering::Acquire), -1);
+        assert_eq!(g_ram_size.load(Ordering::Relaxed), 0);
+        release_spawn_surface_ram();
+        // Only the parent's copy should keep the peer connected.
+        use std::io::{ErrorKind, Read};
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!((&peer).read(&mut [0]).unwrap_err().kind(), ErrorKind::WouldBlock);
+        drop(parent);
+        assert_eq!((&peer).read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn refused_gpu_listener_skips_new_sockets_then_recovers() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        // A bound but not yet listening abstract socket gives a real ECONNREFUSED.
+        let path = std::ffi::CString::new(format!("@ikernel-gpu-test-{}", getpid())).unwrap();
+        // SAFETY: a fresh AF_UNIX socket and its bounded, process-local abstract name.
+        let listener = unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0);
+            let listener = OwnedFd::from_raw_fd(fd);
+            let mut addr: libc::sockaddr_un = core::mem::zeroed();
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (byte, &b) in addr.sun_path[1..].iter_mut().zip(&path.as_bytes()[1..]) {
+                *byte = b as c_char;
+            }
+            let len = core::mem::offset_of!(libc::sockaddr_un, sun_path) + path.as_bytes().len();
+            assert_eq!(libc::bind(fd, (&raw const addr).cast(), len as libc::socklen_t), 0);
+            listener
+        };
+        let retry_at = AtomicU64::new(0);
+        let attempt = || dial_socket(&path);
+        assert_eq!(dial_if_ready(&retry_at, || 10, attempt), Some(Err(libc::ECONNREFUSED)));
+        // SAFETY: listener owns a bound socket. No accept is needed for two connections.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 2) }, 0);
+        let deadline = 10 + kRefusedRetryMs;
+        assert_eq!(dial_if_ready(&retry_at, || deadline - 1, || panic!("early dial")), None);
+        close_fd(dial_if_ready(&retry_at, || deadline, attempt).unwrap().unwrap());
+        close_fd(dial_if_ready(&retry_at, || panic!("healthy dial read the clock"), attempt).unwrap().unwrap());
+    }
+
+    #[test]
+    fn refused_gpu_retry_is_shared_and_survives_a_late_completion() {
+        let retry_at = AtomicU64::new(0);
+        let refused = || Err(libc::ECONNREFUSED);
+        // Two dials already in flight fail together. Only the first refusal sets the deadline.
+        let late = dial_if_ready(
+            &retry_at,
+            || 20,
+            || {
+                assert_eq!(dial_if_ready(&retry_at, || 10, refused), Some(Err(libc::ECONNREFUSED)));
+                refused()
+            },
+        );
+        assert_eq!(late, None);
+        let due = 10 + kRefusedRetryMs;
+        let result = dial_if_ready(
+            &retry_at,
+            || due,
+            || {
+                assert_eq!(dial_if_ready(&retry_at, || due, || panic!("second retry")), None);
+                // The retrying process may stall or exit. Its reservation must expire.
+                assert_eq!(dial_if_ready(&retry_at, || due + kRefusedRetryMs, refused), Some(Err(libc::ECONNREFUSED)));
+                Ok(42)
+            },
+        );
+        assert_eq!(result, Some(Ok(42)));
+        assert_eq!(retry_at.load(Ordering::Relaxed), due + 2 * kRefusedRetryMs);
+    }
+
+    #[test]
+    fn local_gpu_socket_errors_never_block_other_clients() {
+        let retry_at = AtomicU64::new(0);
+        let local_error = || Err(libc::EMFILE);
+        assert_eq!(dial_if_ready(&retry_at, || panic!("clock"), local_error), Some(Err(libc::EMFILE)));
+        assert_eq!(retry_at.load(Ordering::Relaxed), 0);
+        retry_at.store(100, Ordering::Relaxed);
+        assert_eq!(dial_if_ready(&retry_at, || 100, local_error), Some(Err(libc::EMFILE)));
+        assert_eq!(retry_at.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn corevideo_seed_uses_real_alignment_and_preserves_existing_preferences() {
@@ -1895,6 +2157,71 @@ mod tests {
         assert_eq!(row_alignment_of(&make(2, 256, sz), sz as u32), 64);
         assert_eq!(row_alignment_of(&make(3, 256, sz - 1), (sz - 1) as u32), 64);
         assert_eq!(row_alignment_of(&make(3, 256, sz - 1), sz as u32), 64);
+    }
+
+    #[test]
+    fn fork_drops_both_borrowed_and_idle_plain_connections_only_in_child() {
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b) = UnixStream::pair().unwrap();
+        let (idle, borrowed) = (a.into_raw_fd(), b.into_raw_fd());
+        let pool = before_fork();
+        g!(g_plain_all).extend([idle, borrowed]);
+        g!(g_plain).push(idle);
+        // SAFETY: child only drops inherited descriptors and exits via _exit.
+        unsafe {
+            let pid = libc::fork();
+            after_fork(pool, pid == 0);
+            if pid == 0 {
+                let closed = libc::fcntl(idle, libc::F_GETFD) == -1 && libc::fcntl(borrowed, libc::F_GETFD) == -1;
+                libc::_exit(i32::from(!closed));
+            }
+            assert!(pid > 0);
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+            assert_eq!(take_plain_fd(), idle);
+            assert!(libc::fcntl(idle, libc::F_GETFD) >= 0 && libc::fcntl(borrowed, libc::F_GETFD) >= 0);
+        }
+        give_plain_fd(idle, false);
+        give_plain_fd(borrowed, false);
+        let _pool = before_fork();
+        assert!(g!(g_plain_all).is_empty());
+    }
+
+    #[test]
+    fn large_replies_reuse_the_allocation_but_still_bound_each_packet() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let mut pair = [-1; 2];
+        // SAFETY: each socket is owned exactly once. The reply is an initialized
+        // header plus payload, sent as a single packet on the other socket.
+        let (a, b) = unsafe {
+            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, pair.as_mut_ptr()), 0);
+            (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1]))
+        };
+        let mut storage: *const u8 = core::ptr::null();
+        for (len, cap) in [(8192usize, 8192u64), (5000, 5000), (5001, 5000)] {
+            let mut packet = vec![0x55u8; size_of::<gpulink::Reply>() + len];
+            let mut rp = gpulink::Reply { struct_out_size: len as _, ..Default::default() };
+            unsafe {
+                packet.as_mut_ptr().cast::<gpulink::Reply>().write_unaligned(rp);
+                assert_eq!(libc::send(b.as_raw_fd(), packet.as_ptr().cast(), packet.len(), 0), packet.len() as isize);
+            }
+            let rq = gpulink::Request { op: gpulink::kMethod, struct_out_max: cap, ..Default::default() };
+            let mut bytes = Vec::new();
+            let ok = exchange(a.as_raw_fd(), &rq, core::ptr::null(), &mut rp, &mut bytes, None);
+            assert_eq!(ok, len <= cap as usize);
+            if ok {
+                assert_eq!(bytes, vec![0x55; len]);
+            }
+            let buf = LARGE_REPLY.take();
+            if storage.is_null() {
+                storage = buf.as_ptr();
+            }
+            assert_eq!(storage, buf.as_ptr());
+            LARGE_REPLY.set(buf);
+        }
     }
 
     #[test]

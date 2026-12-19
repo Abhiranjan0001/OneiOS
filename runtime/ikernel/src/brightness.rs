@@ -16,7 +16,7 @@
 use core::ffi::{c_char, c_int, c_uint, CStr};
 use core::mem::{offset_of, size_of};
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::global::{cbuf, copy_cstr, Global};
 use crate::lock::{Hold, Lock};
@@ -126,6 +126,57 @@ enum AotSource {
     PowerSaving,
 }
 
+// Shared across processes. Backboardd updates this under the brightness lock.
+// A poster producer must never hold that lock while waiting for display wake.
+#[repr(C)]
+struct PanelPower {
+    mode: AtomicU32,
+    idle_since_ms: AtomicU64,
+}
+
+impl PanelPower {
+    const fn new() -> Self {
+        Self { mode: AtomicU32::new(DISPLAY_POWER_ON as u32), idle_since_ms: AtomicU64::new(0) }
+    }
+
+    fn get(&self) -> u8 {
+        self.mode.load(Ordering::Acquire) as u8
+    }
+
+    fn set(&self, mode: u8) {
+        let old = self.get();
+        if old == mode {
+            return;
+        }
+        if old == DISPLAY_POWER_ON {
+            self.idle_since_ms.store(monotonic_ms(), Ordering::Relaxed);
+        }
+        self.mode.store(mode as u32, Ordering::Release);
+        if mode == DISPLAY_POWER_ON {
+            shm::futex_wake_all(&self.mode);
+        }
+    }
+
+    fn poster_wait_mode(&self, now_ms: u64) -> Option<u32> {
+        let mode = self.get();
+        // Leave the transition animation and initial AOD snapshot alone.
+        (mode != DISPLAY_POWER_ON && now_ms.saturating_sub(self.idle_since_ms.load(Ordering::Relaxed)) >= 1000)
+            .then_some(mode as u32)
+    }
+}
+
+/// One bounded wait after a wallpaper producer has handed work to the GPU.
+/// FUTEX_WAIT compares the mode, so even a wake racing the syscall is observed.
+pub fn pace_idle_poster() {
+    // SAFETY: shared state is initialized before fork, and these fields are atomic.
+    let power = unsafe { &(*shared_ptr()).power_mode };
+    if power.get() != DISPLAY_POWER_ON {
+        if let Some(mode) = power.poster_wait_mode(monotonic_ms()) {
+            shm::wait(&power.mode, mode, 100_000_000, None);
+        }
+    }
+}
+
 #[repr(C)]
 struct Shared {
     lock: shm::Lock,
@@ -133,7 +184,7 @@ struct Shared {
     has_panel: bool,
     has_als: bool,
     display_on: bool,
-    power_mode: u8,
+    power_mode: PanelPower,
     aot: Option<AotSource>,
     level_u16: u16,
     linear: bool,
@@ -169,7 +220,7 @@ impl Shared {
             has_panel: true,
             has_als: true,
             display_on: true,
-            power_mode: DISPLAY_POWER_ON,
+            power_mode: PanelPower::new(),
             aot: None,
             level_u16: init_level,
             linear: false,
@@ -209,7 +260,7 @@ impl Shared {
             als_clear: self.als_clear,
             als_ir: self.als_ir,
             display_on: self.display_on,
-            power_mode: self.power_mode,
+            power_mode: self.power_mode.get(),
             aot_enabled: self.aot.is_some(),
             has_panel: self.has_panel,
             has_als: self.has_als,
@@ -823,9 +874,9 @@ pub fn ensure_synced() {
         (*sh).has_als = st.has_als;
         (*sh).display_on = st.display_on;
         if !st.display_on {
-            (*sh).power_mode = DISPLAY_POWER_OFF;
-        } else if (*sh).power_mode == DISPLAY_POWER_OFF {
-            (*sh).power_mode = DISPLAY_POWER_ON;
+            (*sh).power_mode.set(DISPLAY_POWER_OFF);
+        } else if (*sh).power_mode.get() == DISPLAY_POWER_OFF {
+            (*sh).power_mode.set(DISPLAY_POWER_ON);
         }
         (*sh).max_nits = max_nits;
         (*sh).min_millinits = st.min_millinits.max(((u64::from(min_nits16) * 1_000) >> 16) as u32);
@@ -1694,10 +1745,10 @@ fn on_aot_enabled(enabled: bool, source: AotSource) {
         (*sh).aot = enabled.then_some(source);
         let next_mode = if enabled { DISPLAY_POWER_AOD } else { DISPLAY_POWER_ON };
         // While off, only arm the next wake. A change of source alone needs no power frame.
-        if !(*sh).display_on || (*sh).power_mode == next_mode {
+        if !(*sh).display_on || (*sh).power_mode.get() == next_mode {
             None
         } else {
-            (*sh).power_mode = next_mode;
+            (*sh).power_mode.set(next_mode);
             (*sh).sent_valid = false;
             Some(next_mode)
         }
@@ -1735,7 +1786,7 @@ pub fn on_display_power_mode(mode: u8) {
             DISPLAY_POWER_ON if (*sh).aot.is_some() => DISPLAY_POWER_AOD,
             _ => req_mode,
         };
-        (*sh).power_mode = eff;
+        (*sh).power_mode.set(eff);
         (*sh).display_on = eff != DISPLAY_POWER_OFF;
         (*sh).sent_valid = false;
         eff
@@ -1942,6 +1993,25 @@ mod tests {
 
     /// Serializes tests that touch the global brightness state.
     static TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn poster_idle_grace_and_wake_cover_both_low_power_modes() {
+        let power = PanelPower::new();
+        assert_eq!(power.poster_wait_mode(u64::MAX), None);
+        power.set(DISPLAY_POWER_AOD);
+        let start = power.idle_since_ms.load(Ordering::Relaxed);
+        assert_eq!(power.poster_wait_mode(start + 999), None);
+        assert_eq!(power.poster_wait_mode(start + 1000), Some(DISPLAY_POWER_AOD as u32));
+        power.set(DISPLAY_POWER_OFF);
+        let expect = power.poster_wait_mode(start + 1000).unwrap();
+        assert_eq!(expect, DISPLAY_POWER_OFF as u32);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| shm::wait(&power.mode, expect, 1_000_000_000, None));
+            power.set(DISPLAY_POWER_ON);
+            assert!(waiter.join().unwrap());
+        });
+        assert_eq!(power.poster_wait_mode(u64::MAX), None);
+    }
 
     #[test]
     fn fixed_float_nits_and_curve_conversions_match_hosted_oneios() {

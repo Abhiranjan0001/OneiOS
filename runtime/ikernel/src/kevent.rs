@@ -111,7 +111,8 @@ struct Knote {
     wl_woken: bool,   // workloop sync waiter: SYNC_WAKE arrived
     p_execs: u32,     // EVFILT_PROC: the target's counters when last seen
     p_forks: u32,
-    p_pending: u32,     // EVFILT_PROC: NOTE_* bits not yet delivered
+    p_pending: u32, // EVFILT_PROC: NOTE_* bits not yet delivered
+    pressure_seen: u32,
     p_status: i32,      // its exit status
     busy: bool,         // being produced (g_lock may be dropped meanwhile)
     dying: bool,        // being dropped (g_lock may be dropped meanwhile)
@@ -141,6 +142,7 @@ impl Knote {
         p_execs: 0,
         p_forks: 0,
         p_pending: 0,
+        pressure_seen: proc::PRESSURE_NORMAL,
         p_status: 0,
         busy: false,
         dying: false,
@@ -156,9 +158,10 @@ impl Knote {
 struct Kq {
     used: bool,
     workq: bool,
-    fd: c_int, // the eventfd that stands for this kqueue in the fd table
+    fd: c_int,        // the eventfd that stands for this kqueue in the fd table
+    active_refs: u32, // calls that can still refer to this slot after dropping g_lock
     seq: AtomicU32,
-    waiters: AtomicU32,
+    waiters: u32,
     knote_head: u16, // 1-based head of knotes attached to this Kq (0 = empty)
     wl_id: u64,      // workloops: the dynamic kqueue id (libdispatch's wlh)
     servicing: bool, // a workloop thread owns it
@@ -167,7 +170,8 @@ struct Kq {
     wl_qos: i32,
     owner: u32, // NOTE_WL_DISCOVER_OWNER: the thread holding the queue (no servicer
     // is started for the thread request while another thread owns it)
-    held: bool, // made by kqueue_workloop_ctl and not destroyed yet
+    owner_addr: u64, // dq_state that supplied this owner, zero for an explicit owner
+    held: bool,      // made by kqueue_workloop_ctl and not destroyed yet
 }
 
 impl Kq {
@@ -175,8 +179,9 @@ impl Kq {
         used: false,
         workq: false,
         fd: 0,
+        active_refs: 0,
         seq: AtomicU32::new(0),
-        waiters: AtomicU32::new(0),
+        waiters: 0,
         knote_head: 0,
         wl_id: 0,
         servicing: false,
@@ -184,8 +189,28 @@ impl Kq {
         requested: false,
         wl_qos: 0,
         owner: 0,
+        owner_addr: 0,
         held: false,
     };
+
+    fn clear_owner(&mut self) {
+        self.owner = 0;
+        self.owner_addr = 0;
+    }
+
+    fn discover_owner(&mut self, addr: u64, state: u64) {
+        let name = (state as u32) & !3; // low two bits are libdispatch flags
+        if name == 0 {
+            if addr != 0 && self.owner_addr == addr {
+                self.clear_owner();
+            }
+        } else if self.servicing && self.servicer == (name | 3) {
+            self.clear_owner(); // a servicer is never also the owner
+        } else {
+            self.owner = name | 3;
+            self.owner_addr = addr;
+        }
+    }
 }
 
 const kMaxKnotes: usize = 16384;
@@ -199,7 +224,7 @@ const NOTE_WL_DISCOVER_OWNER: u32 = 0x80;
 const NOTE_WL_IGNORE_ESTALE: u32 = 0x100;
 const NOTE_WL_DISCOVER_INTERMEDIATE: u32 = 0x200;
 
-const kSockBits: usize = 1024;
+const kSockBits: usize = 65536;
 
 // A sparse set of unconnected streams. A dup shares the socket's serial even
 // after the original descriptor is closed, including above kSockBits.
@@ -213,6 +238,13 @@ struct WaitingSocket {
 
 /// The C++'s file-scope tables, all guarded by g_lock.
 struct State {
+    // Only timers with a pending deadline, including disabled timers that accumulate expirations.
+    timers: [u64; kMaxKnotes.div_ceil(64)],
+    // Published under g_lock by the timer thread. A cancelled deadline
+    // still guarantees a rescan at that time.
+    timer_next: u64,
+    timer_wake_ns: Option<u64>, // host monotonic bound, independent of the guest counter
+    wl_watch_armed: bool,
     wl_waiters: [u32; kMaxKnotes],
     knotes: [Knote; kMaxKnotes],
     /// One past the highest knote slot this process has used (slots are handed out lowest
@@ -221,6 +253,7 @@ struct State {
     knote_end: c_int,
     free_knote_hint: c_int,
     kqs: [Kq; kMaxKqs],
+    queue_fds: Vec<(c_int, c_int)>, // (descriptor, queue), including all dup aliases
     kq_end: c_int,
     /// Open-addressed map from workloop id (wl_id != 0) to kq index + 1 (0 = empty, -1 = tombstone).
     wl_hash: [i32; kWlHash],
@@ -244,11 +277,16 @@ struct State {
 }
 
 static g_state: Global<State> = Global::new(State {
+    timers: [0; kMaxKnotes.div_ceil(64)],
+    timer_next: u64::MAX,
+    timer_wake_ns: None,
+    wl_watch_armed: false,
     wl_waiters: [0; kMaxKnotes],
     knotes: [Knote::ZERO; kMaxKnotes],
     knote_end: 0,
     free_knote_hint: 0,
     kqs: [Kq::ZERO; kMaxKqs],
+    queue_fds: Vec::new(),
     kq_end: 0,
     wl_hash: [0; kWlHash],
     wl_tombstones: 0,
@@ -276,6 +314,8 @@ static g_wl_seq: [AtomicU32; kMaxKnotes] = [const { AtomicU32::new(0) }; kMaxKno
 static g_lock: Lock = Lock::new();
 static g_timer_seq: AtomicU32 = AtomicU32::new(0);
 static g_busy_seq: AtomicU32 = AtomicU32::new(0);
+// Sticky across exec. A forked child has a different guest pid, so it starts parked.
+static g_proc_watch_pid: AtomicU32 = AtomicU32::new(0);
 
 /// The tables. Callers hold g_lock (or run before other threads, after fork).
 #[inline]
@@ -464,6 +504,13 @@ fn ns_to_abs(ns: u64) -> u64 {
     (u128::from(ns) * u128::from(commpage::kTimebaseDenom) / u128::from(commpage::kTimebaseNumer)) as u64
 }
 
+fn arm_wl_watchdog() {
+    if !st().wl_watch_armed {
+        st().wl_watch_armed = true;
+        kick_timers();
+    }
+}
+
 /// Called with g_lock held when a knote's condition becomes true.
 fn activate(i: c_int) {
     let k = kn(i);
@@ -479,6 +526,7 @@ fn activate(i: c_int) {
     let qos = k.kev.qos;
     let q = kqp(kqi);
     if q.wl_id != 0 {
+        arm_wl_watchdog();
         if !q.servicing && !q.requested && q.owner == 0 {
             q.requested = true;
             threads::workloop_request(q.wl_id, q.wl_qos);
@@ -496,7 +544,7 @@ fn signal_kq(kq: c_int) {
         return; // activate() asks for the right kind of workqueue thread
     }
     q.seq.fetch_add(1, Ordering::Release);
-    if q.waiters.load(Ordering::Relaxed) > 0 {
+    if q.waiters > 0 {
         queue_wake(&q.seq, true);
     }
     let one: u64 = 1;
@@ -605,9 +653,23 @@ fn socket_watch_ready(fd: c_int) -> bool {
     if fd < 0 || waiting_socket(fd) != 0 {
         return false;
     }
-    // Accepted and inherited sockets may already have a peer without a local connect.
-    // SAFETY: getpeername writes at most len bytes into ss.
+    // TCP_INFO also sees SYN_SENT on inherited or duplicated streams before
+    // getpeername succeeds. Its first byte is the Linux TCP state.
+    // SAFETY: both queries receive a length bounded by the destination object.
     unsafe {
+        let mut state: u8 = 0;
+        let mut size: libc::socklen_t = 1;
+        if libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_INFO, (&raw mut state).cast(), &mut size) == 0 && size == 1
+        {
+            const TCP_CLOSE: u8 = 7;
+            const TCP_LISTEN: u8 = 10;
+            if matches!(state, TCP_CLOSE | TCP_LISTEN) {
+                return false;
+            }
+            set_sock_connecting(fd, true);
+            return true;
+        }
+        // Non-TCP descriptors, including Unix stream socketpairs.
         let mut ss: libc::sockaddr_storage = core::mem::zeroed();
         let mut len = core::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         libc::getpeername(fd, (&mut ss as *mut libc::sockaddr_storage).cast(), &mut len) == 0
@@ -849,6 +911,9 @@ fn detach_knote(i: c_int) {
     k.kq_prev = 0;
     k.kq_next = 0;
     k.used = false;
+    if k.kev.filter == EVFILT_TIMER {
+        disarm_timer(i);
+    }
     if i < st().free_knote_hint {
         st().free_knote_hint = i;
     }
@@ -875,11 +940,47 @@ fn wl_lock_owner(kq: c_int) -> u32 {
     0
 }
 
+/// A sync drain can finish after DISCOVER_OWNER without another poke.
+/// Recheck only a pending thread request for the same queue state word.
+/// A child queue, unreadable word or another holder cannot release it.
+fn wl_unowned(kq: c_int) -> bool {
+    let q = kqp(kq);
+    if q.owner == 0 {
+        return wl_lock_owner(kq) == 0;
+    }
+    if q.owner_addr == 0 {
+        return false;
+    }
+    let mut cur = q.knote_head;
+    while cur != 0 {
+        let k = kn(cur as c_int - 1);
+        cur = k.kq_next;
+        if !k.enabled
+            || !k.active
+            || k.busy
+            || k.kev.filter != EVFILT_WORKLOOP
+            || k.kev.fflags & NOTE_WL_THREAD_REQUEST == 0
+            || k.kev.ext[1] != q.owner_addr
+        {
+            continue;
+        }
+        let mut state = 0u64;
+        if crate::bsd_sysctl::copy_in((&raw mut state).cast(), q.owner_addr, 8)
+            && (state as u32) & !3 == 0
+            && !wl_state_stale(&k.kev, state)
+        {
+            q.clear_owner();
+            return true;
+        }
+        return false;
+    }
+    false
+}
+
 /// Watchdog for lost workloop wakeups: a workloop with deliverable events, no thread asked
 /// for and no servicer, for two passes in a row, gets a thread (and its state is logged:
 /// each such case is a kernel bug to find).
-fn wl_watchdog() {
-    kev_hold!();
+fn wl_watchdog_locked() -> bool {
     let s = st();
     // The first deliverable knote of each kqueue, in one pass over the knotes.
     for q in 0..s.kq_end as usize {
@@ -891,6 +992,7 @@ fn wl_watchdog() {
             s.wl_ready[n.kq as usize] = i as i32;
         }
     }
+    let mut active = false;
     for q in 0..s.kq_end {
         let qi = q as usize;
         let k = kqp(q);
@@ -898,7 +1000,8 @@ fn wl_watchdog() {
             s.wl_stall[qi] = 0;
             continue;
         }
-        let stalled = s.wl_ready[qi] >= 0 && !k.requested && !k.servicing && k.owner == 0 && wl_lock_owner(q) == 0;
+        active |= s.wl_ready[qi] >= 0 || k.requested || k.servicing || k.owner != 0;
+        let stalled = s.wl_ready[qi] >= 0 && !k.requested && !k.servicing && wl_unowned(q);
         if !stalled {
             s.wl_stall[qi] = 0;
             continue;
@@ -921,60 +1024,144 @@ fn wl_watchdog() {
         k.requested = true;
         threads::workloop_request(k.wl_id, k.wl_qos);
     }
+    active
+}
+
+fn disarm_timer(i: c_int) {
+    st().timers[i as usize / 64] &= !(1 << (i % 64));
+}
+
+// Snapshot one word at a time under g_lock. Expiring a one-shot clears its
+// bit without disturbing other pending timers or changing their slot order.
+fn expire_armed(now: u64) -> u64 {
+    let mut next = u64::MAX;
+    for word in 0..(st().knote_end as usize).div_ceil(64) {
+        let mut bits = st().timers[word];
+        let base = (word * 64) as c_int;
+        if bits == u64::MAX {
+            next = next.min(expire_timers(now, base..base + 64));
+        } else if bits != 0 {
+            let slots = std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let bit = bits.trailing_zeros();
+                bits &= bits - 1;
+                Some(base + bit as c_int)
+            });
+            next = next.min(expire_timers(now, slots));
+        }
+    }
+    next
+}
+
+fn expire_timers(now: u64, timers: impl Iterator<Item = c_int>) -> u64 {
+    let mut next = u64::MAX;
+    for i in timers {
+        let k = kn(i);
+        debug_assert!(k.used && k.kev.filter == EVFILT_TIMER && k.deadline != 0);
+        if k.deadline <= now {
+            if k.interval != 0 {
+                let missed = (now - k.deadline) / k.interval + 1;
+                k.fired = k.fired.saturating_add(i64::try_from(missed).unwrap_or(i64::MAX));
+                k.deadline = k.deadline.saturating_add(missed.saturating_mul(k.interval));
+            } else {
+                k.fired += 1;
+                k.deadline = 0;
+                disarm_timer(i);
+            }
+            activate(i);
+        }
+        let k = kn(i);
+        if k.deadline != 0 && k.deadline < next {
+            next = k.deadline;
+        }
+    }
+
+    next
+}
+
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a writable timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+fn wake_bound(now: u64, next: u64, mono_ns: u64) -> u64 {
+    let delay = commpage::tick_time(next.saturating_sub(now), true);
+    mono_ns.saturating_add((delay.tv_sec as u64).saturating_mul(1_000_000_000)).saturating_add(delay.tv_nsec as u64)
+}
+
+#[derive(Default)]
+struct TimerSchedule {
+    watchdog: Option<u64>,
+    network: Option<u64>,
+}
+
+impl TimerSchedule {
+    // Called with g_lock held. No timer, workloop or NECP descriptor means
+    // an indefinite futex wait. A new source wakes the thread via g_timer_seq.
+    fn scan(&mut self, now: u64, necp: bool) -> (u64, bool) {
+        const SEC: u64 = commpage::kFrequency;
+        let mut next = expire_armed(now);
+        // A host relative futex wait can lag the guest counter after suspend.
+        // Bound rechecks only when there is a pending guest timer.
+        if next != u64::MAX {
+            next = next.min(now.saturating_add(SEC));
+        }
+        if st().wl_watch_armed {
+            let due = self.watchdog.get_or_insert_with(|| now.saturating_add(SEC));
+            if now >= *due {
+                st().wl_watch_armed = wl_watchdog_locked();
+                *due = now.saturating_add(SEC);
+            }
+            if st().wl_watch_armed {
+                next = next.min(*due);
+            } else {
+                self.watchdog = None;
+            }
+        }
+        let mut route_due = false;
+        if necp {
+            let due = self.network.get_or_insert_with(|| now.saturating_add(3 * SEC));
+            if now >= *due {
+                route_due = true;
+                *due = now.saturating_add(3 * SEC);
+            }
+            next = next.min(*due);
+        } else {
+            self.network = None;
+        }
+        st().timer_next = next;
+        st().timer_wake_ns = (next != u64::MAX).then(|| wake_bound(now, next, monotonic_ns()));
+        (next, route_due)
+    }
 }
 
 extern "C" fn timer_main(_: *mut c_void) -> *mut c_void {
-    let mut watchdog_at: u64 = 0;
-    let mut network_at: u64 = 0;
+    let mut schedule = TimerSchedule::default();
     loop {
-        let seq = g_timer_seq.load(Ordering::SeqCst);
-        let mut next = u64::MAX;
-        {
+        // Read the sequence before checking NECP: the first open signals
+        // without g_lock and can race us all the way up to FUTEX_WAIT.
+        let seq = g_timer_seq.load(Ordering::Acquire);
+        let (next, route_due) = {
             kev_hold!();
-            let now = commpage::absolute_time();
-            for i in 0..st().knote_end {
-                let k = kn(i);
-                if !k.used || k.kev.filter != EVFILT_TIMER || k.deadline == 0 {
-                    continue;
-                }
-                if k.deadline <= now {
-                    if k.interval != 0 {
-                        let missed = (now - k.deadline) / k.interval + 1;
-                        k.fired = k.fired.saturating_add(i64::try_from(missed).unwrap_or(i64::MAX));
-                        k.deadline = k.deadline.saturating_add(missed.saturating_mul(k.interval));
-                    } else {
-                        k.fired += 1;
-                        k.deadline = 0;
-                    }
-                    activate(i);
-                }
-                let k = kn(i);
-                if k.deadline != 0 && k.deadline < next {
-                    next = k.deadline;
-                }
-            }
-        }
-        // The watchdog runs once a second (this loop also turns whenever a timer is set).
-        {
-            let now = commpage::absolute_time();
-            let sec = ns_to_abs(1000000000);
-            if now >= network_at {
-                bsd_net::necp_route_tick();
-                network_at = now + 3 * sec;
-            }
-            if now >= watchdog_at {
-                wl_watchdog();
-                watchdog_at = commpage::absolute_time() + sec;
-            }
-            if next == u64::MAX || next > watchdog_at {
-                next = watchdog_at;
-            }
+            schedule.scan(commpage::absolute_time(), bsd_net::necp_opened())
+        };
+        if route_due {
+            // NECP may call watch_network with its lock held.
+            bsd_net::necp_route_tick();
+            continue;
         }
         let ts;
         let mut tp: *const libc::timespec = ptr::null();
         if next != u64::MAX {
             let now = commpage::absolute_time();
-            ts = commpage::tick_time(next.saturating_sub(now), true);
+            if next <= now {
+                continue;
+            }
+            ts = commpage::tick_time(next - now, true);
             tp = &ts;
         }
         futex_call(g_timer_seq.as_ptr().cast(), FUTEX_WAIT_PRIVATE, seq as c_int, tp);
@@ -1019,8 +1206,37 @@ fn proc_check(i: c_int) {
     activate(i);
 }
 
+// Only the latest pressure state is actionable. In particular, cancel a queued
+// warning if memory has already recovered while the watch was disabled.
+fn pressure_changed(k: &mut Knote, note: u32) -> bool {
+    if k.pressure_seen == note {
+        return false;
+    }
+    k.pressure_seen = note;
+    k.active = k.kev.fflags & note != 0;
+    k.active
+}
+
+/// Wake a leaf's private watcher for its first child, process watch or pressure subscription.
+pub fn watch_processes() {
+    let pid = proc::self_pid() as u32;
+    if pid > 1 && g_proc_watch_pid.swap(pid, Ordering::Release) != pid {
+        queue_wake(&g_proc_watch_pid, true);
+    }
+}
+
 extern "C" fn proc_main(_: *mut c_void) -> *mut c_void {
     let w = proc::events_word();
+    let pid = proc::self_pid() as u32;
+    if pid > 1 {
+        loop {
+            let seen = g_proc_watch_pid.load(Ordering::Acquire);
+            if seen == pid {
+                break;
+            }
+            futex_call(g_proc_watch_pid.as_ptr().cast(), FUTEX_WAIT_PRIVATE, seen as c_int, ptr::null());
+        }
+    }
     loop {
         let seq = w.load(Ordering::SeqCst);
         // Children that were killed: looked for whenever something happens to a process and,
@@ -1028,13 +1244,17 @@ extern "C" fn proc_main(_: *mut c_void) -> *mut c_void {
         let children = proc::poll_children();
         {
             kev_hold!();
+            let pressure = proc::pressure_note();
             for i in 0..st().knote_end {
                 if kn(i).used && kn(i).kev.filter == EVFILT_PROC {
                     proc_check(i);
+                } else if kn(i).used && kn(i).kev.filter == EVFILT_MEMORYSTATUS && pressure_changed(kn(i), pressure) {
+                    activate(i);
                 }
             }
         }
-        shm::wait(w, seq, if children { 1000000000 } else { -1 }, None);
+        // PID 1 samples pressure even before the first child is published.
+        shm::wait(w, seq, if pid == 1 || children { 1000000000 } else { -1 }, None);
     }
 }
 
@@ -1054,6 +1274,11 @@ fn start_threads() {
 fn kick_timers() {
     g_timer_seq.fetch_add(1, Ordering::Release);
     queue_wake(&g_timer_seq, false);
+}
+
+/// NECP's first open can happen while the timer thread is parked indefinitely.
+pub fn wake_timers() {
+    kick_timers();
 }
 
 fn epoll_arm(i: c_int) {
@@ -1121,7 +1346,23 @@ fn timer_set(i: c_int, params: (u64, u64)) {
     }
     k.fired = 0;
     k.active = false;
-    kick_timers();
+    st().timers[i as usize / 64] |= 1 << (i % 64);
+    let earlier = params.0 < st().timer_next
+        || st().timer_wake_ns.is_some_and(|bound| {
+            // Suspend can advance the counter while CLOCK_MONOTONIC is paused.
+            let now = commpage::absolute_time();
+            let mono = monotonic_ns();
+            st().timer_next <= now
+                || bound <= mono
+                || wake_bound(now, params.0.min(now.saturating_add(commpage::kFrequency)), mono) < bound
+        });
+    if earlier {
+        // A wake is queued, so further registrations need no second wake
+        // until the timer thread has taken its next snapshot under g_lock.
+        st().timer_next = 0;
+        st().timer_wake_ns = None;
+        kick_timers();
+    }
 }
 
 fn find(kq: c_int, ident: u64, filter: i16, udata: u64, udata_specific: bool) -> c_int {
@@ -1159,6 +1400,19 @@ fn drop_knote(i: c_int) {
         update_epoll(k.kev.ident as c_int);
     }
     detach_knote(i);
+}
+
+// Called with g_lock held. Registration and delivery may release the lock for IPC.
+// The last close can disarm a busy knote, but only its user can finish the drop.
+fn finish_busy(i: c_int) {
+    kn(i).busy = false;
+    if kn(i).used && kn(i).dying {
+        drop_knote(i);
+    }
+    if st().busy_waiters > 0 {
+        g_busy_seq.fetch_add(1, Ordering::Release);
+        queue_wake(&g_busy_seq, true);
+    }
 }
 
 /// Flight recorder: the last events delivered and changes applied in this process.
@@ -1277,15 +1531,16 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
             EVFILT_MACHPORT => {
                 let cookie = next_watch_token(i);
                 kn(i).watch_token = cookie;
+                kn(i).busy = true;
                 temp_unlock();
                 ipc::set_ready_hook(c.ident as u32, port_ready, cookie);
                 g_lock.lock();
-                if !mach_watch_is_live(i, cookie) {
-                    // A racing EV_DELETE may have cleared the watch before it was installed.
-                    temp_unlock();
-                    ipc::clear_ready_hook(c.ident as u32, cookie);
-                    g_lock.lock();
-                    return 0;
+                finish_busy(i);
+                if kqp(kq).fd == CLOSED_KQ {
+                    return d::EBADF_;
+                }
+                if mach_watch_is_live(i, cookie) && kn(i).enabled && kn(i).active {
+                    activate(i);
                 }
             }
             EVFILT_TIMER => timer_set(i, timer),
@@ -1319,6 +1574,12 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
                     activate(i);
                 }
             }
+            EVFILT_MEMORYSTATUS => {
+                watch_processes();
+                if pressure_changed(k, proc::pressure_note()) {
+                    activate(i);
+                }
+            }
             EVFILT_PROC => {
                 let mut execs = 0u32;
                 let mut forks = 0u32;
@@ -1331,6 +1592,7 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
                 k.p_execs = execs;
                 k.p_forks = forks;
                 k.p_status = status;
+                watch_processes();
                 if exited {
                     k.p_pending = NOTE_EXIT;
                     activate(i);
@@ -1362,7 +1624,17 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         }
         let k = kn(i);
         k.kev.udata = c.udata;
-        k.kev.flags = (k.kev.flags & EV_EOF) | c.flags;
+        // EVFILT_USER is edge or level triggered for the lifetime of the registration.
+        let keep = if c.filter == EVFILT_USER { EV_CLEAR } else { 0 };
+        k.kev.flags = (k.kev.flags & (EV_EOF | keep)) | (c.flags & !keep);
+        if c.filter == EVFILT_MEMORYSTATUS && k.kev.fflags != c.fflags {
+            let added = c.fflags & !k.kev.fflags;
+            k.kev.fflags = c.fflags;
+            k.active &= c.fflags & k.pressure_seen != 0;
+            if k.pressure_seen != proc::PRESSURE_NORMAL && added & k.pressure_seen != 0 {
+                activate(i);
+            }
+        }
         if c.filter == EVFILT_SOCK && k.kev.fflags != c.fflags {
             // Re-enabling a watch does not replay a FIN. A newly subscribed level may
             // already be asserted even though there is no new epoll edge.
@@ -1388,6 +1660,9 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
             k.kev.fflags = c.fflags;
             k.kev.data = c.data;
             timer_set(i, timer);
+        } else if matches!(c.filter, EVFILT_READ | EVFILT_WRITE) && c.flags & EV_DISABLE == 0 && k.enabled && !k.active
+        {
+            epoll_arm(i);
         }
     }
     if c.filter == EVFILT_USER {
@@ -1412,7 +1687,11 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         k.enabled = true;
         if k.kev.filter == EVFILT_READ
             || k.kev.filter == EVFILT_WRITE
-            || (k.kev.filter == EVFILT_SOCK && !k.active && socket_watch_ready(k.kev.ident as c_int))
+            // An accepted peer may have reset while an EV_DISPATCH notification
+            // was outstanding. Rearm a known connection even without a live peer.
+            || (k.kev.filter == EVFILT_SOCK
+                && !k.active
+                && (k.sock_state & NOTE_CONNECTED != 0 || socket_watch_ready(k.kev.ident as c_int)))
         {
             epoll_arm(i);
         }
@@ -1443,12 +1722,64 @@ fn wl_stale(c: &Kev) -> bool {
     if addr == 0 {
         return false;
     }
-    let cur = read_u64(addr);
+    wl_state_stale(c, read_u64(addr))
+}
+
+fn wl_state_stale(c: &Kev, cur: u64) -> bool {
     let mask = c.ext[2]; // XNU: (value at addr & mask) != (expected & mask); 0 never stale
     (cur & mask) != (c.ext[3] & mask)
 }
 
-/// Produces the event for an active knote; false if it is no longer active.
+/// For EVFILT_READ or EVFILT_WRITE on a socket or a pipe: whether a zero-timeout
+/// poll still sees the descriptor ready (EOF and errors count as ready). Other
+/// descriptors (kqueues, files, devices) keep the activation as it is.
+fn ready_now(fd: c_int, filter: i16) -> bool {
+    if fd < 0 || kq_from_fd(fd) >= 0 {
+        return true;
+    }
+    // SAFETY: fstat writes one stat; poll gets one local pollfd and a zero timeout.
+    unsafe {
+        let mut sb: libc::stat = core::mem::zeroed();
+        if libc::fstat(fd, &mut sb) != 0 {
+            return true;
+        }
+        let kind = sb.st_mode & libc::S_IFMT;
+        if kind != libc::S_IFSOCK && kind != libc::S_IFIFO {
+            return true;
+        }
+        let want = if filter == EVFILT_READ { libc::POLLIN | libc::POLLRDHUP } else { libc::POLLOUT };
+        let mut pfd = libc::pollfd { fd, events: want, revents: 0 };
+        loop {
+            let r = libc::poll(&mut pfd, 1, 0);
+            if r >= 0 {
+                return r > 0 && pfd.revents & (want | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
+            }
+            if errno() != libc::EINTR {
+                return true;
+            }
+        }
+    }
+}
+
+// Linux includes bookkeeping in SO_SNDBUF. XNU reports the available payload
+// bytes, with at least one byte of space when the socket is reported writable.
+fn send_space(fd: c_int) -> c_int {
+    let mut buf: c_int = 0;
+    let mut queued: c_int = 0;
+    let mut len = size_of::<c_int>() as libc::socklen_t;
+    // SAFETY: both destinations are writable ints of the indicated size.
+    unsafe {
+        if libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw mut buf).cast(), &mut len) != 0 {
+            return 0;
+        }
+        if libc::ioctl(fd, libc::TIOCOUTQ, &raw mut queued) != 0 {
+            queued = 0;
+        }
+    }
+    (buf / 2).saturating_sub(queued).max(1)
+}
+
+/// Produces an event when the knote is still active.
 /// Called with g_lock held; may drop it to receive a message.
 fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64, stack_data: bool) -> bool {
     let k = kn(i);
@@ -1478,10 +1809,12 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
                 epoll_arm(i);
                 return false;
             }
-            let mut avail: c_int = 0;
+            let mut avail = if k.kev.filter == EVFILT_WRITE { send_space(fd) } else { 0 };
+            let mut counted = k.kev.filter == EVFILT_READ;
             // SAFETY: FIONREAD writes an int; getsockopt writes at most len bytes.
             unsafe {
                 if k.kev.filter == EVFILT_READ && libc::ioctl(fd, libc::FIONREAD, &mut avail) != 0 {
+                    counted = false;
                     // A listening socket: the data is its queue's length in XNU, which Linux does not
                     // tell. One at least, or it would not be readable.
                     let mut listening: c_int = 0;
@@ -1501,21 +1834,19 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
                     };
                 }
             }
-            // A dispatch source can rearm while its previous callback is draining
-            // the last kernel event. Do not deliver stale readability as a second
-            // message. A new event between this check and rearm stays queued.
-            if k.kev.filter == EVFILT_READ
-                && k.kev.flags & EV_EOF == 0
-                && avail == 0
-                && crate::wifi::is_event_socket(fd)
-            {
-                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                // SAFETY: one local pollfd and a zero timeout. Preserve EOF/errors.
-                if unsafe { libc::poll(&mut pfd, 1, 0) } == 0 {
-                    k.active = false;
-                    epoll_arm(i);
-                    return false;
-                }
+            // The activation came from an earlier epoll wakeup. Another thread can
+            // drain the descriptor (or fill its send buffer) before this delivery,
+            // and a re-registration re-polls a shared one-shot watch. XNU's
+            // filt_soread and filt_sowrite look at the socket at delivery time, so
+            // do the same: a descriptor that is no longer ready is not reported.
+            // getaddrinfo's mdns module checks its shared mDNSResponder connection
+            // with a zero-timeout kevent and then blocks in read(): a stale
+            // EVFILT_READ there costs a 30 s DNS timeout per lookup.
+            // A new event between this check and the rearm stays queued.
+            if k.kev.flags & EV_EOF == 0 && !(counted && avail > 0) && !ready_now(fd, k.kev.filter) {
+                k.active = false;
+                epoll_arm(i);
+                return false;
             }
             out.data = avail as i64;
             k.active = false;
@@ -1610,6 +1941,11 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
             let k = kn(i);
             k.active = more || k.activations != seen;
         }
+        EVFILT_MEMORYSTATUS => {
+            k.active = false;
+            out.fflags = k.pressure_seen & k.kev.fflags;
+            return out.fflags != 0;
+        }
         EVFILT_PROC => {
             let notes = k.p_pending;
             k.p_pending = 0;
@@ -1675,62 +2011,129 @@ fn collect(
     stack_data: bool,
     manager: c_int,
 ) -> c_int {
-    let mut cands = [0 as c_int; 128];
-    let mut nc = 0usize;
-    let mut cur = kqp(kq).knote_head;
-    while cur != 0 && nc < 128 {
-        let i = cur as c_int - 1;
-        let k = kn(i);
-        cur = k.kq_next;
-        if !k.enabled || !k.active || k.busy {
-            continue;
-        }
-        if manager >= 0 && is_manager(k.kev.qos) != (manager == 1) {
-            continue;
-        }
-        cands[nc] = i;
-        nc += 1;
-    }
     let mut n: c_int = 0;
-    let mut ci = 0;
-    while ci < nc && n < max {
-        let i = cands[ci];
-        ci += 1;
-        let k = kn(i);
-        if !k.used || k.kq != kq || !k.enabled || !k.active || k.busy {
-            continue;
+    // Knotes already offered in this call. Only kept when a full batch delivered
+    // nothing to the caller's last slot: produce can now drop a whole batch of
+    // drained descriptors, and knotes past it must still be collected.
+    let mut seen: Vec<c_int> = Vec::new();
+    loop {
+        let mut cands = [0 as c_int; 128];
+        let mut nc = 0usize;
+        let mut cur = kqp(kq).knote_head;
+        while cur != 0 && nc < 128 {
+            let i = cur as c_int - 1;
+            let k = kn(i);
+            cur = k.kq_next;
+            if !k.enabled || !k.active || k.busy {
+                continue;
+            }
+            if manager >= 0 && is_manager(k.kev.qos) != (manager == 1) {
+                continue;
+            }
+            if !seen.is_empty() && seen.contains(&i) {
+                continue;
+            }
+            cands[nc] = i;
+            nc += 1;
         }
-        if manager >= 0 && is_manager(k.kev.qos) != (manager == 1) {
-            continue;
+        let mut ci = 0;
+        while ci < nc && n < max {
+            let i = cands[ci];
+            ci += 1;
+            let k = kn(i);
+            if !k.used || k.kq != kq || !k.enabled || !k.active || k.busy {
+                continue;
+            }
+            if manager >= 0 && is_manager(k.kev.qos) != (manager == 1) {
+                continue;
+            }
+            // Busy while produced: produce may drop g_lock (to receive a message), and the knote
+            // must not be delivered twice or deleted under it.
+            k.busy = true;
+            let got = produce(i, &mut out[n as usize], data_top.as_deref_mut(), data_bottom, stack_data);
+            if got {
+                kn(i).delivered = kn(i).delivered.wrapping_add(1);
+                record(b'E', kq, &out[n as usize], 0);
+                n += 1;
+            }
+            finish_busy(i);
         }
-        // Busy while produced: produce may drop g_lock (to receive a message), and the knote
-        // must not be delivered twice or deleted under it.
-        k.busy = true;
-        let got = produce(i, &mut out[n as usize], data_top.as_deref_mut(), data_bottom, stack_data);
-        kn(i).busy = false;
-        if st().busy_waiters > 0 {
-            g_busy_seq.fetch_add(1, Ordering::Release);
-            queue_wake(&g_busy_seq, true);
+        if nc < 128 || n >= max {
+            return n;
         }
-        if got {
-            kn(i).delivered = kn(i).delivered.wrapping_add(1);
-            record(b'E', kq, &out[n as usize], 0);
-            n += 1;
-        }
+        seen.extend_from_slice(&cands[..nc]);
     }
-    n
 }
 
 fn kq_from_fd(fd: c_int) -> c_int {
-    if fd < 0 {
-        return -1;
+    st().queue_fds.iter().find_map(|&(alias, q)| (alias == fd).then_some(q)).unwrap_or(-1)
+}
+
+pub fn is_kqueue(fd: c_int) -> bool {
+    kev_hold!();
+    kq_from_fd(fd) >= 0
+}
+
+// Workqueues and workloops use -1. A closed queue can be reused only after every
+// waiter and any registration/delivery that temporarily dropped g_lock are gone.
+const CLOSED_KQ: c_int = -2;
+
+fn put_queue(kq: c_int) {
+    let q = kqp(kq);
+    q.active_refs -= 1;
+    if q.fd == CLOSED_KQ && q.active_refs == 0 {
+        debug_assert_eq!(q.knote_head, 0);
+        debug_assert_eq!(q.waiters, 0);
+        q.used = false;
     }
-    for i in 0..st().kq_end {
-        if kqp(i).used && kqp(i).fd == fd {
-            return i;
+}
+
+fn retire_knote(i: c_int) {
+    if !kn(i).busy {
+        drop_knote(i);
+        return;
+    }
+    let k = kn(i);
+    k.enabled = false;
+    k.active = false;
+    k.dying = true;
+    if k.edge_fd >= 0 {
+        unwatch_edge(i);
+    }
+    if kn(i).in_epoll {
+        kn(i).in_epoll = false;
+        update_epoll(kn(i).kev.ident as c_int);
+    }
+}
+
+fn release_queue_fd(fd: c_int) {
+    let fds = &mut st().queue_fds;
+    let Some(index) = fds.iter().position(|&(alias, _)| alias == fd) else { return };
+    let (_, kq) = fds.swap_remove(index);
+    if kqp(kq).fd != fd {
+        return;
+    }
+    if let Some(&(other, _)) = st().queue_fds.iter().find(|&&(_, q)| q == kq) {
+        kqp(kq).fd = other;
+        return;
+    }
+    kqp(kq).fd = CLOSED_KQ;
+    kqp(kq).active_refs += 1;
+    // Stop collectors before dropping the lock for the first Mach unregister.
+    signal_kq(kq);
+    let mut cur = kqp(kq).knote_head;
+    while cur != 0 {
+        let i = cur as c_int - 1;
+        cur = kn(i).kq_next;
+        if !kn(i).dying {
+            let unlocks = !kn(i).busy && kn(i).kev.filter == EVFILT_MACHPORT;
+            retire_knote(i);
+            if unlocks {
+                cur = kqp(kq).knote_head;
+            }
         }
     }
-    -1
+    put_queue(kq);
 }
 
 fn workq_kq() -> c_int {
@@ -1743,7 +2146,7 @@ fn workq_kq() -> c_int {
                 q.workq = true;
                 q.fd = -1;
                 q.knote_head = 0;
-                q.waiters.store(0, Ordering::Relaxed);
+                q.waiters = 0;
                 s.workq_kq = i;
                 if i >= s.kq_end {
                     s.kq_end = i + 1;
@@ -1866,13 +2269,13 @@ fn find_workloop(id: u64, create: bool) -> c_int {
             q.workq = false;
             q.fd = -1;
             q.knote_head = 0;
-            q.waiters.store(0, Ordering::Relaxed);
+            q.waiters = 0;
             q.wl_id = id;
             q.servicing = false;
             q.servicer = 0;
             q.requested = false;
             q.wl_qos = 0;
-            q.owner = 0;
+            q.clear_owner();
             q.held = false;
             if i >= st().kq_end {
                 st().kq_end = i + 1;
@@ -1893,6 +2296,7 @@ fn request_if_pending(kq: c_int) {
         let k = kn(cur as c_int - 1);
         if k.enabled && k.active {
             q.requested = true;
+            arm_wl_watchdog();
             threads::workloop_request(q.wl_id, q.wl_qos);
             break;
         }
@@ -1933,7 +2337,10 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
             cur
         );
     }
-    let stale = wl_stale(c);
+    // Debounce and owner discovery must use the same snapshot. An unlock or
+    // handoff may race the change even with the kernel's own lock held.
+    let state = if c.ext[1] != 0 { read_u64(c.ext[1]) } else { 0 };
+    let stale = c.ext[1] != 0 && wl_state_stale(c, state);
     record(if stale { b'S' } else { b'W' }, kq, c, q.owner as c_int);
     if c.fflags & NOTE_WL_DISCOVER_INTERMEDIATE != 0 {
         // iOS 17+/27+ libdispatch emits fflags=0x388 (NOTE_WL_SYNC_WAKE | NOTE_WL_DISCOVER_OWNER |
@@ -1945,12 +2352,9 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
         return 0;
     }
     if !stale && (c.fflags & NOTE_WL_DISCOVER_OWNER) != 0 && c.ext[1] != 0 {
-        let cur = read_u64(c.ext[1]);
-        let name = (cur as u32) & !3u32;
-        if name != 0 {
-            let owner = name | 3; // the low two bits are libdispatch's flags
-                                  // XNU: if already tracked as servicer, don't also track as owner.
-            q.owner = if q.servicing && q.servicer == owner { 0 } else { owner };
+        q.discover_owner(c.ext[1], state);
+        if q.owner != 0 {
+            arm_wl_watchdog();
         }
     }
     if c.fflags & NOTE_WL_END_OWNERSHIP != 0 {
@@ -1958,7 +2362,8 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
         let th = current_thread();
         // SAFETY: th is this thread's block when not null.
         if !th.is_null() && q.owner == unsafe { (*th).thread_port().name } {
-            q.owner = 0;
+            q.clear_owner();
+            arm_wl_watchdog();
         }
     }
     if q.owner == 0 && !q.servicing && !q.requested && wl_lock_owner(kq) == 0 {
@@ -2160,6 +2565,9 @@ pub fn workloop_collect(
     let q = kqp(kq);
     q.servicing = n > 0;
     q.servicer = if n > 0 { thread } else { 0 };
+    if q.servicing {
+        arm_wl_watchdog();
+    }
     if n == 0 && !q.requested && q.owner == 0 && wl_lock_owner(kq) == 0 {
         // Work that arrived while it was being served gets a new thread.
         request_if_pending(kq);
@@ -2211,10 +2619,16 @@ pub fn socket_waiting(fd: c_int) {
 }
 
 pub fn socket_duplicated(from: c_int, to: c_int) {
-    if from == to {
+    if from < 0 || to < 0 || from == to {
         return;
     }
     kev_hold!();
+    // dup2 in a SETEXEC spawn can replace the target without an earlier fd_closed.
+    release_queue_fd(to);
+    let queue = kq_from_fd(from);
+    if queue >= 0 {
+        st().queue_fds.push((to, queue));
+    }
     forget_socket(to);
     // A nonblocking connect is already out of the waiting set before it has a peer.
     set_sock_connecting(to, connect_started(from));
@@ -2303,6 +2717,7 @@ pub fn socket_ready(fd: c_int) {
 
 pub fn socket_gone(fd: c_int) {
     kev_hold!();
+    release_queue_fd(fd);
     set_sock_connecting(fd, false);
     forget_socket(fd);
 }
@@ -2368,37 +2783,18 @@ pub fn fd_closed(fd: c_int) -> c_int {
             break;
         }
     }
-    // A later socket may reuse this kqueue's fd. Don't signal the socket or
-    // close it in a forked child. -1 is reserved for workloops and workqueues.
-    let queue = kq_from_fd(fd);
-    if queue >= 0 {
-        kqp(queue).fd = -2;
-    }
+    release_queue_fd(fd);
     set_sock_connecting(fd, false);
     forget_socket(fd);
     for i in 0..st().knote_end {
         let k = kn(i);
-        if queue >= 0 && k.used && k.kq == queue && k.edge_fd >= 0 {
-            drop_knote(i);
-            continue;
-        }
         if !k.used || k.dying || k.kev.ident != fd as u64 {
             continue;
         }
         if k.kev.filter != EVFILT_READ && k.kev.filter != EVFILT_WRITE && k.kev.filter != EVFILT_SOCK {
             continue;
         }
-        if k.busy {
-            k.enabled = false;
-            k.active = false;
-            k.dying = true;
-            if k.in_epoll {
-                k.in_epoll = false;
-                update_epoll(fd);
-            }
-        } else {
-            drop_knote(i);
-        }
+        retire_knote(i);
     }
     0
 }
@@ -2411,7 +2807,11 @@ pub fn reset_after_fork() {
     g_kev_wakes.with(|c| c.set(ptr::null_mut()));
     let s = st();
     s.busy_waiters = 0;
-    s.sock_connecting = [0; kSockBits / 64];
+    for bits in &mut s.sock_connecting {
+        if *bits != 0 {
+            *bits = 0;
+        }
+    }
     // Spawn file actions can replace inherited descriptors without fd_closed.
     s.nwaiting = 0;
     // Only what the parent used is written: the tables are megabytes, and a page that is
@@ -2428,28 +2828,33 @@ pub fn reset_after_fork() {
             s.wl_waiters[i] = 0;
         }
     }
+    s.timers[..(s.knote_end as usize).div_ceil(64)].fill(0);
+    s.timer_next = u64::MAX;
+    s.timer_wake_ns = None;
+    s.wl_watch_armed = false;
     s.knote_end = 0;
     s.free_knote_hint = 0;
+    for (fd, _) in s.queue_fds.drain(..) {
+        // SAFETY: these are the inherited eventfds, including duplicates.
+        unsafe { libc::close(fd) };
+    }
     for i in 0..s.kq_end as usize {
         let q = &mut s.kqs[i];
         if !q.used {
             continue;
         }
-        if q.fd >= 0 {
-            // SAFETY: the kqueue's own eventfd.
-            unsafe { libc::close(q.fd) };
-        }
+        q.active_refs = 0;
         q.used = false;
         q.workq = false;
         q.fd = -1;
         q.knote_head = 0;
-        q.waiters.store(0, Ordering::Relaxed);
+        q.waiters = 0;
         q.wl_id = 0;
         q.servicing = false;
         q.servicer = 0;
         q.requested = false;
         q.wl_qos = 0;
-        q.owner = 0;
+        q.clear_owner();
         q.held = false;
     }
     if s.kq_end > 0 {
@@ -2474,6 +2879,7 @@ pub fn reset_after_fork() {
 pub fn watch_network(fd: c_int) -> bool {
     kev_hold!();
     start_threads();
+    kick_timers();
     if fd < 0 {
         return true; // periodic checks only
     }
@@ -2499,7 +2905,8 @@ pub fn kqueue_create() -> Sys {
         q.workq = false;
         q.fd = fd;
         q.knote_head = 0;
-        q.waiters.store(0, Ordering::Relaxed);
+        q.waiters = 0;
+        st().queue_fds.push((fd, i));
         if i >= st().kq_end {
             st().kq_end = i + 1;
         }
@@ -2616,7 +3023,11 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
         if kq < 0 {
             return Sys::fail(d::EBADF_);
         }
+        kqp(kq).active_refs += 1;
         for i in 0..nchanges {
+            if kqp(kq).fd == CLOSED_KQ {
+                break;
+            }
             let ch = load(a[1] + i as u64 * stride(which) as u64, which);
             let err = apply(kq, &ch);
             if (err != 0 || (ch.flags & EV_RECEIPT) != 0) && out < nevents {
@@ -2629,9 +3040,11 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
                 ilog!(kMissing, "kevent change ident %llu filter %d: errno %d", ch.ident, ch.filter as c_int, err);
             }
         }
-    }
-    if out != 0 || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) != 0 || kqp(kq).workq {
-        return Sys::ok(out as u64);
+        let closed = kqp(kq).fd == CLOSED_KQ;
+        if closed || out != 0 || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) != 0 || kqp(kq).workq {
+            put_queue(kq);
+            return if closed && out == 0 { Sys::fail(d::EBADF_) } else { Sys::ok(out as u64) };
+        }
     }
 
     // Wait for events.
@@ -2645,9 +3058,9 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
         timeout_ns = ts[0].wrapping_mul(1000000000).wrapping_add(ts[1]);
     }
     let mut deadline = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: plain system call.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut deadline) };
     if timeout_ns > 0 {
+        // SAFETY: only timed waits need a monotonic deadline.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut deadline) };
         deadline.tv_sec += (timeout_ns / 1000000000) as libc::time_t;
         deadline.tv_nsec += (timeout_ns % 1000000000) as c_long;
         if deadline.tv_nsec >= 1000000000 {
@@ -2663,19 +3076,33 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
         data_top = a[5] + avail;
     }
     let mut evs = [Kev::ZERO; 64];
+    let mut waiting = false;
     loop {
-        let mut seq = 0u32;
+        let mut wait = None;
         let n;
-        let mut will_wait = false;
         {
             kev_hold!();
+            if waiting {
+                kqp(kq).waiters -= 1;
+            }
+            if kqp(kq).fd == CLOSED_KQ {
+                put_queue(kq);
+                return Sys::fail(d::EBADF_);
+            }
             let max = if nevents < 64 { nevents } else { 64 };
             let top = if data_top != 0 { Some(&mut data_top) } else { None };
             n = collect(kq, &mut evs, max, top, data_bottom, flags & KEVENT_FLAG_STACK_DATA != 0, -1);
+            // collect can drop g_lock to receive a Mach message.
+            if n == 0 && kqp(kq).fd == CLOSED_KQ {
+                put_queue(kq);
+                return Sys::fail(d::EBADF_);
+            }
             if n == 0 && timeout_ns != 0 {
-                seq = kqp(kq).seq.load(Ordering::Relaxed);
-                kqp(kq).waiters.fetch_add(1, Ordering::Relaxed);
-                will_wait = true;
+                let q = kqp(kq);
+                wait = Some((q.seq.as_ptr(), q.seq.load(Ordering::Relaxed)));
+                q.waiters += 1;
+            } else {
+                put_queue(kq);
             }
         }
         if n > 0 {
@@ -2689,9 +3116,7 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
             }
             return Sys::ok(n as u64);
         }
-        if !will_wait {
-            return Sys::ok(0);
-        }
+        let Some((word, seq)) = wait else { return Sys::ok(0) };
         let rel;
         let mut tp: *const libc::timespec = ptr::null();
         if timeout_ns > 0 {
@@ -2700,15 +3125,18 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
             unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
             let left = (deadline.tv_sec - now.tv_sec) as i64 * 1000000000 + (deadline.tv_nsec - now.tv_nsec) as i64;
             if left <= 0 {
-                kqp(kq).waiters.fetch_sub(1, Ordering::Relaxed);
-                return Sys::ok(0);
+                kev_hold!();
+                kqp(kq).waiters -= 1;
+                let closed = kqp(kq).fd == CLOSED_KQ;
+                put_queue(kq);
+                return if closed { Sys::fail(d::EBADF_) } else { Sys::ok(0) };
             }
             rel =
                 libc::timespec { tv_sec: (left / 1000000000) as libc::time_t, tv_nsec: (left % 1000000000) as c_long };
             tp = &rel;
         }
-        futex_call(kqp(kq).seq.as_ptr().cast(), FUTEX_WAIT_PRIVATE, seq as c_int, tp);
-        kqp(kq).waiters.fetch_sub(1, Ordering::Relaxed);
+        futex_call(word.cast(), FUTEX_WAIT_PRIVATE, seq as c_int, tp);
+        waiting = true;
     }
 }
 
@@ -2855,6 +3283,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pressure_edges_and_report_326_burst() {
+        let mut k = Knote::ZERO;
+        k.kev.fflags = 7;
+        let mut step = |pct| {
+            let note = proc::next_pressure(k.pressure_seen, pct);
+            pressure_changed(&mut k, note).then_some(note)
+        };
+        assert_eq!(step(22), None);
+        assert_eq!(step(15), Some(2));
+        assert_eq!(step(16), None);
+        let available = [640564, 558184, 544688, 563872, 530752, 538812, 627300, 660060];
+        let edges: Vec<_> = available.into_iter().filter_map(|kb| step(kb * 100 / 11350576)).collect();
+        assert_eq!(edges, [4]);
+        assert_eq!(step(12), None);
+        assert_eq!(step(13), Some(2));
+        assert_eq!(step(19), Some(1));
+        assert_eq!(step(20), None);
+        k.kev.fflags = 2;
+        assert!(pressure_changed(&mut k, 2));
+        assert!(!pressure_changed(&mut k, 1));
+        assert!(!k.active);
+    }
+
+    #[test]
     fn timer_deadlines_use_the_requested_clock_and_reject_overflow() {
         let params =
             |fflags, data| timer_params(&Kev { fflags, data, filter: EVFILT_TIMER, flags: EV_ADD, ..Kev::ZERO });
@@ -2889,6 +3341,86 @@ mod tests {
     fn workloop_hash() {
         assert!(wl_slot_hash(0x1234) < kWlHash as u32);
         assert_eq!(wl_slot_hash(42), wl_slot_hash(42));
+    }
+
+    #[test]
+    fn workloop_discovery_requires_a_matching_unlock() {
+        let mut q = Kq::ZERO;
+        q.owner = 0x3603;
+        q.discover_owner(8, 0);
+        assert_eq!(q.owner, 0x3603); // no inferred release for an explicit owner
+        q.discover_owner(8, 0x3601);
+        q.discover_owner(16, 0);
+        assert_eq!((q.owner, q.owner_addr), (0x3603, 8));
+        q.discover_owner(8, 0x7402);
+        assert_eq!(q.owner, 0x7403);
+        q.discover_owner(8, 3); // libdispatch flags only
+        assert_eq!((q.owner, q.owner_addr), (0, 0));
+        q.servicing = true;
+        q.servicer = 0x7403;
+        q.discover_owner(8, 0x7400);
+        assert_eq!((q.owner, q.owner_addr), (0, 0));
+    }
+
+    #[test]
+    fn workloop_pending_thread_request_survives_sync_unlock_without_a_poke() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        // SAFETY: anonymous guest-range hint without MAP_FIXED, used only in this child.
+        let page = unsafe {
+            libc::mmap(
+                0x8a8000000usize as *mut _,
+                16384,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
+                -1,
+                0,
+            )
+        };
+        let addr = page as u64;
+        assert!(crate::vm::range_in_guest(addr, 16384));
+        let store_state = |state: u64| {
+            // SAFETY: aligned word in the test page above, no concurrent accesses.
+            unsafe { ptr::write_volatile(page.cast::<u64>(), state) }
+        };
+        let mask = 1u64 << 40;
+        let request = Kev {
+            ident: 0x4880,
+            filter: EVFILT_WORKLOOP,
+            flags: EV_ADD | EV_ENABLE,
+            fflags: 0x191,
+            qos: 2303,
+            ext: [0, addr, mask, mask],
+            ..Kev::ZERO
+        };
+        {
+            kev_hold!();
+            let id = find_workloop(request.ident, true);
+            store_state(mask | 0x3601);
+            assert_eq!(apply_workloop(id, &request), 0);
+            assert_eq!(kqp(id).owner, 0x3603);
+            assert!(!kqp(id).requested);
+            assert!(wl_watchdog_locked());
+            assert_eq!(st().wl_stall[id as usize], 0);
+            store_state(mask | 0x7403); // another thread took the drain
+            assert!(!wl_unowned(id));
+            store_state(0); // request failed its debounce check
+            assert!(!wl_unowned(id));
+            store_state(mask | 1);
+            assert!(wl_watchdog_locked());
+            assert_eq!(st().wl_stall[id as usize], 1);
+            assert_eq!(kqp(id).owner, 0);
+        }
+        // Simulate a worker arriving after the normal watchdog retry.
+        let mut buf = [0u64; 1 + 16 * 9];
+        let mut left = 0;
+        let list = buf.as_mut_ptr() as u64 + 8;
+        assert_eq!(workloop_collect(request.ident, 0, 0, list, 0, 0, &mut left, false, 0x7403), 1);
+        assert_eq!(load(list, 374).ident, request.ident);
+        assert_eq!(workloop_collect(request.ident, 0, 0, list, 0, 0, &mut left, true, 0x7403), 0);
+        // SAFETY: this isolated test does not use the queue or page again.
+        assert_eq!(unsafe { libc::munmap(page, 16384) }, 0);
     }
 
     #[test]
@@ -2952,10 +3484,183 @@ mod tests {
     }
 
     #[test]
-    fn machport_late_delete_keeps_the_replacement_receiving() {
-        // The real IPC watcher lives for the lifetime of the guest process.
-        // Isolate it from tests that replace the shared arena.
-        const CHILD: &str = "IKERNEL_TEST_MACHPORT_WATCH";
+    fn idle_timer_schedule_tracks_only_live_sources() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        kev_hold!();
+        let mut schedule = TimerSchedule::default();
+        let s = commpage::kFrequency;
+        assert_eq!(schedule.scan(s, false), (u64::MAX, false));
+        assert_eq!(st().timer_wake_ns, None);
+        let seq = g_timer_seq.load(Ordering::Relaxed);
+        arm_wl_watchdog();
+        arm_wl_watchdog();
+        assert_eq!(g_timer_seq.load(Ordering::Relaxed), seq + 1);
+        assert_eq!(schedule.scan(s, false), (2 * s, false));
+        // Nothing to service on the first watchdog pass. Keep NECP's
+        // independent cadence until the final descriptor closes.
+        assert_eq!(schedule.scan(2 * s, true), (5 * s, false));
+        assert!(!st().wl_watch_armed);
+        assert_eq!(schedule.scan(4 * s, true), (5 * s, false));
+        assert_eq!(schedule.scan(5 * s, true), (8 * s, true));
+        assert_eq!(schedule.scan(6 * s, false), (u64::MAX, false));
+        let i = free_knote();
+        attach_knote(i, 0);
+        kn(i).kev.filter = EVFILT_TIMER;
+        timer_set(i, (20 * s, 0));
+        assert_eq!(schedule.scan(7 * s, false), (8 * s, false));
+        // Model a suspended host with an already expired monotonic bound.
+        st().timer_wake_ns = Some(0);
+        let seq = g_timer_seq.load(Ordering::Relaxed);
+        timer_set(i, (21 * s, 0));
+        assert_eq!(g_timer_seq.load(Ordering::Relaxed), seq + 1);
+        detach_knote(i);
+        assert_eq!(schedule.scan(8 * s, false), (u64::MAX, false));
+    }
+
+    #[test]
+    fn earlier_timer_wakes_leaf_without_enabling_global_process_watch() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        ipc::init(21);
+        proc::init_first(21);
+        let q = kqueue_create();
+        assert_eq!(q.err, 0);
+        let fd = q.v0 as c_int;
+        let timer = Kev { ident: 1, filter: EVFILT_TIMER, flags: EV_ADD | EV_ONESHOT, data: 30_000, ..Kev::ZERO };
+        assert_eq!(kevent_call(fd, &[timer], &mut [], 0), Sys::ok(0));
+        let mut ev = [Kev::ZERO];
+        assert_eq!(kevent_call(fd, &[Kev { data: 2, ..timer }], &mut ev, 500), Sys::ok(1));
+        assert_eq!((ev[0].filter, ev[0].data), (EVFILT_TIMER, 1));
+        let invalid = Kev { ident: 444, filter: EVFILT_PROC, flags: EV_ADD, fflags: NOTE_EXEC, ..Kev::ZERO };
+        assert_eq!(kevent_call(fd, &[invalid], &mut ev, 0), Sys::ok(1));
+        assert_eq!(ev[0].data, d::ESRCH_ as i64);
+        assert_eq!(g_proc_watch_pid.load(Ordering::Acquire), 0);
+        let pressure = Kev { ident: 0, filter: EVFILT_MEMORYSTATUS, flags: EV_ADD, fflags: 6, ..Kev::ZERO };
+        assert_eq!(kevent_call(fd, &[pressure], &mut ev, 0), Sys::ok(0));
+        assert_eq!(g_proc_watch_pid.load(Ordering::Acquire), 21);
+        assert_eq!(fd_closed(fd), 0);
+        unsafe { libc::close(fd) };
+    }
+
+    #[test]
+    fn timer_rearm_only_interrupts_a_later_wait() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        kev_hold!();
+        let i = free_knote();
+        attach_knote(i, 0);
+        kn(i).kev.filter = EVFILT_TIMER;
+        kn(i).enabled = false;
+        timer_set(i, (200_000, 0));
+        let seq = g_timer_seq.load(Ordering::Relaxed);
+        let next = expire_armed(1);
+        st().timer_next = next;
+        timer_set(i, (200_000, 0));
+        timer_set(i, (400_000, 0));
+        assert_eq!(g_timer_seq.load(Ordering::Relaxed), seq);
+        assert_eq!(expire_armed(200_000), 400_000);
+        assert_eq!(kn(i).fired, 0);
+        st().timer_next = 400_000;
+        timer_set(i, (300_000, 0));
+        assert_eq!(g_timer_seq.load(Ordering::Relaxed), seq.wrapping_add(1));
+        assert_eq!(expire_armed(300_000), u64::MAX);
+        assert_eq!(kn(i).fired, 1);
+    }
+
+    #[test]
+    fn sparse_timer_expiry_rearm_and_slot_reuse() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        kev_hold!();
+        st().knote_end = kMaxKnotes as c_int;
+        let last = kMaxKnotes as c_int - 1;
+        for i in [0, 63, 64, last] {
+            attach_knote(i, 0);
+            kn(i).kev.filter = EVFILT_TIMER;
+            kn(i).enabled = false;
+            timer_set(i, (10, if i == 64 { 5 } else { 0 }));
+        }
+        timer_set(63, (30, 0));
+        detach_knote(last);
+        attach_knote(last, 0);
+        kn(last).kev.filter = EVFILT_READ;
+        assert_eq!(&st().timers[..2], &[1 | (1 << 63), 1]);
+        assert_eq!(expire_armed(21), 25);
+        assert_eq!(kn(64).fired, 3);
+        assert_eq!(kn(0).fired, 1);
+        assert_eq!(&st().timers[..2], &[1 << 63, 1]);
+        timer_set(0, (22, 0));
+        detach_knote(64);
+        assert_eq!(expire_armed(22), 30);
+        assert_eq!(expire_armed(30), u64::MAX);
+        assert!(st().timers.iter().all(|&word| word == 0));
+        for i in 128..192 {
+            attach_knote(i, 0);
+            kn(i).kev.filter = EVFILT_TIMER;
+            kn(i).enabled = false;
+            timer_set(i, (40, 0));
+        }
+        assert_eq!(expire_armed(39), 40);
+        assert_eq!(expire_armed(40), u64::MAX);
+        assert!(st().knotes[128..192].iter().all(|k| k.fired == 1));
+    }
+
+    #[test]
+    #[ignore = "release-mode deadline selection microbenchmark"]
+    fn timer_scan_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        fn measure(mut scan: impl FnMut() -> u64) -> f64 {
+            assert_eq!(scan(), 100);
+            let mut samples = [0u128; 7];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..50_000 {
+                    black_box(scan());
+                }
+                *sample = start.elapsed().as_nanos();
+            }
+            samples.sort_unstable();
+            samples[3] as f64 / 50_000.0
+        }
+        kev_hold!();
+        assert_eq!(st().knote_end, 0, "run timer_scan_bench alone");
+        for (slots, count) in [(32, 1), (256, 4), (1024, 8), (256, 256)] {
+            st().knote_end = slots;
+            for i in 0..slots {
+                kn(i).used = true;
+                kn(i).kev.filter = EVFILT_READ;
+                if i % (slots / count) == 0 {
+                    kn(i).kev.filter = EVFILT_TIMER;
+                    timer_set(i, (100, 0));
+                }
+            }
+            let full = measure(|| {
+                expire_timers(
+                    black_box(1),
+                    (0..st().knote_end).filter(|&i| {
+                        let k = kn(i);
+                        k.used && k.kev.filter == EVFILT_TIMER && k.deadline != 0
+                    }),
+                )
+            });
+            let indexed = measure(|| expire_armed(black_box(1)));
+            eprintln!("{count}/{slots} timers: full {full:.1} ns, indexed {indexed:.1} ns");
+            st().timers.fill(0);
+            st().knotes[..slots as usize].fill(Knote::ZERO);
+            st().knote_end = 0;
+        }
+    }
+
+    // Keep synthetic table state and lifetime IPC watchers out of other tests.
+    fn isolated_kevent_test() -> bool {
+        const CHILD: &str = "IKERNEL_TEST_KEVENT_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let name = std::thread::current().name().unwrap().to_owned();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -2969,6 +3674,179 @@ mod tests {
                 "{stdout}{}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            return false;
+        }
+        true
+    }
+
+    #[test]
+    fn kqueue_churn_releases_user_timer_and_descriptor_watches() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        test_ensure_epoll();
+        let (rx, _tx) = std::os::unix::net::UnixStream::pair().unwrap();
+        use std::os::fd::AsRawFd;
+        let changes = [
+            Kev { ident: 1, filter: EVFILT_USER, flags: EV_ADD | EV_RECEIPT, ..Kev::ZERO },
+            Kev { ident: 2, filter: EVFILT_TIMER, data: 5000, flags: EV_ADD | EV_RECEIPT, ..Kev::ZERO },
+            Kev { ident: rx.as_raw_fd() as u64, filter: EVFILT_READ, flags: EV_ADD | EV_RECEIPT, ..Kev::ZERO },
+        ];
+        for _ in 0..6000 {
+            let queue = kqueue_create();
+            assert_eq!(queue.err, 0);
+            let fd = queue.v0 as c_int;
+            let mut receipts = [Kev::ZERO; 3];
+            assert_eq!(kevent_call(fd, &changes, &mut receipts, 0), Sys::ok(3));
+            assert!(receipts.iter().all(|r| r.flags == EV_ERROR && r.data == 0));
+            assert_eq!(fd_closed(fd), 0);
+            unsafe { libc::close(fd) };
+        }
+        kev_hold!();
+        assert!(st().timers.iter().all(|w| *w == 0));
+        assert!(st().knotes.iter().all(|k| !k.used));
+        assert!(st().kqs.iter().all(|q| !q.used));
+    }
+
+    #[test]
+    fn kqueue_alias_survives_close_until_last_alias_wakes_all_waiters() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        test_ensure_epoll();
+        let queue = kqueue_create();
+        assert_eq!(queue.err, 0);
+        let fd = queue.v0 as c_int;
+        let alias = unsafe { libc::dup(fd) };
+        assert!(alias >= 0);
+        socket_duplicated(fd, alias);
+        let add = Kev { ident: 1, filter: EVFILT_USER, flags: EV_ADD | EV_CLEAR, ..Kev::ZERO };
+        assert_eq!(kevent_call(fd, &[add], &mut [], 0), Sys::ok(0));
+        assert_eq!(fd_closed(fd), 0);
+        unsafe { libc::close(fd) };
+        // A trigger and delete under the same lock signal the eventfd and leave no
+        // pending events. Once poll returns, this kevent already holds its queue.
+        let start_waiter = || {
+            let waiter = std::thread::spawn(move || {
+                let trigger = Kev { flags: 0, fflags: NOTE_TRIGGER, ..add };
+                let delete = Kev { flags: EV_DELETE, ..add };
+                kevent_call(alias, &[trigger, delete], &mut [Kev::ZERO], 2000)
+            });
+            let mut pfd = libc::pollfd { fd: alias, events: libc::POLLIN, revents: 0 };
+            assert_eq!(unsafe { libc::poll(&mut pfd, 1, 1000) }, 1);
+            let mut count = 0u64;
+            assert_eq!(unsafe { libc::read(alias, (&raw mut count).cast(), 8) }, 8);
+            waiter
+        };
+        let first = start_waiter();
+        assert_eq!(kevent_call(alias, &[add], &mut [], 0), Sys::ok(0));
+        let second = start_waiter();
+        assert_eq!(fd_closed(alias), 0);
+        unsafe { libc::close(alias) };
+        let next = kqueue_create();
+        assert_eq!(next.err, 0);
+        assert_eq!(first.join().unwrap(), Sys::fail(d::EBADF_));
+        assert_eq!(second.join().unwrap(), Sys::fail(d::EBADF_));
+        assert_eq!(kevent_call(next.v0 as c_int, &[], &mut [Kev::ZERO], 0), Sys::ok(0));
+        assert_eq!(fd_closed(next.v0 as c_int), 0);
+        unsafe { libc::close(next.v0 as c_int) };
+    }
+
+    #[test]
+    fn kqueue_replacement_and_child_reset_close_only_own_aliases() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        // Model the one surviving thread after fork. No inherited helpers
+        // should be running while reset_after_fork rebuilds g_lock.
+        st().threads_started = true;
+        let first = kqueue_create();
+        let second = kqueue_create();
+        assert_eq!((first.err, second.err), (0, 0));
+        let (fd, other) = (first.v0 as c_int, second.v0 as c_int);
+        let alias = unsafe { libc::dup(fd) };
+        assert!(alias >= 0);
+        socket_duplicated(fd, alias);
+        assert!(is_kqueue(alias));
+        let unrelated = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK) };
+        assert!(unrelated >= 0);
+        assert_eq!(unsafe { libc::dup2(unrelated, fd) }, fd);
+        socket_gone(fd);
+        assert!(!is_kqueue(fd));
+        assert_eq!(unsafe { libc::dup2(alias, other) }, other);
+        socket_duplicated(alias, other);
+        assert!(is_kqueue(other));
+        assert_eq!(st().kqs.iter().filter(|q| q.used).count(), 1);
+        reset_after_fork();
+        assert!(st().queue_fds.is_empty());
+        unsafe {
+            assert_eq!(libc::fcntl(alias, libc::F_GETFD), -1);
+            assert_eq!(libc::fcntl(other, libc::F_GETFD), -1);
+            assert!(libc::fcntl(fd, libc::F_GETFD) >= 0);
+            libc::close(fd);
+            libc::close(unrelated);
+        }
+    }
+
+    #[test]
+    fn user_readd_keeps_original_clear_mode() {
+        test_ensure_epoll();
+        for initial in [0, EV_CLEAR] {
+            for replacement in [0, EV_CLEAR] {
+                let queue = kqueue_create();
+                assert_eq!(queue.err, 0);
+                let fd = queue.v0 as c_int;
+                let add = Kev { ident: 1, filter: EVFILT_USER, flags: EV_ADD | initial, ..Kev::ZERO };
+                let trigger = Kev { flags: EV_ADD | replacement, fflags: NOTE_TRIGGER, ..add };
+                let mut ev = [Kev::ZERO];
+                assert_eq!(kevent_call(fd, &[add, trigger], &mut ev, 0), Sys::ok(1));
+                assert_eq!(ev[0].flags & EV_CLEAR, initial);
+                assert_eq!(kevent_call(fd, &[], &mut ev, 0), Sys::ok(u64::from(initial == 0)));
+                assert_eq!(fd_closed(fd), 0);
+                unsafe { libc::close(fd) };
+            }
+        }
+    }
+
+    #[test]
+    fn closing_one_queue_preserves_other_mach_watch() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        test_ensure_epoll();
+        let first = kqueue_create();
+        let second = kqueue_create();
+        assert_eq!((first.err, second.err), (0, 0));
+        let (fd, other) = (first.v0 as c_int, second.v0 as c_int);
+        let port = ipc::port_allocate(1);
+        let mut buf = [0u32; 32];
+        let watch = Kev {
+            filter: EVFILT_MACHPORT,
+            ident: port as u64,
+            flags: EV_ADD | EV_DISPATCH,
+            fflags: MACH_RCV_MSG,
+            ext: [buf.as_mut_ptr() as u64, size_of_val(&buf) as u64, 0, 0],
+            ..Kev::ZERO
+        };
+        assert_eq!(kevent_call(fd, &[watch], &mut [], 0), Sys::ok(0));
+        assert_eq!(kevent_call(other, &[watch], &mut [], 0), Sys::ok(0));
+        assert_eq!(fd_closed(fd), 0);
+        unsafe { libc::close(fd) };
+        let mut message = [0u8; 24];
+        message[20..].copy_from_slice(&100u32.to_ne_bytes());
+        assert_eq!(ipc::kernel_send(port, 20, &message, 0), 0);
+        assert_eq!(kevent_call(other, &[], &mut [Kev::ZERO], 500), Sys::ok(1));
+        assert_eq!(buf[5], 100);
+        assert_eq!(fd_closed(other), 0);
+        unsafe { libc::close(other) };
+    }
+
+    #[test]
+    fn machport_late_delete_keeps_the_replacement_receiving() {
+        if !isolated_kevent_test() {
             return;
         }
         shm::init();
@@ -3337,6 +4215,165 @@ mod tests {
             assert!(!connect_started(late.as_raw_fd()));
         }
         assert_eq!(fd_closed(late.as_raw_fd()), 0);
+        assert_eq!(fd_closed(kq), 0);
+        unsafe { libc::close(kq) };
+    }
+
+    #[test]
+    fn high_socket_alias_tracks_connect_and_non_tcp_peer() {
+        use std::os::fd::AsRawFd;
+        test_ensure_epoll();
+        let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = socket.as_raw_fd();
+        // The constrained host lane has a hard limit of 1024. Exercise the
+        // bitmap on that lane too, without owning an out-of-range descriptor.
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        if limit.rlim_cur <= 1050 {
+            kev_hold!();
+            set_sock_connecting(1050, true);
+            assert!(connect_started(1050));
+            set_sock_connecting(1050, false);
+            return;
+        }
+        let alias = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 1050) };
+        assert!(alias >= 1050);
+        let q = kqueue_create();
+        assert_eq!(q.err, 0);
+        let kq = q.v0 as c_int;
+        socket_duplicated(fd, alias);
+        sock_event(kq, &[sock_watch(alias, 0x1800)], Some((NOTE_CONNECTED, 1)));
+        socket_connecting(fd);
+        socket_duplicated(fd, alias);
+        {
+            kev_hold!();
+            assert!(connect_started(alias));
+        }
+        drop(peer);
+        sock_event(kq, &[], Some((NOTE_DISCONNECTED, 2)));
+        assert_eq!(fd_closed(fd), 0);
+        assert_eq!(fd_closed(alias), 0);
+        assert_eq!(fd_closed(kq), 0);
+        unsafe {
+            libc::close(alias);
+            libc::close(kq);
+        }
+    }
+
+    fn wait_active(fd: c_int, filter: i16) {
+        for _ in 0..200 {
+            {
+                kev_hold!();
+                let s = st();
+                if s.knotes[..s.knote_end as usize]
+                    .iter()
+                    .any(|k| k.used && k.kev.ident == fd as u64 && k.kev.filter == filter && k.active)
+                {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("knote for fd {fd} never became active");
+    }
+
+    #[test]
+    fn drained_socket_is_not_reported_readable() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        let (kq, mut client, mut server) = sock_pair();
+        let fd = server.as_raw_fd();
+        let read = Kev { ident: fd as u64, filter: EVFILT_READ, flags: EV_ADD, ..Kev::ZERO };
+        let mut ev = [Kev::ZERO];
+        assert_eq!(kevent_call(kq, &[read], &mut ev, 0), Sys::ok(0));
+        client.write_all(&[1]).unwrap();
+        wait_active(fd, EVFILT_READ);
+        // Another thread drains the socket after epoll activated the knote.
+        let mut b = [0u8; 1];
+        assert_eq!(server.read(&mut b).unwrap(), 1);
+        // XNU looks at the socket at delivery time: nothing to report.
+        assert_eq!(kevent_call(kq, &[], &mut ev, 0), Sys::ok(0));
+        // The knote stays armed: the next byte is reported.
+        client.write_all(&[2]).unwrap();
+        assert_eq!(kevent_call(kq, &[], &mut ev, 1000), Sys::ok(1));
+        assert_eq!((ev[0].ident, ev[0].filter, ev[0].data), (fd as u64, EVFILT_READ, 1));
+        assert_eq!(fd_closed(fd), 0);
+        assert_eq!(fd_closed(kq), 0);
+        unsafe { libc::close(kq) };
+    }
+
+    #[test]
+    fn a_full_batch_of_drained_sockets_does_not_hide_a_ready_one() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        if limit.rlim_cur < 1024 {
+            return;
+        }
+        test_ensure_epoll();
+        let q = kqueue_create();
+        assert_eq!(q.err, 0);
+        let kq = q.v0 as c_int;
+        let mut pairs = Vec::new();
+        for _ in 0..140 {
+            pairs.push(std::os::unix::net::UnixStream::pair().unwrap());
+        }
+        let adds: Vec<Kev> = pairs
+            .iter()
+            .map(|(a, _)| Kev { ident: a.as_raw_fd() as u64, filter: EVFILT_READ, flags: EV_ADD, ..Kev::ZERO })
+            .collect();
+        let mut ev = [Kev::ZERO; 4];
+        assert_eq!(kevent_call(kq, &adds, &mut ev, 0), Sys::ok(0));
+        // 139 become readable and are drained again; the last one stays readable.
+        for (a, b) in &mut pairs {
+            b.write_all(&[1]).unwrap();
+            wait_active(a.as_raw_fd(), EVFILT_READ);
+        }
+        let last = pairs.len() - 1;
+        for (a, _) in &mut pairs[..last] {
+            let mut x = [0u8; 1];
+            assert_eq!(a.read(&mut x).unwrap(), 1);
+        }
+        assert_eq!(kevent_call(kq, &[], &mut ev, 0), Sys::ok(1));
+        assert_eq!(ev[0].ident, pairs[last].0.as_raw_fd() as u64);
+        for (a, _) in &pairs {
+            assert_eq!(fd_closed(a.as_raw_fd()), 0);
+        }
+        assert_eq!(fd_closed(kq), 0);
+        unsafe { libc::close(kq) };
+    }
+
+    #[test]
+    fn write_filter_reports_space_and_socket_dispatch_survives_peer_reset() {
+        use std::os::fd::AsRawFd;
+        let (kq, client, server) = sock_pair();
+        let fd = server.as_raw_fd();
+        let write = Kev { ident: fd as u64, filter: EVFILT_WRITE, flags: EV_ADD | EV_ONESHOT, ..Kev::ZERO };
+        let mut ev = [Kev::ZERO];
+        assert_eq!(kevent_call(kq, &[write], &mut ev, 1000), Sys::ok(1));
+        assert!(ev[0].data > 0);
+        let watch = Kev { flags: EV_ADD | EV_CLEAR | EV_DISPATCH, ..sock_watch(fd, 0x1806) };
+        sock_event(kq, &[watch], Some((NOTE_CONNECTED, 1)));
+        let reset = libc::linger { l_onoff: 1, l_linger: 0 };
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    client.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    (&raw const reset).cast(),
+                    size_of_val(&reset) as libc::socklen_t,
+                )
+            },
+            0
+        );
+        drop(client);
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 1000) }, 1);
+        sock_event(kq, &[Kev { flags: EV_ENABLE, ..watch }], Some((0x1006, 2)));
+        assert_eq!(server.take_error().unwrap().unwrap().raw_os_error(), Some(libc::ECONNRESET));
+        assert_eq!(fd_closed(fd), 0);
         assert_eq!(fd_closed(kq), 0);
         unsafe { libc::close(kq) };
     }

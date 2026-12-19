@@ -34,6 +34,11 @@ rayon.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
+# `build gunyah adt` edits the Apple device tree with the XNU loader's codec. The loader's base crate (xh-core) builds
+# for Linux and Android only, so the command is there only (the Gunyah build needs Linux anyway: the DDK container).
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+xnuloader.workspace = true
+
 [dev-dependencies]
 # tests/serve.rs: the lines of `serve`, and SIGTERM to it
 libc.workspace = true

@@ -156,7 +156,6 @@ fn guest_chord_script(session: Session) -> String {
         "{}{}",
         guest_ready(session),
         r#"
-awk '($1>=150 && $1<=400) {safe=1} END {exit !safe}' /sys/class/power_supply/battery/lrp
 pick() {
     found=
     for n in /sys/class/input/event*; do
@@ -681,6 +680,16 @@ mod tests {
         assert!(photo_path(&link.join("target"), "HEIC").is_err());
         symlink(&out, root.join("new.HEIC")).unwrap();
         assert!(photo_path(&base, "HEIC").is_err());
+    }
+
+    #[test]
+    fn screenshot_uses_session_readiness_without_a_temperature_cutoff() {
+        for native in [true, false] {
+            let script = guest_chord_script(Session { pid: 42, native });
+            assert!(script.contains("ready && on"));
+            assert!(!script.contains("/sys/class/power_supply"));
+            assert!(!script.contains("/sys/class/thermal"));
+        }
     }
 
     #[test]

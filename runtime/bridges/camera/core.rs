@@ -3,9 +3,10 @@
 //! Also the test back end (a moving picture without a camera).
 use crate::cam_log;
 use crate::convert::{yuv_to_nv12, Yuv};
-use crate::meta::{assign_roles, CamInfo, CAM_MAX_LIST, CAM_STILL_FRAME_BYTES_MAX};
+use crate::meta::{assign_roles, CamInfo, CAM_MAX_LIST, CAM_STILL_MAX_HEIGHT, CAM_STILL_MAX_WIDTH};
 use crate::msg::{CameraControl, ControlState};
 use crate::proto::{OcFrame, Role, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_NV12, OC_FRAME_BYTES_MAX, OC_FRAME_MAGIC};
+use crate::proto::{OC_FMT_RAW16, OC_RAW_HEADER_BYTES, OC_RAW_STILL_BYTES_MAX};
 use crate::proto::{OC_MAX_HEIGHT, OC_MAX_WIDTH};
 use crate::ring::{RingWriter, CAM_RING_SLOTS, CAM_RING_STILL_SLOTS};
 use crate::util::{monotonic_ns, sleep_until, strerror};
@@ -19,8 +20,25 @@ use std::thread::JoinHandle;
 pub trait FrameSink: Send + Sync {
     /// One picture of the stream and the sensor's time for it (a back end's thread).
     fn frame(&self, picture: &Yuv<'_>, timestamp_ns: u64);
+    fn frame_with_feedback(&self, picture: &Yuv<'_>, timestamp_ns: u64, _feedback: u32) {
+        self.frame(picture, timestamp_ns);
+    }
     /// One full-resolution still capture picture from the dedicated still output stream, tagged with `tag`.
     fn still(&self, _picture: &Yuv<'_>, _timestamp_ns: u64, _bias_milli: i32, _tag: u32) {}
+    /// A calibrated native Bayer still, separate from the processed preview.
+    #[allow(clippy::too_many_arguments)]
+    fn raw_still(
+        &self,
+        _samples: &[u8],
+        _stride_bytes: usize,
+        _width: usize,
+        _height: usize,
+        _metadata: &[u8],
+        _timestamp_ns: u64,
+        _bias_milli: i32,
+        _tag: u32,
+    ) {
+    }
     /// The stream ended by itself, with this errno. Called on a back end's thread: it must not call stop().
     fn error(&self, errno: i32);
 }
@@ -54,6 +72,7 @@ pub trait Backend: Send {
     fn stop(&mut self);
     /// Requests an optional second YUV still output stream (`None` = preview-only) for the next `start`.
     fn set_still(&mut self, _size: Option<(i32, i32)>) {}
+    fn set_raw_still(&mut self, _enabled: bool) {}
     /// Negotiated still output stream dimensions for the active stream (`None` when preview-only).
     fn still_size(&self) -> Option<(i32, i32)> {
         None
@@ -252,6 +271,11 @@ impl Backend for FallbackBackend {
         self.secondary.set_still(size);
     }
 
+    fn set_raw_still(&mut self, enabled: bool) {
+        self.primary.set_raw_still(enabled);
+        self.secondary.set_raw_still(enabled);
+    }
+
     fn still_size(&self) -> Option<(i32, i32)> {
         if self.use_secondary {
             self.secondary.still_size()
@@ -414,6 +438,10 @@ impl Stream {
 
 impl FrameSink for Stream {
     fn frame(&self, picture: &Yuv<'_>, timestamp_ns: u64) {
+        self.frame_with_feedback(picture, timestamp_ns, 0);
+    }
+
+    fn frame_with_feedback(&self, picture: &Yuv<'_>, timestamp_ns: u64, feedback: u32) {
         let (sequence, first, w, h) = {
             let mut s = self.lock();
             let (w, h) = (picture.width, picture.height);
@@ -439,6 +467,7 @@ impl FrameSink for Stream {
                 role: s.role as u32,
                 orientation: s.orientation,
                 fps: s.fps,
+                reserved: [0, feedback],
                 ..Default::default()
             };
             s.ring.commit(slot, &frame);
@@ -460,20 +489,88 @@ impl FrameSink for Stream {
     }
 
     fn still(&self, picture: &Yuv<'_>, timestamp_ns: u64, bias_milli: i32, tag: u32) {
+        self.publish_still((picture.width, picture.height), timestamp_ns, bias_milli, tag, OC_FMT_NV12, |dst| {
+            yuv_to_nv12(picture, dst, picture.width)
+        });
+    }
+
+    fn raw_still(
+        &self,
+        samples: &[u8],
+        stride_bytes: usize,
+        width: usize,
+        height: usize,
+        metadata: &[u8],
+        timestamp_ns: u64,
+        bias_milli: i32,
+        tag: u32,
+    ) {
+        if metadata.len() != OC_RAW_HEADER_BYTES
+            || !metadata.starts_with(b"RAW1")
+            || width > CAM_STILL_MAX_WIDTH as usize
+            || height > CAM_STILL_MAX_HEIGHT as usize
+            || stride_bytes < width * 2
+            || stride_bytes.saturating_mul(height.saturating_sub(1)).saturating_add(width * 2) > samples.len()
+        {
+            return;
+        }
+        self.publish_still((width, height), timestamp_ns, bias_milli, tag, OC_FMT_RAW16, |dst| {
+            let (header, raw) = dst.split_at_mut(OC_RAW_HEADER_BYTES);
+            header.copy_from_slice(metadata);
+            let row = width * 2;
+            let rows = height.div_ceil(4);
+            std::thread::scope(|scope| {
+                for (i, strip) in raw.chunks_mut(rows * row).enumerate() {
+                    scope.spawn(move || {
+                        for (j, line) in strip.chunks_exact_mut(row).enumerate() {
+                            let start = (i * rows + j) * stride_bytes;
+                            line.copy_from_slice(&samples[start..start + row]);
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    fn error(&self, errno: i32) {
+        cam_log!("{}: the stream ended: {}", self.backend, strerror(errno));
+        if let Some(note) = &self.on_error {
+            note(errno);
+        }
+    }
+}
+
+impl Stream {
+    fn publish_still(
+        &self,
+        (w, h): (usize, usize),
+        timestamp_ns: u64,
+        bias_milli: i32,
+        tag: u32,
+        format: u32,
+        write: impl FnOnce(&mut [u8]),
+    ) {
         let (sequence, w, h) = {
             let mut s = self.lock();
-            let (w, h) = (picture.width, picture.height);
-            if !s.running || w == 0 || h == 0 || w & 1 != 0 || h & 1 != 0 {
+            if !s.running
+                || w == 0
+                || h == 0
+                || w & 1 != 0
+                || h & 1 != 0
+                || w > CAM_STILL_MAX_WIDTH as usize
+                || h > CAM_STILL_MAX_HEIGHT as usize
+            {
                 return;
             }
-            let bytes = w * h * 3 / 2;
+            let raw = format == OC_FMT_RAW16;
+            let bytes = if raw { OC_RAW_HEADER_BYTES + w * h * 2 } else { w * h * 3 / 2 };
             if bytes > s.ring.still_slot_bytes() as usize {
                 return;
             }
             let Some(slot) = s.ring.begin_still() else {
                 return;
             };
-            yuv_to_nv12(picture, s.ring.picture(slot), w);
+            write(&mut s.ring.picture(slot)[..bytes]);
             s.still_sequence += 1;
             let mut frame = OcFrame {
                 magic: OC_FRAME_MAGIC,
@@ -481,8 +578,8 @@ impl FrameSink for Stream {
                 timestamp_ns,
                 width: w as u32,
                 height: h as u32,
-                stride: w as u32,
-                format: OC_FMT_NV12,
+                stride: if raw { w as u32 * 2 } else { w as u32 },
+                format,
                 bytes: bytes as u32,
                 role: s.role as u32,
                 orientation: s.orientation,
@@ -495,19 +592,15 @@ impl FrameSink for Stream {
             (s.still_sequence, w, h)
         };
         if self.backend != "test" {
-            cam_log!("{}: still {w}x{h} (seq {sequence}, tag={tag}, bias={bias_milli}mEV)", self.backend);
+            cam_log!(
+                "{}: still {w}x{h} (seq {sequence}, tag={tag}, bias={bias_milli}mEV, format={format})",
+                self.backend
+            );
             let _ = io::Write::flush(&mut io::stderr());
         }
         let guard = self.on_still.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(note) = guard.as_ref() {
             note(sequence, tag);
-        }
-    }
-
-    fn error(&self, errno: i32) {
-        cam_log!("{}: the stream ended: {}", self.backend, strerror(errno));
-        if let Some(note) = &self.on_error {
-            note(errno);
         }
     }
 }
@@ -555,7 +648,7 @@ impl Core {
             CAM_RING_SLOTS,
             CAM_RING_STILL_SLOTS,
             OC_FRAME_BYTES_MAX,
-            CAM_STILL_FRAME_BYTES_MAX,
+            OC_RAW_STILL_BYTES_MAX as u32,
         )
         .map_err(|e| errno_of(&e))?;
         let state = StreamState {
@@ -650,9 +743,22 @@ impl Core {
         fps: i32,
         still: Option<(i32, i32)>,
     ) -> Result<(), i32> {
+        self.start_with_raw_still(index, width, height, fps, still, false)
+    }
+
+    pub fn start_with_raw_still(
+        &mut self,
+        index: usize,
+        width: i32,
+        height: i32,
+        fps: i32,
+        still: Option<(i32, i32)>,
+        raw: bool,
+    ) -> Result<(), i32> {
         if self.running {
             self.stop();
         }
+        self.backend.set_raw_still(raw && still.is_some());
         let fps = if fps == 0 { 30 } else { fps };
         let camera = self.backend.select_for_start(self.cameras.get(index).ok_or(libc::ENODEV)?, None)?;
         if let Err(err) = self.open_camera(camera, width, height, fps, still) {
@@ -1160,6 +1266,37 @@ mod tests {
             );
             assert_eq!(core.running(), expected.is_ok());
             assert_eq!((core.width(), core.height()), if expected.is_ok() { (1280, 720) } else { (0, 0) });
+        }
+    }
+
+    #[test]
+    fn raw_still_keeps_calibration_and_bayer_rows_out_of_preview() {
+        let core = Core::new(Some("test"), None, None).unwrap();
+        let reader = crate::ring::RingReader::attach(core.ring_fd().unwrap()).unwrap();
+        let stream = &core.stream;
+        stream.lock().running = true;
+        let (width, height, stride) = (512, 258, 1088);
+        let mut header = [0_u8; OC_RAW_HEADER_BYTES];
+        header[..4].copy_from_slice(b"RAW1");
+        header[8] = 255;
+        let samples: Vec<_> = (0..height * stride).map(|i| (i % 251) as u8).collect();
+        // Short buffer and truncated metadata must not publish a tag.
+        stream.raw_still(&samples[..stride], stride, width, height, &header, 77, -100, 9);
+        stream.raw_still(&samples, stride, width, height, &header[..64], 77, -100, 9);
+        assert_eq!(reader.newest_still(), 0);
+        stream.raw_still(&samples, stride, width, height, &header, 77, -100, 9);
+        assert_eq!(reader.newest(), 0);
+        let mut frame = OcFrame::default();
+        let mut last = 0;
+        assert_eq!(reader.read_still(&mut last, &mut frame, &mut []), Err(crate::ring::ReadError::TooBig));
+        assert_eq!(last, 0);
+        assert_eq!((frame.format, frame.timestamp_ns, frame.still_tag()), (OC_FMT_RAW16, 77, 9));
+        assert_eq!(frame.bytes as usize, OC_RAW_HEADER_BYTES + width * height * 2);
+        let mut output = vec![0; frame.bytes as usize];
+        reader.read_still(&mut last, &mut frame, &mut output).unwrap();
+        assert_eq!(&output[..OC_RAW_HEADER_BYTES], &header);
+        for (row, data) in output[OC_RAW_HEADER_BYTES..].chunks_exact(width * 2).enumerate() {
+            assert_eq!(data, &samples[row * stride..][..width * 2]);
         }
     }
 

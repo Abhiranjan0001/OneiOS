@@ -15,6 +15,31 @@ bool ultra_island_supported_model(const char *model)
         strncmp(model, "SM-S938", 7) == 0 || strncmp(model, "SM-S948", 7) == 0);
 }
 
+bool ultra_home_grid_enabled(const char *model, const char *enabled)
+{
+    return model && strncmp(model, "SM-S928", 7) == 0 && enabled && !strcmp(enabled, "1");
+}
+
+double ultra_home_grid_expansion(double width, double height, unsigned long columns,
+    unsigned long rows, double icon_width, double spacing, double left, double right)
+{
+    if (width != 480 || height != 1040 || columns != 4 || (rows != 6 && rows != 7))
+        return 0;
+    /* At 3x the S24 Ultra's normal first and last centers are 69 and
+     * 411 points. Only recover the centered compact layout measured at
+     * ~89 and ~391 points. Leave custom, inset and expanded pages alone. */
+    const double pitch = icon_width + spacing;
+    /* SpringBoard may center a 440 pt page on the 480 pt display. The
+     * other 20 pt on either side then belongs to the parent view, not to
+     * iconInsets. Never apply this to a real 440 pt display. */
+    const double page = left + 3 * pitch + icon_width + right;
+    if (!(icon_width > 0 && spacing > 0 && pitch >= 98 && pitch <= 103 &&
+          fabs(left - right) <= 1 && (fabs(page - width) <= 2 || fabs(page - 440) <= 2)))
+        return 0;
+    const double expansion = (114 - pitch) * 1.5;
+    return fmin(left, right) > expansion ? expansion : 0;
+}
+
 ultra_island_rect ultra_island_cutout(double width, double height)
 {
     /* SM-S938U survey in s25u-ui, with the same QHD+ geometry on SM-S928.

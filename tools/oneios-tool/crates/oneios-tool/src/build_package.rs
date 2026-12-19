@@ -234,6 +234,19 @@ fn copy_tree_contents(source: &Path, dest: &Path) -> Result<()> {
 
 fn runtime_stage(root: &Path, stage: &Path, with_gunyah: bool, with_ikernel: bool, workers: usize) -> Result<bool> {
     job::step("Android runtime");
+    if let Some(source) = path_setting("ONEIOS_HOSTED_RUNTIME_STAGE") {
+        if !executable(&source.join("bin/xnuhost")) {
+            return fail("ONEIOS_HOSTED_RUNTIME_STAGE needs executable bin/xnuhost");
+        }
+        println!("package: use prebuilt Hosted XNU stage");
+        copy_tree_contents(&source, stage)?;
+        if with_ikernel {
+            let ikernel = path_setting("IKERNEL_DIR")
+                .ok_or_else(|| Failure::new("prebuilt Hosted XNU with --with-ikernel also requires IKERNEL_DIR"))?;
+            crate::build_ikernel::stage_runtime_from_dir(root, &ikernel, stage).map_err(Failure::new)?;
+        }
+        return Ok(false);
+    }
     let tool = tool()?;
     if root.join("runtime/build.sh").is_file() || root.join("runtime/Cargo.toml").is_file() {
         println!("package: build runtime");
@@ -901,12 +914,18 @@ fn notices(
              The OneiOS GPS bridge is built from userland/ikernel-gpsd (LICENSE).\n",
             pack::IKERNEL_GUEST, crate::build_ikernel::IDROID_URL, crate::build_ikernel::IDROID_COMMIT,
         ));
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_ISLAND).is_file() {
+            notice.push_str("The OneiOS Ultra layout helper is built from userland/ultra-island (MIT, LICENSE).\n");
+        }
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).is_dir() {
+            notice.push_str("The OneiOS companion app is built from userland/OneiOSApp/LinuxUIKit (MIT, LICENSE).\n");
+        }
         copy_file(&root.join("runtime/ikernel/LICENSE"), &stage.join("LICENSE.ikernel"))?;
         let gpu_items = ikernel_gpu_staged_items(stage);
         if !gpu_items.is_empty() || stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
             notice.push_str(&format!(
-                "\nThe staged iKernel GPU stack ({}) is built from the pinned iDroid\ngpu/sources.lock and gpu/patches series (reims-vgpu, metal2vulkan, libadrenotools, Mesa Turnip;\ndocs/port-handoff/gpu-patches.md).",
-                gpu_items.join(", ")
+                "\nThe iKernel GPU build ({}) uses {}/tree/{}/gpu for Reims, Metal2Vulkan, libadrenotools and Mesa Turnip.\nThe ordered patch series and OneiOS adaptations are documented in docs/port-handoff/gpu-patches.md.",
+                gpu_items.join(", "), crate::build_ikernel::IDROID_URL, crate::build_ikernel::IDROID_COMMIT
             ));
             if stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
                 notice.push_str("\nDriver and library license notices are in lib/LICENSES.ikernel-gpu.txt.");
@@ -952,6 +971,49 @@ fn validate_binaries(stage: &Path) -> Result<()> {
             return fail("bin/oneios-display without bin/liboneios-display.so or lib/oneios-display.dex");
         }
     }
+    Ok(())
+}
+
+/// The Galaxy S25 Gunyah session's host files, in lib/gunyah (docs/gunyah.md): crosvm, the UEFI image and the three
+/// host modules from `oneios-tool build gunyah` (GUNYAH_HOST_DIR, default out/gunyah/host), the KernelSU boot module
+/// from runtime/gunyah/ksu and the Apache-2.0 licence of Cris's code. The session script is runtime/scripts/oneios_gunyah.sh,
+/// which `scripts` packs with the others. The EFI disk (kernel collection, ADT, trust caches) holds Apple-derived files,
+/// so it is staged on the phone with the image set and never enters this package.
+pub(crate) const GUNYAH_HOST_FILES: [&str; 5] = [
+    "crosvm",
+    "edk2-gunyah.fd",
+    "mods/gunyah-host-share-gki-6.6.ko",
+    "mods/gh-unmovable-gki-6.6.ko",
+    "mods/udmabuf-gki-6.6.ko",
+];
+
+fn gunyah_lib(root: &Path, stage: &Path, with_gunyah: bool) -> Result<()> {
+    if !with_gunyah {
+        return Ok(());
+    }
+    job::step("Gunyah host files");
+    let host = path_setting("GUNYAH_HOST_DIR").unwrap_or_else(|| root.join("out/gunyah/host"));
+    let lib = stage.join("lib/gunyah");
+    for name in GUNYAH_HOST_FILES {
+        let source = host.join(name);
+        if !source.is_file() {
+            return fail(format!(
+                "--with-gunyah requires {} (oneios-tool build gunyah host, or GUNYAH_HOST_DIR)",
+                source.display()
+            ));
+        }
+        copy_file(&source, &lib.join(name))?;
+        mode(&lib.join(name), if name == "crosvm" { 0o755 } else { 0o644 })?;
+    }
+    let ksu = root.join("runtime/gunyah/ksu/oneios-gunyah-boot");
+    copy_tree(&ksu, &lib.join("ksu/oneios-gunyah-boot"))?;
+    // Cris's gh-hugepage-reserve KernelSU module (`build gunyah hugepage`): optional, the session runs without it
+    // with less unfragmented RAM. `oneios_gunyah.sh --install-ksu-module` installs it.
+    let hugepage = host.join("ksu/gh-hugepage-reserve");
+    if hugepage.is_dir() {
+        copy_tree(&hugepage, &lib.join("ksu/gh-hugepage-reserve"))?;
+    }
+    copy_file(&root.join("runtime/gunyah/LICENSE.Apache-2.0"), &lib.join("LICENSE.Apache-2.0"))?;
     Ok(())
 }
 
@@ -1022,6 +1084,24 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     if !valid_version(version) {
         return Err(Failure { message: format!("usage: expected N.N.N or N.N.N-suffix; got '{version}'"), code: 2 });
     }
+    // Test fixtures are produced by this checkout's runtime builder and shared only within
+    // one invocation of runtime/package/test.sh. They must never be used for release packaging.
+    let test_stage = path_setting("ONEIOS_PACKAGE_TEST_STAGE");
+    if test_stage.is_some() && path_setting("ONEIOS_HOSTED_RUNTIME_STAGE").is_some() {
+        return fail("cannot combine the package test fixture and a prebuilt Hosted XNU stage");
+    }
+    if test_stage.is_some() && (version != "0.0.0-test" || with_gunyah || with_ikernel) {
+        return fail("ONEIOS_PACKAGE_TEST_STAGE is only for the default 0.0.0-test host fixture");
+    }
+    // Narrow synthetic-test speedup; real artifacts always use the normal encoder profile.
+    let compression = if enabled("ONEIOS_PACKAGE_TEST_FAST_ZSTD") {
+        if version != "0.0.0-test" {
+            return fail("ONEIOS_PACKAGE_TEST_FAST_ZSTD is only for 0.0.0-test");
+        }
+        "-1"
+    } else {
+        "-19"
+    };
     require_program("zstd")?;
     require_program("git")?;
     let ndk = ndk()?;
@@ -1038,7 +1118,15 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     let epoch = source_epoch(&root)?;
 
     let workers = jobs();
-    let placeholder = if workers > 1 && setting("ONEIOS_TOOL_ANDROID").is_none() {
+    let placeholder = if let Some(source) = test_stage {
+        if !executable(&source.join("bin/xnuhost")) {
+            return fail("package test fixture needs executable bin/xnuhost");
+        }
+        println!("package: copy host-test runtime fixture");
+        copy_tree_contents(&source, &stage)?;
+        phone_tool(&root, &stage, version, &ndk, workers)?;
+        false
+    } else if workers > 1 && setting("ONEIOS_TOOL_ANDROID").is_none() {
         let runtime_workers = workers - workers / 2;
         let tool_workers = workers / 2;
         std::thread::scope(|scope| {
@@ -1063,6 +1151,7 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     validate_binaries(&stage)?;
     catalogs(&root, &stage)?;
     scripts(&root, &stage)?;
+    gunyah_lib(&root, &stage, with_gunyah)?;
     let have_kernel = kernel(&root, &stage)?;
     let have_metal = guests(&root, &stage, have_kernel)?;
     notices(&root, &stage, version, have_metal, have_kernel, with_ikernel)?;
@@ -1103,7 +1192,7 @@ fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) ->
     pack::archive(&stage, &list, &epoch, &tar).map_err(pack_error)?;
     let archive = out.join(format!("{name}.tar.zst"));
     checked(
-        Command::new("zstd").args(["-q", "-19", &format!("-T{workers}"), "-f", "-o"]).arg(&archive).arg(&tar),
+        Command::new("zstd").args(["-q", compression, &format!("-T{workers}"), "-f", "-o"]).arg(&archive).arg(&tar),
         "zstd runtime package",
     )?;
     let archive_hash = write_sum(&out, &format!("{name}.tar.zst"))?;
@@ -1233,12 +1322,43 @@ mod tests {
         let _ = fs::remove_dir_all(&stage);
         let stage = job::temp(stage);
         let guest = stage.path().join(pack::IKERNEL_GUEST);
-        crate::build_ikernel::write_test_guest(&guest);
+        crate::build_ikernel::write_test_guest(&guest, false);
         pack::check(stage.path()).unwrap();
         let rejected = |expected: &str| {
             let err = pack::check(stage.path()).unwrap_err();
             assert!(matches!(&err, pack::Stop::Refused(s) if s.contains(expected)), "{err:?}");
         };
+        let app = guest.join(pack::IKERNEL_APP);
+        let icon = app.join("AppIcon60x60-2x.png");
+        let png = fs::read(&icon).unwrap();
+        fs::remove_file(&icon).unwrap();
+        rejected("AppIcon60x60-2x.png");
+        fs::write(&icon, b"AEA1test").unwrap();
+        rejected("AEA archive");
+        fs::write(&icon, fs::read(app.join("AppIcon60x60-3x.png")).unwrap()).unwrap();
+        rejected("120x120");
+        fs::write(&icon, png).unwrap();
+        let exe = app.join("OneiOS");
+        let saved = fs::read(&exe).unwrap();
+        fs::write(&exe, signed_macho("org.oneios.other", 2, true, b"app").0).unwrap();
+        rejected("signed as 'org.oneios.ControlCenter'");
+        fs::write(&exe, saved).unwrap();
+        fs::write(app.join("Info.plist"), "<plist><dict/></plist>").unwrap();
+        rejected("wrong OneiOS app identity");
+        fs::remove_dir_all(&app).unwrap();
+        pack::check(stage.path()).unwrap(); // Older kits have no companion.
+        let island = guest.join(pack::IKERNEL_ISLAND);
+        fs::write(&island, signed_macho("org.oneios.other", 6, true, b"layout").0).unwrap();
+        rejected("signed as 'org.oneios.UltraIsland'");
+        fs::write(&island, signed_macho("org.oneios.UltraIsland", 8, true, b"layout").0).unwrap();
+        rejected("filetype");
+        fs::remove_file(&island).unwrap();
+        std::os::unix::fs::symlink("missing", &island).unwrap();
+        assert!(
+            matches!(pack::check_ikernel_guest(&guest), Err(pack::Stop::Refused(s)) if s.contains("missing or invalid"))
+        );
+        fs::remove_file(&island).unwrap();
+        pack::check(stage.path()).unwrap(); // Kits from before the Ultra layout helper.
         let extra = guest.join("usr/libexec/test-only");
         fs::write(&extra, b"test").unwrap();
         rejected("unexpected iKernel guest file");
@@ -1315,7 +1435,7 @@ mod tests {
         fs::write(bundle.join("Info.plist"), b"<plist/>").unwrap();
         fs::write(bundle.join("wire-version-3"), b"").unwrap();
 
-        crate::build_ikernel::write_test_guest(&ikernel_out.join("guest"));
+        crate::build_ikernel::write_test_guest(&ikernel_out.join("guest"), true);
         crate::build_ikernel::stage_runtime_from_dir(&root, &ikernel_out, &stage).unwrap();
         validate_binaries(&stage).unwrap();
         notices(&root, &stage, "0.0.0-dev", false, false, true).unwrap();
@@ -1344,11 +1464,12 @@ mod tests {
         assert!(has("lib/guest/reims-graphics.bundle/Info.plist", "0644"));
         assert!(has("lib/guest/reims-graphics.bundle/wire-version-3", "0644"));
         let required = include_str!("../../../../../scripts/release/ikernel-members.txt");
-        for (name, mode) in pack::ikernel_guest_files() {
+        for (name, mode) in pack::ikernel_guest_files().chain(pack::IKERNEL_APP_FILES) {
             let path = format!("{}/{name}", pack::IKERNEL_GUEST);
             assert!(path.len() <= 100 && required.lines().any(|member| member == path), "{path}");
             assert!(has(&path, &format!("{mode:04o}")), "{path}");
         }
+        assert!(has(&format!("{}/{}", pack::IKERNEL_GUEST, pack::IKERNEL_ISLAND), "0755"));
         assert!(has("lib/LICENSES.ikernel-gpu.txt", "0644"));
         assert!(has("LICENSE.ikernel", "0644"));
         assert!(has("NOTICE", "0644"));
@@ -1361,7 +1482,10 @@ mod tests {
         assert!(notice.contains("lib/libvulkan_freedreno.so"));
         assert!(notice.contains("lib/guest/reims-graphics.bundle"));
         assert!(notice.contains(pack::IKERNEL_GUEST));
+        assert!(notice.contains("userland/ultra-island"));
+        assert!(notice.contains("userland/OneiOSApp/LinuxUIKit"));
         assert!(notice.contains("lib/LICENSES.ikernel-gpu.txt"));
+        assert!(notice.contains(&format!("/tree/{}/gpu for Reims, Metal2Vulkan", crate::build_ikernel::IDROID_COMMIT)));
 
         let mut members = vec!["runtime.json".to_owned()];
         members.extend(walk_files(&stage).unwrap().into_iter().filter(|p| p != "runtime.json"));

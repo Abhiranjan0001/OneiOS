@@ -3,6 +3,7 @@
 //! Port of iDroid's `gpu/host/gpu-host.cpp` (tiann/iDroid 3bf37771): the GPU host's device manager (`Host`), control
 //! ring, clients, region blocks, `Submit`/`SubmitBatch`, shared events, surfaces in place, display events and present
 //! (wired to `display_out.rs` + zero-copy `scanout.rs`), and trace/dump output.
+//! The Reims ABI, direct heap texture queries and peer disconnect handling follow iDroid c5efe1f5.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{c_uint, c_void, CString};
@@ -31,6 +32,9 @@ use crate::rvg::{
 };
 use crate::scanout;
 use crate::wire::*;
+
+mod peer_watch;
+use peer_watch::{PeerWait, Watcher, Watches};
 
 pub const K_IO_RETURN_SUCCESS: i32 = 0;
 pub const K_IO_RETURN_INTERNAL_ERROR: i32 = 0xE000_02BCu32 as i32;
@@ -95,6 +99,61 @@ fn comm_of(name: &str) -> &str {
 
 fn is_poster_comm(comm: &str) -> bool {
     comm == "MercuryPosterEx" || comm == "PosterBoard" || comm.contains("PosterEx")
+}
+
+/// Aegir's Calliope pass requests BGR10_XR_sRGB. The pinned translator rejects both the
+/// texture and the fragment output. Keep their packed XR layout and range, using linear XR
+/// for both sides of the pass. Only the local copy of Aegir's control messages changes.
+/// Translate before the pipeline refusal and heap size caches see the descriptors.
+fn translate_aegir_formats(selector: u32, mut messages: &mut [u8]) {
+    const XR_SRGB: u32 = 555;
+    const XR_LINEAR: u32 = 554;
+    let translate = |desc: &mut [u8], field: F| {
+        if get32(desc, field) == XR_SRGB {
+            set(desc, field, u64::from(XR_LINEAR));
+        }
+    };
+    while messages.len() >= SIZEOF_RgfxMsgHeader {
+        let ty = get32(messages, RgfxMsgHeader_type);
+        #[allow(non_upper_case_globals)] // Kext ABI selector names.
+        let size = match selector {
+            kRgfxAccelMethodSubmit => messages.len(),
+            kRgfxAccelMethodSubmitBatch => {
+                let size = get32(messages, RgfxMsgHeader_size);
+                if size == 0 || size != rgfx_submit_batch_size(ty) || size as usize > messages.len() {
+                    return; // The normal submission validator rejects a malformed batch.
+                }
+                size as usize
+            }
+            _ => return,
+        };
+        let (msg, tail) = messages.split_at_mut(size);
+        messages = tail;
+        let desc = match ty {
+            RGFX_CMD_RENDER_PIPELINE_CREATE if size >= SIZEOF_RgfxRenderPipelineCreate => {
+                let F(start, len) = RgfxRenderPipelineCreate_colors;
+                for color in msg[start..start + len].as_chunks_mut::<SIZEOF_RgfxColorAttachmentDesc>().0 {
+                    translate(color, RgfxColorAttachmentDesc_pixel_format);
+                }
+                continue;
+            }
+            RGFX_CMD_TEXTURE_VIEW if size >= SIZEOF_RgfxTextureView => {
+                translate(msg, RgfxTextureView_pixel_format);
+                continue;
+            }
+            RGFX_CMD_TEXTURE_CREATE => RgfxTextureCreate_desc,
+            RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN => RgfxHeapTextureSizeAndAlign_desc,
+            RGFX_CMD_MANAGED_TEXTURE_CREATE => RgfxManagedTextureCreate_desc,
+            RGFX_CMD_SHARED_TEXTURE_CREATE => RgfxSharedTextureCreate_desc,
+            RGFX_CMD_TEXTURE_FROM_BUFFER => RgfxTextureFromBuffer_desc,
+            RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER => RgfxLinearTextureFromBuffer_desc,
+            RGFX_CMD_TEXTURE_FROM_IOSURFACE => RgfxTextureFromIOSurface_desc,
+            _ => continue,
+        };
+        if let Some(texture) = msg.get_mut(desc.0..desc.0 + desc.1) {
+            translate(texture, RgfxTextureDescriptor_pixel_format);
+        }
+    }
 }
 
 fn is_background_gpu_comm(comm: &str) -> bool {
@@ -545,6 +604,10 @@ impl GpuPerf {
 pub trait DeviceOps: Send + Sync {
     fn mmio_read(&self, offset: u32) -> u32;
     fn mmio_write_taking(&self, offset: u32, value: u32);
+    /// Devices without the direct query receive the original request on ring 0.
+    fn heap_texture_size(&self, _message: &[u8]) -> Option<SizeAnsBytes> {
+        None
+    }
 }
 
 struct RvgDevice {
@@ -563,6 +626,15 @@ impl DeviceOps for RvgDevice {
 
     fn mmio_write_taking(&self, offset: u32, value: u32) {
         unsafe { (self.rvg.graphics_device_mmio_write_taking)(self.device, offset as u64, value) }
+    }
+
+    fn heap_texture_size(&self, message: &[u8]) -> Option<SizeAnsBytes> {
+        let query = self.rvg.graphics_device_heap_texture_size?;
+        let mut answer = [0; SIZEOF_RgfxSizeAndAlign];
+        // SAFETY: the device remains live for all calls. Reims accepts this query on any
+        // thread and writes the complete reply synchronously into the separate buffer.
+        let status = unsafe { query(self.device, message.as_ptr(), message.len(), answer.as_mut_ptr(), answer.len()) };
+        (status == RVG_OK).then_some(answer)
     }
 }
 
@@ -664,7 +736,7 @@ struct ClientShared {
     draws_poster: bool,
     compositor: bool,
     closed: AtomicBool,
-    wakes_changed: Condvar,
+    wakes_changed: Arc<Condvar>,
 }
 
 struct Client {
@@ -807,6 +879,7 @@ impl FreeBlocks {
 }
 
 struct HostState {
+    peers: Watches,
     writer_waiters: usize,
     waiters: BTreeMap<u64, Waiter>,
     refused_pipelines: HashMap<u64, RefusedPipeline>,
@@ -825,6 +898,7 @@ struct HostState {
 impl HostState {
     fn new() -> Self {
         Self {
+            peers: Watches::default(),
             writer_waiters: 0,
             waiters: BTreeMap::new(),
             refused_pipelines: HashMap::new(),
@@ -993,9 +1067,10 @@ pub struct Host {
     trace_lock: Mutex<TraceState>,
 
     blocks_lock: Mutex<FreeBlocks>,
-    lock: Mutex<HostState>,
+    lock: Arc<Mutex<HostState>>,
+    peer_watcher: OnceLock<Option<Watcher>>,
     queues_changed: Condvar,
-    events_changed: Condvar,
+    events_changed: Arc<Condvar>,
 
     display_lock: Mutex<DisplayState>,
     display_complete: AtomicU64,
@@ -1041,9 +1116,10 @@ impl Host {
             post_lock: Mutex::new(PostState { produced: 0, seqno: 0 }),
             trace_lock: Mutex::new(TraceState::default()),
             blocks_lock: Mutex::new(FreeBlocks::default()),
-            lock: Mutex::new(HostState::new()),
+            lock: Arc::new(Mutex::new(HostState::new())),
+            peer_watcher: OnceLock::new(),
             queues_changed: Condvar::new(),
-            events_changed: Condvar::new(),
+            events_changed: Arc::default(),
             display_lock: Mutex::new(DisplayState { failed: false, ids: 1 }),
             display_complete: AtomicU64::new(0),
             display_consumed: AtomicU64::new(0),
@@ -1703,9 +1779,10 @@ impl Host {
         self.post_with(msg, reply_type, Some(reply), None, || false)
     }
 
-    /// Posts `count` whole messages lying back to back in `messages`, each header's type and size set, which no one
-    /// waits for, in order. Publish once per batch when there is room and release the lock when the ring fills.
-    fn post_run(&self, mut messages: &[u8], count: u32) {
+    /// Posts `count` consecutive messages with type and size set and no control waiter.
+    /// Return the last sequence for present tracking. Publish once per batch when
+    /// there is room and release the lock when the ring fills.
+    fn post_run(&self, mut messages: &[u8], count: u32) -> u64 {
         let s = self.started();
         let data = RGFX_CONTROL_RING_DATA_SIZE;
         let mut posting = self.post_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1731,17 +1808,19 @@ impl Host {
             }
             unsafe {
                 let at = s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize);
-                std::ptr::copy_nonoverlapping(messages.as_ptr(), at, h_size);
                 let mut hdr = [0u8; SIZEOF_RgfxMsgHeader];
                 set(&mut hdr, RgfxMsgHeader_type, h_type as u64);
                 set(&mut hdr, RgfxMsgHeader_size, h_size as u64);
                 set(&mut hdr, RgfxMsgHeader_seqno, seqno);
                 std::ptr::copy_nonoverlapping(hdr.as_ptr(), at, SIZEOF_RgfxMsgHeader);
+                let payload = &messages[SIZEOF_RgfxMsgHeader..h_size];
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), at.add(SIZEOF_RgfxMsgHeader), payload.len());
             }
             posting.produced += h_size as u64;
             messages = &messages[h_size..];
         }
         self.publish_posts(&posting);
+        posting.seqno
     }
 
     // ---- Size cache ---------------------------------------------------------------------------------------------
@@ -1812,7 +1891,7 @@ impl Host {
             let mut rp = gpulink::Reply::default();
             struct_out.clear();
             let mut pass_fd: RawFd = -1;
-            let struct_in = &packet[gpulink::REQUEST_SIZE..n];
+            let struct_in = &mut packet[gpulink::REQUEST_SIZE..n];
 
             match rq.op {
                 gpulink::HELLO => {
@@ -1918,6 +1997,9 @@ impl Host {
                 }
                 gpulink::EVENT_EXPORT | gpulink::EVENT_IMPORT | gpulink::METHOD => {
                     if let Some(ref c) = client {
+                        if rq.op == gpulink::METHOD && !struct_in.is_empty() && comm_of(&c.name) == "AegirPoster" {
+                            translate_aegir_formats(rq.selector, struct_in);
+                        }
                         rp.scalars_out = rq.scalars_out;
                         rp.result = self.call(c, fd, &rq, struct_in, &mut rp, &mut struct_out);
                         if rp.result != K_IO_RETURN_SUCCESS {
@@ -1938,6 +2020,9 @@ impl Host {
             if !Self::send_packet(fd, &rp, &struct_out, pass_fd) {
                 break;
             }
+        }
+        if let Some(Some(watcher)) = self.peer_watcher.get() {
+            watcher.remove(&mut self.lock.lock().unwrap_or_else(|e| e.into_inner()).peers, fd);
         }
         if let Some(c) = client {
             self.detach(&c);
@@ -2023,7 +2108,7 @@ impl Host {
             draws_poster,
             compositor,
             closed: AtomicBool::new(false),
-            wakes_changed: Condvar::new(),
+            wakes_changed: Arc::default(),
         });
         let client = Client {
             shared: Arc::clone(&shared),
@@ -2086,7 +2171,7 @@ impl Host {
                 c.closed.store(true, Ordering::Release);
                 closer = true;
                 c.wakes_changed.notify_all();
-                // A disconnect can cancel any outstanding call. Ordinary replies wake only their owner.
+                // Wake cancellable calls on disconnect. Ownership transfers still need their device reply.
                 for waiter in st.waiters.values() {
                     waiter.ready.notify_one();
                 }
@@ -2603,8 +2688,22 @@ impl Host {
                     && struct_in.len() == SIZEOF_RgfxHeapTextureSizeAndAlign
                 {
                     let key: SizeDescKey = bytes(struct_in, RgfxHeapTextureSizeAndAlign_desc).try_into().unwrap();
-                    if let Some(mut cached) = self.lookup_size_cache(&key) {
-                        set(&mut cached, RgfxMsgHeader_seqno, 0);
+                    // On a miss, query the device outside the cache and posting locks.
+                    // Older libraries and failed calls still use the normal ring 0 path.
+                    let answer = self.lookup_size_cache(&key).or_else(|| {
+                        let mut ans = s.device.heap_texture_size(struct_in)?;
+                        if get32(&ans, RgfxMsgHeader_type) != RGFX_EVT_SIZE_AND_ALIGN
+                            || get32(&ans, RgfxMsgHeader_size) as usize != ans.len()
+                        {
+                            return None;
+                        }
+                        set(&mut ans, RgfxMsgHeader_seqno, 0);
+                        if get32(&ans, RgfxSizeAndAlign_status) == RGFX_STATUS_OK {
+                            self.store_size_cache(key, ans);
+                        }
+                        Some(ans)
+                    });
+                    if let Some(cached) = answer {
                         let n =
                             SIZEOF_RgfxSizeAndAlign.min(rq.struct_out_max.min(K_LIFECYCLE_REPLY_MAX as u64) as usize);
                         rp.out[0] = 0;
@@ -2893,51 +2992,27 @@ impl Host {
                 if (n_in != 1 && n_in != 2) || n_out != 1 {
                     return K_IO_RETURN_BAD_ARGUMENT;
                 }
-                let peer_check = Duration::from_millis(200);
-                let mut next_check = Instant::now() + peer_check;
+                let mut wait = PeerWait::new(fd, &c.wakes_changed, None);
+                let mut disconnected = false;
                 let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    let wakes = st.clients.get(&c.id).map_or(0, |cl| cl.wakes);
-                    if wakes != inp[0] || c.closed.load(Ordering::Acquire) {
-                        rp.out[0] = wakes;
-                        return if c.closed.load(Ordering::Acquire) {
-                            K_IO_RETURN_NOT_OPEN
-                        } else {
-                            K_IO_RETURN_SUCCESS
-                        };
+                    let Some(cl) = st.clients.get_mut(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+                    rp.out[0] = cl.wakes;
+                    if c.closed.load(Ordering::Acquire) {
+                        return K_IO_RETURN_NOT_OPEN;
                     }
-                    let wait_for = next_check.saturating_duration_since(Instant::now());
+                    if cl.wakes != inp[0] {
+                        return K_IO_RETURN_SUCCESS;
+                    }
+                    if disconnected {
+                        return K_IO_RETURN_ABORTED;
+                    }
                     // Both the counter and the wake generation are protected by Host::lock.
                     // A completion outside the wait is observed by the next generation check.
-                    let Some(cl) = st.clients.get_mut(&c.id) else { return K_IO_RETURN_NOT_OPEN };
                     cl.completion_waiters += 1;
-                    let (guard, _) = c.wakes_changed.wait_timeout(st, wait_for).unwrap_or_else(|e| e.into_inner());
-                    st = guard;
+                    (st, disconnected) = wait.wait(self, st);
                     let Some(cl) = st.clients.get_mut(&c.id) else { return K_IO_RETURN_NOT_OPEN };
                     cl.completion_waiters -= 1;
-                    let wakes = cl.wakes;
-                    if wakes != inp[0] || c.closed.load(Ordering::Acquire) {
-                        rp.out[0] = wakes;
-                        return if c.closed.load(Ordering::Acquire) {
-                            K_IO_RETURN_NOT_OPEN
-                        } else {
-                            K_IO_RETURN_SUCCESS
-                        };
-                    }
-                    if Instant::now() >= next_check {
-                        drop(st);
-                        let is_gone = peer_gone(fd);
-                        st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                        next_check = Instant::now() + peer_check;
-                        if is_gone {
-                            let wakes = st.clients.get(&c.id).map_or(0, |cl| cl.wakes);
-                            rp.out[0] = wakes;
-                            if c.closed.load(Ordering::Acquire) {
-                                return K_IO_RETURN_NOT_OPEN;
-                            }
-                            return if wakes == inp[0] { K_IO_RETURN_ABORTED } else { K_IO_RETURN_SUCCESS };
-                        }
-                    }
                 }
             }
             kRgfxAccelMethodSurfaceBlock => {
@@ -3206,7 +3281,10 @@ impl Host {
         }
         let context = {
             let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.clients.get(&c.id).map_or(0, |cl| cl.context)
+            let Some(cl) = st.clients.get(&c.id).filter(|cl| cl.has_context) else {
+                return K_IO_RETURN_NOT_OPEN;
+            };
+            cl.context
         };
         let with_layout = struct_in.len() >= SIZEOF_RgfxSurfacePagesLayout;
         let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3310,28 +3388,25 @@ impl Host {
         }
 
         let mut reply = Vec::new();
-        let r = self.post_with(msg, RGFX_EVT_COMPLETE, Some(&mut reply), None, gone);
-        let status = if r == K_IO_RETURN_SUCCESS { status_of(&reply) } else { RGFX_STATUS_REFUSED };
-
-        if r != K_IO_RETURN_SUCCESS || status != RGFX_STATUS_OK {
-            if r == K_IO_RETURN_SUCCESS {
+        // Once posted, SURFACE_PAGES can succeed even if jetsam disconnects the client. Keep the
+        // waiter until ownership is known. detach waits for this call, so a late successful import
+        // gets a normal hold and close_context can release it after the device drains the context.
+        self.post_wait(msg, RGFX_EVT_COMPLETE, &mut reply);
+        let status = status_of(&reply);
+        if status != RGFX_STATUS_OK {
+            {
                 // Refused: the device holds nothing of it, and the process copies the surface.
                 let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
                 blocks.give_block(s.region(), offset, K_SURFACE_TAKEN);
             }
             let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if r == K_IO_RETURN_SUCCESS {
-                surf.refused += 1;
-                if surf.refused <= 8 {
-                    self.say(&format!(
-                        "surface {surface}: the device refused its pages (status {status}): it is copied"
-                    ));
-                }
+            surf.refused += 1;
+            if surf.refused <= 8 {
+                self.say(&format!("surface {surface}: the device refused its pages (status {status}): it is copied"));
             }
-            // (One not answered may be the device's yet: its block is not given out again.)
             surf.remove_surface(surface);
             self.surface_changed.notify_all();
-            return if r == K_IO_RETURN_SUCCESS { K_IO_RETURN_UNSUPPORTED } else { r };
+            return K_IO_RETURN_UNSUPPORTED;
         }
         let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(b) = surf.surfaces.get_mut(&surface) {
@@ -3738,8 +3813,8 @@ impl Host {
             return K_IO_RETURN_NOT_READY;
         }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let peer_check = Duration::from_millis(200);
-        let mut next_check = Instant::now() + peer_check;
+        let mut wait = PeerWait::new(fd, &self.events_changed, Some(deadline));
+        let mut disconnected = false;
         let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let Some(e) = st.events.get(&name) else { return K_IO_RETURN_ABORTED };
@@ -3747,25 +3822,13 @@ impl Host {
             if *now_val >= value {
                 return K_IO_RETURN_SUCCESS;
             }
-            let now = Instant::now();
-            if now >= deadline {
+            if disconnected {
+                return K_IO_RETURN_ABORTED;
+            }
+            if Instant::now() >= deadline {
                 return K_IO_RETURN_TIMEOUT;
             }
-            let until = deadline.min(next_check);
-            let (guard, _) = self
-                .events_changed
-                .wait_timeout(st, until.saturating_duration_since(now))
-                .unwrap_or_else(|e| e.into_inner());
-            st = guard;
-            if Instant::now() >= next_check {
-                drop(st);
-                let is_gone = peer_gone(fd);
-                st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                next_check = Instant::now() + peer_check;
-                if is_gone {
-                    return K_IO_RETURN_ABORTED;
-                }
-            }
+            (st, disconnected) = wait.wait(self, st);
         }
     }
 
@@ -3883,22 +3946,21 @@ impl Host {
         }
         let cached = block != 0;
         p.present_ids = p.present_ids.wrapping_add(1);
-        let msg_size = if cached {
-            RGFX_PRESENT_SURFACE_GEN_OFFSET as usize + SIZEOF_RgfxPresentSurfaceGen
-        } else {
-            SIZEOF_RgfxPresentSurface
-        };
-        let mut msg = message(RGFX_CMD_PRESENT_SURFACE, msg_size);
-        set(&mut msg, RgfxPresentSurface_iosurface_id, surface as u64);
-        set(&mut msg, RgfxPresentSurface_flags, u64::from(transfer));
-        set(&mut msg, RgfxPresentSurface_transaction_id, p.present_ids as u64);
+        // The ring takes a copy and present_lock already protects replies. Avoid allocating
+        // a request Vec per frame, including when the surface has a generation trailer.
+        const WITH_GEN: usize = RGFX_PRESENT_SURFACE_GEN_OFFSET as usize + SIZEOF_RgfxPresentSurfaceGen;
+        let mut storage = [0u8; WITH_GEN];
+        let msg_size = if cached { WITH_GEN } else { SIZEOF_RgfxPresentSurface };
+        let msg = &mut storage[..msg_size];
+        set(msg, RgfxMsgHeader_type, RGFX_CMD_PRESENT_SURFACE as u64);
+        set(msg, RgfxMsgHeader_size, msg_size as u64);
+        set(msg, RgfxPresentSurface_iosurface_id, surface as u64);
+        set(msg, RgfxPresentSurface_flags, u64::from(transfer));
+        set(msg, RgfxPresentSurface_transaction_id, p.present_ids as u64);
         if cached {
             set(&mut msg[RGFX_PRESENT_SURFACE_GEN_OFFSET as usize..], RgfxPresentSurfaceGen_cpu_gen, cpu_gen);
         }
-        let mut seqno = 0u64;
-        if self.post_with(msg, 0, None, Some(&mut seqno), || false) != K_IO_RETURN_SUCCESS {
-            return None;
-        }
+        let seqno = self.post_run(msg, 1);
         p.presents.insert(seqno, (surface, block));
         if surface == 0 {
             p.blank_seqno = Some(seqno);
@@ -3925,8 +3987,9 @@ impl Host {
             }
             PresentReply::Rejected
         };
-        if let Some(reply) = p.replies.get_mut(&seqno) {
-            *reply = reply.or(Some(answer));
+        if let Some(reply @ None) = p.replies.get_mut(&seqno) {
+            // K_PRESENT_COPIED may already have resolved and signalled this RPC.
+            *reply = Some(answer);
             self.copy_changed.notify_all();
         }
         true
@@ -4797,6 +4860,8 @@ mod tests {
         driver_lo: AtomicU32,
         driver_hi: AtomicU32,
         doorbells: Mutex<Vec<u32>>,
+        heap_queries: AtomicU32,
+        heap_answer: Mutex<Option<SizeAnsBytes>>,
         on_control_doorbell: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
 
@@ -4811,6 +4876,8 @@ mod tests {
                 driver_lo: AtomicU32::new(0),
                 driver_hi: AtomicU32::new(0),
                 doorbells: Mutex::new(Vec::new()),
+                heap_queries: AtomicU32::new(0),
+                heap_answer: Mutex::default(),
                 on_control_doorbell: Mutex::new(None),
             })
         }
@@ -4872,6 +4939,13 @@ mod tests {
 
     struct ArcDev(Arc<FakeDevice>);
     impl DeviceOps for ArcDev {
+        fn heap_texture_size(&self, message: &[u8]) -> Option<SizeAnsBytes> {
+            assert_eq!(message.len(), SIZEOF_RgfxHeapTextureSizeAndAlign);
+            assert_eq!(get32(message, RgfxMsgHeader_type), RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN);
+            self.0.heap_queries.fetch_add(1, Ordering::Relaxed);
+            *self.0.heap_answer.lock().unwrap()
+        }
+
         fn mmio_read(&self, offset: u32) -> u32 {
             match offset {
                 RGFX_REG_MAGIC => RGFX_MAGIC,
@@ -5048,6 +5122,56 @@ mod tests {
     }
 
     #[test]
+    fn aegir_xr_matches_calliope_attachment_and_heap_and_preserves_other_fields() {
+        use crate::rgfx::bytes_mut;
+        let mut pipeline = message(RGFX_CMD_RENDER_PIPELINE_CREATE, SIZEOF_RgfxRenderPipelineCreate);
+        let colors = bytes_mut(&mut pipeline, RgfxRenderPipelineCreate_colors);
+        set(colors, RgfxColorAttachmentDesc_pixel_format, 555);
+        set(&mut colors[SIZEOF_RgfxColorAttachmentDesc..], RgfxColorAttachmentDesc_pixel_format, 550);
+        pipeline.extend_from_slice(b"calliope_star_fsh");
+        let mut expected = pipeline.clone();
+        set(bytes_mut(&mut expected, RgfxRenderPipelineCreate_colors), RgfxColorAttachmentDesc_pixel_format, 554);
+        translate_aegir_formats(kRgfxAccelMethodSubmit, &mut pipeline);
+        assert_eq!(pipeline, expected);
+
+        for (ty, desc) in [
+            (RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN, RgfxHeapTextureSizeAndAlign_desc),
+            (RGFX_CMD_TEXTURE_CREATE, RgfxTextureCreate_desc),
+            (RGFX_CMD_MANAGED_TEXTURE_CREATE, RgfxManagedTextureCreate_desc),
+            (RGFX_CMD_SHARED_TEXTURE_CREATE, RgfxSharedTextureCreate_desc),
+            (RGFX_CMD_TEXTURE_FROM_IOSURFACE, RgfxTextureFromIOSurface_desc),
+            (RGFX_CMD_TEXTURE_FROM_BUFFER, RgfxTextureFromBuffer_desc),
+            (RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER, RgfxLinearTextureFromBuffer_desc),
+        ] {
+            let mut texture = message(ty, desc.0 + desc.1);
+            set(bytes_mut(&mut texture, desc), RgfxTextureDescriptor_pixel_format, 555);
+            translate_aegir_formats(kRgfxAccelMethodSubmit, &mut texture);
+            assert_eq!(get32(bytes(&texture, desc), RgfxTextureDescriptor_pixel_format), 554);
+        }
+    }
+
+    #[test]
+    fn aegir_texture_batch_translates_create_and_view_but_never_walks_an_invalid_size() {
+        let mut batch = message(RGFX_CMD_TEXTURE_CREATE, SIZEOF_RgfxTextureCreate);
+        set(&mut batch, RgfxMsgHeader_size, SIZEOF_RgfxTextureCreate as u64);
+        set(crate::rgfx::bytes_mut(&mut batch, RgfxTextureCreate_desc), RgfxTextureDescriptor_pixel_format, 555);
+        let mut view = message(RGFX_CMD_TEXTURE_VIEW, SIZEOF_RgfxTextureView);
+        set(&mut view, RgfxMsgHeader_size, SIZEOF_RgfxTextureView as u64);
+        set(&mut view, RgfxTextureView_pixel_format, 555);
+        batch.extend_from_slice(&view);
+        for size in [0, 8, u32::MAX] {
+            let mut invalid = batch.clone();
+            set(&mut invalid, RgfxMsgHeader_size, u64::from(size));
+            let before = invalid.clone();
+            translate_aegir_formats(kRgfxAccelMethodSubmitBatch, &mut invalid);
+            assert_eq!(invalid, before);
+        }
+        translate_aegir_formats(kRgfxAccelMethodSubmitBatch, &mut batch);
+        assert_eq!(get32(bytes(&batch, RgfxTextureCreate_desc), RgfxTextureDescriptor_pixel_format), 554);
+        assert_eq!(get32(&batch[SIZEOF_RgfxTextureCreate..], RgfxTextureView_pixel_format), 554);
+    }
+
+    #[test]
     fn pipeline_refusal_key_ignores_obj_id_and_seqno() {
         let mut m1 = message(RGFX_CMD_COMPUTE_PIPELINE_CREATE, SIZEOF_RgfxComputePipelineCreate + 16);
         set(&mut m1, RgfxMsgHeader_seqno, 1);
@@ -5203,6 +5327,21 @@ mod tests {
         assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
         assert_eq!(rp.out[0], 1);
 
+        // Reims flushes held buffer creates before a synchronous pipeline create.
+        // Reject malformed or foreign creates without consuming any part of the batch.
+        let mut batch = message(RGFX_CMD_BUFFER_CREATE, SIZEOF_RgfxBufferCreate);
+        set(&mut batch, RgfxMsgHeader_size, SIZEOF_RgfxBufferCreate as u64);
+        set(&mut batch, RgfxBufferCreate_obj_id, ((ctx + 1) << RGFX_CONTEXT_OBJ_ID_SHIFT) | 100);
+        batch.extend_from_slice(&destroy);
+        let rq = gpulink::Request { struct_in_size: batch.len() as u32, ..rq };
+        assert_eq!(h.rpc(client_fd.as_raw_fd(), &rq, &batch).0.result, K_IO_RETURN_BAD_ARGUMENT);
+        set(&mut batch, RgfxBufferCreate_obj_id, (ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 100);
+        set(&mut batch, RgfxMsgHeader_size, (SIZEOF_RgfxBufferCreate - 8) as u64);
+        assert_eq!(h.rpc(client_fd.as_raw_fd(), &rq, &batch).0.result, K_IO_RETURN_BAD_ARGUMENT);
+        set(&mut batch, RgfxMsgHeader_size, SIZEOF_RgfxBufferCreate as u64);
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &batch);
+        assert_eq!((rp.result, rp.out[0]), (K_IO_RETURN_SUCCESS, 2));
+
         // Free block
         let mut rq = gpulink::Request {
             magic: gpulink::MAGIC,
@@ -5307,6 +5446,45 @@ mod tests {
         let (rp2, out2, _) = h.rpc(client_fd.as_raw_fd(), &rq, &sz_msg);
         assert_eq!((rp2.result, out2.len()), (K_IO_RETURN_SUCCESS, SIZEOF_RgfxSizeAndAlign));
         assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert_eq!(h.dev.heap_queries.load(Ordering::Relaxed), 1);
+
+        // Direct answers have no ring sequence. Forward a refusal once without
+        // caching it. A later success caches even when this caller asks for less.
+        let mut answer = [0; SIZEOF_RgfxSizeAndAlign];
+        set(&mut answer, RgfxMsgHeader_type, RGFX_EVT_SIZE_AND_ALIGN as u64);
+        set(&mut answer, RgfxMsgHeader_size, SIZEOF_RgfxSizeAndAlign as u64);
+        set(&mut answer, RgfxMsgHeader_seqno, 77);
+        set(&mut answer, RgfxSizeAndAlign_status, RGFX_STATUS_REFUSED as u64);
+        *h.dev.heap_answer.lock().unwrap() = Some(answer);
+        set(bytes_mut(&mut sz_msg, RgfxHeapTextureSizeAndAlign_desc), RgfxTextureDescriptor_width, 1024);
+        let (rp, refused, _) = h.rpc(client_fd.as_raw_fd(), &rq, &sz_msg);
+        assert_eq!((rp.result, rp.out[0]), (K_IO_RETURN_SUCCESS, 0));
+        assert_eq!(get32(&refused, RgfxSizeAndAlign_status), RGFX_STATUS_REFUSED);
+        assert_eq!(get(&refused, RgfxMsgHeader_seqno), 0);
+        set(&mut answer, RgfxSizeAndAlign_status, RGFX_STATUS_OK as u64);
+        set(&mut answer, RgfxSizeAndAlign_size, 65536);
+        set(&mut answer, RgfxSizeAndAlign_align, 4096);
+        *h.dev.heap_answer.lock().unwrap() = Some(answer);
+        let short = gpulink::Request { struct_out_max: 8, ..rq };
+        let (rp, truncated, _) = h.rpc(client_fd.as_raw_fd(), &short, &sz_msg);
+        assert_eq!((rp.result, rp.out[0], truncated.len()), (K_IO_RETURN_SUCCESS, 0, 8));
+        *h.dev.heap_answer.lock().unwrap() = None;
+        let (rp, cached, _) = h.rpc(client_fd.as_raw_fd(), &rq, &sz_msg);
+        set(&mut answer, RgfxMsgHeader_seqno, 0);
+        assert_eq!((rp.result, rp.out[0]), (K_IO_RETURN_SUCCESS, 0));
+        assert_eq!(cached, answer);
+        assert_eq!(h.dev.heap_queries.load(Ordering::Relaxed), 3);
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+        // A mismatched direct reply must leave the descriptor available for a ring answer.
+        set(&mut answer, RgfxMsgHeader_type, RGFX_EVT_COMPLETE as u64);
+        *h.dev.heap_answer.lock().unwrap() = Some(answer);
+        set(bytes_mut(&mut sz_msg, RgfxHeapTextureSizeAndAlign_desc), RgfxTextureDescriptor_width, 2048);
+        let (rp, full, _) = h.rpc(client_fd.as_raw_fd(), &rq, &sz_msg);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        assert_ne!(rp.out[0], 0);
+        assert_eq!(get32(&full, RgfxMsgHeader_type), RGFX_EVT_SIZE_AND_ALIGN);
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
 
         // Compute pipeline refusal: first call posts, second call with fresh obj_id hits refusal cache.
         let mut p_msg = message(RGFX_CMD_COMPUTE_PIPELINE_CREATE, SIZEOF_RgfxComputePipelineCreate + 8);
@@ -5327,13 +5505,13 @@ mod tests {
         let (rp1, out1, _) = h.rpc(client_fd.as_raw_fd(), &rq, &p_msg);
         assert_eq!(rp1.result, K_IO_RETURN_SUCCESS);
         assert_eq!(get32(&out1, RgfxPipelineReflection_status), RGFX_STATUS_REFUSED);
-        assert_eq!(posts.load(Ordering::SeqCst), 2);
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
 
         p_msg[16..24].copy_from_slice(&((ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 11).to_le_bytes());
         let (rp2, out2, _) = h.rpc(client_fd.as_raw_fd(), &rq, &p_msg);
         assert_eq!(rp2.result, K_IO_RETURN_SUCCESS);
         assert_eq!(get(&out2, RgfxPipelineReflection_obj_id), (ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 11);
-        assert_eq!(posts.load(Ordering::SeqCst), 2);
+        assert_eq!(posts.load(Ordering::SeqCst), 3);
 
         drop(client_fd);
         server.join().unwrap();
@@ -5358,6 +5536,67 @@ mod tests {
 
         let text = unsafe { Host::records(ring.as_ptr(), 512) };
         assert!(text.contains("768/7:deadbeef(64) {5[12 34 ] }"), "got: {text}");
+    }
+
+    #[test]
+    fn disconnected_surface_import_is_reclaimed_after_device_reply() {
+        let h = TestHarness::new(RGFX_FEATURE_SURFACE_PAGES | RGFX_FEATURE_SURFACE_CACHE, true);
+        let initial = h.host.blocks_lock.lock().unwrap().free.clone();
+        let client = h.host.new_client(-1);
+        let mut rq = gpulink::Request {
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodSurfaceBlock,
+            scalars_in: 8,
+            scalars_out: 5,
+            ..Default::default()
+        };
+        rq.input[2..8].copy_from_slice(&[K_SURFACE_SPAN, 1, 77, 1, 0, K_PAGE]);
+        let call = |host: &Host, client: &Arc<ClientShared>, rq: &gpulink::Request| {
+            host.call(client, -1, rq, &[], &mut gpulink::Reply::default(), &mut Vec::new())
+        };
+        // A client with no context has no teardown path for a hold.
+        assert_eq!(call(&h.host, &client, &rq), K_IO_RETURN_NOT_OPEN);
+        let open = gpulink::Request {
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodOpenContext,
+            scalars_out: 6,
+            ..Default::default()
+        };
+        assert_eq!(call(&h.host, &client, &open), K_IO_RETURN_SUCCESS);
+        let (posted, incoming) = std::sync::mpsc::channel();
+        let dev = Arc::clone(&h.dev);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            dev.drain_control(|ty, seq, _| posted.send((ty, seq)).unwrap());
+        }));
+        let receive = |expected| {
+            let (ty, seq) = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(ty, expected);
+            seq
+        };
+        let answer = |seq| {
+            let mut rep = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+            set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+            set(&mut rep, RgfxMsgHeader_seqno, seq);
+            set(&mut rep, RgfxComplete_status, RGFX_STATUS_OK as u64);
+            h.dev.push_control_reply(&h.host, &rep);
+        };
+        let host = Arc::clone(&h.host);
+        let importer = Arc::clone(&client);
+        let import = std::thread::spawn(move || call(&host, &importer, &rq));
+        let seq = receive(RGFX_CMD_SURFACE_PAGES);
+        let host = Arc::clone(&h.host);
+        let closing = std::thread::spawn(move || host.detach(&client));
+        // Detach wakes the outstanding call. No context close or offset reuse before the answer.
+        assert_eq!(incoming.recv_timeout(Duration::from_millis(300)), Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        assert_ne!(h.host.blocks_lock.lock().unwrap().free, initial);
+        answer(seq);
+        receive(RGFX_CMD_BLOCK_SHARE);
+        assert_eq!(import.join().unwrap(), K_IO_RETURN_SUCCESS);
+        answer(receive(RGFX_CMD_CONTEXT_CLOSE));
+        answer(receive(RGFX_CMD_BLOCK_RELEASE));
+        closing.join().unwrap();
+        assert!(h.host.surface_lock.lock().unwrap().surfaces.is_empty());
+        assert_eq!(h.host.blocks_lock.lock().unwrap().free, initial);
     }
 
     #[test]
@@ -5740,6 +5979,42 @@ mod tests {
     }
 
     #[test]
+    fn present_ring_preserves_generation_transfer_and_copy_reply() {
+        let h = TestHarness::new(0, false);
+        let generation = 0x1234_5678_9876_5432;
+        h.host
+            .surface_lock
+            .lock()
+            .unwrap()
+            .surfaces
+            .insert(77, SurfaceBlock { offset: 4096, cpu_gen: generation, ..Default::default() });
+        let mut p = h.host.present_lock.lock().unwrap();
+        let frame = h.host.post_present_locked(&mut p, 77, scanout::PQ).unwrap();
+        p.replies.insert(frame, Some(PresentReply::Copied));
+        let blank = h.host.post_present_locked(&mut p, 0, 0).unwrap();
+        drop(p);
+        let mut seen = Vec::new();
+        h.dev.drain_control(|kind, seq, msg| {
+            assert_eq!(kind, RGFX_CMD_PRESENT_SURFACE);
+            seen.push(seq);
+            let cached = seq == frame;
+            assert_eq!(get32(msg, RgfxPresentSurface_iosurface_id), if cached { 77 } else { 0 });
+            assert_eq!(get32(msg, RgfxPresentSurface_transaction_id), seen.len() as u32);
+            assert_eq!(get32(msg, RgfxPresentSurface_flags), if cached { scanout::PQ } else { 0 });
+            if cached {
+                let trailer = &msg[RGFX_PRESENT_SURFACE_GEN_OFFSET as usize..];
+                assert_eq!(trailer.len(), SIZEOF_RgfxPresentSurfaceGen);
+                assert_eq!(get(trailer, RgfxPresentSurfaceGen_cpu_gen), generation);
+            } else {
+                assert_eq!(msg.len(), SIZEOF_RgfxPresentSurface);
+            }
+        });
+        assert_eq!(seen, [frame, blank]);
+        assert!(h.host.present_answered(frame, RGFX_STATUS_OK));
+        assert_eq!(h.host.present_lock.lock().unwrap().replies[&frame], Some(PresentReply::Copied));
+    }
+
+    #[test]
     fn a_rejected_present_resolves_only_its_waiter_and_keeps_the_previous_source() {
         let host = Host::new(HostConfig::default(), quiet);
         {
@@ -5895,6 +6170,51 @@ mod tests {
     }
 
     #[test]
+    fn peer_half_close_aborts_outstanding_completion_and_display_waits() {
+        let h = TestHarness::new(0, false);
+        let event = EventPort { exported: true, display_obj: 99, value: 4, ..Default::default() };
+        h.host.lock.lock().unwrap().events.insert(42, event);
+
+        for op in [gpulink::METHOD, gpulink::EVENT_WAIT] {
+            let mut sv = [0; 2];
+            assert_eq!(
+                unsafe {
+                    libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr())
+                },
+                0
+            );
+            let client = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+            let fd = client.as_raw_fd();
+            let host = Arc::clone(&h.host);
+            let server = std::thread::spawn(move || host.serve(sv[1]));
+            let mut rq = gpulink::Request { magic: gpulink::MAGIC, op, scalars_out: 1, ..Default::default() };
+            if op == gpulink::METHOD {
+                let open = gpulink::Request { magic: gpulink::MAGIC, op: gpulink::OPEN, ..Default::default() };
+                assert_eq!(h.rpc(fd, &open, &[]).0.result, K_IO_RETURN_SUCCESS);
+                rq.selector = kRgfxAccelMethodWaitCompletions;
+                rq.scalars_in = 1;
+            } else {
+                rq.scalars_in = 3;
+                rq.input[..3].copy_from_slice(&[42, 5, 30_000]);
+            }
+            // Preserve the receive side so the host can return the cancellation.
+            let packet = rq.encode();
+            assert_eq!(unsafe { libc::send(fd, packet.as_ptr().cast(), packet.len(), 0) }, packet.len() as isize);
+            assert_eq!(unsafe { libc::shutdown(fd, libc::SHUT_WR) }, 0);
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            assert_eq!(unsafe { libc::poll(&mut pfd, 1, 2000) }, 1);
+            let mut buf = [0; gpulink::REPLY_SIZE];
+            assert_eq!(unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) }, buf.len() as isize);
+            let reply = gpulink::Reply::decode(&buf).unwrap();
+            assert_eq!(reply.result, K_IO_RETURN_ABORTED);
+            assert_eq!(reply.out[0], if op == gpulink::METHOD { 0 } else { 4 });
+            server.join().unwrap();
+            assert!(matches!(h.host.peer_watcher.get(), Some(Some(_))));
+            assert!(h.host.lock.lock().unwrap().clients.is_empty());
+        }
+    }
+
+    #[test]
     fn shared_event_port_export_import_signal_wait_and_unname() {
         let h = TestHarness::new(RGFX_FEATURE_SHARED_EVENT_NAMES, false);
         let dev_cb = Arc::clone(&h.dev);
@@ -6039,6 +6359,11 @@ mod tests {
         let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
         assert_eq!((rp.result, rp.out[0]), (K_IO_RETURN_SUCCESS, 10));
 
+        rq.input[1] = 11;
+        rq.input[2] = 1;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!((rp.result, rp.out[0]), (K_IO_RETURN_TIMEOUT, 10));
+
         // EVENT_UNNAME
         let mut rq =
             gpulink::Request { magic: gpulink::MAGIC, op: gpulink::EVENT_UNNAME, scalars_in: 1, ..Default::default() };
@@ -6127,7 +6452,7 @@ mod tests {
             draws_poster: false,
             compositor: true,
             closed: AtomicBool::new(false),
-            wakes_changed: Condvar::new(),
+            wakes_changed: Arc::default(),
         });
         let mut client = Client {
             shared,

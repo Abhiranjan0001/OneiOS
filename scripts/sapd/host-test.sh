@@ -2,7 +2,8 @@
 # scripts/sapd/host-test.sh — host-test the sapd Rust port on this build laptop.
 #
 # What it covers and what it cannot (docs/sapd.md "Host tests"):
-#   1. cargo unit tests in tools/sapd (config, protocol, cpio/XAR readers, Mach-O
+#   1. cargo unit tests in tools/sapd with build.rs selecting the Linux or macOS library
+#      (config, protocol, cpio/XAR readers, Mach-O
 #      load + dyld rebase/bind, HTTP surface) — offline, no network, no Apple.
 #   2. the real Apple-asset fetch + verify (the four pinned files) via the host
 #      sapd binary — needs network to swcdn.apple.com ONCE (cached in out/sapd).
@@ -26,7 +27,7 @@ SAPD="$ROOT/out/sapd/sapd-host"
 echo "== sapd host-test: $(date) =="
 
 echo "--- 1. cargo unit tests (tools/sapd) ---"
-(cd "$ROOT/tools/sapd" && SAPD_UNICORN_LIB="$ROOT/out/unicorn/host/libunicorn.so" cargo test --release) || die "unit tests failed"
+(cd "$ROOT/tools/sapd" && cargo test --release) || die "unit tests failed"
 
 echo "--- 2. Apple assets present? ---"
 CACHE="$ROOT/out/sapd/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2"

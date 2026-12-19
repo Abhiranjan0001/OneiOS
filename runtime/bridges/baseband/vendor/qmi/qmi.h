@@ -146,6 +146,9 @@ typedef struct { bool have_ipv4; char profile[32], apn[64]; int pdp_type; char i
 int qmi_wds_get_current_settings(qmi_client *c, qmi_wds_settings *out, uint16_t *qmi_err);
 typedef struct { int n; struct { int type, index; char name[32]; } p[16]; } qmi_wds_profiles;
 int qmi_wds_get_profile_list(qmi_client *c, qmi_wds_profiles *out, uint16_t *qmi_err);
+// libqmi QmiSubscriptionType: default=0, primary=1, secondary=2.
+// Internal GW indices are zero-based. Never select default for an unknown SIM.
+static inline int qmi_wds_subscription_id(int sub) { return sub == 0 || sub == 1 ? sub + 1 : -1; }
 int qmi_wds_bind_subscription(qmi_client *c, int subscription, uint16_t *qmi_err);        // 0 primary, 1 secondary: this client only
 
 int qmi_wms_get_smsc(qmi_client *c, char *out, size_t size, uint16_t *qmi_err);           // 0x0034, not in libqmi's JSON: Qualcomm's WMS_GET_SMSC_ADDRESS

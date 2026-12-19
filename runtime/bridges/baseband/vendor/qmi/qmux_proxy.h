@@ -67,6 +67,7 @@ typedef struct {
   // 0 or 1, QMUX_BIND_AUTO (the subscription whose USIM is ready, from UIM card status), QMUX_BIND_OTHER (the other one),
   // QMUX_BIND_NONE.
   int bind_subscription;
+  struct br_pdn *pdn; // borrowed by guest QMUX only, owned by the native S25 Ultra session
   // The message ids of the bind requests, NAS, Voice, WMS, PBM, WDS in that order (a port's modem.bind_*); -1 = that service has no bind
   // request on this modem. bind_ids_set false: the built-in ids (0x45, 0x44, 0x4c, 0x1a, 0xaf).
   bool bind_ids_set;

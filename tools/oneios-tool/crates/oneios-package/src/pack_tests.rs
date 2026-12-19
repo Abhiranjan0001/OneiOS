@@ -657,27 +657,17 @@ fn gunyah_runner_is_omitted_when_absent_and_recorded_when_present() {
 }
 
 #[test]
-fn kernel_modules_are_refused() {
-    let modules = [
-        ("gunyah_host_share.ko", "*.ko"),
-        ("lib/modules/gunyah_kvcalloc.ko", "*.ko"),
-        ("gh_unmovable.ko.zst", "*.ko.zst"),
-        ("udmabuf.ko.xz", "*.ko.xz"),
-        ("host.ko.gz", "*.ko.gz"),
-        ("UPPER.KO", "*.ko"),
-    ];
-    for pattern in KERNEL_MODULE_NAMES {
-        assert!(modules.iter().any(|(_, p)| *p == pattern), "{pattern}");
-    }
-    for (path, pattern) in modules {
-        assert_eq!(
-            refusal("kmod", &[(path, b"\x7fELF")]),
-            format!("{path}: the name matches {pattern} (Linux kernel module; not permitted in runtime package)")
-        );
-    }
-    // Non-.ko filenames are not falsely rejected.
+fn kernel_modules_are_packed() {
+    // The Gunyah session's host modules ride in lib/gunyah with crosvm (build package --with-gunyah).
     assert_eq!(
-        refusal("kmod-ok", &[("bin/oneios-gunyah", b"\x7fELF"), ("notes/ko.txt", b"ok"), ("foo.kobj", b"ok")]),
+        refusal(
+            "kmod",
+            &[
+                ("lib/gunyah/mods/gunyah-host-share-gki-6.6.ko", b"\x7fELF"),
+                ("lib/gunyah/ksu/gh-hugepage-reserve/gh_hugepage_reserve.ko", b"\x7fELF"),
+                ("lib/modules/udmabuf.ko.xz", b"ok"),
+            ]
+        ),
         ""
     );
 }

@@ -36,6 +36,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+mod avc;
+
 // ---- Public IOKit Registry Metadata ------------------------------------------------------------------------
 
 pub const SERVICE_NAME: &[u8] = b"AppleVideoToolboxParavirtualizationDriver";
@@ -84,6 +86,10 @@ const MIN_CODED_SIZE: u32 = 96;
 const MAX_DECODABLE_DIM: u32 = 4096;
 const MAX_ENCODABLE_DIM: u32 = 16384;
 const HOST_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+// A streaming encoder normally produces its picture without EOS. Allow for
+// delayed MediaCodec output (helper wakeups back off to 64 ms), then drain
+// encoders that buffer the last picture. The original finish deadline still applies.
+const ENCODE_OUTPUT_GRACE: Duration = Duration::from_millis(128);
 const MIN_PARALLEL_ROWS: usize = 32;
 
 // ---- `OCDC` v1 Wire Constants (must match `runtime/xnuhost/src/ikernel_host/codec_link.rs`) ----------------
@@ -173,9 +179,11 @@ mod host_bridge {
         at += copy;
         buf[at] = b'\n';
         at += 1;
-        // SAFETY: async-signal-safe write to stderr.
+        // Guest daemons can replace stderr after exec. Keep session summaries on
+        // the same reserved descriptor as the other iKernel diagnostics.
+        // SAFETY: buf contains at least at bytes for this synchronous write.
         unsafe {
-            let _ = libc::write(2, buf.as_ptr().cast(), at);
+            let _ = libc::write(crate::log::kLogFd, buf.as_ptr().cast(), at);
         }
     }
 
@@ -1139,14 +1147,43 @@ pub fn parse_plist_string(p: &[u8]) -> Option<String> {
 
 // reims-vgpu-video 3c238910, paravirt/{names,encoder}.rs: this is a frame option,
 // independent of the session's keyframe interval and of the surface attachments.
-fn force_key_frame(msg: &[u8]) -> bool {
+#[derive(Default, Debug, PartialEq, Eq)]
+struct FrameOptions {
+    force_key: bool,
+    restore: bool,
+    bitrate: Option<u32>,
+}
+
+fn frame_options(msg: &[u8], codec: u32, properties: &EncoderProperties) -> FrameOptions {
+    let mut options = FrameOptions::default();
     let Some(list) = find_param(msg, cc(b",fpr")).and_then(|p| PropertyList::parse(p.value)) else {
-        return false;
+        return options;
     };
-    let Some(mut entries) = list.dictionary() else {
-        return false;
+    let Some(entries) = list.dictionary() else {
+        return options;
     };
-    entries.any(|(key, value)| key == "EncoderForceKeyframe" && list.boolean(value) == Some(true))
+    for (key, value) in entries {
+        match key {
+            "EncoderForceKeyframe" => options.force_key |= list.boolean(value) == Some(true),
+            // A VideoProcessing discard rolls the guest back to an older set
+            // of references. MediaCodec cannot import a guest DPB. Start a
+            // clean prediction chain without draining or restarting the codec.
+            "SetDPB" if !is_hevc(codec) => {
+                options.restore |= list.collection(value, 13, 2 * list.ref_size).is_some();
+            }
+            "AverageBitRate"
+                if !is_hevc(codec) && properties.numbers.get("ConstantBitRate").copied().unwrap_or(0.0) < 1.0 =>
+            {
+                let requested = list.number(value).unwrap_or_default().round() as u32;
+                if requested > 0 {
+                    let cap = if properties.limit_bps == 0 { u32::MAX } else { properties.limit_bps };
+                    options.bitrate = Some(requested.min(cap).min(i32::MAX as u32));
+                }
+            }
+            _ => {}
+        }
+    }
+    options
 }
 
 // Hosted edit 13 (OneiOSCodecProps.h). The same table drives esup, eset/emul and ecop.
@@ -1270,6 +1307,59 @@ struct EncoderControls {
 
 impl EncoderControls {
     const TILE: Self = Self { bitrate: 0, fps: 0, gop: 1, mode: 0 };
+}
+
+// The virtual display discards large pictures after encoding. Replacing
+// each with another oversized IDR can keep the receiver behind indefinitely.
+// Use the guest's own restore requests as feedback. Keep explicit CBR,
+// camera recording and still images out of this controller.
+#[derive(Default)]
+struct MirrorRate {
+    target: u32,
+    limit: u32,
+    frames: u32,
+    restores: u32,
+}
+
+impl MirrorRate {
+    fn open(controls: &mut EncoderControls, codec: u32, sender: &std::ffi::CStr) -> Option<Self> {
+        if sender != c"/usr/libexec/airplayd"
+            || is_hevc(codec)
+            || controls.mode != 1
+            || controls.gop == 1
+            || controls.bitrate == 0
+        {
+            return None;
+        }
+        // Pace the hardware at the current budget instead of permitting VBR bursts.
+        controls.mode = 2;
+        Some(Self { target: controls.bitrate, limit: controls.bitrate, ..Self::default() })
+    }
+
+    fn next(&mut self, target: u32, restore: bool) -> u32 {
+        if target != 0 && self.target != target {
+            // Respect a lower guest target immediately. Allow increases at
+            // once only if we weren't already recovering from drops.
+            self.limit = if self.limit == self.target { target } else { self.limit.min(target) };
+            self.target = target;
+            self.frames = 0;
+            self.restores = 0;
+        }
+        self.frames += 1;
+        self.restores += u32::from(restore);
+        if self.frames >= 24 && self.restores >= 3 {
+            self.limit = (self.limit - self.limit / 4).max(self.target / 4).max(64_000).min(self.target);
+            self.frames = 0;
+            self.restores = 0;
+        } else if self.frames >= 120 {
+            if self.restores == 0 {
+                self.limit = self.limit.saturating_add(self.target / 16).min(self.target);
+            }
+            self.frames = 0;
+            self.restores = 0;
+        }
+        self.limit
+    }
 }
 
 /// Binary property list (`bplist00`) builder matching Apple's `CFPropertyListCreateData`.
@@ -1510,6 +1600,82 @@ impl AtomOut {
         let mut p = Plist::default();
         let top = p.string(key);
         self.plist_leaf(cc(b"strk"), &p, top);
+    }
+
+    fn boolean_entry(&mut self, key: &str, value: bool) {
+        let entry = self.begin(cc(b"keyv"));
+        self.string_key(key);
+        let mut p = Plist::default();
+        let top = p.boolean(value);
+        self.plist_leaf(cc(b"bulv"), &p, top);
+        self.end(entry);
+    }
+
+    fn number_entry(&mut self, key: &str, value: impl Into<i64>) {
+        let entry = self.begin(cc(b"keyv"));
+        self.string_key(key);
+        let mut p = Plist::default();
+        let top = p.integer(value.into());
+        self.plist_leaf(cc(b"nmbv"), &p, top);
+        self.end(entry);
+    }
+
+    fn container_entry(&mut self, key: &str, kind: u32, write: impl FnOnce(&mut Self)) {
+        let entry = self.begin(cc(b"keyv"));
+        self.string_key(key);
+        let container = self.begin(kind);
+        write(self);
+        self.end(container);
+        self.end(entry);
+    }
+
+    // The legacy AVC wrapper compares successive decoded-picture buffers. It
+    // treats an unchanged snapshot as a dropped encode, even after accepting
+    // the compressed sample. Use only references recovered from the bitstream.
+    fn avc_picture(&mut self, picture: &avc::Picture, width: u32, height: u32) {
+        let current = picture.current;
+        let refs = &picture.references;
+        self.container_entry("DecodedPictureBuffer", cc(b"dict"), |a| {
+            a.number_entry("FrameNumberFromIDR", current.from_idr);
+            a.number_entry("LongTermFrameNumberFromIDR", picture.long_count);
+            a.number_entry("HowManyShortTermFromIDR", picture.short_count);
+            a.number_entry("NumberOfReferenceFrames", refs.len() as u32);
+            a.container_entry("DPBReferenceFrames", cc(b"aray"), |a| {
+                for frame in std::iter::once(&current).chain(refs) {
+                    let entry = a.begin(cc(b"dict"));
+                    a.number_entry("FrameNumber", frame.frame_num);
+                    a.number_entry("FrameNumberFromIDR", frame.from_idr);
+                    let kind = if !frame.reference {
+                        0
+                    } else if frame.long_term.is_some() {
+                        2
+                    } else {
+                        1
+                    };
+                    a.number_entry("ReferenceType", kind);
+                    a.number_entry("PresentationTimestamp", frame.pts);
+                    a.number_entry("PTSTimescale", frame.scale);
+                    // MediaCodec owns the reconstructed surfaces. No guest
+                    // IOSurface IDs or receiver acknowledgements are available.
+                    a.container_entry("OriginalBuffer", cc(b"dict"), |a| {
+                        a.number_entry("Width", width);
+                        a.number_entry("Height", height);
+                    });
+                    a.container_entry("RVRABuffer", cc(b"dict"), |a| {
+                        a.number_entry("Width", 0);
+                        a.number_entry("Height", 0);
+                    });
+                    // VCP compares all three values with CFBooleanTrue, so the
+                    // neutral flags must be explicit even without SW rate control.
+                    a.container_entry("SWRCMetaData", cc(b"dict"), |a| {
+                        a.boolean_entry("Acknowledged", false);
+                        a.boolean_entry("Reserved", false);
+                        a.boolean_entry("CadenceAnchor", false);
+                    });
+                    a.end(entry);
+                }
+            });
+        });
     }
 }
 
@@ -2194,6 +2360,7 @@ enum SessionEvent {
 
 struct EncodeFrameItem {
     force_key: bool,
+    restore: bool,
     bitrate: u32,
     frame_id: i64,
     host_pts_us: i64,
@@ -2222,6 +2389,18 @@ struct SessionShared {
 }
 
 impl SessionShared {
+    fn next_encode_event(&mut self) -> Option<SessionEvent> {
+        if self.finish_req.is_none() {
+            return self.events.pop_front();
+        }
+        // Complete only the frames preceding this request. Later guest submissions
+        // and other completion requests stay ordered behind it, even during EOS.
+        let output = self.events.iter().position(|ev| {
+            matches!(ev, SessionEvent::EncodedPacket { .. } | SessionEvent::EncodeEos | SessionEvent::EncodeError(_))
+        })?;
+        self.events.remove(output)
+    }
+
     fn can_queue_encode(&self) -> bool {
         !self.stopping
             && self.enc_frames.len() + self.events.iter().filter(|e| matches!(e, SessionEvent::EncodeFrame(_))).count()
@@ -2792,6 +2971,7 @@ extern "C" fn decode_worker_entry(raw: *mut c_void) -> *mut c_void {
 }
 
 struct EncodeWorkerArg {
+    mirror_rate: Option<MirrorRate>,
     controls: EncoderControls,
     uuid: [u8; 16],
     codec: u32,
@@ -2808,7 +2988,7 @@ struct EncodeWorkerArg {
     next_req: Arc<AtomicU64>,
 }
 
-fn describe_encoded_to_guest(arg: &EncodeWorkerArg, vps: &[u8], sps: &[u8], pps: &[u8]) -> Result<(), i32> {
+fn describe_encoded_to_guest(arg: &EncodeWorkerArg, vps: &[u8], sps: &[u8], pps: &[u8]) -> Result<Vec<u8>, i32> {
     let hevc = is_hevc(arg.codec);
     let record = build_config_record(hevc, vps, sps, pps).ok_or(VT_ENCODER_MALFUNCTION)?;
     let mut p = Plist::default();
@@ -2831,46 +3011,53 @@ fn describe_encoded_to_guest(arg: &EncodeWorkerArg, vps: &[u8], sps: &[u8], pps:
     }
     let reply = wait_guest_reply(&arg.shared, &arg.queue, req, &w.into_bytes()).ok_or(VT_ENCODER_MALFUNCTION)?;
     if reply.error == 0 {
-        Ok(())
+        Ok(record)
     } else {
         Err(reply.error)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_encoded_frame(
-    arg: &EncodeWorkerArg,
-    frame: &EncodeFrameItem,
-    avcc_data: Option<&[u8]>,
+struct EncodedSample<'a> {
+    data: &'a [u8],
     key: bool,
-    error: i32,
-    vps: &[u8],
-    sps: &[u8],
-    pps: &[u8],
-) -> bool {
+    configuration: Option<&'a [u8]>,
+    picture: Option<avc::Picture>,
+}
+
+fn emit_encoded_frame(arg: &EncodeWorkerArg, frame: &EncodeFrameItem, sample: Result<EncodedSample<'_>, i32>) -> bool {
     let hevc = is_hevc(arg.codec);
-    let sbuf = if let Some(data) = avcc_data {
+    let avc_stream = !hevc && !arg.tiles;
+    let error = sample.as_ref().err().copied().unwrap_or(0);
+    let sbuf = if let Ok(EncodedSample { data, key, configuration, picture }) = sample {
         let mut a = AtomOut::new(data.len() + 2048);
         let top = a.begin(cc(b"sbuf"));
         let pts = cm_time_little(&frame.pts);
         let dur = cm_time_little(&frame.duration);
-        a.leaf(cc(b"opts"), &pts);
+        // Match Reims 3c238910 paravirt/{encoder,sample_buffer}.rs. Only a valid
+        // CMTime sets the output timestamp. AVC runs with frame reordering off,
+        // so the guest's original presentation and decode times coincide.
+        if !avc_stream || be32(&frame.pts[12..16]) & 1 != 0 {
+            a.leaf(cc(b"opts"), &pts);
+        }
         let mut timing = [0u8; 72];
         timing[0..24].copy_from_slice(&dur);
         timing[24..48].copy_from_slice(&pts);
+        if avc_stream {
+            timing[48..72].copy_from_slice(&pts);
+        }
         a.leaf(cc(b"stia"), &timing);
         a.leaf(cc(b"sdat"), data);
         a.leaf(cc(b"nsmp"), &1u32.to_le_bytes());
         a.leaf(cc(b"ssiz"), &(data.len() as u32).to_le_bytes());
 
-        let fdsc = a.begin(cc(b"fdsc"));
-        a.leaf(cc(b"mdia"), &cc(b"vide").to_le_bytes());
-        let mut vdim = [0u8; 8];
-        vdim[0..4].copy_from_slice(&(arg.width as i32).to_le_bytes());
-        vdim[4..8].copy_from_slice(&(arg.height as i32).to_le_bytes());
-        a.leaf(cc(b"vdim"), &vdim);
-        a.leaf(cc(b"codc"), &arg.codec.to_le_bytes());
-        if let Some(record) = build_config_record(hevc, vps, sps, pps) {
+        if let Some(record) = configuration {
+            let fdsc = a.begin(cc(b"fdsc"));
+            a.leaf(cc(b"mdia"), &cc(b"vide").to_le_bytes());
+            let mut vdim = [0u8; 8];
+            vdim[0..4].copy_from_slice(&(arg.width as i32).to_le_bytes());
+            vdim[4..8].copy_from_slice(&(arg.height as i32).to_le_bytes());
+            a.leaf(cc(b"vdim"), &vdim);
+            a.leaf(cc(b"codc"), &arg.codec.to_le_bytes());
             let extn = a.begin(cc(b"extn"));
             let dict = a.begin(cc(b"dict"));
             let entry = a.begin(cc(b"keyv"));
@@ -2879,33 +3066,29 @@ fn emit_encoded_frame(
             let atom_entry = a.begin(cc(b"keyv"));
             a.string_key(if hevc { "hvcC" } else { "avcC" });
             let mut p = Plist::default();
-            let top_d = p.data(&record);
+            let top_d = p.data(record);
             a.plist_leaf(cc(b"datv"), &p, top_d);
             a.end(atom_entry);
             a.end(atoms);
             a.end(entry);
             a.end(dict);
             a.end(extn);
+            a.end(fdsc);
         }
-        a.end(fdsc);
 
         let sary = a.begin(cc(b"sary"));
         let array = a.begin(cc(b"aray"));
         let attachments = a.begin(cc(b"dict"));
         if !key {
-            let not_sync = a.begin(cc(b"keyv"));
-            a.string_key("NotSync");
-            let mut p = Plist::default();
-            let t = p.boolean(true);
-            a.plist_leaf(cc(b"bulv"), &p, t);
-            a.end(not_sync);
+            a.boolean_entry("NotSync", true);
         }
-        let depends = a.begin(cc(b"keyv"));
-        a.string_key("DependsOnOthers");
-        let mut p = Plist::default();
-        let dep = p.boolean(!key);
-        a.plist_leaf(cc(b"bulv"), &p, dep);
-        a.end(depends);
+        a.boolean_entry("DependsOnOthers", !key);
+        if avc_stream {
+            a.boolean_entry("EarlierDisplayTimesAllowed", false);
+            if let Some(picture) = picture {
+                a.avc_picture(&picture, arg.width, arg.height);
+            }
+        }
         a.end(attachments);
         a.end(array);
         a.end(sary);
@@ -2958,13 +3141,17 @@ fn emit_encoded_frame(
 
 extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
     // SAFETY: boxed in `open_encoder_session` and owned exclusively by this worker thread.
-    let arg = unsafe { Box::from_raw(raw.cast::<EncodeWorkerArg>()) };
+    let mut arg = unsafe { Box::from_raw(raw.cast::<EncodeWorkerArg>()) };
+    let mut mirror_rate = arg.mirror_rate.take();
     let (lock, cv) = &*arg.shared;
     let hevc = is_hevc(arg.codec);
     let mut vps = Vec::<u8>::new();
     let mut sps = Vec::<u8>::new();
     let mut pps = Vec::<u8>::new();
     let mut described = false;
+    let mut configuration = Vec::new();
+    let mut dpb = avc::Dpb::default();
+    let mut snapshots = 0u64;
     let raw_size = (arg.coded_w as usize) * (arg.coded_h as usize) * 3 / 2 * arg.output_sample_bytes;
     let header =
         OcdcHeader { kind: MSG_ENC_FEED, flags: 0, session: arg.host_session, len: (12 + raw_size) as u32 }.encode();
@@ -2972,6 +3159,9 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
     let mut last_pts_us = None;
     let mut bitrate = arg.controls.bitrate;
     let mut request_sync = true;
+    let mut pending_restore = None;
+    let mut restores = 0u64;
+    let mut drain_at = Instant::now();
     // Count acknowledgements and IDR slices separately from helper output (which includes config packets).
     let (mut delivered, mut idrs, mut failed) = (0u64, 0u64, 0u64);
 
@@ -2982,31 +3172,40 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 if g.stopping {
                     drop(g);
                     host_bridge::log_line(&format!(
-                        "encode session {} closed: delivered {delivered}, IDR {idrs}, failed {failed}",
+                        "encode session {} closed: delivered {delivered}, IDR {idrs}, failed {failed}, AVC DPB {snapshots}, restores {restores}, final bps {bitrate}",
                         arg.host_session
                     ));
                     return ptr::null_mut();
                 }
-                if let Some(ev) = g.events.pop_front() {
+                if let Some(ev) = g.next_encode_event() {
                     break ev;
                 }
                 if let Some((msg_type, req_id, deadline)) = g.finish_req {
-                    if !g.draining || Instant::now() >= deadline {
-                        let status = if g.draining { VT_ENCODER_MALFUNCTION } else { 0 };
-                        request_sync |= g.draining;
+                    let now = Instant::now();
+                    let complete = !g.draining && g.enc_frames.is_empty();
+                    if complete || now >= deadline {
+                        let status = if complete { 0 } else { VT_ENCODER_MALFUNCTION };
+                        request_sync |= !complete;
                         let remaining: Vec<_> = g.enc_frames.drain(..).collect();
                         g.finish_req = None;
                         g.draining = false;
                         drop(g);
                         for f in &remaining {
                             failed += 1;
-                            emit_encoded_frame(&arg, f, None, false, VT_ENCODER_MALFUNCTION, &vps, &sps, &pps);
+                            emit_encoded_frame(&arg, f, Err(VT_ENCODER_MALFUNCTION));
                         }
                         send_reply_status(&arg.queue, msg_type, &arg.uuid, req_id, status);
                         g = lock.lock().unwrap_or_else(PoisonError::into_inner);
                         continue;
                     }
-                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if !g.draining && now >= drain_at {
+                        g.draining = true;
+                        if !arg.io.send(ocdc_message(MSG_ENC_DRAIN, arg.host_session, &[])) {
+                            break SessionEvent::EncodeError(VT_ENCODER_MALFUNCTION);
+                        }
+                    }
+                    let wake = if g.draining { deadline } else { deadline.min(drain_at) };
+                    let rem = wake.saturating_duration_since(Instant::now());
                     let (ng, _) = cv.wait_timeout(g, rem).unwrap_or_else(PoisonError::into_inner);
                     g = ng;
                 } else {
@@ -3020,7 +3219,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 if !arg.tiles {
                     let Some(pts) = encoder_pts_us(last_pts_us, &item.pts, &item.duration, arg.controls.fps) else {
                         failed += 1;
-                        emit_encoded_frame(&arg, &item, None, false, VT_PARAMETER_ERR, &vps, &sps, &pps);
+                        emit_encoded_frame(&arg, &item, Err(VT_PARAMETER_ERR));
                         continue;
                     };
                     item.host_pts_us = pts;
@@ -3034,7 +3233,8 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 bytes[..OCDC_HEADER_LEN].copy_from_slice(&header);
                 let pack_buf = &mut bytes[OCDC_HEADER_LEN..];
                 pack_buf[0..8].copy_from_slice(&item.host_pts_us.to_le_bytes());
-                let flags = u32::from(item.force_key || request_sync);
+                let restore = item.restore && pending_restore.is_none();
+                let flags = u32::from(item.force_key || request_sync || restore);
                 pack_buf[8..12].copy_from_slice(&flags.to_le_bytes());
                 let copied = host_bridge::with_surface(item.surface_id, true, |layout, base| {
                     copy_surface_to_encoder(
@@ -3053,31 +3253,39 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 .unwrap_or(false);
                 if !copied {
                     failed += 1;
-                    emit_encoded_frame(&arg, &item, None, false, VT_ENCODER_MALFUNCTION, &vps, &sps, &pps);
+                    emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION));
                     continue;
                 }
                 // Keep a live bitrate change behind frames queued with the previous rate.
+                if let Some(rate) = &mut mirror_rate {
+                    item.bitrate = rate.next(item.bitrate, restore);
+                }
                 if item.bitrate != 0 && item.bitrate != bitrate {
                     if !arg.io.send(ocdc_message(MSG_ENC_SET_BITRATE, arg.host_session, &item.bitrate.to_le_bytes())) {
                         failed += 1;
-                        emit_encoded_frame(&arg, &item, None, false, VT_ENCODER_MALFUNCTION, &vps, &sps, &pps);
+                        emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION));
                         continue;
                     }
                     bitrate = item.bitrate;
                 }
                 if arg.io.send(packet.clone()) {
+                    if restore {
+                        pending_restore = Some(item.host_pts_us);
+                        restores += 1;
+                    }
                     last_pts_us = Some(item.host_pts_us);
                     request_sync = false;
                     // This worker consumes the reply event only after recording the frame.
                     lock.lock().unwrap_or_else(PoisonError::into_inner).enc_frames.push_back(item);
                 } else {
                     failed += 1;
-                    emit_encoded_frame(&arg, &item, None, false, VT_ENCODER_MALFUNCTION, &vps, &sps, &pps);
+                    emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION));
                 }
             }
             SessionEvent::EncodedPacket { pts, flags, data } => {
                 let mut avcc = Vec::with_capacity(data.len() + 64);
                 let mut picture = false;
+                let mut first_slice = None;
                 let mut idr = false;
                 let mut key = (flags & 1) != 0;
                 let mut p = 0usize;
@@ -3138,6 +3346,9 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     let vcl = if hevc { nal_type < 32 } else { (1..=5).contains(&nal_type) };
                     if vcl {
                         picture = true;
+                        if !hevc && !arg.tiles {
+                            first_slice.get_or_insert(nal);
+                        }
                         idr |= if hevc { matches!(nal_type, 19 | 20) } else { nal_type == 5 };
                         if (hevc && (16..=21).contains(&nal_type)) || (!hevc && nal_type == 5) {
                             key = true;
@@ -3152,16 +3363,42 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         g.enc_frames.iter().position(|f| f.host_pts_us == pts).and_then(|pos| g.enc_frames.remove(pos))
                     };
                     if let Some(frame) = matched {
-                        if !described {
-                            if let Err(err) = describe_encoded_to_guest(&arg, &vps, &sps, &pps) {
-                                failed += 1;
-                                emit_encoded_frame(&arg, &frame, None, false, err, &vps, &sps, &pps);
-                                request_sync = true;
-                                continue;
-                            }
-                            described = true;
+                        if pending_restore.is_some_and(|t| pts >= t) {
+                            // Coalesce while a sync request is in flight. Retry
+                            // if a vendor returned an inter picture instead.
+                            request_sync |= !idr;
+                            pending_restore = None;
                         }
-                        if emit_encoded_frame(&arg, &frame, Some(&avcc), key, 0, &vps, &sps, &pps) {
+                        if !described {
+                            match describe_encoded_to_guest(&arg, &vps, &sps, &pps) {
+                                Ok(record) => configuration = record,
+                                Err(err) => {
+                                    failed += 1;
+                                    emit_encoded_frame(&arg, &frame, Err(err));
+                                    request_sync = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        // A streaming AVC format persists until its parameter sets change.
+                        // Keep announcing it until the guest accepts the first sample.
+                        let picture = first_slice.and_then(|slice| {
+                            let (pts, scale) = if cm_time_us(&frame.pts).is_some() {
+                                (be64(&frame.pts) as i64, be32(&frame.pts[8..]) as i32)
+                            } else {
+                                (frame.host_pts_us, 1_000_000)
+                            };
+                            dpb.picture(&sps, &pps, slice, pts, scale)
+                        });
+                        snapshots += u64::from(picture.is_some());
+                        let sample = EncodedSample {
+                            picture,
+                            data: &avcc,
+                            key,
+                            configuration: (hevc || arg.tiles || !described).then_some(configuration.as_slice()),
+                        };
+                        if emit_encoded_frame(&arg, &frame, Ok(sample)) {
+                            described = true;
                             delivered += 1;
                             idrs += u64::from(idr);
                         } else {
@@ -3172,24 +3409,15 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 }
             }
             SessionEvent::EncodeFinish { msg_type, request, deadline } => {
-                let need_drain = {
-                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.finish_req = Some((msg_type, request, deadline));
-                    if !g.enc_frames.is_empty() && !g.draining {
-                        g.draining = true;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if need_drain && !arg.io.send(ocdc_message(MSG_ENC_DRAIN, arg.host_session, &[])) {
-                    lock.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .events
-                        .push_front(SessionEvent::EncodeError(VT_ENCODER_MALFUNCTION));
-                }
+                // AirPlay can issue ecfr after every frame. Sending MediaCodec EOS
+                // here made each subsequent frame flush the encoder and force IDR.
+                // Let the worker deliver and acknowledge pending pictures first.
+                let grace = if arg.tiles || arg.controls.gop == 1 { Duration::ZERO } else { ENCODE_OUTPUT_GRACE };
+                drain_at = Instant::now() + grace;
+                lock.lock().unwrap_or_else(PoisonError::into_inner).finish_req = Some((msg_type, request, deadline));
             }
             SessionEvent::EncodeEos | SessionEvent::EncodeError(_) => {
+                pending_restore = None;
                 request_sync = true;
                 let status = match ev {
                     SessionEvent::EncodeError(0) => VT_ENCODER_MALFUNCTION,
@@ -3206,7 +3434,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 };
                 for f in &pending.0 {
                     failed += 1;
-                    emit_encoded_frame(&arg, f, None, false, err_code, &vps, &sps, &pps);
+                    emit_encoded_frame(&arg, f, Err(err_code));
                 }
                 if let Some((msg_type, req_id, _)) = pending.1 {
                     send_reply_status(&arg.queue, msg_type, &arg.uuid, req_id, status);
@@ -3955,7 +4183,10 @@ impl Client {
         let fourcc = if ten_bit { MEDIA_PIXFMT_P010 } else { MEDIA_PIXFMT_NV12 };
 
         Self::teardown_session(&self.io, s);
-        let controls = if tiles { EncoderControls::TILE } else { s.properties.controls() };
+        let mut controls = if tiles { EncoderControls::TILE } else { s.properties.controls() };
+        // SAFETY: the process executable name is fixed after guest startup.
+        let exe = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
+        let mirror_rate = MirrorRate::open(&mut controls, codec, exe);
         let (host_session, err, _) = self.io.open_encode_sync(enc_idx, fourcc, coded_w, coded_h, controls);
         if err != 0 || host_session == 0 {
             return if err != 0 { err } else { VT_ENCODER_MALFUNCTION };
@@ -3975,6 +4206,7 @@ impl Client {
 
         let next_req = Arc::new(AtomicU64::new(s.alloc_host_req()));
         let arg = Box::into_raw(Box::new(EncodeWorkerArg {
+            mirror_rate,
             controls,
             uuid: *uuid,
             codec,
@@ -4115,14 +4347,20 @@ impl Client {
                 dur.copy_from_slice(&d.value[..24]);
             }
         }
-        let Some(s) = self.sessions.get(uuid) else { return VT_INVALID_SESSION };
+        let Some(s) = self.sessions.get_mut(uuid) else { return VT_INVALID_SESSION };
         let (lock, cv) = &*s.shared;
         let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
         if !g.can_queue_encode() {
             return VT_ENCODER_MALFUNCTION;
         }
+        let options = frame_options(msg, s.codec, &s.properties);
+        if let Some(rate) = options.bitrate {
+            // The sender only repeats this option when its target changes.
+            s.bitrate = rate;
+        }
         g.events.push_back(SessionEvent::EncodeFrame(EncodeFrameItem {
-            force_key: force_key_frame(msg),
+            force_key: options.force_key,
+            restore: options.restore,
             bitrate: s.bitrate,
             frame_id,
             host_pts_us: 0,
@@ -4182,6 +4420,7 @@ impl Client {
         }
         g.events.push_back(SessionEvent::EncodeFrame(EncodeFrameItem {
             force_key: true,
+            restore: false,
             bitrate: 0,
             frame_id: tile_id,
             host_pts_us: tile_id,
@@ -4565,6 +4804,126 @@ mod tests {
         t
     }
 
+    fn sample_body(msg: &[u8]) -> &[u8] {
+        find_atom(find_param(msg, cc(b",sbf")).unwrap().value, cc(b"sbuf")).unwrap().body
+    }
+
+    fn sample_flag(sample: &[u8], name: &str) -> Option<bool> {
+        let array = find_atom(find_atom(sample, cc(b"sary"))?.body, cc(b"aray"))?;
+        let mut entries = find_atom(array.body, cc(b"dict"))?.body;
+        while let Some(entry) = next_atom(&mut entries) {
+            let key = find_atom(entry.body, cc(b"strk"))?;
+            if parse_plist_string(key.body).as_deref() == Some(name) {
+                let value = PropertyList::parse(find_atom(entry.body, cc(b"bulv"))?.body)?;
+                return value.boolean(value.top);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn mirror_rate_backs_off_on_repeated_restores_and_recovers_gradually() {
+        let mut controls = EncoderControls { mode: 1, bitrate: 8_000_000, gop: u32::MAX, fps: 60 };
+        let sender = c"/usr/libexec/airplayd";
+        let avc = cc(b"avc1");
+        assert!(MirrorRate::open(&mut controls, avc, c"/usr/sbin/cameracaptured").is_none());
+        assert!(MirrorRate::open(&mut controls, cc(b"hvc1"), sender).is_none());
+        let mut tiles = EncoderControls::TILE;
+        assert!(MirrorRate::open(&mut tiles, avc, sender).is_none());
+        let mut rate = MirrorRate::open(&mut controls, avc, sender).unwrap();
+        assert_eq!(controls.mode, 2);
+        assert!(MirrorRate::open(&mut controls, avc, sender).is_none());
+        for i in 0..23 {
+            assert_eq!(rate.next(8_000_000, i < 3), 8_000_000);
+        }
+        assert_eq!(rate.next(8_000_000, false), 6_000_000);
+        for _ in 0..240 {
+            rate.next(8_000_000, true);
+        }
+        assert_eq!(rate.limit, 2_000_000);
+        for _ in 0..120 {
+            rate.next(8_000_000, false);
+        }
+        assert_eq!(rate.limit, 2_500_000);
+        assert_eq!(rate.next(1_000_000, false), 1_000_000);
+        assert_eq!(rate.next(0, false), 1_000_000);
+    }
+
+    #[test]
+    fn avc_recovery_honors_frame_rate_limits_and_restore_requests() {
+        let mut props = EncoderProperties { limit_bps: 6_000_000, ..Default::default() };
+        let mut p = Plist::default();
+        let restore = p.string("SetDPB");
+        let buf = p.dict(&[]);
+        let rate = p.string("AverageBitRate");
+        let bps = p.integer(8_000_000);
+        let top = p.dict(&[(restore, buf), (rate, bps)]);
+        let mut frame = VtWriter::new(cc(b"efrm"), FLAG_REQUEST, &[0; 16], 1);
+        frame.plist(cc(b",fpr"), &p, top);
+        let msg = frame.into_bytes();
+        let opts = frame_options(&msg, cc(b"avc1"), &props);
+        assert_eq!(opts, FrameOptions { restore: true, force_key: false, bitrate: Some(6_000_000) });
+        assert_eq!(frame_options(&msg, cc(b"hvc1"), &props), FrameOptions::default());
+        props.numbers.insert("ConstantBitRate", 4_000_000.0);
+        assert_eq!(frame_options(&msg, cc(b"avc1"), &props).bitrate, None);
+        assert_eq!(frame_options(&[], cc(b"avc1"), &props), FrameOptions::default());
+    }
+
+    #[test]
+    fn avc_attachment_retains_timing_and_reference_order() {
+        fn field(mut dict: &[u8], name: &str, kind: u32) -> Vec<u8> {
+            while let Some(entry) = next_atom(&mut dict) {
+                assert_eq!(entry.kind, cc(b"keyv"));
+                let key = find_atom(entry.body, cc(b"strk")).unwrap();
+                if parse_plist_string(key.body).as_deref() == Some(name) {
+                    return find_atom(entry.body, kind).unwrap().body.to_vec();
+                }
+            }
+            panic!("missing field {name}");
+        }
+        fn number(dict: &[u8], key: &str) -> i64 {
+            let bytes = field(dict, key, cc(b"nmbv"));
+            let p = PropertyList::parse(&bytes).unwrap();
+            p.number(p.top).unwrap() as i64
+        }
+        let previous = avc::Frame {
+            frame_num: 15,
+            from_idr: 15,
+            pts: 5_000_000_000,
+            scale: 60000,
+            long_term: None,
+            reference: true,
+        };
+        let current = avc::Frame { frame_num: 0, from_idr: 16, pts: previous.pts + 1001, ..previous };
+        let mut a = AtomOut::new(4096);
+        a.avc_picture(&avc::Picture { current, references: vec![previous], short_count: 17, long_count: 0 }, 498, 1080);
+        let snapshot = field(&a.buf, "DecodedPictureBuffer", cc(b"dict"));
+        assert_eq!(number(&snapshot, "NumberOfReferenceFrames"), 1);
+        assert_eq!(number(&snapshot, "HowManyShortTermFromIDR"), 17);
+        assert_eq!(number(&snapshot, "LongTermFrameNumberFromIDR"), 0);
+        let array = field(&snapshot, "DPBReferenceFrames", cc(b"aray"));
+        let mut items = array.as_slice();
+        for expected in [current, previous] {
+            let item = next_atom(&mut items).unwrap();
+            assert_eq!(item.kind, cc(b"dict"));
+            assert_eq!(number(item.body, "FrameNumber"), i64::from(expected.frame_num));
+            assert_eq!(number(item.body, "FrameNumberFromIDR"), i64::from(expected.from_idr));
+            assert_eq!(number(item.body, "ReferenceType"), 1);
+            assert_eq!(number(item.body, "PresentationTimestamp"), expected.pts);
+            assert_eq!(number(item.body, "PTSTimescale"), i64::from(expected.scale));
+            let buffer = field(item.body, "OriginalBuffer", cc(b"dict"));
+            assert_eq!(number(&buffer, "Width"), 498);
+            assert_eq!(number(&buffer, "Height"), 1080);
+            let flags = field(item.body, "SWRCMetaData", cc(b"dict"));
+            for name in ["Acknowledged", "Reserved", "CadenceAnchor"] {
+                let bytes = field(&flags, name, cc(b"bulv"));
+                let p = PropertyList::parse(&bytes).unwrap();
+                assert_eq!(p.boolean(p.top), Some(false));
+            }
+        }
+        assert!(items.is_empty());
+    }
+
     #[test]
     fn encoder_timestamps_are_monotonic_microseconds() {
         let pts = test_time(75, 60, 3);
@@ -4642,6 +5001,13 @@ mod tests {
     /// Starts a mock `codec_link` server answering HELLO (4 decoders + 2 encoders), OPEN, FEED -> FRAME,
     /// DRAIN -> EOS, ENC_OPEN, ENC_FEED -> ENC_CODED, ENC_DRAIN -> ENC_EOS.
     fn spawn_mock_host(path: &str) -> std::thread::JoinHandle<()> {
+        spawn_mock_host_with_gate(path, None)
+    }
+
+    fn spawn_mock_host_with_gate(
+        path: &str,
+        frame_gate: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> std::thread::JoinHandle<()> {
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path).unwrap();
         let path_owned = path.to_owned();
@@ -4747,9 +5113,13 @@ mod tests {
                         if tiles {
                             assert_eq!(p.len(), 12 + 96 * 96 * 3);
                         }
-                        if enc_feeds == 5 {
+                        if enc_feeds == 6 {
                             continue;
                         } // outstanding until the test's failed drain
+                        if enc_feeds == 5 {
+                            // The guest has queued its completions and the next frame before this P-frame arrives.
+                            frame_gate.as_ref().unwrap().recv_timeout(HOST_WAIT_TIMEOUT).unwrap();
+                        }
                         if enc_feeds == 2 {
                             assert!(changed);
                             assert_eq!(pts, 1_250_000);
@@ -4773,6 +5143,8 @@ mod tests {
                             ]);
                             coded.extend_from_slice(&[0, 0, 1, 0x44, 1, 0xc1, 0x72]);
                             coded.extend_from_slice(&[0, 0, 1, 0x26, 1, 0xaa]);
+                        } else if enc_feeds == 5 {
+                            coded.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x88, 0x84, 0x21]);
                         } else {
                             let level = if enc_feeds >= 3 { 0x29 } else { 0x28 };
                             coded.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x64, 0x00, level, 0xac]);
@@ -4782,7 +5154,7 @@ mod tests {
                         assert!(send_all_blocking(fd, &ocdc_message(MSG_ENC_CODED, h.session, &coded)));
                     }
                     MSG_ENC_DRAIN => {
-                        assert_eq!(enc_feeds, 5);
+                        assert_eq!(enc_feeds, 6, "normal streaming completion must not send EOS");
                         assert!(send_all_blocking(
                             fd,
                             &ocdc_message(MSG_ENC_ERROR, h.session, &VT_ENCODER_MALFUNCTION.to_le_bytes())
@@ -5028,7 +5400,8 @@ mod tests {
     fn encoder_session_lifecycle_emits_efds_and_eemt() {
         let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let path = temp_sock_path("enc");
-        let server = spawn_mock_host(&path);
+        let (release_frame, gate) = std::sync::mpsc::channel();
+        let server = spawn_mock_host_with_gate(&path, Some(gate));
         let cpath = CString::new(path.clone()).unwrap();
         set_socket(&cpath);
         let handle = open_user_client(0).expect("open_user_client");
@@ -5138,7 +5511,11 @@ mod tests {
         assert_eq!(h_eemt.msg_type, cc(b"Eemt"));
         assert_eq!(param_s64(&eemt, cc(b",frm")), Some(500));
         assert_eq!(param_s32(&eemt, cc(b",err")), Some(0));
-        assert!(find_param(&eemt, cc(b",sbf")).is_some());
+        let first = sample_body(&eemt);
+        assert!(find_atom(first, cc(b"fdsc")).is_some());
+        assert!(find_atom(first, cc(b"opts")).is_none(), "invalid PTS must not override the output time");
+        assert_eq!(sample_flag(first, "EarlierDisplayTimesAllowed"), Some(false));
+        assert_eq!(sample_flag(first, "DependsOnOthers"), Some(false));
         let mut r_eemt = VtWriter::new(cc(b"Eemt"), FLAG_GUEST_REPLY, &uuid, h_eemt.request);
         r_eemt.s32(cc(b",err"), 0);
         send_guest_msg(handle, send_addr, &r_eemt.into_bytes(), &[]);
@@ -5184,6 +5561,7 @@ mod tests {
         let options = p.dict(&[(key, yes)]);
         frame.plist(cc(b",fpr"), &p, options);
         frame.para(cc(b",pts"), cc(b"=tim"), &test_time(75, 60, 1));
+        frame.para(cc(b",dur"), cc(b"=tim"), &test_time(1, 60, 1));
         frame.uuid(cc(b",uui"), &[0x55; 16]);
         send_guest_msg(handle, send_addr, &frame.into_bytes(), &[bgra_surface]);
         assert_eq!(param_s32(&dequeue_guest(queue_addr), cc(b",err")), Some(0));
@@ -5192,10 +5570,16 @@ mod tests {
         assert_eq!(header.msg_type, cc(b"Eemt"));
         assert_eq!(param_s64(&eemt, cc(b",frm")), Some(TEST_BGRA_FRAME_ID));
         assert_eq!(param_s32(&eemt, cc(b",err")), Some(0));
-        let sample = find_param(&eemt, cc(b",sbf")).unwrap().value;
+        let sample = sample_body(&eemt);
         assert!(sample.windows(4).any(|v| v == [0x65, 0x88, 0x84, 0x21]));
         assert!(!sample.windows(7).any(|v| v == b"NotSync"));
-        assert!(sample.windows(24).any(|v| v == cm_time_little(&test_time(75, 60, 1))));
+        assert!(find_atom(sample, cc(b"fdsc")).is_none(), "an IDR with the same SPS/PPS keeps the format");
+        let pts = cm_time_little(&test_time(75, 60, 1));
+        assert_eq!(find_atom(sample, cc(b"opts")).unwrap().body, pts);
+        let timing = find_atom(sample, cc(b"stia")).unwrap().body;
+        assert_eq!(&timing[..24], &cm_time_little(&test_time(1, 60, 1)));
+        assert_eq!(&timing[24..48], &pts);
+        assert_eq!(&timing[48..], &pts);
         let mut reply = VtWriter::new(cc(b"Eemt"), FLAG_GUEST_REPLY, &uuid, header.request);
         reply.s32(cc(b",err"), 0);
         send_guest_msg(handle, send_addr, &reply.into_bytes(), &[]);
@@ -5238,11 +5622,43 @@ mod tests {
             assert_eq!(param_s64(&sample, cc(b",frm")), Some(id));
             assert_eq!(param_s32(&sample, cc(b",err")), Some(err));
             assert_eq!(find_param(&sample, cc(b",sbf")).is_some(), err == 0);
+            if err == 0 {
+                assert!(find_atom(sample_body(&sample), cc(b"fdsc")).is_some(), "accepted format change");
+            }
             answer(&sample, b"Eemt", 0);
         }
         submit(504);
-        send_guest_msg(handle, send_addr, &VtWriter::new(cc(b"ecfr"), FLAG_REQUEST, &uuid, 24).into_bytes(), &[]);
+        let complete = |request| {
+            send_guest_msg(
+                handle,
+                send_addr,
+                &VtWriter::new(cc(b"ecfr"), FLAG_REQUEST, &uuid, request).into_bytes(),
+                &[],
+            );
+        };
+        complete(24);
+        complete(25);
+        submit(505);
+        release_frame.send(()).unwrap();
+        let picture = dequeue_guest(queue_addr);
+        assert_eq!(param_s64(&picture, cc(b",frm")), Some(504));
+        let sample = sample_body(&picture);
+        assert!(find_atom(sample, cc(b"fdsc")).is_none());
+        assert_eq!(sample_flag(sample, "NotSync"), Some(true));
+        assert_eq!(sample_flag(sample, "DependsOnOthers"), Some(true));
+        assert_eq!(sample_flag(sample, "EarlierDisplayTimesAllowed"), Some(false));
+        answer(&picture, b"Eemt", 0);
+        for expected in [24, 25] {
+            let reply = dequeue_guest(queue_addr);
+            let h = parse_vt_header(&reply).unwrap();
+            assert_eq!((h.msg_type, h.request), (cc(b"ecfr"), expected));
+            assert_eq!(param_s32(&reply, cc(b",err")), Some(0));
+        }
+        // A genuinely buffered picture still gets a bounded fallback drain, and the
+        // helper error reaches both the missing frame and this completion.
+        complete(26);
         let failure = dequeue_guest(queue_addr);
+        assert_eq!(param_s64(&failure, cc(b",frm")), Some(505));
         assert_eq!(param_s32(&failure, cc(b",err")), Some(VT_ENCODER_MALFUNCTION));
         answer(&failure, b"Eemt", 0);
         let finish = dequeue_guest(queue_addr);
@@ -5348,7 +5764,10 @@ mod tests {
         assert_eq!(h_teem.msg_type, cc(b"TEem"));
         assert_eq!(param_s64(&teem, cc(b",til")), Some(7));
         assert_eq!(param_s32(&teem, cc(b",err")), Some(0));
-        assert!(find_param(&teem, cc(b",sbf")).is_some());
+        let tile = sample_body(&teem);
+        assert!(find_atom(tile, cc(b"fdsc")).is_some());
+        assert!(find_atom(tile, cc(b"opts")).is_some());
+        assert_eq!(sample_flag(tile, "EarlierDisplayTimesAllowed"), None);
         let mut r_teem = VtWriter::new(cc(b"TEem"), FLAG_GUEST_REPLY, &uuid, h_teem.request);
         r_teem.s32(cc(b",err"), 0);
         send_guest_msg(handle, send_addr, &r_teem.into_bytes(), &[]);

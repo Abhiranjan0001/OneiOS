@@ -147,18 +147,56 @@ fn disk_stat(st: &mut libc::stat, raw: bool, rdev: u32) {
 }
 
 unsafe fn at_path(dirfd: i64, p: u64, follow: bool, host_out: &mut [u8; path::kMax]) -> c_int {
+    unsafe { resolve_at(dirfd, p, follow, host_out, None, false) }
+}
+
+/// A terminal separator in a metadata query names a directory, as if followed
+/// by ".". Resolve links inside the guest even for lstat and FSOPT_NOFOLLOW.
+/// Do not redirect operations on a directory entry (unlink, rename) this way.
+pub(crate) unsafe fn metadata_path(
+    dirfd: i64,
+    p: u64,
+    follow: bool,
+    host_out: &mut [u8; path::kMax],
+    resolved: Option<&mut [u8; path::kMax]>,
+) -> c_int {
+    unsafe { resolve_at(dirfd, p, follow, host_out, resolved, true) }
+}
+
+unsafe fn resolve_at(
+    dirfd: i64,
+    p: u64,
+    follow: bool,
+    host_out: &mut [u8; path::kMax],
+    resolved: Option<&mut [u8; path::kMax]>,
+    metadata: bool,
+) -> c_int {
     if p == 0 {
         return d::EFAULT_;
     }
     let guest = unsafe { gstr(p) };
-    if guest.to_bytes().starts_with(b"/") || dirfd as c_int == d::AT_FDCWD_ {
-        return path::resolve(guest, follow, host_out, None, None);
-    }
+    let directory = metadata && guest.to_bytes().len() > 1 && guest.to_bytes().ends_with(b"/");
     let mut base = [0; path::kMax];
-    if !fd_guest_path(dirfd as c_int, &mut base) {
-        return d::EBADF_;
+    let base = if guest.to_bytes().starts_with(b"/") || dirfd as c_int == d::AT_FDCWD_ {
+        None
+    } else {
+        if !fd_guest_path(dirfd as c_int, &mut base) {
+            return d::EBADF_;
+        }
+        Some(cbuf(&base))
+    };
+    let e = path::resolve(guest, follow || directory, host_out, resolved, base);
+    if e != 0 || !directory {
+        return e;
     }
-    path::resolve(guest, follow, host_out, None, Some(cbuf(&base)))
+    let mut st = unsafe { zeroed::<libc::stat>() };
+    if unsafe { lstat(cbuf(host_out).as_ptr(), &mut st) } != 0 {
+        return d::err(errno());
+    }
+    if st.st_mode & S_IFMT != S_IFDIR {
+        return d::ENOTDIR_;
+    }
+    0
 }
 
 fn open_camera(flags: c_int, stream: u8) -> Sys {
@@ -1882,6 +1920,24 @@ fn parse_container_extension_token(tok: &[u8]) -> Option<&CStr> {
     CStr::from_bytes_with_nul(&tok[OFF..]).ok()
 }
 
+fn qos_max_parallelism(qos: u64, flags: u64, reserved: u64) -> Sys {
+    const LOGICAL: u64 = 1;
+    const REALTIME: u64 = 2;
+    const CLUSTER_SHARED: u64 = 4;
+    if reserved != 0 || flags & !(LOGICAL | REALTIME | CLUSTER_SHARED) != 0 {
+        return Sys::fail(d::EINVAL_);
+    }
+    if flags & CLUSTER_SHARED != 0 {
+        return Sys::fail(d::ENOTSUP_);
+    }
+    if flags & REALTIME != 0 && qos != 0 || flags & REALTIME == 0 && !(1..=6).contains(&qos) {
+        return Sys::fail(d::EINVAL_);
+    }
+    // OneiOS exposes one performance level, with all cores available at
+    // each QoS. Keep workgroup sizes consistent with hw.perflevel0.*.
+    Sys::ok(bsd_sysctl::ncpu() as u64)
+}
+
 pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
     match num {
         crate::carplay::VT_BRIDGE_SYSCALL => {
@@ -2135,7 +2191,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_stat64 | B_lstat64 | B_stat64_extended | B_lstat64_extended => unsafe {
             let mut hp = [0; path::kMax];
             let follow = matches!(num, B_stat64 | B_stat64_extended);
-            let e = path::resolve(gstr(a[0]), follow, &mut hp, None, None);
+            let e = metadata_path(d::AT_FDCWD_ as i64, a[0], follow, &mut hp, None);
             if e != 0 {
                 return Sys::fail(e);
             }
@@ -2148,7 +2204,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_fstatat64 => unsafe {
             let mut hp = [0; path::kMax];
             let follow = a[3] as c_int & d::AT_SYMLINK_NOFOLLOW_ == 0;
-            let e = at_path(a[0] as i64, a[1], follow, &mut hp);
+            let e = metadata_path(a[0] as i64, a[1], follow, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
             } else {
@@ -2667,6 +2723,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_bsdthread_terminate => threads::bsdthread_terminate(c, a),
         B_workq_open => Sys::ok(0),
         B_workq_kernreturn => threads::workq_kernreturn(c, a),
+        B_bsdthread_ctl if a[0] == 0x800 => qos_max_parallelism(a[1], a[2], a[3]),
         B_bsdthread_ctl => {
             // BSDTHREAD_CTL_SET_SELF (0x100) / BSDTHREAD_CTL_SET_QOS (0x10): sync Linux nice tier to Darwin QoS.
             let cmd = a[0];
@@ -2814,8 +2871,14 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_crossarch_trap => Sys::fail(d::ENOTSUP_),
         B_fsctl | B_ffsctl => {
             // (path or fd, request, data, options): file-system private requests (APFS 'J'
-            // group, ...). Reads answer zeroes: no snapshot, sealed state or device status.
+            // group, ...). Unhandled reads return zeroed status.
             let req = a[1] as u32;
+            if req == bsd_fs::storage::APFSIOC_ENTITLED_RESERVE && bsd_fs::storage::capacity().is_some() {
+                return bsd_fs::storage::reserve_query(num == B_ffsctl, a[0], a[2]);
+            }
+            if let Some(result) = bsd_fs::attribution::request(req, num == B_ffsctl, a[0], a[2]) {
+                return result;
+            }
             let len = (req >> 16) & 0x1fff;
             ilog!(
                 kMissing,
@@ -2878,6 +2941,21 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_workgroups_and_qos_agree_with_the_advertised_cpu_count() {
+        let cores = Sys::ok(bsd_sysctl::ncpu() as u64);
+        for logical in 0..=1 {
+            assert_eq!(qos_max_parallelism(0, 2 | logical, 0), cores);
+            for qos in 1..=6 {
+                assert_eq!(qos_max_parallelism(qos, logical, 0), cores);
+            }
+        }
+        for (qos, flags, reserved) in [(0, 0, 0), (7, 0, 0), (1, 2, 0), (1, 8, 0), (1, 1, 1)] {
+            assert_eq!(qos_max_parallelism(qos, flags, reserved), Sys::fail(d::EINVAL_));
+        }
+        assert_eq!(qos_max_parallelism(1, 4, 0), Sys::fail(d::ENOTSUP_));
+    }
 
     #[test]
     fn termios_round_trip() {

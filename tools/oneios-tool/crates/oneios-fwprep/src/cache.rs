@@ -34,18 +34,7 @@ const fn branch(from: u64, to: u64) -> u32 {
     0x1400_0000 | (((to.wrapping_sub(from)) >> 2) as u32 & 0x03ff_ffff)
 }
 
-// Code patches, by unslid address (a patch already made is left; expect, where given, is
-// what must be there otherwise). New ones go here; `fwprep cache -patch-only` adds them to
-// a prepared cache.
-const CODE_PATCHES: &[CodePatch] = &[
-    // QuartzCore: no Metal device exists, so the window server composites in software.
-    // CA::WindowServer::AccelServer::renderer() becomes a jump to Server::sw_renderer().
-    CodePatch { addr: 0x184301bb4, expect: &[0xd503_237f], words: &[branch(0x184301bb4, 0x1846713d8)] },
-    // CAMetalContextCreate() waits 30 s for an IOAcceleratorES service: return NULL at once.
-    CodePatch { addr: 0x1846ba540, expect: &[], words: &[0xd280_0000, 0xd65f_03c0] },
-];
-
-// The same two patches for the QuartzCore of watchOS 27.2 (24S118, Watch7,1). The words this
+// QuartzCore CPU fallback for watchOS 27.2 (24S118, Watch7,1). The words this
 // list replaces are kept beside the cache (RESTORE_FILE), and ikernel puts them back at load
 // where the GPU's host runs.
 const WATCH_CODE_PATCHES: &[CodePatch] = &[
@@ -61,7 +50,7 @@ pub(crate) const MAC_CODE_PATCHES: &[CodePatch] =
     &[CodePatch { addr: 0x181e8c00c, expect: &[0x3955_6108], words: &[0x5280_0008] }];
 
 // iOS 27.2.1 (24B156, iPhone18,2 / V54AP): shares QuartzCore's AccelServer::renderer and
-// CAMetalContextCreate addresses with iPhone14,7 (24B156) — restored in memory by ikernel's
+// CAMetalContextCreate addresses with iPhone14,7 and iPad14,1 (24B156) — restored in memory by ikernel's
 // restore_metal_compositor() when --gpu runs — plus OneiOS's hosted SCALE_FIXUPS_3X
 // -[CADisplayMode preferredScale] @3x fixup (subcache .01 mapped at 0x180400000, offsets
 // 0x3f9d744 and 0x3f9d758), which stays active with and without a GPU.
@@ -465,12 +454,14 @@ struct PatchContext {
 
 impl PatchContext {
     fn select_code_patches(dir: &Path) -> Self {
-        let mut patches = CODE_PATCHES;
+        // An unrecognized cache still gets normal slide and host instruction
+        // preparation. It must never inherit another cache's fixed addresses.
+        let mut patches: &[CodePatch] = &[];
         let mut uuid = String::new();
         if let Ok(f) = fs::File::open(dir.join("dyld_shared_cache_arm64e")) {
-            let mut raw = [0u8; 16];
-            if f.read_exact_at(&mut raw, 0x58).is_ok() {
-                let id = hex(&raw);
+            let mut header = [0u8; 0x68];
+            if f.read_exact_at(&mut header, 0).is_ok() && header.starts_with(b"dyld_v1") {
+                let id = hex(&header[0x58..]);
                 if let Some(p) = patches_by_cache(&id) {
                     patches = p;
                     if restore_for_gpu_by_cache(&id) {
@@ -480,10 +471,6 @@ impl PatchContext {
             }
         }
         Self { patches, replaced: Mutex::new(Replaced { uuid, words: HashMap::new() }) }
-    }
-
-    fn default_patches() -> Self {
-        Self { patches: CODE_PATCHES, replaced: Mutex::new(Replaced { uuid: String::new(), words: HashMap::new() }) }
     }
 
     fn apply_code_patches(&self, b: &mut [u8]) -> Result<usize> {
@@ -756,8 +743,13 @@ where
 /// install a subcache may be unpacked before the main file, so leave the small
 /// UUID-dependent patch list for `patch_cache` once all files are present.
 pub fn prepare_cache_file(path: &Path, o: Options, patch: bool) -> Result<()> {
-    let ctx = patch.then(PatchContext::default_patches);
-    prepare_cache_file_with(path, o, ctx.as_ref())
+    if !patch {
+        return prepare_cache_file_with(path, o, None);
+    }
+    let dir = path.parent().ok_or_else(|| errorf!("missing cache directory"))?;
+    let ctx = PatchContext::select_code_patches(dir);
+    prepare_cache_file_with(path, o, Some(&ctx))?;
+    ctx.save_restore_files(dir)
 }
 
 fn prepare_cache_file_with(path: &Path, o: Options, ctx: Option<&PatchContext>) -> Result<()> {
@@ -834,7 +826,24 @@ fn map_file(path: &Path, f: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<()> 
 
 /// patch_cache makes the code patches alone, in a prepared cache: for a patch added since.
 pub fn patch_cache(dir: &Path) -> Result<()> {
-    let ctx = PatchContext::select_code_patches(dir);
+    patch_cache_with(dir, PatchContext::select_code_patches(dir))
+}
+
+/// The original phone and tablet profiles also use this QuartzCore layout.
+/// Only the installer has their model and SystemVersion. Require both there,
+/// and check every original word before writing, just as for the V54 cache.
+pub(crate) fn patch_installed_cache(dir: &Path, device: &str, root: &Path) -> Result<()> {
+    let mut ctx = PatchContext::select_code_patches(dir);
+    if ctx.patches.is_empty()
+        && matches!(device, crate::install::PHONE_DEVICE | "iPad14,1")
+        && crate::install::root_build(root)? == "24B156"
+    {
+        ctx.patches = &IPHONE18_2_24B156_CODE_PATCHES[..WINDOW_SERVER_PATCHES];
+    }
+    patch_cache_with(dir, ctx)
+}
+
+fn patch_cache_with(dir: &Path, ctx: PatchContext) -> Result<()> {
     let all = glob_cache_files(dir)?;
     for p in all {
         let base = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1371,7 +1380,7 @@ mod tests {
 
     fn ctx_of(uuid: &str, words: &[(u64, u32)]) -> PatchContext {
         PatchContext {
-            patches: CODE_PATCHES,
+            patches: &[],
             replaced: Mutex::new(Replaced { uuid: uuid.to_string(), words: words.iter().copied().collect() }),
         }
     }
@@ -1433,17 +1442,76 @@ mod tests {
         assert_eq!(read_text(&dir.join(APPS_RESTORE_FILE)), format!("uuid {UUID}\n1c3c03cfc 00000004\n"));
     }
 
+    fn write_main_cache(dir: &Path, uuid: &str) {
+        let mut main = vec![0u8; 0x200];
+        main[..15].copy_from_slice(b"dyld_v1  arm64e");
+        main[0x58..0x68].copy_from_slice(&u128::from_str_radix(uuid, 16).unwrap().to_be_bytes());
+        write_file(dir.join("dyld_shared_cache_arm64e"), &main, 0o644).unwrap();
+    }
+
+    fn quartzcore_subcache() -> Vec<u8> {
+        let mut sub = patch_cache_file(0x48);
+        for (i, patch) in IPHONE18_2_24B156_CODE_PATCHES[..WINDOW_SERVER_PATCHES].iter().enumerate() {
+            put_u64_le(&mut sub, 0x40 + i * 32, patch.addr - 0x40);
+            for (j, &word) in patch.expect.iter().enumerate() {
+                put_u32_le(&mut sub, (i + 1) * 0x1000 + 0x40 + j * 4, word);
+            }
+        }
+        sub
+    }
+
+    #[test]
+    fn unrecognized_cache_preserves_metal_at_old_quartzcore_addresses() {
+        let dir = TempDir::new();
+        // Both addresses are mapped and all three words even match the old
+        // version. That is insufficient to identify a new V54 cache.
+        let sub = quartzcore_subcache();
+        let path = dir.join("dyld_shared_cache_arm64e.01");
+        write_file(&path, &sub, 0o644).unwrap();
+        prepare_cache_file(&path, Options::default(), true).unwrap();
+        assert_eq!(read_file(&path).unwrap(), sub);
+        write_main_cache(dir.path(), "0123456789abcdef0123456789abcdef");
+        prepare_cache_file(&path, Options::default(), true).unwrap();
+        prepare_cache(dir.path(), Options::default(), |_, _| {}).unwrap();
+        patch_cache(dir.path()).unwrap();
+        patch_installed_cache(dir.path(), crate::install::PHONE_V54_DEVICE, dir.path()).unwrap();
+        assert_eq!(read_file(&path).unwrap(), sub);
+        assert!(!dir.join(RESTORE_FILE).exists());
+    }
+
+    #[test]
+    fn legacy_compositor_requires_the_original_system_and_both_function_signatures() {
+        let dir = TempDir::new();
+        let cs = dir.join("System/Library/CoreServices");
+        mkdir_all(&cs, 0o755).unwrap();
+        let set_build = |build: &str| {
+            let value = crate::plistx::dict([("ProductBuildVersion", crate::plistx::s(build))]);
+            write_file(cs.join("SystemVersion.plist"), &crate::plistx::marshal_xml(&value).unwrap(), 0o644).unwrap();
+        };
+        write_main_cache(dir.path(), "0123456789abcdef0123456789abcdef");
+        let path = dir.join("dyld_shared_cache_arm64e.01");
+        for device in [crate::install::PHONE_DEVICE, "iPad14,1"] {
+            let mut sub = quartzcore_subcache();
+            write_file(&path, &sub, 0o644).unwrap();
+            set_build("99Z123");
+            patch_installed_cache(dir.path(), device, dir.path()).unwrap();
+            assert_eq!(read_file(&path).unwrap(), sub);
+            set_build("24B156");
+            patch_installed_cache(dir.path(), device, dir.path()).unwrap();
+            let patched = read_file(&path).unwrap();
+            assert_eq!(words(&patched, &[0x1040, 0x2040, 0x2044]), vec![0x140d_be09, 0xd280_0000, 0xd65f_03c0]);
+            put_u32_le(&mut sub, 0x2044, 0);
+            write_file(&path, &sub, 0o644).unwrap();
+            assert!(patch_installed_cache(dir.path(), device, dir.path()).is_err());
+            assert_eq!(read_file(&path).unwrap(), sub);
+        }
+    }
+
     #[test]
     fn test_iphone18_2_24b156_preferred_scale_3x_patch_is_idempotent() {
         let dir_guard = TempDir::new();
         let dir = dir_guard.path();
-        // Minimal main cache header with the 24B156 iPhone18,2 UUID at offset 0x58.
-        let mut main = vec![0u8; 0x200];
-        main[..15].copy_from_slice(b"dyld_v1  arm64e");
-        let uuid_bytes: Vec<u8> =
-            (0..16).map(|i| u8::from_str_radix(&IPHONE18_2_24B156_CACHE_UUID[i * 2..i * 2 + 2], 16).unwrap()).collect();
-        main[0x58..0x68].copy_from_slice(&uuid_bytes);
-        write_file(dir.join("dyld_shared_cache_arm64e"), &main, 0o644).unwrap();
+        write_main_cache(dir, IPHONE18_2_24B156_CACHE_UUID);
 
         // Subcache .01 with one mapping covering 0x18439d000..0x18439e000 at file offset 0x1000.
         let mut sub = vec![0u8; 0x2000];

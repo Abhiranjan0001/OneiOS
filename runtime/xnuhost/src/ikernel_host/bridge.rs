@@ -58,8 +58,10 @@ pub struct Paths {
     pub root_parent: String,
     pub battery_socket: String,
     pub torch_socket: String,
-    /// Select the SM-S928 camera torch and station/Wonder coexistence policies.
+    /// The flashlight route is independent of the SM-S928 network and thermal policies.
+    pub torch_mode: TorchMode,
     pub s24_ultra: bool,
+    pub s25_ultra: bool,
     pub touch_wake: WakePolicy,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
@@ -75,6 +77,7 @@ pub struct Paths {
     pub baseband_socket: String,
     /// Opt-in gate for Boot #19 A/B validation (`native-cellular=1` / `ONEIOS_IKERNEL_BASEBAND=1`)
     pub baseband_enabled: bool,
+    pub s25_pdn: bool,
     /// Use simulated QRTR/QMUX endpoint (`ONEIOS_BASEBAND_SIM=1`, host tests)
     pub baseband_sim: bool,
     /// Host-served VideoToolbox paravirtualization codec socket (`<scratch>/codec.sock`, empty to disable)
@@ -94,6 +97,10 @@ pub struct Paths {
     pub pen_mirror: bool,
     pub panel_width: u32,
     pub panel_height: u32,
+    /// Panel density in pixels per inch (the value ikernel is told with `--panel`), used to size touch rim snap.
+    pub touch_panel_height_mm: u32,
+    /// Top/bottom touch rim snap in millimetres (0 disables; the S26 Ultra row sets 5).
+    pub touch_rim_mm: u32,
     /// Host-written thermal pressure level file (`<scratch>/thermal.level`, empty to disable)
     pub thermal_level_file: String,
     /// Guest-visible mirror of Apple's thermal pressure level (`<ikernel-root>/private/var/oneios/run/thermal.level`)
@@ -120,7 +127,9 @@ impl Default for Paths {
             root_parent: String::new(),
             battery_socket: String::new(),
             torch_socket: String::new(),
+            torch_mode: TorchMode::SysfsFirst,
             s24_ultra: false,
+            s25_ultra: false,
             touch_wake: WakePolicy::Disabled,
             haptic_socket: String::new(),
             camera_socket: String::new(),
@@ -129,6 +138,7 @@ impl Default for Paths {
             gnss_socket: String::new(),
             baseband_socket: String::new(),
             baseband_enabled: false,
+            s25_pdn: false,
             baseband_sim: false,
             codec_socket: String::new(),
             carplay_enabled: false,
@@ -142,6 +152,8 @@ impl Default for Paths {
             pen_mirror: false,
             panel_width: 0,
             panel_height: 0,
+            touch_panel_height_mm: 0,
+            touch_rim_mm: 0,
             thermal_level_file: String::new(),
             guest_thermal_level_file: String::new(),
             thermal_cap_dwell_ms: 0,
@@ -199,6 +211,13 @@ fn environmental_sensor_mask(has: impl Fn(SensorKind) -> bool) -> u8 {
 }
 
 impl Bridge {
+    pub(super) fn s25_pdn(&self) -> bool {
+        self.paths.s25_pdn
+    }
+
+    pub(super) fn is_s24_ultra(&self) -> bool {
+        self.paths.s24_ultra
+    }
     pub fn new(cpus: usize, paths: Paths) -> Arc<Bridge> {
         Self::new_with_control(cpus, paths, None)
     }
@@ -362,8 +381,9 @@ impl Bridge {
                 b.key();
             }
         });
+        let rim = super::touch::Rim::from_mm(self.paths.touch_rim_mm, self.paths.touch_panel_height_mm);
         *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
-            Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake);
+            Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake, rim);
         if self.paths.pen_enabled {
             let kg_pen = boost;
             let on_pen_touch = Box::new(move || {
@@ -378,8 +398,14 @@ impl Bridge {
                 panel_height: self.paths.panel_height.max(1),
                 mode: super::touch::pen_mode_from_env(),
             };
+            let pen_volume = self.volume.clone();
+            let on_pen_mute = Box::new(move || {
+                let muted = pen_volume.toggle_muted();
+                logi!("ikernel: audio: speaker {}", if muted { "muted" } else { "unmuted" });
+                muted
+            });
             *self.pen.lock().unwrap_or_else(|e| e.into_inner()) =
-                PenReader::start(self.panel.clone(), pcfg, on_pen_touch);
+                PenReader::start(self.panel.clone(), pcfg, on_pen_touch, on_pen_mute);
         }
         if !self.paths.bt_disabled && !self.paths.bt_socket.is_empty() {
             let coex =
@@ -391,8 +417,11 @@ impl Bridge {
             *self.gnss.lock().unwrap_or_else(|e| e.into_inner()) = GnssServer::start(self.paths.gnss_socket.clone());
         }
         if self.paths.baseband_enabled && !self.paths.baseband_socket.is_empty() {
-            *self.baseband.lock().unwrap_or_else(|e| e.into_inner()) =
-                BasebandServer::start(self.paths.baseband_socket.clone(), self.paths.baseband_sim);
+            *self.baseband.lock().unwrap_or_else(|e| e.into_inner()) = BasebandServer::start_configured(
+                self.paths.baseband_socket.clone(),
+                self.paths.baseband_sim,
+                self.paths.s25_pdn.then(|| self.paths.scratch.clone()),
+            );
         }
         if !self.paths.codec_socket.is_empty() && !self.paths.bin.is_empty() {
             let helper = format!("{}/oneios-encoder", self.paths.bin);
@@ -426,6 +455,7 @@ impl Bridge {
         });
         let tcfg = ThermalConfig {
             case_first: self.paths.s24_ultra && std::env::var_os("ONEIOS_THERMAL_SOC").is_none(),
+            s25_ultra: self.paths.s25_ultra,
             pressure_file: (!self.paths.thermal_level_file.is_empty()).then(|| self.paths.thermal_level_file.clone()),
             guest_pressure_file: (!self.paths.guest_thermal_level_file.is_empty())
                 .then(|| self.paths.guest_thermal_level_file.clone()),
@@ -554,7 +584,7 @@ impl Bridge {
                     if let Some(mut prev) = torch.lock().unwrap_or_else(|e| e.into_inner()).take() {
                         prev.stop();
                     }
-                    let handle = TorchHandle::start(sock, camera.clone(), paths.s24_ultra);
+                    let handle = TorchHandle::start(sock, camera.clone(), "", paths.torch_mode);
                     if stopped.load(Ordering::Acquire) {
                         if let Some(mut h) = handle {
                             h.stop();
@@ -885,17 +915,20 @@ impl Drop for SysfsTorch {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TorchMode {
+pub enum TorchMode {
     SysfsFirst,
     HelperFirst,
     HelperOnly,
 }
 
 impl TorchMode {
-    fn select(s24: bool, backend: &str) -> Self {
+    pub(super) fn select(model: &str, backend: &str) -> Self {
+        // On the S24 Ultra and base S25 (#308), accepting a write to the first
+        // Qualcomm switch does not prove that it controls the rear LED.
+        let prefer_helper = model.starts_with("SM-S928") || model.starts_with("SM-S931");
         if backend.eq_ignore_ascii_case("helper") {
             Self::HelperOnly
-        } else if s24 && !backend.eq_ignore_ascii_case("sysfs") {
+        } else if prefer_helper && !backend.eq_ignore_ascii_case("sysfs") {
             Self::HelperFirst
         } else {
             Self::SysfsFirst
@@ -1053,12 +1086,7 @@ struct TorchHandle {
 }
 
 impl TorchHandle {
-    fn start(sock: UnixStream, source: SharedCamera, s24: bool) -> Option<Self> {
-        let backend = std::env::var("ONEIOS_TORCH_BACKEND").unwrap_or_default();
-        Self::start_with_mode(sock, source, "", TorchMode::select(s24, &backend))
-    }
-
-    fn start_with_mode(sock: UnixStream, source: SharedCamera, sysfs_root: &str, mode: TorchMode) -> Option<Self> {
+    fn start(sock: UnixStream, source: SharedCamera, sysfs_root: &str, mode: TorchMode) -> Option<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_t = stop.clone();
         let sock_wake = sock.try_clone().ok();
@@ -1150,7 +1178,7 @@ fn drain_coalesced_requests(
     (coalesced, eof_after, proto_err)
 }
 
-/// Serves `torch.sock` with the shared camera HAL on SM-S928 or direct sysfs on other phones.
+/// Serves `torch.sock` using the selected camera helper or direct sysfs route.
 /// Coalesces rapid bursts and guarantees LED OFF + One UI current restoration on EOF or `Bridge::stop()`.
 fn torch_link_main(mut sock: UnixStream, source: SharedCamera, sysfs_root: &str, mode: TorchMode, stop: &AtomicBool) {
     let mut controller = TorchController::open(source, sysfs_root, mode);
@@ -1320,6 +1348,19 @@ mod tests {
     }
 
     #[test]
+    fn torch_camera_preference_is_model_scoped_and_overridable() {
+        for model in ["SM-S931U", "SM-S931B", "SM-S928B"] {
+            assert_eq!(TorchMode::select(model, ""), TorchMode::HelperFirst, "{model}");
+            assert_eq!(TorchMode::select(model, "sysfs"), TorchMode::SysfsFirst);
+            assert_eq!(TorchMode::select(model, "helper"), TorchMode::HelperOnly);
+        }
+        for model in ["SM-S936B", "SM-S938U", "SM-S948B", ""] {
+            assert_eq!(TorchMode::select(model, ""), TorchMode::SysfsFirst, "{model}");
+            assert_eq!(TorchMode::select(model, "HELPER"), TorchMode::HelperOnly);
+        }
+    }
+
+    #[test]
     fn torch_hal_uses_acknowledged_steps_instead_of_writable_qcom_nodes() {
         use onecamera::msg::{self, Kind, Msg};
         use onecamera::pod::Pod;
@@ -1355,10 +1396,7 @@ mod tests {
                 }
             }
         });
-        assert_eq!(TorchMode::select(false, ""), TorchMode::SysfsFirst);
-        assert_eq!(TorchMode::select(true, "sysfs"), TorchMode::SysfsFirst);
-        assert_eq!(TorchMode::select(false, "helper"), TorchMode::HelperOnly);
-        let mut torch = TorchController::open(source, root, TorchMode::select(true, ""));
+        let mut torch = TorchController::open(source, root, TorchMode::select("SM-S931U", ""));
         assert_eq!(torch.backend_name(), "camera-helper");
         assert_eq!(torch.status().max_strength, 5);
         assert!(!torch.apply(TorchRequest::On(0.99592274)));
@@ -1388,11 +1426,12 @@ mod tests {
 
         let (mut peer, host) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let mut handle = TorchHandle::start_with_mode(
+        // An unavailable camera helper still falls back to the direct switch (#308).
+        let mut handle = TorchHandle::start(
             host,
             SharedCamera::from_path(String::new()),
             dir.to_str().unwrap(),
-            TorchMode::SysfsFirst,
+            TorchMode::select("SM-S931U", ""),
         )
         .unwrap();
 

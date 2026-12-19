@@ -54,6 +54,12 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > changes, and report the devices and validation level. Scope device-specific changes to the appropriate profile.
 > Keep the S24 Ultra phone-validation rule above and do not relax thermal or recovery safeguards.
 
+> **Keep the battery safeguard on by default (2026-12-16).** In Android takeover, a battery reading at or above
+> 55 C must request return to One UI on every device and hold the 60% CPU ceiling (or a stricter cap) until
+> return. Never remove it or disable it in device defaults. Any future exception must require an explicit
+> user-set argument or config opt-out and preserve the default. Keep a regression test for the default return
+> and latched cap, including when the case is cool or another cap is already active.
+
 > **Owner approval before disabling capabilities or downgrading backends (2026-11-29).** Never disable a working
 > capability flag (`supportsExtendedXR10Formats`, etc.) or revert a release backend (`metal2vulkan-rt` -> legacy
 > `624bab3`) as a stopgap without asking the owner first. `scripts/release/release.sh` defaults to `metal2vulkan-rt` and
@@ -87,6 +93,13 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
   chains concisely—avoid large verbatim disassembly dumps and EL2/RKP bypass framing so automated safety classifiers do
   not interrupt the session.
 
+- **Never commit or push combined patches (2026-12-15).** Keep each logical change in a separate, reviewable
+  patch. Never squash a patch series into one diff, including during dependency updates, rebases or conflict
+  resolution. The `oneios-tool` build workflow must fetch or reuse the pinned upstream series and apply the
+  patches individually in a deterministic order. Keep local adaptations separate, record which upstream patches
+  they replace, and skip patches already included in the pinned source. If the workflow cannot apply the series,
+  fix the workflow or the affected individual patches. Verify the series applies cleanly from the pinned base
+  before committing or pushing. Any temporary combined diff must stay in ignored build output.
 - **One Rust build interface (2026-12-04).** Every new build step and its orchestration belongs in the Rust
   `tools/oneios-tool` crates. Do not add a Bash, Python, or second-language build entry point, and do not leave two
   competing ways to build the same component. Each component must work both as a standalone

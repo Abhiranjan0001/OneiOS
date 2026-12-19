@@ -314,6 +314,26 @@ mod tests {
 
     #[test]
     fn words() {
+        // These switches are process-global in production. Keep the test
+        // mutations out of the process running the other encoder tests.
+        const CHILD: &str = "ONEIOS_ENCODER_SWITCHES_TEST_CHILD";
+        if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "switches::tests::words", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .expect("start isolated encoder switch test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("ENCODER_SWITCHES_CHILD_OK"),
+                "isolated switch test failed: {}\\n{}\\n{}",
+                output.status,
+                stdout,
+                stderr
+            );
+            return;
+        }
         for w in ["main10", "8bit", "nv12"] {
             let t = TenBit::parse(w).unwrap();
             assert_eq!((t.as_str(), TenBit::from_u8(t as u8)), (w, t));
@@ -348,5 +368,6 @@ mod tests {
         from_helper_args(["av1-td"].into_iter());
         assert!(decoder_av1_td());
         set_decoder_av1_td(false);
+        println!("ENCODER_SWITCHES_CHILD_OK");
     }
 }

@@ -46,9 +46,10 @@ pub struct HostDevice {
     pub config: &'static [&'static str],
     /// environment defaults NAME=VALUE for the bridges (a variable already set wins)
     pub env: &'static [&'static str],
-    /// session-mode=takeover (the opt-in "Android takeover" session, docs/booter.md 2.9d) is allowed on this phone.
-    /// false: xnuhost refuses that mode at its start (exit 2) and `xnuhost --host-info` says takeover=no, which the
-    /// OneOS switch reads before it stops anything. The default session (session-mode=hosted) never reads this.
+    /// session-mode=takeover (the opt-in "Android takeover" session, docs/booter.md 2.9d) was tested on this phone.
+    /// false: the takeover still runs, untested: `xnuhost --host-info` says takeover=untested, the OneOS switch and
+    /// the session log a warning, and the OneOS app warns before the switch. The default session (session-mode=hosted)
+    /// never reads this.
     pub takeover: bool,
 }
 
@@ -326,6 +327,9 @@ static TABLE: [HostDevice; 21] = [
     // not a default here: session-mode=takeover turns it on (xnuhost's config), session-mode=hosted keeps it off on every
     // phone. The native-touchscreen priority (xnuhost's input::accept_touch) and the cpu-hw-trip-* exclusion (thermal)
     // already apply on every phone.
+    // haptics defaults to the AIDL vibrator HAL (`hw-backend-haptics=treble`): on the S26 Ultra's 6.12 kernel
+    // sec_vibrator_inputff rejects EVIOCSFF FF_PERIODIC/FF_SINE with EINVAL (SM-S948B event6, 2026-12-16), while
+    // the HAL v3 (capabilities 0x3c) plays the continuous vibration path cleanly (verified with bridgectl).
     // hz=60 and clocks-top=oneui [F YMGPwcca/OneiOS integration/sm8850-upstream, deploy/sm8850-upstream/README.md,
     // SM-S948B S948BXXS4BZIG, 2026-12-07; not booted with this row]: the fork's physical sessions of upstream's runtime
     // run the guest at hz=60 (its session.conf) with One UI's CPU ceilings kept through the takeover (2ced4b8a).
@@ -358,6 +362,8 @@ static TABLE: [HostDevice; 21] = [
             "hz=60",
             "clocks-top=oneui",
             "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+            "hw-backend-haptics=treble",
+            "touch-rim-mm=5",
         ],
         env: &[
             "ONEIOS_BRIGHT_MAX=2300",
@@ -482,9 +488,12 @@ static TABLE: [HostDevice; 21] = [
     // sec_touchscreen, composer3). [F] the DRM facts: /dev/dri/renderD128 reports the amdgpu UAPI, version 3.42.0,
     // device 0x73a0, family 147 (AMDGPU_FAMILY_XCLIPSE), 2 CUs, 1 shader engine; /dev/udmabuf 64 MiB / 1024 runs.
     // The panel: the DRM connector's modes 1080x2340@120/60 [F]. No KGSL (Xclipse 530 on sgpu/amdgpu).
-    // gpu=2d [I] (2026-12-05, the first path): the 3D renderer is the A56's Xclipse 540 (GFX11) plug-in, untested on
-    // this older GFX10.3 part, so the first A55 boot composites on the CPU. gpu=auto (or the image's xnuhost.conf)
-    // can try the renderer later, once a phone has run its self-test.
+    // gpu=auto (2026-12-18, #377; gpu=2d before): the session tries the Xclipse 530 (GFX10.3) with the radeonsi Metal
+    // plug-in the runtime ships for 20F66 (Mesa 0007 maps an Xclipse GFX 10 to GFX10_3; the contributor ran Metal on
+    // this GPU in the 0.3.2 fork build). The start-time self-test runs on the ram-heap dma-bufs (never a udmabuf, which
+    // this sgpu faults on), and xnuhost lays the session out as 2D when the plug-in is missing or the self-test fails
+    // (gpu3d_amdgpu::early_2d, docs/a56-gpu.md 2). Not yet booted on an A55 with this default [U]; gpu=2d in the
+    // image's xnuhost.conf or on the command line keeps it 2D.
     // The guest frame 720x1560 @2x at 60 Hz [I]: the A56's (the same 360x780 points as 1080x2340 @3x, 2.25x fewer
     // pixels for the CPU compositor; the display helper scales it to the panel). return-graceful-ms=4000 [I] (the
     // same hosted kernel 0106 window as the A56's); astc=0 (as the A56: ASTC was measured on an Adreno phone only).
@@ -505,7 +514,7 @@ static TABLE: [HostDevice; 21] = [
         socs: &["s5e8845"],
         platforms: &["s5e8845"],
         config: &[
-            "gpu=2d",
+            "gpu=auto",
             "panel-fallback=1080x2340@120",
             "width=720",
             "height=1560",

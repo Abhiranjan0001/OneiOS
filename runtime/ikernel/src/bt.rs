@@ -571,7 +571,7 @@ pub struct HciShim {
     pub mask_known: bool,
     pub err_rd: bool,
     pub err_wr: bool,
-    /// Set by Broadcom VSC `0xfce2` sub-op `0x1e` (AirDrop/Continuity duplicate-filter bypass); cleared by `0x0c03`.
+    /// Set by Broadcom VSC `0xfce2` sub-op `0x1e` (AirDrop/Continuity duplicate-filter bypass); cleared after a successful HCI Reset.
     pub dup_bypass: bool,
 }
 
@@ -579,6 +579,12 @@ impl Default for HciShim {
     fn default() -> Self {
         Self { vsc_empty: true, mask_known: false, err_rd: false, err_wr: false, dup_bypass: false }
     }
+}
+
+/// Match only the controller's successful Reset Command Complete, including the H4 byte.
+/// A queued or rejected reset leaves the existing links and scan policy in force.
+fn reset_complete(frame: &[u8]) -> bool {
+    matches!(frame, [H4_EVENT, 0x0e, 4, _, 0x03, 0x0c, 0])
 }
 
 impl HciShim {
@@ -589,10 +595,6 @@ impl HciShim {
             return None;
         }
         let op = u16::from_le_bytes([cmd[1], cmd[2]]);
-        if op == 0x0c03 {
-            self.dup_bypass = false;
-            return None;
-        }
         if op == 0xfce2 && cmd.len() >= 12 && cmd[4] == 0x1e {
             self.dup_bypass = (cmd[8] | cmd[9] | cmd[10] | cmd[11]) != 0;
         }
@@ -653,6 +655,10 @@ impl HciShim {
         let mut changed = false;
         if ev.len() < 7 || ev[0] != H4_EVENT || ev[1] != 0x0e || usize::from(ev[2]) + 3 != ev.len() {
             return false;
+        }
+        if reset_complete(ev) {
+            self.dup_bypass = false;
+            return false; // state changed; packet unchanged
         }
         let op = u16::from_le_bytes([ev[4], ev[5]]);
         // 0x1002 Read_Local_Supported_Commands (7 + 64 bytes): expose Erroneous Data Reporting bits (handled locally).
@@ -1015,6 +1021,7 @@ fn track_active_handles(handles: &mut Vec<u16>, frame: &[u8]) {
         return;
     }
     match frame[1] {
+        0x0e if reset_complete(frame) => handles.clear(),
         // Connection Complete (0x03): status[3], handle[4..6]
         0x03 if frame.len() >= 6 && frame[3] == 0x00 => {
             let h = u16::from_le_bytes([frame[4], frame[5]]) & 0x0fff;
@@ -1104,9 +1111,6 @@ impl SkShared {
             self.tx_cmds += 1;
             if local {
                 self.local_answers += 1;
-            }
-            if op == 0x0c03 {
-                self.active_handles.clear();
             }
             if self.cmd_trace.len() < SK_INIT_TRACE_MAX {
                 let suffix = if local { "*" } else { "" };
@@ -3051,6 +3055,34 @@ mod tests {
     }
 
     #[test]
+    fn skywalk_keeps_live_acl_until_reset_is_confirmed() {
+        let mut st = SkShared::new(-1);
+        let classic = vec![H4_ACL, 0x41, 0x20, 1, 0, 1];
+        let le = vec![H4_ACL, 0x42, 0x20, 1, 0, 2];
+        st.push_rx(vec![H4_EVENT, 3, 11, 0, 0x41, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+        let mut connected = vec![H4_EVENT, 0x3e, 19, 1, 0, 0x42, 0];
+        connected.resize(22, 0);
+        st.push_rx(connected);
+        let reset = [H4_COMMAND, 0x03, 0x0c, 0];
+        assert!(st.shim.local_answer(&reset).is_none());
+        st.record_tx_locked(&reset, false);
+        st.push_rx(classic.clone());
+        assert_eq!(st.rx_queue.back().unwrap().0, classic);
+        st.push_rx(vec![H4_EVENT, 0x0e, 4, 1, 0x03, 0x0c, 0x0c]);
+        st.push_rx(le.clone());
+        assert_eq!(st.rx_queue.back().unwrap().0, le);
+        assert_eq!(st.diag_acl_dropped, 0);
+
+        st.record_tx_locked(&reset, false);
+        st.push_rx(vec![H4_EVENT, 0x0e, 4, 1, 0x03, 0x0c, 0]);
+        let queued = st.rx_queue.len();
+        st.push_rx(classic);
+        st.push_rx(le);
+        assert_eq!(st.rx_queue.len(), queued);
+        assert_eq!(st.diag_acl_dropped, 2);
+    }
+
+    #[test]
     fn hci_shim_answers_vscs_and_handles_airdrop_dup_bypass() {
         let mut shim = HciShim::default();
 
@@ -3069,9 +3101,22 @@ mod tests {
         assert!(shim.fix_command(&mut ext_scan));
         assert_eq!(ext_scan[5], 0x00);
 
-        // HCI Reset clears dup_bypass and is NOT locally swallowed.
+        // Reset is forwarded. Only a successful Command Complete cancels the guest scan policy.
         let reset = [H4_COMMAND, 0x03, 0x0c, 0x00];
         assert!(shim.local_answer(&reset).is_none());
+        assert!(shim.dup_bypass);
+        for mut event in [
+            vec![H4_EVENT, 0x0e, 4, 1, 0x03, 0x0c, 0x0c], // Command Disallowed
+            vec![H4_EVENT, 0x0e, 4, 1, 0x03, 0x10, 0],    // unrelated command
+            vec![H4_EVENT, 0x0e, 5, 1, 0x03, 0x0c, 0, 0], // unexpected extra byte
+        ] {
+            assert!(!shim.fix_event(&mut event));
+            assert!(shim.dup_bypass);
+        }
+        let mut scan = [H4_COMMAND, 0x0c, 0x20, 2, 1, 1];
+        assert!(shim.fix_command(&mut scan));
+        assert_eq!(scan[5], 0);
+        assert!(!shim.fix_event(&mut [H4_EVENT, 0x0e, 4, 1, 0x03, 0x0c, 0]));
         assert!(!shim.dup_bypass);
 
         // Write_LE_Host_Support (0x0c6d) clears Simultaneous_LE_Host.

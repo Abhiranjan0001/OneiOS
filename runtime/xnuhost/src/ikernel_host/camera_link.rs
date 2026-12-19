@@ -7,6 +7,8 @@
 //! HAL or Camera2 NDK with fallback), sends the 16-byte `[preview_w, preview_h, still_w, still_h]` LE header, and
 //! streams NV12 frames (`[tag: u8 (0=preview, 1=still), ts_ns: u64 LE, Y, UV]`) on `Event::Frame` via `poll(2)` +
 //! `eventfd` (zero polling loops).
+//! Byte 3 opts into RAW16 stills. Tag 3 carries sensor dimensions and the original
+//! Bayer samples, with the rotation for guest-side processing in the sensor metadata.
 //!
 //! Rotation matches Android `SENSOR_ORIENTATION` to iOS landscape-right (`(orientation + 270) % 360`):
 //! - `0°` (standard rear `90°` mount) with `stride == width`: send the ring reader's snapshot without repacking.
@@ -27,9 +29,11 @@ use onecamera::link::{Camera, Event};
 use onecamera::meta::{CAM_STILL_MAX_HEIGHT, CAM_STILL_MAX_WIDTH};
 use onecamera::msg::{CameraControl, ControlState, ManualFocus, MeteringRegion};
 use onecamera::proto::{
-    OcCamera, OcFrame, OC_FACING_BACK, OC_FACING_FRONT, OC_FRAME_BYTES_MAX, OC_MAX_HEIGHT, OC_MAX_WIDTH, OC_ROLE_FRONT,
-    OC_ROLE_TELE3, OC_ROLE_TELE5, OC_ROLE_ULTRAWIDE, OC_ROLE_WIDE,
+    OcCamera, OcFrame, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_RAW16, OC_FRAME_BYTES_MAX, OC_MAX_HEIGHT, OC_MAX_WIDTH,
+    OC_RAW_HEADER_BYTES, OC_RAW_STILL_BYTES_MAX, OC_ROLE_FRONT, OC_ROLE_TELE3, OC_ROLE_TELE5, OC_ROLE_ULTRAWIDE,
+    OC_ROLE_WIDE,
 };
+use onecamera::ring::ReadError;
 use xh_core::{loge, logi};
 
 pub const MODE_BACK: u8 = 5;
@@ -39,6 +43,11 @@ pub const MODE_TELE3: u8 = 0x12;
 pub const MODE_TELE5: u8 = 0x13;
 
 pub const CMD_STILL: u8 = 1;
+// A legacy server ignores this one-byte command. Only opted-in peers
+// receive the tag 2 record before a preview whose sensor state changed.
+const CMD_FEEDBACK: u8 = 2;
+const CMD_RAW_STILL: u8 = 3;
+const START_OPTIONS_WINDOW: Duration = Duration::from_millis(40);
 pub const OP_SELECT_ROLE: u8 = 0x10;
 pub const OP_AF_MODE: u8 = 0x14;
 pub const OP_AF_TRIGGER: u8 = 0x15;
@@ -57,6 +66,7 @@ pub const OP_RESET_CONTROLS: u8 = 0x21;
 /// Optional pre-start preview target resolution `[width: u32 LE, height: u32 LE]`.
 pub const OP_SET_SIZE: u8 = 0x22;
 pub const OP_FOCUS_POSITION: u8 = 0x23;
+pub const OP_RAW_RENDERED: u8 = 0x24;
 
 const MAX_CTRL_PAYLOAD: usize = 64;
 const DEFAULT_W: u32 = 1920;
@@ -76,6 +86,9 @@ const PEER_SNDBUF_BYTES: libc::c_int = 4 * 1024 * 1024;
 pub enum GuestCommand {
     /// Legacy 1-byte still shutter trigger (`0x01`).
     Still,
+    Feedback,
+    RawStill,
+    RawRendered(u8),
     /// Multi-lens role selection (`OC_ROLE_*`).
     SelectRole(u32),
     /// Live capture control (AF, AE, exposure bias, ISO, duration, zoom, flash, reset).
@@ -96,6 +109,25 @@ pub struct ControlStreamParser {
 }
 
 impl ControlStreamParser {
+    // iKernel sends the mode before open() returns in the guest. A warm helper
+    // can be ready before the provider sends its first options. Bound the wait
+    // from the selector, including helper setup, and keep Stop interruptible.
+    fn initial_batch(&mut self, fd: RawFd, stop: RawFd, opened: Instant, out: &mut Vec<GuestCommand>) -> bool {
+        let left = START_OPTIONS_WINDOW.saturating_sub(opened.elapsed());
+        if !left.is_zero() {
+            let mut fds = [
+                libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: stop, events: libc::POLLIN, revents: 0 },
+            ];
+            // SAFETY: two valid stack descriptors, with a single bounded wait.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, left.as_millis() as i32) };
+            if fds[1].revents != 0 || (rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted) {
+                return false;
+            }
+        }
+        self.read_batch(fd, out)
+    }
+
     // Each byte can finish at most one command. Leave excess bytes in the
     // level-triggered socket and retain only the current partial payload.
     fn read_batch(&mut self, fd: RawFd, out: &mut Vec<GuestCommand>) -> bool {
@@ -126,6 +158,10 @@ impl ControlStreamParser {
                 (None, _) => {
                     if b == CMD_STILL {
                         out.push(GuestCommand::Still);
+                    } else if b == CMD_FEEDBACK {
+                        out.push(GuestCommand::Feedback);
+                    } else if b == CMD_RAW_STILL {
+                        out.push(GuestCommand::RawStill);
                     } else if b >= 0x10 {
                         self.opcode = Some(b);
                         self.expected_len = None;
@@ -221,6 +257,7 @@ fn decode_extended_command(opcode: u8, payload: &[u8]) -> Option<GuestCommand> {
         OP_FLASH_MODE if payload.len() == 1 => Some(GuestCommand::Control(CameraControl::FlashMode(payload[0]))),
         OP_TORCH_LEVEL if payload.len() == 4 => Some(GuestCommand::Torch(read_u32_le(payload, 0).min(1000))),
         OP_RESET_CONTROLS if payload.is_empty() => Some(GuestCommand::Control(CameraControl::Reset)),
+        OP_RAW_RENDERED if payload.len() == 1 && payload[0] <= 4 => Some(GuestCommand::RawRendered(payload[0])),
         OP_SET_SIZE if payload.len() == 8 => {
             let w = read_u32_le(payload, 0);
             let h = read_u32_le(payload, 4);
@@ -332,6 +369,11 @@ fn same_uid(fd: RawFd) -> bool {
 /// Only offsets change on a short write. The helper's ring coalesces new preview
 /// frames while controls, camera switches and shutdown remain responsive.
 struct StreamTx {
+    feedback: bool,
+    raw_still: bool,
+    sending_raw: bool,
+    pending_renders: u32,
+    last_feedback: Option<(u32, u32)>,
     prefix: Vec<u8>,
     raw: Vec<u8>,
     packet: Vec<u8>,
@@ -344,7 +386,12 @@ struct StreamTx {
 impl StreamTx {
     fn new() -> Self {
         Self {
-            prefix: Vec::with_capacity(16 + HEADER_LEN),
+            prefix: Vec::with_capacity(16 + 6 + HEADER_LEN),
+            feedback: false,
+            raw_still: false,
+            sending_raw: false,
+            pending_renders: 0,
+            last_feedback: None,
             raw: vec![0; OC_FRAME_BYTES_MAX as usize],
             packet: Vec::new(),
             packed: false,
@@ -358,6 +405,20 @@ impl StreamTx {
         self.off < self.prefix.len() + self.bytes
     }
 
+    fn raw_rendered(&mut self, status: u8) {
+        if self.pending_renders != 0 {
+            self.pending_renders -= 1;
+            let result = match status {
+                1 => "ok (vImage)",
+                2 => "ok (software fallback)",
+                3 => "ok (Apple CIRAWFilter)",
+                4 => "ok (Apple CIImage DNG)",
+                _ => "failed",
+            };
+            logi!("ikernel: camera: RAW16 guest render {}", result);
+        }
+    }
+
     fn remaining_ms(&self, stall_timeout_ms: i32) -> i32 {
         let limit = Duration::from_millis(stall_timeout_ms.max(1) as u64);
         limit.saturating_sub(self.last_progress.elapsed()).as_millis().clamp(0, i32::MAX as u128) as i32
@@ -367,11 +428,59 @@ impl StreamTx {
         self.is_busy() && self.last_progress.elapsed() >= Duration::from_millis(stall_timeout_ms.max(1) as u64)
     }
 
+    fn read_still(&mut self, camera: &Camera, role: u32, frame: &mut OcFrame) -> Result<(), ReadError> {
+        // TooBig returns the verified header without consuming the slot. Retry once
+        // with exactly the required bytes. Do not copy the previous preview on growth.
+        match camera.still_frame_for_role(role, frame, &mut self.raw) {
+            Err(ReadError::TooBig) => {
+                let needed = frame.bytes as usize;
+                if needed <= self.raw.len() || needed > OC_RAW_STILL_BYTES_MAX {
+                    return Err(ReadError::Corrupt);
+                }
+                self.raw = vec![0; needed];
+                camera.still_frame_for_role(role, frame, &mut self.raw)
+            }
+            result => result,
+        }
+    }
+
     fn send_frame(&mut self, fd: RawFd, frame: &OcFrame, tag: u8, ts_ns: u64, target: (u32, u32)) -> Result<(), ()> {
         let rotation = sensor_to_guest_rotation(frame.orientation);
+        if frame.format == OC_FMT_RAW16 {
+            // Do not rotate or resize Bayer data: that would change its CFA pattern.
+            // The 16-byte connection header continues to describe the guest's NV12 outputs.
+            if !self.raw_still
+                || tag != 1
+                || !(2..=CAM_STILL_MAX_WIDTH).contains(&frame.width)
+                || !(2..=CAM_STILL_MAX_HEIGHT).contains(&frame.height)
+                || frame.stride != frame.width * 2
+                || frame.bytes as usize != OC_RAW_HEADER_BYTES + (frame.stride * frame.height) as usize
+                || frame.bytes as usize > self.raw.len()
+            {
+                return Err(());
+            }
+            self.raw[124..128].copy_from_slice(&rotation.to_le_bytes());
+            self.sending_raw = true;
+            self.prefix.push(CMD_RAW_STILL);
+            self.prefix.extend_from_slice(&ts_ns.to_le_bytes());
+            self.prefix.extend_from_slice(&frame.width.to_le_bytes());
+            self.prefix.extend_from_slice(&frame.height.to_le_bytes());
+            self.packed = false;
+            self.bytes = frame.bytes as usize;
+            self.last_progress = Instant::now();
+            return self.flush(fd);
+        }
         let dims = rotated_dimensions(frame.width, frame.height, rotation);
         let used = (frame.bytes as usize).min(self.raw.len());
         let tight = frame.width as usize * frame.height as usize * 3 / 2;
+        if tag == 0 && self.feedback {
+            let current = (frame.role, frame.reserved[1]);
+            if self.last_feedback != Some(current) {
+                self.prefix.extend_from_slice(&[2, frame.role as u8]);
+                self.prefix.extend_from_slice(&current.1.to_le_bytes());
+                self.last_feedback = Some(current);
+            }
+        }
         if dims == target && rotation == 0 && frame.stride == frame.width && used >= tight && tight > 0 {
             self.prefix.push(tag);
             self.prefix.extend_from_slice(&ts_ns.to_le_bytes());
@@ -426,6 +535,9 @@ impl StreamTx {
             self.off += n as usize;
             self.last_progress = Instant::now();
         }
+        if std::mem::take(&mut self.sending_raw) {
+            self.pending_renders = self.pending_renders.saturating_add(1);
+        }
         self.prefix.clear();
         self.off = 0;
         self.bytes = 0;
@@ -458,40 +570,60 @@ pub fn select_camera_for_role(primary_role: u32, cameras: &[OcCamera]) -> Option
         OC_ROLE_WIDE | OC_ROLE_ULTRAWIDE | OC_ROLE_TELE3 | OC_ROLE_TELE5 => OC_FACING_BACK as u32,
         _ => return None,
     };
-    let chosen = cameras
+    // Choose the closest wider field of view that can be cropped to the request.
+    // A 5x camera cannot zoom out to 3x. Never start a missing or opposite-facing camera.
+    let c = cameras
         .iter()
-        .find(|c| c.role == primary_role)
-        .or_else(|| {
-            // If Tele5 was requested on a phone with only Tele3 (or vice versa), prefer the other telephoto before Wide.
-            match primary_role {
-                OC_ROLE_TELE5 => cameras.iter().find(|c| c.role == OC_ROLE_TELE3),
-                OC_ROLE_TELE3 => cameras.iter().find(|c| c.role == OC_ROLE_TELE5),
-                _ => None,
-            }
+        .filter(|c| {
+            c.facing == wanted_facing
+                && matches!(
+                    (c.role, c.facing as i32),
+                    (OC_ROLE_FRONT, OC_FACING_FRONT)
+                        | (OC_ROLE_WIDE | OC_ROLE_ULTRAWIDE | OC_ROLE_TELE3 | OC_ROLE_TELE5, OC_FACING_BACK)
+                )
         })
-        .or_else(|| {
-            if wanted_facing == OC_FACING_BACK as u32 {
-                cameras.iter().find(|c| c.role == OC_ROLE_WIDE)
-            } else {
-                None
-            }
-        })
-        .or_else(|| cameras.iter().find(|c| c.facing == wanted_facing));
-    let (role, req_w, req_h, orientation) = match chosen {
-        Some(c) => {
-            let (w, h) = if c.max_width >= 2 && c.max_height >= 2 {
-                (c.max_width.clamp(320, DEFAULT_W) & !1, c.max_height.clamp(240, DEFAULT_H) & !1)
-            } else {
-                (DEFAULT_W, DEFAULT_H)
-            };
-            (c.role, w, h, c.orientation)
-        }
-        None => {
-            let default_orient = if primary_role == OC_ROLE_FRONT { 270 } else { 90 };
-            (primary_role, DEFAULT_W, DEFAULT_H, default_orient)
-        }
+        .min_by_key(|c| {
+            let delta = nominal_zoom_tenths(primary_role) - nominal_zoom_tenths(c.role);
+            (delta < 0, delta.abs())
+        })?;
+    let (w, h) = if c.max_width >= 2 && c.max_height >= 2 {
+        (c.max_width.clamp(320, DEFAULT_W) & !1, c.max_height.clamp(240, DEFAULT_H) & !1)
+    } else {
+        (DEFAULT_W, DEFAULT_H)
     };
-    Some((role, req_w, req_h, orientation))
+    Some((c.role, w, h, c.orientation))
+}
+
+// The V54 provider sends a lens-relative ratio after OP_SELECT_ROLE. On phones with
+// fewer lenses a role change can therefore need a new crop without a HAL restart.
+fn nominal_zoom_tenths(role: u32) -> i32 {
+    match role {
+        OC_ROLE_ULTRAWIDE => 5,
+        OC_ROLE_TELE3 => 30,
+        OC_ROLE_TELE5 => 50,
+        _ => 10,
+    }
+}
+
+fn zoom_scale(requested: u32, actual: u32, cameras: &[OcCamera]) -> f32 {
+    let equiv =
+        |role| cameras.iter().find(|c| c.role == role && c.facing == OC_FACING_BACK as u32).map_or(0, |c| c.equiv35_mm);
+    let base = match actual {
+        OC_ROLE_TELE3 | OC_ROLE_TELE5 => {
+            onecamera::proto::Role::from_wire(actual).unwrap().tele_base_zoom(equiv(OC_ROLE_WIDE), equiv(actual))
+        }
+        _ => nominal_zoom_tenths(actual) as f32 / 10.0,
+    };
+    (nominal_zoom_tenths(requested) as f32 / 10.0) / base
+}
+
+fn routed_control(ctrl: CameraControl, ratio: f32) -> CameraControl {
+    let CameraControl::ZoomRatio(z) = ctrl else { return ctrl };
+    if ratio != 1.0 {
+        // Logical cameras may support ratios under unity. The backend applies its own limits.
+        return CameraControl::ZoomRatio((z * ratio).clamp(0.5, 100.0));
+    }
+    ctrl
 }
 
 /// Selects the target still capture dimensions `(width, height)` for `role`, targeting the full high-resolution
@@ -527,13 +659,18 @@ fn forward_control(camera: &Camera, controls: &mut ControlState, ctrl: CameraCon
 
 /// Replays active user controls (AF mode/region, AE mode/lock/EV bias/region, ISO, duration, flash) onto the
 /// newly selected lens after a live `SelectRole` switch so exposure bias / AE lock / AF settings persist across
-/// 0.6x / 1x / 3x / 5x lens switches. Digital zoom is intentionally not carried across distinct optical lenses.
+/// 0.5x / 1x / 3x / 5x lens switches. Digital zoom is intentionally not carried across distinct optical lenses.
 fn replay_controls_for_role(camera: &Camera, controls: &ControlState, rotation_cw: u32) {
     if let Some(m) = controls.af_mode.filter(|_| controls.manual_focus.is_none()) {
         let _ = camera.set_control(CameraControl::AfMode(m));
     }
     if let Some(r) = controls.af_region {
         let _ = camera.set_control(orient_control(CameraControl::AfRegion(r), rotation_cw));
+    }
+    // A new lens in AUTO/MACRO starts idle. Refocus the selected point once,
+    // without relocking continuous AF or resurrecting a cancelled scan.
+    if controls.af_trigger == 1 && matches!(controls.af_mode, Some(1 | 2)) && controls.manual_focus.is_none() {
+        let _ = camera.set_control(CameraControl::AfTrigger(1));
     }
     if let Some(focus) = controls.manual_focus {
         let control = match focus {
@@ -569,15 +706,18 @@ fn replay_controls_for_role(camera: &Camera, controls: &ControlState, rotation_c
 /// (`MODE_BACK`, `MODE_FRONT`, `MODE_ULTRAWIDE`, `MODE_TELE3`, or `MODE_TELE5`). Falls back by lens facing if a
 /// non-standard Android device assigned a different focal-length role to its rear camera.
 pub fn select_camera(mode: u8, cameras: &[OcCamera]) -> Option<(u32, u32, u32, u32)> {
-    let primary_role = match mode {
+    select_camera_for_role(mode_role(mode)?, cameras)
+}
+
+fn mode_role(mode: u8) -> Option<u32> {
+    Some(match mode {
         MODE_BACK => OC_ROLE_WIDE,
         MODE_FRONT => OC_ROLE_FRONT,
         MODE_ULTRAWIDE => OC_ROLE_ULTRAWIDE,
         MODE_TELE3 => OC_ROLE_TELE3,
         MODE_TELE5 => OC_ROLE_TELE5,
         _ => return None,
-    };
-    select_camera_for_role(primary_role, cameras)
+    })
 }
 
 /// One pool for the camera server's lifetime. Reopening a lens must not leave a new
@@ -717,6 +857,43 @@ pub fn pack_nv12_rotated(
     true
 }
 
+/// A live lens switch keeps the first lens's wire dimensions. Sample stills at
+/// pixel centres with one scale on both axes, so a 16:9 preview fallback does
+/// not stretch into a 4:3 photo. Rotate in the same pass. C is 1 for Y, 2 for UV.
+fn resize_still_plane<const C: usize>(
+    src: &[u8],
+    stride: usize,
+    rotated: (usize, usize),
+    rotation: u32,
+    dst: &mut [u8],
+    dst_w: usize,
+) {
+    let (rw, rh) = rotated;
+    let dst_h = dst.len() / (dst_w * C);
+    let step = (((rw << 16) + dst_w / 2) / dst_w).min(((rh << 16) + dst_h / 2) / dst_h) as i64;
+    // Split the source byte offset into independent column and row contributions.
+    let (x_stride, y_stride) = if matches!(rotation, 90 | 270) { (stride, C) } else { (C, stride) };
+    let axis = |i: usize, len: usize, extent: usize, pitch: usize, flip: bool| {
+        let i = if flip { len - 1 - i } else { i };
+        let max = ((extent - 1) as i64) << 16;
+        let pos = ((max + (2 * i as i64 + 1 - len as i64) * step) / 2).clamp(0, max) as usize;
+        let lo = pos >> 16;
+        (lo * pitch, (lo + 1).min(extent - 1) * pitch, ((pos >> 8) & 255) as u32)
+    };
+    parallel_rows(dst, dst_h, dst_w * C, &|start, strip| {
+        for (dy, row) in strip.chunks_exact_mut(dst_w * C).enumerate() {
+            let (y0, y1, fy) = axis(start + dy, dst_h, rh, y_stride, matches!(rotation, 180 | 270));
+            for (dx, pixel) in row.as_chunks_mut::<C>().0.iter_mut().enumerate() {
+                let (x0, x1, fx) = axis(dx, dst_w, rw, x_stride, matches!(rotation, 90 | 180));
+                for (channel, byte) in pixel.iter_mut().enumerate() {
+                    let mix = |y| u32::from(src[y + x0 + channel]) * (256 - fx) + u32::from(src[y + x1 + channel]) * fx;
+                    *byte = ((mix(y0) * (256 - fy) + mix(y1) * fy + 32768) >> 16) as u8;
+                }
+            }
+        }
+    });
+}
+
 /// Rotates (`0`, `90`, `180`, `270` deg CW) and scales an NV12 frame into exact `(dst_w, dst_h)` wire packet dimensions
 /// using multi-threaded row strips (`parallel_rows`, never single-threaded). Used when a mid-stream `SelectRole` lens
 /// switch negotiates a different still or preview size than the already-sent `camera.sock` header so photos are never
@@ -760,6 +937,11 @@ pub fn pack_nv12_rotated_resized(
     out[1..HEADER_LEN].copy_from_slice(&ts_ns.to_le_bytes());
 
     let (dst_y, dst_uv) = out[HEADER_LEN..].split_at_mut(dw * dh);
+    if tag == 1 {
+        resize_still_plane::<1>(src_y, s, (rot_w, rot_h), rot, dst_y, dw);
+        resize_still_plane::<2>(src_uv, s, (rot_cw, rot_ch), rot, dst_uv, dst_cw);
+        return true;
+    }
     let (src_cw_max, src_ch_max) = (sw / 2 - 1, src_ch - 1);
     parallel_rows(dst_y, dh, dw, &|start_dy, strip| {
         for (local_dy, dst_row) in strip.chunks_exact_mut(dw).enumerate() {
@@ -1133,6 +1315,13 @@ fn close_helper(helper: &mut Option<HelperSession>) {
     }
 }
 
+fn raw_camera_allowed(setting: Option<&std::ffi::OsStr>, is_s26: bool) -> bool {
+    match setting {
+        Some(value) => value != std::ffi::OsStr::new("0"),
+        None => !is_s26,
+    }
+}
+
 fn stream_peer(
     peer: OwnedFd,
     incoming: &mut Incoming,
@@ -1147,6 +1336,13 @@ fn stream_peer(
     let Some(mode) = read_mode_byte(peer.as_raw_fd(), stop.as_raw_fd(), stopped) else {
         return;
     };
+    let opened = Instant::now();
+    // Native iKernel does not run the hosted session's host_env_apply. Detect the
+    // physical S26 when no override is supplied; other devices keep RAW by default.
+    let raw_setting = std::env::var_os("ONEIOS_CAMERA_RAW");
+    let is_s26 = raw_setting.is_none()
+        && onebridges::hw::host_read("", "").is_ok_and(|facts| facts.model.starts_with("SM-S948"));
+    let raw_allowed = raw_camera_allowed(raw_setting.as_deref(), is_s26);
 
     if helper.as_ref().is_some_and(|h| h.camera.is_gone()) {
         logi!("ikernel: camera: previous helper exited; respawning");
@@ -1177,21 +1373,25 @@ fn stream_peer(
     // AF/AE/Zoom overrides sent right after open("/dev/idroid-camera-stream")) before opening the HAL stream.
     let mut parser = ControlStreamParser::default();
     let mut initial_cmds = Vec::new();
-    if !parser.read_batch(peer.as_raw_fd(), &mut initial_cmds) {
+    if !parser.initial_batch(peer.as_raw_fd(), stop.as_raw_fd(), opened, &mut initial_cmds) {
         return;
     }
+    let Some(mut requested_role) = mode_role(mode) else { return };
     let mut selected = select_camera(mode, &session.cameras);
     let mut requested_size: Option<(u32, u32)> = None;
     let mut initial_controls = Vec::new();
     let mut initial_torch: Option<u32> = None;
     let mut initial_stills = 0u32;
+    let mut feedback = false;
+    let mut raw_still = false;
     for cmd in initial_cmds {
         match cmd {
             GuestCommand::SelectRole(r) => {
                 if let Some(sel) = select_camera_for_role(r, &session.cameras) {
-                    if selected.is_some_and(|old| old.0 != sel.0) {
+                    if requested_role != r {
                         initial_controls.retain(|c| !matches!(c, CameraControl::ZoomRatio(_)));
                     }
+                    requested_role = r;
                     selected = Some(sel);
                 }
             }
@@ -1199,6 +1399,9 @@ fn stream_peer(
             GuestCommand::Control(c) => initial_controls.push(c),
             GuestCommand::Torch(lvl) => initial_torch = Some(lvl),
             GuestCommand::Still => initial_stills = initial_stills.saturating_add(1),
+            GuestCommand::Feedback => feedback = true,
+            GuestCommand::RawStill => raw_still = raw_allowed,
+            GuestCommand::RawRendered(_) => {} // No still delivered on this connection yet.
         }
     }
     let Some((mut role, mut req_w, mut req_h, default_orientation)) = selected else {
@@ -1237,6 +1440,7 @@ fn stream_peer(
         signal_eventfd(notify_cb.wake_fd.as_raw_fd());
     })));
     let mut active_rotation = sensor_to_guest_rotation(default_orientation);
+    let mut zoom_factor = zoom_scale(requested_role, role, &session.cameras);
     let mut active_controls = ControlState::default();
     let still_req = select_still_size_for_role(role, &session.cameras);
     logi!(
@@ -1249,7 +1453,7 @@ fn stream_peer(
         still_req,
         session.camera.pid()
     );
-    if let Err(e) = session.camera.start_with_still(role, req_w, req_h, DEFAULT_FPS, still_req) {
+    if let Err(e) = session.camera.start_with_raw_still(role, req_w, req_h, DEFAULT_FPS, still_req, raw_still) {
         loge!("ikernel: camera: start role {} failed (errno {}); recycling helper", role, e);
         close_helper(helper);
         return;
@@ -1257,7 +1461,12 @@ fn stream_peer(
     // As with a live lens switch, queue controls behind Start so they reach
     // the selected backend even if opening it required a teardown and retry.
     for ctrl in initial_controls {
+        let ctrl = routed_control(ctrl, zoom_factor);
         forward_control(&session.camera, &mut active_controls, ctrl, active_rotation);
+    }
+    if zoom_factor != 1.0 && active_controls.zoom_ratio.is_none() {
+        let zoom = routed_control(CameraControl::ZoomRatio(1.0), zoom_factor);
+        forward_control(&session.camera, &mut active_controls, zoom, active_rotation);
     }
     // Send after Start on the ordered helper socket so the HAL patches the active
     // capture request instead of engaging an idle torch lock before opening the lens.
@@ -1268,6 +1477,8 @@ fn stream_peer(
     let mut frame = OcFrame::default();
     let mut still_frame = OcFrame::default();
     let mut tx = StreamTx::new();
+    tx.feedback = feedback;
+    tx.raw_still = raw_still;
     let mut last_preview_ts_ns = 0u64;
     let mut last_still_ts_ns = 0u64;
     let mut header_sent = false;
@@ -1400,6 +1611,10 @@ fn stream_peer(
             }
             for cmd in cmds.drain(..) {
                 match cmd {
+                    GuestCommand::Feedback => tx.feedback = true,
+                    // A late opt-in applies at the next lens open. Do not interrupt preview.
+                    GuestCommand::RawStill => tx.raw_still = raw_allowed,
+                    GuestCommand::RawRendered(status) => tx.raw_rendered(status),
                     GuestCommand::Still => {
                         if stream_started {
                             enqueue_still(
@@ -1417,7 +1632,12 @@ fn stream_peer(
                         }
                     }
                     GuestCommand::Control(ctrl) => {
+                        let ctrl = routed_control(ctrl, zoom_factor);
                         forward_control(&session.camera, &mut active_controls, ctrl, active_rotation);
+                        if zoom_factor != 1.0 && ctrl == CameraControl::Reset {
+                            let zoom = routed_control(CameraControl::ZoomRatio(1.0), zoom_factor);
+                            forward_control(&session.camera, &mut active_controls, zoom, active_rotation);
+                        }
                     }
                     GuestCommand::SetSize(sw, sh) => {
                         // Resolution changes only apply before the 16-byte wire header is committed.
@@ -1430,9 +1650,14 @@ fn stream_peer(
                         let _ = session.camera.set_torch(role, lvl);
                     }
                     GuestCommand::SelectRole(wanted_role) => {
+                        if wanted_role == requested_role {
+                            continue;
+                        }
                         if let Some((new_role, new_w, new_h, new_orient)) =
                             select_camera_for_role(wanted_role, &session.cameras)
                         {
+                            requested_role = wanted_role;
+                            let same_lens = new_role == role;
                             if new_role != role {
                                 let new_rot = sensor_to_guest_rotation(new_orient);
                                 let (target_w, target_h) =
@@ -1464,9 +1689,14 @@ fn stream_peer(
                                 expected_start_seq += 1;
                                 start_deadline =
                                     Instant::now() + Duration::from_millis(timeouts.start_ack_ms.max(1) as u64);
-                                if let Err(e) =
-                                    session.camera.start_with_still(role, req_w, req_h, DEFAULT_FPS, target_still)
-                                {
+                                if let Err(e) = session.camera.start_with_raw_still(
+                                    role,
+                                    req_w,
+                                    req_h,
+                                    DEFAULT_FPS,
+                                    target_still,
+                                    tx.raw_still,
+                                ) {
                                     loge!(
                                         "ikernel: camera: switch to role {} failed (errno {}); recycling helper",
                                         role,
@@ -1478,6 +1708,11 @@ fn stream_peer(
                                 }
                                 // Start stops the old lens and resets its controls before opening the new one.
                                 replay_controls_for_role(&session.camera, &active_controls, active_rotation);
+                            }
+                            zoom_factor = zoom_scale(requested_role, role, &session.cameras);
+                            if same_lens || zoom_factor != 1.0 {
+                                let zoom = routed_control(CameraControl::ZoomRatio(1.0), zoom_factor);
+                                forward_control(&session.camera, &mut active_controls, zoom, active_rotation);
                             }
                         }
                     }
@@ -1538,11 +1773,7 @@ fn stream_peer(
         }
         // Deliver any completed dedicated still frame matched by request tag before preview frames.
         if stream_started && header_sent && notify.still_ready.swap(false, Ordering::AcqRel) {
-            let needed_still_bytes = (session.camera.still_slot_bytes() as usize).max(OC_FRAME_BYTES_MAX as usize);
-            if tx.raw.len() < needed_still_bytes {
-                tx.raw.resize(needed_still_bytes, 0);
-            }
-            if session.camera.still_frame_for_role(role, &mut still_frame, &mut tx.raw).is_ok()
+            if tx.read_still(&session.camera, role, &mut still_frame).is_ok()
                 && still_frame.status == 0
                 && still_frame.bytes > 0
             {
@@ -1754,6 +1985,130 @@ mod tests {
         assert_eq!(select_camera(MODE_FRONT, &front_zero), Some((OC_ROLE_FRONT, 1920, 1080, 270)));
 
         assert_eq!(select_camera(99, &uw_only), None);
+    }
+
+    #[test]
+    fn raw_startup_handles_guest_options_and_stop() {
+        use std::io::Write;
+        let (host, mut guest) = std::os::unix::net::UnixStream::pair().unwrap();
+        let stop = new_eventfd().unwrap();
+        let mut parser = ControlStreamParser::default();
+        let mut commands = Vec::new();
+        guest.write_all(&[CMD_RAW_STILL, CMD_FEEDBACK, OP_SELECT_ROLE, 1, 3, CMD_STILL]).unwrap();
+        assert!(parser.initial_batch(host.as_raw_fd(), stop.as_raw_fd(), Instant::now(), &mut commands));
+        assert_eq!(
+            commands,
+            [GuestCommand::RawStill, GuestCommand::Feedback, GuestCommand::SelectRole(3), GuestCommand::Still]
+        );
+        signal_eventfd(stop.as_raw_fd());
+        assert!(!parser.initial_batch(host.as_raw_fd(), stop.as_raw_fd(), Instant::now(), &mut commands));
+        commands.clear();
+        parser.feed(&[OP_RAW_RENDERED, 1], &mut commands).unwrap();
+        parser.feed(&[1, OP_RAW_RENDERED, 1, 0, OP_RAW_RENDERED, 1, 2], &mut commands).unwrap();
+        assert_eq!(
+            commands,
+            [GuestCommand::RawRendered(1), GuestCommand::RawRendered(0), GuestCommand::RawRendered(2)]
+        );
+        parser.feed(&[OP_RAW_RENDERED, 1, 3, OP_RAW_RENDERED, 1, 4], &mut commands).unwrap();
+        assert_eq!(&commands[3..], &[GuestCommand::RawRendered(3), GuestCommand::RawRendered(4)]);
+        assert!(parser.feed(&[OP_RAW_RENDERED, 1, 5], &mut commands).is_err());
+    }
+
+    #[test]
+    fn raw_camera_default_is_scoped_and_explicit_setting_wins() {
+        use std::ffi::OsStr;
+        assert!(!raw_camera_allowed(None, true));
+        assert!(raw_camera_allowed(None, false));
+        assert!(raw_camera_allowed(Some(OsStr::new("1")), true));
+        assert!(!raw_camera_allowed(Some(OsStr::new("0")), false));
+    }
+
+    #[test]
+    fn raw_still_requires_opt_in_and_preserves_sensor_order_and_framing() {
+        use std::io::Read;
+        let (fd, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut tx = StreamTx::new();
+        tx.feedback = true;
+        let frame = OcFrame {
+            width: 4,
+            height: 2,
+            stride: 8,
+            format: OC_FMT_RAW16,
+            orientation: 270,
+            bytes: (OC_RAW_HEADER_BYTES + 16) as u32,
+            ..Default::default()
+        };
+        let timestamp = 0x0102_0304_0506_0708u64;
+        let send = |tx: &mut StreamTx, frame: &OcFrame, tag| {
+            tx.send_frame(fd.as_raw_fd(), frame, tag, timestamp, (4000, 3000))
+        };
+        assert!(send(&mut tx, &frame, 1).is_err());
+        tx.raw_still = true;
+        assert!(send(&mut tx, &frame, 0).is_err());
+        assert!(send(&mut tx, &OcFrame { stride: 10, ..frame }, 1).is_err());
+        assert!(send(&mut tx, &OcFrame { bytes: frame.bytes - 1, ..frame }, 1).is_err());
+        assert!(send(&mut tx, &OcFrame { width: u32::MAX, ..frame }, 1).is_err());
+        assert!(!tx.is_busy());
+        tx.raw[..124].fill(0x64);
+        let samples = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        tx.raw[OC_RAW_HEADER_BYTES..frame.bytes as usize].copy_from_slice(&samples);
+        send(&mut tx, &frame, 1).unwrap();
+        assert_eq!(tx.pending_renders, 1);
+        tx.raw_rendered(1);
+        tx.raw_rendered(0);
+        assert_eq!(tx.pending_renders, 0);
+        assert!(tx.packet.is_empty());
+        let mut bytes = [0; 17 + OC_RAW_HEADER_BYTES + 16];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes[0], 3);
+        assert_eq!(bytes[1..9], timestamp.to_le_bytes());
+        assert_eq!(bytes[9..13], 4u32.to_le_bytes());
+        assert_eq!(bytes[13..17], 2u32.to_le_bytes());
+        assert_eq!(bytes[17..17 + 124], [0x64; 124]);
+        assert_eq!(bytes[17 + 124..17 + 128], 180u32.to_le_bytes());
+        assert_eq!(bytes[17 + 128..], samples);
+        // A later lens can fall back to ordinary NV12 on this same socket.
+        let yuv = OcFrame { format: onecamera::proto::OC_FMT_NV12, stride: 4, bytes: 12, orientation: 90, ..frame };
+        tx.send_frame(fd.as_raw_fd(), &yuv, 1, 9, (4, 2)).unwrap();
+        peer.read_exact(&mut bytes[..HEADER_LEN + 12]).unwrap();
+        assert_eq!(bytes[0], 1);
+        assert_eq!(bytes[1..9], 9u64.to_le_bytes());
+    }
+
+    #[test]
+    fn preview_feedback_requires_opt_in_and_tracks_lens_changes() {
+        use std::io::Read;
+        let (fd, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut tx = StreamTx::new();
+        let mut frame = OcFrame {
+            width: 2,
+            height: 2,
+            stride: 2,
+            bytes: 6,
+            orientation: 90,
+            role: 1,
+            reserved: [0, 0xfe70_0f80],
+            ..Default::default()
+        };
+        let mut commands = vec![];
+        ControlStreamParser::default().feed(&[CMD_FEEDBACK, CMD_STILL], &mut commands).unwrap();
+        assert_eq!(commands, [GuestCommand::Feedback, GuestCommand::Still]);
+        for (enabled, role, tag, record) in
+            [(false, 1, 0, false), (true, 1, 0, true), (true, 1, 0, false), (true, 2, 1, false), (true, 2, 0, true)]
+        {
+            tx.feedback = enabled;
+            frame.role = role;
+            tx.send_frame(fd.as_raw_fd(), &frame, tag, 3, (2, 2)).unwrap();
+            let mut bytes = [0; HEADER_LEN + 6];
+            peer.read_exact(&mut bytes).unwrap();
+            if record {
+                assert_eq!(&bytes[..6], &[2, role as u8, 128, 15, 112, 254]);
+                assert_eq!(bytes[6], tag);
+                peer.read_exact(&mut bytes[..6]).unwrap();
+            } else {
+                assert_eq!(bytes[0], tag);
+            }
+        }
     }
 
     #[test]
@@ -2360,6 +2715,38 @@ mod tests {
         // Phone with Tele3 but no Tele5 falls back Tele5 -> Tele3.
         let with_tele3 = [cam(OC_ROLE_WIDE, OC_FACING_BACK, 90), cam(OC_ROLE_TELE3, OC_FACING_BACK, 90)];
         assert_eq!(select_camera_for_role(OC_ROLE_TELE5, &with_tele3).unwrap().0, OC_ROLE_TELE3);
+        assert_eq!(select_camera(MODE_FRONT, &with_tele3), None);
+        assert_eq!(select_camera(MODE_BACK, &dual[1..]), None);
+        let with_tele5 = [cam(OC_ROLE_TELE5, OC_FACING_BACK, 90), cam(OC_ROLE_WIDE, OC_FACING_BACK, 90)];
+        assert_eq!(select_camera(MODE_TELE3, &with_tele5).unwrap().0, OC_ROLE_WIDE);
+    }
+
+    #[test]
+    fn missing_lens_preserves_zoom_across_the_role_boundary() {
+        use CameraControl::ZoomRatio;
+        let routed_control = |ctrl, requested, actual| routed_control(ctrl, zoom_scale(requested, actual, &[]));
+        assert_eq!(routed_control(ZoomRatio(1.0), OC_ROLE_TELE5, OC_ROLE_TELE3), ZoomRatio(5.0 / 3.0));
+        assert_eq!(routed_control(ZoomRatio(1.5), OC_ROLE_TELE3, OC_ROLE_WIDE), ZoomRatio(4.5));
+        assert_eq!(routed_control(ZoomRatio(1.0), OC_ROLE_ULTRAWIDE, OC_ROLE_WIDE), ZoomRatio(0.5));
+        assert_eq!(routed_control(ZoomRatio(1.0), OC_ROLE_WIDE, OC_ROLE_WIDE), ZoomRatio(1.0));
+        assert_eq!(routed_control(ZoomRatio(1.585), OC_ROLE_FRONT, OC_ROLE_FRONT), ZoomRatio(1.585));
+        assert_eq!(routed_control(CameraControl::AfMode(4), OC_ROLE_TELE5, OC_ROLE_WIDE), CameraControl::AfMode(4));
+    }
+
+    #[test]
+    fn physical_tele_crops_are_relative_to_the_reported_wide_lens() {
+        let cam = |role, equiv35_mm| OcCamera { role, facing: OC_FACING_BACK as u32, equiv35_mm, ..Default::default() };
+        let s24 = [cam(OC_ROLE_WIDE, 22), cam(OC_ROLE_TELE3, 61), cam(OC_ROLE_TELE5, 113)];
+        assert_eq!(zoom_scale(OC_ROLE_TELE3, OC_ROLE_TELE3, &s24), 1.0);
+        assert_eq!(zoom_scale(OC_ROLE_TELE5, OC_ROLE_TELE5, &s24), 1.0);
+        let other = [cam(OC_ROLE_WIDE, 24), cam(OC_ROLE_TELE3, 48), cam(OC_ROLE_TELE5, 96)];
+        assert_eq!(zoom_scale(OC_ROLE_TELE3, OC_ROLE_TELE3, &other), 1.5);
+        assert_eq!(zoom_scale(OC_ROLE_TELE5, OC_ROLE_TELE5, &other), 1.25);
+        assert_eq!(zoom_scale(OC_ROLE_TELE5, OC_ROLE_TELE3, &other), 2.5);
+        let long = [cam(OC_ROLE_WIDE, 24), cam(OC_ROLE_TELE5, 144)];
+        let factor = zoom_scale(OC_ROLE_TELE5, OC_ROLE_TELE5, &long);
+        assert_eq!(routed_control(CameraControl::ZoomRatio(1.2), factor), CameraControl::ZoomRatio(1.0));
+        assert_eq!(routed_control(CameraControl::ZoomRatio(1.5), factor), CameraControl::ZoomRatio(1.25));
     }
 
     #[test]
@@ -2503,7 +2890,7 @@ mod tests {
         .expect("start CameraServer");
 
         let mut client = connect_unix_client(&sock_path);
-        client.write_all(&[MODE_BACK]).unwrap();
+        client.write_all(&[MODE_BACK, CMD_RAW_STILL]).unwrap();
         let mut hdr = [0u8; 16];
         client.read_exact(&mut hdr).unwrap();
         let pw = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
@@ -2686,6 +3073,24 @@ mod tests {
             orient_control(CameraControl::AeRegion(tap), 270),
             CameraControl::AeRegion(MeteringRegion { x0: 6000, y0: 1000, x1: 8000, y1: 3000, weight: 1000 })
         );
+    }
+
+    #[test]
+    fn resized_photo_crops_to_aspect_and_interpolates_luma_and_chroma() {
+        let mut out = Vec::new();
+        // 4x2 with two padding bytes on each row. Centre-crop to 2x2 at unit scale.
+        let src = [0, 20, 40, 60, 255, 255, 80, 100, 120, 140, 255, 255, 0, 200, 40, 120, 255, 255];
+        for (rot, expected) in
+            [(0, [20, 40, 100, 120]), (90, [100, 20, 120, 40]), (180, [120, 100, 40, 20]), (270, [40, 120, 20, 100])]
+        {
+            assert!(pack_nv12_rotated_resized(1, 1, 4, 2, 6, rot, 2, 2, &src, &mut out));
+            assert_eq!(&out[HEADER_LEN..HEADER_LEN + 4], &expected);
+            assert_eq!(&out[HEADER_LEN + 4..], &[20, 160]);
+        }
+        // 2x enlargement interpolates between samples rather than duplicating pairs.
+        assert!(pack_nv12_rotated_resized(1, 1, 4, 2, 6, 0, 8, 4, &src, &mut out));
+        assert_eq!(&out[HEADER_LEN..HEADER_LEN + 8], &[0, 5, 15, 25, 35, 45, 55, 60]);
+        assert_eq!(&out[HEADER_LEN + 32..HEADER_LEN + 40], &[0, 200, 10, 180, 30, 140, 40, 120]);
     }
 
     #[test]

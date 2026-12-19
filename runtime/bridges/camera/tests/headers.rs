@@ -251,6 +251,7 @@ fn camera_abi() {
 /// headers.
 #[test]
 fn ndk_numbers() {
+    use onecamera::backend_hal::quality;
     use onecamera::backend_ndk::*;
     use onecamera::meta::*;
     let consts: &[(&str, i64)] = &[
@@ -279,6 +280,14 @@ fn ndk_numbers() {
         ("TEMPLATE_STILL_CAPTURE", TEMPLATE_STILL_CAPTURE.into()),
         ("ACAMERA_CONTROL_CAPTURE_INTENT", onecamera::backend_hal::TAG_CONTROL_CAPTURE_INTENT.into()),
         ("ACAMERA_CONTROL_CAPTURE_INTENT_STILL_CAPTURE", onecamera::backend_hal::INTENT_STILL_CAPTURE.into()),
+        ("ACAMERA_COLOR_CORRECTION_ABERRATION_MODE", quality::ABERRATION.into()),
+        ("ACAMERA_EDGE_MODE", quality::EDGE.into()),
+        ("ACAMERA_HOT_PIXEL_MODE", quality::HOT_PIXEL.into()),
+        ("ACAMERA_NOISE_REDUCTION_MODE", quality::NOISE.into()),
+        ("ACAMERA_SHADING_MODE", quality::SHADING.into()),
+        ("ACAMERA_TONEMAP_MODE", quality::TONEMAP.into()),
+        ("ACAMERA_DISTORTION_CORRECTION_MODE", quality::DISTORTION.into()),
+        ("ACAMERA_NOISE_REDUCTION_MODE_HIGH_QUALITY", quality::HIGH_QUALITY.into()),
         ("CAPTURE_FAILURE_REASON_FLUSHED", CAPTURE_FAILURE_REASON_FLUSHED.into()),
         ("ACAMERA_SENSOR_TIMESTAMP", ACAMERA_SENSOR_TIMESTAMP.into()),
         ("ACAMERA_CONTROL_ZOOM_RATIO", ACAMERA_CONTROL_ZOOM_RATIO.into()),
@@ -342,6 +351,7 @@ fn ndk_numbers() {
         ("ACAMERA_CONTROL_AF_STATE", onecamera::backend_hal::TAG_CONTROL_AF_STATE.into()),
         ("ACAMERA_CONTROL_ZOOM_RATIO", onecamera::backend_hal::TAG_CONTROL_ZOOM_RATIO.into()),
         ("ACAMERA_LENS_FOCUS_DISTANCE", onecamera::backend_hal::TAG_LENS_FOCUS_DISTANCE.into()),
+        ("ACAMERA_LENS_STATE", onecamera::backend_hal::TAG_LENS_STATE.into()),
         ("ACAMERA_SCALER_CROP_REGION", onecamera::backend_hal::TAG_SCALER_CROP_REGION.into()),
         ("ACAMERA_SENSOR_EXPOSURE_TIME", onecamera::backend_hal::TAG_SENSOR_EXPOSURE_TIME.into()),
         ("ACAMERA_SENSOR_SENSITIVITY", onecamera::backend_hal::TAG_SENSOR_SENSITIVITY.into()),

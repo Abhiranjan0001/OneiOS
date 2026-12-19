@@ -1003,6 +1003,8 @@ pub const KEYS: &[Key] = &[
     flag("ikernel-realtime"),
     flag("ikernel-vsync"),
     flag("ikernel-swap-release"),
+    flag("ikernel-swap-pacing"),
+    flag("ikernel-home-grid"),
     key("ikernel-refresh-source", Kind::Choice(&["kms", "legacy"])),
     flag("ikernel-gpu-deadline-submit"),
     flag("ikernel-scanout-ubwc"),
@@ -1096,6 +1098,7 @@ pub const KEYS: &[Key] = &[
     int("perf-log", 0, 86400),
     int("spin-host", 0, 1000),
     int("spin-task", 0, 1000),
+    int("touch-rim-mm", 0, 20),
     Key { also: &["2"], ..flag("cpu-pin") },
     flag("cpu-fast-first"),
     flag("cpu-pin-core-ctl"),
@@ -1210,6 +1213,16 @@ impl Rule {
             Kind::Text { max_len } => rule.max_len = max_len,
         }
         rule
+    }
+
+    /// Actionable feedback for a known setting. Do not echo the supplied value.
+    pub fn value_error(&self, key: &str, missing: bool) -> String {
+        let problem = if missing { "needs a value" } else { "has an invalid value" };
+        if self.kind == RuleKind::Bool {
+            format!("{key} {problem}. Use {key}=1 (on) or {key}=0 (off).")
+        } else {
+            format!("{key} {problem}. Set {key} to {}.", self.describe())
+        }
     }
 
     /// The values it takes, in words (for a refusal).

@@ -653,6 +653,7 @@ const GIVEN_KEYS: &[&str] = &[
     "display-direct",
     "touch-exclusive",
     "touch-wake-gesture",
+    "touch-rim-mm",
     "session-mode",
     "takeover-stops",
     "s25-case-cpu-cap",
@@ -898,6 +899,10 @@ pub struct Config {
     pub touch_exclusive: bool,
     /// Forward a supported native touchscreen wake event in Takeover (default on).
     pub touch_wake_gesture: bool,
+    /// touch-rim-mm=N (0..20, default 0): snap the DOWN sample of a contact starting within N millimetres
+    /// of the top or bottom panel edge to 0.0 or 1.0 so iOS recognizes status bar, Control Center and
+    /// Home swipes (iDroid's PanelView RIM_MM). MOVE/UP stay at the digitizer's coordinates.
+    pub touch_rim_mm: u32,
     /// session-mode=hosted (default: the session as before, byte for byte) or takeover (the opt-in Android takeover,
     /// docs/booter.md 2.9d: the host table must allow it, mode=takeover); given("session-mode"): the command line wins
     /// over the image set's
@@ -1159,6 +1164,30 @@ fn text(value: &str, size: usize) -> Result<String, BadSetting> {
     } else {
         Ok(value.to_owned())
     }
+}
+
+/// Only include names from the switch catalog. A malformed line can contain private text.
+fn missing_value_hint(key: &str) -> String {
+    if let Some(s) = oneios_switches::switch(key) {
+        let hint = s.rule().value_error(key, true);
+        return if s.place == oneios_switches::Place::BootArg {
+            format!("Put {key} in boot-args-add. {hint}")
+        } else {
+            hint
+        };
+    }
+    if let Some(k) = oneios_switches::key_named(key) {
+        return k.rule().value_error(key, true);
+    }
+    "Use KEY=VALUE for a setting or start a comment with #.".to_owned()
+}
+
+fn file_setting_error(path: &str, number: usize, key: &str, empty: bool) -> ConfigError {
+    let prefix = format!("{path}:{number}: bad setting {key}");
+    if empty && (oneios_switches::switch(key).is_some() || oneios_switches::key_named(key).is_some()) {
+        return ConfigError::new(format!("{prefix}. {}", missing_value_hint(key)));
+    }
+    ConfigError::new(bad_setting_message(&prefix, key))
 }
 
 /// Extra validation detail for keys that report expected values on error (preserves existing error text for other keys).
@@ -1426,6 +1455,7 @@ impl Config {
             display_direct: true,
             touch_exclusive: false, // the touchscreen grab: a bench preview, or session-mode=takeover (which turns it on)
             touch_wake_gesture: true,
+            touch_rim_mm: 0,
             session_mode: SessionMode::Hosted, // the default session, byte for byte as before session-mode existed
             takeover_stops: String::new(),
             s25_case_cpu_cap: false,
@@ -1698,6 +1728,7 @@ impl Config {
             "display-direct" => self.display_direct = flag(value)?,
             "touch-exclusive" => self.touch_exclusive = flag(value)?,
             "touch-wake-gesture" => self.touch_wake_gesture = flag(value)?,
+            "touch-rim-mm" => self.touch_rim_mm = number(value, 0, 20)?,
             // hosted (the default) or takeover (docs/booter.md 2.9d): the finish checks the host table and the mode
             "session-mode" => self.session_mode = named(SessionMode::parse(value))?,
             // the switch's stop list in session-mode=takeover: checked here, done by the switch
@@ -1908,12 +1939,11 @@ impl Config {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let (key, value) = line.split_once('=').ok_or_else(ConfigError::silent)?;
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| ConfigError::new(format!("{path}:{}: {}", index + 1, missing_value_hint(line))))?;
             if self.set(key, value).is_err() {
-                return Err(ConfigError::new(bad_setting_message(
-                    &format!("{path}:{}: bad setting {key}", index + 1),
-                    key,
-                )));
+                return Err(file_setting_error(path, index + 1, key, value.is_empty()));
             }
         }
         Ok(())
@@ -1936,8 +1966,11 @@ impl Config {
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
-                self.conf_warnings
-                    .push(format!("{path}:{}: ignoring malformed line (expected KEY=VALUE): {line}", index + 1));
+                self.conf_warnings.push(format!(
+                    "{path}:{}: ignoring malformed line. {}",
+                    index + 1,
+                    missing_value_hint(line)
+                ));
                 continue;
             };
             if key.is_empty() || key.bytes().any(is_c_space) {
@@ -1950,10 +1983,7 @@ impl Config {
                     self.conf_warnings.push(format!("{path}:{}: ignoring unknown key {key}", index + 1));
                 }
                 Err(SetError::BadValue) => {
-                    return Err(ConfigError::new(bad_setting_message(
-                        &format!("{path}:{}: bad setting {key}", index + 1),
-                        key,
-                    )));
+                    return Err(file_setting_error(path, index + 1, key, value.is_empty()));
                 }
             }
         }
@@ -2114,6 +2144,7 @@ impl Config {
         }
         take!(self, image, "touch-exclusive", touch_exclusive);
         take!(self, image, "touch-wake-gesture", touch_wake_gesture);
+        take!(self, image, "touch-rim-mm", touch_rim_mm);
         // session-mode= of the image set / session config when the command line has none.
         take!(self, image, "session-mode", session_mode);
         if self.selftest {
@@ -2150,22 +2181,13 @@ impl Config {
                 "touch-exclusive=1 requires session-mode=takeover, or mode=bench, display=shm, input=1, bridges=0",
             ));
         }
-        // session-mode=takeover (docs/booter.md 2.9d): only in the OneOS session, only where the host table allows it (the
-        // switch asked --host-info before it stopped One UI; this is the same rule, for a command line that did not), and
-        // with input: it turns the native touchscreen's grab on unless touch-exclusive= was given.
+        // session-mode=takeover (docs/booter.md 2.9d): only in the OneOS session and with input: it turns the native
+        // touchscreen's grab on unless touch-exclusive= was given. Every phone may run it. The host table says only where
+        // it was tested (takeover: true); on any other phone (or one with no row) the session logs a warning
+        // (takeover_untested_warning) and goes on.
         if takeover_mode {
             if self.mode != Mode::Takeover {
                 return Err(ConfigError::new("session-mode=takeover needs mode=takeover (the OneOS session)"));
-            }
-            match self.host {
-                Some(h) if h.0.takeover => {}
-                _ => {
-                    return Err(ConfigError::new(format!(
-                        "session-mode=takeover is not supported on this phone ({}): the host table \
-                         (runtime/bridges/hw/host_device.rs) does not allow it; session-mode=hosted is the session as before",
-                        self.host.map_or("no row of the host table", |h| h.0.name)
-                    )))
-                }
             }
             if !self.input {
                 return Err(ConfigError::new("session-mode=takeover needs input=1 (its touchscreen grab)"));
@@ -2216,6 +2238,9 @@ impl Config {
         take!(self, image, "display-drm-gpu-blit", display_drm_gpu_blit);
         if !self.given("display-ack") && !image.given("display-ack") && device.given("display-ack") {
             self.display_ack_send = device.display_ack_send;
+        }
+        if !self.given("touch-rim-mm") && !image.given("touch-rim-mm") && device.given("touch-rim-mm") {
+            self.touch_rim_mm = device.touch_rim_mm;
         }
         take!(self, image, "decoder", decoder);
         take!(self, image, "decoder-codecs", decoder_codecs);
@@ -2923,7 +2948,9 @@ impl Config {
 
     /// --host-info (session::main): the host table's row for this phone, the one line (without its line break) for the
     /// OneOS switch's preflight (oneos/interface.md 4a): "host-info: device=galaxy-s24-ultra takeover=yes (matched by
-    /// ro.product.model=SM-S928B)", or "host-info: device=none takeover=no (unknown phone; read: ...)". It reads what
+    /// ro.product.model=SM-S928B)", or "host-info: device=none takeover=untested (unknown phone; read: ...)". takeover=yes:
+    /// the takeover was tested on this phone; takeover=untested: it may run, not tested (the switch warns). Runtimes
+    /// up to 0.1.94 printed takeover=no there and refused it. It reads what
     /// the finish's host layer reads (the properties, three sysfs and proc files; host-device=, host-props=, host-root=
     /// from the command line or a --config file) and needs no image. Err: a property file that cannot be read (a
     /// host-device= that names no row is refused when it is set).
@@ -2961,11 +2988,11 @@ impl Config {
                 format!(
                     "host-info: device={} takeover={}{}{takeover_display}{profile} ({why})",
                     e.name,
-                    if e.takeover { "yes" } else { "no" },
+                    if e.takeover { "yes" } else { "untested" },
                     if oneui { " clocks-top=oneui" } else { "" }
                 )
             }
-            None => format!("host-info: device=none takeover=no ({why}; read: {})", bhw::host_describe(&facts)),
+            None => format!("host-info: device=none takeover=untested ({why}; read: {})", bhw::host_describe(&facts)),
         })
     }
 
@@ -3014,6 +3041,19 @@ impl Config {
 
     /// The session's line in the opt-in mode only (None in session-mode=hosted: its log has no such line;
     /// docs/booter.md 2.9d).
+    /// session-mode=takeover on a phone whose row of the host table was not tested in it (takeover: false), or a phone
+    /// with no row: the warning line xnuhost logs at its start. None in hosted, and on a tested phone.
+    pub fn takeover_untested_warning(&self) -> Option<String> {
+        if self.session_mode != SessionMode::Takeover || self.host.is_some_and(|h| h.0.takeover) {
+            return None;
+        }
+        Some(format!(
+            "warning: session-mode=takeover is not tested on this phone ({}): it runs, but the touchscreen grab, the \
+             switch's stops and the way back may not work as on the tested phones (runtime/bridges/hw/host_device.rs)",
+            self.host.map_or("no row of the host table", |h| h.0.name)
+        ))
+    }
+
     pub fn takeover_line(&self) -> Option<String> {
         (self.session_mode == SessionMode::Takeover).then(|| {
             // The switch's memory steps, named only when they are not the default (takeover-reclaim=1, keep).
@@ -3025,8 +3065,12 @@ impl Config {
                 memory.push_str(&format!("; takeover-swappiness={n} (vm.swappiness for the session, put back by the return)"));
             }
             format!(
-                "session: Android takeover (session-mode=takeover; {} allows it): the native touchscreen is grabbed for iOS{}; the side keys are read, never grabbed; Android's services stopped by the switch: takeover-stops={}{}; the switch's CPU cap, its stops and the way back are the OneOS fork's",
-                self.host.map_or("?", |h| h.0.name),
+                "session: Android takeover (session-mode=takeover; {}): the native touchscreen is grabbed for iOS{}; the side keys are read, never grabbed; Android's services stopped by the switch: takeover-stops={}{}; the switch's CPU cap, its stops and the way back are the OneOS fork's",
+                match self.host {
+                    Some(h) if h.0.takeover => format!("{} allows it", h.0.name),
+                    Some(h) => format!("{} runs it untested", h.0.name),
+                    None => "no row of the host table: untested".to_owned(),
+                },
                 if self.touch_exclusive { "" } else { " (not: touch-exclusive=0 was given)" },
                 if self.takeover_stops.is_empty() { "default" } else { &self.takeover_stops },
                 memory
@@ -3076,6 +3120,7 @@ impl Config {
             | "s26-gpu-refresh-budget"
             | "s26-gpu-blob-prep"
             | "cpu-ui-hold-ms"
+            | "touch-rim-mm"
             | "pen"
             | "encoder"
             | "session-mode"
@@ -3256,6 +3301,7 @@ fn device_key(key: &str) -> bool {
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
             | "s26-cellular"
+            | "touch-rim-mm"
     ) || key.starts_with("hw-backend")
 }
 

@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 21:10:00 +0530
+Subject: [PATCH] Build device tests against the current runtime interfaces
+
+The optional Vulkan device suite still supplied a string to
+each_device and a Device to Pass::check. Register both two-plane
+cases with the test matrix and pass the expected Core reference.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -43,11 +43,14 @@
+
+     #[test]
+     fn fetch_two_plane_codes_reads_the_render_target() {
+-        for format in [PixelFormat::RGB84442P, PixelFormat::RGB84202P] {
++        for (format, label) in [
++            (PixelFormat::RGB84442P, Label::FetchTwoPlane444),
++            (PixelFormat::RGB84202P, Label::FetchTwoPlane420),
++        ] {
+             let Some(d) = fetching("fragment_fetch", "fetch_ordered", format) else {
+                 return;
+             };
+-            each_device("fetch_two_plane_codes", |name, _, device| {
++            each_device(label, |name, _, device| {
+                 if !device.core().translator.profile().second_planes() {
+                     return;
+                 }
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -492,6 +492,8 @@
+     FetchA8 = "fetch_a8",
+     FetchArray = "fetch_array",
+     FetchModifierPlane = "fetch_modifier_plane",
++    FetchTwoPlane420 = "fetch_two_plane_420",
++    FetchTwoPlane444 = "fetch_two_plane_444",
+     FetchOrdered = "fetch_ordered",
+     FetchOverlapping = "overlapping_fetch",
+     FetchMixed = "mixed_fetch",
+diff --git a/crates/metal2vulkan-runtime/src/tests/present.rs b/crates/metal2vulkan-runtime/src/tests/present.rs
+--- a/crates/metal2vulkan-runtime/src/tests/present.rs
++++ b/crates/metal2vulkan-runtime/src/tests/present.rs
+@@ -503,7 +503,7 @@
+                     ] {
+                         check.color_attachments[0].load_action = action;
+                         check.render_target_width = width;
+-                        let mapped = crate::pass::Pass::check(&device, &check).expect("pass");
++                        let mapped = crate::pass::Pass::check(device.core(), &check).expect("pass");
+                         assert!(mapped.colors[0].as_ref().unwrap().load == expected);
+                     }
+                     drop(check);
+
+--
+2.51.0

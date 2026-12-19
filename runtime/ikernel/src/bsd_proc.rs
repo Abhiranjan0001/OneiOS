@@ -37,6 +37,9 @@ fn copy_out(buf: u64, cap: u64, src: &[u8]) -> Sys {
     if cap < len as u64 {
         return Sys::fail(d::ENOMEM_);
     }
+    if buf == 0 {
+        return Sys::fail(d::EFAULT_);
+    }
     // SAFETY: as the C++: buf is the guest's buffer of cap bytes.
     unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), buf as usize as *mut u8, len) };
     Sys::ok(len as u64)
@@ -52,6 +55,16 @@ fn put_u32s(b: &mut [u8], v: &[u32]) {
     for (i, x) in v.iter().enumerate() {
         b[i * 4..i * 4 + 4].copy_from_slice(&x.to_ne_bytes());
     }
+}
+
+/// Darwin proc_uniqidentifierinfo, also the tail of proc_bsdinfowithuniqid.
+fn unique_info(pid: i32, info: &proc::Info) -> [u8; 56] {
+    let mut b = [0; 56];
+    b[..16].copy_from_slice(&info.uuid);
+    b[16..24].copy_from_slice(&(pid as u64).to_ne_bytes());
+    b[24..32].copy_from_slice(&(info.ppid as u64).to_ne_bytes());
+    b[32..36].copy_from_slice(&1i32.to_ne_bytes()); // idversion, as in proc_info_extended_id
+    b
 }
 
 /// proc_info_extended_id(callnum, pid, flavor, flags, ext_id, arg, buffer, buffersize): the
@@ -76,50 +89,38 @@ pub fn proc_info_extended_id(c: &mut Ctx, a: &[u64]) -> Sys {
 /// proc_info(callnum, pid, flavor, arg, buffer, buffersize)
 pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
     let call = a[0] as c_int;
-    let mut pid = a[1] as c_int;
+    let pid = a[1] as c_int;
     let flavor = a[2] as c_int;
     let buf = a[4];
     let cap = a[5];
-    let mut self_ = proc::self_pid();
-    let mut target_ppid: i32 = 0;
-    let mut target_path = [0u8; 512];
-    if call == 2 {
-        // Any process in the table: answers are about it (`self` below means the target).
-        let t = if pid != 0 { pid } else { self_ };
-        if !proc::path_of(t, &mut target_path) {
-            return Sys::fail(d::ESRCH_);
-        }
-        target_ppid = proc::ppid_of(t);
-        self_ = t;
-        pid = t;
-    }
-    let tpath = cbuf(&target_path).to_bytes();
     match call {
         1 => {
             // LISTPIDS
             if buf == 0 {
                 return Sys::ok(4 * 64);
             }
-            let p: i32 = self_;
+            let p = proc::self_pid();
             copy_out(buf, cap, &p.to_ne_bytes())
         }
         2 => {
             // PIDINFO
-            if pid != self_ && pid != 0 {
+            let pid = if pid == 0 { proc::self_pid() } else { pid };
+            let mut target_path = [0u8; 512];
+            let Some(info) = proc::info_with_path(pid, &mut target_path) else {
                 return Sys::fail(d::ESRCH_);
-            }
-            let mut cr = proc::Cred::default();
-            proc::cred_of_pid(pid, &mut cr); // the target's ids
+            };
+            let tpath = cbuf(&target_path).to_bytes();
+            let cr = info.cred;
             match flavor {
-                3 => {
-                    // PROC_PIDTBSDINFO
-                    let mut b = [0u8; 136];
+                3 | 18 => {
+                    // PROC_PIDTBSDINFO or PROC_PIDT_BSDINFOWITHUNIQID
+                    let mut b = [0u8; 136 + 56];
                     let v: [u32; 12] = [
                         0x10, /*LP64*/
                         2,    /*SRUN*/
                         0,
-                        self_ as u32,
-                        target_ppid as u32,
+                        pid as u32,
+                        info.ppid as u32,
                         cr.euid,
                         cr.egid,
                         cr.ruid,
@@ -131,16 +132,20 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                     put_u32s(&mut b[..48], &v);
                     strncpy(&mut b[48..64], exe_name(tpath));
                     strncpy(&mut b[64..96], exe_name(tpath));
-                    let pgid = self_ as u32;
+                    let pgid = pid as u32;
                     b[100..104].copy_from_slice(&pgid.to_ne_bytes());
                     let start = g_start.load(Ordering::Relaxed) as u64;
                     b[120..128].copy_from_slice(&start.to_ne_bytes());
+                    if flavor == 3 {
+                        return copy_out(buf, cap, &b[..136]);
+                    }
+                    b[136..].copy_from_slice(&unique_info(pid, &info));
                     copy_out(buf, cap, &b)
                 }
                 13 => {
                     // PROC_PIDT_SHORTBSDINFO
                     let mut b = [0u8; 64];
-                    let v: [u32; 4] = [self_ as u32, target_ppid as u32, self_ as u32, 2];
+                    let v: [u32; 4] = [pid as u32, info.ppid as u32, pid as u32, 2];
                     put_u32s(&mut b[..16], &v);
                     strncpy(&mut b[16..32], exe_name(tpath));
                     let tail: [u32; 7] = [0x10 /*LP64*/, cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid, cr.svgid];
@@ -157,42 +162,7 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                     unsafe { core::ptr::copy_nonoverlapping(target_path.as_ptr(), buf as usize as *mut u8, len) };
                     Sys::ok(0)
                 }
-                18 => {
-                    // PROC_PIDT_BSDINFOWITHUNIQID: proc_bsdinfo + proc_uniqidentifierinfo
-                    let mut b = [0u8; 192];
-                    let v: [u32; 11] = [
-                        0x10,
-                        2,
-                        0,
-                        self_ as u32,
-                        target_ppid as u32,
-                        cr.euid,
-                        cr.egid,
-                        cr.ruid,
-                        cr.rgid,
-                        cr.svuid,
-                        cr.svgid,
-                    ];
-                    put_u32s(&mut b[..44], &v);
-                    strncpy(&mut b[48..64], exe_name(tpath));
-                    strncpy(&mut b[64..96], exe_name(tpath));
-                    let start = g_start.load(Ordering::Relaxed) as u64;
-                    let uniq = self_ as u64;
-                    b[120..128].copy_from_slice(&start.to_ne_bytes());
-                    b[136 + 16..136 + 24].copy_from_slice(&uniq.to_ne_bytes());
-                    copy_out(buf, cap, &b)
-                }
-                17 => {
-                    // PROC_PIDUNIQIDENTIFIERINFO: uuid, uniqueid, puniqueid, idversion
-                    let mut b = [0u8; 56];
-                    let uniq = self_ as u64;
-                    let puniq: u64 = 1;
-                    b[16..24].copy_from_slice(&uniq.to_ne_bytes());
-                    b[24..32].copy_from_slice(&puniq.to_ne_bytes());
-                    let idv: i32 = 1;
-                    b[32..36].copy_from_slice(&idv.to_ne_bytes());
-                    copy_out(buf, cap, &b)
-                }
+                17 => copy_out(buf, cap, &unique_info(pid, &info)), // PROC_PIDUNIQIDENTIFIERINFO
                 4 => {
                     // PROC_PIDTASKINFO: virtual/resident size, times, counts
                     let mut b = [0u8; 96];

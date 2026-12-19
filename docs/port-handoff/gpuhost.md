@@ -4,6 +4,11 @@ One-to-one Rust port of iDroid's `gpu/host` (tiann/iDroid `3bf37771`: `gpu-host.
 `frame_hint.hpp`, `vulkan_shim.c`), plus the scanout backend that hands each presented frame to xnuhost as a dma-buf
 with no copy (`runtime/ikernel-gpuhost/PROTOCOL.md`).
 
+The [c5efe1f5 GPU update](gpu-patches.md) extends that port with peer disconnect
+notifications, direct heap texture queries and the new Reims callback layout.
+See [the Android GPU guide](../gpu.md#native-android-gpu-port-15-december-2026)
+for the matching headers, build and validation.
+
 ## Done
 
 - `PROTOCOL.md`: the scanout link (GPU host -> xnuhost: HELLO, BUFFER with dma-buf, FRAME with acquire fence,
@@ -18,13 +23,14 @@ with no copy (`runtime/ikernel-gpuhost/PROTOCOL.md`).
 - `src/main.rs`: one-to-one port of `gpu-host.cpp` `main`, CLI flags (`-v`, `--trace`, `--trace-draws`, `--scanout`, `--scanout-images`, `--scanout-modifier`, `--display`, `--mode`, `--surface-ram`, `--env`, `--no-batch`, `--no-frame-hint`, `--driver`), SIGTERM quiesce-and-exit thread, SIGUSR1 ring dump and SIGUSR2 per-thread stack dump (`_Unwind_Backtrace` + `dladdr`), `SOCK_SEQPACKET` listener loop, and 4 CLI parsing unit tests.
 - Zero `todo!()` remaining in `runtime/ikernel-gpuhost/src/`.
 
-## In progress
+## Android validation
 
-- None (port complete; host-tested and Android arm64 release binary built, not yet phone-booted).
-
-## Next step
-
-- Stage and test on the S24 Ultra alongside `ikernel` and `xnuhost --mode ikernel` (verifying `the scanout:` and `the frame hint:` lines, and checking the UBWC modifier on the panel).
+The [S24 Ultra migration test](gpu-patches.md#s24-ultra-validation) exercises the
+Rust host, updated GPU library, compiler, Turnip, loader hooks and guest bundle.
+The [wire comparison](../gpu.md#native-android-gpu-port-15-december-2026)
+now checks the entire lifecycle batch size table against the paired Reims gate.
+Strict Clippy still reports existing warnings in `scanout/changes.rs` and
+`scanout_window.rs`.
 
 ## Test commands
 

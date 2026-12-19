@@ -273,8 +273,9 @@ Another word is refused by the preflight (`session-mode 'X' ... is not hosted or
 **`takeover`, before anything changes** (the switch's preflight; each a `PREFLIGHT REFUSED` line, One UI untouched):
 the stop list `takeover-stops=` of the image's `xnuhost.conf` (below) must be `default`, `none` or names of the list,
 each once; xnuhost of the staged runtime is asked, `runtime/bin/xnuhost --host-info [--config <each image xnuhost.conf>]`
-([docs/booter.md](../docs/booter.md) 2.9d); its line must say `takeover=yes` (the host table's S24 Ultra and S26 Ultra
-rows); a runtime without `--host-info` (from before 2026-11-23) is refused, and so is one from before `takeover-stops=`
+([docs/booter.md](../docs/booter.md) 2.9d); its line must say `takeover=yes` (a row of the host table where the takeover was tested) or `takeover=untested` (any
+other phone, since 2026-12-18: the preflight goes on and prints `Warning: Android takeover is not tested on this phone
+(...)`); `takeover=no` (a runtime up to 0.1.94, whose xnuhost refuses the session there) is refused; a runtime without `--host-info` (from before 2026-11-23) is refused, and so is one from before `takeover-stops=`
 when the image names it (xnuhost then refuses the conf); at least one cpufreq policy and the cell's temperature must be
 readable. The preflight then prints `Session mode: Android takeover (session-mode=takeover, from the app|the image's
 xnuhost.conf; host-info's line): iOS gets the touchscreen alone; Android's services stopped for the session: NAMES
@@ -378,6 +379,13 @@ is unchanged. See [first switch](../docs/building.md#first-ikernel-switch-on-iph
   policy of section 5 (`RLIMIT_RTPRIO` 40, `RLIMIT_RTTIME` 200 ms, `CAP_SYS_NICE` dropped, `ikernel-realtime=0`
   rollback), keeps its return guard thread at `SCHED_FIFO` 50 when granted, never grabs side keys, and kills and reaps
   every descendant on exit or stop before restoring the panel.
+
+## 4c. Gunyah readiness
+
+OneOS root status emits `@@RESULT gunyah 1` when it finds `/dev/gunyah`, the Gunyah runtime components and
+the guest files in `/data/local/tmp/oneos-ios`. A missing result or `@@RESULT gunyah 0` keeps the configured
+engine as the automatic choice. An explicit Gunyah selection still passes `gunyah` to the switch so its
+preflight can report missing inputs before stopping One UI. See [Gunyah setup](../docs/gunyah.md#the-build-in-order).
 
 ## 5. What xnuhost must do for the switch
 
@@ -613,7 +621,47 @@ same files, redacted. It reads these lines and nothing else, so change one only 
 An exit with code 2 (setup) has no line of its own: the fork shows the last `xnuhost E` line of a log that never
 entered the kernel. A line that said so (`exit 2`) would be better, and the fork would read it as it is.
 
+### Current switch progress
+
+The OneOS launcher keeps `@@OK switch` as a dispatch acknowledgement. Immediately before this
+reply it sends `@@RESULT switch-attempt EPOCH.PID OFFSET`, where the decimal byte offset precedes
+the new header in `switch.log`. A separate read-only `switchlog OFFSET` request follows only that
+file after verifying its type and links. After `@@OK switchlog`, every complete line starts with
+`| ` and is log data. The app waits for the matching `=== OneOS switch attempt EPOCH.PID ===`
+and stops interpreting records on a new switch, a refusal, a recognized failure or launch.
+The follower is independently limited to five minutes and 1 MiB. Closing it cannot stop the session.
+
+The app recognizes `CHECKING:`, `PREFLIGHT REFUSED:`, the five session stages and the V54
+installer's `step` and `progress BYTES FILES` records. File counts restart per volume.
+The live dialog copies or shares only filtered, bounded details. The full file remains opt-in.
+Do not issue a second automatic `status` after a successful dispatch. Even the read-only
+`prepare-v54 --check` takes the same exclusive lock as the detached preparation.
+Host tests and an S24 Ultra log replay passed. The new app screen has not been phone-tested.
+
 ## 9. oneios-tool in the app (fork branch `app-oneios-tool`, 2026-11-15; not run on the phone yet)
+
+**Performance sharing.** The engine and version in a `telemetry-sessions` preview can be
+null when the end of a large log lacks the boot records. Keep the entry in order and send
+its ID and fingerprint to `report-attest` in performance mode. Check any known preview
+values against the full log's attested metrics and send the metrics bytes unchanged.
+Never fill in a missing engine from the current settings.
+
+**Configuration checks and recovery (host-tested).** The editor correlates
+`conf check` results with the exact draft that produced them. A refused write
+can include a separate `show` reply for the unchanged saved file. The editor
+keeps the draft in that case. It reads both `switches` and `keys` from the
+version 1 catalog, so a config-only entry such as `native-cellular` can offer
+on and off choices. Choosing a value edits one line in memory and requests a
+new check. Only an explicit save writes through the existing root contract.
+Warnings are advisory. Missing rules and ambiguous lines require review.
+This works with the 0.1.88 catalog and does not require a new root verb.
+The independent CLI commands `conf lint` and `conf fix` are described in
+[the command reference](../tools/oneios-tool/README.md).
+
+**Failure details.** Keep the failed step and available refusal or error code
+with the suggested remedy. The app filters the diagnostic before display and
+copy. A configuration error uses line and rule information instead of quoting
+the draft. Copying neither restarts the job nor sends a report.
 
 The runtime package carries the Rust tools for the phone as `bin/oneios-tool` (`docs/releases.md`, "oneios-tool for
 the phone": why there and not in the APK). The fork runs it for one flow at a time, as root, with One UI up:
@@ -714,6 +762,55 @@ the phone": why there and not in the APK). The fork runs it for one flow at a ti
   the tool's README of branch `tool-download-resume` ("Downloads on a mobile network"). A flow the
   app was ended in is started again with the same requests; the tool goes on from what `resume` kept.
 
+### Native iOS 27.3 update
+
+OneOS reads the installed iKernel build separately from the hosted image.
+The hosted manifest stays on 24B156 after a native upgrade. For a stopped,
+standard V54 installation, `status` runs the verified runtime tool's
+`phone ikernel update-v54 --local STAGE --check`. The optional
+`@@RESULT native` record carries one of these values.
+
+| Value | OneOS behavior |
+| --- | --- |
+| `24B156` | Offer **Update to iOS 27.3** for an eligible native installation. |
+| `24C69` | Report iOS 27.3 as installed when iKernel is selected. |
+| `runtime` | The tool lacks this command. Check for a newer runtime and repeat detection before downloading firmware. |
+
+An absent or unrecognized result gives no permission to upgrade. The
+`update-ikernel` root verb accepts no arguments. It checks the selected engine,
+session, staged image and runtime tools, then invokes
+`phone ikernel update-v54 --local STAGE`. The installer uses the pinned
+iPhone18,2 profile and the same locked preparation and selection as the
+[host-assisted upgrade](../docs/building.md#stage-a-native-273-upgrade).
+It copies iOS data into the candidate root, verifies the selected root and
+disk, and retains the previous pair in the slot. Later writes to one
+installation do not propagate to the other.
+
+The app displays `@@STEP` progress. The `iKernel: checking copied iOS data`
+step compares the independent copy with both stopped guest volumes. The
+installer checks the signed OneiOS companion before downloading and verifies
+its installed files against the runtime before selecting the new root.
+Success requires a zero exit, a
+`@@RESULT native 24C69` record and `@@OK update-ikernel`. Refresh status
+before offering to boot. The update itself never starts a session. **Later**
+leaves One UI running. A user-requested switch uses the usual switch checks.
+OneOS explains that first boot may require setup and warns that removing iOS
+deletes both installations and their data.
+
+### Native iPhone storage
+
+The OneOS storage editor uses the verified phone tool through the root script's
+`ikernel-storage` verb. The local command is
+`oneios-tool phone ikernel storage --local STAGE --json [--gib N | --auto]`.
+The single `@@RESULT storage` JSON record has `used_bytes` (the sum of `system_bytes`,
+`data_bytes` and `update_bytes`), `available_bytes`,
+`capacity_bytes`, `max_bytes`, `host_available_bytes`, `reserve_bytes`, `limit_bytes`
+(zero selects automatic sizing) and `live`. Changes require One UI, the standard
+24B156 root and the preparation lock. Refuse out-of-range totals without modifying
+the previous setting. The value covers the OS and its data together. Automatic
+leaves 2 GiB of shared storage for Android. The next launch applies the reported
+capacity without allocating a partition. See [storage reporting](../docs/native-runtime.md#native-iphone-storage-reporting).
+
 ### iKernel firmware repair
 
 The companion app may run `oneios-tool phone ikernel prepare-v54 --local STAGE --repair`
@@ -723,7 +820,10 @@ invalid dyld cache, it verifies the original staged OS image, restores only
 the firmware cryptex, and checks the result. It leaves `private/var` and
 `disks` alone, keeps replaced firmware in `.ikernel-cryptex-repair/OS`,
 and restores the old layout if the check fails. Allow 10 GiB of free space
-for the cryptex repair.
+for the cryptex repair. A missing /sbin/launchd in an otherwise recognizable
+standard 24B156 installation is restored from the hash-verified staged System
+image. That repair needs 1 GiB free, never overwrites an existing path, and
+rolls back the added file if the full root check still fails.
 
 A custom path, different installed build, unrelated failing check, or previous
 repair backup is not overwritten. Show the exact refusal and keep Hosted XNU

@@ -11,6 +11,7 @@
 #                                  the Android xnuhost and test image are the Mac's and are never remade there)
 # The suite, one line each at the end (pass, FAIL or skipped). The runtime is the Rust workspace runtime/Cargo.toml
 # (runtime/RUST.md):
+#   pdn       simulated QMUX handoff and isolated network ownership and rollback tests
 #   workspace cargo test --workspace --locked: every crate's tests (xh-core, the loader, xnuhost with drm2kgsl and its
 #             stand-in KGSL scenarios when external/virglrenderer is there (the memory ones need /dev/udmabuf), the display
 #             helper, the bridges (the binder tests on a binderfs in a user namespace: they say "skipped" when the kernel
@@ -24,6 +25,7 @@
 #             Ultra, S25, S26 Ultra, A56, and refusals)
 #   thermal-cap runtime/scripts/test-cpu-cap.sh: the real Android-takeover CPU-cap loop against fake sysfs, including
 #             case-level-3 cool-down and the battery-level-3 return request
+#   gunyah-engine runtime/scripts/test-gunyah-engine.sh: engine=gunyah in the switch preflight against a fake phone
 #   metal-amd only with METAL_AMD=1: the Galaxy A56's guest GPU stack. On Linux, userland/metal-amd/host-test.sh (the
 #             guest Mesa: its patches apply to Mesa cecc0e9, Mesa builds for Linux with radeonsi and the amdgpu virtio
 #             context, and the Darwin vdrm backend against a fake of the kernel's user client); then
@@ -94,6 +96,7 @@ suite() {
   if [ "${PREBUILT:-0}:${RETURN_CHORD_ON_HOST:-0}" != 1:1 ]; then
     part return-chord sh runtime/tests/return-chord.sh
   fi
+  part pdn sh runtime/tests/pdn.sh
   part workspace sh -c 'cd runtime && cargo test --workspace --locked'
   # Both linters run and both report: a format diff must not hide the clippy errors of every crate, and --keep-going
   # carries clippy past the first crate that fails (a failed base crate still stops its dependents).
@@ -117,6 +120,7 @@ suite() {
   part port sh scripts/port/test-verify-host.sh
   part net-script sh runtime/bridges/net/test-oneios-net.sh
   part thermal-cap sh runtime/scripts/test-cpu-cap.sh
+  part gunyah-engine sh runtime/scripts/test-gunyah-engine.sh
   part display-link-policy "${CXX:-c++}" -std=c++17 -Werror -Wall -Wextra -fsyntax-only userland/metal/tests/display_links_policy.cpp
   # METAL_AMD=1: the A56's guest Mesa and its Metal layer (Mesa builds of several minutes each and about 1.7 GB in
   # out/metal-amd, so not by default; they need external/mesa-droidvm). The guest Mesa test is Linux only.

@@ -229,6 +229,8 @@ impl DisplayOut {
         let images = config.images as i32;
         let modifier = if std::env::var_os("IKERNEL_SCANOUT_UBWC").as_deref() == Some("0".as_ref()) {
             Some(scanout::DRM_FORMAT_MOD_LINEAR)
+        } else if std::env::var_os("IKERNEL_SCANOUT_UBWC").as_deref() == Some("1".as_ref()) {
+            config.modifier.or(Some(scanout::DRM_FORMAT_MOD_QCOM_COMPRESSED))
         } else {
             config.modifier
         };
@@ -350,7 +352,13 @@ impl DisplayOut {
         }
     }
 
-    /// A second's count, for the log: a present asked of the display, and (for scanout) the swap timestamp.
+    pub fn compare_frames(&self) {
+        if let Backend::Scanout { scanout, _direct_window: Some(_), .. } = &self.backend {
+            scanout.compare_frames();
+        }
+    }
+
+    /// Count a present request and record its swap timestamp for scanout.
     pub fn note_presented(&self, swap_ns: u64) {
         match &self.backend {
             Backend::Relay { lock, .. } => {
@@ -368,8 +376,10 @@ impl DisplayOut {
     fn make_reader(self: &Arc<Self>, max_images: i32) -> Option<(*mut AImageReader, *mut ANativeWindow)> {
         let usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
         let usage = match &self.backend {
-            Backend::Scanout { modifier, .. } => scanout_usage(usage, *modifier),
-            Backend::Relay { .. } => usage,
+            Backend::Scanout { modifier: Some(scanout::DRM_FORMAT_MOD_LINEAR), .. } => {
+                scanout_usage(usage, AIMAGE_FORMAT_RGBA_8888 as u32, Some(scanout::DRM_FORMAT_MOD_LINEAR))
+            }
+            _ => usage,
         };
         let mut reader: *mut AImageReader = std::ptr::null_mut();
         let result = unsafe {

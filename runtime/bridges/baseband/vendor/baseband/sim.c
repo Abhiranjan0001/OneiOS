@@ -91,6 +91,25 @@ static int sim_send(qmi_transport *t, uint32_t node, uint32_t port, const void *
       qmi_tlv_u8(&b, 0x10, 1);
     }
   }
+  if (service == 11 && q.msg == 0x20) {                         // UIM Read Transparent: synthetic EF ICCID / EF IMSI
+    size_t fl = 0;                                                              // (a SIM whose application is ready serves its files)
+    const uint8_t *fp = qmi_find(&q, 0x02, &fl);
+    uint16_t file = (fp && fl >= 2) ? (uint16_t)(fp[0] | fp[1] << 8) : 0;
+    static const uint8_t iccid[10] = { 0x98, 0x10, 0x10, 0x32, 0x54, 0x76, 0x98, 0x10, 0x32, 0xf4 };
+    static const uint8_t imsi[9] = { 0x08, 0x09, 0x10, 0x10, 0x32, 0x54, 0x76, 0x98, 0xf0 };
+    const uint8_t *ef = NULL;
+    size_t efn = 0;
+    if (file == 0x2fe2) { ef = iccid; efn = sizeof iccid; }
+    else if (file == 0x6f07) { ef = imsi; efn = sizeof imsi; }
+    if (ef) {
+      uint8_t body[2 + 10];
+      body[0] = (uint8_t)efn; body[1] = (uint8_t)(efn >> 8);
+      memcpy(body + 2, ef, efn);
+      qmi_tlv(&b, 0x11, body, 2 + efn);
+    }
+    static const uint8_t sw_ok[] = { 2, 0, 0x90, 0x00 };
+    qmi_tlv(&b, 0x10, sw_ok, sizeof sw_ok);
+  }
   if (service == 11 && q.msg == 0x3b) {                         // UIM Send APDU (read-only ES10c test replies)
     size_t al = 0;
     const uint8_t *av = qmi_find(&q, 0x02, &al);

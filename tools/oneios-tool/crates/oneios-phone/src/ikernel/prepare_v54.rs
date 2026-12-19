@@ -3,7 +3,9 @@
 
 mod guest;
 mod repair;
-use repair::{refuse_live_repair, repair_cryptex};
+pub(super) mod storage;
+pub(super) mod upgrade;
+use repair::{refuse_live_repair, repair_firmware};
 
 use super::{enrich_identity_file, load_sync_identity_profile, sync_native_cellular, Adb};
 use crate::adb::STAGE;
@@ -17,7 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 const TREE: &str = "DeviceTree.v54ap.im4p";
-const TREE_SHA: &str = "deca7bb0a630db97c48b11bfc52df1c08142ace26780ae91405afb54e6bbe4d6";
+pub(super) const TREE_SHA: &str = "deca7bb0a630db97c48b11bfc52df1c08142ace26780ae91405afb54e6bbe4d6";
 const PROFILE: &str = "runtime/lib/profiles/ios-27.2.1-iPhone18-2.toml";
 const BUNDLE: &str = "reims-graphics.bundle";
 const GIB: u64 = 1 << 30;
@@ -45,7 +47,7 @@ pub(super) fn remote(adb: &Adb, check: bool, repair: bool) -> Result<()> {
     Ok(())
 }
 
-fn optional(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(super) fn optional(path: &Path) -> Result<Option<fs::Metadata>> {
     match path.symlink_metadata() {
         Ok(m) => Ok(Some(m)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -53,13 +55,13 @@ fn optional(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
-fn regular(path: &Path) -> Result<u64> {
+pub(super) fn regular(path: &Path) -> Result<u64> {
     let m = path.symlink_metadata().with_context(|| path.display().to_string())?;
     ensure!(m.is_file() && path.canonicalize()? == path, "expected an ordinary file at {}", path.display());
     Ok(m.len())
 }
 
-fn configured_root(stage: &Path) -> Result<(PathBuf, String)> {
+pub(super) fn configured_root(stage: &Path) -> Result<(PathBuf, String)> {
     let mut configured = "";
     let mut config = String::new();
     for name in ["image/xnuhost.conf", "image/overlay/userland/xnuhost.conf", "config/xnuhost.conf"] {
@@ -104,7 +106,7 @@ fn verify_root(kernel: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn disk_space(dir: &File, gib: u64) -> Result<()> {
+pub(super) fn available_bytes(dir: &File) -> Result<u64> {
     let mut vfs = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: dir owns the descriptor and the writable struct is used only on success.
     let stat = unsafe {
@@ -113,12 +115,12 @@ fn disk_space(dir: &File, gib: u64) -> Result<()> {
         }
         vfs.assume_init()
     };
-    let available = u128::from(stat.f_bavail) * u128::from(stat.f_frsize);
-    ensure!(
-        available >= u128::from(gib * GIB),
-        "iKernel needs {gib} GiB free on /data ({} GiB available)",
-        available / u128::from(GIB)
-    );
+    u64::from(stat.f_bavail).checked_mul(u64::from(stat.f_frsize)).context("invalid volume size")
+}
+
+fn disk_space(dir: &File, gib: u64) -> Result<()> {
+    let available = available_bytes(dir)?;
+    ensure!(available >= gib * GIB, "iKernel needs {gib} GiB free on /data ({} GiB available)", available / GIB);
     Ok(())
 }
 
@@ -215,6 +217,11 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
     let stage_fd = File::open(stage)?;
     stage_fd.try_lock().context("another iKernel preparation is running")?;
     let lock = StageLock(stage_fd);
+    if check && upgrade::exchange::pending(stage)? {
+        println!("iKernel root needs preparation before takeover (interrupted V54 selection)");
+        return Ok(());
+    }
+    upgrade::exchange::recover(stage, check)?;
     let (root, config) = configured_root(stage)?;
     if repair {
         ensure!(root == stage.join("ikernel-root"), "automatic repair does not change a custom iKernel root");
@@ -230,10 +237,10 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                 if !repair {
                     return Err(problem);
                 }
-                repair_cryptex(stage, &lock.0, &kernel, &root, &problem)?;
+                repair_firmware(stage, &lock.0, &kernel, &root, &problem)?;
             }
-            if root == stage.join("ikernel-root") && guest::v54(&root)? {
-                let payload = guest::Payload::load(stage)?;
+            if root == stage.join("ikernel-root") && guest::v54(stage, &root)? {
+                let payload = guest::Payload::load(stage, &config)?;
                 if !payload.current(&root)? {
                     if check {
                         println!("iKernel root needs preparation before takeover (V54 guest update)");
@@ -241,6 +248,13 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                     }
                     payload.install(stage, &root, &config)?;
                     println!("iKernel guest updated");
+                }
+                if check && storage::stale(stage, &root)? {
+                    println!("iKernel root needs preparation before takeover (refresh iOS storage)");
+                    return Ok(());
+                }
+                if !check {
+                    storage::prepare(&root)?;
                 }
             }
             println!("iKernel root ready");
@@ -274,7 +288,7 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
             "unexpected {name} size. Install the original iPhone18,2 24B156 image"
         );
     }
-    let payload = guest::Payload::load(stage)?;
+    let payload = guest::Payload::load(stage, &config)?;
     let tree = tree_source(stage)?;
     disk_space(&lock.0, 24)?;
     if check {
@@ -308,6 +322,7 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
     payload.install(stage, &tmp, &config)?;
     verify_root(&kernel, &tmp)?;
     disk_space(&lock.0, 2)?;
+    storage::prepare(&tmp)?;
     publish(&work, &root)?;
     println!("iKernel root prepared");
     Ok(())

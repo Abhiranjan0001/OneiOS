@@ -1,7 +1,25 @@
 # Porting kernel/ to Rust
 
-`runtime/ikernel` is a one-to-one Rust port of iDroid's `kernel/` (tiann/iDroid `2340844`, GPL-3.0-or-later). The
-reference checkout is `out/ref/idroid/kernel` (git-ignored). Who owns which file: `docs/port-handoff/README.md`.
+`runtime/ikernel` started as a Rust port of iDroid's `kernel/` (tiann/iDroid `2340844`, GPL-3.0-or-later).
+The [reference checkout](../../docs/references.md#native-runtime-reference-pin) is
+`external/ikernel-oneios/kernel`. See the [backport review](../../docs/port-handoff/idroid-c5efe1f5.md)
+for changes already integrated and remaining differences.
+
+## IPC checks
+
+The POSIX named semaphore counter counts permits. After incrementing it, wake futex
+waiters without another increment ([iDroid #478](https://github.com/tiann/iDroid/pull/478)).
+Work-interval and audit-session handles own no permanent kernel reference. Their
+ports retire with the last send right ([iDroid #1748](https://github.com/tiann/iDroid/pull/1748)).
+The [signed IPC check](tests/ipccheck.c) exercises both paths in the installed Rust runtime
+through `oneios-tool phone ikernel ipccheck` with the V54 root stopped.
+
+The [backport suite](tests/backportcheck.c) checks the wait and signal rights
+together, exercises an aligned VM mapping and task headroom, sends a loopback
+UDP batch and cycles 6,000 queues after using an alias. The command
+`oneios-tool phone ikernel backportcheck` also runs iDroid's `workgroup`,
+`once`, `kqclear` and `exitquiet`. See [the second pass](../../docs/port-handoff/idroid-next.md)
+for the exact upstream changes and the phone results.
 
 ## Native media I/O
 

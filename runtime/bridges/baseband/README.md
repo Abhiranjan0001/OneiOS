@@ -29,6 +29,21 @@ active subscription. Neither transport discovery nor a successful QMUX exchange
 proves carrier registration. The native guest's eUICC restrictions apply on
 both interfaces.
 
+## S25 Ultra session ownership
+
+The [native packet data worker](../../../docs/cellular.md#s25-ultra-native-packet-data)
+owns the WDS client and cleanup for the whole backend generation. It binds
+only the selected SIM. Discovery has no PDN pointer. Guest interfaces borrow
+the session until their readers exit. The packet reader never changes link flags.
+
+`vendor/baseband/pdn_net.c` records link state before changing it and deletes
+only addresses, routes and rules created by that transaction. An exclusive
+add returning `EEXIST` grants no ownership. Partial setup failures and normal
+shutdown use the same cleanup. Only the worker's own resolver and uplink files
+are restored. Run `sh runtime/tests/pdn.sh` from the repository root to exercise
+the transactions and concurrent handoff without a modem. The revised S25
+Ultra code has not been phone-booted.
+
 ## Boot 37 and validation
 
 On the S24 Ultra, `boot37/before-return.log` lines 310–324 show a reset request,

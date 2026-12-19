@@ -113,3 +113,49 @@ also motivated the optional render-pass blur test. The OneiOS changes are indepe
 implementations. Separately, [suiyuan (FollowVocal)’s compressed texture fix in iDroid #374](https://github.com/tiann/iDroid/pull/374)
 informed the Metal RT patch that accepts a harmless render-target hint for sampled compressed textures
 without allowing them to become actual color attachments.
+
+## The Galaxy S25 Gunyah runtime, by Cris
+
+[Cris (crisazas)](https://github.com/crisazas) booted iOS 27 in native EL1 on Qualcomm's Gunyah on a locked-bootloader
+Galaxy S25 (SM-S931B). The work is on the `ios` branch of [crisazas/OneOS](https://github.com/crisazas/OneOS/tree/ios)
+(commit `f7d1d9a7`, build scripts at `732c97e`), in its `ios/` folder, under the Apache License 2.0
+(`runtime/gunyah/LICENSE.Apache-2.0`). OneiOS carries it as its Gunyah runtime, in the places where the other runtimes
+keep the same kind of code ([docs/gunyah.md](docs/gunyah.md) section 9):
+
+| Cris's code | Here | Changes |
+|---|---|---|
+| the patches to OneiOS, ArmCpu and UniXNU-droidvm | `kernel/native-vm/gunyah/` | none (byte for byte) |
+| `drivers/GunyahDataBlock.cpp`, `efi/unixnu.toml` | `kernel/native-vm/gunyah/storage/`, `kernel/native-vm/gunyah/efi/` | none |
+| `build-droidvm-storage-linux.py` | `oneios-tool kernel gen gunyah-storage` | ported to Rust |
+| the launcher `oneos-ios-kms.sh` | `runtime/scripts/oneios_gunyah.sh`, beside `oneios_switch.sh` | runtime package paths, S25 Ultra panel |
+| the crosvm command line of `boot-s25-gunyah.sh` | `runtime/gunyah/src/s25.rs` (`oneios-gunyah`) | ported to Rust |
+| `display/oneos-ios-drm.c` (KMS sentinel) | `runtime/gunyah/src/kms_sentinel.rs` | ported to Rust |
+| `net/` (Wi-Fi TAP bridge), `hw/` (hardware bridge) | `runtime/gunyah/src/wifi_bridge.rs`, `hw_bridge.rs`, `runtime/bridges/` | merged into the runtime's bridges |
+| `ksu-module/oneos-ios-boot` | `runtime/gunyah/ksu/oneios-gunyah-boot` | module id, runtime package paths |
+| crosvm, virglrenderer, v4l2r, minijail, edk2, DarwinBoot and host-module patches | `runtime/gunyah/patches/<project>/` | none |
+| the C shims in `crosvm/build.sh` | `runtime/gunyah/shim/` | none (taken out of the script) |
+| `crosvm/build.sh`, `build-edk2-gunyah.sh`, `build-uefi-loaders.sh`, `build-host-mods.sh`, `build-gh-hugepage.sh`, `build-efi-disk.sh`, `stage-images.sh`, the ADT and trust-cache part of `build-oneios.sh`, `VERSIONS.env` | `oneios-tool build gunyah` (`tools/oneios-tool/crates/oneios-tool/src/build_gunyah/`) | ported to Rust; the pins are Rust constants |
+| `build-root-policies.py` and VerifiedRoot's `manifest.py` | `oneios-tool build gunyah policies` | ported to Rust (VerifiedRoot's format: BSD-2-Clause-Patent, VerifiedRoot contributors) |
+| the photos in `assets/` | `docs/images/gunyah/` | none |
+
+The build runs two pinned upstream Python generators in their own trees, as the kernel build runs others: UniXNU-droidvm's
+`make-droidvm-adt.py` and virglrenderer's `u_format_table.py` (`python3 -I`). OneiOS tracks no Python of its own.
+
+Cris builds on these projects, which keep their own licences: OneiOS (with S25 and S26 work from NoNameBuilder,
+YumikoHayamato, DriftCore647, orumanayurpanjayat-ux and vphone-cli), [UniXNU](https://github.com/UniXNU/UniXNU) and
+Droid-VM's [UniXNU](https://github.com/Droid-VM/UniXNU) and [UniXNU-droidvm](https://github.com/Droid-VM/UniXNU-droidvm)
+(APSL-2.0, BSD-2-Clause-Patent), Droid-VM's [NativeMobileDisplay](https://github.com/Droid-VM/NativeMobileDisplay),
+[NativeAdreno](https://github.com/Droid-VM/NativeAdreno) and [NativeMetal](https://github.com/Droid-VM/NativeMetal)
+(MIT, BSD-2-Clause-Patent), Droid-VM's [crosvm](https://github.com/Droid-VM/crosvm),
+[virglrenderer](https://github.com/Droid-VM/virglrenderer) and [virtio-media](https://github.com/Droid-VM/virtio-media)
+(BSD-3-Clause, GPL-2.0-or-later, MIT), [edk2-gunyah](https://github.com/Droid-VM/edk2-gunyah) and
+[mu_basecore](https://github.com/microsoft/mu_basecore) (BSD-2-Clause-Patent),
+[gh-hugepage-reserve](https://github.com/Droid-VM/gh-hugepage-reserve) and
+[gunyah_host_mod](https://github.com/Droid-VM/gunyah_host_mod) (GPL-2.0),
+[xnu-linux-toolchain](https://github.com/Allenwdk/xnu-linux-toolchain), cctools-port and apple-libtapi,
+[metal2vulkan](https://github.com/steelbrain/metal2vulkan) and Mesa Turnip (MIT), [iOS-SDKs](https://github.com/xybp888/iOS-SDKs),
+[OneOS](https://github.com/fahadalijaved/OneOS) (Fahad Ali Javed), [OneLineage](https://github.com/WeWaffles/OneLineage)
+(WeWaffles) and Diabl0w (KernelSU temp-root). No Apple file is in this repository: the build reads the owner's IPSW
+under `out/`.
+
+The OneOS app only offers the engine and calls this repository's switch with `engine=gunyah`.

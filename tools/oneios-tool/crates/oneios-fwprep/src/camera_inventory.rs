@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use crate::camera::CameraLens;
+use crate::camera::{CameraLens, TelephotoRoute};
 use crate::util::{errorf, Result};
 
 const FIELDS: [&str; 13] = [
@@ -123,6 +123,7 @@ fn parse_record(line: &str) -> Result<Record<'_>> {
         lens_f_number: optical("aperture")?,
         has_auto_focus: diopters.map(|d| d > 0.0),
         minimum_focus_distance_mm,
+        telephoto: TelephotoRoute::Standard,
     };
     Ok(Record { role, id, parent, logical, lens })
 }
@@ -158,8 +159,15 @@ pub fn parse_inventory(input: &str) -> Result<HashMap<String, CameraLens>> {
         lenses.insert("Back Ultra Wide Camera".to_owned(), ultra.lens);
     }
     // V54 exposes one telephoto port. Preserve the 3x base when both physical routes exist.
-    if let Some(tele) = records.remove("tele3").or_else(|| records.remove("tele5")) {
+    let five = records.remove("tele5");
+    if let Some(mut tele) = records.remove("tele3") {
+        if let Some(five) = five {
+            tele.lens.telephoto = TelephotoRoute::Shared { five: Box::new(five.lens) };
+        }
         lenses.insert("Back Telephoto Camera".to_owned(), tele.lens);
+    } else if let Some(mut five) = five {
+        five.lens.telephoto = TelephotoRoute::FiveOnly;
+        lenses.insert("Back Telephoto Camera".to_owned(), five.lens);
     }
     Ok(lenses)
 }
@@ -169,10 +177,61 @@ mod tests {
     use super::*;
 
     const WIDE: &str = "oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=1 orientation=90 still_w=4080 still_h=3060 min_focus_d=10 equiv35_mm=22 pixel_um=2.4 focal_mm=6.3 aperture=1.7";
-    const FRONT: &str = "oneios-camera-v1 role=front id_hex=31 parent_hex=- facing=front logical=0 orientation=270 still_w=4000 still_h=3000 min_focus_d=5 equiv35_mm=25 pixel_um=1.12 focal_mm=3.25 aperture=2.2";
+    const FRONT: &str = "oneios-camera-v1 role=front id_hex=31 parent_hex=- facing=front logical=0 orientation=270 still_w=4000 still_h=3000 min_focus_d=5 equiv35_mm=25 pixel_um=1.12 focal_mm=3.3 aperture=2.2";
     const ULTRA: &str = "oneios-camera-v1 role=ultrawide id_hex=32 parent_hex=- facing=back logical=0 orientation=90 still_w=4000 still_h=3000 min_focus_d=20 equiv35_mm=14 pixel_um=1.4 focal_mm=2.2 aperture=2.2";
     const TELE3: &str = "oneios-camera-v1 role=tele3 id_hex=36 parent_hex=30 facing=back logical=0 orientation=90 still_w=4000 still_h=3000 min_focus_d=2.5 equiv35_mm=61 pixel_um=1.12 focal_mm=7.9 aperture=2.4";
     const TELE5: &str = "oneios-camera-v1 role=tele5 id_hex=37 parent_hex=30 facing=back logical=0 orientation=90 still_w=4080 still_h=3060 min_focus_d=1.25 equiv35_mm=113 pixel_um=1.4 focal_mm=18.6 aperture=3.4";
+
+    #[test]
+    fn camera_profiles_match_each_optional_lens_combination_and_fixed_focus_front() {
+        use crate::camera::configure_camera_profile;
+        use crate::plistx::{b, dict, int, marshal_binary, s, unmarshal};
+        let names = [
+            "Back Camera",
+            "Front Ultra Wide Camera",
+            "Back Ultra Wide Camera",
+            "Back Telephoto Camera",
+            "Back Dual Wide Camera",
+            "Back Dual Camera",
+            "Back Triple Camera",
+        ];
+        let devices = names.map(|name| dict([("uniqueName", s(name))]));
+        let source = marshal_binary(&dict([("AVCaptureDevices", plist::Value::Array(devices.to_vec()))])).unwrap();
+        let front = FRONT.replace("min_focus_d=5", "min_focus_d=0").replace("aperture=2.2", "aperture=2.0");
+        for mask in 0u8..8 {
+            let (ultra, three, five) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+            let mut rows = vec![WIDE, front.as_str()];
+            for (present, row) in [(ultra, ULTRA), (three, TELE3), (five, TELE5)] {
+                if present {
+                    rows.push(row);
+                }
+            }
+            let lenses = parse_inventory(&rows.join("\n")).unwrap();
+            let output = configure_camera_profile(&source, &lenses).unwrap();
+            assert_eq!(configure_camera_profile(&output, &lenses).unwrap(), output);
+            let profile = unmarshal(&output).unwrap();
+            let devices = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
+            let find = |name: &str| {
+                devices
+                    .iter()
+                    .filter_map(plist::Value::as_dictionary)
+                    .find(|d| d["uniqueName"].as_string() == Some(name))
+            };
+            let front = find("Front Camera").unwrap();
+            assert_eq!(front["hasAutoFocus"], b(false));
+            assert_eq!(front["manualFocusSupported"], b(false));
+            assert_eq!(front["iDroidLensProperties"].as_dictionary().unwrap()["LensFNumber"].as_real(), Some(2.0));
+            assert_eq!(find("Back Dual Wide Camera").is_some(), ultra);
+            assert_eq!(find("Back Dual Camera").is_some(), three || five);
+            assert_eq!(find("Back Triple Camera").is_some(), ultra && (three || five));
+            let tele = find("Back Telephoto Camera");
+            assert_eq!(tele.is_some(), three || five);
+            if let Some(tele) = tele {
+                assert_eq!(tele["iDroidCameraRole"], int(if three { 4 } else { 5 }));
+                assert_eq!(tele.contains_key("iDroidTele5LensProperties"), three && five);
+            }
+        }
+    }
 
     #[test]
     fn samsung_roles_and_shared_telephoto_are_order_independent() {
@@ -185,6 +244,9 @@ mod tests {
         assert_eq!(lenses["Front Camera"].minimum_focus_distance_mm, Some(200));
         assert_eq!(lenses["Back Ultra Wide Camera"].minimum_focus_distance_mm, Some(50));
         let tele = &lenses["Back Telephoto Camera"];
+        let TelephotoRoute::Shared { five } = &tele.telephoto else { panic!("missing second telephoto") };
+        assert_eq!((five.focal_length, five.lens_f_number), (Some(18.6), Some(3.4)));
+        assert_eq!((five.width, five.height, five.minimum_focus_distance_mm), (4080, 3060, Some(800)));
         assert_eq!(
             (tele.width, tele.height, tele.focal_length, tele.minimum_focus_distance_mm),
             (4000, 3000, Some(7.9), Some(400))
@@ -207,6 +269,7 @@ mod tests {
         let lenses = parse_inventory(&format!("{pair}\n{tele}")).unwrap();
         assert_eq!(lenses.len(), 3);
         assert_eq!(lenses["Back Telephoto Camera"].minimum_focus_distance_mm, Some(800));
+        assert!(matches!(lenses["Back Telephoto Camera"].telephoto, TelephotoRoute::FiveOnly));
     }
 
     #[test]

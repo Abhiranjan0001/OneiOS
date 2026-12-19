@@ -1,5 +1,10 @@
 # OneiOS (S23 / Pixel / Redmi Pad fork)
 
+> [!WARNING]
+> **Known limitation: Apple ID sign-in and FairPlay do not work.**
+> Only basic App Store browsing while signed out works. Apple ID sign-in and verification, App Store downloads and purchases, and FairPlay-protected content are not supported.
+> **Please don't open issues for these known limitations.** Report unrelated bugs separately.
+
 Run **iOS 27** (and, on tablets, **iPadOS**) next to Android on a rooted device. Nothing is flashed: the iOS image lives in a folder and Android's Linux kernel keeps running. Hold **Volume Up + Volume Down** at any time to return to Android.
 
 Upstream: [akshaynexus/OneiOS](https://github.com/akshaynexus/OneiOS) (primary test device: Galaxy S24 Ultra, `SM-S928B`).
@@ -39,7 +44,7 @@ Check the **model number and chipset**, not just the name. A profile means OneiO
 
 | Device | Model / SoC | GPU | iOS | Status | Notes |
 |---|---|---|---|---|---|
-| **Galaxy S24 Ultra** | `SM-S928B` / SM8650 | Adreno 750 | 27.0.1, 27.2.1 | ✅ Primary | [Hardware](docs/hardware.md) · [Tracker](https://hackios.appaiproxy.com/device/s24-ultra) |
+| **Galaxy S24 Ultra** | `SM-S928B` / SM8650 | Adreno 750 | 27.0.1, 27.2.1, 27.3 (native) | ✅ Primary | [Hardware](docs/hardware.md) · [Tracker](https://hackios.appaiproxy.com/device/s24-ultra) |
 | **Galaxy S23** (this fork) | `SM-S911*` / SM8550 | Adreno 740 | 27.2.1 | ✅ Experimental | 120 fps compositing; see [S23 section](#galaxy-s23-this-fork) · [docs/s23.md](docs/s23.md) |
 | Galaxy S25 Ultra | `SM-S938B/U` / SM8750 | Adreno 830 | 27.0.1, 27.2.1 | ✅ Community | [docs/s25.md](docs/s25.md) |
 | Galaxy S26 (Snapdragon) | `SM-S942U1`, `SC-51G` / SM8850 | Adreno | 27.0.1, 27.2.1 | ✅ Community | Not valid for Exynos · [docs/s26.md](docs/s26.md) |
@@ -47,7 +52,7 @@ Check the **model number and chipset**, not just the name. A profile means OneiO
 | Galaxy S25+ | `SM-S936B` | Adreno | 27.2.1 | 🧪 | Heat and graphics issues reported |
 | Galaxy S26 Ultra | `SM-S948B` | Adreno | 27 | 🧪 | First frame with 3D; return to One UI unverified |
 | Galaxy A56 | `SM-A566E` / Exynos 1580 | Xclipse | 16.5 | 🧪 | Past Lock Screen with touch · [docs/a56.md](docs/a56.md) |
-| Galaxy A55 | `SM-A556E` / Exynos 1480 | Xclipse | 16.5 | 🧪 | Reached SpringBoard on a fork · [docs/a55.md](docs/a55.md) |
+| Galaxy A55 | `SM-A556E` / Exynos 1480 | Xclipse | 16.5 | 🧪 | Reached SpringBoard on a fork; merged build tries Xclipse 3D (`gpu=auto`), falls back to 2D · [docs/a55.md](docs/a55.md) |
 | Galaxy A35 | `SM-A356B` / Exynos 1380 | Mali | 16.5 | 🧪 | Hosted-only 2D, lock screen · [docs/a35.md](docs/a35.md) |
 | Galaxy S26 (Exynos) | `m1s` / Exynos 2600 | Xclipse | 27 | 📝 | Defaults to 2D |
 | Galaxy S23+ / S23 Ultra | `SM-S916*`, `SM-S918*` / SM8550 | Adreno 740 | 27 | 📝 | `hw-backend-haptics=treble` |
@@ -75,7 +80,7 @@ Check the **model number and chipset**, not just the name. A profile means OneiO
 
 | | Device | OneiOS support | Tracker status | Best result |
 |---|---|---|---|---|
-| ![Galaxy S24 Ultra](docs/images/s24-ultra.jpg) | Galaxy S24 Ultra (SM-S928, SM8650) — **this repo** · [docs/hardware.md](docs/hardware.md) · [tracker](https://hackios.appaiproxy.com/device/s24-ultra) | primary | in-progress, iOS 27.2.1 (updated 2026-12-08) | iOS 27.2.1 (24B156) & 27.0.1 (24A446) to Home Screen at 120 Hz on metal2vulkan-rt: S Pen, haptics, touch, keyboard, Wi-Fi, BT, AirDrop, AirPlay to TV, flashlight, auto-brightness, HEVC working; returns to One UI in place |
+| ![Galaxy S24 Ultra](docs/images/s24-ultra.jpg) | Galaxy S24 Ultra (SM-S928, SM8650) — **this repo** · [docs/hardware.md](docs/hardware.md) · [tracker](https://hackios.appaiproxy.com/device/s24-ultra) | primary | in-progress, iOS 27.3 (updated 2026-12-08) | iOS 27.2.1 (24B156) & 27.0.1 (24A446) to Home Screen at 120 Hz on metal2vulkan-rt: S Pen, haptics, touch, keyboard, Wi-Fi, BT, AirDrop, AirPlay to TV, flashlight, auto-brightness, HEVC working; returns to One UI in place |
 | ![Galaxy S25 Ultra](docs/images/s25-ultra.jpg) | Galaxy S25 Ultra (SM-S938, SM8750) — [YumikoHayamato/OneiOS](https://github.com/YumikoHayamato/OneiOS), [denis0001-dev/OneiOS-S25-Ultra](https://github.com/denis0001-dev/OneiOS-S25-Ultra), [xaxaapple/s25ver](https://github.com/xaxaapple/s25ver) · [docs/s25.md](docs/s25.md) · [tracker](https://hackios.appaiproxy.com/device/s25-ultra) | merged | in-progress, iOS 27.2.1 (updated 2026-12-08) | iOS 27.2.1 (24B156) & 27.0.1 (24A446) to Home Screen on SM-S938B & SM-S938U (v0.1.65-v0.1.67, hosted 0130, 0 crashes): apps, Wi-Fi, BT, touch, @3x scaling + Display resolution/Hz switches, in-place return to One UI |
 |  | Galaxy S25+ (SM-S936, SM8750) — [Clysmic590/OneIOS-s25plus](https://github.com/Clysmic590/OneIOS-s25plus) · [docs/s25.md](docs/s25.md) · [tracker](https://hackios.appaiproxy.com/device/s25-plus) | merged | unknown, iOS 27 (updated 2026-11-29) | Host profile galaxy-s25-plus (1440x3120@120, SM8750) and S25+ runtime/fence fixes merged in OneiOS main (PR #94, host-tested; fork-claimed boots on Clysmic590/OneIOS-s25plus) |
 |  | Galaxy S25 (SM-S931, SM8750) — [NoNameBuilder/OneiOS](https://github.com/NoNameBuilder/OneiOS), [xaxaapple/s25ver](https://github.com/xaxaapple/s25ver) · [docs/s25.md](docs/s25.md) · [tracker](https://hackios.appaiproxy.com/device/s25) | merged | in-progress, iOS 27 (updated 2026-11-22) | Source-level port (NoNameBuilder/OneiOS), no on-device run; panel-fallback=1080x2340@120 by detection |
@@ -239,20 +244,26 @@ Synced from the live [iOSOnAnd tracker](https://hackios.appaiproxy.com/device/s2
 <!-- tracker:s24-ultra:start -->
 <!-- Generated by scripts/tracker/sync-readme.sh from the iOSOnAnd tracker; edit the tracker, not this block. -->
 
-Live status of the Galaxy S24 Ultra on the [iOSOnAnd tracker](https://hackios.appaiproxy.com/device/s24-ultra): **in-progress**, iOS 27.2.1 (updated 2026-12-08) — 19 works, 7 in progress, 2 not working ([full per-area notes & sources](https://hackios.appaiproxy.com/device/s24-ultra)).
+Live status of the Galaxy S24 Ultra on the [iOSOnAnd tracker](https://hackios.appaiproxy.com/device/s24-ultra): **in-progress**, iOS 27.3 (updated 2026-12-08) — 21 works, 5 in progress, 2 not working ([full per-area notes & sources](https://hackios.appaiproxy.com/device/s24-ultra)).
 
 **Best result:** iOS 27.2.1 (24B156) & 27.0.1 (24A446) to Home Screen at 120 Hz on metal2vulkan-rt: S Pen, haptics, touch, keyboard, Wi-Fi, BT, AirDrop, AirPlay to TV, flashlight, auto-brightness, HEVC working; returns to One UI in place
 
 | Status | Details |
 |---|---|
-| **Works (19)** | Audio output, Auto-brightness, Battery reporting, Bluetooth, Boot to Home Screen, GPU compositing, Haptics, Interrupts / Mach RPC, Kernel memory opts, Keyboard input, Metal acceleration, OpenGL ES acceleration, Passcode, Return to One UI, SpringBoard stability, Thermals under load, Touch + buttons, Video encode (HEVC), Wi-Fi |
-| **In progress (7)** | Camera capture, Cellular modem, Mobile data, Personal Hotspot, Phone calls, SMS, Sensors (general) |
+| **Works (21)** | Audio output, Auto-brightness, Battery reporting, Bluetooth, Boot to Home Screen, Camera capture, GPU compositing, Haptics, Interrupts / Mach RPC, Kernel memory opts, Keyboard input, Metal acceleration, OpenGL ES acceleration, Passcode, Return to One UI, Sensors (general), SpringBoard stability, Thermals under load, Touch + buttons, Video encode (HEVC), Wi-Fi |
+| **In progress (5)** | Cellular modem, Mobile data, Personal Hotspot, Phone calls, SMS |
 | **Not working (2)** | Face ID, Wallet |
-| **GPU** | Adreno 750, Forwarded to Android's GPU (`virtio-gpu`); 90-120 fps; 0 open GPU issue(s) (3 tracked) |
+| **GPU** | Adreno 750, Forwarded to Android's GPU (`virtio-gpu`); 90-120 fps; 0 open GPU issue(s) (4 tracked) |
 | **Features** | AirDrop (works), AirPlay (works), Flashlight (works), S Pen (works), Video playback (in progress) |
 
 Updated with `scripts/tracker/sync-readme.sh --write`; the tracker is the source of truth ([docs/fork-backport.md](docs/fork-backport.md) Phase 4).
 <!-- tracker:s24-ultra:end -->
+
+On 2026-12-16, the S24 Ultra reached the Home Screen on **iOS 27.3 (24C69)**
+with native iKernel and returned to One UI. This was a [full firmware stage](docs/building.md#stage-a-native-273-upgrade)
+using a local copy of the previous Data volume. The [Settings update](docs/native-runtime.md#native-iphone-software-update)
+still stops at the installed-system check. [Modem health passed](docs/cellular.md#native-preboot-across-ios-27-updates)
+with both SIM slots reporting absent.
 
 On 2026-12-04 the S24 Ultra upgraded an existing 27.0.1 Data store to 27.2.1 in 479 seconds. See the [upgrade results](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-result) and [app recovery steps](docs/building.md#system-apps-after-an-ios-upgrade).
 
@@ -264,13 +275,15 @@ On 2026-12-04 the S24 Ultra upgraded an existing 27.0.1 Data store to 27.2.1 in 
 
 | Area | Current status | Details |
 |---|---|---|
-| Camera preview | Black preview; capture bridge and Metal heap work in progress | [docs/hardware.md](docs/hardware.md) §7 |
-| App Store / Apple ID | FairPlay bridge active, App Store launches; compat shims in [PR #140](https://github.com/akshaynexus/OneiOS/pull/140) pending phone test | [docs/userland.md](docs/userland.md) |
+| **Camera** | Working for still photos on the S24 Ultra, iOS 27.3. All four rear cameras and the front saved JPEGs. Apple RAW development was verified on wide and ultrawide. | [Phone evidence](docs/port-handoff/rear-hal.md) and [remaining checks](docs/camera-todo.md) |
+| **App Store, Apple ID, and FairPlay** | Only basic App Store browsing while signed out works. Apple ID (Apple Account) sign-in and verification do not work yet. FairPlay is not fully working; App Store downloads, purchases, and protected content are not supported. | [docs/userland.md](docs/userland.md) |
 | Audio and Safari video | Speaker, volume keys and HEVC encode work; slight crackles and YouTube preroll stalls | [docs/hardware.md](docs/hardware.md) §6 |
 | Motion sensors | Auto-brightness and flashlight work; general sensors bridge WIP | [docs/hardware.md](docs/hardware.md) §7 |
 | Galaxy A56 GPU (`AMFI`) | iOS 16.5 reaches Lock Screen; `OneiOSRadeonGL` fix tracked in [#98](https://github.com/akshaynexus/OneiOS/issues/98) | [docs/a56.md](docs/a56.md) |
 | Mali GPUs (Pixel 6 Pro, Redmi Pad SE 8.7") | No accelerated path; Turnip is Adreno-only | [Pixel 6 Pro](#pixel-6-pro) |
 | Out of scope | Face ID, Apple Wallet / Apple Pay, native cellular calls and SMS | — |
+
+Apple ID sign-in and verification, App Store downloads and purchases, and FairPlay failures are known limitations. Please do not open issues for them. If you encounter a separate bug, report it on its own without the known Apple ID, App Store, or FairPlay symptoms.
 
 ---
 
