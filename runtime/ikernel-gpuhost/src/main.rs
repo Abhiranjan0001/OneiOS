@@ -586,9 +586,8 @@ fn main() {
             say(&format!("native-adreno listening on {path}"));
             let mut next_client: u64 = 1;
             loop {
-                let peer = unsafe {
-                    libc::accept4(listener, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC)
-                };
+                let peer =
+                    unsafe { libc::accept4(listener, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
                 if peer < 0 {
                     if scanout::errno() == libc::EINTR {
                         continue;
