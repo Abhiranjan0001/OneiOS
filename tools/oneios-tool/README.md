@@ -2930,6 +2930,7 @@ oneios-tool phone ikernel firmware-offload --archive FILE.tar.zst --restore # re
 oneios-tool phone ikernel update-v54 --local /data/local/tmp/oneios --check # on device, identify the native build offline
 oneios-tool phone ikernel update-v54 --local /data/local/tmp/oneios # on device, fetch verified 24C69, migrate stopped 24B156 and select without booting
                                               # the original iKernel root and disks must be on the stage filesystem
+oneios-tool phone ikernel old-v54 --local /data/local/tmp/oneios [--remove] # on device, report or delete the 24B156 installation 24C69 replaced
 oneios-tool phone ikernel upgrade-v54 --firmware inputs/24C69 # stage an independent guest and disk
 oneios-tool phone ikernel clean-v54 --firmware inputs/24C69 --check # verify leftover SystemOS transfer against the host copy
 oneios-tool phone ikernel clean-v54 --firmware inputs/24C69 # reclaim that duplicate only, safe during a live session

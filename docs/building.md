@@ -1148,6 +1148,19 @@ iOS page. The hosted image still reports 24B156. If iOS asks to finish setup,
 follow the prompts without erasing the phone. Check your photos, documents,
 app data and preferences, then launch OneiOS. The two copies have independent
 data after the switch. **Remove the iOS files** deletes both installations.
+
+**Delete the old copy.** When iOS 27.3 works, OneOS's iOS page shows **Delete the old iOS 27.2.1 copy** with the
+space it uses. It deletes the old system, its disk and its copy of the iOS data; there is no way back to 27.2.1
+afterwards without a new download. The same from a root shell on the phone:
+
+```sh
+oneios-tool phone ikernel old-v54 --local /data/local/tmp/oneios            # reports "old iOS 24B156 BYTES"
+oneios-tool phone ikernel old-v54 --local /data/local/tmp/oneios --remove   # deletes it
+```
+
+It refuses while iOS runs, when the selected system is not a whole 24C69, and after an interrupted exchange
+(host-tested only).
+
 For phone validation, look
 for `iKernel: installed 24C69`, a successful switch and `BootedOSVersion = 24C69`
 in the iOS log, then check the migrated data and return to One UI.

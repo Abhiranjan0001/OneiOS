@@ -18,8 +18,10 @@ mod data_check;
 pub(super) mod exchange;
 pub(in crate::ikernel) use cleanup::clean;
 use exchange::exchange_pair;
+mod old;
 mod profile;
 mod update;
+pub(in crate::ikernel) use old::old;
 pub(in crate::ikernel) use profile::build_arg;
 use profile::{Member, Target};
 pub(in crate::ikernel) use update::update;
@@ -286,6 +288,17 @@ fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
     Ok(())
 }
 
+fn find_old_slots(stage: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(stage)? {
+        let entry = entry?;
+        if entry.file_name().to_str().and_then(|s| s.strip_prefix(".v54-")).is_some_and(|s| build_arg(s).is_ok()) {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
+}
+
 // Slot names identify the original target. After one or more exchanges the
 // root they contain can be an entirely different build.
 fn find_slot(stage: &Path, build: &str) -> Result<std::path::PathBuf> {
@@ -310,6 +323,24 @@ fn find_slot(stage: &Path, build: &str) -> Result<std::path::PathBuf> {
     found.with_context(|| format!("no staged V54 root for {build}"))
 }
 
+/// A whole, startable pair of exactly `build`.
+fn publishable(stage: &Path, root: &Path, disks: &Path, build: &str) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    directory(root)?;
+    directory(disks)?;
+    let disk = disks.join("disk0s1");
+    regular(&disk)?;
+    let mut magic = [0u8; 4];
+    File::open(disk)?.read_exact_at(&mut magic, 32)?;
+    ensure!(&magic == b"NXSB", "invalid native APFS disk");
+    ensure!(source_build(stage, root)? == build, "wrong V54 build");
+    regular(&root.join("private/var/.data-volume"))?;
+    for path in ["System/Library/Frameworks", "System/Library/PrivateFrameworks", "private/preboot/Cryptexes/OS"] {
+        directory(&root.join(path)).context("restore the firmware backup before selecting this slot")?;
+    }
+    verify_root(&stage.join("runtime/bin/ikernel"), root)
+}
+
 /// Select a specific build, never toggle blindly on retries. The stage lock is
 /// shared with takeover preparation. Neither slot is removed during publication.
 pub(in crate::ikernel) fn select(stage: &Path, build: &str) -> Result<()> {
@@ -318,27 +349,12 @@ pub(in crate::ikernel) fn select(stage: &Path, build: &str) -> Result<()> {
 }
 
 fn select_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
-    use std::os::unix::fs::FileExt;
     stopped(stage)?;
     let (active, _) = configured_root(stage)?;
     ensure!(active == stage.join("ikernel-root"), "selection requires the default native root");
     let kernel = stage.join("runtime/bin/ikernel");
     regular(&kernel)?;
-    let check = |root: &Path, disks: &Path| -> Result<()> {
-        directory(root)?;
-        directory(disks)?;
-        let disk = disks.join("disk0s1");
-        regular(&disk)?;
-        let mut magic = [0u8; 4];
-        File::open(disk)?.read_exact_at(&mut magic, 32)?;
-        ensure!(&magic == b"NXSB", "invalid native APFS disk");
-        ensure!(source_build(stage, root)? == build, "wrong V54 build");
-        regular(&root.join("private/var/.data-volume"))?;
-        for path in ["System/Library/Frameworks", "System/Library/PrivateFrameworks", "private/preboot/Cryptexes/OS"] {
-            directory(&root.join(path)).context("restore the firmware backup before selecting this slot")?;
-        }
-        verify_root(&kernel, root)
-    };
+    let check = |root: &Path, disks: &Path| publishable(stage, root, disks, build);
     directory(&active)?;
     let current = source_build(stage, &active)?;
     if current != build {

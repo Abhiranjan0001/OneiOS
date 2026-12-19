@@ -10,7 +10,9 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-const BUILD: &str = "24C69";
+pub(super) const BUILD: &str = "24C69";
+/// The builds this update replaces: what `old-v54` may delete afterwards.
+pub(super) const SOURCES: [&str; 1] = ["24B156"];
 const PROFILE: &[u8] =
     include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../profiles/ios-27.3-iPhone18,2.toml"));
 
@@ -71,7 +73,7 @@ pub(in crate::ikernel) fn update(stage: &Path, check: bool) -> Result<()> {
     let build = source_build(stage, &root)?;
     regular(&root.join(".system-volume"))?;
     regular(&root.join("private/var/.data-volume"))?;
-    ensure!(build == "24B156" || build == BUILD, "unsupported native iOS build {build}");
+    ensure!(SOURCES.contains(&build.as_str()) || build == BUILD, "unsupported native iOS build {build}");
     if check {
         println!("iKernel: installed {build}");
         return Ok(());
