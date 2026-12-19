@@ -545,6 +545,16 @@ fn bind_listener(path: &str) -> Result<c_int, i32> {
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let [option] = raw_args.as_slice() {
+        if option == "--selftest-native-adreno" {
+            match gpuhost::native_adreno_kgsl::selftest_native_adreno() {
+                Ok(summary) => println!("{summary}"),
+                Err(err) => {
+                    eprintln!("NativeAdreno selftest failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         if option == "--probe-native-adreno" {
             use gpuhost::native_adreno_backend::KgslBackend;
             match gpuhost::native_adreno_kgsl::RealKgslBackend::open() {

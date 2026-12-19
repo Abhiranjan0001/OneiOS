@@ -12,13 +12,16 @@ use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use crate::native_adreno::{
-    AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, Ib, ABI_VERSION, DEVICE_CLIENT_IOVA,
-    PARAMS_STATUS_PAGE, PARAMS_SUBMIT_MANIFEST_FLEX,
+    AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, AbiWaitFence, Ib, ABI_VERSION, DEVICE_CLIENT_IOVA,
+    ENTRY_BYTES, FLEX_HEADER_BYTES, MANIFEST_FLAG_COMPLETE, MANIFEST_FLAG_HAS_MANIFEST, PARAMS_STATUS_PAGE,
+    PARAMS_SUBMIT_MANIFEST_FLEX,
 };
-use crate::native_adreno_backend::{BackendStatus, KgslBackend};
+use crate::native_adreno_backend::{BackendStatus, KgslBackend, NativeAdrenoSession};
 
 const KGSL_DEVICE_NODE: &std::ffi::CStr = c"/dev/kgsl-3d0";
+const DMA_HEAP_SYSTEM_NODE: &std::ffi::CStr = c"/dev/dma_heap/system";
 const KGSL_IOC_TYPE: u32 = 0x09;
+const PM4_CP_NOP: u32 = 0x10;
 
 const KGSL_PROP_DEVICE_INFO: u32 = 0x01;
 const KGSL_PROP_GPU_RESET_STAT: u32 = 0x09;
@@ -343,6 +346,107 @@ impl RealKgslBackend {
     }
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct DmaHeapAllocationData {
+    len: u64,
+    fd: u32,
+    fd_flags: u32,
+    heap_flags: u64,
+}
+
+const IOCTL_DMA_HEAP_ALLOC: u32 = iowr(b'H' as u32, 0, size_of::<DmaHeapAllocationData>());
+
+/// Build an Adreno A6xx/A7xx PM4 Type-7 packet header with odd-parity bits.
+pub const fn pm4_pkt7_hdr(opcode: u32, count: u32) -> u32 {
+    let op_parity = (!opcode.count_ones()) & 1;
+    let cnt_parity = (!count.count_ones()) & 1;
+    (7 << 28) | (op_parity << 23) | ((opcode & 0x7f) << 16) | (cnt_parity << 15) | (count & 0x7fff)
+}
+
+fn alloc_system_dmabuf(bytes: u64) -> io::Result<OwnedFd> {
+    // SAFETY: NUL-terminated static path string.
+    let heap_fd = unsafe { libc::open(DMA_HEAP_SYSTEM_NODE.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if heap_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Freshly opened descriptor owned here.
+    let heap = unsafe { OwnedFd::from_raw_fd(heap_fd) };
+    let mut alloc = DmaHeapAllocationData {
+        len: bytes,
+        fd: 0,
+        fd_flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32,
+        heap_flags: 0,
+    };
+    kgsl_ioctl(&heap, IOCTL_DMA_HEAP_ALLOC, &mut alloc)?;
+    // SAFETY: Kernel returned a fresh owned dma-buf fd on success.
+    Ok(unsafe { OwnedFd::from_raw_fd(alloc.fd as RawFd) })
+}
+
+/// Run a live `/dev/kgsl-3d0` self-test: alloc + map BO, submit a fenced `CP_NOP` IB,
+/// wait the fence, import a `/dev/dma_heap/system` `dma-buf`, and free both BOs.
+pub fn selftest_native_adreno() -> io::Result<String> {
+    let (backend, default_q) = RealKgslBackend::open()?;
+    let info = backend.device_info();
+    let mut session = NativeAdrenoSession::new(backend, default_q);
+
+    let bo = session.bo_alloc(AbiBoAlloc { bytes: 4096, align_log2: 12, contiguous: 0 })?;
+    let mut mapped_iova = None;
+    for step in [0x1000_0000u64, 0x2000_0000, 0x3000_0000, 0x0] {
+        let candidate = info.va_start.saturating_add(step);
+        match session.bo_map(AbiBoMap {
+            handle: bo,
+            iova: candidate,
+            permissions: 3,
+            writeback: 0,
+            shareability: 2,
+            reserved: 0,
+        }) {
+            Ok(addr) => {
+                mapped_iova = Some(addr);
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let ib_iova = mapped_iova.ok_or_else(|| io::Error::new(io::ErrorKind::AddrInUse, "no free test IOVA slot"))?;
+
+    let ptr = session
+        .backend()
+        .bos
+        .values()
+        .find(|b| b.gpuaddr == Some(ib_iova))
+        .and_then(|b| b.mapped_ptr)
+        .ok_or_else(|| io::Error::other("missing CPU mapping for self-test IB"))?;
+    let nop = pm4_pkt7_hdr(PM4_CP_NOP, 0);
+    // SAFETY: Valid 4 KiB RW mapping owned by `session`.
+    unsafe { (ptr as *mut u32).write_volatile(nop) };
+
+    let mut m21 = vec![0u8; FLEX_HEADER_BYTES + ENTRY_BYTES];
+    m21[0..4].copy_from_slice(&1u32.to_le_bytes());
+    m21[8..12].copy_from_slice(&(MANIFEST_FLAG_HAS_MANIFEST | MANIFEST_FLAG_COMPLETE).to_le_bytes());
+    m21[48..56].copy_from_slice(&bo.to_le_bytes());
+    m21[56..64].copy_from_slice(&ib_iova.to_le_bytes());
+    m21[64..72].copy_from_slice(&4u64.to_le_bytes());
+    let fence = session.submit_method_21(&m21)?;
+    let retired = session.wait_fence(AbiWaitFence { fence, timeout_ns: 2_000_000_000 })?;
+    if !retired {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "CP_NOP fence wait timed out"));
+    }
+
+    let dmabuf = alloc_system_dmabuf(4096)?;
+    let (imp_bo, imp_gpuaddr) = session.bo_import_fd(dmabuf.as_raw_fd(), AbiBoImport { address: 0, bytes: 4096 })?;
+    drop(dmabuf);
+    let faults = session.backend().status().faults;
+    session.bo_free(imp_bo)?;
+    session.bo_free(bo)?;
+    Ok(format!(
+        "NativeAdreno selftest OK: chip_id={:#x} ib_fence={} retired={} dmabuf_gpuaddr={:#x} faults={}",
+        info.chip_id, fence, retired, imp_gpuaddr, faults
+    ))
+}
+
 /// Receive a datagram/packet together with an optional `SCM_RIGHTS` fd (closing any extra fds).
 pub fn recv_fd_msg(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
     let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
@@ -607,6 +711,12 @@ mod tests {
         assert_eq!(IOCTL_KGSL_GPUOBJ_INFO & 0xff, 0x47);
         assert_eq!((IOCTL_KGSL_GPUOBJ_FREE >> 30) & 3, 1);
         assert_eq!(IOCTL_KGSL_GPUOBJ_FREE & 0xff, 0x46);
+        assert_eq!(size_of::<DmaHeapAllocationData>(), 24);
+        assert_eq!((IOCTL_DMA_HEAP_ALLOC >> 30) & 3, 3);
+        assert_eq!((IOCTL_DMA_HEAP_ALLOC >> 8) & 0xff, b'H' as u32);
+        assert_eq!(IOCTL_DMA_HEAP_ALLOC & 0xff, 0);
+        assert_eq!(pm4_pkt7_hdr(PM4_CP_NOP, 0), 0x7010_8000);
+        assert_eq!(pm4_pkt7_hdr(PM4_CP_NOP, 1), 0x7010_0001);
     }
 
     #[test]
