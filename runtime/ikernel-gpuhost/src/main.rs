@@ -569,6 +569,42 @@ fn main() {
         }
     }
     if let [option, path] = raw_args.as_slice() {
+        if option == "--native-adreno-socket" {
+            let listener = match bind_listener(path) {
+                Ok(fd) => fd,
+                Err(code) => std::process::exit(code),
+            };
+            let (backend, default_q) = match gpuhost::native_adreno_kgsl::RealKgslBackend::open() {
+                Ok(v) => v,
+                Err(err) => {
+                    say(&format!("native-adreno KGSL open failed: {err}"));
+                    unsafe { libc::close(listener) };
+                    std::process::exit(1);
+                }
+            };
+            let mut session = gpuhost::native_adreno_backend::NativeAdrenoSession::new(backend, default_q);
+            say(&format!("native-adreno listening on {path}"));
+            let mut next_client: u64 = 1;
+            loop {
+                let peer = unsafe {
+                    libc::accept4(listener, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC)
+                };
+                if peer < 0 {
+                    if scanout::errno() == libc::EINTR {
+                        continue;
+                    }
+                    say(&format!("native-adreno accept failed: {}", std::io::Error::last_os_error()));
+                    break;
+                }
+                let id = next_client;
+                next_client += 1;
+                let key = id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
+                gpuhost::native_adreno_link::serve_connection(peer, &mut session, id, key);
+                unsafe { libc::close(peer) };
+            }
+            unsafe { libc::close(listener) };
+            return;
+        }
         if option == "--check-native-adreno-submit" {
             let result = std::fs::File::open(path).and_then(gpuhost::native_adreno::check_manifest_flex);
             match result {
