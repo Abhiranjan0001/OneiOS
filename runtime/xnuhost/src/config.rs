@@ -2352,6 +2352,9 @@ impl Config {
         }
         take!(self, image, "cpu-fast-first", cpu_fast_first);
         take!(self, image, "cpu-pin-core-ctl", cpu_pin_core_ctl);
+        if !self.given("cpu-pin-core-ctl") && !image.given("cpu-pin-core-ctl") && device.given("cpu-pin-core-ctl") {
+            self.cpu_pin_core_ctl = device.cpu_pin_core_ctl;
+        }
         take!(self, image, "wifi-cell-if-no-wifi", wifi_cell_if_no_wifi);
         if !self.given("wifi-cell-if-no-wifi")
             && !image.given("wifi-cell-if-no-wifi")
@@ -3291,6 +3294,7 @@ fn device_key(key: &str) -> bool {
         "gpu"
             | "panel-fallback"
             | "panel-rotate"
+            | "cpu-pin-core-ctl"
             | "ipsw-profile"
             | "corner-radius"
             | "artwork-subtype"
