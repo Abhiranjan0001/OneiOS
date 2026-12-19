@@ -380,7 +380,7 @@ fn alloc_system_dmabuf(bytes: u64) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(alloc.fd as RawFd) })
 }
 
-fn probe_svm_range(fd: &OwnedFd) -> io::Result<(u64, u64)> {
+fn probe_svm_bound(fd: &OwnedFd, hint: usize) -> io::Result<(u64, u64)> {
     let mut alloc = KgslGpumemAllocId {
         id: 0,
         flags: KGSL_MEMFLAGS_USE_CPU_MAP | KGSL_CACHEMODE_WRITECOMBINE,
@@ -391,32 +391,35 @@ fn probe_svm_range(fd: &OwnedFd) -> io::Result<(u64, u64)> {
     };
     kgsl_ioctl(fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, &mut alloc)?;
     let off = (i64::from(alloc.id)) << 12;
-    let map_hint = |hint: usize| -> io::Result<u64> {
-        // SAFETY: Valid KGSL fd and freshly allocated BO offset with non-FIXED hint.
-        let p = unsafe {
-            libc::mmap(
-                hint as *mut c_void,
-                alloc.mmapsize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                off,
-            )
-        };
-        if p == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
+    // SAFETY: Valid KGSL fd and freshly allocated BO offset with non-FIXED hint.
+    let p = unsafe {
+        libc::mmap(
+            hint as *mut c_void,
+            alloc.mmapsize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd.as_raw_fd(),
+            off,
+        )
+    };
+    let res = if p == libc::MAP_FAILED {
+        Err(io::Error::last_os_error())
+    } else {
         let addr = p as u64;
         // SAFETY: Unmapping the temporary probe mapping created above.
         unsafe { libc::munmap(p, alloc.mmapsize) };
-        Ok(addr)
+        Ok((addr, alloc.mmapsize as u64))
     };
-    let lo = map_hint(0x1000);
-    let hi = map_hint(0x7f_0000_0000);
     let mut free = KgslGpumemFreeId { id: alloc.id, pad: 0 };
     let _ = kgsl_ioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &mut free);
-    let lo = lo?;
-    let hi_end = hi?.checked_add(alloc.mmapsize as u64).ok_or_else(|| io::Error::other("SVM high overflow"))?;
+    res
+}
+
+fn probe_svm_range(fd: &OwnedFd) -> io::Result<(u64, u64)> {
+    // Use a fresh KGSL BO for each bound: KGSL rejects re-mapping a USE_CPU_MAP BO after munmap.
+    let (lo, _) = probe_svm_bound(fd, 0x1000)?;
+    let (hi, hi_len) = probe_svm_bound(fd, 0x7f_0000_0000)?;
+    let hi_end = hi.checked_add(hi_len).ok_or_else(|| io::Error::other("SVM high overflow"))?;
     if hi_end <= lo {
         return Err(io::Error::other("invalid probed SVM range"));
     }
