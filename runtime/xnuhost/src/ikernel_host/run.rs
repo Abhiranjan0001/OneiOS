@@ -547,6 +547,8 @@ fn run_children(
     // 4. the GPU host first: ikernel connects to it at its first Vulkan call
     bridge.panel.set_scanout_active(false);
     let mut gpu_pid: Option<libc::pid_t> = None;
+    // No Adreno (no KGSL): a Mali such as the Pixel 6 Pro's G78. Asked once for the GPU host's floor and the command line.
+    let adreno = std::path::Path::new("/dev/kgsl-3d0").exists();
     if let Some(path) = s.gpu_host() {
         let gpu_driver = s.gpu_driver();
         let argv = gpu_host_argv(path, panel, gpu_driver);
@@ -568,7 +570,7 @@ fn run_children(
         }
         // No Adreno (no KGSL): a Mali such as the G78 sits under the full floor by shaderOutputLayer and 512-thread
         // workgroups alone; the small floor takes it, and the GPU then draws for the apps only.
-        if !std::path::Path::new("/dev/kgsl-3d0").exists() {
+        if !adreno {
             set_env_var(&mut gpu_env, "M2V_SMALL_FLOOR", "1");
         }
         logi!("ikernel: gpu host: {}", argv.join(" "));
@@ -600,7 +602,7 @@ fn run_children(
             }
         }
     }
-    let argv = options::argv(s, panel);
+    let argv = options::argv(s, panel, adreno);
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
     swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra());

@@ -52,8 +52,7 @@ pub unsafe fn convert_rows(
     rows: std::ops::Range<usize>,
 ) {
     // No Adreno (Pixel 6 Pro): the panel takes the bytes as 0, R, G, B (found by experiment).
-    static SHIFTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let shifted = *SHIFTED.get_or_init(|| !std::path::Path::new("/dev/kgsl-3d0").exists());
+    let shifted = shifted_panel();
     let (rx, ry, rw, rh) = rect;
     let x1 = (rx + rw).min(sw).min(dw);
     let y1 = (ry + rh).min(sh).min(dh);
@@ -384,6 +383,12 @@ pub fn key_usage(code: u16) -> Option<u32> {
     }
 }
 
+/// True on a host without Adreno (the Pixel 6 Pro): its panel takes the bytes as 0, R, G, B.
+fn shifted_panel() -> bool {
+    static SHIFTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHIFTED.get_or_init(|| !std::path::Path::new("/dev/kgsl-3d0").exists())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,7 +419,8 @@ mod tests {
         assert_eq!(one, many);
         // pixel (3, 2): from src (3, 2), swizzled
         let s = (2 * sw + 3) * 4;
-        assert_eq!(&one[2 * stride + 12..2 * stride + 16], &[src[s + 2], src[s + 1], src[s], 0xff]);
+        let want = if shifted_panel() { [0, src[s], src[s + 1], src[s + 2]] } else { [src[s + 2], src[s + 1], src[s], 0xff] };
+        assert_eq!(&one[2 * stride + 12..2 * stride + 16], &want);
         // the rows past the source (29..33) and the padding stay untouched
         assert!(one[29 * stride..].iter().all(|b| *b == 0));
         assert!(one[dw * 4..stride].iter().all(|b| *b == 0));

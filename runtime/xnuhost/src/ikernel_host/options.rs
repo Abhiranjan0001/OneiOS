@@ -398,7 +398,7 @@ pub struct Panel {
 
 /// ikernel's command line (the C reference's options, which the Rust port keeps): no RAM size, no CPU set, no GPU
 /// level; iOS's processes take what they use.
-pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
+pub fn argv(s: &Settings, panel: Panel, adreno: bool) -> Vec<String> {
     let mut a = vec![
         s.bin.clone(),
         "--root".into(),
@@ -442,7 +442,7 @@ pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
         a.push("--gpu".into());
         a.push(GPU_SOCKET.into());
         // No Adreno (no KGSL): the GPU draws for the apps alone, the window server composites on the CPU.
-        if !std::path::Path::new("/dev/kgsl-3d0").exists() {
+        if !adreno {
             a.push("--gpu-not".into());
             a.push("backboardd".into());
         }
@@ -589,6 +589,17 @@ mod tests {
     }
 
     #[test]
+    fn without_adreno_the_window_server_stays_on_the_cpu() {
+        let mut s = Settings::default();
+        s.resolve("/rt", "/data/image", "/data", &|p| p == "/rt/bin/ikernel-gpuhost");
+        let panel = || Panel { width: 1440, height: 3120, hz: 120 };
+        let with = argv(&s, panel(), true).join(" ");
+        let without = argv(&s, panel(), false).join(" ");
+        assert!(!with.contains("--gpu-not"));
+        assert!(without.contains("--gpu @oneios-ikernel-gpu --gpu-not backboardd"));
+    }
+
+    #[test]
     fn resolve_and_command_line() {
         let mut s = Settings::default();
         s.resolve("/rt", "/data/image", "/data", &|p| p == "/rt/bin/ikernel-gpuhost");
@@ -597,7 +608,7 @@ mod tests {
         assert_eq!(s.scratch, "/data/ikernel-scratch");
         assert_eq!(s.gpu_host(), Some("/rt/bin/ikernel-gpuhost"));
         assert_eq!(s.volume_socket(), "/data/volume.sock");
-        let a = argv(&s, Panel { width: 1440, height: 3120, hz: 120 });
+        let a = argv(&s, Panel { width: 1440, height: 3120, hz: 120 }, true);
         let line = a.join(" ");
         assert_eq!(
             line,
@@ -618,7 +629,7 @@ mod tests {
         let mut off = Settings::default();
         off.resolve("/rt", "/data/image", "", &|_| false);
         assert_eq!(off.gpu_host(), None);
-        assert!(!argv(&off, Panel { width: 1, height: 1, hz: 60 }).iter().any(|a| a == "--gpu"));
+        assert!(!argv(&off, Panel { width: 1, height: 1, hz: 60 }, true).iter().any(|a| a == "--gpu"));
     }
 
     #[test]
