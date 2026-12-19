@@ -268,8 +268,10 @@ fn camera(root: &Path, guest: &Path, restore: bool, check: bool) -> Result<()> {
 fn check_identity(root: &Path) -> Result<()> {
     let identity = read_file(checked_file(root, IDENTITY)?)?;
     let identity = String::from_utf8_lossy(&identity);
-    if !identity.lines().any(|v| v == "machine=iPad17,3") || !identity.lines().any(|v| v == "os_build=24A446") {
-        return Err(errorf!("expected an iPad17,3 24A446 root"));
+    if !identity.lines().any(|v| v == "machine=iPad17,3")
+        || !identity.lines().any(|v| matches!(v, "os_build=24A446" | "os_build=24C69"))
+    {
+        return Err(errorf!("expected an iPad17,3 24A446 or 24C69 root"));
     }
     Ok(())
 }
