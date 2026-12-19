@@ -449,6 +449,26 @@
       "socs": [],
       "takeover": false,
       "tested": false
+    },
+    {
+      "devices": [
+        "raven"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Pixel 6 Pro (raven, gs101)",
+      "models": [
+        "Pixel 6 Pro"
+      ],
+      "name": "pixel-6-pro",
+      "platforms": [],
+      "socs": [
+        "Tensor"
+      ],
+      "takeover": false,
+      "tested": false
     }
   ],
   "images": [

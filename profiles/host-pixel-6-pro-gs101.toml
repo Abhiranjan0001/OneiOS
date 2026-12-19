@@ -1,0 +1,23 @@
+# Host profile for OneiOS on the Google Pixel 6 Pro. A record for the port docs; no code reads it. The source of truth
+# is the pixel-6-pro row in runtime/bridges/hw/host_device.rs. [F] read on a phone, [U] unknown until one runs.
+
+[host]
+name = "pixel-6-pro"
+models = ["Pixel 6 Pro"]     # [F]
+devices = ["raven"]          # [F]
+takeover = false
+kernel = "6.1.162-android14" # [F]
+android_os = "Android 17 CP3A.261005.002.A2" # [F]
+root = "KernelSU 3.3.2 LKM, booted with fastboot boot" # [F]
+
+[cpu]
+topology = "4x 0xd05 + 2x 0xd0b + 2x 0xd44" # [F]
+pac = false                  # [F] no paca/pacg in /proc/cpuinfo Features
+
+[gpu]
+chip_name = "Mali-G78"
+udmabuf = true               # [F] /dev/udmabuf present
+
+[panel]
+native_resolution = "1440x3120" # [F]
+refresh_hz = 120             # [F]

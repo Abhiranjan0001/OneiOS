@@ -566,6 +566,11 @@ fn run_children(
         {
             gpu_env.push("IKERNEL_SCANOUT_UBWC=1".into());
         }
+        // No Adreno (no KGSL): a Mali such as the G78 sits under the full floor by shaderOutputLayer and 512-thread
+        // workgroups alone; the small floor takes it, and the GPU then draws for the apps only.
+        if !std::path::Path::new("/dev/kgsl-3d0").exists() {
+            set_env_var(&mut gpu_env, "M2V_SMALL_FLOOR", "1");
+        }
         logi!("ikernel: gpu host: {}", argv.join(" "));
         // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
         // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).

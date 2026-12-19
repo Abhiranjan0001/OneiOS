@@ -441,6 +441,11 @@ pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
     if s.gpu_host().is_some() {
         a.push("--gpu".into());
         a.push(GPU_SOCKET.into());
+        // No Adreno (no KGSL): the GPU draws for the apps alone, the window server composites on the CPU.
+        if !std::path::Path::new("/dev/kgsl-3d0").exists() {
+            a.push("--gpu-not".into());
+            a.push("backboardd".into());
+        }
     }
     if !s.log.is_empty() {
         a.push("--log".into());

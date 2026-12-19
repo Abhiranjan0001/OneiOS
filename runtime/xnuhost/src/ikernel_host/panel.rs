@@ -51,6 +51,9 @@ pub unsafe fn convert_rows(
     rect: (usize, usize, usize, usize),
     rows: std::ops::Range<usize>,
 ) {
+    // No Adreno (Pixel 6 Pro): the panel takes the bytes as 0, R, G, B (found by experiment).
+    static SHIFTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let shifted = *SHIFTED.get_or_init(|| !std::path::Path::new("/dev/kgsl-3d0").exists());
     let (rx, ry, rw, rh) = rect;
     let x1 = (rx + rw).min(sw).min(dw);
     let y1 = (ry + rh).min(sh).min(dh);
@@ -62,7 +65,8 @@ pub unsafe fn convert_rows(
         // SAFETY: row y < dh of the destination, columns rx..x1 < dw (the caller's contract).
         let d = unsafe { std::slice::from_raw_parts_mut(dst.add(y * dst_stride + rx * 4), (x1 - rx) * 4) };
         for (o, i) in d.as_chunks_mut::<4>().0.iter_mut().zip(s.as_chunks::<4>().0) {
-            let px = rgba_to_bgrx(u32::from_le_bytes(*i));
+            let raw = u32::from_le_bytes(*i);
+            let px = if shifted { raw << 8 } else { rgba_to_bgrx(raw) };
             o.copy_from_slice(&px.to_le_bytes());
         }
     }
@@ -260,6 +264,11 @@ impl Panel {
                     }
                     let t0 = xh_core::time::monotonic_ns();
                     let shown = self.present(&pixels_buf, width as usize, height as usize);
+                    // Frames of a window server drawn on the CPU (--gpu-not backboardd) arrive here, not on the
+                    // scanout link: the first one shown is the guest being up (session/ready).
+                    if shown && !crate::session::is_guest_ready() {
+                        crate::session::guest_frame(true);
+                    }
                     stats.note(shown, xh_core::time::monotonic_ns() - t0, seq, self.strips.threads());
                 }
                 PanelMsg::Power { on, refresh_hz } => {
