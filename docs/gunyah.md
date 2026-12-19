@@ -164,8 +164,25 @@ or restart. The switch prints the same warning in its log every time. What the s
 | CPU caps | `policy0` and `policy6`, in kHz | the same share of each cluster's own top speed |
 | Battery guard | the `battery` thermal zone | the same, else the power supply's temperature. With neither, the session does not start |
 
-Firmware can still refuse the VM: section 3 has the results on a locked Galaxy S24 Ultra, where a memory-LEND launch
-reset the phone. `GUNYAH_OVERLAY=0` builds the plain native tree for `/dev/kvm`.
+**The phone probe.** Section 3 has the results on a locked Galaxy S24 Ultra: its firmware refused the VM, and a
+memory-LEND launch reset the phone. So the switch, OneOS's engine picker, guest setup and the KernelSU boot module first
+ask `oneios_gunyah.sh --check-device`, while One UI still runs. It only reads properties and its own record. It starts
+no test VM, because that is what reset the phone.
+
+| Probe result | Exit | When | `gunyah-force=1` |
+|---|---|---|---|
+| may try | 0 | anything not below, and always the Galaxy S25 (its bootloader is locked and it runs the VM) | |
+| `firmware` | 3 | a Samsung SM8650 (`ro.soc.model`, or platform `pineapple`: Galaxy S24 series, Fold6, Flip6) unless `ro.boot.flash.locked=0` or `ro.boot.verifiedbootstate=orange` | no effect |
+| `reset` | 4 | the phone restarted between the first host module and the VM's first sign of life | tries again |
+| `refused` | 5 | crosvm reported `GH_VM_START failed` | tries again |
+
+On a phone other than the Galaxy S25 the session writes `.gunyah-start` in the stage, and syncs it, before it loads the
+first host module. The record becomes `ran` when iOS draws or the guest printed to its console, `refused` as above, and
+goes away after any other failure. `reset` and `refused` hold until the phone's firmware changes. **The probe cannot
+predict an untested phone's first start**: that one can still be refused or restart the phone, but it is not repeated. A
+forced restart by the user during that first start counts as `reset`.
+
+ `GUNYAH_OVERLAY=0` builds the plain native tree for `/dev/kvm`.
 
 The switch takes `engine=gunyah` (from the app, or `engine=gunyah` in `xnuhost.conf`). It does not start xnuhost: after
 its preflight it starts the runtime's Gunyah session, `runtime/scripts/oneios_gunyah.sh`, the same way as the KernelSU
@@ -231,7 +248,7 @@ All VM backend switches are registered in [runtime/switches/src/lib.rs](../runti
 | `gunyah-mem-mib` | `0..=65536` | `0` | Guest RAM in MiB for the VM runner (`0` = auto-sized minus `ram-session-reserve`; bounded by available 2 MiB hugepages on Gunyah). | Host-tested only (not booted) |
 | `gunyah-vcpus` | `0..=8` | `0` | Guest vCPU count for the VM runner (`0` = auto from host CPU topology). | Host-tested only (not booted) |
 | `gunyah-crosvm` | path (< 512 bytes) | `""` (empty) | Optional explicit path to the `crosvm` binary; empty auto-discovers. | Host-tested only (not booted) |
-| `gunyah-force` | `0\|1` | `0` | `1`: bypass host probe safety gates for experimental unlocked-kernel testing (may panic or reset a locked device). `0`: respect probe verdict. | Host-tested only (not booted) |
+| `gunyah-force` | `0\|1` | `0` | `1`: try again after a Gunyah start that was refused or restarted the phone, and bypass `oneios-gunyah run`'s host probe on an experimental unlocked kernel (may reset the phone). Locked Samsung SM8650 firmware stays blocked. `0`: respect probe verdict. | Host-tested only (not booted) |
 
 Example fragment in `<stage>/config/xnuhost.conf` (or `overlay/userland/xnuhost.conf` written by `oneios-tool build image --vm-backend`):
 

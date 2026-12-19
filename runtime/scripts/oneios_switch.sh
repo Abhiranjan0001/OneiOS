@@ -713,6 +713,8 @@ engine_pick() {
 # runtime's runtime/scripts/oneios_gunyah.sh, which the KernelSU boot module also starts. That session stops One UI,
 # runs crosvm (lib/gunyah/crosvm) on /dev/gunyah through bin/oneios-gunyah and returns to One UI itself. Its images
 # and disks are in GUNYAH_STAGE (oneios-tool build gunyah stage). It is alpha and open to every phone with /dev/gunyah.
+# --check-stage first probes the phone (check_device): firmware known to refuse these VMs, or an earlier start that
+# was refused or reset the phone, is refused here, while One UI still runs.
 # Tested only on the Galaxy S25 (SM-S931B), where the app picks it by default; any other phone is told so.
 GUNYAH_STAGE="$T/data/local/tmp/oneos-ios"
 GUNYAH_SESSION="$STAGE/runtime/scripts/oneios_gunyah.sh"
@@ -723,7 +725,7 @@ gunyah_pick() {
         root_only "$STAGE/runtime/scripts" && root_only "$GUNYAH_SESSION" ||
         refuse "engine=gunyah (from $ENGINE_FROM): the staged runtime ${R_VERSION:-?} has no Gunyah session it can run safely. Install a runtime built with --with-gunyah."
     gunyah_reason=$(
-        export ONEIOS_RUNTIME="$STAGE/runtime" ONEIOS_GUNYAH_STAGE="$GUNYAH_STAGE"
+        export ONEIOS_RUNTIME="$STAGE/runtime" ONEIOS_GUNYAH_STAGE="$GUNYAH_STAGE" ONEIOS_GUNYAH_CONF="$STAGE/config/xnuhost.conf"
         sh "$GUNYAH_SESSION" --check-stage 2>&1
     ) ||
         refuse "engine=gunyah (from $ENGINE_FROM): ${gunyah_reason:-could not check the Gunyah stage}"

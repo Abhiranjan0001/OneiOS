@@ -581,8 +581,8 @@ pub const SWITCHES: &[Switch] = &[
             conf("gunyah-force", BOOL, "0", None),
             "VM",
             "Force Gunyah VM start",
-            "1: bypass host probe checks when testing Gunyah on an experimental unlocked kernel. 0: respect probe \
-             verdict (default).",
+            "1: try Gunyah again after a start that was refused or restarted the phone. Locked Galaxy S24 firmware stays \
+             blocked. 0: respect the probe (default).",
         )
     },
     Switch {

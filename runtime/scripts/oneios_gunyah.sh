@@ -67,6 +67,7 @@ usage: oneios_gunyah.sh [options]
   --return-mode reboot|soft-reboot|fast
   --keep-zram               do not touch zram0
   --restart-ios             restart the iOS VM in place
+  --check-device            check whether this phone may run Gunyah, without starting anything
   --check-stage             check the runtime and guest files without starting a session
   --install-ksu-module      install the KernelSU boot module from the runtime package, then stop
 EOF
@@ -142,7 +143,78 @@ if [ "${1:-}" = "--install-ksu-module" ]; then
     exit 0
 fi
 
+# The device probe. It only reads properties and the record of earlier starts: it opens no /dev/gunyah and makes no
+# VM, because a test VM is what reset the Galaxy S24 Ultra (docs/gunyah.md section 3).
+#   exit 3: firmware known to refuse these VMs. Nothing overrides it.
+#   exit 4: the phone restarted while the last start was under way.
+#   exit 5: Gunyah refused the last start (GH_VM_START).
+# 4 and 5 hold for the firmware they happened on. gunyah-force=1 in xnuhost.conf tries again.
+# START_RECORD has three lines: trying, ran or refused; the boot id; the firmware.
+START_RECORD="${STAGE}/.gunyah-start"
+SESSION_CONF="${ONEIOS_GUNYAH_CONF:-/data/local/tmp/oneios/config/xnuhost.conf}"
+tested_phone() { case "$(getprop ro.product.model 2>/dev/null)" in SM-S931*) return 0 ;; *) return 1 ;; esac; }
+firmware_id() { echo "$(getprop ro.boot.bootloader 2>/dev/null) $(getprop ro.vendor.build.fingerprint 2>/dev/null)"; }
+boot_id() { cat "${ONEIOS_GUNYAH_BOOT_ID:-/proc/sys/kernel/random/boot_id}" 2>/dev/null || true; }
+start_state() { # trying | ran | refused | reset, or nothing without a record for this firmware
+    [ -f "${START_RECORD}" ] && [ ! -L "${START_RECORD}" ] || return 0
+    { IFS= read -r st_state && IFS= read -r st_boot && IFS= read -r st_fw; } < "${START_RECORD}" || return 0
+    [ "${st_fw}" = "$(firmware_id)" ] || return 0
+    [ "${st_state}" != trying ] || [ "${st_boot}" = "$(boot_id)" ] || st_state=reset
+    echo "${st_state}"
+}
+write_start() { # <state>, on the disk before this returns: the next step may reset the phone
+    printf '%s\n%s\n%s\n' "$1" "$(boot_id)" "$(firmware_id)" > "${START_RECORD}.new" &&
+        mv -f "${START_RECORD}.new" "${START_RECORD}" && sync
+}
+begin_start() {
+    if tested_phone || [ "$(start_state)" = ran ]; then return 0; fi
+    write_start trying
+}
+settle_start() { # the phone is still up: what became of this start
+    [ "$(start_state)" = trying ] || return 0
+    if [ -n "${CROSVM_PID}" ] && [ -s "${STAGE}/logs/console.log" ]; then
+        write_start ran || true
+    elif [ -n "${CROSVM_PID}" ] && grep -q 'GH_VM_START failed' "${STAGE}/logs/crosvm.log" 2>/dev/null; then
+        write_start refused || true
+    else
+        rm -f "${START_RECORD}"
+    fi
+}
+check_device() {
+    if tested_phone; then return 0; fi
+    # Samsung's SM8650 firmware (Galaxy S24 series, Fold6, Flip6) with a locked bootloader, or an unknown lock state.
+    # The locked Galaxy S25 runs these VMs, so the lock alone says nothing.
+    case "$(getprop ro.soc.model 2>/dev/null) $(getprop ro.board.platform 2>/dev/null)" in
+        SM8650*|*' pineapple')
+            case "$(getprop ro.product.manufacturer 2>/dev/null) $(getprop ro.product.model 2>/dev/null)" in
+                [Ss]amsung*|*' SM-'*)
+                    if [ "$(getprop ro.boot.flash.locked 2>/dev/null)" != 0 ] &&
+                        [ "$(getprop ro.boot.verifiedbootstate 2>/dev/null)" != orange ]; then
+                        echo "This phone's locked Samsung SM8650 firmware refuses Gunyah VMs, and an attempt on a Galaxy S24 Ultra reset the phone. Select Hosted XNU or iKernel." >&2
+                        return 3
+                    fi ;;
+            esac ;;
+    esac
+    case "$(sed -n 's/^[[:space:]]*gunyah-force[[:space:]]*=[[:space:]]*\([a-z0-9]*\).*/\1/p' "${SESSION_CONF}" 2>/dev/null | tail -n 1)" in
+        1|yes|true) return 0 ;;
+    esac
+    case "$(start_state)" in
+        reset)
+            echo "The phone restarted during its last Gunyah start, so Gunyah stays off until a firmware update. Select Hosted XNU or iKernel. To try again, set gunyah-force=1 in xnuhost.conf." >&2
+            return 4 ;;
+        refused)
+            echo "This phone's firmware refused the last Gunyah VM, so Gunyah stays off until a firmware update. Select Hosted XNU or iKernel. To try again, set gunyah-force=1 in xnuhost.conf." >&2
+            return 5 ;;
+    esac
+}
+
+if [ "${1:-}" = "--check-device" ]; then
+    check_device
+    exit 0
+fi
+
 check_stage() {
+    check_device || return $?
     GKI="$(gunyah_gki)" ||
         { echo "Gunyah has host modules for Android kernels 6.1, 6.6 and 6.12 only. This phone runs ${ONEIOS_GUNYAH_KREL:-$(uname -r)}. Select Hosted XNU or iKernel." >&2; return 1; }
     for f in "$GUNYAH_BIN" "$CROSVM"; do
@@ -335,6 +407,8 @@ restore_oneui() {
         kill -9 "${GUARD_PID}" 2>/dev/null || true
     fi
     rm -f "${READY_FILE}" "${STAGE}/crosvm.pid" "${STAGE}/kms-guard.pid" "${STAGE}/wifi-bridge.pid" "${STAGE}/wifi.ready" "${STAGE}/wifi.mac" "${STAGE}/hw-bridge.pid" "${STAGE}/hw-bridge.sock" "${STAGE}/hw-bridge.ready" "${STAGE}/buttons.sock" "${STAGE}/motion.sock" "${STAGE}/audio.sock" "${STAGE}/run-kms.pid"
+
+    settle_start
 
     # Fast in-place iOS restart (--restart-ios): crosvm and bridges are cleanly stopped; wait
     # until Gunyah releases VM ownership (active_vms=0 & refill worker idle), then exit WITHOUT
@@ -662,6 +736,8 @@ if [ -f "${STAGE}/hw-bridge.pid" ]; then
     rm -f "${STAGE}/hw-bridge.pid" "${STAGE}/hw-bridge.sock" "${STAGE}/hw-bridge.ready" "${STAGE}/buttons.sock" "${STAGE}/motion.sock"
 fi
 
+# From here a bad module or VM can reset the phone. check_device finds this record after such a restart.
+begin_start
 echo "==> Loading Gunyah GKI ${GKI} host modules (share, unmovable, kCFI-safe udmabuf msm_prime)..."
 # 6.1 only: guest RAM above 2 GiB needs Gunyah's page array from vmalloc. A kernel that has the fix refuses the module.
 if [ -f "${GUNYAH_LIB}/mods/gunyah-kvcalloc-gki-${GKI}.ko" ] && ! lsmod | grep -q gunyah_kvcalloc; then
@@ -1256,6 +1332,7 @@ echo "${CROSVM_PID}" > "${STAGE}/crosvm.pid"
     while [ "$_w" -lt 60 ] && kill -0 "${CROSVM_PID}" 2>/dev/null; do
         if grep -q "kms: first direct dmabuf scanout" "${STAGE}/logs/crosvm.log" 2>/dev/null; then
             rm -f "${KSU_BOOT_DIR}/boot.stamp" 2>/dev/null || true
+            settle_start
             sleep 5
             _ma=$(awk '/^MemAvailable:/{print $2; exit}' /proc/meminfo 2>/dev/null || echo 2000000)
             [ "${_ma:-0}" -lt 1228800 ] && echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
@@ -1268,6 +1345,8 @@ echo "${CROSVM_PID}" > "${STAGE}/crosvm.pid"
         fi
         _w=$((_w + 1)); sleep 2
     done
+    # Two minutes without scanout, but the guest ran: no start can be under way any more.
+    if [ "$_w" -ge 60 ] && kill -0 "${CROSVM_PID}" 2>/dev/null; then settle_start; fi
 ) </dev/null >/dev/null 2>&1 &
 
 # Wait until sentinel exits (Vol+ + Vol- chord OR crosvm exited) -> trap restores One UI cleanly

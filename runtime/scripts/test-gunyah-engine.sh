@@ -27,6 +27,8 @@ mkdir -p "$FIXTURE/bin" "$FIXTURE/dev" "$FIXTURE/data/local/tmp/oneios/control" 
 cat > "$FIXTURE/bin/getprop" <<'GETPROP'
 #!/bin/sh
 [ "$1" != ro.product.model ] || cat "$ONEIOS_TEST_ROOT/model"
+p="$ONEIOS_TEST_ROOT/prop.$1"
+[ ! -f "$p" ] || cat "$p"
 GETPROP
 cat > "$FIXTURE/bin/xnuhost" <<'XNUHOST'
 #!/bin/sh
@@ -107,13 +109,96 @@ lacks 'WARNING'
 [ ! -e "$FIXTURE/xnuhost-asked" ] || fail "xnuhost's takeover checks ran for engine=gunyah"
 
 # The Galaxy S25 Ultra and any other phone: allowed, with the not-tested warning.
-for m in SM-S938B SM-S936B SM-S928B; do
+for m in SM-S938B SM-S936B SM-S948B; do
     echo "$m" > "$FIXTURE/model"
     OUTPUT=$(check gunyah) || fail "$m was refused"
     contains "WARNING: engine=gunyah (from the app) is alpha and not tested on this phone ($m)."
     contains 'WARNING: It was tested only on the Galaxy S25 (SM-S931B).'
     contains 'MODE OK hosted'
 done
+
+# The phone probe (check_device). Each case is refused before One UI stops, and the app reads the exit status.
+prop() { if [ -n "$2" ]; then echo "$2" > "$FIXTURE/prop.$1"; else rm -f "$FIXTURE/prop.$1"; fi; }
+probe() { # the exit status the app's root script reads
+    set +e
+    OUTPUT=$(PATH="$FIXTURE/bin:$PATH" ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_RUNTIME="$R" ONEIOS_GUNYAH_STAGE="$G" \
+        ONEIOS_GUNYAH_CONF="$CONF" "$TEST_SH" "$R/scripts/oneios_gunyah.sh" --check-device 2>&1)
+    rc=$?
+    set -e
+    [ "$rc" = "$1" ] || fail "probe: exit $rc, not $1 ($2)"
+}
+CONF="$FIXTURE/data/local/tmp/oneios/config/xnuhost.conf"
+mkdir -p "${CONF%/*}"
+started() { printf '%s\n%s\n%s\n' "$1" "$2" "$3" > "$G/.gunyah-start"; }
+BOOT=$(cat /proc/sys/kernel/random/boot_id)
+
+# Samsung SM8650 (Galaxy S24 Ultra): blocked while locked or unknown, also with gunyah-force=1. Unlocked, it may try.
+echo SM-S928B > "$FIXTURE/model"
+prop ro.product.manufacturer samsung
+prop ro.soc.model SM8650
+probe 3 "lock state unknown"
+prop ro.boot.flash.locked 1
+prop ro.boot.verifiedbootstate green
+probe 3 "locked S24 Ultra"
+echo 'gunyah-force=1' > "$CONF"
+probe 3 "forced on a locked S24 Ultra"
+rm "$CONF"
+if OUTPUT=$(check gunyah); then fail 'locked S24 Ultra passed'; fi
+contains "PREFLIGHT REFUSED: engine=gunyah (from the app): This phone's locked Samsung SM8650 firmware refuses Gunyah VMs"
+prop ro.soc.model ''
+prop ro.board.platform pineapple
+probe 3 "S24 Ultra by its platform"
+prop ro.boot.flash.locked 0
+prop ro.boot.verifiedbootstate orange
+probe 0 "unlocked S24 Ultra"
+# The same chip from another maker, and the locked Galaxy S25, which runs these VMs.
+prop ro.boot.flash.locked 1
+prop ro.boot.verifiedbootstate green
+prop ro.product.manufacturer OnePlus
+echo CPH2581 > "$FIXTURE/model"
+probe 0 "OnePlus 12"
+prop ro.product.manufacturer samsung
+prop ro.board.platform sun
+echo SM-S931B > "$FIXTURE/model"
+probe 0 "locked S25"
+started trying another-boot 'FW1 '
+probe 0 "the S25 is the tested phone"
+
+# The record of the last start, for this firmware only.
+echo SM-S938B > "$FIXTURE/model"
+prop ro.boot.bootloader FW1
+probe 4 "the phone restarted during a start"
+if OUTPUT=$(check gunyah); then fail 'a start that reset the phone passed'; fi
+contains 'restarted during its last Gunyah start'
+echo 'gunyah-force=1' > "$CONF"
+probe 0 "forced after a reset"
+rm "$CONF"
+prop ro.boot.bootloader FW2
+probe 0 "new firmware"
+prop ro.boot.bootloader FW1
+started refused "$BOOT" 'FW1 '
+probe 5 "a refused VM"
+contains 'refused the last Gunyah VM'
+started ran another-boot 'FW1 '
+probe 0 "Gunyah ran here before"
+started trying "$BOOT" 'FW1 '
+probe 0 "a start of this boot"
+
+# What a session that ends records, with the functions of the real script.
+sed -n '/^START_RECORD=/,/^check_device() {/p' "$R/scripts/oneios_gunyah.sh" | sed '$d' > "$FIXTURE/record.sh"
+mkdir -p "$G/logs"
+record() { # <console> <crosvm log> <want>: begin and settle one start
+    rm -f "$G/.gunyah-start"
+    printf %s "$1" > "$G/logs/console.log"
+    printf %s "$2" > "$G/logs/crosvm.log"
+    OUTPUT=$(PATH="$FIXTURE/bin:$PATH" ONEIOS_TEST_ROOT="$FIXTURE" STAGE="$G" CROSVM_PID=1 "$TEST_SH" -ec \
+        '. "$0"; begin_start; start_state; settle_start; start_state' "$FIXTURE/record.sh" | tr '\n' ' ')
+    [ "$OUTPUT" = "trying $3" ] || fail "a start recorded '$OUTPUT', not 'trying $3'"
+}
+record 'EFI' '' 'ran '
+record '' 'GH-DIAG: GH_VM_START failed' 'refused '
+record '' 'bad argument' ''
+rm -f "$G/.gunyah-start"
 
 # engine=gunyah from xnuhost.conf, and a word that is no engine.
 mkdir -p "$FIXTURE/data/local/tmp/oneios/config"
@@ -124,4 +209,4 @@ contains 'engine=gunyah (from xnuhost.conf)'
 if OUTPUT=$(check kvm); then fail 'engine=kvm passed'; fi
 contains "PREFLIGHT REFUSED: engine 'kvm' (from the app) is not xnu, ikernel or gunyah"
 
-echo 'gunyah engine test: pass (needs /dev/gunyah, the Gunyah runtime files and the images, S25 tested, others warned, no xnuhost takeover checks)'
+echo 'gunyah engine test: pass (probes the phone, needs /dev/gunyah, the Gunyah runtime files and the images, S25 tested, others warned, no xnuhost takeover checks)'
