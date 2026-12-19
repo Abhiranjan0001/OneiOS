@@ -1130,6 +1130,8 @@ struct HelperSession {
 struct Incoming {
     listener: OwnedFd,
     pending: Option<OwnedFd>,
+    /// A start with RAW stills hung once: no later one asks for them.
+    raw_hung: bool,
 }
 
 impl Incoming {
@@ -1184,12 +1186,10 @@ fn serve_loop(
     // START and STOP) so Back <-> Front switches never spawn competing helpers against Samsung's AIDL HAL. Any wedged
     // or crashed helper is killed and reaped immediately via `Camera::close()`.
     let mut helper: Option<HelperSession> = None;
-    let mut incoming = Incoming { listener, pending: None };
-    // A start with RAW stills hung once: no later one asks for them.
-    let mut raw_hung = false;
+    let mut incoming = Incoming { listener, pending: None, raw_hung: false };
     while !stopped.load(Ordering::Acquire) {
         if let Some(peer) = incoming.pending.take() {
-            stream_peer(peer, &mut incoming, &stop, &stopped, &source, timeouts, &mut helper, &mut raw_hung);
+            stream_peer(peer, &mut incoming, &stop, &stopped, &source, timeouts, &mut helper);
             continue;
         }
         let mut fds = [
@@ -1348,7 +1348,6 @@ fn stream_peer(
     source: &SharedCamera,
     timeouts: ServerTimeouts,
     helper: &mut Option<HelperSession>,
-    raw_hung: &mut bool,
 ) {
     set_send_buffer_size(peer.as_raw_fd(), PEER_SNDBUF_BYTES);
     // Read the 1-byte stream selector (5 = back, 7 = front).
@@ -1361,7 +1360,7 @@ fn stream_peer(
     let raw_setting = std::env::var_os("ONEIOS_CAMERA_RAW");
     let yuv_default =
         raw_setting.is_none() && onebridges::hw::host_read("", "").is_ok_and(|facts| yuv_still_model(&facts.model));
-    let raw_allowed = raw_camera_allowed(raw_setting.as_deref(), yuv_default) && !*raw_hung;
+    let raw_allowed = raw_camera_allowed(raw_setting.as_deref(), yuv_default) && !incoming.raw_hung;
 
     if helper.as_ref().is_some_and(|h| h.camera.is_gone()) {
         logi!("ikernel: camera: previous helper exited; respawning");
@@ -1553,7 +1552,7 @@ fn stream_peer(
                     timeouts.start_ack_ms,
                     session.camera.pid()
                 );
-                note_raw_hang(tx.raw_still, raw_hung);
+                note_raw_hang(tx.raw_still, &mut incoming.raw_hung);
                 recycle_helper = true;
                 break;
             }
@@ -1600,7 +1599,7 @@ fn stream_peer(
                     timeouts.start_ack_ms,
                     session.camera.pid()
                 );
-                note_raw_hang(tx.raw_still, raw_hung);
+                note_raw_hang(tx.raw_still, &mut incoming.raw_hung);
                 recycle_helper = true;
                 break;
             }
