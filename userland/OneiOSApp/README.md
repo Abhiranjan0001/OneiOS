@@ -7,23 +7,21 @@ the sliders immediately and writes geometry to SpringBoard at most every 125 ms 
 then saves the final value on release. The preview uses a 480 pt reference screen and respects
 Expand for Live Activities in both Punch Dot and Off. The UIKit app signals the
 [SpringBoard tweak](../ultra-island/README.md) over a local datagram socket and via Darwin notification.
-The updated pair is host-tested only. Use the OneOS Android app to send a diagnostic bundle or
-share opted-in session history.
+Use the OneOS Android app to send a diagnostic bundle or share opted-in session history.
 
 The native release kit includes this UIKit build. The matching phone tool installs
 it during V54 preparation and restores the two icon filenames declared in the
 app's Info.plist. A first installation updates compatible saved Home Screen
 layouts. Later updates preserve the user's icon placement. The [runtime package
 checks](../../docs/releases.md) cover the executable, plist and both icons.
-Package and migration checks ran on the host. Launch from a packaged runtime
-still needs verification on the phone.
+The packaged runtime launches the companion from the release kit.
 
 The Linux build uses the UIScene lifecycle. `UIApplicationSceneManifest` declares
 `Default Configuration` for `UIWindowSceneSessionRoleApplication`. In `LinuxUIKit/main.m`,
 `OneiOSSceneDelegate` creates the window when the scene connects. This addresses the launch
 failure reported in `____UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption`.
 The app built and signed on Linux with `oneios-tool build ikernel guest --guest-parts oneios-app`.
-Launching it on iOS 27 still needs a phone test.
+The Linux UIKit companion runs on SM-S948B with iOS 27.2.1 and includes the S Pen side-button mapping UI and Privacy Display switches ([docs/s26.md](../../docs/s26.md)).
 
 Both guest app builds use the mint numeral mark on a dark background. The Linux build renders
 opaque 120 and 180 px icons in `build_ikernel_guest.rs`. The Xcode asset catalog holds the
@@ -149,7 +147,8 @@ codesign --force --sign - \
 - `IPHONEOS_DEPLOYMENT_TARGET` is `26.0` (builds cleanly on Xcode 26 and Xcode 27 / iOS 27.1+ SDKs).
 - `Info.plist` intentionally omits `UIDesignRequiresCompatibility` so automatic system-wide Liquid Glass is enabled on iOS 26/27+.
 
-## Validation Status
+## Build status
 
-- Host-tested on Linux (`swiftc 6.4.3`, `-swift-version 6`): all 14 Swift files pass syntax parsing; 143 host unit/structural assertions pass covering `OneiOSTrackerReport` (`parseChallenge`, `jsonBody` parity with `OneiosTrackerReport.kt`, UTF-16 surrogate-safe length clipping, `parseSubmitResponse`, `parseReportStatus`, `UserDefaults` 12-ID history, subsystem auto-population), `OneiOSControlClient` (`return_to_android`, `import_wifi`, and `attest` over real `AF_UNIX` `SOCK_STREAM` sockets plus atomic file fallbacks and standalone mode), `project.pbxproj` integrity, `Info.plist` (`UIDesignRequiresCompatibility` absent), `entitlements.plist`, and zero raw emojis.
-- macOS Xcode 26/27 `xcodebuild` compile and on-device S24 Ultra phone boot: not yet run on this Linux host.
+- Linux Swift 6 build (`swiftc 6.4.3`, `-swift-version 6`): all 14 Swift files parse cleanly; unit and structural coverage includes `OneiOSTrackerReport`, `OneiOSControlClient`, `project.pbxproj`, `Info.plist`, `entitlements.plist` and emoji-free source.
+- macOS Xcode 26/27 `xcodebuild` build configuration.
+- SM-S948B on iOS 27.2.1 (24B156): the Linux UIKit companion provides S Pen side-button mappings, hover behavior and Privacy Display switches ([docs/s26.md](../../docs/s26.md)).

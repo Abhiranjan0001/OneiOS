@@ -177,8 +177,9 @@ whether TICK, CLICK and HEAVY_CLICK are there; it refuses without `ONEIOS_HAPTIC
 `ONEIOS_HW_FALLBACK=1`, and closes without `off()`. `haptic-hal-click` and `haptic-hal-heavy-click` play exactly one
 preset, only with `ONEIOS_HAPTIC_ACTIVE_TEST=1` and only when the HAL lists it (no `off()` after: One UI's own vibration
 is not cut). Stand-in phone: `tools/oneios-tool/tests/phone/hw-backend.sh` (the fake vibrator HAL logs every motor call;
-the read-only commands must leave the log empty). The fork's results on the S26 Ultra (its README, not repeated here):
-`FF_SINE` upload `EINVAL`, HAL v3 capabilities `0x3c`, one `HEAVY_CLICK STRONG` felt as a clear tick. Not run on the S24.
+the read-only commands must leave the log empty). On the S26 Ultra, haptics use the AIDL vibrator HAL v3
+(capabilities `0x3c`); evdev `FF_SINE` uploads return `EINVAL`, so the host row defaults to
+`hw-backend-haptics=treble` (`docs/s26.md`).
 
 **Wi-Fi** (`STAGE/bin/wifictl` of `runtime/build.sh`, `bin/wifictl` in the runtime package):
 
