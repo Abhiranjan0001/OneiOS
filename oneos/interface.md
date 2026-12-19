@@ -819,6 +819,13 @@ the previous setting. The value covers the OS and its data together. Automatic
 leaves 2 GiB of shared storage for Android. The next launch applies the reported
 capacity without allocating a partition. See [storage reporting](../docs/native-runtime.md#native-iphone-storage-reporting).
 
+### What iOS uses on the phone
+
+`oneios_root.sh storage show` answers `@@RESULT storage-item <id> <KiB>` per part (`image`, `runtime`, `other`, `gunyah`,
+`old-ios`, `kernel-backup`, `downloads`) and `@@RESULT storage-free <KiB>`. A file linked into two places counts once, in
+the part that uses it. `storage clean <downloads|kernel-backup>...` deletes those two only. The old iOS copy goes with
+`remove-old-ios`, the Gunyah guest with `gunyah-reset`. All of them refuse during a session.
+
 ### iKernel firmware repair
 
 The companion app may run `oneios-tool phone ikernel prepare-v54 --local STAGE --repair`

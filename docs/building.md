@@ -1067,7 +1067,9 @@ See [native startup](native-runtime.md#first-switch-and-loader-check) for the pr
 
 #### Native iOS storage
 
-In OneOS select **iOS → On this phone → iOS storage** in iKernel mode.
+In OneOS select **iOS → On this phone → iOS storage**. With every engine it shows what the iOS image, its data, the
+runtime, the Gunyah guest and old files use, and deletes the old ones you tick
+([../app/docs/oneios.md](../app/docs/oneios.md)). In iKernel mode, **Change how much space iOS can use** opens the size.
 Choose automatic sizing or enter a total in whole GiB. The host CLI uses the same setting.
 
 ```sh
