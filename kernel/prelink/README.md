@@ -644,3 +644,10 @@ Its records were made from 24B156's with the steps above. They are for the Gunya
 - **The display record:** the legacy framebuffer class grew from `0x1de0` to `0x23a0` bytes and its request fields
   moved. No instruction of 24C69 reads `request.options` directly, so its offset (1156) is **inferred** from its
   neighbours (the field that follows the masks), not voted from code. Not booted.
+- **New in 27.3:** AMFI reads three more bytes of the launch constraint data: an exec or a spawn, whether the caller is a
+  platform binary, and whether it is launchd or xpcproxy. Apple's kernel fills them in execve, posix_spawn and
+  `mac_proc_check_launch_constraints`; `kernel/native-vm/gunyah/oneios/oneos-gunyah-launch-constraint-data.patch` does
+  the same. `_vnode_getparent_and_name` (Sandbox) is paired by a reviewed record.
+- **The audit of the native collection (2026-12-19):** 2712 paired, 86 functions on the stub, 9 data unpaired, 0
+  failures. The nine imports added to the stub list are the Neural Engine driver's six (no Neural Engine in the guest)
+  and three data words of kexts that are code-only and never start (IOSerialFamily, AppleSEPManager). Not booted.

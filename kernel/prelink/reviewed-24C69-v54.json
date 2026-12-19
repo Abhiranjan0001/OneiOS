@@ -6409,6 +6409,49 @@
     "sha256": "733c3d1deeb6a84f14f002c6bc55029f14eadbd3c09935b3cf0bde76e4a06179"
    },
    "evidence": "Byte-identical (68 bytes) to 0xfffffe000b4f4d64 of the iPad kernelcache (38e6d9fa5f78), reviewed in XnuPrelink's fileset-24A446-symbols.json: Same 68-byte instruction shape as the rebuilt LTO RELEASE symbol: null queue returns kIOReturnBadArgument (0xe00002c2); otherwise takes the address of the stack copy of data and calls _getLatestInQueueMemInternal with w3=1 (copy). Source IOCircularDataQueueImplementation.h copyLatestInQueueMem/IOCircularDataQueueCopyLatest; consumer IOFastPathHIDLEDService::timerCallback in IOHIDFamily calls this API and logs its name. Previously reference-order; rebuilding the adapter archives changed reference layout and dropped that inference."
+  },
+  {
+   "original": "0xfffffe000ae271b4",
+   "native_symbol": "_vnode_getparent_and_name",
+   "check": {
+    "address": "0xfffffe000ae271b4",
+    "size": 332,
+    "sha256": "e30716291d22c0261e4b10142b392779a395c00c34108b37b37d562e50bdd7fe"
+   },
+   "evidence": "2026-12-19: under the name cache lock it takes v_name (+0xb8) with a reference (vfs_addname) and v_parent (+0xc0) with its vid, then vnode_getwithvid: bsd/vfs/vfs_cache.c vnode_getparent_and_name. Sandbox, next to its _vnode_getparent (0xfffffe000ae2730c), is the only importer."
+  },
+  {
+   "original": "0xfffffe000b1507f4",
+   "native_symbol": "_launch_constraint_data_is_exec",
+   "check": {
+    "address": "0xfffffe000b1507f4",
+    "size": 16,
+    "sha256": "6f37a810e8613d372d9568353d5d8d99bca1b7ebd0c6fd64bf2a3a558ad5c9aa"
+   },
+   "evidence": "2026-12-19: bit 0 of byte 1 of the launch constraint data, right after _launch_constraint_data_get_launch_type (byte 0). mac_proc_check_launch_constraints fills the byte with IMGPF_EXEC. New in 27.3; native: kernel/native-vm/gunyah/oneios/oneos-gunyah-launch-constraint-data.patch.",
+   "optional": true
+  },
+  {
+   "original": "0xfffffe000b150804",
+   "native_symbol": "_launch_constraint_data_caller_is_platform",
+   "check": {
+    "address": "0xfffffe000b150804",
+    "size": 16,
+    "sha256": "47f2973b79bcf02af9ef8e18df796c6415c9e062ad6fd45c283008ce6a2376ba"
+   },
+   "evidence": "2026-12-19: bit 0 of byte 2: ip_flags2 bit 2, set by execve and posix_spawn from csproc_get_platform_binary of the caller. New in 27.3; the same patch.",
+   "optional": true
+  },
+  {
+   "original": "0xfffffe000b150814",
+   "native_symbol": "_launch_constraint_data_caller_is_launchd",
+   "check": {
+    "address": "0xfffffe000b150814",
+    "size": 16,
+    "sha256": "52b0d0ef33f8094b29d4f8b6695d203ac0ab4d0b2c4c1949971dc23c189c472f"
+   },
+   "evidence": "2026-12-19: bit 0 of byte 3: ip_flags2 bit 3, set by execve and posix_spawn when the code signing identity of the caller is com.apple.xpc.launchd or com.apple.xpc.proxy. New in 27.3; the same patch.",
+   "optional": true
   }
  ],
  "data": [

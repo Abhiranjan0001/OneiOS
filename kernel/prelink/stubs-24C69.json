@@ -1013,6 +1013,66 @@
     "security.AppleImage4"
    ],
    "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it"
+  },
+  {
+   "original": "0xfffffe000b18b308",
+   "why": "no counterpart chosen: the only importer is the Neural Engine driver, which calls it on its live device; the guest has no Neural Engine",
+   "between": "",
+   "callers": 2,
+   "kexts": [
+    "driver.AppleH16ANEInterface"
+   ],
+   "evidence": "2026-12-19: the audit of the native collection of 24C69 names this one importer"
+  },
+  {
+   "original": "0xfffffe000b45bbfc",
+   "why": "no counterpart chosen: the only importer is the Neural Engine driver, which calls it on its live device; the guest has no Neural Engine",
+   "between": "",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleH16ANEInterface"
+   ],
+   "evidence": "2026-12-19: the audit of the native collection of 24C69 names this one importer"
+  },
+  {
+   "original": "0xfffffe000b45bf1c",
+   "why": "no counterpart chosen: the only importer is the Neural Engine driver, which calls it on its live device; the guest has no Neural Engine",
+   "between": "",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleH16ANEInterface"
+   ],
+   "evidence": "2026-12-19: the audit of the native collection of 24C69 names this one importer"
+  },
+  {
+   "original": "0xfffffe000b45bf8c",
+   "why": "no counterpart chosen: the only importer is the Neural Engine driver, which calls it on its live device; the guest has no Neural Engine",
+   "between": "",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleH16ANEInterface"
+   ],
+   "evidence": "2026-12-19: the audit of the native collection of 24C69 names this one importer"
+  },
+  {
+   "original": "0xfffffe000b45bffc",
+   "why": "no counterpart chosen: the only importer is the Neural Engine driver, which calls it on its live device; the guest has no Neural Engine",
+   "between": "",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleH16ANEInterface"
+   ],
+   "evidence": "2026-12-19: the audit of the native collection of 24C69 names this one importer"
+  },
+  {
+   "original": "0xfffffe000b45c0dc",
+   "why": "no counterpart chosen: the only importer is the Neural Engine driver, which calls it on its live device; the guest has no Neural Engine",
+   "between": "",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleH16ANEInterface"
+   ],
+   "evidence": "2026-12-19: the audit of the native collection of 24C69 names this one importer"
   }
  ],
  "data": [
@@ -1080,6 +1140,36 @@
    ],
    "evidence": "on the stub (data: unpaired) in the Linux collection of 2026-11-11 too, which booted to the Home Screen on the phone without calling it",
    "port": "review: 0xfffffe000b80b140 -> 0xfffffe000b84f498: data, 8 bytes before the pair 0xfffffe000b80b148 -> 0xfffffe000b84f4a0, the words between the same"
+  },
+  {
+   "original": "0xfffffe000b7c3f14",
+   "why": "every importer is code-only (its personalities are dropped, so it never starts): iokit.IOSerialFamily",
+   "between": "",
+   "callers": 1,
+   "kexts": [
+    "iokit.IOSerialFamily"
+   ],
+   "evidence": "2026-12-19: the audit of the native collection of 24C69 names this one importer"
+  },
+  {
+   "original": "0xfffffe000b84d4b8",
+   "why": "every importer is code-only (its personalities are dropped, so it never starts): iokit.IOSerialFamily",
+   "between": "",
+   "callers": 1,
+   "kexts": [
+    "iokit.IOSerialFamily"
+   ],
+   "evidence": "2026-12-19: the audit of the native collection of 24C69 names this one importer"
+  },
+  {
+   "original": "0xfffffe000b84ddf8",
+   "why": "gIOPlatformRootUnmountActionKey (\"IOPlatformRootUnmountAction\", new in 27.3), which this kernel does not have. Every importer is code-only (its personalities are dropped, so it never starts): driver.AppleSEPManager",
+   "between": "",
+   "callers": 1,
+   "kexts": [
+    "driver.AppleSEPManager"
+   ],
+   "evidence": "2026-12-19: IOPlatformActionsInitialize of the original stores the symbol there, after the panic key"
   }
  ],
  "ported": {

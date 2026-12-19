@@ -20,3 +20,5 @@ driver into the kernel's source with `oneios-tool kernel gen gunyah-storage`, an
 `runtime/scripts/oneios_gunyah.sh` and `oneios-tool build gunyah` (docs/gunyah.md section 9).
 
 Do not edit the patch files here. Take a new copy from Cris's branch instead, so that they stay the same as the ones Cris published.
+OneiOS's own are `oneios/0013-native-vm-launch-constraint-data.patch` and `oneios/oneos-gunyah-launch-constraint-data.patch`
+(iOS 27.3's launch constraint data, [kernel/prelink/README.md](../../prelink/README.md)).

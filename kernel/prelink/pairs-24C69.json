@@ -12740,6 +12740,26 @@
    "original": "0xfffffe000b4d9570",
    "native": "_memset",
    "why": "both"
+  },
+  {
+   "original": "0xfffffe000ae271b4",
+   "native": "_vnode_getparent_and_name",
+   "why": "2026-12-19: the reviewed record of the same address"
+  },
+  {
+   "original": "0xfffffe000b1507f4",
+   "native": "_launch_constraint_data_is_exec",
+   "why": "2026-12-19: the reviewed record of the same address"
+  },
+  {
+   "original": "0xfffffe000b150804",
+   "native": "_launch_constraint_data_caller_is_platform",
+   "why": "2026-12-19: the reviewed record of the same address"
+  },
+  {
+   "original": "0xfffffe000b150814",
+   "native": "_launch_constraint_data_caller_is_launchd",
+   "why": "2026-12-19: the reviewed record of the same address"
   }
  ],
  "data": [
@@ -13994,6 +14014,11 @@
    "original": "0xfffffe000b84f938",
    "native": "__NSConcreteGlobalBlock",
    "why": "both"
+  },
+  {
+   "original": "0xfffffe000b7bcbd0",
+   "native": "_vnop_default_desc",
+   "why": "2026-12-19: 24B156's known-good pair (0xfffffe000b778b20), which prelink port did not carry; 24C69's own matcher pairs this import of apfs, lifs and tmpfs to the same name"
   }
  ],
  "ported": {
