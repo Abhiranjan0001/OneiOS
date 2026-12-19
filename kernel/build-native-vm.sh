@@ -18,6 +18,7 @@
 #   CLEAN=1               remove the build tree first
 #   JOBS=N                parallelism
 #   XNU_LINUX_PREFIX=...  xnu-linux-toolchain prefix on Linux (default $ROOT/out/toolchain)
+#   ONEIOS_OS_PROFILE=... the iOS build (kernel/unixnu/profiles/os; default ios-27.0.1-24A446; Gunyah overlay only)
 #   GUNYAH_OVERLAY=1|0    apply the Galaxy S25 Gunyah patches by Cris (kernel/native-vm/gunyah) in an isolated
 #                         worktree (default 1: the Galaxy S25, SM-S931B, on Gunyah is the default native target); 0 builds
 #                         the plain native tree for /dev/kvm
@@ -172,6 +173,13 @@ prepare_gunyah_tree() {
     "$tree/kernel/device/board.toml"
   grep -q '"oneios-tool kernel gen gunyah-storage"' "$tree/kernel/device/board.toml" \
     || die "the Gunyah overlay's board.toml has no storage archive line to replace"
+  # Another iOS build (ONEIOS_OS_PROFILE): the board archives read the original classes' records of the build that the
+  # device copy's os_profile names.
+  if [ -n "${ONEIOS_OS_PROFILE:-}" ]; then
+    sed -i "s/^os_profile = .*/os_profile = \"$ONEIOS_OS_PROFILE\"/" "$tree/kernel/device/board.toml"
+    grep -qx "os_profile = \"$ONEIOS_OS_PROFILE\"" "$tree/kernel/device/board.toml" \
+      || die "the overlay's board.toml has no os_profile line"
+  fi
   # The owner's key of the verified root (oneios-tool build gunyah policies) comes from this checkout: the
   # worktree's out/ is empty.
   export ONEIOS_GUNYAH_ANCHOR="${ONEIOS_GUNYAH_ANCHOR:-$ROOT/out/gunyah/verified-root/RootAnchor.c}"
