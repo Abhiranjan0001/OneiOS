@@ -1243,6 +1243,7 @@ fn prelink(rq: &Rq) -> Result<Done, Fail> {
         oneios_commit: rq.req.opt_str("oneios_commit")?,
         xnuprelink_commit: rq.req.opt_str("xnuprelink_commit")?,
         remove_work: !rq.req.flag("keep_work")?,
+        native: false,
     };
     rq.req.done()?;
     let size = |path: &str| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);

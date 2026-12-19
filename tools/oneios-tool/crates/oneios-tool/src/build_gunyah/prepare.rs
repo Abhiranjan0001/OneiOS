@@ -176,7 +176,7 @@ fn prepare(runtime: &Path, destination: &Path, source: Option<&str>) -> Result<(
     progress("Prelinking the Gunyah kernel");
     let kb = kernel.join("kb");
     let pl = oneios_imagebuild::Prelink::from_kb(checked_path(&xnu)?, checked_path(&kb)?);
-    oneios_prelink::build::build_native(&oneios_prelink::build::Args {
+    oneios_prelink::build::build(&oneios_prelink::build::Args {
         kernel: pl.xnu,
         kernelcache: checked_path(&cache)?.into(),
         profile: pl.profile,
@@ -192,6 +192,7 @@ fn prepare(runtime: &Path, destination: &Path, source: Option<&str>) -> Result<(
         oneios_commit: None,
         xnuprelink_commit: None,
         remove_work: true,
+        native: true,
     })
     .map_err(|e| format!("prelink Gunyah kernel: {e:#}"))?;
 

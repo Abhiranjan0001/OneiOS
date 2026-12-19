@@ -86,8 +86,9 @@ fn inner_keys(value: &Value) -> usize {
 pub fn run(args: Args) -> Result<()> {
     let work = Path::new(&args.work);
     let load = |name: &str| json::load(work.join(name));
-    let (select, hosted, prelink, pairing) =
-        (load("select.json")?, load("hosted.json")?, load("kernel.kc.prelink.json")?, load("match.map.json")?);
+    // A native kernel's kexts are not rewritten for xnuhost: there is no such file, and the record has no "hosted".
+    let hosted = work.join("hosted.json").is_file().then(|| load("hosted.json")).transpose()?;
+    let (select, prelink, pairing) = (load("select.json")?, load("kernel.kc.prelink.json")?, load("match.map.json")?);
     let reviewed = json::load(&args.reviewed)?;
     let image = oneios_common::Map::open(work.join("kernel.kc"))?;
     let mut entries = Vec::new();
@@ -206,21 +207,23 @@ pub fn run(args: Args) -> Result<()> {
     record.set("kexts", kexts);
     let count = entries.len();
     record.set("fileset_entries", Value::List(entries));
-    let mut host = Value::dict();
-    for name in [
-        "convention",
-        "tpidr_el1_rewrites",
-        "mpidr_el1_rewrites",
-        "kernel_pointer_rewrites",
-        "kext_code_bytes_scanned",
-        "privileged_instructions_total",
-        "privileged_instructions_by_kext",
-        "x18_checked",
-        "x18_instructions_by_kext",
-    ] {
-        host.set(name, key(&hosted, name)?.clone());
+    if let Some(hosted) = &hosted {
+        let mut host = Value::dict();
+        for name in [
+            "convention",
+            "tpidr_el1_rewrites",
+            "mpidr_el1_rewrites",
+            "kernel_pointer_rewrites",
+            "kext_code_bytes_scanned",
+            "privileged_instructions_total",
+            "privileged_instructions_by_kext",
+            "x18_checked",
+            "x18_instructions_by_kext",
+        ] {
+            host.set(name, key(hosted, name)?.clone());
+        }
+        record.set("hosted", host);
     }
-    record.set("hosted", host);
     let applied = key(&prelink, "reviewed_applied")?;
     let mut amfi = Value::dict();
     amfi.set("early_security_init", key(&prelink, "early_security_init")?.clone());

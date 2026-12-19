@@ -222,6 +222,7 @@ fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
         oneios_commit: None,
         xnuprelink_commit: None,
         remove_work: false,
+        native: false,
     })
     .map_err(|e| format!("{e:#}"))
 }

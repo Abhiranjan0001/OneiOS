@@ -64,6 +64,9 @@ pub struct Args {
     /// Remove OUT/work when the build is done (it holds copies of the kexts' code)
     #[arg(long)]
     pub remove_work: bool,
+    /// KERNEL is a native one (a Gunyah guest's, `build gunyah kernel-seed`): the kexts keep their EL1 instructions
+    #[arg(long)]
+    pub native: bool,
 }
 
 /// The steps, in the order they run, each with a line for a screen.
@@ -165,15 +168,7 @@ pub fn pinned(profile: &str) -> Result<String> {
 /// `kernel.kc.prelink.json` and `kernel.kc.binds.json` are put into `OUT` only after the audit and the stub check
 /// passed.
 pub fn build(args: &Args) -> Result<Built> {
-    build_for_el1(args, false)
-}
-
-/// Preserve EL1 instructions when pairing a source-built Gunyah XNU template.
-pub fn build_native(args: &Args) -> Result<Built> {
-    build_for_el1(args, true)
-}
-
-fn build_for_el1(args: &Args, native_el1: bool) -> Result<Built> {
+    let native_el1 = args.native;
     job::step("check");
     let mut needed = vec![&args.kernel, &args.kernelcache, &args.profile, &args.reviewed, &args.pairs, &args.stubs];
     needed.extend(args.more_reviewed.iter());
@@ -241,6 +236,8 @@ fn build_for_el1(args: &Args, native_el1: bool) -> Result<Built> {
             job::step("roots");
             step("roots", vec![cache.to_string(), w("select.json"), args.profile.clone()])?;
             if native_el1 {
+                // (a hosted build in the same folder left one: the record would describe that)
+                let _ = std::fs::remove_file(w("hosted.json"));
                 return Ok(cache.to_string());
             }
             job::step("hosted");

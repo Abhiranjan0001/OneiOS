@@ -1166,6 +1166,7 @@ fn build_with_kits(args: &Args, space: Space, kits: &ImageKits, host: &host::Opt
                 oneios_commit: None,
                 xnuprelink_commit: None,
                 remove_work: true,
+                native: false,
             };
             let built = {
                 let _prefix = job::step_prefix(PRELINK_PREFIX);
