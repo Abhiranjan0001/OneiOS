@@ -60,7 +60,7 @@ Check the **model number and chipset**, not just the name. A profile means OneiO
 
 | Device | Model / SoC | GPU | OS target | Status | Notes |
 |---|---|---|---|---|---|
-| **Google Pixel 6 Pro** | `raven` / Tensor GS101 | Mali-G78 | iOS 27 | 🟡 Boots, no GPU | CPU cores, Wi-Fi, Bluetooth work. Very slow without acceleration · [details](#pixel-6-pro) |
+| **Google Pixel 6 Pro** | `raven` / Tensor GS101 | Mali-G78 | iOS 27.2.1 | 🟡 Boots, no GPU | CPU cores, Wi-Fi, Bluetooth work. Very slow without acceleration · [details](#pixel-6-pro) |
 | **Redmi Pad SE** (11") | Snapdragon 680 | Adreno 610 | iPadOS 27 | 🚧 Planned | Only variant with a realistic GPU path · [details](#redmi-pad-se-ipados) |
 | **Redmi Pad SE** (8.7") | Helio G85 | Mali-G52 | iPadOS 27 | 🚧 Planned | No Turnip path; 2D only at best · [details](#redmi-pad-se-ipados) |
 | Xiaomi Mi A3 | `laurel_sprout` | Adreno 610 | 27.0.1, 27.2.1 | 🧪 | Standalone Treble port; Metal verified on 27.2.1 · [docs/laurel-sprout.md](docs/laurel-sprout.md) |
@@ -123,7 +123,7 @@ Settings in `/data/local/tmp/oneios/config/xnuhost.conf` on the phone override t
 
 ## Pixel 6 Pro
 
-**Status: boots, no usable graphics acceleration.** Root is temporary, same flow as S23 and S24 Ultra.
+**Status: boots iOS 27.2.1, no usable graphics acceleration.** Root is temporary, same flow as S23 and S24 Ultra.
 
 | Area | Status | Notes |
 |---|---|---|
@@ -143,7 +143,7 @@ Settings in `/data/local/tmp/oneios/config/xnuhost.conf` on the phone override t
 - Evaluate PanVK (Mesa) for Valhall as a backend.
 - Test touch, audio and haptics once the display path is usable.
 
-Tested on: `<commit>`, `<Android version / kernel>`, `<date>`. Details: [docs/pixel-6-pro.md](docs/pixel-6-pro.md).
+Tested with iOS 27.2.1 on: `<commit>`, `<Android version / kernel>`, `<date>`. Details: [docs/pixel-6-pro.md](docs/pixel-6-pro.md).
 
 ---
 
