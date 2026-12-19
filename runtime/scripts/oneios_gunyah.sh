@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: Apache-2.0
-# The Galaxy S25 Gunyah session: iOS in crosvm on the Gunyah hypervisor with direct KMS scanout, by Cris
+# The Gunyah session: iOS in crosvm on the Gunyah hypervisor with direct KMS scanout, by Cris. It is alpha: it was
+# tested only on the Galaxy S25 (SM-S931B), and every other phone may try it. Source: Cris's session script
 # (crisazas/OneOS branch ios, 732c97e, ios/scripts/oneos-ios-kms.sh). OneiOS runs it as the "gunyah" engine.
 #
 # oneios_switch.sh starts this script from the runtime package. It is also the KernelSU boot module's runner.
@@ -31,7 +32,7 @@ HOST_RESERVE_MB=1792        # non-CMA host RAM kept free for KGSL, msm_vidc and 
 VCPUS=8                     # 8 (4E+4P) | 6 | 4
 CPU_AFFINITY=auto
 THERMAL=auto                # auto | cool | max
-PLANES=auto                 # auto (split on the S25 Ultra SM-S938*) | single | split
+PLANES=auto                 # auto (split on a panel 1440 or more pixels wide) | single | split
 GUEST_WIDTH=1179
 GUEST_HEIGHT=2556
 ENABLE_AUDIO=1
@@ -71,6 +72,16 @@ usage: oneios_gunyah.sh [options]
 EOF
 }
 
+# The GKI branch of this kernel, which names its host modules (lib/gunyah/mods/*-gki-<branch>.ko).
+gunyah_gki() {
+    case "${ONEIOS_GUNYAH_KREL:-$(uname -r)}" in
+        6.1.*) echo 6.1 ;;
+        6.6.*) echo 6.6 ;;
+        6.12.*) echo 6.12 ;;
+        *) return 1 ;;
+    esac
+}
+
 install_ksu_module() {
     enable_auto=0
     reset_conf=0
@@ -108,6 +119,16 @@ install_ksu_module() {
         for f in "${HP_MODULE_DIR}"/*.sh "${HP_MODULE_DIR}/kapi_check"; do
             if [ -f "$f" ]; then chmod 0755 "$f"; fi
         done
+        # load.sh loads gh_hugepage_reserve.ko (6.6). On another kernel branch, put that branch's build in its place.
+        hp_gki="$(gunyah_gki || true)"
+        case "${hp_gki}" in
+            6.6) ;;
+            *) if [ -n "${hp_gki}" ] && [ -f "${HP_MODULE_SRC}/gh_hugepage_reserve-gki-${hp_gki}.ko" ]; then
+                   cp "${HP_MODULE_SRC}/gh_hugepage_reserve-gki-${hp_gki}.ko" "${HP_MODULE_DIR}/gh_hugepage_reserve.ko"
+               else
+                   rm -f "${HP_MODULE_DIR}/gh_hugepage_reserve.ko"
+               fi ;;
+        esac
         rm -f "${HP_MODULE_DIR}/disable" "${HP_MODULE_DIR}/remove"
         echo "installed ${HP_MODULE_DIR}"
     fi
@@ -122,12 +143,18 @@ if [ "${1:-}" = "--install-ksu-module" ]; then
 fi
 
 check_stage() {
+    GKI="$(gunyah_gki)" ||
+        { echo "Gunyah has host modules for Android kernels 6.1, 6.6 and 6.12 only. This phone runs ${ONEIOS_GUNYAH_KREL:-$(uname -r)}. Select Hosted XNU or iKernel." >&2; return 1; }
     for f in "$GUNYAH_BIN" "$CROSVM"; do
         [ -f "$f" ] && [ -x "$f" ] ||
             { echo "Gunyah runtime is incomplete: missing executable $f. Install a runtime built with --with-gunyah." >&2; return 1; }
     done
     [ -f "$FIRMWARE" ] && [ -s "$FIRMWARE" ] ||
         { echo "Gunyah runtime is incomplete: missing or empty $FIRMWARE. Install a runtime built with --with-gunyah." >&2; return 1; }
+    for f in gunyah-host-share gh-unmovable udmabuf; do
+        [ -s "$GUNYAH_LIB/mods/$f-gki-$GKI.ko" ] ||
+            { echo "Gunyah runtime is incomplete: missing or empty $GUNYAH_LIB/mods/$f-gki-$GKI.ko, the module for this phone's $GKI kernel. Install a newer runtime." >&2; return 1; }
+    done
     for name in droidvm-disk.img os.img systemos.img app.img data.seed; do
         [ -f "$STAGE/$name" ] && [ -s "$STAGE/$name" ] ||
             { echo "Gunyah guest files are not staged: missing or empty $STAGE/$name. After building the guest, run oneios-tool build gunyah stage. Select Hosted XNU or iKernel to use an existing installation for that engine." >&2; return 1; }
@@ -211,18 +238,54 @@ ORIG_ZYGOTE_NEXT="$(getprop init.svc.zygote_next 2>/dev/null || true)"
 if [ "${ONEOS_LOAD_KSU_CONF:-0}" = "1" ] && [ -f "${KSU_BOOT_DIR}/settings.conf" ]; then
     . "${KSU_BOOT_DIR}/settings.conf"
 fi
-# The S25 Ultra (SM-S938*) has a 1440x3120 QHD+ panel. The base S25 has 1080x2340.
+# A 1440-wide QHD+ panel (the S25 Ultra, the S24 Ultra) needs two SDE planes. The base S25 has 1080x2340.
 if [ "${PLANES}" = "auto" ]; then
+    PLANES=single
     case "$(getprop ro.product.model 2>/dev/null)" in
+        SM-S931*) ;;
         SM-S938*) PLANES=split ;;
-        *) PLANES=single ;;
+        *)
+            PANEL_WIDTH="$(sed -n '1s/^\([0-9]\{1,\}\)x.*/\1/p' /sys/class/drm/card0-DSI-1/modes 2>/dev/null || true)"
+            if [ "${PANEL_WIDTH:-0}" -ge 1440 ] 2>/dev/null; then PLANES=split; fi ;;
     esac
+fi
 # The thermal and vCPU tables are oneios-gunyah's (runtime/gunyah/src/s25.rs), so this script and crosvm's command
 # line read the same numbers.
 PROFILE="$("${GUNYAH_BIN}" profile "${THERMAL}" "${VCPUS}")" || exit 2
 eval "${PROFILE}"
 [ "${CPU_AFFINITY}" = "auto" ] && CPU_AFFINITY="${CPU_AFFINITY_AUTO}"
-fi
+
+# The caps below name policy0 and policy6, the two clusters of the Galaxy S25 (SM8750). A phone with other clusters
+# gets the same share of each cluster's own top speed instead, so the thermal guard holds there too.
+OTHER_POLICIES=""
+for p in /sys/devices/system/cpu/cpufreq/policy*; do
+    case "${p##*/}" in policy0|policy6|'policy*') ;; *) OTHER_POLICIES="${OTHER_POLICIES} $p" ;; esac
+done
+cap_clusters() { # <policy0 kHz> <policy6 kHz>
+    if [ -z "${OTHER_POLICIES}" ]; then
+        echo "$1" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+        echo "$2" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+        return 0
+    fi
+    cap_pct=$(( $2 / 44736 ))
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do
+        cap_top="$(cat "$p/cpuinfo_max_freq" 2>/dev/null || echo 0)"
+        [ "${cap_top}" -gt 0 ] 2>/dev/null && echo $(( cap_top / 100 * cap_pct )) > "$p/scaling_max_freq" 2>/dev/null || true
+    done
+}
+# The battery's temperature in m°C: its thermal zone, else the power supply's own reading (0.1 °C). Empty: neither.
+BATT_ZONE=""
+for z in /sys/class/thermal/thermal_zone*; do
+    if [ "$(cat "$z/type" 2>/dev/null)" = "battery" ]; then BATT_ZONE="$z/temp"; break; fi
+done
+battery_mc() {
+    if [ -n "${BATT_ZONE}" ]; then
+        cat "${BATT_ZONE}" 2>/dev/null || true
+    else
+        sed -n 's/^\([0-9]\{1,\}\)$/\100/p' /sys/class/power_supply/battery/temp 2>/dev/null || true
+    fi
+}
+[ -n "$(battery_mc)" ] || { echo "oneios_gunyah.sh: no battery temperature to read, so the session could not protect the battery; not started" >&2; exit 1; }
 
 COMPOSER_SVC=""
 for c in vendor.qti.hardware.display.composer vendor.qti.hardware.display.composer-service vendor.composer-hal-3-0 vendor.hwcomposer-3-0; do
@@ -315,6 +378,9 @@ restore_oneui() {
         /system/bin/reboot 2>/dev/null || reboot 2>/dev/null || svc power reboot 2>/dev/null || true
         return 0
     fi
+    for p in ${OTHER_POLICIES}; do
+        cat "$p/cpuinfo_max_freq" > "$p/scaling_max_freq" 2>/dev/null || true
+    done
     echo "${ORIG_SWAPPINESS}" > /proc/sys/vm/swappiness 2>/dev/null || true
     echo "${ORIG_VFS_PRESSURE}" > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
     echo "${ORIG_EXTFRAG}" > /proc/sys/vm/extfrag_threshold 2>/dev/null || true
@@ -596,20 +662,25 @@ if [ -f "${STAGE}/hw-bridge.pid" ]; then
     rm -f "${STAGE}/hw-bridge.pid" "${STAGE}/hw-bridge.sock" "${STAGE}/hw-bridge.ready" "${STAGE}/buttons.sock" "${STAGE}/motion.sock"
 fi
 
-echo "==> Loading Gunyah GKI 6.6 host modules (share, unmovable, kCFI-safe udmabuf msm_prime)..."
-lsmod | grep -q gunyah_host_share || insmod "${GUNYAH_LIB}/mods/gunyah-host-share-gki-6.6.ko"
-lsmod | grep -q gh_unmovable      || insmod "${GUNYAH_LIB}/mods/gh-unmovable-gki-6.6.ko"
+echo "==> Loading Gunyah GKI ${GKI} host modules (share, unmovable, kCFI-safe udmabuf msm_prime)..."
+# 6.1 only: guest RAM above 2 GiB needs Gunyah's page array from vmalloc. A kernel that has the fix refuses the module.
+if [ -f "${GUNYAH_LIB}/mods/gunyah-kvcalloc-gki-${GKI}.ko" ] && ! lsmod | grep -q gunyah_kvcalloc; then
+    insmod "${GUNYAH_LIB}/mods/gunyah-kvcalloc-gki-${GKI}.ko" ||
+        echo "    WARNING: gunyah-kvcalloc did not load; a guest above 2 GiB may fail to start"
+fi
+lsmod | grep -q gunyah_host_share || insmod "${GUNYAH_LIB}/mods/gunyah-host-share-gki-${GKI}.ko"
+lsmod | grep -q gh_unmovable      || insmod "${GUNYAH_LIB}/mods/gh-unmovable-gki-${GKI}.ko"
 if lsmod | grep -q udmabuf; then
     if ! ls /sys/module/udmabuf*/parameters/msm_prime >/dev/null 2>&1; then
         echo "    Reloading udmabuf module to enable msm_prime..."
         MOD_NAME="$(lsmod | awk '/udmabuf/{print $1; exit}')"
-        [ -n "${MOD_NAME}" ] && rmmod "${MOD_NAME}" 2>/dev/null && insmod "${GUNYAH_LIB}/mods/udmabuf-gki-6.6.ko" || echo "    (udmabuf reload deferred until reboot)"
+        [ -n "${MOD_NAME}" ] && rmmod "${MOD_NAME}" 2>/dev/null && insmod "${GUNYAH_LIB}/mods/udmabuf-gki-${GKI}.ko" || echo "    (udmabuf reload deferred until reboot)"
     fi
 else
-    insmod "${GUNYAH_LIB}/mods/udmabuf-gki-6.6.ko"
+    insmod "${GUNYAH_LIB}/mods/udmabuf-gki-${GKI}.ko"
 fi
 
-echo "==> Waking S25 display & acquiring wake_lock BEFORE stopping One UI..."
+echo "==> Waking the display & acquiring wake_lock BEFORE stopping One UI..."
 echo "crosvm_kms" > /sys/power/wake_lock 2>/dev/null || true
 if [ "${ONEOS_FAST_RESTART:-0}" != "1" ] && [ "$(getprop init.svc.zygote 2>/dev/null)" = "running" ]; then
     input keyevent KEYCODE_WAKEUP 2>/dev/null || true
@@ -630,6 +701,19 @@ for d in /sys/class/input/event*; do
         break
     fi
 done
+# Any other phone: the first direct-touch screen with multitouch (ABS_MT_POSITION_X, bit 53 of the last word).
+if [ -z "${TOUCH_DEV}" ]; then
+    for d in /sys/class/input/event*; do
+        case "$(cat "$d/device/properties" 2>/dev/null || true)" in *[2367abef]) ;; *) continue ;; esac
+        abs="$(cat "$d/device/capabilities/abs" 2>/dev/null || true)"
+        abs="${abs##* }"
+        case "${abs}" in ??????????????*) ;; *) continue ;; esac
+        abs="${abs%?????????????}"
+        case "${abs}" in
+            *[2367abef]) TOUCH_DEV="/dev/input/${d##*/}"; break ;;
+        esac
+    done
+fi
 echo "==> Touch evdev: ${TOUCH_DEV:-none}"
 
 stop_display_services() {
@@ -770,8 +854,7 @@ if [ "${SWITCH_MODE}" = "full" ]; then
     echo 1017600 > /sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq 2>/dev/null || true
     echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
     echo "${GPU_L0_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
-    echo "${CPU_L0_P0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
-    echo "${CPU_L0_P6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+    cap_clusters "${CPU_L0_P0}" "${CPU_L0_P6}"
     echo "    Clocks (${THERMAL}): policy0=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null)..$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null) policy6=$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq 2>/dev/null)..$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null) gpu_max=$(cat /sys/class/kgsl/kgsl-3d0/max_gpuclk 2>/dev/null) thermal_pwrlevel=$(cat /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null)"
 
     # Lightweight anti-resurrection + softdog feeder + reversible 4-level SIOP thermal guard (every 2s; ~0.2% CPU)
@@ -788,10 +871,6 @@ if [ "${SWITCH_MODE}" = "full" ]; then
         tlevel=0
         THERMAL_LOG="${STAGE}/logs/thermal.log"
         EXIT_REASON_FILE="${STAGE}/logs/last-exit-reason.txt"
-        BATT_ZONE=""
-        for z in /sys/class/thermal/thermal_zone*; do
-            [ "$(cat "$z/type" 2>/dev/null)" = "battery" ] && { BATT_ZONE="$z/temp"; break; }
-        done
         apply_tlevel() {
             lvl="$1"
             bt_now="${2:-0}"
@@ -814,8 +893,7 @@ if [ "${SWITCH_MODE}" = "full" ]; then
                     p0="${CPU_L3_P0}"; p6="${CPU_L3_P6}"; gm="${GPU_L3_MHZ}"
                     ;;
             esac
-            echo "$p0" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
-            echo "$p6" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+            cap_clusters "$p0" "$p6"
             echo "$gm" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
             echo "$(date '+%F %T') [thermal] L${tlevel} -> L${lvl} (battery=${bt_now} mC, p0=${p0} p6=${p6} gpu=${gm} MHz)" >> "${THERMAL_LOG}" 2>/dev/null || true
             tlevel="$lvl"
@@ -832,8 +910,9 @@ if [ "${SWITCH_MODE}" = "full" ]; then
                     [ "$(getprop init.svc.$s)" = "running" ] && setprop ctl.stop "$s" 2>/dev/null
                 done
             fi
-            if [ $((n % 3)) -eq 0 ] && [ -n "${BATT_ZONE}" ]; then
-                bt="$(cat "${BATT_ZONE}" 2>/dev/null || echo 0)"
+            bt=""
+            [ $((n % 3)) -ne 0 ] || bt="$(battery_mc)"
+            if [ -n "$bt" ]; then
                 if [ "$bt" -ge "${BATT_SHUTDOWN_MC}" ] 2>/dev/null; then
                     msg="[THERMAL EMERGENCY] battery=${bt} mC >= ${BATT_SHUTDOWN_MC} mC -> stopping VM cleanly"
                     echo "$(date '+%F %T') ${msg}" >> "${THERMAL_LOG}" 2>/dev/null || true

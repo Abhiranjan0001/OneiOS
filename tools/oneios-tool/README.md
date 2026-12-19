@@ -239,7 +239,7 @@ downloads the pinned IPSW members, and assembles and stages a fresh guest. [Guny
 |---|---|---|
 | `crosvm` | `out/gunyah/host/crosvm` | the NDK, Rust 1.85.1, meson, libclang |
 | `edk2` | `out/gunyah/host/edk2-gunyah.fd` | gcc-aarch64-linux-gnu, nasm, iasl, uuid-dev |
-| `host-mods` | `out/gunyah/host/mods/*.ko` | Docker (the pinned DDK image) |
+| `host-mods` | `out/gunyah/host/mods/*.ko` | Docker (the pinned 6.1, 6.6 and 6.12 DDK images) |
 | `hugepage` | `out/gunyah/host/ksu/gh-hugepage-reserve` | Docker |
 | `loaders` | `out/gunyah/efi/UniXNU.efi`, `DarwinBoot.efi` | Clang, `external/Droid-VM-UniXNU` |
 | `policies` | `out/gunyah/verified-root/` (owner key, `RootAnchor.c`, `root-policies.bin`) | openssl, the image set |

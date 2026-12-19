@@ -607,7 +607,16 @@ fn check_package(lane: &mut Lane, args: &Args, gunyah: &Path, loaders_enabled: b
             "lib/gunyah/mods/gunyah-host-share-gki-6.6.ko",
             "lib/gunyah/mods/gh-unmovable-gki-6.6.ko",
             "lib/gunyah/mods/udmabuf-gki-6.6.ko",
+            "lib/gunyah/mods/gunyah-host-share-gki-6.1.ko",
+            "lib/gunyah/mods/gunyah-kvcalloc-gki-6.1.ko",
+            "lib/gunyah/mods/gh-unmovable-gki-6.1.ko",
+            "lib/gunyah/mods/udmabuf-gki-6.1.ko",
+            "lib/gunyah/mods/gunyah-host-share-gki-6.12.ko",
+            "lib/gunyah/mods/gh-unmovable-gki-6.12.ko",
+            "lib/gunyah/mods/udmabuf-gki-6.12.ko",
             "lib/gunyah/ksu/gh-hugepage-reserve/gh_hugepage_reserve.ko",
+            "lib/gunyah/ksu/gh-hugepage-reserve/gh_hugepage_reserve-gki-6.1.ko",
+            "lib/gunyah/ksu/gh-hugepage-reserve/gh_hugepage_reserve-gki-6.12.ko",
         ] {
             verify_file(&unpacked, f, false)?;
         }

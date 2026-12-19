@@ -151,10 +151,21 @@ first: uncommitted changes are not in the worktree.
 `kernel/build-native-vm.sh --overlay-only` prepares the worktree and stops. CI runs it (`.github/workflows/gunyah.yml`)
 on every change to the overlay, the native-VM build, the Gunyah crate or the switch.
 
-**Gunyah is the default engine only on the Galaxy S25 (`SM-S931*`) with a ready guest stage.** On every other phone the app offers it as an
-option marked "not tested on this phone" (OneOS: Settings, engine Gunyah). The S25 Ultra's 1440x3120 panel needs the
-split SDE plane mode and a 1440x3120 simple framebuffer; `runtime/scripts/oneios_gunyah.sh` picks both from
-`ro.product.model`. It is not tested on an S25 Ultra. `GUNYAH_OVERLAY=0` builds the plain native tree for `/dev/kvm`.
+**Gunyah is alpha. It is the default engine only on the Galaxy S25 (`SM-S931*`) with a ready guest stage, and every other
+phone with `/dev/gunyah` may pick it** (OneOS: Runtime engine, Gunyah). There OneOS shows a disclaimer once, before the
+first engine pick, guest setup or switch: Gunyah is not tested on that phone, iOS may not boot, and the phone may freeze
+or restart. The switch prints the same warning in its log every time. What the session adapts to the phone:
+
+| Part | Galaxy S25 | Another phone (not booted on any) |
+|---|---|---|
+| Host modules | GKI 6.6 | the build for its own kernel: 6.1, 6.6 or 6.12 (6.1 also gets `gunyah-kvcalloc`). Any other kernel is refused in the preflight, with One UI still running |
+| SDE planes | single | split on the S25 Ultra and on a panel 1440 or more pixels wide |
+| Touchscreen | `sec_touchscreen` | the same, else the first direct multitouch input device |
+| CPU caps | `policy0` and `policy6`, in kHz | the same share of each cluster's own top speed |
+| Battery guard | the `battery` thermal zone | the same, else the power supply's temperature. With neither, the session does not start |
+
+Firmware can still refuse the VM: section 3 has the results on a locked Galaxy S24 Ultra, where a memory-LEND launch
+reset the phone. `GUNYAH_OVERLAY=0` builds the plain native tree for `/dev/kvm`.
 
 The switch takes `engine=gunyah` (from the app, or `engine=gunyah` in `xnuhost.conf`). It does not start xnuhost: after
 its preflight it starts the runtime's Gunyah session, `runtime/scripts/oneios_gunyah.sh`, the same way as the KernelSU
@@ -361,7 +372,7 @@ EDK2 BaseTools and the firmware compile also use that build job budget.
 
 `oneios-tool build gunyah` fetches each pinned project into `out/gunyah/src` at its commit and applies the patches. The
 pins are Rust constants in `tools/oneios-tool/crates/oneios-tool/src/build_gunyah/mod.rs`. The host modules build in the
-pinned Android DDK container, so the host needs Docker for `host-mods` and `hugepage`. crosvm needs the Android NDK
+pinned Android DDK containers (`android14-6.1`, `android15-6.6` and `android16-6.12`), so the host needs Docker for `host-mods` and `hugepage`. crosvm needs the Android NDK
 (`ANDROID_NDK_HOME`), Rust 1.85.1 (`rustup toolchain install 1.85.1`), meson and libclang. The firmware needs edk2's
 usual tools (gcc-aarch64-linux-gnu, nasm, iasl, uuid-dev) and Clang. The disk needs dosfstools and mtools.
 
@@ -416,7 +427,7 @@ oneios-tool build gunyah stage
 
 `oneios-tool build gunyah all` runs steps 2, 5 and 6's `host` in one command once steps 1, 3 and 4 are done. Install
 the boot module on the phone with `oneios_gunyah.sh --install-ksu-module` from the staged runtime. It also installs the
-`gh-hugepage-reserve` module when the package carries it. Then pick the Gunyah engine in the app, or run the session
+`gh-hugepage-reserve` module when the package carries it, in the build for the phone's kernel. Then pick the Gunyah engine in the app, or run the session
 from the KernelSU module's action button.
 
 Every runtime package of CI and of `oneios-tool release` carries the Gunyah runtime by default. The
@@ -433,4 +444,5 @@ use the manual build. When the kit is present, the phone assembles the final boo
 
 - Heavy blur and modal animations (Shortcuts, Photos) stutter: many small GPU allocations cross Gunyah and crosvm.
 - The base S25 has no UWB, so Precision Finding does not work. AirPods pairing and AirTag discovery use BLE and work.
-- The S25 Ultra and every phone other than the base S25 are not tested.
+- The S25 Ultra and every phone other than the base S25 are not tested. The 6.1 and 6.12 host modules are compiled, not
+  loaded on a phone.

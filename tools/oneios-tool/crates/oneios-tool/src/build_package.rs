@@ -983,12 +983,19 @@ fn validate_binaries(stage: &Path) -> Result<()> {
 /// from runtime/gunyah/ksu and the Apache-2.0 licence of Cris's code. The session script is runtime/scripts/oneios_gunyah.sh,
 /// which `scripts` packs with the others. The EFI disk (kernel collection, ADT, trust caches) holds Apple-derived files,
 /// so it is staged on the phone with the image set and never enters this package.
-pub(crate) const GUNYAH_HOST_FILES: [&str; 5] = [
+pub(crate) const GUNYAH_HOST_FILES: [&str; 12] = [
     "crosvm",
     "edk2-gunyah.fd",
     "mods/gunyah-host-share-gki-6.6.ko",
     "mods/gh-unmovable-gki-6.6.ko",
     "mods/udmabuf-gki-6.6.ko",
+    "mods/gunyah-host-share-gki-6.1.ko",
+    "mods/gunyah-kvcalloc-gki-6.1.ko",
+    "mods/gh-unmovable-gki-6.1.ko",
+    "mods/udmabuf-gki-6.1.ko",
+    "mods/gunyah-host-share-gki-6.12.ko",
+    "mods/gh-unmovable-gki-6.12.ko",
+    "mods/udmabuf-gki-6.12.ko",
 ];
 
 /// GUNYAH_LOADERS_DIR is an explicit, separately built EFI bundle. Never

@@ -158,10 +158,33 @@ pub(crate) const PINS: &[Pin] = &[
 ];
 /// edk2-gunyah's edk2 submodule at its pin.
 pub(crate) const EDK2_SUBMODULE: &str = "b7a715f7c03c45c6b4575bf88596bfd79658b8ce";
-/// The Android DDK container of the GKI 6.6 modules (Cris's GH_HUGEPAGE_KMI and DDK_IMAGE_DIGEST).
-pub(crate) const DDK_KMI: &str = "android15-6.6";
-pub(crate) const DDK_IMAGE: &str =
-    "ghcr.io/ylarod/ddk-min:android15-6.6@sha256:51159bc935c75a282fc65bc87e02f16bd098d1cdf55dc558c4fdd0fcf7a132e2";
+/// One Android kernel branch the host modules are built for, and its pinned Android DDK container.
+pub(crate) struct Ddk {
+    /// The branch, as `uname -r` starts and as the session script names the modules.
+    pub(crate) gki: &'static str,
+    pub(crate) kmi: &'static str,
+    pub(crate) image: &'static str,
+}
+
+/// 6.6 is the Galaxy S25's (Cris's GH_HUGEPAGE_KMI and DDK_IMAGE_DIGEST). 6.1 and 6.12 are built from the same pinned
+/// sources and were not booted.
+pub(crate) const DDKS: [Ddk; 3] = [
+    Ddk {
+        gki: "6.6",
+        kmi: "android15-6.6",
+        image: "ghcr.io/ylarod/ddk-min:android15-6.6@sha256:51159bc935c75a282fc65bc87e02f16bd098d1cdf55dc558c4fdd0fcf7a132e2",
+    },
+    Ddk {
+        gki: "6.1",
+        kmi: "android14-6.1",
+        image: "ghcr.io/ylarod/ddk-min:android14-6.1@sha256:1dd6ac340b627a90a4031d6d0df6b129d8cc949b139fb56032c898f023d3d5d3",
+    },
+    Ddk {
+        gki: "6.12",
+        kmi: "android16-6.12",
+        image: "ghcr.io/ylarod/ddk-min:android16-6.12@sha256:fd3ec5cc71d7f2716212e9df8d5674a9afe68fb769282fcac87b83f207f949ee",
+    },
+];
 
 pub(crate) fn pin(name: &str) -> Pin {
     *PINS.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("no Gunyah pin {name}"))

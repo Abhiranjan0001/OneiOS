@@ -51,8 +51,12 @@ files=(
   "lib/guest/$other_build/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
   "lib/guest/$other_build/NativeAdrenoMetal.build.json" "lib/guest/$other_build/camera/H9ISP.mediacapture"
   lib/guest/NOTICE lib/guest/OneiOSRadeonMetal.bundle/OneiOSRadeonMetal lib/guest/OneiOSRadeonGL.bundle/OneiOSRadeonGL
-  bin/oneios-gunyah lib/gunyah/crosvm lib/gunyah/edk2-gunyah.fd lib/gunyah/mods/gunyah-host-share-gki-6.6.ko
-  lib/gunyah/mods/gh-unmovable-gki-6.6.ko lib/gunyah/mods/udmabuf-gki-6.6.ko
+  bin/oneios-gunyah lib/gunyah/crosvm lib/gunyah/edk2-gunyah.fd
+  lib/gunyah/mods/gunyah-host-share-gki-6.6.ko lib/gunyah/mods/gh-unmovable-gki-6.6.ko lib/gunyah/mods/udmabuf-gki-6.6.ko
+  lib/gunyah/mods/gunyah-host-share-gki-6.1.ko lib/gunyah/mods/gh-unmovable-gki-6.1.ko lib/gunyah/mods/udmabuf-gki-6.1.ko
+  lib/gunyah/mods/gunyah-host-share-gki-6.12.ko lib/gunyah/mods/gh-unmovable-gki-6.12.ko lib/gunyah/mods/udmabuf-gki-6.12.ko
+  lib/gunyah/mods/gunyah-kvcalloc-gki-6.1.ko lib/gunyah/ksu/gh-hugepage-reserve/gh_hugepage_reserve-gki-6.1.ko
+  lib/gunyah/ksu/gh-hugepage-reserve/gh_hugepage_reserve-gki-6.12.ko
   lib/gunyah/ksu/gh-hugepage-reserve/gh_hugepage_reserve.ko lib/gunyah/LICENSE.Apache-2.0)
 for f in "${files[@]}"; do
   grep -Fxq "$f" "$dir/list" || { echo "release is missing $f" >&2; exit 1; }

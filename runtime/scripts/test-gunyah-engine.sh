@@ -17,6 +17,8 @@ fi
 
 FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/oneios-gunyah-engine.XXXXXX")
 trap 'rm -rf "$FIXTURE"' EXIT
+# The kernel the session script picks its host modules for (its uname -r): the Galaxy S25's.
+export ONEIOS_GUNYAH_KREL=6.6.127-android15-8
 fail() { echo "gunyah engine test: FAIL: $*" >&2; printf '%s\n' "$OUTPUT" >&2; exit 1; }
 contains() { printf '%s\n' "$OUTPUT" | grep -F -- "$1" >/dev/null || fail "missing output: $1"; }
 lacks() { if printf '%s\n' "$OUTPUT" | grep -F -- "$1" >/dev/null; then fail "unexpected output: $1"; fi; }
@@ -63,6 +65,25 @@ contains 'Gunyah runtime is incomplete'
 contains 'edk2-gunyah.fd'
 printf x > "$R/lib/gunyah/edk2-gunyah.fd"
 
+# The host modules of this phone's own kernel branch: 6.1, 6.6 or 6.12, and no other kernel.
+mkdir -p "$R/lib/gunyah/mods"
+for k in 6.1 6.6 6.12; do
+    ONEIOS_GUNYAH_KREL=$k.99-android
+    for m in gunyah-host-share gh-unmovable udmabuf; do
+        if OUTPUT=$(check gunyah); then fail "missing $m for $k passed"; fi
+        contains "$m-gki-$k.ko, the module for this phone's $k kernel"
+        printf x > "$R/lib/gunyah/mods/$m-gki-$k.ko"
+    done
+    if OUTPUT=$(check gunyah); then fail "no guest files passed on $k"; fi
+    contains 'Gunyah guest files are not staged'
+done
+for k in 5.15.1-android13 6.18.1-android17; do
+    ONEIOS_GUNYAH_KREL=$k
+    if OUTPUT=$(check gunyah); then fail "kernel $k passed"; fi
+    contains "host modules for Android kernels 6.1, 6.6 and 6.12 only. This phone runs $k"
+done
+ONEIOS_GUNYAH_KREL=6.6.127-android15-8
+
 # Refuse a partial guest stage even after the boot disk and OS image are present.
 G="$FIXTURE/data/local/tmp/oneos-ios"
 for f in droidvm-disk.img os.img systemos.img app.img data.seed; do
@@ -89,7 +110,7 @@ lacks 'WARNING'
 for m in SM-S938B SM-S936B SM-S928B; do
     echo "$m" > "$FIXTURE/model"
     OUTPUT=$(check gunyah) || fail "$m was refused"
-    contains "WARNING: engine=gunyah (from the app) is not tested on this phone ($m)."
+    contains "WARNING: engine=gunyah (from the app) is alpha and not tested on this phone ($m)."
     contains 'WARNING: It was tested only on the Galaxy S25 (SM-S931B).'
     contains 'MODE OK hosted'
 done

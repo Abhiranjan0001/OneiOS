@@ -712,13 +712,13 @@ engine_pick() {
 # docs/gunyah.md sections 5 and 9). The switch does not start xnuhost for it: after the preflight it hands the session to the
 # runtime's runtime/scripts/oneios_gunyah.sh, which the KernelSU boot module also starts. That session stops One UI,
 # runs crosvm (lib/gunyah/crosvm) on /dev/gunyah through bin/oneios-gunyah and returns to One UI itself. Its images
-# and disks are in GUNYAH_STAGE (oneios-tool build gunyah stage). Tested only on the Galaxy S25 (SM-S931B), where the
-# app picks it by default; any other phone is told so.
+# and disks are in GUNYAH_STAGE (oneios-tool build gunyah stage). It is alpha and open to every phone with /dev/gunyah.
+# Tested only on the Galaxy S25 (SM-S931B), where the app picks it by default; any other phone is told so.
 GUNYAH_STAGE="$T/data/local/tmp/oneos-ios"
 GUNYAH_SESSION="$STAGE/runtime/scripts/oneios_gunyah.sh"
 gunyah_pick() {
     [ -e "$T/dev/gunyah" ] ||
-        refuse "engine=gunyah (from $ENGINE_FROM): this phone has no /dev/gunyah (Gunyah is tested only on the Galaxy S25, SM-S931B)"
+        refuse "engine=gunyah (from $ENGINE_FROM): this phone has no /dev/gunyah, so it cannot run the Gunyah VM. Select Hosted XNU or iKernel."
     [ -f "$GUNYAH_SESSION" ] && [ -x "$GUNYAH_SESSION" ] &&
         root_only "$STAGE/runtime/scripts" && root_only "$GUNYAH_SESSION" ||
         refuse "engine=gunyah (from $ENGINE_FROM): the staged runtime ${R_VERSION:-?} has no Gunyah session it can run safely. Install a runtime built with --with-gunyah."
@@ -730,7 +730,7 @@ gunyah_pick() {
     case "$(getprop ro.product.model 2>/dev/null)" in
         SM-S931*) echo "Engine: gunyah (from $ENGINE_FROM): the Galaxy S25, the phone it was tested on" ;;
         *)
-            echo "WARNING: engine=gunyah (from $ENGINE_FROM) is not tested on this phone ($(getprop ro.product.model 2>/dev/null || echo unknown))."
+            echo "WARNING: engine=gunyah (from $ENGINE_FROM) is alpha and not tested on this phone ($(getprop ro.product.model 2>/dev/null || echo unknown))."
             echo "WARNING: It was tested only on the Galaxy S25 (SM-S931B). It may not boot or draw. Going on because you chose it." ;;
     esac
 }

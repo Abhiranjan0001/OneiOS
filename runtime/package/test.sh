@@ -392,7 +392,10 @@ else
   mkdir -p "$T/gunyah-host/mods"
   printf '#!/bin/sh\n' > "$T/gunyah-host/crosvm"
   : > "$T/gunyah-host/edk2-gunyah.fd"
-  for m in gunyah-host-share gh-unmovable udmabuf; do : > "$T/gunyah-host/mods/$m-gki-6.6.ko"; done
+  for k in 6.1 6.6 6.12; do
+    for m in gunyah-host-share gh-unmovable udmabuf; do : > "$T/gunyah-host/mods/$m-gki-$k.ko"; done
+  done
+  : > "$T/gunyah-host/mods/gunyah-kvcalloc-gki-6.1.ko"
   GUNYAH_HOST_DIR=$T/gunyah-host "${FAST_PACKAGE[@]}" --with-gunyah $V > "$T/log" 2>&1 ||
     { cat "$T/log"; fail "--with-gunyah with runtime/gunyah"; }
   zstd -dc "$P" | tar -xO runtime.json > "$T/m.json"

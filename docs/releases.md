@@ -1,5 +1,15 @@
 # Releases
 
+## Next release
+
+### Gunyah (alpha) on every phone
+
+- **Any phone with `/dev/gunyah` can pick Gunyah.** OneOS marks the engine Alpha and shows one disclaimer, once, that it is not tested on that phone. It replaces the tick on every switch. The Galaxy S25 (SM-S931B) is still the only phone it was tested on and the only one that selects it by itself. A phone without `/dev/gunyah` is told so in the picker.
+- **Host modules for 6.1 and 6.12 kernels.** The runtime carried only the Galaxy S25's 6.6 modules, so a phone on another kernel could not start the VM. It now carries all three and loads the phone's own. An unsupported kernel is refused before One UI stops.
+- **The thermal guard works on other chips.** CPU caps follow each phone's own clusters, and the battery temperature falls back to the power supply's reading. A session that cannot read the battery does not start. [Details](gunyah.md#5-building-the-native-vm-xnu-kernel-and-format-1-image-set)
+
+Host-tested only. Nothing here was booted on a phone, and a locked Galaxy S24 Ultra has refused unsigned Gunyah VMs before.
+
 ## v0.1.97
 
 **Update both the OneOS APK and the OneiOS 0.1.97 runtime.** With both in place, OneOS can prepare the separate Gunyah guest on the phone.
