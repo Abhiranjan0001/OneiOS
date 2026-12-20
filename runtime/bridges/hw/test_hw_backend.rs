@@ -123,6 +123,7 @@ fn host_device() {
                     || v.starts_with("ONEIOS_AUDIO_PROBE_PREFILL=")
                     || v.starts_with("ONEIOS_CAMERA_RAW=")
                     || v.starts_with("ONEIOS_CPU_FAST_FIRST=")
+                    || v.starts_with("ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=")
                     || v.starts_with("ONEIOS_CPU_PIN_CORE_CTL=")
                     || v.starts_with("ONEIOS_CPU_ALL_P=")
                     || v.starts_with("ONEIOS_WIFI_CELL_IF_NO_WIFI="),

@@ -385,6 +385,13 @@ pub fn main(config: &Config) -> i32 {
     // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
     // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).
     configure_hw_backends(&config.hw);
+    // The host row's scanout switches (galaxy-s24-exynos): read from its env list here, not set_var (threads run).
+    if let Some(h) = config.host.as_ref() {
+        if h.0.env.contains(&"ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1") {
+            super::scanout_link::set_fb_width_from_pitch(true);
+            logi!("ikernel: scanout: {}: framebuffers as wide as their pitch", h.0.name);
+        }
+    }
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
     let (panel, turn) = guest_panel(Panel { width, height, hz }, config.panel_rotate);
