@@ -215,7 +215,7 @@ jobs:
     timeout-minutes: 75
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: '0.99.22-tabs9ikernel'
+      VERSION: '0.99.23-tabs9ikernel'
       ONEIOS_TAB_S9_GPU: '1'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
@@ -346,6 +346,18 @@ jobs:
             (.cdhashes | length == 3)' "$d/lib/guest/TabS9Services.build.json"
           (cd "$d/lib/guest" && sha256sum --strict -c "$GITHUB_WORKSPACE/out/ikernel/guest/System/Library/Extensions/reims.sha256")
           jq -e '.kbs["24A446J820"].device == "iPad17,3" and any(.kernels[]; .build == "24A446J820" and .path == "kernel/24A446J820/xnu.macho")' "$d/runtime.json" >/dev/null
+          # Load the packaged add-on with the same installer that preflight uses,
+          # using an empty root so any accidental write in -check is detected.
+          root=$(mktemp -d)
+          mkdir -p "$root/System/Library/Caches/idroid"
+          printf 'machine=iPad17,3\nos_build=24A446\n' > "$root/System/Library/Caches/idroid/identity"
+          out/ikernel/host/fwprep tab-s9-metal -root "$root" -addon "$d/kernel/24A446/gpuaddon" -check
+          test ! -e "$root/System/Library/Extensions"
+          out/ikernel/host/fwprep tab-s9-metal -root "$root" -addon "$d/kernel/24A446/gpuaddon"
+          ext="$root/System/Library/Extensions"
+          test -x "$ext/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
+          test -f "$ext/NativeAdrenoMetal.publish"
+          test "$(cat "$ext/NativeAdrenoMetal.clients")" = Calculator
           cmp out/userland/NativeAdrenoMetal.gpuaddon "$d/kernel/gpuaddon"
           cmp out/userland/NativeAdrenoMetal.gpuaddon.cdhashes "$d/kernel/gpuaddon.cdhashes"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
