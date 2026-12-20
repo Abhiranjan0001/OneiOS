@@ -2763,6 +2763,11 @@ Native `phone ikernel prepare-v54` and `sync-v54` select the microphone profile
 from the installed or incoming audio driver. See [phone setup](#6-on-the-phone).
 Offline `fwprep camera -microphone` still preserves the original firmware entry.
 
+For `oneios-tool build gsi image`, install `fakeroot` and `e2fsdroid` alongside
+`mke2fs` on Linux. When available, the builder uses them for root ownership
+and Android filesystem metadata, including SELinux labels from the base GSI.
+Check the resulting image before flashing if either tool is missing.
+
 `oneios-tool build guest sapd --component host,ios` builds both binaries without fetching storefront assets.
 Use `--unicorn-tarball FILE` for a local copy of the pinned Unicorn 2.1.4 source archive. Both source builds
 use the same verified archive. `--unicorn-src DIR` sets the extraction directory (default `out/unicorn-src`).
