@@ -1,8 +1,37 @@
 # iDroid GPU patch inventory
 
+## GPU compatibility at the December 20 iDroid update
+
+`oneios-tool build ikernel gpu` reads the [iDroid 60710777 source lock](https://github.com/tiann/iDroid/blob/60710777dd401b5d7846961d7ba6aebc6b7b0851/gpu/sources.lock).
+The upstream bases are the same as at `ab9709aa`. The [port notes](idroid-225b97ce.md) cover the rest
+of the update.
+
+| Component | Upstream base | iDroid | Runtime | Userland | Total |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Reims](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817) | `35ae0d81` | 64 | 22 | 3 | 89 |
+| [Metal2Vulkan](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec) | `13d88d6e` | 114 | 26 | 5 | 145 |
+| [Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa/-/commit/fe24cbaefe403aad62f8f4705612a68cbf68cc9a) | `fe24cbae` | 1 | 11 | 0 | 12 |
+
+The new upstream entries include a [cache of permanent pipeline failures](https://github.com/tiann/iDroid/pull/3663),
+[fewer cold-boot pipeline cache rewrites](https://github.com/tiann/iDroid/pull/3005),
+[cached clean chunks for slow Shared reads](https://github.com/tiann/iDroid/pull/3006), and
+[single-sample 2D render attachments in the Metal test model](https://github.com/tiann/iDroid/pull/3903). On PanVK, colour
+images no longer use AFBC ([#3818](https://github.com/tiann/iDroid/pull/3818)), which put 16x16 tile noise on
+icons; only Mali phones that run PanVK take that path.
+The [Metal2Vulkan mapping](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md) lists the six rebased overlays;
+overlay `0005` also aligns swizzled `MTLTextureUsageUnknown` checks (`texel_view`, `unstored`, `metal_usage`) and the
+`sampled_view_tests::swizzled_render_target...` unit test.
+
+### Verification
+
+A clean replay applied every patch (`89` Reims commits, `145` Metal2Vulkan patches, `12` Mesa Turnip patches). The
+Metal2Vulkan runtime test suite passes `sampled_view_tests::swizzled_render_target...` (368 passed, 1 pre-existing
+upstream failure `the_product_sources_take_one_path_for_every_device`, 2 ignored; tree `7135d4ca`). The signed graphics
+bundle (`reims-graphics.bundle`) includes `clock_icon_ticks.o` (`#2808`). No phone ran this revision.
+
 ## GPU compatibility at the December 18 iDroid update
 
-`oneios-tool build ikernel gpu` reads the [iDroid ab9709aa source lock](https://github.com/tiann/iDroid/blob/ab9709aa20dbaf95ee869b212f636d0078855cc0/gpu/sources.lock).
+At that update, `oneios-tool build ikernel gpu` read the [iDroid ab9709aa source lock](https://github.com/tiann/iDroid/blob/ab9709aa20dbaf95ee869b212f636d0078855cc0/gpu/sources.lock).
 The pinned Reims, Metal2Vulkan and Mesa commits are the same as at `c554e1d0`. The lock adds a
 `panvk` line that has no patch series. The [port notes](idroid-ab9709aa.md) list each changed patch.
 

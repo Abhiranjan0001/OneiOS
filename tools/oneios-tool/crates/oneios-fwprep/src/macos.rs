@@ -809,7 +809,6 @@ const MAC_DISABLED_DAEMONS: &[&str] = &[
     "com.apple.postfix.newaliases",
     "com.apple.findmymacd",
     "com.apple.airportd",
-    "com.apple.biometrickitd",
     "com.apple.fairplaydeviceidentityd",
     "com.apple.usbmuxd",
     "com.apple.AirPlayXPCHelper",
@@ -983,7 +982,7 @@ fn mac_job_program(job: &Dictionary) -> &str {
         .unwrap_or("")
 }
 
-pub(crate) const MAC_LAUNCHD_PRUNE_VERSION: &str = "mac-2\n";
+pub(crate) const MAC_LAUNCHD_PRUNE_VERSION: &str = "mac-3\n";
 
 /// Prune System launchd jobs, reinstall the Aqua desktop agent when present, and write
 /// the prune version stamp only once all writes succeed.
@@ -1894,5 +1893,68 @@ mod tests {
             unmarshal(&read_file(root.join("private/var/db/dslocal/nodes/Default/users/darwin.plist")).unwrap())
                 .unwrap();
         assert_eq!(after, custom_user);
+    }
+
+    #[test]
+    fn test_refresh_mac_launchd_keeps_biometrickitd() {
+        assert!(
+            !MAC_DISABLED_DAEMONS.contains(&"com.apple.biometrickitd"),
+            "com.apple.biometrickitd must stay enabled on demand for LocalAuthentication"
+        );
+        let dir = TempDir::new();
+        let root = dir.path();
+        for rel in ["System/Library/xpc", "System/Library/LaunchDaemons", "System/Library/LaunchDaemons.orig"] {
+            mkdir_all(root.join(rel), 0o755).unwrap();
+        }
+        let program = "/System/Library/CoreServices/biometrickitd";
+        mkdir_all(root.join("System/Library/CoreServices"), 0o755).unwrap();
+        write_file(root.join(program.trim_start_matches('/')), b"binary", 0o755).unwrap();
+
+        let job = dict([
+            ("Label", s("com.apple.biometrickitd")),
+            ("Program", s(program)),
+            ("RunAtLoad", b(true)),
+            ("KeepAlive", dict([("Crashed", b(true))])),
+            ("MachServices", dict([("com.apple.biometrickitd", b(true))])),
+        ]);
+        let raw_xml = marshal_xml(&job).unwrap();
+        write_file(root.join("System/Library/LaunchDaemons.orig/com.apple.biometrickitd.plist"), &raw_xml, 0o444)
+            .unwrap();
+        write_plist(
+            root.join("System/Library/xpc/launchd.plist.orig"),
+            &dict([("LaunchDaemons", dict([("/System/Library/LaunchDaemons/com.apple.biometrickitd.plist", job)]))]),
+        )
+        .unwrap();
+        write_plist(root.join("System/Library/xpc/launchd.plist"), &dict([("LaunchDaemons", dict([]))])).unwrap();
+        write_file(root.join("System/Library/xpc/.launchd.pruned"), b"mac-2\n", 0o644).unwrap();
+
+        refresh_mac_launchd(root).unwrap();
+
+        let restored =
+            unmarshal(&read_file(root.join("System/Library/LaunchDaemons/com.apple.biometrickitd.plist")).unwrap())
+                .unwrap()
+                .into_dictionary()
+                .unwrap();
+        assert_eq!(restored.get("Label").and_then(Value::as_string), Some("com.apple.biometrickitd"));
+        assert_eq!(
+            restored
+                .get("MachServices")
+                .and_then(Value::as_dictionary)
+                .and_then(|ms| ms.get("com.apple.biometrickitd")),
+            Some(&b(true))
+        );
+        assert!(!restored.contains_key("RunAtLoad") && !restored.contains_key("KeepAlive"));
+
+        let cache = unmarshal(&read_file(root.join("System/Library/xpc/launchd.plist")).unwrap())
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        let cached = cache
+            .get("LaunchDaemons")
+            .and_then(Value::as_dictionary)
+            .and_then(|lds| lds.get("/System/Library/LaunchDaemons/com.apple.biometrickitd.plist"))
+            .and_then(Value::as_dictionary)
+            .unwrap();
+        assert!(cached.contains_key("MachServices"));
     }
 }

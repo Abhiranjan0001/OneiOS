@@ -207,6 +207,40 @@ pub const MAP_TPRO_: c_int = 0x80000;
 pub const AT_FDCWD_: c_int = -2;
 pub const AT_SYMLINK_NOFOLLOW_: c_int = 0x20;
 pub const AT_REMOVEDIR_: c_int = 0x80;
+/// faccessat's AT_EACCESS.
+pub const AT_EACCESS_: c_int = 0x10;
+/// The flags fstatat, and fchmodat and fchownat, take: AT_SYMLINK_NOFOLLOW 0x20, AT_SYMLINK_NOFOLLOW_ANY 0x800,
+/// AT_RESOLVE_BENEATH 0x2000 and AT_UNIQUE 0x8000, and for fstatat alone AT_REALDEV 0x200 and AT_FDONLY 0x400.
+/// XNU answers EINVAL for any other bit before it looks at the name.
+pub const AT_STAT_FLAGS_: u32 = 0xae20;
+pub const AT_ATTR_FLAGS_: u32 = 0xa820;
+
+/// struct rusage as Darwin lays it out (144 bytes): the same fields in the same places as Linux's on a 64-bit
+/// little-endian machine (a timeval's microseconds are an int and padding there), but the maximum resident size is
+/// in bytes, not KiB.
+pub fn rusage_from_linux(mut ru: libc::rusage) -> [u8; 144] {
+    ru.ru_maxrss = ru.ru_maxrss.saturating_mul(1024);
+    // SAFETY: plain integers without padding; transmute checks the size.
+    unsafe { core::mem::transmute(ru) }
+}
+
+// A kauth_filesec (sys/kauth.h), what the *_extended calls and setattrlist's ATTR_CMN_EXTENDED_SECURITY carry: a
+// magic, the owner's and the group's 16-byte ids, then an ACL: an entry count, flags and the entries of 24 bytes.
+pub const kFilesecMagic: u32 = 0x012cc16d;
+pub const kFilesecHeader: usize = 44;
+pub const kAclMaxEntries: u32 = 128;
+pub const kAclEntrySize: usize = 24;
+
+/// The whole size of the filesec with this magic and entry count, or None where XNU refuses it (EINVAL): another
+/// magic, or too many entries. A count of -1 is no ACL, and no entries.
+pub fn filesec_size(magic: u32, count: u32) -> Option<usize> {
+    match count {
+        _ if magic != kFilesecMagic => None,
+        u32::MAX => Some(kFilesecHeader),
+        0..=kAclMaxEntries => Some(kFilesecHeader + count as usize * kAclEntrySize),
+        _ => None,
+    }
+}
 
 /// struct timespec (Darwin, 64-bit).
 #[repr(C)]

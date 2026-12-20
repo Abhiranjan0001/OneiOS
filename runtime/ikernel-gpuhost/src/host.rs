@@ -69,6 +69,15 @@ const K_DISPLAY_RING: u32 = 0x4000;
 const K_RECORD_MAGIC: u32 = 0x5644_4749;
 const K_PRESENT_COPIED: u32 = 0x4944_4350; // IDCP, CompleteAnswer::android_copy_notice
 const K_PRESENT_DRAWN_MS: u64 = 50;
+
+/// The event a frame's render signals, as the device knows it.
+#[derive(Clone, Copy)]
+struct FrameWait {
+    event: u64,
+    value: u64,
+    timeout_ms: u32,
+}
+
 const K_SIZE_CACHE_GEN_MAX: usize = 8192;
 const K_REFUSAL_CACHE_TTL: Duration = Duration::from_secs(30);
 
@@ -315,7 +324,7 @@ pub fn peer_gone(fd: RawFd) -> bool {
     false
 }
 
-fn monotonic_ns() -> u64 {
+pub(crate) fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
@@ -1994,10 +2003,14 @@ impl Host {
                     let since_ns = if rq.scalars_in > 1 { rq.input[1] } else { 0 };
                     let period_ns = if rq.scalars_in > 2 { rq.input[2] } else { 0 };
                     let transfer = match (rq.scalars_in, rq.input[3]) {
-                        (4, v @ (2 | 4)) if rq.input[0] != 0 => v as u32 & self.kms_transfers.load(Ordering::Acquire),
+                        (4 | 7, v @ (2 | 4)) if rq.input[0] != 0 => {
+                            v as u32 & self.kms_transfers.load(Ordering::Acquire)
+                        }
                         _ => 0,
                     };
-                    rp.result = self.present(fd, rq.input[0] as u32, &mut rp.out[0], since_ns, period_ns, transfer);
+                    let render = (rq.scalars_in == 7).then(|| [rq.input[4], rq.input[5], rq.input[6]]);
+                    let surface = rq.input[0] as u32;
+                    rp.result = self.present_swap(fd, surface, &mut rp.out[0], since_ns, period_ns, transfer, render);
                 }
                 gpulink::SURFACE_RAM => {
                     if !s.surfaces_in_place {
@@ -2013,6 +2026,11 @@ impl Host {
                 }
                 gpulink::SURFACE_GONE => {
                     rp.result = self.surface_gone(fd, rq.input[0] as u32);
+                }
+                gpulink::FRAME_THREAD => {
+                    let tid = if rq.scalars_in > 0 { i32::try_from(rq.input[0]).unwrap_or(0) } else { 0 };
+                    let compositor = rq.scalars_in > 1 && rq.input[1] == 1;
+                    rp.result = self.frame_thread(fd, tid, compositor);
                 }
                 gpulink::EVENT_EXPORT | gpulink::EVENT_IMPORT | gpulink::METHOD => {
                     if let Some(ref c) = client {
@@ -2078,6 +2096,31 @@ impl Host {
             };
             n == (gpulink::REPLY_SIZE + struct_out.len()) as isize
         }
+    }
+
+    /// Closes any active frame hint sessions (called on SIGHUP when return to One UI begins and on SIGTERM).
+    pub fn close_frame_hint(&self) {
+        self.frame_hint.close();
+    }
+
+    /// A thread of iOS's that carries the frame (`gpulink::FRAME_THREAD`), the caller's own, `compositor` where it
+    /// gives the compositor's swaps: it joins the frame hint (`frame_hint.rs`).
+    fn frame_thread(&self, fd: RawFd, tid: i32, compositor: bool) -> i32 {
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let ok = unsafe {
+            libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut c_void, &mut len) == 0
+        };
+        if tid <= 0 || !ok || cred.pid <= 0 {
+            return K_IO_RETURN_BAD_ARGUMENT;
+        }
+        if !std::path::Path::new(&format!("/proc/{}/task/{tid}", cred.pid)).exists() {
+            return K_IO_RETURN_BAD_ARGUMENT;
+        }
+        if self.config.frame_hint {
+            self.frame_hint.add_guest(tid, compositor);
+        }
+        K_IO_RETURN_SUCCESS
     }
 
     // ---- Clients ------------------------------------------------------------------------------------------------
@@ -3870,7 +3913,48 @@ impl Host {
         K_IO_RETURN_SUCCESS
     }
 
-    fn present(&self, fd: RawFd, surface: u32, copied: &mut u64, since_ns: u64, period_ns: u64, transfer: u32) -> i32 {
+    /// A swap's present: `render` is the event and value its picture comes with, and how long that may take, as the
+    /// display names it. It goes with the present; only a present the device declines waits for it here, as its pages
+    /// are read then.
+    #[allow(clippy::too_many_arguments)]
+    fn present_swap(
+        &self,
+        fd: RawFd,
+        surface: u32,
+        copied: &mut u64,
+        since_ns: u64,
+        period_ns: u64,
+        transfer: u32,
+        render: Option<[u64; 3]>,
+    ) -> i32 {
+        let Some([name, value, timeout_ms]) = render else {
+            return self.present(fd, surface, copied, since_ns, period_ns, transfer, None);
+        };
+        let wait = FrameWait { event: self.display_event(name), value, timeout_ms: timeout_ms.min(60_000) as u32 };
+        if wait.event == 0 {
+            return K_IO_RETURN_NOT_READY;
+        }
+        let shown = self.present(fd, surface, copied, since_ns, period_ns, transfer, Some(wait));
+        if shown != K_IO_RETURN_UNSUPPORTED {
+            return shown;
+        }
+        match self.display_wait(fd, name, value, timeout_ms, &mut 0) {
+            K_IO_RETURN_SUCCESS => shown,
+            failed => failed,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present(
+        &self,
+        fd: RawFd,
+        surface: u32,
+        copied: &mut u64,
+        since_ns: u64,
+        period_ns: u64,
+        transfer: u32,
+        render: Option<FrameWait>,
+    ) -> i32 {
         *copied = 0;
         let Some(ref display_out) = self.started().display_out else { return K_IO_RETURN_UNSUPPORTED };
         if surface != 0 && !display_out.showing() && !display_out.wait_showing_if_scanout(Duration::from_millis(50)) {
@@ -3878,7 +3962,7 @@ impl Host {
             return K_IO_RETURN_UNSUPPORTED;
         }
         let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let seqno = match self.post_present_locked(&mut p, surface, transfer) {
+        let seqno = match self.post_present_locked(&mut p, surface, transfer, render) {
             Some(seqno) => seqno,
             None => return K_IO_RETURN_UNSUPPORTED,
         };
@@ -3886,17 +3970,19 @@ impl Host {
         if surface != 0 {
             display_out.note_presented(since_ns);
         }
+        // The copy runs behind the frame's render on the GPU, so it may take as long as that and its own time.
+        let drawn_ms = K_PRESENT_DRAWN_MS + render.map_or(0, |w| u64::from(w.timeout_ms));
         let pending = |p: &mut PresentState| p.replies.get(&seqno).is_some_and(Option::is_none);
         let (guard, timeout) = self
             .copy_changed
-            .wait_timeout_while(p, Duration::from_millis(K_PRESENT_DRAWN_MS), pending)
+            .wait_timeout_while(p, Duration::from_millis(drawn_ms), pending)
             .unwrap_or_else(|e| e.into_inner());
         p = guard;
         if timeout.timed_out() {
             let n = self.presents_not_drawn.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 10 || n.is_multiple_of(256) {
                 self.say(&format!(
-                    "the display: surface {surface}'s present is still in flight after {K_PRESENT_DRAWN_MS} ms ({n} so far)"
+                    "the display: surface {surface}'s present is still in flight after {drawn_ms} ms ({n} so far)"
                 ));
             }
             // SwapEnd is asynchronous. Keep this RPC and the guest's surface hold until Reims
@@ -3947,10 +4033,16 @@ impl Host {
         if let Some(w) = why {
             self.verbose(&format!("the display lets go of surface {surface}: {w}"));
         }
-        self.post_present_locked(&mut p, 0, 0).is_some()
+        self.post_present_locked(&mut p, 0, 0, None).is_some()
     }
 
-    fn post_present_locked(&self, p: &mut PresentState, surface: u32, transfer: u32) -> Option<u64> {
+    fn post_present_locked(
+        &self,
+        p: &mut PresentState,
+        surface: u32,
+        transfer: u32,
+        render: Option<FrameWait>,
+    ) -> Option<u64> {
         let mut block = 0;
         let mut cpu_gen = 0;
         if surface != 0 {
@@ -3968,8 +4060,13 @@ impl Host {
         // The ring takes a copy and present_lock already protects replies. Avoid allocating
         // a request Vec per frame, including when the surface has a generation trailer.
         const WITH_GEN: usize = RGFX_PRESENT_SURFACE_GEN_OFFSET as usize + SIZEOF_RgfxPresentSurfaceGen;
-        let mut storage = [0u8; WITH_GEN];
-        let msg_size = if cached { WITH_GEN } else { SIZEOF_RgfxPresentSurface };
+        const WITH_WAIT: usize = RGFX_PRESENT_SURFACE_WAIT_OFFSET as usize + SIZEOF_RgfxPresentSurfaceWait;
+        let mut storage = [0u8; WITH_WAIT];
+        let msg_size = match (render, cached) {
+            (Some(_), _) => WITH_WAIT,
+            (None, true) => WITH_GEN,
+            (None, false) => SIZEOF_RgfxPresentSurface,
+        };
         let msg = &mut storage[..msg_size];
         set(msg, RgfxMsgHeader_type, RGFX_CMD_PRESENT_SURFACE as u64);
         set(msg, RgfxMsgHeader_size, msg_size as u64);
@@ -3978,6 +4075,14 @@ impl Host {
         set(msg, RgfxPresentSurface_transaction_id, p.present_ids as u64);
         if cached {
             set(&mut msg[RGFX_PRESENT_SURFACE_GEN_OFFSET as usize..], RgfxPresentSurfaceGen_cpu_gen, cpu_gen);
+        }
+        if let Some(wait) = render {
+            let to = &mut msg[RGFX_PRESENT_SURFACE_WAIT_OFFSET as usize..];
+            set(to, RgfxPresentSurfaceWait_event_obj_id, wait.event);
+            set(to, RgfxPresentSurfaceWait_value, wait.value);
+            set(to, RgfxPresentSurfaceWait_timeout_ms, u64::from(wait.timeout_ms));
+            // A generation of 0 in its place would still fill a cache that holds none yet.
+            set(to, RgfxPresentSurfaceWait_flags, if cached { 0 } else { u64::from(RGFX_PRESENT_WAIT_NO_GEN) });
         }
         let seqno = self.post_run(msg, 1);
         p.presents.insert(seqno, (surface, block));
@@ -6008,9 +6113,9 @@ mod tests {
             .surfaces
             .insert(77, SurfaceBlock { offset: 4096, cpu_gen: generation, ..Default::default() });
         let mut p = h.host.present_lock.lock().unwrap();
-        let frame = h.host.post_present_locked(&mut p, 77, scanout::PQ).unwrap();
+        let frame = h.host.post_present_locked(&mut p, 77, scanout::PQ, None).unwrap();
         p.replies.insert(frame, Some(PresentReply::Copied));
-        let blank = h.host.post_present_locked(&mut p, 0, 0).unwrap();
+        let blank = h.host.post_present_locked(&mut p, 0, 0, None).unwrap();
         drop(p);
         let mut seen = Vec::new();
         h.dev.drain_control(|kind, seq, msg| {
@@ -6031,6 +6136,35 @@ mod tests {
         assert_eq!(seen, [frame, blank]);
         assert!(h.host.present_answered(frame, RGFX_STATUS_OK));
         assert_eq!(h.host.present_lock.lock().unwrap().replies[&frame], Some(PresentReply::Copied));
+    }
+
+    /// iDroid #3422: the event of the frame's render goes with the present, after the generation's place.
+    #[test]
+    fn a_swaps_render_event_goes_with_its_present() {
+        let h = TestHarness::new(0, false);
+        let block = SurfaceBlock { offset: 4096, cpu_gen: 5, ..Default::default() };
+        h.host.surface_lock.lock().unwrap().surfaces.insert(77, block);
+        let wait = FrameWait { event: 0x55, value: 9, timeout_ms: 1000 };
+        let mut p = h.host.present_lock.lock().unwrap();
+        for surface in [77, 78] {
+            h.host.post_present_locked(&mut p, surface, 0, Some(wait)).unwrap();
+        }
+        drop(p);
+        let mut seen = Vec::new();
+        h.dev.drain_control(|_, _, msg| {
+            let at = &msg[RGFX_PRESENT_SURFACE_WAIT_OFFSET as usize..];
+            assert_eq!((msg.len(), at.len()), (64, SIZEOF_RgfxPresentSurfaceWait));
+            assert_eq!(get(at, RgfxPresentSurfaceWait_event_obj_id), 0x55);
+            assert_eq!(get(at, RgfxPresentSurfaceWait_value), 9);
+            assert_eq!(get32(at, RgfxPresentSurfaceWait_timeout_ms), 1000);
+            let gen = get(&msg[RGFX_PRESENT_SURFACE_GEN_OFFSET as usize..], RgfxPresentSurfaceGen_cpu_gen);
+            seen.push((gen, get32(at, RgfxPresentSurfaceWait_flags)));
+        });
+        // A surface with no block of its own says that it has no generation.
+        assert_eq!(seen, [(5, 0), (0, RGFX_PRESENT_WAIT_NO_GEN)]);
+        // A name that is no event is no frame to show.
+        let mut copied = 0;
+        assert_eq!(h.host.present_swap(-1, 77, &mut copied, 0, 0, 0, Some([12345, 1, 10])), K_IO_RETURN_NOT_READY);
     }
 
     #[test]
@@ -6881,5 +7015,76 @@ mod tests {
 
         assert!(h.host.prepare_surface_texture(1, &msg));
         assert_eq!(get32(bytes(&msg, RgfxTextureFromIOSurface_desc), RgfxTextureDescriptor_swizzle), K_RGBA);
+    }
+
+    #[test]
+    fn frame_thread_validates_peer_tid_and_gates_on_config() {
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+        assert!(tid > 0);
+        // Enabled: accepts calling process's live thread, rejects missing/invalid/foreign tids.
+        let h = TestHarness::new(0, false);
+        let mut sv = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let client = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let host = Arc::clone(&h.host);
+        let server = std::thread::spawn(move || host.serve(sv[1]));
+
+        let bad_missing = gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, ..Default::default() };
+        assert_eq!(h.rpc(client.as_raw_fd(), &bad_missing, &[]).0.result, K_IO_RETURN_BAD_ARGUMENT);
+
+        let mut bad_zero =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, scalars_in: 1, ..Default::default() };
+        bad_zero.input[0] = 0;
+        assert_eq!(h.rpc(client.as_raw_fd(), &bad_zero, &[]).0.result, K_IO_RETURN_BAD_ARGUMENT);
+
+        let mut bad_overflow =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, scalars_in: 1, ..Default::default() };
+        bad_overflow.input[0] = (1u64 << 32) | (tid as u64);
+        assert_eq!(h.rpc(client.as_raw_fd(), &bad_overflow, &[]).0.result, K_IO_RETURN_BAD_ARGUMENT);
+
+        let mut bad_foreign =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, scalars_in: 1, ..Default::default() };
+        bad_foreign.input[0] = i32::MAX as u64;
+        assert_eq!(h.rpc(client.as_raw_fd(), &bad_foreign, &[]).0.result, K_IO_RETURN_BAD_ARGUMENT);
+        assert!(h.host.frame_hint.pending_guests().is_empty());
+
+        let mut app =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, scalars_in: 1, ..Default::default() };
+        app.input[0] = tid as u64;
+        assert_eq!(h.rpc(client.as_raw_fd(), &app, &[]).0.result, K_IO_RETURN_SUCCESS);
+
+        let mut comp =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, scalars_in: 2, ..Default::default() };
+        comp.input[0] = tid as u64;
+        comp.input[1] = 1;
+        assert_eq!(h.rpc(client.as_raw_fd(), &comp, &[]).0.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(h.host.frame_hint.pending_guests(), vec![(tid, false), (tid, true)]);
+
+        // Closing frame hints blocks further additions and marks closing.
+        h.host.close_frame_hint();
+        assert!(h.host.frame_hint.is_closing());
+        assert_eq!(h.rpc(client.as_raw_fd(), &app, &[]).0.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(h.host.frame_hint.pending_guests().len(), 2);
+
+        drop(client);
+        server.join().unwrap();
+
+        // Disabled (--no-frame-hint): still validates and returns success without queuing guests.
+        let disabled = Host::new(HostConfig { frame_hint: false, ..HostConfig::default() }, |_| {});
+        let mut sv = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        assert_eq!(disabled.frame_thread(sv[1], tid, true), K_IO_RETURN_SUCCESS);
+        assert!(disabled.frame_hint.pending_guests().is_empty());
+        assert_eq!(disabled.frame_thread(sv[1], i32::MAX, true), K_IO_RETURN_BAD_ARGUMENT);
+        unsafe {
+            libc::close(sv[0]);
+            libc::close(sv[1]);
+        }
     }
 }

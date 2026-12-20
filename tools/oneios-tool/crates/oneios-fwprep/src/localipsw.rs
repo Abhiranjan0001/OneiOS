@@ -222,7 +222,12 @@ impl LocalIpsw {
     }
 
     pub fn tree(&self) -> Result<Vec<u8>> {
-        let member = &self.members[&self.tree_];
+        self.read_member(&self.tree_)
+    }
+
+    /// Reads and CRC-32 verifies any stored or deflated member of the IPSW (e.g. DeviceTree or App cryptex).
+    pub fn read_member(&self, name: &str) -> Result<Vec<u8>> {
+        let member = self.members.get(name).ok_or_else(|| errorf!("missing member: {name}"))?;
         let offset = self.data_offset(member)?;
         let end = offset
             .checked_add(member.compressed)
@@ -235,10 +240,10 @@ impl LocalIpsw {
             8 => Box::new(flate2::read::DeflateDecoder::new(stream)),
             _ => return Err(Error::msg("zip: unsupported compression algorithm")),
         };
-        let mut tree = Vec::new();
-        input.take(member.size.saturating_add(1)).read_to_end(&mut tree).map_err(|err| Error::msg(errno_text(&err)))?;
-        if tree.len() as u64 != member.size {
-            return Err(Error::msg("device tree size mismatch"));
+        let mut data = Vec::new();
+        input.take(member.size.saturating_add(1)).read_to_end(&mut data).map_err(|err| Error::msg(errno_text(&err)))?;
+        if data.len() as u64 != member.size {
+            return Err(errorf!("{name} size mismatch"));
         }
         if member.flags & 8 != 0 {
             let mut descriptor = [0u8; 16];
@@ -249,10 +254,10 @@ impl LocalIpsw {
                 return Err(Error::msg(BAD_CRC));
             }
         }
-        if crc32fast::hash(&tree) != member.crc {
+        if crc32fast::hash(&data) != member.crc {
             return Err(Error::msg(BAD_CRC));
         }
-        Ok(tree)
+        Ok(data)
     }
 }
 

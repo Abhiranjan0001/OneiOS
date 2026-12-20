@@ -8,6 +8,7 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::pacga;
 use crate::sys::*;
 use crate::vm;
 
@@ -108,37 +109,27 @@ fn jscvt_result(bits: u64, fpcr: u32) -> (u32, u32, bool) {
     (result, exception, exact)
 }
 
-/// Software PACGA yields a keyed 32-bit code in the upper half of the result. Keep the key across guest forks so
-/// related processes compute the same code.
-fn generic_code(pointer: u64, modifier: u64, [k0, k1]: [u64; 2]) -> u64 {
-    let mut v0 = 0x736f6d6570736575u64 ^ k0;
-    let mut v1 = 0x646f72616e646f6du64 ^ k1;
-    let mut v2 = 0x6c7967656e657261u64 ^ k0;
-    let mut v3 = 0x7465646279746573u64 ^ k1;
-    // SipHash-2-4 over the two 64-bit operands.
-    let round = |v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64| {
-        *v0 = v0.wrapping_add(*v1);
-        *v1 = v1.rotate_left(13) ^ *v0;
-        *v0 = v0.rotate_left(32);
-        *v2 = v2.wrapping_add(*v3);
-        *v3 = v3.rotate_left(16) ^ *v2;
-        *v0 = v0.wrapping_add(*v3);
-        *v3 = v3.rotate_left(21) ^ *v0;
-        *v2 = v2.wrapping_add(*v1);
-        *v1 = v1.rotate_left(17) ^ *v2;
-        *v2 = v2.rotate_left(32);
-    };
-    for word in [pointer, modifier, 16u64 << 56] {
-        v3 ^= word;
-        round(&mut v0, &mut v1, &mut v2, &mut v3);
-        round(&mut v0, &mut v1, &mut v2, &mut v3);
-        v0 ^= word;
+/// Software PACGA's key, for the stubs that read it themselves. It is kept across guest forks, so related processes
+/// compute the same code.
+/// Whether the processor has no PACGA.
+pub fn lacks_pacga() -> bool {
+    g_generic_pac.load(Ordering::Relaxed)
+}
+
+pub fn generic_key_address() -> u64 {
+    (&raw const g_generic_key) as u64
+}
+
+/// PACGA Xd, Xn, Xm|SP in software.
+fn generic_pac(m: &mut mcontext_t, rm: u32, rn: u32, rd: u32) {
+    if rd != 31 {
+        m.regs[rd as usize] = pacga::code(
+            if rn == 31 { 0 } else { m.regs[rn as usize] },
+            if rm == 31 { m.sp } else { m.regs[rm as usize] },
+            [g_generic_key[0].load(Ordering::Relaxed), g_generic_key[1].load(Ordering::Relaxed)],
+        );
     }
-    v2 ^= 0xff;
-    for _ in 0..4 {
-        round(&mut v0, &mut v1, &mut v2, &mut v3);
-    }
-    (v0 ^ v1 ^ v2 ^ v3) & 0xffffffff00000000u64
+    m.pc += 4;
 }
 
 /// process_vm_readv of the calling process: reads guest memory without faulting in the signal handler. errno is kept.
@@ -262,16 +253,15 @@ pub fn init() {
     g_generic_pac.store(hwcap & HWCAP_PACG == 0, Ordering::Relaxed);
     g_rcpc.store(hwcap & HWCAP_LRCPC == 0, Ordering::Relaxed);
     let (jscvt_, address_pac_, generic_pac_, rcpc_) = flags();
-    if generic_pac_ {
-        let mut key = [0u64; 2];
-        // SAFETY: fills key.
-        let n = unsafe { libc::getrandom(key.as_mut_ptr().cast(), size_of::<[u64; 2]>(), 0) };
-        if n != size_of::<[u64; 2]>() as isize {
-            fatal!("cannot initialize software PACGA key");
-        }
-        g_generic_key[0].store(key[0], Ordering::Relaxed);
-        g_generic_key[1].store(key[1], Ordering::Relaxed);
+    // (also where the processor has PACGA: the shared cache's may be ours all the same, see pacga.rs)
+    let mut key = [0u64; 2];
+    // SAFETY: fills key.
+    let n = unsafe { libc::getrandom(key.as_mut_ptr().cast(), size_of::<[u64; 2]>(), 0) };
+    if n != size_of::<[u64; 2]>() as isize {
+        fatal!("cannot initialize software PACGA key");
     }
+    g_generic_key[0].store(key[0], Ordering::Relaxed);
+    g_generic_key[1].store(key[1], Ordering::Relaxed);
     if jscvt_ || address_pac_ || generic_pac_ || rcpc_ {
         ilog!(
             kLoad,
@@ -345,6 +335,11 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
         m.pc += 4;
         return true;
     }
+    // A PACGA of the shared cache that is ours to answer and has no stub within reach.
+    if pacga::is_udf(insn) && (vm::kSharedRegionBase..vm::kNestingStart).contains(&m.pc) {
+        generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
+        return true;
+    }
     let (jscvt_, address_pac_, generic_pac_, rcpc_) = flags();
     if !jscvt_ && !address_pac_ && !generic_pac_ && !rcpc_ {
         return false;
@@ -352,18 +347,8 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
     if jscvt_ && (insn & 0xfffffc00) == 0x1e7e0000 {
         return jscvt(m, insn);
     }
-    if generic_pac_ && (insn & 0xffe0fc00) == 0x9ac03000 {
-        let rd = insn & 31;
-        let rn = (insn >> 5) & 31;
-        let rm = (insn >> 16) & 31;
-        if rd != 31 {
-            m.regs[rd as usize] = generic_code(
-                if rn == 31 { 0 } else { m.regs[rn as usize] },
-                if rm == 31 { m.sp } else { m.regs[rm as usize] },
-                [g_generic_key[0].load(Ordering::Relaxed), g_generic_key[1].load(Ordering::Relaxed)],
-            );
-        }
-        m.pc += 4;
+    if generic_pac_ && pacga::is_pacga(insn) {
+        generic_pac(m, (insn >> 16) & 31, (insn >> 5) & 31, insn & 31);
         return true;
     }
     if rcpc_ && (insn & 0x3ffffc00) == 0x38bfc000 {
@@ -393,8 +378,16 @@ mod tests {
     }
 
     #[test]
-    fn pacga_uses_the_upper_half_of_siphash_2_4() {
-        let key = [0x0706050403020100, 0x0f0e0d0c0b0a0908];
-        assert_eq!(generic_code(key[0], key[1], key), 0x3f2acc7f00000000);
+    fn software_pacga_takes_its_operands_from_the_frame() {
+        // SAFETY: plain integers.
+        let mut m: mcontext_t = unsafe { core::mem::zeroed() };
+        (m.regs[1], m.sp, m.pc) = (0x1234, 0x7000, 0x1000);
+        generic_pac(&mut m, 31, 1, 2);
+        assert_eq!(m.regs[2], pacga::code(0x1234, 0x7000, [0, 0]), "Xm 31 is the stack pointer");
+        generic_pac(&mut m, 1, 31, 3);
+        assert_eq!(m.regs[3], pacga::code(0, 0x1234, [0, 0]), "Xn 31 is zero");
+        let before = m.regs;
+        generic_pac(&mut m, 1, 1, 31);
+        assert_eq!((m.regs, m.pc), (before, 0x100c));
     }
 }

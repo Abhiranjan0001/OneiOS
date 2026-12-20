@@ -671,6 +671,8 @@ struct Drm {
     /// Primary plane + property IDs for `Present::Atomic` (`None` when atomic is unavailable).
     atomic: Option<kms::AtomicTarget>,
     hdr: Option<kms::hdr::Output>,
+    /// Optional CRTC `"CTM"` colour transformation matrix state (Night Shift / True Tone).
+    ctm: Option<kms::ctm::CtmState>,
     w: u32,
     h: u32,
     stride: u32,
@@ -1306,6 +1308,7 @@ mod kms {
     //! The few KMS ioctls of the DRM back end (drm/drm_mode.h's structures, by hand).
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use xh_core::ioctl::{io, ioctl};
+    pub(super) mod ctm;
     pub(super) mod hdr;
 
     const fn iow(nr: u8, size: usize) -> u32 {
@@ -1360,7 +1363,9 @@ mod kms {
     pub const PROP_RANGE: u32 = 1 << 1;
     const PROP_IMMUTABLE: u32 = 1 << 2;
     const PROP_ENUM: u32 = 1 << 3;
-    /// `DRM_MODE_PROP_BITMASK` (`1 << 5 = 0x20`; `1 << 4 = 0x10` is `DRM_MODE_PROP_BLOB`).
+    /// `DRM_MODE_PROP_BLOB` (`1 << 4 = 0x10`).
+    pub const PROP_BLOB: u32 = 1 << 4;
+    /// `DRM_MODE_PROP_BITMASK` (`1 << 5 = 0x20`).
     pub const PROP_BITMASK: u32 = 1 << 5;
     pub const MODE_TYPE_PREFERRED: u32 = 1 << 3;
     /// drm_mode.h's DRM_MODE_PAGE_FLIP_EVENT: the flip's completion is read from the descriptor.
@@ -4319,8 +4324,19 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         } else {
             None
         };
+        let ctm = if present == Present::Atomic {
+            let state = kms::ctm::CtmState::discover(raw, crtc);
+            match &state {
+                Some(s) => logi!("display: KMS CRTC {} CTM property discovered (prop {})", crtc, s.prop_id()),
+                None => logi!("display: KMS CRTC {} has no CTM property; hardware colour matrix disabled", crtc),
+            }
+            state
+        } else {
+            None
+        };
         return Ok(Drm {
             hdr,
+            ctm,
             fd,
             crtc,
             connector: *connector,
@@ -5320,6 +5336,39 @@ pub(crate) fn hdr_caps() -> u32 {
     let Some(m) = DISPLAY.get().and_then(|d| d.drm.as_ref()) else { return 0 };
     let drm = lock_drm(m);
     drm.hdr.filter(|_| !drm.closed && drm.present == Present::Atomic).map_or(0, |state| state.caps)
+}
+
+/// Applies or clears a 3x3 row-major linear-RGB display colour transform (Night Shift / True Tone) on the active
+/// DRM/KMS CRTC `"CTM"` property.
+///
+/// - `Some(matrix)`: converts `matrix` via [`crate::ikernel_host::color_transform::to_drm_ctm`] (`S31.32`
+///   sign-magnitude), creates a `DRM_MODE_PROP_BLOB`, sets the CRTC `"CTM"` property atomically, and destroys any
+///   previous blob after the commit succeeds.
+/// - `None`: sets CRTC `"CTM"` to blob ID `0` (identity) and destroys any held blob.
+/// - Safe no-op when the display is uninitialized, non-DRM (`shm`/`none`), closed, non-atomic, or when the panel's
+///   CRTC does not expose a writable `"CTM"` blob property.
+pub fn set_color_matrix(matrix: Option<[f32; 9]>) {
+    let Some(d) = DISPLAY.get() else { return };
+    let Some(m) = d.drm.as_ref() else { return };
+    let mut drm = lock_drm(m);
+    if drm.closed {
+        return;
+    }
+    if matrix.is_some() && drm.present != Present::Atomic {
+        return;
+    }
+    let raw = drm.fd.as_raw_fd();
+    if let Some(ctm) = drm.ctm.as_mut() {
+        let _ = ctm.apply(raw, matrix);
+    }
+}
+
+/// True when the active DRM/KMS CRTC exposes a writable `"CTM"` colour-transform property and is open in atomic mode.
+pub fn color_matrix_supported() -> bool {
+    let Some(d) = DISPLAY.get() else { return false };
+    let Some(m) = d.drm.as_ref() else { return false };
+    let drm = lock_drm(m);
+    !drm.closed && drm.present == Present::Atomic && drm.ctm.is_some()
 }
 
 /// Imports a DMA-BUF fd as a DRM framebuffer on the active DRM device (`PRIME_FD_TO_HANDLE` + `ADDFB2`).
@@ -6482,6 +6531,7 @@ pub fn close() {
         }
         {
             let mut drm = drm.lock().unwrap_or_else(|e| e.into_inner());
+            let aborted = drm.closed;
             drm.closed = true;
             drm.chain.clear_inflight();
             let deadline = now_us() + FLIP_WAIT_MS as i64 * 1000;
@@ -6506,6 +6556,10 @@ pub fn close() {
                         loge!("display: KMS HDR restore failed before DROP_MASTER: {e}");
                     }
                 }
+            }
+            let raw = drm.fd.as_raw_fd();
+            if let Some(ctm) = drm.ctm.as_mut() {
+                ctm.reset_on_close(raw, aborted);
             }
             if let Some(vrr) = drm.panel_vrr.as_mut() {
                 vrr.restore();
@@ -6718,5 +6772,13 @@ mod scanout_kms_tests {
         ));
         assert_eq!(cache.cached(single, UBWC), Some(false));
         assert_eq!(cache.cached(split, UBWC), Some(true));
+    }
+
+    #[test]
+    fn set_color_matrix_is_safe_noop_without_drm() {
+        assert!(!super::color_matrix_supported());
+        let warm = [1.0f32, 0.0, 0.0, 0.0, 0.85, 0.0, 0.0, 0.0, 0.55];
+        super::set_color_matrix(Some(warm));
+        super::set_color_matrix(None);
     }
 }

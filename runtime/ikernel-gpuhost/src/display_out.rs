@@ -12,10 +12,10 @@
 //!   Android app over the relay subprocess (`display_link.rs`).
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::{c_int, c_void, CString};
+use std::ffi::{c_int, c_void, CString, OsStr};
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::display_link::{
@@ -24,8 +24,9 @@ use crate::display_link::{
 };
 use crate::ndk::{
     self, AHardwareBuffer, AHardwareBufferDesc, AImage, AImageReader, AImageReaderImageListener, ANativeWindow,
-    ImageDeleteAsyncFn, Ndk, AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
-    AIMAGE_FORMAT_RGBA_8888, AMEDIA_OK,
+    ImageDeleteAsyncFn, Ndk, AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+    AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, AIMAGE_FORMAT_RGBA_8888,
+    AMEDIA_OK,
 };
 use crate::rvg;
 use crate::scanout::{self, Layout, Scanout};
@@ -34,6 +35,108 @@ use crate::scanout_window::{gralloc_modifier, scanout_usage, ScanoutWindow};
 /// 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images in flight at once
 /// (`app/jni/display.c` caches up to `kBuffers = 16`).
 const K_RELAY_IMAGES: i32 = 8;
+/// Monotonic wait window for PanVK acquire fences on MediaTek SurfaceFlinger (iDroid #3591): long enough for heavy
+/// 3D frames on 2-core Mali-G57 GPUs while still timing out wedged fences.
+const K_PANVK_FENCE_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn is_panvk_driver(name: Option<&OsStr>) -> bool {
+    name == Some(OsStr::new("libvulkan_panfrost.so"))
+}
+
+/// On ARM Mali with PanVK over `mali_kbase`, `COMPOSER_OVERLAY` selects vendor AFBC/tiled layouts that
+/// SurfaceFlinger shows black; linear uncompressed buffers stay zero-copy (iDroid #730).
+fn relay_reader_usage(panvk: bool) -> u64 {
+    if panvk {
+        AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT
+            | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE
+            | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
+    } else {
+        AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY
+    }
+}
+
+/// Polls an acquire fence against a monotonic deadline (`ceil` milliseconds) so `EINTR` retries never reset the wait
+/// window (iDroid #3591).
+fn poll_acquire_fence_with(timeout: Duration, mut poll_once: impl FnMut(c_int) -> (c_int, i16, c_int)) -> (c_int, i16) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return (0, 0);
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let rem_ms = rem.as_nanos().div_ceil(1_000_000).clamp(1, c_int::MAX as u128) as c_int;
+        let (waited, revents, err) = poll_once(rem_ms);
+        if waited < 0 && err == libc::EINTR {
+            continue;
+        }
+        return (waited, revents);
+    }
+}
+
+fn poll_acquire_fence(fence: RawFd, timeout: Duration) -> (c_int, i16) {
+    poll_acquire_fence_with(timeout, |rem_ms| {
+        let mut p = libc::pollfd { fd: fence, events: libc::POLLIN, revents: 0 };
+        let waited = unsafe { libc::poll(&mut p, 1, rem_ms) };
+        let err = if waited < 0 { scanout::errno() } else { 0 };
+        (waited, p.revents, err)
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PanvkPollOutcome {
+    Ready,
+    TimedOut(c_int),
+    ReaderRetired,
+}
+
+/// Unlocks `lock` while polling PanVK's acquire fence so release-fence handling (`relay_loop`) and `note_presented`
+/// stay unblocked, tracks active unlocked polls in `panvk_polling` so `replace_reader` waits before deleting a
+/// discarded `AImageReader`, and re-checks reader ownership after re-locking (iDroid #3591).
+fn poll_panvk_fence_unlocked<'a>(
+    lock: &'a Mutex<RelayState>,
+    image_released: &Condvar,
+    mut s: MutexGuard<'a, RelayState>,
+    source: *mut AImageReader,
+    poll_fn: impl FnOnce() -> (c_int, i16),
+) -> (MutexGuard<'a, RelayState>, PanvkPollOutcome) {
+    s.panvk_polling += 1;
+    drop(s);
+    let (waited, revents) = poll_fn();
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    s.panvk_polling -= 1;
+    image_released.notify_all();
+    if waited <= 0 || (revents & libc::POLLIN) == 0 {
+        return (s, PanvkPollOutcome::TimedOut(waited));
+    }
+    if source != s.next_reader && (source != s.reader || s.retired) {
+        return (s, PanvkPollOutcome::ReaderRetired);
+    }
+    (s, PanvkPollOutcome::Ready)
+}
+
+/// Completes a reader swap under `lock` and waits for any unlocked PanVK acquire-fence polls on the discarded reader
+/// to finish before returning the reader to delete (iDroid #3591).
+fn finish_replace_reader(
+    lock: &Mutex<RelayState>,
+    image_released: &Condvar,
+    next: *mut AImageReader,
+    replaced: bool,
+) -> *mut AImageReader {
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    s.next_reader = std::ptr::null_mut();
+    let discard = if replaced {
+        let old = s.reader;
+        s.reader = next;
+        s.held.clear(); // AImageReader_delete also deletes each acquired image.
+        s.retired = false;
+        old
+    } else {
+        next
+    };
+    let _s = image_released.wait_while(s, |s| s.panvk_polling > 0).unwrap_or_else(|e| e.into_inner());
+    discard
+}
 
 /// Minimum scanout ring depth when running against OneiOS's direct gralloc `ScanoutWindow` (which allocates 6 buffers):
 /// matching the scanout ring to at least 6 avoids artificial `wait_slot` stalls during 120 Hz bursts.
@@ -109,6 +212,7 @@ struct RelayState {
     dropped: u32,
     waited: u32,
     failures: u32,
+    panvk_polling: usize,
 }
 
 // SAFETY: all raw pointers (`AImageReader*`, `AImage*`) are owned by `DisplayOut` and accessed only under `lock`.
@@ -126,6 +230,7 @@ unsafe impl Send for ScanoutState {}
 enum Backend {
     Relay {
         relay: String,
+        panvk: bool,
         lock: Mutex<RelayState>,
         image_released: Condvar,
     },
@@ -164,6 +269,7 @@ impl DisplayOut {
                 return None;
             }
         };
+        let panvk = is_panvk_driver(std::env::var_os("IDROID_VULKAN_DRIVER_NAME").as_deref());
         let out = Arc::new(DisplayOut {
             say,
             ndk,
@@ -172,6 +278,7 @@ impl DisplayOut {
             window: 0,
             backend: Backend::Relay {
                 relay,
+                panvk,
                 lock: Mutex::new(RelayState {
                     reader: std::ptr::null_mut(),
                     next_reader: std::ptr::null_mut(),
@@ -189,6 +296,7 @@ impl DisplayOut {
                     dropped: 0,
                     waited: 0,
                     failures: 0,
+                    panvk_polling: 0,
                 }),
                 image_released: Condvar::new(),
             },
@@ -374,12 +482,13 @@ impl DisplayOut {
     }
 
     fn make_reader(self: &Arc<Self>, max_images: i32) -> Option<(*mut AImageReader, *mut ANativeWindow)> {
-        let usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+        let base_usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
         let usage = match &self.backend {
+            Backend::Relay { panvk, .. } => relay_reader_usage(*panvk),
             Backend::Scanout { modifier: Some(scanout::DRM_FORMAT_MOD_LINEAR), .. } => {
-                scanout_usage(usage, AIMAGE_FORMAT_RGBA_8888 as u32, Some(scanout::DRM_FORMAT_MOD_LINEAR))
+                scanout_usage(base_usage, AIMAGE_FORMAT_RGBA_8888 as u32, Some(scanout::DRM_FORMAT_MOD_LINEAR))
             }
-            _ => usage,
+            Backend::Scanout { .. } => base_usage,
         };
         let mut reader: *mut AImageReader = std::ptr::null_mut();
         let result = unsafe {
@@ -414,7 +523,7 @@ impl DisplayOut {
     /// The old images are still acquired. Once the window thread has destroyed its producer, deleting that reader
     /// cannot return them to a live swapchain.
     fn replace_reader(self: &Arc<Self>) -> bool {
-        let Backend::Relay { ref lock, .. } = self.backend else { return false };
+        let Backend::Relay { ref lock, ref image_released, .. } = self.backend else { return false };
         let Some((next, next_window)) = self.make_reader(K_RELAY_IMAGES) else { return false };
         {
             lock.lock().unwrap_or_else(|e| e.into_inner()).next_reader = next;
@@ -422,19 +531,7 @@ impl DisplayOut {
         let replaced = rvg::loaded()
             .and_then(|r| r.android_replace_native_window)
             .is_some_and(|f| unsafe { f(next_window as *mut c_void) });
-        let discard = {
-            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
-            s.next_reader = std::ptr::null_mut();
-            if replaced {
-                let old = s.reader;
-                s.reader = next;
-                s.held.clear(); // AImageReader_delete also deletes each acquired image.
-                s.retired = false;
-                old
-            } else {
-                next
-            }
-        };
+        let discard = finish_replace_reader(lock, image_released, next, replaced);
         unsafe { (self.ndk.image_reader_delete)(discard) };
         replaced
     }
@@ -516,7 +613,7 @@ impl DisplayOut {
 
     /// The reader's thread (`--display`): a frame the library presented, sent to iDroid's Android app.
     fn image_available_relay(&self, source: *mut AImageReader) {
-        let Backend::Relay { ref lock, ref image_released, .. } = self.backend else { return };
+        let Backend::Relay { panvk, ref lock, ref image_released, .. } = self.backend else { return };
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
         if source == s.reader && s.held.len() == K_RELAY_IMAGES as usize {
             // SurfaceFlinger may still be scanning out the oldest image.
@@ -539,6 +636,36 @@ impl DisplayOut {
                 (self.say)(&format!("the display: no image of a presented frame ({r})"));
             }
             return;
+        }
+        // PanVK's acquire fence is not always signalled cleanly across MediaTek SurfaceFlinger; wait here without
+        // holding `lock` so release-fence feedback and `note_presented` stay unblocked, then publish without a fence
+        // only once the fence has signalled (iDroid #3591).
+        if panvk && fence >= 0 {
+            let (guard, outcome) = poll_panvk_fence_unlocked(lock, image_released, s, source, || {
+                poll_acquire_fence(fence, K_PANVK_FENCE_TIMEOUT)
+            });
+            s = guard;
+            match outcome {
+                PanvkPollOutcome::Ready => {
+                    unsafe { libc::close(fence) };
+                    fence = -1;
+                }
+                PanvkPollOutcome::TimedOut(waited) => {
+                    s.failures += 1;
+                    if s.failures <= 5 {
+                        (self.say)(&format!("the display: PanVK acquire fence did not signal ({waited})"));
+                    }
+                    unsafe { (self.ndk.image_delete_async)(image, fence) };
+                    s.dropped += 1;
+                    return;
+                }
+                PanvkPollOutcome::ReaderRetired => {
+                    unsafe { libc::close(fence) };
+                    unsafe { (self.ndk.image_delete_async)(image, -1) };
+                    s.dropped += 1;
+                    return;
+                }
+            }
         }
         let mut buffer: *mut AHardwareBuffer = std::ptr::null_mut();
         let got_buf = unsafe { (self.ndk.image_get_hardware_buffer)(image, &mut buffer) };
@@ -612,7 +739,7 @@ impl DisplayOut {
     /// The relay, for as long as it lives, again and again: the app may come and go (`display_out.hpp::link_loop`).
     fn relay_loop(self: Arc<Self>) {
         boost_display_thread();
-        let Backend::Relay { ref relay, ref lock, ref image_released } = self.backend else { return };
+        let Backend::Relay { ref relay, ref lock, ref image_released, .. } = self.backend else { return };
         loop {
             let mut sv: [RawFd; 2] = [-1, -1];
             if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) }
@@ -871,5 +998,146 @@ mod tests {
         assert_eq!(scanout_ring_images(6), 6);
         assert_eq!(scanout_ring_images(8), 8);
         assert_eq!(scanout_ring_images(12), 8);
+    }
+
+    fn empty_relay_state(reader: *mut AImageReader) -> RelayState {
+        RelayState {
+            reader,
+            next_reader: std::ptr::null_mut(),
+            link: -1,
+            showing: true,
+            release_fences: true,
+            retired: false,
+            sent: HashSet::new(),
+            held: BTreeMap::new(),
+            seq: 0,
+            since: None,
+            frames: 0,
+            presented: 0,
+            released: 0,
+            dropped: 0,
+            waited: 0,
+            failures: 0,
+            panvk_polling: 0,
+        }
+    }
+
+    #[test]
+    fn panvk_driver_detection_and_linear_usage() {
+        assert!(is_panvk_driver(Some(OsStr::new("libvulkan_panfrost.so"))));
+        assert!(!is_panvk_driver(Some(OsStr::new("libvulkan_freedreno.so"))));
+        assert!(!is_panvk_driver(None));
+        assert_eq!(
+            relay_reader_usage(true),
+            AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT
+                | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE
+                | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
+        );
+        assert_eq!(
+            relay_reader_usage(false),
+            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY
+        );
+    }
+
+    #[test]
+    fn panvk_fence_poll_uses_monotonic_deadline_across_eintr() {
+        // Ready pipe signals immediately.
+        let mut pipe = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        assert_eq!(unsafe { libc::write(pipe[1], [1u8].as_ptr().cast(), 1) }, 1);
+        let (waited, revents) = poll_acquire_fence(pipe[0], Duration::from_millis(50));
+        assert_eq!(waited, 1);
+        assert_ne!(revents & libc::POLLIN, 0);
+        unsafe {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+
+        // Empty pipe times out near the requested deadline.
+        let mut pipe = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let t0 = Instant::now();
+        let (waited, revents) = poll_acquire_fence(pipe[0], Duration::from_millis(20));
+        assert_eq!((waited, revents), (0, 0));
+        assert!(t0.elapsed() >= Duration::from_millis(15));
+        unsafe {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+
+        // Repeated EINTR retries shrink the remaining timeout instead of resetting it.
+        let mut timeouts = Vec::new();
+        let mut calls = 0;
+        let (waited, revents) = poll_acquire_fence_with(Duration::from_millis(40), |rem_ms| {
+            timeouts.push(rem_ms);
+            calls += 1;
+            if calls <= 2 {
+                std::thread::sleep(Duration::from_millis(15));
+                (-1, 0, libc::EINTR)
+            } else {
+                (1, libc::POLLIN, 0)
+            }
+        });
+        assert_eq!((waited, revents), (1, libc::POLLIN));
+        assert_eq!(timeouts.len(), 3);
+        assert!(timeouts[0] <= 40 && timeouts[2] < timeouts[0], "timeouts did not shrink: {timeouts:?}");
+    }
+
+    #[test]
+    fn panvk_acquire_fence_poll_releases_display_lock_and_blocks_replace_reader() {
+        let old_addr: usize = 0x1000;
+        let new_addr: usize = 0x2000;
+        let lock = Arc::new(Mutex::new(empty_relay_state(old_addr as *mut AImageReader)));
+        let cv = Arc::new(Condvar::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_poll_tx, release_poll_rx) = std::sync::mpsc::channel();
+
+        let lock_p = Arc::clone(&lock);
+        let cv_p = Arc::clone(&cv);
+        let poller = std::thread::spawn(move || {
+            let s = lock_p.lock().unwrap();
+            let (s, outcome) = poll_panvk_fence_unlocked(&lock_p, &cv_p, s, old_addr as *mut AImageReader, || {
+                entered_tx.send(()).unwrap();
+                release_poll_rx.recv().unwrap();
+                (1, libc::POLLIN)
+            });
+            assert_eq!(s.panvk_polling, 0);
+            outcome
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // While the poll is in flight, other threads can lock RelayState without blocking (note_presented / releases).
+        {
+            let mut s = lock.lock().unwrap();
+            assert_eq!(s.panvk_polling, 1);
+            s.presented += 1;
+            s.next_reader = new_addr as *mut AImageReader;
+        }
+
+        // replace_reader must wait until the unlocked poll finishes before returning the discarded reader.
+        let (replaced_tx, replaced_rx) = std::sync::mpsc::channel();
+        let lock_r = Arc::clone(&lock);
+        let cv_r = Arc::clone(&cv);
+        let replacer = std::thread::spawn(move || {
+            let discard = finish_replace_reader(&lock_r, &cv_r, new_addr as *mut AImageReader, true);
+            replaced_tx.send(discard as usize).unwrap();
+        });
+
+        assert!(
+            replaced_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "replace_reader must wait while panvk_polling > 0"
+        );
+
+        // Once the fence signals, poller detects the reader was replaced and replace_reader unblocks.
+        release_poll_tx.send(()).unwrap();
+        assert_eq!(poller.join().unwrap(), PanvkPollOutcome::ReaderRetired);
+        assert_eq!(replaced_rx.recv_timeout(Duration::from_secs(2)).unwrap(), old_addr);
+        replacer.join().unwrap();
+
+        let s = lock.lock().unwrap();
+        assert_eq!(s.reader, new_addr as *mut AImageReader);
+        assert_eq!(s.presented, 1);
+        assert_eq!(s.panvk_polling, 0);
     }
 }

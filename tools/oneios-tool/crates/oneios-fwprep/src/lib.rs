@@ -18,11 +18,13 @@ pub mod identity;
 pub mod image;
 pub mod install;
 pub mod launchd;
+pub mod locale;
 pub mod localfd;
 pub mod localipsw;
 pub mod macos;
 pub mod registry;
 pub mod registry_migrate;
+pub mod wifi;
 
 pub use util::{Error, Result};
 
@@ -36,8 +38,10 @@ usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
        fwprep camera ROOT PROVIDER CAPABILITIES.json
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [DEVICETREE]
-       fwprep data -root DIR -ikernel PATH [-lockscreen]
-       fwprep job -root DIR";
+       fwprep data -root DIR -ikernel PATH [-lockscreen] [-island-fill yes|no|keep]
+       fwprep job -root DIR [-island-fill yes|no]
+       fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no|auto]
+       fwprep wifi -root DIR [-remove]";
 
 /// Dispatch a `fwprep` subcommand (`args` corresponds to `os.Args[1..]`).
 pub fn dispatch(args: &[String]) -> Result<()> {
@@ -54,6 +58,8 @@ pub fn dispatch(args: &[String]) -> Result<()> {
         "data" => data::data_cmd(rest),
         "decrypt" => image::decrypt_cmd(rest),
         "job" => launchd::job_cmd(rest),
+        "locale" => locale::locale_cmd(rest),
+        "wifi" => wifi::wifi_cmd(rest),
         _ => Err(Error::Usage),
     }
 }
@@ -98,7 +104,7 @@ mod tests {
         assert_eq!(run(&[]), 2);
         assert_eq!(run(&svec(&["unknown"])), 2);
 
-        for cmd in ["install", "ls", "extract", "cache", "registry", "data", "decrypt", "job"] {
+        for cmd in ["install", "ls", "extract", "cache", "registry", "data", "decrypt", "job", "locale", "wifi"] {
             assert!(matches!(dispatch(&svec(&[cmd])), Err(Error::Usage)), "expected Error::Usage for bare `{cmd}`");
         }
         assert!(matches!(dispatch(&svec(&["camera"])), Err(Error::Msg(_))));

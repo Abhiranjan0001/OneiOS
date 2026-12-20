@@ -2819,6 +2819,7 @@ given; `display=shm` is refused).
 | `ikernel-ppi` | `505` | the panel density iOS is told |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
 | `ikernel-log` | empty | ikernel's own `--log` mask |
+| `ikernel-features` | empty | Changes taken over from iDroid: `name` turns one on, `-name` off, separated by commas. See "iDroid features" below |
 
 ikernel's command line: `ikernel --root R --scratch S --panel-port P --panel WxH@PPI --refresh HZ --battery-socket
 S/battery.sock --torch-socket S/torch.sock [--gpu @oneios-ikernel-gpu] [--log M] /sbin/launchd`; no RAM size, CPU set
@@ -2929,6 +2930,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   gravity with iDroid's 60-degree hysteresis, whenever iOS asks for it (backboardd does at boot), even with
   DeviceMotion off. From portrait or landscape, entering face-up or face-down requires two consecutive matching
   motion frames. First delivery, lift from flat and in-plane rotation remain immediate. DeviceMotion (`IDDM`) from a Mahony fusion of the accelerometer and gyroscope, at its interval.
+  The compass's motion (`IDCM`, sensor 7 in `IDSR`) is a north-referenced fusion with the magnetometer and the hub's own
+  calibration of it (`mag_cal`); without a calibration nothing is sent. Proof lines: `sensors: magnetometer calibration
+  status N of 3` and `sensors: iOS asks CompassMotion every N us`.
 - Battery and torch (`devices.rs`, `unixlink.rs`): ikernel makes `battery.sock` and `torch.sock` in its scratch folder
   with no line. xnuhost watches the folder with inotify from before ikernel starts; when a socket appears it takes a
   shared `flock` on `PATH.lock` (the listener holds it exclusive from its bind to its `listen()`), then connects: no
@@ -3333,11 +3337,33 @@ submission. An explicit setting takes precedence over the inherited
 `IKERNEL_SWAP_PACING` value. The [native runtime](native-runtime.md)
 describes the timeout and counters.
 
-With pacing enabled on that path, xnuhost also sets
-`IKERNEL_QUEUE_DISPLAY=1` in the GPU host unless inherited. Set
-`IKERNEL_QUEUE_DISPLAY=0` in the supervisor environment to keep pacing
-and wait for GPU completion before every window read. Without an
-environment override, `ikernel-swap-pacing=0` disables both changes.
+On every phone xnuhost sets `IKERNEL_QUEUE_DISPLAY=1` in the GPU host
+unless inherited, so the window's copy is queued behind the frame's
+submitted writers. `ikernel-features=-queued-present` sets it to `0`:
+the window read then waits for the GPU to finish, and iKernel waits
+for the render's event before it presents. Before the December 19
+iDroid update only the S24 Ultra with pacing had this.
+
+### iDroid features
+
+`ikernel-features=LIST` (xnuhost.conf) turns changes taken over from iDroid off (`-name`) or on (`name`), separated by
+commas; the last word on a name counts. All are on, on every phone, unless the table says otherwise. For the changes
+of the December 19 iDroid update that is the owner's decision, in place of the rule that a Galaxy S24 Ultra default
+waits for an A/B boot: none of them was booted on a phone yet. xnuhost passes the list to ikernel in
+`IKERNEL_FEATURES`.
+
+| Name | What it does | iDroid |
+|---|---|---|
+| `port-limit` | A Mach send to a port with 1024 queued messages waits, or times out, instead of growing the queue | #3310 |
+| `fault-handlers` | A program's own signal handler gets its faults; without it a fault always ends the process | #3662 |
+| `queued-present` | A swap goes to the GPU with its render's event, and the window's copy runs behind the render on the GPU's queue. Without it iKernel waits for the event, then the GPU host for the writers to finish | #3422 |
+| `qos-policy` | A thread's nice follows the QoS it sets on itself, the override its work item carries, and the background, realtime and fixed-priority policies set on it, inside the program's tier (`nice -8` at best). Without it only a QoS set on itself counts | #3177 |
+| `compass-motion` | iOS finds the two compass motion services its maps and Compass app take a heading from. iKernel adds them to the registry it loads, so no new image is needed. Without it only the raw magnetometer is there | #3721 |
+| `soft-pacga` | On a phone whose cores have no PACGA, or disagree on it (two children ask every core before the first program), the shared cache's 732 PACGA become branches to stubs that compute the code with a key of iKernel's. Nothing changes on other phones. Without it a missing PACGA is answered trap by trap, and disagreeing cores are left to the processor | #3441, #3768 |
+| `home-cores` | From a touch until the compositor begins its next frame, 80 ms at most, the main thread of SpringBoard runs on the faster of the cores it may use. It stays inside the cpuset and the frequency limits of the moment, and gets its own cores back after. Nothing changes on a phone whose clusters are equally fast | #3668 |
+| `tsd-reads` | The shared cache's reads of the thread pointer take it from iKernel's own thread record through a stub, not from x18, which some callers use as a scratch register. Which instructions are reads is in `idroid-tsd-ADDRESS` beside the cache, written by `oneios-fwprep` when it prepares the cache; a root installed before has no index, and there libSystem and the Objective-C runtime are searched instead | #3605 |
+| `export-remap` | Memory that `mach_vm_remap` gives a second address moves into a file that a memory entry can name later. Without it such memory stays in a memory file of the process, and an entry made of it separates the two addresses | #2977 |
+| `frame-hint` | Performance hint sessions for the GPU host's and iOS's frame threads (compositor render/swap threads, SpringBoard and app main threads) against three quarters of the refresh period, via Android's `performance_hint` service or directly through the vendor's `IPower/default` HAL when `system_server` is stopped. Sessions close on `SIGHUP` when return to One UI starts and on `SIGTERM`. Without it `xnuhost` passes `--no-frame-hint` to `ikernel-gpuhost` and iKernel sends no `FRAME_THREAD` | #3081, #3623 |
 
 During continuous contact with a confirmed interactive GPU floor, the
 native KGSL watchdog skips redundant `touch_wake` writes when both input

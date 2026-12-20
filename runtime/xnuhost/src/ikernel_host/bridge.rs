@@ -238,9 +238,19 @@ impl Bridge {
         let kgsl: Arc<Mutex<Option<Arc<KgslBoost>>>> = Arc::new(Mutex::new(None));
         let kg = kgsl.clone();
         let control_power = control.clone();
+        let environment_rate: Arc<Mutex<Option<Arc<Environment>>>> = Arc::new(Mutex::new(None));
+        let env_r = environment_rate.clone();
         let panel = Panel::new(
             cpus,
-            Box::new(move |s, us| Sensors::on_rate(&r, s, us)),
+            Box::new(move |s, us| {
+                if s == wire::Sensor::AmbientLight {
+                    if let Some(env) = env_r.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        env.on_als_rate(us);
+                    }
+                } else {
+                    Sensors::on_rate(&r, s, us);
+                }
+            }),
             Box::new(move |on, hz| {
                 let mode = super::panel::classify_power(on, hz);
                 if let Some(c) = &control_power {
@@ -281,6 +291,7 @@ impl Bridge {
             }),
         );
         let environment = Arc::new(Environment::new(panel.clone()));
+        *environment_rate.lock().unwrap_or_else(|e| e.into_inner()) = Some(environment.clone());
         Arc::new(Bridge {
             panel,
             paths,
@@ -1305,6 +1316,45 @@ mod tests {
         assert_eq!(environmental_sensor_mask(|kind| kind == SensorKind::Accel), 0);
         assert_eq!(environmental_sensor_mask(|kind| kind == SensorKind::Proximity), 0b010);
         assert_eq!(environmental_sensor_mask(|kind| kind != SensorKind::Proximity), 0b101);
+    }
+
+    #[test]
+    fn bridge_routes_ambient_light_idsr_to_environment_without_waking_motion_rates() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bridge = Bridge::new(2, Paths::default());
+        bridge.environment.publish(super::super::thermal_link::EnvironmentalSample::light_daylight(150_000));
+        bridge.panel.connect(addr);
+        let (mut server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+        let mut opt_in = [0u8; 20];
+        server.read_exact(&mut opt_in).unwrap();
+        assert_eq!(wire::ClientMsg::decode(&opt_in), Ok(Some((wire::ClientMsg::ColorOptIn(true), 20))));
+
+        // Server asks for AmbientLight (sensor 6): bridge must keep the link up, replay CIE XYZ,
+        // and leave motion `Rates::any()` false.
+        server
+            .write_all(
+                &wire::PanelMsg::SensorRate { sensor: wire::Sensor::AmbientLight, interval_us: 100_000 }.encode(),
+            )
+            .unwrap();
+        let mut frame = [0u8; 40];
+        server.read_exact(&mut frame).unwrap();
+        assert!(matches!(wire::ClientMsg::decode(&frame[..20]), Ok(Some((wire::ClientMsg::Time(_), 20)))));
+        let expected_xyz =
+            super::super::color_transform::lux_kelvin_to_xyz(150.0, super::super::color_transform::DAYLIGHT_K);
+        assert_eq!(
+            wire::ClientMsg::decode(&frame[20..]),
+            Ok(Some((
+                wire::ClientMsg::Sensor { sensor: super::super::thermal_link::SENSOR_ALS, xyz: expected_xyz },
+                20
+            )))
+        );
+        assert!(!bridge.rates.any(), "ALS rate must not mark motion rates active");
+
+        bridge.panel.close();
+        drop(server);
     }
 
     #[test]

@@ -13,11 +13,26 @@ use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write
 
 mod store_events;
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v28\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v27\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v29\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v28\n";
+const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v29-noapp\n";
+
+// Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
+// private/preboot/Cryptexes/App, /System/Cryptexes/App dangles: launchd spawns
+// xpcproxy, xpcproxy exits 78 (EX_CONFIG), and launchd leaves the MachService
+// port open on an EVFILT_VNODE watcher that never fires, hanging XPC clients
+// such as TikTok's ASAuthorizationController indefinitely. Omit these jobs while
+// the App cryptex is absent and restore them from launchd.plist.orig once installed.
+const APP_CRYPTEX_PREFIX: &str = "/System/Cryptexes/App/";
+const APP_CRYPTEX_SENTINEL: &str = "private/preboot/Cryptexes/App/usr/libexec/AuthenticationServicesAgent";
+
 const DUETEXPERTD: &str = "com.apple.duetexpertd";
 const MOBILEASSETD: &str = "com.apple.mobileassetd";
 const WIFIP2PD: &str = "com.apple.wifip2pd";
+// Settings > Emergency SOS asks healthd for Medical ID emergency contacts. Without it
+// the request fails, SOS hands Settings no list where an iPhone gets an empty one, and
+// Settings rebuilds the page forever on the main thread (iDroid #2229, #3549).
+const HEALTHD: &str = "com.apple.healthd";
 // AirPlaySender's CoreUtils pairing client uses com.apple.PairingManager.
 const RAPPORTD: &str = "com.apple.rapportd";
 // 24B156 clients retry these missing Mach lookups continuously. Keep just
@@ -121,7 +136,7 @@ const STOREFRONT: &[&str] = &[
 ];
 
 fn native_on_demand_services() -> Vec<&'static str> {
-    [DUETEXPERTD, MOBILEASSETD, WIFIP2PD, PASSD, FINANCED]
+    [DUETEXPERTD, MOBILEASSETD, WIFIP2PD, HEALTHD, PASSD, FINANCED]
         .into_iter()
         .chain(RESTORE_ONCE.iter().copied())
         .chain(STOREFRONT.iter().copied())
@@ -249,13 +264,12 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.gamepolicyd",
     "com.apple.seserviced",
     "com.apple.frauddefensed",
-    // Routine / Find My / Maps Push / Health.
+    // Routine / Find My / Maps Push.
     "com.apple.routined",
     "com.apple.Maps.mapspushd",
     "com.apple.findmy.findmylocated",
     "com.apple.icloud.findmydeviced",
     "com.apple.icloud.searchpartyd",
-    "com.apple.healthd",
     // Screen Time / Family Controls / MDM / Device Configuration.
     "com.apple.UsageTrackingAgent",
     "com.apple.deviceconfigurationd",
@@ -300,6 +314,8 @@ pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
     MOBILEASSETD,
     // Native AirDrop needs the stock AWDL client. The radio capability is decided by the runtime.
     WIFIP2PD,
+    // Settings > Emergency SOS asks healthd for Medical ID emergency contacts on demand (iDroid #3549).
+    HEALTHD,
     // PassbookWidgetsExtension-iPhone uses PKPassLibrary, PKAccountService and FinanceKitUI's
     // WalletCardsBalanceWidget. Keep their stock Mach services available on demand.
     PASSD,
@@ -384,6 +400,26 @@ const WATCH_DISABLED_LABELS: &[&str] =
 
 pub(crate) const LAUNCHD_DISABLED_APP_EXTENSIONS: &[&str] = &[];
 
+fn has_app_cryptex(root: &Path) -> bool {
+    fs::metadata(root.join(APP_CRYPTEX_SENTINEL)).is_ok()
+}
+
+pub(crate) fn launchd_prune_stamp(root: &Path) -> &'static [u8] {
+    if !is_watch(root) && !has_app_cryptex(root) {
+        LAUNCHD_PRUNE_NOAPP_VERSION
+    } else {
+        LAUNCHD_PRUNE_VERSION
+    }
+}
+
+fn job_program(job: &Dictionary) -> &str {
+    job.get("Program")
+        .and_then(Value::as_string)
+        .filter(|p| !p.is_empty())
+        .or_else(|| job.get("ProgramArguments")?.as_array()?.first()?.as_string())
+        .unwrap_or("")
+}
+
 pub fn prune_launchd_cache(root: &Path) -> Result<()> {
     let xpc_dir = root.join("System/Library/xpc");
     let cache_path = xpc_dir.join("launchd.plist");
@@ -392,15 +428,21 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
     if fs::metadata(&cache_path).is_err_and(|err| err.kind() == ErrorKind::NotFound) {
         return Ok(());
     }
+    let watch = is_watch(root);
+    let app_cryptex = watch || has_app_cryptex(root);
+    let want_stamp = launchd_prune_stamp(root);
     match fs::metadata(&orig_path) {
         Ok(_) => {
             if let Ok(stamp) = read_file(&stamp_path) {
-                if stamp == LAUNCHD_PRUNE_VERSION {
+                if stamp == want_stamp {
                     return Ok(());
                 }
                 if matches!(
                     stamp.as_slice(),
-                    LAUNCHD_PREVIOUS_VERSION
+                    LAUNCHD_PRUNE_VERSION
+                        | LAUNCHD_PRUNE_NOAPP_VERSION
+                        | LAUNCHD_PREVIOUS_VERSION
+                        | b"p1-2-v27\n"
                         | b"p1-2-v26\n"
                         | b"p1-2-v25\n"
                         | b"p1-2-v24\n"
@@ -415,11 +457,12 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                         | b"p1-2-v15\n"
                         | b"p1-2-v14\n"
                 ) {
-                    // Restore missing stock services without rebuilding locally customized caches.
-                    if !is_watch(root) {
+                    // Restore missing stock services (and sync App cryptex jobs) without
+                    // rebuilding locally customized caches.
+                    if !watch {
                         restore_pruned_jobs(root, false)?;
                     }
-                    return write_file_atomic(stamp_path, LAUNCHD_PRUNE_VERSION);
+                    return write_file_atomic(stamp_path, want_stamp);
                 }
             }
         }
@@ -437,15 +480,14 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
 
     let raw = read_file(&orig_path).map_err(|err| err.wrap("read launchd.plist.orig"))?;
     let mut doc = parse_launchd_doc(&raw)?;
-    let watch = is_watch(root);
-    prune_launchd_doc_for(&mut doc, watch);
+    prune_launchd_doc_with(&mut doc, watch, app_cryptex);
     if !watch {
         if let Some(daemons) = doc.get_mut("LaunchDaemons").and_then(Value::as_dictionary_mut) {
             own_jobs(root, daemons);
         }
     }
     write_launchd_doc(&cache_path, doc)?;
-    write_file_atomic(stamp_path, LAUNCHD_PRUNE_VERSION)
+    write_file_atomic(stamp_path, want_stamp)
 }
 
 pub fn product_name(root: &Path) -> String {
@@ -541,10 +583,27 @@ pub fn restore_pruned_jobs(root: &Path, native_cellular: bool) -> Result<()> {
             .and_then(Value::into_dictionary)
             .ok_or_else(|| errorf!("launchd.plist.orig has no LaunchDaemons"))?;
         let mut changed = adapt_space_attribution(jobs);
+        let app_cryptex = has_app_cryptex(root);
+        if !app_cryptex {
+            let before_len = jobs.len();
+            jobs.retain(|_, val| {
+                let Some(spec) = val.as_dictionary() else { return true };
+                let label = spec.get("Label").and_then(Value::as_string).unwrap_or_default();
+                if LAUNCHD_CORE_KEEP_LABELS.contains(&label) || LAUNCHD_EAGER_LABELS.contains(&label) {
+                    return true;
+                }
+                !job_program(spec).starts_with(APP_CRYPTEX_PREFIX)
+            });
+            changed |= jobs.len() != before_len;
+        }
         let mut overrides = Vec::new();
         for (key, mut job) in stock_jobs {
             let Some(spec) = job.as_dictionary_mut() else { continue };
             let Some(label) = spec.get("Label").and_then(Value::as_string) else { continue };
+            let is_app_cryptex_job = job_program(spec).starts_with(APP_CRYPTEX_PREFIX);
+            if !app_cryptex && is_app_cryptex_job {
+                continue;
+            }
             if label == FAIRPLAYD {
                 if let Some(existing) = jobs.get(&key).and_then(Value::as_dictionary) {
                     if generated_h2_job(existing, spec) && !explicit_h2_enable(root)? {
@@ -567,6 +626,7 @@ pub fn restore_pruned_jobs(root: &Path, native_cellular: bool) -> Result<()> {
             if on_demand.contains(&label)
                 || store_events::has_rules(label)
                 || (native_cellular && label == CALLSERVICESD)
+                || (app_cryptex && is_app_cryptex_job && !LAUNCHD_DISABLED_LABELS.contains(&label))
             {
                 make_on_demand(spec, false);
             } else if !native_cellular || !CELLULAR_DISABLED_LABELS.contains(&label) {
@@ -652,10 +712,14 @@ fn adapt_space_attribution(jobs: &mut Dictionary) -> bool {
 }
 
 pub fn prune_launchd_doc(doc: &mut Dictionary) {
-    prune_launchd_doc_for(doc, false);
+    prune_launchd_doc_with(doc, false, true);
 }
 
 pub fn prune_launchd_doc_for(doc: &mut Dictionary, watch: bool) {
+    prune_launchd_doc_with(doc, watch, true);
+}
+
+pub fn prune_launchd_doc_with(doc: &mut Dictionary, watch: bool, app_cryptex: bool) {
     if let Some(daemons) = doc.get_mut("LaunchDaemons").and_then(Value::as_dictionary_mut) {
         let disabled: HashSet<_> = disabled_labels(watch).into_iter().collect();
         let mut remove = Vec::new();
@@ -667,7 +731,10 @@ pub fn prune_launchd_doc_for(doc: &mut Dictionary, watch: bool) {
             {
                 continue;
             }
-            if disabled.contains(label) || (!watch && stock_h2_job(job)) {
+            if disabled.contains(label)
+                || (!watch && stock_h2_job(job))
+                || (!watch && !app_cryptex && job_program(job).starts_with(APP_CRYPTEX_PREFIX))
+            {
                 remove.push(key.clone());
                 continue;
             }
@@ -816,9 +883,14 @@ fn own_jobs(root: &Path, daemons: &mut Dictionary) -> bool {
 pub fn job_cmd(args: &[String]) -> Result<()> {
     let mut flags = FlagSet::new("job");
     flags.string("root", "", "the root");
+    flags.string("island-fill", "", "yes or no: draw the idle Dynamic Island pill in SpringBoard; empty: leave it");
     flags.parse(args)?;
     let root = flags.get_str("root");
+    let island_fill = flags.get_str("island-fill");
     if root.is_empty() || flags.narg() != 0 {
+        return Err(Error::Usage);
+    }
+    if !matches!(island_fill.as_str(), "" | "yes" | "no") {
         return Err(Error::Usage);
     }
     let root = Path::new(&root);
@@ -828,9 +900,23 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
         crate::macos::refresh_mac_launchd(root)?;
         return crate::cache::refresh_mac_cache_patches(root);
     }
-    crate::data::disable_daemons(&root.join("private/var/db/com.apple.xpc.launchd"), is_watch(root))?;
+    let watch = is_watch(root);
+    if !watch && !island_fill.is_empty() {
+        if let Err(err) = crate::data::sync_springboard_island_fill(root, island_fill == "yes") {
+            eprintln!("fwprep: cannot set Dynamic Island fill: {err}");
+        }
+    }
+    crate::data::disable_daemons(&root.join("private/var/db/com.apple.xpc.launchd"), watch)?;
     prune_launchd_cache(root)?;
     crate::cache::refresh_watch_cache_patches(root)?;
+    if !watch {
+        if let Err(err) = crate::data::seed_managed_global_prefs(root, false) {
+            eprintln!("fwprep: cannot set managed global preferences: {err}");
+        }
+        if let Err(err) = crate::wifi::sync_wifi_service(root, true) {
+            eprintln!("fwprep: cannot refresh Wi-Fi service: {err}");
+        }
+    }
     ensure_own_jobs(root)
 }
 
@@ -1411,7 +1497,7 @@ mod tests {
                 sync_ikernel_daemons(root, false).unwrap();
             } else {
                 job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
-                assert_eq!(fs::read(stamp).unwrap(), LAUNCHD_PRUNE_VERSION);
+                assert_eq!(fs::read(stamp).unwrap(), launchd_prune_stamp(root));
             }
             let doc = parse_launchd_doc(&fs::read(cache).unwrap()).unwrap();
             let jobs = doc["LaunchDaemons"].as_dictionary().unwrap();
@@ -1671,7 +1757,7 @@ mod tests {
         let disabled_dict = disabled.as_dictionary().unwrap();
         assert!(!disabled_dict.contains_key("com.apple.chronod"));
         assert!(!disabled_dict.contains_key("com.apple.photoanalysisd"));
-        assert_eq!(fs::read(xpc.join(".launchd.pruned")).unwrap(), LAUNCHD_PRUNE_VERSION);
+        assert_eq!(fs::read(xpc.join(".launchd.pruned")).unwrap(), launchd_prune_stamp(root));
     }
 
     #[test]
@@ -1992,5 +2078,203 @@ mod tests {
         write_file(&cache_path, sentinel, 0o644).unwrap();
         job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
         assert_eq!(fs::read(&cache_path).unwrap(), sentinel);
+    }
+
+    #[test]
+    fn healthd_starts_on_demand_and_migrates_existing_roots() {
+        assert!(!LAUNCHD_DISABLED_LABELS.contains(&HEALTHD));
+        assert!(LAUNCHD_REENABLED_LABELS.contains(&HEALTHD));
+        const KEY: &str = "/System/Library/LaunchDaemons/com.apple.healthd.plist";
+        let mut doc = dict([(
+            "LaunchDaemons",
+            dict([(
+                KEY,
+                dict([
+                    ("Label", s(HEALTHD)),
+                    ("RunAtLoad", b(true)),
+                    ("KeepAlive", b(true)),
+                    ("LaunchEvents", dict([("com.apple.notifyd.matching", dict([]))])),
+                    ("MachServices", dict([("com.apple.healthd.server", b(true))])),
+                ]),
+            )]),
+        )])
+        .into_dictionary()
+        .unwrap();
+        prune_launchd_doc(&mut doc);
+        let job = doc["LaunchDaemons"].as_dictionary().unwrap().get(KEY).and_then(Value::as_dictionary).unwrap();
+        assert!(job.contains_key("MachServices"));
+        for eager in ["RunAtLoad", "KeepAlive", "LaunchEvents"] {
+            assert!(!job.contains_key(eager), "healthd kept {eager}");
+        }
+
+        // Existing root that had healthd in disabled.plist loses it and restores the job on demand.
+        let dir = TempDir::new();
+        let root = dir.path();
+        let xpc = root.join("System/Library/xpc");
+        let db = root.join("private/var/db/com.apple.xpc.launchd");
+        fs::create_dir_all(&xpc).unwrap();
+        fs::create_dir_all(&db).unwrap();
+        write_plist(
+            xpc.join("launchd.plist.orig"),
+            &dict([(
+                "LaunchDaemons",
+                dict([(
+                    KEY,
+                    dict([
+                        ("Label", s(HEALTHD)),
+                        ("RunAtLoad", b(true)),
+                        ("KeepAlive", b(true)),
+                        ("LaunchEvents", dict([("com.apple.notifyd.matching", dict([]))])),
+                        ("MachServices", dict([("com.apple.healthd.server", b(true))])),
+                    ]),
+                )]),
+            )]),
+        )
+        .unwrap();
+        write_plist(xpc.join("launchd.plist"), &dict([("LaunchDaemons", dict([]))])).unwrap();
+        fs::write(xpc.join(".launchd.pruned"), b"p1-2-v28\n").unwrap();
+        write_plist(db.join("disabled.plist"), &dict([(HEALTHD, b(true))])).unwrap();
+
+        job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+        let off = unmarshal(&fs::read(db.join("disabled.plist")).unwrap()).unwrap().into_dictionary().unwrap();
+        assert!(!off.contains_key(HEALTHD), "healthd stayed in disabled.plist");
+        let jobs = parse_launchd_doc(&fs::read(xpc.join("launchd.plist")).unwrap()).unwrap();
+        let restored = jobs["LaunchDaemons"].as_dictionary().unwrap().get(KEY).and_then(Value::as_dictionary).unwrap();
+        assert!(restored.contains_key("MachServices"));
+        for eager in ["RunAtLoad", "KeepAlive", "LaunchEvents"] {
+            assert!(!restored.contains_key(eager));
+        }
+    }
+
+    #[test]
+    fn app_cryptex_jobs_pruned_when_absent_and_restored_when_present() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let xpc = root.join("System/Library/xpc");
+        fs::create_dir_all(&xpc).unwrap();
+        const AUTH_KEY: &str =
+            "/System/Library/LaunchDaemons/com.apple.AuthenticationServicesCore.AuthenticationServicesAgent.plist";
+        const PUSH_KEY: &str = "/System/Library/LaunchDaemons/com.apple.webkit.webpushd.plist";
+        const NORMAL_KEY: &str = "/System/Library/LaunchDaemons/com.apple.duetexpertd.plist";
+        let orig_doc = dict([(
+            "LaunchDaemons",
+            dict([
+                (
+                    AUTH_KEY,
+                    dict([
+                        ("Label", s("com.apple.AuthenticationServicesCore.AuthenticationServicesAgent")),
+                        ("Program", s("/System/Cryptexes/App/usr/libexec/AuthenticationServicesAgent")),
+                        ("RunAtLoad", b(true)),
+                        ("KeepAlive", b(true)),
+                        (
+                            "MachServices",
+                            dict([("com.apple.AuthenticationServicesCore.AuthenticationServicesAgent", b(true))]),
+                        ),
+                    ]),
+                ),
+                (
+                    PUSH_KEY,
+                    dict([
+                        ("Label", s("com.apple.webkit.webpushd")),
+                        ("ProgramArguments", strs(&["/System/Cryptexes/App/usr/libexec/webpushd"])),
+                        ("LaunchEvents", dict([("com.apple.notifyd.matching", dict([]))])),
+                        ("MachServices", dict([("com.apple.webkit.webpushd.service", b(true))])),
+                    ]),
+                ),
+                (
+                    NORMAL_KEY,
+                    dict([
+                        ("Label", s("com.apple.duetexpertd")),
+                        ("Program", s("/usr/libexec/duetexpertd")),
+                        ("MachServices", dict([("com.apple.duetexpertd", b(true))])),
+                    ]),
+                ),
+            ]),
+        )]);
+        let cache_path = xpc.join("launchd.plist");
+        write_plist(&cache_path, &orig_doc).unwrap();
+
+        // Without private/preboot/Cryptexes/App, App-cryptex jobs are omitted.
+        prune_launchd_cache(root).unwrap();
+        let jobs = parse_launchd_doc(&fs::read(&cache_path).unwrap()).unwrap()["LaunchDaemons"]
+            .as_dictionary()
+            .unwrap()
+            .clone();
+        assert!(!jobs.contains_key(AUTH_KEY));
+        assert!(!jobs.contains_key(PUSH_KEY));
+        assert!(jobs.contains_key(NORMAL_KEY));
+        assert_eq!(fs::read(xpc.join(".launchd.pruned")).unwrap(), LAUNCHD_PRUNE_NOAPP_VERSION);
+
+        // Repeat boot while still absent is a no-op.
+        let before = fs::read(&cache_path).unwrap();
+        prune_launchd_cache(root).unwrap();
+        assert_eq!(fs::read(&cache_path).unwrap(), before);
+
+        // Installing the App cryptex changes the stamp and restores all App-cryptex jobs on demand.
+        let sentinel = root.join(APP_CRYPTEX_SENTINEL);
+        fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        fs::write(&sentinel, b"macho").unwrap();
+        prune_launchd_cache(root).unwrap();
+        let jobs = parse_launchd_doc(&fs::read(&cache_path).unwrap()).unwrap()["LaunchDaemons"]
+            .as_dictionary()
+            .unwrap()
+            .clone();
+        let auth_job = jobs.get(AUTH_KEY).and_then(Value::as_dictionary).unwrap();
+        assert_eq!(
+            auth_job
+                .get("MachServices")
+                .and_then(Value::as_dictionary)
+                .and_then(|m| m.get("com.apple.AuthenticationServicesCore.AuthenticationServicesAgent")),
+            Some(&b(true))
+        );
+        assert!(!auth_job.contains_key("RunAtLoad") && !auth_job.contains_key("KeepAlive"));
+        let push_job = jobs.get(PUSH_KEY).and_then(Value::as_dictionary).unwrap();
+        assert!(!push_job.contains_key("LaunchEvents"));
+        assert_eq!(fs::read(xpc.join(".launchd.pruned")).unwrap(), LAUNCHD_PRUNE_VERSION);
+
+        // Removing the App cryptex again prunes them cleanly.
+        fs::remove_dir_all(root.join("private/preboot/Cryptexes/App")).unwrap();
+        prune_launchd_cache(root).unwrap();
+        let jobs = parse_launchd_doc(&fs::read(&cache_path).unwrap()).unwrap()["LaunchDaemons"]
+            .as_dictionary()
+            .unwrap()
+            .clone();
+        assert!(!jobs.contains_key(AUTH_KEY));
+        assert!(!jobs.contains_key(PUSH_KEY));
+        assert_eq!(fs::read(xpc.join(".launchd.pruned")).unwrap(), LAUNCHD_PRUNE_NOAPP_VERSION);
+    }
+
+    #[test]
+    fn job_cmd_island_fill_and_managed_global_prefs() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let sb_path = root.join(crate::data::SPRINGBOARD_MANAGED_REL_PATH);
+        fs::create_dir_all(sb_path.parent().unwrap()).unwrap();
+        write_plist(&sb_path, &dict([("SBDontLockEver", b(true)), (crate::data::ISLAND_FILL_KEY, b(true))])).unwrap();
+
+        // Omitting -island-fill leaves the key untouched and seeds managed global prefs.
+        job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+        let doc = unmarshal(&fs::read(&sb_path).unwrap()).unwrap().into_dictionary().unwrap();
+        assert_eq!(doc.get("SBDontLockEver"), Some(&b(true)));
+        assert_eq!(doc.get(crate::data::ISLAND_FILL_KEY), Some(&b(true)));
+        let gp =
+            unmarshal(&fs::read(root.join("private/var/Managed Preferences/mobile/.GlobalPreferences.plist")).unwrap())
+                .unwrap()
+                .into_dictionary()
+                .unwrap();
+        assert_eq!(gp.get(crate::data::DEEP_FRAMEBUFFER_KEY), Some(&b(false)));
+        assert_eq!(gp.get(crate::data::ARKIT_PLANE_ML_KEY), Some(&b(false)));
+
+        // -island-fill no removes only the island key.
+        job_cmd(&["-root".into(), root.to_string_lossy().into_owned(), "-island-fill".into(), "no".into()]).unwrap();
+        let doc = unmarshal(&fs::read(&sb_path).unwrap()).unwrap().into_dictionary().unwrap();
+        assert_eq!(doc.get("SBDontLockEver"), Some(&b(true)));
+        assert!(!doc.contains_key(crate::data::ISLAND_FILL_KEY));
+
+        // -island-fill yes restores the island key without losing SBDontLockEver.
+        job_cmd(&["-root".into(), root.to_string_lossy().into_owned(), "-island-fill".into(), "yes".into()]).unwrap();
+        let doc = unmarshal(&fs::read(&sb_path).unwrap()).unwrap().into_dictionary().unwrap();
+        assert_eq!(doc.get("SBDontLockEver"), Some(&b(true)));
+        assert_eq!(doc.get(crate::data::ISLAND_FILL_KEY), Some(&b(true)));
     }
 }

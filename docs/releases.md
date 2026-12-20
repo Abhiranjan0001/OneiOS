@@ -184,6 +184,20 @@ The runtime packages the checksum-pinned hosted XNU builds for iOS 27.2.1 (24B15
 
 ## Unreleased native runtime
 
+- **iDroid 60710777.** The reference, guest sources and [native GPU build](port-handoff/gpu-patches.md)
+  move to [iDroid 60710777](https://github.com/tiann/iDroid/commit/60710777dd401b5d7846961d7ba6aebc6b7b0851).
+  The Rust iKernel, GPU host, `xnuhost`, guest DNS bridge, and `oneios-fwprep` take the full `ab9709aa..60710777`
+  sync (on by default on every phone, with `ikernel-features=-NAME` off switches for higher-risk changes):
+  `AF_MULTIPATH` for Siri, `exec` thread termination and target checks, fault handlers, Mach queue limits and
+  `MACH_SEND_TIMEOUT`, private copies of shared memory, `mach_vm_remap_new`, QoS/nice policies, task roles,
+  queued swap presents, vendor `IPower` frame hints with `SIGHUP`/`SIGTERM` teardown, PanVK unlocked acquire-fence
+  polling, 9-axis compass motion, software PACGA, SpringBoard touch-to-frame core boost, `x18`-free shared-cache
+  TSD reads, Night Shift and True Tone (IOMFB colour matrix over DRM CRTC `CTM` + CIE XYZ ambient light),
+  guest Wi-Fi switch hardening, `proc_info` TCP endpoints, dnsproxyd CNAME draining and unreachable IPv6 fast-fail,
+  system proxy mirroring, ticking Home Screen Clock icon, `healthd`/`deviceaccessd` on-demand, App cryptex
+  installation, and GPU parent PCI IDs. The speaker stays at 16-bit PCM.
+  [Port notes](port-handoff/idroid-225b97ce.md). Host-tested only.
+
 - **iDroid ab9709aa.** The reference, guest sources and [native GPU build](port-handoff/gpu-patches.md)
   move to [iDroid ab9709aa](https://github.com/tiann/iDroid/commit/ab9709aa20dbaf95ee869b212f636d0078855cc0).
   The Rust kernel takes eight upstream fixes: `kill` signal range, Darwin `RLIM_INFINITY`, NULL paths,

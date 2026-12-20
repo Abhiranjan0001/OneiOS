@@ -9,6 +9,7 @@
 
 use onebridges::battery::{self, Battery};
 use onebridges::hal::binderfs;
+use onebridges::hal::power::{PowerHal, MAX_THREADS, POWER_INSTANCE};
 use onebridges::haptics::{self, Haptic, Impact};
 use onebridges::hw::{hw_configure, Backend, HwSettings};
 use onebridges::log::Capture;
@@ -358,7 +359,115 @@ fn test_haptics(v: &Values, log: &Capture) {
     fallback(false);
 }
 
+/// What the fake power HAL's sessions were asked since the last look, once it is `lines` long (one-way calls land later).
+fn power_log(v: &Values, lines: usize) -> Vec<String> {
+    let mut all = Vec::new();
+    for _ in 0..100 {
+        all = fs::read_to_string(v.0.join("power.log")).unwrap_or_default().lines().map(str::to_owned).collect();
+        if all.len() >= lines {
+            break;
+        }
+        ms(20);
+    }
+    v.remove("power.log");
+    all
+}
+
+fn test_power(v: &Values) {
+    let me = std::process::id() as i32;
+    v.put("power", "version=5\n");
+    let mut fake = Some(Fake::start(&v.0));
+    let hal = PowerHal::open(None);
+    check!(hal.is_ok());
+    let Ok(hal) = hal else { return };
+    check!(hal.version() == 5 && hal.has_set_threads() && hal.preferred_rate_ns() == 16_000_000);
+    let s = hal.create_session(&[me], 6_250_000).unwrap();
+    check!(hal.update_target(&s, 12_500_000).is_ok() && hal.report(&s, &[(1000, 2000)]).is_ok());
+    check!(hal.set_threads(&s, &[me]).is_ok());
+    // What must never reach a HAL: too many, none, one twice, one that is not there.
+    let many: Vec<i32> = (1..=MAX_THREADS as i32 + 1).collect();
+    for bad in [&many[..], &[], &[me, me], &[i32::MAX]] {
+        check!(hal.set_threads(&s, bad).is_err() && hal.create_session(bad, 1).is_err());
+    }
+    hal.close(s);
+    let mut log = power_log(v, 6);
+    // A call that is waited for overtakes the one-way calls before it.
+    if let Some(at) = log.iter().position(|l| l.starts_with("0 threads")) {
+        let threads = log.remove(at);
+        log.insert(3, threads);
+    }
+    if log.len() != 6 {
+        println!("{log:?}");
+    }
+    check!(
+        log == [
+            format!("0 create {me} [{me}] 6250000"),
+            "0 target 12500000".into(),
+            "0 report [1000, 2000, 0, 2000, 0]".into(),
+            format!("0 threads [{me}]"),
+            "0 close".into(),
+            "0 released".into(),
+        ]
+    );
+    // A session's process that is killed: the driver drops its reference, and the HAL's object goes.
+    let mut holder = Command::new(std::env::current_exe().unwrap())
+        .env("ONEHAL_POWER_HOLD", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let _ = BufReader::new(holder.stdout.take().unwrap()).read_line(&mut line);
+    check!(line == "held\n" && power_log(v, 1).len() == 1);
+    let _ = holder.kill();
+    let _ = holder.wait();
+    check!(power_log(v, 1) == ["1 released"]);
+    // The HAL's process dies: every call after says so at once.
+    let s = hal.create_session(&[me], 6_250_000).unwrap();
+    drop(fake.take());
+    for _ in 0..100 {
+        if hal.is_dead() {
+            break;
+        }
+        ms(20);
+    }
+    check!(hal.is_dead() && hal.report(&s, &[(1, 2)]) == Err(-libc::EPIPE));
+    drop(hal);
+    power_log(v, 1);
+    // Version 3: no setThreads, and a report of two fields.
+    v.put("power", "version=3\n");
+    let fake = Fake::start(&v.0);
+    if let Ok(hal) = PowerHal::open(None) {
+        let s = hal.create_session(&[me], 1).unwrap();
+        check!(hal.set_threads(&s, &[me]) == Err(-libc::ENOSYS) && hal.report(&s, &[(5, 6), (7, 8)]).is_ok());
+        check!(power_log(v, 2) == [format!("0 create {me} [{me}] 1"), "0 report [5, 6] [7, 8]".into()]);
+        hal.close(s);
+    } else {
+        check!(false);
+    }
+    // No sessions: a HAL that says so, one too old, one that refuses, none.
+    let why = |v: &Values, text: &str| {
+        v.put("power", text);
+        PowerHal::open(None).err().unwrap_or_default()
+    };
+    check!(why(v, "rate=-1\n").contains("has no hint sessions (preferred rate -1)"));
+    check!(why(v, "version=1\n").contains("is version 1"));
+    v.put("power", "most=0\n");
+    check!(PowerHal::open(None).is_ok_and(|hal| hal.create_session(&[me], 1) == Err(-libc::EREMOTEIO)));
+    v.remove("power");
+    check!(PowerHal::open(None).is_err_and(|e| e.starts_with(POWER_INSTANCE) && e.contains("no service")));
+    v.remove("power.log");
+    drop(fake);
+}
+
 fn main() {
+    if std::env::var_os("ONEHAL_POWER_HOLD").is_some() {
+        let hal = PowerHal::open(None).unwrap();
+        let _session = hal.create_session(&[std::process::id() as i32], 1).unwrap();
+        println!("held");
+        loop {
+            std::thread::park();
+        }
+    }
     let device = match binderfs::enter("ONEIOS_BINDER", "binder") {
         binderfs::Entered::Device(path) => path,
         binderfs::Entered::Skipped(why) => {
@@ -375,6 +484,7 @@ fn main() {
     test_battery(&values, &log);
     test_thermal(&values, &log);
     test_haptics(&values, &log);
+    test_power(&values);
     let (checks, failures) = (CHECKS.load(Ordering::Relaxed), FAILURES.load(Ordering::Relaxed));
     if failures != 0 {
         for (level, line) in log.lines() {

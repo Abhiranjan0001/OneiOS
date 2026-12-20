@@ -80,19 +80,22 @@ pub fn claim_all_cpus() -> Vec<usize> {
 
 /// The GPU host's command line: Vulkan for iOS on `GPU_SOCKET`, its frames to xnuhost's scanout link at the panel's
 /// mode (runtime/ikernel-gpuhost/PROTOCOL.md), plus `--driver DIR` when a custom Vulkan driver (Mesa Turnip) is
-/// staged or configured.
+/// staged or configured. Frame hints are on by default on every phone; `ikernel-features=-frame-hint` passes
+/// `--no-frame-hint`.
 ///
 /// `panel` is the guest's display. With `turn` (90 or 270 degrees clockwise) the GPU host draws it turned into a window
 /// of the panel's own KMS mode, whose sides are the other way round.
-pub fn gpu_host_argv(path: &str, panel: Panel, turn: u32, driver: Option<&str>) -> Vec<String> {
+pub fn gpu_host_argv(path: &str, panel: Panel, turn: u32, driver: Option<&str>, frame_hint: bool) -> Vec<String> {
     let mut argv = vec![
         path.to_owned(),
         "--scanout".into(),
         SCANOUT_SOCKET.into(),
         "--mode".into(),
         format!("{}x{}", panel.width, panel.height),
-        "--no-frame-hint".into(),
     ];
+    if !frame_hint {
+        argv.push("--no-frame-hint".into());
+    }
     if turn != 0 {
         argv.push("--scanout-turn".into());
         argv.push(turn.to_string());
@@ -233,6 +236,24 @@ fn swap_pacing_env(env: &mut Vec<String>, settings: &Settings, s24_ultra: bool) 
     }
 }
 
+/// The GPU host's half of `queued-present`: the window's copy runs behind its writers on the GPU's queue instead of
+/// waiting for them to finish. An inherited value stays.
+fn queue_display_env(env: &mut Vec<String>, settings: &Settings) {
+    if !env.iter().any(|e| e.starts_with("IKERNEL_QUEUE_DISPLAY=")) {
+        let on = settings.feature_on("queued-present");
+        env.push(format!("IKERNEL_QUEUE_DISPLAY={}", u8::from(on)));
+    }
+}
+
+/// What ikernel took over from iDroid is on, on every phone; `ikernel-features=-NAME` is the way to switch one off.
+fn features_env(env: &mut Vec<String>, settings: &Settings) {
+    if settings.features.is_empty() {
+        env.retain(|e| !e.starts_with("IKERNEL_FEATURES="));
+    } else {
+        set_env_var(env, "IKERNEL_FEATURES", &settings.features);
+    }
+}
+
 /// Child environment for `ikernel` including `IDROID_RESOLV_CONF` and 120 FPS rollback switches from `Settings`.
 pub fn ikernel_env(
     base_env: &[String],
@@ -302,6 +323,7 @@ fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
         hz: config.sensors_hz,
         light_index: config.sensors_light.map(|index| index as usize),
         coalesce_motion: config.coalesce_motion(),
+        mag_cal: true,
         pressure: enabled("oneios-baro"),
         proximity: enabled("oneios-prox"),
         ..onebridges::sensors::Options::default()
@@ -566,6 +588,15 @@ fn gpu_running(pid: libc::pid_t, failed: bool) -> bool {
     false
 }
 
+/// Wires `Panel`'s Night Shift / True Tone colour-matrix callback onto the DRM/KMS CRTC `"CTM"` path.
+fn wire_panel_color(panel: &super::panel::Panel) {
+    wire_panel_color_with(panel, display::set_color_matrix);
+}
+
+fn wire_panel_color_with(panel: &super::panel::Panel, apply: impl Fn(Option<[f32; 9]>) + Send + Sync + 'static) {
+    panel.set_on_color(Some(Box::new(apply)));
+}
+
 fn run_children(
     config: &Config,
     policy: &Policy,
@@ -580,21 +611,20 @@ fn run_children(
     let s = &config.ikernel;
     let env = env();
     bridge.panel.set_scanout_owner(super::scanout_link::drm_kms_owner());
+    wire_panel_color(&bridge.panel);
     // 4. the GPU host first: ikernel connects to it at its first Vulkan call
     bridge.panel.set_scanout_active(false);
     let mut gpu_pid: Option<libc::pid_t> = None;
     if let Some(path) = s.gpu_host() {
         let gpu_driver = s.gpu_driver();
-        let argv = gpu_host_argv(path, panel, turn, gpu_driver);
+        let argv = gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"));
         let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
             std::path::Path::new(d).is_dir()
         });
         if bridge.is_s24_ultra() && gpu_driver.is_some() {
             gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
-            if s.swap_pacing && !gpu_env.iter().any(|e| e.starts_with("IKERNEL_QUEUE_DISPLAY=")) {
-                gpu_env.push("IKERNEL_QUEUE_DISPLAY=1".into());
-            }
         }
+        queue_display_env(&mut gpu_env, s);
         if bridge.is_s24_ultra()
             && gpu_driver.is_some()
             && s.scanout_ubwc
@@ -635,6 +665,7 @@ fn run_children(
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
     swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra());
+    features_env(&mut ik_env, s);
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
@@ -794,23 +825,35 @@ mod tests {
             assert_eq!(size(guest_panel(s24, *rotate)), (1440, 3120, 120, 0));
         }
         let (panel, turn) = guest_panel(fold, PanelRotate::R270);
-        let argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, turn, None).join(" ");
-        assert!(argv.contains("--mode 1812x2176 --no-frame-hint --scanout-turn 270 "), "{argv}");
+        let argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, turn, None, true).join(" ");
+        assert!(argv.contains("--mode 1812x2176 --scanout-turn 270 "), "{argv}");
     }
 
     #[test]
     fn gpu_host_command_line() {
         let panel = Panel { width: 1440, height: 3120, hz: 120 };
-        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None);
+        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None, true);
         assert_eq!(
             a.join(" "),
-            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint @oneios-ikernel-gpu"
+            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 @oneios-ikernel-gpu"
         );
-        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"));
+        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), true);
         assert_eq!(
             with_driver.join(" "),
+            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --driver /rt/lib @oneios-ikernel-gpu"
+        );
+        let no_hint = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), false);
+        assert_eq!(
+            no_hint.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint --driver /rt/lib @oneios-ikernel-gpu"
         );
+        // Feature switch wiring: frame-hint is on by default and disabled by -frame-hint.
+        let mut s = Settings::default();
+        assert!(s.feature_on("frame-hint"));
+        s.set("ikernel-features", "-frame-hint").unwrap();
+        assert!(!s.feature_on("frame-hint"));
+        s.set("ikernel-features", "-frame-hint,frame-hint").unwrap();
+        assert!(s.feature_on("frame-hint"));
     }
 
     #[test]
@@ -878,6 +921,33 @@ mod tests {
         let tu_entries: Vec<&str> =
             env_override.iter().filter(|e| e.starts_with("TU_DEBUG=")).map(String::as_str).collect();
         assert_eq!(tu_entries, vec!["TU_DEBUG=sysmem,nocb"]);
+    }
+
+    #[test]
+    fn only_the_user_switches_a_feature_off() {
+        let mut s = Settings::default();
+        let mut env = vec!["IKERNEL_FEATURES=stale".to_owned()];
+        features_env(&mut env, &s);
+        assert!(env.is_empty());
+        assert!(s.set("ikernel-features", "Bad Name").is_err());
+        s.set("ikernel-features", "-port-limit").unwrap();
+        features_env(&mut env, &s);
+        assert_eq!(env, ["IKERNEL_FEATURES=-port-limit"]);
+    }
+
+    #[test]
+    fn the_gpu_host_queues_presents_unless_the_feature_is_off() {
+        let mut s = Settings::default();
+        let ask = |s: &Settings, env: &[&str]| {
+            let mut env: Vec<String> = env.iter().map(|e| (*e).to_owned()).collect();
+            queue_display_env(&mut env, s);
+            env
+        };
+        assert_eq!(ask(&s, &[]), ["IKERNEL_QUEUE_DISPLAY=1"]);
+        assert_eq!(ask(&s, &["IKERNEL_QUEUE_DISPLAY=0"]), ["IKERNEL_QUEUE_DISPLAY=0"]);
+        s.set("ikernel-features", "queued-present,-queued-present,-port-limit").unwrap();
+        assert_eq!(ask(&s, &[]), ["IKERNEL_QUEUE_DISPLAY=0"]);
+        assert!(!s.feature_on("port-limit") && s.feature_on("export-remap"));
     }
 
     #[test]
@@ -975,5 +1045,71 @@ mod tests {
             cur.backend(onebridges::hw::Bridge::Haptics, onebridges::hw::Backend::Unset),
             onebridges::hw::Backend::Treble
         );
+    }
+
+    #[test]
+    fn wire_panel_color_handles_idcx_updates_and_disconnect_without_drm() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let panel = super::super::panel::Panel::new(1, Box::new(|_, _| {}), Box::new(|_, _| {}));
+        wire_panel_color_with(&panel, move |m| {
+            display::set_color_matrix(m);
+            let _ = tx.send(m);
+        });
+        panel.connect(addr);
+        let (mut server, _) = listener.accept().unwrap();
+
+        let mut opt_in = [0u8; 20];
+        server.read_exact(&mut opt_in).unwrap();
+        assert_eq!(
+            super::super::wire::ClientMsg::decode(&opt_in),
+            Ok(Some((super::super::wire::ClientMsg::ColorOptIn(true), 20)))
+        );
+
+        let warm = [1.0f32, 0.0, 0.0, 0.0, 0.85, 0.0, 0.0, 0.0, 0.55];
+        server.write_all(&super::super::wire::PanelMsg::ColorMatrix { seq: 1 }.encode()).unwrap();
+        server.write_all(&super::super::wire::encode_color_matrix(&warm)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(warm));
+
+        // Neutral calibration matrix resets colour matrix to None.
+        let cal = [0.998f32, 0.0, 0.0, 0.0, 0.999, 0.0, 0.0, 0.0, 0.997];
+        server.write_all(&super::super::wire::PanelMsg::ColorMatrix { seq: 2 }.encode()).unwrap();
+        server.write_all(&super::super::wire::encode_color_matrix(&cal)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), None);
+
+        // Re-enable warm matrix then close link -> disconnect resets colour matrix back to None cleanly.
+        server.write_all(&super::super::wire::PanelMsg::ColorMatrix { seq: 3 }.encode()).unwrap();
+        server.write_all(&super::super::wire::encode_color_matrix(&warm)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Some(warm));
+        drop(server);
+
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), None);
+        assert_eq!(panel.color_matrix(), None);
+
+        // Direct production wiring also accepts updates cleanly without DRM.
+        let (ptx, prx) = mpsc::channel();
+        let panel2 = super::super::panel::Panel::new(
+            1,
+            Box::new(|_, _| {}),
+            Box::new(move |on, hz| {
+                let _ = ptx.send((on, hz));
+            }),
+        );
+        wire_panel_color(&panel2);
+        panel2.connect(addr);
+        let (mut server2, _) = listener.accept().unwrap();
+        server2.read_exact(&mut opt_in).unwrap();
+        server2.write_all(&super::super::wire::PanelMsg::ColorMatrix { seq: 1 }.encode()).unwrap();
+        server2.write_all(&super::super::wire::encode_color_matrix(&warm)).unwrap();
+        server2.write_all(&super::super::wire::PanelMsg::Power { on: true, refresh_hz: 120 }.encode()).unwrap();
+        assert_eq!(prx.recv_timeout(Duration::from_secs(5)).unwrap(), (true, 120));
+        assert_eq!(panel2.color_matrix(), Some(warm));
+        drop(server2);
     }
 }

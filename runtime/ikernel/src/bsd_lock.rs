@@ -8,6 +8,7 @@
 
 use core::ffi::c_int;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::darwin as d;
 use crate::proc;
@@ -47,6 +48,16 @@ fn gp<T>(addr: u64) -> *mut T {
     addr as usize as *mut T
 }
 
+/// This process has asked for a record lock: from then on its own look at a file could drop one (exec_target.rs).
+static g_record_lock: AtomicBool = AtomicBool::new(false);
+
+pub fn took_record_lock() -> bool {
+    g_record_lock.load(Ordering::SeqCst)
+}
+pub fn note_record_lock() {
+    g_record_lock.store(true, Ordering::SeqCst);
+}
+
 /// The fcntl commands that lock: F_GETLK, F_SETLK, F_SETLKW, F_SETLKWTIMEOUT and their
 /// F_OFD_* variants. arg is the guest address of Darwin's struct flock (struct
 /// flocktimeout for the timed ones).
@@ -79,6 +90,9 @@ pub fn do_fcntl_lock(fd: c_int, cmd: c_int, arg: u64) -> Sys {
     lf.l_start = df.start;
     lf.l_len = df.len;
     lf.l_pid = 0;
+    if matches!(cmd, 8..=10) {
+        note_record_lock(); // (the F_OFD_* ones belong to the descriptor: no other close drops them)
+    }
     let mut lcmd = match cmd {
         7 => F_GETLK64,
         8 => F_SETLK64,

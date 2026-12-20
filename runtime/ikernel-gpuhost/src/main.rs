@@ -7,7 +7,7 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fmt::Write as _;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use gpuhost::display_out::DisplayOut;
 use gpuhost::host::{say, Host, HostConfig};
@@ -25,6 +25,18 @@ fn gpu_peer_job(peer: OwnedFd, serve: impl FnOnce(OwnedFd) + Send) -> impl FnOnc
 /// Before the host has started (its device made, `STARTED`), a SIGTERM ends it at once, as the signal's default action
 /// did; after it has started, SIGTERM quiesces `libreims_vgpu` so its pipeline cache is flushed before exiting.
 static STARTED: AtomicBool = AtomicBool::new(false);
+/// The live host, so the signal thread can close its Power HAL frame hint sessions on SIGHUP (return to One UI) and
+/// SIGTERM (clean shutdown).
+static LIVE_HOST: OnceLock<Weak<Host>> = OnceLock::new();
+/// Set if SIGHUP or SIGTERM arrived before `LIVE_HOST` was published, so `main` closes hints immediately.
+static HINTS_CLOSED: AtomicBool = AtomicBool::new(false);
+
+fn close_live_frame_hints() {
+    HINTS_CLOSED.store(true, Ordering::Release);
+    if let Some(host) = LIVE_HOST.get().and_then(Weak::upgrade) {
+        host.close_frame_hint();
+    }
+}
 
 // ---- SIGUSR2: every thread's frames (module + offset) -----------------------------------------------------------
 
@@ -210,6 +222,7 @@ fn exit_on_sigterm() {
         let mut blocked: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut blocked);
         libc::sigaddset(&mut blocked, libc::SIGTERM);
+        libc::sigaddset(&mut blocked, libc::SIGHUP);
         libc::sigaddset(&mut blocked, libc::SIGUSR1);
         libc::sigaddset(&mut blocked, libc::SIGUSR2);
         libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, std::ptr::null_mut());
@@ -217,17 +230,27 @@ fn exit_on_sigterm() {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, libc::SIGTERM);
-        let _ = std::thread::Builder::new().name("sigterm-wait".into()).spawn(move || {
+        libc::sigaddset(&mut set, libc::SIGHUP);
+        let _ = std::thread::Builder::new().name("sigterm-wait".into()).spawn(move || loop {
             let mut sig: c_int = 0;
-            while libc::sigwait(&set, &mut sig) != 0 || sig != libc::SIGTERM {}
-            if !STARTED.load(Ordering::Acquire) {
-                eprintln!("gpu-host: SIGTERM before the host started: exiting");
+            if libc::sigwait(&set, &mut sig) != 0 {
+                continue;
+            }
+            if sig == libc::SIGHUP {
+                close_live_frame_hints();
+                continue;
+            }
+            if sig == libc::SIGTERM {
+                close_live_frame_hints();
+                if !STARTED.load(Ordering::Acquire) {
+                    eprintln!("gpu-host: SIGTERM before the host started: exiting");
+                    libc::_exit(0);
+                }
+                eprintln!("gpu-host: SIGTERM: quiescing, then exiting");
+                let clean = rvg::loaded().and_then(|r| r.quiesce_for_exit).is_some_and(|f| f(2500));
+                eprintln!("gpu-host: quiesced ({})", if clean { "clean" } else { "not clean" });
                 libc::_exit(0);
             }
-            eprintln!("gpu-host: SIGTERM: quiescing, then exiting");
-            let clean = rvg::loaded().and_then(|r| r.quiesce_for_exit).is_some_and(|f| f(2500));
-            eprintln!("gpu-host: quiesced ({})", if clean { "clean" } else { "not clean" });
-            libc::_exit(0);
         });
     }
 }
@@ -512,7 +535,7 @@ fn print_usage() {
          \x20 --env NAME=VALUE       the environment variable, set before the library is loaded\n\
          \x20 --no-batch             the bundle's creates and destroys one a call, not held and sent together\n\
          \x20 --no-frame-hint        no performance hint session of this process's threads, which each frame's\n\
-         \x20                        time from its swap to the window's picture is reported to (frame_hint.hpp)\n\
+         \x20                        time from its swap to the window's picture is reported to (frame_hint.rs)\n\
          \x20 --driver DIR           Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n\
          \x20                        device's own, by libidroid_vulkan.so beside this program\n\
          \x20 --scanout SOCKET       the panel's pictures go to xnuhost as dma-bufs (PROTOCOL.md); SOCKET is a\n\
@@ -626,6 +649,10 @@ fn main() {
 
     let diagnostic_display = display.as_ref().map(Arc::downgrade);
     let host = Host::new(HostConfig { scanout_turn: cli.scanout_turn, ..cli.host }, say);
+    let _ = LIVE_HOST.set(Arc::downgrade(&host));
+    if HINTS_CLOSED.load(Ordering::Acquire) {
+        host.close_frame_hint();
+    }
     if !host.start(display, cli.surface_ram_mib << 20) {
         std::process::exit(1);
     }

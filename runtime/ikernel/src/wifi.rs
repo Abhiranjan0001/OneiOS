@@ -1172,17 +1172,37 @@ fn live_card_caps() -> [u8; 12] {
     caps
 }
 
-/// The radio's state: GET_STATE (cached for a burst of gets), or `fallback` (uplink.state) without the control.
-pub fn state(fallback: impl FnOnce() -> WifiState) -> WifiState {
-    {
+/// Masks the host's state while the guest has turned Wi-Fi off (`IOC_POWER` 0), hiding power,
+/// association, network identity, channel and signal while keeping `en0`'s IPv4/MAC/country intact
+/// (the host control owns interface addresses and posts its own link/address events).
+/// Turning Wi-Fi back on shows the host's latest state again, so a guest "on" never claims a radio
+/// that is off on the host.
+pub fn apply_guest_power(mut st: WifiState, guest_on: bool) -> WifiState {
+    if !guest_on {
+        st.powered = false;
+        st.link = LINK_OFF;
+        st.assoc_result = 0;
+        st.keyed = false;
+        st.ssid.clear();
+        st.bssid = [0; 6];
+        st.freq_mhz = 0;
+        st.rssi_dbm = 0;
+        st.tx_rate_mbps = 0;
+    }
+    st
+}
+
+fn state_inner(fresh: bool, fallback: impl FnOnce() -> WifiState) -> WifiState {
+    let guest_on = local_power();
+    if !fresh {
         let cached = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, st)) = cached.as_ref() {
             if at.elapsed() < STATE_FRESH {
-                return st.clone();
+                return apply_guest_power(st.clone(), guest_on);
             }
         }
     }
-    match call(CTL_OP_GET_STATE, &[]) {
+    let raw = match call(CTL_OP_GET_STATE, &[]) {
         Ok((0, b)) => match WifiState::decode(&b) {
             Some(st) => {
                 *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), st.clone()));
@@ -1191,7 +1211,17 @@ pub fn state(fallback: impl FnOnce() -> WifiState) -> WifiState {
             None => fallback(),
         },
         _ => fallback(),
-    }
+    };
+    apply_guest_power(raw, guest_on)
+}
+
+/// The radio's state: GET_STATE (cached for a burst of gets), or `fallback` (uplink.state) without the control.
+pub fn state(fallback: impl FnOnce() -> WifiState) -> WifiState {
+    state_inner(false, fallback)
+}
+
+fn state_fresh(fallback: impl FnOnce() -> WifiState) -> WifiState {
+    state_inner(true, fallback)
 }
 
 fn invalidate_state() {
@@ -1322,6 +1352,9 @@ pub fn get(ty: i32, st: &WifiState) -> Answer {
     match ty {
         IOC_CARD_CAPABILITIES => Answer::Out(live_card_caps().to_vec()),
         IOC_SCAN_RESULT => {
+            if !st.powered {
+                return Answer::Err(d::EIO_);
+            }
             // SAFETY: gettid has no precondition.
             let tid = unsafe { libc::gettid() };
             match next_scan_record(tid) {
@@ -1349,23 +1382,45 @@ pub fn get(ty: i32, st: &WifiState) -> Answer {
     }
 }
 
+/// Decodes `APPLE80211_IOC_POWER`: `{ version, count, power[4] }` when a payload is given, or
+/// `req_val != 0` only when the request has no payload at all. A truncated payload is refused with
+/// `EINVAL` so it cannot silently read `req_val` and toggle Wi-Fi.
+fn parse_power_state(data: &[u8], req_len: u32, has_payload: bool, req_val: i32) -> Result<bool, c_int> {
+    if !has_payload {
+        return Ok(req_val != 0);
+    }
+    if req_len < 12 || data.len() < 12 {
+        return Err(d::EINVAL_);
+    }
+    Ok(ne_u32_at(data, 8) != 0)
+}
+
 /// A set of `ty` with the request's data (`req_len` as the program gave it). Darwin errno on failure.
 pub fn set(ty: i32, data: &[u8], req_len: u32) -> Result<(), c_int> {
+    set_with_val(ty, data, req_len, !data.is_empty() || req_len != 0, 0)
+}
+
+fn set_with_val(ty: i32, data: &[u8], req_len: u32, has_payload: bool, req_val: i32) -> Result<(), c_int> {
     let rc = match ty {
         IOC_POWER => {
-            // { version, count, power[4] }
-            if data.len() < 12 {
-                return Err(d::EINVAL_);
-            }
-            let on = ne_u32_at(data, 8) != 0;
+            let on = parse_power_state(data, req_len, has_payload, req_val)?;
             if !FIRST_POWER_SAID.swap(true, Ordering::Relaxed) {
                 logf!("ikernel: wifi: first POWER request (on=%d)", c_int::from(on));
             }
-            LOCAL_POWER.store(on, Ordering::Relaxed);
             match call(CTL_OP_SET_POWER, &[u8::from(on)]) {
+                Ok((rc, _)) if rc < 0 => {
+                    invalidate_state();
+                    return Err(linux_rc_to_darwin(rc));
+                }
                 // Without the control the switch is kept here (en0's flags and POWER answer it), as before.
-                Err(_) => return Ok(()),
-                r => r,
+                Ok(_) | Err(_) => {
+                    LOCAL_POWER.store(on, Ordering::Relaxed);
+                    if !on {
+                        clear_scan_view();
+                    }
+                    invalidate_state();
+                    return Ok(());
+                }
             }
         }
         IOC_SCAN_REQ | IOC_SCAN_REQ_MULTIPLE => {
@@ -1433,14 +1488,27 @@ pub fn ioctl(set_req: bool, arg: u64, fallback: impl FnOnce() -> WifiState) -> S
         };
     }
     if set_req {
+        let has_payload = rq.req_data != 0 || rq.req_len != 0;
         let mut data = Vec::new();
-        if rq.req_data != 0 && rq.req_len != 0 {
+        if rq.req_type == IOC_POWER && has_payload {
+            if rq.req_len < 12 {
+                return Sys::fail(d::EINVAL_);
+            }
+            let Some(src) = rq.req_data.checked_add(8) else {
+                return Sys::fail(d::EFAULT_);
+            };
+            let mut state0 = 0u32;
+            if rq.req_data == 0 || !copy_in((&raw mut state0).cast(), src, core::mem::size_of::<u32>()) {
+                return Sys::fail(d::EFAULT_);
+            }
+            data = u32s(&[1, 1, state0]);
+        } else if rq.req_data != 0 && rq.req_len != 0 {
             data = vec![0u8; (rq.req_len as usize).min(16 * 1024)];
             if !copy_in(data.as_mut_ptr().cast(), rq.req_data, data.len()) {
                 return Sys::fail(d::EFAULT_);
             }
         }
-        let r = set(rq.req_type, &data, rq.req_len);
+        let r = set_with_val(rq.req_type, &data, rq.req_len, has_payload, rq.req_val);
         for b in &mut data {
             // SAFETY: a valid byte of our own buffer (an association's key).
             unsafe { core::ptr::write_volatile(b, 0) };
@@ -1450,7 +1518,7 @@ pub fn ioctl(set_req: bool, arg: u64, fallback: impl FnOnce() -> WifiState) -> S
             Err(e) => Sys::fail(e),
         };
     }
-    let st = state(fallback);
+    let st = if rq.req_type == IOC_POWER { state_fresh(fallback) } else { state(fallback) };
     let rc = match get(rq.req_type, &st) {
         Answer::Err(e) => Err(e),
         Answer::Value(v) => {
@@ -1554,11 +1622,12 @@ pub fn userclient_request(
     }
     let req_len = rq.req_len;
     if set_req {
+        let has_payload = rq.req_data != 0 || req_len != 0;
         let len = if req_len != 0 { (req_len as usize).min(in_payload.len()) } else { 0 };
-        set(rq.req_type, &in_payload[..len], req_len)?;
+        set_with_val(rq.req_type, &in_payload[..len], req_len, has_payload, rq.req_val)?;
         return Ok(Vec::new());
     }
-    let st = state(fallback);
+    let st = if rq.req_type == IOC_POWER { state_fresh(fallback) } else { state(fallback) };
     let mut bytes = match get(rq.req_type, &st) {
         Answer::Err(e) => return Err(e),
         Answer::Value(v) => {
@@ -2372,5 +2441,247 @@ mod tests {
         assert_eq!(awdl_reply((0, 6i32.to_le_bytes().to_vec()), 0), Ok((6, Vec::new())));
         rq.req_if_name[4] = b'1';
         assert!(awdl_interface(&rq, false).is_none());
+    }
+
+    fn encode_test_state(powered: bool, ssid: &[u8]) -> Vec<u8> {
+        let mut b = state_bytes();
+        b[0] = u8::from(powered);
+        b[1] = if powered && !ssid.is_empty() { LINK_UP } else { LINK_OFF };
+        b[2] = u8::from(powered && !ssid.is_empty());
+        b[3] = u8::from(powered && !ssid.is_empty());
+        let n = ssid.len().min(32);
+        b[4] = n as u8;
+        b[5..37].fill(0);
+        b[5..5 + n].copy_from_slice(&ssid[..n]);
+        b
+    }
+
+    fn stateful_control(
+        path: &str,
+        host_state: std::sync::Arc<Mutex<Vec<u8>>>,
+        power_sets: std::sync::Arc<Mutex<Vec<u8>>>,
+    ) -> std::thread::JoinHandle<()> {
+        let _ = std::fs::remove_file(path);
+        // SAFETY: test-only listener socket.
+        let lfd = unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0);
+            let mut addr: libc::sockaddr_un = core::mem::zeroed();
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (dst, src) in addr.sun_path.iter_mut().zip(path.as_bytes()) {
+                *dst = *src as libc::c_char;
+            }
+            assert_eq!(libc::bind(fd, (&raw const addr).cast(), core::mem::size_of::<libc::sockaddr_un>() as u32), 0);
+            assert_eq!(libc::listen(fd, 4), 0);
+            OwnedFd::from_raw_fd(fd)
+        };
+        std::thread::spawn(move || {
+            // SAFETY: test-only accept on our bound listener.
+            let c = unsafe { libc::accept(lfd.as_raw_fd(), core::ptr::null_mut(), core::ptr::null_mut()) };
+            if c < 0 {
+                return;
+            }
+            let mut buf = vec![0u8; CTL_MAX_MSG];
+            loop {
+                // SAFETY: test-only receive.
+                let n = unsafe { libc::recv(c, buf.as_mut_ptr().cast(), buf.len(), 0) };
+                if n <= 0 {
+                    // SAFETY: test-only close.
+                    unsafe { libc::close(c) };
+                    return;
+                }
+                let m = &buf[..n as usize];
+                let (op, seq) = (le_u16(m, 0), le_u32(m, 4));
+                let (rc, payload): (i32, Vec<u8>) = match op {
+                    CTL_OP_GET_STATE => (0, host_state.lock().unwrap().clone()),
+                    CTL_OP_SET_POWER => {
+                        power_sets.lock().unwrap().push(m.get(CTL_HDR_LEN).copied().unwrap_or(0xff));
+                        (0, Vec::new())
+                    }
+                    CTL_OP_GET_SCAN => {
+                        let mut p = Vec::new();
+                        for v in [1u32, 1, 0, 1] {
+                            p.extend_from_slice(&v.to_le_bytes());
+                        }
+                        p.resize(16 + CTL_SCAN_ENTRY_FIXED, 0);
+                        p[16..22].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+                        p[22..27].copy_from_slice(b"\x04Home");
+                        (0, p)
+                    }
+                    _ => (0, Vec::new()),
+                };
+                let mut r = Vec::with_capacity(CTL_REPLY_HDR_LEN + payload.len());
+                r.extend_from_slice(&(op | CTL_REPLY).to_le_bytes());
+                r.extend_from_slice(&0u16.to_le_bytes());
+                r.extend_from_slice(&seq.to_le_bytes());
+                r.extend_from_slice(&rc.to_le_bytes());
+                r.extend_from_slice(&payload);
+                // SAFETY: test-only reply.
+                unsafe { libc::send(c, r.as_ptr().cast(), r.len(), 0) };
+            }
+        })
+    }
+
+    #[test]
+    fn guest_power_switch_validates_payload_masks_off_state_and_tracks_host_radio() {
+        let _guard = CONTROL_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        struct Cleanup {
+            page: *mut core::ffi::c_void,
+            dir: std::path::PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                LOCAL_POWER.store(true, Ordering::Relaxed);
+                clear_scan_view();
+                set_sock_path_for_test(None);
+                if !self.page.is_null() && self.page != libc::MAP_FAILED {
+                    // SAFETY: unmaps the private page allocated below.
+                    unsafe { libc::munmap(self.page, crate::vm::kPage as usize) };
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        // Pure state mask check: guest off hides Wi-Fi identity/link while keeping en0 address/MAC/country.
+        let live = WifiState::decode(&state_bytes()).unwrap();
+        let masked = apply_guest_power(live.clone(), false);
+        assert!(!masked.powered && masked.link == LINK_OFF && !masked.keyed && masked.assoc_result == 0);
+        assert!(masked.ssid.is_empty() && masked.bssid == [0; 6] && masked.freq_mhz == 0 && masked.tx_rate_mbps == 0);
+        assert_eq!(
+            (masked.ipv4, masked.prefix, masked.gateway, masked.mac, masked.country),
+            (live.ipv4, live.prefix, live.gateway, live.mac, live.country,)
+        );
+        assert_eq!(get(IOC_SCAN_RESULT, &masked), Answer::Err(d::EIO_), "no scan entries while powered off");
+        assert_eq!(apply_guest_power(live.clone(), true), live);
+
+        let dir = std::env::temp_dir().join(format!("oneios-ik-wifi-pwr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CTL_SOCK_NAME).to_string_lossy().into_owned();
+        let host_state = std::sync::Arc::new(Mutex::new(encode_test_state(true, b"Home")));
+        let power_sets = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let server = stateful_control(&path, host_state.clone(), power_sets.clone());
+        set_sock_path_for_test(Some(path));
+
+        // SAFETY: private page inside the guest address range for copy_in/copy_out ioctl tests.
+        let page = unsafe {
+            libc::mmap(
+                (crate::vm::kGuestLo + 0xa00000) as *mut core::ffi::c_void,
+                crate::vm::kPage as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        let _cleanup = Cleanup { page, dir: dir.clone() };
+        assert!(crate::vm::range_in_guest(page as u64, crate::vm::kPage));
+        let rq_ptr = page as *mut Apple80211Req;
+        // SAFETY: offset 64 inside the 16 KiB guest page.
+        let buf_ptr = unsafe { (page as *mut u8).add(64) };
+        let rq_addr = rq_ptr as u64;
+        let buf_addr = buf_ptr as u64;
+
+        let ioctl_power_set = |data: u64, len: u32, val: i32| -> Sys {
+            let mut rq =
+                Apple80211Req { req_type: IOC_POWER, req_val: val, req_len: len, req_data: data, ..Default::default() };
+            rq.req_if_name[..3].copy_from_slice(b"en0");
+            // SAFETY: rq_ptr points to our writable guest page.
+            unsafe { rq_ptr.write(rq) };
+            ioctl(true, rq_addr, WifiState::default)
+        };
+        let ioctl_power_get = || -> u32 {
+            let mut rq = Apple80211Req { req_type: IOC_POWER, req_len: 24, req_data: buf_addr, ..Default::default() };
+            rq.req_if_name[..3].copy_from_slice(b"en0");
+            // SAFETY: rq_ptr and buf_ptr point to our writable guest page.
+            unsafe {
+                core::ptr::write_bytes(buf_ptr, 0, 24);
+                rq_ptr.write(rq);
+            }
+            assert_eq!(ioctl(false, rq_addr, WifiState::default), Sys::ok(0));
+            let mut out = [0u8; 24];
+            // SAFETY: reads back the 24-byte power struct written by ioctl.
+            unsafe { core::ptr::copy_nonoverlapping(buf_ptr, out.as_mut_ptr(), 24) };
+            ne_u32_at(&out, 8)
+        };
+        let write_power_payload = |on: u32| {
+            let bytes = u32s(&[1, 1, on, 0, 0, 0]);
+            // SAFETY: writes 24 bytes into our guest page at offset 64.
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, bytes.len()) };
+        };
+
+        assert_eq!(ioctl_power_get(), 1);
+
+        // Turn Wi-Fi off via 24-byte payload; host still reports powered=true (async worker or Android radio),
+        // and updates its network to "Elsewhere" while the guest is off.
+        write_power_payload(0);
+        assert_eq!(ioctl_power_set(buf_addr, 24, 1), Sys::ok(0));
+        assert!(!local_power());
+        assert_eq!(ioctl_power_get(), 0, "guest immediately sees Wi-Fi off");
+        *host_state.lock().unwrap() = encode_test_state(true, b"Elsewhere");
+        let st_off = state(WifiState::default);
+        assert!(!st_off.powered && st_off.ssid.is_empty());
+        assert_eq!(get(IOC_SSID, &st_off), Answer::Err(d::ENOENT_));
+        assert_eq!(get(IOC_CURRENT_NETWORK, &st_off), Answer::Err(d::ENOENT_));
+        assert_eq!(get(IOC_SCAN_RESULT, &st_off), Answer::Err(d::EIO_));
+        assert_eq!(*power_sets.lock().unwrap(), vec![0]);
+
+        // Truncated and unmapped payloads must fail EINVAL/EFAULT without changing state or notifying host.
+        write_power_payload(1);
+        assert_eq!(ioctl_power_set(buf_addr, 8, 1), Sys::fail(d::EINVAL_), "short payload is EINVAL");
+        assert_eq!(ioctl_power_set(buf_addr, 0, 1), Sys::fail(d::EINVAL_), "non-null pointer with len 0 is EINVAL");
+        assert_eq!(ioctl_power_set(0, 8, 1), Sys::fail(d::EINVAL_), "null pointer with short len is EINVAL");
+        assert_eq!(ioctl_power_set(0x1000, 24, 1), Sys::fail(d::EFAULT_), "unmapped payload is EFAULT");
+        assert_eq!(ioctl_power_set(0, 24, 1), Sys::fail(d::EFAULT_), "null payload with len >= 12 is EFAULT");
+        assert_eq!(ioctl_power_set(u64::MAX - 2, 24, 1), Sys::fail(d::EFAULT_), "wrapping address is EFAULT");
+        let short_uc = Apple80211Req { req_type: IOC_POWER, req_val: 1, req_len: 8, ..Default::default() };
+        assert_eq!(userclient_request(true, &short_uc, &u32s(&[1, 1, 1]), 0, WifiState::default), Err(d::EINVAL_));
+        let trunc_uc = Apple80211Req { req_type: IOC_POWER, req_val: 1, req_len: 24, ..Default::default() };
+        assert_eq!(userclient_request(true, &trunc_uc, &u32s(&[1, 1]), 0, WifiState::default), Err(d::EINVAL_));
+        assert_eq!(ioctl_power_get(), 0, "invalid requests must not turn Wi-Fi back on");
+        assert_eq!(*power_sets.lock().unwrap(), vec![0], "invalid requests must not send CTL_OP_SET_POWER");
+
+        // Turning Wi-Fi on reveals the latest host network reported while the guest was off.
+        write_power_payload(1);
+        assert_eq!(ioctl_power_set(buf_addr, 24, 0), Sys::ok(0));
+        assert!(local_power());
+        assert_eq!(ioctl_power_get(), 1);
+        assert_eq!(state(WifiState::default).ssid.as_slice(), b"Elsewhere");
+        assert_eq!(*power_sets.lock().unwrap(), vec![0, 1]);
+
+        // Turning guest Wi-Fi on while the host radio is off must still report powered=0, and when the host
+        // radio comes back on the very next IOC_POWER get sees it immediately (no 250 ms stale-cache snap-back).
+        write_power_payload(0);
+        assert_eq!(ioctl_power_set(buf_addr, 24, 0), Sys::ok(0));
+        *host_state.lock().unwrap() = encode_test_state(false, b"");
+        write_power_payload(1);
+        assert_eq!(ioctl_power_set(buf_addr, 24, 0), Sys::ok(0));
+        assert_eq!(ioctl_power_get(), 0, "guest on cannot claim a radio that is off on the host");
+        *host_state.lock().unwrap() = encode_test_state(true, b"Elsewhere");
+        assert_eq!(ioctl_power_get(), 1, "IOC_POWER get refreshes across STATE_FRESH once host radio comes back");
+
+        // Payload-less requests (req_data == 0 && req_len == 0) carry the state in req_val, on both ioctl and UC.
+        assert_eq!(ioctl_power_set(0, 0, 0), Sys::ok(0));
+        assert_eq!(ioctl_power_get(), 0, "payload-less ioctl POWER with req_val=0 turns Wi-Fi off");
+        assert_eq!(ioctl_power_set(0, 0, 1), Sys::ok(0));
+        assert_eq!(ioctl_power_get(), 1, "payload-less ioctl POWER with req_val=1 turns Wi-Fi on");
+
+        let uc_off = Apple80211Req { req_type: IOC_POWER, req_val: 0, req_len: 0, ..Default::default() };
+        assert_eq!(userclient_request(true, &uc_off, &[], 0, WifiState::default), Ok(Vec::new()));
+        assert_eq!(ioctl_power_get(), 0, "payload-less userclient POWER with req_val=0 turns Wi-Fi off");
+        let uc_on = Apple80211Req { req_type: IOC_POWER, req_val: 1, req_len: 0, ..Default::default() };
+        assert_eq!(userclient_request(true, &uc_on, &[], 0, WifiState::default), Ok(Vec::new()));
+        assert_eq!(ioctl_power_get(), 1, "payload-less userclient POWER with req_val=1 turns Wi-Fi on");
+
+        // Fallback mode (no wifi.sock): POWER(0) invalidates prior cached state and clears the scan view.
+        set_sock_path_for_test(Some(dir.join("missing.sock").to_string_lossy().into_owned()));
+        *STATE.lock().unwrap() = Some((Instant::now(), WifiState::decode(&state_bytes()).unwrap()));
+        assert_eq!(ioctl_power_set(0, 0, 0), Sys::ok(0));
+        assert!(STATE.lock().unwrap().is_none(), "fallback POWER must invalidate cached state");
+        let fb = WifiState { powered: true, link: LINK_UP, ssid: b"Fallback".to_vec(), ..WifiState::default() };
+        assert!(!state(|| fb.clone()).powered, "fallback state respects guest off");
+        assert_eq!(ioctl_power_set(0, 0, 1), Sys::ok(0));
+        assert!(state(|| fb).powered, "fallback POWER on restores host fallback state");
+
+        set_sock_path_for_test(None);
+        let _ = server.join();
     }
 }

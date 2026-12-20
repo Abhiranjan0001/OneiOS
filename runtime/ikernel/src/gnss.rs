@@ -443,6 +443,9 @@ static GNSS_FD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 static LATEST_FIX_LOCK: Lock = Lock::new();
 static LATEST_FIX: Global<Option<GnssFix>> = Global::new(None);
+/// The last fix is the process's: tests whose host sends one run one at a time.
+#[cfg(test)]
+pub static TEST_FIX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static LATEST_STATUS: AtomicI32 = AtomicI32::new(0);
 
 fn record_latest_fix(fix: GnssFix) {
@@ -989,6 +992,7 @@ mod tests {
 
     #[test]
     fn nmea_device_open_poll_ioctl_read_write_and_clean_close() {
+        let _fix = TEST_FIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let sock = temp_sock("nmea");
         let listener = UnixListener::bind(sock.to_str().unwrap()).unwrap();
         let fix = sample_fix();
@@ -1077,6 +1081,7 @@ mod tests {
 
     #[test]
     fn binary_device_streams_88_byte_gnss_fix_structs() {
+        let _fix = TEST_FIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let sock = temp_sock("bin");
         let listener = UnixListener::bind(sock.to_str().unwrap()).unwrap();
         let fix = sample_fix();
@@ -1116,6 +1121,7 @@ mod tests {
 
     #[test]
     fn status_and_set_interval_ioctls_roundtrip() {
+        let _fix = TEST_FIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let sock = temp_sock("status-ioctl");
         let listener = UnixListener::bind(sock.to_str().unwrap()).unwrap();
         let fix = sample_fix();

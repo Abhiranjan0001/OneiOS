@@ -33,6 +33,11 @@ pub const DEVICE_TREE: &str = "DeviceTree.d27ap.im4p";
 pub const DEVICE_TREE_DIR: &str = "Firmware/all_flash/";
 pub const DEVICE_TREE_SIZE: u64 = 51_568;
 
+// The App cryptex (Cryptex1,AppOS in the IPSW's BuildManifest): Safari's settings pane and
+// its daemons. The iPad and V54AP IPSWs carry the same image.
+pub const APP_CRYPTEX_IMAGE: &str = "141-08824-252.dmg";
+pub const APP_CRYPTEX_SIZE: u64 = 16_777_216;
+
 pub const PHONE_DEVICE: &str = "iPhone14,7";
 pub const PHONE_V54_DEVICE: &str = "iPhone18,2";
 pub const MAC_DEVICE: &str = "MacBookAir10,1";
@@ -46,6 +51,8 @@ pub struct FirmwareSet {
     pub system_size: u64,
     pub cryptex_image: &'static str,
     pub cryptex_size: u64,
+    pub app_cryptex_image: &'static str,
+    pub app_cryptex_size: u64,
     pub device_tree: &'static str,
     pub device_tree_size: u64,
 }
@@ -58,6 +65,8 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             system_size: SYSTEM_SIZE,
             cryptex_image: CRYPTEX_IMAGE,
             cryptex_size: CRYPTEX_SIZE,
+            app_cryptex_image: APP_CRYPTEX_IMAGE,
+            app_cryptex_size: APP_CRYPTEX_SIZE,
             device_tree: DEVICE_TREE,
             device_tree_size: DEVICE_TREE_SIZE,
         }),
@@ -68,6 +77,8 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             system_size: 9_261_023_232,
             cryptex_image: "141-10617-235.dmg.aea",
             cryptex_size: 2_415_919_104,
+            app_cryptex_image: APP_CRYPTEX_IMAGE,
+            app_cryptex_size: APP_CRYPTEX_SIZE,
             device_tree: "DeviceTree.v54ap.im4p",
             device_tree_size: 68_474,
         }),
@@ -77,6 +88,8 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             system_size: 5_033_164_800,
             cryptex_image: "",
             cryptex_size: 0,
+            app_cryptex_image: "",
+            app_cryptex_size: 0,
             device_tree: "DeviceTree.n207sap.im4p",
             device_tree_size: 39_613,
         }),
@@ -87,6 +100,8 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             system_size: 11_274_289_152,
             cryptex_image: "141-12293-176.dmg.aea",
             cryptex_size: 2_415_919_104,
+            app_cryptex_image: "141-12233-179.dmg",
+            app_cryptex_size: 54_525_952,
             device_tree: "DeviceTree.j313ap.im4p",
             device_tree_size: 43_208,
         }),
@@ -97,6 +112,8 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             system_size: 8_053_063_680,
             cryptex_image: "141-09336-234.dmg.aea",
             cryptex_size: 2_415_919_104,
+            app_cryptex_image: APP_CRYPTEX_IMAGE,
+            app_cryptex_size: APP_CRYPTEX_SIZE,
             device_tree: "DeviceTree.j310ap.im4p",
             device_tree_size: 40_079,
         }),
@@ -106,9 +123,12 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
 
 impl FirmwareSet {
     /// The ZIP members `install` reads from the firmware's IPSW, device tree first; the
-    /// images are read in place, so they must be stored, not compressed.
+    /// large AEA images are read in place, so they must be stored, not compressed.
     pub fn members<'a>(&self, tree_member_name: &'a str) -> Vec<IpswMember<'a>> {
         let mut out = vec![IpswMember { name: tree_member_name, size: self.device_tree_size, stored: false }];
+        if !self.app_cryptex_image.is_empty() {
+            out.push(IpswMember { name: self.app_cryptex_image, size: self.app_cryptex_size, stored: false });
+        }
         if !self.cryptex_image.is_empty() {
             out.push(IpswMember { name: self.cryptex_image, size: self.cryptex_size, stored: true });
         }
@@ -260,12 +280,18 @@ pub fn install(args: &[String]) -> Result<()> {
     let open = |name: &str, plain_fallback: &str| -> Result<Image> {
         let path = img_path(name);
         if let Some(archive) = &local_archive {
-            let (reader, size) = archive.section(name)?;
-            open_image_source(&path, reader, size)
+            match archive.section(name) {
+                Ok((reader, size)) => open_image_source(&path, reader, size),
+                Err(_) => {
+                    let bytes = archive.read_member(name)?;
+                    let size = bytes.len() as u64;
+                    open_image_source(&path, std::sync::Arc::new(bytes), size)
+                }
+            }
         } else if path.exists() {
             open_image(&path)
         } else {
-            // OneiOS staged image dirs carry decrypted .dmg or os.img / systemos.img directly.
+            // OneiOS staged image dirs carry decrypted .dmg or os.img / systemos.img / app.img directly.
             let stripped = name.strip_suffix(".aea").map(&img_path);
             if let Some(dmg) = stripped.filter(|p| p.exists()) {
                 return open_image(&dmg);
@@ -284,7 +310,7 @@ pub fn install(args: &[String]) -> Result<()> {
     let tree = img_path(fw.device_tree);
     let cleanup = || {
         if !keep && !local {
-            for name in [fw.system_image, fw.cryptex_image] {
+            for name in [fw.system_image, fw.cryptex_image, fw.app_cryptex_image] {
                 if name.is_empty() {
                     continue;
                 }
@@ -301,6 +327,7 @@ pub fn install(args: &[String]) -> Result<()> {
         local_tree_cleanup.0.as_deref().unwrap_or(&tree),
         || open(fw.system_image, "os.img"),
         (!fw.cryptex_image.is_empty()).then_some(|| open(fw.cryptex_image, "systemos.img")),
+        (!fw.app_cryptex_image.is_empty()).then_some(|| open(fw.app_cryptex_image, "app.img")),
         cleanup,
     )
 }
@@ -334,7 +361,24 @@ pub fn install_v54_image(image: &Path, device_tree: &Path, root: &Path, ikernel:
     let ikernel = ikernel.to_str().ok_or_else(|| errorf!("non-UTF-8 ikernel path"))?;
     let system = Image::open_plain(&staged_file(&image.join("os.img"))?)?;
     let cryptex = Image::open_plain(&staged_file(&image.join("systemos.img"))?)?;
-    install_root(&root, ikernel, PHONE_V54_DEVICE, &tree, || Ok(system), Some(|| Ok(cryptex)), || {})
+    let app_cryptex = {
+        let candidate = image.join("app.img");
+        if fs::symlink_metadata(&candidate).is_ok() {
+            Some(Image::open_plain(&staged_file(&candidate)?)?)
+        } else {
+            None
+        }
+    };
+    install_root(
+        &root,
+        ikernel,
+        PHONE_V54_DEVICE,
+        &tree,
+        || Ok(system),
+        Some(|| Ok(cryptex)),
+        app_cryptex.map(|img| move || Ok(img)),
+        || {},
+    )
 }
 
 fn empty_v54_stage(root: &Path) -> Result<PathBuf> {
@@ -395,6 +439,7 @@ pub fn install_v54_upgrade(firmware: &Path, root: &Path, ikernel: &Path, build: 
             remove(&system)?;
             Ok(image)
         }),
+        None::<fn() -> Result<Image>>,
         || {},
     )
 }
@@ -457,6 +502,7 @@ fn install_root(
     tree_path: &Path,
     open_system: impl FnOnce() -> Result<Image>,
     open_cryptex: Option<impl FnOnce() -> Result<Image>>,
+    open_app_cryptex: Option<impl FnOnce() -> Result<Image>>,
     cleanup: impl FnOnce(),
 ) -> Result<()> {
     // CI and the app's fwprep.log both capture stderr. Keep the progress
@@ -502,6 +548,30 @@ fn install_root(
             let link = link_dir.join("OS");
             if fs::symlink_metadata(&link).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
                 symlink("../Volumes/Preboot/Cryptexes/OS", &link)?;
+            }
+        }
+        if let Some(open_app_cryptex) = open_app_cryptex {
+            let im = open_app_cryptex()?;
+            // Where the System volume's System/Cryptexes/App points: on the phone and the
+            // iPad a link the volume has, which without this dangles, and with it
+            // System/Library/PreferenceBundles/MobileSafariSettings.bundle (iDroid #3163, #3538).
+            let app_cryptex_root = if device == MAC_DEVICE {
+                root.join("System/Volumes/Preboot/Cryptexes/App")
+            } else {
+                root.join("private/preboot/Cryptexes/App")
+            };
+            // No progress of its own: it is in the cryptex step, whose count the OS cryptex
+            // has just brought to its end, and a second count from zero would take the bar back.
+            extract(&im, "", &app_cryptex_root, ExtractOptions::default(), None)
+                .map_err(|err| err.wrap("App cryptex"))?;
+            drop(im);
+            if device == MAC_DEVICE {
+                let link_dir = root.join("System/Cryptexes");
+                mkdir_all(&link_dir, 0o755)?;
+                let link = link_dir.join("App");
+                if fs::symlink_metadata(&link).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                    symlink("../Volumes/Preboot/Cryptexes/App", &link)?;
+                }
             }
         }
     }
@@ -608,13 +678,15 @@ mod tests {
         let phone = firmware_for(PHONE_DEVICE).unwrap();
         let tree_name = format!("{DEVICE_TREE_DIR}{}", phone.device_tree);
         let members = phone.members(&tree_name);
-        assert_eq!(members.len(), 3);
+        assert_eq!(members.len(), 4);
         assert_eq!(members[0].name, "Firmware/all_flash/DeviceTree.d27ap.im4p");
         assert!(!members[0].stored);
-        assert_eq!(members[1].name, CRYPTEX_IMAGE);
-        assert!(members[1].stored);
-        assert_eq!(members[2].name, SYSTEM_IMAGE);
+        assert_eq!(members[1].name, APP_CRYPTEX_IMAGE);
+        assert!(!members[1].stored);
+        assert_eq!(members[2].name, CRYPTEX_IMAGE);
         assert!(members[2].stored);
+        assert_eq!(members[3].name, SYSTEM_IMAGE);
+        assert!(members[3].stored);
 
         let watch = firmware_for("Watch7,1").unwrap();
         let watch_tree = format!("{DEVICE_TREE_DIR}{}", watch.device_tree);
@@ -626,13 +698,20 @@ mod tests {
         let v54 = firmware_for(PHONE_V54_DEVICE).unwrap();
         let v54_tree = format!("{DEVICE_TREE_DIR}{}", v54.device_tree);
         let v54_members = v54.members(&v54_tree);
-        assert_eq!(v54_members.len(), 3);
+        assert_eq!(v54_members.len(), 4);
         assert_eq!(v54_members[0].name, "Firmware/all_flash/DeviceTree.v54ap.im4p");
-        assert_eq!(v54_members[1].name, "141-10617-235.dmg.aea");
-        assert_eq!(v54_members[2].name, "141-10103-223.dmg.aea");
+        assert_eq!(v54_members[1].name, APP_CRYPTEX_IMAGE);
+        assert!(!v54_members[1].stored);
+        assert_eq!(v54_members[2].name, "141-10617-235.dmg.aea");
+        assert_eq!(v54_members[3].name, "141-10103-223.dmg.aea");
 
-        assert!(firmware_for(MAC_DEVICE).is_some());
-        assert!(firmware_for("iPad14,1").is_some());
+        let pad = firmware_for("iPad14,1").unwrap();
+        assert_eq!(pad.app_cryptex_image, APP_CRYPTEX_IMAGE);
+        assert_eq!(pad.app_cryptex_size, APP_CRYPTEX_SIZE);
+
+        let mac = firmware_for(MAC_DEVICE).unwrap();
+        assert_eq!(mac.app_cryptex_image, "141-12233-179.dmg");
+        assert_eq!(mac.app_cryptex_size, 54_525_952);
         assert!(firmware_for("Unknown1,1").is_none());
     }
 

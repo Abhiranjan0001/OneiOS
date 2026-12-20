@@ -13,9 +13,12 @@ hosted build remains unchanged. It is removed only after the replacement is
 phone-validated with the required hardware features and safe return.
 
 The original [Rust port baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
-predates the [current guest build pin](https://github.com/tiann/iDroid/tree/ab9709aa20dbaf95ee869b212f636d0078855cc0).
-The GPL-3.0-or-later submodule, C++ reference and guest builder use `ab9709aa`.
+predates the [current guest build pin](https://github.com/tiann/iDroid/tree/60710777dd401b5d7846961d7ba6aebc6b7b0851).
+The GPL-3.0-or-later submodule, C++ reference and guest builder use `60710777`.
 The [native GPU stack](port-handoff/gpu-patches.md) now uses that same revision for its lock, manifests, headers and Vulkan shim.
+The [December 20 reference update](https://github.com/tiann/iDroid/compare/ab9709aa20dbaf95ee869b212f636d0078855cc0...60710777dd401b5d7846961d7ba6aebc6b7b0851)
+ports the applicable upstream kernel, GPU host, host bridge, DNS bridge, and `fwprep` changes to OneiOS. Its [port notes](port-handoff/idroid-225b97ce.md)
+list every change and the few macOS-only or superseded items not taken.
 The [December 18 reference update](https://github.com/tiann/iDroid/compare/c554e1d05e7e70794c91dd455c6fee82175e46c1...ab9709aa20dbaf95ee869b212f636d0078855cc0)
 follows the [December 16 update](https://github.com/tiann/iDroid/compare/c5efe1f58703263a01c37bf9b2a7309d6f10f957...c554e1d05e7e70794c91dd455c6fee82175e46c1).
 It also ports eight upstream C++ syscall fixes to the Rust kernel. The
@@ -459,7 +462,7 @@ must reuse the root without extracting the image again.
   (`IDTM` + `IDSN`) only at the intervals iOS requests with `IDSR`. Orientation (`IDSN` sensor 5, UIDeviceOrientation
   1..6) is computed from gravity as iDroid does (60-degree hysteresis) and sent on change whenever iOS asks for it, even
   with DeviceMotion off, so rotation is immediate; DeviceMotion (`IDDM`) comes from a 6-DOF Mahony fusion of the
-  accelerometer and gyroscope.
+  accelerometer and gyroscope. The compass's motion (`IDCM`) adds the magnetometer and the hub's calibration of it.
 - **Battery and torch:** `inotify` on the scratch folder + shared `flock` on `PATH.lock` before `connect()`. Battery
   feeds `onebridges::battery` readings as `IDBT` immediately on connect and on change. Torch handles `IDTR` via
   `bin/oneios-camera`, answers `IDTS`, and turns the LED off on close.
@@ -771,8 +774,10 @@ readiness, VM and memory accounting, Mach semaphore and process exit ordering,
 workgroup sizes, one-time initialization, IOSurface values and GPU transport.
 Run `oneios-tool phone ikernel backportcheck` with the takeover root stopped.
 
-The [December 18 update](port-handoff/idroid-ab9709aa.md) moves the reference to `ab9709aa`.
-It ports eight kernel fixes and rebases the GPU patches. None of it ran on a phone yet.
+The [December 20 update](port-handoff/idroid-225b97ce.md) moves the reference to `60710777`.
+It ports 30 kernel changes, rebases the GPU patches and keeps the speaker at 16-bit PCM.
+The [December 18 update](port-handoff/idroid-ab9709aa.md) moved it to `ab9709aa`, with eight
+kernel fixes. Neither ran on a phone yet.
 
 The [December 15 review](port-handoff/idroid-c5efe1f5.md) covers the update to
 `c5efe1f5`, the named-semaphore and Mach handle fixes verified on the S24 Ultra,

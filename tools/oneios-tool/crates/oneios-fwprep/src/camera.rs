@@ -861,6 +861,13 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
                     *val = dict([("DeviceFormat", s(&format))]);
                     continue;
                 }
+                if p.ends_with("640x480") && lens.width >= 640 && lens.height >= 480 {
+                    // A VGA data output needs a 4:3 device format even when the
+                    // same physical stream also supplies 720p/1080p video (iDroid #2658, #2842).
+                    formats.insert("640x480".into(), make_format_dict(640, 480, &photo_stream_name, 30));
+                    *val = dict([("DeviceFormat", s("640x480")), ("MinFrameRate", int(15)), ("MaxFrameRate", int(30))]);
+                    continue;
+                }
                 if let Some(selected) = preset_format(p, &available_video) {
                     let fps = available_video
                         .iter()
@@ -875,8 +882,16 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
                 }
                 continue;
             }
-            let f = if p.contains("Photo") {
-                &format
+            let f: String = if p.contains("Photo") {
+                format.clone()
+            } else if p.ends_with("640x480") && lens.width >= 640 && lens.height >= 480 {
+                // Keep the physical stream across resolution changes, but give explicit
+                // VGA / 1080p / 4K presets their own output geometry (iDroid #2842, #3462).
+                formats.insert("640x480".into(), make_format_dict(640, 480, &photo_stream_name, 30));
+                "640x480".to_string()
+            } else if p.ends_with("3840x2160") && lens.width >= 3840 && lens.height >= 2160 {
+                formats.insert("3840x2160".into(), make_format_dict(3840, 2160, &photo_stream_name, 30));
+                "3840x2160".to_string()
             } else if p.contains("1280x720")
                 || p.contains("720")
                 || p.contains("Medium")
@@ -884,11 +899,11 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
                 || p.contains("640")
                 || p.contains("352")
             {
-                &low_video
+                low_video.clone()
             } else {
-                &high_video
+                high_video.clone()
             };
-            *val = dict([("DeviceFormat", s(f)), ("MinFrameRate", int(15)), ("MaxFrameRate", int(30))]);
+            *val = dict([("DeviceFormat", s(&f)), ("MinFrameRate", int(15)), ("MaxFrameRate", int(30))]);
         }
         let mut ms = Dictionary::new();
         ms.insert("AVCaptureSessionPresets".into(), PlistValue::Dictionary(presets));
@@ -2381,6 +2396,68 @@ mod tests {
                 }
                 _ => {}
             }
+        }
+    }
+
+    #[test]
+    fn test_camera_resolution_presets_vga_1080p_and_4k() {
+        for (width, height) in [(4096, 3072), (2304, 1728), (640, 480), (320, 240)] {
+            let mut presets = Dictionary::new();
+            for p in [
+                "AVCaptureSessionPreset640x480",
+                "AVCaptureSessionPreset1280x720",
+                "AVCaptureSessionPreset1920x1080",
+                "AVCaptureSessionPreset3840x2160",
+                "High",
+                "Photo",
+            ] {
+                presets.insert(p.into(), dict([]));
+            }
+            let source = marshal_binary(&dict([(
+                "AVCaptureDevices",
+                PlistValue::Array(vec![dict([
+                    ("uniqueName", s("Front Camera")),
+                    ("MultiStream", dict([("AVCaptureSessionPresets", PlistValue::Dictionary(presets))])),
+                ])]),
+            )]))
+            .unwrap();
+            let mut lenses = HashMap::new();
+            lenses.insert("Front Camera".to_string(), CameraLens { width, height, ..Default::default() });
+            let out = configure_camera_profile(&source, &lenses, "unknown").unwrap();
+            let parsed = unmarshal(&out).unwrap();
+            let ms = parsed.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0]
+                .as_dictionary()
+                .unwrap()["MultiStream"]
+                .as_dictionary()
+                .unwrap();
+            let got_presets = ms["AVCaptureSessionPresets"].as_dictionary().unwrap();
+            let got_formats = ms["AVCaptureDeviceFormats"].as_dictionary().unwrap();
+            let sensor = format!("{width}x{height}");
+            let fmt_for = |preset: &str| {
+                let name = got_presets[preset].as_dictionary().unwrap()["DeviceFormat"].as_string().unwrap();
+                let d = got_formats[name].as_dictionary().unwrap();
+                (
+                    d["Width"].as_signed_integer().unwrap(),
+                    d["Height"].as_signed_integer().unwrap(),
+                    d["CaptureStreamFormat"].as_string().unwrap().to_string(),
+                )
+            };
+
+            // Explicit 4:3 VGA preset keeps 640x480 on lenses >= 640x480.
+            assert_eq!(fmt_for("AVCaptureSessionPreset640x480"), (width.min(640), height.min(480), sensor.clone()));
+            // Explicit 720p, 1080p, 4K presets preserve their dimensions when the lens fits.
+            for (tw, th) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+                let key = format!("AVCaptureSessionPreset{tw}x{th}");
+                let (gw, gh, gstream) = fmt_for(&key);
+                assert_eq!(gstream, sensor, "{sensor} {key}");
+                if width >= tw && height >= th {
+                    assert_eq!((gw, gh), (tw, th), "{sensor} {key}");
+                }
+            }
+            assert_eq!(
+                got_presets["Photo"].as_dictionary().unwrap()["DeviceFormat"].as_string(),
+                Some(sensor.as_str())
+            );
         }
     }
 }

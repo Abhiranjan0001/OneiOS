@@ -105,7 +105,11 @@ impl Ids {
 }
 
 pub const BASE: &[&str] = &["IOService", "IORegistryEntry", "OSObject"];
-pub const REMOVED: &[&str] = &["xART"];
+// Nodes left out: hardware whose absence the system handles (xART: no gigalocker, no SEP
+// object storage; ane: no Apple Neural Engine driver — MobileGestalt's
+// HasAppleNeuralEngine reads ane-type from IODeviceTree, so omitting it keeps Measure,
+// CoreML, Espresso, and other frameworks off the ANE path).
+pub const REMOVED: &[&str] = &["xART", "ane"];
 
 pub fn cat(a: &[&str], b: &[&str]) -> Vec<String> {
     b.iter().chain(a).map(|s| (*s).into()).collect()
@@ -1028,6 +1032,7 @@ pub fn build_registry_with_identity(dt: &DtNode, camera: bool, profile: &Identit
     if !watch {
         services.extend(motion_services(&mut id));
         services.push(ringer_service(&mut id));
+        services.push(light_service(&mut id));
     }
 
     services.push(battery_service(&mut id));
@@ -1370,6 +1375,13 @@ pub fn ringer_service(id: &mut Ids) -> RegNode {
     hid_service(id, "ringer", "Ringer", 0x0b, 0x01, VDict::default())
 }
 
+// The ambient light sensor, on the AOP's page and usage (0xFF00, 4), fed by the host's light
+// sensor. CoreBrightness takes it for a colour sensor by its ALSSensorType (8, 9 or 11): its
+// events then carry the light's XYZ (Y in lux), which True Tone adapts the white point to.
+pub fn light_service(id: &mut Ids) -> RegNode {
+    hid_service(id, "als", "ALS", 0xff00, 0x04, VDict(vec![kv("ALSSensorType", Value::Num(9))]))
+}
+
 pub(crate) const S_DICT: u32 = 0x01000000;
 pub(crate) const S_ARRAY: u32 = 0x02000000;
 pub(crate) const S_NUMBER: u32 = 0x04000000;
@@ -1453,10 +1465,10 @@ pub fn make_registry(devicetree: &Path, out: &Path, camera: bool) -> Result<()> 
     write_file(out, &serialize_registry(&node_value(&reg)), 0o644)
 }
 
-pub const REGISTRY_VERSION: &str = "7\n";
-pub const WATCH_REGISTRY_VERSION: &str = "3.1\n";
-pub const MAC_REGISTRY_VERSION: &str = "mac-1\n";
-pub const PAD_REGISTRY_VERSION: &str = "1\n";
+pub const REGISTRY_VERSION: &str = "8\n";
+pub const WATCH_REGISTRY_VERSION: &str = "3.2\n";
+pub const MAC_REGISTRY_VERSION: &str = "mac-2\n";
+pub const PAD_REGISTRY_VERSION: &str = "2\n";
 
 fn stamp_for(dt: &DtNode) -> &'static str {
     let model = dt.prop("model").unwrap_or_default();
@@ -1506,7 +1518,7 @@ pub fn refresh_registry(root: &Path, tree: &Path) -> Result<bool> {
                 return Err(kept_err.wrap("read retained device tree"));
             }
             match stamp.as_slice() {
-                b"" | b"1\n" | b"2\n" | b"3\n" | b"4\n" | b"5\n" => {
+                b"" | b"1\n" | b"2\n" | b"3\n" | b"4\n" | b"5\n" | b"6\n" | b"7\n" => {
                     crate::registry_migrate::migrate_registry(&dir)?;
                     Ok(true)
                 }
@@ -1654,6 +1666,12 @@ mod tests {
                 has_battery: true,
                 motion: &["accel", "gyro", "compass"],
             },
+            Case {
+                name: "version 7 without a retained tree",
+                stamp: "7\n",
+                has_battery: true,
+                motion: &["accel", "gyro", "compass", "devicemotion", "orientation"],
+            },
         ];
 
         for tc in cases {
@@ -1666,6 +1684,9 @@ mod tests {
             let motion_names: Vec<String> = motion_services(&mut Ids::default()).into_iter().map(|m| m.name).collect();
             let platform = &mut legacy.children[0];
             platform.children.retain(|svc| {
+                if svc.name == "als" {
+                    return false;
+                }
                 let is_motion = motion_names.iter().any(|m| m == &svc.name);
                 !is_motion || tc.motion.contains(&svc.name.as_str())
             });
@@ -1721,7 +1742,7 @@ mod tests {
                 }
             }
             assert_eq!(found, 1, "{}: found {found} battery services", tc.name);
-            for name in ["accel", "gyro", "compass", "devicemotion", "orientation"] {
+            for name in ["accel", "gyro", "compass", "devicemotion", "orientation", "als"] {
                 assert_eq!(
                     motion_counts.get(name.as_bytes()).copied().unwrap_or(0),
                     1,
@@ -2331,5 +2352,164 @@ identity-regulatory-model=A3257
         assert!(pad_shim.props.get("SupportsAOTPowerSaving").is_none());
         assert!(pad_shim.props.get("primary").is_none());
         assert!(pad_dt.children.iter().all(|c| c.name != "defaults"));
+    }
+
+    #[test]
+    fn test_light_service_for_true_tone() {
+        let dt_for = |model: &str| DtNode {
+            props: vec![
+                DtProp { name: "name".into(), value: b"device-tree\0".to_vec(), placeholder: false },
+                DtProp { name: "model".into(), value: format!("{model}\0").into_bytes(), placeholder: false },
+            ],
+            children: Vec::new(),
+        };
+        for model in ["iPhone14,7", "iPhone18,2", "iPad14,1"] {
+            let reg = build_registry(&dt_for(model), false);
+            let als = reg.children[0]
+                .children
+                .iter()
+                .find(|s| s.name == "als")
+                .unwrap_or_else(|| panic!("{model}: missing als service"));
+            assert_eq!(als.props.get("PrimaryUsagePage"), Some(&Value::Num(0xff00)));
+            assert_eq!(als.props.get("PrimaryUsage"), Some(&Value::Num(0x04)));
+            assert_eq!(als.props.get("ALSSensorType"), Some(&Value::Num(9)));
+        }
+        let watch = build_registry(&dt_for("Watch7,1"), false);
+        assert!(watch.children[0].children.iter().all(|s| s.name != "als"), "watch should not have phone als");
+    }
+
+    #[test]
+    fn test_omit_ane_device_tree_node() {
+        let ane_tree = |model: &str| DtNode {
+            props: vec![
+                DtProp { name: "name".into(), value: b"device-tree\0".to_vec(), placeholder: false },
+                DtProp { name: "model".into(), value: format!("{model}\0").into_bytes(), placeholder: false },
+            ],
+            children: vec![DtNode {
+                props: vec![DtProp { name: "name".into(), value: b"arm-io\0".to_vec(), placeholder: false }],
+                children: vec![
+                    DtNode {
+                        props: vec![
+                            DtProp { name: "name".into(), value: b"ane\0".to_vec(), placeholder: false },
+                            DtProp { name: "ane-type".into(), value: u32(112), placeholder: false },
+                        ],
+                        children: Vec::new(),
+                    },
+                    DtNode {
+                        props: vec![DtProp { name: "name".into(), value: b"isp\0".to_vec(), placeholder: false }],
+                        children: Vec::new(),
+                    },
+                ],
+            }],
+        };
+        fn has_node(v: &Value, name: &str) -> bool {
+            let Some((node, children)) = registry_nodes(v) else {
+                return false;
+            };
+            if node.get("name") == Some(&v_str(name)) {
+                return true;
+            }
+            children.iter().any(|c| has_node(c, name))
+        }
+        fn encode_dt(n: &DtNode) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&u32(n.props.len() as u32));
+            b.extend_from_slice(&u32(n.children.len() as u32));
+            for p in &n.props {
+                let mut name = [0u8; 32];
+                let bytes = p.name.as_bytes();
+                let len = bytes.len().min(32);
+                name[..len].copy_from_slice(&bytes[..len]);
+                b.extend_from_slice(&name);
+                b.extend_from_slice(&u32(p.value.len() as u32));
+                b.extend_from_slice(&p.value);
+                while b.len() % 4 != 0 {
+                    b.push(0);
+                }
+            }
+            for c in &n.children {
+                b.extend_from_slice(&encode_dt(c));
+            }
+            b
+        }
+        let attach_ane = |reg: &mut RegNode| {
+            let mut next = Ids { next: crate::registry_migrate::max_registry_id(&node_value(reg)) + 1 };
+            reg.children[1].children.push(RegNode {
+                name: "arm-io".into(),
+                class: "IOService".into(),
+                chain: BASE.iter().map(|s| (*s).into()).collect(),
+                planes: 2,
+                id: next.take(),
+                props: VDict::default(),
+                children: vec![
+                    RegNode {
+                        name: "ane".into(),
+                        class: "IOService".into(),
+                        chain: BASE.iter().map(|s| (*s).into()).collect(),
+                        planes: 2,
+                        id: next.take(),
+                        props: VDict(vec![kv("ane-type", Value::Data(u32(112)))]),
+                        children: Vec::new(),
+                    },
+                    RegNode {
+                        name: "isp".into(),
+                        class: "IOService".into(),
+                        chain: BASE.iter().map(|s| (*s).into()).collect(),
+                        planes: 2,
+                        id: next.take(),
+                        props: VDict::default(),
+                        children: Vec::new(),
+                    },
+                ],
+            });
+        };
+
+        // Fresh registries for phone, iPad, watch, and Mac omit ane while keeping its siblings.
+        for (model, mac) in [("iPhone14,7", false), ("iPad14,1", false), ("Watch7,1", false), ("MacBookAir10,1", true)]
+        {
+            let reg = if mac {
+                crate::macos::build_mac_registry(&ane_tree(model))
+            } else {
+                build_registry(&ane_tree(model), false)
+            };
+            let v = node_value(&reg);
+            assert!(!has_node(&v, "ane"), "{model}: ane node was not omitted from IODeviceTree");
+            assert!(has_node(&v, "arm-io") && has_node(&v, "isp"), "{model}: arm-io/isp siblings missing");
+        }
+
+        // Existing phone (v7) and iPad (v1) roots with a retained DeviceTree rebuild and drop ane on refresh.
+        for (model, old_stamp, want_stamp) in
+            [("iPhone14,7", "7\n", REGISTRY_VERSION), ("iPad14,1", "1\n", PAD_REGISTRY_VERSION)]
+        {
+            let root_dir = TempDir::new();
+            let dir = root_dir.path().join(REGISTRY_DIR);
+            mkdir_all(&dir, 0o755).unwrap();
+            let tree_node = ane_tree(model);
+            write_file(dir.join(REGISTRY_TREE), &encode_dt(&tree_node), 0o644).unwrap();
+            let mut prior = build_registry(&DtNode { props: tree_node.props.clone(), children: Vec::new() }, false);
+            attach_ane(&mut prior);
+            write_registry_and_stamp(&dir, &node_value(&prior), old_stamp).unwrap();
+
+            assert!(refresh_registry(root_dir.path(), Path::new("")).unwrap(), "{model}: expected rebuild");
+            assert_eq!(read_file(dir.join(REGISTRY_STAMP)).unwrap(), want_stamp.as_bytes());
+            let rebuilt = crate::registry_migrate::read_registry(&dir.join(REGISTRY_FILE)).unwrap();
+            assert!(!has_node(&rebuilt, "ane"), "{model}: rebuilt registry still contains ane");
+            assert!(has_node(&rebuilt, "arm-io") && has_node(&rebuilt, "isp"));
+            assert!(!refresh_registry(root_dir.path(), Path::new("")).unwrap(), "{model}: second refresh should noop");
+        }
+
+        // Legacy phone roots without a retained DeviceTree migrate from v7 and drop DeviceTree ane in place.
+        let root_dir = TempDir::new();
+        let dir = root_dir.path().join(REGISTRY_DIR);
+        mkdir_all(&dir, 0o755).unwrap();
+        let dt = parse_dt(&tiny_tree()).unwrap();
+        let mut legacy = build_registry(&dt, false);
+        attach_ane(&mut legacy);
+        write_registry_and_stamp(&dir, &node_value(&legacy), "7\n").unwrap();
+        assert!(refresh_registry(root_dir.path(), Path::new("")).unwrap());
+        assert_eq!(read_file(dir.join(REGISTRY_STAMP)).unwrap(), REGISTRY_VERSION.as_bytes());
+        let migrated = crate::registry_migrate::read_registry(&dir.join(REGISTRY_FILE)).unwrap();
+        assert!(!has_node(&migrated, "ane"), "migrated legacy registry still contains ane");
+        assert!(has_node(&migrated, "arm-io") && has_node(&migrated, "isp"));
     }
 }

@@ -323,8 +323,18 @@ fn reap_one() -> Option<(libc::pid_t, i32)> {
     }
 }
 
+/// Tells `ikernel-gpuhost` return to One UI has started so it closes its Power HAL frame hint sessions before
+/// `kill_all` terminates children.
+fn notify_gpu_stop(gpu_pid: Option<libc::pid_t>) {
+    if let Some(pid) = gpu_pid {
+        // SAFETY: `pid` is our live child `ikernel-gpuhost`, which blocks and handles SIGHUP before listening.
+        unsafe { libc::kill(pid, libc::SIGHUP) };
+    }
+}
+
 /// Blocks until launchd ends, the required GPU host exits, or the stop signals and deadline end the session.
-/// `on_stop` runs at the first stop signal (the adapters' graceful part).
+/// `on_stop` runs at the first stop signal (the adapters' graceful part), and `SIGHUP` is sent to `gpu_pid` so
+/// `ikernel-gpuhost` closes its frame hint sessions before One UI returns.
 pub fn wait(
     signals: &OwnedFd,
     first: libc::pid_t,
@@ -368,6 +378,7 @@ pub fn wait(
                 StopAction::Graceful => {
                     xh_core::logi!("ikernel: stop asked (signal {sig}): SIGTERM to launchd, up to {graceful_ms} ms");
                     on_stop();
+                    notify_gpu_stop(gpu_pid);
                     // SAFETY: kill of our child.
                     unsafe { libc::kill(first, libc::SIGTERM) };
                     arm(timer.as_raw_fd(), graceful_ms);
@@ -376,6 +387,7 @@ pub fn wait(
                     xh_core::logi!("ikernel: stop asked (signal {sig}): stopping now");
                     if state.asked == 1 {
                         on_stop();
+                        notify_gpu_stop(gpu_pid);
                     }
                     return Ok(End::Stopped);
                 }
@@ -590,5 +602,46 @@ mod tests {
         assert_eq!(slack, CHILD_TIMER_SLACK_NS, "1 ns timer slack must survive execve");
         let cpus_line = lines.next().expect("Cpus_allowed_list line");
         assert!(cpus_line.starts_with("Cpus_allowed_list:"), "got {cpus_line}");
+    }
+
+    #[test]
+    fn notify_gpu_stop_sends_sighup_to_gpu_child() {
+        let policy = Policy { nice_limit: 0, ..Policy::decide(false, None) };
+        let argv = [
+            "/bin/sh",
+            "-c",
+            "trap 'kill $p 2>/dev/null; echo got-sighup; exit 0' HUP; echo ready; sleep 30 & p=$!; wait",
+        ]
+        .map(String::from);
+        let child = spawn(&argv, &["PATH=/bin:/usr/bin".to_owned()], &policy).expect("spawn");
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            // SAFETY: reads one byte from our pipe fd until the child prints "ready\n".
+            let n = unsafe { libc::read(child.log.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+            assert_eq!(n, 1);
+            line.push(byte[0]);
+            if byte[0] == b'\n' {
+                break;
+            }
+        }
+        assert_eq!(std::str::from_utf8(&line).unwrap(), "ready\n");
+        notify_gpu_stop(None);
+        notify_gpu_stop(Some(child.pid));
+        let mut rest = Vec::new();
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: reads from our pipe fd until EOF.
+            let n = unsafe { libc::read(child.log.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            rest.extend_from_slice(&buf[..n as usize]);
+        }
+        let mut status = 0;
+        // SAFETY: reaps our child.
+        assert_eq!(unsafe { libc::waitpid(child.pid, &mut status, 0) }, child.pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "status {status:#x}");
+        assert_eq!(std::str::from_utf8(&rest).unwrap(), "got-sighup\n");
     }
 }

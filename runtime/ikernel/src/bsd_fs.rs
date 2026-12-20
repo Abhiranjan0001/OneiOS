@@ -8,14 +8,17 @@ use core::ptr::{null, null_mut, read_unaligned, write_unaligned};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 
 use crate::darwin as d;
+use crate::features::{self, Feature};
 use crate::gen::*;
 use crate::global::{cbuf, copy_cstr};
 use crate::log::is_log_file;
 use crate::path;
 use crate::proc;
+use crate::qos;
 use crate::shm;
 use crate::sys::errno;
-use crate::trap::{bsd_name, copy_in, Ctx, Sys};
+use crate::threads;
+use crate::trap::{bsd_name, copy_in, copy_out, Ctx, Sys};
 
 pub(crate) mod attribution;
 pub(crate) mod revision;
@@ -306,6 +309,22 @@ pub fn volume_dev_fd(fd: c_int) -> i32 {
     }
 }
 
+/// XNU reads the operation a bit at a time where Linux wants exactly one of them: LOCK_UN wins over the locks,
+/// LOCK_EX over LOCK_SH, other bits are ignored and none of the three is EBADF. A pipe or a socket is ENOTSUP. The
+/// bits are the same on both.
+fn do_flock(fd: c_int, op: c_int) -> Sys {
+    let lock = [libc::LOCK_UN, libc::LOCK_EX, libc::LOCK_SH].into_iter().find(|bit| op & bit != 0);
+    let mut st = unsafe { zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Sys::fail(d::EBADF_);
+    }
+    if crate::bsd::is_pipe_or_socket(fd, &st) {
+        return Sys::fail(d::ENOTSUP_);
+    }
+    let Some(lock) = lock else { return Sys::fail(d::EBADF_) };
+    host(unsafe { libc::flock(fd, lock | (op & libc::LOCK_NB)) })
+}
+
 pub fn fs_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     unsafe { fs_call_inner(c, n, a, out) }
 }
@@ -349,15 +368,27 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 Sys::ok(count as u64)
             }
         }
-        B_mkdir | B_mkdirat => {
+        B_mkdir | B_mkdirat | B_mkdir_extended => {
+            // mkdir_extended(path, uid, gid, mode, xsecurity) is mkdirx_np's: XNU only audits uid and gid, as a new
+            // directory is its creator's, and takes the ACL xsecurity carries, which is checked and not kept.
             let isat = n == B_mkdirat;
+            let refused = if n == B_mkdir_extended { copy_in_filesec(a[4]) } else { 0 };
+            if refused != 0 {
+                *out = Sys::fail(refused);
+                return true;
+            }
             let e = at(if isat { a[0] as c_int } else { d::AT_FDCWD_ }, a[usize::from(isat)], false, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
-                let want = a[if isat { 2 } else { 1 }] as u32 & 0o7777;
+                let want = match n {
+                    B_mkdirat => a[2],
+                    B_mkdir_extended => a[3],
+                    _ => a[1],
+                } as u32
+                    & 0o7777;
                 if libc::mkdir(hp.as_ptr().cast(), (want | 0o700) as libc::mode_t) != 0 {
                     Sys::fail(d::err(errno()))
                 } else {
@@ -435,9 +466,18 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 if rmd {
                     ilog!(kLoad, "rmdir %s by pid %d", hp.as_ptr(), proc::self_pid());
                 }
-                host(if rmd { libc::rmdir(hp.as_ptr().cast()) } else { path::unlink_file(cbuf(&hp)) })
+                let r = host(if rmd { libc::rmdir(hp.as_ptr().cast()) } else { path::unlink_file(cbuf(&hp)) });
+                // XNU says EPERM for unlink of a directory where Linux says EISDIR.
+                if !rmd && r.err == d::EISDIR_ {
+                    Sys::fail(d::EPERM_)
+                } else {
+                    r
+                }
             }
         }
+        // RENAME_SECLUDE 0x1, RENAME_SWAP 0x2, RENAME_EXCL 0x4, RENAME_NOFOLLOW_ANY 0x10 and
+        // RENAME_RESOLVE_BENEATH 0x20 are all there are: XNU refuses others before the paths.
+        B_renameatx_np if a[4] as u32 & !0x37 != 0 => Sys::fail(d::EINVAL_),
         B_rename | B_renameat | B_renameatx_np => {
             let isat = n != B_rename;
             let fd1 = if isat { a[0] as c_int } else { d::AT_FDCWD_ };
@@ -529,6 +569,8 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 }
             }
         }
+        B_fchmodat if a[3] as u32 & !d::AT_ATTR_FLAGS_ != 0 => Sys::fail(d::EINVAL_),
+        B_fchownat if a[4] as u32 & !d::AT_ATTR_FLAGS_ != 0 => Sys::fail(d::EINVAL_),
         B_chmod | B_fchmodat => {
             let isat = n == B_fchmodat;
             let e =
@@ -673,9 +715,13 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
         }
         // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
         // installs from stalling on host block-device flushes during boot.
+        // A pipe or a socket has nothing to write out: EINVAL.
         B_fsync | B_fsync_nocancel => {
-            if libc::fcntl(a[0] as c_int, libc::F_GETFD) < 0 {
+            let mut st = zeroed::<libc::stat>();
+            if libc::fstat(a[0] as c_int, &mut st) != 0 {
                 Sys::fail(d::EBADF_)
+            } else if crate::bsd::is_pipe_or_socket(a[0] as c_int, &st) {
+                Sys::fail(d::EINVAL_)
             } else {
                 Sys::ok(0)
             }
@@ -751,17 +797,25 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
         }
         B_poll | B_poll_nocancel => do_poll(a),
         B_select | B_select_nocancel | B_pselect | B_pselect_nocancel => do_select(n, a),
-        B_flock => host(libc::flock(a[0] as c_int, a[1] as c_int)),
+        B_flock => do_flock(a[0] as c_int, a[1] as c_int),
         B_getdtablesize => Sys::ok(1000),
-        B_umask => Sys::ok(u64::from(libc::umask(a[0] as libc::mode_t))),
-        B_mkfifo => {
+        // umask_extended(newmask, xsecurity): XNU sets the mask and does not look at xsecurity.
+        B_umask | B_umask_extended => Sys::ok(u64::from(libc::umask(a[0] as libc::mode_t))),
+        B_mkfifo | B_mkfifo_extended => {
+            // mkfifo_extended(path, uid, gid, mode, xsecurity): as mkdir_extended.
+            let refused = if n == B_mkfifo_extended { copy_in_filesec(a[4]) } else { 0 };
+            if refused != 0 {
+                *out = Sys::fail(refused);
+                return true;
+            }
+            let mode = a[if n == B_mkfifo_extended { 3 } else { 1 }];
             let e = at(d::AT_FDCWD_, a[0], false, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
-                host(libc::mkfifo(hp.as_ptr().cast(), a[1] as libc::mode_t))
+                host(libc::mkfifo(hp.as_ptr().cast(), mode as libc::mode_t))
             }
         }
         B_pathconf | B_fpathconf => {
@@ -778,7 +832,10 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                     Sys::fail(e)
                 } else {
                     path::resolve(cbuf(&guest), true, &mut hp, None, None);
-                    do_getattrlist(cbuf(&hp), cbuf(&guest), a[1], a[2], a[3], a[4], fd)
+                    match AttrList::copy_in(a[1]) {
+                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[2], a[3], a[4], fd),
+                        None => Sys::fail(d::EFAULT_),
+                    }
                 }
             } else {
                 let i = usize::from(n == B_getattrlistat);
@@ -788,7 +845,10 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 if e != 0 {
                     Sys::fail(e)
                 } else {
-                    do_getattrlist(cbuf(&hp), cbuf(&guest), a[i + 1], a[i + 2], a[i + 3], options, -1)
+                    match AttrList::copy_in(a[i + 1]) {
+                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[i + 2], a[i + 3], options, -1),
+                        None => Sys::fail(d::EFAULT_),
+                    }
                 }
             }
         }
@@ -945,13 +1005,34 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 }
             }
         }
-        B_setgroups | B_initgroups | B_setlogin => Sys::ok(0),
-        B_getgroups => {
-            if a[0] != 0 && a[1] != 0 {
-                let g0 = (*proc::cred()).egid;
-                write_unaligned(a[1] as *mut u32, g0);
+        B_setgroups | B_initgroups => {
+            // (ngroups, gidset[, gmuid]): root's, as XNU's; anyone else's is answered and kept out, as before.
+            let count = a[0] as u32 as usize;
+            let mut gids = [0u32; proc::kMaxGroups];
+            if count > gids.len() {
+                Sys::fail(d::EINVAL_)
+            } else if count != 0 && !copy_in(gids.as_mut_ptr().cast(), a[1], count * 4) {
+                Sys::fail(d::EFAULT_)
+            } else {
+                proc::set_groups(&gids[..count]);
+                Sys::ok(0)
             }
-            Sys::ok(1)
+        }
+        B_setlogin => Sys::ok(0),
+        B_getgroups => {
+            // (gidsetsize, gidset): the groups membership counts; with a size of 0, only how many.
+            let mut gids = [0u32; proc::kMaxGroups];
+            let count = proc::cred_copy().group_list(&mut gids);
+            let size = a[0] as u32 as usize;
+            if size == 0 {
+                Sys::ok(count as u64)
+            } else if size < count {
+                Sys::fail(d::EINVAL_)
+            } else if !copy_out(a[1], gids.as_ptr().cast(), count * 4) {
+                Sys::fail(d::EFAULT_)
+            } else {
+                Sys::ok(count as u64)
+            }
         }
         B_getlogin => {
             if a[0] != 0 && a[1] >= 5 {
@@ -959,7 +1040,16 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             }
             Sys::ok(0)
         }
-        B_getpriority | B_setpriority => Sys::ok(0),
+        B_getpriority if a[0] == 6 /*PRIO_DARWIN_ROLE*/ => proc::get_darwin_role(a[1] as i32),
+        B_getpriority => Sys::ok(0),
+        B_setpriority if a[0] == 6 => proc::set_darwin_role(a[1] as i32, a[2] as i32),
+        B_setpriority => {
+            // (PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG or 0): the calling thread's background state.
+            if a[0] == 3 && a[1] == 0 && features::on(Feature::QosPolicy) {
+                threads::change_own_state(qos::Change::Background(a[2] & 0x1000 != 0));
+            }
+            Sys::ok(0)
+        }
         B_mount | B_unmount | B_fmount | B_funmount => {
             if n == B_mount || n == B_unmount {
                 let p = if n == B_mount { a[1] } else { a[0] };
@@ -1113,15 +1203,7 @@ mod tests {
         };
         let mut buf = [0u8; 256];
         let r = unsafe {
-            do_getattrlist(
-                &file_c,
-                c"/private/var/hello.txt",
-                (&alist as *const AttrList) as u64,
-                buf.as_mut_ptr() as u64,
-                buf.len() as u64,
-                0,
-                -1,
-            )
+            do_getattrlist(&file_c, c"/private/var/hello.txt", &alist, buf.as_mut_ptr() as u64, buf.len() as u64, 0, -1)
         };
         assert_eq!(r.err, 0);
         let total = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
@@ -1182,8 +1264,30 @@ mod tests {
         assert_eq!(out.v0, 1);
         assert_ne!(rfds[(rfd / 8) as usize] & (1u8 << (rfd % 8)), 0);
 
+        // iDroid #3303: a timeout out of range is refused, a very long one is not, and the sets are left alone.
+        for (sec, usec, ready) in
+            [(-1i64, 0i64, None), (0, -1, None), (0, 1_000_000, None), (i64::MAX, 999_999, Some(1))]
+        {
+            let tv = [sec, usec];
+            rfds[(rfd / 8) as usize] |= 1u8 << (rfd % 8);
+            let args = [(rfd + 1) as u64, rfds.as_mut_ptr() as u64, 0, 0, tv.as_ptr() as u64];
+            assert!(fs_call(&mut ctx, B_select, &args, &mut out));
+            assert_eq!(out, ready.map_or(Sys::fail(d::EINVAL_), Sys::ok), "{sec} s {usec} us");
+            assert_ne!(rfds[(rfd / 8) as usize] & (1u8 << (rfd % 8)), 0);
+        }
+        // More descriptors than the stack holds: each answer is in its own place.
+        let mut many = [libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 }; 100];
+        many[0].fd = rfd;
+        many[64].fd = rfd;
+        many[99].fd = rfd;
+        assert!(fs_call(&mut ctx, B_poll, &[many.as_mut_ptr() as u64, 100, 0], &mut out));
+        assert_eq!(out, Sys::ok(3));
+        let ready: Vec<usize> = (0..100).filter(|&i| many[i].revents != 0).collect();
+        assert_eq!(ready, [0, 64, 99]);
+
+        // XNU syncs no pipe (iDroid #3515).
         assert!(fs_call(&mut ctx, B_fsync, &[rfd as u64], &mut out));
-        assert_eq!(out.err, 0);
+        assert_eq!(out.err, d::EINVAL_);
         unsafe {
             libc::close(rfd);
             libc::close(wfd);
@@ -1224,6 +1328,14 @@ struct AttrList {
     directory: u32,
     file: u32,
     fork: u32,
+}
+
+impl AttrList {
+    fn copy_in(addr: u64) -> Option<Self> {
+        // SAFETY: plain integers, for which zero is valid.
+        let mut list = unsafe { zeroed::<Self>() };
+        copy_in((&raw mut list).cast(), addr, size_of::<Self>()).then_some(list)
+    }
 }
 
 #[repr(C)]
@@ -1294,7 +1406,7 @@ fn attr_bits(mask: u32) -> impl Iterator<Item = u32> {
     (0..32).filter(move |&bit| mask & (1 << bit) != 0)
 }
 
-fn vnode_type(mode: libc::mode_t) -> u32 {
+pub fn vnode_type(mode: libc::mode_t) -> u32 {
     match mode & libc::S_IFMT {
         libc::S_IFREG => 1,
         libc::S_IFDIR => 2,
@@ -1344,16 +1456,32 @@ unsafe fn dir_entry_count(host: &CStr) -> u32 {
     count
 }
 
+// Darwin bsd/sys/attr.h: ATTR_CMNEXT_*, which share the fork bitmap.
+const CMNEXT_RELPATH: u32 = 0x4;
+const CMNEXT_LINKID: u32 = 0x10;
+const CMNEXT_NOFIRMLINKPATH: u32 = 0x20;
+const CMNEXT_REALDEVID: u32 = 0x40;
+const CMNEXT_REALFSID: u32 = 0x80;
+const CMNEXT_KNOWN: u32 = CMNEXT_RELPATH | CMNEXT_LINKID | CMNEXT_NOFIRMLINKPATH | CMNEXT_REALDEVID | CMNEXT_REALFSID;
+const CMNEXT_VALID: u32 = 0x1ffc;
+const FORK_VALID: u32 = 0x3;
+
 unsafe fn do_getattrlist(
     host_path: &CStr,
     guest: &CStr,
-    alist: u64,
+    list: &AttrList,
     buf: u64,
     size: u64,
     options: u64,
     fd: c_int,
 ) -> Sys {
-    let AttrList { common, volume: vol, directory: dir, file, fork, .. } = read_unaligned(alist as *const AttrList);
+    let AttrList { common, volume: vol, directory: dir, file, fork, .. } = *list;
+    // FSOPT_ATTR_CMN_EXTENDED makes the fork bitmap the ATTR_CMNEXT_* one; XNU refuses the bits of the other.
+    let extended = options & revision::EXTENDED != 0;
+    if fork & (if extended { FORK_VALID } else { CMNEXT_VALID }) != 0 {
+        return Sys::fail(d::EINVAL_);
+    }
+    let ext = if extended { fork & CMNEXT_KNOWN } else { 0 };
     ilog!(
         kTrap,
         "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu",
@@ -1385,15 +1513,18 @@ unsafe fn do_getattrlist(
     const DIR_KNOWN: u32 = 0x3f;
     const FILE_KNOWN: u32 = 0x37ff & !0x800;
     let returned = common & 0x80000000 != 0;
-    if !returned && (common & !CMN_KNOWN | vol & !VOL_KNOWN | dir & !DIR_KNOWN | file & !FILE_KNOWN) != 0 {
+    let unknown_ext = if extended { fork & !CMNEXT_KNOWN } else { 0 };
+    if !returned && (common & !CMN_KNOWN | vol & !VOL_KNOWN | dir & !DIR_KNOWN | file & !FILE_KNOWN | unknown_ext) != 0
+    {
         ilog!(
             kMissing,
-            "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x",
+            "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x fork %#x",
             guest.as_ptr(),
             common & !CMN_KNOWN,
             vol & !VOL_KNOWN,
             dir & !DIR_KNOWN,
-            file & !FILE_KNOWN
+            file & !FILE_KNOWN,
+            unknown_ext
         );
         return Sys::fail(d::EINVAL_);
     }
@@ -1411,12 +1542,13 @@ unsafe fn do_getattrlist(
         + attr_bits(rc).map(|b| align4(cmn_size(b))).sum::<u32>()
         + attr_bits(rv & 0x7fffffff).map(|b| VOL[b as usize]).sum::<u32>()
         + attr_bits(rd).map(|b| DIR[b as usize]).sum::<u32>()
-        + attr_bits(rf).map(|b| FILE[b as usize]).sum::<u32>();
+        + attr_bits(rf).map(|b| FILE[b as usize]).sum::<u32>()
+        + attr_bits(ext).map(|b| if 1 << b == CMNEXT_REALDEVID { 4 } else { 8 }).sum::<u32>();
     let mut o = AttrOut { buf: buf as *mut u8, cap: size as u32, fixed: 4, var: fixed, overflow: false };
     let error_packed = rc & 0x20000000 != 0 && (!returned || options & 8 != 0);
     if returned {
         let cmn = if error_packed { rc } else { rc & !0x20000000 };
-        o.words(&[cmn | 0x80000000, rv, rd, rf, 0]);
+        o.words(&[cmn | 0x80000000, rv, rd, rf, ext]);
     }
     if error_packed {
         o.put32(0);
@@ -1580,6 +1712,21 @@ unsafe fn do_getattrlist(
             _ => unreachable!(),
         }
     }
+    for bit in attr_bits(ext) {
+        match 1 << bit {
+            // The path from the volume's own root.
+            CMNEXT_RELPATH => match bytes.strip_prefix(mnt.on.to_bytes()) {
+                _ if vol_root => o.reference(b"/\0"),
+                Some(rest) if mnt.on != c"/" => o.reference(rest),
+                _ => o.reference(bytes),
+            },
+            CMNEXT_LINKID => o.put64(st.st_ino as u64),
+            CMNEXT_NOFIRMLINKPATH => o.reference(bytes), // iOS has no firmlinks
+            CMNEXT_REALDEVID => o.put32(mnt.fsid as u32),
+            CMNEXT_REALFSID => o.words(&[mnt.fsid as u32, if mnt.kind == c"apfs" { 0x1a } else { 0x13 }]),
+            _ => unreachable!(),
+        }
+    }
     if size >= 4 {
         let total = if o.overflow && options & 4 == 0 { size as u32 } else { o.var };
         write_unaligned(buf as *mut u32, total);
@@ -1616,6 +1763,14 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
     if a[4] & 0x40 != 0 {
         return Sys::ok(0);
     }
+    // XNU takes a bulk listing only with the attributes it needs and no volume group. Check the whole list before
+    // reading entries, whose offset moves. The entries then see this copy, not a list the guest may change.
+    let Some(list) = AttrList::copy_in(a[1]) else { return Sys::fail(d::EFAULT_) };
+    const REQUIRED: u32 = 0x1 | 0x80000000; // ATTR_CMN_NAME, ATTR_CMN_RETURNED_ATTRS
+    let refused = if a[4] & revision::EXTENDED != 0 { FORK_VALID } else { FORK_VALID | CMNEXT_VALID };
+    if list.volume != 0 || list.common & REQUIRED != REQUIRED || list.fork & refused != 0 {
+        return Sys::fail(d::EINVAL_);
+    }
     let guest = cbuf(&guest);
     let mut host = [0; path::kMax];
     path::resolve(guest, true, &mut host, None, None);
@@ -1645,7 +1800,7 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
             let r = do_getattrlist(
                 cbuf(&ch),
                 cbuf(&cg),
-                a[1],
+                &list,
                 rec.as_mut_ptr() as u64,
                 8184,
                 1 | (a[4] & (8 | revision::EXTENDED)),
@@ -1849,11 +2004,9 @@ unsafe fn clone_tree(src: &CStr, dst: &CStr, own: bool, depth: c_int) -> c_int {
                 libc::lsetxattr(dst.as_ptr(), name.as_ptr(), value.as_ptr().cast(), v as usize, 0);
             }
         }
-        let gperms = guest.st_mode as u32 & 0o7777;
-        let hperms = (st.st_mode as u32 & 0o7777) | if kind == libc::S_IFDIR { 0o700 } else { 0o600 };
-        if gperms != hperms {
-            d::set_guest_mode(Some(dst), -1, gperms, false);
-        }
+        // The copy was made through the host, under the caller's umask; a clone keeps the source's mode whatever the
+        // umask, so it is set, not compared with what was asked for.
+        d::set_guest_mode(Some(dst), -1, guest.st_mode as u32 & 0o7777, false);
         let fl = d::get_guest_flags(Some(src), -1, false);
         if fl != 0 {
             d::set_guest_flags(Some(dst), -1, fl, false);
@@ -1881,6 +2034,26 @@ const K_FSOPT_NO_FOLLOW_ANY: u64 = 0x800;
 const K_FSOPT_RESOLVE_BENEATH: u64 = 0x1000;
 const K_FSOPT_RESTRICTED_LOOKUP: u64 = K_FSOPT_NO_FOLLOW_ANY | K_FSOPT_RESOLVE_BENEATH;
 
+/// The xsecurity of a `*_extended` call: a kauth_filesec in the guest's memory (d::filesec_size), or none at 0.
+/// XNU's kauth_copyinfilesec reads it whole before the call does anything else: EFAULT where it cannot be read,
+/// EINVAL where it is not one. The ACL is not kept: no file here has one (open_extended, stat64_extended).
+fn copy_in_filesec(addr: u64) -> c_int {
+    if addr == 0 {
+        return 0;
+    }
+    let mut whole = [0u8; d::kFilesecHeader + d::kAclMaxEntries as usize * d::kAclEntrySize];
+    if !copy_in(whole.as_mut_ptr().cast(), addr, d::kFilesecHeader) {
+        return d::EFAULT_;
+    }
+    let word = |at: usize| u32::from_ne_bytes(whole[at..at + 4].try_into().unwrap());
+    let Some(size) = d::filesec_size(word(0), word(36)) else { return d::EINVAL_ };
+    let acl = size - d::kFilesecHeader;
+    if acl != 0 && !copy_in(whole.as_mut_ptr().cast(), addr + d::kFilesecHeader as u64, acl) {
+        return d::EFAULT_;
+    }
+    0
+}
+
 fn guest_may_write(st: &libc::stat, cr: &proc::Cred) -> bool {
     if cr.euid == 0 {
         return true;
@@ -1888,7 +2061,7 @@ fn guest_may_write(st: &libc::stat, cr: &proc::Cred) -> bool {
     if st.st_uid == cr.euid {
         return (st.st_mode as u32 & 0o200) != 0;
     }
-    if st.st_gid == cr.egid {
+    if cr.in_group(st.st_gid) {
         return (st.st_mode as u32 & 0o020) != 0;
     }
     (st.st_mode as u32 & 0o002) != 0
@@ -2019,20 +2192,15 @@ unsafe fn do_setattrlist(held: c_int, alist: u64, buf: u64, size: u64, options: 
                 let ref_off = i32::from_ne_bytes(p[0..4].try_into().unwrap());
                 let ref_len = u32::from_ne_bytes(p[4..8].try_into().unwrap());
                 let start = p_off as i64 + i64::from(ref_off);
-                if ref_off < 0 || start + 44 > size as i64 {
+                if ref_off < 0 || start + d::kFilesecHeader as i64 > size as i64 {
                     return Sys::fail(d::EINVAL_);
                 }
                 let start_u = start as usize;
                 let magic = u32::from_ne_bytes(data[start_u..start_u + 4].try_into().unwrap());
                 let count = u32::from_ne_bytes(data[start_u + 36..start_u + 40].try_into().unwrap());
-                let no_acl = count == u32::MAX;
-                let whole = 44u64 + if no_acl { 0 } else { u64::from(count) * 24 };
-                if magic != 0x012cc16d
-                    || (!no_acl && count > 128)
-                    || whole != u64::from(ref_len)
-                    || (start as u64) + whole > size
-                {
-                    return Sys::fail(d::EINVAL_);
+                match d::filesec_size(magic, count) {
+                    Some(whole) if whole as u64 == u64::from(ref_len) && start as u64 + whole as u64 <= size => {}
+                    _ => return Sys::fail(d::EINVAL_),
                 }
                 dropped |= 1u32 << b;
             }
@@ -2054,7 +2222,7 @@ unsafe fn do_setattrlist(held: c_int, alist: u64, buf: u64, size: u64, options: 
     }
 
     // Authorize, against the file as it is.
-    let cr = *proc::cred();
+    let cr = proc::cred_copy();
     d::apply_guest_mode(&mut st, Some(host_path), FD, FOLLOW, true, true);
     let is_link = (st.st_mode & libc::S_IFMT) == libc::S_IFLNK;
     let root = cr.euid == 0;
@@ -2276,6 +2444,46 @@ unsafe fn do_utimes(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     host(libc::utimes(hp.as_ptr().cast(), if has_times { tv.as_ptr() } else { null() }))
 }
 
+/// The descriptors of one poll or select: on the stack up to 64, as nearly every call is, else on the heap.
+struct PollSet {
+    near: [libc::pollfd; 64],
+    far: Vec<libc::pollfd>,
+    len: usize,
+}
+
+impl PollSet {
+    fn new() -> Self {
+        PollSet { near: [libc::pollfd { fd: -1, events: 0, revents: 0 }; 64], far: Vec::new(), len: 0 }
+    }
+
+    fn push(&mut self, f: libc::pollfd) {
+        if self.len < self.near.len() {
+            self.near[self.len] = f;
+        } else {
+            if self.far.is_empty() {
+                self.far.extend_from_slice(&self.near);
+            }
+            self.far.push(f);
+        }
+        self.len += 1;
+    }
+
+    fn fds(&mut self) -> &mut [libc::pollfd] {
+        if self.far.is_empty() {
+            &mut self.near[..self.len]
+        } else {
+            &mut self.far
+        }
+    }
+
+    /// poll(2) on them. Returns how many are ready, or -1 and errno.
+    fn poll(&mut self, timeout: c_int) -> c_int {
+        let fds = self.fds();
+        // SAFETY: the slice is this set's own.
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) }
+    }
+}
+
 unsafe fn do_poll(a: &[u64]) -> Sys {
     // (struct pollfd*, nfds, timeout ms): the layout and the low event bits are Linux's.
     let nfds = a[1] as u32;
@@ -2283,17 +2491,17 @@ unsafe fn do_poll(a: &[u64]) -> Sys {
         return Sys::fail(d::EINVAL_);
     }
     let gfds = a[0] as *mut libc::pollfd;
-    let mut fds = Vec::with_capacity(nfds as usize);
+    let mut fds = PollSet::new();
     for i in 0..nfds as usize {
         let mut f = read_unaligned(gfds.add(i));
         f.events = (f.events & 0x3f) | if (f.events & 0xc0) != 0 { libc::POLLIN } else { 0 };
         fds.push(f);
     }
-    let r = libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, a[2] as c_int);
+    let r = fds.poll(a[2] as c_int);
     if r < 0 {
         return Sys::fail(d::err(errno()));
     }
-    for (i, f) in fds.iter().enumerate() {
+    for (i, f) in fds.fds().iter().enumerate() {
         let mut g = read_unaligned(gfds.add(i));
         let mut ev = f.revents & 0x3f;
         if (ev & libc::POLLIN) != 0 && (g.events & 0x40) != 0 {
@@ -2318,8 +2526,22 @@ unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
         if a[2] != 0 { a[2] as *mut u8 } else { null_mut() },
         if a[3] != 0 { a[3] as *mut u8 } else { null_mut() },
     ];
+    let mut timeout = -1 as c_int;
+    if a[4] != 0 {
+        let sec = read_unaligned(a[4] as *const i64);
+        let sub = if ps {
+            read_unaligned((a[4] + 8) as *const i64)
+        } else {
+            i64::from(read_unaligned((a[4] + 8) as *const i32)) * 1000
+        };
+        if sec < 0 || !(0..1_000_000_000).contains(&sub) {
+            return Sys::fail(d::EINVAL_);
+        }
+        let ms = sec.saturating_mul(1000).saturating_add((sub + 999_999) / 1_000_000);
+        timeout = ms.min(i64::from(c_int::MAX)) as c_int;
+    }
     const K_EV: [i16; 3] = [libc::POLLIN, libc::POLLOUT, libc::POLLPRI];
-    let mut fds = Vec::new();
+    let mut fds = PollSet::new();
     for fd in 0..nd {
         let mut ev = 0i16;
         for k in 0..3 {
@@ -2331,18 +2553,7 @@ unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
             fds.push(libc::pollfd { fd, events: ev, revents: 0 });
         }
     }
-    let mut timeout = -1 as c_int;
-    if a[4] != 0 {
-        let sec = read_unaligned(a[4] as *const i64);
-        let sub = if ps {
-            read_unaligned((a[4] + 8) as *const i64)
-        } else {
-            i64::from(read_unaligned((a[4] + 8) as *const i32)) * 1000
-        };
-        let ms = sec.wrapping_mul(1000).wrapping_add(sub.wrapping_add(999_999) / 1_000_000);
-        timeout = if ms > i64::from(i32::MAX) { i32::MAX } else { ms as c_int };
-    }
-    let r = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout);
+    let r = fds.poll(timeout);
     if r < 0 {
         return Sys::fail(d::err(errno()));
     }
@@ -2353,7 +2564,7 @@ unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
         }
     }
     let mut ready = 0u64;
-    for f in &fds {
+    for f in fds.fds().iter() {
         if (f.revents & libc::POLLNVAL) != 0 {
             return Sys::fail(d::EBADF_);
         }
@@ -2447,6 +2658,8 @@ unsafe fn do_sem_op(n: c_int, a: &[u64]) -> Sys {
                 }
             } else if n == B_sem_trywait {
                 break Sys::fail(d::EAGAIN_);
+            } else if crate::signals::thread_ending() {
+                break Sys::fail(d::EINTR_);
             } else {
                 shm::wait(w, 0, -1, None);
             }
@@ -2459,42 +2672,43 @@ unsafe fn do_sem_op(n: c_int, a: &[u64]) -> Sys {
 unsafe fn do_setid(n: c_int, a: &[u64]) -> Sys {
     // XNU's rules: the superuser sets any id (setuid/setgid set all three); others
     // only switch between their real and saved ids.
-    let cr = &mut *proc::cred();
     let gid = matches!(n, B_setgid | B_setegid | B_setregid);
-    let root = cr.euid == 0;
-    let (r, e, sv) =
-        if gid { (&mut cr.rgid, &mut cr.egid, &mut cr.svgid) } else { (&mut cr.ruid, &mut cr.euid, &mut cr.svuid) };
-    let allowed = |v: u32, r: u32, sv: u32| root || v == r || v == sv;
-    let v = a[0] as u32;
-    let ok = if matches!(n, B_setreuid | B_setregid) {
-        let nr = a[0] as u32;
-        let ne = a[1] as u32;
-        if (nr != u32::MAX && !allowed(nr, *r, *sv)) || (ne != u32::MAX && !allowed(ne, *r, *sv)) {
+    let (ok, cr) = proc::change_ids(|cr| {
+        let root = cr.euid == 0;
+        let (r, e, sv) =
+            if gid { (&mut cr.rgid, &mut cr.egid, &mut cr.svgid) } else { (&mut cr.ruid, &mut cr.euid, &mut cr.svuid) };
+        let allowed = |v: u32, r: u32, sv: u32| root || v == r || v == sv;
+        let v = a[0] as u32;
+        if matches!(n, B_setreuid | B_setregid) {
+            let nr = a[0] as u32;
+            let ne = a[1] as u32;
+            if (nr != u32::MAX && !allowed(nr, *r, *sv)) || (ne != u32::MAX && !allowed(ne, *r, *sv)) {
+                false
+            } else {
+                if nr != u32::MAX {
+                    *r = nr;
+                }
+                if ne != u32::MAX {
+                    *e = ne;
+                }
+                if nr != u32::MAX || (ne != u32::MAX && ne != *r) {
+                    *sv = *e;
+                }
+                true
+            }
+        } else if !allowed(v, *r, *sv) {
             false
         } else {
-            if nr != u32::MAX {
-                *r = nr;
-            }
-            if ne != u32::MAX {
-                *e = ne;
-            }
-            if nr != u32::MAX || (ne != u32::MAX && ne != *r) {
-                *sv = *e;
+            if matches!(n, B_seteuid | B_setegid) || !root {
+                *e = v;
+            } else {
+                *r = v;
+                *e = v;
+                *sv = v;
             }
             true
         }
-    } else if !allowed(v, *r, *sv) {
-        false
-    } else {
-        if matches!(n, B_seteuid | B_setegid) || !root {
-            *e = v;
-        } else {
-            *r = v;
-            *e = v;
-            *sv = v;
-        }
-        true
-    };
+    });
     if !ok {
         return Sys::fail(d::EPERM_);
     }

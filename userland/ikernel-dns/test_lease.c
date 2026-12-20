@@ -51,15 +51,20 @@ static void apply(const void* key, const void* value, void* context) {
   CFDictionarySetValue(context, key, value);
 }
 
-static void run(CFMutableDictionaryRef snapshot, const struct Lease* lease, int added, int removed) {
+static void run_dns(CFMutableDictionaryRef snapshot, const struct Lease* lease,
+                    const struct DnsServers* dns, int added, int removed) {
   struct LeaseChanges changes = {NEW_DICT(), CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks)};
-  plan_lease(snapshot, lease, &changes);
+  plan_lease(snapshot, lease, dns, &changes);
   assert(CFDictionaryGetCount(changes.set) == added);
   assert(CFArrayGetCount(changes.remove) == removed);
   CFDictionaryApplyFunction(changes.set, apply, snapshot);
   for (int i = 0; i < removed; ++i) CFDictionaryRemoveValue(snapshot, CFArrayGetValueAtIndex(changes.remove, i));
   CFRelease(changes.set);
   CFRelease(changes.remove);
+}
+
+static void run(CFMutableDictionaryRef snapshot, const struct Lease* lease, int added, int removed) {
+  run_dns(snapshot, lease, NULL, added, removed);
 }
 
 int main(void) {
@@ -151,6 +156,137 @@ int main(void) {
   put(snapshot, IP_SETUP, CFSTR("ConfigMethod"), CFSTR("DHCP"));
   put(snapshot, CFSTR(SETUP_PREFIX OTHER "/Interface"), CFSTR("DeviceName"), CFSTR("en0"));
   run(snapshot, &lease, 0, 0); // ambiguous en0
+  CFDictionaryRemoveValue(snapshot, CFSTR(SETUP_PREFIX OTHER "/Interface"));
+
+  // Host IPv4 DNS servers are prepended ahead of 127.0.0.1 fallback (up to 2 + loopback).
+  struct DnsServers host_dns = {.count = 2};
+  assert(inet_pton(AF_INET, "8.8.8.8", &host_dns.addrs[0]) == 1);
+  assert(inet_pton(AF_INET, "1.1.1.1", &host_dns.addrs[1]) == 1);
+  run_dns(snapshot, &lease, &host_dns, 4, 0);
+  CFArrayRef servers = property(VALUE(WIFI_DNS), CFSTR("ServerAddresses"));
+  assert(servers && CFArrayGetCount(servers) == 3);
+  assert(CFEqual(CFArrayGetValueAtIndex(servers, 0), CFSTR("8.8.8.8")));
+  assert(CFEqual(CFArrayGetValueAtIndex(servers, 1), CFSTR("1.1.1.1")));
+  assert(CFEqual(CFArrayGetValueAtIndex(servers, 2), CFSTR("127.0.0.1")));
+  assert(CFEqual(VALUE(WIFI_DNS), VALUE(PRIVATE_DNS)));
+  // Updating back to empty host DNS (Private DNS) updates both services to 127.0.0.1 alone.
+  struct DnsServers empty_dns = {.count = 0};
+  run_dns(snapshot, &lease, &empty_dns, 2, 0);
+  servers = property(VALUE(WIFI_DNS), CFSTR("ServerAddresses"));
+  assert(servers && CFArrayGetCount(servers) == 1);
+  assert(CFEqual(CFArrayGetValueAtIndex(servers, 0), CFSTR("127.0.0.1")));
   CFRelease(snapshot);
+
+  // Proxy preferences selection & global proxy dictionary (#3358).
+  {
+    CFMutableDictionaryRef wifi = NEW_DICT();
+    put(wifi, CFSTR("Interface"), CFSTR("DeviceName"), CFSTR("en0"));
+    int one = 1, zero = 0;
+    CFNumberRef num1 = CFNumberCreate(NULL, kCFNumberIntType, &one);
+    CFNumberRef num0 = CFNumberCreate(NULL, kCFNumberIntType, &zero);
+    CFMutableDictionaryRef pdict = NEW_DICT();
+    CFDictionarySetValue(pdict, CFSTR("HTTPEnable"), num1);
+    CFDictionarySetValue(pdict, CFSTR("HTTPProxy"), CFSTR("127.0.0.1"));
+    CFDictionarySetValue(pdict, CFSTR("__SCOPED__"), CFSTR("stale"));
+    CFDictionarySetValue(wifi, CFSTR("Proxies"), pdict);
+
+    CFMutableDictionaryRef cell = NEW_DICT();
+    put(cell, CFSTR("Interface"), CFSTR("DeviceName"), CFSTR("pdp_ip0"));
+    CFMutableDictionaryRef synthetic = NEW_DICT();
+    put(synthetic, CFSTR("Interface"), CFSTR("DeviceName"), CFSTR("en0"));
+    CFMutableDictionaryRef services = NEW_DICT();
+    CFDictionarySetValue(services, CFSTR("wifi"), wifi);
+    CFDictionarySetValue(services, CFSTR("cell"), cell);
+    CFDictionarySetValue(services, CFSTR("dev.idroid.en0"), synthetic);
+
+    const void* order_items[] = {CFSTR("dev.idroid.en0"), CFSTR("missing"), CFSTR("cell"), CFSTR("wifi")};
+    CFArrayRef order = CFArrayCreate(NULL, order_items, 4, &kCFTypeArrayCallBacks);
+    CFMutableDictionaryRef ipv4 = NEW_DICT();
+    CFDictionarySetValue(ipv4, CFSTR("ServiceOrder"), order);
+    CFMutableDictionaryRef global = NEW_DICT();
+    CFDictionarySetValue(global, CFSTR("IPv4"), ipv4);
+    CFMutableDictionaryRef network = NEW_DICT();
+    CFDictionarySetValue(network, CFSTR("Global"), global);
+    CFMutableDictionaryRef home = NEW_DICT();
+    CFDictionarySetValue(home, CFSTR("Network"), network);
+    CFMutableDictionaryRef sets = NEW_DICT();
+    CFDictionarySetValue(sets, CFSTR("home"), home);
+    CFMutableDictionaryRef doc = NEW_DICT();
+    CFDictionarySetValue(doc, CFSTR("CurrentSet"), CFSTR("/Sets/home"));
+    CFDictionarySetValue(doc, CFSTR("NetworkServices"), services);
+    CFDictionarySetValue(doc, CFSTR("Sets"), sets);
+
+    CFDictionaryRef out_proxies = NULL;
+    assert(preferences_proxies(doc, &out_proxies) == kProxyReadEnabled && out_proxies != NULL);
+    CFDictionaryRef gdict = global_proxy_dictionary(out_proxies);
+    assert(gdict != NULL);
+    assert(CFEqual(CFDictionaryGetValue(gdict, CFSTR("HTTPProxy")), CFSTR("127.0.0.1")));
+    CFDictionaryRef scoped = CFDictionaryGetValue(gdict, CFSTR("__SCOPED__"));
+    assert(scoped && CFGetTypeID(scoped) == CFDictionaryGetTypeID());
+    CFDictionaryRef en0_scoped = CFDictionaryGetValue(scoped, CFSTR("en0"));
+    assert(en0_scoped && CFEqual(CFDictionaryGetValue(en0_scoped, CFSTR("HTTPProxy")), CFSTR("127.0.0.1")));
+    assert(CFDictionaryGetValue(en0_scoped, CFSTR("__SCOPED__")) == NULL);
+    CFRelease(gdict);
+    CFRelease(out_proxies);
+
+    // Malformed CurrentSet / unknown set / bad prefix / bad ServiceOrder -> kProxyReadError.
+    out_proxies = NULL;
+    CFDictionarySetValue(doc, CFSTR("CurrentSet"), num1);
+    assert(preferences_proxies(doc, &out_proxies) == kProxyReadError && !out_proxies);
+    CFDictionarySetValue(doc, CFSTR("CurrentSet"), CFSTR("/Sets/unknown"));
+    assert(preferences_proxies(doc, &out_proxies) == kProxyReadError && !out_proxies);
+    CFDictionarySetValue(doc, CFSTR("CurrentSet"), CFSTR("bad/Sets/home"));
+    assert(preferences_proxies(doc, &out_proxies) == kProxyReadError && !out_proxies);
+    CFDictionarySetValue(doc, CFSTR("CurrentSet"), CFSTR("/Sets/home"));
+    CFDictionarySetValue(ipv4, CFSTR("ServiceOrder"), CFSTR("wifi"));
+    assert(preferences_proxies(doc, &out_proxies) == kProxyReadError && !out_proxies);
+    const void* bad_order_items[] = {num1};
+    CFArrayRef bad_order = CFArrayCreate(NULL, bad_order_items, 1, &kCFTypeArrayCallBacks);
+    CFDictionarySetValue(ipv4, CFSTR("ServiceOrder"), bad_order);
+    assert(preferences_proxies(doc, &out_proxies) == kProxyReadError && !out_proxies);
+    CFRelease(bad_order);
+
+    // Cell-only or empty ServiceOrder -> kProxyReadDisabled.
+    const void* cell_only_items[] = {CFSTR("cell")};
+    CFArrayRef cell_only = CFArrayCreate(NULL, cell_only_items, 1, &kCFTypeArrayCallBacks);
+    CFDictionarySetValue(ipv4, CFSTR("ServiceOrder"), cell_only);
+    assert(preferences_proxies(doc, &out_proxies) == kProxyReadDisabled && !out_proxies);
+    CFRelease(cell_only);
+    CFArrayRef empty_order = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+    CFDictionarySetValue(ipv4, CFSTR("ServiceOrder"), empty_order);
+    assert(preferences_proxies(doc, &out_proxies) == kProxyReadDisabled && !out_proxies);
+    CFRelease(empty_order);
+
+    // Restore order; invalid Proxies -> error, disabled or missing -> disabled.
+    CFDictionarySetValue(ipv4, CFSTR("ServiceOrder"), order);
+    CFDictionarySetValue(wifi, CFSTR("Proxies"), CFSTR("invalid"));
+    assert(preferences_proxies(doc, &out_proxies) == kProxyReadError && !out_proxies);
+    CFDictionarySetValue(pdict, CFSTR("HTTPEnable"), num0);
+    CFDictionarySetValue(wifi, CFSTR("Proxies"), pdict);
+    assert(preferences_proxies(doc, &out_proxies) == kProxyReadDisabled && !out_proxies);
+    CFDictionaryRemoveValue(wifi, CFSTR("Proxies"));
+    assert(preferences_proxies(doc, &out_proxies) == kProxyReadDisabled && !out_proxies);
+
+    // Missing file path -> kProxyReadError.
+    assert(read_preferences_proxies_path(CFSTR("/nonexistent/oneios-preferences-test.plist"), &out_proxies) ==
+               kProxyReadError &&
+           !out_proxies);
+
+    CFRelease(doc);
+    CFRelease(sets);
+    CFRelease(home);
+    CFRelease(network);
+    CFRelease(global);
+    CFRelease(ipv4);
+    CFRelease(order);
+    CFRelease(services);
+    CFRelease(synthetic);
+    CFRelease(cell);
+    CFRelease(pdict);
+    CFRelease(wifi);
+    CFRelease(num0);
+    CFRelease(num1);
+  }
+
   puts("en0 lease reconciliation passed");
 }

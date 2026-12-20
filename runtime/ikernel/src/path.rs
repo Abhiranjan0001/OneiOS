@@ -568,6 +568,14 @@ mod tests {
         crate::bsd::bsd(&mut ctx, num, args)
     }
 
+    /// `v` where the guest could have it, as the calls that copy their arguments in require.
+    fn in_guest<T: Copy>(v: &T) -> u64 {
+        let page = crate::vm::test_guest_page();
+        // SAFETY: a fresh page of this test's own.
+        unsafe { (page as *mut T).write(*v) };
+        page
+    }
+
     /// One root for every test of this module (the root is process-wide, set once as at start-up).
     fn test_root() -> &'static std::path::Path {
         static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -649,12 +657,49 @@ mod tests {
         assert_eq!(stat.mode as u32 & libc::S_IFMT, libc::S_IFDIR);
         let attrs = [5u32, 8, 0, 0, 0, 0]; // ATTR_CMN_OBJTYPE
         let mut info = [0u32; 2];
-        let a = attrs.as_ptr() as u64;
+        let a = in_guest(&attrs);
         let b = info.as_mut_ptr() as u64;
         assert_eq!(syscall(B_getattrlist, &[c"/var".as_ptr() as u64, a, b, 8, 1]), Sys::ok(0));
         assert_eq!(info, [8, 5]); // VLNK
         assert_eq!(syscall(B_getattrlistat, &[fd, link, a, b, 8, 1]), Sys::ok(0));
         assert_eq!(info, [8, 2]); // VDIR
+    }
+
+    /// iDroid #3351: the ATTR_CMNEXT_* attributes, which share the fork bitmap.
+    #[test]
+    fn getattrlist_answers_the_extended_common_attributes() {
+        use crate::gen::B_getattrlist;
+        use std::os::unix::fs::MetadataExt;
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let file = c"/private/var/mobile/extended-attrs";
+        let host = test_root().join("private/var/mobile/extended-attrs");
+        std::fs::write(&host, b"x").unwrap();
+        let get = |name: &CStr, common: u32, fork: u32, options: u64| {
+            let mut out = [0u32; 64];
+            let list = in_guest(&[5u32, common, 0, 0, 0, fork]);
+            let r = syscall(B_getattrlist, &[name.as_ptr() as u64, list, out.as_mut_ptr() as u64, 256, options]);
+            (r, out)
+        };
+        for (common, fork, options) in [(2, 0x10, 0), (2, 1, 0x20), (2, 2, 0x20), (2, 0x100, 0x20)] {
+            assert_eq!(get(file, common, fork, options).0, Sys::fail(darwin::EINVAL_), "{fork:#x} {options:#x}");
+        }
+        // An unknown one is left out of the returned set instead.
+        let (r, out) = get(file, 0x80000000, 0x1f4, 0x20);
+        assert_eq!((r, &out[1..6]), (Sys::ok(0), &[0x80000000, 0, 0, 0, 0xf4][..]));
+        let text = |at: usize| {
+            let start = (at * 4) as i32 + out[at] as i32;
+            // SAFETY: the reference points into `out`, at a string the call ended.
+            unsafe { CStr::from_ptr(out.as_ptr().byte_offset(start as isize).cast()) }
+        };
+        assert_eq!(text(6), c"/mobile/extended-attrs");
+        assert_eq!(u64::from(out[8]) | u64::from(out[9]) << 32, std::fs::metadata(&host).unwrap().ino());
+        assert_eq!(text(10), file);
+        assert_eq!(out[12..15], [0x1000002, 0x1000002, 0x1a]);
+        assert_eq!(out[0] as usize % 4, 0);
+        let (_, out) = get(c"/private/var", 0x80000000, 4, 0x20);
+        assert_eq!(out[8], u32::from_ne_bytes(*b"/\0\0\0"));
     }
 
     #[test]
@@ -720,7 +765,7 @@ mod tests {
         // The 24B156 fstatfs_ext fast path reads f_flags at byte offset 44.
         let attrs = [5u32, 0x80000004, 0x8078d001, 0, 0, 0];
         let mut info = [0u32; 535];
-        let args = [dir.as_raw_fd() as u64, attrs.as_ptr() as u64, info.as_mut_ptr() as u64, 2140, 0x200];
+        let args = [dir.as_raw_fd() as u64, in_guest(&attrs), info.as_mut_ptr() as u64, 2140, 0x200];
         assert_eq!(syscall(B_fgetattrlist, &args), Sys::ok(0));
         assert_eq!(info[11] & 0x1001, 0x1000, "local writable mount");
         let base = 36 + info[9] as usize;
@@ -730,7 +775,7 @@ mod tests {
         let attrs = [5u32, 2, 0x80020000, 0, 0, 0];
         let caps = |path: &CStr| {
             let mut caps = [0u32; 10];
-            let args = [path.as_ptr() as u64, attrs.as_ptr() as u64, caps.as_mut_ptr() as u64, 40, 0x21];
+            let args = [path.as_ptr() as u64, in_guest(&attrs), caps.as_mut_ptr() as u64, 40, 0x21];
             assert_eq!(syscall(B_getattrlist, &args), Sys::ok(0));
             assert_eq!(caps[0], 40);
             caps
@@ -757,7 +802,7 @@ mod tests {
         let attrs = [5u32, 0x00180000, 0, 0, 0, 0];
         let revision = |call, arg, options| {
             let mut rec = [0u32; 3];
-            let args = [arg, attrs.as_ptr() as u64, rec.as_mut_ptr() as u64, 12, options];
+            let args = [arg, in_guest(&attrs), rec.as_mut_ptr() as u64, 12, options];
             assert_eq!(syscall(call, &args), Sys::ok(0));
             assert_eq!(rec[0], 12);
             (rec[1], rec[2])
@@ -786,6 +831,110 @@ mod tests {
         assert_eq!(revision(B_getattrlist, name, 0x20), (5, 0));
     }
 
+    /// iDroid #3515 to #3524: the checks XNU makes before it looks at a name or a buffer.
+    #[test]
+    fn descriptors_and_flags_are_refused_as_xnu_refuses_them() {
+        use crate::gen::*;
+        use darwin::*;
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let root = test_root();
+        let dir = root.join("private/var/mobile/flags");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        symlink("nowhere", dir.join("dangling")).unwrap();
+        let cwd = AT_FDCWD_ as u64;
+        let name = |n: &'static CStr| n.as_ptr() as u64;
+        let file = name(c"/private/var/mobile/flags/file");
+        let folder = name(c"/private/var/mobile/flags");
+        let link = name(c"/private/var/mobile/flags/dangling");
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let pipe = fds[0] as u64;
+        let sock = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) } as u64;
+        let open = syscall(B_open, &[file, 2, 0]);
+        assert_eq!(open.err, 0);
+        let (fd, closed) = (open.v0, 999_999u64);
+
+        // getentropy: the length before the buffer, then the buffer.
+        let page = crate::vm::test_guest_page();
+        // SAFETY: the page is this test's own.
+        let bytes = unsafe { &mut *(page as *mut [u8; 256]) };
+        let out = page;
+        assert_eq!(syscall(B_getentropy, &[0, 257]), Sys::fail(EINVAL_));
+        assert_eq!(syscall(B_getentropy, &[0, 0]), Sys::ok(0));
+        assert_eq!(syscall(B_getentropy, &[8, 16]), Sys::fail(EFAULT_));
+        assert_eq!(syscall(B_getentropy, &[out, 256]), Sys::ok(0));
+        assert_ne!(*bytes, [0; 256]);
+
+        assert_eq!(syscall(B_munmap, &[page, 0]), Sys::fail(EINVAL_));
+
+        for (bad, err) in [(pipe, EINVAL_), (sock, EINVAL_), (closed, EBADF_)] {
+            assert_eq!(syscall(B_fsync, &[bad]), Sys::fail(err));
+        }
+        assert_eq!(syscall(B_fsync, &[fd]), Sys::ok(0));
+
+        // flock: LOCK_SH 1, LOCK_EX 2, LOCK_NB 4, LOCK_UN 8, read a bit at a time.
+        for op in [1, 2, 1 | 2 | 4, 8, 8 | 2, 8 | 0x40] {
+            assert_eq!(syscall(B_flock, &[fd, op]), Sys::ok(0), "operation {op:#x}");
+        }
+        assert_eq!(syscall(B_flock, &[fd, 4]), Sys::fail(EBADF_));
+        assert_eq!(syscall(B_flock, &[closed, 2]), Sys::fail(EBADF_));
+        assert_eq!(syscall(B_flock, &[pipe, 2]), Sys::fail(ENOTSUP_));
+        assert_eq!(syscall(B_flock, &[sock, 0]), Sys::fail(ENOTSUP_));
+
+        for flag in [8u64, 0x40, 0x8000_0000] {
+            assert_eq!(syscall(B_renameatx_np, &[cwd, 0, cwd, 0, flag]), Sys::fail(EINVAL_));
+        }
+
+        // fcntl hints: F_NOCACHE 48, F_RDADVISE 44, F_RDAHEAD 45, F_FULLFSYNC 51, F_SPECULATIVE_READ 101.
+        let dirfd = syscall(B_open, &[folder, 0, 0]).v0;
+        for cmd in [48, 44, 45, 51, 85, 101] {
+            assert_eq!(syscall(B_fcntl, &[fd, cmd, 0]), Sys::ok(0));
+            for bad in [pipe, sock, closed] {
+                assert_eq!(syscall(B_fcntl, &[bad, cmd, 0]), Sys::fail(EBADF_), "command {cmd}");
+            }
+            let want = if cmd == 44 || cmd == 101 { Sys::fail(EINVAL_) } else { Sys::ok(0) };
+            assert_eq!(syscall(B_fcntl, &[dirfd, cmd, 0]), want, "command {cmd} of a directory");
+        }
+
+        // ioctl: TIOCPTYGRANT is a pty master's; an unknown request of a closed descriptor is EBADF.
+        const TIOCPTYGRANT: u64 = 0x2000_7454;
+        assert_eq!(syscall(B_ioctl, &[fd, TIOCPTYGRANT, 0]), Sys::fail(ENOTTY_));
+        assert_eq!(syscall(B_ioctl, &[closed, TIOCPTYGRANT, 0]), Sys::fail(EBADF_));
+        assert_eq!(syscall(B_ioctl, &[fd, 0x2000_7a7a, 0]), Sys::fail(ENOTTY_));
+        assert_eq!(syscall(B_ioctl, &[closed, 0x2000_7a7a, 0]), Sys::fail(EBADF_));
+        let pty = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        if pty >= 0 {
+            assert_eq!(syscall(B_ioctl, &[pty as u64, TIOCPTYGRANT, 0]), Sys::ok(0));
+            unsafe { libc::close(pty) };
+        }
+
+        // faccessat and the other *at flags.
+        assert_eq!(syscall(B_faccessat, &[cwd, file, 4, 0x40]), Sys::fail(EINVAL_));
+        assert_eq!(syscall(B_faccessat, &[cwd, 0, 4, 0]), Sys::fail(EFAULT_));
+        assert_eq!(syscall(B_faccessat, &[cwd, file, 4, 0x10]), Sys::ok(0));
+        assert_eq!(syscall(B_faccessat, &[cwd, link, 0, 0]), Sys::fail(ENOENT_));
+        assert_eq!(syscall(B_faccessat, &[cwd, link, 4, 0x20]), Sys::ok(0));
+        let slashed = name(c"/private/var/mobile/flags/file/");
+        assert_eq!(syscall(B_faccessat, &[cwd, slashed, 0, 0x20]), Sys::fail(ENOTDIR_));
+        assert_eq!(syscall(B_access, &[name(c"/private/var/mobile/flags/"), 0]), Sys::ok(0));
+        let mut st = [0u8; 256];
+        let st = st.as_mut_ptr() as u64;
+        assert_eq!(syscall(B_fstatat64, &[cwd, file, st, 0x80]), Sys::fail(EINVAL_));
+        assert_eq!(syscall(B_fstatat64, &[cwd, link, st, 0x620]), Sys::ok(0));
+        assert_eq!(syscall(B_fchmodat, &[cwd, file, 0o644, 0x200]), Sys::fail(EINVAL_));
+        assert_eq!(syscall(B_fchownat, &[cwd, file, u64::MAX, u64::MAX, 0x40]), Sys::fail(EINVAL_));
+
+        assert_eq!(syscall(B_unlink, &[folder]), Sys::fail(EPERM_));
+
+        for fd in [fd, dirfd, sock, pipe, fds[1] as u64] {
+            assert_eq!(syscall(B_close, &[fd]), Sys::ok(0));
+        }
+    }
+
     #[test]
     fn document_identity_follows_tracked_saves_but_not_clones() {
         use crate::gen::{B_chflags, B_clonefileat, B_getattrlist, B_rename, B_renameatx_np};
@@ -804,7 +953,7 @@ mod tests {
         let id = |name: u64| {
             let attrs = [5u32, 0x00100000, 0, 0, 0, 0];
             let mut rec = [0u32; 2];
-            let args = [name, attrs.as_ptr() as u64, rec.as_mut_ptr() as u64, 8, 0x20];
+            let args = [name, in_guest(&attrs), rec.as_mut_ptr() as u64, 8, 0x20];
             assert_eq!(syscall(B_getattrlist, &args), Sys::ok(0));
             assert_eq!(rec[0], 8);
             rec[1]
@@ -871,12 +1020,27 @@ mod tests {
         assert_eq!(unsafe { libc::munmap(page, 4096) }, 0);
         assert_eq!(result, Sys::ok(0));
         let dir = std::fs::File::open(base).unwrap();
-        let attrs = [5u32, 0x80180000, 0, 0, 0, 0];
-        let mut rec = [0u32; 8];
-        let args = [dir.as_raw_fd() as u64, attrs.as_ptr() as u64, rec.as_mut_ptr() as u64, 32, 0x20];
+        let mut rec = [0u32; 12];
+        let out = rec.as_mut_ptr() as u64;
+        // iDroid #3351: refused whole, before an entry is read. NAME and RETURNED_ATTRS are required, a volume group
+        // and the fork bits are not taken, and ATTR_CMNEXT_* only with FSOPT_ATTR_CMN_EXTENDED.
+        for (attrs, options) in [
+            ([5u32, 0x80180000, 0, 0, 0, 0], 0x20),
+            ([5, 0x00180001, 0, 0, 0, 0], 0x20),
+            ([5, 0x80180001, 1, 0, 0, 0], 0x20),
+            ([5, 0x80180001, 0, 0, 0, 1], 0x20),
+            ([5, 0x80180001, 0, 0, 0, 0x10], 0),
+        ] {
+            let args = [dir.as_raw_fd() as u64, in_guest(&attrs), out, 48, options];
+            assert_eq!(syscall(B_getattrlistbulk, &args), Sys::fail(darwin::EINVAL_));
+        }
+        assert_eq!(syscall(B_getattrlistbulk, &[dir.as_raw_fd() as u64, 8, out, 48, 0x20]), Sys::fail(darwin::EFAULT_));
+        let attrs = [5u32, 0x80180001, 0, 0, 0, 0];
+        let args = [dir.as_raw_fd() as u64, in_guest(&attrs), out, 48, 0x20];
         assert_eq!(syscall(B_getattrlistbulk, &args), Sys::ok(1));
-        assert_eq!(&rec[..7], &[32, 0x80180000, 0, 0, 0, 0, 1]);
-        assert_ne!(rec[7], 0);
+        assert_eq!(&rec[..6], &[48, 0x80180001, 0, 0, 0, 0]);
+        assert_eq!(rec[8], 1);
+        assert_ne!(rec[9], 0);
     }
 
     #[test]
@@ -985,6 +1149,97 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         assert_eq!(host("indexState", true).0, darwin::ENOENT_);
         assert_eq!(syscall(B___pthread_fchdir, &[u64::MAX]), Sys::ok(0));
+    }
+
+    /// iDroid #3412: proc_info's queries for the file mapped at an address.
+    #[test]
+    fn proc_info_names_the_file_mapped_at_an_address() {
+        use crate::gen::B_proc_info;
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let page = crate::vm::test_guest_page();
+        let host = test_root().join("private/var/mobile/mapped");
+        std::fs::write(&host, vec![7u8; 8192]).unwrap();
+        let file = std::fs::File::open(&host).unwrap();
+        // SAFETY: over this test's own page.
+        let map = unsafe {
+            let flags = libc::MAP_PRIVATE | libc::MAP_FIXED;
+            libc::mmap(page as *mut _, 4096, libc::PROT_READ, flags, file.as_raw_fd(), 4096)
+        };
+        assert_eq!(map as u64, page);
+        let mut out = [0u8; 1272];
+        let ask = |flavor: u64, arg: u64, out: &mut [u8]| {
+            syscall(B_proc_info, &[2, 1, flavor, arg, out.as_mut_ptr() as u64, out.len() as u64])
+        };
+        let word = |b: &[u8], at: usize| u64::from_ne_bytes(b[at..at + 8].try_into().unwrap());
+        assert_eq!(ask(31, page + 100, &mut out[..1040]), Sys::ok(1040));
+        assert_eq!((word(&out, 0), word(&out, 8)), (page, 4096));
+        assert_eq!(cbuf(&out[16..]), c"/private/var/mobile/mapped");
+        assert_eq!(ask(31, page, &mut out[..1039]), Sys::fail(darwin::ENOMEM_));
+        for (flavor, arg) in [(8, page), (22, page), (23, 0x1000002)] {
+            out.fill(0);
+            assert_eq!(ask(flavor, arg, &mut out), Sys::ok(1272), "flavor {flavor}");
+            assert_eq!(out[0], 1); // VM_PROT_READ
+            assert_eq!((word(&out, 16), word(&out, 80), word(&out, 88)), (4096, page, 4096));
+            assert_eq!(word(&out, 96 + 88), 8192); // vst_size
+            assert_eq!(out[96 + 136], 1); // VREG
+            assert_eq!(cbuf(&out[248..]), c"/private/var/mobile/mapped");
+        }
+        assert_eq!(ask(31, crate::vm::kGuestHi, &mut out), Sys::fail(darwin::EINVAL_));
+        assert_eq!(syscall(B_proc_info, &[2, 77, 31, page, 0, 0]), Sys::fail(darwin::ESRCH_));
+    }
+
+    /// iDroid #3607: mkdir_extended, mkfifo_extended and umask_extended, and a clone's mode under a umask.
+    #[test]
+    fn extended_calls_check_the_filesec_and_a_clone_keeps_its_mode() {
+        use crate::gen::*;
+        use darwin::*;
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        // This thread's own umask, so no other test's files are made under it.
+        // SAFETY: no pointers.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_FS) }, 0);
+        let dir = test_root().join("private/var/mobile/extended");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let page = crate::vm::test_guest_page();
+        let filesec = |magic: u32, count: u32| {
+            // SAFETY: the page is this test's own.
+            unsafe {
+                (page as *mut u32).write(magic);
+                ((page + 36) as *mut u32).write(count);
+            }
+        };
+        let name = |n: &'static CStr| n.as_ptr() as u64;
+        let made = name(c"/private/var/mobile/extended/made");
+        for (magic, count, err) in [(1, 0, EINVAL_), (kFilesecMagic, 129, EINVAL_)] {
+            filesec(magic, count);
+            for call in [B_mkdir_extended, B_mkfifo_extended] {
+                assert_eq!(syscall(call, &[made, 0, 0, 0o755, page]), Sys::fail(err));
+                assert_eq!(syscall(call, &[made, 0, 0, 0o755, 8]), Sys::fail(EFAULT_));
+            }
+        }
+        assert!(!dir.join("made").exists());
+
+        let mode = |n: &str| std::fs::symlink_metadata(dir.join(n)).unwrap().permissions().mode() & 0o7777;
+        filesec(kFilesecMagic, u32::MAX);
+        syscall(B_umask, &[0o022]);
+        assert_eq!(syscall(B_mkdir_extended, &[made, 0, 0, 0o775, page]), Sys::ok(0));
+        assert_eq!(mode("made"), 0o755);
+        let fifo = name(c"/private/var/mobile/extended/fifo");
+        assert_eq!(syscall(B_mkfifo_extended, &[fifo, 0, 0, 0o640, 0]), Sys::ok(0));
+        assert_eq!(mode("fifo"), 0o640);
+
+        std::fs::write(dir.join("made/tool"), b"x").unwrap();
+        std::fs::set_permissions(dir.join("made/tool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(syscall(B_umask_extended, &[0o077, 8]), Sys::ok(0o022));
+        let cwd = AT_FDCWD_ as u64;
+        let copy = name(c"/private/var/mobile/extended/copy");
+        assert_eq!(syscall(B_clonefileat, &[cwd, made, cwd, copy, 0]), Sys::ok(0));
+        assert_eq!((mode("copy"), mode("copy/tool")), (0o755, 0o755));
     }
 
     #[test]

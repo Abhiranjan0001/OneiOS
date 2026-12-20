@@ -8,11 +8,12 @@ use core::ffi::{c_int, c_void, CStr};
 use core::ptr;
 
 use crate::bsd_sysctl::{memsize, ncpu};
+use crate::features::{self, Feature};
 use crate::gen::*;
 use crate::global::cbuf;
-use crate::signals::{thread_get_state_port, thread_resume_port, thread_suspend_port};
+use crate::signals::{thread_get_state_port, thread_resume_port, thread_suspend_port, thread_terminate_port};
 use crate::trap::Ctx;
-use crate::{ipc, memobj, proc, trap, vm};
+use crate::{ipc, memobj, proc, qos, threads, trap, vm};
 
 mod memory;
 pub(crate) use memory::{default_task_limit_mb, self_limit_bytes_remaining};
@@ -139,6 +140,17 @@ impl ReplySpec {
         self.append(p);
         self.pad();
     }
+    /// What io_connect_method and io_connect_async_method return: swaps and GPU calls come here every frame, so the
+    /// payload is allocated once, at its size, instead of growing a field at a time.
+    pub fn method_output(&mut self, inband: &[u8], scalars: &[u64], ool_written: u64) {
+        self.payload.reserve_exact(16 + inband.len().next_multiple_of(4) + size_of_val(scalars));
+        self.inband(inband);
+        self.u32(scalars.len() as u32);
+        for &v in scalars {
+            self.u64(v);
+        }
+        self.u64(ool_written);
+    }
 }
 
 const KERN_SUCCESS: i32 = 0;
@@ -164,7 +176,12 @@ fn routine_name(id: u32) -> &'static CStr {
 
 /// Offset into the inline data (after NDR).
 fn arg<T: Copy>(rq: &Request, off: u32) -> T {
-    // SAFETY: rq.data points into the request message, as the C++ memcpy reads it.
+    // A request too short for the field reads as zero: never a byte past what was sent.
+    if off as usize + size_of::<T>() > rq.data_size as usize {
+        // SAFETY: the fields of a request are plain integers.
+        return unsafe { core::mem::zeroed() };
+    }
+    // SAFETY: rq.data has data_size readable bytes.
     unsafe { ptr::read_unaligned(rq.data.add(off as usize).cast::<T>()) }
 }
 
@@ -792,13 +809,14 @@ pub fn serve(
         }
         MIG_host_get_exception_ports
         | MIG_task_get_exception_ports_from_user
-        | MIG_thread_get_exception_ports_from_user => {
-            // No handlers: 32 null port descriptors, then NDR, masksCnt 0 (the other arrays
-            // share that count and take no space).
-            let names = [0u32; 32];
-            let disp = [MACH_MSG_TYPE_MOVE_SEND; 32];
-            let zero = 0u32;
-            *n = r.ports(&names, &disp, 32, &zero.to_ne_bytes());
+        | MIG_thread_get_exception_ports_from_user
+        | MIG_host_set_exception_ports
+        | MIG_task_set_exception_ports
+        | MIG_thread_set_exception_ports
+        | MIG_host_swap_exception_ports
+        | MIG_task_swap_exception_ports
+        | MIG_thread_swap_exception_ports => {
+            *n = exception_ports(&mut r, kind, rq);
             return 0;
         }
         MIG_host_set_special_port_from_user => {
@@ -806,11 +824,7 @@ pub fn serve(
             *n = r.simple(ipc::host_special_set(arg(rq, 0), if rq.nports != 0 { rq.ports[0] } else { 0 }), &[]);
             return 0;
         }
-        MIG_host_set_exception_ports | MIG_task_set_exception_ports | MIG_thread_set_exception_ports => {
-            // Exceptions become signals here (no exception messages are sent): accepted.
-            *n = r.simple(KERN_SUCCESS, &[]);
-            return 0;
-        }
+
         MIG_mach_ports_register => {
             // _kernelrpc_mach_ports_register3: three ports
             let mut k = 0u32;
@@ -882,32 +896,18 @@ pub fn serve(
             *n = mach_vm_map(&mut r, rq);
             return 0;
         }
-        MIG_mach_vm_remap => {
-            // [src_task port] target_address, size, mask, flags, src_address, copy, inheritance
-            // -> target_address, cur_protection, max_protection
-            let mut addr: u64 = arg(rq, 0);
-            let size: u64 = arg(rq, 8);
-            let mask: u64 = arg(rq, 16);
-            let flags: u32 = arg(rq, 24);
-            let src: u64 = arg(rq, 28);
-            let copy = arg::<i32>(rq, 36) != 0;
-            let mut cur: c_int = 0;
-            let mut max: c_int = 0;
-            let target_task = rq.kobj_data as c_int;
-            let kr = if target_task != ipc::current_task() {
-                memobj::remap_remote(target_task, &mut addr, size, mask, flags, src, copy, &mut cur, &mut max)
-            } else {
-                memobj::remap(&mut addr, size, mask, flags, src, copy, &mut cur, &mut max)
+        MIG_vm_remap | MIG_mach_vm_remap | MIG_vm_remap_new | MIG_mach_vm_remap_new => {
+            let is_new = matches!(rq.id, MIG_vm_remap_new | MIG_mach_vm_remap_new);
+            *n = match vm_remap(kind, rq, is_new) {
+                Ok((addr, cur, max)) => {
+                    let mut out8 = [0u8; 16];
+                    out8[..8].copy_from_slice(&addr.to_ne_bytes());
+                    out8[8..12].copy_from_slice(&cur.to_ne_bytes());
+                    out8[12..16].copy_from_slice(&max.to_ne_bytes());
+                    r.simple(KERN_SUCCESS, &out8)
+                }
+                Err(kr) => r.simple(kr, &[]),
             };
-            if kr != 0 {
-                *n = r.simple(kr, &[]);
-            } else {
-                let mut out8 = [0u8; 16];
-                out8[..8].copy_from_slice(&addr.to_ne_bytes());
-                out8[8..12].copy_from_slice(&cur.to_ne_bytes());
-                out8[12..16].copy_from_slice(&max.to_ne_bytes());
-                *n = r.simple(KERN_SUCCESS, &out8);
-            }
             return 0;
         }
         MIG_mach_vm_region => {
@@ -987,6 +987,29 @@ pub fn serve(
             *n = r.spec(&sp);
             return 0;
         }
+        MIG_mach_port_peek => {
+            // (name, trailer_type, request_seqnop, trailer_infopCnt) -> request_seqnop, msg_sizep, msg_idp,
+            // trailer_infopCnt, trailer_infop[cnt]: what a receive would get, left queued. Chromium's WaitableEvent
+            // asks whether its port has a message this way.
+            *n = if rq.bits & 0x80000000 != 0 || rq.data_size != 16 {
+                r.simple(-304, &[]) // MIG_BAD_ARGUMENTS
+            } else if kind != Kobj::kTask {
+                r.simple(16, &[]) // KERN_INVALID_TASK
+            } else {
+                match ipc::port_peek(rq.kobj_data as c_int, arg(rq, 0), arg(rq, 4), arg(rq, 8), arg(rq, 12)) {
+                    Ok(p) => {
+                        let mut out = [0u8; 16 + 68];
+                        for (field, v) in out.chunks_exact_mut(4).zip([p.seqno, p.size, p.id as u32, p.trailer_bytes]) {
+                            field.copy_from_slice(&v.to_ne_bytes());
+                        }
+                        out[16..].copy_from_slice(&p.trailer);
+                        r.simple(KERN_SUCCESS, &out[..16 + p.trailer_bytes as usize])
+                    }
+                    Err(kr) => r.simple(kr, &[]),
+                }
+            };
+            return 0;
+        }
         MIG_mach_port_get_context_from_user => {
             // (name) -> context (this task's own ports)
             let mut ctx: u64 = 0;
@@ -1031,6 +1054,16 @@ pub fn serve(
         }
         MIG_thread_resume => {
             *n = r.simple(thread_resume_port(rq.remote), &[]);
+            return 0;
+        }
+        MIG_thread_terminate => {
+            let kr = if kind == Kobj::kThread { thread_terminate_port(rq.remote) } else { KERN_INVALID_ARGUMENT };
+            *n = r.simple(kr, &[]);
+            // The libsystem stub moves the send right in (thread_act_consume_ref_t): XNU's copyin takes it from the
+            // caller's space, whatever the answer. A stub that copies it keeps it, a dead name once the thread ended.
+            if rq.bits & 0x1f == 17 {
+                ipc::port_deallocate(rq.remote);
+            }
             return 0;
         }
         MIG_thread_get_state_to_user => {
@@ -1116,6 +1149,76 @@ pub fn serve(
             *n = r.simple(KERN_SUCCESS, &bytes_of(&reply)[..(4 * (cnt + 2)) as usize]);
             return 0;
         }
+        MIG_task_policy_get => {
+            // (flavor, count, get_default) -> policy_info[count], get_default
+            if rq.bits & MACH_MSGH_BITS_COMPLEX != 0 || rq.data_size != 12 {
+                *n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/, &[]);
+                return 0;
+            }
+            let (flavor, want, get_default): (u32, u32, u32) = (arg(rq, 0), arg(rq, 4), arg(rq, 8));
+            let role =
+                (kind == Kobj::kTask).then(|| proc::task_role(ipc::pid_of_task(rq.kobj_data as c_int), None)).flatten();
+            let answer = role.and_then(|role| task_policy(flavor, want, get_default != 0, role));
+            *n = match answer {
+                None => r.simple(KERN_INVALID_ARGUMENT, &[]),
+                Some((cnt, info)) => {
+                    let mut reply = [0u32; 18];
+                    reply[0] = cnt as u32;
+                    reply[1..=cnt].copy_from_slice(&info[..cnt]);
+                    reply[1 + cnt] = get_default;
+                    r.simple(KERN_SUCCESS, &bytes_of(&reply)[..4 * (cnt + 2)])
+                }
+            };
+            return 0;
+        }
+        MIG_task_policy_set => {
+            // (flavor, count, policy_info[count]): the role is kept
+            let cnt: u32 = if rq.data_size >= 8 { arg(rq, 4) } else { 0 };
+            if rq.bits & MACH_MSGH_BITS_COMPLEX != 0 || rq.data_size < 8 || cnt > 16 || rq.data_size != 8 + 4 * cnt {
+                *n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/, &[]);
+                return 0;
+            }
+            let flavor: u32 = arg(rq, 0);
+            let mut kr = KERN_SUCCESS;
+            if flavor == 1 && cnt >= 1 && kind == Kobj::kTask {
+                // TASK_CATEGORY_POLICY: no task sets its own outside macOS
+                let role: i32 = arg(rq, 8);
+                let pid = ipc::pid_of_task(rq.kobj_data as c_int);
+                if pid == proc::self_pid() || !(1..=7).contains(&role) {
+                    kr = KERN_INVALID_ARGUMENT;
+                } else if matches!(role, 1 | 2 | 7) {
+                    // FOREGROUND, BACKGROUND, DEFAULT: the roles any task may be given
+                    proc::task_role(pid, Some(role));
+                }
+            } else if flavor == 3 {
+                kr = KERN_INVALID_ARGUMENT; // TASK_SUPPRESSION_POLICY: XNU takes it on macOS only
+            }
+            *n = r.simple(kr, &[]);
+            return 0;
+        }
+        MIG_thread_policy_set if features::on(Feature::QosPolicy) => {
+            // (flavor, policy_infoCnt, policy_info[policy_infoCnt])
+            let mut words = [0i32; 16]; // THREAD_POLICY_STATE_COUNT at most
+            let count = if rq.data_size >= 8 { arg::<u32>(rq, 4) as usize } else { usize::MAX };
+            let well_formed = kind == Kobj::kThread
+                && rq.bits & MACH_MSGH_BITS_COMPLEX == 0
+                && count <= words.len()
+                && rq.data_size as usize >= 8 + 4 * count;
+            let mut kr = KERN_INVALID_ARGUMENT;
+            if well_formed {
+                for (i, w) in words[..count].iter_mut().enumerate() {
+                    *w = arg(rq, 8 + 4 * i as u32);
+                }
+                if let Ok(change) = qos::decode_policy(arg(rq, 0), &words[..count]) {
+                    kr = KERN_SUCCESS;
+                    if let Some(change) = change {
+                        threads::change_thread_state(rq.remote, change);
+                    }
+                }
+            }
+            *n = r.simple(kr, &[]);
+            return 0;
+        }
         MIG_mach_memory_entry_ownership_from_user => {
             // (memory entry) [owner] ledger_tag, ledger_flags: whose footprint the entry's pages count
             // in. Core Audio's MemorySample gives a client's sound (a system sound, the keyboard's
@@ -1172,13 +1275,28 @@ pub fn serve(
     }
     // Routines that only need success: set-calls and policy hints.
     match rq.id {
+        MIG_mach_port_set_attributes => {
+            // (name, flavor, port_infoCnt, port_info[port_infoCnt])
+            let count: u32 = arg(rq, 8);
+            let well_formed = rq.bits & MACH_MSGH_BITS_COMPLEX == 0 && count <= 10 && rq.data_size == 12 + 4 * count;
+            let kr = if !well_formed {
+                -304 // MIG_BAD_ARGUMENTS
+            } else if kind != Kobj::kTask {
+                16 // KERN_INVALID_TASK
+            } else if rq.kobj_data as c_int != ipc::current_task() {
+                KERN_INVALID_ARGUMENT
+            } else {
+                let mut info = [0i32; 10];
+                for (i, v) in info[..count as usize].iter_mut().enumerate() {
+                    *v = arg(rq, 12 + 4 * i as u32);
+                }
+                ipc::port_set_attributes(arg(rq, 0), arg(rq, 4), &info[..count as usize])
+            };
+            *n = r.simple(kr, &[]);
+            return 0;
+        }
         // launchd checks its service ports' attributes
-        MIG_mach_port_assert_attributes
-        | MIG_task_policy_set
-        | MIG_thread_policy_set
-        | MIG_thread_policy
-        | MIG_thread_set_policy
-        | MIG_mach_port_set_attributes => {
+        MIG_mach_port_assert_attributes | MIG_thread_policy_set | MIG_thread_policy | MIG_thread_set_policy => {
             *n = r.simple(KERN_SUCCESS, &[]);
             return 0;
         }
@@ -1188,6 +1306,131 @@ pub fn serve(
     *n = r.simple(MIG_BAD_ID, &[]);
     let _ = c;
     0
+}
+
+/// host, task and thread _{get,set,swap}_exception_ports. (mask) or (mask, port, behavior, flavor) -> 32 port
+/// descriptors, then a count and that many masks, behaviors and flavors.
+fn exception_ports(r: &mut Reply, kind: Kobj, rq: &Request) -> u32 {
+    let get = matches!(
+        rq.id,
+        MIG_host_get_exception_ports
+            | MIG_task_get_exception_ports_from_user
+            | MIG_thread_get_exception_ports_from_user
+    );
+    let swap = matches!(
+        rq.id,
+        MIG_host_swap_exception_ports | MIG_task_swap_exception_ports | MIG_thread_swap_exception_ports
+    );
+    let complex = rq.bits & 0x80000000 != 0;
+    let well_formed = if get {
+        !complex && rq.size == 36 && rq.data_size == 4
+    } else {
+        // SAFETY: parse() has read the descriptor count of a complex message from the body.
+        let one = complex && rq.size == 60 && unsafe { rq.body.cast::<u32>().read_unaligned() } == 1;
+        one && rq.nports == 1 && rq.data_size == 12
+    };
+    if !well_formed {
+        return r.simple(-304 /*MIG_BAD_ARGUMENTS*/, &[]);
+    }
+    let target = match rq.id {
+        MIG_host_get_exception_ports | MIG_host_set_exception_ports | MIG_host_swap_exception_ports => {
+            if (kind != Kobj::kHost && kind != Kobj::kHostPriv) || proc::cred_copy().euid != 0 {
+                return r.simple(KERN_INVALID_ARGUMENT, &[]);
+            }
+            ipc::ExcTarget::Host
+        }
+        MIG_task_get_exception_ports_from_user | MIG_task_set_exception_ports | MIG_task_swap_exception_ports => {
+            if kind != Kobj::kTask {
+                return r.simple(16 /*KERN_INVALID_TASK*/, &[]);
+            }
+            ipc::ExcTarget::Task(rq.kobj_data)
+        }
+        _ if kind != Kobj::kThread => return r.simple(KERN_INVALID_ARGUMENT, &[]),
+        _ => ipc::ExcTarget::Thread(rq.remote),
+    };
+    let mask = arg(rq, 0);
+    let result = if get {
+        ipc::exception_ports_get(target, mask)
+    } else {
+        ipc::exception_ports_set(target, mask, rq.ports[0], arg(rq, 4), arg(rq, 8), swap)
+    };
+    let old = match result {
+        Ok(old) => old,
+        Err(kr) => return r.simple(kr, &[]),
+    };
+    if !get && !swap {
+        return r.simple(KERN_SUCCESS, &[]);
+    }
+    let mut names = [0u32; 32];
+    names[..old.ports.len()].copy_from_slice(&old.ports);
+    let mut data = (old.count as u32).to_ne_bytes().to_vec();
+    data.extend(old.masks[..old.count].iter().flat_map(|v| v.to_ne_bytes()));
+    for array in [&old.behaviors, &old.flavors] {
+        data.extend(array[..old.count].iter().flat_map(|v| v.to_ne_bytes()));
+    }
+    r.ports(&names, &[MACH_MSG_TYPE_MOVE_SEND; 32], 32, &data)
+}
+
+/// The protection to map a memory entry with, which gives `given`, or None where more than that is asked, now or at
+/// most. In XNU's order (vm_sanitize_cur_and_max_prots, then vm_map_enter_mem_object): a current protection beyond the
+/// maximum is cut to it; an executable one is readable too; each marked VM_PROT_IS_MASK is cut to what the entry gives;
+/// then both are checked. A mask can leave nothing, which must not become the mapping helpers' default.
+fn entry_map_prot(cur: i32, max: i32, given: c_int) -> Option<c_int> {
+    const IS_MASK: i32 = memobj::VM_PROT_IS_MASK as i32;
+    let mut want_max = max & 7;
+    let mut want = cur & 7 & want_max;
+    if want & libc::PROT_EXEC != 0 {
+        want |= libc::PROT_READ;
+    }
+    if max & IS_MASK != 0 {
+        want_max &= given;
+    }
+    if cur & IS_MASK != 0 {
+        want &= given;
+    }
+    ((want | want_max) & !given == 0).then_some(want | memobj::kExactProt)
+}
+
+/// mach_vm_remap and mach_vm_remap_new (osfmk/mach/mach_vm.defs): [src_task port] target_address, size, mask, flags,
+/// src_address, copy, [cur_protection, max_protection,] inheritance. Answers the address and both protections, which
+/// the new call is given.
+fn vm_remap(kind: Kobj, rq: &Request, is_new: bool) -> Result<(u64, c_int, c_int), i32> {
+    let (mut addr, size, mask): (u64, u64, u64) = (arg(rq, 0), arg(rq, 8), arg(rq, 16));
+    let (flags, src, copy): (u32, u64, bool) = (arg(rq, 24), arg(rq, 28), arg::<i32>(rq, 36) != 0);
+    let target_task = rq.kobj_data as c_int;
+    let here = ipc::current_task();
+    let want = if is_new {
+        if rq.bits & MACH_MSGH_BITS_COMPLEX == 0 || rq.size != 100 || rq.nports != 1 || rq.data_size != 52 {
+            return Err(-304); // MIG_BAD_ARGUMENTS
+        }
+        if kind != Kobj::kTask || ipc::pid_of_task(target_task) <= 0 {
+            return Err(16); // KERN_INVALID_TASK
+        }
+        // VM_FLAGS_USER_REMAP: ANYWHERE, RANDOM_ADDR, RESILIENT_CODESIGN, RESILIENT_MEDIA, OVERWRITE, RETURN_DATA_ADDR
+        let (cur, max, inherit): (c_int, c_int, u32) = (arg(rq, 40), arg(rq, 44), arg(rq, 48));
+        if flags & !0x0010_4069 != 0 || inherit > 2 {
+            return Err(KERN_INVALID_ARGUMENT);
+        }
+        // Only this task's own memory can be mapped again.
+        let mut data = 0u64;
+        if ipc::kobject_of(rq.ports[0], Some(&mut data)) != Kobj::kTask || data as c_int != here {
+            return Err(KERN_INVALID_ARGUMENT);
+        }
+        Some((cur, max))
+    } else {
+        None
+    };
+    let (mut cur, mut max) = (0, 0);
+    let kr = if target_task != here {
+        memobj::remap_remote(target_task, &mut addr, size, mask, flags, src, copy, want, &mut cur, &mut max)
+    } else {
+        memobj::remap(&mut addr, size, mask, flags, src, copy, want, &mut cur, &mut max)
+    };
+    if kr == 0 {
+        Ok((addr, cur, max))
+    } else {
+        Err(kr)
+    }
 }
 
 /// The MIG_mach_vm_map case of serve().
@@ -1205,6 +1448,9 @@ fn mach_vm_map(r: &mut Reply, rq: &Request) -> u32 {
             ilog!(kMissing, "mach_vm_map of object %#x (not a memory entry)", rq.ports[0]);
             return r.simple(KERN_INVALID_ARGUMENT, &[]);
         }
+        let Some(prot) = entry_map_prot(cur, arg(rq, 44), memobj::entry_prot(idx)) else {
+            return r.simple(17 /*KERN_INVALID_RIGHT*/, &[]);
+        };
         let kr = if target_task != ipc::current_task() {
             memobj::map_entry_remote(
                 target_task,
@@ -1215,10 +1461,10 @@ fn mach_vm_map(r: &mut Reply, rq: &Request) -> u32 {
                 flags,
                 arg(rq, 28),
                 arg::<i32>(rq, 36) != 0,
-                cur & 7,
+                prot,
             )
         } else {
-            memobj::map_entry(idx, &mut addr, size, mask, flags, arg(rq, 28), arg::<i32>(rq, 36) != 0, cur & 7)
+            memobj::map_entry(idx, &mut addr, size, mask, flags, arg(rq, 28), arg::<i32>(rq, 36) != 0, prot)
         };
         return if kr != 0 { r.simple(kr, &[]) } else { r.simple(KERN_SUCCESS, &addr.to_ne_bytes()) };
     }
@@ -1248,20 +1494,11 @@ fn mach_vm_map(r: &mut Reply, rq: &Request) -> u32 {
 // Visit only the first accessible VMA at or above the requested address.
 // The host also maps the unused part of the guest reservation as PROT_NONE.
 fn next_region(want: u64, start: u64, end: u64) -> Option<(u64, u64, u64, c_int, bool)> {
-    let mut region = None;
-    if want < end {
-        memobj::visit_maps(want.max(start), |lo, hi, offset, prot, shared, _| {
-            if lo >= end {
-                return false;
-            }
-            if prot == libc::PROT_NONE {
-                return true;
-            }
-            region = Some((lo.max(start), hi, offset, prot, shared));
-            false
-        });
+    if want >= end {
+        return None;
     }
-    region
+    let region = memobj::guest_region(c"/proc/self/maps", want.max(start), |r| r.prot != libc::PROT_NONE)??;
+    (region.lo < end).then_some((region.lo.max(start), region.hi, region.offset, region.prot, region.shared))
 }
 
 /// The MIG_mach_vm_region case of serve().
@@ -1304,9 +1541,37 @@ fn mach_vm_region(r: &mut Reply, rq: &Request) -> u32 {
     r.spec(&sp)
 }
 
+/// task_policy_get's answer for a task of `role`: the words and how many, None for a flavor that cannot be read or a
+/// caller with less room. Only the role is ever set here: the QoS tiers and the suppression policy (which iOS lets
+/// nobody set) read as unset.
+fn task_policy(flavor: u32, want: u32, get_default: bool, role: i32) -> Option<(usize, [u32; 16])> {
+    let mut info = [0u32; 16];
+    let cnt = match flavor {
+        1 => {
+            // TASK_CATEGORY_POLICY
+            info[0] = if get_default { 0 } else { role as u32 };
+            1
+        }
+        3 => 16,    // TASK_SUPPRESSION_POLICY
+        8 | 9 => 2, // TASK_BASE_QOS_POLICY, TASK_OVERRIDE_QOS_POLICY
+        _ => return None,
+    };
+    (want as usize >= cnt).then_some((cnt, info))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_policy_reads_the_role_and_unset_tiers() {
+        assert_eq!(task_policy(1, 1, false, 7), Some((1, [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+        assert_eq!(task_policy(1, 4, true, 7), Some((1, [0; 16])), "the default is no role");
+        assert_eq!(task_policy(3, 16, false, 1), Some((16, [0; 16])));
+        assert_eq!(task_policy(3, 15, false, 1), None);
+        assert_eq!(task_policy(8, 2, false, 1), Some((2, [0; 16])));
+        assert_eq!(task_policy(10, 16, false, 1), None, "setter only");
+    }
 
     #[test]
     fn region_lookup_skips_reservations_and_observes_protection_changes() {
@@ -1507,6 +1772,29 @@ mod tests {
         assert_eq!(take_ownership(Kobj::kMemEntry, object, owner, 4, 0), KERN_INVALID_ARGUMENT);
         assert_eq!(vm::deallocate(addr, len), 0);
 
+        // An entry's protection is its own (#3325): a view cannot have more than its parent, and a map cannot ask for
+        // more than the entry gives, now or at most.
+        assert_eq!(vm::map_anon(&mut addr, len, 0, 3, 3), KERN_SUCCESS);
+        assert_eq!(memobj::make_entry(&mut size, addr, 0x500041, 0, &mut name), KERN_SUCCESS);
+        assert_eq!(ipc::kobject_of(name, Some(&mut object)), Kobj::kMemEntry);
+        assert_eq!(memobj::entry_prot(object), 1);
+        assert_eq!(memobj::make_entry(&mut prefix, 0, 3, name, &mut view), 2);
+        assert_eq!(memobj::make_entry(&mut prefix, 0, 0x43, name, &mut view), KERN_SUCCESS);
+        assert_eq!(ipc::kobject_of(view, Some(&mut partial)), Kobj::kMemEntry);
+        assert_eq!(memobj::entry_prot(partial), 1);
+        let mut mapped = 0;
+        let prot = entry_map_prot(0x43, 0x47, memobj::entry_prot(partial)).unwrap();
+        assert_eq!(memobj::map_entry(partial, &mut mapped, vm::kPage, 0, 1, 0, false, prot), KERN_SUCCESS);
+        let mut host = -1;
+        memobj::visit_maps(mapped, |lo, _, _, prot, _, _| {
+            host = if lo <= mapped { prot } else { -1 };
+            false
+        });
+        assert_eq!(host & 3, 1);
+        assert_eq!(vm::deallocate(mapped, vm::kPage), 0);
+        assert_eq!((ipc::port_deallocate(view), ipc::port_deallocate(name)), (0, 0));
+        assert_eq!(vm::deallocate(addr, len), 0);
+
         // Plain, copied and partially overwritten ranges cannot gain
         // ownership from an arbitrary request flag or a stale address.
         for (allocation, extract, overwrite) in [(0, 0x540043, false), (2, 0x200003, false), (2, 0x500043, true)] {
@@ -1527,6 +1815,27 @@ mod tests {
         // SAFETY: deallocate reinstated the reservation.
         unsafe { libc::munmap(reservation, len as usize) };
         std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[test]
+    fn a_method_reply_is_laid_out_in_one_allocation() {
+        let mut sp = ReplySpec::default();
+        sp.method_output(&[1, 2, 3, 4, 5], &[7, 8], 9);
+        let words: Vec<u32> = sp.payload.chunks_exact(4).map(|b| u32::from_ne_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(words, [5, 0x0403_0201, 5, 2, 7, 0, 8, 0, 9, 0]);
+        assert_eq!(sp.payload.capacity(), sp.payload.len());
+    }
+
+    #[test]
+    fn a_memory_entry_is_mapped_with_no_more_than_it_gives() {
+        let exact = |p| Some(p | memobj::kExactProt);
+        assert_eq!(entry_map_prot(3, 3, 3), exact(3));
+        assert_eq!(entry_map_prot(1, 3, 1), None); // the maximum counts too
+        assert_eq!(entry_map_prot(3, 1, 1), exact(1)); // cut to the maximum first
+        assert_eq!(entry_map_prot(0x43, 0x47, 1), exact(1));
+        assert_eq!(entry_map_prot(0x42, 0x47, 1), exact(0)); // nothing left is nothing, not a default
+        assert_eq!(entry_map_prot(4, 7, 7), exact(5));
+        assert_eq!(entry_map_prot(0, 0, 0), exact(0));
     }
 
     #[test]
@@ -1570,6 +1879,28 @@ mod tests {
         memobj::set_entry_ledger_for_test(1, false, memobj::Ledger::kNone);
         memobj::set_entry_ledger_for_test(2, false, memobj::Ledger::kNone);
         memobj::set_entry_ledger_for_test(3, false, memobj::Ledger::kNone);
+    }
+
+    #[test]
+    fn a_new_remap_is_checked_before_it_maps() {
+        let mut data = [0u8; 52];
+        let ask = |kind, size, data: &[u8; 52]| {
+            let rq = Request {
+                id: MIG_mach_vm_remap_new,
+                bits: MACH_MSGH_BITS_COMPLEX,
+                size,
+                data: data.as_ptr(),
+                data_size: 52,
+                nports: 1,
+                ..Default::default()
+            };
+            vm_remap(kind, &rq, true).unwrap_err()
+        };
+        assert_eq!(ask(Kobj::kTask, 92, &data), -304);
+        assert_eq!(ask(Kobj::kHost, 100, &data), 16);
+        // (the old call has no such flags to refuse, and the same layout up to the protections)
+        data[24..28].copy_from_slice(&2u32.to_ne_bytes());
+        assert!(matches!(ask(Kobj::kTask, 100, &data), 16 | KERN_INVALID_ARGUMENT));
     }
 
     #[test]

@@ -878,7 +878,7 @@ fn attach(id: u32, alloc_size: u64, create: bool, out: &mut Local, in_ram: bool,
             return false;
         }
     }
-    let addr = vm::allocate(len, vm::kHeapRangeLo, vm::kPage);
+    let addr = vm::allocate_heap(len);
     // SAFETY: MAP_FIXED over the range vm::allocate just reserved for this mapping.
     let r = if addr != 0 {
         unsafe {
@@ -1306,7 +1306,7 @@ fn create_failed(why: &core::ffi::CStr, p: &Props, ret: i32, fallback: bool) {
     }
     let tail: &core::ffi::CStr = if n == limit { c" (no more of these from this process)" } else { c"" };
     logf!(
-        "ikernel: %s: IOSurface create refused (%s): %llux%llu fmt %#x '%s' planes %u bpr %llu bpe %u size %#llx: %#x%s",
+        "ikernel: %s: IOSurface create refused (%s): %llux%llu fmt %#x '%s' planes %u bpr %llu bpe %u ew %u eh %u off %#llx size %#llx: %#x%s",
         base as *const c_char,
         why.as_ptr(),
         p.width as c_ulonglong,
@@ -1316,6 +1316,9 @@ fn create_failed(why: &core::ffi::CStr, p: &Props, ret: i32, fallback: bool) {
         p.plane_count as c_uint,
         p.bytes_per_row as c_ulonglong,
         p.bytes_per_element as c_uint,
+        p.element_width as c_uint,
+        p.element_height as c_uint,
+        p.offset as c_ulonglong,
         p.alloc_size as c_ulonglong,
         ret as u32 as c_uint,
         tail.as_ptr()

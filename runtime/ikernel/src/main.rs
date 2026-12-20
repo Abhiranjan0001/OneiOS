@@ -34,10 +34,14 @@ mod codec;
 mod codesign;
 mod commpage;
 mod darwin;
+mod exec_target;
+mod features;
+mod fsevents;
 mod gen;
 mod global;
 mod gnss;
 mod gpu;
+mod home_cores;
 mod hostlink;
 mod identity;
 mod iokit;
@@ -52,11 +56,14 @@ mod mach;
 mod macho;
 mod memobj;
 mod mig;
+mod pacga;
 mod path;
 mod proc;
+mod qos;
 mod shm;
 mod signals;
 mod sys;
+mod sysv_sem;
 mod threads;
 mod torch;
 mod trap;
@@ -66,6 +73,67 @@ mod wifi;
 
 /// namespace idroid { char g_exe_path[1024]; }
 pub static g_exe_path: global::Global<[u8; 1024]> = global::Global::new([0; 1024]);
+
+/// Records the active panel shape (`"{width}x{height}@{scale}\n"`) in `<parent-of-root>/display-mode`
+/// and drops MobileGestalt's screen-geometry caches whenever the shape changes (iDroid #3501).
+///
+/// Leaves `Managed Preferences/mobile/com.apple.springboard.plist` untouched (Dynamic Island
+/// idle-fill preference lives in `oneios-fwprep` per #3627, and S24/S25/S26 Ultra keeps OneiOS's
+/// own island tweak). Returns `true` if the display mode changed and cache invalidation ran.
+pub(crate) fn sync_display_mode_cache(root: &std::path::Path, width: u32, height: u32, scale: u32) -> bool {
+    if width == 0 || height == 0 || scale == 0 {
+        return false;
+    }
+    let mode = format!("{width}x{height}@{scale}\n");
+    let marker_dir = match root.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let marker = marker_dir.join("display-mode");
+    if let Ok(meta) = std::fs::symlink_metadata(&marker) {
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if std::fs::read_to_string(&marker).ok().as_deref() == Some(mode.as_str()) {
+            return false;
+        }
+    }
+
+    let remove_regular_file = |p: &std::path::Path| -> bool {
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) if meta.file_type().is_file() => std::fs::remove_file(p).is_ok(),
+            Ok(_) => false, // refuse symlinks and directories
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    };
+
+    let sysgroup = root.join("private/var/containers/Shared/SystemGroup");
+    let fixed_cache =
+        sysgroup.join("systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist");
+    let mut ok = remove_regular_file(&fixed_cache);
+
+    // Also clear any UUID-named Shared/SystemGroup container holding MobileGestalt's plist.
+    if let Ok(meta) = std::fs::symlink_metadata(&sysgroup) {
+        if meta.file_type().is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&sysgroup) {
+                for entry in entries.flatten() {
+                    if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                        let candidate = entry.path().join("Library/Caches/com.apple.MobileGestalt.plist");
+                        if candidate != fixed_cache {
+                            ok &= remove_regular_file(&candidate);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if ok {
+        let _ = std::fs::write(&marker, mode.as_bytes());
+    }
+    ok
+}
 
 #[cfg(not(test))]
 pub use main_cpp::main;
@@ -381,6 +449,26 @@ mod main_cpp {
                 iokit::g_panel_height.store(phone.panel_height, Ordering::Relaxed);
                 iokit::g_panel_ppi.store(phone.panel_ppi, Ordering::Relaxed);
             }
+            if identity::phone() && eq(program, c"/sbin/launchd") {
+                let phone = identity::get();
+                let width = match iokit::g_panel_width.load(Ordering::Relaxed) {
+                    0 => phone.panel_width,
+                    v => v,
+                };
+                let height = match iokit::g_panel_height.load(Ordering::Relaxed) {
+                    0 => phone.panel_height,
+                    v => v,
+                };
+                let scale = identity::display_scale();
+                if crate::sync_display_mode_cache(root_path, width, height, scale) {
+                    logf!(
+                        "ikernel: display: cleared MobileGestalt cache for display mode %ux%u@%u",
+                        width,
+                        height,
+                        scale
+                    );
+                }
+            }
             // Determine System-volume seal policy once from the host-selected guest root and preserve it across all
             // guest fork/exec calls (never derived from guest Mach-O metadata).
             darwin::g_macos_ssv.store(identity::mac(), Ordering::Relaxed);
@@ -422,12 +510,15 @@ mod main_cpp {
             }
             // Set the boot epoch and session ID once, before any guest process is forked.
             crate::commpage::init_session();
+            crate::features::init();
             shm::init();
+            crate::home_cores::init();
             iokit::init_panel_power();
             battery::init(); // before the first fork: every guest process reads the same report
             crate::baseband::init();
             crate::brightness::init();
             iokit::init();
+            hostlink::init(); // before the first fork: any process sets a sensor's rate, one has the panel link
             if !battery_socket.is_null() && hostlink::serve_battery(cstr(battery_socket)) && !battery::wait_for_report()
             {
                 logf!("ikernel: battery link: no initial reading");
@@ -443,6 +534,7 @@ mod main_cpp {
             }
             ipc::init(first_pid);
             proc::init_first(first_pid);
+            crate::sysv_sem::init();
             memobj::init();
             iosurface::init();
             iokit::init_input();
@@ -471,5 +563,103 @@ mod main_cpp {
             gargv[gargc] = null();
             proc::exec_image(cstr(program), gargv.as_ptr(), envs.as_ptr());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sync_display_mode_cache;
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("ikernel-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ultra_steady_state_leaves_mobilegestalt_and_springboard_prefs_untouched() {
+        let dir = TempDir::new("ultra-steady");
+        let root = dir.path().join("rootfs");
+        let fixed = root.join(
+            "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+        );
+        let springboard = root.join("Library/Managed Preferences/mobile/com.apple.springboard.plist");
+        std::fs::create_dir_all(fixed.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(springboard.parent().unwrap()).unwrap();
+        std::fs::write(&fixed, b"cached-ultra-gestalt").unwrap();
+        std::fs::write(&springboard, b"existing-managed-pref").unwrap();
+        // S24/S25/S26 Ultra steady-state marker already recorded.
+        std::fs::write(dir.path().join("display-mode"), b"1440x3120@3\n").unwrap();
+
+        assert!(!sync_display_mode_cache(&root, 1440, 3120, 3));
+        assert_eq!(std::fs::read(&fixed).unwrap(), b"cached-ultra-gestalt");
+        assert_eq!(std::fs::read(&springboard).unwrap(), b"existing-managed-pref");
+    }
+
+    #[test]
+    fn panel_shape_change_drops_fixed_and_uuid_mobilegestalt_caches_without_touching_springboard() {
+        let dir = TempDir::new("shape-change");
+        let root = dir.path().join("rootfs");
+        let fixed = root.join(
+            "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+        );
+        let uuid = root.join(
+            "private/var/containers/Shared/SystemGroup/11111111-2222-3333-4444-555555555555/Library/Caches/com.apple.MobileGestalt.plist",
+        );
+        let springboard = root.join("Library/Managed Preferences/mobile/com.apple.springboard.plist");
+        std::fs::create_dir_all(fixed.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(uuid.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(springboard.parent().unwrap()).unwrap();
+        std::fs::write(&fixed, b"old-fixed").unwrap();
+        std::fs::write(&uuid, b"old-uuid").unwrap();
+        std::fs::write(&springboard, b"keep-me").unwrap();
+        std::fs::write(dir.path().join("display-mode"), b"1440x3120@3\n").unwrap();
+
+        // Shape change (e.g. Fold cover -> inner, or --panel override): drops both caches and updates marker.
+        assert!(sync_display_mode_cache(&root, 1812, 2176, 3));
+        assert!(!fixed.exists());
+        assert!(!uuid.exists());
+        assert_eq!(std::fs::read_to_string(dir.path().join("display-mode")).unwrap(), "1812x2176@3\n");
+        assert_eq!(std::fs::read(&springboard).unwrap(), b"keep-me");
+
+        // Subsequent boot with the same shape does not touch a newly generated cache.
+        std::fs::write(&fixed, b"fresh-cache").unwrap();
+        assert!(!sync_display_mode_cache(&root, 1812, 2176, 3));
+        assert_eq!(std::fs::read(&fixed).unwrap(), b"fresh-cache");
+
+        // Scale change also invalidates.
+        assert!(sync_display_mode_cache(&root, 1812, 2176, 2));
+        assert!(!fixed.exists());
+        assert_eq!(std::fs::read_to_string(dir.path().join("display-mode")).unwrap(), "1812x2176@2\n");
+    }
+
+    #[test]
+    fn display_mode_cache_refuses_symlinks() {
+        let dir = TempDir::new("symlink-guard");
+        let root = dir.path().join("rootfs");
+        let victim = dir.path().join("outside-file");
+        std::fs::write(&victim, b"do-not-delete").unwrap();
+        let fixed = root.join(
+            "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+        );
+        std::fs::create_dir_all(fixed.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&victim, &fixed).unwrap();
+
+        assert!(!sync_display_mode_cache(&root, 1080, 2340, 3));
+        assert!(victim.exists(), "symlink target outside root must never be unlinked");
+        assert!(!dir.path().join("display-mode").exists());
     }
 }

@@ -1136,24 +1136,36 @@ fn probe_reims_sdk(clang: impl Fn() -> Command, obj_dir: &Path) -> Result<Vec<&'
     Ok(flags)
 }
 
-fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>> {
-    let bundle_src = rvg.join("guest/bundle");
-    let compat = idroid_src.join("gpu/bundle/compat");
-    let obj_dir = ctx.cache.join("gpu/bundle/obj");
-    let _ = fs::remove_dir_all(&obj_dir);
-    fs::create_dir_all(&obj_dir).map_err(|e| format!("{}: {e}", obj_dir.display()))?;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BundleUnitKind {
+    Cpp,
+    ObjCpp,
+    ObjC,
+}
 
-    let clangxx = ctx.root.join("scripts/ios/ios-clang++");
-    let ios_min = std::env::var("IOS_MIN").unwrap_or_else(|_| "27.0".to_owned());
-    let target = format!("arm64e-apple-ios{ios_min}");
-    let clang = || {
-        let mut cmd = Command::new(&clangxx);
-        cmd.current_dir(&ctx.root).env("IOS_MIN", &ios_min).env("IOS_TARGET", &target).args(["-target", &target]);
-        cmd
-    };
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BundleUnit {
+    pub source: PathBuf,
+    pub kind: BundleUnitKind,
+}
 
-    let mut units: Vec<(PathBuf, bool)> =
-        BUNDLE_CORE_CPP.iter().map(|name| (bundle_src.join("src").join(format!("{name}.cpp")), false)).collect();
+/// Collect the compilation units for `reims-graphics.bundle` in deterministic order:
+/// Reims C++ core sources, Reims Objective-C++ sources, iDroid's SpringBoard Home Screen
+/// clock-icon ticking hook (`gpu/bundle/clock_icon_ticks.m`, iDroid #2808), and OneiOS's
+/// `DisplayLinks.inc` when present.
+pub(crate) fn bundle_units(
+    repo_root: &Path,
+    idroid_src: &Path,
+    bundle_src: &Path,
+    obj_dir: &Path,
+) -> Result<Vec<BundleUnit>> {
+    let mut units: Vec<BundleUnit> = BUNDLE_CORE_CPP
+        .iter()
+        .map(|name| BundleUnit {
+            source: bundle_src.join("src").join(format!("{name}.cpp")),
+            kind: BundleUnitKind::Cpp,
+        })
+        .collect();
     let mut mm_files = Vec::new();
     for entry in fs::read_dir(bundle_src.join("src")).map_err(|e| format!("{}: {e}", bundle_src.display()))? {
         let path = entry.map_err(|e| format!("{}: {e}", bundle_src.display()))?.path();
@@ -1163,15 +1175,102 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
     }
     mm_files.sort();
     for mm in mm_files {
-        units.push((mm, true));
+        units.push(BundleUnit { source: mm, kind: BundleUnitKind::ObjCpp });
     }
-    let dl_inc = ctx.root.join("userland/metal/DisplayLinks.inc");
+    let clock_ticks = idroid_src.join("gpu/bundle/clock_icon_ticks.m");
+    if !clock_ticks.is_file() {
+        return Err(format!("missing required iDroid GPU bundle source {}", clock_ticks.display()));
+    }
+    units.push(BundleUnit { source: clock_ticks, kind: BundleUnitKind::ObjC });
+
+    let dl_inc = repo_root.join("userland/metal/DisplayLinks.inc");
     if dl_inc.is_file() {
         let dl_mm = obj_dir.join("OneiOSDisplayLinks.mm");
         fs::write(&dl_mm, format!("#include \"{}\"\n", dl_inc.display()))
             .map_err(|e| format!("{}: {e}", dl_mm.display()))?;
-        units.push((dl_mm, true));
+        units.push(BundleUnit { source: dl_mm, kind: BundleUnitKind::ObjCpp });
     }
+    Ok(units)
+}
+
+/// Select the iOS compiler driver (`ios-clang` or `ios-clang++`) and arguments for one bundle unit.
+pub(crate) fn bundle_compile_spec(
+    unit: &BundleUnit,
+    compat: &Path,
+    src_inc: &Path,
+    wire_inc: &Path,
+    prefix_hdr: &Path,
+    sdk_compat_hdr: Option<&Path>,
+    sdk_flags: &[&str],
+    obj: &Path,
+) -> (&'static str, Vec<std::ffi::OsString>) {
+    use std::ffi::OsString;
+    let mut args: Vec<OsString> = Vec::new();
+    let driver = match unit.kind {
+        BundleUnitKind::ObjC => {
+            for flag in ["-Os", "-Wall", "-Wextra", "-Werror", "-fobjc-arc"] {
+                args.push(flag.into());
+            }
+            "ios-clang"
+        }
+        BundleUnitKind::Cpp | BundleUnitKind::ObjCpp => {
+            for flag in ["-std=c++17", "-Os", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-ferror-limit=0"]
+            {
+                args.push(flag.into());
+            }
+            for inc in [compat, src_inc, wire_inc] {
+                args.push("-I".into());
+                args.push(inc.as_os_str().to_owned());
+            }
+            if unit.kind == BundleUnitKind::ObjCpp {
+                for flag in [
+                    "-fobjc-arc",
+                    "-Wno-unguarded-availability-new",
+                    "-Wno-deprecated-declarations",
+                    "-Wno-objc-protocol-method-implementation",
+                    "-Wno-protocol",
+                    "-Wno-incomplete-implementation",
+                    "-Wno-objc-protocol-property-synthesis",
+                    "-include",
+                ] {
+                    args.push(flag.into());
+                }
+                args.push(prefix_hdr.as_os_str().to_owned());
+                if let Some(compat_hdr) = sdk_compat_hdr {
+                    for flag in sdk_flags {
+                        args.push((*flag).into());
+                    }
+                    args.push("-include".into());
+                    args.push(compat_hdr.as_os_str().to_owned());
+                }
+            }
+            "ios-clang++"
+        }
+    };
+    args.push("-c".into());
+    args.push(unit.source.as_os_str().to_owned());
+    args.push("-o".into());
+    args.push(obj.as_os_str().to_owned());
+    (driver, args)
+}
+
+fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>> {
+    let bundle_src = rvg.join("guest/bundle");
+    let compat = idroid_src.join("gpu/bundle/compat");
+    let obj_dir = ctx.cache.join("gpu/bundle/obj");
+    let _ = fs::remove_dir_all(&obj_dir);
+    fs::create_dir_all(&obj_dir).map_err(|e| format!("{}: {e}", obj_dir.display()))?;
+
+    let ios_min = std::env::var("IOS_MIN").unwrap_or_else(|_| "27.0".to_owned());
+    let target = format!("arm64e-apple-ios{ios_min}");
+    let ios_cmd = |driver: &str| {
+        let mut cmd = Command::new(ctx.root.join("scripts/ios").join(driver));
+        cmd.current_dir(&ctx.root).env("IOS_MIN", &ios_min).env("IOS_TARGET", &target).args(["-target", &target]);
+        cmd
+    };
+    let clangxx = || ios_cmd("ios-clang++");
+
+    let units = bundle_units(&ctx.root, idroid_src, &bundle_src, &obj_dir)?;
 
     job::step("compile reims-graphics.bundle (iOS arm64e)");
     let progress = job::Progress::new("compile reims-graphics.bundle", "objects", units.len() as u64);
@@ -1179,42 +1278,22 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
     let src_inc = bundle_src.join("src");
     let prefix_hdr = compat.join("RgfxIOSPrefix.h");
     let sdk_compat_hdr = src_inc.join("RgfxSdkCompat.h");
-    let has_sdk_compat = sdk_compat_hdr.is_file();
-    let sdk_flags = if has_sdk_compat { probe_reims_sdk(&clang, &obj_dir)? } else { Vec::new() };
+    let sdk_compat = sdk_compat_hdr.is_file().then_some(sdk_compat_hdr.as_path());
+    let sdk_flags = if sdk_compat.is_some() { probe_reims_sdk(&clangxx, &obj_dir)? } else { Vec::new() };
 
-    let compile_result = run_parallel(&units, ctx.jobs, |(src_path, is_objc)| {
-        let stem = src_path
+    let compile_result = run_parallel(&units, ctx.jobs, |unit| {
+        let stem = unit
+            .source
             .file_stem()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| format!("non-UTF-8 source name {}", src_path.display()))?;
+            .ok_or_else(|| format!("non-UTF-8 source name {}", unit.source.display()))?;
         let obj = obj_dir.join(format!("{stem}.o"));
         let log = obj_dir.join(format!("{stem}.log"));
-        let mut cmd = clang();
-        cmd.args(["-std=c++17", "-Os", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-ferror-limit=0"])
-            .arg("-I")
-            .arg(&compat)
-            .arg("-I")
-            .arg(&src_inc)
-            .arg("-I")
-            .arg(&wire_inc);
-        if *is_objc {
-            cmd.args([
-                "-fobjc-arc",
-                "-Wno-unguarded-availability-new",
-                "-Wno-deprecated-declarations",
-                "-Wno-objc-protocol-method-implementation",
-                "-Wno-protocol",
-                "-Wno-incomplete-implementation",
-                "-Wno-objc-protocol-property-synthesis",
-                "-include",
-            ])
-            .arg(&prefix_hdr);
-            if has_sdk_compat {
-                cmd.args(&sdk_flags).arg("-include").arg(&sdk_compat_hdr);
-            }
-        }
-        cmd.arg("-c").arg(src_path).arg("-o").arg(&obj);
-        logged(&mut cmd, &log, &format!("ios-clang++ ({stem})"), |_| {})?;
+        let (driver, args) =
+            bundle_compile_spec(unit, &compat, &src_inc, &wire_inc, &prefix_hdr, sdk_compat, &sdk_flags, &obj);
+        let mut cmd = ios_cmd(driver);
+        cmd.args(&args);
+        logged(&mut cmd, &log, &format!("{driver} ({stem})"), |_| {})?;
         progress.add(1);
         Ok(())
     });
@@ -1224,8 +1303,8 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
     compile_result?;
 
     let mut objects = Vec::new();
-    for (src_path, _) in &units {
-        let stem = src_path.file_stem().and_then(|s| s.to_str()).expect("validated above");
+    for unit in &units {
+        let stem = unit.source.file_stem().and_then(|s| s.to_str()).expect("validated above");
         objects.push(obj_dir.join(format!("{stem}.o")));
     }
 
@@ -1235,7 +1314,7 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
     fs::create_dir_all(&out_bundle).map_err(|e| format!("{}: {e}", out_bundle.display()))?;
     let binary = out_bundle.join("reims-graphics");
 
-    let mut link = clang();
+    let mut link = clangxx();
     link.args([
         "-fobjc-arc",
         "-bundle",
@@ -1653,5 +1732,91 @@ int main() {}
         let (parts, sources) = resolve_parts(&[GpuPart::Bundle]);
         assert_eq!(parts, [GpuPart::Bundle]);
         assert_eq!(sources, ["reims-vgpu"]);
+    }
+
+    #[test]
+    fn bundle_units_include_clock_icon_ticks_as_objc_and_compile_with_ios_clang() {
+        let root = std::env::temp_dir().join(format!("oneios-gpu-bundle-units-{}", std::process::id()));
+        let _cleanup = job::temp(root.clone());
+        let repo_root = root.join("repo");
+        let idroid_src = root.join("idroid");
+        let bundle_src = root.join("rvg/guest/bundle");
+        let obj_dir = root.join("obj");
+        fs::create_dir_all(bundle_src.join("src")).unwrap();
+        fs::create_dir_all(idroid_src.join("gpu/bundle")).unwrap();
+        fs::create_dir_all(repo_root.join("userland/metal")).unwrap();
+        fs::create_dir_all(&obj_dir).unwrap();
+
+        fs::write(bundle_src.join("src/RgfxMetalDevice.mm"), "").unwrap();
+        fs::write(bundle_src.join("src/RgfxTexture.mm"), "").unwrap();
+        fs::write(repo_root.join("userland/metal/DisplayLinks.inc"), "// links\n").unwrap();
+
+        // Missing clock_icon_ticks.m must fail loudly rather than silently dropping iDroid #2808.
+        let err = bundle_units(&repo_root, &idroid_src, &bundle_src, &obj_dir).unwrap_err();
+        assert!(err.contains("clock_icon_ticks.m"), "unexpected error: {err}");
+
+        let clock_src = idroid_src.join("gpu/bundle/clock_icon_ticks.m");
+        fs::write(&clock_src, "// clock ticks\n").unwrap();
+
+        let units = bundle_units(&repo_root, &idroid_src, &bundle_src, &obj_dir).unwrap();
+        assert_eq!(units.len(), BUNDLE_CORE_CPP.len() + 2 + 1 + 1);
+        assert!(units[..BUNDLE_CORE_CPP.len()].iter().all(|u| u.kind == BundleUnitKind::Cpp));
+
+        let clock_unit = units.iter().find(|u| u.source == clock_src).expect("clock_icon_ticks.m included");
+        assert_eq!(clock_unit.kind, BundleUnitKind::ObjC);
+        assert!(units
+            .iter()
+            .any(|u| u.source == obj_dir.join("OneiOSDisplayLinks.mm") && u.kind == BundleUnitKind::ObjCpp));
+
+        let compat = idroid_src.join("gpu/bundle/compat");
+        let src_inc = bundle_src.join("src");
+        let wire_inc = root.join("rvg/crates/reims-vgpu-graphics/include");
+        let prefix = compat.join("RgfxIOSPrefix.h");
+        let sdk_compat = src_inc.join("RgfxSdkCompat.h");
+
+        let (driver, args) = bundle_compile_spec(
+            clock_unit,
+            &compat,
+            &src_inc,
+            &wire_inc,
+            &prefix,
+            Some(&sdk_compat),
+            &["-DRGFX_IOS_SDK_PROBED"],
+            &obj_dir.join("clock_icon_ticks.o"),
+        );
+        assert_eq!(driver, "ios-clang");
+        let strings: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            strings,
+            [
+                "-Os",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fobjc-arc",
+                "-c",
+                &clock_src.to_string_lossy(),
+                "-o",
+                &obj_dir.join("clock_icon_ticks.o").to_string_lossy(),
+            ]
+        );
+        assert!(!strings.iter().any(|s| s == "-std=c++17"));
+
+        let mm_unit = units.iter().find(|u| u.source == bundle_src.join("src/RgfxMetalDevice.mm")).unwrap();
+        let (mm_driver, mm_args) = bundle_compile_spec(
+            mm_unit,
+            &compat,
+            &src_inc,
+            &wire_inc,
+            &prefix,
+            Some(&sdk_compat),
+            &["-DRGFX_IOS_SDK_PROBED"],
+            &obj_dir.join("RgfxMetalDevice.o"),
+        );
+        assert_eq!(mm_driver, "ios-clang++");
+        assert!(mm_args.iter().any(|a| a == "-std=c++17"));
+        assert!(mm_args.iter().any(|a| a == "-fobjc-arc"));
+        assert!(mm_args.iter().any(|a| a == prefix.as_os_str()));
+        assert!(mm_args.iter().any(|a| a == "-DRGFX_IOS_SDK_PROBED"));
     }
 }

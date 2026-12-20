@@ -2,7 +2,8 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -11,14 +12,33 @@ use plist::{Dictionary, Value};
 
 use crate::flags::FlagSet;
 use crate::launchd::{disabled_labels, ensure_own_jobs, is_watch, prune_launchd_cache, LAUNCHD_REENABLED_LABELS};
-use crate::plistx::{b, dict, int, marshal_xml_indent, s, str_field, strs, unmarshal, write_plist, write_xml_plist};
-use crate::util::{
-    chmod, errno_text, errorf, last_lines, mkdir_all, path_err, read_file, remove, remove_all, rename, symlink, touch,
-    write_file_atomic, Error, Result,
+use crate::plistx::{
+    b, dict, int, marshal_binary, marshal_xml, marshal_xml_indent, s, str_field, strs, unmarshal, write_plist,
+    write_xml_plist,
 };
+use crate::util::{
+    chmod, errno_text, errorf, last_lines, mkdir_all, path_err, read_file, read_guest_meta_xattrs, remove, remove_all,
+    rename, symlink, touch, write_file_atomic, write_file_atomic_mode, write_file_atomic_with_xattrs, Error, Result,
+};
+
+pub const SPRINGBOARD_MANAGED_REL_PATH: &str = "private/var/Managed Preferences/mobile/com.apple.springboard.plist";
+pub const ISLAND_FILL_KEY: &str = "SBAlwaysRenderSystemApertureFillOnGPU";
+pub const DEEP_FRAMEBUFFER_KEY: &str = "CAEnableDeepFramebuffer";
+pub const ARKIT_PLANE_ML_KEY: &str = "com.apple.arkit.planeEstimation.mlOnANEDevices";
+
+const MALFORMED_MANAGED_GLOBAL_PREFS_PREFIX: &str = "malformed managed global preferences";
+
+fn is_malformed_managed_global_prefs(err: &Error) -> bool {
+    matches!(err, Error::Msg(m) if m.starts_with(MALFORMED_MANAGED_GLOBAL_PREFS_PREFIX))
+}
 
 /// Prepare the restore-time Data tree, preserving files that the guest has created.
 pub fn prepare_data(root: &Path, ikernel: &str, lockscreen: bool) -> Result<()> {
+    prepare_data_with_island_fill(root, ikernel, lockscreen, "no")
+}
+
+/// Prepare the restore-time Data tree with explicit Dynamic Island fill handling (`"yes"`, `"no"`, or `"keep"`).
+pub fn prepare_data_with_island_fill(root: &Path, ikernel: &str, lockscreen: bool, island_fill: &str) -> Result<()> {
     let v = root.join("private/var");
     let xarts = root.join("private/xarts");
     mkdir_all(&xarts, 0o755)?;
@@ -92,8 +112,17 @@ pub fn prepare_data(root: &Path, ikernel: &str, lockscreen: bool) -> Result<()> 
     mkdir_all(&managed, 0o755)?;
     // OneiOS forwards the physical Power Button (IDKY 0x0c/0x30) and hardware DT2W (KEY_WAKEUP):
     // never leave SBDontLockEver=true in Managed Preferences, which prevents SpringBoard from locking.
+    // Preserve unrelated managed keys, plist format, host mode, and guest xattrs.
     let _ = lockscreen;
-    clear_dont_lock_ever(&v)?;
+    if island_fill == "keep" {
+        match fs::symlink_metadata(root.join(SPRINGBOARD_MANAGED_REL_PATH)) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => eprintln!("fwprep: cannot stat SpringBoard managed preferences: {err}"),
+        }
+    } else if let Err(err) = sync_springboard_managed_prefs(root, true, true, island_fill == "yes" && !watch) {
+        eprintln!("fwprep: cannot update SpringBoard managed preferences: {err}");
+    }
     let ca_fb_prefs = dict([
         ("CAEnableDeepFramebuffer", b(false)),
         ("CAEnableFramebufferCompression", b(false)),
@@ -114,8 +143,13 @@ pub fn prepare_data(root: &Path, ikernel: &str, lockscreen: bool) -> Result<()> 
     write_plist(prefs.join("com.apple.coreanimation.plist"), &ca_medina_prefs)?;
     write_plist(root_prefs.join("com.apple.coreanimation.plist"), &ca_medina_prefs)?;
     write_plist(managed.join("com.apple.coreanimation.plist"), &ca_medina_prefs)?;
-    write_plist(managed.join(".GlobalPreferences.plist"), &ca_fb_prefs)?;
-    apply_hosted_ios_prefs(&v)?;
+    if let Err(err) = seed_managed_global_prefs(root, watch) {
+        if !is_malformed_managed_global_prefs(&err) {
+            return Err(err);
+        }
+        eprintln!("fwprep: keeping damaged managed global preferences: {err}");
+    }
+    apply_hosted_ios_prefs_inner(&v, island_fill != "keep")?;
     if !watch {
         // Seed only new domains here. sync-v54 handles the guarded merge
         // of existing guest files, including their ownership metadata.
@@ -192,30 +226,200 @@ fn merge_plist_defaults(path: impl AsRef<Path>, entries: &[(&str, Value)]) -> Re
     Ok(())
 }
 
+/// Seeds the managed global preferences a root needs, keeping any values already set in
+/// `/private/var/Managed Preferences/mobile/.GlobalPreferences.plist`:
+///
+/// - `CAEnableDeepFramebuffer=false` (plus OneiOS's framebuffer/IOSurface compression disables):
+///   keeps Core Animation on an 8-bit linear BGRA framebuffer.
+/// - `com.apple.arkit.planeEstimation.mlOnANEDevices=false` (iPhone/iPad):
+///   `-[ARWorldTrackingConfiguration init]` defaults ML plane estimation to true even when
+///   `HasAppleNeuralEngine` is false; without ANE, `ARSISemanticSegmentationTechnique` aborts.
+pub fn seed_managed_global_prefs(root: &Path, watch: bool) -> Result<()> {
+    seed_managed_global_prefs_var(&root.join("private/var"), watch)
+}
+
+fn seed_managed_global_prefs_var(v: &Path, watch: bool) -> Result<()> {
+    let path = v.join("Managed Preferences/mobile/.GlobalPreferences.plist");
+    let mut want = Dictionary::new();
+    want.insert(DEEP_FRAMEBUFFER_KEY.into(), b(false));
+    want.insert("CAEnableFramebufferCompression".into(), b(false));
+    want.insert("CAEnableIOSurfaceCompression".into(), b(false));
+    if !watch {
+        want.insert(ARKIT_PLANE_ML_KEY.into(), b(false));
+    }
+    let mut missing = Dictionary::new();
+    match read_file(&path) {
+        Ok(raw) => {
+            let doc = unmarshal(&raw)
+                .map_err(|err| errorf!("{MALFORMED_MANAGED_GLOBAL_PREFS_PREFIX}: {}: {err}", path.display()))?;
+            let prefs = doc.into_dictionary().ok_or_else(|| {
+                errorf!("{MALFORMED_MANAGED_GLOBAL_PREFS_PREFIX}: {}: not a dictionary", path.display())
+            })?;
+            for (k, val) in want {
+                if !prefs.contains_key(&k) {
+                    missing.insert(k, val);
+                }
+            }
+            if missing.is_empty() {
+                return Ok(());
+            }
+        }
+        Err(err) if err.is_not_exist() => {
+            missing = want;
+        }
+        Err(err) => return Err(err),
+    }
+    crate::locale::merge_plist(&path, &missing)
+}
+
+/// Updates `SBAlwaysRenderSystemApertureFillOnGPU` in SpringBoard's managed preferences for `fwprep job`.
+pub fn sync_springboard_island_fill(root: &Path, fill: bool) -> Result<()> {
+    sync_springboard_managed_prefs(root, false, false, fill)
+}
+
+/// Updates SpringBoard's managed preferences in place, preserving unrelated keys, plist format,
+/// host mode, and guest xattrs (`user.idroid.mode`, `user.idroid.owner`).
+///
+/// When `set_lockscreen` is true (`fwprep data`), `SBDontLockEver` tracks `!lockscreen` and an
+/// empty resulting plist is removed. When `set_lockscreen` is false (`fwprep job`), missing,
+/// empty, or 1-key files left by an earlier build that overwrote this plist recover
+/// `SBDontLockEver` so existing app roots do not stay on the Lock Screen.
+/// Corrupt, symlinked, or non-dictionary files are left untouched and reported.
+pub fn sync_springboard_managed_prefs(root: &Path, set_lockscreen: bool, lockscreen: bool, fill: bool) -> Result<()> {
+    let path = root.join(SPRINGBOARD_MANAGED_REL_PATH);
+    let info = match fs::symlink_metadata(&path) {
+        Ok(info) => info,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut doc = Dictionary::new();
+            if !set_lockscreen || !lockscreen {
+                doc.insert("SBDontLockEver".into(), b(true));
+            }
+            if fill {
+                doc.insert(ISLAND_FILL_KEY.into(), b(true));
+            }
+            if doc.is_empty() {
+                return Ok(());
+            }
+            if let Some(parent) = path.parent() {
+                mkdir_all(parent, 0o755)?;
+            }
+            let data = marshal_binary(&Value::Dictionary(doc))?;
+            return write_file_atomic_mode(&path, &data, 0o644);
+        }
+        Err(err) => return Err(path_err("lstat", &path)(err)),
+    };
+    if !info.file_type().is_file() {
+        return Err(errorf!("{SPRINGBOARD_MANAGED_REL_PATH}: not a regular file"));
+    }
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(path_err("open", &path))?;
+    let finfo = f.metadata().map_err(path_err("stat", &path))?;
+    if !finfo.file_type().is_file() {
+        return Err(errorf!("{SPRINGBOARD_MANAGED_REL_PATH}: not a regular file"));
+    }
+    let xattrs = read_guest_meta_xattrs(f.as_raw_fd());
+    let mut raw = Vec::new();
+    f.read_to_end(&mut raw).map_err(path_err("read", &path))?;
+    drop(f);
+
+    let is_binary = raw.starts_with(b"bplist");
+    let mut doc = unmarshal(&raw)
+        .map_err(|err| errorf!("{SPRINGBOARD_MANAGED_REL_PATH}: {err}"))?
+        .into_dictionary()
+        .ok_or_else(|| errorf!("{SPRINGBOARD_MANAGED_REL_PATH}: not a dictionary"))?;
+    let has_fill = doc.contains_key(ISLAND_FILL_KEY);
+    let mut changed = false;
+    if set_lockscreen {
+        if lockscreen {
+            if doc.remove("SBDontLockEver").is_some() {
+                changed = true;
+            }
+        } else if doc.get("SBDontLockEver").and_then(Value::as_boolean) != Some(true) {
+            doc.insert("SBDontLockEver".into(), b(true));
+            changed = true;
+        }
+    } else if doc.is_empty() || (doc.len() == 1 && has_fill) {
+        // Earlier builds overwrote this plist with only SBAlwaysRenderSystemApertureFillOnGPU.
+        doc.insert("SBDontLockEver".into(), b(true));
+        changed = true;
+    }
+    if fill {
+        if doc.get(ISLAND_FILL_KEY).and_then(Value::as_boolean) != Some(true) {
+            doc.insert(ISLAND_FILL_KEY.into(), b(true));
+            changed = true;
+        }
+    } else if has_fill {
+        doc.remove(ISLAND_FILL_KEY);
+        changed = true;
+    }
+    if !changed {
+        return Ok(());
+    }
+    if doc.is_empty() {
+        if let Err(err) = remove(&path) {
+            if !err.is_not_exist() {
+                return Err(err);
+            }
+        }
+        return Ok(());
+    }
+    let val = Value::Dictionary(doc);
+    let data = if is_binary { marshal_binary(&val)? } else { marshal_xml(&val)? };
+    let mode = finfo.permissions().mode() & 0o777;
+    write_file_atomic_with_xattrs(&path, &data, if mode == 0 { 0o644 } else { mode }, &xattrs)
+}
+
 /// Removes `SBDontLockEver` from `Managed Preferences/mobile/com.apple.springboard.plist` (deleting the file if no
 /// other keys remain) so SpringBoard accepts physical Power Button lock/wake presses and Always-On Display.
+/// Preserves unrelated keys (including `SBAlwaysRenderSystemApertureFillOnGPU`), plist format, host mode, and
+/// guest xattrs (`user.idroid.mode`, `user.idroid.owner`); symlinked, corrupt, or non-dictionary files are left untouched.
 pub fn clear_dont_lock_ever(v: &Path) -> Result<()> {
     let path = v.join("Managed Preferences/mobile/com.apple.springboard.plist");
-    let raw = match read_file(&path) {
-        Ok(raw) => raw,
-        Err(err) if err.is_not_exist() => return Ok(()),
-        Err(err) => return Err(err),
+    let info = match fs::symlink_metadata(&path) {
+        Ok(info) => info,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(path_err("lstat", &path)(err)),
     };
-    let mut map = match unmarshal(&raw).ok().and_then(Value::into_dictionary) {
-        Some(map) => map,
-        None => {
-            let _ = remove(&path);
-            return Ok(());
-        }
-    };
+    if !info.file_type().is_file() {
+        return Err(errorf!("{SPRINGBOARD_MANAGED_REL_PATH}: not a regular file"));
+    }
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(path_err("open", &path))?;
+    let finfo = f.metadata().map_err(path_err("stat", &path))?;
+    if !finfo.file_type().is_file() {
+        return Err(errorf!("{SPRINGBOARD_MANAGED_REL_PATH}: not a regular file"));
+    }
+    let xattrs = read_guest_meta_xattrs(f.as_raw_fd());
+    let mut raw = Vec::new();
+    f.read_to_end(&mut raw).map_err(path_err("read", &path))?;
+    drop(f);
+
+    let is_binary = raw.starts_with(b"bplist");
+    let mut map = unmarshal(&raw)
+        .map_err(|err| errorf!("{SPRINGBOARD_MANAGED_REL_PATH}: {err}"))?
+        .into_dictionary()
+        .ok_or_else(|| errorf!("{SPRINGBOARD_MANAGED_REL_PATH}: not a dictionary"))?;
     if map.remove("SBDontLockEver").is_none() {
         return Ok(());
     }
     if map.is_empty() {
-        let _ = remove(&path);
+        if let Err(err) = remove(&path) {
+            if !err.is_not_exist() {
+                return Err(err);
+            }
+        }
         return Ok(());
     }
-    write_plist(path, &Value::Dictionary(map))
+    let val = Value::Dictionary(map);
+    let data = if is_binary { marshal_binary(&val)? } else { marshal_xml(&val)? };
+    let mode = finfo.permissions().mode() & 0o777;
+    write_file_atomic_with_xattrs(&path, &data, if mode == 0 { 0o644 } else { mode }, &xattrs)
 }
 
 /// Ported hosted OneiOS `userland/config/prefs.toml` preferences for iPhone18,2 (24B156):
@@ -224,13 +428,27 @@ pub fn clear_dont_lock_ever(v: &Path) -> Result<()> {
 /// disables mini-buddy prompts, enables Always-On Display defaults, clears `SBDontLockEver` so Power Button
 /// lock/wake works, and keeps the display from auto-dimming/idle-sleeping unattended.
 pub fn apply_hosted_ios_prefs(v: &Path) -> Result<()> {
+    apply_hosted_ios_prefs_inner(v, true)
+}
+
+fn apply_hosted_ios_prefs_inner(v: &Path, clear_lock: bool) -> Result<()> {
     let prefs = v.join("mobile/Library/Preferences");
     let root_prefs = v.join("root/Library/Preferences");
     let sys_prefs = v.join("preferences");
     mkdir_all(&prefs, 0o755)?;
     mkdir_all(&root_prefs, 0o755)?;
     mkdir_all(&sys_prefs, 0o755)?;
-    clear_dont_lock_ever(v)?;
+    if clear_lock {
+        if let Err(err) = clear_dont_lock_ever(v) {
+            eprintln!("fwprep: cannot update SpringBoard managed preferences: {err}");
+        }
+    }
+    if let Err(err) = seed_managed_global_prefs_var(v, false) {
+        if !is_malformed_managed_global_prefs(&err) {
+            return Err(err);
+        }
+        eprintln!("fwprep: keeping damaged managed global preferences: {err}");
+    }
 
     let poster_exceptions = dict([
         ("com.apple.purplebuddy", Value::Real(100.0)),
@@ -745,9 +963,14 @@ pub fn data_cmd(args: &[String]) -> Result<()> {
     flags.string("root", "", "the root");
     flags.string("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk");
     flags.bool("lockscreen", false, "keep the phone's lock screen");
+    flags.string("island-fill", "no", "yes, no, or keep: draw the idle Dynamic Island pill in SpringBoard");
     flags.parse(args)?;
     let root = flags.get_str("root");
+    let island_fill = flags.get_str("island-fill");
     if root.is_empty() || flags.narg() != 0 {
+        return Err(Error::Usage);
+    }
+    if !matches!(island_fill.as_str(), "yes" | "no" | "keep") {
         return Err(Error::Usage);
     }
     let root = Path::new(&root);
@@ -760,7 +983,7 @@ pub fn data_cmd(args: &[String]) -> Result<()> {
     if ikernel.is_empty() {
         return Err(Error::Usage);
     }
-    prepare_data(root, &ikernel, flags.get_bool("lockscreen"))
+    prepare_data_with_island_fill(root, &ikernel, flags.get_bool("lockscreen"), &island_fill)
 }
 
 #[cfg(test)]
@@ -1187,5 +1410,355 @@ mod tests {
                 "{rel}"
             );
         }
+        let managed_global =
+            unmarshal(&fs::read(v.join("Managed Preferences/mobile/.GlobalPreferences.plist")).unwrap()).unwrap();
+        assert_eq!(
+            managed_global.as_dictionary().unwrap().get(ARKIT_PLANE_ML_KEY).and_then(Value::as_boolean),
+            Some(false)
+        );
+    }
+
+    fn read_sb_plist(path: &Path) -> (Dictionary, bool) {
+        let raw = fs::read(path).unwrap();
+        let is_binary = raw.starts_with(b"bplist");
+        let doc = unmarshal(&raw).unwrap().into_dictionary().unwrap();
+        (doc, is_binary)
+    }
+
+    #[test]
+    fn test_sync_springboard_island_fill_binary() {
+        let root = TempDir::new();
+        let path = root.join(SPRINGBOARD_MANAGED_REL_PATH);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let initial = marshal_binary(&dict([("SBDontLockEver", b(true)), ("SBDisallowGlassTime", b(true))])).unwrap();
+        fs::write(&path, &initial).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Off/activities boot with key absent: no-op, bytes and mode preserved.
+        sync_springboard_island_fill(root.path(), false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), initial);
+
+        // Always boot: adds island fill key, keeps fwprep keys, binary format, and 0600 mode.
+        sync_springboard_island_fill(root.path(), true).unwrap();
+        let (doc, is_binary) = read_sb_plist(&path);
+        assert!(is_binary);
+        assert_eq!(doc.get("SBDontLockEver"), Some(&b(true)));
+        assert_eq!(doc.get("SBDisallowGlassTime"), Some(&b(true)));
+        assert_eq!(doc.get(ISLAND_FILL_KEY), Some(&b(true)));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Second always boot: idempotent no-op.
+        let with_key = fs::read(&path).unwrap();
+        sync_springboard_island_fill(root.path(), true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), with_key);
+
+        // Off/activities after always: removes only island fill key.
+        sync_springboard_island_fill(root.path(), false).unwrap();
+        let (doc, is_binary) = read_sb_plist(&path);
+        assert!(is_binary);
+        assert_eq!(doc.get("SBDontLockEver"), Some(&b(true)));
+        assert_eq!(doc.get("SBDisallowGlassTime"), Some(&b(true)));
+        assert!(!doc.contains_key(ISLAND_FILL_KEY));
+    }
+
+    #[test]
+    fn test_sync_springboard_island_fill_recovery_and_xml() {
+        // Missing file recovers SBDontLockEver for both fill states.
+        let root = TempDir::new();
+        let path = root.join(SPRINGBOARD_MANAGED_REL_PATH);
+        sync_springboard_island_fill(root.path(), false).unwrap();
+        let (doc, is_binary) = read_sb_plist(&path);
+        assert!(is_binary && doc.len() == 1 && doc.get("SBDontLockEver") == Some(&b(true)));
+
+        let root_fill = TempDir::new();
+        let path_fill = root_fill.join(SPRINGBOARD_MANAGED_REL_PATH);
+        sync_springboard_island_fill(root_fill.path(), true).unwrap();
+        let (doc, is_binary) = read_sb_plist(&path_fill);
+        assert!(
+            is_binary
+                && doc.len() == 2
+                && doc.get("SBDontLockEver") == Some(&b(true))
+                && doc.get(ISLAND_FILL_KEY) == Some(&b(true))
+        );
+
+        // A 1-key XML plist recovers SBDontLockEver and preserves XML format.
+        for fill in [true, false] {
+            let overwritten = marshal_xml(&dict([(ISLAND_FILL_KEY, b(true))])).unwrap();
+            fs::write(&path, overwritten).unwrap();
+            sync_springboard_island_fill(root.path(), fill).unwrap();
+            let (doc, is_binary) = read_sb_plist(&path);
+            assert!(!is_binary);
+            assert_eq!(doc.get("SBDontLockEver"), Some(&b(true)));
+            assert!(!doc.contains_key("SBDisallowGlassTime"));
+            assert_eq!(doc.contains_key(ISLAND_FILL_KEY), fill);
+        }
+
+        // A root carrying another key without SBDontLockEver keeps SBDontLockEver absent.
+        let other = marshal_binary(&dict([("Custom", s("keep"))])).unwrap();
+        fs::write(&path, &other).unwrap();
+        sync_springboard_island_fill(root.path(), false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), other);
+        sync_springboard_island_fill(root.path(), true).unwrap();
+        let (doc, _) = read_sb_plist(&path);
+        assert_eq!(doc.get("Custom"), Some(&s("keep")));
+        assert_eq!(doc.get(ISLAND_FILL_KEY), Some(&b(true)));
+        assert!(!doc.contains_key("SBDontLockEver"));
+        sync_springboard_island_fill(root.path(), false).unwrap();
+        let (doc, _) = read_sb_plist(&path);
+        assert_eq!(doc.len(), 1);
+        assert_eq!(doc.get("Custom"), Some(&s("keep")));
+    }
+
+    #[test]
+    fn test_sync_springboard_island_fill_corrupt_and_symlink() {
+        let root = TempDir::new();
+        let path = root.join(SPRINGBOARD_MANAGED_REL_PATH);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for bad in [
+            &b"bplist00truncated"[..],
+            &b"<?xml version=\"1.0\"?><plist version=\"1.0\"><array><true/></array></plist>\n"[..],
+        ] {
+            fs::write(&path, bad).unwrap();
+            for fill in [false, true] {
+                assert!(sync_springboard_island_fill(root.path(), fill).is_err());
+                assert_eq!(fs::read(&path).unwrap(), bad);
+            }
+        }
+        let outside_dir = TempDir::new();
+        let outside = outside_dir.join("outside.plist");
+        write_plist(&outside, &dict([("SBDontLockEver", b(true))])).unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&outside, &path).unwrap();
+        assert!(sync_springboard_island_fill(root.path(), true).is_err());
+    }
+
+    #[test]
+    fn test_sync_springboard_island_fill_preserves_guest_xattrs() {
+        let root = TempDir::new();
+        let path = root.join(SPRINGBOARD_MANAGED_REL_PATH);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_plist(&path, &dict([("SBDontLockEver", b(true)), ("SBDisallowGlassTime", b(true))])).unwrap();
+
+        let want_mode = 0o0444u16.to_le_bytes();
+        let mut want_owner = [0u8; 8];
+        want_owner[0..4].copy_from_slice(&501u32.to_le_bytes());
+        want_owner[4..8].copy_from_slice(&501u32.to_le_bytes());
+        let cpath = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let cmode = std::ffi::CString::new("user.idroid.mode").unwrap();
+        let cowner = std::ffi::CString::new("user.idroid.owner").unwrap();
+        let set_xattr = |name: &std::ffi::CStr, val: &[u8]| -> libc::c_int {
+            // SAFETY: valid C strings and buffers.
+            #[cfg(target_os = "macos")]
+            unsafe {
+                libc::setxattr(cpath.as_ptr(), name.as_ptr(), val.as_ptr().cast(), val.len(), 0, 0)
+            }
+            #[cfg(not(target_os = "macos"))]
+            unsafe {
+                libc::setxattr(cpath.as_ptr(), name.as_ptr(), val.as_ptr().cast(), val.len(), 0)
+            }
+        };
+        let get_xattr = |name: &std::ffi::CStr, buf: &mut [u8]| -> libc::ssize_t {
+            // SAFETY: valid C strings and buffers.
+            #[cfg(target_os = "macos")]
+            unsafe {
+                libc::getxattr(
+                    cpath.as_ptr(),
+                    name.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    0,
+                    libc::XATTR_NOFOLLOW,
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            unsafe {
+                libc::lgetxattr(cpath.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len())
+            }
+        };
+        let rc = set_xattr(&cmode, &want_mode);
+        if rc < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if matches!(err, Some(code) if code == libc::ENOTSUP || code == libc::EOPNOTSUPP || code == libc::ENOSYS) {
+                return;
+            }
+            panic!("setxattr user.idroid.mode failed: {err:?}");
+        }
+        let rc = set_xattr(&cowner, &want_owner);
+        assert_eq!(rc, 0);
+
+        for fill in [true, false] {
+            sync_springboard_island_fill(root.path(), fill).unwrap();
+            let mut got_mode = [0u8; 2];
+            let mut got_owner = [0u8; 8];
+            let n1 = get_xattr(&cmode, &mut got_mode);
+            let n2 = get_xattr(&cowner, &mut got_owner);
+            assert_eq!(n1, 2);
+            assert_eq!(got_mode, want_mode);
+            assert_eq!(n2, 8);
+            assert_eq!(got_owner, want_owner);
+        }
+    }
+
+    #[test]
+    fn test_data_cmd_springboard_preserves_xml_and_rejects_symlink() {
+        let base = TempDir::new();
+        let root = base.join("root");
+        let disks = base.join("disks");
+        fs::create_dir_all(&disks).unwrap();
+        fs::write(disks.join("disk0s1"), b"x").unwrap();
+        let sys_dir = root.join("System/Library/CoreServices");
+        fs::create_dir_all(&sys_dir).unwrap();
+        write_plist(
+            sys_dir.join("SystemVersion.plist"),
+            &dict([("ProductBuildVersion", s("24B156")), ("ProductVersion", s("27.2.1"))]),
+        )
+        .unwrap();
+
+        let path = root.join(SPRINGBOARD_MANAGED_REL_PATH);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let xml_raw = marshal_xml(&dict([("Custom", s("keep"))])).unwrap();
+        fs::write(&path, &xml_raw).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // data_cmd -island-fill yes keeps XML format, Custom key, and 0600 mode while setting fill (and keeping SBDontLockEver absent on OneiOS).
+        data_cmd(&[
+            "-root".into(),
+            root.to_string_lossy().into_owned(),
+            "-ikernel".into(),
+            "/nonexistent".into(),
+            "-island-fill".into(),
+            "yes".into(),
+        ])
+        .unwrap();
+        let (doc, is_binary) = read_sb_plist(&path);
+        assert!(!is_binary);
+        assert_eq!(doc.get("Custom"), Some(&s("keep")));
+        assert_eq!(doc.get(ISLAND_FILL_KEY), Some(&b(true)));
+        assert!(!doc.contains_key("SBDontLockEver"));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // data_cmd -island-fill keep leaves existing plist untouched while still preparing Data files.
+        let before_keep = fs::read(&path).unwrap();
+        let purple = root.join("private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist");
+        fs::remove_file(&purple).unwrap();
+        data_cmd(&[
+            "-root".into(),
+            root.to_string_lossy().into_owned(),
+            "-ikernel".into(),
+            "/nonexistent".into(),
+            "-island-fill".into(),
+            "keep".into(),
+        ])
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before_keep);
+        assert!(purple.exists());
+
+        // Symlink at com.apple.springboard.plist is rejected without modifying its target or failing boot.
+        let outside_dir = TempDir::new();
+        let outside = outside_dir.join("outside.plist");
+        let outside_raw = marshal_xml(&dict([("Keep", s("outside"))])).unwrap();
+        fs::write(&outside, &outside_raw).unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&outside, &path).unwrap();
+        data_cmd(&[
+            "-root".into(),
+            root.to_string_lossy().into_owned(),
+            "-ikernel".into(),
+            "/nonexistent".into(),
+            "-island-fill".into(),
+            "yes".into(),
+        ])
+        .unwrap();
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&outside).unwrap(), outside_raw);
+    }
+
+    #[test]
+    fn test_seed_managed_global_prefs() {
+        let root = TempDir::new();
+        let path = root.join("private/var/Managed Preferences/mobile/.GlobalPreferences.plist");
+
+        // Fresh phone/iPad root seeds framebuffer and ARKit keys.
+        seed_managed_global_prefs(root.path(), false).unwrap();
+        let prefs = unmarshal(&fs::read(&path).unwrap()).unwrap().into_dictionary().unwrap();
+        assert_eq!(prefs.get(DEEP_FRAMEBUFFER_KEY), Some(&b(false)));
+        assert_eq!(prefs.get(ARKIT_PLANE_ML_KEY), Some(&b(false)));
+
+        // Existing XML plist with explicit override and custom key: merges missing keys while preserving overrides.
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+            "<plist version=\"1.0\"><dict>",
+            "<key>CAEnableDeepFramebuffer</key><true/>",
+            "<key>CustomKey</key><string>keep</string>",
+            "</dict></plist>\n",
+        );
+        fs::write(&path, xml).unwrap();
+        seed_managed_global_prefs(root.path(), false).unwrap();
+        let prefs = unmarshal(&fs::read(&path).unwrap()).unwrap().into_dictionary().unwrap();
+        assert_eq!(prefs.get(DEEP_FRAMEBUFFER_KEY), Some(&b(true)));
+        assert_eq!(prefs.get(ARKIT_PLANE_ML_KEY), Some(&b(false)));
+        assert_eq!(prefs.get("CustomKey"), Some(&s("keep")));
+
+        // Existing explicit override for arkit key is preserved.
+        write_plist(&path, &dict([(DEEP_FRAMEBUFFER_KEY, b(false)), (ARKIT_PLANE_ML_KEY, b(true))])).unwrap();
+        seed_managed_global_prefs(root.path(), false).unwrap();
+        let prefs = unmarshal(&fs::read(&path).unwrap()).unwrap().into_dictionary().unwrap();
+        assert_eq!(prefs.get(ARKIT_PLANE_ML_KEY), Some(&b(true)));
+
+        // Watch root does not seed arkit key.
+        let watch_root = TempDir::new();
+        let watch_path = watch_root.join("private/var/Managed Preferences/mobile/.GlobalPreferences.plist");
+        seed_managed_global_prefs(watch_root.path(), true).unwrap();
+        let prefs = unmarshal(&fs::read(&watch_path).unwrap()).unwrap().into_dictionary().unwrap();
+        assert_eq!(prefs.get(DEEP_FRAMEBUFFER_KEY), Some(&b(false)));
+        assert!(!prefs.contains_key(ARKIT_PLANE_ML_KEY));
+
+        // Damaged or non-dictionary file is left untouched and returns malformed error.
+        for bad in [
+            &b"not a plist"[..],
+            &b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><array/></plist>"[..],
+        ] {
+            fs::write(&path, bad).unwrap();
+            let err = seed_managed_global_prefs(root.path(), false).unwrap_err();
+            assert!(is_malformed_managed_global_prefs(&err), "unexpected error: {err}");
+            assert_eq!(fs::read(&path).unwrap(), bad);
+        }
+    }
+
+    #[test]
+    fn test_prepare_data_malformed_managed_global_prefs() {
+        let setup_root = || {
+            let base = TempDir::new();
+            let root = base.join("root");
+            let disks = base.join("disks");
+            fs::create_dir_all(&disks).unwrap();
+            fs::write(disks.join("disk0s1"), [1u8]).unwrap();
+            let sys_ver = root.join("System/Library/CoreServices/SystemVersion.plist");
+            fs::create_dir_all(sys_ver.parent().unwrap()).unwrap();
+            write_plist(&sys_ver, &dict([("ProductBuildVersion", s("24B156"))])).unwrap();
+            let managed = root.join("private/var/Managed Preferences/mobile");
+            fs::create_dir_all(&managed).unwrap();
+            let path = managed.join(".GlobalPreferences.plist");
+            (base, root, path)
+        };
+
+        for bad in [
+            &b"not a plist"[..],
+            &b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><array/></plist>"[..],
+        ] {
+            let (_base, root, path) = setup_root();
+            fs::write(&path, bad).unwrap();
+            prepare_data(&root, "", false).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), bad);
+            assert!(root.join("private/var/mobile/Library/Preferences/com.apple.migration.plist").exists());
+            assert!(root.join("private/var/db/com.apple.xpc.launchd/disabled.plist").exists());
+        }
+
+        // Real filesystem errors on the preferences path must still fail prepare_data.
+        let (_base, root, path) = setup_root();
+        fs::create_dir(&path).unwrap();
+        let err = prepare_data(&root, "", false).unwrap_err();
+        assert!(!is_malformed_managed_global_prefs(&err), "I/O error misclassified as malformed: {err}");
     }
 }

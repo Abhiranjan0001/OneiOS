@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use crate::global::Global;
 use crate::memobj;
 use crate::shm;
-use crate::sys::errno;
+use crate::sys::{errno, set_errno};
 
 pub const kPage: u64 = 0x4000;
 pub const VM_FLAGS_PURGABLE: u32 = 0x2;
@@ -40,6 +40,31 @@ pub fn round_up(v: u64) -> u64 {
 pub fn round_down(v: u64) -> u64 {
     v & !(kPage - 1)
 }
+/// The part of a private file mapping's last guest page that the host does not back, as offsets: past the end of the
+/// file XNU zeroes a page to its 16 KiB, a host with 4 KiB pages only to its own, and the rest is SIGBUS. The guest
+/// pages after it are SIGBUS on both.
+pub fn private_file_tail(in_file: u64, len: u64, host_page: u64) -> Option<(u64, u64)> {
+    if in_file == 0 || in_file >= len || !host_page.is_power_of_two() || host_page >= kPage {
+        return None;
+    }
+    let host_end = (in_file + host_page - 1) & !(host_page - 1);
+    let guest_end = round_up(in_file).min(len);
+    (host_end < guest_end).then_some((host_end, guest_end))
+}
+
+pub fn host_page() -> u64 {
+    static PAGE: AtomicU64 = AtomicU64::new(0);
+    match PAGE.load(Ordering::Relaxed) {
+        0 => {
+            // SAFETY: sysconf takes no pointers.
+            let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
+            PAGE.store(page, Ordering::Relaxed);
+            page
+        }
+        page => page,
+    }
+}
+
 #[inline]
 pub fn in_guest(a: u64) -> bool {
     (kGuestLo..kGuestHi).contains(&a)
@@ -84,7 +109,7 @@ static g_lock: AtomicBool = AtomicBool::new(false);
 static g_alloc_cur: AtomicU64 = AtomicU64::new(0); // next-fit page cursor for kAllocHint
 static g_heap_cur: AtomicU64 = AtomicU64::new(0); // next-fit page cursor for kHeapRangeLo
 
-const kMaxRoRanges: usize = 256;
+const kMaxRoRanges: usize = 512;
 static g_ro_ranges: Global<[Range; kMaxRoRanges]> = Global::new([Range { lo: 0, hi: 0 }; kMaxRoRanges]);
 static g_nro_ranges: Global<usize> = Global::new(0);
 static g_ro_lo: AtomicU64 = AtomicU64::new(0);
@@ -224,8 +249,9 @@ fn set_range(p: u64, n: u64, v: bool) {
         let new = if v { old | mask } else { old & !mask };
         if old != new {
             // Leave untouched bitmap pages shared across forks. The word-aligned
-            // commpage nesting reservation does not count as guest memory.
-            b[i] = new;
+            // commpage nesting reservation does not count as guest memory. Stored whole, for page_free_unlocked.
+            // SAFETY: an aligned word of the bitmap.
+            unsafe { AtomicU64::from_ptr(&mut b[i]) }.store(new, Ordering::Relaxed);
             let addr = kGuestLo + i as u64 * 64 * kPage;
             if !(kNestingStart..kNestingEnd).contains(&addr) {
                 changed += (old ^ new).count_ones() as u64;
@@ -285,6 +311,11 @@ fn map_none_fixed(addr: u64, len: u64) {
 fn mremap_fixed(old: *mut c_void, old_len: usize, new_len: usize, flags: c_int, new_addr: *mut c_void) -> *mut c_void {
     // SAFETY: mremap(2) with MREMAP_FIXED, as the C++ calls it.
     unsafe { libc::syscall(libc::SYS_mremap, old, old_len, new_len, flags, new_addr) as *mut c_void }
+}
+
+/// Moves a whole mapping of this call's caller over what is at `to`.
+pub fn move_mapping(from: *mut c_void, len: u64, to: u64) -> bool {
+    mremap_fixed(from, len as usize, len as usize, MREMAP_MAYMOVE | MREMAP_FIXED, to as *mut c_void) != libc::MAP_FAILED
 }
 
 /// Reserves the whole range PROT_NONE. Called once, before anything else maps.
@@ -413,14 +444,52 @@ pub fn is_free(addr: u64, len: u64) -> bool {
     n == 0 || first_used_in_range(p, n) == u64::MAX
 }
 
-/// Finds a free, page-aligned range of len bytes at or above hint (first fit), marks it
-/// used and returns it; 0 if none. align is a power of two >= kPage. (C++ defaults: hint
-/// kAllocHint, align kPage.)
-pub fn allocate(len: u64, hint: u64, align: u64) -> u64 {
-    allocate_in(len, hint, align, kGuestLo, kGuestHi)
+/// Whether a host SIGSEGV of `si_code` at `addr` is a protection failure (XNU's SIGBUS): one the host raised (above 0)
+/// on an allocated guest page, whatever its code. A free page is kept reserved (PROT_NONE) by the host, so the code
+/// cannot tell. For a signal handler: without the lock, whose holder it may have interrupted; a page being mapped or
+/// released meanwhile reads either way.
+pub fn fault_is_protection(si_code: c_int, addr: u64) -> bool {
+    if si_code <= 0 || !in_guest(addr) {
+        return false;
+    }
+    let p = (addr - kGuestLo) / kPage;
+    // SAFETY: an aligned word of the bitmap, which is only written whole.
+    let word = unsafe { AtomicU64::from_ptr((&raw mut (*g_bits.get())[(p >> 6) as usize]).cast()) };
+    word.load(Ordering::Relaxed) & (1 << (p & 63)) != 0
 }
 
-fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64) -> u64 {
+/// Checks that the page-aligned [addr, addr + round_up(len)) is free and marks it used, under one hold of the
+/// allocator's lock, so no other thread's allocation can land there in between. False if any of it is used or
+/// outside the guest's range.
+pub fn claim_if_free(addr: u64, len: u64) -> bool {
+    if addr & (kPage - 1) != 0 || len > kGuestHi || !range_in_guest(addr, round_up(len)) {
+        return false;
+    }
+    let _g = Guard::new();
+    let (p, n) = ((addr - kGuestLo) / kPage, round_up(len) / kPage);
+    if n != 0 {
+        if first_used_in_range(p, n) != u64::MAX {
+            return false;
+        }
+        set_range(p, n, true);
+    }
+    true
+}
+
+/// Finds a free, page-aligned range of len bytes at or above hint (first fit), marks it
+/// used and returns it; 0 if none. align is a power of two >= kPage. (C++ defaults: hint
+/// kAllocHint, align kPage.) The heap range is given last, once no other free range will do,
+/// whatever the hint: it is the heap-tagged allocations', which allocate_heap serves.
+pub fn allocate(len: u64, hint: u64, align: u64) -> u64 {
+    allocate_in(len, hint, align, kGuestLo, kGuestHi, true)
+}
+
+/// As allocate, for a heap-tagged request (malloc's, CoreServices', IOSurface's): the heap range first.
+pub fn allocate_heap(len: u64) -> u64 {
+    allocate_in(len, kHeapRangeLo, kPage, kGuestLo, kGuestHi, false)
+}
+
+fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64, avoid_heap: bool) -> u64 {
     let align = align.max(kPage);
     if len == 0 || len > hi - lo || !align.is_power_of_two() || align >= hi {
         return 0;
@@ -430,7 +499,7 @@ fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64) -> u64 {
     let _g = Guard::new();
     // Align absolute guest pages, not offsets from the 4 GiB bitmap base.
     let align_up = |p: u64| ((p + kGuestLo / kPage + step - 1) & !(step - 1)) - kGuestLo / kPage;
-    let search = |from: u64, to: u64| -> u64 {
+    let search_any = |from: u64, to: u64| -> u64 {
         let mut p = align_up(from);
         while p + n <= to {
             let b = bits();
@@ -458,6 +527,21 @@ fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64) -> u64 {
             p = align_up(hit + 1);
         }
         u64::MAX
+    };
+    let search = |from: u64, to: u64| -> u64 {
+        if !avoid_heap {
+            return search_any(from, to);
+        }
+        const HEAP_LO: u64 = (kHeapRangeLo - kGuestLo) / kPage;
+        const HEAP_HI: u64 = (kHeapRangeHi - kGuestLo) / kPage;
+        let mut r = u64::MAX;
+        if from < HEAP_LO {
+            r = search_any(from, to.min(HEAP_LO));
+        }
+        if r == u64::MAX && to > HEAP_HI {
+            r = search_any(from.max(HEAP_HI), to);
+        }
+        r
     };
     let h = (hint.clamp(lo, hi) - kGuestLo) / kPage;
     let bottom = (lo - kGuestLo) / kPage;
@@ -495,6 +579,9 @@ fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64) -> u64 {
     if r == u64::MAX && h > bottom {
         r = search(bottom, (h + n).min(top));
     }
+    if r == u64::MAX && avoid_heap {
+        r = search_any(bottom, top);
+    }
     if r == u64::MAX {
         return 0;
     }
@@ -524,6 +611,34 @@ pub fn is_heap_tag(tag: u32) -> bool {
 /// mach_vm_allocate / mach_vm_map of anonymous memory. *addr in/out; flags are VM_FLAGS_*
 /// (ANYWHERE 0x1, PURGABLE 0x2, OVERWRITE 0x4000); mask is the alignment mask. Returns a kern_return_t.
 pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int) -> c_int {
+    map_region(addr_io, size, mask, flags, prot, None)
+}
+
+/// A whole host mapping that is to be moved to its guest address, or a kern_return_t.
+pub type Prepared = Result<*mut c_void, c_int>;
+
+/// As map_anon, with the mapping of `size` bytes that `prepare` returns in place of zeroed memory. It is asked for once
+/// the destination is known to be good and free, and what an overwrite replaces is untouched until it has answered: it
+/// may be the source. The mapping has its final protection and is this call's to unmap.
+pub fn map_prepared(
+    addr_io: &mut u64,
+    size: u64,
+    mask: u64,
+    flags: u32,
+    prot: c_int,
+    prepare: &mut dyn FnMut() -> Prepared,
+) -> c_int {
+    map_region(addr_io, size, mask, flags, prot, Some(prepare))
+}
+
+fn map_region(
+    addr_io: &mut u64,
+    size: u64,
+    mask: u64,
+    flags: u32,
+    prot: c_int,
+    prepare: Option<&mut dyn FnMut() -> Prepared>,
+) -> c_int {
     if size == 0 || size > u64::MAX - (kPage - 1) {
         return 4;
     } // KERN_INVALID_ARGUMENT
@@ -550,7 +665,7 @@ pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int
         };
         // Search below the hint before reporting a full range. A global
         // allocation can spill above hi despite a suitable aligned hole below.
-        addr = allocate_in(len, hint, align, lo, hi);
+        addr = allocate_in(len, hint, align, lo, hi, !heap);
         if addr == 0 {
             return 3; // KERN_NO_SPACE
         }
@@ -558,31 +673,45 @@ pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int
         return 1; // KERN_INVALID_ADDRESS
     } else if !range_in_guest(addr, len) {
         return 3; // KERN_NO_SPACE (e.g. macOS libmalloc 40-bit fixed pointer-range probe)
-    } else if (flags & 0x4000) == 0 && !is_free(addr, len) {
+    } else if flags & 0x4000 == 0 && !claim_if_free(addr, len) {
         return 3;
     }
+    // Only an overwrite is of pages that are not yet this call's own.
+    let claimed = flags & (1 | 0x4000) != 0x4000;
+    let staged = match prepare.map(|f| f()) {
+        Some(Err(kr)) => {
+            if claimed {
+                mark(addr, len, false);
+            }
+            return kr;
+        }
+        Some(Ok(p)) => Some(p),
+        None => None,
+    };
     if (flags & 1) == 0 {
         note_ro_cache_write(addr, len);
     }
     memobj::on_unmap(addr, len);
-    // SAFETY: maps anonymous memory over guest range pages the allocator gave or the caller named.
-    let m = unsafe {
-        libc::mmap(
-            addr as *mut c_void,
-            len as usize,
-            prot,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
-            -1,
-            0,
-        )
+    let at = addr as *mut c_void;
+    let m = match staged {
+        Some(p) => mremap_fixed(p, len as usize, len as usize, MREMAP_MAYMOVE | MREMAP_FIXED, at),
+        // SAFETY: maps anonymous memory over guest range pages the allocator gave or the caller named.
+        None => unsafe {
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
+            libc::mmap(at, len as usize, prot, flags, -1, 0)
+        },
     };
     if m == libc::MAP_FAILED {
-        if flags & 1 != 0 {
+        if let Some(p) = staged {
+            // SAFETY: the mapping prepared above, which did not move.
+            unsafe { libc::munmap(p, len as usize) };
+        }
+        if claimed {
             mark(addr, len, false);
         }
         return 3;
     }
-    if flags & 1 == 0 {
+    if !claimed {
         mark(addr, len, true);
     }
     if flags & VM_FLAGS_PURGABLE != 0 {
@@ -627,7 +756,7 @@ pub fn deallocate(a: u64, size: u64) -> c_int {
 /// __builtin___clear_cache on arm64: cleans the data cache to the point of unification and invalidates the
 /// instruction cache over [beg, end), as compiler-rt's __clear_cache does.
 #[cfg(target_arch = "aarch64")]
-fn clear_cache(beg: u64, end: u64) {
+pub fn clear_cache(beg: u64, end: u64) {
     let ctr: u64;
     // SAFETY: CTR_EL0 is readable at EL0 on Linux; dc cvau / ic ivau on mapped user addresses.
     unsafe {
@@ -656,7 +785,7 @@ fn clear_cache(beg: u64, end: u64) {
     }
 }
 #[cfg(not(target_arch = "aarch64"))]
-fn clear_cache(_beg: u64, _end: u64) {}
+pub fn clear_cache(_beg: u64, _end: u64) {}
 
 /// Writes n bytes over executable guest code and leaves the pages readable and executable.
 /// In place where the host lets a mapping be writable and executable at once; else the
@@ -720,45 +849,180 @@ fn monotonic_ns() -> i64 {
 /// time (share_at): its bytes go into a memory file, which takes their place at the same
 /// addresses with protection `prot`. Threads that write there meanwhile wait (their write
 /// faults are held: write_held), so no write is lost. False if the host refuses.
-pub fn make_shareable(addr: u64, len: u64, prot: c_int) -> bool {
+///
+/// `backing` is a fresh, empty file of length `len` to use in place of a memory file, so that a memory entry can name
+/// the pages later. Its blocks are reserved first: a store into a hole would raise SIGBUS on a full disk. errno says
+/// why it failed.
+pub fn make_shareable(addr: u64, len: u64, prot: c_int, backing: Option<c_int>) -> bool {
     memobj::prepare_write(addr, len);
     note_ro_cache_write(addr, len);
-    // SAFETY: memfd/ftruncate/pwrite/mmap/mprotect/close on a fresh fd and the caller's guest range.
+    let _hold = g_share_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let anonymous = match share_kind(addr, len) {
+        ShareKind::Shared => return true, // by another thread's remap, meanwhile
+        ShareKind::Anonymous => true,
+        ShareKind::Other => false,
+    };
+    // SAFETY: fallocate on the caller's fd; memfd/ftruncate/close on a fresh one; mmap/mprotect of the caller's range.
     unsafe {
-        let fd = libc::syscall(libc::SYS_memfd_create, c"ikernel-twice".as_ptr(), 1 /*MFD_CLOEXEC*/) as c_int;
-        if fd < 0 {
-            return false;
-        }
-        if libc::ftruncate(fd, len as libc::off_t) != 0 {
-            libc::close(fd);
-            return false;
-        }
+        let fd = match backing {
+            Some(fd) => {
+                if libc::fallocate(fd, 0, 0, len as libc::off_t) != 0 {
+                    return false;
+                }
+                fd
+            }
+            None => {
+                let fd = libc::syscall(libc::SYS_memfd_create, c"ikernel-twice".as_ptr(), 1 /*MFD_CLOEXEC*/) as c_int;
+                if fd < 0 {
+                    return false;
+                }
+                if libc::ftruncate(fd, len as libc::off_t) != 0 {
+                    libc::close(fd);
+                    return false;
+                }
+                fd
+            }
+        };
         let at = addr as *mut c_void;
-        let _hold = g_share_lock.lock().unwrap_or_else(|e| e.into_inner());
         g_held_lo.store(addr, Ordering::SeqCst);
         g_held_hi.store(addr + len, Ordering::SeqCst);
         g_holding.store(1, Ordering::SeqCst);
         // Read-only while its bytes move, so they are the same in the file as in the memory it
         // replaces.
-        libc::mprotect(at, len as usize, libc::PROT_READ);
-        if libc::pwrite(fd, at, len as usize, 0) != len as isize {
-            // Some of it cannot be read: page by page, and such a page stays zero.
-            let mut o = 0u64;
-            while o < len {
-                let _ = libc::pwrite(fd, (addr + o) as *const c_void, kPage as usize, o as libc::off_t);
-                o += kPage;
-            }
-        }
-        let ok = libc::mmap(at, len as usize, prot, libc::MAP_SHARED | libc::MAP_FIXED, fd, 0) != libc::MAP_FAILED;
+        let ok = libc::mprotect(at, len as usize, libc::PROT_READ) == 0
+            && copy_to_file(fd, addr, len, anonymous)
+            && libc::mmap(at, len as usize, prot, libc::MAP_SHARED | libc::MAP_FIXED, fd, 0) != libc::MAP_FAILED;
+        let err = errno();
         if !ok {
             libc::mprotect(at, len as usize, prot);
         }
-        libc::close(fd);
+        if backing.is_none() {
+            libc::close(fd);
+        }
         g_released_ns.store(monotonic_ns(), Ordering::SeqCst);
         g_holding.store(0, Ordering::SeqCst);
         shm::futex_wake_all(&g_holding);
+        set_errno(err);
         ok
     }
+}
+
+enum ShareKind {
+    Shared,
+    Anonymous, // private, readable and anonymous: a page that is not there is zero
+    Other,
+}
+
+/// What backs [addr, addr + len) now, under g_share_lock.
+fn share_kind(addr: u64, len: u64) -> ShareKind {
+    let (mut covered, mut kind) = (addr, ShareKind::Other);
+    memobj::visit_maps(addr, |lo, hi, _, prot, shared, path| {
+        if hi <= covered {
+            return true;
+        }
+        if lo <= addr && hi >= addr + len && shared && prot & libc::PROT_READ != 0 {
+            kind = ShareKind::Shared;
+            return false;
+        }
+        let path = memobj::trim_spaces(path);
+        let anonymous = path.is_empty() || path[0] == b'[';
+        if lo > covered || shared || prot & libc::PROT_READ == 0 || !anonymous {
+            return false;
+        }
+        covered = hi;
+        if covered >= addr + len {
+            kind = ShareKind::Anonymous;
+            return false;
+        }
+        true
+    });
+    kind
+}
+
+/// Calls `run` with each run of pages of private anonymous memory that are in RAM or swap, as offset and length; the
+/// others are zero. None: the host does not tell. Some(false): `run` did not want to go on.
+pub fn populated_runs(addr: u64, len: u64, mut run: impl FnMut(u64, u64) -> bool) -> Option<bool> {
+    const POPULATED: u64 = 1 << 63 | 1 << 62;
+    // SAFETY: sysconf takes no pointers; open/pread/close on a local buffer.
+    unsafe {
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as u64;
+        if (addr | len) & (page - 1) != 0 {
+            return None;
+        }
+        let fd = libc::open(c"/proc/self/pagemap".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return None;
+        }
+        let mut pages = [0u64; 512];
+        let (total, mut base) = (len / page, 0);
+        let mut open: Option<u64> = None; // the first page of the run being read
+        let mut result = Some(true);
+        while base < total {
+            let want = (total - base).min(pages.len() as u64);
+            let at = (addr / page + base) * 8;
+            let got = libc::pread(fd, pages.as_mut_ptr().cast(), want as usize * 8, at as libc::off_t);
+            if got < 0 && errno() == libc::EINTR {
+                continue;
+            }
+            if got < 8 {
+                result = None;
+                break;
+            }
+            for (i, entry) in pages[..got as usize / 8].iter().enumerate() {
+                let here = base + i as u64;
+                match (entry & POPULATED != 0, open) {
+                    (true, None) => open = Some(here),
+                    (false, Some(first)) => {
+                        open = None;
+                        if !run(first * page, (here - first) * page) {
+                            result = Some(false);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            base += got as u64 / 8;
+            if result != Some(true) {
+                break;
+            }
+        }
+        let err = errno();
+        libc::close(fd);
+        set_errno(err);
+        if let (Some(true), Some(first)) = (result, open) {
+            result = Some(run(first * page, (total - first) * page));
+        }
+        result
+    }
+}
+
+/// The bytes of [addr, addr + len) into the file. Pages of anonymous memory that were never written stay holes.
+fn copy_to_file(fd: c_int, addr: u64, len: u64, anonymous: bool) -> bool {
+    let copy = |off: u64, n: u64| {
+        let mut done = 0;
+        while done < n {
+            // SAFETY: pwrite reads the caller's range and answers EFAULT where it cannot.
+            let wrote = unsafe {
+                let from = (addr + off + done) as *const c_void;
+                libc::pwrite(fd, from, (n - done) as usize, (off + done) as libc::off_t)
+            };
+            if wrote < 0 && errno() == libc::EINTR {
+                continue;
+            }
+            if wrote <= 0 {
+                return false;
+            }
+            done += wrote as u64;
+        }
+        true
+    };
+    if anonymous && len >= 4 * kPage {
+        if let Some(done) = populated_runs(addr, len, copy) {
+            return done;
+        }
+    }
+    copy(0, len)
 }
 
 /// Maps the shared memory at [src, src + len) (one host mapping) again at dst, over what is
@@ -784,9 +1048,43 @@ pub fn write_held(addr: u64) -> bool {
     monotonic_ns() - g_released_ns.load(Ordering::SeqCst) < 2 * 1000000000
 }
 
+/// One zeroed page of this process's memory inside the guest's address range, for a test that passes guest pointers.
+#[cfg(test)]
+pub fn test_guest_page() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static NEXT: AtomicU64 = AtomicU64::new(0x14_0000_0000);
+    // SAFETY: the address is a hint, never MAP_FIXED. The page is the caller's for good.
+    let p = unsafe {
+        libc::mmap(
+            NEXT.fetch_add(kPage, Relaxed) as *mut libc::c_void,
+            kPage as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    } as u64;
+    assert!(range_in_guest(p, kPage), "{p:#x}");
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_page_a_file_ends_in_is_filled_up() {
+        let tail = |in_file, pages| private_file_tail(in_file, pages * kPage, 4096);
+        assert_eq!(tail(0, 1), None, "nothing of the file is there");
+        assert_eq!(tail(1, 1), Some((0x1000, 0x4000)));
+        assert_eq!(tail(4096, 1), Some((0x1000, 0x4000)));
+        assert_eq!(tail(4097, 1), Some((0x2000, 0x4000)));
+        assert_eq!(tail(12289, 1), None, "the host fills the last one");
+        assert_eq!(tail(kPage, 2), None);
+        assert_eq!(tail(kPage + 8192, 4), Some((0x6000, 0x8000)));
+        assert_eq!(tail(2 * kPage, 2), None);
+        assert_eq!(private_file_tail(8192, kPage, kPage), None, "a host with 16 KiB pages");
+    }
 
     #[test]
     fn allocation_alignment_rollback_and_empty_ranges() {
@@ -815,9 +1113,9 @@ mod tests {
         assert_ne!(aligned, 0);
         assert_eq!(aligned % (8 << 30), 0);
         mark(aligned, kPage, false);
-        let wrapped = allocate_in(kPage, kAllocHint, 8 << 30, kGuestLo, kDefaultRangeEnd);
+        let wrapped = allocate_in(kPage, kAllocHint, 8 << 30, kGuestLo, kDefaultRangeEnd, true);
         assert_eq!(wrapped, 8 << 30);
-        assert_eq!(allocate_in(kPage, kAllocHint, 8 << 30, kGuestLo, kDefaultRangeEnd), 0);
+        assert_eq!(allocate_in(kPage, kAllocHint, 8 << 30, kGuestLo, kDefaultRangeEnd, true), 0);
         mark(wrapped, kPage, false);
         let first = allocate(kPage, u64::MAX, 0);
         assert_eq!(first, kGuestLo);
@@ -858,6 +1156,40 @@ mod tests {
         }
     }
 
+    /// iDroid #3326: V8 asks for 16 GiB with a hint past the guest's range, which must leave the heap range free.
+    #[test]
+    fn untagged_mappings_stay_out_of_the_heap_range() {
+        let out_of_heap = |a: u64, len: u64| a != 0 && (a + len <= kHeapRangeLo || a >= kHeapRangeHi);
+        let big = allocate(16 << 30, 1 << 40, kPage);
+        assert!(out_of_heap(big, 16 << 30), "{big:#x}");
+        let hinted = allocate(kPage, kHeapRangeLo + (1 << 20), kPage);
+        assert!(out_of_heap(hinted, kPage), "{hinted:#x}");
+        mark(big, 16 << 30, false);
+        mark(hinted, kPage, false);
+    }
+
+    /// iDroid #3450: one of two threads that want the same free pages gets them.
+    #[test]
+    fn a_fixed_range_is_claimed_once() {
+        let at = allocate(4 * kPage, 0x1400000000, kPage);
+        assert!(!claim_if_free(at, kPage));
+        // A fault on it is the protection's; one sent by kill, outside the guest or on a free page is not.
+        assert!(fault_is_protection(1, at + 8) && fault_is_protection(2, at + 3 * kPage));
+        assert!(!fault_is_protection(0, at) && !fault_is_protection(2, 0) && !fault_is_protection(2, kGuestHi));
+        mark(at, 4 * kPage, false);
+        assert!(!fault_is_protection(2, at));
+        for _ in 0..200 {
+            let claims = std::thread::scope(|s| {
+                let claim = || usize::from(claim_if_free(at, 4 * kPage));
+                let other = s.spawn(claim);
+                claim() + other.join().unwrap()
+            });
+            assert_eq!(claims, 1);
+            mark(at, 4 * kPage, false);
+        }
+        assert!(!claim_if_free(at + 1, kPage) && !claim_if_free(kGuestHi, kPage) && !claim_if_free(at, u64::MAX));
+    }
+
     #[test]
     fn heap_tags() {
         assert!(is_heap_tag(2) && is_heap_tag(100) && !is_heap_tag(1) && !is_heap_tag(101));
@@ -865,10 +1197,10 @@ mod tests {
 
     #[test]
     fn bitmap_alloc_mark() {
-        let a = allocate(3 * kPage, kHeapRangeLo, kPage);
+        let a = allocate_heap(3 * kPage);
         assert!(a >= kHeapRangeLo && a < kHeapRangeHi);
         assert!(!is_free(a, kPage));
-        let b = allocate(kPage, kHeapRangeLo, 4 * kPage);
+        let b = allocate_in(kPage, kHeapRangeLo, 4 * kPage, kGuestLo, kGuestHi, false);
         assert_eq!(b & (4 * kPage - 1), 0);
         assert!(b >= a + 3 * kPage);
         mark(a, 3 * kPage, false);

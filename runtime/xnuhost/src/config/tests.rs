@@ -2880,7 +2880,7 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 19] = [
+    const LOOSE: [&str; 20] = [
         "host-device",
         "panel-fallback",
         "text-fixup",
@@ -2902,6 +2902,8 @@ fn the_catalog() {
         "ikernel-program",
         "ikernel-gpu-driver",
         "ikernel-log",
+        // a list of feature names: only a-z, ',' and '-' (ikernel_host/options.rs)
+        "ikernel-features",
     ];
     for k in KEYS {
         let rule = k.rule();

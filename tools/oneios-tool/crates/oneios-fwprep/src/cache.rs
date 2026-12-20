@@ -362,7 +362,9 @@ fn install_name(b: &[u8], cmds: &[[u64; 3]]) -> String {
     String::new()
 }
 
-fn rewrite_code(b: &mut [u8], m: Mapping, o: Options) -> usize {
+// The reads of TPIDRRO_EL0 in pure code, as (address << 5 | register), go into `tsd`: after rewrite_tpidrro nothing
+// tells them from the cache's own moves.
+fn rewrite_code(b: &mut [u8], m: Mapping, o: Options, tsd: &mut Vec<u64>) -> usize {
     let mut n = 0;
     let mut images = 0usize;
     let end = m.foff + m.size;
@@ -401,6 +403,9 @@ fn rewrite_code(b: &mut [u8], m: Mapping, o: Options) -> usize {
             if cmd != u64::from(LC_SEGMENT_64) || size < 72 {
                 continue;
             }
+            let seg = u64_le(b, (lc + 24) as usize);
+            let seg_size = u64_le(b, (lc + 32) as usize);
+            let executable = u32_le(b, (lc + 60) as usize) & 4 != 0;
             let mut nsects = u64::from(u32_le(b, (lc + 64) as usize));
             let mut s = lc + 72;
             while s + 80 <= lc + size && nsects > 0 {
@@ -411,11 +416,18 @@ fn rewrite_code(b: &mut [u8], m: Mapping, o: Options) -> usize {
                     && addr >= m.addr
                     && addr.checked_add(ssize).is_some_and(|e| e <= m.addr + m.size)
                 {
+                    let record = executable
+                        && flags & SECT_INSTR_PURE != 0
+                        && addr & 3 == 0
+                        && addr.checked_sub(seg).is_some_and(|at| at <= seg_size && ssize <= seg_size - at);
                     let from = (m.foff + addr - m.addr) as usize;
                     let sect_end = from + ssize as usize;
                     let mut off = from;
                     while off + 4 <= sect_end {
                         let w = u32_le(b, off);
+                        if record && w & MRS_TPIDRRO_MASK == MRS_TPIDRRO && w & 0x1f != 0x1f {
+                            tsd.push((addr + (off - from) as u64) << 5 | u64::from(w & 0x1f));
+                        }
                         let mut p = plain_pauth(w);
                         if p == 0 && o.no_pauth && w & XPACD_MASK == XPACI {
                             p = INSN_NOP;
@@ -767,8 +779,10 @@ fn prepare_cache_file_with(path: &Path, o: Options, ctx: Option<&PatchContext>) 
         let plain = plain_mappings(b)?;
         for m in plain {
             if m.initp & 4 != 0 {
+                let mut sites = Vec::new();
+                rewrite_code(b, m, o, &mut sites);
+                write_tsd_index(path.parent().unwrap_or(Path::new(".")), &b[0x58..0x68], m.addr, sites)?;
                 rewrite_tpidrro(b, m);
-                rewrite_code(b, m, o);
             }
         }
         if let Some(ctx) = ctx {
@@ -776,6 +790,26 @@ fn prepare_cache_file_with(path: &Path, o: Options, ctx: Option<&PatchContext>) 
         }
         Ok(())
     })
+}
+
+// The index of an executable mapping's TPIDRRO_EL0 reads, for iKernel (runtime/ikernel/src/loader/tsd.rs): "TSD1", the
+// count, the subcache's own UUID (its files are prepared in any order), the mapping's address, and the sorted entries.
+// A mapping without reads has one too: then no move from x18 in it is a read. A cache prepared already has no MRS left
+// and keeps the index it has.
+fn write_tsd_index(dir: &Path, uuid: &[u8], addr: u64, mut sites: Vec<u64>) -> Result<()> {
+    let path = dir.join(format!("idroid-tsd-{addr:x}"));
+    if sites.is_empty() && read_file(&path).is_ok_and(|old| old.len() > 32 && old[8..24] == *uuid) {
+        return Ok(());
+    }
+    sites.sort_unstable();
+    sites.dedup();
+    let mut buf = Vec::with_capacity(32 + 8 * sites.len());
+    buf.extend_from_slice(b"TSD1");
+    buf.extend_from_slice(&(sites.len() as u32).to_le_bytes());
+    buf.extend_from_slice(uuid);
+    buf.extend_from_slice(&addr.to_le_bytes());
+    sites.iter().for_each(|site| buf.extend_from_slice(&site.to_le_bytes()));
+    write_file_atomic(path, &buf)
 }
 
 // map_file gives fn the file, mapped shared and writable: what fn changes is the file's.
@@ -1064,10 +1098,63 @@ mod tests {
     #[test]
     fn test_rewrite_pauth_sections() {
         let (mut b, m) = pauth_image("/usr/lib/libobjc.A.dylib");
-        assert_eq!(rewrite_code(&mut b, m, Options::default()), 2);
+        assert_eq!(rewrite_code(&mut b, m, Options::default(), &mut Vec::new()), 2);
         let foff = m.foff as usize;
         assert_eq!(words(&b, &[foff + 0x1000, foff + 0x1004, foff + 0x2000]), vec![INSN_RET, INSN_NOP, 0xdac1_01a9]);
-        assert_eq!(rewrite_code(&mut b, m, Options::default()), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options::default(), &mut Vec::new()), 0);
+    }
+
+    #[test]
+    fn the_index_has_the_thread_pointer_reads_and_no_other_move() {
+        const PC: u64 = 0x1_8000_1000;
+        let uuid = *b"0123456789abcdef";
+        let example = "/usr/lib/libexample.dylib";
+        for (case, lib, want) in [
+            ("reads", example, vec![PC << 5 | 8, (PC + 8) << 5 | 18]),
+            ("ordinary moves", example, vec![]),
+            ("self-checked", "/usr/lib/system/libcorecrypto.dylib", vec![]),
+            ("non-executable", example, vec![]),
+            ("short segment", example, vec![]),
+            ("overflow", example, vec![]),
+        ] {
+            let (mut b, m) = pauth_image(lib);
+            b[..15].copy_from_slice(b"dyld_v1  arm64e");
+            b[0x58..0x68].copy_from_slice(&uuid);
+            put_u32_le(&mut b, 0x10, 0x200);
+            put_u32_le(&mut b, 0x14, 1);
+            put_u64_le(&mut b, 0x200, m.addr);
+            put_u64_le(&mut b, 0x208, m.size);
+            put_u64_le(&mut b, 0x210, m.foff);
+            put_u32_le(&mut b, 0x21c, m.initp);
+            let seg = m.foff as usize + 32;
+            put_u64_le(&mut b, seg + 24, m.addr);
+            put_u64_le(&mut b, seg + 32, if case == "short segment" { 0x1004 } else { m.size });
+            put_u32_le(&mut b, seg + 60, if case == "non-executable" { 1 } else { m.initp });
+            put_u64_le(&mut b, seg + 72 + 40, if case == "overflow" { u64::MAX } else { 16 });
+            put_u32_le(&mut b, seg + 152 + 64, SECT_INSTR_SOME); // code and data
+            put_u32_le(&mut b, m.foff as usize + 0x2000, MRS_TPIDRRO | 9);
+            let op = if case == "ordinary moves" { MOV_FROM_X18 } else { MRS_TPIDRRO };
+            let at = m.foff as usize + 0x1000;
+            for (i, w) in [op | 8, MOV_FROM_X18 | 8, op | 18, op | 31].into_iter().enumerate() {
+                put_u32_le(&mut b, at + 4 * i, w);
+            }
+            let dir = TempDir::new();
+            let path = dir.path().join("dyld_shared_cache_arm64e.01");
+            write_file(&path, &b, 0o644).unwrap();
+            let index = dir.path().join("idroid-tsd-180000000");
+            // The second pass finds a prepared cache.
+            for _ in 0..2 {
+                prepare_cache_file(&path, Options::default(), false).unwrap();
+                let idx = read_file(&index).unwrap();
+                assert_eq!((&idx[..4], u32_le(&idx, 4) as usize), (&b"TSD1"[..], want.len()), "{case}");
+                assert_eq!((&idx[8..24], u64_le(&idx, 24), idx.len()), (&uuid[..], m.addr, 32 + 8 * want.len()));
+                assert_eq!((0..want.len()).map(|i| u64_le(&idx, 32 + 8 * i)).collect::<Vec<_>>(), want, "{case}");
+            }
+            if !want.is_empty() {
+                let got = words(&read_file(&path).unwrap(), &[at, at + 4, at + 8]);
+                assert_eq!(got, [MOV_FROM_X18 | 8, MOV_FROM_X18 | 8, MOV_FROM_X18 | 18]);
+            }
+        }
     }
 
     #[test]
@@ -1104,13 +1191,13 @@ mod tests {
         unchanged[3] = STUB_BRANCH;
         let read9 = |b: &[u8]| (0..9).map(|i| u32_le(b, FOFF + 0x800 + i * 4)).collect::<Vec<_>>();
 
-        assert_eq!(rewrite_code(&mut b, m, Options::default()), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options::default(), &mut Vec::new()), 0);
         assert_eq!(read9(&b), unchanged);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, no_pauth: false }), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, no_pauth: false }, &mut Vec::new()), 0);
         assert_eq!(read9(&b), unchanged);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }), 1);
+        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }, &mut Vec::new()), 1);
         assert_eq!(read9(&b), stubs);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }, &mut Vec::new()), 0);
         assert_eq!(read9(&b), stubs);
     }
 
@@ -1121,7 +1208,7 @@ mod tests {
             let foff = m.foff as usize;
             put_u32_le(&mut b, foff + 0x1000, 0xdac1_43f1); // xpaci x17
             put_u32_le(&mut b, foff + 0x1004, 0xd503_20ff); // xpaclri
-            rewrite_code(&mut b, m, o);
+            rewrite_code(&mut b, m, o, &mut Vec::new());
             let want = if o.no_pauth { vec![INSN_NOP, 0xd503_20ff] } else { vec![0xdac1_43f1, 0xd503_20ff] };
             assert_eq!(words(&b, &[foff + 0x1000, foff + 0x1004]), want);
         }
@@ -1133,7 +1220,7 @@ mod tests {
         let foff = m.foff as usize;
         put_u32_le(&mut b, foff + 0x2000, STUB_LOAD);
         put_u32_le(&mut b, foff + 0x2004, STUB_BRANCH);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }), 2);
+        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }, &mut Vec::new()), 2);
         assert_eq!(words(&b, &[foff + 0x2000, foff + 0x2004]), vec![STUB_LOAD, STUB_BRANCH]);
     }
 
@@ -1159,7 +1246,7 @@ mod tests {
             let (mut b, m) = pauth_image("/usr/lib/libobjc.A.dylib");
             let foff = m.foff as usize;
             put_u32_le(&mut b, foff + 0x1004, 0xf8bf_c020); // ldapr x0, [x1]
-            rewrite_code(&mut b, m, o);
+            rewrite_code(&mut b, m, o, &mut Vec::new());
             let want = if o.ldar { 0xc8df_fc20 } else { 0xf8bf_c020 };
             assert_eq!(u32_le(&b, foff + 0x1004), want);
         }
@@ -1168,7 +1255,7 @@ mod tests {
     #[test]
     fn test_rewrite_pauth_keeps_corecrypto() {
         let (mut b, m) = pauth_image("/usr/lib/system/libcorecrypto.dylib");
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, no_pauth: false }), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, no_pauth: false }, &mut Vec::new()), 0);
     }
 
     #[test]

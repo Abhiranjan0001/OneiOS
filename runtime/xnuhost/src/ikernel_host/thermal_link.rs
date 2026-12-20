@@ -15,9 +15,9 @@
 //!   processes) so foreground `SpringBoard`/`backboardd`/GPU remain uncapped (`ONEIOS_THERMAL_BG_CAP=0` disables).
 //! - **Backlight & ALS sync**: binds a listener onto [`onebridges::brightness::Bright`] (fed either by the front SSC
 //!   ambient light sensor via `Bright::als_feed` or by `als_rear` evdev) and forwards ambient light updates into
-//!   `ikernel`'s panel link as `IDTM` + `IDSN` (`sensor = SENSOR_ALS = 6`, `[lux, clear, ir]`), plus optional
-//!   auto-brightness synchronization while iOS's display is on. Cleanly restores backlight and touch/pen IC state on
-//!   [`ThermalAlsLink::stop`].
+//!   `ikernel`'s panel link as `IDTM` + `IDSN` (`sensor = SENSOR_ALS = 6`, CIE 1931 `[X, Y, Z]` with `Y` in lux),
+//!   honoring `IDSR(Sensor::AmbientLight)` rate control and optional auto-brightness synchronization while iOS's
+//!   display is on. Cleanly restores backlight and touch/pen IC state on [`ThermalAlsLink::stop`].
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -33,6 +33,7 @@ use onebridges::thermal::{
 };
 use xh_core::{loge, logi};
 
+use super::color_transform;
 use super::control_link::ControlReporter;
 use super::panel::Panel;
 use super::realtime::{
@@ -45,14 +46,32 @@ pub const SENSOR_ALS: u32 = 6;
 pub const SENSOR_PROXIMITY: u32 = 7;
 pub const SENSOR_PRESSURE: u32 = 8;
 
+/// Minimum interval between ambient light wire samples when iOS sets a non-zero `ReportInterval`
+/// (50 ms, matching iDroid's AmbientLight).
+const ALS_MIN_INTERVAL_US: u32 = 50_000;
+
 #[derive(Clone, Copy, Debug)]
 pub enum EnvironmentalSample {
-    Light { millilux: u32, clear: u32, ir: u32 },
-    Proximity { near: bool, raw: u32 },
+    /// Ambient light reading: illuminance in millilux and correlated colour temperature in Kelvin
+    /// (`color_transform::DAYLIGHT_K` when no calibrated colour sensor is present). Encoded as
+    /// CIE 1931 `[X, Y, Z]` with `Y` in lux on `IDSN` sensor 6.
+    Light {
+        millilux: u32,
+        kelvin: f32,
+    },
+    Proximity {
+        near: bool,
+        raw: u32,
+    },
     Pressure(u32), // pascals
 }
 
 impl EnvironmentalSample {
+    /// Ambient light reading with standard D65 daylight chromaticity (`6504 K`).
+    pub fn light_daylight(millilux: u32) -> Self {
+        Self::Light { millilux, kelvin: color_transform::DAYLIGHT_K }
+    }
+
     fn sensor(self) -> u32 {
         match self {
             Self::Light { .. } => SENSOR_ALS,
@@ -63,7 +82,9 @@ impl EnvironmentalSample {
 
     fn encode(self) -> [u8; 20] {
         let values = match self {
-            Self::Light { millilux, clear, ir } => [als_millilux_to_lux(millilux), clear as f32, ir as f32],
+            Self::Light { millilux, kelvin } => {
+                color_transform::lux_kelvin_to_xyz(als_millilux_to_lux(millilux), kelvin)
+            }
             Self::Proximity { near, raw } => [f32::from(u8::from(near)), raw as f32, 0.0],
             Self::Pressure(pascals) => [pascals as f32, 0.0, 0.0],
         };
@@ -76,35 +97,93 @@ impl EnvironmentalSample {
     }
 }
 
+struct EnvironmentState {
+    latest: [Option<EnvironmentalSample>; 3],
+    /// Last `IDSR(Sensor::AmbientLight, us)` from iOS: `None` before iOS asks (boot replay allowed),
+    /// `Some(0)` while paused (still caches `latest[0]`), `Some(us)` while subscribed (`>= ALS_MIN_INTERVAL_US`).
+    als_rate_us: Option<u32>,
+    last_als_sent_ns: u64,
+}
+
 /// Light and proximity report on change, so retain their first sample even before the panel connects.
 pub struct Environment {
     panel: Arc<Panel>,
-    latest: Mutex<[Option<EnvironmentalSample>; 3]>,
+    state: Mutex<EnvironmentState>,
 }
 
 impl Environment {
     pub fn new(panel: Arc<Panel>) -> Self {
-        Self { panel, latest: Mutex::new([None; 3]) }
-    }
-
-    pub fn publish(&self, sample: EnvironmentalSample) {
-        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
-        latest[(sample.sensor() - SENSOR_ALS) as usize] = Some(sample);
-        self.send(sample);
-    }
-
-    pub fn replay(&self) {
-        let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
-        for &sample in latest.iter().flatten() {
-            self.send(sample);
+        Self {
+            panel,
+            state: Mutex::new(EnvironmentState { latest: [None; 3], als_rate_us: None, last_als_sent_ns: 0 }),
         }
     }
 
-    fn send(&self, sample: EnvironmentalSample) {
+    pub fn publish(&self, sample: EnvironmentalSample) {
+        self.publish_at(sample, xh_core::time::monotonic_ns());
+    }
+
+    fn publish_at(&self, sample: EnvironmentalSample, now_ns: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.latest[(sample.sensor() - SENSOR_ALS) as usize] = Some(sample);
+        if matches!(sample, EnvironmentalSample::Light { .. }) {
+            match state.als_rate_us {
+                Some(0) => return,
+                Some(us) => {
+                    let iv_ns = u64::from(us.max(ALS_MIN_INTERVAL_US)) * 1_000;
+                    if state.last_als_sent_ns != 0 && now_ns < state.last_als_sent_ns.saturating_add(iv_ns) {
+                        return;
+                    }
+                    state.last_als_sent_ns = now_ns;
+                }
+                None => {}
+            }
+        }
+        self.send_at(sample, now_ns);
+    }
+
+    /// Handles `IDSR(Sensor::AmbientLight, interval_us)` from iOS: pauses wire sends on `0`,
+    /// clamps active intervals to `>= 50 ms`, and replays the cached ambient light sample immediately
+    /// when iOS subscribes so CoreBrightness / True Tone sees the current room light right away.
+    pub fn on_als_rate(&self, interval_us: u32) {
+        self.on_als_rate_at(interval_us, xh_core::time::monotonic_ns());
+    }
+
+    fn on_als_rate_at(&self, interval_us: u32, now_ns: u64) {
+        let effective = if interval_us == 0 { 0 } else { interval_us.max(ALS_MIN_INTERVAL_US) };
+        logi!(
+            "ikernel: sensors: iOS asks AmbientLight every {} us{}",
+            interval_us,
+            if interval_us == 0 { " (off)" } else { "" }
+        );
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.als_rate_us = Some(effective);
+        state.last_als_sent_ns = 0;
+        if effective > 0 {
+            if let Some(sample) = state.latest[0] {
+                if self.send_at(sample, now_ns) {
+                    state.last_als_sent_ns = now_ns;
+                }
+            }
+        }
+    }
+
+    pub fn replay(&self) {
+        let now_ns = xh_core::time::monotonic_ns();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Fresh panel connection: reset any prior connection's ALS rate until the new guest sends IDSR.
+        state.als_rate_us = None;
+        state.last_als_sent_ns = 0;
+        for &sample in state.latest.iter().flatten() {
+            self.send_at(sample, now_ns);
+        }
+    }
+
+    fn send_at(&self, sample: EnvironmentalSample, now_ns: u64) -> bool {
         let mut frame = [0u8; 40];
-        frame[..20].copy_from_slice(&wire::time(xh_core::time::monotonic_ns()));
+        frame[..20].copy_from_slice(&wire::time(now_ns));
         frame[20..].copy_from_slice(&sample.encode());
-        self.panel.send(&frame);
+        self.panel.send(&frame)
     }
 }
 
@@ -178,9 +257,10 @@ pub fn als_lux_to_backlight_level(lux: f32) -> u32 {
     (AUTO_BRIGHT_MIN as f32 + span * norm).round().clamp(AUTO_BRIGHT_MIN as f32, BRIGHT_FULL as f32) as u32
 }
 
-/// Encodes one ambient light reading as a 20-byte `IDSN` panel-link record (`sensor = SENSOR_ALS = 6`).
-pub fn encode_als_sensor(millilux: u32, clear: u32, ir: u32) -> [u8; 20] {
-    EnvironmentalSample::Light { millilux, clear, ir }.encode()
+/// Encodes one ambient light reading as a 20-byte `IDSN` panel-link record (`sensor = SENSOR_ALS = 6`)
+/// carrying CIE 1931 `[X, Y, Z]` with `Y` in lux for `kelvin` K.
+pub fn encode_als_sensor(millilux: u32, kelvin: f32) -> [u8; 20] {
+    EnvironmentalSample::Light { millilux, kelvin }.encode()
 }
 
 fn write_atomic(path: &str, text: &str, world_readable: bool) -> std::io::Result<()> {
@@ -730,11 +810,7 @@ impl ThermalAlsLink {
                     cb(sample.millilux, sample.clear, sample.ir);
                 }
                 if emit_wire {
-                    environment.publish(EnvironmentalSample::Light {
-                        millilux: sample.millilux,
-                        clear: sample.clear,
-                        ir: sample.ir,
-                    });
+                    environment.publish(EnvironmentalSample::light_daylight(sample.millilux));
                 }
                 if auto_bl && brightness::display_on() {
                     if let Some(b) = br_weak.upgrade() {
@@ -871,11 +947,13 @@ mod tests {
         assert_eq!(als_lux_to_backlight_level(f32::NAN), AUTO_BRIGHT_MIN);
         assert_eq!(als_lux_to_backlight_level(-5.0), AUTO_BRIGHT_MIN);
 
-        // IDSN encoding matches ikernel's 20-byte panel link layout.
-        let pkt = encode_als_sensor(123_500, 42, 7);
+        // IDSN encoding matches ikernel's 20-byte panel link CIE XYZ layout (Y = lux).
+        let pkt = encode_als_sensor(123_500, color_transform::DAYLIGHT_K);
         let (msg, len) = wire::ClientMsg::decode(&pkt).unwrap().unwrap();
         assert_eq!(len, 20);
-        assert_eq!(msg, wire::ClientMsg::Sensor { sensor: SENSOR_ALS, xyz: [123.5, 42.0, 7.0] });
+        let expected_xyz = color_transform::lux_kelvin_to_xyz(123.5, color_transform::DAYLIGHT_K);
+        assert_eq!(msg, wire::ClientMsg::Sensor { sensor: SENSOR_ALS, xyz: expected_xyz });
+        assert_eq!(expected_xyz[1], 123.5);
     }
 
     #[test]
@@ -893,6 +971,9 @@ mod tests {
         panel.connect(addr);
         let (mut server, _) = listener.accept().unwrap();
         server.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let mut opt_in = [0u8; 20];
+        server.read_exact(&mut opt_in).unwrap();
+        assert_eq!(wire::ClientMsg::decode(&opt_in), Ok(Some((wire::ClientMsg::ColorOptIn(true), 20))));
 
         let bo = brightness::Options {
             backlight_dir: Some(dir.join("backlight")),
@@ -931,7 +1012,8 @@ mod tests {
         assert!(matches!(m0, wire::ClientMsg::Time(_)));
         let (m1, n1) = wire::ClientMsg::decode(&got[20..]).unwrap().unwrap();
         assert_eq!(n1, 20);
-        assert_eq!(m1, wire::ClientMsg::Sensor { sensor: SENSOR_ALS, xyz: [350.0, 0.0, 0.0] });
+        let expected = color_transform::lux_kelvin_to_xyz(350.0, color_transform::DAYLIGHT_K);
+        assert_eq!(m1, wire::ClientMsg::Sensor { sensor: SENSOR_ALS, xyz: expected });
 
         link.stop();
         panel.close();
@@ -952,6 +1034,9 @@ mod tests {
         panel.connect(listener.local_addr().unwrap());
         let (mut server, _) = listener.accept().unwrap();
         server.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let mut opt_in = [0u8; 20];
+        server.read_exact(&mut opt_in).unwrap();
+        assert_eq!(wire::ClientMsg::decode(&opt_in), Ok(Some((wire::ClientMsg::ColorOptIn(true), 20))));
         environment.replay();
 
         for (sensor, xyz) in [(SENSOR_PROXIMITY, [0.0, 42.0, 0.0]), (SENSOR_PRESSURE, [101_325.0, 0.0, 0.0])] {
@@ -963,6 +1048,69 @@ mod tests {
                 Some((wire::ClientMsg::Sensor { sensor, xyz }, 20))
             );
         }
+        panel.close();
+    }
+
+    #[test]
+    fn environment_als_rate_replays_cached_xyz_rate_limits_and_pauses_cleanly() {
+        let panel = Panel::new(2, Box::new(|_, _| {}), Box::new(|_, _| {}));
+        let environment = Environment::new(panel.clone());
+        // Sample cached before panel connects.
+        environment.publish_at(EnvironmentalSample::Light { millilux: 200_000, kelvin: 3000.0 }, 1_000_000_000);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        panel.connect(listener.local_addr().unwrap());
+        let (mut server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let mut opt_in = [0u8; 20];
+        server.read_exact(&mut opt_in).unwrap();
+        assert_eq!(wire::ClientMsg::decode(&opt_in), Ok(Some((wire::ClientMsg::ColorOptIn(true), 20))));
+
+        // Subscribing at 100 ms immediately replays the cached warm XYZ reading.
+        environment.on_als_rate_at(100_000, 2_000_000_000);
+        let mut frame = [0u8; 40];
+        server.read_exact(&mut frame).unwrap();
+        assert_eq!(
+            wire::ClientMsg::decode(&frame[20..]).unwrap(),
+            Some((
+                wire::ClientMsg::Sensor { sensor: SENSOR_ALS, xyz: color_transform::lux_kelvin_to_xyz(200.0, 3000.0) },
+                20
+            ))
+        );
+
+        // 40 ms later (< 100 ms interval): dropped from wire, still updates cache.
+        environment.publish_at(EnvironmentalSample::light_daylight(400_000), 2_040_000_000);
+        // 110 ms after the previous send: delivered immediately.
+        environment.publish_at(EnvironmentalSample::light_daylight(500_000), 2_110_000_000);
+        server.read_exact(&mut frame).unwrap();
+        assert_eq!(
+            wire::ClientMsg::decode(&frame[20..]).unwrap(),
+            Some((
+                wire::ClientMsg::Sensor {
+                    sensor: SENSOR_ALS,
+                    xyz: color_transform::lux_kelvin_to_xyz(500.0, color_transform::DAYLIGHT_K),
+                },
+                20
+            ))
+        );
+
+        // Pausing ALS (rate = 0) suppresses wire sends while still retaining latest value in cache.
+        environment.on_als_rate_at(0, 2_200_000_000);
+        environment.publish_at(EnvironmentalSample::light_daylight(750_000), 2_500_000_000);
+
+        // Re-enabling replays the 750 lux reading cached while paused (interval < 50 ms clamped to 50 ms).
+        environment.on_als_rate_at(1_000, 2_600_000_000);
+        server.read_exact(&mut frame).unwrap();
+        assert_eq!(
+            wire::ClientMsg::decode(&frame[20..]).unwrap(),
+            Some((
+                wire::ClientMsg::Sensor {
+                    sensor: SENSOR_ALS,
+                    xyz: color_transform::lux_kelvin_to_xyz(750.0, color_transform::DAYLIGHT_K),
+                },
+                20
+            ))
+        );
         panel.close();
     }
 

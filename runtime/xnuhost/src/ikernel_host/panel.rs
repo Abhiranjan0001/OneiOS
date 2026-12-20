@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use xh_core::{loge, logi, pixels};
 
+use super::color_transform::{self, ColorLuts};
 use super::strips::Strips;
 use super::wire::{self, PanelMsg, Sensor};
 use crate::display;
@@ -64,6 +65,40 @@ pub unsafe fn convert_rows(
         for (o, i) in d.as_chunks_mut::<4>().0.iter_mut().zip(s.as_chunks::<4>().0) {
             let px = rgba_to_bgrx(u32::from_le_bytes(*i));
             o.copy_from_slice(&px.to_le_bytes());
+        }
+    }
+}
+
+/// Converts the rows `rows` of `src` (RGBA, `sw` x `sh`, packed) into `dst` (B,G,R,X rows of `dst_stride` bytes, at
+/// least `dw` x `dh`), applying row-major 3x3 linear-RGB `matrix` (Night Shift / True Tone), within `rect`.
+///
+/// # Safety
+/// `dst` must hold `dh` rows of `dst_stride` bytes; rows in `rows` are written by this call only.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn convert_rows_color(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dst: *mut u8,
+    dst_stride: usize,
+    (dw, dh): (usize, usize),
+    rect: (usize, usize, usize, usize),
+    rows: std::ops::Range<usize>,
+    matrix: &[f32; 9],
+) {
+    let (rx, ry, rw, rh) = rect;
+    let x1 = (rx + rw).min(sw).min(dw);
+    let y1 = (ry + rh).min(sh).min(dh);
+    if rx >= x1 {
+        return;
+    }
+    let luts = ColorLuts::global();
+    for y in rows.start.max(ry)..rows.end.min(y1) {
+        let s = &src[(y * sw + rx) * 4..(y * sw + x1) * 4];
+        // SAFETY: row y < dh of the destination, columns rx..x1 < dw (the caller's contract).
+        let d = unsafe { std::slice::from_raw_parts_mut(dst.add(y * dst_stride + rx * 4), (x1 - rx) * 4) };
+        for (o, i) in d.as_chunks_mut::<4>().0.iter_mut().zip(s.as_chunks::<4>().0) {
+            *o = color_transform::transform_rgba_to_bgrx(*i, matrix, luts);
         }
     }
 }
@@ -112,7 +147,14 @@ pub struct Panel {
     scanout_active: AtomicBool,
     /// Shared flag owned by `scanout_link`: true while a DMA-BUF scanout frame is currently on KMS planes.
     scanout_owns_kms: Mutex<Arc<AtomicBool>>,
+    /// Active non-neutral 3x3 row-major linear-RGB display matrix from `IDCX` (`None` when neutral).
+    color_matrix: Mutex<Option<[f32; 9]>>,
+    /// Optional observer notified whenever the sanitized colour matrix changes (`None` = neutral/identity).
+    on_color: Mutex<Option<ColorCallback>>,
 }
+
+/// Observer invoked whenever `IDCX` changes the active display colour matrix (`None` = neutral/identity).
+pub type ColorCallback = Box<dyn Fn(Option<[f32; 9]>) + Send + Sync>;
 
 impl Panel {
     pub fn new(
@@ -130,7 +172,49 @@ impl Panel {
             panel_aod: AtomicBool::new(false),
             scanout_active: AtomicBool::new(false),
             scanout_owns_kms: Mutex::new(Arc::new(AtomicBool::new(false))),
+            color_matrix: Mutex::new(None),
+            on_color: Mutex::new(None),
         })
+    }
+
+    /// Active non-neutral 3x3 row-major linear-RGB matrix (Night Shift / True Tone), or `None` when neutral.
+    pub fn color_matrix(&self) -> Option<[f32; 9]> {
+        *self.color_matrix.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Registers an optional observer invoked whenever `IDCX` changes the active display colour matrix.
+    pub fn set_on_color(&self, cb: Option<ColorCallback>) {
+        *self.on_color.lock().unwrap_or_else(|e| e.into_inner()) = cb;
+    }
+
+    fn update_color_matrix(&self, next: Option<[f32; 9]>, seq: Option<u32>) {
+        let prev = {
+            let mut slot = self.color_matrix.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = *slot;
+            *slot = next;
+            prev
+        };
+        if prev.is_some() != next.is_some() {
+            match (next, seq) {
+                (Some(m), Some(seq)) => logi!(
+                    "ikernel: display colour matrix active (seq {}, diag {:.3}/{:.3}/{:.3})",
+                    seq,
+                    m[0],
+                    m[4],
+                    m[8]
+                ),
+                (Some(m), None) => {
+                    logi!("ikernel: display colour matrix active (diag {:.3}/{:.3}/{:.3})", m[0], m[4], m[8])
+                }
+                (None, Some(seq)) => logi!("ikernel: display colour matrix neutral (seq {})", seq),
+                (None, None) => logi!("ikernel: display colour matrix neutral"),
+            }
+        }
+        if prev != next {
+            if let Some(cb) = self.on_color.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                cb(next);
+            }
+        }
     }
 
     /// True while `ikernel`'s panel power is on (normal active or AOD dimmed); false when fully off.
@@ -221,7 +305,9 @@ impl Panel {
         if let Some(old) = self.out.lock().unwrap_or_else(|e| e.into_inner()).replace(writer) {
             let _ = old.shutdown(std::net::Shutdown::Both);
         }
+        self.update_color_matrix(None, None);
         logi!("ikernel: panel link: connected to {}", addr);
+        let _ = self.send(&wire::color_opt_in(true));
         if self.scanout_active.load(Ordering::Acquire) {
             let _ = self.send(&wire::no_pictures(true));
         }
@@ -275,16 +361,30 @@ impl Panel {
                     (self.on_power)(on, refresh_hz);
                 }
                 PanelMsg::SensorRate { sensor, interval_us } => (self.on_rate)(sensor, interval_us),
+                PanelMsg::ColorMatrix { seq } => {
+                    let mut payload = [0u8; 36];
+                    if let Err(e) = s.read_exact(&mut payload) {
+                        logi!("ikernel: panel link ended in a colour matrix ({})", e);
+                        break;
+                    }
+                    let raw = wire::decode_color_matrix(&payload);
+                    self.update_color_matrix(color_transform::sanitize_matrix(&raw), Some(seq));
+                }
             }
         }
+        let mut clear_color = false;
         let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
         // Only this connection's writer: a newer one (a reconnect) stays.
         if let (Some(w), Ok(peer)) = (out.as_ref(), s.peer_addr()) {
             if w.peer_addr().ok() == Some(peer) && w.local_addr().ok() == s.local_addr().ok() {
                 *out = None;
+                clear_color = true;
             }
         }
         drop(out);
+        if clear_color {
+            self.update_color_matrix(None, None);
+        }
         *self.ended.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         self.ended.1.notify_all();
     }
@@ -297,6 +397,8 @@ impl Panel {
         let Some(frame) = display::get() else { return false };
         let full = (0, 0, frame.width, frame.height);
         let strips = &self.strips;
+        // Avoid double-tinting when hardware CRTC CTM is already applying the colour matrix.
+        let color = if display::color_matrix_supported() { None } else { self.color_matrix() };
         let mut write = |view: &display::Frame, rect: (u32, u32, u32, u32)| -> bool {
             if view.format != pixels::BGRX8 {
                 return false;
@@ -306,7 +408,23 @@ impl Panel {
             strips.run(rows_of(sh, dh as usize), &|rows| {
                 // SAFETY: `view` is the panel buffer of `dh` rows of `stride` bytes, held by scanout_write for this
                 // call; each strip writes its own rows.
-                unsafe { convert_rows(src, sw, sh, dst as *mut u8, stride, (dw as usize, dh as usize), rect, rows) }
+                unsafe {
+                    if let Some(m) = &color {
+                        convert_rows_color(
+                            src,
+                            sw,
+                            sh,
+                            dst as *mut u8,
+                            stride,
+                            (dw as usize, dh as usize),
+                            rect,
+                            rows,
+                            m,
+                        )
+                    } else {
+                        convert_rows(src, sw, sh, dst as *mut u8, stride, (dw as usize, dh as usize), rect, rows)
+                    }
+                }
             });
             true
         };
@@ -428,6 +546,9 @@ mod tests {
         panel.connect(addr);
         let (mut server, _) = l.accept().unwrap();
         assert!(panel.connected());
+        let mut opt_in = [0u8; 20];
+        server.read_exact(&mut opt_in).unwrap();
+        assert_eq!(wire::ClientMsg::decode(&opt_in), Ok(Some((wire::ClientMsg::ColorOptIn(true), 20))));
         assert!(panel.send_all(&[&wire::time(5), &wire::touch(0, wire::Phase::Down, 0.5, 0.25)]));
         let mut got = [0u8; 40];
         server.read_exact(&mut got).unwrap();
@@ -467,6 +588,8 @@ mod tests {
         let (mut server, _) = l.accept().unwrap();
 
         let mut got = [0u8; 20];
+        server.read_exact(&mut got).unwrap();
+        assert_eq!(wire::ClientMsg::decode(&got), Ok(Some((wire::ClientMsg::ColorOptIn(true), 20))));
         server.read_exact(&mut got).unwrap();
         assert_eq!(wire::ClientMsg::decode(&got), Ok(Some((wire::ClientMsg::NoPictures(true), 20))));
 
@@ -531,5 +654,75 @@ mod tests {
         assert!(panel.is_on());
         assert!(!panel.is_aod());
         assert_eq!(seen.lock().unwrap().as_slice(), &[(true, 1), (false, 0), (true, 120)]);
+    }
+
+    #[test]
+    fn parallel_color_conversion_matches_one_thread_and_applies_matrix() {
+        let (sw, sh) = (25usize, 19usize);
+        let src: Vec<u8> = (0..sw * sh * 4).map(|i| (i * 13 % 256) as u8).collect();
+        let (dw, dh, stride) = (21usize, 23usize, 21 * 4 + 8);
+        let warm = [1.0f32, 0.0, 0.0, 0.0, 0.85, 0.0, 0.0, 0.0, 0.55];
+        let mut one = vec![0u8; stride * dh];
+        let mut many = vec![0u8; stride * dh];
+        let rect = (0, 0, dw, dh);
+        // SAFETY: buffers of dh rows of `stride` bytes.
+        unsafe { convert_rows_color(&src, sw, sh, one.as_mut_ptr(), stride, (dw, dh), rect, 0..dh, &warm) };
+        let pool = Strips::new("t-px-c", 3);
+        let dst = many.as_mut_ptr() as usize;
+        pool.run(rows_of(sh, dh), &|rows| {
+            // SAFETY: disjoint rows per strip.
+            unsafe { convert_rows_color(&src, sw, sh, dst as *mut u8, stride, (dw, dh), rect, rows, &warm) }
+        });
+        assert_eq!(one, many);
+        // Check white pixel [255,255,255,255] -> warm BGRX (blue reduced, red 255).
+        let white = [255u8; 16];
+        let mut out = [0u8; 16];
+        // SAFETY: 2x2 buffer of 16 bytes.
+        unsafe { convert_rows_color(&white, 2, 2, out.as_mut_ptr(), 8, (2, 2), (0, 0, 2, 2), 0..2, &warm) };
+        assert_eq!(out[2], 255, "red channel preserved");
+        assert!(out[0] < out[1] && out[1] < out[2], "warm tint B < G < R: {:?}", &out[..4]);
+        assert_eq!(out[3], 0xff);
+    }
+
+    #[test]
+    fn color_matrix_idco_handshake_idcx_updates_neutral_reset_and_disconnect_cleanup() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        let panel = Panel::new(2, Box::new(|_, _| {}), Box::new(|_, _| {}));
+        panel.set_on_color(Some(Box::new(move |m| seen_cb.lock().unwrap().push(m))));
+        assert_eq!(panel.color_matrix(), None);
+
+        panel.connect(addr);
+        let (mut server, _) = l.accept().unwrap();
+
+        let mut opt_in = [0u8; 20];
+        server.read_exact(&mut opt_in).unwrap();
+        assert_eq!(wire::ClientMsg::decode(&opt_in), Ok(Some((wire::ClientMsg::ColorOptIn(true), 20))));
+
+        // 1. Send warm Night Shift matrix.
+        let warm = [1.0f32, 0.0, 0.0, 0.0, 0.88, 0.0, 0.0, 0.0, 0.62];
+        server.write_all(&PanelMsg::ColorMatrix { seq: 1 }.encode()).unwrap();
+        server.write_all(&wire::encode_color_matrix(&warm)).unwrap();
+
+        // 2. Send near-identity panel calibration -> resets to None.
+        let cal = [0.998f32, 0.0, 0.0, 0.0, 0.999, 0.0, 0.0, 0.0, 0.997];
+        server.write_all(&PanelMsg::ColorMatrix { seq: 2 }.encode()).unwrap();
+        server.write_all(&wire::encode_color_matrix(&cal)).unwrap();
+
+        // 3. Send another warm matrix, then close link -> disconnect clears matrix back to None.
+        let warmer = [1.0f32, 0.0, 0.0, 0.0, 0.80, 0.0, 0.0, 0.0, 0.50];
+        server.write_all(&PanelMsg::ColorMatrix { seq: 3 }.encode()).unwrap();
+        server.write_all(&wire::encode_color_matrix(&warmer)).unwrap();
+        drop(server);
+
+        let ended = panel.ended.0.lock().unwrap();
+        let (ended, _) = panel.ended.1.wait_timeout_while(ended, Duration::from_secs(5), |n| *n == 0).unwrap();
+        assert_eq!(*ended, 1);
+        drop(ended);
+
+        assert_eq!(panel.color_matrix(), None, "disconnect clears active colour matrix");
+        assert_eq!(seen.lock().unwrap().as_slice(), &[Some(warm), None, Some(warmer), None]);
     }
 }

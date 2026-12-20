@@ -11,14 +11,15 @@ use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use libc::*;
 
 use crate::darwin as d;
+use crate::features::{self, Feature};
 use crate::gen::*;
 use crate::global::{cbuf, Global};
 use crate::log::{log_on, Log};
 use crate::sys::{self, errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 use crate::trap::{bsd_name, Ctx, Sys};
 use crate::{
-    bsd_fs, bsd_if, bsd_lock, bsd_misc, bsd_net, bsd_proc, bsd_sysctl, codesign, commpage, hostlink, iokit, ipc,
-    kevent, loader, log, memobj, path, proc, signals, threads, torch, vm,
+    bsd_fs, bsd_if, bsd_lock, bsd_misc, bsd_net, bsd_proc, bsd_sysctl, codesign, commpage, fsevents, hostlink, iokit,
+    ipc, kevent, loader, log, memobj, path, proc, qos, signals, threads, torch, vm,
 };
 
 fn gp<T>(addr: u64) -> *mut T {
@@ -525,16 +526,12 @@ fn do_mmap(a: &[u64]) -> Sys {
             return Sys::fail(d::EINVAL_);
         }
         vm::note_ro_cache_write(addr, len);
-    } else if addr == 0 || addr & (vm::kPage - 1) != 0 || !vm::is_free(addr, len) {
-        let heap = anon && vm::is_heap_tag(fd as u32 >> 24);
-        let hint = if heap {
-            vm::kHeapRangeLo
-        } else if addr != 0 {
-            addr
+    } else if addr == 0 || !vm::claim_if_free(addr, len) {
+        addr = if anon && vm::is_heap_tag(fd as u32 >> 24) {
+            vm::allocate_heap(len)
         } else {
-            vm::kAllocHint
+            vm::allocate(len, if addr != 0 { addr } else { vm::kAllocHint }, vm::kPage)
         };
-        addr = vm::allocate(len, hint, vm::kPage);
         if addr == 0 {
             return Sys::fail(d::ENOMEM_);
         }
@@ -567,15 +564,33 @@ fn do_mmap(a: &[u64]) -> Sys {
             }
             return Sys::fail(d::err(e));
         }
-        if code {
+        // The file's bytes from `off` on, for a private mapping of a regular file.
+        let mut in_file = 0;
+        if !anon && !shared && off >= 0 {
             let mut st = zeroed::<libc::stat>();
-            if fstat(fd, &mut st) == 0 && st.st_size > off {
-                loader::rewrite_tpidrro(addr, ((st.st_size - off) as u64).min(len) & !3);
+            if fstat(fd, &mut st) == 0 && st.st_mode & S_IFMT == S_IFREG && st.st_size > off {
+                in_file = (st.st_size - off) as u64;
+            }
+        }
+        if code {
+            if in_file != 0 {
+                loader::rewrite_tpidrro(addr, in_file.min(len) & !3);
             }
             mprotect(r, len as usize, prot);
         }
+        // searchd reads its index files to the end of the page they end in.
+        if let Some((lo, hi)) = vm::private_file_tail(in_file, len, vm::host_page()) {
+            let zero = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+            if mmap(gp(addr + lo), (hi - lo) as usize, prot, zero, -1, 0) == MAP_FAILED {
+                let e = errno();
+                vm::release(addr, len);
+                return Sys::fail(d::err(e));
+            }
+        }
     }
-    vm::mark(addr, len, true);
+    if fixed {
+        vm::mark(addr, len, true);
+    }
     ilog!(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", addr, len, prot, flags, fd, off as u64);
     Sys::ok(addr)
 }
@@ -587,8 +602,9 @@ type RlimitResource = c_int;
 
 const _: () = assert!(size_of::<rlimit>() == 16);
 
+/// Darwin's resource number, whose bit 12 is _RLIMIT_POSIX_FLAG: the rest is one of RLIM_NLIMITS.
 fn rlimit_resource(r: u64) -> Option<RlimitResource> {
-    Some(match r & 0xfff {
+    Some(match r as u32 & !0x1000 {
         0 => RLIMIT_CPU,
         1 => RLIMIT_FSIZE,
         2 => RLIMIT_DATA,
@@ -624,6 +640,18 @@ fn rlimit_to_darwin(v: u64) -> u64 {
     v.min(DARWIN_RLIM_INFINITY)
 }
 
+/// XNU's dosetrlimit checks: the soft limit may not exceed the hard one, and only the superuser may raise the hard
+/// one, or the soft one above it. 0 or a Darwin errno.
+fn check_set_rlimit(new: &rlimit, old_max: u64, superuser: bool) -> c_int {
+    if new.rlim_cur > new.rlim_max {
+        d::EINVAL_
+    } else if new.rlim_max > old_max && !superuser {
+        d::EPERM_
+    } else {
+        0
+    }
+}
+
 unsafe fn do_rlimit(n: c_int, a: &[u64]) -> Sys {
     static NOFILE_CUR: AtomicU64 = AtomicU64::new(u64::MAX);
     static NOFILE_MAX: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -633,6 +661,18 @@ unsafe fn do_rlimit(n: c_int, a: &[u64]) -> Sys {
     unsafe {
         if n == B_setrlimit {
             let mut rl = ptr::read_unaligned(gp::<rlimit>(a[1]));
+            let mut old = zeroed::<rlimit>();
+            let shown = NOFILE_MAX.load(Ordering::Relaxed);
+            if r == RLIMIT_NOFILE && shown != u64::MAX {
+                old.rlim_max = shown;
+            } else if getrlimit(r, &mut old) != 0 {
+                return Sys::fail(d::err(errno()));
+            }
+            let asked = rlimit { rlim_cur: rlimit_to_darwin(rl.rlim_cur), rlim_max: rlimit_to_darwin(rl.rlim_max) };
+            let e = check_set_rlimit(&asked, rlimit_to_darwin(old.rlim_max), proc::cred_copy().euid == 0);
+            if e != 0 {
+                return Sys::fail(e);
+            }
             // Keep the host's RLIMIT_NOFILE intact: ikernel places internal descriptors (log,
             // inert control sockets, fileports) at high numbers (>= 900, 2000+), and lowering
             // the hard limit in an unprivileged process would permanently break them.
@@ -679,8 +719,28 @@ fn duplicated(from: c_int, to: c_int, clofork: bool) -> Sys {
         kevent::socket_duplicated(from, to);
         bsd_fs::revision::duplicated(from, to);
         bsd_net::necp_duplicated(from, to, clofork);
+        fsevents::fd_duplicated(from, to);
     }
     host(to)
+}
+
+/// pipe(2)'s, not a named pipe's.
+fn is_anonymous_pipe(fd: c_int) -> bool {
+    const PIPEFS_MAGIC: i64 = 0x5049_5045;
+    // SAFETY: a plain fstatfs into a local.
+    unsafe {
+        let mut fs = zeroed::<libc::statfs>();
+        fstatfs(fd, &mut fs) == 0 && fs.f_type as i64 == PIPEFS_MAGIC
+    }
+}
+
+/// Whether fd, whose fstat is st, is a socket or an anonymous pipe: a descriptor with no file behind it.
+pub(crate) fn is_pipe_or_socket(fd: c_int, st: &libc::stat) -> bool {
+    match st.st_mode & S_IFMT {
+        S_IFSOCK => true,
+        S_IFIFO => is_anonymous_pipe(fd),
+        _ => false,
+    }
 }
 
 unsafe fn do_fcntl(a: &[u64]) -> Sys {
@@ -739,7 +799,21 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                 gp::<u8>(arg).add(len).write(0);
                 Sys::ok(0)
             }
-            48 | 44 | 45 | 51 | 85 | 101 | 95 | 96 | 64 | 53 | 54 => Sys::ok(0),
+            // F_NOCACHE, F_RDADVISE, F_RDAHEAD, F_FULLFSYNC, F_BARRIERFSYNC and
+            // F_SPECULATIVE_READ: hints about a file's own reading and writing, accepted and not
+            // acted on. XNU answers EBADF for a descriptor that is closed, a pipe or a socket,
+            // and EINVAL for the two read-ahead ranges of a directory.
+            48 | 44 | 45 | 51 | 85 | 101 => {
+                let mut st = zeroed::<libc::stat>();
+                if fstat(fd, &mut st) != 0 || is_pipe_or_socket(fd, &st) {
+                    Sys::fail(d::EBADF_)
+                } else if matches!(cmd, 44 | 101) && st.st_mode & S_IFMT == S_IFDIR {
+                    Sys::fail(d::EINVAL_)
+                } else {
+                    Sys::ok(0)
+                }
+            }
+            95 | 96 | 64 | 53 | 54 => Sys::ok(0),
             59 | 61 | 97 | 98 | 83 | 104 => {
                 if cmd == 97 && arg != 0 {
                     let mut st = zeroed::<libc::stat>();
@@ -1021,7 +1095,15 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
             0x40487413 | 0x80487414 | 0x80487415 | 0x80487416 => return do_ioctl_termios(fd, req, arg),
             0x40087468 => return host(ioctl(fd, 0x5413, gp::<c_void>(arg))),
             0x80087467 => return host(ioctl(fd, 0x5414, gp::<c_void>(arg))),
-            0x20007454 => return Sys::ok(0),
+            0x20007454 => {
+                // TIOCPTYGRANT: a pty master's alone, the only descriptor that answers TIOCGPTN.
+                // The host's refusal varies, so anything else open is ENOTTY.
+                let mut ptn = 0u32;
+                if ioctl(fd, 0x80045430u32 as _, &mut ptn as *mut u32) == 0 {
+                    return Sys::ok(0);
+                }
+                return Sys::fail(if fcntl(fd, F_GETFD) < 0 { d::EBADF_ } else { d::ENOTTY_ });
+            }
             0x20007452 => {
                 let mut unlock = 0;
                 return host(ioctl(fd, 0x40045431, &mut unlock as *mut c_int));
@@ -1112,7 +1194,12 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                     }
                 }
                 ptr::write_unaligned(gp(out_fd), pfd[0]);
+                fsevents::note(pfd[0]);
                 return Sys::ok(0);
+            }
+            fsevents::kGetCurrentId => {
+                let e = fsevents::current_id(fd, arg);
+                return if e != 0 { Sys::fail(e) } else { Sys::ok(0) };
             }
             0x8004667e => {
                 let on = ptr::read_unaligned(gp::<i32>(arg));
@@ -1158,6 +1245,10 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                 }
             }
             return Sys::ok(0);
+        }
+        // A closed descriptor is EBADF whatever is asked of it, and is nothing missing.
+        if fcntl(fd, F_GETFD) < 0 {
+            return Sys::fail(d::EBADF_);
         }
         ilog!(kMissing, "ioctl %#llx", a[1]);
         Sys::fail(d::ENOTTY_)
@@ -1516,6 +1607,22 @@ unsafe fn rw_enqueue(q: &mut RwQueue, kind: usize, w: *mut RwWaiter) {
     }
 }
 
+// A waiter that gives up leaves the queue. False: it is no longer in it (granted).
+unsafe fn rw_remove(q: &mut RwQueue, kind: usize, w: *mut RwWaiter) -> bool {
+    unsafe {
+        let mut at: *mut *mut RwWaiter = &mut q.first[kind];
+        while !(*at).is_null() {
+            if *at == w {
+                *at = (*w).next;
+                q.count[kind] -= 1;
+                return true;
+            }
+            at = &mut (**at).next;
+        }
+        false
+    }
+}
+
 // The first waiter of a kind leaves with `bits`.
 unsafe fn rw_wake_first(q: &mut RwQueue, kind: usize, bits: u32) {
     unsafe {
@@ -1706,6 +1813,16 @@ fn psynch_rw_lock(kind: usize, a: &[u64]) -> Sys {
     rw_table_unlock();
     unsafe {
         while (*wp).granted.load(Ordering::Acquire) == 0 {
+            if crate::signals::thread_ending() {
+                // The waiter is on this stack: it leaves the queue first (unless it was granted just now).
+                rw_table_lock();
+                let here = rw_remove(q, kind, wp);
+                rw_table_unlock();
+                if here {
+                    return Sys::fail(d::EINTR_);
+                }
+                continue;
+            }
             syscall(
                 SYS_futex,
                 (*wp).granted.as_ptr(),
@@ -1811,6 +1928,9 @@ fn psynch_mutexwait(m: u64) -> Sys {
                 return Sys::ok(0);
             }
             continue;
+        }
+        if crate::signals::thread_ending() {
+            return Sys::fail(d::EINTR_);
         }
         unsafe {
             syscall(
@@ -2168,6 +2288,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 crate::bt::close_fd(fd);
                 crate::gnss::close_fd(fd);
                 crate::baseband::close_device_fd(fd);
+                fsevents::forget(fd);
             }
             let lo = if fd >= 0 { bsd_net::net_lo_closing(fd) } else { -1 };
             let r = {
@@ -2288,6 +2409,9 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             r
         },
         B_fstatat64 => unsafe {
+            if a[3] as u32 & !d::AT_STAT_FLAGS_ != 0 {
+                return Sys::fail(d::EINVAL_);
+            }
             let mut hp = [0; path::kMax];
             let follow = a[3] as c_int & d::AT_SYMLINK_NOFOLLOW_ == 0;
             let e = metadata_path(a[0] as i64, a[1], follow, &mut hp, None);
@@ -2298,21 +2422,36 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
         },
         B_access | B_faccessat => unsafe {
+            // faccessat takes AT_EACCESS, AT_SYMLINK_NOFOLLOW (asks about a link itself),
+            // AT_SYMLINK_NOFOLLOW_ANY, AT_RESOLVE_BENEATH and AT_UNIQUE. XNU refuses any other
+            // bit before it looks at the path.
+            let flags = if num == B_faccessat { a[3] as u32 } else { 0 };
+            if flags & !(d::AT_EACCESS_ as u32 | d::AT_ATTR_FLAGS_) != 0 {
+                return Sys::fail(d::EINVAL_);
+            }
+            let name = a[usize::from(num == B_faccessat)];
+            // A NULL guest path faults, as XNU answers it (iDroid #3291).
+            if name == 0 {
+                return Sys::fail(d::EFAULT_);
+            }
+            // A name that ends in a slash asks for the directory it names, whatever the flags
+            // say. The resolver drops the slash.
+            let as_dir = matches!(gstr(name).to_bytes(), [_, .., b'/']);
+            let link_itself = flags & d::AT_SYMLINK_NOFOLLOW_ as u32 != 0 && !as_dir;
             let mut hp = [0u8; path::kMax];
             let e = if num == B_access {
-                // A NULL guest path faults, as XNU answers it (iDroid #3291).
-                if a[0] == 0 {
-                    d::EFAULT_
-                } else {
-                    path::resolve(gstr(a[0]), true, &mut hp, None, None)
-                }
+                path::resolve(gstr(name), true, &mut hp, None, None)
             } else {
-                at_path(a[0] as i64, a[1], true, &mut hp)
+                at_path(a[0] as i64, name, !link_itself, &mut hp)
             };
             if e != 0 {
                 return Sys::fail(e);
             }
             let hp = cbuf(&hp);
+            let mut st = zeroed::<libc::stat>();
+            if as_dir && stat(hp.as_ptr(), &mut st) == 0 && st.st_mode & S_IFMT != S_IFDIR {
+                return Sys::fail(d::ENOTDIR_);
+            }
             if disk_node(hp, &mut false, &mut 0, None) {
                 return Sys::ok(0);
             }
@@ -2331,6 +2470,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             if amode & W_OK != 0 && d::is_macos_sealed_host_path(hp) {
                 return Sys::fail(d::EROFS_);
+            }
+            // The link itself was asked about: it is there, and a link's own mode refuses nobody.
+            if link_itself && lstat(hp.as_ptr(), &mut st) == 0 && st.st_mode & S_IFMT == S_IFLNK {
+                return Sys::ok(0);
             }
             host(access(hp.as_ptr(), amode))
         },
@@ -2410,7 +2553,8 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_mmap => do_mmap(a),
         B_munmap => {
             let (addr, len) = (a[0], vm::round_up(a[1]));
-            if addr & (vm::kPage - 1) != 0 || !vm::range_in_guest(addr, len) {
+            // XNU unmaps no empty range.
+            if a[1] == 0 || addr & (vm::kPage - 1) != 0 || !vm::range_in_guest(addr, len) {
                 return Sys::fail(d::EINVAL_);
             }
             vm::release(addr, len);
@@ -2516,25 +2660,41 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_minherit | B_mlock | B_munlock => Sys::ok(0),
         B_msync => unsafe { host(msync(gp(a[0]), a[1] as usize, MS_SYNC)) },
 
+        B_semget => crate::sysv_sem::get(a[0] as i32, a[1] as i32, a[2] as i32),
+        B_semctl => crate::sysv_sem::control(a[0] as i32, a[1] as i32, a[2] as i32, a[3]),
+        B_semop => crate::sysv_sem::operate(a[0] as i32, a[1], u64::from(a[2] as u32)),
         B_getpid => Sys::ok(proc::self_pid() as u64),
         B_getppid => proc::getppid(),
         B_posix_spawn => proc::posix_spawn(c, a),
         B_execve => proc::execve(c, a),
         B_fork => proc::fork(),
         B_wait4 | B_wait4_nocancel => proc::wait4(c, a),
+        B_waitid | B_waitid_nocancel => proc::wait_id(c, a),
         B_pid_suspend => proc::suspend_resume(a[0] as i32, true),
         B_pid_resume => proc::suspend_resume(a[0] as i32, false),
         B_getuid => Sys::ok(unsafe { (*proc::cred()).ruid } as u64),
         B_geteuid => Sys::ok(unsafe { (*proc::cred()).euid } as u64),
         B_getgid => Sys::ok(unsafe { (*proc::cred()).rgid } as u64),
         B_getegid => Sys::ok(unsafe { (*proc::cred()).egid } as u64),
-        B_issetugid => Sys::ok(0),
+        B_issetugid => Sys::ok(unsafe { (*proc::cred()).sugid } as u64),
         B_thread_selfid => Sys::ok(unsafe { gettid() } as u64),
         B_getentropy => unsafe {
-            if getrandom(gp(a[0]), a[1] as usize, 0) < 0 {
+            // At most 256 bytes a call, checked before the buffer. The copy answers EFAULT for a
+            // buffer that is not the guest's.
+            let len = a[1] as usize;
+            if len > 256 {
+                return Sys::fail(d::EINVAL_);
+            }
+            if len == 0 {
+                return Sys::ok(0);
+            }
+            let mut bytes = [0u8; 256];
+            if getrandom(bytes.as_mut_ptr().cast(), len, 0) != len as isize {
                 Sys::fail(d::EIO_)
-            } else {
+            } else if bsd_sysctl::copy_out(a[0], bytes.as_ptr().cast(), len) {
                 Sys::ok(0)
+            } else {
+                Sys::fail(d::EFAULT_)
             }
         },
         B_gettimeofday => unsafe {
@@ -2804,6 +2964,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 let policy: u32 = 0x100; // ulock-based mutexes, first-fit
                 ptr::write_unaligned(data.add(48).cast::<u32>(), policy);
             }
+            threads::registered();
             // FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | DISPATCHFUNC | KEVENT |
             // QOS_DEFAULT (no WORKLOOP: libdispatch then delivers events with kevent threads)
             Sys::ok(0x4000_00df) // + WORKLOOP
@@ -2822,7 +2983,16 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_bsdthread_ctl => {
             // BSDTHREAD_CTL_SET_SELF (0x100) / BSDTHREAD_CTL_SET_QOS (0x10): sync Linux nice tier to Darwin QoS.
             let cmd = a[0];
-            if cmd == 0x100 {
+            if features::on(Feature::QosPolicy) {
+                // SET_SELF (priority, voucher, flags); the override commands and the retired ones do nothing.
+                if cmd == 0x100 {
+                    match qos::decode_set_self(a[1], a[3]) {
+                        Ok(Some(change)) => threads::change_own_state(change),
+                        Ok(None) => {}
+                        Err(()) => return Sys::fail(d::EINVAL_),
+                    }
+                }
+            } else if cmd == 0x100 {
                 threads::apply_qos_nice_for_priority(a[1]);
             } else if cmd == 0x10 {
                 threads::apply_qos_nice_for_priority(a[2]);
@@ -3106,6 +3276,21 @@ mod tests {
         assert_eq!(rt.c_cflag & CIBAUD, 0);
         assert_eq!((rt.c_ispeed, rt.c_ospeed), (57600, 57600));
         assert_eq!(termios_to_darwin(&rt).ispeed, 57600);
+    }
+
+    #[test]
+    fn rlimit_set_checks() {
+        let limit = |cur, max| rlimit { rlim_cur: cur, rlim_max: max };
+        for superuser in [false, true] {
+            assert_eq!(check_set_rlimit(&limit(5, 4), 9, superuser), d::EINVAL_);
+            assert_eq!(check_set_rlimit(&limit(4, 9), 9, superuser), 0);
+            assert_eq!(check_set_rlimit(&limit(1, 2), 9, superuser), 0);
+        }
+        assert_eq!(check_set_rlimit(&limit(4, 10), 9, false), d::EPERM_);
+        assert_eq!(check_set_rlimit(&limit(10, 10), 9, false), d::EPERM_);
+        assert_eq!(check_set_rlimit(&limit(10, 10), 9, true), 0);
+        assert_eq!(check_set_rlimit(&limit(4, DARWIN_RLIM_INFINITY), DARWIN_RLIM_INFINITY, false), 0);
+        assert_eq!(rlimit_resource(0x2000), None);
     }
 
     #[test]

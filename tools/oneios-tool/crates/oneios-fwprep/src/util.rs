@@ -201,8 +201,46 @@ pub fn stat(path: impl AsRef<Path>) -> Result<std::fs::Metadata> {
     std::fs::metadata(path.as_ref()).map_err(path_err("stat", path))
 }
 
+/// Guest metadata xattrs preserved when updating guest files in place.
+pub const GUEST_META_XATTRS: [&str; 2] = ["user.idroid.mode", "user.idroid.owner"];
+
+/// Read `user.idroid.mode` and `user.idroid.owner` xattrs from an open descriptor.
+pub fn read_guest_meta_xattrs(fd: std::os::fd::RawFd) -> Vec<(String, Vec<u8>)> {
+    let mut saved = Vec::new();
+    let mut buf = [0u8; 64];
+    for name in GUEST_META_XATTRS {
+        let cname = std::ffi::CString::new(name).unwrap();
+        // SAFETY: `fd` is an open descriptor, `cname` is NUL-terminated, and `buf` is valid for writes.
+        #[cfg(target_os = "macos")]
+        let n = unsafe { libc::fgetxattr(fd, cname.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0) };
+        #[cfg(not(target_os = "macos"))]
+        let n = unsafe { libc::fgetxattr(fd, cname.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            saved.push((name.to_string(), buf[..n as usize].to_vec()));
+        }
+    }
+    saved
+}
+
 /// writeFileAtomic (registry.go): a temporary file beside path, mode 0644, renamed over it.
 pub fn write_file_atomic(path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
+    write_file_atomic_mode(path, data, 0o644)
+}
+
+/// writeFileAtomicMode (registry.go): a temporary file beside path with explicit mode, renamed over it.
+pub fn write_file_atomic_mode(path: impl AsRef<Path>, data: &[u8], mode: u32) -> Result<()> {
+    write_file_atomic_with_xattrs(path, data, mode, &[])
+}
+
+/// writeFileAtomicWithXattrs (registry.go): write a temporary file beside path with mode and xattrs,
+/// sync it, and atomically rename it into place.
+pub fn write_file_atomic_with_xattrs(
+    path: impl AsRef<Path>,
+    data: &[u8],
+    mode: u32,
+    xattrs: &[(String, Vec<u8>)],
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let path = path.as_ref();
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -224,10 +262,29 @@ pub fn write_file_atomic(path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
         }
     }
     let _cleanup = Cleanup(&tmp_path);
-    tmp.set_permissions(std::fs::Permissions::from_mode(0o644)).map_err(path_err("chmod", &tmp_path))?;
+    tmp.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(path_err("chmod", &tmp_path))?;
+    for (name, val) in xattrs {
+        let Ok(cname) = std::ffi::CString::new(name.as_str()) else {
+            continue;
+        };
+        // SAFETY: `tmp` is an open descriptor, `cname` is NUL-terminated, and `val` is valid for reads.
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::fsetxattr(tmp.as_raw_fd(), cname.as_ptr(), val.as_ptr().cast(), val.len(), 0, 0) };
+        #[cfg(not(target_os = "macos"))]
+        let rc = unsafe { libc::fsetxattr(tmp.as_raw_fd(), cname.as_ptr(), val.as_ptr().cast(), val.len(), 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            let raw = err.raw_os_error();
+            if raw != Some(libc::ENOTSUP) && raw != Some(libc::EOPNOTSUPP) && raw != Some(libc::ENOSYS) {
+                return Err(path_err("fsetxattr", &tmp_path)(err));
+            }
+        }
+    }
     let write = tmp.write_all(data).map_err(path_err("write", &tmp_path));
+    let sync = if write.is_ok() { tmp.sync_all().map_err(path_err("fsync", &tmp_path)) } else { Ok(()) };
     drop(tmp);
     write?;
+    sync?;
     rename(&tmp_path, path)
 }
 

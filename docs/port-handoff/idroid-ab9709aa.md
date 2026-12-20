@@ -51,9 +51,9 @@ a phone A/B run. Candidates for a later pass are
 
 The [patch inventory](gpu-patches.md#gpu-compatibility-at-the-december-18-idroid-update) has the
 counts and trees. [iDroid #3422](https://github.com/tiann/iDroid/pull/3422) shows a present once
-its writers are submitted. On Android, OneiOS keeps that behind `IKERNEL_QUEUE_DISPLAY=1`, which
-xnuhost sets for the S24 Ultra with swap pacing. The Rust GPU host sends no frame signal, so the
-new `RgfxPresentSurfaceWait` path is unused. Porting the host and kernel swap changes needs a phone.
+its writers are submitted. On Android, OneiOS kept that behind `IKERNEL_QUEUE_DISPLAY=1`, set for the
+S24 Ultra only, and did not send the frame's event. Both came with the
+[225b97ce update](idroid-225b97ce.md): every phone has it, and the swap's event goes with the present.
 
 ## Guest sources
 

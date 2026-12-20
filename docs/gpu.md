@@ -2643,9 +2643,20 @@ check visually for stale frames on lock and wake.
 Two upstream iDroid changes are now in the Rust port. IOSurface creation normalizes known
 lossless formats to linear storage before allocation. Unknown compressed formats still return
 `kIOReturnUnsupported`. GPU placement scans run at most twice per second during queue creation
-bursts and reuse successful placements. If a caller enables Android frame hints, capped sessions
-prioritize the reporting, window and frame threads. Native takeover still passes `--no-frame-hint`.
-Host tests cover both changes. Check wallpaper saving, Safari video, and app transitions on the phone.
+bursts and reuse successful placements. Frame hints are now enabled by default in native takeover
+(iDroid #3081, #3623): `ikernel-gpuhost` runs an off-frame-path worker over Android's
+`performance_hint` service or directly over the vendor `IPower/default` HAL (`onehal::power`) when
+`system_server` is stopped, ranks active vGPU workers ahead of sleeping queues within the 32-thread
+cap, tracks iOS's compositor and SpringBoard/app main threads (`gpulink::FRAME_THREAD`, keeping the
+newest SpringBoard slot alongside the compositor), guards against unexpected realtime promotion, and
+closes sessions on `SIGHUP` (sent by `xnuhost` when return to One UI starts) and `SIGTERM`. Set
+`ikernel-features=-frame-hint` to pass `--no-frame-hint` and suppress `FRAME_THREAD`. For Mali/PanVK
+(`IDROID_VULKAN_DRIVER_NAME=libvulkan_panfrost.so`), `display_out.rs`'s `--display RELAY` path
+unlocks `DisplayOut` while polling the acquire fence against a 500 ms monotonic deadline and waits
+for active polls in `replace_reader` (iDroid #3591); `--scanout` DRM takeover forwards acquire
+fences directly to `xnuhost` KMS without polling on the CPU. Host tests and Android arm64 checks
+cover these changes (not yet phone-booted). Check wallpaper saving, Safari video, app transitions,
+and `gpu-host: the frame hint:` lines on the phone.
 See [linear surfaces](https://github.com/tiann/iDroid/pull/1050) and [thread selection](https://github.com/tiann/iDroid/commit/2578e0cbf5ba4a7b3e6709dd72a511e160aec3bf).
 
 **Boot 38, S24 Ultra, 24B156.** SpringBoard repeatedly requested 1440 × 3120

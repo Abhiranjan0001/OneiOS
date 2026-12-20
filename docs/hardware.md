@@ -3886,7 +3886,8 @@ guest still gets 0 periods, the capture line's `reads from the helper` and `no f
 ### iKernel: no microphone at all (fix-ikernel-mic, 2026-12-18; host-tested, not booted)
 
 **The fault (every iKernel boot, the S24 Ultra included):** iOS had no input device. The native
-`iDroidAudio.driver` (iDroid `guest/audio/idroid_audio.c`, the same file at the c554e1d0 and ab9709aa pins) opens
+`iDroidAudio.driver` (iDroid `guest/audio/idroid_audio.c`; at the 225b97ce pin its speaker stream is Float32, which the guest
+patch keeps at the 16-bit PCM our host plays) opens
 `/dev/idroid-mic-pcm` and `/dev/idroid-mic-demand` once, at its `Initialize`, and publishes its `DigitalMic` input only
 when both open (`mic_available()`). Upstream's C++ kernel maps them onto two FIFOs beside the root
 (`kernel/bsd.cpp` `open_microphone`), which iDroid's Android app makes and feeds (`MicLink.java`). The Rust iKernel
@@ -5254,13 +5255,20 @@ vendor's own name: treble's one missing line and None, samsung with the fallback
 touch: 1 IC ...` lines as before; a treble boot (`--hw-backend-backlight treble`) by `brightness: panel on:
 /sys/class/backlight/panel0-backlight/brightness, 1..N of N` and the touch line `treble: no vendor-neutral power node`.
 
-**The HAL client** (`runtime/bridges/hal/`): `Hal::open` opens `/dev/binder` (the binder layer the Wi-Fi supplicant's client uses,
+**The HAL client** (`runtime/bridges/hal/`, the crate `onehal`, which `onebridges` re-exports as `hal`): `Hal::open` opens `/dev/binder` (the binder layer the Wi-Fi supplicant's client uses,
 `hal/binder.rs`, `hal/aidl.rs`), asks servicemanager for the instance by name (`getService`; no wait, no list walked), checks
 the object's descriptor (`_NTF`) and reads its version; then plain calls. Each treble bridge has its own connection (one
 binder looper thread each, SCHED_OTHER, idle: no HAL calls back into it); samsung opens none. A HAL that is not registered is the bridge's
 one missing line. The method codes are the order of AOSP's frozen AIDL files (stable AIDL only appends), [I] until a
 phone answers. The tests' fake servicemanager and HALs: `hal/fake.rs` (the bin `fake-hal DIR`, `cargo run -p onebridges --bin fake-hal`, values read
 from files at every call), used by `tests/hal_binder.rs` and the stand-in phone.
+
+`hal/power.rs` is its client for the power HAL's hint sessions (`android.hardware.power.IPower/default`, version 2 and
+later): create, target, report, threads (version 4), close. `setMode` and `setBoost` are never called. A list of threads
+that is empty, longer than 32, names one twice or names one that is not a live thread of the session is refused before
+the binder call: one vendor's HAL overflows a 128-byte field and panics the kernel (iDroid #983). When our process is
+killed, the driver drops its reference and the HAL's session object is released. Tested against the fake HAL on a real
+binder driver (`tests/hal_binder.rs` `test_power`); not yet on a phone.
 
 **Battery** (`runtime/bridges/battery`, README "The two backends"). Treble: the health HAL,
 `android.hardware.health.IHealth/default`, one `getHealthInfo()` per read; `HealthInfo` becomes what the nodes would

@@ -9,14 +9,19 @@ use core::ptr::{self, addr_of, addr_of_mut, null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU8, Ordering};
 
 use crate::darwin as d;
+use crate::exec_target::{self, Target};
 use crate::global::{cbuf, copy_cstr, find, Global};
 use crate::log::{kLogFd, log_on, log_program, Log};
 use crate::signals::{
     current_thread, guest_sigchld_autoreap, guest_signal_has_pending, guest_signal_is_caught, guest_signals_on_exec,
-    guest_signals_on_fork, guest_signals_reset_default, guest_signals_set_mask, probes_enable, thread_prepare,
+    guest_signals_on_fork, guest_signals_reset_default, guest_signals_set_mask, probes_enable, thread_ending,
+    thread_prepare, DarwinSigInfo,
 };
 use crate::sys::{errno, set_errno};
 use crate::trap::{Ctx, Sys};
+use std::ffi::CString;
+use std::sync::OnceLock;
+
 use crate::{
     battery, commpage, gpu, hostlink, identity, iokit, iosurface, ipc, kevent, loader, mig, path, shm, threads, torch,
     trap, vm,
@@ -37,7 +42,7 @@ pub const kProcessGroup: i32 = 1;
 
 /// This process's credentials (XNU keeps them per process, across fork and exec).
 #[repr(C)]
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cred {
     pub ruid: u32,
     pub euid: u32,
@@ -45,6 +50,58 @@ pub struct Cred {
     pub rgid: u32,
     pub egid: u32,
     pub svgid: u32,
+    /// issetugid(): a call that changed the credential since the last exec (XNU's P_SUGID).
+    pub sugid: bool,
+    /// The groups setgroups and initgroups gave besides egid, the first `ngroups` of them. Read and written under
+    /// the process lock: take a copy with `cred_copy` before looking.
+    pub ngroups: u32,
+    pub groups: [u32; kMaxGroups],
+}
+
+/// NGROUPS: the most groups a credential holds, its egid among them.
+pub const kMaxGroups: usize = 16;
+
+impl Default for Cred {
+    fn default() -> Self {
+        Self::of(0, 0)
+    }
+}
+
+impl Cred {
+    /// `uid` and `gid` as the real, effective and saved ids, in no other group.
+    const fn of(uid: u32, gid: u32) -> Self {
+        Cred {
+            ruid: uid,
+            euid: uid,
+            svuid: uid,
+            rgid: gid,
+            egid: gid,
+            svgid: gid,
+            sugid: false,
+            ngroups: 0,
+            groups: [0; kMaxGroups],
+        }
+    }
+
+    /// The groups getgroups answers and membership counts, as XNU's credential holds them: egid first, then the
+    /// groups set that differ from it, at most kMaxGroups in all. Returns how many.
+    pub fn group_list(&self, out: &mut [u32; kMaxGroups]) -> usize {
+        out[0] = self.egid;
+        let mut n = 1;
+        for &gid in &self.groups[..(self.ngroups as usize).min(kMaxGroups)] {
+            if n < kMaxGroups && !out[..n].contains(&gid) {
+                out[n] = gid;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub fn in_group(&self, gid: u32) -> bool {
+        let mut list = [0; kMaxGroups];
+        let n = self.group_list(&mut list);
+        list[..n].contains(&gid)
+    }
 }
 
 pub const kAuthIdNone: u32 = u32::MAX - 100; // Darwin KAUTH_UID_NONE / KAUTH_GID_NONE
@@ -62,9 +119,11 @@ pub const kSystemPersona: u32 = 99; // PERSONA_SYSTEM_UID
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Info {
+    pub pid: i32,
     pub comm: [u8; 17], // the executable's name (p_comm)
     pub uuid: [u8; 16], // main executable, shared by fork until the next exec
     pub ppid: i32,
+    pub pgid: i32,
     pub cred: Cred,
     pub exited: bool,
 }
@@ -114,6 +173,11 @@ pub fn stay_if_ending() {
     }
 }
 
+/// A thread of this process is ending it. For code that holds a shared lock, where stay_if_ending must not park.
+pub fn ending() -> bool {
+    EXIT_OWNER.load(Ordering::Acquire) != 0
+}
+
 pub fn owns_exit(tid: u32) -> bool {
     EXIT_OWNER.load(Ordering::Acquire) == tid
 }
@@ -131,7 +195,9 @@ fn fork_guest() -> libc::pid_t {
     hostlink::torch_before_fork();
     trap::necp_before_fork();
     let gpu_pool = gpu::before_fork();
+    let placement = crate::home_cores::before_clone();
     let (child, saved_errno) = aio.fork();
+    drop(placement);
     gpu::after_fork(gpu_pool, child == 0);
     if child == 0 {
         // A sibling may have started exit between fork preparation and the
@@ -168,6 +234,11 @@ struct Proc {
     suspend_seq: AtomicU32,
     execs: u32, // EVFILT_PROC: images entered (NOTE_EXEC)
     forks: u32, // children created (NOTE_FORK)
+    // Its process watcher sleeps on this word, but for slot 0's, which sleeps on the table's: see Wakes.
+    wake_seq: AtomicU32,
+    // The slots of the processes with an EVFILT_PROC knote on this one (watch_proc). A bit may outlive its knote or
+    // its process, until the slot is taken again: that costs a spurious wakeup, never a lost one.
+    watchers: Slots,
     path: [u8; 512],
     uuid: [u8; 16],
     comm: [u8; 17],               // the executable's name (p_comm, MAXCOMLEN), from its full path
@@ -179,6 +250,25 @@ struct Proc {
     child_exited: AtomicU32,      // nonzero when a child exited (for lock-free SIGCHLD autoreap)
     container: [u8; 512],         // sandbox data container path, if containerized
     pending_container: [u8; 512], // issued to this pid, not inherited on fork or spawn
+    task_role: i32,               // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
+    // RUSAGE_CHILDREN: the guest children its wait calls collected (kept across exec, as XNU's p_cru; a new process
+    // starts with none).
+    children_ru: libc::rusage,
+}
+
+impl Proc {
+    /// Under the table's lock.
+    fn info(&self) -> Info {
+        Info {
+            pid: self.pid,
+            comm: self.comm,
+            uuid: self.uuid,
+            ppid: self.ppid,
+            pgid: if self.pgid != 0 { self.pgid } else { kProcessGroup }, // as pgid_of
+            cred: self.cred,
+            exited: self.exited,
+        }
+    }
 }
 
 #[repr(C)]
@@ -187,7 +277,7 @@ struct Table {
     display_starts: [DisplayStart; DISPLAY_CLIENTS.len()],
     backboard_input: AtomicU32, // 1 once backboardd opened a HID service
     stack_logs: AtomicU32,      // bumped when a thread asked for its stack has logged it
-    events: AtomicU32,          // bumped on every exec, fork and exit (EVFILT_PROC)
+    events: AtomicU32,          // bumped on every process event; slot 0's process watcher sleeps on it
     slots: [*mut c_void; 8],    // shared kernel objects other modules keep (by name below)
     next_pid: i32,
     pressure_note: AtomicU32,
@@ -217,11 +307,87 @@ unsafe fn self_ptr() -> *mut Proc {
     unsafe { addr_of_mut!((*t).procs[idx]) }
 }
 
+/// One bit for each process slot.
+type Slots = [u64; kMaxProcs / 64];
+
+/// The wakeups of one process event (exec, fork, exit, a pressure change). Only the processes it concerns are woken:
+/// those that follow the process it happens to, and its parent where that has to look at it. They used to share one
+/// word, so every exec woke every process of the system to scan its knotes.
+///
+/// Made and bumped under the table's lock after the change it announces, so a slot cannot change hands meanwhile, and
+/// sent by drop after the lock is released. A watcher loads its word before it reads the table under the lock: it sees
+/// the new state or does not sleep. An exit cannot park this thread between the two (DeferredExit).
+#[must_use]
+struct Wakes {
+    slots: Slots,
+    _exit: shm::DeferredExit,
+}
+
+impl Wakes {
+    /// SAFETY: the caller holds the table's lock; `process` is a slot of it, and `also` is one or null.
+    unsafe fn of(process: *const Proc, also: *const Proc) -> Wakes {
+        // SAFETY: as above.
+        unsafe {
+            let mut slots = (*process).watchers;
+            if !also.is_null() {
+                let slot = slot_of(also);
+                slots[slot / 64] |= 1 << (slot % 64);
+            }
+            Self::bump(slots)
+        }
+    }
+
+    /// SAFETY: the caller holds the table's lock.
+    unsafe fn bump(slots: Slots) -> Wakes {
+        let t = table_ptr();
+        // SAFETY: the live shared table, and slots of it.
+        unsafe {
+            (*t).events.fetch_add(1, Ordering::Release);
+            for slot in set_slots(&slots) {
+                (*addr_of!((*t).procs[slot].wake_seq)).fetch_add(1, Ordering::Release);
+            }
+        }
+        Wakes { slots, _exit: shm::defer_exit() }
+    }
+}
+
+impl Drop for Wakes {
+    fn drop(&mut self) {
+        let t = table_ptr();
+        // SAFETY: the words live in the shared arena. A slot taken again meanwhile gets a spurious wakeup.
+        unsafe {
+            shm::futex_wake_all(&*addr_of!((*t).events));
+            for slot in set_slots(&self.slots) {
+                shm::futex_wake_all(&*addr_of!((*t).procs[slot].wake_seq));
+            }
+        }
+    }
+}
+
+fn set_slots(slots: &Slots) -> impl Iterator<Item = usize> + '_ {
+    (0..kMaxProcs).filter(|slot| slots[slot / 64] >> (slot % 64) & 1 != 0)
+}
+
+fn slot_of(p: *const Proc) -> usize {
+    // SAFETY: p points into the live table's procs.
+    unsafe { p.offset_from(addr_of!((*table_ptr()).procs).cast()) as usize }
+}
+
+/// `slot` is taken by a new process: what its previous occupant followed does not wake it.
+/// SAFETY: the caller holds the table's lock.
+unsafe fn reset_watch_slot(t: *mut Table, slot: usize) {
+    for k in 0..kMaxProcs {
+        // SAFETY: a slot of the live table.
+        unsafe { (*t).procs[k].watchers[slot / 64] &= !(1 << (slot % 64)) };
+    }
+}
+
 /// Under the process lock, claim the task once. The IPC slot and the process
 /// table entry have independent lifetimes. Destroy the task after unlocking.
 unsafe fn take_task(p: *mut Proc) -> c_int {
     // SAFETY: caller holds g->lock and p is a valid Proc slot.
     unsafe {
+        crate::sysv_sem::release((*p).pid); // SEM_UNDO of a process that was killed
         if (*p).task_gone {
             return -1;
         }
@@ -234,7 +400,7 @@ unsafe fn take_task(p: *mut Proc) -> c_int {
 /// or a concurrent wait4 may already have retired the task or the process.
 fn discard_child(pslot: usize, slot: c_int, pid: i32, host: libc::pid_t) {
     let t = table_ptr();
-    let task = {
+    let (task, _wakes) = {
         // SAFETY: t is the live shared process table; lock guards procs[pslot].
         unsafe {
             let _h = shm::Hold::new(&(*t).lock);
@@ -244,7 +410,7 @@ fn discard_child(pslot: usize, slot: c_int, pid: i32, host: libc::pid_t) {
             }
             (*p).exited = true;
             (*p).used = false;
-            take_task(p)
+            (take_task(p), Wakes::of(p, null())) // who followed it finds it gone
         }
     };
     if task >= 0 {
@@ -270,18 +436,20 @@ fn publish_image(path: &CStr, uuid: [u8; 16], replacing: bool) {
     let t = table_ptr();
     // SAFETY: t is the live shared process table.
     unsafe {
-        {
+        let _wakes = {
             let _h = shm::Hold::new(&(*t).lock);
             let s = self_ptr();
             copy_cstr(&mut (*s).path, path.to_bytes());
             set_comm(s, path);
             (*s).uuid = uuid;
+            // XNU's exec_handle_sugid: every exec clears the taint. No image here is run set-ID, so none sets it again.
+            (*s).cred.sugid = false;
             if !replacing {
                 return;
             }
             (*s).execs = (*s).execs.wrapping_add(1);
-        }
-        shm::wake_all(&(*t).events);
+            Wakes::of(s, null())
+        };
     }
 }
 
@@ -403,6 +571,14 @@ fn guest_env(gpath: &CStr, out: &mut [*const c_char; kGuestEnvCap]) -> usize {
     let panel = g_panel_env.load(Ordering::Relaxed);
     if !panel.is_null() && n < out.len() {
         out[n] = panel as *const c_char;
+        n += 1;
+    }
+    // The JDK's ZGC puts its heap at 4 TiB and up, where guest memory never is, so an app's JVM asked for it cannot
+    // start. The JVM reads _JAVA_OPTIONS after the app's options and takes G1 instead; one that does not know ZGC is
+    // told to ignore that. An app's own _JAVA_OPTIONS comes first and is the one used.
+    const _: () = assert!(vm::kGuestHi < 1 << 43);
+    if find(gpath.to_bytes(), b".app/").is_some() && n < out.len() {
+        out[n] = c"_JAVA_OPTIONS=-XX:+IgnoreUnrecognizedVMOptions -XX:-UseZGC".as_ptr();
         n += 1;
     }
     if crate::bt::is_bluetoothd(gpath) && crate::bt::is_available() && n < out.len() {
@@ -764,32 +940,93 @@ pub fn self_comm() -> [u8; 17] {
     unsafe { (*self_ptr()).comm }
 }
 
-/// EVFILT_PROC: a shared word bumped (and futex-woken) on every exec, fork and exit, and a
-/// process's counters. False if there is no such process.
+/// The shared word this process's watcher sleeps on: bumped (and futex-woken) by the events that concern it, or by
+/// every event for the first process, which looks after them all.
 pub fn events_word() -> &'static AtomicU32 {
     let t = table_ptr();
     if t.is_null() {
         &g_fallback_events
-    } else {
+    } else if g_self.load(Ordering::Relaxed) == 0 {
         // SAFETY: t lives in the shared arena for the lifetime of the process.
         unsafe { &(*t).events }
+    } else {
+        // SAFETY: as above, and this process's slot stays its own.
+        unsafe { &(*self_ptr()).wake_seq }
     }
 }
 
-pub fn event_state(pid: i32, execs: &mut u32, forks: &mut u32, exited: &mut bool, status: &mut i32) -> bool {
+/// What EVFILT_PROC looks at in a process. `pid` and `slot` (where it was found last, a hint) are asked for.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct EventState {
+    pub pid: i32,
+    pub slot: u16,
+    pub found: bool,
+    pub exited: bool,
+    pub execs: u32,
+    pub forks: u32,
+    pub status: i32,
+}
+
+/// SAFETY: the caller holds the table's lock.
+unsafe fn read_event_state(t: *mut Table, state: &mut EventState) -> *mut Proc {
+    // SAFETY: as above; the hint is checked against the table's size and the pid.
+    unsafe {
+        let mut p = addr_of_mut!((*t).procs[state.slot as usize % kMaxProcs]);
+        if !(*p).used || (*p).pid != state.pid {
+            p = by_pid(t, state.pid);
+        }
+        state.found = !p.is_null();
+        if state.found {
+            state.slot = slot_of(p) as u16;
+            state.exited = (*p).exited;
+            state.execs = (*p).execs;
+            state.forks = (*p).forks;
+            state.status = (*p).status;
+        }
+        p
+    }
+}
+
+/// The states of several processes, in one hold of the table's lock.
+pub fn event_states(states: &mut [EventState]) {
+    let t = table_ptr();
+    // SAFETY: t is the live shared process table; lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        for state in states {
+            read_event_state(t, state);
+        }
+    }
+}
+
+/// EVFILT_PROC: a process's state, and from now on its events wake this process's watcher. None if there is none.
+pub fn watch_proc(pid: i32) -> Option<EventState> {
+    let t = table_ptr();
+    let mut state = EventState { pid, ..EventState::default() };
+    // SAFETY: t is the live shared process table; lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = read_event_state(t, &mut state);
+        if p.is_null() {
+            return None;
+        }
+        let me = g_self.load(Ordering::Relaxed) as usize;
+        (*p).watchers[me / 64] |= 1 << (me % 64);
+    }
+    Some(state)
+}
+
+/// This process's last EVFILT_PROC knote on `pid` is gone.
+pub fn unwatch_proc(pid: i32) {
     let t = table_ptr();
     // SAFETY: t is the live shared process table; lock guards procs.
     unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = by_pid(t, pid);
-        if p.is_null() {
-            return false;
+        if !p.is_null() {
+            let me = g_self.load(Ordering::Relaxed) as usize;
+            (*p).watchers[me / 64] &= !(1 << (me % 64));
         }
-        *execs = (*p).execs;
-        *forks = (*p).forks;
-        *exited = (*p).exited;
-        *status = (*p).status;
-        true
     }
 }
 
@@ -1263,6 +1500,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         (*th).suspend_count = 0;
         (*th).stopped = 0;
     }
+    threads::reset_own_state();
     let mut lo: u64 = 0;
     let mut hi: u64 = 0;
     let sp = loader::build_stack(&exe, path_cstr, argc, argv.cast(), envp.cast(), &mut lo, &mut hi, thread_port.name);
@@ -1271,6 +1509,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     if de != 0 {
         fatal!("cannot load dyld: errno %d", de);
     }
+    crate::home_cores::on_exec(path_cstr.to_bytes());
 
     // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
     loop {
@@ -1316,12 +1555,14 @@ fn release_task(status: c_int) {
         let s = self_ptr();
         ((*s).pid, (*s).task, (*s).path.as_ptr())
     };
+    // Before the parent sees the exit. Siblings asleep in semop find the process ending and take nothing.
+    crate::sysv_sem::release(pid);
     if pid == 1 || log_on(Log::kLoad) {
         logf!("ikernel: pid %d (%s) exits, status %#x", pid, path_ptr, status);
     }
     // SAFETY: lock guards procs; wake_all wakes waiters on events.
     unsafe {
-        {
+        let _wakes = {
             let _h = shm::Hold::new(&(*t).lock);
             let s = self_ptr();
             (*s).status = status;
@@ -1330,8 +1571,8 @@ fn release_task(status: c_int) {
             if !parent.is_null() {
                 (*parent).child_exited.store(1, Ordering::Release);
             }
-        }
-        shm::wake_all(&(*t).events);
+            Wakes::of(s, parent) // a wait of the parent's sleeps on its word too
+        };
     }
     torch::on_process_exit();
     ipc::task_destroy(task, pid);
@@ -1578,9 +1819,18 @@ fn shed_under_pressure() {
     let previous = pressure_note();
     let note = next_pressure(previous, pct as i32);
     if note != previous {
-        // SAFETY: pid 1 publishes transitions to the shared process watchers.
-        unsafe { (*t).pressure_note.store(note, Ordering::Release) };
-        shm::wake_all(events_word());
+        // SAFETY: pid 1 publishes transitions to every process's watcher; the lock guards procs.
+        unsafe {
+            (*t).pressure_note.store(note, Ordering::Release);
+            let _wakes = {
+                let _h = shm::Hold::new(&(*t).lock);
+                let mut slots = Slots::default();
+                for k in (0..kMaxProcs).filter(|&k| (*t).procs[k].used) {
+                    slots[k / 64] |= 1 << (k % 64);
+                }
+                Wakes::bump(slots)
+            };
+        }
     }
     if pct >= 12 {
         return;
@@ -1723,7 +1973,7 @@ pub fn poll_children() -> bool {
                 continue;
             }
             // SAFETY: t is the live shared process table; lock guards procs[kid.slot].
-            let (task, pid, path_copy, request) = unsafe {
+            let (task, pid, path_copy, request, wakes) = unsafe {
                 let _h = shm::Hold::new(&(*t).lock);
                 let p = addr_of_mut!((*t).procs[kid.slot]);
                 if !(*p).used || (*p).exited || (*p).pid != kid.pid || (*p).host_pid != kid.host {
@@ -1734,7 +1984,7 @@ pub fn poll_children() -> bool {
                 (*p).status = if code == CLD_EXITED { (st & 0xff) << 8 } else { linux_signal_to_darwin(st) & 0x7f };
                 (*p).exited = true;
                 (*self_ptr()).child_exited.store(1, Ordering::Release);
-                (take_task(p), pid, path_copy, (*p).kill_request)
+                (take_task(p), pid, path_copy, (*p).kill_request, Wakes::of(p, self_ptr()))
             };
             if code == libc::CLD_KILLED && st == libc::SIGKILL && request.sender != 0 {
                 // The pressure path already logged the victim and available memory.
@@ -1764,8 +2014,7 @@ pub fn poll_children() -> bool {
                 ipc::task_destroy(task, kid.pid);
             }
             torch::release_process(kid.host);
-            // SAFETY: t lives in the shared arena.
-            unsafe { shm::wake_all(&(*t).events) };
+            drop(wakes);
         }
         running
     });
@@ -1776,18 +2025,80 @@ pub fn poll_children() -> bool {
 }
 
 // Return the same executable path that was checked, for process metadata and the loader.
-fn checked_exec_path(requested: &CStr) -> Result<&CStr, c_int> {
-    let mut hpath = [0u8; path::kMax];
+/// `base`: the directory a relative path starts from, where it is not this process's.
+fn exec_target(requested: &CStr, base: Option<&CStr>) -> Result<Target, c_int> {
     let effective_gpath = crate::gnss::gpsd_exec_override(requested).unwrap_or(requested);
-    let e = path::resolve(effective_gpath, true, &mut hpath, None, None);
-    if e != 0 {
-        return Err(e);
+    exec_target::find(effective_gpath, base, script_fallbacks())
+}
+
+/// Whether a script's `/bin/sh` may be the jailbreak's: read once, from the first process's root.
+fn script_fallbacks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::path::Path::new(std::ffi::OsStr::from_bytes(path::root().to_bytes()));
+        crate::jailbreak::JailbreakGates::resolve_current(root).jailbreak_enabled
+    })
+}
+
+/// The directory posix_spawn's CHDIR actions lead to, in the guest's terms: the child looks for a relative program
+/// there. None without one, or an action's errno.
+///
+/// # Safety
+/// `fa` is null or the guest's _posix_spawn_file_actions.
+unsafe fn spawn_cwd(fa: u64) -> Result<Option<CString>, c_int> {
+    let mut cwd: Option<CString> = None;
+    if fa == 0 {
+        return Ok(cwd);
     }
-    // SAFETY: hpath is NUL-terminated by path::resolve.
-    if unsafe { libc::access(hpath.as_ptr().cast(), libc::X_OK) } != 0 {
-        return Err(d::err(errno()));
+    // SAFETY: the caller's: a count at +4, then actions of 1040 bytes each from +8.
+    let count = unsafe { ptr::read_unaligned((fa + 4) as *const c_int) }.clamp(0, 256) as usize;
+    for i in 0..count {
+        // SAFETY: as above; a CHDIR action (5) has its path at +8.
+        let dir = unsafe {
+            let act = (fa as *const u8).add(8 + i * 1040);
+            if ptr::read_unaligned(act.cast::<c_int>()) != 5 {
+                continue;
+            }
+            CStr::from_ptr(act.add(8).cast())
+        };
+        let (mut host, mut guest) = ([0u8; path::kMax], [0u8; path::kMax]);
+        let e = path::resolve(dir, true, &mut host, Some(&mut guest), cwd.as_deref());
+        if e != 0 {
+            return Err(e);
+        }
+        // SAFETY: path::resolve terminated the host path; access reads it.
+        if unsafe { libc::access(host.as_ptr().cast(), libc::X_OK) } != 0 {
+            return Err(d::err(errno()));
+        }
+        cwd = Some(cbuf(&guest).to_owned());
     }
-    Ok(effective_gpath)
+    Ok(cwd)
+}
+
+/// A script's arguments: the interpreter's line and the script's path, then the caller's after its first.
+///
+/// # Safety
+/// `argv` is copy_strings's, and is the result's from here on.
+unsafe fn script_argv(argv: *mut *mut c_char, target: &Target) -> *mut *mut c_char {
+    if target.script_args.is_empty() {
+        return argv;
+    }
+    // SAFETY: the caller's array of strings, which ends with a null.
+    unsafe {
+        let n = (0..).take_while(|&i| !(*argv.add(i)).is_null()).count();
+        let first = target.script_args.len();
+        let out = libc::calloc(first + n + 1, core::mem::size_of::<*mut c_char>()).cast::<*mut c_char>();
+        for (i, word) in target.script_args.iter().enumerate() {
+            *out.add(i) = libc::strdup(word.as_ptr());
+        }
+        if n > 0 {
+            libc::free((*argv).cast());
+            ptr::copy_nonoverlapping(argv.add(1), out.add(first), n - 1);
+        }
+        libc::free(argv.cast());
+        out
+    }
 }
 
 /// posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
@@ -1795,10 +2106,16 @@ fn checked_exec_path(requested: &CStr) -> Result<&CStr, c_int> {
 pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     // SAFETY: guest passed a NUL-terminated path string in a[1].
     let requested = unsafe { CStr::from_ptr(a[1] as *const c_char) };
-    let effective_gpath = match checked_exec_path(requested) {
-        Ok(path) => path,
+    // SAFETY: a[2] is null or the guest's _posix_spawn_args_desc, with its file actions at +24.
+    let cwd = match unsafe { spawn_cwd(if a[2] != 0 { *(a[2] as *const u64).add(3) } else { 0 }) } {
+        Ok(cwd) => cwd,
         Err(e) => return Sys::fail(e),
     };
+    let target = match exec_target(requested, cwd.as_deref()) {
+        Ok(target) => target,
+        Err(e) => return Sys::fail(e),
+    };
+    let effective_gpath = target.path.as_c_str();
     let gpath = effective_gpath.as_ptr();
     let mut flags: i16 = 0;
     let mut fa: u64 = 0;
@@ -1932,7 +2249,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     }
 
     // SAFETY: a[3] and a[4] are guest argv/envp arrays.
-    let argv = unsafe { copy_strings(a[3], &[]) };
+    let argv = unsafe { script_argv(copy_strings(a[3], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
     let insert = service_dylib(effective_gpath);
@@ -2009,7 +2326,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             reap_auto_reaped_children();
         }
         // SAFETY: t is the live shared process table; lock guards slot allocation.
-        let alloc = unsafe {
+        let (alloc, _wakes) = unsafe {
             let _h = shm::Hold::new(&(*t).lock);
             let mut found_slot: Option<usize> = None;
             for k in 0..kMaxProcs {
@@ -2054,13 +2371,14 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             if have_persona {
                 adopt_persona(p, &persona);
             }
+            reset_watch_slot(t, ps);
             (*s).forks = (*s).forks.wrapping_add(1);
-            shm::wake_all(&(*t).events);
+            let wakes = Wakes::of(s, null());
             (*p).task = new_slot;
             (*p).suspend_count.store(if (flags & 0x80) != 0 { 1 } else { 0 }, Ordering::Relaxed); // POSIX_SPAWN_START_SUSPENDED
             copy_cstr(&mut (*p).path, effective_gpath.to_bytes());
             set_comm(p, effective_gpath);
-            (new_pid, new_slot, ps)
+            ((new_pid, new_slot, ps), wakes)
         };
         pid = alloc.0;
         slot = alloc.1;
@@ -2119,15 +2437,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         return finish(Sys::fail(d::err(e)));
     }
     if host > 0 {
-        // SAFETY: lock guards procs[pslot].host_pid.
-        unsafe {
-            let _h = shm::Hold::new(&(*t).lock);
-            let p = addr_of_mut!((*t).procs[pslot]);
-            if (*p).used && (*p).pid == pid {
-                (*p).host_pid = host;
-            }
-        }
-        kevent::watch_processes();
+        publish_host_pid(pslot, pid, host);
         if want_setpgroup {
             let pr = setpgid(pid, spawn_pgroup);
             if pr.err != 0 {
@@ -2172,7 +2482,12 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     }
 
     if setexec {
+        // Other threads of the old image end with it, before the file actions change what they use.
+        stay_if_ending();
+        threads::kill_others();
         crate::bsd_aio::exec();
+        trap::reset_sync_after_fork();
+        gpu::reset_after_fork();
     }
     gpu::release_spawn_surface_ram();
     // File actions.
@@ -2195,7 +2510,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             } else if (0..1024).contains(&fd) && ty != 1 {
                 keep[fd as usize] = true;
             }
-            // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): the
+            // POSIX_SPAWN_SETEXEC still has the old image's kevent state here (reset_after_exec below): the
             // descriptor an action closes or replaces is no longer the socket it held back.
             if ty == 1 {
                 if setexec {
@@ -2298,8 +2613,27 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         // POSIX_SPAWN_SETSIGMASK: apply signal mask
         guest_signals_set_mask(current_thread(), sigmask);
     }
+    if setexec {
+        kevent::reset_after_exec();
+    }
     trap::necp_reset(trap::NecpReset::Exec);
     enter_image(effective_gpath, argv.cast(), envp.cast(), setexec);
+}
+
+/// A child's host process is there: this process's watcher looks after it from now on, which it does not while it has
+/// no child, and sleeps then until it is told.
+fn publish_host_pid(pslot: usize, pid: i32, host: libc::pid_t) {
+    let t = table_ptr();
+    // SAFETY: lock guards procs[pslot].host_pid.
+    let _wakes = unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = addr_of_mut!((*t).procs[pslot]);
+        ((*p).used && (*p).pid == pid).then(|| {
+            (*p).host_pid = host;
+            Wakes::of(p, self_ptr())
+        })
+    };
+    kevent::watch_processes();
 }
 
 /// fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -2310,7 +2644,7 @@ pub fn fork() -> Sys {
         reap_auto_reaped_children();
     }
     let t = table_ptr();
-    let (pid, slot, pslot) = unsafe {
+    let (pid, slot, pslot, wakes) = unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let mut found_slot: Option<usize> = None;
         for k in 0..kMaxProcs {
@@ -2346,10 +2680,11 @@ pub fn fork() -> Sys {
         copy_cstr(&mut (*p).path, cbuf(&(*s).path).to_bytes());
         (*p).comm = (*s).comm;
         (*p).uuid = (*s).uuid;
+        reset_watch_slot(t, ps);
         (*s).forks = (*s).forks.wrapping_add(1);
-        shm::wake_all(&(*t).events);
-        (pid, slot, ps)
+        (pid, slot, ps, Wakes::of(s, null()))
     };
+    drop(wakes);
     let surfaces = iosurface::inherit_for_fork(slot);
     let host = fork_guest();
     drop(surfaces);
@@ -2359,15 +2694,7 @@ pub fn fork() -> Sys {
         return Sys::fail(d::err(e));
     }
     if host > 0 {
-        // SAFETY: lock guards procs[pslot].host_pid.
-        unsafe {
-            let _h = shm::Hold::new(&(*t).lock);
-            let p = addr_of_mut!((*t).procs[pslot]);
-            if (*p).used && (*p).pid == pid {
-                (*p).host_pid = host;
-            }
-        }
-        kevent::watch_processes();
+        publish_host_pid(pslot, pid, host);
         ilog!(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
         return Sys::ok2(pid as u64, 0);
     }
@@ -2394,6 +2721,7 @@ pub fn fork() -> Sys {
             (*th).set_thread_port(thread_port);
             (*th).reply_port = 0;
         }
+        threads::reset_own_state();
     }
     trap::necp_reset(trap::NecpReset::Fork);
     Sys::ok2(pid as u64, 1)
@@ -2403,14 +2731,15 @@ pub fn fork() -> Sys {
 pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     // SAFETY: guest passed a NUL-terminated path string in a[0].
     let requested = unsafe { CStr::from_ptr(a[0] as *const c_char) };
-    let effective_gpath = match checked_exec_path(requested) {
-        Ok(path) => path,
+    let target = match exec_target(requested, None) {
+        Ok(target) => target,
         Err(e) => return Sys::fail(e),
     };
+    let effective_gpath = target.path.as_c_str();
     let mut path_copy = [0u8; 1024];
     copy_cstr(&mut path_copy, effective_gpath.to_bytes());
     // SAFETY: a[1] and a[2] are guest argv/envp arrays.
-    let argv = unsafe { copy_strings(a[1], &[]) };
+    let argv = unsafe { script_argv(copy_strings(a[1], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
     let insert = service_dylib(effective_gpath);
@@ -2427,10 +2756,9 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     }
     // Other threads of the old image end with it (exec keeps only the calling thread).
     stay_if_ending();
-    crate::bsd_aio::exec();
     threads::kill_others();
-    threads::reset_after_fork();
-    kevent::reset_after_fork();
+    crate::bsd_aio::exec();
+    kevent::reset_after_exec();
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
@@ -2444,9 +2772,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
 // the child's credentials from the process, not from the forking thread.
 thread_local! {
     static t_assumed_by: Cell<i32> = const { Cell::new(0) }; // 0: none
-    static t_cred: UnsafeCell<Cred> = const {
-        UnsafeCell::new(Cred { ruid: 0, euid: 0, svuid: 0, rgid: 0, egid: 0, svgid: 0 })
-    };
+    static t_cred: UnsafeCell<Cred> = const { UnsafeCell::new(Cred::of(0, 0)) };
 }
 
 fn assumed() -> bool {
@@ -2465,6 +2791,54 @@ pub fn cred() -> *mut Cred {
     }
 }
 
+/// The calling thread's credential, read whole: no other thread's change is in it by half.
+pub fn cred_copy() -> Cred {
+    // SAFETY: the table is live, and its lock guards this process's credential.
+    unsafe {
+        let _h = shm::Hold::new(&(*table_ptr()).lock);
+        *cred()
+    }
+}
+
+/// setgroups and initgroups: root's list replaces the groups, each kept once. Under the process lock, which fork
+/// and spawn copy credentials under, so a child gets the old list or the new one whole. Returns a Darwin errno.
+pub fn set_groups(gids: &[u32]) -> c_int {
+    let mut groups = [0; kMaxGroups];
+    let mut n = 0;
+    for &gid in gids {
+        if n < kMaxGroups && !groups[..n].contains(&gid) {
+            groups[n] = gid;
+            n += 1;
+        }
+    }
+    // SAFETY: as cred_copy.
+    unsafe {
+        let _h = shm::Hold::new(&(*table_ptr()).lock);
+        let cr = cred();
+        if (*cr).euid != 0 {
+            return d::EPERM_;
+        }
+        (*cr).groups = groups;
+        (*cr).ngroups = n as u32;
+    }
+    0
+}
+
+/// Decide and commit a set-ID call under the process lock. One that changes the credential taints the process until
+/// its next exec (XNU's kauth_cred_proc_update with PROC_SETTOKEN_SETUGID). Returns what `change` answered, and the
+/// credential after it.
+pub fn change_ids(change: impl FnOnce(&mut Cred) -> bool) -> (bool, Cred) {
+    // SAFETY: as cred_copy.
+    unsafe {
+        let _h = shm::Hold::new(&(*table_ptr()).lock);
+        let cr = &mut *cred();
+        let before = *cr;
+        let allowed = change(cr);
+        cr.sugid |= *cr != before;
+        (allowed, *cr)
+    }
+}
+
 /// Whether the calling thread acts as an identity it assumed (settid), not as its process.
 pub fn assumed_identity() -> bool {
     assumed()
@@ -2474,7 +2848,7 @@ pub fn assumed_identity() -> bool {
 /// process's when uid is kAuthIdNone. Returns 0 or a Darwin errno.
 pub fn assume_identity(uid: u32, gid: u32) -> c_int {
     // SAFETY: self_ptr() is this process's live Proc slot.
-    let euid = unsafe { (*self_ptr()).cred.euid };
+    let (euid, sugid) = unsafe { ((*self_ptr()).cred.euid, (*self_ptr()).cred.sugid) };
     if euid != 0 {
         return d::EPERM_;
     }
@@ -2491,7 +2865,7 @@ pub fn assume_identity(uid: u32, gid: u32) -> c_int {
     t_cred.with(|c| {
         // SAFETY: thread-local cell, accessed only by the current thread.
         unsafe {
-            *c.get() = Cred { ruid: uid, euid: uid, svuid: uid, rgid: gid, egid: gid, svgid: gid };
+            *c.get() = Cred { sugid, ..Cred::of(uid, gid) };
         }
     });
     t_assumed_by.with(|c| c.set(self_pid()));
@@ -2965,6 +3339,234 @@ pub fn reap_auto_reaped_children() {
     }
 }
 
+/// A collected child's usage, added to what RUSAGE_CHILDREN answers as XNU's ruadd adds it: times and counts summed,
+/// the largest resident size kept.
+fn add_usage(to: &mut libc::rusage, ru: &libc::rusage) {
+    let add_time = |to: &mut libc::timeval, t: &libc::timeval| {
+        to.tv_sec += t.tv_sec;
+        to.tv_usec += t.tv_usec;
+        if to.tv_usec >= 1_000_000 {
+            to.tv_sec += 1;
+            to.tv_usec -= 1_000_000;
+        }
+    };
+    add_time(&mut to.ru_utime, &ru.ru_utime);
+    add_time(&mut to.ru_stime, &ru.ru_stime);
+    to.ru_maxrss = to.ru_maxrss.max(ru.ru_maxrss);
+    for (to, add) in [
+        (&mut to.ru_ixrss, ru.ru_ixrss),
+        (&mut to.ru_idrss, ru.ru_idrss),
+        (&mut to.ru_isrss, ru.ru_isrss),
+        (&mut to.ru_minflt, ru.ru_minflt),
+        (&mut to.ru_majflt, ru.ru_majflt),
+        (&mut to.ru_nswap, ru.ru_nswap),
+        (&mut to.ru_inblock, ru.ru_inblock),
+        (&mut to.ru_oublock, ru.ru_oublock),
+        (&mut to.ru_msgsnd, ru.ru_msgsnd),
+        (&mut to.ru_msgrcv, ru.ru_msgrcv),
+        (&mut to.ru_nsignals, ru.ru_nsignals),
+        (&mut to.ru_nvcsw, ru.ru_nvcsw),
+        (&mut to.ru_nivcsw, ru.ru_nivcsw),
+    ] {
+        *to += add;
+    }
+}
+
+/// RUSAGE_CHILDREN: the usage of the guest children this process's wait calls collected.
+pub fn children_usage() -> libc::rusage {
+    // SAFETY: the table is live, and its lock guards the slot.
+    unsafe {
+        let _h = shm::Hold::new(&(*table_ptr()).lock);
+        (*self_ptr()).children_ru
+    }
+}
+
+/// Which of the caller's children a waitid names (idtype and id).
+#[derive(Clone, Copy)]
+enum Waited {
+    Any,
+    Pid(i32),
+    Group(i32),
+}
+
+impl Waited {
+    /// SAFETY: `p` is a slot of the table, read under its lock.
+    unsafe fn names(self, p: *const Proc) -> bool {
+        // SAFETY: as above.
+        unsafe {
+            match self {
+                Waited::Any => true,
+                Waited::Pid(pid) => (*p).pid == pid,
+                Waited::Group(group) => (*p).pgid == group,
+            }
+        }
+    }
+}
+
+/// waitid(idtype, id, siginfo_t* infop, options). The numbers of bsd/sys/wait.h differ from Linux's. The notification
+/// is copied out before it is consumed, so one that cannot be written can be waited for again, and WNOWAIT leaves it.
+pub fn wait_id(c: &mut Ctx, a: &[u64]) -> Sys {
+    const NOHANG: u32 = 1;
+    const EXITED: u32 = 4;
+    const STOPPED: u32 = 8;
+    const CONTINUED: u32 = 16;
+    const NOWAIT: u32 = 32;
+    let (id, flags) = (a[1] as i32, a[3] as u32);
+    let which = match a[0] as i32 {
+        0 => Waited::Any,
+        1 if id > 0 => Waited::Pid(id),
+        2 if id >= 0 => Waited::Group(id),
+        _ => return Sys::fail(d::EINVAL_),
+    };
+    if flags == 0 || flags & !(NOHANG | EXITED | STOPPED | CONTINUED | NOWAIT) != 0 {
+        return Sys::fail(d::EINVAL_);
+    }
+    let mut events = 0;
+    for (flag, event) in [(EXITED, libc::WEXITED), (STOPPED, libc::WSTOPPED), (CONTINUED, libc::WCONTINUED)] {
+        if flags & flag != 0 {
+            events |= event;
+        }
+    }
+    let autoreap = guest_sigchld_autoreap();
+    if autoreap {
+        reap_auto_reaped_children();
+    }
+    let seen = events_word();
+    let t = table_ptr();
+    loop {
+        let before = seen.load(Ordering::SeqCst);
+        let mut live = false; // a child that may still have something to say
+        let mut leaving = false; // one that has said its last to the table, and not yet to the host
+        let mut wait_host = 0;
+        let mut reaped = None; // a collected child's host pid, guest pid and task, and whether to report it
+                               // SAFETY: the lock guards the table; each host wait under it returns at once, so a recycled host pid cannot be
+                               // taken for the child's.
+        unsafe {
+            let _h = shm::Hold::new(&(*t).lock);
+            let me = self_pid();
+            for k in 0..kMaxProcs {
+                let p = addr_of_mut!((*t).procs[k]);
+                if !(*p).used || (*p).ppid != me || (*p).pid == me || !which.names(p) {
+                    continue;
+                }
+                if (*p).host_pid <= 0 || events == 0 {
+                    live = true; // being made, or WNOHANG alone, which still checks for a child
+                    continue;
+                }
+                let mut info: libc::siginfo_t = core::mem::zeroed();
+                let host = (*p).host_pid as libc::id_t;
+                if host_waitid(host, &mut info, events | libc::WNOWAIT | libc::WNOHANG) != 0 {
+                    match errno() {
+                        libc::ECHILD => continue, // another wait collected it
+                        e => return Sys::fail(d::err(e)),
+                    }
+                }
+                if info.si_pid() == 0 {
+                    live = true;
+                    leaving |= (*p).exited && flags & EXITED != 0;
+                    if let Waited::Pid(_) = which {
+                        wait_host = (*p).host_pid;
+                    }
+                    continue;
+                }
+                let terminal = matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED);
+                let report = !(terminal && autoreap);
+                if report {
+                    let mut out = DarwinSigInfo {
+                        signo: 20, // SIGCHLD
+                        pid: (*p).pid,
+                        uid: (*p).cred.ruid,
+                        code: info.si_code,
+                        status: info.si_status(),
+                        ..Default::default()
+                    };
+                    if info.si_code != libc::CLD_EXITED {
+                        out.status = linux_signal_to_darwin(out.status);
+                    } else if (*p).exited {
+                        // The table keeps the exit bits the host's 8 cut off, and the signal of a guest crash.
+                        if libc::WIFSIGNALED((*p).status) {
+                            out.code = libc::CLD_KILLED;
+                            out.status = libc::WTERMSIG((*p).status);
+                        } else {
+                            out.status = ((*p).status as u32 >> 8) as i32;
+                        }
+                    }
+                    if !trap::copy_out(a[2], addr_of!(out).cast(), core::mem::size_of_val(&out)) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                    if flags & NOWAIT != 0 {
+                        return Sys::ok(0);
+                    }
+                }
+                if !terminal {
+                    // Consume the stop or continue with its own filter: a wait4 could reap an exit that came since.
+                    let event = if info.si_code == libc::CLD_CONTINUED { libc::WCONTINUED } else { libc::WSTOPPED };
+                    let mut change: libc::siginfo_t = core::mem::zeroed();
+                    if host_waitid(host, &mut change, event | libc::WNOHANG) != 0 || change.si_pid() == 0 {
+                        live = true;
+                        continue;
+                    }
+                    return Sys::ok(0);
+                }
+                let mut st = 0;
+                let mut ru: libc::rusage = core::mem::zeroed();
+                if libc::wait4((*p).host_pid, &mut st, libc::WNOHANG, &mut ru) != (*p).host_pid {
+                    continue;
+                }
+                (*p).exited = true;
+                (*p).used = false;
+                if report {
+                    add_usage(&mut (*self_ptr()).children_ru, &ru);
+                }
+                reaped = Some(((*p).host_pid, (*p).pid, take_task(p), report));
+                break;
+            }
+        }
+        if let Some((host, pid, task, report)) = reaped {
+            if task >= 0 {
+                ipc::task_destroy(task, pid); // when the child could not (killed)
+            }
+            torch::release_process(host);
+            if report {
+                return Sys::ok(0);
+            }
+            continue;
+        }
+        if !live {
+            return Sys::fail(d::ECHILD_);
+        }
+        if flags & NOHANG != 0 {
+            return Sys::ok(0);
+        }
+        let mut interrupted = false;
+        if wait_host > 0 {
+            // SAFETY: zeroed siginfo_t is a valid out buffer. WNOWAIT: the status is taken under the lock above.
+            unsafe {
+                let mut info: libc::siginfo_t = core::mem::zeroed();
+                let r = libc::waitid(libc::P_PID, wait_host as libc::id_t, &mut info, events | libc::WNOWAIT);
+                interrupted = r < 0 && errno() == libc::EINTR;
+            }
+        } else {
+            // Exits bump the word. A stop, a continue and a host death no one reported do not: look again for those.
+            shm::wait(seen, before, if leaving { 1_000_000 } else { 50_000_000 }, Some(&mut interrupted));
+        }
+        if thread_ending() || interrupted && guest_signal_has_pending(c.th) {
+            return Sys::fail(d::EINTR_);
+        }
+    }
+}
+
+/// waitid(2) on one host process, again after a signal. 0, or -1 and errno.
+unsafe fn host_waitid(host: libc::id_t, info: &mut libc::siginfo_t, options: c_int) -> c_int {
+    loop {
+        // SAFETY: info is a live siginfo_t.
+        let r = unsafe { libc::waitid(libc::P_PID, host, info, options) };
+        if r == 0 || errno() != libc::EINTR {
+            return r;
+        }
+    }
+}
+
 /// wait4(pid, status*, options, rusage*)
 pub fn wait4(c: &mut Ctx, a: &[u64]) -> Sys {
     let autoreap = guest_sigchld_autoreap();
@@ -2988,11 +3590,13 @@ pub fn wait4(c: &mut Ctx, a: &[u64]) -> Sys {
     let options = (a[2] as c_int) & (libc::WNOHANG | libc::WUNTRACED);
     loop {
         let mut st: c_int = 0;
+        // SAFETY: an all-zero rusage is valid.
+        let mut ru: libc::rusage = unsafe { core::mem::zeroed() };
         let mut r: libc::pid_t;
         loop {
-            // SAFETY: plain waitpid(2).
-            r = unsafe { libc::waitpid(hpid, &mut st, options) };
-            if r < 0 && errno() == libc::EINTR && guest_signal_has_pending(c.th) {
+            // SAFETY: plain wait4(2).
+            r = unsafe { libc::wait4(hpid, &mut st, options, &mut ru) };
+            if r < 0 && errno() == libc::EINTR && (thread_ending() || guest_signal_has_pending(c.th)) {
                 return Sys::fail(d::EINTR_);
             }
             if !(r < 0 && errno() == libc::EINTR) {
@@ -3017,6 +3621,9 @@ pub fn wait4(c: &mut Ctx, a: &[u64]) -> Sys {
                     (*p).exited = true;
                     (*p).used = false;
                     reap_task = take_task(p);
+                    if !autoreap {
+                        add_usage(&mut (*self_ptr()).children_ru, &ru); // whether asked for or not
+                    }
                 }
             }
         }
@@ -3036,7 +3643,7 @@ pub fn wait4(c: &mut Ctx, a: &[u64]) -> Sys {
                 ptr::write_unaligned(a[1] as *mut c_int, dst);
             }
             if a[3] != 0 {
-                ptr::write_bytes(a[3] as *mut u8, 0, 144);
+                ptr::write_unaligned(a[3] as *mut [u8; 144], d::rusage_from_linux(ru));
             }
         }
         return Sys::ok(out_pid as u64);
@@ -3151,7 +3758,13 @@ fn send_kill(pid: i32, snapshot: Option<libc::pid_t>, mut request: KillRequest) 
             // SAFETY: one initialized descriptor, owned through the wait.
             unsafe { libc::poll(&mut fd, 1, 100) };
         }
-        shm::wake_all(events_word());
+        // Its parent confirms the death.
+        // SAFETY: t is the live shared process table; lock guards procs.
+        let _wakes = unsafe {
+            let _h = shm::Hold::new(&(*t).lock);
+            let p = by_pid(t, pid);
+            (!p.is_null()).then(|| Wakes::of(p, by_pid(t, (*p).ppid)))
+        };
     }
     Ok(())
 }
@@ -3336,8 +3949,29 @@ pub fn info_with_path(pid: i32, path: &mut [u8]) -> Option<Info> {
         if !path.is_empty() {
             copy_cstr(path, cbuf(&(*p).path).to_bytes());
         }
-        Some(Info { comm: (*p).comm, uuid: (*p).uuid, ppid: (*p).ppid, cred: (*p).cred, exited: (*p).exited })
+        Some((*p).info())
     }
+}
+
+/// Every process `wanted` picks, selected and read under one hold of the table's lock, so what is given is what was
+/// selected. One that is being made has no host process yet; one that exited is listed until its parent reaps it.
+pub fn infos(wanted: impl Fn(&Info) -> bool) -> Vec<Info> {
+    let t = table_ptr();
+    let mut out = Vec::with_capacity(kMaxProcs);
+    // SAFETY: lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        for k in 0..kMaxProcs {
+            let p = &(*t).procs[k];
+            if p.used && p.host_pid > 0 {
+                let info = p.info();
+                if wanted(&info) {
+                    out.push(info);
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn path_of(pid: i32, out: &mut [u8]) -> bool {
@@ -3357,6 +3991,64 @@ pub fn info_of_pid(pid: i32, out: &mut Info) -> bool {
 pub fn getppid() -> Sys {
     // SAFETY: self_ptr() is this process's live Proc slot.
     Sys::ok(unsafe { (*self_ptr()).ppid } as u64)
+}
+
+/// The task role of each PRIO_DARWIN_ROLE_* value, as XNU maps them: UNSPECIFIED, FOREGROUND, DEFAULT, NONUI,
+/// BACKGROUND, THROTTLE, DARWINBG, USER_INIT.
+const kRoleOfDarwinRole: [i32; 8] = [0, 1, 7, 6, 2, 5, 8, 9];
+
+/// Runs `f` on the live process `pid` (0: the caller), which the caller's credential may look at.
+fn with_role<R>(pid: i32, f: impl FnOnce(&mut i32) -> R) -> Result<R, c_int> {
+    let t = table_ptr();
+    // SAFETY: the lock guards procs and the credentials.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = if pid != 0 { by_pid(t, pid) } else { self_ptr() };
+        if p.is_null() || (*p).exited {
+            return Err(d::ESRCH_);
+        }
+        let (c, target) = (*cred(), (*p).cred.euid);
+        if c.euid != 0 && c.ruid != 0 && c.euid != target && c.ruid != target {
+            return Err(d::EPERM_);
+        }
+        Ok(f(&mut (*p).task_role))
+    }
+}
+
+/// setpriority(PRIO_DARWIN_ROLE): RunningBoard gives every app its role with it.
+pub fn set_darwin_role(pid: i32, darwin_role: i32) -> Sys {
+    let Some(&role) = usize::try_from(darwin_role).ok().and_then(|r| kRoleOfDarwinRole.get(r)) else {
+        return Sys::fail(d::EINVAL_);
+    };
+    match with_role(pid, |r| *r = role) {
+        Ok(()) => Sys::ok(0),
+        Err(e) => Sys::fail(e),
+    }
+}
+
+/// getpriority(PRIO_DARWIN_ROLE).
+pub fn get_darwin_role(pid: i32) -> Sys {
+    match with_role(pid, |r| kRoleOfDarwinRole.iter().position(|x| x == r).unwrap_or(0)) {
+        Ok(darwin_role) => Sys::ok(darwin_role as u64),
+        Err(e) => Sys::fail(e),
+    }
+}
+
+/// The role task_policy_get and task_policy_set name, of a live process. The task port is the authority there.
+pub fn task_role(pid: i32, set: Option<i32>) -> Option<i32> {
+    let t = table_ptr();
+    // SAFETY: the lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if pid <= 0 || p.is_null() || (*p).exited {
+            return None;
+        }
+        if let Some(role) = set {
+            (*p).task_role = role;
+        }
+        Some((*p).task_role)
+    }
 }
 
 pub fn suspend_resume(pid: i32, suspend: bool) -> Sys {
@@ -3404,7 +4096,7 @@ pub fn task_suspend_resume(task: c_int, suspend: bool) -> c_int {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3601,7 +4293,7 @@ mod tests {
 
     // set_root changes process-wide state. Keep each fixture that replaces it
     // in a fresh process so it cannot invalidate the path tests' shared root.
-    fn isolated_guest_root(name: &str) -> bool {
+    pub(crate) fn isolated_guest_root(name: &str) -> bool {
         const CHILD: &str = "IKERNEL_TEST_GUEST_ROOT";
         if std::env::var(CHILD).as_deref() == Ok(name) {
             return true;
@@ -3614,6 +4306,52 @@ mod tests {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
         false
+    }
+
+    #[test]
+    fn a_script_goes_between_its_interpreter_and_the_callers_arguments() {
+        let words = |argv: &[&CStr], script: &[&CStr]| {
+            let target =
+                Target { path: c"/bin/sh".to_owned(), script_args: script.iter().map(|&w| w.to_owned()).collect() };
+            let mut guest: Vec<u64> = argv.iter().map(|w| w.as_ptr() as u64).collect();
+            guest.push(0);
+            // SAFETY: an array of live strings, ended by a null; what comes back is freed once.
+            unsafe {
+                let out = script_argv(copy_strings(guest.as_ptr() as u64, &[]), &target);
+                let all = (0..).map(|i| *out.add(i)).take_while(|s| !s.is_null());
+                let all: Vec<String> = all.map(|s| CStr::from_ptr(s).to_str().unwrap().to_owned()).collect();
+                free_strings(out);
+                all.join(" ")
+            }
+        };
+        assert_eq!(words(&[c"run", c"1"], &[]), "run 1");
+        assert_eq!(words(&[c"run", c"1", c"2"], &[c"/bin/sh", c"-e", c"/w/run"]), "/bin/sh -e /w/run 1 2");
+        assert_eq!(words(&[], &[c"/bin/sh", c"/w/run"]), "/bin/sh /w/run");
+    }
+
+    #[test]
+    fn a_relative_program_is_looked_for_where_the_actions_lead() {
+        if !isolated_guest_root("proc::tests::a_relative_program_is_looked_for_where_the_actions_lead") {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("ikernel-spawn-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        path::set_root(&CString::new(root.to_str().unwrap()).unwrap());
+        let actions = |dirs: &[(c_int, &[u8])]| {
+            let mut fa = vec![0u8; 8 + dirs.len() * 1040];
+            fa[4..8].copy_from_slice(&(dirs.len() as c_int).to_ne_bytes());
+            for (i, (ty, dir)) in dirs.iter().enumerate() {
+                let act = &mut fa[8 + i * 1040..];
+                act[..4].copy_from_slice(&ty.to_ne_bytes());
+                act[8..8 + dir.len()].copy_from_slice(dir);
+            }
+            // SAFETY: the array has the layout spawn_cwd reads.
+            unsafe { spawn_cwd(fa.as_ptr() as u64) }
+        };
+        assert_eq!(actions(&[(1, b"/gone")]), Ok(None), "no CHDIR");
+        assert_eq!(actions(&[(5, b"/a"), (2, b""), (5, b"b")]), Ok(Some(c"/a/b".to_owned())));
+        assert_eq!(actions(&[(5, b"/a"), (5, b"gone")]), Err(d::ENOENT_));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3642,11 +4380,12 @@ mod tests {
             fs::write(executable, []).unwrap();
             fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        assert_eq!(checked_exec_path(kGpsdPath), Ok(kGpsdPath));
+        let checked_exec_path = |path: &CStr| exec_target(path, None).map(|t| t.path);
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kGpsdPath.to_owned()));
         let _listener = UnixListener::bind(&sock).unwrap();
-        assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath));
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath.to_owned()));
         fs::remove_file(stock).unwrap();
-        assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath));
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath.to_owned()));
         fs::set_permissions(bridge, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(checked_exec_path(kGpsdPath), Err(d::ENOENT_));
         fs::remove_dir_all(base).unwrap();
@@ -3922,9 +4661,10 @@ mod tests {
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         init_first(42);
-        // A stand-in for the hung app: it says that it was asked, and stays alive.
+        // A stand-in for the hung app: it says that it was asked, and stays alive. It spins, as a shell that blocks in
+        // read just after it looked for signals would answer only once the read is over.
         let mut child = Command::new("sh")
-            .args(["-c", "trap 'echo asked' PWR; echo up; while :; do read x; done"])
+            .args(["-c", "trap 'echo asked' PWR; echo up; while :; do :; done"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -3958,6 +4698,193 @@ mod tests {
         // SAFETY: as above.
         assert_ne!(unsafe { (*table_ptr()).stack_logs.load(Ordering::SeqCst) }, before);
         child.wait().unwrap();
+    }
+
+    /// iDroid #3329: the list ps and killall read.
+    #[test]
+    fn kern_proc_lists_the_processes_a_selection_matches() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(42);
+        for (slot, pid, pgid, uid, exited) in [(1, 43, 7, 501, false), (2, 44, 7, 0, true), (3, 45, 9, 501, false)] {
+            // SAFETY: this test owns a fresh process table.
+            unsafe {
+                let p = addr_of_mut!((*table_ptr()).procs[slot]);
+                ptr::write_bytes(p, 0, 1);
+                (*p).used = true;
+                (*p).pid = pid;
+                (*p).pgid = pgid;
+                (*p).host_pid = if pid == 45 { 0 } else { 1 << 30 }; // 45 is being made
+                (*p).exited = exited;
+                (*p).cred.euid = uid;
+            }
+        }
+        let (oid, out) = (crate::vm::test_guest_page(), crate::vm::test_guest_page());
+        let len = out + 4096;
+        let ask = |op: i32, arg: i32, old: u64, cap: u64| {
+            // SAFETY: this test's own pages.
+            unsafe {
+                (oid as *mut [i32; 4]).write([1, 14, op, arg]);
+                (len as *mut u64).write(cap);
+            }
+            let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+            let r = crate::bsd_sysctl::sysctl(&mut ctx, &[oid, 4, old, len, 0, 0]);
+            // SAFETY: as above.
+            let (n, list) = unsafe { (*(len as *const u64), core::slice::from_raw_parts(out as *const u8, 4096)) };
+            let pid = |k: usize| i32::from_ne_bytes(list[k * 648 + 40..k * 648 + 44].try_into().unwrap());
+            (r, n, (0..(n / 648).min(3) as usize).map(pid).collect::<Vec<_>>(), list[36])
+        };
+        assert_eq!(ask(0, 0, 0, 0).1, 8 * 648);
+        assert_eq!(ask(0, 0, out, 4096).2, [42, 43, 44]);
+        let (r, n, pids, stat) = ask(2, 7, out, 4096);
+        assert_eq!((r, n, pids, stat), (Sys::ok(0), 2 * 648, vec![43, 44], 2));
+        let (_, _, pids, stat) = ask(5, 0, out, 4096);
+        assert_eq!((pids, stat), (vec![42, 44], 2));
+        assert_eq!(ask(5, 501, out, 4096).2, [43]);
+        let (r, n, ..) = ask(0, 0, out, 2 * 648);
+        assert_eq!((r, n), (Sys::fail(d::ENOMEM_), 0));
+        assert_eq!(ask(3, 1, out, 4096).1, 0);
+        // SAFETY: this test's own process.
+        unsafe { (*self_ptr()).cred.euid = 501 };
+        assert_eq!(ask(0, 0, out, 4096).2, [42]);
+        // SAFETY: as above.
+        unsafe { (*self_ptr()).cred.euid = 0 };
+    }
+
+    /// iDroid #3636 and #3330: waitid's numbers, WNOWAIT, a report that cannot be written, and the children's usage.
+    #[test]
+    fn waitid_observes_before_it_collects() {
+        use crate::gen::*;
+        const EXITED: u64 = 4;
+        const STOPPED: u64 = 8;
+        const CONTINUED: u64 = 16;
+        const NOWAIT: u64 = 32;
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(42);
+        let call = |num, args: &[u64]| {
+            let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+            crate::bsd::bsd(&mut ctx, num, args)
+        };
+        let start = |slot: usize, pid: i32, pgid: i32, script: &str| {
+            let child = std::process::Command::new("/bin/sh").args(["-c", script]).spawn().unwrap();
+            // SAFETY: this test owns a fresh process table.
+            unsafe {
+                let p = addr_of_mut!((*table_ptr()).procs[slot]);
+                ptr::write_bytes(p, 0, 1);
+                (*p).used = true;
+                (*p).pid = pid;
+                (*p).ppid = 42;
+                (*p).pgid = pgid;
+                (*p).host_pid = child.id() as i32;
+                (*p).task_gone = true;
+                (*p).cred.ruid = 501;
+            }
+            child.id() as i32
+        };
+        let page = crate::vm::test_guest_page();
+        // SAFETY: the page is this test's own.
+        let info = unsafe { &mut *(page as *mut DarwinSigInfo) };
+        assert_eq!(call(B_waitid, &[0, 0, page, EXITED]), Sys::fail(d::ECHILD_));
+        for bad in [[3, 0, page, EXITED], [1, 0, page, EXITED], [0, 0, page, 0], [0, 0, page, EXITED | 2]] {
+            assert_eq!(call(B_waitid, &bad), Sys::fail(d::EINVAL_));
+        }
+
+        let host = start(1, 43, 1, "kill -STOP $$; exit 7");
+        assert_eq!(call(B_waitid, &[2, 9, page, EXITED]), Sys::fail(d::ECHILD_));
+        assert_eq!(call(B_waitid, &[2, 1, page, STOPPED]), Sys::ok(0));
+        // Darwin's SIGSTOP is 17.
+        assert_eq!((info.signo, info.code, info.pid, info.uid, info.status), (20, libc::CLD_STOPPED, 43, 501, 17));
+        assert_eq!(call(B_waitid, &[0, 0, page, EXITED | STOPPED | 1]), Sys::ok(0)); // the stop was taken
+                                                                                     // SAFETY: this test's own child.
+        unsafe { libc::kill(host, libc::SIGCONT) };
+        assert_eq!(call(B_waitid, &[1, 43, page, EXITED | NOWAIT]), Sys::ok(0));
+        assert_eq!((info.code, info.status), (libc::CLD_EXITED, 7));
+        assert_eq!(call(B_waitid, &[1, 43, 8, EXITED]), Sys::fail(d::EFAULT_));
+        *info = DarwinSigInfo::default();
+        assert_eq!(call(B_waitid, &[0, 0, page, EXITED | CONTINUED]), Sys::ok(0));
+        assert_eq!((info.pid, info.status), (43, 7));
+        assert_eq!(call(B_waitid, &[1, 43, page, EXITED]), Sys::fail(d::ECHILD_));
+
+        // The status the table kept, past the 8 bits of the host's.
+        start(1, 44, 1, "exit 1");
+        // SAFETY: this test's own table.
+        unsafe {
+            (*table_ptr()).procs[1].exited = true;
+            (*table_ptr()).procs[1].status = 0x12345 << 8;
+        }
+        assert_eq!(call(B_waitid, &[0, 0, page, EXITED]), Sys::ok(0));
+        assert_eq!((info.pid, info.status), (44, 0x12345));
+
+        let usage = |who: i64| {
+            assert_eq!(call(B_getrusage, &[who as u64, page]), Sys::ok(0));
+            // SAFETY: the 144 bytes just written.
+            unsafe { *(page as *const libc::rusage) }
+        };
+        let children = usage(-1);
+        assert!(children.ru_maxrss > 64 * 1024 && children.ru_minflt > 0, "{}", children.ru_maxrss);
+        assert_eq!(children.ru_maxrss, children_usage().ru_maxrss * 1024);
+        assert!(usage(0).ru_maxrss > 1 << 20);
+        assert_eq!(call(B_getrusage, &[1, page]), Sys::fail(d::EINVAL_));
+
+        start(1, 45, 1, "exit 3");
+        assert_eq!(call(B_wait4, &[45, page, 0, page + 16]), Sys::ok(45));
+        // SAFETY: what wait4 just wrote.
+        unsafe {
+            assert_eq!(*(page as *const i32), 3 << 8);
+            let ru = *((page + 16) as *const libc::rusage);
+            assert!(ru.ru_minflt > 0);
+            assert!(children_usage().ru_minflt >= children.ru_minflt + ru.ru_minflt);
+        }
+    }
+
+    #[test]
+    fn a_process_event_wakes_only_the_watchers_it_concerns() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(1);
+        let t = table_ptr();
+        // SAFETY: this test owns a fresh process table.
+        unsafe {
+            for k in 1..5 {
+                let p = addr_of_mut!((*t).procs[k]);
+                ((*p).used, (*p).pid, (*p).ppid) = (true, 100 + k as i32, if k == 4 { 101 } else { 1 });
+            }
+        }
+        let words = || unsafe {
+            let w = |k: usize| (*t).procs[k].wake_seq.load(Ordering::SeqCst);
+            [(*t).events.load(Ordering::SeqCst), w(1), w(2), w(3), w(4)]
+        };
+        // Process 102 follows 104.
+        g_self.store(2, Ordering::Relaxed);
+        assert!(std::ptr::eq(events_word(), unsafe { &(*t).procs[2].wake_seq }));
+        assert_eq!(watch_proc(104).map(|s| (s.slot, s.execs)), Some((4, 0)));
+        let exec = || {
+            g_self.store(4, Ordering::Relaxed);
+            publish_image(c"/usr/bin/next", [0; 16], true);
+            g_self.store(2, Ordering::Relaxed);
+        };
+        exec();
+        assert_eq!(words(), [1, 0, 1, 0, 0]);
+        // Its state is found by the slot it had, and by its pid where that hint is wrong.
+        let mut states = [4, 1].map(|slot| EventState { pid: 104, slot, ..EventState::default() });
+        event_states(&mut states);
+        assert!(states.iter().all(|s| s.found && s.slot == 4 && s.execs == 1));
+        // A host process for it wakes its watcher, and who made it.
+        g_self.store(1, Ordering::Relaxed);
+        publish_host_pid(4, 104, 0);
+        assert_eq!(words(), [2, 1, 2, 0, 0]);
+        // Nothing is left of a watch that ends, or of what a slot's previous occupant followed.
+        g_self.store(2, Ordering::Relaxed);
+        unwatch_proc(104);
+        exec();
+        assert_eq!(words(), [3, 1, 2, 0, 0]);
+        watch_proc(104).unwrap();
+        // SAFETY: one thread uses this table.
+        unsafe { reset_watch_slot(t, 2) };
+        exec();
+        assert_eq!(words(), [4, 1, 2, 0, 0]);
+        g_self.store(0, Ordering::Relaxed);
     }
 
     #[test]
@@ -4052,6 +4979,17 @@ mod tests {
         assert!(!shared_slot(c"audit", 16 * 1024).is_null());
         assert!(shared_slot(c"unknown", 64).is_null());
 
+        // PRIO_DARWIN_ROLE, and the task role a task port reads and sets
+        assert_eq!(get_darwin_role(0), Sys::ok(0));
+        assert_eq!(set_darwin_role(1, 2), Sys::ok(0));
+        assert_eq!((get_darwin_role(1), task_role(1, None)), (Sys::ok(2), Some(7)), "DEFAULT");
+        assert_eq!(task_role(1, Some(1)), Some(1));
+        assert_eq!(get_darwin_role(0), Sys::ok(1), "FOREGROUND");
+        assert_eq!(set_darwin_role(1, 8), Sys::fail(d::EINVAL_));
+        assert_eq!(set_darwin_role(999, 1), Sys::fail(d::ESRCH_));
+        assert_eq!((task_role(999, None), task_role(-1, Some(1))), (None, None));
+        assert_eq!(set_darwin_role(0, 0), Sys::ok(0));
+
         // asid, sandboxed, container, persona
         assert_eq!(asid(), 100000);
         set_asid(100042);
@@ -4101,6 +5039,48 @@ mod tests {
         assert!(!assumed_identity());
         assert_eq!(assume_identity(kAuthIdNone, 0), d::EPERM_);
 
+        use crate::gen::*;
+        // iDroid #3661: root's groups, each once and egid first; 16 in all.
+        let call = |num, args: &[u64]| {
+            let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+            crate::bsd::bsd(&mut ctx, num, args)
+        };
+        let groups = |size: u64, out: u64| call(B_getgroups, &[size, out]);
+        let page = crate::vm::test_guest_page();
+        // SAFETY: the page is this test's own.
+        let list = unsafe { &mut *(page as *mut [u32; 32]) };
+        assert_eq!(groups(0, 0), Sys::ok(1));
+        list[..5].copy_from_slice(&[20, 80, 20, 0, 12]);
+        assert_eq!(call(B_setgroups, &[17, page]), Sys::fail(d::EINVAL_));
+        assert_eq!(call(B_setgroups, &[5, 8]), Sys::fail(d::EFAULT_));
+        assert_eq!(call(B_setgroups, &[5, page]), Sys::ok(0));
+        assert_eq!(groups(0, 0), Sys::ok(4));
+        assert_eq!(groups(3, page), Sys::fail(d::EINVAL_));
+        assert_eq!(groups(16, 8), Sys::fail(d::EFAULT_));
+        assert_eq!(groups(16, page), Sys::ok(4));
+        assert_eq!(list[..4], [0, 20, 80, 12]);
+        assert!(cred_copy().in_group(80) && !cred_copy().in_group(81));
+        for (k, gid) in list.iter_mut().enumerate() {
+            *gid = 100 + k as u32;
+        }
+        assert_eq!(call(B_initgroups, &[16, page, 501]), Sys::ok(0));
+        assert_eq!(groups(0, 0), Sys::ok(16));
+        assert!(cred_copy().in_group(114) && !cred_copy().in_group(115));
+
+        // iDroid #3617: a set-ID call that changes the credential taints until the next exec.
+        assert_eq!(call(B_issetugid, &[]), Sys::ok(0));
+        assert_eq!(call(B_setuid, &[0]), Sys::ok(0));
+        assert_eq!(call(B_issetugid, &[]), Sys::ok(0));
+        assert_eq!(call(B_seteuid, &[501]), Sys::ok(0));
+        assert_eq!(call(B_issetugid, &[]), Sys::ok(1));
+        assert_eq!(call(B_setgroups, &[0, 0]), Sys::ok(0));
+        assert_eq!(groups(0, 0), Sys::ok(16));
+        assert_eq!(call(B_setuid, &[502]), Sys::fail(d::EPERM_));
+        assert_eq!(call(B_seteuid, &[0]), Sys::ok(0));
+        assert_eq!(call(B_issetugid, &[]), Sys::ok(1));
+        publish_image(c"/sbin/launchd", [42; 16], false);
+        assert_eq!(call(B_issetugid, &[]), Sys::ok(0));
+
         let mut cr = Cred::default();
         assert!(cred_of_pid(1, &mut cr));
         assert_eq!(cr.euid, 0);
@@ -4110,12 +5090,9 @@ mod tests {
         let before = w.load(Ordering::SeqCst);
         publish_image(c"/sbin/launchd", [42; 16], true);
         assert_eq!(w.load(Ordering::SeqCst), before + 1);
-        let (mut execs, mut forks, mut exited, mut status) = (0, 0, true, 99);
-        assert!(event_state(1, &mut execs, &mut forks, &mut exited, &mut status));
-        assert_eq!(execs, 1);
-        assert_eq!(forks, 0);
-        assert!(!exited);
-        assert_eq!(status, 0);
+        let state = watch_proc(1).unwrap();
+        assert_eq!((state.execs, state.forks, state.exited, state.status), (1, 0, false, 0));
+        assert!(watch_proc(999).is_none());
 
         // pgid / sid queries
         assert_eq!(getpgid(0), Sys::ok(1));
