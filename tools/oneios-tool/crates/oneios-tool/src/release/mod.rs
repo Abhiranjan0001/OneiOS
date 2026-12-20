@@ -44,10 +44,10 @@ pub struct Args {
     /// Progress display (default: bars on a terminal, text otherwise)
     #[arg(long, value_enum)]
     progress: Option<Mode>,
-    /// Use the default metal2vulkan-rt guest build
+    /// Explicitly select the metal2vulkan-rt + Turnip guest build instead of UniXNU/NativeMetal
     #[arg(long, conflicts_with = "metal_legacy")]
     metal_rt: bool,
-    /// Explicitly select the legacy Metal build
+    /// Explicitly select the legacy Metal build (`624bab3`)
     #[arg(long)]
     metal_legacy: bool,
     /// Omit the Adreno guest plug-ins (local build only)

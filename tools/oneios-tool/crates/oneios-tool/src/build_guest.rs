@@ -14,6 +14,8 @@ use rayon::prelude::*;
 mod fairplay_build;
 #[path = "build_metal.rs"]
 mod metal_build;
+#[path = "build_nativemetal.rs"]
+mod nativemetal_build;
 #[path = "build_sapd.rs"]
 mod sapd_build;
 
@@ -62,6 +64,37 @@ impl Build {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum MetalRuntime {
+    /// Standalone UniXNU/NativeMetal (NativeAdrenoMetalV2: AIR -> NIR -> IR3 + PM4, default).
+    #[value(name = "nativemetal", alias = "v2")]
+    NativeMetal,
+    /// Fallback metal2vulkan-rt bridge + Mesa Turnip.
+    #[value(name = "rt")]
+    Rt,
+    /// Legacy 624bab3 bridge + Mesa Turnip (explicit fallback only).
+    #[value(name = "624bab3", alias = "legacy")]
+    Legacy,
+}
+
+impl MetalRuntime {
+    fn id(self) -> &'static str {
+        match self {
+            Self::NativeMetal => "nativemetal",
+            Self::Rt => "rt",
+            Self::Legacy => "624bab3",
+        }
+    }
+
+    fn out_suffix(self) -> &'static str {
+        match self {
+            Self::NativeMetal => "",
+            Self::Rt => "-rt",
+            Self::Legacy => "-legacy",
+        }
+    }
+}
+
 #[derive(Args)]
 struct GuestOutput {
     /// Target iPhone firmware build.
@@ -70,9 +103,27 @@ struct GuestOutput {
     /// Directory for generated guest components.
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Explicitly select the legacy 624bab3 bridge instead of metal2vulkan-rt.
+    /// Metal runtime backend for xnuhost (default: UniXNU/NativeMetal).
+    #[arg(long, value_enum, default_value = "nativemetal", conflicts_with_all = ["metal_rt", "no_metal_rt"])]
+    metal_runtime: MetalRuntime,
+    /// Explicitly select the metal2vulkan-rt + Turnip fallback instead of UniXNU/NativeMetal.
+    #[arg(long, conflicts_with = "no_metal_rt")]
+    metal_rt: bool,
+    /// Explicitly select the legacy 624bab3 bridge instead of UniXNU/NativeMetal.
     #[arg(long)]
     no_metal_rt: bool,
+}
+
+impl GuestOutput {
+    fn resolved_runtime(&self) -> MetalRuntime {
+        if self.no_metal_rt {
+            MetalRuntime::Legacy
+        } else if self.metal_rt {
+            MetalRuntime::Rt
+        } else {
+            self.metal_runtime
+        }
+    }
 }
 
 #[derive(Args)]
@@ -97,6 +148,16 @@ struct MetalOutput {
     /// Reference checkout directory (default: external).
     #[arg(long)]
     external: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct NativeMetalOutput {
+    /// NativeMetal action: source (stage + apply patches) or test (run workspace tests).
+    #[arg(value_enum, default_value = "test")]
+    action: nativemetal_build::NativeMetalAction,
+    /// Work directory (default: out/nativemetal).
+    #[arg(long)]
+    work: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -154,10 +215,13 @@ struct AllOutput {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Build the default kit: Metal RT, camera, compat shims, sapd, FairPlay materials and addon.
+    /// Build the default kit: UniXNU/NativeMetal, camera, compat shims, sapd, FairPlay materials and addon.
     All(AllOutput),
-    /// Build the Metal bundle with the metal2vulkan-rt bridge (default).
+    /// Build the Metal bundle (default: UniXNU/NativeMetal; use --metal-rt for metal2vulkan-rt).
     Metal(MetalOutput),
+    /// Prepare UniXNU/NativeMetal patched source or run its Rust workspace tests.
+    #[command(name = "nativemetal", alias = "native-metal")]
+    NativeMetal(NativeMetalOutput),
     /// Build and verify the experimental Xclipse Radeon Metal and GL kit for iOS 16.5 (20F66).
     Radeon {
         #[arg(long)]
@@ -199,6 +263,9 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     if let Action::Radeon { out } = &action {
         return build_radeon(root, out.as_deref());
     }
+    if let Action::NativeMetal(options) = &action {
+        return nativemetal_build::run_action(root, options.action, options.work.clone());
+    }
     if let Action::MetalRt(options) = &action {
         return metal_build::run_rt(root, options.action, options.work.clone(), options.out.clone());
     }
@@ -219,12 +286,19 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         Action::Camera(settings) => &settings.guest,
         Action::Addon(settings) => &settings.guest,
         Action::Metal(settings) => &settings.guest,
-        Action::Compat(_) | Action::MetalRt(_) | Action::Sapd(_) | Action::Fairplay(_) | Action::Radeon { .. } => {
+        Action::Compat(_)
+        | Action::NativeMetal(_)
+        | Action::MetalRt(_)
+        | Action::Sapd(_)
+        | Action::Fairplay(_)
+        | Action::Radeon { .. } => {
             unreachable!()
         }
     };
     let build = settings.build;
-    let (runtime, suffix) = if settings.no_metal_rt { ("624bab3", "-legacy") } else { ("rt", "") };
+    let metal_runtime = settings.resolved_runtime();
+    let runtime = metal_runtime.id();
+    let suffix = metal_runtime.out_suffix();
     let out = settings.out.clone().unwrap_or_else(|| root.join("out").join(format!("guest-{}{suffix}", build.id())));
     fs::create_dir_all(&out)?;
     let out = out.canonicalize()?;
@@ -235,7 +309,7 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     let bundle = out.join("NativeAdrenoMetal.bundle");
 
     if matches!(action, Action::All(_) | Action::Metal(_)) {
-        if settings.no_metal_rt {
+        if metal_runtime == MetalRuntime::Legacy {
             eprintln!(
                 "Metal: explicitly using legacy 624bab3. Frontends requiring the rt barrier or swizzle ABI will fail to link."
             );

@@ -1625,10 +1625,11 @@ Options:
 - `--runtime-only` and `--apk-only` are CI's "runtime only" and "apk only"; an APK-only release is not marked
   latest.
 - `--skip-tests` skips the host tests lane and Gradle unit tests. Package contents and APK signing checks still run.
-- By default the runtime lane builds the Metal plug-in on `metal2vulkan-rt` (`METAL_RUNTIME=rt`, the release default
-  since v0.1.38; `--metal-rt` is accepted as an explicit no-op). `--metal-legacy` builds the legacy `624bab3` fallback
-  instead. A release with the legacy `624bab3` runtime says so in a line of its notes. `runtime.json` names the Metal
-  bridge runtime of every release.
+- By default the runtime lane builds the hosted Metal plug-in on `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`,
+  `NativeAdrenoMetal.runtime = nativemetal`, zero `metal2vulkan`/Turnip linkage; see
+  `userland/metal/nativemetal/README.md`). `--metal-rt` explicitly selects the `metal2vulkan-rt` + Turnip fallback,
+  and `--metal-legacy` builds the legacy `624bab3` fallback instead. Releases with `--metal-rt` or `--metal-legacy`
+  say so in their notes. `runtime.json` names the Metal runtime of every release.
 - `--metal-dir DIR` packs a Metal plug-in built before (`userland/metal/build.sh`'s output folder; `DIR/camera/` with
   `H9ISP.mediacapture` packs the capture plug-in too) instead of building one; `--metal-more-dir DIR` (with `--metal-dir`,
   repeatable) adds another iOS build's (`lib/guest/<build>/`); without `--metal-dir` the runtime lane builds every target

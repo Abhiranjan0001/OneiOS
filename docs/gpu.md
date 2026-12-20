@@ -5,6 +5,22 @@
 hooks file checked against the pinned plug-in source; **not run in a guest**.
 # GPU: virtio-gpu 3D on the phone's Adreno
 
+**Hosted XNU default Metal runtime: `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`, 2026-12-20).**
+`oneios-tool build guest metal`, `build all`, and `release` now default to
+[UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) (`24d15979`) for hosted XNU (`xnuhost`),
+replacing `metal2vulkan-rt` + Turnip as the default hosted bundle (`--metal-rt` / `--metal-runtime rt`
+keeps `metal2vulkan-rt` + Turnip as an explicit fallback). `NativeAdrenoMetalV2` compiles Apple AIR
+directly to Adreno 740/750 IR3 via static Mesa NIR/IR3 archives (`external/mesa-unixnu`, `85fda3b36405`),
+emits Adreno PM4 directly (`cpp/pm4-a740`), and submits over OneiOS's hosted `AGXDeviceUserClient`
+`0x4149` (`DROIDVM_VIRTGPU_*` + `MSM_CCMD_*` -> `xnuhost` `drm2kgsl` -> `/dev/kgsl-3d0`) via
+`userland/metal/nativemetal/patches/0001-xnuhost-virtgpu-transport.patch`. No `metal2vulkan`,
+`libvulkan_freedreno.dylib`, or `libLLVM` is linked. See [userland/metal/nativemetal/README.md](../userland/metal/nativemetal/README.md).
+Host-tested (`oneios-tool build guest nativemetal test`, including Adreno 750 `VirtGpuChannel` unit
+tests, and `arm64e-apple-ios27.0` `24B156` cross-build + `ios macho-check`: 603/603 symbols bound,
+18,503,056 bytes, CDHash `8994b73d70c1dd73c968bd731ec0e93041f48b65`); **not yet phone-booted** on an S24
+Ultra (an A/B phone boot comparing `frame:`, `touch:`, and `thermal:` lines is required before tagging a
+release with this default).
+
 For native iKernel, [guest IOSurface ownership](port-handoff/wallpaper-guest.md)
 describes how process teardown releases abandoned mappings while preserving
 surviving clients and Mach rights.

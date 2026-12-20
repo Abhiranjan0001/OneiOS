@@ -76,14 +76,16 @@ pub(super) fn metal_kind(root: &Path, args: &Args) -> String {
         }
         return read(dir).unwrap_or_else(|| "unknown".into());
     }
-    default_metal_kind(args.metal_legacy).into()
+    default_metal_kind(args.metal_rt, args.metal_legacy).into()
 }
 
-fn default_metal_kind(legacy: bool) -> &'static str {
+fn default_metal_kind(metal_rt: bool, legacy: bool) -> &'static str {
     if legacy {
         "624bab3"
-    } else {
+    } else if metal_rt {
         "rt"
+    } else {
+        "nativemetal"
     }
 }
 
@@ -465,28 +467,42 @@ pub(super) fn run(
         } else {
             let guest = out.join("guest");
             let compat = guest.join("compat");
-            let rt = if args.metal_legacy { "" } else { "rt" };
-            let dir_flavor = if args.metal_legacy { "default" } else { "rt" };
+            let metal_kind = default_metal_kind(args.metal_rt, args.metal_legacy);
+            let dir_flavor = match metal_kind {
+                "624bab3" => "default",
+                "rt" => "rt",
+                _ => "nativemetal",
+            };
             let gunyah_only = if args.gunyah_guest_kit { &GUNYAH_ONLY[..] } else { &[] };
             for (index, target) in PROFILES.iter().chain(gunyah_only).copied().enumerate() {
                 let dir = if index == 0 { guest.clone() } else { out.join(format!("guest-{target}")) };
                 let key_target = format!("iPhone18,2 {target}");
-                let mut inputs = vec![key_target.as_str(), rt, "userland/metal", "drivers/brightness"];
+                let mut inputs = vec![key_target.as_str(), metal_kind, "userland/metal", "drivers/brightness"];
                 inputs.extend_from_slice(GUEST_TOOLS);
-                inputs.extend_from_slice(&[
-                    "ext:NativeMetal",
-                    "ext:metal2vulkan",
-                    "ext:mesa-droidvm",
-                    "ext:Droid-VM-UniXNU",
-                    "ext:NativeAdreno",
-                    "ext:AdrenoPM4",
-                    "ext:NativeMobileDisplay",
-                ]);
+                if metal_kind == "nativemetal" {
+                    inputs.extend_from_slice(&["ext:UniXNU-NativeMetal", "ext:mesa-unixnu"]);
+                } else {
+                    inputs.extend_from_slice(&[
+                        "ext:NativeMetal",
+                        "ext:metal2vulkan",
+                        "ext:mesa-droidvm",
+                        "ext:Droid-VM-UniXNU",
+                        "ext:NativeAdreno",
+                        "ext:AdrenoPM4",
+                        "ext:NativeMobileDisplay",
+                    ]);
+                }
                 cached(lane, &format!("metal-{dir_flavor}-{target}"), &inputs, &dir, |l| {
                     let mut cmd = l.tool(&["build", "guest", "metal", "--build", target, "--out"]);
                     cmd.arg(&dir);
-                    if args.metal_legacy {
-                        cmd.arg("--no-metal-rt");
+                    match metal_kind {
+                        "624bab3" => {
+                            cmd.arg("--no-metal-rt");
+                        }
+                        "rt" => {
+                            cmd.arg("--metal-rt");
+                        }
+                        _ => {}
                     }
                     l.run(&mut cmd)
                 })?;
@@ -723,9 +739,11 @@ mod tests {
     }
 
     #[test]
-    fn default_metal_stays_rt_and_legacy_publication_requires_explicit_approval() {
-        assert_eq!(default_metal_kind(false), "rt");
-        assert_eq!(default_metal_kind(true), "624bab3");
+    fn default_metal_is_nativemetal_and_legacy_publication_requires_explicit_approval() {
+        assert_eq!(default_metal_kind(false, false), "nativemetal");
+        assert_eq!(default_metal_kind(true, false), "rt");
+        assert_eq!(default_metal_kind(false, true), "624bab3");
+        assert!(may_stage_metal("nativemetal", false, None));
         assert!(may_stage_metal("rt", false, None));
         assert!(may_stage_metal("624bab3", true, None));
         assert!(!may_stage_metal("624bab3", false, None));

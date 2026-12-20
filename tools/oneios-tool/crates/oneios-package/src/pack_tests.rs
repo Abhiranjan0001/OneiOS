@@ -380,6 +380,32 @@ fn our_guest_plugins_are_taken_and_named_in_the_manifest() {
 }
 
 #[test]
+fn single_binary_unixnu_nativemetal_bundle_packs_without_turnip_dylib() {
+    use oneios_testkit::fixture::signed_macho;
+    let (plugin, plugin_hash) = signed_macho("org.blu-sharky.NativeAdrenoMetal", MH_BUNDLE, true, b"nativemetal-v2");
+    let record = format!(
+        "{{\"bundle\": \"NativeAdrenoMetal.bundle\", \"target\": \"iPhone18,2 24B156\", \"files\": {{\"NativeAdrenoMetal\": {{\"cdhash\": \"{plugin_hash}\"}}}}, \"cdhashes\": [\"{plugin_hash}\"], \"sources\": {{\"UniXNU-NativeMetal\": \"24d15979cf470f90b312c2c5db42f41a80638e0b\", \"mesa-unixnu\": \"85fda3b36405bcaea8bffc64aa4f2651dc90770d\"}}}}"
+    );
+    let files = vec![
+        ("bin/xnuhost".to_string(), b"#!/bin/sh\n".to_vec()),
+        (format!("{METAL_BUNDLE}/Info.plist"), b"<plist/>".to_vec()),
+        (format!("{METAL_BUNDLE}/NativeAdrenoMetal"), plugin),
+        (format!("{METAL_BUNDLE}/oneios-target"), b"iPhone18,2 24B156\n".to_vec()),
+        (METAL_RECORD.to_string(), record.into_bytes()),
+    ];
+    assert_eq!(refusal_of("nativemetal-ok", &files), "");
+    let borrowed: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (p.as_str(), b.as_slice())).collect();
+    let root = stage("nativemetal-manifest", &borrowed);
+    std::fs::set_permissions(root.join("bin/xnuhost"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    manifest(&root, "0.1.0", "00", "0", "0.4.80", "0").unwrap();
+    let document = json::load(root.join(MANIFEST)).unwrap();
+    let metal = document.get("metal").unwrap();
+    let listed: Vec<String> = metal.get("cdhashes").and_then(Value::as_list).unwrap().iter().map(str_value).collect();
+    assert_eq!(listed, vec![plugin_hash]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn guest_code_that_is_not_ours_is_refused() {
     use oneios_testkit::fixture::signed_macho;
     let library = |id: &str, filetype: u32, adhoc: bool| signed_macho(id, filetype, adhoc, b"code").0;

@@ -190,7 +190,12 @@ pub(super) fn finish(lane: &mut Lane, args: &Args) -> Result<(), String> {
         || fs::read_to_string(out.join("metal.txt"))
             .is_ok_and(|s| s.lines().nth(3).is_some_and(|kind| kind.starts_with("624bab3")))
     {
-        notes.push_str("- **Legacy Metal runtime `624bab3`** in this runtime, not `metal2vulkan-rt`.\n");
+        notes.push_str("- **Legacy Metal runtime `624bab3`** in this runtime, not `UniXNU/NativeMetal`.\n");
+    } else if args.metal_rt
+        || fs::read_to_string(out.join("metal.txt"))
+            .is_ok_and(|s| s.lines().nth(3).is_some_and(|kind| kind.starts_with("rt")))
+    {
+        notes.push_str("- **Fallback Metal runtime `metal2vulkan-rt`** in this runtime.\n");
     }
     if args.runtime_only {
         notes.push_str("- **No APK** in this release (built as \"runtime only\").\n");

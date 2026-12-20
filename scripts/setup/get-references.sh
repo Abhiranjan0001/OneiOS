@@ -22,7 +22,12 @@ DEST=${REF_DIR:-$REPO/external}
 #                   kernel base (Droid-VM-UniXNU 62d0b11) has as drivers/Adreno740.
 # AdrenoPM4, ArmSmmu4K  the two kits NativeAdreno's sources include (PM4 encoder, SMMU page-table types), at the kernel
 #                   base's kits/ submodule commits: for the compile check of kernel/patches/oneios-hosted/gpu.
-# NativeMetal       the Metal plug-in (frontend, metal2vulkan bridge, Turnip glue), at the kernel base's drivers/AdrenoMetal.
+# NativeMetal       the legacy/metal2vulkan-rt Metal plug-in (frontend, metal2vulkan bridge, Turnip glue), at the kernel base's drivers/AdrenoMetal.
+# UniXNU-NativeMetal  mainline standalone native Metal -> Adreno 740/750 driver (NativeAdrenoMetalV2: AIR -> NIR -> IR3
+#                   + PM4, zero metal2vulkan/Turnip/libLLVM), default Metal runtime for hosted XNU (xnuhost) with
+#                   userland/metal/nativemetal/patches/ (0x4149 virtgpu/drm2kgsl transport + iOS 27 bundle support).
+# mesa-unixnu       upstream Mesa at the exact commit UniXNU/NativeMetal pins (85fda3b36405) for static NIR + freedreno
+#                   IR3 compiler archives (libnir.a, libfreedreno_ir3.a, etc.); no Turnip/Vulkan driver is built from it.
 # metal2vulkan, mesa-droidvm  the Metal plug-in's translator and Turnip's source, at the pins of the kernel base's
 #                   scripts/data/gpu-metal-vulkan-inputs.json and adreno-compiler-inputs.json. userland/metal/build.sh
 #                   patches copies of them (patches/metal2vulkan, patches/mesa of Droid-VM-UniXNU); these stay as fetched.
@@ -62,6 +67,8 @@ NativeAdreno         https://github.com/Droid-VM/NativeAdreno.git         627836
 AdrenoPM4            https://github.com/UniXNU/AdrenoPM4.git              282606b528b2595bc4274ea7490b62b323f35a5f main
 ArmSmmu4K            https://github.com/UniXNU/ArmSmmu4K.git              83969cd874503e65997ff7639f7dcf3d0a92cd17 main
 NativeMetal          https://github.com/Droid-VM/NativeMetal.git          b0d6a07a3da3e23486593aff235904177e94a3ff wip/hackintosh
+UniXNU-NativeMetal   https://github.com/UniXNU/NativeMetal.git            24d15979cf470f90b312c2c5db42f41a80638e0b main
+mesa-unixnu          https://gitlab.freedesktop.org/mesa/mesa.git         85fda3b36405bcaea8bffc64aa4f2651dc90770d main
 metal2vulkan         https://github.com/steelbrain/metal2vulkan.git       624bab3918de5b978e1101517abca2b4fa426565 development
 mesa-droidvm         https://github.com/Droid-VM/mesa.git                 cecc0e96d7193c72356a31abb0cc589e4fc0415e droidvm
 NativeMobileDisplay  https://github.com/Droid-VM/NativeMobileDisplay.git  ed08bd437b93772d4c41d74633af12446918f18a wip/hackintosh

@@ -676,19 +676,40 @@ fn append_license_files(out: &mut String, base: &Path, relative: &str, label_bas
     Ok(())
 }
 
+const NATIVEMETAL_SOURCES: &[&str] = &["UniXNU-NativeMetal", "mesa-unixnu"];
+const NATIVEMETAL_LICENSES: &[&str] =
+    &["UniXNU-NativeMetal/LICENSE", "mesa-unixnu/LICENSING.md", "mesa-unixnu/licenses"];
+
+fn metal_record_is_nativemetal(record: &Path) -> bool {
+    let Ok(root) = oneios_json::read(&record.to_string_lossy()) else {
+        return false;
+    };
+    let has_unixnu =
+        oneios_json::select(&root, "sources.UniXNU-NativeMetal").ok().is_some_and(|items| !items.is_empty());
+    let has_m2v = oneios_json::select(&root, "sources.metal2vulkan").ok().is_some_and(|items| !items.is_empty());
+    has_unixnu && !has_m2v
+}
+
 fn metal_notice(root: &Path, guest: &Path, metal: &Path) -> Result<()> {
     let licenses = path_setting("METAL_LICENSES_DIR").unwrap_or_else(|| root.join("external"));
     let record = metal.join("NativeAdrenoMetal.build.json");
+    let is_nativemetal = metal_record_is_nativemetal(&record);
     let mut out = String::from(
         "lib/guest/: OneiOS's iOS plug-ins, run by the guest (iOS), never on Android. NativeAdrenoMetal.bundle is built\nfrom these sources (NativeAdrenoMetal.build.json \"sources\"; this repository's userland/metal/ has the patches\napplied to them, at the commit runtime.json names), linked against stubs of the SDK, with no Apple code in it:\n\n",
     );
-    for name in METAL_SOURCES {
+    let sources = if is_nativemetal { NATIVEMETAL_SOURCES } else { METAL_SOURCES };
+    let license_files = if is_nativemetal { NATIVEMETAL_LICENSES } else { METAL_LICENSES };
+    for name in sources {
         let (url, fallback) = reference(root, name, true);
         let pin = source_pin(&record, name, &fallback)?;
         out.push_str(&format!("  {name} {url} {pin}\n"));
     }
-    out.push_str("\nmetal2vulkan is GPL-2.0-or-later or LGPL-3.0-or-later; Mesa (Turnip) MIT and the licences of its LICENSING.md;\nNativeMetal, NativeAdreno and AdrenoPM4 MIT; Droid-VM-UniXNU and NativeMobileDisplay BSD-2-Clause-Patent.\nThe corresponding source is at the URLs and commits above. Their licence texts follow.\n");
-    for relative in METAL_LICENSES {
+    if is_nativemetal {
+        out.push_str("\nUniXNU/NativeMetal is BSD-2-Clause-Patent; Mesa (NIR and freedreno IR3 static compiler libraries)\nis MIT and the licences of its LICENSING.md (no Vulkan or Turnip runtime is linked).\nThe corresponding source is at the URLs and commits above. Their licence texts follow.\n");
+    } else {
+        out.push_str("\nmetal2vulkan is GPL-2.0-or-later or LGPL-3.0-or-later; Mesa (Turnip) MIT and the licences of its LICENSING.md;\nNativeMetal, NativeAdreno and AdrenoPM4 MIT; Droid-VM-UniXNU and NativeMobileDisplay BSD-2-Clause-Patent.\nThe corresponding source is at the URLs and commits above. Their licence texts follow.\n");
+    }
+    for relative in license_files {
         append_license_files(&mut out, &licenses, relative, &licenses)?;
     }
     fs::write(guest.join("NOTICE"), out)?;
