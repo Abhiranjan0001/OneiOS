@@ -1248,6 +1248,49 @@ fn sealed_refusals() {
 }
 
 #[test]
+fn sealed_listed_builds_24b156_and_24c69_apply_without_any_version() {
+    // Issue #442: iOS 27.3 (24C69) and iOS 27.2.1 (24B156) are listed in device-iphone18,2.toml [builds], so
+    // `make-image`'s tweaks step accepts them without `--any-version`.
+    for (build, version, scale_offset) in [("24B156", "27.2.1", "0x3f9d6f4"), ("24C69", "27.3", "0x3fd8e44")] {
+        let mut c = Case::new(&format!("listed-{build}"));
+        fs::write(c.root.join("System/Library/CoreServices/SystemVersion.plist"), version_plist(build, version))
+            .unwrap();
+        c.apply(&[]);
+        let report = fs::read_to_string(c.out.join("report.txt")).unwrap();
+        assert!(
+            report.contains(&format!(
+                "kept      version: iPhone OS {version} ({build}), a build the device profile lists"
+            )),
+            "{report}"
+        );
+        let contract = c.contract();
+        assert_eq!(str_of(&contract, "build"), build);
+        assert!(
+            str_of(contract.get("display").unwrap(), "scale_note").contains(scale_offset),
+            "scale_note should cite {build}'s QuartzCore offset {scale_offset}"
+        );
+    }
+
+    // Mismatched ProductVersion for a listed build is still refused without --any-version.
+    let mut bad = Case::new("listed-24C69-mismatch");
+    fs::write(bad.root.join("System/Library/CoreServices/SystemVersion.plist"), version_plist("24C69", "27.2.1"))
+        .unwrap();
+    bad.apply_fails(&[]);
+    assert!(bad.log.contains("--any-version"), "{}", bad.log);
+
+    // 24C69 also accepts --camera-most-compatible with a signed guest camera plug-in.
+    let mut cam = Case::new("listed-24C69-camera");
+    let folder = cam.top.join("camera");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("H9ISP.mediacapture"), signed("com.oneios.H9ISP").0).unwrap();
+    fs::write(cam.root.join("System/Library/CoreServices/SystemVersion.plist"), version_plist("24C69", "27.3"))
+        .unwrap();
+    cam.apply(&["--camera-plugin", folder.to_str().unwrap(), "--camera-most-compatible"]);
+    let prefs = read_plist(&cam.data, "mobile/Library/Preferences/com.apple.camera.plist");
+    assert!(matches!(prefs.get("CAMUserPreferenceCaptureEncodingBehavior"), Some(P::Int(1))));
+}
+
+#[test]
 fn sealed_20f66_gets_the_16_userland_boot_args() {
     // port-a56: a 20F66 root writes the 16.5 userland's xnuhost.conf; the keybagd fixup is scoped by hash to the
     // real 20F66 binary, so the stand-in (whose keybagd differs) must not get it

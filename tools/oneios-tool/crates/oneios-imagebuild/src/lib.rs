@@ -1813,9 +1813,12 @@ fn parse(args: &[String]) -> Result<Option<(Args, ImageKits, Option<String>, hos
         if !camera || !tweaks {
             return Err("--camera-most-compatible requires image tweaks and the camera plug-in".into());
         }
-        if host_profile.as_ref().is_some_and(|p| !matches!(p.var("P_BUILD"), "24A446" | "24B156" | "24B91034")) {
+        if host_profile
+            .as_ref()
+            .is_some_and(|p| !matches!(p.var("P_BUILD"), "24A446" | "24B156" | "24C69" | "24B91034"))
+        {
             return Err(
-                "--camera-most-compatible is limited to the iOS 27 camera profiles (24A446, 24B156 and 24B91034)"
+                "--camera-most-compatible is limited to the iOS 27 camera profiles (24A446, 24B156, 24C69 and 24B91034)"
                     .into(),
             );
         }
@@ -1875,6 +1878,30 @@ mod tests {
             assert!(parsed.0.profile.ends_with("profiles/ios-27.2.1-iPhone19,4.toml"));
             assert_eq!(parsed.0.tweak.args, ["--camera-most-compatible"]);
         }
+    }
+
+    #[test]
+    fn camera_24c69_profile() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let repo = std::env::temp_dir().join(format!("oneios-imagebuild-24c69-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(repo.join("out/guest-24C69/camera/H9ISP.mediacapture")).unwrap();
+        let profile = root.join("profiles/ios-27.3-iPhone18,2.toml").to_string_lossy().into_owned();
+        let args = [
+            "--profile",
+            &profile,
+            "--repo",
+            repo.to_str().unwrap(),
+            "--no-fairplay",
+            "--no-sapd",
+            "--no-kernel",
+            "--camera-most-compatible",
+        ]
+        .map(String::from);
+        let parsed = parse(&args).unwrap().unwrap();
+        assert!(parsed.0.profile.ends_with("profiles/ios-27.3-iPhone18,2.toml"));
+        assert_eq!(parsed.0.tweak.args, ["--camera-most-compatible"]);
+        let _ = std::fs::remove_dir_all(repo);
     }
 
     #[test]
