@@ -225,5 +225,17 @@ queue lifetimes, fence ordering, and `SharedStatus` seqlock updates.
 `/dev/kgsl-3d0` (context create/destroy, BO alloc/map/free, IB command
 submission, timestamp fence waits). `ikernel-gpuhost --probe-native-adreno`
 opens `/dev/kgsl-3d0` and prints the queried `AbiDeviceInfo` without starting
-a session. Cross-process `dma-buf` import (`KGSL_GPUOBJ_IMPORT`) and guest
-Metal bundle routing remain to be done.
+a session.
+
+Run the live check from One UI with temporary root.
+
+```sh
+su -c '/data/local/tmp/oneios/runtime/bin/ikernel-gpuhost --selftest-native-adreno'
+```
+
+The check allocates two GPU buffers at the ends of the probed SVM aperture.
+It submits a Method 21 IB that writes to the second buffer and reads back
+`0x13572468` after KGSL retires the fence. It also imports and frees a
+`/dev/dma_heap/system` dma-buf. This passed on SM-X710 with a 192 GiB
+GPU virtual address range. The test consumes two small buffers plus the
+import and checks GPU execution independently of guest Metal and scanout.

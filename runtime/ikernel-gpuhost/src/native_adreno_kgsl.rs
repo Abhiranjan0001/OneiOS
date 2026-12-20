@@ -22,6 +22,7 @@ const KGSL_DEVICE_NODE: &std::ffi::CStr = c"/dev/kgsl-3d0";
 const DMA_HEAP_SYSTEM_NODE: &std::ffi::CStr = c"/dev/dma_heap/system";
 const KGSL_IOC_TYPE: u32 = 0x09;
 const PM4_CP_NOP: u32 = 0x10;
+const PM4_CP_MEM_WRITE: u32 = 0x3d;
 
 const KGSL_PROP_DEVICE_INFO: u32 = 0x01;
 const KGSL_PROP_GPU_RESET_STAT: u32 = 0x09;
@@ -506,66 +507,75 @@ fn step_err(step: &str, err: io::Error) -> io::Error {
     io::Error::new(err.kind(), format!("{step}: {err}"))
 }
 
-/// Run a live `/dev/kgsl-3d0` self-test: alloc + map BO, submit a fenced `CP_NOP` IB,
-/// wait the fence, import a `/dev/dma_heap/system` `dma-buf`, and free both BOs.
-pub fn selftest_native_adreno() -> io::Result<String> {
-    let (backend, default_q) = RealKgslBackend::open().map_err(|e| step_err("open", e))?;
-    let info = backend.device_info();
-    let mut session = NativeAdrenoSession::new(backend, default_q);
-
+// Allocate and map the BO at an exact address within the probed aperture.
+fn selftest_bo(session: &mut NativeAdrenoSession<RealKgslBackend>, iova: u64) -> io::Result<(u64, *mut u32)> {
     let bo = session
         .bo_alloc(AbiBoAlloc { bytes: 4096, align_log2: 12, contiguous: 0 })
         .map_err(|e| step_err("bo_alloc", e))?;
-    let mut mapped_iova = None;
-    let mut last_map_err = None;
-    for step in [0x0u64, 0x0100_0000, 0x1000_0000, 0x2000_0000] {
-        let candidate = info.va_start.saturating_add(step);
-        if candidate.saturating_add(4096) > info.va_start.saturating_add(info.va_size) {
-            continue;
-        }
-        match session.bo_map(AbiBoMap {
-            handle: bo,
-            iova: candidate,
-            permissions: 3,
-            writeback: 0,
-            shareability: 2,
-            reserved: 0,
-        }) {
-            Ok(addr) => {
-                mapped_iova = Some(addr);
-                break;
-            }
-            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => last_map_err = Some(e),
-            Err(e) => return Err(step_err(&format!("bo_map({candidate:#x})"), e)),
-        }
+    let mapped = session
+        .bo_map(AbiBoMap { handle: bo, iova, permissions: 3, writeback: 0, shareability: 2, reserved: 0 })
+        .map_err(|e| step_err(&format!("bo_map({iova:#x})"), e))?;
+    if mapped != iova {
+        return Err(io::Error::other("KGSL did not map the requested self-test IOVA"));
     }
-    let ib_iova = mapped_iova.ok_or_else(|| {
-        let e = last_map_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrInUse, "no free test IOVA slot"));
-        step_err(&format!("bo_map(va={:#x}+{:#x})", info.va_start, info.va_size), e)
-    })?;
-
     let ptr = session
         .backend()
         .bos
         .values()
-        .find(|b| b.gpuaddr == Some(ib_iova))
+        .find(|b| b.gpuaddr == Some(iova))
         .and_then(|b| b.mapped_ptr)
-        .ok_or_else(|| io::Error::other("missing CPU mapping for self-test IB"))?;
-    let nop = pm4_pkt7_hdr(PM4_CP_NOP, 0);
-    // SAFETY: Valid 4 KiB RW mapping owned by `session`.
-    unsafe { (ptr as *mut u32).write_volatile(nop) };
+        .ok_or_else(|| io::Error::other("missing CPU mapping for self-test BO"))?;
+    Ok((bo, ptr.cast()))
+}
 
-    let mut m21 = vec![0u8; FLEX_HEADER_BYTES + ENTRY_BYTES];
+/// Check a fenced GPU write from an IB into a second BO and import a dma-buf.
+pub fn selftest_native_adreno() -> io::Result<String> {
+    let (backend, default_q) = RealKgslBackend::open().map_err(|e| step_err("open", e))?;
+    let info = backend.device_info();
+    if info.va_size < 8192 {
+        return Err(io::Error::other("probed SVM aperture cannot hold two 4 KiB buffers"));
+    }
+    let mut session = NativeAdrenoSession::new(backend, default_q);
+    let ib_iova = info.va_start;
+    let dst_iova = info.va_start + info.va_size - 4096;
+    let (bo, ib) = selftest_bo(&mut session, ib_iova)?;
+    let (dst_bo, dst) = selftest_bo(&mut session, dst_iova)?;
+
+    const EXPECTED: u32 = 0x1357_2468;
+    let words = [
+        pm4_pkt7_hdr(PM4_CP_NOP, 0),
+        pm4_pkt7_hdr(PM4_CP_MEM_WRITE, 3),
+        dst_iova as u32,
+        (dst_iova >> 32) as u32,
+        EXPECTED,
+    ];
+    // SAFETY: Both are live private 4 KiB KGSL mappings and the IB fits in its BO.
+    unsafe {
+        dst.write_volatile(0);
+        for (i, word) in words.into_iter().enumerate() {
+            ib.add(i).write_volatile(word);
+        }
+    }
+
+    let mut m21 = [0u8; FLEX_HEADER_BYTES + 2 * ENTRY_BYTES];
     m21[0..4].copy_from_slice(&1u32.to_le_bytes());
+    m21[4..8].copy_from_slice(&1u32.to_le_bytes());
     m21[8..12].copy_from_slice(&(MANIFEST_FLAG_HAS_MANIFEST | MANIFEST_FLAG_COMPLETE).to_le_bytes());
     m21[48..56].copy_from_slice(&bo.to_le_bytes());
     m21[56..64].copy_from_slice(&ib_iova.to_le_bytes());
-    m21[64..72].copy_from_slice(&4u64.to_le_bytes());
+    m21[64..72].copy_from_slice(&((words.len() * 4) as u64).to_le_bytes());
+    m21[72..80].copy_from_slice(&dst_bo.to_le_bytes());
+    m21[84..88].copy_from_slice(&(1u32 | (1 << 31)).to_le_bytes());
     let fence = session.submit_method_21(&m21).map_err(|e| step_err("submit_method_21", e))?;
     let retired =
         session.wait_fence(AbiWaitFence { fence, timeout_ns: 2_000_000_000 }).map_err(|e| step_err("wait_fence", e))?;
     if !retired {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "CP_NOP fence wait timed out"));
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "CP_MEM_WRITE fence wait timed out"));
+    }
+    // SAFETY: The destination is still mapped and the GPU has retired the write.
+    let readback = unsafe { dst.read_volatile() };
+    if readback != EXPECTED {
+        return Err(io::Error::other(format!("CP_MEM_WRITE readback {readback:#x}, expected {EXPECTED:#x}")));
     }
 
     let dmabuf = alloc_system_dmabuf(4096).map_err(|e| step_err("alloc_system_dmabuf", e))?;
@@ -575,10 +585,11 @@ pub fn selftest_native_adreno() -> io::Result<String> {
     drop(dmabuf);
     let faults = session.backend().status().faults;
     session.bo_free(imp_bo).map_err(|e| step_err("bo_free(import)", e))?;
+    session.bo_free(dst_bo).map_err(|e| step_err("bo_free(destination)", e))?;
     session.bo_free(bo).map_err(|e| step_err("bo_free(ib)", e))?;
     Ok(format!(
-        "NativeAdreno selftest OK: chip_id={:#x} va={:#x}+{:#x} ib_fence={} retired={} dmabuf_gpuaddr={:#x} faults={}",
-        info.chip_id, info.va_start, info.va_size, fence, retired, imp_gpuaddr, faults
+        "NativeAdreno selftest OK: chip_id={:#x} va={:#x}+{:#x} ib_fence={} retired={} readback={:#x} dmabuf_gpuaddr={:#x} faults={}",
+        info.chip_id, info.va_start, info.va_size, fence, retired, readback, imp_gpuaddr, faults
     ))
 }
 
