@@ -391,6 +391,9 @@ pub fn main(config: &Config) -> i32 {
             super::scanout_link::set_fb_width_from_pitch(true);
             logi!("ikernel: scanout: {}: framebuffers as wide as their pitch", h.0.name);
         }
+        if h.0.env.contains(&"ONEIOS_PROACTIVE_RECLAIM=1") {
+            super::s24_reclaim::start();
+        }
     }
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
@@ -531,6 +534,7 @@ pub fn main(config: &Config) -> i32 {
         link.stop();
     }
     display::close();
+    super::s24_reclaim::stop();
     code
 }
 

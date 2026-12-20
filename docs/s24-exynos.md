@@ -46,10 +46,45 @@ Each in its own commit:
    framebuffer is now 1088 wide with the 4352 pitch, and the plane's source rectangle (the panel's 1080 from the
    modeset) leaves the padding off the panel: a clean picture since 2026-12-20 06:27.
 
+## Memory
+
+On 8 GB the switch's zero-swap default for engine=ikernel (`takeover-swappiness`, `swappiness=0`) leaves nothing
+between iOS and iKernel's jetsam. Measured 2026-12-20 06:19-06:26: available memory 5.3 GB at the start, under
+1 GB after three minutes (iOS processes 2.4 GB anonymous, `ikernel-gpuhost` growing from 263 to 888 MB, the rest
+GPU and kernel memory), then 371 jetsam kills in five minutes (poster and widget extensions that chronod
+relaunched), two runningboardd mass kills of about a hundred processes each (SpringBoard too), host CPU 90-97 %
+(mostly system time), 1-10 frames a second and stalls up to 22 s, the case at 47 C, and the zram 97 % free.
+
+`ONEIOS_PROACTIVE_RECLAIM=1` (`runtime/xnuhost/src/ikernel_host/s24_reclaim.rs`) raises `vm.swappiness` to 200
+for the session and, below 18 % available until 22 %, writes 128 MiB (256 below 14 %) to the root cgroup's
+`memory.reclaim` every 1.5 s, never with 1 GiB of swap or less free. It writes the swappiness it found back when
+xnuhost ends; the return restores One UI's either way. With it (sessions of 13:18, 13:48 and 14:32): no jetsam
+shedding (25 widget kills in 30 minutes), 20-33 % available, zram holding 2.5 GB in 660 MB, host CPU 15-45 %, the
+case at 38-46 C. This goes against the zero-swap default on purpose, for this row only; it is the owner's call
+whether a RAM-based rule should replace it.
+
+## Measured (iKernel, 24B156, runtime 0.1.104, 120 Hz @3x)
+
+| Session | Frames | Stalls | Host CPU | Case |
+|---|---|---|---|---|
+| 14:32-14:41 | 119.9 fps from minute 2 to 4 (max 29 ms), 20-70 fps while apps opened | up to 10-12 s in the first 90 s | 15-29 % | 33-38 C |
+| 13:48-14:19 (120 Hz, @2x) | 45-78 fps in use, the screen off after minute 18 | up to 13 s in the first 2 minutes | 13-56 % | 34-46 C |
+
+## Not working, not tested
+
+- **Camera.** The camera helper lists the phone's 7 cameras through the Android HAL with system_server stopped
+  ([F] 13:18), but `cameracaptured`'s compute pipeline `H13FastPostDemosaicProc::postDemosaicProcStage_dotFix` is
+  refused by the GPU host (`status 1`). No preview or still verified.
+- **Start-up stalls** of several seconds in the first one to two minutes.
+- **Hosted XNU** with Xclipse 3D, the S24+, the S24 FE: not run with this tree.
+
 ## Running it
 
-Make the 27.3 (`24C69`) image in the OneOS app (27.2.1 `24B156` also runs), choose iKernel ("Try iKernel"), then Switch. The row needs no
-setting; `engine=ikernel` is the app's choice (`config/xnuhost.conf`).
+Make the 27.3 (`24C69`) image in the OneOS app (27.2.1 `24B156` also runs), choose iKernel ("Try iKernel"), then
+Switch. The row needs no setting; `engine=ikernel` is the app's choice (`config/xnuhost.conf`). Proof lines in
+`xnuhost.log`: `display: Exynos: CRTC 184 and its planes off before the modeset`, `ikernel: scanout: imported buffer
+... (1088x2340 stride 4352 ...)`, `ikernel: reclaim: vm.swappiness 0 -> 200 for the session`, and the
+`gpu-host: the scanout: N frames to the panel` lines.
 
 ## Benchmarks (2026-12-21, iOS 27.3 24C69, runtime 0.1.111, on battery)
 

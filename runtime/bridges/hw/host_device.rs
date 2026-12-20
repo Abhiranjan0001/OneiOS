@@ -878,8 +878,8 @@ static TABLE: [HostDevice; 23] = [
     // the hosted path stays gpu=2d as the other Exynos rows. Run with engine=ikernel (iOS 27.3 24C69 and 27.2.1
     // 24B156): the panel is card1 (exynos-drm, DSI-1, 1080x2340 up to 120 Hz) and card0 is the sgpu node, which
     // treble discovery tells apart. env: no core_ctl on Exynos (ONEIOS_CPU_FAST_FIRST=1), and exynos-drm reads a
-    // linear framebuffer at width x 4 bytes a row whatever its pitch (ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1).
-    // docs/s24-exynos.md.
+    // linear framebuffer at width x 4 bytes a row whatever its pitch (ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1), and 8 GB
+    // of RAM (ONEIOS_PROACTIVE_RECLAIM=1): docs/s24-exynos.md.
     HostDevice {
         name: "galaxy-s24-exynos",
         label: "Galaxy S24 Exynos (SM-S921B, s5e9945)",
@@ -894,7 +894,7 @@ static TABLE: [HostDevice; 23] = [
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
         ],
-        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1", "ONEIOS_PROACTIVE_RECLAIM=1"],
         takeover: false,
     },
 ];

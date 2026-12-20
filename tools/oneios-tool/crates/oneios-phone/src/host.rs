@@ -566,7 +566,7 @@ pub const TABLE: &[HostDevice] = &[
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
         ],
-        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1", "ONEIOS_PROACTIVE_RECLAIM=1"],
         takeover: false,
     },
 ];
