@@ -117,6 +117,8 @@ pub const MESA_PATCHES: &[&str] = &[
     "turnip-darwin-fast-queue.patch",
 ];
 
+pub const CLIENT_ONLY_TARGET: &str = "iPad17,3 24C69";
+
 /// `ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt]`: what build.sh's `stage` changes in the staged copy ROOT. With `rt`, the
 /// plug-in script links the bridge on metal2vulkan-rt (userland/metal/rt/build.sh ios builds it into the place the script
 /// reads) instead of building the old one.
@@ -234,6 +236,17 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
     // The plug-in's shared cache addresses: upstream's are the iPad17,3 24A446 cache's.
     let plugin = root.join("drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm");
     let text = std::fs::read_to_string(&plugin).with_context(|| plugin.display().to_string())?;
+    if hooks.get("scope").and_then(|v| v.as_str()) == Some("application-client") {
+        if hooks.get("target").and_then(|v| v.as_str()) != Some(CLIENT_ONLY_TARGET)
+            || hooks.get("anchor").is_some()
+            || hooks.get("replace").is_some()
+        {
+            bail!("the application-client Metal manifest names an unexpected target or includes compositor hooks");
+        }
+        std::fs::write(&plugin, application_client_plugin(&text)?)?;
+        println!("metal: staged the iPadOS 27.3 application client without fixed-address compositor hooks");
+        return Ok(());
+    }
     // the bool debug options' numbers first: they follow the upstream address, which the list below then replaces
     let (mut text, said) = hook_options(&text, &hooks)?;
     for line in said {
@@ -300,6 +313,75 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
     );
     std::fs::write(&plugin, text)?;
     Ok(())
+}
+
+/// Keep the upstream application's client path and shared setup. The driver
+/// serves the compositor through Reims on this firmware.
+fn application_client_plugin(text: &str) -> Result<String> {
+    fn index(text: &str, part: &str) -> Result<usize> {
+        if text.matches(part).count() != 1 {
+            bail!("NativeAdrenoMetalPlugin.mm: expected one application-client anchor {part:?}");
+        }
+        Ok(text.find(part).unwrap())
+    }
+    let settings = index(text, "static std::string gCacheDirectory;")?;
+    let boot_arg = index(text, "static bool bootArgSet(const char *key)")?;
+    let display = index(text, "static unsigned patchFramebufferBranch(")?;
+    let client = index(text, "static unsigned gClientPort;")?;
+    let open =
+        index(text, "        if (strcmp(getprogname(), \"backboardd\") != 0) return device = clientDevice(port);")?;
+    let end = index(text, "}  // namespace publish")?;
+    if !(settings < boot_arg && boot_arg < display && display < client && client < open && open < end) {
+        bail!("NativeAdrenoMetalPlugin.mm: unexpected application-client anchor order");
+    }
+    let entry = r#"        if (strcmp(getprogname(), "backboardd") == 0) return nil;
+        device = clientDevice(port);
+        if (device) {
+            if (Gpu *gpu = makeGpu(port)) {
+                gpu->mark(0x6803);
+                delete gpu;
+            }
+        }
+        return device;
+    }
+}
+"#;
+    let output = [&text[..settings], &text[boot_arg..display], &text[client..open], entry, &text[end..]]
+        .concat()
+        .replace("#include \"CacheExport.h\"\n", "")
+        .replace("#include \"PrimeShaders.h\"\n", "");
+    // This also fails staging if the pinned source added a fixed cache
+    // address elsewhere in the app-only translation unit.
+    let fixed = regex::Regex::new(r"\b0x1[0-9a-fA-F]{8}\b").expect("the pattern");
+    if output.lines().any(|line| fixed.is_match(line.split("//").next().unwrap_or(""))) {
+        bail!("fixed shared-cache address remains in the application-client Metal plug-in");
+    }
+    Ok(output)
+}
+
+#[test]
+fn application_metal_keeps_client_and_rejects_fixed_cache_addresses() {
+    let source = r#"#include "CacheExport.h"
+static std::string gCacheDirectory;
+static bool bootArgSet(const char *key) { return *key; }
+static unsigned patchFramebufferBranch() { return read(0x184461928); }
+static unsigned gClientPort;
+static id clientDevice(unsigned port) { return openClient(port); }
+static id deviceForPort(unsigned port) {
+        if (strcmp(getprogname(), "backboardd") != 0) return device = clientDevice(port);
+        return openCompositor(0x1846dce88);
+    }
+}
+}  // namespace publish
+"#;
+    let output = application_client_plugin(source).unwrap();
+    assert!(output.contains("openClient(port)"));
+    assert!(output.contains("mark(0x6803)"));
+    assert!(!output.contains("CacheExport.h"));
+    assert!(!output.contains("openCompositor"));
+    assert!(!output.contains("patchFramebufferBranch"));
+    assert!(application_client_plugin(&source.replace("openClient(port)", "openClient(0x1846dce88)")).is_err());
+    assert!(application_client_plugin(&source.replace("static unsigned gClientPort;", "")).is_err());
 }
 
 /// The hooks file's QuartzCore bool debug options (`"options"`: `base`, the upstream address of `_ca_debug_options`,

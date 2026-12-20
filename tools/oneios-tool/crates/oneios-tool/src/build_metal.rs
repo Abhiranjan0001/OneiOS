@@ -283,6 +283,17 @@ impl<'a> MetalBuild<'a> {
 
         let plugin = self.staged.join("drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm");
         for (include, description) in PLUGIN_INCLUDES {
+            if self.target == metal::CLIENT_ONLY_TARGET
+                && matches!(
+                    *include,
+                    "drivers/brightness/BacklightMode.inc"
+                        | "userland/metal/DisplayWide.inc"
+                        | "userland/metal/ScreenRecord.inc"
+                        | "userland/metal/SnapshotFormat.inc"
+                )
+            {
+                continue;
+            }
             append_file(&self.root.join(include), &plugin)?;
             say(&format!("staged {include}: {description}"));
         }

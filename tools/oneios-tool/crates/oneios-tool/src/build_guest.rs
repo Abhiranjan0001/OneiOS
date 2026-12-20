@@ -33,6 +33,8 @@ enum Build {
     A446,
     #[value(name = "24B156")]
     B156,
+    #[value(name = "24C69")]
+    C69,
     #[value(name = "24B91034", alias = "duo")]
     B91034,
 }
@@ -42,6 +44,7 @@ impl Build {
         match self {
             Self::A446 => "24A446",
             Self::B156 => "24B156",
+            Self::C69 => "24C69",
             Self::B91034 => "24B91034",
         }
     }
@@ -49,6 +52,7 @@ impl Build {
     fn device(self) -> &'static str {
         match self {
             Self::B91034 => "iPhone19,4",
+            Self::C69 => "iPad17,3",
             Self::A446 | Self::B156 => "iPhone18,2",
         }
     }
@@ -244,6 +248,11 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     };
     let build = settings.build;
     let device = settings.device;
+    if matches!(build, Build::C69)
+        && (!matches!(device, Device::IPad173) || !matches!(&action, Action::Metal(_)) || settings.no_metal_rt)
+    {
+        return Err("24C69 is available for iPad17,3 with the client Metal runtime only".into());
+    }
     let (runtime, legacy) = if settings.no_metal_rt { ("624bab3", true) } else { ("rt", false) };
     let out = settings.out.clone().unwrap_or_else(|| {
         root.join("out").join(oneios_common::guest_kit_dir(
