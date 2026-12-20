@@ -2522,6 +2522,14 @@ if [ "$P_MODEL:$ENGINE:$I_BUILD" = "SM-X710:ikernel:24A446" ] || [ "$P_MODEL:$EN
     set -- tab-s9-services -root "$STAGE/ikernel-root" -guest "$services"
     if [ "$MODE" = --check ]; then set -- "$@" -check; fi
     "$STAGE/runtime/bin/fwprep" "$@" || refuse "Tab S9 guest service setup failed. See the fwprep error above."
+    if [ "$(takeover_conf ikernel-native-adreno)" = 1 ]; then
+        checking "Checking Tab S9 NativeAdreno Metal..."
+        addon="$STAGE/runtime/kernel/$I_BUILD/gpuaddon"
+        [ -f "$addon" ] || refuse "Missing NativeAdrenoMetal add-on for iPad17,3 $I_BUILD. Use a runtime with the matching add-on."
+        set -- tab-s9-metal -root "$STAGE/ikernel-root" -addon "$addon"
+        if [ "$MODE" = --check ]; then set -- "$@" -check; fi
+        "$STAGE/runtime/bin/fwprep" "$@" || refuse "Tab S9 NativeAdreno Metal setup failed. See the fwprep error above."
+    fi
 fi
 
 echo "Preflight passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image iOS $I_VERSION $I_BUILD format $I_FORMAT, busybox $BB, SELinux $(getenforce 2>/dev/null))"

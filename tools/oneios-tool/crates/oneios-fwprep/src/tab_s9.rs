@@ -265,14 +265,112 @@ fn camera(root: &Path, guest: &Path, restore: bool, check: bool) -> Result<()> {
     Ok(())
 }
 
-fn check_identity(root: &Path) -> Result<()> {
+fn tablet_build(root: &Path) -> Result<&'static str> {
     let identity = read_file(checked_file(root, IDENTITY)?)?;
-    let identity = String::from_utf8_lossy(&identity);
-    if !identity.lines().any(|v| v == "machine=iPad17,3")
-        || !identity.lines().any(|v| matches!(v, "os_build=24A446" | "os_build=24C69"))
-    {
-        return Err(errorf!("expected an iPad17,3 24A446 or 24C69 root"));
+    let identity = std::str::from_utf8(&identity).map_err(|e| errorf!("invalid guest identity: {e}"))?;
+    let value = |key| {
+        let mut entries = identity.lines().filter_map(|line| line.strip_prefix(key));
+        let first = entries.next()?;
+        entries.next().is_none().then_some(first)
+    };
+    if value("machine=") == Some("iPad17,3") {
+        match value("os_build=") {
+            Some("24A446") => return Ok("24A446"),
+            Some("24C69") => return Ok("24C69"),
+            _ => {}
+        }
     }
+    Err(errorf!("expected an iPad17,3 24A446 or 24C69 root"))
+}
+
+fn check_identity(root: &Path) -> Result<()> {
+    tablet_build(root).map(|_| ())
+}
+
+const METAL_EXTENSIONS: &str = "System/Library/Extensions";
+const METAL_PUBLISH: &str = "NativeAdrenoMetal.publish";
+const METAL_CLIENTS: &str = "NativeAdrenoMetal.clients";
+const METAL_FILES: [(&str, u32, u64); 5] = [
+    ("NativeAdrenoMetal.bundle/Info.plist", 0o644, 16 << 10),
+    ("NativeAdrenoMetal.bundle/oneios-target", 0o644, 128),
+    ("NativeAdrenoMetal.bundle/NativeAdrenoMetal", 0o755, 32 << 20),
+    ("NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib", 0o644, 32 << 20),
+    (METAL_PUBLISH, 0o644, 2),
+];
+
+pub(crate) fn metal_cmd(args: &[String]) -> Result<()> {
+    let mut flags = FlagSet::new("tab-s9-metal");
+    flags.string("root", "", "prepared iPad17,3 guest root");
+    flags.string("addon", "", "verified runtime GPU add-on for this iPadOS build");
+    flags.bool("check", false, "validate without writing");
+    flags.parse(args)?;
+    let root = flags.get_str("root");
+    let addon = flags.get_str("addon");
+    if root.is_empty() || addon.is_empty() || flags.narg() != 0 {
+        return Err(Error::Usage);
+    }
+    let path = Path::new(&addon);
+    let metadata = fs::symlink_metadata(path).map_err(path_err("stat", path))?;
+    if !metadata.is_file() || metadata.len() > oneios_ios::addon::ADDON_MAX as u64 {
+        return Err(errorf!("invalid GPU add-on file: {}", path.display()));
+    }
+    stage_metal(Path::new(&root), &read_file(path)?, flags.get_bool("check"))
+}
+
+fn stage_metal(root: &Path, blob: &[u8], check: bool) -> Result<()> {
+    let build = tablet_build(root)?;
+    let files = oneios_ios::addon::read_selected(blob, |name, size| {
+        let Some(name) = name.strip_prefix("addons/") else { return Ok(false) };
+        Ok(METAL_FILES.iter().any(|(wanted, _, max)| name == *wanted && (1..=*max).contains(&size)))
+    })
+    .map_err(|e| errorf!("could not read NativeAdrenoMetal add-on: {e}"))?;
+    let get = |name: &str, mode| {
+        let path = format!("addons/{name}");
+        files
+            .iter()
+            .find(|(file, found_mode, _)| file == &path && *found_mode == mode)
+            .map(|(_, _, bytes)| bytes.as_slice())
+            .ok_or_else(|| errorf!("missing or invalid NativeAdrenoMetal entry: {path}"))
+    };
+    let selected = METAL_FILES
+        .iter()
+        .map(|&(name, mode, _)| get(name, mode).map(|bytes| (name, bytes, mode)))
+        .collect::<Result<Vec<_>>>()?;
+    let target = std::str::from_utf8(selected[1].1).ok().map(str::trim_end);
+    if target != Some(format!("iPad17,3 {build}").as_str()) {
+        return Err(errorf!("NativeAdrenoMetal requires an iPad17,3 {build} add-on (found {target:?})"));
+    }
+    let info = unmarshal(selected[0].1)?;
+    if str_field(&info, "CFBundleIdentifier") != "org.blu-sharky.NativeAdrenoMetal"
+        || str_field(&info, "CFBundleExecutable") != "NativeAdrenoMetal"
+        || str_field(&info, "NSPrincipalClass") != "NativeAdrenoMetalDevice"
+        || selected[4].1 != b"1\n"
+    {
+        return Err(errorf!("invalid NativeAdrenoMetal bundle or publish marker"));
+    }
+    for (kind, (_, bytes, _)) in [8u32, 6u32].into_iter().zip(&selected[2..4]) {
+        if bytes.len() < 32
+            || bytes[..8] != [0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1]
+            || bytes[8..11] != [2, 0, 0]
+            || bytes[12..16] != kind.to_le_bytes()
+        {
+            return Err(errorf!("invalid NativeAdrenoMetal arm64e payload"));
+        }
+    }
+
+    // Resolve all fixed destinations before writing. Install the publish marker last.
+    let mut destinations = Vec::new();
+    for &(name, bytes, mode) in &selected[..4] {
+        destinations.push((checked_file(root, &format!("{METAL_EXTENSIONS}/{name}"))?, bytes, mode));
+    }
+    destinations.push((checked_file(root, &format!("{METAL_EXTENSIONS}/{METAL_CLIENTS}"))?, b"Calculator\n", 0o644));
+    destinations.push((checked_file(root, &format!("{METAL_EXTENSIONS}/{METAL_PUBLISH}"))?, selected[4].1, 0o644));
+    if !check {
+        for (path, data, mode) in destinations {
+            install_file(root, &path, data, mode)?;
+        }
+    }
+    println!("Tab S9: NativeAdrenoMetal for iPad17,3 {build} {}", if check { "checked" } else { "staged" });
     Ok(())
 }
 
@@ -368,6 +466,60 @@ mod tests {
             fs::write(path, data).unwrap();
         }
         (root, guest)
+    }
+
+    fn metal_fixture(target: &str) -> Vec<u8> {
+        let macho = |kind| {
+            [0xfeed_facfu32, 0x0100_000c, 0x8000_0002, kind, 0, 0, 0, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let info = dict([
+            ("CFBundleIdentifier", s("org.blu-sharky.NativeAdrenoMetal")),
+            ("CFBundleExecutable", s("NativeAdrenoMetal")),
+            ("NSPrincipalClass", s("NativeAdrenoMetalDevice")),
+        ]);
+        let data = [marshal_binary(&info).unwrap(), target.as_bytes().to_vec(), macho(8), macho(6), b"1\n".to_vec()];
+        let mut files = METAL_FILES
+            .into_iter()
+            .zip(data)
+            .map(|((name, mode, _), bytes)| (format!("addons/{name}"), mode, bytes))
+            .collect::<Vec<_>>();
+        files.push(("addons/NativeAdrenoMetal.bundle/stray".into(), 0o644, vec![1]));
+        oneios_ios::addon::pack(&files).unwrap()
+    }
+
+    #[test]
+    fn native_metal_stages_exact_members_only_and_is_idempotent() {
+        let (root, _) = setup();
+        let addon = metal_fixture("iPad17,3 24A446\n");
+        let extensions = root.join(METAL_EXTENSIONS);
+        stage_metal(root.path(), &addon, true).unwrap();
+        assert!(!extensions.exists());
+        stage_metal(root.path(), &addon, false).unwrap();
+        assert_eq!(fs::read(extensions.join(METAL_CLIENTS)).unwrap(), b"Calculator\n");
+        assert!(!extensions.join("NativeAdrenoMetal.bundle/stray").exists());
+        let binary = extensions.join(METAL_FILES[2].0);
+        let before = fs::metadata(&binary).unwrap();
+        assert_eq!(before.mode() & 0o777, 0o755);
+        stage_metal(root.path(), &addon, false).unwrap();
+        assert_eq!(before.ino(), fs::metadata(binary).unwrap().ino());
+    }
+
+    #[test]
+    fn native_metal_refuses_wrong_build_and_symlink_before_writing() {
+        let (root, _) = setup();
+        let extensions = root.join(METAL_EXTENSIONS);
+        fs::write(root.join(IDENTITY), b"machine=iPad17,3\nos_build=24C69\n").unwrap();
+        assert!(stage_metal(root.path(), &metal_fixture("iPad17,3 24A446\n"), false).is_err());
+        assert!(!extensions.exists());
+        let outside = TempDir::new();
+        fs::create_dir_all(&extensions).unwrap();
+        symlink(outside.path(), extensions.join("NativeAdrenoMetal.bundle")).unwrap();
+        assert!(stage_metal(root.path(), &metal_fixture("iPad17,3 24C69\n"), false).is_err());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        assert!(!extensions.join(METAL_PUBLISH).exists());
     }
 
     #[test]

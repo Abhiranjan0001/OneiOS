@@ -39,7 +39,8 @@ usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
        fwprep registry -root DIR [DEVICETREE]
        fwprep data -root DIR -ikernel PATH [-lockscreen]
        fwprep job -root DIR
-       fwprep tab-s9-services -root DIR -guest DIR [-check]";
+       fwprep tab-s9-services -root DIR -guest DIR [-check]
+       fwprep tab-s9-metal -root DIR -addon PATH [-check]";
 
 /// Dispatch a `fwprep` subcommand (`args` corresponds to `os.Args[1..]`).
 pub fn dispatch(args: &[String]) -> Result<()> {
@@ -57,6 +58,7 @@ pub fn dispatch(args: &[String]) -> Result<()> {
         "decrypt" => image::decrypt_cmd(rest),
         "job" => launchd::job_cmd(rest),
         "tab-s9-services" => tab_s9::services_cmd(rest),
+        "tab-s9-metal" => tab_s9::metal_cmd(rest),
         _ => Err(Error::Usage),
     }
 }
@@ -101,7 +103,18 @@ mod tests {
         assert_eq!(run(&[]), 2);
         assert_eq!(run(&svec(&["unknown"])), 2);
 
-        for cmd in ["install", "ls", "extract", "cache", "registry", "data", "decrypt", "job", "tab-s9-services"] {
+        for cmd in [
+            "install",
+            "ls",
+            "extract",
+            "cache",
+            "registry",
+            "data",
+            "decrypt",
+            "job",
+            "tab-s9-services",
+            "tab-s9-metal",
+        ] {
             assert!(matches!(dispatch(&svec(&[cmd])), Err(Error::Usage)), "expected Error::Usage for bare `{cmd}`");
         }
         assert!(matches!(dispatch(&svec(&["camera"])), Err(Error::Msg(_))));

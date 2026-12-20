@@ -1325,6 +1325,7 @@ dependencies = [
  "lzma-rs",
  "memmap2",
  "oneios-image",
+ "oneios-ios",
  "plist",
  "serde_json",
  "sha2 0.10.9",
