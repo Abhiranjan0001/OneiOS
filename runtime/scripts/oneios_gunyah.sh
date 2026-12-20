@@ -216,6 +216,60 @@ if [ "${1:-}" = "--check-device" ]; then
     exit 0
 fi
 
+check_hugepage_preflight() {
+    # Skip on fake-phone test runs unless explicitly pointed at a test sysfs directory.
+    if [ -n "${ONEIOS_TEST_ROOT:-}" ] && [ -z "${ONEIOS_GUNYAH_HP_PARAM:-}" ]; then
+        return 0
+    fi
+    if [ -z "${ONEIOS_GUNYAH_HP_PARAM:-}" ] && [ "$(id -u)" != 0 ]; then
+        return 0
+    fi
+    case "$(sed -n 's/^[[:space:]]*gunyah-force[[:space:]]*=[[:space:]]*\([a-z0-9]*\).*/\1/p' "${SESSION_CONF}" 2>/dev/null | tail -n 1)" in
+        1|yes|true) return 0 ;;
+    esac
+    hp_param="${ONEIOS_GUNYAH_HP_PARAM:-/sys/module/gh_hugepage_reserve/parameters}"
+    hp_dir="${ONEIOS_GUNYAH_HP_DIR:-${HP_MODULE_DIR}}"
+    if [ ! -d "${hp_param}" ]; then
+        if [ -d "${HP_MODULE_SRC}" ] && [ ! -x "${hp_dir}/load.sh" ]; then
+            if [ "${ONEIOS_CHECK_QUICK:-0}" != "1" ]; then
+                HP_MODULE_DIR="${hp_dir}" install_hp_module >/dev/null 2>&1 || true
+                if [ -d "${hp_dir}" ]; then
+                    cat > "${hp_dir}/settings.prop" <<'HPROP'
+pool_want=512
+pool_want_with_cma=2048
+cma_reservoir_floor_mb=1536
+cma_movable_lever=hook
+system_reserve_mb=768
+boot_acquire=3
+boot_acquire_runs=3
+boot_acquire_wait=25
+HPROP
+                    chmod 644 "${hp_dir}/settings.prop" 2>/dev/null || true
+                    sync
+                fi
+                echo "Gunyah needs 2 MiB hugepages reserved at early boot. Installed gh-hugepage-reserve at ${hp_dir}; reboot your phone once, then switch to Gunyah again (or set gunyah-force=1 to try without rebooting)." >&2
+            else
+                echo "Gunyah needs the gh-hugepage-reserve KernelSU boot module. Tap Switch to install it, then reboot your phone once." >&2
+            fi
+            return 1
+        fi
+        echo "Gunyah needs 2 MiB hugepages reserved at early boot: gh-hugepage-reserve is staged at ${hp_dir} but not loaded yet. Reboot your phone once, then switch to Gunyah again (or set gunyah-force=1 to try without rebooting)." >&2
+        return 1
+    fi
+    hp_a1="$(cat "${hp_param}/pool_avail" 2>/dev/null || echo 0)"
+    hp_a2="$(cat "${hp_param}/pool_avail_cma_able" 2>/dev/null || echo 0)"
+    hp_cma="$(cat "${hp_param}/pool_cma" 2>/dev/null || echo 0)"
+    hp_cur="${hp_a1}"
+    [ "${hp_a2}" -gt "${hp_cur}" ] 2>/dev/null && hp_cur="${hp_a2}"
+    hp_total=$(( hp_cur + hp_cma ))
+    if [ "${hp_total}" -lt 144 ] 2>/dev/null; then
+        hp_mib=$(( hp_total * 2 ))
+        echo "Only ${hp_mib} MiB of 2 MiB hugepages are reserved (avail=${hp_cur}, cma=${hp_cma}; need >= 288 MiB so Gunyah stays within Stage-2 limits). Perform a full reboot once so KernelSU loads gh-hugepage-reserve at early boot, then switch to Gunyah again (or set gunyah-force=1 to try anyway)." >&2
+        return 1
+    fi
+    return 0
+}
+
 check_stage() {
     check_device || return $?
     GKI="$(gunyah_gki)" ||
@@ -239,6 +293,7 @@ check_stage() {
         echo "Gunyah data disk is invalid: $STAGE/data.img. Restore a verified backup before switching." >&2
         return 1
     fi
+    check_hugepage_preflight || return $?
 }
 
 if [ "${1:-}" = "--check-stage" ]; then
@@ -950,7 +1005,7 @@ if [ "${SWITCH_MODE}" = "full" ]; then
 
     # Disarm Samsung software watchdog immediately (same mechanism as OneOS switcher)
     SOFTDOG_V=0
-    if printf V > /dev/watchdog 2>/dev/null; then
+    if { printf V > /dev/watchdog; } 2>/dev/null; then
         echo "    Softdog: /dev/watchdog closed with V"
         SOFTDOG_V=1
     fi
@@ -1050,8 +1105,8 @@ if [ "${SWITCH_MODE}" = "full" ]; then
             [ "$(getprop init.svc.zygote)" = "running" ] && setprop ctl.stop zygote 2>/dev/null
             [ -n "${ORIG_ZYGOTE_SEC}" ] && [ "$(getprop init.svc.zygote_secondary)" = "running" ] && setprop ctl.stop zygote_secondary 2>/dev/null
             [ "$(getprop init.svc.surfaceflinger)" = "running" ] && setprop ctl.stop surfaceflinger 2>/dev/null
-            printf V > /dev/watchdog 2>/dev/null || true
-            [ -c /dev/softdog ] && printf V > /dev/softdog 2>/dev/null || true
+            { printf V > /dev/watchdog; } 2>/dev/null || true
+            [ -c /dev/softdog ] && { printf V > /dev/softdog; } 2>/dev/null || true
             n=$((n + 1))
             if [ $((n % 2)) -eq 0 ]; then
                 for s in bootanim bootchecker bootchecker-bootc dumpstate dumpstatez bugreport bugreportd bugreportm; do

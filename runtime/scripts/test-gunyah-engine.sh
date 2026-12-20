@@ -229,4 +229,43 @@ check_mem 704 1024 6818 9216 0 0 2048
 check_mem 2048 1024 6818 9216 0 0 3040
 check_mem 2048 1024 6818 9216 6500 0 3424
 
+# Gunyah early-boot hugepage preflight (regression for #433: refuse BEFORE stopping One UI).
+HP_FAKE_PARAM="$FIXTURE/hp-param"
+HP_FAKE_DIR="$FIXTURE/hp-mod"
+HP_FAKE_SRC="$R/lib/gunyah/ksu/gh-hugepage-reserve"
+mkdir -p "$HP_FAKE_SRC"
+printf '#!/system/bin/sh\nexit 0\n' > "$HP_FAKE_SRC/load.sh"
+chmod 755 "$HP_FAKE_SRC/load.sh"
+check_hp() { # <quick> <want_rc> <want_substr>
+    RC=0
+    OUTPUT=$(PATH="$FIXTURE/bin:$PATH" ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_RUNTIME="$R" ONEIOS_GUNYAH_STAGE="$G" \
+        ONEIOS_GUNYAH_CONF="$CONF" ONEIOS_GUNYAH_HP_PARAM="$HP_FAKE_PARAM" ONEIOS_GUNYAH_HP_DIR="$HP_FAKE_DIR" \
+        ONEIOS_CHECK_QUICK="$1" "$TEST_SH" "$R/scripts/oneios_gunyah.sh" --check-stage 2>&1) || RC=$?
+    [ "$RC" -eq "$2" ] || fail "hugepage preflight(quick=$1) exited $RC, want $2"
+    [ -z "$3" ] || contains "$3"
+}
+rm -f "$CONF"
+# 1) Unloaded + not installed, quick status check: read-only refusal, does not write hp-mod.
+check_hp 1 1 'Tap Switch to install it, then reboot'
+[ ! -d "$HP_FAKE_DIR" ] || fail 'quick status check must not mutate hp-mod'
+# 2) Unloaded + not installed, real Switch preflight: auto-installs hp-mod and asks for 1 reboot.
+check_hp 0 1 'Installed gh-hugepage-reserve'
+[ -x "$HP_FAKE_DIR/load.sh" ] || fail 'switch preflight did not install gh-hugepage-reserve'
+[ -f "$HP_FAKE_DIR/settings.prop" ] || fail 'switch preflight did not write settings.prop'
+# 3) Loaded late with only 66 pages (repro of #433): refuses BEFORE stopping One UI.
+mkdir -p "$HP_FAKE_PARAM"
+echo 66 > "$HP_FAKE_PARAM/pool_avail"
+echo 66 > "$HP_FAKE_PARAM/pool_avail_cma_able"
+echo 0  > "$HP_FAKE_PARAM/pool_cma"
+check_hp 0 1 'Only 132 MiB of 2 MiB hugepages are reserved'
+# 4) gunyah-force=1 overrides the preflight refusal.
+echo 'gunyah-force=1' > "$CONF"
+check_hp 0 0 ''
+rm -f "$CONF"
+# 5) Early-boot pool (512 avail + 1536 cma = 4096 MiB): passes preflight cleanly.
+echo 512  > "$HP_FAKE_PARAM/pool_avail"
+echo 512  > "$HP_FAKE_PARAM/pool_avail_cma_able"
+echo 1536 > "$HP_FAKE_PARAM/pool_cma"
+check_hp 0 0 ''
+
 echo 'gunyah engine test: pass (probes the phone, needs /dev/gunyah, the Gunyah runtime files and the images, S25 tested, others warned, no xnuhost takeover checks)'
