@@ -34,6 +34,10 @@ Each in its own commit:
    geometry (format 0x1)" and nothing reached the panel (2026-12-20 04:25, "KMS 1 queued, 0 committed" in 316 s).
    A refused buffer is now asked again as a CPU-readable linear one, which gralloc lays out plainly:
    "direct gralloc window ready ... stride 4352 modifier 0" (1080 wide, 64-pixel-aligned rows).
+3. **A clean CRTC before the modeset** (`runtime/xnuhost/src/display.rs`, gated on the row and engine=ikernel): with
+   the composer stopped, its CRTC and planes stay on; the session of 04:42 committed 60 frames a second to a panel
+   that stayed black until the power key cycled it. The CRTC and every plane on it are now turned off first
+   (`reset_crtc_for_modeset`, the S26 Ultra's E2BIG recovery), then the modeset turns it on.
 
 ## Running it
 
