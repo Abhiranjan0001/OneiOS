@@ -239,3 +239,8 @@ It submits a Method 21 IB that writes to the second buffer and reads back
 `/dev/dma_heap/system` dma-buf. This passed on SM-X710 with a 192 GiB
 GPU virtual address range. The test consumes two small buffers plus the
 import and checks GPU execution independently of guest Metal and scanout.
+
+The standalone `--native-adreno-socket PATH` listener accepts peers with
+the same Linux UID. It opens a separate KGSL session for each connection,
+serves peers in order, and destroys the context and buffers on disconnect.
+The guest Metal client still needs to be wired to this socket.

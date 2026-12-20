@@ -799,6 +799,10 @@ impl KgslBackend for RealKgslBackend {
 
 impl Drop for RealKgslBackend {
     fn drop(&mut self) {
+        for ctx_id in std::mem::take(&mut self.contexts) {
+            let mut destroy = KgslDrawctxtDestroy { drawctxt_id: ctx_id };
+            let _ = kgsl_ioctl(&self.fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &mut destroy);
+        }
         let bo_ids: Vec<KgslBo> = std::mem::take(&mut self.bos).into_values().collect();
         for bo in bo_ids {
             if let Some(ptr) = bo.mapped_ptr {
@@ -812,10 +816,6 @@ impl Drop for RealKgslBackend {
                 let mut free = KgslGpumemFreeId { id: bo.id, pad: 0 };
                 let _ = kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUMEM_FREE_ID, &mut free);
             }
-        }
-        for ctx_id in std::mem::take(&mut self.contexts) {
-            let mut destroy = KgslDrawctxtDestroy { drawctxt_id: ctx_id };
-            let _ = kgsl_ioctl(&self.fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &mut destroy);
         }
     }
 }

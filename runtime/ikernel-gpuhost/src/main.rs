@@ -511,6 +511,17 @@ fn print_usage() {
     );
 }
 
+fn native_adreno_peer_allowed(fd: c_int) -> bool {
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: Both output pointers are valid, and SO_PEERCRED returns kernel-provided credentials.
+    unsafe {
+        libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) == 0
+            && len as usize == size_of::<libc::ucred>()
+            && cred.uid == libc::geteuid()
+    }
+}
+
 fn bind_listener(path: &str) -> Result<c_int, i32> {
     let bytes = path.as_bytes();
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
@@ -584,15 +595,6 @@ fn main() {
                 Ok(fd) => fd,
                 Err(code) => std::process::exit(code),
             };
-            let (backend, default_q) = match gpuhost::native_adreno_kgsl::RealKgslBackend::open() {
-                Ok(v) => v,
-                Err(err) => {
-                    say(&format!("native-adreno KGSL open failed: {err}"));
-                    unsafe { libc::close(listener) };
-                    std::process::exit(1);
-                }
-            };
-            let mut session = gpuhost::native_adreno_backend::NativeAdrenoSession::new(backend, default_q);
             say(&format!("native-adreno listening on {path}"));
             let mut next_client: u64 = 1;
             loop {
@@ -605,6 +607,22 @@ fn main() {
                     say(&format!("native-adreno accept failed: {}", std::io::Error::last_os_error()));
                     break;
                 }
+                if !native_adreno_peer_allowed(peer) {
+                    // SAFETY: This accepted socket is owned by the listener loop.
+                    unsafe { libc::close(peer) };
+                    continue;
+                }
+                let (backend, default_q) = match gpuhost::native_adreno_kgsl::RealKgslBackend::open() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        say(&format!("native-adreno KGSL open failed: {err}"));
+                        // SAFETY: This accepted socket is owned by the listener loop.
+                        unsafe { libc::close(peer) };
+                        continue;
+                    }
+                };
+                // An EOF drops this peer's context and buffers before the next connection opens.
+                let mut session = gpuhost::native_adreno_backend::NativeAdrenoSession::new(backend, default_q);
                 let id = next_client;
                 next_client += 1;
                 let key = id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
