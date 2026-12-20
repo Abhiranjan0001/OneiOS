@@ -1802,12 +1802,15 @@ impl UiClamp {
                         }
                     }
                 }
-                Err(e @ (libc::EPERM | libc::E2BIG | libc::EOPNOTSUPP)) => {
+                // A pre-uclamp sched_attr is only 48 bytes. On the Mi A3
+                // the kernel rejects a nonzero util_min with E2BIG. There
+                // is no point rescanning thousands of tasks every burst.
+                Err(err @ (libc::EPERM | libc::E2BIG | libc::EOPNOTSUPP | libc::ENOSYS)) => {
                     st.disabled = true;
                     self.last_scan_ns.store(u64::MAX, Ordering::Relaxed);
                     logi!(
-                        "ikernel: ui uclamp: refused (errno {}: unsupported or no CAP_SYS_NICE): off for this session",
-                        e
+                        "ikernel: ui uclamp: kernel refused utilization clamps (errno {}), keeping CFS nice priorities and GPU floor",
+                        err
                     );
                     return ControlFlow::Break(());
                 }
@@ -2645,6 +2648,18 @@ mod tests {
         assert_eq!(cache.procs[1].0, 8);
         assert_eq!(ui_uclamp_for_thread(SCHED_OTHER, 4, "MercuryPosterEx", "poster"), Some(APP_UCLAMP));
         assert_eq!(ui_uclamp_for_thread(SCHED_OTHER, 8, "MercuryPosterEx", "poster"), None);
+    }
+
+    #[test]
+    fn no_repeated_ui_walk_when_legacy_kernel_rejects_utilization_fields() {
+        let (ui, _, sets) = mock_ui(vec![t(100, SCHED_OTHER, -8, 0), t(101, SCHED_OTHER, -4, 0)], Some(libc::E2BIG));
+        ui.set(true, 1);
+        let attempts = sets.lock().unwrap().len();
+        assert!(ui.set(true, 2 * UI_REFRESH_NS).is_none());
+        assert_eq!(sets.lock().unwrap().len(), attempts);
+        let (transient, _, _) = mock_ui(vec![t(100, SCHED_OTHER, -8, 0)], Some(libc::ESRCH));
+        transient.set(true, 1);
+        assert!(transient.set(true, 2 * UI_REFRESH_NS).is_some());
     }
 
     #[test]
