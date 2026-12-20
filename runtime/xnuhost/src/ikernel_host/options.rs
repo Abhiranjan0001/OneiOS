@@ -294,6 +294,10 @@ pub struct Settings {
     pub swap_pacing: bool,
     /// ikernel-home-grid=1|0 (1): consumed by V54 guest preparation before takeover.
     pub home_grid: bool,
+    /// Preserve native island traits unless the profile selects a conventional notch.
+    pub dynamic_island: bool,
+    /// Use iDroid's uncompressed system-memory mode on the Mi A3 GSI.
+    pub turnip_uncompressed: bool,
     /// ikernel-refresh-source=kms|legacy (kms): refresh cadence source in `ikernel-gpuhost` (`legacy` sets `IKERNEL_REFRESH_LEGACY=1`)
     pub refresh_source: RefreshSource,
     /// ikernel-gpu-deadline-submit=1|0 (1): deadline-paced GPU submission in `ikernel-gpuhost` (`0` sets `IKERNEL_GPU_DEADLINE_SUBMIT=0`)
@@ -336,6 +340,8 @@ const KEYS: &[&str] = &[
     "ikernel-features",
     "ikernel-swap-pacing",
     "ikernel-home-grid",
+    "ikernel-dynamic-island",
+    "ikernel-turnip-uncompressed",
     "ikernel-refresh-source",
     "ikernel-gpu-deadline-submit",
     "ikernel-scanout-ubwc",
@@ -370,6 +376,8 @@ impl Default for Settings {
             features: String::new(),
             swap_pacing: true,
             home_grid: true,
+            dynamic_island: true,
+            turnip_uncompressed: true,
             refresh_source: RefreshSource::Kms,
             gpu_deadline_submit: true,
             scanout_ubwc: true,
@@ -476,6 +484,8 @@ impl Settings {
             }
             "ikernel-swap-pacing" => self.swap_pacing = parse_bool(value)?,
             "ikernel-home-grid" => self.home_grid = parse_bool(value)?,
+            "ikernel-dynamic-island" => self.dynamic_island = parse_bool(value)?,
+            "ikernel-turnip-uncompressed" => self.turnip_uncompressed = parse_bool(value)?,
             "ikernel-refresh-source" => {
                 self.refresh_source = match value {
                     "kms" => RefreshSource::Kms,
@@ -547,6 +557,8 @@ impl Settings {
                 "ikernel-features" => self.features.clone_from(&lower.features),
                 "ikernel-swap-pacing" => self.swap_pacing = lower.swap_pacing,
                 "ikernel-home-grid" => self.home_grid = lower.home_grid,
+                "ikernel-dynamic-island" => self.dynamic_island = lower.dynamic_island,
+                "ikernel-turnip-uncompressed" => self.turnip_uncompressed = lower.turnip_uncompressed,
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
                 "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = lower.gpu_deadline_submit,
                 "ikernel-hdr" => self.hdr = lower.hdr,
@@ -740,14 +752,30 @@ pub struct Panel {
 /// ikernel's command line (the C reference's options, which the Rust port keeps): no RAM size, no CPU set, no GPU
 /// level; the guest's processes take what they use.
 pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
-    argv_for_guest(s, panel, s.ppi, GuestOs::Ios, 0)
+    argv_for_guest_display(s, panel, s.ppi, GuestOs::Ios, 0, "", 3)
+}
+
+pub fn argv_for_display(s: &Settings, panel: Panel, profile: &str, scale: u32) -> Vec<String> {
+    argv_for_guest_display(s, panel, s.ppi, GuestOs::Ios, 0, profile, scale)
 }
 
 /// Guest-OS-aware `ikernel` command line: preserves the exact iOS invocation for [`GuestOs::Ios`], and for
 /// [`GuestOs::MacOs`] passes `--panel WxH@PPI`, `--touch-rotate DEG` (when non-zero), macOS `--guest-env` rendering
 /// flags, and omits iOS-only sockets (`torch`, `gnss`, `baseband`, `carplay`, `avc`) and jailbreak switches.
 pub fn argv_for_guest(s: &Settings, panel: Panel, ppi: u32, guest_os: GuestOs, touch_rotate: u32) -> Vec<String> {
-    argv_for_guest_with_engine(s, panel, ppi, guest_os, touch_rotate, GpuEngine::Reims)
+    argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, "", 3, GpuEngine::Reims)
+}
+
+pub fn argv_for_guest_display(
+    s: &Settings,
+    panel: Panel,
+    ppi: u32,
+    guest_os: GuestOs,
+    touch_rotate: u32,
+    profile: &str,
+    scale: u32,
+) -> Vec<String> {
+    argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, profile, scale, GpuEngine::Reims)
 }
 
 /// Guest-OS- and GPU-engine-aware `ikernel` command line:
@@ -759,6 +787,20 @@ pub fn argv_for_guest_with_engine(
     ppi: u32,
     guest_os: GuestOs,
     touch_rotate: u32,
+    gpu_engine: GpuEngine,
+) -> Vec<String> {
+    argv_for_guest_display_with_engine(s, panel, ppi, guest_os, touch_rotate, "", 3, gpu_engine)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn argv_for_guest_display_with_engine(
+    s: &Settings,
+    panel: Panel,
+    ppi: u32,
+    guest_os: GuestOs,
+    touch_rotate: u32,
+    profile: &str,
+    scale: u32,
     gpu_engine: GpuEngine,
 ) -> Vec<String> {
     let mut a = vec![
@@ -841,6 +883,12 @@ pub fn argv_for_guest_with_engine(
     if !s.log.is_empty() {
         a.push("--log".into());
         a.push(s.log.clone());
+    }
+    // --panel sets physical pixels and PPI only. For the Mi A3's native
+    // iDroid layout also pass the backing scale used by /chosen and UIKit.
+    if guest_os == GuestOs::Ios && profile == "xiaomi-mi-a3" && (panel.width, panel.height, scale) == (720, 1560, 2) {
+        a.push("--phone-display".into());
+        a.push(format!("{}x{}@{scale}", panel.width, panel.height));
     }
     a.push(s.program.clone());
     a
