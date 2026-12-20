@@ -1,5 +1,20 @@
 # Releases
 
+## v0.1.105
+
+**Hosted XNU (`xnuhost`) switched to `UniXNU/NativeMetal` (`metal2vulkan-rt` disabled for `xnuhost`) and full iOS 27.3 (`24C69`) hosted runtime support.** Update both the OneiOS runtime (`0.1.105`) and the OneOS APK (`0.5.210`, versionCode `339`). **Host-tested and cross-built/audited only; not yet booted on a phone.**
+
+### Hosted XNU Metal (`UniXNU/NativeMetal`, [#428](https://github.com/akshaynexus/OneiOS/pull/428))
+
+- **Default `xnuhost` Metal runtime switched to `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`); `metal2vulkan-rt` disabled for `xnuhost` ([1cf270fb](https://github.com/akshaynexus/OneiOS/commit/1cf270fb), [#428](https://github.com/akshaynexus/OneiOS/pull/428)).** Hosted XNU (`24B156`, `24A446`, and `24C69`) now ships `NativeAdrenoMetal.bundle` built directly from pinned `UniXNU/NativeMetal` (`24d15979`) + static Mesa `NIR -> IR3` compiler archives (`mesa-unixnu` `85fda3b3`), emitting Adreno 740/750 PM4 over `xnuhost`'s `AGXDeviceUserClient` (`0x4149`) -> `drm2kgsl` -> `/dev/kgsl-3d0` with zero `metal2vulkan`, Turnip/Vulkan (`libvulkan_freedreno.dylib`), or `libLLVM` runtime linkage. `iKernel` continues to use `reims-graphics` + `ikernel-gpuhost`. `--metal-rt` remains available as an explicit build-time fallback.
+- **Clean sidecar upgrades from `metal2vulkan-rt` to `UniXNU/NativeMetal`.** `oneios-tool image addon-merge --replace` (`oneios-ios` `addon::replace`) now drops stale members of any replaced `addons/<Name>.bundle/` (such as leftover `libvulkan_freedreno.dylib`), and `build_package.rs` refuses mixing `UniXNU/NativeMetal` and `metal2vulkan-rt` bundles across builds in one runtime archive.
+
+### Hosted XNU iOS 27.3 (`24C69`) support
+
+- **Hosted `24C69` XNU kernel (`kernel/24C69/xnu.macho`) pinned and packaged.** Added `0134-ios273-launch-constraint-data.patch` (iOS 27.3 AMFI launch-constraint accessors under `#if XNU_HOSTED`), enabled `oneios-tool build kernel --profile 24C69`, and published/pinned [`kernel-xnu-12377.121.6-ios-27.3-24C69-ded473287616`](https://github.com/akshaynexus/OneiOS/releases/tag/kernel-xnu-12377.121.6-ios-27.3-24C69-ded473287616) (prelink audit against `24C69` kernelcache: 2712 paired, 666 good stubs, 0 failures) alongside `24B156` and `24A446` in `kernel/release-kernel.txt`.
+- **Hosted `24C69` boot add-on, guest plug-in, prelink KB, and `@3x` UI scale fixups.** Packaged `kernel/24C69/gpuaddon` (with `UniXNU/NativeMetal` + compat dylibs), `lib/guest/24C69/NativeAdrenoMetal.bundle`, and `lib/kb/24C69/` in the runtime archive so existing `24C69` images boot with `xnuhost` and can update kernels on-device; added verified `24C69` `-[CADisplayMode preferredScale]` offsets (`3fd8e94`, `3fd8ea8`) to `xnuhost` `SCALE_FIXUPS_3X`.
+- **OneOS APK (`0.5.210`, [782ecb62](https://github.com/akshaynexus/OneOS/commit/782ecb62)).** `OneiosImageChoice` now recognizes `24C69` (`IOS_27_3`, `ios-27.3-iPhone18-2.toml`) for staged 27.3 image metadata and on-device kernel updates while preserving existing 24B156 + iKernel 27.3 upgrade flows.
+
 ## v0.1.104
 
 **Gunyah early-boot hugepage preflight ([#433](https://github.com/akshaynexus/OneiOS/issues/433)) and AirDrop Wonder 1.6 schedule fix ([#415](https://github.com/akshaynexus/OneiOS/issues/415)).** Update the OneiOS runtime to `0.1.104` (OneOS APK remains `0.5.209`). Host-tested and cross-built only; not yet booted on a phone by the maintainers (report #433 confirmed `v0.1.102` iKernel booted in 8.3 s and ran 28 minutes with 0 crashes on Galaxy S26 Ultra).

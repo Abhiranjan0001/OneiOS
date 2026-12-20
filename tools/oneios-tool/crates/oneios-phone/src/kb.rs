@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_BUILD: &str = "24A446";
 
 /// Every Apple build whose prelink pairing files are packed into `lib/kb/<BUILD>/` of the OneiOS runtime package.
-pub const BUILDS: &[&str] = &["24A446", "24B156"];
+pub const BUILDS: &[&str] = &["24A446", "24B156", "24C69"];
 
 /// The folder of `build` in the fork, relative to the fork's checkout.
 pub fn folder(build: &str) -> String {
@@ -248,7 +248,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let cleanup = oneios_common::job::temp(&root);
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-        for (build, version) in [("24A446", "27.0.1"), ("24B156", "27.2.1")] {
+        for (build, version) in [("24A446", "27.0.1"), ("24B156", "27.2.1"), ("24C69", "27.3")] {
             for name in [
                 format!("kernel/unixnu/profiles/os/ios-{version}-{build}/profile.toml"),
                 format!("kernel/prelink/reviewed-{build}-v54.json"),

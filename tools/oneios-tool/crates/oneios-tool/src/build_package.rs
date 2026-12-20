@@ -779,7 +779,16 @@ fn guests(root: &Path, stage: &Path, have_kernel: bool) -> Result<bool> {
             return fail(format!("METAL_MORE_DIRS: a second bundle for build {build} ({})", dir.display()));
         }
         let default_record = metal.as_ref().unwrap().join("NativeAdrenoMetal.build.json");
-        for name in METAL_SOURCES {
+        let default_is_nativemetal = metal_record_is_nativemetal(&default_record);
+        if metal_record_is_nativemetal(&record) != default_is_nativemetal {
+            return fail(format!(
+                "{} uses a different Metal runtime than {} (do not mix UniXNU/NativeMetal and metal2vulkan-rt in one package)",
+                dir.display(),
+                metal.as_ref().unwrap().display()
+            ));
+        }
+        let sources = if default_is_nativemetal { NATIVEMETAL_SOURCES } else { METAL_SOURCES };
+        for name in sources {
             if source_pin(&record, name, "none")? != source_pin(&default_record, name, "none")? {
                 return fail(format!("{} is built from another {name} than {} (lib/guest/NOTICE lists the default's sources): build both from one checkout", dir.display(), metal.as_ref().unwrap().display()));
             }

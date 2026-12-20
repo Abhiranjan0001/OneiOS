@@ -633,8 +633,10 @@ How the 24B156 files were made, and how to make them for a next build:
 ## Another build: iOS 27.3 (24C69), 2026-12-19
 
 24C69's kernelcache (`out/kernel-inputs/24C69/kernelcache.macho`, xnu-13432.62.1) has the same 301 fileset entries.
-Its records were made from 24B156's with the steps above. They are for the Gunyah guest's native kernel
-(`oneios-tool build gunyah kernel-seed`); no session kernel is packaged for 24C69.
+Its records were made from 24B156's with the steps above. They are used by both the Gunyah guest's native kernel
+(`oneios-tool build gunyah kernel-seed`) and the hosted session kernel (`oneios-tool build kernel --profile 24C69`,
+`kernel-xnu-12377.121.6-ios-27.3-24C69-ded473287616` with hosted patch `0134-ios273-launch-constraint-data.patch`:
+2712 paired, 86 functions on the stub, 9 data unpaired, 666 good stubs, 0 audit failures; host-audited, not yet phone-booted).
 
 - **Ported** (`prelink port`, 213,618 functions paired by shape): `pairs` (2712), `stubs` (98), `reviewed` (653),
   `lead/reviewed-lead` (308) and `user/reviewed-user` (4). Three records had no safe place and are left out: one pair

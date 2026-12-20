@@ -3217,3 +3217,21 @@ end of the last `oneios-disable-jobs-add=` list until the line fits (docs/booter
 **Tested:** `git apply --check` against xnu-12377.121.6's `boot.h` and `pe_bootargs.c`, which no earlier patch in
 the UniXNU or hosted series touches; host tests (`runtime/host-tests.sh`: loader layouts at 608, 1024 and 4096,
 `config::tests::old_kernel_line`; `kernel/tests/host.sh`). **Not built into a kernel yet, not booted.**
+
+## 0134-ios273-launch-constraint-data.patch (iOS 27.3 / 24C69 AMFI launch constraint data, 2026-12-20)
+
+Ported from `kernel/native-vm/gunyah/oneios/oneos-gunyah-launch-constraint-data.patch` under `#if XNU_HOSTED`.
+
+**Why.** iOS 27.3 (`24C69`) AMFI's `mac_proc_check_launch_constraints` hook imports three new launch-constraint
+accessors (`launch_constraint_data_is_exec`, `launch_constraint_data_caller_is_platform`,
+`launch_constraint_data_caller_is_launchd`). Without them, the hosted `24C69` kernel collection cannot bind AMFI.
+
+**What it changes.** Under `#if XNU_HOSTED`, extends `struct launch_constraint_data` (keeping `launch_type` at offset 0
+for 24A446/24B156 compatibility), sets `IMGPF2_CALLER_PLATFORM` / `IMGPF2_CALLER_LAUNCHD` in `posix_spawn` and `execve`
+(`kern_exec.c`), fills `is_exec` / `caller_is_platform` / `caller_is_launchd` in `mac_proc_check_launch_constraints`
+(`security/mac_process.c`), and exports the three accessors (`bsd/kern/kern_cs.c`, `bsd/sys/codesign.h`).
+
+**Tested:** compiled into `xnu-12377.121.6-ios-27.3-24C69-ded473287616` (`oneios-tool build kernel --profile 24C69`),
+prelinked and audited against `out/kernel-inputs/24C69/kernelcache.macho` (2712 paired, 666 good stubs, 0 audit
+failures), plus `kernel/tests/host.sh` (39/39) and `.github/scripts/check-invariants.sh`. **Host-tested and audited
+only; not yet phone-booted.**

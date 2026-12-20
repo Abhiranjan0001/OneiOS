@@ -3707,6 +3707,8 @@ pub fn view_boot_args(args: &mut String, size: usize, view: u64, window: u64) ->
 /// - 24A446: the function at 0x40b1758 (0x1844b1758), entry 11 of QuartzCore's -[CADisplayMode] method list.
 /// - 24B156 (27.2.1): at 0x3f9d6f4 (0x18439d6f4), entry 11 of the same list (its 31 selectors are 24A446's), found by
 ///   the function's own bytes (one match in .01) and checked by its selector name; the original bytes are the same.
+/// - 24C69 (27.3): at 0x3fd8e44 (0x1843d8e44), verified in out/ios273-cache/dyld_shared_cache_arm64e.01; identical
+///   original instructions at 0x3fd8e94 and 0x3fd8ea8.
 pub const SCALE_FIXUPS_3X: &[(&str, &[&str])] = &[
     (
         "24A446",
@@ -3720,6 +3722,13 @@ pub const SCALE_FIXUPS_3X: &[(&str, &[&str])] = &[
         &[
             "dyld_shared_cache_arm64e.01,3f9d744,49008052,69008052", // mov w9, #2 -> mov w9, #3
             "dyld_shared_cache_arm64e.01,3f9d758,280080520895889a,680080521f2003d5", // mov w8, #1; cinc x8, x8, hi -> mov w8, #3; nop
+        ],
+    ),
+    (
+        "24C69",
+        &[
+            "dyld_shared_cache_arm64e.01,3fd8e94,49008052,69008052", // mov w9, #2 -> mov w9, #3
+            "dyld_shared_cache_arm64e.01,3fd8ea8,280080520895889a,680080521f2003d5", // mov w8, #1; cinc x8, x8, hi -> mov w8, #3; nop
         ],
     ),
 ];

@@ -1296,6 +1296,19 @@ fn display_mode() {
     one(&mut c.text_fixups);
     scale_fixups(Some("24B156"), 2, &mut c.text_fixups);
     assert_eq!(c.text_fixups.len_bytes(), 17);
+    // 27.3 (24C69): the same two changes at that build's offsets, the same original and new bytes
+    scale_fixups(Some("24C69"), 3, &mut c.text_fixups);
+    let f = c.text_fixups.entries();
+    assert_eq!(
+        f[1..],
+        [
+            "dyld_shared_cache_arm64e.01,3fd8e94,49008052,69008052",
+            "dyld_shared_cache_arm64e.01,3fd8ea8,280080520895889a,680080521f2003d5"
+        ]
+    );
+    one(&mut c.text_fixups);
+    scale_fixups(Some("24C69"), 2, &mut c.text_fixups);
+    assert_eq!(c.text_fixups.len_bytes(), 17);
     // every build's entries: two, in .01, each a change of whole instructions that keeps the length
     for (build, fixups) in SCALE_FIXUPS_3X {
         assert_eq!(fixups.len(), 2, "{build}");

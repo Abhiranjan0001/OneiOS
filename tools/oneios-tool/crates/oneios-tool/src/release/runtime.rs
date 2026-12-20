@@ -9,9 +9,9 @@ use std::{
 };
 
 const REPO: &str = "akshaynexus/OneiOS";
-const PROFILES: [&str; 2] = ["24B156", "24A446"];
-/// Builds that only the Gunyah guest kit carries: a native kernel and this GPU boot add-on, no session kernel.
-const GUNYAH_ONLY: [&str; 1] = ["24C69"];
+const PROFILES: [&str; 3] = ["24B156", "24A446", "24C69"];
+/// Builds that only the Gunyah guest kit carries (currently empty: 24C69 ships a hosted session kernel and add-on too).
+const GUNYAH_ONLY: [&str; 0] = [];
 const GUEST_TOOLS: &[&str] = &[
     "scripts/ios",
     "scripts/lib/oneios-tool.sh",
