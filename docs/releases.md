@@ -1,5 +1,20 @@
 # Releases
 
+## v0.1.108
+
+**Fixes iOS 27.3 (`24C69`) on-device image builds ([#442](https://github.com/akshaynexus/OneiOS/issues/442), [#445](https://github.com/akshaynexus/OneiOS/issues/445), [#446](https://github.com/akshaynexus/OneiOS/issues/446), [#448](https://github.com/akshaynexus/OneiOS/issues/448), [#450](https://github.com/akshaynexus/OneiOS/issues/450)) and `24C69` iKernel root preparation, and includes Galaxy Z Fold5 ([#444](https://github.com/akshaynexus/OneiOS/issues/444)) camera/torch, mic, Bluetooth Skywalk, PCC, pacing, and profile fixes.** Update both the OneOS APK (`0.5.214`, versionCode `343`) and the OneiOS runtime (`0.1.108`). **Host-tested and cross-built only; not yet booted on a phone.**
+
+### iOS 27.3 (`24C69`) Image Build & iKernel Preparation
+
+- **Root tweaks accept iOS 27.3 (`24C69`) without `--any-version` ([afce2fbb](https://github.com/akshaynexus/OneiOS/commit/afce2fbb), [#443](https://github.com/akshaynexus/OneiOS/pull/443)).** Added `"24C69" = "27.3"` to `userland/config/device-iphone18,2.toml` `[builds]`, enabled `24C69` for `--camera-most-compatible`, and recorded `24C69`'s verified QuartzCore `preferredScale` offset (`0x3fd8e44`). Fixes the `make-image` `step tweaks` failure on `v0.1.107` ([#442](https://github.com/akshaynexus/OneiOS/issues/442), [#445](https://github.com/akshaynexus/OneiOS/issues/445), [#446](https://github.com/akshaynexus/OneiOS/issues/446), [#448](https://github.com/akshaynexus/OneiOS/issues/448), [#450](https://github.com/akshaynexus/OneiOS/issues/450)); users whose earlier run stopped at `step tweaks` automatically reuse their decrypted `24C69` images in `make/inputs/`.
+- **Fixed `24C69` `image/manifest.json` schema check in iKernel `prepare-v54` & repair ([ae9fff8a](https://github.com/akshaynexus/OneiOS/commit/ae9fff8a)).** `prepare_v54::staged_volume_pins` now reads top-level `name`/`format`/`build`/`device` from `image/manifest.json` (matching `oneios-image`'s actual manifest format rather than nested `os.{build,device}`), unblocking first-time iKernel root preparation and repair on staged `24C69` images.
+- **Updated `devices.json` / `lib/devices.json` catalog for `24C69` ([ae9fff8a](https://github.com/akshaynexus/OneiOS/commit/ae9fff8a)).** Added iOS 27.3 (`24C69`) to `oneios-tool devices --json` and regenerated the committed `devices.json`.
+
+### Galaxy Z Fold5 & Device Profiles ([215f17f4](https://github.com/akshaynexus/OneiOS/commit/215f17f4), [#447](https://github.com/akshaynexus/OneiOS/pull/447), [OneOS 35760d13](https://github.com/akshaynexus/OneOS/commit/35760d13))
+
+- **Galaxy Z Fold5 (`#444`) hardware & runtime fixes ([#447](https://github.com/akshaynexus/OneiOS/pull/447)).** Added HIDL camera sensor/torch support, microphone link fixes, Bluetooth Skywalk nexus support in `ikernel`, display KMS CTM / PCC and frame pacing improvements, and host profile updates.
+- **Registered Fold5/6/7, Flip5/6/7, and S23+/S23U profile IDs in OneOS ([OneOS 35760d13](https://github.com/akshaynexus/OneOS/commit/35760d13), [OneOS#36](https://github.com/akshaynexus/OneOS/pull/36)).** Ensures those models resolve their built-in OneOS profile IDs cleanly.
+
 ## v0.1.107
 
 **iKernel is now the recommended default runtime engine on supported iOS 27 phones, and Gunyah is clearly marked very experimental / not recommended and opt-in only.** Update the OneOS APK (`0.5.213`, versionCode `342`) and OneiOS runtime (`0.1.107`). **Host-tested and cross-built only; not yet booted on a phone.**
