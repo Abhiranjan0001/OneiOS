@@ -219,6 +219,22 @@ fn has_commit(store: &Path, commit: &str) -> bool {
             .is_ok_and(|s| s.success())
 }
 
+/// The pauses between the tries of a fetch. GitHub at times asks a shared CI machine for a login for a public repository.
+const FETCH_WAITS: [std::time::Duration; 3] =
+    [std::time::Duration::from_secs(5), std::time::Duration::from_secs(20), std::time::Duration::from_secs(60)];
+
+/// Run `step` until it works, at most once more than there are `waits`; the last error is the answer.
+fn tries<T>(waits: &[std::time::Duration], mut step: impl FnMut() -> Result<T>) -> Result<T> {
+    for wait in waits {
+        match step() {
+            Ok(value) => return Ok(value),
+            Err(why) => job::step(&format!("{why}; trying again in {} s", wait.as_secs())),
+        }
+        std::thread::sleep(*wait);
+    }
+    step()
+}
+
 /// Find the pinned object locally or shallow-fetch that one commit from [`IDROID_URL`].
 fn fetch_revision(root: &Path, cache: &Path, commit: &str) -> Result<PathBuf> {
     if let Some(store) = object_stores(root, cache).into_iter().find(|store| has_commit(store, commit)) {
@@ -235,12 +251,18 @@ fn fetch_revision(root: &Path, cache: &Path, commit: &str) -> Result<PathBuf> {
             |_| {},
         )?;
     }
-    logged(
-        Command::new("git").arg("-C").arg(&store).args(["fetch", "-q", "--depth", "1", IDROID_URL, commit]),
-        &cache.join("logs/idroid-fetch.log"),
-        "git fetch (iDroid)",
-        |_| {},
-    )?;
+    tries(&FETCH_WAITS, || {
+        logged(
+            Command::new("git")
+                .arg("-C")
+                .arg(&store)
+                .args(["fetch", "-q", "--depth", "1", IDROID_URL, commit])
+                .env("GIT_TERMINAL_PROMPT", "0"),
+            &cache.join("logs/idroid-fetch.log"),
+            "git fetch (iDroid)",
+            |_| {},
+        )
+    })?;
     if !has_commit(&store, commit) {
         return Err(format!("{} has no {commit} after the fetch", store.display()));
     }
@@ -1232,6 +1254,26 @@ pub(crate) fn write_test_guest(guest: &Path, raw: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fetch_is_tried_again_and_gives_the_last_error() {
+        let waits = [std::time::Duration::ZERO; 2];
+        let run = |good: u32| {
+            let mut n = 0;
+            let got = tries(&waits, || {
+                n += 1;
+                if n >= good {
+                    Ok(n)
+                } else {
+                    Err(format!("try {n}"))
+                }
+            });
+            (got, n)
+        };
+        assert_eq!(run(1), (Ok(1), 1));
+        assert_eq!(run(3), (Ok(3), 3));
+        assert_eq!(run(9), (Err("try 3".to_string()), 3));
+    }
 
     #[test]
     fn plans() {
