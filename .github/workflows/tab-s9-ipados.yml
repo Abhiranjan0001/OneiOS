@@ -215,7 +215,7 @@ jobs:
     timeout-minutes: 75
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: '0.99.21-tabs9ikernel'
+      VERSION: '0.99.22-tabs9ikernel'
       ONEIOS_TAB_S9_GPU: '1'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
@@ -326,6 +326,7 @@ jobs:
           test -x "$d/bin/prepare-tab-s9-ikernel"
           cmp "$d/kernel/gpuaddon" "$d/kernel/24A446/gpuaddon"
           test -x "$d/bin/ikernel-gpuhost"
+          grep -aFq "CP_MEM_WRITE fence wait timed out" "$d/bin/ikernel-gpuhost"
           # LLVM can inline fixed-length `option == "--check-native-adreno-submit"` compares out of .rodata;
           # check the branch's format string instead.
           grep -aFq "Method 21 framing valid" "$d/bin/ikernel-gpuhost"
