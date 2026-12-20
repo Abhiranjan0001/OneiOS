@@ -1,5 +1,18 @@
 # Releases
 
+## v0.1.104
+
+**Gunyah early-boot hugepage preflight ([#433](https://github.com/akshaynexus/OneiOS/issues/433)) and AirDrop Wonder 1.6 schedule fix ([#415](https://github.com/akshaynexus/OneiOS/issues/415)).** Update the OneiOS runtime to `0.1.104` (OneOS APK remains `0.5.209`). Host-tested and cross-built only; not yet booted on a phone by the maintainers (report #433 confirmed `v0.1.102` iKernel booted in 8.3 s and ran 28 minutes with 0 crashes on Galaxy S26 Ultra).
+
+### Gunyah
+
+- **Check and stage `gh-hugepage-reserve` BEFORE stopping One UI ([#433](https://github.com/akshaynexus/OneiOS/issues/433), [#431](https://github.com/akshaynexus/OneiOS/issues/431)).** `oneios_gunyah.sh --check-stage` now checks `/sys/module/gh_hugepage_reserve/parameters` (`pool_avail + pool_cma >= 144` pages = 288 MiB) while One UI is still running. On Switch, if `/data/adb/modules/gh-hugepage-reserve` is missing, preflight installs it right away and asks you to reboot once so KernelSU reserves 2 MiB hugepages at early boot — avoiding a wasted One UI teardown, soft-reboot, and false crash report. On status polls (`ONEIOS_CHECK_QUICK=1`), it stays read-only. Setting `gunyah-force=1` overrides the preflight guard.
+- **Silence `/dev/watchdog: Device or resource busy` shell stderr noise** in `oneios_gunyah.sh` on GKI 6.12 kernels.
+
+### AirDrop / AWDL
+
+- **Fix `SET_CHANNEL_SCHEDULE_REQ failed (Argument list too long)` (`-E2BIG`) on Wonder 1.6+ radios ([#415](https://github.com/akshaynexus/OneiOS/issues/415), spotted in report 44 on S26 Ultra).** `PhoneWonder::vendor` and `Genl::request` in `runtime/bridges/wifi/wlan.rs` capped vendor payloads at 208 B and netlink requests at 512 B, rejecting the 16-slot AWDL channel schedule (~520 B vendor data / ~596 B netlink message) before it ever reached the Wi-Fi driver. Raised `VENDOR_NL_BUF` to 1088 B and `GENL_REQUEST_MAX` to 2048 B so Wonder 1.6 radios actually receive the full 16-slot schedule.
+
 ## v0.1.103
 
 **Gunyah S25 Ultra OOM, unwanted reboot, and HAL-free audio fixes ([#431](https://github.com/akshaynexus/OneiOS/issues/431)).** Update the OneiOS runtime to `0.1.103` (OneOS APK remains `0.5.209`). Host-tested and cross-built only; not yet booted on a phone by the maintainers.
