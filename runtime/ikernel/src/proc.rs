@@ -1266,7 +1266,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     // SAFETY: fcntl(0, F_GETFD) has no preconditions.
     let fd0_open = unsafe { libc::fcntl(0, libc::F_GETFD) >= 0 };
     ilog!(kLoad, "exec %s: fd0 %s", path_cstr.as_ptr(), if fd0_open { c"open".as_ptr() } else { c"closed".as_ptr() });
-    crate::native_adreno::reset();
+    crate::native_adreno::enter_image(path_cstr);
     iosurface::reset();
     gpu::reset();
     loader::reset_and_map_shared_cache(loader::shared_cache_dir());

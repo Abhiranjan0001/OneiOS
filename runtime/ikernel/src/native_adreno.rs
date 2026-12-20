@@ -7,6 +7,7 @@ use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::gpu::{self, connect_host, exchange_with_fd, gpulink};
@@ -37,8 +38,9 @@ struct Config {
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static CLIENTS: Mutex<Clients> = Mutex::new(Clients { next: 1, clients: BTreeMap::new() });
-static MARKERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static FIRST_SURFACE_WRITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ACTIVE_IMAGE: AtomicBool = AtomicBool::new(false);
+static MARKERS: AtomicU32 = AtomicU32::new(0);
+static FIRST_SURFACE_WRITE: AtomicBool = AtomicBool::new(false);
 pub(crate) const VIRTGPU_ENV: &CStr = c"TU_DARWIN_VIRTGPU=0";
 pub(crate) const LINEAR_ENV: &CStr = c"TU_DEBUG=noubwc,nocb";
 
@@ -58,9 +60,7 @@ pub fn configure(app: &CStr, socket: &CStr) -> bool {
 }
 
 pub fn enabled() -> bool {
-    // SAFETY: exec_image updates this only when entering a new, single-threaded image.
-    let exe = unsafe { crate::global::cbuf(&*crate::g_exe_path.get()) };
-    enabled_for(exe)
+    ACTIVE_IMAGE.load(Ordering::Acquire)
 }
 
 pub fn enabled_for(exe: &CStr) -> bool {
@@ -84,7 +84,7 @@ pub fn record_marker(marker: u16) {
         0x68f2 => 32,
         _ => return,
     };
-    if MARKERS.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+    if MARKERS.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
         logf!("ikernel: NativeAdreno Metal marker %#x", marker as libc::c_uint);
     }
 }
@@ -118,7 +118,7 @@ fn clients() -> MutexGuard<'static, Clients> {
 pub struct ForkGuard(MutexGuard<'static, Clients>);
 
 pub fn before_fork() -> Option<ForkGuard> {
-    CONFIG.get().map(|_| ForkGuard(clients()))
+    enabled().then(|| ForkGuard(clients()))
 }
 
 pub fn after_fork(guard: Option<ForkGuard>, child: bool) {
@@ -131,16 +131,19 @@ pub fn after_fork(guard: Option<ForkGuard>, child: bool) {
     }
 }
 
-pub fn reset() {
-    if CONFIG.get().is_some() {
-        MARKERS.store(0, std::sync::atomic::Ordering::Relaxed);
-        FIRST_SURFACE_WRITE.store(false, std::sync::atomic::Ordering::Relaxed);
+pub fn enter_image(exe: &CStr) {
+    // Only the opted-in image can have acquired connections. Keep the mutex
+    // out of launchd and the compositor's fork and exec paths.
+    if ACTIVE_IMAGE.swap(false, Ordering::AcqRel) {
+        MARKERS.store(0, Ordering::Relaxed);
+        FIRST_SURFACE_WRITE.store(false, Ordering::Relaxed);
         // The exec loader resets the entire guest VM after disconnecting.
         let mut state = clients();
         for (_, c) in core::mem::take(&mut state.clients) {
             c.drain();
         }
     }
+    ACTIVE_IMAGE.store(enabled_for(exe), Ordering::Release);
 }
 
 pub fn open() -> Result<u64, i32> {
