@@ -2279,6 +2279,12 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if fd == log::kLogFd {
                 return Sys::fail(d::EBADF_);
             }
+            if num == B_guarded_close_np && fd >= 0 {
+                let err = crate::bt::skywalk_nexus::check_guarded_close(fd, a[1]);
+                if err != 0 {
+                    return Sys::fail(err);
+                }
+            }
             if fd >= 0 {
                 let err = kevent::fd_closed(fd);
                 if err != 0 {
@@ -3162,6 +3168,13 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         }
         B_proc_info => bsd_proc::proc_info(c, a),
         B_proc_info_extended_id => bsd_proc::proc_info_extended_id(c, a),
+        B___nexus_open => crate::bt::skywalk_nexus::nexus_open(a),
+        B___nexus_register => crate::bt::skywalk_nexus::nexus_register(a),
+        B___nexus_deregister => crate::bt::skywalk_nexus::nexus_deregister(a),
+        B___nexus_create => crate::bt::skywalk_nexus::nexus_create(a),
+        B___nexus_destroy => crate::bt::skywalk_nexus::nexus_destroy(a),
+        B___nexus_get_opt => crate::bt::skywalk_nexus::nexus_get_opt(a),
+        B___nexus_set_opt => crate::bt::skywalk_nexus::nexus_set_opt(a),
         B___channel_open => crate::bt::channel_open(a),
         B___channel_get_info => crate::bt::channel_get_info(a),
         B___channel_sync => crate::bt::channel_sync(a),

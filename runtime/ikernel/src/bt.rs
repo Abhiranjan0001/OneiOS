@@ -42,6 +42,9 @@ use crate::sys::errno;
 use crate::trap::Sys;
 use crate::vm;
 
+#[path = "skywalk_nexus.rs"]
+pub mod skywalk_nexus;
+
 /// Primary POSIX serial H4 device node checked by `bluetoothd`.
 pub const kCuDevice: &CStr = c"/dev/cu.bluetooth";
 /// Alternate UART H4 device node.
@@ -1857,6 +1860,9 @@ static SK_ACTIVE_FDS: AtomicUsize = AtomicUsize::new(0);
 /// Discard the old level notification only after seeing the guest advance head.
 /// SK_LOCK serializes the check and drain with all publishers and channel close.
 pub(crate) fn consumed_rx_notification(fd: c_int) -> bool {
+    if skywalk_nexus::consumed_rx_notification(fd) {
+        return true;
+    }
     if SK_ACTIVE_FDS.load(Ordering::Acquire) == 0 {
         return false;
     }
@@ -2143,6 +2149,9 @@ pub fn channel_open(a: &[u64]) -> Sys {
     }
     if (init.ci_key_len != 0 && init.ci_key == 0) || (init.ci_key_len == 0 && init.ci_key != 0) {
         return Sys::fail(d::EINVAL_);
+    }
+    if let Some(res) = skywalk_nexus::try_channel_open(&mut init, init_ptr) {
+        return res;
     }
     if init.ci_nx_port != NEXUS_PORT_KERNEL_PIPE_CLIENT {
         return Sys::fail(d::EINVAL_);
@@ -2510,6 +2519,9 @@ pub fn channel_open(a: &[u64]) -> Sys {
 
 /// Darwin syscall 511: `int __channel_get_info(int c, struct ch_info *cinfo, const uint32_t cinfolen)`.
 pub fn channel_get_info(a: &[u64]) -> Sys {
+    if let Some(res) = skywalk_nexus::try_channel_get_info(a) {
+        return res;
+    }
     let fd = a[0] as c_int;
     let cinfo_ptr = a[1];
     let cinfolen = a[2] as u32;
@@ -2529,6 +2541,9 @@ pub fn channel_get_info(a: &[u64]) -> Sys {
 
 /// Darwin syscall 512: `int __channel_sync(int c, const int mode, const sync_flags_t flags)`.
 pub fn channel_sync(a: &[u64]) -> Sys {
+    if let Some(res) = skywalk_nexus::try_channel_sync(a) {
+        return res;
+    }
     let fd = a[0] as c_int;
     let mode = a[1] as u32;
     let flags = a[2] as u32;
@@ -2574,6 +2589,9 @@ pub fn channel_sync(a: &[u64]) -> Sys {
 
 /// Darwin syscall 513: `int __channel_get_opt(int c, uint32_t opt, void *optval, uint32_t *optlen)`.
 pub fn channel_get_opt(a: &[u64]) -> Sys {
+    if let Some(res) = skywalk_nexus::try_channel_get_opt(a) {
+        return res;
+    }
     let fd = a[0] as c_int;
     let opt = a[1] as u32;
     let val_ptr = a[2];
@@ -2607,6 +2625,9 @@ pub fn channel_get_opt(a: &[u64]) -> Sys {
 
 /// Darwin syscall 514: `int __channel_set_opt(int c, uint32_t opt, const void *optval, uint32_t optlen)`.
 pub fn channel_set_opt(a: &[u64]) -> Sys {
+    if let Some(res) = skywalk_nexus::try_channel_set_opt(a) {
+        return res;
+    }
     let fd = a[0] as c_int;
     let opt = a[1] as u32;
     let val_ptr = a[2];
@@ -2641,6 +2662,7 @@ pub fn channel_set_opt(a: &[u64]) -> Sys {
 /// Unregisters a tracked serial BT fd, `com.apple.uart.sk.bluetooth` control fd, or Skywalk channel fd on close.
 /// Always stops the proxy and closes `bt.sock` so Android's Bluetooth HAL is released cleanly for One UI.
 pub fn close_fd(fd: c_int) {
+    skywalk_nexus::close_fd(fd);
     if BT_FD_COUNT.load(Ordering::Acquire) != 0 {
         let _hold = Hold::new(&BT_FDS_LOCK);
         // SAFETY: guarded by BT_FDS_LOCK.

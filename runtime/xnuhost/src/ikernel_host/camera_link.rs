@@ -1123,9 +1123,20 @@ impl SharedCamera {
         slot.camera.clone()
     }
 
+    /// Closes and reaps `camera` while serializing against `acquire()` so a concurrent flashlight command cannot
+    /// spawn a competing `oneios-camera` helper before the recycled process exits cleanly.
+    fn recycle(&self, camera: &Arc<Camera>) {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = slot.camera.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, camera));
+        camera.close();
+        if matches {
+            slot.camera = None;
+        }
+    }
+
     fn close(&self) {
-        let camera = self.0.lock().unwrap_or_else(|e| e.into_inner()).camera.take();
-        if let Some(camera) = camera {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(camera) = slot.camera.take() {
             camera.close();
         }
     }
@@ -1403,10 +1414,10 @@ fn wait_stop_ack(
     !camera.is_gone() && !camera.is_running() && notify.state_seq.load(Ordering::Acquire) >= target_seq
 }
 
-fn close_helper(helper: &mut Option<HelperSession>) {
+fn close_helper(helper: &mut Option<HelperSession>, source: &SharedCamera) {
     if let Some(h) = helper.take() {
         h.camera.listen(None);
-        h.camera.close();
+        source.recycle(&h.camera);
     }
 }
 
@@ -1632,7 +1643,7 @@ fn stream_peer(
 
     if helper.as_ref().is_some_and(|h| h.camera.is_gone()) {
         logi!("ikernel: camera: previous helper exited; respawning");
-        close_helper(helper);
+        close_helper(helper, source);
     }
     if helper.is_none() {
         let Some(camera) = source.acquire() else {
@@ -1642,12 +1653,12 @@ fn stream_peer(
         let cameras = camera.list(8, Duration::from_secs(3));
         if camera.is_gone() {
             loge!("ikernel: camera: helper exited before listing cameras");
-            camera.close();
+            source.recycle(&camera);
             return;
         }
         if cameras.is_empty() {
             loge!("ikernel: camera: helper pid {} listed 0 cameras; recycling helper", camera.pid());
-            camera.close();
+            source.recycle(&camera);
             return;
         }
         *helper = Some(HelperSession { camera, cameras });
@@ -1753,7 +1764,7 @@ fn stream_peer(
         requested_fps.is_some(),
     ) {
         loge!("ikernel: camera: start role {} failed (errno {}); recycling helper", role, e);
-        close_helper(helper);
+        close_helper(helper, source);
         return;
     }
     // As with a live lens switch, queue controls behind Start so they reach
@@ -2315,7 +2326,7 @@ fn stream_peer(
     // HAL/NDK releases the device cleanly before a Back <-> Front switch or return to One UI. If the helper
     // is wedged (timed out on start or stop) or gone, kill and reap it immediately so HAL sessions never leak.
     if recycle_helper || session.camera.is_gone() {
-        close_helper(helper);
+        close_helper(helper, source);
         return;
     }
     let before_stop = notify.state_seq.load(Ordering::Acquire);
@@ -2328,7 +2339,7 @@ fn stream_peer(
     session.camera.listen(None);
     if !stop_ok {
         loge!("ikernel: camera: helper pid {} did not acknowledge stop cleanly; killing and reaping", pid);
-        close_helper(helper);
+        close_helper(helper, source);
     }
 }
 

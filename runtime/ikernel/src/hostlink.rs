@@ -2141,7 +2141,17 @@ mod tests {
         let old_rates = g_shared_rates.load(Ordering::Relaxed);
         init();
         // Clear any picture source installed by another test so serve_client emits only IDPW/IDCX.
-        let saved_scanout = g_scanout_lock.swap(ptr::null_mut(), Ordering::SeqCst);
+        struct ScanoutGuard(*mut (), *mut ());
+        impl Drop for ScanoutGuard {
+            fn drop(&mut self) {
+                g_scanout_lock.store(self.0, Ordering::SeqCst);
+                g_scanout_unlock.store(self.1, Ordering::SeqCst);
+            }
+        }
+        let _scanout_guard = ScanoutGuard(
+            g_scanout_lock.swap(ptr::null_mut(), Ordering::SeqCst),
+            g_scanout_unlock.swap(ptr::null_mut(), Ordering::SeqCst),
+        );
         reset_color_matrix_for_test();
         let warm = [1.0f32, 0.0, 0.0, 0.0, 0.85, 0.0, 0.0, 0.0, 0.65];
         assert!(update_color_matrix(&warm));
@@ -2190,7 +2200,6 @@ mod tests {
         drop(phone);
         server.join().unwrap();
         reset_color_matrix_for_test();
-        g_scanout_lock.store(saved_scanout, Ordering::SeqCst);
         g_shared_rates.store(old_rates, Ordering::Relaxed);
     }
 
@@ -2326,6 +2335,17 @@ mod tests {
 
     #[test]
     fn scan_bgra8_and_rgba16f() {
+        let _hold = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct ScanoutGuard(*mut (), *mut ());
+        impl Drop for ScanoutGuard {
+            fn drop(&mut self) {
+                g_scanout_lock.store(self.0, Ordering::SeqCst);
+                g_scanout_unlock.store(self.1, Ordering::SeqCst);
+            }
+        }
+        let _scanout_guard =
+            ScanoutGuard(g_scanout_lock.load(Ordering::SeqCst), g_scanout_unlock.load(Ordering::SeqCst));
+
         static BGRA_PIXELS: [u8; 8] = [0x10, 0x20, 0x30, 0x40, 0xaa, 0xbb, 0xcc, 0x00];
         fn lock_bgra(p: &mut Picture) -> bool {
             *p = Picture { pixels: BGRA_PIXELS.as_ptr(), width: 2, height: 1, bytes_per_row: 8, rgba16f: false };

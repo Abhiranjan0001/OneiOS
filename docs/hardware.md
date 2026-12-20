@@ -3929,6 +3929,12 @@ back; after it, `recording ended ... iOS cycle N frames` with `read away` small 
 gets no sound while system_server is stopped (takeover), its `mic PCM peak` line says so ([U] the record app-op for
 uid 0, section 6 "Missing, unknown").
 
+**Update (issue #444; host-tested, not booted):** `Bridge::start_devices()` previously called `MicLink::start()` twice
+and stored the second instance over the first; dropping the first instance unlinked the shared `mic-pcm.fifo` and
+`mic-demand.fifo` files right after the second instance created them, causing `audiomxd` to receive `EACCES` (`errno 13`,
+`iOS has no microphone`). `Bridge::start_devices()` now starts `MicLink` once (and stops any prior instance before
+creating a replacement), and `MicLink::stop()` only unlinks the FIFOs when it actually stops a running worker thread.
+
 ### iKernel: VirtualAudio's sources are refused (fix-ikernel-mic-sources, 2026-12-19; host-tested, not booted)
 
 **What VirtualAudio does** (read in 24B156's `VirtualAudio.plugin`): for a recording route it reads the device's
@@ -5159,7 +5165,11 @@ Samsung's `cpufreq_limit` driver (`drivers/cpufreq/cpufreq_limit.c` of the SM865
 one value to `cpufreq_max_limit` and the driver keeps a freq QoS max request per cluster of its own, which a write of
 `scaling_max_freq` cannot lift; `-1` releases it. All cooling devices were at 0, `msm_performance` `cpu_max_freq`
 unlimited and WALT's `sched_fmax_cap` only on cluster 0 (1804800). The fork now releases `cpufreq_limit` first and puts
-it back last (fork 2nd commit; tested against a fake sysfs, not yet on the phone). xnuhost itself writes none of them.
+it back last (fork 2nd commit; tested against a fake sysfs, not yet on the phone). In takeover sessions,
+`oneios_switch.sh --cpu-cap` also releases a positive `cpufreq_max_limit` latch back to `-1` at level 0 when the
+session baseline target is `-1` and no thermal cap or battery safeguard is active (for example when Samsung HYPER-HAL
+latches `cpufreq_max_limit` after camera open; issue #444, host-tested in `runtime/scripts/test-cpu-cap.sh`). The
+55 C battery safeguard and active thermal caps remain untouched. xnuhost itself writes none of them.
 
 ### Missing, unknown
 
@@ -6347,3 +6357,44 @@ On the S24 Ultra, `phone ikernel transitions` uses the sec_touchscreen
 bridge logs the monotonic down timestamp and index when the panel link
 accepts the report. Thermal samples reuse the existing sensor pass.
 See [the benchmark commands](building.md) and [thermal bridge](../runtime/bridges/thermal/README.md).
+
+### Galaxy Z Fold5 (SM-F946B) issue #444 fixes (host-tested, not phone-booted)
+
+Six defects reported from Galaxy Z Fold5 (`SM-F946B`, `q5q`, SM8550, iKernel 24B156, tracker Report #48) were traced
+in the session logs and fixed with host unit tests:
+
+1. **Camera and flashlight (`runtime/bridges/camera/`, `runtime/xnuhost/src/ikernel_host/camera_link.rs`):** added a
+   pure-Rust `/dev/hwbinder` stand-in for `android.frameworks.sensorservice@1.0::ISensorManager/default`
+   (`backend_hal/hidl_sensor.rs`, skipped when a live One UI service responds to `IBase::ping`), added liveness checks
+   before reusing AIDL stand-ins or `ICameraProvider` proxies, added single-retry reconnect on `STATUS_DEAD_OBJECT`
+   (`-32`) in list/open/torch, cleared stale `torch_device_id` on `-32` so torch OFF after sysfs fallback does not fail
+   with `EIO`, preferred writable `/sys/class/camera/flash/rear_flash` in `set_sysfs_torch_at` when present, and
+   serialized `SharedCamera::recycle` against `SharedCamera::acquire`.
+2. **Microphone FIFO deletion race (`runtime/xnuhost/src/ikernel_host/bridge.rs`, `mic_link.rs`):** removed the
+   duplicate `MicLink::start()` call in `Bridge::start_devices()` and guarded `MicLink::stop()` so an already-stopped
+   instance never unlinks a replacement's FIFOs.
+3. **Bluetooth AirPods pairing crash (`runtime/ikernel/src/skywalk_nexus.rs`, `bt.rs`, `bsd.rs`, `darwin.rs`):**
+   implemented Skywalk nexus controller syscalls 503..509 (`__nexus_open`..`__nexus_set_opt`) and `NEXUS_TYPE_USER_PIPE`
+   channels so `bluetoothd`'s `_os_nexus_controller_alloc_provider_instance` no longer faults on a null controller.
+4. **Night Shift and True Tone on Qualcomm SDE (`runtime/xnuhost/src/display/kms/ctm.rs`, `display.rs`):** added
+   Qualcomm SDE DSPP PCC fallback (`SDE_DSPP_PCC_V5`, `SDE_DSPP_PCC_V4`, `SDE_DSPP_PCC_V3`, `struct drm_msm_pcc` S3.15)
+   after upstream DRM `CTM`, with the same synchronous reset (`blob_id = 0`) on `display::close()` before `DROP_MASTER`.
+5. **Animation backlog ramp and `cpufreq_max_limit` latch (`runtime/xnuhost/src/ikernel_host/run.rs`, `options.rs`,
+   `runtime/scripts/oneios_switch.sh`):** enabled `ikernel-swap-pacing=1` for all staged GPU devices (keeping S24 Ultra
+   behavior and `ikernel-swap-pacing=0` rollback intact), and released drifted positive `cpufreq_max_limit` back to `-1`
+   in `--cpu-cap` at level 0 when no thermal cap or 55 C battery safeguard is active.
+6. **Device profile visibility (`runtime/bridges/hw/host_device.rs`, `tools/oneios-tool/crates/oneios-phone/src/host.rs`,
+   `devices.json`, `app/` `Oneios.kt`):** populated `socs` and `platforms` for Fold5, Fold6, Fold7, Flip5, Flip7, S23+,
+   and S23 Ultra (preserving bare SoC fallback precedence) and added the corresponding profile IDs to
+   `OneiosSystem.PROFILE_IDS`.
+
+**Phone proof lines for the next Fold5 boot (not yet booted):**
+- Camera/torch: `hidl sensor: registered ... ISensorManager/default`, no persistent `binder status -32` or `errno 5` on
+  torch OFF, and working front/rear preview plus flashlight before and after camera open.
+- Microphone: single `ikernel: mic: on:` line with no immediate `ikernel: mic: stopped`, and no `audiomxd: pcm REFUSED`.
+- Bluetooth: `bluetoothd` stays alive without crashing at `_os_nexus_controller_alloc_provider_instance` when pairing.
+- Display: `KMS CRTC 181: using SDE_DSPP_PCC_V4` (or `V5`/`V3`) instead of `has no CTM property`, and clean identity
+  reset on return to One UI.
+- Performance: `SwapBegin` reports non-zero `paced` counts without monotonic 20..380 ms frame ramps, and
+  `cpufreq_max_limit` returns to `-1` after camera open while cool.
+- App: Galaxy Z Fold5 (`SM-F946B`, `q5q`, `SM8550`) matches `galaxy-fold5` and shows the iOS page in OneOS.

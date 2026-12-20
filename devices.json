@@ -336,8 +336,12 @@
         "SM-S916"
       ],
       "name": "galaxy-s23-plus",
-      "platforms": [],
-      "socs": [],
+      "platforms": [
+        "kalama"
+      ],
+      "socs": [
+        "SM8550"
+      ],
       "takeover": false,
       "tested": false
     },
@@ -354,8 +358,12 @@
         "SM-S918"
       ],
       "name": "galaxy-s23-ultra",
-      "platforms": [],
-      "socs": [],
+      "platforms": [
+        "kalama"
+      ],
+      "socs": [
+        "SM8550"
+      ],
       "takeover": false,
       "tested": false
     },
@@ -372,14 +380,19 @@
         "SM-F731"
       ],
       "name": "galaxy-flip5",
-      "platforms": [],
-      "socs": [],
+      "platforms": [
+        "kalama"
+      ],
+      "socs": [
+        "SM8550"
+      ],
       "takeover": false,
       "tested": false
     },
     {
       "devices": [
         "b7r",
+        "b7s",
         "b7q"
       ],
       "images": [
@@ -391,8 +404,14 @@
         "SM-F766"
       ],
       "name": "galaxy-flip7",
-      "platforms": [],
-      "socs": [],
+      "platforms": [
+        "s5e9955",
+        "sun"
+      ],
+      "socs": [
+        "s5e9955",
+        "SM8750"
+      ],
       "takeover": false,
       "tested": false
     },
@@ -409,8 +428,12 @@
         "SM-F946"
       ],
       "name": "galaxy-fold5",
-      "platforms": [],
-      "socs": [],
+      "platforms": [
+        "kalama"
+      ],
+      "socs": [
+        "SM8550"
+      ],
       "takeover": false,
       "tested": false
     },
@@ -427,8 +450,12 @@
         "SM-F956"
       ],
       "name": "galaxy-fold6",
-      "platforms": [],
-      "socs": [],
+      "platforms": [
+        "pineapple"
+      ],
+      "socs": [
+        "SM8650"
+      ],
       "takeover": false,
       "tested": false
     },
@@ -445,8 +472,12 @@
         "SM-F966"
       ],
       "name": "galaxy-fold7",
-      "platforms": [],
-      "socs": [],
+      "platforms": [
+        "sun"
+      ],
+      "socs": [
+        "SM8750"
+      ],
       "takeover": false,
       "tested": false
     }

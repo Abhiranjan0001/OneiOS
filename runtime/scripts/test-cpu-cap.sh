@@ -596,3 +596,63 @@ grep -F 'policy0/scaling_max_freq' "$FIXTURE/data/local/tmp/oneios/return.log" >
     fail 'return clocks restore did not log the restored policy0'
 cleanup
 echo 'S26 thermal test: pass (boot ceilings verify and the return restores One UI values)'
+
+# HYPER-HAL cpufreq_max_limit latch (issue #444):
+# 1. At cap level 0 with target -1 in control/base/clocks, a drifted positive cap (1843200) is released back to -1
+#    and logged once.
+add_cpufreq_limit() { # <saved-old> <saved-target> <live-value>
+    mkdir -p "$FIXTURE/sys/devices/system/cpu/cpufreq_limit"
+    printf '/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit %s %s\n' "$1" "$2" >> "$stage/control/base/clocks"
+    printf '%s\n' "$3" > "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
+}
+
+new_fixture 350 300
+add_cpufreq_limit -1 -1 -1
+printf '350 300\n350 300\n' > "$FIXTURE/thermal-next"
+cat >> "$FIXTURE/bin/sleep" <<'LATCH_LIMIT'
+if [ "$s" = 1 ]; then
+    echo 1843200 > "$t/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
+elif [ "$s" = 2 ]; then
+    echo 1843200 > "$t/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
+fi
+LATCH_LIMIT
+run_cap || fail 'cpufreq_max_limit release test failed'
+contains 'cpufreq_max_limit drifted to 1843200 at level 0: released -> -1'
+[ "$(printf '%s\n' "$OUTPUT" | grep -cF 'cpufreq_max_limit drifted')" -eq 1 ] ||
+    fail 'cpufreq_max_limit release should log once per session'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" -1
+equals_file "$stage/control/cpu-cap.level" 0
+cleanup
+echo 'thermal-cap test: pass (drifted cpufreq_max_limit released to -1 at level 0 and logged once)'
+
+# 2. When control/base/clocks target is not -1 (e.g. clocks-top=oneui), cpufreq_max_limit is never released.
+new_fixture 350 300
+add_cpufreq_limit 2400000 2400000 1843200
+: > "$FIXTURE/thermal-next"
+run_cap || fail 'cpufreq_max_limit non--1 target test failed'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 1843200
+cleanup
+echo 'thermal-cap test: pass (cpufreq_max_limit preserved when clocks target is not -1)'
+
+# 3. When battery cap level >= 1 (50 C) or 55 C safeguard is latched, cpufreq_max_limit is NOT released and the
+#    55 C battery safeguard still requests return and holds the 60% cap even after cooling.
+new_fixture 350 500
+add_cpufreq_limit -1 -1 1843200
+: > "$FIXTURE/thermal-next"
+run_cap || fail 'cpufreq_max_limit level 1 guard test failed'
+equals_file "$stage/control/cpu-cap.level" 1
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 1843200
+cleanup
+
+new_fixture 350 550
+add_cpufreq_limit -1 -1 1843200
+printf '350 400\n350 400\n350 400\n350 400\n' > "$FIXTURE/thermal-next"
+run_cap || fail 'cpufreq_max_limit 55 C safeguard test failed'
+contains 'battery level 3: a return to One UI is asked'
+equals_file "$stage/control/cpu-cap.level" 3
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1800000
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 1843200
+grep -F 'battery limit: cell 55.0 C' "$stage/session/return.request" >/dev/null ||
+    fail '55 C safeguard did not request return when cpufreq_max_limit was present'
+cleanup
+echo 'thermal-cap test: pass (cpufreq_max_limit not released during battery cap or 55 C safeguard)'

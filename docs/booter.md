@@ -3330,12 +3330,13 @@ when the environment has no override and `ikernel-scanout-ubwc` is on.
 Setting `ikernel-scanout-ubwc=0` forces linear allocation. Other models
 retain their allocator policy. See [GPU notes](gpu.md) for validation.
 
-On the same S24 Ultra GPU path, `ikernel-swap-pacing=1` (default) lets
+On every phone with a staged GPU driver, `ikernel-swap-pacing=1` (default) lets
 BackBoard wait at SwapBegin for the display worker to take a pending
-unfenced frame. Set `ikernel-swap-pacing=0` to restore unrestricted
-submission. An explicit setting takes precedence over the inherited
-`IKERNEL_SWAP_PACING` value. The [native runtime](native-runtime.md)
-describes the timeout and counters.
+unfenced frame (previously gated to S24 Ultra only; S24 Ultra behavior is
+unchanged; issue #444, host-tested, not phone-booted on Fold5). Set
+`ikernel-swap-pacing=0` to restore unrestricted submission. An explicit setting
+takes precedence over the inherited `IKERNEL_SWAP_PACING` value. The
+[native runtime](native-runtime.md) describes the timeout and counters.
 
 On every phone xnuhost sets `IKERNEL_QUEUE_DISPLAY=1` in the GPU host
 unless inherited, so the window's copy is queued behind the frame's

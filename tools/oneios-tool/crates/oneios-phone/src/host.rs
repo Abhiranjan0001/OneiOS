@@ -398,8 +398,8 @@ pub const TABLE: &[HostDevice] = &[
         label: "Galaxy S23+ (SM-S916, SM8550)",
         models: &["SM-S916"],
         devices: &["dm2q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
         config: &[
             "panel-fallback=1080x2340@120",
             "hw-backend-haptics=treble",
@@ -418,8 +418,8 @@ pub const TABLE: &[HostDevice] = &[
         label: "Galaxy S23 Ultra (SM-S918, SM8550)",
         models: &["SM-S918"],
         devices: &["dm3q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
         config: &[
             "panel-fallback=1440x3088@120",
             "pen=auto",
@@ -439,8 +439,8 @@ pub const TABLE: &[HostDevice] = &[
         label: "Galaxy Z Flip5 (SM-F731, SM8550)",
         models: &["SM-F731"],
         devices: &["b5q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
         config: &[
             "panel-fallback=1080x2640@120",
             "hw-backend-haptics=treble",
@@ -455,9 +455,9 @@ pub const TABLE: &[HostDevice] = &[
         name: "galaxy-flip7",
         label: "Galaxy Z Flip7 (SM-F766)",
         models: &["SM-F766"],
-        devices: &["b7r", "b7q"],
-        socs: &[],
-        platforms: &[],
+        devices: &["b7r", "b7s", "b7q"],
+        socs: &["s5e9955", "SM8750"],
+        platforms: &["s5e9955", "sun"],
         config: &[
             "panel-fallback=1080x2520@120",
             "hw-backend-haptics=treble",
@@ -473,8 +473,8 @@ pub const TABLE: &[HostDevice] = &[
         label: "Galaxy Z Fold5 (SM-F946, SM8550)",
         models: &["SM-F946"],
         devices: &["q5q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
         config: &[
             "ipsw-profile=24B91034",
             "panel-fallback=1812x2176@120",
@@ -496,8 +496,8 @@ pub const TABLE: &[HostDevice] = &[
         label: "Galaxy Z Fold6 (SM-F956, SM8650)",
         models: &["SM-F956"],
         devices: &["q6q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8650"],
+        platforms: &["pineapple"],
         config: &[
             "ipsw-profile=24B91034",
             "panel-fallback=1856x2160@120",
@@ -517,8 +517,8 @@ pub const TABLE: &[HostDevice] = &[
         label: "Galaxy Z Fold7 (SM-F966, SM8750)",
         models: &["SM-F966"],
         devices: &["q7q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8750"],
+        platforms: &["sun"],
         config: &[
             "ipsw-profile=24B91034",
             "panel-fallback=1968x2184@120",
@@ -736,6 +736,15 @@ mod tests {
         assert_eq!(name(&facts("", "dm1q", "", "")), "galaxy-s23");
         assert_eq!(name(&facts("SM-S911U", "", "", "SM8550")), "galaxy-s23");
         assert_eq!(name(&facts("", "", "kalama", "")), "galaxy-s23");
+        // Experimental S23/Flip/Fold rows: populated socs/platforms match cleanly while preserving flagship SoC fallback.
+        assert_eq!(name(&facts("SM-F946B", "", "", "SM8550")), "galaxy-fold5");
+        assert_eq!(name(&facts("SM-F946B", "q5q", "kalama", "SM8550")), "galaxy-fold5");
+        assert_eq!(name(&facts("SM-F766B", "b7s", "s5e9955", "s5e9955")), "galaxy-flip7");
+        assert_eq!(name(&facts("SM-F956B", "q6q", "pineapple", "SM8650")), "galaxy-fold6");
+        assert_eq!(name(&facts("SM-F966B", "q7q", "sun", "SM8750")), "galaxy-fold7");
+        assert_eq!(name(&facts("", "", "", "SM8550")), "galaxy-s23");
+        assert_eq!(name(&facts("", "", "", "SM8650")), "galaxy-s24-ultra");
+        assert_eq!(name(&facts("", "", "", "SM8750")), "galaxy-s25-ultra");
         // Xiaomi Mi A3 (laurel_sprout, SM6125 / trinket): model, codename with empty ro.soc.model, SoC, and platform.
         assert_eq!(name(&facts("Mi A3", "laurel_sprout", "trinket", "SM6125")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "laurel_sprout", "trinket", "")), "xiaomi-mi-a3");
@@ -894,6 +903,30 @@ mod tests {
                 );
             }
             assert_eq!(b.contains("takeover: true"), r.takeover, "{}: takeover", r.name);
+        }
+    }
+
+    #[test]
+    fn every_device_row_has_non_empty_socs_and_platforms() {
+        for r in TABLE {
+            assert!(!r.socs.is_empty(), "{}: socs must not be empty", r.name);
+            assert!(!r.platforms.is_empty(), "{}: platforms must not be empty", r.name);
+        }
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../devices.json");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("devices.json")).expect("valid json");
+        let devices = manifest["devices"].as_array().expect("devices array");
+        assert_eq!(devices.len(), TABLE.len());
+        for dev in devices {
+            let name = dev["name"].as_str().unwrap_or("?");
+            assert!(
+                !dev["socs"].as_array().expect("socs array").is_empty(),
+                "{name}: devices.json socs must not be empty"
+            );
+            assert!(
+                !dev["platforms"].as_array().expect("platforms array").is_empty(),
+                "{name}: devices.json platforms must not be empty"
+            );
         }
     }
 }

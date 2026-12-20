@@ -1510,6 +1510,42 @@ case "$MODE" in
         }
         LEVEL=0 PCT=100 CAP_SOURCE=none BATTERY_LEVEL=0 CASE_LEVEL=0
         CASE= CELL= CASE_LOW=0 CELL_LOW=0 bad="" asked=0 t=0
+        # Samsung's camera HYPER-HAL can latch a positive cpufreq_max_limit (e.g. 1843200) after camera open
+        # and never clear it while system_server is stopped. Only release it back to -1 when clocks_save
+        # explicitly recorded target -1 and no thermal cap or battery safeguard is active.
+        CPUFREQ_MAX_LIMIT_NODE=/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit
+        CPUFREQ_MAX_LIMIT_WATCH=0
+        if [ "$(awk -v n="$CPUFREQ_MAX_LIMIT_NODE" '$1 == n { print $3; exit }' "$CTL/base/clocks" 2>/dev/null)" = -1 ] &&
+            [ -e "$T$CPUFREQ_MAX_LIMIT_NODE" ]; then
+            CPUFREQ_MAX_LIMIT_WATCH=1
+        fi
+        LIMIT_RELEASED=0 LIMIT_ERR=0
+        cap_release_cpufreq_limit() {
+            [ "$CPUFREQ_MAX_LIMIT_WATCH" = 1 ] || return 0
+            [ "$LEVEL" = 0 ] && [ "$PCT" = 100 ] && [ "$BATTERY_LEVEL" = 0 ] && [ "$CASE_LEVEL" = 0 ] &&
+                [ "$asked" = 0 ] && [ -z "$bad" ] || return 0
+            [ "$SOC_ON" = 0 ] || { [ -e "$CTL/cpu-cap.soc-ready" ] && [ "$SOC_LEVEL" = 0 ]; } || return 0
+            cur=""
+            { read -r cur < "$T$CPUFREQ_MAX_LIMIT_NODE"; } 2>/dev/null || return 0
+            case "$cur" in ''|*[!0-9]*) return 0 ;; esac
+            [ "$cur" -gt 0 ] || return 0
+            read -r st < "$CTL/state" 2>/dev/null || st=""
+            case "$st" in starting|running) ;; *) return 1 ;; esac
+            [ ! -e "$CTL/cpu-cap.off" ] || return 1
+            if printf '%s\n' -1 2>/dev/null > "$T$CPUFREQ_MAX_LIMIT_NODE"; then
+                read -r got < "$T$CPUFREQ_MAX_LIMIT_NODE" 2>/dev/null || got="?"
+                LIMIT_ERR=0
+                if [ "$LIMIT_RELEASED" = 0 ]; then
+                    csay "cpufreq_max_limit drifted to $cur at level 0: released -> $got"
+                fi
+                LIMIT_RELEASED=$((LIMIT_RELEASED + 1))
+            elif [ "$LIMIT_ERR" = 0 ]; then
+                read -r got < "$T$CPUFREQ_MAX_LIMIT_NODE" 2>/dev/null || got="?"
+                csay "cpufreq_max_limit drifted to $cur at level 0: not written (left at $got)"
+                LIMIT_ERR=1
+            fi
+            return 0
+        }
         echo 0 > "$CTL/cpu-cap.level"
         csay "watching every $CAP_EVERY s: case $CASE_F (policy=$CASE_POLICY), cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; independent case and battery caps; only battery level 3 asks for return"
         while :; do
@@ -1547,6 +1583,7 @@ case "$MODE" in
             # One line a minute while capped, so the log shows the readings the level rests on.
             t=$((t + CAP_EVERY))
             cap_pct
+            cap_release_cpufreq_limit || exit 0
             [ "$PCT" = 100 ] || [ $((t % 60)) -ne 0 ] || csay "level $LEVEL: case $(tdeg "$CASE"), cell $(tdeg "$CELL")"
             if [ "$SOC_ON" = 1 ]; then
                 j=0

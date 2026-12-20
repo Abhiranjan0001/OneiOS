@@ -349,8 +349,11 @@ impl Bridge {
             let helper = format!("{}/oneios-audio", self.paths.bin);
             let open: mic_link::OpenBackend =
                 Box::new(move || AudioHelper::spawn(&helper).map(|h| Arc::new(h) as Arc<dyn AudioBackend>));
-            *self.mic.lock().unwrap_or_else(|e| e.into_inner()) =
-                MicLink::start(self.paths.mic_dir.clone().into(), self.paths.mic_headroom_db, open);
+            let mut mic = self.mic.lock().unwrap_or_else(|e| e.into_inner());
+            // Stop and unlink any existing MicLink before starting the replacement so dropping the previous
+            // instance cannot unlink the new instance's FIFOs.
+            drop(mic.take());
+            *mic = MicLink::start(self.paths.mic_dir.clone().into(), self.paths.mic_headroom_db, open);
         }
         if !self.paths.scratch.is_empty() {
             let root_parent = (!self.paths.root_parent.is_empty()).then_some(self.paths.root_parent.as_str());
@@ -505,14 +508,6 @@ impl Bridge {
         if !self.paths.haptic_socket.is_empty() {
             *self.haptic.lock().unwrap_or_else(|e| e.into_inner()) =
                 HapticServer::start(self.paths.haptic_socket.clone());
-        }
-        if !self.paths.mic_dir.is_empty() {
-            // Its own helper process: the speaker's never waits on the microphone's reads, nor the other way round.
-            let helper = format!("{}/oneios-audio", self.paths.bin);
-            let open: mic_link::OpenBackend =
-                Box::new(move || AudioHelper::spawn(&helper).map(|h| Arc::new(h) as Arc<dyn AudioBackend>));
-            *self.mic.lock().unwrap_or_else(|e| e.into_inner()) =
-                MicLink::start(self.paths.mic_dir.clone().into(), self.paths.mic_headroom_db, open);
         }
         if !self.paths.camera_socket.is_empty() {
             let helper = format!("{}/oneios-camera", self.paths.bin);
@@ -726,9 +721,6 @@ impl Bridge {
         }
         if let Some(mut h) = self.haptic.lock().unwrap_or_else(|e| e.into_inner()).take() {
             h.stop();
-        }
-        if let Some(mut m) = self.mic.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            m.stop();
         }
         if let Some(a) = self.audio.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = a.stop(true);
@@ -1545,6 +1537,32 @@ mod tests {
         assert_eq!(std::fs::read_to_string(switch_dir.join("brightness")).unwrap().trim(), "0");
         assert_eq!(std::fs::read_to_string(torch_dir.join("brightness")).unwrap().trim(), "10");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_devices_starts_mic_link_once_and_keeps_fifos_present() {
+        let dir = std::env::temp_dir().join(format!("oneios-bridge-mic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let paths = Paths { mic_dir: dir.to_string_lossy().into_owned(), bt_disabled: true, ..Paths::default() };
+        let bridge = Bridge::new(2, paths);
+
+        bridge.start_devices();
+        assert!(bridge.mic.lock().unwrap().is_some(), "MicLink must be running after start_devices()");
+        assert!(dir.join(mic_link::PCM_FIFO).exists(), "mic-pcm.fifo must exist after start_devices()");
+        assert!(dir.join(mic_link::DEMAND_FIFO).exists(), "mic-demand.fifo must exist after start_devices()");
+
+        // Re-running start_devices() drops the prior MicLink before starting the new one so FIFOs stay intact.
+        bridge.start_devices();
+        assert!(bridge.mic.lock().unwrap().is_some(), "MicLink must still be running after second start_devices()");
+        assert!(dir.join(mic_link::PCM_FIFO).exists(), "mic-pcm.fifo must survive second start_devices()");
+        assert!(dir.join(mic_link::DEMAND_FIFO).exists(), "mic-demand.fifo must survive second start_devices()");
+
+        bridge.stop();
+        assert!(!dir.join(mic_link::PCM_FIFO).exists(), "mic-pcm.fifo must be removed on stop()");
+        assert!(!dir.join(mic_link::DEMAND_FIFO).exists(), "mic-demand.fifo must be removed on stop()");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

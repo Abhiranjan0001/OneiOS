@@ -226,10 +226,11 @@ pub fn gpu_host_env_for_settings(
     out
 }
 
-// The eventless swap queue belongs to ikernel. Keep pacing scoped to the S24 Ultra GPU path
-// even if the supervisor inherited an override for another session.
-fn swap_pacing_env(env: &mut Vec<String>, settings: &Settings, s24_ultra: bool) {
-    if !s24_ultra || settings.gpu_host().is_none() || settings.gpu_driver().is_none() {
+// The eventless swap queue belongs to ikernel. Enable pacing on every GPU-staged device
+// (when both gpu-host and gpu-driver are active) while stripping inherited overrides when
+// the GPU path is off.
+fn swap_pacing_env(env: &mut Vec<String>, settings: &Settings) {
+    if settings.gpu_host().is_none() || settings.gpu_driver().is_none() {
         env.retain(|e| !e.starts_with("IKERNEL_SWAP_PACING="));
     } else if settings.was_set("ikernel-swap-pacing") || !env.iter().any(|e| e.starts_with("IKERNEL_SWAP_PACING=")) {
         set_env_var(env, "IKERNEL_SWAP_PACING", if settings.swap_pacing { "1" } else { "0" });
@@ -664,7 +665,7 @@ fn run_children(
     let argv = options::argv(s, panel);
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
-    swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra());
+    swap_pacing_env(&mut ik_env, s);
     features_env(&mut ik_env, s);
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
@@ -951,30 +952,28 @@ mod tests {
     }
 
     #[test]
-    fn swap_pacing_requires_the_s24_ultra_gpu_path_and_honors_overrides() {
+    fn swap_pacing_applies_to_all_gpu_staged_devices_and_honors_overrides() {
         let mut s = Settings::default();
         s.resolve("/rt", "/img", "/data", &|_| true);
         let mut env = Vec::new();
-        swap_pacing_env(&mut env, &s, true);
+        swap_pacing_env(&mut env, &s);
         assert_eq!(env, ["IKERNEL_SWAP_PACING=1"]);
         env[0] = "IKERNEL_SWAP_PACING=0".into();
-        swap_pacing_env(&mut env, &s, true);
+        swap_pacing_env(&mut env, &s);
         assert_eq!(env, ["IKERNEL_SWAP_PACING=0"]);
         s.set("ikernel-swap-pacing", "1").unwrap();
-        swap_pacing_env(&mut env, &s, true);
+        swap_pacing_env(&mut env, &s);
         assert_eq!(env, ["IKERNEL_SWAP_PACING=1"]);
         s.set("ikernel-swap-pacing", "0").unwrap();
-        swap_pacing_env(&mut env, &s, true);
+        swap_pacing_env(&mut env, &s);
         assert_eq!(env, ["IKERNEL_SWAP_PACING=0"]);
 
-        s.set("ikernel-swap-pacing", "1").unwrap();
-        swap_pacing_env(&mut env, &s, false);
-        assert!(env.is_empty());
         for key in ["ikernel-gpu-host", "ikernel-gpu-driver"] {
             let mut off = s.clone();
+            off.set("ikernel-swap-pacing", "1").unwrap();
             off.set(key, "off").unwrap();
             let mut env = vec!["IKERNEL_SWAP_PACING=1".into()];
-            swap_pacing_env(&mut env, &off, true);
+            swap_pacing_env(&mut env, &off);
             assert!(env.is_empty());
         }
     }

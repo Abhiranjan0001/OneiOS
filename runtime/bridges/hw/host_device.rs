@@ -698,8 +698,8 @@ static TABLE: [HostDevice; 21] = [
         label: "Galaxy S23+ (SM-S916, SM8550)",
         models: &["SM-S916"],
         devices: &["dm2q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
         config: &[
             "panel-fallback=1080x2340@120",
             "hw-backend-haptics=treble",
@@ -720,8 +720,8 @@ static TABLE: [HostDevice; 21] = [
         label: "Galaxy S23 Ultra (SM-S918, SM8550)",
         models: &["SM-S918"],
         devices: &["dm3q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
         config: &[
             "panel-fallback=1440x3088@120",
             "pen=auto",
@@ -743,8 +743,8 @@ static TABLE: [HostDevice; 21] = [
         label: "Galaxy Z Flip5 (SM-F731, SM8550)",
         models: &["SM-F731"],
         devices: &["b5q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
         config: &[
             "panel-fallback=1080x2640@120",
             "hw-backend-haptics=treble",
@@ -755,15 +755,15 @@ static TABLE: [HostDevice; 21] = [
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
-    // Galaxy Z Flip7 (SM-F766*, b7r/b7q). Experimental foldable profile (main panel 1080x2520@120; Treble fallback
+    // Galaxy Z Flip7 (SM-F766*, b7r/b7s/b7q). Experimental foldable profile (main panel 1080x2520@120; Treble fallback
     // for Exynos/Snapdragon variants; not phone-booted).
     HostDevice {
         name: "galaxy-flip7",
         label: "Galaxy Z Flip7 (SM-F766)",
         models: &["SM-F766"],
-        devices: &["b7r", "b7q"],
-        socs: &[],
-        platforms: &[],
+        devices: &["b7r", "b7s", "b7q"],
+        socs: &["s5e9955", "SM8750"],
+        platforms: &["s5e9955", "sun"],
         config: &[
             "panel-fallback=1080x2520@120",
             "hw-backend-haptics=treble",
@@ -781,8 +781,8 @@ static TABLE: [HostDevice; 21] = [
         label: "Galaxy Z Fold5 (SM-F946, SM8550)",
         models: &["SM-F946"],
         devices: &["q5q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8550"],
+        platforms: &["kalama"],
         config: &[
             "ipsw-profile=24B91034",
             "panel-fallback=1812x2176@120",
@@ -806,8 +806,8 @@ static TABLE: [HostDevice; 21] = [
         label: "Galaxy Z Fold6 (SM-F956, SM8650)",
         models: &["SM-F956"],
         devices: &["q6q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8650"],
+        platforms: &["pineapple"],
         config: &[
             "ipsw-profile=24B91034",
             "panel-fallback=1856x2160@120",
@@ -829,8 +829,8 @@ static TABLE: [HostDevice; 21] = [
         label: "Galaxy Z Fold7 (SM-F966, SM8750)",
         models: &["SM-F966"],
         devices: &["q7q"],
-        socs: &[],
-        platforms: &[],
+        socs: &["SM8750"],
+        platforms: &["sun"],
         config: &[
             "ipsw-profile=24B91034",
             "panel-fallback=1968x2184@120",

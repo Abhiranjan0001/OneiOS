@@ -671,7 +671,7 @@ struct Drm {
     /// Primary plane + property IDs for `Present::Atomic` (`None` when atomic is unavailable).
     atomic: Option<kms::AtomicTarget>,
     hdr: Option<kms::hdr::Output>,
-    /// Optional CRTC `"CTM"` colour transformation matrix state (Night Shift / True Tone).
+    /// Optional CRTC colour transformation matrix state (`"CTM"` or Qualcomm `"SDE_DSPP_PCC_V{5,4,3}"`, Night Shift / True Tone).
     ctm: Option<kms::ctm::CtmState>,
     w: u32,
     h: u32,
@@ -4325,12 +4325,29 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             None
         };
         let ctm = if present == Present::Atomic {
-            let state = kms::ctm::CtmState::discover(raw, crtc);
-            match &state {
-                Some(s) => logi!("display: KMS CRTC {} CTM property discovered (prop {})", crtc, s.prop_id()),
-                None => logi!("display: KMS CRTC {} has no CTM property; hardware colour matrix disabled", crtc),
+            match kms::ctm::CtmState::discover_with_diag(raw, crtc) {
+                Ok(s) => {
+                    logi!(
+                        "display: KMS CRTC {} colour matrix property \"{}\" discovered (prop {})",
+                        crtc,
+                        s.prop_name(),
+                        s.prop_id()
+                    );
+                    Some(s)
+                }
+                Err(diag) if !diag.is_empty() => {
+                    logi!(
+                        "display: KMS CRTC {} has no supported colour matrix property (found: {}); hardware colour matrix disabled",
+                        crtc,
+                        diag.join(", ")
+                    );
+                    None
+                }
+                Err(_) => {
+                    logi!("display: KMS CRTC {} has no colour matrix property; hardware colour matrix disabled", crtc);
+                    None
+                }
             }
-            state
         } else {
             None
         };
@@ -5339,14 +5356,14 @@ pub(crate) fn hdr_caps() -> u32 {
 }
 
 /// Applies or clears a 3x3 row-major linear-RGB display colour transform (Night Shift / True Tone) on the active
-/// DRM/KMS CRTC `"CTM"` property.
+/// DRM/KMS CRTC colour-matrix property (`"CTM"` or Qualcomm `"SDE_DSPP_PCC_V{5,4,3}"`).
 ///
-/// - `Some(matrix)`: converts `matrix` via [`crate::ikernel_host::color_transform::to_drm_ctm`] (`S31.32`
-///   sign-magnitude), creates a `DRM_MODE_PROP_BLOB`, sets the CRTC `"CTM"` property atomically, and destroys any
-///   previous blob after the commit succeeds.
-/// - `None`: sets CRTC `"CTM"` to blob ID `0` (identity) and destroys any held blob.
+/// - `Some(matrix)`: encodes `matrix` into the discovered blob format (`struct drm_color_ctm` S31.32 sign-magnitude
+///   for `"CTM"`, or `struct drm_msm_pcc` S3.15 two's complement for Qualcomm SDE PCC), creates a `DRM_MODE_PROP_BLOB`,
+///   sets the CRTC property atomically, and destroys any previous blob after the commit succeeds.
+/// - `None`: sets the CRTC colour-matrix property to blob ID `0` (identity / disabled) and destroys any held blob.
 /// - Safe no-op when the display is uninitialized, non-DRM (`shm`/`none`), closed, non-atomic, or when the panel's
-///   CRTC does not expose a writable `"CTM"` blob property.
+///   CRTC does not expose a supported writable colour-matrix blob property.
 pub fn set_color_matrix(matrix: Option<[f32; 9]>) {
     let Some(d) = DISPLAY.get() else { return };
     let Some(m) = d.drm.as_ref() else { return };
@@ -5363,7 +5380,8 @@ pub fn set_color_matrix(matrix: Option<[f32; 9]>) {
     }
 }
 
-/// True when the active DRM/KMS CRTC exposes a writable `"CTM"` colour-transform property and is open in atomic mode.
+/// True when the active DRM/KMS CRTC exposes a supported writable colour-matrix property (`"CTM"` or Qualcomm
+/// `"SDE_DSPP_PCC_V{5,4,3}"`) and is open in atomic mode.
 pub fn color_matrix_supported() -> bool {
     let Some(d) = DISPLAY.get() else { return false };
     let Some(m) = d.drm.as_ref() else { return false };

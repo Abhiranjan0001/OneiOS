@@ -321,8 +321,8 @@ impl MicLink {
         unsafe { libc::write(self.stop.as_raw_fd(), (&raw const one).cast(), 8) };
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+            remove(&self.dir);
         }
-        remove(&self.dir);
     }
 }
 
@@ -648,6 +648,61 @@ mod tests {
         link.stop();
         assert_eq!(fake.stops.load(Ordering::SeqCst), 2, "stop ends the capture");
         assert!(!dir.join(PCM_FIFO).exists(), "FIFOs removed at the end");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restarting_mic_link_via_take_then_start_preserves_new_fifos() {
+        let dir = temp_dir("restart");
+        let make_open =
+            |fake: Arc<FakeMic>| -> OpenBackend { Box::new(move || Some(fake.clone() as Arc<dyn AudioBackend>)) };
+
+        let mut slot: Option<MicLink> = MicLink::start(dir.clone(), 0.0, make_open(Arc::new(FakeMic::default())));
+        assert!(slot.is_some());
+        assert!(dir.join(PCM_FIFO).exists() && dir.join(DEMAND_FIFO).exists());
+
+        // Drop the old MicLink before creating the replacement so the old Drop never unlinks the new FIFOs.
+        let fake2 = Arc::new(FakeMic::default());
+        drop(slot.take());
+        assert!(!dir.join(PCM_FIFO).exists() && !dir.join(DEMAND_FIFO).exists());
+        slot = MicLink::start(dir.clone(), 0.0, make_open(fake2.clone()));
+        assert!(slot.is_some());
+        assert!(dir.join(PCM_FIFO).exists(), "new mic-pcm.fifo must exist after restart");
+        assert!(dir.join(DEMAND_FIFO).exists(), "new mic-demand.fifo must exist after restart");
+
+        // Also verify that dropping an already-stopped MicLink after a replacement started leaves the new FIFOs intact.
+        let mut stopped_old = slot.take().unwrap();
+        stopped_old.stop();
+        let fake3 = Arc::new(FakeMic::default());
+        let mut current = MicLink::start(dir.clone(), 0.0, make_open(fake3.clone())).unwrap();
+        drop(stopped_old);
+        assert!(dir.join(PCM_FIFO).exists(), "dropping already-stopped MicLink must not unlink replacement PCM FIFO");
+        assert!(
+            dir.join(DEMAND_FIFO).exists(),
+            "dropping already-stopped MicLink must not unlink replacement demand FIFO"
+        );
+
+        let pcm = guest_open(&dir, PCM_FIFO, libc::O_RDONLY);
+        let demand = guest_open(&dir, DEMAND_FIFO, libc::O_RDWR);
+        // Send demand pulses until serve() exits its startup drain and delivers PCM frames.
+        let mut buf = [0u8; 64];
+        let mut got = 0usize;
+        for _ in 0..30 {
+            // SAFETY: one byte demand signal.
+            unsafe { libc::write(demand.as_raw_fd(), b"R".as_ptr().cast(), 1) };
+            std::thread::sleep(Duration::from_millis(10));
+            // SAFETY: valid buffer.
+            let n = unsafe { libc::read(pcm.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                got += n as usize;
+                break;
+            }
+        }
+        assert_eq!(fake3.starts.load(Ordering::SeqCst), 1);
+        assert!(got > 0, "replacement MicLink must serve PCM after restart");
+
+        current.stop();
+        assert!(!dir.join(PCM_FIFO).exists() && !dir.join(DEMAND_FIFO).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

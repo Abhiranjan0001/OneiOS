@@ -934,17 +934,18 @@ The framebuffer report counts coalesced swaps per window, excluding
 power-off flushes. Queue time measures dispatch to dequeue for the
 selected swap. Present time measures the synchronous GPU host call.
 
-On SM-S928 with the staged driver, BackBoard on 24B156 can submit new
+On devices with the staged GPU driver, BackBoard on 24B156 can submit new
 frames without a retire event while the worker is presenting an earlier
 frame. Coalescing skips stale presents but leaves the GPU rendering them.
-With `ikernel-swap-pacing=1` the next SwapBegin waits when the queue
+With `ikernel-swap-pacing=1` (default on every staged GPU device, including
+SM-S928 and SM-F946; issue #444) the next SwapBegin waits when the queue
 contains only unfenced surfaces. The worker wakes the producer at
 dequeue, before it starts the next present. The wait releases the
 queue lock. Normally the timeout is two refresh periods (16.67 ms at
 120 Hz). With two or more pending or a previous GPU present longer
 than two periods, repeated short timeouts would let the producer
-overwrite a surface still in use. On the S24 Ultra the timeout then
-allows three times the previous present duration, bounded to 100–250 ms.
+overwrite a surface still in use. The timeout then allows three times
+the previous present duration, bounded to 100–250 ms.
 Two pending frames get the full 250 ms recovery window. These are
 deadlines. A dequeue wakes the producer immediately, and a fast present
 restores the normal timeout once the backlog clears. Power-off flushes and the
@@ -962,6 +963,24 @@ empty in both `PROC_PIDUNIQIDENTIFIERINFO` and `PROC_PIDT_BSDINFOWITHUNIQID`.
 The loader now reads `LC_UUID` from the selected Mach-O slice. A fork inherits
 that value. An exec publishes the new path and UUID together before notifying
 observers, with zero for an image that lacks a valid UUID command.
+
+## Skywalk nexus controller syscalls and user-pipe channels
+
+On iOS 27.2.1 (`24B156`), `bluetoothd` creates a Skywalk user-pipe nexus when
+pairing accessories such as AirPods (`_os_nexus_controller_alloc_provider_instance`
+in `libsystem_kernel.dylib`). Previously iKernel did not dispatch syscalls
+503..509 (`__nexus_open`, `__nexus_register`, `__nexus_deregister`,
+`__nexus_create`, `__nexus_destroy`, `__nexus_get_opt`, `__nexus_set_opt`),
+causing `bluetoothd` to dereference a null controller pointer and crash
+repeatedly during pairing (issue #444).
+
+`runtime/ikernel/src/skywalk_nexus.rs` implements the XNU 12377 Skywalk nexus
+controller ABI for syscalls 503..509 (guarded controller fd with
+`guarded_close_np` validation, provider registration, instance creation and
+teardown, and option get/set) and backs `NEXUS_TYPE_USER_PIPE` channels
+(both direct and user-packet-pool modes, bidirectional TX-to-RX delivery with
+socketpair poll wakeups, and `nxp_reject_on_close`) through the existing
+channel syscalls 510..514. Host-tested only; not yet phone-booted.
 
 Host tests cover command bounds, both query layouts, short buffers, exec and
 process slot reuse. The S24 Ultra v24 log resolved the names and executable
