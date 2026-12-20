@@ -969,13 +969,14 @@ fn run_children(
         return EXIT_SETUP;
     }
     let mut gpu_pid: Option<libc::pid_t> = None;
+    let standalone = !config.session.is_empty() && Path::new("/system/etc/init/oneios-treble.rc").is_file();
     if gpu_engine == GpuEngine::Reims {
         if let Some(path) = s.gpu_host() {
             let gpu_driver = s.gpu_driver();
             let argv = gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"), s.gpu_adapt);
             let mut gpu_base = env.clone();
             let profile = config.host.as_ref().map_or("", |h| h.0.name);
-            if profile == "xiaomi-mi-a3" && Path::new("/system/etc/init/oneios-treble.rc").is_file() {
+            if profile == "xiaomi-mi-a3" && standalone {
                 let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
                 turnip_render_path(
                     &mut gpu_base,
