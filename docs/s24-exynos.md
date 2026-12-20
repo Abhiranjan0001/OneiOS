@@ -29,6 +29,11 @@ Each in its own commit:
    sgpu node; Samsung's own display path opens `card0`, where iKernel's modeset failed with "not the DRM master".
    `hw-backend-haptics=treble`, `hw-backend-fallback=1`, `panel-fallback=1080x2340@120`, `gpu=2d` for hosted, and
    `ONEIOS_CPU_FAST_FIRST=1` (no Qualcomm `core_ctl`).
+2. **A direct scanout buffer from Samsung's gralloc** (`runtime/ikernel-gpuhost/src/scanout_window.rs`): the stock
+   allocation of the direct window came back from Samsung's gralloc as "incompatible scanout buffer format or
+   geometry (format 0x1)" and nothing reached the panel (2026-12-20 04:25, "KMS 1 queued, 0 committed" in 316 s).
+   A refused buffer is now asked again as a CPU-readable linear one, which gralloc lays out plainly:
+   "direct gralloc window ready ... stride 4352 modifier 0" (1080 wide, 64-pixel-aligned rows).
 
 ## Running it
 
