@@ -151,10 +151,12 @@ first: uncommitted changes are not in the worktree.
 `kernel/build-native-vm.sh --overlay-only` prepares the worktree and stops. CI runs it (`.github/workflows/gunyah.yml`)
 on every change to the overlay, the native-VM build, the Gunyah crate or the switch.
 
-**Gunyah is alpha. It is the default engine only on the Galaxy S25 (`SM-S931*`) with a ready guest stage, and every other
-phone with `/dev/gunyah` may pick it** (OneOS: Runtime engine, Gunyah). There OneOS shows a disclaimer once, before the
-first engine pick, guest setup or switch: Gunyah is not tested on that phone, iOS may not boot, and the phone may freeze
-or restart. The switch prints the same warning in its log every time. What the session adapts to the phone:
+**Gunyah is very experimental, buggy, and not recommended on most phones.** It is never selected automatically by default
+on any phone; **iKernel** is the recommended default on supported iOS 27 phones, with **Hosted XNU** below it and
+**Gunyah** last as an explicit opt-in in OneOS (Runtime engine -> Gunyah). OneOS shows a disclaimer once on every
+phone before the first engine pick, guest setup, or switch: Gunyah was only tested on the base Galaxy S25 (`SM-S931B`),
+may fail to reserve hugepages or boot, and may freeze or restart the phone. The switch prints the same warning in its
+log on untested phones. What the session adapts to the phone:
 
 | Part | Galaxy S25 | Another phone (not booted on any) |
 |---|---|---|
