@@ -2858,6 +2858,11 @@ Native `phone ikernel prepare-v54` and `sync-v54` select the microphone profile
 from the installed or incoming audio driver. See [phone setup](#6-on-the-phone).
 Offline `fwprep camera -microphone` still preserves the original firmware entry.
 
+When preparing a new V54 root from host firmware, the phone tool accounts for
+each volume's optional regular `.key` sidecar in the storage check and transfer.
+Keep all firmware inputs private and outside version control. Existing roots
+continue to use on-device preparation.
+
 For `oneios-tool build gsi image`, install `fakeroot` and `e2fsdroid` alongside
 `mke2fs` on Linux. When available, the builder uses them for root ownership
 and Android filesystem metadata, including SELinux labels from the base GSI.
