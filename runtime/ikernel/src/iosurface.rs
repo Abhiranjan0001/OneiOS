@@ -1687,6 +1687,69 @@ pub fn unhold(id: u32) {
     }
 }
 
+fn pixel_file_offset(l: &Local, address: u64, bytes: u64) -> Option<u64> {
+    if !l.in_ram || bytes == 0 || (address | bytes) & 4095 != 0 {
+        return None;
+    }
+    let offset = address.checked_sub(l.addr)?;
+    if offset < kStatePage || offset.checked_add(bytes)? > l.len {
+        return None;
+    }
+    l.ram_at.checked_add(offset)
+}
+
+/// Native GPU reference to a range of IOSurface pixels. It is independent of
+/// the process's VM holds because a socket failure or SIGKILL can leave the
+/// GPU host pinning the pages after the task's mappings have gone away.
+pub(crate) struct NativePixels {
+    pub id: u32,
+    pub fd: std::os::fd::OwnedFd,
+    pub offset: u64,
+}
+
+impl NativePixels {
+    pub fn release(self) {
+        release_ref(self.id, None);
+    }
+}
+
+/// Export only pixels of an IOSurface already mapped by this task. Never
+/// export its state page or unrelated ranges of the shared arena.
+pub(crate) fn native_pixels(address: u64, bytes: u64) -> Option<NativePixels> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (id, offset, written_by_reims) = {
+        let _local = local_hold();
+        let (l, offset) = locals().values().find_map(|l| pixel_file_offset(l, address, bytes).map(|off| (l, off)))?;
+        let t = table();
+        let _global = shm::Hold::new(&t.lock);
+        let s = find(&mut t.data, l.id)?;
+        s.refs = s.refs.checked_add(1)?;
+        (l.id, offset, s.on_gpu)
+    };
+    let export = (|| {
+        let mut fd = -1;
+        let mut length = 0;
+        if !gpu::surface_ram(&mut fd, &mut length) || offset.checked_add(bytes)? > length {
+            return None;
+        }
+        if written_by_reims && gpu::surface_lock(id, true) != 0 {
+            return None;
+        }
+        // SAFETY: surface_ram provides a live fd. Only its duplicate is transferred.
+        let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if duplicate < 0 {
+            return None;
+        }
+        // SAFETY: F_DUPFD_CLOEXEC returned a new, owned descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(duplicate) };
+        Some(NativePixels { id, fd, offset })
+    })();
+    if export.is_none() {
+        release_ref(id, None);
+    }
+    export
+}
+
 /// For the GPU (the bundle's ask for a surface's block in place): where the pixels of surface
 /// `id`, which this process maps at `base` and asks `length` bytes of, lie in the surface RAM,
 /// as whole pages. False for a surface that lies in none, or is not that. The surface's CPU
@@ -1720,6 +1783,19 @@ pub fn cpu_reads(id: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_pixel_range_excludes_state_page_and_adjacent_surfaces() {
+        let l =
+            Local { addr: 0x1000_0000, len: kStatePage + 4 * 4096, in_ram: true, ram_at: 0x2_0000, ..Local::default() };
+        let pixels = l.addr + kStatePage;
+        assert_eq!(pixel_file_offset(&l, pixels + 4096, 3 * 4096), Some(l.ram_at + kStatePage + 4096));
+        assert_eq!(pixel_file_offset(&l, pixels - 4096, 4096), None);
+        assert_eq!(pixel_file_offset(&l, pixels + 4096, 4 * 4096), None);
+        assert_eq!(pixel_file_offset(&l, pixels, 0), None);
+        assert_eq!(pixel_file_offset(&l, pixels + 1, 4096), None);
+        assert_eq!(pixel_file_offset(&Local { in_ram: false, ..l }, pixels, 4096), None);
+    }
 
     #[test]
     fn lossless_tile_layouts() {

@@ -2526,6 +2526,12 @@ fn read_battery(props: &mut Value) {
 
 fn node_properties<'a>(node: c_int, snapshot: &'a mut Value) -> &'a Value {
     let props = &g_nodes()[node as usize].props;
+    if conforms(&g_nodes()[node as usize], gpu::kServiceClass.to_bytes()) && crate::native_adreno::enabled() {
+        *snapshot = props.clone();
+        set_prop(snapshot, b"MetalPluginName", vstr(b"NativeAdrenoMetal"));
+        set_prop(snapshot, b"MetalPluginClassName", vstr(b"NativeAdrenoMetalDevice"));
+        return snapshot;
+    }
     if g_nodes()[node as usize].cls == b"AppleUSBDeviceMux" {
         *snapshot = props.clone();
         set_prop(snapshot, b"IsActive", vflag(crate::usb_mux::active()));
@@ -2551,6 +2557,11 @@ fn node_properties<'a>(node: c_int, snapshot: &'a mut Value) -> &'a Value {
 
 fn conforms(n: &Node, cls: &[u8]) -> bool {
     n.chain.iter().any(|c| c == cls) || n.cls == cls
+}
+
+fn native_adreno_owning_task(rq: &Request) -> bool {
+    let mut data = 0;
+    rq.nports == 1 && ipc::kobject_of(rq.ports[0], Some(&mut data)) == Kobj::kTask && data == ipc::current_task() as u64
 }
 
 fn plane_bit(plane: &[u8]) -> c_int {
@@ -2913,6 +2924,7 @@ struct Connection {
     type_: u32,
     baseband_handle: AtomicU64, // AppleBaseband* user-client handle (0 for non-baseband)
     codec_handle: AtomicU64,    // AppleVideoToolboxParavirtualizationUserClient handle
+    native_adreno: AtomicU64,
     state: Mutex<ConnectionState>,
 }
 
@@ -2934,6 +2946,7 @@ impl Connection {
             type_,
             baseband_handle: AtomicU64::new(0),
             codec_handle: AtomicU64::new(0),
+            native_adreno: AtomicU64::new(0),
             state: Mutex::default(),
         }
     }
@@ -2956,6 +2969,7 @@ impl Connection {
             core::mem::forget(client);
         }
         self.state = Mutex::new(state);
+        self.native_adreno.store(0, Ordering::Relaxed);
     }
 }
 
@@ -6605,7 +6619,34 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             };
             let c_node = c.node;
             let c_type = c.type_;
+            if rd.left() < 4 {
+                out.ret = kIOReturnBadArgument;
+                return true;
+            }
             let mtype = rd.u32();
+            if c_type == crate::native_adreno::OPEN_TYPE
+                && conforms(&g_nodes()[c_node as usize], gpu::kServiceClass.to_bytes())
+            {
+                if !native_adreno_owning_task(rq) || rd.left() < 20 {
+                    out.ret = kIOReturnBadArgument;
+                    return true;
+                }
+                let _address = rd.u64();
+                let _size = rd.u64();
+                let flags = rd.u32();
+                if flags & 1 == 0 {
+                    out.ret = kIOReturnUnsupported;
+                    return true;
+                }
+                match crate::native_adreno::map_memory(c.native_adreno.load(Ordering::Acquire), mtype) {
+                    Ok((addr, size)) => {
+                        out.u64(addr);
+                        out.u64(size);
+                    }
+                    Err(err) => out.ret = err,
+                }
+                return true;
+            }
             if g_nodes()[c_node as usize].cls == awdl::CLASS {
                 let result = c.state().awdl.as_ref().ok_or(kIOReturnNoDevice).and_then(|client| client.map(mtype));
                 match result {
@@ -6752,6 +6793,18 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
         2864 => {
             // io_connect_unmap_memory_from_task: the queue stays (one client, one mapping)
             if let Some(c) = conn {
+                if c.type_ == crate::native_adreno::OPEN_TYPE
+                    && conforms(&g_nodes()[c.node as usize], gpu::kServiceClass.to_bytes())
+                {
+                    if !native_adreno_owning_task(rq) || rd.left() < 12 {
+                        out.ret = kIOReturnBadArgument;
+                    } else if let Err(err) =
+                        crate::native_adreno::unmap_memory(c.native_adreno.load(Ordering::Acquire), rd.u32(), rd.u64())
+                    {
+                        out.ret = err;
+                    }
+                    return true;
+                }
                 let mut state = c.state();
                 if let Some(client) = &state.awdl {
                     if let Err(err) = client.unmap(rd.u32()) {
@@ -6835,6 +6888,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             // set_properties, connect_set_properties,
             // service_close, wait_quiet(_with_options), acknowledge_notification
             if let Some(c) = conn.filter(|_| rq.id == 2816) {
+                if c.type_ == crate::native_adreno::OPEN_TYPE
+                    && conforms(&g_nodes()[c.node as usize], gpu::kServiceClass.to_bytes())
+                {
+                    crate::native_adreno::close(c.native_adreno.swap(0, Ordering::AcqRel));
+                    return true;
+                }
                 let c_node = c.node;
                 let mut state = c.state();
                 if g_nodes()[c_node as usize].cls == b"IOMobileFramebufferShim" {
@@ -6955,6 +7014,24 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             let is_gpu = conforms(&g_nodes()[node as usize], gpu::kServiceClass.to_bytes());
+            if is_gpu && type_ >> 16 == crate::native_adreno::OPEN_TYPE && crate::native_adreno::enabled() {
+                crate::native_adreno::record_marker(type_ as u16);
+                // The plug-in's progress markers deliberately return no connection.
+                out.ret = kIOReturnUnsupported;
+                return true;
+            }
+            if is_gpu && type_ == crate::native_adreno::OPEN_TYPE {
+                match crate::native_adreno::open() {
+                    Ok(id) => {
+                        let c = Connection::new(node, type_);
+                        c.native_adreno.store(id, Ordering::Relaxed);
+                        out.ports.push(connection_port(c));
+                        out.u32(0);
+                    }
+                    Err(err) => out.ret = err,
+                }
+                return true;
+            }
             if is_gpu && type_ == gpu::kEventClient {
                 // A shared event's port: no connection of this process's, an object every process
                 // that is handed it reads the same.
@@ -7131,6 +7208,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             let mut inband = rd.inband();
             let ool_in = rd.u64();
             let ool_in_size = rd.u64();
+            if conn.is_some_and(|c| c.type_ == crate::native_adreno::OPEN_TYPE) && (ool_in != 0 || ool_in_size != 0) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+            }
             if ool_in != 0 && ool_in_size != 0 && ool_in_size <= (64u64 << 20) {
                 // SAFETY: caller-provided OOL input buffer in guest address space.
                 inband = unsafe { core::slice::from_raw_parts(ool_in as *const u8, ool_in_size as usize) }.to_vec();
@@ -7338,7 +7419,26 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             } else if conforms(&g_nodes()[cn.node as usize], gpu::kServiceClass.to_bytes()) {
                 let mut so = Vec::new();
                 let out_max = if ool_addr != 0 && ool_out != 0 { ool_out } else { inband_out as u64 };
-                let r = gpu::method(cn.type_, selector, &scalars, &inband, out_max, &mut oscal, &mut so);
+                let r = if cn.type_ == crate::native_adreno::OPEN_TYPE {
+                    if async_ || !scalars.is_empty() || scalar_out != 0 {
+                        kIOReturnBadArgument
+                    } else {
+                        match crate::native_adreno::method(
+                            cn.native_adreno.load(Ordering::Acquire),
+                            selector,
+                            &inband,
+                            out_max,
+                        ) {
+                            Ok(bytes) => {
+                                so = bytes;
+                                0
+                            }
+                            Err(err) => err,
+                        }
+                    }
+                } else {
+                    gpu::method(cn.type_, selector, &scalars, &inband, out_max, &mut oscal, &mut so)
+                };
                 if r != 0 {
                     ilog!(
                         kMissing,

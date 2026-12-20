@@ -228,3 +228,31 @@ The native runtime uses the configured 2048×1280 size for a 1280×2048 portrait
 In the 0.99.19 120 Hz capture, BackBoard reported 766–790 ms of GPU work in one-second windows. Mercury reported about 225–231 ms in nearby windows. The StyleEngine::Apply pipeline was refused before drawing in cameracaptured. Its refusal does not explain the BackBoard time. The GPU scheduler gives BackBoard priority while allowing poster work needed by a compositor fence.
 
 Compare hz=60 and hz=120 with the same wallpaper, resolution and Notification Center gesture. Compare SwapEnd gaps, paced swaps, present waits and GPU time by client. Use ikernel-gpu-trace-draws=1 in a separate short session to record command buffer timings and shader names. At 60 Hz a frame is 16.7 ms, so interpret the 12.5 ms counter alongside the raw timings. Run a separate comparison with gpu-level=hold after measuring the refresh-rate baseline.
+
+### NativeAdreno Metal trial
+
+Set `ikernel-native-adreno=1` in the runtime configuration to try the
+NativeAdreno Metal plug-in in Calculator on SM-X710. The switch stages the
+plug-in from the runtime GPU add-on for the staged iPadOS build. The trial
+requires a matching add-on. The Reims compositor still handles display
+scanout, and other apps use the existing Metal path. Set the switch back to
+`0` and start a new session to restore Calculator's usual GPU path.
+
+The Android-side two-buffer readback passed on SM-X710. A Calculator frame
+through the new guest path still needs on-device verification.
+
+For the first tablet run on iPadOS 27.0.1 (24A446), enable the switch,
+start iKernel, and open Calculator. Check that the app lays out and
+updates normally, then return to One UI. Pull the session log and check
+for all three messages below. The first two show that Calculator created
+a native Metal device. The third shows that a command using a writable
+IOSurface retired and the Reims compositor was notified.
+
+    NativeAdreno IOKit connection opened
+    NativeAdreno Metal marker 0x6803
+    NativeAdreno retired a submission with a writable IOSurface mapping
+
+Calculator runs with linear shared surfaces. Imports wait for earlier
+Reims writes, and iKernel waits for KGSL retirement before notifying Reims
+of NativeAdreno writes. This serialized handoff is for the initial
+integration and does not establish frame-pacing gains.

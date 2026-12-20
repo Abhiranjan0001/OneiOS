@@ -130,9 +130,11 @@ fn fork_guest() -> libc::pid_t {
     torch::before_fork();
     hostlink::torch_before_fork();
     trap::necp_before_fork();
+    let native_adreno = crate::native_adreno::before_fork();
     let gpu_pool = gpu::before_fork();
     let (child, saved_errno) = aio.fork();
     gpu::after_fork(gpu_pool, child == 0);
+    crate::native_adreno::after_fork(native_adreno, child == 0);
     if child == 0 {
         // A sibling may have started exit between fork preparation and the
         // host fork. Reset before any helper can take a shared lock.
@@ -475,6 +477,11 @@ fn guest_env(gpath: &CStr, out: &mut [*const c_char; kGuestEnvCap]) -> usize {
             );
         }
     }
+    if n + 2 <= out.len() && crate::native_adreno::enabled_for(gpath) {
+        out[n] = crate::native_adreno::VIRTGPU_ENV.as_ptr();
+        out[n + 1] = crate::native_adreno::LINEAR_ENV.as_ptr();
+        n += 2;
+    }
     n
 }
 
@@ -668,8 +675,37 @@ unsafe fn copy_env_strings(arr: u64, extra: &[*const c_char], insert_dylib: Opti
             out_len += 1;
         }
         for &s in extra {
-            if guest_has_ca_disable_apt && CStr::from_ptr(s).to_bytes().starts_with(b"CA_DISABLE_APT=") {
+            let extra_entry = CStr::from_ptr(s);
+            if guest_has_ca_disable_apt && extra_entry.to_bytes().starts_with(b"CA_DISABLE_APT=") {
                 continue;
+            }
+            if s == crate::native_adreno::VIRTGPU_ENV.as_ptr() || s == crate::native_adreno::LINEAR_ENV.as_ptr() {
+                let entry = extra_entry.to_bytes();
+                let key_len = entry.iter().position(|&b| b == b'=').unwrap() + 1;
+                let key = &entry[..key_len];
+                if let Some(slot) = (0..out_len).find(|&i| CStr::from_ptr(*r.add(i)).to_bytes().starts_with(key)) {
+                    let old = CStr::from_ptr(*r.add(slot));
+                    let value = if key == b"TU_DEBUG=" {
+                        let mut merged = old.to_bytes().to_vec();
+                        for flag in entry[key_len..].split(|&b| b == b',') {
+                            if !merged[key_len..].split(|&b| b == b',').any(|v| v == flag) {
+                                if merged.len() > key_len {
+                                    merged.push(b',');
+                                }
+                                merged.extend_from_slice(flag);
+                            }
+                        }
+                        merged.push(0);
+                        libc::strdup(merged.as_ptr().cast())
+                    } else {
+                        libc::strdup(s)
+                    };
+                    if !value.is_null() {
+                        libc::free((*r.add(slot)).cast());
+                        *r.add(slot) = value;
+                    }
+                    continue;
+                }
             }
             *r.add(out_len) = libc::strdup(s);
             out_len += 1;
@@ -1230,6 +1266,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     // SAFETY: fcntl(0, F_GETFD) has no preconditions.
     let fd0_open = unsafe { libc::fcntl(0, libc::F_GETFD) >= 0 };
     ilog!(kLoad, "exec %s: fd0 %s", path_cstr.as_ptr(), if fd0_open { c"open".as_ptr() } else { c"closed".as_ptr() });
+    crate::native_adreno::reset();
     iosurface::reset();
     gpu::reset();
     loader::reset_and_map_shared_cache(loader::shared_cache_dir());
@@ -4199,12 +4236,12 @@ mod tests {
         assert!(!sched_log_once(&flag));
 
         let before = read_current_sched().expect("SYS_sched_getattr must succeed on Linux");
-        assert_eq!(before.policy, libc::SCHED_OTHER as u32, "test thread must run under normal CFS");
+        assert_eq!(before.policy, crate::sys::SCHED_OTHER as u32, "test thread must run under normal CFS");
 
         // Default tier resets nice=0, uclamp.min=0 and must never switch to realtime.
         apply_ui_sched_tier(b"/sbin/launchd");
         let after = read_current_sched().expect("SYS_sched_getattr must succeed after apply_ui_sched_tier");
-        assert_eq!(after.policy, libc::SCHED_OTHER as u32);
+        assert_eq!(after.policy, crate::sys::SCHED_OTHER as u32);
         assert_eq!(after.util_min, 0);
     }
 }

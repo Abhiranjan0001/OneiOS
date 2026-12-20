@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! NativeAdreno's IOKit user client and shared CPU mappings.
+
+use std::collections::BTreeMap;
+use std::ffi::{CStr, CString};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+use crate::gpu::{self, connect_host, exchange_with_fd, gpulink};
+use crate::{iosurface, path, vm};
+
+pub const OPEN_TYPE: u32 = 0x4147;
+const MAP_MEMORY: u32 = 15;
+const IMPORT_SURFACE: u32 = 16;
+const DRAIN: u32 = 17;
+const BO_MAP: u32 = 3;
+const BO_FREE: u32 = 4;
+const WAIT_FENCE: u32 = 6;
+const BO_IMPORT: u32 = 16;
+const CPU_UNMAP: u32 = 14;
+const CPU_MAP: u32 = 13;
+const TUNNEL_MAGIC: u32 = 0x4e54_4e4c;
+const MAX_BODY: usize = 4096;
+const MAX_MAP_BYTES: u64 = 2 << 30;
+const BAD_ARGUMENT: i32 = 0xe000_02c2_u32 as i32;
+const NO_MEMORY: i32 = 0xe000_02bd_u32 as i32;
+const IPC_ERROR: i32 = 0xe000_02bf_u32 as i32;
+const NOT_OPEN: i32 = 0xe000_02cd_u32 as i32;
+
+struct Config {
+    program: Box<[u8]>,
+    socket: CString,
+}
+
+static CONFIG: OnceLock<Config> = OnceLock::new();
+static CLIENTS: Mutex<Clients> = Mutex::new(Clients { next: 1, clients: BTreeMap::new() });
+static MARKERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static FIRST_SURFACE_WRITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) const VIRTGPU_ENV: &CStr = c"TU_DARWIN_VIRTGPU=0";
+pub(crate) const LINEAR_ENV: &CStr = c"TU_DEBUG=noubwc,nocb";
+
+pub fn configure(app: &CStr, socket: &CStr) -> bool {
+    let app = app.to_bytes();
+    if app.is_empty()
+        || app.len() > 64
+        || !app.iter().all(|b| b.is_ascii_alphanumeric() || [b'-', b'_'].contains(b))
+        || socket.to_bytes().len() < 2
+        || socket.to_bytes().len() >= 108
+        || !matches!(socket.to_bytes()[0], b'/' | b'@')
+    {
+        return false;
+    }
+    let program = [b"/Applications/", app, b".app/", app].concat().into_boxed_slice();
+    CONFIG.set(Config { program, socket: socket.to_owned() }).is_ok()
+}
+
+pub fn enabled() -> bool {
+    // SAFETY: exec_image updates this only when entering a new, single-threaded image.
+    let exe = unsafe { crate::global::cbuf(&*crate::g_exe_path.get()) };
+    enabled_for(exe)
+}
+
+pub fn enabled_for(exe: &CStr) -> bool {
+    if !CONFIG.get().is_some_and(|config| exe.to_bytes() == &*config.program) {
+        return false;
+    }
+    let root = Path::new(std::ffi::OsStr::from_bytes(path::root().to_bytes()));
+    let ext = root.join("System/Library/Extensions");
+    ext.join("NativeAdrenoMetal.bundle/Info.plist").is_file()
+        && ext.join("NativeAdrenoMetal.publish").is_file()
+        && ext.join("NativeAdrenoMetal.clients").is_file()
+}
+
+pub fn record_marker(marker: u16) {
+    let bit = match marker {
+        0x6800 => 1,
+        0x6801 => 2,
+        0x6802 => 4,
+        0x6803 => 8,
+        0x68f1 => 16,
+        0x68f2 => 32,
+        _ => return,
+    };
+    if MARKERS.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+        logf!("ikernel: NativeAdreno Metal marker %#x", marker as libc::c_uint);
+    }
+}
+
+#[derive(Default)]
+struct Clients {
+    next: u64,
+    clients: BTreeMap<u64, Client>,
+}
+
+struct Client {
+    fd: OwnedFd,
+    healthy: bool,
+    client: u64,
+    key: u64,
+    // Token -> allocation length. A guest may unmap a lease and then map it again.
+    leases: BTreeMap<u32, u64>,
+    mappings: BTreeMap<u32, (u64, u64)>,
+    imports: BTreeMap<u64, SurfaceImport>,
+}
+
+struct SurfaceImport {
+    pixels: iosurface::NativePixels,
+    permissions: u32,
+}
+
+fn clients() -> MutexGuard<'static, Clients> {
+    CLIENTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub struct ForkGuard(MutexGuard<'static, Clients>);
+
+pub fn before_fork() -> Option<ForkGuard> {
+    CONFIG.get().map(|_| ForkGuard(clients()))
+}
+
+pub fn after_fork(guard: Option<ForkGuard>, child: bool) {
+    if let Some(ForkGuard(mut state)) = guard {
+        if child {
+            // The Linux child inherits shared Mach VM mappings. Its IOKit connection
+            // and socket belong to the parent, so release its copies of the fds only.
+            state.clients.clear();
+        }
+    }
+}
+
+pub fn reset() {
+    if CONFIG.get().is_some() {
+        MARKERS.store(0, std::sync::atomic::Ordering::Relaxed);
+        FIRST_SURFACE_WRITE.store(false, std::sync::atomic::Ordering::Relaxed);
+        // The exec loader resets the entire guest VM after disconnecting.
+        let mut state = clients();
+        for (_, c) in core::mem::take(&mut state.clients) {
+            c.drain();
+        }
+    }
+}
+
+pub fn open() -> Result<u64, i32> {
+    if !enabled() {
+        return Err(NOT_OPEN);
+    }
+    let config = CONFIG.get().ok_or(NOT_OPEN)?;
+    // Keep fork from copying an fd between socket creation and registration.
+    let mut state = clients();
+    // SAFETY: A fresh, owned local Unix socket. No guest file table entry is made.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(IPC_ERROR);
+    }
+    // SAFETY: socket returned a fresh descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let timeout = libc::timeval { tv_sec: 3, tv_usec: 0 };
+    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        // SAFETY: setsockopt reads this stack value during the call.
+        if unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                opt,
+                (&timeout as *const libc::timeval).cast(),
+                core::mem::size_of_val(&timeout) as libc::socklen_t,
+            )
+        } != 0
+        {
+            return Err(IPC_ERROR);
+        }
+    }
+    connect_host(fd.as_raw_fd(), &config.socket).map_err(|_| IPC_ERROR)?;
+    let mut c = Client {
+        fd,
+        healthy: true,
+        client: 0,
+        key: 0,
+        leases: BTreeMap::new(),
+        mappings: BTreeMap::new(),
+        imports: BTreeMap::new(),
+    };
+    let (reply, _, _) = c.call(gpulink::kOpen, 0, &[], 0, false)?;
+    if reply.client == 0 {
+        return Err(IPC_ERROR);
+    }
+    c.client = reply.client;
+    c.key = reply.key;
+    let id = state.next;
+    state.next = id.checked_add(1).ok_or(IPC_ERROR)?;
+    state.clients.insert(id, c);
+    logf!("ikernel: NativeAdreno IOKit connection opened");
+    Ok(id)
+}
+
+pub fn close(id: u64) {
+    if let Some(c) = clients().clients.remove(&id) {
+        let c = c.drain();
+        for (_, (addr, bytes)) in c.mappings {
+            vm::release(addr, bytes);
+        }
+    }
+}
+
+impl Client {
+    fn drain(mut self) -> Self {
+        if !self.imports.is_empty() && self.call(DRAIN, 0, &[], 0, false).is_ok() {
+            for (_, import) in core::mem::take(&mut self.imports) {
+                import.pixels.release();
+            }
+        }
+        // No ACK means the host could still be using these pages. Closing the
+        // descriptors without releasing the table references quarantines the
+        // ranges until the session ends, including the SIGKILL case.
+        self
+    }
+
+    fn call(
+        &mut self,
+        op: u32,
+        selector: u32,
+        body: &[u8],
+        out_max: u64,
+        with_fd: bool,
+    ) -> Result<(gpulink::Reply, Vec<u8>, Option<OwnedFd>), i32> {
+        self.call_with_fd(op, selector, body, out_max, with_fd, None)
+    }
+
+    fn call_with_fd(
+        &mut self,
+        op: u32,
+        selector: u32,
+        body: &[u8],
+        out_max: u64,
+        with_fd: bool,
+        send_fd: Option<libc::c_int>,
+    ) -> Result<(gpulink::Reply, Vec<u8>, Option<OwnedFd>), i32> {
+        if !self.healthy {
+            return Err(NOT_OPEN);
+        }
+        let req = gpulink::Request {
+            magic: gpulink::kMagic,
+            op,
+            client: self.client,
+            key: self.key,
+            selector,
+            struct_in_size: body.len() as u32,
+            struct_out_max: out_max,
+            ..Default::default()
+        };
+        let mut reply = gpulink::Reply::default();
+        let mut output = Vec::new();
+        let mut fd = -1;
+        let ok = exchange_with_fd(
+            self.fd.as_raw_fd(),
+            &req,
+            body.as_ptr().cast(),
+            &mut reply,
+            &mut output,
+            with_fd.then_some(&mut fd),
+            send_fd,
+        );
+        // SAFETY: exchange yields ownership of the received fd (or leaves -1).
+        let fd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
+        if !ok || output.len() as u64 > out_max || reply.scalars_out != 0 {
+            self.healthy = false;
+            // SAFETY: The client owns this fd. A timed-out exchange may still have a late reply,
+            // so close both directions to prevent the next caller from consuming that reply.
+            unsafe { libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR) };
+            return Err(IPC_ERROR);
+        }
+        if reply.result != 0 {
+            return Err(reply.result);
+        }
+        Ok((reply, output, fd))
+    }
+}
+
+fn untunnel(selector: u32, input: &[u8]) -> Result<(u32, &[u8]), i32> {
+    if input.starts_with(&TUNNEL_MAGIC.to_le_bytes()) {
+        let inner = input.get(4..8).ok_or(BAD_ARGUMENT)?;
+        return Ok((u32::from_le_bytes(inner.try_into().unwrap()), &input[8..]));
+    }
+    Ok((selector, input))
+}
+
+pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<u8>, i32> {
+    if input.len() > MAX_BODY || out_max > MAX_BODY as u64 {
+        return Err(BAD_ARGUMENT);
+    }
+    let (selector, input) = untunnel(selector, input)?;
+    if selector == BO_IMPORT {
+        return import_surface(id, input, out_max);
+    }
+    let mut state = clients();
+    let c = state.clients.get_mut(&id).ok_or(NOT_OPEN)?;
+    if selector == u32::MAX {
+        return if input.is_empty() && out_max == 0 { Ok(Vec::new()) } else { Err(BAD_ARGUMENT) };
+    }
+    if selector == CPU_UNMAP {
+        if input.len() != 16 {
+            return Err(BAD_ARGUMENT);
+        }
+        let token = u32::from_le_bytes(input[8..12].try_into().unwrap());
+        if c.mappings.contains_key(&token) {
+            return Err(BAD_ARGUMENT);
+        }
+    }
+    // The guest Metal bridge can sample any mapped backing during a legacy
+    // submit. Drain the Reims producers before entering KGSL, then fence the
+    // KGSL writes before notifying Reims that its imported pixels changed.
+    // This initial integration serializes only submissions with IOSurfaces.
+    let surfaces = if matches!(selector, 5 | 19 | 21) {
+        c.imports.values().filter(|s| s.permissions != 0).fold(BTreeMap::new(), |mut ids, s| {
+            *ids.entry(s.pixels.id).or_insert(0) |= s.permissions;
+            ids
+        })
+    } else {
+        BTreeMap::new()
+    };
+    for &surface in surfaces.keys() {
+        let status = gpu::surface_lock(surface, true);
+        if status != 0 {
+            return Err(status);
+        }
+    }
+    let (_, output, _) = c.call(gpulink::kMethod, selector, input, out_max, false)?;
+    if !surfaces.is_empty() {
+        let mut wait = [0u8; 16];
+        wait[..8].copy_from_slice(output.get(..8).ok_or(IPC_ERROR)?);
+        wait[8..].copy_from_slice(&2_000_000_000u64.to_le_bytes());
+        c.call(gpulink::kMethod, WAIT_FENCE, &wait, 0, false)?;
+        for (surface, permissions) in surfaces {
+            if permissions & 2 != 0 {
+                let status = gpu::surface_lock(surface, false);
+                if status != 0 {
+                    return Err(status);
+                }
+                if !FIRST_SURFACE_WRITE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    logf!("ikernel: NativeAdreno retired a submission with a writable IOSurface mapping");
+                }
+            }
+        }
+    }
+    if matches!(selector, BO_FREE | BO_MAP) {
+        let handle = u64::from_le_bytes(input.get(..8).ok_or(BAD_ARGUMENT)?.try_into().unwrap());
+        if selector == BO_FREE {
+            if let Some(import) = c.imports.remove(&handle) {
+                import.pixels.release();
+            }
+        } else if let Some(import) = c.imports.get_mut(&handle) {
+            import.permissions = u32::from_le_bytes(input.get(16..20).ok_or(BAD_ARGUMENT)?.try_into().unwrap());
+        }
+    }
+    if selector == CPU_MAP {
+        if output.len() != 16 {
+            return Err(IPC_ERROR);
+        }
+        let token = u32::from_le_bytes(output[..4].try_into().unwrap());
+        let bytes = u64::from_le_bytes(output[8..].try_into().unwrap());
+        if token == 0 || bytes == 0 || bytes > MAX_MAP_BYTES || c.leases.contains_key(&token) {
+            return Err(IPC_ERROR);
+        }
+        c.leases.insert(token, bytes);
+    } else if selector == CPU_UNMAP {
+        let token = u32::from_le_bytes(input[8..12].try_into().unwrap());
+        c.leases.remove(&token);
+    }
+    Ok(output)
+}
+
+fn import_surface(id: u64, input: &[u8], out_max: u64) -> Result<Vec<u8>, i32> {
+    if input.len() != 16 || out_max < 8 {
+        return Err(BAD_ARGUMENT);
+    }
+    let address = u64::from_le_bytes(input[..8].try_into().unwrap());
+    let len = u64::from_le_bytes(input[8..].try_into().unwrap());
+    if len > MAX_MAP_BYTES {
+        return Err(BAD_ARGUMENT);
+    }
+    // Resolve and pin under the local IOSurface lock before taking CLIENTS.
+    // A fork takes those locks in the same order.
+    let pixels = iosurface::native_pixels(address, len).ok_or(BAD_ARGUMENT)?;
+    let mut state = clients();
+    let Some(c) = state.clients.get_mut(&id) else {
+        pixels.release();
+        return Err(NOT_OPEN);
+    };
+    let mut body = [0u8; 16];
+    body[..8].copy_from_slice(&pixels.offset.to_le_bytes());
+    body[8..].copy_from_slice(&len.to_le_bytes());
+    let output = match c.call_with_fd(IMPORT_SURFACE, 0, &body, out_max, false, Some(pixels.fd.as_raw_fd())) {
+        Ok((_, output, _)) => output,
+        Err(e) => {
+            if c.healthy {
+                pixels.release();
+            }
+            return Err(e);
+        }
+    };
+    let handle = output.as_slice().try_into().map(u64::from_le_bytes).map_err(|_| IPC_ERROR)?;
+    if handle == 0 || c.imports.contains_key(&handle) {
+        return Err(IPC_ERROR);
+    }
+    c.imports.insert(handle, SurfaceImport { pixels, permissions: 0 });
+    Ok(output)
+}
+
+pub fn map_memory(id: u64, token: u32) -> Result<(u64, u64), i32> {
+    let mut state = clients();
+    let c = state.clients.get_mut(&id).ok_or(NOT_OPEN)?;
+    let length = *c.leases.get(&token).ok_or(BAD_ARGUMENT)?;
+    if let Some(&map) = c.mappings.get(&token) {
+        return Ok(map);
+    }
+    let (reply, _, fd) = c.call(MAP_MEMORY, token, &[], 0, true)?;
+    let fd = fd.ok_or(IPC_ERROR)?;
+    let size = vm::round_up(length);
+    if reply.map_offset != 0 || reply.map_size != size {
+        return Err(IPC_ERROR);
+    }
+    // SAFETY: fstat initializes the local stat structure for the received descriptor.
+    let mut stat = unsafe { core::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0
+        || !matches!(u64::try_from(stat.st_size), Ok(bytes) if bytes >= size)
+    {
+        return Err(IPC_ERROR);
+    }
+    let addr = vm::allocate(size, vm::kAllocHint, vm::kPage);
+    if addr == 0 {
+        return Err(NO_MEMORY);
+    }
+    // SAFETY: allocate owns the guest range. The host supplies the matching BO's fd.
+    let result = unsafe {
+        libc::mmap(
+            addr as *mut libc::c_void,
+            size as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_FIXED | libc::MAP_SHARED,
+            fd.as_raw_fd(),
+            0,
+        )
+    };
+    if result == libc::MAP_FAILED {
+        vm::release(addr, size);
+        return Err(NO_MEMORY);
+    }
+    c.mappings.insert(token, (addr, size));
+    Ok((addr, size))
+}
+
+pub fn unmap_memory(id: u64, token: u32, addr: u64) -> Result<(), i32> {
+    let mut state = clients();
+    let c = state.clients.get_mut(&id).ok_or(NOT_OPEN)?;
+    let (base, size) = c.mappings.get(&token).copied().ok_or(BAD_ARGUMENT)?;
+    if base != addr {
+        return Err(BAD_ARGUMENT);
+    }
+    vm::release(base, size);
+    c.mappings.remove(&token);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_tunnel_unwraps_exactly_once() {
+        assert_eq!(untunnel(5, &[1, 2]), Ok((5, &[1, 2][..])));
+        let mut inner = TUNNEL_MAGIC.to_le_bytes().to_vec();
+        assert_eq!(untunnel(0, &inner), Err(BAD_ARGUMENT));
+        inner.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(untunnel(0, &inner), Ok((u32::MAX, &[][..])));
+        inner.extend_from_slice(&TUNNEL_MAGIC.to_le_bytes());
+        assert_eq!(untunnel(0, &inner), Ok((u32::MAX, &inner[8..])));
+    }
+}

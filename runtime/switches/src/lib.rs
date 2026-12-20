@@ -1008,6 +1008,7 @@ pub const KEYS: &[Key] = &[
     key("ikernel-refresh-source", Kind::Choice(&["kms", "legacy"])),
     flag("ikernel-gpu-deadline-submit"),
     flag("ikernel-gpu-trace-draws"),
+    flag("ikernel-native-adreno"),
     flag("ikernel-scanout-ubwc"),
     flag("ikernel-hdr"),
     flag("ikernel-jailbreak"),

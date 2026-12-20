@@ -74,6 +74,8 @@ pub struct Settings {
     pub gpu_deadline_submit: bool,
     /// ikernel-gpu-trace-draws=1 enables per-command-buffer timing and shader names.
     pub gpu_trace_draws: bool,
+    /// ikernel-native-adreno=1 enables the Calculator NativeAdreno trial on SM-X710.
+    pub native_adreno: bool,
     /// ikernel-scanout-ubwc=1|0 (1): UBWC scanout in `ikernel-gpuhost` (`0` sets `IKERNEL_SCANOUT_UBWC=0`)
     pub scanout_ubwc: bool,
     /// ikernel-hdr=1 enables negotiated BT.2020 scanout on supported DRM connectors.
@@ -106,6 +108,7 @@ const KEYS: &[&str] = &[
     "ikernel-refresh-source",
     "ikernel-gpu-deadline-submit",
     "ikernel-gpu-trace-draws",
+    "ikernel-native-adreno",
     "ikernel-scanout-ubwc",
     "ikernel-hdr",
     "ikernel-jailbreak",
@@ -135,6 +138,7 @@ impl Default for Settings {
             refresh_source: RefreshSource::Kms,
             gpu_deadline_submit: true,
             gpu_trace_draws: false,
+            native_adreno: false,
             scanout_ubwc: true,
             hdr: false,
             jailbreak: false,
@@ -217,6 +221,7 @@ impl Settings {
             }
             "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = parse_bool(value)?,
             "ikernel-gpu-trace-draws" => self.gpu_trace_draws = parse_bool(value)?,
+            "ikernel-native-adreno" => self.native_adreno = parse_bool(value)?,
             "ikernel-hdr" => self.hdr = parse_bool(value)?,
             "ikernel-scanout-ubwc" => self.scanout_ubwc = parse_bool(value)?,
             "ikernel-jailbreak" => self.jailbreak = parse_bool(value)?,
@@ -263,6 +268,7 @@ impl Settings {
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
                 "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = lower.gpu_deadline_submit,
                 "ikernel-gpu-trace-draws" => self.gpu_trace_draws = lower.gpu_trace_draws,
+                "ikernel-native-adreno" => self.native_adreno = lower.native_adreno,
                 "ikernel-hdr" => self.hdr = lower.hdr,
                 "ikernel-scanout-ubwc" => self.scanout_ubwc = lower.scanout_ubwc,
                 "ikernel-jailbreak" => self.jailbreak = lower.jailbreak,

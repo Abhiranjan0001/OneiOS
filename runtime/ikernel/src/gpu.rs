@@ -580,7 +580,7 @@ fn new_socket() -> Result<c_int, c_int> {
     }
 }
 
-fn connect_host(fd: c_int, path: &CStr) -> Result<(), c_int> {
+pub(crate) fn connect_host(fd: c_int, path: &CStr) -> Result<(), c_int> {
     // SAFETY: plain socket calls on a local sockaddr_un.
     unsafe {
         let mut addr: libc::sockaddr_un = core::mem::zeroed();
@@ -622,13 +622,25 @@ fn reply_recv_cap(op: gpulink::Op, struct_out_max: u64) -> usize {
 
 /// One request and its reply. The reply's bytes past its header land in `bytes`, a file it
 /// carries in *passed.
-fn exchange(
+pub(crate) fn exchange(
     fd: c_int,
     rq: &gpulink::Request,
     struct_in: *const c_void,
     rp: &mut gpulink::Reply,
     bytes: &mut Vec<u8>,
     passed: Option<&mut c_int>,
+) -> bool {
+    exchange_with_fd(fd, rq, struct_in, rp, bytes, passed, None)
+}
+
+pub(crate) fn exchange_with_fd(
+    fd: c_int,
+    rq: &gpulink::Request,
+    struct_in: *const c_void,
+    rp: &mut gpulink::Reply,
+    bytes: &mut Vec<u8>,
+    passed: Option<&mut c_int>,
+    send_fd: Option<c_int>,
 ) -> bool {
     let rq_size = size_of::<gpulink::Request>();
     let rp_size = size_of::<gpulink::Reply>();
@@ -641,6 +653,16 @@ fn exchange(
         let mut msg: libc::msghdr = core::mem::zeroed();
         msg.msg_iov = out.as_mut_ptr();
         msg.msg_iovlen = if rq.struct_in_size != 0 { 2 } else { 1 };
+        let mut out_control = [0u64; 4];
+        if let Some(send_fd) = send_fd {
+            msg.msg_control = out_control.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(size_of::<c_int>() as u32) as _;
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<c_int>() as u32) as _;
+            libc::CMSG_DATA(cmsg).cast::<c_int>().write_unaligned(send_fd);
+        }
         let mut n;
         loop {
             n = libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL);
@@ -680,14 +702,24 @@ fn exchange(
             return false;
         }
         let mut got: c_int = -1;
+        let mut valid_control = reply.msg_flags & libc::MSG_CTRUNC == 0;
         let mut cm = libc::CMSG_FIRSTHDR(&reply);
         while !cm.is_null() {
             if (*cm).cmsg_level == libc::SOL_SOCKET && (*cm).cmsg_type == libc::SCM_RIGHTS {
-                got = libc::CMSG_DATA(cm).cast::<c_int>().read_unaligned();
+                let payload = ((*cm).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
+                for i in 0..payload / size_of::<c_int>() {
+                    let received = libc::CMSG_DATA(cm).cast::<c_int>().add(i).read_unaligned();
+                    if got < 0 {
+                        got = received;
+                    } else {
+                        libc::close(received);
+                        valid_control = false;
+                    }
+                }
             }
             cm = libc::CMSG_NXTHDR(&reply, cm);
         }
-        let mut ok = n >= rp_size as isize && (reply.msg_flags & libc::MSG_TRUNC) == 0;
+        let mut ok = valid_control && n >= rp_size as isize && (reply.msg_flags & libc::MSG_TRUNC) == 0;
         if ok {
             *rp = recv_buf.cast::<gpulink::Reply>().read_unaligned();
             ok = rp_size + rp.struct_out_size as usize == n as usize && rp.scalars_out <= gpulink::kScalars;

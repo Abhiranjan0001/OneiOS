@@ -560,15 +560,17 @@ fn gpu_running(pid: libc::pid_t, failed: bool) -> bool {
 struct PanelLayout {
     scanout: Panel,
     guest: Panel,
+    x710: bool,
 }
 impl PanelLayout {
     fn new(model: &str, configured: Panel, physical: Option<(u32, u32)>, gpu: bool) -> Self {
-        if gpu && model == "SM-X710" && physical == Some((2560, 1600)) && configured.width > configured.height {
+        let x710 = model == "SM-X710";
+        if gpu && x710 && physical == Some((2560, 1600)) && configured.width > configured.height {
             let scanout = Panel { width: 2560, height: 1600, ..configured };
             let guest = Panel { width: configured.height, height: configured.width, ..configured };
-            Self { scanout, guest }
+            Self { scanout, guest, x710 }
         } else {
-            Self { scanout: configured, guest: configured }
+            Self { scanout: configured, guest: configured, x710 }
         }
     }
     fn turned(self) -> bool {
@@ -650,7 +652,30 @@ fn run_children(
             }
         }
     }
-    let argv = options::argv(s, layout.guest);
+    let mut argv = options::argv(s, layout.guest);
+    if let Some(path) = s.gpu_host().filter(|_| s.native_adreno && layout.x710) {
+        let socket = format!("@oneios-native-adreno-{}", std::process::id());
+        let host_argv = [path.to_owned(), "--native-adreno-socket".into(), socket.clone()];
+        match supervisor::spawn(&host_argv, &env, &policy.cfs_only()) {
+            Ok(child) => {
+                let mut log = childlog::reader(child.log);
+                let banner = format!("gpu-host: native-adreno listening on {socket}");
+                if childlog::wait_for(&mut log, 3000, &banner).is_ok() {
+                    // The last argv item names the guest entry point.
+                    let end = argv.len() - 1;
+                    argv.splice(
+                        end..end,
+                        ["--native-adreno-app".into(), "Calculator".into(), "--native-adreno-socket".into(), socket],
+                    );
+                    logi!("ikernel: NativeAdreno is available to Calculator");
+                } else {
+                    loge!("ikernel: the optional NativeAdreno listener did not become ready");
+                }
+                follow_thread_with_exit(log, "native-adreno", on_event.clone(), None);
+            }
+            Err(e) => loge!("ikernel: cannot start the optional NativeAdreno listener: {}", e),
+        };
+    }
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
     swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra() || layout.turned());

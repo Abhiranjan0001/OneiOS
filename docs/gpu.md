@@ -1,5 +1,10 @@
 # GPU: virtio-gpu 3D on the phone's Adreno
 
+The [Tab S9 NativeAdreno Metal trial](tab-s9.md#nativeadreno-metal-trial)
+connects one guest app to Android KGSL through the NativeAdreno ABI v2.
+The [host protocol](../runtime/ikernel-gpuhost/PROTOCOL.md#nativeadreno-abi-bring-up)
+describes the shared CPU buffer mappings and fence replies.
+
 For native iKernel, [guest IOSurface ownership](port-handoff/wallpaper-guest.md)
 describes how process teardown releases abandoned mappings while preserving
 surviving clients and Mach rights.

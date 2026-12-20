@@ -51,6 +51,7 @@ mod mach;
 mod macho;
 mod memobj;
 mod mig;
+mod native_adreno;
 mod path;
 mod proc;
 mod shm;
@@ -183,6 +184,8 @@ mod main_cpp {
             let mut display: *const c_char = null();
             let mut gpu_record: *const c_char = null();
             let mut gpu_host: *const c_char = null();
+            let mut native_adreno_app: *const c_char = null();
+            let mut native_adreno_socket: *const c_char = null();
             let mut scratch: *const c_char = null();
             let mut battery_socket: *const c_char = null();
             let mut torch_socket: *const c_char = null();
@@ -327,6 +330,12 @@ mod main_cpp {
                 } else if eq(a, c"--gpu") && has {
                     i += 1;
                     gpu_host = arg(i);
+                } else if eq(a, c"--native-adreno-app") && has {
+                    i += 1;
+                    native_adreno_app = arg(i);
+                } else if eq(a, c"--native-adreno-socket") && has {
+                    i += 1;
+                    native_adreno_socket = arg(i);
                 } else if eq(a, c"--gpu-not") && has {
                     i += 1;
                     gpu::keep_from(cstr(arg(i)));
@@ -355,6 +364,13 @@ mod main_cpp {
                 path::set_shm_parent(cstr(scratch));
             }
             path::set_root(cstr(root));
+            if (!native_adreno_app.is_null() || !native_adreno_socket.is_null())
+                && (native_adreno_app.is_null()
+                    || native_adreno_socket.is_null()
+                    || !crate::native_adreno::configure(cstr(native_adreno_app), cstr(native_adreno_socket)))
+            {
+                usage();
+            }
             crate::carplay::init_from_env();
             if !carplay_socket.is_null() || !avc_socket.is_null() {
                 crate::carplay::set_enabled(true);
