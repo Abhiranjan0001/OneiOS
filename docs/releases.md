@@ -1,5 +1,19 @@
 # Releases
 
+## v0.1.107
+
+**iKernel is now the recommended default runtime engine on supported iOS 27 phones, and Gunyah is clearly marked very experimental / not recommended and opt-in only.** Update the OneOS APK (`0.5.213`, versionCode `342`) and OneiOS runtime (`0.1.107`). **Host-tested and cross-built only; not yet booted on a phone.**
+
+### Runtime Engine Defaults & Picker ([f292c19c](https://github.com/akshaynexus/OneiOS/commit/f292c19c), [OneOS 5d7e3128](https://github.com/akshaynexus/OneOS/commit/5d7e3128))
+
+- **iKernel (`Native`) recommended and selected by default on supported iOS 27 phones.** On supported iOS 27 devices (Galaxy S24 Ultra, S25/S25+/S25 Ultra, S26/S26 Ultra, S23 series, Z Fold5/6/7, Z Flip5/7, and compatible devices), OneOS automatically selects **iKernel (Native) · Recommended** as soon as a runtime with `bin/ikernel` and `bin/ikernel-gpuhost` is staged, without overriding explicit Hosted XNU or Gunyah choices. Hosted-only devices (Galaxy A35, A55, A56, S22+, or `20F66` images) stay on **Hosted XNU**.
+- **Engine picker reordered to match stability.** **Runtime engine** now lists **iKernel (Native) · Recommended** at the top, **Hosted XNU** in the middle above Gunyah, and **Gunyah (native VM · Very experimental · Not recommended)** at the bottom.
+- **Gunyah is opt-in only and clearly warned everywhere.** Removed automatic Gunyah selection on every phone (including Galaxy S25), enabled the one-time experimental/not-recommended disclaimer on all phones before first opt-in, and hid **Prepare Gunyah guest** on the main iOS page unless Gunyah is explicitly selected.
+
+### Included from `v0.1.106`
+
+- iOS 27.3 (`24C69`) default image across Hosted XNU and iKernel, direct `24C69` iKernel preparation, overhauled iOS storage management, `#436` AppUpdater busy-check fix, and `#435` Gunyah hugepage preflight/early-boot settings & plain-English error messages.
+
 ## v0.1.106
 
 **iOS 27.3 (`24C69`) is now the default image across Hosted XNU and iKernel, iOS storage management lets you see and delete unused images/engines cleanly, and fixes for in-app update errors ([#436](https://github.com/akshaynexus/OneiOS/issues/436)) and Gunyah hugepage preflight ([#435](https://github.com/akshaynexus/OneiOS/issues/435)).** Update both the OneiOS runtime (`0.1.106`) and the OneOS APK (`0.5.212`, versionCode `341`). **Host-tested and cross-built only; not yet booted on a phone.**
