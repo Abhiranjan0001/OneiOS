@@ -1213,9 +1213,16 @@ impl Host {
         }
         unsafe {
             let name = CString::new("idroid-surfaces").unwrap();
-            let fd = libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC as c_uint) as RawFd;
+            let fd = libc::syscall(
+                libc::SYS_memfd_create,
+                name.as_ptr(),
+                (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as c_uint,
+            ) as RawFd;
             let mut at = libc::MAP_FAILED;
             if fd >= 0 && libc::ftruncate(fd, surface_ram_bytes as libc::off_t) == 0 {
+                // Keep imported offsets valid without preventing writable mappings or hole punches.
+                // Reims can still use the arena if the optional NativeAdreno import seal fails.
+                let _ = libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK);
                 at = libc::mmap(
                     std::ptr::null_mut(),
                     surface_ram_bytes as usize,

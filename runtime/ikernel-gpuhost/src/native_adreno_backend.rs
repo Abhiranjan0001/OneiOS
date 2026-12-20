@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
 
 use crate::native_adreno::{
     self, AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, AbiWaitFence, Access, Ib, ScopedImport,
@@ -35,12 +35,26 @@ pub trait KgslBackend {
     fn import_dmabuf_fd(&mut self, _fd: RawFd, _req: AbiBoImport) -> io::Result<(u64, u64)> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "dma-buf fd import not supported by backend"))
     }
+    /// Retain a shared IOSurface backing range until the buffer is freed.
+    fn import_surface(&mut self, _fd: BorrowedFd<'_>, _offset: u64, _bytes: u64) -> io::Result<u64> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "IOSurface fd import not supported by backend"))
+    }
     fn map_bo(&mut self, backend_handle: u64, req: AbiBoMap) -> io::Result<u64>;
+    fn cpu_backing(&self, _backend_handle: u64) -> io::Result<(OwnedFd, u64)> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "CPU backing unavailable"))
+    }
     fn free_bo(&mut self, backend_handle: u64) -> io::Result<()>;
     fn create_queue(&mut self) -> io::Result<u64>;
     fn close_queue(&mut self, backend_queue: u64) -> io::Result<()>;
     fn submit_ibs(&mut self, backend_queue: u64, ibs: &[Ib], wait_fence: u64) -> io::Result<u64>;
     fn wait_fence(&mut self, fence: u64, timeout_ns: u64) -> io::Result<bool>;
+    /// Detach all GPU contexts before the caller releases shared surface references.
+    fn drain(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn retired_prefix(&self) -> Option<u64> {
+        None
+    }
     fn timestamp(&self) -> io::Result<u64>;
     fn status(&self) -> BackendStatus;
 }
@@ -172,6 +186,18 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
         Ok((handle, gpuaddr))
     }
 
+    pub fn import_surface(&mut self, fd: BorrowedFd<'_>, offset: u64, bytes: u64) -> io::Result<u64> {
+        if bytes == 0
+            || bytes > self.backend.params().max_bo_bytes
+            || (offset | bytes) & (PAGE_BYTES - 1) != 0
+            || offset.checked_add(bytes).is_none()
+        {
+            return Err(invalid("invalid IOSurface backing range"));
+        }
+        let backend_handle = self.backend.import_surface(fd, offset, bytes)?;
+        Ok(self.insert_bo(backend_handle, bytes, true))
+    }
+
     fn insert_bo(&mut self, backend_handle: u64, bytes: u64, is_import: bool) -> u64 {
         let handle = self.next_handle;
         self.next_handle += 1;
@@ -204,10 +230,27 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
         Ok(iova)
     }
 
+    pub fn cpu_backing(&self, handle: u64) -> io::Result<(OwnedFd, u64)> {
+        let bo = self.bos.get(&handle).ok_or_else(|| not_found("unknown BO handle"))?;
+        if bo.is_import || bo.mapped_iova.is_none() {
+            return Err(invalid("CPU backing needs a mapped, owned BO"));
+        }
+        self.backend.cpu_backing(bo.backend_handle)
+    }
+
+    pub fn has_bo(&self, handle: u64) -> bool {
+        self.bos.contains_key(&handle)
+    }
+
+    pub fn drain(&mut self) -> io::Result<()> {
+        self.backend.drain()
+    }
+
     pub fn bo_free(&mut self, handle: u64) -> io::Result<()> {
-        let entry = self.bos.remove(&handle).ok_or_else(|| not_found("unknown BO handle"))?;
-        let _ = (entry.is_import, entry.last_fence);
-        self.backend.free_bo(entry.backend_handle)
+        let entry = self.bos.get(&handle).ok_or_else(|| not_found("unknown BO handle"))?;
+        self.backend.free_bo(entry.backend_handle)?;
+        self.bos.remove(&handle);
+        Ok(())
     }
 
     pub fn create_queue(&mut self) -> io::Result<u64> {
@@ -222,8 +265,10 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
         if queue == 0 {
             return Err(invalid("cannot close default queue 0"));
         }
-        let backend_queue = self.queues.remove(&queue).ok_or_else(|| not_found("unknown queue"))?;
-        self.backend.close_queue(backend_queue)
+        let backend_queue = *self.queues.get(&queue).ok_or_else(|| not_found("unknown queue"))?;
+        self.backend.close_queue(backend_queue)?;
+        self.queues.remove(&queue);
+        Ok(())
     }
 
     /// Decode and submit a Method 5 (`Submit` / `SubmitScoped`) record.
@@ -243,8 +288,8 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
             return Err(invalid("unknown or future fence"));
         }
         let done = self.backend.wait_fence(req.fence, req.timeout_ns)?;
-        if done && req.fence > self.retired_fence {
-            self.retired_fence = req.fence;
+        if done {
+            self.retired_fence = self.backend.retired_prefix().unwrap_or(self.retired_fence.max(req.fence));
             self.refresh_status();
         }
         Ok(done)
@@ -272,6 +317,11 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
         self.validate_scoped(&submit.scoped)?;
         self.validate_accesses(&submit.accesses)?;
 
+        if submit.wait_fence != 0
+            && !self.wait_fence(AbiWaitFence { fence: submit.wait_fence, timeout_ns: submit.wait_timeout_ns })?
+        {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "submit dependency has not retired"));
+        }
         let fence = self.backend.submit_ibs(backend_queue, &resolved_ibs, submit.wait_fence)?;
         if fence == 0 {
             return Err(io::Error::other("backend returned zero fence"));
@@ -299,6 +349,9 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
     fn validate_scoped(&self, scoped: &[ScopedImport]) -> io::Result<()> {
         for s in scoped {
             let entry = self.bos.get(&s.handle).ok_or_else(|| not_found("scoped import references unknown BO"))?;
+            if !entry.is_import {
+                return Err(invalid("scoped import references an owned BO"));
+            }
             let base = entry.mapped_iova.ok_or_else(|| invalid("scoped import references unmapped BO"))?;
             if s.iova != base {
                 return Err(invalid("scoped import IOVA does not match BO mapping base"));

@@ -243,4 +243,20 @@ import and checks GPU execution independently of guest Metal and scanout.
 The standalone `--native-adreno-socket PATH` listener accepts peers with
 the same Linux UID. It opens a separate KGSL session for each connection,
 serves peers in order, and destroys the context and buffers on disconnect.
-The guest Metal client still needs to be wired to this socket.
+The iKernel trial connects Calculator to this listener. After OPEN, METHOD
+requests carry NativeAdreno ABI v2 structure bodies and the returned client
+ID and key. The guest strips the NTNL envelope before sending the request.
+
+Method 13 returns the CPU mapping token and byte length for an owned BO.
+Operation 15 takes the token in `selector` and returns the sealed-size
+shared backing with SCM_RIGHTS, offset zero, and the mapping length.
+Method 14 releases the token, which lets Method 4 free the BO. Guest
+CPU mappings use the same pages that KGSL maps into the GPU address
+space. A fence wait returns success once retired or `kIOReturnTimeout`.
+
+Operation 16 imports a pinned, linear IOSurface range from the Reims
+arena. The body carries its byte offset and length as two little-endian
+`u64` values. The arena fd travels via SCM_RIGHTS, and the reply carries
+the BO handle. Method 3 maps it at the address chosen by Turnip.
+Operation 17 closes the session and acknowledges successful KGSL
+context teardown so the guest can release its surface references.

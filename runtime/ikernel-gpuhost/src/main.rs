@@ -622,11 +622,11 @@ fn main() {
                     }
                 };
                 // An EOF drops this peer's context and buffers before the next connection opens.
-                let mut session = gpuhost::native_adreno_backend::NativeAdrenoSession::new(backend, default_q);
+                let session = gpuhost::native_adreno_backend::NativeAdrenoSession::new(backend, default_q);
                 let id = next_client;
                 next_client += 1;
                 let key = id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
-                gpuhost::native_adreno_link::serve_connection(peer, &mut session, id, key);
+                gpuhost::native_adreno_link::serve_connection(peer, session, id, key);
                 unsafe { libc::close(peer) };
             }
             unsafe { libc::close(listener) };

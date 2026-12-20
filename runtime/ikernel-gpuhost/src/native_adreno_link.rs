@@ -7,15 +7,16 @@
 //! `METHOD_BO_IMPORT` via [`recv_fd_msg`](crate::native_adreno_kgsl::recv_fd_msg).
 //! Kept completely separate from the default `reims-vgpu` `--gpu` host path.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 
 use crate::gpulink;
 use crate::native_adreno::{
-    AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, AbiWaitFence, SharedStatus, METHOD_BO_ALLOC,
-    METHOD_BO_FREE, METHOD_BO_IMPORT, METHOD_BO_MAP, METHOD_CLOSE_QUEUE, METHOD_CREATE_QUEUE, METHOD_GET_DEVICE_INFO,
-    METHOD_GET_STATUS, METHOD_GET_TIMESTAMP, METHOD_QUERY, METHOD_SUBMIT, METHOD_SUBMIT_MANIFEST_FLEX,
-    METHOD_WAIT_FENCE,
+    AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, AbiWaitFence, METHOD_BO_ALLOC, METHOD_BO_CPU_MAP,
+    METHOD_BO_CPU_UNMAP, METHOD_BO_FREE, METHOD_BO_IMPORT, METHOD_BO_MAP, METHOD_CLOSE_QUEUE, METHOD_CREATE_QUEUE,
+    METHOD_GET_DEVICE_INFO, METHOD_GET_METADATA, METHOD_GET_STATUS, METHOD_GET_TIMESTAMP, METHOD_QUERY,
+    METHOD_SET_METADATA, METHOD_SUBMIT, METHOD_SUBMIT_MANIFEST_FLEX, METHOD_WAIT_FENCE,
 };
 use crate::native_adreno_backend::{KgslBackend, NativeAdrenoSession};
 use crate::native_adreno_kgsl::recv_fd_msg;
@@ -26,6 +27,11 @@ const K_IO_RETURN_BAD_ARGUMENT: i32 = 0xe000_02c2_u32 as i32;
 const K_IO_RETURN_UNSUPPORTED: i32 = 0xe000_02c7_u32 as i32;
 const K_IO_RETURN_NOT_OPEN: i32 = 0xe000_02cd_u32 as i32;
 const K_IO_RETURN_NOT_FOUND: i32 = 0xe000_02f0_u32 as i32;
+const K_IO_RETURN_TIMEOUT: i32 = 0xe000_02d6_u32 as i32;
+const K_IO_RETURN_BUSY: i32 = 0xe000_02d5_u32 as i32;
+const MAP_MEMORY: u32 = 15;
+const IMPORT_SURFACE: u32 = 16;
+const CLOSE_SESSION: u32 = 17;
 
 fn le_u32(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
@@ -40,6 +46,8 @@ fn io_err_to_ioret(err: &io::Error) -> i32 {
         io::ErrorKind::InvalidInput => K_IO_RETURN_BAD_ARGUMENT,
         io::ErrorKind::NotFound => K_IO_RETURN_NOT_FOUND,
         io::ErrorKind::Unsupported => K_IO_RETURN_UNSUPPORTED,
+        io::ErrorKind::TimedOut => K_IO_RETURN_TIMEOUT,
+        io::ErrorKind::WouldBlock | io::ErrorKind::ResourceBusy => K_IO_RETURN_BUSY,
         _ => K_IO_RETURN_ERROR,
     }
 }
@@ -71,30 +79,18 @@ fn encode_device_info(d: &AbiDeviceInfo) -> [u8; 64] {
     b
 }
 
-fn encode_shared_status(s: &SharedStatus) -> [u8; 64] {
-    let mut b = [0u8; 64];
-    b[0..4].copy_from_slice(&s.magic.to_le_bytes());
-    b[4..8].copy_from_slice(&s.version.to_le_bytes());
-    b[8..12].copy_from_slice(&s.seq.to_le_bytes());
-    b[12..16].copy_from_slice(&s.flags.to_le_bytes());
-    b[16..20].copy_from_slice(&s.submitted.to_le_bytes());
-    b[20..24].copy_from_slice(&s.global_retired.to_le_bytes());
-    b[24..28].copy_from_slice(&s.ring_retired[0].to_le_bytes());
-    b[28..32].copy_from_slice(&s.ring_retired[1].to_le_bytes());
-    b[32..36].copy_from_slice(&s.fault_epoch.to_le_bytes());
-    b[36..40].copy_from_slice(&s.suspends.to_le_bytes());
-    b[40..44].copy_from_slice(&s.recovery_epoch.to_le_bytes());
-    for (i, v) in s.reserved.iter().enumerate() {
-        b[44 + i * 4..48 + i * 4].copy_from_slice(&v.to_le_bytes());
-    }
-    b
+#[derive(Default)]
+struct Connection {
+    opened: bool,
+    cpu_tokens: BTreeSet<u32>,
+    metadata: BTreeMap<u64, Vec<u8>>,
 }
 
 /// Dispatch one `gpulink::Request` (+ optional `SCM_RIGHTS` fd) into a [`NativeAdrenoSession`].
 #[allow(clippy::too_many_arguments)]
-pub fn dispatch_request<B: KgslBackend>(
+fn dispatch_request<B: KgslBackend>(
     session: &mut NativeAdrenoSession<B>,
-    opened: &mut bool,
+    connection: &mut Connection,
     client_id: u64,
     client_key: u64,
     rq: &gpulink::Request,
@@ -107,20 +103,39 @@ pub fn dispatch_request<B: KgslBackend>(
 
     match rq.op {
         gpulink::OPEN => {
-            if *opened {
+            if connection.opened || rq.struct_in_size != 0 || rq.scalars_in != 0 || dmabuf_fd.is_some() {
                 rp.result = K_IO_RETURN_BAD_ARGUMENT;
             } else {
-                *opened = true;
+                connection.opened = true;
                 rp.client = client_id;
                 rp.key = client_key;
             }
         }
         gpulink::METHOD => {
-            if !*opened {
+            if !connection.opened || rq.client != client_id || rq.key != client_key {
                 rp.result = K_IO_RETURN_NOT_OPEN;
             } else {
-                rp.result = dispatch_method(session, rq, struct_in, dmabuf_fd, &mut rp, struct_out);
+                rp.result = dispatch_method(session, connection, rq, struct_in, dmabuf_fd, struct_out);
             }
+        }
+        IMPORT_SURFACE => {
+            rp.result = if !connection.opened || rq.client != client_id || rq.key != client_key {
+                K_IO_RETURN_NOT_OPEN
+            } else if rq.selector != 0 || rq.scalars_in != 0 || struct_in.len() != 16 || rq.struct_out_max < 8 {
+                K_IO_RETURN_BAD_ARGUMENT
+            } else if let Some(fd) = dmabuf_fd {
+                let offset = le_u64(struct_in, 0);
+                let bytes = le_u64(struct_in, 8);
+                match session.import_surface(fd.as_fd(), offset, bytes) {
+                    Ok(handle) => {
+                        struct_out.extend_from_slice(&handle.to_le_bytes());
+                        K_IO_RETURN_SUCCESS
+                    }
+                    Err(e) => io_err_to_ioret(&e),
+                }
+            } else {
+                K_IO_RETURN_BAD_ARGUMENT
+            };
         }
         _ => {
             rp.result = K_IO_RETURN_UNSUPPORTED;
@@ -133,12 +148,36 @@ pub fn dispatch_request<B: KgslBackend>(
 
 fn dispatch_method<B: KgslBackend>(
     session: &mut NativeAdrenoSession<B>,
+    connection: &mut Connection,
     rq: &gpulink::Request,
     struct_in: &[u8],
     dmabuf_fd: Option<&OwnedFd>,
-    rp: &mut gpulink::Reply,
     struct_out: &mut Vec<u8>,
 ) -> i32 {
+    let (input_size, output_size) = match rq.selector {
+        METHOD_QUERY => (Some(0), 24),
+        METHOD_GET_DEVICE_INFO => (Some(0), 64),
+        METHOD_GET_STATUS => (Some(0), 16),
+        METHOD_GET_TIMESTAMP => (Some(0), 8),
+        METHOD_GET_METADATA => (Some(80), 80),
+        METHOD_SET_METADATA => (Some(80), 0),
+        METHOD_BO_ALLOC => (Some(16), 8),
+        METHOD_BO_IMPORT => (Some(16), 8),
+        METHOD_BO_MAP => (Some(32), 8),
+        METHOD_BO_FREE | METHOD_CLOSE_QUEUE => (Some(8), 0),
+        METHOD_CREATE_QUEUE => (Some(8), 8),
+        METHOD_WAIT_FENCE | METHOD_BO_CPU_UNMAP => (Some(16), 0),
+        METHOD_BO_CPU_MAP => (Some(8), 16),
+        METHOD_SUBMIT | METHOD_SUBMIT_MANIFEST_FLEX => (None, 8),
+        _ => return K_IO_RETURN_UNSUPPORTED,
+    };
+    if rq.scalars_in != 0
+        || input_size.is_some_and(|n| n != struct_in.len())
+        || rq.struct_out_max < output_size
+        || (dmabuf_fd.is_some() && rq.selector != METHOD_BO_IMPORT)
+    {
+        return K_IO_RETURN_BAD_ARGUMENT;
+    }
     match rq.selector {
         METHOD_QUERY => {
             let p = session.query_params();
@@ -151,18 +190,48 @@ fn dispatch_method<B: KgslBackend>(
             K_IO_RETURN_SUCCESS
         }
         METHOD_GET_STATUS => {
-            let st = session.shared_status();
-            struct_out.extend_from_slice(&encode_shared_status(&st));
+            let st = session.backend().status();
+            struct_out.extend_from_slice(&st.faults.to_le_bytes());
+            struct_out.extend_from_slice(&st.suspends.to_le_bytes());
             K_IO_RETURN_SUCCESS
         }
         METHOD_GET_TIMESTAMP => match session.timestamp() {
             Ok(ts) => {
-                rp.scalars_out = 1;
-                rp.out[0] = ts;
+                struct_out.extend_from_slice(&ts.to_le_bytes());
                 K_IO_RETURN_SUCCESS
             }
             Err(e) => io_err_to_ioret(&e),
         },
+        METHOD_GET_METADATA | METHOD_SET_METADATA => {
+            let handle = le_u64(struct_in, 0);
+            let size = le_u32(struct_in, 8) as usize;
+            if size > 64 || le_u32(struct_in, 12) != 0 || !session.has_bo(handle) {
+                return K_IO_RETURN_BAD_ARGUMENT;
+            }
+            if rq.selector == METHOD_SET_METADATA {
+                let value = &struct_in[16..16 + size];
+                // Reims shares linear IOSurface pixels. UBWC registration changes the underlying layout.
+                if value.starts_with(b"UBWC") || value.starts_with(b"UBW4") {
+                    return K_IO_RETURN_UNSUPPORTED;
+                }
+                if value.is_empty() {
+                    connection.metadata.remove(&handle);
+                } else {
+                    connection.metadata.insert(handle, value.to_vec());
+                }
+            } else {
+                let value = connection.metadata.get(&handle).map_or(&[][..], Vec::as_slice);
+                if value.len() > size {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                struct_out.extend_from_slice(&handle.to_le_bytes());
+                struct_out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                struct_out.extend_from_slice(&0u32.to_le_bytes());
+                struct_out.extend_from_slice(value);
+                struct_out.resize(80, 0);
+            }
+            K_IO_RETURN_SUCCESS
+        }
         METHOD_BO_ALLOC => {
             if struct_in.len() != 16 {
                 return K_IO_RETURN_BAD_ARGUMENT;
@@ -174,8 +243,7 @@ fn dispatch_method<B: KgslBackend>(
             };
             match session.bo_alloc(req) {
                 Ok(handle) => {
-                    rp.scalars_out = 1;
-                    rp.out[0] = handle;
+                    struct_out.extend_from_slice(&handle.to_le_bytes());
                     K_IO_RETURN_SUCCESS
                 }
                 Err(e) => io_err_to_ioret(&e),
@@ -188,10 +256,8 @@ fn dispatch_method<B: KgslBackend>(
             let req = AbiBoImport { address: le_u64(struct_in, 0), bytes: le_u64(struct_in, 8) };
             if let Some(fd) = dmabuf_fd {
                 match session.bo_import_fd(fd.as_raw_fd(), req) {
-                    Ok((handle, gpuaddr)) => {
-                        rp.scalars_out = 2;
-                        rp.out[0] = handle;
-                        rp.out[1] = gpuaddr;
+                    Ok((handle, _)) => {
+                        struct_out.extend_from_slice(&handle.to_le_bytes());
                         K_IO_RETURN_SUCCESS
                     }
                     Err(e) => io_err_to_ioret(&e),
@@ -199,8 +265,7 @@ fn dispatch_method<B: KgslBackend>(
             } else {
                 match session.bo_import(req) {
                     Ok(handle) => {
-                        rp.scalars_out = 1;
-                        rp.out[0] = handle;
+                        struct_out.extend_from_slice(&handle.to_le_bytes());
                         K_IO_RETURN_SUCCESS
                     }
                     Err(e) => io_err_to_ioret(&e),
@@ -221,51 +286,70 @@ fn dispatch_method<B: KgslBackend>(
             };
             match session.bo_map(req) {
                 Ok(iova) => {
-                    rp.scalars_out = 1;
-                    rp.out[0] = iova;
+                    struct_out.extend_from_slice(&iova.to_le_bytes());
                     K_IO_RETURN_SUCCESS
                 }
                 Err(e) => io_err_to_ioret(&e),
             }
         }
-        METHOD_BO_FREE => {
-            if rq.scalars_in < 1 {
-                return K_IO_RETURN_BAD_ARGUMENT;
-            }
-            match session.bo_free(rq.input[0]) {
-                Ok(()) => K_IO_RETURN_SUCCESS,
+        METHOD_BO_CPU_MAP => {
+            let handle = le_u64(struct_in, 0);
+            let Ok(token @ 1..) = u32::try_from(handle) else { return K_IO_RETURN_BAD_ARGUMENT };
+            match session.cpu_backing(handle) {
+                Ok((_, bytes)) => {
+                    if !connection.cpu_tokens.insert(token) {
+                        return K_IO_RETURN_BUSY;
+                    }
+                    struct_out.extend_from_slice(&token.to_le_bytes());
+                    struct_out.extend_from_slice(&0u32.to_le_bytes());
+                    struct_out.extend_from_slice(&bytes.to_le_bytes());
+                    K_IO_RETURN_SUCCESS
+                }
                 Err(e) => io_err_to_ioret(&e),
             }
         }
-        METHOD_CREATE_QUEUE => match session.create_queue() {
+        METHOD_BO_CPU_UNMAP => {
+            let handle = le_u64(struct_in, 0);
+            let token = le_u32(struct_in, 8);
+            if handle != u64::from(token) || le_u32(struct_in, 12) != 0 || !connection.cpu_tokens.remove(&token) {
+                return K_IO_RETURN_BAD_ARGUMENT;
+            }
+            K_IO_RETURN_SUCCESS
+        }
+        METHOD_BO_FREE => {
+            let handle = le_u64(struct_in, 0);
+            if u32::try_from(handle).is_ok_and(|token| connection.cpu_tokens.contains(&token)) {
+                return K_IO_RETURN_BUSY;
+            }
+            match session.bo_free(handle) {
+                Ok(()) => {
+                    connection.metadata.remove(&handle);
+                    K_IO_RETURN_SUCCESS
+                }
+                Err(e) => io_err_to_ioret(&e),
+            }
+        }
+        METHOD_CREATE_QUEUE if le_u64(struct_in, 0) == 0 => match session.create_queue() {
             Ok(q) => {
-                rp.scalars_out = 1;
-                rp.out[0] = q;
+                struct_out.extend_from_slice(&q.to_le_bytes());
                 K_IO_RETURN_SUCCESS
             }
             Err(e) => io_err_to_ioret(&e),
         },
-        METHOD_CLOSE_QUEUE => {
-            if rq.scalars_in < 1 {
-                return K_IO_RETURN_BAD_ARGUMENT;
-            }
-            match session.close_queue(rq.input[0]) {
-                Ok(()) => K_IO_RETURN_SUCCESS,
-                Err(e) => io_err_to_ioret(&e),
-            }
-        }
+        METHOD_CLOSE_QUEUE => match session.close_queue(le_u64(struct_in, 0)) {
+            Ok(()) => K_IO_RETURN_SUCCESS,
+            Err(e) => io_err_to_ioret(&e),
+        },
         METHOD_SUBMIT => match session.submit_method_5(struct_in) {
             Ok(fence) => {
-                rp.scalars_out = 1;
-                rp.out[0] = fence;
+                struct_out.extend_from_slice(&fence.to_le_bytes());
                 K_IO_RETURN_SUCCESS
             }
             Err(e) => io_err_to_ioret(&e),
         },
         METHOD_SUBMIT_MANIFEST_FLEX => match session.submit_method_21(struct_in) {
             Ok(fence) => {
-                rp.scalars_out = 1;
-                rp.out[0] = fence;
+                struct_out.extend_from_slice(&fence.to_le_bytes());
                 K_IO_RETURN_SUCCESS
             }
             Err(e) => io_err_to_ioret(&e),
@@ -276,11 +360,8 @@ fn dispatch_method<B: KgslBackend>(
             }
             let req = AbiWaitFence { fence: le_u64(struct_in, 0), timeout_ns: le_u64(struct_in, 8) };
             match session.wait_fence(req) {
-                Ok(done) => {
-                    rp.scalars_out = 1;
-                    rp.out[0] = u64::from(done);
-                    K_IO_RETURN_SUCCESS
-                }
+                Ok(true) => K_IO_RETURN_SUCCESS,
+                Ok(false) => K_IO_RETURN_TIMEOUT,
                 Err(e) => io_err_to_ioret(&e),
             }
         }
@@ -288,7 +369,7 @@ fn dispatch_method<B: KgslBackend>(
     }
 }
 
-fn send_reply(fd: RawFd, rp: &gpulink::Reply, struct_out: &[u8]) -> bool {
+fn send_reply(fd: RawFd, rp: &gpulink::Reply, struct_out: &[u8], backing: Option<&OwnedFd>) -> bool {
     let header = rp.encode();
     let iov = [
         libc::iovec { iov_base: header.as_ptr() as *mut _, iov_len: header.len() },
@@ -297,6 +378,19 @@ fn send_reply(fd: RawFd, rp: &gpulink::Reply, struct_out: &[u8]) -> bool {
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = iov.as_ptr() as *mut _;
     msg.msg_iovlen = if struct_out.is_empty() { 1 } else { 2 };
+    let mut control = [0usize; 4];
+    if let Some(backing) = backing {
+        // SAFETY: The aligned buffer has room for the SCM_RIGHTS header and one fd.
+        unsafe {
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(size_of::<RawFd>() as _) as _;
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as _) as _;
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            libc::CMSG_DATA(cmsg).cast::<RawFd>().write_unaligned(backing.as_raw_fd());
+        }
+    }
     // SAFETY: Valid connected SOCK_SEQPACKET fd and stack-backed iovec slices.
     let n = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) };
     n == (gpulink::REPLY_SIZE + struct_out.len()) as isize
@@ -305,11 +399,11 @@ fn send_reply(fd: RawFd, rp: &gpulink::Reply, struct_out: &[u8]) -> bool {
 /// Serve one `SOCK_SEQPACKET` connection until EOF or malformed framing.
 pub fn serve_connection<B: KgslBackend>(
     fd: RawFd,
-    session: &mut NativeAdrenoSession<B>,
+    mut session: NativeAdrenoSession<B>,
     client_id: u64,
     client_key: u64,
 ) {
-    let mut opened = false;
+    let mut connection = Connection::default();
     let mut packet = vec![0u8; gpulink::REQUEST_SIZE + gpulink::STRUCT_MAX];
     let mut struct_out = Vec::new();
     loop {
@@ -328,9 +422,51 @@ pub fn serve_connection<B: KgslBackend>(
             break;
         }
         let struct_in = &packet[gpulink::REQUEST_SIZE..n];
+        if rq.op == CLOSE_SESSION
+            && connection.opened
+            && rq.client == client_id
+            && rq.key == client_key
+            && rq.selector == 0
+            && rq.scalars_in == 0
+            && struct_in.is_empty()
+            && dmabuf_fd.is_none()
+        {
+            // KGSL owns imported pages until its contexts have been destroyed. Only then can the guest
+            // release its IOSurface references and let its allocator reuse the ranges.
+            let result = session.drain().err().as_ref().map_or(0, io_err_to_ioret);
+            drop(session);
+            let reply = gpulink::Reply { result, ..Default::default() };
+            let _ = send_reply(fd, &reply, &[], None);
+            return;
+        }
+        if rq.op == MAP_MEMORY {
+            let mut reply = gpulink::Reply::default();
+            let mut backing = None;
+            if !connection.opened || rq.client != client_id || rq.key != client_key {
+                reply.result = K_IO_RETURN_NOT_OPEN;
+            } else if !connection.cpu_tokens.contains(&rq.selector)
+                || !struct_in.is_empty()
+                || rq.scalars_in != 0
+                || dmabuf_fd.is_some()
+            {
+                reply.result = K_IO_RETURN_BAD_ARGUMENT;
+            } else {
+                match session.cpu_backing(u64::from(rq.selector)) {
+                    Ok((fd, bytes)) => {
+                        reply.map_size = bytes;
+                        backing = Some(fd);
+                    }
+                    Err(e) => reply.result = io_err_to_ioret(&e),
+                }
+            }
+            if !send_reply(fd, &reply, &[], backing.as_ref()) {
+                break;
+            }
+            continue;
+        }
         let rp = dispatch_request(
-            session,
-            &mut opened,
+            &mut session,
+            &mut connection,
             client_id,
             client_key,
             &rq,
@@ -338,7 +474,7 @@ pub fn serve_connection<B: KgslBackend>(
             dmabuf_fd.as_ref(),
             &mut struct_out,
         );
-        if !send_reply(fd, &rp, &struct_out) {
+        if !send_reply(fd, &rp, &struct_out, None) {
             break;
         }
     }
@@ -405,6 +541,10 @@ mod tests {
             Ok(())
         }
 
+        fn cpu_backing(&self, _backend_handle: u64) -> io::Result<(OwnedFd, u64)> {
+            Ok((std::fs::File::open("/dev/zero")?.into(), 16384))
+        }
+
         fn create_queue(&mut self) -> io::Result<u64> {
             self.next_q += 1;
             Ok(self.next_q)
@@ -440,7 +580,7 @@ mod tests {
     #[test]
     fn dispatches_open_import_fd_and_method_21() {
         let mut session = NativeAdrenoSession::new(MockKgsl::default(), 9);
-        let mut opened = false;
+        let mut connection = Connection::default();
         let mut out = Vec::new();
 
         // METHOD before OPEN fails with NOT_OPEN.
@@ -448,23 +588,26 @@ mod tests {
             magic: gpulink::MAGIC,
             op: gpulink::METHOD,
             selector: METHOD_QUERY,
+            client: 1,
+            key: 7,
+            struct_out_max: 24,
             ..Default::default()
         };
-        let rp = dispatch_request(&mut session, &mut opened, 1, 7, &q_req, &[], None, &mut out);
+        let rp = dispatch_request(&mut session, &mut connection, 1, 7, &q_req, &[], None, &mut out);
         assert_eq!(rp.result, K_IO_RETURN_NOT_OPEN);
 
         // OPEN succeeds.
         let open_req = gpulink::Request { magic: gpulink::MAGIC, op: gpulink::OPEN, ..Default::default() };
-        let rp = dispatch_request(&mut session, &mut opened, 1, 7, &open_req, &[], None, &mut out);
+        let rp = dispatch_request(&mut session, &mut connection, 1, 7, &open_req, &[], None, &mut out);
         assert_eq!((rp.result, rp.client, rp.key), (K_IO_RETURN_SUCCESS, 1, 7));
 
         // QUERY returns 24-byte AbiParams.
-        let rp = dispatch_request(&mut session, &mut opened, 1, 7, &q_req, &[], None, &mut out);
+        let rp = dispatch_request(&mut session, &mut connection, 1, 7, &q_req, &[], None, &mut out);
         assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
         assert_eq!(out.len(), 24);
         assert_eq!(le_u32(&out, 0), ABI_VERSION);
 
-        // BO_IMPORT with an SCM_RIGHTS fd returns (handle, gpuaddr).
+        // BO_IMPORT with an SCM_RIGHTS fd returns an ABI buffer handle.
         let mut pipe_fds = [-1 as RawFd; 2];
         assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
         let (r_fd, w_fd) = unsafe { (OwnedFd::from_raw_fd(pipe_fds[0]), OwnedFd::from_raw_fd(pipe_fds[1])) };
@@ -475,12 +618,15 @@ mod tests {
             magic: gpulink::MAGIC,
             op: gpulink::METHOD,
             selector: METHOD_BO_IMPORT,
+            client: 1,
+            key: 7,
             struct_in_size: 16,
+            struct_out_max: 8,
             ..Default::default()
         };
-        let rp = dispatch_request(&mut session, &mut opened, 1, 7, &imp_req, &import_in, Some(&r_fd), &mut out);
-        assert_eq!((rp.result, rp.scalars_out, rp.out[1]), (K_IO_RETURN_SUCCESS, 2, 0x1_0002_0000));
-        let handle = rp.out[0];
+        let rp = dispatch_request(&mut session, &mut connection, 1, 7, &imp_req, &import_in, Some(&r_fd), &mut out);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        let handle = le_u64(&out, 0);
 
         // METHOD_SUBMIT_MANIFEST_FLEX submits and returns fence 1.
         let mut m21 = vec![0u8; FLEX_HEADER_BYTES + ENTRY_BYTES];
@@ -493,10 +639,85 @@ mod tests {
             magic: gpulink::MAGIC,
             op: gpulink::METHOD,
             selector: METHOD_SUBMIT_MANIFEST_FLEX,
+            client: 1,
+            key: 7,
+            struct_out_max: 8,
             struct_in_size: m21.len() as u32,
             ..Default::default()
         };
-        let rp = dispatch_request(&mut session, &mut opened, 1, 7, &sub_req, &m21, None, &mut out);
-        assert_eq!((rp.result, rp.scalars_out, rp.out[0]), (K_IO_RETURN_SUCCESS, 1, 1));
+        let rp = dispatch_request(&mut session, &mut connection, 1, 7, &sub_req, &m21, None, &mut out);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(le_u64(&out, 0), 1);
+    }
+
+    #[test]
+    fn cpu_map_lease_transfers_backing_and_blocks_free() {
+        let mut session = NativeAdrenoSession::new(MockKgsl::default(), 9);
+        let handle = session.bo_alloc(AbiBoAlloc { bytes: 16384, align_log2: 14, contiguous: 0 }).unwrap();
+        session
+            .bo_map(AbiBoMap {
+                handle,
+                iova: 0x1_0000_0000,
+                permissions: 3,
+                writeback: 0,
+                shareability: 2,
+                reserved: 0,
+            })
+            .unwrap();
+        let mut sockets = [-1; 2];
+        // SAFETY: The array provides two writable fd slots.
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, sockets.as_mut_ptr()) }, 0);
+        // SAFETY: Each fd is newly owned by a single OwnedFd.
+        let [client, server] = sockets.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        let client_fd = client.as_raw_fd();
+        std::thread::scope(|scope| {
+            scope.spawn(move || serve_connection(server.as_raw_fd(), session, 1, 7));
+            let call = |op, selector, payload: &[u8], out_max| {
+                let req = gpulink::Request {
+                    magic: gpulink::MAGIC,
+                    op,
+                    selector,
+                    client: 1,
+                    key: 7,
+                    struct_out_max: out_max,
+                    struct_in_size: payload.len() as u32,
+                    ..Default::default()
+                };
+                let bytes = [req.encode().as_slice(), payload].concat();
+                // SAFETY: The socket is live and bytes is readable for the specified length.
+                assert_eq!(
+                    unsafe { libc::send(client_fd, bytes.as_ptr().cast(), bytes.len(), 0) },
+                    bytes.len() as isize
+                );
+                let mut data = [0; gpulink::REPLY_SIZE + 16];
+                let (n, fd) = recv_fd_msg(client_fd, &mut data).unwrap();
+                let reply = gpulink::Reply::decode(&data[..n]).unwrap();
+                (reply, data[gpulink::REPLY_SIZE..n].to_vec(), fd)
+            };
+            assert_eq!(call(gpulink::OPEN, 0, &[], 0).0.result, 0);
+            let (lease, body, _) = call(gpulink::METHOD, METHOD_BO_CPU_MAP, &handle.to_le_bytes(), 16);
+            assert_eq!(lease.result, 0);
+            let token = le_u32(&body, 0);
+            let (mapping, _, fd) = call(MAP_MEMORY, token, &[], 0);
+            assert_eq!((mapping.result, mapping.map_offset, mapping.map_size), (0, 0, 16384));
+            assert!(fd.is_some());
+            let mut metadata = [0; 80];
+            metadata[..8].copy_from_slice(&handle.to_le_bytes());
+            metadata[8..12].copy_from_slice(&4u32.to_le_bytes());
+            metadata[16..20].copy_from_slice(b"test");
+            assert_eq!(call(gpulink::METHOD, METHOD_SET_METADATA, &metadata, 0).0.result, 0);
+            assert_eq!(call(gpulink::METHOD, METHOD_GET_METADATA, &metadata, 80).0.result, K_IO_RETURN_SUCCESS);
+            metadata[16..20].copy_from_slice(b"UBWC");
+            assert_eq!(call(gpulink::METHOD, METHOD_SET_METADATA, &metadata, 0).0.result, K_IO_RETURN_UNSUPPORTED);
+            assert_eq!(call(gpulink::METHOD, METHOD_BO_FREE, &handle.to_le_bytes(), 0).0.result, K_IO_RETURN_BUSY);
+            let mut release = [0; 16];
+            release[..8].copy_from_slice(&handle.to_le_bytes());
+            release[8..12].copy_from_slice(&token.to_le_bytes());
+            assert_eq!(call(gpulink::METHOD, METHOD_BO_CPU_UNMAP, &release, 0).0.result, 0);
+            assert_eq!(call(MAP_MEMORY, token, &[], 0).0.result, K_IO_RETURN_BAD_ARGUMENT);
+            assert_eq!(call(gpulink::METHOD, METHOD_BO_FREE, &handle.to_le_bytes(), 0).0.result, 0);
+            assert_eq!(call(CLOSE_SESSION, 0, &[], 0).0.result, K_IO_RETURN_SUCCESS);
+            drop(client);
+        });
     }
 }

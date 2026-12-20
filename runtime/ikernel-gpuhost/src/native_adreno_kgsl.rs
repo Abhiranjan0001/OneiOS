@@ -5,16 +5,16 @@
 //! Uses the same Qualcomm KGSL ioctl ABI verified in `xnuhost`'s
 //! `gpu3d_kgsl_svm::uapi` module without adding external crate dependencies.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 use crate::native_adreno::{
     AbiBoAlloc, AbiBoImport, AbiBoMap, AbiDeviceInfo, AbiParams, AbiWaitFence, Ib, ABI_VERSION, DEVICE_CLIENT_IOVA,
-    ENTRY_BYTES, FLEX_HEADER_BYTES, MANIFEST_FLAG_COMPLETE, MANIFEST_FLAG_HAS_MANIFEST, PARAMS_STATUS_PAGE,
-    PARAMS_SUBMIT_MANIFEST_FLEX,
+    ENTRY_BYTES, FLEX_HEADER_BYTES, MANIFEST_FLAG_COMPLETE, MANIFEST_FLAG_HAS_MANIFEST, PAGE_BYTES, PARAMS_HOST_IMPORT,
+    PARAMS_OWNED_COHERENT, PARAMS_SUBMIT_MANIFEST_FLEX,
 };
 use crate::native_adreno_backend::{BackendStatus, KgslBackend, NativeAdrenoSession};
 
@@ -23,6 +23,19 @@ const DMA_HEAP_SYSTEM_NODE: &std::ffi::CStr = c"/dev/dma_heap/system";
 const KGSL_IOC_TYPE: u32 = 0x09;
 const PM4_CP_NOP: u32 = 0x10;
 const PM4_CP_MEM_WRITE: u32 = 0x3d;
+const KGSL_CALIBRATED_TIME_DOMAIN_DEVICE: u32 = 0;
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslCalibratedTimestamps {
+    sources: u64,
+    timestamps: u64,
+    deviation: u64,
+    count: u32,
+    padding: u32,
+}
+
+const IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS: u32 = iowr(KGSL_IOC_TYPE, 0x60, size_of::<KgslCalibratedTimestamps>());
 
 const KGSL_PROP_DEVICE_INFO: u32 = 0x01;
 const KGSL_PROP_GPU_RESET_STAT: u32 = 0x09;
@@ -34,6 +47,12 @@ const KGSL_CACHEMODE_WRITECOMBINE: u32 = 0 << 26;
 const KGSL_CACHEMODE_WRITEBACK: u32 = 3 << 26;
 const KGSL_MEMFLAGS_USE_CPU_MAP: u32 = 1 << 28;
 const KGSL_MEMFLAGS_IOCOHERENT: u64 = 1 << 31;
+const KGSL_MEMFLAGS_GPU_READ_ONLY: u64 = 1 << 24;
+const KGSL_USER_MEM_TYPE_ADDR: u32 = 2;
+const CPU_MAP_PAGE: u64 = 16 << 10;
+const KGSL_TIMESTAMP_RETIRED: u32 = 2;
+const MAX_FENCE_WAIT_NS: u64 = 2_000_000_000;
+const MAX_UNCOMPACTED_FENCES: usize = 16384;
 const KGSL_USER_MEM_TYPE_DMABUF: u32 = 3;
 const KGSL_CMDLIST_IB: u32 = 1 << 0;
 const KGSL_CMDBATCH_SUBMIT_IB_LIST: u64 = 0x004;
@@ -44,8 +63,6 @@ const KGSL_CONTEXT_PREAMBLE: u32 = 0x10;
 const DEFAULT_CTX_FLAGS: u32 = KGSL_CONTEXT_SAVE_GMEM | KGSL_CONTEXT_NO_GMEM_ALLOC | KGSL_CONTEXT_PREAMBLE;
 
 const FALLBACK_UCHE_TRAP_BASE: u64 = 0x0001_ffff_ffff_f000;
-const DEFAULT_VA_START: u64 = 0x1_0000_0000;
-const DEFAULT_VA_SIZE: u64 = 0x1_0000_0000;
 const DEFAULT_MAX_BO_BYTES: u64 = 512 << 20;
 const MAP_FIXED_NOREPLACE: libc::c_int = 0x10_0000;
 
@@ -177,11 +194,19 @@ struct KgslDeviceWaittimestampCtxtid {
     timeout: u32,
 }
 
+#[repr(C)]
+struct KgslReadTimestamp {
+    context_id: u32,
+    kind: u32,
+    timestamp: u32,
+}
+
 const IOCTL_KGSL_DEVICE_GETPROPERTY: u32 = iowr(KGSL_IOC_TYPE, 0x02, size_of::<KgslDeviceGetproperty>());
 const IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID: u32 =
     iow(KGSL_IOC_TYPE, 0x07, size_of::<KgslDeviceWaittimestampCtxtid>());
 const IOCTL_KGSL_DRAWCTXT_CREATE: u32 = iowr(KGSL_IOC_TYPE, 0x13, size_of::<KgslDrawctxtCreate>());
 const IOCTL_KGSL_DRAWCTXT_DESTROY: u32 = iow(KGSL_IOC_TYPE, 0x14, size_of::<KgslDrawctxtDestroy>());
+const IOCTL_KGSL_READTIMESTAMP: u32 = iowr(KGSL_IOC_TYPE, 0x16, size_of::<KgslReadTimestamp>());
 const IOCTL_KGSL_GPUMEM_ALLOC_ID: u32 = iowr(KGSL_IOC_TYPE, 0x34, size_of::<KgslGpumemAllocId>());
 const IOCTL_KGSL_GPUMEM_FREE_ID: u32 = iowr(KGSL_IOC_TYPE, 0x35, size_of::<KgslGpumemFreeId>());
 const IOCTL_KGSL_GPUOBJ_FREE: u32 = iow(KGSL_IOC_TYPE, 0x46, size_of::<KgslGpuobjFree>());
@@ -194,7 +219,9 @@ struct KgslBo {
     mmapsize: usize,
     mapped_ptr: Option<*mut c_void>,
     gpuaddr: Option<u64>,
-    is_gpuobj: bool,
+    backing: Option<OwnedFd>,
+    surface_offset: Option<u64>,
+    alignment: u64,
 }
 
 // SAFETY: RealKgslBackend holds exclusive ownership of the device fd and mappings via &mut self.
@@ -240,10 +267,14 @@ pub struct RealKgslBackend {
     default_ctx: u32,
     contexts: Vec<u32>,
     bos: BTreeMap<u64, KgslBo>,
+    next_handle: u64,
     next_fence: u64,
     fences: BTreeMap<u64, (u32, u32)>,
+    retired: BTreeSet<u64>,
+    retired_prefix: u64,
     faults: u64,
     fault_epoch: u32,
+    faulted_submit: bool,
 }
 
 impl RealKgslBackend {
@@ -264,7 +295,11 @@ impl RealKgslBackend {
         let mut ctx = KgslDrawctxtCreate { flags: DEFAULT_CTX_FLAGS, drawctxt_id: 0 };
         kgsl_ioctl(&fd, IOCTL_KGSL_DRAWCTXT_CREATE, &mut ctx)?;
         let default_ctx = ctx.drawctxt_id;
-        let (va_start, va_size) = probe_svm_range(&fd).unwrap_or((DEFAULT_VA_START, DEFAULT_VA_SIZE));
+        let (va_start, va_size) = probe_svm_range(&fd)?;
+        if va_size < CPU_MAP_PAGE {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "KGSL aperture is smaller than a guest page"));
+        }
+        verify_coherent_cpu_mapping(&fd, va_start)?;
 
         let info = AbiDeviceInfo {
             chip_id: dev.chip_id,
@@ -282,9 +317,9 @@ impl RealKgslBackend {
         };
         let params = AbiParams {
             abi_version: ABI_VERSION,
-            input_bits: 33,
+            input_bits: (va_start + va_size - 1).ilog2() + 1,
             output_bits: 36,
-            flags: PARAMS_STATUS_PAGE | PARAMS_SUBMIT_MANIFEST_FLEX,
+            flags: PARAMS_HOST_IMPORT | PARAMS_OWNED_COHERENT | PARAMS_SUBMIT_MANIFEST_FLEX,
             max_bo_bytes: DEFAULT_MAX_BO_BYTES,
         };
         let backend = Self {
@@ -294,10 +329,14 @@ impl RealKgslBackend {
             default_ctx,
             contexts: vec![default_ctx],
             bos: BTreeMap::new(),
+            next_handle: 1,
             next_fence: 1,
             fences: BTreeMap::new(),
+            retired: BTreeSet::new(),
+            retired_prefix: 0,
             faults: 0,
             fault_epoch: 0,
+            faulted_submit: false,
         };
         Ok((backend, u64::from(default_ctx)))
     }
@@ -320,7 +359,8 @@ impl RealKgslBackend {
             let _ = kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUOBJ_FREE, &mut free);
             return Err(err);
         }
-        let handle = u64::from(req.id);
+        let handle = self.next_handle;
+        self.next_handle += 1;
         self.bos.insert(
             handle,
             KgslBo {
@@ -328,7 +368,9 @@ impl RealKgslBackend {
                 mmapsize: info.size as usize,
                 mapped_ptr: None,
                 gpuaddr: Some(info.gpuaddr),
-                is_gpuobj: true,
+                backing: None,
+                surface_offset: None,
+                alignment: 4096,
             },
         );
         Ok((handle, info.gpuaddr))
@@ -346,6 +388,45 @@ impl RealKgslBackend {
             self.fault_epoch = self.fault_epoch.wrapping_add(1);
         }
     }
+
+    fn record_retirement(&mut self, ctx: u32, observed: u32) {
+        self.fences.retain(|fence, (id, target)| {
+            if *id == ctx && timestamp_reached(observed, *target) {
+                self.retired.insert(*fence);
+                false
+            } else {
+                true
+            }
+        });
+        while self.retired.remove(&(self.retired_prefix + 1)) {
+            self.retired_prefix += 1;
+        }
+    }
+}
+
+impl RealKgslBackend {
+    fn ensure_idle(&mut self, only_ctx: Option<u32>) -> io::Result<()> {
+        if self.faulted_submit {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        // PM4 may name buffers through command streams, even when its manifest is absent.
+        let mut latest = BTreeMap::new();
+        for (&fence, &(id, _)) in &self.fences {
+            if only_ctx.is_none_or(|ctx| ctx == id) {
+                latest.insert(id, fence);
+            }
+        }
+        for fence in latest.into_values() {
+            if !self.wait_fence(fence, 0)? {
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn timestamp_reached(observed: u32, target: u32) -> bool {
+    observed.wrapping_sub(target) <= i32::MAX as u32
 }
 
 #[repr(C)]
@@ -379,6 +460,118 @@ fn alloc_system_dmabuf(bytes: u64) -> io::Result<OwnedFd> {
     kgsl_ioctl(&heap, IOCTL_DMA_HEAP_ALLOC, &mut alloc)?;
     // SAFETY: Kernel returned a fresh owned dma-buf fd on success.
     Ok(unsafe { OwnedFd::from_raw_fd(alloc.fd as RawFd) })
+}
+
+fn make_cpu_backing(bytes: u64) -> io::Result<OwnedFd> {
+    // SAFETY: Valid memfd flags and static C string.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            c"oneios-native-adreno-bo".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Successful memfd_create returned a fresh descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+    // SAFETY: fd is owned. Size seals prevent either process changing the pages pinned by KGSL.
+    let ok = unsafe {
+        libc::ftruncate(fd.as_raw_fd(), bytes as libc::off_t) == 0
+            && libc::fcntl(
+                fd.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
+            ) == 0
+    };
+    if !ok {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+fn free_gpuobj(fd: &OwnedFd, id: u32) -> io::Result<()> {
+    let mut free = KgslGpuobjFree { id, ..Default::default() };
+    kgsl_ioctl(fd, IOCTL_KGSL_GPUOBJ_FREE, &mut free)
+}
+
+fn checked_surface_backing(fd: BorrowedFd<'_>, offset: u64, bytes: u64) -> io::Result<OwnedFd> {
+    let end = offset
+        .checked_add(bytes)
+        .filter(|_| bytes != 0 && (bytes | offset) & (PAGE_BYTES - 1) == 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unaligned or overflowing IOSurface range"))?;
+    // Check the shrink seal before reading size. File length cannot decrease after this check.
+    // SAFETY: The fd is borrowed and remains open throughout these calls.
+    let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+    let mode = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if seals < 0 || seals & libc::F_SEAL_SHRINK == 0 || mode < 0 || mode & libc::O_ACCMODE != libc::O_RDWR {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "IOSurface backing must be writable and shrink-sealed",
+        ));
+    }
+    // SAFETY: fstat initializes stat on success and its pointer is valid.
+    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG || !matches!(u64::try_from(stat.st_size), Ok(len) if end <= len) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "IOSurface range exceeds backing file"));
+    }
+    fd.try_clone_to_owned()
+}
+
+fn import_cpu_backing(fd: &OwnedFd, va: u64, bytes: u64, read_only: bool) -> io::Result<u32> {
+    let required = u64::from(KGSL_MEMFLAGS_USE_CPU_MAP | KGSL_CACHEMODE_WRITEBACK)
+        | KGSL_MEMFLAGS_IOCOHERENT
+        | if read_only { KGSL_MEMFLAGS_GPU_READ_ONLY } else { 0 };
+    let mut import = KgslGpuobjImport {
+        private: (&va as *const u64) as u64,
+        priv_len: bytes,
+        flags: required,
+        kind: KGSL_USER_MEM_TYPE_ADDR,
+        id: 0,
+    };
+    kgsl_ioctl(fd, IOCTL_KGSL_GPUOBJ_IMPORT, &mut import)?;
+    let mut info = KgslGpuobjInfo { id: import.id, ..Default::default() };
+    let result = kgsl_ioctl(fd, IOCTL_KGSL_GPUOBJ_INFO, &mut info).and_then(|()| {
+        if info.gpuaddr != va || info.size != bytes || info.flags & required != required {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "KGSL could not guarantee exact coherent SVM mapping"))
+        } else {
+            Ok(import.id)
+        }
+    });
+    if result.is_err() {
+        let _ = free_gpuobj(fd, import.id);
+    }
+    result
+}
+
+fn verify_coherent_cpu_mapping(fd: &OwnedFd, va: u64) -> io::Result<()> {
+    let backing = make_cpu_backing(2 * CPU_MAP_PAGE)?;
+    // SAFETY: Fresh memfd backed by a sealed 16 KiB mapping. NOREPLACE does not replace any other mapping.
+    let ptr = unsafe {
+        libc::mmap(
+            va as *mut c_void,
+            CPU_MAP_PAGE as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | MAP_FIXED_NOREPLACE,
+            backing.as_raw_fd(),
+            CPU_MAP_PAGE as libc::off_t,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    let result = if ptr as u64 == va {
+        import_cpu_backing(fd, va, CPU_MAP_PAGE, false).and_then(|id| free_gpuobj(fd, id))
+    } else {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "host did not honor exact SVM address"))
+    };
+    // SAFETY: The temporary mmap above succeeded and is owned by this probe.
+    unsafe { libc::munmap(ptr, CPU_MAP_PAGE as usize) };
+    result
 }
 
 fn probe_svm_bound(fd: &OwnedFd, hint: usize) -> io::Result<(u64, u64)> {
@@ -507,8 +700,17 @@ fn step_err(step: &str, err: io::Error) -> io::Error {
     io::Error::new(err.kind(), format!("{step}: {err}"))
 }
 
-// Allocate and map the BO at an exact address within the probed aperture.
-fn selftest_bo(session: &mut NativeAdrenoSession<RealKgslBackend>, iova: u64) -> io::Result<(u64, *mut u32)> {
+struct SelftestCpuView(*mut u32, usize);
+
+impl Drop for SelftestCpuView {
+    fn drop(&mut self) {
+        // SAFETY: This view owns its separate mmap.
+        unsafe { libc::munmap(self.0.cast(), self.1) };
+    }
+}
+
+// Map the BO for KGSL and access it via a second mapping of the exported fd.
+fn selftest_bo(session: &mut NativeAdrenoSession<RealKgslBackend>, iova: u64) -> io::Result<(u64, SelftestCpuView)> {
     let bo = session
         .bo_alloc(AbiBoAlloc { bytes: 4096, align_log2: 12, contiguous: 0 })
         .map_err(|e| step_err("bo_alloc", e))?;
@@ -518,28 +720,53 @@ fn selftest_bo(session: &mut NativeAdrenoSession<RealKgslBackend>, iova: u64) ->
     if mapped != iova {
         return Err(io::Error::other("KGSL did not map the requested self-test IOVA"));
     }
-    let ptr = session
-        .backend()
-        .bos
-        .values()
-        .find(|b| b.gpuaddr == Some(iova))
-        .and_then(|b| b.mapped_ptr)
-        .ok_or_else(|| io::Error::other("missing CPU mapping for self-test BO"))?;
-    Ok((bo, ptr.cast()))
+    let (fd, bytes) = session.cpu_backing(bo)?;
+    if bytes != CPU_MAP_PAGE {
+        return Err(io::Error::other("CPU backing was not padded to a guest page"));
+    }
+    Ok((bo, selftest_view(fd.as_fd(), 0, bytes)?))
+}
+
+fn selftest_view(fd: BorrowedFd<'_>, offset: u64, bytes: u64) -> io::Result<SelftestCpuView> {
+    // SAFETY: Callers own a sealed backing file with enough space at the requested offset.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            bytes as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd.as_raw_fd(),
+            offset as libc::off_t,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(SelftestCpuView(ptr.cast(), bytes as usize))
 }
 
 /// Check a fenced GPU write from an IB into a second BO and import a dma-buf.
 pub fn selftest_native_adreno() -> io::Result<String> {
     let (backend, default_q) = RealKgslBackend::open().map_err(|e| step_err("open", e))?;
     let info = backend.device_info();
-    if info.va_size < 8192 {
-        return Err(io::Error::other("probed SVM aperture cannot hold two 4 KiB buffers"));
+    if info.va_size < 2 * CPU_MAP_PAGE {
+        return Err(io::Error::other("probed SVM aperture cannot hold two 16 KiB CPU mappings"));
     }
     let mut session = NativeAdrenoSession::new(backend, default_q);
     let ib_iova = info.va_start;
-    let dst_iova = info.va_start + info.va_size - 4096;
+    let dst_iova = info.va_start + info.va_size - CPU_MAP_PAGE;
     let (bo, ib) = selftest_bo(&mut session, ib_iova)?;
-    let (dst_bo, dst) = selftest_bo(&mut session, dst_iova)?;
+    let surface = make_cpu_backing(2 * CPU_MAP_PAGE).map_err(|e| step_err("create_surface", e))?;
+    let dst_bo = session
+        .import_surface(surface.as_fd(), CPU_MAP_PAGE, CPU_MAP_PAGE)
+        .map_err(|e| step_err("import_surface", e))?;
+    let mapped = session
+        .bo_map(AbiBoMap { handle: dst_bo, iova: dst_iova, permissions: 3, writeback: 0, shareability: 2, reserved: 0 })
+        .map_err(|e| step_err("map_surface", e))?;
+    if mapped != dst_iova {
+        return Err(io::Error::other("KGSL did not map the requested IOSurface IOVA"));
+    }
+    let dst = selftest_view(surface.as_fd(), CPU_MAP_PAGE, CPU_MAP_PAGE)?;
 
     const EXPECTED: u32 = 0x1357_2468;
     let words = [
@@ -549,11 +776,11 @@ pub fn selftest_native_adreno() -> io::Result<String> {
         (dst_iova >> 32) as u32,
         EXPECTED,
     ];
-    // SAFETY: Both are live private 4 KiB KGSL mappings and the IB fits in its BO.
+    // SAFETY: Both are live CPU aliases and the IB fits in its BO.
     unsafe {
-        dst.write_volatile(0);
+        dst.0.write_volatile(0);
         for (i, word) in words.into_iter().enumerate() {
-            ib.add(i).write_volatile(word);
+            ib.0.add(i).write_volatile(word);
         }
     }
 
@@ -567,13 +794,14 @@ pub fn selftest_native_adreno() -> io::Result<String> {
     m21[72..80].copy_from_slice(&dst_bo.to_le_bytes());
     m21[84..88].copy_from_slice(&(1u32 | (1 << 31)).to_le_bytes());
     let fence = session.submit_method_21(&m21).map_err(|e| step_err("submit_method_21", e))?;
+    let _ = session.wait_fence(AbiWaitFence { fence, timeout_ns: 0 }).map_err(|e| step_err("poll_fence", e))?;
     let retired =
         session.wait_fence(AbiWaitFence { fence, timeout_ns: 2_000_000_000 }).map_err(|e| step_err("wait_fence", e))?;
     if !retired {
         return Err(io::Error::new(io::ErrorKind::TimedOut, "CP_MEM_WRITE fence wait timed out"));
     }
     // SAFETY: The destination is still mapped and the GPU has retired the write.
-    let readback = unsafe { dst.read_volatile() };
+    let readback = unsafe { dst.0.read_volatile() };
     if readback != EXPECTED {
         return Err(io::Error::other(format!("CP_MEM_WRITE readback {readback:#x}, expected {EXPECTED:#x}")));
     }
@@ -583,6 +811,7 @@ pub fn selftest_native_adreno() -> io::Result<String> {
         .bo_import_fd(dmabuf.as_raw_fd(), AbiBoImport { address: 0, bytes: 4096 })
         .map_err(|e| step_err("bo_import_fd", e))?;
     drop(dmabuf);
+    drop((ib, dst));
     let faults = session.backend().status().faults;
     session.bo_free(imp_bo).map_err(|e| step_err("bo_free(import)", e))?;
     session.bo_free(dst_bo).map_err(|e| step_err("bo_free(destination)", e))?;
@@ -650,19 +879,25 @@ impl KgslBackend for RealKgslBackend {
     }
 
     fn alloc_bo(&mut self, req: AbiBoAlloc) -> io::Result<u64> {
-        let mut alloc = KgslGpumemAllocId {
-            id: 0,
-            flags: KGSL_MEMFLAGS_USE_CPU_MAP | KGSL_CACHEMODE_WRITECOMBINE,
-            size: req.bytes as usize,
-            mmapsize: 0,
-            gpuaddr: 0,
-            pad: [0; 2],
-        };
-        kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, &mut alloc)?;
-        let id = alloc.id;
-        let handle = u64::from(id);
-        self.bos
-            .insert(handle, KgslBo { id, mmapsize: alloc.mmapsize, mapped_ptr: None, gpuaddr: None, is_gpuobj: false });
+        if req.contiguous != 0 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "CPU backing cannot promise contiguous pages"));
+        }
+        let bytes = req.bytes.next_multiple_of(CPU_MAP_PAGE);
+        let backing = make_cpu_backing(bytes)?;
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.bos.insert(
+            handle,
+            KgslBo {
+                id: 0,
+                mmapsize: bytes as usize,
+                gpuaddr: None,
+                mapped_ptr: None,
+                backing: Some(backing),
+                surface_offset: None,
+                alignment: 1 << req.align_log2,
+            },
+        );
         Ok(handle)
     }
 
@@ -678,53 +913,106 @@ impl KgslBackend for RealKgslBackend {
         RealKgslBackend::import_dmabuf_fd(self, fd, true)
     }
 
+    fn import_surface(&mut self, fd: BorrowedFd<'_>, offset: u64, bytes: u64) -> io::Result<u64> {
+        if bytes > self.params.max_bo_bytes {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "IOSurface range exceeds maximum BO size"));
+        }
+        let backing = checked_surface_backing(fd, offset, bytes)?;
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.bos.insert(
+            handle,
+            KgslBo {
+                id: 0,
+                mmapsize: bytes as usize,
+                gpuaddr: None,
+                mapped_ptr: None,
+                backing: Some(backing),
+                surface_offset: Some(offset),
+                alignment: PAGE_BYTES,
+            },
+        );
+        Ok(handle)
+    }
+
     fn map_bo(&mut self, backend_handle: u64, req: AbiBoMap) -> io::Result<u64> {
         let bo = self
             .bos
             .get_mut(&backend_handle)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown KGSL BO"))?;
         if let Some(addr) = bo.gpuaddr {
-            return Ok(addr);
+            if addr == req.iova {
+                return Ok(addr);
+            }
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "KGSL BO is already mapped at another address"));
         }
-        let cache = if req.writeback != 0 { KGSL_CACHEMODE_WRITEBACK } else { KGSL_CACHEMODE_WRITECOMBINE };
-        let _ = cache;
-        let offset = (i64::from(bo.id)) << 12;
-        // SAFETY: `fd` is an open KGSL device and `offset` encodes the live BO id.
+        let backing = bo.backing.as_ref().ok_or_else(|| io::Error::other("unmapped BO has no CPU backing"))?;
+        let limit = self.info.va_start + self.info.va_size;
+        if req.iova % bo.alignment != 0 || req.iova > limit.saturating_sub(bo.mmapsize as u64) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "misaligned or oversized CPU backing"));
+        }
+        if req.reserved != 0 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "shared backing uses coherent cached pages"));
+        }
+        // SAFETY: Sealed memfd sized to the requested map. NOREPLACE preserves existing process mappings.
         let ptr = unsafe {
             libc::mmap(
                 req.iova as *mut c_void,
                 bo.mmapsize,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED | MAP_FIXED_NOREPLACE,
-                self.fd.as_raw_fd(),
-                offset,
+                backing.as_raw_fd(),
+                bo.surface_offset.unwrap_or(0) as libc::off_t,
             )
         };
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let mapped = ptr as u64;
-        bo.mapped_ptr = Some(ptr);
-        bo.gpuaddr = Some(mapped);
-        Ok(mapped)
+        let result = if ptr as u64 == req.iova {
+            import_cpu_backing(&self.fd, req.iova, bo.mmapsize as u64, req.permissions & 2 == 0)
+        } else {
+            Err(io::Error::other("host mapping returned a different address"))
+        };
+        match result {
+            Ok(id) => {
+                bo.id = id;
+                bo.mapped_ptr = Some(ptr);
+                bo.gpuaddr = Some(req.iova);
+                Ok(req.iova)
+            }
+            Err(error) => {
+                // SAFETY: Undo our successful mmap on every import failure.
+                unsafe { libc::munmap(ptr, bo.mmapsize) };
+                Err(error)
+            }
+        }
+    }
+
+    fn cpu_backing(&self, backend_handle: u64) -> io::Result<(OwnedFd, u64)> {
+        let bo =
+            self.bos.get(&backend_handle).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown KGSL BO"))?;
+        let backing = bo
+            .backing
+            .as_ref()
+            .filter(|_| bo.mapped_ptr.is_some() && bo.surface_offset.is_none())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "BO has no shareable CPU mapping"))?;
+        Ok((backing.try_clone()?, bo.mmapsize as u64))
     }
 
     fn free_bo(&mut self, backend_handle: u64) -> io::Result<()> {
-        let bo = self
-            .bos
-            .remove(&backend_handle)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown KGSL BO"))?;
+        let bo =
+            self.bos.get(&backend_handle).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown KGSL BO"))?;
+        let id = bo.id;
+        if id != 0 {
+            self.ensure_idle(None)?;
+            free_gpuobj(&self.fd, id)?;
+        }
+        let bo = self.bos.remove(&backend_handle).unwrap();
         if let Some(ptr) = bo.mapped_ptr {
-            // SAFETY: `ptr` and `bo.mmapsize` come from a matching `mmap`.
+            // SAFETY: Matching mmap owned by the removed BO.
             unsafe { libc::munmap(ptr, bo.mmapsize) };
         }
-        if bo.is_gpuobj {
-            let mut free = KgslGpuobjFree { id: bo.id, ..Default::default() };
-            kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUOBJ_FREE, &mut free)
-        } else {
-            let mut free = KgslGpumemFreeId { id: bo.id, pad: 0 };
-            kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUMEM_FREE_ID, &mut free)
-        }
+        Ok(())
     }
 
     fn create_queue(&mut self) -> io::Result<u64> {
@@ -736,6 +1024,7 @@ impl KgslBackend for RealKgslBackend {
 
     fn close_queue(&mut self, backend_queue: u64) -> io::Result<()> {
         let ctx_id = backend_queue as u32;
+        self.ensure_idle(Some(ctx_id))?;
         let mut destroy = KgslDrawctxtDestroy { drawctxt_id: ctx_id };
         kgsl_ioctl(&self.fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &mut destroy)?;
         self.contexts.retain(|&id| id != ctx_id);
@@ -743,6 +1032,9 @@ impl KgslBackend for RealKgslBackend {
     }
 
     fn submit_ibs(&mut self, backend_queue: u64, ibs: &[Ib], _wait_fence: u64) -> io::Result<u64> {
+        if self.next_fence > u64::from(u32::MAX) || self.fences.len() + self.retired.len() >= MAX_UNCOMPACTED_FENCES {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
         let cmds = pack_command_objects(ibs);
         let ctx_id = backend_queue as u32;
         let mut cmd = KgslGpuCommand {
@@ -759,7 +1051,18 @@ impl KgslBackend for RealKgslBackend {
             context_id: ctx_id,
             timestamp: 0,
         };
-        kgsl_ioctl(&self.fd, IOCTL_KGSL_GPU_COMMAND, &mut cmd)?;
+        if self.faulted_submit {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        if let Err(err) = kgsl_ioctl(&self.fd, IOCTL_KGSL_GPU_COMMAND, &mut cmd) {
+            // KGSL can enqueue a command before reporting the context's earlier fault.
+            // Preserve the buffers until Drop destroys the context.
+            if err.raw_os_error() == Some(libc::EPROTO) {
+                self.faulted_submit = true;
+                self.poll_reset_stat();
+            }
+            return Err(err);
+        }
         let fence = self.next_fence;
         self.next_fence += 1;
         self.fences.insert(fence, (ctx_id, cmd.timestamp));
@@ -767,14 +1070,28 @@ impl KgslBackend for RealKgslBackend {
     }
 
     fn wait_fence(&mut self, fence: u64, timeout_ns: u64) -> io::Result<bool> {
+        if fence != 0 && (fence <= self.retired_prefix || self.retired.contains(&fence)) {
+            return Ok(true);
+        }
         let &(context_id, timestamp) =
             self.fences.get(&fence).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown fence"))?;
-        let mut wait = KgslDeviceWaittimestampCtxtid { context_id, timestamp, timeout: timeout_ns_to_ms(timeout_ns) };
-        match kgsl_ioctl(&self.fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &mut wait) {
-            Ok(()) => {
-                self.fences.remove(&fence);
+        let result = if timeout_ns == 0 {
+            let mut read = KgslReadTimestamp { context_id, kind: KGSL_TIMESTAMP_RETIRED, timestamp: 0 };
+            kgsl_ioctl(&self.fd, IOCTL_KGSL_READTIMESTAMP, &mut read).map(|()| read.timestamp)
+        } else {
+            let mut wait = KgslDeviceWaittimestampCtxtid {
+                context_id,
+                timestamp,
+                timeout: timeout_ns_to_ms(timeout_ns.min(MAX_FENCE_WAIT_NS)),
+            };
+            kgsl_ioctl(&self.fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &mut wait).map(|()| timestamp)
+        };
+        match result {
+            Ok(observed) if timestamp_reached(observed, timestamp) => {
+                self.record_retirement(context_id, observed);
                 Ok(true)
             }
+            Ok(_) => Ok(false),
             Err(e) if e.raw_os_error() == Some(libc::ETIMEDOUT) => Ok(false),
             Err(e) => {
                 self.poll_reset_stat();
@@ -783,17 +1100,41 @@ impl KgslBackend for RealKgslBackend {
         }
     }
 
+    fn retired_prefix(&self) -> Option<u64> {
+        Some(self.retired_prefix)
+    }
+
     fn timestamp(&self) -> io::Result<u64> {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: Valid mutable timespec pointer.
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
-            return Err(io::Error::last_os_error());
+        let mut ts = 0u64;
+        let source = KGSL_CALIBRATED_TIME_DOMAIN_DEVICE;
+        let mut req = KgslCalibratedTimestamps {
+            sources: (&source as *const u32) as u64,
+            timestamps: (&mut ts as *mut u64) as u64,
+            count: 1,
+            ..Default::default()
+        };
+        match kgsl_ioctl(&self.fd, IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS, &mut req) {
+            Ok(()) => Ok(ts),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTTY | libc::EOPNOTSUPP)) => {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "KGSL device clock unavailable"))
+            }
+            Err(e) => Err(e),
         }
-        Ok((ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64))
     }
 
     fn status(&self) -> BackendStatus {
         BackendStatus { faults: self.faults, fault_epoch: self.fault_epoch, ..Default::default() }
+    }
+
+    fn drain(&mut self) -> io::Result<()> {
+        while let Some(&ctx_id) = self.contexts.last() {
+            // KGSL context detach discards queued work and waits for work already
+            // dispatched to the ring before releasing the context.
+            let mut destroy = KgslDrawctxtDestroy { drawctxt_id: ctx_id };
+            kgsl_ioctl(&self.fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &mut destroy)?;
+            self.contexts.pop();
+        }
+        Ok(())
     }
 }
 
@@ -809,12 +1150,8 @@ impl Drop for RealKgslBackend {
                 // SAFETY: Matching `mmap` owned by this backend.
                 unsafe { libc::munmap(ptr, bo.mmapsize) };
             }
-            if bo.is_gpuobj {
-                let mut free = KgslGpuobjFree { id: bo.id, ..Default::default() };
-                let _ = kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUOBJ_FREE, &mut free);
-            } else {
-                let mut free = KgslGpumemFreeId { id: bo.id, pad: 0 };
-                let _ = kgsl_ioctl(&self.fd, IOCTL_KGSL_GPUMEM_FREE_ID, &mut free);
+            if bo.id != 0 {
+                let _ = free_gpuobj(&self.fd, bo.id);
             }
         }
     }
@@ -823,6 +1160,33 @@ impl Drop for RealKgslBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_import_keeps_a_shared_offset_and_checks_its_range() {
+        let correct = make_cpu_backing(2 * CPU_MAP_PAGE).unwrap();
+        assert!(checked_surface_backing(correct.as_fd(), 1, CPU_MAP_PAGE).is_err());
+        assert!(checked_surface_backing(correct.as_fd(), CPU_MAP_PAGE, 2 * CPU_MAP_PAGE).is_err());
+        assert!(checked_surface_backing(correct.as_fd(), u64::MAX, CPU_MAP_PAGE).is_err());
+        let regular = std::fs::File::open("/dev/zero").unwrap();
+        assert!(checked_surface_backing(regular.as_fd(), 0, CPU_MAP_PAGE).is_err());
+        let retained = checked_surface_backing(correct.as_fd(), CPU_MAP_PAGE, CPU_MAP_PAGE).unwrap();
+        let original = selftest_view(correct.as_fd(), CPU_MAP_PAGE, CPU_MAP_PAGE).unwrap();
+        // SAFETY: The alias is an owned, writable 16 KiB mapping.
+        unsafe { original.0.write_volatile(0x1357_2468) };
+        drop(correct);
+        let alias = selftest_view(retained.as_fd(), CPU_MAP_PAGE, CPU_MAP_PAGE).unwrap();
+        // SAFETY: Both views refer to the same live file slice and this test runs on one thread.
+        assert_eq!(unsafe { alias.0.read_volatile() }, 0x1357_2468);
+    }
+
+    #[test]
+    fn timestamp_retirement_survives_kgsl_counter_wrap() {
+        assert_eq!(IOCTL_KGSL_READTIMESTAMP, 0xc00c_0916);
+        assert!(timestamp_reached(7, 7));
+        assert!(!timestamp_reached(6, 7));
+        assert!(timestamp_reached(1, u32::MAX));
+        assert!(!timestamp_reached(u32::MAX, 1));
+    }
 
     #[test]
     fn timeout_conversion_rounds_up_nonzero_waits() {
@@ -845,6 +1209,7 @@ mod tests {
 
     #[test]
     fn ioctl_numbers_encode_direction_type_and_nr() {
+        assert_eq!(IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS, 0xc020_0960);
         assert_eq!((IOCTL_KGSL_GPU_COMMAND >> 30) & 3, 3);
         assert_eq!((IOCTL_KGSL_GPU_COMMAND >> 8) & 0xff, KGSL_IOC_TYPE);
         assert_eq!(IOCTL_KGSL_GPU_COMMAND & 0xff, 0x4a);
