@@ -41,6 +41,10 @@ on:
         required: false
         type: string
         default: 'iPhone18,2 24B156'
+      metal_artifact:
+        description: Name of the generated Metal artifact
+        type: string
+        default: NativeAdrenoMetal
   workflow_dispatch:
     inputs:
       target:
@@ -321,7 +325,7 @@ jobs:
 
   build:
     if: ${{ !inputs.reims_only }}
-    runs-on: ${{ inputs.target == 'iPad17,3 24A446' && 'ubuntu-24.04' || inputs.mac_image || 'xcode-27' }}
+    runs-on: ${{ startsWith(inputs.target, 'iPad17,3 ') && 'ubuntu-24.04' || inputs.mac_image || 'xcode-27' }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -605,7 +609,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 10
         with:
-          name: NativeAdrenoMetal
+          name: ${{ inputs.metal_artifact || 'NativeAdrenoMetal' }}
           if-no-files-found: error
           retention-days: 14
           path: |

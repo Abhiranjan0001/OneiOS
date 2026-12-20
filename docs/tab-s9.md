@@ -241,8 +241,13 @@ scanout, and other apps use the existing Metal path. Set the switch back to
 The Android-side two-buffer readback passed on SM-X710. A Calculator frame
 through the new guest path still needs on-device verification.
 
-For the first tablet run on iPadOS 27.0.1 (24A446), enable the switch,
-start iKernel, and open Calculator. Check that the app lays out and
+The 0.99.24 runtime carries separate add-ons for iPadOS 27.0.1 (24A446)
+and iPadOS 27.3 (24C69). The 24C69 add-on builds the Metal client without
+the hosted QuartzCore compositor hooks. It uses the existing 24C69
+iKernel root and the same Calculator trial.
+
+For the first tablet run, enable the switch, start iKernel, and open
+Calculator. Check that the app lays out and
 updates normally, then return to One UI. Pull the session log and check
 for all three messages below. The first two show that Calculator created
 a native Metal device. The third shows that a command using a writable

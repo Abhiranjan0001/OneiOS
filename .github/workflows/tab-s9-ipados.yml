@@ -16,7 +16,7 @@ on:
         options: [macos-26-intel, xcode-27, macos-26]
         default: macos-26-intel
       ipados_build:
-        description: 'Target iPadOS build (iPad17,3); only 24A446 currently has complete J820 pins'
+        description: 'Hosted XNU build (iPad17,3). The iKernel runtime also includes a 24C69 client Metal add-on.'
         required: true
         type: choice
         options:
@@ -157,6 +157,16 @@ jobs:
       xtool_sdk_url: ${{ secrets.TAB_S9_XTOOL_URL }}
       xtool_sdk_key: ${{ secrets.TAB_S9_XIP_KEY }}
 
+  ipad-metal-24c69:
+    if: ${{ github.event_name == 'push' || (inputs.build_runtime && inputs.build_kernel) }}
+    uses: ./.github/workflows/metal-plugin.yml
+    with:
+      target: 'iPad17,3 24C69'
+      metal_artifact: NativeAdrenoMetal-24C69
+    secrets:
+      xtool_sdk_url: ${{ secrets.TAB_S9_XTOOL_URL }}
+      xtool_sdk_key: ${{ secrets.TAB_S9_XIP_KEY }}
+
   native-input:
     if: ${{ github.event_name == 'push' || (inputs.build_runtime && inputs.build_kernel) }}
     runs-on: ubuntu-24.04
@@ -204,18 +214,19 @@ jobs:
       xtool_sdk_key: ${{ secrets.TAB_S9_XIP_KEY }}
 
   runtime-package:
-    needs: [checks-and-tests, ipados-pins-and-kernel, hosted-input, ipad-metal, native-input, reims]
+    needs: [checks-and-tests, ipados-pins-and-kernel, hosted-input, ipad-metal, ipad-metal-24c69, native-input, reims]
     if: >-
       ${{ !cancelled() && needs.checks-and-tests.result == 'success' &&
       needs.ipados-pins-and-kernel.result == 'success' && needs.native-input.result == 'success' &&
       (needs.native-input.outputs.reused == 'true' || needs.reims.result == 'success') &&
       needs.hosted-input.result == 'success' &&
+      needs.ipad-metal-24c69.result == 'success' &&
       (needs.hosted-input.outputs.reused == 'true' || needs.ipad-metal.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: '0.99.23-tabs9ikernel'
+      VERSION: '0.99.24-tabs9ikernel'
       ONEIOS_TAB_S9_GPU: '1'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
@@ -252,6 +263,11 @@ jobs:
         with:
           name: NativeAdrenoMetal
           path: out/userland
+      - name: Download the iPadOS 27.3 client Metal add-on
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: NativeAdrenoMetal-24C69
+          path: out/userland-24C69
       - name: Stage the iPadOS boot add-on
         run: |
           set -euo pipefail
@@ -262,6 +278,15 @@ jobs:
           install -m 0644 "$addon.cdhashes" "$PACKAGE_EXTRA_DIR/kernel/gpuaddon.cdhashes"
           install -Dm644 "$addon" "$PACKAGE_EXTRA_DIR/kernel/24A446/gpuaddon"
           install -Dm644 "$addon.cdhashes" "$PACKAGE_EXTRA_DIR/kernel/24A446/gpuaddon.cdhashes"
+          [ "$(cat out/userland-24C69/NativeAdrenoMetal.bundle/oneios-target)" = 'iPad17,3 24C69' ]
+          # The artifact manifest records paths under out/userland.
+          root="$PWD"
+          mkdir -p "$RUNNER_TEMP/metal-24C69/out"
+          ln -s "$root/out/userland-24C69" "$RUNNER_TEMP/metal-24C69/out/userland"
+          (cd "$RUNNER_TEMP/metal-24C69" && sha256sum -c out/userland/NativeAdrenoMetal.sha256)
+          addon=out/userland-24C69/NativeAdrenoMetal.gpuaddon
+          install -Dm644 "$addon" "$PACKAGE_EXTRA_DIR/kernel/24C69/gpuaddon"
+          install -Dm644 "$addon.cdhashes" "$PACKAGE_EXTRA_DIR/kernel/24C69/gpuaddon.cdhashes"
       - name: Download compiled iPadOS XNU kernel artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -348,18 +373,23 @@ jobs:
           jq -e '.kbs["24A446J820"].device == "iPad17,3" and any(.kernels[]; .build == "24A446J820" and .path == "kernel/24A446J820/xnu.macho")' "$d/runtime.json" >/dev/null
           # Load the packaged add-on with the same installer that preflight uses,
           # using an empty root so any accidental write in -check is detected.
-          root=$(mktemp -d)
-          mkdir -p "$root/System/Library/Caches/idroid"
-          printf 'machine=iPad17,3\nos_build=24A446\n' > "$root/System/Library/Caches/idroid/identity"
-          out/ikernel/host/fwprep tab-s9-metal -root "$root" -addon "$d/kernel/24A446/gpuaddon" -check
-          test ! -e "$root/System/Library/Extensions"
-          out/ikernel/host/fwprep tab-s9-metal -root "$root" -addon "$d/kernel/24A446/gpuaddon"
-          ext="$root/System/Library/Extensions"
-          test -x "$ext/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
-          test -f "$ext/NativeAdrenoMetal.publish"
-          test "$(cat "$ext/NativeAdrenoMetal.clients")" = Calculator
+          for build in 24A446 24C69; do
+            root=$(mktemp -d)
+            mkdir -p "$root/System/Library/Caches/idroid"
+            printf 'machine=iPad17,3\nos_build=%s\n' "$build" > "$root/System/Library/Caches/idroid/identity"
+            out/ikernel/host/fwprep tab-s9-metal -root "$root" -addon "$d/kernel/$build/gpuaddon" -check
+            test ! -e "$root/System/Library/Extensions"
+            out/ikernel/host/fwprep tab-s9-metal -root "$root" -addon "$d/kernel/$build/gpuaddon"
+            ext="$root/System/Library/Extensions"
+            test -x "$ext/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
+            test -f "$ext/NativeAdrenoMetal.publish"
+            test "$(cat "$ext/NativeAdrenoMetal.clients")" = Calculator
+            test "$(cat "$ext/NativeAdrenoMetal.bundle/oneios-target")" = "iPad17,3 $build"
+          done
           cmp out/userland/NativeAdrenoMetal.gpuaddon "$d/kernel/gpuaddon"
           cmp out/userland/NativeAdrenoMetal.gpuaddon.cdhashes "$d/kernel/gpuaddon.cdhashes"
+          cmp out/userland-24C69/NativeAdrenoMetal.gpuaddon "$d/kernel/24C69/gpuaddon"
+          cmp out/userland-24C69/NativeAdrenoMetal.gpuaddon.cdhashes "$d/kernel/24C69/gpuaddon.cdhashes"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
