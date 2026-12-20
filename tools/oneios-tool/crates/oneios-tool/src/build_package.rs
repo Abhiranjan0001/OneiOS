@@ -678,7 +678,7 @@ fn append_license_files(out: &mut String, base: &Path, relative: &str, label_bas
 
 const NATIVEMETAL_SOURCES: &[&str] = &["UniXNU-NativeMetal", "mesa-unixnu"];
 const NATIVEMETAL_LICENSES: &[&str] =
-    &["UniXNU-NativeMetal/LICENSE", "mesa-unixnu/LICENSING.md", "mesa-unixnu/licenses"];
+    &["UniXNU-NativeMetal/LICENSE", "mesa-unixnu/license.rst", "mesa-unixnu/licenses"];
 
 fn metal_record_is_nativemetal(record: &Path) -> bool {
     let Ok(root) = oneios_json::read(&record.to_string_lossy()) else {
