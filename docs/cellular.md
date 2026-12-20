@@ -88,6 +88,12 @@ shared cache index (`out/dsc-index/78b55cff20f43a3981afb6530b7e9789/names.bin`, 
   (Apple's PCIe IPC to the modem), `AppleIPAppender` (the data path), `libQMIParserDynamic.dylib` (QMI),
   `libARI.dylib` (Apple's ARI protocol), `libBBUpdaterDynamic.dylib` (boots and personalises the baseband firmware),
   and makes `pdp_ip0..pdp_ip9` itself.
+- **Cellular off after a session with it on (2026-12-20, host-tested only).** The session with the modem bridge enabled
+  CommCenter, its mobile helper and `callservicesd` in launchd's `disabled.plist`, and nothing turned them off again. With
+  cellular off, iKernel has no `AppleIPAppender`, so CommCenter hit the null PDP helper below at every start: 15 times in six
+  minutes on an SM-S928U with 0.1.100 ([#423](https://github.com/akshaynexus/OneiOS/issues/423), reported as a boot loop).
+  The three now follow the bridge both ways, at each start. Proof: `baseband: updated launchd cellular jobs (bb=0)` and no
+  `guest fault (... CommCenter`.
 - **Rust iKernel on 24B156.** CommCenter selects link-layer filters for the iPhone18,2 device profile. Its
   PDP helper looks for `AppleIPAppender` and opens a type-0 user client. Without that service, the singleton
   returned null and CommCenter crashed before opening a QMUX channel. iKernel registers the service when
