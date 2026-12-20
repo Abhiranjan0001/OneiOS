@@ -1634,7 +1634,6 @@ stock and prepared 24B156 launchd caches retain BackBoard's
 `com.apple.CARenderServer` listener. The [first-launch wait](native-runtime.md#call-services-and-backboard-startup)
 is in ikernel. It leaves CallKit listeners and cellular policy intact and
 requires no further launchd migration on an already synced root.
-
 ### DeviceConfiguration services
 
 The V54 iPhone launchd migration restores com.apple.deviceconfigurationd
@@ -1649,3 +1648,11 @@ its audio presets survive when the installed driver has the input FIFO.
 The wide camera gains supported 4:3 MultiCam formats. The profile clears
 unsupported vision data delivery in device and common settings.
 [Camera setup](building.md#6-on-the-phone) covers updating existing roots.
+
+### Native setup preferences after migration
+
+On a freshly prepared Mi A3 test root, the setup migrator left only the two-element
+`lastPrepareLaunchSentinel` value. For this specific state, stop the guest and run
+`oneios-tool phone ikernel repair-setup-seed --allow-treble`. The command backs up
+the original, keeps the sentinel and reapplies the installer defaults. It refuses a
+domain with additional keys. The backup path is printed on success.
