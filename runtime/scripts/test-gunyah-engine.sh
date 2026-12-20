@@ -229,17 +229,21 @@ check_mem 704 1024 6818 9216 0 0 2048
 check_mem 2048 1024 6818 9216 0 0 3040
 check_mem 2048 1024 6818 9216 6500 0 3424
 
-# Gunyah early-boot hugepage preflight (regression for #433: refuse BEFORE stopping One UI).
+# Gunyah early-boot hugepage preflight (regressions for #433 and #435: refuse BEFORE stopping One UI,
+# repair legacy 3-line settings.prop + crash/disable stamps, wait on active boot_acquire, and try a live acquire).
 HP_FAKE_PARAM="$FIXTURE/hp-param"
 HP_FAKE_DIR="$FIXTURE/hp-mod"
 HP_FAKE_SRC="$R/lib/gunyah/ksu/gh-hugepage-reserve"
 mkdir -p "$HP_FAKE_SRC"
 printf '#!/system/bin/sh\nexit 0\n' > "$HP_FAKE_SRC/load.sh"
+printf 'x' > "$HP_FAKE_SRC/gh_hugepage_reserve.ko"
 chmod 755 "$HP_FAKE_SRC/load.sh"
-check_hp() { # <quick> <want_rc> <want_substr>
+check_hp() { # <quick> <want_rc> <want_substr> [extra env hook]
     RC=0
     OUTPUT=$(PATH="$FIXTURE/bin:$PATH" ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_RUNTIME="$R" ONEIOS_GUNYAH_STAGE="$G" \
         ONEIOS_GUNYAH_CONF="$CONF" ONEIOS_GUNYAH_HP_PARAM="$HP_FAKE_PARAM" ONEIOS_GUNYAH_HP_DIR="$HP_FAKE_DIR" \
+        ONEIOS_GUNYAH_HP_POLL_SEC=0 ONEIOS_GUNYAH_HP_BOOT_WAIT=3 ONEIOS_GUNYAH_HP_LIVE_WAIT=2 \
+        ONEIOS_GUNYAH_HP_ACQUIRE_HOOK="${4:-}" \
         ONEIOS_CHECK_QUICK="$1" "$TEST_SH" "$R/scripts/oneios_gunyah.sh" --check-stage 2>&1) || RC=$?
     [ "$RC" -eq "$2" ] || fail "hugepage preflight(quick=$1) exited $RC, want $2"
     [ -z "$3" ] || contains "$3"
@@ -248,21 +252,62 @@ rm -f "$CONF"
 # 1) Unloaded + not installed, quick status check: read-only refusal, does not write hp-mod.
 check_hp 1 1 'Tap Switch to install it, then reboot'
 [ ! -d "$HP_FAKE_DIR" ] || fail 'quick status check must not mutate hp-mod'
-# 2) Unloaded + not installed, real Switch preflight: auto-installs hp-mod and asks for 1 reboot.
+# 2) Unloaded + not installed, real Switch preflight: auto-installs hp-mod and writes full settings.prop.
 check_hp 0 1 'Installed gh-hugepage-reserve'
 [ -x "$HP_FAKE_DIR/load.sh" ] || fail 'switch preflight did not install gh-hugepage-reserve'
-[ -f "$HP_FAKE_DIR/settings.prop" ] || fail 'switch preflight did not write settings.prop'
-# 3) Loaded late with only 66 pages (repro of #433): refuses BEFORE stopping One UI.
+grep -q '^boot_acquire=3$' "$HP_FAKE_DIR/settings.prop" || fail 'switch preflight did not write boot_acquire=3'
+grep -q '^cma_movable_lever=hook$' "$HP_FAKE_DIR/settings.prop" || fail 'switch preflight did not write cma_movable_lever=hook'
+# 3) Legacy 3-line settings.prop + stale disable/crash stamps (repro of #435): repaired on Switch, untouched on quick check.
+printf 'system_reserve_mb=768\npool_want_with_cma=2048\ncma_reservoir_floor_mb=1536\n' > "$HP_FAKE_DIR/settings.prop"
+: > "$HP_FAKE_DIR/disable"
+: > "$HP_FAKE_DIR/crash"
+check_hp 1 1 'not loaded yet'
+[ -f "$HP_FAKE_DIR/disable" ] || fail 'quick status check must not clear disable stamp'
+check_hp 0 1 'not loaded yet'
+[ ! -e "$HP_FAKE_DIR/disable" ] && [ ! -e "$HP_FAKE_DIR/crash" ] || fail 'switch preflight did not clear disable/crash stamps'
+grep -q '^boot_acquire=3$' "$HP_FAKE_DIR/settings.prop" || fail 'switch preflight did not upgrade legacy 3-line settings.prop'
+# 4) Loaded with only 24 pages / 48 MiB (exact #435 repro):
+#    a) quick check refuses read-only;
+#    b) quick check with acquire_active=1 tells the user reservation is still running;
+#    c) real Switch triggers live acquire and PASSES if live acquire harvests >= 144 pages (e.g. temp-root / boot_acquire=0);
+#    d) real Switch refuses cleanly with refill_stat diagnostics + repaired settings.prop if live acquire still cannot reach 144 pages.
 mkdir -p "$HP_FAKE_PARAM"
-echo 66 > "$HP_FAKE_PARAM/pool_avail"
-echo 66 > "$HP_FAKE_PARAM/pool_avail_cma_able"
+echo 24 > "$HP_FAKE_PARAM/pool_avail"
+echo 24 > "$HP_FAKE_PARAM/pool_avail_cma_able"
 echo 0  > "$HP_FAKE_PARAM/pool_cma"
-check_hp 0 1 'Only 132 MiB of 2 MiB hugepages are reserved'
-# 4) gunyah-force=1 overrides the preflight refusal.
+echo 0  > "$HP_FAKE_PARAM/boot_acquire"
+printf 'acquire_active=1\nacquire_mode=3\nacquire_stop_reason=acquiring\n' > "$HP_FAKE_PARAM/refill_stat"
+check_hp 1 1 'Gunyah hugepages are still being reserved (48 MiB ready so far'
+printf 'acquire_active=0\nacquire_mode=1\nacquire_stop_reason=migration exhausted\n' > "$HP_FAKE_PARAM/refill_stat"
+check_hp 1 1 'Only 48 MiB of 2 MiB hugepages are reserved'
+# Live acquire hook that succeeds (simulating live harvest recovering >= 288 MiB without stopping One UI).
+HP_HOOK_OK="$FIXTURE/hp-acquire-ok.sh"
+cat > "$HP_HOOK_OK" <<'HOOK'
+#!/bin/sh
+echo 200 > "$1/pool_avail"
+echo 200 > "$1/pool_avail_cma_able"
+printf 'acquire_active=0\nacquire_mode=3\nacquire_stop_reason=already at target\n' > "$1/refill_stat"
+HOOK
+chmod 700 "$HP_HOOK_OK"
+check_hp 0 0 '' "$HP_HOOK_OK"
+# Live acquire hook that cannot harvest enough pages (stays at 24 pages / 48 MiB): must refuse with diagnostics and repair settings.prop.
+echo 24 > "$HP_FAKE_PARAM/pool_avail"
+echo 24 > "$HP_FAKE_PARAM/pool_avail_cma_able"
+printf 'system_reserve_mb=768\npool_want_with_cma=2048\ncma_reservoir_floor_mb=1536\n' > "$HP_FAKE_DIR/settings.prop"
+HP_HOOK_LOW="$FIXTURE/hp-acquire-low.sh"
+cat > "$HP_HOOK_LOW" <<'HOOK'
+#!/bin/sh
+printf 'acquire_active=0\nacquire_mode=1\nacquire_stop_reason=migration exhausted\n' > "$1/refill_stat"
+HOOK
+chmod 700 "$HP_HOOK_LOW"
+check_hp 0 1 'Only 48 MiB of 2 MiB hugepages are reserved (avail=24, cma=0, boot_acquire=0, mode=1, stop=migration exhausted' "$HP_HOOK_LOW"
+contains 'Updated '
+grep -q '^boot_acquire=3$' "$HP_FAKE_DIR/settings.prop" || fail 'preflight did not repair legacy settings.prop after low hugepages'
+# 5) gunyah-force=1 overrides the preflight refusal.
 echo 'gunyah-force=1' > "$CONF"
 check_hp 0 0 ''
 rm -f "$CONF"
-# 5) Early-boot pool (512 avail + 1536 cma = 4096 MiB): passes preflight cleanly.
+# 6) Early-boot pool (512 avail + 1536 cma = 4096 MiB): passes preflight cleanly.
 echo 512  > "$HP_FAKE_PARAM/pool_avail"
 echo 512  > "$HP_FAKE_PARAM/pool_avail_cma_able"
 echo 1536 > "$HP_FAKE_PARAM/pool_cma"

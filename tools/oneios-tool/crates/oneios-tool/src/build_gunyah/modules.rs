@@ -51,8 +51,18 @@ apt-get install -y -qq --no-install-recommends gcc libbpf-dev libelf-dev zlib1g-
 gcc -O2 -Wall -I/src/abi /src/abi/kapi_check.c -lbpf -lelf -lz -lzstd -static -o /out/kapi_check
 strip /out/kapi_check"#;
 
-/// Cris's settings for the S25: 768 MiB kept for Android, One UI's CMA capped at 2 GiB.
-const HUGEPAGE_SETTINGS: &str = "system_reserve_mb=768\npool_want_with_cma=2048\ncma_reservoir_floor_mb=1536\n";
+/// Settings for gh-hugepage-reserve: 768 MiB kept for Android, 1 GiB active pool + 3 GiB CMA reservoir,
+/// movable->CMA hook enabled, and early-boot acquire passes so KernelSU reserves hugepages before One UI fragments RAM.
+const HUGEPAGE_SETTINGS: &str = "\
+pool_want=512
+pool_want_with_cma=2048
+cma_reservoir_floor_mb=1536
+cma_movable_lever=hook
+system_reserve_mb=768
+boot_acquire=3
+boot_acquire_runs=3
+boot_acquire_wait=25
+";
 
 pub(super) fn docker() -> Command {
     Command::new(std::env::var_os("DOCKER").unwrap_or_else(|| "docker".into()))
@@ -206,6 +216,22 @@ mod tests {
         assert_eq!(packed.len(), HOST_MODULES.len());
         for name in packed {
             assert!(HOST_MODULES.iter().any(|(_, _, _, m)| *name == format!("mods/{m}.ko")), "{name}");
+        }
+    }
+
+    #[test]
+    fn hugepage_settings_enable_early_boot_acquire_and_cma_lever() {
+        for required in [
+            "pool_want=512\n",
+            "pool_want_with_cma=2048\n",
+            "cma_reservoir_floor_mb=1536\n",
+            "cma_movable_lever=hook\n",
+            "system_reserve_mb=768\n",
+            "boot_acquire=3\n",
+            "boot_acquire_runs=3\n",
+            "boot_acquire_wait=25\n",
+        ] {
+            assert!(HUGEPAGE_SETTINGS.contains(required), "missing {required:?} in HUGEPAGE_SETTINGS");
         }
     }
 }

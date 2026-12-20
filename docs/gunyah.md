@@ -460,7 +460,13 @@ oneios-tool build gunyah stage --build $B
 
 `oneios-tool build gunyah all` runs steps 2, 5 and 6's `host` in one command once steps 1, 3 and 4 are done. Install
 the boot module on the phone with `oneios_gunyah.sh --install-ksu-module` from the staged runtime. It also installs the
-`gh-hugepage-reserve` module when the package carries it, in the build for the phone's kernel. Then pick the Gunyah engine in the app, or run the session
+`gh-hugepage-reserve` module when the package carries it, in the build for the phone's kernel, with `settings.prop`
+configured for early-boot reservation (`pool_want=512`, `pool_want_with_cma=2048`, `cma_reservoir_floor_mb=1536`,
+`cma_movable_lever=hook`, `system_reserve_mb=768`, `boot_acquire=3`, `boot_acquire_runs=3`, `boot_acquire_wait=25`).
+Before stopping One UI, `oneios_gunyah.sh --check-stage` verifies `pool_avail + pool_cma >= 144` (288 MiB), repairs
+incomplete legacy `settings.prop` or stale `disable`/`crash` stamps, waits briefly if `boot_acquire` is still running,
+and tries a bounded live `acquire` pass (`3 -> 2 -> 1`) before asking for a reboot (`gunyah-force=1` bypasses this check;
+host-tested only). Then pick the Gunyah engine in the app, or run the session
 from the KernelSU module's action button.
 
 Every runtime package of CI and of `oneios-tool release` carries the Gunyah runtime by default. The

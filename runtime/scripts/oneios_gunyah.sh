@@ -83,6 +83,28 @@ gunyah_gki() {
     esac
 }
 
+write_hp_settings() { # <dir> <boot_acquire> <runs> <wait>
+    cat > "$1/settings.prop" <<HPROP
+pool_want=512
+pool_want_with_cma=2048
+cma_reservoir_floor_mb=1536
+cma_movable_lever=hook
+system_reserve_mb=768
+boot_acquire=$2
+boot_acquire_runs=$3
+boot_acquire_wait=$4
+HPROP
+    chmod 644 "$1/settings.prop" 2>/dev/null || true
+}
+
+hp_settings_need_upgrade() { # <dir>: true when settings.prop is absent or lacks early-boot acquire / CMA lever
+    [ -f "$1/settings.prop" ] || return 0
+    grep -q '^pool_want=[1-9]' "$1/settings.prop" 2>/dev/null || return 0
+    grep -q '^cma_movable_lever=' "$1/settings.prop" 2>/dev/null || return 0
+    grep -q '^boot_acquire=[1-9]' "$1/settings.prop" 2>/dev/null || return 0
+    return 1
+}
+
 install_hp_module() {
     [ -d "${HP_MODULE_SRC}" ] || return 0
     mkdir -p "${HP_MODULE_DIR}"
@@ -103,7 +125,10 @@ install_hp_module() {
                rm -f "${HP_MODULE_DIR}/gh_hugepage_reserve.ko"
            fi ;;
     esac
-    rm -f "${HP_MODULE_DIR}/disable" "${HP_MODULE_DIR}/remove"
+    if hp_settings_need_upgrade "${HP_MODULE_DIR}"; then
+        write_hp_settings "${HP_MODULE_DIR}" 3 3 25
+    fi
+    rm -f "${HP_MODULE_DIR}/disable" "${HP_MODULE_DIR}/remove" "${HP_MODULE_DIR}/crash" "${HP_MODULE_DIR}/stamp"
     echo "installed ${HP_MODULE_DIR}"
 }
 
@@ -216,6 +241,50 @@ if [ "${1:-}" = "--check-device" ]; then
     exit 0
 fi
 
+read_hp_counts() { # <hp_param>
+    hp_a1="$(cat "$1/pool_avail" 2>/dev/null || echo 0)"
+    hp_a2="$(cat "$1/pool_avail_cma_able" 2>/dev/null || echo 0)"
+    hp_cma="$(cat "$1/pool_cma" 2>/dev/null || echo 0)"
+    hp_cur="${hp_a1}"
+    [ "${hp_a2}" -gt "${hp_cur}" ] 2>/dev/null && hp_cur="${hp_a2}"
+    hp_total=$(( hp_cur + hp_cma ))
+}
+
+ensure_hp_module_ready() { # <hp_dir>: ensure module files, matching GKI .ko and early-boot settings.prop are ready
+    hp_repaired=0
+    if [ -d "${HP_MODULE_SRC}" ] && { [ ! -x "$1/load.sh" ] || [ ! -s "$1/gh_hugepage_reserve.ko" ]; }; then
+        HP_MODULE_DIR="$1" install_hp_module >/dev/null 2>&1 || true
+        hp_repaired=1
+    fi
+    if [ -d "$1" ]; then
+        if hp_settings_need_upgrade "$1"; then
+            write_hp_settings "$1" 3 3 25
+            hp_repaired=1
+        fi
+        if [ -e "$1/disable" ] || [ -e "$1/remove" ] || [ -e "$1/crash" ] || [ -e "$1/stamp" ]; then
+            rm -f "$1/disable" "$1/remove" "$1/crash" "$1/stamp"
+            hp_repaired=1
+        fi
+        [ "${hp_repaired}" = "1" ] && sync 2>/dev/null || true
+    fi
+}
+
+wait_hp_acquire() { # <hp_param> <max_polls> <poll_sec>
+    hp_w=0
+    while [ "${hp_w}" -lt "$2" ]; do
+        read_hp_counts "$1"
+        [ "${hp_total}" -ge 144 ] 2>/dev/null && return 0
+        case "$(cat "$1/refill_stat" 2>/dev/null || true)" in
+            *acquire_active=1*) ;;
+            *) return 0 ;;
+        esac
+        hp_w=$((hp_w + 1))
+        sleep "$3"
+    done
+    read_hp_counts "$1"
+    return 0
+}
+
 check_hugepage_preflight() {
     # Skip on fake-phone test runs unless explicitly pointed at a test sysfs directory.
     if [ -n "${ONEIOS_TEST_ROOT:-}" ] && [ -z "${ONEIOS_GUNYAH_HP_PARAM:-}" ]; then
@@ -229,42 +298,79 @@ check_hugepage_preflight() {
     esac
     hp_param="${ONEIOS_GUNYAH_HP_PARAM:-/sys/module/gh_hugepage_reserve/parameters}"
     hp_dir="${ONEIOS_GUNYAH_HP_DIR:-${HP_MODULE_DIR}}"
+    hp_poll_sec="${ONEIOS_GUNYAH_HP_POLL_SEC:-1}"
+    hp_boot_wait="${ONEIOS_GUNYAH_HP_BOOT_WAIT:-15}"
+    hp_live_wait="${ONEIOS_GUNYAH_HP_LIVE_WAIT:-10}"
     if [ ! -d "${hp_param}" ]; then
         if [ -d "${HP_MODULE_SRC}" ] && [ ! -x "${hp_dir}/load.sh" ]; then
             if [ "${ONEIOS_CHECK_QUICK:-0}" != "1" ]; then
-                HP_MODULE_DIR="${hp_dir}" install_hp_module >/dev/null 2>&1 || true
-                if [ -d "${hp_dir}" ]; then
-                    cat > "${hp_dir}/settings.prop" <<'HPROP'
-pool_want=512
-pool_want_with_cma=2048
-cma_reservoir_floor_mb=1536
-cma_movable_lever=hook
-system_reserve_mb=768
-boot_acquire=3
-boot_acquire_runs=3
-boot_acquire_wait=25
-HPROP
-                    chmod 644 "${hp_dir}/settings.prop" 2>/dev/null || true
-                    sync
-                fi
+                ensure_hp_module_ready "${hp_dir}"
                 echo "Gunyah needs 2 MiB hugepages reserved at early boot. Installed gh-hugepage-reserve at ${hp_dir}; reboot your phone once, then switch to Gunyah again (or set gunyah-force=1 to try without rebooting)." >&2
             else
                 echo "Gunyah needs the gh-hugepage-reserve KernelSU boot module. Tap Switch to install it, then reboot your phone once." >&2
             fi
             return 1
         fi
+        if [ "${ONEIOS_CHECK_QUICK:-0}" != "1" ]; then
+            ensure_hp_module_ready "${hp_dir}"
+        fi
         echo "Gunyah needs 2 MiB hugepages reserved at early boot: gh-hugepage-reserve is staged at ${hp_dir} but not loaded yet. Reboot your phone once, then switch to Gunyah again (or set gunyah-force=1 to try without rebooting)." >&2
         return 1
     fi
-    hp_a1="$(cat "${hp_param}/pool_avail" 2>/dev/null || echo 0)"
-    hp_a2="$(cat "${hp_param}/pool_avail_cma_able" 2>/dev/null || echo 0)"
-    hp_cma="$(cat "${hp_param}/pool_cma" 2>/dev/null || echo 0)"
-    hp_cur="${hp_a1}"
-    [ "${hp_a2}" -gt "${hp_cur}" ] 2>/dev/null && hp_cur="${hp_a2}"
-    hp_total=$(( hp_cur + hp_cma ))
+    read_hp_counts "${hp_param}"
     if [ "${hp_total}" -lt 144 ] 2>/dev/null; then
         hp_mib=$(( hp_total * 2 ))
-        echo "Only ${hp_mib} MiB of 2 MiB hugepages are reserved (avail=${hp_cur}, cma=${hp_cma}; need >= 288 MiB so Gunyah stays within Stage-2 limits). Perform a full reboot once so KernelSU loads gh-hugepage-reserve at early boot, then switch to Gunyah again (or set gunyah-force=1 to try anyway)." >&2
+        if [ "${ONEIOS_CHECK_QUICK:-0}" = "1" ]; then
+            case "$(cat "${hp_param}/refill_stat" 2>/dev/null || true)" in
+                *acquire_active=1*)
+                    echo "Gunyah hugepages are still being reserved (${hp_mib} MiB ready so far; avail=${hp_cur}, cma=${hp_cma}). Wait a few seconds and check again." >&2
+                    return 1 ;;
+            esac
+            echo "Only ${hp_mib} MiB of 2 MiB hugepages are reserved (avail=${hp_cur}, cma=${hp_cma}; need >= 288 MiB so Gunyah stays within Stage-2 limits). Tap Switch to try harvesting hugepages now, or perform a full reboot once so KernelSU loads gh-hugepage-reserve at early boot (or set gunyah-force=1 to try anyway)." >&2
+            return 1
+        fi
+        # Ensure module files and early-boot settings.prop are repaired for the next boot if needed.
+        ensure_hp_module_ready "${hp_dir}"
+        # Wait briefly if early-boot boot_acquire is still actively running right after reboot.
+        case "$(cat "${hp_param}/refill_stat" 2>/dev/null || true)" in
+            *acquire_active=1*)
+                wait_hp_acquire "${hp_param}" "${hp_boot_wait}" "${hp_poll_sec}"
+                [ "${hp_total}" -ge 144 ] 2>/dev/null && return 0 ;;
+        esac
+        # Try a bounded, non-disruptive live acquire pass before refusing (helps temp-root and
+        # boots whose settings.prop previously omitted boot_acquire=3).
+        hp_tried_live=0
+        if [ -x "${ONEIOS_GUNYAH_HP_ACQUIRE_HOOK:-}" ]; then
+            hp_tried_live=1
+            "${ONEIOS_GUNYAH_HP_ACQUIRE_HOOK}" "${hp_param}" || true
+            wait_hp_acquire "${hp_param}" "${hp_live_wait}" "${hp_poll_sec}"
+            [ "${hp_total}" -ge 144 ] 2>/dev/null && return 0
+        elif [ -w "${hp_param}/acquire" ]; then
+            hp_tried_live=1
+            hp_want_now="$(cat "${hp_param}/pool_want" 2>/dev/null || echo 0)"
+            if [ "${hp_want_now}" -lt 512 ] 2>/dev/null && [ -w "${hp_param}/pool_want" ]; then
+                echo 512 > "${hp_param}/pool_want" 2>/dev/null || true
+            fi
+            echo 3 > "${hp_param}/acquire" 2>/dev/null ||
+                echo 2 > "${hp_param}/acquire" 2>/dev/null ||
+                echo 1 > "${hp_param}/acquire" 2>/dev/null || true
+            wait_hp_acquire "${hp_param}" "${hp_live_wait}" "${hp_poll_sec}"
+            [ "${hp_total}" -ge 144 ] 2>/dev/null && return 0
+        fi
+        hp_mib=$(( hp_total * 2 ))
+        hp_stat="$(cat "${hp_param}/refill_stat" 2>/dev/null || true)"
+        hp_stop="$(printf '%s\n' "${hp_stat}" | sed -n 's/^acquire_stop_reason=//p' | head -n 1)"
+        hp_mode="$(printf '%s\n' "${hp_stat}" | sed -n 's/^acquire_mode=//p' | head -n 1)"
+        hp_boot_acq="$(cat "${hp_param}/boot_acquire" 2>/dev/null || true)"
+        hp_diag=""
+        [ -n "${hp_boot_acq}" ] && hp_diag="${hp_diag}, boot_acquire=${hp_boot_acq}"
+        [ -n "${hp_mode}" ] && hp_diag="${hp_diag}, mode=${hp_mode}"
+        [ -n "${hp_stop}" ] && hp_diag="${hp_diag}, stop=${hp_stop}"
+        if [ "${hp_repaired}" = "1" ] || [ "${hp_boot_acq}" = "0" ]; then
+            echo "Only ${hp_mib} MiB of 2 MiB hugepages are reserved (avail=${hp_cur}, cma=${hp_cma}${hp_diag}; need >= 288 MiB so Gunyah stays within Stage-2 limits). Updated ${hp_dir}/settings.prop for early-boot reservation; perform a full reboot once, then switch to Gunyah again (or set gunyah-force=1 to try anyway)." >&2
+        else
+            echo "Only ${hp_mib} MiB of 2 MiB hugepages are reserved (avail=${hp_cur}, cma=${hp_cma}${hp_diag}; need >= 288 MiB so Gunyah stays within Stage-2 limits). Perform a full reboot once so KernelSU loads gh-hugepage-reserve at early boot, then switch to Gunyah again (or set gunyah-force=1 to try anyway)." >&2
+        fi
         return 1
     fi
     return 0
@@ -1216,34 +1322,14 @@ if [ ! -d "${HP_PARAM}" ]; then
         # Load with boot_acquire=0 right now so load.sh does not fork a background ba_sequence loop
         # that races with our own harvest passes and crosvm launch; restore boot_acquire=3 below for
         # early boot on the next reboot.
-        cat > "${HP_DIR}/settings.prop" <<'HPROP'
-pool_want=512
-pool_want_with_cma=2048
-cma_reservoir_floor_mb=1536
-cma_movable_lever=hook
-system_reserve_mb=768
-boot_acquire=0
-boot_acquire_runs=1
-boot_acquire_wait=0
-HPROP
-        chmod 644 "${HP_DIR}/settings.prop" 2>/dev/null || true
+        write_hp_settings "${HP_DIR}" 0 1 0
     fi
     rm -f "${HP_DIR}/disable" "${HP_DIR}/crash" "${HP_DIR}/stamp"
     if [ -f "${HP_DIR}/load.sh" ]; then
         GH_BOOT=0 sh "${HP_DIR}/load.sh" || true
     fi
     if [ -d "${HP_DIR}" ]; then
-        cat > "${HP_DIR}/settings.prop" <<'HPROP'
-pool_want=512
-pool_want_with_cma=2048
-cma_reservoir_floor_mb=1536
-cma_movable_lever=hook
-system_reserve_mb=768
-boot_acquire=3
-boot_acquire_runs=3
-boot_acquire_wait=25
-HPROP
-        chmod 644 "${HP_DIR}/settings.prop" 2>/dev/null || true
+        write_hp_settings "${HP_DIR}" 3 3 25
     fi
 fi
 if [ -d "${HP_PARAM}" ] && [ "${SWITCH_MODE}" = "full" ]; then
@@ -1285,7 +1371,7 @@ if [ -d "${HP_PARAM}" ] && [ "${SWITCH_MODE}" = "full" ]; then
         echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
         echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
         echo "    acquire=3 pass ${pass}/3 (pool_want=$(cat "${HP_PARAM}/pool_want"), avail=${A1}, cma_able=${A2}, pool_cma=$(cat "${HP_PARAM}/pool_cma"))..."
-        echo 3 > "${HP_PARAM}/acquire" 2>/dev/null || echo 2 > "${HP_PARAM}/acquire" 2>/dev/null || true
+        echo 3 > "${HP_PARAM}/acquire" 2>/dev/null || echo 2 > "${HP_PARAM}/acquire" 2>/dev/null || echo 1 > "${HP_PARAM}/acquire" 2>/dev/null || true
         w=0
         while [ "$w" -lt 25 ]; do
             ST="$(cat "${HP_PARAM}/refill_stat" 2>/dev/null || true)"
