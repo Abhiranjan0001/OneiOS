@@ -18,14 +18,14 @@ use std::sync::Arc;
 use onebridges::hw::host_device::host_read;
 use xh_core::{loge, logi};
 
-use super::bridge::{Bridge, Paths, TorchMode};
+use super::bridge::{Bridge, Paths, ReturnHook, TorchMode};
 use super::childlog::{self, Event};
 use super::control_link::{self, ControlLink, Display as ControlDisplay, Reports as ControlReports};
 use super::gpu_warmup;
 use super::options::{self, GpuEngine, GuestOs, InputModeSetting, Panel, RefreshSource, Resources, Settings};
 use super::realtime::{self, Policy, Throttle};
 use super::supervisor::{self, End};
-use crate::config::Config;
+use crate::config::{Config, Encoder10, SessionMode};
 use crate::display;
 use crate::session::EXIT_SETUP;
 
@@ -481,6 +481,27 @@ fn follow_thread_with_exit(
     }
 }
 
+/// Sets `IKERNEL_SCANOUT_UBWC` when not already specified:
+/// - On non-Adreno GPUs (`/dev/kgsl-3d0` absent), forces `IKERNEL_SCANOUT_UBWC=0` so `ScanoutWindow` sets
+///   `CPU_READ_RARELY` and allocates linear scanout buffers instead of importing compressed AFBC/DCC buffers as linear.
+/// - On S24 Ultra with staged Turnip and `ikernel-scanout-ubwc=1`, enables `IKERNEL_SCANOUT_UBWC=1` (unchanged).
+fn apply_scanout_ubwc_env(
+    gpu_env: &mut Vec<String>,
+    settings: &Settings,
+    s24_ultra: bool,
+    custom_driver: bool,
+    has_kgsl: bool,
+) {
+    if gpu_env.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC=")) {
+        return;
+    }
+    if !has_kgsl {
+        gpu_env.push("IKERNEL_SCANOUT_UBWC=0".into());
+    } else if s24_ultra && custom_driver && settings.scanout_ubwc {
+        gpu_env.push("IKERNEL_SCANOUT_UBWC=1".into());
+    }
+}
+
 /// engine=ikernel: the whole session.
 pub fn main(config: &Config) -> i32 {
     let s = &config.ikernel;
@@ -491,6 +512,17 @@ pub fn main(config: &Config) -> i32 {
         logi!("{}", warning);
     }
     // 1. what iOS gets, while this process has one thread
+    crate::session::memory::treble_oom_adj(config);
+    if let Some(h) = config.host {
+        onebridges::hw::host_env_apply(h.0);
+    }
+    onebridges::haptics::set_native_impacts(config.haptics_native_impacts);
+    let ten = match config.encoder_10bit {
+        Encoder10::Main10 => oneencoder::switches::TenBit::Main10,
+        Encoder10::EightBit => oneencoder::switches::TenBit::EightBit,
+        Encoder10::Nv12 => oneencoder::switches::TenBit::Nv12,
+    };
+    oneencoder::switches::set(ten, config.encoder_warmup);
     let cpus = claim_all_cpus();
     logi!("{}", Resources::of(s, cpus.len(), config.ram_session_reserve).line());
     let throttle = Throttle::read("");
@@ -532,7 +564,7 @@ pub fn main(config: &Config) -> i32 {
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
     let explicit_ppi = s.was_set("ikernel-ppi").then_some(s.ppi);
-    let plan = guest_display_plan(width, height, hz, config.panel_rotate, guest_os, s.panel, explicit_ppi);
+    let mut plan = guest_display_plan(width, height, hz, config.panel_rotate, guest_os, s.panel, explicit_ppi);
     let panel = plan.panel;
     if is_macos {
         logi!(
@@ -557,14 +589,23 @@ pub fn main(config: &Config) -> i32 {
     let s25_ultra = onebridges::thermal::is_s25_ultra(&facts);
     let model = facts.model;
     let ultra = [("SM-S928", "Galaxy S24 Ultra"), ("SM-S938", "Galaxy S25 Ultra"), ("SM-S948", "Galaxy S26 Ultra")];
+    let s24_or_ultra = ultra.iter().any(|(prefix, _)| model.starts_with(*prefix));
+    let physical_mm = display::panel_physical_mm();
+    if !is_macos {
+        plan.ppi = s.effective_ppi(panel, physical_mm, s24_or_ultra);
+    }
     let device = ultra
         .iter()
         .find(|(prefix, _)| model.starts_with(*prefix))
         .map(|(_, name)| format!("{name} ({model})"))
         .unwrap_or_else(|| if model.is_empty() { config.host_device.clone() } else { model.clone() });
-    let session = Path::new(&config.session).to_owned();
-    let on_return = (!config.session.is_empty()).then(|| {
-        Box::new(move || control_link::request_session_return(&session)) as Box<dyn Fn() -> std::io::Result<()> + Send>
+    let return_hook = (!config.session.is_empty()).then(|| {
+        let session = Path::new(&config.session).to_owned();
+        ReturnHook(Arc::new(move || control_link::request_session_return(&session)))
+    });
+    let on_return = return_hook.as_ref().map(|hook| {
+        let cb = hook.0.clone();
+        Box::new(move || cb()) as Box<dyn Fn() -> std::io::Result<()> + Send>
     });
     let mut control = match ControlLink::start(
         Path::new(&s.root),
@@ -628,6 +669,10 @@ pub fn main(config: &Config) -> i32 {
         .and_then(|v| v.parse::<f32>().ok())
         .filter(|v| v.is_finite())
         .unwrap_or(super::mic_link::DEFAULT_HEADROOM_DB);
+    let touch_panel_height_mm = match super::touch::physical_panel_height_mm(&model) {
+        0 => physical_mm.map(|(_, h)| h).unwrap_or(0),
+        h => h,
+    };
     let paths = Paths {
         bin: format!("{}/bin", config.runtime),
         scratch: s.scratch.clone(),
@@ -637,10 +682,13 @@ pub fn main(config: &Config) -> i32 {
         torch_mode: TorchMode::select(&model, &std::env::var("ONEIOS_TORCH_BACKEND").unwrap_or_default()),
         s24_ultra: model.starts_with("SM-S928"),
         s25_ultra,
+        takeover: config.session_mode == SessionMode::Takeover,
+        on_return: return_hook,
         touch_wake: super::touch::WakePolicy::for_host(
             config.touch_wake_gesture && super::touch::wake_gesture_policy_from_env(),
             &model,
         ),
+        haptics: config.haptics,
         haptic_socket: if is_macos { String::new() } else { s.haptic_socket() },
         mic_dir,
         mic_headroom_db,
@@ -664,7 +712,7 @@ pub fn main(config: &Config) -> i32 {
         pen_mirror: config.pen_mirror,
         panel_width: panel.width,
         panel_height: panel.height,
-        touch_panel_height_mm: if is_macos { 0 } else { super::touch::physical_panel_height_mm(&model) },
+        touch_panel_height_mm: if is_macos { 0 } else { touch_panel_height_mm },
         touch_rim_mm: if is_macos { 0 } else { config.touch_rim_mm },
         thermal_level_file: s.thermal_level_file(),
         guest_thermal_level_file,
@@ -672,7 +720,7 @@ pub fn main(config: &Config) -> i32 {
         sensor_hub: if is_macos { None } else { sensor_hub_options(config) },
         require_ssc_light: config.sensors == crate::config::Sensors::Ssc,
         cell_iradio: !is_macos
-            && config.session_mode == crate::config::SessionMode::Takeover
+            && config.session_mode == SessionMode::Takeover
             && config.cell_iradio.unwrap_or_else(|| std::env::var("ONEIOS_CELL_IRADIO").is_ok_and(|v| v == "1")),
         scanout_socket: SCANOUT_SOCKET.to_owned(),
         panel_hz: panel.hz,
@@ -844,17 +892,12 @@ fn run_children(
             if config.require_metal {
                 set_env_var(&mut gpu_env, "ONEIOS_REQUIRE_METAL", "1");
             }
-            if gpu_driver.is_some() {
+            if !config.data.is_empty() {
                 gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
             }
             queue_display_env(&mut gpu_env, s);
-            if bridge.is_s24_ultra()
-                && gpu_driver.is_some()
-                && s.scanout_ubwc
-                && !gpu_env.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC="))
-            {
-                gpu_env.push("IKERNEL_SCANOUT_UBWC=1".into());
-            }
+            let has_kgsl = Path::new("/dev/kgsl-3d0").exists();
+            apply_scanout_ubwc_env(&mut gpu_env, s, bridge.is_s24_ultra(), gpu_driver.is_some(), has_kgsl);
             logi!("ikernel: gpu host: {}", argv.join(" "));
             // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
             // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).
@@ -1473,5 +1516,25 @@ mod tests {
         assert_eq!(prx.recv_timeout(Duration::from_secs(5)).unwrap(), (true, 120));
         assert_eq!(panel2.color_matrix(), Some(warm));
         drop(server2);
+    }
+
+    #[test]
+    fn non_adreno_scanout_forces_linear_ubwc_zero_while_s24_ultra_keeps_ubwc_one() {
+        let s = Settings::default();
+
+        // Non-Adreno host (no /dev/kgsl-3d0): forces IKERNEL_SCANOUT_UBWC=0 so ScanoutWindow requests linear buffers.
+        let mut non_adreno_env = Vec::new();
+        apply_scanout_ubwc_env(&mut non_adreno_env, &s, false, false, false);
+        assert_eq!(non_adreno_env, ["IKERNEL_SCANOUT_UBWC=0"]);
+
+        // Explicit user env override is preserved even on non-Adreno.
+        let mut explicit_env = vec!["IKERNEL_SCANOUT_UBWC=1".to_owned()];
+        apply_scanout_ubwc_env(&mut explicit_env, &s, false, false, false);
+        assert_eq!(explicit_env, ["IKERNEL_SCANOUT_UBWC=1"]);
+
+        // S24 Ultra with KGSL + staged Turnip keeps IKERNEL_SCANOUT_UBWC=1.
+        let mut s24_env = Vec::new();
+        apply_scanout_ubwc_env(&mut s24_env, &s, true, true, true);
+        assert_eq!(s24_env, ["IKERNEL_SCANOUT_UBWC=1"]);
     }
 }

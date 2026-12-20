@@ -2116,11 +2116,17 @@ impl Config {
         // <stage>/config/xnuhost.conf < ONEIOS_CONFIG / CLI (--config, --set, flags). Not read for a selftest.
         let mut image = Config::new();
         if !self.selftest {
-            let standalone_ikernel = self.engine == Engine::Ikernel && !self.ikernel.root.is_empty();
-            if self.image.is_empty() && !standalone_ikernel {
-                return Err(ConfigError::new("--image DIR is required"));
-            }
-            if !self.image.is_empty() {
+            let standalone_ikernel = self.engine == Engine::Ikernel
+                && (self.ikernel.was_set("ikernel-root") || !self.ikernel.root.is_empty());
+            if self.image.is_empty() {
+                if !standalone_ikernel {
+                    return Err(ConfigError::new("--image DIR is required"));
+                }
+                if let Some(user_conf) = separate_config_path(&self.ikernel.root, &self.data) {
+                    image.file_lenient(&user_conf)?;
+                    self.conf_warnings.append(&mut image.conf_warnings);
+                }
+            } else {
                 image.file_lenient(&format!("{}/xnuhost.conf", self.image))?;
                 // The userland hook's defaults of this image (legacy fallback and image-specific defaults such as scale= or 20F66 fixups).
                 image.file_lenient(&format!("{}/overlay/userland/xnuhost.conf", self.image))?;
@@ -2658,8 +2664,19 @@ impl Config {
         if self.require_metal && self.ikernel.gpu_host != "auto" {
             return Err(ConfigError::new("automatic profiles require ikernel-gpu-host=auto"));
         }
-        let (runtime, image_dir, data) = (self.runtime.clone(), self.image.clone(), self.data.clone());
-        self.ikernel.resolve(&runtime, &image_dir, &data, &|p| Path::new(p).is_file());
+        let (runtime, image_dir, data, host_root) =
+            (self.runtime.clone(), self.image.clone(), self.data.clone(), self.host_root.clone());
+        self.ikernel.resolve(&runtime, &image_dir, &data, &|p| {
+            if p.starts_with("/dev/") {
+                if host_root.is_empty() {
+                    Path::new(p).exists()
+                } else {
+                    Path::new(&format!("{host_root}{p}")).exists()
+                }
+            } else {
+                Path::new(p).is_file()
+            }
+        });
         if self.require_metal && self.ikernel.gpu_host().is_none() {
             return Err(ConfigError::new(
                 "automatic profiles need the bundled bin/ikernel-gpuhost and ikernel-gpu-host=auto",
@@ -2950,11 +2967,21 @@ impl Config {
             self.host_line = if self.host_device.eq_ignore_ascii_case("none") {
                 "host: detection off (host-device=none): today's defaults".to_owned()
             } else {
-                // Unknown Android phones lack verified native Samsung evdev FF support: default haptics to the
-                // Treble IVibrator HAL (with evdev fallback) unless CLI/image already configured hw-backend(-haptics).
-                let haptics_default =
-                    facts.props && over.all == Backend::Unset && over.one[Bridge::Haptics as usize] == Backend::Unset;
-                if haptics_default {
+                // Unknown non-Samsung Android phones (Pixel, OnePlus, MediaTek, Treble GSIs) default all hardware
+                // bridges to Project Treble with fallback enabled unless CLI/image already configured hw-backend.
+                // Unlisted Samsung devices (SM-*, SC-*, SCG*, ro.soc.manufacturer=Samsung) keep their existing
+                // Samsung defaults (with haptics=treble when unconfigured); absent props stay unchanged.
+                let treble_all = facts.props && auto_backend == Backend::Treble && over.all == Backend::Unset;
+                let haptics_default = !treble_all
+                    && facts.props
+                    && over.all == Backend::Unset
+                    && over.one[Bridge::Haptics as usize] == Backend::Unset;
+                if treble_all {
+                    device.hw.all = Backend::Treble;
+                    if over.fallback.is_none() {
+                        device.hw.fallback = Some(true);
+                    }
+                } else if haptics_default {
                     device.hw.one[Bridge::Haptics as usize] = Backend::Treble;
                     if over.fallback.is_none() {
                         device.hw.fallback = Some(true);
@@ -2985,7 +3012,13 @@ impl Config {
                     );
                     return Ok((device, auto_backend));
                 }
-                let defaults = if haptics_default {
+                let defaults = if treble_all {
+                    if over.fallback.is_none() {
+                        "today's defaults, hw-backend=treble, hw-backend-fallback=1"
+                    } else {
+                        "today's defaults, hw-backend=treble"
+                    }
+                } else if haptics_default {
                     "today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1"
                 } else {
                     "today's defaults"
