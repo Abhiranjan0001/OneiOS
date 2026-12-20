@@ -2511,7 +2511,7 @@ if [ "$ENGINE" = gunyah ]; then
     export PATH="/data/adb/ksu/bin:/system/bin:/vendor/bin:/sbin:$PATH"
     mkdir -p "$GUNYAH_STAGE/logs"
     echo "Gunyah: starting $GUNYAH_SESSION (log $GUNYAH_STAGE/logs/kms-session.log); it stops One UI, runs crosvm on /dev/gunyah and returns to One UI itself"
-    ONEIOS_RUNTIME="$STAGE/runtime" ONEIOS_GUNYAH_STAGE="$GUNYAH_STAGE" ONEOS_LOAD_KSU_CONF=1 \
+    ONEIOS_RUNTIME="$STAGE/runtime" ONEIOS_GUNYAH_STAGE="$GUNYAH_STAGE" ONEIOS_GUNYAH_CONF="$STAGE/config/xnuhost.conf" ONEOS_LOAD_KSU_CONF=1 \
         "$BB" setsid /system/bin/sh "$GUNYAH_SESSION" >"$GUNYAH_STAGE/logs/kms-session.log" 2>&1 </dev/null &
     echo "Gunyah session started (pid $!)"
     exit 0

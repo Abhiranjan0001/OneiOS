@@ -83,6 +83,30 @@ gunyah_gki() {
     esac
 }
 
+install_hp_module() {
+    [ -d "${HP_MODULE_SRC}" ] || return 0
+    mkdir -p "${HP_MODULE_DIR}"
+    for f in "${HP_MODULE_SRC}"/*; do
+        [ "$(basename "$f")" = settings.prop ] && [ -f "${HP_MODULE_DIR}/settings.prop" ] && continue
+        cp -R "$f" "${HP_MODULE_DIR}/"
+    done
+    for f in "${HP_MODULE_DIR}"/*.sh "${HP_MODULE_DIR}/kapi_check"; do
+        if [ -f "$f" ]; then chmod 0755 "$f"; fi
+    done
+    # load.sh loads gh_hugepage_reserve.ko (6.6). On another kernel branch, put that branch's build in its place.
+    hp_gki="$(gunyah_gki || true)"
+    case "${hp_gki}" in
+        6.6) ;;
+        *) if [ -n "${hp_gki}" ] && [ -f "${HP_MODULE_SRC}/gh_hugepage_reserve-gki-${hp_gki}.ko" ]; then
+               cp "${HP_MODULE_SRC}/gh_hugepage_reserve-gki-${hp_gki}.ko" "${HP_MODULE_DIR}/gh_hugepage_reserve.ko"
+           else
+               rm -f "${HP_MODULE_DIR}/gh_hugepage_reserve.ko"
+           fi ;;
+    esac
+    rm -f "${HP_MODULE_DIR}/disable" "${HP_MODULE_DIR}/remove"
+    echo "installed ${HP_MODULE_DIR}"
+}
+
 install_ksu_module() {
     enable_auto=0
     reset_conf=0
@@ -111,28 +135,7 @@ install_ksu_module() {
     for f in service.sh boot-completed.sh action.sh uninstall.sh; do sh -n "${KSU_BOOT_DIR}/${f}"; done
     # Cris's gh-hugepage-reserve module (oneios-tool build gunyah hugepage), when the package carries it.
     # The session sets its settings.prop itself, so a settings.prop on the phone is kept.
-    if [ -d "${HP_MODULE_SRC}" ]; then
-        mkdir -p "${HP_MODULE_DIR}"
-        for f in "${HP_MODULE_SRC}"/*; do
-            [ "$(basename "$f")" = settings.prop ] && [ -f "${HP_MODULE_DIR}/settings.prop" ] && continue
-            cp -R "$f" "${HP_MODULE_DIR}/"
-        done
-        for f in "${HP_MODULE_DIR}"/*.sh "${HP_MODULE_DIR}/kapi_check"; do
-            if [ -f "$f" ]; then chmod 0755 "$f"; fi
-        done
-        # load.sh loads gh_hugepage_reserve.ko (6.6). On another kernel branch, put that branch's build in its place.
-        hp_gki="$(gunyah_gki || true)"
-        case "${hp_gki}" in
-            6.6) ;;
-            *) if [ -n "${hp_gki}" ] && [ -f "${HP_MODULE_SRC}/gh_hugepage_reserve-gki-${hp_gki}.ko" ]; then
-                   cp "${HP_MODULE_SRC}/gh_hugepage_reserve-gki-${hp_gki}.ko" "${HP_MODULE_DIR}/gh_hugepage_reserve.ko"
-               else
-                   rm -f "${HP_MODULE_DIR}/gh_hugepage_reserve.ko"
-               fi ;;
-        esac
-        rm -f "${HP_MODULE_DIR}/disable" "${HP_MODULE_DIR}/remove"
-        echo "installed ${HP_MODULE_DIR}"
-    fi
+    install_hp_module
     sync
     echo "installed ${KSU_BOOT_DIR}"
 }
@@ -243,17 +246,62 @@ if [ "${1:-}" = "--check-stage" ]; then
     exit 0
 fi
 
+# Computes the Gunyah VM RAM budget (`MEM_MIB`) while keeping the 4 KiB non-hugepage tail within
+# Gunyah SM8750's Stage-2 limit (~1536 MiB observed wall -> 1408 MiB safe cap).
+# Inputs: POOL_MIB, COALESCE_MB, SAFE_TAIL_MIB, MAX_MEM_MIB, MEM_MIB (0=auto or requested MiB).
+# Outputs: EFF_COALESCE, SAFE_4K_CAP, MAX_LAUNCHABLE_MIB, MEM_MIB. Returns 1 when < 1664 MiB fits.
+compute_gunyah_mem_mib() {
+    MAX_4K_TAIL_MIB=1408
+    MIN_USABLE_MEM_MIB=1664
+    EFF_COALESCE="${COALESCE_MB}"
+    [ "${EFF_COALESCE}" -gt "${SAFE_TAIL_MIB}" ] && EFF_COALESCE="${SAFE_TAIL_MIB}"
+    [ "${EFF_COALESCE}" -gt "${MAX_4K_TAIL_MIB}" ] && EFF_COALESCE="${MAX_4K_TAIL_MIB}"
+    SAFE_4K_CAP="${MAX_4K_TAIL_MIB}"
+    [ "${SAFE_4K_CAP}" -gt "${SAFE_TAIL_MIB}" ] && SAFE_4K_CAP="${SAFE_TAIL_MIB}"
+    MAX_LAUNCHABLE_MIB=$(( ((POOL_MIB + SAFE_4K_CAP - 32) / 32) * 32 ))
+    [ "${MAX_LAUNCHABLE_MIB}" -lt 0 ] && MAX_LAUNCHABLE_MIB=0
+    [ "${MAX_LAUNCHABLE_MIB}" -gt "${MAX_MEM_MIB}" ] && MAX_LAUNCHABLE_MIB="${MAX_MEM_MIB}"
+    if [ "${MAX_LAUNCHABLE_MIB}" -lt "${MIN_USABLE_MEM_MIB}" ]; then
+        MEM_MIB=0
+        return 1
+    fi
+    if [ "${MEM_MIB}" = "0" ]; then
+        MEM_MIB=$(( ((POOL_MIB + EFF_COALESCE - 32) / 32) * 32 ))
+        [ "${MEM_MIB}" -gt "${MAX_LAUNCHABLE_MIB}" ] && MEM_MIB="${MAX_LAUNCHABLE_MIB}"
+        if [ "${MEM_MIB}" -lt 2048 ]; then
+            if [ "${MAX_LAUNCHABLE_MIB}" -ge 2048 ]; then
+                MEM_MIB=2048
+            else
+                MEM_MIB="${MAX_LAUNCHABLE_MIB}"
+            fi
+        fi
+    else
+        REQ_MEM_MIB="${MEM_MIB}"
+        MEM_MIB=$(( (MEM_MIB / 32) * 32 ))
+        if [ "${MEM_MIB}" -gt "${MAX_LAUNCHABLE_MIB}" ]; then
+            echo "    WARNING: requested --mem ${REQ_MEM_MIB} MiB exceeds Gunyah Stage-2 safe budget ${MAX_LAUNCHABLE_MIB} MiB (${POOL_MIB} MiB 2 MiB hugepages + ${SAFE_4K_CAP} MiB 4 KiB tail); clamping to ${MAX_LAUNCHABLE_MIB} MiB"
+            MEM_MIB="${MAX_LAUNCHABLE_MIB}"
+        fi
+        if [ "${MEM_MIB}" -lt "${MIN_USABLE_MEM_MIB}" ]; then
+            MEM_MIB="${MIN_USABLE_MEM_MIB}"
+        fi
+    fi
+    return 0
+}
+
 RESTART_IOS=0
+CLI_MEM=0
+CLI_VCPUS=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --mode)            SWITCH_MODE="$2"; shift 2 ;;
         --fast|--freeze|--full) SWITCH_MODE="${1#--}"; shift ;;
-        --mem)             MEM_MIB="$2"; shift 2 ;;
+        --mem)             MEM_MIB="$2"; CLI_MEM=1; shift 2 ;;
         --max-mem)         MAX_MEM_MIB="$2"; shift 2 ;;
         --parcel-mb)       PARCEL_MB="$2"; shift 2 ;;
         --coalesce-mb)     COALESCE_MB="$2"; shift 2 ;;
         --host-reserve-mb) HOST_RESERVE_MB="$2"; shift 2 ;;
-        --cpus)            VCPUS="$2"; shift 2 ;;
+        --cpus)            VCPUS="$2"; CLI_VCPUS=1; shift 2 ;;
         --thermal)         THERMAL="$2"; shift 2 ;;
         --planes)          PLANES="$2"; shift 2 ;;
         --guest-res)       GUEST_WIDTH="${2%x*}"; GUEST_HEIGHT="${2#*x}"; shift 2 ;;
@@ -309,6 +357,21 @@ ORIG_ZYGOTE_NEXT="$(getprop init.svc.zygote_next 2>/dev/null || true)"
 # Optional override from KernelSU module settings.conf when invoked autonomously on-device
 if [ "${ONEOS_LOAD_KSU_CONF:-0}" = "1" ] && [ -f "${KSU_BOOT_DIR}/settings.conf" ]; then
     . "${KSU_BOOT_DIR}/settings.conf"
+fi
+# Honour gunyah-mem-mib and gunyah-vcpus from xnuhost.conf when not overridden on the CLI.
+if [ -f "${SESSION_CONF}" ]; then
+    if [ "${CLI_MEM}" != "1" ]; then
+        CONF_MEM="$(sed -n 's/^[[:space:]]*gunyah-mem-mib[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "${SESSION_CONF}" 2>/dev/null | tail -n 1)"
+        if [ -n "${CONF_MEM}" ] && [ "${CONF_MEM}" -gt 0 ] 2>/dev/null; then
+            MEM_MIB="${CONF_MEM}"
+        fi
+    fi
+    if [ "${CLI_VCPUS}" != "1" ]; then
+        CONF_VCPUS="$(sed -n 's/^[[:space:]]*gunyah-vcpus[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "${SESSION_CONF}" 2>/dev/null | tail -n 1)"
+        case "${CONF_VCPUS}" in
+            4|6|8) VCPUS="${CONF_VCPUS}" ;;
+        esac
+    fi
 fi
 # A 1440-wide QHD+ panel (the S25 Ultra, the S24 Ultra) needs two SDE planes. The base S25 has 1080x2340.
 if [ "${PLANES}" = "auto" ]; then
@@ -433,24 +496,33 @@ restore_oneui() {
     [ -w /sys/class/lcd/panel/vrr_lfd ] && echo "client=disp scope=normal fix=0" > /sys/class/lcd/panel/vrr_lfd 2>/dev/null || true
     echo "crosvm_kms" > /sys/power/wake_unlock 2>/dev/null || true
 
+    VM_BOOTED=0
+    if [ -n "${CROSVM_PID}" ] && [ -s "${STAGE}/logs/console.log" ]; then
+        VM_BOOTED=1
+    fi
     if [ "${ZYGOTE_STOPPED}" = "1" ] && [ "${RETURN_MODE:-reboot}" = "reboot" ] && [ ! -f /tmp/oneos-no-reboot.once ]; then
-        rm -f "${KSU_BOOT_DIR}/boot.stamp" "${STAGE}/stopped_hals.state" "${STAGE}/stopped_svcs.state" "${STAGE}/zram.state" "${LOCK_FILE}" 2>/dev/null || true
-        if [ -n "${ORIG_SOFTDOG}" ]; then
-            setprop persist.vendor.softdog "${ORIG_SOFTDOG}" 2>/dev/null || true
+        if [ "${VM_BOOTED}" = "1" ]; then
+            rm -f "${KSU_BOOT_DIR}/boot.stamp" "${STAGE}/stopped_hals.state" "${STAGE}/stopped_svcs.state" "${STAGE}/zram.state" "${LOCK_FILE}" 2>/dev/null || true
+            if [ -n "${ORIG_SOFTDOG}" ]; then
+                setprop persist.vendor.softdog "${ORIG_SOFTDOG}" 2>/dev/null || true
+            else
+                setprop persist.vendor.softdog "" 2>/dev/null || true
+            fi
+            if [ -n "${ORIG_RESCUE}" ]; then
+                setprop persist.sys.disable_rescue "${ORIG_RESCUE}" 2>/dev/null || true
+            else
+                setprop persist.sys.disable_rescue false 2>/dev/null || true
+            fi
+            [ -w /sys/class/backlight/panel0-backlight/brightness ] && echo 200 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
+            sync
+            sleep 0.3
+            echo "==> Returning to One UI cleanly via full reboot (RETURN_MODE=reboot)..."
+            /system/bin/reboot 2>/dev/null || reboot 2>/dev/null || svc power reboot 2>/dev/null || true
+            return 0
         else
-            setprop persist.vendor.softdog "" 2>/dev/null || true
+            echo "==> Gunyah VM did not boot; restoring One UI in place without rebooting..."
+            touch /tmp/oneos-no-reboot.once 2>/dev/null || true
         fi
-        if [ -n "${ORIG_RESCUE}" ]; then
-            setprop persist.sys.disable_rescue "${ORIG_RESCUE}" 2>/dev/null || true
-        else
-            setprop persist.sys.disable_rescue false 2>/dev/null || true
-        fi
-        [ -w /sys/class/backlight/panel0-backlight/brightness ] && echo 200 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
-        sync
-        sleep 0.3
-        echo "==> Returning to One UI cleanly via full reboot (RETURN_MODE=reboot)..."
-        /system/bin/reboot 2>/dev/null || reboot 2>/dev/null || svc power reboot 2>/dev/null || true
-        return 0
     fi
     for p in ${OTHER_POLICIES}; do
         cat "$p/cpuinfo_max_freq" > "$p/scaling_max_freq" 2>/dev/null || true
@@ -1078,9 +1150,34 @@ HP_DIR="${HP_MODULE_DIR}"
 HP_PARAM=/sys/module/gh_hugepage_reserve/parameters
 TARGET_PAGES=$(( (MAX_MEM_MIB + 128) / 2 ))
 if [ ! -d "${HP_PARAM}" ]; then
+    # Stage gh-hugepage-reserve into KernelSU's module directory if missing so the next cold boot
+    # reserves 2 MiB hugepages at post-fs-data before One UI fragments physical RAM.
+    if [ ! -x "${HP_DIR}/load.sh" ] && [ -d "${HP_MODULE_SRC}" ]; then
+        install_hp_module || true
+    fi
     echo "==> Configuring & loading gh_hugepage_reserve with One UI stopped (system_reserve_mb=768, One UI CMA cap=2048)..."
     if [ -d "${HP_DIR}" ]; then
         [ -f "${HP_DIR}/settings.prop.bak" ] || cp "${HP_DIR}/settings.prop" "${HP_DIR}/settings.prop.bak" 2>/dev/null || true
+        # Load with boot_acquire=0 right now so load.sh does not fork a background ba_sequence loop
+        # that races with our own harvest passes and crosvm launch; restore boot_acquire=3 below for
+        # early boot on the next reboot.
+        cat > "${HP_DIR}/settings.prop" <<'HPROP'
+pool_want=512
+pool_want_with_cma=2048
+cma_reservoir_floor_mb=1536
+cma_movable_lever=hook
+system_reserve_mb=768
+boot_acquire=0
+boot_acquire_runs=1
+boot_acquire_wait=0
+HPROP
+        chmod 644 "${HP_DIR}/settings.prop" 2>/dev/null || true
+    fi
+    rm -f "${HP_DIR}/disable" "${HP_DIR}/crash" "${HP_DIR}/stamp"
+    if [ -f "${HP_DIR}/load.sh" ]; then
+        GH_BOOT=0 sh "${HP_DIR}/load.sh" || true
+    fi
+    if [ -d "${HP_DIR}" ]; then
         cat > "${HP_DIR}/settings.prop" <<'HPROP'
 pool_want=512
 pool_want_with_cma=2048
@@ -1093,8 +1190,6 @@ boot_acquire_wait=25
 HPROP
         chmod 644 "${HP_DIR}/settings.prop" 2>/dev/null || true
     fi
-    rm -f "${HP_DIR}/disable" "${HP_DIR}/crash" "${HP_DIR}/stamp"
-    GH_BOOT=0 sh "${HP_DIR}/load.sh" || true
 fi
 if [ -d "${HP_PARAM}" ] && [ "${SWITCH_MODE}" = "full" ]; then
     CUR_AVAIL="$(cat "${HP_PARAM}/pool_avail" 2>/dev/null || echo 0)"
@@ -1210,16 +1305,12 @@ HOST_NONCMA_MIB=$(( HOST_AVAIL_MIB - HOST_CMA_FREE_MIB ))
 [ "${HOST_NONCMA_MIB}" -lt 0 ] && HOST_NONCMA_MIB=0
 SAFE_TAIL_MIB=$(( HOST_NONCMA_MIB - HOST_RESERVE_MB ))
 [ "${SAFE_TAIL_MIB}" -lt 0 ] && SAFE_TAIL_MIB=0
-EFF_COALESCE="${COALESCE_MB}"
-[ "${EFF_COALESCE}" -gt "${SAFE_TAIL_MIB}" ] && EFF_COALESCE="${SAFE_TAIL_MIB}"
-if [ "${MEM_MIB}" = "0" ]; then
-    MEM_MIB=$(( ((POOL_MIB + EFF_COALESCE - 32) / 32) * 32 ))
-    [ "${MEM_MIB}" -gt "${MAX_MEM_MIB}" ] && MEM_MIB="${MAX_MEM_MIB}"
-    if [ "${MEM_MIB}" -lt 2048 ]; then
-        [ "${POOL_MIB}" -ge 1024 ] && MEM_MIB=1664 || MEM_MIB=2048
-    fi
+if ! compute_gunyah_mem_mib; then
+    echo "==> ERROR: Only ${POOL_MIB} MiB of 2 MiB hugepages available (avail=${A1}, cma_able=${A2}; max safe Gunyah VM RAM is ${MAX_LAUNCHABLE_MIB} MiB within the ${SAFE_4K_CAP} MiB 4 KiB Stage-2 limit, need >= ${MIN_USABLE_MEM_MIB} MiB)."
+    echo "==> gh-hugepage-reserve is staged at ${HP_MODULE_DIR}. Reboot once so KernelSU reserves hugepages at early boot before One UI fragments RAM, then switch to Gunyah again."
+    exit 1
 fi
-echo "==> Hugepages: avail=${A1}, cma_able=${A2} (${POOL_MIB} MiB 2 MiB folios) + coalesce=${EFF_COALESCE}/${COALESCE_MB} MiB (host_noncma=${HOST_NONCMA_MIB} MiB, reserve=${HOST_RESERVE_MB} MiB) -> VM --mem ${MEM_MIB} MiB"
+echo "==> Hugepages: avail=${A1}, cma_able=${A2} (${POOL_MIB} MiB 2 MiB folios) + coalesce=${EFF_COALESCE}/${COALESCE_MB} MiB (4k_cap=${SAFE_4K_CAP} MiB, host_noncma=${HOST_NONCMA_MIB} MiB, reserve=${HOST_RESERVE_MB} MiB) -> VM --mem ${MEM_MIB} MiB"
 
 [ -w /sys/class/sec/tsp/enabled ] && echo 2,1 > /sys/class/sec/tsp/enabled 2>/dev/null || true
 [ -w /sys/class/sec/tsp/input/enabled ] && echo 1 > /sys/class/sec/tsp/input/enabled 2>/dev/null || true

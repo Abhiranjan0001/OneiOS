@@ -290,17 +290,17 @@ oneios-gunyah --hypervisor kvm --dry-run
 See [building.md](building.md) section 4 for toolchain prerequisites (NDK 28.2, `aarch64-linux-android`):
 
 ```sh
-# Full runtime build including static bin/oneios-gunyah (requires runtime/gunyah/Cargo.toml)
+# Full runtime build including dynamic bin/oneios-gunyah (requires runtime/gunyah/Cargo.toml)
 runtime/build.sh --with-gunyah out/stage
 # Equivalent environment toggle:
 WITH_GUNYAH=1 runtime/build.sh out/stage
 
-# Build only static bin/oneios-gunyah (no external/virglrenderer required; default output out/gunyah)
+# Build only dynamic bin/oneios-gunyah (no external/virglrenderer required; default output out/gunyah)
 runtime/build.sh gunyah
 runtime/build.sh gunyah out/stage-gunyah
 ```
 
-When `runtime/gunyah/Cargo.toml` is present, `runtime/build.sh STAGE` builds and stages static `bin/oneios-gunyah`
+When `runtime/gunyah/Cargo.toml` is present, `oneios-tool build runtime STAGE` builds and stages dynamic `bin/oneios-gunyah` (linked against `libc.so` and `libdl.so` so `hw-bridge` can `dlopen` `/vendor/lib64/libagm.so`)
 automatically; when it is absent, standard `runtime/build.sh STAGE` is unchanged and `--with-gunyah` / `gunyah` fails
 clearly with exit 1.
 

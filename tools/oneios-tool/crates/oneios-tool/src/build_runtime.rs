@@ -276,9 +276,6 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool, with_ikerne
             }
             build.cargo(&static_dir, jobs, true, &args)?;
         }
-        if gunyah {
-            build.cargo(&static_dir, jobs, true, &["-p", "oneios-gunyah", "--bin", "oneios-gunyah"])?;
-        }
         if display.is_some() {
             build.cargo(&static_dir, jobs, true, &["-p", "oneios-display", "--bins"])?;
         }
@@ -291,7 +288,15 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool, with_ikerne
             build.cargo(&dynamic_dir, jobs, false, &["-p", "oneencoder", "--bins"])?;
             build.cargo(&dynamic_dir, jobs, false, &["-p", "xnuhost", "--bin", "oneios-drm-blit"])?;
         }
-        build.display_library(&dynamic_dir, jobs)
+        if gunyah {
+            // Dynamically linked against Android's libc.so + libdl.so so `oneios-gunyah hw-bridge`
+            // can dlopen `/vendor/lib64/libagm.so` for HAL-free audio (static libdl.a is a stub).
+            build.cargo(&dynamic_dir, jobs, false, &["-p", "oneios-gunyah", "--bin", "oneios-gunyah"])?;
+        }
+        if display.is_some() {
+            build.display_library(&dynamic_dir, jobs)?;
+        }
+        Ok::<_, io::Error>(())
     };
     let jobs = jobs();
     if let Some(display) = &display {
@@ -319,7 +324,7 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool, with_ikerne
             })?;
         }
     } else {
-        compile_static(jobs)?;
+        compile_dynamic(jobs)?;
     }
 
     fs::create_dir_all(stage.join("bin"))?;
@@ -331,7 +336,7 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool, with_ikerne
         mode(&net, 0o755)?;
     }
     if gunyah {
-        build.stage(&static_dir, &stage, &["oneios-gunyah"])?;
+        build.stage(&dynamic_dir, &stage, &["oneios-gunyah"])?;
     }
     if let Some(display) = &display {
         fs::create_dir_all(stage.join("lib"))?;

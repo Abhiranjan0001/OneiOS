@@ -209,4 +209,24 @@ contains 'engine=gunyah (from xnuhost.conf)'
 if OUTPUT=$(check kvm); then fail 'engine=kvm passed'; fi
 contains "PREFLIGHT REFUSED: engine 'kvm' (from the app) is not xnu, ikernel or gunyah"
 
+# Gunyah VM RAM sizing (regression for #431: never force 2048 MiB when hugepage pool is tiny).
+sed -n '/^compute_gunyah_mem_mib() {/,/^}/p' "$R/scripts/oneios_gunyah.sh" > "$FIXTURE/mem.sh"
+check_mem() { # <pool> <coalesce> <safe_tail> <max_mem> <req_mem> <want_rc> <want_mem>
+    RC=0
+    GOT=$(POOL_MIB="$1" COALESCE_MB="$2" SAFE_TAIL_MIB="$3" MAX_MEM_MIB="$4" MEM_MIB="$5" \
+        "$TEST_SH" -c '. "$0"; compute_gunyah_mem_mib >/dev/null; rc=$?; echo "$rc:$MEM_MIB"' "$FIXTURE/mem.sh") || RC=$?
+    [ "$RC" -eq 0 ] || fail "compute_gunyah_mem_mib harness failed ($RC)"
+    [ "$GOT" = "$6:$7" ] || fail "compute_gunyah_mem_mib($1,$2,$3,$4,$5) gave '$GOT', want '$6:$7'"
+}
+# Issue #431 repro: 60 MiB hugepages + 6818 MiB safe host tail -> max safe 1408 < 1664 -> refuse cleanly.
+check_mem 60 1024 6818 9216 0 1 0
+check_mem 60 1024 6818 9216 6500 1 0
+# 512 MiB hugepages: auto raises within 1408 MiB 4 KiB Stage-2 cap -> 1888 MiB (< 2048).
+check_mem 512 1024 6818 9216 0 0 1888
+# 704 MiB hugepages: auto reaches 2048 MiB cleanly (4 KiB tail 1344 <= 1408).
+check_mem 704 1024 6818 9216 0 0 2048
+# 2048 MiB hugepages: auto gives pool + 1024 - 32 = 3040; explicit 6500 clamps to 2048 + 1408 - 32 = 3424.
+check_mem 2048 1024 6818 9216 0 0 3040
+check_mem 2048 1024 6818 9216 6500 0 3424
+
 echo 'gunyah engine test: pass (probes the phone, needs /dev/gunyah, the Gunyah runtime files and the images, S25 tested, others warned, no xnuhost takeover checks)'

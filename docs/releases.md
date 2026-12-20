@@ -1,5 +1,15 @@
 # Releases
 
+## v0.1.103
+
+**Gunyah S25 Ultra OOM, unwanted reboot, and HAL-free audio fixes ([#431](https://github.com/akshaynexus/OneiOS/issues/431)).** Update the OneiOS runtime to `0.1.103` (OneOS APK remains `0.5.209`). Host-tested and cross-built only; not yet booted on a phone by the maintainers.
+
+### Gunyah
+
+- **Prevent Stage-2 OOM (`Out of memory (os error 12)`) when 2 MiB hugepages are scarce ([#431](https://github.com/akshaynexus/OneiOS/issues/431)).** `oneios_gunyah.sh` previously forced `--mem 2048` even when `gh_hugepage_reserve` only harvested 60 MiB of 2 MiB folios, pushing 1926 MiB of 4 KiB pages past Gunyah SM8750's ~1536 MiB Stage-2 wall. It now enforces a 1408 MiB 4 KiB tail ceiling (`compute_gunyah_mem_mib`), clamps auto and `gunyah-mem-mib` requests to the safe budget, honours `gunyah-mem-mib` and `gunyah-vcpus` from `xnuhost.conf`, auto-stages `gh-hugepage-reserve` into `/data/adb/modules/gh-hugepage-reserve` when missing, stops `load.sh` from spawning a racing background `boot_acquire` loop during on-demand load, and refuses cleanly before `crosvm` when hugepages are too scarce (telling the user to reboot once so early-boot reservation runs).
+- **Restore One UI in place instead of hard-rebooting when the Gunyah VM fails to start ([#431](https://github.com/akshaynexus/OneiOS/issues/431)).** `restore_oneui()` now skips `/system/bin/reboot` whenever `crosvm` never started the guest (`console.log` empty) and restores One UI in place.
+- **Fix Gunyah HAL-free audio bridge (`dlopen(libagm.so)` failed with `libdl.a is a stub`).** `oneios-gunyah` is now linked dynamically against Android's `libc.so` + `libdl.so` instead of statically (`tools/oneios-tool` `build_runtime.rs`), allowing `oneios-gunyah hw-bridge` to open `/vendor/lib64/libagm.so`.
+
 ## v0.1.102
 
 **Hotfix for the `v0.1.101` iKernel immediate boot crash (`xnuhost exit 4` / `launchd ended (signal 11)`).** Update the OneiOS runtime to `0.1.102` (OneOS APK stays on `0.5.209`). Host-tested and cross-built only; not yet booted on a phone by the maintainers.
