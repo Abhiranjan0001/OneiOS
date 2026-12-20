@@ -186,7 +186,7 @@ fn host_device() {
     assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[11]) && host_find("pixel").is_none());
     assert_eq!(
         host_names(),
-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-s25-fe"
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-s25-fe, galaxy-s24-exynos"
     );
     for (model, dev, soc, want) in [
         ("SM-S916B", "dm2q", "SM8550", "galaxy-s23-plus"),
@@ -330,8 +330,20 @@ fn host_device() {
             ]
             && s25p.takeover
     );
-    let p = phone(&tmp, "s24", "SM-S921B", "e1q", "pineapple", "SM8650", "QTI");
+    // The Snapdragon S24 (SM-S921U, e1q) takes the S24 Ultra's SoC entry; the Exynos S24 (SM-S921B, e1s) its own row,
+    // on model, codename and SoC together: a renamed model, the S24 FE (r12s) and the S25 FE (r13s) are not matched.
+    let p = phone(&tmp, "s24", "SM-S921U", "e1q", "pineapple", "SM8650", "QTI");
     assert_eq!(detect(&p, &empty), ("galaxy-s24-ultra", "matched by ro.soc.model=SM8650 (the SoC's entry)".to_owned()));
+    let p = phone(&tmp, "s24x", "SM-S921B", "e1s", "erd9945", "s5e9945", "Samsung");
+    assert_eq!(detect(&p, &empty), ("galaxy-s24-exynos", "matched by ro.product.model=SM-S921B".to_owned()));
+    let p = phone(&tmp, "s24x-renamed", "Galaxy S24", "e1s", "", "", "");
+    assert_ne!(detect(&p, &empty).0, "galaxy-s24-exynos");
+    for (tag, model, dev) in
+        [("s24fe", "SM-S721B", "r12s"), ("s25fe", "SM-S731B", "r13s"), ("s24plus", "SM-S926B", "e2s")]
+    {
+        let p = phone(&tmp, tag, model, dev, "erd9945", "s5e9945", "Samsung");
+        assert_ne!(detect(&p, &empty).0, "galaxy-s24-exynos", "{model}");
+    }
     let p = phone(&tmp, "platform", "", "", "SUN", "", "");
     let (got, why) = detect(&p, &empty);
     assert!(got == "galaxy-s25-ultra" && why.contains("ro.board.platform=SUN"));

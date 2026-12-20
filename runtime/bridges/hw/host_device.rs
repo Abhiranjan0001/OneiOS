@@ -87,7 +87,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
-static TABLE: [HostDevice; 22] = [
+static TABLE: [HostDevice; 23] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -871,6 +871,30 @@ static TABLE: [HostDevice; 22] = [
         env: NONE,
         takeover: false,
     },
+    // Galaxy S24 Exynos (SM-S921B, e1s; Exynos 2400 s5e9945, platform erd9945) [F] read on an SM-S921B (One UI 8,
+    // KernelSU, 2026-12-19/21, docs/s24-exynos.md). Strictly matched on model, codename and SoC together, as the
+    // S25 FE row: the S24 FE (r12s) and the S25 FE (r13s) share s5e9945/erd9945 (docs/port-handoff/s25-fe.md); the
+    // S24+ (SM-S926B, e2s, a 1440x3120 panel) is not run yet and not matched. Xclipse 940 (sgpu on the amdgpu UAPI):
+    // the hosted path stays gpu=2d as the other Exynos rows. Run with engine=ikernel (iOS 27.3 24C69 and 27.2.1
+    // 24B156): the panel is card1 (exynos-drm, DSI-1, 1080x2340 up to 120 Hz) and card0 is the sgpu node, which treble discovery tells apart. env: no core_ctl
+    // on Exynos (ONEIOS_CPU_FAST_FIRST=1). docs/s24-exynos.md.
+    HostDevice {
+        name: "galaxy-s24-exynos",
+        label: "Galaxy S24 Exynos (SM-S921B, s5e9945)",
+        models: &["SM-S921B"],
+        devices: &["e1s"],
+        socs: &["s5e9945"],
+        platforms: &["erd9945"],
+        config: &[
+            "gpu=2d",
+            "panel-fallback=1080x2340@120",
+            "hw-backend-display=treble",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1"],
+        takeover: false,
+    },
 ];
 
 /// The table, in match order (the home device first).
@@ -1035,7 +1059,21 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
-    let candidates = || TABLE.iter().filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe"));
+    // The S24 Exynos defaults likewise need SM-S921B + e1s + s5e9945 together: the S24 FE (SM-S721B, r12s) and the
+    // S25 FE (SM-S731B, r13s) are the same Exynos 2400.
+    if let Some(e) = TABLE.iter().find(|e| {
+        e.name == "galaxy-s24-exynos"
+            && any_case(e.models, &f.model)
+            && any_case(e.devices, &f.device)
+            && any_case(e.socs, &f.soc_model)
+    }) {
+        return Some((e, format!("ro.product.model={}", f.model)));
+    }
+    let candidates = || {
+        TABLE
+            .iter()
+            .filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe" | "galaxy-s24-exynos"))
+    };
     if !f.model.is_empty() {
         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
         let hw_agrees = |e: &&HostDevice| {
@@ -1281,8 +1319,7 @@ mod tests {
             ("", "r13s", "", ""),
             ("", "", "erd9945", ""),
             ("", "", "", "s5e9945"),
-            // Other Exynos 2400 Galaxy phones
-            ("SM-S921B", "e1s", "erd9945", "s5e9945"),
+            // Other Exynos 2400 Galaxy phones (the S24 Exynos has its own row, checked below)
             ("SM-S926B", "e2s", "erd9945", "s5e9945"),
             ("SM-S721B", "r12s", "erd9945", "s5e9945"),
         ] {
@@ -1291,6 +1328,8 @@ mod tests {
                 "unexpected match for {model}/{device}/{platform}/{soc}"
             );
         }
+        let s24 = host_match(&facts("SM-S921B", "e1s", "erd9945", "s5e9945")).map(|(r, _)| r.name);
+        assert_eq!(s24, Some("galaxy-s24-exynos"));
         // SoC/machine/DT fallbacks alone must never pick galaxy-s25-fe.
         let dt_only = HostFacts { compatible: "samsung,s5e9945,samsung,erd9945".to_owned(), ..Default::default() };
         assert!(host_match(&dt_only).is_none());

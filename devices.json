@@ -520,6 +520,29 @@
       ],
       "takeover": false,
       "tested": false
+    },
+    {
+      "devices": [
+        "e1s"
+      ],
+      "images": [
+        "24C69",
+        "24B156"
+      ],
+      "label": "Galaxy S24 Exynos (SM-S921B, s5e9945)",
+      "models": [
+        "SM-S921B"
+      ],
+      "name": "galaxy-s24-exynos",
+      "note": "On the Exynos Galaxy S24 (SM-S921B) this app makes iOS 27.2.1 (24B156) and starts it with engine=ikernel (iKernel takeover): a contributor's SM-S921B ran sessions of up to 30 minutes at 120 Hz with touch and returned to One UI in place each time (2026-12-20). Hosted XNU stays 2D. The camera is not working yet. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "erd9945"
+      ],
+      "socs": [
+        "s5e9945"
+      ],
+      "takeover": false,
+      "tested": false
     }
   ],
   "images": [
