@@ -337,7 +337,11 @@ fn stage_metal(root: &Path, blob: &[u8], check: bool) -> Result<()> {
         .map(|&(name, mode, _)| get(name, mode).map(|bytes| (name, bytes, mode)))
         .collect::<Result<Vec<_>>>()?;
     let target = std::str::from_utf8(selected[1].1).ok().map(str::trim_end);
-    if target != Some(format!("iPad17,3 {build}").as_str()) {
+    let expected = format!("iPad17,3 {build}");
+    // Calculator-only trial: DisplayWide.inc and ScreenRecord.inc only run inside backboardd,
+    // so the iPad17,3 24A446 add-on can be staged for Calculator on 24C69 without QuartzCore hooks.
+    let allowed = target == Some(expected.as_str()) || (build == "24C69" && target == Some("iPad17,3 24A446"));
+    if !allowed {
         return Err(errorf!("NativeAdrenoMetal requires an iPad17,3 {build} add-on (found {target:?})"));
     }
     let info = unmarshal(selected[0].1)?;
@@ -512,7 +516,12 @@ mod tests {
         let (root, _) = setup();
         let extensions = root.join(METAL_EXTENSIONS);
         fs::write(root.join(IDENTITY), b"machine=iPad17,3\nos_build=24C69\n").unwrap();
-        assert!(stage_metal(root.path(), &metal_fixture("iPad17,3 24A446\n"), false).is_err());
+        // Mismatched device or unrelated build is still rejected before writing.
+        assert!(stage_metal(root.path(), &metal_fixture("iPhone18,2 24A446\n"), false).is_err());
+        assert!(stage_metal(root.path(), &metal_fixture("iPad17,3 24B156\n"), false).is_err());
+        assert!(!extensions.exists());
+        // Calculator-only 24C69 trial accepts the iPad17,3 24A446 add-on in check mode.
+        assert!(stage_metal(root.path(), &metal_fixture("iPad17,3 24A446\n"), true).is_ok());
         assert!(!extensions.exists());
         let outside = TempDir::new();
         fs::create_dir_all(&extensions).unwrap();
