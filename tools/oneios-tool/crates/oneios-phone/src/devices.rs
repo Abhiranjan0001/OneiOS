@@ -38,7 +38,7 @@ pub fn devices_main(cli: DevicesCli) -> i32 {
 }
 
 /// The complete `devices.json` / `lib/devices.json` manifest: supported host devices (with per-device
-/// `tested`, `takeover`, `note`, and offered `images` build ids) plus the `images` catalog (`24A446`, `24B156`, `20F66`).
+/// `tested`, `takeover`, `note`, and offered `images` build ids) plus the `images` catalog (`24C69`, `24B156`, `24A446`, `20F66`).
 pub fn manifest_json() -> Value {
     let list: Vec<Value> = crate::host::TABLE.iter().map(device_json).collect();
     json!({
@@ -50,6 +50,15 @@ pub fn manifest_json() -> Value {
 /// Offered iOS image build choices, recommended/latest first (moved out of OneOS's hardcoded Kotlin `OneiosImageChoice` table).
 fn images_json() -> Vec<Value> {
     vec![
+        json!({
+            "build": "24C69",
+            "version": "27.3",
+            "kernel_build": "24C69",
+            "profile": "runtime/lib/profiles/ios-27.3-iPhone18-2.toml",
+            "download_bytes": 11_921_783_934u64,
+            "room_bytes": 36u64 << 30,
+            "not_booted": false,
+        }),
         json!({
             "build": "24B156",
             "version": "27.2.1",
@@ -87,7 +96,7 @@ fn device_tested(name: &str) -> bool {
 fn device_images(name: &str) -> &'static [&'static str] {
     match name {
         "galaxy-a56" | "galaxy-a55" | "galaxy-a35" => &["20F66"],
-        _ => &["24B156", "24A446"],
+        _ => &["24C69", "24B156", "24A446"],
     }
 }
 
@@ -177,6 +186,7 @@ mod tests {
         assert_eq!(s23["takeover"], true);
         assert_eq!(s23["tested"], false);
         assert!(s23["note"].as_str().is_some_and(|n| n.contains("Galaxy S23")));
-        assert_eq!(v["images"].as_array().unwrap().len(), 3);
+        assert_eq!(v["images"].as_array().unwrap().len(), 4);
+        assert_eq!(v["images"][0]["build"], "24C69");
     }
 }

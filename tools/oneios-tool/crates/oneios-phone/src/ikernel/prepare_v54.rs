@@ -121,9 +121,12 @@ pub(super) fn staged_volume_pins(stage: &Path, spec: V54Build) -> Result<[(Strin
     regular(&manifest_path)?;
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(&manifest_path)?).context("parsing staged image/manifest.json")?;
-    ensure!(manifest["format"].as_u64() == Some(1), "unexpected staged image manifest format");
     ensure!(
-        manifest["os"]["build"].as_str() == Some(spec.build) && manifest["os"]["device"].as_str() == Some("iPhone18,2"),
+        manifest["name"].as_str() == Some("oneios-image") && manifest["format"].as_u64() == Some(1),
+        "unexpected staged image manifest format"
+    );
+    ensure!(
+        manifest["build"].as_str() == Some(spec.build) && manifest["device"].as_str() == Some("iPhone18,2"),
         "staged image manifest is not iPhone18,2 {}",
         spec.build
     );
@@ -610,17 +613,12 @@ mod tests {
         let sys_sha = oneios_common::sha256_file(image.join("systemos.img")).unwrap().1;
         let rh_os_sha = oneios_common::sha256_file(image.join("trust/os.root_hash")).unwrap().1;
         let rh_sys_sha = oneios_common::sha256_file(image.join("trust/system.root_hash")).unwrap().1;
-        let manifest = serde_json::json!({
-            "format": 1,
-            "os": { "build": "24C69", "device": "iPhone18,2" },
-            "files": [
-                { "path": "os.img", "size": 8, "sha256": os_sha },
-                { "path": "systemos.img", "size": 9, "sha256": sys_sha },
-                { "path": "trust/os.root_hash", "size": 5, "sha256": rh_os_sha },
-                { "path": "trust/system.root_hash", "size": 5, "sha256": rh_sys_sha }
-            ]
-        });
-        fs::write(image.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let files = serde_json::json!([
+            { "path": "os.img", "size": 8, "sha256": os_sha },
+            { "path": "systemos.img", "size": 9, "sha256": sys_sha },
+            { "path": "trust/os.root_hash", "size": 5, "sha256": rh_os_sha },
+            { "path": "trust/system.root_hash", "size": 5, "sha256": rh_sys_sha }
+        ]);
         fs::write(
             stage.join("image.sha256"),
             format!(
@@ -628,7 +626,29 @@ mod tests {
             ),
         )
         .unwrap();
+
+        // A manifest missing top-level build/device (e.g. nested under "os" like a TOML profile) is refused.
+        let bad_schema = serde_json::json!({
+            "format": 1,
+            "name": "oneios-image",
+            "os": { "build": "24C69", "device": "iPhone18,2" },
+            "files": files,
+        });
+        fs::write(image.join("manifest.json"), serde_json::to_vec(&bad_schema).unwrap()).unwrap();
+        assert!(staged_volume_pins(&stage, spec).unwrap_err().to_string().contains("not iPhone18,2 24C69"));
+
+        // Real oneios-image manifest.json schema: string "os" and top-level "build" / "device".
         // Wrong root_hash SHA-384 is refused even when manifest.json and image.sha256 match each other.
+        let manifest = serde_json::json!({
+            "format": 1,
+            "name": "oneios-image",
+            "os": "iOS",
+            "version": "27.3",
+            "build": "24C69",
+            "device": "iPhone18,2",
+            "files": files,
+        });
+        fs::write(image.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert!(staged_volume_pins(&stage, spec).unwrap_err().to_string().contains("pinned digest"));
     }
 }
