@@ -4,11 +4,10 @@
 //! the probes, and the C entry points entry.S calls (`idroid_thread_host_for_enter`, `idroid_fast_svc_dispatch`,
 //! `idroid_signal_dispatch`). See PORTING.md "The trap path" before writing any of them.
 
-use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::mem::{offset_of, size_of};
 use core::ptr::{self, null, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::darwin as d;
 use crate::features::{self, Feature};
@@ -126,14 +125,45 @@ pub const kSuspendSignal: c_int = 63; // a real-time signal no guest signal maps
 /// Ends a thread: as kSuspendSignal, and without SA_RESTART, so a wait the thread is blocked in ends too.
 pub const kTerminateSignal: c_int = 62;
 
-thread_local! {
-    /// Host-TLS mirror of this thread's ThreadHost so idroid_enter_guest_regs can load
-    /// ThreadHost* into TPIDR_EL0 even when called from a regular host pthread stack.
-    static g_tls_th: Cell<*mut ThreadHost> = const { Cell::new(null_mut()) };
+const K_TLS_TH_KEY_UNINIT: i64 = -1;
+
+/// Raw pthread key holding this thread's `*mut ThreadHost` (null on non-guest or retired threads).
+///
+/// Unlike Rust's `std::thread_local!` on Android bionic (which lazily allocates a per-thread Box),
+/// `pthread_getspecific` reads bionic/glibc's TLS slot directly with no locks and no allocations, so
+/// it is async-signal-safe and safe on any stack size (including 64 KiB `detached_attr` pthreads,
+/// where masking `sp & !(256 KiB - 1)` lands on the stack's PROT_NONE guard page or unmapped memory).
+static G_TLS_TH_KEY: AtomicI64 = AtomicI64::new(K_TLS_TH_KEY_UNINIT);
+static G_TLS_TH_ONCE: std::sync::Once = std::sync::Once::new();
+
+fn tls_th_key_init() -> libc::pthread_key_t {
+    G_TLS_TH_ONCE.call_once(|| {
+        let mut key: libc::pthread_key_t = 0;
+        // SAFETY: `key` is a valid local; no destructor because `retire` clears the slot explicitly.
+        if unsafe { libc::pthread_key_create(&mut key, None) } != 0 {
+            fatal!("pthread_key_create for ThreadHost TLS");
+        }
+        G_TLS_TH_KEY.store(key as i64, Ordering::Release);
+    });
+    G_TLS_TH_KEY.load(Ordering::Acquire) as libc::pthread_key_t
 }
 
 fn tls_th() -> *mut ThreadHost {
-    g_tls_th.with(|t| t.get())
+    let key = G_TLS_TH_KEY.load(Ordering::Acquire);
+    if key == K_TLS_TH_KEY_UNINIT {
+        return null_mut();
+    }
+    // SAFETY: `key` was created by `pthread_key_create`; `pthread_getspecific` is lock-free and
+    // allocation-free on Android bionic and glibc.
+    unsafe { libc::pthread_getspecific(key as libc::pthread_key_t).cast::<ThreadHost>() }
+}
+
+fn set_tls_th(th: *mut ThreadHost) {
+    let key = tls_th_key_init();
+    // SAFETY: `key` was created by `pthread_key_create`; `th` is null or this thread's live block.
+    if unsafe { libc::pthread_setspecific(key, th.cast::<c_void>()) } != 0 {
+        fatal!("pthread_setspecific for ThreadHost TLS");
+    }
 }
 
 /// A futex word of a ThreadHost as an atomic (the C++ uses __atomic builtins on the plain int).
@@ -878,10 +908,7 @@ fn deliver_guest_fault(sig: c_int, si: *const libc::siginfo_t, uc: *mut ucontext
         info.si_code = libc::BUS_ADRERR;
         dsig = 10; // SIGBUS
     }
-    let mut th = current_thread();
-    if th.is_null() {
-        th = tls_th();
-    }
+    let th = current_thread();
     if !is_fault_darwin_sig(dsig) || th.is_null() || !features::on(Feature::FaultHandlers) {
         return false;
     }
@@ -1358,7 +1385,7 @@ pub fn thread_retire() {
 }
 
 fn retire(th: *mut ThreadHost) {
-    g_tls_th.with(|t| t.set(null_mut()));
+    set_tls_th(null_mut());
     dump_signal_mask(libc::SIG_BLOCK);
     let _h = RetiredHold::new();
     live_remove(th);
@@ -1482,7 +1509,7 @@ pub fn thread_prepare() -> *mut ThreadHost {
         (*th).sched_state.store(0, Ordering::Relaxed);
         (*th).base_nice.store(0, Ordering::Relaxed);
     }
-    g_tls_th.with(|t| t.set(th));
+    set_tls_th(th);
     live_add(th);
     // SAFETY: sigaltstack points to the upper portion of our owned 256 KiB block.
     let alt_ok = unsafe {
@@ -1528,18 +1555,13 @@ pub fn thread_prepare() -> *mut ThreadHost {
     th
 }
 
-/// Valid inside the signal handler (null on a thread that runs no guest code).
-#[inline(never)]
+/// Returns this thread's live `ThreadHost` block (null on a non-guest or retired thread).
+///
+/// Always reads the raw `pthread_key_t` slot instead of probing `sp & !(ThreadHost::kStackSize - 1)`:
+/// `host_thread_main` and `main` run on regular host stacks (64 KiB for `detached_attr` pthreads),
+/// where masking `sp` down to a 256 KiB boundary faults on bionic's PROT_NONE guard page.
 pub fn current_thread() -> *mut ThreadHost {
-    let probe = 0u8;
-    let sp = core::hint::black_box(&probe) as *const u8 as u64;
-    let th = (sp & !(ThreadHost::kStackSize - 1)) as *mut ThreadHost;
-    // SAFETY: the C++ contract: called on a guest thread's alternate stack or a stack whose aligned base is mapped.
-    if unsafe { (*th).magic } == ThreadHost::kMagic {
-        th
-    } else {
-        null_mut()
-    }
+    tls_th()
 }
 
 /// Logs the return addresses of the guest frames from the frame record at fp outwards.
@@ -2578,22 +2600,16 @@ pub fn install_seccomp() {
 // ---- entry.S <-> Rust ----------------------------------------------------------------------------------------------
 
 /// Called by entry.S's idroid_enter_guest_regs before it sets TPIDR_EL0: the calling thread's block.
-/// Always prefer host TLS (set in thread_prepare): calling current_thread() from a
-/// regular bionic pthread stack could probe its guard page at (sp & ~(256KiB - 1)).
 #[no_mangle]
 pub extern "C" fn idroid_thread_host_for_enter() -> *mut ThreadHost {
-    let th = tls_th();
-    if !th.is_null() {
-        return th;
-    }
-    current_thread()
+    tls_th()
 }
 
 /// Called by entry.S's idroid_fast_svc_entry on the ThreadHost's stack, with bionic's TPIDR_EL0 and x18 back.
 #[no_mangle]
 pub extern "C" fn idroid_fast_svc_dispatch(th: *mut ThreadHost, uc: *mut ucontext_t) {
     call_enter(th, uc);
-    trap::dispatch(uc);
+    trap::dispatch(th, uc);
     call_leave(th, uc);
 }
 
@@ -2627,10 +2643,7 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
         if dsig == 20 /*SIGCHLD*/ && g_sigchld_autoreap.load(Ordering::Acquire) {
             g_need_reap_children.store(true, Ordering::Release);
         }
-        let mut th = current_thread();
-        if th.is_null() {
-            th = tls_th();
-        }
+        let th = current_thread();
         if vm::in_guest(pc) && !th.is_null() && g_sigact_lock.swap(1, Ordering::Acquire) == 0 {
             // SAFETY: acquired g_sigact_lock.
             let act = unsafe {
@@ -2753,7 +2766,7 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
             if !th.is_null() {
                 call_enter(th, uc);
             }
-            trap::dispatch(uc);
+            trap::dispatch(th, uc);
             if !th.is_null() {
                 call_leave(th, uc);
                 // Linux rt_sigreturn restores uc_sigmask on return from SIGSYS; mirror the
@@ -3058,5 +3071,61 @@ mod tests {
         }
         // SAFETY: matches the mmap above.
         unsafe { libc::munmap(page, 4096) };
+    }
+
+    #[test]
+    fn current_thread_safe_on_64k_guarded_pthread_stack() {
+        // Regression for #429 / #430: detached host_thread_main workers use a 64 KiB pthread stack
+        // with a guard page. Masking sp & !(256 KiB - 1) landed on the guard page or unmapped memory
+        // and SIGSEGV'd in wq_regs -> current_thread() on Android bionic.
+        //
+        // Place a PROT_NONE guard page deterministically at a 256 KiB-aligned boundary `base` and
+        // run the pthread stack inside `[base + 4096, base + 256 KiB)` so any `sp & !0x3ffff` probe
+        // would 100% SIGSEGV even on x86_64 glibc host tests.
+        extern "C" fn worker(_: *mut c_void) -> *mut c_void {
+            // Before thread_prepare / set_tls_th: must return null without probing sp & !0x3ffff.
+            assert!(current_thread().is_null());
+            assert!(idroid_thread_host_for_enter().is_null());
+
+            // SAFETY: heap-allocated zeroed ThreadHost block owned by this test thread.
+            let mut boxed: Box<ThreadHost> = Box::new(unsafe { core::mem::zeroed() });
+            boxed.magic = ThreadHost::kMagic;
+            let raw = &raw mut *boxed;
+            set_tls_th(raw);
+            assert_eq!(current_thread(), raw);
+            assert_eq!(idroid_thread_host_for_enter(), raw);
+
+            set_tls_th(null_mut());
+            assert!(current_thread().is_null());
+            null_mut()
+        }
+
+        let k_size = ThreadHost::kStackSize as usize; // 256 KiB
+                                                      // SAFETY: anonymous mapping of 2 * 256 KiB so we always find a 256 KiB-aligned base inside it.
+        let raw_map = unsafe {
+            libc::mmap(
+                null_mut(),
+                2 * k_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(raw_map, libc::MAP_FAILED);
+        let base = ((raw_map as usize) + k_size - 1) & !(k_size - 1);
+        // SAFETY: `base` is page-aligned inside `raw_map`; protect the exact `sp & !0x3ffff` address.
+        assert_eq!(unsafe { libc::mprotect(base as *mut c_void, 4096, libc::PROT_NONE) }, 0);
+        // SAFETY: `pthread_attr_setstack` uses `[base + 4096, base + k_size)` and we join before munmap.
+        unsafe {
+            let mut attr: libc::pthread_attr_t = core::mem::zeroed();
+            assert_eq!(libc::pthread_attr_init(&mut attr), 0);
+            assert_eq!(libc::pthread_attr_setstack(&mut attr, (base + 4096) as *mut c_void, k_size - 4096), 0);
+            let mut tid: libc::pthread_t = 0;
+            assert_eq!(libc::pthread_create(&mut tid, &attr, worker, null_mut()), 0);
+            assert_eq!(libc::pthread_attr_destroy(&mut attr), 0);
+            assert_eq!(libc::pthread_join(tid, null_mut()), 0);
+            assert_eq!(libc::munmap(raw_map, 2 * k_size), 0);
+        }
     }
 }

@@ -1,5 +1,13 @@
 # Releases
 
+## v0.1.102
+
+**Hotfix for the `v0.1.101` iKernel immediate boot crash (`xnuhost exit 4` / `launchd ended (signal 11)`).** Update the OneiOS runtime to `0.1.102` (OneOS APK stays on `0.5.209`). Host-tested and cross-built only; not yet booted on a phone by the maintainers.
+
+### iKernel
+
+- **Fix immediate `SIGSEGV` on `launchd` startup (`xnuhost exit 4`) on every phone ([#429](https://github.com/akshaynexus/OneiOS/issues/429), [#430](https://github.com/akshaynexus/OneiOS/issues/430)).** In `0.1.101`, `host_thread_main` (which runs on a 64 KiB detached bionic pthread stack) called `wq_regs` -> `ikernel::signals::current_thread()`, which dereferenced `*(sp & !(256 KiB - 1))` to probe `ThreadHost::kMagic` and faulted on Android bionic's `PROT_NONE` stack guard page. `current_thread()` and `idroid_thread_host_for_enter()` now read a lock-free, allocation-free raw `pthread_key_t` (`pthread_getspecific`) set in `thread_prepare()` and cleared in `retire()`, `trap::dispatch` takes `th` directly on the fast-syscall path, and a deterministic guarded-256 KiB-boundary pthread regression test covers it on host.
+
 ## v0.1.101
 
 **Update both the OneOS APK and the OneiOS 0.1.101 runtime.** Host-tested and cross-built only, except where noted: the OneiOS maintainers did not boot this release on a phone.
