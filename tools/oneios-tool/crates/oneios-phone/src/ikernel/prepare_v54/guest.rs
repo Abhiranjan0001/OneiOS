@@ -6,7 +6,9 @@ use super::super::{
     airplay_clock_default, camera_lens_map, pin_bundle_in_icon_state, CameraLenses, AIRPLAY_PREFS, CAMERA_PREFS,
     ONEIOS_APP_BUNDLE_ID,
 };
-use super::{check_bundle, optional, regular, sync_native_cellular, upgrade, TREE_SHA};
+use super::{
+    check_bundle, optional, regular, sync_native_cellular, upgrade, TREE_24C69_SHA, TREE_24C69_SIZE, TREE_SHA,
+};
 use anyhow::{ensure, Context, Result};
 use oneios_fwprep::{camera, launchd};
 use oneios_package::pack;
@@ -40,6 +42,12 @@ pub(super) fn v54(stage: &Path, root: &Path) -> Result<bool> {
     }
     let hash = oneios_common::sha256_file(&dt)?.1;
     if size == 68_474 && hash == TREE_SHA && oneios_fwprep::install::root_build(root).is_ok_and(|b| b == "24B156") {
+        return Ok(true);
+    }
+    if size == TREE_24C69_SIZE
+        && hash == TREE_24C69_SHA
+        && oneios_fwprep::install::root_build(root).is_ok_and(|b| b == "24C69")
+    {
         return Ok(true);
     }
     upgrade::matches_tree(stage, root, size, &hash)

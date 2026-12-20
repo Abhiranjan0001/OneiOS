@@ -1652,9 +1652,8 @@ fn cpu(rq: &Rq) -> Result<Done, Fail> {
 const DEFAULT_DEVICE: &str = "iPhone18,2";
 
 /// The iOS build of [`DEFAULT_DEVICE`] a request without "profile" gets when the runtime packs several and its
-/// kernel's build does not choose one: iOS 27.2.1, 24B156 (since 2026-12-04, the build the S24 Ultra boots; until
-/// then 27.0.1's 24A446, "until a phone boot of it passes").
-const DEFAULT_BUILD: &str = "24B156";
+/// kernel's build does not choose one: iOS 27.3, 24C69 (with 24B156 fallback on older runtimes without 24C69).
+const DEFAULT_BUILD: &str = "24C69";
 
 /// The IPSW profile of a stage's runtime (`runtime/lib/profiles/`) for a request without "profile": the only file
 /// there; else the one the fetch's `inputs.json` names; else, of the IPSW profiles there (`image profile` reads them;
@@ -1709,6 +1708,7 @@ fn stage_profile(stage: &str, indir: &str) -> Result<String, Fail> {
     });
     narrow(&mut pick, |os| os.device == DEFAULT_DEVICE);
     narrow(&mut pick, |os| os.device == DEFAULT_DEVICE && os.build == DEFAULT_BUILD);
+    narrow(&mut pick, |os| os.device == DEFAULT_DEVICE && os.build == "24B156");
     match pick.as_slice() {
         [(name, _)] => Ok(format!("{dir}/{name}")),
         _ => Err(Fail::usage(format!(
@@ -2087,7 +2087,7 @@ mod stage_profile_tests {
     }
 
     #[test]
-    fn stage_profile_prefers_24b156_on_multi_kernel_runtime() {
+    fn stage_profile_prefers_24c69_then_24b156_on_multi_kernel_runtime() {
         let dir = std::env::temp_dir().join(format!("oneios-serve-prof-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let profiles = dir.join("runtime/lib/profiles");
@@ -2099,8 +2099,18 @@ mod stage_profile_tests {
             .unwrap();
         std::fs::copy(repo_profiles.join("ios-27.2.1-iPhone18,2.toml"), profiles.join("ios-27.2.1-iPhone18-2.toml"))
             .unwrap();
+        std::fs::copy(repo_profiles.join("ios-27.3-iPhone18,2.toml"), profiles.join("ios-27.3-iPhone18-2.toml"))
+            .unwrap();
         std::fs::copy(repo_profiles.join("ios-16.5-a56.toml"), profiles.join("ios-16.5-a56.toml")).unwrap();
-        // Multi-kernel runtime carrying both 24A446 (primary kernel) and 24B156 (kernels[]) picks DEFAULT_BUILD (24B156).
+        // Multi-kernel runtime carrying 24C69 alongside 24B156 and 24A446 picks DEFAULT_BUILD (24C69).
+        std::fs::write(
+            dir.join("runtime/runtime.json"),
+            r#"{"kernel":{"profile":"ios-27.2.1-24B156"},"kernels":[{"build":"24A446","profile":"ios-27.0.1-24A446"},{"build":"24C69","profile":"ios-27.3-24C69"}]}"#,
+        )
+        .unwrap();
+        let picked_273 = stage_profile(dir.to_str().unwrap(), indir.to_str().unwrap()).unwrap();
+        assert!(picked_273.ends_with("ios-27.3-iPhone18-2.toml"), "{picked_273}");
+        // Multi-kernel runtime carrying 24A446 and 24B156 (no 24C69) falls back to 24B156.
         std::fs::write(
             dir.join("runtime/runtime.json"),
             r#"{"kernel":{"profile":"ios-27.0.1-24A446"},"kernels":[{"build":"24B156","profile":"ios-27.2.1-24B156"}]}"#,

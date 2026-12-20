@@ -1,6 +1,6 @@
 //! Explicit, non-destructive recovery of the staged V54 firmware.
 
-use super::{disk_space, optional, regular, verify_root, VOLUMES};
+use super::{disk_space, optional, regular, staged_volume_pins, supported_build, verify_root};
 use anyhow::{bail, ensure, Context, Result};
 use oneios_fwprep::install;
 use std::fs::{self, File};
@@ -44,7 +44,7 @@ pub(super) fn repair_firmware(
         message.contains("cache directory ") || message.contains("dyld_shared_cache_arm64e"),
         "{problem}. This repair can restore a missing launchd or the dyld cache; other system files were not changed"
     );
-    let image = verified_image(stage, root, stage_fd, 1, 10)?;
+    let (build, image) = verified_image(stage, root, stage_fd, 1, 10)?;
 
     let work = stage.join(".ikernel-cryptex-repair");
     fs::DirBuilder::new().mode(0o700).create(&work).context(
@@ -53,7 +53,7 @@ pub(super) fn repair_firmware(
     let cleanup = oneios_common::job::temp(&work);
     let candidate = work.join("OS");
     fs::create_dir(&candidate)?;
-    println!("iKernel: restoring the 24B156 cryptex and shared cache");
+    println!("iKernel: restoring the {build} cryptex and shared cache");
     install::extract_v54_os_cryptex(&image, &candidate)
         .map_err(|e| anyhow::anyhow!("restoring the OS cryptex: {e}"))?;
     disk_space(stage_fd, 2)?;
@@ -87,27 +87,27 @@ pub(super) fn repair_firmware(
     Ok(())
 }
 
-fn verified_image(stage: &Path, root: &Path, stage_fd: &File, index: usize, min_gib: u64) -> Result<PathBuf> {
+fn verified_image(stage: &Path, root: &Path, stage_fd: &File, index: usize, min_gib: u64) -> Result<(String, PathBuf)> {
     regular(&root.join(".system-volume")).context("no standard firmware install marker; existing files kept")?;
     let build = install::root_build(root).map_err(|e| anyhow::anyhow!("checking the installed iKernel build: {e}"))?;
-    ensure!(
-        build == "24B156",
-        "automatic iKernel repair needs an existing 24B156 root; found {build}. Existing files kept"
-    );
+    let spec = supported_build(&build).ok_or_else(|| {
+        anyhow::anyhow!("automatic iKernel repair needs a 24C69 or 24B156 root; found {build}. Existing files kept")
+    })?;
     let info = stage.join("image.conf");
     regular(&info)?;
     ensure!(
-        fs::read_to_string(&info)?.lines().any(|line| line == "build=24B156"),
-        "automatic iKernel repair needs the original 24B156 image; existing files kept"
+        fs::read_to_string(&info)?.lines().any(|line| line == format!("build={build}")),
+        "automatic iKernel repair needs the matching {build} image; existing files kept"
     );
-    let (name, len, hash) = VOLUMES[index];
+    let volumes = staged_volume_pins(stage, spec)?;
+    let (name, len, hash) = &volumes[index];
     let image = stage.join("image").join(name);
-    ensure!(regular(&image)? == len, "unexpected {name} size; existing files kept");
+    ensure!(regular(&image)? == *len, "unexpected {name} size; existing files kept");
     disk_space(stage_fd, min_gib)?;
-    println!("iKernel: checking the original 24B156 {name}");
-    ensure!(oneios_common::sha256_file(&image)?.1 == hash, "unexpected 24B156 {name} SHA-256; existing files kept");
+    println!("iKernel: checking the original {build} {name}");
+    ensure!(oneios_common::sha256_file(&image)?.1 == *hash, "unexpected {build} {name} SHA-256; existing files kept");
 
-    Ok(image)
+    Ok((build, image))
 }
 
 fn check_sbin(path: &Path) -> Result<()> {
@@ -123,14 +123,14 @@ fn repair_launchd(stage: &Path, stage_fd: &File, kernel: &Path, root: &Path) -> 
         check_sbin(&sbin)?;
         ensure!(optional(&sbin.join("launchd"))?.is_none(), "refusing to replace an existing /sbin/launchd");
     }
-    let image = verified_image(stage, root, stage_fd, 0, 1)?;
+    let (build, image) = verified_image(stage, root, stage_fd, 0, 1)?;
     let work = stage.join(".ikernel-launchd-repair");
     fs::DirBuilder::new().mode(0o700).create(&work).context("creating a private launchd repair directory")?;
     let _cleanup = oneios_common::job::temp(&work);
     let target = if launchd_only { "sbin/launchd" } else { "sbin" };
     let staged = work.join("sbin");
     fs::create_dir(&staged)?;
-    println!("iKernel: restoring /{target} from the verified 24B156 system image");
+    println!("iKernel: restoring /{target} from the verified {build} system image");
     install::extract_v54_sbin(&image, &staged, launchd_only)
         .map_err(|e| anyhow::anyhow!("restoring /{target}: {e}"))?;
     let launchd = staged.join("launchd");
