@@ -182,15 +182,14 @@ proven. A review of the `v0.1.96..v0.1.97` changes in `runtime/ikernel`, the iKe
 - [ ] Heat and stutter: `cpufreq_max_limit` goes back to 1843200 and the clocks stay low. Who writes it is not known.
 - AirDrop cannot work there: the phone has no Wonder radio (`awdl: no Wonder radio found`).
 
-### OneOS app ([a6e537ed](https://github.com/akshaynexus/OneOS/commit/a6e537ed))
+### OneOS app ([3e64523b](https://github.com/akshaynexus/OneOS/commit/3e64523b))
 
-- [x] Its new host tests pass (`:core:root:testDebugUnitTest :core:model:test :app:testFullDebugUnitTest`, 2026-12-19).
-- [ ] On a phone: a new install that picks iOS 27.3, and **Delete the old iOS 27.2.1 copy** after an update. The 72 GiB
-  of free room the first one asks for is an estimate.
+- [x] Host JVM tests pass (`:core:model:test` 516, `:core:root:testDebugUnitTest` 335, `:app:testFullDebugUnitTest` 3; 854 total, 2026-12-20).
+- [ ] On a phone: verify **Reports & issue progress**, **Issue & comments**, 3-step upload progress, crash-fallback auto-report/banner, `ikernel-features` checklist, iOS 27.3 new install, and **Delete the old iOS 27.2.1 copy**.
 
 ### Gunyah
 
-- [ ] Run **Prepare Gunyah guest** on a phone with 0.1.100: the step must show its percentage, and a retry over the
+- [ ] Run **Prepare Gunyah guest** on a phone with 0.1.101: the step must show its percentage, and a retry over the
   existing `/data/local/tmp/oneos-ios` must end with "ready" and keep `data.img` (host-tested only).
 - [ ] On a phone: **Prepare Gunyah guest** over an installed iOS image (27.2.1, and 27.3): no download, the guest's images
   are hard links to the installed ones, and the 27.2.1 and 27.3 native kernels boot. Built and host-tested only.

@@ -1,5 +1,53 @@
 # Releases
 
+## v0.1.101
+
+**Update both the OneOS APK and the OneiOS 0.1.101 runtime.** Host-tested and cross-built only, except where noted: the OneiOS maintainers did not boot this release on a phone.
+
+### iKernel sync to iDroid 60710777 ([#422](https://github.com/akshaynexus/OneiOS/pull/422))
+
+All applicable changes from iDroid `ab9709aa..60710777` are on by default on every phone (including the Galaxy S24 Ultra). Higher-risk features can be turned off individually under OneOS -> Switches -> iKernel (`ikernel-features=-NAME`): `port-limit`, `fault-handlers`, `export-remap`, `queued-present`, `qos-policy`, `compass-motion`, `soft-pacga`, `home-cores`, `tsd-reads`, `frame-hint`. The 55 C battery return with its 60% cap, thermal limits, realtime bounds, and the way back to One UI are unchanged. ([c308bbee](https://github.com/akshaynexus/OneiOS/commit/c308bbee), [98d3be83](https://github.com/akshaynexus/OneiOS/commit/98d3be83), [port notes](port-handoff/idroid-225b97ce.md))
+
+- **Performance and frame pacing:** GPU swap presents queue behind their renders (`queued-present`); performance hint sessions run via Android's `performance_hint` or directly over the vendor `IPower/default` HAL (`frame-hint`, closing cleanly on `SIGHUP`/`SIGTERM` when returning to One UI); thread nice follows Mach QoS policies (`qos-policy`); SpringBoard's main thread boosts to faster cores from touch to next frame (`home-cores`); and PanVK acquire-fence polling drops the display lock on Mali phones.
+- **Night Shift, True Tone and display:** `IOMobileFramebufferSetMatrix` streams colour matrices over `IDCO`/`IDCX` to `xnuhost` (applied via DRM CRTC `CTM` with guaranteed reset-to-identity on return to One UI, or parallel CPU LUTs on fallback frames); CIE 1931 XYZ ambient light streams on sensor 6; the Home Screen Clock icon ticks once per second (`clock_icon_ticks.m` in `reims-graphics.bundle`); and MobileGestalt caches reset automatically when panel shape changes (Ultras and `UltraIslandTweak.m` untouched).
+- **Networking, Wi-Fi, Siri and DNS:** `AF_MULTIPATH` streams over TCP for Siri; guest Wi-Fi switch hardening and strict `IOC_POWER` validation; `dnsproxyd` CNAME draining, unreachable global IPv6 fast-fail, `net.idroid.dns4` forwarding, and real `en0` system proxy mirroring.
+- **Compatibility, Mach/BSD and `oneios-fwprep`:** 9-axis compass motion (`compass-motion`), software PACGA where CPU cores disagree (`soft-pacga`), `x18`-free shared-cache TSD reads (`tsd-reads`), Mach queue limits & `MACH_SEND_TIMEOUT` (`port-limit`), app fault handlers (`fault-handlers`), private shared-memory copies (`export-remap`), `mach_vm_remap_new`, `exec` thread termination and script checks, `proc_info` fd counts & TCP endpoints, GPU parent PCI IDs, `healthd`/`deviceaccessd` on-demand, absent ANE omission + ARKit ANE opt-out, VGA/1080p/4K camera preset geometry, App cryptex installation, and Metal2Vulkan overlay `0005` + guest `kqclear.c` test fixes.
+
+### Gunyah guest setup
+
+- **Setup uses the iOS image already on your phone.** It no longer downloads and builds a second one. The guest runs your image's iOS version and shares its files, so the system images take no extra storage. Only the small kernel files are fetched from Apple. ([dd5c8973](https://github.com/akshaynexus/OneiOS/commit/dd5c8973))
+- **iOS 27.3 is the default.** The guest now has a kernel and graphics plug-in for iOS 27.3, 27.2.1 and 27.0.1. Without an installed image, setup gets 27.3. ([e33a09de](https://github.com/akshaynexus/OneiOS/commit/e33a09de), [a938b234](https://github.com/akshaynexus/OneiOS/commit/a938b234))
+- **"No such file or directory ... v54ap.im4p" and kernel linking fixed.** ([82862e37](https://github.com/akshaynexus/OneiOS/commit/82862e37), [f5f52a1e](https://github.com/akshaynexus/OneiOS/commit/f5f52a1e))
+- **"Gunyah setup is already running" fixed**, plus **Reset Gunyah setup** to clear a failed setup while keeping your iOS image. ([58857e94](https://github.com/akshaynexus/OneOS/commit/58857e94))
+
+Setup ran end to end on a PC against real iOS 27.3 from Apple and stand-in 27.2.1 images; the guest itself was not booted on a phone. Gunyah remains alpha.
+
+### Galaxy S26 Ultra camera & performance
+
+- **Very slow graphics (10 FPS) fixed.** A 32-bit arithmetic overflow in the takeover GPU cap held the GPU at 160 MHz. ([#419](https://github.com/akshaynexus/OneiOS/pull/419), [2ec80b75](https://github.com/akshaynexus/OneiOS/commit/2ec80b75), [#417](https://github.com/akshaynexus/OneiOS/issues/417))
+- **Rear camera lenses** from [ymgpwcca](https://github.com/ymgpwcca)'s [#366](https://github.com/akshaynexus/OneiOS/pull/366) (who took rear photos with an earlier build on an S26 Ultra): zoom stops at 0.6x, 1x, 2x, 3x, 5x and 10x with 4000x3000 stills ([d9be07b6](https://github.com/akshaynexus/OneiOS/commit/d9be07b6), [#342](https://github.com/akshaynexus/OneiOS/issues/342)). Video sound, 10x and low-light 5x are not yet verified on phone.
+
+### All phones
+
+- **Boot loop after turning cellular off.** CommCenter stayed enabled after cellular was disabled and crashed every few seconds without a modem. It is now turned off whenever cellular is off. ([ad5c01a4](https://github.com/akshaynexus/OneiOS/commit/ad5c01a4), [#423](https://github.com/akshaynexus/OneiOS/issues/423))
+- **Waking the panel.** Waiting for the first frame after screen-off now retries on a monotonic deadline instead of hanging. ([#418](https://github.com/akshaynexus/OneiOS/pull/418), [e3f2fbcd](https://github.com/akshaynexus/OneiOS/commit/e3f2fbcd))
+- **AirDrop reception.** Handing the radio the full channel sequence at once removes the 50 ms late channel switch. Not yet tried on a phone. ([b90291fa](https://github.com/akshaynexus/OneiOS/commit/b90291fa), [#415](https://github.com/akshaynexus/OneiOS/issues/415))
+- **iKernel switches in catalog.** `ikernel-features`, `ikernel-realtime`, and `ikernel-hdr` now appear in `lib/switches.json` and OneOS -> Switches -> iKernel. ([98d3be83](https://github.com/akshaynexus/OneiOS/commit/98d3be83))
+
+### OneOS app ([3e64523b](https://github.com/akshaynexus/OneOS/commit/3e64523b))
+
+- **Reports & issue progress UI + full comment threads.** Dedicated One UI **Reports & issue progress** screen (`OneiosReportsActivity`) and **Issue & comments** thread viewer (`OneiosIssueDetailActivity`) with unified `Report #` + `GitHub #` cards, **Fixed / Maintainer replied / Being worked on / Open / Closed** badges, latest-comment previews, and up to 30 thread comments with highlighted maintainer tags.
+- **3-step reporting progress bar.** Live step-by-step submission dialog with a progress bar and MB/percentage counter during redacted log ZIP upload.
+- **Automatic & 1-tap failure and crash reporting.** Opt-in automatic reporting now covers Gunyah setup, Make iOS image, iKernel setup/repair, switch/boot failures, and crashed iOS session fallbacks when returning to OneOS (including all active non-identity `xnuhost.conf` arguments with all `identity*`/serial/IMEI/MLB/ECID/keystore alias fields stripped, plus redacted private logs). Error dialogs and cards now include a 1-tap **Report error** action, and crashed sessions show a 1-tap crash banner when auto-reporting is off.
+- **iKernel switches checklist.** Friendly 10-feature toggle checklist + raw text fallback for `ikernel-features` in **Switches**.
+- **iOS storage & Gunyah logs.** Storage management works across all three engines ([c2657c79](https://github.com/akshaynexus/OneOS/commit/c2657c79)), and reports include the last Gunyah session's logs ([83208539](https://github.com/akshaynexus/OneOS/commit/83208539), [050d6095](https://github.com/akshaynexus/OneiOS/commit/050d6095), [#420](https://github.com/akshaynexus/OneiOS/issues/420)).
+
+### Known issues
+
+- The share sheet on the Galaxy S24 Ultra ([#415](https://github.com/akshaynexus/OneiOS/issues/415)). If it hangs, send a report from OneOS: the log now shows where.
+- A Galaxy S23 can still stop at the Apple logo with iKernel. Use the 0.1.96 runtime there and send a report ([#414](https://github.com/akshaynexus/OneiOS/issues/414)).
+- Gunyah black screen on Galaxy S25 Ultra ([#420](https://github.com/akshaynexus/OneiOS/issues/420)); reports now include Gunyah logs to diagnose it.
+
 ## v0.1.100
 
 **Update both the OneOS APK and the OneiOS 0.1.100 runtime.** Host-tested only: nothing new here was booted on a phone.
