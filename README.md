@@ -18,7 +18,7 @@ The [experimental Galaxy profiles](docs/foldables.md) cover Z Fold5–7 (iPhone 
 
 ![Device](https://img.shields.io/badge/Primary-Galaxy%20S24%20Ultra%20%7C%20SM8650-555555?style=flat-square)
 ![iOS](https://img.shields.io/badge/iOS-27.2.1%20%2F%2027.0.1-007AFF?style=flat-square&logo=apple&logoColor=white)
-![Runtime](https://img.shields.io/badge/Runtime-Rust%20%2B%20metal2vulkan--rt-DEA584?style=flat-square&logo=rust&logoColor=white)
+![Runtime](https://img.shields.io/badge/Runtime-Rust%20%2B%20UniXNU--NativeMetal-DEA584?style=flat-square&logo=rust&logoColor=white)
 [![Tracker](https://img.shields.io/badge/Status-iOSOnAnd%20Tracker-2EA44F?style=flat-square)](https://hackios.appaiproxy.com/device/s24-ultra)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 

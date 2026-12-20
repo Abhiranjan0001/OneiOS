@@ -104,9 +104,27 @@ struct Options {
     /// Omit the local FairPlay/CoreFP kit and image patch.
     #[arg(long)]
     no_fairplay: bool,
-    /// Explicitly use the legacy 624bab3 Metal bridge instead of metal2vulkan-rt.
+    /// Metal runtime backend for xnuhost (default: UniXNU/NativeMetal).
+    #[arg(long, default_value = "nativemetal", value_parser = ["nativemetal", "rt", "624bab3"], conflicts_with_all = ["metal_rt", "no_metal_rt"])]
+    metal_runtime: String,
+    /// Explicitly select the metal2vulkan-rt + Turnip fallback instead of UniXNU/NativeMetal.
+    #[arg(long, conflicts_with = "no_metal_rt")]
+    metal_rt: bool,
+    /// Explicitly use the legacy 624bab3 Metal bridge instead of UniXNU/NativeMetal.
     #[arg(long)]
     no_metal_rt: bool,
+}
+
+impl Options {
+    fn resolved_metal_runtime(&self) -> &str {
+        if self.no_metal_rt {
+            "624bab3"
+        } else if self.metal_rt {
+            "rt"
+        } else {
+            self.metal_runtime.as_str()
+        }
+    }
 }
 
 struct Plan {
@@ -128,7 +146,9 @@ struct Plan {
 impl Plan {
     fn new(root: &Path, options: Options) -> Self {
         let build = options.profile.build();
-        let guest = root.join("out").join(oneios_common::guest_kit_dir("iPhone18,2", build, options.no_metal_rt));
+        let metal_runtime = options.resolved_metal_runtime();
+        let kit = oneios_common::guest_kit_dir("iPhone18,2", build, metal_runtime == "624bab3");
+        let guest = root.join("out").join(if metal_runtime == "rt" { format!("{kit}-rt") } else { kit });
         let image_out = options.image_out.clone().unwrap_or_else(|| root.join("out/image").join(build));
         let runtime_stage = root.join("out/runtime").join(&options.package_version);
         Self {
@@ -227,8 +247,10 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
     if plan.options.no_fairplay {
         guest_args.push("--no-fairplay".into());
     }
-    if plan.options.no_metal_rt {
-        guest_args.push("--no-metal-rt".into());
+    match plan.options.resolved_metal_runtime() {
+        "624bab3" => guest_args.push("--no-metal-rt".into()),
+        "rt" => guest_args.push("--metal-rt".into()),
+        _ => {}
     }
     let guest = Lane::new("guest", jobs, guest_args);
     let helpers = Lane::new("helpers", jobs, vec!["helpers".into(), "core".into(), text(&plan.helpers)]);
@@ -1035,6 +1057,20 @@ mod tests {
             .windows(2)
             .any(|args| args == ["--metal-plugin", "/repo/out/guest-24B156-legacy/NativeAdrenoMetal.bundle"]));
         assert!(!image.iter().any(|arg| arg == "--camera-plugin"));
+    }
+
+    #[test]
+    fn metal_runtime_defaults_to_nativemetal_with_rt_fallback() {
+        let default_plan = Plan::new(Path::new("/repo"), parse(&[]).unwrap());
+        assert_eq!(default_plan.guest, Path::new("/repo/out/guest-24B156"));
+        let default_lanes = build_lanes(&default_plan, 4);
+        assert!(!default_lanes[1].args.contains(&"--metal-rt".into()));
+        assert!(!default_lanes[1].args.contains(&"--no-metal-rt".into()));
+
+        let rt_plan = Plan::new(Path::new("/repo"), parse(&["--metal-rt"]).unwrap());
+        assert_eq!(rt_plan.guest, Path::new("/repo/out/guest-24B156-rt"));
+        let rt_lanes = build_lanes(&rt_plan, 4);
+        assert!(rt_lanes[1].args.contains(&"--metal-rt".into()));
     }
 
     #[test]

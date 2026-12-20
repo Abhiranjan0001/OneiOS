@@ -5,8 +5,10 @@ and image flow with shared caches and full available-CPU parallelism. `oneios-to
 standalone fetch, kernel, runtime, ikernel, guest, image, package, helper and kit builder.
 `build --progress json` emits `@@BUILD_PROGRESS ` records on stderr for the desktop GUI and other clients.
 Builds emit phase changes, completed units, measured units per second, and a phase ETA when available.
-The guest builder uses
-metal2vulkan-rt by default. `--no-metal-rt` explicitly selects the legacy backend. Build commands skip test suites
+The guest builder uses `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`) by default for `xnuhost` (zero `metal2vulkan`/Turnip
+linkage). `--metal-rt` (or `--metal-runtime rt`) selects the `metal2vulkan-rt` + Turnip fallback, and `--no-metal-rt`
+explicitly selects the legacy `624bab3` backend. Run `oneios-tool build guest nativemetal test` for the
+`UniXNU/NativeMetal` Rust workspace and `xnuhost` `VirtGpuChannel` unit tests. Build commands skip test suites
 by default and still validate the artifacts they produce. `build image` and `image build` accept
 `--patch-fairplay DIR` and `--patch-sapd DIR` to include local materials in the new Data seed and overlay.
 The sapd option enables the boot service without editing the OS launchd cache; on the addon path the store/AMS

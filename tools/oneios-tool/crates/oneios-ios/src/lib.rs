@@ -8,6 +8,7 @@ pub mod codesign;
 pub mod diff;
 pub mod macho;
 pub mod metal;
+pub mod pac;
 pub mod sign;
 pub mod tbd;
 pub mod tbds;
