@@ -61,6 +61,7 @@ mod mig;
 mod nativemetal;
 mod pacga;
 mod path;
+mod plain_forms;
 mod proc;
 mod qos;
 mod regions;

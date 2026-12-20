@@ -5,11 +5,13 @@
 //! (FJCVTZS, PACGA, address PAuth, LDAPR, LDAPUR/STLUR, DIT, SB, scalar FRINTTS and timer counters)
 //! handled in the SIGILL frame.
 
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::pacga;
+use crate::plain_forms::{self, CodeRanges, Lacks};
 use crate::sys::*;
 use crate::vm;
 
@@ -23,12 +25,152 @@ static g_dit: AtomicBool = AtomicBool::new(false);
 static g_sb: AtomicBool = AtomicBool::new(false);
 static g_frintts: AtomicBool = AtomicBool::new(false);
 static g_sha3: AtomicBool = AtomicBool::new(false);
+static g_cntpct: AtomicBool = AtomicBool::new(false);
 static g_lse: AtomicBool = AtomicBool::new(false);
 static g_ilrcpc: AtomicBool = AtomicBool::new(false);
 static g_misc_v8: AtomicBool = AtomicBool::new(false);
 static g_generic_key: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// Striped spinlocks for 128-bit `CASP` emulation on ARMv8.0 CPUs without `HWCAP_ATOMICS`.
 static CASP128_LOCKS: [AtomicBool; 64] = [const { AtomicBool::new(false) }; 64];
+
+// ---- traps replaced by plain instructions (ported from iDroid isa_compat.cpp #1126, #1259) ----
+//
+// Each instruction the processor lacks costs a Linux signal and its return every time it executes.
+// The shared cache has its plain forms already (`oneios-fwprep/src/cache.rs`); standalone binaries,
+// frameworks, dyld, and the Metal bundle do not. On the first trap in a tracked Mach-O code page,
+// we rewrite every plain-form instruction in that page once via `vm::write_code`, so all subsequent
+// calls/returns/loads/timer reads run at full native speed with zero SIGILL traps.
+struct RangesCell(UnsafeCell<CodeRanges>);
+// SAFETY: guarded by `RANGES_LOCK` (fork-safe spinlock reset in `reset_after_fork`).
+unsafe impl Sync for RangesCell {}
+struct PageScratch(UnsafeCell<[u32; (vm::kPage / 4) as usize]>);
+// SAFETY: accessed only while holding `RANGES_LOCK`.
+unsafe impl Sync for PageScratch {}
+
+static RANGES_LOCK: AtomicBool = AtomicBool::new(false);
+static G_RANGES: RangesCell = RangesCell(UnsafeCell::new(CodeRanges::new()));
+static PAGE_SCRATCH: PageScratch = PageScratch(UnsafeCell::new([0; (vm::kPage / 4) as usize]));
+
+struct RangesGuard;
+impl RangesGuard {
+    fn lock() -> Self {
+        while RANGES_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        RangesGuard
+    }
+}
+impl Drop for RangesGuard {
+    fn drop(&mut self) {
+        RANGES_LOCK.store(false, Ordering::Release);
+    }
+}
+
+fn lacks() -> Lacks {
+    Lacks {
+        address_pac: g_address_pac.load(Ordering::Relaxed),
+        rcpc: g_rcpc.load(Ordering::Relaxed),
+        cntpct: g_cntpct.load(Ordering::Relaxed),
+        misc_v8: g_misc_v8.load(Ordering::Relaxed),
+    }
+}
+
+/// Register the executable Mach-O instruction sections of an image mapped at `[header, header + len)`.
+pub fn note_image(header: u64, len: u64) {
+    let _g = RangesGuard::lock();
+    // SAFETY: guarded by `RANGES_LOCK`; `[header, header + len)` was just mapped readable by loader/mmap.
+    unsafe {
+        let ranges = &mut *G_RANGES.0.get();
+        ranges.forget(header, header.saturating_add(len));
+        plain_forms::each_code_section(header, len, |lo, hi| ranges.add(lo, hi));
+    }
+}
+
+/// Mirror tracked Mach-O code ranges when memory is remapped/copied within the same process.
+pub fn note_copy(src: u64, dst: u64, len: u64) {
+    let _g = RangesGuard::lock();
+    // SAFETY: guarded by `RANGES_LOCK`.
+    unsafe { (*G_RANGES.0.get()).copy(src, dst, len) };
+}
+
+/// Drop tracked Mach-O code ranges for an unmapped or re-protected region.
+pub fn forget(addr: u64, len: u64) {
+    let _g = RangesGuard::lock();
+    // SAFETY: guarded by `RANGES_LOCK`.
+    unsafe { (*G_RANGES.0.get()).forget(addr, addr.saturating_add(len)) };
+}
+
+/// Clear the spinlock in the child right after `fork()` (a parent sibling thread may have held it).
+pub fn reset_after_fork() {
+    RANGES_LOCK.store(false, Ordering::Relaxed);
+}
+
+/// Clear all tracked Mach-O code ranges on `exec()`.
+pub fn forget_all() {
+    reset_after_fork();
+    // SAFETY: single-threaded at exec.
+    unsafe { (*G_RANGES.0.get()).count = 0 };
+}
+
+/// Rewrite all plain-form instructions on the guest page containing `pc`.
+/// Returns `true` when `pc` was rewritten and the instruction should be re-executed immediately.
+fn rewrite_page(pc: u64) -> bool {
+    let l = lacks();
+    if !l.address_pac && !l.rcpc && !l.cntpct && !l.misc_v8 {
+        return false;
+    }
+    let _g = RangesGuard::lock();
+    // SAFETY: guarded by `RANGES_LOCK`.
+    unsafe {
+        let ranges = &*G_RANGES.0.get();
+        if !ranges.contains(pc) {
+            return false;
+        }
+        let words = &mut *PAGE_SCRATCH.0.get();
+        let page = vm::round_down(pc);
+        let page_end = page + vm::kPage;
+        let mut done = false;
+        for i in 0..ranges.count {
+            let r = ranges.ranges[i];
+            let lo = r.lo.max(page);
+            let hi = r.hi.min(page_end);
+            if lo >= hi {
+                continue;
+            }
+            let count = ((hi - lo) / 4) as usize;
+            core::ptr::copy_nonoverlapping(lo as *const u32, words.as_mut_ptr(), count);
+            let mut changed = false;
+            for w in &mut words[..count] {
+                let p = plain_forms::plain_form(*w, l);
+                if p != 0 {
+                    *w = p;
+                    changed = true;
+                }
+            }
+            if !changed {
+                continue;
+            }
+            if !vm::write_code(lo, words.as_ptr().cast(), count * 4) {
+                continue;
+            }
+            if pc >= lo && pc < hi {
+                done = true;
+            }
+        }
+        done
+    }
+}
+
+/// True if another thread already rewrote the page containing `pc` before this thread handled its trap.
+fn rewritten_meanwhile(pc: u64) -> bool {
+    let l = lacks();
+    if !l.address_pac && !l.rcpc && !l.cntpct && !l.misc_v8 {
+        return false;
+    }
+    let _g = RangesGuard::lock();
+    // SAFETY: guarded by `RANGES_LOCK`; `pc` is the mapped trapping instruction word.
+    unsafe { (*G_RANGES.0.get()).contains(pc) && plain_forms::is_plain((pc as *const u32).read_unaligned()) }
+}
 
 fn fp_context(m: &mut mcontext_t) -> *mut fpsimd_context {
     let base = m.__reserved.as_mut_ptr();
@@ -752,7 +894,7 @@ pub fn init() {
     g_ilrcpc.store(hwcap & HWCAP_ILRCPC == 0, Ordering::Relaxed);
     g_misc_v8
         .store(hwcap & (HWCAP_DIT | HWCAP_SB | HWCAP_DCPOP) != (HWCAP_DIT | HWCAP_SB | HWCAP_DCPOP), Ordering::Relaxed);
-    let (jscvt_, address_pac_, generic_pac_, rcpc_, lse_, ilrcpc_, misc_v8_) = flags();
+    let (jscvt_, address_pac_, generic_pac_, rcpc_, sha3_, lse_, ilrcpc_, misc_v8_) = flags();
     // (also where the processor has PACGA: the shared cache's may be ours all the same, see pacga.rs)
     let mut key = [0u64; 2];
     // SAFETY: fills key.
@@ -781,12 +923,13 @@ pub fn init() {
     }
 }
 
-fn flags() -> (bool, bool, bool, bool, bool, bool, bool) {
+fn flags() -> (bool, bool, bool, bool, bool, bool, bool, bool) {
     (
         g_jscvt.load(Ordering::Relaxed),
         g_address_pac.load(Ordering::Relaxed),
         g_generic_pac.load(Ordering::Relaxed),
         g_rcpc.load(Ordering::Relaxed),
+        g_sha3.load(Ordering::Relaxed),
         g_lse.load(Ordering::Relaxed),
         g_ilrcpc.load(Ordering::Relaxed),
         g_misc_v8.load(Ordering::Relaxed),
@@ -833,6 +976,13 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
     let insn = unsafe { (m.pc as *const u32).read_unaligned() };
     // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
     let op = insn & 0xffffffe0;
+    if op == 0xd53be020 {
+        // mrs xN, CNTPCT_EL0: rewrite this Mach-O code page to CNTVCT_EL0 once so frame timers never trap again.
+        g_cntpct.store(true, Ordering::Relaxed);
+        if rewrite_page(m.pc) {
+            return true;
+        }
+    }
     if op == 0xd53be000 || // mrs xN, CNTFRQ_EL0
         op == 0xd53be020 || // mrs xN, CNTPCT_EL0
         op == 0xd53be040
@@ -850,6 +1000,10 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
         generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
         return true;
     }
+    // Fast path (iDroid #1126): rewrite all plain-form instructions in this Mach-O code page on first trap.
+    if plain_forms::plain_form(insn, lacks()) != 0 && rewrite_page(m.pc) {
+        return true;
+    }
     // CPUs with the original RCpc instructions can still lack the unscaled forms.
     if rcpc2::emulate(m, insn) {
         return true;
@@ -863,14 +1017,17 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
     ) {
         return true;
     }
-    let (jscvt_, address_pac_, generic_pac_, rcpc_, lse_, ilrcpc_, misc_v8_) = flags();
+    let (jscvt_, address_pac_, generic_pac_, rcpc_, sha3_, lse_, ilrcpc_, misc_v8_) = flags();
+    if !jscvt_ && !address_pac_ && !generic_pac_ && !rcpc_ && !sha3_ && !lse_ && !ilrcpc_ && !misc_v8_ {
+        return rewritten_meanwhile(m.pc);
+    }
     if lse_ && emulate_lse(m, insn) {
         return true;
     }
     if jscvt_ && (insn & 0xfffffc00) == 0x1e7e0000 {
         return jscvt(m, insn);
     }
-    if g_sha3.load(Ordering::Relaxed) && (insn & 0xff00_0000) == 0xce00_0000 {
+    if sha3_ && (insn & 0xff00_0000) == 0xce00_0000 {
         return sha3(m, insn);
     }
     if generic_pac_ && pacga::is_pacga(insn) {
@@ -886,7 +1043,10 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
     if misc_v8_ && emulate_misc_v8(m, insn) {
         return true;
     }
-    address_pac_ && address_pac(m, insn)
+    if address_pac_ && address_pac(m, insn) {
+        return true;
+    }
+    rewritten_meanwhile(m.pc)
 }
 
 #[cfg(test)]
