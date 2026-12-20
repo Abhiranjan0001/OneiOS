@@ -1,5 +1,34 @@
 # Releases
 
+## v0.1.106
+
+**iOS 27.3 (`24C69`) is now the default image across Hosted XNU and iKernel, iOS storage management lets you see and delete unused images/engines cleanly, and fixes for in-app update errors ([#436](https://github.com/akshaynexus/OneiOS/issues/436)) and Gunyah hugepage preflight ([#435](https://github.com/akshaynexus/OneiOS/issues/435)).** Update both the OneiOS runtime (`0.1.106`) and the OneOS APK (`0.5.212`, versionCode `341`). **Host-tested and cross-built only; not yet booted on a phone.**
+
+### iOS 27.3 (`24C69`) Default & Engine Alignment
+
+- **iOS 27.3 (`24C69`) is the default image for every engine ([120c5105](https://github.com/akshaynexus/OneiOS/commit/120c5105), [OneOS a4d8fe5f](https://github.com/akshaynexus/OneOS/commit/a4d8fe5f)).** Both OneOS's **Make iOS image** flow and `oneios-tool serve` now default to iOS 27.3 (`24C69`, falling back to `24B156` only on older runtimes without `24C69`), and `oneios-image` accepts `24C69` / `ios-27.3-24C69` profile aliases.
+- **iKernel prepares directly from `24C69` images ([120c5105](https://github.com/akshaynexus/OneiOS/commit/120c5105)).** `oneios-phone`'s `ikernel prepare-v54` and repair flows now accept staged `24C69` images directly (verifying `manifest.json`, `image.sha256`, Apple's pinned `24C69` `os.root_hash`/`system.root_hash` SHA-384s, `DeviceTree.v54ap.im4p`, and `SystemVersion.plist`), removing the old two-stage `24B156` -> `24C69` setup mismatch where iKernel booted iOS 27.3 while Hosted XNU stayed on an older build.
+- **One-tap alignment when Hosted XNU and iKernel differ ([OneOS a4d8fe5f](https://github.com/akshaynexus/OneOS/commit/a4d8fe5f)).** `OneiosActivity` and the **iOS storage** dialog now clearly show when Hosted XNU and iKernel are on different iOS builds and offer a direct **Update Hosted XNU to iOS 27.3** action so both engines share the same iOS 27.3 image.
+
+### iOS Storage Management
+
+- **See and delete unused builds, old engine copies, and caches on every engine ([OneOS a4d8fe5f](https://github.com/akshaynexus/OneOS/commit/a4d8fe5f)).** `oneios_root.sh` (`do_status`, `storage show`, `storage clean`, `remove-old-ios`) and `OneiosUsageDialog` now report `native <build>` and replaced native copies on every engine (not only when iKernel is selected) and break down space clearly into active iOS image, Hosted XNU data, iKernel copy, old/replaced iOS builds (including leftover `.v54-*` firmware `.dmg.aea`, `disks`, `.removing-*`, `.prepare`), downloads/build caches (including inactive `kb-*`, `image.old-*`, `runtime.old-*`, `.ikernel-*` repair dirs, `sapd-kit`), kept older kernel, and Gunyah guest.
+- **Safe deletion of inactive engine copies.** You can delete the unused iKernel copy while using Hosted XNU/Gunyah, or delete unused Hosted XNU data while using iKernel/Gunyah, without touching your active iOS installation.
+
+### App Updater Fix ([#436](https://github.com/akshaynexus/OneiOS/issues/436))
+
+- **Fix false `"OneOS is busy"` error when tapping Download & Install ([c39f28e3](https://github.com/akshaynexus/OneiOS/commit/c39f28e3), [OneOS e3dd3ee8](https://github.com/akshaynexus/OneOS/commit/e3dd3ee8)).** `AppUpdater.install()` previously blocked whenever any background job was active — including automatic read-only status, stage, and log checks (`StageCheck`, `OneiosJob` checks, read-only `oneios-tool` queries, `LogJob`, `OldStagesJob` listing) that start on resume right as the update banner appears. Installing an APK update now ignores read-only checks and only blocks while an actual mutating setup, write, delete, resize, or switch job is running.
+
+### Gunyah Hugepage Preflight & Error Messages ([#435](https://github.com/akshaynexus/OneiOS/issues/435))
+
+- **Complete early-boot `gh-hugepage-reserve` settings and automatic repair ([c39f28e3](https://github.com/akshaynexus/OneiOS/commit/c39f28e3)).** `gh-hugepage-reserve` now ships full early-boot reservation defaults (`pool_want=512`, `pool_want_with_cma=2048`, `cma_reservoir_floor_mb=1536`, `cma_movable_lever=hook`, `system_reserve_mb=768`, `boot_acquire=3`, `boot_acquire_runs=3`, `boot_acquire_wait=25`), and `oneios_gunyah.sh` automatically repairs legacy 3-line `settings.prop` files and clears stale `disable`/`crash`/`stamp` markers on Switch while staying read-only on status polls.
+- **Wait for active `boot_acquire`, try a bounded live harvest, and report diagnostics ([c39f28e3](https://github.com/akshaynexus/OneiOS/commit/c39f28e3)).** When `gh_hugepage_reserve` is already loaded with fewer than 144 pages (288 MiB), Switch preflight waits briefly if early-boot `acquire_active=1` is still running, attempts a bounded live `acquire` pass (`3 -> 2 -> 1`) before stopping One UI, and includes `boot_acquire`, `acquire_mode`, and `acquire_stop_reason` in any refusal. Stage 1 post-One-UI harvest also falls back cleanly to `acquire=1`.
+- **Plain-English Gunyah preflight messages in OneOS ([OneOS e3dd3ee8](https://github.com/akshaynexus/OneOS/commit/e3dd3ee8)).** Added dedicated `OneiosPlain` mappings for Gunyah hugepage, reboot, device, runtime, and guest preflight refusals instead of falling back to generic `"OneiOS reported an error"`.
+
+### Hosted XNU Metal
+
+- Continues shipping `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`, direct `AIR -> NIR -> IR3` + Adreno PM4 across `24C69`, `24B156`, and `24A446`; [908a51db](https://github.com/akshaynexus/OneiOS/commit/908a51db)).
+
 ## v0.1.105
 
 **Hosted XNU (`xnuhost`) switched to `UniXNU/NativeMetal` (`metal2vulkan-rt` disabled for `xnuhost`) and full iOS 27.3 (`24C69`) hosted runtime support.** Update both the OneiOS runtime (`0.1.105`) and the OneOS APK (`0.5.210`, versionCode `339`). **Host-tested and cross-built/audited only; not yet booted on a phone.**
