@@ -207,7 +207,8 @@ impl Settings {
             "ikernel-vsync" => self.vsync = parse_bool(value)?,
             "ikernel-swap-release" => self.swap_release = parse_bool(value)?,
             "ikernel-features" => {
-                if value.len() > 256 || !value.bytes().all(|b| b.is_ascii_lowercase() || matches!(b, b',' | b'-')) {
+                if !value.is_empty() && !value.split(',').all(|w| oneios_switches::IKERNEL_FEATURES.contains(&w.trim()))
+                {
                     return Err(KeyError::Bad);
                 }
                 self.features = value.to_owned();

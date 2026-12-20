@@ -142,6 +142,30 @@ const MIB: u64 = 1 << 20;
 pub const TAKEOVER_STOPPABLE: [&str; 8] =
     ["cameraserver", "mediaextractor", "mediametrics", "media.tuner", "perfmond", "wificond", "netd", "media"];
 
+/// Valid tokens for `ikernel-features=LIST` (`name` enables, `-name` disables; last word wins).
+pub const IKERNEL_FEATURES: &[&str] = &[
+    "port-limit",
+    "-port-limit",
+    "fault-handlers",
+    "-fault-handlers",
+    "export-remap",
+    "-export-remap",
+    "queued-present",
+    "-queued-present",
+    "qos-policy",
+    "-qos-policy",
+    "compass-motion",
+    "-compass-motion",
+    "soft-pacga",
+    "-soft-pacga",
+    "home-cores",
+    "-home-cores",
+    "tsd-reads",
+    "-tsd-reads",
+    "frame-hint",
+    "-frame-hint",
+];
+
 /// The switches, in the order of xnuhost's `switches:` line (takeover-stops, which the line does not have, after
 /// session-mode).
 pub const SWITCHES: &[Switch] = &[
@@ -586,6 +610,43 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     Switch {
+        also: &[""],
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
+            conf("ikernel-features", Kind::List { items: IKERNEL_FEATURES, unique: false, trim: true }, "", None),
+            "iKernel",
+            "iDroid features",
+            "Comma-separated iDroid features to disable (-name) or re-enable (name): port-limit, fault-handlers, \
+             export-remap, queued-present, qos-policy, compass-motion, soft-pacga, home-cores, tsd-reads, frame-hint. \
+             Empty leaves every feature on by default.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
+            conf("ikernel-realtime", BOOL, "1", Some("0")),
+            "iKernel",
+            "iKernel realtime threads",
+            "1: give threads iOS marks realtime a bounded SCHED_FIFO band (1..40, RLIMIT_RTTIME 200 ms, return guard \
+             above at FIFO 50). 0: run every iKernel thread under normal CFS.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
+            conf("ikernel-hdr", BOOL, "0", None),
+            "iKernel",
+            "iKernel HDR scanout",
+            "1: request negotiated BT.2020 PQ/HLG scanout on compatible DRM connectors. 0: SDR scanout (default).",
+        )
+    },
+    Switch {
         also: &["yes", "true", "on", "no", "false", "off"],
         phone: Phone::NotBooted,
         line: false,
@@ -1000,16 +1061,13 @@ pub const KEYS: &[Key] = &[
     path("ikernel-gpu-driver"),
     int("ikernel-panel-port", 1024, 65534),
     int("ikernel-ppi", 120, 1000),
-    flag("ikernel-realtime"),
     flag("ikernel-vsync"),
     flag("ikernel-swap-release"),
-    key("ikernel-features", Kind::Text { max_len: 257 }),
     flag("ikernel-swap-pacing"),
     flag("ikernel-home-grid"),
     key("ikernel-refresh-source", Kind::Choice(&["kms", "legacy"])),
     flag("ikernel-gpu-deadline-submit"),
     flag("ikernel-scanout-ubwc"),
-    flag("ikernel-hdr"),
     flag("ikernel-jailbreak"),
     flag("ikernel-tweaks"),
     flag("ikernel-carplay"),

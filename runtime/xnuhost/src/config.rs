@@ -4047,6 +4047,9 @@ impl Config {
             "gunyah-vcpus" => self.gunyah_vcpus.to_string(),
             "gunyah-crosvm" => self.gunyah_crosvm.clone(),
             "gunyah-force" => on(self.gunyah_force),
+            "ikernel-features" => self.ikernel.features.clone(),
+            "ikernel-realtime" => on(self.ikernel.realtime),
+            "ikernel-hdr" => on(self.ikernel.hdr),
             "identity-production-fuses" => self.identity_production_fuses.as_str().to_string(),
             _ => return None,
         })
