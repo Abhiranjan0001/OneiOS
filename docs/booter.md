@@ -2905,6 +2905,18 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   inactive. The host loopback test consumes that record before closing the socket
   so TCP cannot reset the connection with the last wake in flight. It checks the
   callback and both panel flags after each 1 Hz, off and 120 Hz transition.
+
+  The native adaptation of [iDroid #4156](https://github.com/tiann/iDroid/commit/43afe885d8d594a8f6fdb23a685858a15c43fc0c)
+  shares one socket between reader and writer. Sessions 64 and 65 logged a panel
+  reset followed by a broken pipe 57 ms and 4 ms later. A reset can make the peer
+  address unavailable, so cleanup now identifies the socket by its shared handle.
+  A failed write wakes the reader and the disconnected link releases its colour
+  matrix. A replacement takes over only after the subscription write and reader
+  startup succeed. A retired reader cannot clear the new matrix or change power
+  or sensor settings. Host loopback tests cover TCP reset, failed send, reader
+  startup failure and delayed teardown across a reconnect. Phone not booted for
+  this change. On a subsequent boot, check that a panel reset ends the link
+  without a later broken pipe and that reconnect restores colour and AOD events.
 - Touch and side keys (`touch.rs`): /dev/input/event* read by one thread in one poll, nothing grabbed (the side keys
   still reach One UI's switch readers). The touchscreen's report buffer is allocated once when it opens.
   Multitouch protocol B: per SYN_REPORT one `IDTM` (the kernel's CLOCK_MONOTONIC
