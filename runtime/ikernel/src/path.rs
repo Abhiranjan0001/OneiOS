@@ -6,6 +6,7 @@
 
 use core::cell::RefCell;
 use core::ffi::{c_int, CStr};
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::ffi::CString;
 
 use crate::darwin;
@@ -13,6 +14,9 @@ use crate::global::{cbuf, cstrlen, find, Global};
 use crate::sys::{errno, set_errno};
 
 pub const kMax: usize = 4096;
+
+// Opt-in only. Older Android syscall filters can reject openat2.
+pub static DIRECT_LOOKUP: AtomicBool = AtomicBool::new(false);
 
 static g_root: Global<[u8; kMax]> = Global::new([0; kMax]);
 static g_shm: Global<[u8; kMax + 32]> = Global::new([0; kMax + 32]);
@@ -179,12 +183,37 @@ pub fn thread_chdir(guest: &CStr, source: Option<&libc::stat>) -> c_int {
     change_dir(guest, Directory::Thread(source))
 }
 
+/// Only an already-canonical directory from /proc/self/fd on sealed System
+/// can skip a second guest walk. Exclude writable subtrees and deleted names.
+pub(crate) fn sealed_directory(guest: &CStr) -> bool {
+    let g = guest.to_bytes();
+    darwin::is_macos_sealed_guest_path(guest)
+        && !g.ends_with(b" (deleted)")
+        && ![b"/System/Volumes".as_slice(), b"/System/Library/Caches", b"/usr/local"]
+            .iter()
+            .any(|&p| g.strip_prefix(p).is_some_and(|tail| tail.is_empty() || tail.starts_with(b"/")))
+}
+
+pub(crate) fn chdir_fd(guest: &CStr, host: &CStr, source: &libc::stat, thread: bool) -> c_int {
+    let target = if thread { Directory::Thread(Some(source)) } else { Directory::Process };
+    if !sealed_directory(guest) {
+        return change_dir(guest, target);
+    }
+    // Use the descriptor for the directory identity. The thread-local path
+    // still checks that identity on every relative lookup.
+    set_cwd(guest, host, source, target)
+}
+
 fn change_dir(guest: &CStr, target: Directory) -> c_int {
     let mut host = [0u8; kMax];
     let mut resolved = [0u8; kMax];
-    let e = resolve(guest, true, &mut host, Some(&mut resolved), None);
+    let mut direct = None;
+    let e = resolve_impl(guest, true, &mut host, Some(&mut resolved), None, Some(&mut direct));
     if e != 0 {
         return e;
+    }
+    if let Some(st) = direct {
+        return set_cwd(cbuf(&resolved), cbuf(&host), &st, target);
     }
     // SAFETY: host is NUL-terminated by resolve; st is a local.
     let st = unsafe {
@@ -194,29 +223,72 @@ fn change_dir(guest: &CStr, target: Directory) -> c_int {
         }
         st
     };
+    set_cwd(cbuf(&resolved), cbuf(&host), &st, target)
+}
+
+fn set_cwd(resolved: &CStr, host: &CStr, st: &libc::stat, target: Directory) -> c_int {
     if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return darwin::ENOTDIR_;
     }
-    let n = cstrlen(&resolved);
+    let n = resolved.to_bytes().len();
     if let Directory::Thread(source) = target {
         if source.is_some_and(|fd| fd.st_dev != st.st_dev || fd.st_ino != st.st_ino) {
             return darwin::ENOENT_;
         }
         // SAFETY: host is a NUL-terminated, resolved directory.
-        if unsafe { libc::access(host.as_ptr().cast(), libc::X_OK) } != 0 {
+        if unsafe { libc::access(host.as_ptr(), libc::X_OK) } != 0 {
             return darwin::err(errno());
         }
         THREAD_CWD.with_borrow_mut(|dir| {
             dir.path.clear();
-            dir.path.extend_from_slice(&resolved[..n]);
+            dir.path.extend_from_slice(resolved.to_bytes());
             dir.dev = st.st_dev;
             dir.ino = st.st_ino;
         });
         return 0;
     }
     // SAFETY: as the C++'s strcpy into g_cwd.
-    unsafe { (&mut *g_cwd.get())[..=n].copy_from_slice(&resolved[..=n]) };
+    unsafe { (&mut *g_cwd.get())[..=n].copy_from_slice(resolved.to_bytes_with_nul()) };
     0
+}
+
+/// Verify the full current spelling on every lookup. A rename or symlink
+/// replacement must never inherit a previously successful direct lookup.
+fn direct_lookup(guest: &[u8], follow: bool, host: &mut [u8; kMax], stat: Option<&mut Option<libc::stat>>) -> bool {
+    if !darwin::g_macos_ssv.load(Ordering::Relaxed)
+        || guest.len() < 10
+        || ![b"/Users/".as_slice(), b"/Applications/", b"/Library/", b"/private/var/"]
+            .iter()
+            .any(|p| guest.starts_with(p))
+        || guest[1..].split(|&b| b == b'/').any(|part| matches!(part, b"" | b"." | b"..") || part.contains(&0))
+        || !to_host(guest, host)
+    {
+        return false;
+    }
+    let Some(_guard) = crate::bsd_aio::try_private_open() else { return false };
+    // linux/openat2.h: flags, mode, resolve. O_PATH | O_NOFOLLOW may
+    // return the final link itself but never follows a component.
+    const RESOLVE_NO_SYMLINKS: u64 = 4;
+    let flags = libc::O_PATH | libc::O_CLOEXEC | if follow { 0 } else { libc::O_NOFOLLOW };
+    let how = [flags as u64, 0, RESOLVE_NO_SYMLINKS];
+    // SAFETY: host is a NUL-terminated copy. The fresh private fd is
+    // closed before the guard drops. Any failure uses the usual walker.
+    unsafe {
+        let fd =
+            libc::syscall(libc::SYS_openat2, libc::AT_FDCWD, host.as_ptr(), how.as_ptr(), core::mem::size_of_val(&how))
+                as c_int;
+        if fd < 0 {
+            return false;
+        }
+        if let Some(out) = stat {
+            let mut st: libc::stat = core::mem::zeroed();
+            if libc::fstat(fd, &mut st) == 0 {
+                *out = Some(st);
+            }
+        }
+        libc::close(fd);
+    }
+    true
 }
 
 /// Resolves a guest path (relative to cwd or base_guest if given) to a host path.
@@ -229,6 +301,17 @@ pub fn resolve(
     host_out: &mut [u8; kMax],
     guest_out: Option<&mut [u8; kMax]>,
     base: Option<&CStr>,
+) -> c_int {
+    resolve_impl(guest, follow_last, host_out, guest_out, base, None)
+}
+
+fn resolve_impl(
+    guest: &CStr,
+    follow_last: bool,
+    host_out: &mut [u8; kMax],
+    guest_out: Option<&mut [u8; kMax]>,
+    base: Option<&CStr>,
+    stat: Option<&mut Option<libc::stat>>,
 ) -> c_int {
     // pending: the rest of the path still to walk; out: the resolved guest prefix.
     let mut pending = [0u8; kMax];
@@ -245,6 +328,12 @@ pub fn resolve(
     }
     pending[..plen].copy_from_slice(g);
     pending[plen] = 0;
+    if DIRECT_LOOKUP.load(Ordering::Relaxed) && direct_lookup(&pending[..plen], follow_last, host_out, stat) {
+        if let Some(resolved) = guest_out {
+            resolved[..=plen].copy_from_slice(&pending[..=plen]);
+        }
+        return 0;
+    }
     let mut olen;
     if g[0] == b'/' {
         out[0] = b'/';
@@ -863,6 +952,149 @@ mod tests {
         }
         assert_eq!(syscall(B_fpathconf, &[999999, 11]), Sys::fail(darwin::EBADF_));
         assert_eq!(syscall(B_pathconf, &[0, 11]), Sys::fail(darwin::EFAULT_));
+    }
+
+    #[test]
+    fn shortcuts_profile_vault_closes_to_the_sandbox_even_through_an_old_descriptor() {
+        use crate::gen::*;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        darwin::g_macos_ssv.store(true, Ordering::Relaxed);
+        let dir = test_root().join("Users/darwin/vault");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cache"), b"test").unwrap();
+        let held = std::fs::File::open(dir).unwrap();
+        let fd = held.as_raw_fd() as u64;
+        let set = |name: &CStr| {
+            let args = in_guest(&[fd, name.as_ptr() as u64]);
+            assert_eq!(syscall(B___mac_syscall, &[c"Sandbox".as_ptr() as u64, 0x105, args]), Sys::ok(0));
+        };
+        let open = || syscall(B_open, &[c"/Users/darwin/vault".as_ptr() as u64, darwin::O_DIRECTORY_ as u64, 0]);
+        set(c"shortcuts_sandbox_profile");
+        assert!(!crate::bsd::macos::profile_vault_denied(held.as_raw_fd()));
+        let opened = open();
+        assert_eq!(opened.err, 0);
+        assert_eq!(syscall(B_close, &[opened.v0]), Sys::ok(0));
+        crate::proc::set_sandboxed();
+        for name in [
+            c"shortcuts_sandbox_profile",
+            c"long_storage_class_for_background_shortcut_runner_which_exceeds_the_small_buffer_sandbox_profile",
+        ] {
+            set(name);
+            assert_eq!(open(), Sys::fail(darwin::EPERM_));
+            assert_eq!(syscall(B_getdirentries64, &[fd, 0, 0, 0]), Sys::fail(darwin::EPERM_));
+            assert_eq!(syscall(B_getattrlistbulk, &[fd, 0, 0, 0, 0]), Sys::fail(darwin::EPERM_));
+        }
+        set(c"com.apple.QuickLook.thumbnailcache");
+        let mut out = [0u8; 128];
+        let attrs = in_guest(&[5u32, 0x80000001, 0, 0, 0, 0]);
+        assert_eq!(syscall(B_getattrlistbulk, &[fd, attrs, out.as_mut_ptr() as u64, out.len() as u64, 0]), Sys::ok(1));
+        set(c"shortcuts_sandbox_profile_copy");
+        assert!(!crate::bsd::macos::profile_vault_denied(held.as_raw_fd()));
+    }
+
+    #[test]
+    fn direct_lookup_revalidates_links_and_falls_back_without_blocking_on_fd_changes() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let root = test_root();
+        let path = root.join("Users/darwin/Library");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("file"), b"test").unwrap();
+        let mut hp = [0; kMax];
+        let name = b"/Users/darwin/Library/file";
+        assert!(!direct_lookup(name, true, &mut hp, None));
+        darwin::g_macos_ssv.store(true, Ordering::Relaxed);
+        DIRECT_LOOKUP.store(true, Ordering::Relaxed);
+        let mut stat = None;
+        assert!(direct_lookup(name, true, &mut hp, Some(&mut stat)));
+        assert_eq!(stat.unwrap().st_size, 4);
+        for rejected in [
+            b"/Users/darwin/Library/".as_slice(),
+            b"/Users//darwin/Library",
+            b"/Users/darwin/./Library",
+            b"/Users/darwin/Library/../Library",
+            b"/Users/darwin/Library/missing",
+            b"/Users/darwin/Library/file\0x",
+            b"Users/darwin/Library",
+            b"/System/Cryptexes/OS",
+        ] {
+            assert!(!direct_lookup(rejected, true, &mut hp, None));
+        }
+        {
+            let _fork = crate::bsd_aio::before_fork();
+            assert!(!direct_lookup(name, true, &mut hp, None));
+            assert_eq!(host("/Users/darwin/Library/file", true).0, 0);
+        }
+        {
+            let _change = crate::bsd_aio::replacing(42);
+            assert!(!direct_lookup(name, true, &mut hp, None));
+        }
+        assert!(direct_lookup(name, true, &mut hp, None));
+        assert_eq!(thread_chdir(c"/Users/darwin/Library", None), 0);
+        assert_eq!(host("file", true).1, "/Users/darwin/Library/file");
+        std::fs::rename(&path, path.with_file_name("previous")).unwrap();
+        symlink("/private/var", &path).unwrap();
+        assert!(!direct_lookup(name, true, &mut hp, None));
+        assert_eq!(host("/Users/darwin/Library/file", true).1, "/private/var/file");
+        assert_eq!(host("file", true).0, darwin::ENOENT_);
+        assert!(direct_lookup(b"/Users/darwin/Library", false, &mut hp, None));
+        assert!(!direct_lookup(b"/Users/darwin/Library", true, &mut hp, None));
+        assert_eq!(host("/.nofollow/Users/darwin/Library/file", true).0, darwin::ELOOP_);
+    }
+
+    #[test]
+    fn sealed_directories_share_parent_identity_for_bulk_and_relative_lookups() {
+        use crate::gen::{B_fchdir, B_getattrlistbulk};
+        use std::os::unix::fs::MetadataExt;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let root = test_root();
+        assert!(!sealed_directory(c"/System/Library"));
+        darwin::g_macos_ssv.store(true, std::sync::atomic::Ordering::Relaxed);
+        for name in [c"/System", c"/System/Library", c"/usr/lib", c"/usr/locality", c"/sbin"] {
+            assert!(sealed_directory(name), "{name:?}");
+        }
+        for name in [
+            c"/System/Volumes/Data",
+            c"/System/Volumes/Preboot",
+            c"/System/Library/Caches",
+            c"/usr/local/bin",
+            c"/usr/lib (deleted)",
+            c"/dev",
+            c"/Users",
+            c"/private/var",
+        ] {
+            assert!(!sealed_directory(name), "{name:?}");
+        }
+        let base = root.join("System/Library/Guests");
+        std::fs::create_dir_all(&base).unwrap();
+        for item in ["a", "b"] {
+            std::fs::write(base.join(item), b"guest").unwrap();
+        }
+        let dir = std::fs::File::open(&base).unwrap();
+        let fd = dir.as_raw_fd() as u64;
+        assert_eq!(syscall(B___pthread_fchdir, &[fd]), Sys::ok(0));
+        assert_eq!(host("a", true).1, "/System/Library/Guests/a");
+        assert_eq!(syscall(B___pthread_fchdir, &[u64::MAX]), Sys::ok(0));
+        assert_eq!(syscall(B_fchdir, &[fd]), Sys::ok(0));
+        assert_eq!(host("b", true).1, "/System/Library/Guests/b");
+        let mut rec = [0u8; 256];
+        let attrs = in_guest(&[5u32, 0x84000001, 0, 0, 0, 0]);
+        let args = [fd, attrs, rec.as_mut_ptr() as u64, rec.len() as u64, 0];
+        assert_eq!(syscall(B_getattrlistbulk, &args), Sys::ok(2));
+        let second = u32::from_ne_bytes(rec[..4].try_into().unwrap()) as usize;
+        for offset in [0, second] {
+            assert_eq!(&rec[offset + 32..offset + 40], &dir.metadata().unwrap().ino().to_ne_bytes());
+        }
+        assert_eq!(syscall(B_getattrlistbulk, &args), Sys::ok(0));
+        let outside = std::fs::File::open(root.parent().unwrap()).unwrap();
+        assert_eq!(syscall(B_fchdir, &[outside.as_raw_fd() as u64]), Sys::fail(darwin::EACCES_));
     }
 
     #[test]

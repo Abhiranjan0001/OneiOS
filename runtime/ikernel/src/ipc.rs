@@ -259,6 +259,7 @@ struct Port {
     kind: Kind,
     kobj: Kobj,
     kobj_data: u64,
+    interest_wake: u64,         // tagged wake port for both interests and matching iterators
     interest_service: u32,      // retained provider port for kIoInterest
     interest_active: bool,      // the registration reply has been received
     interest_pending: *mut Msg, // callbacks held until registration reply copyout
@@ -1492,10 +1493,10 @@ fn drop_send(id: u32) {
                 if (*p).kobj == Kobj::kIoConnect && (*p).alive && ((*p).kobj_data & gpu::kEventPortTag) != 0 {
                     gpu::event_port_gone((*p).kobj_data & !gpu::kEventPortTag);
                 }
-                if (*p).kobj == Kobj::kIoInterest && (*p).alive {
+                if (*p).interest_wake != 0 && (*p).alive {
                     remove_modem_interest(port_key(id));
                     drain_interest_pending(p, 0);
-                    let wake_id = port_for_key((*p).kobj_data);
+                    let wake_id = port_for_key((*p).interest_wake);
                     drop_io_callbacks(wake_id, port_key(id));
                     drop_send(wake_id);
                     drop_send((*p).interest_service);
@@ -2518,7 +2519,7 @@ fn activate_io_interest(key: u64) {
     // SAFETY: caller holds g->lock.
     unsafe {
         (*notifier).interest_active = true;
-        drain_interest_pending(notifier, port_for_key((*notifier).kobj_data));
+        drain_interest_pending(notifier, port_for_key((*notifier).interest_wake));
     }
 }
 
@@ -3762,14 +3763,20 @@ pub fn exception_ports_set(
 fn io_object_id(node: u64) -> u32 {
     // SAFETY: the IPC lock protects both the published keys and the port generations.
     unsafe {
-        let cached = node < kMaxIoObjects as u64;
-        let mut id = if cached { port_for_key((*ipc_g()).io_objects[node as usize]) } else { 0 };
+        // Hotplug services reuse a registry slot with a new generation in
+        // the high word. Never hand an old object's port to its replacement.
+        let slot = node as u32 as usize;
+        let cached = slot < kMaxIoObjects;
+        let mut id = if cached { port_for_key((*ipc_g()).io_objects[slot]) } else { 0 };
+        if id != 0 && (*port_ptr(id)).kobj_data != node {
+            id = 0;
+        }
         if id == 0 {
             id = alloc_port(Kind::kKobj);
             (*port_ptr(id)).kobj = Kobj::kIoObject;
             (*port_ptr(id)).kobj_data = node;
             if cached {
-                (*ipc_g()).io_objects[node as usize] = port_key(id);
+                (*ipc_g()).io_objects[slot] = port_key(id);
             }
         }
         (*port_ptr(id)).srights += 1;
@@ -5292,6 +5299,24 @@ pub fn io_interest_create(wake_port: u32, service_node: u64) -> u64 {
 }
 
 fn create_interest_locked(wake_port: u32, service_node: u64) -> u64 {
+    create_notifier_locked(wake_port, Kobj::kIoInterest, service_node)
+}
+
+/// The notifier right itself is a live matching iterator. Its wakeup has
+/// no service descriptor. The client drains queued entries with IOIteratorNext.
+pub fn io_matching_create(wake_port: u32, iterator: u64) -> u64 {
+    let _h = IpcHold::new();
+    create_notifier_locked(wake_port, Kobj::kIoIterator, iterator)
+}
+
+pub fn io_interest_alive(key: u64) -> bool {
+    let _h = IpcHold::new();
+    let id = port_for_key(key);
+    // SAFETY: the IPC lock covers both port generation checks.
+    id != 0 && unsafe { port_for_key((*port_ptr(id)).interest_wake) != 0 }
+}
+
+fn create_notifier_locked(wake_port: u32, kind: Kobj, data: u64) -> u64 {
     let wake_e = entry(wake_port);
     // SAFETY: hold g->lock.
     unsafe {
@@ -5303,13 +5328,19 @@ fn create_interest_locked(wake_port: u32, service_node: u64) -> u64 {
             return 0;
         }
         let wp_id = (*wake_e).port;
+        let id = try_alloc_port(Kind::kKobj);
+        if id == 0 {
+            return 0;
+        }
         (*port_ptr(wp_id)).srights += 1;
-        let service = io_object_id(service_node);
-        let id = alloc_port(Kind::kKobj);
         let notifier = port_ptr(id);
-        (*notifier).kobj = Kobj::kIoInterest;
-        (*notifier).kobj_data = port_key(wp_id);
-        (*notifier).interest_service = service;
+        (*notifier).kobj = kind;
+        (*notifier).interest_wake = port_key(wp_id);
+        if kind == Kobj::kIoInterest {
+            (*notifier).interest_service = io_object_id(data);
+        } else {
+            (*notifier).kobj_data = data;
+        }
         (*notifier).srights = 1;
         port_key(id)
     }
@@ -5395,7 +5426,7 @@ fn notify_interest(key: u64, msg_id: u32, body: *const c_void, size: u32, coales
     let notifier = port_ptr(id);
     // SAFETY: hold g->lock.
     unsafe {
-        let dest = port_for_key((*notifier).kobj_data);
+        let dest = port_for_key((*notifier).interest_wake);
         if dest == 0 {
             return false;
         }
@@ -5404,18 +5435,20 @@ fn notify_interest(key: u64, msg_id: u32, body: *const c_void, size: u32, coales
         if coalesce && (*notifier).interest_queued {
             return true;
         }
-        let service = (*notifier).interest_service;
-        (*port_ptr(service)).srights += 1;
         let m = shm::make::<Msg>(1);
         (*m).id = msg_id;
-        (*m).bits = 0x80000000u32;
         (*m).dest_right = R_SEND;
         (*m).io_notifier = key;
-        (*m).ndesc = 1;
-        (*m).descs = shm::make::<Desc>(1);
-        (*(*m).descs).type_ = 0;
-        (*(*m).descs).port = service;
-        (*(*m).descs).right = R_SEND;
+        let service = (*notifier).interest_service;
+        if service != 0 {
+            (*port_ptr(service)).srights += 1;
+            (*m).bits = 0x80000000u32;
+            (*m).ndesc = 1;
+            (*m).descs = shm::make::<Desc>(1);
+            (*(*m).descs).type_ = 0;
+            (*(*m).descs).port = service;
+            (*(*m).descs).right = R_SEND;
+        }
         if size != 0 {
             ptr::copy_nonoverlapping(body.cast::<u8>(), (*m).body_for_copy(size), size as usize);
         }
@@ -6990,6 +7023,44 @@ mod tests {
             assert_eq!(kobject_of(unrelated, None), kind);
             assert_eq!(port_deallocate(unrelated), 0);
         }
+    }
+
+    #[test]
+    fn service_matching_wakes_the_iterator_without_a_provider_descriptor() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let wake = port_allocate(1);
+        let key = io_matching_create(wake, 93);
+        let peek = || port_peek(current_task(), wake, 0, 0, 8).map(|m| (m.id, m.size));
+        assert!(io_interest_alive(key));
+        let body = [101u32; 18];
+        let notify = || io_interest_notify(key, 53, body.as_ptr().cast(), 72);
+        assert!(notify());
+        assert!(peek().is_err(), "held until copyout of the registration");
+        let name = test_register_interest(key);
+        let mut data = 0;
+        assert_eq!(kobject_of(name, Some(&mut data)), Kobj::kIoIterator);
+        assert_eq!(data, 93);
+        assert!(notify());
+        assert_eq!(peek(), Ok((53, 104))); // peek includes the larger kernel header
+        let mut msg = [0u32; 64];
+        assert_eq!(receive_into(wake, 0, msg.as_mut_ptr() as u64, 256, &mut 0), 0);
+        assert_eq!(msg[0] & 0x80000000, 0);
+        assert_eq!(msg[1], 96); // guest header plus exactly 72 bytes of notification
+        assert_eq!(msg[2], name);
+        assert_eq!(&msg[6..24], &body);
+        assert!(peek().is_err(), "only one callback was queued");
+        assert_eq!(port_deallocate(msg[2]), 0);
+        assert!(notify());
+        assert_eq!(port_deallocate(name), 0);
+        assert!(!io_interest_alive(key));
+        assert!(peek().is_err(), "last right cancels a queued callback");
+        assert!(!notify());
+        let a = kobject_port(Kobj::kIoObject, 1 << 32 | 94);
+        let b = kobject_port(Kobj::kIoObject, 2 << 32 | 94);
+        assert_ne!(a, b);
+        assert_eq!(b, kobject_port(Kobj::kIoObject, 2 << 32 | 94));
     }
 
     #[test]

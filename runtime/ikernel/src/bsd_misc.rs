@@ -816,6 +816,18 @@ pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
         | B_coalition_ledger
         | B_objc_bp_assist_cfg_np
         | B_pid_shutdown_sockets => Sys::ok(0),
+        B_audit => {
+            // No guest audit trail is configured. Match XNU's disabled-audit
+            // path so a valid au_close from shutdown(8) can reach launchd.
+            // No copyin and no host audit or power operation.
+            if proc::cred_copy().euid != 0 {
+                Sys::fail(d::EPERM_)
+            } else if a[1] > 32767 {
+                Sys::fail(d::EINVAL_)
+            } else {
+                Sys::ok(0)
+            }
+        }
         B_auditon => auditon(a[0] as i32, a[1], a[2] as u32 as usize),
         B_setaudit_addr => setaudit_addr(a[0], a[1]),
         B_identitysvc => {
@@ -998,6 +1010,26 @@ mod tests {
             assert_eq!(query(&mut th, page), Sys::fail(d::EFAULT_));
             assert_eq!(libc::munmap(page as *mut _, len), 0);
         }
+    }
+
+    #[test]
+    fn audit_record_observes_effective_identity_and_xnu_size_limit_without_reading_bytes() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        proc::init_first(27);
+        let submit = |len| {
+            let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+            let mut out = Sys::default();
+            assert!(misc_call(&mut ctx, B_audit, &[1, len], &mut out));
+            out
+        };
+        assert_eq!(submit(32767), Sys::ok(0));
+        assert_eq!(submit(32768), Sys::fail(d::EINVAL_));
+        assert_eq!(submit(u64::MAX), Sys::fail(d::EINVAL_));
+        assert_eq!(proc::assume_identity(501, 20), 0);
+        let identity_results = [submit(1), submit(32768)];
+        assert_eq!(proc::assume_identity(proc::kAuthIdNone, 0), 0);
+        assert_eq!(identity_results, [Sys::fail(d::EPERM_); 2]);
     }
 
     #[test]

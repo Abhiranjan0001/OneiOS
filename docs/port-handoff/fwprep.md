@@ -1,5 +1,18 @@
 # Firmware preparation port
 
+## Mac Shortcuts
+
+With the [profile vault check](../../runtime/ikernel/PORTING.md#mac-profile-vaults)
+in place, [iDroid #3992](https://github.com/tiann/iDroid/commit/eb82bd14) restores
+the Mac Control Center action listeners. The `mac-4` launchd pruning policy
+retains `com.apple.siriactionsd` and `com.apple.linkd` on demand. Run
+`out/ikernel/host/fwprep job -root DIR` with the guest stopped. From `mac-3`,
+the refresh restores missing entries from the retained `launchd.plist.orig`
+and `LaunchAgents.orig`. It preserves installed definitions and explicit
+disables. If the original launchd cache is missing, restore the matching
+backup before refreshing. The pruning stamp is independent of the registry
+stamp. Linux firmware tests passed 182 with one private test skipped. No boot.
+
 ## Mac desktop preferences
 
 For a new darwin user, [Finder starts at home](https://github.com/tiann/iDroid/commit/e83dd30f)

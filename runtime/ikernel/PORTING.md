@@ -231,6 +231,149 @@ cross-volume moves and links return EXDEV. No host flags change. Tests check
 real path and fd APIs and a real directory walk with the flagged inode
 injected. Android linked. No casefold-enabled host volume or Mac boot tested.
 
+## Guest audit record submission
+
+[iDroid #3807](https://github.com/tiann/iDroid/commit/c580108d) fixes macOS
+`shutdown` stopping at `au_close` before contacting launchd. With no guest
+audit trail configured, syscall 350 accepts a guest root record of up to
+32,767 bytes. It checks the effective identity before the length, never reads
+the payload and never contacts Android's audit or power services. The host
+test covers the limit, oversized records and an assumed non-root identity.
+Guest restart has not been tested on a phone.
+
+## Process birth and guest arguments
+
+[iDroid #3838](https://github.com/tiann/iDroid/commit/d6b1fdd0) fixes `ps` and
+`pkill -f`. The Rust process slot takes a wall-clock timestamp at creation once.
+Fork and spawn get a new timestamp. Exec preserves it. `kinfo_proc` and
+`PROC_PIDTBSDINFO` return the same seconds and microseconds. Each exec publishes
+its path, UUID and up to 1 KiB of complete initial arguments together. Fork copies
+that image. `KERN_PROCARGS2` is read-only for root or a matching effective UID,
+excludes exited processes and never returns environment variables. Linux tests
+exercise the real sysctl copyout, 8-byte path padding, size-only and short reads,
+exec replacement and identity checks. `abi-psinfo` is built, unbooted.
+
+## Sealed linker scans and VM reset
+
+[iDroid #3890](https://github.com/tiann/iDroid/commit/bdfd9def) limits work repeated
+on exec. For sealed macOS dyld, the Rust loader indexes at most 16,384 candidate
+instruction offsets in a segment. The file identity includes device, inode, size,
+mtime, ctime, slice offset and length. Other segments, mutable files and larger
+indexes keep the full scan. The guest always gets fresh writable mappings, checked
+instructions and branches computed for the current slide. Ordinary exec also
+clears allocator bits only through the highest range touched outside the permanent
+commpage reservation. It rebuilds the bound from the retained read-only cache.
+Host tests compare fresh and indexed mappings and changes in file identity. An
+isolated VM test exercises both halves of the address space and the retained range.
+No device speedup has been measured.
+
+## Mac directory descriptors
+
+[iDroid #3895](https://github.com/tiann/iDroid/commit/f60582e2) avoids walking a
+sealed System directory again for `fchdir`, `__pthread_fchdir` and
+`getattrlistbulk`. The descriptor must identify an in-root parent. Truncated
+descriptor paths fail. Deleted and writable paths including `/usr/local`,
+`/System/Volumes` and `/System/Library/Caches` stay on the component walker.
+An immutable directory's inode is read once per bulk call that requests the
+parent. A thread-local cwd keeps checking inode and device on relative lookups.
+Linux tests cover both current-directory scopes, bulk results and rejection
+outside the root. Android linked. Not booted.
+
+## Optional direct Mac lookup
+
+The second part of [iDroid #3895](https://github.com/tiann/iDroid/commit/f60582e2)
+is `--direct-lookup` for standalone macOS guests. Use it only where host
+syscall filters permit `openat2`. It validates an absolute path below
+`/Applications`, `/Users`, `/Library` or `/private/var` on each use.
+A lookup never follows links. Dot components, trailing slashes, failures and
+descriptor or fork contention fall back to the guest walker. Directory changes
+reuse the resulting stat where available. Host tests cover replacement by a
+guest-absolute symlink, current directory checks and the fork and dup gates.
+Android linked. The option stays off by default.
+
+## Guest platform categories
+
+[iDroid #3961](https://github.com/tiann/iDroid/commit/b52b9ca3) distinguishes
+migrated system apps from third-party apps in both iOS bundle directory
+spellings. A teamless app there must have a `com.apple.` signing identifier
+to receive the guest platform bit. Status and validation category share this
+decision and preserve entitlement flags. Non-platform ad hoc and IDROIDAPPS
+builds report development. Category 4 is the fallback for other non-platform
+binaries. These are guest ABI classifications, with no CMS verification or
+effect on host permissions. Linux tests cover the path boundaries, identifiers,
+teams and flags. Android linked. Not booted.
+
+## Mac profile vaults
+
+[iDroid #3992](https://github.com/tiann/iDroid/commit/eb82bd14) lets macOS
+Shortcuts verify its sandbox. Even a root guest process that has entered a
+profile receives `EPERM` for a directory-open or either listing call on a
+storage class ending in `sandbox_profile`. Check the descriptor, including
+one opened before sandbox entry. Quick Look's cache and other classes stay
+available. Linux tests exercise real directory attributes, including a long
+class, on both sides of sandbox entry. Pair this kernel with the
+[Mac agent refresh](../../docs/port-handoff/fwprep.md#mac-shortcuts).
+
+## Guest container identity and temporary exceptions
+
+[iDroid #3996](https://github.com/tiann/iDroid/commit/6325c3eb) and
+[#4021](https://github.com/tiann/iDroid/commit/d17ee410) apply to the Rust
+Sandbox syscall path. The first matching targeted token may set the process's
+own container. Subsequent offers extend access to their complete subject (up
+to 1,023 bytes) until handle release or exec. Read-only and read-write
+absolute-path exceptions in the executable's XML operate on path components,
+survive fork, and cannot be revoked as handles. Even a root path exception
+excludes the keychain and keybag directories.
+
+This is guest file-query compatibility for `sandbox_check` in a container.
+An unrelated process cannot query a private handle table. OneiOS still uses
+guest mode checks and profile vaults for actual file access. It has no general
+SBPL evaluator, and this code grants no host permissions. Host tests cover
+the real issue, consume, query, release and exec transitions, truncation,
+the XML byte budget and protection of credential stores. Android linked.
+Mac widgets and file access on a device remain untested.
+
+## ARMv8 signal-frame compatibility
+
+[iDroid #3808](https://github.com/tiann/iDroid/commit/22bd755c) handles a
+WebContent SIGILL at `frint32z d31, d0` on older ARM cores. The Rust SIGILL
+path decodes the scalar FRINT32/64 Z and X forms only where Linux reports
+no FRINTTS. It rounds the saved bits directly and preserves FPCR, exception
+traps and sticky FPSR flags. CPUs without SB use a full barrier. CPUs without
+DIT read it as clear and ignore writes. No software timing guarantee is
+implied, and the commpage still reflects hardware capabilities.
+
+The host suite checks both precisions and widths, all rounding modes, random
+encodings, boundary cases and full signal frames. Android linked. An older
+phone still needs a Safari run with no corresponding WebContent SIGILL.
+
+## Mach matching notifications for hotplug services
+
+The CarPlay digitizer in [iDroid #4217](https://github.com/tiann/iDroid/commit/b9405663)
+needs live IOService iterators. A matching iterator now has its own tagged
+wake port in Rust IPC. Message 53 carries the iterator right and 72-byte
+header. A general-interest notification still carries its provider descriptor.
+Registration copyout activates both kinds, and releasing the last right
+withdraws unread callbacks. Registry object rights use both slot and generation.
+
+Host tests check the kernel and guest header sizes, coalescing, right cleanup
+and object replacement, alongside the existing modem and battery tests.
+Android linked. No receiver or phone was used.
+
+## External CarPlay digitizer
+
+[iDroid #4217](https://github.com/tiann/iDroid/commit/b9405663) runs in
+[IOHIDResource](src/iokit/car_touch.rs) behind the existing iPhone CarPlay
+gate. Only `/usr/libexec/airplayd` can supply the 109-byte two-finger layout.
+The pre-fork queue carries complete 12-byte snapshots with monotonic timestamps.
+The consumer service's shared futex wakes backboardd for hotplug and input.
+The reader owns the HID mapping, registry generation and contact state.
+Ordinary phone touches never select this service.
+
+Run `cargo test --locked -- iokit::car_touch::` from this directory for
+the descriptor, fork, Mach notification, event queue and replacement tests.
+See [CarPlay](../../docs/carplay.md#receiver-touch) for remaining receiver checks.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

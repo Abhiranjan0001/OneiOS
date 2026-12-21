@@ -149,22 +149,29 @@ unsafe fn fill_statfs(mount: Mount, host_path: &CStr, out: u64) {
 type PathBuf = [u8; path::kMax];
 
 fn fd_host_path(fd: c_int, out: &mut PathBuf) -> bool {
+    read_fd_path(fd, out).is_ok()
+}
+
+fn read_fd_path(fd: c_int, out: &mut PathBuf) -> Result<(), c_int> {
     let mut proc = [0u8; 64];
     unsafe {
         libc::snprintf(proc.as_mut_ptr().cast(), proc.len(), c"/proc/self/fd/%d".as_ptr(), fd);
-        let len = libc::readlink(proc.as_ptr().cast(), out.as_mut_ptr().cast(), out.len() - 1);
+        let len = libc::readlink(proc.as_ptr().cast(), out.as_mut_ptr().cast(), out.len());
         if len <= 0 {
-            return false;
+            return Err(d::EBADF_);
+        }
+        if len as usize == out.len() {
+            return Err(d::ENAMETOOLONG_);
         }
         out[len as usize] = 0;
     }
-    true
+    Ok(())
 }
 
 fn fd_guest_path(fd: c_int, out: &mut PathBuf) -> c_int {
     let mut host = [0; path::kMax];
-    if !fd_host_path(fd, &mut host) {
-        return d::EBADF_;
+    if let Err(e) = read_fd_path(fd, &mut host) {
+        return e;
     }
     let host = cbuf(&host).to_bytes();
     let guest = host.strip_prefix(path::root().to_bytes()).unwrap_or(host);
@@ -172,8 +179,22 @@ fn fd_guest_path(fd: c_int, out: &mut PathBuf) -> c_int {
     0
 }
 
-fn pthread_fchdir(fd: c_int) -> c_int {
-    if fd == -1 {
+fn directory_path(fd: c_int, host: &mut PathBuf) -> Result<(&CStr, &CStr), c_int> {
+    read_fd_path(fd, host)?;
+    let host = cbuf(host);
+    let root = path::root().to_bytes();
+    if root == b"/" {
+        return Ok((host, host));
+    }
+    match host.to_bytes().strip_prefix(root) {
+        Some([]) => Ok((c"/", host)),
+        Some(rest) if rest.starts_with(b"/") => Ok((cbuf(&host.to_bytes_with_nul()[root.len()..]), host)),
+        _ => Err(d::EACCES_),
+    }
+}
+
+fn chdir_fd(fd: c_int, thread: bool) -> c_int {
+    if thread && fd == -1 {
         return path::clear_thread_cwd();
     }
     // MetadataUtilities uses a real directory fd. Reject non-directories and
@@ -186,21 +207,11 @@ fn pthread_fchdir(fd: c_int) -> c_int {
         return d::ENOTDIR_;
     }
     let mut host = [0; path::kMax];
-    if !fd_host_path(fd, &mut host) {
-        return d::EBADF_;
-    }
-    let host = cbuf(&host);
-    let root = path::root().to_bytes();
-    let guest = if root == b"/" {
-        host
-    } else {
-        match host.to_bytes().strip_prefix(root) {
-            Some([]) => c"/",
-            Some(rest) if rest.starts_with(b"/") => cbuf(&host.to_bytes_with_nul()[root.len()..]),
-            _ => return d::EACCES_,
-        }
+    let (guest, canonical) = match directory_path(fd, &mut host) {
+        Ok(paths) => paths,
+        Err(e) => return e,
     };
-    path::thread_chdir(guest, Some(&st))
+    path::chdir_fd(guest, canonical, &st, thread)
 }
 
 fn at_path(dirfd: c_int, guest: &CStr, follow: bool, host: &mut PathBuf, resolved: Option<&mut PathBuf>) -> c_int {
@@ -738,7 +749,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
         B_sync => Sys::ok(0),
         B___pthread_chdir | B___pthread_fchdir => {
             let error = if n == B___pthread_fchdir {
-                pthread_fchdir(a[0] as c_int)
+                chdir_fd(a[0] as c_int, true)
             } else {
                 let mut name = [0; K_DARWIN_PATH_MAX];
                 let error = copy_in_path(a[0], &mut name);
@@ -767,16 +778,11 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             }
         }
         B_fchdir => {
-            let e = fd_guest_path(a[0] as c_int, &mut guest);
+            let e = chdir_fd(a[0] as c_int, false);
             if e != 0 {
                 Sys::fail(e)
             } else {
-                let e = path::chdir(cbuf(&guest));
-                if e != 0 {
-                    Sys::fail(e)
-                } else {
-                    Sys::ok(0)
-                }
+                Sys::ok(0)
             }
         }
         B_pipe => {
@@ -861,7 +867,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 } else {
                     path::resolve(cbuf(&guest), true, &mut hp, None, None);
                     match AttrList::copy_in(a[1]) {
-                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[2], a[3], a[4], fd),
+                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[2], a[3], a[4], fd, None),
                         None => Sys::fail(d::EFAULT_),
                     }
                 }
@@ -874,7 +880,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                     Sys::fail(e)
                 } else {
                     match AttrList::copy_in(a[i + 1]) {
-                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[i + 2], a[i + 3], options, -1),
+                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[i + 2], a[i + 3], options, -1, None),
                         None => Sys::fail(d::EFAULT_),
                     }
                 }
@@ -1262,7 +1268,16 @@ mod tests {
         };
         let mut buf = [0u8; 256];
         let r = unsafe {
-            do_getattrlist(&file_c, c"/private/var/hello.txt", &alist, buf.as_mut_ptr() as u64, buf.len() as u64, 0, -1)
+            do_getattrlist(
+                &file_c,
+                c"/private/var/hello.txt",
+                &alist,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                0,
+                -1,
+                None,
+            )
         };
         assert_eq!(r.err, 0);
         let total = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
@@ -1613,6 +1628,7 @@ unsafe fn do_getattrlist(
     size: u64,
     options: u64,
     fd: c_int,
+    sealed_parent: Option<(i32, u64)>,
 ) -> Sys {
     let AttrList { common, volume: vol, directory: dir, file, fork, .. } = *list;
     // FSOPT_ATTR_CMN_EXTENDED makes the fork bitmap the ATTR_CMNEXT_* one; XNU refuses the bits of the other.
@@ -1719,7 +1735,7 @@ unsafe fn do_getattrlist(
     let parent = if vol_root {
         1
     } else if rc & (0x80 | 0x4000000) != 0 {
-        parent_inode(guest, mnt)
+        sealed_parent.filter(|&(fsid, _)| fsid == mnt.fsid).map_or_else(|| parent_inode(guest, mnt), |(_, ino)| ino)
     } else {
         2
     };
@@ -1896,11 +1912,14 @@ fn dirent64(entry: &[u8]) -> Option<(i64, usize, &CStr)> {
 
 unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
     let fd = a[0] as c_int;
-    let mut guest = [0; path::kMax];
-    let e = fd_guest_path(fd, &mut guest);
-    if e != 0 {
-        return Sys::fail(e);
+    if crate::bsd::macos::profile_vault_denied(fd) {
+        return Sys::fail(d::EPERM_);
     }
+    let mut canonical = [0; path::kMax];
+    let (guest, resolved) = match directory_path(fd, &mut canonical) {
+        Ok(paths) => paths,
+        Err(e) => return Sys::fail(e),
+    };
     if a[4] & 0x40 != 0 {
         return Sys::ok(0);
     }
@@ -1912,9 +1931,25 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
     if list.volume != 0 || list.common & REQUIRED != REQUIRED || list.fork & refused != 0 {
         return Sys::fail(d::EINVAL_);
     }
-    let guest = cbuf(&guest);
-    let mut host = [0; path::kMax];
-    path::resolve(guest, true, &mut host, None, None);
+    let mut walked = [0; path::kMax];
+    let mut sealed_parent = None;
+    let host = if path::sealed_directory(guest) {
+        let mount = mount_of(guest.to_bytes());
+        if list.common & (0x80 | 0x4000000) != 0 && guest != mount.on {
+            let mut st = zeroed::<libc::stat>();
+            if libc::fstat(fd, &mut st) == 0 {
+                sealed_parent = Some((mount.fsid, st.st_ino as u64));
+                record_inode_path(mount.fsid, st.st_ino as u64, guest);
+            }
+        }
+        resolved
+    } else {
+        let e = path::resolve(guest, true, &mut walked, None, None);
+        if e != 0 {
+            return Sys::fail(e);
+        }
+        cbuf(&walked)
+    };
     let mut used = 0;
     let mut count = 0;
     let mut dbuf = [0u8; 4096];
@@ -1946,6 +1981,7 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
                 8184,
                 1 | (a[4] & (8 | revision::EXTENDED)),
                 -1,
+                sealed_parent,
             );
             let len = u32::from_ne_bytes(rec[..4].try_into().unwrap()) as usize;
             if r.err != 0 || !(4..=8184).contains(&len) {
@@ -1972,11 +2008,11 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
     Sys::ok(count)
 }
 
-const K_DARWIN_PATH_MAX: usize = 1024;
+pub(crate) const K_DARWIN_PATH_MAX: usize = 1024;
 
 /// A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
 /// ENAMETOOLONG where it does not end within the caller's name or path limit.
-fn copy_in_path(p: u64, out: &mut [u8]) -> c_int {
+pub(crate) fn copy_in_path(p: u64, out: &mut [u8]) -> c_int {
     let mut len = 0usize;
     while len < out.len() {
         let addr = p.wrapping_add(len as u64);

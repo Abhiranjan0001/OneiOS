@@ -417,6 +417,15 @@ pub fn replacing(fd: c_int) -> impl Drop {
     slot
 }
 
+/// A short-lived private descriptor must neither outlive fork nor be
+/// replaced by a guest close or dup. New replacements and fork all take
+/// QUEUE first or during drain. A replacement already past drain still
+/// owns its slot through the host syscall. Never wait in a path lookup.
+pub fn try_private_open() -> Option<impl Drop> {
+    let queue = QUEUE.try_lock().ok()?;
+    (!FD_SLOTS.iter().any(crate::lock::Lock::is_locked)).then_some(queue)
+}
+
 pub fn exec() {
     let mut q = drain(None);
     q.entries.fill(None);

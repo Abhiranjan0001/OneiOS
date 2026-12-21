@@ -19,6 +19,11 @@ on One UI's kernel:
 
 The image, the switch and the way back stay OneOS-shaped across both engines.
 
+In the native engine, [CarPlay touch](carplay.md#receiver-touch) travels from
+the guest's `airplayd` to `backboardd` through a shared reports queue.
+Its external IOHIDEventService is visible only for an attached receiver
+in an opted-in session.
+
 The native iPhone18,2 root and its APFS metadata disk can be selected
 together from a [verified full-firmware installation](native-runtime.md#staged-native-273-upgrade).
 The hosted image manifest still identifies the hosted XNU image. The

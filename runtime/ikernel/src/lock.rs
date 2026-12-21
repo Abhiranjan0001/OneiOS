@@ -63,6 +63,11 @@ impl Lock {
             futex_call(self.s_.as_ptr().cast(), crate::sys::FUTEX_WAKE_PRIVATE, 1, core::ptr::null());
         }
     }
+
+    /// Snapshot only. The caller needs a separate lock to block new work.
+    pub fn is_locked(&self) -> bool {
+        self.s_.load(Ordering::Acquire) != 0
+    }
 }
 
 /// struct Hold: holds the lock for its scope.

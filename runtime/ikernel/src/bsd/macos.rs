@@ -8,6 +8,31 @@ use core::ffi::{c_int, CStr};
 use core::sync::atomic::Ordering::Relaxed;
 use libc::{R_OK, W_OK, X_OK};
 
+/// Shortcuts fills its compiled profile vault before entering the sandbox,
+/// then verifies that even an already-open directory cannot be listed.
+pub(crate) fn profile_vault_denied(fd: c_int) -> bool {
+    if !d::g_macos_ssv.load(Relaxed) || !proc::self_sandboxed() {
+        return false;
+    }
+    let read = |buf: &mut [u8]| {
+        // SAFETY: fgetxattr copies at most buf.len() bytes from the opened
+        // object. Storage classes are bytes without a trailing NUL.
+        unsafe { libc::fgetxattr(fd, c"user.com.apple.rootless".as_ptr(), buf.as_mut_ptr().cast(), buf.len()) }
+    };
+    let mut small = [0u8; 64];
+    let n = read(&mut small);
+    if n >= 0 {
+        return small[..n as usize].ends_with(b"sandbox_profile");
+    }
+    if errno() != libc::ERANGE {
+        return false;
+    }
+    // A second read at Linux's xattr limit avoids a size-read race.
+    let mut large = vec![0u8; 65536];
+    let n = read(&mut large);
+    n > 0 && large[..n as usize].ends_with(b"sandbox_profile")
+}
+
 fn granted(st: &libc::stat, mode: c_int, effective: bool) -> bool {
     let cr = proc::cred_copy();
     let (uid, gid) = if effective { (cr.euid, cr.egid) } else { (cr.ruid, cr.rgid) };

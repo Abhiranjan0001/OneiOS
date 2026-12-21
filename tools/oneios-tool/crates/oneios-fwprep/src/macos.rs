@@ -918,7 +918,6 @@ const MAC_DISABLED_AGENTS: &[&str] = &[
     "com.apple.SiriTTSTrainingAgent",
     "com.apple.assistantd",
     "com.apple.assistant_service",
-    "com.apple.siriactionsd",
     "com.apple.intelligenceflowd",
     "com.apple.intelligencecontextd",
     "com.apple.intelligenceplatformd",
@@ -957,7 +956,6 @@ const MAC_DISABLED_AGENTS: &[&str] = &[
     "com.apple.amsengagementd",
     "com.apple.appleaccountd",
     "com.apple.parsecd",
-    "com.apple.linkd",
     "com.apple.transparencyd",
     "com.apple.ScreenTimeAgent",
     "com.apple.knowledge-agent",
@@ -1013,7 +1011,7 @@ fn mac_job_program(job: &Dictionary) -> &str {
         .unwrap_or("")
 }
 
-pub(crate) const MAC_LAUNCHD_PRUNE_VERSION: &str = "mac-3\n";
+pub(crate) const MAC_LAUNCHD_PRUNE_VERSION: &str = "mac-4\n";
 
 /// Prune System launchd jobs, reinstall the Aqua desktop agent when present, and write
 /// the prune version stamp only once all writes succeed.
@@ -1040,6 +1038,86 @@ fn seed_window_manager(root: &Path) {
     }
 }
 
+fn mac_agent_on_demand(job: &mut Dictionary) {
+    for k in ["RunAtLoad", "KeepAlive", "LaunchEvents", "StartInterval", "StartCalendarInterval"] {
+        job.remove(k);
+    }
+}
+
+// mac-3 pruned these two agents. Restore only missing stock listeners instead
+// of regenerating every LaunchAgent and overwriting local job changes.
+fn restore_shortcut_agents(root: &Path) -> Result<()> {
+    use crate::identity::real_dir;
+    use crate::util::write_file_atomic_mode;
+    const LABELS: [&str; 2] = ["com.apple.siriactionsd", "com.apple.linkd"];
+    let Some(xpc) = real_dir(root, "System/Library/xpc") else {
+        return Err(errorf!("no regular macOS xpc directory"));
+    };
+    let cache = xpc.join("launchd.plist");
+    let orig = xpc.join("launchd.plist.orig");
+    let regular = |file: &Path| file.symlink_metadata().is_ok_and(|m| m.is_file());
+    if !regular(&cache) || !regular(&orig) {
+        return Err(errorf!("mac-3 refresh needs regular launchd.plist and launchd.plist.orig"));
+    }
+    let mut active = unmarshal(&read_file(&cache)?)?;
+    let jobs = active
+        .as_dictionary_mut()
+        .and_then(|d| d.get_mut("LaunchDaemons"))
+        .and_then(Value::as_dictionary_mut)
+        .ok_or_else(|| errorf!("macOS launchd.plist has no launchd job dictionary"))?;
+    let original = unmarshal(&read_file(&orig)?)?;
+    let stock = original
+        .as_dictionary()
+        .and_then(|d| d.get("LaunchDaemons"))
+        .and_then(Value::as_dictionary)
+        .ok_or_else(|| errorf!("macOS launchd.plist.orig has no launchd job dictionary"))?;
+    let mut changed = false;
+    let listener = |value: &Value, label: &str| -> Option<Value> {
+        let mut job = value.as_dictionary()?.clone();
+        if job.get("Label")?.as_string()? != label {
+            return None;
+        }
+        let exe = mac_job_program(&job);
+        if !exe.is_empty() && !exists(root.join(exe.trim_start_matches('/'))) {
+            return None;
+        }
+        mac_agent_on_demand(&mut job);
+        Some(Value::Dictionary(job))
+    };
+    for label in LABELS {
+        if !jobs
+            .values()
+            .any(|v| v.as_dictionary().and_then(|j| j.get("Label")).and_then(Value::as_string) == Some(label))
+        {
+            for (key, value) in stock {
+                if !key.starts_with("/System/Library/LaunchAgents/") || jobs.contains_key(key) {
+                    continue;
+                }
+                if let Some(job) = listener(value, label) {
+                    jobs.insert(key.clone(), job);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if let (Some(orig), Some(active)) =
+            (real_dir(root, "System/Library/LaunchAgents.orig"), real_dir(root, "System/Library/LaunchAgents"))
+        {
+            let name = format!("{label}.plist");
+            let (input, output) = (orig.join(&name), active.join(&name));
+            if regular(&input) && !lexists(&output) {
+                if let Some(job) = listener(&unmarshal(&read_file(&input)?)?, label) {
+                    write_file_atomic_mode(&output, &marshal_xml(&job)?, 0o444)?;
+                }
+            }
+        }
+    }
+    if changed {
+        write_file_atomic_mode(cache, &marshal_binary(&active)?, 0o444)?;
+    }
+    write_file_atomic_mode(xpc.join(".launchd.pruned"), MAC_LAUNCHD_PRUNE_VERSION.as_bytes(), 0o444)
+}
+
 /// Re-run macOS launchd pruning on an existing root when the offline pruning rules change,
 /// without re-scanning the dyld shared cache.
 pub fn refresh_mac_launchd(root: &Path) -> Result<()> {
@@ -1051,8 +1129,10 @@ pub fn refresh_mac_launchd(root: &Path) -> Result<()> {
         Err(err) => return Err(err),
     }
     let stamp_path = root.join("System/Library/xpc/.launchd.pruned");
-    if read_file(&stamp_path).is_ok_and(|b| b == MAC_LAUNCHD_PRUNE_VERSION.as_bytes()) {
-        return Ok(());
+    match read_file(&stamp_path).as_deref() {
+        Ok(b) if b == MAC_LAUNCHD_PRUNE_VERSION.as_bytes() => return Ok(()),
+        Ok(b"mac-3\n") => return restore_shortcut_agents(root),
+        _ => (),
     }
     apply_mac_launchd_pruning(root)
 }
@@ -1100,9 +1180,7 @@ pub fn prune_mac_launchd(root: &Path) -> Result<()> {
                 if MAC_CORE_AGENTS.contains(&label.as_str()) || MAC_CORE_AGENTS.contains(&base_label) {
                     return true;
                 }
-                for k in ["RunAtLoad", "KeepAlive", "LaunchEvents", "StartInterval", "StartCalendarInterval"] {
-                    job.remove(k);
-                }
+                mac_agent_on_demand(job);
                 return true;
             }
             if MAC_CORE_DAEMONS.contains(&label.as_str()) {
@@ -1207,9 +1285,7 @@ pub fn prune_mac_launchd(root: &Path) -> Result<()> {
                 write_file(&dst_path, &raw_agent, 0o444)?;
                 continue;
             }
-            for k in ["RunAtLoad", "KeepAlive", "LaunchEvents", "StartInterval", "StartCalendarInterval"] {
-                job.remove(k);
-            }
+            mac_agent_on_demand(job);
             let Ok(out_agent) = marshal_xml(&val) else { continue };
             write_file(&dst_path, &out_agent, 0o444)?;
         }
@@ -2054,6 +2130,64 @@ mod tests {
         symlink(root, &prefs).unwrap();
         refresh_mac_launchd(root).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn shortcut_listeners_return_on_demand_without_replacing_custom_jobs() {
+        let _umask_lock = crate::util::testutil::lock_umask();
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        let xpc = root.join("System/Library/xpc");
+        let agents = root.join("System/Library/LaunchAgents");
+        for dir in [&xpc, &agents] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let mut jobs = Dictionary::new();
+        let labels = ["com.apple.siriactionsd", "com.apple.linkd"];
+        let key = |label: &str| format!("/System/Library/LaunchAgents/{label}.plist");
+        for label in labels {
+            let job = dict([
+                ("Label", s(label)),
+                ("MachServices", dict([("action", b(true))])),
+                ("KeepAlive", b(true)),
+                ("RunAtLoad", b(true)),
+                ("LaunchEvents", dict([])),
+                ("StartInterval", int(10)),
+            ]);
+            write_xml_plist(agents.join(format!("{label}.plist")), &job).unwrap();
+            jobs.insert(key(label), job);
+        }
+        let file = xpc.join("launchd.plist");
+        let stamp = xpc.join(".launchd.pruned");
+        write_plist(&file, &dict([("LaunchDaemons", Value::Dictionary(jobs))])).unwrap();
+        refresh_mac_launchd(root).unwrap();
+        let read = || unmarshal(&read_file(&file).unwrap()).unwrap();
+        let mut migrated = read();
+        let jobs = migrated.as_dictionary_mut().unwrap().get_mut("LaunchDaemons").unwrap().as_dictionary_mut().unwrap();
+        for label in labels {
+            let agent = agents.join(format!("{label}.plist"));
+            let cached = jobs.get(&key(label)).unwrap();
+            assert_eq!(unmarshal(&read_file(&agent).unwrap()).unwrap(), *cached);
+            assert_eq!(*cached, dict([("Label", s(label)), ("MachServices", dict([("action", b(true))]))]));
+            fs::remove_file(agent).unwrap();
+        }
+        jobs.remove(&key(labels[0]));
+        let custom = dict([("Label", s(labels[1])), ("Disabled", b(true))]);
+        jobs.insert(key(labels[1]), custom.clone());
+        let local = agents.join(format!("{}.plist", labels[1]));
+        write_xml_plist(&local, &custom).unwrap();
+        write_file_atomic(&file, &marshal_binary(&migrated).unwrap()).unwrap();
+        write_file_atomic(&stamp, b"mac-3\n").unwrap();
+        refresh_mac_launchd(root).unwrap();
+        let updated = read();
+        let jobs = updated.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
+        assert!(jobs[&key(labels[0])].as_dictionary().unwrap().contains_key("MachServices"));
+        assert_eq!(jobs[&key(labels[1])], custom);
+        assert_eq!(unmarshal(&read_file(&local).unwrap()).unwrap(), custom);
+        assert!(agents.join(format!("{}.plist", labels[0])).is_file());
+        assert_eq!(read_file(&stamp).unwrap(), MAC_LAUNCHD_PRUNE_VERSION.as_bytes());
+        refresh_mac_launchd(root).unwrap();
+        assert_eq!(read(), updated);
     }
 
     #[test]
