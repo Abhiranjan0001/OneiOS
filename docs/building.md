@@ -1442,6 +1442,10 @@ the user's camera settings. Retry a concurrent preference change after the write
 also changed the host bridge, stage matching `xnuhost`, `oneios-camera` and `camctl` binaries while stopped.
 See [camera routing](hardware.md#v54-native-camera-routing-on-the-galaxy-s24-ultra).
 
+On SM-S948, install the matching ISP and V54 profile together. The rear wide
+Photo preview and fixed-rate video need distinct HAL requests even at the same
+nominal Fig dimensions and rate. A normal runtime preparation supplies both.
+
 `sync-v54 --camera-lenses auto` reads the installed HAL inventory when supported.
 Only an SM-S928 without inventory support falls back to the recorded S24 Ultra map.
 `--camera-lenses hal` requires live enumeration. The S24 Ultra requires all five roles.

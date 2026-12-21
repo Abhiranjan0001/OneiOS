@@ -152,9 +152,10 @@ static int oneios_default_format_index(NSArray *formats, NSSet *videoNames) {
 
 // Photo and Video can share the same NV12 transport. A pump draining
 // after Stop cannot accept a new mode, even if its dimensions match.
-static bool oneios_reuse_transport(bool pumping, int control, int width, int height, int fps,
+static bool oneios_reuse_transport(bool pumping, int control, bool separateVideo, int width, int height, int fps,
                                    int nextWidth, int nextHeight, int nextFPS) {
   return pumping && control != 0 && width == nextWidth && height == nextHeight &&
+         (!separateVideo || (fps > 0) == (nextFPS > 0)) &&
          (fps > 0 ? fps : 30) == (nextFPS > 0 ? nextFPS : 30);
 }
 
@@ -162,14 +163,31 @@ static bool oneios_can_emit(uint64_t currentSession, uint64_t session, int contr
   return currentSession == session && control != 0 && !outputsChanged;
 }
 
-static BOOL oneios_format_change_allowed_locked(const struct StreamState *state, int index) {
+// Closing the duplicate control fd wakes the pump via shutdown. Retain the
+// graph and let its one existing pump reopen after it releases the old pools.
+// A real Stop cancels this handoff and advances session, even during open().
+static int oneios_retire_transport_locked(struct StreamState *state) {
+  if (!state->control || !state->pumping) return -1;
+  int fd = state->control - 1;
+  state->control = 0;
+  state->hasStillOutput = false;
+  state->formatRestartPending = true;
+  return fd;
+}
+
+static bool oneios_restart_due_locked(const struct StreamState *state, uint64_t session) {
+  return state->formatRestartPending && !state->pumping && !state->control && state->session == session;
+}
+
+static BOOL oneios_can_keep_transport_locked(const struct StreamState *state, int index) {
   if (index < 0 || (NSUInteger)index >= state->supportedFormats.count) return NO;
   if ((!state->pumping && state->control == 0) || index == state->formatIndex) return YES;
   NSDictionary *format = state->supportedFormats[(NSUInteger)index];
   NSDictionary *primary = format[@"SupportedOutputs"][@"PrimaryScaler"];
   int fps = [state->videoFormatNames containsObject:format[@"FormatName"]]
       ? [format[@"VideoMaxFrameRate"] intValue] : state->fallbackVideoFPS;
-  return oneios_reuse_transport(state->pumping, state->control, state->wireWidth, state->wireHeight,
+  return oneios_reuse_transport(state->pumping, state->control, state->separateVideoTransport,
+                                state->wireWidth, state->wireHeight,
                                 state->wireFPS, [primary[@"NativeWidth"] intValue],
                                 [primary[@"NativeHeight"] intValue], fps);
 }
@@ -187,12 +205,17 @@ static NSDictionary *oneios_update_outputs(NSDictionary *previous, NSDictionary 
   return merged;
 }
 
-static BOOL oneios_select_format_locked(struct StreamState *state, int index) {
+static BOOL oneios_select_format_locked(struct StreamState *state, int index, int *retired) {
+  if (retired) *retired = -1;
   if (index < 0 || (NSUInteger)index >= state->supportedFormats.count) return NO;
   if (state->pumping && index == state->formatIndex) return YES;
   NSDictionary *format = state->supportedFormats[(NSUInteger)index];
   NSNumber *width = format[@"SensorWidth"], *height = format[@"SensorHeight"];
   if (![width isKindOfClass:[NSNumber class]] || ![height isKindOfClass:[NSNumber class]]) return NO;
+  if (state->control && !oneios_can_keep_transport_locked(state, index)) {
+    if (!retired || !state->pumping) return NO;
+    *retired = oneios_retire_transport_locked(state);
+  }
   state->formatIndex = index;
   BOOL videoMode = [state->videoFormatNames containsObject:format[@"FormatName"]];
   BOOL preserveLegacyConfiguration = !videoMode && state->videoFormatNames.count == 0 &&
@@ -214,7 +237,7 @@ static BOOL oneios_select_format_locked(struct StreamState *state, int index) {
   }
   // Compatible live switches keep Fig's pool sizes and bindings. It sends
   // updates for individual outputs separately as the graph changes.
-  if (state->pumping) return YES;
+  if (state->control) return YES;
   NSMutableDictionary *outputs = [state->properties[@"VideoOutputConfigurations"] isKindOfClass:[NSDictionary class]]
       ? [[state->properties[@"VideoOutputConfigurations"] mutableCopy] autorelease] : [NSMutableDictionary dictionary];
   for (NSString *key in @[@"PrimaryScaler", @"SecondaryScaler", @"IntermediateTap", @"Depth",

@@ -6,6 +6,11 @@ samples. The profile therefore omits cinematic array processing for this input.
 The next runtime preparation refreshes the saved profile on 24B156 and 24C69.
 `ONEIOS_IKERNEL_MIC=0` still omits the input. See the [recording checks](hardware.md#6-audio).
 
+For SM-S948 rear wide capture, the V54 camera profile marks fixed-rate video
+as a separate transport from the 4:3 Photo preview. The native ISP applies a live
+format change after draining the previous stream and honors Stop during the handoff.
+See [camera checks](hardware.md#7-camera-fable-camera-2026-11-11-camera-2026-11-12).
+
 Native iKernel firmware preparation retains the Astronomy, Weather, Emoji,
 Gradient, Kaleidoscope, Pride and Unity apps in `/Applications` for the
 Settings wallpaper gallery.

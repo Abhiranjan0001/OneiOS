@@ -5066,6 +5066,9 @@ profile on existing roots. Both full and camera-only sync use the same rule. Set
 `ONEIOS_IKERNEL_MIC=0` at sync or preparation to omit them. Offline use
 `fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]` with the
 flag only for an input-capable driver. That offline flag retains the firmware profile.
+On the Galaxy S26 Ultra, the V54 rear wide profile and matching guest ISP distinguish
+the 4:3 Photo preview from fixed-rate video. Use the same runtime for both during
+preparation or camera-only sync.
 Stage matching `camctl` and `oneios-camera` binaries first. The default
 `--camera-lenses auto` reads HAL characteristics. Only older SM-S928 runtimes
 without inventory support use the original profile automatically. Use `hal`

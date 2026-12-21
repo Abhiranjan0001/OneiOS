@@ -4065,6 +4065,18 @@ and a Voice Memos recording that plays back.
 
 ## 7. Camera (fable-camera, 2026-11-11; camera, 2026-11-12)
 
+**Galaxy S26 Ultra rear video** ([#468](https://github.com/akshaynexus/OneiOS/issues/468), host-tested only).
+On SM-S948B with 24C69 the rear HAL streamed a 1440×1080 Photo preview and flushed.
+The log has no subsequent fixed-rate rear start and does not identify the requested
+Fig property. Fig can report 1920×1080 at 30 fps in both modes. The V54 profile now
+distinguishes the rear wide Photo transport from fixed-rate video on SM-S948.
+The ISP drains an incompatible live stream and reopens the latest selected mode.
+Stop cancels the restart. Compatible modes still share the transport.
+
+Stage the matching ISP and profile. Check `oneios-mode: format restart result=0` on
+a live change, `mode 5 -> starting role 1 1920x1080@30`, sustained frames, encode
+and clean close. Play the saved movie with sound, then take a full-resolution photo.
+
 **iKernel Video mode ([Fold5 #453](https://github.com/akshaynexus/OneiOS/issues/453),
 [S25 Ultra #460](https://github.com/akshaynexus/OneiOS/issues/460), host-tested only).**
 On 0.1.108 the Fold5 front preview streamed 1920x1080 NV12 but H.264 opened at the still size
@@ -4077,7 +4089,7 @@ sensor mode and full-resolution StillImage output stay separate. A VGA preset sh
 Photo entry no longer overrides the preview when the profile has dedicated video modes.
 Photo and Video can switch on a running transport with matching dimensions and rate.
 The provider applies per-output updates without discarding the other ports, checks for a
-stopped session before delivery and keeps incompatible changes behind pump teardown.
+stopped session before delivery and restarts incompatible formats after pump teardown.
 
 The signed provider built from iDroid `60710777dd40`. Linux host tests covered transport reuse
 and delivery guards. The Objective-C Fold5 front and rear tests were syntax-checked against the

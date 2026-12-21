@@ -1,5 +1,22 @@
 # runtime/bridges/camera: the Galaxy S24 Ultra's cameras for iOS
 
+**Native Photo and Video changes ([Galaxy S26 Ultra #468](https://github.com/akshaynexus/OneiOS/issues/468), host-tested only).**
+The 24C69 report shows a 1440x1080 rear preview followed by a stream flush.
+No fixed-rate rear video start reached the HAL. On SM-S948 the wide camera uses
+a 4:3 HAL preview in Photo and native 16:9 output for fixed-rate 1080p video.
+The V54 profile marks that distinction even when Fig requests 1920x1080 at
+30 fps in both modes. Other profiles still reuse compatible streams.
+
+The guest ISP accepts a valid live format change, closes the old socket and
+reopens with the latest size, frame rate, lens and controls once the old frame
+pump drains. An explicit Stop cancels the restart. This replaces a path that
+reported an unsupported operation and stopped without restarting.
+Stage the updated runtime and V54 profile together. Check for
+`oneios-mode: format restart result=0` in the guest during a live change
+and `mode 5 -> starting role 1 1920x1080@30` in xnuhost for a 1080p30 recording.
+Verify a playable rear movie with sound, then switch back and save a
+full-resolution still. A stream start alone cannot confirm recording.
+
 **Native iKernel, SM-S928B, 24C69, 2026-12-16.** Stock Camera saved JPEGs
 from all five routes. See [the measured lens and output sizes](../../../docs/port-handoff/rear-hal.md).
 The HAL snapshots its latest partial capture results into preview

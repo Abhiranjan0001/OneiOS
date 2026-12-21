@@ -1109,6 +1109,13 @@ pub fn configure_camera_profile_with_input(
         let (port_type, role_id) = lens_port_and_role(&name, five_only);
         device.insert("iDroidPortType".into(), s(port_type));
         device.insert("iDroidCameraRole".into(), int(role_id));
+        // On SM-S948, camera_preview_request uses a 4:3 HAL preview for Photo
+        // and a native 16:9 mode for fixed-rate wide video, even at 30 fps.
+        if s26_ultra && name == "Back Camera" {
+            device.insert("iDroidSeparateVideoTransport".into(), b(true));
+        } else {
+            device.remove("iDroidSeparateVideoTransport");
+        }
         let existing_presets = device
             .get("MultiStream")
             .and_then(PlistValue::as_dictionary)
@@ -1529,7 +1536,16 @@ mod tests {
             .unwrap();
         assert!(other_presets.contains_key("AVCaptureSessionPreset3840x2160"));
         assert!(other_presets.contains_key("AVCaptureSessionPresetHigh120"));
+        assert!(!other_model.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap()[0]
+            .as_dictionary()
+            .unwrap()
+            .contains_key("iDroidSeparateVideoTransport"));
         for device in parsed.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap() {
+            let profile = device.as_dictionary().unwrap();
+            assert_eq!(
+                profile.get("iDroidSeparateVideoTransport").and_then(PlistValue::as_boolean),
+                (profile["uniqueName"].as_string() == Some("Back Camera")).then_some(true)
+            );
             let ms = device.as_dictionary().unwrap()["MultiStream"].as_dictionary().unwrap();
             let formats = ms["AVCaptureDeviceFormats"].as_dictionary().unwrap();
             let presets = ms["AVCaptureSessionPresets"].as_dictionary().unwrap();
