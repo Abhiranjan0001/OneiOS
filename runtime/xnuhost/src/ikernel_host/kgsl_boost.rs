@@ -18,7 +18,8 @@
 //!   active, original minima on demotion, critical heat, idle, display off and stop. SCHED_OTHER only, KEEP_POLICY.
 //!   `IKERNEL_UI_UCLAMP=0` in xnuhost's environment turns it off.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -1005,7 +1006,7 @@ const PROC_CACHE_NS: u64 = 2_000_000_000;
 const UI_LOG_NS: u64 = 60_000_000_000;
 
 /// A thread's scheduling as `sched_getattr` reads it, plus its process and thread `comm` (15-byte Linux task name).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ThreadSched {
     tid: i32,
     policy: u32,
@@ -1137,14 +1138,17 @@ fn parse_stat_ppid(stat: &str) -> Option<i32> {
     parse_stat_comm_ppid(stat).map(|(_, ppid)| ppid)
 }
 
-/// Every process below `root` in a (pid, ppid) list, `root` itself left out.
-fn descendants(root: i32, procs: &[(i32, i32)]) -> Vec<i32> {
+/// Visit each child once, even if /proc races a reparent. Avoid rescanning every
+/// Android process for each guest PID during a burst.
+fn descendants(root: i32, mut children: HashMap<i32, Vec<(i32, String)>>) -> Vec<(i32, String)> {
     let mut out = Vec::new();
     let mut frontier = vec![root];
+    let mut seen = HashSet::from([root]);
     while let Some(parent) = frontier.pop() {
-        for &(pid, ppid) in procs {
-            if ppid == parent && pid != root && !out.contains(&pid) {
-                out.push(pid);
+        let Some(tasks) = children.remove(&parent) else { continue };
+        for (pid, comm) in tasks {
+            if seen.insert(pid) {
+                out.push((pid, comm));
                 frontier.push(pid);
             }
         }
@@ -1155,7 +1159,8 @@ fn descendants(root: i32, procs: &[(i32, i32)]) -> Vec<i32> {
 /// Where UiClamp reads and sets threads (the kernel, or a test's).
 trait SchedOps: Send + Sync {
     /// The threads of xnuhost's descendant processes (ikernel's tree, the GPU host), not xnuhost's own.
-    fn threads(&self, now_ns: u64) -> Vec<ThreadSched>;
+    /// Apply the clamp as each thread is found. Stop the walk if the kernel refuses the operation.
+    fn visit_threads(&self, now_ns: u64, visit: &mut dyn FnMut(&ThreadSched) -> ControlFlow<()>) -> ControlFlow<()>;
     fn read(&self, tid: i32) -> Option<ThreadSched>;
     /// Err: the errno.
     fn set_uclamp_min(&self, tid: i32, util_min: u32) -> Result<(), i32>;
@@ -1178,39 +1183,96 @@ struct SchedAttr {
 
 struct KernelSched {
     root: i32,
-    /// (when read, the descendant `(pid, proc_comm)` list).
-    cache: Mutex<(u64, Vec<(i32, String)>)>,
+    cache: Mutex<ProcCache>,
+}
+
+#[derive(Default)]
+struct ProcCache {
+    at_ns: u64,
+    procs: Vec<(i32, String)>,
+}
+
+fn display_process(comm: &str) -> bool {
+    matches!(comm, "ikernel-gpuhost" | "backboardd" | "SpringBoard" | "WindowServer")
+}
+
+/// A cached display PID is only a hint. Recheck its name and current parent chain before using it.
+/// Anything missing, reparented or unusually deep falls back to ordinary descendant discovery.
+fn current_display_child(root: i32, pid: i32, comm: &str, mut stat: impl FnMut(i32) -> Option<(String, i32)>) -> bool {
+    let Some((name, mut parent)) = stat(pid) else { return false };
+    if name != comm || pid == root {
+        return false;
+    }
+    for _ in 0..8 {
+        if parent == root {
+            return true;
+        }
+        if parent <= 0 || parent == pid {
+            return false;
+        }
+        let Some((_, ppid)) = stat(parent) else { return false };
+        parent = ppid;
+    }
+    false
+}
+
+impl ProcCache {
+    fn visit(
+        &mut self,
+        now_ns: u64,
+        mut still_ours: impl FnMut(i32, &str) -> bool,
+        discover: impl FnOnce() -> Vec<(i32, String)>,
+        mut visit: impl FnMut(i32, &str) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        // S23 Ultra #470: 55–61 ms from key-down to scan completion. Start known display
+        // workers before walking all of /proc, even after a long AOD interval. Always run the
+        // normal refresh too, picking up restarts, new apps and changed QoS in the same burst.
+        let mut early = Vec::new();
+        let mut refresh = self.at_ns == 0 || now_ns.saturating_sub(self.at_ns) >= PROC_CACHE_NS;
+        for (pid, comm) in &self.procs {
+            if !display_process(comm) && !is_poster(comm) {
+                continue;
+            }
+            if !still_ours(*pid, comm) {
+                refresh = true; // A restart during a quick lock/wake invalidates even a warm cache.
+                continue;
+            }
+            visit(*pid, comm)?;
+            early.push((*pid, comm.clone()));
+        }
+        if refresh {
+            self.procs = discover();
+            // The Lock Screen poster starts work before IDPW On. Keep its existing,
+            // lower tier and scan it just after the compositor and GPU host.
+            self.procs.sort_by_key(|(_, comm)| (!display_process(comm), !is_poster(comm)));
+            self.at_ns = now_ns.max(1);
+        }
+        for proc in &self.procs {
+            if !early.contains(proc) {
+                visit(proc.0, &proc.1)?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 impl KernelSched {
-    fn descendant_procs(&self, now_ns: u64) -> Vec<(i32, String)> {
-        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if c.0 != 0 && now_ns.saturating_sub(c.0) < PROC_CACHE_NS {
-            return c.1.clone();
-        }
-        let mut procs = Vec::new();
-        let mut comms = Vec::new();
+    fn proc_stat(pid: i32) -> Option<(String, i32)> {
+        let stat = xh_core::fs::read_bytes(format!("/proc/{pid}/stat"), 512).ok()?;
+        parse_stat_comm_ppid(&String::from_utf8_lossy(&stat))
+    }
+
+    fn descendant_procs(&self) -> Vec<(i32, String)> {
+        let mut children = HashMap::<i32, Vec<(i32, String)>>::new();
         if let Ok(dir) = std::fs::read_dir("/proc") {
             for e in dir.flatten() {
                 let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
-                if let Ok(stat) = xh_core::fs::read_bytes(format!("/proc/{pid}/stat"), 512) {
-                    if let Some((comm, ppid)) = parse_stat_comm_ppid(&String::from_utf8_lossy(&stat)) {
-                        procs.push((pid, ppid));
-                        comms.push((pid, comm));
-                    }
+                if let Some((comm, ppid)) = Self::proc_stat(pid) {
+                    children.entry(ppid).or_default().push((pid, comm));
                 }
             }
         }
-        let desc = descendants(self.root, &procs);
-        let tagged: Vec<(i32, String)> = desc
-            .into_iter()
-            .map(|pid| {
-                let comm = comms.iter().find(|(p, _)| *p == pid).map(|(_, s)| s.clone()).unwrap_or_default();
-                (pid, comm)
-            })
-            .collect();
-        *c = (now_ns.max(1), tagged);
-        c.1.clone()
+        descendants(self.root, children)
     }
 
     fn read_sched_attr(&self, tid: i32) -> Option<(u32, i32, u32)> {
@@ -1223,25 +1285,31 @@ impl KernelSched {
 }
 
 impl SchedOps for KernelSched {
-    fn threads(&self, now_ns: u64) -> Vec<ThreadSched> {
-        let mut out = Vec::new();
-        for (pid, proc_comm) in self.descendant_procs(now_ns) {
-            let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { continue };
-            for t in tasks.flatten() {
-                let Some(tid) = t.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
-                let Some((policy, nice, util_min)) = self.read_sched_attr(tid) else { continue };
-                let thread_comm = if needs_thread_comm(policy, nice, &proc_comm) {
-                    xh_core::fs::read_bytes(format!("/proc/{pid}/task/{tid}/comm"), 64)
-                        .ok()
-                        .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
-                        .unwrap_or_default()
-                } else {
-                    String::new()
+    fn visit_threads(&self, now_ns: u64, visit: &mut dyn FnMut(&ThreadSched) -> ControlFlow<()>) -> ControlFlow<()> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).visit(
+            now_ns,
+            |pid, comm| current_display_child(self.root, pid, comm, Self::proc_stat),
+            || self.descendant_procs(),
+            |pid, proc_comm| {
+                let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+                    return ControlFlow::Continue(());
                 };
-                out.push(ThreadSched { tid, policy, nice, util_min, proc_comm: proc_comm.clone(), thread_comm });
-            }
-        }
-        out
+                let mut t = ThreadSched { proc_comm: proc_comm.to_owned(), ..Default::default() };
+                for task in tasks.flatten() {
+                    let Some(tid) = task.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
+                    let Some((policy, nice, util_min)) = self.read_sched_attr(tid) else { continue };
+                    (t.tid, t.policy, t.nice, t.util_min) = (tid, policy, nice, util_min);
+                    t.thread_comm.clear();
+                    if needs_thread_comm(policy, nice, proc_comm) {
+                        if let Ok(name) = xh_core::fs::read_bytes(format!("/proc/{pid}/task/{tid}/comm"), 64) {
+                            t.thread_comm.push_str(String::from_utf8_lossy(&name).trim());
+                        }
+                    }
+                    visit(&t)?;
+                }
+                ControlFlow::Continue(())
+            },
+        )
     }
 
     fn read(&self, tid: i32) -> Option<ThreadSched> {
@@ -1299,7 +1367,7 @@ impl UiClamp {
         }
         // SAFETY: getpid has no preconditions.
         let root = unsafe { libc::getpid() };
-        Some(Self::with_ops(Box::new(KernelSched { root, cache: Mutex::new((0, Vec::new())) })))
+        Some(Self::with_ops(Box::new(KernelSched { root, cache: Mutex::default() })))
     }
 
     fn with_ops(ops: Box<dyn SchedOps>) -> UiClamp {
@@ -1340,13 +1408,15 @@ impl UiClamp {
         if first {
             st.bursts += 1;
         }
+        let report = first && (st.last_log_ns == 0 || now_ns.saturating_sub(st.last_log_ns) >= UI_LOG_NS);
+        let mut first_display_us = None;
         let mut scan = UiScan::default();
-        for t in self.ops.threads(now_ns) {
+        let result = self.ops.visit_threads(now_ns, &mut |t| {
             if t.policy != SCHED_OTHER {
-                continue;
+                return ControlFlow::Continue(());
             }
             let original = match st.applied.get(&t.tid) {
-                Some(&(_, written)) if written != t.util_min => continue, // another owner changed it
+                Some(&(_, written)) if written != t.util_min => return ControlFlow::Continue(()), // another owner changed it
                 Some(&(original, _)) => original,
                 None => t.util_min,
             };
@@ -1355,13 +1425,13 @@ impl UiClamp {
             let hint = ui_uclamp_for_thread(t.policy, t.nice, &t.proc_comm, &t.thread_comm);
             let want = original.max(hint.unwrap_or(0));
             if t.util_min == want {
-                continue;
+                return ControlFlow::Continue(());
             }
             match self.ops.set_uclamp_min(t.tid, want) {
                 Ok(()) => {
                     if want == original {
                         st.applied.remove(&t.tid);
-                        continue;
+                        return ControlFlow::Continue(());
                     }
                     st.applied.insert(t.tid, (original, want));
                     if want == UI_UCLAMP {
@@ -1372,6 +1442,9 @@ impl UiClamp {
                     // Readback: the value took and the policy did not move (never realtime).
                     if self.ops.read(t.tid).is_some_and(|r| r.util_min == want && r.policy == t.policy) {
                         scan.readback_ok += 1;
+                        if report && first_display_us.is_none() && want == UI_UCLAMP && display_process(&t.proc_comm) {
+                            first_display_us = Some(xh_core::time::monotonic_ns().saturating_sub(now_ns) / 1000);
+                        }
                     }
                 }
                 Err(libc::EPERM) => {
@@ -1380,16 +1453,22 @@ impl UiClamp {
                     logi!(
                         "ikernel: ui uclamp: refused (EPERM: no CAP_SYS_NICE in xnuhost either): off for this session"
                     );
-                    self.restore(&mut st);
-                    return Some(scan);
+                    return ControlFlow::Break(());
                 }
                 Err(_) => scan.failed += 1, // ESRCH: the thread ended between the list and here
             }
+            ControlFlow::Continue(())
+        });
+        if result.is_break() {
+            self.restore(&mut st);
+            return Some(scan);
         }
-        if first && (st.last_log_ns == 0 || now_ns.saturating_sub(st.last_log_ns) >= UI_LOG_NS) {
+        if report {
             st.last_log_ns = now_ns;
+            let scan_us = xh_core::time::monotonic_ns().saturating_sub(now_ns) / 1000;
+            let display = first_display_us.map_or_else(|| "none".to_owned(), |us| us.to_string());
             logi!(
-                "ikernel: ui uclamp: burst {}: uclamp.min {} on {} thread(s), {} on {} (readback {}/{}, {} gone; SCHED_OTHER only, from xnuhost; restore at idle)",
+                "ikernel: ui uclamp: burst {}: uclamp.min {} on {} thread(s), {} on {} (readback {}/{}, {} gone; SCHED_OTHER only, from xnuhost; restore at idle) first-display-us={} scan-us={}",
                 st.bursts,
                 UI_UCLAMP,
                 scan.ui,
@@ -1397,7 +1476,9 @@ impl UiClamp {
                 scan.app,
                 scan.readback_ok,
                 scan.ui + scan.app,
-                scan.failed
+                scan.failed,
+                display,
+                scan_us
             );
         }
         Some(scan)
@@ -1744,8 +1825,13 @@ mod tests {
     }
 
     impl SchedOps for MockSched {
-        fn threads(&self, _now_ns: u64) -> Vec<ThreadSched> {
-            self.threads.lock().unwrap().clone()
+        fn visit_threads(
+            &self,
+            _now_ns: u64,
+            visit: &mut dyn FnMut(&ThreadSched) -> ControlFlow<()>,
+        ) -> ControlFlow<()> {
+            let snapshot = self.threads.lock().unwrap().clone();
+            snapshot.iter().try_for_each(visit)
         }
 
         fn read(&self, tid: i32) -> Option<ThreadSched> {
@@ -1948,6 +2034,147 @@ mod tests {
     }
 
     #[test]
+    fn cold_wake_boosts_live_display_threads_before_discovering_the_rest_of_the_tree() {
+        struct WakeWalk(MockSched);
+        impl SchedOps for WakeWalk {
+            fn visit_threads(
+                &self,
+                now_ns: u64,
+                visit: &mut dyn FnMut(&ThreadSched) -> ControlFlow<()>,
+            ) -> ControlFlow<()> {
+                let mut cache = ProcCache {
+                    at_ns: 1,
+                    procs: vec![
+                        (101, "backboardd".into()),
+                        (102, "SpringBoard".into()),
+                        (103, "ikernel-gpuhost".into()),
+                        (104, "app".into()),
+                    ],
+                };
+                let stat = |pid| match pid {
+                    101 => Some(("backboardd".to_owned(), 20)),
+                    20 => Some(("ikernel".to_owned(), 10)),
+                    102 => Some(("SpringBoard".to_owned(), 1)), // PID outside our tree
+                    103 => Some(("unrelated".to_owned(), 10)),  // name changed
+                    104 => panic!("ordinary apps must wait for the refresh"),
+                    _ => None,
+                };
+                cache.visit(
+                    now_ns,
+                    |pid, comm| current_display_child(10, pid, comm, stat),
+                    || {
+                        assert_eq!(*self.0.sets.lock().unwrap(), [(101, UI_UCLAMP)]);
+                        // A new SpringBoard instance appears after the lock.
+                        vec![(104, "app".into()), (105, "SpringBoard".into()), (101, "backboardd".into())]
+                    },
+                    |pid, _| visit(&self.read(pid).unwrap()),
+                )
+            }
+
+            fn read(&self, tid: i32) -> Option<ThreadSched> {
+                self.0.read(tid)
+            }
+
+            fn set_uclamp_min(&self, tid: i32, util_min: u32) -> Result<(), i32> {
+                self.0.set_uclamp_min(tid, util_min)
+            }
+        }
+        let sets = ClampWrites::default();
+        let threads = Arc::new(Mutex::new(vec![
+            tn(101, SCHED_OTHER, -8, 64, "backboardd", "backboardd"),
+            tn(102, SCHED_OTHER, -8, 0, "SpringBoard", "SpringBoard"),
+            tn(103, SCHED_OTHER, -8, 0, "unrelated", "worker"),
+            tn(104, SCHED_OTHER, -4, 0, "app", "app"),
+            tn(105, SCHED_OTHER, -8, 0, "SpringBoard", "SpringBoard"),
+        ]));
+        let ui = UiClamp::with_ops(Box::new(WakeWalk(MockSched {
+            threads: threads.clone(),
+            sets: sets.clone(),
+            refuse: None,
+        })));
+        let boost = KgslBoost::with_sysfs(
+            8,
+            0,
+            1200,
+            Box::new(MockSysfs { writes: Default::default(), wakes: Default::default() }),
+            false,
+            Some(ui),
+        );
+        let k = &boost.inner;
+        k.display_power_at(8_219_940_000_000, PowerMode::Aod);
+        k.power_key_at(8_685_407_000_000, false);
+        k.display_power_at(8_685_734_000_000, PowerMode::On);
+        assert_eq!(*sets.lock().unwrap(), [(101, UI_UCLAMP), (105, UI_UCLAMP), (104, APP_UCLAMP)]);
+        k.display_power_at(8_687_800_000_000, PowerMode::Off);
+        assert_eq!(threads.lock().unwrap().iter().map(|t| t.util_min).collect::<Vec<_>>(), [64, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn display_walk_covers_each_process_once_and_stops_on_refusal() {
+        let mut cache = ProcCache::default();
+        let list = || {
+            vec![
+                (7, "app".into()),
+                (6, "MercuryPosterEx".into()),
+                (9, "ikernel-gpuhost".into()),
+                (5, "WindowServer".into()),
+            ]
+        };
+        for now in [1, PROC_CACHE_NS, PROC_CACHE_NS + 1] {
+            let mut seen = Vec::new();
+            let walk = cache.visit(
+                now,
+                |pid, _| {
+                    assert_ne!(pid, 7);
+                    true
+                },
+                || {
+                    assert_ne!(now, PROC_CACHE_NS, "a warm cache avoids discovery");
+                    list()
+                },
+                |pid, _| {
+                    seen.push(pid);
+                    ControlFlow::Continue(())
+                },
+            );
+            assert!(walk.is_continue());
+            assert_eq!(seen, [9, 5, 6, 7]);
+        }
+        let walk = cache.visit(
+            20 * PROC_CACHE_NS,
+            |_, _| true,
+            || panic!("stop on EPERM"),
+            |pid, _| {
+                assert_eq!(pid, 9);
+                ControlFlow::Break(())
+            },
+        );
+        assert!(walk.is_break());
+        assert!(!current_display_child(10, 9, "WindowServer", |_| Some(("WindowServer".into(), 9))));
+    }
+
+    #[test]
+    fn a_restarted_poster_invalidates_a_warm_display_cache_without_visiting_the_reused_pid() {
+        let mut cache =
+            ProcCache { at_ns: 1_000_000_000, procs: vec![(5, "backboardd".into()), (7, "MercuryPosterEx".into())] };
+        let mut seen = Vec::new();
+        let walk = cache.visit(
+            1_200_000_000,
+            |pid, _| pid != 7,
+            || vec![(5, "backboardd".into()), (8, "MercuryPosterEx".into())],
+            |pid, _| {
+                seen.push(pid);
+                ControlFlow::Continue(())
+            },
+        );
+        assert!(walk.is_continue());
+        assert_eq!(seen, [5, 8]);
+        assert_eq!(cache.procs[1].0, 8);
+        assert_eq!(ui_uclamp_for_thread(SCHED_OTHER, 4, "MercuryPosterEx", "poster"), Some(APP_UCLAMP));
+        assert_eq!(ui_uclamp_for_thread(SCHED_OTHER, 8, "MercuryPosterEx", "poster"), None);
+    }
+
+    #[test]
     fn floor_changes_do_not_wait_for_the_thread_walk_or_unclamp() {
         struct OrderedSysfs(MockThreads);
         impl Sysfs for OrderedSysfs {
@@ -2053,8 +2280,13 @@ mod tests {
         assert_eq!(parse_stat_ppid("77 (a (weird) name) R 5 77"), Some(5));
         assert_eq!(parse_stat_ppid("garbage"), None);
         // xnuhost 10 -> ikernel 11 -> backboardd 12, SpringBoard 13 -> app 14; gpuhost 15; One UI's 20 under 1.
-        let procs = [(10, 1), (11, 10), (12, 11), (13, 11), (14, 13), (15, 10), (20, 1), (1, 0)];
-        let mut d = descendants(10, &procs);
+        // Include a duplicate and a cycle from a racing process snapshot.
+        let procs = [(10, 1), (11, 10), (12, 11), (13, 11), (14, 13), (15, 10), (20, 1), (1, 0), (14, 11), (10, 14)];
+        let mut children = HashMap::<i32, Vec<(i32, String)>>::new();
+        for (pid, ppid) in procs {
+            children.entry(ppid).or_default().push((pid, String::new()));
+        }
+        let mut d: Vec<_> = descendants(10, children).into_iter().map(|(pid, _)| pid).collect();
         d.sort_unstable();
         assert_eq!(d, vec![11, 12, 13, 14, 15]);
         assert_eq!(parse_busy_pct("37 %\n"), Some(37));

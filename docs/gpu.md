@@ -2855,6 +2855,32 @@ not isolate the performance effect of either change.
 
 ### Native AOD input and wake latency
 
+The [Galaxy S23 Ultra report](https://github.com/akshaynexus/OneiOS/issues/470)
+(SM-S918U1, iKernel 24C69, runtime 0.1.110) recorded 55–61 ms from power key
+down to the UI boost summary for 226–239 threads. At 8685.407 the key woke
+the phone from AOD. KGSL went from Warm to Full at 8685.408, the thread scan
+finished at 8685.468 and the panel reported 120 Hz at 8685.734. The next
+full scanout window had 20 frames in 1.02 s with zero drops or release
+waits. MercuryPosterEx used 517.5 ms of GPU time over 15 completions.
+The old log measures scan completion. It cannot establish when the first
+display thread received its boost or attribute all lost frames to the scan.
+
+The native worker previously collected every descendant thread before
+applying the first CPU clamp. It now verifies the identity and ancestry of
+cached display processes, applies the existing tiers as threads are found
+and discovers the remaining tasks once. Posters retain their lower tier.
+The rate-limited `ui uclamp: burst` line reports `first-display-us` to
+the first verified display-tier write (`none` when absent) and `scan-us`
+for the entire scan. The thermal limits, hold durations and idle restoration
+from 0.1.111 still apply.
+
+Host-tested and Android arm64 linted only, not booted. Stage the matching
+runtime including `bin/xnuhost`. Lock, wait in AOD and wake with the side
+key under comparable thermal conditions. Check the two scan timings,
+`input: power key`, `panel power`, `gpu-host: the scanout:`, `SwapBegin`
+timeouts, GPU delivery and `thermal:`. Confirm the GPU hold releases at
+idle and One UI returns normally.
+
 Boot 38 had 27 GPU hold releases during 127 seconds with just two clock
 updates. Raw touch and pen contacts still reach iOS during AOD, but do not
 start CPU or GPU holds there. The side key, double tap, accepted wake and

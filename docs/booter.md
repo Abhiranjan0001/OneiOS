@@ -2908,6 +2908,12 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   fast flip preserves the steady stream's busy thresholds. Input still boosts immediately.
   Isolated AOD ticks leave idle clocks alone. Critical case or battery heat releases
   the interactive CPU and GPU minima together. See [power controls and validation](port-handoff/ikernel-power.md).
+  Following [the S23 Ultra wake report](https://github.com/akshaynexus/OneiOS/issues/470),
+  the worker applies each eligible thread's minimum as it finds it. It verifies cached
+  display and poster process names and parent chains back to xnuhost before using them,
+  including after a long AOD interval. A stale entry forces discovery. The worker
+  indexes children by parent and skips processes already visited. See the
+  [scan timings and phone checks](gpu.md#native-aod-input-and-wake-latency).
 - Native network (`net_uplink.rs`): Wi-Fi association and DHCP use separate deadlines. If the
   initial address request fails, the radio worker retries after 500 ms with exponential backoff
   up to 15 seconds. Link loss or power-off cancels the deadline. No second supplicant join is
