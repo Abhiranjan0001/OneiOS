@@ -3608,7 +3608,13 @@ Check XR10 translucency after surface reuse.
 The ADPF worker creates both sessions with three quarters of the panel period and caps each roster at
 31 threads. Only the guest report can grow to reflect measured CPU time on an active app main thread.
 The compositor and SpringBoard are excluded from this measurement. The worker rotates through candidates
-and keeps one schedstat descriptor open. Placement intersects CPU policies with the union of task masks.
+and keeps one schedstat descriptor open. The [GPU host](../runtime/ikernel-gpuhost/src/host/affinity.rs)
+intersects CPU policies with the union of live thread masks and the online CPUs
+([iDroid #4032](https://github.com/tiann/iDroid/commit/f8bb52b4)). The leader's
+`Cpus_allowed_list` is used only when no worker mask is readable. The existing
+500 ms discovery limit covers mask refresh on queue creation. A changed
+intersection invalidates previous placements. No per-present scan was added.
+The placement thresholds, ordinary scheduling policy and hint limits stay in force.
 Host-tested only. Compare frame hint session sizes, frame intervals, Maps delivery times and thermal
 lines during identical pans. The report alone does not establish a frame rate improvement.
 
