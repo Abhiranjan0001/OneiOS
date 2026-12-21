@@ -13,6 +13,7 @@ use crate::shm;
 
 mod awdl;
 mod car_touch;
+mod pointer;
 mod time_sync;
 
 // Optional CLI override for the built-in panel geometry (--panel WxH[@PPI]); 0 falls back to identity::get().
@@ -4711,6 +4712,8 @@ pub fn reset_after_fork() {
     }
     // SAFETY: as above. Held, perhaps, by the parent's panel link, and its services' queues are the parent's.
     unsafe { core::ptr::write(g_hid_lock.get(), Mutex::new(HidState::new())) };
+    // SAFETY: the same single-threaded fork child owns the panel reader's new state.
+    unsafe { hostlink::pointer::reset_after_fork() };
     crate::baseband::reset_after_fork();
     crate::codec::reset_after_fork();
 }
@@ -4824,6 +4827,7 @@ struct HidState {
     car: car_touch::ReaderState,
     stylus: StylusState,
     trackpad: TrackpadState,
+    buttons: pointer::Buttons,
     touches: TouchesNote,
     motion_sequence: u32,
     device_motion_floor: u64,
@@ -4844,6 +4848,7 @@ impl HidState {
             ringer_on: true,
             fingers: [FingerState { down: false, from_edge: false, source: 0, x: 0.0, y: 0.0 }; 5],
             car: car_touch::ReaderState::new(),
+            buttons: pointer::Buttons::new(),
             stylus: StylusState {
                 in_range: false,
                 touch: false,
@@ -6037,34 +6042,6 @@ fn motion_properties(node: c_int, rq: &Request) {
     ilog!(kMissing, "motion sensor %d (usage %#x): every %u us (runs at %u us)", m.sensor as c_int, m.usage, us, runs);
 }
 
-fn pointer_from_host(d: &mut HidService, dx: f64, dy: f64, button_mask: u32, time_ns: u64) {
-    #[repr(C, packed)]
-    struct PointerEntry {
-        h: HidEventHeader,
-        e: HidPointerEventData,
-    }
-    let q = PointerEntry {
-        h: HidEventHeader {
-            timestamp: mach_time_of(&mut d.input_time, time_ns),
-            sender: g_nodes()[d.node as usize].id,
-            options: 0, // relative
-            attribute_length: 0,
-            event_count: 1,
-        },
-        e: HidPointerEventData {
-            size: core::mem::size_of::<HidPointerEventData>() as u32,
-            type_: 17, // kIOHIDEventTypePointer
-            options: 0,
-            x: dx,
-            y: dy,
-            z: 0.0,
-            button_mask,
-            ..Default::default()
-        },
-    };
-    hid_enqueue(d, as_bytes(&q));
-}
-
 fn input_from_host(in_: &hostlink::Input) {
     if in_.kind == hostlink::input::kSensor && in_.a == hostlink::kAmbientLight as u32 {
         update_ambient_light(in_.x, in_.y, in_.z, in_.time_ns);
@@ -6087,8 +6064,16 @@ fn input_from_host(in_: &hostlink::Input) {
             }
         }
     }
-    if in_.kind == hostlink::input::kTouch || in_.kind == hostlink::input::kDisconnected {
-        if let Some(d_idx) = hid_service_for_idx(&st, kUsagePageDigitizer, kUsageTouchScreen) {
+    if in_.kind == hostlink::input::kPointer {
+        if let Some(idx) = hid_service_for_idx(&st, kUsagePageGenericDesktop, kUsagePointer) {
+            st.buttons.set(in_.source, in_.a);
+            pointer::send(&mut st, idx, (in_.x.into(), in_.y.into()), in_.b == 1, 0, in_.time_ns);
+        }
+        return;
+    }
+    if matches!(in_.kind, hostlink::input::kTouch | hostlink::input::kTrackpad | hostlink::input::kDisconnected) {
+        let screen = hid_service_for_idx(&st, kUsagePageDigitizer, kUsageTouchScreen);
+        if let Some(d_idx) = screen.filter(|_| in_.kind != hostlink::input::kTrackpad) {
             if in_.kind == hostlink::input::kDisconnected {
                 for i in 0..5u32 {
                     let f = st.fingers[i as usize];
@@ -6116,12 +6101,12 @@ fn input_from_host(in_: &hostlink::Input) {
             // Desktop pointer mode (no touchscreen digitizer): relative trackpad with tap-to-click,
             // tap-and-drag, two-finger right-click, and two-finger scroll.
             if in_.kind == hostlink::input::kDisconnected {
-                if (st.trackpad.down[0] || st.trackpad.down[1]) && st.trackpad.source == in_.source {
-                    if st.trackpad.dragging {
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, 0, in_.time_ns);
-                    }
-                    st.trackpad.down = [false; 2];
-                    st.trackpad.dragging = false;
+                let release = st.trackpad.source == in_.source && st.trackpad.dragging;
+                if st.trackpad.source == in_.source {
+                    st.trackpad = TrackpadState::default();
+                }
+                if st.buttons.set(in_.source, 0) || release {
+                    pointer::send(&mut st, p_idx, (0., 0.), false, 0, in_.time_ns);
                 }
                 return;
             }
@@ -6142,10 +6127,13 @@ fn input_from_host(in_: &hostlink::Input) {
             if in_.b == 0 {
                 // finger down
                 if !st.trackpad.down[0] && !st.trackpad.down[1] {
-                    let now =
-                        if in_.time_ns != 0 { in_.time_ns } else { mach_time_of(&mut st.hid[p_idx].input_time, 0) };
+                    let now = if in_.time_ns != 0 { in_.time_ns } else { now_ns() };
                     let last_tap = st.trackpad.last_tap_ns;
-                    let drag = fi == 0 && last_tap != 0 && now > last_tap && now - last_tap < 300_000_000;
+                    let drag = fi == 0
+                        && st.trackpad.source == in_.source
+                        && last_tap != 0
+                        && now > last_tap
+                        && now - last_tap < 300_000_000;
                     st.trackpad.source = in_.source;
                     st.trackpad.moved = false;
                     st.trackpad.two_finger = false;
@@ -6153,14 +6141,14 @@ fn input_from_host(in_: &hostlink::Input) {
                     st.trackpad.start_x = cx;
                     st.trackpad.start_y = cy;
                     if drag {
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, 1, in_.time_ns);
+                        pointer::send(&mut st, p_idx, (0., 0.), false, 0, in_.time_ns);
                     }
                 } else if st.trackpad.source != in_.source {
                     return;
                 } else {
                     if st.trackpad.dragging {
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, 0, in_.time_ns);
                         st.trackpad.dragging = false;
+                        pointer::send(&mut st, p_idx, (0., 0.), false, 0, in_.time_ns);
                     }
                     st.trackpad.two_finger = true;
                 }
@@ -6191,8 +6179,7 @@ fn input_from_host(in_: &hostlink::Input) {
                         wheel_from_host(&mut st.hid[p_idx], (dy * 0.12) as f32);
                     }
                 } else if fi == 0 && (dx != 0.0 || dy != 0.0) {
-                    let btn = u32::from(st.trackpad.dragging);
-                    pointer_from_host(&mut st.hid[p_idx], dx * 0.85, dy * 0.85, btn, in_.time_ns);
+                    pointer::send(&mut st, p_idx, (dx * 0.85, dy * 0.85), false, 0, in_.time_ns);
                 }
             } else {
                 // finger up / cancel
@@ -6200,19 +6187,19 @@ fn input_from_host(in_: &hostlink::Input) {
                 if !st.trackpad.down[0] && !st.trackpad.down[1] {
                     let tap = in_.b == 2 && !st.trackpad.moved;
                     if st.trackpad.dragging {
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, 0, in_.time_ns);
                         st.trackpad.dragging = false;
+                        pointer::send(&mut st, p_idx, (0., 0.), false, 0, in_.time_ns);
                         st.trackpad.last_tap_ns = 0;
                     } else if tap {
                         let btn = if st.trackpad.two_finger { 2 } else { 1 };
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, btn, in_.time_ns);
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, 0, in_.time_ns);
+                        pointer::send(&mut st, p_idx, (0., 0.), false, btn, in_.time_ns);
+                        pointer::send(&mut st, p_idx, (0., 0.), false, 0, in_.time_ns);
                         st.trackpad.last_tap_ns = if st.trackpad.two_finger {
                             0
                         } else if in_.time_ns != 0 {
                             in_.time_ns
                         } else {
-                            mach_time_of(&mut st.hid[p_idx].input_time, 0)
+                            now_ns()
                         };
                     } else {
                         st.trackpad.last_tap_ns = 0;
