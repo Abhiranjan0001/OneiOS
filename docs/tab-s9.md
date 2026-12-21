@@ -238,8 +238,13 @@ requires a matching add-on. The Reims compositor still handles display
 scanout, and other apps use the existing Metal path. Set the switch back to
 `0` and start a new session to restore Calculator's usual GPU path.
 
-The Android-side two-buffer readback passed on SM-X710. A Calculator frame
-through the new guest path still needs on-device verification.
+The Android-side two-buffer readback passed on SM-X710. On 2026-12-21 the
+SM-X710 ran runtime 0.99.26 with iPadOS 27.3 (24C69): Calculator opened its
+native Metal device, imported and mapped a writable IOSurface, retired the
+64x64 GPU blit through KGSL and passed the CPU readback, then kept running;
+the session returned to One UI in place. Calculator's own interface is still
+composited by backboardd over Reims, so this proves the guest-to-KGSL path,
+not frame pacing.
 
 The 0.99.24 runtime carries separate add-ons for iPadOS 27.0.1 (24A446)
 and iPadOS 27.3 (24C69). The 24C69 add-on builds the Metal client without
@@ -275,8 +280,10 @@ and for KGSL retirement before publishing writes. Single surfaces and older
 Reims hosts use the individual lock path.
 
 Runtime 0.99.28 serves each NativeAdreno connection in its own worker
-process with its own KGSL session, up to 16 at once. In the 0.99.25 session
-Calculator opened two connections 2 ms apart; the earlier listener served
-connections one at a time, so the second waited until the first closed.
+process with its own KGSL session, up to 16 at once. The earlier listener
+served connections one at a time, so a client that kept a connection open
+stalled any other client's OPEN for up to the guest's 3 s timeout. In the
+0.99.25 and 0.99.26 sessions Calculator's two opens completed 2-3 ms apart,
+so the first connection had already closed and no stall was seen there.
 A refused client logs `native-adreno refused a client: 16 workers are active`.
-This is host-built only until a tablet session shows both connections served.
+This is host-built only until a tablet session runs it.
