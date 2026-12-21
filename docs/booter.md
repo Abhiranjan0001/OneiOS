@@ -2935,6 +2935,8 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   sent. Normal lease renewal and rebinding use the acknowledged T1 and T2 deadlines.
   [Temporary AP selection](port-handoff/boot41-bssid.md) lasts only through association.
   A protected network with a fresh, strong 5 GHz candidate can use it for an automatic join.
+  If iOS supplies a WPA2 key without naming an AP, a stronger SAE-only radio
+  no longer masks a fresh compatible WPA2 radio on the same network.
   The worker releases the selection before DHCP so roaming remains possible.
   On eligible links [idle AWDL discovery](port-handoff/boot42-awdl.md) reduces
   off-channel visits during a station transfer. Peer activity restores full discovery.

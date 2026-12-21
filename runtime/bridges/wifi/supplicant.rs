@@ -114,6 +114,13 @@ pub struct Security {
     pub pmf_required: bool,
 }
 
+impl Security {
+    /// A WPA2 PMK cannot authenticate to this AP. SAE needs the password itself.
+    pub fn sae_only(&self) -> bool {
+        self.sae && !self.psk && !self.psk_sha256
+    }
+}
+
 fn suites(p: &[u8], wpa1: bool, out: &mut Security, akm: bool) {
     const RSN_OUI: [u8; 3] = [0x00, 0x0f, 0xac];
     const WPA_OUI: [u8; 3] = [0x00, 0x50, 0xf2];
@@ -237,7 +244,7 @@ pub fn plan_join(join: &OwJoin, seen: Option<&Security>) -> Result<Plan, i32> {
     plan.proto = PROTO_RSN;
     plan.pairwise = PC_CCMP | PC_GCMP_128 | PC_GCMP_256;
     plan.group = GC_CCMP | GC_GCMP_128 | GC_GCMP_256;
-    let sae_only = seen.is_some_and(|s| s.sae && !s.psk && !s.psk_sha256);
+    let sae_only = seen.is_some_and(Security::sae_only);
     if join.key_raw != 0 {
         if join.key_length != 32 || sae_only || join.security == OW_SECURITY_SAE {
             return Err(-libc::EINVAL); // WPA3 needs the password itself

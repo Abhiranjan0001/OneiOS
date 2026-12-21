@@ -2739,13 +2739,29 @@ impl ScanCache {
             // a driver without SEEN_MS_AGO was first observed at dump time.
             return (strongest, fresh(reference));
         }
+        let security = security_parse(&reference.ies);
+        if req.key_kind == KEY_PMK && security.sae_only() {
+            // An ESS can offer only SAE at 6 GHz and PSK on the other
+            // bands. A wildcard PMK join is already a request for PSK.
+            // Plan it against a matching AP, without pinning or retrying
+            // with a different authentication method after a rejection.
+            let compatible = same
+                .filter(|b| {
+                    if !fresh(b) || b.capability & 0x10 == 0 || b.freq_mhz >= 5925 {
+                        return false;
+                    }
+                    let s = security_parse(&b.ies);
+                    s.rsn && (s.psk || s.psk_sha256) && (s.ccmp || s.gcmp) && !s.eap && !s.owe && !s.wpa && !s.tkip
+                })
+                .max_by_key(|b| b.rssi_dbm);
+            return (compatible.or(strongest), false);
+        }
         // If iOS specified only the SSID, prefer a strong 5 GHz radio on
         // the same protected network. Leave weak, open, hidden, 6 GHz and
         // ambiguous security cases to the supplicant's normal scoring.
         if req.key_kind == KEY_NONE || same.clone().any(|b| b.freq_mhz >= 5925 && fresh(b)) {
             return (strongest, false);
         }
-        let security = security_parse(&reference.ies);
         if !security.rsn || !(security.psk || security.psk_sha256 || security.sae) || security.eap || security.owe {
             return (strongest, false);
         }
@@ -4390,6 +4406,59 @@ mod tests {
         assert!(cache.association(&req, now).1);
         cache.list[1].ssid = "Other".into();
         assert!(!cache.association(&req, now).1);
+    }
+
+    #[test]
+    fn wildcard_pmk_uses_a_fresh_compatible_radio_when_the_strongest_is_sae_only() {
+        use onebridges::wifi::supplicant::{plan_join, KM_SAE, KM_WPA_PSK, KM_WPA_PSK_SHA256, PROTO_RSN};
+
+        let now = Instant::now();
+        let mut cache = dual_band(now);
+        let mut sae = cache.list[0].clone();
+        sae.bssid = [8; 6];
+        sae.freq_mhz = 6015;
+        sae.rssi_dbm = -10;
+        sae.ies[19] = 8; // SAE only, PMF required
+        sae.ies[20] = 0xc0;
+        cache.list.push(sae.clone());
+        let request = jreq(b"Home", KEY_PMK, &[7; 32], true);
+        let plan = |cache: &ScanCache, req: &JoinRequest| {
+            let (entry, selected) = cache.association(req, now);
+            let security = entry.map(|b| security_parse(&b.ies));
+            let mut join = req.to_ow_join().unwrap();
+            let plan = plan_join(&join, security.as_ref());
+            join.wipe();
+            (selected, plan)
+        };
+
+        for wildcard in [[0; 6], [0xff; 6]] {
+            let mut req = request.clone();
+            req.bssid = wildcard;
+            let (selected, result) = plan(&cache, &req);
+            assert!(!selected, "leave band selection to the supplicant");
+            let result = result.expect("valid WPA2 key and matching WPA2 AP");
+            assert_eq!((result.key_mgmt, result.proto), (KM_WPA_PSK | KM_WPA_PSK_SHA256, PROTO_RSN));
+            assert!(result.psk_raw && !result.psk_passphrase && !result.sae_password);
+        }
+
+        // A passphrase can use the SAE radio directly. A specific BSSID
+        // must never migrate to a different radio to make a key fit.
+        let pass = jreq(b"Home", KEY_PASSPHRASE, b"test-only", true);
+        let result = plan(&cache, &pass).1.unwrap();
+        assert_eq!(result.key_mgmt, KM_SAE);
+        assert!(result.require_pmf && result.sae_password);
+        let mut explicit = request.clone();
+        explicit.bssid = sae.bssid;
+        assert_eq!(plan(&cache, &explicit), (true, Err(-libc::EINVAL)));
+        cache.list[0].age_ms = 9000;
+        cache.list[1].ssid = "Other".into();
+        cache.list[2].capability = 1; // open
+        assert_eq!(plan(&cache, &request).1, Err(-libc::EINVAL));
+        cache.list[2].capability = 0x11;
+        cache.list[2].ies[19] = 1; // enterprise
+        assert_eq!(plan(&cache, &request).1, Err(-libc::EINVAL));
+        cache.list = vec![sae];
+        assert_eq!(plan(&cache, &request).1, Err(-libc::EINVAL));
     }
 
     #[test]

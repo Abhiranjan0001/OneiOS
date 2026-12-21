@@ -288,6 +288,17 @@ check that `wifi: supplicant: completed: joined` is followed promptly by
 `wifi control: join done: associated`, then check for an acknowledged lease,
 working DNS and traffic. Also test a rejected password and a correct retry.
 
+The native host also matches the credential type when iOS asks for a
+network by name. In a synthetic scan the strongest access point was
+SAE-only at 6 GHz. The guest supplied a WPA2 key usable on a second
+radio with the same name. The old join plan rejected it locally with
+`EINVAL` before the supplicant could try the compatible radio. The worker
+now looks for a fresh protected RSN entry advertising PSK and CCMP or
+GCMP, excluding WPA1, TKIP, enterprise and OWE entries. Android still
+chooses the AP. It receives the original key once. An explicit AP request,
+a password for SAE, or an SAE-only network keeps its existing policy.
+This case has host test coverage only.
+
 **Switches (2026-11-23, docs/switches.md):** `wifi-ring-wait=0` (a frame for iOS on a full ring is dropped at once),
 `wifi-send-wait=0` (EAGAIN fails the frame), `wifi-buffers=0` (the kernel's socket buffers), `wifi-joined-scan=low|plain`
 (no cached answer; plain: no scan flags) and the kernel's `oneios-wifi-rssi=0` (no RSSI_CHANGED) each turn one change of
