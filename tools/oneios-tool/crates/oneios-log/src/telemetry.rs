@@ -257,7 +257,7 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
                     });
                     if let Some(level) = level {
                         if !level.contains(' ')
-                            && peak_level.as_deref().map_or(true, |cur| thermal_rank(level) > thermal_rank(cur))
+                            && peak_level.as_deref().is_none_or(|cur| thermal_rank(level) > thermal_rank(cur))
                         {
                             peak_level = Some(level.to_string());
                         }

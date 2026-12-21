@@ -432,10 +432,9 @@ fn gpu_host_end(t: &str) -> Option<&str> {
 fn parse_fault(t: &str) -> Option<(&'static str, Option<i32>)> {
     let (kind, rest) = if let Some(r) = t.strip_prefix("fault inside a host call: signal, address 0x") {
         ("fault inside a host call", r)
-    } else if let Some(r) = t.strip_prefix("fault on a host thread: signal, address 0x") {
-        ("fault on a host thread", r)
     } else {
-        return None;
+        let r = t.strip_prefix("fault on a host thread: signal, address 0x")?;
+        ("fault on a host thread", r)
     };
     if rest.len() < 16 || !rest.as_bytes()[..16].iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;

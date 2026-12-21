@@ -982,7 +982,7 @@ fn zone_of(text: &str) -> String {
         }
     }
     match (open, close) {
-        (Some(i), Some(j)) if j > i => text[i + 1..j].split(',').last().unwrap_or_default().trim().to_owned(),
+        (Some(i), Some(j)) if j > i => text[i + 1..j].split(',').next_back().unwrap_or_default().trim().to_owned(),
         _ => String::new(),
     }
 }
