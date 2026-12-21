@@ -290,6 +290,8 @@ The GPL-3.0-or-later [iDroid submodule](https://github.com/tiann/iDroid/tree/409
 at `external/ikernel-oneios` and [IDROID_COMMIT](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs)
 both pin `409148180bd899feae6a7394d98bbe96addc552f`. Update the gitlink and constant together.
 These supply the C++ reference, iOS guest sources and tests, and optional Go firmware tool.
+The [first 117 commits](port-handoff/idroid-2ec513e1.md) since `60710777`
+are mapped to native ports, earlier equivalents or integration limits.
 The [25 commits after the AirPlay sender](port-handoff/idroid-40914818.md)
 include changes to the native scheduler, IOKit, motion and GPU helpers.
 The runtime uses the Rust port in `bin/ikernel`. The C++ reference binary
