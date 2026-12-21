@@ -901,6 +901,7 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
         return Err(Error::Usage);
     }
     let root = Path::new(&root);
+    crate::data::clear_set_aside(root);
     // macOS has its own offline launchd pruning (prune_mac_launchd) and no iOS guest daemons,
     // so `fwprep job` refreshes macOS launchd pruning and shared-cache patches for older roots.
     if is_mac(root) {
@@ -2345,7 +2346,10 @@ mod tests {
         write_plist(&sb_path, &dict([("SBDontLockEver", b(true)), (crate::data::ISLAND_FILL_KEY, b(true))])).unwrap();
 
         // Omitting -island-fill leaves the key untouched and seeds managed global prefs.
+        let retired = root.join("private/var/mobile/dirs_cleaner");
+        fs::create_dir_all(retired.join("old/tmp")).unwrap();
         job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(fs::read_dir(retired).unwrap().count(), 0);
         let doc = unmarshal(&fs::read(&sb_path).unwrap()).unwrap().into_dictionary().unwrap();
         assert_eq!(doc.get("SBDontLockEver"), Some(&b(true)));
         assert_eq!(doc.get(crate::data::ISLAND_FILL_KEY), Some(&b(true)));

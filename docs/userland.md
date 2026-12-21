@@ -56,6 +56,9 @@ everything around it so that launchd, backboardd and SpringBoard come up under O
 Galaxy S24 Ultra: which daemons run, the preferences of the first boot, the iPhone identity and display the
 booter must present, where our own programs and the Metal plugin go, and how they are trusted.
 
+Stopped-root preparation reclaims the [previous boot's retired directories](port-handoff/fwprep.md#retired-boot-directories)
+that launchd moved aside. The current temporary directories remain in service.
+
 ## Screen recording
 
 A stopped V54 refresh repairs missing stock `replayd`, `airplayd` and

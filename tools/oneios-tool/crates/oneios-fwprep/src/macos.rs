@@ -1509,7 +1509,9 @@ pub fn prepare_macos_data(root: &Path) -> Result<()> {
     // 6. Prune unavailable hardware/cloud Apple daemons and user LaunchAgents offline,
     // install the desktop backdrop agent atomically, and seal System backing files.
     apply_mac_launchd_pruning(root)?;
-    seal_mac_system_files(root)
+    seal_mac_system_files(root)?;
+    crate::data::clear_set_aside(root);
+    Ok(())
 }
 
 /// Upgrade an existing macOS root prepared by an older fwprep in place (restoring Data
@@ -1831,7 +1833,10 @@ mod tests {
         )]);
         write_plist(root.join("System/Library/xpc/launchd.plist"), &launchd_cache).unwrap();
 
+        let retired = root.join("private/var/dirs_cleaner");
+        fs::create_dir_all(retired.join("run/locks")).unwrap();
         prepare_macos_data(root).unwrap();
+        assert_eq!(fs::read_dir(retired).unwrap().count(), 0);
 
         // User darwin provisioned.
         let passwd = String::from_utf8(read_file(root.join("private/etc/passwd")).unwrap()).unwrap();

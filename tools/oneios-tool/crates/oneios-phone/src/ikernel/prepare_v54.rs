@@ -398,6 +398,10 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                 }
                 if !check {
                     storage::prepare(&root)?;
+                    // A reported or uncertain live session keeps its old trees.
+                    if matches!(repair::live(stage), Ok(false)) {
+                        oneios_fwprep::data::clear_set_aside(&root);
+                    }
                 }
             }
             println!("iKernel root ready");

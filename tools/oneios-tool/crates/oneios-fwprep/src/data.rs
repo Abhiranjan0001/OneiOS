@@ -32,6 +32,41 @@ fn is_malformed_managed_global_prefs(err: &Error) -> bool {
     matches!(err, Error::Msg(m) if m.starts_with(MALFORMED_MANAGED_GLOBAL_PREFS_PREFIX))
 }
 
+/// On a stopped root, remove only the previous boot's trees that launchd's
+/// dirs_cleaner already moved out of service. Never follow a guest link as a
+/// host path. A missing directory or failed deletion must not block boot.
+pub fn clear_set_aside(root: &Path) {
+    if !root.symlink_metadata().is_ok_and(|m| m.is_dir()) || !root.canonicalize().is_ok_and(|p| p.parent().is_some()) {
+        return;
+    }
+    for relative in ["private/var/dirs_cleaner", "private/var/mobile/dirs_cleaner"] {
+        let mut dir = root.to_path_buf();
+        if !relative.split('/').all(|component| {
+            dir.push(component);
+            dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+        }) {
+            continue;
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                eprintln!("fwprep: cannot read {relative}: {e}");
+                continue;
+            }
+        };
+        for item in entries {
+            match item {
+                Ok(entry) => {
+                    if let Err(e) = remove_all(entry.path()) {
+                        eprintln!("fwprep: cannot empty {relative}: {e}");
+                    }
+                }
+                Err(e) => eprintln!("fwprep: cannot enumerate {relative}: {e}"),
+            }
+        }
+    }
+}
+
 /// Prepare the restore-time Data tree, preserving files that the guest has created.
 pub fn prepare_data(root: &Path, ikernel: &str, lockscreen: bool) -> Result<()> {
     prepare_data_with_island_fill(root, ikernel, lockscreen, "no")
@@ -166,7 +201,9 @@ pub fn prepare_data_with_island_fill(root: &Path, ikernel: &str, lockscreen: boo
     mark_migrated(root, &v)?;
     prune_launchd_cache(root)?;
     ensure_own_jobs(root)?;
-    disable_daemons(&v.join("db/com.apple.xpc.launchd"), watch)
+    disable_daemons(&v.join("db/com.apple.xpc.launchd"), watch)?;
+    clear_set_aside(root);
+    Ok(())
 }
 
 pub const AIRPLAY_PREFS: &str = "private/var/mobile/Library/Preferences/com.apple.airplay.plist";
@@ -1052,6 +1089,46 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn cleaner_discards_only_retired_entries_and_never_follows_guest_links() {
+        let root = TempDir::new();
+        let target = TempDir::new();
+        fs::write(target.join("keep"), b"outside").unwrap();
+        for base in ["private/var", "private/var/mobile"] {
+            let old = root.join(&format!("{base}/dirs_cleaner"));
+            fs::create_dir_all(old.join("set-aside/locks")).unwrap();
+            fs::write(old.join("set-aside/locks/old"), b"temp").unwrap();
+            fs::write(old.join("old"), b"old").unwrap();
+            symlink(target.path(), old.join("set-aside/link")).unwrap();
+            symlink(target.path(), old.join("link")).unwrap();
+            fs::create_dir_all(root.join(&format!("{base}/tmp"))).unwrap();
+            fs::write(root.join(&format!("{base}/tmp/live")), b"live").unwrap();
+        }
+        for _ in 0..2 {
+            clear_set_aside(root.path());
+            for base in ["private/var", "private/var/mobile"] {
+                assert_eq!(fs::read_dir(root.join(&format!("{base}/dirs_cleaner"))).unwrap().count(), 0);
+                assert_eq!(fs::read(root.join(&format!("{base}/tmp/live"))).unwrap(), b"live");
+            }
+            assert_eq!(fs::read(target.join("keep")).unwrap(), b"outside");
+        }
+        for path in ["private/var/dirs_cleaner", "private/var/mobile", "private/var", "private"] {
+            let root = TempDir::new();
+            let link = root.join(path);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            for d in ["dirs_cleaner", "var/dirs_cleaner", "var/mobile/dirs_cleaner"] {
+                fs::create_dir_all(target.join(d)).unwrap();
+                fs::write(target.join(&format!("{d}/keep")), b"outside").unwrap();
+            }
+            symlink(target.path(), &link).unwrap();
+            clear_set_aside(root.path());
+            assert!(link.is_symlink());
+            for d in ["", "dirs_cleaner/", "var/dirs_cleaner/", "var/mobile/dirs_cleaner/"] {
+                assert_eq!(fs::read(target.join(&format!("{d}keep"))).unwrap(), b"outside");
+            }
+        }
+    }
+
+    #[test]
     fn replaykit_seeds_only_recording_and_keeps_existing_choices() {
         let tmp = TempDir::new();
         let path = tmp.join(REPLAYKIT_PREFS);
@@ -1882,7 +1959,10 @@ mod tests {
         ] {
             let (_base, root, path) = setup_root();
             fs::write(&path, bad).unwrap();
+            let retired = root.join("private/var/dirs_cleaner");
+            fs::create_dir_all(retired.join("run/old")).unwrap();
             prepare_data(&root, "", false).unwrap();
+            assert_eq!(fs::read_dir(retired).unwrap().count(), 0);
             assert_eq!(fs::read(&path).unwrap(), bad);
             assert!(root.join("private/var/mobile/Library/Preferences/com.apple.migration.plist").exists());
             assert!(root.join("private/var/db/com.apple.xpc.launchd/disabled.plist").exists());

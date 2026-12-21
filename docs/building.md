@@ -2663,7 +2663,9 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 share the [screen recording preference](userland.md#screen-recording). No image rebuild
 is required for an existing default root. The same stopped-root refresh restores
 [missing media services](port-handoff/fwprep.md#screen-service-repair) from the
-original launchd cache.
+original launchd cache. Offline Data and job preparation reclaim
+[retired boot directories](port-handoff/fwprep.md#retired-boot-directories).
+Use these commands on stopped roots only.
 
 The Rust [firmware preparer](port-handoff/fwprep.md) validates DeviceTree padding and
 the bounds of each cache slide table and mapping. `out/ikernel/host/fwprep registry -root DIR`

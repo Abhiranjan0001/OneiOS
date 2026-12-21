@@ -1,5 +1,25 @@
 # Firmware preparation port
 
+## Retired boot directories
+
+[The boot cleanup](https://github.com/tiann/iDroid/commit/674774ac)
+removes the contents of `private/var/dirs_cleaner` and
+`private/var/mobile/dirs_cleaner` on the stopped root. Each contains
+trees already replaced at guest boot. The guest service that normally
+reclaims them may never run here. The two directories themselves and
+the live temporary trees stay in place. The Rust path checks each
+directory component and unlinks child links without traversing them.
+A cleanup error does not block boot or recovery.
+
+The offline Data and job paths cover iOS and macOS. Local V54 preparation
+also reclaims old entries when the existing default root is valid and
+the session check is clear, including when the payload is current.
+A check-only run skips cleanup. Host tests covered fresh and repeated
+cleanup, linked parents, links in old trees, preservation of live files
+and both Data paths. From `tools/oneios-tool`,
+`cargo test --locked -p oneios-fwprep -p oneios-phone` passed 464 checks
+with five ignored. Host only, not booted.
+
 ## Screen service repair
 
 The v31 iPhone launchd refresh restores absent
