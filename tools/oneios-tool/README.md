@@ -2486,6 +2486,13 @@ errors. The first GPU host out-of-memory error in the selected window has a sepa
 exited and triggered the return to One UI, the app and `log summary --json` show the child's
 exit status separately from xnuhost's exit code. This applies even if the child exited with code 0.
 
+For native guests, `log summary` lists the first watchdog kill, abort with payload
+and breakpoint report in the selected window, with counts and source lines. Only
+the watchdog's final SIGKILL and an abort count as deaths in `--json`. A breakpoint
+can precede a different exit. The summary reports launchd's nonzero exit separately
+when xnuhost exits 4. It labels a guest shutdown clean only after a PID 1 reboot
+request, a zero launchd exit and a zero iKernel session exit.
+
 ```sh
 oneios-tool log summary xnuhost.log                 # the last boot
 oneios-tool log summary xnuhost.log --all           # every boot
