@@ -376,6 +376,23 @@ Run `cargo test --locked -- iokit::car_touch::` from this directory for
 the descriptor, fork, Mach notification, event queue and replacement tests.
 See [CarPlay](../../docs/carplay.md#receiver-touch) for remaining receiver checks.
 
+## Mac panel motion
+
+The [iDroid pointer pacer](https://github.com/tiann/iDroid/commit/8487278c)
+now runs in the Mac guest's panel reader. `IDPT` reports a five-button mask, an
+absolute flag and two floats. `IDTP` and the Mac `IDTC` fallback feed the existing
+trackpad. Only a button-free absolute hover can replace an older sample. Drags
+and trackpad moves retain times and order in groups of up to eight. An idle
+reader with queued motion waits for bytes or the refresh deadline. A transition,
+another source or disconnect flushes the group. Button changes include HID button
+children, and disconnect releases only that source. Untimed taps use nanoseconds
+for the 300 ms drag threshold. The iPhone digitizer stays unpaced.
+
+The Rust display path has no separate cursor image channel or WindowServer
+cursor sample clock. Image comparisons and tick alignment need such a producer.
+Linux passed 67 panel, pointer and IOKit tests including a socket disconnect
+and multi-source ownership. Android arm64 linked. No guest boot.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

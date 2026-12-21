@@ -21,6 +21,9 @@ Marks: **[F]** read in a source at a pinned commit, or reported from the owner's
 on the phone. **Nothing in this file has run on the phone**: the host bridges pass their unit tests on the PC, build
 for Android, and the kernel-side drivers compile and link-check against the kernel build.
 
+Mac guests can receive [trackpad and pointer reports](../runtime/ikernel/PORTING.md#mac-panel-motion)
+over the native panel socket. This does not change phone touchscreen pacing.
+
 ## 0. State at a glance
 
 The [native USB mux](usb.md) adds a FunctionFS bulk interface alongside adb in an opt-in iKernel takeover.

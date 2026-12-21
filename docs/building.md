@@ -1742,6 +1742,10 @@ lock were outside both gestures. The updated CLI was host-tested on those saved 
 For the experimental native USB transport, stage the matching runtime and both session scripts.
 See [USB mux alongside adb](usb.md) for the `usb-mux.on` marker, prerequisites, validation and rollback.
 
+With matching host and Android tools, `oneios-tool phone ikernel rebuild-icons`
+moves a stopped V54 [icon cache](userland.md#persistent-icon-recovery) out of the
+guest. Use `--restore` while stopped to roll back.
+
 For repeated ClockPoster ambient descriptor crashes on V54, stop iOS and run
 `oneios-tool phone ikernel repair-ambient-clock` before the next switch. Save the printed
 backup path. See [ambient clock recovery](userland.md#ambient-clock-recovery) for checks and rollback.
@@ -2787,6 +2791,9 @@ with the v31 launchd policy. For an offline copy of a v14 through v30 iPhone roo
 Keep the previous cache, disabled plist and prune stamp together for rollback. For an existing
 takeover root, rebuilding the host CLI and running `phone ikernel sync-v54` also refreshes baseband
 metadata. Staging a new DNS helper requires the matching [guest build](#native-runtime-build-ikernel-and-phone-ikernel).
+
+Use `oneios-tool phone ikernel rebuild-icons [--restore]` for
+[persistent icon recovery](userland.md#persistent-icon-recovery) with iOS stopped.
 
 Use `oneios-tool phone ikernel storage --json` for the [native capacity](#native-ios-storage)
 in bytes. The phone tool measures the stopped root and iKernel reads that record at launch.
