@@ -656,3 +656,248 @@ grep -F 'battery limit: cell 55.0 C' "$stage/session/return.request" >/dev/null 
     fail '55 C safeguard did not request return when cpufreq_max_limit was present'
 cleanup
 echo 'thermal-cap test: pass (cpufreq_max_limit not released during battery cap or 55 C safeguard)'
+
+# S26 Ultra boot ceiling & thermal cap fallback when per-policy scaling_max_freq is Permission denied (#451):
+# (a) Preserved Samsung global cpufreq_max_limit (2112000) + denied per-policy scaling_max_freq -> boot ceiling
+#     verifies without ever releasing cpufreq_max_limit to -1, and --cpu-cap enforces SoC/battery caps via
+#     cpufreq_max_limit fallback without releasing it at level 0.
+new_fixture 350 300
+mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup" "$FIXTURE/sys/devices/system/cpu/cpufreq_limit"
+for spec in '0 384000 3628800 2112000' '6 768000 4339200 2112000'; do
+    set -- $spec
+    d="$FIXTURE/sys/devices/system/cpu/cpufreq/policy$1"
+    mkdir -p "$d"
+    echo "$2" > "$d/cpuinfo_min_freq"
+    echo "$3" > "$d/cpuinfo_max_freq"
+    echo "$4" > "$d/scaling_min_freq"
+    echo "$4" > "$d/scaling_max_freq"
+done
+echo 2112000 > "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
+echo -1 > "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit"
+ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_CLOCKS_TOP=oneui S26_SOC_POLICY=1 "$TEST_SH" "$SWITCH" --clocks-save \
+    > "$FIXTURE/s26-fallback-save.log" 2>&1 || fail 'S26 fallback clocks_save failed'
+chmod 400 "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq" \
+    "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" \
+    "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq" \
+    "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --clocks-tops 2>&1) ||
+    fail 'S26 fallback clocks_tops failed'
+contains 'cpufreq_max_limit 2112000 kept (reads 2112000; S26 per-policy scaling_max_freq not writable)'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 2112000
+equals_file "$stage/control/base/s26-cpufreq-limit" 2112000
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --s26-verify-clocks 2>&1) ||
+    fail 'S26 fallback boot ceiling verification failed with preserved cpufreq_max_limit'
+contains 'S26_SOC_BOOT_CLOCKS=VERIFIED'
+# Thermal cap loop with denied per-policy nodes: preserves 2112000 at level 0 and scales cpufreq_max_limit on SoC heat.
+add_soc_zones 27 30000
+add_gpu_nodes
+printf '350 300\n350 300\n350 300\n350 300\n' > "$FIXTURE/thermal-next"
+printf '30000\n71000\n86000\n86000\n' > "$FIXTURE/soc-next"
+run_cap || fail 'S26 cpufreq_max_limit fallback thermal loop failed'
+contains 'S26_SOC: 71000 mC (cpu-0-0), cap=80%'
+contains 'cpufreq_max_limit=1689600'
+contains 'S26_SOC: 86000 mC (cpu-0-0), cap=50%'
+contains 'cpufreq_max_limit=1056000'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 1056000
+equals_file "$stage/control/cpu-cap.level" 3
+# Battery >= 55 C with denied per-policy nodes still enforces 60% via cpufreq_max_limit and requests return.
+printf 'running\n' > "$stage/control/state"
+printf '0\n' > "$FIXTURE/thermal-step"
+printf '2112000\n' > "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
+printf '550\n' > "$FIXTURE/sys/class/power_supply/battery/temp"
+for z in "$FIXTURE"/sys/class/thermal/thermal_zone*; do printf '30000\n' > "$z/temp"; done
+printf '350 400\n350 400\n350 400\n350 400\n' > "$FIXTURE/thermal-next"
+rm -f "$FIXTURE/soc-next" "$stage/session/return.request"
+run_cap || fail 'S26 cpufreq_max_limit fallback 55 C battery guard failed'
+contains 'battery level 3: a return to One UI is asked'
+contains 'cpufreq_max_limit=1267200'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 1267200
+equals_file "$stage/control/cpu-cap.level" 3
+grep -F 'battery limit: cell 55.0 C' "$stage/session/return.request" >/dev/null ||
+    fail 'S26 cpufreq_max_limit fallback did not request return at 55 C'
+cleanup
+echo 'S26 thermal test: pass (denied per-policy scaling_max_freq uses cpufreq_max_limit ceiling and thermal fallback)'
+
+# (b) Uncapped cpufreq_max_limit (-1) + denied per-policy scaling_max_freq writes 2112000 fallback, and if
+#     policy readbacks stay above boot ceilings (ineffective or unwritable fallback), verification still fails safely.
+new_fixture 350 300
+mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup" "$FIXTURE/sys/devices/system/cpu/cpufreq_limit"
+for spec in '0 384000 3628800 3628800' '6 768000 4339200 4339200'; do
+    set -- $spec
+    d="$FIXTURE/sys/devices/system/cpu/cpufreq/policy$1"
+    mkdir -p "$d"
+    echo "$2" > "$d/cpuinfo_min_freq"
+    echo "$3" > "$d/cpuinfo_max_freq"
+    echo "$2" > "$d/scaling_min_freq"
+    echo "$4" > "$d/scaling_max_freq"
+done
+echo -1 > "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
+ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_CLOCKS_TOP=oneui S26_SOC_POLICY=1 "$TEST_SH" "$SWITCH" --clocks-save \
+    > "$FIXTURE/s26-ineff-save.log" 2>&1 || fail 'S26 ineffective fallback clocks_save failed'
+chmod 400 "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" \
+    "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --clocks-tops 2>&1) ||
+    fail 'S26 ineffective fallback clocks_tops failed'
+contains 'cpufreq_max_limit -1 -> 2112000 (reads 2112000; S26 global ceiling fallback)'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 2112000
+if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --s26-verify-clocks 2>&1); then
+    fail 'S26 boot ceiling verification passed despite policies remaining above boot limits'
+fi
+# Unwritable cpufreq_max_limit too -> fails safely.
+chmod 600 "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
+echo -1 > "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
+chmod 400 "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --clocks-tops 2>&1) ||
+    fail 'S26 unwritable fallback clocks_tops failed'
+contains 'cpufreq_max_limit -1 -> 2112000 not written (left at -1; S26 global ceiling fallback)'
+if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --s26-verify-clocks 2>&1); then
+    fail 'S26 boot ceiling verification passed with unwritable cpufreq_max_limit and over-limit policies'
+fi
+cleanup
+echo 'S26 thermal test: pass (ineffective or unwritable cpufreq_max_limit fallback still fails verification safely)'
+
+# S25 Ultra CPU restoration failsafe false positive (#449):
+# Helper fixture for oneios_return.sh --clocks-restore with TAKEOVER=1 and CAP_LEVEL=2.
+new_return_clocks_fixture() { # <saved-old> <live-policy6>
+    new_fixture 350 300
+    mkdir -p "$FIXTURE/proc/sys/kernel" "$FIXTURE/sys/fs/cgroup" \
+        "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6" \
+        "$FIXTURE/sys/devices/system/cpu/cpufreq_limit"
+    printf '#!/bin/sh\nexit 0\n' > "$FIXTURE/bin/sleep"
+    printf '#!/bin/sh\nexit 0\n' > "$FIXTURE/bin/sync"
+    printf '#!/bin/sh\nexit 0\n' > "$FIXTURE/bin/kill"
+    printf '#!/bin/sh\necho 1000\n' > "$FIXTURE/bin/now"
+    printf '#!/bin/sh\necho "$*" >> "$ONEIOS_TEST_ROOT/setprop.log"\n' > "$FIXTURE/bin/setprop"
+    chmod 700 "$FIXTURE/bin/sleep" "$FIXTURE/bin/sync" "$FIXTURE/bin/kill" "$FIXTURE/bin/now" "$FIXTURE/bin/setprop"
+    printf 'takeover\n' > "$stage/control/base/mode"
+    printf '2\n' > "$stage/control/cpu-cap.level"
+    printf '1000\n' > "$stage/control/clocks.set"
+    printf '/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit %s -1\n' "$1" > "$stage/control/base/clocks"
+    printf '/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq %s %s\n' "$1" "$1" >> "$stage/control/base/clocks"
+    printf '%s\n' -1 > "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"
+    printf '%s\n' "$2" > "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
+}
+
+# (a) Denied scaling_max_freq write whose effective readback already equals One UI's saved value -> no false failsafe.
+new_return_clocks_fixture 3283200 3283200
+chmod 400 "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$ROOT/runtime/scripts/oneios_return.sh" --clocks-restore 2>&1) ||
+    fail 'return clocks_restore triggered false failsafe when readback matched saved One UI value'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" 3283200
+[ ! -e "$stage/return.outcome" ] || fail 'return clocks_restore wrote failsafe outcome despite matching readback'
+[ ! -e "$FIXTURE/setprop.log" ] || fail 'return clocks_restore triggered reboot despite matching readback'
+contains 'no takeover cap remains'
+cleanup
+
+# (b) Denied scaling_max_freq write still capped below saved One UI value -> failsafe MUST fire.
+new_return_clocks_fixture 3283200 1969920
+chmod 400 "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
+if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$ROOT/runtime/scripts/oneios_return.sh" --clocks-restore 2>&1); then
+    fail 'return clocks_restore did not fire failsafe when policy6 stayed capped below One UI value'
+fi
+contains "FAILSAFE: the Android takeover's CPU cap is still in force"
+grep -F "the Android takeover's CPU cap is still in force" "$stage/return.outcome" >/dev/null ||
+    fail 'return clocks_restore did not record failsafe outcome when still capped'
+grep -F 'sys.powerctl reboot,oneios-inplace-failsafe' "$FIXTURE/setprop.log" >/dev/null ||
+    fail 'return clocks_restore did not request failsafe reboot when still capped'
+cleanup
+
+# (c) Unreadable scaling_max_freq readback -> failsafe MUST fire.
+new_return_clocks_fixture 3283200 3283200
+chmod 000 "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
+if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$ROOT/runtime/scripts/oneios_return.sh" --clocks-restore 2>&1); then
+    fail 'return clocks_restore did not fire failsafe when policy6 scaling_max_freq was unreadable'
+fi
+contains "FAILSAFE: the Android takeover's CPU cap is still in force"
+contains 'unreadable'
+grep -F 'sys.powerctl reboot,oneios-inplace-failsafe' "$FIXTURE/setprop.log" >/dev/null ||
+    fail 'return clocks_restore did not request failsafe reboot on unreadable scaling_max_freq'
+cleanup
+echo 'return clocks-restore test: pass (verified readback avoids false failsafe; still-capped and unreadable still trigger failsafe)'
+
+# Misleading "old runtime" error on bad xnuhost.conf key (#425 bug #2):
+new_fixture 350 300
+mkdir -p "$stage/config"
+touch "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq"
+cat > "$FIXTURE/bin/xnuhost" <<'CONF_XNUHOST'
+#!/bin/sh
+# Stand-in mimicking runtime/xnuhost/src/config.rs strict --config parsing.
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --config)
+            cf=$2
+            shift 2
+            line_no=0
+            while IFS= read -r l || [ -n "$l" ]; do
+                line_no=$((line_no + 1))
+                case "$l" in ''|\#*) continue ;; esac
+                k=${l%%=*}
+                case "$k" in
+                    oneios-*)
+                        echo "xnuhost: $cf:$line_no: bad setting $k" >&2
+                        exit 2 ;;
+                    vm-backend)
+                        echo "WARNING: linker: diagnostic from linker64" >&2
+                        echo "xnuhost: $cf:$line_no: bad setting vm-backend (expected one of: xnuhost, auto, kvm, gunyah)" >&2
+                        exit 2 ;;
+                esac
+            done < "$cf" ;;
+        *) shift ;;
+    esac
+done
+echo 'host-info: device=galaxy-s24-ultra takeover=yes (matched)'
+CONF_XNUHOST
+chmod 700 "$FIXTURE/bin/xnuhost"
+mode_check_conf() {
+    ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$1" ONEIOS_SESSION_MODE=takeover \
+        "$TEST_SH" "$SWITCH" --mode-check 2>&1
+}
+# (a) Kernel boot-arg switch oneios-dl-full=0 in xnuhost.conf surfaces config error + boot-args-add hint.
+printf 'oneios-dl-full=0\n' > "$stage/config/xnuhost.conf"
+if OUTPUT=$(mode_check_conf "$FIXTURE/bin/xnuhost"); then
+    fail 'oneios-dl-full=0 in xnuhost.conf unexpectedly passed'
+fi
+contains 'PREFLIGHT REFUSED: xnuhost.conf error:'
+contains 'bad setting oneios-dl-full'
+contains 'boot-args-add=...'
+if printf '%s\n' "$OUTPUT" | grep -q 'runtime from before the Android takeover'; then
+    fail 'bad xnuhost.conf key reported misleading old-runtime error'
+fi
+# (b) Regular bad setting surfaces verbatim error (skipping linker warnings) without boot-args-add hint.
+printf 'vm-backend=bogus\n' > "$stage/config/xnuhost.conf"
+if OUTPUT=$(mode_check_conf "$FIXTURE/bin/xnuhost"); then
+    fail 'vm-backend=bogus in xnuhost.conf unexpectedly passed'
+fi
+contains 'PREFLIGHT REFUSED: xnuhost.conf error: xnuhost:'
+contains 'bad setting vm-backend (expected one of: xnuhost, auto, kvm, gunyah)'
+if printf '%s\n' "$OUTPUT" | grep -q 'runtime from before the Android takeover'; then
+    fail 'bad vm-backend setting reported misleading old-runtime error'
+fi
+if printf '%s\n' "$OUTPUT" | grep -q 'boot-args-add='; then
+    fail 'non-oneios setting printed boot-args-add hint'
+fi
+# (c) Genuine legacy xnuhost binaries (unsupported --host-info) still report the legacy-runtime refusal.
+rm -f "$stage/config/xnuhost.conf"
+cat > "$FIXTURE/bin/xnuhost-legacy-1" <<'LEGACY1'
+#!/bin/sh
+echo 'xnuhost: unknown or incomplete argument --host-info' >&2
+echo 'usage: xnuhost --image DIR' >&2
+exit 2
+LEGACY1
+cat > "$FIXTURE/bin/xnuhost-legacy-2" <<'LEGACY2'
+#!/bin/sh
+echo 'xnuhost: bad value for --host-info' >&2
+exit 2
+LEGACY2
+chmod 700 "$FIXTURE/bin/xnuhost-legacy-1" "$FIXTURE/bin/xnuhost-legacy-2"
+if OUTPUT=$(mode_check_conf "$FIXTURE/bin/xnuhost-legacy-1"); then
+    fail 'legacy xnuhost (unknown argument) unexpectedly passed'
+fi
+contains 'does not answer --host-info (a runtime from before the Android takeover)'
+printf 'display=shm\n' > "$stage/config/xnuhost.conf"
+if OUTPUT=$(mode_check_conf "$FIXTURE/bin/xnuhost-legacy-2"); then
+    fail 'legacy xnuhost (bad value for --host-info) unexpectedly passed'
+fi
+contains 'does not answer --host-info (a runtime from before the Android takeover)'
+cleanup
+echo 'takeover preflight test: pass (bad xnuhost.conf keys surface exact config error and boot-args-add hint; legacy runtimes still refused)'

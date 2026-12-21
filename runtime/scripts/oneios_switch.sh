@@ -606,6 +606,18 @@ clocks_top_pick() { # <xnuhost to ask>
 clock_top() { # <list of numbers>: the largest
     awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/ && $i + 0 > m) m = $i + 0 } END { if (m) print m }'
 }
+cpufreq_limit_pick() { # <want kHz>: highest frequency in Samsung's cpufreq_table <= want, else lowest, else want
+    cl_f="$T/sys/devices/system/cpu/cpufreq_limit/cpufreq_table"
+    if [ -r "$cl_f" ]; then
+        cl_p=$(awk -v want="$1" '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) {
+            v = $i + 0
+            if (v <= want && (pick == 0 || v > pick)) pick = v
+            if (lo == 0 || v < lo) lo = v
+        } } END { if (pick) print pick; else if (lo) print lo }' "$cl_f" 2>/dev/null)
+        case "$cl_p" in ''|*[!0-9]*) ;; *) echo "$cl_p"; return 0 ;; esac
+    fi
+    echo "$1"
+}
 clocks_save() {
     out="$CTL/base/clocks"
     true > "$out"
@@ -663,16 +675,81 @@ clocks_save() {
 clocks_tops() {
     # The mark first: from here the return writes One UI's values back.
     echo "$(date +%s)" > "$CTL/clocks.set"
+    rm -f "$CTL/base/s26-cpufreq-limit"
+    s26_soc=0
+    if [ "${S26_SOC_POLICY:-0}" = 1 ] || [ -s "$CTL/base/s26-soc-policy" ]; then
+        s26_soc=1
+    fi
+    s26_cml_seen=0 s26_cml_old="" s26_cml_new=""
+    s26_p0_ok=0 s26_p6_ok=0 s26_global_want=2112000
     while read -r node old new; do
         case "$node" in /sys/devices/system/cpu/cpufreq/policy*/scaling_m??_freq|/sys/kernel/gpu/gpu_max_clock|/sys/class/kgsl/kgsl-3d0/max_gpuclk) ;;
             /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit|/sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit) ;; *) continue ;; esac
         case "${old#-}${new#-}" in ''|*[!0-9]*) continue ;; esac
-        if echo "$new" > "$T$node" 2>/dev/null; then
+        # Under S26_SOC_POLICY=1, do not release Samsung's global cpufreq_max_limit before confirming per-policy
+        # scaling_max_freq nodes are writable: if per-policy writes fail with Permission denied, releasing
+        # cpufreq_max_limit first spikes both clusters to hardware max and fails boot ceiling verification (#451).
+        if [ "$s26_soc" = 1 ] && [ "$node" = /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit ]; then
+            s26_cml_seen=1 s26_cml_old=$old s26_cml_new=$new
+            continue
+        fi
+        if [ "$s26_soc" = 1 ]; then
+            case "$node" in
+                /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq|/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq)
+                    [ "$new" -ge "$s26_global_want" ] || s26_global_want=$new ;;
+            esac
+        fi
+        if echo "$new" 2>/dev/null > "$T$node"; then
             echo "clocks: $node $old -> $new (reads $(cat "$T$node" 2>/dev/null))"
+            if [ "$s26_soc" = 1 ]; then
+                case "$node" in
+                    /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq) s26_p0_ok=1 ;;
+                    /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq) s26_p6_ok=1 ;;
+                esac
+            fi
         else
             echo "clocks: $node $old -> $new not written (left at $(cat "$T$node" 2>/dev/null))"
         fi
     done < "$CTL/base/clocks"
+    if [ "$s26_soc" = 1 ] && [ "$s26_cml_seen" = 1 ]; then
+        s26_cml_node=/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit
+        s26_cml_pick=$(cpufreq_limit_pick "$s26_global_want")
+        if [ "$s26_p0_ok" = 1 ] && [ "$s26_p6_ok" = 1 ]; then
+            if echo "$s26_cml_new" 2>/dev/null > "$T$s26_cml_node"; then
+                echo "clocks: $s26_cml_node $s26_cml_old -> $s26_cml_new (reads $(cat "$T$s26_cml_node" 2>/dev/null))"
+            else
+                echo "clocks: $s26_cml_node $s26_cml_old -> $s26_cml_new not written (left at $(cat "$T$s26_cml_node" 2>/dev/null))"
+            fi
+            # If releasing cpufreq_max_limit left either policy above its boot ceiling, apply the stricter global ceiling.
+            if ! soc_verify_boot_clocks; then
+                if echo "$s26_cml_pick" 2>/dev/null > "$T$s26_cml_node"; then
+                    echo "$s26_cml_pick" > "$CTL/base/s26-cpufreq-limit"
+                    echo "clocks: $s26_cml_node $s26_cml_new -> $s26_cml_pick (reads $(cat "$T$s26_cml_node" 2>/dev/null); S26 global ceiling fallback)"
+                else
+                    echo "clocks: $s26_cml_node $s26_cml_new -> $s26_cml_pick not written (left at $(cat "$T$s26_cml_node" 2>/dev/null); S26 global ceiling fallback)"
+                fi
+            fi
+        else
+            cur_cml=$(cat "$T$s26_cml_node" 2>/dev/null)
+            cml_kept=0
+            case "$cur_cml" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if [ "$cur_cml" -gt 0 ] && [ "$cur_cml" -le "$s26_global_want" ] && soc_verify_boot_clocks; then
+                        cml_kept=1
+                    fi ;;
+            esac
+            if [ "$cml_kept" = 1 ]; then
+                echo "$cur_cml" > "$CTL/base/s26-cpufreq-limit"
+                echo "clocks: $s26_cml_node $s26_cml_old kept (reads $cur_cml; S26 per-policy scaling_max_freq not writable)"
+            elif echo "$s26_cml_pick" 2>/dev/null > "$T$s26_cml_node"; then
+                echo "$s26_cml_pick" > "$CTL/base/s26-cpufreq-limit"
+                echo "clocks: $s26_cml_node $s26_cml_old -> $s26_cml_pick (reads $(cat "$T$s26_cml_node" 2>/dev/null); S26 global ceiling fallback)"
+            else
+                echo "clocks: $s26_cml_node $s26_cml_old -> $s26_cml_pick not written (left at $(cat "$T$s26_cml_node" 2>/dev/null); S26 global ceiling fallback)"
+            fi
+        fi
+    fi
     l="$T/sys/devices/system/cpu/cpufreq_limit/limit_stat"
     [ ! -e "$l" ] || echo "clocks: cpufreq_limit limit_stat: $(awk '{ printf "%s ", $0 }' "$l" 2>/dev/null | cut -c1-300)"
     k="$T/sys/class/kgsl/kgsl-3d0"
@@ -1050,11 +1127,28 @@ takeover_checks() { # <xnuhost to ask>
     checking "Checking Android takeover mode (xnuhost --host-info)…"
     # The stop list first: a word xnuhost does not know would make it refuse the conf below, with a less clear line.
     takeover_stops_pick
-    info=$("$1" --host-info $(for f in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do [ -f "$f" ] && echo "--config $f"; done) 2>&1 </dev/null)
+    raw_info=$("$1" --host-info $(for f in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do [ -f "$f" ] && echo "--config $f"; done) 2>&1 </dev/null)
     rc=$?
-    info=$(printf '%s\n' "$info" | grep -m1 '^host-info: ')
-    [ $rc = 0 ] && [ -n "$info" ] ||
+    info=$(printf '%s\n' "$raw_info" | grep -m1 '^host-info: ')
+    if [ "$rc" != 0 ] || [ -z "$info" ]; then
+        conf_err=$(printf '%s\n' "$raw_info" | awk '
+            /^WARNING: linker: / { next }
+            /^usage: / { exit }
+            { gsub(/[[:cntrl:]]/, " ") }
+            NF { print; exit }')
+        case "$conf_err" in
+            *"--host-info"*) ;;
+            *": bad setting "*|*"xnuhost.conf:"[0-9]*":"*|*"bad setting "*|*"cannot read "*"xnuhost.conf"*|*"Use KEY=VALUE"*)
+                hint=""
+                bad_key=$(printf '%s\n' "$conf_err" | sed -n 's/.*bad setting \([^[:space:].(]*\).*/\1/p')
+                case "$bad_key" in
+                    oneios-*)
+                        hint=" (kernel boot-arg switches like '$bad_key' belong in boot-args-add=..., not as top-level xnuhost.conf keys)" ;;
+                esac
+                refuse "xnuhost.conf error: ${conf_err}${hint}" ;;
+        esac
         refuse "session-mode=takeover (from $SMODE_FROM): the runtime ${R_VERSION:-?}'s xnuhost does not answer --host-info (a runtime from before the Android takeover): get a newer runtime, or switch without the takeover"
+    fi
     # takeover=yes: tested on this phone. takeover=untested (2026-12-18): any other phone; it runs, with a warning.
     # takeover=no: a runtime up to 0.1.94, whose xnuhost refuses session-mode=takeover on this phone.
     case "$info" in
@@ -1440,7 +1534,7 @@ case "$MODE" in
         # Writes the stricter of the case and battery caps, unless the session is over.
         cap_write() {
             cap_pct
-            out="" i=0
+            out="" i=0 pol_failed=0 cml_min_want=""
             for node in $NODES; do
                 i=$((i + 1))
                 set -- $TOPS; eval "top=\${$i}"
@@ -1455,9 +1549,42 @@ case "$MODE" in
                     read -r got < "$T$node" 2>/dev/null || got="?"
                     out="$out $(pol_name "$node")=$got"
                 else
+                    pol_failed=1
+                    if [ -z "$cml_min_want" ] || [ "$want" -lt "$cml_min_want" ]; then
+                        cml_min_want=$want
+                    fi
                     out="$out $(pol_name "$node"):not-written"
                 fi
             done
+            if [ "$pol_failed" = 1 ] && [ "$CPUFREQ_MAX_LIMIT_SAVED" = 1 ] && [ -e "$T$CPUFREQ_MAX_LIMIT_NODE" ]; then
+                CPUFREQ_MAX_LIMIT_FALLBACK=1
+                CPUFREQ_MAX_LIMIT_WATCH=0
+                if [ "$PCT" = 100 ]; then
+                    if [ "$SOC_ON" = 1 ]; then
+                        cml_want=${S26_CML_TOP:-$cml_min_want}
+                        [ "$cml_want" -le 2112000 ] || cml_want=2112000
+                    else
+                        cml_want=$CPUFREQ_MAX_LIMIT_TARGET
+                    fi
+                else
+                    cml_want=$cml_min_want
+                    if [ "$SOC_ON" = 1 ] && [ -n "$S26_CML_TOP" ] && [ "$cml_want" -gt "$S26_CML_TOP" ]; then
+                        cml_want=$S26_CML_TOP
+                    fi
+                fi
+                if [ "$cml_want" != -1 ]; then
+                    cml_want=$(cpufreq_limit_pick "$cml_want")
+                fi
+                read -r st < "$CTL/state" 2>/dev/null || st=""
+                case "$st" in starting|running) ;; *) return 1 ;; esac
+                [ ! -e "$CTL/cpu-cap.off" ] || return 1
+                if echo "$cml_want" 2>/dev/null > "$T$CPUFREQ_MAX_LIMIT_NODE"; then
+                    read -r got < "$T$CPUFREQ_MAX_LIMIT_NODE" 2>/dev/null || got="?"
+                    out="$out cpufreq_max_limit=$got"
+                else
+                    out="$out cpufreq_max_limit:not-written"
+                fi
+            fi
             echo "$LEVEL" 2>/dev/null > "$CTL/cpu-cap.level"
             csay "level $LEVEL ($PCT % of each policy's top; stricter cap from $CAP_SOURCE, battery level $BATTERY_LEVEL, case level $CASE_LEVEL): case $(tdeg "$CASE") ($CASE_N), cell $(tdeg "$CELL"):$out"
             return 0
@@ -1512,16 +1639,26 @@ case "$MODE" in
         CASE= CELL= CASE_LOW=0 CELL_LOW=0 bad="" asked=0 t=0
         # Samsung's camera HYPER-HAL can latch a positive cpufreq_max_limit (e.g. 1843200) after camera open
         # and never clear it while system_server is stopped. Only release it back to -1 when clocks_save
-        # explicitly recorded target -1 and no thermal cap or battery safeguard is active.
+        # explicitly recorded target -1, cpufreq_max_limit is not acting as our fallback ceiling, and no thermal
+        # cap or battery safeguard is active.
         CPUFREQ_MAX_LIMIT_NODE=/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit
+        CPUFREQ_MAX_LIMIT_TARGET=$(awk -v n="$CPUFREQ_MAX_LIMIT_NODE" '$1 == n { print $3; exit }' "$CTL/base/clocks" 2>/dev/null)
+        CPUFREQ_MAX_LIMIT_SAVED=0
+        [ -z "$CPUFREQ_MAX_LIMIT_TARGET" ] || CPUFREQ_MAX_LIMIT_SAVED=1
+        S26_CML_TOP=""
+        CPUFREQ_MAX_LIMIT_FALLBACK=0
+        if [ -s "$CTL/base/s26-cpufreq-limit" ]; then
+            S26_CML_TOP=$(cat "$CTL/base/s26-cpufreq-limit" 2>/dev/null)
+            case "$S26_CML_TOP" in ''|*[!0-9]*) S26_CML_TOP="" ;; *) CPUFREQ_MAX_LIMIT_FALLBACK=1 ;; esac
+        fi
         CPUFREQ_MAX_LIMIT_WATCH=0
-        if [ "$(awk -v n="$CPUFREQ_MAX_LIMIT_NODE" '$1 == n { print $3; exit }' "$CTL/base/clocks" 2>/dev/null)" = -1 ] &&
+        if [ "$CPUFREQ_MAX_LIMIT_TARGET" = -1 ] && [ "$CPUFREQ_MAX_LIMIT_FALLBACK" = 0 ] &&
             [ -e "$T$CPUFREQ_MAX_LIMIT_NODE" ]; then
             CPUFREQ_MAX_LIMIT_WATCH=1
         fi
         LIMIT_RELEASED=0 LIMIT_ERR=0
         cap_release_cpufreq_limit() {
-            [ "$CPUFREQ_MAX_LIMIT_WATCH" = 1 ] || return 0
+            [ "$CPUFREQ_MAX_LIMIT_WATCH" = 1 ] && [ "$CPUFREQ_MAX_LIMIT_FALLBACK" = 0 ] || return 0
             [ "$LEVEL" = 0 ] && [ "$PCT" = 100 ] && [ "$BATTERY_LEVEL" = 0 ] && [ "$CASE_LEVEL" = 0 ] &&
                 [ "$asked" = 0 ] && [ -z "$bad" ] || return 0
             [ "$SOC_ON" = 0 ] || { [ -e "$CTL/cpu-cap.soc-ready" ] && [ "$SOC_LEVEL" = 0 ]; } || return 0
