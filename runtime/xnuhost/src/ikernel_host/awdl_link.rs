@@ -231,7 +231,7 @@ unsafe extern "C" fn native_awdl_follow(ctx: *mut Radio, slots: *const [u16; SEQ
     // SAFETY: The worker calls the timer with no outstanding borrows of its boxed radio, and slots is the
     // timer's own initialized array.
     let (radio, slots) = unsafe { (&mut *ctx, &*slots) };
-    i32::from(radio.wonder.follow_sequence(slots, into_us, radio.infra))
+    i32::from(radio.wonder.follow_sequence(slots, into_us))
 }
 
 #[unsafe(no_mangle)]

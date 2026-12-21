@@ -231,8 +231,15 @@ uint64_t oneios_native_awdl_timer(struct native_awdl *a, uint64_t now)
         const uint64_t slot = awdl_eaw_start(&a->core, now), end = slot + AWDL_EAW_US;
         const unsigned index = awdl_core_aw_seq(&a->core, now) / AWDL_EAW_AWS % AWDL_SEQ_SLOTS;
         uint16_t slots[AWDL_SEQ_SLOTS];
-        for (unsigned i = 0; i < AWDL_SEQ_SLOTS; ++i)
-            slots[i] = awdl_chan_freq(a->core.cfg.seq[i]);
+        // The second half of a split search visits slots 4..7 and 12..15.
+        // A fixed home-channel mask stranded those phases on the station
+        // and consumed extra Wi-Fi slots on away visits (#467). Rotate both
+        // roles with the search pair. Peer schedules keep the usual windows.
+        const unsigned listen_half = a->core.switch_search_part == 2;
+        for (unsigned i = 0; i < AWDL_SEQ_SLOTS; ++i) {
+            const uint16_t freq = awdl_chan_freq(a->core.cfg.seq[i]);
+            slots[i] = freq == a->core.infra_mhz && (i / 4) % 2 != listen_half ? 0 : freq;
+        }
         // A radio with channel schedules changes channel by itself. Others are tuned here, slot by slot.
         if (!native_awdl_follow(a->ctx, slots, now - slot + index * AWDL_EAW_US))
             native_awdl_tune(a->ctx, awdl_chan_freq(awdl_core_channel_at(&a->core, now)), (uint32_t)(end - now));

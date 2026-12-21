@@ -2922,6 +2922,8 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   the primary network. Offline it contains only a comment.
   On a legal 5 GHz AWDL home channel the [native idle scheduler](port-handoff/boot39-awdl.md)
   splits duplicate wildcard visits across passes. On the S24 Ultra,
+  [Wonder's station slots](airdrop.md#listening-on-the-station-channel) alternate with
+  the search pass, so the radio can listen across all 16 phases. The
   [passive surveys](port-handoff/boot43-awdl.md) release the shared radio
   after a full sweep or earlier when a download starts. Explicit discovery, peer traffic and
   service registrations use the full schedule. The [socket path](port-handoff/boot39-throughput.md)

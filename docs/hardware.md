@@ -2252,6 +2252,10 @@ The station remains on `en0` and `awdl0` carries no IPv4 or default route. Wi-Fi
 stops Wonder. Returning to One UI stops the worker and closes the TAP. An unavailable Wonder
 radio or TAP leaves AWDL capability unadvertised.
 
+The [split discovery schedule](airdrop.md#listening-on-the-station-channel) alternates the
+station and AWDL windows on channels 44 and 149. It covers both halves of the shared
+channel during one sweep without adding away visits. Host-tested with simulated timings.
+
 The shared protocol tests, AirLink ring tests and Linux TAP neighbor lifecycle test passed.
 On the phone, `ikernel: native awdl: awdl0 TAP` and `awdl: Wonder wonder0 up` report interface
 setup and radio activation. Discovery and transfers still need testing on a second device in both directions.

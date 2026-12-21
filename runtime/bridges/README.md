@@ -56,7 +56,9 @@ can select a specific AP or prefer strong 5 GHz on a compatible automatic join. 
 the transient selection before DHCP. Initial address retries preserve the association.
 The [native AWDL scheduler](../../docs/port-handoff/boot42-awdl.md) reduces idle
 retunes during a station transfer. On the [S24 Ultra](../../docs/port-handoff/boot43-awdl.md)
-it also releases a shared radio between passive surveys. The
+it also releases a shared radio between passive surveys. The adapter marks the
+station slots for each pass of a split search. Wonder keeps those roles even when
+both radios use [the same channel](../../docs/airdrop.md#listening-on-the-station-channel). The
 [resolver](../../docs/port-handoff/native-dns.md) follows the primary network and clears its
 server list while offline. The [AirPlay checks](../../docs/airdrop.md) cover Bonjour after address changes.
 On iKernel, the event stream feeding mDNSResponder stays nonblocking so a drained
