@@ -605,6 +605,21 @@ pub fn default_owner(host_path: Option<&CStr>, fd: c_int) -> u32 {
     } else {
         host_path.map_or(&[][..], |p| p.to_bytes())
     };
+    owner_for_path(relative_to_root(hp, path::root().to_bytes()))
+}
+
+// A host directory can itself live under /Users or a WebKit Blobs tree.
+// Only remove the complete root, never the prefix of a sibling directory.
+fn relative_to_root<'a>(hp: &'a [u8], root: &[u8]) -> &'a [u8] {
+    if root.len() > 1 {
+        if let Some(rel) = hp.strip_prefix(root).filter(|r| r.is_empty() || r[0] == b'/') {
+            return rel;
+        }
+    }
+    hp
+}
+
+fn owner_for_path(hp: &[u8]) -> u32 {
     if let Some(i) = find(hp, b"/private/var/mobile") {
         let m = &hp[i + 19..];
         if m.is_empty() || m[0] == b'/' {
@@ -613,7 +628,7 @@ pub fn default_owner(host_path: Option<&CStr>, fd: c_int) -> u32 {
     }
     if let Some(i) = find(hp, b"/Users/") {
         let u = &hp[i + 7..];
-        if !u.is_empty() && !u.starts_with(b"Shared") {
+        if !u.is_empty() && u != b"Shared" && !u.starts_with(b"Shared/") {
             return 501;
         }
     }
@@ -680,7 +695,10 @@ pub fn apply_guest_mode(
 ) {
     // WebKit counts a body once while its Blobs entry has at least one record link.
     if let Some(hp) = host_path {
-        if st.st_nlink != 0 && s_isreg(st.st_mode) && find(hp.to_bytes(), b"/Blobs/.idroid/").is_some() {
+        if st.st_nlink != 0
+            && s_isreg(st.st_mode)
+            && find(relative_to_root(hp.to_bytes(), path::root().to_bytes()), b"/Blobs/.idroid/").is_some()
+        {
             let mut links: u32 = 0;
             // fd >= 0 ? fgetxattr : lgetxattr (never the followed form).
             let n = getx(host_path, fd, false, kBlobLinks, (&mut links as *mut u32).cast(), 4);
@@ -726,6 +744,25 @@ mod tests {
     use super::*;
     use std::ffi::CString;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn default_metadata_uses_guest_components_and_exact_root_boundaries() {
+        let root = b"/Users/developer/Blobs/.idroid/guest";
+        let relative = |p: &'static [u8]| relative_to_root(p, root);
+        let root_file = relative(b"/Users/developer/Blobs/.idroid/guest/tmp/file");
+        assert_eq!(root_file, b"/tmp/file");
+        assert_eq!(owner_for_path(root_file), 0);
+        assert!(!root_file.windows(b"/Blobs/.idroid/".len()).any(|w| w == b"/Blobs/.idroid/"));
+        assert_eq!(relative(root), b"");
+        assert_eq!(relative_to_root(b"/guest2/Users/a", b"/guest"), b"/guest2/Users/a");
+        assert_eq!(relative_to_root(b"/Users/a", b"/"), b"/Users/a");
+        for p in [b"/Users/Shared".as_slice(), b"/Users/Shared/file", b"/Users/", b"/private/var/mobile2"] {
+            assert_eq!(owner_for_path(p), 0);
+        }
+        for p in [b"/Users/SharedUser/file".as_slice(), b"/Users/Shared2", b"/private/var/mobile/item"] {
+            assert_eq!(owner_for_path(p), 501);
+        }
+    }
 
     #[test]
     fn o_symlink_preserves_regular_file_access() {
