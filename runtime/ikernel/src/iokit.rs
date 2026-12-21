@@ -3716,14 +3716,14 @@ impl Swaps {
 
 // Wait before starting the next frame, never while submitting an event the worker may
 // need. Dequeue frees the slot before present starts. Bound the wait even on a stuck GPU.
-fn pace_swap_begin(mut hold: std::sync::MutexGuard<'_, Swaps>, taken: &Condvar, hz: i32) {
-    if !hold.waiting_for_worker() || !panel_is_on() || hz <= 0 {
+fn pace_swap_begin(mut hold: std::sync::MutexGuard<'_, Swaps>, taken: &Condvar, hz: i32, powered: impl Fn() -> bool) {
+    if !hold.waiting_for_worker() || !powered() || hz <= 0 {
         return;
     }
     let budget = hold.producer_wait(hz);
     hold.producers += 1;
     let (mut hold, result) = taken
-        .wait_timeout_while(hold, budget, |s| s.waiting_for_worker() && panel_is_on())
+        .wait_timeout_while(hold, budget, |s| s.waiting_for_worker() && powered())
         .unwrap_or_else(|e| e.into_inner());
     hold.producers -= 1;
     hold.note.paced += 1;
@@ -7994,7 +7994,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 } else if selector == 4 && scalar_out >= 1 {
                     // SwapBegin -> swap id
                     crate::home_cores::end();
-                    pace_swap_begin(swaps_lock(), swap_taken(), hostlink::g_refresh_hz.load(Ordering::Relaxed));
+                    pace_swap_begin(
+                        swaps_lock(),
+                        swap_taken(),
+                        hostlink::g_refresh_hz.load(Ordering::Relaxed),
+                        panel_is_on,
+                    );
                     oscal[0] = g_swap_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u64;
                 } else if selector == 5 && inband.len() >= 0xac {
                     // SwapEnd(swap state)
@@ -9443,9 +9448,11 @@ mod tests {
     fn swap_begin_timeout_leaves_pending_frame_for_worker() {
         let state = Mutex::new(Swaps { pace: true, g_swaps: VecDeque::from([unfenced_frame()]), ..Default::default() });
         let taken = Condvar::new();
-        pace_swap_begin(state.lock().unwrap(), &taken, 0);
+        // The brightness socket tests can turn the shared panel off in parallel.
+        pace_swap_begin(state.lock().unwrap(), &taken, 0, || true);
+        pace_swap_begin(state.lock().unwrap(), &taken, 120, || false);
         assert_eq!(state.lock().unwrap().note.paced, 0);
-        pace_swap_begin(state.lock().unwrap(), &taken, 120);
+        pace_swap_begin(state.lock().unwrap(), &taken, 120, || true);
         let s = state.lock().unwrap();
         assert_eq!((s.note.paced, s.note.timeouts, s.producers), (1, 1, 0));
         assert_eq!(s.g_swaps.len(), 1);
@@ -9463,10 +9470,30 @@ mod tests {
                 s.g_swaps.pop_front();
                 taken.notify_all();
             });
-            pace_swap_begin(hold, &taken, 1);
+            pace_swap_begin(hold, &taken, 1, || true);
         });
         let s = state.lock().unwrap();
         assert_eq!((s.note.paced, s.note.timeouts, s.producers), (1, 0, 0));
+    }
+
+    #[test]
+    fn swap_begin_rechecks_panel_power_after_waking() {
+        let state = Mutex::new(Swaps { pace: true, g_swaps: VecDeque::from([unfenced_frame()]), ..Default::default() });
+        let taken = Condvar::new();
+        let powered = AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            let hold = state.lock().unwrap();
+            scope.spawn(|| {
+                let s = state.lock().unwrap();
+                assert_eq!(s.producers, 1);
+                powered.store(false, Ordering::Release);
+                taken.notify_all();
+            });
+            pace_swap_begin(hold, &taken, 1, || powered.load(Ordering::Acquire));
+        });
+        let s = state.lock().unwrap();
+        assert_eq!((s.note.paced, s.note.timeouts, s.producers), (1, 0, 0));
+        assert_eq!(s.g_swaps.len(), 1);
     }
 
     /// iDroid #3422: the host gives the last event to the GPU with the present; any before it are waited for here.

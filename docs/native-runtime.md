@@ -693,7 +693,10 @@ omit interactive Android frame hints. No timer redraws the clock on the host.
 
 Host-tested only, not booted. The `iomfb_aod_keeps_the_clock_surface_and_only_blanks_on_real_off`
 test drives both selectors with a queued frame and reads the actual `IDPW` messages
-on a socket. The S24 and S23 Ultra captures show 1 Hz requests but no held Off.
+on a socket. The `swap_begin` tests use independent panel state so a simultaneous
+brightness test cannot turn their panel off. They cover a pending frame at timeout,
+dequeue before present, bypass on Off and rechecking power after a wake.
+The S24 and S23 Ultra captures show 1 Hz requests but no held Off.
 On an updated phone, check for `display off asked during AOD -> panel stays in AOD`
 if iOS issues Off while armed. Verify two visible minute changes, 1 Hz
 `display vsync` when subscribed, power-key and supported double-tap wake, a real
