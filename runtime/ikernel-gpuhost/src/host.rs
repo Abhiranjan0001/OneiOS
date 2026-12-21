@@ -2119,13 +2119,37 @@ impl Host {
                     if !s.surfaces_in_place {
                         rp.result = K_IO_RETURN_UNSUPPORTED;
                     } else {
-                        rp.scalars_out = 1;
+                        rp.scalars_out = 2;
                         rp.out[0] = s.ram_size;
+                        rp.out[1] = gpulink::SURFACE_POLLING;
                         pass_fd = s.ram_fd;
                     }
                 }
                 gpulink::SURFACE_LOCK => {
                     rp.result = self.surface_lock(fd, rq.input[0] as u32, rq.input[1] != 0);
+                }
+                gpulink::SURFACE_POLL => {
+                    // Even a making, releasing or quarantined block still owns the pages.
+                    let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    rp.scalars_out = 1;
+                    for (i, &id) in rq.input[..rq.scalars_in as usize].iter().enumerate() {
+                        if !surf.surfaces.contains_key(&(id as u32)) {
+                            rp.out[0] |= 1 << i;
+                        }
+                    }
+                }
+                gpulink::SURFACE_CLIENT_GONE => {
+                    let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let id = rq.input[0];
+                    if rq.scalars_in != 1 || id == 0 || id > st.client_ids {
+                        rp.result = K_IO_RETURN_BAD_ARGUMENT;
+                    } else {
+                        // detach removes the final connection only after close_context.
+                        rp.scalars_out = 1;
+                        if !st.clients.contains_key(&id) {
+                            rp.out[0] = id;
+                        }
+                    }
                 }
                 gpulink::SURFACE_GONE => {
                     rp.result = self.surface_gone(fd, rq.input[0] as u32);
@@ -6402,6 +6426,7 @@ mod tests {
         );
         assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
         assert_eq!(rp.out[0], 1024 * 1024);
+        assert_eq!((rp.scalars_out, rp.out[1]), (2, gpulink::SURFACE_POLLING));
         assert!(ram_fd.is_some());
 
         // OPEN + OpenContext
@@ -6463,6 +6488,27 @@ mod tests {
         assert!(!h.host.surface_lock.lock().unwrap().surfaces[&77].written);
         assert!(h.host.surface_lock.lock().unwrap().writers.is_empty());
 
+        let mut poll = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::SURFACE_POLL,
+            scalars_in: 2,
+            scalars_out: 1,
+            ..Default::default()
+        };
+        poll.input[..2].copy_from_slice(&[77, 78]);
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &poll, &[]);
+        assert_eq!((rp.result, rp.scalars_out, rp.out[0]), (0, 1, 2));
+        let mut gone = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::SURFACE_CLIENT_GONE,
+            scalars_in: 1,
+            scalars_out: 1,
+            ..Default::default()
+        };
+        assert_eq!(h.rpc(client_fd.as_raw_fd(), &gone, &[]).0.result, K_IO_RETURN_BAD_ARGUMENT);
+        gone.input[0] = 1;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &gone, &[]);
+        assert_eq!((rp.result, rp.out[0]), (0, 0));
         // SurfaceBlockRelease + SurfaceGone
         let mut rq = gpulink::Request {
             magic: gpulink::MAGIC,
@@ -6475,6 +6521,7 @@ mod tests {
         let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
         assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
 
+        assert_eq!(h.rpc(client_fd.as_raw_fd(), &poll, &[]).0.out[0], 3);
         let mut rq =
             gpulink::Request { magic: gpulink::MAGIC, op: gpulink::SURFACE_GONE, scalars_in: 1, ..Default::default() };
         rq.input[0] = 77;

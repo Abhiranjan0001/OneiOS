@@ -3566,3 +3566,14 @@ In-place GPU blocks up to 4 MiB can be returned asynchronously when the
 allocator has headroom. At most eight returns are outstanding. Free stays
 in submission order and a worker reclaims only device-confirmed releases.
 Pressure or a missing worker keeps the synchronous path.
+
+### IOSurface release
+
+The iKernel guest keeps a last-released in-place surface out of the free
+list while its GPU block is busy. Releases and allocations retry up to 16
+ranges with a single host query. The guest thread can return to the
+deallocator that still owes the host a block release. Registration pins
+the mapping until the reply. A lost reply also requires the original
+client to drain before reuse. The host and guest still support legacy
+synchronous SurfaceGone. Host tests cover mixed busy/free batches and
+claim rotation. Device timing has not been validated.
