@@ -481,6 +481,9 @@ pub fn is_immutable_system_path(host_path: Option<&CStr>) -> bool {
         let n = prefix.len();
         rel.starts_with(prefix) && (rel.len() == n || rel[n] == b'/')
     };
+    if g_macos_ssv.load(Ordering::Relaxed) {
+        return is_macos_sealed_host_path(hp);
+    }
     matches(b"/System") || matches(b"/Applications") || matches(b"/usr") || matches(b"/bin") || matches(b"/sbin")
 }
 
@@ -623,16 +626,22 @@ fn default_owner(host_path: Option<&CStr>, fd: c_int, link: bool) -> (u32, u32) 
     } else {
         hp
     };
+    let mac = g_macos_ssv.load(Ordering::Relaxed);
+    let hp = hp.strip_prefix(path::root().to_bytes()).unwrap_or(hp);
+    if mac && matches!(hp, b"/Applications" | b"/Applications/") {
+        return (0, 80); // root:admin, only the Applications directory itself
+    }
+    let user = (501, if mac { 20 } else { 501 });
     if let Some(i) = find(hp, b"/private/var/mobile") {
         let m = &hp[i + 19..];
         if m.is_empty() || m[0] == b'/' {
-            return (501, 501);
+            return user;
         }
     }
     if let Some(i) = find(hp, b"/Users/") {
         let u = &hp[i + 7..];
         if !u.is_empty() && !u.starts_with(b"Shared") {
-            return (501, 501);
+            return user;
         }
     }
     (0, 0)
@@ -641,6 +650,11 @@ fn default_owner(host_path: Option<&CStr>, fd: c_int, link: bool) -> (u32, u32) 
 /// strstr: the first index of needle in hay.
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
+}
+
+pub(crate) fn recorded_mode(path: Option<&CStr>, fd: c_int) -> Option<u16> {
+    let mut mode = 0u16;
+    (getx(path, fd, true, kModeAttr, (&raw mut mode).cast(), 2) == 2).then_some(mode)
 }
 
 /// Guest file owner (kept in an xattr; the host's is the App's). A new file is its creator's.

@@ -192,6 +192,17 @@ AppleFSCompression can then keep the original data fork. There is no transparent
 decompressor in this guest filesystem. The host test checks that no attribute
 was written and the BOM bytes are unchanged. Android linked, no device run.
 
+## Finder copy permissions
+
+[iDroid #3215](https://github.com/tiann/iDroid/commit/d5a2e021)
+uses root and group admin (80) for the Mac Applications directory, root and
+wheel for unmarked children and user 501 with staff (20) in the home directory.
+An explicit root and wheel owner is preserved. Finder's metadata read rights
+no longer request write access to a sealed volume. Mac access checks include
+supplementary groups and apply a virtual mode to the opened inode before
+truncating. Host tests grant and revoke group access on real files, preserving
+the data on denial. Android linked, no Finder run.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

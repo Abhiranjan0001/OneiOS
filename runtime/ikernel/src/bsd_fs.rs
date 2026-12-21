@@ -686,7 +686,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
-                let result = host(libc::truncate(hp.as_ptr().cast(), a[1] as libc::off_t));
+                let result = crate::bsd::macos::truncate(cbuf(&hp), a[1] as libc::off_t);
                 if result.err == 0 {
                     revision::truncated(cbuf(&hp));
                 }

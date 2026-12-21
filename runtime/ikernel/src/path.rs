@@ -833,6 +833,88 @@ mod tests {
 
     /// iDroid #3515 to #3524: the checks XNU makes before it looks at a name or a buffer.
     #[test]
+    fn finder_checks_admin_groups_and_read_only_metadata() {
+        use crate::gen::*;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let root = test_root();
+        darwin::g_macos_ssv.store(true, std::sync::atomic::Ordering::Relaxed);
+        let apps = root.join("Applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        let hp = CString::new(apps.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(darwin::set_guest_mode(Some(&hp), -1, 0o775, true), 0);
+        let dir = c"/Applications".as_ptr() as u64;
+        let file = c"/Applications/staged".as_ptr() as u64;
+        let existing = apps.join("staged");
+        std::fs::write(&existing, b"staged").unwrap();
+        let item = CString::new(existing.as_os_str().as_encoded_bytes()).unwrap();
+        let stat = |call, what| {
+            let mut st = darwin::stat64_::default();
+            assert_eq!(syscall(call, &[what, &raw mut st as u64]), Sys::ok(0));
+            (st.uid, st.gid)
+        };
+        assert_eq!(stat(B_stat64, dir), (0, 80));
+        assert_eq!(stat(B_stat64, file), (0, 0));
+        let fd = syscall(B_open, &[dir, 0, 0]);
+        assert_eq!(fd.err, 0);
+        assert_eq!(darwin::set_owner(Some(&hp), -1, 0, 0, true, false), 0);
+        assert_eq!(stat(B_fstat64, fd.v0), (0, 0));
+        assert_eq!(darwin::set_owner(None, fd.v0 as c_int, 0, 80, true, false), 0);
+        assert_eq!(stat(B_stat64, dir), (0, 80));
+        assert_eq!(syscall(B_close, &[fd.v0]), Sys::ok(0));
+        assert_eq!(darwin::set_owner(Some(&item), -1, 0, 80, true, false), 0);
+        assert_eq!(darwin::set_guest_mode(Some(&item), -1, 0o460, true), 0);
+        // SAFETY: this isolated process has one guest task.
+        unsafe {
+            let cr = &mut *crate::proc::cred();
+            cr.euid = 501;
+            cr.ruid = 501;
+            cr.egid = 20;
+            cr.rgid = 20;
+        }
+        let check = |path: &CStr, flags: u32| {
+            let mut input = vec![0u8; 16];
+            input[0..4].copy_from_slice(&16u32.to_ne_bytes());
+            input[4..8].copy_from_slice(&flags.to_ne_bytes());
+            input.extend_from_slice(path.to_bytes_with_nul());
+            let mut result = -1i32;
+            assert_eq!(
+                syscall(B_access_extended, &[input.as_ptr() as u64, input.len() as u64, &raw mut result as u64, 501]),
+                Sys::ok(0)
+            );
+            result
+        };
+        for bit in [15, 17, 19] {
+            assert_eq!(check(c"/System", 1 << bit), 0);
+        }
+        for bit in [10, 12, 13, 14, 16, 18, 20] {
+            assert_eq!(check(c"/System", 1 << bit), darwin::EROFS_);
+        }
+        let trunc = (darwin::O_TRUNC_ | 1) as u64;
+        assert_eq!(check(c"/Applications", 2), darwin::EACCES_);
+        assert_eq!(syscall(B_open, &[file, trunc, 0]), Sys::fail(darwin::EACCES_));
+        assert_eq!(syscall(B_truncate, &[file, 1]), Sys::fail(darwin::EACCES_));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"staged");
+        // SAFETY: add the admin group without changing the primary group.
+        unsafe {
+            let cr = &mut *crate::proc::cred();
+            cr.groups[0] = 80;
+            cr.ngroups = 1;
+        }
+        assert_eq!(check(c"/Applications", 2), 0);
+        assert_eq!(syscall(B_access, &[dir, 2]), Sys::ok(0));
+        assert_eq!(syscall(B_truncate, &[file, 2]), Sys::ok(0));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"st");
+        let write = syscall(B_open, &[file, trunc, 0]);
+        assert_eq!(write.err, 0);
+        assert_eq!(syscall(B_close, &[write.v0]), Sys::ok(0));
+        assert!(std::fs::read(&existing).unwrap().is_empty());
+    }
+
+    #[test]
     fn unsupported_compression_keeps_the_data_fork() {
         use crate::gen::*;
         if !crate::kevent::tests::isolated_kevent_test() {

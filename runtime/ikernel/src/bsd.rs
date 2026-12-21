@@ -3,6 +3,7 @@
 //! Darwin BSD syscall dispatch and host translation (iDroid kernel/bsd.cpp).
 
 pub(crate) mod exec_pipes;
+pub(crate) mod macos;
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_void, CStr};
@@ -435,11 +436,20 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
                 lflags & O_NONBLOCK != 0,
             ));
         }
-        let fd = open(host_path.as_ptr(), lflags, if narrow { want | 0o600 } else { want });
+        let checked =
+            d::g_macos_ssv.load(Ordering::Relaxed) && lflags & O_PATH == 0 && (lflags & (O_TRUNC | O_ACCMODE)) != 0;
+        let open_flags = if checked { lflags & !O_TRUNC } else { lflags };
+        let fd = open(host_path.as_ptr(), open_flags, if narrow { want | 0o600 } else { want });
+        if fd >= 0 && checked {
+            if let Err(e) = macos::finish_open(fd, lflags) {
+                close(fd);
+                return Sys::fail(e);
+            }
+        }
         if fd >= 0 {
             bsd_fs::revision::opened(fd, host_path, lflags);
         }
-        if fd >= 0 && narrow {
+        if fd >= 0 && narrow && creating {
             d::set_guest_mode(None, fd, want, true);
         }
         if fd >= 0 && creating {
@@ -2499,7 +2509,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if link_itself && lstat(hp.as_ptr(), &mut st) == 0 && st.st_mode & S_IFMT == S_IFLNK {
                 return Sys::ok(0);
             }
-            host(access(hp.as_ptr(), amode))
+            macos::access(hp, amode, flags & d::AT_EACCESS_ as u32 != 0)
         },
         B_access_extended => unsafe {
             // (accessx_descriptor* entries, size, int* results, uid): descriptors {name offset,
@@ -2524,22 +2534,11 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     res = path::resolve(n, true, &mut hp, None, None);
                     if res == 0 {
                         let hp = cbuf(&hp);
-                        let mut mode = 0;
-                        if flags & ((1 << 9) | 4) != 0 {
-                            mode |= R_OK;
-                        }
-                        if flags & ((1 << 11) | 1) != 0 {
-                            mode |= X_OK;
-                        }
-                        if flags & (0x1ff400 | 2) & !(1 << 11) != 0 {
-                            mode |= W_OK;
-                        }
+                        let mode = macos::extended_mode(flags);
                         res = if mode & W_OK != 0 && d::is_macos_sealed_host_path(hp) {
                             d::EROFS_
-                        } else if access(hp.as_ptr(), mode) == 0 {
-                            0
                         } else {
-                            d::err(errno())
+                            macos::access(hp, mode, true).err
                         };
                     }
                 }
