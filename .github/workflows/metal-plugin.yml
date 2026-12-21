@@ -50,7 +50,7 @@ on:
         type: string
         default: NativeAdrenoMetal
       metal_runtime:
-        description: Metal runtime (empty: the device default, metal2vulkan-rt on iPad17,3; nativemetal: UniXNU/NativeMetal V2)
+        description: 'Metal runtime (empty: the device default, metal2vulkan-rt on iPad17,3; nativemetal: UniXNU/NativeMetal V2)'
         type: string
         default: ''
   workflow_dispatch:
@@ -60,7 +60,7 @@ on:
         required: true
         default: 'iPhone18,2 24B156'
       metal_runtime:
-        description: Metal runtime (empty: the device default; nativemetal: UniXNU/NativeMetal V2)
+        description: 'Metal runtime (empty: the device default; nativemetal: UniXNU/NativeMetal V2)'
         required: false
         default: ''
 permissions:
