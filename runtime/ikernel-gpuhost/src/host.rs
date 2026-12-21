@@ -33,6 +33,7 @@ use crate::rvg::{
 use crate::scanout;
 use crate::wire::*;
 
+mod affinity;
 mod peer_watch;
 use peer_watch::{PeerWait, Watcher, Watches};
 
@@ -476,6 +477,7 @@ impl PlacementScan {
     fn refresh<I: Iterator<Item = (i32, Vec<u8>)>>(
         &mut self,
         now: Instant,
+        refresh_plan: impl FnOnce() -> bool,
         discover: impl FnOnce() -> std::io::Result<I>,
         mut place: impl FnMut(i32) -> bool,
     ) {
@@ -483,6 +485,9 @@ impl PlacementScan {
             return;
         }
         self.last = Some(now);
+        if refresh_plan() {
+            self.placed.clear();
+        }
         let Ok(threads) = discover() else { return };
         self.placed = threads
             .filter(|(tid, comm)| is_hot_gpu_thread_comm(comm) && (self.placed.get(tid) == Some(comm) || place(*tid)))
@@ -493,131 +498,27 @@ impl PlacementScan {
 /// The big.LITTLE placement of this process's render/display threads: a thread that wakes per frame gets the render
 /// priority (`SCHED_OTHER` nice + `uclamp.min`, never realtime), and on a heterogeneous CPU the performance cores.
 struct GpuPerf {
-    has_p_cores: AtomicBool,
-    p_mask: Mutex<libc::cpu_set_t>,
+    plan: Mutex<Option<affinity::Plan>>,
     scan_lock: Mutex<PlacementScan>,
 }
 
 impl GpuPerf {
     fn new() -> Self {
-        Self {
-            has_p_cores: AtomicBool::new(false),
-            p_mask: Mutex::new(unsafe { std::mem::zeroed() }),
-            scan_lock: Mutex::default(),
-        }
+        Self { plan: Mutex::default(), scan_lock: Mutex::default() }
     }
 
     fn init(&self) {
-        struct Pol {
-            max_khz: i64,
-            mask: libc::cpu_set_t,
-        }
-        // A pinned creator can see fewer CPUs than other threads in this process.
-        let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        let mut known = false;
-        for entry in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
-            let Some(tid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
-            let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-            unsafe {
-                if libc::sched_getaffinity(tid, std::mem::size_of_val(&mask), &mut mask) == 0 {
-                    known = true;
-                    for cpu in 0..libc::CPU_SETSIZE as usize {
-                        if libc::CPU_ISSET(cpu, &mask) {
-                            libc::CPU_SET(cpu, &mut allowed);
-                        }
-                    }
-                }
-            }
-        }
-        let mut pols: Vec<Pol> = Vec::new();
-        let mut min_khz: i64 = 0;
-        let mut max_khz: i64 = 0;
-        if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu/cpufreq") {
-            for e in entries.flatten() {
-                if pols.len() >= 16 {
-                    break;
-                }
-                let name = e.file_name();
-                let name = name.to_string_lossy();
-                if !name.starts_with("policy") {
-                    continue;
-                }
-                let max_path = format!("/sys/devices/system/cpu/cpufreq/{name}/cpuinfo_max_freq");
-                let Ok(max_str) = std::fs::read_to_string(&max_path) else { continue };
-                let Ok(khz) = max_str.trim().parse::<i64>() else { continue };
-                if khz <= 0 {
-                    continue;
-                }
-                let rel_path = format!("/sys/devices/system/cpu/cpufreq/{name}/related_cpus");
-                let Ok(rel_str) = std::fs::read_to_string(&rel_path) else { continue };
-                let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-                unsafe { libc::CPU_ZERO(&mut mask) };
-                let mut count = 0;
-                for tok in rel_str.split(|c: char| c.is_ascii_whitespace() || c == ',') {
-                    if tok.is_empty() {
-                        continue;
-                    }
-                    let (a, b) = if let Some((lo, hi)) = tok.split_once('-') {
-                        let Ok(a) = lo.parse::<i64>() else { continue };
-                        let Ok(b) = hi.parse::<i64>() else { continue };
-                        (a, b)
-                    } else {
-                        let Ok(a) = tok.parse::<i64>() else { continue };
-                        (a, a)
-                    };
-                    for c in a..=b {
-                        if c >= 0 && (c as usize) < libc::CPU_SETSIZE as usize {
-                            unsafe {
-                                if (!known || libc::CPU_ISSET(c as usize, &allowed))
-                                    && !libc::CPU_ISSET(c as usize, &mask)
-                                {
-                                    libc::CPU_SET(c as usize, &mut mask);
-                                    count += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                if count > 0 {
-                    if min_khz == 0 || khz < min_khz {
-                        min_khz = khz;
-                    }
-                    if khz > max_khz {
-                        max_khz = khz;
-                    }
-                    pols.push(Pol { max_khz: khz, mask });
-                }
-            }
-        }
-        if pols.len() >= 2 && max_khz > min_khz + min_khz / 10 {
-            let mut p_mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-            unsafe { libc::CPU_ZERO(&mut p_mask) };
-            let mut p_cpus = 0;
-            for pol in &pols {
-                if pol.max_khz <= min_khz + min_khz / 20 {
-                    continue;
-                }
-                for c in 0..(libc::CPU_SETSIZE as usize) {
-                    unsafe {
-                        if libc::CPU_ISSET(c, &pol.mask) && !libc::CPU_ISSET(c, &p_mask) {
-                            libc::CPU_SET(c, &mut p_mask);
-                            p_cpus += 1;
-                        }
-                    }
-                }
-            }
-            *self.p_mask.lock().unwrap_or_else(|e| e.into_inner()) = p_mask;
-            self.has_p_cores.store(p_cpus >= 4, Ordering::Release);
-        }
+        *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = Some(affinity::Plan::read());
     }
 
     fn boost_tid(&self, tid: i32, nice_val: i32, uclamp_min: u32, pin_p: bool) -> bool {
         unsafe {
             let mut placed = libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, nice_val) == 0;
             placed &= sched_setattr_uclamp(tid, uclamp_min);
-            if pin_p && self.has_p_cores.load(Ordering::Acquire) {
-                let mask = *self.p_mask.lock().unwrap_or_else(|e| e.into_inner());
-                placed &= libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mask) == 0;
+            if pin_p {
+                if let Some(mask) = self.plan.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.mask) {
+                    placed &= libc::sched_setaffinity(tid, std::mem::size_of_val(&mask), &mask) == 0;
+                }
             }
             placed
         }
@@ -630,6 +531,7 @@ impl GpuPerf {
         let mut scan = self.scan_lock.lock().unwrap_or_else(|e| e.into_inner());
         scan.refresh(
             Instant::now(),
+            || self.plan.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(affinity::Plan::refresh),
             || {
                 Ok(std::fs::read_dir("/proc/self/task")?.filter_map(|entry| {
                     let entry = entry.ok()?;
@@ -7170,6 +7072,33 @@ mod tests {
     }
 
     #[test]
+    fn placement_restricted_cpuset_burst_skips_thread_discovery_during_cooldown() {
+        let mut scan = PlacementScan::default();
+        let start = Instant::now();
+        let mut discoveries = Vec::new();
+        let mut attempts = Vec::new();
+        for ms in (0..=300).step_by(10).chain([499, 500]) {
+            scan.refresh(
+                start + Duration::from_millis(ms),
+                || {
+                    assert!(matches!(ms, 0 | 500), "no mask reads inside the cooldown");
+                    false
+                },
+                || {
+                    discoveries.push(ms);
+                    Ok([(100, b"gpu-service".to_vec()), (101, b"rgfx-q-bg".to_vec())].into_iter())
+                },
+                |tid| {
+                    attempts.push((ms, tid));
+                    true
+                },
+            );
+        }
+        assert_eq!(discoveries, [0, 500]);
+        assert_eq!(attempts, [(0, 100)]);
+    }
+
+    #[test]
     fn placement_limits_discovery_and_retries_incomplete_or_changed_threads() {
         let mut scan = PlacementScan::default();
         let start = Instant::now();
@@ -7177,6 +7106,10 @@ mod tests {
         let mut refresh = |ms, name: &[u8]| {
             scan.refresh(
                 start + Duration::from_millis(ms),
+                || {
+                    assert_ne!(ms, 499, "a burst must not read affinity masks");
+                    ms == 2500
+                },
                 || {
                     assert_ne!(ms, 499, "a burst must not open /proc");
                     Ok([(1, name.to_vec()), (2, b"m2v-submit".to_vec()), (3, b"rgfx-q-bg".to_vec())].into_iter())
@@ -7193,7 +7126,8 @@ mod tests {
         refresh(1000, b"rgfx-q-ui");
         refresh(1500, b"rgfx-q-bg");
         refresh(2000, b"rgfx-q-ui");
-        assert_eq!(attempts, [(0, 1), (0, 2), (500, 2), (1000, 1), (2000, 1)]);
+        refresh(2500, b"rgfx-q-ui");
+        assert_eq!(attempts, [(0, 1), (0, 2), (500, 2), (1000, 1), (2000, 1), (2500, 1), (2500, 2)]);
     }
 
     #[test]

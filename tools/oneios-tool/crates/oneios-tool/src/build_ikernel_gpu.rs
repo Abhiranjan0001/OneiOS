@@ -1649,24 +1649,25 @@ int main() {}
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
         let m2v_dir = repo.join("userland/metal/ikernel-patches/metal2vulkan");
         let m2v = sorted_patch_files(&m2v_dir).unwrap();
-        let m2v_names: Vec<_> = m2v.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-        assert_eq!(
-            m2v_names,
-            [
-                "0001-OneiOS-set-rasterization-order-blend-flag-on-dynamic.patch",
-                "0002-OneiOS-add-RenderCommandEncoder-texture_barrier-rt-0.patch",
-                "0003-OneiOS-dynamic-feedback-loop-pre-move-layout-and-cro.patch",
-                "0004-OneiOS-protect-active-pass-attachments-from-mid-pass.patch",
-                "0005-OneiOS-allow-swizzled-unknown-usage-textures-and-1D-.patch",
-            ]
-        );
-        for (patch, marker) in m2v.iter().zip([
-            "color_blend_flags",
-            "pub fn texture_barrier",
-            "clear_owed",
-            "before_skipping",
-            "view_type_check",
-        ]) {
+        let expected = [
+            ("0001-OneiOS-set-rasterization-order-blend-flag-on-dynamic.patch", "color_blend_flags"),
+            ("0002-OneiOS-add-RenderCommandEncoder-texture_barrier-rt-0.patch", "pub fn texture_barrier"),
+            ("0003-OneiOS-dynamic-feedback-loop-pre-move-layout-and-cro.patch", "clear_owed"),
+            ("0004-OneiOS-protect-active-pass-attachments-from-mid-pass.patch", "before_skipping"),
+            ("0005-OneiOS-allow-swizzled-unknown-usage-textures-and-1D-.patch", "view_type_check"),
+            (
+                "0006-keep-general-layout-until-a-feedback-read.patch",
+                "let looped = feedback && !in_place && color.looped()",
+            ),
+            (
+                "0007-check-xr10-alpha-with-feedback-and-input-attachments.patch",
+                "fn every_device_fetches_a_surface_s_two_plane_alpha_through_inputs_or_feedback",
+            ),
+            ("0008-reset-recorded-submissions-on-device-reuse.patch", "fresh.submitted.remove(&handle)"),
+        ];
+        assert_eq!(m2v.len(), expected.len());
+        for (patch, (name, marker)) in m2v.iter().zip(expected) {
+            assert_eq!(patch.file_name().unwrap(), name);
             let body = fs::read_to_string(patch).unwrap();
             assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());
             assert!(body.contains(marker), "{}: {marker}", patch.display());

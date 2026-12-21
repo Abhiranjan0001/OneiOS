@@ -770,7 +770,7 @@ fn set_priority_properties(pid: i32, flags: u32, addr: u64, size: u64) -> Sys {
 }
 
 /// Returns true if n is one of the calls here, with its result in *out (declared in bsd.cpp).
-pub fn misc_call(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
+pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     *out = match n {
         B_memorystatus_available_memory => Sys::ok(crate::mig::self_limit_bytes_remaining()),
         B_memorystatus_control if a[0] as u32 == MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES => {
@@ -816,6 +816,18 @@ pub fn misc_call(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
         | B_coalition_ledger
         | B_objc_bp_assist_cfg_np
         | B_pid_shutdown_sockets => Sys::ok(0),
+        B_audit => {
+            // No guest audit trail is configured. Match XNU's disabled-audit
+            // path so a valid au_close from shutdown(8) can reach launchd.
+            // No copyin and no host audit or power operation.
+            if proc::cred_copy().euid != 0 {
+                Sys::fail(d::EPERM_)
+            } else if a[1] > 32767 {
+                Sys::fail(d::EINVAL_)
+            } else {
+                Sys::ok(0)
+            }
+        }
         B_auditon => auditon(a[0] as i32, a[1], a[2] as u32 as usize),
         B_setaudit_addr => setaudit_addr(a[0], a[1]),
         B_identitysvc => {
@@ -940,13 +952,11 @@ pub fn misc_call(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
             Sys::ok(0)
         }
         B_setrlimit => Sys::ok(0),
-        B_sigpending => {
-            if a[0] != 0 {
-                // SAFETY: guest supplies a writable 4-byte sigset_t pointer.
-                unsafe { write_guest(a[0], 0u32) };
-            }
-            Sys::ok(0)
-        }
+        B_sigpending => match crate::signals::guest_sigpending(c.th) {
+            Ok(set) if crate::trap::copy_out(a[0], ptr::from_ref(&set).cast(), size_of::<u32>()) => Sys::ok(0),
+            Ok(_) => Sys::fail(d::EFAULT_),
+            Err(e) => Sys::fail(e),
+        },
         B_task_read_for_pid | B_task_inspect_for_pid => Sys::fail(d::EPERM_),
         _ => return false,
     };
@@ -967,6 +977,60 @@ mod tests {
     use crate::shm;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn sigpending_writes_exactly_one_guest_mask_and_checks_the_destination() {
+        let page = crate::vm::test_guest_page();
+        // SAFETY: zeroed ThreadHost is an empty test fixture. The six bytes
+        // below are in this test's own guest page.
+        let mut th: crate::signals::ThreadHost = unsafe { core::mem::zeroed() };
+        let usr2 = 1u32 << 30;
+        th.pending_sigs = usr2 | 1;
+        th.guest_sigmask = usr2;
+        let query = |th: &mut crate::signals::ThreadHost, addr| {
+            let mut ctx = Ctx { uc: ptr::null_mut(), th };
+            let mut out = Sys::default();
+            assert!(misc_call(&mut ctx, B_sigpending, &[addr], &mut out));
+            out
+        };
+        // SAFETY: the mapping is private and writable until mprotect below.
+        unsafe {
+            write_guest(page, [0xa5u8; 6]);
+            assert_eq!(query(&mut th, page + 1), Sys::ok(0));
+            assert_eq!(read_guest::<u32>(page + 1), usr2);
+            assert_eq!((read_guest::<u8>(page), read_guest::<u8>(page + 5)), (0xa5, 0xa5));
+            assert_eq!(th.pending_sigs, usr2 | 1);
+            th.guest_sigmask = 0;
+            assert_eq!(query(&mut th, page + 1), Sys::ok(0));
+            assert_eq!(read_guest::<u32>(page + 1), 0);
+            assert_eq!(query(&mut th, 0), Sys::fail(d::EFAULT_));
+            assert_eq!(query(&mut th, crate::vm::kGuestHi - 3), Sys::fail(d::EFAULT_));
+            let len = crate::vm::kPage as usize;
+            assert_eq!(libc::mprotect(page as *mut _, len, libc::PROT_READ), 0);
+            assert_eq!(query(&mut th, page), Sys::fail(d::EFAULT_));
+            assert_eq!(libc::munmap(page as *mut _, len), 0);
+        }
+    }
+
+    #[test]
+    fn audit_record_observes_effective_identity_and_xnu_size_limit_without_reading_bytes() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        proc::init_first(27);
+        let submit = |len| {
+            let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+            let mut out = Sys::default();
+            assert!(misc_call(&mut ctx, B_audit, &[1, len], &mut out));
+            out
+        };
+        assert_eq!(submit(32767), Sys::ok(0));
+        assert_eq!(submit(32768), Sys::fail(d::EINVAL_));
+        assert_eq!(submit(u64::MAX), Sys::fail(d::EINVAL_));
+        assert_eq!(proc::assume_identity(501, 20), 0);
+        let identity_results = [submit(1), submit(32768)];
+        assert_eq!(proc::assume_identity(proc::kAuthIdNone, 0), 0);
+        assert_eq!(identity_results, [Sys::fail(d::EPERM_); 2]);
+    }
 
     #[test]
     fn runningboard_converts_signed_memory_limits_for_live_tasks() {

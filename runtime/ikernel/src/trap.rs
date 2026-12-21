@@ -77,27 +77,25 @@ impl Sys {
 /// memory, which is this process's memory).
 fn log_frames(tid: c_int, uc: *const ucontext_t) {
     let mut buf = [0u8; 1024];
-    let cap = buf.len();
+    let mut n = 0;
     // SAFETY: uc is the live frame; snprintf writes within the stated sizes; the frame records are checked to lie in
     // the guest range before they are read.
     unsafe {
         let m = &(*uc).uc_mcontext;
-        let mut n =
-            libc::snprintf(buf.as_mut_ptr().cast(), cap, c"[%d]   from %#llx lr %#llx".as_ptr(), tid, m.pc, m.regs[30]);
+        let header = crate::log::append(&mut buf, &mut n, |out, cap| {
+            libc::snprintf(out, cap, c"[%d]   from %#llx lr %#llx".as_ptr(), tid, m.pc, m.regs[30])
+        });
         let mut fp = m.regs[29];
         let mut i = 0;
-        while i < 24 && (fp & 7) == 0 && vm::range_in_guest(fp, 16) {
+        while header && i < 24 && (fp & 7) == 0 && vm::range_in_guest(fp, 16) {
             let f = core::ptr::read_unaligned(fp as *const [u64; 2]);
             if f[1] == 0 {
                 break;
             }
-            n += libc::snprintf(
-                buf.as_mut_ptr().add(n as usize).cast(),
-                cap - n as usize,
-                c" %#llx".as_ptr(),
-                f[1] & 0xffffffffff,
-            );
-            if n >= cap as c_int - 24 || f[0] <= fp {
+            let complete = crate::log::append(&mut buf, &mut n, |out, cap| {
+                libc::snprintf(out, cap, c" %#llx".as_ptr(), f[1] & 0xffffffffff)
+            });
+            if !complete || f[0] <= fp {
                 break;
             }
             fp = f[0];

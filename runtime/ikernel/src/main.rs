@@ -2,7 +2,7 @@
 
 //! kernel/main.cpp. ikernel: runs one iOS program from the firmware root with this process as its kernel.
 //!
-//!   ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... /guest/path [args...]
+//!   ikernel --root DIR [--casefold-volume PATH] [--direct-lookup] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... [--p-cores PROGRAMS] [--e-cores PROGRAMS] /guest/path [args...]
 //!   ikernel --root DIR --check-root
 //!
 //! Rust port of iDroid's kernel/ (tiann/iDroid 2340844). See PORTING.md. One module per kernel/ file.
@@ -155,7 +155,8 @@ mod main_cpp {
     fn usage() -> ! {
         let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... \
 [--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... \
-[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] \
+[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--casefold-volume PATH] [--direct-lookup] \
+[--p-cores PROGRAMS] [--e-cores PROGRAMS] \
 /guest/program [args...]\n       ikernel --root DIR --check-root\n";
         // SAFETY: plain system calls.
         unsafe {
@@ -254,11 +255,13 @@ mod main_cpp {
             let mut gpu_record: *const c_char = null();
             let mut gpu_host: *const c_char = null();
             let mut scratch: *const c_char = null();
+            let mut fold_volume: *const c_char = null();
             let mut battery_socket: *const c_char = null();
             let mut torch_socket: *const c_char = null();
             let mut carplay_socket: *const c_char = null();
             let mut avc_socket: *const c_char = null();
             let mut first_pid: c_int = -1;
+            let mut core_programs = crate::home_cores::Programs::default();
             let mut envs: [*const c_char; 64] = [null(); 64];
             let mut nenv = 0usize;
             envs[nenv] = c"PATH=/usr/bin:/bin:/usr/sbin:/sbin".as_ptr();
@@ -400,9 +403,20 @@ mod main_cpp {
                 } else if eq(a, c"--gpu-not") && has {
                     i += 1;
                     gpu::keep_from(cstr(arg(i)));
+                } else if eq(a, c"--direct-lookup") {
+                    path::DIRECT_LOOKUP.store(true, Ordering::Relaxed);
+                } else if eq(a, c"--casefold-volume") && has && fold_volume.is_null() {
+                    i += 1;
+                    fold_volume = arg(i);
                 } else if eq(a, c"--scratch") && has {
                     i += 1;
                     scratch = arg(i);
+                } else if eq(a, c"--p-cores") && has {
+                    i += 1;
+                    core_programs.performance = cstr(arg(i)).to_bytes();
+                } else if eq(a, c"--e-cores") && has {
+                    i += 1;
+                    core_programs.efficiency = cstr(arg(i)).to_bytes();
                 } else if eq(a, c"--only") && has {
                     i += 1;
                     let o = &mut *g_log_only.get();
@@ -473,6 +487,10 @@ mod main_cpp {
             // Determine System-volume seal policy once from the host-selected guest root and preserve it across all
             // guest fork/exec calls (never derived from guest Mach-O metadata).
             darwin::g_macos_ssv.store(identity::mac(), Ordering::Relaxed);
+            if !fold_volume.is_null() && !crate::bsd_fs::casefold::configure(cstr(fold_volume)) {
+                logf!("ikernel: --casefold-volume requires a casefold directory under /Users/darwin/");
+                usage();
+            }
             {
                 // The volume link's socket, beside the root (the app's files directory): a filesystem socket there
                 // is this app's alone, its directory being 0700.
@@ -513,7 +531,7 @@ mod main_cpp {
             crate::commpage::init_session();
             crate::features::init();
             shm::init();
-            crate::home_cores::init();
+            crate::home_cores::init(core_programs);
             battery::init(); // before the first fork: every guest process reads the same report
             crate::baseband::init();
             crate::brightness::init();

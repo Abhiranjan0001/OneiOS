@@ -12,7 +12,10 @@ use crate::brightness;
 use crate::global::{cbuf, Global};
 use crate::shm;
 
+mod acm;
 mod awdl;
+mod car_touch;
+mod pointer;
 mod time_sync;
 
 // Optional CLI override for the built-in panel geometry (--panel WxH[@PPI]); 0 falls back to identity::get().
@@ -198,6 +201,7 @@ struct ButtonReports {
     head: u32,
     count: u32,
     pending: [ButtonReport; 32],
+    car: car_touch::Shared,
 }
 static g_buttons: Global<*mut ButtonReports> = Global::new(core::ptr::null_mut());
 static g_pen_enabled: AtomicBool = AtomicBool::new(false);
@@ -994,7 +998,7 @@ fn strtoull0(t: &[u8]) -> u64 {
 
 // ---- registry ---------------------------------------------------------------------------------
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CStr};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -1012,19 +1016,22 @@ struct Node {
     props: Value,
     parent: c_int,
     children: Vec<c_int>,
+    car_touch: bool,
 }
 
 /// The C++'s per-process registry globals (made at the first load, read after it).
 struct Registry {
     g_nodes: Vec<Node>,
+    boot_uuid: Option<std::ffi::CString>,
     g_dt_root: c_int,
     g_battery: c_int, // the power source (kernel/battery.h)
     g_backlight: c_int,
+    g_car_touch: c_int,
 }
 
 impl Registry {
     const fn empty() -> Self {
-        Self { g_nodes: Vec::new(), g_dt_root: -1, g_battery: -1, g_backlight: -1 }
+        Self { g_nodes: Vec::new(), boot_uuid: None, g_dt_root: -1, g_battery: -1, g_backlight: -1, g_car_touch: -1 }
     }
 }
 
@@ -1679,6 +1686,7 @@ fn publish_boot_storage_device(nodes: &mut Vec<Node>) {
             parent,
             children: vec![disk as c_int],
             props: Value::default(),
+            car_touch: false,
         });
         nodes[parent as usize].children[slot] = index;
         nodes[disk].parent = index;
@@ -1908,6 +1916,17 @@ fn load_registry_once(build: impl FnOnce()) {
     let _hold = crate::lock::Hold::new(unsafe { &*REGISTRY_LOCK.get() });
     if !REGISTRY_READY.load(Ordering::Relaxed) {
         build();
+        let uuid = g_nodes().iter().find_map(|n| {
+            if n.cls != b"AppleAPFSVolume" || n.name != b"Macintosh HD" {
+                return None;
+            }
+            let id = n.props.get(b"UUID")?;
+            if id.t != T::kString || id.s.is_empty() {
+                return None;
+            }
+            std::ffi::CString::new(id.s.as_slice()).ok()
+        });
+        building_registry().boot_uuid = uuid;
         REGISTRY_READY.store(true, Ordering::Release);
     }
 }
@@ -1965,6 +1984,9 @@ fn build_registry() {
     add_virtual_services();
     if !crate::loader::is_macos() {
         time_sync::publish(building_nodes());
+        if identity::phone() && GUEST_LOCK_STATE == GUEST_NO_PASSCODE | GUEST_UNLOCKED_SINCE_BOOT {
+            acm::publish(building_nodes());
+        }
     }
     let mut i = 0;
     while i < g_nodes().len() && reg().g_battery < 0 {
@@ -1988,6 +2010,9 @@ fn build_registry() {
     add_codec();
     if crate::usb_mux::available() {
         add_usb_mux();
+    }
+    if identity::phone() {
+        car_touch::add_slot();
     }
     ilog!(kLoad, "IOKit registry: %zu nodes", g_nodes().len());
 }
@@ -2638,6 +2663,11 @@ fn node_properties<'a>(node: c_int, snapshot: &'a mut Value) -> &'a Value {
 }
 fn properties_for<'a>(node: c_int, snapshot: &'a mut Value, sample: bool) -> &'a Value {
     let props = &g_nodes()[node as usize].props;
+    if node == reg().g_car_touch {
+        *snapshot = props.clone();
+        car_touch::published().properties(snapshot);
+        return snapshot;
+    }
     if g_nodes()[node as usize].cls == b"RgfxAccelerator" {
         *snapshot = props.clone();
         let mut stats = Value::default();
@@ -2697,7 +2727,15 @@ fn plane_bit(plane: &[u8]) -> c_int {
 }
 
 fn children_in(i: c_int, bit: c_int) -> Vec<c_int> {
-    g_nodes()[i as usize].children.iter().copied().filter(|&c| g_nodes()[c as usize].planes & bit != 0).collect()
+    g_nodes()[i as usize]
+        .children
+        .iter()
+        .copied()
+        .filter(|&c| {
+            let n = &g_nodes()[c as usize];
+            n.planes & bit != 0 && car_touch::present(n)
+        })
+        .collect()
 }
 
 // IORegistryEntryCreateIterator supports independent recursive (1) and
@@ -2729,7 +2767,7 @@ fn registry_walk(nodes: &[Node], start: c_int, bit: c_int, options: u32) -> Vec<
     while let Some(current) = queue.pop_front() {
         let Some(node) = nodes.get(current as usize) else { continue };
         for &index in &node.children {
-            if nodes.get(index as usize).is_some_and(|entry| entry.planes & bit != 0) {
+            if nodes.get(index as usize).is_some_and(|entry| entry.planes & bit != 0 && car_touch::present(entry)) {
                 entries.push(index);
                 if recursive {
                     queue.push_back(index);
@@ -2789,7 +2827,7 @@ fn from_path(path: &[u8]) -> c_int {
             None => &rest[..],
         };
         for (k, n) in g_nodes().iter().enumerate() {
-            if n.planes & 1 != 0 && (n.name == last || n.cls == last) {
+            if n.planes & 1 != 0 && (n.name == last || n.cls == last) && car_touch::present(n) {
                 return k as c_int;
             }
         }
@@ -2859,6 +2897,9 @@ fn prop_match(props: &Value, want: &Value) -> bool {
 
 fn matches(i: c_int, m: &Value) -> bool {
     let n = &g_nodes()[i as usize];
+    if !car_touch::present(n) {
+        return false;
+    }
     // A program kept from the GPU finds no accelerator, and Metal gives it no device.
     if n.cls == b"RgfxAccelerator" && gpu::kept_from_here() {
         return false;
@@ -2902,7 +2943,7 @@ fn matches(i: c_int, m: &Value) -> bool {
         }
     }
     if let Some(v) = m.get(b"IOPropertyExistsMatch") {
-        if v.t == T::kString && n.props.get(&v.s).is_none() {
+        if v.t == T::kString && props.get(&v.s).is_none() {
             return false;
         }
     }
@@ -2912,7 +2953,7 @@ fn matches(i: c_int, m: &Value) -> bool {
         }
     }
     if let Some(v) = m.get(b"IORegistryEntryID") {
-        if v.num != n.id {
+        if v.num != car_touch::registry_id(car_touch::object_data(i)) {
             return false;
         }
     }
@@ -3035,11 +3076,24 @@ impl<T> ObjectList<T> {
 struct Iterator_ {
     items: Vec<c_int>,
     pos: AtomicUsize,
+    car_data: Option<u64>,
+    live: bool,
 }
 
 impl Iterator_ {
+    fn new(items: Vec<c_int>, live: bool) -> Self {
+        let car = reg().g_car_touch;
+        let car_data = (car >= 0 && items.contains(&car)).then(|| car_touch::object_data(car));
+        Self { items, pos: AtomicUsize::new(0), car_data, live }
+    }
+
     fn next(&self) -> Option<c_int> {
         self.items.get(self.pos.fetch_add(1, Ordering::Relaxed)).copied()
+    }
+
+    fn next_data(&self) -> Option<u64> {
+        let i = self.next()?;
+        Some(self.car_data.filter(|&data| data as c_int == i).unwrap_or(i as u64))
     }
 }
 
@@ -3054,6 +3108,7 @@ struct Connection {
 #[derive(Default)]
 struct ConnectionState {
     home_button: bool,
+    car: car_touch::Producer,
     report_queue: u64,
     fast_path: u64, // a FastPath client's mapping: u32 size, then the latest event
     frame_info: Option<Arc<FrameInfoClient>>,
@@ -3085,6 +3140,7 @@ impl Connection {
         // A parent worker may have held this private mutex and the client's
         // Arc at fork. Detach the child descriptors and forget that copy.
         let mut state = std::mem::take(self.state.get_mut().unwrap_or_else(|e| e.into_inner()));
+        state.car = car_touch::Producer::default();
         state.time_sync = None;
         if let Some(client) = state.awdl.take() {
             client.detach_after_fork();
@@ -3120,11 +3176,11 @@ fn object_port(node: c_int) -> u32 {
     if node < 0 {
         return 0;
     }
-    ipc::kobject_port(Kobj::kIoObject, node as u64)
+    ipc::kobject_port(Kobj::kIoObject, car_touch::object_data(node))
 }
 
 fn iterator_port(items: Vec<c_int>) -> u32 {
-    let index = iters().add(Iterator_ { items, pos: AtomicUsize::new(0) });
+    let index = iters().add(Iterator_::new(items, false));
     ipc::kobject_port(Kobj::kIoIterator, index as u64)
 }
 
@@ -3207,6 +3263,13 @@ impl Reader {
         // SAFETY: inside the bounds checked above.
         *type_ = unsafe { core::slice::from_raw_parts(self.p_, size as usize - 1) }.to_vec();
         self.p_ = self.p_.wrapping_add(padded as usize);
+        self.references(refs, wide)
+    }
+
+    fn references(&mut self, refs: &mut [u64; 8], wide: bool) -> bool {
+        if self.left() < 4 {
+            return false;
+        }
         let count = self.u32();
         let width: usize = if wide { 8 } else { 4 };
         if count as usize > refs.len() || self.left() < count as usize * width {
@@ -3261,16 +3324,19 @@ fn prop_bytes(v: &Value, out: &mut Vec<u8>) -> bool {
     }
 }
 
-// OOL replies keep their bytes alive until the reply is copied (synchronously).
-static g_ool: Global<Vec<u8>> = Global::new(Vec::new());
+thread_local! {
+    // The MIG descriptor outlives ReplySpec. kernel_send copies the bytes on this
+    // thread before the next request, while other threads can serve their own.
+    static PROPERTY_REPLY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
-fn ool_reply(out: &mut ReplySpec, bytes: &[u8]) {
-    // SAFETY: as the C++ global: the reply is copied before the next request of this thread's.
-    let o = unsafe { &mut *g_ool.get() };
-    *o = bytes.to_vec();
-    out.has_ool = true;
-    out.ool = o.as_ptr() as *const c_void;
-    out.ool_len = o.len() as u32;
+fn ool_reply(out: &mut ReplySpec, bytes: Vec<u8>) {
+    PROPERTY_REPLY.with_borrow_mut(|storage| {
+        *storage = bytes;
+        out.has_ool = true;
+        out.ool = storage.as_ptr().cast();
+        out.ool_len = storage.len() as u32;
+    });
 }
 
 // The display. A swap makes a surface the front buffer: the framebuffer holds it (it
@@ -4621,7 +4687,12 @@ fn iomfb_vsync_port(notify: &[u32; kIOMFBNotifyTypes]) -> u32 {
 }
 
 /// In a fork's child: the display's swaps are shown by a thread of the parent's.
+pub fn on_process_exit() {
+    car_touch::on_exit();
+}
+
 pub fn reset_after_fork() {
+    car_touch::reset_after_fork();
     g_swap_parsed.store(0, Ordering::Relaxed);
     g_touch_thread_boosted.store(false, Ordering::Relaxed);
     // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
@@ -4648,6 +4719,8 @@ pub fn reset_after_fork() {
     }
     // SAFETY: as above. Held, perhaps, by the parent's panel link, and its services' queues are the parent's.
     unsafe { core::ptr::write(g_hid_lock.get(), Mutex::new(HidState::new())) };
+    // SAFETY: the same single-threaded fork child owns the panel reader's new state.
+    unsafe { hostlink::pointer::reset_after_fork() };
     crate::baseband::reset_after_fork();
     crate::codec::reset_after_fork();
 }
@@ -4758,8 +4831,10 @@ struct HidState {
     hid: Vec<HidService>, // the services with a client
     ringer_on: bool,      // the switch's position: at ring until the host says otherwise
     fingers: [FingerState; 5],
+    car: car_touch::ReaderState,
     stylus: StylusState,
     trackpad: TrackpadState,
+    buttons: pointer::Buttons,
     touches: TouchesNote,
     motion_sequence: u32,
     device_motion_floor: u64,
@@ -4779,6 +4854,8 @@ impl HidState {
             hid: Vec::new(),
             ringer_on: true,
             fingers: [FingerState { down: false, from_edge: false, source: 0, x: 0.0, y: 0.0 }; 5],
+            car: car_touch::ReaderState::new(),
+            buttons: pointer::Buttons::new(),
             stylus: StylusState {
                 in_range: false,
                 touch: false,
@@ -4844,7 +4921,7 @@ fn hid_service_idx(st: &mut HidState, node: c_int) -> usize {
 }
 
 fn hid_service_for_idx(st: &HidState, page: u32, usage: u32) -> Option<usize> {
-    st.hid.iter().position(|h| h.usage_page == page && h.usage == usage)
+    st.hid.iter().position(|h| h.usage_page == page && h.usage == usage && h.node != reg().g_car_touch)
 }
 
 fn now_ns() -> u64 {
@@ -4932,6 +5009,9 @@ fn hid_enqueue(d: &HidService, data: &[u8]) {
     };
     let head = head_slot.load(Ordering::Acquire);
     let tail = tail_slot.load(Ordering::Acquire);
+    if head > kHidQueueSize || tail > kHidQueueSize {
+        return;
+    }
     let new_tail;
     if tail >= head {
         if tail + entry <= kHidQueueSize {
@@ -5066,19 +5146,21 @@ static g_touch_thread_boosted: AtomicBool = AtomicBool::new(false);
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
 fn touch_from_host(st: &mut HidState, hid_idx: usize, finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
-    if !g_touch_thread_boosted.swap(true, Ordering::Relaxed) {
+    let car = st.hid[hid_idx].node == reg().g_car_touch;
+    if !car && !g_touch_thread_boosted.swap(true, Ordering::Relaxed) {
         boost_interactive_thread();
     }
-    if finger >= 5 || phase > 3 {
+    let fingers: &mut [FingerState] = if car { &mut st.car.fingers } else { &mut st.fingers };
+    if finger as usize >= fingers.len() || phase > 3 {
         return;
     }
-    let f = &mut st.fingers[finger as usize];
+    let f = &mut fingers[finger as usize];
     if (phase == 0) == f.down {
         return; // a second down, or a move or up with no contact
     }
     match (finger, phase) {
-        (0, 0) => crate::home_cores::begin(),
-        (0, 2..) => crate::home_cores::end(),
+        (0, 0) if !car => crate::home_cores::begin(),
+        (0, 2..) if !car => crate::home_cores::end(),
         _ => {}
     }
     f.x = x.clamp(0.0, 1.0);
@@ -5105,7 +5187,7 @@ fn touch_from_host(st: &mut HidState, hid_idx: usize, finger: u32, phase: u32, x
     // recognizers read the flag from each sample, and one that needs some travel before it
     // begins (the Home gesture from the bottom edge) fails on moves without it.
     if phase == 0 {
-        f.from_edge = f.x < rim_x || f.x > 1.0 - rim_x || f.y < rim_y || f.y > 1.0 - rim_y;
+        f.from_edge = !car && (f.x < rim_x || f.x > 1.0 - rim_x || f.y < rim_y || f.y > 1.0 - rim_y);
     }
     if phase == 3 {
         change |= kCancel;
@@ -5115,7 +5197,7 @@ fn touch_from_host(st: &mut HidState, hid_idx: usize, finger: u32, phase: u32, x
     }
     let fx = f.x;
     let fy = f.y;
-    let any = st.fingers.iter().any(|g| g.down);
+    let any = fingers.iter().any(|g| g.down);
 
     #[repr(C, packed)]
     #[derive(Clone, Copy, Default)]
@@ -5127,8 +5209,12 @@ fn touch_from_host(st: &mut HidState, hid_idx: usize, finger: u32, phase: u32, x
     let arrived = commpage::absolute_time();
     let d = &mut st.hid[hid_idx];
     let ts = mach_time_of(&mut d.input_time, time_ns);
-    let sender = g_nodes()[d.node as usize].id;
-    if phase == 1 && log_on(Log::kFrames) {
+    let sender = if car {
+        car_touch::registry_id((u64::from(st.car.source) << 32) | d.node as u64)
+    } else {
+        g_nodes()[d.node as usize].id
+    };
+    if !car && phase == 1 && log_on(Log::kFrames) {
         touches_note(&mut st.touches, arrived, ts);
     }
     let head = HidEventHeader {
@@ -5149,8 +5235,8 @@ fn touch_from_host(st: &mut HidState, hid_idx: usize, finger: u32, phase: u32, x
         ..Default::default()
     };
     let mut n: usize = 1;
-    for k in 0..5u32 {
-        let g = st.fingers[k as usize];
+    for (k, g) in fingers.iter().enumerate() {
+        let k = k as u32;
         let changed = k == finger;
         if !g.down && !changed {
             continue;
@@ -5871,6 +5957,7 @@ fn hid_node_of(page: u32, usage: u32) -> c_int {
         let u = nd.props.get(b"PrimaryUsage");
         if matches!((p, u), (Some(p), Some(u)) if p.num == page as u64 && u.num == usage as u64)
             && conforms(nd, b"IOHIDEventService")
+            && !nd.car_touch
         {
             return n as c_int;
         }
@@ -5962,34 +6049,6 @@ fn motion_properties(node: c_int, rq: &Request) {
     ilog!(kMissing, "motion sensor %d (usage %#x): every %u us (runs at %u us)", m.sensor as c_int, m.usage, us, runs);
 }
 
-fn pointer_from_host(d: &mut HidService, dx: f64, dy: f64, button_mask: u32, time_ns: u64) {
-    #[repr(C, packed)]
-    struct PointerEntry {
-        h: HidEventHeader,
-        e: HidPointerEventData,
-    }
-    let q = PointerEntry {
-        h: HidEventHeader {
-            timestamp: mach_time_of(&mut d.input_time, time_ns),
-            sender: g_nodes()[d.node as usize].id,
-            options: 0, // relative
-            attribute_length: 0,
-            event_count: 1,
-        },
-        e: HidPointerEventData {
-            size: core::mem::size_of::<HidPointerEventData>() as u32,
-            type_: 17, // kIOHIDEventTypePointer
-            options: 0,
-            x: dx,
-            y: dy,
-            z: 0.0,
-            button_mask,
-            ..Default::default()
-        },
-    };
-    hid_enqueue(d, as_bytes(&q));
-}
-
 fn input_from_host(in_: &hostlink::Input) {
     if in_.kind == hostlink::input::kSensor && in_.a == hostlink::kAmbientLight as u32 {
         update_ambient_light(in_.x, in_.y, in_.z, in_.time_ns);
@@ -6012,8 +6071,16 @@ fn input_from_host(in_: &hostlink::Input) {
             }
         }
     }
-    if in_.kind == hostlink::input::kTouch || in_.kind == hostlink::input::kDisconnected {
-        if let Some(d_idx) = hid_service_for_idx(&st, kUsagePageDigitizer, kUsageTouchScreen) {
+    if in_.kind == hostlink::input::kPointer {
+        if let Some(idx) = hid_service_for_idx(&st, kUsagePageGenericDesktop, kUsagePointer) {
+            st.buttons.set(in_.source, in_.a);
+            pointer::send(&mut st, idx, (in_.x.into(), in_.y.into()), in_.b == 1, 0, in_.time_ns);
+        }
+        return;
+    }
+    if matches!(in_.kind, hostlink::input::kTouch | hostlink::input::kTrackpad | hostlink::input::kDisconnected) {
+        let screen = hid_service_for_idx(&st, kUsagePageDigitizer, kUsageTouchScreen);
+        if let Some(d_idx) = screen.filter(|_| in_.kind != hostlink::input::kTrackpad) {
             if in_.kind == hostlink::input::kDisconnected {
                 for i in 0..5u32 {
                     let f = st.fingers[i as usize];
@@ -6041,12 +6108,12 @@ fn input_from_host(in_: &hostlink::Input) {
             // Desktop pointer mode (no touchscreen digitizer): relative trackpad with tap-to-click,
             // tap-and-drag, two-finger right-click, and two-finger scroll.
             if in_.kind == hostlink::input::kDisconnected {
-                if (st.trackpad.down[0] || st.trackpad.down[1]) && st.trackpad.source == in_.source {
-                    if st.trackpad.dragging {
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, 0, in_.time_ns);
-                    }
-                    st.trackpad.down = [false; 2];
-                    st.trackpad.dragging = false;
+                let release = st.trackpad.source == in_.source && st.trackpad.dragging;
+                if st.trackpad.source == in_.source {
+                    st.trackpad = TrackpadState::default();
+                }
+                if st.buttons.set(in_.source, 0) || release {
+                    pointer::send(&mut st, p_idx, (0., 0.), false, 0, in_.time_ns);
                 }
                 return;
             }
@@ -6067,10 +6134,13 @@ fn input_from_host(in_: &hostlink::Input) {
             if in_.b == 0 {
                 // finger down
                 if !st.trackpad.down[0] && !st.trackpad.down[1] {
-                    let now =
-                        if in_.time_ns != 0 { in_.time_ns } else { mach_time_of(&mut st.hid[p_idx].input_time, 0) };
+                    let now = if in_.time_ns != 0 { in_.time_ns } else { now_ns() };
                     let last_tap = st.trackpad.last_tap_ns;
-                    let drag = fi == 0 && last_tap != 0 && now > last_tap && now - last_tap < 300_000_000;
+                    let drag = fi == 0
+                        && st.trackpad.source == in_.source
+                        && last_tap != 0
+                        && now > last_tap
+                        && now - last_tap < 300_000_000;
                     st.trackpad.source = in_.source;
                     st.trackpad.moved = false;
                     st.trackpad.two_finger = false;
@@ -6078,14 +6148,14 @@ fn input_from_host(in_: &hostlink::Input) {
                     st.trackpad.start_x = cx;
                     st.trackpad.start_y = cy;
                     if drag {
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, 1, in_.time_ns);
+                        pointer::send(&mut st, p_idx, (0., 0.), false, 0, in_.time_ns);
                     }
                 } else if st.trackpad.source != in_.source {
                     return;
                 } else {
                     if st.trackpad.dragging {
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, 0, in_.time_ns);
                         st.trackpad.dragging = false;
+                        pointer::send(&mut st, p_idx, (0., 0.), false, 0, in_.time_ns);
                     }
                     st.trackpad.two_finger = true;
                 }
@@ -6116,8 +6186,7 @@ fn input_from_host(in_: &hostlink::Input) {
                         wheel_from_host(&mut st.hid[p_idx], (dy * 0.12) as f32);
                     }
                 } else if fi == 0 && (dx != 0.0 || dy != 0.0) {
-                    let btn = u32::from(st.trackpad.dragging);
-                    pointer_from_host(&mut st.hid[p_idx], dx * 0.85, dy * 0.85, btn, in_.time_ns);
+                    pointer::send(&mut st, p_idx, (dx * 0.85, dy * 0.85), false, 0, in_.time_ns);
                 }
             } else {
                 // finger up / cancel
@@ -6125,19 +6194,19 @@ fn input_from_host(in_: &hostlink::Input) {
                 if !st.trackpad.down[0] && !st.trackpad.down[1] {
                     let tap = in_.b == 2 && !st.trackpad.moved;
                     if st.trackpad.dragging {
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, 0, in_.time_ns);
                         st.trackpad.dragging = false;
+                        pointer::send(&mut st, p_idx, (0., 0.), false, 0, in_.time_ns);
                         st.trackpad.last_tap_ns = 0;
                     } else if tap {
                         let btn = if st.trackpad.two_finger { 2 } else { 1 };
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, btn, in_.time_ns);
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, 0, in_.time_ns);
+                        pointer::send(&mut st, p_idx, (0., 0.), false, btn, in_.time_ns);
+                        pointer::send(&mut st, p_idx, (0., 0.), false, 0, in_.time_ns);
                         st.trackpad.last_tap_ns = if st.trackpad.two_finger {
                             0
                         } else if in_.time_ns != 0 {
                             in_.time_ns
                         } else {
-                            mach_time_of(&mut st.hid[p_idx].input_time, 0)
+                            now_ns()
                         };
                     } else {
                         st.trackpad.last_tap_ns = 0;
@@ -6387,7 +6456,10 @@ fn submit_button(report: ButtonReport) -> i32 {
 }
 
 extern "C" fn deliver_buttons(_: *mut c_void) -> *mut c_void {
+    let display_owner = car_touch::reader();
+    let mut source = 0;
     loop {
+        let mut action = None;
         let mut report = ButtonReport::default();
         let seen;
         let have;
@@ -6402,15 +6474,19 @@ extern "C" fn deliver_buttons(_: *mut c_void) -> *mut c_void {
                     report = (*b).pending[(*b).head as usize];
                     (*b).head = ((*b).head + 1) % (*b).pending.len() as u32;
                     (*b).count -= 1;
+                } else if display_owner {
+                    action = (*b).car.next(&mut source);
                 }
             }
-            if !have {
+            if !have && action.is_none() {
                 shm::wait(&(*b).changed, seen, -1, None);
                 continue;
             }
         }
         let mut st = hid_lock();
-        if let Some(idx) = hid_service_for_idx(&st, kUsagePageConsumer, kUsageConsumerControl) {
+        if let Some(action) = action {
+            car_touch::dispatch(&mut st, action);
+        } else if let Some(idx) = hid_service_for_idx(&st, kUsagePageConsumer, kUsageConsumerControl) {
             enqueue_key(&mut st.hid[idx], kUsagePageConsumer, 0x40, report.down, report.timestamp);
         }
     }
@@ -6429,18 +6505,30 @@ fn button_method(cn: &mut ConnectionState, selector: u32, scalars: &[u64], input
                 return kIOReturnBadArgument;
             }
             let Some(d) = props.get(b"ReportDescriptor") else { return kIOReturnUnsupported };
-            if d.t != T::kData || d.s.as_slice() != DESCRIPTOR {
+            if d.t != T::kData {
                 return kIOReturnUnsupported;
+            }
+            if cn.car.source != 0 {
+                return car_touch::EXCLUSIVE;
+            }
+            if d.s.as_slice() != DESCRIPTOR {
+                if cn.home_button || scalars.len() != 1 {
+                    return kIOReturnUnsupported;
+                }
+                return car_touch::create(cn, &props, &d.s);
             }
             cn.home_button = true;
             0
         }
         1 => {
-            cn.home_button = false;
+            car_touch::close(cn);
             0 // Terminate
         }
         2 => {
             // HandleReport
+            if cn.car.source != 0 {
+                return car_touch::report(&cn.car, scalars, input);
+            }
             if !cn.home_button {
                 return kIOReturnNoDevice;
             }
@@ -6450,7 +6538,7 @@ fn button_method(cn: &mut ConnectionState, selector: u32, scalars: &[u64], input
             submit_button(ButtonReport { timestamp: scalars[0], down: (input[0] & 1) != 0 })
         }
         4 => {
-            if cn.home_button {
+            if cn.home_button || car_touch::registered(&cn.car) {
                 0
             } else {
                 kIOReturnNoDevice // RegisterService
@@ -6604,6 +6692,12 @@ fn hash_bytes(s: &[u8]) -> u64 {
     h
 }
 
+/// The sealed Mac System volume, independent of the session identifier.
+pub(crate) fn boot_volume_uuid() -> Option<&'static CStr> {
+    load();
+    reg().boot_uuid.as_deref()
+}
+
 /// devfs: is `name` ("disk0s1", or "rdisk0s1" for the raw device) the node of a disk in
 /// the registry (an IOMedia with that BSD name)? Gives its device number.
 pub fn disk_node(name: &CStr, raw: &mut bool, rdev: &mut u32) -> bool {
@@ -6668,6 +6762,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
     }
     let cidx = rq.kobj_data as usize;
     let conn = if kind == Kobj::kIoConnect { conns().get(cidx) } else { None };
+    if node >= 0 && node == reg().g_car_touch && rq.id != 2871 && !car_touch::current(rq.kobj_data) {
+        out.ret = kIOReturnNoDevice;
+        return true;
+    }
     let iter = if kind == Kobj::kIoIterator { iters().get(cidx) } else { None };
     let need_node = |out: &mut ReplySpec| -> bool {
         if node < 0 {
@@ -6741,7 +6839,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
         }
         2802 => {
             // io_iterator_next
-            out.ports.push(iter.and_then(Iterator_::next).map_or(0, object_port));
+            let port = match iter {
+                Some(it) if it.live => car_touch::next(cidx, it),
+                Some(it) => it.next_data().map_or(0, |data| ipc::kobject_port(Kobj::kIoObject, data)),
+                None => 0,
+            };
+            out.ports.push(port);
             true
         }
         2803 => {
@@ -6795,12 +6898,16 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             true
         }
         2883 | 2884 | 2849 | 2868 => {
-            // io_service_add_notification(_bin, _64): current matches
+            // io_service_add_notification(_bin, _64): hotplug and current matches
             let type_ = rd.cstr();
             let ms = if rq.id == 2849 || rq.id == 2868 { rd.cstr() } else { rd.inband() };
             let mut m = Value::default();
             let mut found = Vec::new();
-            if parse_matching(&ms, &mut m)
+            let parsed = parse_matching(&ms, &mut m);
+            if parsed && car_touch::matching(&type_, &m, rq, &mut rd, out) {
+                return true;
+            }
+            if parsed
                 && matches!(
                     type_.as_slice(),
                     b"IOServiceFirstPublish" | b"IOServicePublish" | b"IOServiceFirstMatch" | b"IOServiceMatched"
@@ -6834,6 +6941,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             if node >= 0 && type_ == b"IOGeneralInterest" {
+                if node == reg().g_car_touch {
+                    car_touch::interest(rq, refs, out);
+                    return true;
+                }
                 if let Some(svc) = baseband_service_of_node(node) {
                     let notifier = crate::baseband::add_interest(svc, node as u64, rq.ports[0], &refs);
                     if notifier == 0 {
@@ -6928,7 +7039,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
         }
         2871 => {
             // io_registry_entry_get_registry_entry_id
-            out.u64(if node >= 0 { g_nodes()[node as usize].id } else { 0 });
+            out.u64(if node >= 0 { car_touch::registry_id(rq.kobj_data) } else { 0 });
             true
         }
         2813 | 2814 | 2833 | 2806 => {
@@ -7076,18 +7187,18 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 if buf != 0 && bufsize >= bytes.len() as u64 {
                     // SAFETY: caller-supplied guest output buffer of bufsize bytes.
                     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()) };
-                    ool_reply(out, &[]);
+                    ool_reply(out, Vec::new());
                     out.u64(bytes.len() as u64);
                     out.u32(0);
                     return true;
                 }
-                ool_reply(out, &bytes);
+                ool_reply(out, bytes);
                 out.u64(0);
-                out.u32(bytes.len() as u32);
+                out.u32(out.ool_len);
                 return true;
             }
-            ool_reply(out, &bytes);
-            out.u32(bytes.len() as u32);
+            ool_reply(out, bytes);
+            out.u32(out.ool_len);
             true
         }
         2811 | 2878 | 2888 => {
@@ -7128,18 +7239,18 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 if buf != 0 && bufsize >= bytes.len() as u64 {
                     // SAFETY: caller-supplied guest output buffer of bufsize bytes.
                     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()) };
-                    ool_reply(out, &[]);
+                    ool_reply(out, Vec::new());
                     out.u64(bytes.len() as u64);
                     out.u32(0);
                     return true;
                 }
-                ool_reply(out, &bytes);
+                ool_reply(out, bytes);
                 out.u64(0);
-                out.u32(bytes.len() as u32);
+                out.u32(out.ool_len);
                 return true;
             }
-            ool_reply(out, &bytes);
-            out.u32(bytes.len() as u32);
+            ool_reply(out, bytes);
+            out.u32(out.ool_len);
             true
         }
         2863 => {
@@ -7247,7 +7358,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             let mut state = c.state();
-            if state.home_button {
+            if state.home_button || state.car.source != 0 {
                 // An input-only user device never receives get/set-report requests.
                 if state.report_queue == 0 {
                     let mut addr: u64 = 0;
@@ -7263,13 +7374,16 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 out.u64(kHidQueueBytes as u64);
                 return true;
             }
-            drop(state);
             if !conforms(&g_nodes()[c_node as usize], b"IOHIDEventService") {
                 out.ret = kIOReturnUnsupported;
                 return true;
             }
             // The event queue.
             let mut st = hid_lock();
+            if c_node == reg().g_car_touch && st.car.owner != Some(cidx) {
+                out.ret = kIOReturnNoDevice;
+                return true;
+            }
             let h_idx = hid_service_idx(&mut st, c_node);
             if st.hid[h_idx].queue.is_null() {
                 let mut addr: u64 = 0;
@@ -7289,6 +7403,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 unsafe { *q = kHidQueueSize };
                 st.hid[h_idx].queue = q;
                 replay_environment_reading(&mut st.hid[h_idx]);
+                if c_node == reg().g_car_touch {
+                    state.report_queue = addr;
+                    car_touch::open_reader(&mut st, h_idx);
+                }
             }
             out.u64(st.hid[h_idx].queue as u64);
             out.u64(kHidQueueBytes as u64);
@@ -7364,6 +7482,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     }
                 } else if conforms(&g_nodes()[c_node as usize], b"IOHIDEventService") {
                     let mut st = hid_lock();
+                    if c_node == reg().g_car_touch && st.car.owner != Some(cidx) {
+                        out.ret = kIOReturnNoDevice;
+                        return true;
+                    }
                     let h_idx = hid_service_idx(&mut st, c_node);
                     let d = &mut st.hid[h_idx];
                     let port = if rq.nports != 0 { rq.ports[0] } else { 0 };
@@ -7371,6 +7493,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         d.notify_port = port;
                         d.environment_sequence = 0;
                         replay_environment_reading(d);
+                        car_touch::open_reader(&mut st, h_idx);
                     }
                 }
             }
@@ -7386,13 +7509,16 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     state.frame_info = None;
                     vsync_close(cidx);
                 }
-                if g_nodes()[c_node as usize].cls == b"IOHIDResource" {
+                if g_nodes()[c_node as usize].cls == b"IOHIDResource" || c_node == reg().g_car_touch {
+                    if c_node == reg().g_car_touch {
+                        car_touch::close_reader(&mut hid_lock(), cidx);
+                    }
                     let cn = &mut *state;
                     if cn.report_queue != 0 {
                         vm::deallocate(cn.report_queue, kHidQueueBytes as u64);
                     }
                     cn.report_queue = 0;
-                    cn.home_button = false;
+                    car_touch::close(cn);
                 }
                 release_fast_path(&mut state);
                 state.time_sync = None;
@@ -7465,6 +7591,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             let type_ = rd.u32();
+            if acm::local(&g_nodes()[node as usize]) && type_ != 0 {
+                out.ret = kIOReturnUnsupported;
+                return true;
+            }
             if time_sync::local(&g_nodes()[node as usize]) && !time_sync::supports(&g_nodes()[node as usize], type_) {
                 out.ret = kIOReturnUnsupported;
                 return true;
@@ -7548,6 +7678,31 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         return true;
                     }
                 }
+            }
+            if node == reg().g_car_touch {
+                if !car_touch::reader() || type_ != kHidEventServiceClientType {
+                    out.ret = kIOReturnUnsupported;
+                    return true;
+                }
+                let mut st = hid_lock();
+                if st.car.source != (rq.kobj_data >> 32) as u32 {
+                    out.ret = kIOReturnNoDevice;
+                    return true;
+                }
+                if st.car.owner.is_some() {
+                    out.ret = car_touch::EXCLUSIVE;
+                    return true;
+                }
+                let index = conns().add(Connection::new(node, type_));
+                let port = ipc::kobject_port(Kobj::kIoConnect, index as u64);
+                if port == 0 {
+                    out.ret = kIOReturnNoResources;
+                    return true;
+                }
+                st.car.owner = Some(index);
+                out.ports.push(port);
+                out.u32(0);
+                return true;
             }
             if conforms(&g_nodes()[node as usize], b"IOHIDEventService") && type_ == kHidFastPathClientType {
                 let m = motion_sensor_of_node(node);
@@ -7642,6 +7797,14 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             let async_ = rq.id == 2866;
             if let Some(cn) = conn {
                 let node = &g_nodes()[cn.node as usize];
+                if acm::local(node) {
+                    if async_ || cn.type_ != 0 {
+                        out.ret = kIOReturnUnsupported;
+                    } else if let Err(err) = acm::call(&rd, out) {
+                        out.ret = err;
+                    }
+                    return true;
+                }
                 if time_sync::local(node) {
                     let port = async_.then(|| if rq.nports == 0 { 0 } else { rq.ports[0] });
                     if let Err(err) = time_sync::call(node, cn.type_, &mut rd, out, &mut cn.state(), port) {
@@ -8323,7 +8486,7 @@ pub(crate) use tests::check_surface_output;
 mod tests {
     use super::*;
 
-    static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     // Called by the isolated IOSurface fork fixture while its state page is live.
     pub(crate) fn check_surface_output(id: u32, expected: &[u8]) {
@@ -8516,6 +8679,53 @@ mod tests {
     }
 
     #[test]
+    fn bootuuid_matches_the_mac_system_volume_or_reports_absence() {
+        use crate::trap::{Ctx, Sys};
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let saved = std::mem::replace(building_registry(), Registry::empty());
+        let loaded = REGISTRY_READY.swap(false, Ordering::AcqRel);
+        let name = b"kern.bootuuid";
+        let read = |value: &mut [u8; 64], size: &mut usize| {
+            let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+            crate::bsd_sysctl::sysctlbyname(
+                &mut ctx,
+                &[
+                    name.as_ptr() as u64,
+                    name.len() as u64,
+                    value.as_mut_ptr() as u64,
+                    core::ptr::from_mut(size) as u64,
+                    0,
+                    0,
+                ],
+            )
+        };
+        let media = |class: &[u8], name: &[u8], id: Value| {
+            let mut n = Node { cls: class.to_vec(), name: name.to_vec(), ..Node::default() };
+            set_prop(&mut n.props, b"UUID", id);
+            n
+        };
+        let mut value = [0x55; 64];
+        let mut size = value.len();
+        load_registry_once(|| {
+            building_nodes().extend([
+                media(b"AppleAPFSVolume", b"Data", vstr(b"data")),
+                media(b"AppleAPFSSnapshot", b"Macintosh HD", vstr(b"snapshot")),
+                media(b"AppleAPFSVolume", b"Macintosh HD", vbytes(b"wrong-type")),
+            ]);
+        });
+        assert_eq!(read(&mut value, &mut size), Sys::fail(crate::darwin::ENOENT_));
+        REGISTRY_READY.store(false, Ordering::Release);
+        let uuid = c"DAC03225-0000-4000-8000-00000000DA74";
+        load_registry_once(|| building_nodes().push(media(b"AppleAPFSVolume", b"Macintosh HD", vstr(uuid.to_bytes()))));
+        assert_eq!(read(&mut value, &mut size), Sys::ok(0));
+        assert_eq!(size, 37);
+        assert_eq!(&value[..size], uuid.to_bytes_with_nul());
+        assert_eq!(value[size], 0x55);
+        *building_registry() = saved;
+        REGISTRY_READY.store(loaded, Ordering::Release);
+    }
+
+    #[test]
     fn concurrent_readers_see_only_the_finished_registry() {
         let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         let saved = std::mem::replace(building_registry(), Registry::empty());
@@ -8661,6 +8871,53 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_registry_replies_keep_their_own_bytes_until_ipc_copies_them() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let mut tree = Registry::empty();
+        const READERS: usize = 4;
+        for i in 0..READERS {
+            let mut node = Node { cls: b"IOService".to_vec(), ..Node::default() };
+            set_prop(&mut node.props, b"serial", vbytes(&vec![i as u8; 71 + i * 257]));
+            tree.g_nodes.push(node);
+        }
+        let saved = std::mem::replace(building_registry(), tree);
+        let loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let ready = std::sync::Barrier::new(READERS);
+        let intact = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for index in 0..READERS {
+                let ready = &ready;
+                workers.push(scope.spawn(move || {
+                    let props = &g_nodes()[index].props;
+                    let binary = serialize(props);
+                    let mut text = Vec::new();
+                    xml(&mut text, props);
+                    text.push(0);
+                    let mut ok = true;
+                    for round in 0..64 {
+                        let (id, expected) = if (round + index) % 2 == 0 { (2811, &text) } else { (2878, &binary) };
+                        let req = Request { id, kobj_data: index as u64, ..Request::default() };
+                        let mut reply = ReplySpec::default();
+                        ok &= serve(Kobj::kIoObject, &req, &mut reply);
+                        // Hold every descriptor through the other three property reads.
+                        ready.wait();
+                        ok &= reply.ret == 0 && reply.has_ool && reply.ool_len as usize == expected.len();
+                        ok &= reply.payload == reply.ool_len.to_ne_bytes();
+                        ok &=
+                            PROPERTY_REPLY.with_borrow(|bytes| reply.ool == bytes.as_ptr().cast() && bytes == expected);
+                        ready.wait();
+                    }
+                    ok
+                }));
+            }
+            workers.into_iter().all(|worker| worker.join().unwrap())
+        });
+        *building_registry() = saved;
+        REGISTRY_READY.store(loaded, Ordering::Release);
+        assert!(intact);
+    }
+
+    #[test]
     fn concurrent_opens_keep_stable_connection_and_iterator_numbers() {
         let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -8694,8 +8951,7 @@ mod tests {
         };
         const THREADS: usize = 8;
         const COUNT: usize = 128;
-        let one_cursor =
-            iters().add(Iterator_ { items: (0..(THREADS * COUNT) as c_int).collect(), pos: AtomicUsize::new(0) });
+        let one_cursor = iters().add(Iterator_::new((0..(THREADS * COUNT) as c_int).collect(), false));
         let start = std::sync::Barrier::new(THREADS);
         let mut seen = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..THREADS)
@@ -8796,8 +9052,10 @@ mod tests {
                     ..Default::default()
                 }],
                 g_dt_root: -1,
+                boot_uuid: None,
                 g_battery: -1,
                 g_backlight: -1,
+                g_car_touch: -1,
             },
         );
         // SAFETY: this test has the exclusive registry fixture.

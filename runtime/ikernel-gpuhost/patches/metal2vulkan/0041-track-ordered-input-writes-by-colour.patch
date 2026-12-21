@@ -13,11 +13,12 @@ storage and command-list handling.
 Exercise the foreground and backdrop together, counting barriers and
 reading back every pixel after switching the input to the foreground.
 
+---
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 4a10884b09fabe72a60c2172b7b50ef225677a9b..1ae49b6d83401033048cb65339337be09a6f1a25 100644
+index 9c0c7d8b74f9ecc714a2155a6b944a25eec6c17b..bc3704b93098dfa71edfa3345b0992443e8f65e4 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -625,6 +625,9 @@ pub(crate) struct RenderCompiled {
+@@ -628,6 +628,9 @@ pub(crate) struct RenderCompiled {
      stages: Vec<Module>,
      /// The fixed-function state every `VkPipeline` of the content takes.
      fixed: Fixed,
@@ -27,7 +28,7 @@ index 4a10884b09fabe72a60c2172b7b50ef225677a9b..1ae49b6d83401033048cb65339337be0
      /// The content's `VkPipeline`s of [`stages`](Self::stages).
      cells: Cells,
      /// The graphics pipeline libraries every `VkPipeline` of the content links, its words twin's
-@@ -3027,12 +3030,23 @@ impl RenderCompiled {
+@@ -3073,12 +3076,23 @@ impl RenderCompiled {
                  return Err(error);
              }
          };
@@ -52,10 +53,10 @@ index 4a10884b09fabe72a60c2172b7b50ef225677a9b..1ae49b6d83401033048cb65339337be0
              parts: Parts::default(),
              named,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 07684dbf3f457c5f2335f99b3f4c104a46a8f790..6f8e691739f1e0eeec8b117e40054fe715d66ae8 100644
+index 88bb1dd61d1e77f4b239ececbf35f015c5388fc7..1d80c85340fa706465ffc1c5e0196cd078456ffb 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -582,6 +582,9 @@ struct InPlace {
+@@ -590,6 +590,9 @@ struct InPlace {
      /// Each slot of the fragment function of `Draws::in_place_textures` whose texture is such a
      /// colour's, with the colour.
      slots: Vec<(u32, u32)>,
@@ -65,7 +66,7 @@ index 07684dbf3f457c5f2335f99b3f4c104a46a8f790..6f8e691739f1e0eeec8b117e40054fe7
      /// One bit per colour attachment read in place, indexed by the Metal colour slot.
      colors: u8,
  }
-@@ -1089,10 +1092,9 @@ pub struct RenderCommandEncoder {
+@@ -1206,10 +1209,9 @@ pub struct RenderCommandEncoder {
      /// every begin or `interrupt()` restart) so the load-to-first-read barrier is never skipped
      /// after an ordinary draw or mid-pass restart.
      in_place_first_pending: bool,
@@ -79,7 +80,7 @@ index 07684dbf3f457c5f2335f99b3f4c104a46a8f790..6f8e691739f1e0eeec8b117e40054fe7
      /// Scissor cells an ordinary draw may have written since the last split restart.
      /// Until the first split, every cell requires a restart.
      fetch_hazards: u32,
-@@ -1226,7 +1228,7 @@ impl CommandBuffer {
+@@ -1344,7 +1346,7 @@ impl CommandBuffer {
                      in_place: InPlace::default(),
                      pixel_owed: false,
                      in_place_first_pending: true,
@@ -88,7 +89,7 @@ index 07684dbf3f457c5f2335f99b3f4c104a46a8f790..6f8e691739f1e0eeec8b117e40054fe7
                      fetch_hazards: FETCH_RESTART,
                      fetch_colors: 0,
                      fetch_tail: false,
-@@ -3253,7 +3255,7 @@ impl RenderCommandEncoder {
+@@ -3414,7 +3416,7 @@ impl RenderCommandEncoder {
      /// [`Metrics::attachment_in_place_reads`](crate::Metrics::attachment_in_place_reads).
      ///
      /// Err: as [`pixel_ordered`](Self::pixel_ordered).
@@ -97,7 +98,7 @@ index 07684dbf3f457c5f2335f99b3f4c104a46a8f790..6f8e691739f1e0eeec8b117e40054fe7
          // Even after an ordinary draw or a restart make the load visible to the first
          // input read. Rasterization order covers the later input reads in this subpass, except
          // after draws whose pipeline carries no rasterization-order flag (a fragment function
-@@ -3264,10 +3266,13 @@ impl RenderCommandEncoder {
+@@ -3425,10 +3427,13 @@ impl RenderCommandEncoder {
          self.pixel_owed = self.in_place_first_pending
              // Qualcomm's two-subpass path also needs the by-region barrier between reads.
              || (self.pixel_owed && (!self.core.raster_order || self.core.adreno_two_subpasses))
@@ -114,7 +115,7 @@ index 07684dbf3f457c5f2335f99b3f4c104a46a8f790..6f8e691739f1e0eeec8b117e40054fe7
          self.building().count(Metric::AttachmentInPlaceReads);
          Ok(())
      }
-@@ -3473,7 +3478,7 @@ impl RenderCommandEncoder {
+@@ -3629,7 +3634,7 @@ impl RenderCommandEncoder {
              self.owed,
              self.pixel_owed,
              self.in_place_unflagged,
@@ -123,7 +124,7 @@ index 07684dbf3f457c5f2335f99b3f4c104a46a8f790..6f8e691739f1e0eeec8b117e40054fe7
          self.interrupt(false, |building, _| {
              let command = building.ordered_command()?;
              building.barrier(command, Reach::Commands, Metric::OtherBarriers);
-@@ -3545,7 +3550,7 @@ impl RenderCommandEncoder {
+@@ -3701,7 +3706,7 @@ impl RenderCommandEncoder {
              self.owed,
              self.pixel_owed,
              self.in_place_unflagged,
@@ -132,7 +133,7 @@ index 07684dbf3f457c5f2335f99b3f4c104a46a8f790..6f8e691739f1e0eeec8b117e40054fe7
          self.interrupt(false, |building, core| {
              let command = building.ordered_command()?;
              let memory = [memory_barrier(Reach::Commands)];
-@@ -4971,7 +4976,8 @@ impl RenderCommandEncoder {
+@@ -5190,7 +5195,8 @@ impl RenderCommandEncoder {
          let strides = draws.strides;
          let planes = draws.planes;
          let inputs = draws.inputs && own_inputs;
@@ -142,7 +143,7 @@ index 07684dbf3f457c5f2335f99b3f4c104a46a8f790..6f8e691739f1e0eeec8b117e40054fe7
          let building = (self.building.as_deref())
              .expect("an encoder holds its command buffer's recording until it ends");
          // An execution's shape and its preprocess region, before anything is recorded.
-@@ -5044,12 +5050,13 @@ impl RenderCommandEncoder {
+@@ -5263,12 +5269,13 @@ impl RenderCommandEncoder {
          }
          // The first input-attachment barrier belongs to the subpass, after the load.
          self.rendering()?;
@@ -158,7 +159,7 @@ index 07684dbf3f457c5f2335f99b3f4c104a46a8f790..6f8e691739f1e0eeec8b117e40054fe7
              }
          }
          if inputs {
-@@ -5172,7 +5179,15 @@ impl RenderCommandEncoder {
+@@ -5391,7 +5398,15 @@ impl RenderCommandEncoder {
          // (`crate::render`) unless every pipeline of an ordered subpass takes it
          // (`Core::raster_order_all`); a later read of what an unflagged one wrote pays the
          // in-pass barrier.
@@ -175,15 +176,15 @@ index 07684dbf3f457c5f2335f99b3f4c104a46a8f790..6f8e691739f1e0eeec8b117e40054fe7
          if separate_fetches {
              self.fetch_colors = fetch_colors;
          }
-@@ -5919,6 +5934,7 @@ impl RenderCommandEncoder {
+@@ -6153,6 +6168,7 @@ impl RenderCommandEncoder {
              }
              if let Some(color) = self.in_place_color(draws, (table, slot, access), texture) {
                  found.in_place.slots.push((slot, color));
 +                found.in_place.slot_colors |= 1 << color;
                  continue;
              }
-             let readable = texture.attachment_reads()
-@@ -6796,7 +6812,7 @@ impl RenderCommandEncoder {
+             // Read from the vertex or the fragment function, never written, of an image a draw may
+@@ -7061,7 +7077,7 @@ impl RenderCommandEncoder {
          self.pixel_owed = false;
          self.wrote = false;
          self.in_place_first_pending = true;
@@ -192,7 +193,7 @@ index 07684dbf3f457c5f2335f99b3f4c104a46a8f790..6f8e691739f1e0eeec8b117e40054fe7
          (self.drew_here, self.fetch_hazards, self.fetch_tail) = (false, FETCH_RESTART, false);
          self.inputs_bound = false;
          self.dirty = ALL;
-@@ -6885,7 +6901,7 @@ impl RenderCommandEncoder {
+@@ -7150,7 +7166,7 @@ impl RenderCommandEncoder {
          unsafe { self.pass.begin(&core.device, self.command, true) };
          self.wrote = false;
          self.in_place_first_pending = true;
@@ -202,7 +203,7 @@ index 07684dbf3f457c5f2335f99b3f4c104a46a8f790..6f8e691739f1e0eeec8b117e40054fe7
          recorded
      }
 diff --git a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
-index b533c26e95183e084f5484e5788ae13ab55b3ffb..8f3d6fa773bd17e9fa4f2962048b1e33f95cc824 100644
+index b4e473af33763273065ebd780536f3c2e4c3719d..f87d4fc93239ac023541937f2b850bdf39d88961 100644
 --- a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
 @@ -27,6 +27,84 @@ mod on_device {
@@ -291,10 +292,10 @@ index b533c26e95183e084f5484e5788ae13ab55b3ffb..8f3d6fa773bd17e9fa4f2962048b1e33
      /// two reads by path, barriers, copies, new pipelines, waits and interruptions.
      fn two_reads(
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 1bd464afc0ad1ced90192be6d5a63107512fa4d6..2b56b8a7954164fa3f0e72e207e57ef809acd348 100644
+index e1e181df01562a4225530563402c319ff67d0c5f..4afcec3d9d6d57734ea07660d8ea069afec8ddad 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -649,6 +649,7 @@ labels! {
+@@ -660,6 +660,7 @@ labels! {
      ImportViewDmaBufsTime = "import_view_dma_bufs_time",
      ImportedAliases = "imported_aliases",
      InPlaceReads = "in_place_reads",

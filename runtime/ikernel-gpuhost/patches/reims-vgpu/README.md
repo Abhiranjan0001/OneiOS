@@ -1,10 +1,10 @@
 # Reims overlays for Android
 
-[iDroid PR 2242](https://github.com/tiann/iDroid/pull/2242) pins
-[Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817).
-The GPU builder rewrites 286 Linux configuration sites for Android, applies all 62 patches
-in [iDroid manifest order](https://github.com/tiann/iDroid/blob/225b97ce92c0cef265729273909509a414094b5b/gpu/patches/reims-vgpu/series),
-then the 22 numbered patches here, then the three
+[iDroid PR 4215](https://github.com/tiann/iDroid/pull/4215) pins
+[Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1).
+The GPU builder enables Linux configuration sites for Android, applies all 56 patches
+in [iDroid manifest order](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/patches/reims-vgpu/series),
+then the 24 numbered patches here, then the three
 [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
 The gaps in the numbering keep earlier patch references stable.
 
@@ -66,6 +66,8 @@ The 225b97ce pin adds eight manifest entries. Our patches apply unchanged, and a
 The replay checks source preparation only. See [GPU validation](../../../../docs/gpu.md)
 for device results.
 
-0026 carries the Reims half of [iDroid #4099](https://github.com/tiann/iDroid/pull/4099), paired with
-Metal 0032. 0027 checks the swapchain format suffix. 0028 verifies the host-memory fallback by checking
+The December 21 manifest supplies both halves of [iDroid #4099](https://github.com/tiann/iDroid/pull/4099).
+Reims entry 56 replaces local 0026, paired with Metal entry 90 in place of 0032.
+0010 retains the Main10 two-plane checks and 0013 scopes the KMS transfer to the actual draw.
+0027 checks the swapchain format suffix. 0028 verifies the host-memory fallback by checking
 the copy and both directions of a blit. Host-tested with isolated Vulkan tests on Radeon, not booted.

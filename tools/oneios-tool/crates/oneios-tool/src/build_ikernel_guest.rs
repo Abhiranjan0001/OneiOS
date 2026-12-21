@@ -43,7 +43,7 @@ const DEFAULT_PARTS: [GuestPart; 11] = [
     GuestPart::Netbench,
 ];
 
-const SHADER_TESTS: [&str; 4] = ["metaltri", "metalsurf", "metalblur", "metalfetch"];
+const SHADER_TESTS: [&str; 6] = ["metaltri", "metalsurf", "metalblur", "metalfetch", "metalroute", "metalxr"];
 
 const INSTALLER_HEADERS: [&str; 7] = [
     "guest/installer/adhoc_sign.h",
@@ -79,12 +79,40 @@ pub(crate) fn resolve_parts(requested: &[GuestPart]) -> Vec<GuestPart> {
     DEFAULT_PARTS.into_iter().filter(|part| requested.contains(part)).collect()
 }
 
+/// Supply Darwin 27 declarations missing from the Linux toolchain's iOS SDK.
+fn include_darwin27_fd_declarations(
+    cache: &Path,
+    flags: &mut Vec<String>,
+    extra_inputs: &mut Vec<PathBuf>,
+) -> Result<()> {
+    // The iOS 27 libSystem stubs export both calls. SDK 26.5 lacks the
+    // declarations and Darwin 27's O_CLOFORK (also in iDroid kernel/darwin.h).
+    const DECLS: &str = r#"#include <fcntl.h>
+#include <unistd.h>
+#ifndef O_CLOFORK
+#define O_CLOFORK 0x08000000
+extern int pipe2(int [2], int);
+extern int dup3(int, int, int);
+#endif
+"#;
+    let dir = cache.join("guest/include");
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let header = dir.join("bootfixes_sdk.h");
+    if fs::read_to_string(&header).ok().as_deref() != Some(DECLS) {
+        fs::write(&header, DECLS).map_err(|e| format!("{}: {e}", header.display()))?;
+    }
+    flags.extend(["-include".into(), header.display().to_string()]);
+    extra_inputs.push(header);
+    Ok(())
+}
+
 /// Extra link flags for a `tests/guest/<name>` program (from iDroid's `scripts/build-guest.sh`).
 /// Returns `None` when a shader-carrying Metal test needs `metaltri.metallib` and none is available.
 pub(crate) fn test_extra_flags(name: &str, metallib: Option<&Path>) -> Option<Vec<String>> {
     match name {
         "surfaceport" => Some(frameworks(["CoreFoundation", "IOSurface"])),
         "metaldev" | "metalpvrtc" => Some(frameworks(["Metal"])),
+        "metalrecord" => Some(frameworks(["Metal", "IOSurface", "CoreVideo"])),
         "motionattitude" => Some(frameworks(["UIKit", "CoreMotion", "CoreLocation"])),
         "postersnapshot" => Some(frameworks(["UIKit", "QuartzCore", "CoreGraphics"])),
         "tone" => Some(frameworks(["AVFAudio"])),
@@ -108,8 +136,9 @@ fn frameworks(names: impl IntoIterator<Item = &'static str>) -> Vec<String> {
 fn runtime_shader_test(src: &Path, cache: &Path, name: &str) -> Result<PathBuf> {
     let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
     let size = if name == "metalblur" { "lib_size" } else { "size" };
-    let data = format!("dispatch_data_create(lib, {size}, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT)");
-    let (input, argument) = if name == "metaltri" {
+    let bytes = if name == "metalroute" { "bytes" } else { "lib" };
+    let data = format!("dispatch_data_create({bytes}, {size}, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT)");
+    let (input, argument) = if matches!(name, "metaltri" | "metalroute" | "metalxr") {
         (replace_once(&raw, &format!("dispatch_data_t data = {data};"), "", name)?, "data")
     } else {
         (raw, data.as_str())
@@ -118,7 +147,7 @@ fn runtime_shader_test(src: &Path, cache: &Path, name: &str) -> Result<PathBuf> 
     let output = replace_once(
         &input,
         &format!("newLibraryWithData:{argument}"),
-        &format!("newLibraryWithSource:[[NSString alloc] initWithBytes:lib length:{size} encoding:NSUTF8StringEncoding] options:nil"),
+        &format!("newLibraryWithSource:[[NSString alloc] initWithBytes:{bytes} length:{size} encoding:NSUTF8StringEncoding] options:nil"),
         name,
     )?;
     let dir = cache.join("guest/shaders");
@@ -169,6 +198,25 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
     let multiport = source.contains("  CFStringRef unique;");
     // iDroid #2746 links guest/camera/encoder.m, which opens /dev/idroid-camera-encoder.
     // The Rust iKernel has no such device, so the camera unit leaves the encoder out.
+    // #4136 moved camera registration into the provider. Strip the pair together.
+    // Camera and avconferenced use OneiOS's paravirtual VideoToolbox service.
+    let standalone;
+    let source = if source.contains("#include \"encoder.h\"") {
+        let without_header = replace_once(source, "#include \"encoder.h\"\n", "", "camera encoder header")?;
+        standalone = replace_once(
+            &without_header,
+            concat!(
+                "__attribute__((constructor)) static void registerCameraEncoder(void) {\n",
+                "  registerVideoEncoder(kCMVideoCodecType_H264, nil);\n",
+                "}",
+            ),
+            "",
+            "camera encoder registration",
+        )?;
+        &standalone
+    } else {
+        source
+    };
     let encoder_hook = "extern bool cameraEncoderStarting(void);";
     let without_encoder;
     let source = if source.contains(encoder_hook) {
@@ -3615,25 +3663,8 @@ pub(crate) fn plan_units(
                             .collect();
                     flags.extend(extra);
                     flags.push("-lsqlite3".into());
-                    if matches!(name.as_str(), "bootfixes" | "kqclear") {
-                        // The iOS 27 libSystem stubs export both calls. SDK 26.5 lacks the
-                        // declarations and Darwin 27's O_CLOFORK (also in iDroid kernel/darwin.h).
-                        const DECLS: &str = r#"#include <fcntl.h>
-#include <unistd.h>
-#ifndef O_CLOFORK
-#define O_CLOFORK 0x08000000
-extern int pipe2(int [2], int);
-extern int dup3(int, int, int);
-#endif
-"#;
-                        let dir = cache.join("guest/include");
-                        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-                        let header = dir.join("bootfixes_sdk.h");
-                        if fs::read_to_string(&header).ok().as_deref() != Some(DECLS) {
-                            fs::write(&header, DECLS).map_err(|e| format!("{}: {e}", header.display()))?;
-                        }
-                        flags.extend(["-include".into(), header.display().to_string()]);
-                        extra_inputs.push(header);
+                    if matches!(name.as_str(), "bootfixes" | "kqclear" | "openlock") {
+                        include_darwin27_fd_declarations(cache, &mut flags, &mut extra_inputs)?;
                     }
                     let includes: &[&str] = match name.as_str() {
                         "installtxn" => {
@@ -3672,7 +3703,11 @@ extern int dup3(int, int, int);
                         .ok_or_else(|| format!("non-UTF-8 ABI test source {}", src.display()))?
                         .to_owned();
                     let bin_name = format!("abi-{name}");
-                    let extra_inputs = if abi_header.is_file() { vec![abi_header.clone()] } else { Vec::new() };
+                    let mut extra_inputs = if abi_header.is_file() { vec![abi_header.clone()] } else { Vec::new() };
+                    let mut flags = vec!["-O1".to_owned(), "-g".to_owned()];
+                    if name == "exec_pipe" {
+                        include_darwin27_fd_declarations(cache, &mut flags, &mut extra_inputs)?;
+                    }
                     units.push(GuestUnit {
                         cache_key: format!("abi-{name}"),
                         label: format!("tests/abi/{name}"),
@@ -3684,7 +3719,7 @@ extern int dup3(int, int, int);
                         expected_arch: "arm64e",
                         min_ios: ios_min.to_owned(),
                         target: target27.clone(),
-                        flags: ["-O1", "-g"].into_iter().map(str::to_owned).collect(),
+                        flags,
                         sign_id: bin_name,
                     });
                 }
@@ -4651,6 +4686,7 @@ int main(void) {
             ),
             ("tests/guest/hello.c", "int main(void) { return 0; }\n"),
             ("tests/guest/bootfixes.c", "int main(void) { return 0; }\n"),
+            ("tests/guest/openlock.c", "int main(void) { return 0; }\n"),
             ("tests/guest/kqclear.c", "int main(void) { return 0; }\n"),
             ("tests/guest/location.c", "int main(void) { return 0; }\n"),
             ("tests/guest/location-reader.entitlements", "<plist><dict/></plist>"),
@@ -4660,8 +4696,12 @@ int main(void) {
             ("tests/guest/metaltri.m", r#"getsectiondata(h,"__DATA","__metallib",&size);
 dispatch_data_t data = dispatch_data_create(lib, size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
 [device newLibraryWithData:data error:&error];"#),
+            ("tests/guest/metalroute.m", r#"getsectiondata(h,"__DATA","__metallib",&size);
+dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+[device newLibraryWithData:data error:NULL];"#),
             ("tests/guest/metaltri.metal", "kernel void k() {}\n"),
             ("tests/abi/abi.h", "// abi\n"),
+            ("tests/abi/exec_pipe.c", "int main(void) { return 0; }\n"),
             ("tests/abi/deadname.c", "int main(void) { return 0; }\n"),
         ] {
             let p = root.join(rel);
@@ -4762,7 +4802,10 @@ dispatch_data_t data = dispatch_data_create(lib, size, NULL, DISPATCH_DATA_DESTR
             test_extra_flags("atxwrite", None).unwrap(),
             ["-framework", "CoreGraphics", "-framework", "ImageIO", "-framework", "IOSurface"]
         );
-        assert!(test_extra_flags("metaltri", None).is_none());
+        assert_eq!(test_extra_flags("metalrecord", None).unwrap(), frameworks(["Metal", "IOSurface", "CoreVideo"]));
+        for test in ["metaltri", "metalroute", "metalxr"] {
+            assert!(test_extra_flags(test, None).is_none());
+        }
         let with_lib = test_extra_flags("metaltri", Some(Path::new("/cache/metaltri.metallib"))).unwrap();
         assert!(with_lib.iter().any(|f| f == "-Wl,-sectcreate,__DATA,__metallib,/cache/metaltri.metallib"));
         assert!(test_extra_flags("hello", None).unwrap().is_empty());
@@ -4785,6 +4828,10 @@ dispatch_data_t data = dispatch_data_create(lib, size, NULL, DISPATCH_DATA_DESTR
         assert!(shader.flags.iter().any(|s| s.contains("__DATA,__oneios_msl,")));
         assert_eq!(shader.extra_inputs, [dir.join("tests/guest/metaltri.metal")]);
 
+        let route = by_key("test-metalroute");
+        let source = fs::read_to_string(&route.sources[0]).unwrap();
+        assert!(source.contains("initWithBytes:bytes length:size") && !source.contains("dispatch_data_create"));
+        assert_eq!(route.extra_inputs, shader.extra_inputs);
         let bench = by_key("netbench");
         assert_eq!(bench.dest_rel, Path::new("bench/netbench-ios"));
         assert_eq!(bench.sign_id, "org.oneios.netbench");
@@ -4933,6 +4980,8 @@ dispatch_data_t data = dispatch_data_create(lib, size, NULL, DISPATCH_DATA_DESTR
         let header = cache.join("guest/include/bootfixes_sdk.h");
         assert_eq!(bootfixes.extra_inputs, std::slice::from_ref(&header));
         assert!(bootfixes.flags.ends_with(&["-include".into(), header.display().to_string()]));
+        assert_eq!(by_key("test-openlock").extra_inputs, std::slice::from_ref(&header));
+        assert_eq!(by_key("abi-exec_pipe").extra_inputs, [dir.join("tests/abi/abi.h"), header.clone()]);
         let kqclear = by_key("test-kqclear");
         assert_eq!(kqclear.extra_inputs, std::slice::from_ref(&header));
         assert!(kqclear.flags.ends_with(&["-include".into(), header.display().to_string()]));
@@ -5506,6 +5555,8 @@ int main(void) {
         };
 
         let patched = patch_camera_provider(&raw).expect("patch_camera_provider must succeed");
+        assert!(!patched.contains("\"encoder.h\""));
+        assert!(!patched.contains("registerVideoEncoder("));
         assert!(patched.contains("state->videoFormatNames.count > 0 && state->videoFPS > 0"));
         assert!(patched.contains("ONEIOS_OP_SET_FPS, (uint32_t)state->videoFPS"));
         assert!(!patched.contains("/dev/idroid-camera-ultrawide-stream"));

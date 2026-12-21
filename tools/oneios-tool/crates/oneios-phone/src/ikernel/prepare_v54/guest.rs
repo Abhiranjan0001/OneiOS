@@ -318,7 +318,9 @@ impl Payload {
         updates.push((STAMP, 0o600));
 
         oneios_fwprep::data::restore_wallpapers(root)?;
-        publish(cleanup, root, &updates)
+        publish(cleanup, root, &updates)?;
+        oneios_fwprep::data::seed_screen_recording(root);
+        Ok(())
     }
 }
 

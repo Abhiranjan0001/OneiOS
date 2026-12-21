@@ -24,6 +24,9 @@ release with this default).
 For native iKernel, [guest IOSurface ownership](port-handoff/wallpaper-guest.md)
 describes how process teardown releases abandoned mappings while preserving
 surviving clients and Mach rights.
+For a [bulk-only surface](../runtime/ikernel/PORTING.md#iosurface-attachment-publication),
+QuartzCore can copy an empty attachment dictionary before the first keyed
+write. The Rust IOSurface and IOKit host suites passed. Not booted.
 
 **Astronomy.** The native GPU host translates AegirPoster's BGR10_XR_sRGB
 requests (555) to BGR10_XR (554) for texture descriptors, views and render
@@ -3228,17 +3231,18 @@ IOSurface now supports cross-process keyed values, protects pending lookups
 from concurrent release and normalizes linear `&20h` to `2C0h` (RG16Float).
 
 With an xtool SDK and no offline Metal compiler, `oneios-tool build ikernel guest`
-embeds the pinned shader source in `metaltri`, `metalsurf`, `metalblur` and
-`metalfetch`. The tests call `newLibraryWithSource:options:error:` at runtime.
+embeds the pinned shader source in `metaltri`, `metalsurf`, `metalblur`, `metalfetch`,
+`metalroute` and `metalxr`. The tests call `newLibraryWithSource:options:error:` at runtime.
 The [build options](building.md#native-runtime-build-ikernel-and-phone-ikernel)
 still accept `IOS_METALLIB`. The S24 Ultra boot exercised the installed renderer.
-Only the host build and embedded bytes were verified for these four tests.
+The new guest tests are host-built only. `metalrecord` uses CoreVideo to check both
+planes of a padded recording surface after a Metal store.
 
-### Native Android GPU port, 15 December 2026
+### Native Android GPU port, 21 December 2026
 
-The native GPU stack follows the [iDroid c554e1d0 lock](https://github.com/tiann/iDroid/blob/c554e1d05e7e70794c91dd455c6fee82175e46c1/gpu/sources.lock).
-[Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817)
-and [Metal2Vulkan 13d88d6e](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec)
+The native GPU stack now follows the [iDroid 40914818 lock](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/sources.lock).
+[Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1)
+and [Metal2Vulkan e57bd01c](https://github.com/steelbrain/metal2vulkan/commit/e57bd01c3643bb89bf70814d7563ec0b1d899fa2)
 build together. The [patch inventory](port-handoff/gpu-patches.md) records which Android
 changes moved upstream and which still apply after each manifest. The Vulkan shim now
 links the [adapter](https://github.com/tiann/iDroid/pull/1550), and the Turnip build
@@ -3572,16 +3576,18 @@ phone-booted on the Fold5, so the Fold5 default is pending a boot A/B of
 
 The [route fixes](https://github.com/tiann/iDroid/commit/479a4068) pull scaled vertex attributes where
 fixed-function input lacks the format and use feedback for multisample reads on affected PowerVR builds
-(0030, 0031). [XR10 feedback](https://github.com/tiann/iDroid/commit/484c6744) needs both Metal 0032
-and Reims 0026. The later swizzle overlay retains the surface exception. Metal 0033 keeps an input-capable
+([manifest](port-handoff/gpu-patches.md) entries 88 and 89, formerly 0030 and 0031).
+[XR10 feedback](https://github.com/tiann/iDroid/commit/484c6744) needs both Metal entry 90
+and Reims entry 56, formerly Metal 0032 and Reims 0026. The later swizzle overlay retains
+the surface exception. Metal 0033 keeps an input-capable
 optimal image for a sampled 2D buffer target when linear placement would remove input attachments from
 the whole pass. Required in-place aliases stay strict. The PowerVR patch keeps its enum and test additions
 separate from the Mali ordering change in sibling patch 0029. Reims 0027 and 0028 cover the swapchain
 diagnostic and copied host views.
 
-Metal 0034 advances shader cache semantics to 2493. OneiOS 0018 had already used the upstream
-scaled-vertex fix’s 2492, so existing devices could otherwise retain cached pipeline refusals.
-0036 checks mixed native and shader-converted attributes and validates the emitted SPIR-V.
+The December 21 rebase supersedes Metal 0034 (shader cache semantics 2493).
+OneiOS 0018 uses 2509 on top of iDroid's 2508, invalidating stale pipeline refusals.
+Entry 88 includes the scaled-attribute regression previously carried as 0036.
 
 0035 preserves input support if the driver rejects the requested pitch after its format query succeeds.
 The indexed regression forces that refusal with a sampled buffer-backed target beside two render-only
@@ -3591,9 +3597,19 @@ clear and the first draw.
 On drivers supporting both ordered inputs and attachment feedback, including the bundled Turnip,
 userland Metal 0003 now selects each feedback layout **before** creating the Vulkan render pass.
 Previously the pass could specify `GENERAL` while the barriers and descriptors used the feedback
-layout. Metal 0037 matches the in-pass barrier to the subpass's feedback flags and shader read mask.
+layout. Manifest entry 73 matches the in-pass barrier to the subpass's feedback flags and
+shader read mask. Metal 0037 retains the second indexed draw regression.
 0038 resolves two-plane RGB8 fetches through the target's descriptor. The internal RGBA16Float image
 has no index of its own.
+
+At the [December 21 rebase](https://github.com/tiann/iDroid/pull/4215), userland 0006
+leaves aliasable buffer images and unified images in `GENERAL` through a clear.
+An actual feedback draw can switch layouts. This preserves vertex dependencies and
+avoids a redundant barrier pair. Userland 0007 checks the extra XR10 descriptor when
+feedback samples an alpha plane. Userland 0008 resets the test recorder's submission
+history for recycled Vulkan device handles. [Screen capture](https://github.com/tiann/iDroid/pull/4075)
+stores both planes of explicit YCbCr targets. The [mirroring change](https://github.com/tiann/iDroid/pull/4136)
+reduces arithmetic width where the YCbCr range permits it.
 
 Metal 0039 handles an explicit buffer read that overlaps a render target backed by a separate image.
 The GPU copies the live image back between renderings and restores its current layout. This lets
@@ -3618,7 +3634,31 @@ Check XR10 translucency after surface reuse.
 The ADPF worker creates both sessions with three quarters of the panel period and caps each roster at
 31 threads. Only the guest report can grow to reflect measured CPU time on an active app main thread.
 The compositor and SpringBoard are excluded from this measurement. The worker rotates through candidates
-and keeps one schedstat descriptor open. Placement intersects CPU policies with the union of task masks.
+and keeps one schedstat descriptor open.
+
+Before changing the host session the worker checks that each selected thread
+still belongs to the GPU host and fills vacated slots from the next live candidates.
+If a guest request fails, the worker checks guest names and membership once more.
+It retries a changed selection at full size before reducing the thread count,
+retains a matching session and closes an empty session
+([iDroid #4143](https://github.com/tiann/iDroid/pull/4143)).
+In a host test a guest app exited during creation. All nine remaining threads
+joined the session despite an advertised limit of five. To verify on device,
+compare `gpu-host: the frame hint:` session sizes and refusals while switching
+apps, and check that return to One UI closes both sessions.
+
+At GPU startup, CPU placement combines the affinity masks of live threads and intersects the
+result with online CPUs. The scan stops when every online CPU is covered. A pinned leader
+cannot hide a wider sibling. If no thread mask is readable, the host falls back to the process
+status mask, then to the online list. With no online list it scans all the tasks.
+This carries over [iDroid's CPU discovery changes](https://github.com/tiann/iDroid/commit/74917edc8738b4752c5c040e499995782de09186).
+The [GPU host](../runtime/ikernel-gpuhost/src/host/affinity.rs) refreshes its placement
+plan at most once every 500 ms on queue creation ([iDroid #4032](https://github.com/tiann/iDroid/commit/f8bb52b4)).
+A changed CPU set invalidates previous placements. Requests inside the interval
+reuse the result without reading thread masks. In a 64-thread test the unrestricted
+case needed one affinity read and the restricted case needed all 64. No task scan
+runs on present. Placement thresholds, normal scheduling and hint limits are unchanged.
+
 Host-tested only. Compare frame hint session sizes, frame intervals, Maps delivery times and thermal
 lines during identical pans. The report alone does not establish a frame rate improvement.
 

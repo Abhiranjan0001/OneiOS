@@ -1,5 +1,53 @@
 # iDroid GPU patch inventory
 
+## GPU compatibility at the December 21 iDroid update
+
+The [iDroid 40914818 lock](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/sources.lock)
+includes the [December 21 rebase](https://github.com/tiann/iDroid/pull/4215).
+The builder applies the full manifests and each local mail patch in order.
+
+| Component | Upstream base | iDroid | Runtime | Userland | Patches |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Reims](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1) | `e343e4c1` | 56 | 24 | 3 | 83 |
+| [Metal2Vulkan](https://github.com/steelbrain/metal2vulkan/commit/e57bd01c3643bb89bf70814d7563ec0b1d899fa2) | `e57bd01c` | 92 | 37 | 8 | 137 |
+| [Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa/-/commit/fe24cbaefe403aad62f8f4705612a68cbf68cc9a) | `fe24cbae` | 1 | 11 | 0 | 12 |
+
+Reims also has a separate preparation commit enabling its Linux configuration
+on Android. The [Reims mapping](../../runtime/ikernel-gpuhost/patches/reims-vgpu/README.md)
+and [Metal2Vulkan mapping](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md)
+list the superseded and adapted overlays. [Maps](https://github.com/tiann/iDroid/pull/4083)
+and [XR10](https://github.com/tiann/iDroid/pull/4099) now use the upstream entries.
+[ReplayKit](https://github.com/tiann/iDroid/pull/4075) and
+[AirPlay](https://github.com/tiann/iDroid/pull/4136) use Metal entries 86 and 92.
+They store both planes of explicit YCbCr targets and use 32-bit arithmetic where
+the conversion bounds permit. The host keeps the two-plane and Main10 adaptations.
+The [S23 Ultra overlays](../../runtime/ikernel-gpuhost/patches/metal2vulkan/README.md#ordered-input-barriers-on-the-galaxy-s23-ultra)
+from [OneiOS #472](https://github.com/akshaynexus/OneiOS/pull/472) remain
+separate patches 0041 and 0042 after the manifest.
+
+### Verification
+
+Clean `oneios-tool build ikernel gpu --gpu-parts sources` replay produced these
+Git trees. The second column includes Reims preparation where applicable.
+
+| Component | End of manifest | After local patches |
+| --- | --- | --- |
+| Reims | `8876856c6500fc1d6ade6fbb5545b1ecb28a7572` | `595d57de933f2a153cc1439156a72b587e880a89` |
+| Metal2Vulkan | `6d9b25bdfaeaeef5693a9042a3c4e133778fbfca` | `11b81db9d9898b09823f70d64e41f78333b31811` |
+| Mesa | `91a6dd8d579d2aac3cb0e64817798cbaca0dbe6d` | `10c68ecfb9c3014b0b11a5c22198a697e0f74b7c` |
+
+The Rust GPU host wire test passed against these Reims headers. The translator
+passed 2,792 tests with 18 ignored using `--test-threads=1`. A parallel run
+exposed interference on the shared relocation counter. The Metal2Vulkan runtime
+passed 395 tests with two ignored. The signed guest build
+includes `metalroute`, `metalrecord` and `metalxr`.
+`oneios-tool build ikernel gpu --gpu-parts lib,host,record,driver,bundle`
+built the Android library and compiler, host and recorder, Turnip and the signed
+79-object wire-v3 bundle. On the combined Metal2Vulkan tree, 91 Vulkan tests
+passed on lavapipe and the same 91 passed on the Radeon RX 6900 XT and
+GeForce RTX 2070 SUPER run. The selection covered framebuffer fetch, pass
+counts and two-plane YCbCr render targets. No phone boot.
+
 ## GPU compatibility at the December 20 iDroid update
 
 `oneios-tool build ikernel gpu` reads the [iDroid 60710777 source lock](https://github.com/tiann/iDroid/blob/60710777dd401b5d7846961d7ba6aebc6b7b0851/gpu/sources.lock).

@@ -13,6 +13,10 @@
 //! session says which ([`Coding`]).
 use crate::proto::{MEDIA_PIXFMT_H264, MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, MEDIA_PIXFMT_P010};
 
+/// OCDC and helper OPEN reserve this for the AVConference video-range
+/// screen stream. VideoToolbox and V4L2 numeric GOPs fit a signed int.
+pub const AIRPLAY_SCREEN_GOP: u32 = u32::MAX - 1;
+
 /// Rate control mode for an encoder session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BitrateMode {
@@ -47,7 +51,7 @@ pub struct EncoderConfig {
     pub bitrate_bps: u32,
     /// Keyframe interval in frames (`V4L2_CID_MPEG_VIDEO_GOP_SIZE` / `V4L2_CID_MPEG_VIDEO_H264_I_PERIOD`).
     /// `None` = backend default; `Some(0)` or `Some(1)` = all-intra (`i-frame-interval = 0`); `Some(n)` = GOP of `n`
-    /// frames.
+    /// frames. [`AIRPLAY_SCREEN_GOP`] leaves keyframe timing to the sender.
     pub gop_frames: Option<u32>,
     /// Frames per second (`VIDIOC_S_PARM` `timeperframe`), 0 = backend default (30).
     pub fps: u32,

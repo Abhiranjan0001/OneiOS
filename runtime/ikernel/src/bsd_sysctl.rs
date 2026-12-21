@@ -23,6 +23,7 @@ use crate::vm;
 /// enum class T plus struct Value: what a getter returns.
 #[derive(Clone, Copy)]
 enum Value {
+    Missing,
     Str(&'static CStr),
     I32(i64),
     I64(i64),
@@ -159,6 +160,7 @@ static kEntries: &[Entry] = &[
         Value::Timeval(timeval32x { sec: (us / 1_000_000) as i64, usec: (us % 1_000_000) as i32, pad: 0 })
     }),
     e!("kern.waketime", [0], || Value::Timeval(kZeroTimeval)),
+    e!("kern.ipc.maxsockbuf", [0], || i32(i64::from(crate::bsd_net::SB_MAX))),
     e!("kern.maxfilesperproc", [1, 29], || i32(10240)),
     e!("kern.maxprocperuid", [1, 30], || i32(1000)),
     e!("kern.usrstack64", [1, 59], || i64(0x170000000)),
@@ -187,6 +189,7 @@ static kEntries: &[Entry] = &[
     e!("kern.wq_max_threads", [0], || i32(512)),
     e!("kern.uuid", [0], || str(c"2E2AB47B-9C29-3D5B-9F11-2F6E6C2C1A27")),
     e!("kern.bootsessionuuid", [0], || str(crate::commpage::boot_session_uuid())),
+    e!("kern.bootuuid", [0], || crate::iokit::boot_volume_uuid().map_or(Value::Missing, str)),
     e!("kern.osvariant_status", [0], || i64(0)),
     e!("kern.dyld_system_flags", [0], || i64(0)),
     e!("kern.monotonicclock", [0], || i32(1)),
@@ -319,6 +322,7 @@ fn table_request(e: &Entry, a: &[u64]) -> Sys {
     let mut src: *const u8;
     let mut len: usize;
     match v {
+        Value::Missing => return Sys::fail(d::ENOENT_),
         Value::Str(s) => {
             src = s.as_ptr().cast();
             len = s.to_bytes().len() + 1;
@@ -519,6 +523,8 @@ const kKinfoProcSize: usize = 648;
 
 fn kinfo_proc(info: &proc::Info) -> [u8; kKinfoProcSize] {
     let mut b = [0u8; kKinfoProcSize];
+    b[..8].copy_from_slice(&(info.started_us / 1_000_000).to_ne_bytes());
+    b[8..12].copy_from_slice(&((info.started_us % 1_000_000) as u32).to_ne_bytes());
     let mut put = |off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_ne_bytes());
     put(32, 0x4); // p_flag: P_LP64
     put(40, info.pid as u32);
@@ -585,6 +591,45 @@ fn kern_proc_list(op: c_int, arg: u32, oldp: u64, oldlenp: u64) -> Sys {
     } else {
         Sys::ok(0)
     }
+}
+
+/// Darwin KERN_PROCARGS2. The caller may request just a prefix of the
+/// argument block. The path including its NUL is padded to eight bytes.
+fn kern_procargs2(pid: i32, oldp: u64, oldlenp: u64, newp: u64) -> Sys {
+    if newp != 0 {
+        return Sys::fail(d::EPERM_);
+    }
+    if oldlenp == 0 {
+        return if oldp == 0 { Sys::ok(0) } else { Sys::fail(d::EFAULT_) };
+    }
+    let mut cap = 0u64;
+    if oldp != 0 {
+        if !copy_in(core::ptr::addr_of_mut!(cap).cast(), oldlenp, 8) {
+            return Sys::fail(d::EFAULT_);
+        }
+        if !(5..=1_048_580).contains(&cap) {
+            return Sys::fail(d::EINVAL_);
+        }
+    }
+    let Some((path, saved)) = proc::exec_snapshot(pid) else { return Sys::fail(d::EINVAL_) };
+    let path = crate::global::cbuf(&path).to_bytes_with_nul();
+    let (argc, args) = if saved.argc == 0 { (1, path) } else { (saved.argc, saved.bytes()) };
+    let start = 4 + path.len().next_multiple_of(8);
+    let mut data = [0u8; 4 + 512 + 1024 + 1];
+    data[..4].copy_from_slice(&argc.to_ne_bytes());
+    data[4..4 + path.len()].copy_from_slice(path);
+    data[start..start + args.len()].copy_from_slice(args);
+    let mut size = (start + args.len() + 1) as u64;
+    if oldp != 0 {
+        size = size.min(cap);
+        if !copy_out(oldp, data.as_ptr().cast(), size as usize) {
+            return Sys::fail(d::EFAULT_);
+        }
+    }
+    if !copy_out_val(oldlenp, &size) {
+        return Sys::fail(d::EFAULT_);
+    }
+    Sys::ok(0)
 }
 
 /// sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
@@ -656,6 +701,9 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
             // SAFETY: as above, n ints.
             let full = unsafe { core::slice::from_raw_parts(namep, n as usize) };
             return net_mib(full, a[2], a[3]);
+        }
+        if n == 3 && name(0) == 1 && name(1) == 49 {
+            return kern_procargs2(name(2), a[2], a[3], a[4]);
         }
         if n == 4 && name(0) == 1 && name(1) == 14 && name(2) == 1 {
             // KERN_PROC, KERN_PROC_PID

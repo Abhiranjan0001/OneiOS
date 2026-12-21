@@ -21,6 +21,7 @@ use crate::threads;
 use crate::trap::{bsd_name, copy_in, copy_out, Ctx, Sys};
 
 pub(crate) mod attribution;
+pub(crate) mod casefold;
 pub(crate) mod revision;
 pub(crate) mod storage;
 
@@ -73,7 +74,7 @@ const MAC_MOUNTS: [Mount; 5] = [
 
 fn active_mounts() -> &'static [Mount] {
     if d::g_macos_ssv.load(Relaxed) {
-        &MAC_MOUNTS
+        casefold::mounts()
     } else if storage::has_update_volume() {
         &PHONE_MOUNTS
     } else if storage::capacity().is_some() {
@@ -148,22 +149,29 @@ unsafe fn fill_statfs(mount: Mount, host_path: &CStr, out: u64) {
 type PathBuf = [u8; path::kMax];
 
 fn fd_host_path(fd: c_int, out: &mut PathBuf) -> bool {
+    read_fd_path(fd, out).is_ok()
+}
+
+fn read_fd_path(fd: c_int, out: &mut PathBuf) -> Result<(), c_int> {
     let mut proc = [0u8; 64];
     unsafe {
         libc::snprintf(proc.as_mut_ptr().cast(), proc.len(), c"/proc/self/fd/%d".as_ptr(), fd);
-        let len = libc::readlink(proc.as_ptr().cast(), out.as_mut_ptr().cast(), out.len() - 1);
+        let len = libc::readlink(proc.as_ptr().cast(), out.as_mut_ptr().cast(), out.len());
         if len <= 0 {
-            return false;
+            return Err(d::EBADF_);
+        }
+        if len as usize == out.len() {
+            return Err(d::ENAMETOOLONG_);
         }
         out[len as usize] = 0;
     }
-    true
+    Ok(())
 }
 
 fn fd_guest_path(fd: c_int, out: &mut PathBuf) -> c_int {
     let mut host = [0; path::kMax];
-    if !fd_host_path(fd, &mut host) {
-        return d::EBADF_;
+    if let Err(e) = read_fd_path(fd, &mut host) {
+        return e;
     }
     let host = cbuf(&host).to_bytes();
     let guest = host.strip_prefix(path::root().to_bytes()).unwrap_or(host);
@@ -171,8 +179,22 @@ fn fd_guest_path(fd: c_int, out: &mut PathBuf) -> c_int {
     0
 }
 
-fn pthread_fchdir(fd: c_int) -> c_int {
-    if fd == -1 {
+fn directory_path(fd: c_int, host: &mut PathBuf) -> Result<(&CStr, &CStr), c_int> {
+    read_fd_path(fd, host)?;
+    let host = cbuf(host);
+    let root = path::root().to_bytes();
+    if root == b"/" {
+        return Ok((host, host));
+    }
+    match host.to_bytes().strip_prefix(root) {
+        Some([]) => Ok((c"/", host)),
+        Some(rest) if rest.starts_with(b"/") => Ok((cbuf(&host.to_bytes_with_nul()[root.len()..]), host)),
+        _ => Err(d::EACCES_),
+    }
+}
+
+fn chdir_fd(fd: c_int, thread: bool) -> c_int {
+    if thread && fd == -1 {
         return path::clear_thread_cwd();
     }
     // MetadataUtilities uses a real directory fd. Reject non-directories and
@@ -185,21 +207,11 @@ fn pthread_fchdir(fd: c_int) -> c_int {
         return d::ENOTDIR_;
     }
     let mut host = [0; path::kMax];
-    if !fd_host_path(fd, &mut host) {
-        return d::EBADF_;
-    }
-    let host = cbuf(&host);
-    let root = path::root().to_bytes();
-    let guest = if root == b"/" {
-        host
-    } else {
-        match host.to_bytes().strip_prefix(root) {
-            Some([]) => c"/",
-            Some(rest) if rest.starts_with(b"/") => cbuf(&host.to_bytes_with_nul()[root.len()..]),
-            _ => return d::EACCES_,
-        }
+    let (guest, canonical) = match directory_path(fd, &mut host) {
+        Ok(paths) => paths,
+        Err(e) => return e,
     };
-    path::thread_chdir(guest, Some(&st))
+    path::chdir_fd(guest, canonical, &st, thread)
 }
 
 fn at_path(dirfd: c_int, guest: &CStr, follow: bool, host: &mut PathBuf, resolved: Option<&mut PathBuf>) -> c_int {
@@ -329,7 +341,7 @@ pub fn fs_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     unsafe { fs_call_inner(c, n, a, out) }
 }
 
-unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
+unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     let mut hp = [0; path::kMax];
     let mut hp2 = [0; path::kMax];
     let mut guest = [0; path::kMax];
@@ -447,6 +459,8 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             let e = at(d::AT_FDCWD_, a[0], false, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
+            } else if casefold::held(cbuf(&hp)) {
+                Sys::fail(d::EBUSY_)
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
@@ -459,6 +473,8 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             let e = at(if isat { a[0] as c_int } else { d::AT_FDCWD_ }, a[usize::from(isat)], false, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
+            } else if casefold::held(cbuf(&hp)) {
+                Sys::fail(d::EBUSY_)
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
@@ -486,6 +502,10 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             let e = if e != 0 { e } else { at(fd2, a[if isat { 3 } else { 1 }], false, &mut hp2, None) };
             if e != 0 {
                 Sys::fail(e)
+            } else if casefold::held(cbuf(&hp)) || casefold::held(cbuf(&hp2)) {
+                Sys::fail(d::EBUSY_)
+            } else if casefold::crosses(cbuf(&hp), cbuf(&hp2)) {
+                Sys::fail(d::EXDEV_)
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) || d::is_macos_sealed_host_path(cbuf(&hp2)) {
                 Sys::fail(d::EROFS_)
             } else {
@@ -540,7 +560,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 Sys::fail(e)
             } else if d::is_macos_sealed_host_path(cbuf(&hp2)) {
                 Sys::fail(d::EROFS_)
-            } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
+            } else if d::is_macos_sealed_host_path(cbuf(&hp)) || casefold::crosses(cbuf(&hp), cbuf(&hp2)) {
                 Sys::fail(d::EXDEV_)
             } else if libc::link(hp.as_ptr().cast(), hp2.as_ptr().cast()) == 0 {
                 Sys::ok(0)
@@ -686,7 +706,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
-                let result = host(libc::truncate(hp.as_ptr().cast(), a[1] as libc::off_t));
+                let result = crate::bsd::macos::truncate(cbuf(&hp), a[1] as libc::off_t);
                 if result.err == 0 {
                     revision::truncated(cbuf(&hp));
                 }
@@ -729,7 +749,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
         B_sync => Sys::ok(0),
         B___pthread_chdir | B___pthread_fchdir => {
             let error = if n == B___pthread_fchdir {
-                pthread_fchdir(a[0] as c_int)
+                chdir_fd(a[0] as c_int, true)
             } else {
                 let mut name = [0; K_DARWIN_PATH_MAX];
                 let error = copy_in_path(a[0], &mut name);
@@ -758,16 +778,11 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             }
         }
         B_fchdir => {
-            let e = fd_guest_path(a[0] as c_int, &mut guest);
+            let e = chdir_fd(a[0] as c_int, false);
             if e != 0 {
                 Sys::fail(e)
             } else {
-                let e = path::chdir(cbuf(&guest));
-                if e != 0 {
-                    Sys::fail(e)
-                } else {
-                    Sys::ok(0)
-                }
+                Sys::ok(0)
             }
         }
         B_pipe => {
@@ -788,7 +803,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 let lflags = (if (flags & d::O_NONBLOCK_) != 0 { libc::O_NONBLOCK } else { 0 })
                     | (if (flags & d::O_CLOEXEC_) != 0 { libc::O_CLOEXEC } else { 0 });
                 let mut fds = [0 as c_int; 2];
-                if libc::pipe2(fds.as_mut_ptr(), lflags) != 0 {
+                if crate::bsd::exec_pipes::pipe2(&mut fds, lflags) != 0 {
                     Sys::fail(d::err(errno()))
                 } else {
                     Sys::ok2(fds[0] as u64, fds[1] as u64)
@@ -796,7 +811,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             }
         }
         B_poll | B_poll_nocancel => do_poll(a),
-        B_select | B_select_nocancel | B_pselect | B_pselect_nocancel => do_select(n, a),
+        B_select | B_select_nocancel | B_pselect | B_pselect_nocancel => do_select(c, n, a),
         B_flock => do_flock(a[0] as c_int, a[1] as c_int),
         B_getdtablesize => Sys::ok(1000),
         // umask_extended(newmask, xsecurity): XNU sets the mask and does not look at xsecurity.
@@ -818,6 +833,25 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 host(libc::mkfifo(hp.as_ptr().cast(), mode as libc::mode_t))
             }
         }
+        B_pathconf | B_fpathconf if a[1] == 11 && d::g_macos_ssv.load(Relaxed) => {
+            let mut st = zeroed::<libc::stat>();
+            let fd = if n == B_fpathconf { a[0] as c_int } else { -1 };
+            let result = if n == B_fpathconf {
+                libc::fstat(fd, &mut st)
+            } else {
+                let e = at(d::AT_FDCWD_, a[0], true, &mut hp, None);
+                if e != 0 {
+                    *out = Sys::fail(e);
+                    return true;
+                }
+                libc::stat(hp.as_ptr().cast(), &mut st)
+            };
+            if result != 0 {
+                Sys::fail(d::err(errno()))
+            } else {
+                Sys::ok(u64::from(!casefold::folds_names(cbuf(&hp), fd, st.st_mode)))
+            }
+        }
         B_pathconf | B_fpathconf => {
             // _PC_LINK_MAX 1, NAME_MAX 4, PATH_MAX 5, PIPE_BUF 6, CASE_SENSITIVE 11, ...
             const K_VALS: [i64; 14] = [0, 32767, 255, 255, 255, 1024, 512, 1, 0, 0, 0, 1, 1, 64];
@@ -833,7 +867,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 } else {
                     path::resolve(cbuf(&guest), true, &mut hp, None, None);
                     match AttrList::copy_in(a[1]) {
-                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[2], a[3], a[4], fd),
+                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[2], a[3], a[4], fd, None),
                         None => Sys::fail(d::EFAULT_),
                     }
                 }
@@ -846,7 +880,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                     Sys::fail(e)
                 } else {
                     match AttrList::copy_in(a[i + 1]) {
-                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[i + 2], a[i + 3], options, -1),
+                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[i + 2], a[i + 3], options, -1, None),
                         None => Sys::fail(d::EFAULT_),
                     }
                 }
@@ -870,7 +904,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 ))
             }
         }
-        B_sem_open | B_sem_unlink => do_sem_open(n, a, &mut hp),
+        B_sem_open | B_sem_unlink => do_sem_open(n, a, path::shm_dir(), &mut hp),
         B_sem_close => host(libc::close(a[0] as c_int)),
         B_sem_wait | B_sem_wait_nocancel | B_sem_trywait | B_sem_post => do_sem_op(n, a),
         B_getattrlistbulk => do_getattrlistbulk(a),
@@ -903,70 +937,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 }
             }
         }
-        B_setxattr | B_fsetxattr => {
-            let mut nm = [0u8; 256];
-            let e = xattr_name(CStr::from_ptr(a[1] as *const c_char), &mut nm);
-            if e != 0 {
-                Sys::fail(e)
-            } else {
-                let r = if n == B_fsetxattr {
-                    if d::is_macos_sealed_fd(a[0] as c_int) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::fsetxattr(a[0] as c_int, nm.as_ptr().cast(), a[2] as *const c_void, a[3] as usize, 0)
-                } else {
-                    let e = at(d::AT_FDCWD_, a[0], (a[5] & 1) == 0, &mut hp, None);
-                    if e != 0 {
-                        *out = Sys::fail(e);
-                        return true;
-                    }
-                    if d::is_macos_sealed_host_path(cbuf(&hp)) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::setxattr(hp.as_ptr().cast(), nm.as_ptr().cast(), a[2] as *const c_void, a[3] as usize, 0)
-                };
-                let e = errno();
-                if r < 0 && (e == libc::ENOTSUP || e == libc::EOPNOTSUPP) {
-                    Sys::ok(0)
-                } else {
-                    host(r)
-                }
-            }
-        }
-        B_removexattr | B_fremovexattr => {
-            let mut nm = [0u8; 256];
-            let e = xattr_name(CStr::from_ptr(a[1] as *const c_char), &mut nm);
-            if e != 0 {
-                Sys::fail(e)
-            } else {
-                let r = if n == B_fremovexattr {
-                    if d::is_macos_sealed_fd(a[0] as c_int) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::fremovexattr(a[0] as c_int, nm.as_ptr().cast())
-                } else {
-                    let e = at(d::AT_FDCWD_, a[0], true, &mut hp, None);
-                    if e != 0 {
-                        *out = Sys::fail(e);
-                        return true;
-                    }
-                    if d::is_macos_sealed_host_path(cbuf(&hp)) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::removexattr(hp.as_ptr().cast(), nm.as_ptr().cast())
-                };
-                let e = errno();
-                if r < 0 && (e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP) {
-                    Sys::fail(d::ENOATTR_)
-                } else {
-                    host(r)
-                }
-            }
-        }
+        B_setxattr | B_fsetxattr | B_removexattr | B_fremovexattr => change_xattr(n, a, &mut hp),
         B_listxattr | B_flistxattr => Sys::ok(0),
         B_setsid => proc::setsid(),
         B_getsid => proc::getsid(a[0] as i32),
@@ -1068,6 +1039,100 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
 mod tests {
     use super::*;
     use core::mem::offset_of;
+
+    #[test]
+    fn named_semaphores_validate_names_and_both_path_boundaries_before_io() {
+        let page = crate::vm::test_guest_page();
+        let mut path = [0u8; path::kMax];
+        let dir = c"/fixture";
+        let save = |addr, data: &[u8]| assert!(copy_out(addr, data.as_ptr().cast(), data.len()));
+        save(page + 32, &[b'a'; 256]);
+        for n in [B_sem_open, B_sem_unlink] {
+            for (addr, err) in [(0, d::EFAULT_), (1, d::EFAULT_), (page, d::EINVAL_), (page + 32, d::ENAMETOOLONG_)] {
+                // No access to the directory is possible for a rejected name.
+                let result = unsafe { do_sem_open(n, &[addr, 0, 0, 0], dir, &mut path) };
+                assert_eq!(result.err, err);
+            }
+        }
+        save(page, &[b'x'; 255]);
+        save(page + 255, &[0]);
+        assert_eq!(sem_host_path(page, dir, &mut path), 0);
+        assert_eq!(cbuf(&path).to_bytes().len(), b"/fixture/sem-".len() + 255);
+        // Valid name straddling two pages, with its final NUL on the second.
+        let addr = page + 4096 - 6;
+        save(addr, b"/ab/cd\0");
+        let len = b"/fixture/sem-_ab_cd\0".len();
+        assert_eq!(sem_host_path(addr, dir, &mut path[..len]), 0);
+        assert_eq!(cbuf(&path), c"/fixture/sem-_ab_cd");
+        assert_eq!(sem_host_path(addr, dir, &mut path[..len - 1]), d::ENAMETOOLONG_);
+        // SAFETY: the page is local to this test.
+        assert_eq!(unsafe { libc::munmap(page as *mut c_void, crate::vm::kPage as usize) }, 0);
+    }
+
+    #[test]
+    fn named_semaphore_creation_publishes_one_initialized_counter() {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::fs::{FileExt, MetadataExt};
+
+        let dir = std::env::temp_dir().join(format!("ik-sem-create-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let hdir = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        let page = crate::vm::test_guest_page();
+        let create = |flags, value| {
+            let args = [page, flags as u64, 0, value];
+            // SAFETY: guest name on the shared read-only test page and per-invocation output.
+            let r = unsafe { do_sem_open(B_sem_open, &args, &hdir, &mut [0; path::kMax]) };
+            if r.err != 0 {
+                return Err(r.err);
+            }
+            // SAFETY: successful sem_open transferred a new descriptor.
+            let file = unsafe { std::fs::File::from_raw_fd(r.v0 as c_int) };
+            let meta = file.metadata().unwrap();
+            let mut counter = [0; 4];
+            file.read_exact_at(&mut counter, 0).unwrap();
+            Ok((meta.ino(), meta.len(), u32::from_ne_bytes(counter)))
+        };
+        let unlink = || {
+            // SAFETY: the test retains the name and removes only its own published file.
+            let r = unsafe { do_sem_open(B_sem_unlink, &[page], &hdir, &mut [0; path::kMax]) };
+            assert_eq!(r.err, 0);
+        };
+        assert!(copy_out(page, c"/race".as_ptr().cast(), 6));
+        const CALLERS: usize = 6;
+        for exclusive in [true, false] {
+            let flags = d::O_CREAT_ | if exclusive { d::O_EXCL_ } else { 0 };
+            for _ in 0..8 {
+                let start = std::sync::Barrier::new(CALLERS);
+                let results = std::thread::scope(|scope| {
+                    let workers: Vec<_> = (0..CALLERS)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                start.wait();
+                                create(flags, 7)
+                            })
+                        })
+                        .collect();
+                    workers.into_iter().map(|w| w.join().unwrap()).collect::<Vec<_>>()
+                });
+                let existing = create(0, 99).unwrap();
+                unlink();
+                assert_eq!((existing.1, existing.2), (4096, 7));
+                assert_eq!(results.iter().filter(|r| r.is_ok()).count(), if exclusive { 1 } else { CALLERS });
+                for result in results {
+                    assert!(result == Ok(existing) || (exclusive && result == Err(d::EEXIST_)), "{result:?}");
+                }
+            }
+        }
+        // The final file name fits NAME_MAX exactly. A staging suffix must not overflow it.
+        let mut long = [b'q'; 252];
+        long[251] = 0;
+        assert!(copy_out(page, long.as_ptr().cast(), long.len()));
+        assert_eq!(create(d::O_CREAT_, 17).unwrap().2, 17);
+        unlink();
+        // SAFETY: all workers have finished with this private test mapping.
+        assert_eq!(unsafe { libc::munmap(page as *mut c_void, crate::vm::kPage as usize) }, 0);
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn named_semaphore_each_post_grants_one_wait() {
@@ -1203,7 +1268,16 @@ mod tests {
         };
         let mut buf = [0u8; 256];
         let r = unsafe {
-            do_getattrlist(&file_c, c"/private/var/hello.txt", &alist, buf.as_mut_ptr() as u64, buf.len() as u64, 0, -1)
+            do_getattrlist(
+                &file_c,
+                c"/private/var/hello.txt",
+                &alist,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                0,
+                -1,
+                None,
+            )
         };
         assert_eq!(r.err, 0);
         let total = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
@@ -1230,6 +1304,86 @@ mod tests {
         assert_eq!(std::fs::read_link(dst_dir.join("link")).unwrap(), std::path::Path::new("hello.txt"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pselect_switches_mask_only_for_the_wait() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        const GUEST_USR1: u32 = 1 << 29;
+        static CAUGHT: AtomicBool = AtomicBool::new(false);
+        extern "C" fn caught(_: c_int) {
+            CAUGHT.store(true, Relaxed);
+        }
+        let mut mask_addr = 0;
+        let page = crate::vm::kPage;
+        assert_eq!(crate::vm::map_anon(&mut mask_addr, page, 0, 1, 3), 0);
+        // SAFETY: one isolated process with its own signal action and mapped guest word.
+        // The descriptor set and thread block live throughout each syscall.
+        unsafe {
+            let mut th: crate::signals::ThreadHost = zeroed();
+            th.guest_sigmask = GUEST_USR1;
+            let mut ctx = Ctx { uc: null_mut(), th: &raw mut th };
+            let mut out = Sys::default();
+            let zero = [0u64; 2];
+            let limit = [1u64, 0];
+            let mut args = [0, 0, 0, 0, zero.as_ptr() as u64, 1];
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::fail(d::EFAULT_));
+            args[5] = mask_addr;
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::ok(0));
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(&[1]).unwrap();
+            let fd = reader.as_raw_fd() as usize;
+            let mut set = vec![0u32; fd / 32 + 1];
+            set[fd / 32] = 1 << (fd % 32);
+            let ready = [fd as u64 + 1, set.as_mut_ptr() as u64, 0, 0, limit.as_ptr() as u64, mask_addr];
+            assert!(fs_call(&mut ctx, B_pselect_nocancel, &ready, &mut out));
+            assert_eq!(out, Sys::ok(1));
+            assert_eq!(set[fd / 32], 1 << (fd % 32));
+            th.pending_sigs = GUEST_USR1;
+            (mask_addr as *mut u32).write(GUEST_USR1);
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::ok(0));
+            assert_eq!(th.has_sigsuspend_restore, 0);
+            (mask_addr as *mut u32).write(0);
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::fail(d::EINTR_));
+            assert_eq!(th.has_sigsuspend_restore, 1);
+            assert_eq!(th.sigsuspend_restore_mask, GUEST_USR1);
+            assert_eq!(th.sigsuspend_temp_mask, 0);
+            th.pending_sigs = 0;
+            th.has_sigsuspend_restore = 0;
+            let mut blocked: libc::sigset_t = zeroed();
+            let mut prior: libc::sigset_t = zeroed();
+            libc::sigemptyset(&mut blocked);
+            libc::sigaddset(&mut blocked, libc::SIGUSR1);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut prior), 0);
+            let prev = libc::signal(libc::SIGUSR1, caught as *const () as libc::sighandler_t);
+            assert_ne!(prev, libc::SIG_ERR);
+            assert_eq!(libc::pthread_kill(libc::pthread_self(), libc::SIGUSR1), 0);
+            args[5] = 0;
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::ok(0));
+            assert!(!CAUGHT.load(Relaxed));
+            args[4] = limit.as_ptr() as u64;
+            args[5] = mask_addr;
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::fail(d::EINTR_));
+            assert!(CAUGHT.load(Relaxed));
+            assert_eq!(th.has_sigsuspend_restore, 1);
+            assert_eq!(th.guest_sigmask, GUEST_USR1);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_SETMASK, null(), &mut blocked), 0);
+            assert_eq!(libc::sigismember(&blocked, libc::SIGUSR1), 1);
+            libc::signal(libc::SIGUSR1, prev);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_SETMASK, &prior, null_mut()), 0);
+        }
+        assert_eq!(crate::vm::deallocate(mask_addr, page), 0);
     }
 
     #[test]
@@ -1474,6 +1628,7 @@ unsafe fn do_getattrlist(
     size: u64,
     options: u64,
     fd: c_int,
+    sealed_parent: Option<(i32, u64)>,
 ) -> Sys {
     let AttrList { common, volume: vol, directory: dir, file, fork, .. } = *list;
     // FSOPT_ATTR_CMN_EXTENDED makes the fork bitmap the ATTR_CMNEXT_* one; XNU refuses the bits of the other.
@@ -1580,7 +1735,7 @@ unsafe fn do_getattrlist(
     let parent = if vol_root {
         1
     } else if rc & (0x80 | 0x4000000) != 0 {
-        parent_inode(guest, mnt)
+        sealed_parent.filter(|&(fsid, _)| fsid == mnt.fsid).map_or_else(|| parent_inode(guest, mnt), |(_, ino)| ino)
     } else {
         2
     };
@@ -1637,6 +1792,8 @@ unsafe fn do_getattrlist(
                 0x1000 => o.reference(mnt.on.to_bytes_with_nul()),
                 0x2000 => o.reference(if macos && mnt.fsid == ROOT.fsid {
                     b"Macintosh HD\0"
+                } else if macos && mnt.fsid == casefold::FSID {
+                    mnt.on.to_bytes_with_nul().rsplit(|&b| b == b'/').next().unwrap()
                 } else if mnt.fsid == UPDATE.fsid {
                     b"Update\0"
                 } else if mnt.fsid == HARDWARE.fsid {
@@ -1657,7 +1814,7 @@ unsafe fn do_getattrlist(
                         | 0x4
                         | 0x40
                         | 0x80
-                        | 0x100
+                        | if casefold::folds_names(host_path, fd, st.st_mode) { 0 } else { 0x100 }
                         | 0x200
                         | 0x400
                         | 0x800
@@ -1755,11 +1912,14 @@ fn dirent64(entry: &[u8]) -> Option<(i64, usize, &CStr)> {
 
 unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
     let fd = a[0] as c_int;
-    let mut guest = [0; path::kMax];
-    let e = fd_guest_path(fd, &mut guest);
-    if e != 0 {
-        return Sys::fail(e);
+    if crate::bsd::macos::profile_vault_denied(fd) {
+        return Sys::fail(d::EPERM_);
     }
+    let mut canonical = [0; path::kMax];
+    let (guest, resolved) = match directory_path(fd, &mut canonical) {
+        Ok(paths) => paths,
+        Err(e) => return Sys::fail(e),
+    };
     if a[4] & 0x40 != 0 {
         return Sys::ok(0);
     }
@@ -1771,9 +1931,25 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
     if list.volume != 0 || list.common & REQUIRED != REQUIRED || list.fork & refused != 0 {
         return Sys::fail(d::EINVAL_);
     }
-    let guest = cbuf(&guest);
-    let mut host = [0; path::kMax];
-    path::resolve(guest, true, &mut host, None, None);
+    let mut walked = [0; path::kMax];
+    let mut sealed_parent = None;
+    let host = if path::sealed_directory(guest) {
+        let mount = mount_of(guest.to_bytes());
+        if list.common & (0x80 | 0x4000000) != 0 && guest != mount.on {
+            let mut st = zeroed::<libc::stat>();
+            if libc::fstat(fd, &mut st) == 0 {
+                sealed_parent = Some((mount.fsid, st.st_ino as u64));
+                record_inode_path(mount.fsid, st.st_ino as u64, guest);
+            }
+        }
+        resolved
+    } else {
+        let e = path::resolve(guest, true, &mut walked, None, None);
+        if e != 0 {
+            return Sys::fail(e);
+        }
+        cbuf(&walked)
+    };
     let mut used = 0;
     let mut count = 0;
     let mut dbuf = [0u8; 4096];
@@ -1805,6 +1981,7 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
                 8184,
                 1 | (a[4] & (8 | revision::EXTENDED)),
                 -1,
+                sealed_parent,
             );
             let len = u32::from_ne_bytes(rec[..4].try_into().unwrap()) as usize;
             if r.err != 0 || !(4..=8184).contains(&len) {
@@ -1831,15 +2008,15 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
     Sys::ok(count)
 }
 
-const K_DARWIN_PATH_MAX: usize = 1024;
+pub(crate) const K_DARWIN_PATH_MAX: usize = 1024;
 
 /// A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
-/// ENAMETOOLONG where it does not end within MAXPATHLEN (1024).
-fn copy_in_path(p: u64, out: &mut [u8; K_DARWIN_PATH_MAX]) -> c_int {
+/// ENAMETOOLONG where it does not end within the caller's name or path limit.
+pub(crate) fn copy_in_path(p: u64, out: &mut [u8]) -> c_int {
     let mut len = 0usize;
-    while len < K_DARWIN_PATH_MAX {
+    while len < out.len() {
         let addr = p.wrapping_add(len as u64);
-        let n = (K_DARWIN_PATH_MAX - len).min((4096 - (addr & 4095)) as usize);
+        let n = (out.len() - len).min((4096 - (addr & 4095)) as usize);
         if !copy_in(unsafe { out.as_mut_ptr().add(len).cast() }, addr, n) {
             return d::EFAULT_;
         }
@@ -2017,6 +2194,17 @@ unsafe fn clone_tree(src: &CStr, dst: &CStr, own: bool, depth: c_int) -> c_int {
         d::set_owner(Some(dst), -1, cr.euid, cr.egid, false, true);
     } else {
         d::set_owner(Some(dst), -1, guest.st_uid, guest.st_gid, false, true);
+    }
+    if d::is_macos_sealed_host_path(src) {
+        // Copy the same timestamps the guest read from System, including
+        // on a symlink and after the last child of a directory was added.
+        let times = [
+            libc::timespec { tv_sec: guest.st_atime, tv_nsec: guest.st_atime_nsec },
+            libc::timespec { tv_sec: guest.st_mtime, tv_nsec: guest.st_mtime_nsec },
+        ];
+        if libc::utimensat(libc::AT_FDCWD, dst.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) != 0 {
+            return d::err(errno());
+        }
     }
     0
 }
@@ -2392,6 +2580,82 @@ unsafe fn do_setattrlist_call(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     res
 }
 
+// Preserve XATTR_NOFOLLOW throughout path resolution and the host call.
+// Linux rejects user.* on a link. Squirrel expects ENOATTR when it removes
+// quarantine from a link, including one opened with O_SYMLINK.
+unsafe fn change_xattr(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
+    let name = CStr::from_ptr(a[1] as *const c_char);
+    let mut nm = [0u8; 256];
+    let e = xattr_name(name, &mut nm);
+    if e != 0 {
+        return Sys::fail(e);
+    }
+    let set = matches!(n, B_setxattr | B_fsetxattr);
+    // AppleFSCompression truncates the data fork once this succeeds.
+    // There is no decmpfs read path here, so keep the original fork.
+    if set && name == c"com.apple.decmpfs" {
+        return Sys::fail(d::ENOTSUP_);
+    }
+    let by_fd = matches!(n, B_fsetxattr | B_fremovexattr);
+    let options = if set { a[5] } else { a[2] };
+    let nofollow = options & 1 != 0;
+    let fd = a[0] as c_int;
+    let sealed = if by_fd {
+        d::is_macos_sealed_fd(fd)
+    } else {
+        let e = at(d::AT_FDCWD_, a[0], !nofollow, hp, None);
+        if e != 0 {
+            return Sys::fail(e);
+        }
+        d::is_macos_sealed_host_path(cbuf(hp))
+    };
+    if sealed {
+        return Sys::fail(d::EROFS_);
+    }
+    let path = hp.as_ptr().cast();
+    let attr = nm.as_ptr().cast();
+    if set {
+        let value = a[2] as *const c_void;
+        let size = a[3] as usize;
+        let flags = match options & 6 {
+            2 => libc::XATTR_CREATE,
+            4 => libc::XATTR_REPLACE,
+            6 => return Sys::fail(d::EINVAL_),
+            _ => 0,
+        };
+        let result = if by_fd {
+            libc::fsetxattr(fd, attr, value, size, flags)
+        } else if nofollow {
+            libc::lsetxattr(path, attr, value, size, flags)
+        } else {
+            libc::setxattr(path, attr, value, size, flags)
+        };
+        return if result < 0 && errno() == libc::EOPNOTSUPP { Sys::ok(0) } else { host(result) };
+    }
+    let result = if by_fd {
+        libc::fremovexattr(fd, attr)
+    } else if nofollow {
+        libc::lremovexattr(path, attr)
+    } else {
+        libc::removexattr(path, attr)
+    };
+    if result == 0 {
+        return Sys::ok(0);
+    }
+    let saved = errno();
+    if matches!(saved, libc::ENODATA | libc::EOPNOTSUPP) {
+        return Sys::fail(d::ENOATTR_);
+    }
+    if (by_fd && saved == libc::EBADF) || (!by_fd && nofollow && saved == libc::EPERM) {
+        let mut st = zeroed::<libc::stat>();
+        let rc = if by_fd { libc::fstat(fd, &mut st) } else { libc::lstat(path, &mut st) };
+        if rc == 0 && st.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            return Sys::fail(d::ENOATTR_);
+        }
+    }
+    Sys::fail(d::err(saved))
+}
+
 fn xattr_name(darwin_name: &CStr, out: &mut [u8]) -> c_int {
     if revision::reserved(darwin_name) {
         return d::EACCES_;
@@ -2513,9 +2777,9 @@ unsafe fn do_poll(a: &[u64]) -> Sys {
     Sys::ok(r as u64)
 }
 
-unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
+unsafe fn do_select(c: &mut Ctx, n: c_int, a: &[u64]) -> Sys {
     // (nd, fd_set* in, ou, ex, timeout): timeval for select, timespec (and a signal
-    // mask, not applied) for pselect. The sets are bit arrays in both systems.
+    // mask) for pselect. The sets are bit arrays in both systems.
     let nd = a[0] as c_int;
     if !(0..=4096).contains(&nd) {
         return Sys::fail(d::EINVAL_);
@@ -2553,7 +2817,15 @@ unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
             fds.push(libc::pollfd { fd, events: ev, revents: 0 });
         }
     }
-    let r = fds.poll(timeout);
+    let r = if ps && a[5] != 0 {
+        let mut mask = 0u32;
+        if !copy_in((&raw mut mask).cast(), a[5], size_of::<u32>()) {
+            return Sys::fail(d::EFAULT_);
+        }
+        crate::signals::guest_masked_poll(c.th, mask, fds.fds(), timeout)
+    } else {
+        fds.poll(timeout)
+    };
     if r < 0 {
         return Sys::fail(d::err(errno()));
     }
@@ -2580,62 +2852,110 @@ unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
     Sys::ok(ready)
 }
 
-unsafe fn do_sem_open(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
+fn sem_host_path(src: u64, dir: &CStr, hp: &mut [u8]) -> c_int {
+    let mut safe = [0u8; 256];
+    let err = copy_in_path(src, &mut safe);
+    if err != 0 {
+        return err;
+    }
+    let len = cbuf(&safe).to_bytes().len();
+    if len == 0 {
+        return d::EINVAL_;
+    }
+    for b in &mut safe[..len] {
+        if *b == b'/' {
+            *b = b'_';
+        }
+    }
+    // SAFETY: both inputs are terminated and snprintf is bounded by the destination.
+    let written =
+        unsafe { libc::snprintf(hp.as_mut_ptr().cast(), hp.len(), c"%s/sem-%s".as_ptr(), dir.as_ptr(), safe.as_ptr()) };
+    if written < 0 || written as usize >= hp.len() {
+        return d::ENAMETOOLONG_;
+    }
+    0
+}
+
+unsafe fn do_sem_open(n: c_int, a: &[u64], hdir: &CStr, hp: &mut PathBuf) -> Sys {
     // POSIX named semaphores: a counter in a file every process can map, kept beside
     // the shared memory objects (so they too last until the next boot). The guest's
     // sem_t* is the descriptor.
-    let mut safe = [0u8; 256];
-    sanitize_ipc_name(a[0], &mut safe);
-    let hdir = path::shm_dir();
-    libc::mkdir(hdir.as_ptr(), 0o777);
-    libc::snprintf(hp.as_mut_ptr().cast(), hp.len(), c"%s/sem-%s".as_ptr(), hdir.as_ptr(), safe.as_ptr());
+    let err = sem_host_path(a[0], hdir, hp);
+    if err != 0 {
+        return Sys::fail(err);
+    }
     if n == B_sem_unlink {
         return host(libc::unlink(hp.as_ptr().cast()));
     }
+    libc::mkdir(hdir.as_ptr(), 0o777);
     let oflag = a[1] as c_int;
-    let mut lf = libc::O_RDWR | libc::O_CLOEXEC;
-    if (oflag & d::O_CREAT_) != 0 {
-        lf |= libc::O_CREAT;
-    }
-    if (oflag & d::O_EXCL_) != 0 {
-        lf |= libc::O_EXCL;
-    }
-    // Created under a private name and linked when its value is in place, so nobody
-    // opens a semaphore without one.
-    let mut fd = libc::open(hp.as_ptr().cast(), libc::O_RDWR | libc::O_CLOEXEC);
-    if fd >= 0 && (lf & libc::O_EXCL) != 0 && (lf & libc::O_CREAT) != 0 {
+    let create = oflag & d::O_CREAT_ != 0;
+    let exclusive = create && oflag & d::O_EXCL_ != 0;
+    let flags = libc::O_RDWR | libc::O_CLOEXEC;
+    let fd = libc::open(hp.as_ptr().cast(), flags);
+    if fd >= 0 && exclusive {
         libc::close(fd);
         return Sys::fail(d::EEXIST_);
     }
-    if fd < 0 && (lf & libc::O_CREAT) != 0 {
-        let mut tmp = [0u8; path::kMax + 32];
-        libc::snprintf(tmp.as_mut_ptr().cast(), tmp.len(), c"%s.%d".as_ptr(), hp.as_ptr(), libc::getpid());
-        fd = libc::open(
-            tmp.as_ptr().cast(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
-            0o666 as libc::c_uint,
-        );
-        if fd >= 0 {
-            let v = a[3] as u32;
-            let ok = libc::pwrite(fd, (&v as *const u32).cast(), 4, 0) == 4 && libc::ftruncate(fd, 4096) == 0;
-            // (Not link(): Android's policy forbids hard links here.)
-            if !ok
-                || libc::syscall(
-                    libc::SYS_renameat2,
-                    libc::AT_FDCWD,
-                    tmp.as_ptr(),
-                    libc::AT_FDCWD,
-                    hp.as_ptr(),
-                    1u32, // RENAME_NOREPLACE
-                ) != 0
-            {
-                libc::close(fd); // lost a race: the other one's is the semaphore
-                libc::unlink(tmp.as_ptr().cast());
-                fd = if ok { libc::open(hp.as_ptr().cast(), libc::O_RDWR | libc::O_CLOEXEC) } else { -1 };
-            }
-        }
+    if fd >= 0 || !create || errno() != libc::ENOENT {
+        return host(fd);
     }
-    host(fd)
+
+    // Each caller initializes its own counter before publishing it. Use a short
+    // sibling name so that even a full-length semaphore can be created.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut tmp = [0u8; path::kMax];
+    for _ in 0..256 {
+        let n = libc::snprintf(
+            tmp.as_mut_ptr().cast(),
+            tmp.len(),
+            c"%s/.sem-%d-%llu".as_ptr(),
+            hdir.as_ptr(),
+            libc::getpid(),
+            NEXT.fetch_add(1, Relaxed) as libc::c_ulonglong,
+        );
+        if n < 0 || n as usize >= tmp.len() {
+            return Sys::fail(d::ENAMETOOLONG_);
+        }
+        let fd = libc::open(tmp.as_ptr().cast(), flags | libc::O_CREAT | libc::O_EXCL, 0o666 as libc::c_uint);
+        if fd < 0 {
+            if errno() == libc::EEXIST {
+                continue;
+            }
+            return host(fd);
+        }
+        let value = (a[3] as u32).to_ne_bytes();
+        let written = libc::pwrite(fd, value.as_ptr().cast(), value.len(), 0);
+        // Android policy disallows hard links here. RENAME_NOREPLACE selects
+        // the one creator whose fully initialized file becomes visible.
+        let error = if written != value.len() as isize {
+            if written < 0 {
+                errno()
+            } else {
+                libc::EIO
+            }
+        } else if libc::ftruncate(fd, 4096) != 0
+            || libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                tmp.as_ptr(),
+                libc::AT_FDCWD,
+                hp.as_ptr(),
+                1u32, // RENAME_NOREPLACE
+            ) != 0
+        {
+            errno()
+        } else {
+            return host(fd);
+        };
+        libc::close(fd);
+        libc::unlink(tmp.as_ptr().cast());
+        if error == libc::EEXIST && !exclusive {
+            return host(libc::open(hp.as_ptr().cast(), flags));
+        }
+        return Sys::fail(d::err(error));
+    }
+    Sys::fail(d::EIO_)
 }
 
 unsafe fn do_sem_op(n: c_int, a: &[u64]) -> Sys {

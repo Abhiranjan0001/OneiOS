@@ -4,7 +4,7 @@
 //! libdispatch and Foundation make about themselves.
 
 use core::ffi::c_int;
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::bsd_net::tcp_endpoints;
 use crate::darwin as d;
@@ -21,18 +21,6 @@ fn exe_name(path: &[u8]) -> &[u8] {
         None => path,
     }
 }
-
-/// time_t g_start = time(nullptr): C++ dynamic initialization, so set by a constructor at load.
-static g_start: AtomicI64 = AtomicI64::new(0);
-
-extern "C" fn init_g_start() {
-    // SAFETY: time(NULL) has no precondition.
-    g_start.store(unsafe { libc::time(core::ptr::null_mut()) } as i64, Ordering::Relaxed);
-}
-
-#[used]
-#[link_section = ".init_array"]
-static INIT_G_START: extern "C" fn() = init_g_start;
 
 /// copy_out(buf, cap, src, len) of bsd_proc.cpp's anonymous namespace.
 fn copy_out(buf: u64, cap: u64, src: &[u8]) -> Sys {
@@ -286,6 +274,7 @@ fn region_path(pid: i32, flavor: c_int, arg: u64, buf: u64, cap: u64) -> Sys {
         // SAFETY: zero is a valid stat, which stat(2) fills.
         let mut st: libc::stat = unsafe { core::mem::zeroed() };
         if unsafe { libc::stat(host_path.as_ptr(), &mut st) } == 0 {
+            d::sealed_volume_times(&host_path, &mut st);
             put_vinfo_stat(&mut b[96..96 + 136], &st);
             b[232..236].copy_from_slice(&bsd_fs::vnode_type(st.st_mode).to_ne_bytes());
         }
@@ -436,8 +425,8 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                     b[96..100].copy_from_slice(&nfiles.to_ne_bytes());
                     let pgid = pid as u32;
                     b[100..104].copy_from_slice(&pgid.to_ne_bytes());
-                    let start = g_start.load(Ordering::Relaxed) as u64;
-                    b[120..128].copy_from_slice(&start.to_ne_bytes());
+                    b[120..128].copy_from_slice(&(info.started_us / 1_000_000).to_ne_bytes());
+                    b[128..136].copy_from_slice(&(info.started_us % 1_000_000).to_ne_bytes());
                     if flavor == 3 {
                         return copy_out(buf, cap, &b[..136]);
                     }
@@ -556,16 +545,19 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                     }
                     let mut b = [0u8; 24 + 152 + 1024];
                     b[16..20].copy_from_slice(&actual_type.to_ne_bytes());
-                    put_vinfo_stat(&mut b[24..24 + 136], &st);
-                    b[24 + 136..24 + 140].copy_from_slice(&bsd_fs::vnode_type(st.st_mode).to_ne_bytes());
-                    if flavor == 2 {
+                    if flavor == 2 || d::g_macos_ssv.load(Ordering::Relaxed) {
                         let mut link = [0u8; path::kMax];
-                        // SAFETY: readlink writes at most link.len() bytes.
-                        let n = unsafe { libc::readlink(fpath.as_ptr(), link.as_mut_ptr().cast(), link.len()) };
+                        // SAFETY: leave room for cbuf's terminator.
+                        let n = unsafe { libc::readlink(fpath.as_ptr(), link.as_mut_ptr().cast(), link.len() - 1) };
                         if n > 0 {
-                            guest_path_field(&link[..n as usize], &mut b[24 + 152..]);
+                            d::sealed_volume_times(cbuf(&link), &mut st);
+                            if flavor == 2 {
+                                guest_path_field(&link[..n as usize], &mut b[24 + 152..]);
+                            }
                         }
                     }
+                    put_vinfo_stat(&mut b[24..24 + 136], &st);
+                    b[24 + 136..24 + 140].copy_from_slice(&bsd_fs::vnode_type(st.st_mode).to_ne_bytes());
                     let sz = if flavor == 1 { 24 + 152 } else { 24 + 152 + 1024 };
                     copy_out(buf, cap, &b[..sz])
                 }

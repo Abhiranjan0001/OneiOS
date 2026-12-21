@@ -1370,6 +1370,12 @@ mod tests {
     #[test]
     fn a_policy_reaches_the_thread_its_port_names() {
         use std::sync::mpsc::channel;
+        // The port must stay in this task's IPC table for the lifetime of the
+        // worker. Other tests replace the task or deliberately fill its table.
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        crate::proc::init_first(1);
         let (port_tx, port_rx) = channel();
         let (go, wait) = channel::<()>();
         let t = std::thread::spawn(move || {

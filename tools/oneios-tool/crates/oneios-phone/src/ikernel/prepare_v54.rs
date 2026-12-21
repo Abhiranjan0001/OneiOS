@@ -348,6 +348,19 @@ impl Drop for StageLock {
     }
 }
 
+pub(super) fn icons(stage: &Path, restore: bool) -> Result<()> {
+    ensure!(stage.canonicalize()? == stage, "refusing linked stage");
+    let fd = File::open(stage)?;
+    fd.try_lock().context("another iKernel preparation is running")?;
+    let _lock = StageLock(fd);
+    refuse_live_repair(stage)?;
+    ensure!(!upgrade::exchange::pending(stage)?, "complete interrupted V54 selection first");
+    let (root, _) = configured_root(stage)?;
+    ensure!(root == stage.join("ikernel-root") && root.canonicalize()? == root, "refusing custom or linked root");
+    ensure!(guest::v54(stage, &root)?, "icon recovery requires a verified V54 root");
+    repair::move_icons(stage, &root, restore)
+}
+
 pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Result<()> {
     let stage = &stage.canonicalize().context("opening OneiOS stage")?;
     if repair {
@@ -398,6 +411,10 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                 }
                 if !check {
                     storage::prepare(&root)?;
+                    // A reported or uncertain live session keeps its old trees.
+                    if matches!(repair::live(stage), Ok(false)) {
+                        oneios_fwprep::data::clear_set_aside(&root);
+                    }
                 }
             }
             println!("iKernel root ready");

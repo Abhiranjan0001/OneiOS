@@ -13,9 +13,9 @@ use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write
 
 mod store_events;
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v30\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v29\n";
-const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v30-noapp\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v31\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v30\n";
+const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v31-noapp\n";
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App, /System/Cryptexes/App dangles: launchd spawns
@@ -140,6 +140,9 @@ const STOREFRONT: &[&str] = &[
 fn native_on_demand_services() -> Vec<&'static str> {
     [DUETEXPERTD, MOBILEASSETD, WIFIP2PD, HEALTHD, PASSD, FINANCED]
         .into_iter()
+        // Repair missing definitions only. Keep any deliberate disable and
+        // every locally customized service, including avconferenced.
+        .chain(["com.apple.airplayd", "com.apple.avconferenced", "com.apple.replayd"])
         .chain(RESTORE_ONCE.iter().copied())
         .chain(STOREFRONT.iter().copied())
         .chain(SIRI_SERVICES.iter().copied())
@@ -442,6 +445,8 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                     LAUNCHD_PRUNE_VERSION
                         | LAUNCHD_PRUNE_NOAPP_VERSION
                         | LAUNCHD_PREVIOUS_VERSION
+                        | b"p1-2-v30-noapp\n"
+                        | b"p1-2-v29\n"
                         | b"p1-2-v29-noapp\n"
                         | b"p1-2-v28\n"
                         | b"p1-2-v27\n"
@@ -896,6 +901,7 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
         return Err(Error::Usage);
     }
     let root = Path::new(&root);
+    crate::data::clear_set_aside(root);
     // macOS has its own offline launchd pruning (prune_mac_launchd) and no iOS guest daemons,
     // so `fwprep job` refreshes macOS launchd pruning and shared-cache patches for older roots.
     if is_mac(root) {
@@ -912,6 +918,7 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
     prune_launchd_cache(root)?;
     crate::cache::refresh_watch_cache_patches(root)?;
     if !watch {
+        crate::data::seed_screen_recording(root);
         if let Err(err) = crate::data::seed_managed_global_prefs(root, false) {
             eprintln!("fwprep: cannot set managed global preferences: {err}");
         }
@@ -986,6 +993,90 @@ mod tests {
     use crate::util::testutil::TempDir;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, SystemTime};
+
+    const MEDIA_JOBS: [(&str, &str); 3] = [
+        ("com.apple.airplayd", "com.apple.airplay.discoverybroker"),
+        ("com.apple.avconferenced", "com.apple.videoconference.avconference"),
+        ("com.apple.replayd", "com.apple.replayd"),
+    ];
+
+    fn check_media_jobs(jobs: &Dictionary) {
+        for (label, listener) in MEDIA_JOBS {
+            let key = format!("/System/Library/LaunchDaemons/{label}.plist");
+            let job = jobs.get(&key).and_then(Value::as_dictionary).unwrap_or_else(|| panic!("missing {label}"));
+            assert!(job["MachServices"].as_dictionary().unwrap().contains_key(listener), "{label}");
+            assert!(!job.contains_key("RunAtLoad") && !job.contains_key("KeepAlive"), "{label}");
+        }
+    }
+
+    #[test]
+    fn media_listener_repair_preserves_local_jobs_and_overrides() {
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        let xpc = root.join("System/Library/xpc");
+        let db = root.join("private/var/db/com.apple.xpc.launchd");
+        fs::create_dir_all(&xpc).unwrap();
+        fs::create_dir_all(&db).unwrap();
+        let mut jobs = Dictionary::new();
+        for (label, service) in MEDIA_JOBS {
+            jobs.insert(
+                format!("/System/Library/LaunchDaemons/{label}.plist"),
+                dict([
+                    ("Label", s(label)),
+                    ("MachServices", dict([(service, b(true))])),
+                    ("RunAtLoad", b(true)),
+                    ("KeepAlive", b(true)),
+                ]),
+            );
+        }
+        let cache = xpc.join("launchd.plist");
+        write_plist(&cache, &dict([("LaunchDaemons", Value::Dictionary(jobs))])).unwrap();
+        prune_launchd_cache(root).unwrap();
+        let mut fresh = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
+        let jobs = fresh.get_mut("LaunchDaemons").unwrap().as_dictionary_mut().unwrap();
+        check_media_jobs(jobs);
+        jobs.remove("/System/Library/LaunchDaemons/com.apple.airplayd.plist");
+        jobs.remove("/System/Library/LaunchDaemons/com.apple.replayd.plist");
+        let av = "/System/Library/LaunchDaemons/com.apple.avconferenced.plist";
+        jobs.get_mut(av).unwrap().as_dictionary_mut().unwrap().insert("UserName".into(), s("custom"));
+        write_launchd_doc(&cache, fresh).unwrap();
+        fs::write(xpc.join(".launchd.pruned"), b"p1-2-v30-noapp\n").unwrap();
+        let flags = db.join("disabled.plist");
+        write_plist(&flags, &dict([("com.apple.replayd", b(true))])).unwrap();
+        job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+        sync_ikernel_daemons(root, false).unwrap();
+        let migrated = parse_launchd_doc(&fs::read(cache).unwrap()).unwrap();
+        let jobs = migrated["LaunchDaemons"].as_dictionary().unwrap();
+        check_media_jobs(jobs);
+        assert_eq!(jobs[av].as_dictionary().unwrap()["UserName"], s("custom"));
+        assert_eq!(
+            unmarshal(&fs::read(flags).unwrap()).unwrap().as_dictionary().unwrap()["com.apple.replayd"],
+            b(true)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a private copy of the firmware launchd.plist"]
+    fn stock_iphone_has_mirroring_and_recording_listeners_after_job_refresh() {
+        let source = std::env::var_os("ONEIOS_TEST_LAUNCHD").expect("ONEIOS_TEST_LAUNCHD");
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        let xpc = root.join("System/Library/xpc");
+        fs::create_dir_all(&xpc).unwrap();
+        let cache = xpc.join("launchd.plist");
+        fs::copy(source, &cache).unwrap();
+        for _ in 0..2 {
+            job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+            let current = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
+            let jobs = current["LaunchDaemons"].as_dictionary().unwrap();
+            check_media_jobs(jobs);
+            for (label, service) in [(RAPPORTD, "com.apple.PairingManager"), (PASSD, "com.apple.passd.library")] {
+                let key = format!("/System/Library/LaunchDaemons/{label}.plist");
+                let job = jobs[&key].as_dictionary().unwrap();
+                assert!(job["MachServices"].as_dictionary().unwrap().contains_key(service));
+            }
+        }
+    }
 
     #[test]
     fn passbook_widget_keeps_stock_mach_services_on_fresh_and_existing_iphones() {
@@ -2255,7 +2346,10 @@ mod tests {
         write_plist(&sb_path, &dict([("SBDontLockEver", b(true)), (crate::data::ISLAND_FILL_KEY, b(true))])).unwrap();
 
         // Omitting -island-fill leaves the key untouched and seeds managed global prefs.
+        let retired = root.join("private/var/mobile/dirs_cleaner");
+        fs::create_dir_all(retired.join("old/tmp")).unwrap();
         job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(fs::read_dir(retired).unwrap().count(), 0);
         let doc = unmarshal(&fs::read(&sb_path).unwrap()).unwrap().into_dictionary().unwrap();
         assert_eq!(doc.get("SBDontLockEver"), Some(&b(true)));
         assert_eq!(doc.get(crate::data::ISLAND_FILL_KEY), Some(&b(true)));
@@ -2266,6 +2360,8 @@ mod tests {
                 .unwrap();
         assert_eq!(gp.get(crate::data::DEEP_FRAMEBUFFER_KEY), Some(&b(false)));
         assert_eq!(gp.get(crate::data::ARKIT_PLANE_ML_KEY), Some(&b(false)));
+
+        assert!(root.join(crate::data::REPLAYKIT_PREFS).is_file());
 
         // -island-fill no removes only the island key.
         job_cmd(&["-root".into(), root.to_string_lossy().into_owned(), "-island-fill".into(), "no".into()]).unwrap();

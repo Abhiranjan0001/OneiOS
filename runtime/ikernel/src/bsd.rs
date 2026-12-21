@@ -2,6 +2,10 @@
 
 //! Darwin BSD syscall dispatch and host translation (iDroid kernel/bsd.cpp).
 
+pub(crate) mod exec_pipes;
+pub(crate) mod macos;
+pub(crate) mod sandbox;
+
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_void, CStr};
 use core::mem::{size_of, zeroed};
@@ -15,7 +19,7 @@ use crate::features::{self, Feature};
 use crate::gen::*;
 use crate::global::{cbuf, Global};
 use crate::log::{log_on, Log};
-use crate::sys::{self, errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
+use crate::sys::{errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 use crate::trap::{bsd_name, Ctx, Sys};
 use crate::{
     bsd_fs, bsd_if, bsd_lock, bsd_misc, bsd_net, bsd_proc, bsd_sysctl, codesign, commpage, fsevents, hostlink, iokit,
@@ -433,16 +437,36 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
                 lflags & O_NONBLOCK != 0,
             ));
         }
-        let fd = open(host_path.as_ptr(), lflags, if narrow { want | 0o600 } else { want });
+        let checked =
+            d::g_macos_ssv.load(Ordering::Relaxed) && lflags & O_PATH == 0 && (lflags & (O_TRUNC | O_ACCMODE)) != 0;
+        let open_flags = if checked { lflags & !O_TRUNC } else { lflags };
+        let fd = open(host_path.as_ptr(), open_flags, if narrow { want | 0o600 } else { want });
+        if fd >= 0 && lflags & O_DIRECTORY != 0 && macos::profile_vault_denied(fd) {
+            close(fd);
+            return Sys::fail(d::EPERM_);
+        }
+        if fd >= 0 && checked {
+            if let Err(e) = macos::finish_open(fd, lflags) {
+                close(fd);
+                return Sys::fail(e);
+            }
+        }
         if fd >= 0 {
             bsd_fs::revision::opened(fd, host_path, lflags);
         }
-        if fd >= 0 && narrow {
+        if fd >= 0 && narrow && creating {
             d::set_guest_mode(None, fd, want, true);
         }
         if fd >= 0 && creating {
             let cred = &*proc::cred();
             d::set_owner(Some(host_path), fd, cred.euid, cred.egid, true, true);
+        }
+        if fd >= 0 && matches!(host_path.to_bytes(), b"/dev/ptmx" | b"/dev/pts/ptmx") {
+            let mut ptn = 0u32;
+            if ioctl(fd, 0x80045430u32 as _, &mut ptn as *mut u32) == 0 {
+                // devpts recycles numbers after the master and slave close.
+                proc::set_pty_owner(ptn, None);
+            }
         }
         ilog!(kPath, "open %s -> %d", host_path.as_ptr(), fd);
         host(fd)
@@ -750,7 +774,7 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
     unsafe {
         match cmd {
             0 => duplicated(fd, fcntl(fd, F_DUPFD, arg as c_int), false),
-            67 => duplicated(fd, fcntl(fd, F_DUPFD_CLOEXEC, arg as c_int), false),
+            67 => duplicated(fd, exec_pipes::dupfd(fd, arg as c_int), false),
             1 => {
                 let flags = fcntl(fd, F_GETFD);
                 if flags < 0 {
@@ -760,7 +784,7 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                 }
             }
             2 => {
-                let r = fcntl(fd, F_SETFD, arg as c_int);
+                let r = exec_pipes::set_fd_flags(fd, arg as c_int);
                 if r == 0 {
                     bsd_net::necp_clofork(fd, (arg & 2) as c_int);
                 }
@@ -780,6 +804,11 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                     return host(cur);
                 }
                 let mut next = d::open_flags_to_linux(arg as c_int) & (O_NONBLOCK | O_APPEND);
+                // Draining the kqueue readiness word under its lock must
+                // never wait, including through a duplicate descriptor.
+                if cur & O_NONBLOCK != 0 && next & O_NONBLOCK == 0 && kevent::is_kqueue(fd) {
+                    next |= O_NONBLOCK;
+                }
                 // Keep Linux packet mode on pipes.
                 if cur & O_DIRECT != 0 {
                     let mut st = zeroed::<libc::stat>();
@@ -834,6 +863,9 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
 }
 
 unsafe fn do_getdirentries64(a: &[u64]) -> Sys {
+    if macos::profile_vault_denied(a[0] as c_int) {
+        return Sys::fail(d::EPERM_);
+    }
     let mut base = 0i64;
     let mut err = 0;
     let mut empty = [];
@@ -875,7 +907,7 @@ unsafe fn do_fstat(fd: c_int, out: u64) -> Sys {
         d::apply_guest_mode(&mut st, hp, fd, true, true, true);
         d::stat_from_linux(&st, out);
         out.flags = d::get_guest_flags(hp, fd, true);
-        if matches!(st.st_mode & S_IFMT, S_IFREG | S_IFDIR) {
+        if matches!(st.st_mode & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK) {
             let dev = hp.map_or_else(|| bsd_fs::volume_dev_fd(fd), bsd_fs::volume_dev);
             if dev >= 0 {
                 out.dev = dev;
@@ -1100,6 +1132,7 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                 // The host's refusal varies, so anything else open is ENOTTY.
                 let mut ptn = 0u32;
                 if ioctl(fd, 0x80045430u32 as _, &mut ptn as *mut u32) == 0 {
+                    proc::set_pty_owner(ptn, Some(proc::cred_copy().ruid));
                     return Sys::ok(0);
                 }
                 return Sys::fail(if fcntl(fd, F_GETFD) < 0 { d::EBADF_ } else { d::ENOTTY_ });
@@ -1207,10 +1240,13 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                 if fl < 0 {
                     return Sys::fail(d::err(errno()));
                 }
+                if on == 0 && fl & O_NONBLOCK != 0 && kevent::is_kqueue(fd) {
+                    return Sys::ok(0);
+                }
                 return host(fcntl(fd, F_SETFL, if on != 0 { fl | O_NONBLOCK } else { fl & !O_NONBLOCK }));
             }
             0x4004667f => return host(ioctl(fd, 0x541b, gp::<c_void>(arg))),
-            0x20006601 => return host(fcntl(fd, F_SETFD, FD_CLOEXEC)),
+            0x20006601 => return host(exec_pipes::set_fd_flags(fd, FD_CLOEXEC)),
             0x20006602 => return host(fcntl(fd, F_SETFD, 0)),
             0x40046501 => {
                 if arg != 0 {
@@ -2339,7 +2375,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             } else if a[3] == 0 {
                 new_flags = if a[5] != 0 { ptr::read_unaligned(gp::<c_int>(a[5])) & FD_CLOEXEC } else { 0 };
             }
-            if new_flags != old_flags && fcntl(fd, F_SETFD, new_flags) < 0 {
+            if new_flags != old_flags && exec_pipes::set_fd_flags(fd, new_flags) < 0 {
                 return Sys::fail(d::err(errno()));
             }
             if a[5] != 0 {
@@ -2400,7 +2436,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             let result = {
                 let _aio = replacing.then(|| crate::bsd_aio::replacing(to));
-                sys::dup3(from, to, if flags & d::O_CLOEXEC_ != 0 { O_CLOEXEC } else { 0 })
+                exec_pipes::dup3(from, to, if flags & d::O_CLOEXEC_ != 0 { O_CLOEXEC } else { 0 })
             };
             let r = duplicated(from, result, flags & d::O_CLOFORK_ != 0);
             bsd_net::net_lo_closed(lo);
@@ -2493,7 +2529,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if link_itself && lstat(hp.as_ptr(), &mut st) == 0 && st.st_mode & S_IFMT == S_IFLNK {
                 return Sys::ok(0);
             }
-            host(access(hp.as_ptr(), amode))
+            macos::access(hp, amode, flags & d::AT_EACCESS_ as u32 != 0)
         },
         B_access_extended => unsafe {
             // (accessx_descriptor* entries, size, int* results, uid): descriptors {name offset,
@@ -2518,22 +2554,11 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     res = path::resolve(n, true, &mut hp, None, None);
                     if res == 0 {
                         let hp = cbuf(&hp);
-                        let mut mode = 0;
-                        if flags & ((1 << 9) | 4) != 0 {
-                            mode |= R_OK;
-                        }
-                        if flags & ((1 << 11) | 1) != 0 {
-                            mode |= X_OK;
-                        }
-                        if flags & (0x1ff400 | 2) & !(1 << 11) != 0 {
-                            mode |= W_OK;
-                        }
+                        let mode = macos::extended_mode(flags);
                         res = if mode & W_OK != 0 && d::is_macos_sealed_host_path(hp) {
                             d::EROFS_
-                        } else if access(hp.as_ptr(), mode) == 0 {
-                            0
                         } else {
-                            d::err(errno())
+                            macos::access(hp, mode, true).err
                         };
                     }
                 }
@@ -2767,6 +2792,11 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B___sigwait => Sys::ok(0),
         B_kill => proc::kill(c, a),
         B___pthread_kill => {
+            // A joinable pthread record may survive the kernel thread.
+            // Signal zero is only an existence check in the calling task.
+            if a[1] as c_int == 0 {
+                return if signals::with_thread(a[0] as u32, |_| {}) { Sys::ok(0) } else { Sys::fail(d::ESRCH_) };
+            }
             ilog!(kMissing, "%s(%llu, %llu)", bsd_name(num).as_ptr(), a[0], a[1]);
             Sys::ok(0)
         }
@@ -2825,7 +2855,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 if args[3] != 0 && !vm::range_in_guest(args[2], args[3]) {
                     return Sys::fail(d::EFAULT_);
                 }
-                let mut cpath = [0u8; 512];
+                let mut cpath = [0u8; bsd_fs::K_DARWIN_PATH_MAX];
                 if !proc::container_of_pid(args[0] as i32, &mut cpath) {
                     return Sys::fail(d::ENOTSUP_);
                 }
@@ -2842,14 +2872,19 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     return Sys::fail(d::EFAULT_);
                 }
                 let args = ptr::read_unaligned(gp::<[u64; 3]>(a[2]));
-                if args[2] != 0 && vm::range_in_guest(args[2], 1) {
-                    proc::set_container(args[0] as i32, gstr(args[2]));
+                if args[2] != 0 {
+                    let mut path = [0; bsd_fs::K_DARWIN_PATH_MAX];
+                    let err = bsd_fs::copy_in_path(args[2], &mut path);
+                    if err != 0 {
+                        return Sys::fail(err);
+                    }
+                    proc::set_container(args[0] as i32, cbuf(&path));
                 }
                 return Sys::ok(0);
             }
             if policy_bytes == Some(b"Sandbox") && matches!(call, 0 | 1 | 0x1e) {
                 // sandbox_apply_bytecode, sandbox_init_with_parameters, sandbox_init_from_pid: the
-                // process enters a sandbox. The profile is not evaluated (nothing is denied).
+                // process enters a sandbox. This also seals Mac profile vaults.
                 proc::set_sandboxed();
                 return Sys::ok(0);
             }
@@ -2857,16 +2892,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 // sandbox_check: {result*, pid, operation, type, ...}. The answer goes to result
                 // (the caller presets 0): nonzero for "denied", or, with no operation, for "is
                 // sandboxed".
-                if !vm::range_in_guest(a[2], 24) {
-                    return Sys::fail(d::EFAULT_);
-                }
-                let args = ptr::read_unaligned(gp::<[u64; 3]>(a[2]));
-                if !vm::range_in_guest(args[0], 8) {
-                    return Sys::fail(d::EFAULT_);
-                }
-                let result = u64::from(args[2] == 0 && proc::sandboxed(args[1] as i32));
-                ptr::write_unaligned(gp::<u64>(args[0]), result);
-                return Sys::ok(0);
+                return sandbox::check(a[2]);
             }
             if policy_bytes == Some(b"Sandbox") && call == 0x105 {
                 // rootless_set_storage_class: {int64_t fd, const char* storage_class}. Writes the
@@ -2894,8 +2920,18 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     return Sys::fail(d::EFAULT_);
                 }
                 let args = ptr::read_unaligned(gp::<[u64; 7]>(a[2]));
-                let cls = if args[0] != 0 { gstr(args[0]) } else { c"com.apple.app-sandbox.read-write" };
-                let subj = if args[2] != 0 { gstr(args[2]) } else { c"" };
+                let mut class = [0; bsd_fs::K_DARWIN_PATH_MAX];
+                let mut subject = [0; bsd_fs::K_DARWIN_PATH_MAX];
+                for (src, buf) in [(args[0], &mut class), (args[2], &mut subject)] {
+                    if src != 0 {
+                        let err = bsd_fs::copy_in_path(src, buf);
+                        if err != 0 {
+                            return Sys::fail(err);
+                        }
+                    }
+                }
+                let cls = if args[0] != 0 { cbuf(&class) } else { c"com.apple.app-sandbox.read-write" };
+                let subj = cbuf(&subject);
                 let mut tok = [0u8; 2048];
                 let n = snprintf(
                     tok.as_mut_ptr().cast(),
@@ -2924,24 +2960,22 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     return Sys::fail(d::EFAULT_);
                 }
                 let args = ptr::read_unaligned(gp::<[u64; 3]>(a[2]));
-                if args[2] != 0 {
-                    static NEXT_EXT_HANDLE: AtomicI64 = AtomicI64::new(1);
-                    let h = NEXT_EXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-                    if !bsd_sysctl::copy_out(args[2], ptr::from_ref(&h).cast(), size_of::<i64>()) {
-                        return Sys::fail(d::EFAULT_);
-                    }
-                }
+                static NEXT_EXT_HANDLE: AtomicI64 = AtomicI64::new(1);
+                let h = NEXT_EXT_HANDLE.fetch_add(1, Ordering::Relaxed);
                 // The length includes the trailing NUL. Match the exact class and the path
                 // previously issued to this process before publishing it to call 4.
                 let mut tok = [0u8; 2048];
-                if args[1] <= tok.len() as u64
+                let path = if args[1] <= tok.len() as u64
                     && bsd_sysctl::copy_in(tok.as_mut_ptr().cast(), args[0], args[1] as usize)
                 {
-                    if let Some(path) = parse_container_extension_token(&tok[..args[1] as usize]) {
-                        proc::consume_container(path);
-                    }
-                }
-                return Sys::ok(0);
+                    parse_container_extension_token(&tok[..args[1] as usize])
+                } else {
+                    None
+                };
+                return sandbox::consume(h, path, args[2]);
+            }
+            if policy_bytes == Some(b"Sandbox") && call == 7 {
+                return sandbox::release(a[2]);
             }
             if policy_bytes == Some(b"Sandbox") {
                 return Sys::ok(0);

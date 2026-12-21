@@ -56,7 +56,8 @@ oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,camera-zoo
 oneios-tool build ikernel guest --guest-parts netbench
 ```
 
-- **Root preparation.** Rust `host/fwprep` and Android `bin/fwprep` apply the v27 launchd policy.
+- **Root preparation.** Rust `host/fwprep` and Android `bin/fwprep` apply the v31 launchd policy
+  and reject [out-of-range IPSW and APFS reads](../../docs/port-handoff/fwprep.md#image-read-boundaries).
   The default signed `guest/usr/libexec/idroid-dns` serves loopback IPv4 DNS, publishes through
   configd and excludes `.local`. Stock mDNSResponder owns both DNS-SD transports. For the Go
   reference pair, pass `--fwprep-ref` to both `fwprep` and `guest` builds, or run
@@ -2767,6 +2768,28 @@ of up to 22 runtime and guest files including `libreims_vgpu.so`, `ikernel-gpuho
 is unchanged before writing `SHA256SUMS`. Review the manifest for coverage. Preserve any other
 files you will replace separately. The backup excludes user data. Keep it private.
 
+Both `prepare-v54` and `sync-v54` seed [ReplayKit recording](../../docs/userland.md#screen-recording)
+when the domain lacks a codec choice. Manual sync checks for a linked path and
+a changed file before writing. Malformed overrides stay in place. A fresh
+domain gets mode 0644, existing files retain their mode and guest metadata.
+The v31 launchd refresh repairs missing stock AirPlay and ReplayKit listeners
+on demand, keeping local jobs and overrides. See the
+[firmware checks](../../docs/port-handoff/fwprep.md#screen-service-repair).
+Local preparation of a stopped default V54 root also removes the contents of
+[retired boot directories](../../docs/port-handoff/fwprep.md#retired-boot-directories).
+Check-only runs leave the files untouched.
+
+The separate `fwprep locale` command handles the
+[legacy iPhone 14 GB sales region](../../docs/port-handoff/fwprep.md#gb-locale-on-the-iphone-14-profile)
+without altering V54 or custom identities. Mac registry refresh updates
+[old synthetic volume UUIDs](../../docs/port-handoff/fwprep.md#mac-volume-identifiers)
+where the generated value still matches.
+Mac Data and job preparation preserve existing choices when adding
+[desktop preferences](../../docs/port-handoff/fwprep.md#mac-desktop-preferences).
+For the updated kernel, `out/ikernel/host/fwprep job -root DIR` on a stopped
+Mac root also restores missing [Shortcuts listeners](../../docs/port-handoff/fwprep.md#mac-shortcuts)
+from the original launchd files. The `mac-4` pruning stamp keeps the update idempotent.
+
 [`clockcheck`](../../docs/port-handoff/clockcheck.md) runs the signed guest test in the stopped
 takeover root with the installed kernel. It checks the 125/3 timebase, session identity,
 system and calendar services, a 10 ms wait and two local clock conversions. The result
@@ -2843,12 +2866,16 @@ and the plists and icons use 0644. The two packaged `OneiOS.app` icons use
 `-2x` and `-3x` in place of `@2x` and `@3x` for compatibility with OneOS.
 Apply a staged kit with `phone ikernel prepare-v54`. This restores the iOS icon names.
 
+`oneios-tool phone ikernel rebuild-icons` parks the entire V54 icon cache with
+iOS stopped. Stage the matching Android CLI first. Use `--restore` for
+[rollback](../../docs/userland.md#persistent-icon-recovery) without losing a replacement.
+
 `oneios-tool phone ikernel repair-ambient-clock` moves the broken V54 ClockPoster tree to a private
 backup with iOS stopped. It requires two matching crashes in the session log, ambient configurations
 without descriptor identifiers and empty descriptor directories. It leaves SQLite alone. See
 [recovery and rollback](../../docs/userland.md#ambient-clock-recovery).
 
-Running `sync-v54` without file options applies v27 policy. It restores missing stock
+Running `sync-v54` without file options applies v31 policy. It restores missing stock
 `rapportd` ([PairingManager](../../docs/port-handoff/airplay-services.md)), `deviceaccessd`,
 `coreduetd`, `biomed`, `searchd`, [`intelligentroutingd`](../../docs/port-handoff/media-routing.md)
 and the [account and store jobs](../../docs/userland.md#native-iphone-storefront-jobs)
@@ -5097,11 +5124,23 @@ instead of overwriting it. See [camera deployment](../../docs/building.md#updati
 
 ### Native iDroid and Metal source selection
 
+Rust `fwprep registry -root DIR [DEVICETREE]` checks both the registry and its stamp.
+Supply the tree if the retained copy cannot restore a corrupt registry.
+[Firmware preparation](../../docs/port-handoff/fwprep.md) covers cache invalidation and the
+slide and DeviceTree checks.
+
 `oneios-tool build ikernel ref`, `fwprep --fwprep-ref` and the upstream guest helpers
-use [iDroid 60710777](https://github.com/tiann/iDroid/commit/60710777dd401b5d7846961d7ba6aebc6b7b0851).
+use [iDroid 40914818](https://github.com/tiann/iDroid/commit/409148180bd899feae6a7394d98bbe96addc552f).
+From this workspace, `cargo test --locked -p oneios-tool metal_ikernel_patches_carry_cc_widget_and_clock_fixes`
+checks all eight userland Metal2Vulkan patches in order, including feedback layout,
+XR10 alpha and submission tracking across device reuse.
 For `build ikernel guest --guest-parts tests` the Linux xtool SDK builds
-`metaltri`, `metalsurf`, `metalblur` and `metalfetch` with embedded MSL for runtime
+`metaltri`, `metalsurf`, `metalblur`, `metalfetch`, `metalroute` and `metalxr` with embedded MSL for runtime
 compilation by guest Metal. `IOS_METALLIB=FILE` supplies a prebuilt library instead.
+The signed `metalrecord` test links Metal, IOSurface and CoreVideo. The network and
+pipe ABI programs build from the same pin, with Darwin 27 declarations supplied for
+older SDKs. The camera unit leaves video encoder registration to OneiOS's existing
+VideoToolbox service. It does not install an Android-panel encoder plug-in.
 
 The builder looks for each commit in `IDROID_REF`, `external/ikernel-oneios`,
 `out/ref/idroid` and the bare cache under `out/ikernel-cache`. It fetches missing
@@ -5114,8 +5153,8 @@ from the same tree as the guest build. It validates all manifests before touchin
 a source checkout. Missing, linked, duplicate, case-colliding and unlisted patches
 fail validation.
 
-`oneios-tool build ikernel gpu --gpu-parts lib` builds Reims `35ae0d81` and its
-compiler with Metal2Vulkan `13d88d6e`. Each upstream series runs first, followed by
+`oneios-tool build ikernel gpu --gpu-parts lib` builds Reims `e343e4c1` and its
+compiler with Metal2Vulkan `e57bd01c`. Each upstream series runs first, followed by
 the numbered [GPU host patches](../../runtime/ikernel-gpuhost/patches) and then
 the [userland patches](../../userland/metal/ikernel-patches). The `driver` part links
 the Vulkan shim and adapter together. A standalone `host` or `record` build refreshes

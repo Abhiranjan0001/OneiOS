@@ -13,8 +13,8 @@ hosted build remains unchanged. It is removed only after the replacement is
 phone-validated with the required hardware features and safe return.
 
 The original [Rust port baseline](https://github.com/tiann/iDroid/tree/23408440acd7d2b1155d2ba399cb14f0999a1724)
-predates the [current guest build pin](https://github.com/tiann/iDroid/tree/60710777dd401b5d7846961d7ba6aebc6b7b0851).
-The GPL-3.0-or-later submodule, C++ reference and guest builder use `60710777`.
+predates the [current guest build pin](https://github.com/tiann/iDroid/tree/409148180bd899feae6a7394d98bbe96addc552f).
+The GPL-3.0-or-later submodule, C++ reference and guest builder use `40914818`.
 The [native GPU stack](port-handoff/gpu-patches.md) now uses that same revision for its lock, manifests, headers and Vulkan shim.
 The [December 20 reference update](https://github.com/tiann/iDroid/compare/ab9709aa20dbaf95ee869b212f636d0078855cc0...60710777dd401b5d7846961d7ba6aebc6b7b0851)
 ports the applicable upstream kernel, GPU host, host bridge, DNS bridge, and `fwprep` changes to OneiOS. Its [port notes](port-handoff/idroid-225b97ce.md)
@@ -423,6 +423,9 @@ must reuse the root without extracting the image again.
   OneiOS's, and no OneiOS CPU or GPU frequency ceiling. iOS processes allocate Linux RAM on demand just as a OneOS
   Android GSI does; the switch retains `ram-session-reserve` for the return path. Logged at start as
   `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off return-reserve=RMiB realtime=on|off`.
+- The standalone Rust `ikernel` accepts optional [per-program CPU lists](port-handoff/idroid-exec-cores.md)
+  through `--p-cores` and `--e-cores`. Both lists are empty by default. The switch supplies neither option.
+  The existing SpringBoard touch boost stays within the program's allowed CPUs.
 - **Bounded realtime (`ikernel_host/realtime.rs`):** threads that iOS itself marks realtime may enter `SCHED_FIFO`
   priorities `1..=40` under `RLIMIT_RTPRIO=40`, `RLIMIT_RTTIME` (200 ms soft / 1 s hard), and `RLIMIT_NICE=-8`, with
   `CAP_SYS_NICE` dropped before `exec`. Linux kernel RT throttling (`/proc/sys/kernel/sched_rt_runtime_us`) is read and
@@ -602,6 +605,17 @@ at most 200 ms. Other kills are unchanged. The addresses are those of the shared
 
 Host-tested only, not booted. Proof lines: `ikernel: pid N (PATH) hangs, iOS's watchdog ends it: REASON`, then
 `ikernel: thread N (PATH pid N): in a call pc ...` and its `frame` lines.
+
+### Bounded diagnostic formatting
+
+[iDroid #4160](https://github.com/tiann/iDroid/commit/0f67e7b4) also applies to the native trap
+backtrace. The stack buffer cursor advances only by the bytes actually written. Truncation
+or a formatting error ends the line at a valid terminator without allocating. The
+`diagnostic_fragments` host test checks truncation, errors and a full buffer. Phone not booted.
+
+The same cursor bounds apply to Mach message string fragments, numeric XPC values
+and hexadecimal error fields ([iDroid #4161](https://github.com/tiann/iDroid/commit/f21924e6)).
+The existing trap logging gate, line limits and message delivery behavior are unchanged.
 
 ### Call services and BackBoard startup
 

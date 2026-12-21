@@ -248,8 +248,8 @@ struct State {
     aod_cap: Option<u32>,
     /// What the worker does to the IC next.
     touch_request: TouchRequest,
-    /// iOS's display power, as its framebuffer asked.
-    display_on: bool,
+    /// The guest still sends clock levels but the host declined its AOD request.
+    aod_blocked: bool,
     /// Three-state display power (`Off`, `On`, `Aod`).
     power: DisplayPower,
     /// The level before the display went off or into AOD: where it comes back on.
@@ -540,7 +540,6 @@ impl Bright {
         let (oled_panel, aod_supported, aod_why) = detect_oled_aod(o, panel_dir.as_deref());
         info.oled_panel = oled_panel;
         info.aod_supported = aod_supported;
-        let aod_dim_level = if o.aod_dim_level != 0 { o.aod_dim_level.min(FULL) } else { AOD_DIM_LEVEL_DEFAULT };
         if file.is_some() {
             // Samsung's doubled ranges end at the manual maximum; the treble backend takes the class device's range
             // whole.
@@ -549,6 +548,18 @@ impl Bright {
             info.floor = (if o.floor != 0 { o.floor } else { 1 }).min(info.ceiling);
             info.start = info.saved;
         }
+        let aod_dim_level = if o.aod_dim_level != 0 {
+            o.aod_dim_level.min(FULL)
+        } else if aod_supported
+            && info.ceiling.saturating_sub(info.floor) >= 100
+            && map(AOD_DIM_LEVEL_DEFAULT, false, info.floor, info.ceiling) == info.floor
+        {
+            // On a 7-bit backlight the default rounds to Off. Use the next step only
+            // if it costs at most 1% of the panel range. Explicit caps always win.
+            level_of(info.floor + 1, info.floor, info.ceiling)
+        } else {
+            AOD_DIM_LEVEL_DEFAULT
+        };
         let panel = Arc::new(Panel {
             file,
             floor: info.floor,
@@ -571,7 +582,7 @@ impl Bright {
                 output_cap: None,
                 aod_cap: None,
                 touch_request: TouchRequest::None,
-                display_on: true, // iOS draws from its start; its framebuffer says when it turns off
+                aod_blocked: false,
                 power: DisplayPower::On,
                 lit_level: 0,
                 lit_linear: false,
@@ -840,7 +851,11 @@ impl Bright {
             return;
         }
         let mut s = lock(&self.panel.state);
-        if self.panel.hold_off && !s.display_on {
+        if s.aod_blocked {
+            // A late clock level must neither light an LCD nor replace the wake target.
+            return;
+        }
+        if self.panel.hold_off && s.power == DisplayPower::Off {
             if level != 0 {
                 s.lit_level = level.min(FULL);
                 s.lit_linear = linear;
@@ -886,7 +901,7 @@ impl Bright {
         }
     }
 
-    /// Three-state display power transition (`Off`, `On`, `Aod`).
+    /// Apply a power transition and return the effective mode, including any AOD fallback.
     ///
     /// - `Off`: sleeps the touch/pen ICs (unless `ONEIOS_TSP_OFF=0`; hardware DT2W `aot_enable,1` remains active), then
     ///   drops the panel to its floor while retaining the pre-off brightness level for wake.
@@ -895,7 +910,7 @@ impl Bright {
     ///   touch IC awake for instant tap-to-wake and power-button wake. On non-OLED LCD panels, safely falls back to
     ///   `Off` so an LCD backlight is never left lit while locked.
     /// - `On`: removes any AOD cap, restores the pre-off / pre-AOD brightness when needed, and wakes the touch/pen ICs.
-    pub fn display_power(&self, mode: DisplayPower, why: Option<&str>) {
+    pub fn display_power(&self, mode: DisplayPower, why: Option<&str>) -> DisplayPower {
         let requested_aod_blocked = mode == DisplayPower::Aod && !self.info.aod_supported;
         let effective = if requested_aod_blocked { DisplayPower::Off } else { mode };
         {
@@ -905,19 +920,22 @@ impl Bright {
             // publication with the worker state and leave the first edge's pending work intact.
             // Repeated On requests still need to wake the touch IC.
             if effective == DisplayPower::Aod && prev == DisplayPower::Aod {
-                return;
+                return effective;
             }
             DISPLAY_POWER.store(effective as u8, Ordering::Relaxed);
             DISPLAY_ON.store(effective != DisplayPower::Off, Ordering::Relaxed);
             s.batch_until = None;
             s.power = effective;
-            s.display_on = effective != DisplayPower::Off;
+            s.aod_blocked = requested_aod_blocked;
             match effective {
                 DisplayPower::Off => {
                     s.aod_cap = None;
-                    if prev != DisplayPower::Off {
+                    // Ordinary Off allows a new active level before wake. A blocked AOD
+                    // request can arrive at that point and must take the panel back down.
+                    let reblank = requested_aod_blocked && prev == DisplayPower::Off && s.target != 0;
+                    if prev != DisplayPower::Off || reblank {
                         // Save the active level for wake (preserve pre-AOD lit_level if transitioning Aod -> Off).
-                        if prev == DisplayPower::On || s.lit_level == 0 {
+                        if prev == DisplayPower::On || reblank || s.lit_level == 0 {
                             s.lit_level = s.target;
                             s.lit_linear = s.linear;
                         }
@@ -1021,6 +1039,7 @@ impl Bright {
                 }
             }
         }
+        effective
     }
 
     /// Enters Always-On Display (`DisplayPower::Aod`) on OLED panels (or falls back to `Off` on non-OLED LCD panels).
@@ -1175,7 +1194,7 @@ const OLED_CODENAMES: &[&str] = &[
 
 fn model_is_known_oled(model: &str, device: &str) -> bool {
     let m = model.trim();
-    if !m.is_empty() && OLED_MODEL_PREFIXES.iter().any(|p| m.len() >= p.len() && m[..p.len()].eq_ignore_ascii_case(p)) {
+    if OLED_MODEL_PREFIXES.iter().any(|p| m.get(..p.len()).is_some_and(|name| name.eq_ignore_ascii_case(p))) {
         return true;
     }
     let d = device.trim();
@@ -1184,12 +1203,17 @@ fn model_is_known_oled(model: &str, device: &str) -> bool {
 
 fn panel_name_indicates_oled(text: &str) -> Option<bool> {
     let upper = text.to_ascii_uppercase();
+    // Match Samsung panel families such as AMS643 and AMB655 at the
+    // start of a model token. The vendor name SAMSUNG also contains AMS.
+    let samsung_oled = upper.split(|ch: char| !ch.is_ascii_alphanumeric()).any(|part| {
+        part.strip_prefix("AMS")
+            .or_else(|| part.strip_prefix("AMB"))
+            .is_some_and(|tail| tail.as_bytes().first().is_none_or(u8::is_ascii_digit))
+    });
     if upper.contains("OLED")
-        || upper.contains("AMOLED")
         || upper.contains("LTPO")
         || upper.contains("S6E")
-        || upper.contains("AMB")
-        || upper.contains("AMS")
+        || samsung_oled
         || upper.contains("EA8")
         || upper.contains("NT37")
         || upper.contains("ANA67")
@@ -1422,6 +1446,19 @@ fn poll_in(file: &File, timeout_ms: i32) -> Ready {
 mod panel_write_tests {
     use super::*;
 
+    #[test]
+    fn panel_family_is_distinct_from_the_vendor_name() {
+        for text in ["SAMSUNG", "samsung_panel", "ambient"] {
+            assert_eq!(panel_name_indicates_oled(text), None, "{text}");
+        }
+        for text in ["BOE_IPS_LCD_1080P", "SAMSUNG_PLS_LCD", "samsung-tft"] {
+            assert_eq!(panel_name_indicates_oled(text), Some(false), "{text}");
+        }
+        for text in ["Samsung_AMS643YE01", "amb655x", "SAMSUNG S6E3HC4", "AMOLED", "LTPO"] {
+            assert_eq!(panel_name_indicates_oled(text), Some(true), "{text}");
+        }
+    }
+
     fn panel(file: File, node: &str) -> Panel {
         Panel {
             file: Some(file),
@@ -1445,7 +1482,7 @@ mod panel_write_tests {
                 output_cap: None,
                 aod_cap: None,
                 touch_request: TouchRequest::None,
-                display_on: true,
+                aod_blocked: false,
                 power: DisplayPower::On,
                 lit_level: 0,
                 lit_linear: false,

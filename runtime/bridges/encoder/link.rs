@@ -65,7 +65,8 @@ pub const ENC_MSG_SET_BITRATE: u32 = 19;
 pub struct EncOpenPayload {
     pub input: u32,
     pub bitrate_bps: u32,
-    /// `u32::MAX` = None (backend default); `0 | 1` = all-intra; `> 1` = GOP size in frames.
+    /// `u32::MAX` = None, `u32::MAX - 1` = sender-timed HEVC screen,
+    /// `0 | 1` = all-intra, positive signed values above 1 = GOP size in frames.
     pub gop_frames: u32,
     pub fps: u32,
     pub bitrate_mode: u32,
@@ -175,6 +176,10 @@ mod tests {
         };
         let wire = EncOpenPayload::new(MEDIA_PIXFMT_P010, &cfg);
         assert_eq!(EncOpenPayload::decode(wire.as_bytes()), (MEDIA_PIXFMT_P010, cfg));
+
+        let screen = EncoderConfig { gop_frames: Some(crate::backend::AIRPLAY_SCREEN_GOP), ..cfg };
+        let wire = EncOpenPayload::new(MEDIA_PIXFMT_NV12, &screen);
+        assert_eq!(EncOpenPayload::decode(wire.as_bytes()), (MEDIA_PIXFMT_NV12, screen));
 
         let def_wire = EncOpenPayload::new(MEDIA_PIXFMT_NV12, &EncoderConfig::default());
         assert_eq!(EncOpenPayload::decode(def_wire.as_bytes()), (MEDIA_PIXFMT_NV12, EncoderConfig::default()));

@@ -15,6 +15,10 @@ runtime package; this does not change standard release defaults.
 
 ## Build from one CLI
 
+Git keeps shell scripts, compiler wrappers, patch series and Dockerfiles at LF even
+when a shared checkout has `core.autocrlf=true`. The edk2 virtio patch keeps the
+original CRLF context required by its target. Leave its line endings intact.
+
 Build the host tool once, then run the complete flow from a OneiOS checkout:
 
 ```sh
@@ -556,6 +560,18 @@ prlimit --nofile=1024:1024 -- cargo test --locked --manifest-path runtime/ikerne
 
 ### Native runtime (`build ikernel` and `phone ikernel`)
 
+For a standalone Mac guest, `ikernel --root DIR --casefold-volume /Users/darwin/Fold /guest/program`
+can publish a separate mount identity for an existing Linux casefold directory.
+All parents must be ordinary, case-sensitive directories. This option never changes
+host flags. The default path and attribute queries already report per-directory
+case sensitivity. See [Mac casefold volumes](../runtime/ikernel/PORTING.md#mac-casefold-volumes).
+
+On hosts known to permit `openat2`, `ikernel --root DIR --direct-lookup /guest/program`
+allows [symlink-free direct lookup](../runtime/ikernel/PORTING.md#optional-direct-mac-lookup)
+for a Mac guest's writable trees. Omit this flag under older Android syscall
+filters. It is off by default. Directory handles on sealed macOS System already
+reuse their canonical names for bulk listings and directory changes.
+
 `oneios-tool build ikernel [TARGET...]` builds the native iOS runtime artifacts into one output folder (default
 `out/ikernel`, override `--out DIR`), sharing caches under `out/ikernel-cache` and using all available CPUs by default
 (`oneios-tool --jobs N build ikernel` or `JOBS=N` limits them).
@@ -575,11 +591,11 @@ oneios-tool build ikernel ref [--src DIR]                        # C++ reference
 | `rust` | Rust `runtime/ikernel` (`aarch64-linux-android`, static) | `bin/ikernel` |
 | `gpuhost` | Rust `runtime/ikernel-gpuhost` (`aarch64-linux-android`) | `bin/ikernel-gpuhost` |
 | `fwprep` | Standalone GPL-3.0-or-later `fwprep` from `tools/oneios-tool/crates/oneios-fwprep` (or iDroid's Go `tools/fwprep` with `--fwprep-ref`) | `bin/fwprep`, `host/fwprep` |
-| `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,oneios-app,installer,tests,netbench` with `--guest-parts`. Omitting the option selects all ten. Linux uses the xtool SDK and embeds source for four Metal tests. | Signed guest files under `guest/` in root layout, benchmark pair under `bench/` |
-| `gpu` | Reims `35ae0d81`, Metal2Vulkan `13d88d6e`, libadrenotools and Mesa Turnip from iDroid’s `gpu/sources.lock` and ordered `gpu/patches/*/series` (pure Rust rewrite and notice collection; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle` |
+| `guest` | Select any of `audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,installer,tests,netbench` with `--guest-parts`. Omitting the option selects all eleven. Linux uses the xtool SDK and embeds source for six Metal tests. | Signed guest files under `guest/` in root layout, benchmark pair under `bench/` |
+| `gpu` | Reims `e343e4c1`, Metal2Vulkan `e57bd01c`, libadrenotools and Mesa Turnip from iDroid’s `gpu/sources.lock` and ordered `gpu/patches/*/series` (pure Rust rewrite and notice collection; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle` |
 | `ref` | iDroid's C++ `ikernel` at the pinned commit (`IDROID_COMMIT`, NDK API 33 CMake + Ninja; stale CMake caches reset automatically when switching `--src`) | `bin/ikernel-ref` |
 
-On Linux, `metaltri`, `metalsurf`, `metalfetch` and `metalblur` carry the pinned
+On Linux, `metaltri`, `metalsurf`, `metalfetch`, `metalblur`, `metalroute` and `metalxr` carry the pinned
 `metaltri.metal` source in `__DATA,__oneios_msl`. The guest compiles it with Metal when
 the test runs. Xcode is unnecessary for this build. Set `IOS_METALLIB=FILE` to use
 an offline library instead. macOS retains the `xcrun` build. These tests need a
@@ -601,7 +617,7 @@ An unfiltered guest build without an NDK skips the Android peer with a notice.
 in the build output for `phone ikernel netbench` and is excluded from the runtime package.
 
 The [iDroid submodule and source pins](references.md#native-runtime-reference-pin) select
-`60710777dd401b5d7846961d7ba6aebc6b7b0851` for `ref`, `fwprep --fwprep-ref`, upstream guest
+`409148180bd899feae6a7394d98bbe96addc552f` for `ref`, `fwprep --fwprep-ref`, upstream guest
 sources and the native GPU stack. A combined build extracts the exact revision once
 with `git archive`, ignoring working edits. The builder tries `IDROID_REF`,
 `external/ikernel-oneios`, `out/ref/idroid` and finally `out/ikernel-cache/idroid.git`, fetching missing
@@ -672,6 +688,17 @@ oneios-tool phone ikernel stop
 ```
 
 The standalone comparison has host tests. [Boot 40](#native-phone-validation) used the OneOS switch.
+
+For a standalone Rust iKernel boot, you can optionally restrict specific guest programs to performance
+or efficiency cores. Pass exact, case-sensitive executable basenames separated by commas after `--`.
+
+```sh
+oneios-tool phone ikernel boot -- --p-cores SpringBoard,backboardd --e-cores analyticsd
+```
+
+`--p-cores` takes precedence if a name occurs in both lists. Each selection needs at least two allowed
+CPUs in that cluster. Omit both options on the next boot to use normal scheduling. OneOS takeover
+does not set either option. See [CPU selection at exec](port-handoff/idroid-exec-cores.md).
 
 ### Shared objects: the link rule and the NEEDED check
 
@@ -1109,7 +1136,9 @@ missing directory. Rebuilding the image preserves the existing native root.
 
 **Normal updates need no host tool.** Install the new runtime in OneOS and switch to
 iKernel. Before stopping Android, the switch updates the default 24B156 root with
-the matching Reims bundle, DNS, audio, camera, GPS and AirPlay settings. It also
+the matching Reims bundle, DNS, audio, camera, GPS and AirPlay settings. It seeds
+[ReplayKit AVC](port-handoff/fwprep.md#replaykit-recording-on-updated-roots) on
+fresh and upgraded roots unless the guest already chose a recording codec. It also
 [restores the seven parked wallpaper providers](userland.md) and refreshes
 LaunchServices registration on the next boot when a provider moves. It checks
 the V54 tree and avoids custom roots. Island controls and SAPD remain opt-in.
@@ -1712,6 +1741,10 @@ lock were outside both gestures. The updated CLI was host-tested on those saved 
 
 For the experimental native USB transport, stage the matching runtime and both session scripts.
 See [USB mux alongside adb](usb.md) for the `usb-mux.on` marker, prerequisites, validation and rollback.
+
+With matching host and Android tools, `oneios-tool phone ikernel rebuild-icons`
+moves a stopped V54 [icon cache](userland.md#persistent-icon-recovery) out of the
+guest. Use `--restore` while stopped to roll back.
 
 For repeated ClockPoster ambient descriptor crashes on V54, stop iOS and run
 `oneios-tool phone ikernel repair-ambient-clock` before the next switch. Save the printed
@@ -2657,6 +2690,35 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 ## 10. Rust tools (`oneios-tool`)
 
+`fwprep data`, `fwprep job`, `phone ikernel prepare-v54` and `phone ikernel sync-v54`
+share the [screen recording preference](userland.md#screen-recording). No image rebuild
+is required for an existing default root. The same stopped-root refresh restores
+[missing media services](port-handoff/fwprep.md#screen-service-repair) from the
+original launchd cache. Offline Data and job preparation reclaim
+[retired boot directories](port-handoff/fwprep.md#retired-boot-directories).
+Use these commands on stopped roots only. `fwprep locale -root DIR -locale en_GB`
+also updates the [stock iPhone 14 sales region](port-handoff/fwprep.md#gb-locale-on-the-iphone-14-profile).
+Mac registry refresh [repairs the original generated APFS UUIDs](port-handoff/fwprep.md#mac-volume-identifiers).
+On Mac roots, Data and job preparation also seed [desktop preferences](port-handoff/fwprep.md#mac-desktop-preferences).
+With the updated kernel, run `out/ikernel/host/fwprep job -root DIR` on a stopped
+Mac root to restore [Shortcuts action listeners](port-handoff/fwprep.md#mac-shortcuts).
+
+The Rust [firmware preparer](port-handoff/fwprep.md) validates DeviceTree padding,
+IPSW sections, APFS extents and the bounds of each cache slide table and mapping.
+`out/ikernel/host/fwprep registry -root DIR`
+repairs missing or corrupt registries from the retained DeviceTree. A successful refresh
+invalidates stale MobileGestalt files. An up-to-date root keeps its regenerated caches.
+
+The [iDroid source update](https://github.com/tiann/iDroid/compare/60710777...40914818)
+supplies the C++ reference and the [native graphics stack](port-handoff/gpu-patches.md).
+From `tools/oneios-tool`, run
+`cargo test --locked -p oneios-tool metal_ikernel_patches_carry_cc_widget_and_clock_fixes`
+to check the order, names and source markers of the eight userland Metal2Vulkan patches.
+`oneios-tool build ikernel guest --guest-parts tests` also builds `metalrecord`,
+`necpclaim`, `abi-necpclaim`, `abi-sendcontrol`, `abi-sockopt` and `abi-exec_pipe`.
+The build provides the Darwin 27 declarations missing from SDK 26.5. Run the signed
+programs on a staged guest to check results. Cross-compilation alone checks linkage.
+
 `oneios-tool image patches --stage DIR` retains the 16-row format. Its `conf` row
 includes `sheng-gpu-addon=0` and service sources staged with `--disable-sapd`.
 See [native service checks](sapd.md) for the expected rows before and after a kit is staged.
@@ -2724,11 +2786,14 @@ The offline command `out/ikernel/host/fwprep camera ROOT PROVIDER CAPABILITIES.j
 uses the saved firmware profile. Include `-microphone` only with a microphone-capable guest audio driver.
 
 For fresh native iPhone roots, `oneios-tool build ikernel fwprep` builds host and Android tools
-with the v27 launchd policy. For an offline copy of a v14 through v26 iPhone root,
+with the v31 launchd policy. For an offline copy of a v14 through v30 iPhone root,
 `out/ikernel/host/fwprep job -root DIR` updates the cache in place using its stock backup.
 Keep the previous cache, disabled plist and prune stamp together for rollback. For an existing
 takeover root, rebuilding the host CLI and running `phone ikernel sync-v54` also refreshes baseband
 metadata. Staging a new DNS helper requires the matching [guest build](#native-runtime-build-ikernel-and-phone-ikernel).
+
+Use `oneios-tool phone ikernel rebuild-icons [--restore]` for
+[persistent icon recovery](userland.md#persistent-icon-recovery) with iOS stopped.
 
 Use `oneios-tool phone ikernel storage --json` for the [native capacity](#native-ios-storage)
 in bytes. The phone tool measures the stopped root and iKernel reads that record at launch.

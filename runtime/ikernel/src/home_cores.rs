@@ -4,10 +4,15 @@
 //! begins (iDroid #3668): no frame exists yet, so no frame hint speaks for it. Only the deadline crosses processes;
 //! SpringBoard places its own thread. The slow cores are left out of the thread's own affinity, inside whatever
 //! cpuset and frequency limits the thermal code set, for 80 ms at most, and the thread gets its cores back then.
+//! Explicit --p-cores / --e-cores lists can also narrow a program's inherited set at exec (iDroid #3886).
+
+mod programs;
+pub use programs::Programs;
 
 use core::ffi::c_void;
 use core::mem::{size_of, zeroed};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::shm;
@@ -18,6 +23,7 @@ pub const kSpringBoard: &[u8] = b"/System/Library/CoreServices/SpringBoard.app/S
 /// The end of the current request in monotonic milliseconds, 0 without one. In the shared arena; null when off.
 static UNTIL: AtomicPtr<AtomicU32> = AtomicPtr::new(core::ptr::null_mut());
 static FAST: OnceLock<Option<libc::cpu_set_t>> = OnceLock::new();
+static POLICY: OnceLock<programs::Policy> = OnceLock::new();
 
 fn until() -> Option<&'static AtomicU32> {
     // SAFETY: null, or a word of the arena, which is never freed.
@@ -53,43 +59,70 @@ fn cpu_list(list: &str) -> Vec<usize> {
     cpus
 }
 
-/// The cores that are faster than the slowest cluster, from each policy's highest frequency: none on a phone whose
-/// clusters are within 10% of each other, or with fewer than two faster cores.
-fn fast_of(policies: &[(u64, Vec<usize>)]) -> Option<libc::cpu_set_t> {
+/// Require at least 10% spread. Policies within 5% of the slowest form the efficiency cluster.
+fn efficiency_ceiling(policies: &[(u64, Vec<usize>)]) -> Option<u64> {
     let slowest = policies.iter().map(|p| p.0).min()?;
     let fastest = policies.iter().map(|p| p.0).max()?;
-    if slowest == 0 || (fastest - slowest) * 10 < slowest {
+    if slowest == 0 || fastest - slowest < slowest.div_ceil(10) {
         return None;
     }
+    Some(slowest + slowest / 20)
+}
+
+/// SpringBoard's transient placement requires at least two faster cores.
+fn fast_of(policies: &[(u64, Vec<usize>)]) -> Option<libc::cpu_set_t> {
+    let ceiling = efficiency_ceiling(policies)?;
     // SAFETY: a cpu_set_t is plain bits; every index is below CPU_SETSIZE.
     unsafe {
         let mut set: libc::cpu_set_t = zeroed();
-        for (_, cpus) in policies.iter().filter(|p| (p.0 - slowest) * 20 > slowest) {
+        for (_, cpus) in policies.iter().filter(|p| p.0 > ceiling) {
             cpus.iter().for_each(|c| libc::CPU_SET(*c, &mut set));
         }
         (libc::CPU_COUNT(&set) >= 2).then_some(set)
     }
 }
 
-fn read_policies() -> Vec<(u64, Vec<usize>)> {
-    let Ok(dir) = std::fs::read_dir("/sys/devices/system/cpu/cpufreq") else { return Vec::new() };
+fn read_policies(root: &Path, frequency: &str, configured: Option<usize>) -> Vec<(u64, Vec<usize>)> {
+    let Ok(dir) = std::fs::read_dir(root.join("cpufreq")) else { return Vec::new() };
     dir.flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("policy"))
         .filter_map(|e| {
-            let khz = std::fs::read_to_string(e.path().join("cpuinfo_max_freq")).ok()?.trim().parse().ok()?;
-            let cpus = cpu_list(&std::fs::read_to_string(e.path().join("related_cpus")).ok()?);
+            let khz = std::fs::read_to_string(e.path().join(frequency)).ok()?.trim().parse().ok()?;
+            let list = match std::fs::read_to_string(e.path().join("related_cpus")) {
+                Ok(list) => list,
+                Err(_) if configured.is_some() => std::fs::read_to_string(e.path().join("affected_cpus")).ok()?,
+                Err(_) => return None,
+            };
+            let mut cpus = cpu_list(&list);
+            if let Some(n) = configured {
+                if khz == 0 {
+                    return None;
+                }
+                cpus.retain(|c| *c < n);
+                cpus.sort_unstable();
+                cpus.dedup();
+            }
             (!cpus.is_empty()).then_some((khz, cpus))
         })
         .collect()
 }
 
 /// Called in the first process, with the arena mapped.
-pub fn init() {
-    if !crate::features::on(crate::features::Feature::HomeCores) {
+pub fn init(programs: Programs) {
+    let home = crate::features::on(crate::features::Feature::HomeCores);
+    let configured = programs.configured();
+    if !home && configured.is_none() {
         return;
     }
-    if FAST.get_or_init(|| fast_of(&read_policies())).is_some() {
+    let root = Path::new("/sys/devices/system/cpu");
+    let policies = read_policies(root, "cpuinfo_max_freq", configured);
+    if home && FAST.get_or_init(|| fast_of(&policies)).is_some() {
         UNTIL.store(shm::make::<AtomicU32>(1), Ordering::Release);
+    }
+    if let Some(n) = configured {
+        if let Some(policy) = programs.detect(root, n, &policies) {
+            let _ = POLICY.set(policy);
+        }
     }
 }
 
@@ -109,13 +142,13 @@ pub fn end() {
     }
 }
 
-/// The faster of the allowed cores, when that leaves at least two and takes some away.
-fn choose(fast: &libc::cpu_set_t, allowed: &libc::cpu_set_t) -> Option<libc::cpu_set_t> {
+/// Narrow to a cluster only if that leaves at least two allowed cores and takes some away.
+fn choose(cluster: &libc::cpu_set_t, allowed: &libc::cpu_set_t) -> Option<libc::cpu_set_t> {
     // SAFETY: plain bits.
     unsafe {
         let mut both: libc::cpu_set_t = zeroed();
         for c in 0..libc::CPU_SETSIZE as usize {
-            if libc::CPU_ISSET(c, fast) && libc::CPU_ISSET(c, allowed) {
+            if libc::CPU_ISSET(c, cluster) && libc::CPU_ISSET(c, allowed) {
                 libc::CPU_SET(c, &mut both);
             }
         }
@@ -136,7 +169,7 @@ fn set_affinity(tid: libc::pid_t, set: &libc::cpu_set_t) -> bool {
     unsafe { libc::sched_setaffinity(tid, size_of::<libc::cpu_set_t>(), set) == 0 }
 }
 
-pub struct Placement {
+struct Placement {
     main: libc::pid_t,
     /// The thread's cores before the first placement. The kernel cuts them to the cpuset of the moment when they
     /// are given back, so a cpuset that thermal code narrowed and widened again does not stay with the thread.
@@ -152,14 +185,26 @@ impl Placement {
         if !self.enabled || self.placed.is_some() {
             return;
         }
-        self.placed =
-            affinity(self.main).and_then(|allowed| choose(fast, &allowed)).filter(|set| set_affinity(self.main, set));
+        let Some(allowed) = affinity(self.main) else { return };
+        if POLICY.get().is_some() {
+            // Preserve any change to the program's selection since exec.
+            self.own = allowed;
+        }
+        self.placed = choose(fast, &allowed).filter(|set| set_affinity(self.main, set));
     }
 
     fn restore(&mut self) {
         let Some(set) = self.placed else { return };
+        let current = affinity(self.main);
+        let explicit = POLICY.get().is_some();
+        if explicit && current.is_none() {
+            return;
+        }
         // SAFETY: plain bits.
-        let outside = affinity(self.main).is_some_and(|now| unsafe {
+        let outside = current.is_some_and(|now| unsafe {
+            if explicit {
+                return !libc::CPU_EQUAL(&set, &now);
+            }
             // A core that is not of the placement: somebody else changed the affinity. (Fewer: the cpuset shrank.)
             (0..libc::CPU_SETSIZE as usize).any(|c| libc::CPU_ISSET(c, &now) && !libc::CPU_ISSET(c, &set))
         });
@@ -171,51 +216,105 @@ impl Placement {
     }
 }
 
-static PLACEMENT: Mutex<Option<Placement>> = Mutex::new(None);
+/// A process-local lock serializes image replacement, fork and the transient touch watcher.
+pub struct Placements {
+    home: Option<Placement>,
+    image: Option<programs::SavedAffinity>,
+}
+
+static PLACEMENT: Mutex<Placements> = Mutex::new(Placements { home: None, image: None });
 /// The process the placement belongs to: a fork inherits the mutex's bytes, but not the watcher.
 static OWNER: AtomicU32 = AtomicU32::new(0);
 
-fn placement() -> MutexGuard<'static, Option<Placement>> {
+fn placement() -> MutexGuard<'static, Placements> {
     PLACEMENT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A thread or a process inherits its creator's affinity, so the placement ends before one is made, and the watcher
 /// stays out until it is.
-pub fn before_clone() -> Option<MutexGuard<'static, Option<Placement>>> {
+pub fn before_clone() -> Option<MutexGuard<'static, Placements>> {
+    guard_clone(false)
+}
+
+/// Even a fork by a worker must copy the mutex while we hold it, so the child can release
+/// its copy. A watcher holding the parent's lock at fork would never release the child's.
+pub fn before_fork() -> Option<MutexGuard<'static, Placements>> {
+    guard_clone(true)
+}
+
+fn guard_clone(fork: bool) -> Option<MutexGuard<'static, Placements>> {
     // SAFETY: getpid and gettid have no preconditions.
     let (pid, tid) = unsafe { (libc::getpid(), libc::gettid()) };
-    if pid != tid || OWNER.load(Ordering::Acquire) != pid as u32 {
+    let owner = OWNER.load(Ordering::Acquire) == pid as u32;
+    let main = owner && pid == tid;
+    let guard_fork = fork && (owner || POLICY.get().is_some());
+    if !main && !guard_fork {
         return None;
     }
     let mut p = placement();
-    if let Some(p) = p.as_mut() {
-        p.restore();
+    if main {
+        if let Some(p) = &mut p.home {
+            p.restore();
+        }
     }
     Some(p)
 }
 
-/// The process enters a program.
-pub fn on_exec(path: &[u8]) {
-    if until().is_none() {
-        return;
-    }
-    let selected = path == kSpringBoard;
-    // SAFETY: getpid and gettid have no preconditions.
-    let (pid, tid) = unsafe { (libc::getpid(), libc::gettid()) };
-    if OWNER.load(Ordering::Acquire) == pid as u32 {
-        if let Some(p) = placement().as_mut() {
-            p.enabled = selected;
-            if !selected {
-                p.restore();
+impl Placements {
+    /// Finish a touch placement before changing the underlying affinity. Rebuild the watcher's
+    /// restore target from the new image, even on an exec that reuses the SpringBoard process.
+    fn enter(&mut self, tid: libc::pid_t, owner: bool, selected: bool, policy: Option<&programs::Policy>, path: &[u8]) {
+        if owner {
+            if let Some(home) = &mut self.home {
+                // Without program lists the existing watcher can keep its original restore target.
+                if policy.is_none() {
+                    home.enabled = selected;
+                    if !selected {
+                        home.restore();
+                    }
+                    return;
+                }
+                home.enabled = false;
+                if home.main == tid {
+                    home.restore();
+                    if home.placed.is_some() {
+                        return;
+                    }
+                }
             }
         }
+        // A fork inherits the image placement, but its parent's watcher belongs to another process.
+        self.home = None;
+        if let Some(policy) = policy {
+            programs::apply(&mut self.image, policy.select(path));
+        }
+        if selected {
+            self.home = affinity(tid).map(|own| Placement { main: tid, own, placed: None, enabled: true });
+        }
+    }
+}
+
+/// The process enters a program.
+pub fn on_exec(path: &[u8]) {
+    let policy = POLICY.get();
+    let home = until().is_some();
+    if !home && policy.is_none() {
         return;
     }
-    if !selected || pid != tid {
+    // SAFETY: getpid and gettid have no preconditions.
+    let (pid, tid) = unsafe { (libc::getpid(), libc::gettid()) };
+    let owner = OWNER.load(Ordering::Acquire) == pid as u32;
+    let selected = home && pid == tid && path == kSpringBoard;
+    if !owner && !selected && policy.is_none() {
         return;
     }
-    let Some(own) = affinity(pid) else { return };
-    *placement() = Some(Placement { main: pid, own, placed: None, enabled: true });
+    {
+        let mut p = placement();
+        p.enter(tid, owner, selected, policy, path);
+        if owner || p.home.is_none() {
+            return;
+        }
+    }
     // SAFETY: the watcher takes no argument and is never joined.
     let err = unsafe {
         let mut thread: libc::pthread_t = zeroed();
@@ -248,7 +347,7 @@ fn watch_once(until: &AtomicU32, fast: &libc::cpu_set_t) {
         shm::wait(until, 0, -1, None);
         return;
     }
-    if let Some(p) = placement().as_mut() {
+    if let Some(p) = placement().home.as_mut() {
         if remaining(end, now_ms()) != 0 && until.load(Ordering::SeqCst) == end {
             p.place(fast);
         }
@@ -260,7 +359,7 @@ fn watch_once(until: &AtomicU32, fast: &libc::cpu_set_t) {
         }
         shm::wait(until, end, i64::from(left) * 1_000_000, None);
     }
-    if let Some(p) = placement().as_mut() {
+    if let Some(p) = placement().home.as_mut() {
         p.restore();
     }
     let _ = until.compare_exchange(end, 0, Ordering::SeqCst, Ordering::SeqCst);
@@ -270,7 +369,7 @@ fn watch_once(until: &AtomicU32, fast: &libc::cpu_set_t) {
 mod tests {
     use super::*;
 
-    fn set(cpus: &[usize]) -> libc::cpu_set_t {
+    pub(super) fn set(cpus: &[usize]) -> libc::cpu_set_t {
         // SAFETY: plain bits.
         unsafe {
             let mut s: libc::cpu_set_t = zeroed();
@@ -279,7 +378,7 @@ mod tests {
         }
     }
 
-    fn same(a: &libc::cpu_set_t, b: &libc::cpu_set_t) -> bool {
+    pub(super) fn same(a: &libc::cpu_set_t, b: &libc::cpu_set_t) -> bool {
         // SAFETY: plain bits.
         unsafe { libc::CPU_EQUAL(a, b) }
     }

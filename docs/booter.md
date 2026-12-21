@@ -2821,6 +2821,12 @@ given; `display=shm` is refused).
 | `ikernel-log` | empty | ikernel's own `--log` mask |
 | `ikernel-features` | empty | Changes taken over from iDroid: `name` turns one on, `-name` off, separated by commas. See "iDroid features" below |
 
+The native codec socket forwards [AVConference screen timing](port-handoff/airplay-codec.md#screen-rate-and-keyframes)
+in the existing 36-byte OCDC encoder open. A GOP word of `4294967294`
+passes through to the helper for sender-timed HEVC. A word of `4294967295`
+still selects the backend default. Stage the guest, xnuhost and encoder
+from the same runtime. Host-tested only, phone not booted.
+
 ikernel's command line: `ikernel --root R --scratch S --panel-port P --panel WxH@PPI --refresh HZ --battery-socket
 S/battery.sock --torch-socket S/torch.sock [--gpu @oneios-ikernel-gpu] [--log M] /sbin/launchd`; no RAM size, CPU set
 or GPU level. The start line `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off
@@ -2899,6 +2905,18 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   inactive. The host loopback test consumes that record before closing the socket
   so TCP cannot reset the connection with the last wake in flight. It checks the
   callback and both panel flags after each 1 Hz, off and 120 Hz transition.
+
+  The native adaptation of [iDroid #4156](https://github.com/tiann/iDroid/commit/43afe885d8d594a8f6fdb23a685858a15c43fc0c)
+  shares one socket between reader and writer. Sessions 64 and 65 logged a panel
+  reset followed by a broken pipe 57 ms and 4 ms later. A reset can make the peer
+  address unavailable, so cleanup now identifies the socket by its shared handle.
+  A failed write wakes the reader and the disconnected link releases its colour
+  matrix. A replacement takes over only after the subscription write and reader
+  startup succeed. A retired reader cannot clear the new matrix or change power
+  or sensor settings. Host loopback tests cover TCP reset, failed send, reader
+  startup failure and delayed teardown across a reconnect. Phone not booted for
+  this change. On a subsequent boot, check that a panel reset ends the link
+  without a later broken pipe and that reconnect restores colour and AOD events.
 - Touch and side keys (`touch.rs`): /dev/input/event* read by one thread in one poll, nothing grabbed (the side keys
   still reach One UI's switch readers). The touchscreen's report buffer is allocated once when it opens.
   Multitouch protocol B: per SYN_REPORT one `IDTM` (the kernel's CLOCK_MONOTONIC
@@ -2921,12 +2939,33 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   including after a long AOD interval. A stale entry forces discovery. The worker
   indexes children by parent and skips processes already visited. See the
   [scan timings and phone checks](gpu.md#native-aod-input-and-wake-latency).
-- Native network (`net_uplink.rs`): Wi-Fi association and DHCP use separate deadlines. If the
+- Native network (`net_uplink.rs`) reports [Wi-Fi association](hardware.md#native-wi-fi-join-results)
+  as soon as the supplicant completes the join. The worker checks the selection
+  number on every queued callback. It also checks for a newer request when
+  publishing the result so a correction during a radio call stays pending.
+  The worker releases the queue lock before calling the radio or starting DHCP.
+  DHCP has a separate deadline and
+  sends the address event after configuring the lease and routing. If the
   initial address request fails, the radio worker retries after 500 ms with exponential backoff
   up to 15 seconds. Link loss or power-off cancels the deadline. No second supplicant join is
   sent. Normal lease renewal and rebinding use the acknowledged T1 and T2 deadlines.
+  An accepted Control Center disconnect clears the current network before
+  the command reply. The Settings switch also changes the radio's logical
+  power and clears discovery on power-off. Bytes 100–103 of the 104-byte
+  Wi-Fi state reply hold a little-endian counter. It advances once per
+  accepted power-off so clients can discard stale scans across a rapid
+  off/on. Older hosts leave the word zero. The worker performs the matching
+  radio operations in order. If a power change fails it reconciles the
+  visible switch unless a newer request supersedes it.
+  A private eventfd interrupts the worker's DHCP receive wait on leave,
+  power-off, replacement join, loss of the selected link or teardown.
+  This covers discovery, renewal and rebinding. The next association
+  drains the previous wake under the command lock. A callback for the
+  old selection cannot interrupt the new lease or publish a late address.
   [Temporary AP selection](port-handoff/boot41-bssid.md) lasts only through association.
   A protected network with a fresh, strong 5 GHz candidate can use it for an automatic join.
+  If iOS supplies a WPA2 key without naming an AP, a stronger SAE-only radio
+  no longer masks a fresh compatible WPA2 radio on the same network.
   The worker releases the selection before DHCP so roaming remains possible.
   On eligible links [idle AWDL discovery](port-handoff/boot42-awdl.md) reduces
   off-channel visits during a station transfer. Peer activity restores full discovery.
@@ -2941,9 +2980,15 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   after a full sweep or earlier when a download starts. Explicit discovery, peer traffic and
   service registrations use the full schedule. The [socket path](port-handoff/boot39-throughput.md)
   preserves TCP receive autotuning when Linux would clip a large buffer request.
-- Motion sensors (`sensors.rs`): onebridges::sensors (SSC over QRTR; light, pressure and proximity not opened). Only
-  what iOS asks for with `IDSR`, at most at its interval (`IDTM` + `IDSN`); the accelerometer as the gravity vector in
-  g (face up z = -1), the gyroscope rad/s, the magnetometer microtesla. Orientation (sensor 5) is sent when it changes, from
+- Motion sensors (`sensors.rs`) use the same SSC worker as the environmental sensors.
+  On Always On Display, the [active motion subscriptions](hardware.md#native-motion-during-always-on-display)
+  select which streams stay open. A new `IDSR` during AOD takes effect without waking
+  the display. Full Off still pauses the hub and On restores the configured streams.
+  If the brightness bridge declines AOD on an LCD or with `ONEIOS_AOD=0`,
+  the host applies Off to the sensor hub, GPU and control status. The bridge sends
+  only the motion samples requested with `IDSR`, at most at the requested rate
+  (`IDTM` + `IDSN`). The accelerometer gives the gravity vector in g (face up z = -1),
+  the gyroscope rad/s and the magnetometer microtesla. Orientation (sensor 5) is sent when it changes, from
   gravity with iDroid's 60-degree hysteresis, whenever iOS asks for it (backboardd does at boot), even with
   DeviceMotion off. From portrait or landscape, entering face-up or face-down requires two consecutive matching
   motion frames. First delivery, lift from flat and in-plane rotation remain immediate. DeviceMotion (`IDDM`) from a Mahony fusion of the accelerometer and gyroscope, at its interval.
@@ -3237,6 +3282,13 @@ the worker and releases the bearer before the network manager stops.
 ### S26 Ultra baseband descriptor
 
 The SM-S948B experiment publishes the guest baseband descriptor only after the native cellular worker starts and the existing eligibility checks pass. It uses the scalar descriptor variant, without importing device-tree links or opaque firmware configuration. See [cellular.md](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra).
+
+### Native AirPlay sender
+
+In `--mode ikernel`, [HEVC screen mirroring](port-handoff/airplay-mirroring.md)
+uses MediaCodec rate control inside `avconferenced` on verified 24B156 and
+24C69 builds. This is a private change made by the loader at exec, conditional
+on the existing VideoToolbox bridge. No other process inherits it across exec.
 
 ### Native camera stream changes
 

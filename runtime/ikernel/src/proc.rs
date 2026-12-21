@@ -120,8 +120,9 @@ pub const kSystemPersona: u32 = 99; // PERSONA_SYSTEM_UID
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Info {
     pub pid: i32,
-    pub comm: [u8; 17], // the executable's name (p_comm)
-    pub uuid: [u8; 16], // main executable, shared by fork until the next exec
+    pub started_us: u64, // UTC since the Unix epoch, unchanged by exec
+    pub comm: [u8; 17],  // the executable's name (p_comm)
+    pub uuid: [u8; 16],  // main executable, shared by fork until the next exec
     pub ppid: i32,
     pub pgid: i32,
     pub cred: Cred,
@@ -186,6 +187,8 @@ fn fork_guest() -> libc::pid_t {
     // AIO submission can check a descriptor under the torch lock. Acquire
     // the queue first here too, before taking the per-driver fork locks.
     let aio = crate::bsd_aio::before_fork();
+    let pipes = crate::bsd::exec_pipes::lock();
+    let grants = crate::bsd::sandbox::lock();
     battery::before_fork();
     crate::baseband::before_fork();
     crate::brightness::before_fork();
@@ -195,8 +198,11 @@ fn fork_guest() -> libc::pid_t {
     hostlink::torch_before_fork();
     trap::necp_before_fork();
     let gpu_pool = gpu::before_fork();
-    let placement = crate::home_cores::before_clone();
+    let placement = crate::home_cores::before_fork();
+    let gnss = crate::gnss::before_fork();
     let (child, saved_errno) = aio.fork();
+    gnss.after_fork(child == 0);
+    drop(grants);
     drop(placement);
     gpu::after_fork(gpu_pool, child == 0);
     if child == 0 {
@@ -213,8 +219,45 @@ fn fork_guest() -> libc::pid_t {
     crate::brightness::after_fork(child == 0);
     crate::baseband::after_fork(child == 0);
     battery::after_fork(child == 0);
+    crate::bsd::exec_pipes::after_fork(pipes, child == 0);
     set_errno(saved_errno);
     child
+}
+
+// The guest can inspect whole initial arguments through KERN_PROCARGS2.
+// Keep only a bounded prefix and never publish the environment.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExecArgs {
+    pub argc: u32,
+    len: u16,
+    bytes: [u8; 1024],
+}
+
+impl ExecArgs {
+    fn capture<'a>(argv: impl IntoIterator<Item = &'a CStr>) -> Self {
+        let mut saved = Self { argc: 0, len: 0, bytes: [0; 1024] };
+        for s in argv {
+            let arg = s.to_bytes_with_nul();
+            let at = saved.len as usize;
+            if arg.len() > saved.bytes.len() - at {
+                break;
+            }
+            saved.bytes[at..at + arg.len()].copy_from_slice(arg);
+            saved.len += arg.len() as u16;
+            saved.argc += 1;
+        }
+        saved
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+}
+
+// Capture once per new process so BSD and sysctl agree even across a clock change.
+fn start_time_us() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64
 }
 
 #[repr(C)]
@@ -239,18 +282,20 @@ struct Proc {
     // The slots of the processes with an EVFILT_PROC knote on this one (watch_proc). A bit may outlive its knote or
     // its process, until the slot is taken again: that costs a spurious wakeup, never a lost one.
     watchers: Slots,
+    started_us: u64,
     path: [u8; 512],
+    args: ExecArgs,
     uuid: [u8; 16],
-    comm: [u8; 17],               // the executable's name (p_comm, MAXCOMLEN), from its full path
-    cred: Cred,                   // inherited by spawned children
-    persona: u32,                 // kNoPersona, or the persona it was spawned into (inherited)
-    asid: i32,                    // audit session id (default 100000, inherited)
-    task_gone: bool,              // its task (port space) has been destroyed
-    sandboxed: bool,              // a sandbox profile was applied to it (inherited); see set_sandboxed
-    child_exited: AtomicU32,      // nonzero when a child exited (for lock-free SIGCHLD autoreap)
-    container: [u8; 512],         // sandbox data container path, if containerized
-    pending_container: [u8; 512], // issued to this pid, not inherited on fork or spawn
-    task_role: i32,               // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
+    comm: [u8; 17],          // the executable's name (p_comm, MAXCOMLEN), from its full path
+    cred: Cred,              // inherited by spawned children
+    persona: u32,            // kNoPersona, or the persona it was spawned into (inherited)
+    asid: i32,               // audit session id (default 100000, inherited)
+    task_gone: bool,         // its task (port space) has been destroyed
+    sandboxed: AtomicBool,   // sandbox profile applied (inherited, also read by directory clients)
+    child_exited: AtomicU32, // nonzero when a child exited (for lock-free SIGCHLD autoreap)
+    container: [u8; crate::bsd_fs::K_DARWIN_PATH_MAX],
+    pending_container: [u8; crate::bsd_fs::K_DARWIN_PATH_MAX], // targeted, never inherited
+    task_role: i32, // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
     jetsam_band: i16,
     jetsam_assigned: bool,
     memorystatus_entitled: bool,
@@ -264,6 +309,7 @@ impl Proc {
     fn info(&self) -> Info {
         Info {
             pid: self.pid,
+            started_us: self.started_us,
             comm: self.comm,
             uuid: self.uuid,
             ppid: self.ppid,
@@ -284,6 +330,7 @@ struct Table {
     stack_logs: AtomicU32,          // bumped when a thread asked for its stack has logged it
     events: AtomicU32,              // bumped on every process event; slot 0's process watcher sleeps on it
     slots: [*mut c_void; 8],        // shared kernel objects other modules keep (by name below)
+    pty_owners: [AtomicU32; 1024],  // guest real uid + 1, zero until TIOCPTYGRANT
     next_pid: i32,
     pressure_note: AtomicU32,
     mem_level: AtomicI32, // host memory pressure for every guest process (in the arena,
@@ -435,9 +482,14 @@ unsafe fn set_comm(p: *mut Proc, full_path: &CStr) {
     unsafe { copy_cstr(&mut (*p).comm, base) };
 }
 
-/// Publish path and UUID together before waking NOTE_EXEC observers. First
-/// images (including posix_spawn) have no previous image to replace.
+#[cfg(test)]
 fn publish_image(path: &CStr, uuid: [u8; 16], replacing: bool) {
+    publish_exec(path, uuid, ExecArgs::capture([]), replacing);
+}
+
+/// Publish path, arguments and UUID together before waking NOTE_EXEC observers.
+/// First images (including posix_spawn) have no previous image to replace.
+fn publish_exec(path: &CStr, uuid: [u8; 16], args: ExecArgs, replacing: bool) {
     // Read once per image, outside the shared process lock. RunningBoard can
     // update many bands when the lock-screen scene changes.
     let entitled = trap::entitlement(path, c"com.apple.private.memorystatus", &mut [0; 16]);
@@ -448,6 +500,7 @@ fn publish_image(path: &CStr, uuid: [u8; 16], replacing: bool) {
             let _h = shm::Hold::new(&(*t).lock);
             let s = self_ptr();
             copy_cstr(&mut (*s).path, path.to_bytes());
+            (*s).args = args;
             set_comm(s, path);
             (*s).uuid = uuid;
             (*s).memorystatus_entitled = entitled;
@@ -505,36 +558,27 @@ unsafe fn by_host_pid(t: *mut Table, hp: i32) -> *mut Proc {
     null_mut()
 }
 
+fn program_base(path: &[u8]) -> &[u8] {
+    path.rsplit(|&b| b == b'/').next().unwrap_or_default()
+}
+
+/// --only, --p-cores and --e-cores all take exact, comma-separated executable basenames.
+pub(crate) fn program_matches(path: &[u8], names: &[u8]) -> bool {
+    let base = program_base(path);
+    !base.is_empty() && names.split(|&b| b == b',').any(|name| name == base)
+}
+
 /// True when --only names this program (or is not given).
 fn only_matches(gpath: &CStr) -> bool {
     // SAFETY: g_log_only is set once at start-up before any guest code runs.
     let only_buf = unsafe { &*crate::log::g_log_only.get() };
-    if only_buf[0] == 0 {
-        return true;
-    }
-    let gp = gpath.to_bytes();
-    let base = match gp.iter().rposition(|&b| b == b'/') {
-        Some(i) => &gp[i + 1..],
-        None => gp,
-    };
-    let only = cbuf(only_buf).to_bytes();
-    let mut p = 0;
-    while p < only.len() {
-        let e = only[p..].iter().position(|&b| b == b',');
-        let len = e.unwrap_or(only.len() - p);
-        if &only[p..p + len] == base {
-            return true;
-        }
-        p += len + usize::from(e.is_some());
-    }
-    false
+    only_buf[0] == 0 || program_matches(gpath.to_bytes(), cbuf(only_buf).to_bytes())
 }
 
 const kGuestEnvCap: usize = 24;
 
 fn is_program_base(path: &[u8], target: &[u8]) -> bool {
-    let base = path.iter().rposition(|&b| b == b'/').map_or(path, |i| &path[i + 1..]);
-    base == target
+    program_base(path) == target
 }
 
 fn env_has_key(entries: &[*const c_char], key_eq: &[u8]) -> bool {
@@ -888,7 +932,24 @@ pub fn linux_signal_to_darwin(sig: c_int) -> c_int {
 }
 
 const kSlotNames: [Option<&CStr>; 8] =
-    [Some(c"personas"), Some(c"fileports"), Some(c"audit"), None, None, None, None, None];
+    [Some(c"personas"), Some(c"fileports"), Some(c"audit"), Some(c"necp-offers"), None, None, None, None];
+
+pub(crate) fn set_pty_owner(number: u32, owner: Option<u32>) {
+    // SAFETY: the shared process table is initialized before guest opens.
+    let owners = unsafe { &(*table_ptr()).pty_owners };
+    if let Some(slot) = owners.get(number as usize) {
+        slot.store(owner.map_or(0, |uid| uid.wrapping_add(1)), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn pty_owner(number: u32) -> u32 {
+    // SAFETY: same shared table, never a host chown.
+    let owners = unsafe { &(*table_ptr()).pty_owners };
+    owners
+        .get(number as usize)
+        .and_then(|owner| owner.load(Ordering::Relaxed).checked_sub(1))
+        .unwrap_or_else(|| cred_copy().ruid)
+}
 
 /// A kernel object shared by every process, created in the first one (names are fixed in
 /// proc.cpp: "personas").
@@ -925,8 +986,10 @@ pub fn init_first(pid: i32) {
         shared_slot(c"personas", 32 * 1024);
         shared_slot(c"fileports", 64 * 1024);
         shared_slot(c"audit", 16 * 1024);
+        shared_slot(c"necp-offers", crate::bsd_net::NECP_OFFER_BYTES);
         let p = addr_of_mut!((*t).procs[0]);
         (*p).used = true;
+        (*p).started_us = start_time_us();
         (*p).pid = pid;
         (*p).ppid = 0;
         (*p).pgid = pid;
@@ -1589,7 +1652,11 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         // SAFETY: _exit has no preconditions.
         unsafe { libc::_exit(127) };
     }
-    publish_image(path_cstr, exe.uuid, replacing);
+    // SAFETY: this process owns argc NUL-terminated strings copied above,
+    // still needed below for the new image's stack.
+    let args = ExecArgs::capture((0..argc as usize).map(|i| unsafe { CStr::from_ptr(*argv.add(i)) }));
+    publish_exec(path_cstr, exe.uuid, args, replacing);
+    crate::bsd::sandbox::on_exec(path_cstr);
     // The Sandbox policy puts a program into a sandbox as it is entered when its signature
     // names a profile, or when it is an app (those run in containers). "temporary-sandbox"
     // is the profile of daemons that have none of their own yet: it restricts nothing, and
@@ -1652,6 +1719,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         unsafe { shm::wait(&(*self_ptr()).suspend_seq, seq, -1, None) };
     }
 
+    loader::airplay::prepare(path_cstr);
     loader::radio::prepare(path_cstr);
     wait_for_backboard(path_cstr);
     ilog!(kLoad, "exec %s: dyld %#llx sp %#llx", path_cstr.as_ptr(), dyld.entry, sp);
@@ -1702,6 +1770,7 @@ fn release_task(status: c_int) {
         };
     }
     torch::on_process_exit();
+    iokit::on_process_exit();
     ipc::task_destroy(task, pid);
     // SAFETY: lock guards self_ptr().task_gone.
     unsafe {
@@ -1862,7 +1931,7 @@ struct Victim {
     tier: c_int,
     band: i16,
     slot: usize,
-    path: [u8; 256],
+    path: [u8; 512],
 }
 
 /// RunningBoard sends both ordinary and assertion-driven priority changes.
@@ -1924,12 +1993,61 @@ fn order_victims(victims: &mut [Victim]) {
 struct ShedEntry {
     hash: u64,
     at_ns: i64,
+    again: u8,
 }
 
 const kCooldownCap: usize = 512;
 const kCooldownNs: i64 = 20_000_000_000;
 static g_shed_last_ns: AtomicI64 = AtomicI64::new(0);
-static g_shed: Global<[ShedEntry; kCooldownCap]> = Global::new([ShedEntry { hash: 0, at_ns: 0 }; kCooldownCap]);
+struct ShedHistory([ShedEntry; kCooldownCap]);
+static SHED: std::sync::Mutex<ShedHistory> = std::sync::Mutex::new(ShedHistory::new());
+
+impl ShedHistory {
+    const fn new() -> Self {
+        Self([ShedEntry { hash: 0, at_ns: 0, again: 0 }; kCooldownCap])
+    }
+
+    fn key(path: &[u8]) -> u64 {
+        path.iter().fold(1469598103934665603u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(1099511628211)).max(1)
+    }
+
+    // The usual pass prefers paths which have stayed away. Under pressure
+    // on the One UI reserve, retain a second chance at the old 20 s floor.
+    // This preserves the whole existing relief budget before moving up a tier.
+    fn pass(&self, hash: u64, now: i64, severe: bool, reserve: bool) -> Option<bool> {
+        let Some(e) = self.0.iter().find(|e| e.hash == hash) else { return Some(false) };
+        let elapsed = now.saturating_sub(e.at_ns);
+        if elapsed < kCooldownNs {
+            return None;
+        }
+        if severe || elapsed >= kCooldownNs << e.again {
+            return Some(false);
+        }
+        reserve.then_some(true)
+    }
+
+    fn record(&mut self, hash: u64, now: i64) {
+        let mut oldest = 0;
+        for i in 0..self.0.len() {
+            if self.0[i].hash == hash {
+                let e = &mut self.0[i];
+                let elapsed = now.saturating_sub(e.at_ns);
+                let wait = kCooldownNs << e.again;
+                if elapsed >= 2 * wait {
+                    e.again = 0;
+                } else if elapsed >= wait {
+                    e.again = (e.again + 1).min(5);
+                }
+                e.at_ns = now;
+                return;
+            }
+            if self.0[oldest].hash != 0 && (self.0[i].hash == 0 || self.0[i].at_ns < self.0[oldest].at_ns) {
+                oldest = i;
+            }
+        }
+        self.0[oldest] = ShedEntry { hash, at_ns: now, again: 0 };
+    }
+}
 
 thread_local! {
     static t_victims: RefCell<Vec<Victim>> = const { RefCell::new(Vec::new()) };
@@ -1939,10 +2057,28 @@ thread_local! {
 // Prefer restartable extensions, but keep these helpers eligible whenever
 // available memory has fallen into the One UI return reserve (iDroid #1862).
 fn pressure_tier(path: &[u8], severe: bool, reserve_at_risk: bool) -> Option<c_int> {
-    if find(path, b".appex/").is_some() {
+    pressure_tier_for(path, severe, reserve_at_risk, loader::is_macos())
+}
+
+fn pressure_tier_for(path: &[u8], severe: bool, reserve_at_risk: bool, mac: bool) -> Option<c_int> {
+    if let Some(end) = find(path, b".appex/") {
         let name = path.rsplit(|b| *b == b'/').next()?;
         if matches!(name, b"com.apple.WebKit.WebContent" | b"com.apple.WebKit.Networking" | b"com.apple.WebKit.GPU") {
             return (severe || reserve_at_risk).then_some(1);
+        }
+        if mac && !severe {
+            let bundle = path[..end].rsplit(|&b| b == b'/').next()?;
+            let wallpaper = path.starts_with(b"/System/Library/ExtensionKit/Extensions/")
+                && matches!(bundle, b"Wallpaper" | b"WallpaperImageExtension" | b"WallpaperAerialsExtension");
+            if wallpaper
+                || ![b"Widget".as_slice(), b"Poster", b"Wallpaper", b"Complication"]
+                    .iter()
+                    .any(|kind| find(bundle, kind).is_some())
+            {
+                // Attached settings panes and wallpaper providers stay live
+                // except as a last resort to protect return or at severe pressure.
+                return reserve_at_risk.then_some(2);
+            }
         }
         return Some(0);
     }
@@ -2041,75 +2177,61 @@ fn shed_under_pressure() {
                     tier,
                     band: reclaim_band(&*p),
                     slot: k,
-                    path: [0; 256],
+                    path: [0; 512],
                 };
                 copy_cstr(&mut v.path, gp);
                 victims.push(v);
             }
         }
-        // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
-        // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
-        // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
-        // and entries are recorded only after a successful kill.
+        // One batch a tick. Keep a full 20 s history even at 16 kills/s.
+        // A delayed scan can overlap the next second, so guard the table too.
         let budget = if severe { 16 } else { 8 };
         let mut killed = 0;
-        // SAFETY: serialized by g_shed_last_ns CAS (at most one caller per second).
-        let shed = unsafe { &mut *g_shed.get() };
         order_victims(&mut victims);
-        for v in victims.iter() {
+        let mut history = SHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (tier, fallback) in [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
             if killed >= budget {
                 break;
             }
-            let mut vh: u64 = 1469598103934665603;
-            for &b in cbuf(&v.path).to_bytes() {
-                vh ^= u64::from(b);
-                vh = vh.wrapping_mul(1099511628211);
+            if fallback && (!reserve_at_risk || severe) {
+                continue;
             }
-            if vh == 0 {
-                vh = 1;
-            }
-            let mut recent = false;
-            let mut free_slot: isize = -1;
-            for (j, entry) in shed.iter().enumerate() {
-                if entry.hash == vh && now - entry.at_ns < kCooldownNs {
-                    recent = true;
+            for v in victims.iter() {
+                if killed >= budget {
                     break;
                 }
-                if free_slot < 0 && (entry.hash == 0 || now - entry.at_ns >= kCooldownNs) {
-                    free_slot = j as isize;
+                if v.tier != tier {
+                    continue;
                 }
+                let key = ShedHistory::key(cbuf(&v.path).to_bytes());
+                if history.pass(key, now, severe, reserve_at_risk) != Some(fallback) {
+                    continue;
+                }
+                // The task can have gained foreground priority or exec'd a new
+                // program since the snapshot. Recheck under the delivery lock.
+                if send_kill_if(v.pid, Some(v.host), KillRequest::jetsam(), |p| {
+                    reclaim_band(p) <= v.band
+                        && cbuf(&p.path) == cbuf(&v.path)
+                        && pressure_tier(cbuf(&p.path).to_bytes(), severe, reserve_at_risk) == Some(v.tier)
+                })
+                .is_err()
+                {
+                    continue;
+                }
+                killed += 1;
+                history.record(key, now);
+                // SAFETY: t is the live shared process table.
+                let lvl = unsafe { (*t).mem_level.load(Ordering::SeqCst) };
+                logf!(
+                    "ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
+                    v.pid,
+                    v.path.as_ptr(),
+                    v.host,
+                    lvl,
+                    avail_kb,
+                    total_kb
+                );
             }
-            if recent {
-                continue;
-            }
-            // A lock-screen transition can promote the task between the
-            // snapshot and signal delivery, or an extension can exec an app.
-            // Recheck under the same lock as delivery and try the next entry.
-            if send_kill_if(v.pid, Some(v.host), KillRequest::jetsam(), |p| {
-                reclaim_band(p) <= v.band
-                    && pressure_tier(cbuf(&p.path).to_bytes(), severe, reserve_at_risk) == Some(v.tier)
-            })
-            .is_err()
-            {
-                continue;
-            }
-            killed += 1;
-            if free_slot >= 0 {
-                shed[free_slot as usize].hash = vh;
-                shed[free_slot as usize].at_ns = now;
-            }
-            // SAFETY: t is the live shared process table.
-            let lvl = unsafe { (*t).mem_level.load(Ordering::SeqCst) };
-            logf!(
-                "ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB) band %d",
-                v.pid,
-                v.path.as_ptr(),
-                v.host,
-                lvl,
-                avail_kb,
-                total_kb,
-                i32::from(v.band)
-            );
         }
     });
 }
@@ -2319,7 +2441,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let mut persona: [u32; 4] = [0; 4];
     let mut have_persona = false;
     let mut spawn_sandbox = false;
-    let mut spawn_container = [0u8; 512];
+    let mut spawn_container = [0u8; crate::bsd_fs::K_DARWIN_PATH_MAX];
     if a[2] != 0 {
         // SAFETY: a[2] is the guest's _posix_spawn_args_desc pointer.
         unsafe {
@@ -2356,13 +2478,14 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
                             } else {
                                 let cp = (sdata + 0x50) as *const u8;
                                 if *cp == b'/' {
-                                    let mut maxn = slen - 0x50;
-                                    if maxn >= spawn_container.len() as u64 {
-                                        maxn = (spawn_container.len() - 1) as u64;
+                                    let maxn = (slen - 0x50).min(spawn_container.len() as u64);
+                                    if vm::range_in_guest(sdata + 0x50, maxn) {
+                                        let n = libc::strnlen(cp.cast(), maxn as usize);
+                                        if n < spawn_container.len() {
+                                            ptr::copy_nonoverlapping(cp, spawn_container.as_mut_ptr(), n);
+                                            spawn_container[n] = 0;
+                                        }
                                     }
-                                    let n = libc::strnlen(cp.cast(), maxn as usize);
-                                    ptr::copy_nonoverlapping(cp, spawn_container.as_mut_ptr(), n);
-                                    spawn_container[n] = 0;
                                 }
                             }
                         }
@@ -2487,7 +2610,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
                 s = s.add(1);
             }
         }
-        if let Some(f) = found {
+        if let Some(f) = found.filter(|f| f.len() < spawn_container.len()) {
             copy_cstr(&mut spawn_container, f);
         }
     }
@@ -2507,7 +2630,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
                 adopt_persona(s, &persona);
             }
             if spawn_sandbox {
-                (*s).sandboxed = true;
+                (*s).sandboxed.store(true, Ordering::Release);
             }
             if spawn_container[0] != 0 {
                 let _h = shm::Hold::new(&(*t).lock);
@@ -2548,6 +2671,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             ptr::write_bytes(p, 0, 1);
             (*p).used = true;
             (*p).pid = new_pid;
+            (*p).started_us = start_time_us();
             (*p).ppid = (*s).pid;
             (*p).pgid = if (*s).pgid != 0 { (*s).pgid } else { kProcessGroup };
             (*p).sid = if (*s).sid != 0 { (*s).sid } else { kProcessGroup };
@@ -2555,7 +2679,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             (*p).cred = (*s).cred;
             (*p).persona = (*s).persona;
             (*p).asid = if (*s).asid != 0 { (*s).asid } else { 100000 };
-            (*p).sandboxed = (*s).sandboxed || spawn_sandbox;
+            (*p).sandboxed.store((*s).sandboxed.load(Ordering::Acquire) || spawn_sandbox, Ordering::Release);
             if spawn_container[0] != 0 {
                 copy_cstr(&mut (*p).container, cbuf(&spawn_container).to_bytes());
             } else {
@@ -2809,6 +2933,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     if setexec {
         kevent::reset_after_exec();
     }
+    crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
     enter_image(effective_gpath, argv.cast(), envp.cast(), setexec);
 }
@@ -2861,16 +2986,18 @@ pub fn fork() -> Sys {
         (*p).used = true;
         (*p).pid = pid;
         (*p).ppid = (*s).pid;
+        (*p).started_us = start_time_us();
         (*p).pgid = if (*s).pgid != 0 { (*s).pgid } else { kProcessGroup };
         (*p).sid = if (*s).sid != 0 { (*s).sid } else { kProcessGroup };
         (*p).host_pgid = (*s).host_pgid;
         (*p).cred = (*s).cred;
         (*p).persona = (*s).persona;
         (*p).asid = if (*s).asid != 0 { (*s).asid } else { 100000 };
-        (*p).sandboxed = (*s).sandboxed;
+        (*p).sandboxed.store((*s).sandboxed.load(Ordering::Acquire), Ordering::Release);
         (*p).container = (*s).container;
         (*p).task = slot;
         copy_cstr(&mut (*p).path, cbuf(&(*s).path).to_bytes());
+        (*p).args = (*s).args;
         (*p).comm = (*s).comm;
         (*p).uuid = (*s).uuid;
         (*p).memorystatus_entitled = (*s).memorystatus_entitled;
@@ -2953,10 +3080,12 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     threads::kill_others();
     crate::bsd_aio::exec();
     kevent::reset_after_exec();
+    iokit::on_process_exit();
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
+    crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
     enter_image(cbuf(&path_copy), argv.cast(), envp.cast(), true);
 }
@@ -3066,13 +3195,15 @@ pub fn assume_identity(uid: u32, gid: u32) -> c_int {
     0
 }
 
-// The Sandbox policy. Profiles are not evaluated here, so nothing is ever denied; what is
-// kept is whether a process has had one applied, which programs ask about themselves
-// (sandbox_check with no operation) and some insist on.
 /// Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 pub fn set_sandboxed() {
     // SAFETY: self_ptr() is this process's live Proc slot.
-    unsafe { (*self_ptr()).sandboxed = true };
+    unsafe { (*self_ptr()).sandboxed.store(true, Ordering::Release) };
+}
+
+pub fn self_sandboxed() -> bool {
+    // SAFETY: the current slot is live from process initialization until exit.
+    !table_ptr().is_null() && unsafe { (*self_ptr()).sandboxed.load(Ordering::Acquire) }
 }
 
 pub fn sandboxed(pid: i32) -> bool {
@@ -3081,12 +3212,15 @@ pub fn sandboxed(pid: i32) -> bool {
     unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = by_pid(t, pid);
-        !p.is_null() && (*p).sandboxed
+        !p.is_null() && (*p).sandboxed.load(Ordering::Acquire)
     }
 }
 
 /// The sandbox data container path of a process (empty if uncontainerized).
 pub fn set_container(pid: i32, path_in: &CStr) {
+    if path_in.to_bytes().len() >= crate::bsd_fs::K_DARWIN_PATH_MAX {
+        return;
+    }
     let t = table_ptr();
     // SAFETY: lock guards procs.
     unsafe {
@@ -3108,7 +3242,7 @@ pub fn set_container(pid: i32, path_in: &CStr) {
 /// A targeted sandbox container extension takes effect only when the recipient consumes it.
 pub fn issue_container(pid: i32, path_in: &CStr) {
     let b = path_in.to_bytes();
-    if pid <= 0 || b.first().copied() != Some(b'/') || b.len() >= 512 {
+    if pid <= 0 || b.first().copied() != Some(b'/') || b.len() >= crate::bsd_fs::K_DARWIN_PATH_MAX {
         return;
     }
     let t = table_ptr();
@@ -3122,17 +3256,22 @@ pub fn issue_container(pid: i32, path_in: &CStr) {
     }
 }
 
-pub fn consume_container(path_in: &CStr) {
+/// Only a matching pending offer may become a new container. Return true
+/// for a consumed foreign offer that needs a separate, releasable handle.
+pub fn consume_container(path_in: &CStr) -> bool {
     let t = table_ptr();
     // SAFETY: lock guards procs.
     unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = self_ptr();
         if (*p).pending_container[0] == 0 || cbuf(&(*p).pending_container) != path_in {
-            return;
+            return false;
         }
-        copy_cstr(&mut (*p).container, cbuf(&(*p).pending_container).to_bytes());
         (*p).pending_container[0] = 0;
+        if (*p).container[0] == 0 {
+            copy_cstr(&mut (*p).container, path_in.to_bytes());
+        }
+        cbuf(&(*p).container) != path_in
     }
 }
 
@@ -4159,6 +4298,26 @@ pub fn info_with_path(pid: i32, path: &mut [u8]) -> Option<Info> {
     }
 }
 
+/// KERN_PROCARGS2 checks caller and target and takes one image under the same
+/// lock. Never hold that lock across guest copyout.
+pub fn exec_snapshot(pid: i32) -> Option<([u8; 512], ExecArgs)> {
+    if pid <= 0 {
+        return None;
+    }
+    let t = table_ptr();
+    // SAFETY: procs and the current process credential are protected by the
+    // table lock. An assumed credential is confined to the calling thread.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let target = by_pid(t, pid).as_ref()?;
+        let caller = (*cred()).euid;
+        if target.exited || (caller != 0 && caller != target.cred.euid) {
+            return None;
+        }
+        Some((target.path, target.args))
+    }
+}
+
 /// Every process `wanted` picks, selected and read under one hold of the table's lock, so what is given is what was
 /// selected. One that is being made has no host process yet; one that exited is listed until its parent reaps it.
 pub fn infos(wanted: impl Fn(&Info) -> bool) -> Vec<Info> {
@@ -4305,6 +4464,10 @@ pub fn task_suspend_resume(task: c_int, suspend: bool) -> c_int {
 pub(crate) mod tests {
     use super::*;
 
+    pub(crate) fn fork_guest_for_test() -> libc::pid_t {
+        fork_guest()
+    }
+
     #[test]
     fn kill_refuses_signal_numbers_outside_the_guest_range() {
         // iDroid #3246: the number is checked before the target, so even a missing process
@@ -4321,7 +4484,7 @@ pub(crate) mod tests {
         // The S23 reports showed batches of eight in slot order, including
         // a live lock-screen poster. An active extension remains eligible
         // if there is nothing cheaper to shed. WebKit stays in the last tier.
-        let victim = |slot, tier, band| Victim { pid: slot as i32, host: 1, tier, band, slot, path: [0; 256] };
+        let victim = |slot, tier, band| Victim { pid: slot as i32, host: 1, tier, band, slot, path: [0; 512] };
         let mut victims = vec![victim(0, 0, 100), victim(1, 1, 0), victim(2, 0, 80)];
         victims.extend((3..11).rev().map(|slot| victim(slot, 0, 0)));
         order_victims(&mut victims);
@@ -4373,6 +4536,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn repeated_pressure_backs_off_without_spending_the_return_reserve() {
+        let mut history = ShedHistory::new();
+        let k = ShedHistory::key(b"/MercuryPosterExtension.appex/MercuryPosterExtension");
+        let mut now = 0;
+        for exponent in [0, 1, 2, 3, 4, 5, 5] {
+            assert_eq!(history.pass(k, now, false, false), Some(false));
+            history.record(k, now);
+            let wait = kCooldownNs << exponent;
+            assert_eq!(history.pass(k, now + wait - 1, false, false), None);
+            assert_eq!(history.pass(k, now + kCooldownNs - 1, true, true), None);
+            assert_eq!(history.pass(k, now + kCooldownNs, true, false), Some(false));
+            if exponent > 0 {
+                assert_eq!(history.pass(k, now + kCooldownNs, false, true), Some(true));
+            }
+            now += wait;
+        }
+        // Emergency use before normal expiry preserves the wait. After
+        // two quiet intervals it starts again at 20 seconds.
+        history.record(k, now);
+        now += kCooldownNs;
+        history.record(k, now);
+        assert_eq!(history.pass(k, now + (kCooldownNs << 5) - 1, false, false), None);
+        now += kCooldownNs << 6;
+        history.record(k, now);
+        assert_eq!(history.pass(k, now + kCooldownNs, false, false), Some(false));
+        for i in 1..=kCooldownCap as u64 {
+            history.record(i, now + i as i64);
+        }
+        assert_eq!(history.pass(k, now + 1024, false, false), Some(false));
+        assert_eq!(history.pass(1, now + 1024, true, true), None);
+    }
+
+    #[test]
+    fn mac_keeps_the_wallpaper_and_interactive_extensions_attached() {
+        for bundle in ["Wallpaper", "WallpaperImageExtension", "WallpaperAerialsExtension", "PrivacySettings"] {
+            let path = format!("/System/Library/ExtensionKit/Extensions/{bundle}.appex/{bundle}");
+            assert_eq!(pressure_tier_for(path.as_bytes(), false, false, true), None);
+            assert_eq!(pressure_tier_for(path.as_bytes(), false, true, true), Some(2));
+            assert_eq!(pressure_tier_for(path.as_bytes(), true, false, true), Some(0));
+            assert_eq!(pressure_tier_for(path.as_bytes(), false, false, false), Some(0));
+        }
+        for bundle in ["NewsWidget", "WeatherPoster", "MyWallpaper", "WatchComplication"] {
+            let path = format!("/Applications/X.app/PlugIns/{bundle}.appex/{bundle}");
+            assert_eq!(pressure_tier_for(path.as_bytes(), false, false, true), Some(0));
+        }
+    }
+
+    #[test]
     fn webkit_helpers_follow_restartable_extensions_and_respect_return_reserve() {
         for helper in ["WebContent", "Networking", "GPU"] {
             let path = format!(
@@ -4387,6 +4598,85 @@ pub(crate) mod tests {
         assert_eq!(pressure_tier(b"/Applications/MobileSafari.app/MobileSafari", true, true), None);
         assert_eq!(pressure_tier(b"/usr/libexec/other", false, true), None);
         assert_eq!(pressure_tier(b"/usr/libexec/other", true, true), Some(1));
+    }
+
+    #[test]
+    fn exec_closes_only_marked_guest_pipe_writers_before_child_exit() {
+        use crate::bsd::{bsd, exec_pipes};
+        use crate::gen::{B_change_fdguard_np, B_dup2, B_dup3, B_fcntl, B_ioctl, B_pipe, B_pipe2};
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        init_first(1);
+        let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+        let mut call = |n, args: &[u64]| {
+            let mut registers = [0; 8];
+            registers[..args.len()].copy_from_slice(args);
+            let res = bsd(&mut ctx, n, &registers);
+            assert_eq!(res.err, 0, "call {n}");
+            res
+        };
+        let pair = call(B_pipe, &[]);
+        let r = pair.v0;
+        let w = pair.v1;
+        call(B_fcntl, &[w, 2, 1]);
+        call(B_dup2, &[w, w]); // a spawn DUP2 to self keeps the flag
+        let duplicate = call(B_fcntl, &[w, 67, 42]).v0;
+        let replaced = call(B_fcntl, &[w, 0, 43]).v0;
+        call(B_dup3, &[w, replaced, d::O_CLOEXEC_ as u64]);
+        let guarded = call(B_fcntl, &[w, 0, 44]).v0;
+        call(B_change_fdguard_np, &[guarded, 0, 0, 1, 2, 0]);
+        let ioctl = call(B_fcntl, &[w, 0, 45]).v0;
+        call(B_ioctl, &[ioctl, 0x20006601, 0]);
+        let watch = call(B_pipe2, &[0, d::O_CLOEXEC_ as u64]);
+        crate::fsevents::note(watch.v0 as c_int);
+        let clear = call(B_pipe2, &[0, d::O_CLOEXEC_ as u64]);
+        call(B_fcntl, &[clear.v1, 2, 0]);
+        let inherited = call(B_pipe2, &[0, d::O_CLOEXEC_ as u64]);
+        let other = call(B_fcntl, &[clear.v1, 0, 46]).v0;
+        call(B_dup2, &[inherited.v1, other]);
+        let mut helper = [0; 2];
+        let mut sync = [0; 2];
+        // SAFETY: isolated child owns each fd, including the live synchronization socket.
+        unsafe {
+            assert_eq!(libc::pipe2(helper.as_mut_ptr(), libc::O_CLOEXEC), 0);
+            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sync.as_mut_ptr()), 0);
+            // A stale registration points at a different host pipe which is also CLOEXEC.
+            assert_eq!(crate::sys::dup3(helper[1], clear.v0 as c_int, libc::O_CLOEXEC), clear.v0 as c_int);
+            let marked = [w, duplicate, replaced, guarded, ioctl, watch.v0, watch.v1];
+            let child = fork_guest();
+            assert!(child >= 0);
+            let mut byte = 0u8;
+            if child == 0 {
+                libc::alarm(4);
+                libc::close(sync[0]);
+                // Spawn INHERIT explicitly clears the flag.
+                assert_eq!(libc::fcntl(inherited.v1 as c_int, libc::F_SETFD, 0), 0);
+                exec_pipes::close_marked();
+                for fd in marked {
+                    assert_eq!(libc::fcntl(fd as c_int, libc::F_GETFD), -1, "fd {fd}");
+                }
+                for fd in [r, clear.v0, clear.v1, inherited.v1, other, helper[0] as u64, helper[1] as u64] {
+                    assert!(libc::fcntl(fd as c_int, libc::F_GETFD) >= 0, "fd {fd}");
+                }
+                assert!(!crate::fsevents::watched(watch.v0 as c_int));
+                assert_eq!(libc::write(sync[1], (&raw const byte).cast(), 1), 1);
+                assert_eq!(libc::read(sync[1], (&raw mut byte).cast(), 1), 1);
+                libc::_exit(0);
+            }
+            libc::close(sync[1]);
+            for fd in marked {
+                assert_eq!(libc::close(fd as c_int), 0);
+            }
+            assert_eq!(libc::read(sync[0], (&raw mut byte).cast(), 1), 1);
+            assert_eq!(libc::fcntl(r as c_int, libc::F_SETFL, libc::O_NONBLOCK), 0);
+            assert_eq!(libc::read(r as c_int, (&raw mut byte).cast(), 1), 0);
+            assert_eq!(libc::write(sync[0], (&raw const byte).cast(), 1), 1);
+            let mut status = 0;
+            assert_eq!(libc::waitpid(child, &mut status, 0), child);
+            assert_eq!(status, 0);
+        }
     }
 
     #[test]
@@ -4991,6 +5281,68 @@ pub(crate) mod tests {
         child.wait().unwrap();
     }
 
+    #[test]
+    fn ps_reads_one_exec_with_padded_path_whole_arguments_and_stable_process_birth() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        let before = start_time_us();
+        init_first(42);
+        let start = info_with_path(42, &mut []).unwrap().started_us;
+        assert!((before..=start_time_us()).contains(&start));
+        let large = std::ffi::CString::new(vec![b'x'; 1023]).unwrap();
+        let args = ExecArgs::capture([c"custom name", c"child", c"", large.as_c_str(), c"too late"]);
+        publish_exec(c"/bin/ps", [23; 16], args, true);
+        let page = crate::vm::test_guest_page();
+        let out = page + 64;
+        let len = page + 32;
+        let ask = |oid: &[i32], target: u64, cap: u64, newp: u64| {
+            // SAFETY: the page is private to this test, with disjoint regions for OID, length and data.
+            unsafe {
+                ptr::copy_nonoverlapping(oid.as_ptr(), page as *mut i32, oid.len());
+                (len as *mut u64).write(cap);
+            }
+            let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+            let r = crate::bsd_sysctl::sysctl(&mut ctx, &[page, oid.len() as u64, target, len, newp, 0]);
+            // SAFETY: the size word belongs to this test.
+            (r, unsafe { *(len as *const u64) })
+        };
+        let arg_oid = [1, 49, 42];
+        let expected = b"\x03\0\0\0/bin/ps\0custom name\0child\0\0\0";
+        assert_eq!(ask(&arg_oid, 0, 0, 0), (Sys::ok(0), expected.len() as u64));
+        assert_eq!(ask(&arg_oid, out, 4, 0).0, Sys::fail(d::EINVAL_));
+        assert_eq!(ask(&arg_oid, out, 1_048_581, 0).0, Sys::fail(d::EINVAL_));
+        assert_eq!(ask(&arg_oid, 1, 1024, 0).0, Sys::fail(d::EFAULT_));
+        assert_eq!(ask(&arg_oid, out, 1024, 1).0, Sys::fail(d::EPERM_));
+        assert_eq!(ask(&arg_oid, out, 7, 0), (Sys::ok(0), 7));
+        // SAFETY: each read copies materialized output from this test's private page.
+        let read = |len: usize| unsafe { core::slice::from_raw_parts(out as *const u8, len).to_vec() };
+        assert_eq!(read(8), [3, 0, 0, 0, b'/', b'b', b'i', 0]);
+        assert_eq!(ask(&arg_oid, out, 1024, 0), (Sys::ok(0), expected.len() as u64));
+        assert_eq!(read(expected.len()), expected);
+        assert_eq!(assume_identity(501, 20), 0);
+        let other_uid = ask(&arg_oid, out, 1024, 0);
+        assert_eq!(assume_identity(kAuthIdNone, 0), 0);
+        assert_eq!(other_uid.0, Sys::fail(d::EINVAL_));
+        publish_image(c"/sbin/foo", [8; 16], true);
+        let padded = b"\x01\0\0\0/sbin/foo\0\0\0\0\0\0\0/sbin/foo\0\0";
+        assert_eq!(ask(&arg_oid, out, 2048, 0), (Sys::ok(0), padded.len() as u64));
+        assert_eq!(read(padded.len()), padded);
+        let exact = ExecArgs::capture([large.as_c_str(), c""]);
+        assert_eq!((exact.argc, exact.bytes().len()), (1, 1024));
+        assert_eq!(ask(&[1, 14, 1, 42], out, 2048, 0), (Sys::ok(0), 648));
+        let timeval = read(16);
+        assert_eq!(&timeval[..8], &(start / 1_000_000).to_ne_bytes());
+        assert_eq!(&timeval[8..], &(start % 1_000_000).to_ne_bytes());
+        let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+        assert_eq!(crate::bsd_proc::proc_info(&mut ctx, &[2, 42, 3, 0, out, 136]), Sys::ok(136));
+        assert_eq!(read(136)[120..], timeval);
+        // SAFETY: this test owns the process table.
+        unsafe { (*self_ptr()).exited = true };
+        assert_eq!(ask(&arg_oid, out, 1024, 0).0, Sys::fail(d::EINVAL_));
+        assert!(exec_snapshot(-1).is_none());
+        assert!(exec_snapshot(43).is_none());
+    }
+
     /// iDroid #3329: the list ps and killall read.
     #[test]
     fn kern_proc_lists_the_processes_a_selection_matches() {
@@ -5268,6 +5620,7 @@ pub(crate) mod tests {
         assert_eq!(shared_slot(c"personas", 32 * 1024), p1);
         assert!(!shared_slot(c"fileports", 64 * 1024).is_null());
         assert!(!shared_slot(c"audit", 16 * 1024).is_null());
+        assert!(!shared_slot(c"necp-offers", crate::bsd_net::NECP_OFFER_BYTES).is_null());
         assert!(shared_slot(c"unknown", 64).is_null());
 
         // PRIO_DARWIN_ROLE, and the task role a task port reads and sets
@@ -5474,12 +5827,12 @@ pub(crate) mod tests {
         assert!(!sched_log_once(&flag));
 
         let before = read_current_sched().expect("SYS_sched_getattr must succeed on Linux");
-        assert_eq!(before.policy, libc::SCHED_OTHER as u32, "test thread must run under normal CFS");
+        assert_eq!(before.policy, crate::sys::SCHED_OTHER as u32, "test thread must run under normal CFS");
 
         // Default tier resets nice=0, uclamp.min=0 and must never switch to realtime.
         apply_ui_sched_tier(b"/sbin/launchd");
         let after = read_current_sched().expect("SYS_sched_getattr must succeed after apply_ui_sched_tier");
-        assert_eq!(after.policy, libc::SCHED_OTHER as u32);
+        assert_eq!(after.policy, crate::sys::SCHED_OTHER as u32);
         assert_eq!(after.util_min, 0);
     }
 
