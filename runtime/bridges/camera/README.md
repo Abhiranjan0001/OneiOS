@@ -30,7 +30,9 @@ and no visible light. The direct path picked the first writable current and swit
 Successful writes could not establish which channels drive the rear LED. The same direct path
 reported ON despite a dark LED on the [base Galaxy S25](https://github.com/akshaynexus/OneiOS/issues/308)
 and the [Galaxy Z Fold5](https://github.com/akshaynexus/OneiOS/issues/416).
-On SM-S928, SM-S931 and SM-F946 (host-tested, not booted) models the flashlight prefers the camera server's persistent
+On the [Galaxy S26 Ultra](https://github.com/akshaynexus/OneiOS/issues/468), the LED flashed briefly
+even though `sysfs-rear-flash` accepted repeated ON writes and the guest kept the torch on.
+On SM-S928, SM-S931, SM-F946 and SM-S948 (host-tested, not booted) the flashlight prefers the camera server's persistent
 `oneios-camera` process. If that helper cannot list a rear camera, the bridge falls back to
 direct sysfs. The helper enumerates the cameras without starting capture. Role 0 lets it
 select the rear flash and use Samsung's HAL when idle or capture metadata while that
@@ -49,7 +51,7 @@ Host checks from `runtime/` are `cargo test -p onecamera` and
 `cargo test -p xnuhost --lib ikernel_host::`. **Not booted.** On the next phone run, look for
 `torch link: connected (backend camera-helper, max_strength ...)`,
 `hal: camera 0 torch ... (strength ...)` and `hal: camera 0 torch off`. Check visible light,
-brightness steps, OFF, camera use before and after the toggle and the One UI flashlight
+brightness steps, steady light after the slider animation stops, OFF, camera use before and after the toggle and the One UI flashlight
 after return. A helper acknowledgement confirms backend acceptance only.
 
 Owner: fable-camera. The whole path: `docs/hardware.md` section 7. Kernel side: `drivers/camera`. iOS user space:

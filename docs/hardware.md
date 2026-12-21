@@ -4069,11 +4069,13 @@ After staging xnuhost, check for `retrying role ... with YUV stills on the same 
 by `role ... streaming` with a new helper PID in the start line. The S23 failure mechanism still
 needs confirmation on the phone.
 
-**iKernel flashlight (SM-S928 and SM-S931, host-tested only).** On S24 Ultra Boot 24, direct Qualcomm
+**iKernel flashlight (SM-S928, SM-S931, SM-F946 and SM-S948, host-tested only).** On S24 Ultra Boot 24, direct Qualcomm
 switch writes succeeded but the LED stayed dark. The [base Galaxy S25 report](https://github.com/akshaynexus/OneiOS/issues/308)
-also showed a software ON state without visible light. The [torch bridge](../runtime/bridges/camera/README.md)
+also showed a software ON state without visible light. The [S26 Ultra report](https://github.com/akshaynexus/OneiOS/issues/468)
+described a brief flash while `sysfs-rear-flash` acknowledged ON and the guest still requested light.
+The [torch bridge](../runtime/bridges/camera/README.md)
 prefers the same helper as Camera, uses its reported rear brightness steps and checks the helper result.
-If no rear camera is available from the helper, direct sysfs remains a fallback. Check visible light and
+If no rear camera is available from the helper, direct sysfs remains a fallback. Check steady light after the slider stops and
 `hal: camera 0 torch ... (strength ...)`, then verify OFF and the One UI flashlight after return.
 
 **iKernel V54 rear selection (2026-12-14, host-tested only).** Boot 21 repeatedly reached

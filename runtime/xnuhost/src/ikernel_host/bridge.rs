@@ -957,9 +957,10 @@ pub enum TorchMode {
 
 impl TorchMode {
     pub(super) fn select(model: &str, backend: &str) -> Self {
-        // On the S24 Ultra, base S25 (#308) and Z Fold5 (#416), accepting a write to the first
-        // Qualcomm switch does not prove that it controls the rear LED.
-        let prefer_helper = ["SM-S928", "SM-S931", "SM-F946"].iter().any(|m| model.starts_with(m));
+        // The first writable Qualcomm switch can leave the rear LED dark (#308, #416).
+        // On SM-S948 the rear_flash node accepts every ON but only lights briefly (#468).
+        // Let the camera HAL own continuous torch mode and its brightness steps.
+        let prefer_helper = ["SM-S928", "SM-S931", "SM-F946", "SM-S948"].iter().any(|m| model.starts_with(m));
         if backend.eq_ignore_ascii_case("helper") {
             Self::HelperOnly
         } else if prefer_helper && !backend.eq_ignore_ascii_case("sysfs") {
@@ -1422,29 +1423,34 @@ mod tests {
 
     #[test]
     fn torch_camera_preference_is_model_scoped_and_overridable() {
-        for model in ["SM-S931U", "SM-F946B", "SM-S931B", "SM-S928B"] {
+        for model in ["SM-S931U", "SM-F946B", "SM-S931B", "SM-S928B", "SM-S948B", "SM-S948U1"] {
             assert_eq!(TorchMode::select(model, ""), TorchMode::HelperFirst, "{model}");
             assert_eq!(TorchMode::select(model, "sysfs"), TorchMode::SysfsFirst);
             assert_eq!(TorchMode::select(model, "helper"), TorchMode::HelperOnly);
         }
-        for model in ["SM-S936B", "SM-S938U", "SM-S948B", ""] {
+        for model in ["SM-S936B", "SM-S938U", "SM-S942U1", ""] {
             assert_eq!(TorchMode::select(model, ""), TorchMode::SysfsFirst, "{model}");
             assert_eq!(TorchMode::select(model, "HELPER"), TorchMode::HelperOnly);
         }
     }
 
     #[test]
-    fn torch_hal_uses_acknowledged_steps_instead_of_writable_qcom_nodes() {
+    fn torch_hal_uses_acknowledged_steps_instead_of_writable_sysfs_nodes() {
+        check_torch_hal("SM-S931U", &["leds/led:torch_0/brightness", "leds/led:switch_0/brightness"]);
+        check_torch_hal("SM-S948B", &["camera/flash/rear_flash"]);
+    }
+
+    fn check_torch_hal(model: &str, nodes: &[&str]) {
         use onecamera::msg::{self, Kind, Msg};
         use onecamera::pod::Pod;
         use onecamera::proto::{OcCamera, OC_ROLE_WIDE};
         use std::os::fd::AsFd;
-        let dir = std::env::temp_dir().join(format!("oneios-torch-hal-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("oneios-torch-hal-{model}-{}", std::process::id()));
         let root = dir.to_str().unwrap();
-        for name in ["led:torch_0", "led:switch_0"] {
-            let node = dir.join("sys/class/leds").join(name);
-            std::fs::create_dir_all(&node).unwrap();
-            std::fs::write(node.join("brightness"), "0\n").unwrap();
+        for name in nodes {
+            let node = dir.join("sys/class").join(name);
+            std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+            std::fs::write(node, "0\n").unwrap();
         }
         let (ours, peer) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
         let camera = Mutex::new(Camera::from_socket(ours, 0));
@@ -1469,7 +1475,7 @@ mod tests {
                 }
             }
         });
-        let mut torch = TorchController::open(source, root, TorchMode::select("SM-S931U", ""));
+        let mut torch = TorchController::open(source, root, TorchMode::select(model, ""));
         assert_eq!(torch.backend_name(), "camera-helper");
         assert_eq!(torch.status().max_strength, 5);
         assert!(!torch.apply(TorchRequest::On(0.99592274)));
@@ -1480,8 +1486,9 @@ mod tests {
         assert_eq!(torch.status().level, 0.6);
         drop(torch);
         worker.join().unwrap();
-        assert_eq!(read_sysfs_u32(&join_sysfs(root, "/sys/class/leds/led:torch_0/brightness")), Some(0));
-        assert_eq!(read_sysfs_u32(&join_sysfs(root, "/sys/class/leds/led:switch_0/brightness")), Some(0));
+        for name in nodes {
+            assert_eq!(read_sysfs_u32(&join_sysfs(root, &format!("/sys/class/{name}"))), Some(0));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
