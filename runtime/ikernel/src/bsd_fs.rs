@@ -1099,6 +1099,71 @@ mod tests {
     }
 
     #[test]
+    fn named_semaphore_creation_publishes_one_initialized_counter() {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::fs::{FileExt, MetadataExt};
+
+        let dir = std::env::temp_dir().join(format!("ik-sem-create-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let hdir = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        let page = crate::vm::test_guest_page();
+        let create = |flags, value| {
+            let args = [page, flags as u64, 0, value];
+            // SAFETY: guest name on the shared read-only test page and per-invocation output.
+            let r = unsafe { do_sem_open(B_sem_open, &args, &hdir, &mut [0; path::kMax]) };
+            if r.err != 0 {
+                return Err(r.err);
+            }
+            // SAFETY: successful sem_open transferred a new descriptor.
+            let file = unsafe { std::fs::File::from_raw_fd(r.v0 as c_int) };
+            let meta = file.metadata().unwrap();
+            let mut counter = [0; 4];
+            file.read_exact_at(&mut counter, 0).unwrap();
+            Ok((meta.ino(), meta.len(), u32::from_ne_bytes(counter)))
+        };
+        let unlink = || {
+            // SAFETY: the test retains the name and removes only its own published file.
+            let r = unsafe { do_sem_open(B_sem_unlink, &[page], &hdir, &mut [0; path::kMax]) };
+            assert_eq!(r.err, 0);
+        };
+        assert!(copy_out(page, c"/race".as_ptr().cast(), 6));
+        const CALLERS: usize = 6;
+        for exclusive in [true, false] {
+            let flags = d::O_CREAT_ | if exclusive { d::O_EXCL_ } else { 0 };
+            for _ in 0..8 {
+                let start = std::sync::Barrier::new(CALLERS);
+                let results = std::thread::scope(|scope| {
+                    let workers: Vec<_> = (0..CALLERS)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                start.wait();
+                                create(flags, 7)
+                            })
+                        })
+                        .collect();
+                    workers.into_iter().map(|w| w.join().unwrap()).collect::<Vec<_>>()
+                });
+                let existing = create(0, 99).unwrap();
+                unlink();
+                assert_eq!((existing.1, existing.2), (4096, 7));
+                assert_eq!(results.iter().filter(|r| r.is_ok()).count(), if exclusive { 1 } else { CALLERS });
+                for result in results {
+                    assert!(result == Ok(existing) || (exclusive && result == Err(d::EEXIST_)), "{result:?}");
+                }
+            }
+        }
+        // The final file name fits NAME_MAX exactly. A staging suffix must not overflow it.
+        let mut long = [b'q'; 252];
+        long[251] = 0;
+        assert!(copy_out(page, long.as_ptr().cast(), long.len()));
+        assert_eq!(create(d::O_CREAT_, 17).unwrap().2, 17);
+        unlink();
+        // SAFETY: all workers have finished with this private test mapping.
+        assert_eq!(unsafe { libc::munmap(page as *mut c_void, crate::vm::kPage as usize) }, 0);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn named_semaphore_each_post_grants_one_wait() {
         use std::os::fd::{AsRawFd, FromRawFd};
         // Separate mappings of the same counter, as when two tasks open the same name.
@@ -2646,52 +2711,73 @@ unsafe fn do_sem_open(n: c_int, a: &[u64], hdir: &CStr, hp: &mut PathBuf) -> Sys
     }
     libc::mkdir(hdir.as_ptr(), 0o777);
     let oflag = a[1] as c_int;
-    let mut lf = libc::O_RDWR | libc::O_CLOEXEC;
-    if (oflag & d::O_CREAT_) != 0 {
-        lf |= libc::O_CREAT;
-    }
-    if (oflag & d::O_EXCL_) != 0 {
-        lf |= libc::O_EXCL;
-    }
-    // Created under a private name and linked when its value is in place, so nobody
-    // opens a semaphore without one.
-    let mut fd = libc::open(hp.as_ptr().cast(), libc::O_RDWR | libc::O_CLOEXEC);
-    if fd >= 0 && (lf & libc::O_EXCL) != 0 && (lf & libc::O_CREAT) != 0 {
+    let create = oflag & d::O_CREAT_ != 0;
+    let exclusive = create && oflag & d::O_EXCL_ != 0;
+    let flags = libc::O_RDWR | libc::O_CLOEXEC;
+    let fd = libc::open(hp.as_ptr().cast(), flags);
+    if fd >= 0 && exclusive {
         libc::close(fd);
         return Sys::fail(d::EEXIST_);
     }
-    if fd < 0 && (lf & libc::O_CREAT) != 0 {
-        let mut tmp = [0u8; path::kMax + 32];
-        let n = libc::snprintf(tmp.as_mut_ptr().cast(), tmp.len(), c"%s.%d".as_ptr(), hp.as_ptr(), libc::getpid());
+    if fd >= 0 || !create || errno() != libc::ENOENT {
+        return host(fd);
+    }
+
+    // Each caller initializes its own counter before publishing it. Use a short
+    // sibling name so that even a full-length semaphore can be created.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut tmp = [0u8; path::kMax];
+    for _ in 0..256 {
+        let n = libc::snprintf(
+            tmp.as_mut_ptr().cast(),
+            tmp.len(),
+            c"%s/.sem-%d-%llu".as_ptr(),
+            hdir.as_ptr(),
+            libc::getpid(),
+            NEXT.fetch_add(1, Relaxed) as libc::c_ulonglong,
+        );
         if n < 0 || n as usize >= tmp.len() {
             return Sys::fail(d::ENAMETOOLONG_);
         }
-        fd = libc::open(
-            tmp.as_ptr().cast(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
-            0o666 as libc::c_uint,
-        );
-        if fd >= 0 {
-            let v = a[3] as u32;
-            let ok = libc::pwrite(fd, (&v as *const u32).cast(), 4, 0) == 4 && libc::ftruncate(fd, 4096) == 0;
-            // (Not link(): Android's policy forbids hard links here.)
-            if !ok
-                || libc::syscall(
-                    libc::SYS_renameat2,
-                    libc::AT_FDCWD,
-                    tmp.as_ptr(),
-                    libc::AT_FDCWD,
-                    hp.as_ptr(),
-                    1u32, // RENAME_NOREPLACE
-                ) != 0
-            {
-                libc::close(fd); // lost a race: the other one's is the semaphore
-                libc::unlink(tmp.as_ptr().cast());
-                fd = if ok { libc::open(hp.as_ptr().cast(), libc::O_RDWR | libc::O_CLOEXEC) } else { -1 };
+        let fd = libc::open(tmp.as_ptr().cast(), flags | libc::O_CREAT | libc::O_EXCL, 0o666 as libc::c_uint);
+        if fd < 0 {
+            if errno() == libc::EEXIST {
+                continue;
             }
+            return host(fd);
         }
+        let value = (a[3] as u32).to_ne_bytes();
+        let written = libc::pwrite(fd, value.as_ptr().cast(), value.len(), 0);
+        // Android policy disallows hard links here. RENAME_NOREPLACE selects
+        // the one creator whose fully initialized file becomes visible.
+        let error = if written != value.len() as isize {
+            if written < 0 {
+                errno()
+            } else {
+                libc::EIO
+            }
+        } else if libc::ftruncate(fd, 4096) != 0
+            || libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                tmp.as_ptr(),
+                libc::AT_FDCWD,
+                hp.as_ptr(),
+                1u32, // RENAME_NOREPLACE
+            ) != 0
+        {
+            errno()
+        } else {
+            return host(fd);
+        };
+        libc::close(fd);
+        libc::unlink(tmp.as_ptr().cast());
+        if error == libc::EEXIST && !exclusive {
+            return host(libc::open(hp.as_ptr().cast(), flags));
+        }
+        return Sys::fail(d::err(error));
     }
-    host(fd)
+    Sys::fail(d::EIO_)
 }
 
 unsafe fn do_sem_op(n: c_int, a: &[u64]) -> Sys {
