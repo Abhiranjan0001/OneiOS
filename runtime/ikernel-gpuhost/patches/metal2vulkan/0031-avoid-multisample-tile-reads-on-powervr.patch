@@ -1,4 +1,4 @@
-From 294f6f99aa3610e66706e5554d482afba2868601 Mon Sep 17 00:00:00 2001
+From 1b51ec1f4e6370e08dd4cb7e16403ec85a08f63c Mon Sep 17 00:00:00 2001
 From: Everett <everettjf@live.com>
 Date: Sun, 20 Dec 2026 12:31:45 -0800
 Subject: [PATCH] Runtime: avoid multisample tile reads on PowerVR build
@@ -81,19 +81,19 @@ index b30294f..c949061 100644
      // writes the colour of the fragments its fragment shader demoted where the shader needs the
      // quad (a derivative, an interpolation at an offset) and a neighbour in the quad lives, and a
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index e501d3f..ad2bdac 100644
+index e501d3f..3831029 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1353,6 +1353,9 @@ pub enum DriverBug {
-     StaleAttachmentReads,
-     /// Imported host pointers can lack a coherent memory type.
-     NonCoherentHostImports,
+@@ -1349,6 +1349,9 @@ pub enum DriverBug {
+     /// maintenance during rapid compositing/scrolling; direct host-pointer imports keep
+     /// declaration tracking unchanged.
+     DeclaredSharedHeapCoherence,
 +    /// The driver aborts compiling a per-sample colour tile read. Keep single-sample
 +    /// tile reads and use the attachment feedback path on multisampled passes.
 +    MultisampleTileRead,
- }
- 
- /// No Metal counterpart: one item of the floor that a device lacks.
+     /// Split the first attachment read and rebind descriptor arrays after updates.
+     StaleAttachmentReads,
+     /// Imported host pointers can lack a coherent memory type.
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
 index 55f6033..4a10884 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
@@ -164,13 +164,14 @@ index ca9c876..f56f8a3 100644
                      && target.attachment.aspects == vk::ImageAspectFlags::COLOR
                      && draws.planes_fetched.binary_search(&color).is_err());
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index 3fe1ce0..b131c3f 100644
+index 3fe1ce0..6a65666 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-@@ -8,6 +8,18 @@ use ash::vk;
- use crate::driver_bugs::{applying, applying_to};
- use crate::floor::DriverBug;
- 
+@@ -248,3 +248,15 @@ fn panvk_optimal_color_afbc_bug() {
+         ]
+     );
+ }
++
 +#[test]
 +fn multisample_tile_read_bug_range() {
 +    let driver = vk::DriverId::IMAGINATION_PROPRIETARY;
@@ -182,10 +183,6 @@ index 3fe1ce0..b131c3f 100644
 +    assert!(!affected(driver, 0x006a_5137));
 +    assert!(!affected(vk::DriverId::IMAGINATION_OPEN_SOURCE_MESA, 0x006a_5136));
 +}
-+
- /// Verified-clean ARM Mali r49p1 DDK `driverInfo` builds captured on MediaTek MT6991
- /// (Mali-G925 MC11) and MediaTek MT6899 (Mali-G720 MC7).
- const MALI_R49P1_03BET0_VERIFIED: &[&[u8]] = &[
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
 index ed57441..3dbc883 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
