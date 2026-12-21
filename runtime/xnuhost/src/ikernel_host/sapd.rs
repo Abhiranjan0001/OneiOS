@@ -15,6 +15,7 @@ fn disabled_by_boot_arg(args: &str) -> Option<&'static str> {
         .find(|key| crate::config::boot_arg_is_zero(args, key))
 }
 
+#[cfg(test)]
 fn enabled(program: &str, args: &str) -> bool {
     program == super::options::DEFAULT_PROGRAM && disabled_by_boot_arg(args).is_none()
 }
