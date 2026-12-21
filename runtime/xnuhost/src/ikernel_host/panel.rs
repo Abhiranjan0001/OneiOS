@@ -630,20 +630,23 @@ mod tests {
     fn power_messages_track_on_aod_and_off_transitions() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let seen_cb = seen.clone();
-        let panel = Panel::new(2, Box::new(|_, _| {}), Box::new(move |on, hz| seen_cb.lock().unwrap().push((on, hz))));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let panel = Panel::new(2, Box::new(|_, _| {}), Box::new(move |on, hz| tx.send((on, hz)).unwrap()));
         assert!(panel.is_on());
         assert!(!panel.is_aod());
         panel.connect(addr);
         let (mut server, _) = l.accept().unwrap();
 
-        // AOD dimmed (1 Hz): stays on, does not blank or sleep TSP.
-        server.write_all(&PanelMsg::Power { on: true, refresh_hz: 1 }.encode()).unwrap();
-        // Full off: panel_on becomes false, panel_aod becomes false.
-        server.write_all(&PanelMsg::Power { on: false, refresh_hz: 0 }.encode()).unwrap();
-        // Full wake (120 Hz): panel_on becomes true, panel_aod stays false.
-        server.write_all(&PanelMsg::Power { on: true, refresh_hz: 120 }.encode()).unwrap();
+        // Closing with the client's unread IDCO can reset TCP and discard the final wake.
+        server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut opt_in = [0u8; 20];
+        server.read_exact(&mut opt_in).unwrap();
+        assert_eq!(opt_in, wire::color_opt_in(true));
+        for (on, refresh_hz, aod) in [(true, 1, true), (false, 0, false), (true, 120, false)] {
+            server.write_all(&PanelMsg::Power { on, refresh_hz }.encode()).unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (on, refresh_hz));
+            assert_eq!((panel.is_on(), panel.is_aod()), (on, aod));
+        }
         drop(server);
 
         let ended = panel.ended.0.lock().unwrap();
@@ -653,7 +656,7 @@ mod tests {
 
         assert!(panel.is_on());
         assert!(!panel.is_aod());
-        assert_eq!(seen.lock().unwrap().as_slice(), &[(true, 1), (false, 0), (true, 120)]);
+        assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
     }
 
     #[test]
