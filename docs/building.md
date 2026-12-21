@@ -2661,7 +2661,9 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 `fwprep data`, `fwprep job`, `phone ikernel prepare-v54` and `phone ikernel sync-v54`
 share the [screen recording preference](userland.md#screen-recording). No image rebuild
-is required for an existing default root.
+is required for an existing default root. The same stopped-root refresh restores
+[missing media services](port-handoff/fwprep.md#screen-service-repair) from the
+original launchd cache.
 
 The Rust [firmware preparer](port-handoff/fwprep.md) validates DeviceTree padding and
 the bounds of each cache slide table and mapping. `out/ikernel/host/fwprep registry -root DIR`

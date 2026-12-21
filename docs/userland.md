@@ -58,6 +58,10 @@ booter must present, where our own programs and the Metal plugin go, and how the
 
 ## Screen recording
 
+A stopped V54 refresh repairs missing stock `replayd`, `airplayd` and
+`avconferenced` Mach listeners [from the saved cache](port-handoff/fwprep.md#screen-service-repair).
+They remain available on demand. Customized jobs and explicit disables stay in place.
+
 The [ReplayKit update](https://github.com/tiann/iDroid/commit/2b1227b2)
 defaults SDR recordings to H.264. In
 `/private/var/preferences/FeatureFlags/Domain/ReplayKit.plist` it adds

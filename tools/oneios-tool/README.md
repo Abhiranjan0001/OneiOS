@@ -2764,6 +2764,9 @@ Both `prepare-v54` and `sync-v54` seed [ReplayKit recording](../../docs/userland
 when the domain lacks a codec choice. Manual sync checks for a linked path and
 a changed file before writing. Malformed overrides stay in place. A fresh
 domain gets mode 0644, existing files retain their mode and guest metadata.
+The v31 launchd refresh repairs missing stock AirPlay and ReplayKit listeners
+on demand, keeping local jobs and overrides. See the
+[firmware checks](../../docs/port-handoff/fwprep.md#screen-service-repair).
 
 [`clockcheck`](../../docs/port-handoff/clockcheck.md) runs the signed guest test in the stopped
 takeover root with the installed kernel. It checks the 125/3 timebase, session identity,

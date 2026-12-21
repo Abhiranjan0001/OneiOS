@@ -1,5 +1,24 @@
 # Firmware preparation port
 
+## Screen service repair
+
+The v31 iPhone launchd refresh restores absent
+[mirroring](https://github.com/tiann/iDroid/commit/2ec513e1) and
+[recording](https://github.com/tiann/iDroid/commit/2b1227b2) jobs from
+`System/Library/xpc/launchd.plist.orig`. The stock `airplayd` discovery
+broker, `avconferenced` video conference service and `replayd` listeners
+start on demand. Existing jobs, an explicit disable and unrelated
+customizations survive. The watch and Mac policies are independent.
+
+From `tools/oneios-tool`, `cargo test --locked -p oneios-fwprep -- launchd::tests`
+passed 35 checks. Set `ONEIOS_TEST_LAUNCHD` to a private stock plist
+and use the filter `-- stock_iphone_has_mirroring --ignored` to check
+two offline refreshes. This passed with the 24B156 cache, including
+the pairing and pass-library listeners. The local 24C69 SystemOS image
+contains the shared cache but no stock launchd plist. No phone boot.
+After updating the stopped root, confirm that Control Center lists
+nearby receivers and that starting a recording launches ReplayKit.
+
 ## ReplayKit recording on updated roots
 
 [ReplayKit's AVC default](https://github.com/tiann/iDroid/commit/2b1227b2)
