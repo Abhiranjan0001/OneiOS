@@ -5123,6 +5123,9 @@ slide and DeviceTree checks.
 
 `oneios-tool build ikernel ref`, `fwprep --fwprep-ref` and the upstream guest helpers
 use [iDroid 2ec513e1](https://github.com/tiann/iDroid/commit/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1).
+From this workspace, `cargo test --locked -p oneios-tool metal_ikernel_patches_carry_cc_widget_and_clock_fixes`
+checks all eight userland Metal2Vulkan patches in order, including feedback layout,
+XR10 alpha and submission tracking across device reuse.
 For `build ikernel guest --guest-parts tests` the Linux xtool SDK builds
 `metaltri`, `metalsurf`, `metalblur`, `metalfetch`, `metalroute` and `metalxr` with embedded MSL for runtime
 compilation by guest Metal. `IOS_METALLIB=FILE` supplies a prebuilt library instead.

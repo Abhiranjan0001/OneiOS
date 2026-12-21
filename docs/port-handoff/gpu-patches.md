@@ -43,7 +43,10 @@ passed 395 tests with two ignored. The signed guest build
 includes `metalroute`, `metalrecord` and `metalxr`.
 `oneios-tool build ikernel gpu --gpu-parts lib,host,record,driver,bundle`
 built the Android library and compiler, host and recorder, Turnip and the signed
-79-object wire-v3 bundle. No phone boot.
+79-object wire-v3 bundle. On the combined Metal2Vulkan tree, 91 Vulkan tests
+passed on lavapipe and the same 91 passed on the Radeon RX 6900 XT and
+GeForce RTX 2070 SUPER run. The selection covered framebuffer fetch, pass
+counts and two-plane YCbCr render targets. No phone boot.
 
 ## GPU compatibility at the December 20 iDroid update
 

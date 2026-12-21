@@ -157,7 +157,12 @@ barrier. Sampled feedback has three splits and four barriers when the
 initial layout is feedback. If the first draw changes the layout, the
 transition replaces one barrier. Both paths must return 192 and 64 samples.
 
-All 40 tests above passed with feedback disabled and with unified layouts
+Before the December 21 iDroid update, all 40 tests above passed with feedback disabled and with unified layouts
 disabled in separate runs. A broader selection of 142 tests passed on
 lavapipe and desktop GPUs. The desktop GPUs exercised fallback paths.
 Host-tested only, with no S23 Ultra boot.
+
+After the update, the [combined tree](../../../../docs/port-handoff/gpu-patches.md#verification)
+passed 91 Vulkan tests on lavapipe and 91 in the desktop GPU run. The build
+tool also checks the order and contents of all eight userland patches that
+follow this series.

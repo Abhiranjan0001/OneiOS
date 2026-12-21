@@ -2698,6 +2698,9 @@ invalidates stale MobileGestalt files. An up-to-date root keeps its regenerated 
 
 The [iDroid source update](https://github.com/tiann/iDroid/compare/60710777...2ec513e1)
 supplies the C++ reference and the [native graphics stack](port-handoff/gpu-patches.md).
+From `tools/oneios-tool`, run
+`cargo test --locked -p oneios-tool metal_ikernel_patches_carry_cc_widget_and_clock_fixes`
+to check the order, names and source markers of the eight userland Metal2Vulkan patches.
 `oneios-tool build ikernel guest --guest-parts tests` also builds `metalrecord`,
 `necpclaim`, `abi-necpclaim`, `abi-sendcontrol`, `abi-sockopt` and `abi-exec_pipe`.
 The build provides the Darwin 27 declarations missing from SDK 26.5. Run the signed
