@@ -86,6 +86,8 @@ const SIRI_SERVICES: &[&str] = &[
     "com.apple.modelmanagerd",
 ];
 const RESTORE_ONCE: &[&str] = &[
+    "com.apple.deviceconfigurationd",
+    "com.apple.DeviceConfigurationAgent",
     RAPPORTD,
     DEVICEACCESSD,
     COREDUETD,
@@ -272,8 +274,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.icloud.searchpartyd",
     // Screen Time / Family Controls / MDM / Device Configuration.
     "com.apple.UsageTrackingAgent",
-    "com.apple.deviceconfigurationd",
-    "com.apple.DeviceConfigurationAgent",
     "com.apple.appmanagedfeaturesd",
     // Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
     "com.apple.cloudpaird",
@@ -1168,11 +1168,11 @@ mod tests {
         for version in 14..=26 {
             check_on_demand_migration("com.apple.dmd", "com.apple.dmd", format!("p1-2-v{version}\n").as_bytes());
         }
-        for label in
-            ["com.apple.deviceconfigurationd", "com.apple.DeviceConfigurationAgent", "com.apple.UsageTrackingAgent"]
-        {
-            assert!(disabled_labels(false).contains(&label));
+        for label in ["com.apple.deviceconfigurationd", "com.apple.DeviceConfigurationAgent"] {
+            check_on_demand_migration(label, label, b"p1-2-v29\n");
+            assert!(disabled_labels(true).contains(&label));
         }
+        assert!(disabled_labels(false).contains(&"com.apple.UsageTrackingAgent"));
     }
 
     #[test]
