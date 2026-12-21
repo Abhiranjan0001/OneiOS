@@ -1435,7 +1435,14 @@ impl Helper {
         (stream, asked, why)
     }
 
-    fn open_stream(&self, output: bool, rate: u32, channels: u32, prefill: bool) -> Option<Arc<dyn AStream>> {
+    fn open_stream(
+        &self,
+        output: bool,
+        rate: u32,
+        channels: u32,
+        prefill: bool,
+        mic_gen: Option<u64>,
+    ) -> Option<Arc<dyn AStream>> {
         // The speaker on its path; the microphone performance mode NONE, shared (with preset & channel fallback).
         let (stream, asked, why) = if output {
             self.open_speaker(rate, channels)
@@ -1515,6 +1522,11 @@ impl Helper {
             stream.close();
             return None;
         }
+        if !output && mic_gen.is_some_and(|mine| self.in_gen.load(Ordering::Acquire) != mine) {
+            stream.close();
+            eprintln!("oneios-audio: microphone: opened after the guest's STOP: closed before requestStart");
+            return None;
+        }
         let rc = stream.request_start();
         if rc != AAUDIO_OK {
             eprintln!(
@@ -1531,7 +1543,7 @@ impl Helper {
                     path_name(out_path)
                 );
                 self.mmap_dead.store(true, Ordering::Relaxed);
-                return self.open_stream(output, rate, channels, false);
+                return self.open_stream(output, rate, channels, false, None);
             }
             return None;
         }
@@ -2328,7 +2340,7 @@ impl Helper {
             self.in_want_channels.store(channels, Ordering::Relaxed);
             return self.start_mic(rate, channels);
         }
-        let Some(stream) = self.open_stream(output, rate, channels, start == Start::PrefillProbe) else {
+        let Some(stream) = self.open_stream(output, rate, channels, start == Start::PrefillProbe, None) else {
             return libc::EIO;
         };
         if output {
@@ -2391,7 +2403,7 @@ impl Helper {
     /// read it (reader). Always says how long the open and start took.
     fn mic_thread(self: Arc<Helper>, mine: u64, rate: u32, channels: u32) {
         let t0 = time::monotonic_s();
-        let stream = self.open_stream(false, rate, channels, false);
+        let stream = self.open_stream(false, rate, channels, false, Some(mine));
         let took_ms = ((time::monotonic_s() - t0) * 1000.0) as u64;
         let Some(stream) = stream else {
             eprintln!("oneios-audio: microphone: no stream after {took_ms} ms");

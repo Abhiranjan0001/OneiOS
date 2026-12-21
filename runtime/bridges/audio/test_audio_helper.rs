@@ -1986,6 +1986,7 @@ fn mic_slow_open_does_not_block_and_stop_during_open_closes() {
         nap_s(0.01);
     }
     assert!(in_stream.closed.load(Ordering::Relaxed), "a STOP during the open left the microphone open");
+    assert_eq!(in_stream.st().t0, 0.0, "a STOP during the open must close before requestStart");
     assert!(!run.helper.streams_open().1);
     assert!(recv_mic_pcm(run.guest.as_raw_fd(), 1).is_empty());
     run.header(AU_STOP, true, 0, 0);
