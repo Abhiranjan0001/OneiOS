@@ -84,6 +84,37 @@ uploads their bytes once per compiled pipeline. Small tables, writable
 thread-local memory and compute keep their existing paths. This change
 has host coverage only.
 
+**Native iKernel present replies.** In [#463, item 1](https://github.com/akshaynexus/OneiOS/issues/463),
+Report #60 recorded 13 frames in 1.02 seconds at 17017.073. The longest
+gap between guest SwapEnd calls was 282.843 ms. The longest present took
+2.454 ms. At 17043.889 those numbers were 1,225.153 ms and 35.693 ms.
+Both windows had zero scanout release waits. Much of the delay occurred
+before frames reached the display worker.
+
+MediaRemoteUI used ordinary queue priority. Its 49 ms median was an upper
+bound across 35 completions in 100.6 seconds. It includes any waits between
+parts of a split command buffer. The host's 50 ms present warning runs on
+the display caller. The interrupt thread waits for device notifications
+without a timer. The heap purge logged at 17044.813 ran on the separate
+reclaim worker. These observations cannot identify the cause of the
+MediaRemoteUI delay or the SpringBoard restart.
+
+The fake device reproduced a separate stall. A full control submit ring
+could leave a presenter holding the lock needed to deliver earlier replies.
+The GPU host now serializes submissions separately, registers replies
+before publishing the record and rechecks the surface before blanking.
+Host tests cover delivery while the ring remains full and rejection of a
+frame during blanking. Report #60 does not establish ring occupancy.
+
+Host-tested only, not booted. Stage the matching `xnuhost` and
+`ikernel-gpuhost` binaries. Play Safari video with audio, swipe Home and
+repeatedly expand Now Playing. Compare `SwapEnd`, `present`, `gpu-host: delivery`,
+`the scanout:` and `thermal: bg backoff` over the same interval. On the
+default S25 Ultra profile, a SoC-only heavy reading needs confirmation
+after one second to trigger the background clamp. Trapping still acts
+immediately. Five seconds below heavy release the SoC clamp. Check that
+SpringBoard stays responsive and the return to One UI works.
+
 **Native iKernel memory reclaim.** The S25 Ultra running 0.1.91 in
 [#324](https://github.com/akshaynexus/OneiOS/issues/324) reported failed
 graphics pipeline creation, `mmap` and `mprotect` errors and failed allocations

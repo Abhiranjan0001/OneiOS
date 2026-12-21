@@ -1019,7 +1019,6 @@ enum PresentReply {
 #[derive(Default)]
 struct PresentState {
     replies: BTreeMap<u64, Option<PresentReply>>,
-    present_ids: u32,
     presents: BTreeMap<u64, (u32, u64)>,
     shown_surface: u32,
     shown_seqno: u64,
@@ -1106,6 +1105,8 @@ pub struct Host {
 
     presents_not_drawn: AtomicU64,
     frame_hint: FrameHint,
+    // Serialize submissions and last-holder blanking independently of IRQ replies.
+    present_submit: Mutex<u32>,
     present_lock: Mutex<PresentState>,
     copy_changed: Condvar,
 
@@ -1152,6 +1153,7 @@ impl Host {
             surface_changed: Condvar::new(),
             presents_not_drawn: AtomicU64::new(0),
             frame_hint: FrameHint::new(say_fn),
+            present_submit: Mutex::new(0),
             present_lock: Mutex::new(PresentState::default()),
             copy_changed: Condvar::new(),
             size_cache_lock: Mutex::new(SizeCache::default()),
@@ -1807,48 +1809,52 @@ impl Host {
         self.post_with(msg, reply_type, Some(reply), None, || false)
     }
 
-    /// Posts `count` consecutive messages with type and size set and no control waiter.
-    /// Return the last sequence for present tracking. Publish once per batch when
-    /// there is room and release the lock when the ring fills.
+    /// Publish once per batch when there is room and release the lock when the ring fills.
     fn post_run(&self, mut messages: &[u8], count: u32) -> u64 {
-        let s = self.started();
-        let data = RGFX_CONTROL_RING_DATA_SIZE;
         let mut posting = self.post_lock.lock().unwrap_or_else(|e| e.into_inner());
         for _ in 0..count {
-            let h_type = get32(messages, RgfxMsgHeader_type);
-            let h_size = get32(messages, RgfxMsgHeader_size) as usize;
+            let size = get32(messages, RgfxMsgHeader_size) as usize;
             let pad;
-            (posting, pad) = self.post_room(posting, h_size as u64);
-            posting.seqno += 1;
-            let seqno = posting.seqno;
-            if pad != 0 {
-                let mut words = [0u8; 8];
-                words[0..4].copy_from_slice(&RGFX_MSG_PAD.to_le_bytes());
-                words[4..8].copy_from_slice(&(pad as u32).to_le_bytes());
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        words.as_ptr(),
-                        s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize),
-                        8,
-                    );
-                }
-                posting.produced += pad;
-            }
-            unsafe {
-                let at = s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize);
-                let mut hdr = [0u8; SIZEOF_RgfxMsgHeader];
-                set(&mut hdr, RgfxMsgHeader_type, h_type as u64);
-                set(&mut hdr, RgfxMsgHeader_size, h_size as u64);
-                set(&mut hdr, RgfxMsgHeader_seqno, seqno);
-                std::ptr::copy_nonoverlapping(hdr.as_ptr(), at, SIZEOF_RgfxMsgHeader);
-                let payload = &messages[SIZEOF_RgfxMsgHeader..h_size];
-                std::ptr::copy_nonoverlapping(payload.as_ptr(), at.add(SIZEOF_RgfxMsgHeader), payload.len());
-            }
-            posting.produced += h_size as u64;
-            messages = &messages[h_size..];
+            (posting, pad) = self.post_room(posting, size as u64);
+            self.write_record(&mut posting, pad, &messages[..size]);
+            messages = &messages[size..];
         }
         self.publish_posts(&posting);
         posting.seqno
+    }
+
+    /// Copy one record into space reserved by post_room. The caller publishes it.
+    fn write_record(&self, posting: &mut PostState, pad: u64, messages: &[u8]) {
+        let s = self.started();
+        let data = RGFX_CONTROL_RING_DATA_SIZE;
+        let h_type = get32(messages, RgfxMsgHeader_type);
+        let h_size = messages.len();
+        posting.seqno += 1;
+        let seqno = posting.seqno;
+        if pad != 0 {
+            let mut words = [0u8; 8];
+            words[0..4].copy_from_slice(&RGFX_MSG_PAD.to_le_bytes());
+            words[4..8].copy_from_slice(&(pad as u32).to_le_bytes());
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    words.as_ptr(),
+                    s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize),
+                    8,
+                );
+            }
+            posting.produced += pad;
+        }
+        unsafe {
+            let at = s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize);
+            let mut hdr = [0u8; SIZEOF_RgfxMsgHeader];
+            set(&mut hdr, RgfxMsgHeader_type, h_type as u64);
+            set(&mut hdr, RgfxMsgHeader_size, h_size as u64);
+            set(&mut hdr, RgfxMsgHeader_seqno, seqno);
+            std::ptr::copy_nonoverlapping(hdr.as_ptr(), at, SIZEOF_RgfxMsgHeader);
+            let payload = &messages[SIZEOF_RgfxMsgHeader..h_size];
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), at.add(SIZEOF_RgfxMsgHeader), payload.len());
+        }
+        posting.produced += h_size as u64;
     }
 
     // ---- Size cache ---------------------------------------------------------------------------------------------
@@ -3961,17 +3967,19 @@ impl Host {
             self.present_none(Some("the app shows nothing"), 0);
             return K_IO_RETURN_UNSUPPORTED;
         }
-        let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let seqno = match self.post_present_locked(&mut p, surface, transfer, render) {
-            Some(seqno) => seqno,
-            None => return K_IO_RETURN_UNSUPPORTED,
+        let seqno = {
+            let mut id = self.present_submit.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(seqno) = self.post_present_locked(&mut id, surface, transfer, render, None) else {
+                return K_IO_RETURN_UNSUPPORTED;
+            };
+            seqno
         };
-        p.replies.insert(seqno, None);
         if surface != 0 {
             display_out.note_presented(since_ns);
         }
         // The copy runs behind the frame's render on the GPU, so it may take as long as that and its own time.
         let drawn_ms = K_PRESENT_DRAWN_MS + render.map_or(0, |w| u64::from(w.timeout_ms));
+        let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
         let pending = |p: &mut PresentState| p.replies.get(&seqno).is_some_and(Option::is_none);
         let (guard, timeout) = self
             .copy_changed
@@ -4022,26 +4030,30 @@ impl Host {
     }
 
     fn present_none_if(&self, why: Option<&str>, matches: impl Fn(u32, u64) -> bool) -> bool {
-        let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if p.blank_seqno.is_some() {
-            return false;
-        }
-        let (surface, block) = p.release_target();
+        let mut id = self.present_submit.lock().unwrap_or_else(|e| e.into_inner());
+        let (surface, block) = {
+            let p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if p.blank_seqno.is_some() {
+                return false;
+            }
+            p.release_target()
+        };
         if surface == 0 || !matches(surface, block) {
             return false;
         }
         if let Some(w) = why {
             self.verbose(&format!("the display lets go of surface {surface}: {w}"));
         }
-        self.post_present_locked(&mut p, 0, 0, None).is_some()
+        self.post_present_locked(&mut id, 0, 0, None, Some((surface, block))).is_some()
     }
 
     fn post_present_locked(
         &self,
-        p: &mut PresentState,
+        id: &mut MutexGuard<'_, u32>,
         surface: u32,
         transfer: u32,
         render: Option<FrameWait>,
+        blank_target: Option<(u32, u64)>,
     ) -> Option<u64> {
         let mut block = 0;
         let mut cpu_gen = 0;
@@ -4056,8 +4068,7 @@ impl Host {
             }
         }
         let cached = block != 0;
-        p.present_ids = p.present_ids.wrapping_add(1);
-        // The ring takes a copy and present_lock already protects replies. Avoid allocating
+        // The ring takes a copy. Avoid allocating
         // a request Vec per frame, including when the surface has a generation trailer.
         const WITH_GEN: usize = RGFX_PRESENT_SURFACE_GEN_OFFSET as usize + SIZEOF_RgfxPresentSurfaceGen;
         const WITH_WAIT: usize = RGFX_PRESENT_SURFACE_WAIT_OFFSET as usize + SIZEOF_RgfxPresentSurfaceWait;
@@ -4072,7 +4083,8 @@ impl Host {
         set(msg, RgfxMsgHeader_size, msg_size as u64);
         set(msg, RgfxPresentSurface_iosurface_id, surface as u64);
         set(msg, RgfxPresentSurface_flags, u64::from(transfer));
-        set(msg, RgfxPresentSurface_transaction_id, p.present_ids as u64);
+        let transaction = id.wrapping_add(1);
+        set(msg, RgfxPresentSurface_transaction_id, u64::from(transaction));
         if cached {
             set(&mut msg[RGFX_PRESENT_SURFACE_GEN_OFFSET as usize..], RgfxPresentSurfaceGen_cpu_gen, cpu_gen);
         }
@@ -4084,11 +4096,27 @@ impl Host {
             // A generation of 0 in its place would still fill a cache that holds none yet.
             set(to, RgfxPresentSurfaceWait_flags, if cached { 0 } else { u64::from(RGFX_PRESENT_WAIT_NO_GEN) });
         }
-        let seqno = self.post_run(msg, 1);
+        // The IRQ thread needs present_lock even for ordinary RGFX_EVT_COMPLETE
+        // replies. Never keep it across surface lookup, ring space waits or the
+        // doorbell. Register the waiter before Reims can see the new producer.
+        let posting = self.post_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut posting, pad) = self.post_room(posting, msg.len() as u64);
+        let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if blank_target.is_some_and(|target| p.release_target() != target) {
+            return None; // A rejected frame exposed a different source while we waited.
+        }
+        **id = transaction;
+        self.write_record(&mut posting, pad, msg);
+        let seqno = posting.seqno;
         p.presents.insert(seqno, (surface, block));
         if surface == 0 {
             p.blank_seqno = Some(seqno);
         }
+        if blank_target.is_none() {
+            p.replies.insert(seqno, None);
+        }
+        drop(p);
+        self.publish_posts(&posting);
         Some(seqno)
     }
 
@@ -6112,11 +6140,11 @@ mod tests {
             .unwrap()
             .surfaces
             .insert(77, SurfaceBlock { offset: 4096, cpu_gen: generation, ..Default::default() });
-        let mut p = h.host.present_lock.lock().unwrap();
-        let frame = h.host.post_present_locked(&mut p, 77, scanout::PQ, None).unwrap();
-        p.replies.insert(frame, Some(PresentReply::Copied));
-        let blank = h.host.post_present_locked(&mut p, 0, 0, None).unwrap();
-        drop(p);
+        let mut id = h.host.present_submit.lock().unwrap();
+        let frame = h.host.post_present_locked(&mut id, 77, scanout::PQ, None, None).unwrap();
+        h.host.present_lock.lock().unwrap().replies.insert(frame, Some(PresentReply::Copied));
+        let blank = h.host.post_present_locked(&mut id, 0, 0, None, Some((77, 4096))).unwrap();
+        drop(id);
         let mut seen = Vec::new();
         h.dev.drain_control(|kind, seq, msg| {
             assert_eq!(kind, RGFX_CMD_PRESENT_SURFACE);
@@ -6145,11 +6173,11 @@ mod tests {
         let block = SurfaceBlock { offset: 4096, cpu_gen: 5, ..Default::default() };
         h.host.surface_lock.lock().unwrap().surfaces.insert(77, block);
         let wait = FrameWait { event: 0x55, value: 9, timeout_ms: 1000 };
-        let mut p = h.host.present_lock.lock().unwrap();
+        let mut id = h.host.present_submit.lock().unwrap();
         for surface in [77, 78] {
-            h.host.post_present_locked(&mut p, surface, 0, Some(wait)).unwrap();
+            h.host.post_present_locked(&mut id, surface, 0, Some(wait), None).unwrap();
         }
-        drop(p);
+        drop(id);
         let mut seen = Vec::new();
         h.dev.drain_control(|_, _, msg| {
             let at = &msg[RGFX_PRESENT_SURFACE_WAIT_OFFSET as usize..];
@@ -6826,6 +6854,9 @@ mod tests {
 
     #[test]
     fn native_priority_marks_compositor_poster_and_rollback() {
+        // Report #60's delivery histogram does not imply wallpaper pacing.
+        assert_eq!(native_queue_priority(true, false, false, "7259 MediaRemoteUI", 1), 1);
+        assert_eq!(client_thread_profile(false, false, "7259 MediaRemoteUI"), (0, 0, false));
         assert_eq!(native_queue_priority(true, true, false, "92 backboardd", 1), K_QUEUE_COMPOSITOR);
         assert_eq!(native_queue_priority(true, false, false, "93 SpringBoard", 1), K_QUEUE_COMPOSITOR);
         assert_eq!(native_queue_priority(true, false, true, "94 MercuryPosterEx", 1), K_QUEUE_POSTER);
@@ -6836,6 +6867,78 @@ mod tests {
         assert_eq!(native_queue_priority(true, false, false, "98 SpringBoardHelper", 1), 1);
         assert_eq!(native_queue_priority(true, false, false, "99 Preferences", K_QUEUE_BACKGROUND), 0);
         assert_eq!(native_queue_priority(false, true, false, "92 backboardd", 1), 1);
+    }
+
+    #[test]
+    fn rejected_source_during_blank_selection_preserves_previous_frame() {
+        let h = TestHarness::new(0, false);
+        {
+            let mut p = h.host.present_lock.lock().unwrap();
+            p.note_shown(1, 77, 4096);
+            p.presents.insert(2, (78, 8192));
+        }
+        // The IRQ can reject the pending frame while the last-holder check
+        // consults the surface map. The older frame must stay displayed.
+        assert!(!h.host.present_none_if(None, |surface, block| {
+            assert_eq!((surface, block), (78, 8192));
+            assert!(h.host.present_lock.try_lock().is_ok());
+            assert!(h.host.present_answered(2, RGFX_STATUS_REFUSED));
+            true
+        }));
+        let p = h.host.present_lock.lock().unwrap();
+        assert_eq!(p.release_target(), (77, 4096));
+        assert!(p.blank_seqno.is_none());
+        assert!(p.replies.is_empty());
+        drop(p);
+        h.dev.drain_control(|_, _, _| panic!("stale blank posted"));
+    }
+
+    #[test]
+    fn full_control_ring_does_not_block_earlier_present_replies() {
+        let h = TestHarness::new(0, false);
+        // Simulate a previous frame and a completely full control ring.
+        let ring = h.host.started().ring0_submit();
+        {
+            let mut p = h.host.present_lock.lock().unwrap();
+            p.presents.insert(1, (77, 4096));
+            p.replies.insert(1, None);
+            let mut posting = h.host.post_lock.lock().unwrap();
+            posting.seqno = 1;
+            posting.produced = RGFX_CONTROL_RING_DATA_SIZE;
+        }
+        let (waiting, started) = std::sync::mpsc::channel();
+        let host = Arc::downgrade(&h.host);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            let host = host.upgrade().unwrap();
+            if unsafe { load32(host.started().ring0_submit().add(K_PRODUCER_WAITING)) } != 0 {
+                let _ = waiting.send(());
+            }
+        }));
+        let writer = h.host.clone();
+        let pending = std::thread::spawn(move || writer.present_none(None, 4096));
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut reply = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+        set(&mut reply, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+        set(&mut reply, RgfxMsgHeader_seqno, 1);
+        set(&mut reply, RgfxComplete_status, RGFX_STATUS_OK as u64);
+        h.dev.push_control_reply(&h.host, &reply);
+        let reader = h.host.clone();
+        let (done, seen) = std::sync::mpsc::channel();
+        let observer = std::thread::spawn(move || {
+            let p = reader.present_lock.lock().unwrap();
+            let (p, _) =
+                reader.copy_changed.wait_timeout_while(p, Duration::from_secs(5), |p| p.replies[&1].is_none()).unwrap();
+            let _ = done.send(p.replies[&1]);
+        });
+        let before_room = seen.recv_timeout(Duration::from_secs(2));
+        // Always release the submitter, even if the regression returns.
+        unsafe {
+            store64(ring.add(K_CONSUMER), RGFX_CONTROL_RING_DATA_SIZE);
+            libc::syscall(libc::SYS_futex, ring.add(K_CONSUMER).cast::<u32>(), libc::FUTEX_WAKE, i32::MAX);
+        }
+        assert!(pending.join().unwrap());
+        observer.join().unwrap();
+        assert_eq!(before_room, Ok(Some(PresentReply::Shown)));
     }
 
     #[test]
