@@ -2954,6 +2954,11 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   power and clears discovery on power-off. The worker performs the matching
   radio operations in order. If a power change fails it reconciles the
   visible switch unless a newer request supersedes it.
+  A private eventfd interrupts the worker's DHCP receive wait on leave,
+  power-off, replacement join, loss of the selected link or teardown.
+  This covers discovery, renewal and rebinding. The next association
+  drains the previous wake under the command lock. A callback for the
+  old selection cannot interrupt the new lease or publish a late address.
   [Temporary AP selection](port-handoff/boot41-bssid.md) lasts only through association.
   A protected network with a fresh, strong 5 GHz candidate can use it for an automatic join.
   If iOS supplies a WPA2 key without naming an AP, a stronger SAE-only radio

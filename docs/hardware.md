@@ -324,13 +324,17 @@ off also clears discovery and cancels old scans and joins. The
 [guest state queries](port-handoff/wifi-control-center.md) distinguish
 an AP in discovery from the one currently associated.
 
+The radio worker can interrupt a DHCP exchange as soon as the user leaves
+or retries. A disconnect or supplicant death ends the exchange only for
+the matching radio selection. An old callback cannot cancel the next join.
+
 The host regression uses separate command sockets and a third socket
 for events. It covers a disconnect during delayed address configuration,
 another disconnect, a full power cycle, rejoining and a final leave with
-a lease. All 22 network-control tests passed in 32 runs. Phone not booted.
+a lease. A socket pair exercises an interrupted receive and the next
+successful read. All 24 network-control tests passed in 48 runs. Phone not booted.
 Check that one tap removes the checkmark and a second client sees the
 same association after reconnecting.
-This case has host test coverage only.
 
 **Switches (2026-11-23, docs/switches.md):** `wifi-ring-wait=0` (a frame for iOS on a full ring is dropped at once),
 `wifi-send-wait=0` (EAGAIN fails the frame), `wifi-buffers=0` (the kernel's socket buffers), `wifi-joined-scan=low|plain`
