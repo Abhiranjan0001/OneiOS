@@ -3545,6 +3545,10 @@ the whole pass. Required in-place aliases stay strict. The PowerVR patch keeps i
 separate from the Mali ordering change in sibling patch 0029. Reims 0027 and 0028 cover the swapchain
 diagnostic and copied host views.
 
+Metal 0034 advances shader cache semantics to 2493. OneiOS 0018 had already used the upstream
+scaled-vertex fix’s 2492, so existing devices could otherwise retain cached pipeline refusals.
+0036 checks mixed native and shader-converted attributes and validates the emitted SPIR-V.
+
 Host-tested only. Report 61 names a refused indexed gradient draw with three targets, but omits the
 Vulkan image features. On SM-S948B revisit the Colosseum in 3D and check both the gradient and absence
 of Draw-FetchedAttachment for primitive_gradient_fragment. Check XR10 translucency after surface reuse.
