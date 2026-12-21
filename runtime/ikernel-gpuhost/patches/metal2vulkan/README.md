@@ -18,10 +18,11 @@ The host regression `integer_slice_at_slot_three_takes_the_bound_numeric_type`
 reproduces the missing input on a synthetic compute kernel and checks both types
 across the translator's supported formatless profiles.
 
-The full translator suite on Linux also reports an existing golden-table
-failure. At [iDroid 60710777](https://github.com/tiann/iDroid/commit/60710777dd401b5d7846961d7ba6aebc6b7b0851),
+The full translator suite passed on Linux in serial at
+[iDroid 2ec513e1](https://github.com/tiann/iDroid/commit/2ec513e1).
+At [iDroid 60710777](https://github.com/tiann/iDroid/commit/60710777dd401b5d7846961d7ba6aebc6b7b0851),
 both the baseline and patched builds reported 82 changed cells against
-the table at semantics version 2489. The translator is at 2492. The table
+the table at semantics version 2489. The translator was at 2492. The table
 requires macOS `metal-as` to regenerate and was left unchanged.
 
 [0028](0028-specialize-compute-slice-bindings.patch) handles that request when
@@ -60,21 +61,14 @@ an exception. Host-tested only.
 
 ## Maps rendering, XR10 alpha, and buffer-backed framebuffer fetch
 
-[0030](0030-pull-scaled-vertex-attributes.patch),
-[0034](0034-retire-scaled-vertex-refusals.patch), and
-[0036](0036-test-scaled-vertex-projection.patch) pull integer vertex attributes
-consumed as floats when fixed-function scaled vertex formats are unavailable
-(Maps route geometry), retire stale scaled-vertex refusals, and verify
-per-profile projections.
-
-[0031](0031-avoid-multisample-tile-reads-on-powervr.patch) routes multisample
-colour reads on PowerVR DXT build 6967606 through the attachment feedback path
-alongside the driver table from [0029](0029-table-mali-subpass-ordering.patch).
-
-[0032](0032-keep-xr10-surface-alpha-in-views-and-feedback.patch) pairs with
-[Reims 0026](../reims-vgpu/0026-fix-xr10-iosurface-alpha-across-texture-lifetimes.patch)
-to preserve App Library backdrop XR10 alpha across IOSurface views and
-feedback reads.
+The [December 21 manifest](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/gpu/patches/metal2vulkan/series)
+replaces five overlays. Entries 88 and 89 handle scaled vertex formats for
+Maps routes and multisample tile reads on PowerVR DXT build 6967606 (0030 and
+0031), including the scaled attribute test previously in 0036.
+Entry 90 pairs with Reims entry 56 for XR10 alpha across IOSurface
+views and feedback reads (0032 and Reims 0026). The translator already passed
+the old 0034 cache epoch. Local 0018 now uses semantics 2509 and artifact
+format 642 for its render constant tables. See the [patch mapping](../metal2vulkan-base/README.md).
 
 [0033](0033-preserve-buffer-target-inputs.patch) and
 [0035](0035-keep-fetch-on-linear-retry.patch) keep input-attachment capability
@@ -84,9 +78,10 @@ For [#468](https://github.com/akshaynexus/OneiOS/issues/468), the three-target
 indexed test exposed a layout mismatch on Vulkan drivers that support both
 ordered input attachments and feedback. [Userland 0003](../../../../userland/metal/ikernel-patches/metal2vulkan/0003-OneiOS-dynamic-feedback-loop-pre-move-layout-and-cro.patch)
 chooses feedback layouts before the render pass captures them.
-[0037](0037-match-pixel-barriers-to-the-subpass.patch) keeps the in-pass
-dependency flags and read mask consistent with the drawing subpass, including
-sampled reads of array textures. [0038](0038-fetch-two-plane-colours-by-owner.patch)
+Manifest entry 73 keeps the in-pass dependency flags and read mask consistent
+with the drawing subpass, including sampled reads of array textures.
+[0037](0037-match-pixel-barriers-to-the-subpass.patch) retains the repeated
+indexed draw test. [0038](0038-fetch-two-plane-colours-by-owner.patch)
 uses the original RGB8 two-plane texture's descriptor to read its float backing.
 The existing 4:4:4 and 4:2:0 test previously stopped at `FetchedAttachment`.
 
@@ -105,6 +100,13 @@ of another pixel after a barrier requires global ordering even if an earlier
 read already ordered its own pixel. The tests check exact counts for inputs,
 feedback and shadow copies, including the XR10 alpha descriptor for render-only
 feedback. They retain the pixel comparisons.
+
+Userland [0006](../../../../userland/metal/ikernel-patches/metal2vulkan/0006-keep-general-layout-until-a-feedback-read.patch)
+keeps `GENERAL` through clears for aliasable and unified images, deferring any layout
+change until the read. [0007](../../../../userland/metal/ikernel-patches/metal2vulkan/0007-check-xr10-alpha-with-feedback-and-input-attachments.patch)
+checks both XR10 planes for the selected feedback or input attachment path.
+[0008](../../../../userland/metal/ikernel-patches/metal2vulkan/0008-reset-recorded-submissions-on-device-reuse.patch)
+keeps the recorder from counting another device's submissions on Vulkan handle reuse.
 
 Run from the prepared Metal2Vulkan root with LLVM and the Khronos validation
 layer. Select the intended driver with `VK_DRIVER_FILES` if necessary. The

@@ -5,13 +5,8 @@ Subject: [PATCH] Runtime: keep fetch capability through layout retries and
  exercise indexed MRT
 
 ---
- .../metal2vulkan-runtime/src/tests/fetch.rs   | 91 +++++++++++++++++++
- .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
- crates/metal2vulkan-runtime/src/texture.rs    | 15 +++
- 3 files changed, 107 insertions(+)
-
 diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-index c695c27..cf1b031 100644
+index 2c3e85247ff0cbeaf3607c63b7b6d106d7e702ca..bb5da2e23017f9e918eef399d1906a1346e3aad5 100644
 --- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
 @@ -31,6 +31,97 @@ pub(crate) mod on_device {
@@ -113,10 +108,10 @@ index c695c27..cf1b031 100644
      /// The opaque handle of this host.
      const OPAQUE: ExportHandle = match cfg!(windows) {
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index e8233d5..57016b2 100644
+index 149a36849323c5b89dd2b9e0d9bf143ee01c2eed..e1e181df01562a4225530563402c319ff67d0c5f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -513,6 +513,7 @@ labels! {
+@@ -524,6 +524,7 @@ labels! {
      FetchOtherColor = "other_color_fetch",
      FetchMixed = "mixed_fetch",
      FetchOver = "fetch_over",
@@ -125,31 +120,28 @@ index e8233d5..57016b2 100644
      FetchSavedColor = "fetch_saved_color",
      FetchStorage = "fetch_storage",
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index b86a3d3..57fd6a5 100644
+index 4f6277500b99262d7561b80454feb7e37915b6ee..ed11d8d3f93868ba4bf479effb2c8053930cdfe7 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -2556,6 +2556,21 @@ impl Device {
-         // Where the linear image with the feedback usage does not lie as the texture's bytes do,
-         // the one without it may: a draw then reads it through its shadow (`Plan::linear_loop`).
-         let mut made = fit_linear(&mut plan, bind, |plan, bind| {
-+            // An alignment or pitch refusal can arrive after the successful
-+            // format query. Let the optimal copy handle that refusal too,
-+            // instead of retrying the same target without input usage.
-+            if matches!(bind, Bind::InPlace { .. })
-+                && matches!(unplaced, Unplaced::Copy)
-+                && needs_fetch_copy(
-+                    d.usage,
-+                    d.texture_type,
-+                    d.sample_count,
-+                    plan.usage,
-+                    plan.linear_inputs,
-+                )
-+            {
-+                return Err(Unmade::Unfit(OverCause::LinearFeatures));
-+            }
-             // SAFETY: the device is live, and `plan` was checked against its image format query
-             // (a retry's without the usages its query was asked with first); a heap's or a
-             // buffer's block is the device's, and the texture holds it.
--- 
-2.56.1
-
+@@ -2982,6 +2982,21 @@ impl Device {
+                 Err(error) => Err(error),
+             },
+             None => fit_linear(&mut plan, bind, |plan, bind| {
++                // An alignment or pitch refusal can arrive after the successful
++                // format query. Let the optimal copy handle that refusal too,
++                // instead of retrying the same target without input usage.
++                if matches!(bind, Bind::InPlace { .. })
++                    && matches!(unplaced, Unplaced::Copy)
++                    && needs_fetch_copy(
++                        d.usage,
++                        d.texture_type,
++                        d.sample_count,
++                        plan.usage,
++                        plan.linear_inputs,
++                    )
++                {
++                    return Err(Unmade::Unfit(OverCause::LinearFeatures));
++                }
+                 // SAFETY: the device is live, and `plan` was checked against its image format query
+                 // (a retry's without the usages its query was asked with first); a heap's or a
+                 // buffer's block is the device's, and the texture holds it.

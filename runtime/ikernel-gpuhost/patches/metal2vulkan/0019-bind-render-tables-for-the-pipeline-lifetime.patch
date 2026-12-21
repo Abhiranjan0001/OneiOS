@@ -10,10 +10,10 @@ Check the lengths and bare variant before supplying either address.
 
 ---
 diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
-index 6acdaa0f8785c5913b6c3b8868e409b585cc4e47..af8a3f2862e225d12abd7116f86a2c9292124252 100644
+index f5f2fbe3ebd303eb30ca1e2e4bf1e412e59f5ee3..c9769c94e648a7dc389da1479161fa40171801a0 100644
 --- a/crates/metal2vulkan-runtime/src/encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/encoder.rs
-@@ -2306,6 +2306,7 @@ impl Parameters {
+@@ -2426,6 +2426,7 @@ impl Parameters {
                  }
                  // A compute content has none of these (`pipeline::interface`).
                  FieldValue::Word(_)
@@ -22,10 +22,10 @@ index 6acdaa0f8785c5913b6c3b8868e409b585cc4e47..af8a3f2862e225d12abd7116f86a2c92
                  | FieldValue::TessellationFactors
                  | FieldValue::PatchIndices
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index d911dcf1041bf22fcdaf7698c4bcab6505d79790..7ce38f15a2757297e84a933ee572a85afb91a683 100644
+index 2a9ad244dd16a870f9af322137588e282354d71f..bb00e2b190a497b541b1c18923b701aa66aac8cf 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
-@@ -1029,6 +1029,8 @@ pub(crate) enum FieldValue {
+@@ -1052,6 +1052,8 @@ pub(crate) enum FieldValue {
      /// A `u64`: the address of the ring's zero range (`Ring::zero`), where a checked load outside
      /// its buffer reads (the translator's `PushField::ZeroAddress`).
      ZeroAddress,
@@ -35,19 +35,56 @@ index d911dcf1041bf22fcdaf7698c4bcab6505d79790..7ce38f15a2757297e84a933ee572a85a
      TextureId(u32),
      /// A `u64`: the `gpuResourceID` of the sampler state bound at the slot, 0 where none is.
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index f5acb3601531c2554f842d5b0b44c2b82e5a0513..12492c664b7c907d1deee8e407670dbad3c8f109 100644
+index 6356ebbdec781f16c122bd1339fabbeeb65e8ee5..9c0c7d8b74f9ecc714a2155a6b944a25eec6c17b 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -131,7 +131,7 @@ use metal2vulkan::pipeline::{
-     MeshPipelineDescriptor,
-     NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor,
-     RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey, Stage,
--    StageEntries, StageSource, VertexStride,
-+    StageEntries, StageSource, VertexStride, RENDER_CONSTANT_MAX, RENDER_CONSTANT_MIN,
+@@ -103,7 +103,7 @@
+ use crate::cache::{self, Lowerings};
+ use crate::counters::{Counters, FirstUse, Gauge, LibraryPart, Metric, TranslatorCall};
+ use crate::depth_stencil::EVERY_FRAGMENT;
+-use crate::device::{Core, lock};
++use crate::device::{lock, Core};
+ use crate::encoder::BUFFER_SLOTS;
+ use crate::error::{
+     DrawInputCause, Error, Gap, Refusal, RenderPipelineKind, StageGap, WorkGroupLimit,
+@@ -112,27 +112,28 @@ use crate::hazard::Access;
+ use crate::kernel_map::{Aliases, Chroma, KernelKey, Memo};
+ use crate::pass::Pass;
+ use crate::pipeline::{
+-    FieldValue, Numbered, access, created_through_cache, loaded, lower, made_through_cache,
+-    number_samplers, of_the_device, reads_input_attachments, reads_second_planes, slot_usage,
+-    texture_access, translating,
++    access, created_through_cache, loaded, lower, made_through_cache, number_samplers,
++    of_the_device, reads_input_attachments, reads_second_planes, slot_usage, texture_access,
++    translating, FieldValue, Numbered,
  };
- use metal2vulkan::Budget;
+ use crate::reaper::{Free, Job};
+ use crate::ring::CHUNK;
+ use crate::sampler::constexpr_notes;
+ use crate::times::host_time;
+ use ash::vk;
+-use metal2vulkan::Budget;
+ use metal2vulkan::cache::{Hash256, VariantKey};
+ use metal2vulkan::device::EnabledCaps;
+ use metal2vulkan::metal::{
+     BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureUsage,
+ };
+ use metal2vulkan::pipeline::{
+-    Axis, BufferKind, CombinedSampler, DescriptorSetLayout, GraphicsState, MeshPipelineDescriptor,
+-    NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor,
+-    RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey, Stage,
+-    StageEntries, StageSource, VertexStride, specialize,
++    specialize, Axis, BufferKind, CombinedSampler, DescriptorSetLayout, GraphicsState,
++    MeshPipelineDescriptor, NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline,
++    RenderPipelineDescriptor, RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass,
++    SlotInterface, SlotRef, SpecKey, Stage, StageEntries, StageSource, VertexStride,
++    RENDER_CONSTANT_MAX, RENDER_CONSTANT_MIN,
+ };
++use metal2vulkan::Budget;
  use std::ffi::CString;
-@@ -242,7 +242,7 @@ pub(crate) const TABLES: usize = 4;
+ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+@@ -241,7 +242,7 @@ pub(crate) const TABLES: usize = 4;
  
  /// Where a draw's field goes: a byte offset of the push range, or of a function's parameter block
  /// (its table's), which a draw writes into the parameter ring.
@@ -56,7 +93,7 @@ index f5acb3601531c2554f842d5b0b44c2b82e5a0513..12492c664b7c907d1deee8e407670dba
  pub(crate) enum DrawPlace {
      Push(u32),
      Block(usize, u32),
-@@ -529,10 +529,93 @@ const DYNAMIC: [vk::DynamicState; 17] = [
+@@ -531,10 +532,93 @@ const DYNAMIC: [vk::DynamicState; 17] = [
      vk::DynamicState::BLEND_CONSTANTS,
  ];
  
@@ -150,7 +187,7 @@ index f5acb3601531c2554f842d5b0b44c2b82e5a0513..12492c664b7c907d1deee8e407670dba
      /// On a device without the attachment feedback loop, the render pass object of the own inputs
      /// form of the content's attachment formats and samples that its `VkPipeline`s of
      /// [`cells`](Self::cells) are made against (`crate::render_pass`), held while they live; `None`
-@@ -950,6 +1033,7 @@ impl Bare {
+@@ -954,6 +1038,7 @@ impl Bare {
          core: &Core,
          bare: &RenderPipeline,
          own: &Draws,
@@ -158,7 +195,7 @@ index f5acb3601531c2554f842d5b0b44c2b82e5a0513..12492c664b7c907d1deee8e407670dba
          (window, twin): ((bool, u32), bool),
          content: &Content,
      ) -> Result<(Vec<Module>, Vec<Module>), Error> {
-@@ -960,12 +1044,29 @@ impl Bare {
+@@ -964,12 +1049,29 @@ impl Bare {
              .enabled()
              .features
              .contains(&metal2vulkan::device::VkFeature::NullDescriptor);
@@ -189,7 +226,7 @@ index f5acb3601531c2554f842d5b0b44c2b82e5a0513..12492c664b7c907d1deee8e407670dba
              && of_bare.blocks == own.blocks
              && of_bare.own_pixel == own.own_pixel
              && of_bare.fetched == own.fetched;
-@@ -1610,6 +1711,7 @@ fn draws(
+@@ -1702,6 +1804,7 @@ fn draws(
      arrays: u8,
      mesh: bool,
      occupancy: bool,
@@ -197,7 +234,7 @@ index f5acb3601531c2554f842d5b0b44c2b82e5a0513..12492c664b7c907d1deee8e407670dba
  ) -> Result<(Draws, Numbering), Error> {
      let translated = &pipeline.interface;
      if !pipeline
-@@ -1880,6 +1982,9 @@ fn draws(
+@@ -1982,6 +2085,9 @@ fn draws(
                      continue;
                  }
                  PushField::ZeroAddress => FieldValue::ZeroAddress,
@@ -207,7 +244,7 @@ index f5acb3601531c2554f842d5b0b44c2b82e5a0513..12492c664b7c907d1deee8e407670dba
                  PushField::TessellationFactorAddress => FieldValue::TessellationFactors,
                  PushField::PatchIndexAddress => FieldValue::PatchIndices,
                  PushField::ControlPointIndexAddress => FieldValue::ControlPointIndices,
-@@ -1948,6 +2053,9 @@ fn draws(
+@@ -2050,6 +2156,9 @@ fn draws(
              _ => return Err(draw_input(DrawInputCause::ArgumentBlockAddress)),
          }
      }
@@ -217,12 +254,12 @@ index f5acb3601531c2554f842d5b0b44c2b82e5a0513..12492c664b7c907d1deee8e407670dba
      if push_len > window {
          return Err(draw_input(DrawInputCause::PushBytes));
      }
-@@ -2708,12 +2816,14 @@ impl RenderCompiled {
+@@ -2834,12 +2943,14 @@ impl RenderCompiled {
              .enabled()
              .features
              .contains(&metal2vulkan::device::VkFeature::NullDescriptor);
 +        let (constants, addresses) = RenderConstants::upload(core, pipeline, bare)?;
-         let (mut draws, (numbered, constexprs)) = draws(
+         let (draws, (numbered, constexprs)) = draws(
              pipeline,
              window,
              content.made_for.0,
@@ -232,15 +269,23 @@ index f5acb3601531c2554f842d5b0b44c2b82e5a0513..12492c664b7c907d1deee8e407670dba
          )?;
          // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
          // makes such a texture.
-@@ -2809,6 +2919,7 @@ impl RenderCompiled {
-                                 core,
-                                 bare_pipe,
-                                 &draws,
-+                                addresses,
-                                 (window, twin),
-                                 &content,
-                             )?),
-@@ -2839,6 +2950,7 @@ impl RenderCompiled {
+@@ -2931,7 +3042,14 @@ impl RenderCompiled {
+             let (modules, blends) = match (draws.inputs, bare) {
+                 (false, _) => (None, None),
+                 (true, Some(bare)) => (
+-                    Some(Bare::modules(core, bare, &draws, (window, twin), &content)?),
++                    Some(Bare::modules(
++                        core,
++                        bare,
++                        &draws,
++                        addresses,
++                        (window, twin),
++                        &content,
++                    )?),
+                     Some(Fixed::blends(&bare.graphics)),
+                 ),
+                 (true, None) => return Err(draw_input(DrawInputCause::DescriptorSet)),
+@@ -2957,6 +3075,7 @@ impl RenderCompiled {
          };
          Ok(RenderCompiled {
              core: Arc::clone(core),
@@ -248,7 +293,7 @@ index f5acb3601531c2554f842d5b0b44c2b82e5a0513..12492c664b7c907d1deee8e407670dba
              pass,
              stages,
              fixed,
-@@ -3794,6 +3906,24 @@ fn compile_render<T>(
+@@ -3952,6 +4071,24 @@ fn compile_render<T>(
  mod large_render_tests {
      use super::*;
  
@@ -274,10 +319,10 @@ index f5acb3601531c2554f842d5b0b44c2b82e5a0513..12492c664b7c907d1deee8e407670dba
          Error::Vulkan {
              call: "vkCreateGraphicsPipelines",
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 30f9e867c0dcb6e09c06817412f890de919ae689..f06c40461d24a60ae9f026c590cccfc643ce2268 100644
+index d889959aa370e79c9bf7f624a592ed89841e29dd..90fdc08868ab1e8dea7b7863dc71951c7467bb29 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -7531,6 +7531,9 @@ fn fill_push(
+@@ -7825,6 +7825,9 @@ fn fill_push(
                  bytes[at..at + 8].copy_from_slice(&tables.bounds(slot));
              }
              FieldValue::ZeroAddress => bytes[at..at + 8].copy_from_slice(&zero.to_le_bytes()),

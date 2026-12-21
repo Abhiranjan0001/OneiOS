@@ -5115,10 +5115,14 @@ Supply the tree if the retained copy cannot restore a corrupt registry.
 slide and DeviceTree checks.
 
 `oneios-tool build ikernel ref`, `fwprep --fwprep-ref` and the upstream guest helpers
-use [iDroid 60710777](https://github.com/tiann/iDroid/commit/60710777dd401b5d7846961d7ba6aebc6b7b0851).
+use [iDroid 2ec513e1](https://github.com/tiann/iDroid/commit/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1).
 For `build ikernel guest --guest-parts tests` the Linux xtool SDK builds
-`metaltri`, `metalsurf`, `metalblur` and `metalfetch` with embedded MSL for runtime
+`metaltri`, `metalsurf`, `metalblur`, `metalfetch`, `metalroute` and `metalxr` with embedded MSL for runtime
 compilation by guest Metal. `IOS_METALLIB=FILE` supplies a prebuilt library instead.
+The signed `metalrecord` test links Metal, IOSurface and CoreVideo. The network and
+pipe ABI programs build from the same pin, with Darwin 27 declarations supplied for
+older SDKs. The camera unit leaves video encoder registration to OneiOS's existing
+VideoToolbox service. It does not install an Android-panel encoder plug-in.
 
 The builder looks for each commit in `IDROID_REF`, `external/ikernel-oneios`,
 `out/ref/idroid` and the bare cache under `out/ikernel-cache`. It fetches missing
@@ -5131,8 +5135,8 @@ from the same tree as the guest build. It validates all manifests before touchin
 a source checkout. Missing, linked, duplicate, case-colliding and unlisted patches
 fail validation.
 
-`oneios-tool build ikernel gpu --gpu-parts lib` builds Reims `35ae0d81` and its
-compiler with Metal2Vulkan `13d88d6e`. Each upstream series runs first, followed by
+`oneios-tool build ikernel gpu --gpu-parts lib` builds Reims `e343e4c1` and its
+compiler with Metal2Vulkan `e57bd01c`. Each upstream series runs first, followed by
 the numbered [GPU host patches](../../runtime/ikernel-gpuhost/patches) and then
 the [userland patches](../../userland/metal/ikernel-patches). The `driver` part links
 the Vulkan shim and adapter together. A standalone `host` or `record` build refreshes

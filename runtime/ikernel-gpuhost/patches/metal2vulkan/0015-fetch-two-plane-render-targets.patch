@@ -10,13 +10,13 @@ Keep ordinary plane sampling and unsupported formats unchanged.
 
 ---
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index db7a73b4a6f924c8d0a7eec022cdefa3bbb3b92b..30f9e867c0dcb6e09c06817412f890de919ae689 100644
+index 22f1bdfa918725a23e9fdaed5e328813d29ae81e..d889959aa370e79c9bf7f624a592ed89841e29dd 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -5984,7 +5984,13 @@ impl RenderCommandEncoder {
-             // swapped in the shader and `RGB10A8_2P_XR10`'s alpha plane read from its own input
-             // attachment).
-             // A supported tile image can also supply the value without a layout change.
+@@ -6241,7 +6241,13 @@ impl RenderCommandEncoder {
+             // tile-image reads (`Core::tile_image_color_read`), a colour attachment the
+             // pass renders itself, not through a stand-in, of one plane, is read so through its
+             // tile image, which needs no usage and no layout of its image.
 -            let held = target.texture.emulation();
 +            // RGB8 two-plane fetches read the live RGBA16Float backing before its store.
 +            let texture = target
@@ -28,7 +28,7 @@ index db7a73b4a6f924c8d0a7eec022cdefa3bbb3b92b..30f9e867c0dcb6e09c06817412f890de
              let in_place_emulation = matches!(
                  held,
                  FormatEmulation::Direct
-@@ -6001,9 +6007,9 @@ impl RenderCommandEncoder {
+@@ -6258,9 +6264,9 @@ impl RenderCommandEncoder {
                  found.in_place.colors |= 1 << color;
                  continue;
              }
@@ -40,7 +40,7 @@ index db7a73b4a6f924c8d0a7eec022cdefa3bbb3b92b..30f9e867c0dcb6e09c06817412f890de
              let planes = (self.pass.planes.iter())
                  .filter(|p| p.texture.hazard_id() == hazard)
                  .count();
-@@ -6017,10 +6023,10 @@ impl RenderCommandEncoder {
+@@ -6274,10 +6280,10 @@ impl RenderCommandEncoder {
              };
              let readable = shaped
                  && target.stand_in.is_none()
@@ -53,7 +53,7 @@ index db7a73b4a6f924c8d0a7eec022cdefa3bbb3b92b..30f9e867c0dcb6e09c06817412f890de
                  && (self.pass.targets())
                      .filter(|t| t.texture.hazard_id() == hazard)
                      .count()
-@@ -7101,10 +7107,10 @@ impl RenderCommandEncoder {
+@@ -7386,10 +7392,10 @@ impl RenderCommandEncoder {
                      false => vk::AttachmentLoadOp::LOAD,
                  };
                  let moved = || (y.planes.iter()).filter(|a| a.home == shader);
@@ -66,7 +66,7 @@ index db7a73b4a6f924c8d0a7eec022cdefa3bbb3b92b..30f9e867c0dcb6e09c06817412f890de
                      .map(|a| layout_barrier(a.image, crate::pass::range(a), attachment, shader))
                      .collect();
                  let planes = y.planes.each_ref().map(|a| {
-@@ -7114,10 +7120,15 @@ impl RenderCommandEncoder {
+@@ -7399,10 +7405,15 @@ impl RenderCommandEncoder {
                          .load_op(load)
                          .store_op(vk::AttachmentStoreOp::STORE)
                  });
@@ -87,7 +87,7 @@ index db7a73b4a6f924c8d0a7eec022cdefa3bbb3b92b..30f9e867c0dcb6e09c06817412f890de
                      if !into.is_empty() {
                          device.cmd_pipeline_barrier2(
 diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
-index bb00a6d210e226e0d3aa99dc233ebb5f5cccccf4..095c5446f4c7069f7658437c73661fa4a177c366 100644
+index 89f20f90178b8c23331b2fbbdc884200687af252..3e6e3403ce8306c581bcbda02bbd8069610c724b 100644
 --- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
 @@ -44,6 +44,50 @@ pub(crate) mod on_device {
@@ -142,10 +142,10 @@ index bb00a6d210e226e0d3aa99dc233ebb5f5cccccf4..095c5446f4c7069f7658437c73661fa4
      /// colour attachment of `format`; `None` where `llvm-as` is missing.
      fn fetching(
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index aeadfc039f64fb64231cbcab271c2a1d48eab195..2d75ecf3a7d6469c8eb6a6c685bb31aa53c64940 100644
+index 03baf48ce893fccf38beeddbfeeee4f4a318757d..9e2f6a86a533bbb07edad9315e9202fb4fa13155 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -7420,9 +7420,8 @@ impl Texture {
+@@ -8193,9 +8193,8 @@ impl Texture {
      /// the first pass that renders the texture and kept for its life: an `RGBA16Float` texture of
      /// the runtime's of the texture's size, its 16-bit floats the pass's values as Metal's tile
      /// holds them (`metal::format::FormatEmulation::YCbCrRendered`), whose sampled view becomes
@@ -157,7 +157,7 @@ index aeadfc039f64fb64231cbcab271c2a1d48eab195..2d75ecf3a7d6469c8eb6a6c685bb31aa
      ///
      /// Err: [`Gap::YCbCrPlanes`] of [`YCbCrPlanesGap::RenderTarget`] for a texture without one
      /// ([`ycbcr_target`](Self::ycbcr_target) answers `None`), and where the image has no sampled
-@@ -7454,11 +7453,14 @@ impl Texture {
+@@ -8227,11 +8226,14 @@ impl Texture {
          let view = (image.sampled).ok_or_else(gap)?;
          let core = &self.inner.core;
          if let Some(at) = self.inner.index {
@@ -177,7 +177,7 @@ index aeadfc039f64fb64231cbcab271c2a1d48eab195..2d75ecf3a7d6469c8eb6a6c685bb31aa
          }
          core.counters.rise(Gauge::YCbCrFloatImages);
          core.counters
-@@ -7467,6 +7469,14 @@ impl Texture {
+@@ -8240,6 +8242,14 @@ impl Texture {
          Ok(texture)
      }
  
@@ -193,7 +193,7 @@ index aeadfc039f64fb64231cbcab271c2a1d48eab195..2d75ecf3a7d6469c8eb6a6c685bb31aa
      /// own, not those of a texture made at the index later.
      pub(crate) fn owns_index(&self) -> bool {
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index a34d43b371014760ccfd86a05dfb12aeb1e48cd5..c50ecafce9d3613efa35c589e1c35b9be393ef78 100644
+index 95c3acd9742f3577908a0aa5330a3716442fb676..d09ee7a0e2f235fcdd81f77b61d6b40937e22e23 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
 @@ -202,8 +202,9 @@ use crate::vk;

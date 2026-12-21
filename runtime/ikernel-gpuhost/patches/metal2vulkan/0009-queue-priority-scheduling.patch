@@ -17,16 +17,11 @@ wallpaper/thumbnail queues on the device's single VkQueue.
   higher-priority queue waits on an event signaled by a lower-priority
   queue, preventing priority inversion on shared IOSurface fences.
 ---
- crates/metal2vulkan-runtime/src/lib.rs    |   2 +-
- crates/metal2vulkan-runtime/src/queue.rs  |  32 ++++
- crates/metal2vulkan-runtime/src/submit.rs | 212 +++++++++++++++++----
- 3 files changed, 210 insertions(+), 36 deletions(-)
-
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
-index 6387ecb51d030486e121eab9125f45b3ce6fc4b0..971f62d090cab692d415c6992a27011d0b55ee60 100644
+index 10b00ebb35bffdf15a7dd03686549a03904fed8b..ab9703e189e25dc240feae58e035c7a49e0afeff 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
-@@ -175,7 +175,7 @@ pub use pass::{
+@@ -177,7 +177,7 @@ pub use pass::{
  pub use pipeline::{ComputePipelineState, DispatchVariant};
  pub use pixel_format_info::{PixelFormatInfo, TextureLevelInfo, TextureLevelQuery};
  pub use positions::SamplePosition;
@@ -100,19 +95,19 @@ index eb492a4d941a2572bdf3b2da4326a67f926feed8..509c60ea12adcb4d13fdfbeac623a206
              })
          });
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index a1eeb6552aa863e536e26f88b5560ee6152ab78e..24e820e9c06a62bd59236437093f8d32cce23fe7 100644
+index f3a3e80fb00e1ecc85fc87a5b7281f626c051cf4..43c44cb6e10d204638d207e41207d9f4bbae8bd1 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
 @@ -85,7 +85,7 @@ use crate::fill;
  use crate::handed::{self, Hand, Handed, HandedList, Owed};
- use crate::memory::{Block, BlockId, Due, Pass, QUIET_NANOS, Wake};
+ use crate::memory::{Block, BlockId, Due, Pass, Wake, QUIET_NANOS};
  use crate::over::{self, Leans, PrivateOvers};
 -use crate::queue::QueueInner;
 +use crate::queue::{QueueInner, QueuePriority};
  use crate::record::{self, Reach, Recorder};
- use crate::staging::{At, BAND_LEN, Oldest, REGION_LEN, REGIONS, Region, Stage};
+ use crate::staging::{At, Oldest, Region, Stage, BAND_LEN, REGIONS, REGION_LEN};
  use crate::texture::{Homing, Image, OverCopy, Restoring, TextureInner, TextureObject, Zeroing};
-@@ -166,6 +166,20 @@ pub(crate) fn room(in_flight: &VecDeque<(u64, u64)>, run: u64) -> bool {
+@@ -167,6 +167,20 @@ pub(crate) fn room(in_flight: &VecDeque<(u64, u64)>, run: u64) -> bool {
      in_flight.len() < 2 || (in_flight.len() < IN_FLIGHT && behind <= GROUP_RUN)
  }
  
@@ -133,7 +128,7 @@ index a1eeb6552aa863e536e26f88b5560ee6152ab78e..24e820e9c06a62bd59236437093f8d32
  /// The calls the uploads not yet submitted record at most: a call past them waits for them to
  /// complete.
  pub(crate) const UPLOAD_ENTRIES: usize = 4096;
-@@ -2474,19 +2488,77 @@ impl WorkState {
+@@ -2497,19 +2511,77 @@ impl WorkState {
          }
      }
  
@@ -218,7 +213,7 @@ index a1eeb6552aa863e536e26f88b5560ee6152ab78e..24e820e9c06a62bd59236437093f8d32
                  continue;
              }
              let entry = match waits {
-@@ -2501,7 +2573,14 @@ impl WorkState {
+@@ -2524,7 +2596,14 @@ impl WorkState {
              else {
                  continue;
              };
@@ -234,7 +229,7 @@ index a1eeb6552aa863e536e26f88b5560ee6152ab78e..24e820e9c06a62bd59236437093f8d32
                  continue;
              }
              let from = if waits { 0 } else { pending.next };
-@@ -2511,10 +2590,11 @@ impl WorkState {
+@@ -2534,10 +2613,11 @@ impl WorkState {
                  from + 1
              };
              if error.is_some() || pending.gpu.segments[from..to].iter().all(ready) {
@@ -248,7 +243,7 @@ index a1eeb6552aa863e536e26f88b5560ee6152ab78e..24e820e9c06a62bd59236437093f8d32
      }
  
      /// Whether the head of `fifo` waits in its list, not staged, for room: committed, with
-@@ -2537,15 +2617,25 @@ impl WorkState {
+@@ -2560,15 +2640,25 @@ impl WorkState {
          let segments = &pending.gpu.segments;
          let signals = (segments.iter()).any(|segment| !segment.signals.is_empty());
          let (segment, run) = (&segments[0], fifo.queue.expected_run());
@@ -277,7 +272,7 @@ index a1eeb6552aa863e536e26f88b5560ee6152ab78e..24e820e9c06a62bd59236437093f8d32
              }
          }
      }
-@@ -2656,6 +2746,20 @@ impl WorkState {
+@@ -2679,6 +2769,20 @@ impl WorkState {
              fifo.send_through = fifo.send_through.max(place);
              return Step::Goes(other);
          }
@@ -298,7 +293,7 @@ index a1eeb6552aa863e536e26f88b5560ee6152ab78e..24e820e9c06a62bd59236437093f8d32
          let fifo = &mut self.fifos[index];
          let Some(entry) = fifo.entries.front_mut() else {
              return Step::Idle;
-@@ -2898,7 +3002,7 @@ impl WorkState {
+@@ -2943,7 +3047,7 @@ impl WorkState {
          batch.apart = apart(batch.starts.len() as u64, fifo.queue.expected_run());
          // A group held that goes with room goes as a completion left it, whatever else would have
          // sent it now.
@@ -307,7 +302,7 @@ index a1eeb6552aa863e536e26f88b5560ee6152ab78e..24e820e9c06a62bd59236437093f8d32
          if batch.held {
              core.counters.held_start();
          }
-@@ -3042,29 +3146,44 @@ impl WorkState {
+@@ -3087,29 +3191,44 @@ impl WorkState {
          }
      }
  
@@ -371,7 +366,7 @@ index a1eeb6552aa863e536e26f88b5560ee6152ab78e..24e820e9c06a62bd59236437093f8d32
      }
  }
  
-@@ -3102,7 +3221,8 @@ impl Fifo {
+@@ -3147,7 +3266,8 @@ impl Fifo {
      /// waits for the round to end.
      fn goes(&self, stop: bool) -> bool {
          self.group.as_ref().is_some_and(|group| {
@@ -381,7 +376,7 @@ index a1eeb6552aa863e536e26f88b5560ee6152ab78e..24e820e9c06a62bd59236437093f8d32
          })
      }
  
-@@ -4458,3 +4578,25 @@ impl Upload {
+@@ -4531,3 +4651,25 @@ impl Upload {
          (read, recycle)
      }
  }

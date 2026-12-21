@@ -43,6 +43,13 @@ the gallery. The downloadable metadata stays in place.
 
 Owner: userland. Code: `userland/`. Date: 2026-11-11.
 
+The [December 21 iDroid guest sources](https://github.com/tiann/iDroid/tree/2ec513e1/guest)
+move encoder registration into the camera provider. OneiOS removes that constructor and
+its header when adapting the provider. The native VideoToolbox service already handles
+AVC and HEVC for Camera and screen capture. The separate Android panel's `camera.sock`
+and its `H264H7.videoencoder` plug-in have no peer here. The signed installer includes
+[the orientation retry](https://github.com/tiann/iDroid/commit/b40e40fc).
+
 **State: run on the real root and booted on the PC; nothing has run on the phone.** `oneios-tool build image` with
 the hook builds the image set of 24A446 from the real images, and the hosted kernel boots that set under
 qemu-aarch64 to launchd and about 120 processes. In that boot launchd applies the daemon policy (section 10 has
