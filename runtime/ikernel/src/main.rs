@@ -514,7 +514,6 @@ mod main_cpp {
             crate::features::init();
             shm::init();
             crate::home_cores::init();
-            iokit::init_panel_power();
             battery::init(); // before the first fork: every guest process reads the same report
             crate::baseband::init();
             crate::brightness::init();

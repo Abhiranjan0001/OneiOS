@@ -8,6 +8,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use crate::brightness;
 use crate::global::{cbuf, Global};
 use crate::shm;
 
@@ -23,23 +24,8 @@ pub static g_panel_ppi: AtomicU32 = AtomicU32::new(0);
 /// Degrees (0, 90, 180, 270) applied to touch-as-trackpad deltas.
 pub static g_touch_rotate: AtomicI32 = AtomicI32::new(0);
 
-static g_panel_on: Global<*const AtomicBool> = Global::new(core::ptr::null());
-
-/// Allocate the built-in display state once, before the first guest fork.
-pub fn init_panel_power() {
-    // As iBoot leaves the display. All IOMobileFramebuffer clients see the same panel.
-    let p = shm::alloc(core::mem::size_of::<AtomicBool>()) as *mut AtomicBool;
-    // SAFETY: a fresh arena block of the right size; start-up, one thread.
-    unsafe {
-        p.write(AtomicBool::new(true));
-        *g_panel_on.get() = p;
-    }
-}
-
 fn panel_is_on() -> bool {
-    // SAFETY: g_panel_on is initialized once in shared memory before the first guest fork.
-    let p = unsafe { *g_panel_on.get() };
-    p.is_null() || unsafe { &*p }.load(Ordering::Acquire)
+    brightness::display_power_mode() != brightness::DISPLAY_POWER_OFF
 }
 
 // Whether this process has met `key` before: for a diagnostic that says the same thing each
@@ -1482,6 +1468,15 @@ fn find_mut<'a>(dict: &'a mut Value, key: &[u8]) -> Option<&'a mut Value> {
 
 fn refresh_period_ns(hz: i32) -> u64 {
     1_000_000_000u64.checked_div(hz.max(0) as u64).unwrap_or(0)
+}
+
+// Sparse clock updates must not renew the GPU host's interactive Power HAL sessions.
+fn frame_hint_period_ns(mode: u8, hz: i32) -> u64 {
+    if mode == brightness::DISPLAY_POWER_ON {
+        refresh_period_ns(hz)
+    } else {
+        0
+    }
 }
 
 /// Favors an interactive display/input host thread under normal CFS (`SCHED_OTHER`, `nice -8`, `uclamp.min = 768`,
@@ -3413,7 +3408,7 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
     let mut result = SwapResult { gpu_attempted: by_host, ..Default::default() };
     if by_host {
         let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
-        let period_ns = refresh_period_ns(hz);
+        let period_ns = frame_hint_period_ns(brightness::display_power_mode(), hz);
         let start = frames_now_ns();
         let copied = Some(&mut result.copied);
         let render = swap.render.take().map(|e| (e.name, e.value, kSwapWaitMs));
@@ -4363,12 +4358,12 @@ fn vsync_next_beat(due: u64, woke: u64, period: u64) -> (u64, bool) {
     (next, late)
 }
 
-fn vsync_hz() -> u32 {
-    let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
-    if (1..=240).contains(&hz) {
-        hz as u32
-    } else {
-        60
+fn vsync_hz(mode: u8, active_hz: i32) -> u32 {
+    match mode {
+        brightness::DISPLAY_POWER_OFF => 0,
+        brightness::DISPLAY_POWER_AOD => 1,
+        _ if (1..=240).contains(&active_hz) => active_hz as u32,
+        _ => 60,
     }
 }
 
@@ -4408,39 +4403,48 @@ fn sleep_until_ns(deadline: u64) {
 extern "C" fn vsync_ticks(_: *mut c_void) -> *mut c_void {
     boost_interactive_thread(); // SCHED_OTHER, nice -8, uclamp.min 768: never realtime
     let mut next = 0u64; // the next beat, CLOCK_MONOTONIC ns; 0: start again from now
+    let mut last_mode = brightness::DISPLAY_POWER_OFF;
     let mut count = 0u64;
     let (mut since, mut ticks, mut late, mut dropped) = (0u64, 0u64, 0u64, 0u64);
     loop {
-        let clients = {
+        let (mode, mut clients) = {
             let mut hold = vsync_lock();
-            loop {
-                let ready = hold.clients.iter().any(|c| c.port != 0);
-                if ready && panel_is_on() {
-                    break;
-                }
+            while !hold.clients.iter().any(|c| c.port != 0) {
                 next = 0;
-                since = 0;
-                (ticks, late, dropped) = (0, 0, 0);
-                if ready {
-                    // The panel is off. A RequestPowerChange in this process wakes the thread at
-                    // once; one from another process cannot reach this condition, so look again
-                    // within a second.
-                    hold = vsync_changed()
-                        .wait_timeout(hold, std::time::Duration::from_secs(1))
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
-                } else {
-                    hold = vsync_changed().wait(hold).unwrap_or_else(|e| e.into_inner());
-                }
+                hold = vsync_changed().wait(hold).unwrap_or_else(|e| e.into_inner());
             }
-            hold.clients.clone()
+            let mode = brightness::display_power_mode();
+            // Re-read subscriptions after a long AOD wait. Active frames still take this lock just once.
+            let clients = if mode == brightness::DISPLAY_POWER_ON { hold.clients.clone() } else { Vec::new() };
+            (mode, clients)
         };
-        let hz = vsync_hz();
+        if mode != last_mode || next == 0 {
+            last_mode = mode;
+            next = 0;
+            since = 0;
+            (ticks, late, dropped) = (0, 0, 0);
+        }
+        let hz = vsync_hz(mode, hostlink::g_refresh_hz.load(Ordering::Relaxed));
+        if hz == 0 {
+            brightness::wait_for_power_change(mode, -1);
+            continue;
+        }
         let period = refresh_period_ns(hz as i32);
         if next == 0 {
             next = frames_now_ns() + period;
         }
-        sleep_until_ns(next);
+        if mode == brightness::DISPLAY_POWER_AOD {
+            let remaining = next.saturating_sub(frames_now_ns());
+            if remaining != 0 && brightness::wait_for_power_change(mode, remaining as i64) {
+                continue; // recheck the mode, retaining the absolute grid across interruptions
+            }
+            clients = vsync_lock().clients.clone();
+        } else {
+            sleep_until_ns(next);
+        }
+        if brightness::display_power_mode() != mode {
+            continue;
+        }
         let woke = frames_now_ns();
         count += 1;
         let args = vsync_args(count, commpage::absolute_time(), commpage::kFrequency / u64::from(hz));
@@ -4507,7 +4511,7 @@ fn vsync_register(conn: usize, port: u32, callback: u64, refcon: u64) {
             conn as c_uint,
             port as c_uint,
             if port == 0 { c", none yet".as_ptr() } else { c"".as_ptr() },
-            vsync_hz() as c_uint,
+            vsync_hz(brightness::display_power_mode(), hostlink::g_refresh_hz.load(Ordering::Relaxed)) as c_uint,
             hold.clients.len() as c_uint
         );
     }
@@ -4563,10 +4567,6 @@ fn iomfb_notification_request(scalars: &[u64], async_: bool, async_ref: &[u64; 8
     }
     let enable = scalars.get(1).is_none_or(|&e| e != 0);
     Some(if enable { (async_ref[1], async_ref[2]) } else { (0, 0) })
-}
-
-fn vsync_panel_changed() {
-    vsync_changed().notify_all();
 }
 
 /// RequestPowerChange takes exactly one scalar. Keep the legacy nonzero wake
@@ -7973,14 +7973,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         out.ret = kIOReturnBadArgument;
                         return true;
                     };
-                    let on = mode != crate::brightness::DISPLAY_POWER_OFF;
-                    // SAFETY: g_panel_on is allocated in shared memory by init_panel_power().
-                    unsafe { &**g_panel_on.get() }.store(on, Ordering::Release);
-                    crate::brightness::on_display_power_mode(mode);
-                    if !on {
+                    // An Off request during active AOT can resolve to a lit AOD hold.
+                    // Never queue a blank or discard its future clock frames in that case.
+                    brightness::on_display_power_mode(mode);
+                    if !panel_is_on() {
                         swaps_blank();
                     }
-                    vsync_panel_changed(); // the tick parks while the panel is off
                 } else if selector == 55 {
                     // IOMobileFramebufferSetMatrix(9, m): the matrix CoreBrightness ramps for Night Shift
                     // and True Tone, nine S31.32 values, row-major, on linear RGB. The host applies it.
@@ -7992,8 +7990,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     oscal[0] = 1;
                 } else if selector == 25 && scalar_out >= 1 {
                     // GetPowerState
-                    // SAFETY: g_panel_on is allocated in shared memory by init_panel_power().
-                    oscal[0] = u64::from(unsafe { &**g_panel_on.get() }.load(Ordering::Acquire));
+                    oscal[0] = u64::from(panel_is_on());
                 } else if selector == 4 && scalar_out >= 1 {
                     // SwapBegin -> swap id
                     crate::home_cores::end();
@@ -9545,9 +9542,9 @@ mod tests {
         assert_eq!((blank.signals[1].name, blank.signals[1].value), (22, 6));
     }
 
-    fn selector_72_body(scalars: &[u64]) -> Vec<u8> {
+    fn iomfb_method_body(selector: u32, scalars: &[u64], scalar_out: u32) -> Vec<u8> {
         let mut b = Vec::new();
-        b.extend_from_slice(&72u32.to_le_bytes());
+        b.extend_from_slice(&selector.to_le_bytes());
         b.extend_from_slice(&(scalars.len() as u32).to_le_bytes());
         for s in scalars {
             b.extend_from_slice(&s.to_le_bytes());
@@ -9556,7 +9553,7 @@ mod tests {
         b.extend_from_slice(&0u64.to_le_bytes()); // ool_in
         b.extend_from_slice(&0u64.to_le_bytes()); // ool_in_size
         b.extend_from_slice(&0u32.to_le_bytes()); // inband_out
-        b.extend_from_slice(&0u32.to_le_bytes()); // scalar_out
+        b.extend_from_slice(&scalar_out.to_le_bytes());
         b.extend_from_slice(&0u64.to_le_bytes()); // ool_addr
         b.extend_from_slice(&0u64.to_le_bytes()); // ool_out
         b
@@ -9564,6 +9561,93 @@ mod tests {
 
     fn vsync_client_of(conn: usize) -> Option<VsyncClient> {
         vsync_lock().clients.iter().find(|c| c.conn == conn).copied()
+    }
+
+    #[test]
+    fn iomfb_aod_keeps_the_clock_surface_and_only_blanks_on_real_off() {
+        use brightness::{DISPLAY_POWER_AOD, DISPLAY_POWER_OFF, DISPLAY_POWER_ON};
+        // The display connection, panel power and pending swap queue are process-wide.
+        const CHILD: &str = "IKERNEL_TEST_AOD_SWAPS";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && stderr.contains("checked AOD swaps"), "{stderr}");
+            return;
+        }
+        // Also exercise the initial, process-local fallback before shared memory is installed.
+        assert!(panel_is_on());
+        shm::init();
+        brightness::init();
+        brightness::set_socket(c"/nonexistent/oneios-aod-test.sock");
+        hostlink::init();
+        let mut expect_power = hostlink::test_power_receiver(120);
+        expect_power(true, 120);
+        REGISTRY_READY.store(true, Ordering::Release);
+        let idx = g_nodes().len() as c_int;
+        let mut disp = Node::default();
+        disp.name = b"disp0".to_vec();
+        disp.cls = b"IOMobileFramebufferShim".to_vec();
+        disp.chain = chain(&[b"IOMobileFramebufferShim", b"IOService"]);
+        building_nodes().push(disp);
+        let conn = conns().add(Connection::new(idx, 0));
+        let method = |selector, args: &[u64], scalar_out| {
+            let body = iomfb_method_body(selector, args, scalar_out);
+            let rq = Request {
+                id: 2865,
+                kobj_data: conn as u64,
+                data: body.as_ptr(),
+                data_size: body.len() as u32,
+                ..Default::default()
+            };
+            let mut out = ReplySpec::default();
+            assert!(serve(Kobj::kIoConnect, &rq, &mut out));
+            assert_eq!(out.ret, 0);
+            out.payload
+        };
+        let power = |mode| {
+            method(12, &[mode], 0);
+        };
+        let aot = |enabled| {
+            assert!(brightness::on_set_properties_dict(&[(b"AOTEnable".to_vec(), brightness::PropVal::Bool(enabled))]));
+        };
+        let check = |mode, lit: u64, hz, hint_ns| {
+            assert_eq!(brightness::display_power_mode(), mode);
+            assert_eq!(&method(25, &[], 1)[8..16], &lit.to_ne_bytes());
+            assert_eq!(vsync_hz(mode, 120), hz);
+            assert_eq!(frame_hint_period_ns(mode, 120), hint_ns);
+            let swaps = swaps_lock();
+            assert_eq!(swaps.g_swaps.len(), 1);
+            assert_eq!(swaps.g_swaps[0].blank, lit == 0);
+        };
+        {
+            let mut swaps = swaps_lock();
+            swaps.g_swaps_pid = getpid();
+            swaps.g_swaps.push_back(unfenced_frame());
+        }
+        check(DISPLAY_POWER_ON, 1, 120, 8_333_333);
+        aot(true);
+        expect_power(true, 1);
+        power(0);
+        power(0);
+        check(DISPLAY_POWER_AOD, 1, 1, 0);
+        power(1); // still in AOT until the service clears it
+        check(DISPLAY_POWER_AOD, 1, 1, 0);
+        aot(false);
+        check(DISPLAY_POWER_ON, 1, 120, 8_333_333);
+        expect_power(true, 120);
+        aot(true);
+        expect_power(true, 1);
+        power(0);
+        aot(false); // suspend alone must not flash a full-brightness frame
+        check(DISPLAY_POWER_AOD, 1, 1, 0);
+        power(0); // explicit Off after disarming AOT
+        check(DISPLAY_POWER_OFF, 0, 0, 0);
+        expect_power(false, 120);
+        eprintln!("checked AOD swaps");
     }
 
     #[test]
@@ -9579,7 +9663,7 @@ mod tests {
         let conn = conns().add(Connection::new(idx, 0));
         let display = conns().get(conn).unwrap();
         let call = |scalars: &[u64]| {
-            let b = selector_72_body(scalars);
+            let b = iomfb_method_body(72, scalars, 0);
             let rq = Request {
                 id: 2865,
                 kobj_data: conn as u64,

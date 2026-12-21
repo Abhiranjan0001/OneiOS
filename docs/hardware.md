@@ -6444,6 +6444,11 @@ test covers the S23 Ultra 1–612 range, a stricter output cap, wake and
 One UI restoration. The [brightness bridge](../runtime/bridges/brightness/README.md)
 uses the existing OLED detection and overrides.
 
+The [iKernel framebuffer](native-runtime.md#always-on-display-on-existing-v54-and-v68-registries)
+keeps the last surface during a lock while AOD is armed and accepts new clock
+frames. Guest VSync drops to 1 Hz and clock updates skip interactive Android
+performance hints. The host leaves the panel driver's own LTPO policy intact.
+
 Host-tested only, not booted. On a phone, check a readable clock past the
 lock fade and through the next minute, then tap and use the power key to
 wake. With AOD disabled in Settings, check that locking blanks the panel.

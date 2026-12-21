@@ -3645,9 +3645,14 @@ client to drain before reuse. The host and guest still support legacy
 synchronous SurfaceGone. Host tests cover mixed busy/free batches and
 claim rotation. Device timing has not been validated.
 
-A successful direct present also reports work to ADPF, including when the
+A successful active-screen direct present also reports work to ADPF, including when the
 device answers without a copy notice. Only an explicit copy notice contributes
-to the swap-to-picture statistics. Refused or blank presents supply no hint.
+to the swap-to-picture statistics. Refused, blank and AOD presents supply no hint.
+In the SM-S918U1 capture a sparse clock frame at 8333.499 selected an interactive
+thread roster at 8333.503. AOD now sends zero as the optional hint period,
+preserving timestamps, fences and scanout. The next active frame restores its
+ordinary budget. Host-tested only. Check that minute ticks no longer restart
+`the frame hint` sessions or KGSL boosts.
 
 ### Galaxy S23 Ultra notification shade (#469)
 

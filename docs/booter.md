@@ -2892,6 +2892,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   `onebridges::brightness` (backlight + touch IC power, restored on exit; a power-key press wakes the touch IC). Writes
   to the link time out after 100 ms and end it. The [native boost policy](port-handoff/boot38-pacing.md)
   uses the IDPW and brightness states to distinguish active input from contacts during AOD.
+  The [native AOD path](native-runtime.md#always-on-display-on-existing-v54-and-v68-registries)
+  uses a single shared power mode for `IDPW`, frame acceptance and VSync. Its lit
+  1 Hz message is the guest cadence. The panel driver controls physical refresh.
 - Touch and side keys (`touch.rs`): /dev/input/event* read by one thread in one poll, nothing grabbed (the side keys
   still reach One UI's switch readers). The touchscreen's report buffer is allocated once when it opens.
   Multitouch protocol B: per SYN_REPORT one `IDTM` (the kernel's CLOCK_MONOTONIC
