@@ -1960,7 +1960,7 @@ $S/runtime/bin/oneios-tool image sapd-place --stage $S --out DIR --kit KITDIR  #
   `corefp-kit`, `conf`, `boot`) and then `@@PATCHES done: N items, A applied, M missing, U unknown`, which is what
   proves it ran; `@@PATCHES error: WHY` (exit 1) for an unreadable stage, exit 3 for a wrong command line. The `conf`
   item names the file each kill-switch came from, with xnuhost's precedence (the last file's line wins, `boot-args`
-  beats `boot-args-add`).
+  beats `boot-args-add`). A disabled SAPD sidecar or overlay also marks `conf` missing.
 - **`image addon-merge --stage STAGE --out DIR [--replace]`**: the staged runtime's boot add-on (`runtime/kernel/<build>/gpuaddon`,
   else `runtime/kernel/gpuaddon`) reaches an image set that already has its own `kernel.kc.gpuaddon`. A member the
   sidecar lacks is added, the sidecar's own members are kept in their order, and a member both hold differently is
@@ -2656,6 +2656,10 @@ When `oneios-tool build image --patch-sapd` is used, the sapd service and payloa
 and overlay. The builder uses a read-only OS mount and leaves its launchd cache unchanged.
 
 ## 10. Rust tools (`oneios-tool`)
+
+`oneios-tool image patches --stage DIR` retains the 16-row format. Its `conf` row
+includes `sheng-gpu-addon=0` and service sources staged with `--disable-sapd`.
+See [native service checks](sapd.md) for the expected rows before and after a kit is staged.
 
 Native `phone ikernel prepare-v54` and `sync-v54` select the microphone profile
 from the installed or incoming audio driver. See [phone setup](#6-on-the-phone).

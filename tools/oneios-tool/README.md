@@ -1080,7 +1080,8 @@ oneios-tool image patches [--stage DIR]   # the app's status screen: whether the
                                             #  owner trust, the three config files xnuhost reads (image/xnuhost.conf,
                                             #  image/overlay/userland/xnuhost.conf, config/xnuhost.conf, in that order;
                                             #  the `conf` item names the file a kill-switch came from) and the newest
-                                            #  session log
+                                            #  session log. The same row also flags sheng-gpu-addon=0 and an image
+                                            #  sidecar or overlay prepared with --disable-sapd.
 oneios-tool image addon-merge --stage STAGE --out DIR [--replace]   # the app, on the phone: the staged runtime's boot add-on
                                             #  (runtime/kernel/<build>/gpuaddon, else runtime/kernel/gpuaddon) reaches an
                                             #  image set that already has its own kernel.kc.gpuaddon: every member the

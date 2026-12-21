@@ -24,11 +24,12 @@
 //! - `sapd-assets`: the four Apple asset files under the add-on's sapd-home path (`oneios_sapd::ASSET_NAMES`).
 //! - `corefp-kit`: `image/manifest.json` lists entries under `overlay/userland/corefp/` and those files are there.
 //! - `conf`: no kill-switch (`oneios-fairplay=0`, `oneios-service-addon=0`, `oneios-sapd-inject=0`,
-//!   `oneios-appleid-compat=0`) in the session config, read as xnuhost reads it: every `xnuhost.conf` xnuhost reads
-//!   for a staged set, in its own order (`image/xnuhost.conf`, the legacy `image/overlay/userland/xnuhost.conf`,
+//!   `oneios-appleid-compat=0`, `sheng-gpu-addon=0`) in the session config. Read every `xnuhost.conf` in
+//!   xnuhost's order (`image/xnuhost.conf`, the legacy `image/overlay/userland/xnuhost.conf`,
 //!   then `config/xnuhost.conf`, each key a later file gives replacing the earlier file's; config.rs
 //!   `finish_with`), a boot-arg switch being a word of `boot-args=` or `boot-args-add=`, never a key of its own
-//!   (oneios-conf conf.rs). The file a kill-switch comes from is named.
+//!   (oneios-conf conf.rs). The file a kill-switch comes from is named. An image sidecar or overlay staged with
+//!   `--disable-sapd` also sets this row to `missing` so an update respects the owner's choice.
 //! - `boot`: the newest session log under `STAGE/session/` holds `oneios-fairplay:`, `oneios-service-addon:` or
 //!   `OneiOS sapd-inject:`.
 //!
@@ -97,8 +98,8 @@ const STORE: &str = "addons/libhakios-store.dylib";
 const STORE_IN_SEED: &str = "oneios/sapd/lib/libhakios-store.dylib";
 
 /// The kill-switches of the session config (a boot-arg word set to 0).
-const KILL_SWITCHES: [&str; 4] =
-    ["oneios-fairplay", "oneios-service-addon", "oneios-sapd-inject", "oneios-appleid-compat"];
+const KILL_SWITCHES: [&str; 5] =
+    ["oneios-fairplay", "oneios-service-addon", "oneios-sapd-inject", "oneios-appleid-compat", "sheng-gpu-addon"];
 
 /// The boot's evidence lines in a session log: the name the detail uses and the text looked for.
 const BOOT_LINES: [(&str, &str); 5] = [
@@ -532,24 +533,39 @@ fn boot_arg_value<'a>(text: &'a str, name: &str, last: bool) -> Option<&'a str> 
     let mut words = text
         .split_whitespace()
         .filter(|w| w.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('=')));
-    let word = if last { words.next_back() } else { words.next() }?;
+    let word = if last {
+        // A bare name prevents add_boot_args from appending another word. boot_arg_is_zero still uses the
+        // last explicit assignment already present, even if a bare name follows it.
+        let w = words.next_back()?;
+        if w == name {
+            words.rfind(|&word| word != name).unwrap_or(w)
+        } else {
+            w
+        }
+    } else {
+        words.next()?
+    };
     Some(word.split_once('=').map(|(_, value)| value).unwrap_or(""))
 }
 
-/// The session config's item.
-fn conf_item(stage: &Path) -> Item {
+/// The existing conf row also tells the app whether an automatic repair would override the staged service policy.
+fn conf_item(stage: &Path, disabled_sapd: Option<&str>) -> Item {
     let files = CONF_FILES.iter().filter(|name| stage.join(name).is_file()).count();
-    match kill_switches(stage) {
-        Err(why) => Item::new("conf", State::Unknown, why),
-        Ok(off) if off.is_empty() => Item::new(
+    let mut off = match kill_switches(stage) {
+        Err(why) => return Item::new("conf", State::Unknown, why),
+        Ok(off) => off.into_iter().map(|(n, f)| format!("{n}=0 in {f}")).collect::<Vec<_>>(),
+    };
+    if let Some(path) = disabled_sapd {
+        off.push(format!("SAPD disabled in {path} (no oneios/enabled/sapd)"));
+    }
+    if off.is_empty() {
+        Item::new(
             "conf",
             State::Applied,
             format!("no kill-switch in {files} xnuhost.conf file(s) (boot-args, boot-args-add)"),
-        ),
-        Ok(off) => {
-            let names = off.iter().map(|(n, f)| format!("{n}=0 in {f}")).collect::<Vec<_>>().join(", ");
-            Item::new("conf", State::Missing, format!("kill-switch: {names}"))
-        }
+        )
+    } else {
+        Item::new("conf", State::Missing, format!("kill-switch: {}", off.join(", ")))
     }
 }
 
@@ -609,6 +625,18 @@ fn addon_has_sapd(play: &InPlay) -> bool {
         matches!(name.as_str(), "oneios/services.d/sapd.conf" | "oneios/enabled/sapd")
             || name.starts_with("oneios/sapd/")
     })
+}
+
+/// --disable-sapd leaves the configuration but omits the enable marker. As at native startup the image
+/// sidecar takes precedence, while a GPU-only sidecar carries no service policy.
+fn disabled_sapd_source(stage: &Path, play: &InPlay) -> Option<&'static str> {
+    if play.addon().is_some_and(|addon| addon.image) && addon_has_sapd(play) {
+        return (play.member("oneios/services.d/sapd.conf").is_some() && play.member("oneios/enabled/sapd").is_none())
+            .then_some("image/kernel.kc.gpuaddon");
+    }
+    let overlay = stage.join("image/overlay/userland/sapd");
+    (overlay.join("oneios/services.d/sapd.conf").is_file() && !overlay.join("oneios/enabled/sapd").is_file())
+        .then_some("image/overlay/userland/sapd")
 }
 
 /// Native iKernel SAPD sources outside `kernel.kc.gpuaddon`: `image/overlay/userland/sapd` (when enabled) or the
@@ -780,7 +808,8 @@ pub fn scan(stage: &Path) -> Result<Vec<Item>, String> {
         items.push(shim_item(id, path, &play, trust.as_ref()));
     }
     let service = service_files();
-    if let Some(native) = native_sapd_source(stage, &play) {
+    let disabled_sapd = disabled_sapd_source(stage, &play);
+    if let Some(native) = native_sapd_source(stage, &play).filter(|_| disabled_sapd.is_none()) {
         items.extend(native_sapd_items(&native));
     } else {
         items.push(match &play {
@@ -848,7 +877,7 @@ pub fn scan(stage: &Path) -> Result<Vec<Item>, String> {
     }
 
     items.push(corefp_item(stage, manifest.as_ref()));
-    items.push(conf_item(stage));
+    items.push(conf_item(stage, disabled_sapd));
     items.push(boot_item(stage));
     debug_assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), IDS);
     Ok(items)
