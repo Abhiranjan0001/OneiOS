@@ -40,6 +40,8 @@
 //! realtime is put back and the sessions end, and the sessions close when the return to One UI starts (SIGHUP) and at
 //! SIGTERM.
 
+mod guest;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,7 +58,6 @@ const K_IDLE_GAP_NS: i64 = 250_000_000;
 const K_NOTE_NS: i64 = 10 * K_SECOND_NS;
 const K_TIMES: usize = 2048;
 /// The most ids a session is ever handed (see the header): a vendor field of 128 bytes.
-mod guest;
 const K_MAX_SESSION_THREADS: usize = 31;
 const _: () = assert!(K_MAX_SESSION_THREADS <= onehal::power::MAX_THREADS);
 /// The most of iOS's threads kept as named: more than a session takes, so that one left out is there to take later.
@@ -552,7 +553,7 @@ impl Sessions {
 
     /// A frame the window drew at `now`, `actual_ns` after the compositor's swap, against a refresh of `period_ns`.
     /// Nothing for a time of none, or one of a second or more (a guest that stood still, not a frame).
-    fn report(&mut self, reporter: i32, now: i64, actual_ns: i64, period_ns: i64) {
+    fn report(&mut self, reporter: i32, now: i64, actual_ns: i64, period_ns: i64, copied: bool) {
         if self.off || actual_ns <= 0 || period_ns <= 0 || actual_ns >= K_SECOND_NS {
             return;
         }
@@ -574,6 +575,9 @@ impl Sessions {
         }
         if !self.off && (self.session.is_some() || self.guest_session.is_some()) {
             self.send(now, actual_ns, period_ns);
+            if copied {
+                self.note(now, actual_ns);
+            }
         }
         if !self.off && due && !first {
             self.update_threads(now, reporter);
@@ -623,7 +627,6 @@ impl Sessions {
             }
             self.service.report(s, now, if resume { reported } else { reported.max(cpu) });
         }
-        self.note(now, actual_ns);
     }
 
     // ---- this process's threads ----
@@ -1047,6 +1050,7 @@ impl Sessions {
 // ---- the thread that keeps them ---------------------------------------------------------------------------------
 
 struct Frame {
+    copied: bool,
     reporter: i32,
     at_ns: i64,
     actual_ns: i64,
@@ -1087,12 +1091,12 @@ impl FrameHint {
         FrameHint { say, shared: Arc::default(), open: Mutex::new(Some(open)), worker: OnceLock::new() }
     }
 
-    /// The calling thread saw the window draw a frame, `actual_ns` after the compositor's swap, against a refresh of
-    /// `period_ns`.
-    pub fn report(&self, actual_ns: i64, period_ns: i64) {
+    /// The calling thread saw the present succeed, `actual_ns` after the compositor's swap, against a refresh of
+    /// `period_ns`. Only an explicit copy provides a swap-to-picture sample.
+    pub fn report(&self, actual_ns: i64, period_ns: i64, copied: bool) {
         // SAFETY: gettid has no precondition.
         let reporter = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
-        self.send(Frame { reporter, at_ns: crate::host::monotonic_ns() as i64, actual_ns, period_ns });
+        self.send(Frame { copied, reporter, at_ns: crate::host::monotonic_ns() as i64, actual_ns, period_ns });
     }
 
     fn send(&self, frame: Frame) {
@@ -1172,7 +1176,7 @@ fn work(say: fn(&str), shared: &Shared, frames: &Receiver<Option<Frame>>, open: 
         for (tid, compositor) in std::mem::take(&mut *shared.guests.lock().unwrap_or_else(PoisonError::into_inner)) {
             sessions.add_guest(tid, compositor);
         }
-        sessions.report(f.reporter, f.at_ns, f.actual_ns, f.period_ns);
+        sessions.report(f.reporter, f.at_ns, f.actual_ns, f.period_ns, f.copied);
         if sessions.off {
             return;
         }
@@ -1357,7 +1361,7 @@ mod tests {
         /// A frame `after_ns` after the last one.
         fn frame(&mut self, after_ns: i64, actual_ns: i64) {
             self.now += after_ns;
-            self.hint.report(self.reporter, self.now, actual_ns, REFRESH);
+            self.hint.report(self.reporter, self.now, actual_ns, REFRESH, true);
         }
         /// A frame with a scan.
         fn scan(&mut self) {
@@ -1372,6 +1376,16 @@ mod tests {
             tids.sort_unstable();
             tids
         }
+    }
+
+    #[test]
+    fn a_direct_present_informs_the_hal_without_claiming_a_copy_time() {
+        let mut r = Rig::hosts(1..=3, 1);
+        r.hint.report(r.reporter, r.now, 4_000_000, REFRESH, false);
+        assert_eq!(r.w().reports, [4_000_000]);
+        assert!(r.hint.times.is_empty());
+        r.frame(REFRESH, 3_000_000);
+        assert_eq!(r.hint.times, [3_000_000]);
     }
 
     #[test]
@@ -1881,14 +1895,14 @@ mod tests {
         let slow = Slow { gate: Arc::clone(&gate), called };
         let hint = FrameHint::with(say_shared, Box::new(move || Ok(Box::new(slow))));
         let held = gate.lock().unwrap();
-        hint.report(5_000_000, REFRESH);
+        hint.report(5_000_000, REFRESH, true);
         calls.recv().unwrap();
         // The service hangs: more frames than the queue holds still return.
-        (0..4 * K_QUEUE).for_each(|_| hint.report(5_000_000, REFRESH));
+        (0..4 * K_QUEUE).for_each(|_| hint.report(5_000_000, REFRESH, true));
         drop(held);
         hint.close();
         assert_eq!(*EVENTS.lock().unwrap(), ["create", "close"]);
-        hint.report(5_000_000, REFRESH);
+        hint.report(5_000_000, REFRESH, true);
         hint.close();
         assert_eq!(EVENTS.lock().unwrap().len(), 2, "closed for good");
 
@@ -1896,7 +1910,7 @@ mod tests {
         let none = FrameHint::with(say_shared, Box::new(|| Err("nobody".into())));
         none.close();
         let none = FrameHint::with(say_shared, Box::new(|| Err("nobody".into())));
-        (0..3).for_each(|_| none.report(5_000_000, REFRESH));
+        (0..3).for_each(|_| none.report(5_000_000, REFRESH, true));
         none.close();
         let said = SAID.lock().unwrap();
         assert_eq!(said.iter().filter(|l| l.contains("none: nobody")).count(), 1);

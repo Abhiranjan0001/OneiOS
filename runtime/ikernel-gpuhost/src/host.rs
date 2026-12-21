@@ -4134,13 +4134,12 @@ impl Host {
         drop(p);
         match reply {
             Some(PresentReply::Rejected) => K_IO_RETURN_UNSUPPORTED,
-            Some(PresentReply::Shown) => K_IO_RETURN_SUCCESS,
-            Some(PresentReply::Copied) => {
-                *copied = 1;
-                if since_ns != 0 && period_ns != 0 && self.config.frame_hint {
+            Some(answer @ (PresentReply::Shown | PresentReply::Copied)) => {
+                *copied = u64::from(answer == PresentReply::Copied);
+                if surface != 0 && since_ns != 0 && period_ns != 0 && self.config.frame_hint {
                     let now = monotonic_ns();
                     if now > since_ns {
-                        self.frame_hint.report((now - since_ns) as i64, period_ns as i64);
+                        self.frame_hint.report((now - since_ns) as i64, period_ns as i64, *copied != 0);
                     }
                 }
                 K_IO_RETURN_SUCCESS
