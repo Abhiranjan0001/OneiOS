@@ -21,6 +21,7 @@ use crate::threads;
 use crate::trap::{bsd_name, copy_in, copy_out, Ctx, Sys};
 
 pub(crate) mod attribution;
+pub(crate) mod casefold;
 pub(crate) mod revision;
 pub(crate) mod storage;
 
@@ -73,7 +74,7 @@ const MAC_MOUNTS: [Mount; 5] = [
 
 fn active_mounts() -> &'static [Mount] {
     if d::g_macos_ssv.load(Relaxed) {
-        &MAC_MOUNTS
+        casefold::mounts()
     } else if storage::has_update_volume() {
         &PHONE_MOUNTS
     } else if storage::capacity().is_some() {
@@ -447,6 +448,8 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             let e = at(d::AT_FDCWD_, a[0], false, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
+            } else if casefold::held(cbuf(&hp)) {
+                Sys::fail(d::EBUSY_)
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
@@ -459,6 +462,8 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             let e = at(if isat { a[0] as c_int } else { d::AT_FDCWD_ }, a[usize::from(isat)], false, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
+            } else if casefold::held(cbuf(&hp)) {
+                Sys::fail(d::EBUSY_)
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
@@ -486,6 +491,10 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             let e = if e != 0 { e } else { at(fd2, a[if isat { 3 } else { 1 }], false, &mut hp2, None) };
             if e != 0 {
                 Sys::fail(e)
+            } else if casefold::held(cbuf(&hp)) || casefold::held(cbuf(&hp2)) {
+                Sys::fail(d::EBUSY_)
+            } else if casefold::crosses(cbuf(&hp), cbuf(&hp2)) {
+                Sys::fail(d::EXDEV_)
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) || d::is_macos_sealed_host_path(cbuf(&hp2)) {
                 Sys::fail(d::EROFS_)
             } else {
@@ -540,7 +549,7 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 Sys::fail(e)
             } else if d::is_macos_sealed_host_path(cbuf(&hp2)) {
                 Sys::fail(d::EROFS_)
-            } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
+            } else if d::is_macos_sealed_host_path(cbuf(&hp)) || casefold::crosses(cbuf(&hp), cbuf(&hp2)) {
                 Sys::fail(d::EXDEV_)
             } else if libc::link(hp.as_ptr().cast(), hp2.as_ptr().cast()) == 0 {
                 Sys::ok(0)
@@ -816,6 +825,25 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 Sys::fail(d::EROFS_)
             } else {
                 host(libc::mkfifo(hp.as_ptr().cast(), mode as libc::mode_t))
+            }
+        }
+        B_pathconf | B_fpathconf if a[1] == 11 && d::g_macos_ssv.load(Relaxed) => {
+            let mut st = zeroed::<libc::stat>();
+            let fd = if n == B_fpathconf { a[0] as c_int } else { -1 };
+            let result = if n == B_fpathconf {
+                libc::fstat(fd, &mut st)
+            } else {
+                let e = at(d::AT_FDCWD_, a[0], true, &mut hp, None);
+                if e != 0 {
+                    *out = Sys::fail(e);
+                    return true;
+                }
+                libc::stat(hp.as_ptr().cast(), &mut st)
+            };
+            if result != 0 {
+                Sys::fail(d::err(errno()))
+            } else {
+                Sys::ok(u64::from(!casefold::folds_names(cbuf(&hp), fd, st.st_mode)))
             }
         }
         B_pathconf | B_fpathconf => {
@@ -1654,6 +1682,8 @@ unsafe fn do_getattrlist(
                 0x1000 => o.reference(mnt.on.to_bytes_with_nul()),
                 0x2000 => o.reference(if macos && mnt.fsid == ROOT.fsid {
                     b"Macintosh HD\0"
+                } else if macos && mnt.fsid == casefold::FSID {
+                    mnt.on.to_bytes_with_nul().rsplit(|&b| b == b'/').next().unwrap()
                 } else if mnt.fsid == UPDATE.fsid {
                     b"Update\0"
                 } else if mnt.fsid == HARDWARE.fsid {
@@ -1674,7 +1704,7 @@ unsafe fn do_getattrlist(
                         | 0x4
                         | 0x40
                         | 0x80
-                        | 0x100
+                        | if casefold::folds_names(host_path, fd, st.st_mode) { 0 } else { 0x100 }
                         | 0x200
                         | 0x400
                         | 0x800

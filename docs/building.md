@@ -556,6 +556,12 @@ prlimit --nofile=1024:1024 -- cargo test --locked --manifest-path runtime/ikerne
 
 ### Native runtime (`build ikernel` and `phone ikernel`)
 
+For a standalone Mac guest, `ikernel --root DIR --casefold-volume /Users/darwin/Fold /guest/program`
+can publish a separate mount identity for an existing Linux casefold directory.
+All parents must be ordinary, case-sensitive directories. This option never changes
+host flags. The default path and attribute queries already report per-directory
+case sensitivity. See [Mac casefold volumes](../runtime/ikernel/PORTING.md#mac-casefold-volumes).
+
 `oneios-tool build ikernel [TARGET...]` builds the native iOS runtime artifacts into one output folder (default
 `out/ikernel`, override `--out DIR`), sharing caches under `out/ikernel-cache` and using all available CPUs by default
 (`oneios-tool --jobs N build ikernel` or `JOBS=N` limits them).

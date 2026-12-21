@@ -212,6 +212,19 @@ keeps its actual subsecond values. Data files still expose nanoseconds.
 An isolated host test checks both volumes, both vnode reply shapes and
 a real clone into Data. Android linked, not booted.
 
+## Mac casefold volumes
+
+[iDroid #3633](https://github.com/tiann/iDroid/commit/e9e8c479)
+uses FS_IOC_GETFLAGS on a directory, or the parent of a regular file, for
+_PC_CASE_SENSITIVE and VOL_CAP_FMT_CASE_SENSITIVE. Unknown or unsupported
+filesystems remain case-sensitive. The optional `--casefold-volume PATH`
+records a distinct fsid for one existing casefold directory under
+`/Users/darwin/`. The initial walk rejects links, ambiguous components and
+folding or unknown parents. Renaming a mount or its ancestors is busy, and
+cross-volume moves and links return EXDEV. No host flags change. Tests check
+real path and fd APIs and a real directory walk with the flagged inode
+injected. Android linked. No casefold-enabled host volume or Mac boot tested.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

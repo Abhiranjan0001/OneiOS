@@ -833,6 +833,39 @@ mod tests {
 
     /// iDroid #3515 to #3524: the checks XNU makes before it looks at a name or a buffer.
     #[test]
+    fn mac_directory_case_matches_pathconf_descriptor_and_volume_capabilities() {
+        use crate::gen::*;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let root = test_root();
+        darwin::g_macos_ssv.store(true, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::fs::File::open(root.join("private/var")).unwrap();
+        let mut flags = 0u32;
+        // SAFETY: FS_IOC_GETFLAGS writes an int. Unsupported filesystems are sensitive.
+        let ok = unsafe { libc::ioctl(dir.as_raw_fd(), 0x80086601u32 as _, &mut flags) } == 0;
+        let sensitive = u64::from(!ok || flags & 0x40000000 == 0);
+        let attrs = in_guest(&[5u32, 2, 0x80020000, 0, 0, 0]);
+        for name in [c"/private/var", c"/private/var/file"] {
+            let path = name.as_ptr() as u64;
+            let fd = syscall(B_open, &[path, 0, 0]);
+            assert_eq!(fd.err, 0);
+            assert_eq!(syscall(B_pathconf, &[path, 11]), Sys::ok(sensitive));
+            assert_eq!(syscall(B_fpathconf, &[fd.v0, 11]), Sys::ok(sensitive));
+            for (call, target) in [(B_getattrlist, path), (B_fgetattrlist, fd.v0)] {
+                let mut caps = [0u32; 10];
+                assert_eq!(syscall(call, &[target, attrs, caps.as_mut_ptr() as u64, 40, 0x21]), Sys::ok(0));
+                assert_eq!(caps[2] & 0x300, 0x200 | ((sensitive as u32) << 8));
+            }
+            assert_eq!(syscall(B_close, &[fd.v0]), Sys::ok(0));
+        }
+        assert_eq!(syscall(B_fpathconf, &[999999, 11]), Sys::fail(darwin::EBADF_));
+        assert_eq!(syscall(B_pathconf, &[0, 11]), Sys::fail(darwin::EFAULT_));
+    }
+
+    #[test]
     fn sealed_system_times_match_across_guest_queries_and_clones() {
         use crate::gen::*;
         use std::os::unix::fs::MetadataExt;
