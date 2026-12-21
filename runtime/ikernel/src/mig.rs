@@ -1497,6 +1497,9 @@ fn next_region(want: u64, start: u64, end: u64) -> Option<(u64, u64, u64, c_int,
     if want >= end {
         return None;
     }
+    if let Some((lo, hi)) = crate::regions::find(want.max(start), 1, true) {
+        return Some((lo.max(start), hi.min(end), 0, libc::PROT_READ | libc::PROT_WRITE, false));
+    }
     let region = memobj::guest_region(c"/proc/self/maps", want.max(start), |r| r.prot != libc::PROT_NONE)??;
     (region.lo < end).then_some((region.lo.max(start), region.hi, region.offset, region.prot, region.shared))
 }

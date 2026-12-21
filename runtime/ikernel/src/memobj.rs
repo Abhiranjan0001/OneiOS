@@ -315,8 +315,11 @@ thread_local! {
     static tls_restored: [Cell<u64>; kRestored] = const { [const { Cell::new(0) }; kRestored] };
 }
 
-struct LocalGuard;
+pub(crate) struct LocalGuard;
 impl LocalGuard {
+    pub(crate) fn overlaps(&self, lo: u64, hi: u64) -> bool {
+        self.maps().iter().any(|m| m.lo < hi && lo < m.hi)
+    }
     fn invalidate_restored(&mut self, lo: u64, hi: u64) {
         if !g_has_restored.load(Ordering::Relaxed) {
             return;
@@ -361,7 +364,7 @@ impl LocalGuard {
         false
     }
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         while g_local_lock.swap(true, Ordering::Acquire) {}
         LocalGuard
     }
@@ -437,6 +440,7 @@ impl LocalGuard {
     // allocate a slot for the surviving right tail, unprotects that tail so no writable page
     // is ever left write-protected without a LocalMap entry.
     fn remove_overlap_locked(&mut self, lo: u64, hi: u64) {
+        crate::regions::forget(self, lo, hi);
         self.invalidate_restored(lo, hi);
         if hi <= lo || self.used() == 0 {
             return;
@@ -2294,6 +2298,7 @@ pub fn prepare_write(addr: u64, len: u64) -> bool {
 
 /// Keeps the per-process VMA cache in sync with unmaps, overwrites, mprotect, fork, and exec.
 pub fn on_unmap(addr: u64, len: u64) {
+    crate::regions::forget(&mut LocalGuard::new(), addr, addr.saturating_add(len));
     if len == 0 {
         return;
     }
@@ -2386,6 +2391,7 @@ pub fn on_unmap(addr: u64, len: u64) {
 }
 
 pub fn on_protect(addr: u64, len: u64, new_prot: c_int) {
+    crate::regions::forget(&mut LocalGuard::new(), addr, addr.saturating_add(len));
     if len == 0 {
         return;
     }
@@ -2466,6 +2472,7 @@ pub fn reset_local() {
     // another parent thread held them at the moment of fork(), matching vm::reset().
     COPY_BUSY.store(false, Ordering::Relaxed);
     g_local_lock.store(false, Ordering::Relaxed);
+    crate::regions::forget(&mut LocalGuard::new(), 0, u64::MAX);
     // SAFETY: single-threaded at exec (and tests).
     unsafe {
         (*g_local.get()).fill(LocalMap::default());
@@ -2480,6 +2487,7 @@ pub fn reset_local() {
 pub fn reset_lock_after_fork() {
     COPY_BUSY.store(false, Ordering::Relaxed);
     g_local_lock.store(false, Ordering::Relaxed);
+    crate::regions::forget(&mut LocalGuard::new(), 0, u64::MAX);
     g_completed_lock.store(false, Ordering::Relaxed);
     clear_completed();
 }
@@ -2753,7 +2761,15 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
             if purgeable.is_none() {
                 prepare_write(addr, len);
             }
-            let source = share_source(addr, len);
+            let source = if purgeable.is_none() && crate::regions::find(addr, len, false).is_some() {
+                ShareSource {
+                    entry: None,
+                    covered: true,
+                    slices: vec![ShareSlice { lo: addr, hi: addr + len, prot: PROT_READ | PROT_WRITE }],
+                }
+            } else {
+                share_source(addr, len)
+            };
             if let Some((id, at)) = source.entry {
                 if let Some(port) = port_for_range(id as u64, at, len, Some(false), prot) {
                     *size = len;

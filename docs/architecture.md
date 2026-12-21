@@ -211,3 +211,10 @@ executables ([booter.md](booter.md) 2.10, [native-runtime.md](native-runtime.md)
   software reads of legacy entries. The guest has no Secure Enclave, passcode or lock semantics.
 - Not Apple's kernel binary: XNU is built from Apple's open source; only Apple's kexts and userland are Apple's,
   taken from the owner's own IPSW download and never redistributed.
+
+For private read-write anonymous memory iKernel caches up to 64 recent ranges per process.
+The BSD mmap path supplies mach_vm_region and the Mach allocation path supplies VM_SHARE.
+Mapping replacement, protection changes, fork and exec discard notes. Overlapping memory entries
+and cache misses use the normal host map walk. This targets allocation overhead in rendering workloads
+([iDroid #3738](https://github.com/tiann/iDroid/pull/3738), [#3773](https://github.com/tiann/iDroid/pull/3773)).
+Host-tested only.
