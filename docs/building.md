@@ -2149,7 +2149,8 @@ reads it, [a56-gpu.md](a56-gpu.md) 2), `displayctl test`,
 Each tool's README has its exact commands and what a pass looks like. **None of this has run on the phone yet.**
 
 **Which phone xnuhost thinks it is on:** `oneios-tool phone status` prints `host: NAME (...), matched by
-ro.product.model=...; defaults: ...` (or `host: unknown phone (...)`), and `bridgectl host` on the phone the same with the
+ro.product.model=...; defaults: ...`, `host: automatic (untested), engine=ikernel metal=required` for an
+unlisted model and codename, or `host: unknown phone (...)` for incomplete facts. `bridgectl host` shows the
 whole table; xnuhost's log has the line at its start. On another phone the defaults of its row in
 `runtime/bridges/hw/host_device.rs` apply ([hardware.md](hardware.md) 7h); `--host-device none` (or
 `ONEIOS_HOST_DEVICE=none` for the ctl tools) runs today's defaults, `--host-device NAME` forces a row.

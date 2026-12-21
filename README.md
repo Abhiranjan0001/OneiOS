@@ -82,6 +82,14 @@ See the [upgrade results](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-
 
 ## Devices
 
+**Trying an unlisted phone (unreleased)**
+
+OneOS can offer an untested automatic profile on an ARM64 phone with a known model and codename.
+It requires a matching runtime, root, DRM takeover and **iKernel with hardware Metal**.
+If the GPU cannot initialize, startup stops. Check the warnings and the return key combination before switching.
+After returning to Android, use **Report a device test** on the iOS page to request a permanent profile.
+See [how to verify the session and share a report](CONTRIBUTING.md#report-a-device-test).
+
 Check the **model number and chipset**, not just the phone name. A device profile means OneiOS recognizes the phone; it doesn't mean every feature, firmware version, or release has been tested. Boot reports below apply only to the configurations listed in the linked notes.
 
 | Device | iOS | What to expect |

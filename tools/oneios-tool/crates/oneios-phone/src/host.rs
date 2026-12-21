@@ -1,6 +1,6 @@
 //! The host phone in `oneios-tool phone status`: the same properties and files xnuhost reads at its start
 //! (runtime/bridges/hw/host_device.rs), read through `adb shell`, matched against the same table, in the
-//! same order (a model prefix, a codename, the SoC, soc0's machine, the platform, the device tree's compatible list).
+//! same order (model, codename, then only for incomplete identities SoC, soc0, platform and device tree).
 //!
 //! The table is the bridges' (runtime/bridges/hw/host_device.rs, the source of truth): [`TABLE`] mirrors it, and the
 //! test `table_matches_the_bridges` reads that file and fails when the two differ, so a phone added there must be
@@ -610,6 +610,10 @@ fn compatible_has(list: &str, name: &str) -> bool {
     parts.chunks(2).any(|pair| pair.len() == 2 && pair[1].eq_ignore_ascii_case(name))
 }
 
+fn identified(f: &Facts) -> bool {
+    [&f.model, &f.device].iter().all(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("unknown"))
+}
+
 /// The entry the facts match, in host_device.rs's order, and the fact that matched it.
 pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
     let any_case = |list: &[&str], value: &str| !value.is_empty() && list.iter().any(|s| s.eq_ignore_ascii_case(value));
@@ -662,6 +666,9 @@ pub fn matched(f: &Facts) -> Option<(&'static HostDevice, String)> {
             return Some((e, format!("ro.product.device={}", f.device)));
         }
     }
+    if identified(f) {
+        return None;
+    }
     for e in candidates() {
         for s in e.socs {
             if !f.soc_model.is_empty() && s.eq_ignore_ascii_case(&f.soc_model) {
@@ -711,6 +718,7 @@ pub fn line(f: &Facts) -> String {
             let defaults = if defaults.is_empty() { "none (today's)".to_string() } else { defaults.join(", ") };
             format!("host: {} ({}), matched by {why}; defaults: {defaults}", e.name, e.label)
         }
+        None if identified(f) => format!("host: automatic (untested), engine=ikernel metal=required; read: {}", describe(f)),
         None => format!("host: unknown phone ({}): xnuhost keeps today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1 (host-device=NAME forces one)", describe(f)),
     }
 }
@@ -780,7 +788,9 @@ mod tests {
         assert_eq!(name(&facts("", "", "trinket", "")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "", "", "Trinket")), "xiaomi-mi-a3");
         assert_eq!(name(&facts("", "pa1q", "", "")), "galaxy-s25");
-        assert_eq!(name(&facts("SM-S921B", "e1q", "pineapple", "SM8650")), "galaxy-s24-ultra");
+        let base = facts("SM-S921B", "e1q", "pineapple", "SM8650");
+        assert_eq!(name(&base), "unknown");
+        assert!(line(&base).starts_with("host: automatic (untested), engine=ikernel metal=required"));
         assert_eq!(name(&facts("", "", "SUN", "")), "galaxy-s25-ultra");
         assert_eq!(name(&facts("Pixel 11 Pro", "frankel", "zuma", "Tensor G5")), "unknown");
         let dt = Facts { compatible: "qcom,pineapple-mtp,qcom,pineapple".into(), ..Default::default() };
