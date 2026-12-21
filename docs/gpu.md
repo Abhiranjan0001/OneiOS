@@ -3559,12 +3559,13 @@ scaled-vertex fix’s 2492, so existing devices could otherwise retain cached pi
 
 0035 preserves input support if the driver rejects the requested pitch after its format query succeeds.
 The indexed regression forces that refusal with a sampled buffer-backed target beside two render-only
-targets.
+targets. It now checks the pitched output byte for byte after two draws, covering reads of both the
+clear and the first draw.
 
 On drivers supporting both ordered inputs and attachment feedback, including the bundled Turnip,
 userland Metal 0003 now selects each feedback layout **before** creating the Vulkan render pass.
 Previously the pass could specify `GENERAL` while the barriers and descriptors used the feedback
-layout.
+layout. Metal 0037 matches the in-pass barrier to the subpass's feedback flags and shader read mask.
 
 Host-tested only. The SM-S948B v0.1.110 log shows Maps GPU deliveries with zero rejected placements.
 The first minute, including Maps, recorded 26,097 in-pass barriers and 41,039 in-place reads across

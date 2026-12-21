@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 21 Dec 2026 15:00:00 +0300
+Subject: [PATCH] Runtime: Match pixel barriers to the drawing subpass
+
+Devices with ordered input attachments and the feedback loop include
+FEEDBACK_LOOP_EXT in the colour subpass dependency. Carry the same flags
+on pixel barriers and use the same SHADER_READ bit for sampled accesses.
+Keep the narrower sampled bit and BY_REGION in dynamic rendering.
+
+Exercise the clear and a second indexed framebuffer fetch over the
+buffer-backed target with both render-only attachments active.
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index eea31f566318f4c51fb1bfbb08e67a6aea9cc262..1074279246f6756d2faeefac8b809bd1469c3dee 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3321,13 +3321,21 @@ impl RenderCommandEncoder {
+             // query's pool until it retires.
+             unsafe { self.results.pause(building, &core.device, self.command) };
+         }
++        // A render pass object declares its self-dependency with Vulkan 1.0 access bits.
++        // Match SHADER_READ there, keeping the narrower sampled bit for dynamic rendering.
++        let feedback = core.feedback_loop && self.pass.objects.is_some();
++        let read = if feedback && read == vk::AccessFlags2::SHADER_SAMPLED_READ {
++            vk::AccessFlags2::SHADER_READ
++        } else {
++            read
++        };
+         let barrier = [vk::MemoryBarrier2::default()
+             .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+             .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+             .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+             .dst_access_mask(read)];
+         let dependency = vk::DependencyInfo::default()
+-            .dependency_flags(vk::DependencyFlags::BY_REGION)
++            .dependency_flags(crate::render_pass::color_dependency_flags(feedback))
+             .memory_barriers(&barrier);
+         // SAFETY: the command buffer is inside the pass's rendering. The first input
+         // attachment read begins it even if no draw preceded it. A later read follows a draw
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 209076ed67414fc20172aecdcb80de6ca22e16a3..94bf8739c2b76978328dcbc31d379687997cbd8b 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -148,6 +148,16 @@ pub(crate) struct Shape {
+     depth_stencil_resolve: Option<(u32, vk::ResolveModeFlags, vk::ResolveModeFlags)>,
+ }
+
++/// In a colour subpass the barrier and its self-dependency must use the same flags
++/// (VUID-vkCmdPipelineBarrier2-None-07889). Dynamic rendering has no self-dependency.
++pub(crate) fn color_dependency_flags(feedback: bool) -> vk::DependencyFlags {
++    let mut flags = vk::DependencyFlags::BY_REGION;
++    if feedback {
++        flags |= vk::DependencyFlags::FEEDBACK_LOOP_EXT;
++    }
++    flags
++}
++
+ impl Shape {
+     /// The object a pipeline of `form` is made against, of the own inputs form where `inputs`,
+     /// else of the no inputs form: its attachments loaded and stored, the colours of the own
+@@ -270,11 +280,7 @@ impl Shape {
+         if feedback {
+             dst_access |= vk::AccessFlags::SHADER_READ;
+         }
+-        let mut dep_flags = vk::DependencyFlags::BY_REGION;
+-        if feedback {
+-            dep_flags |= vk::DependencyFlags::FEEDBACK_LOOP_EXT;
+-        }
+-        Some((dst_access, dep_flags))
++        Some((dst_access, color_dependency_flags(feedback)))
+     }
+
+     /// Makes the render pass object on `core`'s device.
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index cf1b0315053989db1eab7690e4220d2071f7e0b0..684296f4cd2f62e67bcfcdfbd80a34ea5af457e7 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -32,7 +32,7 @@ pub(crate) mod on_device {
+     /// The draw counts of the passes, each over a target of its own.
+     const DRAWS: [u32; 2] = [1, 4];
+     // Report 61: one over-buffer sampled target beside two render-only
+-    // textures. Exercise an indexed framebuffer fetch and check every texel
++    // textures. Read the clear, then the first indexed draw, and check every texel
+     // after the GPU has copied the optimal image back to the pitched buffer.
+     #[test]
+     fn indexed_fetch_over_buffer_with_two_render_only_targets() {
+@@ -105,8 +105,10 @@ pub(crate) mod on_device {
+                     offset: 0,
+                     index_type: IndexType::UInt16,
+                 };
+-                enc.draw_indexed_primitives(PrimitiveType::Triangle, 3, index, 1, 0, 0)
+-                    .unwrap();
++                for _ in 0..2 {
++                    enc.draw_indexed_primitives(PrimitiveType::Triangle, 3, index, 1, 0, 0)
++                        .unwrap();
++                }
+                 enc.end_encoding();
+                 run(name, &cmd);
+                 let contents = buffer.contents().unwrap();
+@@ -117,7 +119,7 @@ pub(crate) mod on_device {
+                     .flat_map(|r| &r[..SIDE as usize * 16])
+                     .copied()
+                     .collect();
+-                assert_eq!(texels, counted_texels(1), "{name}");
++                assert_eq!(texels, counted_texels(2), "{name}");
+             }
+             device.release_block(block).unwrap();
+         });

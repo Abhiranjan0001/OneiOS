@@ -84,6 +84,9 @@ For [#468](https://github.com/akshaynexus/OneiOS/issues/468), the three-target
 indexed test exposed a layout mismatch on Vulkan drivers that support both
 ordered input attachments and feedback. [Userland 0003](../../../../userland/metal/ikernel-patches/metal2vulkan/0003-OneiOS-dynamic-feedback-loop-pre-move-layout-and-cro.patch)
 chooses feedback layouts before the render pass captures them.
+[0037](0037-match-pixel-barriers-to-the-subpass.patch) keeps the in-pass
+dependency flags and read mask consistent with the drawing subpass, including
+sampled reads of array textures.
 
 Run from the prepared Metal2Vulkan root with LLVM and the Khronos validation
 layer. The CPU Vulkan run uses Mesa lavapipe with ordered inputs and feedback.
