@@ -3620,6 +3620,17 @@ The ADPF worker creates both sessions with three quarters of the panel period an
 The compositor and SpringBoard are excluded from this measurement. The worker rotates through candidates
 and keeps one schedstat descriptor open.
 
+Before changing the host session the worker checks that each selected thread
+still belongs to the GPU host and fills vacated slots from the next live candidates.
+If a guest request fails, the worker checks guest names and membership once more.
+It retries a changed selection at full size before reducing the thread count,
+retains a matching session and closes an empty session
+([iDroid #4143](https://github.com/tiann/iDroid/pull/4143)).
+In a host test a guest app exited during creation. All nine remaining threads
+joined the session despite an advertised limit of five. To verify on device,
+compare `gpu-host: the frame hint:` session sizes and refusals while switching
+apps, and check that return to One UI closes both sessions.
+
 At GPU startup, CPU placement combines the affinity masks of live threads and intersects the
 result with online CPUs. The scan stops when every online CPU is covered. A pinned leader
 cannot hide a wider sibling. If no thread mask is readable, the host falls back to the process
