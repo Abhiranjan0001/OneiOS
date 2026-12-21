@@ -1279,6 +1279,27 @@ preserve the request for repeated BLE advertisements across a rejected reset.
 Host-tested only; this does not add the AirPods setup card or prove reconnection.
 [Switch Bluetooth reference](https://github.com/brunostjohn/ios-on-switch-lmao/commit/ef11d78)
 
+### Native Bluetooth startup and Settings on SM-S918U1
+
+In [#469](https://github.com/akshaynexus/OneiOS/issues/469) on 24C69, Settings waited
+on a CoreBluetooth XPC barrier while entering the background. RunningBoard terminated
+Preferences after a 105-second exit watchdog. Before that launch, 41 Bluetooth sessions
+had disconnected after 25 forwarded commands each. The recorded command list stopped
+earlier, so it does not establish the last controller response or prove causality.
+
+One command at this point in startup is Write Default Erroneous Data Reporting
+(`0x0c5b`). If the controller advertises it but rejects a valid 0 or 1 with status
+`0x01`, `0x11` or `0x12`, iKernel now handles the setting locally, as it does when
+the controller lacks the command. A read returns the last accepted value until a
+successful HCI reset. Working controllers still receive real commands. Malformed
+requests, hardware faults and transient failures remain errors.
+
+Host-tested with a simulated rejecting controller, not booted. Stage the updated
+runtime and open, background and reopen Settings. Check for `bt: sk init ok` and
+`bt: init ok` past command 25, and `0x0c5b rejected` only on a rejecting controller.
+Verify Bluetooth discovery, no repeating `guest-cmds 25` disconnects, no Preferences
+`WatchdogEvent: process-exit` and a working return to One UI.
+
 ### The phone [F]
 
 - Controller: Qualcomm WCN785x, SoC name `hamilton`; DT node `bt_kiwi`, `compatible = "qcom,kiwi"` with reset and

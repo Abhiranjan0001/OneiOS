@@ -44,7 +44,9 @@ pub const HCI_RESET_CMD: [u8; 3] = [0x03, 0x0c, 0x00];
 pub const H4_MAX_FRAME: usize = 4096;
 /// Maximum queued controller->guest frames before oldest is dropped (protects host memory if guest stalls).
 const RX_QUEUE_MAX: usize = 512;
-const INIT_TRACE_MAX: usize = 16;
+// A 24C69 controller can still disconnect after command 25. Keep its raw status
+// in the existing bounded startup summary, including when bluetoothd exits first.
+const INIT_TRACE_MAX: usize = 32;
 const DEFAULT_OPEN_TIMEOUT_MS: u64 = 15_000;
 const RESET_WAIT_MS: u64 = 1_500;
 const CLOSE_RESET_WAIT_MS: u64 = 250;

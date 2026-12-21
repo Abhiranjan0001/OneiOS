@@ -2954,7 +2954,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
 - Wi-Fi and Bluetooth: the Wi-Fi worker cancels delayed scan completions and rejects
   pending joins while powered off. The Bluetooth link retires tracked connections after
   a successful controller reset completion, including new connections that arrived
-  while the reset was pending.
+  while the reset was pending. Native controller and Skywalk startup summaries cover
+  the first 32 commands to include flow control and erroneous-data reporting.
+  See [the S23 Ultra Settings watchdog](hardware.md#native-bluetooth-startup-and-settings-on-sm-s918u1)
+  for the local readback rule and the limits of the original trace.
 - At `ikernel: audio link on ADDR`, xnuhost reads the `IDAU` format and waits for a complete frame before
   starting AAudio output. Native 48 kHz stereo S16 requests PCM passthrough in `AU_START.reserved`.
   The audio thread can wait up to 20 ms for a whole packet on a busy helper socket. Mono is doubled.
