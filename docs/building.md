@@ -2667,6 +2667,7 @@ original launchd cache. Offline Data and job preparation reclaim
 [retired boot directories](port-handoff/fwprep.md#retired-boot-directories).
 Use these commands on stopped roots only. `fwprep locale -root DIR -locale en_GB`
 also updates the [stock iPhone 14 sales region](port-handoff/fwprep.md#gb-locale-on-the-iphone-14-profile).
+Mac registry refresh [repairs the original generated APFS UUIDs](port-handoff/fwprep.md#mac-volume-identifiers).
 
 The Rust [firmware preparer](port-handoff/fwprep.md) validates DeviceTree padding and
 the bounds of each cache slide table and mapping. `out/ikernel/host/fwprep registry -root DIR`

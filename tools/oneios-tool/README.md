@@ -2773,7 +2773,9 @@ Check-only runs leave the files untouched.
 
 The separate `fwprep locale` command handles the
 [legacy iPhone 14 GB sales region](../../docs/port-handoff/fwprep.md#gb-locale-on-the-iphone-14-profile)
-without altering V54 or custom identities.
+without altering V54 or custom identities. Mac registry refresh updates
+[old synthetic volume UUIDs](../../docs/port-handoff/fwprep.md#mac-volume-identifiers)
+where the generated value still matches.
 
 [`clockcheck`](../../docs/port-handoff/clockcheck.md) runs the signed guest test in the stopped
 takeover root with the installed kernel. It checks the 125/3 timebase, session identity,

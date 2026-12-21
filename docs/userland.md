@@ -59,6 +59,9 @@ booter must present, where our own programs and the Metal plugin go, and how the
 Stopped-root preparation reclaims the [previous boot's retired directories](port-handoff/fwprep.md#retired-boot-directories)
 that launchd moved aside. The current temporary directories remain in service.
 
+The [Mac registry](port-handoff/fwprep.md#mac-volume-identifiers) uses
+36-character synthetic APFS volume UUIDs and repairs older generated values.
+
 The [legacy iPhone 14 GB locale](port-handoff/fwprep.md#gb-locale-on-the-iphone-14-profile)
 updates only the stock MPUX3 sales region. V54 keeps its configured identity.
 

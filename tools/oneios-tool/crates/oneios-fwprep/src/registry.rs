@@ -1465,7 +1465,7 @@ pub fn make_registry(devicetree: &Path, out: &Path, camera: bool) -> Result<()> 
 
 pub const REGISTRY_VERSION: &str = "9\n";
 pub const WATCH_REGISTRY_VERSION: &str = "3.3\n";
-pub const MAC_REGISTRY_VERSION: &str = "mac-3\n";
+pub const MAC_REGISTRY_VERSION: &str = "mac-4\n";
 pub const PAD_REGISTRY_VERSION: &str = "3\n";
 
 fn stamp_for(dt: &DtNode) -> &'static str {
@@ -1496,9 +1496,14 @@ pub fn refresh_registry(root: &Path, tree: &Path) -> Result<bool> {
         Err(e) => return Err(e),
     };
     // A stamp can survive a missing or truncated registry after an interrupted update.
-    let valid = crate::registry_migrate::read_registry(&dir.join(REGISTRY_FILE)).is_ok();
+    let current = crate::registry_migrate::read_registry(&dir.join(REGISTRY_FILE));
+    let valid = current.is_ok();
     let retained = read_device_tree(&dir.join(REGISTRY_TREE));
-    let version = retained.as_ref().map_or(REGISTRY_VERSION, |(dt, _)| stamp_for(dt));
+    let version = match &retained {
+        Ok((dt, _)) => stamp_for(dt),
+        Err(e) if e.is_not_exist() && stamp.starts_with(b"mac-") => MAC_REGISTRY_VERSION,
+        Err(_) => REGISTRY_VERSION,
+    };
     if valid && stamp == version.as_bytes() {
         return Ok(false);
     }
@@ -1506,12 +1511,16 @@ pub fn refresh_registry(root: &Path, tree: &Path) -> Result<bool> {
     // customised by sync-v54 or the camera installer, including its service IDs.
     let only_cache = matches!(
         (stamp.as_slice(), version),
-        (b"8\n", REGISTRY_VERSION)
-            | (b"2\n", PAD_REGISTRY_VERSION)
-            | (b"mac-2\n", MAC_REGISTRY_VERSION)
-            | (b"3.2\n", WATCH_REGISTRY_VERSION)
+        (b"8\n", REGISTRY_VERSION) | (b"2\n", PAD_REGISTRY_VERSION) | (b"3.2\n", WATCH_REGISTRY_VERSION)
     );
-    if valid && only_cache {
+    if valid && version == MAC_REGISTRY_VERSION && matches!(stamp.as_slice(), b"mac-2\n" | b"mac-3\n") {
+        let mut tree = current?;
+        if crate::macos::repair_volume_uuids(&mut tree) {
+            write_registry_and_stamp(&dir, &tree, version)?;
+        } else {
+            write_file_atomic(dir.join(REGISTRY_STAMP), version.as_bytes())?;
+        }
+    } else if valid && only_cache {
         write_file_atomic(dir.join(REGISTRY_STAMP), version.as_bytes())?;
     } else {
         match retained {

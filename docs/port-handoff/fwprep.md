@@ -1,5 +1,18 @@
 # Firmware preparation port
 
+## Mac volume identifiers
+
+[The Mac UUID format](https://github.com/tiann/iDroid/commit/d554c754)
+retains the complete 32-bit device-name hash in a 36-character identifier.
+The former first field was four characters too long. Registry refresh
+migrates the exact generated values in mac-2 and mac-3 APFS volume nodes,
+retaining local UUIDs and unrelated properties. The mac-4 stamp prevents
+repeated rewrites. This does not change any phone identity.
+
+From `tools/oneios-tool`, `cargo test --locked -p oneios-fwprep -- macos:: registry::`
+passed 25 checks including an in-place migration without a retained DeviceTree.
+Host only, not booted.
+
 ## GB locale on the iPhone 14 profile
 
 [The legacy profile change](https://github.com/tiann/iDroid/commit/e59c2cf3)
