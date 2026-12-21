@@ -15,6 +15,10 @@ runtime package; this does not change standard release defaults.
 
 ## Build from one CLI
 
+Git keeps shell scripts, compiler wrappers, patch series and Dockerfiles at LF even
+when a shared checkout has `core.autocrlf=true`. The edk2 virtio patch keeps the
+original CRLF context required by its target. Leave its line endings intact.
+
 Build the host tool once, then run the complete flow from a OneiOS checkout:
 
 ```sh
