@@ -226,6 +226,30 @@ the guest defaults, a two-frame interval and its removal, the two OPEN
 messages, and vendor retry parameters. The nine AVConference pictures
 and six ReplayKit pictures use a mock codec. Phone not booted.
 
+### HEVC format descriptions
+
+The native encoder advertised 8-bit luma and chroma even when the coded
+picture was Main 10. A host test using an x265 stream reproduced
+`f8 f8` at offsets 17 and 18 in `hvcC` where the file used `fa fa`.
+The old phone logs do not establish whether this affected a receiver.
+
+The guest now reads the HEVC sequence parameter set from the encoder
+when creating a format description. It preserves the coded chroma format,
+both bit depths, temporal layer count and nesting flag. This also handles
+a P010 session that the vendor actually encoded in 8 bits. AVC and HEVC
+share a bounded header reader that skips emulation prevention bytes.
+An incomplete header or a parameter set too large for its length field
+fails the description instead of sending a malformed sample.
+
+Run `runtime/ikernel/test-host.sh -- codec::`. The mock encoder uses the
+parameter sets from 128×128 Main and 96×96 Main 10 test streams. The tests
+compare the entire description in the guest replies with the corresponding
+records from [FFmpeg](https://ffmpeg.org/doxygen/trunk/hevc_8c_source.html).
+Two additional 192×108 streams exercised cropping. With the rebuilt
+records in all four MP4s, FFmpeg decoded all 24 frames with the same pixel
+hashes as the source streams. These synthetic videos test the format
+description only. No vendor encoder or receiver was involved.
+
 ## Phone verification
 
 Stage the rebuilt native runtime with matching `bin/ikernel`,

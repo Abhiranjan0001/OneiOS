@@ -37,6 +37,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 mod avc;
+mod bits;
 
 // ---- Public IOKit Registry Metadata ------------------------------------------------------------------------
 
@@ -1977,6 +1978,66 @@ fn extract_raw_stream_headers(d: &ImageDescription<'_>) -> Option<(usize, Vec<u8
     Some((0, rec.body[4..].to_vec()))
 }
 
+/// Assemble the fixed part of HEVCDecoderConfigurationRecord from the
+/// actual stream. A P010 request may have fallen back to an 8-bit encoder.
+/// HEVC 7.3.2.2.1 and 7.3.3 place the bit depths after the optional
+/// sublayer information, picture dimensions and conformance window.
+fn hevc_config_header(sps: &[u8]) -> Option<[u8; 23]> {
+    if sps.len() < 3 || sps[0] & 0xfe != 0x42 || sps[1] & 7 == 0 {
+        return None;
+    }
+    let mut r = bits::Bits::new(&sps[2..]);
+    r.read(4)?; // sps_video_parameter_set_id
+    let sublayers = r.read(3)? as usize;
+    if sublayers > 6 {
+        return None;
+    }
+    let nested = r.bit()?;
+    let mut header = [0u8; 23];
+    header[0] = 1;
+    for byte in &mut header[1..13] {
+        *byte = r.read(8)? as u8; // profile_tier_level after emulation prevention
+    }
+    if sublayers > 0 {
+        let mut flags = [0u32; 6];
+        for flag in &mut flags[..sublayers] {
+            *flag = r.read(2)?;
+        }
+        r.read(2 * (8 - sublayers as u32))?; // reserved_zero_2bits
+        for flag in &flags[..sublayers] {
+            if flag & 2 != 0 {
+                for _ in 0..11 {
+                    r.read(8)?; // sub_layer_profile
+                }
+            }
+            if flag & 1 != 0 {
+                r.read(8)?; // sub_layer_level_idc
+            }
+        }
+    }
+    r.bounded(15)?; // sps_seq_parameter_set_id
+    let chroma = r.bounded(3)? as u8;
+    if chroma == 3 {
+        r.bit()?; // separate_colour_plane_flag
+    }
+    if r.ue()? == 0 || r.ue()? == 0 {
+        return None;
+    }
+    if r.bit()? {
+        for _ in 0..4 {
+            r.ue()?; // conformance_window offsets
+        }
+    }
+    header[13] = 0xf0; // no minimum spatial segmentation specified
+    header[15] = 0xfc; // unknown parallelism
+    header[16] = 0xfc | chroma;
+    header[17] = 0xf8 | r.bounded(7)? as u8;
+    header[18] = 0xf8 | r.bounded(7)? as u8;
+    header[21] = ((sublayers as u8 + 1) << 3) | (u8::from(nested) << 2) | 3;
+    header[22] = 3; // one VPS, one SPS, one PPS
+    Some(header)
+}
+
 /// Builds an `avcC` or `hvcC` configuration record from Annex-B parameter sets.
 /// For HEVC, strips emulation prevention bytes (`00 00 03 -> 00 00`) while reading the 12-byte
 /// `profile_tier_level` from the SPS (hosted `staged/codec.rs` edit 1).
@@ -1999,35 +2060,12 @@ pub fn build_config_record(hevc: bool, vps: &[u8], sps: &[u8], pps: &[u8]) -> Op
         out.extend_from_slice(pps);
         return Some(out);
     }
-    if sps.len() < 15 || vps.is_empty() || pps.is_empty() {
+    if [vps, sps, pps].iter().any(|p| p.is_empty() || p.len() > u16::MAX as usize) {
         return None;
     }
-    let mut ptl = [0u8; 12];
-    let mut zeros = 0u32;
-    let mut payload = 0usize;
-    let mut taken = 0usize;
-    for &byte in &sps[2..] {
-        if zeros >= 2 && byte == 3 {
-            zeros = 0;
-            continue;
-        }
-        zeros = if byte == 0 { zeros + 1 } else { 0 };
-        if payload >= 1 {
-            ptl[taken] = byte;
-            taken += 1;
-            if taken == 12 {
-                break;
-            }
-        }
-        payload += 1;
-    }
-    if taken < 12 {
-        return None;
-    }
+    let header = hevc_config_header(sps)?;
     let mut out = Vec::with_capacity(38 + vps.len() + sps.len() + pps.len());
-    out.push(1);
-    out.extend_from_slice(&ptl);
-    out.extend_from_slice(&[0xf0, 0x00, 0xfc, 0xfd, 0xf8, 0xf8, 0x00, 0x00, 0x0f, 3]);
+    out.extend_from_slice(&header);
     for (nal_type, nal) in [(32u8, vps), (33u8, sps), (34u8, pps)] {
         out.push(0x80 | nal_type);
         out.extend_from_slice(&1u16.to_be_bytes());
@@ -5335,11 +5373,10 @@ mod tests {
                             }
                             coded.extend_from_slice(&[0, 0, 1, nal << 1, 1, 0xaa]);
                         } else if tiles || mirroring {
-                            coded.extend_from_slice(&[0, 0, 1, 0x40, 1, 0x0c, 1]);
-                            coded.extend_from_slice(&[
-                                0, 0, 1, 0x42, 1, 1, 2, 0x60, 0, 0, 3, 0, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 153, 0xa0, 2,
-                            ]);
-                            coded.extend_from_slice(&[0, 0, 1, 0x44, 1, 0xc1, 0x72]);
+                            for nal in hevc_sets(if tiles { HVCC_TILE } else { HVCC_MIRROR }) {
+                                coded.extend_from_slice(&[0, 0, 1]);
+                                coded.extend_from_slice(nal);
+                            }
                             coded.extend_from_slice(&[0, 0, 1, 0x26, 1, 0xaa]);
                         } else if enc_feeds == 5 {
                             coded.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x88, 0x84, 0x21]);
@@ -5367,6 +5404,74 @@ mod tests {
         })
     }
 
+    // hvcC from six testsrc2 pictures encoded with libx265 at 30 fps,
+    // no B frames. Match the guest fixtures' dimensions and source depths.
+    const HVCC_MIRROR: &[u8] = &[
+        0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0xf0, 0x00, 0xfc, 0xfd, 0xf8,
+        0xf8, 0x00, 0x00, 0x0f, 0x03, 0xa0, 0x00, 0x01, 0x00, 0x18, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60,
+        0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x92, 0x80, 0x90, 0xa1, 0x00,
+        0x01, 0x00, 0x28, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x03, 0x00, 0x1e, 0xa0, 0x10, 0x20, 0x20, 0x59, 0x64, 0xa9, 0x24, 0xca, 0xf0, 0x16, 0x80, 0x80, 0x00, 0x00,
+        0x03, 0x00, 0x80, 0x00, 0x00, 0x0f, 0x04, 0xa2, 0x00, 0x01, 0x00, 0x07, 0x44, 0x01, 0xc1, 0x72, 0xb4, 0x22,
+        0x40,
+    ];
+    const HVCC_TILE: &[u8] = &[
+        0x01, 0x02, 0x20, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0xf0, 0x00, 0xfc, 0xfd, 0xfa,
+        0xfa, 0x00, 0x00, 0x0f, 0x03, 0xa0, 0x00, 0x01, 0x00, 0x18, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x02, 0x20,
+        0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x92, 0x80, 0x90, 0xa1, 0x00,
+        0x01, 0x00, 0x28, 0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x03, 0x00, 0x1e, 0xa0, 0x30, 0x81, 0x84, 0xd9, 0x64, 0xa9, 0x24, 0xca, 0xf0, 0x16, 0x80, 0x80, 0x00, 0x00,
+        0x03, 0x00, 0x80, 0x00, 0x00, 0x0f, 0x04, 0xa2, 0x00, 0x01, 0x00, 0x07, 0x44, 0x01, 0xc1, 0x72, 0xb4, 0x22,
+        0x40,
+    ];
+
+    fn hevc_sets(record: &[u8]) -> [&[u8]; 3] {
+        let mut arrays = &record[23..];
+        std::array::from_fn(|_| {
+            let n = be16(&arrays[3..5]) as usize;
+            let (nal, rest) = arrays[5..].split_at(n);
+            arrays = rest;
+            nal
+        })
+    }
+
+    #[test]
+    fn hevc_rebuilds_main_and_main10_screen_format_descriptions() {
+        for (expected, width) in [(HVCC_MIRROR, 128), (HVCC_TILE, 96)] {
+            let [vps, sps, pps] = hevc_sets(expected);
+            let record = build_config_record(true, vps, sps, pps).unwrap();
+            assert_eq!(record[17..19], expected[17..19], "luma and chroma bit depths");
+            assert_eq!(record, expected);
+            let desc = build_image_desc(b"hvc1", width, width, b"hvcC", &record);
+            let image = parse_image_description(&desc).unwrap();
+            assert!(decodable_format(&image));
+            let (length, data) = extract_parameter_sets(&image).unwrap();
+            assert_eq!(length, 4);
+            let start = &[0, 0, 0, 1][..];
+            assert_eq!(data, [start, vps, start, sps, start, pps].concat());
+        }
+    }
+
+    #[test]
+    fn hevc_header_handles_sublayers_and_rejects_truncated_or_oversized_sets() {
+        let [vps, sps, pps] = hevc_sets(HVCC_TILE);
+        let mut layers = sps.to_vec();
+        layers[2] = 2; // two temporal layers, non-nested
+                       // One sublayer with its own profile and level, following general_level_idc.
+        layers.splice(18..18, [0xc0, 0].into_iter().chain([0x55; 12]));
+        let record = build_config_record(true, vps, &layers, pps).unwrap();
+        assert_eq!(&record[16..19], &[0xfd, 0xfa, 0xfa]);
+        assert_eq!(record[21], 0x13);
+        for len in 0..32 {
+            assert_eq!(hevc_config_header(&layers[..len]), None);
+        }
+        layers[2] = 14; // reserved sublayer count
+        assert!(hevc_config_header(&layers).is_none());
+        let huge = vec![0; 1 << 16];
+        assert!(build_config_record(true, &huge, sps, pps).is_none());
+        assert!(build_config_record(true, vps, sps, &huge).is_none());
+    }
+
     #[test]
     fn hvcc_strips_emulation_prevention_bytes() {
         // Real HEVC Main SPS with `60 00 00 03 00` emulation prevention inside compatibility flags
@@ -5379,7 +5484,7 @@ mod tests {
             0x60, 0x00, 0x00, 0x03, 0x00, // compatibility_flags (4 bytes -> 60 00 00 00)
             0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, // constraint_flags (6 bytes -> 90 00 00 00 00 00)
             153,  // general_level_idc = 5.1
-            0xa0, 0x02,
+            0xa0, 0x18, 0x20, 0x71, 0xf7, 0x96, 0x4a,
         ];
         let pps = [0x44, 0x01, 0xc1, 0x72];
         let hvcc = build_config_record(true, &vps, &sps, &pps).expect("hvcC");
@@ -5747,6 +5852,8 @@ mod tests {
             if id == 1 {
                 let description = dequeue_guest(queue);
                 assert_eq!(param_s32(&description, cc(b",cod")), Some(cc(b"hvc1") as i32));
+                let ext = find_param(&description, cc(b",ext")).unwrap().value;
+                assert!(ext.windows(HVCC_MIRROR.len()).any(|v| v == HVCC_MIRROR));
                 acknowledge(&description, cc(b"Efds"));
             }
             let msg = dequeue_guest(queue);
@@ -6093,7 +6200,8 @@ mod tests {
         let tecd = dequeue_guest(queue_addr);
         let h_tecd = parse_vt_header(&tecd).unwrap();
         assert_eq!(h_tecd.msg_type, cc(b"TEcd"));
-        assert!(find_param(&tecd, cc(b",ext")).unwrap().value.windows(4).any(|v| v == b"hvcC"));
+        let ext = find_param(&tecd, cc(b",ext")).unwrap().value;
+        assert!(ext.windows(HVCC_TILE.len()).any(|v| v == HVCC_TILE));
         let mut r_tecd = VtWriter::new(cc(b"TEcd"), FLAG_GUEST_REPLY, &uuid, h_tecd.request);
         r_tecd.s32(cc(b",err"), 0);
         send_guest_msg(handle, send_addr, &r_tecd.into_bytes(), &[]);

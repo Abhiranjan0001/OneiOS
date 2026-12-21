@@ -5994,6 +5994,9 @@ slices triggers recovery. [Negotiated HEVC streams](port-handoff/airplay-codec.m
 carry the final flags byte expected by the AirPlay receiver. This applies
 only to AVConference's HEVC stream. Its [screen rate and keyframes](port-handoff/airplay-codec.md#screen-rate-and-keyframes)
 now follow the sender, starting at 60 fps and 10 Mbit/s when unspecified.
+The [HEVC format description](port-handoff/airplay-codec.md#hevc-format-descriptions)
+uses the bit depths and temporal layers in the actual coded stream, including
+the 8-bit fallback on a phone that cannot encode P010.
 The [codec test](port-handoff/airplay-codec.md#receiver-reports-of-missing-slices)
 checks the refresh request, bitrate change, HEVC dependency flags and
 both NV12 planes. Host-tested only, phone not booted. Check sustained

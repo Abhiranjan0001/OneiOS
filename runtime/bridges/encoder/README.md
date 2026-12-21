@@ -15,7 +15,9 @@ checks HEVC recovery after a missed request, including the response metadata
 and the packed contents of both NV12 planes. Host-tested only, phone not booted.
 The guest adds the [negotiated AirPlay flags](../../../docs/port-handoff/airplay-codec.md#negotiated-hevc-frames)
 when returning HEVC to AVConference. The helper sends the original Annex B
-stream for all clients.
+stream for all clients. The guest reads the sequence parameter set to
+[report the actual format](../../../docs/port-handoff/airplay-codec.md#hevc-format-descriptions)
+to VideoToolbox, including whether a P010 request yielded 8 or 10 bits.
 
 For [AVConference screen video](../../../docs/port-handoff/airplay-codec.md#screen-rate-and-keyframes)
 the OCDC and helper OPEN messages reserve `u32::MAX - 1` in the GOP word.

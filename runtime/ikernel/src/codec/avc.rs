@@ -2,6 +2,8 @@
 //! Progressive AVC reference-picture tracking for VideoToolbox. Read only the
 //! headers needed to follow H.264 section 8.2.5, never the compressed pixels.
 
+use super::bits::Bits;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Frame {
     pub(super) frame_num: u32,
@@ -31,66 +33,13 @@ pub(super) struct Dpb {
     long_count: u32,
 }
 
-/// Bounded EBSP reader. A slice may contain megabytes of compressed pixels,
-/// but reference marking is entirely in the header.
-struct Bits<'a> {
-    input: &'a [u8],
-    byte: u8,
-    left: u8,
-    zeroes: u8,
-}
-
 impl<'a> Bits<'a> {
     fn nal(nal: &'a [u8], kind: u8) -> Option<Self> {
         let (&header, input) = nal.split_first()?;
         if header & 0x9f != kind {
             return None;
         }
-        Some(Self { input: &input[..input.len().min(4096)], byte: 0, left: 0, zeroes: 0 })
-    }
-
-    fn bit(&mut self) -> Option<bool> {
-        if self.left == 0 {
-            let (&next, rest) = self.input.split_first()?;
-            self.input = rest;
-            self.byte = next;
-            if self.zeroes == 2 && self.byte == 3 {
-                let (&byte, rest) = self.input.split_first()?;
-                if byte > 3 {
-                    return None;
-                }
-                self.input = rest;
-                self.byte = byte;
-                self.zeroes = 0;
-            }
-            self.zeroes = if self.byte == 0 { (self.zeroes + 1).min(2) } else { 0 };
-            self.left = 8;
-        }
-        self.left -= 1;
-        Some(self.byte & (1 << self.left) != 0)
-    }
-
-    fn read(&mut self, count: u32) -> Option<u32> {
-        let mut value = 0;
-        for _ in 0..count {
-            value = value << 1 | u32::from(self.bit()?);
-        }
-        Some(value)
-    }
-
-    fn ue(&mut self) -> Option<u32> {
-        let mut n = 0;
-        while !self.bit()? {
-            n += 1;
-            if n > 30 {
-                return None;
-            }
-        }
-        Some((1 << n) - 1 + self.read(n)?)
-    }
-
-    fn bounded(&mut self, max: u32) -> Option<u32> {
-        self.ue().filter(|&n| n <= max)
+        Some(Self::new(input))
     }
 
     fn se(&mut self) -> Option<i32> {
