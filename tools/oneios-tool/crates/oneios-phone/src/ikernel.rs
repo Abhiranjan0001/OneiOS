@@ -2751,8 +2751,8 @@ fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<V
 ///    `launchd.rs` disables + `ensure_own_jobs()` (`dev.idroid.dns` & `dev.idroid.installd`), and stages them back
 ///    atomically with SHA-256 verification. CommCenter and its mobile helper are enabled when the session
 ///    configuration sets `native-cellular=1`. Re-run this command after changing that setting.
-/// 3. Rebuilds the V54 rear groups and front camera from the saved original for 1080p NV12 preview
-///    and 12 MP stills, and seeds JPEG only if Camera has no saved format.
+/// 3. Rebuilds the V54 rear groups and front camera from the saved original for HAL video, MultiCam and microphone input
+///    and 12 MP stills. Seeds JPEG only if Camera has no saved format.
 /// 4. Optionally stages `Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/{iDroidAudio,Info.plist}` and
 ///    `System/Library/MediaCapture/ISP.mediacapture`.
 /// 5. Applies the verified 24B156 `-[CADisplayMode preferredScale]` @3x patch to `dyld_shared_cache_arm64e.01`
@@ -2826,8 +2826,27 @@ fn camera_lens_map(
 }
 
 const V54_CAMERA: &str = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist";
+const CAMERA_AUDIO_DRIVER: &str = "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio";
+const CAMERA_MIC_FIFO: &str = "/dev/idroid-mic-pcm";
 
-fn camera_profile_item(adb: &Adb, camera_lenses: CameraLenses, source: &[u8], work: &Path) -> Result<UpdateItem> {
+fn driver_has_microphone(bytes: &[u8]) -> bool {
+    bytes.windows(CAMERA_MIC_FIFO.len()).any(|w| w == CAMERA_MIC_FIFO.as_bytes())
+}
+
+#[test]
+fn camera_requires_the_driver_input_endpoint() {
+    assert!(driver_has_microphone(b"\0/dev/idroid-mic-pcm\0"));
+    assert!(!driver_has_microphone(b"/dev/idroid-audio-pcm"));
+}
+
+fn camera_profile_item(
+    adb: &Adb,
+    audio: Option<&Path>,
+    camera_lenses: CameraLenses,
+    source: &[u8],
+    work: &Path,
+) -> Result<UpdateItem> {
+    use crate::adb::STAGE;
     let model = adb.root_ok("getprop ro.product.model", "reading camera model")?;
     let raw = if camera_lenses == CameraLenses::S24 {
         None
@@ -2839,7 +2858,13 @@ fn camera_profile_item(adb: &Adb, camera_lenses: CameraLenses, source: &[u8], wo
         (result.out.trim() != "@@NO_INVENTORY").then_some(result.out)
     };
     let lenses = camera_lens_map(model.trim(), camera_lenses, raw.as_deref())?;
-    let patched = oneios_fwprep::camera::configure_camera_profile(source, &lenses, model.trim())
+    let microphone = std::env::var("ONEIOS_IKERNEL_MIC").as_deref() != Ok("0")
+        && if let Some(dir) = audio {
+            driver_has_microphone(&fs::read(dir.join("iDroidAudio"))?)
+        } else {
+            adb.root(&format!("test \"$ONEIOS_IKERNEL_MIC\" != 0 && grep -aq {CAMERA_MIC_FIFO} {STAGE}/ikernel-root/{CAMERA_AUDIO_DRIVER}"))?.ok()
+        };
+    let patched = oneios_fwprep::camera::configure_camera_profile_with_input(source, &lenses, model.trim(), microphone)
         .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
     let cam_out = work.join("AVCaptureSession.patched.plist");
     fs::write(&cam_out, &patched)?;
@@ -2905,7 +2930,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
             bail!("--camera-only requires the original V54 profile saved by a full sync");
         }
         let mut items = extra_items;
-        items.push(camera_profile_item(adb, camera_lenses, &original.stdout, &work)?);
+        items.push(camera_profile_item(adb, audio_driver, camera_lenses, &original.stdout, &work)?);
         for item in &mut items {
             item.sha256 = sha256_file_local(&item.local)?;
         }
@@ -3269,7 +3294,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         }
     }
     if has_v54_cam {
-        items.push(camera_profile_item(adb, camera_lenses, &fs::read(&cam_orig_local)?, &work)?);
+        items.push(camera_profile_item(adb, audio_driver, camera_lenses, &fs::read(&cam_orig_local)?, &work)?);
     }
     items.extend(oneios_app_items);
     for (name, local) in pulled_sb_icons {

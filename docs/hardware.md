@@ -6451,3 +6451,18 @@ in the session logs and fixed with host unit tests:
 - Performance: `SwapBegin` reports non-zero `paced` counts without monotonic 20..380 ms frame ramps, and
   `cpufreq_max_limit` returns to `-1` after camera open while cool.
 - App: Galaxy Z Fold5 (`SM-F946B`, `q5q`, `SM8550`) matches `galaxy-fold5` and shows the iOS page in OneOS.
+
+### iKernel rear video and 4:3 capture
+
+The physical wide camera exposes 1920x1440 and 1440x1080 MultiCam
+formats at 30 fps when supported. With HAL inventory, the size and
+fixed rate must both be listed. Legacy profiles use sensor dimensions.
+The provider sends the selected named video rate if Fig omits a fixed
+pair. On SM-S948 the bridge honors fixed-rate wide 1920x1080 requests
+without the telephoto still workaround.
+
+Host-tested only. Report 61 on SM-S948B, 24C69 shows role 1 streaming at
+1440x1080, a flush, then role 2. To verify, record rear video with sound,
+play back the saved file and switch front and back. Compare the selected
+guest format, the host's starting role, dimensions and rate, and the
+streaming acknowledgement. Check telephoto stills separately.

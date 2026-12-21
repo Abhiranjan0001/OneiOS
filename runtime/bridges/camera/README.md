@@ -548,3 +548,9 @@ are at the top of this file.
     `rear_flash`.
   - `camera_link.rs`: `SharedCamera::recycle` serializes helper shutdown and reaping against `acquire` so a concurrent
     flashlight request cannot spawn a competing `oneios-camera` process while a recycled helper is still exiting.
+
+For iKernel the camera link selects the HAL preview dimensions before
+sending the start request. Fixed-rate wide 1080p on SM-S948 uses the
+requested 16:9 geometry. Telephoto stills keep their 4:3 preview.
+Compare the requested mode and HAL acknowledgement as described in
+[rear video validation](../../../docs/hardware.md#ikernel-rear-video-and-43-capture).

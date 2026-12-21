@@ -1425,6 +1425,13 @@ to replace only the V54 profile and ISP. This leaves preferences, registry, iden
 launch jobs alone. Take a `phone ikernel backup --out DIR` before staging. A first-time
 installation needs the full sync below.
 
+Full sync and camera-only sync rebuild the profile from the saved original.
+A runtime guest update also regenerates it during `phone ikernel prepare-v54`.
+If the HAL is busy, preparation keeps the previous camera profile. Retry the
+camera-only command when the HAL is available. Both sync paths preserve the
+firmware Microphone entry when the driver includes the microphone FIFO.
+Set `ONEIOS_IKERNEL_MIC=0` in the preparation or sync environment to omit it.
+
 For a [provider-only update](port-handoff/boot39-camera.md) on an existing compatible runtime,
 select `--guest-parts camera` and use just `--camera-provider` in the sync above. This stages
 the signed ISP.mediacapture with the V54 profile, including the rear secondary stream configuration.
@@ -2698,6 +2705,9 @@ The GPU builder tests also check the Mesa patch list. Rebuild both native parts 
 [Turnip compiler](port-handoff/turnip-loop-expansion.md) and
 [Reims pressure checks](port-handoff/s26-compile.md). A prebuilt `TURNIP`
 override skips compiling the patched driver.
+
+The offline command `out/ikernel/host/fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]`
+uses the saved firmware profile. Include `-microphone` only with a microphone-capable guest audio driver.
 
 For fresh native iPhone roots, `oneios-tool build ikernel fwprep` builds host and Android tools
 with the v27 launchd policy. For an offline copy of a v14 through v26 iPhone root,

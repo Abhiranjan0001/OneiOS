@@ -1449,8 +1449,19 @@ fn note_raw_hang(raw_still: bool, forced: bool, raw_hung: &mut bool) -> bool {
 /// S26 preview and still outputs share the 4:3 aspect ratio on the HAL side. A 16:9 preview makes the
 /// telephoto HAL crop or zero the 4:3 still (3x looks digitally zoomed; 5x turns black). Use 1440x1080
 /// for the HAL preview and let the guest stream crop it to its unchanged 16:9 wire shape.
-fn camera_preview_request(is_s26: bool, raw_still: bool, role: u32, width: u32, height: u32) -> (u32, u32) {
-    let _ = role;
+fn camera_preview_request(
+    is_s26: bool,
+    raw_still: bool,
+    role: u32,
+    fixed_rate: bool,
+    width: u32,
+    height: u32,
+) -> (u32, u32) {
+    // A fixed-rate rear wide stream is selected by its exact HAL video mode.
+    // Only the photo preview and the other routes need the 4:3 still workaround.
+    if fixed_rate && role == OC_ROLE_WIDE {
+        return (width, height);
+    }
     if is_s26 && !raw_still && width == 1920 && height == 1080 {
         (1440, 1080)
     } else {
@@ -1552,7 +1563,7 @@ fn restart_preview_for_options(
     start_deadline: &mut Instant,
     start_ack_ms: i32,
 ) -> Result<(u32, u32, u32), i32> {
-    let (preview_w, preview_h) = camera_preview_request(is_s26, raw_still, role, req_w, req_h);
+    let (preview_w, preview_h) = camera_preview_request(is_s26, raw_still, role, requested_fps.is_some(), req_w, req_h);
     let preview_fps = requested_fps.unwrap_or_else(|| camera_preview_fps(is_s26, raw_still, role));
     let still = camera_still_request(is_s26 && !raw_still, role, cameras);
     *expected_start_seq += 1;
@@ -1751,7 +1762,7 @@ fn stream_peer(
     let mut zoom_factor = zoom_scale(requested_role, role, &session.cameras);
     let mut active_controls = ControlState::default();
     let still_req = camera_still_request(is_s26 && !raw_still, role, &session.cameras);
-    let (preview_w, preview_h) = camera_preview_request(is_s26, raw_still, role, req_w, req_h);
+    let (preview_w, preview_h) = camera_preview_request(is_s26, raw_still, role, requested_fps.is_some(), req_w, req_h);
     let preview_fps = requested_fps.unwrap_or_else(|| camera_preview_fps(is_s26, raw_still, role));
     logi!(
         "ikernel: camera: mode {} -> starting role {} {}x{}@{} still={:?} (helper pid {})",
@@ -2124,8 +2135,14 @@ fn stream_peer(
                                 // Camera3 choose a preview-sized source, then enlarge it to the wire dimensions.
                                 let target_still =
                                     camera_still_request(is_s26 && !tx.raw_still, new_role, &session.cameras);
-                                let (preview_w, preview_h) =
-                                    camera_preview_request(is_s26, tx.raw_still, new_role, target_w, target_h);
+                                let (preview_w, preview_h) = camera_preview_request(
+                                    is_s26,
+                                    tx.raw_still,
+                                    new_role,
+                                    requested_fps.is_some(),
+                                    target_w,
+                                    target_h,
+                                );
                                 let preview_fps =
                                     requested_fps.unwrap_or_else(|| camera_preview_fps(is_s26, tx.raw_still, new_role));
                                 logi!(
@@ -2603,12 +2620,14 @@ mod tests {
 
     #[test]
     fn s26_preview_uses_a_four_by_three_hal_preview_without_1920x1440() {
-        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, 1920, 1080), (1440, 1080));
-        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE3, 1920, 1080), (1440, 1080));
-        assert_eq!(camera_preview_request(true, false, OC_ROLE_WIDE, 1920, 1080), (1440, 1080));
-        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, 1440, 1080), (1440, 1080));
-        assert_eq!(camera_preview_request(true, true, OC_ROLE_TELE5, 1920, 1080), (1920, 1080));
-        assert_eq!(camera_preview_request(false, false, OC_ROLE_TELE5, 1920, 1080), (1920, 1080));
+        assert_eq!(camera_preview_request(true, false, OC_ROLE_WIDE, true, 1920, 1080), (1920, 1080));
+        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, true, 1920, 1080), (1440, 1080));
+        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, false, 1920, 1080), (1440, 1080));
+        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE3, false, 1920, 1080), (1440, 1080));
+        assert_eq!(camera_preview_request(true, false, OC_ROLE_WIDE, false, 1920, 1080), (1440, 1080));
+        assert_eq!(camera_preview_request(true, false, OC_ROLE_TELE5, false, 1440, 1080), (1440, 1080));
+        assert_eq!(camera_preview_request(true, true, OC_ROLE_TELE5, false, 1920, 1080), (1920, 1080));
+        assert_eq!(camera_preview_request(false, false, OC_ROLE_TELE5, false, 1920, 1080), (1920, 1080));
         assert_eq!(camera_preview_fps(true, false, OC_ROLE_TELE5), 60);
         assert_eq!(camera_preview_fps(true, true, OC_ROLE_TELE5), DEFAULT_FPS);
         assert_eq!(camera_preview_fps(true, false, OC_ROLE_WIDE), DEFAULT_FPS);
