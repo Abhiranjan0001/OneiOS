@@ -14,7 +14,8 @@
 //! the programs are built for API 30), the encoder is the first vendor encoder of the type, opened by its name, and a
 //! picture smaller than its smallest size, or not of its alignment, is coded at the next size it takes, the frame's
 //! last column and row repeated (the guest crops the SPS back). Without them: the type's first encoder at the
-//! picture's size. `encctl caps` prints what the phone's encoders say.
+//! picture's size. NV12 video prefers a hardware encoder that advertises the requested stream if the ordinary
+//! choice does not. `encctl caps` prints the basic encoder choices, before session-specific checks.
 //!
 //! The codec's input layout: its input format's "stride" and "slice-height" (MediaCodec's, after start) place the
 //! frame in the input buffer; a codec that says nothing gets the frame tightly packed.
@@ -609,6 +610,26 @@ pub fn coded_size(width: u32, height: u32, min: (u32, u32), align: (u32, u32)) -
     (up(width, min.0, align.0), up(height, min.1, align.1))
 }
 
+/// Keep a working selection if a codec advertised for this stream refuses
+/// configure. A named encoder must not be opened twice with the same options.
+#[cfg(any(target_os = "android", test))]
+fn open_stream<T>(
+    input: u32,
+    params: MediaCodecParams,
+    current: Option<&std::ffi::CStr>,
+    preferred: impl FnOnce() -> Option<std::ffi::CString>,
+    mut open: impl FnMut(Option<&std::ffi::CStr>) -> Option<T>,
+) -> Option<T> {
+    if input == crate::proto::MEDIA_PIXFMT_NV12 && params.low_latency {
+        if let Some(name) = preferred().filter(|name| !name.is_empty() && Some(name.as_c_str()) != current) {
+            if let Some(result) = open(Some(&name)) {
+                return Some(result);
+            }
+        }
+    }
+    open(current)
+}
+
 #[cfg(target_os = "android")]
 pub use ffi::{caps, Caps, NdkBackend};
 
@@ -744,6 +765,7 @@ mod ffi {
         find_next_encoder: FindNext,
         canonical_name: InfoName,
         is_vendor: InfoInt,
+        codec_type: Option<InfoInt>,
         is_format_supported: FormatSupported,
         video_caps: VideoCaps,
         widths: Range,
@@ -772,6 +794,8 @@ mod ffi {
                             c"AMediaCodecInfo_getCanonicalName",
                         )?),
                         is_vendor: std::mem::transmute::<*mut c_void, InfoInt>(sym(c"AMediaCodecInfo_isVendor")?),
+                        codec_type: sym(c"AMediaCodecInfo_getMediaCodecInfoType")
+                            .map(|p| std::mem::transmute::<*mut c_void, InfoInt>(p)),
                         is_format_supported: std::mem::transmute::<*mut c_void, FormatSupported>(sym(
                             c"AMediaCodecInfo_isFormatSupported",
                         )?),
@@ -897,6 +921,42 @@ mod ffi {
         })
         .as_ref()
         .map_err(|e| *e)
+    }
+
+    // API 36 can distinguish a hardware encoder from vendor software.
+    // Query the actual input and rate at session open. A missing symbol or
+    // inconclusive answer preserves the ordinary codec selection.
+    fn hardware_nv12(codec: u32, w: u32, h: u32, params: MediaCodecParams, current: Option<&Caps>) -> Option<CString> {
+        const HARDWARE_ACCELERATED: i32 = 2; // AMediaCodecType_HARDWARE_ACCELERATED
+        let store = store()?;
+        let codec_type = store.codec_type?;
+        set_open_step(1);
+        // SAFETY: the format is private to this call. Codec information is
+        // framework-owned, and the selected canonical name is copied out.
+        let selected = unsafe {
+            let f = format(codec, w, h, Some(COLOR_FORMAT_NV12), None);
+            AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_FRAME_RATE, params.fps);
+            AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_BIT_RATE, params.bitrate_bps);
+            let supported =
+                |info| codec_type(info) == HARDWARE_ACCELERATED && (store.is_format_supported)(info, f) == 1;
+            let mut selected = None;
+            if !current.is_some_and(|c| !c.name.is_empty() && supported(c.info as *const c_void)) {
+                let mut info = std::ptr::null();
+                while (store.find_next_encoder)(f, &mut info) == 0 && !info.is_null() {
+                    if supported(info) {
+                        let name = (store.canonical_name)(info);
+                        if !name.is_null() && !CStr::from_ptr(name).is_empty() {
+                            selected = Some(CStr::from_ptr(name).to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+            AMediaFormat_delete(f);
+            selected
+        };
+        set_open_step(0);
+        selected
     }
 
     /// A started MediaCodec encoder; stopped and deleted on drop.
@@ -1174,9 +1234,17 @@ mod ffi {
             }
             let first = resolve_codec_params(codec, cw, ch, config, true);
             let second = resolve_codec_params(codec, cw, ch, config, false);
-            let opened = MediaCodec::open(name, codec, false, first, cw, ch).or_else(|| {
-                (second != first).then(|| MediaCodec::open(name, codec, false, second, cw, ch)).flatten()
-            })?;
+            let opened = super::open_stream(
+                input,
+                first,
+                name,
+                || hardware_nv12(codec, cw, ch, first, caps),
+                |name| {
+                    MediaCodec::open(name, codec, false, first, cw, ch).or_else(|| {
+                        (second != first).then(|| MediaCodec::open(name, codec, false, second, cw, ch)).flatten()
+                    })
+                },
+            )?;
             let (c, stride, slice) = opened;
             let layout = Layout::new(if ten { 2 } else { 1 }, 1, width, height, cw, ch).with_rows(stride, slice);
             Some(Box::new(CodecSession::new(c, layout, if ten { Coding::TenAsEight } else { Coding::Eight })))
@@ -1542,6 +1610,46 @@ mod tests {
         assert!(!Layout::new(1, 1, 4, 2, 2, 2).place(&[0; 12], &mut to)); // a codec smaller than the frame
         assert!(!Layout::new(1, 1, 4, 4, 4, 4).place(&[0; 23], &mut to)); // a short frame
         assert!(!Layout::new(1, 1, 8, 8, 8, 8).place(&[0; 96], &mut to)); // a short buffer
+    }
+
+    #[test]
+    fn hardware_nv12_stream_keeps_the_previous_choice_as_a_single_fallback() {
+        use crate::proto::{MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, MEDIA_PIXFMT_P010};
+        let video = resolve_codec_params(MEDIA_PIXFMT_HEVC, 1920, 1080, &EncoderConfig::default(), true);
+        let still = resolve_codec_params(MEDIA_PIXFMT_HEVC, 512, 512, &EncoderConfig::default(), true);
+        for (input, params) in [(MEDIA_PIXFMT_P010, video), (MEDIA_PIXFMT_NV12, still)] {
+            let result = open_stream(
+                input,
+                params,
+                Some(c"vendor"),
+                || panic!("unrelated session"),
+                |n| Some(n.unwrap() == c"vendor"),
+            );
+            assert_eq!(result, Some(true));
+        }
+        for (preferred, success, expected) in [
+            (Some(c"hardware"), true, vec![c"hardware"]),
+            (Some(c"hardware"), false, vec![c"hardware", c"vendor"]),
+            (Some(c"vendor"), false, vec![c"vendor"]),
+            (None, true, vec![c"vendor"]),
+        ] {
+            let mut tried = Vec::new();
+            let result = open_stream(
+                MEDIA_PIXFMT_NV12,
+                video,
+                Some(c"vendor"),
+                || preferred.map(ToOwned::to_owned),
+                |n| {
+                    let name = n.unwrap();
+                    tried.push(name.to_owned());
+                    (success || name == c"vendor").then_some(())
+                },
+            );
+            assert_eq!(tried.iter().map(|n| n.as_c_str()).collect::<Vec<_>>(), expected);
+            assert!(result.is_some());
+        }
+        let fallback = open_stream(MEDIA_PIXFMT_NV12, video, None, || None, |n| Some(n.is_none()));
+        assert_eq!(fallback, Some(true));
     }
 
     #[test]

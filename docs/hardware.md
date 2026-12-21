@@ -276,7 +276,10 @@ the Android arm64 compile check cover this behavior. The change still needs a ph
 
 The [screen sender](port-handoff/airplay-mirroring.md) uses the same
 VideoToolbox service and [MediaCodec helper](../runtime/bridges/encoder/README.md)
-as Camera. Devices that supply the parameter sets only at format change now
+as Camera. On Android 16 the helper checks NV12 stream support at open and
+prefers hardware that accepts the requested dimensions and rates. It retains
+the ordinary codec choice if the framework cannot confirm another encoder
+or configuration fails. Devices that supply the parameter sets only at format change now
 provide the AVC or HEVC stream description with the first picture. On the
 phone, verify a receiver can decode the first picture and that the saved
 [ReplayKit recording](userland.md#screen-recording) plays through the end.

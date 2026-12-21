@@ -10,6 +10,15 @@ The native iKernel VideoToolbox bridge converts packed BGRA compositor frames to
 submitting 8-bit streaming input to this helper. The conversion respects the IOSurface's crop,
 stride, and visible offset and uses parallel strips. See [native runtime](../../../docs/native-runtime.md).
 
+On Android 16 and later, the helper checks NV12 video streams against
+the hardware encoder's advertised input, coded size, frame rate and bitrate
+at open. An existing matching hardware choice wins. If the first vendor
+encoder lacks that support, the helper tries an advertised hardware encoder
+by canonical name and retains the original open path if configuration fails.
+No new check runs on each frame. P010, still pictures, missing codec-store
+symbols and pre-16 Android keep their previous paths. See the
+[upstream selection](https://github.com/tiann/iDroid/commit/2ec513e1).
+
 On an output format change the Android helper reads [AVC](https://github.com/tiann/iDroid/commit/89f12b6e)
 parameter sets from separate `csd-0` and `csd-1` buffers or from a packed `csd-0`.
 [HEVC](https://github.com/tiann/iDroid/commit/2ec513e1) uses the three sets in

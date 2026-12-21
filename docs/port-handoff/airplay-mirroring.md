@@ -67,9 +67,17 @@ available. The host suite checks offsets, unchanged inputs, duplicate and
 truncated sets, first-picture timing, a separate configuration packet,
 a short destination and output release.
 
-From `runtime`, `cargo test --offline --locked -p oneencoder` passed 64
+The existing codec socket advertises the configured formats. OneiOS has
+one VideoToolbox service for the encoder and decoder. It does not install
+the APK's second camera socket endpoint or register a competing encoder.
+The Android 16 helper checks hardware acceleration and the NV12 format
+with the actual coded size, rate and bitrate at open. The existing vendor
+selection remains available if a query or hardware configure fails.
+This also covers AVC recording while leaving P010 and still pictures alone.
+
+From `runtime`, `cargo test --offline --locked -p oneencoder` passed 65
 checks with one ignored. Host and Android Clippy passed with warnings
-denied. The encoder bridge has not been phone-booted in this update.
+denied. Both Android arm64 encoder binaries linked. The encoder bridge has not been phone-booted in this update.
 
 ## VideoProcessing rate control
 
