@@ -57,3 +57,28 @@ Mali subpass ordering check into the driver table. It preserves all driver
 versions and the rasterization-order capability gate. The driver table tests
 cover the selection. The source check `tests::one_path` now passes without
 an exception. Host-tested only.
+
+## Maps rendering, XR10 alpha, and buffer-backed framebuffer fetch
+
+[0030](0030-pull-scaled-vertex-attributes.patch),
+[0034](0034-retire-scaled-vertex-refusals.patch), and
+[0036](0036-test-scaled-vertex-projection.patch) pull integer vertex attributes
+consumed as floats when fixed-function scaled vertex formats are unavailable
+(Maps route geometry), retire stale scaled-vertex refusals, and verify
+per-profile projections.
+
+[0031](0031-avoid-multisample-tile-reads-on-powervr.patch) routes multisample
+colour reads on PowerVR DXT build 6967606 through the attachment feedback path
+alongside the driver table from [0029](0029-table-mali-subpass-ordering.patch).
+
+[0032](0032-keep-xr10-surface-alpha-in-views-and-feedback.patch) pairs with
+[Reims 0026](../reims-vgpu/0026-fix-xr10-iosurface-alpha-across-texture-lifetimes.patch)
+to preserve App Library backdrop XR10 alpha across IOSurface views and
+feedback reads.
+
+[0033](0033-preserve-buffer-target-inputs.patch) and
+[0035](0035-keep-fetch-on-linear-retry.patch) keep input-attachment capability
+on linear buffer-backed render targets (including late layout retries) so
+multi-target framebuffer-fetch passes such as Google Maps 3D gradients no
+longer fail with `Unsupported(Draw { kind: FetchedAttachment })`. Host-tested
+only (including indexed MRT Radeon regressions).
