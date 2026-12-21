@@ -12,6 +12,23 @@ owns the DRM device and flips the panel itself with atomic KMS. The scanout link
 dma-buf file descriptors, each with its layout and an acquire fence, so xnuhost imports each buffer once as a DRM
 framebuffer and flips it with `IN_FENCE_FD`. Nothing reads, writes or copies a pixel on the CPU on either side.
 
+### Automatic profile startup
+
+With `ONEIOS_REQUIRE_METAL=1`, xnuhost waits for
+`gpu-host: hardware Metal ready on @oneios-ikernel-gpu` before it starts iKernel.
+The GPU host sends that line immediately before the ordinary listening line and
+only after it has a scanout window, Reims has opened a hardware Vulkan device
+for Metal, and the graphics device has completed its startup handshake.
+The selected Vulkan loader can be Turnip or Android's driver. Reims filters
+software and virtual devices before choosing a GPU. An older library without
+the hardware confirmation API fails this check. Install the GPU host and
+Reims library together from the same runtime.
+
+The readiness line proves device creation. To confirm on a phone, check for
+`reims-vgpu: hardware Metal via Vulkan on` with the GPU name, the readiness
+line and a presented frame, then verify the display and return to Android.
+Sessions without the requirement keep the ordinary listening handshake.
+
 ### Reims and guest connections
 
 [Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1)
