@@ -291,15 +291,24 @@ panel frames N in 10 s`). That fallback copied the 1600x2560 portrait frame
 onto the 2560x1600 KMS buffer without the turn the Reims pass applies (patch
 0016), so the panel showed the frame's top 1600 rows sideways, while touch
 stayed in portrait. From the next runtime the panel link turns a frame of the
-guest's size the same way, `(1 - y, x)`, in 32-pixel tiles on every thread of
-its strip pool (`runtime/xnuhost/src/ikernel_host/panel.rs`, host test
+guest's size the same way, `(1 - y, x)`, on every thread of its strip pool
+(`runtime/xnuhost/src/ikernel_host/panel.rs`, host test
 `a_turned_frame_matches_the_reims_x710_pass`). Touch needs no change: it is
 already in the guest's portrait coordinates and looked wrong only because the
 picture was turned. The turn is CPU work; the plain copy took about 3.5 ms a
-frame on 4 threads, and the turn's cost shows in the same `convert avg/max`
-field. Presenting NativeAdreno framebuffers
-through the GPU host's scanout instead is the next step. Not yet run on a
-tablet.
+frame on 4 threads. Presenting NativeAdreno framebuffers
+through the GPU host's scanout instead is the next step.
+
+Runtime 0.99.33 on the tablet showed the Lock Screen the right way up, but
+too slowly to unlock: `panel frames 37-75 in 10 s, convert avg/max
+17.56-22.26/30.67-61.37 ms on 4 threads`, against 3.5 ms for the plain copy,
+with the host CPU 562% busy of 800 and the SoC at 89 C. The turn wrote
+128-byte pieces of one panel row after another into the panel's
+write-combined DRM buffer. From the next runtime it writes each panel row in
+order, in 1 KiB runs gathered on the stack, 16 rows to a pass over the
+source's cache lines. Every frame is still a 16 MB copy over the panel link
+and a CPU turn, so this path stays slower than Reims; the GPU host's scanout
+is the fix for that. Not yet run on a tablet.
 
 The Android-side two-buffer readback passed on SM-X710. On 2026-12-21 the
 SM-X710 ran runtime 0.99.26 with iPadOS 27.3 (24C69): Calculator opened its

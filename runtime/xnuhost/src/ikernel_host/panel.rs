@@ -70,13 +70,20 @@ pub unsafe fn convert_rows(
     }
 }
 
-/// The side of the tiles [`turn_rows`] reads and writes: 32 rows of the source and of the panel stay in cache.
-const TURN_TILE: usize = 32;
+/// The panel rows [`turn_rows`] fills from one pass over the source: a source cache line holds 16 pixels, so 16 panel
+/// rows reuse each line from cache.
+const TURN_ROWS: usize = 16;
+/// The pixels [`turn_rows`] gathers before it writes them: the panel's buffer is written in 1 KiB runs, in order.
+const TURN_RUN: usize = 256;
 
 /// Converts the panel rows `rows` of a turned frame: `src` is the guest's portrait RGBA frame (`sw` x `sh`, packed),
 /// `dst` the landscape panel (B,G,R,X rows of `dst_stride` bytes, at least `dw` x `dh`). Panel pixel (x, y) takes guest
 /// pixel (sw - 1 - y, x), the Reims X710 pass's `(1 - y, x)` (ikernel-gpuhost/patches/reims-vgpu/0016), cut to both
-/// sizes. Tiled so the source's columns are read 32 rows at a time.
+/// sizes.
+///
+/// The panel's DRM buffer is write-combined: each panel row is written from its start to its end in [`TURN_RUN`]-pixel
+/// runs gathered on the stack (128-byte pieces of one row after another took 18-22 ms a frame on 4 threads on the
+/// X710). The source is read down its columns; [`TURN_ROWS`] panel rows in a group read the same source cache lines.
 ///
 /// # Safety
 /// `dst` must hold `dh` rows of `dst_stride` bytes; rows in `rows` are written by this call only.
@@ -90,18 +97,20 @@ pub unsafe fn turn_rows(
 ) {
     let x1 = dw.min(sh);
     let y1 = rows.end.min(dh).min(sw);
-    for ty in (rows.start..y1).step_by(TURN_TILE) {
-        let ty1 = (ty + TURN_TILE).min(y1);
-        for tx in (0..x1).step_by(TURN_TILE) {
-            let tx1 = (tx + TURN_TILE).min(x1);
-            for y in ty..ty1 {
+    let mut run = [0u32; TURN_RUN];
+    for group in (rows.start..y1).step_by(TURN_ROWS) {
+        for tx in (0..x1).step_by(TURN_RUN) {
+            let n = (x1 - tx).min(TURN_RUN);
+            for y in group..(group + TURN_ROWS).min(y1) {
                 let gx = sw - 1 - y;
-                // SAFETY: row y < dh of the destination, columns tx..tx1 < dw (the caller's contract).
-                let d = unsafe { std::slice::from_raw_parts_mut(dst.add(y * dst_stride + tx * 4), (tx1 - tx) * 4) };
-                for (o, x) in d.as_chunks_mut::<4>().0.iter_mut().zip(tx..tx1) {
-                    let i = (x * sw + gx) * 4;
-                    let px = rgba_to_bgrx(u32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]));
-                    o.copy_from_slice(&px.to_le_bytes());
+                for (k, px) in run[..n].iter_mut().enumerate() {
+                    let i = ((tx + k) * sw + gx) * 4;
+                    *px = rgba_to_bgrx(u32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]));
+                }
+                // SAFETY: row y < dh of the destination, columns tx..tx + n <= dw (the caller's contract).
+                let d = unsafe { std::slice::from_raw_parts_mut(dst.add(y * dst_stride + tx * 4), n * 4) };
+                for (o, px) in d.as_chunks_mut::<4>().0.iter_mut().zip(&run[..n]) {
+                    *o = px.to_le_bytes();
                 }
             }
         }
@@ -471,8 +480,8 @@ mod tests {
 
     #[test]
     fn a_turned_frame_matches_the_reims_x710_pass() {
-        // A portrait guest (sw x sh) on a landscape panel (dw = sh, dh = sw), more than one tile each way.
-        let (sw, sh) = (45usize, 71usize);
+        // A portrait guest (sw x sh) on a landscape panel (dw = sh, dh = sw): several row groups, two runs a row.
+        let (sw, sh) = (45usize, 300usize);
         let (dw, dh, stride) = (sh, sw, sh * 4 + 8);
         let src: Vec<u8> = (0..sw * sh * 4).map(|i| (i * 13 % 253) as u8).collect();
         let mut one = vec![0u8; stride * dh];
@@ -497,6 +506,7 @@ mod tests {
         assert_eq!(at(dw - 1, 0), guest(sw - 1, sh - 1));
         assert_eq!(at(dw - 1, dh - 1), guest(0, sh - 1));
         assert_eq!(at(37, 11), guest(sw - 1 - 11, 37));
+        assert_eq!(at(280, 20), guest(sw - 1 - 20, 280));
         // The padding past each row stays untouched.
         assert!((0..dh).all(|y| one[y * stride + dw * 4..(y + 1) * stride].iter().all(|b| *b == 0)));
     }
