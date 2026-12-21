@@ -2929,8 +2929,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   [scan timings and phone checks](gpu.md#native-aod-input-and-wake-latency).
 - Native network (`net_uplink.rs`) reports [Wi-Fi association](hardware.md#native-wi-fi-join-results)
   as soon as the supplicant completes the join. The worker checks the selection
-  number on every queued callback so a previous attempt cannot decide the
-  result of a password correction. DHCP has a separate deadline and
+  number on every queued callback. It also checks for a newer request when
+  publishing the result so a correction during a radio call stays pending.
+  The worker releases the queue lock before calling the radio or starting DHCP.
+  DHCP has a separate deadline and
   sends the address event after configuring the lease and routing. If the
   initial address request fails, the radio worker retries after 500 ms with exponential backoff
   up to 15 seconds. Link loss or power-off cancels the deadline. No second supplicant join is

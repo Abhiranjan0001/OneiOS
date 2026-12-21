@@ -295,6 +295,12 @@ older results, including a late success. State callbacks with a different
 network ID cannot update the new AP or complete its handshake. Host tests
 cover both retry orders and duplicate completion callbacks.
 
+One more host replay admitted the retry after the worker removed the
+original result from its queue. A failure already in progress could still
+return 21 for the new attempt. The worker now checks again when it updates
+the result and sends the event. An old success cannot start DHCP for a
+replacement join. The regression tests both directions of this race.
+
 The native host also matches the credential type when iOS asks for a
 network by name. In a synthetic scan the strongest access point was
 SAE-only at 6 GHz. The guest supplied a WPA2 key usable on a second

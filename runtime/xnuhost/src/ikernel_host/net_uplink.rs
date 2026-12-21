@@ -35,7 +35,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use super::awdl_link::{self, AwdlLink};
 use super::bt_link::RadioCoex;
@@ -2849,6 +2849,15 @@ impl Ctl {
         self.cv.notify_all();
     }
 
+    /// A single worker processes the commands in order. Any JOIN still in
+    /// the queue replaces this attempt. Keep admission and publication of
+    /// the result mutually exclusive, including the nonblocking event send.
+    /// Never hold this guard over a radio call, DHCP or another enqueue.
+    fn join_publication(&self) -> Option<MutexGuard<'_, VecDeque<Cmd>>> {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        (!queue.iter().any(|c| matches!(c, Cmd::Join(_)))).then_some(queue)
+    }
+
     /// Sends one kernel event to every subscriber whose filter takes it. Never blocks: a subscriber whose socket is
     /// full loses the event (counted, the first ones logged).
     fn post(&self, vendor: u32, class: u32, subclass: u32, code: u32, data: &[u8]) {
@@ -2950,6 +2959,9 @@ impl Ctl {
                     Ok(mut j) => j.wipe(),
                     Err(e) => return Some((e, Vec::new())),
                 }
+                // The worker must see the replacement as soon as the guest
+                // can see ASSOC_RUNNING, even mid-callback on the other thread.
+                let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
                 if !self.with_live(|l| l.powered) {
                     self.with_live(|l| l.assoc_result = ASSOC_FAILED);
                     if req.modern {
@@ -2966,7 +2978,9 @@ impl Ctl {
                         l.link = LINK_AUTH;
                     }
                 });
-                self.enqueue(Cmd::Join(req));
+                queue.push_back(Cmd::Join(req));
+                drop(queue);
+                self.cv.notify_all();
                 Some((0, Vec::new()))
             }
             CTL_OP_DISCONNECT => {
@@ -3070,17 +3084,9 @@ impl Worker {
                 if selection != self.radio.selection() {
                     return;
                 }
-                // The result may also be just ahead of the replacement JOIN.
-                // Admission already marked the new guest request as running.
-                if self.pending.is_some()
-                    && self
-                        .ctl
-                        .queue
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .iter()
-                        .any(|c| matches!(c, Cmd::Join(_)))
-                {
+                // Avoid even attempting a radio retry for a superseded join.
+                // Radio calls can block, so check again at publication.
+                if self.pending.is_some() && self.ctl.join_publication().is_none() {
                     return;
                 }
                 self.supplicant_event(ev);
@@ -3259,11 +3265,7 @@ impl Worker {
         // SET_POWER is asynchronous. A join admitted before the worker turned the radio off
         // must still finish the guest request without starting the supplicant.
         if !self.ctl.with_live(|l| l.powered) {
-            self.ctl.with_live(|l| {
-                l.assoc_result = ASSOC_FAILED;
-                l.set_down();
-            });
-            self.post_assoc_done(ASSOC_FAILED, req.modern, req.bssid);
+            self.publish_failure(ASSOC_FAILED, req.modern, req.bssid);
             return;
         }
         let Ok(mut join) = req.to_ow_join() else { return };
@@ -3325,23 +3327,24 @@ impl Worker {
             }
             Err(e) => {
                 loge!("ikernel: wifi control: join could not start: errno {}", -e);
-                self.ctl.with_live(|l| {
-                    l.assoc_result = ASSOC_FAILED;
-                    l.set_down();
-                });
-                self.post_assoc_done(ASSOC_FAILED, modern, bssid);
+                self.publish_failure(ASSOC_FAILED, modern, bssid);
             }
         }
     }
 
     fn join_failed(&mut self, result: u8) {
         let Some(p) = self.pending.take() else { return };
+        self.publish_failure(result, p.modern, p.bssid);
+    }
+
+    fn publish_failure(&self, result: u8, modern: bool, bssid: [u8; 6]) {
+        let Some(_admission) = self.ctl.join_publication() else { return };
         self.ctl.with_live(|l| {
             l.assoc_result = result;
             l.set_down();
         });
         logi!("ikernel: wifi control: join failed (result {})", result);
-        self.post_assoc_done(result, p.modern, p.bssid);
+        self.post_assoc_done(result, modern, bssid);
     }
 
     fn post_assoc_done(&self, result: u8, modern: bool, bssid: [u8; 6]) {
@@ -3370,9 +3373,12 @@ impl Worker {
         match ev {
             SupEvent::Joined => {
                 let Some((ap, freq)) = self.radio.association() else { return };
+                let ctl = self.ctl.clone();
+                let Some(admission) = ctl.join_publication() else { return };
                 let Some(p) = self.pending.take() else { return };
                 let bssid = if ap != [0; 6] { ap } else { p.bssid };
                 self.joined(&p, bssid, freq);
+                drop(admission);
                 if let Some(link) = self.radio.configure(&p.ssid, (bssid != [0; 6]).then_some(bssid)) {
                     self.update_address(Some(&link));
                 }
@@ -4815,6 +4821,49 @@ mod tests {
             step(&mut worker);
             assert_eq!(ctl.live_snapshot().assoc_result, ASSOC_FAILED);
             assert!(worker.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn retry_admitted_while_a_previous_callback_is_running_keeps_its_own_result() {
+        let good = jreq(b"Home", KEY_PASSPHRASE, b"test-only", true).encode();
+        let bad = jreq(b"Home", KEY_PASSPHRASE, b"wrongpass", true).encode();
+        for (previous, retry, expected) in [(&bad, &good, ASSOC_OK), (&good, &bad, ASSOC_BAD_KEY)] {
+            let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let sink = SupSink::new();
+            sink.forward_to(&ctl);
+            let mut worker = Worker {
+                ctl: ctl.clone(),
+                radio: Box::new(FakeRadio {
+                    log: log.clone(),
+                    sink,
+                    scan: Vec::new(),
+                    selection: 0,
+                    address_ready: None,
+                }),
+                pending: None,
+                reuse_done_at: None,
+                next_sample: None,
+                signal_sent: None,
+            };
+            let next = || ctl.queue.lock().unwrap().pop_front().unwrap();
+            assert_eq!(ctl.request(-1, CTL_OP_JOIN, previous).unwrap().0, 0);
+            worker.handle(next());
+            let Cmd::Sup(id, event) = next() else { panic!("missing radio callback") };
+            assert_eq!(id, worker.radio.selection());
+            assert!(ctl.queue.lock().unwrap().is_empty());
+            // The server thread can admit a retry once the worker has already
+            // dequeued and accepted the callback, before it publishes a result.
+            assert_eq!(ctl.request(-1, CTL_OP_JOIN, retry).unwrap().0, 0);
+            worker.supplicant_event(event);
+            assert_eq!(ctl.live_snapshot().assoc_result, ASSOC_RUNNING);
+            assert!(!log.lock().unwrap().iter().any(|s| s.starts_with("configure")));
+            worker.handle(next());
+            worker.handle(next());
+            let live = ctl.live_snapshot();
+            assert_eq!(live.assoc_result, expected);
+            assert_eq!(live.ipv4.is_some(), expected == ASSOC_OK);
         }
     }
 
