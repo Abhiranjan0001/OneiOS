@@ -261,6 +261,18 @@ Host tests compare fresh and indexed mappings and changes in file identity. An
 isolated VM test exercises both halves of the address space and the retained range.
 No device speedup has been measured.
 
+## Mac directory descriptors
+
+[iDroid #3895](https://github.com/tiann/iDroid/commit/f60582e2) avoids walking a
+sealed System directory again for `fchdir`, `__pthread_fchdir` and
+`getattrlistbulk`. The descriptor must identify an in-root parent. Truncated
+descriptor paths fail. Deleted and writable paths including `/usr/local`,
+`/System/Volumes` and `/System/Library/Caches` stay on the component walker.
+An immutable directory's inode is read once per bulk call that requests the
+parent. A thread-local cwd keeps checking inode and device on relative lookups.
+Linux tests cover both current-directory scopes, bulk results and rejection
+outside the root. Android linked. Not booted.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex
