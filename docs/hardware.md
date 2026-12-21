@@ -3931,9 +3931,11 @@ uid 0, section 6 "Missing, unknown").
 
 **Update (issue #444; host-tested, not booted):** `Bridge::start_devices()` previously called `MicLink::start()` twice
 and stored the second instance over the first; dropping the first instance unlinked the shared `mic-pcm.fifo` and
-`mic-demand.fifo` files right after the second instance created them, causing `audiomxd` to receive `EACCES` (`errno 13`,
-`iOS has no microphone`). `Bridge::start_devices()` now starts `MicLink` once (and stops any prior instance before
+`mic-demand.fifo` files right after the second instance created them, leaving the driver without
+its FIFOs. `Bridge::start_devices()` now starts `MicLink` once (and stops any prior instance before
 creating a replacement), and `MicLink::stop()` only unlinks the FIFOs when it actually stops a running worker thread.
+
+**Microphone device opens ([#453](https://github.com/akshaynexus/OneiOS/issues/453), [#460](https://github.com/akshaynexus/OneiOS/issues/460), host-tested, not booted).** The Fold5 and S25 Ultra logs on 0.1.108 show `audiomxd: pcm REFUSED` with errno 13. Duplicate dispatch entries passed Darwin `O_NONBLOCK` (0x4) to a Linux flag check before opening either FIFO. Both devices now use the translated flags. Only iPhone `/usr/libexec/audiomxd` can open the private, single-link, owner-only FIFOs. Verify `audiomxd: pcm opened` and `audiomxd: demand opened` after staging the updated iKernel, then check recorded audio.
 
 ### iKernel: VirtualAudio's sources are refused (fix-ikernel-mic-sources, 2026-12-19; host-tested, not booted)
 
