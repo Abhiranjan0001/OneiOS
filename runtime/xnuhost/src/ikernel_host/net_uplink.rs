@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use onebridges::wifi::nl;
 use onebridges::wifi::proto::{OwJoin, OW_SECURITY_AUTO, OW_SECURITY_OPEN};
-use onebridges::wifi::supplicant::{security_parse, Event as SupEvent, Supplicant};
+use onebridges::wifi::supplicant::{security_parse, Event as SupEvent, SelectionEventFn, Supplicant};
 use onebridges::wifi::{chip, wlan};
 use onecell::uplink::{kind_of, Kind as UplinkKind};
 use xh_core::{loge, logi};
@@ -269,8 +269,8 @@ impl NetUplink {
                     loge!("ikernel: net uplink: cannot bring {} UP (errno {})", ifname, -rc);
                 }
             }
-            // Supplicant::open() issues STA_DISCONNECT and removes One UI's saved networks so iOS gets a clean radio.
-            supplicant = Supplicant::open(ifname, 8000, Some(sink.callback()));
+            // Opening the supplicant disconnects and clears One UI's networks so iOS gets a clean radio.
+            supplicant = Supplicant::open_for_joins(ifname, 8000, Some(sink.callback()));
             flush_iface_ipv4(ifname);
             ps = disable_power_save(ifname, &mut restore, false);
             rtpm = pin_wifi_runtime_pm(ifname, &mut restore);
@@ -2666,6 +2666,10 @@ trait Radio: Send {
     fn scan(&mut self, ssid: Option<&[u8]>) -> Result<Vec<ScannedBss>, i32>;
     /// Starts a join; the result comes as `SupEvent::Joined` / `JoinFailed`.
     fn join(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32>;
+    /// Identifies callbacks for the most recent selection, independent of the AP.
+    fn selection(&self) -> u64 {
+        0
+    }
     /// Only while scanning for a selected AP, before authentication starts.
     fn reselect(&mut self) -> bool {
         false
@@ -2699,7 +2703,7 @@ enum Cmd {
     ScanReused,
     Join(JoinRequest),
     Disconnect,
-    Sup(SupEvent),
+    Sup(u64, SupEvent),
 }
 
 #[derive(Default)]
@@ -3062,7 +3066,25 @@ impl Worker {
             }
             Cmd::Join(req) => self.join(req),
             Cmd::Disconnect => self.disconnect(),
-            Cmd::Sup(ev) => self.supplicant_event(ev),
+            Cmd::Sup(selection, ev) => {
+                if selection != self.radio.selection() {
+                    return;
+                }
+                // The result may also be just ahead of the replacement JOIN.
+                // Admission already marked the new guest request as running.
+                if self.pending.is_some()
+                    && self
+                        .ctl
+                        .queue
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .iter()
+                        .any(|c| matches!(c, Cmd::Join(_)))
+                {
+                    return;
+                }
+                self.supplicant_event(ev);
+            }
         }
     }
 
@@ -3376,8 +3398,12 @@ impl Worker {
                 self.join_failed(result);
             }
             SupEvent::Disconnected { code } => {
-                // During a join the supplicant reports the old link's end too: the join's own result follows.
-                if self.pending.is_none() && self.ctl.with_live(|l| l.link == LINK_UP) {
+                // The bridge emits Disconnected only after COMPLETED. If the
+                // link was already gone when Joined ran, it had no AP snapshot.
+                if self.pending.is_some() {
+                    self.radio.leave();
+                    self.join_failed(ASSOC_FAILED);
+                } else if self.ctl.with_live(|l| l.link == LINK_UP) {
                     logi!("ikernel: wifi control: link down (reason {})", code);
                     self.radio.link_lost();
                     self.left(true, code);
@@ -3757,15 +3783,15 @@ impl SupSink {
         Arc::new(SupSink { forward: Mutex::new(None) })
     }
 
-    fn callback(self: &Arc<Self>) -> Box<dyn Fn(SupEvent) + Send + Sync> {
+    fn callback(self: &Arc<Self>) -> SelectionEventFn {
         let s = self.clone();
-        Box::new(move |ev| s.push(ev))
+        Box::new(move |selection, ev| s.push(selection, ev))
     }
 
-    fn push(&self, ev: SupEvent) {
+    fn push(&self, selection: u64, ev: SupEvent) {
         let fwd = self.forward.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(Weak::upgrade);
         if let Some(ctl) = fwd {
-            ctl.enqueue(Cmd::Sup(ev));
+            ctl.enqueue(Cmd::Sup(selection, ev));
         }
     }
 
@@ -3798,7 +3824,7 @@ impl Drop for RealRadio {
 impl RealRadio {
     fn supplicant(&mut self) -> Result<&mut Supplicant, i32> {
         if self.supplicant.is_none() {
-            self.supplicant = Supplicant::open(&self.ifname, 8000, Some(self.sink.callback()));
+            self.supplicant = Supplicant::open_for_joins(&self.ifname, 8000, Some(self.sink.callback()));
         }
         self.supplicant.as_mut().ok_or(-libc::ENODEV)
     }
@@ -3903,6 +3929,10 @@ impl Radio for RealRadio {
 
     fn join(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32> {
         self.supplicant()?.join_selected(join, ies)
+    }
+
+    fn selection(&self) -> u64 {
+        self.supplicant.as_ref().map_or(0, Supplicant::selection)
     }
 
     fn reselect(&mut self) -> bool {
@@ -4643,7 +4673,7 @@ mod tests {
         log: Arc<Mutex<Vec<String>>>,
         sink: Arc<SupSink>,
         scan: Vec<ScannedBss>,
-        wrong_password_ssid: Vec<u8>,
+        selection: u64,
         address_ready: Option<std::sync::mpsc::Receiver<()>>,
     }
 
@@ -4654,10 +4684,14 @@ mod tests {
     }
 
     impl Radio for FakeRadio {
+        fn selection(&self) -> u64 {
+            self.selection
+        }
         fn association(&self) -> Option<([u8; 6], u32)> {
             Some(([0; 6], 0))
         }
         fn reselect(&mut self) -> bool {
+            self.selection += 1;
             self.note("automatic".into());
             true
         }
@@ -4676,10 +4710,14 @@ mod tests {
                 join.key_length,
                 ies.is_some()
             ));
-            if join.ssid() == self.wrong_password_ssid.as_slice() {
-                self.sink.push(SupEvent::JoinFailed { status: onebridges::wifi::proto::OW_JOIN_AUTH, code: 15 });
+            self.selection += 1;
+            if join.key() == b"wrongpass" {
+                self.sink.push(
+                    self.selection,
+                    SupEvent::JoinFailed { status: onebridges::wifi::proto::OW_JOIN_AUTH, code: 15 },
+                );
             } else {
-                self.sink.push(SupEvent::Joined);
+                self.sink.push(self.selection, SupEvent::Joined);
             }
             Ok(())
         }
@@ -4719,6 +4757,68 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_result_cannot_finish_a_replacement_join_to_the_same_ap() {
+        let bad = jreq(b"Home", KEY_PASSPHRASE, b"wrongpass", true).encode();
+        let good = jreq(b"Home", KEY_PASSPHRASE, b"test-only", true).encode();
+        for (first, retry, expected, result_first) in [
+            (&bad, &good, ASSOC_OK, false),
+            (&good, &bad, ASSOC_BAD_KEY, false),
+            (&bad, &good, ASSOC_OK, true),
+            (&good, &bad, ASSOC_BAD_KEY, true),
+        ] {
+            let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
+            let sink = SupSink::new();
+            sink.forward_to(&ctl);
+            let mut worker = Worker {
+                ctl: ctl.clone(),
+                radio: Box::new(FakeRadio {
+                    log: Arc::new(Mutex::new(Vec::new())),
+                    sink,
+                    scan: Vec::new(),
+                    selection: 0,
+                    address_ready: None,
+                }),
+                pending: None,
+                reuse_done_at: None,
+                next_sample: None,
+                signal_sent: None,
+            };
+            let step = |worker: &mut Worker| {
+                let cmd = ctl.queue.lock().unwrap().pop_front().unwrap();
+                worker.handle(cmd);
+            };
+            assert_eq!(ctl.request(-1, CTL_OP_JOIN, first).unwrap().0, 0);
+            if result_first {
+                step(&mut worker); // old callback is queued before the replacement
+            }
+            assert_eq!(ctl.request(-1, CTL_OP_JOIN, retry).unwrap().0, 0);
+            step(&mut worker);
+            assert_eq!(ctl.live_snapshot().assoc_result, ASSOC_RUNNING);
+            step(&mut worker);
+            if !result_first {
+                step(&mut worker); // old callback is queued behind the replacement
+            }
+            worker.handle(Cmd::Sup(1, SupEvent::Disconnected { code: 3 }));
+            assert_eq!(ctl.live_snapshot().assoc_result, ASSOC_RUNNING);
+            assert!(worker.pending.is_some());
+            step(&mut worker); // replacement result
+            let live = ctl.live_snapshot();
+            assert_eq!(live.assoc_result, expected);
+            assert_eq!(live.ipv4.is_some(), expected == ASSOC_OK);
+            assert!(worker.pending.is_none());
+
+            // A current link can disappear before the worker sees COMPLETED.
+            // Its disconnect must finish the request, even if Joined is queued.
+            assert_eq!(ctl.request(-1, CTL_OP_JOIN, &good).unwrap().0, 0);
+            step(&mut worker);
+            worker.handle(Cmd::Sup(3, SupEvent::Disconnected { code: 3 }));
+            step(&mut worker);
+            assert_eq!(ctl.live_snapshot().assoc_result, ASSOC_FAILED);
+            assert!(worker.pending.is_none());
+        }
+    }
+
+    #[test]
     fn automatic_reselection_only_before_auth_and_inside_the_first_join_deadline() {
         use onebridges::wifi::proto::{OW_JOIN_AUTH, OW_JOIN_NO_NETWORK};
         let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
@@ -4729,7 +4829,7 @@ mod tests {
                 log: log.clone(),
                 sink: SupSink::new(),
                 scan: Vec::new(),
-                wrong_password_ssid: Vec::new(),
+                selection: 0,
                 address_ready: None,
             }),
             pending: None,
@@ -4778,7 +4878,7 @@ mod tests {
                 log: log.clone(),
                 sink: SupSink::new(),
                 scan: Vec::new(),
-                wrong_password_ssid: Vec::new(),
+                selection: 0,
                 address_ready: None,
             }),
             pending: None,
@@ -4827,13 +4927,7 @@ mod tests {
         sink.forward_to(&ctl);
         let mut worker = Worker {
             ctl: ctl.clone(),
-            radio: Box::new(FakeRadio {
-                log: log.clone(),
-                sink,
-                scan: Vec::new(),
-                wrong_password_ssid: Vec::new(),
-                address_ready: None,
-            }),
+            radio: Box::new(FakeRadio { log: log.clone(), sink, scan: Vec::new(), selection: 0, address_ready: None }),
             pending: None,
             reuse_done_at: None,
             next_sample: None,
@@ -4967,7 +5061,7 @@ mod tests {
             log: log.clone(),
             sink: sink.clone(),
             scan: scan.clone(),
-            wrong_password_ssid: b"Locked".to_vec(),
+            selection: 0,
             address_ready: Some(address_ready),
         });
         // Clean unassociated handoff: powered ON, LINK_IDLE, no inherited Android SSID or IPv4.

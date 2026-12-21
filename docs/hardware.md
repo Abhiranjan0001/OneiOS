@@ -288,6 +288,13 @@ check that `wifi: supplicant: completed: joined` is followed promptly by
 `wifi control: join done: associated`, then check for an acknowledged lease,
 working DNS and traffic. Also test a rejected password and a correct retry.
 
+In a host test, a rejection queued behind a second join to the same network
+returned 21 (bad key) for the new password. The supplicant bridge now tags
+each queued result with the selection that produced it. The worker ignores
+older results, including a late success. State callbacks with a different
+network ID cannot update the new AP or complete its handshake. Host tests
+cover both retry orders and duplicate completion callbacks.
+
 The native host also matches the credential type when iOS asks for a
 network by name. In a synthetic scan the strongest access point was
 SAE-only at 6 GHz. The guest supplied a WPA2 key usable on a second

@@ -56,6 +56,8 @@ can select a specific AP or prefer strong 5 GHz on a compatible automatic join. 
 the transient selection before DHCP. The completed supplicant callback supplies
 the AP and frequency for immediate link notification. DHCP publishes the
 address separately and initial address retries preserve the association.
+State callbacks for another network ID are ignored. Each new selection gets
+its own number so a queued result cannot complete a later password retry.
 The [guest join result](../../docs/hardware.md#native-wi-fi-join-results) comes from a fresh
 control reply, even if iOS read the previous state just before the completion event.
 On a wildcard join, a WPA2 key can use a matching recent RSN access point
