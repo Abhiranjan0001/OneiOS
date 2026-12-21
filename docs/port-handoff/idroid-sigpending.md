@@ -28,6 +28,12 @@ thread, repeated queries, internal signal filtering, overlapping queue
 bits and an unaligned output buffer with sentinel bytes on both sides.
 The Linux test consumes its own test signal and restores the original mask.
 
+Running `runtime/ikernel/test-host.sh -- --test-threads=8 signals:: bsd_misc::`
+alone exposed a separate test setup error. Even an unknown thread port
+requires the IPC tables during name lookup. The suspension test now
+initializes those tables under the shared test lock. It passed alone and
+as part of the 15 focused tests.
+
 Phone not booted. Sessions 63, 65 and 66 contain no `sigpending` trace
 that ties this compatibility fix to a reported phone symptom. To verify
 on a phone, stage the matching runtime including `bin/ikernel` and check

@@ -3007,6 +3007,10 @@ mod tests {
 
     #[test]
     fn suspend_and_state_reject_unknown_port() {
+        // Even an unknown port name is resolved under the shared IPC lock.
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        crate::ipc::init(1);
         assert_eq!(thread_suspend_port(0), 4);
         assert_eq!(thread_resume_port(0), 4);
         let mut out = [0u32; 70];
