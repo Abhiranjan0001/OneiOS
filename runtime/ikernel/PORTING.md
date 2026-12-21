@@ -143,6 +143,24 @@ port implementation here. Host tests use real shared and private mappings with
 guard pages, including two writes in the same 16 KiB page. Android linked,
 no device run.
 
+## Memory pressure after a restart
+
+The 0.1.110 capture logged 35 jetsam kills, four of MercuryPosterExtension.
+The last two were 20.69 seconds apart at levels 10 and 11.
+[iDroid #3856](https://github.com/tiann/iDroid/commit/b4fb2650)
+backs off repeated successful kills of one executable from 20 to 640 seconds.
+A quiet path resets after two intervals. Severe pressure still uses 20 seconds.
+When the One UI return reserve is at risk a fallback pass can use that same floor
+after other candidates in the tier. The 12% and 6% thresholds, 8/16 process limits,
+camera and protected-daemon exclusions, WebKit rules and reserve are unchanged.
+
+On macOS, [#3982](https://github.com/tiann/iDroid/commit/1410b2f9)
+and [#4027](https://github.com/tiann/iDroid/commit/861e890d) keep attached
+wallpapers and interactive panes until severe pressure or the last reserve pass.
+Host tests cover doubling, saturation, emergency reuse, reset, bounded eviction
+and extension selection. Android linked, no device comparison yet. Check repeated
+`ikernel: jetsam:` paths and intervals, memory level and the return log together.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

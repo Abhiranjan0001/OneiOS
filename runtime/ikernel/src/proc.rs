@@ -1844,19 +1844,68 @@ struct Victim {
     pid: i32,
     host: i32,
     tier: c_int,
-    path: [u8; 256],
+    path: [u8; 512],
 }
 
 #[derive(Clone, Copy)]
 struct ShedEntry {
     hash: u64,
     at_ns: i64,
+    again: u8,
 }
 
 const kCooldownCap: usize = 512;
 const kCooldownNs: i64 = 20_000_000_000;
 static g_shed_last_ns: AtomicI64 = AtomicI64::new(0);
-static g_shed: Global<[ShedEntry; kCooldownCap]> = Global::new([ShedEntry { hash: 0, at_ns: 0 }; kCooldownCap]);
+struct ShedHistory([ShedEntry; kCooldownCap]);
+static SHED: std::sync::Mutex<ShedHistory> = std::sync::Mutex::new(ShedHistory::new());
+
+impl ShedHistory {
+    const fn new() -> Self {
+        Self([ShedEntry { hash: 0, at_ns: 0, again: 0 }; kCooldownCap])
+    }
+
+    fn key(path: &[u8]) -> u64 {
+        path.iter().fold(1469598103934665603u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(1099511628211)).max(1)
+    }
+
+    // The usual pass prefers paths which have stayed away. Under pressure
+    // on the One UI reserve, retain a second chance at the old 20 s floor.
+    // This preserves the whole existing relief budget before moving up a tier.
+    fn pass(&self, hash: u64, now: i64, severe: bool, reserve: bool) -> Option<bool> {
+        let Some(e) = self.0.iter().find(|e| e.hash == hash) else { return Some(false) };
+        let elapsed = now.saturating_sub(e.at_ns);
+        if elapsed < kCooldownNs {
+            return None;
+        }
+        if severe || elapsed >= kCooldownNs << e.again {
+            return Some(false);
+        }
+        reserve.then_some(true)
+    }
+
+    fn record(&mut self, hash: u64, now: i64) {
+        let mut oldest = 0;
+        for i in 0..self.0.len() {
+            if self.0[i].hash == hash {
+                let e = &mut self.0[i];
+                let elapsed = now.saturating_sub(e.at_ns);
+                let wait = kCooldownNs << e.again;
+                if elapsed >= 2 * wait {
+                    e.again = 0;
+                } else if elapsed >= wait {
+                    e.again = (e.again + 1).min(5);
+                }
+                e.at_ns = now;
+                return;
+            }
+            if self.0[oldest].hash != 0 && (self.0[i].hash == 0 || self.0[i].at_ns < self.0[oldest].at_ns) {
+                oldest = i;
+            }
+        }
+        self.0[oldest] = ShedEntry { hash, at_ns: now, again: 0 };
+    }
+}
 
 thread_local! {
     static t_victims: RefCell<Vec<Victim>> = const { RefCell::new(Vec::new()) };
@@ -1866,10 +1915,28 @@ thread_local! {
 // Prefer restartable extensions, but keep these helpers eligible whenever
 // available memory has fallen into the One UI return reserve (iDroid #1862).
 fn pressure_tier(path: &[u8], severe: bool, reserve_at_risk: bool) -> Option<c_int> {
-    if find(path, b".appex/").is_some() {
+    pressure_tier_for(path, severe, reserve_at_risk, loader::is_macos())
+}
+
+fn pressure_tier_for(path: &[u8], severe: bool, reserve_at_risk: bool, mac: bool) -> Option<c_int> {
+    if let Some(end) = find(path, b".appex/") {
         let name = path.rsplit(|b| *b == b'/').next()?;
         if matches!(name, b"com.apple.WebKit.WebContent" | b"com.apple.WebKit.Networking" | b"com.apple.WebKit.GPU") {
             return (severe || reserve_at_risk).then_some(1);
+        }
+        if mac && !severe {
+            let bundle = path[..end].rsplit(|&b| b == b'/').next()?;
+            let wallpaper = path.starts_with(b"/System/Library/ExtensionKit/Extensions/")
+                && matches!(bundle, b"Wallpaper" | b"WallpaperImageExtension" | b"WallpaperAerialsExtension");
+            if wallpaper
+                || ![b"Widget".as_slice(), b"Poster", b"Wallpaper", b"Complication"]
+                    .iter()
+                    .any(|kind| find(bundle, kind).is_some())
+            {
+                // Attached settings panes and wallpaper providers stay live
+                // except as a last resort to protect return or at severe pressure.
+                return reserve_at_risk.then_some(2);
+            }
         }
         return Some(0);
     }
@@ -1962,22 +2029,22 @@ fn shed_under_pressure() {
                 }
                 let gp = cbuf(&(*p).path).to_bytes();
                 let Some(tier) = pressure_tier(gp, severe, reserve_at_risk) else { continue };
-                let mut v = Victim { pid: (*p).pid, host: (*p).host_pid, tier, path: [0; 256] };
+                let mut v = Victim { pid: (*p).pid, host: (*p).host_pid, tier, path: [0; 512] };
                 copy_cstr(&mut v.path, gp);
                 victims.push(v);
             }
         }
-        // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
-        // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
-        // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
-        // and entries are recorded only after a successful kill.
+        // One batch a tick. Keep a full 20 s history even at 16 kills/s.
+        // A delayed scan can overlap the next second, so guard the table too.
         let budget = if severe { 16 } else { 8 };
         let mut killed = 0;
-        // SAFETY: serialized by g_shed_last_ns CAS (at most one caller per second).
-        let shed = unsafe { &mut *g_shed.get() };
-        for tier in 0..=1 {
+        let mut history = SHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (tier, fallback) in [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
             if killed >= budget {
                 break;
+            }
+            if fallback && (!reserve_at_risk || severe) {
+                continue;
             }
             for v in victims.iter() {
                 if killed >= budget {
@@ -1986,36 +2053,15 @@ fn shed_under_pressure() {
                 if v.tier != tier {
                     continue;
                 }
-                let mut vh: u64 = 1469598103934665603;
-                for &b in cbuf(&v.path).to_bytes() {
-                    vh ^= u64::from(b);
-                    vh = vh.wrapping_mul(1099511628211);
-                }
-                if vh == 0 {
-                    vh = 1;
-                }
-                let mut recent = false;
-                let mut free_slot: isize = -1;
-                for (j, entry) in shed.iter().enumerate() {
-                    if entry.hash == vh && now - entry.at_ns < kCooldownNs {
-                        recent = true;
-                        break;
-                    }
-                    if free_slot < 0 && (entry.hash == 0 || now - entry.at_ns >= kCooldownNs) {
-                        free_slot = j as isize;
-                    }
-                }
-                if recent {
+                let key = ShedHistory::key(cbuf(&v.path).to_bytes());
+                if history.pass(key, now, severe, reserve_at_risk) != Some(fallback) {
                     continue;
                 }
                 if send_kill(v.pid, Some(v.host), KillRequest::jetsam()).is_err() {
                     continue;
                 }
                 killed += 1;
-                if free_slot >= 0 {
-                    shed[free_slot as usize].hash = vh;
-                    shed[free_slot as usize].at_ns = now;
-                }
+                history.record(key, now);
                 // SAFETY: t is the live shared process table.
                 let lvl = unsafe { (*t).mem_level.load(Ordering::SeqCst) };
                 logf!(
@@ -4220,6 +4266,54 @@ pub(crate) mod tests {
         for sig in [32u64, 33, 64, u64::from(u32::MAX), u64::MAX] {
             assert_eq!(kill(&mut ctx, &[0x7fff_fff0, sig, 0]), Sys::fail(d::EINVAL_), "signal {sig}");
             assert_eq!(kill(&mut ctx, &[(-1i32) as u64, sig, 0]), Sys::fail(d::EINVAL_), "signal {sig}");
+        }
+    }
+
+    #[test]
+    fn repeated_pressure_backs_off_without_spending_the_return_reserve() {
+        let mut history = ShedHistory::new();
+        let k = ShedHistory::key(b"/MercuryPosterExtension.appex/MercuryPosterExtension");
+        let mut now = 0;
+        for exponent in [0, 1, 2, 3, 4, 5, 5] {
+            assert_eq!(history.pass(k, now, false, false), Some(false));
+            history.record(k, now);
+            let wait = kCooldownNs << exponent;
+            assert_eq!(history.pass(k, now + wait - 1, false, false), None);
+            assert_eq!(history.pass(k, now + kCooldownNs - 1, true, true), None);
+            assert_eq!(history.pass(k, now + kCooldownNs, true, false), Some(false));
+            if exponent > 0 {
+                assert_eq!(history.pass(k, now + kCooldownNs, false, true), Some(true));
+            }
+            now += wait;
+        }
+        // Emergency use before normal expiry preserves the wait. After
+        // two quiet intervals it starts again at 20 seconds.
+        history.record(k, now);
+        now += kCooldownNs;
+        history.record(k, now);
+        assert_eq!(history.pass(k, now + (kCooldownNs << 5) - 1, false, false), None);
+        now += kCooldownNs << 6;
+        history.record(k, now);
+        assert_eq!(history.pass(k, now + kCooldownNs, false, false), Some(false));
+        for i in 1..=kCooldownCap as u64 {
+            history.record(i, now + i as i64);
+        }
+        assert_eq!(history.pass(k, now + 1024, false, false), Some(false));
+        assert_eq!(history.pass(1, now + 1024, true, true), None);
+    }
+
+    #[test]
+    fn mac_keeps_the_wallpaper_and_interactive_extensions_attached() {
+        for bundle in ["Wallpaper", "WallpaperImageExtension", "WallpaperAerialsExtension", "PrivacySettings"] {
+            let path = format!("/System/Library/ExtensionKit/Extensions/{bundle}.appex/{bundle}");
+            assert_eq!(pressure_tier_for(path.as_bytes(), false, false, true), None);
+            assert_eq!(pressure_tier_for(path.as_bytes(), false, true, true), Some(2));
+            assert_eq!(pressure_tier_for(path.as_bytes(), true, false, true), Some(0));
+            assert_eq!(pressure_tier_for(path.as_bytes(), false, false, false), Some(0));
+        }
+        for bundle in ["NewsWidget", "WeatherPoster", "MyWallpaper", "WatchComplication"] {
+            let path = format!("/Applications/X.app/PlugIns/{bundle}.appex/{bundle}");
+            assert_eq!(pressure_tier_for(path.as_bytes(), false, false, true), Some(0));
         }
     }
 
