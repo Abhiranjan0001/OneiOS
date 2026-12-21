@@ -3549,6 +3549,12 @@ Metal 0034 advances shader cache semantics to 2493. OneiOS 0018 had already used
 scaled-vertex fix’s 2492, so existing devices could otherwise retain cached pipeline refusals.
 0036 checks mixed native and shader-converted attributes and validates the emitted SPIR-V.
 
+0035 preserves input support if the driver rejects the requested pitch after its format query succeeds.
+Its regression draws an indexed triangle into a sampled buffer-backed target alongside two render-only
+targets, forces linear input refusal, and checks the pitched output byte for byte. Run with
+`RUSTFLAGS="--cfg m2v_gpu" cargo test -p metal2vulkan-runtime --lib indexed_fetch_over_buffer_with_two_render_only_targets`
+from the patched Metal checkout with a compatible Vulkan driver and validation layer.
+
 Host-tested only. Report 61 names a refused indexed gradient draw with three targets, but omits the
 Vulkan image features. On SM-S948B revisit the Colosseum in 3D and check both the gradient and absence
 of Draw-FetchedAttachment for primitive_gradient_fragment. Check XR10 translucency after surface reuse.
