@@ -1999,6 +1999,23 @@ impl Host {
                 gpulink::SURFACE_LOCK => {
                     rp.result = self.surface_lock(fd, rq.input[0] as u32, rq.input[1] != 0);
                 }
+                gpulink::SURFACE_LOCK_BATCH => {
+                    let ids = &rq.input[1..rq.scalars_in.max(1) as usize];
+                    if ids.is_empty()
+                        || rq.input[0] > 1
+                        || !struct_in.is_empty()
+                        || ids.iter().any(|&id| id == 0 || id > u64::from(u32::MAX))
+                    {
+                        rp.result = K_IO_RETURN_BAD_ARGUMENT;
+                    } else {
+                        for &id in ids {
+                            rp.result = self.surface_lock(fd, id as u32, rq.input[0] != 0);
+                            if rp.result != K_IO_RETURN_SUCCESS {
+                                break;
+                            }
+                        }
+                    }
+                }
                 gpulink::SURFACE_GONE => {
                     rp.result = self.surface_gone(fd, rq.input[0] as u32);
                 }
@@ -6153,6 +6170,30 @@ mod tests {
         assert_eq!(gen, 1);
         assert!(!h.host.surface_lock.lock().unwrap().surfaces[&77].written);
         assert!(h.host.surface_lock.lock().unwrap().writers.is_empty());
+
+        // Validate the entire batch before touching the first surface.
+        let mut batch = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::SURFACE_LOCK_BATCH,
+            scalars_in: 3,
+            ..Default::default()
+        };
+        batch.input[1] = 77;
+        batch.input[2] = u64::from(u32::MAX) + 1;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &batch, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_BAD_ARGUMENT);
+        assert_eq!(unsafe { load64(h.region.add((surf_off + K_SURFACE_GEN_AT) as usize)) }, 1);
+
+        batch.input[2] = 78; // Reims has no block for this surface yet.
+        batch.input[0] = 1; // read-only must leave the generation alone
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &batch, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(unsafe { load64(h.region.add((surf_off + K_SURFACE_GEN_AT) as usize)) }, 1);
+
+        batch.input[0] = 0;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &batch, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(unsafe { load64(h.region.add((surf_off + K_SURFACE_GEN_AT) as usize)) }, 2);
 
         // SurfaceBlockRelease + SurfaceGone
         let mut rq = gpulink::Request {

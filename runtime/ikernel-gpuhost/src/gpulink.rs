@@ -46,6 +46,8 @@ pub const SURFACE_RAM: u32 = 12;
 pub const SURFACE_LOCK: u32 = 13;
 /// The surface in[0] is gone from every process: returns once no block names its pages. Of no client.
 pub const SURFACE_GONE: u32 = 14;
+/// A SurfaceLock for each ID in input[1..], in order, with read-only in input[0].
+pub const SURFACE_LOCK_BATCH: u32 = 30;
 
 /// `struct Request`: 48 bytes of header, then 16 scalars.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

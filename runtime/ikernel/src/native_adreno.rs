@@ -338,12 +338,10 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
     } else {
         BTreeMap::new()
     };
-    for &surface in surfaces.keys() {
-        let status = gpu::surface_lock(surface, true);
-        if status != 0 {
-            report_surface_event(1 << 4, c"producer wait failed", status);
-            return Err(status);
-        }
+    let status = gpu::surface_lock_batch(surfaces.keys().copied(), true);
+    if status != 0 {
+        report_surface_event(1 << 4, c"producer wait failed", status);
+        return Err(status);
     }
     let (_, output, _) = c.call(gpulink::kMethod, selector, input, out_max, false).inspect_err(|&status| {
         if !surfaces.is_empty() {
@@ -358,16 +356,18 @@ pub fn method(id: u64, selector: u32, input: &[u8], out_max: u64) -> Result<Vec<
         wait[8..].copy_from_slice(&2_000_000_000u64.to_le_bytes());
         c.call(gpulink::kMethod, WAIT_FENCE, &wait, 0, false)
             .inspect_err(|&status| report_surface_event(1 << 7, c"fence wait failed", status))?;
-        for (surface, permissions) in surfaces {
-            if permissions & 2 != 0 {
-                let status = gpu::surface_lock(surface, false);
-                if status != 0 {
-                    report_surface_event(1 << 8, c"compositor handoff failed", status);
-                    return Err(status);
-                }
-                if !FIRST_SURFACE_WRITE.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    logf!("ikernel: NativeAdreno retired a submission with a writable IOSurface mapping");
-                }
+        let mut writers = surfaces
+            .into_iter()
+            .filter_map(|(surface, permissions)| (permissions & 2 != 0).then_some(surface))
+            .peekable();
+        if writers.peek().is_some() {
+            let status = gpu::surface_lock_batch(writers, false);
+            if status != 0 {
+                report_surface_event(1 << 8, c"compositor handoff failed", status);
+                return Err(status);
+            }
+            if !FIRST_SURFACE_WRITE.swap(true, Ordering::Relaxed) {
+                logf!("ikernel: NativeAdreno retired a submission with a writable IOSurface mapping");
             }
         }
     }

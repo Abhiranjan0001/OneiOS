@@ -96,6 +96,8 @@ pub mod gpulink {
     /// The surface in[0] is gone from every process: returns once no block names its pages, so
     /// they may be another surface's. kIOReturnTimeout where one still does. Of no client.
     pub const kSurfaceGone: Op = 14;
+    /// A SurfaceLock for each ID in in[1..], in order, with read-only in in[0].
+    pub const kSurfaceLockBatch: Op = 30;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default, Debug)]
@@ -1993,6 +1995,42 @@ pub fn surface_ram(fd: &mut c_int, size: &mut u64) -> bool {
 /// hold what the GPU drew; a lock that writes has the GPU read them again.
 pub fn surface_lock(id: u32, read_only: bool) -> i32 {
     any_call(gpulink::kSurfaceLock, &[id as u64, if read_only { 1 } else { 0 }])
+}
+
+/// Synchronize at most fifteen surfaces per Reims request. Older hosts can
+/// still service the individual locks in the same order.
+pub fn surface_lock_batch(ids: impl IntoIterator<Item = u32>, read_only: bool) -> i32 {
+    let mut input = [0; gpulink::kScalars as usize];
+    input[0] = u64::from(read_only);
+    let mut ids = ids.into_iter();
+    let mut batch_supported = true;
+    loop {
+        let mut count = 0;
+        for (slot, id) in input[1..].iter_mut().zip(ids.by_ref()) {
+            *slot = u64::from(id);
+            count += 1;
+        }
+        let batch = &input[1..1 + count];
+        if count == 0 {
+            return 0;
+        }
+        if batch_supported && count > 1 {
+            let status = any_call(gpulink::kSurfaceLockBatch, &input[..1 + count]);
+            if status == kIOReturnUnsupported {
+                batch_supported = false;
+            } else if status != 0 {
+                return status;
+            } else {
+                continue;
+            }
+        }
+        for &id in batch {
+            let status = surface_lock(id as u32, read_only);
+            if status != 0 {
+                return status;
+            }
+        }
+    }
 }
 
 /// Surface `id` is gone from every process. False where the host still uses its pages, which

@@ -268,3 +268,8 @@ through the CPU mapping. A successful test logs both the writable submission
 above and `Calculator NativeAdreno IOSurface test: GPU blit and CPU readback passed`.
 If a step fails, the session log identifies the import, mapping, submission,
 or readback stage.
+
+Runtime 0.99.27 batches Reims synchronization for up to 15 mapped IOSurfaces
+in one request. NativeAdreno still waits for Reims producers before submitting
+and for KGSL retirement before publishing writes. Single surfaces and older
+Reims hosts use the individual lock path.
