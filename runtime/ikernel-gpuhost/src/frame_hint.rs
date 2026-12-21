@@ -15,7 +15,7 @@
 //! it. The target is three quarters of the refresh period. After an idle gap, or when a sparse cadence picks up, the
 //! first report asks for extra headroom, while the log keeps the measured time. iOS's own frame threads (the thread that
 //! gives the compositor's swaps and the main thread of each app, `gpulink::FRAME_THREAD`) go in a second session with
-//! the same target and reports.
+//! the same target. App CPU time can raise the guest report alone.
 //!
 //! **Who answers.** Android's `performance_hint` service lives in system_server, which a session stops; asking the NDK
 //! for its manager would then wait forever. So the NDK is used only where that service is registered, and otherwise the
@@ -32,8 +32,8 @@
 //! other threads. The library's background workers and the threads of background queues are never in it: their tier is
 //! to stay slow.
 //!
-//! Never hand over more than 32 ids, however many threads there are: a refusal is recoverable, but one vendor's
-//! powerhal copies the ids into a 128-byte field (32 ids) without checking the count first, and a session of 45
+//! Never hand over more than 31 ids, however many threads there are: a refusal is recoverable, but one vendor's
+//! powerhal copies the ids into a 128-byte field (31 ids and a count) without checking the count first, and a session of 45
 //! overflowed it into a host kernel panic (#983). `onehal::power` holds the same limit at the call itself.
 //!
 //! A hint moves only what the vendor's HAL moves for any app. Two bounds are kept here: a thread a session turned
@@ -56,7 +56,9 @@ const K_IDLE_GAP_NS: i64 = 250_000_000;
 const K_NOTE_NS: i64 = 10 * K_SECOND_NS;
 const K_TIMES: usize = 2048;
 /// The most ids a session is ever handed (see the header): a vendor field of 128 bytes.
-const K_MAX_SESSION_THREADS: usize = onehal::power::MAX_THREADS;
+mod guest;
+const K_MAX_SESSION_THREADS: usize = 31;
+const _: () = assert!(K_MAX_SESSION_THREADS <= onehal::power::MAX_THREADS);
 /// The most of iOS's threads kept as named: more than a session takes, so that one left out is there to take later.
 const K_MAX_GUESTS: usize = 128;
 /// The CPU ticks (10 ms each) between two scans with which a thread outside the session displaces a sleeping one in
@@ -466,6 +468,7 @@ struct Sessions {
     refused: bool,
     session: Option<Session>,
     /// The session's, sorted.
+    work: guest::Work,
     tids: Vec<i32>,
     /// This process's, as last read.
     all: Vec<i32>,
@@ -510,6 +513,7 @@ impl Sessions {
             threads_at: -1,
             reporter: 0,
             ticks: HashMap::new(),
+            work: Default::default(),
             has_ticks: false,
             target_ns: 0,
             guests: Vec::new(),
@@ -554,12 +558,18 @@ impl Sessions {
         }
         // A scan waits for the frame's report, so that a resume's headroom is not asked for late; the first one is
         // what the session is made of.
+        if self.session.is_none() {
+            self.target_ns = period_ns * 3 / 4;
+        }
+        if self.guest_session.is_none() {
+            self.guest_target_ns = period_ns * 3 / 4;
+        }
         let due = self.threads_at < 0 || now - self.threads_at >= K_THREAD_REFRESH_NS;
         let first = self.session.is_none();
         if due && first {
             self.update_threads(now, reporter);
         }
-        if !self.off && (self.guests_changed || self.guests_at < 0) {
+        if !self.off && (self.guests_changed || self.guests_at < 0 || now - self.guests_at >= K_THREAD_REFRESH_NS) {
             self.update_guests(now);
         }
         if !self.off && (self.session.is_some() || self.guest_session.is_some()) {
@@ -567,9 +577,6 @@ impl Sessions {
         }
         if !self.off && due && !first {
             self.update_threads(now, reporter);
-        }
-        if !self.off && now - self.guests_at >= K_THREAD_REFRESH_NS {
-            self.update_guests(now);
         }
         if !self.off && self.service.is_dead() {
             self.end("the service died");
@@ -603,11 +610,18 @@ impl Sessions {
         }
         self.last_report_at = now;
         let reported = if resume { actual_ns.max(target * 2) } else { actual_ns };
-        for s in [self.session, self.guest_session].into_iter().flatten() {
+        if let Some(s) = self.session {
             if resume {
                 self.service.notify_increase(s);
             }
             self.service.report(s, now, reported);
+        }
+        if let Some(s) = self.guest_session {
+            let cpu = self.work.sample(now, period_ns);
+            if resume {
+                self.service.notify_increase(s);
+            }
+            self.service.report(s, now, if resume { reported } else { reported.max(cpu) });
         }
         self.note(now, actual_ns);
     }
@@ -722,7 +736,7 @@ impl Sessions {
         self.session.is_some() && sorted == self.tids
     }
 
-    /// The first try: every thread, or the preferred 32 of more. Returns how many were handed over.
+    /// The first try: every thread, or the preferred 31 of more. Returns how many were handed over.
     fn try_all(&mut self, candidates: &[Candidate]) -> (usize, Result<(), String>) {
         let want = if candidates.len() > K_MAX_SESSION_THREADS {
             self.ranked(candidates)
@@ -878,6 +892,7 @@ impl Sessions {
             if self.guests[i].comm == t.comm && (self.guests[i].compositor || !compositor) {
                 return;
             }
+            self.work.forget(tid);
             self.guests.remove(i);
         }
         self.guests.push(Guest { tid, comm: t.comm, compositor, realtime: t.realtime });
@@ -957,6 +972,16 @@ impl Sessions {
     /// Asked for only when those threads or their rank change, whatever came of asking the last time. After a refusal
     /// the advertised count if smaller, then halves down to one; refused down to one, the session there was stays.
     fn update_guests(&mut self, now: i64) {
+        self.refresh_guests(now);
+        self.work.members(
+            self.guests
+                .iter()
+                .filter(|g| !g.compositor && !is_shell(&g.comm) && self.guest_tids.binary_search(&g.tid).is_ok())
+                .map(|g| g.tid)
+                .collect(),
+        );
+    }
+    fn refresh_guests(&mut self, now: i64) {
         self.guests_changed = false;
         self.guests_at = now;
         let raised = self.prune_guests();
@@ -1222,8 +1247,9 @@ mod tests {
         fn describe(&self) -> String {
             "a test's service".into()
         }
-        fn create(&mut self, tids: &[i32], _: i64) -> Result<Session, String> {
+        fn create(&mut self, tids: &[i32], target: i64) -> Result<Session, String> {
             let mut w = self.0.borrow_mut();
+            w.targets.push(target);
             w.made.push(tids.to_vec());
             if tids.len() > w.refuse_above || w.unsupported {
                 return Err("error".into());
@@ -1385,19 +1411,19 @@ mod tests {
     }
 
     #[test]
-    fn never_more_than_32_threads() {
+    fn never_more_than_31_threads() {
         let mut r = Rig::hosts(101..=145, 130);
         r.frame(0, 5_000_000);
-        assert_eq!(r.w().asked(), [32]);
-        assert_eq!((r.w().made[0][0], r.w().made[0][31]), (130, 132), "the reporter first");
-        assert_eq!(logged("takes 32 of the 45 threads"), 1);
+        assert_eq!(r.w().asked(), [31]);
+        assert_eq!((r.w().made[0][0], r.w().made[0][30]), (130, 131), "the reporter first");
+        assert_eq!(logged("takes 31 of the 45 threads"), 1);
         (146..=150).for_each(|t| r.wm().set(t, "host", 0));
         r.scan();
         assert!(r.w().sets.is_empty(), "threads past the limit change nothing");
         r.wm().set(150, "gpu-service", 0);
         r.wm().set(151, "host", 0);
         r.scan();
-        assert_eq!((r.w().sets[0].1.len(), r.w().sets[0].1[1]), (32, 150));
+        assert_eq!((r.w().sets[0].1.len(), r.w().sets[0].1[1]), (31, 150));
     }
 
     #[test]
@@ -1405,7 +1431,7 @@ mod tests {
         let mut r = Rig::hosts(101..=146, 130);
         r.wm().limit(5, 5);
         r.frame(0, 5_000_000);
-        assert_eq!(r.w().asked(), [32, 5]);
+        assert_eq!(r.w().asked(), [31, 5]);
         assert_eq!((r.w().made[1].len(), r.w().made[1][0]), (5, 130));
         (0..3).for_each(|_| r.scan());
         assert_eq!((r.w().made.len(), r.w().sets.len()), (2, 0), "not asked for again while the threads stand");
@@ -1585,8 +1611,8 @@ mod tests {
         (100..130).for_each(|t| r.wm().set(t, &format!("rvg-queue-{}", t - 100), t as u64));
         r.frame(0, 5_000_000);
         let first = r.w().made[0].clone();
-        assert_eq!(first.len(), 32);
-        assert!(first.contains(&16) && first.contains(&124) && !first.contains(&125) && !first.contains(&90));
+        assert_eq!(first.len(), 31);
+        assert!(first.contains(&16) && first.contains(&123) && !first.contains(&124) && !first.contains(&90));
         for _ in 0..2 {
             (125..130).for_each(|t| r.wm().run(t, 1));
             r.scan();
@@ -1603,7 +1629,7 @@ mod tests {
         }
         r.scan();
         let active = r.last_set();
-        assert_eq!((r.w().sets.len(), active.len()), (1, 32));
+        assert_eq!((r.w().sets.len(), active.len()), (1, 31));
         assert!((10..=16).chain([128, 4201, 4202, 4203, 4204]).all(|t| active.contains(&t)), "{active:?}");
         assert!(!active.contains(&124));
         // The frames end.
@@ -1667,17 +1693,17 @@ mod tests {
         let mut r = Rig::new(&[(10, "gpu-service"), (11, "reims-vgpu.wind"), (12, "rvg-control")], 10);
         (100..=130).for_each(|t| r.wm().set(t, "rvg-queue-1", 10));
         r.frame(0, 5_000_000);
-        assert_eq!(r.w().asked(), [32]);
+        assert_eq!(r.w().asked(), [31]);
         r.wm().refuse_above = 16;
         r.wm().run(129, 12);
         r.wm().run(130, 12);
         r.scan();
-        assert_eq!((r.w().sets.len(), r.w().sets[0].1.len(), r.w().closed.len()), (1, 32, 0));
+        assert_eq!((r.w().sets.len(), r.w().sets[0].1.len(), r.w().closed.len()), (1, 31, 0));
         assert_eq!(logged("was refused"), 1);
         r.wm().refuse_above = usize::MAX;
         r.wm().run(130, 12);
         r.scan();
-        assert!(r.last_set().contains(&130) && r.last_set().len() == 32);
+        assert!(r.last_set().contains(&130) && r.last_set().len() == 31);
     }
 
     #[test]
@@ -1760,9 +1786,9 @@ mod tests {
         (502..540).for_each(|t| r.guest(t, "app", false));
         r.frame(0, 5_000_000);
         let chosen = r.w().made[1].clone();
-        assert_eq!(chosen.len(), 32);
-        assert!([499, 501, 510, 539].iter().all(|t| chosen.contains(t)));
-        assert!(!chosen.contains(&500) && !chosen.contains(&509));
+        assert_eq!(chosen.len(), 31);
+        assert!([499, 501, 511, 539].iter().all(|t| chosen.contains(t)));
+        assert!(!chosen.contains(&500) && !chosen.contains(&510));
         (540..660).for_each(|t| r.guest(t, "app", false));
         assert_eq!(r.hint.guests.len(), K_MAX_GUESTS);
         r.frame(8_000_000, 5_000_000);

@@ -3547,3 +3547,10 @@ in the driver table. Reims 0027 and 0028 cover the swapchain diagnostic and copi
 Host-tested only. Report 61 names a refused indexed gradient draw with three targets, but omits the
 Vulkan image features. On SM-S948B revisit the Colosseum in 3D and check both the gradient and absence
 of Draw-FetchedAttachment for primitive_gradient_fragment. Check XR10 translucency after surface reuse.
+
+The ADPF worker creates both sessions with three quarters of the panel period and caps each roster at
+31 threads. Only the guest report can grow to reflect measured CPU time on an active app main thread.
+The compositor and SpringBoard are excluded from this measurement. The worker rotates through candidates
+and keeps one schedstat descriptor open. Placement intersects CPU policies with the union of task masks.
+Host-tested only. Compare frame hint session sizes, frame intervals, Maps delivery times and thermal
+lines during identical pans. The report alone does not establish a frame rate improvement.

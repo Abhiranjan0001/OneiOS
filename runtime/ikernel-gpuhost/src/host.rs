@@ -512,6 +512,23 @@ impl GpuPerf {
             max_khz: i64,
             mask: libc::cpu_set_t,
         }
+        // A pinned creator can see fewer CPUs than other threads in this process.
+        let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        let mut known = false;
+        for entry in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
+            let Some(tid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
+            let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            unsafe {
+                if libc::sched_getaffinity(tid, std::mem::size_of_val(&mask), &mut mask) == 0 {
+                    known = true;
+                    for cpu in 0..libc::CPU_SETSIZE as usize {
+                        if libc::CPU_ISSET(cpu, &mask) {
+                            libc::CPU_SET(cpu, &mut allowed);
+                        }
+                    }
+                }
+            }
+        }
         let mut pols: Vec<Pol> = Vec::new();
         let mut min_khz: i64 = 0;
         let mut max_khz: i64 = 0;
@@ -551,7 +568,9 @@ impl GpuPerf {
                     for c in a..=b {
                         if c >= 0 && (c as usize) < libc::CPU_SETSIZE as usize {
                             unsafe {
-                                if !libc::CPU_ISSET(c as usize, &mask) {
+                                if (!known || libc::CPU_ISSET(c as usize, &allowed))
+                                    && !libc::CPU_ISSET(c as usize, &mask)
+                                {
                                     libc::CPU_SET(c as usize, &mut mask);
                                     count += 1;
                                 }
