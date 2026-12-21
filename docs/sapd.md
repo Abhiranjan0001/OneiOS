@@ -8,25 +8,37 @@ installation needs no new Data seed. The runtime package contains the startup co
 Mescal client and Apple assets remain local to the installed image or its add-on.
 
 1. Before launchd, xnuhost runs `oneios-tool sapd native` in the switch namespace. The image's
-   `kernel.kc.gpuaddon` takes precedence for SAPD. A GPU-only sidecar allows the local
-   `overlay/userland/sapd` kit. A disabled or incomplete SAPD sidecar prevents fallback.
-   The tool checks the enabled marker, service configuration, iOS Mach-O types, sidecar CDHashes
-   against the manifest-listed owner trust file or overlay file digests against the manifest,
-   and all four Apple asset sizes and SHA-256 pins. Preparation is offline.
+   `kernel.kc.gpuaddon` takes precedence for SAPD. A GPU-only sidecar (or no sidecar on an iKernel-only
+   build such as 24C69) allows the local `overlay/userland/sapd` kit or the owner-staged `/data/sapd-kit`
+   directory (mounted read-only by `oneios_switch.sh`). A disabled or incomplete SAPD sidecar prevents
+   fallback. The tool checks the enabled marker, service configuration, iOS Mach-O types, sidecar CDHashes
+   against the manifest-listed owner trust file or overlay file digests against the manifest (and rejects
+   symlinks in `sapd-kit`), and all four Apple asset sizes and SHA-256 pins. Preparation is offline. When
+   SAPD is disabled by boot-args or no staged kit is present, xnuhost logs an explicit `ikernel: sapd: off (...)`
+   line instead of skipping silently.
 2. The tool writes the six payload files and a copy of the current launchd cache under
    `<ikernel-scratch>/native-sapd`. Only those mounts are presented read-only to the guest at
    `/private/var/oneios/native-sapd` and `/System/Library/xpc/launchd.plist`.
    The session cache adds the `org.oneios.sapd` job as `mobile` with `SAPD_HOME`, launchd's bootstrap
    port, keepalive and a 30-second restart throttle. The original cache and its backup stay intact.
 3. After both mounts succeed, iKernel supplies only `libhakios-mescal.dylib` to the specific
-   App Store, Weather, Stocks, Music and related framework executables listed in `runtime/ikernel/src/proc.rs`
-   (`mescal_client`). Existing library entries are preserved. The runtime leaves account credentials,
-   activation, purchases, entitlements and protected playback to Apple's services.
+   App Store, Weather (`Weather`, `WeatherWidget`, `WeatherFace`, `weatherd`,
+   `com.apple.weatherkit.authservice`), Stocks, Music and related framework executables listed in
+   `runtime/ikernel/src/proc.rs` (`mescal_client`). Existing library entries are preserved. `fwprep`
+   (`p1-2-v30`, ported from iDroid `#2592`) also preserves `com.apple.weatherd`'s firmware `LaunchEvents`
+   on iOS (both fresh roots and upgraded existing roots) so `weatherd` can wake before Weather opens.
+   The runtime leaves account credentials, activation, purchases, entitlements and protected playback
+   to Apple's services.
 4. Session teardown removes the mounts. The next boot revalidates the source before reusing scratch
    files. Watch, macOS, custom initial programs, an existing or explicitly disabled `org.oneios.sapd`
-   job, and missing or invalid kits skip automatic startup. For rollback, set
-   `oneios-service-addon=0` in the effective boot arguments and restart. Native startup also honors
-   `oneios-sapd-inject=0`, `sheng-gpu-addon=0` and a kit staged with `--disable-sapd`.
+   job, and missing or invalid kits skip automatic startup. `oneios-tool image patches` recognizes
+   `image/overlay/userland/sapd`, `sapd-kit`, and native `ikernel: sapd: sapd-native: ready (` session log evidence
+   alongside hosted add-ons. For rollback, set `oneios-service-addon=0` in the effective boot arguments
+   and restart. Native startup also honors `oneios-sapd-inject=0`, `sheng-gpu-addon=0` and a kit staged
+   with `--disable-sapd`.
+   (2026-12-21, issue #464: `weatherd` `LaunchEvents` preservation, `/data/sapd-kit` fallback, non-silent
+   `ikernel: sapd: off` logging, `WeatherFace` Mescal client, and `image patches` iKernel recognition are
+   host-tested only, not yet phone-booted.)
 
 **Validation on 2026-12-14.** Host checks covered both kit sources, missing and damaged inputs,
 directory permissions, preservation of the stock cache, client selection and read-only mount teardown.

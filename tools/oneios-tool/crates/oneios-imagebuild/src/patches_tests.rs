@@ -350,11 +350,50 @@ fn the_boot_evidence_of_the_newest_session_log() {
     assert_eq!(state_of(&items, "boot"), State::Applied);
     assert!(detail_of(&items, "boot").contains("session/xnuhost.log"));
     assert!(detail_of(&items, "boot").contains("fairplay"));
-    // a log without any of the three lines
+    // a log without any expected lines
     std::fs::write(session.join("xnuhost.log"), "kernel: 24A446\nlaunchd: started\n").unwrap();
     let items = scan(&root).unwrap();
     assert_eq!(state_of(&items, "boot"), State::Missing);
-    assert!(detail_of(&items, "boot").contains("none of the three lines"));
+    assert!(detail_of(&items, "boot").contains("none of the expected boot lines"));
+    // native iKernel SAPD boot evidence
+    std::fs::write(
+        session.join("xnuhost.log"),
+        "ikernel: sapd: sapd-native: ready (staged kit): org.oneios.sapd and Mescal client mounted read-only\n\
+         ikernel: sapd: Mescal client requested for /Applications/Weather.app/Weather\n",
+    )
+    .unwrap();
+    let items = scan(&root).unwrap();
+    assert_eq!(state_of(&items, "boot"), State::Applied);
+    assert!(detail_of(&items, "boot").contains("ikernel-sapd"));
+    assert!(detail_of(&items, "boot").contains("ikernel-mescal"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A 24C69 iKernel-only stage without `kernel.kc.gpuaddon` recognizes SAPD staged in `sapd-kit/` or
+/// `image/overlay/userland/sapd/`.
+#[test]
+fn native_ikernel_24c69_stage_reports_sapd_kit_and_overlay() {
+    let root = tmp("ikernel-24c69");
+    std::fs::create_dir_all(root.join("image")).unwrap();
+    std::fs::write(root.join("image/manifest.json"), "{\"build\": \"24C69\", \"files\": []}\n").unwrap();
+    let kit = root.join("sapd-kit");
+    std::fs::create_dir_all(kit.join("lib")).unwrap();
+    std::fs::create_dir_all(kit.join(oneios_sapd::SAPD_ASSETS_DIR)).unwrap();
+    std::fs::write(kit.join(oneios_sapd::SAPD_DAEMON), b"sapd-ios").unwrap();
+    std::fs::write(kit.join(oneios_sapd::MESCAL_DYLIB), b"mescal").unwrap();
+    for name in oneios_sapd::ASSET_NAMES {
+        std::fs::write(kit.join(oneios_sapd::SAPD_ASSETS_DIR).join(name), b"asset").unwrap();
+    }
+    let items = scan(&root).unwrap();
+    for id in ["sapd-service", "sapd-mescal", "sapd-assets"] {
+        assert_eq!(state_of(&items, id), State::Applied, "{id}: {}", detail_of(&items, id));
+        assert!(detail_of(&items, id).contains("sapd-kit"), "{id}: {}", detail_of(&items, id));
+    }
+    // Missing asset in sapd-kit reports Missing.
+    std::fs::remove_file(kit.join(oneios_sapd::SAPD_ASSETS_DIR).join("CoreFP")).unwrap();
+    let items = scan(&root).unwrap();
+    assert_eq!(state_of(&items, "sapd-assets"), State::Missing);
+    assert!(detail_of(&items, "sapd-assets").contains("CoreFP"));
     let _ = std::fs::remove_dir_all(&root);
 }
 

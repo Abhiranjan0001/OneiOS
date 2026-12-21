@@ -101,10 +101,12 @@ const KILL_SWITCHES: [&str; 4] =
     ["oneios-fairplay", "oneios-service-addon", "oneios-sapd-inject", "oneios-appleid-compat"];
 
 /// The boot's evidence lines in a session log: the name the detail uses and the text looked for.
-const BOOT_LINES: [(&str, &str); 3] = [
+const BOOT_LINES: [(&str, &str); 5] = [
     ("fairplay", "oneios-fairplay:"),
     ("service-addon", "oneios-service-addon:"),
     ("sapd-inject", "OneiOS sapd-inject:"),
+    ("ikernel-sapd", "ikernel: sapd: sapd-native: ready ("),
+    ("ikernel-mescal", "ikernel: sapd: Mescal client requested for"),
 ];
 
 /// The prefix of the FairPlay kit in an image set (oneios-corefp place.rs).
@@ -589,13 +591,137 @@ fn boot_item(stage: &Path) -> Item {
         Err(why) => return Item::new("boot", State::Unknown, why),
     };
     let names: Vec<&str> = BOOT_LINES.iter().zip(&seen).filter(|(_, s)| **s).map(|((n, _), _)| *n).collect();
-    // the FairPlay bridge's own line is what says the kernel piece ran
-    if seen[0] {
+    // the FairPlay bridge's own line (hosted) or native iKernel SAPD ready line says the piece ran
+    if seen[0] || seen[3] {
         Item::new("boot", State::Applied, format!("{name}: {}", names.join(", ")))
     } else if names.is_empty() {
-        Item::new("boot", State::Missing, format!("{name} has none of the three lines"))
+        Item::new("boot", State::Missing, format!("{name} has none of the expected boot lines"))
     } else {
-        Item::new("boot", State::Missing, format!("{name}: {} (no fairplay line)", names.join(", ")))
+        Item::new("boot", State::Missing, format!("{name}: {} (no fairplay or ikernel-sapd line)", names.join(", ")))
+    }
+}
+
+/// Whether the add-on in play carries any SAPD service file (enabled or disabled). When it does, it owns SAPD and
+/// native overlay/kit fallbacks are ignored (matching `oneios-sapd::native`).
+fn addon_has_sapd(play: &InPlay) -> bool {
+    let Some(addon) = play.addon() else { return false };
+    addon.files.iter().any(|(name, _, _)| {
+        matches!(name.as_str(), "oneios/services.d/sapd.conf" | "oneios/enabled/sapd")
+            || name.starts_with("oneios/sapd/")
+    })
+}
+
+/// Native iKernel SAPD sources outside `kernel.kc.gpuaddon`: `image/overlay/userland/sapd` (when enabled) or the
+/// owner-staged `sapd-kit/` folder beside `image/`.
+enum NativeSapd {
+    Overlay(PathBuf),
+    Kit(PathBuf),
+}
+
+fn native_sapd_source(stage: &Path, play: &InPlay) -> Option<NativeSapd> {
+    if addon_has_sapd(play) {
+        return None;
+    }
+    let overlay = stage.join("image/overlay/userland/sapd");
+    if overlay.join("oneios/enabled/sapd").is_file() {
+        return Some(NativeSapd::Overlay(overlay));
+    }
+    let kit = stage.join("sapd-kit");
+    if kit.join(oneios_sapd::SAPD_DAEMON).is_file() {
+        return Some(NativeSapd::Kit(kit));
+    }
+    None
+}
+
+fn file_nonempty(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn native_sapd_items(source: &NativeSapd) -> [Item; 3] {
+    match source {
+        NativeSapd::Overlay(dir) => {
+            let mut absent = Vec::new();
+            for (rel, nonempty) in
+                [("oneios/services.d/sapd.conf", true), ("oneios/enabled/sapd", false), ("oneios/sapd/sapd-ios", true)]
+            {
+                let p = dir.join(rel);
+                let ok = if nonempty { file_nonempty(&p) } else { p.is_file() };
+                if !ok {
+                    absent.push(rel);
+                }
+            }
+            let service = if absent.is_empty() {
+                Item::new(
+                    "sapd-service",
+                    State::Applied,
+                    "image/overlay/userland/sapd carries the enabled sapd service",
+                )
+            } else {
+                Item::new(
+                    "sapd-service",
+                    State::Missing,
+                    format!("not in image/overlay/userland/sapd: {}", absent.join(", ")),
+                )
+            };
+            let mescal_rel = format!("oneios/sapd/{}", oneios_sapd::MESCAL_DYLIB);
+            let mescal = if file_nonempty(&dir.join(&mescal_rel)) {
+                Item::new(
+                    "sapd-mescal",
+                    State::Applied,
+                    format!("image/overlay/userland/sapd/{mescal_rel} is staged (native iKernel)"),
+                )
+            } else {
+                Item::new("sapd-mescal", State::Missing, format!("not in image/overlay/userland/sapd: {mescal_rel}"))
+            };
+            let assets_base = dir.join("oneios/sapd").join(oneios_sapd::SAPD_ASSETS_DIR);
+            let missing_assets: Vec<&str> = oneios_sapd::ASSET_NAMES
+                .iter()
+                .copied()
+                .filter(|name| !file_nonempty(&assets_base.join(name)))
+                .collect();
+            let assets = if missing_assets.is_empty() {
+                Item::new(
+                    "sapd-assets",
+                    State::Applied,
+                    "the four Apple asset files are in image/overlay/userland/sapd",
+                )
+            } else {
+                Item::new(
+                    "sapd-assets",
+                    State::Missing,
+                    format!("not in image/overlay/userland/sapd: {}", missing_assets.join(", ")),
+                )
+            };
+            [service, mescal, assets]
+        }
+        NativeSapd::Kit(dir) => {
+            let service = if file_nonempty(&dir.join(oneios_sapd::SAPD_DAEMON)) {
+                Item::new("sapd-service", State::Applied, "sapd-kit/sapd-ios is staged for native iKernel")
+            } else {
+                Item::new("sapd-service", State::Missing, "sapd-kit/sapd-ios is empty or missing")
+            };
+            let mescal = if file_nonempty(&dir.join(oneios_sapd::MESCAL_DYLIB)) {
+                Item::new(
+                    "sapd-mescal",
+                    State::Applied,
+                    format!("sapd-kit/{} is staged (native iKernel)", oneios_sapd::MESCAL_DYLIB),
+                )
+            } else {
+                Item::new("sapd-mescal", State::Missing, format!("not in sapd-kit: {}", oneios_sapd::MESCAL_DYLIB))
+            };
+            let assets_base = dir.join(oneios_sapd::SAPD_ASSETS_DIR);
+            let missing_assets: Vec<&str> = oneios_sapd::ASSET_NAMES
+                .iter()
+                .copied()
+                .filter(|name| !file_nonempty(&assets_base.join(name)))
+                .collect();
+            let assets = if missing_assets.is_empty() {
+                Item::new("sapd-assets", State::Applied, "the four Apple asset files are in sapd-kit")
+            } else {
+                Item::new("sapd-assets", State::Missing, format!("not in sapd-kit: {}", missing_assets.join(", ")))
+            };
+            [service, mescal, assets]
+        }
     }
 }
 
@@ -654,59 +780,72 @@ pub fn scan(stage: &Path) -> Result<Vec<Item>, String> {
         items.push(shim_item(id, path, &play, trust.as_ref()));
     }
     let service = service_files();
-    items.push(match &play {
-        InPlay::None(why) | InPlay::Broken(why) => Item::new("sapd-service", State::Unknown, why.clone()),
-        InPlay::Some(addon) => {
-            let absent: Vec<&str> = service.iter().map(|p| p.as_str()).filter(|p| !service_member(&play, p)).collect();
-            if absent.is_empty() {
-                Item::new("sapd-service", State::Applied, format!("{} carries the four sapd service files", addon.at))
-            } else {
-                Item::new("sapd-service", State::Missing, format!("not in {}: {}", addon.at, absent.join(", ")))
-            }
-        }
-    });
-    items.push(match &play {
-        InPlay::None(why) | InPlay::Broken(why) => Item::new("sapd-mescal", State::Unknown, why.clone()),
-        InPlay::Some(addon) => {
-            let mescal = play.member(MESCAL).is_some();
-            let store = play.member(STORE).is_some();
-            if mescal && store {
-                Item::new("sapd-mescal", State::Applied, format!("{MESCAL} and {STORE} are in {}", addon.at))
-            } else {
-                let mut absent: Vec<String> = Vec::new();
-                if !mescal {
-                    absent.push(MESCAL.to_string());
+    if let Some(native) = native_sapd_source(stage, &play) {
+        items.extend(native_sapd_items(&native));
+    } else {
+        items.push(match &play {
+            InPlay::None(why) | InPlay::Broken(why) => Item::new("sapd-service", State::Unknown, why.clone()),
+            InPlay::Some(addon) => {
+                let absent: Vec<&str> =
+                    service.iter().map(|p| p.as_str()).filter(|p| !service_member(&play, p)).collect();
+                if absent.is_empty() {
+                    Item::new(
+                        "sapd-service",
+                        State::Applied,
+                        format!("{} carries the four sapd service files", addon.at),
+                    )
+                } else {
+                    Item::new("sapd-service", State::Missing, format!("not in {}: {}", addon.at, absent.join(", ")))
                 }
-                if !store {
-                    absent.push(STORE.to_string());
-                    if play.member(STORE_IN_SEED).is_some() {
-                        absent.push(format!("(the store library is only at {STORE_IN_SEED})"));
+            }
+        });
+        items.push(match &play {
+            InPlay::None(why) | InPlay::Broken(why) => Item::new("sapd-mescal", State::Unknown, why.clone()),
+            InPlay::Some(addon) => {
+                let mescal = play.member(MESCAL).is_some();
+                let store = play.member(STORE).is_some();
+                if mescal && store {
+                    Item::new("sapd-mescal", State::Applied, format!("{MESCAL} and {STORE} are in {}", addon.at))
+                } else {
+                    let mut absent: Vec<String> = Vec::new();
+                    if !mescal {
+                        absent.push(MESCAL.to_string());
+                    }
+                    if !store {
+                        absent.push(STORE.to_string());
+                        if play.member(STORE_IN_SEED).is_some() {
+                            absent.push(format!("(the store library is only at {STORE_IN_SEED})"));
+                        }
+                    }
+                    Item::new("sapd-mescal", State::Missing, format!("not in {}: {}", addon.at, absent.join(", ")))
+                }
+            }
+        });
+        items.push(match &play {
+            InPlay::None(why) | InPlay::Broken(why) => Item::new("sapd-assets", State::Unknown, why.clone()),
+            InPlay::Some(addon) => {
+                if !service.iter().all(|p| service_member(&play, p)) {
+                    Item::new("sapd-assets", State::Unknown, "the sapd service is not in the add-on")
+                } else {
+                    let wanted: Vec<String> = oneios_sapd::ASSET_NAMES
+                        .iter()
+                        .map(|name| format!("oneios/sapd/{}/{name}", oneios_sapd::SAPD_ASSETS_DIR))
+                        .collect();
+                    let absent: Vec<&str> =
+                        wanted.iter().map(|p| p.as_str()).filter(|p| play.member(p).is_none()).collect();
+                    if absent.is_empty() {
+                        Item::new(
+                            "sapd-assets",
+                            State::Applied,
+                            format!("the four Apple asset files are in {}", addon.at),
+                        )
+                    } else {
+                        Item::new("sapd-assets", State::Missing, format!("not in {}: {}", addon.at, absent.join(", ")))
                     }
                 }
-                Item::new("sapd-mescal", State::Missing, format!("not in {}: {}", addon.at, absent.join(", ")))
             }
-        }
-    });
-    items.push(match &play {
-        InPlay::None(why) | InPlay::Broken(why) => Item::new("sapd-assets", State::Unknown, why.clone()),
-        InPlay::Some(addon) => {
-            if !service.iter().all(|p| service_member(&play, p)) {
-                Item::new("sapd-assets", State::Unknown, "the sapd service is not in the add-on")
-            } else {
-                let wanted: Vec<String> = oneios_sapd::ASSET_NAMES
-                    .iter()
-                    .map(|name| format!("oneios/sapd/{}/{name}", oneios_sapd::SAPD_ASSETS_DIR))
-                    .collect();
-                let absent: Vec<&str> =
-                    wanted.iter().map(|p| p.as_str()).filter(|p| play.member(p).is_none()).collect();
-                if absent.is_empty() {
-                    Item::new("sapd-assets", State::Applied, format!("the four Apple asset files are in {}", addon.at))
-                } else {
-                    Item::new("sapd-assets", State::Missing, format!("not in {}: {}", addon.at, absent.join(", ")))
-                }
-            }
-        }
-    });
+        });
+    }
 
     items.push(corefp_item(stage, manifest.as_ref()));
     items.push(conf_item(stage));
