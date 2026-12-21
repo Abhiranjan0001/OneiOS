@@ -6515,6 +6515,13 @@ test covers the S23 Ultra 1–612 range, a stricter output cap, wake and
 One UI restoration. The [brightness bridge](../runtime/bridges/brightness/README.md)
 uses the existing OLED detection and overrides.
 
+The same host replay on a 1–127 Treble backlight found that the default
+squared dim ceiling itself rounded to 1. On such short OLED ranges the
+default uses the first distinct step when it is at most 1% of the range.
+The 1–127 test now dims to 2, honors a temporary cap of 0 and restores
+the original level on wake. Configured dim ceilings still take precedence.
+This is a simulated range, not a measurement of phone luminance.
+
 The [iKernel framebuffer](native-runtime.md#always-on-display-on-existing-v54-and-v68-registries)
 keeps the last surface during a lock while AOD is armed and accepts new clock
 frames. Guest VSync drops to 1 Hz, clock updates skip interactive Android

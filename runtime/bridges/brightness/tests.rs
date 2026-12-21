@@ -851,6 +851,57 @@ fn oled_aod_survives_floor_levels_before_and_after_entry_and_respects_output_lim
 }
 
 #[test]
+fn oled_aod_keeps_a_distinct_dim_step_on_short_backlight_ranges() {
+    let _hw = crate::hw::settings_lock();
+    for (floor, top, setting, expected) in [
+        (1, 127, 0, 2),
+        (5, 132, 0, 6),
+        (1, 255, 0, 2),
+        (1, 127, 1, 1), // an explicit ceiling wins
+        (1, 2, 0, 1),   // the only other step would be full brightness
+    ] {
+        let tmp = Tmp::new("oled-range");
+        let panel = tmp.path("panel0-backlight");
+        mkdir(&panel);
+        put(&panel, "max_brightness", &format!("{top}\n"));
+        put(&panel, "brightness", &format!("{floor}\n"));
+        let (sent, received) = std::sync::mpsc::channel();
+        let b = Bright::open(&Options {
+            backend: Backend::Treble,
+            oled_aod: Some(true),
+            backlight_dir: Some(tmp.0.clone()),
+            no_als: true,
+            floor,
+            aod_dim_level: setting,
+            trace: Some(Arc::new(move |event, value| {
+                if event == "panel" {
+                    sent.send(value.parse::<u32>().unwrap()).unwrap();
+                }
+            })),
+            ..Options::default()
+        })
+        .unwrap();
+        let next = || received.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!((next(), next()), (floor + 1, floor), "Treble modeset");
+        b.set_native(FULL, true, 0);
+        assert_eq!(next(), top);
+        b.display_aod(Some("IDPW"));
+        assert_eq!(next(), expected, "range {floor}..{top}, setting {setting}");
+        b.set_native(0, true, 0);
+        if expected != floor {
+            b.set_output_cap(Some(0));
+            assert_eq!(next(), floor);
+            b.set_output_cap(None);
+            assert_eq!(next(), expected);
+        }
+        b.display(true, Some("wake"));
+        assert_eq!(next(), top);
+        b.close();
+        assert_eq!(next(), floor);
+    }
+}
+
+#[test]
 fn paired_aod_edges_preserve_linear_wake_target_and_output_cap() {
     let _hw = crate::hw::settings_lock();
     let tmp = Tmp::new("paired-aod");

@@ -540,7 +540,6 @@ impl Bright {
         let (oled_panel, aod_supported, aod_why) = detect_oled_aod(o, panel_dir.as_deref());
         info.oled_panel = oled_panel;
         info.aod_supported = aod_supported;
-        let aod_dim_level = if o.aod_dim_level != 0 { o.aod_dim_level.min(FULL) } else { AOD_DIM_LEVEL_DEFAULT };
         if file.is_some() {
             // Samsung's doubled ranges end at the manual maximum; the treble backend takes the class device's range
             // whole.
@@ -549,6 +548,18 @@ impl Bright {
             info.floor = (if o.floor != 0 { o.floor } else { 1 }).min(info.ceiling);
             info.start = info.saved;
         }
+        let aod_dim_level = if o.aod_dim_level != 0 {
+            o.aod_dim_level.min(FULL)
+        } else if aod_supported
+            && info.ceiling.saturating_sub(info.floor) >= 100
+            && map(AOD_DIM_LEVEL_DEFAULT, false, info.floor, info.ceiling) == info.floor
+        {
+            // On a 7-bit backlight the default rounds to Off. Use the next step only
+            // if it costs at most 1% of the panel range. Explicit caps always win.
+            level_of(info.floor + 1, info.floor, info.ceiling)
+        } else {
+            AOD_DIM_LEVEL_DEFAULT
+        };
         let panel = Arc::new(Panel {
             file,
             floor: info.floor,
