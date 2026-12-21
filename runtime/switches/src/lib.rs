@@ -142,6 +142,11 @@ const MIB: u64 = 1 << 20;
 pub const TAKEOVER_STOPPABLE: [&str; 8] =
     ["cameraserver", "mediaextractor", "mediametrics", "media.tuner", "perfmond", "wificond", "netd", "media"];
 
+/// Stock iPadOS apps (`/Applications/NAME.app/NAME`) the Tab S9 NativeAdreno trial may serve. xnuhost takes any
+/// valid name (options.rs `valid_native_adreno_apps`, at most 8); the catalog offers these.
+pub const NATIVE_ADRENO_APPS: [&str; 8] =
+    ["Calculator", "MobileNotes", "MobileSafari", "Preferences", "Weather", "Maps", "Measure", "Magnifier"];
+
 /// The switches, in the order of xnuhost's `switches:` line (takeover-stops, which the line does not have, after
 /// session-mode).
 pub const SWITCHES: &[Switch] = &[
@@ -1009,6 +1014,7 @@ pub const KEYS: &[Key] = &[
     flag("ikernel-gpu-deadline-submit"),
     flag("ikernel-gpu-trace-draws"),
     flag("ikernel-native-adreno"),
+    key("ikernel-native-adreno-apps", Kind::List { items: &NATIVE_ADRENO_APPS, unique: true, trim: false }),
     flag("ikernel-scanout-ubwc"),
     flag("ikernel-hdr"),
     flag("ikernel-jailbreak"),

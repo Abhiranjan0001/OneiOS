@@ -17,6 +17,24 @@ pub const DEFAULT_PROGRAM: &str = "/sbin/launchd";
 /// The GPU host's socket (abstract namespace) when one runs.
 pub const GPU_SOCKET: &str = "@oneios-ikernel-gpu";
 
+/// The apps the NativeAdreno trial serves when `ikernel-native-adreno-apps` is not given.
+pub const DEFAULT_NATIVE_ADRENO_APPS: &str = "Calculator";
+/// The most apps one NativeAdreno trial names (the listener serves 16 clients at once).
+pub const MAX_NATIVE_ADRENO_APPS: usize = 8;
+
+/// A comma-separated list of 1 to [`MAX_NATIVE_ADRENO_APPS`] distinct app names (`/Applications/NAME.app/NAME`),
+/// each 1 to 64 ASCII letters, digits, `-` or `_`. Never `backboardd`: the compositor stays on Reims.
+pub fn valid_native_adreno_apps(value: &str) -> bool {
+    let names: Vec<&str> = value.split(',').collect();
+    names.len() <= MAX_NATIVE_ADRENO_APPS
+        && names.iter().enumerate().all(|(i, name)| {
+            (1..=64).contains(&name.len())
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                && *name != "backboardd"
+                && !names[..i].contains(name)
+        })
+}
+
 /// A refused `ikernel-*` setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyError {
@@ -74,8 +92,10 @@ pub struct Settings {
     pub gpu_deadline_submit: bool,
     /// ikernel-gpu-trace-draws=1 enables per-command-buffer timing and shader names.
     pub gpu_trace_draws: bool,
-    /// ikernel-native-adreno=1 enables the Calculator NativeAdreno trial on SM-X710.
+    /// ikernel-native-adreno=1 enables the NativeAdreno trial on SM-X710 for `native_adreno_apps`.
     pub native_adreno: bool,
+    /// ikernel-native-adreno-apps=A,B (Calculator): the apps (`/Applications/A.app/A`) the trial gives NativeAdreno.
+    pub native_adreno_apps: String,
     /// ikernel-scanout-ubwc=1|0 (1): UBWC scanout in `ikernel-gpuhost` (`0` sets `IKERNEL_SCANOUT_UBWC=0`)
     pub scanout_ubwc: bool,
     /// ikernel-hdr=1 enables negotiated BT.2020 scanout on supported DRM connectors.
@@ -109,6 +129,7 @@ const KEYS: &[&str] = &[
     "ikernel-gpu-deadline-submit",
     "ikernel-gpu-trace-draws",
     "ikernel-native-adreno",
+    "ikernel-native-adreno-apps",
     "ikernel-scanout-ubwc",
     "ikernel-hdr",
     "ikernel-jailbreak",
@@ -139,6 +160,7 @@ impl Default for Settings {
             gpu_deadline_submit: true,
             gpu_trace_draws: false,
             native_adreno: false,
+            native_adreno_apps: DEFAULT_NATIVE_ADRENO_APPS.to_owned(),
             scanout_ubwc: true,
             hdr: false,
             jailbreak: false,
@@ -222,6 +244,12 @@ impl Settings {
             "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = parse_bool(value)?,
             "ikernel-gpu-trace-draws" => self.gpu_trace_draws = parse_bool(value)?,
             "ikernel-native-adreno" => self.native_adreno = parse_bool(value)?,
+            "ikernel-native-adreno-apps" => {
+                if !valid_native_adreno_apps(value) {
+                    return Err(KeyError::Bad);
+                }
+                self.native_adreno_apps = value.to_owned();
+            }
             "ikernel-hdr" => self.hdr = parse_bool(value)?,
             "ikernel-scanout-ubwc" => self.scanout_ubwc = parse_bool(value)?,
             "ikernel-jailbreak" => self.jailbreak = parse_bool(value)?,
@@ -269,6 +297,7 @@ impl Settings {
                 "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = lower.gpu_deadline_submit,
                 "ikernel-gpu-trace-draws" => self.gpu_trace_draws = lower.gpu_trace_draws,
                 "ikernel-native-adreno" => self.native_adreno = lower.native_adreno,
+                "ikernel-native-adreno-apps" => self.native_adreno_apps.clone_from(&lower.native_adreno_apps),
                 "ikernel-hdr" => self.hdr = lower.hdr,
                 "ikernel-scanout-ubwc" => self.scanout_ubwc = lower.scanout_ubwc,
                 "ikernel-jailbreak" => self.jailbreak = lower.jailbreak,
@@ -510,6 +539,22 @@ impl Resources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_adreno_apps_are_checked_and_merged() {
+        let mut s = Settings::default();
+        assert_eq!(s.native_adreno_apps, "Calculator", "the trial keeps Calculator unless told otherwise");
+        for bad in ["", ",", "Calculator,", "A b", "../x", "backboardd", "Notes,Notes", "a,b,c,d,e,f,g,h,i"] {
+            assert_eq!(s.set("ikernel-native-adreno-apps", bad), Err(KeyError::Bad), "{bad:?}");
+        }
+        assert_eq!(s, Settings::default(), "a refused value changes nothing");
+        let most = (0..MAX_NATIVE_ADRENO_APPS).map(|i| format!("A{i}")).collect::<Vec<_>>().join(",");
+        assert!(valid_native_adreno_apps(&most));
+        let mut lower = Settings::default();
+        lower.set("ikernel-native-adreno-apps", "Calculator,MobileNotes").unwrap();
+        s.merge_under(&lower);
+        assert_eq!(s.native_adreno_apps, "Calculator,MobileNotes");
+    }
 
     #[test]
     fn keys_values_and_merge() {

@@ -40,7 +40,7 @@ usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
        fwprep data -root DIR -ikernel PATH [-lockscreen]
        fwprep job -root DIR
        fwprep tab-s9-services -root DIR -guest DIR [-check]
-       fwprep tab-s9-metal -root DIR -addon PATH [-check]";
+       fwprep tab-s9-metal -root DIR -addon PATH [-apps A,B] [-check]";
 
 /// Dispatch a `fwprep` subcommand (`args` corresponds to `os.Args[1..]`).
 pub fn dispatch(args: &[String]) -> Result<()> {

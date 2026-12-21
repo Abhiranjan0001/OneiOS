@@ -5017,10 +5017,12 @@ instead of overwriting it. See [camera deployment](../../docs/building.md#updati
 
 The [Tab S9 workflow](../../.github/workflows/tab-s9-ipados.yml) runs oneios-tool build ikernel guest --guest-parts audio,dns on macOS. On an offline iPad17,3 24A446 root, fwprep tab-s9-services -root DIR -guest PATH_TO_TabS9Services.bundle accepts -check for read-only validation. See [tablet setup](../../docs/tab-s9.md#experimental-native-ikernel-on-sm-x710).
 
-For the opt-in NativeAdreno experiment, `fwprep tab-s9-metal -root DIR -addon PATH [-check]`
+For the opt-in NativeAdreno experiment, `fwprep tab-s9-metal -root DIR -addon PATH [-apps A,B] [-check]`
 validates an iPad17,3 GPU add-on against the root's exact build. It stages the
-Metal bundle and a `Calculator` client list in `System/Library/Extensions`.
-The switch calls it before stopping One UI when `ikernel-native-adreno=1`.
+Metal bundle and the client list in `System/Library/Extensions`: `-apps`, a
+comma-separated list of 1 to 8 distinct app names (default `Calculator`, never
+`backboardd`). The switch calls it before stopping One UI when
+`ikernel-native-adreno=1`, passing `ikernel-native-adreno-apps` when set.
 Each iPadOS build needs its own add-on. The `-check` form performs read-only
 validation.
 

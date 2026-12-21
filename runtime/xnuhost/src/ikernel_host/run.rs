@@ -665,9 +665,14 @@ fn run_children(
                     let end = argv.len() - 1;
                     argv.splice(
                         end..end,
-                        ["--native-adreno-app".into(), "Calculator".into(), "--native-adreno-socket".into(), socket],
+                        [
+                            "--native-adreno-app".into(),
+                            s.native_adreno_apps.clone(),
+                            "--native-adreno-socket".into(),
+                            socket,
+                        ],
                     );
-                    logi!("ikernel: NativeAdreno is available to Calculator");
+                    logi!("ikernel: NativeAdreno is available to {}", s.native_adreno_apps);
                 } else {
                     loge!("ikernel: the optional NativeAdreno listener did not become ready");
                 }

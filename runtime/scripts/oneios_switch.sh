@@ -2526,11 +2526,14 @@ if [ "$P_MODEL:$ENGINE:$I_BUILD" = "SM-X710:ikernel:24A446" ] || [ "$P_MODEL:$EN
         checking "Checking Tab S9 NativeAdreno Metal..."
         addon="$STAGE/runtime/kernel/$I_BUILD/gpuaddon"
         if [ ! -f "$addon" ] && [ "$I_BUILD" = "24C69" ] && [ -f "$STAGE/runtime/kernel/24A446/gpuaddon" ]; then
-            echo "Note: using iPad17,3 24A446 NativeAdrenoMetal add-on for Calculator-only trial on 24C69."
+            echo "Note: using iPad17,3 24A446 NativeAdrenoMetal add-on for the app-only trial on 24C69."
             addon="$STAGE/runtime/kernel/24A446/gpuaddon"
         fi
         [ -f "$addon" ] || refuse "Missing NativeAdrenoMetal add-on for iPad17,3 $I_BUILD. Use a runtime with the matching add-on."
         set -- tab-s9-metal -root "$STAGE/ikernel-root" -addon "$addon"
+        # The plug-in's client list must name the apps xnuhost gives NativeAdreno (default Calculator).
+        apps=$(takeover_conf ikernel-native-adreno-apps)
+        if [ -n "$apps" ]; then set -- "$@" -apps "$apps"; fi
         if [ "$MODE" = --check ]; then set -- "$@" -check; fi
         "$STAGE/runtime/bin/fwprep" "$@" || refuse "Tab S9 NativeAdreno Metal setup failed. See the fwprep error above."
     fi

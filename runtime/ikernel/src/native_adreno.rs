@@ -32,7 +32,7 @@ const IPC_ERROR: i32 = 0xe000_02bf_u32 as i32;
 const NOT_OPEN: i32 = 0xe000_02cd_u32 as i32;
 
 struct Config {
-    program: Box<[u8]>,
+    programs: Vec<Box<[u8]>>,
     socket: CString,
 }
 
@@ -45,19 +45,30 @@ static SURFACE_EVENTS: AtomicU32 = AtomicU32::new(0);
 pub(crate) const VIRTGPU_ENV: &CStr = c"TU_DARWIN_VIRTGPU=0";
 pub(crate) const LINEAR_ENV: &CStr = c"TU_DEBUG=noubwc,nocb";
 
-pub fn configure(app: &CStr, socket: &CStr) -> bool {
-    let app = app.to_bytes();
-    if app.is_empty()
-        || app.len() > 64
-        || !app.iter().all(|b| b.is_ascii_alphanumeric() || [b'-', b'_'].contains(b))
-        || socket.to_bytes().len() < 2
-        || socket.to_bytes().len() >= 108
-        || !matches!(socket.to_bytes()[0], b'/' | b'@')
-    {
+/// The most apps one trial names (xnuhost's `MAX_NATIVE_ADRENO_APPS`).
+const MAX_APPS: usize = 8;
+
+/// `/Applications/NAME.app/NAME` for each name of a comma-separated list of 1 to [`MAX_APPS`] distinct names, each
+/// 1 to 64 ASCII letters, digits, `-` or `_`; `None` for any other list.
+fn app_programs(apps: &[u8]) -> Option<Vec<Box<[u8]>>> {
+    let names: Vec<&[u8]> = apps.split(|&b| b == b',').collect();
+    let valid = |i: usize, app: &[u8]| {
+        (1..=64).contains(&app.len())
+            && app.iter().all(|b| b.is_ascii_alphanumeric() || [b'-', b'_'].contains(b))
+            && !names[..i].contains(&app)
+    };
+    if names.len() > MAX_APPS || !names.iter().enumerate().all(|(i, app)| valid(i, *app)) {
+        return None;
+    }
+    Some(names.iter().map(|app| [b"/Applications/", *app, b".app/", *app].concat().into_boxed_slice()).collect())
+}
+
+pub fn configure(apps: &CStr, socket: &CStr) -> bool {
+    let Some(programs) = app_programs(apps.to_bytes()) else { return false };
+    if socket.to_bytes().len() < 2 || socket.to_bytes().len() >= 108 || !matches!(socket.to_bytes()[0], b'/' | b'@') {
         return false;
     }
-    let program = [b"/Applications/", app, b".app/", app].concat().into_boxed_slice();
-    CONFIG.set(Config { program, socket: socket.to_owned() }).is_ok()
+    CONFIG.set(Config { programs, socket: socket.to_owned() }).is_ok()
 }
 
 pub fn enabled() -> bool {
@@ -65,7 +76,7 @@ pub fn enabled() -> bool {
 }
 
 pub fn enabled_for(exe: &CStr) -> bool {
-    if !CONFIG.get().is_some_and(|config| exe.to_bytes() == &*config.program) {
+    if !CONFIG.get().is_some_and(|config| config.programs.iter().any(|program| exe.to_bytes() == &**program)) {
         return false;
     }
     let root = Path::new(std::ffi::OsStr::from_bytes(path::root().to_bytes()));
@@ -500,6 +511,16 @@ pub fn unmap_memory(id: u64, token: u32, addr: u64) -> Result<(), i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_lists_name_application_programs() {
+        let programs = app_programs(b"Calculator,MobileNotes").unwrap();
+        assert_eq!(&*programs[0], b"/Applications/Calculator.app/Calculator");
+        assert_eq!(&*programs[1], b"/Applications/MobileNotes.app/MobileNotes");
+        for bad in [&b""[..], b",", b"Calculator,", b"A b", b"../x", b"Notes,Notes", b"a,b,c,d,e,f,g,h,i"] {
+            assert!(app_programs(bad).is_none(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn native_tunnel_unwraps_exactly_once() {

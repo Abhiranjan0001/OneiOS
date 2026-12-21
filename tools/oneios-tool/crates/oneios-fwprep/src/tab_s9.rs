@@ -302,10 +302,12 @@ pub(crate) fn metal_cmd(args: &[String]) -> Result<()> {
     let mut flags = FlagSet::new("tab-s9-metal");
     flags.string("root", "", "prepared iPad17,3 guest root");
     flags.string("addon", "", "verified runtime GPU add-on for this iPadOS build");
+    flags.string("apps", "Calculator", "comma-separated apps the Metal plug-in serves (ikernel-native-adreno-apps)");
     flags.bool("check", false, "validate without writing");
     flags.parse(args)?;
     let root = flags.get_str("root");
     let addon = flags.get_str("addon");
+    let apps = flags.get_str("apps");
     if root.is_empty() || addon.is_empty() || flags.narg() != 0 {
         return Err(Error::Usage);
     }
@@ -314,10 +316,27 @@ pub(crate) fn metal_cmd(args: &[String]) -> Result<()> {
     if !metadata.is_file() || metadata.len() > oneios_ios::addon::ADDON_MAX as u64 {
         return Err(errorf!("invalid GPU add-on file: {}", path.display()));
     }
-    stage_metal(Path::new(&root), &read_file(path)?, flags.get_bool("check"))
+    stage_metal(Path::new(&root), &read_file(path)?, &apps, flags.get_bool("check"))
 }
 
-fn stage_metal(root: &Path, blob: &[u8], check: bool) -> Result<()> {
+/// A comma-separated list of 1 to 8 distinct app names, each 1 to 64 ASCII letters, digits, `-` or `_`, never
+/// `backboardd` (xnuhost's `valid_native_adreno_apps`).
+fn valid_apps(apps: &str) -> bool {
+    let names: Vec<&str> = apps.split(',').collect();
+    names.len() <= 8
+        && names.iter().enumerate().all(|(i, name)| {
+            (1..=64).contains(&name.len())
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                && *name != "backboardd"
+                && !names[..i].contains(name)
+        })
+}
+
+fn stage_metal(root: &Path, blob: &[u8], apps: &str, check: bool) -> Result<()> {
+    if !valid_apps(apps) {
+        return Err(errorf!("invalid NativeAdreno app list {apps:?}: 1 to 8 distinct app names, comma-separated"));
+    }
+    let clients = format!("{apps}\n");
     let build = tablet_build(root)?;
     let files = oneios_ios::addon::read_selected(blob, |name, size| {
         let Some(name) = name.strip_prefix("addons/") else { return Ok(false) };
@@ -338,8 +357,8 @@ fn stage_metal(root: &Path, blob: &[u8], check: bool) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let target = std::str::from_utf8(selected[1].1).ok().map(str::trim_end);
     let expected = format!("iPad17,3 {build}");
-    // Calculator-only trial: DisplayWide.inc and ScreenRecord.inc only run inside backboardd,
-    // so the iPad17,3 24A446 add-on can be staged for Calculator on 24C69 without QuartzCore hooks.
+    // App-only trial: DisplayWide.inc and ScreenRecord.inc only run inside backboardd, which the app list
+    // never names, so the iPad17,3 24A446 add-on can be staged for apps on 24C69 without QuartzCore hooks.
     let allowed = target == Some(expected.as_str()) || (build == "24C69" && target == Some("iPad17,3 24A446"));
     if !allowed {
         return Err(errorf!("NativeAdrenoMetal requires an iPad17,3 {build} add-on (found {target:?})"));
@@ -367,7 +386,7 @@ fn stage_metal(root: &Path, blob: &[u8], check: bool) -> Result<()> {
     for &(name, bytes, mode) in &selected[..4] {
         destinations.push((checked_file(root, &format!("{METAL_EXTENSIONS}/{name}"))?, bytes, mode));
     }
-    destinations.push((checked_file(root, &format!("{METAL_EXTENSIONS}/{METAL_CLIENTS}"))?, b"Calculator\n", 0o644));
+    destinations.push((checked_file(root, &format!("{METAL_EXTENSIONS}/{METAL_CLIENTS}"))?, clients.as_bytes(), 0o644));
     destinations.push((checked_file(root, &format!("{METAL_EXTENSIONS}/{METAL_PUBLISH}"))?, selected[4].1, 0o644));
     if !check {
         for (path, data, mode) in destinations {
@@ -499,16 +518,24 @@ mod tests {
         let (root, _) = setup();
         let addon = metal_fixture("iPad17,3 24A446\n");
         let extensions = root.join(METAL_EXTENSIONS);
-        stage_metal(root.path(), &addon, true).unwrap();
+        stage_metal(root.path(), &addon, "Calculator", true).unwrap();
         assert!(!extensions.exists());
-        stage_metal(root.path(), &addon, false).unwrap();
+        stage_metal(root.path(), &addon, "Calculator", false).unwrap();
         assert_eq!(fs::read(extensions.join(METAL_CLIENTS)).unwrap(), b"Calculator\n");
         assert!(!extensions.join("NativeAdrenoMetal.bundle/stray").exists());
         let binary = extensions.join(METAL_FILES[2].0);
         let before = fs::metadata(&binary).unwrap();
         assert_eq!(before.mode() & 0o777, 0o755);
-        stage_metal(root.path(), &addon, false).unwrap();
+        stage_metal(root.path(), &addon, "Calculator", false).unwrap();
         assert_eq!(before.ino(), fs::metadata(binary).unwrap().ino());
+
+        // Several apps share the plug-in through its comma-separated client list.
+        stage_metal(root.path(), &addon, "Calculator,MobileNotes", false).unwrap();
+        assert_eq!(fs::read(extensions.join(METAL_CLIENTS)).unwrap(), b"Calculator,MobileNotes\n");
+        for bad in ["", "Calculator,", "A b", "backboardd", "Notes,Notes", "a,b,c,d,e,f,g,h,i"] {
+            assert!(stage_metal(root.path(), &addon, bad, false).is_err(), "{bad:?}");
+        }
+        assert_eq!(fs::read(extensions.join(METAL_CLIENTS)).unwrap(), b"Calculator,MobileNotes\n");
     }
 
     #[test]
@@ -517,16 +544,16 @@ mod tests {
         let extensions = root.join(METAL_EXTENSIONS);
         fs::write(root.join(IDENTITY), b"machine=iPad17,3\nos_build=24C69\n").unwrap();
         // Mismatched device or unrelated build is still rejected before writing.
-        assert!(stage_metal(root.path(), &metal_fixture("iPhone18,2 24A446\n"), false).is_err());
-        assert!(stage_metal(root.path(), &metal_fixture("iPad17,3 24B156\n"), false).is_err());
+        assert!(stage_metal(root.path(), &metal_fixture("iPhone18,2 24A446\n"), "Calculator", false).is_err());
+        assert!(stage_metal(root.path(), &metal_fixture("iPad17,3 24B156\n"), "Calculator", false).is_err());
         assert!(!extensions.exists());
         // Calculator-only 24C69 trial accepts the iPad17,3 24A446 add-on in check mode.
-        assert!(stage_metal(root.path(), &metal_fixture("iPad17,3 24A446\n"), true).is_ok());
+        assert!(stage_metal(root.path(), &metal_fixture("iPad17,3 24A446\n"), "Calculator", true).is_ok());
         assert!(!extensions.exists());
         let outside = TempDir::new();
         fs::create_dir_all(&extensions).unwrap();
         symlink(outside.path(), extensions.join("NativeAdrenoMetal.bundle")).unwrap();
-        assert!(stage_metal(root.path(), &metal_fixture("iPad17,3 24C69\n"), false).is_err());
+        assert!(stage_metal(root.path(), &metal_fixture("iPad17,3 24C69\n"), "Calculator", false).is_err());
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
         assert!(!extensions.join(METAL_PUBLISH).exists());
     }

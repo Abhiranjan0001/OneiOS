@@ -238,6 +238,15 @@ requires a matching add-on. The Reims compositor still handles display
 scanout, and other apps use the existing Metal path. Set the switch back to
 `0` and start a new session to restore Calculator's usual GPU path.
 
+From runtime 0.99.30, `ikernel-native-adreno-apps=Calculator,MobileNotes`
+names the apps the trial serves: 1 to 8 distinct names of
+`/Applications/NAME.app/NAME`, default `Calculator`; `backboardd` is refused,
+so the compositor stays on Reims. xnuhost passes the list to iKernel, and the
+switch writes it to the plug-in's client list. Each app opens its own
+NativeAdreno connection and logs its own `native-adreno client N:` lines. The
+IOSurface blit test still runs only in Calculator. Apps other than Calculator
+are host-built only until a tablet session runs them.
+
 The Android-side two-buffer readback passed on SM-X710. On 2026-12-21 the
 SM-X710 ran runtime 0.99.26 with iPadOS 27.3 (24C69): Calculator opened its
 native Metal device, imported and mapped a writable IOSurface, retired the
