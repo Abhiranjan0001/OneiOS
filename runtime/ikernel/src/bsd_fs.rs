@@ -1818,6 +1818,9 @@ fn dirent64(entry: &[u8]) -> Option<(i64, usize, &CStr)> {
 
 unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
     let fd = a[0] as c_int;
+    if crate::bsd::macos::profile_vault_denied(fd) {
+        return Sys::fail(d::EPERM_);
+    }
     let mut canonical = [0; path::kMax];
     let (guest, resolved) = match directory_path(fd, &mut canonical) {
         Ok(paths) => paths,

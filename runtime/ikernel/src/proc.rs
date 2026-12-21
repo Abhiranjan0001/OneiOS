@@ -287,7 +287,7 @@ struct Proc {
     persona: u32,                 // kNoPersona, or the persona it was spawned into (inherited)
     asid: i32,                    // audit session id (default 100000, inherited)
     task_gone: bool,              // its task (port space) has been destroyed
-    sandboxed: bool,              // a sandbox profile was applied to it (inherited); see set_sandboxed
+    sandboxed: AtomicBool,        // sandbox profile applied (inherited, also read by directory clients)
     child_exited: AtomicU32,      // nonzero when a child exited (for lock-free SIGCHLD autoreap)
     container: [u8; 512],         // sandbox data container path, if containerized
     pending_container: [u8; 512], // issued to this pid, not inherited on fork or spawn
@@ -2539,7 +2539,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
                 adopt_persona(s, &persona);
             }
             if spawn_sandbox {
-                (*s).sandboxed = true;
+                (*s).sandboxed.store(true, Ordering::Release);
             }
             if spawn_container[0] != 0 {
                 let _h = shm::Hold::new(&(*t).lock);
@@ -2588,7 +2588,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             (*p).cred = (*s).cred;
             (*p).persona = (*s).persona;
             (*p).asid = if (*s).asid != 0 { (*s).asid } else { 100000 };
-            (*p).sandboxed = (*s).sandboxed || spawn_sandbox;
+            (*p).sandboxed.store((*s).sandboxed.load(Ordering::Acquire) || spawn_sandbox, Ordering::Release);
             if spawn_container[0] != 0 {
                 copy_cstr(&mut (*p).container, cbuf(&spawn_container).to_bytes());
             } else {
@@ -2902,7 +2902,7 @@ pub fn fork() -> Sys {
         (*p).cred = (*s).cred;
         (*p).persona = (*s).persona;
         (*p).asid = if (*s).asid != 0 { (*s).asid } else { 100000 };
-        (*p).sandboxed = (*s).sandboxed;
+        (*p).sandboxed.store((*s).sandboxed.load(Ordering::Acquire), Ordering::Release);
         (*p).container = (*s).container;
         (*p).task = slot;
         copy_cstr(&mut (*p).path, cbuf(&(*s).path).to_bytes());
@@ -3102,13 +3102,15 @@ pub fn assume_identity(uid: u32, gid: u32) -> c_int {
     0
 }
 
-// The Sandbox policy. Profiles are not evaluated here, so nothing is ever denied; what is
-// kept is whether a process has had one applied, which programs ask about themselves
-// (sandbox_check with no operation) and some insist on.
 /// Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 pub fn set_sandboxed() {
     // SAFETY: self_ptr() is this process's live Proc slot.
-    unsafe { (*self_ptr()).sandboxed = true };
+    unsafe { (*self_ptr()).sandboxed.store(true, Ordering::Release) };
+}
+
+pub fn self_sandboxed() -> bool {
+    // SAFETY: the current slot is live from process initialization until exit.
+    !table_ptr().is_null() && unsafe { (*self_ptr()).sandboxed.load(Ordering::Acquire) }
 }
 
 pub fn sandboxed(pid: i32) -> bool {
@@ -3117,7 +3119,7 @@ pub fn sandboxed(pid: i32) -> bool {
     unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = by_pid(t, pid);
-        !p.is_null() && (*p).sandboxed
+        !p.is_null() && (*p).sandboxed.load(Ordering::Acquire)
     }
 }
 

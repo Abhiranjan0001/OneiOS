@@ -297,6 +297,17 @@ binaries. These are guest ABI classifications, with no CMS verification or
 effect on host permissions. Linux tests cover the path boundaries, identifiers,
 teams and flags. Android linked. Not booted.
 
+## Mac profile vaults
+
+[iDroid #3992](https://github.com/tiann/iDroid/commit/eb82bd14) lets macOS
+Shortcuts verify its sandbox. Even a root guest process that has entered a
+profile receives `EPERM` for a directory-open or either listing call on a
+storage class ending in `sandbox_profile`. Check the descriptor, including
+one opened before sandbox entry. Quick Look's cache and other classes stay
+available. Linux tests exercise real directory attributes, including a long
+class, on both sides of sandbox entry. Pair this kernel with the
+[Mac agent refresh](../../docs/port-handoff/fwprep.md#mac-shortcuts).
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

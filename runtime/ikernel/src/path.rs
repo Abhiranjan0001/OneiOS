@@ -955,6 +955,48 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_profile_vault_closes_to_the_sandbox_even_through_an_old_descriptor() {
+        use crate::gen::*;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        darwin::g_macos_ssv.store(true, Ordering::Relaxed);
+        let dir = test_root().join("Users/darwin/vault");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cache"), b"test").unwrap();
+        let held = std::fs::File::open(dir).unwrap();
+        let fd = held.as_raw_fd() as u64;
+        let set = |name: &CStr| {
+            let args = in_guest(&[fd, name.as_ptr() as u64]);
+            assert_eq!(syscall(B___mac_syscall, &[c"Sandbox".as_ptr() as u64, 0x105, args]), Sys::ok(0));
+        };
+        let open = || syscall(B_open, &[c"/Users/darwin/vault".as_ptr() as u64, darwin::O_DIRECTORY_ as u64, 0]);
+        set(c"shortcuts_sandbox_profile");
+        assert!(!crate::bsd::macos::profile_vault_denied(held.as_raw_fd()));
+        let opened = open();
+        assert_eq!(opened.err, 0);
+        assert_eq!(syscall(B_close, &[opened.v0]), Sys::ok(0));
+        crate::proc::set_sandboxed();
+        for name in [
+            c"shortcuts_sandbox_profile",
+            c"long_storage_class_for_background_shortcut_runner_which_exceeds_the_small_buffer_sandbox_profile",
+        ] {
+            set(name);
+            assert_eq!(open(), Sys::fail(darwin::EPERM_));
+            assert_eq!(syscall(B_getdirentries64, &[fd, 0, 0, 0]), Sys::fail(darwin::EPERM_));
+            assert_eq!(syscall(B_getattrlistbulk, &[fd, 0, 0, 0, 0]), Sys::fail(darwin::EPERM_));
+        }
+        set(c"com.apple.QuickLook.thumbnailcache");
+        let mut out = [0u8; 128];
+        let attrs = in_guest(&[5u32, 0x80000001, 0, 0, 0, 0]);
+        assert_eq!(syscall(B_getattrlistbulk, &[fd, attrs, out.as_mut_ptr() as u64, out.len() as u64, 0]), Sys::ok(1));
+        set(c"shortcuts_sandbox_profile_copy");
+        assert!(!crate::bsd::macos::profile_vault_denied(held.as_raw_fd()));
+    }
+
+    #[test]
     fn direct_lookup_revalidates_links_and_falls_back_without_blocking_on_fd_changes() {
         if !crate::kevent::tests::isolated_kevent_test() {
             return;

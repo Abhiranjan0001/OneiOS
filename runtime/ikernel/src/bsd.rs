@@ -440,6 +440,10 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
             d::g_macos_ssv.load(Ordering::Relaxed) && lflags & O_PATH == 0 && (lflags & (O_TRUNC | O_ACCMODE)) != 0;
         let open_flags = if checked { lflags & !O_TRUNC } else { lflags };
         let fd = open(host_path.as_ptr(), open_flags, if narrow { want | 0o600 } else { want });
+        if fd >= 0 && lflags & O_DIRECTORY != 0 && macos::profile_vault_denied(fd) {
+            close(fd);
+            return Sys::fail(d::EPERM_);
+        }
         if fd >= 0 && checked {
             if let Err(e) = macos::finish_open(fd, lflags) {
                 close(fd);
@@ -858,6 +862,9 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
 }
 
 unsafe fn do_getdirentries64(a: &[u64]) -> Sys {
+    if macos::profile_vault_denied(a[0] as c_int) {
+        return Sys::fail(d::EPERM_);
+    }
     let mut base = 0i64;
     let mut err = 0;
     let mut empty = [];
@@ -2859,7 +2866,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             if policy_bytes == Some(b"Sandbox") && matches!(call, 0 | 1 | 0x1e) {
                 // sandbox_apply_bytecode, sandbox_init_with_parameters, sandbox_init_from_pid: the
-                // process enters a sandbox. The profile is not evaluated (nothing is denied).
+                // process enters a sandbox. This also seals Mac profile vaults.
                 proc::set_sandboxed();
                 return Sys::ok(0);
             }

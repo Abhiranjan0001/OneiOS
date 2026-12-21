@@ -2681,6 +2681,8 @@ Use these commands on stopped roots only. `fwprep locale -root DIR -locale en_GB
 also updates the [stock iPhone 14 sales region](port-handoff/fwprep.md#gb-locale-on-the-iphone-14-profile).
 Mac registry refresh [repairs the original generated APFS UUIDs](port-handoff/fwprep.md#mac-volume-identifiers).
 On Mac roots, Data and job preparation also seed [desktop preferences](port-handoff/fwprep.md#mac-desktop-preferences).
+With the updated kernel, run `out/ikernel/host/fwprep job -root DIR` on a stopped
+Mac root to restore [Shortcuts action listeners](port-handoff/fwprep.md#mac-shortcuts).
 
 The Rust [firmware preparer](port-handoff/fwprep.md) validates DeviceTree padding and
 the bounds of each cache slide table and mapping. `out/ikernel/host/fwprep registry -root DIR`

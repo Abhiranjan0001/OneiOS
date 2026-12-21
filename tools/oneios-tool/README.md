@@ -2778,6 +2778,9 @@ without altering V54 or custom identities. Mac registry refresh updates
 where the generated value still matches.
 Mac Data and job preparation preserve existing choices when adding
 [desktop preferences](../../docs/port-handoff/fwprep.md#mac-desktop-preferences).
+For the updated kernel, `out/ikernel/host/fwprep job -root DIR` on a stopped
+Mac root also restores missing [Shortcuts listeners](../../docs/port-handoff/fwprep.md#mac-shortcuts)
+from the original launchd files. The `mac-4` pruning stamp keeps the update idempotent.
 
 [`clockcheck`](../../docs/port-handoff/clockcheck.md) runs the signed guest test in the stopped
 takeover root with the installed kernel. It checks the 125/3 timebase, session identity,
