@@ -1,5 +1,11 @@
 # iOS 27 userland for OneiOS
 
+Native V54 camera preparation and sync keep the microphone presets and stereo
+support for iDroidAudio's 48 kHz input. Its two channels contain the same mono
+samples. The profile therefore omits cinematic array processing for this input.
+The next runtime preparation refreshes the saved profile on 24B156 and 24C69.
+`ONEIOS_IKERNEL_MIC=0` still omits the input. See the [recording checks](hardware.md#6-audio).
+
 Native iKernel firmware preparation retains the Astronomy, Weather, Emoji,
 Gradient, Kaleidoscope, Pride and Unity apps in `/Applications` for the
 Settings wallpaper gallery.

@@ -1428,8 +1428,10 @@ installation needs the full sync below.
 Full sync and camera-only sync rebuild the profile from the saved original.
 A runtime guest update also regenerates it during `phone ikernel prepare-v54`.
 If the HAL is busy, preparation keeps the previous camera profile. Retry the
-camera-only command when the HAL is available. Both sync paths preserve the
-firmware Microphone entry when the driver includes the microphone FIFO.
+camera-only command when the HAL is available. Both sync paths keep the firmware
+microphone presets and stereo support when the driver includes the microphone FIFO.
+The duplicated mono input has no cinematic microphone array. The `cam3` refresh
+applies this correction to existing 24B156 and 24C69 roots.
 Set `ONEIOS_IKERNEL_MIC=0` in the preparation or sync environment to omit it.
 
 For a [provider-only update](port-handoff/boot39-camera.md) on an existing compatible runtime,
@@ -2650,6 +2652,10 @@ When `oneios-tool build image --patch-sapd` is used, the sapd service and payloa
 and overlay. The builder uses a read-only OS mount and leaves its launchd cache unchanged.
 
 ## 10. Rust tools (`oneios-tool`)
+
+Native `phone ikernel prepare-v54` and `sync-v54` select the microphone profile
+from the installed or incoming audio driver. See [phone setup](#6-on-the-phone).
+Offline `fwprep camera -microphone` still preserves the original firmware entry.
 
 `oneios-tool build guest sapd --component host,ios` builds both binaries without fetching storefront assets.
 Use `--unicorn-tarball FILE` for a local copy of the pinned Unicorn 2.1.4 source archive. Both source builds

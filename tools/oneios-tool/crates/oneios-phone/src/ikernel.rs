@@ -2864,7 +2864,8 @@ fn camera_profile_item(
         } else {
             adb.root(&format!("test \"$ONEIOS_IKERNEL_MIC\" != 0 && grep -aq {CAMERA_MIC_FIFO} {STAGE}/ikernel-root/{CAMERA_AUDIO_DRIVER}"))?.ok()
         };
-    let patched = oneios_fwprep::camera::configure_camera_profile_with_input(source, &lenses, model.trim(), microphone)
+    let input = oneios_fwprep::camera::CameraMicrophone::idroid_pcm(microphone);
+    let patched = oneios_fwprep::camera::configure_camera_profile_with_input(source, &lenses, model.trim(), input)
         .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
     let cam_out = work.join("AVCaptureSession.patched.plist");
     fs::write(&cam_out, &patched)?;

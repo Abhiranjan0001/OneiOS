@@ -3971,6 +3971,15 @@ before STOP, a nonzero `mic PCM peak` while speaking, positive frames to iOS and
 audible playback of a short Voice Memo. A device limited to shared input may still
 open slowly.
 
+The same reports also show `cameracaptured` crashing in the Audio Remix path
+through SoundAnalysis and BNNS streaming setup. V54 preparation previously
+copied the iPhone microphone's cinematic array support to the duplicated mono
+bridge. The native profile now describes that input without requesting the
+unsupported graph. Stereo and the firmware recording presets remain available.
+After the update, let `phone ikernel prepare-v54` refresh the profile and check
+for uninterrupted Voice Memos and rear video capture with sound and no new
+`cameracaptured` fault. The profile change is host-tested only.
+
 ### iKernel: VirtualAudio's sources are refused (fix-ikernel-mic-sources, 2026-12-19; host-tested, not booted)
 
 **What VirtualAudio does** (read in 24B156's `VirtualAudio.plugin`): for a recording route it reads the device's
