@@ -1194,6 +1194,9 @@ fn frame_options(msg: &[u8], codec: u32, properties: &EncoderProperties) -> Fram
 
 const AIRPLAY_NEGOTIATION: &str = "NegotiationDetails";
 const AIRPLAY_HEVC_ID: &str = "com.apple.videotoolbox.videoencoder.hevc";
+// OCDC and the encoder helper reserve the word below "default" for
+// video-range HEVC mirroring. Numeric GOPs stop at i32::MAX.
+const AIRPLAY_SCREEN_GOP: u32 = u32::MAX - 1;
 
 // Hosted edit 13 (OneiOSCodecProps.h). The same table drives esup, eset/emul and ecop.
 // An array (DataRateLimits) has no PropertyType entry in the supported dictionary.
@@ -1227,6 +1230,14 @@ struct EncoderProperties {
 }
 
 impl EncoderProperties {
+    fn number(&self, key: &str) -> f64 {
+        self.numbers.get(key).copied().unwrap_or(match (self.airplay_flags, key) {
+            (Some(_), "ExpectedFrameRate") => 60.0,
+            (Some(_), "AverageBitRate") => 10_000_000.0,
+            _ => 0.0,
+        })
+    }
+
     fn set(&mut self, codec: u32, name: &str, list: &PropertyList<'_>, index: usize) {
         if name == AIRPLAY_NEGOTIATION {
             if let Some(enabled) = &mut self.airplay_flags {
@@ -1243,6 +1254,13 @@ impl EncoderProperties {
         match kind {
             "Number" => {
                 if let Some(n) = list.number(index) {
+                    // A sender can report an unknown rate after a usable one.
+                    if self.airplay_flags.is_some()
+                        && ((key == "ExpectedFrameRate" && !(1.0..=240.0).contains(&n))
+                            || (key == "AverageBitRate" && n < 1.0))
+                    {
+                        return;
+                    }
                     self.numbers.insert(key, n);
                 }
             }
@@ -1267,7 +1285,7 @@ impl EncoderProperties {
     fn copy(&self, codec: u32, name: &str, p: &mut Plist) -> Option<usize> {
         let (key, kind) = encoder_properties(codec).find(|&(key, _)| key == name)?;
         Some(match kind {
-            "Number" => p.integer(self.numbers.get(key).copied().unwrap_or_default().round() as i64),
+            "Number" => p.integer(self.number(key).round() as i64),
             "Boolean" => p.boolean(
                 key != "AllowFrameReordering"
                     && self
@@ -1292,7 +1310,7 @@ impl EncoderProperties {
     }
 
     fn controls(&self) -> EncoderControls {
-        let number = |key: &str| self.numbers.get(key).copied().unwrap_or_default();
+        let number = |key: &str| self.number(key);
         let rounded = |key: &str| number(key).round() as u32;
         let fps = rounded("ExpectedFrameRate").min(240);
         let constant = rounded("ConstantBitRate");
@@ -1313,7 +1331,10 @@ impl EncoderProperties {
         if self.numbers.get("AllowTemporalCompression") == Some(&0.0) {
             gop = 1;
         }
-        EncoderControls { bitrate: bitrate.min(i32::MAX as u32), fps, gop, mode: if constant > 0 { 2 } else { 1 } }
+        // AVConference sends pictures immediately. Keep a burst of complex
+        // frames within its live target even when it supplies AverageBitRate.
+        let mode = if constant > 0 || self.airplay_flags.is_some() { 2 } else { 1 };
+        EncoderControls { bitrate: bitrate.min(i32::MAX as u32), fps, gop, mode }
     }
 }
 
@@ -2382,6 +2403,7 @@ struct EncodeFrameItem {
     force_key: bool,
     restore: bool,
     airplay_flags: bool,
+    sync_interval: u32,
     bitrate: u32,
     frame_id: i64,
     host_pts_us: i64,
@@ -2442,6 +2464,7 @@ struct Session {
     encode_open_error: i32,
     properties: EncoderProperties,
     bitrate: u32,
+    sync_interval: u32,
     color_matrix: ColorMatrix,
     nal_length: usize,
     parameter_sets: Vec<u8>,
@@ -2468,6 +2491,7 @@ impl Session {
             encode_open_error: 0,
             properties: EncoderProperties::default(),
             bitrate: 0,
+            sync_interval: u32::MAX,
             color_matrix: ColorMatrix::Rec709,
             nal_length: 4,
             parameter_sets: Vec::new(),
@@ -3180,6 +3204,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
     let mut last_pts_us = None;
     let mut bitrate = arg.controls.bitrate;
     let mut request_sync = true;
+    let mut since_sync = 0u32;
     let mut pending_restore = None;
     let mut restores = 0u64;
     let mut drain_at = Instant::now();
@@ -3255,7 +3280,12 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 let pack_buf = &mut bytes[OCDC_HEADER_LEN..];
                 pack_buf[0..8].copy_from_slice(&item.host_pts_us.to_le_bytes());
                 let restore = item.restore && pending_restore.is_none();
-                let flags = u32::from(item.force_key || request_sync || restore);
+                // VideoToolbox gives an exact number of pictures, which can
+                // change mid-stream and need not be a whole second.
+                let due = arg.controls.gop == AIRPLAY_SCREEN_GOP
+                    && item.sync_interval != u32::MAX
+                    && since_sync >= item.sync_interval;
+                let flags = u32::from(item.force_key || request_sync || restore || due);
                 pack_buf[8..12].copy_from_slice(&flags.to_le_bytes());
                 let copied = host_bridge::with_surface(item.surface_id, true, |layout, base| {
                     copy_surface_to_encoder(
@@ -3290,6 +3320,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     bitrate = item.bitrate;
                 }
                 if arg.io.send(packet.clone()) {
+                    since_sync = if flags != 0 { 1 } else { since_sync.saturating_add(1) };
                     if restore {
                         pending_restore = Some(item.host_pts_us);
                         restores += 1;
@@ -3711,7 +3742,9 @@ impl Client {
                         }
                     }
                 }
-                s.bitrate = s.properties.controls().bitrate;
+                let controls = s.properties.controls();
+                s.bitrate = controls.bitrate;
+                s.sync_interval = controls.gop;
                 self.reply_status(&h, 0);
             }
             x if x == cc(b"dset") || x == cc(b"dmul") || x == cc(b"epfr") => {
@@ -4202,7 +4235,8 @@ impl Client {
         0
     }
 
-    fn open_encoder_session(&mut self, uuid: &[u8; 16], ten_bit: bool) -> i32 {
+    fn open_encoder_session(&mut self, uuid: &[u8; 16], fmt: u32) -> i32 {
+        let ten_bit = surface_sample_bytes(fmt) == 2;
         let Some(s) = self.sessions.get_mut(uuid) else {
             return VT_INVALID_SESSION;
         };
@@ -4221,6 +4255,15 @@ impl Client {
 
         Self::teardown_session(&self.io, s);
         let mut controls = if tiles { EncoderControls::TILE } else { s.properties.controls() };
+        // The screen helper describes video-range BT.709. Leave full-range,
+        // 10-bit, and SD BGRA (converted with BT.601) on their original path.
+        if s.properties.airplay_flags.is_some()
+            && !tiles
+            && controls.gop != 1
+            && (fmt == cc(b"420v") || (fmt == PIXEL_FORMAT_BGRA && (w.max(h) > 720 || w.min(h) > 576)))
+        {
+            controls.gop = AIRPLAY_SCREEN_GOP;
+        }
         // SAFETY: the process executable name is fixed after guest startup.
         let exe = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
         let mirror_rate = MirrorRate::open(&mut controls, codec, exe);
@@ -4329,17 +4372,17 @@ impl Client {
         0
     }
 
-    fn ensure_encoder(&mut self, uuid: &[u8; 16], ten_bit: bool) -> i32 {
+    fn ensure_encoder(&mut self, uuid: &[u8; 16], fmt: u32) -> i32 {
         let Some(s) = self.sessions.get(uuid) else {
             return VT_INVALID_SESSION;
         };
         if s.encode_open_error != 0 {
             return s.encode_open_error;
         }
-        if s.host_session != 0 && (!ten_bit || s.ten_bit || s.tiles) {
+        if s.host_session != 0 && (surface_sample_bytes(fmt) != 2 || s.ten_bit || s.tiles) {
             return 0;
         }
-        let err = self.open_encoder_session(uuid, ten_bit);
+        let err = self.open_encoder_session(uuid, fmt);
         if err != 0 {
             if let Some(s) = self.sessions.get_mut(uuid) {
                 s.encode_open_error = err;
@@ -4358,7 +4401,7 @@ impl Client {
         if pts_p.value.len() < 24 || uui_p.value.len() < 16 {
             return VT_PARAMETER_ERR;
         }
-        let (w, h, ten_bit) = {
+        let (w, h, fmt) = {
             let Some(s) = self.sessions.get(uuid) else { return VT_INVALID_SESSION };
             if !s.encoder || s.tiles || s.width == 0 {
                 return VT_INVALID_SESSION;
@@ -4368,9 +4411,9 @@ impl Client {
             if sample_bytes == 0 && (fmt != PIXEL_FORMAT_BGRA || s.output_sample_bytes != 1) {
                 return VT_PARAMETER_ERR;
             }
-            (s.width, s.height, sample_bytes == 2)
+            (s.width, s.height, fmt)
         };
-        let err = self.ensure_encoder(uuid, ten_bit);
+        let err = self.ensure_encoder(uuid, fmt);
         if err != 0 {
             return err;
         }
@@ -4399,6 +4442,7 @@ impl Client {
             force_key: options.force_key,
             restore: options.restore,
             airplay_flags: s.properties.airplay_flags == Some(true),
+            sync_interval: s.sync_interval,
             bitrate: s.bitrate,
             frame_id,
             host_pts_us: 0,
@@ -4444,7 +4488,7 @@ impl Client {
         if sample_bytes == 0 {
             return VT_PARAMETER_ERR;
         }
-        let err = self.ensure_encoder(uuid, sample_bytes == 2);
+        let err = self.ensure_encoder(uuid, fmt);
         if err != 0 {
             return err;
         }
@@ -4460,6 +4504,7 @@ impl Client {
             force_key: true,
             restore: false,
             airplay_flags: false,
+            sync_interval: u32::MAX,
             bitrate: 0,
             frame_id: tile_id,
             host_pts_us: tile_id,
@@ -5035,6 +5080,36 @@ mod tests {
     }
 
     #[test]
+    fn airplay_hevc_opens_at_the_screen_rate_and_honours_later_limits() {
+        let mut props = EncoderProperties { airplay_flags: Some(false), ..Default::default() };
+        let set = |props: &mut EncoderProperties, key, n| {
+            let mut p = Plist::default();
+            let top = p.integer(n);
+            let raw = p.encode(top).unwrap();
+            props.set(cc(b"hvc1"), key, &PropertyList::parse(&raw).unwrap(), top);
+        };
+        for (name, n) in [("AverageBitRate", 10_000_000), ("ExpectedFrameRate", 60)] {
+            let mut p = Plist::default();
+            let val = props.copy(cc(b"hvc1"), name, &mut p).unwrap();
+            let raw = p.encode(val).unwrap();
+            assert_eq!(PropertyList::parse(&raw).unwrap().number(val), Some(n as f64));
+        }
+        assert_eq!(props.controls(), EncoderControls { bitrate: 10_000_000, fps: 60, mode: 2, gop: u32::MAX });
+        set(&mut props, "AverageBitRate", 7_500_000);
+        set(&mut props, "ExpectedFrameRate", 48);
+        set(&mut props, "ExpectedFrameRate", 0);
+        set(&mut props, "ExpectedFrameRate", 241);
+        set(&mut props, "AverageBitRate", 0);
+        set(&mut props, "MaxKeyFrameInterval", 36);
+        assert_eq!(props.controls(), EncoderControls { bitrate: 7_500_000, fps: 48, mode: 2, gop: 36 });
+        props.limit_bps = 5_000_000;
+        set(&mut props, "ConstantBitRate", 6_000_000);
+        assert_eq!(props.controls().bitrate, 5_000_000);
+        set(&mut props, "MaxKeyFrameInterval", 0);
+        assert_eq!(props.controls().gop, u32::MAX);
+    }
+
+    #[test]
     fn encoder_properties_are_bounded_and_follow_hosted_rate_and_gop_rules() {
         let mut p = Plist::default();
         let constant = p.string("ConstantBitRate");
@@ -5090,12 +5165,13 @@ mod tests {
     /// Starts a mock `codec_link` server answering HELLO (4 decoders + 2 encoders), OPEN, FEED -> FRAME,
     /// DRAIN -> EOS, ENC_OPEN, ENC_FEED -> ENC_CODED, ENC_DRAIN -> ENC_EOS.
     fn spawn_mock_host(path: &str) -> std::thread::JoinHandle<()> {
-        spawn_mock_host_with_gate(path, None)
+        spawn_mock_host_with_gate(path, None, false)
     }
 
     fn spawn_mock_host_with_gate(
         path: &str,
         frame_gate: Option<std::sync::mpsc::Receiver<()>>,
+        airplay: bool,
     ) -> std::thread::JoinHandle<()> {
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path).unwrap();
@@ -5185,6 +5261,8 @@ mod tests {
                             p[16..].as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
                         let expected = if tiles {
                             [0, 1, 0, 0, 2]
+                        } else if airplay {
+                            [10_000_000, u32::MAX - 1, 60, 2, 2]
                         } else if mirroring {
                             [0, u32::MAX, 0, 1, 2]
                         } else {
@@ -5210,7 +5288,7 @@ mod tests {
                         let sync = if mirroring {
                             // Loss on the third picture, then a retry because the
                             // codec ignored the first request. No restart after CRA.
-                            matches!(enc_feeds, 1 | 3 | 4 | 5)
+                            matches!(enc_feeds, 1 | 3 | 4 | 5) || (airplay && enc_feeds == 7)
                         } else {
                             matches!(enc_feeds, 1 | 2 | 4)
                         };
@@ -5249,9 +5327,9 @@ mod tests {
                         coded.extend_from_slice(&pts.to_le_bytes());
                         coded.extend_from_slice(&0u32.to_le_bytes()); // infer sync from the actual IDR
                         if mirroring && enc_feeds > 1 {
-                            // Return CRA on the retry and the second loss report.
+                            // CRA on retry, the next loss and a guest interval.
                             // All other non-initial pictures are TRAIL_R.
-                            let nal = if matches!(enc_feeds, 4 | 5) { 21 } else { 1 };
+                            let nal = if matches!(enc_feeds, 4 | 5 | 7) { 21 } else { 1 };
                             if enc_feeds == 3 {
                                 coded.extend_from_slice(&[0, 0, 0, 1, 2, 1, 0x11]);
                             }
@@ -5588,7 +5666,7 @@ mod tests {
 
     fn verify_hevc_stream(sender: &CStr, airplay: bool) {
         let path = temp_sock_path("mirror");
-        let server = spawn_mock_host(&path);
+        let server = spawn_mock_host_with_gate(&path, None, airplay);
         let (handle, send, queue) = open_streaming_test_client(&path, sender);
         let uuid = [0x38; 16];
         let surface = 9006;
@@ -5619,9 +5697,9 @@ mod tests {
             send_guest_msg(handle, send, &reply.into_bytes(), &[]);
         };
         // IDR, inter, ignored sync request, retry gets CRA, another loss
-        // immediately gets CRA, ordinary inter. The last feed must not ask
-        // for another IDR just because the recovery picture was a CRA.
-        for id in 1..=6 {
+        // immediately gets CRA, ordinary inter. Then exercise a two-frame
+        // AVConference interval and turn it off just before the next refresh.
+        for id in 1..=if airplay { 9 } else { 6 } {
             let mut properties = Plist::default();
             if id == 2 || id == 5 {
                 // A list containing just the FLS marker negotiates no features.
@@ -5641,10 +5719,14 @@ mod tests {
                 send_guest_msg(handle, send, &set.into_bytes(), &[]);
                 assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
             }
-            if id == 2 {
-                let key = properties.string("AverageBitRate");
-                let value = properties.integer(4_000_000);
-                let mut set = VtWriter::new(cc(b"eset"), FLAG_REQUEST, &uuid, 3);
+            if id == 2 || (airplay && matches!(id, 6 | 9)) {
+                let key = properties.string(if id == 2 { "AverageBitRate" } else { "MaxKeyFrameInterval" });
+                let value = properties.integer(match id {
+                    2 => 4_000_000,
+                    6 => 2,
+                    _ => 0,
+                });
+                let mut set = VtWriter::new(cc(b"eset"), FLAG_REQUEST, &uuid, 20 + id as u64);
                 assert!(set.plist(cc(b",key"), &properties, key));
                 assert!(set.plist(cc(b",val"), &properties, value));
                 send_guest_msg(handle, send, &set.into_bytes(), &[]);
@@ -5671,7 +5753,7 @@ mod tests {
             assert_eq!(param_s64(&msg, cc(b",frm")), Some(id));
             assert_eq!(param_s32(&msg, cc(b",err")), Some(0));
             let sample = sample_body(&msg);
-            let depends = !matches!(id, 1 | 4 | 5);
+            let depends = !matches!(id, 1 | 4 | 5 | 7);
             assert_eq!(sample_flag(sample, "DependsOnOthers"), Some(depends));
             assert_eq!(sample_flag(sample, "NotSync"), depends.then_some(true));
             let payload = find_atom(sample, cc(b"sdat")).unwrap().body;
@@ -5696,7 +5778,7 @@ mod tests {
         let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let path = temp_sock_path("enc");
         let (release_frame, gate) = std::sync::mpsc::channel();
-        let server = spawn_mock_host_with_gate(&path, Some(gate));
+        let server = spawn_mock_host_with_gate(&path, Some(gate), false);
         let (handle, send_addr, queue_addr) = open_streaming_test_client(&path, c"/usr/libexec/replayd");
 
         let uuid = [0x33u8; 16];

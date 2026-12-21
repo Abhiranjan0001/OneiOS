@@ -193,11 +193,38 @@ list enables a zero flags byte, meaning no additional fields. Each submitted
 frame keeps the setting it had at submission. Only the last NAL unit gains
 the byte, and both its length and the sample size include it.
 
-The same host test runs a six-picture sequence through the AVConference
+The same host test runs a common six-picture sequence through the AVConference
 and ReplayKit client paths. It checks the advertised identifiers, property
 updates, a two-slice picture, the end of negotiation and the original
 ReplayKit bytes. HEIC tiles, AVC sessions and clients outside AVConference
 retain their existing framing. Host-tested only, phone not booted.
+
+### Screen rate and keyframes
+
+The [iDroid screen sender](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/guest/camera/encoder.m)
+starts at 60 fps and 10 Mbit/s. A host regression reproduced both
+properties reading back as zero on OneiOS. The helper then chose its own
+30 fps rate and a periodic keyframe every two seconds.
+
+AVConference HEVC now reads and opens at the screen rate until the sender
+provides its own. Zero or invalid fps leaves the last usable rate in place.
+The live bitrate still follows guest changes and the tighter data rate cap.
+The [Android encoder](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/app/src/dev/idroid/panel/VideoEncoderLink.java)
+requests CBR and no B frames. The native bridge uses the same requests.
+For video-range NV12 and HD BGRA converted to NV12, it asks for BT.709 SDR,
+zero encoder latency, real-time codec priority and a
+[negative keyframe interval](https://developer.android.com/reference/android/media/MediaFormat#KEY_I_FRAME_INTERVAL).
+This leaves refreshes to the sender. A positive guest interval is counted
+in submitted frames, including a change made after the session opened.
+Guest all-intra mode at open, P010, full-range input and SD BGRA keep
+their previous interval and color handling.
+
+If the vendor rejects CBR, the helper tries VBR with the same screen
+settings before falling back to ordinary streaming. No second device,
+codec process or per-frame format conversion was added. Host tests exercise
+the guest defaults, a two-frame interval and its removal, the two OPEN
+messages, and vendor retry parameters. The nine AVConference pictures
+and six ReplayKit pictures use a mock codec. Phone not booted.
 
 ## Phone verification
 
@@ -209,7 +236,8 @@ Collect the host and guest logs for the same session.
 
 - Look for `codec: session N open: encode` at the negotiated dimensions
   and `requested ... bps=... fps=... gop=...`. Zero rates or `None`
-  mean helper defaults.
+  mean helper defaults. `gop=Some(4294967294)` identifies sender-timed
+  HEVC mirroring. These are requests, not proof of vendor acceptance.
 - Compare `closed: encode ... fed ..., coded ..., sync requests ..., bitrate changes ...`
   with `ikernel: codec: encode session N closed: delivered ..., IDR ..., failed ...`.
   Coded packets can include parameter sets. Delivered counts guest-acknowledged

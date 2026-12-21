@@ -37,7 +37,7 @@ pub const BITRATE_MODE_CBR: i32 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MediaCodecParams {
     pub fps: i32,
-    /// `i-frame-interval` in seconds (`0` = every frame is an IDR; `>= 1` = IDR every N seconds).
+    /// `i-frame-interval` in seconds (-1 = sender requests, 0 = all-intra, positive = periodic).
     pub i_frame_interval_sec: i32,
     /// `bitrate-mode`: [`BITRATE_MODE_CQ`], [`BITRATE_MODE_VBR`], or [`BITRATE_MODE_CBR`].
     pub bitrate_mode: i32,
@@ -51,6 +51,32 @@ pub struct MediaCodecParams {
     pub low_latency: bool,
     /// `max-bframes` (`Some(0)` in streaming mode for zero reordering latency).
     pub max_bframes: Option<i32>,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl MediaCodecParams {
+    /// A codec may decline CBR alone. Retain the sender's keyframe timing
+    /// and zero-delay settings on the first screen VBR retry. If optional
+    /// keys fail too, the old two-second streaming fallback still works.
+    fn retries(self) -> impl Iterator<Item = Self> {
+        let screen = self.i_frame_interval_sec == -1;
+        let vbr = Self { bitrate_mode: BITRATE_MODE_VBR, ..self };
+        let simpler = Self {
+            bitrate_mode: if self.quality.is_some() { self.bitrate_mode } else { BITRATE_MODE_VBR },
+            i_frame_interval_sec: if screen { 2 } else { self.i_frame_interval_sec },
+            low_latency: false,
+            max_bframes: None,
+            ..self
+        };
+        let optional = self.low_latency || self.max_bframes.is_some() || self.bitrate_mode != BITRATE_MODE_VBR;
+        [
+            (screen && vbr != self).then_some(vbr),
+            (optional && simpler != self).then_some(simpler),
+            (optional && simpler.prepend_headers).then_some(Self { prepend_headers: false, ..simpler }),
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
 /// Resolution- and framerate-scaled default bitrate (bps) for streaming video when the guest has not set an explicit
@@ -87,8 +113,9 @@ pub fn resolve_codec_params(
     let fps = if config.fps > 0 { config.fps.clamp(1, 240) as i32 } else { 30 };
     let streaming = config.is_streaming_at(codec, width, height);
     let i_frame_interval_sec = match config.gop_frames {
+        Some(crate::backend::AIRPLAY_SCREEN_GOP) if streaming && codec == crate::proto::MEDIA_PIXFMT_HEVC => -1,
         Some(0 | 1) => 0,
-        Some(gop) => gop.div_ceil(fps as u32).max(1) as i32,
+        Some(gop) => gop.div_ceil(fps as u32).clamp(1, i32::MAX as u32) as i32,
         None => {
             if streaming {
                 2
@@ -512,7 +539,7 @@ pub use ffi::{caps, Caps, NdkBackend};
 mod ffi {
     use super::{
         coded_size, resolve_codec_params, set_open_step, BufferInfo, Codec, CodecSession, Layout, MediaCodecParams,
-        BITRATE_MODE_VBR, COLOR_FORMAT_NV12, COLOR_FORMAT_P010, HEVC_PROFILE_MAIN10,
+        COLOR_FORMAT_NV12, COLOR_FORMAT_P010, HEVC_PROFILE_MAIN10,
     };
     use crate::backend::{Backend, Coding, EncoderConfig, Session};
     use crate::proto::{MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_P010};
@@ -810,24 +837,7 @@ mod ffi {
             if let Some(opened) = Self::open_once(name, codec, ten, params, width, height) {
                 return Some(opened);
             }
-            if params.low_latency || params.max_bframes.is_some() || params.bitrate_mode != BITRATE_MODE_VBR {
-                let simpler = MediaCodecParams {
-                    bitrate_mode: if params.quality.is_some() { params.bitrate_mode } else { BITRATE_MODE_VBR },
-                    low_latency: false,
-                    max_bframes: None,
-                    ..params
-                };
-                if simpler != params {
-                    if let Some(opened) = Self::open_once(name, codec, ten, simpler, width, height) {
-                        return Some(opened);
-                    }
-                }
-                if simpler.prepend_headers {
-                    let bare = MediaCodecParams { prepend_headers: false, ..simpler };
-                    return Self::open_once(name, codec, ten, bare, width, height);
-                }
-            }
-            None
+            params.retries().find_map(|retry| Self::open_once(name, codec, ten, retry, width, height))
         }
 
         fn open_once(
@@ -862,7 +872,15 @@ mod ffi {
                 if params.prepend_headers {
                     AMediaFormat_setInt32(f, c"prepend-sps-pps-to-idr-frames".as_ptr(), 1);
                 }
-                if params.low_latency {
+                if params.i_frame_interval_sec == -1 && !ten {
+                    // Android MediaFormat constants for BT.709, limited
+                    // range, SDR video. Only the screen sender signals this.
+                    AMediaFormat_setInt32(f, c"color-standard".as_ptr(), 1);
+                    AMediaFormat_setInt32(f, c"color-range".as_ptr(), 2);
+                    AMediaFormat_setInt32(f, c"color-transfer".as_ptr(), 3);
+                    AMediaFormat_setInt32(f, c"latency".as_ptr(), 0);
+                    AMediaFormat_setInt32(f, c"priority".as_ptr(), 0);
+                } else if params.low_latency {
                     AMediaFormat_setInt32(f, c"low-latency".as_ptr(), 1);
                 }
                 if let Some(max_bframes) = params.max_bframes {
@@ -1338,6 +1356,34 @@ mod tests {
         s.codec.busy = false;
         assert_eq!(s.feed(&NV12_2X2, 50, true), Ok(()));
         assert_eq!(s.codec.sync_requests, [1, 2]);
+    }
+
+    #[test]
+    fn airplay_screen_uses_sender_timed_sync_and_retains_it_if_cbr_is_refused() {
+        use crate::proto::MEDIA_PIXFMT_HEVC;
+        let mut cfg = EncoderConfig {
+            bitrate_bps: 10_000_000,
+            gop_frames: Some(crate::backend::AIRPLAY_SCREEN_GOP),
+            fps: 60,
+            bitrate_mode: BitrateMode::Cbr,
+            prepend_headers: Some(true),
+        };
+        let params = resolve_codec_params(MEDIA_PIXFMT_HEVC, 1920, 886, &cfg, true);
+        assert_eq!(
+            (params.i_frame_interval_sec, params.bitrate_mode, params.max_bframes),
+            (-1, BITRATE_MODE_CBR, Some(0))
+        );
+        assert_eq!((params.bitrate_bps, params.fps), (10_000_000, 60));
+        assert!(params.low_latency && params.prepend_headers);
+        let retries: Vec<_> = params.retries().collect();
+        assert_eq!(retries.len(), 3);
+        assert_eq!(retries[0], MediaCodecParams { bitrate_mode: BITRATE_MODE_VBR, ..params });
+        assert_eq!((retries[1].i_frame_interval_sec, retries[1].max_bframes, retries[1].low_latency), (2, None, false));
+        assert_eq!(retries[2], MediaCodecParams { prepend_headers: false, ..retries[1] });
+        cfg.gop_frames = None;
+        let ordinary = resolve_codec_params(MEDIA_PIXFMT_HEVC, 1920, 886, &cfg, true);
+        assert_eq!(ordinary.i_frame_interval_sec, 2);
+        assert_eq!(ordinary.retries().collect::<Vec<_>>(), retries[1..]);
     }
 
     #[test]

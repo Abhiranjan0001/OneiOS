@@ -240,7 +240,8 @@ pub struct EncOpenMsg {
     pub width: u32,
     pub height: u32,
     pub bitrate_bps: u32,
-    /// `u32::MAX` = backend default; `0 | 1` = all-intra; `> 1` = GOP frames.
+    /// `u32::MAX` = backend default, `u32::MAX - 1` = sender-timed HEVC screen,
+    /// `0 | 1` = all-intra, positive signed values above 1 = GOP frames.
     pub gop_frames: u32,
     pub fps: u32,
     /// `BitrateMode` (`0 = Default, 1 = Vbr, 2 = Cbr, 3 = Cq`).
@@ -1889,6 +1890,15 @@ mod tests {
         assert_eq!(cfg.fps, 30);
         assert_eq!(cfg.bitrate_mode, BitrateMode::Vbr);
         assert_eq!(cfg.prepend_headers, Some(true));
+
+        let screen = EncOpenMsg {
+            input_fourcc: MEDIA_PIXFMT_NV12,
+            gop_frames: u32::MAX - 1,
+            bitrate_mode: BitrateMode::Cbr as u32,
+            ..eo
+        };
+        let config = EncOpenMsg::decode(&screen.encode()).unwrap().encoder_config();
+        assert_eq!(config.gop_frames, Some(oneencoder::backend::AIRPLAY_SCREEN_GOP));
 
         let ch = EncCodedHead { pts_us: 123_456, flags: 3 };
         assert_eq!(EncCodedHead::decode(&ch.encode()), Some(ch));

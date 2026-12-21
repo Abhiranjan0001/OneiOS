@@ -17,6 +17,14 @@ The guest adds the [negotiated AirPlay flags](../../../docs/port-handoff/airplay
 when returning HEVC to AVConference. The helper sends the original Annex B
 stream for all clients.
 
+For [AVConference screen video](../../../docs/port-handoff/airplay-codec.md#screen-rate-and-keyframes)
+the OCDC and helper OPEN messages reserve `u32::MAX - 1` in the GOP word.
+The guest schedules refreshes in frames. The helper requests HEVC at the
+sender's bitrate, BT.709 limited-range SDR, zero B frames and no extra
+periodic keyframes. If CBR fails, VBR gets the same settings before
+retrying the old streaming parameters. The default GOP word remains
+`u32::MAX`. Host tests passed, phone not booted.
+
 **State (2026-11-15, hevc-guest):** host and guest are built, and proven together on the PC as far as a PC boot goes
 (the kernel's codec archive brings the device up and publishes the service; `codec/README.md` has the boot's lines).
 The Android build (`encctl`, the helper, the device library) builds on the Linux PC with NDK r28c and is in the

@@ -2821,6 +2821,12 @@ given; `display=shm` is refused).
 | `ikernel-log` | empty | ikernel's own `--log` mask |
 | `ikernel-features` | empty | Changes taken over from iDroid: `name` turns one on, `-name` off, separated by commas. See "iDroid features" below |
 
+The native codec socket forwards [AVConference screen timing](port-handoff/airplay-codec.md#screen-rate-and-keyframes)
+in the existing 36-byte OCDC encoder open. A GOP word of `4294967294`
+passes through to the helper for sender-timed HEVC. A word of `4294967295`
+still selects the backend default. Stage the guest, xnuhost and encoder
+from the same runtime. Host-tested only, phone not booted.
+
 ikernel's command line: `ikernel --root R --scratch S --panel-port P --panel WxH@PPI --refresh HZ --battery-socket
 S/battery.sock --torch-socket S/torch.sock [--gpu @oneios-ikernel-gpu] [--log M] /sbin/launchd`; no RAM size, CPU set
 or GPU level. The start line `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off
