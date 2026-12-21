@@ -35,7 +35,7 @@ usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
        fwprep extract IMAGE DEST [PATH]
        fwprep decrypt IMAGE.aea OUT
        fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] DIR
-       fwprep camera ROOT PROVIDER CAPABILITIES.json
+       fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [DEVICETREE]
        fwprep data -root DIR -ikernel PATH [-lockscreen] [-island-fill yes|no|keep]

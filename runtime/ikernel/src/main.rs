@@ -60,6 +60,7 @@ mod pacga;
 mod path;
 mod proc;
 mod qos;
+mod regions;
 mod shm;
 mod signals;
 mod sys;

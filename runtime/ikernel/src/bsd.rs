@@ -588,6 +588,9 @@ fn do_mmap(a: &[u64]) -> Sys {
     if fixed {
         vm::mark(addr, len, true);
     }
+    if anon && !shared && prot == (PROT_READ | PROT_WRITE) {
+        crate::regions::add(addr, len, true);
+    }
     ilog!(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", addr, len, prot, flags, fd, off as u64);
     Sys::ok(addr)
 }

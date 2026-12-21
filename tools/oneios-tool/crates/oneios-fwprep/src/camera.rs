@@ -110,6 +110,7 @@ const DISABLED_BOOL_SETTINGS: &[&str] = &[
     "livePhotoVitalityScoringSupported",
     "objectDetectionSupported",
     "faceTrackingSupported",
+    "visionDataDeliverySupported",
     "SmartStyleRenderingSupported",
     "SmartStyleReversibilitySupported",
     "SmartStyleLearningSupported",
@@ -660,8 +661,9 @@ fn parse_lenses(inventory: &[u8]) -> Result<HashMap<String, CameraLens>> {
 }
 
 pub fn camera_cmd(args: &[String]) -> Result<()> {
-    if args.len() != 3 {
-        return Err(errorf!("camera needs ROOT PROVIDER CAPABILITIES.json"));
+    let microphone = args.len() == 4 && args[3] == "-microphone";
+    if args.len() != 3 && !microphone {
+        return Err(errorf!("camera needs ROOT PROVIDER CAPABILITIES.json [-microphone]"));
     }
     let inventory = read_file(&args[2])?;
     let lenses = parse_lenses(&inventory)?;
@@ -689,7 +691,7 @@ pub fn camera_cmd(args: &[String]) -> Result<()> {
         }
         Err(err) => return Err(err),
     };
-    let profile = configure_camera_profile(&source, &lenses, "unknown")?;
+    let profile = configure_camera_profile_with_input(&source, &lenses, "unknown", microphone)?;
     let module = read_file(&args[1])?;
     if module.is_empty() {
         return Err(errorf!("empty camera provider"));
@@ -704,6 +706,16 @@ pub fn camera_cmd(args: &[String]) -> Result<()> {
 
 /// Configure a camera profile using the physical Android model observed by the caller.
 pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLens>, model: &str) -> Result<Vec<u8>> {
+    configure_camera_profile_with_input(source, lenses, model, false)
+}
+
+/// Keep the firmware audio presets only when the installed guest has microphone input.
+pub fn configure_camera_profile_with_input(
+    source: &[u8],
+    lenses: &HashMap<String, CameraLens>,
+    model: &str,
+    with_mic: bool,
+) -> Result<Vec<u8>> {
     let s26_ultra = model.starts_with("SM-S948");
     let five_only =
         matches!(lenses.get("Back Telephoto Camera").map(|lens| &lens.telephoto), Some(TelephotoRoute::FiveOnly));
@@ -734,7 +746,8 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
         .next()
         .unwrap_or_default();
 
-    let build_multistream = |existing_presets: Option<&Dictionary>,
+    let build_multistream = |wide: bool,
+                             existing_presets: Option<&Dictionary>,
                              lens: &CameraLens,
                              sensor: &CameraLens,
                              max_zoom: f64,
@@ -852,6 +865,24 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
                 formats.insert("720p30".into(), make_format_dict(1280, 720, &photo_stream_name, 30));
             }
         }
+        if wide {
+            for (w, h) in [(1920, 1440), (1440, 1080)] {
+                if lens.width < w
+                    || lens.height < h
+                    || (has_video_inventory && !supported_video_rates(lens, w, h).contains(&30))
+                {
+                    continue;
+                }
+                let key = format!("{w}x{h}");
+                let mut device_format = formats
+                    .remove(&key)
+                    .unwrap_or_else(|| make_format_dict(w, h, &photo_stream_name, 30))
+                    .into_dictionary()
+                    .unwrap();
+                device_format.insert("MultiCamSupported".into(), b(true));
+                formats.insert(key, PlistValue::Dictionary(device_format));
+            }
+        }
         for (p, val) in presets.iter_mut() {
             if p == "Common" {
                 continue;
@@ -930,11 +961,18 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
     let mut active = Vec::new();
     let mut matched = std::collections::HashSet::new();
     let mut matched_virtual = std::collections::HashSet::new();
+    let mut mic = None;
     for entry in devices {
         let Some(mut device) = entry.into_dictionary() else {
             continue;
         };
         let raw_name = device.get("uniqueName").and_then(PlistValue::as_string).unwrap_or_default().to_string();
+        if raw_name == "Microphone" {
+            if with_mic {
+                mic = Some(PlistValue::Dictionary(device));
+            }
+            continue;
+        }
         if let Some(required) = virtual_camera_requirements(&raw_name) {
             if !required.iter().all(|req| lenses.contains_key(*req)) || !matched_virtual.insert(raw_name.clone()) {
                 continue;
@@ -1000,6 +1038,7 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
             device.insert(
                 "MultiStream".into(),
                 build_multistream(
+                    false,
                     existing_presets.as_ref(),
                     base_lens,
                     base_lens,
@@ -1061,6 +1100,7 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
         device.insert(
             "MultiStream".into(),
             build_multistream(
+                name == "Back Camera",
                 existing_presets.as_ref(),
                 lens,
                 sensor,
@@ -1090,6 +1130,7 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
     if active.is_empty() || matched.len() != lenses.len() {
         return Err(errorf!("no matching camera profile for the available lenses"));
     }
+    active.extend(mic);
     profile.insert("AVCaptureDevices".into(), PlistValue::Array(active));
     // Trim the firmware's large initial camera memory pools and turn off Apple-ISP/Neural/Prewarm
     // effects (Portrait blur/lighting, SmartStyle/TextureStyle, SemanticRendering, SoftISP, DeepFusion,
@@ -2459,5 +2500,47 @@ mod tests {
                 Some(sensor.as_str())
             );
         }
+    }
+}
+
+#[test]
+fn rear_multicam_and_firmware_audio_follow_inventory() {
+    let mic = dict([("uniqueName", s("Microphone")), ("presets", s("original"))]);
+    let source = marshal_binary(&dict([
+        (
+            "AVCaptureDevices",
+            PlistValue::Array(vec![
+                dict([("uniqueName", s("Back Camera")), ("visionDataDeliverySupported", b(true))]),
+                mic.clone(),
+            ]),
+        ),
+        ("AVCaptureDeviceCommonSettings", dict([("visionDataDeliverySupported", b(true))])),
+    ]))
+    .unwrap();
+    let lens = CameraLens {
+        width: 4000,
+        height: 3000,
+        video_modes: vec![VideoMode { width: 1440, height: 1080, min_frame_duration_ns: 16_666_666 }],
+        fps_ranges: vec![FpsRange { min: 30, max: 30 }],
+        ..Default::default()
+    };
+    let lenses = HashMap::from([("Back Camera".to_string(), lens)]);
+    for enabled in [true, false] {
+        let bytes = configure_camera_profile_with_input(&source, &lenses, "SM-S948B", enabled).unwrap();
+        let profile = unmarshal(&bytes).unwrap().into_dictionary().unwrap();
+        let devices = profile["AVCaptureDevices"].as_array().unwrap();
+        assert_eq!(devices.len(), 1 + usize::from(enabled));
+        if enabled {
+            assert_eq!(devices[1], mic);
+        }
+        let wide = devices[0].as_dictionary().unwrap();
+        assert_eq!(wide["visionDataDeliverySupported"], b(false));
+        assert_eq!(
+            profile["AVCaptureDeviceCommonSettings"].as_dictionary().unwrap()["visionDataDeliverySupported"],
+            b(false)
+        );
+        let formats = wide["MultiStream"].as_dictionary().unwrap()["AVCaptureDeviceFormats"].as_dictionary().unwrap();
+        assert_eq!(formats["1440x1080"].as_dictionary().unwrap()["MultiCamSupported"], b(true));
+        assert!(!formats.contains_key("1920x1440"));
     }
 }

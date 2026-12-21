@@ -5,6 +5,7 @@
 
 use plist::{Dictionary, Value};
 
+const WEATHERD: &str = "com.apple.weatherd";
 const NOTIFY: &str = "com.apple.notifyd.matching";
 const DIST: &str = "com.apple.distnoted.matching";
 const TRUSTED: &str = "com.apple.distnoted.matching.trusted";
@@ -109,12 +110,17 @@ const RULES: &[(&str, &str, &[&str])] = &[
 ];
 
 pub(super) fn has_rules(label: &str) -> bool {
-    RULES.iter().any(|&(job, _, _)| label == job)
+    label == WEATHERD || RULES.iter().any(|&(job, _, _)| label == job)
 }
 
 fn selected(stock: &Dictionary) -> Option<Value> {
     let label = stock.get("Label")?.as_string()?;
     let events = stock.get("LaunchEvents")?.as_dictionary()?;
+    // On iOS, weatherd relies on the firmware's XPC activity and background
+    // URL session events to wake before Weather opens (iDroid #2592).
+    if label == WEATHERD {
+        return Some(Value::Dictionary(events.clone()));
+    }
     let mut keep = Dictionary::new();
     for &(job, stream, names) in RULES {
         if job != label {
@@ -196,5 +202,25 @@ mod tests {
             job.insert("LaunchEvents".into(), dict([(stream, dict([(names[0], s("malformed"))]))]));
             assert!(selected(&job).is_none());
         }
+    }
+
+    #[test]
+    fn weatherd_keeps_firmware_launch_events_on_ios_only() {
+        let events = dict([
+            ("com.apple.xpc.activity", dict([("com.apple.weather.refresh", dict([]))])),
+            (DOWNLOAD, dict([("com.apple.weatherd.bg", dict([]))])),
+        ]);
+        let mut ios = dict([("Label", s(WEATHERD)), ("LaunchEvents", events.clone())]).into_dictionary().unwrap();
+        let mut watch = ios.clone();
+        prune(&mut ios, false);
+        assert_eq!(ios.get("LaunchEvents"), Some(&events));
+        prune(&mut watch, true);
+        assert!(!watch.contains_key("LaunchEvents"));
+
+        // Job without LaunchEvents stays without one.
+        let mut plain = dict([("Label", s(WEATHERD))]).into_dictionary().unwrap();
+        prune(&mut plain, false);
+        assert!(!plain.contains_key("LaunchEvents"));
+        assert!(has_rules(WEATHERD));
     }
 }

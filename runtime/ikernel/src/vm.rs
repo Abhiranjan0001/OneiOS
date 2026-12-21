@@ -611,7 +611,11 @@ pub fn is_heap_tag(tag: u32) -> bool {
 /// mach_vm_allocate / mach_vm_map of anonymous memory. *addr in/out; flags are VM_FLAGS_*
 /// (ANYWHERE 0x1, PURGABLE 0x2, OVERWRITE 0x4000); mask is the alignment mask. Returns a kern_return_t.
 pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int) -> c_int {
-    map_region(addr_io, size, mask, flags, prot, None)
+    let result = map_region(addr_io, size, mask, flags, prot, None);
+    if result == 0 && size > 0 && prot == (libc::PROT_READ | libc::PROT_WRITE) && flags & VM_FLAGS_PURGABLE == 0 {
+        crate::regions::add(*addr_io, round_up(size), false);
+    }
+    result
 }
 
 /// A whole host mapping that is to be moved to its guest address, or a kern_return_t.
@@ -854,6 +858,7 @@ fn monotonic_ns() -> i64 {
 /// the pages later. Its blocks are reserved first: a store into a hole would raise SIGBUS on a full disk. errno says
 /// why it failed.
 pub fn make_shareable(addr: u64, len: u64, prot: c_int, backing: Option<c_int>) -> bool {
+    crate::regions::forget(&mut memobj::LocalGuard::new(), addr, addr.saturating_add(len));
     memobj::prepare_write(addr, len);
     note_ro_cache_write(addr, len);
     let _hold = g_share_lock.lock().unwrap_or_else(|e| e.into_inner());

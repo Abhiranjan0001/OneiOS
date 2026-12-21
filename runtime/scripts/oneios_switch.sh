@@ -1982,7 +1982,7 @@ case "$MODE" in
         # burugou05-wq/OneOS d8d58e64), the runtime's xnuhost --ro-bind makes the same mount(2) call itself
         # (MS_BIND|MS_REMOUNT|MS_RDONLY; OneiOS runtime/xnuhost/src/session.rs). Only as the fallback: a
         # runtime without --ro-bind fails it, and the step ends as before.
-        for d in runtime image config control bin oneios_switch.sh oneios_return.sh; do
+        for d in runtime image config control bin sapd-kit oneios_switch.sh oneios_return.sh; do
             [ -e "/data/$d" ] || continue
             at "making /data/$d read-only"
             "$BB" mount --bind "/data/$d" "/data/$d" && {

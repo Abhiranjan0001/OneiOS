@@ -98,6 +98,7 @@ impl Payload {
         let sums = stage.join("runtime.sha256");
         regular(&sums)?;
         let mut stamp = oneios_common::sha256_file(sums)?.1;
+        stamp.push_str(if std::env::var("ONEIOS_IKERNEL_MIC").as_deref() == Ok("0") { ":cam2-muted" } else { ":cam2" });
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
         }
@@ -438,7 +439,11 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str) -> Result
     let source = root.join(if saved { CAM_ORIG } else { CAM });
     regular(&source)?;
     let original = fs::read(source)?;
-    let patched = camera::configure_camera_profile(&original, &lenses, model).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let driver = stage.join("runtime").join(pack::IKERNEL_GUEST).join(super::super::CAMERA_AUDIO_DRIVER);
+    let microphone = std::env::var("ONEIOS_IKERNEL_MIC").as_deref() != Ok("0")
+        && fs::read(driver).is_ok_and(|bytes| super::super::driver_has_microphone(&bytes));
+    let patched = camera::configure_camera_profile_with_input(&original, &lenses, model, microphone)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     fs::create_dir_all(tmp.join(CAM).parent().unwrap())?;
     if !saved {
         fs::write(tmp.join(CAM_ORIG), original)?;
@@ -623,6 +628,7 @@ mod tests {
         assert!(!unsupported.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
         let newer_build = Payload::load(&stage, "", "SM-S948B", "24C69").unwrap();
         assert!(!newer_build.camera_zoom);
+        assert!(newer_build.stamp.contains(":cam2"));
         assert!(!newer_build.files.iter().any(|(_, rel, _)| rel == camera_zoom_rel));
 
         let root = stage.join("root");

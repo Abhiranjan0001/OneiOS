@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Everett <everettjf@live.com>
+Date: Sun, 20 Dec 2026 15:23:08 -0800
+Subject: [PATCH] Fix XR10 IOSurface alpha across texture lifetimes
+
+A shape blits only the colour words of RGB10A8_2P_XR10. Use the runtime's
+texture over both planes so release writes the alpha bytes too. Include
+the alpha rows when reconciling separate plane views after an encoder.
+
+Signed-off-by: Everett <everettjf@live.com>
+Upstream-Status: Pending
+---
+ .../src/rt_platform/buffer.rs                 | 43 ++++++--------
+ crates/reims-vgpu/src/graphics/decode/mod.rs  | 28 ++++++---
+ .../src/graphics/decode/surface_shapes.rs     | 58 +++++++++++++++++++
+ 3 files changed, 95 insertions(+), 34 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index b5e573728de98b281a62ac308aa7c5dffee9a991..6d70730a7fe82b8f1f3a8ee58d8978870e570b93 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -3023,6 +3023,9 @@ impl RtObj<RtBuffer> {
+         conversion: (rt::YCbCrRange, rt::YCbCrMatrix),
+     ) -> Option<RtObj<RtTexture>> {
+         let over = |made: &rt::Buffer, d: &rt::TextureDescriptor, index: Option<u32>| {
++            if d.pixel_format == metal2vulkan::metal::PixelFormat::RGB10A82PXR10 {
++                return made.new_surface_xr10(d, index, planes);
++            }
+             made.new_ycbcr_texture(d, index, planes, conversion)
+         };
+         let texture = self.texture_made(sel, descriptor, planes[0], texture::STORAGE_BITS, over);
+@@ -3480,16 +3483,10 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+ /// (`metal2vulkan::metal::format::second_plane`), is rt's texture over both planes over a surface
+ /// of any OSType (Metal's are `'b3a8'`): its own image, `BGR10_XR`'s, over plane 0, the colour
+ /// words, and an `R8Unorm` texture over plane 1, the alpha bytes, from which a function lowered
+-/// for it reads its alpha. rt reads neither the range nor the matrix of it (read from code:
+-/// metal2vulkan ea3ae5c095's `new_ycbcr_texture` takes such a format to its `over_two_planes`,
+-/// which takes no conversion, and the texture keeps its own word), so it takes video range and
+-/// BT.601, which nothing reads. Each plane is in place where the device's linear image lies at
+-/// its offset and pitch, and elsewhere rt's counted copy (`rt-over-copies` and its cause's
+-/// `rt-over-copies-<cause>`, `super::device`): on the RTX 2080 and 3090 (NVIDIA 620.70.06),
+-/// whose linear images render neither plane's format, both planes of a render target are copied
+-/// (metal2vulkan's README, measured). rt refuses shader-write usage, Metal's unknown usage among
+-/// it, as its gap `TextureOverBuffer` (`rt-refused-gap`), and a view of the texture that shaders
+-/// read or a pass renders as its gap `TextureView` of `SecondPlane`. Its sRGB twin,
++/// for it reads its alpha. rt's `new_surface_xr10` needs neither range nor matrix.
++/// Shader-write and unknown usage can request storage for the colour words. Same-format
++/// views share the alpha plane, including its sampled view for attachment feedback.
++/// Its sRGB twin,
+ /// `RGB10A8_2P_XR10_sRGB` (551), is `None`: rt holds that format raw and makes no texture of it
+ /// (its `TextureFormat` gap), so it stays unbuilt.
+ ///
+@@ -4678,9 +4675,8 @@ mod tests {
+     /// the buffer's. The two-plane XR10 format
+     /// (`RGB10A8_2P_XR10`) over plane 0 of a `'b3a8'` surface's two planes is rt's texture over
+     /// both, of render-target and shader-read usage (0x5), the guest's: it answers its
+-    /// descriptor, and a copy out of it moves plane 0's colour words; of shader-write usage
+-    /// (0x3) and Metal's unknown usage (0) it is rt's gap `TextureOverBuffer`, counted; over
+-    /// plane 1 it is unbuilt, counted.
++    /// descriptor, and a copy out of it moves plane 0's colour words. Shader-write,
++    /// unknown and legacy shader-read usage also succeed. Plane 1 stays unbuilt.
+     #[test]
+     fn textures_over_surface_planes_on_vulkan() {
+         use crate::core::platform::blit::{BlitCmd, BlitEncoder as _};
+@@ -4992,20 +4988,15 @@ mod tests {
+             plane_0,
+             "plane 0's colour words"
+         );
+-        // Shader-write usage, and Metal's unknown usage, which takes it, are rt's gap; over plane
+-        // 1 the texture is unbuilt.
+-        let (gap, named) = (RtRefusal::Gap.code(), "TextureOverBuffer");
+-        let gaps = || crate::rt_platform::diag::gaps_named(named);
+-        let before = (counted(gap), gaps(), counted(unbuilt));
+-        assert!(over(xr10(0x3), plane(0, 32, Some(b3a8))).is_none());
+-        assert!(over(xr10(0x0), plane(0, 32, Some(b3a8))).is_none());
+-        assert_eq!(
+-            (counted(gap), gaps(), counted(unbuilt)),
+-            (before.0 + 2, before.1 + 2, before.2),
+-            "shader write and unknown usage: rt's gap"
+-        );
++        let before = counted(unbuilt);
++        for usage in [0x3, 0, 0x8] {
++            let texture = over(xr10(usage), plane(0, 32, Some(b3a8)))
++                .unwrap_or_else(|| panic!("XR10 usage {usage:#x}"));
++            assert_eq!(texture.pixel_format(), 550);
++        }
++        assert_eq!(counted(unbuilt), before);
+         assert!(over(xr10(0x5), plane(1, 160, Some(b3a8))).is_none());
+-        assert_eq!(counted(unbuilt), before.2 + 1, "over plane 1: unbuilt");
++        assert_eq!(counted(unbuilt), before + 1, "over plane 1: unbuilt");
+     }
+ 
+     /// Textures of the five two-plane YCbCr formats rt holds as their planes, over plane 0 of a
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 8dfb6b082954efd2918ae4f3bac1c302230fe6e1..90d5a4b17843bfec8f9b617b4ff2a5df3ed5fb50 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -6174,7 +6174,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 // In the per-shape form a texture over a cache is a view of its shape's image
+                 // (`surface_shapes`).
+                 let shaped =
+-                    self.shaped_surface_texture(device, &m, span.map(|(at, _)| at), &info)?;
++                    self.shaped_surface_texture(device, &m, span.map(|(at, _)| at), &info, &plane)?;
+                 // Over a device cache laid out at the GPU's pitch the texture lies at the same
+                 // byte of the same row of its plane in the cache, its rows at the cache's pitch
+                 // (`surface_cache::Repitched`); one past its plane's texels there lies over the
+@@ -6308,13 +6308,25 @@ impl<P: Platform> GraphicsDecoder<P> {
+                         // One that is no view of a shape's image lies over the buffer, or the
+                         // wide home its writes are copied into the buffer from.
+                         entry.over_cache = shape.is_none() && self.over_cache_of(m.buffer_obj_id);
+-                        entry.unshaped = self.unshaped_hold(
+-                            entry.over_cache,
+-                            span,
+-                            &m.desc,
+-                            at.0,
+-                            at.1.saturating_mul(u64::from(m.desc.height)),
+-                        );
++                        // A render to XR10 can also update a separate view of the alpha
++                        // plane. Reconcile both planes, including a gap between them.
++                        let mut start = at.0;
++                        let mut length = at.1.saturating_mul(u64::from(m.desc.height));
++                        if u64::from(m.desc.pixel_format) == surface_shapes::XR10_TWO_PLANE
++                            && plane.plane == 0
++                            && let Some(f) = plane.facts.filter(|f| f.plane_count >= 2)
++                        {
++                            start = at.0.min(f.chroma_offset);
++                            let alpha = f
++                                .chroma_bytes_per_row
++                                .saturating_mul(u64::from(m.desc.height));
++                            length =
++                                at.0.saturating_add(length)
++                                    .max(f.chroma_offset.saturating_add(alpha))
++                                    - start;
++                        }
++                        entry.unshaped =
++                            self.unshaped_hold(entry.over_cache, span, &m.desc, start, length);
+                         entry.laid_use = laid_use;
+                         entry.shape = shape;
+                         entry.over_view = matches!(wide, Some((_, true)));
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+index 35cb244f094135fe993a32aa9f498807695e2901..a3094577a0e02b937ee154c9b7681eaf1fcf6b10 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+@@ -282,6 +282,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         m: &RgfxTextureFromIOSurface,
+         block: Option<u64>,
+         info: &PixelFormatInfo,
++        surface: &super::SurfacePlane,
+     ) -> RaiseResult<Option<(P::Texture, ShapeUse)>> {
+         let caches = &self.surface_caches;
+         let Some(block) = block.filter(|&block| caches.shaped() && caches.has(block)) else {
+@@ -314,6 +315,25 @@ impl<P: Platform> GraphicsDecoder<P> {
+             true => caches.writable_plane(&self.platform, device, block, &key, usage),
+             false => None,
+         };
++        // The shape blit carries only the colour words. Keep all views that
++        // read or render the second plane on the same two-plane buffer path,
++        // including Unknown. rt_texture_descriptor maps 0x8 alone to ShaderRead.
++        if pixel_format == XR10_TWO_PLANE
++            && (matches!(usage, 0 | 0x8) || usage & PLAIN_USAGE != 0)
++            && surface.plane == 0
++            && surface.facts.is_some_and(|f| {
++                let Some(ObjHandle::Buffer(buffer)) = self.named(m.buffer_obj_id) else {
++                    return false;
++                };
++                f.plane_count >= 2
++                    && f.chroma_bytes_per_row >= key.width
++                    && f.chroma_offset
++                        .saturating_add(f.chroma_bytes_per_row.saturating_mul(key.height))
++                        <= buffer.length()
++            })
++        {
++            return unshaped(|_| {});
++        }
+         let ask = InPlaceAsk {
+             usage,
+             generation: surface_cache::cpu_generation(&self.shared.region, block),
+@@ -547,6 +567,9 @@ pub(super) fn move_usage(image_format: u64, usage: u64, formats: &[u64]) -> Opti
+     takes(flagged).then_some(flagged)
+ }
+ 
++/// Metal's `RGB10A8_2P_XR10`.
++pub(super) const XR10_TWO_PLANE: u64 = 550;
++
+ /// Whether the texture `m` asks takes storage (`shapes`, "The shape"), and so may be written
+ /// where it is bound: its usage is Unknown or holds `ShaderWrite` or `ShaderAtomic`.
+ fn takes_storage(m: &RgfxTextureFromIOSurface) -> bool {
+@@ -733,6 +756,41 @@ mod tests {
+         assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+     }
+ 
++    #[test]
++    fn xr10_uses_both_planes_for_read_or_render_on_plane_zero() {
++        use super::super::surface_cache::tests::with_facts;
++        use zerocopy::{FromBytes as _, IntoBytes as _};
++        for (usage, plane, offset, shaped) in [
++            (0, 0, Some(1024), false),
++            (1, 0, Some(1024), false),
++            (2, 0, Some(1024), true),
++            (4, 0, Some(1024), false),
++            (5, 0, Some(1024), false),
++            (7, 0, Some(1024), false),
++            (8, 0, Some(1024), false),
++            (0x10005, 0, Some(1024), false),
++            (1, 1, Some(1024), true),
++            (5, 0, None, true),
++            (5, 0, Some(u64::MAX - 1), true),
++        ] {
++            let (mut r, made) = shaped_made();
++            let bytes = surface_texture_as(21, 10, 550, (32, 8), (usage, 0));
++            let mut m = RgfxTextureFromIOSurface::read_from_bytes(&bytes).unwrap();
++            m.plane = plane;
++            m.offset = u64::from(plane) * 1024;
++            let mut message = m.as_bytes().to_vec();
++            if let Some(at) = offset {
++                message = with_facts(message, (32, 8), (at, 128));
++            }
++            assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
++            assert_eq!(
++                !made.lock().is_empty(),
++                shaped,
++                "usage {usage} plane {plane}"
++            );
++        }
++    }
++
+     /// [`texture`], and the image of its shape, which its view is of.
+     fn texture_image(r: &mut Rig, obj_id: u64, format: u32, size: (u32, u32)) -> u64 {
+         texture_as_image(r, obj_id, format, size, 1)

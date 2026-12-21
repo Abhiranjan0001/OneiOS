@@ -1541,3 +1541,18 @@ stock and prepared 24B156 launchd caches retain BackBoard's
 `com.apple.CARenderServer` listener. The [first-launch wait](native-runtime.md#call-services-and-backboard-startup)
 is in ikernel. It leaves CallKit listeners and cellular policy intact and
 requires no further launchd migration on an already synced root.
+
+### DeviceConfiguration services
+
+The V54 iPhone launchd migration restores com.apple.deviceconfigurationd
+and com.apple.DeviceConfigurationAgent on demand, including roots where
+the previous policy suppressed them. The watch policy and UsageTrackingAgent
+remain unchanged. Host migration tests cover previously disabled jobs.
+
+### V54 camera profile
+
+Rebuild from the original firmware profile so the Microphone device and
+its audio presets survive when the installed driver has the input FIFO.
+The wide camera gains supported 4:3 MultiCam formats. The profile clears
+unsupported vision data delivery in device and common settings.
+[Camera setup](building.md#6-on-the-phone) covers updating existing roots.

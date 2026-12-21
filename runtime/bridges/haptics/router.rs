@@ -9,8 +9,10 @@
 //! selection tick, a keyboard click and a heavy impact felt alike, and a continuous pattern restarted its effect at
 //! every intensity change. The router keeps both numbers:
 //!
-//! - a transient on a vibrator HAL that composes (IVibrator CAP_COMPOSE_EFFECTS) plays the vendor's calibrated
-//!   primitive that matches it (LIGHT_TICK / CLICK for sharp, LOW_TICK / THUD for soft) at a scale from the intensity;
+//! - a transient on a vibrator HAL defaults to the verified `on(ms) + setAmplitude()` path (shaped by sharpness and
+//!   perceptual intensity, above the actuator floor); with explicit `ONEIOS_HAPTIC_COMPOSE=1` opt-in on a HAL that
+//!   composes (`IVibrator CAP_COMPOSE_EFFECTS`), it plays the vendor's calibrated primitive (`LIGHT_TICK` / `CLICK`
+//!   for sharp, `LOW_TICK` / `THUD` for soft);
 //! - otherwise (the evdev sine of Samsung's sec_vibrator_inputff, a HAL without composition) a transient is a sine
 //!   whose length and frequency come from the sharpness (9 ms at about 200 Hz up to 24 ms at 125 Hz) and whose level
 //!   follows a perceptual curve (intensity^0.65 above the floor, so a light tap is felt and a heavy one stays apart);
@@ -20,7 +22,30 @@
 //! `ONEIOS_HAPTIC_ROUTER=legacy` restores the earlier mapping (18 ms taps, 1.2 s sustains, a restart per change).
 
 use super::haptic::{LEVEL_FLOOR, LEVEL_MAX, PERIOD_MAX_MS, PERIOD_MIN_MS};
+use std::sync::atomic::{AtomicI8, Ordering};
 use std::sync::OnceLock;
+
+/// Minimum primitive scale when `ONEIOS_HAPTIC_COMPOSE=1` is opted in: keeps light iOS taps above an LRA's motion
+/// threshold instead of sending sub-0.1 scales.
+const PRIMITIVE_SCALE_FLOOR: f32 = 0.20;
+
+// HAL composition primitives (docs/hardware.md 5): -1, ONEIOS_HAPTIC_COMPOSE decides (default off: on SM-S948B
+// IVibrator v3 capabilities 0x3c, compose() returned Ok with 20 ms durations and no felt vibration while on()+
+// setAmplitude() works); 0 or 1, set_compose override for tests/callers.
+static COMPOSE_WANTED: AtomicI8 = AtomicI8::new(-1);
+
+/// Whether a Treble vibrator HAL opened after this may use `IVibrator::compose()` for transients: Some(true/false),
+/// or None (the default): `ONEIOS_HAPTIC_COMPOSE=1` opts in, otherwise off.
+pub fn set_compose(on: Option<bool>) {
+    COMPOSE_WANTED.store(on.map_or(-1, i8::from), Ordering::Release);
+}
+
+pub(crate) fn compose_wanted() -> bool {
+    match COMPOSE_WANTED.load(Ordering::Acquire) {
+        -1 => std::env::var("ONEIOS_HAPTIC_COMPOSE").is_ok_and(|v| v == "1"),
+        set => set == 1,
+    }
+}
 
 /// android.hardware.vibrator.CompositePrimitive values.
 pub const PRIM_CLICK: i32 = 1;
@@ -139,7 +164,7 @@ pub fn primitive(intensity: f32, sharpness: f32, mask: u32) -> Option<(i32, f32)
         &[PRIM_LOW_TICK, PRIM_LIGHT_TICK, PRIM_THUD, PRIM_CLICK]
     };
     let p = order.iter().copied().find(|&p| (0..32).contains(&p) && mask & (1 << p) != 0)?;
-    Some((p, i.powf(0.8).clamp(0.05, 1.0)))
+    Some((p, i.powf(0.8).clamp(PRIMITIVE_SCALE_FLOOR, 1.0)))
 }
 
 /// A primitive's name for the log.
@@ -220,7 +245,24 @@ mod tests {
         assert_eq!(primitive(0.0, 0.5, all), None);
         let (_, quiet) = primitive(0.01, 0.9, all).unwrap();
         let (_, loud) = primitive(1.0, 0.9, all).unwrap();
-        assert!(quiet >= 0.05 && (loud - 1.0).abs() < 1e-6);
+        assert!(quiet >= PRIMITIVE_SCALE_FLOOR && (loud - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compose_is_opt_in_by_default() {
+        let _env = crate::hw::testdir::env_lock();
+        std::env::remove_var("ONEIOS_HAPTIC_COMPOSE");
+        set_compose(None);
+        assert!(!compose_wanted());
+        std::env::set_var("ONEIOS_HAPTIC_COMPOSE", "1");
+        assert!(compose_wanted());
+        set_compose(Some(false));
+        assert!(!compose_wanted());
+        std::env::remove_var("ONEIOS_HAPTIC_COMPOSE");
+        set_compose(Some(true));
+        assert!(compose_wanted());
+        set_compose(None);
+        assert!(!compose_wanted());
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::trap::Ctx;
 use crate::{ipc, memobj, proc, qos, threads, trap, vm};
 
 mod memory;
+mod processor;
 pub(crate) use memory::{default_task_limit_mb, self_limit_bytes_remaining};
 
 /// enum class Kobj : uint8_t. A newtype, not a Rust enum: the byte is read back from shared memory.
@@ -578,6 +579,14 @@ pub fn serve(
     let n = out_size;
     let mut buf = [0i32; 128];
     match rq.id {
+        MIG_host_processor_info => {
+            *n = if matches!(kind, Kobj::kHost | Kobj::kHostPriv) && rq.data_size >= 4 {
+                processor::reply(&mut r, arg(rq, 0))
+            } else {
+                r.simple(KERN_INVALID_ARGUMENT, &[])
+            };
+            return 0;
+        }
         MIG_host_info | MIG_host_statistics64_from_user | MIG_host_statistics_from_user => {
             let flavor: i32 = arg(rq, 0);
             let mut cnt: u32 = arg(rq, 4);
@@ -1496,6 +1505,9 @@ fn mach_vm_map(r: &mut Reply, rq: &Request) -> u32 {
 fn next_region(want: u64, start: u64, end: u64) -> Option<(u64, u64, u64, c_int, bool)> {
     if want >= end {
         return None;
+    }
+    if let Some((lo, hi)) = crate::regions::find(want.max(start), 1, true) {
+        return Some((lo.max(start), hi.min(end), 0, libc::PROT_READ | libc::PROT_WRITE, false));
     }
     let region = memobj::guest_region(c"/proc/self/maps", want.max(start), |r| r.prot != libc::PROT_NONE)??;
     (region.lo < end).then_some((region.lo.max(start), region.hi, region.offset, region.prot, region.shared))

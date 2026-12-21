@@ -1,0 +1,98 @@
+From 0f0a10d4b0c13e3299346267b34076645435eb1d Mon Sep 17 00:00:00 2001
+From: Akshay <akshaynexus@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 13:15:27 +0300
+Subject: [PATCH] Tests: verify mixed scaled vertex fallback and emitted SPIR-V
+ per profile
+
+---
+ .../src/tests/engine_vertex_fetch.rs          | 59 ++++++++-----------
+ 1 file changed, 23 insertions(+), 36 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/tests/engine_vertex_fetch.rs b/crates/metal2vulkan/src/tests/engine_vertex_fetch.rs
+index 5b2c226..45e83e2 100644
+--- a/crates/metal2vulkan/src/tests/engine_vertex_fetch.rs
++++ b/crates/metal2vulkan/src/tests/engine_vertex_fetch.rs
+@@ -334,11 +334,8 @@ fn unestablished_conversions_are_refused() {
+     }
+ }
+ 
+-/// An unnormalized 8- or 16-bit integer format read into the fixture's `float3` and `half2`
+-/// attributes is fixed function in its scaled form where the profile fetches that, and pulled
+-/// (converted in the shader) under a form that pulls every attribute; both compile and pass L3.
+-/// Where the profile does not fetch the scaled form, both projections are refused, typed: a form
+-/// that pulls every attribute pulls only what fixed function takes (the module docs, item 7).
++/// Check scaled integer inputs in mixed and fully pulled projections, including
++/// profiles that require shader conversion for only one attribute.
+ #[test]
+ fn integer_formats_feed_float_attributes() {
+     let Some(bc) = fixture() else { return };
+@@ -367,45 +364,35 @@ fn integer_formats_feed_float_attributes() {
+             VertexFetch::pulled(d, &desc.layouts[&d.buffer_index]),
+         );
+     }
+-    let mut refused = 0;
++    let mut fallback = false;
+     for stem in PROFILES {
+         let p = prof(stem);
+-        let fetched = scaled
+-            .iter()
+-            .all(|&(_, f)| p.supports_format(f, FormatUsage::VertexBuffer));
+         for pull_every in [true, false] {
+             let what = format!("{stem} pull_every {pull_every}");
+-            match vertex_fetch_projection_for(Some(&desc), &classes(), &p, pull_every) {
+-                Ok(proj) => {
+-                    assert!(fetched, "{what}");
+-                    match pull_every {
+-                        true => assert_eq!(proj.attributes, pulled_all.attributes, "{what}"),
+-                        false => {
+-                            for (attr, _) in scaled {
+-                                assert_eq!(
+-                                    proj.attributes[&attr],
+-                                    VertexFetch::FixedFunction,
+-                                    "{what}"
+-                                );
+-                            }
+-                        }
+-                    }
+-                    let a = compile_with(&bc, &p, proj).unwrap_or_else(|e| panic!("{what}: {e}"));
+-                    validate(&a, &p);
+-                    if pull_every {
+-                        assert_eq!(indices(&a.interface.io.pulled), [0, 1, 4, 7], "{what}");
+-                    }
+-                }
+-                Err(Error::Unsupported(u)) => {
+-                    assert!(!fetched && u.feature == Feature::Format, "{what}: {u}");
+-                    refused += 1;
++            let proj = vertex_fetch_projection_for(Some(&desc), &classes(), &p, pull_every)
++                .unwrap_or_else(|e| panic!("{what}: {e}"));
++            let mut expected = Vec::new();
++            for (&attr, pulled) in &pulled_all.attributes {
++                let missing = scaled.iter().any(|&(index, format)| {
++                    attr == index && !p.supports_format(format, FormatUsage::VertexBuffer)
++                });
++                fallback |= missing && !pull_every;
++                if pull_every || missing {
++                    assert_eq!(&proj.attributes[&attr], pulled, "{what}");
++                    expected.push(attr);
++                } else if scaled.iter().any(|&(index, _)| attr == index) {
++                    assert_eq!(proj.attributes[&attr], VertexFetch::FixedFunction, "{what}");
+                 }
+-                Err(e) => panic!("{what}: {e}"),
+             }
++            let a = compile_with(&bc, &p, proj).unwrap_or_else(|e| panic!("{what}: {e}"));
++            validate(&a, &p);
++            assert_eq!(indices(&a.interface.io.pulled), expected, "{what}");
+         }
+     }
+-    // The floor profile does not fetch `R16G16B16_USCALED`, so the refusal is exercised.
+-    assert!(refused > 0);
++    assert!(
++        fallback,
++        "the floor must exercise missing scaled vertex support"
++    );
+ }
+ 
+ /// A source buffer whose Metal index is also the function's `scale` argument reads through the
+-- 
+2.56.1
+

@@ -323,6 +323,41 @@ const BG_BACKOFF_REFRESH_NS: u64 = 30_000_000_000;
 const S25_SOC_SAMPLE_MS: u32 = 1_000;
 const S25_SOC_REFRESH_NS: u64 = 5_000_000_000;
 
+// Report #60 repeatedly crossed the heavy threshold for a single 1 s sample.
+// Filter only the additional S25 SoC background clamp. Guest pressure, return,
+// the case and battery rules and real trapping readings remain immediate.
+#[derive(Default)]
+struct S25SocBackoff {
+    active: bool,
+    transition_ns: Option<u64>,
+}
+
+impl S25SocBackoff {
+    fn update(&mut self, state: &ThermalState, now_ns: u64) -> u32 {
+        use onebridges::thermal::{HEAVY, TRAPPING};
+        let hot = state.soc_level >= HEAVY;
+        if state.soc_level >= TRAPPING {
+            self.active = true;
+            self.transition_ns = None;
+        } else if hot == self.active || state.raw.soc == UNKNOWN {
+            self.transition_ns = None;
+        } else {
+            // Require a second hot reading one full sample later. Keep the
+            // clamp through short cool gaps, including the 1–3 s gaps in #60.
+            let dwell = if hot { u64::from(S25_SOC_SAMPLE_MS) * 1_000_000 } else { S25_SOC_REFRESH_NS };
+            if now_ns.saturating_sub(*self.transition_ns.get_or_insert(now_ns)) >= dwell {
+                self.active = hot;
+                self.transition_ns = None;
+            }
+        }
+        if self.active {
+            BG_BACKOFF_TRAPPING_UCLAMP_MAX
+        } else {
+            thermal_bg_uclamp_max(state.skin_level.max(state.battery_level))
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BgThreadSched {
     tid: i32,
@@ -366,14 +401,18 @@ fn parse_stat_comm_ppid(stat: &str) -> Option<(String, i32)> {
     Some((comm, ppid))
 }
 
-fn descendants(root: i32, procs: &[(i32, i32)]) -> Vec<i32> {
+// Consume each parent once, even if the /proc snapshot races reparenting.
+// Indexing the edges also avoids repeated full scans and comm lookups.
+fn descendants(root: i32, mut children: HashMap<i32, Vec<(i32, String)>>) -> Vec<(i32, String)> {
     let mut out = Vec::new();
     let mut frontier = vec![root];
     while let Some(parent) = frontier.pop() {
-        for &(pid, ppid) in procs {
-            if ppid == parent && pid != root && !out.contains(&pid) {
-                out.push(pid);
-                frontier.push(pid);
+        if let Some(tasks) = children.remove(&parent) {
+            for (pid, comm) in tasks {
+                if pid != root {
+                    frontier.push(pid);
+                    out.push((pid, comm));
+                }
             }
         }
     }
@@ -394,26 +433,18 @@ impl KernelBgSched {
     }
 
     fn descendant_procs(&self) -> Vec<(i32, String)> {
-        let mut procs = Vec::new();
-        let mut comms = Vec::new();
+        let mut children = HashMap::new();
         if let Ok(dir) = std::fs::read_dir("/proc") {
             for e in dir.flatten() {
                 let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
                 if let Ok(stat) = xh_core::fs::read_bytes(format!("/proc/{pid}/stat"), 512) {
                     if let Some((comm, ppid)) = parse_stat_comm_ppid(&String::from_utf8_lossy(&stat)) {
-                        procs.push((pid, ppid));
-                        comms.push((pid, comm));
+                        children.entry(ppid).or_insert_with(Vec::new).push((pid, comm));
                     }
                 }
             }
         }
-        descendants(self.root, &procs)
-            .into_iter()
-            .map(|pid| {
-                let comm = comms.iter().find(|(p, _)| *p == pid).map(|(_, s)| s.clone()).unwrap_or_default();
-                (pid, comm)
-            })
-            .collect()
+        descendants(self.root, children)
     }
 }
 
@@ -511,19 +542,9 @@ impl BgThermalBackoff {
         restored
     }
 
+    #[cfg(test)]
     fn update(&self, level: u32, now_ns: u64) {
         self.apply(level, thermal_bg_uclamp_max(level), now_ns, BG_BACKOFF_REFRESH_NS);
-    }
-
-    fn s25_sample(&self, state: &ThermalState, now_ns: u64) {
-        if state.soc_level >= onebridges::thermal::HEAVY {
-            // Use the existing strongest *background* ceiling as soon as
-            // the SoC rule raises pressure. Keep the actual level for iOS,
-            // logs and the control report. The rule owns recovery hysteresis.
-            self.apply(state.level, BG_BACKOFF_TRAPPING_UCLAMP_MAX, now_ns, S25_SOC_REFRESH_NS);
-        } else {
-            self.update(state.level, now_ns);
-        }
     }
 
     fn apply(&self, level: u32, ceiling: u32, now_ns: u64, refresh_ns: u64) {
@@ -596,6 +617,95 @@ impl BgThermalBackoff {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         self.restore_locked(&mut st)
     }
+}
+
+// Keep /proc scans off the thermal worker. Keep only the latest decision if
+// a scan overlaps another sample. Compute dwell before coalescing so even a
+// short intervening cool reading cancels a pending rise.
+struct BgRequest {
+    level: u32,
+    ceiling: u32,
+    now_ns: u64,
+    refresh_ns: u64,
+}
+
+impl BgRequest {
+    fn run(self, bg: &BgThermalBackoff) {
+        bg.apply(self.level, self.ceiling, self.now_ns, self.refresh_ns);
+    }
+}
+
+#[derive(Default)]
+struct BgPending {
+    soc: S25SocBackoff,
+    request: Option<BgRequest>,
+}
+
+impl BgPending {
+    fn sample(&mut self, state: &ThermalState, fast_soc: bool, now_ns: u64) {
+        let ceiling = if fast_soc { self.soc.update(state, now_ns) } else { thermal_bg_uclamp_max(state.level) };
+        let refresh_ns = if fast_soc && self.soc.active && state.soc_level >= onebridges::thermal::HEAVY {
+            S25_SOC_REFRESH_NS
+        } else {
+            BG_BACKOFF_REFRESH_NS
+        };
+        self.request = Some(BgRequest { level: state.level, ceiling, now_ns, refresh_ns });
+    }
+}
+
+enum BgTask {
+    Worker(std::thread::JoinHandle<()>),
+    Inline(Arc<BgThermalBackoff>),
+}
+
+impl BgTask {
+    fn stop(self) {
+        match self {
+            Self::Worker(thread) => {
+                let _ = thread.join();
+            }
+            Self::Inline(bg) => {
+                bg.restore();
+            }
+        }
+    }
+}
+
+fn bg_worker(bg: BgThermalBackoff, fast_soc: bool) -> (onebridges::thermal::Listener, BgTask) {
+    let bg = Arc::new(bg);
+    let scanner = bg.clone();
+    let pending = Arc::new(Mutex::new(BgPending::default()));
+    let inbox = pending.clone();
+    let (wake, ready) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::Builder::new().name("thermal-bg".into()).spawn(move || {
+        while ready.recv().is_ok() {
+            let request = inbox.lock().unwrap_or_else(|e| e.into_inner()).request.take();
+            if let Some(request) = request {
+                request.run(&scanner);
+            }
+        }
+        scanner.restore();
+    });
+    let task = match worker {
+        Ok(thread) => BgTask::Worker(thread),
+        Err(e) => {
+            // Under resource pressure keep the paced policy even if we
+            // cannot allocate another thread. The receiver was dropped.
+            loge!("ikernel: thermal: using inline bg backoff ({e})");
+            BgTask::Inline(bg.clone())
+        }
+    };
+    let sample = Arc::new(move |state: &ThermalState| {
+        pending.lock().unwrap_or_else(|e| e.into_inner()).sample(state, fast_soc, xh_core::time::monotonic_ns());
+        // A full channel already guarantees a wake for this decision.
+        if let Err(std::sync::mpsc::TrySendError::Disconnected(())) = wake.try_send(()) {
+            let request = pending.lock().unwrap_or_else(|e| e.into_inner()).request.take();
+            if let Some(request) = request {
+                request.run(&bg);
+            }
+        }
+    });
+    (sample, task)
 }
 
 /// Configuration for [`ThermalAlsLink`].
@@ -677,7 +787,7 @@ pub struct ThermalAlsLink {
     owns_bright: bool,
     pressure_file: Option<String>,
     guest_pressure_file: Option<String>,
-    bg_backoff: Option<Arc<BgThermalBackoff>>,
+    bg_backoff: Option<BgTask>,
     level: Arc<AtomicU32>,
     last_millilux: Arc<AtomicU32>,
 }
@@ -737,8 +847,7 @@ impl ThermalAlsLink {
     ) -> Self {
         let level = Arc::new(AtomicU32::new(NOMINAL));
         let last_millilux = Arc::new(AtomicU32::new(0));
-        let bg_backoff =
-            if cfg.bg_backoff && thermal.is_some() { BgThermalBackoff::new_live().map(Arc::new) } else { None };
+        let mut bg_backoff = None;
 
         if let Some(t) = &thermal {
             let init = t.get();
@@ -751,16 +860,18 @@ impl ThermalAlsLink {
             if let Some(gp) = &cfg.guest_pressure_file {
                 write_guest_pressure_file(gp, init_lvl);
             }
-            let bg_cb = bg_backoff.clone().and_then(|bg| {
-                if cfg.fast_soc() {
-                    bg.s25_sample(&init, xh_core::time::monotonic_ns());
-                    t.on_sample(Some(Arc::new(move |st| bg.s25_sample(st, xh_core::time::monotonic_ns()))));
-                    None
+            let mut bg_cb = None;
+            if let Some(bg) = cfg.bg_backoff.then(BgThermalBackoff::new_live).flatten() {
+                let fast = cfg.fast_soc();
+                let (sample, task) = bg_worker(bg, fast);
+                bg_backoff = Some(task);
+                sample(&init);
+                if fast {
+                    t.on_sample(Some(sample));
                 } else {
-                    bg.update(init.level, xh_core::time::monotonic_ns());
-                    Some(bg)
+                    bg_cb = Some(sample);
                 }
-            });
+            }
             logi!("ikernel: {}", format_snapshot(&init));
             if let Some(control) = &cfg.control {
                 publish_control(control, &init, init_lvl);
@@ -789,7 +900,7 @@ impl ThermalAlsLink {
                     );
                 }
                 if let Some(bg) = &bg_cb {
-                    bg.update(st.level, xh_core::time::monotonic_ns());
+                    bg(st);
                 }
                 if let Some(control) = &control_cb {
                     publish_control(control, st, lvl);
@@ -869,8 +980,10 @@ impl ThermalAlsLink {
             t.on_sample(None);
             t.close();
         }
-        if let Some(bg) = &self.bg_backoff {
-            bg.restore();
+        // Closing thermal drops the last sender. Finish any scan and restore
+        // before teardown can recycle the guest's thread IDs.
+        if let Some(worker) = self.bg_backoff.take() {
+            worker.stop();
         }
         if let Some(br) = self.bright.lock().unwrap_or_else(|e| e.into_inner()).take() {
             br.listen(None);
@@ -1245,7 +1358,7 @@ mod tests {
                     nice: 4,
                     util_min: 0,
                     util_max: 1024,
-                    proc_comm: "cameracaptured".into(),
+                    proc_comm: "photoanalysisd".into(),
                 },
             ],
             false,
@@ -1256,6 +1369,32 @@ mod tests {
         backoff.update(0, 1_000_000_000);
         backoff.update(10, 2_000_000_000);
         assert!(ops.set_calls.lock().unwrap().is_empty());
+
+        // A positive-nice helper in these processes can still be on the critical path.
+        for (i, comm) in [
+            "MediaRemoteUI",
+            "mediaremoted",
+            "WidgetRenderer_Default",
+            "chronod",
+            "MobileSafari",
+            "com.apple.WebKit.GPU",
+            "cameracaptured",
+            "Camera",
+            "coreaudiod",
+            "avconferenced",
+        ]
+        .iter()
+        .enumerate()
+        {
+            ops.threads.lock().unwrap().push(BgThreadSched {
+                tid: 109 + i as i32,
+                policy: 0,
+                nice: 4,
+                util_min: 0,
+                util_max: 1024,
+                proc_comm: comm[..comm.len().min(15)].to_owned(),
+            });
+        }
 
         // Moderate (20) caps ONLY tids 107 & 108 to 512.
         backoff.update(20, 3_000_000_000);
@@ -1273,6 +1412,9 @@ mod tests {
         backoff.update(40, 5_000_000_000);
         assert_eq!(ops.util_max_of(107), 192);
         assert_eq!(ops.util_max_of(108), 192);
+        for tid in 109..119 {
+            assert_eq!(ops.util_max_of(tid), 1024);
+        }
 
         // Cooldown back to light (10) restores both background threads to 1024.
         backoff.update(10, 6_000_000_000);
@@ -1285,6 +1427,86 @@ mod tests {
         assert_eq!(backoff.restore(), 2);
         assert_eq!(ops.util_max_of(107), 1024);
         assert_eq!(ops.util_max_of(108), 1024);
+    }
+
+    #[test]
+    fn s25_filters_isolated_spikes_without_delaying_enclosure_or_trapping() {
+        use onebridges::thermal::{decide, Limits};
+        let mut policy = S25SocBackoff::default();
+        let mut sample = |ms: u64, soc, skin, battery| {
+            let state = decide(&Limits::default(), &Raw { soc, skin, battery, ..Raw::default() }, None);
+            policy.update(&state, ms * 1_000_000u64)
+        };
+        // Report #60, 16923.370 through 16927.431.
+        assert_eq!(sample(0, 989, 320, 250), 1024);
+        assert_eq!(sample(1030, 629, 320, 250), 1024);
+        assert_eq!(sample(3037, 985, 320, 250), 1024);
+        assert_eq!(sample(4061, 668, 320, 250), 1024);
+        assert_eq!(sample(5000, 950, 443, 250), 320);
+        assert_eq!(sample(5001, 950, 320, 550), 192);
+        assert_eq!(sample(5999, 950, 320, 250), 1024);
+        assert_eq!(sample(6000, 950, 320, 250), 192);
+        assert_eq!(sample(7000, 691, 320, 250), 192);
+        assert_eq!(sample(10000, 996, 320, 250), 192);
+        assert_eq!(sample(11000, 706, 320, 250), 192);
+        assert_eq!(sample(15999, 706, 320, 250), 192);
+        assert_eq!(sample(16000, 706, 320, 250), 1024);
+        assert_eq!(sample(17000, 1054, 320, 250), 192);
+    }
+
+    #[test]
+    fn bg_worker_coalesces_while_proc_is_blocked_and_restores_on_close() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        struct BlockingOps {
+            inner: SharedBgOps,
+            started: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+        impl BgSchedOps for BlockingOps {
+            fn threads(&self) -> Vec<BgThreadSched> {
+                self.started.send(()).unwrap();
+                self.resume.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                self.inner.threads()
+            }
+            fn read(&self, tid: i32) -> Option<BgThreadSched> {
+                self.inner.read(tid)
+            }
+            fn set_uclamp_max(&self, tid: i32, max: u32) -> Result<(), i32> {
+                self.inner.set_uclamp_max(tid, max)
+            }
+        }
+        let ops = FakeBgOps::new(
+            vec![BgThreadSched { tid: 101, policy: 0, nice: 0, util_min: 0, util_max: 800, proc_comm: "lsd".into() }],
+            false,
+        );
+        let (started, scan) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let bg = BgThermalBackoff::with_ops(Box::new(BlockingOps {
+            inner: SharedBgOps(ops.clone()),
+            started,
+            resume: Mutex::new(wait),
+        }));
+        let (sample, BgTask::Worker(worker)) = bg_worker(bg, false) else { panic!("worker spawn failed") };
+        let hot = ThermalState { level: HEAVY, ..Default::default() };
+        sample(&hot);
+        scan.recv_timeout(Duration::from_secs(5)).unwrap();
+        sample(&ThermalState::default());
+        sample(&hot);
+        drop(sample);
+        resume.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(*ops.set_calls.lock().unwrap(), [(101, 320), (101, 800)]);
+    }
+
+    #[test]
+    fn bg_descendants_stay_in_the_guest_tree() {
+        let children = HashMap::from([
+            (1, vec![(2, "unrelated".into())]),
+            (3, vec![(4, "launchd".into())]),
+            (4, vec![(5, "child".into()), (3, "root".into())]),
+        ]);
+        assert_eq!(descendants(3, children), [(4, "launchd".into()), (5, "child".into())]);
     }
 
     #[test]
@@ -1303,24 +1525,34 @@ mod tests {
         let held = sample(1031, Some(&peak));
         let recovered = sample(892, Some(&held));
         assert_eq!((hot.level, peak.level, held.level, recovered.level), (HEAVY, TRAPPING, TRAPPING, NOMINAL));
-        backoff.s25_sample(&cool, 1);
-        backoff.s25_sample(&hot, 5_000_000_000);
+        let mut pending = BgPending::default();
+        let mut observe = |state: &ThermalState, now_ns| {
+            pending.sample(state, true, now_ns);
+            pending.request.take().unwrap().run(&backoff);
+        };
+        observe(&cool, 1);
+        observe(&hot, 4_000_000_000);
+        assert_eq!(ops.util_max_of(101), 1024);
+        observe(&hot, 5_000_000_000);
         assert_eq!(ops.util_max_of(101), 192);
         assert_eq!(ops.util_max_of(102), 1024);
         ops.threads.lock().unwrap().push(daemon(103));
-        backoff.s25_sample(&hot, 9_000_000_000);
+        observe(&hot, 9_000_000_000);
         assert_eq!(ops.util_max_of(103), 1024);
-        backoff.s25_sample(&peak, 10_000_000_000);
+        observe(&peak, 10_000_000_000);
         assert_eq!(ops.util_max_of(103), 192);
-        backoff.s25_sample(&held, 15_000_000_000);
+        observe(&held, 15_000_000_000);
         assert_eq!(*ops.set_calls.lock().unwrap(), [(101, 192), (103, 192)]);
-        backoff.s25_sample(&recovered, 20_000_000_000);
+        observe(&recovered, 16_000_000_000);
+        observe(&recovered, 20_000_000_000);
+        assert_eq!(ops.util_max_of(101), 192);
+        observe(&recovered, 21_000_000_000);
         assert_eq!(ops.util_max_of(101), 1024);
         assert_eq!(ops.util_max_of(103), 1024);
 
         // The same aggregate pressure from the case alone uses the usual ceiling.
         let case = decide(&Limits::default(), &Raw { skin: 443, soc: 600, ..Raw::default() }, None);
-        backoff.s25_sample(&case, 25_000_000_000);
+        observe(&case, 25_000_000_000);
         assert_eq!(ops.util_max_of(101), 320);
     }
 

@@ -13,9 +13,9 @@ use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write
 
 mod store_events;
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v29\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v28\n";
-const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v29-noapp\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v30\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v29\n";
+const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v30-noapp\n";
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App, /System/Cryptexes/App dangles: launchd spawns
@@ -86,6 +86,8 @@ const SIRI_SERVICES: &[&str] = &[
     "com.apple.modelmanagerd",
 ];
 const RESTORE_ONCE: &[&str] = &[
+    "com.apple.deviceconfigurationd",
+    "com.apple.DeviceConfigurationAgent",
     RAPPORTD,
     DEVICEACCESSD,
     COREDUETD,
@@ -272,8 +274,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.icloud.searchpartyd",
     // Screen Time / Family Controls / MDM / Device Configuration.
     "com.apple.UsageTrackingAgent",
-    "com.apple.deviceconfigurationd",
-    "com.apple.DeviceConfigurationAgent",
     "com.apple.appmanagedfeaturesd",
     // Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
     "com.apple.cloudpaird",
@@ -442,6 +442,8 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                     LAUNCHD_PRUNE_VERSION
                         | LAUNCHD_PRUNE_NOAPP_VERSION
                         | LAUNCHD_PREVIOUS_VERSION
+                        | b"p1-2-v29-noapp\n"
+                        | b"p1-2-v28\n"
                         | b"p1-2-v27\n"
                         | b"p1-2-v26\n"
                         | b"p1-2-v25\n"
@@ -1166,11 +1168,11 @@ mod tests {
         for version in 14..=26 {
             check_on_demand_migration("com.apple.dmd", "com.apple.dmd", format!("p1-2-v{version}\n").as_bytes());
         }
-        for label in
-            ["com.apple.deviceconfigurationd", "com.apple.DeviceConfigurationAgent", "com.apple.UsageTrackingAgent"]
-        {
-            assert!(disabled_labels(false).contains(&label));
+        for label in ["com.apple.deviceconfigurationd", "com.apple.DeviceConfigurationAgent"] {
+            check_on_demand_migration(label, label, b"p1-2-v29\n");
+            assert!(disabled_labels(true).contains(&label));
         }
+        assert!(disabled_labels(false).contains(&"com.apple.UsageTrackingAgent"));
     }
 
     #[test]
@@ -2276,5 +2278,64 @@ mod tests {
         let doc = unmarshal(&fs::read(&sb_path).unwrap()).unwrap().into_dictionary().unwrap();
         assert_eq!(doc.get("SBDontLockEver"), Some(&b(true)));
         assert_eq!(doc.get(crate::data::ISLAND_FILL_KEY), Some(&b(true)));
+    }
+
+    #[test]
+    fn weatherd_launch_events_survive_pruning_and_upgrade_existing_roots() {
+        const KEY: &str = "/System/Library/LaunchDaemons/com.apple.weatherd.plist";
+        let events = dict([
+            ("com.apple.xpc.activity", dict([("com.apple.weatherd.refresh", dict([("Repeating", b(false))]))])),
+            ("com.apple.nsurlsessiond-events", dict([("com.apple.weatherd.bg", dict([]))])),
+        ]);
+        let expected = dict([
+            ("Label", s("com.apple.weatherd")),
+            ("Program", s("/System/Library/PrivateFrameworks/WeatherDaemon.framework/weatherd")),
+            ("MachServices", dict([("com.apple.weatherd", b(true))])),
+            ("LaunchEvents", events.clone()),
+        ]);
+        let mut stock_job = expected.clone();
+        stock_job.as_dictionary_mut().unwrap().insert("RunAtLoad".into(), b(true));
+        stock_job.as_dictionary_mut().unwrap().insert("KeepAlive".into(), b(true));
+        let original = dict([("LaunchDaemons", dict([(KEY, stock_job)]))]);
+
+        // Fresh iOS root preserves weatherd's LaunchEvents while stripping RunAtLoad and KeepAlive.
+        let mut fresh = original.as_dictionary().unwrap().clone();
+        prune_launchd_doc(&mut fresh);
+        assert_eq!(fresh["LaunchDaemons"].as_dictionary().unwrap().get(KEY), Some(&expected));
+
+        // watchOS still strips weatherd's LaunchEvents.
+        let mut watch = original.as_dictionary().unwrap().clone();
+        prune_launchd_doc_for(&mut watch, true);
+        let watch_job = watch["LaunchDaemons"].as_dictionary().unwrap()[KEY].as_dictionary().unwrap();
+        assert!(!watch_job.contains_key("LaunchEvents"));
+        assert!(!watch_job.contains_key("RunAtLoad") && !watch_job.contains_key("KeepAlive"));
+
+        // Existing roots upgraded from older prune versions (including v29 and v29-noapp) or synced via
+        // sync_ikernel_daemons recover weatherd's LaunchEvents without overwriting custom local overrides.
+        for stamp in [b"p1-2-v24\n".as_slice(), b"p1-2-v28\n", b"p1-2-v29\n", b"p1-2-v29-noapp\n"] {
+            let dir = TempDir::new();
+            let root = dir.path();
+            let xpc = root.join("System/Library/xpc");
+            fs::create_dir_all(&xpc).unwrap();
+            let cache = xpc.join("launchd.plist");
+            let mut pruned_v29 = expected.clone();
+            pruned_v29.as_dictionary_mut().unwrap().remove("LaunchEvents");
+            write_plist(xpc.join("launchd.plist.orig"), &original).unwrap();
+            write_plist(&cache, &dict([("LaunchDaemons", dict([(KEY, pruned_v29.clone())]))])).unwrap();
+            fs::write(xpc.join(".launchd.pruned"), stamp).unwrap();
+
+            prune_launchd_cache(root).unwrap();
+            let upgraded = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
+            assert_eq!(upgraded["LaunchDaemons"].as_dictionary().unwrap().get(KEY), Some(&expected));
+            assert_eq!(fs::read(xpc.join(".launchd.pruned")).unwrap(), launchd_prune_stamp(root));
+
+            // Explicit local empty LaunchEvents dictionary is respected on subsequent syncs.
+            let mut local = pruned_v29;
+            local.as_dictionary_mut().unwrap().insert("LaunchEvents".into(), dict([]));
+            write_plist(&cache, &dict([("LaunchDaemons", dict([(KEY, local.clone())]))])).unwrap();
+            restore_pruned_jobs(root, false).unwrap();
+            let kept = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
+            assert_eq!(kept["LaunchDaemons"].as_dictionary().unwrap().get(KEY), Some(&local));
+        }
     }
 }

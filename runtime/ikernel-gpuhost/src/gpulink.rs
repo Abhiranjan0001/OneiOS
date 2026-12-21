@@ -55,6 +55,11 @@ pub const SURFACE_GONE: u32 = 14;
 /// the frame's performance hint with its own frame threads, the compositor's before the apps' where capped
 /// (`frame_hint.rs`). `K_IO_RETURN_BAD_ARGUMENT` where the thread is not the caller's. Of no client.
 pub const FRAME_THREAD: u32 = 17;
+/// SURFACE_RAM out[1] capability. Poll inputs are IDs, result bits mean absent.
+pub const SURFACE_POLLING: u64 = 1;
+pub const SURFACE_POLL: u32 = 18;
+/// Echo a disconnected client ID once its context is drained.
+pub const SURFACE_CLIENT_GONE: u32 = 19;
 
 /// `struct Request`: 48 bytes of header, then 16 scalars.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

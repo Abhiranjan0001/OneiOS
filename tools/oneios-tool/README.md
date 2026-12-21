@@ -5056,6 +5056,13 @@ and V54 camera profile from the saved original. It requires `--camera-provider`
 and cannot be combined with non-camera payloads. Apply pending runtime updates with
 `phone ikernel prepare-v54` first, since guest refresh replaces the installed ISP.
 The full sync also migrates preferences.
+A guest runtime update refreshes the camera profile from the saved original
+during preparation. If HAL inventory is unavailable, the current profile
+survives and camera-only sync can retry later. The installed or incoming
+iDroidAudio input driver enables firmware microphone presets. Set
+`ONEIOS_IKERNEL_MIC=0` at sync or preparation to omit them. Offline use
+`fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]` with the
+flag only for an input-capable driver.
 Stage matching `camctl` and `oneios-camera` binaries first. The default
 `--camera-lenses auto` reads HAL characteristics. Only older SM-S928 runtimes
 without inventory support use the original profile automatically. Use `hal`

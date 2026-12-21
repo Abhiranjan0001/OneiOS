@@ -103,6 +103,8 @@ pub mod gpulink {
     /// (`runtime/ikernel-gpuhost/src/frame_hint.rs`). kIOReturnBadArgument where the thread is
     /// not the caller's. Of no client.
     pub const kFrameThread: Op = 17;
+    pub const kSurfacePoll: Op = 18;
+    pub const kSurfaceClientGone: Op = 19;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default, Debug)]
@@ -526,6 +528,7 @@ const PLAIN_PRIVATE_FD: c_int = 2000; // above spawn's CLOEXEC_DEFAULT sweep, li
 // kIOReturnUnsupported, >= 0 once opened. Atomic fast path avoids locking g_ram_lock per surface.
 static g_ram_lock: Mutex = Mutex::new();
 static g_ram_fd: AtomicI32 = AtomicI32::new(-1);
+static g_ram_polling: AtomicBool = AtomicBool::new(false);
 static g_ram_size: AtomicU64 = AtomicU64::new(0);
 
 // This process's client at the host (g_conn_lock).
@@ -889,10 +892,11 @@ fn blocks_take_unmap(blocks: &mut BTreeMap<u64, u64>, offset: u64) -> Option<u64
 
 /// A connection of this process's client for one call, the client opened at the first.
 /// `prefer_wait` requests the dedicated completion-wait connection when idle.
-fn take_connection(prefer_wait: bool, generation: &mut u32) -> c_int {
+fn take_connection(prefer_wait: bool, generation: &mut u32, owner: &mut u64) -> c_int {
     let (client, key, gen) = {
         let _hold = g_conn_lock.hold();
         *generation = *g!(g_generation);
+        *owner = *g!(g_client);
         if prefer_wait && *g!(g_wait_fd) >= 0 && !*g!(g_wait_in_use) {
             *g!(g_wait_in_use) = true;
             return *g!(g_wait_fd);
@@ -928,6 +932,7 @@ fn take_connection(prefer_wait: bool, generation: &mut u32) -> c_int {
                 return -1;
             }
             *g!(g_client) = rp.client;
+            *owner = rp.client;
             *g!(g_key) = rp.key;
             *g!(g_region_fd) = region;
             if prefer_wait && *g!(g_wait_fd) < 0 {
@@ -1158,7 +1163,12 @@ fn host_method(
     {
         return kIOReturnBadArgument;
     }
-    if selector == kRgfxSelSurfaceBlock && in_.len() == 6 && op == gpulink::kMethod {
+    let expanded;
+    let registering = selector == kRgfxSelSurfaceBlock && op == gpulink::kMethod;
+    let in_ = if registering {
+        if in_.len() != 6 {
+            return kIOReturnBadArgument;
+        }
         // A surface's block in place (base, length, size, 1, IOSurfaceID, cacheable): the host
         // hears where the surface's pixels lie in the surface RAM. One that lies in none is copied.
         let mut at = 0u64;
@@ -1166,9 +1176,11 @@ fn host_method(
         if !iosurface::pages_for_gpu(in_[4] as u32, in_[0], in_[1], &mut at, &mut length) {
             return kIOReturnUnsupported;
         }
-        let more = [in_[0], in_[1], in_[2], in_[3], in_[4], in_[5], at, length];
-        return host_method(selector, &more, struct_in, struct_out_max, out, struct_out, op);
-    }
+        expanded = [in_[0], in_[1], in_[2], in_[3], in_[4], in_[5], at, length];
+        &expanded[..]
+    } else {
+        in_
+    };
     if selector == kRgfxSelFree && in_.len() == 1 {
         // The block leaves the process before the host learns of its release. Held under g_mem_lock
         // only so fast submit/completion calls on g_conn_lock never stall behind mmap TLB shootdowns.
@@ -1191,8 +1203,12 @@ fn host_method(
     }
     let prefer_wait = op == gpulink::kMethod && selector == kRgfxSelWaitCompletions;
     let mut generation = 0u32;
-    let fd = take_connection(prefer_wait, &mut generation);
+    let mut owner = 0;
+    let fd = take_connection(prefer_wait, &mut generation, &mut owner);
     if fd < 0 {
+        if registering {
+            iosurface::registration_done(in_[4] as u32, 0);
+        }
         return kIOReturnNotReady;
     }
     let mut rq = gpulink::Request { magic: gpulink::kMagic, op, ..Default::default() };
@@ -1205,6 +1221,9 @@ fn host_method(
     let mut rp = gpulink::Reply::default();
     let answered = exchange(fd, &rq, struct_in.as_ptr().cast(), &mut rp, struct_out, None);
     give_connection(fd, prefer_wait, generation, answered);
+    if registering {
+        iosurface::registration_done(in_[4] as u32, if answered { 0 } else { owner });
+    }
     if !answered {
         // The client ended under the call (its close here, or the host's end).
         struct_out.clear();
@@ -2136,6 +2155,7 @@ fn any_call(op: gpulink::Op, in_: &[u64]) -> i32 {
 pub fn release_spawn_surface_ram() {
     let _hold = g_ram_lock.hold();
     let fd = g_ram_fd.swap(-1, Ordering::AcqRel);
+    g_ram_polling.store(false, Ordering::Relaxed);
     g_ram_size.store(0, Ordering::Relaxed);
     if fd >= 0 {
         close_fd(fd);
@@ -2176,6 +2196,7 @@ pub fn surface_ram(fd: &mut c_int, size: &mut u64) -> bool {
         let answered = exchange(link, &rq, core::ptr::null(), &mut rp, &mut bytes, Some(&mut file));
         close_fd(link);
         if answered && rp.result == 0 && file >= 0 && rp.out[0] != 0 {
+            g_ram_polling.store(rp.scalars_out >= 2 && rp.out[1] & 1 != 0, Ordering::Relaxed);
             g_ram_size.store(rp.out[0], Ordering::Relaxed);
             g_ram_fd.store(file, Ordering::Release);
             *fd = file;
@@ -2198,6 +2219,41 @@ pub fn surface_ram(fd: &mut c_int, size: &mut u64) -> bool {
 /// hold what the GPU drew; a lock that writes has the GPU read them again.
 pub fn surface_lock(id: u32, read_only: bool) -> i32 {
     any_call(gpulink::kSurfaceLock, &[id as u64, if read_only { 1 } else { 0 }])
+}
+
+pub fn surface_polling() -> bool {
+    g_ram_polling.load(Ordering::Acquire)
+}
+
+fn surface_query(op: gpulink::Op, input: &[u64]) -> Option<u64> {
+    if input.is_empty() || input.len() > gpulink::kScalars as usize || host_empty() {
+        return None;
+    }
+    let fd = take_plain_fd();
+    if fd < 0 {
+        return None;
+    }
+    let mut rq = gpulink::Request {
+        magic: gpulink::kMagic,
+        op,
+        scalars_in: input.len() as u32,
+        scalars_out: 1,
+        ..Default::default()
+    };
+    rq.in_[..input.len()].copy_from_slice(input);
+    let mut rp = gpulink::Reply::default();
+    let mut bytes = Vec::new();
+    let answered = exchange(fd, &rq, core::ptr::null(), &mut rp, &mut bytes, None);
+    give_plain_fd(fd, answered);
+    (answered && rp.result == 0 && rp.scalars_out == 1 && rp.struct_out_size == 0).then_some(rp.out[0])
+}
+
+pub fn surface_client_gone(client: u64) -> bool {
+    client != 0 && surface_query(gpulink::kSurfaceClientGone, &[client]) == Some(client)
+}
+
+pub fn released_surfaces(ids: &[u64]) -> u64 {
+    surface_query(gpulink::kSurfacePoll, ids).filter(|mask| mask >> ids.len() == 0).unwrap_or(0)
 }
 
 /// Surface `id` is gone from every process. False where the host still uses its pages, which
@@ -2736,13 +2792,13 @@ mod tests {
 
         // First WaitCompletions pops top idle fd and promotes it into g_wait_fd.
         let mut got_gen = 0;
-        let taken_wait = take_connection(true, &mut got_gen);
+        let taken_wait = take_connection(true, &mut got_gen, &mut 0);
         assert_eq!(taken_wait, wait_fd);
         assert_eq!(got_gen, gen);
 
         // Concurrent non-wait call gets pool_fd without touching g_wait_fd.
         let mut got_gen2 = 0;
-        let taken_pool = take_connection(false, &mut got_gen2);
+        let taken_pool = take_connection(false, &mut got_gen2, &mut 0);
         assert_eq!(taken_pool, pool_fd);
         assert_eq!(got_gen2, gen);
 
@@ -2758,7 +2814,7 @@ mod tests {
         }
 
         // Next WaitCompletions reuses wait_fd directly without touching g_idle.
-        let taken_wait2 = take_connection(true, &mut got_gen);
+        let taken_wait2 = take_connection(true, &mut got_gen, &mut 0);
         assert_eq!(taken_wait2, wait_fd);
         give_connection(taken_wait2, true, got_gen, true);
 
@@ -2777,4 +2833,10 @@ mod tests {
         close_fd(p1[1]);
         close_fd(p2[1]);
     }
+}
+
+/// IOGPUDeviceUserClient::supportsBackgroundAppRole, used before the
+/// first foreground notification to initialize RenderBox submission.
+pub(crate) fn permits_background(type_: u32, trap: u64) -> bool {
+    (type_ & 0xffff) == kIOGPUDeviceClient && trap == 13 && present()
 }

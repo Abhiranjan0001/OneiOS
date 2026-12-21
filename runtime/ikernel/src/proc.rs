@@ -654,6 +654,8 @@ fn mescal_client(path: &[u8], enabled: bool) -> bool {
         | b"/Applications/Stocks.app/Stocks"
         | b"/Applications/Weather.app/Weather"
         | b"/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget"
+        | b"/Applications/Weather.app/Extensions/WeatherWidget.appex/WeatherWidget"
+        | b"/Applications/Weather.app/Extensions/WeatherFace.appex/WeatherFace"
         | b"/Applications/Music.app/Music"
         | b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored"
         | b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd"
@@ -4371,6 +4373,9 @@ pub(crate) mod tests {
             b"/private/preboot/Cryptexes/OS/Applications/Stocks.app/Stocks",
             b"/System/Cryptexes/OS/Applications/Stocks.app/Stocks",
             b"/System/Cryptexes/OS/Applications/Weather.app/Weather",
+            b"/Applications/Weather.app/Extensions/WeatherFace.appex/WeatherFace",
+            b"/Applications/Weather.app/Extensions/WeatherWidget.appex/WeatherWidget",
+            b"/System/Cryptexes/OS/Applications/Weather.app/Extensions/WeatherFace.appex/WeatherFace",
             b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
         ] {
             assert!(mescal_client(target, true));
