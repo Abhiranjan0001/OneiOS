@@ -49,12 +49,20 @@ on:
         description: Name of the generated Metal artifact
         type: string
         default: NativeAdrenoMetal
+      metal_runtime:
+        description: Metal runtime (empty: the device default, metal2vulkan-rt on iPad17,3; nativemetal: UniXNU/NativeMetal V2)
+        type: string
+        default: ''
   workflow_dispatch:
     inputs:
       target:
         description: 'The guest to build for: "<product> <build>" (userland/metal/hooks/<product>-<build>.json)'
         required: true
         default: 'iPhone18,2 24B156'
+      metal_runtime:
+        description: Metal runtime (empty: the device default; nativemetal: UniXNU/NativeMetal V2)
+        required: false
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -534,6 +542,7 @@ jobs:
           # The kernel base (Droid-VM-UniXNU, the plug-in's build scripts), then the six the plug-in compiles.
           kernel/fetch.sh Droid-VM-UniXNU
           scripts/setup/get-references.sh NativeMetal NativeAdreno NativeMobileDisplay AdrenoPM4 metal2vulkan mesa-droidvm
+          if [ "${{ inputs.metal_runtime }}" = nativemetal ]; then scripts/setup/get-references.sh UniXNU-NativeMetal mesa-unixnu; fi
           scripts/setup/get-references.sh -l
       - name: Check the toolchain (the image's custom stubs are optional)
         timeout-minutes: 5
@@ -555,6 +564,7 @@ jobs:
           ONEIOS_METAL_TARGET: ${{ inputs.target }}
           JOBS: "6"
           CLIENT_ONLY: ${{ inputs.client_only && '--client-only' || '' }}
+          METAL_RUNTIME: ${{ inputs.metal_runtime && format('--metal-runtime={0}', inputs.metal_runtime) || '' }}
         run: |
           set -euo pipefail
           cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
@@ -563,7 +573,7 @@ jobs:
           # The RT worktree selects the pinned nightly via its rust-toolchain.toml.
           (cd out/m2v-rt/src && rustup component add rust-src)
           # shellcheck disable=SC2086 # CLIENT_ONLY is empty or one flag
-          "$tool" build guest metal --device "${ONEIOS_METAL_TARGET%% *}" --build "${ONEIOS_METAL_TARGET##* }" $CLIENT_ONLY --out out/userland 2>&1 | tee metal-build.log
+          "$tool" build guest metal --device "${ONEIOS_METAL_TARGET%% *}" --build "${ONEIOS_METAL_TARGET##* }" $CLIENT_ONLY $METAL_RUNTIME --out out/userland 2>&1 | tee metal-build.log
       - name: Build the capture plug-in for the same guest runtime
         if: startsWith(inputs.target, 'iPhone18,2 ')
         timeout-minutes: 10
@@ -573,6 +583,7 @@ jobs:
       - name: Verify the target-tagged bundle and GPU addon
         env:
           ONEIOS_METAL_TARGET: ${{ inputs.target }}
+          METAL_RUNTIME: ${{ inputs.metal_runtime }}
         run: |
           set -euo pipefail
           bundle=out/userland/NativeAdrenoMetal.bundle
@@ -584,11 +595,14 @@ jobs:
           camera=out/userland/camera/H9ISP.mediacapture
           outputs=("$addon" "$cdhashes" "$record" "$check" "$runtime")
           case "$ONEIOS_METAL_TARGET" in 'iPhone18,2 '*) outputs+=("$camera") ;; esac
-          for file in "$bundle/NativeAdrenoMetal" "$bundle/libvulkan_freedreno.dylib" "$bundle/oneios-target" "${outputs[@]}"; do
+          expect=rt; turnip=("$bundle/libvulkan_freedreno.dylib")
+          if [ "$METAL_RUNTIME" = nativemetal ]; then expect=nativemetal; turnip=(); fi
+          for file in "$bundle/NativeAdrenoMetal" ${turnip[@]+"${turnip[@]}"} "$bundle/oneios-target" "${outputs[@]}"; do
             [ -s "$file" ] || { echo "::error::Required Metal build output is missing or empty: $file"; exit 1; }
           done
           [ "$(cat "$bundle/oneios-target")" = "$ONEIOS_METAL_TARGET" ] || { echo "::error::Bundle target does not match $ONEIOS_METAL_TARGET"; exit 1; }
-          [ "$(cat "$runtime")" = rt ] || { echo "::error::Metal workflow produced runtime '$(cat "$runtime")'; expected rt"; exit 1; }
+          [ "$(cat "$runtime")" = "$expect" ] || { echo "::error::Metal workflow produced runtime '$(cat "$runtime")'; expected $expect"; exit 1; }
+          if [ "$expect" = nativemetal ] && [ -e "$bundle/libvulkan_freedreno.dylib" ]; then echo "::error::NativeMetal bundle links Turnip"; exit 1; fi
           grep -Fq "\"target\": \"$ONEIOS_METAL_TARGET\"" "$record" || { echo "::error::Build record target does not match $ONEIOS_METAL_TARGET"; exit 1; }
           grep -Fq '"arch": "arm64e"' "$record" || { echo "::error::Build record does not identify arm64e binaries"; exit 1; }
           grep -Fq 'ios macho-check passed' "$record" || { echo "::error::Build record does not confirm the Mach-O check"; exit 1; }

@@ -85,7 +85,17 @@ v2, the same header our host decodes (`runtime/ikernel-gpuhost/src/native_adreno
 
 So V2's bundle should drive our existing host as it is; inside iOS the GPU work goes through our host's own
 KGSL code (`native_adreno_kgsl.rs`), not through `backend-android-kgsl` (that one serves the Android-side harness).
-What is left: build the V2 bundle
-(`objc/NativeAdrenoMetalV2`, `cpp/air-to-nir`, `native-metal-v2-ffi`) for iPadOS 27 with xtool, check its
-QuartzCore and `CAWindowServerDisplay` hooks against the iPad's shared cache, and load it in place of
-`NativeAdrenoMetal.bundle` for one app (`native-adreno-apps`).
+The bundle build. Upstream OneiOS builds V2 in `oneios-tool build guest metal` (`build_nativemetal.rs`, patches in
+`userland/metal/nativemetal/patches/`, pins `UniXNU-NativeMetal` and `mesa-unixnu`), cherry-picked here from upstream
+1cf270fb. Its transport tries our bare-metal `0x4147` first and falls back to the hosted virtgpu `0x4149`, so under
+iKernel it talks to the host above. Upstream made V2 the default for every guest; here `--device iPad17,3` keeps
+`metal2vulkan-rt` until V2 is booted on the tablet. For the Tab S9:
+
+```sh
+oneios-tool build guest metal --device iPad17,3 --build 24C69 --metal-runtime nativemetal --out out/userland
+```
+
+CI builds the same on Linux with the xtool SDK: the `ipad-metal-24c69-nativemetal` job of `tab-s9-ipados`
+(`metal-plugin` with `metal_runtime: nativemetal`), artifact `NativeAdrenoMetal-24C69-nativemetal`. It is not in the
+runtime package. What is left: boot it on the tablet in place of `NativeAdrenoMetal.bundle` for one app
+(`native-adreno-apps`) and compare it with Reims.

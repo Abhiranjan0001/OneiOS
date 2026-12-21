@@ -7,7 +7,8 @@ standalone fetch, kernel, runtime, ikernel, guest, image, package, helper and ki
 Builds emit phase changes, completed units, measured units per second, and a phase ETA when available.
 The guest builder uses `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`) by default for `xnuhost` (zero `metal2vulkan`/Turnip
 linkage). `--metal-rt` (or `--metal-runtime rt`) selects the `metal2vulkan-rt` + Turnip fallback, and `--no-metal-rt`
-explicitly selects the legacy `624bab3` backend. Run `oneios-tool build guest nativemetal test` for the
+explicitly selects the legacy `624bab3` backend. `--device iPad17,3` keeps `metal2vulkan-rt` as its
+default until NativeMetal is tablet-booted; `--metal-runtime nativemetal` builds V2 for it. Run `oneios-tool build guest nativemetal test` for the
 `UniXNU/NativeMetal` Rust workspace and `xnuhost` `VirtGpuChannel` unit tests. Build commands skip test suites
 by default and still validate the artifacts they produce. `build image` and `image build` accept
 `--patch-fairplay DIR` and `--patch-sapd DIR` to include local materials in the new Data seed and overlay.

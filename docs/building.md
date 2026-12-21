@@ -34,6 +34,7 @@ $T build kernel --profile 24B156 --out cli
 $T build runtime out/stage-24B156
 $T build guest all --build 24B156
 $T build guest nativemetal test                      # UniXNU/NativeMetal Rust workspace + xnuhost VirtGpuChannel tests
+$T build guest metal --device iPad17,3 --build 24C69 --metal-runtime nativemetal   # V2 for the Tab S9 (its default: rt)
 $T build guest compat [--out DIR]                     # 4 signed compatibility dylibs, incl. the FairPlay companion (default: out/compat)
 $T build helpers core
 $T build ikernel                                   # native runtime binaries (rust + gpuhost)

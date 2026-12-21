@@ -126,9 +126,10 @@ struct GuestOutput {
     /// Directory for generated guest components.
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Metal runtime backend for xnuhost (default: UniXNU/NativeMetal).
-    #[arg(long, value_enum, default_value = "nativemetal", conflicts_with_all = ["metal_rt", "no_metal_rt"])]
-    metal_runtime: MetalRuntime,
+    /// Metal runtime backend (default: UniXNU/NativeMetal; iPad17,3 keeps metal2vulkan-rt until NativeMetal is
+    /// tablet-booted: pass `--metal-runtime nativemetal` to build it).
+    #[arg(long, value_enum, conflicts_with_all = ["metal_rt", "no_metal_rt"])]
+    metal_runtime: Option<MetalRuntime>,
     /// Explicitly select the metal2vulkan-rt + Turnip fallback instead of UniXNU/NativeMetal.
     #[arg(long, conflicts_with = "no_metal_rt")]
     metal_rt: bool,
@@ -143,8 +144,12 @@ impl GuestOutput {
             MetalRuntime::Legacy
         } else if self.metal_rt {
             MetalRuntime::Rt
+        } else if let Some(runtime) = self.metal_runtime {
+            runtime
+        } else if matches!(self.device, Device::IPad173) {
+            MetalRuntime::Rt
         } else {
-            self.metal_runtime
+            MetalRuntime::NativeMetal
         }
     }
 }
