@@ -184,6 +184,14 @@ and lstat agree on device and inode per
 Host tests verify a staged link, dangling link, target preservation, atomic
 create/replace flags and real getdents. Android linked, no installer boot.
 
+## Uncompressed package data
+
+[iDroid #4101](https://github.com/tiann/iDroid/commit/40aed298)
+returns ENOTSUP on path and descriptor attempts to set `com.apple.decmpfs`.
+AppleFSCompression can then keep the original data fork. There is no transparent
+decompressor in this guest filesystem. The host test checks that no attribute
+was written and the BOM bytes are unchanged. Android linked, no device run.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

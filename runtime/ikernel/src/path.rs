@@ -833,6 +833,28 @@ mod tests {
 
     /// iDroid #3515 to #3524: the checks XNU makes before it looks at a name or a buffer.
     #[test]
+    fn unsupported_compression_keeps_the_data_fork() {
+        use crate::gen::*;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let file = test_root().join("private/var/bom");
+        std::fs::write(&file, b"original BOM").unwrap();
+        let path = c"/private/var/bom".as_ptr() as u64;
+        let name = c"com.apple.decmpfs".as_ptr() as u64;
+        let fd = syscall(B_open, &[path, 2, 0]);
+        assert_eq!(fd.err, 0);
+        for (call, target) in [(B_setxattr, path), (B_fsetxattr, fd.v0)] {
+            assert_eq!(syscall(call, &[target, name, b"fpmc".as_ptr() as u64, 4, 0, 2]), Sys::fail(darwin::ENOTSUP_));
+        }
+        assert_eq!(syscall(B_getxattr, &[path, name, 0, 0, 0, 0]), Sys::fail(darwin::ENOATTR_));
+        assert_eq!(syscall(B_close, &[fd.v0]), Sys::ok(0));
+        assert_eq!(std::fs::read(file).unwrap(), b"original BOM");
+    }
+
+    #[test]
     fn update_links_keep_directory_ownership_and_target_attributes() {
         use crate::gen::*;
         if !crate::kevent::tests::isolated_kevent_test() {

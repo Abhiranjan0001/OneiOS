@@ -2420,6 +2420,11 @@ unsafe fn change_xattr(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
         return Sys::fail(e);
     }
     let set = matches!(n, B_setxattr | B_fsetxattr);
+    // AppleFSCompression truncates the data fork once this succeeds.
+    // There is no decmpfs read path here, so keep the original fork.
+    if set && name == c"com.apple.decmpfs" {
+        return Sys::fail(d::ENOTSUP_);
+    }
     let by_fd = matches!(n, B_fsetxattr | B_fremovexattr);
     let options = if set { a[5] } else { a[2] };
     let nofollow = options & 1 != 0;
