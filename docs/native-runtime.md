@@ -47,6 +47,13 @@ return `ESRCH`. This leaves live memory pressure, the return reserve and
 jetsam unchanged. On SM-S928B, 24C69 logged 88 conversion errors in the
 ten seconds starting at 07:51:00 UTC during app switching.
 
+On the native phone runtime, `MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES`
+updates the process's reclaim priority. Only guest root or a caller with
+`com.apple.private.memorystatus` can set it. A pressure sample still selects
+the same eligible processes and uses the same budget. Within each tier,
+lower bands go first, with the task role as a fallback until the first
+update. See [lock-screen reclaim under pressure](port-handoff/wallpaper-guest.md#lock-screen-reclaim-under-pressure).
+
 On 24B156, BackBoard asks IOSurfaceRoot for each surface's transaction
 list while preparing frames. Selector 58 now returns an empty list for
 valid local mappings because iKernel has no transaction producers. Invalid

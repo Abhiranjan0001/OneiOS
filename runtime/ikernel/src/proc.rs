@@ -251,6 +251,9 @@ struct Proc {
     container: [u8; 512],         // sandbox data container path, if containerized
     pending_container: [u8; 512], // issued to this pid, not inherited on fork or spawn
     task_role: i32,               // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
+    jetsam_band: i16,
+    jetsam_assigned: bool,
+    memorystatus_entitled: bool,
     // RUSAGE_CHILDREN: the guest children its wait calls collected (kept across exec, as XNU's p_cru; a new process
     // starts with none).
     children_ru: libc::rusage,
@@ -435,6 +438,9 @@ unsafe fn set_comm(p: *mut Proc, full_path: &CStr) {
 /// Publish path and UUID together before waking NOTE_EXEC observers. First
 /// images (including posix_spawn) have no previous image to replace.
 fn publish_image(path: &CStr, uuid: [u8; 16], replacing: bool) {
+    // Read once per image, outside the shared process lock. RunningBoard can
+    // update many bands when the lock-screen scene changes.
+    let entitled = trap::entitlement(path, c"com.apple.private.memorystatus", &mut [0; 16]);
     let t = table_ptr();
     // SAFETY: t is the live shared process table.
     unsafe {
@@ -444,6 +450,7 @@ fn publish_image(path: &CStr, uuid: [u8; 16], replacing: bool) {
             copy_cstr(&mut (*s).path, path.to_bytes());
             set_comm(s, path);
             (*s).uuid = uuid;
+            (*s).memorystatus_entitled = entitled;
             // XNU's exec_handle_sugid: every exec clears the taint. No image here is run set-ID, so none sets it again.
             (*s).cred.sugid = false;
             if !replacing {
@@ -1840,7 +1847,64 @@ struct Victim {
     pid: i32,
     host: i32,
     tier: c_int,
+    band: i16,
+    slot: usize,
     path: [u8; 256],
+}
+
+/// RunningBoard sends both ordinary and assertion-driven priority changes.
+/// Keep its latest band for the lifetime of this guest pid. It only orders
+/// eligible victims, never grants protection from host memory pressure.
+pub(crate) fn set_jetsam_priority(pid: i32, priority: i32) -> Sys {
+    // XNU kern_memorystatus.h: idle-head precedes idle, -1 is the default.
+    // The aging bands up to 20 are reserved and map to idle for normal callers.
+    let band = match priority {
+        -2 => -2,
+        -1 => 180,
+        0..=20 => 0,
+        21..=210 => priority as i16,
+        _ => return Sys::fail(d::EINVAL_),
+    };
+    let t = table_ptr();
+    // SAFETY: the process lock protects credentials, the executable's entitlement
+    // and the target slot. New children get fresh zeroed slots.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let caller = self_ptr();
+        if (*caller).cred.euid != 0 && !(*caller).memorystatus_entitled {
+            return Sys::fail(d::EPERM_);
+        }
+        let p = by_pid(t, pid);
+        if p.is_null() || (*p).exited {
+            return Sys::fail(d::ESRCH_);
+        }
+        if pid == 1 {
+            return Sys::fail(d::EPERM_);
+        }
+        (*p).jetsam_band = band;
+        (*p).jetsam_assigned = true;
+    }
+    Sys::ok(0)
+}
+
+fn reclaim_band(p: &Proc) -> i16 {
+    if p.jetsam_assigned {
+        return p.jetsam_band;
+    }
+    // Until the first priority update, use the task role already recorded
+    // by setpriority(PRIO_DARWIN_ROLE) or task_policy_set.
+    match p.task_role {
+        1 => 100,       // foreground
+        9 => 90,        // user-initiated
+        2 | 5 | 8 => 0, // background, throttled, Darwin background
+        _ => 30,
+    }
+}
+
+fn order_victims(victims: &mut [Victim]) {
+    // The pressure path must not allocate a sort buffer. Preserve the old
+    // table order on ties and keep WebKit and daemon eligibility unchanged.
+    victims.sort_unstable_by_key(|v| (v.tier, v.band, v.slot));
 }
 
 #[derive(Clone, Copy)]
@@ -1958,7 +2022,14 @@ fn shed_under_pressure() {
                 }
                 let gp = cbuf(&(*p).path).to_bytes();
                 let Some(tier) = pressure_tier(gp, severe, reserve_at_risk) else { continue };
-                let mut v = Victim { pid: (*p).pid, host: (*p).host_pid, tier, path: [0; 256] };
+                let mut v = Victim {
+                    pid: (*p).pid,
+                    host: (*p).host_pid,
+                    tier,
+                    band: reclaim_band(&*p),
+                    slot: k,
+                    path: [0; 256],
+                };
                 copy_cstr(&mut v.path, gp);
                 victims.push(v);
             }
@@ -1971,59 +2042,61 @@ fn shed_under_pressure() {
         let mut killed = 0;
         // SAFETY: serialized by g_shed_last_ns CAS (at most one caller per second).
         let shed = unsafe { &mut *g_shed.get() };
-        for tier in 0..=1 {
+        order_victims(&mut victims);
+        for v in victims.iter() {
             if killed >= budget {
                 break;
             }
-            for v in victims.iter() {
-                if killed >= budget {
+            let mut vh: u64 = 1469598103934665603;
+            for &b in cbuf(&v.path).to_bytes() {
+                vh ^= u64::from(b);
+                vh = vh.wrapping_mul(1099511628211);
+            }
+            if vh == 0 {
+                vh = 1;
+            }
+            let mut recent = false;
+            let mut free_slot: isize = -1;
+            for (j, entry) in shed.iter().enumerate() {
+                if entry.hash == vh && now - entry.at_ns < kCooldownNs {
+                    recent = true;
                     break;
                 }
-                if v.tier != tier {
-                    continue;
+                if free_slot < 0 && (entry.hash == 0 || now - entry.at_ns >= kCooldownNs) {
+                    free_slot = j as isize;
                 }
-                let mut vh: u64 = 1469598103934665603;
-                for &b in cbuf(&v.path).to_bytes() {
-                    vh ^= u64::from(b);
-                    vh = vh.wrapping_mul(1099511628211);
-                }
-                if vh == 0 {
-                    vh = 1;
-                }
-                let mut recent = false;
-                let mut free_slot: isize = -1;
-                for (j, entry) in shed.iter().enumerate() {
-                    if entry.hash == vh && now - entry.at_ns < kCooldownNs {
-                        recent = true;
-                        break;
-                    }
-                    if free_slot < 0 && (entry.hash == 0 || now - entry.at_ns >= kCooldownNs) {
-                        free_slot = j as isize;
-                    }
-                }
-                if recent {
-                    continue;
-                }
-                if send_kill(v.pid, Some(v.host), KillRequest::jetsam()).is_err() {
-                    continue;
-                }
-                killed += 1;
-                if free_slot >= 0 {
-                    shed[free_slot as usize].hash = vh;
-                    shed[free_slot as usize].at_ns = now;
-                }
-                // SAFETY: t is the live shared process table.
-                let lvl = unsafe { (*t).mem_level.load(Ordering::SeqCst) };
-                logf!(
-                    "ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
-                    v.pid,
-                    v.path.as_ptr(),
-                    v.host,
-                    lvl,
-                    avail_kb,
-                    total_kb
-                );
             }
+            if recent {
+                continue;
+            }
+            // A lock-screen transition can promote the task between the
+            // snapshot and signal delivery, or an extension can exec an app.
+            // Recheck under the same lock as delivery and try the next entry.
+            if send_kill_if(v.pid, Some(v.host), KillRequest::jetsam(), |p| {
+                reclaim_band(p) <= v.band
+                    && pressure_tier(cbuf(&p.path).to_bytes(), severe, reserve_at_risk) == Some(v.tier)
+            })
+            .is_err()
+            {
+                continue;
+            }
+            killed += 1;
+            if free_slot >= 0 {
+                shed[free_slot as usize].hash = vh;
+                shed[free_slot as usize].at_ns = now;
+            }
+            // SAFETY: t is the live shared process table.
+            let lvl = unsafe { (*t).mem_level.load(Ordering::SeqCst) };
+            logf!(
+                "ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB) band %d",
+                v.pid,
+                v.path.as_ptr(),
+                v.host,
+                lvl,
+                avail_kb,
+                total_kb,
+                i32::from(v.band)
+            );
         }
     });
 }
@@ -2787,6 +2860,7 @@ pub fn fork() -> Sys {
         copy_cstr(&mut (*p).path, cbuf(&(*s).path).to_bytes());
         (*p).comm = (*s).comm;
         (*p).uuid = (*s).uuid;
+        (*p).memorystatus_entitled = (*s).memorystatus_entitled;
         reset_watch_slot(t, ps);
         (*s).forks = (*s).forks.wrapping_add(1);
         (pid, slot, ps, Wakes::of(s, null()))
@@ -3801,7 +3875,16 @@ pub fn child_exit_reason(pid: i32) -> Result<KillRequest, c_int> {
 
 /// Serialize delivery and attribution against poll_children. Group and pressure
 /// snapshots need revalidation, and must not block once per victim.
-fn send_kill(pid: i32, snapshot: Option<libc::pid_t>, mut request: KillRequest) -> Result<(), c_int> {
+fn send_kill(pid: i32, snapshot: Option<libc::pid_t>, request: KillRequest) -> Result<(), c_int> {
+    send_kill_if(pid, snapshot, request, |_| true)
+}
+
+fn send_kill_if(
+    pid: i32,
+    snapshot: Option<libc::pid_t>,
+    mut request: KillRequest,
+    eligible: impl FnOnce(&Proc) -> bool,
+) -> Result<(), c_int> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     let t = table_ptr();
@@ -3812,6 +3895,9 @@ fn send_kill(pid: i32, snapshot: Option<libc::pid_t>, mut request: KillRequest) 
         let p = by_pid(t, pid);
         if p.is_null() || (*p).exited || (*p).host_pid <= 0 || snapshot.is_some_and(|h| h != (*p).host_pid) {
             return Err(d::ESRCH_);
+        }
+        if !eligible(&*p) {
+            return Err(d::EAGAIN_);
         }
         let host = (*p).host_pid;
         if request.sender == 0 {
@@ -4214,6 +4300,62 @@ pub(crate) mod tests {
         for sig in [32u64, 33, 64, u64::from(u32::MAX), u64::MAX] {
             assert_eq!(kill(&mut ctx, &[0x7fff_fff0, sig, 0]), Sys::fail(d::EINVAL_), "signal {sig}");
             assert_eq!(kill(&mut ctx, &[(-1i32) as u64, sig, 0]), Sys::fail(d::EINVAL_), "signal {sig}");
+        }
+    }
+
+    #[test]
+    fn jetsam_orders_idle_work_before_visible_scenes_within_each_tier() {
+        // The S23 reports showed batches of eight in slot order, including
+        // a live lock-screen poster. An active extension remains eligible
+        // if there is nothing cheaper to shed. WebKit stays in the last tier.
+        let victim = |slot, tier, band| Victim { pid: slot as i32, host: 1, tier, band, slot, path: [0; 256] };
+        let mut victims = vec![victim(0, 0, 100), victim(1, 1, 0), victim(2, 0, 80)];
+        victims.extend((3..11).rev().map(|slot| victim(slot, 0, 0)));
+        order_victims(&mut victims);
+        assert_eq!(victims.iter().map(|v| v.slot).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8, 9, 10, 2, 0, 1]);
+    }
+
+    #[test]
+    fn jetsam_priority_uses_guest_updates_and_validates_the_target_and_caller() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(27);
+        let page = vm::test_guest_page();
+        let request = |pid, flags, addr, size| {
+            let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+            crate::bsd::bsd(&mut ctx, crate::gen::B_memorystatus_control, &[2, pid, flags, addr, size])
+        };
+        // SAFETY: the test owns the guest page and its single process slot.
+        unsafe {
+            let p = self_ptr();
+            (*p).task_role = 1;
+            assert_eq!(reclaim_band(&*p), 100);
+            let addr = page + 1; // guest buffer need not be aligned
+            for (priority, flags, band) in [(0i32, 1, 0), (90, 1, 90), (20, 0, 0), (-1, 0, 180), (-2, 0, -2)] {
+                (addr as *mut i32).write_unaligned(priority);
+                assert_eq!(request(27, flags, addr, 16), Sys::ok(0));
+                assert_eq!(reclaim_band(&*p), band);
+            }
+            assert_eq!(request(0, 0, addr, 16), Sys::fail(d::EINVAL_));
+            assert_eq!(request(27, 2, addr, 16), Sys::fail(d::EINVAL_));
+            assert_eq!(request(27, 0, addr, 8), Sys::fail(d::EINVAL_));
+            assert_eq!(request(27, 0, 0, 16), Sys::fail(d::EINVAL_));
+            assert_eq!(request(27, 0, u64::MAX, 16), Sys::fail(d::EFAULT_));
+            assert_eq!(request(28, 0, addr, 16), Sys::fail(d::ESRCH_));
+            for priority in [-3, 211] {
+                (addr as *mut i32).write_unaligned(priority);
+                assert_eq!(request(27, 0, addr, 16), Sys::fail(d::EINVAL_));
+            }
+            (addr as *mut i32).write_unaligned(30);
+            (*p).cred.euid = 501;
+            assert_eq!(request(27, 0, addr, 16), Sys::fail(d::EPERM_));
+            assert_eq!(reclaim_band(&*p), -2);
+            (*p).memorystatus_entitled = true;
+            assert_eq!(request(27, 0, addr, 16), Sys::ok(0));
+            assert_eq!(reclaim_band(&*p), 30);
+            (*p).exited = true;
+            assert_eq!(request(27, 0, addr, 16), Sys::fail(d::ESRCH_));
+            libc::munmap(page as *mut c_void, vm::kPage as usize);
         }
     }
 
@@ -4713,6 +4855,12 @@ pub(crate) mod tests {
             }
             assert_eq!(child_exit_reason(133), Err(d::ENOENT_));
             assert_eq!(send_kill(133, Some(host + 1), KillRequest::jetsam()), Err(d::ESRCH_));
+            assert_eq!(set_jetsam_priority(133, 100), Sys::ok(0));
+            assert_eq!(
+                send_kill_if(133, Some(host), KillRequest::jetsam(), |p| reclaim_band(p) <= 30),
+                Err(d::EAGAIN_)
+            );
+            assert!(child.try_wait().unwrap().is_none());
             match idx {
                 0 => assert_eq!(
                     crate::bsd::bsd(&mut ctx, crate::gen::B_terminate_with_payload, &[133, 15, code, 0, 0, 0, 0x201]),
