@@ -498,6 +498,28 @@
       ],
       "takeover": false,
       "tested": false
+    },
+    {
+      "devices": [
+        "r13s"
+      ],
+      "images": [
+        "24B156"
+      ],
+      "label": "Galaxy S25 FE (SM-S731B, Exynos 2400)",
+      "models": [
+        "SM-S731B"
+      ],
+      "name": "galaxy-s25-fe",
+      "note": "Experimental hosted-only Galaxy S25 FE (SM-S731B / r13s, Exynos 2400 / s5e9945): iOS 27.2.1 (24B156), 2D display (720x1560 @2x, 60 Hz; 1080x2340@120 fallback). Boot, touch, hardware bridges, and in-place return to One UI are not yet verified on mainline; takeover and 3D acceleration are not supported. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "erd9945"
+      ],
+      "socs": [
+        "s5e9945"
+      ],
+      "takeover": false,
+      "tested": false
     }
   ],
   "images": [

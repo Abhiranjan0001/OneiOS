@@ -96,6 +96,7 @@ fn device_tested(name: &str) -> bool {
 fn device_images(name: &str) -> &'static [&'static str] {
     match name {
         "galaxy-a56" | "galaxy-a55" | "galaxy-a35" => &["20F66"],
+        "galaxy-s25-fe" => &["24B156"],
         _ => &["24C69", "24B156", "24A446"],
     }
 }
@@ -113,6 +114,7 @@ fn device_note(name: &str) -> Option<&'static str> {
         "galaxy-s26" | "galaxy-s26-exynos" => Some("On the Galaxy S26 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s26 / galaxy-s26-exynos host row (1080x2340@120 fallback); another fork reports a session and a return in place on the SC-51G, but this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S26 here. A return that fails restarts the phone into One UI."),
         "galaxy-a35" => Some("Experimental hosted-only Galaxy A35 5G (SM-A356B, Exynos 1380): iOS 16.5 (20F66), 2D display. A contributor reached the lock screen; touch and return to One UI still need verification."),
         "galaxy-a56" => Some("On the Galaxy A56 this app makes and starts iOS 16.5 (20F66), not iOS 27. iOS 16.5 reached the lock screen there only in another fork (Musicalista/OneiOS-A56), and touch did not work there; this app's A56 path has not run on an A56 yet. A return that fails restarts the phone into One UI."),
+        "galaxy-s25-fe" => Some("Experimental hosted-only Galaxy S25 FE (SM-S731B / r13s, Exynos 2400 / s5e9945): iOS 27.2.1 (24B156), 2D display (720x1560 @2x, 60 Hz; 1080x2340@120 fallback). Boot, touch, hardware bridges, and in-place return to One UI are not yet verified on mainline; takeover and 3D acceleration are not supported. A return that fails restarts the phone into One UI."),
         _ => None,
     }
 }
@@ -168,6 +170,24 @@ mod tests {
     fn a55_only_offers_ios_16() {
         assert_eq!(device_images("galaxy-a55"), &["20F66"]);
         assert_eq!(device_images("galaxy-a35"), &["20F66"]);
+    }
+
+    #[test]
+    fn s25_fe_offers_only_24b156_and_stays_experimental() {
+        assert_eq!(device_images("galaxy-s25-fe"), &["24B156"]);
+        assert!(!device_tested("galaxy-s25-fe"));
+        let v = manifest_json();
+        let devices = v["devices"].as_array().expect("devices array");
+        let fe = devices.iter().find(|d| d["name"] == "galaxy-s25-fe").expect("galaxy-s25-fe row in manifest");
+        assert_eq!(fe["models"], json!(["SM-S731B"]));
+        assert_eq!(fe["devices"], json!(["r13s"]));
+        assert_eq!(fe["socs"], json!(["s5e9945"]));
+        assert_eq!(fe["platforms"], json!(["erd9945"]));
+        assert_eq!(fe["takeover"], false);
+        assert_eq!(fe["tested"], false);
+        assert_eq!(fe["images"], json!(["24B156"]));
+        let note = fe["note"].as_str().expect("galaxy-s25-fe warning note");
+        assert!(note.contains("Galaxy S25 FE") && note.contains("24B156") && note.contains("hosted-only"));
     }
 
     #[test]

@@ -87,7 +87,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
-static TABLE: [HostDevice; 21] = [
+static TABLE: [HostDevice; 22] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -845,6 +845,32 @@ static TABLE: [HostDevice; 21] = [
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
+    // Galaxy S25 FE (SM-S731B, r13s, Exynos 2400 / s5e9945, erd9945; issue #432, docs/port-handoff/s25-fe.md,
+    // profiles/host-galaxy-s25-fe-s5e9945.toml). [F] SM-S731B, r13s, s5e9945, board platform erd9945, kernel
+    // 6.1.162-android14-11, DRM card1-DSI-1 1080x2340@120hs/60hs/60phs, Samsung Xclipse 940 (Vulkan 1.3.304 ANGLE).
+    // Strictly matched on SM-S731B + r13s + s5e9945 together so other Exynos 2400 phones (S24/S24+/S24 FE/Flip7 FE)
+    // and the documented A56 model spoof (SM-S731B on a56x/s5e8855) never pick this row. Experimental hosted-only 2D
+    // defaults (720x1560 @2x, 60 Hz; 1080x2340@120 fallback); takeover stays false and unverified bridge defaults are
+    // left untouched until the first phone boot on SM-S731B.
+    HostDevice {
+        name: "galaxy-s25-fe",
+        label: "Galaxy S25 FE (SM-S731B, Exynos 2400)",
+        models: &["SM-S731B"],
+        devices: &["r13s"],
+        socs: &["s5e9945"],
+        platforms: &["erd9945"],
+        config: &[
+            "gpu=2d",
+            "session-mode=hosted",
+            "panel-fallback=1080x2340@120",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+        ],
+        env: NONE,
+        takeover: false,
+    },
 ];
 
 /// The table, in match order (the home device first).
@@ -999,7 +1025,17 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
-    let candidates = || TABLE.iter().filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35"));
+    // S25 FE defaults require the exact SM-S731B + r13s + s5e9945 tuple so other Exynos 2400 phones
+    // (S24/S24+/S24 FE/Flip7 FE) and the documented A56 model spoof (SM-S731B on a56x/s5e8855) never match it.
+    if let Some(e) = TABLE.iter().find(|e| {
+        e.name == "galaxy-s25-fe"
+            && any_case(e.models, &f.model)
+            && any_case(e.devices, &f.device)
+            && any_case(e.socs, &f.soc_model)
+    }) {
+        return Some((e, format!("ro.product.model={}", f.model)));
+    }
+    let candidates = || TABLE.iter().filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35" | "galaxy-s25-fe"));
     if !f.model.is_empty() {
         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
         let hw_agrees = |e: &&HostDevice| {
@@ -1188,4 +1224,93 @@ pub fn host_tool(hw: &mut HwSettings) -> Result<(Option<&'static HostDevice>, St
         if !env.is_empty() && !hwtext.is_empty() { ", " } else { "" },
     );
     Ok((Some(e), line))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(model: &str, device: &str, platform: &str, soc: &str) -> HostFacts {
+        HostFacts {
+            model: model.to_owned(),
+            device: device.to_owned(),
+            platform: platform.to_owned(),
+            soc_model: soc.to_owned(),
+            props: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn s25_fe_matches_exact_tuple_only() {
+        let good = facts("SM-S731B", "r13s", "erd9945", "s5e9945");
+        let (row, why) = host_match(&good).expect("exact S25 FE tuple must match");
+        assert_eq!(row.name, "galaxy-s25-fe");
+        assert_eq!(why, "ro.product.model=SM-S731B");
+        assert!(!row.takeover);
+        assert!(row.env.is_empty());
+        assert_eq!(
+            row.config,
+            &[
+                "gpu=2d",
+                "session-mode=hosted",
+                "panel-fallback=1080x2340@120",
+                "width=720",
+                "height=1560",
+                "scale=2",
+                "hz=60",
+            ]
+        );
+        // Case-insensitive exact tuple match still works (same rule as A35).
+        let lower = facts("sm-s731b", "R13S", "ERD9945", "S5E9945");
+        assert_eq!(host_match(&lower).map(|(r, _)| r.name), Some("galaxy-s25-fe"));
+    }
+
+    #[test]
+    fn s25_fe_rejects_missing_conflicting_and_other_exynos_identities() {
+        for (model, device, platform, soc) in [
+            // Other model suffixes or extra text
+            ("SM-S731U", "r13s", "erd9945", "s5e9945"),
+            ("SM-S731E", "r13s", "erd9945", "s5e9945"),
+            ("SM-S731B-test", "r13s", "erd9945", "s5e9945"),
+            // Missing any part of the required tuple
+            ("SM-S731B", "", "erd9945", "s5e9945"),
+            ("SM-S731B", "r13s", "erd9945", ""),
+            ("", "r13s", "erd9945", "s5e9945"),
+            ("SM-S731B", "", "", ""),
+            ("", "r13s", "", ""),
+            ("", "", "erd9945", ""),
+            ("", "", "", "s5e9945"),
+            // Other Exynos 2400 Galaxy phones
+            ("SM-S921B", "e1s", "erd9945", "s5e9945"),
+            ("SM-S926B", "e2s", "erd9945", "s5e9945"),
+            ("SM-S721B", "r12s", "erd9945", "s5e9945"),
+        ] {
+            assert!(
+                host_match(&facts(model, device, platform, soc)).is_none(),
+                "unexpected match for {model}/{device}/{platform}/{soc}"
+            );
+        }
+        // SoC/machine/DT fallbacks alone must never pick galaxy-s25-fe.
+        let dt_only = HostFacts { compatible: "samsung,s5e9945,samsung,erd9945".to_owned(), ..Default::default() };
+        assert!(host_match(&dt_only).is_none());
+        let machine_only = HostFacts { machine: "s5e9945".to_owned(), ..Default::default() };
+        assert!(host_match(&machine_only).is_none());
+        // Flip7 FE (b7r on s5e9945) must never match galaxy-s25-fe.
+        let flip7_fe = host_match(&facts("SM-F761B", "b7r", "erd9945", "s5e9945")).map(|(r, _)| r.name);
+        assert_ne!(flip7_fe, Some("galaxy-s25-fe"));
+    }
+
+    #[test]
+    fn s25_fe_rejects_a56_model_spoof() {
+        // Documented OneOS finding: an A56 identifying itself as SM-S731B must never select galaxy-s25-fe.
+        let spoof = facts("SM-S731B", "a56x", "s5e8855", "s5e8855");
+        let (row, why) = host_match(&spoof).expect("spoofed A56 falls through to A56 by codename");
+        assert_eq!(row.name, "galaxy-a56");
+        assert_eq!(why, "ro.product.device=a56x");
+
+        // Conflicting SoC with r13s codename must also not select galaxy-s25-fe.
+        let mixed = host_match(&facts("SM-S731B", "r13s", "s5e8855", "s5e8855")).map(|(r, _)| r.name);
+        assert_ne!(mixed, Some("galaxy-s25-fe"));
+    }
 }
