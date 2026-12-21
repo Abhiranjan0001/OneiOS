@@ -2778,3 +2778,9 @@ mod tests {
         close_fd(p2[1]);
     }
 }
+
+/// IOGPUDeviceUserClient::supportsBackgroundAppRole, used before the
+/// first foreground notification to initialize RenderBox submission.
+pub(crate) fn permits_background(type_: u32, trap: u64) -> bool {
+    (type_ & 0xffff) == kIOGPUDeviceClient && trap == 13 && present()
+}

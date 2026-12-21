@@ -237,6 +237,7 @@ pub fn init_input() {
 pub fn init() {
     // SAFETY: start-up, one thread.
     unsafe {
+        *GPU_BUSY.get() = shm::make::<GpuBusy>(1);
         *g_latest_motion.get() = shm::make::<LatestMotion>(1);
         *g_latest_compass.get() = shm::make::<LatestCompassMotion>(1);
     }
@@ -1191,6 +1192,7 @@ fn add_virtual_services() {
         (b"IOMatchCategory", vstr(svc)),
         (b"MetalPluginName", vstr(b"reims-graphics")),
         (b"MetalPluginClassName", vstr(b"RgfxMetalDevice")),
+        (b"model", vstr(b"GPU")),
     ]);
     publish(n, gpu_parent);
 }
@@ -2637,7 +2639,17 @@ fn read_battery(props: &mut Value) {
 }
 
 fn node_properties<'a>(node: c_int, snapshot: &'a mut Value) -> &'a Value {
+    properties_for(node, snapshot, true)
+}
+fn properties_for<'a>(node: c_int, snapshot: &'a mut Value, sample: bool) -> &'a Value {
     let props = &g_nodes()[node as usize].props;
+    if g_nodes()[node as usize].cls == b"RgfxAccelerator" {
+        *snapshot = props.clone();
+        let mut stats = Value::default();
+        set_prop(&mut stats, b"Device Utilization %", make_num(gpu_utilization(sample), 64));
+        set_prop(snapshot, b"PerformanceStatistics", stats);
+        return snapshot;
+    }
     if g_nodes()[node as usize].cls == b"AppleUSBDeviceMux" {
         *snapshot = props.clone();
         set_prop(snapshot, b"IsActive", vflag(crate::usb_mux::active()));
@@ -2879,7 +2891,7 @@ fn matches(i: c_int, m: &Value) -> bool {
         }
     }
     let mut snapshot = Value::default();
-    let props = node_properties(i, &mut snapshot);
+    let props = properties_for(i, &mut snapshot, false);
     if let Some(v) = m.get(b"IOPropertyMatch") {
         if v.t == T::kDict && !prop_match(props, v) {
             return false;
@@ -6622,6 +6634,9 @@ pub fn user_client_trap(a: &[u64]) -> u64 {
         return kIOReturnBadArgument as u32 as u64;
     };
     let cls = &g_nodes()[c.node as usize].cls;
+    if cls == b"RgfxAccelerator" && gpu::permits_background(c.type_, a[1]) {
+        return 0;
+    }
     if cls == b"IOSurfaceRoot" {
         return iosurface::trap(a[1] as u32, &a[2..]);
     }
@@ -6942,7 +6957,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             let nm = rd.cstr();
             let cap = rd.u32();
             let mut snapshot = Value::default();
-            let Some(v) = node_properties(node, &mut snapshot).get(&nm) else {
+            let Some(v) = properties_for(node, &mut snapshot, nm == b"PerformanceStatistics").get(&nm) else {
                 out.ret = kIOReturnNoResources;
                 return true;
             };
@@ -6977,7 +6992,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             }
             let lookup_on = |c: c_int| -> Option<Value> {
                 let mut snapshot = Value::default();
-                let props = node_properties(c, &mut snapshot);
+                let props = properties_for(c, &mut snapshot, nm == b"PerformanceStatistics");
                 if nm == b"IORegistryEntryPropertyKeys" {
                     let keys = props
                         .dict
@@ -7071,7 +7086,13 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             if !need_node(out) {
                 return true;
             }
-            let mut all = g_nodes()[node as usize].props.clone();
+            let mut all = if g_nodes()[node as usize].cls == b"RgfxAccelerator" {
+                let mut snapshot = Value::default();
+                node_properties(node, &mut snapshot);
+                snapshot
+            } else {
+                g_nodes()[node as usize].props.clone()
+            };
             if node == reg().g_battery {
                 read_battery(&mut all);
             } else if node == reg().g_backlight {
@@ -10244,6 +10265,9 @@ mod tests {
         // SAFETY: serialized under REGISTRY_TEST_LOCK and shm::TEST_LOCK.
         let old_iters = unsafe { g_iters.get().replace(ObjectList::new()) };
         let (saved_present, saved_ids) = gpu::set_present_and_pci_ids_for_test(true, Some((0x5143, 0x44050a31)));
+        assert!(gpu::permits_background(1, 13));
+        assert!(!gpu::permits_background(5, 13));
+        assert!(!gpu::permits_background(1, 12));
 
         let mut root = Node {
             name: b"Root".to_vec(),
@@ -10388,4 +10412,43 @@ mod tests {
         *building_registry() = saved_reg;
         REGISTRY_READY.store(saved_loaded, Ordering::Release);
     }
+}
+
+// gpubusy is a read-and-reset sample. Share it across the guest processes.
+#[repr(C)]
+struct GpuBusy {
+    lock: shm::Lock,
+    at: AtomicU64,
+    percent: AtomicU64,
+}
+static GPU_BUSY: Global<*mut GpuBusy> = Global::new(core::ptr::null_mut());
+fn busy_percent(s: &str) -> Option<u64> {
+    let mut values = s.split_ascii_whitespace();
+    let busy = values.next()?.parse::<u64>().ok()? as u128;
+    let total = values.next()?.parse::<u64>().ok()? as u128;
+    (total > 0).then(|| ((100 * busy + total / 2) / total).min(100) as u64)
+}
+fn gpu_utilization(sample: bool) -> u64 {
+    // SAFETY: created once in the shared arena before forking.
+    let Some(cache) = (unsafe { (*GPU_BUSY.get()).as_ref() }) else { return 0 };
+    if sample {
+        let _hold = shm::Hold::new(&cache.lock);
+        let now = now_ns();
+        let at = cache.at.load(Ordering::Relaxed);
+        if at == 0 || now.saturating_sub(at) >= 200_000_000 {
+            if let Some(pct) =
+                std::fs::read_to_string("/sys/class/kgsl/kgsl-3d0/gpubusy").ok().and_then(|s| busy_percent(&s))
+            {
+                cache.percent.store(pct, Ordering::Relaxed);
+            }
+            cache.at.store(now, Ordering::Relaxed);
+        }
+    }
+    cache.percent.load(Ordering::Relaxed)
+}
+#[test]
+fn kgsl_samples_round_and_reject_empty_intervals() {
+    assert_eq!(busy_percent("2 3\n"), Some(67));
+    assert_eq!(busy_percent("4 3"), Some(100));
+    assert_eq!(busy_percent("1 0"), None);
 }

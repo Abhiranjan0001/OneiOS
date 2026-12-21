@@ -3554,3 +3554,10 @@ The compositor and SpringBoard are excluded from this measurement. The worker ro
 and keeps one schedstat descriptor open. Placement intersects CPU policies with the union of task masks.
 Host-tested only. Compare frame hint session sizes, frame intervals, Maps delivery times and thermal
 lines during identical pans. The report alone does not establish a frame rate improvement.
+
+### GPU role and utilization
+
+iKernel answers the IOGPU device client's background-role query (trap 13).
+RgfxAccelerator exposes the KGSL busy percentage in PerformanceStatistics
+for both single and aggregate property reads. The shared sample is cached
+for 200 ms so two readers do not separately reset the hardware interval.
