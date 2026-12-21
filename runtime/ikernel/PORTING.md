@@ -285,6 +285,18 @@ reuse the resulting stat where available. Host tests cover replacement by a
 guest-absolute symlink, current directory checks and the fork and dup gates.
 Android linked. The option stays off by default.
 
+## Guest platform categories
+
+[iDroid #3961](https://github.com/tiann/iDroid/commit/b52b9ca3) distinguishes
+migrated system apps from third-party apps in both iOS bundle directory
+spellings. A teamless app there must have a `com.apple.` signing identifier
+to receive the guest platform bit. Status and validation category share this
+decision and preserve entitlement flags. Non-platform ad hoc and IDROIDAPPS
+builds report development. Category 4 is the fallback for other non-platform
+binaries. These are guest ABI classifications, with no CMS verification or
+effect on host permissions. Linux tests cover the path boundaries, identifiers,
+teams and flags. Android linked. Not booted.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

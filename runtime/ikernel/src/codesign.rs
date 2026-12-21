@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! kernel/codesign.cpp (G7). Code signatures of guest executables: the identifier, team ID and entitlements from the
-//! Mach-O's embedded signature (LC_CODE_SIGNATURE superblob), for csops. Nothing is verified; the firmware's binaries
-//! are all platform binaries.
+//! Mach-O's embedded signature (LC_CODE_SIGNATURE superblob), for csops. These are guest compatibility
+//! categories. The loader does not verify CMS or use them to authorize host operations.
 
 use core::ffi::{c_int, CStr};
 
@@ -102,6 +102,7 @@ struct Sig {
     path: [u8; 512],
     ident: [u8; 256],
     team: [u8; 64],
+    cd_flags: u32,
     slice_offset: u64,
     cdhash: [u8; 20],
     has_cdhash: bool,
@@ -117,6 +118,7 @@ impl Sig {
             path: [0; 512],
             ident: [0; 256],
             team: [0; 64],
+            cd_flags: 0,
             slice_offset: 0,
             cdhash: [0; 20],
             has_cdhash: false,
@@ -226,20 +228,19 @@ fn load(guest_path: &CStr, s: &mut Sig) -> bool {
                                 continue;
                             }
                             let b = &blob[boff..boff + blen];
-                            // Header fields past blen are read from the rest of the superblob, as the C++ does.
-                            let bx = &blob[boff..];
                             if magic == 0xfade0c02 && (typ == 0 || (0x1000..0x1005).contains(&typ)) {
                                 let htype = if blen > 37 { b[37] } else { 0 };
                                 if typ == 0 {
-                                    let version = be32_at(bx, 8);
-                                    let ioff = be32_at(bx, 20) as usize;
+                                    let version = be32_at(b, 8);
+                                    s.cd_flags = be32_at(b, 12);
+                                    let ioff = be32_at(b, 20) as usize;
                                     if ioff < blen {
-                                        copy_cstr(&mut s.ident, cstr_at(bx, ioff));
+                                        copy_cstr(&mut s.ident, cstr_at(b, ioff));
                                     }
                                     if version >= 0x20200 {
-                                        let toff = be32_at(bx, 48) as usize;
+                                        let toff = be32_at(b, 48) as usize;
                                         if toff != 0 && toff < blen {
-                                            copy_cstr(&mut s.team, cstr_at(bx, toff));
+                                            copy_cstr(&mut s.team, cstr_at(b, toff));
                                         }
                                     }
                                     ok = true;
@@ -361,6 +362,38 @@ pub fn entitlement(guest_path: &CStr, key: &CStr, out: &mut [u8]) -> bool {
     true
 }
 
+const CS_PLATFORM_BINARY: u32 = 0x0400_0000;
+const CS_BASE: u32 = 0x1 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x2000000 | 0x20000000;
+
+fn system_binary(path: &[u8]) -> bool {
+    let under = |dir: &[u8]| path.strip_prefix(dir).is_some_and(|tail| tail.is_empty() || tail.starts_with(b"/"));
+    (under(b"/System") && !under(b"/System/Volumes/Data"))
+        || (under(b"/usr") && !under(b"/usr/local"))
+        || under(b"/bin")
+        || under(b"/sbin")
+}
+
+fn non_system_category(path: &[u8], sig: &Sig) -> u32 {
+    let container = path.starts_with(b"/private/var/containers/Bundle/Application/")
+        || path.starts_with(b"/var/containers/Bundle/Application/");
+    let team = cbuf(&sig.team);
+    if team == c"" && (!container || cbuf(&sig.ident).to_bytes().starts_with(b"com.apple.")) {
+        1 // Includes migrated Apple apps with no team.
+    } else if team == c"IDROIDAPPS" || sig.cd_flags & 2 != 0 {
+        3 // Development / ad hoc.
+    } else {
+        4 // Non-platform fallback where the store is unknown.
+    }
+}
+
+fn validation_category(path: &CStr) -> u32 {
+    if system_binary(path.to_bytes()) {
+        return 1;
+    }
+    let _lock = Hold::new(&g_sig_mu);
+    non_system_category(path.to_bytes(), sig_of(path))
+}
+
 /// csops(pid, ops, useraddr, usersize) / csops_audittoken(..., token) (declared in bsd.cpp).
 pub fn csops(_c: &mut Ctx, a: &[u64]) -> Sys {
     let pid = a[0] as i32;
@@ -378,11 +411,9 @@ pub fn csops(_c: &mut Ctx, a: &[u64]) -> Sys {
     };
     match ops {
         0 => {
-            // STATUS: as a hardened, validated platform binary: CS_VALID, HARD, KILL,
-            // RESTRICT, ENFORCEMENT, REQUIRE_LV, ENTITLEMENTS_VALIDATED, DYLD_PLATFORM,
-            // PLATFORM_BINARY, SIGNED (daemons trust entitlements only when validated)
-            let flags: u32 =
-                0x1 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x2000000 | 0x4000000 | 0x20000000;
+            // Keep the validated entitlement flags. Foundation distinguishes
+            // third-party archives by CS_PLATFORM_BINARY, even without a team.
+            let flags = CS_BASE | if validation_category(gpath) == 1 { CS_PLATFORM_BINARY } else { 0 };
             if usize_ >= 4 {
                 put(&flags.to_ne_bytes(), 0);
             }
@@ -461,8 +492,7 @@ pub fn csops(_c: &mut Ctx, a: &[u64]) -> Sys {
             Sys::ok(0)
         }
         17 => {
-            // VALIDATION_CATEGORY: platform
-            let cat: u32 = 1;
+            let cat = validation_category(gpath);
             if usize_ >= 4 {
                 put(&cat.to_ne_bytes(), 0);
             }
@@ -479,6 +509,38 @@ pub fn csops(_c: &mut Ctx, a: &[u64]) -> Sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_and_store_categories_distinguish_teamless_apps_from_migrated_firmware() {
+        let mut sig = Sig::new();
+        for path in [
+            b"/var/containers/Bundle/Application/X/Foo.app/Foo".as_slice(),
+            b"/private/var/containers/Bundle/Application/Y/Bar.app/Bar",
+        ] {
+            copy_cstr(&mut sig.team, b"");
+            copy_cstr(&mut sig.ident, b"com.applelike.Third");
+            sig.cd_flags = 0;
+            assert_eq!(non_system_category(path, &sig), 4);
+            sig.cd_flags = 2;
+            assert_eq!(non_system_category(path, &sig), 3);
+            copy_cstr(&mut sig.ident, b"com.apple.weather");
+            assert_eq!(non_system_category(path, &sig), 1);
+            copy_cstr(&mut sig.team, b"THIRDPARTY");
+            sig.cd_flags = 0;
+            assert_eq!(non_system_category(path, &sig), 4);
+            copy_cstr(&mut sig.team, b"IDROIDAPPS");
+            assert_eq!(non_system_category(path, &sig), 3);
+        }
+        for p in [c"/usr/bin/app", c"/bin/sh", c"/sbin/init", c"/System/Library/Tool", c"/usr/locality"] {
+            assert!(system_binary(p.to_bytes()));
+            assert_eq!(validation_category(p), 1);
+        }
+        for p in [c"/usr/local/bin/app", c"/System/Volumes/Data/App", c"/usrX", c"/bin2/sh", c"/sbin2"] {
+            assert!(!system_binary(p.to_bytes()));
+        }
+        assert_eq!(CS_BASE & CS_PLATFORM_BINARY, 0);
+        assert_eq!(CS_BASE & 0x4000, 0x4000);
+    }
 
     #[test]
     fn sha256_known_vectors() {
