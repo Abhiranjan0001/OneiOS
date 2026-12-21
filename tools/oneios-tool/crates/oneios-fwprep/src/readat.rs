@@ -57,9 +57,12 @@ pub struct Section {
 
 impl ReadAt for Section {
     fn read_exact_at(&self, buf: &mut [u8], off: u64) -> io::Result<()> {
-        if off.checked_add(buf.len() as u64).is_none_or(|end| end > self.size) {
+        let end = off.checked_add(buf.len() as u64).filter(|&end| end <= self.size);
+        if end.and_then(|end| self.off.checked_add(end)).is_none() {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
+        // Both the relative end and its translation fit, so the start
+        // cannot wrap into a different archive member either.
         self.source.read_exact_at(buf, self.off + off)
     }
 }
@@ -92,6 +95,16 @@ impl io::Read for ReadAtStream<'_> {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn wrapped_image_offsets_never_read_the_start_of_the_archive() {
+        let mut bytes = [0x55; 2];
+        for (base, off) in [(0, u64::MAX), (u64::MAX, 1), (u64::MAX - 1, 0)] {
+            let reader = Section { source: Arc::new(b"bad".to_vec()), off: base, size: u64::MAX };
+            assert_eq!(reader.read_exact_at(&mut bytes, off).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(bytes, [0x55; 2]);
+        }
+    }
 
     #[test]
     fn section_and_stream_bounds() {

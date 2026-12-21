@@ -56,7 +56,8 @@ oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,camera-zoo
 oneios-tool build ikernel guest --guest-parts netbench
 ```
 
-- **Root preparation.** Rust `host/fwprep` and Android `bin/fwprep` apply the v27 launchd policy.
+- **Root preparation.** Rust `host/fwprep` and Android `bin/fwprep` apply the v31 launchd policy
+  and reject [out-of-range IPSW and APFS reads](../../docs/port-handoff/fwprep.md#image-read-boundaries).
   The default signed `guest/usr/libexec/idroid-dns` serves loopback IPv4 DNS, publishes through
   configd and excludes `.local`. Stock mDNSResponder owns both DNS-SD transports. For the Go
   reference pair, pass `--fwprep-ref` to both `fwprep` and `guest` builds, or run
@@ -2870,7 +2871,7 @@ backup with iOS stopped. It requires two matching crashes in the session log, am
 without descriptor identifiers and empty descriptor directories. It leaves SQLite alone. See
 [recovery and rollback](../../docs/userland.md#ambient-clock-recovery).
 
-Running `sync-v54` without file options applies v27 policy. It restores missing stock
+Running `sync-v54` without file options applies v31 policy. It restores missing stock
 `rapportd` ([PairingManager](../../docs/port-handoff/airplay-services.md)), `deviceaccessd`,
 `coreduetd`, `biomed`, `searchd`, [`intelligentroutingd`](../../docs/port-handoff/media-routing.md)
 and the [account and store jobs](../../docs/userland.md#native-iphone-storefront-jobs)

@@ -3652,10 +3652,12 @@ result with online CPUs. The scan stops when every online CPU is covered. A pinn
 cannot hide a wider sibling. If no thread mask is readable, the host falls back to the process
 status mask, then to the online list. With no online list it scans all the tasks.
 This carries over [iDroid's CPU discovery changes](https://github.com/tiann/iDroid/commit/74917edc8738b4752c5c040e499995782de09186).
-The Rust host plans once per device startup. New GPU clients reuse that plan, and queue
-creation looks for new threads at most once every 500 ms. The plan does not expand if
-Android later widens the cpuset. In host tests an unrestricted 64-thread list needed one
-affinity read and a restricted list needed 64, with no repeat discovery during the cooldown.
+The [GPU host](../runtime/ikernel-gpuhost/src/host/affinity.rs) refreshes its placement
+plan at most once every 500 ms on queue creation ([iDroid #4032](https://github.com/tiann/iDroid/commit/f8bb52b4)).
+A changed CPU set invalidates previous placements. Requests inside the interval
+reuse the result without reading thread masks. In a 64-thread test the unrestricted
+case needed one affinity read and the restricted case needed all 64. No task scan
+runs on present. Placement thresholds, normal scheduling and hint limits are unchanged.
 
 Host-tested only. Compare frame hint session sizes, frame intervals, Maps delivery times and thermal
 lines during identical pans. The report alone does not establish a frame rate improvement.

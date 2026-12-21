@@ -1,5 +1,19 @@
 # Firmware preparation port
 
+## Image read boundaries
+
+[iDroid #3717](https://github.com/tiann/iDroid/commit/980edf9b) and
+[#3718](https://github.com/tiann/iDroid/commit/49169967) reject negative offsets in
+the Go sparse bundle and sparse image readers. Rust fwprep takes unsigned offsets
+and reads IPSW members and APFS directly. It checks the translated end of each
+section, local header, directory entry and data descriptor against the archive.
+Extraction rejects an extent crossing the image boundary before streaming the
+first byte of that extent. An empty transfer buffer returns an error immediately.
+
+Linux `cargo test --locked -p oneios-fwprep` passed 185 tests with one private
+fixture skipped. Coverage includes wrapped offsets, a backing reader larger than
+its archive, exact-end reads and a file ending one byte beyond the image. No boot.
+
 ## Mac Shortcuts
 
 With the [profile vault check](../../runtime/ikernel/PORTING.md#mac-profile-vaults)
@@ -123,8 +137,10 @@ in a DeviceTree, including placeholder properties.
 After a successful [registry refresh](https://github.com/tiann/iDroid/commit/0800a4db),
 `fwprep registry -root DIR` removes stale MobileGestalt files from the mobile account
 and SystemGroup containers. It skips linked directories, linked files and non-files.
-The local stamps are phone 9, tablet 3, watch 3.3 and Mac mac-3. The previous generation
-keeps a valid customised registry byte for byte. Only its cache and stamp change.
+The local stamps are phone 9, tablet 3, watch 3.3 and Mac mac-4. On mobile
+platforms the previous generation keeps a valid customised registry byte for byte.
+Only its cache and stamp change. On Mac the refresh also migrates generated volume
+identifiers while retaining custom values.
 Older versions regenerate from a retained or supplied DeviceTree or migrate a legacy
 registry. A corrupt registry cannot pass on its stamp alone.
 
