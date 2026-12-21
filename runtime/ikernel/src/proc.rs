@@ -195,7 +195,7 @@ fn fork_guest() -> libc::pid_t {
     hostlink::torch_before_fork();
     trap::necp_before_fork();
     let gpu_pool = gpu::before_fork();
-    let placement = crate::home_cores::before_clone();
+    let placement = crate::home_cores::before_fork();
     let (child, saved_errno) = aio.fork();
     drop(placement);
     gpu::after_fork(gpu_pool, child == 0);
@@ -505,36 +505,27 @@ unsafe fn by_host_pid(t: *mut Table, hp: i32) -> *mut Proc {
     null_mut()
 }
 
+fn program_base(path: &[u8]) -> &[u8] {
+    path.rsplit(|&b| b == b'/').next().unwrap_or_default()
+}
+
+/// --only, --p-cores and --e-cores all take exact, comma-separated executable basenames.
+pub(crate) fn program_matches(path: &[u8], names: &[u8]) -> bool {
+    let base = program_base(path);
+    !base.is_empty() && names.split(|&b| b == b',').any(|name| name == base)
+}
+
 /// True when --only names this program (or is not given).
 fn only_matches(gpath: &CStr) -> bool {
     // SAFETY: g_log_only is set once at start-up before any guest code runs.
     let only_buf = unsafe { &*crate::log::g_log_only.get() };
-    if only_buf[0] == 0 {
-        return true;
-    }
-    let gp = gpath.to_bytes();
-    let base = match gp.iter().rposition(|&b| b == b'/') {
-        Some(i) => &gp[i + 1..],
-        None => gp,
-    };
-    let only = cbuf(only_buf).to_bytes();
-    let mut p = 0;
-    while p < only.len() {
-        let e = only[p..].iter().position(|&b| b == b',');
-        let len = e.unwrap_or(only.len() - p);
-        if &only[p..p + len] == base {
-            return true;
-        }
-        p += len + usize::from(e.is_some());
-    }
-    false
+    only_buf[0] == 0 || program_matches(gpath.to_bytes(), cbuf(only_buf).to_bytes())
 }
 
 const kGuestEnvCap: usize = 24;
 
 fn is_program_base(path: &[u8], target: &[u8]) -> bool {
-    let base = path.iter().rposition(|&b| b == b'/').map_or(path, |i| &path[i + 1..]);
-    base == target
+    program_base(path) == target
 }
 
 fn env_has_key(entries: &[*const c_char], key_eq: &[u8]) -> bool {

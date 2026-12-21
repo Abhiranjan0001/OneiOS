@@ -423,6 +423,9 @@ must reuse the root without extracting the image again.
   OneiOS's, and no OneiOS CPU or GPU frequency ceiling. iOS processes allocate Linux RAM on demand just as a OneOS
   Android GSI does; the switch retains `ram-session-reserve` for the return path. Logged at start as
   `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off return-reserve=RMiB realtime=on|off`.
+- The standalone Rust `ikernel` accepts optional [per-program CPU lists](port-handoff/idroid-exec-cores.md)
+  through `--p-cores` and `--e-cores`. Both lists are empty by default. The switch supplies neither option.
+  The existing SpringBoard touch boost stays within the program's allowed CPUs.
 - **Bounded realtime (`ikernel_host/realtime.rs`):** threads that iOS itself marks realtime may enter `SCHED_FIFO`
   priorities `1..=40` under `RLIMIT_RTPRIO=40`, `RLIMIT_RTTIME` (200 ms soft / 1 s hard), and `RLIMIT_NICE=-8`, with
   `CAP_SYS_NICE` dropped before `exec`. Linux kernel RT throttling (`/proc/sys/kernel/sched_rt_runtime_us`) is read and

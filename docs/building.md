@@ -677,6 +677,17 @@ oneios-tool phone ikernel stop
 
 The standalone comparison has host tests. [Boot 40](#native-phone-validation) used the OneOS switch.
 
+For a standalone Rust iKernel boot, you can optionally restrict specific guest programs to performance
+or efficiency cores. Pass exact, case-sensitive executable basenames separated by commas after `--`.
+
+```sh
+oneios-tool phone ikernel boot -- --p-cores SpringBoard,backboardd --e-cores analyticsd
+```
+
+`--p-cores` takes precedence if a name occurs in both lists. Each selection needs at least two allowed
+CPUs in that cluster. Omit both options on the next boot to use normal scheduling. OneOS takeover
+does not set either option. See [CPU selection at exec](port-handoff/idroid-exec-cores.md).
+
 ### Shared objects: the link rule and the NEEDED check
 
 A shared object links with symbols left undefined; Android's linker refuses it when it is loaded. That reached the
