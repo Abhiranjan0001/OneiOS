@@ -121,6 +121,17 @@ destinations in the child. Host tests check EOF before child exit, unmarked and
 reused slots, FSEvents and both sides of a fork racing replacement. Android linked.
 The pinned guest `abi-exec_pipe` and `openlock` still require a device run.
 
+## Host VM statistics
+
+[iDroid #3994](https://github.com/tiann/iDroid/commit/91e82e74)
+implements the 12/14/15-word legacy and 24/38/40-word wide statistics replies.
+Both count 16 KiB guest pages from one Linux meminfo snapshot. Missing occupancy
+or an undersized caller returns KERN_FAILURE. Unsupported Darwin event counters
+stay zero. This reporting does not change the RAM reserve or pressure policy.
+Host tests cover the full Mach wire replies and a synthetic snapshot. The remap
+test now creates its IPC task before checking flags, so filtered runs work too.
+Android linked, no boot.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

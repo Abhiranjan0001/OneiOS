@@ -593,7 +593,21 @@ pub fn serve(
             if cnt > 128 {
                 cnt = 128;
             }
-            let got = host_info(flavor, &mut buf, cnt);
+            let got = match (rq.id, flavor) {
+                (MIG_host_info, 2) | (MIG_host_statistics_from_user, 4) => {
+                    *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                    return 0;
+                }
+                (MIG_host_statistics_from_user | MIG_host_statistics64_from_user, 2)
+                | (MIG_host_statistics64_from_user, 4) => {
+                    let Some(got) = memory::host_vm(flavor == 4, &mut buf[..cnt as usize]) else {
+                        *n = r.simple(KERN_FAILURE, &[]);
+                        return 0;
+                    };
+                    got
+                }
+                _ => host_info(flavor, &mut buf, cnt),
+            };
             // reply: NDR, RetCode, count, data
             let mut payload = [0u8; 4 + 128 * 4];
             payload[..4].copy_from_slice(&got.to_ne_bytes());
@@ -1575,6 +1589,68 @@ fn task_policy(flavor: u32, want: u32, get_default: bool, role: i32) -> Option<(
 mod tests {
     use super::*;
 
+    fn wire_reply(id: u32, kind: Kobj, kobj_data: u64, inputs: &[u32]) -> Vec<u32> {
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let rq = Request {
+            id,
+            kobj_data,
+            data: inputs.as_ptr().cast(),
+            data_size: core::mem::size_of_val(inputs) as u32,
+            ..Default::default()
+        };
+        let mut words = [0u32; 150];
+        let mut n = 0;
+        assert_eq!(
+            serve(
+                &mut ctx,
+                kind,
+                &rq,
+                words.as_mut_ptr().cast(),
+                core::mem::size_of_val(&words) as u32,
+                &mut n,
+                &mut 0
+            ),
+            0
+        );
+        assert_eq!(words[5], id + 100);
+        assert_eq!(words[1], n);
+        words[..n as usize / 4].to_vec()
+    }
+
+    #[test]
+    fn vm_statistics_are_versioned_on_the_wire() {
+        let call = |id, flavor, cap| wire_reply(id, Kobj::kHost, 0, &[flavor, cap]);
+        for (id, flavor, revisions) in [
+            (MIG_host_statistics_from_user, 2, [12, 14, 15]),
+            (MIG_host_statistics64_from_user, 2, [12, 14, 15]),
+            (MIG_host_statistics64_from_user, 4, [24, 38, 40]),
+        ] {
+            for cap in [
+                revisions[0] - 1,
+                revisions[0],
+                revisions[0] + 1,
+                revisions[1] - 1,
+                revisions[1],
+                revisions[2] - 1,
+                revisions[2],
+                128,
+            ] {
+                let reply = call(id, flavor, cap);
+                if let Some(count) = revisions.into_iter().rev().find(|&n| n <= cap) {
+                    assert_eq!(reply[8], KERN_SUCCESS as u32);
+                    assert_eq!(reply[9], count);
+                    assert_eq!(reply.len(), 10 + count as usize);
+                    assert!(reply[10..14].iter().any(|&v| v > 0));
+                } else {
+                    assert_eq!(reply[8], KERN_FAILURE as u32);
+                    assert_eq!(reply.len(), 9);
+                }
+            }
+        }
+        assert_eq!(call(MIG_host_info, 2, 15)[8], KERN_INVALID_ARGUMENT as u32);
+        assert_eq!(call(MIG_host_statistics_from_user, 4, 40)[8], KERN_INVALID_ARGUMENT as u32);
+    }
+
     #[test]
     fn a_task_policy_reads_the_role_and_unset_tiers() {
         assert_eq!(task_policy(1, 1, false, 7), Some((1, [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
@@ -1895,10 +1971,14 @@ mod tests {
 
     #[test]
     fn a_new_remap_is_checked_before_it_maps() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
         let mut data = [0u8; 52];
         let ask = |kind, size, data: &[u8; 52]| {
             let rq = Request {
                 id: MIG_mach_vm_remap_new,
+                kobj_data: ipc::current_task() as u64,
                 bits: MACH_MSGH_BITS_COMPLEX,
                 size,
                 data: data.as_ptr(),
@@ -1912,7 +1992,7 @@ mod tests {
         assert_eq!(ask(Kobj::kHost, 100, &data), 16);
         // (the old call has no such flags to refuse, and the same layout up to the protections)
         data[24..28].copy_from_slice(&2u32.to_ne_bytes());
-        assert!(matches!(ask(Kobj::kTask, 100, &data), 16 | KERN_INVALID_ARGUMENT));
+        assert_eq!(ask(Kobj::kTask, 100, &data), KERN_INVALID_ARGUMENT);
     }
 
     #[test]
