@@ -11,7 +11,9 @@ Mescal client and Apple assets remain local to the installed image or its add-on
    `kernel.kc.gpuaddon` takes precedence for SAPD. A GPU-only sidecar (or no sidecar on an iKernel-only
    build such as 24C69) allows the local `overlay/userland/sapd` kit or the owner-staged `/data/sapd-kit`
    directory (mounted read-only by `oneios_switch.sh`). A disabled or incomplete SAPD sidecar prevents
-   fallback. The tool checks the enabled marker, service configuration, iOS Mach-O types, sidecar CDHashes
+   fallback. An overlay containing the service configuration without its enable marker also blocks
+   a separately staged kit, preserving `--disable-sapd` across runtime updates. The tool checks the
+   enabled marker, service configuration, iOS Mach-O types, sidecar CDHashes
    against the manifest-listed owner trust file or overlay file digests against the manifest (and rejects
    symlinks in `sapd-kit`), and all four Apple asset sizes and SHA-256 pins. Preparation is offline. When
    SAPD is disabled by boot-args or no staged kit is present, xnuhost logs an explicit `ikernel: sapd: off (...)`

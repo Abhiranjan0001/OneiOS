@@ -1,5 +1,9 @@
 # iOS 27 userland for OneiOS
 
+For native [service staging](sapd.md), an overlay prepared with `--disable-sapd`
+keeps the service off even if OneOS has a separately downloaded kit beside the image.
+An explicit launchd opt-out also continues to take precedence.
+
 Native V54 camera preparation and sync keep the microphone presets and stereo
 support for iDroidAudio's 48 kHz input. Its two channels contain the same mono
 samples. The profile therefore omits cinematic array processing for this input.

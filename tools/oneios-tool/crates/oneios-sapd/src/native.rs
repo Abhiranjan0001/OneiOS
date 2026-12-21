@@ -146,8 +146,11 @@ fn prepare(
     let sidecar = !files.is_empty();
     let overlay = image.join(OVERLAY);
     let overlay_enabled = !sidecar && overlay.join(MARKER).try_exists()?;
-    // A staged kit folder (e.g. /data/sapd-kit) is used only when neither a sidecar nor an overlay carries SAPD.
-    // A disabled SAPD sidecar (without the enabled marker) never falls back to an overlay or kit folder.
+    // --disable-sapd leaves the configuration without its marker in either the sidecar or the overlay.
+    // A separately downloaded kit must never undo that choice.
+    if !sidecar && !overlay_enabled && overlay.join(CONF).try_exists()? {
+        return Ok("off (no enabled service)");
+    }
     let kit_fallback = !sidecar && !overlay_enabled && kit_dir.is_some_and(|dir| dir.join(SAPD_DAEMON).is_file());
     if (sidecar && !files.contains_key(MARKER)) || (!sidecar && !overlay_enabled && !kit_fallback) {
         return Ok("off (no enabled service)");
@@ -421,6 +424,13 @@ mod tests {
         fs::write(&sidecar, addon::pack(&files[1..]).unwrap()).unwrap();
         assert!(prepare(&dir, &dir, &out, Some(&kit_dir), &[ASSET]).unwrap().starts_with("off"));
         fs::remove_file(&sidecar).unwrap();
+
+        // The same --disable-sapd choice can be stored in the image overlay.
+        let conf = dir.join(OVERLAY).join(CONF);
+        fs::create_dir_all(conf.parent().unwrap()).unwrap();
+        fs::write(&conf, b"configuration without an enable marker").unwrap();
+        assert!(prepare(&dir, &dir, &out, Some(&kit_dir), &[ASSET]).unwrap().starts_with("off"));
+        fs::remove_file(conf).unwrap();
 
         // Symlinks inside the kit folder are rejected.
         let bad_kit = dir.join("bad-kit");
