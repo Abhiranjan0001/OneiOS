@@ -34,11 +34,26 @@ reconnect. Disassociation and deauthentication leave scanning available.
 The host's acknowledged power state is authoritative across clients. The
 last known power still applies when the control socket is unavailable.
 
+## Interface media
+
+The old native en0 media query returned status 3 (valid and active) for
+an idle radio while an IPv4 address was still present. The host regression
+reproduced this with a synthetic radio and a guest ioctl. It also checks
+the reverse transition when the station has associated and is awaiting DHCP.
+
+Both `SIOCGIFMEDIA` and `SIOCGIFXMEDIA` now read the current association
+for en0. The [hosted driver](../../kernel/patches/oneios-hosted/net/OneiOSWifi.cpp#L551)
+also raises the link before DHCP starts. An idle station returns status 1
+and keeps the IEEE 802.11 medium, so IO80211 can still find the radio.
+Without a control socket the original IPv4-based fallback applies. The
+media query changes neither address assignment nor route availability.
+
 ## Verification
 
 The regression in `runtime/ikernel/src/wifi.rs` exercises a second socket
 disconnecting and reconnecting inside the cache interval, a rapid power
-cycle, both guest leave commands, and a visible AP while disconnected.
+cycle, both guest leave commands, a visible AP while disconnected and
+both en0 media requests on each link transition.
 Run `runtime/ikernel/test-host.sh -- wifi::tests::` and
 `(cd runtime/ikernel && cargo check --locked --target aarch64-linux-android)`.
 

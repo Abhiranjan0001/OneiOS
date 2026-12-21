@@ -1833,8 +1833,6 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
     } else {
         &ND6_FLAGS_WIFI
     };
-    // The radio's live state (xnuhost's control, cached for a burst of requests) for en0's flags and media only.
-    let en0_live = || wifi::state(|| fallback_wifi_state(&ifaces));
     match cmd {
         0xc0206911 => {
             // SIOCGIFFLAGS
@@ -1845,7 +1843,7 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             } else if let Some(info) = awdl {
                 info.flags
             } else {
-                en0_flags(&ifaces, en0_live().powered)
+                en0_flags(&ifaces, wifi::state(|| fallback_wifi_state(&ifaces)).powered)
             }) as i16;
             answer(out, arg, &v)
         }
@@ -2168,7 +2166,14 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
                 *out = Sys::fail(d::EFAULT_);
                 return true;
             }
-            let up = if let Some(info) = awdl { info.ipv6_ll.is_some() } else { ifaces.wifi.addr != 0 && en0_live().powered };
+            // en0 carrier follows the association. The address can arrive
+            // after link-up or linger past a leave. Older hosts without the
+            // control still infer the link from IPv4 in fallback_wifi_state.
+            let up = if let Some(info) = awdl {
+                info.ipv6_ll.is_some()
+            } else {
+                wifi::media_active(|| fallback_wifi_state(&ifaces))
+            };
             let result = wifi_media_words(up);
             answer(out, arg, &result)
         }
