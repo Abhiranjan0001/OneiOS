@@ -6151,6 +6151,10 @@ panel, 1..2300 of 12750 detected, 1..12750 with `none` or the S24's properties, 
 
 ## 7i. Sensors: motion, front light, barometer, and proximity from the sensor hub (fix/sensors-als, 2026-11-25; extended 2026-12-06)
 
+For positioning, see [GNSS across guest fork](port-handoff/idroid-gnss-fork.md).
+The child keeps its device descriptors and socket path and starts without
+a cached fix or a lock owned by a parent thread.
+
 For the Galaxy S24 Ultra cadence and cross-device acceptance checks, see [the performance validation plan](s24-ultra-performance-validation.md).
 
 Details: `runtime/bridges/sensors/README.md` (the host, the route, the HAL fallback), `kernel/patches/oneios-hosted/hid/README.md`
