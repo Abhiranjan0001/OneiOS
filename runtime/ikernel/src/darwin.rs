@@ -701,6 +701,16 @@ pub fn set_owner(host_path: Option<&CStr>, fd: c_int, uid: u32, gid: u32, follow
     0
 }
 
+/// The sealed System image publishes whole seconds. Keep Data timestamps,
+/// including their original precision, and never change the source inode.
+pub(crate) fn sealed_volume_times(hp: &CStr, st: &mut libc::stat) {
+    if is_macos_sealed_host_path(hp) {
+        st.st_atime_nsec = 0;
+        st.st_mtime_nsec = 0;
+        st.st_ctime_nsec = 0;
+    }
+}
+
 /// Puts the guest's mode into a host stat result (owner/mode lookups can be skipped when unneeded).
 pub fn apply_guest_mode(
     st: &mut libc::stat,
@@ -712,6 +722,7 @@ pub fn apply_guest_mode(
 ) {
     // WebKit counts a body once while its Blobs entry has at least one record link.
     if let Some(hp) = host_path {
+        sealed_volume_times(hp, st);
         if st.st_nlink != 0 && s_isreg(st.st_mode) && find(hp.to_bytes(), b"/Blobs/.idroid/").is_some() {
             let mut links: u32 = 0;
             // fd >= 0 ? fgetxattr : lgetxattr (never the followed form).

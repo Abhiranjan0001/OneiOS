@@ -2035,6 +2035,17 @@ unsafe fn clone_tree(src: &CStr, dst: &CStr, own: bool, depth: c_int) -> c_int {
     } else {
         d::set_owner(Some(dst), -1, guest.st_uid, guest.st_gid, false, true);
     }
+    if d::is_macos_sealed_host_path(src) {
+        // Copy the same timestamps the guest read from System, including
+        // on a symlink and after the last child of a directory was added.
+        let times = [
+            libc::timespec { tv_sec: guest.st_atime, tv_nsec: guest.st_atime_nsec },
+            libc::timespec { tv_sec: guest.st_mtime, tv_nsec: guest.st_mtime_nsec },
+        ];
+        if libc::utimensat(libc::AT_FDCWD, dst.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) != 0 {
+            return d::err(errno());
+        }
+    }
     0
 }
 

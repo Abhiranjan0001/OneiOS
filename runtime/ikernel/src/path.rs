@@ -833,6 +833,67 @@ mod tests {
 
     /// iDroid #3515 to #3524: the checks XNU makes before it looks at a name or a buffer.
     #[test]
+    fn sealed_system_times_match_across_guest_queries_and_clones() {
+        use crate::gen::*;
+        use std::os::unix::fs::MetadataExt;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let root = test_root();
+        darwin::g_macos_ssv.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut source = CString::new("").unwrap();
+        for path in [c"/System/whole", c"/private/var/data"] {
+            let hp = root.join(&path.to_str().unwrap()[1..]);
+            std::fs::write(&hp, b"data").unwrap();
+            let host = CString::new(hp.as_os_str().as_encoded_bytes()).unwrap();
+            let times = [libc::timespec { tv_sec: 1_700_000_000, tv_nsec: 777777 }; 2];
+            // SAFETY: a temporary test file and its pair of timestamps.
+            assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, host.as_ptr(), times.as_ptr(), 0) }, 0);
+            let sealed = path == c"/System/whole";
+            if sealed {
+                source = host;
+            }
+            let name = path.as_ptr() as u64;
+            let expected = if sealed { 0 } else { 777777 };
+            let fd = syscall(B_open, &[name, 0, 0]);
+            assert_eq!(fd.err, 0);
+            for (call, obj) in [(B_stat64, name), (B_fstat64, fd.v0)] {
+                let mut st = darwin::stat64_::default();
+                assert_eq!(syscall(call, &[obj, &raw mut st as u64]), Sys::ok(0));
+                assert_eq!((st.mtime.sec, st.mtime.nsec), (1_700_000_000, expected));
+                if sealed {
+                    assert_eq!((st.atime.nsec, st.ctime.nsec, st.birthtime.nsec), (0, 0, 0));
+                }
+            }
+            let list = in_guest(&[5u32, 0x400, 0, 0, 0, 0]);
+            let mut bytes = [0u8; 32];
+            assert_eq!(syscall(B_getattrlist, &[name, list, bytes.as_mut_ptr() as u64, 32, 0]), Sys::ok(0));
+            assert_eq!(i64::from_ne_bytes(bytes[12..20].try_into().unwrap()), expected);
+            let info = crate::vm::test_guest_page();
+            for flavor in [1, 2] {
+                assert_eq!(syscall(B_proc_info, &[3, 0, flavor, fd.v0, info, 1200]).err, 0);
+                // SAFETY: proc_fileinfo + vinfo_stat mtime nanoseconds on our guest page.
+                assert_eq!(unsafe { ((info + 24 + 48) as *const i64).read_unaligned() }, expected);
+            }
+            assert_eq!(syscall(B_close, &[fd.v0]), Sys::ok(0));
+        }
+        let cwd = darwin::AT_FDCWD_ as u64;
+        assert_eq!(
+            syscall(
+                B_clonefileat,
+                &[cwd, c"/System/whole".as_ptr() as u64, cwd, c"/private/var/copy".as_ptr() as u64, 0]
+            ),
+            Sys::ok(0)
+        );
+        let copy = root.join("private/var/copy");
+        let meta = std::fs::metadata(copy).unwrap();
+        assert_eq!((meta.mtime(), meta.mtime_nsec()), (1_700_000_000, 0));
+        assert_eq!(std::fs::metadata(source.to_str().unwrap()).unwrap().mtime_nsec(), 777777);
+    }
+
+    #[test]
     fn finder_checks_admin_groups_and_read_only_metadata() {
         use crate::gen::*;
         if !crate::kevent::tests::isolated_kevent_test() {

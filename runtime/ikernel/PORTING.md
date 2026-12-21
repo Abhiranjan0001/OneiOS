@@ -203,6 +203,15 @@ supplementary groups and apply a virtual mode to the opened inode before
 truncating. Host tests grant and revoke group access on real files, preserving
 the data on denial. Android linked, no Finder run.
 
+## Sealed System timestamps
+
+[iDroid #3798](https://github.com/tiann/iDroid/commit/fe8bd7f1)
+uses whole seconds for a Mac sealed System file's times across stat, fstat,
+getattrlist, process vnode queries and clone sources. The underlying image
+keeps its actual subsecond values. Data files still expose nanoseconds.
+An isolated host test checks both volumes, both vnode reply shapes and
+a real clone into Data. Android linked, not booted.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex
