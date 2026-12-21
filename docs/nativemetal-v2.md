@@ -49,5 +49,18 @@ Proof lines: the probe's `chip_id_matches_a740: true`; the self-test's `"pass":t
 
 ## Status
 
-Host-tested in CI only; not yet run on the tablet. Next after the harness passes: build the V2 Metal bundle for
-iPadOS 27 and run it in place of `NativeAdrenoMetal.bundle` for one app.
+Run on the Tab S9 (SM-X710, One UI, no iOS session; 2026-12-21, CI run 50854729516, patches at f0b780f3):
+
+- probe: KGSL reports chip id `0x43050a01` (NativeMetal's own Adreno 740 id, `gpu_id` 0), GMEM 3 MiB at UCHE
+  `0x1000000`, highest bank bit 16, max clock 719 MHz;
+- `--kgsl-selftest`: `"pass":true`, the GPU's `CP_MEM_WRITE` read back, 0 faults, 7.6 ms from submit to retire
+  (first submit, GPU waking);
+- `nm-harness` over `pm4-runner --kgsl`, every suite `all_passed: true`, 0 faults: `--rpc-smoke-3d` 4/4 (Sysmem and
+  GMEM clear and draw, 12-draw rebind, 1024x1024 multi-tile GMEM, bit-exact SHA-256), `--rpc-smoke-frame2` 14/14
+  (indexed VFD, bindless UBO/texture, late-Z kill, 3048x2032 Sysmem and GMEM, private-memory spill, long compute,
+  primitive restart, 8-bit SSBO), `--rpc-bisect-sysmem` 3/3, `--rpc-bisect-gmem` 3/3, `--rpc-recovery` (a poisoned
+  session isolated, clean recovery, address-space generation 1 -> 2). Warm submits retire in 0.5-1.6 ms.
+
+Logs: `out/session-logs/2026-12-21-x710-nativemetal-v2-kgsl/`. Not yet done: UBWC (refused; KGSL's UBWC mode
+is not queried yet), external imports (IOSurfaces), and the V2 Metal bundle itself for iPadOS 27 in place of
+`NativeAdrenoMetal.bundle`.
