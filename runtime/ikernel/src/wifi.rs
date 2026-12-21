@@ -865,6 +865,17 @@ pub fn local_power() -> bool {
     LOCAL_POWER.load(Ordering::Relaxed)
 }
 
+/// Called under STATE for a local switch or a power change observed on GET_STATE.
+/// Only a real power-off ends other readers' scans. A leave keeps discovery alive.
+fn publish_power(on: bool) {
+    if local_power() != on {
+        LOCAL_POWER.store(on, Ordering::Relaxed);
+        if !on {
+            clear_scan_view();
+        }
+    }
+}
+
 fn sock_path() -> Option<String> {
     if let Some(p) = SOCK_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return Some(p);
@@ -1208,7 +1219,7 @@ fn state_inner(fresh: bool, fallback: impl FnOnce() -> WifiState) -> WifiState {
         if let Some(st) = WifiState::decode(&b) {
             // The control projects accepted power changes for every process.
             // A local off switch must not mask another client's later power-on.
-            LOCAL_POWER.store(st.powered, Ordering::Relaxed);
+            publish_power(st.powered);
             *cached = Some((Instant::now(), st.clone()));
             return st;
         }
@@ -1466,14 +1477,9 @@ fn set_with_val(ty: i32, data: &[u8], req_len: u32, has_payload: bool, req_val: 
                 }
                 // Without the control the switch is kept here (en0's flags and POWER answer it), as before.
                 Ok(_) | Err(_) => {
-                    {
-                        let mut cached = STATE.lock().unwrap_or_else(|e| e.into_inner());
-                        LOCAL_POWER.store(on, Ordering::Relaxed);
-                        *cached = None;
-                    }
-                    if !on {
-                        clear_scan_view();
-                    }
+                    let mut cached = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    publish_power(on);
+                    *cached = None;
                     return Ok(());
                 }
             }
@@ -2691,6 +2697,15 @@ mod tests {
         assert_eq!(read(IOC_SCAN_RESULT), Err(d::EIO_)); // end of this reader's scan
         assert!(read(IOC_SCAN_RESULT).is_ok(), "scanning stays available");
 
+        // A Settings power cycle ends even a scan that another process
+        // was partway through reading. A Control Center leave above didn't.
+        assert_eq!(call_on(&mut other, CTL_OP_SET_POWER, &[0]).unwrap().0, 0);
+        assert_eq!(read(IOC_POWER), Ok(u32s(&[1, 1, 0, 0, 0, 0])));
+        assert_eq!(read(IOC_SCAN_RESULT), Err(d::EIO_));
+        assert_eq!(call_on(&mut other, CTL_OP_SET_POWER, &[1]).unwrap().0, 0);
+        assert_eq!(read(IOC_POWER), Ok(u32s(&[1, 1, 1, 0, 0, 0])));
+        assert!(read(IOC_SCAN_RESULT).is_ok(), "first scan after another client power cycled the radio");
+
         let join =
             Join { ssid: b"Home".to_vec(), bssid: connected.bssid, key_kind: KEY_NONE, key: vec![], modern: true };
         for ty in [IOC_DISASSOCIATE, IOC_DEAUTH] {
@@ -2701,7 +2716,7 @@ mod tests {
             assert_eq!(set(ty, &[], 0), Ok(()));
             assert_eq!(state(WifiState::default), idle);
         }
-        assert!(powers.lock().unwrap().is_empty());
+        assert_eq!(*powers.lock().unwrap(), [0, 1]);
         assert_eq!(set(IOC_POWER, &u32s(&[1, 1, 0]), 12), Ok(()));
         let off = state(WifiState::default);
         assert!(!off.powered);
@@ -2710,7 +2725,7 @@ mod tests {
         assert_eq!(read(IOC_POWER), Ok(u32s(&[1, 1, 1, 0, 0, 0])));
         assert_eq!(state(WifiState::default), idle);
         assert!(local_power(), "fallback follows the last acknowledged radio state");
-        assert_eq!(*powers.lock().unwrap(), [0, 1]);
+        assert_eq!(*powers.lock().unwrap(), [0, 1, 0, 1]);
         drop(fd);
         clear_scan_view();
         set_sock_path_for_test(None);

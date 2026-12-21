@@ -327,6 +327,8 @@ one link-down sequence. The scan list and radio stay available. Powering
 off also clears discovery and cancels old scans and joins. The
 [guest state queries](port-handoff/wifi-control-center.md) distinguish
 an AP in discovery from the one currently associated.
+When a second client observes the radio turn off, it also drops any scan
+in progress. Its first scan after power-on starts with the new list.
 During the short interval before Linux removes the old address, guest
 interface queries already show en0 as idle with no routes to that AP.
 Cellular and AWDL keep their addresses.

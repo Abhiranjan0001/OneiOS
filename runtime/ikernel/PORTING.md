@@ -43,7 +43,9 @@ delivery, including a no-senders notification and the receive port's context.
 xnuhost's per-subscriber `SCAN_DONE`, sent on real and reused completions.
 `CURRENT_NETWORK` already has its own radio record. Each of up to eight active
 Apple80211 readers pins one complete list until its own final `EIO`. A second
-reader cannot replace a list in progress. Pages from different generations
+reader cannot replace a list in progress. Observing a radio power-off through
+either a local request or another client's state clears the list and cursors.
+A Control Center disconnect keeps them. Pages from different generations
 are discarded and retried once. `cargo test --locked -- wifi::tests` checks
 interleaved cursors, an empty cache, a rollover during paging, and a second
 rollover. From `runtime`, run `cargo test --locked -p xnuhost --lib -- net_uplink::`

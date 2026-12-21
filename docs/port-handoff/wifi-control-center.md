@@ -31,8 +31,12 @@ after any outstanding state read has finished publishing its answer.
 Only a live association can supply a current network. An entry retained
 in the scan can still describe a visible AP and supply its beacon data on
 reconnect. Disassociation and deauthentication leave scanning available.
-The host's acknowledged power state is authoritative across clients. The
-last known power still applies when the control socket is unavailable.
+The host's acknowledged power state is authoritative across clients. When
+a process sees a power-off it drops all of its scan cursors, even if another
+process sent the command. Otherwise the first scan after power-on can return
+the previous list's end marker or another entry from that list. No extra
+state query is needed per scan record. The last known power still applies
+when the control socket is unavailable.
 
 ## Interface media
 
@@ -65,11 +69,12 @@ interface queries. They add no control socket calls to packet processing.
 ## Verification
 
 The regression in `runtime/ikernel/src/wifi.rs` exercises a second socket
-disconnecting and reconnecting inside the cache interval, a rapid power
-cycle, both guest leave commands, a visible AP while disconnected and
+disconnecting and reconnecting inside the cache interval, a power cycle
+between scan reads, both guest leave commands, a visible AP while disconnected and
 both en0 media requests on each link transition. The interface fixture
 also checks that removing Wi-Fi leaves cellular and AWDL records byte-for-byte
-unchanged. All 28 Wi-Fi and interface tests passed in 48 runs on Linux.
+unchanged. The first scan after power-on failed before the cursor fix.
+All 30 Wi-Fi and interface tests passed in 48 runs on Linux after the fix.
 Run `runtime/ikernel/test-host.sh -- wifi::tests:: bsd_if::tests::` and
 `(cd runtime/ikernel && cargo check --locked --target aarch64-linux-android)`.
 
