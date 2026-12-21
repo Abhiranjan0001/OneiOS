@@ -156,4 +156,22 @@ iOS's own screenshot (power + volume up) came out white. The refusal lines named
   mipmapped texture ran into the next buffer's address and its map failed (the dock's missing textures, a guess).
   Fixed: the memfd stays padded to 16 KiB for the client's CPU view (`backing_bytes`), and only the allocated bytes
   are mapped and imported at the GPU address.
-- 1 x `scoped import IOVA does not match BO mapping base` on a method 5 submit with an IOSurface; not fixed yet.
+- 1 x `scoped import IOVA does not match BO mapping base` on a method 5 submit with an IOSurface: V2 names a
+  scoped import by handle with IOVA 0 (its `abi.rs`), where Adreno740's header sends the mapping base, and on the
+  refusal falls back to the plain submit for the rest of the session. Fixed in the next change: 0 is taken as the
+  BO's own base (host test `scoped_import_takes_its_mapping_base_or_zero`); another address is still refused.
+
+Portrait bench (Settings, Photos, Home pages; `bench-portrait.sh`, the same sequence as the Reims runs above):
+
+| Run | Busy fps | > 20 ms gaps | Worst gap | SoC average |
+|---|---|---|---|---|
+| Reims 1 (2026-12-22) | 63.1 | 222 | 5.2 s | |
+| Reims 2 | 65.9 | 300 | 3.6 s | |
+| V2 compositor, 4848cc5f host (16 maps refused) | 66.6 | 250 | 2.35 s | 43.3 C |
+| V2 compositor, 02f0e42f host (no map refused) | 62.4 | 276 | 2.1 s | 52.1 C (69.4 max) |
+
+So V2 in backboardd is level with Reims on this sequence; the spread between runs is as large as the difference,
+and the last run ran 9 C hotter. 0 refused presents in both V2 runs. Each V2 submit costs the guest two fence waits
+(about 1.7 ms each): iKernel waits for the GPU after every submission that touches an IOSurface
+(`runtime/ikernel/src/native_adreno.rs`), which blocks backboardd's render thread; that is the next thing to remove
+for V2 to pull ahead. With the 02f0e42f host, the owner's check of the dock glitches is pending.

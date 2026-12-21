@@ -470,7 +470,8 @@ impl<B: KgslBackend> NativeAdrenoSession<B> {
                 return Err(invalid("scoped import references an owned BO"));
             }
             let base = entry.mapped_iova.ok_or_else(|| invalid("scoped import references unmapped BO"))?;
-            if s.iova != base {
+            // UniXNU's driver sends 0 here (the BO's own base); Adreno740's header sends the base itself.
+            if s.iova != 0 && s.iova != base {
                 return Err(invalid("scoped import IOVA does not match BO mapping base"));
             }
         }
@@ -699,6 +700,28 @@ mod tests {
         assert_eq!(s.backend().freed, vec![101, 100]);
         assert_eq!(s.backend().closed_queues, vec![10]);
         assert_eq!(s.backend().submitted, vec![(10, 1, 0), (9, 1, 1)]);
+    }
+
+    #[test]
+    fn scoped_import_takes_its_mapping_base_or_zero() {
+        let mut s = NativeAdrenoSession::new(MockKgsl::default(), 9);
+        let ib_bo = s.bo_alloc(AbiBoAlloc { bytes: 8192, align_log2: 12, contiguous: 0 }).unwrap();
+        let tex_bo = s.bo_import(AbiBoImport { address: 0x2000_0000, bytes: 16384 }).unwrap();
+        let map = |handle, iova| AbiBoMap { handle, iova, permissions: 3, writeback: 0, shareability: 2, reserved: 0 };
+        let ib_iova = s.bo_map(map(ib_bo, 0x1_0000_0000)).unwrap();
+        let tex_iova = s.bo_map(map(tex_bo, 0x1_0001_0000)).unwrap();
+        let mut m5 = vec![0u8; SUBMIT_SCOPED_BYTES];
+        m5[0..4].copy_from_slice(&1u32.to_le_bytes());
+        m5[4..8].copy_from_slice(&(SCOPED_IMPORTS_FLAG | 1).to_le_bytes());
+        write_ib(&mut m5[32..56], ib_bo, ib_iova, 128);
+        // Another address inside the import is refused.
+        write_ib(&mut m5[56..80], tex_bo, tex_iova + 4096, SCOPED_IMPORT_READ_WRITE);
+        assert!(s.submit_method_5(&m5).is_err());
+        // UniXNU/NativeMetal V2 names the import by handle alone (IOVA 0); Adreno740 sends the base.
+        for iova in [0, tex_iova] {
+            write_ib(&mut m5[56..80], tex_bo, iova, SCOPED_IMPORT_READ_WRITE);
+            assert!(s.submit_method_5(&m5).is_ok(), "scoped import at {iova:#x}");
+        }
     }
 
     #[test]
