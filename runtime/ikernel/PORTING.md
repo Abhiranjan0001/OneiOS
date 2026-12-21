@@ -247,6 +247,20 @@ excludes exited processes and never returns environment variables. Linux tests
 exercise the real sysctl copyout, 8-byte path padding, size-only and short reads,
 exec replacement and identity checks. `abi-psinfo` is built, unbooted.
 
+## Sealed linker scans and VM reset
+
+[iDroid #3890](https://github.com/tiann/iDroid/commit/bdfd9def) limits work repeated
+on exec. For sealed macOS dyld, the Rust loader indexes at most 16,384 candidate
+instruction offsets in a segment. The file identity includes device, inode, size,
+mtime, ctime, slice offset and length. Other segments, mutable files and larger
+indexes keep the full scan. The guest always gets fresh writable mappings, checked
+instructions and branches computed for the current slide. Ordinary exec also
+clears allocator bits only through the highest range touched outside the permanent
+commpage reservation. It rebuilds the bound from the retained read-only cache.
+Host tests compare fresh and indexed mappings and changes in file identity. An
+isolated VM test exercises both halves of the address space and the retained range.
+No device speedup has been measured.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex
