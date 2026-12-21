@@ -1029,9 +1029,21 @@ fn apply_mac_launchd_pruning(root: &Path) -> Result<()> {
     chmod(&stamp_path, 0o444)
 }
 
+/// The Mac uses a touchscreen. Keep an accidental tap beside a window from
+/// hiding it, including on roots whose launchd cache is already current.
+fn seed_window_manager(root: &Path) {
+    let Some(dir) = crate::identity::real_dir(root, "Users/darwin/Library/Preferences") else { return };
+    if let Err(err) = crate::data::update_preference(dir.join("com.apple.WindowManager.plist"), 0o600, |old| {
+        crate::data::preference_default(old, "EnableStandardClickToShowDesktop", b(false))
+    }) {
+        eprintln!("fwprep: keeping existing WindowManager preferences: {err}");
+    }
+}
+
 /// Re-run macOS launchd pruning on an existing root when the offline pruning rules change,
 /// without re-scanning the dyld shared cache.
 pub fn refresh_mac_launchd(root: &Path) -> Result<()> {
+    seed_window_manager(root);
     let cache_path = root.join("System/Library/xpc/launchd.plist");
     match stat(&cache_path) {
         Ok(_) => {}
@@ -1463,8 +1475,29 @@ pub fn prepare_macos_data(root: &Path) -> Result<()> {
     ]);
     write_plist_if_missing(&prefs_dir.join("com.apple.SetupAssistant.plist"), &sa)?;
 
+    // Recents waits indefinitely for Spotlight on a root pruned of mds.
+    // Seed only a new user's preferences. Finder restores the user's own windows.
+    seed_window_manager(root);
+    if let Some(dir) = crate::identity::real_dir(root, "Users/darwin/Library/Preferences") {
+        let path = dir.join("com.apple.finder.plist");
+        if !lexists(&path) {
+            crate::data::update_preference(path, 0o600, |old| {
+                if old.is_some() {
+                    return Ok(None);
+                }
+                marshal_binary(&dict([
+                    ("NewWindowTarget", s("PfHm")),
+                    ("NewWindowTargetIsHome", b(true)),
+                    ("NewWindowTargetPath", s("file:///Users/darwin/")),
+                ]))
+                .map(Some)
+            })?;
+        }
+    }
+
     let dock_apps = [
         ("Terminal", "file:///System/Applications/Utilities/Terminal.app"),
+        ("Safari", "file:///System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app"),
         ("TextEdit", "file:///System/Applications/TextEdit.app"),
         ("Calculator", "file:///System/Applications/Calculator.app"),
         ("Activity Monitor", "file:///System/Applications/Utilities/Activity%20Monitor.app"),
@@ -1640,6 +1673,7 @@ pub fn repair_macos_data(root: &Path) -> Result<()> {
     let _ = chmod(&setup_done, 0o644);
 
     ensure_mac_framebuffer_prefs(root)?;
+    seed_window_manager(root);
     for p in [
         "Library/Preferences/FeatureFlags/Domain/MenuBar.plist",
         "Library/Preferences/FeatureFlags/Domain/IconServices.plist",
@@ -1949,6 +1983,25 @@ mod tests {
                 & 0o777;
         assert_eq!(lib_mode, 0o755);
 
+        let prefs = root.join("Users/darwin/Library/Preferences");
+        let finder = prefs.join("com.apple.finder.plist");
+        let first = unmarshal(&read_file(&finder).unwrap()).unwrap().into_dictionary().unwrap();
+        assert_eq!(first["NewWindowTarget"], s("PfHm"));
+        assert_eq!(first["NewWindowTargetIsHome"], b(true));
+        assert_eq!(first["NewWindowTargetPath"], s("file:///Users/darwin/"));
+        let dock = prefs.join("com.apple.dock.plist");
+        let apps = unmarshal(&read_file(&dock).unwrap()).unwrap().into_dictionary().unwrap();
+        let safari = apps["persistent-apps"].as_array().unwrap()[1].as_dictionary().unwrap()["tile-data"]
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(safari["file-label"], s("Safari"));
+        assert_eq!(
+            safari["file-data"].as_dictionary().unwrap()["_CFURLString"],
+            s("file:///System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app")
+        );
+        write_plist(&finder, &dict([("NewWindowTarget", s("Custom"))])).unwrap();
+        write_plist(&dock, &dict([("persistent-apps", Value::Array(Vec::new()))])).unwrap();
+
         // Idempotent second run preserves existing darwin.plist.
         let custom_user = dict([("custom", s("kept"))]);
         write_plist(root.join("private/var/db/dslocal/nodes/Default/users/darwin.plist"), &custom_user).unwrap();
@@ -1957,6 +2010,50 @@ mod tests {
             unmarshal(&read_file(root.join("private/var/db/dslocal/nodes/Default/users/darwin.plist")).unwrap())
                 .unwrap();
         assert_eq!(after, custom_user);
+        assert_eq!(unmarshal(&read_file(&finder).unwrap()).unwrap(), dict([("NewWindowTarget", s("Custom"))]));
+        assert_eq!(
+            unmarshal(&read_file(&dock).unwrap()).unwrap(),
+            dict([("persistent-apps", Value::Array(Vec::new()))])
+        );
+    }
+
+    #[test]
+    fn window_manager_refresh_updates_only_absent_keys_and_skips_links() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let prefs = root.join("Users/darwin/Library/Preferences");
+        let path = prefs.join("com.apple.WindowManager.plist");
+        let key = "EnableStandardClickToShowDesktop";
+        refresh_mac_launchd(root).unwrap();
+        assert!(!prefs.exists());
+        fs::create_dir_all(&prefs).unwrap();
+        refresh_mac_launchd(root).unwrap();
+        assert_eq!(unmarshal(&read_file(&path).unwrap()).unwrap(), dict([(key, b(false))]));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        write_xml_plist(&path, &dict([("Keep", int(6))])).unwrap();
+        chmod(&path, 0o640).unwrap();
+        refresh_mac_launchd(root).unwrap();
+        let raw = read_file(&path).unwrap();
+        assert!(raw.starts_with(b"<?xml"));
+        assert_eq!(unmarshal(&raw).unwrap(), dict([("Keep", int(6)), (key, b(false))]));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+        for raw in [marshal_binary(&dict([(key, b(true))])).unwrap(), b"broken".to_vec()] {
+            fs::write(&path, &raw).unwrap();
+            refresh_mac_launchd(root).unwrap();
+            assert_eq!(read_file(&path).unwrap(), raw);
+        }
+        fs::remove_file(&path).unwrap();
+        let target = root.join("untouched");
+        write_plist(&target, &dict([])).unwrap();
+        symlink(&target, &path).unwrap();
+        refresh_mac_launchd(root).unwrap();
+        assert!(path.is_symlink());
+        assert_eq!(unmarshal(&read_file(&target).unwrap()).unwrap(), dict([]));
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&prefs).unwrap();
+        symlink(root, &prefs).unwrap();
+        refresh_mac_launchd(root).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

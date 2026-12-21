@@ -223,7 +223,7 @@ pub fn replaykit_codec_default(existing: Option<&[u8]>) -> Result<Option<Vec<u8>
     preference_default(existing, "recordingHEVC", dict([("Enabled", b(false))]))
 }
 
-fn preference_default(existing: Option<&[u8]>, key: &str, value: Value) -> Result<Option<Vec<u8>>> {
+pub(crate) fn preference_default(existing: Option<&[u8]>, key: &str, value: Value) -> Result<Option<Vec<u8>>> {
     let mut values = match existing {
         Some(raw) => {
             unmarshal(raw)?.into_dictionary().ok_or_else(|| errorf!("{key} preferences require a dictionary"))?
@@ -264,7 +264,16 @@ fn seed_recording_codec(root: &Path) -> Result<()> {
             Err(err) => return Err(path_err("lstat", &dir)(err)),
         }
     }
-    let path = root.join(REPLAYKIT_PREFS);
+    update_preference(root.join(REPLAYKIT_PREFS), 0o644, replaykit_codec_default)
+}
+
+/// The caller verifies each parent directory on a stopped guest. Keep unrelated
+/// settings, permissions and guest ownership when adding a missing preference.
+pub(crate) fn update_preference(
+    path: std::path::PathBuf,
+    create_mode: u32,
+    update: impl FnOnce(Option<&[u8]>) -> Result<Option<Vec<u8>>>,
+) -> Result<()> {
     let (old, mode, metadata) = match fs::symlink_metadata(&path) {
         Ok(info) if info.is_file() => {
             let mut src = File::options()
@@ -276,11 +285,11 @@ fn seed_recording_codec(root: &Path) -> Result<()> {
             src.read_to_end(&mut raw).map_err(path_err("read", &path))?;
             (Some(raw), info.permissions().mode() & 0o777, read_guest_meta_xattrs(src.as_raw_fd()))
         }
-        Ok(_) => return Err(errorf!("{REPLAYKIT_PREFS}: not a regular file")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, 0o644, Vec::new()),
+        Ok(_) => return Err(errorf!("{}: not a regular file", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, create_mode, Vec::new()),
         Err(err) => return Err(path_err("lstat", &path)(err)),
     };
-    if let Some(bytes) = replaykit_codec_default(old.as_deref())? {
+    if let Some(bytes) = update(old.as_deref())? {
         write_file_atomic_with_xattrs(path, &bytes, mode, &metadata)?;
     }
     Ok(())

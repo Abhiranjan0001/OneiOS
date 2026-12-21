@@ -1,5 +1,18 @@
 # Firmware preparation port
 
+## Mac desktop preferences
+
+For a new darwin user, [Finder starts at home](https://github.com/tiann/iDroid/commit/e83dd30f)
+so a pruned Spotlight service cannot leave Recents spinning. The second
+[Dock tile opens Safari](https://github.com/tiann/iDroid/commit/67cf53fa)
+from the App Cryptex. Existing Dock and Finder files win. On a stopped Mac root,
+Data and job preparation also [keep a wallpaper tap from hiding windows](https://github.com/tiann/iDroid/commit/3c4d2ff8)
+unless the user has made a choice. The WindowManager update skips links and
+broken plists and preserves format, mode, guest ownership and unrelated keys.
+
+From `tools/oneios-tool`, `cargo test --locked -p oneios-fwprep` passed 181
+tests with one private fixture skipped. Host only, no guest boot.
+
 ## Mac volume identifiers
 
 [The Mac UUID format](https://github.com/tiann/iDroid/commit/d554c754)

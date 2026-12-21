@@ -2776,6 +2776,8 @@ The separate `fwprep locale` command handles the
 without altering V54 or custom identities. Mac registry refresh updates
 [old synthetic volume UUIDs](../../docs/port-handoff/fwprep.md#mac-volume-identifiers)
 where the generated value still matches.
+Mac Data and job preparation preserve existing choices when adding
+[desktop preferences](../../docs/port-handoff/fwprep.md#mac-desktop-preferences).
 
 [`clockcheck`](../../docs/port-handoff/clockcheck.md) runs the signed guest test in the stopped
 takeover root with the installed kernel. It checks the 125/3 timebase, session identity,

@@ -64,6 +64,8 @@ The [Mac registry](port-handoff/fwprep.md#mac-volume-identifiers) uses
 
 The [legacy iPhone 14 GB locale](port-handoff/fwprep.md#gb-locale-on-the-iphone-14-profile)
 updates only the stock MPUX3 sales region. V54 keeps its configured identity.
+Separate [Mac defaults](port-handoff/fwprep.md#mac-desktop-preferences) open Finder at home,
+point Safari at its Cryptex and keep a wallpaper tap from moving the windows away.
 
 ## Screen recording
 
