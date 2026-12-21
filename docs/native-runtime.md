@@ -603,6 +603,13 @@ at most 200 ms. Other kills are unchanged. The addresses are those of the shared
 Host-tested only, not booted. Proof lines: `ikernel: pid N (PATH) hangs, iOS's watchdog ends it: REASON`, then
 `ikernel: thread N (PATH pid N): in a call pc ...` and its `frame` lines.
 
+### Bounded diagnostic formatting
+
+[iDroid #4160](https://github.com/tiann/iDroid/commit/0f67e7b4) also applies to the native trap
+backtrace. The stack buffer cursor advances only by the bytes actually written. Truncation
+or a formatting error ends the line at a valid terminator without allocating. The
+`diagnostic_fragments` host test checks truncation, errors and a full buffer. Phone not booted.
+
 ### Call services and BackBoard startup
 
 On S24 Ultra Boot 36 (24B156), the first BackBoard process exited with host signal 6
