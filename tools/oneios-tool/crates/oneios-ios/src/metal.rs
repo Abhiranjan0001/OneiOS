@@ -119,10 +119,12 @@ pub const MESA_PATCHES: &[&str] = &[
 
 pub const CLIENT_ONLY_TARGET: &str = "iPad17,3 24C69";
 
-/// `ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt]`: what build.sh's `stage` changes in the staged copy ROOT. With `rt`, the
+/// `ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt] [--client-only]`: what build.sh's `stage` changes in the staged copy
+/// ROOT. With `client_only` ([`CLIENT_ONLY_TARGET`] only) the plug-in keeps the application client path and none of the
+/// hooks file's compositor addresses (the Tab S9 default; the compositor plug-in is the opt-in). With `rt`, the
 /// plug-in script links the bridge on metal2vulkan-rt (userland/metal/rt/build.sh ios builds it into the place the script
 /// reads) instead of building the old one.
-pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) -> Result<()> {
+pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool, client_only: bool) -> Result<()> {
     let hooks: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(hooks).with_context(|| hooks.display().to_string())?)
             .with_context(|| hooks.display().to_string())?;
@@ -236,12 +238,9 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
     // The plug-in's shared cache addresses: upstream's are the iPad17,3 24A446 cache's.
     let plugin = root.join("drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm");
     let text = std::fs::read_to_string(&plugin).with_context(|| plugin.display().to_string())?;
-    if hooks.get("scope").and_then(|v| v.as_str()) == Some("application-client") {
-        if hooks.get("target").and_then(|v| v.as_str()) != Some(CLIENT_ONLY_TARGET)
-            || hooks.get("anchor").is_some()
-            || hooks.get("replace").is_some()
-        {
-            bail!("the application-client Metal manifest names an unexpected target or includes compositor hooks");
+    if client_only {
+        if hooks.get("target").and_then(|v| v.as_str()) != Some(CLIENT_ONLY_TARGET) {
+            bail!("an application-client Metal plug-in is built only for {CLIENT_ONLY_TARGET}");
         }
         std::fs::write(&plugin, application_client_plugin(&text)?)?;
         println!("metal: staged the iPadOS 27.3 application client without fixed-address compositor hooks");
@@ -2489,6 +2488,20 @@ mod tests {
             "#define ONEIOS_CA_SCALER_CHECKS {0x184434d14ull, 0xb034d834u}",
         ] {
             assert!(b.contains(line), "{b}");
+        }
+        // iPad17,3 24C69, read on a CI runner (metal-hooks.yml): the compositor add-on's addresses
+        let c = hook_defines(&hooks_file("iPad17,3 24C69")).unwrap();
+        for line in [
+            "#define ONEIOS_HOOKS_TARGET \"iPad17,3 24C69\"",
+            "#define ONEIOS_CA_RENDER_SERVER_START 0x18460b350ull",
+            "#define ONEIOS_CA_DEBUG_OPTIONS 0x1edf62d14ull",
+            "#define ONEIOS_CA_OPTION_CA_FORCE_FP16_FRAMEBUFFER 129",
+            "#define ONEIOS_CA_OPTION_CA_ALLOW_EDR_MIRRORING 159",
+            "#define ONEIOS_CA_SCALER_TOKEN 0x1edf5e640ull",
+            "#define ONEIOS_CA_SCALER_VALUE 0x1edf5e648ull",
+            "#define ONEIOS_CA_SCALER_CHECKS {0x184470030ull, 0xd034d774u}",
+        ] {
+            assert!(c.contains(line), "{c}");
         }
         // A hooks file without "scaler" defines 0ull so ScreenRecord.inc skips cleanly
         let minimal = serde_json::json!({"target": "test", "anchor": {"value": "0x180000000"}});

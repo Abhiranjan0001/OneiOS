@@ -247,6 +247,23 @@ NativeAdreno connection and logs its own `native-adreno client N:` lines. The
 IOSurface blit test still runs only in Calculator. Apps other than Calculator
 are host-built only until a tablet session runs them.
 
+From runtime 0.99.31, `ikernel-native-adreno-compositor=1` (default `0`,
+needs `ikernel-native-adreno=1`) also gives NativeAdreno to backboardd, the
+compositor. On iPadOS 27.3 (24C69) the switch then stages the runtime's
+separate compositor add-on, `kernel/24C69/compositor/gpuaddon`, built with
+the QuartzCore addresses of `userland/metal/hooks/iPad17,3-24C69.json`. Those
+addresses were read from the 24C69 shared cache on a GitHub Linux runner by
+the `metal-hooks` workflow (docs/gpu.md section 7). The switch refuses to
+start when the add-on is missing. xnuhost passes `--native-adreno-compositor`
+to iKernel, which then serves `/usr/libexec/backboardd` as well as the listed
+apps, and logs `ikernel: NativeAdreno is available to Calculator and
+backboardd (compositor)`. Scanout stays with Reims: backboardd renders
+its frames through KGSL into the IOSurfaces Reims presents. The default
+add-on and all default settings are unchanged. Not yet run on a tablet:
+check that the home screen draws and updates, look for `native-adreno client
+N:` lines from backboardd's connection, and return to One UI. Set the
+switch back to `0` to restore the Reims compositor.
+
 The Android-side two-buffer readback passed on SM-X710. On 2026-12-21 the
 SM-X710 ran runtime 0.99.26 with iPadOS 27.3 (24C69): Calculator opened its
 native Metal device, imported and mapped a writable IOSurface, retired the

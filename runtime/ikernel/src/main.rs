@@ -186,6 +186,7 @@ mod main_cpp {
             let mut gpu_host: *const c_char = null();
             let mut native_adreno_app: *const c_char = null();
             let mut native_adreno_socket: *const c_char = null();
+            let mut native_adreno_compositor = false;
             let mut scratch: *const c_char = null();
             let mut battery_socket: *const c_char = null();
             let mut torch_socket: *const c_char = null();
@@ -333,6 +334,8 @@ mod main_cpp {
                 } else if eq(a, c"--native-adreno-app") && has {
                     i += 1;
                     native_adreno_app = arg(i);
+                } else if eq(a, c"--native-adreno-compositor") {
+                    native_adreno_compositor = true;
                 } else if eq(a, c"--native-adreno-socket") && has {
                     i += 1;
                     native_adreno_socket = arg(i);
@@ -367,7 +370,11 @@ mod main_cpp {
             if (!native_adreno_app.is_null() || !native_adreno_socket.is_null())
                 && (native_adreno_app.is_null()
                     || native_adreno_socket.is_null()
-                    || !crate::native_adreno::configure(cstr(native_adreno_app), cstr(native_adreno_socket)))
+                    || !crate::native_adreno::configure(
+                        cstr(native_adreno_app),
+                        cstr(native_adreno_socket),
+                        native_adreno_compositor,
+                    ))
             {
                 usage();
             }

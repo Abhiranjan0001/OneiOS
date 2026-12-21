@@ -96,6 +96,9 @@ pub struct Settings {
     pub native_adreno: bool,
     /// ikernel-native-adreno-apps=A,B (Calculator): the apps (`/Applications/A.app/A`) the trial gives NativeAdreno.
     pub native_adreno_apps: String,
+    /// ikernel-native-adreno-compositor=1 (0) also gives NativeAdreno to backboardd, the compositor, with the
+    /// compositor Metal plug-in (a separate add-on: kernel/BUILD/compositor/gpuaddon). Needs ikernel-native-adreno=1.
+    pub native_adreno_compositor: bool,
     /// ikernel-scanout-ubwc=1|0 (1): UBWC scanout in `ikernel-gpuhost` (`0` sets `IKERNEL_SCANOUT_UBWC=0`)
     pub scanout_ubwc: bool,
     /// ikernel-hdr=1 enables negotiated BT.2020 scanout on supported DRM connectors.
@@ -130,6 +133,7 @@ const KEYS: &[&str] = &[
     "ikernel-gpu-trace-draws",
     "ikernel-native-adreno",
     "ikernel-native-adreno-apps",
+    "ikernel-native-adreno-compositor",
     "ikernel-scanout-ubwc",
     "ikernel-hdr",
     "ikernel-jailbreak",
@@ -161,6 +165,7 @@ impl Default for Settings {
             gpu_trace_draws: false,
             native_adreno: false,
             native_adreno_apps: DEFAULT_NATIVE_ADRENO_APPS.to_owned(),
+            native_adreno_compositor: false,
             scanout_ubwc: true,
             hdr: false,
             jailbreak: false,
@@ -244,6 +249,7 @@ impl Settings {
             "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = parse_bool(value)?,
             "ikernel-gpu-trace-draws" => self.gpu_trace_draws = parse_bool(value)?,
             "ikernel-native-adreno" => self.native_adreno = parse_bool(value)?,
+            "ikernel-native-adreno-compositor" => self.native_adreno_compositor = parse_bool(value)?,
             "ikernel-native-adreno-apps" => {
                 if !valid_native_adreno_apps(value) {
                     return Err(KeyError::Bad);
@@ -298,6 +304,7 @@ impl Settings {
                 "ikernel-gpu-trace-draws" => self.gpu_trace_draws = lower.gpu_trace_draws,
                 "ikernel-native-adreno" => self.native_adreno = lower.native_adreno,
                 "ikernel-native-adreno-apps" => self.native_adreno_apps.clone_from(&lower.native_adreno_apps),
+                "ikernel-native-adreno-compositor" => self.native_adreno_compositor = lower.native_adreno_compositor,
                 "ikernel-hdr" => self.hdr = lower.hdr,
                 "ikernel-scanout-ubwc" => self.scanout_ubwc = lower.scanout_ubwc,
                 "ikernel-jailbreak" => self.jailbreak = lower.jailbreak,
@@ -554,6 +561,10 @@ mod tests {
         lower.set("ikernel-native-adreno-apps", "Calculator,MobileNotes").unwrap();
         s.merge_under(&lower);
         assert_eq!(s.native_adreno_apps, "Calculator,MobileNotes");
+        assert!(!s.native_adreno_compositor, "backboardd stays on Reims unless asked");
+        lower.set("ikernel-native-adreno-compositor", "1").unwrap();
+        s.merge_under(&lower);
+        assert!(s.native_adreno_compositor);
     }
 
     #[test]

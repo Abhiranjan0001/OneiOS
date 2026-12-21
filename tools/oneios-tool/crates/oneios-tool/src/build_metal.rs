@@ -54,6 +54,8 @@ pub struct BuildOptions<'a> {
     pub components: &'a [Component],
     pub work: Option<PathBuf>,
     pub external: Option<PathBuf>,
+    /// iPad17,3 24C69's application client alone, without the compositor hooks and the four display files.
+    pub client_only: bool,
 }
 
 struct MetalBuild<'a> {
@@ -69,6 +71,7 @@ struct MetalBuild<'a> {
     path: OsString,
     ar: PathBuf,
     jobs: usize,
+    client_only: bool,
 }
 
 impl<'a> MetalBuild<'a> {
@@ -120,6 +123,7 @@ impl<'a> MetalBuild<'a> {
             path,
             ar,
             jobs: build_jobs(),
+            client_only: options.client_only,
         })
     }
 
@@ -265,7 +269,14 @@ impl<'a> MetalBuild<'a> {
             )?;
         }
         let knows = self.compiler_knows_unused_global()?;
-        metal::stage_edit(&self.staged, &self.hooks, &self.jobs.to_string(), knows, self.runtime == "rt")?;
+        metal::stage_edit(
+            &self.staged,
+            &self.hooks,
+            &self.jobs.to_string(),
+            knows,
+            self.runtime == "rt",
+            self.client_only,
+        )?;
 
         let mut m2v_inputs = vec![self.staged.join("scripts/build-adreno-metal-bridge.py")];
         m2v_inputs.extend(patch_files(&self.staged.join("drivers/AdrenoMetal/bridge/patches"))?);
@@ -283,7 +294,7 @@ impl<'a> MetalBuild<'a> {
 
         let plugin = self.staged.join("drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm");
         for (include, description) in PLUGIN_INCLUDES {
-            if self.target == metal::CLIENT_ONLY_TARGET
+            if self.client_only
                 && matches!(
                     *include,
                     "drivers/brightness/BacklightMode.inc"

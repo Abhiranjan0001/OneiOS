@@ -63,8 +63,21 @@ fn app_programs(apps: &[u8]) -> Option<Vec<Box<[u8]>>> {
     Some(names.iter().map(|app| [b"/Applications/", *app, b".app/", *app].concat().into_boxed_slice()).collect())
 }
 
-pub fn configure(apps: &CStr, socket: &CStr) -> bool {
-    let Some(programs) = app_programs(apps.to_bytes()) else { return false };
+/// The compositor's program, served too when xnuhost passes `--native-adreno-compositor`
+/// (`ikernel-native-adreno-compositor=1`, with the compositor Metal plug-in staged).
+const COMPOSITOR: &[u8] = b"/usr/libexec/backboardd";
+
+/// The programs one session serves: the apps, and with `compositor` backboardd after them.
+fn served_programs(apps: &[u8], compositor: bool) -> Option<Vec<Box<[u8]>>> {
+    let mut programs = app_programs(apps)?;
+    if compositor {
+        programs.push(COMPOSITOR.into());
+    }
+    Some(programs)
+}
+
+pub fn configure(apps: &CStr, socket: &CStr, compositor: bool) -> bool {
+    let Some(programs) = served_programs(apps.to_bytes(), compositor) else { return false };
     if socket.to_bytes().len() < 2 || socket.to_bytes().len() >= 108 || !matches!(socket.to_bytes()[0], b'/' | b'@') {
         return false;
     }
@@ -520,6 +533,10 @@ mod tests {
         for bad in [&b""[..], b",", b"Calculator,", b"A b", b"../x", b"Notes,Notes", b"a,b,c,d,e,f,g,h,i"] {
             assert!(app_programs(bad).is_none(), "{bad:?}");
         }
+        assert_eq!(served_programs(b"Calculator", false).unwrap().len(), 1, "backboardd only when asked");
+        let served = served_programs(b"Calculator", true).unwrap();
+        assert_eq!(&*served[1], b"/usr/libexec/backboardd");
+        assert!(served_programs(b"", true).is_none());
     }
 
     #[test]

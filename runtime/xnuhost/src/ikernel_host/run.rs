@@ -663,16 +663,21 @@ fn run_children(
                 if childlog::wait_for(&mut log, 3000, &banner).is_ok() {
                     // The last argv item names the guest entry point.
                     let end = argv.len() - 1;
-                    argv.splice(
-                        end..end,
-                        [
-                            "--native-adreno-app".into(),
-                            s.native_adreno_apps.clone(),
-                            "--native-adreno-socket".into(),
-                            socket,
-                        ],
+                    let mut na: Vec<String> = vec![
+                        "--native-adreno-app".into(),
+                        s.native_adreno_apps.clone(),
+                        "--native-adreno-socket".into(),
+                        socket,
+                    ];
+                    if s.native_adreno_compositor {
+                        na.push("--native-adreno-compositor".into());
+                    }
+                    argv.splice(end..end, na);
+                    logi!(
+                        "ikernel: NativeAdreno is available to {}{}",
+                        s.native_adreno_apps,
+                        if s.native_adreno_compositor { " and backboardd (compositor)" } else { "" }
                     );
-                    logi!("ikernel: NativeAdreno is available to {}", s.native_adreno_apps);
                 } else {
                     loge!("ikernel: the optional NativeAdreno listener did not become ready");
                 }

@@ -120,6 +120,10 @@ struct MetalOutput {
     /// Reference checkout directory (default: external).
     #[arg(long)]
     external: Option<PathBuf>,
+    /// iPad17,3 24C69 only: the application client alone, without the compositor hooks (the Tab S9 default add-on;
+    /// without it the compositor plug-in, the opt-in ikernel-native-adreno-compositor=1).
+    #[arg(long)]
+    client_only: bool,
 }
 
 #[derive(Args)]
@@ -275,9 +279,11 @@ fn execute(root: &Path, action: Action) -> Result<()> {
                 "Metal: explicitly using legacy 624bab3. Frontends requiring the rt barrier or swizzle ABI will fail to link."
             );
         }
-        let (components, work, external) = match &action {
-            Action::Metal(options) => (options.component.clone(), options.work.clone(), options.external.clone()),
-            _ => (Vec::new(), None, None),
+        let (components, work, external, client_only) = match &action {
+            Action::Metal(options) => {
+                (options.component.clone(), options.work.clone(), options.external.clone(), options.client_only)
+            }
+            _ => (Vec::new(), None, None, false),
         };
         metal_build::build(
             root,
@@ -288,6 +294,7 @@ fn execute(root: &Path, action: Action) -> Result<()> {
                 components: &components,
                 work,
                 external,
+                client_only,
             },
         )?;
         if matches!(action, Action::All(_))

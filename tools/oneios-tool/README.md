@@ -1045,7 +1045,7 @@ oneios-tool ios macho-check [--tbd DIR | --sdk] [--local DYLIB]... [--arch A] FI
 oneios-tool ios tbds [--cache DIR] [--image systemos.img] [--out DIR] [NAME...]   # the guest's .tbd stubs (out/ios27-tbd; an arm64 cache, iOS 16.5's, gives arm64-ios stubs)
 oneios-tool ios tbd-diff [--a-listed] [--show N] A B                            # two stub trees, by what the linker reads
 oneios-tool ios codesign ARGS...                         # `codesign` for the Metal build's scripts (shim/codesign runs it)
-oneios-tool ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt]   # userland/metal/build.sh stage: the staged copy's changes (since 2026-11-23 also: m2v-spare-command-pools.patch and m2v-idle-memory.patch in the bridge's list; since 2026-11-25 the shader fixes 90101, 90102 and their switch 90110 after them, on unless oneios-m2v-shader-fix=0 (since 2026-11-25), then m2v-compile-deadline.patch; turnip-idle-bo-cache.patch and turnip-submit-split.patch in the Mesa list; the camera edits of the frontend (since 2026-11-25 also NativeMetal 3c46b5e: the rebuilt compute function kept until the reflection is read); the command pool and GPU memory rows' calls in the plug-in; with --rt, METAL_RUNTIME=rt: the plug-in script links userland/metal/rt's bridge and does not build the old one)
+oneios-tool ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt] [--client-only]   # userland/metal/build.sh stage: the staged copy's changes (since 2026-11-23 also: m2v-spare-command-pools.patch and m2v-idle-memory.patch in the bridge's list; since 2026-11-25 the shader fixes 90101, 90102 and their switch 90110 after them, on unless oneios-m2v-shader-fix=0 (since 2026-11-25), then m2v-compile-deadline.patch; turnip-idle-bo-cache.patch and turnip-submit-split.patch in the Mesa list; the camera edits of the frontend (since 2026-11-25 also NativeMetal 3c46b5e: the rebuilt compute function kept until the reflection is read); the command pool and GPU memory rows' calls in the plug-in; with --rt, METAL_RUNTIME=rt: the plug-in script links userland/metal/rt's bridge and does not build the old one)
 oneios-tool ios metal-record ROOT BUNDLE RECORD HOOKS TARGET   # build.sh finish: NativeAdrenoMetal.build.json
 oneios-tool ios bundle-record ROOT BUNDLE RECORD TARGET [NAME[=COMMIT]...]   # package.sh 3c: an A56 bundle's build record (CDHashes, pins)
 oneios-tool image a56-gpu-place --stage STAGE --out DIR   # the app at Update the kernel: an iOS 16.5 set's kernel.kc.gpuaddon, owner-trust.json, manifest.json
@@ -5025,6 +5025,14 @@ comma-separated list of 1 to 8 distinct app names (default `Calculator`, never
 `ikernel-native-adreno=1`, passing `ikernel-native-adreno-apps` when set.
 Each iPadOS build needs its own add-on. The `-check` form performs read-only
 validation.
+
+With `ikernel-native-adreno-compositor=1` on iPadOS 27.3 (24C69) the switch
+passes the runtime's `kernel/24C69/compositor/gpuaddon` instead: the plug-in
+built with the QuartzCore hooks of `userland/metal/hooks/iPad17,3-24C69.json`.
+The default `kernel/24C69/gpuaddon` is built with `build guest metal --client-only`
+(the application client alone; `ios metal-stage-edit --client-only` makes that
+edit, and refuses any target but iPad17,3 24C69). Without `--client-only` the
+24C69 build stages the full plug-in, as every other target does.
 
 ### Native iDroid and Metal source selection
 

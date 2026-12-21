@@ -2525,7 +2525,13 @@ if [ "$P_MODEL:$ENGINE:$I_BUILD" = "SM-X710:ikernel:24A446" ] || [ "$P_MODEL:$EN
     if [ "$(takeover_conf ikernel-native-adreno)" = 1 ]; then
         checking "Checking Tab S9 NativeAdreno Metal..."
         addon="$STAGE/runtime/kernel/$I_BUILD/gpuaddon"
-        if [ ! -f "$addon" ] && [ "$I_BUILD" = "24C69" ] && [ -f "$STAGE/runtime/kernel/24A446/gpuaddon" ]; then
+        if [ "$(takeover_conf ikernel-native-adreno-compositor)" = 1 ] && [ "$I_BUILD" = "24C69" ]; then
+            # The opt-in compositor plug-in: backboardd uses NativeAdreno too (xnuhost reads the same switch).
+            # 24A446's add-on already carries that build's compositor hooks.
+            addon="$STAGE/runtime/kernel/24C69/compositor/gpuaddon"
+            [ -f "$addon" ] || refuse "Missing the iPadOS 27.3 compositor NativeAdrenoMetal add-on. Use runtime 0.99.31 or newer, or set ikernel-native-adreno-compositor=0."
+            echo "Note: NativeAdreno compositor trial: backboardd renders through KGSL on iPadOS 27.3."
+        elif [ ! -f "$addon" ] && [ "$I_BUILD" = "24C69" ] && [ -f "$STAGE/runtime/kernel/24A446/gpuaddon" ]; then
             echo "Note: using iPad17,3 24A446 NativeAdrenoMetal add-on for the app-only trial on 24C69."
             addon="$STAGE/runtime/kernel/24A446/gpuaddon"
         fi

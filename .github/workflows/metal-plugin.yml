@@ -41,6 +41,10 @@ on:
         required: false
         type: string
         default: 'iPhone18,2 24B156'
+      client_only:
+        description: Build iPad17,3 24C69's application client alone, without the compositor hooks (the Tab S9 default add-on)
+        type: boolean
+        default: false
       metal_artifact:
         description: Name of the generated Metal artifact
         type: string
@@ -550,6 +554,7 @@ jobs:
         env:
           ONEIOS_METAL_TARGET: ${{ inputs.target }}
           JOBS: "6"
+          CLIENT_ONLY: ${{ inputs.client_only && '--client-only' || '' }}
         run: |
           set -euo pipefail
           cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
@@ -557,7 +562,8 @@ jobs:
           "$tool" build guest metal-rt source
           # The RT worktree selects the pinned nightly via its rust-toolchain.toml.
           (cd out/m2v-rt/src && rustup component add rust-src)
-          "$tool" build guest metal --device "${ONEIOS_METAL_TARGET%% *}" --build "${ONEIOS_METAL_TARGET##* }" --out out/userland 2>&1 | tee metal-build.log
+          # shellcheck disable=SC2086 # CLIENT_ONLY is empty or one flag
+          "$tool" build guest metal --device "${ONEIOS_METAL_TARGET%% *}" --build "${ONEIOS_METAL_TARGET##* }" $CLIENT_ONLY --out out/userland 2>&1 | tee metal-build.log
       - name: Build the capture plug-in for the same guest runtime
         if: startsWith(inputs.target, 'iPhone18,2 ')
         timeout-minutes: 10

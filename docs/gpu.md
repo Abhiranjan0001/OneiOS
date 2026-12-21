@@ -2529,6 +2529,16 @@ copies `System/Library/Caches/com.apple.dyld` out with `image apfs-copy` and run
 days) leaves the runner; the hooks file is written from it by hand. It runs on a push that changes the workflow,
 or by hand with another `profile`.
 
+**iPadOS 27.3 (24C69)** has its own hooks file, `userland/metal/hooks/iPad17,3-24C69.json` (cache UUID
+`432560B2-4582-3C23-8972-95A6ABF33768`), from that workflow's runs 50757737389 and 50758976575.
+`_CARenderServerStart` is `0x18460b350`, `framebuffer_pixel_format` `0x184388300` with its `tbnz` (the same word
+`0x37000608`) at `0x1843883f0`, `_ca_debug_options` `0x1edf62d14` with CA_FORCE_FP16_FRAMEBUFFER 129 and
+CA_ALLOW_EDR_MIRRORING 159 (as in 24B156: the names' pointers are 30 entries apart, and framebuffer_pixel_format reads
+`+0x81` and `+0x9f`). The FP16 headroom float framebuffer_pixel_format reads is `debug_values[83]` here (81 in
+24B156). The scaler checks are the same three sites as 24B156's. The Tab S9 default add-on does not use these
+addresses (`build guest metal --client-only`); the opt-in compositor add-on does (docs/tab-s9.md,
+`ikernel-native-adreno-compositor`). Host-tested (`the_defines_are_the_targets`); not yet run on a tablet.
+
 **iOS 27.2.1 (24B156)** has its own hooks file, `userland/metal/hooks/iPhone18,2-24B156.json` (cache UUID
 `78B55CFF-20F4-3A39-81AF-B6530B7E9789`, read 2026-11-25 from 24B156's SystemOS cryptex with `image apfs-copy`, then
 `oneios-tool sym find`, `sym find --no-index` for the data symbols and `sym dis` of the three functions; no `ipsw`).

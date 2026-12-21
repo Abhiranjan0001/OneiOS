@@ -92,6 +92,9 @@ pub enum Command {
         /// userland/metal/rt/build.sh ios put in build/adreno-metal-bridge/ios27, and does not build the old one
         #[arg(long)]
         rt: bool,
+        /// The application client of iPad17,3 24C69 alone: no compositor hooks (the Tab S9 default add-on)
+        #[arg(long)]
+        client_only: bool,
     },
     /// userland/metal/build.sh's `finish`: NativeAdrenoMetal.build.json (the environment is scripts/ios/env.sh's)
     MetalRecord {
@@ -200,8 +203,8 @@ fn run(command: Command) -> anyhow::Result<i32> {
             },
         ),
         Command::TbdDiff { a, b, a_listed, show } => diff::run(&a, &b, a_listed, show),
-        Command::MetalStageEdit { root, hooks, jobs, knows, rt } => {
-            metal::stage_edit(&root, &hooks, &jobs, knows == "1", rt).map(|()| 0)
+        Command::MetalStageEdit { root, hooks, jobs, knows, rt, client_only } => {
+            metal::stage_edit(&root, &hooks, &jobs, knows == "1", rt, client_only).map(|()| 0)
         }
         Command::MetalRecord { root, bundle, record, hooks, target } => {
             metal::record(&root, &bundle, &record, &hooks, &target).map(|()| 0)

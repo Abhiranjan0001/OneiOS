@@ -1,4 +1,37 @@
 {
   "target": "iPad17,3 24C69",
-  "scope": "application-client"
+  "cache_uuid": "432560B2-4582-3C23-8972-95A6ABF33768",
+  "source": "external/NativeMetal b0d6a07 NativeAdrenoMetalPlugin.mm, whose constants are the iPad17,3 24A446 cache's",
+  "how": "iPadOS 27.3's SystemOS cryptex (profiles/ipados-27.3-iPad17,3.toml) read on a GitHub Linux runner by .github/workflows/metal-hooks.yml (runs 50757737389 and 50758976575, 2026-12-21): `oneios-tool build fetch --only systemos`, `image apfs-copy` of System/Library/Caches/com.apple.dyld, then `sym find --no-index`, `sym dis`, `sym cstr`, `sym ptrs` and `sym refs`; the option numbers from the distance of the two names' pointers in init_debug's table (30 entries of 8 bytes) and the offsets framebuffer_pixel_format reads; docs/gpu.md section 7",
+  "anchor": {"symbol": "_CARenderServerStart", "upstream": "0x1846dce88", "value": "0x18460b350"},
+  "branch": {"address": "0x1843883f0", "word": "0x37000608", "what": "tbnz w8, #0 in CA::WindowServer::IOMFBDisplay::framebuffer_pixel_format (0x184388300), after ldrb of is_virtualized"},
+  "replace": [
+    {"upstream": "0x1e7021014", "value": "0x1edf62bbc", "what": "debug_values[21], CA_DISPLAY_EDR_HEADROOM (float); debug_values is 0x1edf62b68; read by Display::edr_headroom at 0x18434689c"},
+    {"upstream": "0x1e7021104", "value": "0x1edf62cb4", "what": "the FP16 minimum headroom float framebuffer_pixel_format reads (debug_values[83] here, [81] in 24B156); read at 0x184388350"},
+    {"upstream": "0x1e702116c", "value": "0x1edf62d14", "what": "_ca_debug_options; +129 CA_FORCE_FP16_FRAMEBUFFER (read at 0x18438838c), +159 CA_ALLOW_EDR_MIRRORING (read at 0x184388398): the options' numbers below"},
+    {"upstream": "0x1e701bdd9", "value": "0x1edf5d8f1", "what": "CADeviceIsVirtualized::is_virtualized (byte); stored by the block at 0x184469594, read at 0x1843883ec"},
+    {"upstream": "0x1e7020780", "value": "0x1edf5f0b8", "what": "CADeviceIsVirtualized::once (dispatch_once token); read at 0x1843883dc"},
+    {"upstream": "0x1e9021680", "value": "0x1e2240740", "what": "the constant CFString the block at 0x184469594 passes to MobileGestalt (a diagnostic note reads its text)"},
+    {"upstream": "0x184461838", "value": "0x184388300", "what": "framebuffer_pixel_format (named in comments)"},
+    {"upstream": "0x184461928", "value": "0x1843883f0", "what": "framebuffer_pixel_format's branch (only patched with the boot argument sheng-fb-bgra=1); the same word, 0xc0 bytes before its target as in 24A446"}
+  ],
+  "options": {"base": "0x1e702116c", "what": "QuartzCore's bool debug options: init_debug stores option N at _ca_debug_options + N (the plug-in writes and reads two of them, DisplayWide.inc one); the two have the numbers they have in 24B156 (the names' pointers 0x1e05bf390 and 0x1e05bf480 are 30 entries apart)", "bool": [
+    {"name": "CA_FORCE_FP16_FRAMEBUFFER", "upstream": 128, "value": 129, "what": "read by framebuffer_pixel_format at 0x18438838c"},
+    {"name": "CA_ALLOW_EDR_MIRRORING", "upstream": 156, "value": 159, "what": "read by framebuffer_pixel_format at 0x184388398"}
+  ]},
+  "scaler": {
+    "what": "CA::ScalerUtil::get_io_service() dispatch_once token, io_service_t, and the three QuartzCore adrp+ldr/str pairs checked by ScreenRecord.inc before opening the scaler gate (oneios-screenrec=1): the get_io_service block's store, IOMFBDisplay::copy_surface's and IOMFBDisplay::clone_update's loads, as in 24B156",
+    "token": "0x1edf5e640",
+    "value": "0x1edf5e648",
+    "checks": [
+      {"address": "0x184470030", "word": "0xd034d774"},
+      {"address": "0x184470034", "word": "0xb9064a80"},
+      {"address": "0x1844f0ce4", "word": "0xd034d368"},
+      {"address": "0x1844f0ce8", "word": "0xb9464908"},
+      {"address": "0x1846e647c", "word": "0x9034c3c8"},
+      {"address": "0x1846e6480", "word": "0xb9464908"}
+    ]
+  },
+  "same": [],
+  "no_address": "RenderBox, WebGPU and ANGLE are told a GPU family by the caller's image path (dladdr), no address. The CADeviceIsVirtualized block (0x184469594 here) is named in comments only. The frontend's quartzCoreCallers diagnostic holds offsets of the iOS 17 (21H461) QuartzCore; it only reads, inside QuartzCore's image, and is left as upstream has it. The plug-in is built from this file only with `build guest metal` without --client-only (the opt-in compositor add-on, ikernel-native-adreno-compositor=1); the Tab S9 default add-on is built with --client-only and uses none of these addresses."
 }
