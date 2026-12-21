@@ -117,6 +117,15 @@ pub enum CameraLenses {
 pub enum Command {
     /// Quarantine the generated ambient ClockPoster cache after repeated missing-descriptor crashes (iOS stopped).
     RepairAmbientClock,
+    /// Move the stopped V54 guest's icon cache aside so iOS can rebuild it on the next boot.
+    RebuildIcons {
+        /// Put the saved cache back, preserving a replacement if iOS generated one.
+        #[arg(long)]
+        restore: bool,
+        /// Run in the installed phone tool.
+        #[arg(long, hide = true)]
+        local: bool,
+    },
     /// Park takeover Mesa and Reims caches for a cold boot, or restore them after return.
     ColdGpuCache {
         /// Put the original caches back and retain the test caches separately.
@@ -2190,6 +2199,12 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         }
         return prepare_v54::upgrade::prepare(stage, build.as_deref().context("missing --build")?).map(|_| 0);
     }
+    if let Command::RebuildIcons { local: true, restore } = &command {
+        if serial.is_some() {
+            bail!("choose --local or --serial");
+        }
+        return prepare_v54::icons(Path::new(crate::adb::STAGE), *restore).map(|_| 0);
+    }
     if let Command::PrepareV54 { local: Some(stage), check, repair } = &command {
         if serial.is_some() {
             bail!("choose --local or --serial");
@@ -2271,6 +2286,13 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::Run { opts, timeout, program } => run(&adb, &opts, &program, timeout),
         Command::Boot { opts, gpu, extra } => boot(&adb, &opts, gpu, &extra).map(|_| 0),
         Command::Stop => stop(&adb).map(|_| 0),
+        Command::RebuildIcons { restore, .. } => {
+            adb.refuse_in_session()?;
+            let opt = if restore { " --restore" } else { "" };
+            let cmd = format!("pidof xnuhost ikernel >/dev/null 2>&1 && {{ echo 'stop iOS first'; exit 2; }}; {}/runtime/bin/oneios-tool phone ikernel rebuild-icons --local{opt}",crate::adb::STAGE);
+            print!("{}", adb.root_ok(&cmd, "moving the V54 icon cache")?);
+            Ok(0)
+        }
         Command::RepairAmbientClock => {
             adb.refuse_in_session()?;
             let reply = adb.root_ok(AMBIENT_CLOCK_REPAIR, "quarantining invalid ambient clock cache")?;

@@ -2859,6 +2859,10 @@ and the plists and icons use 0644. The two packaged `OneiOS.app` icons use
 `-2x` and `-3x` in place of `@2x` and `@3x` for compatibility with OneOS.
 Apply a staged kit with `phone ikernel prepare-v54`. This restores the iOS icon names.
 
+`oneios-tool phone ikernel rebuild-icons` parks the entire V54 icon cache with
+iOS stopped. Stage the matching Android CLI first. Use `--restore` for
+[rollback](../../docs/userland.md#persistent-icon-recovery) without losing a replacement.
+
 `oneios-tool phone ikernel repair-ambient-clock` moves the broken V54 ClockPoster tree to a private
 backup with iOS stopped. It requires two matching crashes in the session log, ambient configurations
 without descriptor identifiers and empty descriptor directories. It leaves SQLite alone. See

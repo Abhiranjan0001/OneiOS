@@ -1468,6 +1468,28 @@ financed retained their process IDs across an 84.7 second AOD cycle. Neither Boo
 watchdog kill recurred in the first four minutes. The log showed no NFC retry loop.
 This does not establish payment or account functionality.
 
+## Persistent icon recovery
+
+For persistent placeholders or the same icon on unrelated apps, return to One UI.
+Use matching host and staged Android tools. Run `oneios-tool phone ikernel rebuild-icons`
+once on a stopped, verified V54 root and switch normally. The command takes the
+preparation lock and moves the complete `com.apple.IconsCache` directory, index
+and bitmaps together, from
+`private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches`
+to `/data/local/tmp/oneios/icon-recovery/com.apple.IconsCache`. It refuses linked
+paths, a custom root, interrupted firmware selection and an existing backup.
+It leaves SpringBoard layouts, installed apps and GPU access untouched. Check
+the affected icons after the next unlocked launch and again after a restart.
+
+To roll back while stopped, run `oneios-tool phone ikernel rebuild-icons --restore`.
+If iOS has already built a replacement this exchanges the two directories, so
+the printed backup then holds the replacement. Keep that directory until the
+restored cache is verified. This adapts [iDroid #4126](https://github.com/tiann/iDroid/commit/2a991cbc)
+without its one-boot GPU restriction. A denied `iconservicesagent` device previously
+left OneiOS with missing icons. The Linux phone suite passed 288 tests, four
+ignored, including backup collision, atomic rollback, symlinks and unknown roots.
+Host tested only, no claim that every rendering issue is a stale cache.
+
 ## Ambient clock recovery
 
 Boot 29 on the S24 Ultra (24B156) recorded 38 PosterBoard assertions in ambient role setup.
