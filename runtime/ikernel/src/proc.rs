@@ -196,7 +196,9 @@ fn fork_guest() -> libc::pid_t {
     trap::necp_before_fork();
     let gpu_pool = gpu::before_fork();
     let placement = crate::home_cores::before_fork();
+    let gnss = crate::gnss::before_fork();
     let (child, saved_errno) = aio.fork();
+    gnss.after_fork(child == 0);
     drop(placement);
     gpu::after_fork(gpu_pool, child == 0);
     if child == 0 {
@@ -4295,6 +4297,10 @@ pub fn task_suspend_resume(task: c_int, suspend: bool) -> c_int {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn fork_guest_for_test() -> libc::pid_t {
+        fork_guest()
+    }
 
     #[test]
     fn kill_refuses_signal_numbers_outside_the_guest_range() {

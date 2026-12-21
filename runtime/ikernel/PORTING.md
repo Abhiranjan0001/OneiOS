@@ -30,6 +30,13 @@ with an empty queue. Mach receive notifications carry the registration generatio
 through the IPC watcher so stale callbacks cannot activate a recycled knote.
 See [playback validation](../../docs/port-handoff/boot45-playback.md).
 
+## GNSS at fork
+
+OneiOS adapts [iDroid #4162](https://github.com/tiann/iDroid/pull/4162) to the
+[guest GNSS transport](../../docs/port-handoff/idroid-gnss-fork.md). Guest fork
+and spawn take the socket, descriptor and fix locks across the host fork. The
+child keeps its inherited descriptors and starts with an empty fix and status cache.
+
 ## Conventions
 
 - One Rust module per C++ file pair: `kernel/foo.cpp` + `kernel/foo.h` -> `src/foo.rs`. C++ namespaces
