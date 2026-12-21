@@ -448,6 +448,77 @@ pub(crate) fn is_hot_gpu_thread_comm(comm: &[u8]) -> bool {
         || comm.starts_with(b"rgfx-lane-ui")
 }
 
+/// Linux's online and Cpus_allowed_list files use comma-separated CPU numbers and ranges.
+/// A partial parse must never be mistaken for a complete online snapshot.
+fn cpu_list(text: &str) -> Option<libc::cpu_set_t> {
+    let mut mask = unsafe { std::mem::zeroed() };
+    for token in text.trim().split(',') {
+        let (lo, hi) = token.split_once('-').unwrap_or((token, token));
+        let lo = lo.parse::<usize>().ok()?;
+        let hi = hi.parse::<usize>().ok()?;
+        if lo > hi || hi >= libc::CPU_SETSIZE as usize {
+            return None;
+        }
+        for cpu in lo..=hi {
+            // SAFETY: the range is within cpu_set_t.
+            unsafe { libc::CPU_SET(cpu, &mut mask) };
+        }
+    }
+    Some(mask)
+}
+
+/// A pinned leader can see fewer CPUs than its siblings. Keep the union of live thread masks,
+/// ignoring stale offline bits. Stop enumerating tasks as soon as the online set is covered.
+fn process_allowed_cpus(
+    online: Option<libc::cpu_set_t>,
+    mut masks: impl Iterator<Item = libc::cpu_set_t>,
+    status: impl FnOnce() -> Option<libc::cpu_set_t>,
+) -> Option<libc::cpu_set_t> {
+    let Some(first) = masks.next().or_else(status) else { return online };
+    let mut allowed = unsafe { std::mem::zeroed() };
+    // One scratch list for the entire walk. Missing online data requires the full thread union.
+    let mut remaining: Vec<_> = (0..libc::CPU_SETSIZE as usize)
+        .filter(|&cpu| online.as_ref().is_none_or(|m| unsafe { libc::CPU_ISSET(cpu, m) }))
+        .collect();
+    for mask in std::iter::once(first).chain(masks) {
+        // SAFETY: only representable indices enter remaining.
+        remaining.retain(|&cpu| unsafe {
+            if !libc::CPU_ISSET(cpu, &mask) {
+                return true;
+            }
+            libc::CPU_SET(cpu, &mut allowed);
+            false
+        });
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    Some(allowed)
+}
+
+fn gpu_allowed_cpus() -> Option<libc::cpu_set_t> {
+    let online = std::fs::read_to_string("/sys/devices/system/cpu/online").ok().and_then(|s| cpu_list(&s));
+    let pid = std::process::id();
+    let masks = std::fs::read_dir("/proc/self/task").into_iter().flatten().filter_map(|entry| {
+        let tid = entry.ok()?.file_name().to_str()?.parse::<i32>().ok()?;
+        // A task could have exited and its TID been reused in a different process. Signal 0 only
+        // checks membership. Ignore threads that disappear before we can read their affinity.
+        unsafe {
+            if libc::syscall(libc::SYS_tgkill, pid, tid, 0) != 0 {
+                return None;
+            }
+            let mut mask = std::mem::zeroed::<libc::cpu_set_t>();
+            (libc::sched_getaffinity(tid, std::mem::size_of_val(&mask), &mut mask) == 0).then_some(mask)
+        }
+    });
+    process_allowed_cpus(online, masks, || {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()?
+            .lines()
+            .find_map(|s| cpu_list(s.strip_prefix("Cpus_allowed_list:")?))
+    })
+}
+
 /// Normal-CFS `(nice, uclamp_min, pin_p_cores)` profile for a `gpulink` connection thread based on the guest client.
 fn client_thread_profile(compositor: bool, draws_poster: bool, name: &str) -> (i32, u32, bool) {
     let comm = comm_of(name);
@@ -512,23 +583,9 @@ impl GpuPerf {
             max_khz: i64,
             mask: libc::cpu_set_t,
         }
-        // A pinned creator can see fewer CPUs than other threads in this process.
-        let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        let mut known = false;
-        for entry in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
-            let Some(tid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
-            let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-            unsafe {
-                if libc::sched_getaffinity(tid, std::mem::size_of_val(&mask), &mut mask) == 0 {
-                    known = true;
-                    for cpu in 0..libc::CPU_SETSIZE as usize {
-                        if libc::CPU_ISSET(cpu, &mask) {
-                            libc::CPU_SET(cpu, &mut allowed);
-                        }
-                    }
-                }
-            }
-        }
+        // This host plans once at device startup. Queue creation and client boosts reuse p_mask
+        // without rescanning affinities or checking witness TIDs during the placement cooldown.
+        let allowed = gpu_allowed_cpus();
         let mut pols: Vec<Pol> = Vec::new();
         let mut min_khz: i64 = 0;
         let mut max_khz: i64 = 0;
@@ -568,7 +625,7 @@ impl GpuPerf {
                     for c in a..=b {
                         if c >= 0 && (c as usize) < libc::CPU_SETSIZE as usize {
                             unsafe {
-                                if (!known || libc::CPU_ISSET(c as usize, &allowed))
+                                if allowed.as_ref().is_none_or(|m| libc::CPU_ISSET(c as usize, m))
                                     && !libc::CPU_ISSET(c as usize, &mask)
                                 {
                                     libc::CPU_SET(c as usize, &mut mask);
@@ -7167,6 +7224,77 @@ mod tests {
         assert_eq!(unsafe { load32(ring.add(K_PRODUCER_WAITING)) }, 0);
         batch.join().unwrap();
         observer.join().unwrap();
+    }
+
+    fn cpu_ids(mask: libc::cpu_set_t) -> Vec<usize> {
+        (0..libc::CPU_SETSIZE as usize).filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &mask) }).collect()
+    }
+
+    #[test]
+    fn placement_stops_task_enumeration_as_soon_as_online_cpus_are_covered() {
+        let mut visited = 0;
+        let masks = (0..64).map(|_| {
+            visited += 1;
+            cpu_list("0-7").unwrap()
+        });
+        let all = process_allowed_cpus(cpu_list("0-7\n"), masks, || panic!("live thread available")).unwrap();
+        assert_eq!(cpu_ids(all), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(visited, 1);
+
+        // A pinned leader and a sibling together have seven CPUs, but one is offline.
+        let mut masks = ["7", "0-5", "4,6", "0-7"].into_iter().map(|s| cpu_list(s).unwrap());
+        let all = process_allowed_cpus(cpu_list("0-6"), &mut masks, || None).unwrap();
+        assert_eq!(cpu_ids(all), [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(masks.len(), 1);
+    }
+
+    #[test]
+    fn placement_takes_full_union_without_online_data_and_uses_status_only_without_tasks() {
+        for text in ["", "0-3,broken", "3-1", "1-", "2,"] {
+            assert!(cpu_list(text).is_none());
+        }
+        assert!(cpu_list(&format!("0-{}", libc::CPU_SETSIZE)).is_none());
+        let masks = ["3", "1,3", "0,7"].into_iter().map(|s| cpu_list(s).unwrap());
+        let allowed = process_allowed_cpus(None, masks, || panic!("leader would hide siblings")).unwrap();
+        assert_eq!(cpu_ids(allowed), [0, 1, 3, 7]);
+        let fallback = process_allowed_cpus(cpu_list("0-6"), std::iter::empty(), || cpu_list("\t4-7\n")).unwrap();
+        assert_eq!(cpu_ids(fallback), [4, 5, 6]);
+        let online = process_allowed_cpus(cpu_list("0-2"), std::iter::empty(), || None).unwrap();
+        assert_eq!(cpu_ids(online), [0, 1, 2]);
+        assert!(process_allowed_cpus(None, std::iter::empty(), || None).is_none());
+    }
+
+    #[test]
+    fn placement_restricted_cpuset_burst_skips_thread_discovery_during_cooldown() {
+        // Android restricts the process to 0-6 of 0-7. No single mask covers all online CPUs.
+        let mut visited = 0;
+        let masks = (0..64).map(|tid| {
+            visited += 1;
+            cpu_list(if tid == 0 { "6" } else { "0-6" }).unwrap()
+        });
+        let allowed = process_allowed_cpus(cpu_list("0-7"), masks, || None).unwrap();
+        assert_eq!(cpu_ids(allowed), [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(visited, 64);
+
+        let mut scan = PlacementScan::default();
+        let start = Instant::now();
+        let mut discoveries = Vec::new();
+        let mut attempts = Vec::new();
+        for ms in (0..=300).step_by(10).chain([499, 500]) {
+            scan.refresh(
+                start + Duration::from_millis(ms),
+                || {
+                    discoveries.push(ms);
+                    Ok([(100, b"gpu-service".to_vec()), (101, b"rgfx-q-bg".to_vec())].into_iter())
+                },
+                |tid| {
+                    attempts.push((ms, tid));
+                    true
+                },
+            );
+        }
+        assert_eq!(discoveries, [0, 500]);
+        assert_eq!(attempts, [(0, 100)]);
     }
 
     #[test]

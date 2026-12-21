@@ -3618,7 +3618,18 @@ Check XR10 translucency after surface reuse.
 The ADPF worker creates both sessions with three quarters of the panel period and caps each roster at
 31 threads. Only the guest report can grow to reflect measured CPU time on an active app main thread.
 The compositor and SpringBoard are excluded from this measurement. The worker rotates through candidates
-and keeps one schedstat descriptor open. Placement intersects CPU policies with the union of task masks.
+and keeps one schedstat descriptor open.
+
+At GPU startup, CPU placement combines the affinity masks of live threads and intersects the
+result with online CPUs. The scan stops when every online CPU is covered. A pinned leader
+cannot hide a wider sibling. If no thread mask is readable, the host falls back to the process
+status mask, then to the online list. With no online list it scans all the tasks.
+This carries over [iDroid's CPU discovery changes](https://github.com/tiann/iDroid/commit/74917edc8738b4752c5c040e499995782de09186).
+The Rust host plans once per device startup. New GPU clients reuse that plan, and queue
+creation looks for new threads at most once every 500 ms. The plan does not expand if
+Android later widens the cpuset. In host tests an unrestricted 64-thread list needed one
+affinity read and a restricted list needed 64, with no repeat discovery during the cooldown.
+
 Host-tested only. Compare frame hint session sizes, frame intervals, Maps delivery times and thermal
 lines during identical pans. The report alone does not establish a frame rate improvement.
 
