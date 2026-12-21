@@ -7,6 +7,7 @@ pub mod router; // iOS intensity and sharpness onto the actuator: primitives, si
 mod vibrator; // haptics/haptic.c: the vibrator HAL backend
 
 pub use haptic::{find, map, set_native_impacts, Errno, Haptic, HapticBackend, HapticStats, Impact};
+pub use router::set_compose;
 
 #[cfg(test)]
 pub(crate) mod test_haptic; // tests/test_bridges.c's test_haptic

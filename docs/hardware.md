@@ -2866,13 +2866,18 @@ intensity change, so a swelling pattern restarted the motor many times a second.
 **The router** (`runtime/bridges/haptics/router.rs`, on the bridge's one worker; `Haptic::transient`, `sustain`,
 `level`) keeps iOS's two numbers, Core Haptics' intensity and sharpness (0..1). The detector's taps take their
 sharpness from the waveform's pitch (logarithmic, 80 Hz soft to 230 Hz sharp [I]).
-- **Transient on a HAL that composes** (`IVibrator` `CAP_COMPOSE_EFFECTS`, `getSupportedPrimitives`): the vendor's
-  calibrated primitive that fits: sharp and light `LIGHT_TICK`, sharp `CLICK`, soft `THUD` or `LOW_TICK`, falling
-  back to the ones the HAL has; scale = intensity^0.8 (at least 0.05). It ends by itself, like a native impact, so no
-  late `off()` interrupts One UI. After 3 failed compositions the session plays sine shapes.
-- **Transient on the evdev sine** (the S24 Ultra's default, `sec_vibrator_inputff`) or a HAL without composition:
-  length 9 ms (sharp) to 24 ms (soft), times 0.8..1.2 with the intensity; period 5 ms (200 Hz) sharp to 8 ms
-  (125 Hz) soft; level 40 + 215 x intensity^0.65.
+- **Transient on a Treble vibrator HAL** (`hw-backend-haptics=treble`, the S26 Ultra and S26 default): uses the
+  verified `on(length_ms) + setAmplitude(level / 255)` path with the router's sharpness-shaped duration (9..24 ms)
+  and perceptual level (40..255, amplitude 0.16..1.0). On Galaxy S26 Ultra (`SM-S948B`, runtime 0.1.109, issue #464),
+  Samsung's `IVibrator` v3 (capabilities `0x3c`) advertised `CAP_COMPOSE_EFFECTS` and accepted all 51 `compose()`
+  calls (`LOW_TICK`/`LIGHT_TICK`, 20 ms, scales 0.07..0.45, 0 failures) with no felt vibration, whereas `on(ms) +
+  setAmplitude()` was physically verified working (`5ed9d822`). HAL composition (`IVibrator::compose`) is therefore
+  opt-in via `ONEIOS_HAPTIC_COMPOSE=1` (minimum scale 0.20, falling back to `on() + setAmplitude()` after 3 errors).
+  `Vibrator` also tracks `pending_play` across `upload()` -> `play()` so a sustain starting after a transient never
+  sends a premature `setAmplitude()` to an idle motor before `on()`.
+- **Transient on the evdev sine** (the S24 Ultra's default, `sec_vibrator_inputff`, unchanged) or a HAL without
+  composition: length 9 ms (sharp) to 24 ms (soft), times 0.8..1.2 with the intensity; period 5 ms (200 Hz) sharp to
+  8 ms (125 Hz) soft; level 40 + 215 x intensity^0.65.
 - **Continuous events:** started once at full scale and given their level through `FF_GAIN` (evdev) or `setAmplitude`
   (HAL); a later level only re-levels the running effect (`HapticBackend::amplitude`). The next upload sets `FF_GAIN`
   back to 10000. xnuhost's sink re-arms the 3 s event every 1.5 s while iOS keeps it going; the detector's end (100 ms
@@ -2891,11 +2896,14 @@ after failed compositions), `cargo test -p xnuhost --lib -- ikernel_host::haptic
 through the detector and the sink), and `tests/hal_binder.rs` against the fake vibrator HAL (`compose` parcels,
 `setAmplitude` with no second `on()`).
 
-**Phone proof (not booted; stage `bin/xnuhost`):** on the S24 Ultra, keyboard taps, toggles and picker ticks feel
-short and crisp, heavy impacts and soft notifications longer and duller; `haptics: effect N played ... (Transient: ...
-sharpness N)` lines with lengths and periods that vary; during a ringtone or a Core Haptics pattern the counter line's
-`re-levels` climbs while `effects played` stays small. With `hw-backend-haptics=treble`, `haptics: router: transients
-as composed primitives` names what Samsung's HAL composes ([U] whether it advertises composition).
+**Phone proof (host-tested only, not yet booted after the `ONEIOS_HAPTIC_COMPOSE` fix; stage `bin/xnuhost`):** on
+the S24 Ultra (evdev, unchanged), keyboard taps, toggles and picker ticks feel short and crisp, heavy impacts and
+soft notifications longer and duller; `haptics: effect N played ... (Transient: ... sharpness N)` lines with lengths
+and periods that vary; during a ringtone or a Core Haptics pattern the counter line's `re-levels` climbs while
+`effects played` stays small. On the S26 Ultra (`hw-backend-haptics=treble`), `xnuhost.log` logs `haptics: router:
+HAL advertises composition (0x3c), using on()+setAmplitude for transients (ONEIOS_HAPTIC_COMPOSE=1 to opt in)` and
+`haptics: effect N played on the vibrator HAL: ... (Transient: ...)` with tactile haptics working on taps and system
+feedback.
 
 ### The bridge (`runtime/bridges/haptics/haptic.rs`)
 
@@ -2937,8 +2945,9 @@ as composed primitives` names what Samsung's HAL composes ([U] whether it advert
 - [U] iOS 27: `hertz_millisecs` is still in the iOS 26.5 MediaExperience [F iOSPlus10]; that MobileGestalt's
   closed-loop answer still comes from `/product/haptics` is [V] for iOS 16 only.
 - The key stop (`oneios_vibrator_key`) is not wired: the HID input driver must call it on power and volume presses.
-- The AIDL vibrator HAL is the second route: `perform` (native impacts, opt-in) and, since the haptic router
-  (2026-12-18), `compose` for transients where the HAL advertises it. Not booted; evdev as root stays the default.
+- The AIDL vibrator HAL is the second route: `on(ms) + setAmplitude()` is the default for both transients and
+  sustains; `perform` (native impacts, `ONEIOS_HAPTIC_NATIVE_IMPACTS=1`) and `compose` (`ONEIOS_HAPTIC_COMPOSE=1`)
+  are explicit opt-ins. S24 Ultra evdev as root stays the default.
 
 ## 6. Audio
 

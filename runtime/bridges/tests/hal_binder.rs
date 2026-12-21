@@ -307,9 +307,45 @@ fn test_haptics(v: &Values, log: &Capture) {
         drop(h);
         check!(v.vib_log().is_empty()); // no unconditional off() after an impact
     }
-    // The haptic router on a HAL that composes (the fake's CLICK and LIGHT_TICK): a sharp light tap is LIGHT_TICK, a
-    // soft heavy one falls back to CLICK; a continuous event starts once and is re-levelled with setAmplitude only.
+    // Default Treble router on a HAL advertising CAP_COMPOSE_EFFECTS (0x3c, like Galaxy S26 Ultra): compose() is
+    // opt-in (ONEIOS_HAPTIC_COMPOSE=1), so transients use on(ms)+setAmplitude(), and a following sustain never sends a
+    // premature setAmplitude() before on().
     haptics::set_native_impacts(None);
+    haptics::set_compose(None);
+    v.put("vibrator", "60\n"); // 0x3c: amplitude + external + external_amplitude + compose
+    log.clear();
+    let h = open();
+    check!(log.has("using on()+setAmplitude for transients (ONEIOS_HAPTIC_COMPOSE=1 to opt in)"));
+    if let Some(h) = h {
+        h.transient(0.3, 0.9);
+        h.flush();
+        let sharp = v.vib_log();
+        check!(sharp.starts_with("on ") && sharp.contains("\namplitude ") && !sharp.contains("compose"));
+        h.transient(0.9, 0.1);
+        h.flush();
+        let soft = v.vib_log();
+        check!(soft.starts_with("on ") && soft.contains("\namplitude ") && !soft.contains("compose"));
+        // Sustain after a transient must send on(3000) then amplitude, never a stray amplitude before on().
+        h.sustain(0.5, 0.5, 3000);
+        h.flush();
+        check!(v.vib_log() == "on 3000\namplitude 0.69\n");
+        h.level(1.0, 0.5);
+        h.flush();
+        check!(v.vib_log() == "amplitude 1.00\n");
+        h.stop();
+        h.flush();
+        check!(v.vib_log() == "off\n");
+        let st = h.stats();
+        check!(st.played == 3 && st.levels == 1 && st.failed == 0);
+        drop(h);
+        v.vib_log();
+    }
+    // Explicit opt-in to composed primitives (ONEIOS_HAPTIC_COMPOSE=1 / set_compose(Some(true))): a sharp light tap is
+    // LIGHT_TICK, a soft heavy one falls back to CLICK; a continuous event starts once and is re-levelled with
+    // setAmplitude only.
+    v.put("vibrator", "36\n"); // amplitude + compose
+    haptics::set_compose(Some(true));
+    log.clear();
     let h = open();
     check!(log.has("haptics: router: transients as composed primitives (CLICK, LIGHT_TICK)"));
     if let Some(h) = h {
@@ -335,6 +371,7 @@ fn test_haptics(v: &Values, log: &Capture) {
         drop(h);
         v.vib_log();
     }
+    haptics::set_compose(None);
     haptics::set_native_impacts(Some(true));
     v.put("vibrator_effects_no_heavy_click", "1\n");
     let h = open();
