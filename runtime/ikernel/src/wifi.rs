@@ -200,6 +200,7 @@ pub struct WifiState {
     pub prefix: u8,
     pub gateway: [u8; 4],
     pub scan_gen: u32,
+    pub power_cycle: u32,
     pub mac: [u8; 6],
     pub country: [u8; 2],
 }
@@ -225,6 +226,7 @@ impl WifiState {
             prefix: b[64],
             gateway: b[68..72].try_into().ok()?,
             scan_gen: le_u32(b, 88),
+            power_cycle: le_u32(b, 100),
             mac: b[92..98].try_into().ok()?,
             country: [b[98], b[99]],
         })
@@ -1268,6 +1270,7 @@ pub fn control_available() -> bool {
 /// the list between two loops). A loop's first read fetches the list as it is now.
 #[derive(Default)]
 struct ScanView {
+    power_cycle: u32,
     generation: Option<u32>,
     list: Arc<Vec<ScanSample>>,
     readers: Vec<ScanReader>,
@@ -1327,6 +1330,14 @@ fn read_scan(mut page: impl FnMut(u32) -> Option<(u32, u32, Vec<ScanEntry>)>) ->
 }
 
 impl ScanView {
+    // A normal scan completion preserves each reader's list. A power cycle
+    // invalidates every list, even when a client only saw the final ON state.
+    fn observe_power(&mut self, st: &WifiState) {
+        if self.power_cycle != st.power_cycle {
+            *self = Self { power_cycle: st.power_cycle, ..Default::default() };
+        }
+    }
+
     fn refresh(&mut self, fetch: impl FnOnce() -> Option<(u32, Vec<ScanSample>)>) {
         if let Some((generation, list)) = fetch() {
             // SCAN_CLEAR empties the host cache without starting a new scan.
@@ -1373,8 +1384,9 @@ impl ScanView {
     }
 }
 
-fn next_scan_record(tid: libc::pid_t) -> Option<Vec<u8>> {
+fn next_scan_record(tid: libc::pid_t, st: &WifiState) -> Option<Vec<u8>> {
     let mut v = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    v.observe_power(st);
     let sample = v.next(tid, fetch_scan)?;
     Some(scan_record(&sample.entry, sample.received_ns, guest_continuous_ns()))
 }
@@ -1391,6 +1403,7 @@ fn scan_entry_of(st: &WifiState) -> Option<ScanEntry> {
         }
     }
     let mut v = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    v.observe_power(st);
     if !v.list.iter().any(|s| s.entry.bssid == bssid) {
         v.refresh(fetch_scan);
     }
@@ -1420,7 +1433,7 @@ pub fn get(ty: i32, st: &WifiState) -> Answer {
             }
             // SAFETY: gettid has no precondition.
             let tid = unsafe { libc::gettid() };
-            match next_scan_record(tid) {
+            match next_scan_record(tid, st) {
                 Some(record) => Answer::Out(record),
                 None => Answer::Err(d::EIO_), // after the last record
             }
@@ -1996,6 +2009,20 @@ mod tests {
         }
         assert_eq!(view.readers.len(), READERS);
         assert!(!view.readers.iter().any(|r| r.tid == 0));
+
+        // Neither query saw the radio off. Old hosts send zero in the reserved word.
+        let mut wire = state_bytes();
+        let before = WifiState::decode(&wire).unwrap();
+        assert!(before.powered);
+        view.observe_power(&before);
+        assert_eq!(view.readers.len(), READERS);
+        wire[100..104].copy_from_slice(&42u32.to_le_bytes());
+        let after = WifiState::decode(&wire).unwrap();
+        assert!(after.powered);
+        assert_eq!(after.power_cycle, 42);
+        view.observe_power(&after);
+        assert!(view.readers.is_empty() && view.list.is_empty());
+        assert_eq!(id(view.next(11, || scan(4, &[6]))), Some(6));
     }
 
     #[test]

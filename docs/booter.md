@@ -2951,7 +2951,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   sent. Normal lease renewal and rebinding use the acknowledged T1 and T2 deadlines.
   An accepted Control Center disconnect clears the current network before
   the command reply. The Settings switch also changes the radio's logical
-  power and clears discovery on power-off. The worker performs the matching
+  power and clears discovery on power-off. Bytes 100–103 of the 104-byte
+  Wi-Fi state reply hold a little-endian counter. It advances once per
+  accepted power-off so clients can discard stale scans across a rapid
+  off/on. Older hosts leave the word zero. The worker performs the matching
   radio operations in order. If a power change fails it reconciles the
   visible switch unless a newer request supersedes it.
   A private eventfd interrupts the worker's DHCP receive wait on leave,

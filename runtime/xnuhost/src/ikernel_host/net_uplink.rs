@@ -2380,6 +2380,8 @@ pub struct LiveWifi {
     pub gateway: Option<Ipv4Addr>,
     pub dns: Vec<Ipv4Addr>,
     pub scan_gen: u32,
+    /// Changes only on a power-off. Readers can miss both edges of an off/on cycle.
+    pub power_cycle: u32,
     pub mac: [u8; 6],
     pub country: [u8; 2],
 }
@@ -2470,6 +2472,7 @@ impl LiveWifi {
         b[88..92].copy_from_slice(&self.scan_gen.to_le_bytes());
         b[92..98].copy_from_slice(&self.mac);
         b[98..100].copy_from_slice(&self.country);
+        b[100..104].copy_from_slice(&self.power_cycle.to_le_bytes());
         b
     }
 
@@ -2498,6 +2501,7 @@ impl LiveWifi {
             gateway: (!gw.is_unspecified()).then_some(gw),
             dns,
             scan_gen: le_u32(b, 88),
+            power_cycle: le_u32(b, 100),
             mac: b[92..98].try_into().ok()?,
             country: [b[98], b[99]],
         })
@@ -2991,6 +2995,9 @@ impl Ctl {
             let old = live.clone();
             if let Some(on) = power {
                 live.powered = on;
+                if !on {
+                    live.power_cycle = live.power_cycle.wrapping_add(1);
+                }
             }
             live.set_down();
             Some(old)
@@ -4707,6 +4714,7 @@ mod tests {
             gateway: Some(Ipv4Addr::new(192, 168, 1, 1)),
             dns: vec![Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(1, 1, 1, 1)],
             scan_gen: 7,
+            power_cycle: 42,
             mac: [0xaa; 6],
             country: *b"IN",
         };
@@ -4723,6 +4731,7 @@ mod tests {
         assert_eq!(&b[76..80], &[1, 1, 1, 1]);
         assert_eq!(&b[88..92], &7u32.to_le_bytes());
         assert_eq!(&b[98..100], b"IN");
+        assert_eq!(&b[100..104], &42u32.to_le_bytes());
         assert_eq!(LiveWifi::decode(&b), Some(st));
         assert_eq!(LiveWifi::decode(&b[..CTL_STATE_LEN - 1]), None);
 
@@ -5479,11 +5488,14 @@ mod tests {
         assert_eq!(next_event(&events).2, APPLE80211_M_POWER_CHANGED);
         let off = state(&center);
         assert!(!off.powered && off.link == LINK_OFF);
+        assert_eq!(off.power_cycle, 1);
+        assert_eq!(call(&settings, CTL_OP_SET_POWER, &[0]).0, 0);
         assert_eq!(le_u32(&call(&settings, CTL_OP_GET_SCAN, &[0; 4]).1, 4), 0);
         assert_eq!(call(&settings, CTL_OP_SET_POWER, &[1]).0, 0);
         assert_eq!(next_event(&events).2, APPLE80211_M_POWER_CHANGED);
         let on = state(&center);
         assert!(on.powered && on.link == LINK_IDLE && on.ssid.is_empty());
+        assert_eq!(on.power_cycle, 1);
         assert_eq!(call(&center, CTL_OP_JOIN, &join.encode()).0, 0);
         release.send(()).unwrap();
         // No old address notification, duplicate disconnect, or failed
@@ -5496,7 +5508,7 @@ mod tests {
         assert_eq!(connected, state(&center));
         assert_eq!(call(&center, CTL_OP_DISCONNECT, &[]).0, 0);
         let after = state(&settings);
-        assert_eq!(after, LiveWifi { scan_gen: after.scan_gen, ..initial });
+        assert_eq!(after, LiveWifi { scan_gen: after.scan_gen, power_cycle: 1, ..initial });
         let down = codes_until(&events, (KEV_IEEE80211_CLASS, APPLE80211_M_LINK_CHANGED));
         assert_eq!(down.iter().filter(|e| (e.0, e.1, e.2) == (1, 1, KEV_INET_ADDR_DELETED)).count(), 1);
         control.stop().teardown();

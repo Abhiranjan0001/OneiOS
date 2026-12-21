@@ -38,6 +38,12 @@ the previous list's end marker or another entry from that list. No extra
 state query is needed per scan record. The last known power still applies
 when the control socket is unavailable.
 
+If Settings switches off and on between two reads, both answers can show
+power on. The last four bytes of the 104-byte `GET_STATE` reply count
+power-offs. A changed counter retires the previous scan and every reader's
+cursor even when both reads show on. An ordinary scan or a Control Center
+disconnect leaves the counter unchanged. Older hosts return zero here.
+
 ## Interface media
 
 The old native en0 media query returned status 3 (valid and active) for
@@ -75,6 +81,11 @@ both en0 media requests on each link transition. The interface fixture
 also checks that removing Wi-Fi leaves cellular and AWDL records byte-for-byte
 unchanged. The first scan after power-on failed before the cursor fix.
 All 30 Wi-Fi and interface tests passed in 48 runs on Linux after the fix.
+An additional local test paired the guest and xnuhost over real command
+and event sockets with a simulated radio and blocked DHCP. A reader used
+to return a third old access point after missing both power edges. After
+the fix, all 64 runs passed, including a rejected password, a successful
+retry, a one-tap disconnect and two power cycles. Phone not booted.
 Run `runtime/ikernel/test-host.sh -- wifi::tests:: bsd_if::tests::` and
 `(cd runtime/ikernel && cargo check --locked --target aarch64-linux-android)`.
 

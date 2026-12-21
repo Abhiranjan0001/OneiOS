@@ -45,6 +45,8 @@ xnuhost's per-subscriber `SCAN_DONE`, sent on real and reused completions.
 Apple80211 readers pins one complete list until its own final `EIO`. A second
 reader cannot replace a list in progress. Observing a radio power-off through
 either a local request or another client's state clears the list and cursors.
+A changed power-cycle counter at offset 100 in `GET_STATE` also invalidates
+the scan view when the radio turned off and back on between state reads.
 A Control Center disconnect keeps them. Pages from different generations
 are discarded and retried once. `cargo test --locked -- wifi::tests` checks
 interleaved cursors, an empty cache, a rollover during paging, and a second
