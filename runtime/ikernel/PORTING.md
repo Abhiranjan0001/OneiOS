@@ -84,6 +84,21 @@ descriptors share this state and keep the internal eventfd nonblocking.
 `cargo test --locked -- kevent::tests bsd::tests` covers poll, select,
 nested queues, close with waiters and the guest flag setters.
 
+## Thread control and timing
+
+[Self-suspend](https://github.com/tiann/iDroid/commit/5f3f8bc5) increments
+the count and parks on return to the guest. [Signal zero](https://github.com/tiann/iDroid/commit/c94e63f3)
+checks the kernel thread in the caller's task, including after pthread exit.
+[Unsupported state requests](https://github.com/tiann/iDroid/commit/ed132c9c)
+are reported once per flavor and count pair in a bounded table cleared on fork.
+
+The existing wait path returns [`KERN_ABORTED`](https://github.com/tiann/iDroid/commit/9bfeddca)
+on interruption and uses a wide timespec calculation even across the
+[64-bit nanosecond boundary](https://github.com/tiann/iDroid/commit/8891c7c2).
+`cargo test --locked -- signals::tests mach::tests commpage::clock_tests`
+covers both edges, balanced suspension, resumption by another thread and
+the signal-zero result after exit.
+
 ## IPC checks
 
 The POSIX named semaphore counter counts permits. After incrementing it, wake futex

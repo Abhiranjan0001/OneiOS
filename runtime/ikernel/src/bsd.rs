@@ -2763,6 +2763,11 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B___sigwait => Sys::ok(0),
         B_kill => proc::kill(c, a),
         B___pthread_kill => {
+            // A joinable pthread record may survive the kernel thread.
+            // Signal zero is only an existence check in the calling task.
+            if a[1] as c_int == 0 {
+                return if signals::with_thread(a[0] as u32, |_| {}) { Sys::ok(0) } else { Sys::fail(d::ESRCH_) };
+            }
             ilog!(kMissing, "%s(%llu, %llu)", bsd_name(num).as_ptr(), a[0], a[1]);
             Sys::ok(0)
         }
