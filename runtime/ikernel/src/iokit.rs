@@ -12,6 +12,7 @@ use crate::brightness;
 use crate::global::{cbuf, Global};
 use crate::shm;
 
+mod acm;
 mod awdl;
 mod time_sync;
 
@@ -1965,6 +1966,9 @@ fn build_registry() {
     add_virtual_services();
     if !crate::loader::is_macos() {
         time_sync::publish(building_nodes());
+        if identity::phone() && GUEST_LOCK_STATE == GUEST_NO_PASSCODE | GUEST_UNLOCKED_SINCE_BOOT {
+            acm::publish(building_nodes());
+        }
     }
     let mut i = 0;
     while i < g_nodes().len() && reg().g_battery < 0 {
@@ -7468,6 +7472,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             let type_ = rd.u32();
+            if acm::local(&g_nodes()[node as usize]) && type_ != 0 {
+                out.ret = kIOReturnUnsupported;
+                return true;
+            }
             if time_sync::local(&g_nodes()[node as usize]) && !time_sync::supports(&g_nodes()[node as usize], type_) {
                 out.ret = kIOReturnUnsupported;
                 return true;
@@ -7645,6 +7653,14 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             let async_ = rq.id == 2866;
             if let Some(cn) = conn {
                 let node = &g_nodes()[cn.node as usize];
+                if acm::local(node) {
+                    if async_ || cn.type_ != 0 {
+                        out.ret = kIOReturnUnsupported;
+                    } else if let Err(err) = acm::call(&mut rd, out) {
+                        out.ret = err;
+                    }
+                    return true;
+                }
                 if time_sync::local(node) {
                     let port = async_.then(|| if rq.nports == 0 { 0 } else { rq.ports[0] });
                     if let Err(err) = time_sync::call(node, cn.type_, &mut rd, out, &mut cn.state(), port) {
