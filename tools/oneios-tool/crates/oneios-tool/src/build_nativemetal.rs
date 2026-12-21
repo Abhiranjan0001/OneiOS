@@ -244,6 +244,18 @@ impl<'a> NativeMetalBuild<'a> {
         let wanted_stamp = format!("{mesa_rev}\n{}\n{cross_content}", meson_args.join(" "));
         let needs_setup = !self.mesa_build.join("build.ninja").is_file()
             || fs::read_to_string(&stamp_path).ok().as_deref() != Some(wanted_stamp.as_str());
+        // A finished build of the same pin, options and cross file (a CI cache restores it) is reused as it is: the
+        // checkout gives every Mesa source a new mtime, so ninja would otherwise build all 455 steps again.
+        let built_path = self.mesa_build.join(".oneios-mesa-built");
+        if !needs_setup
+            && fs::read_to_string(&built_path).ok().as_deref() == Some(wanted_stamp.as_str())
+            && MESA_LIBS.iter().all(|lib| self.mesa_build.join(lib).is_file())
+        {
+            fs::write(&cross_file, &cross_content)?;
+            job::step("NativeMetal Mesa IR3 compiler libs: reused (same pin, options and cross file)");
+            return Ok(());
+        }
+        let _ = fs::remove_file(&built_path);
 
         fs::write(&cross_file, &cross_content)?;
         if needs_setup {
@@ -276,6 +288,7 @@ impl<'a> NativeMetalBuild<'a> {
             ninja.env("SDKROOT", &self.ios.sdk);
         }
         checked(&mut ninja, "ninja mesa-unixnu compiler libs")?;
+        fs::write(&built_path, &wanted_stamp)?;
         Ok(())
     }
 
@@ -329,10 +342,12 @@ impl<'a> NativeMetalBuild<'a> {
         Ok(pac_lib)
     }
 
-    fn plugin(&self, jobs: usize) -> Result<()> {
+    /// Compiles every C++/ObjC++ unit and reports all of their failures at once. With `link` false (the Rust FFI
+    /// failed) it stops after compiling, so one CI run shows the Rust and the C++ errors together.
+    fn plugin(&self, jobs: usize, link: bool) -> Result<()> {
         job::step("NativeMetal bundle (C++/ObjC++/link/PAC/sign)");
         let pac_lib = self.work.join("libnative_metal_v2_ffi_pac.a");
-        if !pac_lib.is_file() {
+        if link && !pac_lib.is_file() {
             return Err(format!("nativemetal: missing {}: build Rust FFI first", pac_lib.display()).into());
         }
         for lib in MESA_LIBS {
@@ -520,8 +535,13 @@ impl<'a> NativeMetalBuild<'a> {
                 })
                 .collect()
         });
-        for result in results {
-            result?;
+        let failed: Vec<String> = results.into_iter().filter_map(|r| r.err().map(|e| e.to_string())).collect();
+        if !failed.is_empty() {
+            let all = failed.join("\n  ");
+            return Err(format!("{} of {} units failed to compile:\n  {all}", failed.len(), compile_jobs.len()).into());
+        }
+        if !link {
+            return Ok(());
         }
 
         let staged_bundle = self.work.join("bundle/NativeAdrenoMetal.bundle");
@@ -665,27 +685,37 @@ pub fn build(root: &Path, options: &BuildOptions<'_>) -> Result<()> {
     }
     let want_mesa = wants(Component::Turnip) || wants(Component::Plugin);
     let want_plugin = wants(Component::Plugin);
-    if want_mesa && want_plugin && b.jobs > 1 {
+    // Every independent step runs to its end and all failures are reported together: one CI run shows them all.
+    let (mesa, ffi): (Result<()>, Result<PathBuf>) = if want_mesa && want_plugin && b.jobs > 1 {
         let first = (b.jobs / 2).max(1);
         let second = (b.jobs - first).max(1);
-        std::thread::scope(|scope| -> Result<()> {
+        std::thread::scope(|scope| {
             let mesa = scope.spawn(|| b.mesa_compiler_libs(first));
             let ffi = b.rust_ffi(second);
-            let mesa = mesa.join().map_err(|_| "Mesa IR3 compiler build panicked")?;
-            mesa?;
-            ffi?;
-            Ok(())
-        })?;
+            (mesa.join().unwrap_or_else(|_| Err("Mesa IR3 compiler build panicked".into())), ffi)
+        })
     } else {
-        if want_mesa {
-            b.mesa_compiler_libs(b.jobs)?;
-        }
-        if want_plugin {
-            b.rust_ffi(b.jobs)?;
+        let mesa = if want_mesa { b.mesa_compiler_libs(b.jobs) } else { Ok(()) };
+        let ffi = if want_plugin { b.rust_ffi(b.jobs) } else { Ok(PathBuf::new()) };
+        (mesa, ffi)
+    };
+    let mut failures = Vec::new();
+    let mesa_ok = mesa.is_ok();
+    if let Err(e) = mesa {
+        failures.push(format!("Mesa IR3 compiler libs: {e}"));
+    }
+    let ffi_ok = ffi.is_ok();
+    if let Err(e) = ffi {
+        failures.push(format!("Rust FFI: {e}"));
+    }
+    // air-to-nir needs Mesa's generated headers; the C++ units need nothing from the Rust FFI.
+    if want_plugin && mesa_ok {
+        if let Err(e) = b.plugin(b.jobs, ffi_ok) {
+            failures.push(format!("bundle: {e}"));
         }
     }
-    if want_plugin {
-        b.plugin(b.jobs)?;
+    if !failures.is_empty() {
+        return Err(format!("nativemetal: {} step(s) failed:\n{}", failures.len(), failures.join("\n")).into());
     }
     if wants(Component::Finish) {
         b.finish()?;
